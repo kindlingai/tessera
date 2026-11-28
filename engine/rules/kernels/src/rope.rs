@@ -995,6 +995,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(drafts)
 }
 
-tessera_lower::rule!("rope", propose);
-
 mod metal;

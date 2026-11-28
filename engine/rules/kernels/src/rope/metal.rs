@@ -119,7 +119,7 @@ fn metal_launches(k: &RopeMetal, step: &Step) -> Vec<Launch> {
 }
 
 /// Returns a fused Metal RoPE draft when `at` fits.
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn draft(tree: &Tree, at: T) -> Option<Draft> {
     let sites::Stage {
         stage: Stage::Rope {
             theta,
@@ -154,7 +154,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         adjacent: pairs == Pairs::Adjacent,
         form: out_form,
     };
-    Some(vec![Draft::new(kernel, [x, pos], len)])
+    Some(Draft::new(kernel, [x, pos], len).choice(1))
 }
 
-tessera_lower::rule!("rope_metal", propose);
+/// The `rope` rule plus the Metal kernel as choice 1.
+fn propose_all(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let mut drafts = super::propose(tree, at)?;
+    drafts.extend(draft(tree, at));
+    Some(drafts)
+}
+
+tessera_lower::rule!("rope", propose_all);
