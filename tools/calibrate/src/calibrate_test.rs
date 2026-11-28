@@ -64,6 +64,7 @@ fn grid_reaches_rules() {
         "fast_gqa_attend",
         "attn_metal",
         "mla_metal",
+        "rope_metal",
         "fast_indexer",
         "fast_top_k",
         "picked_trellis",
