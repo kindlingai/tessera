@@ -4,8 +4,7 @@ use super::epi::{Epi, is_io, match_cuda_site, match_epi_site};
 use super::rocm_trellis;
 use super::{
     BLOCK, THREADS, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_module, cuda_pre_ks,
-    dense_pick, dtr_needs, dtr_pre_tile, f32_only, prefill_dtr_defs, rocm_needs, rocm_source,
-    x_accepts,
+    dense_pick, dtr_needs, dtr_pre_tile, f32_only, prefill_dtr_defs, rocm_needs, x_accepts,
 };
 use std::sync::OnceLock;
 use tessera_device::{Backend, flatten_for};
@@ -30,7 +29,7 @@ pub(crate) fn prep_fuse_rocm() -> &'static str {
 
 fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
     if p.rocm {
-        return rocm_source(prep_fuse_rocm(), "dtr_prep_fused");
+        return tessera_lower::Source::rocm(prep_fuse_rocm(), "dtr_prep_fused");
     }
     prep_fuse_source_with(
         "dtr_prep_fused",

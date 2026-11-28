@@ -510,7 +510,7 @@ fn reduce_launches(r: &TrellisReduce, step: &Step) -> Vec<Launch> {
     },
     order = Order::PerConfig,
     source = if self.rocm {
-        rocm_source(rocm_trellis::rocm_trellis_source(), "rocm_dtr_reduce_epi")
+        tessera_lower::Source::rocm(rocm_trellis::rocm_trellis_source(), "rocm_dtr_reduce_epi")
     } else {
         prefill_source_with(
             "dtr_reduce_epi",
