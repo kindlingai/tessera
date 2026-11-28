@@ -113,6 +113,14 @@ fn mask_emits(k: &Masked, form: &dyn Stored) -> bool {
     form.name() == k.out_form.name()
 }
 
+/// Input 0 in `x`'s form, the rest in plain forms.
+pub(crate) fn x_then_plain(x: &dyn Stored, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => form.name() == x.name(),
+        _ => !form.narrow(),
+    }
+}
+
 /// Builds a named source for a masked kernel variant.
 pub(crate) fn masked_source(
     base: &str,

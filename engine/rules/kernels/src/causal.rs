@@ -1,7 +1,7 @@
 //! Entries past each row's position, set to -inf.
 
 use crate::WIDE;
-use crate::mask::{inf_writable, masked_source};
+use crate::mask::{inf_writable, masked_source, x_then_plain};
 use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
 use tessera_lower::form::{Load as Stored, plain};
@@ -88,10 +88,7 @@ pub(crate) struct Causal {
 }
 
 fn causal_accepts(k: &Causal, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == k.x_form.name(),
-        _ => !form.narrow(),
-    }
+    x_then_plain(k.x_form, input, form)
 }
 
 fn causal_emits(k: &Causal, form: &dyn Stored) -> bool {
