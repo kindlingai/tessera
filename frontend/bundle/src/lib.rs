@@ -39,6 +39,7 @@ mod template_test;
 pub mod tokenize;
 pub mod vae;
 
+pub use arch::{Known, architectures};
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream};
 pub use template::{FunctionCall, Message, RenderOptions, Template, ToolCall};
 
