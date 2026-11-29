@@ -62,6 +62,11 @@ style.tags = "stickler/style/tags.txt"
 maps_dir = "maps/"
 max_map_id_chars = 24
 max_map_steps = 12
+# Words a task id may begin with.
+map_leads = ["add", "profile"]
+# Step verbs, each with the relation stickler checks: mentions,
+# registers, implements, declares, places, tests or runs.
+map_verbs = { define = "mentions", register = "registers", implement = "implements", list = "declares", place = "places", test = "tests", run = "runs" }
 
 # File types the rules read.
 extensions = ["rs", "metal", "cu", "cuh", "h", "hpp", "c", "cc", "cpp", "wgsl", "hip", "kernel"]
