@@ -79,11 +79,6 @@ impl StepCost {
         self.n
     }
 
-    /// Current parameter vector `[base, per_expert, per_token, diversity]`.
-    pub fn params(&self) -> [f64; 4] {
-        self.x
-    }
-
     /// Updates the EKF from one measured steady decode step.
     pub fn observe(&mut self, raw_rows: usize, ms: f64) {
         if !ms.is_finite() || ms <= 0.0 || ms > 10_000.0 {
@@ -323,10 +318,6 @@ impl BatchAdaptive {
 
     pub fn tokens(&self) -> &ModeTokens {
         &self.tokens
-    }
-
-    pub fn cost(&self) -> &StepCost {
-        &self.cost
     }
 
     /// Records a measured steady decode step into the EKF.
