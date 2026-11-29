@@ -287,7 +287,7 @@ pub(super) fn check_lowering(
                 Ok(report) => {
                     fell |= report.has_fallbacks();
                     if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
-                        eprintln!("{text}");
+                        o.progress.note(&text);
                     }
                 }
                 Err(e) if checking => {
@@ -295,14 +295,14 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=decode, rows=1, context=1): {e}"
                     ));
                 }
-                Err(e) => eprintln!("warning: lowering report failed: {e}"),
+                Err(e) => o.progress.note(&format!("warning: lowering report failed: {e}")),
             }
             if o.explain_lowering
                 && let Some(rows) = extra_rows
                 && rows > 1
                 && let Ok(report) = engine.lowering_report(rows)
             {
-                eprintln!("{}", report.format(12));
+                o.progress.note(&report.format(12));
             }
             // A prefill step off the fast path runs far slower.
             match engine.prefill_report(chunk) {
@@ -310,7 +310,7 @@ pub(super) fn check_lowering(
                 Ok(report) => {
                     fell |= report.has_fallbacks();
                     if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
-                        eprintln!("{text}");
+                        o.progress.note(&text);
                     }
                 }
                 Err(e) if checking => {
@@ -318,7 +318,7 @@ pub(super) fn check_lowering(
                         "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
                     ));
                 }
-                Err(e) => eprintln!("warning: prefill lowering report failed: {e}"),
+                Err(e) => o.progress.note(&format!("warning: prefill lowering report failed: {e}")),
             }
             Ok(fell)
         })?;
@@ -485,7 +485,7 @@ impl Source<'_> {
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
-        eprintln!("{name} on {}: loaded in {seconds:.1} s", engine.device());
+        p.note(&format!("{name} on {}: loaded in {seconds:.1} s", engine.device()));
         Ok(engine)
     }
 }
