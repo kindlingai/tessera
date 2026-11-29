@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Speculative decoders that draft tokens and verify them on a target"
 
 [dependencies]
-tessera-engine = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-engine-hooks = { workspace = true }
 tessera-engine-settings = { workspace = true }
@@ -19,5 +18,6 @@ tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 
 [dev-dependencies]
+tessera-engine = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

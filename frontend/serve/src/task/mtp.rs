@@ -10,7 +10,7 @@ use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use tessera_bundle::mtp::Mtp;
 use tessera_engine::{Engine, Place, Settings};
-use tessera_speculate::{BatchMtp, CostModel, Drafter, DualSelector, DualSpeculate, MtpDrafter, MtpSpeculate};
+use tessera_engine::{BatchMtp, CostModel, Drafter, DualSelector, DualSpeculate, MtpDrafter, MtpSpeculate};
 use tessera_tasks::Generate;
 
 pub static ENTRY: Entry = Entry {
@@ -84,7 +84,7 @@ impl SpecRun for MtpSpeculate<'_> {
         &mut self,
         request: tessera_engine::Request,
         sink: &mut tessera_engine::Sink,
-    ) -> Result<tessera_speculate::SpecStats, tessera_engine::Error> {
+    ) -> Result<tessera_engine::SpecStats, tessera_engine::Error> {
         self.generate(request, sink)
     }
     fn settle(&mut self) -> Result<(), tessera_engine::Error> {
@@ -97,7 +97,7 @@ impl SpecRun for DualSpeculate<'_> {
         &mut self,
         request: tessera_engine::Request,
         sink: &mut tessera_engine::Sink,
-    ) -> Result<tessera_speculate::SpecStats, tessera_engine::Error> {
+    ) -> Result<tessera_engine::SpecStats, tessera_engine::Error> {
         self.generate(request, sink)
     }
     fn settle(&mut self) -> Result<(), tessera_engine::Error> {

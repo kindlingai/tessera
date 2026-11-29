@@ -15,7 +15,7 @@ use tessera_bundle::dflash::DFlash;
 use tessera_engine::comm::Transport;
 use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Place, PleStore, Recipe, Request, Settings, Sink, Steps};
-use tessera_speculate::{BatchDFlash, CostModel, Drafter, ModeTokens, SpecLen, SpecStats, Speculate};
+use tessera_engine::{BatchDFlash, CostModel, Drafter, ModeTokens, SpecLen, SpecStats, Speculate};
 use tessera_tasks::{Generate, Steer};
 
 pub static ENTRY: Entry = Entry {

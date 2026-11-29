@@ -21,7 +21,6 @@ rocm = ["tessera-engine/rocm", "tessera-tasks/rocm"]
 guided = ["tessera-tasks/guided"]
 
 [dependencies]
-tessera-speculate = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-bundle = { workspace = true }
 tessera-tokenize = { workspace = true }

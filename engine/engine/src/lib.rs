@@ -30,8 +30,7 @@ mod target_test;
 pub mod testing;
 
 pub use guide::{
-    Allowed, DEPTH, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Runs, Scoped,
-    Stacked, Tally, Term,
+    Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
 pub use model::Model;
 pub use ple::{PleConfig, PleRowFormat, PleStore, PleTable};
@@ -41,6 +40,10 @@ pub use schedule::{Batch, Fair, Parked};
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, VisualPrompt, VisualSpan,
+};
+pub use tessera_speculate::{
+    BatchDFlash, BatchMtp, CostModel, Drafter, DualSelector, DualSpeculate, ModeTokens, MtpDrafter,
+    MtpSpeculate, SpecLen, SpecStats, Speculate,
 };
 
 // The front end reaches the engine crates only through these.
@@ -311,7 +314,6 @@ pub fn flatten_overrides() {
 mod kv_pool;
 #[cfg(test)]
 mod schedule_test;
-pub use kv_pool::dynamic_kv_bounds;
 
 impl Engine {
     /// Opens a runner for `graph` with room for `context` rows.
@@ -357,7 +359,7 @@ impl Engine {
         // Kept rows end at the graph's context.
         let context = most(Context).map_or(context, |d| context.min(d.size.max() as usize));
         let (alloc_rows, min_pool_pages, max_pool_pages) =
-            dynamic_kv_bounds(recipe, slots, context, &device);
+            lanes::dynamic_kv_bounds(recipe, slots, context, &device);
         let device = match alloc_rows {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
