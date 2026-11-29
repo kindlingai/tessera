@@ -11,7 +11,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Tr
 const ROCM_MM: &str = include_str!("rocm.cu");
 const MM_THREADS: usize = 128;
 
-tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM));
+tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM, crate::LOCAL));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RocmMmForm {

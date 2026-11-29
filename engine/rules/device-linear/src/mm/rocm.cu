@@ -1,6 +1,7 @@
 // RDNA 3/3.5 HIP single-buffered WMMA GEMM kernels.
 
 #include <tessera/1/core>
+#include "common.cuh"
 #include <tessera/1/epilogue>
 
 using namespace tessera;
@@ -47,34 +48,6 @@ TESSERA_FN float mm_act_val(float v, u32 code, float bv, const float* other, u64
     float o = bv;
     if (epi::per_out(code)) o = code == EPI_BIAS_ADD ? bv + other[idx] : other[idx];
     return epi::apply(v, code, o);
-}
-
-TESSERA_FN float wave_sum(float v) {
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
-    return v;
-}
-
-TESSERA_FN void unpack8_bf16(uint4 wv, float (&w)[8]) {
-    w[0] = __uint_as_float(wv.x << 16u);
-    w[1] = __uint_as_float(wv.x & 0xFFFF0000u);
-    w[2] = __uint_as_float(wv.y << 16u);
-    w[3] = __uint_as_float(wv.y & 0xFFFF0000u);
-    w[4] = __uint_as_float(wv.z << 16u);
-    w[5] = __uint_as_float(wv.z & 0xFFFF0000u);
-    w[6] = __uint_as_float(wv.w << 16u);
-    w[7] = __uint_as_float(wv.w & 0xFFFF0000u);
-}
-
-TESSERA_FN float fma8(float s, const float (&w)[8], float4 x0, float4 x1) {
-    s = fmaf(w[0], x0.x, s);
-    s = fmaf(w[1], x0.y, s);
-    s = fmaf(w[2], x0.z, s);
-    s = fmaf(w[3], x0.w, s);
-    s = fmaf(w[4], x1.x, s);
-    s = fmaf(w[5], x1.y, s);
-    s = fmaf(w[6], x1.z, s);
-    return fmaf(w[7], x1.w, s);
 }
 
 TESSERA_FN void store_tile_act(v8f a, const float* other, const u8* bias_p, float* y, u32 rm,
