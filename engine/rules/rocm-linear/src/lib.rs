@@ -1,5 +1,6 @@
 //! RDNA 3/3.5 ROCm linear matmul, trellis MMA, and MoE rules.
 
+mod conv;
 mod delta;
 #[cfg(test)]
 mod epi_test;
