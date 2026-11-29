@@ -350,7 +350,8 @@ pub(super) fn check_lowering(
     let inner = warming.progress();
     for (kind, rows, prefill, context) in buckets {
         let label = format!("warm {kind} {rows}");
-        phase(&inner, label, |_| {
+        phase(&inner, label, |at| {
+            engine.building(at.clone());
             warm_bucket(
                 checking,
                 show,
@@ -363,6 +364,7 @@ pub(super) fn check_lowering(
         warming.advance(1);
     }
     warming.finish();
+    engine.building(o.progress.root());
     Ok(())
 }
 
