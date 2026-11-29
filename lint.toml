@@ -143,6 +143,7 @@ layers = [
     ["engine/plan/run/"],
     ["engine/rules/"],
     ["engine/engine/", "engine/hooks/", "engine/models/"],
+    ["engine/speculate/"],
     ["frontend/"],
     ["tools/"],
     ["examples/"],
@@ -150,7 +151,7 @@ layers = [
 
 
 # Crates in `dir` may name only `crates` and each other in normal dependencies.
-facade = { dir = "frontend/", crates = ["tessera-engine"] }
+facade = { dir = "frontend/", crates = ["tessera-engine", "tessera-speculate"] }
 
 # A note for a crate whose dependencies all sit this many layers
 # below it. The `engine/plan/` crates fill five layers, so 2 is too few.

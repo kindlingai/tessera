@@ -10,7 +10,7 @@ use tessera_lower::{Device, Recipe, Wants};
 pub(crate) const INITIAL_DYNAMIC_KV_ROWS: usize = 32_768;
 
 /// Computes `(initial_alloc_rows, min_pool_pages, max_pool_pages)` for paged layouts.
-pub(crate) fn dynamic_kv_bounds(
+pub fn dynamic_kv_bounds(
     recipe: &Recipe,
     slots: usize,
     context: usize,

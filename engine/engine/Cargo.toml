@@ -29,6 +29,5 @@ tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 tessera-trace = { workspace = true }
-
-[dev-dependencies]
 tessera-testkit = { workspace = true }
+
