@@ -2559,6 +2559,7 @@ dependencies = [
 name = "tessera-rocm-linear"
 version = "0.1.0"
 dependencies = [
+ "tessera-attention",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-device-linear",

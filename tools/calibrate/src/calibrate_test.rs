@@ -89,6 +89,7 @@ fn grid_reaches_rules() {
         "flash_sunk_rocm",
         "cuda_decode_sunk",
         "rocm_decode_sunk",
+        "rocm_delta",
         "rocm_gate",
         "cuda_gate",
         "cuda_route",

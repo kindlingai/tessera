@@ -1,11 +1,12 @@
 //! Native Metal Gated DeltaNet and causal conv1d over ragged rows.
 
+use tessera_attention::hand::{DeltaKernels, propose_delta as propose_hand_delta};
 use tessera_graph::{Op, Order, Stage};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Draft, Extent, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, sites,
+    Term, Tree,
 };
 
 const DM_THREADS: usize = 128;
@@ -27,122 +28,17 @@ fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
     form.name() == "f32"
 }
 
-fn delta_accepts(_: &MetalDeltaRows, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        5 | 6 => !form.narrow(),
-        _ => form.name() == "f32",
-    }
-}
-
-fn delta_smem(key_width: usize, dec_f4: bool) -> usize {
-    let chunk = if dec_f4 { 16 } else { 8 };
-    (chunk * key_width * 2 + 64) * 4
-}
-
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "delta_metal_rows",
-    sizes = [self.site.seqs, self.site.rows.most(), self.site.heads, self.site.width],
-    work = self.site.out() * self.site.key_width * 4,
-    guess = GUESS,
-    accepts = delta_accepts,
-    emits = f32_only,
-    needs = delta_needs(self),
-    order = Order::PerConfig,
-    source = fixed(self.entry),
-    launches = delta_launches,
-    commit = delta_commit,
-    no_spare,
-)]
-struct MetalDeltaRows {
-    site: sites::Delta,
-    keeping: Keeping,
-    entry: &'static str,
-    dec_f4: bool,
-}
-
-fn delta_needs(k: &MetalDeltaRows) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes: delta_smem(k.site.key_width, k.dec_f4),
-        group_threads: if k.dec_f4 { DM_DEC_THREADS } else { DM_THREADS },
-        compiler: true,
-        lacks: LACKS,
-        ..Needs::default()
-    }
-}
-
-fn delta_launches(k: &MetalDeltaRows, step: &Step) -> Vec<Launch> {
-    let d = &k.site;
-    let (across, threads) = if k.dec_f4 {
-        (d.seqs * d.heads * d.width.div_ceil(128), DM_DEC_THREADS)
-    } else {
-        (d.seqs * d.heads * d.width.div_ceil(32), DM_THREADS)
-    };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.read(5),
-        step.read(6),
-        step.read(7),
-        step.out(),
-        k.keeping.keep(step),
-        Arg::value(&d.scale),
-        Arg::count(d.seqs),
-        Arg::count(d.heads),
-        Arg::count(d.kv_heads),
-        Arg::count(d.width),
-        Arg::size(k.keeping.rows(d.rows)),
-        Arg::count(usize::from(k.keeping != Keeping::Peeks)),
-    ];
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across,
-            down: 1,
-            threads,
-        },
-    }]
-}
-
-fn delta_commit(k: &MetalDeltaRows) -> Option<KernelRef> {
-    k.keeping.twin(|keeping| MetalDeltaRows { keeping, ..*k })
-}
+static METAL_DELTA: DeltaKernels = DeltaKernels {
+    name: "delta_metal_rows",
+    source: fixed,
+    lacks: LACKS,
+    guess: GUESS,
+    entries: ["dm_dec_128", "dm_delta_128", "dm_delta_64"],
+    groups: [[DM_DEC_THREADS, 128], [DM_THREADS, 32]],
+};
 
 fn propose_delta(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: sites::Delta = tree.site(at)?;
-    let (idx, [slots, positions]) = site.state?;
-    let dec_f4 = site.rows.most() <= 16 && site.key_width == 128 && site.width.is_multiple_of(16);
-    let entry = match (site.key_width, dec_f4) {
-        (128, true) => "dm_dec_128",
-        (128, false) => "dm_delta_128",
-        (64, _) => "dm_delta_64",
-        _ => return None,
-    };
-    if !site.width.is_multiple_of(8) || site.width == 0 || site.kv_heads == 0 {
-        return None;
-    }
-    if tree.node(at).form.name() != "f32" {
-        return None;
-    }
-    for r in site.reads {
-        if tree.node(r).form.name() != "f32" {
-            return None;
-        }
-    }
-    let len = site.out();
-    let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
-    reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
-    let kernel = MetalDeltaRows {
-        site,
-        keeping: tree.keeping(),
-        entry,
-        dec_f4,
-    };
-    Some(vec![Draft::new(kernel, reads, len)])
+    propose_hand_delta(&METAL_DELTA, tree, at)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
