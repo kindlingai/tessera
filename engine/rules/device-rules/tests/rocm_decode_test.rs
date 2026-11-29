@@ -9,7 +9,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Role, Ten
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Device, Limits, Settings, lower};
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Linear, Model, Weights};
 
