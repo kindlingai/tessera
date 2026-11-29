@@ -93,7 +93,7 @@ fn knobs_schema() -> Value {
     json!({ "type": "object", "properties": props, "additionalProperties": false })
 }
 
-/// Tool `t`, any model under its key, knobs, and its arguments.
+/// Tool `t` with its model, knobs and arguments.
 fn branch(t: &Entry, model: Option<(&str, Value)>) -> Value {
     let mut schema = (t.schema)();
     let mut props = Map::new();
