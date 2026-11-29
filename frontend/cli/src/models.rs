@@ -1,6 +1,6 @@
 //! `models`: known architectures and the weights recipes pin.
 
-use crate::source::{CATALOG_PREFIX, Stop};
+use crate::source::Stop;
 use std::fmt::Write;
 use std::path::Path;
 use tessera_frontend_settings::HUB;
@@ -66,11 +66,7 @@ pub fn table(examples: &[(String, Recipe)]) -> String {
         for family in &catalog.families {
             for pick in &family.picks {
                 if let Ok(recipe) = pick.recipe() {
-                    row(
-                        &mut out,
-                        &format!("{CATALOG_PREFIX}{}", family.family),
-                        &recipe,
-                    );
+                    row(&mut out, &family.family, &recipe);
                 }
             }
         }
