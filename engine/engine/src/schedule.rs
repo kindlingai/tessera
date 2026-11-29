@@ -880,6 +880,13 @@ impl<'a> Batch<'a> {
             return Ok(true);
         }
         let picked = match (sampling || (edited && !fits), edited, self.allowed(&owners)) {
+            (true, false, None) if self.engine.can_sample_rows() => {
+                let mut params = Vec::with_capacity(owners.len());
+                for &(at, _) in &owners {
+                    params.push(crate::target::sample_row(&mut self.active[at].sampler));
+                }
+                Picked::Ids(self.engine.last_sampled(&rows, &params)?)
+            }
             (true, _, allowed) => {
                 let (mut logits, vocab) = self.engine.last_logits(&rows)?;
                 let mut weights = Vec::with_capacity(ends.len());
