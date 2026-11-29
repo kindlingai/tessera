@@ -1,5 +1,5 @@
 use serde_json::json;
-use tessera_bundle::{FunctionCall, Message, RenderOptions, Template, ToolCall};
+use tessera_chat::{FunctionCall, Message, RenderOptions, Template, ToolCall};
 
 #[test]
 fn tojson_ascii_escape() {
