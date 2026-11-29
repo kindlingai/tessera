@@ -44,7 +44,9 @@ pub(crate) struct Fns {
     compile: Compile,
     code_size: Size,
     code: Read,
+    #[cfg(feature = "cuda")]
     cubin_size: Option<Size>,
+    #[cfg(feature = "cuda")]
     cubin: Option<Read>,
     log_size: Size,
     log: Read,
@@ -66,7 +68,9 @@ impl Rtc {
             compile: self.sym(&lib, "CompileProgram")?,
             code_size: self.sym(&lib, &format!("Get{}Size", self.code))?,
             code: self.sym(&lib, &format!("Get{}", self.code))?,
+            #[cfg(feature = "cuda")]
             cubin_size: self.sym(&lib, "GetCUBINSize").ok(),
+            #[cfg(feature = "cuda")]
             cubin: self.sym(&lib, "GetCUBIN").ok(),
             log_size: self.sym(&lib, "GetProgramLogSize")?,
             log: self.sym(&lib, "GetProgramLog")?,
