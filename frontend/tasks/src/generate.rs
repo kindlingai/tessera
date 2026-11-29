@@ -5,7 +5,7 @@ use crate::guided::Guides;
 use crate::scopes;
 use crate::{Error, Spool, Stops};
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_bundle::{Message, RenderOptions, ResponseParser, Template};
+use tessera_chat::{Message, RenderOptions, ResponseParser, Template};
 use tessera_engine::{Event, Read, Reason, Request, Stacked};
 use tessera_tokenize::hf::Hf;
 

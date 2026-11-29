@@ -1,6 +1,6 @@
 use crate::api::{Params, ToolChoice};
 use crate::scopes::{Boost, Curve, Sequence, Thinking, guide, tool_guide};
-use tessera_bundle::ResponseParser;
+use tessera_chat::ResponseParser;
 use tessera_engine::{Allowed, Edit, Penalties};
 use tessera_tokenize::hf::Hf;
 

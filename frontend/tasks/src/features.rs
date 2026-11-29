@@ -2,8 +2,9 @@
 
 use crate::Error;
 use std::path::Path;
+use tessera_bundle::Overrides;
 use tessera_bundle::taps::tapped;
-use tessera_bundle::{Message, Overrides, Template};
+use tessera_chat::{Message, Template};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Model, Recipe, Settings, Tensor};
 use tessera_tokenize::hf::Hf;
@@ -43,7 +44,7 @@ impl Features {
         Ok(Self {
             model,
             tokenizer: t.tokenizer,
-            template: t.template,
+            template: Template::load(dirs[1])?.ok_or("no chat template")?,
             pad: t.pad,
             rows,
         })
