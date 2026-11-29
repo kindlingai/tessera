@@ -180,13 +180,13 @@ impl<'a> Cover<'a> {
 
     /// Solves non-leaf nodes bottom-up to bound stack depth.
     pub(crate) fn solve_bottom_up(&mut self) {
-        let zones = self.device.zones();
+        let zones = self.zones();
         for i in 0..self.tree.len() {
             let t = T(i as u32);
             if self.tree.leaf(t) {
                 continue;
             }
-            for z in 0..zones {
+            for z in zones.clone() {
                 self.solve(t, z);
             }
         }
