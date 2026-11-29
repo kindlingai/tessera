@@ -13,7 +13,7 @@ mod source;
 #[cfg(test)]
 mod source_test;
 
-pub use catalog::{Catalog, Family, Miss, Needs, Pick};
+pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use source::Source;
 pub use tessera_engine::progress;

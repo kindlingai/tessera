@@ -25,8 +25,6 @@ pub struct Catalog {
 pub struct Family {
     pub family: String,
     pub aliases: Vec<String>,
-    pub license: String,
-    pub gated: bool,
     pub picks: Vec<Pick>,
 }
 
@@ -44,7 +42,6 @@ pub struct Pick {
 pub struct Needs {
     /// Weight bytes in memory.
     pub bytes: u64,
-    pub arch: String,
     /// `>=major.minor.patch`: the first tesserax that runs the pick.
     pub tesserax: String,
 }
