@@ -1,6 +1,15 @@
 //! A folder counts only with the compiler and its builtins.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tessera_engine_settings::Settings;
+
+static CONFIG: Mutex<Option<Settings>> = Mutex::new(None);
+
+/// Sets the toolkit variables the search reads.
+pub fn configure(settings: &Settings) {
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
+}
 
 /// Target folder names under a toolkit root on this CPU.
 #[cfg(target_arch = "aarch64")]
@@ -9,6 +18,12 @@ const ARCHES: &[&str] = &["sbsa-linux", "aarch64-linux"];
 const ARCHES: &[&str] = &["x86_64-linux"];
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const ARCHES: &[&str] = &[];
+
+/// A variable name, and where settings keep its value.
+pub(crate) struct Home(
+    pub(crate) &'static str,
+    pub(crate) fn(&Settings) -> Option<&Path>,
+);
 
 /// One place a toolkit root can be.
 pub(crate) enum Root {
@@ -24,7 +39,7 @@ pub(crate) struct Search {
     /// Names the toolkit in messages.
     pub(crate) noun: &'static str,
     /// Variables that name a root, tried first.
-    pub(crate) env: &'static [&'static str],
+    pub(crate) homes: &'static [Home],
     pub(crate) roots: &'static [Root],
     /// Library folders, first found wins. `{arch}` is a target.
     pub(crate) subdirs: &'static [&'static str],
@@ -92,11 +107,10 @@ fn names(dir: &Path) -> Vec<String> {
 impl Search {
     fn roots(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for var in self.env {
-            match std::env::var(var) {
-                Ok(dir) if !dir.is_empty() => out.push(PathBuf::from(dir)),
-                _ => {}
-            }
+        let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        for home in self.homes {
+            let dir = config.as_ref().and_then(|s| home.1(s));
+            out.extend(dir.map(Path::to_path_buf));
         }
         for root in self.roots {
             match root {
@@ -124,7 +138,10 @@ impl Search {
                 continue;
             };
             let key = version_key(rest);
-            let library = format!("{}{}", self.library, key.first()?);
+            let Some(major) = key.first() else {
+                continue;
+            };
+            let library = format!("{}{major}", self.library);
             if !files.contains(&library) || best.as_ref().is_some_and(|b| b.0 >= key) {
                 continue;
             }
@@ -162,7 +179,7 @@ impl Search {
         if let Some(cause) = cause {
             msg += &format!("; last error: {cause}");
         }
-        let var = self.env.first().copied().unwrap_or("LD_LIBRARY_PATH");
+        let var = self.homes.first().map_or("LD_LIBRARY_PATH", |h| h.0);
         msg + &format!("; set {var} or LD_LIBRARY_PATH to the {}", self.noun)
     }
 }

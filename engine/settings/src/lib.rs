@@ -179,6 +179,12 @@ pub struct Settings {
     pub kernels: Option<PathBuf>,
     /// Directory for cached PTX and HSACO images.
     pub kernel_cache: Option<PathBuf>,
+    /// `CUDA_HOME`, the first NVRTC toolkit root.
+    pub cuda_home: Option<PathBuf>,
+    /// `CUDA_PATH`, the second NVRTC toolkit root.
+    pub cuda_path: Option<PathBuf>,
+    /// `ROCM_PATH`, the hiprtc toolkit root.
+    pub rocm_path: Option<PathBuf>,
     /// Extra flags passed to NVRTC or hiprtc.
     pub nvrtc: Vec<String>,
     /// File path for wasm site and reply logs.
@@ -215,6 +221,9 @@ impl Default for Settings {
             asks: None,
             kernels: None,
             kernel_cache: None,
+            cuda_home: None,
+            cuda_path: None,
+            rocm_path: None,
             nvrtc: Vec::new(),
             dump_sites: None,
             device: None,

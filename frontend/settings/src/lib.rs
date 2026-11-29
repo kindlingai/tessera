@@ -110,9 +110,12 @@ pub fn env_vars() -> Vec<String> {
         .map(|f| format!("TESSERA_{}", f.to_ascii_uppercase()))
         .collect();
     for extra in [
+        "CUDA_HOME",
+        "CUDA_PATH",
         "HF_HOME",
         "HF_HUB_CACHE",
         "HF_TOKEN",
+        "ROCM_PATH",
         "SPARK_ATTIC_KEY_FILE",
         "SPARK_ATTIC_SOCK",
     ] {
@@ -195,6 +198,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         },
     };
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let home = |k: &str| var(k).filter(|p| !p.as_os_str().is_empty());
     let hub = (var("HF_HUB_CACHE"))
         .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
         .or_else(|| Some(std::env::home_dir()?.join(".cache/huggingface/hub")));
@@ -218,6 +222,9 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         asks,
         kernels: env.kernels,
         kernel_cache,
+        cuda_home: home("CUDA_HOME"),
+        cuda_path: home("CUDA_PATH"),
+        rocm_path: home("ROCM_PATH"),
         nvrtc,
         dump_sites: env.dump_sites,
         device: env.device,

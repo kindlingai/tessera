@@ -4,7 +4,7 @@ use crate::Error;
 use crate::api::{LaunchFn, entry};
 use crate::dl::once;
 use crate::rtc::Rtc;
-use crate::rtc_search::{Root, Search};
+use crate::rtc_search::{Home, Root, Search};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
 use tessera_dl::message;
@@ -136,7 +136,7 @@ pub(crate) static HIPRTC: Rtc = Rtc {
     libraries: &["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"],
     search: Search {
         noun: "ROCm",
-        env: &["ROCM_PATH"],
+        homes: &[Home("ROCM_PATH", |s| s.rocm_path.as_deref())],
         roots: &[
             Root::Fixed("/opt/rocm"),
             Root::Versions {

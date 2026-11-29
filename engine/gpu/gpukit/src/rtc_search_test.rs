@@ -2,7 +2,7 @@ use crate::rtc_search::{Root, Search, expand, versions};
 use std::path::Path;
 
 fn scratch(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("rtc-search-{tag}-{}", std::process::id()))
+    tessera_testkit::scratch(&format!("rtc-search-{tag}-{}", std::process::id()))
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn pairs_builtins() {
     }
     let search = Search {
         noun: "CUDA toolkit",
-        env: &[],
+        homes: &[],
         roots: &[Root::Fixed("/none")],
         subdirs: &["lib64"],
         library: "libnvrtc.so.",
