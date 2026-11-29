@@ -5,7 +5,7 @@ use tessera_device_linear::{BLOCK, PickedTrellis, RocmSource, THREADS, rocm_need
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch, group_load};
-use tessera_lower::{Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
 
 const MAX_GROUP_EXPERTS: usize = 2047;

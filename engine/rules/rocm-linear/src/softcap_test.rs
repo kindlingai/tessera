@@ -1,82 +1,18 @@
 //! Selection and parity tests for ROCm softcapped SwiGLU MoE fusion.
 
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use crate::rocm_test::{add_weight, rdna3_platform, rocm_gpu_setup, rotated_matmul, row_stage};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port,
-    Role, Row, Select, Shape, Stage, TensorType, View,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role,
+    Shape, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
-use tessera_kernels as _;
-use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Device, Limits, Pins, Settings, Weight, lower};
+use tessera_lower::{Device, Pins, Settings, Weight, lower};
 use tessera_mem::trellis;
-use tessera_rocm_linear as _;
 use tessera_run::open;
-use tessera_run::testing::runs;
-use tessera_testkit::graphs::linear;
+use tessera_testkit::graphs::push_node;
 use tessera_testkit::{Noise, cosine_f32};
-
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    let id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics: None,
-    });
-    id
-}
-
-fn add_weight(g: &mut Graph, name: &str, shape: Vec<DimExpr>) -> NodeId {
-    let id = g.weights.len() as u32;
-    let ty = TensorType::new(shape, DType::F32);
-    g.weights.push(tessera_graph::Weight {
-        path: vec![PathSeg::Field(name.into())],
-        ty: ty.clone(),
-    });
-    push(g, Op::Weight(id), Vec::new(), ty)
-}
-
-fn row_stage(g: &mut Graph, stage: Stage, args: Vec<NodeId>, ty: TensorType) -> NodeId {
-    push(g, Op::Row(Row(vec![stage])), args, ty)
-}
-
-fn rotated_expert(g: &mut Graph, x: NodeId, ids: NodeId, prefix: &str, dims: [u64; 4]) -> NodeId {
-    let [experts, top_k, inp, out] = dims;
-    let [row, tk, k_d, n_d, ex] = [
-        DimExpr::from(Rows),
-        DimExpr::Const(top_k),
-        DimExpr::Const(inp),
-        DimExpr::Const(out),
-        DimExpr::Const(experts),
-    ];
-    let f32_ty = |sh| TensorType::new(sh, DType::F32);
-    let in_ty = f32_ty(vec![row.clone(), tk.clone(), k_d.clone()]);
-    let out_ty = f32_ty(vec![row.clone(), tk.clone(), n_d.clone()]);
-    let w = add_weight(
-        g,
-        &format!("{prefix}_w"),
-        vec![ex.clone(), n_d.clone(), k_d.clone()],
-    );
-    let su = add_weight(g, &format!("{prefix}_su"), vec![ex.clone(), k_d.clone()]);
-    let sv = add_weight(g, &format!("{prefix}_sv"), vec![ex, n_d.clone()]);
-    let w_p = push(
-        g,
-        Op::Select(Select::Gather),
-        vec![w, ids],
-        f32_ty(vec![row, tk, n_d, k_d]),
-    );
-    let su_p = push(g, Op::Select(Select::Gather), vec![su, ids], in_ty.clone());
-    let sv_p = push(g, Op::Select(Select::Gather), vec![sv, ids], out_ty.clone());
-    let xs = row_stage(g, Stage::Mul, vec![x, su_p], in_ty.clone());
-    let xr = row_stage(g, Stage::Hadamard { block: 128 }, vec![xs], in_ty);
-    let mm = push(g, Op::Matmul, vec![xr, w_p], out_ty.clone());
-    let yr = row_stage(g, Stage::Hadamard { block: 128 }, vec![mm], out_ty.clone());
-    row_stage(g, Stage::Mul, vec![yr, sv_p], out_ty)
-}
 
 fn softcap_node(g: &mut Graph, x: NodeId, cap: f32, ty: &TensorType) -> NodeId {
     let s1 = row_stage(g, Stage::Scale(cap.recip()), vec![x], ty.clone());
@@ -96,26 +32,26 @@ fn inkling_moe_graph(dims: [u64; 4], gcap: f32, ucap: f32) -> Graph {
     let f32_ty = |sh| TensorType::new(sh, DType::F32);
     let x_ty = f32_ty(vec![row.clone(), h_d.clone()]);
     let ids_ty = TensorType::new(vec![row.clone(), tk.clone()], DType::U32);
-    let x_in = push(
+    let x_in = push_node(
         &mut g,
         Op::Input { entry: 0, port: 0 },
         Vec::new(),
         x_ty.clone(),
     );
-    let ids_in = push(
+    let ids_in = push_node(
         &mut g,
         Op::Input { entry: 0, port: 1 },
         Vec::new(),
         ids_ty.clone(),
     );
     let one = vec![row.clone(), DimExpr::Const(1), h_d.clone()];
-    let rsh = push(
+    let rsh = push_node(
         &mut g,
         Op::View(View::Reshape(Shape(one.clone()))),
         vec![x_in],
         f32_ty(one),
     );
-    let slots = push(
+    let slots = push_node(
         &mut g,
         Op::View(View::Expand {
             axis: 1,
@@ -124,8 +60,8 @@ fn inkling_moe_graph(dims: [u64; 4], gcap: f32, ucap: f32) -> Graph {
         vec![rsh],
         f32_ty(vec![row.clone(), tk.clone(), h_d.clone()]),
     );
-    let gate = rotated_expert(&mut g, slots, ids_in, "gate", dims);
-    let up = rotated_expert(&mut g, slots, ids_in, "up", dims);
+    let gate = rotated_matmul(&mut g, slots, ids_in, "gate_", dims);
+    let up = rotated_matmul(&mut g, slots, ids_in, "up_", dims);
     let f_ty = f32_ty(vec![row.clone(), tk.clone(), f_d]);
     let up_cap = softcap_node(&mut g, up, ucap, &f_ty);
     let gate_cap = softcap_node(&mut g, gate, gcap, &f_ty);
@@ -135,16 +71,11 @@ fn inkling_moe_graph(dims: [u64; 4], gcap: f32, ucap: f32) -> Graph {
     let swung = row_stage(&mut g, Stage::Mul, vec![half, g_th], f_ty.clone());
     let lhs = row_stage(&mut g, Stage::Add, vec![half, swung], f_ty.clone());
     let inner = row_stage(&mut g, Stage::Mul, vec![lhs, up_cap], f_ty);
-    let down = rotated_expert(
-        &mut g,
-        inner,
-        ids_in,
-        "down",
-        [dims[0], dims[1], ffn, hidden],
-    );
+    let down_dims = [dims[0], dims[1], ffn, hidden];
+    let down = rotated_matmul(&mut g, inner, ids_in, "down_", down_dims);
     let s_out = add_weight(&mut g, "signs_out", vec![h_d.clone()]);
     let out_ty = f32_ty(vec![row, tk, h_d]);
-    let out = row_stage(&mut g, Stage::Mul, vec![down, s_out], out_ty.clone());
+    let out = row_stage(&mut g, Stage::Mul, vec![down, s_out], out_ty);
     let port = |role, ty| Port { role, ty };
     let inputs = vec![port(Role::Logits, x_ty), port(Role::Tokens, ids_ty)];
     let outputs = vec![Output {
@@ -167,28 +98,11 @@ fn mix_pins() -> Pins {
         .pin("down_w", f)
 }
 
-fn rdna3_mix_dev() -> Device {
-    let mut limits = Limits::assumed();
-    limits.group_bytes = 64 * 1024;
-    let asked = Asked {
-        backend: "rocm",
-        arch: "gfx1151".into(),
-        name: "AMD Strix Halo".into(),
-        driver: String::new(),
-        limits,
-        units: 40,
-        bandwidth: 256e9,
-        integrated: true,
-        memory: 112 << 30,
-    };
-    Device::guess(&Settings::default())
-        .on(Platform::new(asked))
-        .pinned(mix_pins())
-}
-
 #[test]
 fn rocm_softcap_selection() {
-    let dev = rdna3_mix_dev();
+    let dev = Device::guess(&Settings::default())
+        .on(rdna3_platform())
+        .pinned(mix_pins());
     let g = inkling_moe_graph([128, 8, 2304, 1152], 4.0, 25.0);
     for (m, want_n, want_prefix) in [
         (1u64, 4usize, "rocm_picked_trellis_t"),
@@ -238,23 +152,10 @@ fn pack_mix(
 
 #[test]
 fn rocm_softcap_gpu_parity() {
-    if picked() != Some(Backend::Rocm) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
+    let Some((settings, platform)) = rocm_gpu_setup() else {
         return;
     };
-    let rows = [Dim::bounded(Rows, 2048)];
-    let probe = lower(
-        &linear(&rows, 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
-    let dev = Device::default()
-        .on(open(probe, &settings).unwrap().platform())
-        .pinned(mix_pins());
+    let dev = Device::default().on(platform).pinned(mix_pins());
     let mix_form = named("trellis_mix_pmcgx").unwrap();
     let widths = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let mut rng = Noise(0x50F7_CA99);
