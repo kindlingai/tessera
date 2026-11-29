@@ -44,11 +44,12 @@ static __device__ __forceinline__ void dl_load_b4(const u8* p, u32 col, bool bf1
     }
 }
 
-template <bool VIT = true>
+// Without `ALL_CODES`, `mode` is plain and skips GELU and bias-add.
+template <bool ALL_CODES = true>
 static __device__ __forceinline__ float dl_epilogue(float v, const mma::o_t* other, u64 off,
                                                     u32 col, u32 mode, const u8* bias_p = nullptr) {
-    u32 code = VIT ? epi::code(mode) : mode;
-    if (!VIT && code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) return v;
+    u32 code = ALL_CODES ? epi::code(mode) : mode;
+    if (!ALL_CODES && code >= EPI_GELU_TANH && code <= EPI_BIAS_ADD) return v;
     if (code == EPI_BIAS_ADD) v = v + dl_load_b1(bias_p, col, epi::bias_bf16(mode));
     float o = 0.0f;
     if (epi::per_out(code)) o = mma::load_o(other, off);
