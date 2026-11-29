@@ -36,7 +36,6 @@ pub mod taps;
 mod template;
 #[cfg(test)]
 mod template_test;
-pub mod tokenize;
 pub mod vae;
 
 pub use arch::architectures;
@@ -55,7 +54,7 @@ use tessera_engine::keys::{At, Keys, Offered};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::wasm::Module;
 use tessera_engine::{DimName, Graph, Pins, PleConfig, Steps, Tensor, Weight};
-use tokenize::hf::Hf;
+use tessera_tokenize::hf::Hf;
 
 /// One id or a list, the `generation_config.json` shape.
 #[derive(Deserialize)]

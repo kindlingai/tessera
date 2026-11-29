@@ -7,7 +7,7 @@ use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 use tessera_bundle::Weights;
-use tessera_bundle::tokenize::hf::Hf;
+use tessera_tokenize::hf::Hf;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Asker, Seated, Turn};

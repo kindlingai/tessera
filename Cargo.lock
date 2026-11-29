@@ -1860,7 +1860,6 @@ dependencies = [
  "jiff",
  "minijinja",
  "minijinja-contrib",
- "rmp-serde",
  "rmpv",
  "scattered-collect",
  "serde",
@@ -1868,7 +1867,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-testkit",
- "tokenizers",
+ "tessera-tokenize",
 ]
 
 [[package]]
@@ -2077,6 +2076,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-tasks",
+ "tessera-tokenize",
 ]
 
 [[package]]
@@ -2141,8 +2141,8 @@ version = "0.1.0"
 dependencies = [
  "llguidance",
  "serde_json",
- "tessera-bundle",
  "tessera-engine",
+ "tessera-tokenize",
  "toktrie",
 ]
 
@@ -2539,6 +2539,7 @@ dependencies = [
  "tessera-models",
  "tessera-tasks",
  "tessera-testkit",
+ "tessera-tokenize",
 ]
 
 [[package]]
@@ -2580,6 +2581,7 @@ dependencies = [
  "tessera-recipe",
  "tessera-task-derive",
  "tessera-testkit",
+ "tessera-tokenize",
 ]
 
 [[package]]
@@ -2589,6 +2591,18 @@ dependencies = [
  "tessera-graph",
  "tessera-mem",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-tokenize"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "tessera-testkit",
+ "tokenizers",
 ]
 
 [[package]]

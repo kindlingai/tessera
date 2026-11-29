@@ -3,9 +3,9 @@
 
 //! Thinc's saved models: msgpack nodes, attributes and float arrays.
 
-use crate::tokenize::Error;
 use rmpv::Value;
 use std::collections::HashMap;
+use tessera_tokenize::Error;
 
 pub struct Array {
     pub shape: Vec<usize>,
