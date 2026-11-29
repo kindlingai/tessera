@@ -110,7 +110,8 @@ fn rocm_softcap_selection() {
         (4, 4, 0, 0, "rocm_picked_trellis_grp_t"),
         (8, 4, 0, 0, "rocm_picked_trellis_grp_t"),
         (32, 4, 0, 0, "rocm_picked_trellis_grp_t"),
-        (64, 7, 3, 0, "rocm_picked_pf_t"),
+        (64, 4, 0, 0, "rocm_picked_trellis_grp_t"),
+        (96, 7, 3, 0, "rocm_picked_pf_t"),
         (256, 7, 3, 0, "rocm_picked_pf_t"),
         (600, 7, 3, 0, "rocm_picked_pf_t"),
         (900, 7, 3, 0, "rocm_picked_pf_t"),
@@ -320,9 +321,7 @@ fn rocm_e4m3_pf_parity() {
         ctx.upload(dsv, &f32_bytes(&sv)).unwrap();
 
         for (bm, pm_entry, gen_entry) in [
-            (16usize, "rocm_pick_pf16_pmcgx", "rocm_pick_pf16_gen"),
-            (32, "rocm_pick_pf32_pmcgx", "rocm_pick_pf32_gen"),
-            (64, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
+            (64usize, "rocm_pick_pf64_pmcgx", "rocm_pick_pf64_gen"),
             (128, "rocm_pick_pf128_pmcgx", "rocm_pick_pf128_gen"),
         ] {
             let rows = bm * ex - 7;

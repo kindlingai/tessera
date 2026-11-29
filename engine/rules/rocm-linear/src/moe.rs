@@ -548,7 +548,7 @@ fn group_draft(site: &Coded, ids: T, bm: usize) -> Draft {
 
 /// Grouped prefill tile height, if the grouped path fits.
 fn prefill_bm(site: &Coded) -> Option<usize> {
-    if site.count > MAX_GROUP_EXPERTS || site.rows < 64 || site.rows < site.count * 4 {
+    if site.count > MAX_GROUP_EXPERTS || site.rows < 64 || site.rows < site.count * 6 {
         return None;
     }
     let over = |times: usize| site.rows > site.count * times;
