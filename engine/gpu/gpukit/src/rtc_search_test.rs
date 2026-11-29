@@ -1,9 +1,13 @@
-use crate::rtc_search::{expand, versions};
+use crate::rtc_search::{Root, Search, expand, versions};
 use std::path::Path;
+
+fn scratch(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rtc-search-{tag}-{}", std::process::id()))
+}
 
 #[test]
 fn sorts_newest_first() {
-    let root = std::env::temp_dir().join(format!("rtc-search-{}", std::process::id()));
+    let root = scratch("ver");
     for name in [
         "cuda-12.9",
         "cuda-13.0",
@@ -25,11 +29,33 @@ fn sorts_newest_first() {
 
 #[test]
 fn expands_arch_folders() {
-    let dirs = expand(
-        Path::new("/r"),
-        &["lib64", "targets/{arch}/lib"],
-        &["a", "b"],
-    );
-    let want = ["/r/lib64", "/r/targets/a/lib", "/r/targets/b/lib"];
-    assert_eq!(dirs, want.map(Path::new));
+    let dirs = expand(&["lib64", "targets/{arch}/lib"], &["a", "b"]);
+    assert_eq!(dirs, ["lib64", "targets/a/lib", "targets/b/lib"]);
+}
+
+#[test]
+fn pairs_builtins() {
+    let dir = scratch("pair");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "libnvrtc.so.12",
+        "libnvrtc.so.13",
+        "libnvrtc-builtins.so.13.0",
+        "libnvrtc-builtins.so.11.8",
+    ] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    let search = Search {
+        noun: "CUDA toolkit",
+        env: &[],
+        roots: &[Root::Fixed("/none")],
+        subdirs: &["lib64"],
+        library: "libnvrtc.so.",
+        builtins: "libnvrtc-builtins.so.",
+    };
+    let pair = search.pair(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(pair.library.ends_with("libnvrtc.so.13"));
+    assert!(pair.builtins.ends_with("libnvrtc-builtins.so.13.0"));
+    assert!(search.pair(Path::new("/none")).is_none());
 }

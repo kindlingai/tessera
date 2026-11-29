@@ -145,6 +145,8 @@ pub(crate) static HIPRTC: Rtc = Rtc {
             },
         ],
         subdirs: &["lib"],
+        library: "libhiprtc.so.",
+        builtins: "libhiprtc-builtins.so.",
     },
     install: "install ROCm",
     error: Error::Rocm,

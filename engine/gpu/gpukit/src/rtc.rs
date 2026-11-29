@@ -64,21 +64,11 @@ impl Rtc {
     }
 
     fn open(&self) -> Result<Fns, String> {
-        let mut names: Vec<String> = self.libraries.iter().map(|n| n.to_string()).collect();
-        let dirs = self.search.dirs();
-        let bare = names.len();
-        for dir in &dirs {
-            for lib in self.libraries {
-                let path = dir.join(lib);
-                if path.exists() {
-                    names.push(path.display().to_string());
-                }
-            }
-        }
-        let lib = Library::open_first(&names).map_err(|cause| {
-            let cause = (names.len() > bare).then_some(cause.as_str());
-            self.search.failure(self.libraries, &dirs, cause)
-        })?;
+        let names: Vec<String> = self.libraries.iter().map(|n| n.to_string()).collect();
+        let lib = match Library::open_first(&names) {
+            Ok(lib) => lib,
+            Err(_) => self.open_toolkit()?,
+        };
         Ok(Fns {
             create: self.sym(&lib, "CreateProgram")?,
             compile: self.sym(&lib, "CompileProgram")?,
@@ -93,6 +83,23 @@ impl Rtc {
             destroy: self.sym(&lib, "DestroyProgram")?,
             version: self.sym(&lib, "Version").ok(),
         })
+    }
+
+    /// Loads builtins first, so the compiler finds them by soname.
+    fn open_toolkit(&self) -> Result<Library, String> {
+        let (roots, pairs) = self.search.find();
+        let mut cause = None;
+        for pair in pairs {
+            let opened = Library::open_global(&pair.builtins)
+                .and_then(|_| Library::open_global(&pair.library));
+            match opened {
+                Ok(lib) => return Ok(lib),
+                Err(e) => cause = Some(e),
+            }
+        }
+        Err(self
+            .search
+            .failure(self.libraries, &roots, cause.as_deref()))
     }
 
     fn library(&'static self) -> Result<&'static Fns, Error> {

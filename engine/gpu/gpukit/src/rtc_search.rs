@@ -1,4 +1,4 @@
-//! Folders where a toolkit may keep its runtime compiler library.
+//! A folder counts only with the compiler and its builtins.
 
 use std::path::{Path, PathBuf};
 
@@ -26,29 +26,39 @@ pub(crate) struct Search {
     /// Variables that name a root, tried first.
     pub(crate) env: &'static [&'static str],
     pub(crate) roots: &'static [Root],
-    /// Library folders in a root. `{arch}` is each target name.
+    /// Library folders, first found wins. `{arch}` is a target.
     pub(crate) subdirs: &'static [&'static str],
+    /// Compiler file name before its major version.
+    pub(crate) library: &'static str,
+    /// Builtins file name before its version.
+    pub(crate) builtins: &'static str,
 }
 
-pub(crate) fn expand(root: &Path, subdirs: &[&str], arches: &[&str]) -> Vec<PathBuf> {
+/// A compiler library with builtins of the same major version.
+pub(crate) struct Pair {
+    pub(crate) library: String,
+    pub(crate) builtins: String,
+}
+
+pub(crate) fn expand(subdirs: &[&str], arches: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for sub in subdirs {
         if !sub.contains("{arch}") {
-            out.push(root.join(sub));
+            out.push(sub.to_string());
             continue;
         }
         for arch in arches {
-            out.push(root.join(sub.replace("{arch}", arch)));
+            out.push(sub.replace("{arch}", arch));
         }
     }
     out
 }
 
-fn version_key(name: &str) -> Vec<u32> {
+pub(crate) fn version_key(name: &str) -> Vec<u32> {
     name.split('.').map_while(|p| p.parse().ok()).collect()
 }
 
-/// Lists `<parent>/<prefix><version>` folders, newest version first.
+/// Lists `<parent>/<prefix><version>`, newest first.
 pub(crate) fn versions(parent: &Path, prefix: &str) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return Vec::new();
@@ -68,8 +78,19 @@ pub(crate) fn versions(parent: &Path, prefix: &str) -> Vec<PathBuf> {
     found.into_iter().map(|(_, path)| path).collect()
 }
 
+/// File names in `dir`.
+fn names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 impl Search {
-    fn root_paths(&self) -> Vec<PathBuf> {
+    fn roots(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for var in self.env {
             match std::env::var(var) {
@@ -88,27 +109,55 @@ impl Search {
         out
     }
 
-    /// Library folders that exist, in search order.
-    pub(crate) fn dirs(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = Vec::new();
-        for root in self.root_paths() {
-            for dir in expand(&root, self.subdirs, ARCHES) {
-                if dir.is_dir() && !out.contains(&dir) {
-                    out.push(dir);
-                }
+    /// The first of `subdirs` that exists in `root`.
+    fn folder(&self, root: &Path) -> Option<PathBuf> {
+        let subdirs = expand(self.subdirs, ARCHES);
+        subdirs.iter().map(|s| root.join(s)).find(|d| d.is_dir())
+    }
+
+    /// The newest library in `dir` with same-major builtins.
+    pub(crate) fn pair(&self, dir: &Path) -> Option<Pair> {
+        let files = names(dir);
+        let mut best: Option<(Vec<u32>, Pair)> = None;
+        for file in &files {
+            let Some(rest) = file.strip_prefix(self.builtins) else {
+                continue;
+            };
+            let key = version_key(rest);
+            let library = format!("{}{}", self.library, key.first()?);
+            if !files.contains(&library) || best.as_ref().is_some_and(|b| b.0 >= key) {
+                continue;
             }
+            let pair = Pair {
+                library: dir.join(library).display().to_string(),
+                builtins: dir.join(file).display().to_string(),
+            };
+            best = Some((key, pair));
         }
-        out
+        best.map(|b| b.1)
+    }
+
+    /// Roots that exist, and the pairs found in them.
+    pub(crate) fn find(&self) -> (Vec<PathBuf>, Vec<Pair>) {
+        let (mut checked, mut pairs) = (Vec::new(), Vec::new());
+        for root in self.roots() {
+            if !root.is_dir() || checked.contains(&root) {
+                continue;
+            }
+            pairs.extend(self.folder(&root).and_then(|dir| self.pair(&dir)));
+            checked.push(root);
+        }
+        (checked, pairs)
     }
 
     /// Words the failure: what was tried, and the fix.
-    pub(crate) fn failure(&self, libs: &[&str], dirs: &[PathBuf], cause: Option<&str>) -> String {
+    pub(crate) fn failure(&self, libs: &[&str], roots: &[PathBuf], cause: Option<&str>) -> String {
         let mut msg = format!("tried {} on the library path; ", libs.join(", "));
-        if dirs.is_empty() {
+        if roots.is_empty() {
             msg += &format!("{} folder missing", self.noun);
         } else {
-            let list: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
-            msg += &format!("looked in {}", list.join(", "));
+            let list: Vec<String> = roots.iter().map(|d| d.display().to_string()).collect();
+            msg += &format!("checked {}", list.join(", "));
         }
         if let Some(cause) = cause {
             msg += &format!("; last error: {cause}");
