@@ -477,11 +477,6 @@ impl Lanes {
         self.pool
     }
 
-    /// Physical pages in the split index VRAM pool.
-    pub fn index_pages(&self) -> usize {
-        self.index_pool
-    }
-
     /// Physical pages in the pinned host KV pool, or zero.
     pub fn host_pages(&self) -> usize {
         self.tier.as_ref().map_or(0, |t| t.host_cap)
