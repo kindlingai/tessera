@@ -33,7 +33,7 @@ Join us on discord (https://discord.gg/8EAvYPV2rE) to discuss larger features to
 
 ## Supported Models
 
-Each recipe pins a Hugging Face commit that runs. Run one with `tesserax --recipe <recipe>`.
+Each recipe pins a supported Hugging Face weight set. Run it with `tesserax --recipe <recipe>`.
 
 | Recipe | Weights | About |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ Each recipe pins a Hugging Face commit that runs. Run one with `tesserax --recip
 | `examples/recipes/smollm2` | [HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct/tree/31b70e2e869a7173562077fd711b654946d38674) | SmolLM2 1.7B Instruct: chat with OpenAI tool calling |
 | `examples/recipes/tessera-small` | [thejagstudio/tessera-small@e019edd](https://huggingface.co/thejagstudio/tessera-small/tree/e019edd7b29367821c05e6261bc40294ce6f8d27) | tessera-small: 16x16 palette sprites from a text prompt (CC BY-NC 4.0) |
 
-Other weights load with `tesserax --model hf:<owner>/<name>` when their `config.json` names one of these architectures.
+Other weights can be automatically loaded with `tesserax --model hf:<owner>/<name>` based on their `config.json` architecture.
 
 | Architecture | `model_type` | `architectures` or `_class_name` |
 | --- | --- | --- |
@@ -116,6 +116,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/plan/lower">lower/</a></td><td>tessera-lower</td><td>Lowers a graph to a plan of kernel launches</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/sim">sim/</a></td><td>tessera-sim</td><td>Analytic models of GPUs: what a launch should cost</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/plan/steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/rules"><b>rules/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
