@@ -10,7 +10,7 @@ use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Limits, Pins, Settings, lower};
 use tessera_run::open;
-use tessera_run::testing::runs;
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{Model, Vector, Weights};
 
