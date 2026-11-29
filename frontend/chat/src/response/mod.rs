@@ -1,0 +1,176 @@
+//! Generic response parser driven by `tokenizer_config.json`.
+
+mod call;
+#[cfg(test)]
+mod close_test;
+mod closer;
+mod formats;
+mod json;
+#[cfg(test)]
+mod parse_test;
+mod pattern;
+mod reply;
+#[cfg(test)]
+mod reply_test;
+mod spec;
+#[cfg(test)]
+mod stream_test;
+mod tool_stream;
+
+use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
+use closer::Closers;
+use serde_json::{Map, Value, json};
+use spec::{BlockSpec, Body, ConfigFile, Opener};
+use std::error::Error;
+
+pub use formats::Markers;
+pub use reply::ResponseStream;
+
+/// One parsed piece from a model response.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResponseEvent {
+    Content(String),
+    Reasoning(String),
+    ToolCall(ToolCall),
+    ToolCallStart {
+        id: Option<String>,
+        kind: String,
+        name: String,
+    },
+    ToolCallArgs(String),
+    ToolCallEnd,
+}
+
+/// A full parsed assistant response.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedResponse {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Compiled `response_template` from `tokenizer_config.json`.
+#[derive(Clone)]
+pub struct ResponseParser {
+    thinking: Option<BlockSpec>,
+    content: Option<BlockSpec>,
+    tool_calls: Option<BlockSpec>,
+    content_close: Closers,
+    tool_prompt: Option<String>,
+}
+
+impl ResponseParser {
+    /// Parses `response_template` from `tokenizer_config.json` text.
+    pub fn from_config(text: &str) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
+        let config: ConfigFile = serde_json::from_str(text)?;
+        let Some(template) = config.response_template else {
+            return Ok(None);
+        };
+        Self::compile(template).map(Some)
+    }
+
+    /// The first built-in format whose markers `chat` writes.
+    pub fn builtin(chat: &Template) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
+        Ok(formats::pick(chat)?.map(|(_, parser)| parser))
+    }
+
+    /// Jinja that lists `tools` in the system prompt, if any.
+    pub fn tool_prompt(&self) -> Option<&str> {
+        self.tool_prompt.as_deref()
+    }
+
+    /// Whether this parser defines a tool-call block.
+    pub fn supports_tools(&self) -> bool {
+        self.tool_calls.is_some()
+    }
+
+    /// `messages` with tool calls written into `content` as model text.
+    pub fn inline_calls(&self, messages: &[Message]) -> Vec<Message> {
+        let mut out = messages.to_vec();
+        let Some(BlockSpec {
+            open: Opener::Literal(opens),
+            close,
+            body: Body::Json(_),
+            transform: None,
+            ..
+        }) = &self.tool_calls
+        else {
+            return out;
+        };
+        let open = &opens[0];
+        for m in &mut out {
+            let Some(calls) = m.tool_calls.take() else {
+                continue;
+            };
+            let mut text = m.content.take().unwrap_or_default();
+            let mut plain = Vec::with_capacity(calls.len());
+            for call in &calls {
+                plain.push(
+                    json!({"name": call.function.name, "arguments": call.function.arguments}),
+                );
+            }
+            match close.consuming().into_iter().next() {
+                Some(close) => {
+                    for call in plain {
+                        text += &format!("{open}{}{close}", spaced(&call));
+                    }
+                }
+                None => text += &format!("{open}{}", spaced(&Value::Array(plain))),
+            }
+            m.content = Some(text);
+        }
+        out
+    }
+
+    /// Whether `prompt` already opened the thinking block.
+    pub fn starts_thinking(&self, prompt: &str) -> bool {
+        matches!(
+            &self.thinking,
+            Some(BlockSpec { open: Opener::Literal(opens), .. })
+                if opens.iter().any(|s| {
+                    prompt.ends_with(s.as_str())
+                        || prompt.trim_end_matches('\n').ends_with(s.as_str())
+                })
+        )
+    }
+
+    /// Parses a complete raw reply at once.
+    pub fn parse(&self, text: &str, parse_tools: bool, in_thinking: bool) -> ParsedResponse {
+        let mut stream = self.stream(parse_tools, in_thinking);
+        let mut events = Vec::new();
+        stream.push(text, &mut events);
+        stream.finish(&mut events);
+        let mut out = ParsedResponse::default();
+        let mut open: Option<(Option<String>, String, String, String)> = None;
+        for event in events {
+            match event {
+                ResponseEvent::Content(s) => out.content.push_str(&s),
+                ResponseEvent::Reasoning(s) => out.reasoning.push_str(&s),
+                ResponseEvent::ToolCall(tc) => out.tool_calls.push(tc),
+                ResponseEvent::ToolCallStart { id, kind, name } => {
+                    open = Some((id, kind, name, String::new()));
+                }
+                ResponseEvent::ToolCallArgs(frag) => {
+                    if let Some((_, _, _, args)) = &mut open {
+                        args.push_str(&frag);
+                    }
+                }
+                ResponseEvent::ToolCallEnd => {
+                    if let Some((id, kind, name, raw)) = open.take() {
+                        let arguments = if raw.trim().is_empty() {
+                            Value::Object(Map::new())
+                        } else {
+                            serde_json::from_str(&raw).unwrap_or(Value::String(raw))
+                        };
+                        out.tool_calls.push(ToolCall {
+                            id,
+                            kind,
+                            function: FunctionCall { name, arguments },
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+}

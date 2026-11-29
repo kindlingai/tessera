@@ -50,12 +50,8 @@ fn mx8_defs(
     y_io: MxIo,
     o_io: MxIo,
 ) -> Vec<(&'static str, usize)> {
-    let mut base = vec![("PRE_ONLY_MX8", 1)];
-    if let Some((name, val)) = blk {
-        base.push((name, val as usize));
-    }
     let mut defs = io_defs(
-        base,
+        blk.map(|(name, val)| (name, val as usize)),
         x_io == MxIo::Bf16,
         y_io == MxIo::Bf16,
         o_io == MxIo::Bf16,
@@ -82,7 +78,7 @@ fn mx8_defs(
     emits = f32_only,
     needs = mx8_prep_needs(),
     order = Order::PerConfig,
-    source = prefill_source_with(
+    source = mx8_source_with(
         "tessera_mm_mxfp8_prep",
         mx8_defs(
             self.min_blocks.map(|v| ("MM_PREP_BLK", v)),
@@ -111,13 +107,8 @@ fn mx8_prep_accepts(p: &Mxfp8Prep, _: usize, form: &dyn Stored) -> bool {
 
 fn mx8_prep_needs() -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: 0,
-        group_threads: 256,
-        compiler: true,
-        lacks: CUDA_LACKS,
         mxfp8_tile: true,
-        ..Needs::default()
+        ..needs(Backend::Cuda, 0, 256)
     }
 }
 
@@ -153,7 +144,7 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     emits = mx8_mm_emits,
     needs = mx8_mm_needs(self),
     order = Order::PerConfig,
-    source = prefill_source_with(
+    source = mx8_source_with(
         if self.ks > 1 {
             "tessera_mm_mxfp8_mx8_sk"
         } else {
@@ -216,14 +207,9 @@ fn mx8_mm_emits(k: &Mxfp8Mx8, form: &dyn Stored) -> bool {
 
 fn mx8_mm_needs(k: &Mxfp8Mx8) -> Needs {
     Needs {
-        lanes: 32,
-        group_bytes: 0,
         dynamic_shared: if k.x_mx8 { MX8_SMEM_IX } else { MX8_SMEM },
-        group_threads: 256,
-        compiler: true,
-        lacks: CUDA_LACKS,
         mxfp8_tile: true,
-        ..Needs::default()
+        ..needs(Backend::Cuda, 0, 256)
     }
 }
 
@@ -289,7 +275,7 @@ fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
     emits = mx8_red_emits,
     needs = mx8_prep_needs(),
     order = Order::PerConfig,
-    source = prefill_source_with(
+    source = mx8_source_with(
         "tessera_mm_reduce_mx8",
         mx8_defs(
             self.min_blocks.map(|v| ("MM_PREP_BLK", v)),

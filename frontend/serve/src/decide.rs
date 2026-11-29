@@ -5,7 +5,7 @@ use crate::wire::{self, Bag, Bagged, Refusal, refuse};
 use crate::{Model, Slot, reply};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tessera_bundle::Message;
+use tessera_chat::Message;
 use tessera_tasks::api::{Read, Tokens};
 
 /// The alternative count limit per question.
@@ -362,7 +362,7 @@ fn decide(model: &Model, body: &[u8]) -> Result<Value, Refusal> {
     let score = score.ok_or_else(|| refuse(404, "the model does not score labels", None))?;
     let (questions, laid) = layout(model, wire::fields(model, body)?)?;
     let scores = score.score(laid.tokens, laid.reads);
-    let scores = scores.map_err(|e| refuse(503, e.to_string(), None))?;
+    let scores = scores.map_err(|e| refuse(500, e.to_string(), None))?;
     let mut got = vec![Value::Null; questions.len()];
     for (&i, logits) in laid.order.iter().zip(&scores) {
         got[i] = answer(&questions[i], logits);

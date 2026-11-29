@@ -30,6 +30,7 @@ repository = "https://github.com/kindlingai/tessera"
 # Every crate here, so members name each other without paths.
 [workspace.dependencies]
 tessera-calibrate = { path = "tools/calibrate" }
+tessera-chat = { path = "frontend/chat" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
 tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }
@@ -71,6 +72,7 @@ tessera-parity = { path = "tools/parity" }
 tessera-run = { path = "engine/plan/run" }
 tessera-serve = { path = "frontend/serve" }
 tessera-sim = { path = "engine/plan/sim" }
+tessera-steps = { path = "engine/plan/steps" }
 tessera-work = { path = "engine/gpu/work" }
 tessera-tasks = { path = "frontend/tasks" }
 tessera-task-derive = { path = "frontend/task-derive" }

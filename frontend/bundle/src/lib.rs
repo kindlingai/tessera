@@ -1,21 +1,15 @@
-//! A Hugging Face model directory: graph, weights, tokenizer, template.
+//! A Hugging Face model directory: graph, weights, tokenizer, chat config.
 
 mod arch;
-mod decoder;
 pub mod dflash;
 #[cfg(test)]
 mod dflash_test;
-pub mod encoder;
 #[cfg(test)]
 mod exlr8_test;
-pub mod flux2;
-mod gemma4;
+pub mod family;
 mod gguf;
 #[cfg(test)]
 mod gguf_test;
-pub mod hy4;
-mod inkling2;
-pub mod mla;
 pub mod mtp;
 #[cfg(test)]
 mod mtp_test;
@@ -23,30 +17,19 @@ pub mod names;
 #[cfg(test)]
 mod names_test;
 pub mod parts;
-pub mod qwen35;
-mod qwen3_vl;
-pub mod qwen4_exp;
 pub(crate) mod repack;
 #[cfg(test)]
 mod repack_test;
-mod response;
-pub mod spacy;
 pub mod sprite;
 pub mod taps;
-mod template;
-#[cfg(test)]
-mod template_test;
 pub mod tokenize;
-pub mod vae;
 
 pub use arch::architectures;
-pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream};
-pub use template::{FunctionCall, Message, RenderOptions, Template, ToolCall};
 
 use names::Rule;
 use serde::Deserialize;
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tessera_checkpoint::{Offer, Stored};
 use tessera_engine::decoder::Config;
 use tessera_engine::form::{F32_FORM, Load, named};
@@ -160,15 +143,31 @@ pub struct Bundle {
     /// Forms packed in the file, when any are.
     pub pins: Option<Pins>,
     pub tokenizer: Hf,
-    pub template: Option<Template>,
-    /// Response parser from `tokenizer_config.json`, if declared.
-    pub response: Option<ResponseParser>,
+    pub chat: Option<ChatConfig>,
     /// Ids that end an answer.
     pub stop: Vec<u32>,
     /// Model `config.json` with recipe overrides applied.
     pub config: Option<String>,
     /// Host PLE table config, when needed.
     pub ple: Option<PleConfig>,
+}
+
+/// `tokenizer_config.json` text and its folder.
+pub struct ChatConfig {
+    pub dir: PathBuf,
+    pub text: String,
+}
+
+impl ChatConfig {
+    /// The end token, when a chat template is also given.
+    fn eos_token(&self) -> Result<Option<String>, Failure> {
+        let config: serde_json::Value = serde_json::from_str(&self.text)?;
+        let templated = config.get("chat_template").is_some_and(|t| !t.is_null())
+            || self.dir.join("chat_template.jinja").is_file();
+        let eos = &config["eos_token"];
+        let eos = eos.as_str().or_else(|| eos["content"].as_str());
+        Ok(eos.filter(|_| templated).map(str::to_owned))
+    }
 }
 
 /// Config values a recipe sets, by the file they override.
@@ -700,22 +699,6 @@ pub fn forward(
     forward(arch, &arch::Ask::plain(dir, sizes, overrides, &json))
 }
 
-/// `own`, else the built-in format `template` writes.
-pub(crate) fn respond(
-    template: &mut Option<Template>,
-    own: Option<ResponseParser>,
-) -> Result<Option<ResponseParser>, Box<dyn Error + Send + Sync>> {
-    let response = match (own, template.as_ref()) {
-        (None, Some(chat)) => ResponseParser::builtin(chat)?,
-        (own, _) => own,
-    };
-    if let (Some(chat), Some(prompt)) = (template, response.as_ref().and_then(|r| r.tool_prompt()))
-    {
-        chat.with_tool_prompt(prompt)?;
-    }
-    Ok(response)
-}
-
 /// The graph and weights with `dir`'s tokenizer, template, stops.
 fn dressed(
     dir: &Path,
@@ -726,9 +709,10 @@ fn dressed(
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
     let tokenizer = Hf::open(&dir.join("tokenizer.json"))?;
     let tok_cfg = overrides.merged("tokenizer_config.json", &dir.join("tokenizer_config.json"))?;
-    let mut template = Template::from_config(dir, &tok_cfg)?;
-    let own = ResponseParser::from_config(&tok_cfg)?;
-    let response = respond(&mut template, own)?;
+    let chat = ChatConfig {
+        dir: dir.to_owned(),
+        text: tok_cfg,
+    };
     let mut stop = match std::fs::read_to_string(dir.join("generation_config.json")) {
         Ok(text) => match serde_json::from_str::<Generation>(&text)?.eos_token_id {
             Some(Ids::One(id)) => vec![id],
@@ -739,7 +723,7 @@ fn dressed(
     };
     // Without `generation_config.json`, stop on the config's end token.
     if stop.is_empty()
-        && let Some(id) = template.as_ref().and_then(|t| tokenizer.id(t.eos_token()?))
+        && let Some(id) = chat.eos_token()?.and_then(|t| tokenizer.id(&t))
     {
         stop.push(id);
     }
@@ -748,8 +732,7 @@ fn dressed(
         weights,
         pins: Some(pins),
         tokenizer,
-        template,
-        response,
+        chat: Some(chat),
         stop,
         config,
         ple,

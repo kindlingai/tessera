@@ -1,10 +1,10 @@
 //! Shared epilogue matching, split-K divisor, matmul site, and GEMV helpers.
 
-use super::{CUDA_LACKS, THREADS};
+use super::{Backend, THREADS, needs};
 use tessera_graph::{Act, Op, Stage};
 use tessera_linear::Dense;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree};
+use tessera_lower::{Arg, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree};
 
 /// One thread's trip. Bf16 widens with one integer op.
 pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops {
@@ -19,17 +19,17 @@ pub(crate) fn trip(float: usize, int: usize, loads: usize, bytes: usize) -> Ops 
 }
 
 pub(crate) fn cuda_needs(group_bytes: usize) -> Needs {
-    Needs {
-        lanes: 32,
-        group_bytes,
-        group_threads: THREADS,
-        compiler: true,
-        lacks: CUDA_LACKS,
-        ..Needs::default()
-    }
+    needs(Backend::Cuda, group_bytes, THREADS)
 }
 
 pub(crate) use tessera_device::io_defs;
+
+pub(crate) fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs {
+    Needs {
+        tile,
+        ..needs(Backend::Rocm, group_bytes, group_threads)
+    }
+}
 
 pub(crate) fn x_accepts(x_bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if x_bf16 { "bf16" } else { "f32" }
@@ -593,14 +593,4 @@ pub(crate) fn gemv_epilogue(tree: &Tree, mut at: T) -> Option<(T, u32, f32, f32)
         (a, at) = (s, tree.node(at).args[0]);
     }
     (mode == 0 || !tree.root(at)).then_some((at, mode, a, b))
-}
-
-pub(crate) type GemvCheck = fn(&Tree, T, u32, f32, f32) -> Option<Result<Vec<Draft>, String>>;
-
-pub(crate) fn gemv_propose(tree: &Tree, at: T, check: GemvCheck) -> Option<Vec<Draft>> {
-    if tree.node(at).form.name() != "f32" {
-        return None;
-    }
-    let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
-    check(tree, mat, mode, a, b)?.ok()
 }
