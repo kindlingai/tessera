@@ -2,7 +2,7 @@
 
 pub use crate::layout::{
     EPI_ADD, EPI_BIAS, EPI_BIAS_ADD, EPI_BIAS_BF16, EPI_CODE_MASK, EPI_GELU, EPI_GELU_TANH,
-    EPI_MUL, EPI_NONE, EPI_ROT_OUT, EPI_SILU, EPI_SILU_MUL, EPI_SLOT_SHIFT,
+    EPI_MUL, EPI_ROT_OUT, EPI_SILU, EPI_SILU_MUL, EPI_SLOT_SHIFT,
 };
 
 /// The epilogue code in the low bits of `mode`.
