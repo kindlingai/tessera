@@ -275,9 +275,10 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
     let step = match k.kind {
         GemvKind::Bf16 | GemvKind::Bf16R2 => 256.0,
         GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => (k.warps * 256) as f64,
+        GemvKind::Bf16R4 => 2048.0,
         GemvKind::F32 => 128.0,
         GemvKind::F32Narrow => (k.warps * 128) as f64,
-        GemvKind::Bf16R4 | GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::Q4_0 => 1024.0,
+        GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::Q4_0 => 1024.0,
     };
     let trips = k.k as f64 / step;
     let spec = k.spec();
@@ -379,7 +380,7 @@ fn rocm_kind(
     let kind = match tree.node(w).form.name() {
         "bf16" if k.is_multiple_of(8) && n <= 128 && k >= 1024 => GemvKind::Bf16Narrow,
         "bf16" if k.is_multiple_of(8) && n <= 512 && k >= 1024 => GemvKind::Bf16Narrow4,
-        "bf16" if k.is_multiple_of(8) && k >= 1024 && n <= 8192 => GemvKind::Bf16R4,
+        "bf16" if k.is_multiple_of(8) && k >= 1024 && n <= 4096 => GemvKind::Bf16R4,
         "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 2048 => GemvKind::Bf16R2,
         "bf16" if k.is_multiple_of(8) => GemvKind::Bf16,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
