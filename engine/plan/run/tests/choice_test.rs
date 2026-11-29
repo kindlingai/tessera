@@ -2,7 +2,7 @@
 
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, Graph, Stage, TensorType};
-use tessera_lower::form::{F32_FORM, named};
+use tessera_lower::form::named;
 use tessera_lower::kernels::Map;
 use tessera_lower::{
     Device, Draft, Kernel, Launch, Limits, Needs, Plan, Platform, Propose, Rule, Shape, Step, T,
@@ -10,7 +10,7 @@ use tessera_lower::{
 };
 use tessera_lower::{Pins, Term, sites};
 use tessera_run::testing::host;
-use tessera_trace::{EntryKind, Model, Port, Role};
+use tessera_trace::{EntryKind, Model, Port, Role, Vector, Weights, declare};
 
 /// A map stand-in with its own cost.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -505,11 +505,23 @@ fn sites_separate_layers() {
     assert!(ka.contains("made_a") && kb.contains("made_b"));
 }
 
+#[derive(Weights)]
+struct One {
+    #[shape(Hidden)]
+    w: Vector,
+}
+
 #[test]
-fn host_decodes_heavy_weights() {
-    let k4 = named("trellis_k4").unwrap();
-    let pins = Pins::all(F32_FORM).pin("w*", k4);
-    let stored = Device::guess(&host()).pinned(pins).stored_pins();
-    assert_eq!(stored.form(&[]).name(), "f32");
-    assert_eq!(stored.named[0].1.name(), "bf16");
+fn host_widens_fitting_weights() {
+    let m = Model::new(vec![Dim::fixed(Hidden, 16)]);
+    let w: One = declare(&m);
+    let (role, ty) = (Role::Logits, TensorType::new([Hidden], DType::F32));
+    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
+    let g = m.finish([(role, &x.mul_vector(&w.w))]);
+    let pins = Pins::all(named("trellis_k4").unwrap());
+    let mut device = Device::guess(&host()).pinned(pins);
+    let form = |d: &Device| d.stored_pins(&g, &[]).form(&g.weights[0].path).name();
+    assert_eq!(form(&device), "bf16");
+    device.platform.memory = 31; // 16 bf16 values need 32 bytes.
+    assert_eq!(form(&device), "trellis_k4");
 }
