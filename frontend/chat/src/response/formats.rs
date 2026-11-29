@@ -1,5 +1,6 @@
 //! Built-in `response_template`s, and the block markers of any.
 
+use super::call::json_wrapper_keys;
 use super::{BlockSpec, Body, Opener, ResponseParser};
 use crate::template::Template;
 use std::error::Error;
@@ -23,6 +24,7 @@ macro_rules! formats {
 
 /// Most specific first: a longer marker set wins.
 const FORMATS: &[Format] = formats! {
+    "inkling2";
     "gemma4";
     "deepseek";
     "granite";
@@ -88,7 +90,29 @@ impl ResponseParser {
             return Some(format!("{outer}{}", tmpl.replace("{name}", name)));
         }
         match &block.open {
-            Opener::Pattern { prefix, regex } if !prefix.is_empty() => {
+            Opener::Pattern {
+                opt_prefix,
+                prefix,
+                regex,
+            } if !prefix.is_empty() => {
+                if let Some((name_key, args_key)) = json_wrapper_keys(block.transform.as_ref())
+                    && matches!(block.body, Body::Json(_))
+                {
+                    let open = opt_prefix
+                        .as_deref()
+                        .map(|opt| format!("{opt}{name}{prefix}"))
+                        .filter(|c| matches!(block.open.strip(c), Some((_, r)) if r.is_empty()))
+                        .or_else(|| {
+                            matches!(block.open.strip(prefix), Some((_, r)) if r.is_empty())
+                                .then(|| prefix.clone())
+                        });
+                    if let Some(open) = open {
+                        let nk = serde_json::to_string(name_key).ok()?;
+                        let ak = serde_json::to_string(args_key).ok()?;
+                        let quoted = serde_json::to_string(name).ok()?;
+                        return Some(format!("{outer}{open}{{{nk}:{quoted},{ak}:"));
+                    }
+                }
                 let cand = if prefix.ends_with("<function=") {
                     format!("{prefix}{name}>")
                 } else if regex.as_str().contains("<function=(?P<name>") {
@@ -104,10 +128,11 @@ impl ResponseParser {
             }
             Opener::Literal(opens) if matches!(block.body, Body::Json(_)) => {
                 let open = opens.first()?;
+                let (name_key, args_key) = json_wrapper_keys(block.transform.as_ref())?;
+                let nk = serde_json::to_string(name_key).ok()?;
+                let ak = serde_json::to_string(args_key).ok()?;
                 let quoted = serde_json::to_string(name).ok()?;
-                Some(format!(
-                    "{outer}{open}{{\"name\": {quoted}, \"arguments\": "
-                ))
+                Some(format!("{outer}{open}{{{nk}: {quoted}, {ak}: "))
             }
             _ => None,
         }

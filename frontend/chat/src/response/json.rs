@@ -480,6 +480,40 @@ pub(super) fn is_json_number_prefix(t: &str) -> bool {
     b[i..].iter().all(u8::is_ascii_whitespace)
 }
 
+pub(super) enum QuotedScan {
+    Done(String, usize),
+    Wait,
+    Invalid,
+}
+
+pub(super) fn scan_quoted(src: &str, start: usize) -> QuotedScan {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return QuotedScan::Invalid;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                return match serde_json::from_str::<String>(&src[start..=i]) {
+                    Ok(s) => QuotedScan::Done(s, i + 1),
+                    Err(_) => QuotedScan::Invalid,
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    QuotedScan::Wait
+}
+
+pub(super) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
 pub(super) fn is_json_start(b: u8) -> bool {
     matches!(
         b,
@@ -536,8 +570,8 @@ pub(super) enum HeaderScan {
     },
 }
 
-/// Scans a literal JSON object header up to `"arguments": {`.
-pub(super) fn scan_json_header(src: &str) -> HeaderScan {
+/// Scans a JSON wrapper object up to `"<args_key>": {`.
+pub(super) fn scan_json_header(src: &str, name_key: &str, args_key: &str) -> HeaderScan {
     let bytes = src.as_bytes();
     let mut pos = skip_ws(bytes, 0);
     if pos >= bytes.len() {
@@ -574,7 +608,7 @@ pub(super) fn scan_json_header(src: &str) -> HeaderScan {
         if pos >= bytes.len() {
             return HeaderScan::Wait;
         }
-        if key == "arguments" {
+        if key == args_key {
             if bytes[pos] == b'{'
                 && let Some(name) = name
             {
@@ -592,11 +626,14 @@ pub(super) fn scan_json_header(src: &str) -> HeaderScan {
             QuotedScan::Wait => return HeaderScan::Wait,
             QuotedScan::Invalid => return HeaderScan::Fallback,
         };
-        match key.as_str() {
-            "name" => name = Some(val),
-            "id" => id = Some(val),
-            "type" => kind = val,
-            _ => return HeaderScan::Fallback,
+        if key == name_key {
+            name = Some(val);
+        } else if key == "id" {
+            id = Some(val);
+        } else if key == "type" {
+            kind = val;
+        } else {
+            return HeaderScan::Fallback;
         }
         pos = skip_ws(bytes, next);
         if pos >= bytes.len() {
@@ -608,38 +645,4 @@ pub(super) fn scan_json_header(src: &str) -> HeaderScan {
             return HeaderScan::Fallback;
         }
     }
-}
-
-enum QuotedScan {
-    Done(String, usize),
-    Wait,
-    Invalid,
-}
-
-fn scan_quoted(src: &str, start: usize) -> QuotedScan {
-    let bytes = src.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return QuotedScan::Invalid;
-    }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => {
-                return match serde_json::from_str::<String>(&src[start..=i]) {
-                    Ok(s) => QuotedScan::Done(s, i + 1),
-                    Err(_) => QuotedScan::Invalid,
-                };
-            }
-            _ => i += 1,
-        }
-    }
-    QuotedScan::Wait
-}
-
-fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    pos
 }

@@ -22,18 +22,34 @@ pub(super) fn parse_tool(spec: &BlockSpec, text: &str, body_end: usize) -> Optio
     }
 }
 
+/// The name inside a whole-string `{name}`.
+fn placeholder(s: &str) -> Option<&str> {
+    s.strip_prefix('{')?.strip_suffix('}')
+}
+
 /// `s`, or the capture that `{name}` names, if present.
 fn fill<'a>(s: &'a str, captures: &'a Captures) -> Option<&'a str> {
-    match s.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+    match placeholder(s) {
         Some(key) => captures.get(key).map(String::as_str),
         None => Some(s),
     }
 }
 
+fn resolve_path(root: &Value, path: &str) -> Option<Value> {
+    let mut cur = root;
+    for seg in path.split('.') {
+        cur = cur.get(seg)?;
+    }
+    Some(cur.clone())
+}
+
 fn apply_transform(tmpl: &Value, captures: &Captures, content: &Value) -> Value {
     match tmpl {
         Value::String(s) if s == "{content}" => content.clone(),
-        Value::String(s) => Value::String(fill(s, captures).unwrap_or(s).to_string()),
+        Value::String(s) => match placeholder(s).and_then(|k| k.strip_prefix("content.")) {
+            Some(path) => resolve_path(content, path).unwrap_or(Value::Null),
+            None => Value::String(fill(s, captures).unwrap_or(s).to_string()),
+        },
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -52,16 +68,21 @@ fn apply_transform(tmpl: &Value, captures: &Captures, content: &Value) -> Value 
     }
 }
 
+/// The `function` object of a call, or the call itself.
+fn function(obj: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    match obj.get("function") {
+        Some(Value::Object(inner)) => Some(inner),
+        None => Some(obj),
+        _ => None,
+    }
+}
+
 /// A call's id, kind, name and function object.
 type Head<'a> = (Option<String>, String, String, &'a Map<String, Value>);
 
 /// The call fields of `obj`, each string read by `read`.
 fn head(obj: &Map<String, Value>, read: impl Fn(&Value) -> Option<String>) -> Option<Head<'_>> {
-    let func = match obj.get("function") {
-        Some(Value::Object(inner)) => inner,
-        None => obj,
-        _ => return None,
-    };
+    let func = function(obj)?;
     let name = read(func.get("name")?)?;
     let id = obj.get("id").and_then(&read);
     let kind = obj.get("type").and_then(&read);
@@ -101,4 +122,30 @@ pub(super) fn transform_meta(
         return None;
     }
     Some((id, kind, name))
+}
+
+/// Field names `(name, arguments)` for a JSON-wrapped tool call.
+pub(super) fn json_wrapper_keys(tmpl: Option<&Value>) -> Option<(&str, &str)> {
+    let Some(tmpl) = tmpl else {
+        return Some(("name", "arguments"));
+    };
+    let obj = tmpl.as_object()?;
+    let func = function(obj)?;
+    if obj.get("id").is_some() {
+        return None;
+    }
+    if obj
+        .get("type")
+        .is_some_and(|v| v.as_str() != Some("function"))
+    {
+        return None;
+    }
+    let name_key = content_field(func.get("name")?.as_str()?)?;
+    let args_key = content_field(func.get("arguments")?.as_str()?)?;
+    Some((name_key, args_key))
+}
+
+fn content_field(s: &str) -> Option<&str> {
+    let field = placeholder(s)?.strip_prefix("content.")?;
+    (!field.is_empty() && !field.contains('.')).then_some(field)
 }

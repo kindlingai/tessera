@@ -129,6 +129,23 @@ pub(super) fn parse_literal_closers(pat: &str) -> Option<Vec<Closer>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Splits an optional leading `(?:...)?` prefix from `pat`.
+pub(super) fn split_opt_prefix(pat: &str) -> (Option<String>, String) {
+    let prefix = literal_prefix(pat);
+    if !prefix.is_empty() {
+        return (None, prefix);
+    }
+    if pat.starts_with("(?:")
+        && let Some(end) = matching_paren(pat, 0)
+        && pat.as_bytes().get(end + 1) == Some(&b'?')
+    {
+        let opt = literal_prefix(&pat[3..end]);
+        let req = literal_prefix(&pat[end + 2..]);
+        return ((!opt.is_empty()).then_some(opt), req);
+    }
+    (None, String::new())
+}
+
 fn strip_group(mut s: &str) -> &str {
     while s.starts_with("(?:") && matching_paren(s, 0) == Some(s.len() - 1) {
         s = &s[3..s.len() - 1];

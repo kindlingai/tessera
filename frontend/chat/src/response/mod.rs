@@ -53,6 +53,7 @@ pub struct ParsedResponse {
 #[derive(Clone)]
 pub struct ResponseParser {
     thinking: Option<BlockSpec>,
+    content: Option<BlockSpec>,
     tool_calls: Option<BlockSpec>,
     content_close: Closers,
     tool_prompt: Option<String>,

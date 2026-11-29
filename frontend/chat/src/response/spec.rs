@@ -1,9 +1,9 @@
 //! The `response_template` schema and its compiled blocks.
 
 use super::ResponseParser;
-use super::closer::Closers;
+use super::closer::{Closers, tail_hold};
 use super::json::parse_json;
-use super::pattern::{TagDelims, literal_prefix};
+use super::pattern::{TagDelims, split_opt_prefix};
 use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -71,6 +71,7 @@ pub(super) enum Opener {
     /// Any one of these strings.
     Literal(Vec<String>),
     Pattern {
+        opt_prefix: Option<String>,
         prefix: String,
         regex: Regex,
     },
@@ -82,9 +83,13 @@ impl Opener {
         pattern: Option<String>,
     ) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
         if let Some(pat) = pattern {
-            let prefix = literal_prefix(&pat);
+            let (opt_prefix, prefix) = split_opt_prefix(&pat);
             let regex = Regex::new(&pat)?;
-            return Ok(Some(Opener::Pattern { prefix, regex }));
+            return Ok(Some(Opener::Pattern {
+                opt_prefix,
+                prefix,
+                regex,
+            }));
         }
         let mut opens = open.map(Strings::list).unwrap_or_default();
         opens.retain(|s| !s.is_empty());
@@ -102,11 +107,46 @@ impl Opener {
     pub(super) fn find(&self, text: &str) -> Option<(usize, usize)> {
         match self {
             Opener::Literal(opens) => find_literal(text, opens),
-            Opener::Pattern { prefix, .. } if !prefix.is_empty() => {
-                text.find(prefix.as_str()).map(|at| (at, 0))
-            }
+            Opener::Pattern {
+                opt_prefix: None,
+                prefix,
+                ..
+            } if !prefix.is_empty() => text.find(prefix.as_str()).map(|at| (at, 0)),
             Opener::Pattern { regex, .. } => {
                 regex.find(text).ok().flatten().map(|m| (m.start(), 0))
+            }
+        }
+    }
+
+    /// Trailing bytes held to match this opener across chunks.
+    pub(super) fn hold(&self, buf: &str) -> usize {
+        match self {
+            Opener::Literal(opens) => {
+                let needles: Vec<&str> = opens.iter().map(String::as_str).collect();
+                tail_hold(buf, &needles)
+            }
+            Opener::Pattern {
+                opt_prefix, prefix, ..
+            } => {
+                let mut needles = Vec::new();
+                if !prefix.is_empty() {
+                    needles.push(prefix.as_str());
+                }
+                if let Some(opt) = opt_prefix {
+                    needles.push(opt.as_str());
+                }
+                let mut keep = tail_hold(buf, &needles);
+                if let Some(opt) = opt_prefix {
+                    if let Some(at) = buf.rfind(opt.as_str()) {
+                        keep = keep.max(buf.len() - at);
+                    }
+                    if !prefix.is_empty()
+                        && let Some(at) = buf.rfind(prefix.as_str())
+                    {
+                        keep = keep.max(buf.len() - at);
+                    }
+                }
+                keep
             }
         }
     }
@@ -119,9 +159,11 @@ impl Opener {
                 .iter()
                 .find(|s| text.starts_with(s.as_str()))
                 .map_or(floor, String::len),
-            Opener::Pattern { prefix, .. } if !prefix.is_empty() && text.starts_with(prefix) => {
-                prefix.len()
-            }
+            Opener::Pattern {
+                opt_prefix: None,
+                prefix,
+                ..
+            } if !prefix.is_empty() && text.starts_with(prefix) => prefix.len(),
             Opener::Pattern { .. } => floor,
         }
     }
@@ -238,6 +280,7 @@ impl ResponseParser {
         template: ResponseTemplate,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let mut thinking = None;
+        let mut content = None;
         let mut tool_calls = None;
         let mut content_close = Closers::empty();
         for (name, spec) in template.fields {
@@ -250,7 +293,19 @@ impl ResponseParser {
                 .collect();
             let close = Closers::compile(raw_close, spec.close_pattern)?;
             if name == "content" {
-                content_close = close;
+                match Opener::compile(spec.open, spec.open_pattern)? {
+                    Some(open) => {
+                        content = Some(BlockSpec {
+                            open,
+                            close,
+                            body: Body::Text,
+                            transform: None,
+                            outer: None,
+                            call_prefix: None,
+                        });
+                    }
+                    None => content_close = close,
+                }
                 continue;
             }
             let Some(open) = Opener::compile(spec.open, spec.open_pattern)? else {
@@ -272,6 +327,7 @@ impl ResponseParser {
         }
         Ok(Self {
             thinking,
+            content,
             tool_calls,
             content_close,
             tool_prompt: template.tool_prompt,
@@ -279,7 +335,7 @@ impl ResponseParser {
     }
 }
 
-fn find_literal(text: &str, literals: &[String]) -> Option<(usize, usize)> {
+pub(super) fn find_literal(text: &str, literals: &[String]) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize)> = None;
     for s in literals {
         if let Some(at) = text.find(s.as_str())
