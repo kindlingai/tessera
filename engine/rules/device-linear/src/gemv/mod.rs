@@ -37,13 +37,15 @@ enum GemvKind {
     F32Narrow,
     Mxfp8,
     Int4,
+    /// RDNA 3/3.5 only: GGUF Q4_0 blocks.
+    Q4_0,
 }
 
 impl GemvKind {
     fn is_bf16(self) -> bool {
         !matches!(
             self,
-            GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::F32 | GemvKind::F32Narrow
+            GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::Q4_0 | GemvKind::F32 | GemvKind::F32Narrow
         )
     }
 }
@@ -140,9 +142,17 @@ fn spec(rocm: bool, kind: GemvKind, n: usize, warps: usize) -> Spec {
             let trip = rocm_trip(4.0, 0.0, 0.0, 0.0);
             (entry, "rocm_gemv_f32", smem, groups, trip)
         }
-        (true, Int4) => (
-            "rocm_gemv_int4",
-            "rocm_gemv_int4_g32",
+        (_, Int4 | Q4_0) => (
+            if kind == Q4_0 {
+                "rocm_gemv_q4_0"
+            } else {
+                "rocm_gemv_int4"
+            },
+            if kind == Q4_0 {
+                "rocm_gemv_q4_0"
+            } else {
+                "rocm_gemv_int4_g32"
+            },
             2 * 144 * 4,
             n.div_ceil(16),
             rocm_trip(32.0, 32.0, 16.0, 0.0),
@@ -267,7 +277,7 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
         GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => (k.warps * 256) as f64,
         GemvKind::F32 => 128.0,
         GemvKind::F32Narrow => (k.warps * 128) as f64,
-        GemvKind::Bf16R4 | GemvKind::Mxfp8 | GemvKind::Int4 => 1024.0,
+        GemvKind::Bf16R4 | GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::Q4_0 => 1024.0,
     };
     let trips = k.k as f64 / step;
     let spec = k.spec();
@@ -378,12 +388,14 @@ fn rocm_kind(
         "f32" => return Some(Err(format!("k={k} is not a multiple of 4 for f32"))),
         "int4_g32" if k.is_multiple_of(32) => GemvKind::Int4,
         "int4_g32" => return Some(Err(format!("k={k} is not a multiple of 32 for int4_g32"))),
+        "q4_0" if k.is_multiple_of(32) => GemvKind::Q4_0,
+        "q4_0" => return Some(Err(format!("k={k} is not a multiple of 32 for q4_0"))),
         "mxfp8" if mode == 0 && k.is_multiple_of(32) => GemvKind::Mxfp8,
         "mxfp8" if mode != 0 => return None,
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 32 for mxfp8"))),
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports f32, bf16, int4_g32, mxfp8)"
+                "weight form {other} (supports f32, bf16, int4_g32, q4_0, mxfp8)"
             )));
         }
     };
