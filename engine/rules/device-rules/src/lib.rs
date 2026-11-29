@@ -14,7 +14,7 @@ mod topk;
 #[cfg(test)]
 mod topk_test;
 
-pub use attn_res::attn_res_rocm_source;
+pub use attn_res::{attn_res_cuda_source, attn_res_rocm_source};
 pub use packed::{packed_cuda_source, packed_rocm_source};
 pub use rocm_decode::rocm_decode_source;
 pub use rocm_gate::rocm_gate_source;
