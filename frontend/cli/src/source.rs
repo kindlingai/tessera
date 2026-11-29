@@ -72,11 +72,11 @@ pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
 }
 
 /// Catalog family `name`'s first pick that fits this machine.
-pub fn choose(name: &str) -> Result<&'static Pick, Stop> {
+pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
     let none = || Stop::Failed(format!("{name:?} is not in the model catalog"));
     let family = Catalog::current().find(name).ok_or_else(none)?;
     let available = crate::size::available();
-    let version = env!("CARGO_PKG_VERSION");
+    let version = release();
     family.pick(version, available).map_err(|miss| match miss {
         Miss::Memory(least) => Stop::Failed(format!(
             "{} needs {:.1} GB for its weights and this machine has {:.1} GB: \
@@ -86,10 +86,19 @@ pub fn choose(name: &str) -> Result<&'static Pick, Stop> {
             gb(available)
         )),
         Miss::Version => Stop::Failed(format!(
-            "{} needs a newer tesserax than {version}",
-            family.family
+            "{} has no pick that tesserax {} runs",
+            family.family,
+            env!("CARGO_PKG_VERSION")
         )),
     })
+}
+
+/// The version of a build the release tool never stamped.
+const UNSTAMPED: &str = "0.1.0";
+
+/// This build's release number. Unstamped builds skip version gates.
+fn release() -> Option<&'static str> {
+    Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
 }
 
 /// Bytes in decimal GB.
@@ -223,7 +232,7 @@ impl Source {
         let recipe = match recipe_side {
             Some(Origin::Recipe(src)) => Some(Recipe::open(src, cache.as_deref())?),
             Some(Origin::Builtin(name)) => Some(builtin(name).ok_or(Stop::Usage)??),
-            Some(Origin::Catalog(family)) => Some(choose(family)?.recipe.clone()),
+            Some(Origin::Catalog(family)) => Some(choose(family)?.1),
             _ => None,
         };
         let manifest = manifest.or_else(|| {

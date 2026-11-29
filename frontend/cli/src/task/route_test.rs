@@ -76,7 +76,7 @@ fn builtins_match_the_catalog() {
     let known = Catalog::embedded().unwrap();
     for recipe in catalog() {
         let family = known.find(&recipe.name).unwrap();
-        let pick = &family.picks[0].recipe;
+        let pick = &family.picks[0].recipe().unwrap();
         assert_eq!(pick.weights, recipe.weights, "{}", recipe.name);
         assert_eq!(pick.serve, recipe.serve, "{}", recipe.name);
         assert_eq!(pick.config, recipe.config, "{}", recipe.name);

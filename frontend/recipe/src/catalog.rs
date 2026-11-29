@@ -33,7 +33,8 @@ pub struct Family {
 /// One recipe, and what it needs.
 #[derive(Debug, Deserialize)]
 pub struct Pick {
-    pub recipe: Recipe,
+    /// Read by [`Pick::recipe`], so one unreadable pick skips alone.
+    recipe: serde_json::Value,
     pub needs: Needs,
     pub tested: Vec<String>,
 }
@@ -65,7 +66,7 @@ impl Catalog {
 
     /// Reads catalog `text`.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        serde_json::from_str(text).map_err(|e| Error::Http("catalog".into(), e.to_string()))
+        serde_json::from_str(text).map_err(|e| Error::Catalog(e.to_string()))
     }
 
     /// The published catalog, else the embedded one. Read once.
@@ -73,7 +74,10 @@ impl Catalog {
         static CURRENT: OnceLock<Catalog> = OnceLock::new();
         CURRENT.get_or_init(|| {
             let fetched = fetch(URL).and_then(|text| Self::parse(&text));
-            fetched.unwrap_or_else(|_| Self::embedded().expect("the embedded catalog reads"))
+            fetched.unwrap_or_else(|e| {
+                eprintln!("tesserax: {e}: using the catalog built into this binary");
+                Self::embedded().expect("the embedded catalog reads")
+            })
         })
     }
 
@@ -91,18 +95,28 @@ impl Catalog {
     }
 }
 
+impl Pick {
+    /// The recipe, read on demand.
+    pub fn recipe(&self) -> Result<Recipe, Error> {
+        Recipe::deserialize(&self.recipe).map_err(|e| Error::Catalog(e.to_string()))
+    }
+}
+
 impl Family {
-    /// The first pick `version` runs that `bytes` hold.
-    pub fn pick(&self, version: &str, bytes: u64) -> Result<&Pick, Miss> {
+    /// The first readable pick that fits. `None` ignores gates.
+    pub fn pick(&self, version: Option<&str>, bytes: u64) -> Result<(&Pick, Recipe), Miss> {
         let mut least: Option<u64> = None;
         for pick in &self.picks {
-            if !pick.needs.runs_on(version) {
+            if !version.is_none_or(|v| pick.needs.runs_on(v)) {
                 continue;
             }
-            if pick.needs.bytes <= bytes {
-                return Ok(pick);
+            if pick.needs.bytes > bytes {
+                least = Some(least.map_or(pick.needs.bytes, |l| l.min(pick.needs.bytes)));
+                continue;
             }
-            least = Some(least.map_or(pick.needs.bytes, |l| l.min(pick.needs.bytes)));
+            if let Ok(recipe) = pick.recipe() {
+                return Ok((pick, recipe));
+            }
         }
         least.map_or(Err(Miss::Version), |l| Err(Miss::Memory(l)))
     }

@@ -476,7 +476,7 @@ fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
     if !words.starts_with("hf:")
         && let Some(family) = Catalog::current().find(words)
     {
-        let pick = source::choose(&family.family)?;
+        let (pick, recipe) = source::choose(&family.family)?;
         let size = source::gb(pick.needs.bytes);
         let tested = match pick.tested.is_empty() {
             true => "no test on record".to_string(),
@@ -485,7 +485,7 @@ fn find(words: &str, token: Option<&str>) -> Result<Vec<String>, Stop> {
         eprintln!(
             "tesserax: {words:?} is {} from the model catalog: {} ({size:.1} GB, {tested})",
             family.family,
-            pick.recipe.weights.hf.as_deref().unwrap_or_default(),
+            recipe.weights.hf.as_deref().unwrap_or_default(),
         );
         return Ok(vec![
             "--recipe".into(),

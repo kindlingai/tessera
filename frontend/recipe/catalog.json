@@ -25,7 +25,7 @@
      "needs": {
       "bytes": 649609240,
       "arch": "eg2",
-      "tesserax": ">=0.1.0"
+      "tesserax": ">=0.4.8"
      },
      "tested": []
     }
@@ -69,7 +69,7 @@
      "needs": {
       "bytes": 15964212614,
       "arch": "flux2",
-      "tesserax": ">=0.1.0"
+      "tesserax": ">=0.4.8"
      },
      "tested": []
     }
@@ -101,7 +101,7 @@
      "needs": {
       "bytes": 5567248384,
       "arch": "gemma4",
-      "tesserax": ">=0.1.0"
+      "tesserax": ">=0.4.8"
      },
      "tested": []
     }
@@ -129,7 +129,7 @@
      "needs": {
       "bytes": 1503300328,
       "arch": "qwen3",
-      "tesserax": ">=0.1.0"
+      "tesserax": ">=0.4.8"
      },
      "tested": []
     }
@@ -159,7 +159,7 @@
      "needs": {
       "bytes": 55563006776,
       "arch": "qwen35",
-      "tesserax": ">=0.1.0"
+      "tesserax": ">=0.4.8"
      },
      "tested": []
     }

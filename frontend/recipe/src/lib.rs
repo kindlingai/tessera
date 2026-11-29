@@ -36,6 +36,8 @@ pub enum Error {
     Command(String, String),
     #[error("{0}: {1}")]
     Http(String, String),
+    #[error("model catalog: {0}")]
+    Catalog(String),
     #[error("weights need exactly one of path or hf")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]
