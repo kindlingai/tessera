@@ -284,6 +284,10 @@ impl Hooks for Engine {
         Engine::copy_state(self, slot, save)
     }
 
+    fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
+        Engine::seed_ple(self, slot, prefix);
+    }
+
     fn tap_width(&self) -> Option<usize> {
         self.taps
     }
