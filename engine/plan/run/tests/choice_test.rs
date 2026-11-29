@@ -2,12 +2,13 @@
 
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, Graph, Stage, TensorType};
+use tessera_lower::form::{F32_FORM, named};
 use tessera_lower::kernels::Map;
 use tessera_lower::{
     Device, Draft, Kernel, Launch, Limits, Needs, Plan, Platform, Propose, Rule, Shape, Step, T,
     Tree, explain, lower, select,
 };
-use tessera_lower::{Term, sites};
+use tessera_lower::{Pins, Term, sites};
 use tessera_run::testing::host;
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -502,4 +503,13 @@ fn sites_separate_layers() {
     let kb = Profile::key(&mk("made_b"));
     assert_ne!(ka, kb);
     assert!(ka.contains("made_a") && kb.contains("made_b"));
+}
+
+#[test]
+fn host_decodes_heavy_weights() {
+    let k4 = named("trellis_k4").unwrap();
+    let pins = Pins::all(F32_FORM).pin("w*", k4);
+    let stored = Device::guess(&host()).pinned(pins).stored_pins();
+    assert_eq!(stored.form(&[]).name(), "f32");
+    assert_eq!(stored.named[0].1.name(), "bf16");
 }

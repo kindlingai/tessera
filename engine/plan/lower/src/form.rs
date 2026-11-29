@@ -111,6 +111,17 @@ impl Pins {
         self
     }
 
+    /// These pins with each heavy weight form set to `wide`.
+    pub fn decoded(&self, wide: &'static dyn Load) -> Self {
+        let widen = |f: &'static dyn Load| if f.heavy() { wide } else { f };
+        let mut out = self.clone();
+        out.weights = widen(out.weights);
+        for (_, f) in &mut out.named {
+            *f = widen(*f);
+        }
+        out
+    }
+
     /// Whether a weight of `g` shares a part as bytes.
     pub fn shares(&self, g: &Graph) -> impl Fn(u32, &[usize], usize, usize) -> bool {
         move |w, shape, axis, count| {

@@ -1,6 +1,6 @@
 //! Launch costs on one device, from timed samples.
 
-use crate::form::Pins;
+use crate::form::{BF16_FORM, Pins};
 use crate::kernel_identity;
 use crate::kernels::moved;
 use crate::recipe::{Compute, Knobs, Recipe, Scoped};
@@ -315,6 +315,14 @@ impl Device {
     /// Changes with anything that could alter a plan.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The forms plans store: heavy weights as bf16 on host.
+    pub fn stored_pins(&self) -> Pins {
+        match self.platform.backend == Platform::HOST {
+            true => self.pins.decoded(BF16_FORM),
+            false => self.pins.clone(),
+        }
     }
 
     /// The same device, with storage forms as `pins` say.
