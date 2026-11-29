@@ -2,6 +2,7 @@
 
 use crate::Error;
 use crate::dl::once;
+use crate::rtc_search::Search;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::OnceLock;
 use tessera_dl::Library;
@@ -31,7 +32,9 @@ pub(crate) struct Rtc {
     pub(crate) prefix: &'static str,
     /// The name its symbols use for compiled code.
     pub(crate) code: &'static str,
+    /// Library names, tried bare and then in each toolkit folder.
     pub(crate) libraries: &'static [&'static str],
+    pub(crate) search: Search,
     /// The install hint when every library fails to load.
     pub(crate) install: &'static str,
     pub(crate) error: fn(String) -> Error,
@@ -61,8 +64,21 @@ impl Rtc {
     }
 
     fn open(&self) -> Result<Fns, String> {
-        let names: Vec<String> = self.libraries.iter().map(|n| n.to_string()).collect();
-        let lib = Library::open_first(&names)?;
+        let mut names: Vec<String> = self.libraries.iter().map(|n| n.to_string()).collect();
+        let dirs = self.search.dirs();
+        let bare = names.len();
+        for dir in &dirs {
+            for lib in self.libraries {
+                let path = dir.join(lib);
+                if path.exists() {
+                    names.push(path.display().to_string());
+                }
+            }
+        }
+        let lib = Library::open_first(&names).map_err(|cause| {
+            let cause = (names.len() > bare).then_some(cause.as_str());
+            self.search.failure(self.libraries, &dirs, cause)
+        })?;
         Ok(Fns {
             create: self.sym(&lib, "CreateProgram")?,
             compile: self.sym(&lib, "CompileProgram")?,
@@ -85,9 +101,7 @@ impl Rtc {
             || self.open(),
             |msg| {
                 let (name, install) = (self.name, self.install);
-                (self.error)(format!(
-                    "no {name} ({msg}); {install} or put it on the library path"
-                ))
+                (self.error)(format!("no {name} ({msg}); {install}"))
             },
         )
     }
