@@ -1,11 +1,11 @@
 //! Native ROCm WMMA ragged prefill attention with sinks and bias.
 
-use crate::rocm_decode::{RaggedMeta, kept_mode, parse_ragged};
+use crate::rocm_decode::{RaggedMeta, parse_ragged, sunk_args};
 use std::sync::OnceLock;
 use tessera_device::{Backend, ROCM_LACKS, f32_only, flatten_for, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
+    Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("rocm_sunk.cu");
@@ -106,24 +106,7 @@ fn pf_load(k: &RocmFlashSunk, len: usize) -> Option<Load> {
 
 fn pf_launches(k: &RocmFlashSunk, step: &Step) -> Vec<Launch> {
     let m = &k.0.m;
-    let (kmode, kparam, pshift, pmask) = kept_mode(m.kept, m.context).expect("checked kept");
-    let mut args = m.buffer_args(step);
-    args.extend([
-        Arg::value(&m.scale),
-        Arg::size(m.rows),
-        Arg::size(m.keys),
-        Arg::count(m.heads),
-        Arg::count(m.kv_heads),
-        Arg::count(m.window.0.min(u32::MAX as usize)),
-        Arg::count(m.window.1.min(u32::MAX as usize)),
-        Arg::count(m.sink_mode),
-        Arg::count(m.rel_win),
-        Arg::count(m.rel_mode as usize),
-        Arg::count(kmode),
-        Arg::count(kparam),
-        Arg::count(pshift),
-        Arg::count(pmask),
-    ]);
+    let args = sunk_args(m, step, None, m.sink_mode);
     let shape = Shape::Grid {
         across: m.rows.most().div_ceil(BQ) * m.heads,
         down: 1,

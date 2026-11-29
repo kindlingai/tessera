@@ -366,9 +366,13 @@ fn merge_load(k: &RocmDecodeMerge, _: usize) -> Option<Load> {
     })
 }
 
-fn sunk_launches(k: &RocmDecodeSunk, step: &Step) -> Vec<Launch> {
-    let s = &k.0;
-    let m = &s.m;
+/// Launch args of the sunk decode and prefill kernels.
+pub(crate) fn sunk_args(
+    m: &RaggedMeta,
+    step: &Step,
+    splits: Option<usize>,
+    sink_mode: usize,
+) -> Vec<Arg> {
     let (kmode, kparam, pshift, pmask) = kept_mode(m.kept, m.context).expect("checked kept");
     let mut args = m.buffer_args(step);
     args.extend([
@@ -377,10 +381,12 @@ fn sunk_launches(k: &RocmDecodeSunk, step: &Step) -> Vec<Launch> {
         Arg::size(m.keys),
         Arg::count(m.heads),
         Arg::count(m.kv_heads),
-        Arg::count(s.splits),
+    ]);
+    args.extend(splits.map(Arg::count));
+    args.extend([
         Arg::count(m.window.0.min(u32::MAX as usize)),
         Arg::count(m.window.1.min(u32::MAX as usize)),
-        Arg::count(if s.splits > 1 { 0 } else { m.sink_mode }),
+        Arg::count(sink_mode),
         Arg::count(m.rel_win),
         Arg::count(m.rel_mode as usize),
         Arg::count(kmode),
@@ -388,6 +394,14 @@ fn sunk_launches(k: &RocmDecodeSunk, step: &Step) -> Vec<Launch> {
         Arg::count(pshift),
         Arg::count(pmask),
     ]);
+    args
+}
+
+fn sunk_launches(k: &RocmDecodeSunk, step: &Step) -> Vec<Launch> {
+    let s = &k.0;
+    let m = &s.m;
+    let sink = if s.splits > 1 { 0 } else { m.sink_mode };
+    let args = sunk_args(m, step, Some(s.splits), sink);
     let shape = Shape::Grid {
         across: m.rows.most() * m.kv_heads * s.splits,
         down: 1,
