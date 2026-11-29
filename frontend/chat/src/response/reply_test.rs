@@ -26,4 +26,8 @@ fn blocks_turns() {
         walk(&[Calls, ToolCall, Close, End]),
         [InCalls, Call, Closed, Closed]
     );
+    assert_eq!(
+        walk(&[Content, End, Thinking]),
+        [Mode::Content, Text, Think]
+    );
 }

@@ -1,7 +1,7 @@
 //! Streams a tool-call block as call events, chunk by chunk.
 
 use super::ResponseEvent;
-use super::call::{parse_tool, transform_meta};
+use super::call::{json_wrapper_keys, parse_tool, transform_meta};
 use super::closer::{
     cap_tag_emit, find_closers, find_closers_for, pick_tag_hit, safe_value_emit, tail_hold,
 };
@@ -142,11 +142,15 @@ impl ToolState {
                 self.start_pattern(spec, buf, out, true, eof)
             }
             (Opener::Literal(_), Body::Json(args))
-                if spec.transform.is_none()
-                    && args.string_delims.is_empty()
-                    && !args.unquoted_keys =>
+                if args.string_delims.is_empty() && !args.unquoted_keys =>
             {
-                self.start_literal_json(spec, buf, out, eof)
+                match json_wrapper_keys(spec.transform.as_ref()) {
+                    Some((nk, ak)) => self.start_json_wrapper(spec, buf, out, nk, ak, eof),
+                    None => {
+                        *self = Self::Buffer;
+                        StepOutcome::Continue
+                    }
+                }
             }
             _ => {
                 *self = Self::Buffer;
@@ -196,6 +200,13 @@ impl ToolState {
             return StepOutcome::Continue;
         };
         let Some((id, kind, name)) = transform_meta(tmpl, &caps) else {
+            if let Body::Json(args) = &spec.body
+                && args.string_delims.is_empty()
+                && !args.unquoted_keys
+                && let Some((nk, ak)) = json_wrapper_keys(Some(tmpl))
+            {
+                return self.start_json_wrapper(spec, buf, out, nk, ak, eof);
+            }
             *self = Self::Buffer;
             return StepOutcome::Continue;
         };
@@ -219,11 +230,13 @@ impl ToolState {
         StepOutcome::Continue
     }
 
-    fn start_literal_json(
+    fn start_json_wrapper(
         &mut self,
         spec: &BlockSpec,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
+        name_key: &str,
+        args_key: &str,
         eof: bool,
     ) -> StepOutcome {
         let Some((_, rest)) = spec.open.strip(buf) else {
@@ -231,7 +244,7 @@ impl ToolState {
             return StepOutcome::Continue;
         };
         let open_len = buf.len() - rest.len();
-        match scan_json_header(rest) {
+        match scan_json_header(rest, name_key, args_key) {
             HeaderScan::Wait => match spec.close.find_from_for(buf, open_len, eof) {
                 Some(_) => {
                     *self = Self::Buffer;

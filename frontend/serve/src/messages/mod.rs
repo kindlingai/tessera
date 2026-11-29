@@ -47,6 +47,14 @@ impl Fail {
         }
     }
 
+    fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: 500,
+            kind: "api_error",
+            message: msg.into(),
+        }
+    }
+
     fn body(&self) -> Value {
         json!({"type": "error", "error": {"type": self.kind, "message": self.message}})
     }
@@ -432,7 +440,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         .generate(prompt, params, Box::new(each))
         .map_err(|e| match e.downcast_ref::<Refused>() {
             Some(why) => Fail::bad(why.0.clone()),
-            None => Fail::busy(e.to_string()),
+            None => Fail::internal(e.to_string()),
         })?;
     Ok(Started {
         id: next_id("msg"),
@@ -465,7 +473,7 @@ impl Started {
                 }
             }
         }
-        Fail::busy("engine stopped").response()
+        Fail::internal("the inference worker stopped").response()
     }
 
     fn reply(&self, text: &str, finish: Finish, tokens: usize, cached: usize) -> Response {
@@ -569,7 +577,10 @@ impl Started {
                 return;
             }
         }
-        let _ = send("error", Fail::busy("engine stopped").body());
+        let _ = send(
+            "error",
+            Fail::internal("the inference worker stopped").body(),
+        );
     }
 }
 
@@ -705,6 +716,11 @@ fn open_block(
         "content_block_start",
         json!({"type": "content_block_start", "index": idx, "content_block": block}),
     )
+}
+
+/// Builds an Anthropic 500 error response.
+pub(crate) fn failed(message: &str) -> Response {
+    Fail::internal(message).response()
 }
 
 /// Handles `POST /v1/messages`.

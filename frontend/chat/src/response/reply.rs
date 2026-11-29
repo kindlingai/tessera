@@ -11,6 +11,8 @@ use super::tool_stream::{StepOutcome, ToolState};
 pub(super) enum Mode {
     Text,
     Thinking,
+    /// Inside a framed content block.
+    Content,
     ToolCall,
     /// Inside an `outer` run of calls.
     Calls,
@@ -21,6 +23,7 @@ pub(super) enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Hit {
     Thinking,
+    Content,
     ToolCall,
     Calls,
     Close,
@@ -44,6 +47,7 @@ impl Turns for Blocks {
         match (mode, hit) {
             (Mode::Closed, _) | (_, Hit::Close) => Mode::Closed,
             (Mode::Text, Hit::Thinking) => Mode::Thinking,
+            (Mode::Text, Hit::Content) => Mode::Content,
             (Mode::Text | Mode::Calls, Hit::ToolCall) => Mode::ToolCall,
             (Mode::Text, Hit::Calls) => {
                 self.calls = true;
@@ -171,9 +175,10 @@ impl<'a> ResponseStream<'a> {
         }
         let mut rest = std::mem::take(&mut self.buf);
         if std::mem::take(&mut self.opening) {
-            match self.opener_len(&rest) {
+            let reasoning = self.mode == Mode::Thinking;
+            match self.opener_len(&rest, reasoning) {
                 Some(cut) => {
-                    self.shift_spans(cut, true);
+                    self.shift_spans(cut, reasoning);
                     drop(rest.drain(..cut));
                 }
                 None => {
@@ -195,7 +200,7 @@ impl<'a> ResponseStream<'a> {
                 self.count_all_spans();
                 out.push(ResponseEvent::Reasoning(rest));
             }
-            Mode::Text | Mode::ToolCall | Mode::Calls => {
+            Mode::Text | Mode::Content | Mode::ToolCall | Mode::Calls => {
                 self.spans.clear();
                 out.push(ResponseEvent::Content(rest));
             }
@@ -251,7 +256,8 @@ impl<'a> ResponseStream<'a> {
         loop {
             let moved = match self.mode {
                 Mode::Text => self.step_text(out, eof),
-                Mode::Thinking => self.step_thinking(out, eof),
+                Mode::Thinking => self.step_text_block(true, out, eof),
+                Mode::Content => self.step_text_block(false, out, eof),
                 Mode::ToolCall => self.step_tool(out, eof),
                 Mode::Calls => self.step_calls(),
                 Mode::Closed => false,
@@ -291,6 +297,11 @@ impl<'a> ResponseStream<'a> {
                     self.opening =
                         thinking.is_some_and(|t| matches!(t.open, Opener::Pattern { .. }));
                 }
+                Hit::Content => {
+                    let content = self.parser.content.as_ref();
+                    self.opening =
+                        content.is_some_and(|c| matches!(c.open, Opener::Pattern { .. }));
+                }
                 Hit::Close => {
                     self.buf.clear();
                     self.spans.clear();
@@ -303,17 +314,21 @@ impl<'a> ResponseStream<'a> {
         if eof {
             return false;
         }
-        let mut needles: Vec<&str> = Vec::new();
+        let mut keep = close_hold;
         if let Some(t) = &self.parser.thinking {
-            needles.extend(t.open.triggers());
+            keep = keep.max(t.open.hold(&self.buf));
+        }
+        if let Some(c) = &self.parser.content {
+            keep = keep.max(c.open.hold(&self.buf));
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
         {
-            needles.extend(t.open.triggers());
-            needles.extend(t.outer.as_ref().map(|[o, _]| o.as_str()));
+            keep = keep.max(t.open.hold(&self.buf));
+            if let Some([o, _]) = &t.outer {
+                keep = keep.max(tail_hold(&self.buf, &[o.as_str()]));
+            }
         }
-        let keep = tail_hold(&self.buf, &needles).max(close_hold);
         let emit = self.buf.len() - keep;
         if emit > 0 {
             out.push(ResponseEvent::Content(self.buf[..emit].to_string()));
@@ -322,18 +337,28 @@ impl<'a> ResponseStream<'a> {
         false
     }
 
-    fn step_thinking(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) -> bool {
-        let Some(spec) = &self.parser.thinking else {
+    fn step_text_block(
+        &mut self,
+        reasoning: bool,
+        out: &mut Vec<ResponseEvent>,
+        eof: bool,
+    ) -> bool {
+        let block = if reasoning {
+            &self.parser.thinking
+        } else {
+            &self.parser.content
+        };
+        let Some(spec) = block else {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
         if self.opening {
             let from = spec.open.min_close_offset(&self.buf);
             let close = spec.close.find_from_for(&self.buf, from, eof);
-            match (self.opener_len(&self.buf), close) {
+            match (self.opener_len(&self.buf, reasoning), close) {
                 // Text after the match shows that the opener is complete.
                 (Some(cut), _) if cut < self.buf.len() || eof => {
-                    self.drain_buf(cut, true);
+                    self.drain_buf(cut, reasoning);
                     self.opening = false;
                 }
                 (None, Some((at, len))) => {
@@ -346,13 +371,20 @@ impl<'a> ResponseStream<'a> {
                 _ => return false,
             }
         }
+        let event = |s: String| {
+            if reasoning {
+                ResponseEvent::Reasoning(s)
+            } else {
+                ResponseEvent::Content(s)
+            }
+        };
         if let Some((at, len)) = spec.close.find_for(&self.buf, eof) {
             if at > 0 {
-                out.push(ResponseEvent::Reasoning(self.buf[..at].to_string()));
+                out.push(event(self.buf[..at].to_string()));
             }
-            self.drain_buf(at + len, true);
+            self.drain_buf(at + len, reasoning);
             self.mode = self.turns.next(self.mode, Hit::End);
-            self.lead = true;
+            self.lead = reasoning;
             return true;
         }
         if eof {
@@ -361,8 +393,8 @@ impl<'a> ResponseStream<'a> {
         let keep = spec.close.tail_hold(&self.buf);
         let emit = self.buf.len() - keep;
         if emit > 0 {
-            out.push(ResponseEvent::Reasoning(self.buf[..emit].to_string()));
-            self.drain_buf(emit, true);
+            out.push(event(self.buf[..emit].to_string()));
+            self.drain_buf(emit, reasoning);
         }
         false
     }
@@ -410,9 +442,14 @@ impl<'a> ResponseStream<'a> {
         true
     }
 
-    /// Byte length of the thinking opener that starts `text`.
-    fn opener_len(&self, text: &str) -> Option<usize> {
-        let spec = self.parser.thinking.as_ref()?;
+    /// Byte length of the block opener that starts `text`.
+    fn opener_len(&self, text: &str, reasoning: bool) -> Option<usize> {
+        let block = if reasoning {
+            &self.parser.thinking
+        } else {
+            &self.parser.content
+        };
+        let spec = block.as_ref()?;
         let (_, rest) = spec.open.strip(text)?;
         Some(text.len() - rest.len())
     }
@@ -428,6 +465,11 @@ impl<'a> ResponseStream<'a> {
             && let Some((at, skip)) = t.open.find(&self.buf)
         {
             pick(at, skip, Hit::Thinking);
+        }
+        if let Some(c) = &self.parser.content
+            && let Some((at, skip)) = c.open.find(&self.buf)
+        {
+            pick(at, skip, Hit::Content);
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
