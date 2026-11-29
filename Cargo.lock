@@ -2314,6 +2314,7 @@ dependencies = [
  "tessera-mem",
  "tessera-platform",
  "tessera-sim",
+ "tessera-steps",
  "tessera-work",
  "thiserror",
 ]
@@ -2385,6 +2386,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rules",
  "tessera-run",
+ "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2531,6 +2533,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-sim",
+ "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
  "thiserror",
@@ -2568,6 +2571,20 @@ version = "0.1.0"
 dependencies = [
  "tessera-guest",
  "tessera-models",
+]
+
+[[package]]
+name = "tessera-steps"
+version = "0.1.0"
+dependencies = [
+ "derive_more",
+ "tessera-codegen",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-mem",
+ "tessera-platform",
+ "tessera-sim",
+ "tessera-work",
 ]
 
 [[package]]
