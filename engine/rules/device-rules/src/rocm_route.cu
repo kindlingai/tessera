@@ -14,6 +14,12 @@ constexpr u32 ROUTE_PER_LANE = ROUTE_REG_W / 32u;
 constexpr u32 ROUTE_WIDE_THREADS = 256u;
 constexpr u32 ROUTE_WIDE_WARPS = ROUTE_WIDE_THREADS / 32u;
 
+// Value of `v` held by `lane` in this wave.
+TESSERA_FN float route_lane(float v, u32 lane) {
+    return __builtin_bit_cast(
+        float, __builtin_amdgcn_ds_bpermute(int(lane << 2u), __builtin_bit_cast(int, v)));
+}
+
 TESSERA_FN float route_neg_inf() {
     return __uint_as_float(0xff800000u);
 }
@@ -112,7 +118,7 @@ extern "C" __global__ __launch_bounds__(32) void rocm_route_wave(
                 }
             }
         }
-        float win_sc = __shfl(my_sc, int(win_lane));
+        float win_sc = route_lane(my_sc, win_lane);
         if (lane == 0u) {
             if (write_ids != 0u) {
                 out_ids[out_base + p] = (bi < width) ? (first + bi) : whole;
@@ -126,7 +132,7 @@ extern "C" __global__ __launch_bounds__(32) void rocm_route_wave(
     }
 
     if (route_mode != 0u) {
-        sum = __shfl(sum, 0);
+        sum = route_lane(sum, 0u);
         prim::block_sync();
         if (lane < k) {
             out_gates[out_base + lane] = (sm_sc[lane] / sum) * route_scale;
