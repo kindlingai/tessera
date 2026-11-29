@@ -13,7 +13,6 @@ cuda = ["tessera-gpukit/cuda"]
 rocm = ["tessera-gpukit/rocm"]
 
 [dependencies]
-tessera-steps = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-host = { workspace = true }
 tessera-engine-comm = { workspace = true }
