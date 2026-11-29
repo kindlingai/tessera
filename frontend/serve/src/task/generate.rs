@@ -469,6 +469,7 @@ impl Source<'_> {
         let mut engine = phase(progress, "compile", |_| {
             o.ranks.open(links, self.graph.clone(), o.max_model_len, at)
         })?;
+        engine.building(progress.root());
         if let Some(ple) = self.ple.clone() {
             let store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             engine.set_ple(store);
