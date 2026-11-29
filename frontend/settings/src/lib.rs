@@ -110,20 +110,21 @@ pub fn env_vars() -> Vec<String> {
         .map(|f| format!("TESSERA_{}", f.to_ascii_uppercase()))
         .collect();
     for extra in [
-        "CUDA_HOME",
-        "CUDA_PATH",
         "HF_HOME",
         "HF_HUB_CACHE",
         "HF_TOKEN",
-        "ROCM_PATH",
         "SPARK_ATTIC_KEY_FILE",
         "SPARK_ATTIC_SOCK",
     ] {
         vars.push(extra.to_string());
     }
+    vars.extend(TOOLKIT_VARS.map(String::from));
     vars.sort();
     vars
 }
+
+/// Variables that name a GPU toolkit folder.
+const TOOLKIT_VARS: [&str; 3] = ["CUDA_HOME", "CUDA_PATH", "ROCM_PATH"];
 
 /// The settings for `read`, filled on the first call.
 static CURRENT: RwLock<Option<Settings>> = RwLock::new(None);
@@ -198,7 +199,14 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         },
     };
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let home = |k: &str| var(k).filter(|p| !p.as_os_str().is_empty());
+    let mut toolkit_homes = Vec::new();
+    for name in TOOLKIT_VARS {
+        toolkit_homes.extend(
+            var(name)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| (name.to_string(), p)),
+        );
+    }
     let hub = (var("HF_HUB_CACHE"))
         .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
         .or_else(|| Some(std::env::home_dir()?.join(".cache/huggingface/hub")));
@@ -222,9 +230,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         asks,
         kernels: env.kernels,
         kernel_cache,
-        cuda_home: home("CUDA_HOME"),
-        cuda_path: home("CUDA_PATH"),
-        rocm_path: home("ROCM_PATH"),
+        toolkit_homes,
         nvrtc,
         dump_sites: env.dump_sites,
         device: env.device,

@@ -4,7 +4,7 @@ use crate::Error;
 use crate::api::{LaunchFn, entry};
 use crate::dl::once;
 use crate::rtc::Rtc;
-use crate::rtc_search::{Home, Root, Search};
+use crate::rtc_search::{Root, Search};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::OnceLock;
 use tessera_dl::message;
@@ -193,10 +193,7 @@ pub(crate) static NVRTC: Rtc = Rtc {
     ],
     search: Search {
         noun: "CUDA toolkit",
-        homes: &[
-            Home("CUDA_HOME", |s| s.cuda_home.as_deref()),
-            Home("CUDA_PATH", |s| s.cuda_path.as_deref()),
-        ],
+        homes: &["CUDA_HOME", "CUDA_PATH"],
         roots: &[
             Root::Fixed("/usr/local/cuda"),
             Root::Versions {

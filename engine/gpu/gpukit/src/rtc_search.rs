@@ -19,12 +19,6 @@ const ARCHES: &[&str] = &["x86_64-linux"];
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const ARCHES: &[&str] = &[];
 
-/// A variable name, and where settings keep its value.
-pub(crate) struct Home(
-    pub(crate) &'static str,
-    pub(crate) fn(&Settings) -> Option<&Path>,
-);
-
 /// One place a toolkit root can be.
 pub(crate) enum Root {
     Fixed(&'static str),
@@ -39,7 +33,7 @@ pub(crate) struct Search {
     /// Names the toolkit in messages.
     pub(crate) noun: &'static str,
     /// Variables that name a root, tried first.
-    pub(crate) homes: &'static [Home],
+    pub(crate) homes: &'static [&'static str],
     pub(crate) roots: &'static [Root],
     /// Library folders, first found wins. `{arch}` is a target.
     pub(crate) subdirs: &'static [&'static str],
@@ -108,9 +102,13 @@ impl Search {
     fn roots(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        let set = config.iter().flat_map(|s| &s.toolkit_homes);
         for home in self.homes {
-            let dir = config.as_ref().and_then(|s| home.1(s));
-            out.extend(dir.map(Path::to_path_buf));
+            out.extend(
+                set.clone()
+                    .filter(|(n, _)| n == home)
+                    .map(|(_, p)| p.clone()),
+            );
         }
         for root in self.roots {
             match root {
@@ -179,7 +177,7 @@ impl Search {
         if let Some(cause) = cause {
             msg += &format!("; last error: {cause}");
         }
-        let var = self.homes.first().map_or("LD_LIBRARY_PATH", |h| h.0);
+        let var = self.homes.first().copied().unwrap_or("LD_LIBRARY_PATH");
         msg + &format!("; set {var} or LD_LIBRARY_PATH to the {}", self.noun)
     }
 }
