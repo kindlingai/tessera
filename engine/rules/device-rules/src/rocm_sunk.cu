@@ -1,6 +1,7 @@
 // RDNA 3/3.5 WMMA ragged prefill attention with sinks and bias.
 
 #include <tessera/1/core>
+#include "rocm_flash.cuh"
 
 using namespace tessera;
 
@@ -89,6 +90,23 @@ TESSERA_FN f16x16 sunk_vf(const SunkSmem<D>& sm, u32 dt, u32 nt, u32 col16) {
     u32x8 bits = {lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
     return __builtin_bit_cast(f16x16, bits);
 }
+
+template <u32 D>
+struct SunkSoft {
+    static constexpr float FLOOR = SUNK_FLOOR;
+    static constexpr float CUT = SUNK_CUT;
+    static TESSERA_FN float max2(float a, float b) { return fmaxf(a, b); }
+    static TESSERA_FN float alpha(float m_max, float m_safe) {
+        return (m_max > SUNK_CUT) ? sunk_exp2(m_max - m_safe) : 0.0f;
+    }
+    static TESSERA_FN float prob(float s, float m_safe) {
+        return (s > SUNK_CUT) ? sunk_exp2(s - m_safe) : 0.0f;
+    }
+    static TESSERA_FN float lsum(float l, float alpha, float rsum) { return fmaf(l, alpha, rsum); }
+    static TESSERA_FN f16x16 load_v(const SunkSmem<D>& sm, u32 dt, u32 nt, u32 col16) {
+        return sunk_vf<D>(sm, dt, nt, col16);
+    }
+};
 
 // Stages one BK=32 K/V tile and optional Toeplitz rel_proj rows.
 template <u32 D, bool KV_BF16>
@@ -422,62 +440,8 @@ TESSERA_FN void sunk_rocm_body(
                     }
                 }
 
-                float rm = SUNK_FLOOR;
-                #pragma unroll
-                for (u32 nt = 0u; nt < NT_K; nt++) {
-                    float a0 = fmaxf(fmaxf(sc[nt][0], sc[nt][1]), fmaxf(sc[nt][2], sc[nt][3]));
-                    float a1 = fmaxf(fmaxf(sc[nt][4], sc[nt][5]), fmaxf(sc[nt][6], sc[nt][7]));
-                    rm = fmaxf(rm, fmaxf(a0, a1));
-                }
-                rm = fmaxf(rm, __shfl_xor(rm, 16));
-                float m_new = fmaxf(m_max, rm);
-                float m_safe = (m_new > SUNK_CUT) ? m_new : 0.0f;
-                float alpha = (m_max > SUNK_CUT) ? sunk_exp2(m_max - m_safe) : 0.0f;
-                #pragma unroll
-                for (u32 dt = 0u; dt < DT; dt++) {
-                    #pragma unroll
-                    for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
-                }
-
-                float rsum = 0.0f;
-                #pragma unroll
-                for (u32 nt = 0u; nt < NT_K; nt++) {
-                    float p0 = (sc[nt][0] > SUNK_CUT) ? sunk_exp2(sc[nt][0] - m_safe) : 0.0f;
-                    float p1 = (sc[nt][1] > SUNK_CUT) ? sunk_exp2(sc[nt][1] - m_safe) : 0.0f;
-                    float p2 = (sc[nt][2] > SUNK_CUT) ? sunk_exp2(sc[nt][2] - m_safe) : 0.0f;
-                    float p3 = (sc[nt][3] > SUNK_CUT) ? sunk_exp2(sc[nt][3] - m_safe) : 0.0f;
-                    float p4 = (sc[nt][4] > SUNK_CUT) ? sunk_exp2(sc[nt][4] - m_safe) : 0.0f;
-                    float p5 = (sc[nt][5] > SUNK_CUT) ? sunk_exp2(sc[nt][5] - m_safe) : 0.0f;
-                    float p6 = (sc[nt][6] > SUNK_CUT) ? sunk_exp2(sc[nt][6] - m_safe) : 0.0f;
-                    float p7 = (sc[nt][7] > SUNK_CUT) ? sunk_exp2(sc[nt][7] - m_safe) : 0.0f;
-                    rsum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-                    u32 u0 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p0, p1));
-                    u32 u1 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p2, p3));
-                    u32 u2 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p4, p5));
-                    u32 u3 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p6, p7));
-                    u32 q0p = __shfl_xor(u0, 16);
-                    u32 q1p = __shfl_xor(u1, 16);
-                    u32 q2p = __shfl_xor(u2, 16);
-                    u32 q3p = __shfl_xor(u3, 16);
-                    u32x8 pw = {
-                        __builtin_amdgcn_perm(q0p, u0, sel0), __builtin_amdgcn_perm(q0p, u0, sel1),
-                        __builtin_amdgcn_perm(q1p, u1, sel0), __builtin_amdgcn_perm(q1p, u1, sel1),
-                        __builtin_amdgcn_perm(q2p, u2, sel0), __builtin_amdgcn_perm(q2p, u2, sel1),
-                        __builtin_amdgcn_perm(q3p, u3, sel0), __builtin_amdgcn_perm(q3p, u3, sel1),
-                    };
-                    f16x16 pf = __builtin_bit_cast(f16x16, pw);
-                    f16x16 vf0 = sunk_vf<D>(sm, 0u, nt, col16);
-                    #pragma unroll
-                    for (u32 dt = 0u; dt < DT; dt++) {
-                        f16x16 vf_next;
-                        if (dt + 1u < DT) vf_next = sunk_vf<D>(sm, dt + 1u, nt, col16);
-                        o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf0, pf, o_acc[dt]);
-                        vf0 = vf_next;
-                    }
-                }
-                rsum += __shfl_xor(rsum, 16);
-                l_sum = fmaf(l_sum, alpha, rsum);
-                m_max = m_new;
+                rocm_flash_pv<NT_K, DT, SunkSoft<D>>(sc, o_acc, m_max, l_sum, sel0, sel1, sm,
+                                                     col16);
             }
             if (k0 + SUNK_BK < kv_end) sunk_sync();
         }

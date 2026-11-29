@@ -1,8 +1,7 @@
 //! Native ROCm WMMA ragged prefill attention with sinks and bias.
 
 use crate::rocm_decode::{RaggedMeta, parse_ragged, sunk_args};
-use std::sync::OnceLock;
-use tessera_device::{Backend, ROCM_LACKS, f32_only, flatten_for, rocm_rule};
+use tessera_device::{ROCM_LACKS, f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
     Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
@@ -15,10 +14,7 @@ const BK: usize = 32;
 const THREADS: usize = WARPS * 32;
 const MIN_ROWS: usize = 16;
 
-pub fn rocm_sunk_source() -> &'static str {
-    static ROCM: OnceLock<&'static str> = OnceLock::new();
-    ROCM.get_or_init(|| flatten_for(Backend::Rocm, "rocm_sunk.kernel", KERNEL))
-}
+tessera_device::device_module!(pub rocm_sunk_source = Rocm("rocm_sunk.kernel", KERNEL, crate::LOCAL));
 
 fn sunk_entry(width: usize, kv_form: &str) -> Option<&'static str> {
     match (width, kv_form) {

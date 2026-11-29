@@ -19,6 +19,8 @@ pub use rocm_sunk::rocm_sunk_source;
 
 use tessera_device::{Backend, flatten_for};
 
+const LOCAL: &[(&str, &str)] = &[("rocm_flash.cuh", include_str!("rocm_flash.cuh"))];
+
 fn flatten_cuda(name: &str, kernel: &str) -> &'static str {
     flatten_for(Backend::Cuda, name, kernel)
 }
