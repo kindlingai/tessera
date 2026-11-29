@@ -26,6 +26,7 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-profile = { workspace = true }
 rayon = "1"
+scattered-collect = "0.22"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "0.8"
