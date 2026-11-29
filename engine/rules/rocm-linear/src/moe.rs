@@ -47,6 +47,7 @@ fn tile_key(s: &Coded, bm: usize) -> u64 {
         s.rows,
         s.n,
         s.k,
+        s.count,
         s.repeat,
         s.turned,
         s.post,
