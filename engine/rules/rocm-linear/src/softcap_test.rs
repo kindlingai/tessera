@@ -257,6 +257,7 @@ fn rocm_softcap_prefill_parity() {
 #[cfg(feature = "rocm")]
 #[test]
 fn rocm_e4m3_pf_parity() {
+    use tessera_gpukit::backend::{Backend, picked};
     use tessera_gpukit::device::Device as _;
     use tessera_gpukit::launch::{KernelArgs, launch_grid};
     use tessera_gpukit::rocm::cached_context;
