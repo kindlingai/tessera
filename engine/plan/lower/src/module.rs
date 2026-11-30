@@ -7,8 +7,7 @@ pub mod table;
 #[cfg(test)]
 mod table_test;
 
-pub use table::{Row, Target, When};
-use table::{apart, gives};
+pub use table::{Entry, Target};
 
 use crate::rule::gather;
 use crate::{Backend, Knobs, Needs, Source, define_prefix, prefixed};
@@ -24,12 +23,6 @@ pub struct Define {
     pub name: &'static str,
     pub define: &'static str,
     pub base: usize,
-    /// Base values for some plans.
-    pub table: &'static [Row],
-    /// The backend file's value.
-    pub over: Option<usize>,
-    /// The backend file's values for some plans.
-    pub over_table: &'static [Row],
     /// The least and most a recipe may set.
     pub knob: Option<(u64, u64)>,
     /// The base value is outside the range and sets nothing.
@@ -50,42 +43,21 @@ pub const fn at(defines: &[Define], name: &str) -> usize {
     panic!("no such value")
 }
 
-/// A backend file's value and rows for one name.
-#[derive(Clone, Copy, Debug)]
-pub struct Over {
-    pub name: &'static str,
-    pub value: Option<usize>,
-    pub table: &'static [Row],
-    /// Fault text: a repeated value, rows that overlap.
-    pub faults: [&'static str; 2],
-}
-
-/// `defines` with a backend file's `overs`.
-pub const fn over<const N: usize>(mut defines: [Define; N], overs: &[Over]) -> [Define; N] {
+/// The fault of the first `upper` entry that changes nothing.
+pub const fn idle(
+    defines: &[Define],
+    under: &[Entry],
+    upper: &[Entry<'static>],
+) -> Option<&'static str> {
     let mut i = 0;
-    while i < overs.len() {
-        let o = overs[i];
-        let slot = at(&defines, o.name);
-        let d = defines[slot];
-        assert!(apart(o.table), "{}", o.faults[1]);
-        if let Some(value) = o.value {
-            let same = value == d.base && d.table.is_empty();
-            assert!(!same && !gives(o.table, value), "{}", o.faults[0]);
+    while i < upper.len() {
+        let base = defines[at(defines, upper[i].name)].base;
+        if !table::acts(Some(base), [under, upper], i) {
+            return Some(upper[i].fault);
         }
-        let mut j = 0;
-        while j < o.table.len() && o.value.is_none() {
-            assert!(
-                !table::repeats(&o.table[j], d.table, d.base),
-                "{}",
-                o.faults[0]
-            );
-            j += 1;
-        }
-        defines[slot].over = o.value;
-        defines[slot].over_table = o.table;
         i += 1;
     }
-    defines
+    None
 }
 
 /// `defines` with each of `names` marked as needed.
@@ -125,8 +97,9 @@ pub struct Module {
     pub flat: fn(&'static Module) -> &'static str,
     /// Needs beside the group's size.
     pub needs: Needs,
-    /// The base's defines, with this file's values.
     pub defines: &'static [Define],
+    /// The base's entries, then this file's.
+    pub entries: [&'static [Entry<'static>]; 2],
 }
 
 gather! {
@@ -301,7 +274,12 @@ impl Module {
         }
     }
 
-    /// Base, file, then knob. A matching row leads each.
+    /// The value of `d` at `target`, before knobs.
+    fn fixed(&self, d: &Define, target: &Target) -> Option<usize> {
+        table::value(d.name, Some(d.base), self.entries, None, target)
+    }
+
+    /// Base entries, file entries, then knobs. The last match wins.
     pub fn tune<const N: usize>(
         &'static self,
         defines: &[Define; N],
@@ -315,9 +293,7 @@ impl Module {
                 continue;
             }
             let set = d.knob.and_then(|_| knobs.at(kernel, d.name, target));
-            let file = table::pick(d.over_table, target).or(d.over);
-            let base = table::pick(d.table, target).unwrap_or(d.base);
-            *value = Some(set.or(file).unwrap_or(base));
+            *value = set.or(self.fixed(d, target));
         }
         Tune(out)
     }
@@ -351,9 +327,9 @@ impl Module {
             if let Some((least, most)) = d.knob {
                 values.extend([least as usize, most as usize]);
             }
-            for row in d.table.iter().chain(d.over_table) {
-                if !values.contains(&row.value) {
-                    values.push(row.value);
+            for e in self.entries.iter().copied().flatten() {
+                if e.name == d.name && !values.contains(&e.value) {
+                    values.push(e.value);
                 }
             }
             for value in values {
@@ -367,8 +343,8 @@ impl Module {
     pub fn ends(&'static self) -> Vec<(String, &'static str)> {
         let mut fixed = Vec::new();
         for d in self.defines {
-            let value = d.over.unwrap_or(d.base);
-            fixed.push(self.uses(d.define).then_some(value));
+            let value = self.fixed(d, &Target::NONE);
+            fixed.push(value.filter(|_| self.uses(d.define)));
         }
         let mut out = Vec::new();
         for (at, d, value) in self.takes() {
@@ -391,14 +367,12 @@ impl Module {
         out
     }
 
-    /// The first and last rows of each rows test.
+    /// The first and last rows of each entry's range.
     pub fn row_ends(&'static self) -> Vec<u64> {
         let mut out = Vec::new();
-        for d in self.defines {
-            for row in d.table.iter().chain(d.over_table) {
-                if let When::Rows(from, to) = row.when {
-                    out.extend([from, to]);
-                }
+        for e in self.entries.iter().copied().flatten() {
+            if let Some((from, to)) = e.rows {
+                out.extend([from, to]);
             }
         }
         out.sort_unstable();
@@ -457,15 +431,13 @@ pub fn faults() -> Vec<String> {
         if seen.contains(&(key.clone(), backend)) {
             out.push(format!("{key} has two {} files", backend.name()));
         }
+        let file = m.file;
         for d in m.defines {
-            let file = m.file;
-            if d.over.is_some() && !m.uses(d.define) {
-                out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
-            }
             if d.need && !m.uses(d.define) {
                 out.push(format!("{}: {file} must read {}", m.krate, d.define));
             }
-            if !d.over_table.is_empty() && !m.uses(d.define) {
+            let sets = |e: &Entry| e.name == d.name;
+            if m.entries[1].iter().any(sets) && !m.uses(d.define) {
                 out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
             }
         }
@@ -516,26 +488,77 @@ macro_rules! kernel_base {
     (@unset unset) => {
         true
     };
+    (@rows) => {
+        None
+    };
+    (@rows $rows:expr) => {
+        Some($crate::module::table::span($rows))
+    };
+    (@chip) => {
+        None
+    };
+    (@chip $chip:expr) => {
+        Some($chip)
+    };
+    (@entry $name:ident = $value:expr, [$($rows:expr)?], [$($chip:expr)?]) => {
+        $crate::module::Entry {
+            name: stringify!($name),
+            value: $value,
+            rows: $crate::kernel_base!(@rows $($rows)?),
+            chip: $crate::kernel_base!(@chip $($chip)?),
+            fault: concat!(
+                "the `", stringify!($name), " = ", stringify!($value), "` entry changes nothing",
+            ),
+        }
+    };
+    (abstract $abstract:tt concrete { $($lines:tt)* }) => {
+        $crate::kernel_base!(@split [$abstract {}] [] [] $($lines)*);
+    };
+    (abstract $abstract:tt default $default:tt concrete { $($lines:tt)* }) => {
+        $crate::kernel_base!(@split [$abstract $default] [] [] $($lines)*);
+    };
+    // A line with `:` declares a value.
     (
-        abstract $abstract:tt
-        concrete $concrete:tt
+        @split $head:tt [$($decl:tt)*] $entries:tt
+        $name:ident : $define:ident = $default:expr
+        $(, knob $range:expr $(, $unset:ident)?)? ; $($rest:tt)*
     ) => {
+        $crate::kernel_base!(
+            @split $head
+            [$($decl)* { $name : $define = $default $(, knob $range $(, $unset)?)? }]
+            $entries $($rest)*
+        );
+    };
+    // A line without `:` is an entry for a declared name.
+    (
+        @split $head:tt $decl:tt [$($entry:tt)*]
+        $name:ident = $value:expr $(, rows $rows:expr)? $(, chip $chip:expr)? ; $($rest:tt)*
+    ) => {
+        $crate::kernel_base!(
+            @split $head $decl
+            [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*
+        );
+    };
+    (@split [$abstract:tt $default:tt] [$($decl:tt)*] [$($entry:tt)*]) => {
         $crate::kernel_base! {
+            @emit
             abstract $abstract
-            default {}
-            concrete $concrete
+            default $default
+            concrete { $($decl)* }
+            entries { $($entry)* }
         }
     };
     (
+        @emit
         abstract { $($aname:ident : $aty:ty),* $(,)? }
         default { $($dname:ident : $dty:ty = $dbase:expr ;)* }
         concrete {
-            $(
+            $({
                 $cname:ident : $define:ident = $default:expr
-                $(, by $bkey:ident { $($bwhen:expr => $bvalue:expr),* $(,)? })?
-                $(, knob $range:expr $(, $unset:ident)?)? ;
-            )*
+                $(, knob $range:expr $(, $unset:ident)?)?
+            })*
         }
+        entries { $({ $($entry:tt)* })* }
     ) => {
         const _: () = {
             $crate::rule::scatter! {
@@ -570,28 +593,21 @@ macro_rules! kernel_base {
                 name: stringify!($cname),
                 define: stringify!($define),
                 base: $default,
-                table: &[$($($crate::module::table::$bkey($bwhen, $bvalue)),*)?],
-                over: None,
-                over_table: &[],
                 knob: $crate::kernel_base!(@knob $($range)?),
                 unset: $crate::kernel_base!(@unset $($($unset)?)?),
                 need: false,
             },
         )*];
 
-        $(
-            const _: () = {
-                let d = &DEFINES[$crate::module::at(&DEFINES, stringify!($cname))];
-                assert!(
-                    $crate::module::table::apart(d.table),
-                    concat!("`", stringify!($cname), "` has rows that overlap"),
-                );
-                assert!(
-                    !$crate::module::table::gives(d.table, d.base),
-                    concat!("`", stringify!($cname), "` has a row that repeats the base value"),
-                );
-            };
-        )*
+        /// Values of concrete names for some plans.
+        pub const ENTRIES: &[$crate::module::Entry<'static>] =
+            &[$($crate::kernel_base!(@entry $($entry)*)),*];
+
+        const _: () = {
+            if let Some(fault) = $crate::module::idle(&DEFINES, &[], ENTRIES) {
+                panic!("{}", fault);
+            }
+        };
 
         /// One backend file's values.
         #[derive(Debug)]
@@ -639,9 +655,11 @@ macro_rules! kernel_base {
                 }
             )*
 
-            /// Takes the file's values for concrete names.
-            pub const fn over(mut self, overs: &[$crate::module::Over]) -> Self {
-                self.defines = $crate::module::over(self.defines, overs);
+            /// Checks the file's entries for concrete names.
+            pub const fn over(self, own: &[$crate::module::Entry<'static>]) -> Self {
+                if let Some(fault) = $crate::module::idle(&DEFINES, ENTRIES, own) {
+                    panic!("{}", fault);
+                }
                 self
             }
 
@@ -683,9 +701,12 @@ macro_rules! kernel_base {
 macro_rules! kernel_module {
     (
         @build $file:literal, [$($base:tt)+], $rule:literal, [$($flag:ident)*],
-        [$($over:tt)*], $($key:ident = $value:expr),* $(,)?
+        [$($oname:ident = $ovalue:expr $(, rows $orows:expr)? $(, chip $ochip:expr)? ;)*],
+        $($key:ident = $value:expr),* $(,)?
     ) => {
-        const OVERS: &[$crate::module::Over] = &$crate::kernel_module!(@overs [] $($over)*);
+        const OVERS: &[$crate::module::Entry<'static>] = &[$(
+            $crate::kernel_base!(@entry $oname = $ovalue, [$($orows)?], [$($ochip)?])
+        ),*];
 
         pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {
             krate: $crate::module::home(file!()),
@@ -698,6 +719,7 @@ macro_rules! kernel_module {
                 ..$crate::Needs::NONE
             },
             defines: &PORT.defines,
+            entries: [$($base)+::ENTRIES, OVERS],
         };
 
         pub(crate) static PORT: $($base)+::Port =
@@ -729,41 +751,6 @@ macro_rules! kernel_module {
                 lacks = $crate::module::lacks($crate::module::home(file!()))
             );
         };
-    };
-    (@overs [$($done:expr,)*]) => {
-        [$($done,)*]
-    };
-    (
-        @overs [$($done:expr,)*] $name:ident = by $key:ident {
-            $($when:expr => $row:expr),* $(, else => $plain:expr)? $(,)?
-        } $(, $($rest:tt)*)?
-    ) => {
-        $crate::kernel_module!(@overs [$($done,)* $crate::module::Over {
-            name: stringify!($name),
-            value: $crate::kernel_module!(@plain $($plain)?),
-            table: &[$($crate::module::table::$key($when, $row)),*],
-            faults: $crate::kernel_module!(@faults $name),
-        },] $($($rest)*)?)
-    };
-    (@overs [$($done:expr,)*] $name:ident = $value:expr $(, $($rest:tt)*)?) => {
-        $crate::kernel_module!(@overs [$($done,)* $crate::module::Over {
-            name: stringify!($name),
-            value: Some($value),
-            table: &[],
-            faults: $crate::kernel_module!(@faults $name),
-        },] $($($rest)*)?)
-    };
-    (@plain) => {
-        None
-    };
-    (@plain $plain:expr) => {
-        Some($plain)
-    };
-    (@faults $name:ident) => {
-        [
-            concat!("`", stringify!($name), "` repeats the value under it"),
-            concat!("`", stringify!($name), "` has rows that overlap"),
-        ]
     };
     (@opt $head:tt [$($flag:ident)*] $over:tt needs = [$($new:ident),* $(,)?], $($rest:tt)*) => {
         $crate::kernel_module!(@opt $head [$($new)*] $over $($rest)*);

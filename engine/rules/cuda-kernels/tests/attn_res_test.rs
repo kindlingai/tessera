@@ -294,7 +294,7 @@ fn values_follow_plan() {
     let mut dev = Device::guess(&Settings::default())
         .on(cuda_platform())
         .pinned(pins);
-    dev.knobs.parse("attn_res:warps=4@M=16..32").unwrap();
+    dev.knobs.parse("attn_res:warps=4,rows=16..32").unwrap();
     assert!(text_at(&dev, 1, 4).contains("#define AR_WARPS 9\n"));
     assert!(text_at(&dev, 1, 16).contains("#define AR_WARPS 4\n"));
     assert!(text_at(&dev, 3, 4).contains("#define AR_MIN_GROUPS_N3 0\n"));

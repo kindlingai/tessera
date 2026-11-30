@@ -1,33 +1,54 @@
-use super::guards::bare_bounds;
-use super::table::{Row, Target, When, apart, chip, pick, repeats, rows};
-use crate::{Backend, Knob, Knobs, register_knob};
+use super::table::{Entry, Target, acts, span, value};
+use crate::{Knob, Knobs, register_knob};
 
-const TABLE: [Row; 2] = [rows(4..=8, 2), rows(24..=32, 3)];
+const fn entry(
+    value: usize,
+    rows: Option<(u64, u64)>,
+    chip: Option<&'static str>,
+) -> Entry<'static> {
+    Entry {
+        name: "k",
+        value,
+        rows,
+        chip,
+        fault: "",
+    }
+}
+
+const BASE: [Entry; 2] = [
+    entry(2, Some(span(24..=32)), None),
+    entry(3, None, Some("sm_100")),
+];
 
 fn at(rows: u64, chip: &str) -> Target<'_> {
     Target { rows, chip }
 }
 
 #[test]
-fn rows_and_chips_pick() {
-    assert_eq!(pick(&TABLE, &at(8, "")), Some(2));
-    assert_eq!(pick(&TABLE, &at(9, "")), None);
-    assert_eq!(pick(&[chip("sm_100", 3)], &at(1, "sm_100")), Some(3));
-    assert_eq!(pick(&[chip("sm_100", 3)], &at(1, "sm_121")), None);
-    assert!(apart(&TABLE));
-    assert!(!apart(&[rows(4..=8, 2), rows(8..=9, 3)]));
-    assert!(!apart(&[chip("a", 2), chip("a", 3)]));
+fn last_match_wins() {
+    let pick = |rows, chip| value("k", Some(1), [&BASE, &[]], None, &at(rows, chip));
+    assert_eq!(pick(8, ""), Some(1));
+    assert_eq!(pick(24, ""), Some(2));
+    assert_eq!(pick(33, ""), Some(1));
+    assert_eq!(pick(24, "sm_100"), Some(3));
+    assert_eq!(value("other", None, [&BASE, &[]], None, &at(24, "")), None);
 }
 
 #[test]
-fn rows_repeat_under() {
-    // The base value alone is under the row.
-    assert!(repeats(&rows(1..=2, 7), &[], 7));
-    assert!(!repeats(&rows(1..=2, 6), &[], 7));
-    // Rows of the same value cover it.
-    assert!(repeats(&rows(5..=7, 2), &TABLE, 1));
-    assert!(!repeats(&rows(5..=9, 2), &TABLE, 1));
-    assert!(!repeats(&rows(5..=7, 1), &TABLE, 1));
+fn idle_entries_show() {
+    let acts_on = |upper: &[Entry]| acts(Some(1), [&BASE[..1], upper], upper.len() - 1);
+    // Equal to the value under it, for each plan.
+    assert!(!acts_on(&[entry(1, Some((4, 8)), None)]));
+    assert!(!acts_on(&[entry(2, Some((25, 30)), None)]));
+    assert!(!acts(Some(1), [&BASE, &[BASE[1]]], 0));
+    // One row of the range differs, or one chip does.
+    assert!(acts_on(&[entry(2, Some((25, 33)), None)]));
+    assert!(acts(Some(1), [&BASE, &[entry(2, Some((25, 30)), None)]], 0));
+    // A duplicate, then an entry a later one hides.
+    assert!(!acts_on(&[entry(5, None, None), entry(5, None, None)]));
+    let hidden = [entry(5, Some((4, 8)), None), entry(6, Some((2, 9)), None)];
+    assert!(!acts(Some(1), [&BASE, &hidden], 0));
+    assert!(acts(Some(1), [&BASE, &hidden], 1));
 }
 
 #[test]
@@ -40,22 +61,14 @@ fn flags_take_tests() {
     });
     let mut knobs = Knobs::default();
     knobs.parse("table_test:k=5").unwrap();
-    knobs.parse("table_test:k=2@M=16..32").unwrap();
+    knobs.parse("table_test:k=2,rows=16..32").unwrap();
+    knobs.parse("table_test:k=3,chip=sm_100,rows=32").unwrap();
     assert_eq!(knobs.at("table_test", "k", &at(8, "")), Some(5));
     assert_eq!(knobs.at("table_test", "k", &at(32, "")), Some(2));
-    // One knob takes rows tests or chip tests, never both.
-    let mixed = knobs.parse("table_test:k=3@chip=sm_100").unwrap_err();
-    assert!(mixed.contains("overlaps"), "{mixed}");
-    let overlap = knobs.parse("table_test:k=4@M=32..40").unwrap_err();
-    assert!(overlap.contains("overlaps"), "{overlap}");
-    assert!(knobs.parse("table_test:k=4@rows=3").is_err());
-    assert_eq!(When::parse("M=4"), Ok(When::Rows(4, 4)));
-}
-
-#[test]
-fn bounds_need_a_name() {
-    let text = "#if defined(TESSERA_HIP)\n__launch_bounds__(64)\n#endif\n\
-                __launch_bounds__(WARPS * 32u, GROUPS)\n__launch_bounds__(WARPS * 32u, 3)\n";
-    assert_eq!(bare_bounds(text, Backend::Cuda), 1);
-    assert_eq!(bare_bounds(text, Backend::Rocm), 2);
+    assert_eq!(knobs.at("table_test", "k", &at(32, "sm_100")), Some(3));
+    assert_eq!(knobs.get("table_test", "k"), Some(5));
+    let idle = knobs.parse("table_test:k=2,rows=20..24").unwrap_err();
+    assert!(idle.contains("changes nothing"), "{idle}");
+    assert!(knobs.parse("table_test:k=4,cols=3").is_err());
+    assert!(knobs.parse("table_test:k=4,rows=9..3").is_err());
 }

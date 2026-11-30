@@ -30,7 +30,8 @@ tessera_lower::kernel_base! {
         // Unset, the text keeps its own launch bound.
         min_groups: AR_MIN_GROUPS = 0, knob 1..=32, unset;
         // The bound of the three-query entry alone.
-        min_groups_n3: AR_MIN_GROUPS_N3 = 0, by chip { "sm_100" => 3 }, knob 1..=32, unset;
+        min_groups_n3: AR_MIN_GROUPS_N3 = 0, knob 1..=32, unset;
+        min_groups_n3 = 3, chip "sm_100";
     }
 }
 

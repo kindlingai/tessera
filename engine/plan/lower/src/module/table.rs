@@ -3,32 +3,22 @@
 use std::ops::RangeInclusive;
 use tessera_graph::same_text;
 
-/// The test of one table row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum When<'a> {
-    /// The plan's rows, from the first to the second.
-    Rows(u64, u64),
-    /// The platform's architecture name.
-    Chip(&'a str),
-}
-
-/// A value for the plans its test holds at.
+/// A value for one name, for some plans.
 #[derive(Clone, Copy, Debug)]
-pub struct Row {
-    pub when: When<'static>,
+pub struct Entry<'a> {
+    pub name: &'a str,
     pub value: usize,
+    /// The first and last plan rows, or any.
+    pub rows: Option<(u64, u64)>,
+    /// The platform's architecture name, or any.
+    pub chip: Option<&'a str>,
+    /// The fault text for an entry without effect.
+    pub fault: &'a str,
 }
 
-/// A row for plans of `range` rows.
-pub const fn rows(range: RangeInclusive<u64>, value: usize) -> Row {
-    let when = When::Rows(*range.start(), *range.end());
-    Row { when, value }
-}
-
-/// A row for plans on the chip called `name`.
-pub const fn chip(name: &'static str, value: usize) -> Row {
-    let when = When::Chip(name);
-    Row { when, value }
+/// The ends of `range`.
+pub const fn span(range: RangeInclusive<u64>) -> (u64, u64) {
+    (*range.start(), *range.end())
 }
 
 /// The plan a value resolves for.
@@ -39,111 +29,111 @@ pub struct Target<'a> {
 }
 
 impl Target<'_> {
-    /// A plan outside every row.
+    /// A plan outside every test.
     pub const NONE: Target<'static> = Target { rows: 0, chip: "" };
 }
 
-impl<'a> When<'a> {
-    pub fn holds(&self, target: &Target) -> bool {
-        match *self {
-            When::Rows(from, to) => (from..=to).contains(&target.rows),
-            When::Chip(name) => name == target.chip,
-        }
+impl Entry<'_> {
+    pub const fn holds(&self, target: &Target) -> bool {
+        let rows = match self.rows {
+            Some((from, to)) => from <= target.rows && target.rows <= to,
+            None => true,
+        };
+        let chip = match self.chip {
+            Some(name) => same_text(name, target.chip),
+            None => true,
+        };
+        rows && chip
     }
 
-    /// Whether one plan can match both. Unlike keys always can.
-    pub const fn meets(&self, other: &When) -> bool {
-        match (*self, *other) {
-            (When::Rows(a, b), When::Rows(c, d)) => a <= d && c <= b,
-            (When::Chip(a), When::Chip(b)) => same_text(a, b),
-            _ => true,
-        }
-    }
-
-    /// The count of this row's plans in `other`.
-    const fn shared(&self, other: &When) -> u64 {
-        match (*self, *other) {
-            (When::Rows(a, b), When::Rows(c, d)) if a <= d && c <= b => {
-                let from = if a > c { a } else { c };
-                let to = if b < d { b } else { d };
-                to - from + 1
-            }
-            (When::Chip(a), When::Chip(b)) if same_text(a, b) => 1,
-            _ => 0,
-        }
-    }
-
-    const fn count(&self) -> u64 {
-        match *self {
-            When::Rows(from, to) => to - from + 1,
-            When::Chip(_) => 1,
-        }
-    }
-
-    /// Reads `M=4`, `M=4..8` with both ends, or `chip=name`.
-    pub fn parse(text: &'a str) -> Result<Self, String> {
-        let bad = || format!("`@{text}` is not @M=rows, @M=first..last or @chip=name");
-        match text.split_once('=') {
-            Some(("chip", name)) if !name.is_empty() => Ok(When::Chip(name)),
-            Some(("M", span)) => {
-                let (from, to) = span.split_once("..").unwrap_or((span, span));
-                let from = from.parse::<u64>().map_err(|_| bad())?;
-                let to = to.parse::<u64>().map_err(|_| bad())?;
-                if from > to {
-                    return Err(bad());
-                }
-                Ok(When::Rows(from, to))
-            }
-            _ => Err(bad()),
+    /// The rows where a value may change near this entry.
+    const fn ends(&self) -> [u64; 4] {
+        match self.rows {
+            Some((from, to)) => [from.saturating_sub(1), from, to, to.saturating_add(1)],
+            None => [0; 4],
         }
     }
 }
 
-/// The value of the row that holds at `target`.
-pub fn pick(table: &[Row], target: &Target) -> Option<usize> {
-    table.iter().find(|r| r.when.holds(target)).map(|r| r.value)
+/// The last entry that holds, else `base`. `skip` hides one.
+pub const fn value(
+    name: &str,
+    base: Option<usize>,
+    layers: [&[Entry]; 2],
+    skip: Option<usize>,
+    target: &Target,
+) -> Option<usize> {
+    let mut out = base;
+    let mut layer = 0;
+    while layer < 2 {
+        let entries = layers[layer];
+        let mut i = 0;
+        while i < entries.len() {
+            let e = &entries[i];
+            let skipped = layer == 1 && matches!(skip, Some(at) if at == i);
+            if !skipped && same_text(e.name, name) && e.holds(target) {
+                out = Some(e.value);
+            }
+            i += 1;
+        }
+        layer += 1;
+    }
+    out
 }
 
-/// Whether one plan matches at most one row.
-pub const fn apart(table: &[Row]) -> bool {
+const fn same(a: Option<usize>, b: Option<usize>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Entry `at` of both layers taken as one list.
+const fn nth<'a, 'b>(layers: [&'b [Entry<'a>]; 2], at: usize) -> Option<&'b Entry<'a>> {
+    if at < layers[0].len() {
+        Some(&layers[0][at])
+    } else if at - layers[0].len() < layers[1].len() {
+        Some(&layers[1][at - layers[0].len()])
+    } else {
+        None
+    }
+}
+
+/// Whether upper entry `at` changes some plan's value.
+pub const fn acts(base: Option<usize>, layers: [&[Entry]; 2], at: usize) -> bool {
+    let entry = &layers[1][at];
+    let count = layers[0].len() + layers[1].len();
     let mut i = 0;
-    while i < table.len() {
-        let mut j = i + 1;
-        while j < table.len() {
-            if table[i].when.meets(&table[j].when) {
-                return false;
+    // Values change at range ends. Past the list: rows zero.
+    while i <= count {
+        let ends = match nth(layers, i) {
+            Some(near) => near.ends(),
+            None => [0; 4],
+        };
+        let mut j = 0;
+        // Past the list: an unnamed chip.
+        while j <= count {
+            let chip = match nth(layers, j) {
+                Some(Entry {
+                    chip: Some(chip), ..
+                }) => *chip,
+                _ => "",
+            };
+            let mut end = 0;
+            while end < ends.len() {
+                let rows = ends[end];
+                let target = Target { rows, chip };
+                let with = value(entry.name, base, layers, None, &target);
+                let without = value(entry.name, base, layers, Some(at), &target);
+                if entry.holds(&target) && !same(with, without) {
+                    return true;
+                }
+                end += 1;
             }
             j += 1;
         }
         i += 1;
     }
-    true
-}
-
-/// Whether some row gives `value`.
-pub const fn gives(table: &[Row], value: usize) -> bool {
-    let mut i = 0;
-    while i < table.len() {
-        if table[i].value == value {
-            return true;
-        }
-        i += 1;
-    }
     false
-}
-
-/// Whether `row` gives what `under` and `base` give without it.
-pub const fn repeats(row: &Row, under: &[Row], base: usize) -> bool {
-    let mut covered = 0;
-    let mut i = 0;
-    while i < under.len() {
-        if row.when.meets(&under[i].when) {
-            if under[i].value != row.value {
-                return false;
-            }
-            covered += row.when.shared(&under[i].when);
-        }
-        i += 1;
-    }
-    covered == row.when.count() || base == row.value
 }
