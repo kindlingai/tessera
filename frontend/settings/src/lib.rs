@@ -10,16 +10,31 @@ static NO_GPU: OnceLock<String> = OnceLock::new();
 
 /// Why a GPU build fell back to the CPU.
 pub fn no_gpu() -> Option<String> {
+    read();
     let why = NO_GPU.get()?;
+    let choices: Vec<String> = gpus()
+        .map(|b| format!("TESSERA_BACKEND={}", b.name()))
+        .collect();
     Some(format!(
-        "no GPU runtime loaded, so tesserax runs on the CPU ({why}). \
-         Set TESSERA_BACKEND=rocm or TESSERA_BACKEND=cuda to use that GPU and stop on its error, \
-         or TESSERA_BACKEND=cpu to use the CPU without this message"
+        "tesserax runs on the CPU because no GPU runtime is ready ({why}). \
+         Set {} to require that GPU and stop on its error, \
+         or TESSERA_BACKEND=host to keep the CPU without this message",
+        choices.join(" or ")
     ))
 }
 
+/// The GPU backends this build has.
+fn gpus() -> impl Iterator<Item = Backend> {
+    Backend::ALL
+        .iter()
+        .copied()
+        .filter(|b| tessera_engine::built(*b))
+}
+
 /// The GPU that loads, else the host and the reason.
-fn automatic() -> Pick {
+fn automatic(settings: &Settings) -> Pick {
+    // The toolkit folders, such as ROCM_PATH, guide the runtime search.
+    tessera_engine::configure(settings);
     if let Some(gpu) = tessera_engine::gpu() {
         return Pick::Gpu(gpu);
     }
@@ -27,6 +42,25 @@ fn automatic() -> Pick {
         let _ = NO_GPU.set(why);
     }
     Pick::Host
+}
+
+/// A `TESSERA_BACKEND` value this build can use, if any.
+fn chosen(value: Option<&str>) -> Option<Pick> {
+    match value? {
+        "host" => return Some(Pick::Host),
+        "cpu" => return Some(Pick::Cpu),
+        _ => {}
+    }
+    let named = Backend::named(value?)?;
+    if !tessera_engine::built(named) {
+        let names: Vec<&str> = gpus().map(Backend::name).collect();
+        panic!(
+            "TESSERA_BACKEND={}: this build supports host, cpu and {}",
+            named.name(),
+            names.join(", ")
+        );
+    }
+    Some(Pick::Gpu(named))
 }
 
 /// The `TESSERA_` variables.
@@ -197,13 +231,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
     if let Some(device) = env.device {
         tessera_engine::select(device);
     }
-    let named = env.backend.as_deref().and_then(Backend::named);
-    let backend = match (env.backend.as_deref(), named) {
-        (Some("host"), _) => Pick::Host,
-        (Some("cpu"), _) => Pick::Cpu,
-        (_, Some(gpu)) => Pick::Gpu(gpu),
-        _ => automatic(),
-    };
+    let chose = chosen(env.backend.as_deref());
     let cache = |dir: &str| Some(std::env::home_dir()?.join(".cache/tessera").join(dir));
     let costs = env.costs.or_else(|| cache("costs"));
     let check = env.check.or_else(|| cache("check"));
@@ -238,8 +266,8 @@ fn parse(knobs: &[(String, String)]) -> Settings {
     let hub = (var("HF_HUB_CACHE"))
         .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
         .or_else(|| Some(std::env::home_dir()?.join(".cache/huggingface/hub")));
-    Settings {
-        backend,
+    let mut settings = Settings {
+        backend: chose.unwrap_or(Pick::Host),
         host_lanes: env.lanes.unwrap_or(32),
         costs,
         check,
@@ -266,7 +294,11 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         split_rows: env.split_rows.unwrap_or(4096),
         own_rows: env.own_rows.unwrap_or(64),
         vision_path: env.vision_path,
+    };
+    if chose.is_none() {
+        settings.backend = automatic(&settings);
     }
+    settings
 }
 
 /// The Hugging Face host.

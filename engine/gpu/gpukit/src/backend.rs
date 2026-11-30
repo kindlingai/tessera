@@ -53,6 +53,15 @@ pub fn picked() -> Option<Backend> {
     available().filter(|b| ready(*b))
 }
 
+/// Whether this build can dispatch to `backend`.
+pub fn built(backend: Backend) -> bool {
+    match backend {
+        Backend::Metal => cfg!(target_os = "macos"),
+        Backend::Cuda => cfg!(feature = "cuda"),
+        Backend::Rocm => cfg!(feature = "rocm"),
+    }
+}
+
 /// Why each built GPU runtime failed to load.
 pub fn missing() -> Option<String> {
     if picked().is_some() {

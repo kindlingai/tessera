@@ -38,7 +38,7 @@ impl Library {
             if !lib.is_null() {
                 return Ok(Self(lib));
             }
-            last = last_error();
+            last = format!("{name}: {}", last_error());
         }
         Err(last)
     }
@@ -48,7 +48,7 @@ impl Library {
         let c_path = CString::new(path).map_err(|e| format!("bad library path: {e}"))?;
         let lib = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
         if lib.is_null() {
-            return Err(last_error());
+            return Err(format!("{path}: {}", last_error()));
         }
         Ok(Self(lib))
     }
