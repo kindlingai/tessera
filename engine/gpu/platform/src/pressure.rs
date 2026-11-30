@@ -16,8 +16,6 @@ pub struct Memory {
     pub level: Option<Level>,
     /// PSI `some` and `full` avg10, in percent.
     pub stall: Option<[f64; 2]>,
-    /// Pages swapped out while sampled, without PSI.
-    pub swapped: Option<u64>,
     /// Bytes free without swapping.
     pub available: Option<u64>,
 }
@@ -101,9 +99,6 @@ impl Memory {
         if let Some([some, full]) = self.stall {
             parts.push(format!("PSI some {some:.0}%, full {full:.0}%"));
         }
-        if let Some(pages) = self.swapped {
-            parts.push(format!("{pages} pages swapped out"));
-        }
         if let Some(bytes) = self.available {
             parts.push(format!("{:.1} GB available", bytes as f64 / 1e9));
         }
@@ -132,8 +127,8 @@ pub(crate) fn psi_level([some, full]: [f64; 2]) -> Level {
     if full >= 70.0 {
         return Level::Critical;
     }
-    // lmkd: 70 ms per 1 s partly stalled is pressure.
-    if full > 0.0 || some >= 7.0 {
+    // lmkd: 70 ms per 1 s stalled is pressure.
+    if full >= 7.0 || some >= 7.0 {
         return Level::High;
     }
     Level::Normal
@@ -149,14 +144,6 @@ pub(crate) fn darwin_level(raw: u64) -> Option<Level> {
     }
 }
 
-/// One `/proc/vmstat` counter, by name.
-pub(crate) fn vmstat(text: &str, name: &str) -> Option<u64> {
-    let line = text
-        .lines()
-        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))?;
-    line.trim().parse().ok()
-}
-
 /// Host memory pressure now.
 pub fn memory() -> Memory {
     let available = Some(crate::platform::host_available()).filter(|&b| b > 0);
@@ -169,20 +156,10 @@ pub fn memory() -> Memory {
         };
     }
     let psi = std::fs::read_to_string("/proc/pressure/memory").ok();
-    if let Some(stall) = psi.as_deref().and_then(psi_stall) {
-        let (level, stall) = (Some(psi_level(stall)), Some(stall));
-        return Memory {
-            level,
-            stall,
-            swapped: None,
-            available,
-        };
-    }
-    let swapped = swap_delta();
+    let stall = psi.as_deref().and_then(psi_stall);
     Memory {
-        level: swapped.map(|p| if p > 0 { Level::High } else { Level::Normal }),
-        stall: None,
-        swapped,
+        level: stall.map(psi_level),
+        stall,
         available,
     }
 }
@@ -193,12 +170,4 @@ fn darwin_raw() -> u64 {
     return crate::platform::sysctl(c"kern.memorystatus_vm_pressure_level");
     #[cfg(not(target_os = "macos"))]
     0
-}
-
-/// Pages swapped out over lmkd's 1 s PSI window.
-fn swap_delta() -> Option<u64> {
-    let read = || vmstat(&std::fs::read_to_string("/proc/vmstat").ok()?, "pswpout");
-    let before = read()?;
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    Some(read()?.saturating_sub(before))
 }

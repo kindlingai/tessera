@@ -1,6 +1,4 @@
-use crate::pressure::{
-    Level, Memory, Process, Snapshot, darwin_level, psi_level, psi_stall, vmstat,
-};
+use crate::pressure::{Level, Memory, Process, Snapshot, darwin_level, psi_level, psi_stall};
 
 #[test]
 fn reads_psi() {
@@ -10,15 +8,13 @@ fn reads_psi() {
     assert_eq!(psi_stall("some avg10=1.00\n"), None);
     assert_eq!(psi_level([0.5, 0.0]), Level::Normal);
     assert_eq!(psi_level([12.5, 0.0]), Level::High);
-    assert_eq!(psi_level([1.0, 0.1]), Level::High);
+    assert_eq!(psi_level([1.0, 0.1]), Level::Normal);
+    assert_eq!(psi_level([8.0, 7.5]), Level::High);
     assert_eq!(psi_level([90.0, 75.0]), Level::Critical);
 }
 
 #[test]
-fn reads_counters() {
-    let text = "pswpin 10\npswpout 2048\npswpout_extra 1\n";
-    assert_eq!(vmstat(text, "pswpout"), Some(2048));
-    assert_eq!(vmstat(text, "pgfault"), None);
+fn reads_darwin() {
     assert_eq!(darwin_level(1), Some(Level::Normal));
     assert_eq!(darwin_level(2), Some(Level::High));
     assert_eq!(darwin_level(4), Some(Level::Critical));
