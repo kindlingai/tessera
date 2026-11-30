@@ -321,8 +321,8 @@ TESSERA_FN void rocm_mm_bf16_run(const float* x, const u16* w, const float* othe
     u32 lane16 = lane & 15u;
     u32 sw = bf16_swizzle<BK>(lane16);
     constexpr u32 BUFS = DBUF ? 2u : 1u;
-    __shared__ alignas(16) short s_x[BUFS][BM][BK];
-    __shared__ alignas(16) short s_w[BUFS][BN][BK];
+    alignas(16) __shared__ short s_x[BUFS][BM][BK];
+    alignas(16) __shared__ short s_w[BUFS][BN][BK];
 
     if (step0 < step1) {
         float4 rx[BM / (NT / (BK / 4u))];
@@ -405,9 +405,9 @@ TESSERA_FN void rocm_mm_blk_run(const float* x, const u8* w, const float* other,
     u32 g1 = SPLIT ? ((split + 1u) * ng) / ks : ng;
 
     constexpr bool HI_LO = (BM == 16u);
-    __shared__ alignas(16) _Float16 s_xh[BM][40];
-    __shared__ alignas(16) _Float16 s_xl[HI_LO ? BM : 1u][40];
-    __shared__ alignas(16) _Float16 s_w[BN][40];
+    alignas(16) __shared__ _Float16 s_xh[BM][40];
+    alignas(16) __shared__ _Float16 s_xl[HI_LO ? BM : 1u][40];
+    alignas(16) __shared__ _Float16 s_w[BN][40];
     __shared__ float s_sc[IS_MXFP8 ? BN : 1u];
     __shared__ _Float16 lut[IS_MXFP8 ? 256u : 1u];
 
@@ -528,8 +528,8 @@ TESSERA_FN void rocm_mm_int4_k128_run(const float* x, const u8* w, const float* 
     u32 c0 = bn * BN, r0 = blockIdx.y * BM, ng = k >> 5u, k_chunks = (ng + 3u) >> 2u;
     u32 s0 = SPLIT ? (split * k_chunks) / ks : 0u;
     u32 s1 = SPLIT ? ((split + 1u) * k_chunks) / ks : k_chunks;
-    __shared__ alignas(16) _Float16 s_x[BM][BK];
-    __shared__ alignas(16) _Float16 s_w[BN][BK];
+    alignas(16) __shared__ _Float16 s_x[BM][BK];
+    alignas(16) __shared__ _Float16 s_w[BN][BK];
     v8f acc[WM][1] = {};
     u32 sw = bf16_swizzle<BK>(lane16);
     u32 tr = tid >> 5u, tc = (tid & 31u) << 2u;
