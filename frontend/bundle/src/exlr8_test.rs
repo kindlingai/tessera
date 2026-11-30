@@ -22,6 +22,17 @@ const CONFIG: &str = r#"{
   "index_topk": 4, "index_topk_freq": 1
 }"#;
 
+/// One f32 slice shaped like weight `at` in `g`.
+fn weight_slice(g: &tessera_engine::Graph, at: usize, name: String) -> Slice {
+    let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
+    let shape = g.weights[at].ty.shape.0.iter().map(axis).collect();
+    Slice {
+        name,
+        shape,
+        stored: Stored::F32,
+    }
+}
+
 /// Every weight finds the slice an exlr8 release names.
 #[test]
 fn rotated_names_resolve() {
@@ -35,7 +46,7 @@ fn rotated_names_resolve() {
     let g = program::<RotatedMoe>(&c);
     let rules = rules(&c, true);
     let mut slices = Vec::new();
-    for w in &g.weights {
+    for (at, w) in g.weights.iter().enumerate() {
         let seg = |s: &PathSeg| match s {
             PathSeg::Field(f) => f.clone(),
             PathSeg::Index(i) => i.to_string(),
@@ -56,13 +67,7 @@ fn rotated_names_resolve() {
             None if bare.iter().any(|b| stem.ends_with(b)) => stem.clone(),
             None => format!("{stem}.weight"),
         };
-        let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        let shape = w.ty.shape.0.iter().map(axis).collect();
-        slices.push(Slice {
-            name,
-            shape,
-            stored: Stored::F32,
-        });
+        slices.push(weight_slice(&g, at, name));
     }
     let claims = resolve(&g, &slices, &[&rules]).unwrap();
     assert_eq!(claims.len(), g.weights.len());
@@ -539,27 +544,27 @@ fn qwen4_dense_rules() {
     let g = qwen4_program::<DenseMlp>(&c);
     for lm in ["model", "model.language_model"] {
         let rules = rules_with(&c, false, lm);
-        let mut slices = Vec::new();
-        for w in &g.weights {
-            let path = PathSeg::dotted(&w.path);
-            let (_, stem) = rules.iter().find(|(p, _)| *p == path).unwrap();
-            let bare = stem.ends_with("dt_bias") || stem.ends_with("A_log");
-            let name = if bare {
-                stem.clone()
-            } else {
-                format!("{stem}.weight")
-            };
-            let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-            let shape = w.ty.shape.0.iter().map(axis).collect();
-            slices.push(Slice {
-                name,
-                shape,
-                stored: Stored::F32,
-            });
-        }
+        let slices: Vec<Slice> = g
+            .weights
+            .iter()
+            .enumerate()
+            .map(|(at, w)| {
+                let path = PathSeg::dotted(&w.path);
+                let (_, stem) = rules.iter().find(|(p, _)| *p == path).unwrap();
+                let bare = stem.ends_with("dt_bias") || stem.ends_with("A_log");
+                let name = if bare {
+                    stem.clone()
+                } else {
+                    format!("{stem}.weight")
+                };
+                weight_slice(&g, at, name)
+            })
+            .collect();
         assert_eq!(prefix_of(&slices), lm);
-        let claims = resolve(&g, &slices, &[&rules]).unwrap();
-        assert_eq!(claims.len(), g.weights.len());
+        assert_eq!(
+            resolve(&g, &slices, &[&rules]).unwrap().len(),
+            g.weights.len()
+        );
         assert!(
             slices
                 .iter()
