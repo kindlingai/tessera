@@ -611,76 +611,53 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
         RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, ks, sm, is_last);             \
     }
 
-template <u32 NT, bool SPLIT>
+template <bool R64> struct fg_mx_multi_smem { using type = fg_mx_smem; };
+template <> struct fg_mx_multi_smem<true> { using type = fg_mx64_smem; };
+
+template <u32 NT, bool SPLIT, bool R64>
+static __device__ __forceinline__ void fg_mxfp8_multi_run(
+    const mma::x_t* x, const u8* w, mma::y_t* y, float* part, u32* cnt, u32 m, u32 n, u32 k,
+    u32 ks, u32 p, u32 ob_base, u32 ob_l) {
+    constexpr u32 SH = R64 ? 6u : 4u;
+    __shared__ typename fg_mx_multi_smem<R64>::type sm;
+    __shared__ u32 is_last;
+    float* p_ptr = SPLIT ? (part + u64(ob_base) * ks * (u64(m) << SH)) : nullptr;
+    u32* c_ptr = SPLIT ? (cnt + ob_base) : nullptr;
+    u32 bx_l = SPLIT ? (p * (n >> SH) + ob_l) : ob_l;
+    if constexpr (R64) {
+        fg_mxfp8_r64<SPLIT, SPLIT>(x, w, nullptr, y, p_ptr, c_ptr, m, n, k, 0u, ks, sm, is_last,
+                                   bx_l);
+    } else {
+        fg_mxfp8_mm<NT, SPLIT>(x, w, nullptr, y, p_ptr, c_ptr, m, n, k, 0u, ks, sm, is_last, bx_l);
+    }
+}
+
+template <u32 NT, bool SPLIT, bool R64 = false>
 static __device__ __forceinline__ void fg_mxfp8_m2(
     const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,
     float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 k, u32 ks) {
-    __shared__ fg_mx_smem sm;
-    __shared__ u32 is_last;
-    u32 nb0 = n0 >> 4u, tot = nb0 + (n1 >> 4u);
+    constexpr u32 SH = R64 ? 6u : 4u;
+    u32 nb0 = n0 >> SH, tot = nb0 + (n1 >> SH);
     u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
     bool s1 = bx >= nb0;
-    u32 n = s1 ? n1 : n0, ob_base = s1 ? nb0 : 0u, ob_l = bx - ob_base;
-    fg_mxfp8_mm<NT, SPLIT>(x, s1 ? w1 : w0, nullptr, s1 ? y1 : y0,
-                           SPLIT ? (part + u64(ob_base) * ks * (u64(m) << 4)) : nullptr,
-                           SPLIT ? (cnt + ob_base) : nullptr, m, n, k, 0u, ks, sm, is_last,
-                           SPLIT ? (p * (n >> 4u) + ob_l) : ob_l);
+    u32 n = s1 ? n1 : n0, ob_base = s1 ? nb0 : 0u;
+    fg_mxfp8_multi_run<NT, SPLIT, R64>(x, s1 ? w1 : w0, s1 ? y1 : y0, part, cnt, m, n, k, ks, p,
+                                       ob_base, bx - ob_base);
 }
 
-template <u32 NT, bool SPLIT>
+template <u32 NT, bool SPLIT, bool R64 = false>
 static __device__ __forceinline__ void fg_mxfp8_m3(
     const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,
     mma::y_t* y1, mma::y_t* y2, float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 n2,
     u32 k, u32 ks) {
-    __shared__ fg_mx_smem sm;
-    __shared__ u32 is_last;
-    u32 nb0 = n0 >> 4u, nb01 = nb0 + (n1 >> 4u), tot = nb01 + (n2 >> 4u);
+    constexpr u32 SH = R64 ? 6u : 4u;
+    u32 nb0 = n0 >> SH, nb01 = nb0 + (n1 >> SH), tot = nb01 + (n2 >> SH);
     u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
     const u8* w = (bx < nb0) ? w0 : (bx < nb01 ? w1 : w2);
     mma::y_t* y = (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2);
     u32 n = (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2);
     u32 ob_base = (bx < nb0) ? 0u : (bx < nb01 ? nb0 : nb01);
-    u32 ob_l = bx - ob_base;
-    fg_mxfp8_mm<NT, SPLIT>(x, w, nullptr, y,
-                           SPLIT ? (part + u64(ob_base) * ks * (u64(m) << 4)) : nullptr,
-                           SPLIT ? (cnt + ob_base) : nullptr, m, n, k, 0u, ks, sm, is_last,
-                           SPLIT ? (p * (n >> 4u) + ob_l) : ob_l);
-}
-
-template <bool SPLIT>
-static __device__ __forceinline__ void fg_mxfp8_r64_m2(
-    const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,
-    float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 k, u32 ks) {
-    __shared__ fg_mx64_smem sm;
-    __shared__ u32 is_last;
-    u32 nb0 = n0 >> 6u, tot = nb0 + (n1 >> 6u);
-    u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
-    bool s1 = bx >= nb0;
-    u32 n = s1 ? n1 : n0, ob_base = s1 ? nb0 : 0u, ob_l = bx - ob_base;
-    fg_mxfp8_r64<SPLIT, SPLIT>(x, s1 ? w1 : w0, nullptr, s1 ? y1 : y0,
-                               SPLIT ? (part + u64(ob_base) * ks * (u64(m) << 6)) : nullptr,
-                               SPLIT ? (cnt + ob_base) : nullptr, m, n, k, 0u, ks, sm, is_last,
-                               SPLIT ? (p * (n >> 6u) + ob_l) : ob_l);
-}
-
-template <bool SPLIT>
-static __device__ __forceinline__ void fg_mxfp8_r64_m3(
-    const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,
-    mma::y_t* y1, mma::y_t* y2, float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 n2,
-    u32 k, u32 ks) {
-    __shared__ fg_mx64_smem sm;
-    __shared__ u32 is_last;
-    u32 nb0 = n0 >> 6u, nb01 = nb0 + (n1 >> 6u), tot = nb01 + (n2 >> 6u);
-    u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
-    const u8* w = (bx < nb0) ? w0 : (bx < nb01 ? w1 : w2);
-    mma::y_t* y = (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2);
-    u32 n = (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2);
-    u32 ob_base = (bx < nb0) ? 0u : (bx < nb01 ? nb0 : nb01);
-    u32 ob_l = bx - ob_base;
-    fg_mxfp8_r64<SPLIT, SPLIT>(x, w, nullptr, y,
-                               SPLIT ? (part + u64(ob_base) * ks * (u64(m) << 6)) : nullptr,
-                               SPLIT ? (cnt + ob_base) : nullptr, m, n, k, 0u, ks, sm, is_last,
-                               SPLIT ? (p * (n >> 6u) + ob_l) : ob_l);
+    fg_mxfp8_multi_run<NT, SPLIT, R64>(x, w, y, part, cnt, m, n, k, ks, p, ob_base, bx - ob_base);
 }
 
 #define FG_MX_M2_DEF(NAME, TH, BLK, RUN)                                                           \
@@ -731,8 +708,8 @@ FG_MX_M2_DEF(tessera_mm_mxfp8_r16_m2, 128, MM_MX_R16_BLK, (fg_mxfp8_m2<2u, false
 FG_MX_M3_DEF(tessera_mm_mxfp8_r16_m3, 128, MM_MX_R16_BLK, (fg_mxfp8_m3<2u, false>))
 FG_MX_M2_DEF(tessera_mm_mxfp8_r32_m2, 128, MM_MX_R32_BLK, (fg_mxfp8_m2<4u, false>))
 FG_MX_M3_DEF(tessera_mm_mxfp8_r32_m3, 128, MM_MX_R32_BLK, (fg_mxfp8_m3<4u, false>))
-FG_MX_M2_DEF(tessera_mm_mxfp8_r64_m2, 256, MM_MX_R64_BLK, fg_mxfp8_r64_m2<false>)
-FG_MX_M3_DEF(tessera_mm_mxfp8_r64_m3, 256, MM_MX_R64_BLK, fg_mxfp8_r64_m3<false>)
+FG_MX_M2_DEF(tessera_mm_mxfp8_r64_m2, 256, MM_MX_R64_BLK, (fg_mxfp8_m2<1u, false, true>))
+FG_MX_M3_DEF(tessera_mm_mxfp8_r64_m3, 256, MM_MX_R64_BLK, (fg_mxfp8_m3<1u, false, true>))
 // Split-K multi-output streaming MXFP8 matmul sharing one input activation.
 FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r8_m2_sk, 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m2<1u, true>))
 FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r8_m3_sk, 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m3<1u, true>))
@@ -740,8 +717,8 @@ FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r16_m2_sk, 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m2<
 FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r16_m3_sk, 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m3<2u, true>))
 FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r32_m2_sk, 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m2<4u, true>))
 FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r32_m3_sk, 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m3<4u, true>))
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r64_m2_sk, 256, MM_MX_R64_SK_BLK, fg_mxfp8_r64_m2<true>)
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r64_m3_sk, 256, MM_MX_R64_SK_BLK, fg_mxfp8_r64_m3<true>)
+FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r64_m2_sk, 256, MM_MX_R64_SK_BLK, (fg_mxfp8_m2<1u, true, true>))
+FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r64_m3_sk, 256, MM_MX_R64_SK_BLK, (fg_mxfp8_m3<1u, true, true>))
 // Staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
 FG_MX_DEF(tessera_mm_mxfp8_r64, 256, MM_MX_R64_BLK, fg_mx64_smem, (fg_mxfp8_r64<false>))
 // Split-K staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
