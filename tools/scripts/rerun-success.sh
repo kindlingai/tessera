@@ -4,11 +4,11 @@
 # it starts, so it is left alone. A success job that started or
 # finished may have read the old state. GitHub reruns a job only in
 # a finished run, so wait for the run, then rerun.
-# A rerun joins the CI concurrency group of its PR and cancels any
-# other run there. So a SHA that is no longer the head of an open PR is
-# left alone, as the run of the new head reads the new state. A
-# cancelled run is left alone too, as a rerun of its success job
-# fails again on the cancelled jobs it needs.
+# A SHA that is no longer the head of an open PR is left alone, as the
+# run of the new head reads the new state. A run with a cancelled job
+# other than success is left alone too, as a rerun of its success job
+# fails again on that job. Two runs can share a SHA, so a run that did
+# not end cancelled is picked first.
 # Needs GH_TOKEN and GITHUB_REPOSITORY.
 # The SHAs do not depend on each other, and one may wait for its run,
 # so each SHA runs in its own process. GitHub allows a client 100
@@ -19,30 +19,44 @@ if [ $# -gt 1 ]; then
 fi
 tmp=$(mktemp -d)
 status=0
+# Reads the jobs of run $1: the count of cancelled jobs other than
+# success, then the id and status of the success job.
+success_job() {
+    if ! gh run view -R "$GITHUB_REPOSITORY" "$1" --json jobs \
+        --jq '([.jobs[] | select(.name != "success" and .conclusion == "cancelled")] | length),
+            (.jobs[] | select(.name == "success") | "\(.databaseId) \(.status)")' >"$tmp/job"; then
+        echo "Could not read the jobs of run $1."
+        return 1
+    fi
+    job=
+    { read -r cancelled && read -r job jobstate; } <"$tmp/job" || true
+}
 for sha in "$@"; do
     if ! gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$sha" \
-        --json databaseId,status,conclusion --jq '.[0] // empty | "\(.databaseId) \(.status) \(.conclusion)"' >"$tmp/run"; then
+        --json databaseId,status,conclusion \
+        --jq '(map(select(.conclusion != "cancelled")) + .)[0] // empty | "\(.databaseId) \(.status)"' >"$tmp/run"; then
         echo "Could not list the CI runs of $sha."
         status=1
         continue
     fi
     [ -s "$tmp/run" ] || continue
-    read -r run state conclusion <"$tmp/run"
-    [ "$conclusion" != cancelled ] || continue
-    if ! gh run view -R "$GITHUB_REPOSITORY" "$run" --json jobs \
-        --jq '.jobs[] | select(.name == "success") | "\(.databaseId) \(.status)"' >"$tmp/job"; then
-        echo "Could not read the jobs of run $run."
+    read -r run state <"$tmp/run"
+    if ! success_job "$run"; then
         status=1
         continue
     fi
-    [ -s "$tmp/job" ] || continue
-    read -r job jobstate <"$tmp/job"
+    [ -n "$job" ] || continue
     if [ "$state" != completed ]; then
         case "$jobstate" in
         in_progress | completed) gh run watch -R "$GITHUB_REPOSITORY" "$run" >/dev/null || true ;;
         *) continue ;;
         esac
+        if ! success_job "$run"; then
+            status=1
+            continue
+        fi
     fi
+    [ "$cancelled" = 0 ] || continue
     if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
         --jq '"\(.head_repository.owner.login):\(.head_branch)"' >"$tmp/head" ||
         ! gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$(cat "$tmp/head")" \
