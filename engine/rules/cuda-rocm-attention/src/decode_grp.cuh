@@ -84,7 +84,7 @@ TESSERA_FN void dec_grp_body(const DecArgs& a) {
     constexpr u32 BK = DecGrpSmem<D>::BK;
     constexpr u32 NT_K = BK / 16u;
 
-    __shared__ alignas(16) DecGrpSmem<D> sm;
+    alignas(16) __shared__ DecGrpSmem<D> sm;
     FlashKept kept{a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table};
 
     u32 sp = blockIdx.x % a.splits;

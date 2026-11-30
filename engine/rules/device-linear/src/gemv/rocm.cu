@@ -262,7 +262,7 @@ extern "C" __global__ __launch_bounds__(64) void rocm_gemv_mxfp8(
     u32 lane = tid & 31u;
     u32 base = blockIdx.x * 16u + warp * 8u;
     u32 ng = k >> 5u;
-    __shared__ alignas(16) u32 sb[2][264];
+    alignas(16) __shared__ u32 sb[2][264];
     __shared__ float lut[256];
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {

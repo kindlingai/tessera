@@ -106,7 +106,7 @@ TESSERA_FN void sunk_rocm_body(
     constexpr u32 NT_K = BK / 16u;
     constexpr u32 RT = (16u + BK) / 16u;
 
-    __shared__ alignas(16) SunkSmem<D> sm;
+    alignas(16) __shared__ SunkSmem<D> sm;
     FlashKept kept{kept_mode, kept_param, page_shift, page_mask, page_table};
 
     u32 tid = threadIdx.x;
