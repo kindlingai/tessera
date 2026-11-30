@@ -84,16 +84,20 @@ runs:
       run: >
         docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
         tesserax:check /scripts/image-libs.sh $LIBS
-    # Check CLI help and embedded commit hash.
+    # Check CLI help, embedded commit, and GPU features.
     - shell: bash
       env:
         COMMIT: ${{ inputs.commit }}
       run: |
         set -euo pipefail
-        docker run --rm tesserax:check --help 2>&1 | grep -q usage
+        code=0
+        docker run --rm tesserax:check --help > "$RUNNER_TEMP/help" 2>&1 || code=$?
+        [ "$code" -eq 2 ]
+        grep -q usage "$RUNNER_TEMP/help"
         version=$(docker run --rm tesserax:check --version)
         echo "$version"
-        echo "$version" | grep -q "commit=$COMMIT"
+        printf '%s\n' "$version" | grep -q "commit=$COMMIT"
+        printf '%s\n' "$version" | grep -q "features=cuda,rocm"
     - if: inputs.push == 'true'
       id: push
       uses: docker/build-push-action@v6
