@@ -31,14 +31,14 @@ tessera_lower::kernel_base! {
     }
 }
 
-impl Tune {
-    fn groups(self) -> usize {
-        self.warps().expect("the text reads AR_WARPS")
-    }
+/// Lane groups in one thread group.
+fn groups(tune: Tune) -> usize {
+    const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
+    tune.0[WARPS].expect("the text reads AR_WARPS")
+}
 
-    fn threads(self) -> usize {
-        self.groups() * LANES
-    }
+fn threads(tune: Tune) -> usize {
+    groups(tune) * LANES
 }
 
 /// Fused depth attention residual in one backend's file.
@@ -51,7 +51,7 @@ impl Tune {
     order = Order::PerConfig,
     accepts = attn_res_accepts,
     emits = attn_res_emits,
-    needs = self.port.module.needs(self.group_bytes(), self.tune.threads()),
+    needs = self.port.module.needs(self.group_bytes(), threads(self.tune)),
     source = self.port.source(self.tune, self.port.entries[self.pick()]),
     launches = attn_res_launches,
     load = attn_res_load,
@@ -71,7 +71,7 @@ impl AttnRes {
     /// The `red` and `rms_red` arrays, plus the port's query bytes.
     fn group_bytes(&self) -> usize {
         let queries = self.spec.queries;
-        let warps = self.tune.groups();
+        let warps = groups(self.tune);
         4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries
     }
 }
@@ -85,11 +85,11 @@ fn attn_res_emits(_: &AttnRes, form: &dyn Stored) -> bool {
 }
 
 fn attn_res_launches(k: &AttnRes, step: &Step) -> Vec<Launch> {
-    k.spec.launches(step, k.tune.threads())
+    k.spec.launches(step, threads(k.tune))
 }
 
 fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
-    k.spec.load(k.tune.threads(), k.group_bytes() as f64)
+    k.spec.load(threads(k.tune), k.group_bytes() as f64)
 }
 
 /// Drafts the fused kernel with `port`'s file.

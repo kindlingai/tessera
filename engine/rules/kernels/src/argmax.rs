@@ -692,7 +692,8 @@ impl Entry {
     /// Threads and group bytes. Each lane group keeps eight bytes.
     fn size(&self, tune: Tune) -> (usize, usize) {
         self.size.unwrap_or_else(|| {
-            let threads = tune.threads().expect("the text reads ARGMAX_THREADS");
+            const THREADS: usize = tessera_lower::module::at(&DEFINES, "threads");
+            let threads = tune.0[THREADS].expect("the text reads ARGMAX_THREADS");
             (threads, threads / LANES * 8)
         })
     }

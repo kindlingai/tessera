@@ -36,6 +36,22 @@ pub const fn at(defines: &[Define], name: &str) -> usize {
     panic!("no such value")
 }
 
+/// One override: the name, the value, and the fault text.
+pub type Over = (&'static str, usize, &'static str);
+
+/// `defines` with a backend file's `overs`.
+pub const fn over<const N: usize>(mut defines: [Define; N], overs: &[Over]) -> [Define; N] {
+    let mut i = 0;
+    while i < overs.len() {
+        let (name, value, same) = overs[i];
+        let slot = at(&defines, name);
+        assert!(defines[slot].base != value, "{}", same);
+        defines[slot].over = Some(value);
+        i += 1;
+    }
+    defines
+}
+
 /// Each define's value, or `None` where the text omits it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tune<const N: usize>(pub [Option<usize>; N]);
@@ -43,6 +59,7 @@ pub struct Tune<const N: usize>(pub [Option<usize>; N]);
 /// The backend-neutral definition of one kernel module.
 #[derive(Clone, Copy, Debug)]
 pub struct Base {
+    /// The crate's directory name.
     pub krate: &'static str,
     /// The Rust file that holds the definition.
     pub file: &'static str,
@@ -52,6 +69,7 @@ pub struct Base {
 /// One backend's source file for a base.
 #[derive(Clone, Copy, Debug)]
 pub struct Module {
+    /// The crate's directory name.
     pub krate: &'static str,
     /// The source file name in the crate's `src`.
     pub file: &'static str,
@@ -75,11 +93,11 @@ gather! {
     pub static MODULES: scattered_collect::ScatteredSlice<Module>;
 }
 
-/// The end of `lead` then `-` in `bytes` from `at`.
+/// The end of `lead` then `-` or `_` in `bytes` from `at`.
 const fn after(bytes: &[u8], at: usize, lead: &str) -> Option<usize> {
     let lead = lead.as_bytes();
     let end = at + lead.len();
-    if end >= bytes.len() || bytes[end] != b'-' {
+    if end >= bytes.len() || !matches!(bytes[end], b'-' | b'_') {
         return None;
     }
     let mut i = 0;
@@ -121,6 +139,29 @@ pub const fn lacks(krate: &str) -> &'static [Backend] {
     match backend_of(krate) {
         Some(backend) => backend.others(),
         None => panic!("the crate name must name one backend"),
+    }
+}
+
+/// The crate directory of `file`, which is in its `src`.
+pub const fn home(file: &str) -> &str {
+    let bytes = file.as_bytes();
+    let mut ends = [0, 0, 0];
+    let mut i = bytes.len();
+    let mut found = 0;
+    while i > 0 && found < 3 {
+        i -= 1;
+        if bytes[i] == b'/' {
+            ends[found] = i;
+            found += 1;
+        }
+    }
+    assert!(found >= 2, "a kernel file is in a crate's src");
+    let from = if found == 3 { ends[2] + 1 } else { 0 };
+    let (head, _) = bytes.split_at(ends[1]);
+    let (_, name) = head.split_at(from);
+    match std::str::from_utf8(name) {
+        Ok(name) => name,
+        Err(_) => panic!("a UTF-8 path"),
     }
 }
 
@@ -307,11 +348,10 @@ pub fn orphans(rules: &Path, crates: &[&str]) -> Vec<String> {
             out.push(format!("{krate}: no src directory"));
             continue;
         };
-        let package = format!("tessera-{krate}");
         for entry in dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let kernel = [".cu", ".cuh", ".metal"].iter().any(|e| name.ends_with(e));
-            let named = MODULES.iter().any(|m| m.krate == package && m.file == name);
+            let named = MODULES.iter().any(|m| m.krate == *krate && m.file == name);
             if kernel && !named {
                 out.push(format!("{krate}/src/{name}"));
             }
@@ -338,7 +378,7 @@ macro_rules! kernel_base {
             $crate::rule::scatter! {
                 #[scatter($crate::module::BASES)]
                 static BASE: $crate::module::Base = $crate::module::Base {
-                    krate: env!("CARGO_PKG_NAME"),
+                    krate: $crate::module::home(file!()),
                     file: file!(),
                     defines: &DEFINES,
                 };
@@ -403,17 +443,11 @@ macro_rules! kernel_base {
                 }
             )*
 
-            $(
-                pub const fn $cname(mut self, value: usize) -> Self {
-                    assert!(
-                        value != $default,
-                        concat!("`", stringify!($cname), "` repeats the base value"),
-                    );
-                    let at = $crate::module::at(&DEFINES, stringify!($cname));
-                    self.defines[at].over = Some(value);
-                    self
-                }
-            )*
+            /// Takes the file's values for concrete names.
+            pub const fn over(mut self, overs: &[$crate::module::Over]) -> Self {
+                self.defines = $crate::module::over(self.defines, overs);
+                self
+            }
 
             pub const fn build(self) -> Port {
                 Port {
@@ -428,25 +462,16 @@ macro_rules! kernel_base {
         }
 
         /// Each define the file's text reads, after knobs.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct Tune(pub $crate::module::Tune<COUNT>);
-
-        impl Tune {
-            $(
-                pub fn $cname(self) -> Option<usize> {
-                    self.0.0[const { $crate::module::at(&DEFINES, stringify!($cname)) }]
-                }
-            )*
-        }
+        pub type Tune = $crate::module::Tune<COUNT>;
 
         impl Port {
             pub fn tune(&self, knobs: &$crate::Knobs) -> Tune {
-                Tune(self.module.tune(&self.defines, knobs))
+                self.module.tune(&self.defines, knobs)
             }
 
             /// The file's text for `entry`, after its defines.
             pub fn source(&self, tune: Tune, entry: &'static str) -> $crate::Source {
-                self.module.source(&self.defines, tune.0, entry)
+                self.module.source(&self.defines, tune, entry)
             }
         }
     };
@@ -457,10 +482,10 @@ macro_rules! kernel_base {
 macro_rules! kernel_module {
     (
         @build $file:literal, [$($base:tt)+], $rule:literal, [$($flag:ident)*],
-        $($key:ident = $value:expr),* $(,)?
+        [$($okey:ident = $ovalue:expr),*], $($key:ident = $value:expr),* $(,)?
     ) => {
         pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {
-            krate: env!("CARGO_PKG_NAME"),
+            krate: $crate::module::home(file!()),
             file: $file,
             raw: include_str!($file),
             // The crate root names its text function.
@@ -473,7 +498,14 @@ macro_rules! kernel_module {
         };
 
         pub(crate) static PORT: $($base)+::Port =
-            $($base)+::Builder::new(&MODULE)$(.$key($value))*.build();
+            $($base)+::Builder::new(&MODULE)
+                $(.$key($value))*
+                .over(&[$((
+                    stringify!($okey),
+                    $ovalue,
+                    concat!("`", stringify!($okey), "` repeats the base value"),
+                )),*])
+                .build();
 
         const _: () = {
             use $crate::{Draft, T, Tree};
@@ -495,18 +527,18 @@ macro_rules! kernel_module {
                 $rule,
                 propose,
                 why = why,
-                lacks = $crate::module::lacks(env!("CARGO_PKG_NAME"))
+                lacks = $crate::module::lacks($crate::module::home(file!()))
             );
         };
     };
-    (
-        file = $file:literal,
-        base = $($base:ident)::+,
-        rule = $rule:literal,
-        needs = [$($flag:ident),* $(,)?],
-        $($rest:tt)*
-    ) => {
-        $crate::kernel_module!(@build $file, [$($base)::+], $rule, [$($flag)*], $($rest)*);
+    (@opt $head:tt [$($flag:ident)*] $over:tt needs = [$($new:ident),* $(,)?], $($rest:tt)*) => {
+        $crate::kernel_module!(@opt $head [$($new)*] $over $($rest)*);
+    };
+    (@opt $head:tt $flags:tt [] over = [$($over:tt)*], $($rest:tt)*) => {
+        $crate::kernel_module!(@opt $head $flags [$($over)*] $($rest)*);
+    };
+    (@opt [$file:literal, $base:tt, $rule:literal] $flags:tt $over:tt $($rest:tt)*) => {
+        $crate::kernel_module!(@build $file, $base, $rule, $flags, $over, $($rest)*);
     };
     (
         file = $file:literal,
@@ -514,6 +546,6 @@ macro_rules! kernel_module {
         rule = $rule:literal,
         $($rest:tt)*
     ) => {
-        $crate::kernel_module!(@build $file, [$($base)::+], $rule, [], $($rest)*);
+        $crate::kernel_module!(@opt [$file, [$($base)::+], $rule] [] [] $($rest)*);
     };
 }
