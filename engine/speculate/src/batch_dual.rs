@@ -681,6 +681,17 @@ pub(crate) fn run_dflash_chunks<'a, T>(
     jobs: &[T],
     make_job: impl Fn(&T) -> TapJob<'a>,
 ) -> Result<DraftBatch, Error> {
+    run_dflash_chunks_with(drafter, draft_ctx, block, jobs, make_job, |_| Ok(()))
+}
+
+pub(crate) fn run_dflash_chunks_with<'a, T>(
+    drafter: &mut Drafter,
+    draft_ctx: usize,
+    block: usize,
+    jobs: &[T],
+    make_job: impl Fn(&T) -> TapJob<'a>,
+    mut after_launch: impl FnMut(&[T]) -> Result<(), Error>,
+) -> Result<DraftBatch, Error> {
     let wants = drafter.draft_wants();
     let max_rows = draft_ctx.max(drafter.slots() * block);
     let mut raw = Vec::with_capacity(jobs.len());
@@ -699,6 +710,7 @@ pub(crate) fn run_dflash_chunks<'a, T>(
         }
         let tap_jobs: Vec<TapJob<'_>> = jobs[i..end].iter().map(&make_job).collect();
         let outs = drafter.run_taps_batch(&tap_jobs, wants)?;
+        after_launch(&jobs[i..end])?;
         raw.extend(drafter.read_draft_batch(&outs, end - i)?);
         i = end;
     }
