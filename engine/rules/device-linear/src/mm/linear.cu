@@ -345,14 +345,15 @@ static __device__ __forceinline__ u16 fg_u16_odd(const u32* s, u32 byte_off) {
 }
 #endif
 
-template <bool SPLIT>
+template <bool SPLIT, bool FUSED = false>
 static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8* w,
                                                     const mma::o_t* other, mma::y_t* out,
-                                                    u32 m, u32 n, u32 k, u32 mode, u32 ks,
-                                                    fg_mx64_smem& sm) {
+                                                    float* part, u32* cnt, u32 m, u32 n, u32 k,
+                                                    u32 mode, u32 ks, fg_mx64_smem& sm,
+                                                    u32& is_last, u32 bx = blockIdx.x) {
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     u32 wm = warp >> 2, wn = warp & 3u, nb = (n + 63u) >> 6;
-    u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
+    u32 ob = SPLIT ? (bx % nb) : bx, p = SPLIT ? (bx / nb) : 0u;
     u32 n0 = ob << 6, r0 = blockIdx.y << 6, chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
     u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
     u32 n_base = wn << 4, m_base = wm << 5, odd_g = ((k >> 8) & 1u) & (g & 1u);
@@ -500,18 +501,62 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
     }
 #endif
     u32 col0 = n0 + n_base + g, col1 = col0 + 8u;
+    if constexpr (SPLIT && FUSED) {
+        u64 ob_base = u64(ob) * ks * (u64(m) << 6);
+        u32 lc0 = n_base + g, lc1 = lc0 + 8u;
 #pragma unroll
-    for (u32 ti = 0u; ti < 4u; ti++) {
-        u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
-        if (row0 < m) {
-            u64 off0 = u64(SPLIT ? (p * m + row0) : row0) * n;
-            if (col0 < n) mma::store_y(out, off0 + col0, SPLIT ? acc[ti][0] : matmul::epilogue(acc[ti][0], other, off0 + col0, col0, mode));
-            if (col1 < n) mma::store_y(out, off0 + col1, SPLIT ? acc[ti][2] : matmul::epilogue(acc[ti][2], other, off0 + col1, col1, mode));
+        for (u32 ti = 0u; ti < 4u; ti++) {
+            u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
+            if (row0 < m) {
+                u64 po0 = ob_base + (u64(p) * m + row0) * 64ull;
+                if (col0 < n) part[po0 + lc0] = acc[ti][0];
+                if (col1 < n) part[po0 + lc1] = acc[ti][2];
+            }
+            if (row0 + 1u < m) {
+                u64 po1 = ob_base + (u64(p) * m + row0 + 1u) * 64ull;
+                if (col0 < n) part[po1 + lc0] = acc[ti][1];
+                if (col1 < n) part[po1 + lc1] = acc[ti][3];
+            }
         }
-        if (row0 + 1u < m) {
-            u64 off1 = u64(SPLIT ? (p * m + row0 + 1u) : (row0 + 1u)) * n;
-            if (col0 < n) mma::store_y(out, off1 + col0, SPLIT ? acc[ti][1] : matmul::epilogue(acc[ti][1], other, off1 + col0, col0, mode));
-            if (col1 < n) mma::store_y(out, off1 + col1, SPLIT ? acc[ti][3] : matmul::epilogue(acc[ti][3], other, off1 + col1, col1, mode));
+        __threadfence();
+        prim::block_sync();
+        u32 cidx = blockIdx.y * nb + ob;
+        if (tid == 0u) {
+            u32 done = prim::fetch_add_gpu(cnt + cidx, 1u) + 1u;
+            is_last = (done == ks) ? 1u : 0u;
+            if (is_last) prim::store_relaxed_gpu(cnt + cidx, 0u);
+        }
+        prim::block_sync();
+        if (!is_last) return;
+        u32 rows_t = (r0 < m) ? min(m - r0, 64u) : 0u;
+        u64 p_stride = u64(m) << 6;
+        for (u32 idx = tid; idx < rows_t * 64u; idx += 256u) {
+            u32 lr = idx >> 6, lc = idx & 63u;
+            if (n0 + lc < n) {
+                float v = 0.0f;
+                const float* pb = part + ob_base + (u64(r0 + lr) << 6) + lc;
+                for (u32 sp = 0u; sp < ks; sp++) v += __ldcg(pb + u64(sp) * p_stride);
+                u64 off = u64(r0 + lr) * n + n0 + lc;
+                mma::store_y(out, off, matmul::epilogue(v, other, off, n0 + lc, mode));
+            }
+        }
+    } else {
+        (void)part;
+        (void)cnt;
+        (void)is_last;
+#pragma unroll
+        for (u32 ti = 0u; ti < 4u; ti++) {
+            u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
+            if (row0 < m) {
+                u64 off0 = u64(SPLIT ? (p * m + row0) : row0) * n;
+                if (col0 < n) mma::store_y(out, off0 + col0, SPLIT ? acc[ti][0] : matmul::epilogue(acc[ti][0], other, off0 + col0, col0, mode));
+                if (col1 < n) mma::store_y(out, off0 + col1, SPLIT ? acc[ti][2] : matmul::epilogue(acc[ti][2], other, off0 + col1, col1, mode));
+            }
+            if (row0 + 1u < m) {
+                u64 off1 = u64(SPLIT ? (p * m + row0 + 1u) : (row0 + 1u)) * n;
+                if (col0 < n) mma::store_y(out, off1 + col0, SPLIT ? acc[ti][1] : matmul::epilogue(acc[ti][1], other, off1 + col0, col0, mode));
+                if (col1 < n) mma::store_y(out, off1 + col1, SPLIT ? acc[ti][3] : matmul::epilogue(acc[ti][3], other, off1 + col1, col1, mode));
+            }
         }
     }
 }
@@ -553,7 +598,8 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
         const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
         u32 m, u32 n, u32 k, u32 mode) {                                                     \
         __shared__ SMEM sm;                                                                  \
-        RUN(x, w, other, out, m, n, k, mode, 1u, sm);                                        \
+        u32 is_last = 0u;                                                                    \
+        RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u, sm, is_last);             \
     }
 
 #define FG_MX_SK_DEF(NAME, TH, BLK, SMEM, RUN)                                               \
@@ -561,7 +607,8 @@ extern "C" __global__ __launch_bounds__(256, MM_RED_BLK) void tessera_mm_reduce(
         const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
         u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                             \
         __shared__ SMEM sm;                                                                  \
-        RUN(x, w, other, out, m, n, k, mode, ks, sm);                                        \
+        u32 is_last = 0u;                                                                    \
+        RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, ks, sm, is_last);             \
     }
 
 template <u32 NT, bool SPLIT>
@@ -600,33 +647,69 @@ static __device__ __forceinline__ void fg_mxfp8_m3(
                            SPLIT ? (p * (n >> 4u) + ob_l) : ob_l);
 }
 
-#define FG_MX_M2_DEF(NAME, TH, BLK, NT)                                                            \
+template <bool SPLIT>
+static __device__ __forceinline__ void fg_mxfp8_r64_m2(
+    const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,
+    float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 k, u32 ks) {
+    __shared__ fg_mx64_smem sm;
+    __shared__ u32 is_last;
+    u32 nb0 = n0 >> 6u, tot = nb0 + (n1 >> 6u);
+    u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
+    bool s1 = bx >= nb0;
+    u32 n = s1 ? n1 : n0, ob_base = s1 ? nb0 : 0u, ob_l = bx - ob_base;
+    fg_mxfp8_r64<SPLIT, SPLIT>(x, s1 ? w1 : w0, nullptr, s1 ? y1 : y0,
+                               SPLIT ? (part + u64(ob_base) * ks * (u64(m) << 6)) : nullptr,
+                               SPLIT ? (cnt + ob_base) : nullptr, m, n, k, 0u, ks, sm, is_last,
+                               SPLIT ? (p * (n >> 6u) + ob_l) : ob_l);
+}
+
+template <bool SPLIT>
+static __device__ __forceinline__ void fg_mxfp8_r64_m3(
+    const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,
+    mma::y_t* y1, mma::y_t* y2, float* part, u32* cnt, u32 m, u32 n0, u32 n1, u32 n2,
+    u32 k, u32 ks) {
+    __shared__ fg_mx64_smem sm;
+    __shared__ u32 is_last;
+    u32 nb0 = n0 >> 6u, nb01 = nb0 + (n1 >> 6u), tot = nb01 + (n2 >> 6u);
+    u32 p = SPLIT ? (blockIdx.x / tot) : 0u, bx = SPLIT ? (blockIdx.x % tot) : blockIdx.x;
+    const u8* w = (bx < nb0) ? w0 : (bx < nb01 ? w1 : w2);
+    mma::y_t* y = (bx < nb0) ? y0 : (bx < nb01 ? y1 : y2);
+    u32 n = (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2);
+    u32 ob_base = (bx < nb0) ? 0u : (bx < nb01 ? nb0 : nb01);
+    u32 ob_l = bx - ob_base;
+    fg_mxfp8_r64<SPLIT, SPLIT>(x, w, nullptr, y,
+                               SPLIT ? (part + u64(ob_base) * ks * (u64(m) << 6)) : nullptr,
+                               SPLIT ? (cnt + ob_base) : nullptr, m, n, k, 0u, ks, sm, is_last,
+                               SPLIT ? (p * (n >> 6u) + ob_l) : ob_l);
+}
+
+#define FG_MX_M2_DEF(NAME, TH, BLK, RUN)                                                           \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,     \
+        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,                 \
         u32 m, u32 n0, u32 n1, u32 k) {                                                            \
-        fg_mxfp8_m2<NT, false>(x, w0, w1, y0, y1, nullptr, nullptr, m, n0, n1, k, 1u);             \
+        RUN(x, w0, w1, y0, y1, nullptr, nullptr, m, n0, n1, k, 1u);                                \
     }
 
-#define FG_MX_M3_DEF(NAME, TH, BLK, NT)                                                            \
+#define FG_MX_M3_DEF(NAME, TH, BLK, RUN)                                                           \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,         \
-        mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {                \
-        fg_mxfp8_m3<NT, false>(x, w0, w1, w2, y0, y1, y2, nullptr, nullptr, m, n0, n1, n2, k, 1u); \
+        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,                 \
+        mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {                        \
+        RUN(x, w0, w1, w2, y0, y1, y2, nullptr, nullptr, m, n0, n1, n2, k, 1u);                    \
     }
 
-#define FG_MX_M2_SK_DEF(NAME, TH, BLK, NT)                                                         \
+#define FG_MX_M2_SK_DEF(NAME, TH, BLK, RUN)                                                        \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,     \
+        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,                 \
         u32 m, u32 n0, u32 n1, u32 k, u32 ks, float* part, u32* cnt) {                             \
-        fg_mxfp8_m2<NT, true>(x, w0, w1, y0, y1, part, cnt, m, n0, n1, k, ks);                     \
+        RUN(x, w0, w1, y0, y1, part, cnt, m, n0, n1, k, ks);                                       \
     }
 
-#define FG_MX_M3_SK_DEF(NAME, TH, BLK, NT)                                                         \
+#define FG_MX_M3_SK_DEF(NAME, TH, BLK, RUN)                                                        \
     extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,         \
-        mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks,          \
+        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0,                 \
+        mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks,                  \
         float* part, u32* cnt) {                                                                   \
-        fg_mxfp8_m3<NT, true>(x, w0, w1, w2, y0, y1, y2, part, cnt, m, n0, n1, n2, k, ks);         \
+        RUN(x, w0, w1, w2, y0, y1, y2, part, cnt, m, n0, n1, n2, k, ks);                           \
     }
 
 // Streaming MXFP8 Tensor-Core matmul, up to 8 rows per block.
@@ -642,19 +725,23 @@ FG_MX_R_DEF(tessera_mm_mxfp8_r32, 128, MM_MX_R32_BLK, fg_mx_smem, (fg_mxfp8_mm<4
 // Split-K MXFP8 Tensor-Core matmul, up to 32 rows per block.
 FG_MX_FSK_DEF(tessera_mm_mxfp8_r32_sk, 128, MM_MX_R32_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, true>))
 // Multi-output streaming MXFP8 matmul sharing one input activation.
-FG_MX_M2_DEF(tessera_mm_mxfp8_r8_m2, 128, MM_MX_R8_BLK, 1u)
-FG_MX_M3_DEF(tessera_mm_mxfp8_r8_m3, 128, MM_MX_R8_BLK, 1u)
-FG_MX_M2_DEF(tessera_mm_mxfp8_r16_m2, 128, MM_MX_R16_BLK, 2u)
-FG_MX_M3_DEF(tessera_mm_mxfp8_r16_m3, 128, MM_MX_R16_BLK, 2u)
-FG_MX_M2_DEF(tessera_mm_mxfp8_r32_m2, 128, MM_MX_R32_BLK, 4u)
-FG_MX_M3_DEF(tessera_mm_mxfp8_r32_m3, 128, MM_MX_R32_BLK, 4u)
+FG_MX_M2_DEF(tessera_mm_mxfp8_r8_m2, 128, MM_MX_R8_BLK, (fg_mxfp8_m2<1u, false>))
+FG_MX_M3_DEF(tessera_mm_mxfp8_r8_m3, 128, MM_MX_R8_BLK, (fg_mxfp8_m3<1u, false>))
+FG_MX_M2_DEF(tessera_mm_mxfp8_r16_m2, 128, MM_MX_R16_BLK, (fg_mxfp8_m2<2u, false>))
+FG_MX_M3_DEF(tessera_mm_mxfp8_r16_m3, 128, MM_MX_R16_BLK, (fg_mxfp8_m3<2u, false>))
+FG_MX_M2_DEF(tessera_mm_mxfp8_r32_m2, 128, MM_MX_R32_BLK, (fg_mxfp8_m2<4u, false>))
+FG_MX_M3_DEF(tessera_mm_mxfp8_r32_m3, 128, MM_MX_R32_BLK, (fg_mxfp8_m3<4u, false>))
+FG_MX_M2_DEF(tessera_mm_mxfp8_r64_m2, 256, MM_MX_R64_BLK, fg_mxfp8_r64_m2<false>)
+FG_MX_M3_DEF(tessera_mm_mxfp8_r64_m3, 256, MM_MX_R64_BLK, fg_mxfp8_r64_m3<false>)
 // Split-K multi-output streaming MXFP8 matmul sharing one input activation.
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r8_m2_sk, 128, MM_MX_R8_SK_BLK, 1u)
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r8_m3_sk, 128, MM_MX_R8_SK_BLK, 1u)
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r16_m2_sk, 128, MM_MX_R16_SK_BLK, 2u)
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r16_m3_sk, 128, MM_MX_R16_SK_BLK, 2u)
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r32_m2_sk, 128, MM_MX_R32_SK_BLK, 4u)
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r32_m3_sk, 128, MM_MX_R32_SK_BLK, 4u)
+FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r8_m2_sk, 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m2<1u, true>))
+FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r8_m3_sk, 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m3<1u, true>))
+FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r16_m2_sk, 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m2<2u, true>))
+FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r16_m3_sk, 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m3<2u, true>))
+FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r32_m2_sk, 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m2<4u, true>))
+FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r32_m3_sk, 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m3<4u, true>))
+FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r64_m2_sk, 256, MM_MX_R64_SK_BLK, fg_mxfp8_r64_m2<true>)
+FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r64_m3_sk, 256, MM_MX_R64_SK_BLK, fg_mxfp8_r64_m3<true>)
 // Staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
 FG_MX_DEF(tessera_mm_mxfp8_r64, 256, MM_MX_R64_BLK, fg_mx64_smem, (fg_mxfp8_r64<false>))
 // Split-K staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
