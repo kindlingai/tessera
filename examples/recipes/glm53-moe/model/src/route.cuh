@@ -196,6 +196,11 @@ static __device__ inline void route_gemv(
   else route_gemv_rows<8u>(x, router, scores, wsum, rows, hidden, experts);
 }
 
+template <u32 S>
+static __device__ __forceinline__ void load_a_frag(const u32 s[][S], u32 r, u32 o, u32 a[4]) {
+  a[0] = s[r][o]; a[1] = s[r + 8u][o]; a[2] = s[r][o + 4u]; a[3] = s[r + 8u][o + 4u];
+}
+
 static __device__ __forceinline__ void store_route_acc(
     float* dst, u32 rr, u32 col, u32 rows, u32 experts, u32 rks, float v0, float v1, float v2, float v3) {
   if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
@@ -231,11 +236,9 @@ static __device__ __noinline__ void route_tc_bf16(
       u32 b[2] = {sm.sw[e0][o], sm.sw[e0][o + 4u]};
 #pragma unroll
       for (u32 mt = 0u; mt < MT; mt++) {
-        u32 mr = (mt << 5u) + (wm << 4u);
-        u32 ah[4] = {sm.sxh[mr + g][o], sm.sxh[mr + g + 8u][o], sm.sxh[mr + g][o + 4u], sm.sxh[mr + g + 8u][o + 4u]};
-        u32 al[4] = {sm.sxl[mr + g][o], sm.sxl[mr + g + 8u][o], sm.sxl[mr + g][o + 4u], sm.sxl[mr + g + 8u][o + 4u]};
-        mma_bf16_m16n8k16(acc[mt], ah, b);
-        mma_bf16_m16n8k16(acc[mt], al, b);
+        u32 mr = (mt << 5u) + (wm << 4u) + g, ah[4], al[4];
+        load_a_frag(sm.sxh, mr, o, ah); load_a_frag(sm.sxl, mr, o, al);
+        mma_bf16_m16n8k16(acc[mt], ah, b); mma_bf16_m16n8k16(acc[mt], al, b);
       }
     }
     prim::block_sync();
@@ -286,9 +289,8 @@ static __device__ __noinline__ void route_pf_bf16(
         u32 o = (ks << 3u) + t, e0 = (warp << 3u) + g, b[2] = {sm.k.sw[e0][o], sm.k.sw[e0][o + 4u]};
 #pragma unroll
         for (u32 mi = 0u; mi < 2u; mi++) {
-          u32 mr = mi << 4u;
-          u32 ah[4] = {sm.k.sxh[mr + g][o], sm.k.sxh[mr + g + 8u][o], sm.k.sxh[mr + g][o + 4u], sm.k.sxh[mr + g + 8u][o + 4u]};
-          u32 al[4] = {sm.k.sxl[mr + g][o], sm.k.sxl[mr + g + 8u][o], sm.k.sxl[mr + g][o + 4u], sm.k.sxl[mr + g + 8u][o + 4u]};
+          u32 mr = (mi << 4u) + g, ah[4], al[4];
+          load_a_frag(sm.k.sxh, mr, o, ah); load_a_frag(sm.k.sxl, mr, o, al);
           mma_bf16_m16n8k16(acc[mi][h], ah, b); mma_bf16_m16n8k16(acc[mi][h], al, b);
         }
       }
@@ -345,8 +347,8 @@ static __device__ __noinline__ void route_pf(
       u32 o = (ks << 3u) + t, e0 = (wn << 4u) + g;
       u32 b0[2] = {sm.sw[e0][o], sm.sw[e0][o + 4u]}, b1[2] = {sm.sw[e0 + 8u][o], sm.sw[e0 + 8u][o + 4u]};
       for (u32 mt = 0u; mt < MT; mt++) {
-        u32 rr = (wr * MT + mt) * 16u + g;
-        u32 a[4] = {sm.sx[rr][o], sm.sx[rr + 8u][o], sm.sx[rr][o + 4u], sm.sx[rr + 8u][o + 4u]};
+        u32 a[4];
+        load_a_frag(sm.sx, (wr * MT + mt) * 16u + g, o, a);
         mma_tf32_m16n8k8(acc[mt][0], a, b0); mma_tf32_m16n8k8(acc[mt][1], a, b1);
       }
     }
@@ -389,10 +391,9 @@ static __device__ __noinline__ void route_tc(
 #pragma unroll
     for (u32 ks = 0u; ks < 4u; ks++) {
       u32 o = (ks << 3u) + t, b[2] = {sm.u.sw.h[warp][g][o], sm.u.sw.h[warp][g][o + 4u]};
-      u32 ah[4] = {sm.sxh[kp][g][o], sm.sxh[kp][g + 8u][o], sm.sxh[kp][g][o + 4u], sm.sxh[kp][g + 8u][o + 4u]};
-      mma_bf16_m16n8k16(acc, ah, b);
-      u32 al[4] = {sm.sxl[kp][g][o], sm.sxl[kp][g + 8u][o], sm.sxl[kp][g][o + 4u], sm.sxl[kp][g + 8u][o + 4u]};
-      mma_bf16_m16n8k16(acc, al, b);
+      u32 ah[4], al[4];
+      load_a_frag(sm.sxh[kp], g, o, ah); load_a_frag(sm.sxl[kp], g, o, al);
+      mma_bf16_m16n8k16(acc, ah, b); mma_bf16_m16n8k16(acc, al, b);
       if (!bf16) { u32 bl[2] = {sm.u.sw.l[warp][g][o], sm.u.sw.l[warp][g][o + 4u]}; mma_bf16_m16n8k16(acc, ah, bl); }
     }
     prim::block_sync();
