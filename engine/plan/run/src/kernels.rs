@@ -115,7 +115,7 @@ pub enum Pending {
         entry: &'static str,
     },
     Made {
-        /// Each key `adopt` takes. Equal texts share one build.
+        /// The keys that `adopt` reads. Equal texts share one build.
         at: Vec<String>,
         text: String,
         entry: String,
