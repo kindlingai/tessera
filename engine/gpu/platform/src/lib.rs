@@ -4,6 +4,10 @@ pub mod limits;
 pub mod platform;
 #[cfg(test)]
 mod platform_test;
+pub mod pressure;
+#[cfg(test)]
+mod pressure_test;
 
 pub use limits::Limits;
 pub use platform::Platform;
+pub use pressure::{Pressure, Snapshot};
