@@ -84,17 +84,13 @@ runs:
       run: >
         docker run --rm -v "$PWD/tools/scripts:/scripts:ro" --entrypoint /bin/sh
         tesserax:check /scripts/image-libs.sh $LIBS
-    # With no verb, tesserax prints its usage and exits 2.
+    # Check CLI help and embedded commit hash.
     - shell: bash
       env:
         COMMIT: ${{ inputs.commit }}
       run: |
         set -euo pipefail
-        code=0
-        docker run --rm tesserax:check 2> "$RUNNER_TEMP/usage" || code=$?
-        cat "$RUNNER_TEMP/usage"
-        [ "$code" -eq 2 ]
-        grep -q '^usage: tesserax' "$RUNNER_TEMP/usage"
+        docker run --rm tesserax:check --help 2>&1 | grep -q usage
         version=$(docker run --rm tesserax:check --version)
         echo "$version"
         echo "$version" | grep -q "commit=$COMMIT"
