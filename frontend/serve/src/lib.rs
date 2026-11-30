@@ -22,7 +22,7 @@ pub mod ranks;
 #[cfg(test)]
 mod ranks_test;
 mod recover;
-mod responses;
+pub mod responses;
 pub mod start;
 #[cfg(test)]
 mod start_test;
@@ -36,8 +36,7 @@ mod wire_test;
 
 use http::{Body, Request, Response};
 pub use images::base64;
-pub(crate) use responses::MemoryStore;
-pub use responses::{ResponseStore, StoreError, StoredResponse};
+use responses::{MemoryStore, ResponseStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};

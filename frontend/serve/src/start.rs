@@ -100,7 +100,7 @@ pub struct Options {
     /// More models to serve beside this one.
     pub also: Vec<Options>,
     /// Optional pluggable store for `/v1/responses`.
-    pub response_store: Option<Arc<dyn crate::ResponseStore>>,
+    pub response_store: Option<Arc<dyn crate::responses::ResponseStore>>,
 }
 
 impl Default for Options {
@@ -395,7 +395,7 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     let responses = options
         .response_store
         .take()
-        .unwrap_or_else(|| Arc::new(crate::MemoryStore::default()));
+        .unwrap_or_else(|| Arc::new(crate::responses::MemoryStore::default()));
     let also = std::mem::take(&mut options.also);
     let count = 1 + also.len();
     let (failures, failed) = channel();
