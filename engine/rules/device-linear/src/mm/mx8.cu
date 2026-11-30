@@ -745,76 +745,67 @@ static __device__ __forceinline__ void mx8_r64_multi_run(
 }
 #endif
 
+#if DTR_MX8
+#define MX8_R64_BODY(call, unused) call
+#else
+#define MX8_R64_BODY(call, unused) unused
+#endif
+
 // Pre-quantized 64x64 MXFP8 matmul for small batches.
 extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void tessera_mm_mxfp8_r64_mx8(
     const float* xpre, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k,
     u32 mode) {
-#if DTR_MX8
-    mx8_r64_s512<false, false>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, 1u);
-#else
-    (void)xpre; (void)w; (void)other; (void)out; (void)m; (void)n; (void)k; (void)mode;
-#endif
+    MX8_R64_BODY(
+        (mx8_r64_s512<false, false>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)),
+        ((void)xpre, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode));
 }
 
 // Split-K pre-quantized 64x64 MXFP8 matmul for small batches.
 extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void tessera_mm_mxfp8_r64_mx8_sk(
     const float* xpre, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k,
     u32 mode, u32 ks) {
-#if DTR_MX8
-    mx8_r64_s512<true, false>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, ks);
-#else
-    (void)xpre; (void)w; (void)other; (void)out; (void)m; (void)n; (void)k; (void)mode; (void)ks;
-#endif
+    MX8_R64_BODY(
+        (mx8_r64_s512<true, false>(xpre, w, other, out, nullptr, nullptr, m, n, k, mode, ks)),
+        ((void)xpre, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode,
+         (void)ks));
 }
 
-// Multi-output pre-quantized 64x64 MXFP8 matmul.
-extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void tessera_mm_mxfp8_r64_mx8_m2(
-    const float* xpre, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,
-    u32 m, u32 n0, u32 n1, u32 k) {
-#if DTR_MX8
-    mx8_r64_multi_run<false>(xpre, fg_mx_pick_m2<6u, false>(w0, w1, y0, y1, n0, n1),
-                             nullptr, nullptr, m, k, 1u);
-#else
-    (void)xpre; (void)w0; (void)w1; (void)y0; (void)y1; (void)m; (void)n0; (void)n1; (void)k;
-#endif
-}
+#define MX8_R64_M2_DEF(NAME, SPLIT, EXTRA_PARAMS, PART, CNT, KS, EXTRA_UNUSED)                      \
+    extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void NAME(                         \
+        const float* xpre, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,                  \
+        u32 m, u32 n0, u32 n1, u32 k EXTRA_PARAMS) {                                                \
+        MX8_R64_BODY(                                                                               \
+            (mx8_r64_multi_run<SPLIT>(                                                              \
+                xpre, fg_mx_pick_m2<6u, SPLIT>(w0, w1, y0, y1, n0, n1), PART, CNT, m, k, KS)),      \
+            ((void)xpre, (void)w0, (void)w1, (void)y0, (void)y1, (void)m, (void)n0, (void)n1,       \
+             (void)k EXTRA_UNUSED));                                                                \
+    }
 
-extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void tessera_mm_mxfp8_r64_mx8_m3(
-    const float* xpre, const u8* w0, const u8* w1, const u8* w2,
-    mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {
-#if DTR_MX8
-    mx8_r64_multi_run<false>(xpre, fg_mx_pick_m3<6u, false>(w0, w1, w2, y0, y1, y2, n0, n1, n2),
-                             nullptr, nullptr, m, k, 1u);
-#else
-    (void)xpre; (void)w0; (void)w1; (void)w2; (void)y0; (void)y1; (void)y2;
-    (void)m; (void)n0; (void)n1; (void)n2; (void)k;
-#endif
-}
+#define MX8_R64_M3_DEF(NAME, SPLIT, EXTRA_PARAMS, PART, CNT, KS, EXTRA_UNUSED)                      \
+    extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void NAME(                         \
+        const float* xpre, const u8* w0, const u8* w1, const u8* w2,                                \
+        mma::y_t* y0, mma::y_t* y1, mma::y_t* y2,                                                   \
+        u32 m, u32 n0, u32 n1, u32 n2, u32 k EXTRA_PARAMS) {                                        \
+        MX8_R64_BODY(                                                                               \
+            (mx8_r64_multi_run<SPLIT>(                                                              \
+                xpre, fg_mx_pick_m3<6u, SPLIT>(w0, w1, w2, y0, y1, y2, n0, n1, n2), PART, CNT, m,   \
+                k, KS)),                                                                            \
+            ((void)xpre, (void)w0, (void)w1, (void)w2, (void)y0, (void)y1, (void)y2, (void)m,       \
+             (void)n0, (void)n1, (void)n2, (void)k EXTRA_UNUSED));                                  \
+    }
 
-// Split-K multi-output pre-quantized 64x64 MXFP8 matmul.
-extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void tessera_mm_mxfp8_r64_mx8_m2_sk(
-    const float* xpre, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,
-    u32 m, u32 n0, u32 n1, u32 k, u32 ks, float* part, u32* cnt) {
-#if DTR_MX8
-    mx8_r64_multi_run<true>(xpre, fg_mx_pick_m2<6u, true>(w0, w1, y0, y1, n0, n1),
-                            part, cnt, m, k, ks);
-#else
-    (void)xpre; (void)w0; (void)w1; (void)y0; (void)y1; (void)m; (void)n0; (void)n1; (void)k;
-    (void)ks; (void)part; (void)cnt;
-#endif
-}
-
-extern "C" __global__ __launch_bounds__(256, MM_MX8_R64_BLK) void tessera_mm_mxfp8_r64_mx8_m3_sk(
-    const float* xpre, const u8* w0, const u8* w1, const u8* w2,
-    mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks,
-    float* part, u32* cnt) {
-#if DTR_MX8
-    mx8_r64_multi_run<true>(xpre, fg_mx_pick_m3<6u, true>(w0, w1, w2, y0, y1, y2, n0, n1, n2),
-                            part, cnt, m, k, ks);
-#else
-    (void)xpre; (void)w0; (void)w1; (void)w2; (void)y0; (void)y1; (void)y2;
-    (void)m; (void)n0; (void)n1; (void)n2; (void)k; (void)ks; (void)part; (void)cnt;
-#endif
-}
+#define MX8_R64_SK_PARAMS , u32 ks, float* part, u32* cnt
+#define MX8_R64_SK_UNUSED , (void)ks, (void)part, (void)cnt
+MX8_R64_M2_DEF(tessera_mm_mxfp8_r64_mx8_m2, false, , nullptr, nullptr, 1u, )
+MX8_R64_M3_DEF(tessera_mm_mxfp8_r64_mx8_m3, false, , nullptr, nullptr, 1u, )
+MX8_R64_M2_DEF(tessera_mm_mxfp8_r64_mx8_m2_sk, true, MX8_R64_SK_PARAMS, part, cnt, ks,
+               MX8_R64_SK_UNUSED)
+MX8_R64_M3_DEF(tessera_mm_mxfp8_r64_mx8_m3_sk, true, MX8_R64_SK_PARAMS, part, cnt, ks,
+               MX8_R64_SK_UNUSED)
+#undef MX8_R64_SK_UNUSED
+#undef MX8_R64_SK_PARAMS
+#undef MX8_R64_M3_DEF
+#undef MX8_R64_M2_DEF
+#undef MX8_R64_BODY
 
 #endif
