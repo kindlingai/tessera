@@ -112,7 +112,7 @@ TESSERA_FN void rdl_chunk_body(
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
     constexpr u32 I_PER = DK / 8u;
     constexpr u32 DK4 = DK / 4u;
-    __shared__ alignas(16) RdlSmem<DK> sm;
+    alignas(16) __shared__ RdlSmem<DK> sm;
 
     u32 j_tiles = (width + 31u) >> 5u;
     u32 j_tile = blockIdx.x % j_tiles;
@@ -239,8 +239,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void rocm_delta_dec_128(
     __shared__ u32 sm_pos[RDL_DEC_MAX];
     __shared__ float sm_fade[RDL_DEC_MAX];
     __shared__ float sm_rate[RDL_DEC_MAX];
-    __shared__ alignas(16) float sm_k[RDL_DEC_MAX][128];
-    __shared__ alignas(16) float sm_q[RDL_DEC_MAX][128];
+    alignas(16) __shared__ float sm_k[RDL_DEC_MAX][128];
+    alignas(16) __shared__ float sm_q[RDL_DEC_MAX][128];
     __shared__ u32 sm_cnt;
 
     u32 j_tiles = (width + 63u) >> 6u;

@@ -242,7 +242,7 @@ extern "C" __global__ __launch_bounds__(128) void rocm_gemv_f32(
         u32 lane = threadIdx.x & 31u;                                                     \
         u32 base = blockIdx.x * 16u + warp * 8u;                                          \
         u32 ng = k >> 5u;                                                                 \
-        __shared__ alignas(16) u32 sb[2][144];                                            \
+        alignas(16) __shared__ u32 sb[2][144];                                            \
         for (u32 off = 0u; off < 8u; off++) {                                             \
             u32 row = base + off;                                                         \
             if (row >= n) return;                                                         \
