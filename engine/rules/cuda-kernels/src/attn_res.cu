@@ -4,23 +4,14 @@
 
 using namespace tessera;
 
-// The rule passes every define below.
-#if !defined(AR_WARPS) || !defined(AR_TRIPS) || !defined(AR_REG_CACHE)
-#error "attn_res needs AR_WARPS, AR_TRIPS and AR_REG_CACHE"
-#endif
-
-#if defined(TESSERA_CUDA)
-#if !defined(AR_MIN_GROUPS)
-#error "attn_res on CUDA needs AR_MIN_GROUPS"
-#elif AR_MIN_GROUPS > 0
+// The rule defines AR_WARPS, AR_TRIPS, AR_REG_CACHE and, on CUDA, AR_MIN_GROUPS.
+#if defined(TESSERA_CUDA) && AR_MIN_GROUPS > 0
 #define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS)
 #define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS)
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
 #define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u)
 #define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u, 3)
-#endif
-#endif
-#ifndef AR_BOUNDS_N1
+#else
 #define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u)
 #define AR_BOUNDS_N3 __launch_bounds__(AR_WARPS * 32u)
 #endif

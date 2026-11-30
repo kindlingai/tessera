@@ -1,10 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// The rule passes every define below.
-#if !defined(AR_WARPS) || !defined(AR_TRIPS)
-#error "attn_res needs AR_WARPS and AR_TRIPS"
-#endif
+// The rule defines AR_WARPS and AR_TRIPS.
 
 template <uint NQ>
 static inline void attn_res_softmax(

@@ -1,7 +1,7 @@
 //! The fused depth attention residual site and kernel.
 
 use crate::mean::{peel_mix_concat, strip_reshapes};
-use tessera_graph::{Op, Order, Stage, View};
+use tessera_graph::{Op, Order, Stage, View, same_text};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::module::Module;
 use tessera_lower::{
@@ -54,12 +54,6 @@ struct Tune([Option<usize>; 4]);
 
 impl Tune {
     fn of(knobs: &Knobs, port: &Port) -> Self {
-        let known = |name: &&str| KNOBS.iter().any(|k| k.0 == *name);
-        assert!(
-            port.knobs.iter().all(known),
-            "unknown knob in {:?}",
-            port.knobs
-        );
         let mut values = [None; 4];
         for (at, (name, _, default)) in KNOBS.iter().enumerate() {
             if port.knobs.contains(name) {
@@ -74,7 +68,9 @@ impl Tune {
     }
 
     fn warps(self) -> usize {
-        self.0[0].expect("each backend reads warps")
+        let at = KNOBS.iter().position(|k| k.0 == "warps");
+        at.and_then(|at| self.0[at])
+            .expect("each backend reads warps")
     }
 
     /// One `#define` for each knob the backend reads.
@@ -152,6 +148,77 @@ pub fn propose(tree: &Tree, at: T, port: &'static Port) -> Option<Vec<Draft>> {
     let tune = Tune::of(&tree.knobs, port);
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
     Some(site.drafts(|spec| AttnRes { spec, port, tune }))
+}
+
+/// Whether each name in `knobs` is in `KNOBS`.
+pub const fn known(knobs: &[&str]) -> bool {
+    let mut i = 0;
+    while i < knobs.len() {
+        let mut found = false;
+        let mut j = 0;
+        while j < KNOBS.len() {
+            found |= same_text(knobs[i], KNOBS[j].0);
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Registers an `attn_res` kernel file, its port and its rule.
+#[macro_export]
+macro_rules! attn_res_port {
+    (gpu $dev:ident::$backend:ident, $rule:ident, $name:literal, $knobs:expr $(,)?) => {
+        $crate::attn_res_port! {
+            file = "attn_res.cu",
+            text = $dev::module_text,
+            rule = $dev::$rule,
+            name = $name,
+            entries = ["attn_res_n1", "attn_res_n3"],
+            knobs = $knobs,
+            query_bytes = 128,
+            needs = |bytes, threads| {
+                $dev::needs($dev::Backend::$backend, bytes, threads)
+            },
+        }
+    };
+    (
+        file = $file:literal,
+        text = $text:expr,
+        rule = $($rule:ident)::+,
+        name = $name:literal,
+        entries = $entries:expr,
+        knobs = $knobs:expr,
+        query_bytes = $query_bytes:expr,
+        needs = $needs:expr $(,)?
+    ) => {
+        $crate::__lower::kernel_module!(ATTN_RES = $file);
+
+        const KNOBS: &[&str] = &$knobs;
+        const _: () = assert!($crate::attn_res::known(KNOBS), "unknown attn_res knob");
+
+        static PORT: $crate::attn_res::Port = $crate::attn_res::Port {
+            module: &ATTN_RES,
+            text: $text,
+            names: [$name, concat!($name, "_n3")],
+            entries: $entries,
+            knobs: KNOBS,
+            query_bytes: $query_bytes,
+            needs: $needs,
+        };
+
+        fn fused(
+            tree: &$crate::__lower::Tree,
+            at: $crate::__lower::T,
+        ) -> Option<Vec<$crate::__lower::Draft>> {
+            $crate::attn_res::propose(tree, at, &PORT)
+        }
+
+        $($rule)::+!($name, fused);
+    };
 }
 
 /// Backend-agnostic parameters for a fused depth-attention residual kernel.
