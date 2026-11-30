@@ -196,6 +196,13 @@ static __device__ inline void route_gemv(
   else route_gemv_rows<8u>(x, router, scores, wsum, rows, hidden, experts);
 }
 
+static __device__ __forceinline__ void store_route_acc(
+    float* dst, u32 rr, u32 col, u32 rows, u32 experts, u32 rks, float v0, float v1, float v2, float v3) {
+  if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
+  if (rr < rows) *reinterpret_cast<float2*>(dst + (u64)rr * experts + col) = make_float2(v0, v1);
+  if (rr + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(rr + 8u) * experts + col) = make_float2(v2, v3);
+}
+
 // RMx32 BF16 Tensor-Core split-K router, BK=64.
 template <u32 RM>
 static __device__ __noinline__ void route_tc_bf16(
@@ -237,11 +244,8 @@ static __device__ __noinline__ void route_tc_bf16(
   u32 col = n0 + (wn << 3u) + (t << 1u);
 #pragma unroll
   for (u32 mt = 0u; mt < MT; mt++) {
-    float v0 = acc[mt][0], v1 = acc[mt][1], v2 = acc[mt][2], v3 = acc[mt][3];
-    if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
     u32 rr = r0 + (mt << 5u) + (wm << 4u) + g;
-    if (rr < rows) *reinterpret_cast<float2*>(dst + (u64)rr * experts + col) = make_float2(v0, v1);
-    if (rr + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(rr + 8u) * experts + col) = make_float2(v2, v3);
+    store_route_acc(dst, rr, col, rows, experts, rks, acc[mt][0], acc[mt][1], acc[mt][2], acc[mt][3]);
   }
 }
 
@@ -353,12 +357,8 @@ static __device__ __noinline__ void route_pf(
     u32 rr = r0 + (wr * MT + mt) * 16u + g;
     for (u32 nt = 0u; nt < 2u; nt++) {
       u32 col = n_base + (wn << 4u) + (nt << 3u) + (t << 1u);
-      float v0 = acc[mt][nt][0], v1 = acc[mt][nt][1], v2 = acc[mt][nt][2], v3 = acc[mt][nt][3];
-      if (rks == 1u) {
-        v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3);
-      }
-      if (rr < rows) *reinterpret_cast<float2*>(dst + (u64)rr * experts + col) = make_float2(v0, v1);
-      if (rr + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(rr + 8u) * experts + col) = make_float2(v2, v3);
+      store_route_acc(dst, rr, col, rows, experts, rks,
+                      acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
     }
   }
 }
@@ -401,10 +401,9 @@ static __device__ __noinline__ void route_tc(
   prim::block_sync();
   if (kp == 0u) {
     float4 s = sm.u.red[0][wt][lane], q1 = sm.u.red[1][wt][lane], q2 = sm.u.red[2][wt][lane], q3 = sm.u.red[3][wt][lane];
-    float v0 = s.x + q1.x + q2.x + q3.x, v1 = s.y + q1.y + q2.y + q3.y, v2 = s.z + q1.z + q2.z + q3.z, v3 = s.w + q1.w + q2.w + q3.w;
-    if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
     u32 col = n0 + (wt << 3u) + (t << 1u);
-    if (r0 + g < rows) *reinterpret_cast<float2*>(dst + (u64)(r0 + g) * experts + col) = make_float2(v0, v1);
-    if (r0 + g + 8u < rows) *reinterpret_cast<float2*>(dst + (u64)(r0 + g + 8u) * experts + col) = make_float2(v2, v3);
+    store_route_acc(dst, r0 + g, col, rows, experts, rks,
+                    s.x + q1.x + q2.x + q3.x, s.y + q1.y + q2.y + q3.y,
+                    s.z + q1.z + q2.z + q3.z, s.w + q1.w + q2.w + q3.w);
   }
 }
