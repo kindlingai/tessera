@@ -165,13 +165,7 @@ impl Policy for Fair {
 fn visual_cut(visual: Option<&VisualPrompt>, len: usize) -> usize {
     match visual {
         None => len,
-        Some(v) => v
-            .spans
-            .iter()
-            .map(|s| s.pos as usize)
-            .min()
-            .unwrap_or(0)
-            .min(len),
+        Some(v) => v.first_span_pos().min(len),
     }
 }
 
@@ -300,6 +294,13 @@ impl Engine {
             crate::probe::sample_at(rows, prefill, self.slots, self.context, context);
         let wants = self.wants_full();
         self.replan_for(&sample, &picks, wants)?;
+        if !prefill {
+            let logits_wants = match self.taps.is_some() {
+                true => Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]),
+                false => Wants::role(&self.graph, self.full, Role::Logits),
+            };
+            self.replan_for(&sample, &picks, logits_wants)?;
+        }
         if prefill && sample.len() > 1 {
             let headless = self.fill_wants();
             let pref = self.steps(&sample, &[], headless)? > self.steps(&sample, &picks, wants)?;
