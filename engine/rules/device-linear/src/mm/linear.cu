@@ -166,23 +166,33 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
 #endif
 }
 
-static __device__ __forceinline__ bool fg_splitk_claim_last(u32* cnt, u32 cidx, u32 ks,
-                                                            u32& is_last) {
+template <u32 SH, u32 TH, bool HAS_BIAS>
+static __device__ __forceinline__ void fg_splitk_reduce_tile(
+    const float* part, u32* cnt, const mma::o_t* other, mma::y_t* out, u64 ob_base, u32 ob, u32 nb,
+    u32 ks, u32 m, u32 n, u32 n0, u32 r0, u32 max_r, u32 mode, u32& is_last) {
     __threadfence();
     prim::block_sync();
+    u32 cidx = blockIdx.y * nb + ob;
     if (threadIdx.x == 0u) {
         u32 done = prim::fetch_add_gpu(cnt + cidx, 1u) + 1u;
         is_last = (done == ks) ? 1u : 0u;
         if (is_last) prim::store_relaxed_gpu(cnt + cidx, 0u);
     }
     prim::block_sync();
-    return is_last != 0u;
-}
-
-static __device__ __forceinline__ float fg_splitk_sum(const float* pb, u32 ks, u64 p_stride) {
-    float v = 0.0f;
-    for (u32 sp = 0u; sp < ks; sp++) v += __ldcg(pb + u64(sp) * p_stride);
-    return v;
+    if (!is_last) return;
+    u32 rows_t = (r0 < m) ? min(m - r0, max_r) : 0u;
+    u64 p_stride = u64(m) << SH;
+    constexpr u32 MASK = (1u << SH) - 1u;
+    for (u32 idx = threadIdx.x; idx < (rows_t << SH); idx += TH) {
+        u32 lr = idx >> SH, lc = idx & MASK;
+        if (n0 + lc < n) {
+            float v = 0.0f;
+            const float* pb = part + ob_base + (u64(r0 + lr) << SH) + lc;
+            for (u32 sp = 0u; sp < ks; sp++) v += __ldcg(pb + u64(sp) * p_stride);
+            u64 off = u64(r0 + lr) * n + n0 + lc;
+            mma::store_y(out, off, matmul::epilogue<HAS_BIAS>(v, other, off, n0 + lc, mode));
+        }
+    }
 }
 
 template <u32 NT, bool SPLIT>
@@ -293,22 +303,9 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
                 part[ob_base + (u64(p) * m + r0 + tr) * 16ull + col] = v;
             }
         }
-        if (!fg_splitk_claim_last(cnt, blockIdx.y * nb + ob, ks, is_last)) return;
-        u64 p_stride = u64(m) << 4;
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) {
-            u32 tr = tr0 + (ti << 3);
-            if (r0 + tr < m) {
-                const float* pb = part + ob_base + (u64(r0 + tr) << 4) + col;
-                float v = fg_splitk_sum(pb, ks, p_stride);
-                u64 off = u64(r0 + tr) * n + n0 + col;
-                mma::store_y(out, off, matmul::epilogue<false>(v, other, off, n0 + col, mode));
-            }
-        }
+        fg_splitk_reduce_tile<4u, 128u, false>(part, cnt, other, out, ob_base, ob, nb, ks, m, n, n0,
+                                               r0, NT << 3, mode, is_last);
     } else {
-        (void)part;
-        (void)cnt;
-        (void)is_last;
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             u32 tr = tr0 + (ti << 3);
@@ -527,22 +524,9 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
                 if (col1 < n) part[po1 + lc1] = acc[ti][3];
             }
         }
-        if (!fg_splitk_claim_last(cnt, blockIdx.y * nb + ob, ks, is_last)) return;
-        u32 rows_t = (r0 < m) ? min(m - r0, 64u) : 0u;
-        u64 p_stride = u64(m) << 6;
-        for (u32 idx = tid; idx < rows_t * 64u; idx += 256u) {
-            u32 lr = idx >> 6, lc = idx & 63u;
-            if (n0 + lc < n) {
-                const float* pb = part + ob_base + (u64(r0 + lr) << 6) + lc;
-                float v = fg_splitk_sum(pb, ks, p_stride);
-                u64 off = u64(r0 + lr) * n + n0 + lc;
-                mma::store_y(out, off, matmul::epilogue(v, other, off, n0 + lc, mode));
-            }
-        }
+        fg_splitk_reduce_tile<6u, 256u, true>(part, cnt, other, out, ob_base, ob, nb, ks, m, n, n0,
+                                              r0, 64u, mode, is_last);
     } else {
-        (void)part;
-        (void)cnt;
-        (void)is_last;
 #pragma unroll
         for (u32 ti = 0u; ti < 4u; ti++) {
             u32 row0 = r0 + m_base + (ti << 3) + (t << 1);
