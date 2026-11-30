@@ -359,10 +359,39 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         }
         defs
     };
+    let fc2_pf_step = |act_out: Place| {
+        let c2 = [&[rows, hidden, ffn, picks][..], &codes2, &[first, wide]].concat();
+        let mut defs = fc_defs(
+            codes2,
+            r.knob(NAME, "pf2_min_blocks")
+                .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
+        );
+        if slot_cap <= 8 {
+            defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
+        } else if slot_cap <= 32 {
+            defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
+        }
+        grid_offer(
+            FC2_PF,
+            vec![
+                plan,
+                act_out,
+                down.read(),
+                shared_down.part(0),
+                down_sv.read(),
+                signs_out.read(),
+                shared_down.part(2),
+            ],
+            rows * (picks + 1) * hidden / 2,
+            &c2,
+            (ibs, total_slots),
+            total_slots * hidden * ffn,
+            defs,
+        )
+    };
     let mut steps = vec![route];
     let z_src = if prefill {
         let c1 = [&[rows, hidden, ffn, picks][..], &codes1, &[first, wide]].concat();
-        let c2 = [&[rows, hidden, ffn, picks][..], &codes2, &[first, wide]].concat();
         let (x_turned, act_out, z_pf) = if inline_turn {
             (
                 Place::Read(0),
@@ -410,20 +439,13 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             r.knob(NAME, "pf1_min_blocks")
                 .map(|v| ("FC1_PF_MIN_BLOCKS", v)),
         );
-        let mut pf2_defs = fc_defs(
-            codes2,
-            r.knob(NAME, "pf2_min_blocks")
-                .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
-        );
         if inline_turn {
             pf1_defs.push(("GLM53_INLINE_TURN".into(), "1".into()));
         }
         if slot_cap <= 8 {
             pf1_defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
-            pf2_defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
         } else if slot_cap <= 32 {
             pf1_defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
-            pf2_defs.push(("GLM53_PF1_SLOTS".into(), "4u".into()));
         }
         steps.extend([
             grid_offer(
@@ -435,23 +457,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                 total_slots * 2 * hidden * ffn,
                 pf1_defs,
             ),
-            grid_offer(
-                FC2_PF,
-                vec![
-                    plan,
-                    act_out,
-                    down.read(),
-                    shared_down.part(0),
-                    down_sv.read(),
-                    signs_out.read(),
-                    shared_down.part(2),
-                ],
-                rows * (picks + 1) * hidden / 2,
-                &c2,
-                (ibs, total_slots),
-                total_slots * hidden * ffn,
-                pf2_defs,
-            ),
+            fc2_pf_step(act_out),
         ]);
         z_pf
     } else {
@@ -495,13 +501,6 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
             r_pack.extend([shared_gate.part(2), shared_up.part(2), shared_down.part(1)]);
             let mut pack_defs = defs_with(None);
             pack_defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
-            let c2_pf = [&[rows, hidden, ffn, picks][..], &codes2, &[first, wide]].concat();
-            let mut pf2_defs = fc_defs(
-                codes2,
-                r.knob(NAME, "pf2_min_blocks")
-                    .map(|v| ("FC2_PF_MIN_BLOCKS", v)),
-            );
-            pf2_defs.push(("GLM53_PF1_SLOTS".into(), "1u".into()));
             steps.extend([
                 grid_offer(
                     SWIGLU_PACK,
@@ -512,23 +511,7 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
                     total_slots * ffn * max_col,
                     pack_defs,
                 ),
-                grid_offer(
-                    FC2_PF,
-                    vec![
-                        plan,
-                        act_out,
-                        down.read(),
-                        shared_down.part(0),
-                        down_sv.read(),
-                        signs_out.read(),
-                        shared_down.part(2),
-                    ],
-                    rows * (picks + 1) * hidden / 2,
-                    &c2_pf,
-                    (ibs, total_slots),
-                    total_slots * hidden * ffn,
-                    pf2_defs,
-                ),
+                fc2_pf_step(act_out),
             ]);
             z_pf
         } else {
