@@ -530,8 +530,9 @@ static __device__ __forceinline__ void fg_mx64_load_s512(
     }
 }
 
+template <u32 SW>
 static __device__ __forceinline__ void fg_mx64_store_s512(
-    u32 sw[64][132], u32 tid, u32 warp, u32 lane, const uint4 (&cur)[8], uint4 tail) {
+    u32 sw[64][SW], u32 tid, u32 warp, u32 lane, const uint4 (&cur)[8], uint4 tail) {
 #pragma unroll
     for (u32 i = 0u; i < 8u; i++) {
         u32 nr = warp + (i << 3u);
