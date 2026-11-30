@@ -742,7 +742,14 @@ impl BatchMtp<'_> {
                     )?;
                 } else {
                     self.prefill_tail(&mut seq.d_buf, &taps, len)?;
-                    self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, shifted, &taps, d_w, m_w)?;
+                    self.run_mtp_prefill_chunk(
+                        seq.slot,
+                        pos0 as u32,
+                        shifted,
+                        &taps,
+                        0,
+                        (d_w, m_w),
+                    )?;
                 }
                 seq.mtp_valid = end;
             } else {

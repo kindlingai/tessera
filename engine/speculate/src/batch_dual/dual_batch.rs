@@ -1,7 +1,9 @@
 //! Batched multi-slot DFlash drafting inside dual-drafter `BatchMtp`.
 
-use super::{alloc_batch_drafts, initial_dflash_base, run_dflash_chunks};
-use crate::batch_spec::{BatchMtp, PrefillSeq, prefill_len, retire_finished, verify_rows};
+use super::{
+    alloc_batch_drafts, initial_dflash_base, pack_prefill, run_dflash_chunks, run_prefill_taps,
+};
+use crate::batch_spec::{BatchMtp, PrefillSeq, retire_finished, verify_rows};
 use crate::dual::{DualState, read_dev_cols, run_dflash};
 use crate::mtp_draft::{flush_mtp, take_cols};
 use crate::spec_len::SpecLen;
@@ -11,8 +13,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::adaptive::SlotRates;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Head, TapsBuf, TapsIn};
-use tessera_lower::Wants;
+use tessera_engine_hooks::{Error, TapsBuf, TapsIn};
 
 /// Per-sequence DFlash + deferred MTP state during multi-slot dual decoding.
 pub(crate) struct BatchDfSeq {
@@ -36,13 +37,6 @@ struct DualDfJob {
     commit: usize,
     avail: usize,
     committed: Vec<u32>,
-}
-
-struct DualPrefillSlice {
-    seq: PrefillSeq,
-    pos0: usize,
-    off: usize,
-    len: usize,
 }
 
 fn is_sampled_final(seq: &PrefillSeq) -> bool {
@@ -163,50 +157,22 @@ impl BatchMtp<'_> {
         if self.prefilling.iter().any(is_sampled_final) {
             return self.dual_prefill_sampled_finals();
         }
-        let mut ordered: Vec<PrefillSeq> = self.prefilling.drain(..).collect();
-        ordered.sort_by_key(|s| (s.request.tokens.len() - s.pos, s.slot));
-        let mut queue: VecDeque<PrefillSeq> = ordered.into();
-        let mut budget = self.core.prefill_chunk;
-        let mut rows = Vec::new();
-        let mut packed = Vec::new();
-        while budget > 0 {
-            let Some(seq) = queue.pop_front() else {
-                break;
-            };
-            let n = seq.request.tokens.len();
-            let pos0 = seq.pos;
-            let len = prefill_len(n, pos0, budget, seq.request.sampling.greedy());
-            let off = rows.len();
-            span(
-                &mut rows,
-                seq.slot,
-                pos0,
-                seq.request.tokens[pos0..pos0 + len].iter().copied(),
-            );
-            budget -= len;
-            packed.push(DualPrefillSlice {
-                seq,
-                pos0,
-                off,
-                len,
-            });
-        }
-        self.prefilling = queue;
+        let (rows, packed) = pack_prefill(
+            &mut self.prefilling,
+            self.core.prefill_chunk,
+            |s| {
+                (
+                    s.slot,
+                    s.pos,
+                    s.request.tokens.len(),
+                    s.request.sampling.greedy(),
+                )
+            },
+            |s| &s.request.tokens,
+        );
         self.ensure_pages(&rows)?;
-        let picks: Vec<u32> = packed
-            .iter()
-            .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len())
-            .map(|s| (s.off + s.len - 1) as u32)
-            .collect();
-        let (ids, raw_taps) = if picks.is_empty() {
-            (Vec::new(), self.core.target.step_taps_only(&rows)?)
-        } else {
-            let (ids, taps) =
-                self.core
-                    .target
-                    .launch_local(&rows, &picks, Head::Full(None), true, false)?;
-            (ids, taps.expect("taps were asked for"))
-        };
+        let (ids, raw_taps) =
+            run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
         let (d_w, m_w, block, draft_ctx) = {
             let p = self.dual.as_ref().expect("dual peer");
             (p.d_width, p.m_width, p.block, p.draft_ctx)
@@ -220,7 +186,7 @@ impl BatchMtp<'_> {
             let end = s.pos0 + s.len;
             if end < n {
                 let shifted = &s.seq.request.tokens[s.pos0 + 1..end + 1];
-                self.run_mtp_slice(
+                self.run_mtp_prefill_chunk(
                     s.seq.slot,
                     s.pos0 as u32,
                     shifted,
@@ -259,7 +225,7 @@ impl BatchMtp<'_> {
                 pick_i += 1;
                 if s.len > 1 {
                     let shifted = &s.seq.request.tokens[s.pos0 + 1..n];
-                    self.run_mtp_slice(
+                    self.run_mtp_prefill_chunk(
                         s.seq.slot,
                         s.pos0 as u32,
                         shifted,
@@ -406,38 +372,7 @@ impl BatchMtp<'_> {
         })
     }
 
-    fn run_mtp_slice(
-        &mut self,
-        slot: u32,
-        pos0: u32,
-        tokens: &[u32],
-        taps: &TapsBuf,
-        row_off: usize,
-        (d_w, m_w): (usize, usize),
-    ) -> Result<(), Error> {
-        let stride = d_w + m_w;
-        match taps {
-            TapsBuf::Device { addr, .. } => {
-                let h = TapsIn::Device {
-                    addr: *addr + ((row_off * stride + d_w) * 4) as u64,
-                    rows: tokens.len(),
-                    stride,
-                };
-                self.drafter
-                    .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
-            }
-            TapsBuf::Host(v) => {
-                let lo = row_off * stride;
-                let hi = lo + tokens.len() * stride;
-                let mt = take_cols(&v[lo..hi], tokens.len(), stride, d_w, m_w);
-                self.drafter
-                    .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Multi-slot verify + batched DFlash drafting with harmonic adaptive allocation.
+    /// Multi-slot verify and batched DFlash drafting with adaptive allocation.
     pub(crate) fn dual_verify_and_draft(&mut self) -> Result<(), Error> {
         let s_count = self.active.len();
         let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);

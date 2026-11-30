@@ -1,13 +1,15 @@
 //! Solo DFlash/MTP promotion and paged KV growth for `BatchMtp`.
 
-use crate::batch_spec::{BatchMtp, DraftJob};
+use crate::batch_spec::{BatchMtp, DraftJob, prefill_len};
 use crate::dual::{DualSelector, DualState, DualStep, split_taps};
 use crate::mtp_draft::{MtpDrafter, flush_mtp, take_cols};
 use crate::spec_len::SpecLen;
+use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
+use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
-use tessera_engine_hooks::{Error, Hooks, Row, TapsBuf, TapsIn};
+use tessera_engine_hooks::{Error, Head, Hooks, Row, TapsBuf, TapsIn};
 use tessera_lower::Wants;
 
 mod dflash;
@@ -425,21 +427,21 @@ impl<'a> BatchMtp<'a> {
         Ok(())
     }
 
-    /// Feeds one non-final dual prefill chunk directly into `MtpDrafter`.
+    /// Feeds one dual prefill slice at `row_off` directly into `MtpDrafter`.
     pub(crate) fn run_mtp_prefill_chunk(
         &mut self,
         slot: u32,
         pos0: u32,
         tokens: &[u32],
         taps: &TapsBuf,
-        d_w: usize,
-        m_w: usize,
+        row_off: usize,
+        (d_w, m_w): (usize, usize),
     ) -> Result<(), Error> {
         let stride = d_w + m_w;
         match taps {
             TapsBuf::Device { addr, .. } => {
                 let h = TapsIn::Device {
-                    addr: *addr + (d_w * 4) as u64,
+                    addr: *addr + ((row_off * stride + d_w) * 4) as u64,
                     rows: tokens.len(),
                     stride,
                 };
@@ -447,12 +449,81 @@ impl<'a> BatchMtp<'a> {
                     .run_taps(slot, pos0, tokens, h, Wants::NONE, true)?;
             }
             TapsBuf::Host(v) => {
-                let mt = take_cols(v, tokens.len(), stride, d_w, m_w);
+                let lo = row_off * stride;
+                let hi = lo + tokens.len() * stride;
+                let mt = take_cols(&v[lo..hi], tokens.len(), stride, d_w, m_w);
                 self.drafter
                     .run_taps(slot, pos0, tokens, TapsIn::Host(&mt), Wants::NONE, true)?;
             }
         }
         Ok(())
+    }
+}
+
+pub(crate) struct PackedSlice<P> {
+    pub(crate) seq: P,
+    pub(crate) pos0: usize,
+    pub(crate) off: usize,
+    pub(crate) len: usize,
+}
+
+/// Packs shortest-remaining prefill sequences into one target batch within `budget`.
+pub(crate) fn pack_prefill<P>(
+    prefilling: &mut VecDeque<P>,
+    mut budget: usize,
+    info: impl Fn(&P) -> (u32, usize, usize, bool),
+    tokens: impl Fn(&P) -> &[u32],
+) -> (Vec<Row>, Vec<PackedSlice<P>>) {
+    let mut ordered: Vec<P> = prefilling.drain(..).collect();
+    ordered.sort_by_key(|s| {
+        let (slot, pos, len, _) = info(s);
+        (len - pos, slot)
+    });
+    let mut queue: VecDeque<P> = ordered.into();
+    let mut rows = Vec::new();
+    let mut packed = Vec::new();
+    while budget > 0 {
+        let Some(seq) = queue.pop_front() else {
+            break;
+        };
+        let (slot, pos0, n, greedy) = info(&seq);
+        let len = prefill_len(n, pos0, budget, greedy);
+        let off = rows.len();
+        span(
+            &mut rows,
+            slot,
+            pos0,
+            tokens(&seq)[pos0..pos0 + len].iter().copied(),
+        );
+        budget -= len;
+        packed.push(PackedSlice {
+            seq,
+            pos0,
+            off,
+            len,
+        });
+    }
+    *prefilling = queue;
+    (rows, packed)
+}
+
+/// Runs target prefill with taps, sampling finals when present.
+pub(crate) fn run_prefill_taps<P>(
+    target: &mut dyn Hooks,
+    rows: &[Row],
+    packed: &[PackedSlice<P>],
+    tok_len: impl Fn(&P) -> usize,
+) -> Result<(Vec<u32>, TapsBuf), Error> {
+    let picks: Vec<u32> = packed
+        .iter()
+        .filter(|s| s.pos0 + s.len == tok_len(&s.seq))
+        .map(|s| (s.off + s.len - 1) as u32)
+        .collect();
+    if picks.is_empty() {
+        Ok((Vec::new(), target.step_taps_only(rows)?))
+    } else {
+        let (ids, taps) = target.launch_local(rows, &picks, Head::Full(None), true, false)?;
+        Ok((ids, taps.expect("taps were asked for")))
     }
 }
 
