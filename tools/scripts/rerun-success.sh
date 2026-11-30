@@ -45,7 +45,7 @@ for sha in "$@"; do
     fi
     if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
         --jq '"\(.head_repository.owner.login):\(.head_branch)"' >"$tmp/head" ||
-        ! gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$(cat "$tmp/head")" \
+        ! gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f head="$(cat "$tmp/head")" \
             --jq ".[] | select(.head.sha == \"$sha\") | .number" >"$tmp/pr"; then
         echo "Could not list the pull requests of $sha."
         status=1
