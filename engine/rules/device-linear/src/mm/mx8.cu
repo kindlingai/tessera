@@ -667,44 +667,26 @@ static __device__ __forceinline__ void mx8_r64_s512(
     u32 wm = warp >> 2u, wn = warp & 3u, nb = (n + 63u) >> 6u, r0 = blockIdx.y << 6u;
     fg_mx_tile tl = fg_mx_tile_init<6u, SPLIT>(bx, nb, k, ks);
     u32 ob = tl.ob, p = tl.p, n0 = tl.n0, ch0 = tl.ch0, ch1 = tl.ch1, nblk = k >> 5u;
-    u64 row_bytes = tl.row_bytes, l16 = u64(lane) << 4u, off = u64(ch0 >> 1u) * 528ull;
+    u64 row_bytes = tl.row_bytes, off = u64(ch0 >> 1u) * 528ull;
     const u8* xq = reinterpret_cast<const u8*>(xpre);
     const u8* xs = xq + u64(m) * k;
     u32 n_base = wn << 4u, m_base = wm << 5u, wr_row = tid >> 3u, wr_col = tid & 7u;
     u32 lb_row = ((lane >> 4u) << 3u) | (lane & 7u), lb_half = (lane >> 3u) & 1u;
     u64 pol = fg_evict_pol();
     float acc[4][4] = {};
-    uint4 cur[8];
-#pragma unroll
-    for (u32 i = 0u; i < 8u; i++) {
-        u32 nr = warp + (i << 3u);
-        cur[i] = (n0 + nr < n) ? fg_ld_evict4(w + u64(n0 + nr) * row_bytes + off + l16, pol)
-                               : make_uint4(0u, 0u, 0u, 0u);
-    }
-    uint4 tail = make_uint4(0u, 0u, 0u, 0u);
-    if (tid < 64u && n0 + tid < n) tail = fg_ld_evict4(w + u64(n0 + tid) * row_bytes + off + 512ull, pol);
+    uint4 cur[8], tail;
+    fg_mx64_load_s512<true>(w, n0, n, row_bytes, off, tid, warp, lane, pol, cur, tail);
     const u32 *sw0 = sm.sw[n_base + g], *sw1 = sm.sw[n_base + g + 8u];
     for (u32 ch = ch0; ch < ch1; ch += 2u) {
         if (ch > ch0) prim::block_sync();
-#pragma unroll
-        for (u32 i = 0u; i < 8u; i++) {
-            u32 nr = warp + (i << 3u);
-            *reinterpret_cast<uint4*>(&sm.sw[nr][lane << 2u]) = cur[i];
-        }
-        if (tid < 64u) *reinterpret_cast<uint4*>(&sm.sw[tid][128u]) = tail;
+        fg_mx64_store_s512(sm.sw, tid, warp, lane, cur, tail);
         mx8_r64_load_sx(sm.sx[0], sm.sxs[0], xq, xs, m, k, nblk, r0, ch << 1u, tid, wr_row, wr_col);
         mx8_r64_load_sx(sm.sx[1], sm.sxs[1], xq, xs, m, k, nblk, r0, (ch << 1u) + 1u, tid, wr_row, wr_col);
         matmul::cp_wait1();
         prim::block_sync();
         if (ch + 2u < ch1) {
             off += 528ull;
-#pragma unroll
-            for (u32 i = 0u; i < 8u; i++) {
-                u32 nr = warp + (i << 3u);
-                cur[i] = (n0 + nr < n) ? fg_ld_evict4(w + u64(n0 + nr) * row_bytes + off + l16, pol)
-                                       : make_uint4(0u, 0u, 0u, 0u);
-            }
-            if (tid < 64u && n0 + tid < n) tail = fg_ld_evict4(w + u64(n0 + tid) * row_bytes + off + 512ull, pol);
+            fg_mx64_load_s512<true>(w, n0, n, row_bytes, off, tid, warp, lane, pol, cur, tail);
         }
 #pragma unroll
         for (u32 sub = 0u; sub < 4u; sub++) {

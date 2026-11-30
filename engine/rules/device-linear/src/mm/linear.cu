@@ -337,38 +337,18 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
     for (u32 ti = 0u; ti < 4u; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     if (tl.k512) {
-        u64 off = u64(ch0 >> 1u) * 528ull, l16 = u64(lane) << 4u;
-        uint4 cur[8];
-#pragma unroll
-        for (u32 i = 0u; i < 8u; i++) {
-            u32 nr = warp + (i << 3u);
-            cur[i] = (n0 + nr < n) ? fg_ld_nc4(w + u64(n0 + nr) * row_bytes + off + l16)
-                                   : make_uint4(0u, 0u, 0u, 0u);
-        }
-        uint4 tail = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < 64u && n0 + tid < n) tail = fg_ld_nc4(w + u64(n0 + tid) * row_bytes + off + 512ull);
+        u64 off = u64(ch0 >> 1u) * 528ull;
+        uint4 cur[8], tail;
+        fg_mx64_load_s512<false>(w, n0, n, row_bytes, off, tid, warp, lane, 0ull, cur, tail);
         const u32 *sw0 = sm.s512.sw[n_base + g], *sw1 = sm.s512.sw[n_base + g + 8u];
         for (u32 ch = ch0; ch < ch1; ch += 2u) {
             if (ch > ch0) prim::block_sync();
-#pragma unroll
-            for (u32 i = 0u; i < 8u; i++) {
-                u32 nr = warp + (i << 3u);
-                *reinterpret_cast<uint4*>(&sm.s512.sw[nr][lane << 2u]) = cur[i];
-            }
-            if (tid < 64u) *reinterpret_cast<uint4*>(&sm.s512.sw[tid][128u]) = tail;
+            fg_mx64_store_s512(sm.s512.sw, tid, warp, lane, cur, tail);
             fg_mx64_quant_x(sm.s512.sx, sm.s512.sxs, x, m, k, r0, ch << 8u, tid);
             prim::block_sync();
             if (ch + 2u < ch1) {
                 off += 528ull;
-#pragma unroll
-                for (u32 i = 0u; i < 8u; i++) {
-                    u32 nr = warp + (i << 3u);
-                    cur[i] = (n0 + nr < n) ? fg_ld_nc4(w + u64(n0 + nr) * row_bytes + off + l16)
-                                           : make_uint4(0u, 0u, 0u, 0u);
-                }
-                if (tid < 64u && n0 + tid < n) {
-                    tail = fg_ld_nc4(w + u64(n0 + tid) * row_bytes + off + 512ull);
-                }
+                fg_mx64_load_s512<false>(w, n0, n, row_bytes, off, tid, warp, lane, 0ull, cur, tail);
             }
 #pragma unroll
             for (u32 sub = 0u; sub < 4u; sub++) {

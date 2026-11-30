@@ -510,6 +510,36 @@ static __device__ __forceinline__ fg_mx_pick fg_mx_pick_m3(
             (bx < nb0) ? n0 : (bx < nb01 ? n1 : n2), ob_base, p, bx - ob_base};
 }
 
+template <bool EVICT>
+static __device__ __forceinline__ void fg_mx64_load_s512(
+    const u8* w, u32 n0, u32 n, u64 row_bytes, u64 off, u32 tid, u32 warp, u32 lane, u64 pol,
+    uint4 (&cur)[8], uint4& tail) {
+    u64 l16 = u64(lane) << 4u;
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i++) {
+        u32 nr = warp + (i << 3u);
+        const u8* p = w + u64(n0 + nr) * row_bytes + off + l16;
+        cur[i] = (n0 + nr < n) ? (EVICT ? fg_ld_evict4(p, pol) : fg_ld_nc4(p))
+                               : make_uint4(0u, 0u, 0u, 0u);
+    }
+    if (tid < 64u && n0 + tid < n) {
+        const u8* tp = w + u64(n0 + tid) * row_bytes + off + 512ull;
+        tail = EVICT ? fg_ld_evict4(tp, pol) : fg_ld_nc4(tp);
+    } else {
+        tail = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+static __device__ __forceinline__ void fg_mx64_store_s512(
+    u32 sw[64][132], u32 tid, u32 warp, u32 lane, const uint4 (&cur)[8], uint4 tail) {
+#pragma unroll
+    for (u32 i = 0u; i < 8u; i++) {
+        u32 nr = warp + (i << 3u);
+        *reinterpret_cast<uint4*>(&sw[nr][lane << 2u]) = cur[i];
+    }
+    if (tid < 64u) *reinterpret_cast<uint4*>(&sw[tid][128u]) = tail;
+}
+
 #endif
 
 #if defined(TESSERA_HIP)
