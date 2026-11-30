@@ -2,8 +2,32 @@
 
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use tessera_engine::{Asks, Attic, Backend, Memory, Pick, Reads, Settings};
+
+/// Each GPU runtime load error from the automatic pick.
+static NO_GPU: OnceLock<String> = OnceLock::new();
+
+/// Why a GPU build fell back to the CPU.
+pub fn no_gpu() -> Option<String> {
+    let why = NO_GPU.get()?;
+    Some(format!(
+        "no GPU runtime loaded, so tesserax runs on the CPU ({why}). \
+         Set TESSERA_BACKEND=rocm or TESSERA_BACKEND=cuda to use that GPU and stop on its error, \
+         or TESSERA_BACKEND=cpu to use the CPU without this message"
+    ))
+}
+
+/// The GPU that loads, else the host and the reason.
+fn automatic() -> Pick {
+    if let Some(gpu) = tessera_engine::gpu() {
+        return Pick::Gpu(gpu);
+    }
+    if let Some(why) = tessera_engine::missing() {
+        let _ = NO_GPU.set(why);
+    }
+    Pick::Host
+}
 
 /// The `TESSERA_` variables.
 #[derive(Deserialize)]
@@ -173,10 +197,12 @@ fn parse(knobs: &[(String, String)]) -> Settings {
     if let Some(device) = env.device {
         tessera_engine::select(device);
     }
-    let backend = match env.backend.as_deref() {
-        Some("host") => Pick::Host,
-        Some("cpu") => Pick::Cpu,
-        _ => tessera_engine::gpu().map_or(Pick::Host, Pick::Gpu),
+    let named = env.backend.as_deref().and_then(Backend::named);
+    let backend = match (env.backend.as_deref(), named) {
+        (Some("host"), _) => Pick::Host,
+        (Some("cpu"), _) => Pick::Cpu,
+        (_, Some(gpu)) => Pick::Gpu(gpu),
+        _ => automatic(),
     };
     let cache = |dir: &str| Some(std::env::home_dir()?.join(".cache/tessera").join(dir));
     let costs = env.costs.or_else(|| cache("costs"));

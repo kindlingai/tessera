@@ -569,6 +569,9 @@ impl Source<'_> {
         for warning in tessera_engine::pressure(&self.settings).warnings() {
             p.note(&warning);
         }
+        if let Some(no_gpu) = tessera_frontend_settings::no_gpu() {
+            p.note(&format!("warning: {no_gpu}"));
+        }
         let start = Instant::now();
         let engine = self.engine(links, p)?;
         let seconds = start.elapsed().as_secs_f64();

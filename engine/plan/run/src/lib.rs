@@ -134,6 +134,14 @@ pub fn gpu() -> Option<Backend> {
     check::backend().or_else(tessera_gpukit::backend::picked)
 }
 
+/// Why each built GPU runtime failed to load.
+pub fn missing() -> Option<String> {
+    gpu()
+        .is_none()
+        .then(tessera_gpukit::backend::missing)
+        .flatten()
+}
+
 /// Applies cache, device and compiler settings to the GPU runtime.
 pub fn configure(settings: &Settings) {
     if let Some(ordinal) = settings.device {
