@@ -4,83 +4,44 @@ use crate::mean::{peel_mix_concat, strip_reshapes};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Needs, Shape, Source, Step, T,
-    Term, Tree, define_prefix, knob, load_key, prefixed,
+    Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
-
-tessera_lower::kernel_base!();
 
 /// One depth per lane in the score reduction.
 const MAX_PREV: usize = 31;
 const WIDE: usize = 4;
 const LANES: usize = 32;
-/// The default `AR_WARPS` in the kernel text.
-const WARPS: usize = 9;
 
-// CUDA allows 1024 threads and 32 resident groups.
-knob!("attn_res", "warps", 1, 32);
-knob!("attn_res", "reg_cache", 1, MAX_PREV as u64);
-// CUDA allows 255 registers per thread, 4 per trip.
-knob!("attn_res", "trips", 1, 63);
-knob!("attn_res", "min_groups", 1, 32);
-
-/// One backend's parts, for one and three queries.
-#[derive(Debug)]
-pub struct Port {
-    pub backend: Backend,
-    pub names: [&'static str; 2],
-    pub entries: [&'static str; 2],
-    /// Shared bytes for each query beside the reduction.
-    pub query_bytes: usize,
-    /// Takes group bytes and group threads.
-    pub needs: fn(usize, usize) -> Needs,
-    pub text: fn() -> &'static str,
-}
-
-/// Knob values. An unset value keeps the kernel's default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-struct Tune {
-    warps: Option<usize>,
-    reg_cache: Option<usize>,
-    trips: Option<usize>,
-    min_groups: Option<usize>,
-}
-
-impl Tune {
-    fn of(knobs: &Knobs) -> Self {
-        Tune {
-            warps: knobs.get("attn_res", "warps"),
-            reg_cache: knobs.get("attn_res", "reg_cache"),
-            trips: knobs.get("attn_res", "trips"),
-            min_groups: knobs.get("attn_res", "min_groups"),
-        }
+tessera_lower::kernel_base! {
+    abstract {
+        // Kernel names for one and three queries.
+        names: [&'static str; 2],
+        entries: [&'static str; 2],
+        // Shared bytes for each query beside the reduction.
+        query_bytes: usize,
     }
-
-    fn warps(self) -> usize {
-        self.warps.unwrap_or(WARPS)
-    }
-
-    fn threads(self) -> usize {
-        self.warps() * LANES
-    }
-
-    fn defines(self) -> String {
-        let mut defs = Vec::new();
-        for (name, value) in [
-            ("AR_WARPS", self.warps),
-            ("AR_REG_CACHE", self.reg_cache),
-            ("AR_TRIPS", self.trips),
-            ("AR_MIN_GROUPS", self.min_groups),
-        ] {
-            if let Some(v) = value {
-                defs.push((name, v.to_string()));
-            }
-        }
-        define_prefix(defs.iter().map(|(k, v)| (*k, v.as_str()))).expect("valid define")
+    concrete {
+        // A group holds at most 1024 threads.
+        warps: AR_WARPS = 9, knob 1..=32;
+        // A thread holds four registers for each trip.
+        trips: AR_TRIPS = 2, knob 1..=63;
+        reg_cache: AR_REG_CACHE = 3, knob 1..=MAX_PREV as u64;
+        // Zero keeps the text's own launch bound.
+        min_groups: AR_MIN_GROUPS = 0, knob 1..=32;
     }
 }
 
-/// Fused depth attention residual on one backend.
+/// Lane groups in one thread group.
+fn groups(tune: Tune) -> usize {
+    const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
+    tune.0[WARPS].expect("the text reads AR_WARPS")
+}
+
+fn threads(tune: Tune) -> usize {
+    groups(tune) * LANES
+}
+
+/// Fused depth attention residual in one backend's file.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.port.names[self.pick()],
@@ -90,8 +51,8 @@ impl Tune {
     order = Order::PerConfig,
     accepts = attn_res_accepts,
     emits = attn_res_emits,
-    needs = (self.port.needs)(self.group_bytes(), self.tune.threads()),
-    source = attn_res_source(self),
+    needs = self.port.module.needs(self.group_bytes(), threads(self.tune)),
+    source = self.port.source(self.tune, self.port.entries[self.pick()]),
     launches = attn_res_launches,
     load = attn_res_load,
     load_key = load_key((self.spec.load_key(), self.port.names, self.tune)),
@@ -110,14 +71,9 @@ impl AttnRes {
     /// The `red` and `rms_red` arrays, plus the port's query bytes.
     fn group_bytes(&self) -> usize {
         let queries = self.spec.queries;
-        let warps = self.tune.warps();
+        let warps = groups(self.tune);
         4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries
     }
-}
-
-fn attn_res_source(k: &AttnRes) -> Source {
-    let text = prefixed(&k.tune.defines(), (k.port.text)());
-    Source::only(k.port.backend, text, k.port.entries[k.pick()])
 }
 
 fn attn_res_accepts(k: &AttnRes, input: usize, form: &dyn Stored) -> bool {
@@ -129,18 +85,18 @@ fn attn_res_emits(_: &AttnRes, form: &dyn Stored) -> bool {
 }
 
 fn attn_res_launches(k: &AttnRes, step: &Step) -> Vec<Launch> {
-    k.spec.launches(step, k.tune.threads())
+    k.spec.launches(step, threads(k.tune))
 }
 
 fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
-    k.spec.load(k.tune.threads(), k.group_bytes() as f64)
+    k.spec.load(threads(k.tune), k.group_bytes() as f64)
 }
 
-/// Proposes the fused kernel with `port`'s files.
-pub fn propose(tree: &Tree, at: T, port: &'static Port) -> Option<Vec<Draft>> {
-    let tune = Tune::of(&tree.knobs);
+/// Drafts the fused kernel with `port`'s file.
+pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
-    Some(site.drafts(|spec| AttnRes { spec, port, tune }))
+    let tune = port.tune(&tree.knobs);
+    Some(Ok(site.drafts(|spec| AttnRes { spec, port, tune })))
 }
 
 /// Backend-agnostic parameters for a fused depth-attention residual kernel.

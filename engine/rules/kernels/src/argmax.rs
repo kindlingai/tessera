@@ -1,7 +1,10 @@
 //! Each row's largest entries, best first.
 
 use tessera_codegen::prelude::*;
-use tessera_lower::{Draft, Kernel, Knobs, Launch, Needs, Read, Shape, Step, T, Tree, knob, sites};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::{
+    Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Step, T, Tree, knob, load_key, sites,
+};
 
 use crate::radix::{HIST_BINS, RADIX_MAX_K, RADIX_THREADS, RadixTopK};
 
@@ -638,3 +641,301 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 tessera_lower::rule!("argmax", propose);
+
+/// Splits apply below this row count.
+const SPLIT_ROWS: usize = 32;
+
+/// Rows wider than this split across groups.
+const SPLIT_MIN_WIDTH: usize = 8192;
+
+/// Fewest logits one split part scans.
+const PART_MIN: usize = 1024;
+
+/// The most parts in one split row.
+const PART_MAX: usize = 64;
+
+/// Lanes that share one slot of group memory.
+const LANES: usize = 32;
+
+/// One entry in a backend kernel file.
+#[derive(Debug)]
+pub struct Entry {
+    pub name: &'static str,
+    pub entry: &'static str,
+    /// Its own threads and group bytes.
+    pub size: Option<(usize, usize)>,
+}
+
+impl Entry {
+    /// An entry with the base's thread count.
+    pub const fn new(name: &'static str, entry: &'static str) -> Self {
+        Self {
+            name,
+            entry,
+            size: None,
+        }
+    }
+
+    pub const fn sized(
+        name: &'static str,
+        entry: &'static str,
+        threads: usize,
+        group_bytes: usize,
+    ) -> Self {
+        Self {
+            name,
+            entry,
+            size: Some((threads, group_bytes)),
+        }
+    }
+
+    /// Threads and group bytes. Each lane group keeps eight bytes.
+    fn size(&self, tune: Tune) -> (usize, usize) {
+        self.size.unwrap_or_else(|| {
+            const THREADS: usize = tessera_lower::module::at(&DEFINES, "threads");
+            let threads = tune.0[THREADS].expect("the text reads ARGMAX_THREADS");
+            (threads, threads / LANES * 8)
+        })
+    }
+}
+
+/// Small `k` top-k entries beside the argmax entries.
+#[derive(Debug)]
+pub struct Top {
+    pub small: Entry,
+    pub select: Entry,
+    pub max_k: usize,
+    /// The widest row that fits `small` group memory.
+    pub max_width: usize,
+    /// Most `select` parts, and the narrowest part.
+    pub parts: usize,
+}
+
+tessera_lower::kernel_base! {
+    abstract {
+        row: Entry,
+        part: Entry,
+        fin: Entry,
+        top: Option<Top>,
+        // Groups a split launch aims to fill.
+        groups: usize,
+        // Entries take bf16 logits and a form flag.
+        bf16: bool,
+        guess: f64,
+    }
+    concrete {
+        // Threads in a group of an unsized entry.
+        threads: ARGMAX_THREADS = 256;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Row,
+    Part,
+    Fin,
+    Small,
+    Select,
+}
+
+/// One argmax or small top-k entry of a backend file.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.entry.name,
+    sizes = self.sizes(),
+    work = self.work(),
+    guess = self.port.guess,
+    needs = self.port.module.needs(self.group_bytes, self.threads),
+    accepts = picked_accepts,
+    emits = u32_out,
+    source = self.port.source(self.tune, self.entry.entry),
+    launches = picked_launches,
+    load = picked_load,
+    load_key = load_key((self.sizes(), self.bf16)),
+)]
+struct Picked {
+    stage: Stage,
+    entry: &'static Entry,
+    port: &'static Port,
+    tune: Tune,
+    threads: usize,
+    group_bytes: usize,
+    rows: usize,
+    width: usize,
+    parts: usize,
+    k: usize,
+    first: usize,
+    whole: usize,
+    bf16: bool,
+}
+
+impl Picked {
+    fn sizes(&self) -> Vec<usize> {
+        let (rows, width, parts, k) = (self.rows, self.width, self.parts, self.k);
+        match self.stage {
+            Stage::Row => vec![rows, width],
+            Stage::Part | Stage::Fin => vec![rows, width, parts],
+            Stage::Small => vec![rows, width, k],
+            Stage::Select => vec![rows, width, parts, k],
+        }
+    }
+
+    fn work(&self) -> usize {
+        let (rows, width, parts, k) = (self.rows, self.width, self.parts, self.k);
+        match self.stage {
+            Stage::Row | Stage::Part => rows * width,
+            Stage::Fin => rows * parts,
+            Stage::Small => rows * width * k,
+            Stage::Select => rows * k * width.div_ceil(parts.max(1)),
+        }
+    }
+
+    /// Bytes per logit.
+    fn elem(&self) -> usize {
+        if self.bf16 { 2 } else { 4 }
+    }
+
+    /// Logits one group reads per trip.
+    fn stride(&self) -> usize {
+        self.threads * 16 / self.elem()
+    }
+}
+
+/// Accepts only `u32` outputs.
+pub fn u32_out<K>(_: &K, form: &dyn Stored) -> bool {
+    form.name() == "u32"
+}
+
+fn picked_accepts(p: &Picked, input: usize, form: &dyn Stored) -> bool {
+    let want = match (input, p.bf16) {
+        (0, true) => BF16_FORM.name(),
+        (0, false) => F32_FORM.name(),
+        _ => "u32",
+    };
+    form.name() == want
+}
+
+fn picked_launches(p: &Picked, step: &Step) -> Vec<Launch> {
+    let (rows, width, parts, k) = (p.rows, p.width, p.parts, p.k);
+    let (first, whole) = (p.first, p.whole);
+    let (mut counts, across, down) = match p.stage {
+        Stage::Row => (vec![rows, width, first, whole], rows, 1),
+        Stage::Part => (vec![rows, width, parts], parts, rows),
+        Stage::Fin => (vec![rows, width, parts, first, whole], rows, 1),
+        Stage::Small => (vec![rows, width, k, first, whole], rows, 1),
+        Stage::Select => (vec![rows, width, parts, k, first, whole], rows, 1),
+    };
+    if p.port.bf16 {
+        counts.push(usize::from(p.bf16));
+    }
+    let shape = Shape::Grid {
+        across,
+        down,
+        threads: p.threads,
+    };
+    vec![Launch::plain(step, &counts, shape)]
+}
+
+fn picked_load(p: &Picked, _: usize) -> Option<Load> {
+    let (rows, width, parts, k) = (p.rows, p.width, p.parts, p.k);
+    let (elem, threads) = (p.elem(), p.threads);
+    let chunk = width.div_ceil(parts.max(1));
+    let (groups, trips, read, written) = match p.stage {
+        Stage::Row => (rows, width.div_ceil(p.stride()), elem * rows * width, rows),
+        Stage::Part => {
+            let trips = chunk.div_ceil(p.stride());
+            (rows * parts, trips, elem * rows * width, rows * parts)
+        }
+        Stage::Fin => (
+            rows,
+            parts.div_ceil(threads),
+            (4 + elem) * rows * parts,
+            rows,
+        ),
+        Stage::Small => (
+            rows,
+            k * width.div_ceil(threads),
+            elem * rows * width,
+            rows * k,
+        ),
+        Stage::Select => {
+            let trips = k * chunk.div_ceil(p.stride());
+            (rows, trips, elem * rows * k * chunk, rows * k)
+        }
+    };
+    Some(Load {
+        threads: groups * threads,
+        group: threads,
+        trips: trips as f64,
+        reads: vec![read as f64],
+        written: (4 * written) as f64,
+        flight: threads as f64,
+        group_bytes: p.group_bytes as f64,
+        ..Load::default()
+    })
+}
+
+/// Two drafts: `part` peaks, then `end` reads them.
+fn split(part: Picked, end: Picked, x: T, len: usize) -> Vec<Draft> {
+    let peaks = Draft::new(part, [x], part.rows * part.parts);
+    vec![peaks, Draft::new(end, [Read::Node(x), Read::Draft(0)], len)]
+}
+
+/// Drafts `port`'s argmax, or its small top-k, at `at`.
+pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+    let sites::Top {
+        x,
+        rows,
+        width,
+        k,
+        first,
+        whole,
+    } = tree.site(at)?;
+    let max_k = port.top.as_ref().map_or(1, |t| t.max_k);
+    if rows == 0 || width == 0 || k == 0 || k > max_k {
+        return None;
+    }
+    let form = tree.node(x).form.name();
+    let bf16 = port.bf16 && form == BF16_FORM.name();
+    if port.bf16 && !bf16 && form != F32_FORM.name() {
+        return Some(Err(format!("{} unsupported form {form}", port.row.name)));
+    }
+    let tune = port.tune(&tree.knobs);
+    let pick = |stage, entry: &'static Entry, parts| {
+        let (threads, group_bytes) = entry.size(tune);
+        Picked {
+            stage,
+            entry,
+            port,
+            tune,
+            threads,
+            group_bytes,
+            rows,
+            width,
+            parts,
+            k,
+            first,
+            whole,
+            bf16,
+        }
+    };
+    if k == 1 && rows < SPLIT_ROWS && width > SPLIT_MIN_WIDTH {
+        let parts = (port.groups / rows).clamp(2, width.div_ceil(PART_MIN));
+        let parts = parts.min(PART_MAX);
+        let part = pick(Stage::Part, &port.part, parts);
+        return Some(Ok(split(part, pick(Stage::Fin, &port.fin, parts), x, rows)));
+    }
+    if k == 1 {
+        let row = pick(Stage::Row, &port.row, 0);
+        return Some(Ok(vec![Draft::new(row, [x], rows)]));
+    }
+    let top = port.top.as_ref()?;
+    if width <= top.max_width {
+        let small = pick(Stage::Small, &top.small, 0);
+        return Some(Ok(vec![Draft::new(small, [x], rows * k)]));
+    }
+    let parts = width.div_ceil(top.parts).clamp(2, top.parts);
+    let part = pick(Stage::Part, &port.part, parts);
+    let select = pick(Stage::Select, &top.select, parts);
+    Some(Ok(split(part, select, x, rows * k)))
+}
