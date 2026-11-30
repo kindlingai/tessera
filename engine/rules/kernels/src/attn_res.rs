@@ -3,9 +3,10 @@
 use crate::mean::{peel_mix_concat, strip_reshapes};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::module::Module;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Needs, Shape, Source, Step, T,
-    Term, Tree, define_prefix, knob, load_key, prefixed,
+    Arg, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Needs, Shape, Source, Step, T, Term,
+    Tree, define_prefix, knob, load_key, prefixed,
 };
 
 tessera_lower::kernel_base!();
@@ -14,66 +15,74 @@ tessera_lower::kernel_base!();
 const MAX_PREV: usize = 31;
 const WIDE: usize = 4;
 const LANES: usize = 32;
-/// The default `AR_WARPS` in the kernel text.
-const WARPS: usize = 9;
 
 // CUDA allows 1024 threads and 32 resident groups.
 knob!("attn_res", "warps", 1, 32);
-knob!("attn_res", "reg_cache", 1, MAX_PREV as u64);
 // CUDA allows 255 registers per thread, 4 per trip.
 knob!("attn_res", "trips", 1, 63);
+knob!("attn_res", "reg_cache", 1, MAX_PREV as u64);
 knob!("attn_res", "min_groups", 1, 32);
+
+/// Each knob, the define it sets, and its default.
+const KNOBS: [(&str, &str, usize); 4] = [
+    ("warps", "AR_WARPS", 9),
+    ("trips", "AR_TRIPS", 2),
+    ("reg_cache", "AR_REG_CACHE", 3),
+    // Zero keeps the kernel's own bound for each arch.
+    ("min_groups", "AR_MIN_GROUPS", 0),
+];
 
 /// One backend's parts, for one and three queries.
 #[derive(Debug)]
 pub struct Port {
-    pub backend: Backend,
+    pub module: &'static Module,
+    /// The module text the backend compiles.
+    pub text: fn(&'static Module) -> &'static str,
     pub names: [&'static str; 2],
     pub entries: [&'static str; 2],
+    /// The knobs this backend reads into its text and key.
+    pub knobs: &'static [&'static str],
     /// Shared bytes for each query beside the reduction.
     pub query_bytes: usize,
     /// Takes group bytes and group threads.
     pub needs: fn(usize, usize) -> Needs,
-    pub text: fn() -> &'static str,
 }
 
-/// Knob values. An unset value keeps the kernel's default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-struct Tune {
-    warps: Option<usize>,
-    reg_cache: Option<usize>,
-    trips: Option<usize>,
-    min_groups: Option<usize>,
-}
+/// Values of the `KNOBS` entries a backend reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Tune([Option<usize>; 4]);
 
 impl Tune {
-    fn of(knobs: &Knobs) -> Self {
-        Tune {
-            warps: knobs.get("attn_res", "warps"),
-            reg_cache: knobs.get("attn_res", "reg_cache"),
-            trips: knobs.get("attn_res", "trips"),
-            min_groups: knobs.get("attn_res", "min_groups"),
+    fn of(knobs: &Knobs, port: &Port) -> Self {
+        let known = |name: &&str| KNOBS.iter().any(|k| k.0 == *name);
+        assert!(
+            port.knobs.iter().all(known),
+            "unknown knob in {:?}",
+            port.knobs
+        );
+        let mut values = [None; 4];
+        for (at, (name, _, default)) in KNOBS.iter().enumerate() {
+            if port.knobs.contains(name) {
+                values[at] = Some(knobs.get("attn_res", name).unwrap_or(*default));
+            }
         }
-    }
-
-    fn warps(self) -> usize {
-        self.warps.unwrap_or(WARPS)
+        Tune(values)
     }
 
     fn threads(self) -> usize {
         self.warps() * LANES
     }
 
+    fn warps(self) -> usize {
+        self.0[0].expect("each backend reads warps")
+    }
+
+    /// One `#define` for each knob the backend reads.
     fn defines(self) -> String {
         let mut defs = Vec::new();
-        for (name, value) in [
-            ("AR_WARPS", self.warps),
-            ("AR_REG_CACHE", self.reg_cache),
-            ("AR_TRIPS", self.trips),
-            ("AR_MIN_GROUPS", self.min_groups),
-        ] {
+        for (value, (_, define, _)) in self.0.iter().zip(KNOBS) {
             if let Some(v) = value {
-                defs.push((name, v.to_string()));
+                defs.push((define, v.to_string()));
             }
         }
         define_prefix(defs.iter().map(|(k, v)| (*k, v.as_str()))).expect("valid define")
@@ -116,8 +125,10 @@ impl AttnRes {
 }
 
 fn attn_res_source(k: &AttnRes) -> Source {
-    let text = prefixed(&k.tune.defines(), (k.port.text)());
-    Source::only(k.port.backend, text, k.port.entries[k.pick()])
+    let module = k.port.module;
+    let backend = module.backend().expect("a backend crate");
+    let text = prefixed(&k.tune.defines(), (k.port.text)(module));
+    Source::only(backend, text, k.port.entries[k.pick()])
 }
 
 fn attn_res_accepts(k: &AttnRes, input: usize, form: &dyn Stored) -> bool {
@@ -138,7 +149,7 @@ fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
 
 /// Proposes the fused kernel with `port`'s files.
 pub fn propose(tree: &Tree, at: T, port: &'static Port) -> Option<Vec<Draft>> {
-    let tune = Tune::of(&tree.knobs);
+    let tune = Tune::of(&tree.knobs, port);
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
     Some(site.drafts(|spec| AttnRes { spec, port, tune }))
 }

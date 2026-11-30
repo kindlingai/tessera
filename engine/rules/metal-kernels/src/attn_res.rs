@@ -6,9 +6,11 @@ use tessera_lower::{Backend, Draft, Needs, T, Tree, kernel_module};
 kernel_module!(ATTN_RES = "attn_res.metal");
 
 static PORT: Port = Port {
-    backend: Backend::Metal,
+    module: &ATTN_RES,
+    text: |m| m.text,
     names: ["attn_res_metal", "attn_res_metal_n3"],
     entries: ["attn_res_metal_n1", "attn_res_metal_n3"],
+    knobs: &["warps", "trips"],
     query_bytes: 0,
     needs: |group_bytes, group_threads| Needs {
         lanes: 32,
@@ -19,7 +21,6 @@ static PORT: Port = Port {
         lacks: Backend::Metal.others(),
         ..Needs::default()
     },
-    text: || ATTN_RES.text,
 };
 
 fn fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {

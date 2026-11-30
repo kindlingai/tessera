@@ -1,11 +1,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#ifndef AR_WARPS
-#define AR_WARPS 9u
-#endif
-#ifndef AR_TRIPS
-#define AR_TRIPS 2u
+// The rule passes every define below.
+#if !defined(AR_WARPS) || !defined(AR_TRIPS)
+#error "attn_res needs AR_WARPS and AR_TRIPS"
 #endif
 
 template <uint NQ>
