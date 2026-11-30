@@ -1,8 +1,8 @@
 //! Wave32 vectorized argmax on ROCm, for f32 and bf16.
 
-use tessera_device::{Backend, module_source, needs, rocm_rule};
+use tessera_device::{Backend, module_text, needs, rocm_rule};
 use tessera_kernels::argmax::{Entry, Port, check};
-use tessera_lower::{Draft, GUESS, T, Tree, kernel_module};
+use tessera_lower::{Draft, GUESS, Source, T, Tree, kernel_module};
 
 kernel_module!(pub(crate) ARGMAX = "argmax.cu");
 
@@ -15,7 +15,7 @@ static PORT: Port = Port {
     bf16: true,
     guess: GUESS * 0.25,
     needs: |e| needs(Backend::Rocm, e.group_bytes, e.threads),
-    source: |entry| module_source(&ARGMAX, entry),
+    source: |entry| Source::rocm(module_text(&ARGMAX), entry),
 };
 
 fn argmax(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
