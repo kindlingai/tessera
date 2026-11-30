@@ -10,4 +10,3 @@ mod pressure_test;
 
 pub use limits::Limits;
 pub use platform::Platform;
-pub use pressure::{Pressure, Snapshot};
