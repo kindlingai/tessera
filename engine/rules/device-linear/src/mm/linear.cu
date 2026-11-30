@@ -195,6 +195,21 @@ static __device__ __forceinline__ void fg_splitk_reduce_tile(
     }
 }
 
+struct fg_mx_tile {
+    u32 ob, p, n0, ch0, ch1;
+    u64 row_bytes;
+    bool k512;
+};
+
+template <u32 SH, bool SPLIT>
+static __device__ __forceinline__ fg_mx_tile fg_mx_tile_init(u32 bx, u32 nb, u32 k, u32 ks) {
+    u32 ob = SPLIT ? (bx % nb) : bx, p = SPLIT ? (bx / nb) : 0u;
+    u32 chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
+    u32 ch0 = SPLIT ? (p * ch_per) : 0u;
+    return {ob, p, ob << SH, ch0, ch0 + ch_per, u64(k >> 5) * 33ull,
+            (k & 511u) == 0u && (ch_per & 1u) == 0u && (ch0 & 1u) == 0u};
+}
+
 template <u32 NT, bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* w,
                                                    const mma::o_t* other, mma::y_t* out,
@@ -202,16 +217,14 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
                                                    u32 mode, u32 ks, fg_mx_smem& sm,
                                                    u32& is_last, u32 bx = blockIdx.x) {
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
-    u32 r0 = blockIdx.y * (NT << 3), nb = n >> 4;
-    u32 ob = SPLIT ? (bx % nb) : bx, p = SPLIT ? (bx / nb) : 0u;
-    u32 n0 = ob << 4, chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
-    u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
-    u64 row_bytes = u64(k >> 5) * 33ull;
-    u32 r_base = warp << 2;
+    u32 r0 = blockIdx.y * (NT << 3), nb = n >> 4, r_base = warp << 2;
+    fg_mx_tile tl = fg_mx_tile_init<4u, SPLIT>(bx, nb, k, ks);
+    u32 ob = tl.ob, p = tl.p, n0 = tl.n0, ch0 = tl.ch0, ch1 = tl.ch1;
+    u64 row_bytes = tl.row_bytes;
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
-    if ((k & 511u) == 0u && (ch_per & 1u) == 0u && (ch0 & 1u) == 0u) {
+    if (tl.k512) {
         const u8* w0 = w + u64(n0 + r_base) * row_bytes;
         u64 off = u64(ch0 >> 1) * 528ull;
         u64 l16 = u64(lane) << 4;
@@ -358,17 +371,16 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
                                                     u32 mode, u32 ks, fg_mx64_smem& sm,
                                                     u32& is_last, u32 bx = blockIdx.x) {
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
-    u32 wm = warp >> 2, wn = warp & 3u, nb = (n + 63u) >> 6;
-    u32 ob = SPLIT ? (bx % nb) : bx, p = SPLIT ? (bx / nb) : 0u;
-    u32 n0 = ob << 6, r0 = blockIdx.y << 6, chunks = k >> 8, ch_per = SPLIT ? (chunks / ks) : chunks;
-    u32 ch0 = SPLIT ? (p * ch_per) : 0u, ch1 = ch0 + ch_per;
+    u32 wm = warp >> 2, wn = warp & 3u, nb = (n + 63u) >> 6, r0 = blockIdx.y << 6;
+    fg_mx_tile tl = fg_mx_tile_init<6u, SPLIT>(bx, nb, k, ks);
+    u32 ob = tl.ob, p = tl.p, n0 = tl.n0, ch0 = tl.ch0, ch1 = tl.ch1;
     u32 n_base = wn << 4, m_base = wm << 5, odd_g = ((k >> 8) & 1u) & (g & 1u);
-    u64 row_bytes = u64(k >> 5) * 33ull;
+    u64 row_bytes = tl.row_bytes;
     float acc[4][4];
 #pragma unroll
     for (u32 ti = 0u; ti < 4u; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    if ((k & 511u) == 0u && (ch_per & 1u) == 0u && (ch0 & 1u) == 0u) {
+    if (tl.k512) {
         u64 off = u64(ch0 >> 1u) * 528ull, l16 = u64(lane) << 4u;
         uint4 cur[8];
 #pragma unroll
