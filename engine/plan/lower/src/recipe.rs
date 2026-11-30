@@ -1,6 +1,7 @@
 //! The choices lowering takes, as data a search can edit.
 
 use crate::form::{Load, Pins, Site, Spot, in_scope, matches, named};
+use crate::module::{Target, When};
 use crate::rule::{Rule, gather};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -587,9 +588,22 @@ impl Knobs {
         Ok((kernel, name, value))
     }
 
-    /// Sets `spot`, a `kernel:knob`, to `value`.
+    /// Sets `kernel:knob`, with `@M=4..8` or `@chip=name` for those plans.
     pub fn set(&mut self, spot: &str, value: u64) -> Result<(), String> {
-        let found = spot.split_once(':').and_then(|(k, n)| find_knob(k, n));
+        let (name, test) = match spot.split_once('@') {
+            Some((name, test)) => (name, Some(When::parse(test)?)),
+            None => (spot, None),
+        };
+        for (other, _) in &self.0 {
+            let Some((same, rest)) = other.split_once('@') else {
+                continue;
+            };
+            let clash = |w: &When| When::parse(rest).is_ok_and(|o| o.meets(w));
+            if same == name && other != spot && test.as_ref().is_some_and(clash) {
+                return Err(format!("`{spot}` overlaps `{other}`"));
+            }
+        }
+        let found = name.split_once(':').and_then(|(k, n)| find_knob(k, n));
         match found {
             Some(k) if (k.least..=k.most).contains(&value) => {
                 self.0.push((spot.into(), value));
@@ -600,13 +614,31 @@ impl Knobs {
         }
     }
 
-    /// Parses `kernel:knob=value`, the flag form.
+    /// Parses `kernel:knob=value`, with an optional `@` test after.
     pub fn parse(&mut self, text: &str) -> Result<(), String> {
-        let pair = text.rsplit_once('=');
+        let (head, test) = match text.split_once('@') {
+            Some((head, test)) => (head, format!("@{test}")),
+            None => (text, String::new()),
+        };
+        let pair = head.rsplit_once('=');
         match pair.and_then(|(spot, v)| Some((spot, v.parse().ok()?))) {
-            Some((spot, value)) => self.set(spot, value),
+            Some((spot, value)) => self.set(&format!("{spot}{test}"), value),
             None => Err(format!("`{text}` is not kernel:knob=value")),
         }
+    }
+
+    /// The value at `target`. An entry whose test holds leads.
+    pub fn at(&self, kernel: &str, knob: &str, target: &Target) -> Option<usize> {
+        for (spot, value) in self.0.iter().rev() {
+            let Some((name, test)) = spot.split_once('@') else {
+                continue;
+            };
+            let holds = When::parse(test).is_ok_and(|w| w.holds(target));
+            if holds && name.split_once(':') == Some((kernel, knob)) {
+                return Some(*value as usize);
+            }
+        }
+        self.get(kernel, knob)
     }
 
     /// The value set for `knob` of `kernel`, if any.

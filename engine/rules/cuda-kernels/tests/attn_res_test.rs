@@ -280,6 +280,28 @@ fn check_selection(platform: Platform, prefix: &str) {
     }
 }
 
+/// The CUDA text `dev` plans for `m` rows.
+fn text_at(dev: &Device, queries: u64, m: u64) -> String {
+    let g = attn_res_graph(4, 2304, queries, true);
+    let p = lower(&g, 0, &[(Rows, m)], dev).unwrap();
+    assert_eq!(p.steps.len(), 1);
+    tessera_run::kernel_text(&p.steps[0], Backend::Cuda)
+}
+
+#[test]
+fn values_follow_plan() {
+    let pins = Pins::default().pin("q", BF16_FORM);
+    let mut dev = Device::guess(&Settings::default())
+        .on(cuda_platform())
+        .pinned(pins);
+    dev.knobs.parse("attn_res:warps=4@M=16..32").unwrap();
+    assert!(text_at(&dev, 1, 4).contains("#define AR_WARPS 9\n"));
+    assert!(text_at(&dev, 1, 16).contains("#define AR_WARPS 4\n"));
+    assert!(text_at(&dev, 3, 4).contains("#define AR_MIN_GROUPS_N3 0\n"));
+    dev.platform.arch = "sm_100".into();
+    assert!(text_at(&dev, 3, 4).contains("#define AR_MIN_GROUPS_N3 3\n"));
+}
+
 #[test]
 fn cuda_attn_res_selection() {
     let src = module_text(module("kernels/attn_res", tessera_lower::Backend::Cuda).unwrap());
@@ -324,9 +346,10 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         return;
     }
     let named = tessera_lower::Backend::named(backend.name()).unwrap();
-    let tunes = module("kernels/attn_res", named).unwrap().sweep();
+    let file = module("kernels/attn_res", named).unwrap();
+    let tunes = file.sweep();
     let mut rng = Noise(1337);
-    for (q_form, rms_last, queries, prev, width, m) in [
+    let mut cases = vec![
         (BF16_FORM, true, 1u64, 4u64, 2304u64, 1u64),
         (BF16_FORM, true, 3, 6, 2304, 1),
         (BF16_FORM, true, 1, 5, 2304, 4),
@@ -334,7 +357,12 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (F32_FORM, false, 1, 2, 2304, 4),
         (F32_FORM, true, 1, 3, 3072, 16),
         (BF16_FORM, true, 3, 4, 3072, 8),
-    ] {
+    ];
+    // Each rows test runs at its first and last rows.
+    for m in file.row_ends() {
+        cases.push((BF16_FORM, true, 1, 4, 2304, m));
+    }
+    for (q_form, rms_last, queries, prev, width, m) in cases {
         let g = attn_res_graph(prev, width, queries, rms_last);
         let j = Tensor::f32(
             vec![m as usize, (prev * width) as usize],
