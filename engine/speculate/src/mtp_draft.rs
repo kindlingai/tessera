@@ -4,8 +4,8 @@ use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
 pub(crate) use crate::mtp_headless::take_cols;
 use crate::mtp_headless::{
-    ChainHid, draft_batch_headless, draft_mtp_headless, mtp_row_bucket, pad_tail, push_picks,
-    read_last_ext, row_lp, run_first_batch, split_tail_prefill,
+    ChainHid, draft_batch_headless, draft_mtp_headless, mtp_buckets, mtp_row_bucket, pad_tail,
+    push_picks, read_last_ext, row_lp, run_first_batch, split_tail_prefill,
 };
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{D2dCopy, SpecReq, run_speculate, spec_entry};
@@ -200,17 +200,7 @@ impl MtpDrafter {
     /// Warms MTP drafter plans across decode and catchup row buckets.
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
-        let mut rows = Vec::new();
-        for n in 1..=4usize {
-            if n <= cap {
-                rows.push(n);
-            }
-        }
-        let mut p = 8usize;
-        while p <= cap {
-            rows.push(p);
-            p <<= 1;
-        }
+        let mut rows = mtp_buckets(cap);
         rows.reverse();
         let mut want_list = vec![Wants::NONE, self.wants()];
         if let Some((w, _)) = self.wants_conf() {
@@ -219,14 +209,11 @@ impl MtpDrafter {
         for filled in rows {
             for &wants in &want_list {
                 let cap_p = if self.has_head && wants != Wants::NONE {
-                    self.core.slots.min(filled)
+                    mtp_row_bucket(self.core.slots.min(filled)).min(filled)
                 } else {
                     1
                 };
-                for (idx, picks) in [1usize, 2, 4, 8, cap_p].into_iter().enumerate() {
-                    if picks > cap_p || (idx == 4 && matches!(cap_p, 1 | 2 | 4 | 8)) {
-                        continue;
-                    }
+                for picks in mtp_buckets(cap_p) {
                     let sizes = [
                         (Seqs, self.core.slots as u64),
                         (Rows, filled as u64),

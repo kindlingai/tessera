@@ -38,6 +38,22 @@ pub(crate) fn mtp_row_bucket(m: usize) -> usize {
     }
 }
 
+/// All `mtp_row_bucket` values up to `cap`.
+pub(crate) fn mtp_buckets(cap: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for n in 1..=4usize {
+        if n <= cap {
+            out.push(n);
+        }
+    }
+    let mut p = 8usize;
+    while p <= cap {
+        out.push(p);
+        p <<= 1;
+    }
+    out
+}
+
 /// Top-1 softmax log-probability over `k` descending logits for `row`.
 pub(crate) fn row_lp(vals: &[f32], row: usize, k: usize) -> f32 {
     let slice = &vals[row * k..(row + 1) * k];
@@ -61,12 +77,13 @@ pub(crate) fn push_picks(
     if !has_head {
         return 1;
     }
-    let picks = if wants == Wants::NONE {
+    let mut picks = if wants == Wants::NONE {
         vec![0u32]
     } else {
         build()
     };
-    let n = picks.len();
+    let n = mtp_row_bucket(picks.len());
+    pad_tail(&mut picks, n);
     feeds.push(Some(Tensor::u32(vec![n], picks)));
     n
 }
