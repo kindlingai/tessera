@@ -171,6 +171,7 @@ impl Search {
     }
 
     /// Roots that exist, and the newest `<stem><version>` file in each.
+    #[cfg(feature = "rocm")]
     pub(crate) fn newest(&self, stem: &str) -> (Vec<PathBuf>, Vec<String>) {
         self.walk(|dir| {
             let mut best: Option<(Vec<u32>, String)> = None;
