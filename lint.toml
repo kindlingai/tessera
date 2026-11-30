@@ -24,6 +24,14 @@ max_crate_files_base = 25
 max_crate_files_addl_module = 3
 max_crate_lines = 15000
 
+# Larger `max` lines for one file, or one crate directory ending in `/`.
+# Each needs a maintainer's approval and a reason.
+line_limits = [
+    { path = "engine/models/", max = 17500, reason = """\
+Model definitions grow with each new model. \
+This holds until they split into more crates.""" },
+]
+
 # Per language in a crate's macros/ directory, outside the crate limits.
 max_macro_files = 5
 min_macro_calls = 2
