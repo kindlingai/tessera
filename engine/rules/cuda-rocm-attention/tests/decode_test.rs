@@ -167,11 +167,10 @@ const DEC_ENTRIES: &[&str] = &[
 ];
 
 #[test]
-fn decode_entries() {
-    for src in [rocm_decode_source(), cuda_decode_source()] {
-        for entry in DEC_ENTRIES {
-            assert!(src.contains(entry), "missing {entry}");
-        }
+fn rocm_decode_entries() {
+    let src = rocm_decode_source();
+    for entry in DEC_ENTRIES {
+        assert!(src.contains(entry), "missing {entry}");
     }
 }
 
@@ -287,8 +286,20 @@ fn check_selection(platform: Platform, prefix: &str) {
 }
 
 #[test]
-fn decode_selection() {
+fn cuda_decode_entries() {
+    let src = cuda_decode_source();
+    for entry in DEC_ENTRIES {
+        assert!(src.contains(entry), "missing {entry}");
+    }
+}
+
+#[test]
+fn cuda_decode_selection() {
     check_selection(test_platform("cuda", "sm_120", 48 * 1024), "cuda_decode");
+}
+
+#[test]
+fn rocm_decode_selection() {
     check_selection(test_platform("rocm", "gfx1151", 64 * 1024), "rocm_decode");
 }
 
@@ -457,7 +468,11 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
 }
 
 #[test]
-fn decode_parity() {
+fn cuda_decode_parity() {
     check_gpu_parity(Backend::Cuda, "cuda_decode_");
+}
+
+#[test]
+fn rocm_decode_parity() {
     check_gpu_parity(Backend::Rocm, "rocm_decode_");
 }
