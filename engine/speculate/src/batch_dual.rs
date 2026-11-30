@@ -439,6 +439,39 @@ impl<'a> BatchMtp<'a> {
         Ok((drafts, vec![Vec::new(); jobs.len()]))
     }
 
+    /// Runs batched MTP drafting for active slots.
+    pub(crate) fn draft_batch_mtp(
+        &mut self,
+        jobs: &[MtpJob<'_>],
+        active_idxs: &[usize],
+        taps: &TapsBuf,
+        chain_n: usize,
+        dual_spec: bool,
+    ) -> Result<BatchDrafts, Error> {
+        if chain_n >= 2 && self.drafter.lanes().is_some() {
+            for j in jobs {
+                self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
+            }
+        }
+        let mut batch_specs = Vec::new();
+        if self.spec_len.is_adaptive() {
+            for &idx in active_idxs {
+                let seq = &self.active[idx];
+                let spec = if dual_spec {
+                    &seq.batch_df.as_ref().expect("batch_df").selector.mtp
+                } else {
+                    &seq.spec
+                };
+                batch_specs.push(spec.clone());
+            }
+        }
+        let vocab = active_idxs
+            .iter()
+            .filter_map(|&idx| self.active[idx].draft_vocab.limit())
+            .max();
+        self.draft_jobs(jobs, taps, chain_n, &batch_specs, vocab)
+    }
+
     /// Drafts initial MTP tokens after a prompt's final prefill chunk.
     pub(crate) fn draft_prefill_final(
         &mut self,
