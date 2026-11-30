@@ -201,6 +201,15 @@ static __device__ __forceinline__ void load_a_frag(const u32 s[][S], u32 r, u32 
   a[0] = s[r][o]; a[1] = s[r + 8u][o]; a[2] = s[r][o + 4u]; a[3] = s[r + 8u][o + 4u];
 }
 
+template <u32 SW, u32 SX>
+static __device__ __forceinline__ void mma_route_bf16(
+    const u32 sw[][SW], const u32 sxh[][SX], const u32 sxl[][SX],
+    u32 e0, u32 mr, u32 o, float acc[4]) {
+  u32 b[2] = {sw[e0][o], sw[e0][o + 4u]}, ah[4], al[4];
+  load_a_frag(sxh, mr, o, ah); load_a_frag(sxl, mr, o, al);
+  mma_bf16_m16n8k16(acc, ah, b); mma_bf16_m16n8k16(acc, al, b);
+}
+
 static __device__ __forceinline__ void store_route_acc(
     float* dst, u32 rr, u32 col, u32 rows, u32 experts, u32 rks, float v0, float v1, float v2, float v3) {
   if (rks == 1u) { v0 = sigmoid(v0); v1 = sigmoid(v1); v2 = sigmoid(v2); v3 = sigmoid(v3); }
@@ -233,13 +242,9 @@ static __device__ __noinline__ void route_tc_bf16(
 #pragma unroll
     for (u32 ks = 0u; ks < 4u; ks++) {
       u32 o = (ks << 3u) + t, e0 = (wn << 3u) + g;
-      u32 b[2] = {sm.sw[e0][o], sm.sw[e0][o + 4u]};
 #pragma unroll
-      for (u32 mt = 0u; mt < MT; mt++) {
-        u32 mr = (mt << 5u) + (wm << 4u) + g, ah[4], al[4];
-        load_a_frag(sm.sxh, mr, o, ah); load_a_frag(sm.sxl, mr, o, al);
-        mma_bf16_m16n8k16(acc[mt], ah, b); mma_bf16_m16n8k16(acc[mt], al, b);
-      }
+      for (u32 mt = 0u; mt < MT; mt++)
+        mma_route_bf16(sm.sw, sm.sxh, sm.sxl, e0, (mt << 5u) + (wm << 4u) + g, o, acc[mt]);
     }
     prim::block_sync();
   }
@@ -286,13 +291,10 @@ static __device__ __noinline__ void route_pf_bf16(
       if (nk0 < hidden) { u32 eb = (nh << 6u) + wr; nw[0] = load_bf16x8_evict(router + (u64)eb * hidden + nk0 + wc, aligned); nw[1] = load_bf16x8_evict(router + (u64)(eb + 32u) * hidden + nk0 + wc, aligned); }
 #pragma unroll
       for (u32 ks = 0u; ks < 4u; ks++) {
-        u32 o = (ks << 3u) + t, e0 = (warp << 3u) + g, b[2] = {sm.k.sw[e0][o], sm.k.sw[e0][o + 4u]};
+        u32 o = (ks << 3u) + t, e0 = (warp << 3u) + g;
 #pragma unroll
-        for (u32 mi = 0u; mi < 2u; mi++) {
-          u32 mr = (mi << 4u) + g, ah[4], al[4];
-          load_a_frag(sm.k.sxh, mr, o, ah); load_a_frag(sm.k.sxl, mr, o, al);
-          mma_bf16_m16n8k16(acc[mi][h], ah, b); mma_bf16_m16n8k16(acc[mi][h], al, b);
-        }
+        for (u32 mi = 0u; mi < 2u; mi++)
+          mma_route_bf16(sm.k.sw, sm.k.sxh, sm.k.sxl, e0, (mi << 4u) + g, o, acc[mi][h]);
       }
       prim::block_sync();
     }
