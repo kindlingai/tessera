@@ -142,8 +142,9 @@ fn rocm_sources_list_entries() {
     }
     for r in [16, 32, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_bf16_r{r}")));
-        assert!(lin.contains(&format!("rocm_mm_int4_r{r}")));
-        assert!(lin.contains(&format!("rocm_mm_q4_0_r{r}")));
+    }
+    for form in ["rocm_mm_int4, false", "rocm_mm_q4_0, true"] {
+        assert!(lin.contains(&format!("ROCM_MM_INT4_FORM({form})")));
     }
     for r in [16, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_mxfp8_r{r}")));
