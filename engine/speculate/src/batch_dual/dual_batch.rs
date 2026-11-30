@@ -707,29 +707,18 @@ impl BatchMtp<'_> {
         if chain_n == 0 {
             return Ok(());
         }
-        let mut mtp_jobs = Vec::with_capacity(jobs.len());
-        let mut active_idxs = Vec::with_capacity(jobs.len());
-        for j in jobs {
-            mtp_jobs.push(MtpJob {
-                slot: j.slot,
-                old_start: j.old_start as u32,
-                new_start: j.new_start,
-                tokens: &j.committed,
-                tap_row_off: j.tap_row_off,
-            });
-            active_idxs.push(j.active_idx);
-        }
-        let (drafts_all, lps_all) =
-            self.draft_batch_mtp(&mtp_jobs, &active_idxs, raw_taps, chain_n, true)?;
-        for ((job, drafts), lps) in jobs.iter().zip(drafts_all).zip(lps_all) {
-            let seq = &mut self.active[job.active_idx];
-            seq.drafts = drafts;
-            seq.mtp_valid = job.new_start;
-            let df = seq.batch_df.as_mut().expect("batch_df");
-            df.last_lp = (!lps.is_empty()).then_some(lps);
-            df.m_start = job.new_start as u32;
-        }
-        Ok(())
+        self.apply_batch_mtp(jobs, raw_taps, chain_n, true, |j| {
+            (
+                j.active_idx,
+                MtpJob {
+                    slot: j.slot,
+                    old_start: j.old_start as u32,
+                    new_start: j.new_start,
+                    tokens: &j.committed,
+                    tap_row_off: j.tap_row_off,
+                },
+            )
+        })
     }
 
     fn run_dual_df_jobs(

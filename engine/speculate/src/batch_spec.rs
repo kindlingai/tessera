@@ -930,26 +930,18 @@ impl BatchMtp<'_> {
                 }
             }
             let chain_n = jobs.iter().map(|j| j.avail).min().unwrap_or(0);
-            let mut mtp_jobs = Vec::with_capacity(jobs.len());
-            let mut active_idxs = Vec::with_capacity(jobs.len());
-            for j in &jobs {
-                mtp_jobs.push(MtpJob {
-                    slot: j.slot,
-                    old_start: j.old_start,
-                    new_start: j.new_start,
-                    tokens: &j.committed,
-                    tap_row_off: j.tap_row_off,
-                });
-                active_idxs.push(j.active_idx);
-            }
-            let (drafts_all, lps_all) =
-                self.draft_batch_mtp(&mtp_jobs, &active_idxs, &raw_taps, chain_n, false)?;
-            for ((job, drafts), lps) in jobs.into_iter().zip(drafts_all).zip(lps_all) {
-                let seq = &mut self.active[job.active_idx];
-                seq.drafts = drafts;
-                seq.draft_lps = lps;
-                seq.mtp_valid = job.new_start;
-            }
+            self.apply_batch_mtp(&jobs, &raw_taps, chain_n, false, |j| {
+                (
+                    j.active_idx,
+                    MtpJob {
+                        slot: j.slot,
+                        old_start: j.old_start,
+                        new_start: j.new_start,
+                        tokens: &j.committed,
+                        tap_row_off: j.tap_row_off,
+                    },
+                )
+            })?;
         }
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);

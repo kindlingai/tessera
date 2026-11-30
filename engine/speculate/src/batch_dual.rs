@@ -439,23 +439,30 @@ impl<'a> BatchMtp<'a> {
         Ok((drafts, vec![Vec::new(); jobs.len()]))
     }
 
-    /// Runs batched MTP drafting for active slots.
-    pub(crate) fn draft_batch_mtp(
+    /// Runs batched MTP drafting and writes results to active slots.
+    pub(crate) fn apply_batch_mtp<'b, T>(
         &mut self,
-        jobs: &[MtpJob<'_>],
-        active_idxs: &[usize],
+        items: &'b [T],
         taps: &TapsBuf,
         chain_n: usize,
         dual_spec: bool,
-    ) -> Result<BatchDrafts, Error> {
+        project: impl Fn(&'b T) -> (usize, MtpJob<'b>),
+    ) -> Result<(), Error> {
+        let mut jobs = Vec::with_capacity(items.len());
+        let mut active_idxs = Vec::with_capacity(items.len());
+        for item in items {
+            let (idx, job) = project(item);
+            active_idxs.push(idx);
+            jobs.push(job);
+        }
         if chain_n >= 2 && self.drafter.lanes().is_some() {
-            for j in jobs {
+            for j in &jobs {
                 self.ensure_slot_pages(j.slot, j.new_start + chain_n - 1)?;
             }
         }
         let mut batch_specs = Vec::new();
         if self.spec_len.is_adaptive() {
-            for &idx in active_idxs {
+            for &idx in &active_idxs {
                 let seq = &self.active[idx];
                 let spec = if dual_spec {
                     &seq.batch_df.as_ref().expect("batch_df").selector.mtp
@@ -469,7 +476,22 @@ impl<'a> BatchMtp<'a> {
             .iter()
             .filter_map(|&idx| self.active[idx].draft_vocab.limit())
             .max();
-        self.draft_jobs(jobs, taps, chain_n, &batch_specs, vocab)
+        let (drafts_all, lps_all) = self.draft_jobs(&jobs, taps, chain_n, &batch_specs, vocab)?;
+        for (((&idx, job), drafts), lps) in
+            active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
+        {
+            let seq = &mut self.active[idx];
+            seq.drafts = drafts;
+            seq.mtp_valid = job.new_start;
+            if dual_spec {
+                let df = seq.batch_df.as_mut().expect("batch_df");
+                df.last_lp = (!lps.is_empty()).then_some(lps);
+                df.m_start = job.new_start as u32;
+            } else {
+                seq.draft_lps = lps;
+            }
+        }
+        Ok(())
     }
 
     /// Drafts initial MTP tokens after a prompt's final prefill chunk.
