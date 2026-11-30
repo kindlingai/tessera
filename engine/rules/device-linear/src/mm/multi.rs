@@ -416,7 +416,10 @@ pub(super) fn propose_mm_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 pub(super) fn propose_mm_multi_mx8(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (first, group, total_nb) = find_multi_group(tree, at)?;
-    if !first.k.is_multiple_of(512) || !group.iter().all(|&(_, _, n)| n.is_multiple_of(64)) {
+    if first.m <= 8
+        || !first.k.is_multiple_of(512)
+        || !group.iter().all(|&(_, _, n)| n.is_multiple_of(64))
+    {
         return None;
     }
     let take = group.len();
