@@ -142,7 +142,7 @@ fn attn_res_matches() {
         let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
             continue;
         };
-        for tune in [&[][..], &["attn_res:warps=4"]] {
+        for tune in [&[][..], &["attn_res:warps=4", "attn_res:trips=5"]] {
             let mut dev = Device::guess(&settings).pinned(Pins::all(form));
             for knob in tune {
                 dev.knobs.parse(knob).unwrap();

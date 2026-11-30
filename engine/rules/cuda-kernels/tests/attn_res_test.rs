@@ -378,6 +378,7 @@ const TUNES: [(&[&str], usize); 2] = [
     (
         &[
             "attn_res:warps=4",
+            "attn_res:trips=5",
             "attn_res:reg_cache=2",
             "attn_res:min_groups=2",
         ],

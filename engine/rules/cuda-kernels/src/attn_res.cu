@@ -10,6 +10,9 @@ using namespace tessera;
 #ifndef AR_REG_CACHE
 #define AR_REG_CACHE 3u
 #endif
+#ifndef AR_TRIPS
+#define AR_TRIPS 2u
+#endif
 
 #if defined(TESSERA_CUDA) && defined(AR_MIN_GROUPS)
 #define AR_BOUNDS_N1 __launch_bounds__(AR_WARPS * 32u, AR_MIN_GROUPS)
@@ -27,7 +30,6 @@ using namespace tessera;
 namespace {
 
 constexpr u32 AR_TH = AR_WARPS * 32u;
-constexpr u32 AR_TRIPS = 2u;
 
 TESSERA_FN float ar_wave_sum(float v) {
 #pragma unroll

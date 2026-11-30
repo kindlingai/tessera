@@ -4,6 +4,9 @@ using namespace metal;
 #ifndef AR_WARPS
 #define AR_WARPS 9u
 #endif
+#ifndef AR_TRIPS
+#define AR_TRIPS 2u
+#endif
 
 template <uint NQ>
 static inline void attn_res_softmax(
@@ -54,7 +57,7 @@ static inline void attn_res_body(
     uint row = tg;
     if (row >= rows) return;
     constexpr uint TH = AR_WARPS * 32u;
-    constexpr uint TRIPS = 2u;
+    constexpr uint TRIPS = AR_TRIPS;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     bool rms_last = (flags & 1u) != 0u;

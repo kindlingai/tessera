@@ -20,6 +20,8 @@ const WARPS: usize = 9;
 // CUDA allows 1024 threads and 32 resident groups.
 knob!("attn_res", "warps", 1, 32);
 knob!("attn_res", "reg_cache", 1, MAX_PREV as u64);
+// CUDA allows 255 registers per thread, 4 per trip.
+knob!("attn_res", "trips", 1, 63);
 knob!("attn_res", "min_groups", 1, 32);
 
 /// One backend's parts, for one and three queries.
@@ -40,6 +42,7 @@ pub struct Port {
 struct Tune {
     warps: Option<usize>,
     reg_cache: Option<usize>,
+    trips: Option<usize>,
     min_groups: Option<usize>,
 }
 
@@ -48,6 +51,7 @@ impl Tune {
         Tune {
             warps: knobs.get("attn_res", "warps"),
             reg_cache: knobs.get("attn_res", "reg_cache"),
+            trips: knobs.get("attn_res", "trips"),
             min_groups: knobs.get("attn_res", "min_groups"),
         }
     }
@@ -65,6 +69,7 @@ impl Tune {
         for (name, value) in [
             ("AR_WARPS", self.warps),
             ("AR_REG_CACHE", self.reg_cache),
+            ("AR_TRIPS", self.trips),
             ("AR_MIN_GROUPS", self.min_groups),
         ] {
             if let Some(v) = value {
