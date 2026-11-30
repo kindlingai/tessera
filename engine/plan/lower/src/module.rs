@@ -1,8 +1,44 @@
 //! Kernel bases and their backend files, keyed by path.
 
-use crate::Backend;
+mod guards;
+#[cfg(test)]
+mod guards_test;
+
 use crate::rule::gather;
+use crate::{Backend, Knobs, Needs, Source, define_prefix, prefixed};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
+use tessera_graph::same_text;
+
+/// A base value that reaches kernel text as a `#define`.
+#[derive(Clone, Copy, Debug)]
+pub struct Define {
+    /// Names the value and its knob.
+    pub name: &'static str,
+    pub define: &'static str,
+    pub base: usize,
+    /// The backend file's value.
+    pub over: Option<usize>,
+    /// Recipes may set the value.
+    pub knob: bool,
+}
+
+/// Where `name` is in `defines`.
+pub const fn at(defines: &[Define], name: &str) -> usize {
+    let mut i = 0;
+    while i < defines.len() {
+        if same_text(defines[i].name, name) {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("no such value")
+}
+
+/// Each define's value, or `None` where the text omits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Tune<const N: usize>(pub [Option<usize>; N]);
 
 /// The backend-neutral definition of one kernel module.
 #[derive(Clone, Copy, Debug)]
@@ -10,6 +46,7 @@ pub struct Base {
     pub krate: &'static str,
     /// The Rust file that holds the definition.
     pub file: &'static str,
+    pub defines: &'static [Define],
 }
 
 /// One backend's source file for a base.
@@ -18,7 +55,14 @@ pub struct Module {
     pub krate: &'static str,
     /// The source file name in the crate's `src`.
     pub file: &'static str,
-    pub text: &'static str,
+    /// The file as written.
+    pub raw: &'static str,
+    /// Gives the text the backend compiles.
+    pub flat: fn(&'static Module) -> &'static str,
+    /// Needs beside the group's size.
+    pub needs: Needs,
+    /// The base's defines, with this file's values.
+    pub defines: &'static [Define],
 }
 
 gather! {
@@ -31,26 +75,95 @@ gather! {
     pub static MODULES: scattered_collect::ScatteredSlice<Module>;
 }
 
-/// The backend and family a one-backend crate name gives.
-fn split(krate: &str) -> (Option<Backend>, &str) {
-    let name = krate.strip_prefix("tessera-").unwrap_or(krate);
-    if let Some((head, family)) = name.split_once('-')
-        && let Some(backend) = Backend::named(head)
-        && family
-            .split_once('-')
-            .and_then(|(h, _)| Backend::named(h))
-            .is_none()
-    {
-        return (Some(backend), family);
+/// The end of `lead` then `-` in `bytes` from `at`.
+const fn after(bytes: &[u8], at: usize, lead: &str) -> Option<usize> {
+    let lead = lead.as_bytes();
+    let end = at + lead.len();
+    if end >= bytes.len() || bytes[end] != b'-' {
+        return None;
     }
-    (None, name)
+    let mut i = 0;
+    while i < lead.len() {
+        if bytes[at + i] != lead[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(end + 1)
+}
+
+/// The backend a one-backend crate name gives.
+pub const fn backend_of(krate: &str) -> Option<Backend> {
+    let bytes = krate.as_bytes();
+    let from = match after(bytes, 0, "tessera") {
+        Some(from) => from,
+        None => 0,
+    };
+    let mut i = 0;
+    while i < Backend::ALL.len() {
+        if let Some(family) = after(bytes, from, Backend::ALL[i].name()) {
+            let mut j = 0;
+            while j < Backend::ALL.len() {
+                if after(bytes, family, Backend::ALL[j].name()).is_some() {
+                    return None;
+                }
+                j += 1;
+            }
+            return Some(Backend::ALL[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The backends a one-backend crate's rules skip.
+pub const fn lacks(krate: &str) -> &'static [Backend] {
+    match backend_of(krate) {
+        Some(backend) => backend.others(),
+        None => panic!("the crate name must name one backend"),
+    }
+}
+
+/// The file name of `file` up to its first `.`.
+pub const fn stem(file: &str) -> &str {
+    let bytes = file.as_bytes();
+    let mut from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            from = i + 1;
+        }
+        i += 1;
+    }
+    let mut to = from;
+    while to < bytes.len() && bytes[to] != b'.' {
+        to += 1;
+    }
+    let (head, _) = bytes.split_at(to);
+    let (_, name) = head.split_at(from);
+    match std::str::from_utf8(name) {
+        Ok(name) => name,
+        Err(_) => panic!("a UTF-8 file name"),
+    }
+}
+
+/// The family of a crate, such as `kernels`.
+fn family(krate: &str) -> &str {
+    let name = krate.strip_prefix("tessera-").unwrap_or(krate);
+    match backend_of(krate) {
+        Some(backend) => &name[backend.name().len() + 1..],
+        None => name,
+    }
 }
 
 /// The family and file stem, such as `kernels/attn_res`.
 fn key(krate: &str, file: &str) -> String {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    let stem = name.split('.').next().unwrap_or(name);
-    format!("{}/{stem}", split(krate).1)
+    format!("{}/{}", family(krate), stem(file))
+}
+
+/// The module's own text, for a backend without a flattener.
+pub fn raw_text(m: &'static Module) -> &'static str {
+    m.raw
 }
 
 impl Base {
@@ -66,8 +179,75 @@ impl Module {
     }
 
     /// The backend the crate name gives.
-    pub fn backend(&self) -> Option<Backend> {
-        split(self.krate).0
+    pub const fn backend(&self) -> Option<Backend> {
+        backend_of(self.krate)
+    }
+
+    /// The text the backend compiles, before any defines.
+    pub fn text(&'static self) -> &'static str {
+        (self.flat)(self)
+    }
+
+    /// Whether the backend compiles a line that names `define`.
+    pub fn uses(&'static self, define: &'static str) -> bool {
+        type Seen = BTreeMap<(&'static str, &'static str, &'static str), bool>;
+        static SEEN: Mutex<Seen> = Mutex::new(BTreeMap::new());
+        let key = (self.krate, self.file, define);
+        if let Some(&hit) = SEEN.lock().unwrap().get(&key) {
+            return hit;
+        }
+        let backend = self.backend();
+        let hit = backend.is_some_and(|b| guards::reads(self.text(), b, define));
+        SEEN.lock().unwrap().insert(key, hit);
+        hit
+    }
+
+    /// Needs of a compiled 32-lane kernel in this file.
+    pub fn needs(&self, group_bytes: usize, group_threads: usize) -> Needs {
+        Needs {
+            lanes: 32,
+            group_bytes,
+            group_threads,
+            compiler: true,
+            lacks: lacks(self.krate),
+            ..self.needs
+        }
+    }
+
+    /// The base value, then the file's, then the knob's.
+    pub fn tune<const N: usize>(&'static self, defines: &[Define; N], knobs: &Knobs) -> Tune<N> {
+        let kernel = stem(self.file);
+        let mut out = [None; N];
+        for (value, d) in out.iter_mut().zip(defines) {
+            if !self.uses(d.define) {
+                continue;
+            }
+            let set = if d.knob {
+                knobs.get(kernel, d.name)
+            } else {
+                None
+            };
+            *value = Some(set.or(d.over).unwrap_or(d.base));
+        }
+        Tune(out)
+    }
+
+    /// The text for `entry`, after one `#define` for each value.
+    pub fn source<const N: usize>(
+        &'static self,
+        defines: &[Define; N],
+        tune: Tune<N>,
+        entry: &'static str,
+    ) -> Source {
+        let mut defs = Vec::new();
+        for (d, value) in defines.iter().zip(tune.0) {
+            if let Some(v) = value {
+                defs.push((d.define, v.to_string()));
+            }
+        }
+        let prefix = define_prefix(defs.iter().map(|(k, v)| (*k, v.as_str())));
+        let text = prefixed(&prefix.expect("valid define"), self.text());
+        Source::only(self.backend().expect("a backend crate"), text, entry)
     }
 }
 
@@ -87,6 +267,12 @@ pub fn faults() -> Vec<String> {
         if bases.contains(&key) {
             out.push(format!("{key} has two bases"));
         }
+        for d in b.defines {
+            let read = |m: &'static Module| m.key() == key && m.uses(d.define);
+            if !MODULES.iter().any(read) {
+                out.push(format!("{key}: every text omits {}", d.define));
+            }
+        }
         bases.push(key);
     }
     let mut seen = Vec::new();
@@ -101,6 +287,12 @@ pub fn faults() -> Vec<String> {
         }
         if seen.contains(&(key.clone(), backend)) {
             out.push(format!("{key} has two {} files", backend.name()));
+        }
+        for d in m.defines {
+            if d.over.is_some() && !m.uses(d.define) {
+                let file = m.file;
+                out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
+            }
         }
         seen.push((key, backend));
     }
@@ -129,36 +321,199 @@ pub fn orphans(rules: &Path, crates: &[&str]) -> Vec<String> {
     out
 }
 
-/// Registers this file as a kernel base.
+/// Registers a kernel base. Concrete values become defines.
 #[macro_export]
 macro_rules! kernel_base {
-    () => {
+    (@knob) => {
+        false
+    };
+    (@knob $range:expr) => {
+        true
+    };
+    (
+        abstract { $($aname:ident : $aty:ty),* $(,)? }
+        concrete { $($cname:ident : $define:ident = $default:expr $(, knob $range:expr)? ;)* }
+    ) => {
         const _: () = {
             $crate::rule::scatter! {
                 #[scatter($crate::module::BASES)]
                 static BASE: $crate::module::Base = $crate::module::Base {
                     krate: env!("CARGO_PKG_NAME"),
                     file: file!(),
+                    defines: &DEFINES,
                 };
             }
         };
+        $($(
+            const _: () = {
+                $crate::rule::scatter! {
+                    #[scatter($crate::KNOBS)]
+                    static KNOB: $crate::Knob = $crate::Knob {
+                        kernel: $crate::module::stem(file!()),
+                        name: stringify!($cname),
+                        least: *$range.start(),
+                        most: *$range.end(),
+                    };
+                }
+            };
+        )?)*
+
+        /// The number of concrete values.
+        pub const COUNT: usize = <[&str]>::len(&[$(stringify!($cname)),*]);
+
+        /// Each concrete value, at its base value.
+        pub const DEFINES: [$crate::module::Define; COUNT] = [$(
+            $crate::module::Define {
+                name: stringify!($cname),
+                define: stringify!($define),
+                base: $default,
+                over: None,
+                knob: $crate::kernel_base!(@knob $($range)?),
+            },
+        )*];
+
+        /// One backend file's values.
+        #[derive(Debug)]
+        pub struct Port {
+            pub module: &'static $crate::module::Module,
+            $(pub $aname: $aty,)*
+            pub defines: [$crate::module::Define; COUNT],
+        }
+
+        /// Collects one backend file's values.
+        pub struct Builder {
+            module: &'static $crate::module::Module,
+            $($aname: Option<$aty>,)*
+            defines: [$crate::module::Define; COUNT],
+        }
+
+        impl Builder {
+            pub const fn new(module: &'static $crate::module::Module) -> Self {
+                Self {
+                    module,
+                    $($aname: None,)*
+                    defines: DEFINES,
+                }
+            }
+
+            $(
+                pub const fn $aname(mut self, value: $aty) -> Self {
+                    self.$aname = Some(value);
+                    self
+                }
+            )*
+
+            $(
+                pub const fn $cname(mut self, value: usize) -> Self {
+                    assert!(
+                        value != $default,
+                        concat!("`", stringify!($cname), "` repeats the base value"),
+                    );
+                    let at = $crate::module::at(&DEFINES, stringify!($cname));
+                    self.defines[at].over = Some(value);
+                    self
+                }
+            )*
+
+            pub const fn build(self) -> Port {
+                Port {
+                    module: self.module,
+                    $($aname: match self.$aname {
+                        Some(value) => value,
+                        None => panic!(concat!("no value for `", stringify!($aname), "`")),
+                    },)*
+                    defines: self.defines,
+                }
+            }
+        }
+
+        /// Each define the file's text reads, after knobs.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct Tune(pub $crate::module::Tune<COUNT>);
+
+        impl Tune {
+            $(
+                pub fn $cname(self) -> Option<usize> {
+                    self.0.0[const { $crate::module::at(&DEFINES, stringify!($cname)) }]
+                }
+            )*
+        }
+
+        impl Port {
+            pub fn tune(&self, knobs: &$crate::Knobs) -> Tune {
+                Tune(self.module.tune(&self.defines, knobs))
+            }
+
+            /// The file's text for `entry`, after its defines.
+            pub fn source(&self, tune: Tune, entry: &'static str) -> $crate::Source {
+                self.module.source(&self.defines, tune.0, entry)
+            }
+        }
     };
 }
 
-/// Registers a kernel file beside the caller.
+/// Registers a kernel file, its values and rule.
 #[macro_export]
 macro_rules! kernel_module {
-    ($vis:vis $name:ident = $file:literal) => {
-        $vis static $name: $crate::module::Module = $crate::module::Module {
+    (
+        @build $file:literal, [$($base:tt)+], $rule:literal, [$($flag:ident)*],
+        $($key:ident = $value:expr),* $(,)?
+    ) => {
+        pub(crate) static MODULE: $crate::module::Module = $crate::module::Module {
             krate: env!("CARGO_PKG_NAME"),
             file: $file,
-            text: include_str!($file),
+            raw: include_str!($file),
+            // The crate root names its text function.
+            flat: super::kernel_text,
+            needs: $crate::Needs {
+                $($flag: true,)*
+                ..$crate::Needs::NONE
+            },
+            defines: &PORT.defines,
         };
+
+        pub(crate) static PORT: $($base)+::Port =
+            $($base)+::Builder::new(&MODULE)$(.$key($value))*.build();
+
         const _: () = {
+            use $crate::{Draft, T, Tree};
+
             $crate::rule::scatter! {
                 #[scatter($crate::module::MODULES)]
-                static MODULE: $crate::module::Module = $name;
+                static LINKED: $crate::module::Module = MODULE;
             }
+
+            fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+                $($base)+::check(tree, at, &PORT)?.ok()
+            }
+
+            fn why(tree: &Tree, at: T) -> Option<String> {
+                $($base)+::check(tree, at, &PORT)?.err()
+            }
+
+            $crate::rule!(
+                $rule,
+                propose,
+                why = why,
+                lacks = $crate::module::lacks(env!("CARGO_PKG_NAME"))
+            );
         };
+    };
+    (
+        file = $file:literal,
+        base = $($base:ident)::+,
+        rule = $rule:literal,
+        needs = [$($flag:ident),* $(,)?],
+        $($rest:tt)*
+    ) => {
+        $crate::kernel_module!(@build $file, [$($base)::+], $rule, [$($flag)*], $($rest)*);
+    };
+    (
+        file = $file:literal,
+        base = $($base:ident)::+,
+        rule = $rule:literal,
+        $($rest:tt)*
+    ) => {
+        $crate::kernel_module!(@build $file, [$($base)::+], $rule, [], $($rest)*);
     };
 }
