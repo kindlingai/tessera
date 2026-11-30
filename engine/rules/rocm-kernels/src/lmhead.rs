@@ -1,12 +1,12 @@
 //! Fused ROCm BF16 lm_head, softcap and argmax rule.
 
-use crate::argmax::{rocm_argmax_source, u32_out};
-use tessera_device::{Backend, needs, rocm_rule};
+use crate::argmax::ARGMAX;
+use tessera_device::{Backend, module_source, needs, rocm_rule};
 use tessera_graph::{Act, DimExpr, Op, Stage, View};
+use tessera_kernels::argmax::u32_out;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree, load_key,
-    sites,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree, load_key, sites,
 };
 
 const PART_THREADS: usize = 128;
@@ -28,7 +28,7 @@ const MIN_WIDTH: usize = 8192;
     needs = needs(Backend::Rocm, PART_SMEM, PART_THREADS),
     accepts = accepts_part,
     emits = u32_out,
-    source = Source::rocm(rocm_argmax_source(), "rocm_lmhead_part"),
+    source = module_source(&ARGMAX, "rocm_lmhead_part"),
     launches = part_launches,
     load = part_load,
     load_key = load_key((self.rows, self.width, self.k, self.x_bf16, self.cap_bits)),
@@ -96,7 +96,7 @@ fn part_load(k: &LmheadPart, _: usize) -> Option<Load> {
     needs = needs(Backend::Rocm, FIN_SMEM, FIN_THREADS),
     accepts = accepts_fin,
     emits = u32_out,
-    source = Source::rocm(rocm_argmax_source(), "rocm_lmhead_fin"),
+    source = module_source(&ARGMAX, "rocm_lmhead_fin"),
     launches = fin_launches,
     load = fin_load,
     load_key = load_key((self.rows, self.parts)),
