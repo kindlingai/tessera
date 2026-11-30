@@ -68,8 +68,19 @@ fn planned(backend: Backend) -> BTreeMap<String, BTreeSet<String>> {
         mxfp8,
         Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM),
     ];
+    // bf16 and 8-bit forms need sm_80. Older arches use F32.
+    let arch_pins = |arch: &str| {
+        // 75 means sm_7.5: the number is major plus minor digits.
+        let num = arch.trim_start_matches("sm_").parse::<u32>().unwrap_or(0);
+        if num >= 80 {
+            pins.to_vec()
+        } else {
+            vec![Pins::default()]
+        }
+    };
     let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for platform in platforms(backend) {
+        let pins = arch_pins(&platform.arch);
         for (g, pins) in graphs.iter().flat_map(|g| pins.iter().map(move |p| (g, p))) {
             let device = Device::guess(&host())
                 .on(platform.clone())
