@@ -43,6 +43,7 @@ pub(super) enum MmKind {
     Bf16Tall,
     Bf16TallSplit,
     Bf16Wide,
+    Bf16Big,
     Mxfp8,
     Mxfp8Split,
     Mxfp8Wide,
@@ -65,9 +66,11 @@ pub(super) enum MmKind {
 impl MmKind {
     fn name(self) -> &'static str {
         match self {
-            MmKind::Bf16 | MmKind::Bf16Split | MmKind::Bf16Tall | MmKind::Bf16Wide => {
-                "fast_mm_bf16"
-            }
+            MmKind::Bf16
+            | MmKind::Bf16Split
+            | MmKind::Bf16Tall
+            | MmKind::Bf16Wide
+            | MmKind::Bf16Big => "fast_mm_bf16",
             MmKind::Bf16SplitK | MmKind::Bf16TallSplit => "fast_mm_bf16_sk",
             MmKind::Mxfp8
             | MmKind::Mxfp8Wide
@@ -93,6 +96,7 @@ impl MmKind {
             MmKind::Bf16Tall => "tessera_mm_bf64",
             MmKind::Bf16TallSplit => "tessera_mm_bf64_sk",
             MmKind::Bf16Wide => "tessera_mm_bf128",
+            MmKind::Bf16Big => "tessera_mm_bf128x128",
             MmKind::Mxfp8 => "tessera_mm_mxfp8_r8",
             MmKind::Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
             MmKind::Mxfp8Wide => "tessera_mm_mxfp8_r16",
@@ -116,7 +120,7 @@ impl MmKind {
     fn in_bf16_mm(self) -> bool {
         matches!(
             self,
-            MmKind::Bf16Tall | MmKind::Bf16TallSplit | MmKind::Bf16Wide
+            MmKind::Bf16Tall | MmKind::Bf16TallSplit | MmKind::Bf16Wide | MmKind::Bf16Big
         )
     }
 
@@ -153,6 +157,7 @@ impl MmKind {
             MmKind::Bf16Tall
             | MmKind::Bf16TallSplit
             | MmKind::Bf16Wide
+            | MmKind::Bf16Big
             | MmKind::Mxfp8Tall
             | MmKind::Mxfp8TallSplit
             | MmKind::Mxfp8TallDbuf
@@ -172,6 +177,7 @@ impl MmKind {
             MmKind::Bf16Split | MmKind::Bf16SplitK => (xp * 2 * 16 * 36 + 4 * 8 * 36) * 4,
             MmKind::Bf16Tall | MmKind::Bf16TallSplit => (2 * (64 + 64) * 32) * 4,
             MmKind::Bf16Wide => (2 * (128 + 64) * 32) * 4,
+            MmKind::Bf16Big => (3 * (128 + 128) * 16) * 4,
             MmKind::Mxfp8 | MmKind::Mxfp8Wide | MmKind::Mxfp8Mid => mx,
             MmKind::Mxfp8Split | MmKind::Mxfp8WideSplit | MmKind::Mxfp8MidSplit => mx + 16,
             MmKind::Mxfp8Tall => MX64_SMEM,
@@ -198,6 +204,7 @@ impl MmKind {
 
     pub(super) fn fallback_r64(self) -> Option<Self> {
         match self {
+            MmKind::Bf16Big => Some(MmKind::Bf16Tall),
             MmKind::Mxfp8TallDbuf => Some(MmKind::Mxfp8Tall),
             MmKind::Mxfp8TallDbufSplit => Some(MmKind::Mxfp8TallSplit),
             _ => None,
@@ -221,6 +228,7 @@ impl MmKind {
             MmKind::Mxfp8Mid => (n / 16, m.div_ceil(32)),
             MmKind::Mxfp8MidSplit => ((n / 16) * ks, m.div_ceil(32)),
             MmKind::Bf16Wide => (n.div_ceil(128), m.div_ceil(64)),
+            MmKind::Bf16Big => (n.div_ceil(128), m.div_ceil(128)),
             MmKind::Bf16Tall | MmKind::Mxfp8Tall | MmKind::Mxfp8TallDbuf => {
                 (n.div_ceil(64), m.div_ceil(64))
             }
@@ -246,6 +254,7 @@ impl MmKind {
             MmKind::Bf16 => 64.0,
             MmKind::Bf16Split | MmKind::Bf16SplitK => 128.0,
             MmKind::Bf16Tall | MmKind::Bf16TallSplit | MmKind::Bf16Wide => 64.0,
+            MmKind::Bf16Big => 32.0,
             MmKind::Int4
             | MmKind::Int4Split
             | MmKind::Int4Wide
@@ -285,6 +294,7 @@ impl MmKind {
             MmKind::Bf16Tall
             | MmKind::Bf16TallSplit
             | MmKind::Bf16Wide
+            | MmKind::Bf16Big
             | MmKind::Int4
             | MmKind::Int4Split
             | MmKind::Int4Wide
@@ -483,6 +493,11 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         MmKind::Bf16Split | MmKind::Bf16SplitK => {
             load.trip.bf16_flops = (passes * 2 * 16 * 16 * 128 / 128) as f64;
             load.trip.loads = 6.0;
+            load.trip.width = 16.0;
+        }
+        MmKind::Bf16Big => {
+            load.trip.bf16_flops = (2 * 128 * 128 * 32 / 256) as f64;
+            load.trip.loads = 4.0;
             load.trip.width = 16.0;
         }
         MmKind::Bf16Wide | MmKind::Bf16Tall | MmKind::Bf16TallSplit => {
@@ -718,6 +733,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             let ks = set.unwrap_or_else(|| r64_ks(m, n, steps));
             if ks > 1 {
                 (MmKind::Bf16TallSplit, ks)
+            } else if n.is_multiple_of(16)
+                && m >= 256
+                && n >= 256
+                && m.div_ceil(128) * n.div_ceil(128) >= 48
+            {
+                (MmKind::Bf16Big, 1)
             } else {
                 (MmKind::Bf16Tall, 1)
             }
@@ -889,9 +910,10 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
     if site.form.name() != "bf16"
+        || site.kind == MmKind::Bf16Big
         || !site.n.is_multiple_of(16)
         || site.m <= 64
-        || site.n < 512
+        || site.n < 256
         || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
     {
         return None;

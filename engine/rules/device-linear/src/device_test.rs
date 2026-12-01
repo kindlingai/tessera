@@ -178,6 +178,7 @@ fn linear_mm_entries() {
         "tessera_mm_bf64(",
         "tessera_mm_bf64_sk(",
         "tessera_mm_bf128(",
+        "tessera_mm_bf128x128(",
     ] {
         assert!(bf16_source().contains(entry), "missing {entry}");
     }
