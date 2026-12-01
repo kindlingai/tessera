@@ -426,9 +426,9 @@ fn cuda_kind(
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "mxfp8" if k.is_multiple_of(256) => GemvKind::Mxfp8,
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
-        "int4_g32" if k.is_multiple_of(1024) && n.is_multiple_of(2) => GemvKind::Int4,
-        "int4_g32" if !k.is_multiple_of(1024) => {
-            return Some(Err(format!("k={k} is not a multiple of 1024 for int4_g32")));
+        "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
+        "int4_g32" if !k.is_multiple_of(256) => {
+            return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
         }
         "int4_g32" => return Some(Err(format!("n={n} is not even for int4_g32"))),
         "f32" if k.is_multiple_of(4) && n <= narrow_max_n && k >= 256 => GemvKind::F32Narrow,

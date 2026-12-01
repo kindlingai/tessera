@@ -389,15 +389,31 @@ fn int4_warps_parity() {
         preamble.contains("#define GEMV_INT4_WARPS 4"),
         "got: {preamble}"
     );
+    for k in [256u64, 512, 768, 1280] {
+        let p = lower(
+            &linear(&[Dim::bounded(Rows, 64)], k, 256),
+            0,
+            &[(Rows, 1)],
+            &dev,
+        )
+        .unwrap();
+        assert_eq!(p.steps[0].kernel.name(), "fast_gemv_int4_g32");
+    }
 
     with_cuda(|gpu_plat, eval| {
         let mut rng = Noise(0x1474_0A19);
-        for (warps, y_bf16) in [
-            (1u64, false),
-            (4, false),
-            (4, true),
-            (8, false),
-            (16, false),
+        for (k, warps, y_bf16) in [
+            (1024u64, 1u64, false),
+            (1024, 4, false),
+            (1024, 4, true),
+            (1024, 8, false),
+            (1024, 16, false),
+            (256, 8, false),
+            (512, 8, false),
+            (768, 4, true),
+            (1280, 8, false),
+            (1536, 8, false),
+            (1792, 4, false),
         ] {
             let mut pins = Pins::default().pin("w", int4);
             if y_bf16 {
@@ -410,7 +426,7 @@ fn int4_warps_parity() {
             dev.knobs
                 .parse(&format!("fast_gemv_int4_g32:warps={warps}"))
                 .unwrap();
-            let g = linear(&[Dim::bounded(Rows, 64)], 1024, 256);
+            let g = linear(&[Dim::bounded(Rows, 64)], k, 256);
             let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
             assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
             let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
@@ -425,14 +441,15 @@ fn int4_warps_parity() {
             };
             assert_eq!(entry, &want_entry);
 
-            let w_f32: Vec<f32> = (0..(256 * 1024)).map(|_| rng.draw() * 0.25).collect();
+            let ku = k as usize;
+            let w_f32: Vec<f32> = (0..(256 * ku)).map(|_| rng.draw() * 0.25).collect();
             let w_raw = int4.pack(&w_f32);
             let w_dec = int4.unpack_all(&w_raw);
-            let x_f32: Vec<f32> = (0..1024).map(|_| rng.draw() * 0.5).collect();
-            let x_in = Tensor::f32(vec![1, 1024], x_f32);
+            let x_f32: Vec<f32> = (0..ku).map(|_| rng.draw() * 0.5).collect();
+            let x_in = Tensor::f32(vec![1, ku], x_f32);
             let want = run(
                 &g,
-                &[Tensor::f32(vec![256, 1024], w_dec)],
+                &[Tensor::f32(vec![256, ku], w_dec)],
                 0,
                 std::slice::from_ref(&x_in),
             )
@@ -444,7 +461,7 @@ fn int4_warps_parity() {
             let diff = max_abs_diff(&got_f, &want_f);
             assert!(
                 cos > 0.9999 && diff < 0.05,
-                "int4 warps={warps} y_bf16={y_bf16}: cos={cos} max_abs={diff}"
+                "int4 k={k} warps={warps} y_bf16={y_bf16}: cos={cos} max_abs={diff}"
             );
         }
     });
