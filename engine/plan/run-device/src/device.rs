@@ -28,6 +28,8 @@ use tessera_run::{Backed, Error, HostPool};
 use tessera_steps::hazard::Waves;
 
 mod build;
+#[cfg(test)]
+mod build_test;
 mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
@@ -717,6 +719,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         self.replan_with(plan, None)
+    }
+
+    fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
+        let ctx = self.ctx;
+        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
+    }
+
+    fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {
+        kernels::merge(&mut jobs);
+        self.build_jobs(&jobs, 0)
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {

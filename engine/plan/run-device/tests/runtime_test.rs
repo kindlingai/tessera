@@ -458,6 +458,29 @@ fn cold_plan_timers() {
 }
 
 #[test]
+fn prebuild_skips_compile() {
+    let (_g, ctx) = lock_ctx();
+    let mut runner = open_runner(made_plan(64, "a", "pre_a"), true);
+    let plans = [
+        made_plan(64, "b", "pre_b"),
+        made_plan(64, "c", "pre_c"),
+        made_plan(64, "b", "pre_b"),
+    ];
+    let mut jobs = Vec::new();
+    for plan in &plans {
+        runner.gather(plan, &mut jobs);
+    }
+    let before = ctx.stats_snapshot().2;
+    runner.build(jobs).unwrap();
+    // A kernel two plans share builds once.
+    assert_eq!(ctx.stats_snapshot().2, before + 2);
+    for plan in &plans {
+        runner.replan(plan).unwrap();
+    }
+    assert_eq!(ctx.stats_snapshot().2, before + 2);
+}
+
+#[test]
 fn sizer_scope_isolated() {
     assert!(!sizer::counting());
     let guard = sizer::sizing();

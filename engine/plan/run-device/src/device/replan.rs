@@ -6,12 +6,12 @@ use crate::cache::Prepared;
 use crate::marks;
 use crate::paged;
 use std::time::Instant;
-use tessera_gpukit::device::{Device, cached_prefixed, cached_source, source_ready};
+use tessera_gpukit::device::{Device, cached_prefixed, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
 use tessera_run::Error;
-use tessera_run::kernels::{self, Job, Pending};
+use tessera_run::kernels::{self, Pending};
 use tessera_run::rank::Sum;
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
@@ -247,28 +247,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let n = plan.steps.len();
         let (mut kernels, mut waits) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut ids, mut planned_marked) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        let ready = |job: Job| match job {
-            Job::Fixed { text, entry } => match text.contains("TS_MARK") {
-                true => source_ready::<D>(marks::OFF, text, entry),
-                false => source_ready::<D>("", text, entry),
-            },
-            Job::Made { text, entry } => ctx.image_cached(text, entry),
-        };
-        let jobs = self.compiled.pending(&plan.steps, D::BACKEND, ready);
-        let tally = Tally::new(
-            &self.base.building,
-            jobs.len(),
-            plan.steps.len().saturating_sub(jobs.len()),
-        );
-        let built = super::build::all(ctx, &jobs, &tally)?;
-        tally.finish();
-        for (job, kernel) in jobs.iter().zip(built) {
-            if let Pending::Made { at, .. } = job {
-                for key in at {
-                    self.compiled.adopt(key, kernel.clone());
-                }
-            }
-        }
+        let jobs =
+            (self.compiled).pending(&plan.steps, D::BACKEND, |j| super::build::ready(ctx, j));
+        let ready = plan.steps.len().saturating_sub(jobs.len());
+        self.build_jobs(&jobs, ready)?;
         for (i, step) in plan.steps.iter().enumerate() {
             let fixed =
                 |text: &'static str, entry: &'static str, marked: bool| -> Result<_, Error> {
@@ -310,6 +292,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 t0,
                 format_args!("plan={} steps={}", plan.id, plan.steps.len()),
             );
+        }
+        Ok(())
+    }
+
+    /// Builds `jobs` and keeps each generated kernel by its keys.
+    pub(super) fn build_jobs(&mut self, jobs: &[Pending], ready: usize) -> Result<(), Error> {
+        let tally = Tally::new(&self.base.building, jobs.len(), ready);
+        let built = super::build::all(self.ctx, jobs, &tally)?;
+        tally.finish();
+        for (job, kernel) in jobs.iter().zip(built) {
+            if let Pending::Made { at, .. } = job {
+                for key in at {
+                    self.compiled.adopt(key, kernel.clone());
+                }
+            }
         }
         Ok(())
     }
