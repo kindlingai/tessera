@@ -1,4 +1,6 @@
-use super::tuner::{Measure, Reload, Tuner, plain_entries, plain_values, prompts, run, values};
+use super::tuner::{
+    Asked, Measure, Reload, Tuner, plain_entries, plain_values, prepare, prompts, run, values,
+};
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, tuned};
 use crate::task::intake::Waker;
@@ -8,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::{
-    Engine, KnobEntry, KnobRead, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
+    Engine, Graph, KnobEntry, KnobRead, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
 };
 use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
@@ -18,8 +20,8 @@ fn slot() -> Slot {
     tuned_slot().0
 }
 
-/// The same, with the tuner. The running recipe bars `k`.
-fn tuned_slot() -> (Slot, Arc<Tuner>) {
+/// Host toy engine, graph, and a recipe barring `k`.
+fn toy() -> (Engine, Graph, Recipe) {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
     let settings = Settings {
         backend: Pick::Cpu,
@@ -30,6 +32,12 @@ fn tuned_slot() -> (Slot, Arc<Tuner>) {
         ..Recipe::default()
     };
     let engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+    (engine, g, recipe)
+}
+
+/// The same, with the tuner. The running recipe bars `k`.
+fn tuned_slot() -> (Slot, Arc<Tuner>) {
+    let (engine, g, recipe) = toy();
     let rules = Rules {
         budget: None,
         learn: false,
@@ -236,26 +244,47 @@ fn apply_keeps_fields() {
     let ask = json!({"recipe": {"shape": [["attn_res:warps", 4]]}});
     let (status, body) = json(&slot, "/tune/apply", Some(ask.clone()));
     assert_eq!((status, &body["applying"]), (200, &json!(true)));
-    assert_eq!(json(&slot, "/tune/apply", Some(ask)).0, 400);
-    let recipe = tuner.take().unwrap();
-    assert_eq!(recipe.barred, ["k"]);
-    assert_eq!(recipe.shape.get("attn_res", "warps"), Some(4));
+    assert_eq!(json(&slot, "/tune/apply", Some(ask.clone())).0, 400);
+    let asked = tuner.take().unwrap();
+    assert_eq!(asked.recipe.barred, ["k"]);
+    assert_eq!(asked.recipe.shape.get("attn_res", "warps"), Some(4));
+    // Other ranks get the same ask to lower.
+    let sent: Value = serde_json::from_slice(&asked.ask).unwrap();
+    assert_eq!(sent, ask);
 }
 
 #[test]
 fn reload_stages() {
+    let asked = || Asked {
+        recipe: Recipe::default(),
+        ask: Vec::new(),
+    };
     let mut reload = Reload::default();
     assert!(!reload.applying() && reload.take().is_none());
-    reload.ask(Recipe::default()).unwrap();
+    reload.ask(asked()).unwrap();
     assert!(reload.applying());
-    assert!(reload.ask(Recipe::default()).is_err());
+    assert!(reload.ask(asked()).is_err());
     assert!(reload.take().is_some());
     // Loading: nothing to take, and a new apply waits.
     assert!(reload.take().is_none() && reload.applying());
-    assert!(reload.ask(Recipe::default()).is_err());
+    assert!(reload.ask(asked()).is_err());
     reload.done(0.5, Some("failed".into()));
     assert!(!reload.applying());
-    reload.ask(Recipe::default()).unwrap();
+    reload.ask(asked()).unwrap();
+}
+
+#[test]
+fn prepare_lowers_ask() {
+    let (engine, _, now) = toy();
+    let ask = |warps: u64| {
+        let ask = json!({"recipe": {"shape": [["attn_res:warps", warps]]}});
+        serde_json::to_vec(&ask).unwrap()
+    };
+    let recipe = prepare(&engine, &now, &ask(4), 4).unwrap();
+    assert_eq!(recipe.barred, ["k"]);
+    assert_eq!(recipe.shape.get("attn_res", "warps"), Some(4));
+    let refused = prepare(&engine, &now, &ask(99), 4).unwrap_err();
+    assert!(refused.contains("takes 1 to 32"), "{refused}");
 }
 
 #[test]

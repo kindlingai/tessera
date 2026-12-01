@@ -80,17 +80,26 @@ impl Engine {
 
     /// Runs rank 0's launches until it dismisses the ranks.
     pub fn follow(&mut self) -> Result<(), Error> {
+        self.heed().map(drop)
+    }
+
+    /// As `follow`. Gives back the ask of a tune.
+    pub fn heed(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if self.control.is_none() {
+            return Ok(None);
+        }
         loop {
             let held = self.held.take();
-            let Some(told) = self.told(&held.map_or(Vec::new(), |(_, p)| p.to_bytes()))? else {
-                return Ok(());
+            let told = match self.heard(&held.map_or(Vec::new(), |(_, p)| p.to_bytes()))? {
+                Heard::Launch(told) => told,
+                Heard::Tune(ask) => return Ok(Some(ask)),
             };
             if let Some(d) = decode_msg(&told) {
                 let _ = self.disk_exec(d, false)?;
                 continue;
             }
             let Some(t) = decode(&told) else {
-                return Ok(());
+                return Ok(None);
             };
             if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
                 lanes.apply(&t.patches);
@@ -111,6 +120,32 @@ impl Engine {
     /// Ends each other rank's `follow`.
     pub fn dismiss(&mut self) -> Result<(), Error> {
         self.told(&[]).map(|_| ())
+    }
+
+    /// Rank 0 hands `ask` to each other rank's `heed`.
+    pub fn tune_ranks(&mut self, ask: &[u8]) -> Result<(), Error> {
+        match &self.control {
+            Some(control) if control.rank() == 0 => {}
+            _ => return Ok(()),
+        }
+        let mut tagged = TUNE.to_le_bytes().to_vec();
+        tagged.extend_from_slice(ask);
+        self.round(&tagged).map(drop)
+    }
+
+    /// Every rank's verdict on a tune. The first refusal wins.
+    pub fn agree(&mut self, mine: Result<(), String>) -> Result<Result<(), String>, Error> {
+        let Some(control) = self.control.as_mut() else {
+            return Ok(mine);
+        };
+        let rank = control.rank();
+        let said = mine.err().map(|e| format!("rank {rank}: {e}"));
+        let said = said.map_or_else(Vec::new, String::into_bytes);
+        let parts = control.exchange(&said).map_err(tessera_run::Error::from)?;
+        Ok(match parts.into_iter().find(|p| !p.is_empty()) {
+            Some(refused) => Err(String::from_utf8_lossy(&refused).into_owned()),
+            None => Ok(()),
+        })
     }
 
     /// Sets the minimum row count for split-batch overlap.
@@ -210,14 +245,24 @@ impl Engine {
             }
             return self.round(&tagged).map(Some);
         }
+        match self.heard(mine)? {
+            Heard::Launch(told) => Ok(Some(told)),
+            // Followers take tunes through `heed`.
+            Heard::Tune(_) => Ok(Some(Vec::new())),
+        }
+    }
+
+    /// Rounds until rank 0 sends a launch or a tune.
+    fn heard(&mut self, mine: &[u8]) -> Result<Heard, Error> {
         let mut mine = mine.to_vec();
         loop {
             let told = self.round(&mine)?;
             let Some((tag, rest)) = told.split_first_chunk::<4>() else {
-                return Ok(Some(told));
+                return Ok(Heard::Launch(told));
             };
             match u32::from_le_bytes(*tag) {
-                LAUNCH => return Ok(Some(rest.to_vec())),
+                LAUNCH => return Ok(Heard::Launch(rest.to_vec())),
+                TUNE => return Ok(Heard::Tune(rest.to_vec())),
                 SET_VISUAL => self.apply_visual(rest),
                 tag => self.profile_ranked(tag == PROFILE_ON),
             }
@@ -662,6 +707,15 @@ const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
 const SET_VISUAL: u32 = 3;
+const TUNE: u32 = 4;
+
+/// One word from rank 0 to another rank.
+enum Heard {
+    /// Launch or disk bytes. Empty: dismissed.
+    Launch(Vec<u8>),
+    /// The ask of a recipe change.
+    Tune(Vec<u8>),
+}
 
 /// Encodes a `SET_VISUAL` control message with BF16 embeddings.
 pub(crate) fn encode_visual(slot: u32, visual: Option<&VisualPrompt>) -> Vec<u8> {

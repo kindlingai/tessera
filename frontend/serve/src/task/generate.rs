@@ -1,7 +1,7 @@
 //! Text generation, batched over slots and ranks.
 
 use super::intake::{Arrival, Feed, Wake, Waker};
-use super::tune::{Tuner, reopen};
+use super::tune::{Asked, Tuner, prepare, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
 use crate::start::Options;
@@ -585,6 +585,17 @@ impl Source<'_> {
         Ok(engine)
     }
 
+    /// Opens under `recipe` over fresh links, else under the last.
+    fn reload(&self, recipe: Recipe) -> Result<(Engine, Recipe, Option<String>), String> {
+        let o = self.o;
+        // A rank that fails drops its links, failing every rank.
+        let open = |r: &Recipe| {
+            let links = o.ranks.rejoin(&self.settings, &o.knobs())?;
+            self.engine_as(r, links, &Progress::default())
+        };
+        reopen(&self.recipe, recipe, open)
+    }
+
     /// Waits for room, loads, and tells the seat the cost.
     fn enter(&self, seat: &Seated, links: Option<Links>, p: &Progress) -> Result<Engine, String> {
         while seat.next() != Turn::Load {}
@@ -606,7 +617,7 @@ enum Stopped {
     /// The model must leave the device.
     Left(Parked),
     /// An apply asked for this recipe.
-    Retune(Parked, Box<Recipe>),
+    Retune(Parked, Box<Asked>),
 }
 
 /// Steps `batch` until the model must leave or reload.
@@ -734,7 +745,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
     if o.ranks.follows() {
         load.ready();
-        return engine.follow().map_err(|e| e.to_string());
+        return follow(&mut source, engine);
     }
     let chat = chat(loaded.chat.as_ref())?;
     let vision = open_vision(o, loaded.vision, &settings)?;
@@ -769,14 +780,27 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             batch.reuse();
         }
         let stopped = serve(batch, &mut jobs, &seat, tuner.as_deref())?;
+        let start = Instant::now();
+        let stopped = match (stopped, &tuner) {
+            (Stopped::Retune(held, asked), Some(tuner)) => match agreed(&mut engine, &asked)? {
+                Ok(()) => Stopped::Retune(held, asked),
+                Err(e) => {
+                    let seconds = start.elapsed().as_secs_f64();
+                    tuner.loaded(&engine, &source.recipe, seconds, Some(e));
+                    parked = held;
+                    continue;
+                }
+            },
+            (stopped, _) => stopped,
+        };
         drop(engine);
         engine = match (stopped, &tuner) {
-            (Stopped::Retune(held, recipe), Some(tuner)) => {
+            (Stopped::Retune(held, asked), Some(tuner)) => {
                 parked = held;
-                let open = |r: &Recipe| source.engine_as(r, None, &Progress::default());
-                let start = Instant::now();
-                let (engine, now) = reopen(tuner, &source.recipe, *recipe, open)?;
-                seat.loaded(engine.bytes(), start.elapsed().as_secs_f64(), engine.memory());
+                let (engine, now, failed) = source.reload(asked.recipe)?;
+                let seconds = start.elapsed().as_secs_f64();
+                tuner.loaded(&engine, &now, seconds, failed);
+                seat.loaded(engine.bytes(), seconds, engine.memory());
                 source.recipe = now;
                 engine
             }
@@ -791,4 +815,30 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             tuner.attach(&mut engine);
         }
     }
+}
+
+/// Hands `asked` to the other ranks for their verdict.
+fn agreed(engine: &mut Engine, asked: &Asked) -> Result<Result<(), String>, String> {
+    engine.tune_ranks(&asked.ask).map_err(|e| e.to_string())?;
+    engine.agree(Ok(())).map_err(|e| e.to_string())
+}
+
+/// Runs rank 0's launches. Reloads with it on each tune.
+fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
+    let o = source.o;
+    while let Some(ask) = engine.heed().map_err(|e| e.to_string())? {
+        let chunk = engine.chunk(o.max_batch_rows);
+        let tried = prepare(&engine, &source.recipe, &ask, chunk);
+        let mine = tried.as_ref().map(drop).map_err(String::clone);
+        let agreed = engine.agree(mine).map_err(|e| e.to_string())?;
+        // Any rank's refusal keeps every rank on its recipe.
+        let (Ok(recipe), Ok(())) = (tried, agreed) else {
+            continue;
+        };
+        drop(engine);
+        let (opened, now, _) = source.reload(recipe)?;
+        (engine, source.recipe) = (opened, now);
+        attach_kv(o, &source.settings, &mut engine)?;
+    }
+    Ok(())
 }
