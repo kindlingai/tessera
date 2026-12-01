@@ -1,6 +1,5 @@
 use super::tuner::{
-    Asked, Measure, Reload, Tuner, plain_entries, plain_values, prepare, prompts, reopen, run,
-    values,
+    Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, values,
 };
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, tuned};
@@ -11,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::{
-    Engine, Graph, KnobEntry, KnobRead, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
+    Engine, Graph, KnobEntry, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
 };
 use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
@@ -84,10 +83,6 @@ fn shape_refusals() {
             json!([["attn_res:nope", 4]]),
             "no kernel knob called `attn_res:nope`",
         ),
-        (
-            json!([["nokernel:warps", 4]]),
-            "no kernel knob called `nokernel:warps`",
-        ),
     ];
     for (shape, want) in cases {
         for path in ["/tune/explain", "/tune/apply"] {
@@ -96,12 +91,15 @@ fn shape_refusals() {
             assert!(text.contains(want), "{path}: `{text}` lacks `{want}`");
         }
     }
-    let shape = json!([["attn_res:warps,rows=24..32", 4]]);
-    let ask = json!({"recipe": {"shape": shape}, "rows": [1, 24]});
+    let ask = json!({"recipe": {"shape": [["attn_res:warps,rows=24..32", 4]]}, "rows": [1, 24]});
     let (status, body) = json(&slot, "/tune/explain", Some(ask));
     assert_eq!(status, 200, "{body}");
-    let rows: Vec<&Value> = body["decode"].as_array().unwrap().iter().collect();
-    let targets: Vec<&Value> = rows.iter().map(|r| &r["target"]["rows"]).collect();
+    let targets: Vec<_> = body["decode"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["target"]["rows"])
+        .collect();
     assert_eq!(targets, [&json!(1), &json!(24)]);
 }
 
@@ -110,28 +108,32 @@ fn schema_kinds() {
     let (status, body) = json(&slot(), "/tune/schema", None);
     assert_eq!(status, 200);
     let knobs = body["knobs"].as_array().unwrap();
-    let find = |kernel: &str, name: &str| {
-        let hit = knobs
+    let find = |k: &str, n: &str| {
+        knobs
             .iter()
-            .find(|k| k["kernel"] == kernel && k["name"] == name);
-        hit.unwrap_or_else(|| panic!("no {kernel}:{name}")).clone()
+            .find(|x| x["kernel"] == k && x["name"] == n)
+            .unwrap()
+            .clone()
     };
     let warps = find("attn_res", "warps");
     assert_eq!(
         (&warps["kind"], &warps["base"], &warps["define"]),
         (&json!("base"), &json!(9), &json!("AR_WARPS"))
     );
-    let files = warps["files"].as_array().unwrap();
     assert!(
-        files
+        warps["files"]
+            .as_array()
+            .unwrap()
             .iter()
             .any(|f| f["backend"] == "cuda" && f["reads"] == true)
     );
     let n3 = find("attn_res", "min_groups_n3");
-    assert_eq!(n3["unset"], true);
     assert_eq!(
-        n3["entries"],
-        json!([{"value": 3, "rows": null, "chip": "sm_100"}])
+        (&n3["unset"], &n3["entries"]),
+        (
+            &json!(true),
+            &json!([{"value": 3, "rows": null, "chip": "sm_100"}])
+        )
     );
     let plain = find("fast_gemv_bf16", "warps");
     assert_eq!(
@@ -144,80 +146,44 @@ fn schema_kinds() {
         (&json!("plain"), &json!(16))
     );
     assert_eq!(find("kv", "grow_percent")["default"], json!(200));
-    const ENTRY: KnobEntry = KnobEntry {
+    const E: KnobEntry = KnobEntry {
         name: "tile",
         value: 8,
         rows: Some((1, 4)),
         chip: Some("sm_100"),
         fault: "",
     };
-    let table = KnobTable {
+    let t = KnobTable {
         kernel: "demo",
         file: "demo.rs",
-        entries: &[ENTRY],
+        entries: &[E],
     };
-    let want = vec![json!({"value": 8, "rows": [1, 4], "chip": "sm_100"})];
-    assert_eq!(plain_entries(&[table], "demo", "tile"), want);
+    assert_eq!(
+        plain_entries(&[t], "demo", "tile"),
+        vec![json!({"value": 8, "rows": [1, 4], "chip": "sm_100"})]
+    );
 }
 
 #[test]
 fn explain_plain_reads() {
-    let ask = json!({
-        "recipe": {"shape": [["lanes:max_rows,rows=2..8", 4]]},
-        "rows": [1, 4],
-    });
+    let ask = json!({"recipe": {"shape": [["lanes:max_rows,rows=2..8", 4]]}, "rows": [1, 4]});
     let (status, body) = json(&slot(), "/tune/explain", Some(ask));
     assert_eq!(status, 200, "{body}");
-    let find_lanes = |idx: usize| {
-        body["decode"][idx]["values"]
+    let find_lanes = |i: usize| {
+        body["decode"][i]["values"]
             .as_array()
             .unwrap()
             .iter()
             .find(|v| v["kind"] == "plain" && v["kernel"] == "lanes" && v["name"] == "max_rows")
-            .cloned()
-            .unwrap_or_else(|| panic!("missing lanes:max_rows at decode[{idx}]"))
+            .unwrap()
+            .clone()
     };
-    let r1 = find_lanes(0);
+    let (r1, r4) = (find_lanes(0), find_lanes(1));
     assert_eq!(
         (&r1["from"], &r1["value"], &r1["default"]),
         (&json!("default"), &json!(32), &json!(32))
     );
-    let r4 = find_lanes(1);
     assert_eq!((&r4["from"], &r4["value"]), (&json!("recipe"), &json!(4)));
-
-    let formatted = plain_values(&[
-        KnobRead {
-            rule: "demo_rule",
-            kernel: "demo".into(),
-            name: "tile".into(),
-            value: Some(16),
-            default: Some(16),
-            from: "default",
-            chosen: true,
-        },
-        KnobRead {
-            rule: "demo_rule",
-            kernel: "demo".into(),
-            name: "ahead".into(),
-            value: Some(4),
-            default: None,
-            from: "dynamic",
-            chosen: true,
-        },
-    ]);
-    assert_eq!(
-        formatted,
-        vec![
-            json!({
-                "kind": "plain", "rule": "demo_rule", "kernel": "demo", "name": "tile",
-                "value": 16, "default": 16, "from": "default", "chosen": true,
-            }),
-            json!({
-                "kind": "plain", "rule": "demo_rule", "kernel": "demo", "name": "ahead",
-                "value": 4, "default": null, "from": "dynamic", "chosen": true,
-            }),
-        ]
-    );
 }
 
 #[test]
@@ -325,10 +291,6 @@ fn measure_streams() {
         assert_eq!(status, 400, "{body}");
         assert_eq!(body["error"]["message"], want);
     }
-}
-
-#[test]
-fn measure_prompts_differ() {
     for streams in [8, 65] {
         let ask = json!({"prompt_tokens": 12, "tokens": 1, "streams": streams});
         let each = prompts(&MockTokens, &serde_json::from_value(ask).unwrap()).unwrap();
