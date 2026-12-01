@@ -108,7 +108,7 @@ fn lanes_match_cpu() {
     }
 }
 
-/// `thin` past its row limit, with 64 host lanes.
+/// `thin` and `lanes` past their row limit, at 64 lanes.
 #[test]
 fn split_matches_cpu() {
     let mut draws = Noise(29);
@@ -116,7 +116,13 @@ fn split_matches_cpu() {
     let gate: Finish = |x, product| product.act(Act::Silu).mul(x);
     // Three chunks, the last one short.
     let (k, n, m) = (64usize, 64usize, 70usize);
-    for (finish, form) in [(residual, "f32"), (gate, "bf16")] {
+    let cases = [
+        (residual, "f32", "thin"),
+        (gate, "bf16", "thin"),
+        (gate, "f32", "lanes"),
+        (residual, "bf16", "lanes"),
+    ];
+    for (finish, form, rule) in cases {
         let form = named(form).unwrap();
         let g = finished(k as u64, n as u64, finish);
         let w = noise(vec![n, k], &mut draws);
@@ -130,23 +136,23 @@ fn split_matches_cpu() {
                 ..settings
             };
             let mut device = Device::guess(&settings)
-                .favoring("thin")
+                .favoring(rule)
                 .pinned(Pins::all(form));
-            device.knobs.parse("thin:split=1").unwrap();
+            device.knobs.parse(&format!("{rule}:split=1")).unwrap();
             let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert_eq!(names, [form.suffixed("thin_split")]);
-            for open in [open, lockstep] {
+            let split: &'static str = format!("{rule}_split").leak();
+            assert_eq!(names, [form.suffixed(split)]);
+            // A GPU plan has the GPU's lanes, not the host's.
+            let on_host = settings.backend == host().backend;
+            let opens = [open, lockstep];
+            for open in &opens[..1 + usize::from(on_host)] {
                 let mut runner = open(plan.clone(), &settings).unwrap();
                 runner.load(0, weights[0].view()).unwrap();
                 let got = runner.run(&[x.view()]).unwrap().remove(0);
                 let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-                assert!(
-                    off <= 1e-3,
-                    "{} on {}: {off:e}",
-                    form.name(),
-                    runner.device()
-                );
+                let label = format!("{rule} as {} on {}", form.name(), runner.device());
+                assert!(off <= 1e-3, "{label}: off by {off:e}");
             }
         }
     }

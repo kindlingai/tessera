@@ -1,7 +1,8 @@
 //! A matmul with one thread per output column.
 
-use crate::product::{Product, Variant, place};
-use tessera_codegen::ir::{BinOp, Body, Expr, Intrinsic, Stmt};
+use crate::lanes;
+use crate::product::{Product, Rows, Variant, untiled};
+use tessera_codegen::ir::{Body, Expr, Intrinsic};
 use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -14,6 +15,9 @@ pub(crate) const THIN_ROWS: usize = 32;
 
 knob!("thin", "max_rows", 1, 64);
 knob!("thin", "split", 0, 1);
+
+/// Kernel names: rows whole, then rows split.
+const KINDS: [&str; 2] = ["thin", "thin_split"];
 
 /// The same product as `Matmul`, its rows split when many.
 #[derive(Clone, Debug, Kernel)]
@@ -29,14 +33,12 @@ knob!("thin", "split", 0, 1);
     launches = thin_launches,
     shape = Shape::Line(self.product.n * self.chunks()),
     load = thin_load,
-    load_key = self.key(),
+    load_key = self.product.rows_key(self.rows, self.rows.cap),
     unproven,
 )]
 pub(crate) struct Thin {
     pub product: Product,
-    pub rows_cap: usize,
-    /// Each thread sums `rows_cap` rows of one column.
-    pub split: bool,
+    pub rows: Rows,
 }
 
 /// One thread per column with one sum per row.
@@ -106,34 +108,17 @@ fn thin_split(
 
 impl Thin {
     fn kind(&self) -> &'static str {
-        match self.split {
-            true => "thin_split",
-            false => "thin",
-        }
+        self.rows.kind(KINDS)
     }
 
-    fn key(&self) -> u64 {
-        match self.split {
-            true => self.product.key_with((self.rows_cap, self.kind())),
-            false => self.product.key_with(self.rows_cap),
-        }
-    }
-
-    /// Row chunks, each with a thread per column.
     fn chunks(&self) -> usize {
-        match self.split {
-            true => self.product.m.div_ceil(self.rows_cap),
-            false => 1,
-        }
+        self.product.chunks(self.rows)
     }
 
     /// Variant key shared by IR and loop-trip caches.
     fn variant(&self) -> Variant {
-        let rows = match self.split {
-            true => 0,
-            false => self.product.m,
-        };
-        self.product.variant(self.kind(), rows, 0, self.rows_cap)
+        let rows = self.product.fixed_rows(self.rows);
+        self.product.variant(self.kind(), rows, 0, self.rows.cap)
     }
 
     /// The kernel with the chain's operands and its stores added.
@@ -145,38 +130,18 @@ impl Thin {
             out_form,
             ..
         } = self.product;
-        let rows_cap = self.rows_cap;
-        if self.split {
-            let build = || thin_split_ir(rows_cap, x_form, form, out_form);
+        let cap = self.rows.cap;
+        if self.rows.split {
+            let build = || thin_split_ir(cap, x_form, form, out_form);
             let mut body = self.product.tree(self.variant(), build);
-            body.stmts.push(self.split_rows());
+            body.stmts.push(self.product.split_rows(cap, "sums"));
             return body;
         }
-        let mut body = self.product.tree(self.variant(), || {
-            thin_ir(m, rows_cap, x_form, form, out_form)
-        });
+        let build = || thin_ir(m, cap, x_form, form, out_form);
+        let mut body = self.product.tree(self.variant(), build);
         let gid = Expr::Call(Intrinsic::Gid, Vec::new());
         body.stmts.push(self.product.rows("row", "sums", gid));
         body
-    }
-
-    /// Each chunk row below `m`, through the stages.
-    fn split_rows(&self) -> Stmt {
-        let row = Expr::bin(BinOp::Add, Expr::var("base"), Expr::var("r"));
-        let sum = Expr::index(Expr::var("sums"), Expr::var("r"));
-        let at = place(row.clone(), Expr::var("col"));
-        Stmt::For {
-            var: "r".into(),
-            from: Expr::Int(0),
-            to: Expr::Int(self.rows_cap as i64),
-            step: Expr::Int(1),
-            unroll: 0,
-            body: vec![Stmt::If {
-                cond: Expr::bin(BinOp::Lt, row, Expr::var("m")),
-                then: finish(&self.product.after, sum, at),
-                els: Vec::new(),
-            }],
-        }
     }
 }
 
@@ -186,20 +151,15 @@ fn thin_load(k: &Thin, _: usize) -> Option<Load> {
         m,
         n,
         k: depth,
-        form,
         out_form,
         ..
     } = k.product;
-    let mut reads = k.product.read_bytes();
-    // Each chunk after the first streams `w` again.
-    let again = (1..k.chunks()).map(|_| form.bytes(n * depth) as f64);
-    reads.splice(2..2, again);
     Some(Load {
         threads: n * k.chunks(),
         group: 256,
         trips: depth as f64,
         trip: k.product.trip(k.variant(), || k.tree()),
-        reads,
+        reads: k.product.chunk_reads(k.chunks()),
         written: out_form.bytes(m * n) as f64,
         flight: 64.0,
         ..Load::default()
@@ -207,35 +167,26 @@ fn thin_load(k: &Thin, _: usize) -> Option<Load> {
 }
 
 fn thin_launches(k: &Thin, step: &Step) -> Vec<Launch> {
-    let Product { m, n, k: depth, .. } = k.product;
     let shape = k.shape().expect("a line");
-    match k.split {
-        true => k.product.launch(step, &[m, n, depth], shape),
-        false => k.product.launch(step, &[n, depth], shape),
-    }
+    k.product.rows_launch(step, k.rows, shape)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let max_rows = tree.knobs.get("thin", "max_rows").unwrap_or(THIN_ROWS);
-    // Tiles take many rows where the lanes fit them.
-    let wide = tree.lanes != tree.tile_lanes;
-    let splits = tree.knobs.get("thin", "split").map_or(wide, |v| v != 0);
-    let keep = |m: &Matmul| m.picked.is_none() && (splits || m.m <= max_rows);
+    let knob = tree.knobs.get("thin", "split");
+    let keep = |m: &Matmul| {
+        // `lanes` splits rows faster where it fits.
+        let fallback = untiled(tree) && !lanes::fits(tree, m);
+        let splits = knob.map_or(fallback, |v| v != 0);
+        m.picked.is_none() && (splits || m.m <= max_rows)
+    };
     let (product, reads) = Product::find_if(tree, at, keep)?;
     let len = product.outputs();
-    let split = product.m > max_rows;
-    let rows_cap = match split {
-        true => max_rows,
-        false => product.m.max(THIN_ROWS),
-    };
-    let thin = Thin {
-        product,
-        rows_cap,
-        split,
-    };
-    // A thread's index is 32 bits wide.
-    u32::try_from(thin.product.n.checked_mul(thin.chunks())?).ok()?;
-    Some(vec![Draft::new(thin, reads, len)])
+    let rows = Rows::of(product.m, max_rows, THIN_ROWS);
+    if !product.indexed(rows, 1) {
+        return None;
+    }
+    Some(vec![Draft::new(Thin { product, rows }, reads, len)])
 }
 
 tessera_lower::rule!("thin", propose);
