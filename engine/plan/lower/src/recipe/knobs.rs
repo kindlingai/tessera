@@ -22,7 +22,7 @@ gather! {
     pub static KNOBS: scattered_collect::ScatteredSlice<Knob>;
 }
 
-/// Built-in plan override entries declared by one `knobs!` block.
+/// Built-in plan override entries declared by one `knob_table!` block.
 #[derive(Clone, Copy, Debug)]
 pub struct KnobTable {
     pub kernel: &'static str,
@@ -160,27 +160,27 @@ pub const fn idle_knobs(knobs: &[Knob], entries: &[Entry<'static>]) -> Option<&'
 
 /// Declares a typed knob table with optional plan overrides.
 #[macro_export]
-macro_rules! knobs {
+macro_rules! knob_table {
     (kernel $kernel:literal; $($lines:tt)*) => {
-        $crate::knobs!(@split [$kernel, Tune] [] [] $($lines)*);
+        $crate::knob_table!(@split [$kernel, Tune] [] [] $($lines)*);
     };
     (kernel $kernel:literal as $ty:ident; $($lines:tt)*) => {
-        $crate::knobs!(@split [$kernel, $ty] [] [] $($lines)*);
+        $crate::knob_table!(@split [$kernel, $ty] [] [] $($lines)*);
     };
     (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident = $default:expr, knob $range:expr; $($rest:tt)*) => {
-        $crate::knobs!(@split $head [$($decl)* { fixed $name = $default, $range }] $entries $($rest)*);
+        $crate::knob_table!(@split $head [$($decl)* { fixed $name = $default, $range }] $entries $($rest)*);
     };
     (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, unset; $($rest:tt)*) => {
-        $crate::knobs!(@split $head [$($decl)* { unset $name, $range }] $entries $($rest)*);
+        $crate::knob_table!(@split $head [$($decl)* { unset $name, $range }] $entries $($rest)*);
     };
     (@split $head:tt [$($decl:tt)*] $entries:tt $name:ident, knob $range:expr, dynamic; $($rest:tt)*) => {
-        $crate::knobs!(@split $head [$($decl)* { dynamic $name, $range }] $entries $($rest)*);
+        $crate::knob_table!(@split $head [$($decl)* { dynamic $name, $range }] $entries $($rest)*);
     };
     (@split $head:tt $decl:tt [$($entry:tt)*] $name:ident = $value:expr $(, rows $rows:expr)? $(, chip $chip:expr)?; $($rest:tt)*) => {
-        $crate::knobs!(@split $head $decl [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*);
+        $crate::knob_table!(@split $head $decl [$($entry)* { $name = $value, [$($rows)?], [$($chip)?] }] $($rest)*);
     };
     (@split [$kernel:literal, $ty:ident] [$($decl:tt)*] [$($entry:tt)*]) => {
-        $crate::knobs!(@emit $kernel, $ty, [$($decl)*], [$($entry)*]);
+        $crate::knob_table!(@emit $kernel, $ty, [$($decl)*], [$($entry)*]);
     };
     (@knob_val $kernel:literal, { fixed $name:ident = $default:expr, $range:expr }) => {
         $crate::Knob { kernel: $kernel, name: stringify!($name), least: *$range.start(), most: *$range.end(), default: Some($default as u64) }
@@ -225,11 +225,11 @@ macro_rules! knobs {
                 Self { knobs, target: Some(target) }
             }
 
-            $($crate::knobs!(@getter $decl);)*
+            $($crate::knob_table!(@getter $decl);)*
         }
 
         const _: () = {
-            const DECLS: &[$crate::Knob] = &[$($crate::knobs!(@knob_val $kernel, $decl)),*];
+            const DECLS: &[$crate::Knob] = &[$($crate::knob_table!(@knob_val $kernel, $decl)),*];
             if let Some(fault) = $crate::idle_knobs(DECLS, $ty::ENTRIES) {
                 panic!("{}", fault);
             }
@@ -246,7 +246,7 @@ macro_rules! knobs {
             const _: () = {
                 $crate::rule::scatter! {
                     #[scatter($crate::KNOBS)]
-                    static KNOB: $crate::Knob = $crate::knobs!(@knob_val $kernel, $decl);
+                    static KNOB: $crate::Knob = $crate::knob_table!(@knob_val $kernel, $decl);
                 }
             };
         )*

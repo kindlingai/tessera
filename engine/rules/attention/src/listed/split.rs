@@ -7,7 +7,7 @@ use tessera_lower::{Backend, GUESS};
 /// The split is tuned for Metal's many small cores.
 const LACKS: &[Backend] = Backend::Metal.others();
 
-tessera_lower::knobs! {
+tessera_lower::knob_table! {
     kernel "listed_split";
     // More rows go to the tiled kernel.
     row_cap = 16, knob 2..=128;

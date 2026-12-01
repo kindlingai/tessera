@@ -4,7 +4,7 @@ use super::{Batch, Seq};
 use crate::Engine;
 use tessera_lower::module::Target;
 
-tessera_lower::knobs! {
+tessera_lower::knob_table! {
     kernel "batch" as BatchKnobs;
     // Each step's row budget. Decodes always run, as with `Fair`.
     rows = tessera_engine_settings::FAST_MAX_ROWS, knob 1..=65_536;
@@ -12,7 +12,7 @@ tessera_lower::knobs! {
     prefill_rows, knob 1..=65_536, unset;
 }
 
-tessera_lower::knobs! {
+tessera_lower::knob_table! {
     kernel "kv" as KvKnobs;
     // Pool growth, then idle pool size, as percents.
     grow_percent = 200, knob 101..=1_000;
