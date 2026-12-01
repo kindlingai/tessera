@@ -1,6 +1,7 @@
 use super::tuner::{Measure, Reload, Tuner, knob_row, plain_values, prompts, run, values};
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, tuned};
+use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -33,7 +34,7 @@ fn tuned_slot() -> (Slot, Arc<Tuner>) {
         quantum: 4.0,
     };
     let asker = Turns::new(rules).seat("m", 0, 0).asker();
-    let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (asker, None));
+    let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
     let tuner = Arc::new(tuner.slots(4));
     let generator = Arc::new(MockGenerator::default());
     (tuned(&generator, tuner.clone()), tuner)
