@@ -337,6 +337,7 @@ tessera_lower::knobs! {
     dyn_k, knob 1..=64, dynamic;
     raw_k, knob 1..=64, unset;
     def_k = 20, rows 1..=3;
+    def_k = 24, chip "sm_100";
 }
 
 fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -428,6 +429,14 @@ fn knob_explain_trace() {
     assert!(miss.knobs.iter().any(|r| r.rule == "trace_win"
         && r.name == "def_k"
         && r.value == Some(20)
+        && r.from == "entry"));
+    let mut plat = Platform::host(Limits::host(32));
+    plat.arch = "sm_100".into();
+    let chip_dev = dev.clone().on(plat);
+    let chip_hit = explain(&g, 0, &[(Rows, 2)], &chip_dev).unwrap();
+    assert!(chip_hit.knobs.iter().any(|r| r.rule == "trace_win"
+        && r.name == "def_k"
+        && r.value == Some(24)
         && r.from == "entry"));
     assert!(lower(&g, 0, &[(Rows, 8)], &dev).is_ok());
 }

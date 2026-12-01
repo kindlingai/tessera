@@ -108,22 +108,20 @@ pub fn knob_faults() -> Vec<String> {
     }
     for table in KNOB_TABLES.iter() {
         for e in table.entries {
+            let at = format!("{} ({}:{})", table.file, table.kernel, e.name);
             if let Some(chip) = e.chip
                 && !tabled(chip, None)
             {
-                out.push(format!(
-                    "{}:{} chip `{chip}` is outside the platform tables",
-                    table.kernel, e.name
-                ));
+                out.push(format!("{at} chip `{chip}` is outside the platform tables"));
             }
             match find_knob(table.kernel, e.name) {
                 Some(k) if !(k.least..=k.most).contains(&(e.value as u64)) => {
                     out.push(format!(
-                        "{}:{} entry {} is outside {}..={}",
-                        table.kernel, e.name, e.value, k.least, k.most
+                        "{at} entry {} is outside {}..={}",
+                        e.value, k.least, k.most
                     ));
                 }
-                None => out.push(format!("{}:{} entry has no knob", table.kernel, e.name)),
+                None => out.push(format!("{at} entry has no knob")),
                 _ => {}
             }
         }

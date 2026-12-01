@@ -1,4 +1,4 @@
-use super::tuner::{Measure, Reload, Tuner, knob_row, plain_values, prompts, run, values};
+use super::tuner::{Measure, Reload, Tuner, plain_entries, plain_values, prompts, run, values};
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, tuned};
 use serde_json::{Value, json};
@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::turns::{Rules, Turns};
-use tessera_engine::{Engine, KnobRead, Knobs, Norm, Pick, Recipe, Settings, Target};
+use tessera_engine::{
+    Engine, KnobEntry, KnobRead, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
+};
 use tessera_models::decoder::{Config, Swiglu, stepper};
 use tessera_tasks::api::{Finish, Generator, Params, Sink, Step};
 
@@ -132,11 +134,20 @@ fn schema_kinds() {
         (&json!("plain"), &json!(16))
     );
     assert_eq!(find("kv", "grow_percent")["default"], json!(200));
-    let demo = knob_row("demo", "tile", (1, 64), Some(16));
-    assert_eq!(
-        (&demo["kind"], &demo["default"]),
-        (&json!("plain"), &json!(16))
-    );
+    const ENTRY: KnobEntry = KnobEntry {
+        name: "tile",
+        value: 8,
+        rows: Some((1, 4)),
+        chip: Some("sm_100"),
+        fault: "",
+    };
+    let table = KnobTable {
+        kernel: "demo",
+        file: "demo.rs",
+        entries: &[ENTRY],
+    };
+    let want = vec![json!({"value": 8, "rows": [1, 4], "chip": "sm_100"})];
+    assert_eq!(plain_entries(&[table], "demo", "tile"), want);
 }
 
 #[test]
