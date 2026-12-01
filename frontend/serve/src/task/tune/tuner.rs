@@ -17,7 +17,8 @@ use tessera_tasks::api::{Generator, Params, Step, Tune};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ask {
-    recipe: Recipe,
+    /// Recipe fields to replace in the running recipe.
+    recipe: serde_json::Map<String, Value>,
     /// Decode rows to lower. One by default.
     #[serde(default)]
     rows: Option<Rows>,
@@ -184,12 +185,16 @@ impl Tuner {
         lock(&self.reload).done(seconds, error);
     }
 
-    /// The asked recipe, with the running rules and config.
+    /// The running recipe with the asked fields replaced.
     fn read(&self, ask: &[u8]) -> Result<(Recipe, Lowers), String> {
         let ask: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-        let mut recipe = ask.recipe;
-        recipe.settle();
         let now = lock(&self.recipe);
+        let mut fields = serde_json::to_value(&*now).map_err(|e| e.to_string())?;
+        for (key, value) in ask.recipe {
+            fields[key] = value;
+        }
+        let mut recipe: Recipe = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+        recipe.settle();
         recipe.rules = now.rules.clone();
         recipe.config = now.config.clone();
         let lowers = Lowers {

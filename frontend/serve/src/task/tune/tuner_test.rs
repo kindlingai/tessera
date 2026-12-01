@@ -10,12 +10,20 @@ use tessera_models::decoder::{Config, Swiglu, stepper};
 
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
+    tuned_slot().0
+}
+
+/// The same, with the tuner. The running recipe bars `k`.
+fn tuned_slot() -> (Slot, Arc<Tuner>) {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
     let settings = Settings {
         backend: Pick::Cpu,
         ..Settings::default()
     };
-    let recipe = Recipe::default();
+    let recipe = Recipe {
+        barred: vec!["k".into()],
+        ..Recipe::default()
+    };
     let engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
     let rules = Rules {
         budget: None,
@@ -23,8 +31,9 @@ fn slot() -> Slot {
         quantum: 4.0,
     };
     let asker = Turns::new(rules).seat("m", 0, 0).asker();
-    let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (asker, None));
-    tuned(&Arc::new(MockGenerator::default()), Arc::new(tuner))
+    let tuner = Arc::new(Tuner::new("m", &engine, &g, 4, &recipe, (asker, None)));
+    let generator = Arc::new(MockGenerator::default());
+    (tuned(&generator, tuner.clone()), tuner)
 }
 
 /// The status and error text of a recipe with `shape`.
@@ -129,6 +138,18 @@ fn values_resolve() {
     assert_eq!(n3("sm_100"), (json!(3), json!("entry")));
     assert_eq!(n3("sm_121"), (json!(0), json!("unset")));
     assert_eq!(values(&rules, "rocm", &Target::NONE, &knobs), json!([]));
+}
+
+#[test]
+fn apply_keeps_fields() {
+    let (slot, tuner) = tuned_slot();
+    let ask = json!({"recipe": {"shape": [["attn_res:warps", 4]]}});
+    let (status, body) = json(&slot, "/tune/apply", Some(ask.clone()));
+    assert_eq!((status, &body["applying"]), (200, &json!(true)));
+    assert_eq!(json(&slot, "/tune/apply", Some(ask)).0, 400);
+    let recipe = tuner.take().unwrap();
+    assert_eq!(recipe.barred, ["k"]);
+    assert_eq!(recipe.shape.get("attn_res", "warps"), Some(4));
 }
 
 #[test]
