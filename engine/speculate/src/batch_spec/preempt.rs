@@ -4,9 +4,37 @@ use super::{ActiveSeq, BatchMtp, PrefillSeq, admit};
 use crate::batch_dual::BatchDfSeq;
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
+use std::collections::VecDeque;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, Request, Sink};
+use tessera_engine_hooks::{Error, Event, Reason, Request, Sink, VisualPrompt};
 use tessera_lower::Wants;
+
+/// Emits a prefix-reuse event when `skip` rows were kept.
+pub(crate) fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
+    if skip > 0
+        && let Some(cb) = sink
+    {
+        let _ = cb(Event::Kept(skip));
+    }
+}
+
+/// Validates and appends `request` to `waiting`, or finishes at once.
+pub(crate) fn queue_request(
+    waiting: &mut VecDeque<(Request, Sink)>,
+    max_ctx: usize,
+    request: Request,
+    mut sink: Sink,
+) {
+    if request.tokens.is_empty() || request.tokens.len() > max_ctx {
+        sink(Event::Done(Reason::Context));
+        return;
+    }
+    if request.max_tokens == 0 {
+        sink(Event::Done(Reason::Length));
+        return;
+    }
+    waiting.push_back((request, sink));
+}
 
 /// Decoding state preserved while a preempted `ActiveSeq` re-prefills its history.
 pub(crate) struct ResumeState {
@@ -22,12 +50,14 @@ pub(crate) struct ResumeState {
 pub(crate) struct PausedPrefill {
     pub(crate) request: Request,
     pub(crate) sink: Option<Sink>,
+    pub(crate) visual: Option<VisualPrompt>,
 }
 
 /// Preempted active decode waiting for KV pool room to resume.
 pub(crate) struct PausedActive {
     pub(crate) resume: ResumeState,
     pub(crate) sink: Option<Sink>,
+    pub(crate) visual: Option<VisualPrompt>,
 }
 
 impl BatchMtp<'_> {
@@ -35,17 +65,87 @@ impl BatchMtp<'_> {
         !self.paused_active.is_empty() || !self.paused_prefill.is_empty()
     }
 
-    pub(crate) fn retire_slot(&mut self, slot: u32, mut history: Vec<u32>, mtp_valid: usize) {
-        if self.can_reuse() {
+    pub(crate) fn retire_slot(
+        &mut self,
+        slot: u32,
+        mut history: Vec<u32>,
+        mtp_valid: usize,
+    ) -> Option<VisualPrompt> {
+        let visual = if self.can_reuse() {
             let valid = mtp_valid.min(self.core.max_ctx);
+            let cut = self.core.target.slot_visual_cut(slot, history.len());
+            history.truncate(cut);
             self.drafter
                 .spill_kv(self.core.kept.as_ref(), slot, &history, valid);
             history.truncate(valid);
-            self.core.retire(slot, history, None);
+            self.core.retire(slot, history, None)
         } else {
-            self.core.retire(slot, Vec::new(), None);
-        }
+            self.core.retire(slot, Vec::new(), None)
+        };
         self.maybe_shrink_kv_pool();
+        visual
+    }
+
+    /// Runs COW copies and SSD loads after all ranks grow.
+    #[allow(clippy::too_many_arguments)]
+    fn load_restored_mtp(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+        (page, vram, hit, skip): (usize, usize, usize, usize),
+        pages: &[u32],
+        copies: &[tessera_kv::PageCopy],
+    ) -> Result<usize, Error> {
+        let limit = tokens.len().saturating_sub(1);
+        let copy_res: Result<(), Error> = if copies.is_empty() {
+            Ok(())
+        } else {
+            self.core
+                .target
+                .copy_kept_pages(page, copies, None)
+                .and_then(|()| {
+                    if self.drafter.lanes().is_some() {
+                        self.drafter.copy_kept_pages(page, copies)
+                    } else {
+                        Ok(())
+                    }
+                })
+        };
+        if self.core.target.sync_min(usize::from(copy_res.is_ok()))? == 0 {
+            return Err(copy_res.err().unwrap_or(Error::RowPlace));
+        }
+        if let Some(tl) = self.core.target.lanes_mut() {
+            tl.set(slot, pages);
+        }
+        if let Some(dl) = self.drafter.lanes_mut() {
+            dl.set(slot, pages);
+        }
+        let load_res: Result<usize, Error> = (|| {
+            let t_loaded = self
+                .core
+                .target
+                .load_kv_pages(pages, &tokens[..limit], vram, hit)?;
+            if self.drafter.lanes().is_some() {
+                let d_loaded = self.drafter.load_kv_pages(pages, tokens, vram, t_loaded)?;
+                Ok(t_loaded.min(d_loaded))
+            } else {
+                Ok(t_loaded)
+            }
+        })();
+        let vote = match &load_res {
+            Ok(n) => n + 1,
+            Err(_) => 0,
+        };
+        let agreed = self.core.target.sync_min(vote)?;
+        if agreed == 0 {
+            return Err(load_res.err().unwrap_or(Error::RowPlace));
+        }
+        let loaded = agreed - 1;
+        Ok(if loaded > 0 {
+            (vram + loaded) * page
+        } else {
+            skip
+        })
     }
 
     /// Restores target and MTP KV pages past `skip`.
@@ -85,73 +185,57 @@ impl BatchMtp<'_> {
             return Ok(skip);
         }
         let need = (vram + hit) * page;
-        let grown = {
-            let kept = self.core.kept.as_mut().expect("kept");
-            match kept.grow(slot, need) {
-                Ok((_, copies)) => kept.pages(slot).map(|p| (p.to_vec(), copies)),
-                Err(_) => None,
-            }
-        };
-        if self.core.target.sync_min(usize::from(grown.is_some()))? == 0 {
+        let local_fit = usize::from(
+            self.core
+                .kept
+                .as_ref()
+                .is_some_and(|k| k.can_grow(slot, need)),
+        );
+        if self.core.target.sync_min(local_fit)? == 0 {
             return Ok(skip);
         }
-        let (pages, copies) = grown.expect("grown");
-        let local_loaded = (|| -> Result<usize, Error> {
-            if !copies.is_empty() {
-                self.core.target.copy_kept_pages(page, &copies, None)?;
-                self.drafter.copy_kept_pages(page, &copies)?;
+        let grow_res = {
+            let kept = self.core.kept.as_mut().expect("kept");
+            match kept.grow(slot, need) {
+                Ok((_, copies)) => kept
+                    .pages(slot)
+                    .map(|p| (p.to_vec(), copies))
+                    .ok_or(Error::RowPlace),
+                Err(e) => Err(e),
             }
-            let t_loaded = self
-                .core
-                .target
-                .load_kv_pages(&pages, &tokens[..limit], vram, hit)?;
-            if self.drafter.lanes().is_some() {
-                let d_loaded = self.drafter.load_kv_pages(&pages, tokens, vram, t_loaded)?;
-                Ok(t_loaded.min(d_loaded))
-            } else {
-                Ok(t_loaded)
-            }
-        })()
-        .unwrap_or(0);
-        let loaded = self.core.target.sync_min(local_loaded)?;
-        if let Some(tl) = self.core.target.lanes_mut() {
-            tl.set(slot, &pages);
+        };
+        if self.core.target.sync_min(usize::from(grow_res.is_ok()))? == 0 {
+            return Err(grow_res.err().unwrap_or(Error::RowPlace));
         }
-        if let Some(dl) = self.drafter.lanes_mut() {
-            dl.set(slot, &pages);
-        }
-        Ok(if loaded > 0 {
-            (vram + loaded) * page
-        } else {
-            skip
-        })
+        let (pages, copies) = grow_res.expect("grow ok");
+        self.load_restored_mtp(slot, tokens, (page, vram, hit, skip), &pages, &copies)
     }
 
     pub(crate) fn pause_prefill_seq(&mut self, seq: PrefillSeq) {
-        debug_assert!(!self.core.target.has_slot_visual(seq.slot));
         if let Some(resume) = seq.resumed {
             let hist = resume.history.clone();
-            self.retire_slot(seq.slot, hist, seq.mtp_valid);
+            let visual = self.retire_slot(seq.slot, hist, seq.mtp_valid);
             self.paused_active.push_front(PausedActive {
                 resume,
                 sink: seq.sink,
+                visual,
             });
         } else {
             let valid = seq.mtp_valid.min(seq.request.tokens.len());
             let hist = seq.request.tokens[..valid.saturating_add(1).min(seq.request.tokens.len())]
                 .to_vec();
-            self.retire_slot(seq.slot, hist, valid);
+            let visual = self.retire_slot(seq.slot, hist, valid);
             self.paused_prefill.push_front(PausedPrefill {
                 request: seq.request,
                 sink: seq.sink,
+                visual,
             });
         }
     }
 
     pub(super) fn pause_active_seq(&mut self, seq: ActiveSeq) {
-        debug_assert!(!self.core.target.has_slot_visual(seq.slot));
         let hist = seq.history.clone();
-        self.retire_slot(seq.slot, hist, seq.mtp_valid);
+        let visual = self.retire_slot(seq.slot, hist, seq.mtp_valid);
         self.paused_active.push_front(PausedActive {
             resume: ResumeState {
                 request: seq.request,
@@ -162,26 +246,28 @@ impl BatchMtp<'_> {
                 sampler: seq.sampler,
             },
             sink: seq.sink,
+            visual,
         });
     }
 
     pub(crate) fn preempt_other(&mut self, allow_active_last: bool) -> bool {
-        if let Some(idx) = self
-            .prefilling
-            .iter()
-            .rposition(|s| !self.core.target.has_slot_visual(s.slot))
-        {
+        if !self.prefilling.is_empty() {
+            let idx = self
+                .prefilling
+                .iter()
+                .rposition(|s| !self.core.target.has_slot_visual(s.slot))
+                .unwrap_or(self.prefilling.len() - 1);
             let victim = self.prefilling.remove(idx).expect("prefill victim");
             self.pause_prefill_seq(victim);
             return true;
         }
         let min_keep = usize::from(!allow_active_last);
-        if self.active.len() > min_keep
-            && let Some(idx) = self
+        if self.active.len() > min_keep {
+            let idx = self
                 .active
                 .iter()
                 .rposition(|s| !self.core.target.has_slot_visual(s.slot))
-        {
+                .unwrap_or(self.active.len() - 1);
             let victim = self.active.remove(idx);
             self.pause_active_seq(victim);
             return true;
@@ -266,12 +352,14 @@ impl BatchMtp<'_> {
         let can_reuse = self.can_reuse();
         while let Some(front) = self.paused_active.front() {
             let tokens = front.resume.history.clone();
-            let Some((slot, skip)) = self.try_admit_paused(&tokens, can_reuse) else {
+            let reuse_req = can_reuse && front.visual.is_none();
+            let Some((slot, skip)) = self.try_admit_paused(&tokens, reuse_req) else {
                 return Ok(());
             };
             let paused = self.paused_active.pop_front().expect("paused active");
+            self.core.target.set_slot_visual_local(slot, paused.visual);
             let skip = self
-                .restore_store_mtp(slot, &paused.resume.history, skip, can_reuse)?
+                .restore_store_mtp(slot, &paused.resume.history, skip, reuse_req)?
                 .min(paused.resume.start);
             if skip >= paused.resume.start {
                 self.finish_resumed(slot, paused.resume, paused.sink, Vec::new());
@@ -292,11 +380,13 @@ impl BatchMtp<'_> {
         }
         while let Some(front) = self.paused_prefill.front() {
             let tokens = front.request.tokens.clone();
-            let Some((slot, skip)) = self.try_admit_paused(&tokens, can_reuse) else {
+            let reuse_req = can_reuse && front.visual.is_none();
+            let Some((slot, skip)) = self.try_admit_paused(&tokens, reuse_req) else {
                 return Ok(());
             };
             let paused = self.paused_prefill.pop_front().expect("paused prefill");
-            let skip = self.restore_store_mtp(slot, &paused.request.tokens, skip, can_reuse)?;
+            self.core.target.set_slot_visual_local(slot, paused.visual);
+            let skip = self.restore_store_mtp(slot, &paused.request.tokens, skip, reuse_req)?;
             self.prefilling.push_back(PrefillSeq {
                 slot,
                 request: paused.request,

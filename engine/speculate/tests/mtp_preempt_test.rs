@@ -363,8 +363,7 @@ fn dual_preempt_resume() {
     }
 }
 
-#[test]
-fn visual_skip_preempt() {
+fn visual_fixture() -> (Recipe, usize, usize, Graph, Graph, Vec<u32>, VisualPrompt) {
     let (paged, page, ctx) = tight_paged(2, 3);
     let mut t_cfg = mla_cfg(true, 16);
     t_cfg.stack.max_seqs = 2;
@@ -373,11 +372,7 @@ fn visual_skip_preempt() {
     let hidden = t_cfg.stack.hidden as usize;
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
     let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
-    let t_w = weights(&t_graph, &mut Noise(263));
-    let settings = host_settings();
-
     let p_vis: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 3 + 1) % 16).collect();
-    let p_txt: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 5 + 2) % 16).collect();
     let emb: Vec<f32> = (0..2 * hidden)
         .map(|i| f32::from(Bf16::from(((i % 13) as f32 - 6.0) * 0.1)))
         .collect();
@@ -393,6 +388,15 @@ fn visual_skip_preempt() {
         embeddings: emb,
         hidden,
     };
+    (paged, page, ctx, t_graph, m_graph, p_vis, vis)
+}
+
+#[test]
+fn visual_skip_preempt() {
+    let (paged, page, ctx, t_graph, m_graph, p_vis, vis) = visual_fixture();
+    let p_txt: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 5 + 2) % 16).collect();
+    let t_w = weights(&t_graph, &mut Noise(263));
+    let settings = host_settings();
     let mk_vis = || {
         let mut r = req(&p_vis, 8);
         r.visual = Some(vis.clone());
@@ -418,4 +422,103 @@ fn visual_skip_preempt() {
             assert_eq!(collect_ids(&rx1.try_iter().collect::<Vec<_>>()), want_txt);
         },
     );
+}
+
+fn count_kv_files(dir: &std::path::Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut n = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            n += count_kv_files(&p);
+        } else if p.extension().is_some_and(|e| e == "kv") {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn two_visual_preempt() {
+    let (paged, page, ctx, t_graph, m_graph, p_vis, vis) = visual_fixture();
+    let t_w = weights(&t_graph, &mut Noise(263));
+    let settings = host_settings();
+    let mk_vis = || {
+        let mut r = req(&p_vis, 8);
+        r.visual = Some(vis.clone());
+        r
+    };
+
+    let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
+    let want_vis = gen_ids(&mut baseline, mk_vis());
+    let want_txt_same = gen_ids(&mut baseline, req(&p_vis, 8));
+
+    let tmp = tessera_testkit::scratch(&format!("{}-mtp-two-vis", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mk_cfg = |sub: &str| {
+        let dir = tmp.join(sub);
+        let spec = format!("ssd:{},size=64M,persist=off,keep=all", dir.display());
+        tessera_kv::KvConfig::parse_all(&[spec], None).unwrap()
+    };
+    let (tk, mk) = (mk_cfg("target"), mk_cfg("mtp"));
+
+    run_tp_preempt(
+        (t_graph, m_graph, ctx, page / 2 + 1),
+        (&paged, &settings),
+        (263, 269),
+        Some((&tk, &mk)),
+        |batch| {
+            let (tx0, rx0) = std::sync::mpsc::channel();
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            batch.submit(mk_vis(), Box::new(move |e| tx0.send(e).is_ok()));
+            batch.submit(mk_vis(), Box::new(move |e| tx1.send(e).is_ok()));
+            while batch.step().unwrap() {}
+            assert_eq!(collect_ids(&rx0.try_iter().collect::<Vec<_>>()), want_vis);
+            assert_eq!(collect_ids(&rx1.try_iter().collect::<Vec<_>>()), want_vis);
+            // Neither target nor MTP companion may spill visual-derived pages.
+            assert_eq!(count_kv_files(&tmp.join("target")), 0);
+            assert_eq!(count_kv_files(&tmp.join("mtp")), 0);
+            // A later text prompt with the same prefix stays clean.
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            batch.submit(req(&p_vis, 8), Box::new(move |e| tx2.send(e).is_ok()));
+            while batch.step().unwrap() {}
+            assert_eq!(
+                collect_ids(&rx2.try_iter().collect::<Vec<_>>()),
+                want_txt_same
+            );
+        },
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn atomic_batch_grow() {
+    use tessera_engine_hooks::{Error, Kept, Row};
+    let mut kept = Kept::paged(2, 16, 3, 4);
+    let (a, _) = kept.admit(&[1; 4], 0).unwrap();
+    let (b, _) = kept.admit(&[2; 4], 0).unwrap();
+    let row = |slot, position| Row {
+        slot,
+        position,
+        token: 1,
+    };
+    let mut lanes = vec![Vec::<u32>::new(); 2];
+    kept.grow_rows_with(&[row(a, 3), row(b, 3)], |s, p| {
+        lanes[s as usize] = p.to_vec();
+    })
+    .unwrap();
+    let err = kept
+        .grow_rows_with(&[row(a, 4), row(b, 4)], |s, p| {
+            lanes[s as usize] = p.to_vec();
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Kept(tessera_kv::Error::NoRoom(_))));
+    assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
+    kept.finish(b, vec![]);
+    kept.grow_rows_with(&[row(a, 4)], |s, p| lanes[s as usize] = p.to_vec())
+        .unwrap();
+    assert_eq!(kept.pages(a).unwrap().len(), 2);
+    assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
 }

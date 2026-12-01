@@ -606,6 +606,14 @@ impl Hooks for Engine {
         Engine::set_slot_visual(self, slot, visual);
     }
 
+    fn set_slot_visual_local(&mut self, slot: u32, visual: Option<crate::VisualPrompt>) {
+        Engine::set_slot_visual_local(self, slot, visual);
+    }
+
+    fn take_slot_visual_local(&mut self, slot: u32) -> Option<crate::VisualPrompt> {
+        Engine::take_slot_visual_local(self, slot)
+    }
+
     fn clear_slot_visual_local(&mut self, slot: u32) {
         Engine::clear_slot_visual_local(self, slot);
     }

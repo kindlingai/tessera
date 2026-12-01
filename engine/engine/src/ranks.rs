@@ -151,11 +151,23 @@ impl Engine {
         }
     }
 
+    /// Sets or clears visual embeddings for `slot` locally without broadcast.
+    pub(crate) fn set_slot_visual_local(&mut self, slot: u32, visual: Option<VisualPrompt>) {
+        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
+            *cell = visual;
+        }
+    }
+
+    /// Removes and returns visual embeddings for `slot` locally without broadcast.
+    pub(crate) fn take_slot_visual_local(&mut self, slot: u32) -> Option<VisualPrompt> {
+        self.slot_visual
+            .get_mut(slot as usize)
+            .and_then(Option::take)
+    }
+
     /// Clears visual embeddings for `slot` locally without broadcast.
     pub(crate) fn clear_slot_visual_local(&mut self, slot: u32) {
-        if let Some(cell) = self.slot_visual.get_mut(slot as usize) {
-            *cell = None;
-        }
+        self.set_slot_visual_local(slot, None);
     }
 
     /// Whether `slot` currently holds a visual prompt.

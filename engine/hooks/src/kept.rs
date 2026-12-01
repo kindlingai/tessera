@@ -388,6 +388,9 @@ impl Kept {
 
     /// Grows each slot once, returning old lengths and copies.
     fn grow_peaks(&mut self, rows: &[crate::Row]) -> Result<Grown, Error> {
+        if self.laned.is_none() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut peaks: Vec<(u32, usize)> = Vec::new();
         for r in rows {
             let need = r.position as usize + 1;
@@ -399,6 +402,16 @@ impl Kept {
                 peaks.push((r.slot, need));
             }
         }
+        let mut asks = Vec::with_capacity(peaks.len());
+        for &(slot, need) in &peaks {
+            let run = self
+                .runs
+                .get(slot as usize)
+                .and_then(|r| *r)
+                .ok_or(Error::RowPlace)?;
+            asks.push((run, need));
+        }
+        self.pool.widen_all(&asks)?;
         let mut grown_slots = Vec::new();
         let mut copies = Vec::new();
         for (slot, need) in peaks {
@@ -521,6 +534,17 @@ impl Kept {
             }
         }
         priority
+    }
+
+    /// Whether `slot` can grow to `rows` without exceeding pool room.
+    pub fn can_grow(&self, slot: u32, rows: usize) -> bool {
+        if self.laned.is_none() {
+            return true;
+        }
+        let Some(run) = self.runs.get(slot as usize).and_then(|r| *r) else {
+            return false;
+        };
+        self.pool.can_widen(run, rows)
     }
 
     /// Paged: the slot's pages if changed, and COW copies.

@@ -330,6 +330,12 @@ pub trait Hooks {
     fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
     /// Sets or clears visual embeddings for `slot` across ranks.
     fn set_slot_visual(&mut self, _slot: u32, _visual: Option<VisualPrompt>) {}
+    /// Sets visual embeddings for `slot` on this rank only.
+    fn set_slot_visual_local(&mut self, _slot: u32, _visual: Option<VisualPrompt>) {}
+    /// Takes visual embeddings for `slot` on this rank only.
+    fn take_slot_visual_local(&mut self, _slot: u32) -> Option<VisualPrompt> {
+        None
+    }
     /// Clears visual embeddings for `slot` on this rank only.
     fn clear_slot_visual_local(&mut self, _slot: u32) {}
     /// Whether `slot` currently holds a visual prompt.

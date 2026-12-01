@@ -196,7 +196,8 @@ impl BatchMtp<'_> {
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => {
                     let paused_packed = packed
                         .iter()
-                        .rposition(|s| !self.core.target.has_slot_visual(s.seq.slot));
+                        .rposition(|s| !self.core.target.has_slot_visual(s.seq.slot))
+                        .or_else(|| (!packed.is_empty()).then(|| packed.len() - 1));
                     if let Some(idx) = paused_packed
                         && (packed.len() > 1 || !self.active.is_empty())
                     {

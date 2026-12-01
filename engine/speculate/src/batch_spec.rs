@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, take};
-use tessera_engine_hooks::{Error, Event, Hooks, Reason, Request, Row, TapsBuf, TapsIn, VerifyOut};
+use tessera_engine_hooks::{
+    Error, Event, Hooks, Reason, Request, Row, TapsBuf, TapsIn, VerifyOut, VisualPrompt,
+};
 use tessera_lower::Wants;
 
 pub(crate) mod admit;
@@ -26,6 +28,7 @@ mod mode_test;
 mod preempt;
 mod wire;
 use preempt::{PausedActive, PausedPrefill, ResumeState};
+pub(crate) use preempt::{notify_kept, queue_request};
 pub(crate) use wire::{RoundHost, drive_follow, drive_step};
 
 /// Prompt snapshot length and peak rows of a kept tail.
@@ -105,14 +108,19 @@ impl<'a> BatchCore<'a> {
     }
 
     /// Frees `slot`, or keeps its tail when `exact` is set.
-    pub(crate) fn retire(&mut self, slot: u32, mut history: Vec<u32>, exact: Option<Snap>) {
+    pub(crate) fn retire(
+        &mut self,
+        slot: u32,
+        mut history: Vec<u32>,
+        exact: Option<Snap>,
+    ) -> Option<VisualPrompt> {
         let cut = self.target.slot_visual_cut(slot, history.len());
         if exact.is_some() && cut < history.len() {
             history.clear();
         } else {
             history.truncate(cut);
         }
-        self.target.clear_slot_visual_local(slot);
+        let visual = self.target.take_slot_visual_local(slot);
         if exact.is_none() && !self.target.stateful() {
             self.target
                 .spill_kv(self.kept.as_ref(), slot, &history, false);
@@ -122,6 +130,7 @@ impl<'a> BatchCore<'a> {
             (Some(kept), None) => kept.finish(slot, history),
             (None, _) => self.free.push(slot),
         }
+        visual
     }
 
     /// Expands the target paged KV pool when `front_len` needs headroom.
@@ -281,33 +290,6 @@ pub(crate) fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> u
         len = n - 1 - pos;
     }
     len
-}
-
-/// Emits a prefix-reuse event when `skip` rows were kept.
-pub(crate) fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
-    if skip > 0
-        && let Some(cb) = sink
-    {
-        let _ = cb(Event::Kept(skip));
-    }
-}
-
-/// Validates and appends `request` to `waiting`, or finishes at once.
-pub(crate) fn queue_request(
-    waiting: &mut VecDeque<(Request, Sink)>,
-    max_ctx: usize,
-    request: Request,
-    mut sink: Sink,
-) {
-    if request.tokens.is_empty() || request.tokens.len() > max_ctx {
-        sink(Event::Done(Reason::Context));
-        return;
-    }
-    if request.max_tokens == 0 {
-        sink(Event::Done(Reason::Length));
-        return;
-    }
-    waiting.push_back((request, sink));
 }
 
 /// One active request decoded inside a shared speculative batch.
@@ -601,9 +583,11 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
         if self.active.iter().any(|s| s.cancelled) || self.has_paused() {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let can_reuse = self.can_reuse();
-        let paged = self.core.target.lanes().is_some();
+        let (mut out, can_reuse, paged) = (
+            Vec::new(),
+            self.can_reuse(),
+            self.core.target.lanes().is_some(),
+        );
         while let Some((front_len, front_vis)) = self
             .core
             .waiting
@@ -764,9 +748,7 @@ impl BatchMtp<'_> {
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
                     continue;
                 }
-                Err(Error::Kept(tessera_kv::Error::NoRoom(_)))
-                    if !self.active.is_empty() && !self.core.target.has_slot_visual(seq.slot) =>
-                {
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if !self.active.is_empty() => {
                     self.pause_prefill_seq(seq);
                     return Ok(());
                 }
