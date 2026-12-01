@@ -627,11 +627,11 @@ TESSERA_FN void picked_epilogue(float sm_out[128], float a0, float a1, const flo
 
 #if defined(TESSERA_HIP)
 
-// Decodes one 16x16 tile into an RDNA WMMA fragment.
+// Decodes the staged tile `tw` into an RDNA WMMA fragment.
 template <u32 K, u32 BOOK>
-TESSERA_FN f16x16 decode_tile_hip(u32 raw, const word_map& wm, u32 lane, u32* w_lds) {
+TESSERA_FN f16x16 decode_tile_hip(const u32* tw, const word_map& wm, u32 lane, u32* w_lds) {
     u32 fa[4];
-    decode_word<K, BOOK>(raw, wm, fa);
+    decode_tile<K, BOOK>(tw, wm, fa);
     u32 g = lane >> 2u, p = lane & 3u;
     w_lds[g * 12u + p] = fa[0];
     w_lds[(g + 8u) * 12u + p] = fa[1];
