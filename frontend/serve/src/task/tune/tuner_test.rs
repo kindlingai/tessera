@@ -126,9 +126,15 @@ fn schema_kinds() {
         (&plain["kind"], &plain["default"]),
         (&json!("plain"), &Value::Null)
     );
-    let with_def = knob_row("demo", "tile", (1, 64), Some(16));
+    let with_def = find("listed_split", "row_cap");
     assert_eq!(
         (&with_def["kind"], &with_def["default"]),
+        (&json!("plain"), &json!(16))
+    );
+    assert_eq!(find("kv", "grow_percent")["default"], json!(200));
+    let demo = knob_row("demo", "tile", (1, 64), Some(16));
+    assert_eq!(
+        (&demo["kind"], &demo["default"]),
         (&json!("plain"), &json!(16))
     );
 }

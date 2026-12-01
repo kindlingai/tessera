@@ -10,7 +10,7 @@ use std::time::Instant;
 use tessera_engine::turns::Asker;
 use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
 use tessera_engine::{
-    BASES, KnobEntry, KnobRead, Knobs, LAYOUTS, MODULES, Recipe, Report, SITES, Target,
+    BASES, KNOB_TABLES, KnobEntry, KnobRead, Knobs, LAYOUTS, MODULES, Recipe, Report, SITES, Target,
 };
 use tessera_engine::{form, labels, layers};
 use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
@@ -460,6 +460,14 @@ pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Opt
     let Some((base, d)) = held else {
         row["kind"] = json!("plain");
         row["default"] = json!(default);
+        let entries: Vec<Value> = KNOB_TABLES
+            .iter()
+            .filter(|t| t.kernel == kernel)
+            .flat_map(|t| entries_of(t.entries, name))
+            .collect();
+        if !entries.is_empty() {
+            row["entries"] = json!(entries);
+        }
         return row;
     };
     let mut files = Vec::new();
