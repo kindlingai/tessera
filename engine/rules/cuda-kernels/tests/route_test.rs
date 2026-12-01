@@ -398,6 +398,15 @@ fn check_selection(backend: &str, arch: &str, prefix: &str) {
             assert!(matches!(shape, Shape::Grid { threads: t, .. } if t == threads));
         }
     }
+    if prefix == "cuda" {
+        // Wave512 row stride reads runtime blockDim, safe across overrides.
+        let plan = lower(&topk_graph(512, 8), 0, &[(Rows, 8)], &dev).unwrap();
+        let Source::Fixed { text, .. } = plan.steps[0].kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let src = text[tessera_lower::Backend::Cuda];
+        assert!(src.contains("blockIdx.x * (blockDim.x >> 5u) + warp"));
+    }
     let big = lower(&topk_graph(4096, 8), 0, &[(Rows, 2)], &dev).unwrap();
     assert!(
         big.steps.iter().all(|s| s.kernel.name() != topk_name),

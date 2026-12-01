@@ -199,9 +199,12 @@ extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave_bf16
         bias_bf16, route_mode, write_ids);
 }
 
+// Safe launch bound across wave512_warps 1..=8 (max 256 threads).
+constexpr u32 ROUTE_WAVE512_MAX_WARPS = ROUTE_WAVE512_WARPS > 8u ? ROUTE_WAVE512_WARPS : 8u;
+
 // Register-resident 1-wave/row router for 256 < width <= 512.
-extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_WARPS * TESSERA_LANES) void rocm_route_wave512(
-    ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_MAX_WARPS * TESSERA_LANES, 1) void
+rocm_route_wave512(ROUTE_PARAMS) {
     u32 scores_bf16 = (route_mode >> 8u) & 1u;
     u32 out_bf16 = (route_mode >> 9u) & 1u;
     u32 add_bf16 = (route_mode >> 10u) & 1u;
@@ -210,7 +213,7 @@ extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_WARPS * TESSERA_LANES) voi
 
     u32 warp = threadIdx.x >> 5u;
     u32 lane = threadIdx.x & 31u;
-    u32 row = blockIdx.x * ROUTE_WAVE512_WARPS + warp;
+    u32 row = blockIdx.x * (blockDim.x >> 5u) + warp;
     if (row >= rows) return;
 
     float neg_inf = route_neg_inf();
