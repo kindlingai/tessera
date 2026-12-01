@@ -2,7 +2,7 @@
 
 use crate::slots::slot_scan;
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, Stage};
+use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Read, Shape, Step,
@@ -123,10 +123,17 @@ slot_scan!(
     },
     write: {
         let mut val = last;
-        if post != 0 {
-            val = (x[at] + last) * scale;
-            if post == 2 {
+        if post == 3 || post == 4 {
+            val = last / (1.0f32 + exp(-last));
+            if post == 3 {
                 val += res[at];
+            }
+        } else {
+            if post != 0 {
+                val = (x[at] + last) * scale;
+                if post == 2 {
+                    val += res[at];
+                }
             }
         }
         out[at] = val;
@@ -182,10 +189,17 @@ fn close_span(
             sum += w[wc as u64 * taps as u64 + j as u64]
                 * lg.val[((taps - 1 - j) * dilation) as usize];
         }
-        if post != 0 {
-            sum = (x[gid() as u64] + sum) * scale;
-            if post == 2 {
+        if post == 3 || post == 4 {
+            sum = sum / (1.0f32 + exp(-sum));
+            if post == 3 {
                 sum += res[gid() as u64];
+            }
+        } else {
+            if post != 0 {
+                sum = (x[gid() as u64] + sum) * scale;
+                if post == 2 {
+                    sum += res[gid() as u64];
+                }
             }
         }
         out[gid() as u64] = sum;
@@ -428,7 +442,7 @@ fn rows_load(k: &ConvRows, _: usize) -> Option<Load> {
         },
         k.w_form.bytes(w_elems) as f64,
     ];
-    if k.post == 2 {
+    if k.post == 2 || k.post == 3 {
         reads.push(row_bytes);
     }
     let (threads, trips) = if k.span {
@@ -455,7 +469,7 @@ fn rows_load(k: &ConvRows, _: usize) -> Option<Load> {
 fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
     let jobs = k.seqs * k.width;
     let rows = k.keeping.rows(k.rows);
-    let res = if k.post == 2 {
+    let res = if k.post == 2 || k.post == 3 {
         step.read(4)
     } else {
         step.read(0)
@@ -504,17 +518,21 @@ pub(crate) struct Site {
     pub(crate) res: Option<T>,
 }
 
+fn is_f32_or_bf16(name: &str) -> bool {
+    matches!(name, "f32" | "bf16")
+}
+
 /// Unpacks `(x + conv(x)) * scale` on a stateful conv.
 fn scaled_conv(tree: &Tree, at: T) -> Option<(T, f32)> {
     let node = tree.node(at);
     let Term::Stage(Stage::Scale(scale)) = node.term else {
         return None;
     };
-    if node.form.name() != "f32" {
+    if !is_f32_or_bf16(node.form.name()) {
         return None;
     }
     let add = node.args[0];
-    if tree.node(add).form.name() != "f32" {
+    if !is_f32_or_bf16(tree.node(add).form.name()) {
         return None;
     }
     let [left, right] = *tree.inner(add, &Term::Stage(Stage::Add))? else {
@@ -532,13 +550,50 @@ fn scaled_conv(tree: &Tree, at: T) -> Option<(T, f32)> {
     None
 }
 
-/// Matches plain conv, scaled skip conv, or residual add.
+/// Unpacks `silu(conv)` (peeling an optional reshape) on a stateful conv.
+fn silu_conv(tree: &Tree, at: T, allow_root: bool) -> Option<T> {
+    let mut cur = at;
+    while let Term::Op(Op::View(View::Reshape(_))) = tree.node(cur).term {
+        if (!allow_root || cur != at) && tree.root(cur) {
+            return None;
+        }
+        cur = tree.node(cur).args[0];
+    }
+    if (!allow_root || cur != at) && tree.root(cur) {
+        return None;
+    }
+    let sn = tree.node(cur);
+    if sn.term != Term::Stage(Stage::Act(Act::Silu)) || !is_f32_or_bf16(sn.form.name()) {
+        return None;
+    }
+    let cid = sn.args[0];
+    if !is_f32_or_bf16(tree.node(cid).form.name()) {
+        return None;
+    }
+    let Term::Op(Op::Conv(c)) = tree.node(cid).term else {
+        return None;
+    };
+    c.state.is_some().then_some(cid)
+}
+
+/// Matches conv, skip conv, silu conv, or residual add.
 pub(crate) fn match_site(tree: &Tree, at: T) -> Option<Site> {
     let node = tree.node(at);
     if matches!(node.term, Term::Op(Op::Conv(_))) {
         return Some(Site {
             conv: at,
             post: 0,
+            scale: 1.0,
+            res: None,
+        });
+    }
+    if node.term == Term::Stage(Stage::Act(Act::Silu))
+        && is_f32_or_bf16(node.form.name())
+        && let Some(conv) = silu_conv(tree, at, true)
+    {
+        return Some(Site {
+            conv,
+            post: 4,
             scale: 1.0,
             res: None,
         });
@@ -551,7 +606,7 @@ pub(crate) fn match_site(tree: &Tree, at: T) -> Option<Site> {
             res: None,
         });
     }
-    if node.term != Term::Stage(Stage::Add) || node.form.name() != "f32" {
+    if node.term != Term::Stage(Stage::Add) || !is_f32_or_bf16(node.form.name()) {
         return None;
     }
     let [left, right] = node.args[..] else {
@@ -562,7 +617,7 @@ pub(crate) fn match_site(tree: &Tree, at: T) -> Option<Site> {
             continue;
         }
         let rn = tree.node(res);
-        if rn.form.name() != "f32" || rn.shape != node.shape || rn.extents != node.extents {
+        if !is_f32_or_bf16(rn.form.name()) || rn.shape != node.shape || rn.extents != node.extents {
             continue;
         }
         if let Some((conv, scale)) = scaled_conv(tree, inner)
@@ -572,6 +627,17 @@ pub(crate) fn match_site(tree: &Tree, at: T) -> Option<Site> {
                 conv,
                 post: 2,
                 scale,
+                res: Some(res),
+            });
+        }
+        if let Some(conv) = silu_conv(tree, inner, false)
+            && res != conv
+            && tree.elements(conv) == tree.elements(at)
+        {
+            return Some(Site {
+                conv,
+                post: 3,
+                scale: 1.0,
                 res: Some(res),
             });
         }
@@ -604,7 +670,12 @@ fn rows_drafts(tree: &Tree, at: T, span: bool) -> Option<Vec<Draft>> {
         if span && rows.most() < SPAN_ROWS {
             return None;
         }
-        if site.post != 0 && (node.form.name() != "f32" || tree.node(x).form.name() != "f32") {
+        if site.post != 0
+            && (node.form.name() != "f32"
+                || tree.node(at).form.name() != "f32"
+                || tree.node(x).form.name() != "f32"
+                || site.res.is_some_and(|r| tree.node(r).form.name() != "f32"))
+        {
             return None;
         }
         let width = *node.shape.last()?;
