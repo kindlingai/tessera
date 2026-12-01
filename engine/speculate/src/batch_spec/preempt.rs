@@ -114,12 +114,6 @@ impl BatchMtp<'_> {
         if self.core.target.sync_min(usize::from(copy_res.is_ok()))? == 0 {
             return Err(copy_res.err().unwrap_or(Error::RowPlace));
         }
-        if let Some(tl) = self.core.target.lanes_mut() {
-            tl.set(slot, pages);
-        }
-        if let Some(dl) = self.drafter.lanes_mut() {
-            dl.set(slot, pages);
-        }
         let load_res: Result<usize, Error> = (|| {
             let t_loaded = self
                 .core
@@ -139,6 +133,12 @@ impl BatchMtp<'_> {
         let agreed = self.core.target.sync_min(vote)?;
         if agreed == 0 {
             return Err(load_res.err().unwrap_or(Error::RowPlace));
+        }
+        if let Some(tl) = self.core.target.lanes_mut() {
+            tl.set(slot, pages);
+        }
+        if let Some(dl) = self.drafter.lanes_mut() {
+            dl.set(slot, pages);
         }
         let loaded = agreed - 1;
         Ok(if loaded > 0 {

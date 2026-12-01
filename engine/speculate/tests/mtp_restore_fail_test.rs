@@ -292,7 +292,7 @@ fn run_fault_case(fault: Fault, tag: &str) {
         mk.clone(),
     );
     let (armed_f, hits_f) = (Arc::clone(&armed), Arc::clone(&hits));
-    let follower = std::thread::spawn(move || -> Result<(), Error> {
+    let follower = std::thread::spawn(move || -> (Result<(), Error>, bool, bool) {
         let (mut te, mut dr) = open_pair(
             (tg_f, mg_f, ctx),
             (&r_f, &s_f),
@@ -300,17 +300,22 @@ fn run_fault_case(fault: Fault, tag: &str) {
             Box::new(s1),
             Box::new(c1),
         );
-        let mut wrapped = FaultHooks {
-            inner: &mut te,
-            fault,
-            armed: armed_f,
-            hits: hits_f,
+        let res = {
+            let mut wrapped = FaultHooks {
+                inner: &mut te,
+                fault,
+                armed: armed_f,
+                hits: hits_f,
+            };
+            let mut fb = BatchMtp::new(&mut wrapped, &mut dr, 2)
+                .unwrap()
+                .with_prefill_chunk(page + 3);
+            fb.reuse();
+            fb.follow()
         };
-        let mut fb = BatchMtp::new(&mut wrapped, &mut dr, 2)
-            .unwrap()
-            .with_prefill_chunk(page + 3);
-        fb.reuse();
-        fb.follow()
+        let t_clean = te.lanes().is_some_and(|l| l.pending().is_empty());
+        let d_clean = dr.lanes().is_some_and(|l| l.pending().is_empty());
+        (res, t_clean, d_clean)
     });
 
     let (mut target, mut drafter) = open_pair(
@@ -349,13 +354,20 @@ fn run_fault_case(fault: Fault, tag: &str) {
     if lead_res.is_ok() {
         target.dismiss().unwrap();
     }
-    let follow_res = follower.join().unwrap();
+    let t_clean = target.lanes().is_some_and(|l| l.pending().is_empty());
+    let d_clean = drafter.lanes().is_some_and(|l| l.pending().is_empty());
+    let (follow_res, ft_clean, fd_clean) = follower.join().unwrap();
     assert!(hits.load(Ordering::SeqCst) >= 1, "{tag}: fault not hit");
 
     match fault {
         Fault::CopyErr | Fault::LoadErr => {
             assert!(lead_res.is_err(), "{tag}: lead must abort on {tag}");
             assert!(follow_res.is_err(), "{tag}: follower must abort on {tag}");
+            assert!(t_clean && d_clean, "{tag}: lead lanes must stay clean");
+            assert!(
+                ft_clean && fd_clean,
+                "{tag}: follower lanes must stay clean"
+            );
         }
         Fault::LoadMiss => {
             lead_res.unwrap();

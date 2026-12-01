@@ -160,7 +160,8 @@ impl MtpDrafter {
         self.hidden
     }
 
-    pub(crate) fn lanes(&self) -> Option<&Lanes> {
+    /// Read-only access to the drafter's paged KV map.
+    pub fn lanes(&self) -> Option<&Lanes> {
         self.core.lanes.as_ref()
     }
 
