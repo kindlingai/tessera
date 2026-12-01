@@ -249,12 +249,31 @@ fn numerics(op: &Op, n: Option<&Numerics>) -> Result<(), TypeError> {
 fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
     elements(dims, &t.shape)?;
     match t.placement {
-        Placement::Split { axis } => {
+        Placement::Split { axis, groups } => {
             need((axis as usize) < t.rank(), ErrorKind::Placement, || {
                 format!("split axis {axis} is outside {}", t.shape)
             })?;
+            if groups > 0
+                && let Some(whole) = crate::infer::poly(dims, &t.shape.0[axis as usize])?.as_const()
+            {
+                need(
+                    whole.is_multiple_of(u64::from(groups)),
+                    ErrorKind::Placement,
+                    || {
+                        format!(
+                            "split axis {axis} of {} does not divide by {groups}",
+                            t.shape
+                        )
+                    },
+                )?;
+            }
         }
-        Placement::Group { axis, tp, outer } => {
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
             need(tp > 1, ErrorKind::Placement, || {
                 format!("group tp {tp} must exceed 1")
             })?;
@@ -266,6 +285,20 @@ fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
                 ErrorKind::Placement,
                 || "2D group split needs inner axis > 0".into(),
             )?;
+            if groups > 0
+                && let Some(whole) = crate::infer::poly(dims, &t.shape.0[axis as usize])?.as_const()
+            {
+                need(
+                    whole.is_multiple_of(u64::from(groups)),
+                    ErrorKind::Placement,
+                    || {
+                        format!(
+                            "group axis {axis} of {} does not divide by {groups}",
+                            t.shape
+                        )
+                    },
+                )?;
+            }
         }
         _ => {}
     }
