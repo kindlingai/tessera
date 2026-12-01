@@ -474,9 +474,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         &mut self,
         sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<Vec<Reload>, Error> {
-        let Some(files) = self.overrides.as_ref() else {
+        if !self.overrides.as_mut().is_some_and(|f| f.stale()) {
             return Ok(Vec::new());
-        };
+        }
+        let files = self.overrides.as_ref().expect("checked above");
         let plan = &self.base.plan;
         let mut pending = Vec::new();
         for (entry, step) in &self.entries {
@@ -547,6 +548,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 reloads.push(reload);
             }
         }
+        files.settle();
         if changed {
             self.apply();
             self.attrs = kernels::step_attrs(

@@ -56,6 +56,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.kernels = cached.kernels;
         self.planned = cached.planned;
         self.entries = cached.entries;
+        if let Some(files) = &mut self.overrides {
+            files.want(self.entries.iter().map(|(e, _)| e.as_str()));
+        }
         self.uses = cached.uses;
         self.waits = cached.waits;
         self.resident = cached.resident;

@@ -509,6 +509,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.entries.push((entry.to_string(), i));
             }
         }
+        if let Some(files) = &mut self.overrides {
+            files.want(self.entries.iter().map(|(e, _)| e.as_str()));
+        }
         // A served model's kernels need files to edit too.
         match self.write_files(plan) {
             Ok(written) if !written.is_empty() => {

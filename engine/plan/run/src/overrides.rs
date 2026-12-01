@@ -3,6 +3,7 @@
 use crate::Error;
 use crate::kernels::{fixed_text, group};
 use crate::run::{Outcome, Reload};
+use crate::watch::Watch;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
@@ -258,6 +259,9 @@ pub struct Overrides<K> {
     backend: Backend,
     dialect: Dialect,
     files: HashMap<String, File<K>>,
+    watch: Watch,
+    /// Set when a change may wait for a scan.
+    unread: bool,
 }
 
 /// Loads one entry override and optional sidecar for offline checks.
@@ -372,6 +376,8 @@ impl<K> Overrides<K> {
             backend,
             dialect: Dialect::of(backend),
             files: HashMap::new(),
+            watch: Watch::Closed,
+            unread: false,
         }
     }
 
@@ -383,6 +389,30 @@ impl<K> Overrides<K> {
     #[cfg(test)]
     pub fn launch_path(&self, entry: &str) -> PathBuf {
         self.dir.join(format!("{entry}.launch.toml"))
+    }
+
+    /// Whether a file may have changed since the last `settle`.
+    pub fn stale(&mut self) -> bool {
+        if self.watch.look(&self.dir) {
+            self.unread = true;
+            for file in self.files.values() {
+                for (path, _) in &file.deps {
+                    self.watch.follow(&self.dir, path);
+                }
+            }
+        }
+        self.unread
+    }
+
+    /// Marks each change before the last `stale` as read.
+    pub fn settle(&mut self) {
+        self.unread = false;
+    }
+
+    /// Asks for a scan when an entry has no record.
+    pub fn want<'a>(&mut self, entries: impl IntoIterator<Item = &'a str>) {
+        let mut entries = entries.into_iter();
+        self.unread |= entries.any(|e| !self.files.contains_key(e));
     }
 
     /// Inspects `entry`'s file, headers and sidecar without mutating state.
@@ -453,6 +483,9 @@ impl<K> Overrides<K> {
         file.source = ready.seen.source;
         file.launch = ready.seen.launch;
         file.deps = ready.seen.deps;
+        for (path, _) in &file.deps {
+            self.watch.follow(&self.dir, path);
+        }
         if let Some(active) = ready.active {
             file.active = active;
         }
