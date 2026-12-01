@@ -87,11 +87,11 @@ RUN <<'EOF'
 set -eux
 arch=$(uname -m)
 cd /tmp
-nextest="cargo-nextest-$NEXTEST_VERSION-$arch-unknown-linux-gnu.tar.gz"
+nextest="cargo-nextest-$NEXTEST_VERSION-$arch-unknown-linux-gnu"
 url="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/$nextest"
-curl -fsSLO "$url"
+curl -fsSLO "$url.tar.gz"
 curl -fsSL "$url.b2" | b2sum -c
-tar -xzf "$nextest" -C /usr/local/cargo/bin cargo-nextest
+tar -xzf "$nextest.tar.gz" -C /usr/local/cargo/bin cargo-nextest
 sccache="sccache-v$SCCACHE_VERSION-$arch-unknown-linux-musl"
 url="https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$sccache.tar.gz"
 curl -fsSLO "$url"
