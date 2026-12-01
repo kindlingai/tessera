@@ -373,6 +373,24 @@ pub trait Hooks {
     ) -> Result<usize, Error>;
     /// Writes a finished slot's pages to the KV store.
     fn spill_kv(&mut self, kept: Option<&Kept>, slot: u32, history: &[u32], lead: bool);
+    /// Synchronizes the minimum of `value` across all ranks.
+    fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        Ok(value)
+    }
+    /// Local KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
+    fn kv_prefix_local(&self, _tokens: &[u32], _skip: usize) -> Option<(usize, usize)> {
+        None
+    }
+    /// Loads `count` KV pages past `vram` into `pages`.
+    fn load_kv_pages(
+        &mut self,
+        _pages: &[u32],
+        _tokens: &[u32],
+        _vram: usize,
+        _count: usize,
+    ) -> Result<usize, Error> {
+        Ok(0)
+    }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
     /// Whether this target carries a host PLE store.

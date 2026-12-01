@@ -718,6 +718,24 @@ impl Hooks for Engine {
         Engine::hint_next_ple(self, rows)
     }
 
+    fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        Engine::sync_min(self, value)
+    }
+
+    fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
+        Engine::kv_prefix_local(self, tokens, skip)
+    }
+
+    fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        Engine::load_kv_pages(self, pages, tokens, vram, count)
+    }
+
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.check_rows(rows)?;
         let headless = self.fill_wants();

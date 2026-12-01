@@ -611,6 +611,27 @@ impl DiskKv {
             .collect()
     }
 
+    /// Loads `count` KV pages past `vram` matching `tokens` into `pages`.
+    pub fn load_pages_for<E>(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+        io_err: impl FnMut(io::Error) -> E,
+        write: impl FnMut(&[u32], usize, &mut [u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let (got_vram, keys) = self.missing_keys(tokens, vram * self.page);
+        if got_vram != vram || keys.len() < count {
+            return Ok(0);
+        }
+        let pairs = Self::load_pairs_slice(pages, keys, vram, count);
+        self.load_pairs(&pairs, io_err, write)
+    }
+
     /// Runs `msg` against this local store, returning `(count, sync)`.
     pub fn exec<E>(
         &mut self,

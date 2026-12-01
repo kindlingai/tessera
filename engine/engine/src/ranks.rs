@@ -593,6 +593,45 @@ impl Engine {
             let _ = self.disk_exec(DiskMsg::Save(pairs), lead);
         }
     }
+
+    /// Exchanges the minimum of `value` across all ranks.
+    pub(crate) fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        let mine = value as u32;
+        let Some(c) = self.control.as_mut() else {
+            return Ok(value);
+        };
+        let parts = c
+            .exchange(&mine.to_le_bytes())
+            .map_err(tessera_run::Error::from)?;
+        let f = |p: Vec<u8>| p.try_into().ok().map(u32::from_le_bytes);
+        Ok(parts.into_iter().filter_map(f).fold(mine, u32::min) as usize)
+    }
+
+    /// Local KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
+    pub(crate) fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
+        let d = self.disk.as_ref()?;
+        let (vram, keys) = d.missing_keys(tokens, skip);
+        Some((vram, d.prefix(&keys)))
+    }
+
+    /// Loads `count` KV pages past `vram` into `pages`.
+    pub(crate) fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        let Some(disk) = self.disk.as_mut() else {
+            return Ok(0);
+        };
+        let run = &mut self.runner;
+        disk.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
+            run.upload_kept_pages(p, g, b)?
+                .then_some(())
+                .ok_or(Error::RowPlace)
+        })
+    }
 }
 
 /// Tags on rank 0's control messages.

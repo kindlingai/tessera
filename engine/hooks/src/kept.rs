@@ -151,6 +151,22 @@ impl Kept {
         (shortfall > 0).then(|| self.pool.pages_total() + shortfall)
     }
 
+    /// New pool rows `prompt` adds beyond any live shared prefix.
+    pub fn admit_need(&mut self, prompt: &[u32], limit: usize, drop: usize) -> usize {
+        if self.laned.is_none() {
+            return 0;
+        }
+        let shared = if limit > 0
+            && let Some((run, found)) = self.index.find(&self.pool, TAG, prompt, limit)
+            && !self.pool.is_retained(run)
+        {
+            found.saturating_sub(drop)
+        } else {
+            0
+        };
+        prompt.len().saturating_sub(shared)
+    }
+
     /// A slot for `prompt`, and at most `limit` kept rows.
     pub fn admit(&mut self, prompt: &[u32], limit: usize) -> Option<(u32, usize)> {
         self.admit_drop(prompt, limit, 0)

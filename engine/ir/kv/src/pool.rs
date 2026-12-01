@@ -170,6 +170,11 @@ impl Pool {
         live.filter(|r| !r.retained).map(|r| self.need(r)).sum()
     }
 
+    /// Whether `run` is currently retained rather than live.
+    pub fn is_retained(&self, run: RunId) -> bool {
+        self.run(run).is_ok_and(|r| r.retained)
+    }
+
     pub fn stats(&self) -> Stats {
         let mut stats = Stats {
             size: self.live.len() * self.page,
