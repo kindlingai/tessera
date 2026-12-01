@@ -16,8 +16,8 @@ use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Source, Step};
 const ROCM_SMEM_T1: usize = 24 * 1024;
 const ROCM_SMEM_T2: usize = 32 * 1024;
 const ROCM_SMEM_PRE: usize = 21_504;
-/// x rows the ROCm `_n1` and `_n2` entries stage.
-const ROCM_NARROW_ROWS: [usize; 2] = [4, 8];
+/// x rows the ROCm `_v1`, `_n1` and `_n2` entries stage.
+const ROCM_NARROW_ROWS: [usize; 3] = [1, 4, 8];
 
 fn dtr_entry(t: &TrellisMma) -> &'static str {
     if is_k2_form(t.bits, t.book) {
@@ -52,6 +52,8 @@ fn rocm_small_entry(t: &TrellisMma) -> &'static str {
         (4, 0, true) => [
             "rocm_dtr_k4_t1",
             "rocm_dtr_k4_t1s",
+            "rocm_dtr_k4_v1",
+            "rocm_dtr_k4_v1s",
             "rocm_dtr_k4_n1",
             "rocm_dtr_k4_n1s",
             "rocm_dtr_k4_n2",
@@ -64,10 +66,14 @@ fn rocm_small_entry(t: &TrellisMma) -> &'static str {
             "rocm_dtr_k4_p1s",
             "rocm_dtr_k4_p1",
             "rocm_dtr_k4_p1s",
+            "rocm_dtr_k4_p1",
+            "rocm_dtr_k4_p1s",
         ],
         (3, 2, true) => [
             "rocm_dtr_k3_pmcgx_t1",
             "rocm_dtr_k3_pmcgx_t1s",
+            "rocm_dtr_k3_pmcgx_v1",
+            "rocm_dtr_k3_pmcgx_v1s",
             "rocm_dtr_k3_pmcgx_n1",
             "rocm_dtr_k3_pmcgx_n1s",
             "rocm_dtr_k3_pmcgx_n2",
@@ -76,6 +82,8 @@ fn rocm_small_entry(t: &TrellisMma) -> &'static str {
         (2, 2, true) => [
             "rocm_dtr_k2_pmcgx_t1",
             "rocm_dtr_k2_pmcgx_t1s",
+            "rocm_dtr_k2_pmcgx_v1",
+            "rocm_dtr_k2_pmcgx_v1s",
             "rocm_dtr_k2_pmcgx_n1",
             "rocm_dtr_k2_pmcgx_n1s",
             "rocm_dtr_k2_pmcgx_n2",
