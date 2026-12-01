@@ -16,7 +16,7 @@ pub mod lmhead;
 mod log_scale;
 mod mask;
 pub mod mean;
-mod neighbours;
+pub mod neighbours;
 mod norm;
 mod radix;
 mod rope;

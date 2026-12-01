@@ -251,11 +251,6 @@ fn key(krate: &str, file: &str) -> String {
     format!("{}/{}", family(krate), stem(file))
 }
 
-/// The module's own text, for a backend without a flattener.
-pub fn raw_text(m: &'static Module) -> &'static str {
-    m.raw
-}
-
 impl Base {
     pub fn key(&self) -> String {
         key(self.krate, self.file)
