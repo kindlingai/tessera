@@ -1,6 +1,6 @@
 //! Explains, applies and measures recipes on a running generator.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,7 +11,7 @@ use tessera_engine::turns::Asker;
 use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
 use tessera_engine::{BASES, KnobEntry, Knobs, LAYOUTS, MODULES, Recipe, Report, SITES, Target};
 use tessera_engine::{form, labels, layers};
-use tessera_tasks::api::{Generator, Params, Step, Tune};
+use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
 
 /// The body of an explain or apply request.
 #[derive(Deserialize)]
@@ -33,6 +33,105 @@ struct Ask {
 enum Rows {
     One(usize),
     Each(Vec<usize>),
+}
+
+/// The text a measure repeats when the request gives none.
+const SENTENCE: &str = "The quick brown fox jumps over the lazy dog. ";
+
+/// The body of a measure request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Measure {
+    /// Prompt tokens, so prefill runs at this many rows.
+    prompt_tokens: usize,
+    /// Tokens to decode after the prompt.
+    tokens: usize,
+    /// Answers that run at once. One by default.
+    #[serde(default = "one")]
+    streams: usize,
+    /// Text to repeat in place of the default sentence.
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn one() -> usize {
+    1
+}
+
+/// One prompt per stream, each starting further into the text.
+pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>>, String> {
+    let words = match &ask.text {
+        Some(text) => text.clone(),
+        None => SENTENCE.repeat(ask.prompt_tokens),
+    };
+    let once = tokens.encode(&words).map_err(|e| e.to_string())?;
+    if once.is_empty() && ask.text.is_some() {
+        return Err("`text` has no tokens".into());
+    }
+    let mut out = Vec::with_capacity(ask.streams);
+    for i in 0..ask.streams {
+        let cycled = once.iter().cycle().skip(i * once.len() / ask.streams);
+        out.push(cycled.take(ask.prompt_tokens.max(1)).copied().collect());
+    }
+    Ok(out)
+}
+
+/// One stream's answer, with seconds from the measure's start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub(super) struct Ran {
+    pub(super) prompt_tokens: usize,
+    pub(super) tokens: usize,
+    /// Prompt tokens that kept rows covered.
+    pub(super) cached: usize,
+    /// Seconds to the first token.
+    pub(super) first: f64,
+    pub(super) seconds: f64,
+}
+
+/// Answers every prompt at once through `generator`.
+pub(super) fn run(
+    prompts: Vec<Vec<u32>>,
+    tokens: usize,
+    generator: &dyn Generator,
+) -> Result<Vec<Ran>, String> {
+    let start = Instant::now();
+    let (done, finished) = channel();
+    let count = prompts.len();
+    for (at, prompt) in prompts.into_iter().enumerate() {
+        let (done, prompt_tokens) = (done.clone(), prompt.len());
+        let mut first = None;
+        let sink = move |step| {
+            let now = start.elapsed().as_secs_f64();
+            let Step::Done { tokens, cached, .. } = step else {
+                first.get_or_insert(now);
+                return true;
+            };
+            let first = first.unwrap_or(now);
+            let ran = Ran {
+                prompt_tokens,
+                tokens,
+                cached,
+                first,
+                seconds: now,
+            };
+            let _ = done.send((at, ran));
+            false
+        };
+        let params = Params {
+            max_tokens: tokens,
+            ..Params::default()
+        };
+        generator
+            .generate(prompt, params, Box::new(sink))
+            .map_err(|e| e.to_string())?;
+    }
+    drop(done);
+    let mut out = vec![Ran::default(); count];
+    for _ in 0..count {
+        let (at, ran) = finished.recv().map_err(|e| e.to_string())?;
+        out[at] = ran;
+    }
+    Ok(out)
 }
 
 /// Where an apply is.
@@ -113,6 +212,8 @@ pub(crate) struct Tuner {
     profiles: (Mutex<Receiver<Ranks>>, Sender<Ranks>),
     /// Other ranks follow this one, so reloads are refused.
     ranked: bool,
+    /// Answers the engine runs at once.
+    slots: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -149,12 +250,19 @@ impl Tuner {
             asks: asks.unwrap_or_default(),
             profiles: (Mutex::new(profiles), sender),
             ranked: false,
+            slots: 1,
         }
     }
 
     /// The same tuner, refusing reloads when other ranks follow.
     pub(crate) fn ranked(mut self, ranked: bool) -> Self {
         self.ranked = ranked;
+        self
+    }
+
+    /// The same tuner, measuring up to `slots` answers at once.
+    pub(crate) fn slots(mut self, slots: usize) -> Self {
+        self.slots = slots;
         self
     }
 
@@ -463,6 +571,33 @@ fn bytes(plan: &Plan) -> Value {
     json!({"scratch": sums[0], "weights": sums[1], "kept": sums[2]})
 }
 
+/// Per-rank kernel times, and each key's slowest time.
+fn slowest(ranks: &Ranks) -> (Value, Vec<Value>) {
+    let mut spent = serde_json::Map::new();
+    let mut each = Vec::new();
+    for profile in ranks.profiles.iter().flatten() {
+        let mut mine = serde_json::Map::new();
+        for (key, s) in &profile.spent {
+            let attrs = s.attrs.map(|a| {
+                json!({
+                    "regs": a.regs, "local": a.local_bytes, "shared": a.shared_bytes,
+                    "ctas": a.ctas_per_sm,
+                })
+            });
+            let row = json!({"seconds": s.seconds, "count": s.count, "attrs": attrs});
+            mine.insert(key.clone(), row.clone());
+            let slower = spent
+                .get(key)
+                .is_none_or(|was| was["seconds"].as_f64() < Some(s.seconds));
+            if slower {
+                spent.insert(key.clone(), row);
+            }
+        }
+        each.push(Value::Object(mine));
+    }
+    (Value::Object(spent), each)
+}
+
 impl Tune for Tuner {
     fn schema(&self) -> Value {
         let probe = lock(&self.probe);
@@ -501,6 +636,7 @@ impl Tune for Tuner {
             "layouts": layouts,
             "weights": weights,
             "prefill_rows": self.chunk,
+            "slots": self.slots,
             "ranked": self.ranked,
             "layers": self.layers,
         })
@@ -525,61 +661,31 @@ impl Tune for Tuner {
 
     fn measure(
         &self,
-        prompt: Vec<u32>,
-        tokens: usize,
+        ask: &[u8],
+        tokens: &dyn Tokens,
         generator: &dyn Generator,
     ) -> Result<Value, String> {
+        let ask: Measure = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
+        if !(1..=self.slots).contains(&ask.streams) {
+            return Err(format!("`streams` takes 1 to {}", self.slots));
+        }
+        let prompts = prompts(tokens, &ask)?;
         let profiles = lock(&self.profiles.0);
         while profiles.try_recv().is_ok() {}
         let ticket = self.asks.hold();
-        let (done, finished) = channel();
-        let sink = move |step| match step {
-            Step::Done { tokens, .. } => {
-                let _ = done.send(tokens);
-                false
-            }
-            _ => true,
-        };
-        let (start, prompt_tokens) = (Instant::now(), prompt.len());
-        let params = Params {
-            max_tokens: tokens,
-            ..Params::default()
-        };
-        generator
-            .generate(prompt, params, Box::new(sink))
-            .map_err(|e| e.to_string())?;
-        let made = finished.recv().map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        let streams = run(prompts, ask.tokens, generator)?;
         let seconds = start.elapsed().as_secs_f64();
         // Profiling stops at the engine's next step: wake it.
         drop(ticket);
         self.asker.asked();
         let ranks = profiles.recv().map_err(|e| e.to_string())?;
-        // The slowest rank sets each key's time.
-        let mut spent = serde_json::Map::new();
-        let mut each = Vec::new();
-        for profile in ranks.profiles.iter().flatten() {
-            let mut mine = serde_json::Map::new();
-            for (key, s) in &profile.spent {
-                let attrs = s.attrs.map(|a| {
-                    json!({
-                        "regs": a.regs, "local": a.local_bytes, "shared": a.shared_bytes,
-                        "ctas": a.ctas_per_sm,
-                    })
-                });
-                let row = json!({"seconds": s.seconds, "count": s.count, "attrs": attrs});
-                mine.insert(key.clone(), row.clone());
-                let slower = spent
-                    .get(key)
-                    .is_none_or(|was| was["seconds"].as_f64() < Some(s.seconds));
-                if slower {
-                    spent.insert(key.clone(), row);
-                }
-            }
-            each.push(Value::Object(mine));
-        }
+        let (spent, each) = slowest(&ranks);
+        let prompt_tokens: usize = streams.iter().map(|s| s.prompt_tokens).sum();
+        let made: usize = streams.iter().map(|s| s.tokens).sum();
         Ok(json!({
             "launches": ranks.launches, "prompt_tokens": prompt_tokens, "tokens": made,
-            "seconds": seconds, "spent": spent, "ranks": each,
+            "seconds": seconds, "spent": spent, "ranks": each, "streams": streams,
         }))
     }
 
