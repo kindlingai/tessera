@@ -64,6 +64,7 @@ if [ ! -x "$bin" ]; then
         exit 2
     }
     unzip -q "$part/$zip" -d "$part"
+    rm -f "$part/$zip"
     rm -rf "$dir"
     mv "$part" "$dir"
     trap - EXIT
