@@ -23,6 +23,7 @@ mod admit_test;
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
 
 pub(crate) mod mode;
+use mode::Mode;
 #[cfg(test)]
 mod mode_test;
 mod preempt;
@@ -457,7 +458,7 @@ pub struct BatchMtp<'a> {
     pub(crate) paused_active: VecDeque<PausedActive>,
     pub(crate) paused_prefill: VecDeque<PausedPrefill>,
     pub(crate) reuse: bool,
-    pub(crate) mode: Box<dyn mode::Mode>,
+    pub(crate) mode: mode::Lone,
 }
 
 impl<'a> BatchMtp<'a> {
@@ -491,7 +492,7 @@ impl<'a> BatchMtp<'a> {
             paused_active: VecDeque::new(),
             paused_prefill: VecDeque::new(),
             reuse: false,
-            mode: Box::new(mode::Lone::default()),
+            mode: mode::Lone::default(),
         })
     }
 
@@ -574,6 +575,9 @@ batch_methods!(BatchMtp, reuse);
 impl<'a> RoundHost<'a> for BatchMtp<'a> {
     fn core(&mut self) -> &mut BatchCore<'a> {
         &mut self.core
+    }
+    fn lone(&mut self) -> Option<&mut mode::Lone> {
+        Some(&mut self.mode)
     }
     fn is_busy(&self) -> bool {
         self.busy()
