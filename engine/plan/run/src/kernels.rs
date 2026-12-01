@@ -4,6 +4,7 @@ use crate::Error;
 use crate::overrides::Overrides;
 use crate::run::{Outcome, Reload};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
@@ -277,6 +278,7 @@ impl<T> Kernels<T> {
                 if seen.insert((text.as_ptr() as usize, entry)) && !ready(job) {
                     out.push(Pending::Fixed { text, entry });
                 }
+                Source::Prebuilt { .. } => {}
             }
         }
         merge(&mut out);
@@ -296,13 +298,14 @@ impl<T> Kernels<T> {
 }
 
 impl<T: Clone> Kernels<T> {
-    /// `step`'s kernel, compiled once.
+    /// `step`'s kernel, compiled or loaded once.
     pub fn get(
         &mut self,
         step: &Step,
         backend: Backend,
         fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, Error>,
         made: impl FnOnce(&str, &str) -> Result<T, Error>,
+        prebuilt: impl FnOnce(&Path, &str) -> Result<T, Error>,
     ) -> Result<Got<T>, Error> {
         let (entry, hash, is_made) = step.kernel.identity_info();
         if is_made {
@@ -345,15 +348,50 @@ impl<T: Clone> Kernels<T> {
             return Ok(found);
         }
         let source = step.kernel.source();
-        let (text, entry_s) = fixed_text(&source, backend).unwrap_or_default();
-        let marked = text.contains("TS_MARK");
-        let kernel = fixed(text, entry_s, marked)?;
-        let id = self.fresh_id();
-        let found = Got {
-            kernel,
-            waits: step.kernel.pdl(),
-            id,
-            marked,
+        let found = match source {
+            Source::Fixed { .. } => {
+                let (text, entry_s) = fixed_text(&source, backend).unwrap_or_default();
+                let marked = text.contains("TS_MARK");
+                let kernel = fixed(text, entry_s, marked)?;
+                let id = self.fresh_id();
+                Got {
+                    kernel,
+                    waits: step.kernel.pdl(),
+                    id,
+                    marked,
+                }
+            }
+            Source::Made(body) => {
+                let group = group(step);
+                let at = format!("{}/{group}/{hash:016x}", body.entry);
+                let (kernel, id) = match self.made.get(&at) {
+                    Some(compiled) => compiled.clone(),
+                    None => {
+                        let text = self.texts.remove(&at).unwrap_or_else(|| {
+                            body.text().bounded(Dialect::of(backend), Some(group))
+                        });
+                        let compiled = (made(&text, &body.entry)?, self.fresh_id());
+                        self.made.insert(at, compiled.clone());
+                        compiled
+                    }
+                };
+                Got {
+                    kernel,
+                    waits: true,
+                    id,
+                    marked: false,
+                }
+            }
+            Source::Prebuilt { path, entry, .. } => {
+                let kernel = prebuilt(&path, &entry)?;
+                let id = self.fresh_id();
+                Got {
+                    kernel,
+                    waits: step.kernel.pdl(),
+                    id,
+                    marked: false,
+                }
+            }
         };
         self.known_fixed.insert(fk, found.clone());
         Ok(found)

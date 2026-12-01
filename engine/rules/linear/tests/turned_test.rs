@@ -16,6 +16,7 @@ fn entry(k: &Turned) -> String {
     match k.source() {
         Source::Made(body) => body.entry,
         Source::Fixed { entry, .. } => entry.into(),
+        Source::Prebuilt { entry, .. } => entry,
     }
 }
 

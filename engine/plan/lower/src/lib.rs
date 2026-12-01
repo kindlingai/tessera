@@ -22,7 +22,7 @@ mod tree;
 
 pub use assign::{assign, assign_side, assign_waves, router_side};
 pub use cache::{Cache, CacheKey};
-pub use cost::{ASKERS, Ask, Device, UNPROVEN};
+pub use cost::{ASKERS, Ask, Device, PACKERS, PackRules, UNPROVEN};
 pub use error::{Size, Uncovered, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
 pub use recipe::{
