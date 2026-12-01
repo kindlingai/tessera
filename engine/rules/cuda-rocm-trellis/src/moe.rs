@@ -1,7 +1,8 @@
 //! CUDA picked trellis matmul for MoE experts.
 
 use super::{
-    arg_bits, dtr_needs, find_matmul, is_k2_form, prefill_source_with, ptr_pre_defs,
+    PtrCastBf16, arg_bits, dtr_needs, find_matmul, is_k2_form, max_tiles, meta_len, pre_bf16_entry,
+    pre_len, pre_name, pre_smem, prefill_source_with, prep_entry, ptr_pre_defs,
     trellis_source_with,
 };
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
@@ -29,6 +30,7 @@ const PTR_ROT_OUT: u32 = 64;
 const PTR_MIX_OUT: u32 = 128;
 const PTR_ZERO_PHASE: u32 = 1 << 24;
 const PTR_MIX_W_BF16: u32 = 1 << 25;
+const PTR_MIX_IN_BF16: u32 = 1 << 26;
 
 tessera_lower::knob!("picked_trellis", "chunk", 1, 4);
 tessera_lower::knob!("picked_trellis", "min_blocks", 1, 16);
@@ -43,30 +45,10 @@ tessera_lower::knob!("picked_trellis", "pre_bm_rows_per_expert", 1, 4096);
 tessera_lower::knob!("picked_trellis", "prep_min_blocks", 1, 16);
 tessera_lower::knob!("picked_trellis", "pre_min_blocks", 1, 16);
 
-fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
-    (rows / bm + count + 1).min(rows)
-}
-
-fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
-    1 + 3 * max_tiles(rows, count, bm) + rows + 2 * (count + 1)
-}
-
-fn pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
-    max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * 512
-}
-
 fn pre_needs(bytes: usize) -> Needs {
     Needs {
         mxfp8_tile: true,
         ..dtr_needs(bytes)
-    }
-}
-
-fn pre_smem(bm: usize, mx8: bool) -> usize {
-    match (mx8, bm) {
-        (true, 128) => 2 * 16 * 272 * 4 + 2 * 1536 * 4,
-        (true, _) => 2 * 8 * 272 * 4 + 16384,
-        (false, _) => (bm / 8) * 512 * 4 + 16384,
     }
 }
 
@@ -289,12 +271,7 @@ fn group_launches(g: &PickGroup, step: &Step) -> Vec<Launch> {
     needs = pre_needs(if self.dual { PREP2_SMEM } else { PREP_SMEM }),
     order = Order::PerConfig,
     source = prefill_source_with(
-        match (self.dual, self.mx8) {
-            (true, true) => "ptr_prep2",
-            (true, false) => "ptr_prep2_f16",
-            (false, true) => "ptr_prep",
-            (false, false) => "ptr_prep_f16",
-        },
+        prep_entry(self.dual, self.mx8, self.x_bf16),
         ptr_pre_defs(
             self.mx8,
             true,
@@ -361,8 +338,8 @@ fn prep_launches(p: &PickedPrep, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
-            across: max_tiles(p.rows, p.count, p.bm),
-            down: p.k / BLOCK,
+            across: p.k / BLOCK,
+            down: max_tiles(p.rows, p.count, p.bm),
             threads: THREADS,
         },
     }]
@@ -390,19 +367,6 @@ fn prep_load(p: &PickedPrep, _: usize) -> Option<Load> {
         group_bytes: if p.dual { PREP2_SMEM } else { PREP_SMEM } as f64,
         ..Load::default()
     })
-}
-
-fn pre_name(turned: bool, mx8: bool, bm: usize) -> &'static str {
-    match (bm, mx8, turned) {
-        (128, true, true) => "picked_pre16_t",
-        (128, true, false) => "picked_pre16",
-        (128, false, true) => "picked_pre16_f16_t",
-        (128, false, false) => "picked_pre16_f16",
-        (_, true, true) => "picked_pre8_t",
-        (_, true, false) => "picked_pre8",
-        (_, false, true) => "picked_pre8_f16_t",
-        (_, false, false) => "picked_pre8_f16",
-    }
 }
 
 fn pre_uses_k2(k: &PickedPrefill) -> bool {
@@ -435,16 +399,16 @@ fn pre_entry(k: &PickedPrefill) -> &'static str {
 }
 
 fn pre_source(k: &PickedPrefill) -> Source {
-    let entry = pre_entry(k);
-    let k2 = pre_uses_k2(k);
-    let only_pmcgx = !k2 && k.site.turned && k.book == 2;
+    let mix_bf16 = (k.post_flags & (PTR_MIX_W_BF16 | PTR_MIX_IN_BF16)) != 0;
+    let (k2, s) = (pre_uses_k2(k), &k.site);
+    let entry = pre_bf16_entry(pre_entry(k), s.y_bf16, s.o_bf16, mix_bf16);
+    let only_pmcgx = !k2 && s.turned && k.book == 2;
     let blk_def = match (k.bm, only_pmcgx) {
         (128, true) => "DTR_T16_BLK",
         (128, false) => "PTR_GEN16_BLK",
         (_, true) => "DTR_T8_BLK",
         (_, false) => "DTR_GEN8_BLK",
     };
-    let s = &k.site;
     let mut defs = ptr_pre_defs(
         k.mx8,
         only_pmcgx,
@@ -453,6 +417,9 @@ fn pre_source(k: &PickedPrefill) -> Source {
         s.y_bf16,
         s.o_bf16,
     );
+    if mix_bf16 {
+        defs.push(("PTR_MIX_W_BF16_KEY", 1));
+    }
     if !only_pmcgx {
         defs.push(("PTR_PRE_ONLY_GEN", 1));
         defs.push(("PRE_ONLY_NT", if k.bm == 128 { 16 } else { 8 }));
@@ -559,11 +526,10 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
     };
     if k.mix_k > 0 {
         let out_rows = s.rows / k.mix_k as usize;
-        let vec_w = if s.y_bf16 { 8 } else { 4 };
         let zero = Launch {
             args: make_args(post_val | PTR_ZERO_PHASE),
             shape: Shape::Grid {
-                across: (out_rows * s.n / vec_w).div_ceil(THREADS),
+                across: (out_rows * s.n / 4).div_ceil(THREADS),
                 down: 1,
                 threads: THREADS,
             },
@@ -729,7 +695,7 @@ fn try_fuse_moe_prefill(
     up.y_bf16 = gate.o_bf16;
     gate.y_bf16 = false;
 
-    let (mix_flags, mix_k, out_len) = match mix {
+    let (mix_flags, mix_k, out_len, cast_bf16) = match mix {
         Some((w_t, k_top, inner, w_bf16, out_bf16)) => {
             if inner != down.n
                 || tree.elements(w_t) != down.rows
@@ -738,11 +704,14 @@ fn try_fuse_moe_prefill(
             {
                 return None;
             }
-            down.y_bf16 = out_bf16;
-            let flags = PTR_MIX_OUT | if w_bf16 { PTR_MIX_W_BF16 } else { 0 };
-            (flags, k_top as u32, (down.rows / k_top) * down.n)
+            let in_bf16 = down.y_bf16;
+            down.y_bf16 = false;
+            let flags = PTR_MIX_OUT
+                | if w_bf16 { PTR_MIX_W_BF16 } else { 0 }
+                | if in_bf16 { PTR_MIX_IN_BF16 } else { 0 };
+            (flags, k_top as u32, (down.rows / k_top) * down.n, out_bf16)
         }
-        None => (0, 0, down.rows * down.n),
+        None => (0, 0, down.rows * down.n, false),
     };
 
     let group = PickGroup {
@@ -808,7 +777,7 @@ fn try_fuse_moe_prefill(
         down_pre_reads.push(Read::Node(weights_t));
     }
 
-    Some(vec![
+    let mut drafts = vec![
         Draft::new(
             group,
             [Read::Node(down_reads[2])],
@@ -847,7 +816,15 @@ fn try_fuse_moe_prefill(
             pre_len(down.rows, down.count, down.k, bm),
         ),
         Draft::new(down_k, down_pre_reads, out_len),
-    ])
+    ];
+    if cast_bf16 {
+        drafts.push(Draft::new(
+            PtrCastBf16 { len: out_len },
+            [Read::Draft(4)],
+            out_len,
+        ));
+    }
+    Some(drafts)
 }
 
 /// Matches MXFP8 large-tile picked trellis prefill and fused MoE + Mix.

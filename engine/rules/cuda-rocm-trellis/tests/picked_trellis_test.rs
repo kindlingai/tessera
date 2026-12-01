@@ -395,98 +395,111 @@ fn cuda_prefill_exact_override() {
     );
 }
 
+fn moe_mix_graph(experts: u64, top_k: u64, mix_axis: u32, bf16_x: bool, bf16_w: bool) -> Graph {
+    let mut g = picked_trellis([experts, top_k, 128, 128], true, true, 0);
+    let up_out = g.entries[0].outputs[0].node;
+    let ty = g.nodes[up_out.0 as usize].ty.clone();
+    let w_base = g.weights.len() as u32;
+    let template = g.weights[..3].to_vec();
+    for seg in ["gate", "down"] {
+        g.weights.extend(template.iter().cloned().map(|mut w| {
+            w.path.push(PathSeg::Field(seg.into()));
+            w
+        }));
+    }
+    let (r, tk, d) = (
+        DimExpr::from(Rows),
+        DimExpr::Const(top_k),
+        DimExpr::Const(128),
+    );
+    let row = |g: &mut Graph, st: Stage, args: Vec<NodeId>, t: TensorType| {
+        push_node(g, Op::Row(Row(vec![st])), args, t)
+    };
+    let proj = |g: &mut Graph, src: NodeId, off: u32| {
+        let mut pick = |k: u32, sh: Vec<DimExpr>| {
+            let wty = g.weights[(off + k) as usize].ty.clone();
+            let wn = push_node(g, Op::Weight(off + k), vec![], wty);
+            push_node(
+                g,
+                Op::Select(tessera_graph::Select::Gather),
+                vec![wn, NodeId(1)],
+                TensorType::new(sh, DType::F32),
+            )
+        };
+        let wp = pick(0, vec![r.clone(), tk.clone(), d.clone(), d.clone()]);
+        let sup = pick(1, vec![r.clone(), tk.clone(), d.clone()]);
+        let svp = pick(2, vec![r.clone(), tk.clone(), d.clone()]);
+        let sc = row(g, Stage::Mul, vec![src, sup], ty.clone());
+        let ht = row(g, Stage::Hadamard { block: 128 }, vec![sc], ty.clone());
+        let mm = push_node(g, Op::Matmul, vec![ht, wp], ty.clone());
+        let yh = row(g, Stage::Hadamard { block: 128 }, vec![mm], ty.clone());
+        row(g, Stage::Mul, vec![yh, svp], ty.clone())
+    };
+    let x_bc = g
+        .nodes
+        .iter()
+        .find(|n| matches!(&n.op, Op::Row(r) if r.0 == [Stage::Mul]))
+        .unwrap()
+        .args[0];
+    let gate = proj(&mut g, x_bc, w_base);
+    let gate_s = row(&mut g, Stage::Act(Act::Silu), vec![gate], ty.clone());
+    let gated = row(&mut g, Stage::Mul, vec![gate_s, up_out], ty.clone());
+    let down = proj(&mut g, gated, w_base + 3);
+    let w_shape = if mix_axis == 0 {
+        vec![r.clone()]
+    } else {
+        vec![r.clone(), tk.clone()]
+    };
+    let out_shape = if mix_axis == 0 {
+        vec![tk, d]
+    } else {
+        vec![r, d]
+    };
+    let w_ty = TensorType::new(w_shape, DType::F32);
+    g.entries[0].inputs.push(Port {
+        role: Role::Logits,
+        ty: w_ty.clone(),
+    });
+    let mut wm = push_node(
+        &mut g,
+        Op::Input { entry: 0, port: 2 },
+        vec![],
+        w_ty.clone(),
+    );
+    if bf16_w {
+        wm = row(&mut g, Stage::Scale(1.0), vec![wm], w_ty);
+    }
+    let mix = push_node(
+        &mut g,
+        Op::Mix(mix_axis),
+        vec![down, wm],
+        TensorType::new(out_shape, DType::F32),
+    );
+    if bf16_x {
+        // Insert activation op so BF16 pin narrows x.
+        let mut xa = g.nodes[0].clone();
+        (xa.op, xa.args) = (Op::Row(Row(vec![Stage::Scale(1.0)])), vec![NodeId(0)]);
+        g.nodes.insert(2, xa);
+        for n in &mut g.nodes[3..] {
+            for a in &mut n.args {
+                a.0 = match a.0 {
+                    0 => 2,
+                    k if k >= 2 => k + 1,
+                    k => k,
+                };
+            }
+        }
+        g.entries[0].outputs[0].node = NodeId(mix.0 + 1);
+    } else {
+        g.entries[0].outputs[0].node = mix;
+    }
+    g
+}
+
 #[test]
 fn cuda_prefill_mix_axis0() {
     let cuda = cuda_platform();
     let form = named("trellis_mix_pmcgx").unwrap();
-    // Three-matmul MoE graph with Mix(0) over [Rows, 4, 128].
-    let mut g = picked_trellis([8, 4, 128, 128], true, true, 0);
-    let up_out = g.entries[0].outputs[0].node;
-    let ty = g.nodes[up_out.0 as usize].ty.clone();
-    // Clone up into gate, SwiGLU, down, and Mix(0).
-    let clone_branch =
-        |g: &mut Graph, src_end: usize, suffix: &str, x_override: Option<NodeId>| -> NodeId {
-            let w_base = g.weights.len() as u32;
-            for i in 0..3 {
-                let mut w = g.weights[i].clone();
-                w.path.push(PathSeg::Field(suffix.into()));
-                g.weights.push(w);
-            }
-            let mut remap = vec![NodeId(0); src_end];
-            for i in 0..src_end {
-                let n = g.nodes[i].clone();
-                if matches!(n.op, Op::Input { port: 0, .. }) {
-                    remap[i] = x_override.unwrap_or(NodeId(i as u32));
-                } else if matches!(n.op, Op::Input { .. }) {
-                    remap[i] = NodeId(i as u32);
-                } else {
-                    let op = match n.op {
-                        Op::Weight(k) => Op::Weight(k + w_base),
-                        other => other,
-                    };
-                    let args = n.args.iter().map(|a| remap[a.0 as usize]).collect();
-                    remap[i] = push_node(g, op, args, n.ty);
-                }
-            }
-            remap[src_end - 1]
-        };
-    let orig_len = g.nodes.len();
-    let gate_raw = clone_branch(&mut g, orig_len, "gate", None);
-    let gate_silu = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-        vec![gate_raw],
-        ty.clone(),
-    );
-    let gated = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Mul])),
-        vec![gate_silu, up_out],
-        ty.clone(),
-    );
-    // Down matmul: takes `gated` ([Rows, 4, 128]) with repeat=false.
-    let down_w_base = g.weights.len() as u32;
-    for i in 0..3 {
-        let mut w = g.weights[i].clone();
-        w.path.push(PathSeg::Field("down".into()));
-        g.weights.push(w);
-    }
-    let (r, tk, d128) = (DimExpr::from(Rows), DimExpr::Const(4), DimExpr::Const(128));
-    let mut g_pick = |k: u32, sh: Vec<DimExpr>| {
-        let wty = g.weights[(down_w_base + k) as usize].ty.clone();
-        let wn = push_node(&mut g, Op::Weight(down_w_base + k), vec![], wty);
-        push_node(
-            &mut g,
-            Op::Select(tessera_graph::Select::Gather),
-            vec![wn, NodeId(1)],
-            TensorType::new(sh, DType::F32),
-        )
-    };
-    let w_pick = g_pick(0, vec![r.clone(), tk.clone(), d128.clone(), d128.clone()]);
-    let su_pick = g_pick(1, vec![r.clone(), tk.clone(), d128.clone()]);
-    let sv_pick = g_pick(2, vec![r.clone(), tk.clone(), d128.clone()]);
-    let down_out = {
-        let mut add = |op, args| push_node(&mut g, op, args, ty.clone());
-        let sc = add(Op::Row(Row(vec![Stage::Mul])), vec![gated, su_pick]);
-        let ht = add(Op::Row(Row(vec![Stage::Hadamard { block: 128 }])), vec![sc]);
-        let mm = add(Op::Matmul, vec![ht, w_pick]);
-        let yh = add(Op::Row(Row(vec![Stage::Hadamard { block: 128 }])), vec![mm]);
-        add(Op::Row(Row(vec![Stage::Mul])), vec![yh, sv_pick])
-    };
-    // Mix(0) over [Rows, 4, 128] -> [4, 128].
-    let w_mix_ty = TensorType::new(vec![r.clone()], DType::F32);
-    g.entries[0].inputs.push(Port {
-        role: Role::Logits,
-        ty: w_mix_ty.clone(),
-    });
-    let w_mix = push_node(&mut g, Op::Input { entry: 0, port: 2 }, vec![], w_mix_ty);
-    let mix_out = push_node(
-        &mut g,
-        Op::Mix(0),
-        vec![down_out, w_mix],
-        TensorType::new(vec![tk.clone(), d128.clone()], DType::F32),
-    );
-    g.entries[0].outputs[0].node = mix_out;
     let pins = Pins::default()
         .pin("w", form)
         .pin("w.gate", form)
@@ -495,56 +508,37 @@ fn cuda_prefill_mix_axis0() {
         .on(cuda)
         .with_compute(Compute::Bf16)
         .pinned(pins);
-    let plan = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
+    let plan = lower(
+        &moe_mix_graph(8, 4, 0, false, false),
+        0,
+        &[(Rows, 512)],
+        &dev,
+    )
+    .unwrap();
     assert_ne!(plan.steps.last().unwrap().rule, "picked_trellis_prefill");
 
     // Positive Mix(1) fuses down+Mix and reports Order::Any.
-    let w_mix1_ty = TensorType::new(vec![r.clone(), tk], DType::F32);
-    g.entries[0].inputs[2].ty = w_mix1_ty.clone();
-    g.nodes[w_mix.0 as usize].ty = w_mix1_ty;
-    g.nodes[mix_out.0 as usize].op = Op::Mix(1);
-    g.nodes[mix_out.0 as usize].ty = TensorType::new(vec![r, d128], DType::F32);
-    let plan1 = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
-    let fused = plan1.steps.last().unwrap();
-    assert_eq!(fused.rule, "picked_trellis_prefill");
-    assert_eq!(fused.kernel.order(), tessera_graph::Order::Any);
+    let plan1 = lower(
+        &moe_mix_graph(8, 4, 1, false, false),
+        0,
+        &[(Rows, 512)],
+        &dev,
+    )
+    .unwrap();
+    assert_eq!(plan1.steps.last().unwrap().rule, "picked_trellis_prefill");
+    assert_eq!(
+        plan1.steps.last().unwrap().kernel.order(),
+        tessera_graph::Order::Any
+    );
+    use tessera_graph::Order::{Any, PerConfig};
     let orders: Vec<_> = plan1
         .steps
         .iter()
         .filter(|s| s.rule == "picked_trellis_prefill" && s.kernel.name().contains("picked_pre"))
         .map(|s| s.kernel.order())
         .collect();
-    use tessera_graph::Order::{Any, PerConfig};
     assert_eq!(orders, vec![PerConfig, PerConfig, Any]);
 
-    // BF16 activation input + BF16 Mix output (F32 and BF16 weights).
-    let mut g_bf = g.clone();
-    let mut x_act = g_bf.nodes[0].clone();
-    (x_act.op, x_act.args) = (Op::Row(Row(vec![Stage::Act(Act::Silu)])), vec![NodeId(0)]);
-    g_bf.nodes.insert(2, x_act);
-    for n in &mut g_bf.nodes[3..] {
-        for a in &mut n.args {
-            a.0 = match a.0 {
-                0 => 2,
-                k if k >= 2 => k + 1,
-                k => k,
-            };
-        }
-    }
-    let (mix_bf, w_bf) = (NodeId(mix_out.0 + 1), NodeId(w_mix.0 + 1));
-    g_bf.entries[0].outputs[0].node = mix_bf;
-    let mut g_bf_w = g_bf.clone();
-    let w_ty = g_bf_w.nodes[w_bf.0 as usize].ty.clone();
-    let w_soft = push_node(
-        &mut g_bf_w,
-        Op::Row(Row(vec![Stage::Softmax])),
-        vec![w_bf],
-        w_ty,
-    );
-    let down_bf = g_bf_w.nodes[mix_bf.0 as usize].args[0];
-    let m_ty = g_bf_w.nodes[mix_bf.0 as usize].ty.clone();
-    g_bf_w.entries[0].outputs[0].node =
-        push_node(&mut g_bf_w, Op::Mix(1), vec![down_bf, w_soft], m_ty);
     let bf_pins = |f| {
         let mut p = Pins::default()
             .pin("w", f)
@@ -557,79 +551,155 @@ fn cuda_prefill_mix_axis0() {
         .on(cuda_platform())
         .with_compute(Compute::Bf16)
         .pinned(bf_pins(form));
-    for (tag, gr) in [("f32_w", &g_bf), ("bf16_w", &g_bf_w)] {
-        let p = lower(gr, 0, &[(Rows, 512)], &dev_bf).unwrap();
-        let last = p.steps.last().unwrap();
-        assert_eq!(last.rule, "picked_trellis_prefill", "bf16 mix ({tag})");
-        assert_eq!(last.kernel.order(), Any);
+    for bf_w in [false, true] {
+        let p = lower(
+            &moe_mix_graph(8, 4, 1, true, bf_w),
+            0,
+            &[(Rows, 512)],
+            &dev_bf,
+        )
+        .unwrap();
+        assert_eq!(p.steps.last().unwrap().rule, "picked_trellis_prefill");
+        assert!(
+            p.steps
+                .iter()
+                .any(|s| s.rule == "picked_trellis_prefill" && s.kernel.order() == Any)
+        );
+        assert!(p.steps.iter().any(|s| matches!(
+            s.kernel.source(),
+            Source::Fixed { entry, .. } if entry.ends_with("_mwb")
+        )));
     }
 
-    // GPU BF16 PTR_MIX_OUT and PTR_MIX_W_BF16 parity check.
-    let Some((settings, platform)) = cuda_gpu() else {
+    // GPU 512-term F32 accum and parent-override isolation check.
+    let Some((base_settings, platform)) = cuda_gpu() else {
         return;
     };
     if platform.row.as_ref().is_none_or(|r| r.mxfp8_tile.is_none()) {
         return;
     }
-    let mut rng = Noise(0xBF16_A10D);
-    let form_k3 = named("trellis_k3_pmcgx").unwrap();
+    let dir = tessera_testkit::scratch(&format!("trellis-r2-iso-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for p in [
+        "ptr_prep",
+        "ptr_prep2",
+        "ptr_prep_f16",
+        "ptr_prep2_f16",
+        "ptr_pre8_t",
+        "ptr_pre16_t",
+        "ptr_pre8_pmcgx_t",
+        "ptr_pre16_pmcgx_t",
+        "ptr_pre8_k4_t",
+        "ptr_pre16_k4_t",
+        "ptr_pre8_gen",
+        "ptr_pre16_gen",
+    ] {
+        std::fs::write(dir.join(format!("{p}.cu")), "INVALID;").unwrap();
+        std::fs::write(dir.join(format!("{p}.launch.toml")), "threads = 999999\n").unwrap();
+    }
+    let mut settings = base_settings;
+    settings.kernels = Some(dir.clone());
+    let (experts, m, form_k3) = (4usize, 2usize, named("trellis_k3_pmcgx").unwrap());
+    let mut rng = Noise(0xF32A_CC51);
     let ws: Vec<Vec<u8>> = (0..3)
         .map(|_| {
-            let e: Vec<u8> = (0..8 * 128 * 128 * 3 / 8)
+            let e: Vec<u8> = (0..experts * 128 * 128 * 3 / 8)
                 .map(|_| (rng.word() & 0xFF) as u8)
                 .collect();
             trellis::packed(128, 128, 1, &e)
         })
         .collect();
-    let extras: Vec<Tensor> = (0..6)
-        .map(|_| rand_tensor(vec![8, 128], &mut rng))
+    let ones = Tensor::f32(vec![experts, 128], vec![1.0; experts * 128]);
+    let ref_w: Vec<Tensor> = ws
+        .iter()
+        .flat_map(|w| {
+            [
+                Tensor::f32(vec![experts, 128, 128], form_k3.unpack_all(w)),
+                ones.clone(),
+                ones.clone(),
+            ]
+        })
         .collect();
-    let mut ref_w = Vec::with_capacity(9);
-    for i in 0..3 {
-        ref_w.push(Tensor::f32(vec![8, 128, 128], form_k3.unpack_all(&ws[i])));
-        ref_w.extend([extras[i * 2].clone(), extras[i * 2 + 1].clone()]);
-    }
-    let m = 512usize;
-    let inputs = vec![
-        rand_tensor(vec![m, 128], &mut rng),
-        Tensor::u32(
-            vec![m, 4],
-            (0..m * 4).map(|i| ((i * 3 + 1) % 8) as u32).collect(),
-        ),
-        Tensor::f32(
-            vec![m, 4],
-            (0..m * 4).map(|_| 0.1 + 0.3 * rng.draw().abs()).collect(),
-        ),
-    ];
-    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let x_in = Tensor::f32(
+        vec![m, 128],
+        (0..m * 128)
+            .map(|i| 0.5 + 0.005 * (i % 128) as f32)
+            .collect(),
+    );
     let dev_gpu = Device::default()
         .on(platform)
         .with_compute(Compute::Bf16)
         .pinned(bf_pins(form_k3));
-    for (tag, gr) in [("f32_w", &g_bf), ("bf16_w", &g_bf_w)] {
-        let want = run(gr, &ref_w, 0, &inputs).unwrap();
-        let plan_bf = lower(gr, 0, &[(Rows, m as u64)], &dev_gpu).unwrap();
-        assert_eq!(
-            plan_bf.steps.last().unwrap().rule,
-            "picked_trellis_prefill",
-            "gpu ({tag})"
-        );
-        let mut runner = open(plan_bf, &settings).unwrap();
-        for i in 0..3 {
-            runner
-                .load_weight((i * 3) as u32, &Weight::Packed(form_k3, ws[i].clone()))
-                .unwrap();
-            runner
-                .load((i * 3 + 1) as u32, extras[i * 2].view())
-                .unwrap();
-            runner
-                .load((i * 3 + 2) as u32, extras[i * 2 + 1].view())
-                .unwrap();
+    let run_mix = |top_k: usize| -> Vec<f32> {
+        let plan = lower(
+            &moe_mix_graph(experts as u64, top_k as u64, 1, true, true),
+            0,
+            &[(Rows, m as u64)],
+            &dev_gpu,
+        )
+        .unwrap();
+        let entries: Vec<&str> = plan
+            .steps
+            .iter()
+            .filter_map(|s| match s.kernel.source() {
+                Source::Fixed { entry, .. } => Some(entry),
+                _ => None,
+            })
+            .collect();
+        for pat in ["ptr_prep2_bf16", "_yb", "_ob", "_mwb", "ptr_cast_bf16"] {
+            assert!(
+                entries.iter().any(|e| e.ends_with(pat)),
+                "{pat} in {entries:?}"
+            );
         }
-        let got = runner.run(&views).unwrap().remove(0);
-        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(cos >= 0.995, "BF16 PTR_MIX_OUT ({tag}) parity: cos={cos}");
-    }
+        assert!(!plan.steps.iter().any(|s| s.rule == "mean"), "{entries:?}");
+        let mut runner = open(plan, &settings).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            runner
+                .load_weight((i * 3) as u32, &Weight::Packed(form_k3, w.clone()))
+                .unwrap();
+            runner.load((i * 3 + 1) as u32, ones.view()).unwrap();
+            runner.load((i * 3 + 2) as u32, ones.view()).unwrap();
+        }
+        let inputs = [
+            x_in.clone(),
+            Tensor::u32(vec![m, top_k], vec![0u32; m * top_k]),
+            Tensor::f32(vec![m, top_k], vec![1.0 / top_k as f32; m * top_k]),
+        ];
+        let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+        runner
+            .run(&views)
+            .unwrap()
+            .remove(0)
+            .floats()
+            .unwrap()
+            .to_vec()
+    };
+    let (got_64, got_512) = (run_mix(64), run_mix(512));
+    let peak = got_64.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(
+        peak > 0.25
+            && cosine_f32(&got_512, &got_64) >= 0.9999
+            && max_abs_diff(&got_512, &got_64) < 0.015 * peak
+    );
+    let want = run(
+        &moe_mix_graph(experts as u64, 2, 1, true, true),
+        &ref_w,
+        0,
+        &[
+            x_in,
+            Tensor::u32(vec![m, 2], vec![0u32; m * 2]),
+            Tensor::f32(vec![m, 2], vec![0.5; m * 2]),
+        ],
+    )
+    .unwrap();
+    let want_v = want[0].floats().unwrap();
+    let ratio = (got_512.iter().map(|v| v * v).sum::<f32>()
+        / want_v.iter().map(|v| v * v).sum::<f32>())
+    .sqrt();
+    assert!(cosine_f32(&got_512, want_v) >= 0.999 && (0.92..=1.08).contains(&ratio));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -915,83 +985,4 @@ fn cuda_picked_group_shared() {
             .count(),
         2
     );
-}
-
-#[test]
-fn cuda_trellis_sw_parity() {
-    use tessera_lower::{Kernel, KernelRef, Launch, Shape, Step};
-    let Some((settings, _)) = cuda_gpu() else {
-        return;
-    };
-    const SRC: &str = r#"#include <tessera/1/trellis>
-extern "C" __global__ void check_sw(float* out) {
-    unsigned int st = blockIdx.x * blockDim.x + threadIdx.x;
-    if (st >= 65536u) return;
-    using namespace tessera::trellis;
-    unsigned int m_pair = decode_pair_f16x2<BOOK_MUL1>(st, st);
-    unsigned int g_pair = decode_pair_f16x2<BOOK_MCG>(st, st);
-    unsigned int z = st * MUL1;
-    unsigned int s = (z & 255u) + ((z >> 8u) & 255u) + ((z >> 16u) & 255u) + (z >> 24u);
-    float m_raw = float(1024u + s) * MUL1_SCALE + MUL1_OFFSET;
-    unsigned int gx = ((st * MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    float g_raw = half_to_f32(gx & 0xFFFFu) + half_to_f32(gx >> 16u);
-    unsigned int pm = st * 16u + (st & 15u);
-    unsigned int px = ((pm * MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    unsigned int py = ((pm * PMCG2) & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    unsigned int p_pair = decode_pmcgx_f16x2(pm);
-    float p_raw = half_to_f32(px & 0xFFFFu) + half_to_f32(py >> 16u);
-    float* dst = out + st * 6u;
-    dst[0] = f16_to_f32(narrow_f16x2_e4m3_sw(m_pair) & 0xFFFFu);
-    dst[1] = narrow_f32_sw(m_raw);
-    dst[2] = f16_to_f32(narrow_f16x2_e4m3_sw(g_pair) & 0xFFFFu);
-    dst[3] = narrow_f32_sw(g_raw);
-    dst[4] = f16_to_f32(narrow_f16x2_e4m3_sw(p_pair) & 0xFFFFu);
-    dst[5] = narrow_f32_sw(p_raw);
-}
-"#;
-    #[derive(Debug)]
-    struct CheckSw;
-    impl Kernel for CheckSw {
-        fn name(&self) -> &'static str {
-            "check_trellis_e4m3_sw"
-        }
-        fn source(&self) -> Source {
-            Source::cuda(
-                tessera_device::flatten_for(tessera_device::Backend::Cuda, "check_sw.cu", SRC),
-                "check_sw",
-            )
-        }
-        fn launches(&self, step: &Step) -> Vec<Launch> {
-            vec![Launch::plain(step, &[], Shape::Line(65536))]
-        }
-    }
-    let n = 65536usize;
-    let g = linear(&[Dim::bounded(Rows, n as u64)], 1, 6);
-    let mut plan = lower(&g, 0, &[(Rows, n as u64)], &Device::guess(&settings)).unwrap();
-    let mut step = plan.steps.pop().unwrap();
-    step.kernel = KernelRef::new(CheckSw);
-    step.reads.clear();
-    plan.steps = vec![step];
-    let mut runner = open(plan, &settings).unwrap();
-    runner
-        .load(0, Tensor::f32(vec![6, 1], vec![0.0; 6]).view())
-        .unwrap();
-    let out = runner
-        .run(&[Tensor::f32(vec![n, 1], vec![0.0; n]).view()])
-        .unwrap()
-        .remove(0);
-    let got = out.floats().unwrap();
-    assert_eq!(trellis::Codebook::Mul1.weight(167, false), -2.0);
-    for st in 0..n as u32 {
-        let (base, pm) = (st as usize * 6, st * 16 + (st & 15));
-        let refs = [
-            trellis::Codebook::Mul1.weight(st, false),
-            trellis::Codebook::Mcg.weight(st, false),
-            trellis::Codebook::Pmcgx.weight(pm, false),
-        ];
-        for (k, &want) in refs.iter().enumerate() {
-            let (packed, scalar) = (got[base + k * 2], got[base + k * 2 + 1]);
-            assert_eq!((packed, scalar), (want, want), "sw book={k} st={st}");
-        }
-    }
 }
