@@ -49,7 +49,7 @@ pub(super) struct Measure {
     /// Answers that run at once. One by default.
     #[serde(default = "one")]
     streams: usize,
-    /// Text to repeat in place of the default sentence.
+    /// Text each stream cycles through. Periodic text can repeat prompts.
     #[serde(default)]
     text: Option<String>,
 }
@@ -58,22 +58,46 @@ fn one() -> usize {
     1
 }
 
-/// One prompt per stream, each starting further into the text.
+/// One prompt per stream. See `marked` and `cycled`.
 pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>>, String> {
-    let words = match &ask.text {
-        Some(text) => text.clone(),
-        None => SENTENCE.repeat(ask.prompt_tokens),
+    let encode = |text: &str| tokens.encode(text).map_err(|e| e.to_string());
+    let Some(text) = &ask.text else {
+        let body = encode(&SENTENCE.repeat(ask.prompt_tokens))?;
+        let mut out = Vec::with_capacity(ask.streams);
+        for i in 0..ask.streams {
+            let mut prompt = encode(&marked(i, ask.streams))?;
+            prompt.extend_from_slice(&body);
+            prompt.truncate(ask.prompt_tokens.max(1));
+            out.push(prompt);
+        }
+        return Ok(out);
     };
-    let once = tokens.encode(&words).map_err(|e| e.to_string())?;
-    if once.is_empty() && ask.text.is_some() {
+    let once = encode(text)?;
+    if once.is_empty() {
         return Err("`text` has no tokens".into());
     }
+    Ok(cycled(&once, ask))
+}
+
+/// Stream `i`'s lead character and number. None for one stream.
+fn marked(i: usize, streams: usize) -> String {
+    if streams == 1 {
+        return String::new();
+    }
+    // Up to 94 streams, no two share a first token.
+    let leads = usize::from(b'~' - b'!') + 1;
+    let lead = char::from(b'!' + (i % leads) as u8);
+    format!("{lead} {i}\n")
+}
+
+/// Stream `i` starts `i / streams` into `once`, cycling.
+fn cycled(once: &[u32], ask: &Measure) -> Vec<Vec<u32>> {
     let mut out = Vec::with_capacity(ask.streams);
     for i in 0..ask.streams {
         let cycled = once.iter().cycle().skip(i * once.len() / ask.streams);
         out.push(cycled.take(ask.prompt_tokens.max(1)).copied().collect());
     }
-    Ok(out)
+    out
 }
 
 /// One stream's answer, with seconds from the measure's start.
@@ -83,8 +107,11 @@ pub(super) struct Ran {
     pub(super) tokens: usize,
     /// Prompt tokens that kept rows covered.
     pub(super) cached: usize,
-    /// Seconds to the first token.
-    pub(super) first: f64,
+    /// Seconds to the first token. None without tokens.
+    pub(super) first: Option<f64>,
+    /// Seconds to the last token. None without tokens.
+    pub(super) last: Option<f64>,
+    /// Seconds to the answer's end.
     pub(super) seconds: f64,
 }
 
@@ -99,19 +126,29 @@ pub(super) fn run(
     let count = prompts.len();
     for (at, prompt) in prompts.into_iter().enumerate() {
         let (done, prompt_tokens) = (done.clone(), prompt.len());
-        let mut first = None;
+        let (mut first, mut last, mut seen) = (None, None, 0);
         let sink = move |step| {
             let now = start.elapsed().as_secs_f64();
-            let Step::Done { tokens, cached, .. } = step else {
+            // A cut stop's last token shows only in `Done`.
+            let count = match &step {
+                Step::Token { .. } => seen + 1,
+                Step::Text { token, .. } => *token,
+                Step::Done { tokens, .. } => *tokens,
+            };
+            if count > seen {
+                seen = count;
                 first.get_or_insert(now);
+                last = Some(now);
+            }
+            let Step::Done { tokens, cached, .. } = step else {
                 return true;
             };
-            let first = first.unwrap_or(now);
             let ran = Ran {
                 prompt_tokens,
                 tokens,
                 cached,
                 first,
+                last,
                 seconds: now,
             };
             let _ = done.send((at, ran));
