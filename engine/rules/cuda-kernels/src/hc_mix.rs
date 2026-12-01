@@ -5,8 +5,8 @@ use tessera_device::{Backend, cuda_rule, flatten_for, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
-    load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term,
+    Tree, load_key,
 };
 
 const KERNEL: &str = include_str!("hc_mix.cu");
@@ -159,6 +159,10 @@ fn match_scaled_mm(tree: &Tree, at: T) -> Option<(T, T, usize, usize, usize, f32
     }
     let (x_id, w_id) = (mat.args[0], mat.args[1]);
     if !tree.leaf(w_id) || tree.node(w_id).form.name() != BF16_FORM.name() {
+        return None;
+    }
+    let x_bf16 = form_bf16(tree.node(x_id).form)?;
+    if !x_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
         return None;
     }
     let [n, k] = tree.node(w_id).shape[..] else {
@@ -423,6 +427,9 @@ fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ) else {
             continue;
         };
+        if !d_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
+            continue;
+        }
         let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
         let kernel = HcUpMix {
             rows,

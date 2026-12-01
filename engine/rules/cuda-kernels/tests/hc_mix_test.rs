@@ -6,14 +6,16 @@ use tessera_gpukit::{
     platform::Platform,
 };
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output,
-    Port, Role, Row, Shape, Stage, TensorType, View, Weight,
+    Act, Composite, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op,
+    Output, Port, Region, Role, Row, Shape, Stage, TensorType, View, Weight,
 };
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, Limits, Pins, Settings, form::BF16_FORM, lower};
+use tessera_lower::{
+    Compute, Device, Limits, Pins, Recipe, Scoped, Settings, form::BF16_FORM, lower,
+};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use {tessera_cuda_kernels as _, tessera_kernels as _, tessera_linear as _};
 
 fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, dims: Vec<DimExpr>, dt: DType) -> NodeId {
@@ -78,125 +80,83 @@ fn push_up_mix(
     )
 }
 
-fn hc_up_mix_graph(hidden: u64, rank: u64, dt_down: DType, dt_hn: DType, dt_w: DType) -> Graph {
-    let hc = 4u64;
-    let r = DimExpr::from(Rows);
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
-    let dd = vec![r.clone(), rank.into()];
-    let hd = vec![r.clone(), (hc * hidden).into()];
-    let down = push(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        dd.clone(),
-        dt_down,
-    );
-    let hn = push(
-        &mut g,
-        Op::Input { entry: 0, port: 1 },
-        vec![],
-        hd.clone(),
-        dt_hn,
-    );
-    let w_up = push_weight(&mut g, vec![(hc * hidden).into(), rank.into()], dt_w);
-    let out = push_up_mix(&mut g, down, hn, w_up, r, hidden);
+fn finish(mut g: Graph, ins: Vec<(Vec<DimExpr>, DType)>, outs: &[NodeId]) -> Graph {
     g.entries.push(Entry {
         kind: EntryKind::Forward,
-        inputs: vec![
-            Port {
+        inputs: ins
+            .into_iter()
+            .map(|(d, dt)| Port {
                 role: Role::Tokens,
-                ty: TensorType::new(dd, dt_down),
-            },
-            Port {
-                role: Role::Tokens,
-                ty: TensorType::new(hd, dt_hn),
-            },
-        ],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: out,
-        }],
+                ty: TensorType::new(d, dt),
+            })
+            .collect(),
+        outputs: outs
+            .iter()
+            .map(|&node| Output {
+                role: Role::Logits,
+                node,
+            })
+            .collect(),
     });
     g
 }
 
-fn hc_pre_graph(hidden: u64, rank: u64, dt_hn: DType, dt_w: DType) -> Graph {
-    let hc = 4u64;
+fn push_input(g: &mut Graph, port: u32, dims: &[DimExpr], dt: DType) -> NodeId {
+    push(g, Op::Input { entry: 0, port }, vec![], dims.to_vec(), dt)
+}
+
+fn hc_up_mix_graph(hidden: u64, rank: u64, dt_down: DType, dt_hn: DType, dt_w: DType) -> Graph {
     let r = DimExpr::from(Rows);
     let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
-    let hd = vec![r.clone(), (hc * hidden).into()];
     let dd = vec![r.clone(), rank.into()];
-    let id = vec![r.clone(), hc.into()];
-    let hn = push(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        hd.clone(),
-        dt_hn,
-    );
-    let w_dn = push_weight(&mut g, vec![rank.into(), (hc * hidden).into()], dt_w);
-    let w_inj = push_weight(&mut g, vec![hc.into(), (hc * hidden).into()], dt_w);
-    let w_up = push_weight(&mut g, vec![(hc * hidden).into(), rank.into()], dt_w);
+    let hd = vec![r.clone(), (4 * hidden).into()];
+    let down = push_input(&mut g, 0, &dd, dt_down);
+    let hn = push_input(&mut g, 1, &hd, dt_hn);
+    let w_up = push_weight(&mut g, vec![(4 * hidden).into(), rank.into()], dt_w);
+    let out = push_up_mix(&mut g, down, hn, w_up, r, hidden);
+    finish(g, vec![(dd, dt_down), (hd, dt_hn)], &[out])
+}
 
-    let dn_mm = push(&mut g, Op::Matmul, vec![hn, w_dn], dd.clone(), DType::F32);
-    let dn_sc = push(
-        &mut g,
-        Op::Row(Row(vec![Stage::Scale(0.25)])),
-        vec![dn_mm],
-        dd.clone(),
-        DType::F32,
-    );
-    let down = push(
-        &mut g,
-        Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-        vec![dn_sc],
-        dd,
-        DType::F32,
-    );
+fn push_down_inj(
+    g: &mut Graph,
+    hn: NodeId,
+    w_dn: NodeId,
+    w_inj: NodeId,
+    dd: Vec<DimExpr>,
+    id: Vec<DimExpr>,
+) -> (NodeId, NodeId) {
+    let row = |g: &mut Graph, st: Stage, arg: NodeId, d: &Vec<DimExpr>| {
+        push(g, Op::Row(Row(vec![st])), vec![arg], d.clone(), DType::F32)
+    };
+    let dn_mm = push(g, Op::Matmul, vec![hn, w_dn], dd.clone(), DType::F32);
+    let dn_sc = row(g, Stage::Scale(0.25), dn_mm, &dd);
+    let down = row(g, Stage::Act(Act::Silu), dn_sc, &dd);
+    let inj_mm = push(g, Op::Matmul, vec![hn, w_inj], id.clone(), DType::F32);
+    let inj_sc = row(g, Stage::Scale(0.25), inj_mm, &id);
+    let inj_sig = row(g, Stage::Act(Act::Sigmoid), inj_sc, &id);
+    let inj = row(g, Stage::Scale(2.0), inj_sig, &id);
+    (down, inj)
+}
 
-    let inj_mm = push(&mut g, Op::Matmul, vec![hn, w_inj], id.clone(), DType::F32);
-    let inj_sc = push(
+fn hc_pre_graph(hidden: u64, rank: u64, dt_hn: DType, dt_w: DType) -> Graph {
+    let w_cols: DimExpr = (4 * hidden).into();
+    let r = DimExpr::from(Rows);
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
+    let hd = vec![r.clone(), w_cols.clone()];
+    let hn = push_input(&mut g, 0, &hd, dt_hn);
+    let w_dn = push_weight(&mut g, vec![rank.into(), w_cols.clone()], dt_w);
+    let w_inj = push_weight(&mut g, vec![4u64.into(), w_cols.clone()], dt_w);
+    let w_up = push_weight(&mut g, vec![w_cols, rank.into()], dt_w);
+    let (down, inj) = push_down_inj(
         &mut g,
-        Op::Row(Row(vec![Stage::Scale(0.25)])),
-        vec![inj_mm],
-        id.clone(),
-        DType::F32,
+        hn,
+        w_dn,
+        w_inj,
+        vec![r.clone(), rank.into()],
+        vec![r.clone(), 4u64.into()],
     );
-    let inj_sig = push(
-        &mut g,
-        Op::Row(Row(vec![Stage::Act(Act::Sigmoid)])),
-        vec![inj_sc],
-        id.clone(),
-        DType::F32,
-    );
-    let inj = push(
-        &mut g,
-        Op::Row(Row(vec![Stage::Scale(2.0)])),
-        vec![inj_sig],
-        id,
-        DType::F32,
-    );
-
     let mixed = push_up_mix(&mut g, down, hn, w_up, r, hidden);
-
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs: vec![Port {
-            role: Role::Tokens,
-            ty: TensorType::new(hd, dt_hn),
-        }],
-        outputs: vec![
-            Output {
-                role: Role::Logits,
-                node: mixed,
-            },
-            Output {
-                role: Role::Logits,
-                node: inj,
-            },
-        ],
-    });
-    g
+    finish(g, vec![(hd, dt_hn)], &[mixed, inj])
 }
 
 fn to_f32(t: &Tensor) -> Vec<f32> {
@@ -246,6 +206,70 @@ fn gb10_platform() -> Platform {
     }
 }
 
+fn with_matmul_exact(mut g: Graph, which: usize) -> Graph {
+    let mm_idx = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.op == Op::Matmul)
+        .nth(which)
+        .expect("missing Matmul")
+        .0;
+    let id = NodeId(mm_idx as u32);
+    g.regions.push(Region {
+        kind: Composite::Layer,
+        start: id,
+        end: NodeId(id.0 + 1),
+        inputs: g.nodes[mm_idx].args.clone(),
+        outputs: vec![id],
+    });
+    g
+}
+
+fn export_matmuls(mut g: Graph) -> Graph {
+    let mats: Vec<NodeId> = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.op == Op::Matmul).then_some(NodeId(i as u32)))
+        .collect();
+    for node in mats {
+        g.entries[0].outputs.push(Output {
+            role: Role::Logits,
+            node,
+        });
+    }
+    g
+}
+
+fn hc_down_inject_graph(k: u64, n_dn: u64, n_inj: u64, dt_hn: DType, dt_w: DType) -> Graph {
+    let r = DimExpr::from(Rows);
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
+    let (hd, dd, id) = (
+        vec![r.clone(), k.into()],
+        vec![r.clone(), n_dn.into()],
+        vec![r.clone(), n_inj.into()],
+    );
+    let hn = push(
+        &mut g,
+        Op::Input { entry: 0, port: 0 },
+        vec![],
+        hd.clone(),
+        dt_hn,
+    );
+    let w_dn = push_weight(&mut g, vec![n_dn.into(), k.into()], dt_w);
+    let w_inj = push_weight(&mut g, vec![n_inj.into(), k.into()], dt_w);
+    let (down, inj) = push_down_inj(&mut g, hn, w_dn, w_inj, dd.clone(), id);
+    let down_out = push(
+        &mut g,
+        Op::Row(Row(vec![Stage::Scale(1.0)])),
+        vec![down],
+        dd,
+        DType::F32,
+    );
+    finish(g, vec![(hd, dt_hn)], &[down_out, inj])
+}
+
 #[test]
 fn hc_mix_select() {
     let src = cuda_hc_mix_source();
@@ -258,26 +282,87 @@ fn hc_mix_select() {
         assert!(src.contains(sym), "missing {sym}");
     }
     let s = Settings::default();
-    let dev = Device::guess(&s)
+    let dev_exact = Device::guess(&s)
         .on(gb10_platform())
         .pinned(Pins::all(BF16_FORM));
+    let dev_bf16 = dev_exact.clone().with_compute(Compute::Bf16);
 
-    let g_up = hc_up_mix_graph(2560, 320, DType::F32, DType::F32, DType::Bf16);
-    let plan_up = lower(&g_up, 0, &[(Rows, 2048)], &dev).unwrap();
+    let g_up_f32 = hc_up_mix_graph(2560, 320, DType::F32, DType::F32, DType::Bf16);
+    let g_pre_f32 = hc_pre_graph(2560, 320, DType::F32, DType::Bf16);
+
+    // Compute::Exact rejects F32 activations with BF16 weights.
+    let p_up_ex = lower(&g_up_f32, 0, &[(Rows, 2048)], &dev_exact).unwrap();
+    assert!(!p_up_ex.steps.iter().any(|st| st.rule == "cuda_hc_up_mix"));
+    let p_pre_ex = lower(&g_pre_f32, 0, &[(Rows, 2048)], &dev_exact).unwrap();
+    assert!(
+        !p_pre_ex
+            .steps
+            .iter()
+            .any(|st| st.rule == "cuda_hc_down_inject" || st.rule == "cuda_hc_up_mix")
+    );
+
+    // Compute::Exact allows BF16 activations with BF16 weights.
+    let g_up_bf = hc_up_mix_graph(2560, 320, DType::Bf16, DType::Bf16, DType::Bf16);
+    let p_up_bf = lower(&g_up_bf, 0, &[(Rows, 2048)], &dev_exact).unwrap();
+    assert_eq!(
+        p_up_bf.steps.iter().map(|st| st.rule).collect::<Vec<_>>(),
+        vec!["cuda_hc_up_mix"]
+    );
+    let mut bf_pins = Pins::all(BF16_FORM);
+    bf_pins.activations = BF16_FORM;
+    let dev_exact_bf = Device::guess(&s).on(gb10_platform()).pinned(bf_pins);
+    let g_pre_bf = hc_pre_graph(2560, 320, DType::Bf16, DType::Bf16);
+    let p_pre_bf = lower(&g_pre_bf, 0, &[(Rows, 2048)], &dev_exact_bf).unwrap();
+    assert_eq!(
+        p_pre_bf.steps.iter().map(|st| st.rule).collect::<Vec<_>>(),
+        vec!["cuda_hc_down_inject", "cuda_hc_up_mix"]
+    );
+
+    // Compute::Bf16 selects both rules on F32 activations.
+    let plan_up = lower(&g_up_f32, 0, &[(Rows, 2048)], &dev_bf16).unwrap();
     assert_eq!(
         plan_up.steps.iter().map(|st| st.rule).collect::<Vec<_>>(),
         vec!["cuda_hc_up_mix"]
     );
-
-    let g_pre = hc_pre_graph(2560, 320, DType::F32, DType::Bf16);
-    let plan_pre = lower(&g_pre, 0, &[(Rows, 2048)], &dev).unwrap();
+    let plan_pre = lower(&g_pre_f32, 0, &[(Rows, 2048)], &dev_bf16).unwrap();
     assert_eq!(
         plan_pre.steps.iter().map(|st| st.rule).collect::<Vec<_>>(),
         vec!["cuda_hc_down_inject", "cuda_hc_up_mix"]
     );
+
+    // Per-node Compute::Exact override rejects each matmul.
+    let scoped_recipe = Recipe {
+        pins: Pins::all(BF16_FORM),
+        compute: Compute::Bf16,
+        scoped: vec![Scoped {
+            at: "layer.0".into(),
+            compute: Some(Compute::Exact),
+            ..Scoped::default()
+        }],
+        ..Recipe::default()
+    };
+    let dev_scoped = Device::guess(&s).on(gb10_platform()).with(&scoped_recipe);
+    for (which, banned) in [
+        (0usize, "cuda_hc_down_inject"),
+        (1, "cuda_hc_down_inject"),
+        (2, "cuda_hc_up_mix"),
+    ] {
+        let gs = with_matmul_exact(g_pre_f32.clone(), which);
+        let ps = lower(&gs, 0, &[(Rows, 2048)], &dev_scoped).unwrap();
+        assert!(
+            !ps.steps.iter().any(|st| st.rule == banned),
+            "per-node Exact on matmul[{which}] must reject {banned}"
+        );
+    }
 }
 
-fn cuda_dev(settings: &Settings, platform: &Platform, bf16_act: bool, bf16_out: bool) -> Device {
+fn cuda_dev(
+    settings: &Settings,
+    platform: &Platform,
+    bf16_act: bool,
+    bf16_out: bool,
+    compute: Compute,
+) -> Device {
     let mut pins = Pins::all(BF16_FORM);
     if bf16_act {
         pins.activations = BF16_FORM;
@@ -285,7 +370,10 @@ fn cuda_dev(settings: &Settings, platform: &Platform, bf16_act: bool, bf16_out: 
     if bf16_out {
         pins.outputs = BF16_FORM;
     }
-    Device::guess(settings).pinned(pins).on(platform.clone())
+    Device::guess(settings)
+        .with_compute(compute)
+        .pinned(pins)
+        .on(platform.clone())
 }
 
 #[test]
@@ -300,19 +388,46 @@ fn hc_mix_parity() {
         &hc_up_mix_graph(64, 64, DType::F32, DType::F32, DType::Bf16),
         0,
         &[(Rows, 64)],
-        &Device::guess(&settings).pinned(Pins::all(BF16_FORM)),
+        &Device::guess(&settings)
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::all(BF16_FORM)),
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
     let mut rng = Noise(9191);
 
-    for &(rows, hidden, rank, dt_down, dt_hn, bf16_out) in &[
-        (32usize, 64usize, 48usize, DType::F32, DType::F32, false),
-        (130, 128, 320, DType::F32, DType::F32, false),
-        (130, 128, 320, DType::Bf16, DType::F32, false),
-        (130, 128, 320, DType::Bf16, DType::Bf16, true),
+    for &(rows, hidden, rank, dt_down, dt_hn, bf16_out, compute) in &[
+        (
+            33usize,
+            96usize,
+            48usize,
+            DType::F32,
+            DType::F32,
+            false,
+            Compute::Bf16,
+        ),
+        (130, 128, 320, DType::F32, DType::F32, false, Compute::Bf16),
+        (
+            130,
+            128,
+            320,
+            DType::Bf16,
+            DType::F32,
+            false,
+            Compute::Exact,
+        ),
+        (
+            130,
+            128,
+            320,
+            DType::Bf16,
+            DType::Bf16,
+            true,
+            Compute::Exact,
+        ),
     ] {
         let g = hc_up_mix_graph(hidden as u64, rank as u64, dt_down, dt_hn, DType::Bf16);
+        let g_par = export_matmuls(g.clone());
         let g_ref = hc_up_mix_graph(
             hidden as u64,
             rank as u64,
@@ -320,12 +435,14 @@ fn hc_mix_parity() {
             DType::F32,
             DType::F32,
         );
-        let dev = cuda_dev(&settings, &platform, false, bf16_out);
+        let dev = cuda_dev(&settings, &platform, false, bf16_out, compute);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(
             (plan.steps.len(), plan.steps[0].rule),
             (1, "cuda_hc_up_mix")
         );
+        let par_plan = lower(&g_par, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert!(!par_plan.steps.iter().any(|st| st.rule == "cuda_hc_up_mix"));
 
         let down_in = make_tensor(vec![rows, rank], dt_down, &mut rng, 0.25);
         let hn_in = make_tensor(vec![rows, 4 * hidden], dt_hn, &mut rng, 0.5);
@@ -349,26 +466,43 @@ fn hc_mix_parity() {
             .unwrap()
             .remove(0);
 
-        let diff = max_abs_diff(&to_f32(&got), want[0].floats().unwrap());
-        assert!(
-            diff <= 2e-2,
-            "up_mix rows={rows} hidden={hidden} rank={rank} dt_down={dt_down:?} dt_hn={dt_hn:?} bf16_out={bf16_out}: diff={diff}"
+        let mut par_runner = open(par_plan, &settings).unwrap();
+        par_runner.load(0, w_up.view()).unwrap();
+        let got_par = par_runner
+            .run(&[down_in.view(), hn_in.view()])
+            .unwrap()
+            .remove(0);
+
+        let (gv, pv, wv) = (to_f32(&got), to_f32(&got_par), want[0].floats().unwrap());
+        let (d_fp, c_fp) = (max_abs_diff(&gv, wv), cosine_f32(&gv, wv));
+        let (d_par, c_par) = (max_abs_diff(&gv, &pv), cosine_f32(&gv, &pv));
+        eprintln!(
+            "hc_up_mix_parity rows={rows} hidden={hidden} rank={rank} dt_down={dt_down:?} dt_hn={dt_hn:?} bf16_out={bf16_out}: vs_parent(max_abs={d_par:.6e}, cos={c_par:.7}) vs_fp32(max_abs={d_fp:.6e}, cos={c_fp:.7})"
         );
+        assert!(d_fp <= 2e-2 && c_fp >= 0.9999 && d_par <= 2e-2 && c_par >= 0.9999);
     }
 
-    for &(rows, hidden, rank, dt_hn, bf16_store) in &[
-        (32usize, 64usize, 64usize, DType::F32, false),
-        (130, 128, 320, DType::F32, false),
-        (130, 128, 320, DType::Bf16, false),
-        (130, 128, 320, DType::Bf16, true),
+    for &(rows, hidden, rank, dt_hn, bf16_store, compute) in &[
+        (33usize, 96usize, 48usize, DType::F32, false, Compute::Bf16),
+        (130, 128, 320, DType::F32, false, Compute::Bf16),
+        (130, 128, 320, DType::Bf16, false, Compute::Bf16),
+        (130, 128, 320, DType::Bf16, true, Compute::Exact),
     ] {
         let g = hc_pre_graph(hidden as u64, rank as u64, dt_hn, DType::Bf16);
+        let g_par = export_matmuls(g.clone());
         let g_ref = hc_pre_graph(hidden as u64, rank as u64, DType::F32, DType::F32);
-        let dev = cuda_dev(&settings, &platform, bf16_store, bf16_store);
+        let dev = cuda_dev(&settings, &platform, bf16_store, bf16_store, compute);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(
             plan.steps.iter().map(|st| st.rule).collect::<Vec<_>>(),
             vec!["cuda_hc_down_inject", "cuda_hc_up_mix"]
+        );
+        let par_plan = lower(&g_par, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert!(
+            !par_plan
+                .steps
+                .iter()
+                .any(|st| st.rule == "cuda_hc_down_inject" || st.rule == "cuda_hc_up_mix")
         );
 
         let k = 4 * hidden;
@@ -390,16 +524,89 @@ fn hc_mix_parity() {
         .unwrap();
 
         let mut runner = open(plan, &settings).unwrap();
-        runner.load(0, w_dn.view()).unwrap();
-        runner.load(1, w_inj.view()).unwrap();
-        runner.load(2, w_up.view()).unwrap();
+        for (i, w) in [&w_dn, &w_inj, &w_up].into_iter().enumerate() {
+            runner.load(i as u32, w.view()).unwrap();
+        }
         let got = runner.run(&[hn_in.view()]).unwrap();
 
-        let d_mixed = max_abs_diff(&to_f32(&got[0]), want[0].floats().unwrap());
-        let d_inj = max_abs_diff(&to_f32(&got[1]), want[1].floats().unwrap());
+        let mut par_runner = open(par_plan, &settings).unwrap();
+        for (i, w) in [&w_dn, &w_inj, &w_up].into_iter().enumerate() {
+            par_runner.load(i as u32, w.view()).unwrap();
+        }
+        let got_par = par_runner.run(&[hn_in.view()]).unwrap();
+
+        for (oi, name) in [(0usize, "mixed"), (1, "inj")] {
+            let (gv, pv, wv) = (
+                to_f32(&got[oi]),
+                to_f32(&got_par[oi]),
+                want[oi].floats().unwrap(),
+            );
+            let (d_fp, c_fp) = (max_abs_diff(&gv, wv), cosine_f32(&gv, wv));
+            let (d_par, c_par) = (max_abs_diff(&gv, &pv), cosine_f32(&gv, &pv));
+            eprintln!(
+                "hc_pre_parity {name} rows={rows} hidden={hidden} rank={rank} dt_hn={dt_hn:?} bf16_store={bf16_store}: vs_parent(max_abs={d_par:.6e}, cos={c_par:.7}) vs_fp32(max_abs={d_fp:.6e}, cos={c_fp:.7})"
+            );
+            assert!(d_fp <= 2.5e-2 && c_fp >= 0.9995 && d_par <= 2.5e-2 && c_par >= 0.9995);
+        }
+    }
+
+    // Odd/tail column dimensions for cuda_hc_down_inject (rows=33, k=384, n_dn=37, n_inj=3).
+    for &(dt_hn, bf16_store, compute) in &[
+        (DType::F32, false, Compute::Bf16),
+        (DType::Bf16, true, Compute::Exact),
+    ] {
+        let (rows, k, n_dn, n_inj) = (33usize, 384usize, 37usize, 3usize);
+        let g = hc_down_inject_graph(k as u64, n_dn as u64, n_inj as u64, dt_hn, DType::Bf16);
+        let g_par = export_matmuls(g.clone());
+        let g_ref =
+            hc_down_inject_graph(k as u64, n_dn as u64, n_inj as u64, DType::F32, DType::F32);
+        let dev = cuda_dev(&settings, &platform, bf16_store, bf16_store, compute);
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert!(plan.steps.iter().any(|st| st.rule == "cuda_hc_down_inject"));
+        let par_plan = lower(&g_par, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert!(
-            d_mixed <= 2.5e-2 && d_inj <= 2.5e-2,
-            "pre rows={rows} hidden={hidden} rank={rank} dt_hn={dt_hn:?} bf16_store={bf16_store}: d_mixed={d_mixed} d_inj={d_inj}"
+            !par_plan
+                .steps
+                .iter()
+                .any(|st| st.rule == "cuda_hc_down_inject")
         );
+
+        let hn_in = make_tensor(vec![rows, k], dt_hn, &mut rng, 0.4);
+        let w_dn = make_tensor(vec![n_dn, k], DType::Bf16, &mut rng, 0.15);
+        let w_inj = make_tensor(vec![n_inj, k], DType::Bf16, &mut rng, 0.15);
+        let want = run(
+            &g_ref,
+            &[
+                Tensor::f32(vec![n_dn, k], to_f32(&w_dn)),
+                Tensor::f32(vec![n_inj, k], to_f32(&w_inj)),
+            ],
+            0,
+            &[Tensor::f32(vec![rows, k], to_f32(&hn_in))],
+        )
+        .unwrap();
+
+        let mut runner = open(plan, &settings).unwrap();
+        runner.load(0, w_dn.view()).unwrap();
+        runner.load(1, w_inj.view()).unwrap();
+        let got = runner.run(&[hn_in.view()]).unwrap();
+
+        let mut par_runner = open(par_plan, &settings).unwrap();
+        par_runner.load(0, w_dn.view()).unwrap();
+        par_runner.load(1, w_inj.view()).unwrap();
+        let got_par = par_runner.run(&[hn_in.view()]).unwrap();
+
+        for (oi, name) in [(0usize, "down"), (1, "inj")] {
+            let (gv, pv, wv) = (
+                to_f32(&got[oi]),
+                to_f32(&got_par[oi]),
+                want[oi].floats().unwrap(),
+            );
+            let (d_fp, c_fp) = (max_abs_diff(&gv, wv), cosine_f32(&gv, wv));
+            let (d_par, c_par) = (max_abs_diff(&gv, &pv), cosine_f32(&gv, &pv));
+            eprintln!(
+                "hc_di_tail_parity {name} rows={rows} k={k} n_dn={n_dn} n_inj={n_inj} dt_hn={dt_hn:?} bf16_store={bf16_store}: vs_parent(max_abs={d_par:.6e}, cos={c_par:.7}) vs_fp32(max_abs={d_fp:.6e}, cos={c_fp:.7})"
+            );
+            assert!(d_fp <= 2.5e-2 && c_fp >= 0.9995 && d_par <= 2.5e-2 && c_par >= 0.9995);
+        }
     }
 }
