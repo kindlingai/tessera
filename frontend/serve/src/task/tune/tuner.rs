@@ -9,7 +9,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use tessera_engine::turns::Asker;
 use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
-use tessera_engine::{LAYOUTS, Recipe, Report, SITES, form, labels, layers};
+use tessera_engine::{BASES, KnobEntry, Knobs, LAYOUTS, MODULES, Recipe, Report, SITES, Target};
+use tessera_engine::{form, labels, layers};
 use tessera_tasks::api::{Generator, Params, Step, Tune};
 
 /// The body of an explain or apply request.
@@ -19,19 +20,78 @@ struct Ask {
     recipe: Recipe,
     /// Decode rows to lower. One by default.
     #[serde(default)]
-    rows: Option<usize>,
+    rows: Option<Rows>,
     /// Prefill rows to lower. One step's chunk by default.
     #[serde(default)]
     prefill_rows: Option<usize>,
 }
 
-/// The last reload's recipe, time and error.
-#[derive(Default)]
-struct Reload {
-    applying: bool,
+/// Decode row counts: one number or a list.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Rows {
+    One(usize),
+    Each(Vec<usize>),
+}
+
+/// Where an apply is.
+#[derive(Debug, Default)]
+enum Stage {
+    /// The engine runs the current recipe.
+    #[default]
+    Running,
+    /// An apply waits for the generator loop.
+    Asked(Box<Recipe>),
+    /// The generator loop reloads the engine.
+    Loading,
+}
+
+/// The apply stage and the last reload, under one lock.
+#[derive(Debug, Default)]
+pub(super) struct Reload {
+    stage: Stage,
     loads: u32,
     seconds: f64,
     error: Option<String>,
+}
+
+impl Reload {
+    /// Running to asked. Refused while an apply is under way.
+    pub(super) fn ask(&mut self, recipe: Recipe) -> Result<(), String> {
+        match self.stage {
+            Stage::Running => {
+                self.stage = Stage::Asked(Box::new(recipe));
+                Ok(())
+            }
+            _ => Err("a reload is already running".into()),
+        }
+    }
+
+    /// Asked to loading. Gives the recipe to load.
+    pub(super) fn take(&mut self) -> Option<Recipe> {
+        match std::mem::take(&mut self.stage) {
+            Stage::Asked(recipe) => {
+                self.stage = Stage::Loading;
+                Some(*recipe)
+            }
+            stage => {
+                self.stage = stage;
+                None
+            }
+        }
+    }
+
+    /// Loading to running, with the reload's time and error.
+    pub(super) fn done(&mut self, seconds: f64, error: Option<String>) {
+        self.stage = Stage::Running;
+        self.loads += 1;
+        self.seconds = seconds;
+        self.error = error;
+    }
+
+    pub(super) fn applying(&self) -> bool {
+        !matches!(self.stage, Stage::Running)
+    }
 }
 
 /// Shared by the HTTP routes and the generator loop.
@@ -44,7 +104,6 @@ pub(crate) struct Tuner {
     /// Each layer's blocks and weights, from the built graph.
     layers: Value,
     recipe: Mutex<Recipe>,
-    pending: Mutex<Option<Recipe>>,
     reload: Mutex<Reload>,
     asker: Asker,
     /// Held while a measure runs, so the engine profiles.
@@ -84,7 +143,6 @@ impl Tuner {
             probe: Mutex::new(engine.probe()),
             layers: layer_shapes(graph),
             recipe: Mutex::new(recipe.clone()),
-            pending: Mutex::new(None),
             reload: Mutex::new(Reload::default()),
             asker,
             asks: asks.unwrap_or_default(),
@@ -110,7 +168,7 @@ impl Tuner {
 
     /// The recipe an apply waits with, if any.
     pub(crate) fn take(&self) -> Option<Recipe> {
-        lock(&self.pending).take()
+        lock(&self.reload).take()
     }
 
     /// Records a reload. `engine` runs `recipe` now.
@@ -123,40 +181,132 @@ impl Tuner {
     ) {
         *lock(&self.probe) = engine.probe();
         *lock(&self.recipe) = recipe.clone();
-        let mut reload = lock(&self.reload);
-        reload.applying = false;
-        reload.loads += 1;
-        reload.seconds = seconds;
-        reload.error = error;
+        lock(&self.reload).done(seconds, error);
     }
 
     /// The asked recipe, with the running rules and config.
-    fn read(&self, ask: &[u8]) -> Result<(Recipe, [usize; 2]), String> {
+    fn read(&self, ask: &[u8]) -> Result<(Recipe, Lowers), String> {
         let ask: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
         let mut recipe = ask.recipe;
         recipe.settle();
         let now = lock(&self.recipe);
         recipe.rules = now.rules.clone();
         recipe.config = now.config.clone();
-        let prefill = ask.prefill_rows.unwrap_or(self.chunk);
-        Ok((recipe, [ask.rows.unwrap_or(1), prefill]))
+        let lowers = Lowers {
+            rows: ask.rows.unwrap_or(Rows::One(1)),
+            prefill: ask.prefill_rows.unwrap_or(self.chunk),
+        };
+        Ok((recipe, lowers))
+    }
+
+    /// One report for `launch` under `recipe`.
+    fn report(&self, probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
+        let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
+        let lowered = tried.map_err(panicked)?.map_err(|e| e.to_string())?;
+        let (plan, report) = (&lowered.plan, &lowered.report);
+        let mut out = summary(report, plan);
+        out["spots"] = spots(probe.graph_of(&lowered), plan, report);
+        let rows = match launch {
+            Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
+        };
+        let (backend, chip) = probe.chip();
+        let rules = plan.steps.iter().map(|s| s.rule).collect();
+        out["values"] = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
+        out["target"] = json!({"rows": rows, "chip": chip});
+        Ok(out)
     }
 
     /// Decode and prefill reports for `recipe`.
-    fn lowered(&self, recipe: &Recipe, [rows, prefill]: [usize; 2]) -> Result<Value, String> {
+    fn lowered(&self, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
         let probe = lock(&self.probe);
-        let mut out = json!({});
-        for (key, launch) in [
-            ("decode", Launch::Decode(rows)),
-            ("prefill", Launch::Prefill(prefill)),
-        ] {
-            let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
-            let lowered = tried.map_err(panicked)?.map_err(|e| e.to_string())?;
-            out[key] = summary(&lowered.report, &lowered.plan);
-            out[key]["spots"] = spots(probe.graph_of(&lowered), &lowered.plan, &lowered.report);
-        }
-        Ok(out)
+        let decode = |rows| self.report(&probe, recipe, Launch::Decode(rows));
+        let decode = match &lowers.rows {
+            Rows::One(rows) => decode(*rows)?,
+            Rows::Each(each) => {
+                let mut reports = Vec::new();
+                for &rows in each {
+                    reports.push(decode(rows)?);
+                }
+                Value::Array(reports)
+            }
+        };
+        let prefill = self.report(&probe, recipe, Launch::Prefill(lowers.prefill))?;
+        Ok(json!({"decode": decode, "prefill": prefill}))
     }
+}
+
+/// The row counts an explain lowers.
+struct Lowers {
+    rows: Rows,
+    prefill: usize,
+}
+
+/// Each knob value the files of `rules` read at `target`.
+pub(super) fn values(
+    rules: &BTreeSet<&str>,
+    backend: &str,
+    target: &Target,
+    knobs: &Knobs,
+) -> Value {
+    let mut out = Vec::new();
+    for m in MODULES.iter() {
+        let on = m.backend().is_some_and(|b| b.name() == backend);
+        if !on || !rules.contains(m.rule) {
+            continue;
+        }
+        for d in m.defines.iter().filter(|d| d.knob.is_some()) {
+            let Some((value, set)) = m.value(d, knobs, target) else {
+                continue;
+            };
+            let from = match (set, value == d.base) {
+                (true, _) => "recipe",
+                (false, false) => "entry",
+                (false, true) if d.unset => "unset",
+                (false, true) => "base",
+            };
+            out.push(json!({
+                "kernel": m.kernel(), "file": m.file, "rule": m.rule, "name": d.name,
+                "define": d.define, "value": value, "from": from,
+            }));
+        }
+    }
+    Value::Array(out)
+}
+
+/// Entries of `name` as JSON.
+fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for e in entries.iter().filter(|e| e.name == name) {
+        out.push(json!({"value": e.value, "rows": e.rows, "chip": e.chip}));
+    }
+    out
+}
+
+/// A knob as JSON, with any kernel base values.
+pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64)) -> Value {
+    let mut row = json!({"kernel": kernel, "name": name, "least": range.0, "most": range.1});
+    let held = BASES.iter().find_map(|b| {
+        let d = b.defines.iter().find(|d| d.name == name)?;
+        (b.kernel() == kernel).then_some((b, d))
+    });
+    let Some((base, d)) = held else {
+        row["kind"] = json!("plain");
+        return row;
+    };
+    let mut files = Vec::new();
+    for m in MODULES.iter().filter(|m| m.key() == base.key()) {
+        files.push(json!({
+            "backend": m.backend().map(|b| b.name()), "file": m.file,
+            "reads": m.uses(d.define), "entries": entries_of(m.entries[1], name),
+        }));
+    }
+    row["kind"] = json!("base");
+    row["base"] = json!(d.base);
+    row["define"] = json!(d.define);
+    row["unset"] = json!(d.unset);
+    row["entries"] = json!(entries_of(base.entries, name));
+    row["files"] = json!(files);
+    row
 }
 
 /// One report and plan as JSON.
@@ -321,9 +471,7 @@ impl Tune for Tuner {
         }
         let mut knobs = Vec::new();
         for k in tessera_engine::knobs() {
-            knobs.push(
-                json!({"kernel": k.kernel, "name": k.name, "least": k.least, "most": k.most}),
-            );
+            knobs.push(knob_row(k.kernel, k.name, (k.least, k.most)));
         }
         let mut weights = Vec::new();
         for w in &probe.graph().weights {
@@ -358,7 +506,7 @@ impl Tune for Tuner {
         let reload = lock(&self.reload);
         json!({
             "recipe": recipe,
-            "applying": reload.applying,
+            "applying": reload.applying(),
             "loads": reload.loads,
             "seconds": reload.seconds,
             "error": reload.error,
@@ -366,8 +514,8 @@ impl Tune for Tuner {
     }
 
     fn explain(&self, ask: &[u8]) -> Result<Value, String> {
-        let (recipe, rows) = self.read(ask)?;
-        self.lowered(&recipe, rows)
+        let (recipe, lowers) = self.read(ask)?;
+        self.lowered(&recipe, &lowers)
     }
 
     fn measure(
@@ -434,17 +582,10 @@ impl Tune for Tuner {
         if self.ranked {
             return Err("other ranks follow this one: restart every rank with the recipe".into());
         }
-        let (recipe, rows) = self.read(ask)?;
+        let (recipe, lowers) = self.read(ask)?;
         // A recipe that does not lower never reaches the engine.
-        let lowered = self.lowered(&recipe, rows)?;
-        {
-            let mut reload = lock(&self.reload);
-            if reload.applying {
-                return Err("a reload is already running".into());
-            }
-            reload.applying = true;
-        }
-        *lock(&self.pending) = Some(recipe);
+        let lowered = self.lowered(&recipe, &lowers)?;
+        lock(&self.reload).ask(recipe)?;
         self.asker.asked();
         Ok(json!({"applying": true, "lowered": lowered}))
     }

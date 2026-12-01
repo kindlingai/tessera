@@ -167,6 +167,12 @@ impl Probe {
         &self.name
     }
 
+    /// The backend and architecture names, such as `cuda`, `sm_121`.
+    pub fn chip(&self) -> (&str, &str) {
+        let platform = &self.device.platform;
+        (&platform.backend, &platform.arch)
+    }
+
     /// The graph lowering reads, before any row split.
     pub fn graph(&self) -> &Graph {
         &self.graph

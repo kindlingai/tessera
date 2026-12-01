@@ -75,6 +75,7 @@ pub use tessera_graph::{
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
+pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
     Compute, Dtype, Filed, Knobs, Pick, Pins, Plan, Recipe, Report, SITES, Settings, Site, Weight,
     WeightShare, form, kept_row_widths, knobs, labels, rules,

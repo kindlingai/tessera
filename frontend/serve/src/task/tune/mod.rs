@@ -1,6 +1,8 @@
 //! The `--tune` routes: explain, apply and measure recipes.
 
 mod tuner;
+#[cfg(test)]
+mod tuner_test;
 
 use crate::wire::{bad, refuse};
 use crate::{Slot, reply};
