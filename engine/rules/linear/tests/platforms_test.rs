@@ -153,7 +153,7 @@ fn check_parts(listed: bool, target: &str, file: &str, dir: &Path) {
 fn check_rocm(tile: &Option<[usize; 3]>, target: &str, dir: &Path) {
     let cpu = format!("-mcpu={target}");
     for (probe, wave) in [
-        ("probe.cpp", "-mwavefrontsize32"),
+        ("probe.cpp", "-mno-wavefrontsize64"),
         ("probe64.cpp", "-mwavefrontsize64"),
     ] {
         let args = [
