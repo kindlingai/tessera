@@ -772,8 +772,6 @@ impl Drafter {
         if total_new > max_rows {
             return Err(Error::RowPlace);
         }
-        self.tap_rows += total_new as u64;
-        self.max_tap_end = self.max_tap_end.max(max_start);
         let filled = Self::tap_bucket(self.block, total_new, max_rows);
         let (tap_tensor, d2d) = self.pack_taps(jobs, filled)?;
         let total_blk = jobs.len() * self.block;
@@ -829,7 +827,10 @@ impl Drafter {
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)
+        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
+        self.tap_rows += total_new as u64;
+        self.max_tap_end = self.max_tap_end.max(max_start);
+        Ok(slots)
     }
 
     fn pack_taps(
