@@ -416,6 +416,29 @@ fn unchanged_overrides_stay() {
 }
 
 #[test]
+fn variant_files_stay() {
+    let (_g, ctx) = lock_ctx();
+    let dir = scratch_dir("variant-overrides");
+    let plan = |threads| {
+        let k = FixedKernel {
+            threads,
+            ..made_kernel("v", "variant_k")
+        };
+        make_plan(vec![64], vec![make_step(k, 0, 16)])
+    };
+    let (a, b) = (plan(128), plan(256));
+    let mut runner = open_runner_with(a.clone(), true, Some(dir.clone()));
+    runner.replan(&b).unwrap();
+    let compiles = ctx.stats_snapshot().2;
+    // The file holds the planned text of `a`.
+    assert!(runner.refresh().unwrap().is_empty());
+    runner.replan(&a).unwrap();
+    assert!(runner.refresh().unwrap().is_empty());
+    assert_eq!(ctx.stats_snapshot().2, compiles);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn marked_kernel_cached() {
     let (_g, ctx) = lock_ctx();
     let marked = || FixedKernel {

@@ -497,9 +497,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Notes each step's entry, once per distinct entry.
     fn index(&mut self, plan: &Plan) {
         (self.entries, self.uses) = (Vec::new(), Vec::new());
-        if self.overrides.is_none() {
+        let Some(files) = &mut self.overrides else {
             return;
-        }
+        };
+        let mut variants = HashSet::new();
         for (i, step) in plan.steps.iter().enumerate() {
             let source = step.kernel.source();
             let entry = overrides::entry(&source);
@@ -508,10 +509,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if at.is_none() {
                 self.entries.push((entry.to_string(), i));
             }
+            if variants.insert((source.hash(), kernels::group(step))) {
+                files.know(entry, &overrides::text(step, D::BACKEND));
+            }
         }
-        if let Some(files) = &mut self.overrides {
-            files.want(self.entries.iter().map(|(e, _)| e.as_str()));
-        }
+        files.want(self.entries.iter().map(|(e, _)| e.as_str()));
         // A served model's kernels need files to edit too.
         match self.write_files(plan) {
             Ok(written) if !written.is_empty() => {

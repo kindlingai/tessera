@@ -7,6 +7,7 @@ use crate::watch::Watch;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
@@ -259,6 +260,8 @@ pub struct Overrides<K> {
     backend: Backend,
     dialect: Dialect,
     files: HashMap<String, File<K>>,
+    /// Hashes of the planned texts of each entry.
+    variants: HashMap<String, HashSet<u64>>,
     watch: Watch,
     /// Set when a change may wait for a scan.
     unread: bool,
@@ -272,7 +275,16 @@ pub(crate) fn load_entry(
     resident: bool,
     planned: impl FnOnce() -> String,
 ) -> Result<Option<PreparedOverride>, String> {
-    prepare_entry(dir, backend, Dialect::of(backend), entry, resident, planned).0
+    prepare_entry(
+        dir,
+        backend,
+        Dialect::of(backend),
+        entry,
+        resident,
+        planned,
+        |_| false,
+    )
+    .0
 }
 
 /// Loads one standalone file with local headers and sidecar.
@@ -316,6 +328,7 @@ fn prepare_entry(
     entry: &str,
     resident: bool,
     planned: impl FnOnce() -> String,
+    known: impl Fn(&str) -> bool,
 ) -> (Result<Option<PreparedOverride>, String>, Observed) {
     let path = dir.join(format!("{entry}.{}", dialect.extension()));
     let sidecar = dir.join(format!("{entry}.launch.toml"));
@@ -357,7 +370,7 @@ fn prepare_entry(
         None => None,
     };
     let base = planned();
-    let src_over = expanded.filter(|t| *t != base);
+    let src_over = expanded.filter(|t| *t != base && !known(t));
     let out = match (src_over, launch_ov) {
         (Some(source), launch) => Some(PreparedOverride { source, launch }),
         (None, Some(launch)) => Some(PreparedOverride {
@@ -369,6 +382,12 @@ fn prepare_entry(
     (Ok(out), seen)
 }
 
+fn text_hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl<K> Overrides<K> {
     pub fn new(dir: PathBuf, backend: Backend) -> Self {
         Self {
@@ -376,6 +395,7 @@ impl<K> Overrides<K> {
             backend,
             dialect: Dialect::of(backend),
             files: HashMap::new(),
+            variants: HashMap::new(),
             watch: Watch::Closed,
             unread: false,
         }
@@ -415,6 +435,16 @@ impl<K> Overrides<K> {
         self.unread |= entries.any(|e| !self.files.contains_key(e));
     }
 
+    /// Notes `text` as a planned text of `entry`.
+    pub fn know(&mut self, entry: &str, text: &str) {
+        let hash = text_hash(text);
+        if let Some(known) = self.variants.get_mut(entry) {
+            known.insert(hash);
+            return;
+        }
+        self.variants.insert(entry.into(), HashSet::from([hash]));
+    }
+
     /// Inspects `entry`'s file, headers and sidecar without mutating state.
     pub fn scan(
         &self,
@@ -445,6 +475,11 @@ impl<K> Overrides<K> {
             entry,
             resident,
             planned,
+            |text| {
+                self.variants
+                    .get(entry)
+                    .is_some_and(|k| k.contains(&text_hash(text)))
+            },
         );
         Some(match res {
             Err(why) => Pending::Failed {
