@@ -203,7 +203,7 @@ extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave_bf16
 constexpr u32 ROUTE_WAVE512_MAX_WARPS = ROUTE_WAVE512_WARPS > 8u ? ROUTE_WAVE512_WARPS : 8u;
 
 // Register-resident 1-wave/row router for 256 < width <= 512.
-extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_MAX_WARPS * TESSERA_LANES, 1) void
+extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_MAX_WARPS * TESSERA_LANES) void
 rocm_route_wave512(ROUTE_PARAMS) {
     u32 scores_bf16 = (route_mode >> 8u) & 1u;
     u32 out_bf16 = (route_mode >> 9u) & 1u;
