@@ -21,7 +21,12 @@ impl Watch {
             Self::Closed => match Notify::open(root) {
                 Ok(notify) => *self = Self::Open(notify),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => *self = Self::Polled,
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        eprintln!("tessera: {}: scanning each launch ({e})", root.display());
+                    }
+                    *self = Self::Polled;
+                }
             },
             Self::Open(notify) => match notify.drain() {
                 Some(false) => return false,
