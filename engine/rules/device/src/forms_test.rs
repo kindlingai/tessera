@@ -55,13 +55,18 @@ TESSERA_FN void run_tile(const u32* tile, float* out) {
     }
 }
 
-// Decodes 5 half/pair tiles: k1p5/k2p5 pmcgx and k1p5/k2/k2p5 pmul1x-f16.
-extern "C" __global__ void trellis_k2_words(const u32* tiles, float* out) {
+// Decodes 5 half/pair tiles and checks form_kind decoders (0..32).
+extern "C" __global__ void trellis_k2_words(const u32* tiles, float* out, u32* kinds) {
     run_tile<3u, trellis::BOOK_PMCGX>(tiles, out);
     run_tile<5u, trellis::BOOK_PMCGX>(tiles + 12u, out + 256u);
     run_tile<3u, trellis::BOOK_PMUL1X_F16>(tiles + 32u, out + 512u);
     run_tile<4u, trellis::BOOK_PMUL1X_F16>(tiles + 44u, out + 768u);
     run_tile<5u, trellis::BOOK_PMUL1X_F16>(tiles + 60u, out + 1024u);
+    u32 fk = threadIdx.x, k = 0x55u, b = 0xAAu, k2 = 0x55u, b2 = 0xAAu;
+    u32 ok1 = trellis::from_form_kind(fk, &k, &b) ? 1u : 0u;
+    u32 ok2 = trellis::from_form_kind_k2(fk, &k2, &b2) ? 1u : 0u;
+    kinds[fk] = (ok1 << 16u) | (k << 8u) | b;
+    kinds[32u + fk] = (ok2 << 16u) | (k2 << 8u) | b2;
 }
 "#;
 
@@ -173,9 +178,9 @@ struct K2Words {
 }
 
 impl OnGpu for K2Words {
-    type Out = Vec<f32>;
+    type Out = (Vec<f32>, Vec<u32>);
 
-    fn on<D: Device + Launch<Kernel = <D as Device>::Kernel>>(self) -> Vec<f32> {
+    fn on<D: Device + Launch<Kernel = <D as Device>::Kernel>>(self) -> Self::Out {
         let ctx = cached_context::<D>().expect("a device");
         let kernel = ctx
             .compile(&self.text, "trellis_k2_words")
@@ -183,16 +188,23 @@ impl OnGpu for K2Words {
         let inp = DeviceBuffer::alloc(ctx, self.tiles.len()).expect("allocates");
         inp.write_bytes(&self.tiles).expect("writes");
         let out = DeviceBuffer::alloc(ctx, 4 * 5 * 256).expect("allocates");
+        let kinds = DeviceBuffer::alloc(ctx, 4 * 64).expect("allocates");
         let mut args = KernelArgs::new();
         args.device_ptr(inp.device_ptr());
         args.device_ptr(out.device_ptr());
+        args.device_ptr(kinds.device_ptr());
         ctx.launch(&kernel, (1, 1, 1), (32, 1, 1), 0, &mut args)
             .expect("launches");
         ctx.finish().expect("finishes");
         let mut bytes = vec![0u8; 4 * 5 * 256];
         out.read_bytes(&mut bytes).expect("reads");
         let (words, _) = bytes.as_chunks::<4>();
-        words.iter().map(|w| f32::from_le_bytes(*w)).collect()
+        let floats = words.iter().map(|w| f32::from_le_bytes(*w)).collect();
+        let mut kbytes = vec![0u8; 4 * 64];
+        kinds.read_bytes(&mut kbytes).expect("reads");
+        let (kwords, _) = kbytes.as_chunks::<4>();
+        let kout = kwords.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        (floats, kout)
     }
 }
 
@@ -251,9 +263,27 @@ fn trellis_k2_word_match() {
         .ok(),
         _ => None,
     };
-    let Some(got) = got else { return };
+    let Some((got, kinds)) = got else { return };
     for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
         assert_eq!(g.to_bits(), w.to_bits(), "elem {i}: got={g} want={w}");
+    }
+    let sentinel = (0x55u32 << 8) | 0xAA;
+    for fk in 0u32..32 {
+        let want1 = match fk {
+            8..=16 => (1 << 16) | ((2 + (fk - 8) % 3) << 8) | ((fk - 8) / 3),
+            _ => sentinel,
+        };
+        let want2 = match fk {
+            8..=16 => (1 << 16) | ((2 * (2 + (fk - 8) % 3)) << 8) | ((fk - 8) / 3),
+            23..=25 => (1 << 16) | ((2 * (2 + (fk - 23))) << 8) | 3,
+            27 => (1 << 16) | (3 << 8) | 2,
+            28 => (1 << 16) | (5 << 8) | 2,
+            29 => (1 << 16) | (3 << 8) | 3,
+            30 => (1 << 16) | (5 << 8) | 3,
+            _ => sentinel,
+        };
+        assert_eq!(kinds[fk as usize], want1, "from_form_kind({fk})");
+        assert_eq!(kinds[32 + fk as usize], want2, "from_form_kind_k2({fk})");
     }
 }
 

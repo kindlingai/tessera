@@ -74,9 +74,10 @@ TESSERA_FN bool from_form_kind_k2(u32 form_kind, u32* k2_out, u32* book_out) {
 
 // Decodes a trellis `form_kind` into bit width and codebook.
 TESSERA_FN bool from_form_kind(u32 form_kind, u32* k_out, u32* book_out) {
-    u32 k2 = 0u;
-    if (!from_form_kind_k2(form_kind, &k2, book_out) || (k2 & 1u) != 0u) return false;
-    *k_out = k2 >> 1u;
+    if (form_kind < FORM_TRELLIS_K2 || form_kind > FORM_TRELLIS_K4_PMCGX) return false;
+    u32 offset = form_kind - FORM_TRELLIS_K2;
+    *k_out = 2u + offset % 3u;
+    *book_out = offset / 3u;
     return true;
 }
 
