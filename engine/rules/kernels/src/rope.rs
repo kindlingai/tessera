@@ -398,22 +398,28 @@ fn norm_rope_body(k: &NormRope) -> tessera_codegen::ir::Body {
     body
 }
 
-fn norm_rope_launch(k: &NormRope, step: &Step) -> Vec<Launch> {
-    let body = norm_rope_body(k);
+/// One launch of a fused body, a group per row.
+fn fused_launch(
+    body: &tessera_codegen::ir::Body,
+    step: &Step,
+    wide: bool,
+    [positions, heads, width, lanes]: [usize; 4],
+    eps: f32,
+) -> Vec<Launch> {
     let scalar = |name: &str| match name {
-        "positions" => k.positions.arg(),
-        "heads" => k.heads.arg(),
-        "width" => k.width.arg(),
-        "eps" => k.eps.arg(),
+        "positions" => positions.arg(),
+        "heads" => heads.arg(),
+        "width" => width.arg(),
+        "eps" => eps.arg(),
         other => panic!("norm_rope has no field `{other}`"),
     };
-    vec![Launch::of(
-        &body,
-        step,
-        false,
-        &scalar,
-        Shape::Line(k.positions * k.heads * k.lanes),
-    )]
+    let shape = Shape::Line(positions * heads * lanes);
+    vec![Launch::of(body, step, wide, &scalar, shape)]
+}
+
+fn norm_rope_launch(k: &NormRope, step: &Step) -> Vec<Launch> {
+    let sizes = [k.positions, k.heads, k.width, k.lanes];
+    fused_launch(&norm_rope_body(k), step, false, sizes, k.eps)
 }
 
 fn norm_rope_source(k: &NormRope) -> Source {
@@ -573,20 +579,8 @@ fn norm_rope4_body(k: &NormRope4) -> tessera_codegen::ir::Body {
 }
 
 fn norm_rope4_launch(k: &NormRope4, step: &Step) -> Vec<Launch> {
-    let body = norm_rope4_body(k);
-    let scalar = |name: &str| match name {
-        "positions" => k.positions.arg(),
-        "heads" => k.heads.arg(),
-        "eps" => k.eps.arg(),
-        other => panic!("norm_rope4 has no field `{other}`"),
-    };
-    vec![Launch::of(
-        &body,
-        step,
-        true,
-        &scalar,
-        Shape::Line(k.positions * k.heads * LANES),
-    )]
+    let sizes = [k.positions, k.heads, 128, LANES];
+    fused_launch(&norm_rope4_body(k), step, true, sizes, k.eps)
 }
 
 fn norm_rope4_source(k: &NormRope4) -> Source {

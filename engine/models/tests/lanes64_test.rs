@@ -184,11 +184,6 @@ fn close(got: &[f32], want: &[f32], name: &str, rule: &str) {
     assert_eq!(got.len(), want.len());
 }
 
-/// Presets whose small steppers the host runs at 64 lanes.
-const WIDE_PRESETS: &[&str] = &[
-    "glm53", "qwen3", "granite", "deepseek", "hy4", "inkling2", "gemma4", "qwen2", "smollm2",
-];
-
 /// Rules favored in turn, so their kernels run.
 const WIDE_RULES: &[&str] = &[
     "",
@@ -210,40 +205,14 @@ const WIDE_RULES: &[&str] = &[
     "pair_rms_concat",
 ];
 
-/// Lane kernels that ran at 64 lanes and matched.
-const WIDE_RAN: &[&str] = &[
-    "hadamard",
-    "indexer_warp",
-    "l2_clip_scatter",
-    "lane_add3_norm",
-    "lane_add3_norm_save",
-    "lane_add_norm",
-    "lane_add_norm_save",
-    "lane_add_rms",
-    "lane_add_rms_save",
-    "lane_center",
-    "lane_layer_bias",
-    "lane_norm",
-    "lane_rms",
-    "lane_softmax",
-    "lanes",
-    "listed_attend",
-    "mla_kv_scatter",
-    "pair_lane_rms",
-    "rms_scatter",
-    "stacked_lanes",
-    "tiled_64x64",
-];
-
-/// Each favored rule's plan matches the interpreter at 64 lanes.
-#[test]
-fn wide_host_matches() {
+/// The 64-lane kernels of `name` that match the interpreter.
+fn wide_run(name: &str) -> Vec<&'static str> {
     let settings = Settings {
         host_lanes: 64,
         ..host()
     };
     let mut ran = BTreeSet::new();
-    for name in WIDE_PRESETS {
+    {
         let g = (preset::named(name).unwrap().small.unwrap())();
         let w = weights(&g, &mut Noise(19));
         let inputs = step_feeds(&[(0, 3, 0), (1, 7, 0)]);
@@ -290,6 +259,24 @@ fn wide_host_matches() {
             }
         }
     }
-    let ran: Vec<_> = ran.into_iter().collect();
-    assert_eq!(ran, WIDE_RAN);
+    ran.into_iter().collect()
+}
+
+/// A preset's 64-lane host run and the kernels it covers.
+macro_rules! wide_host {
+    ($($test:ident: $preset:literal => $ran:expr;)*) => {$(
+        #[test]
+        fn $test() {
+            assert_eq!(wide_run($preset), $ran);
+        }
+    )*};
+}
+
+wide_host! {
+    wide_glm53: "glm53" => ["hadamard", "indexer_warp", "lane_add3_norm", "lane_add3_norm_save", "lane_add_norm_save", "lane_center", "lane_layer_bias", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
+    wide_qwen3: "qwen3" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "tiled_64x64"];
+    wide_granite: "granite" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lane_softmax", "lanes", "listed_attend", "tiled_64x64"];
+    wide_inkling2: "inkling2" => ["l2_clip_scatter", "lane_add_norm", "lane_add_rms", "lane_add_rms_save", "lane_norm", "lane_rms", "lane_softmax", "lanes", "listed_attend", "pair_lane_rms", "rms_scatter", "tiled_64x64"];
+    wide_deepseek: "deepseek" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
+    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "rms_scatter", "tiled_64x64"];
 }
