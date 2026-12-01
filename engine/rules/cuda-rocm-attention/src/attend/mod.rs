@@ -380,7 +380,7 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     source = reduce_source(self),
     launches = red_launches,
-    load = red_load, load_key = tessera_lower::load_key((self.kind, self.lists, self.splits, self.out_width, self.threads, self.custom_threads, self.min_blocks)),
+    load = red_load, load_key = tessera_lower::load_key((self.kind, self.lists, self.splits, self.out_width, self.threads, self.min_blocks)),
     unproven,
 )]
 struct SplitReduce {
@@ -389,7 +389,6 @@ struct SplitReduce {
     splits: usize,
     out_width: usize,
     threads: usize,
-    custom_threads: bool,
     min_blocks: Option<u32>,
     y_bf16: bool,
 }
@@ -405,13 +404,14 @@ fn reduce_source(r: &SplitReduce) -> Source {
         defs.push((def, mb as usize));
     }
     let mut entry = r.kind.names().2;
-    if r.custom_threads {
-        if r.kind.is_mla() {
-            defs.push(("MLA_REDUCE_THREADS", r.threads));
-        } else if r.threads != 128 {
-            defs.push(("GQA_REDUCE_THREADS", r.threads));
-            entry = tessera_lower::prefixed(&format!("t{}_", r.threads), entry);
-        }
+    let (width, key) = if r.kind.is_mla() {
+        (160, "MLA_REDUCE_THREADS")
+    } else {
+        (128, "GQA_REDUCE_THREADS")
+    };
+    if r.threads != width {
+        defs.push((key, r.threads));
+        entry = tessera_lower::prefixed(&format!("t{}_", r.threads), entry);
     }
     attend_entry(entry, false, io_defs(defs, false, r.y_bf16, false))
 }
@@ -615,15 +615,16 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let splits = split_count(kind, rows * eff, &get);
     let min_blocks = get("min_blocks").map(|v| v as u32);
     let reduce_min_blocks = get("reduce_min_blocks").map(|v| v as u32);
-    let (red_threads, custom_threads) = match get("reduce_threads") {
+    let red_threads = match get("reduce_threads") {
         Some(t) => {
             require!(
                 t.is_multiple_of(32),
                 "reduce_threads={t} (requires a multiple of 32)"
             );
-            (t, true)
+            t
         }
-        None => (if kind.is_mla() { 160 } else { 128 }, false),
+        None if kind.is_mla() => 160,
+        None => 128,
     };
     let keys = tree.node(k).extents[1];
     let window = a.mask.window(most);
@@ -677,7 +678,6 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         splits,
         out_width,
         threads: red_threads,
-        custom_threads,
         min_blocks: reduce_min_blocks,
         y_bf16,
     };

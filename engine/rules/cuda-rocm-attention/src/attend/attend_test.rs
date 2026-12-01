@@ -140,12 +140,8 @@ fn check_ring(g: &Graph, mla: bool, want: &'static str) {
         let (_, layout, ring) = tree.kept_layout(0).unwrap();
         assert_eq!(layout.name(), "ring");
         assert!(ring < 4096);
-        let got = if mla {
-            check_mla(&tree, tree.outputs[0].0)
-        } else {
-            check_gqa(&tree, tree.outputs[0].0)
-        };
-        let mut drafts = got.unwrap().unwrap();
+        let check = if mla { check_mla } else { check_gqa };
+        let mut drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
         assert_eq!(drafts[0].kernel.name(), want);
         if !mla {
             let reads: Vec<tessera_lower::Slot> =
@@ -248,6 +244,11 @@ fn mla_attend_knobs() {
     };
     assert!(text[tessera_lower::Backend::Cuda].contains("#define MLA_MIN_BLOCKS 4"));
     assert_eq!(d_tuned[1].kernel.needs().group_threads, 128);
+    assert_eq!(d_base[1].kernel.source().entry(), "tessera_mla_reduce");
+    assert_eq!(
+        d_tuned[1].kernel.source().entry(),
+        "t128_tessera_mla_reduce"
+    );
 }
 
 #[test]
@@ -483,7 +484,8 @@ fn kernel_flattens() {
         "MLA_DEF(tessera_mla_attend_int4,",
         "const T* k_host, const T* v_host",
         "kv_row_tier(",
-        "tessera_gqa_reduce(",
+        "void GQA_REDUCE_NAME(",
+        "void MLA_REDUCE_NAME(",
         "tessera_mla_attend_fp8_v512(",
         "tessera_indexer_fp8",
         "tessera_indexer_mx8(",
@@ -516,20 +518,14 @@ fn attend_bf16_io_defines() {
         g.nodes[0].ty.dtype = DType::Bf16;
         let dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(BF16_FORM));
         let tree = ring_tree(&g, &dev, 1);
-        let drafts = if mla {
-            check_mla(&tree, tree.outputs[0].0).unwrap().unwrap()
-        } else {
-            check_gqa(&tree, tree.outputs[0].0).unwrap().unwrap()
-        };
+        let check = if mla { check_mla } else { check_gqa };
+        let drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
         assert_eq!(drafts.len(), 2);
-        let Source::Fixed { text: a_txt, .. } = drafts[0].kernel.source() else {
-            panic!("expected fixed source");
+        let cuda = |i: usize| match drafts[i].kernel.source() {
+            Source::Fixed { text, .. } => text[tessera_lower::Backend::Cuda],
+            Source::Made(_) => panic!("expected fixed source"),
         };
-        let Source::Fixed { text: r_txt, .. } = drafts[1].kernel.source() else {
-            panic!("expected fixed source");
-        };
-        let cuda_a = a_txt[tessera_lower::Backend::Cuda];
-        let cuda_r = r_txt[tessera_lower::Backend::Cuda];
+        let (cuda_a, cuda_r) = (cuda(0), cuda(1));
         assert!(drafts[0].kernel.accepts(0, BF16_FORM));
         assert!(drafts[0].kernel.accepts(5, BF16_FORM));
         assert!(cuda_a.contains("#define X_BF16 1"));
