@@ -413,6 +413,9 @@ fn reduce_source(r: &SplitReduce) -> Source {
         defs.push((key, r.threads));
         entry = tessera_lower::prefixed(&format!("t{}_", r.threads), entry);
     }
+    if r.y_bf16 {
+        entry = tessera_lower::prefixed("bf16_", entry);
+    }
     attend_entry(entry, false, io_defs(defs, false, r.y_bf16, false))
 }
 

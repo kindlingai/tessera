@@ -312,8 +312,7 @@ fn mla_fp8_opt() {
     assert!(out_f16 > 0.85);
 }
 
-#[test]
-fn indexer_knobs() {
+fn indexer_graph() -> Graph {
     let mut g = Graph::new(vec![
         Dim::bounded(Seqs, 2),
         Dim::bounded(Rows, 8),
@@ -410,6 +409,12 @@ fn indexer_knobs() {
             node: out,
         }],
     });
+    g
+}
+
+#[test]
+fn indexer_knobs() {
+    let g = indexer_graph();
     let base_dev = Device::default().pinned(Pins::default().kept(FP8_FORM));
     let mut opt_dev = base_dev.clone();
     opt_dev.knobs.parse("fast_indexer:fp8_q=0").unwrap();
@@ -484,8 +489,8 @@ fn kernel_flattens() {
         "MLA_DEF(tessera_mla_attend_int4,",
         "const T* k_host, const T* v_host",
         "kv_row_tier(",
-        "void GQA_REDUCE_NAME(",
-        "void MLA_REDUCE_NAME(",
+        "void REDUCE_FORM(GQA_REDUCE_NAME)(",
+        "void REDUCE_FORM(MLA_REDUCE_NAME)(",
         "tessera_mla_attend_fp8_v512(",
         "tessera_indexer_fp8",
         "tessera_indexer_mx8(",
@@ -532,4 +537,45 @@ fn attend_bf16_io_defines() {
         assert!(!cuda_a.contains("#define Y_BF16 1"));
         assert!(cuda_r.contains("#define Y_BF16 1"));
     }
+}
+
+#[test]
+fn reducer_override_storage() {
+    use tessera_run::overrides::{Overrides, Pending};
+
+    let dir = tessera_testkit::scratch(&format!("attend-reduce-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = Overrides::<()>::new(dir.clone(), Backend::Cuda);
+    for mla in [true, false] {
+        let (rule, width) = if mla {
+            ("fast_mla_attend", MLA_WIDTH)
+        } else {
+            ("fast_gqa_attend", GQA_WIDTH)
+        };
+        let g = ring_graph(16, 1, width as u64, mla);
+        let key = |form| {
+            let mut dev = Device::default().pinned(Pins::default().kept(BF16_FORM).outputs(form));
+            dev.knobs
+                .parse(&format!("{rule}:reduce_threads=256"))
+                .unwrap();
+            let tree = ring_tree(&g, &dev, 1);
+            let check = if mla { check_mla } else { check_gqa };
+            let drafts = check(&tree, tree.outputs[0].0).unwrap().unwrap();
+            let Source::Fixed { text, entry } = drafts[1].kernel.source() else {
+                panic!("expected fixed reducer");
+            };
+            (entry, text[Backend::Cuda])
+        };
+        let (f32_key, source) = key(F32_FORM);
+        let (bf16_key, _) = key(BF16_FORM);
+        assert_eq!(bf16_key, format!("bf16_{f32_key}"));
+        std::fs::write(files.path(f32_key), source).unwrap();
+        assert!(matches!(
+            files.scan(f32_key, false, String::new),
+            Some(Pending::Compile { .. })
+        ));
+        assert!(files.scan(bf16_key, false, String::new).is_none());
+        std::fs::remove_file(files.path(f32_key)).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
 }

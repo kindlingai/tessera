@@ -9,6 +9,12 @@
 #endif
 #define THREAD_NAME(N, NAME) t ## N ## _ ## NAME
 #define THREAD_ENTRY(N, NAME) THREAD_NAME(N, NAME)
+#ifdef Y_BF16
+#define REDUCE_FORM_(NAME) bf16_ ## NAME
+#define REDUCE_FORM(NAME) REDUCE_FORM_(NAME)
+#else
+#define REDUCE_FORM(NAME) NAME
+#endif
 #ifndef MLA_REDUCE_THREADS
 #define MLA_REDUCE_THREADS 160
 #endif
@@ -731,7 +737,7 @@ MLA_I4_MX8_DEF(tessera_mla_attend_int4_32_v512, 512, 1, 2u)
 #else
 #define MLA_SPLIT_LOOP
 #endif
-extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void MLA_REDUCE_NAME(
+extern "C" __global__ __launch_bounds__(MLA_REDUCE_THREADS, MLA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(MLA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits, u32 out_w) {
     u32 list = blockIdx.x, tid = threadIdx.x, stride = out_w + 4u;
     if (list >= lists) return;
@@ -881,7 +887,7 @@ GQA_DEF(tessera_gqa_attend_f32, float, 2u)
 #else
 #define GQA_REDUCE_NAME THREAD_ENTRY(GQA_REDUCE_THREADS, tessera_gqa_reduce)
 #endif
-extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCKS) void GQA_REDUCE_NAME(
+extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCKS) void REDUCE_FORM(GQA_REDUCE_NAME)(
     const float* part, mma::y_t* out, u32 lists, u32 splits) {
     u32 list = blockIdx.x * (GQA_REDUCE_THREADS / 32u) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
