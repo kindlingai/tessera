@@ -204,6 +204,14 @@ fn ple_parallel_spans() {
     }
     store.hash_token(&[1234], &mut got_id);
     assert_eq!(got_id, want_id);
+    // Truncated read propagates an error through the pool.
+    let bad = store.fill(&[row(0, vocab - 1, 128)], 1);
+    assert!(bad.is_ok());
+    let short_path = dir.join("short.bin");
+    std::fs::write(&short_path, vec![0u8; 32]).unwrap();
+    let short_cfg = PleConfig::direct(short_path, 0, PleRowFormat::F32, vocab as usize, 4, 16);
+    let mut short = PleStore::open(short_cfg).unwrap();
+    assert!(short.fill(&c0, 64).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

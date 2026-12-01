@@ -5,7 +5,8 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use tessera_graph::{Bf16, E4M3};
 use tessera_mem::Tensor;
 
@@ -183,59 +184,227 @@ impl PleConfig {
 
 /// Maximum byte span for coalesced disk reads.
 const COALESCE_BYTES: u64 = 4096;
+/// Persistent reader workers (plus caller) saturating NVMe queue depth.
+const READ_WORKERS: usize = 31;
+
+/// Hints random-access I/O so Linux skips sequential readahead.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn advise_random(file: &File) {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+
+    const POSIX_FADV_RANDOM: c_int = 1;
+
+    unsafe extern "C" {
+        fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+    }
+
+    // SAFETY: `file` owns the descriptor during the call.
+    unsafe {
+        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+fn advise_random(_file: &File) {}
 
 struct Span {
     at: u64,
     bytes: usize,
+    buf_off: usize,
     start: usize,
     end: usize,
 }
 
-fn read_spans(file: &File, spans: &[Span], buf: &mut [u8]) -> io::Result<()> {
-    // 64 preads saturate NVMe queue depth on random reads.
-    let threads = 64usize.min(spans.len());
-    if threads <= 1 {
-        let mut off = 0;
+#[derive(Clone, Copy)]
+struct ReadTask {
+    file: *const File,
+    spans: *const Span,
+    buf: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Shared only while `read_spans` waits for workers.
+unsafe impl Send for ReadTask {}
+// SAFETY: Each span writes a disjoint slice of `buf`.
+unsafe impl Sync for ReadTask {}
+
+struct PoolShared {
+    epoch: u64,
+    active: usize,
+    closed: bool,
+    task: Option<ReadTask>,
+    err: Option<io::Error>,
+}
+
+struct PoolState {
+    shared: Mutex<PoolShared>,
+    wake: Condvar,
+    done: Condvar,
+    cursor: AtomicUsize,
+}
+
+struct ReadPool {
+    state: Arc<PoolState>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+struct WorkerGuard<'a> {
+    state: &'a PoolState,
+    err: Option<io::Error>,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.state.shared.lock().expect("ple pool lock");
+        if s.err.is_none() {
+            s.err = self.err.take();
+        }
+        s.active -= 1;
+        if s.active == 0 {
+            self.state.done.notify_one();
+        }
+    }
+}
+
+struct WaitGuard<'a> {
+    state: &'a PoolState,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.state.shared.lock().expect("ple pool lock");
+        while s.active > 0 {
+            s = self.state.done.wait(s).expect("ple pool wait");
+        }
+        s.task = None;
+    }
+}
+
+fn drain_spans(task: ReadTask, cursor: &AtomicUsize) -> io::Result<()> {
+    // SAFETY: Caller keeps borrowed inputs alive until `active == 0`.
+    let file = unsafe { &*task.file };
+    // SAFETY: `spans` points to `task.len` valid `Span` entries.
+    let spans = unsafe { std::slice::from_raw_parts(task.spans, task.len) };
+    loop {
+        let i = cursor.fetch_add(1, Ordering::Relaxed);
+        if i >= task.len {
+            return Ok(());
+        }
+        let s = &spans[i];
+        // SAFETY: Spans partition `buf` into non-overlapping slices.
+        let dst = unsafe { std::slice::from_raw_parts_mut(task.buf.add(s.buf_off), s.bytes) };
+        if let Err(e) = file.read_exact_at(dst, s.at) {
+            cursor.store(task.len, Ordering::Relaxed);
+            return Err(e);
+        }
+    }
+}
+
+impl ReadPool {
+    fn new(threads: usize) -> Self {
+        let state = Arc::new(PoolState {
+            shared: Mutex::new(PoolShared {
+                epoch: 0,
+                active: 0,
+                closed: false,
+                task: None,
+                err: None,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+            cursor: AtomicUsize::new(0),
+        });
+        let mut workers = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let st = Arc::clone(&state);
+            workers.push(std::thread::spawn(move || {
+                let mut seen = 0u64;
+                loop {
+                    let task = {
+                        let mut s = st.shared.lock().expect("ple pool lock");
+                        while s.epoch == seen && !s.closed {
+                            s = st.wake.wait(s).expect("ple pool wake");
+                        }
+                        if s.epoch == seen {
+                            break;
+                        }
+                        seen = s.epoch;
+                        s.task.expect("ple task present")
+                    };
+                    let mut guard = WorkerGuard {
+                        state: &st,
+                        err: None,
+                    };
+                    if let Err(e) = drain_spans(task, &st.cursor) {
+                        guard.err = Some(e);
+                    }
+                }
+            }));
+        }
+        Self { state, workers }
+    }
+
+    fn read_spans(&self, file: &File, spans: &[Span], buf: &mut [u8]) -> io::Result<()> {
+        let task = ReadTask {
+            file,
+            spans: spans.as_ptr(),
+            buf: buf.as_mut_ptr(),
+            len: spans.len(),
+        };
+        {
+            let mut s = self.state.shared.lock().expect("ple pool lock");
+            self.state.cursor.store(0, Ordering::Release);
+            s.task = Some(task);
+            s.err = None;
+            s.active = self.workers.len();
+            s.epoch += 1;
+            self.state.wake.notify_all();
+        }
+        let guard = WaitGuard { state: &self.state };
+        let caller_err = drain_spans(task, &self.state.cursor).err();
+        drop(guard);
+        let worker_err = self.state.shared.lock().expect("ple pool lock").err.take();
+        match caller_err.or(worker_err) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ReadPool {
+    fn drop(&mut self) {
+        {
+            let mut s = self.state.shared.lock().expect("ple pool lock");
+            s.closed = true;
+            self.state.wake.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_spans(
+    pool: &mut Option<ReadPool>,
+    file: &File,
+    spans: &[Span],
+    buf: &mut [u8],
+) -> io::Result<()> {
+    if spans.len() <= 1 {
         for s in spans {
-            file.read_exact_at(&mut buf[off..off + s.bytes], s.at)?;
-            off += s.bytes;
+            file.read_exact_at(&mut buf[s.buf_off..s.buf_off + s.bytes], s.at)?;
         }
         return Ok(());
     }
-    let per = spans.len().div_ceil(threads);
-    let mut slices: Vec<(&[Span], &mut [u8])> = Vec::with_capacity(threads);
-    let mut rest = buf;
-    for chunk in spans.chunks(per) {
-        let len: usize = chunk.iter().map(|s| s.bytes).sum();
-        let (head, tail) = rest.split_at_mut(len);
-        slices.push((chunk, head));
-        rest = tail;
-    }
-    let mut err: Option<io::Error> = None;
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(slices.len());
-        for (chunk, dst) in slices {
-            handles.push(scope.spawn(move || -> io::Result<()> {
-                let mut off = 0;
-                for s in chunk {
-                    file.read_exact_at(&mut dst[off..off + s.bytes], s.at)?;
-                    off += s.bytes;
-                }
-                Ok(())
-            }));
-        }
-        for h in handles {
-            if let Err(e) = h.join().expect("ple reader")
-                && err.is_none()
-            {
-                err = Some(e);
-            }
-        }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    pool.get_or_insert_with(|| ReadPool::new(READ_WORKERS))
+        .read_spans(file, spans, buf)
 }
 
 struct TableReader {
@@ -249,6 +418,7 @@ struct TableReader {
     mask: usize,
     read_buf: Vec<u8>,
     misses: Vec<(u64, usize)>,
+    spans: Vec<Span>,
 }
 
 fn hash_table_token(
@@ -302,6 +472,7 @@ fn hash_table_token(
 impl TableReader {
     fn open(cfg: Arc<PleTable>, row_dim: usize, cache_rows: usize) -> io::Result<Self> {
         let file = File::open(&cfg.path)?;
+        advise_random(&file);
         let cap = cache_rows.max(1).next_power_of_two();
         let disk_bytes = cfg.format.disk_bytes(row_dim);
         let cache_bytes = cfg.format.cache_bytes(row_dim);
@@ -315,6 +486,7 @@ impl TableReader {
             mask: cap - 1,
             read_buf: vec![0u8; COALESCE_BYTES.max(disk_bytes as u64) as usize],
             misses: Vec::new(),
+            spans: Vec::new(),
             cfg,
         })
     }
@@ -356,7 +528,12 @@ impl TableReader {
         (row_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & self.mask
     }
 
-    fn fetch_batch(&mut self, jobs: &[(u64, usize)], out: &mut [f32]) -> io::Result<()> {
+    fn fetch_batch(
+        &mut self,
+        jobs: &[(u64, usize)],
+        out: &mut [f32],
+        pool: &mut Option<ReadPool>,
+    ) -> io::Result<()> {
         let dim = self.row_dim;
         self.misses.clear();
         for &(row_id, dst_off) in jobs {
@@ -377,7 +554,7 @@ impl TableReader {
         self.misses.sort_unstable_by_key(|&(row_id, _)| row_id);
         let rb = self.disk_bytes as u64;
         let max_span_rows = (COALESCE_BYTES / rb).max(1);
-        let mut spans = Vec::new();
+        self.spans.clear();
         let mut total_bytes = 0usize;
         let mut i = 0;
         while i < self.misses.len() {
@@ -388,9 +565,10 @@ impl TableReader {
             }
             let r_last = self.misses[j - 1].0;
             let bytes = ((r_last - r0 + 1) * rb) as usize;
-            spans.push(Span {
+            self.spans.push(Span {
                 at: self.cfg.data_offset + r0 * rb,
                 bytes,
+                buf_off: total_bytes,
                 start: i,
                 end: j,
             });
@@ -400,14 +578,18 @@ impl TableReader {
         if self.read_buf.len() < total_bytes {
             self.read_buf.resize(total_bytes, 0);
         }
-        read_spans(&self.file, &spans, &mut self.read_buf[..total_bytes])?;
-        let mut off = 0usize;
-        for s in &spans {
+        read_spans(
+            pool,
+            &self.file,
+            &self.spans,
+            &mut self.read_buf[..total_bytes],
+        )?;
+        for s in &self.spans {
             let r0 = self.misses[s.start].0;
             let mut prev_cached = u64::MAX;
             for k in s.start..s.end {
                 let (row_id, dst_off) = self.misses[k];
-                let rel = off + ((row_id - r0) * rb) as usize;
+                let rel = s.buf_off + ((row_id - r0) * rb) as usize;
                 let src = &self.read_buf[rel..rel + self.cache_bytes];
                 self.decode(src, &mut out[dst_off..dst_off + dim]);
                 if row_id != prev_cached {
@@ -418,7 +600,6 @@ impl TableReader {
                     prev_cached = row_id;
                 }
             }
-            off += s.bytes;
         }
         Ok(())
     }
@@ -457,6 +638,7 @@ impl TableReader {
 
 struct PleInner {
     tables: Vec<TableReader>,
+    pool: Option<ReadPool>,
     pad_token: i32,
     stop_at_eos: bool,
     row_dim: usize,
@@ -597,7 +779,7 @@ impl PleInner {
         }
 
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            table.fetch_batch(jobs, &mut out)?;
+            table.fetch_batch(jobs, &mut out, &mut self.pool)?;
         }
 
         for (r, src_r) in repeat_of.iter().enumerate() {
@@ -643,7 +825,7 @@ impl PleInner {
             }
         }
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            table.fetch_batch(jobs, &mut out)?;
+            table.fetch_batch(jobs, &mut out, &mut self.pool)?;
         }
         if let Some(last) = tokens.len().checked_sub(1) {
             let last_off = last * width;
@@ -677,6 +859,7 @@ impl PleStore {
             },
             inner: Some(PleInner {
                 tables,
+                pool: None,
                 pad_token: cfg.pad_token,
                 stop_at_eos: cfg.stop_at_eos,
                 row_dim: cfg.row_dim,
