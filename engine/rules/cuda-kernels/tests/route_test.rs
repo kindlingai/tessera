@@ -73,7 +73,7 @@ fn topk_graph(width: u64, k: u64) -> Graph {
 #[test]
 fn cuda_route_entries() {
     let src = module_text(module("kernels/route", tessera_lower::Backend::Cuda).unwrap());
-    for entry in ["rocm_route_wave", "rocm_route_wide"] {
+    for entry in ["rocm_route_wave", "rocm_route_wave512", "rocm_route_wide"] {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
@@ -81,15 +81,15 @@ fn cuda_route_entries() {
 #[test]
 fn rocm_route_entries() {
     let src = module_text(module("kernels/route", tessera_lower::Backend::Rocm).unwrap());
-    for entry in ["rocm_route_wave", "rocm_route_wide"] {
+    for entry in ["rocm_route_wave", "rocm_route_wave512", "rocm_route_wide"] {
         assert!(src.contains(entry), "missing {entry}");
     }
 }
 
-/// Knobs to run, with the wave width and wide threads.
-const TUNES: [(&[&str], u64, usize); 2] = [
-    (&[], 256, 256),
-    (&["route:slots=2", "route:warps=4"], 64, 128),
+/// Knobs with wave, 512-wave, and wide thread counts.
+const TUNES: [(&[&str], u64, usize, usize); 2] = [
+    (&[], 256, 128, 256),
+    (&["route:slots=2", "route:warps=4"], 64, 128, 128),
 ];
 
 fn check_selection(backend: &str, arch: &str, prefix: &str) {
@@ -127,10 +127,11 @@ fn check_selection(backend: &str, arch: &str, prefix: &str) {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), topk_name);
     }
-    // The knobs set the wave width and wide threads.
-    for (knobs, wave, wide) in TUNES {
+    // The knobs set the wave, 512-wave, and wide threads.
+    for (knobs, wave, w512, wide) in TUNES {
         let dev = tuned(&dev, knobs);
-        for (width, threads) in [(wave, 32), (wave + 1, wide)] {
+        let cases = [(wave, 32), (512, w512), (513, wide)];
+        for (width, threads) in cases {
             let plan = lower(&topk_graph(width, 8), 0, &[(Rows, 4)], &dev).unwrap();
             assert_eq!(plan.steps[0].kernel.name(), topk_name);
             let shape = plan.steps[0].launches()[0].shape;
@@ -185,6 +186,7 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
         (64, 128, 8, true, 8.0, false),
         (4, 64, 4, false, 1.0, false),
         (3, 512, 16, true, 2.5, false),
+        (16, 512, 10, false, 1.0, true),
     ] {
         let g = route_graph(width as u64, k as u64, bias, scale);
         let d = if use_bf16 { &dev_bf16 } else { &dev };
@@ -220,9 +222,10 @@ fn check_gpu_parity(backend: Backend, prefix: &str) {
             let got = runner.run(&views).unwrap();
 
             let g_diff = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+            let tol = if use_bf16 { 2e-2 } else { 1e-5 };
             assert!(
-                g_diff < 1e-5,
-                "{knobs:?} w={width} k={k} gates diff={g_diff}"
+                g_diff < tol,
+                "{knobs:?} w={width} k={k} bf16={use_bf16} gates diff={g_diff}"
             );
             assert_eq!(
                 got[1].indices().unwrap(),

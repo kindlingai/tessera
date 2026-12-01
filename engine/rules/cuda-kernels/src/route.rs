@@ -5,5 +5,5 @@ tessera_lower::kernel_module! {
     base = tessera_kernels::route,
     rule = "cuda_route",
     names = ["cuda_moe_route", "cuda_topk_small"],
-    entries = ["rocm_route_wave", "rocm_route_wide"],
+    entries = ["rocm_route_wave", "rocm_route_wave512", "rocm_route_wide"],
 }
