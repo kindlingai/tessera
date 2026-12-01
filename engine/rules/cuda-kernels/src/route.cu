@@ -39,12 +39,26 @@ TESSERA_FN float route_score_at(const float* scores, u64 idx, u32 scores_bf16) {
     return scores[idx];
 }
 
+TESSERA_FN float route_add_bias(
+    float sc, const u8* bias, u32 idx, u32 bias_bf16, u32 add_bf16) {
+    float v = sc + route_bias_at(bias, idx, bias_bf16);
+    return (add_bf16 != 0u) ? prim::round_bf16(v) : v;
+}
+
 TESSERA_FN void route_store_gate(float* out_gates, u64 idx, float v, u32 out_bf16) {
     if (out_bf16 != 0u) {
         reinterpret_cast<u16*>(out_gates)[idx] = prim::to_bf16(v);
     } else {
         out_gates[idx] = v;
     }
+}
+
+TESSERA_FN void route_store_norm_gate(
+    float* out_gates, u64 idx, float sc, float sum, float route_scale, u32 unit_bf16,
+    u32 out_bf16) {
+    float g = sc / sum;
+    if (unit_bf16 != 0u) g = prim::round_bf16(g);
+    route_store_gate(out_gates, idx, g * route_scale, out_bf16);
 }
 
 TESSERA_FN bool route_better(float av, u32 ai, float bv, u32 bi) {
@@ -77,11 +91,21 @@ TESSERA_FN void route_wave_best(float& val, u32& idx) {
     float route_scale, u32 rows, u32 width, u32 k, u32 first, u32 whole,  \
     u32 has_bias, u32 bias_bf16, u32 route_mode, u32 write_ids
 
-// Register-resident 1-wave/row fused router or top-k for narrow rows.
-extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave(ROUTE_PARAMS) {
-    u32 scores_bf16 = (route_mode >> 8u) & 1u;
-    u32 out_bf16 = (route_mode >> 9u) & 1u;
-    route_mode &= 0xffu;
+namespace {
+
+template <bool EXT_BF16>
+TESSERA_FN void route_wave_body(ROUTE_PARAMS) {
+    u32 scores_bf16 = 0u;
+    u32 out_bf16 = 0u;
+    u32 add_bf16 = 0u;
+    u32 unit_bf16 = 0u;
+    if constexpr (EXT_BF16) {
+        scores_bf16 = (route_mode >> 8u) & 1u;
+        out_bf16 = (route_mode >> 9u) & 1u;
+        add_bf16 = (route_mode >> 10u) & 1u;
+        unit_bf16 = (route_mode >> 11u) & 1u;
+        route_mode &= 0xffu;
+    }
     u32 row = blockIdx.x;
     if (row >= rows) return;
 
@@ -97,7 +121,9 @@ extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave(ROUT
         if (idx < width) {
             float sc = route_score_at(scores, base + idx, scores_bf16);
             reg_sc[j] = sc;
-            reg_val[j] = (has_bias != 0u) ? (sc + route_bias_at(bias, idx, bias_bf16)) : sc;
+            reg_val[j] = (has_bias != 0u)
+                ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16)
+                : sc;
         } else {
             reg_sc[j] = 0.0f;
             reg_val[j] = neg_inf;
@@ -151,9 +177,26 @@ extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave(ROUT
         sum = route_lane(sum, 0u);
         prim::block_sync();
         if (lane < k) {
-            route_store_gate(out_gates, out_base + lane, (sm_sc[lane] / sum) * route_scale, out_bf16);
+            route_store_norm_gate(
+                out_gates, out_base + lane, sm_sc[lane], sum, route_scale, unit_bf16, out_bf16);
         }
     }
+}
+
+}  // namespace
+
+// Register-resident 1-wave/row fused router or top-k for narrow F32 rows.
+extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave(ROUTE_PARAMS) {
+    route_wave_body<false>(
+        scores, bias, out_gates, out_ids, route_scale, rows, width, k, first, whole, has_bias,
+        bias_bf16, route_mode, write_ids);
+}
+
+// 1-wave/row fused router or top-k for narrow BF16 rows.
+extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave_bf16(ROUTE_PARAMS) {
+    route_wave_body<true>(
+        scores, bias, out_gates, out_ids, route_scale, rows, width, k, first, whole, has_bias,
+        bias_bf16, route_mode, write_ids);
 }
 
 // Register-resident 1-wave/row router for 256 < width <= 512.
@@ -161,6 +204,8 @@ extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_WARPS * TESSERA_LANES) voi
     ROUTE_PARAMS) {
     u32 scores_bf16 = (route_mode >> 8u) & 1u;
     u32 out_bf16 = (route_mode >> 9u) & 1u;
+    u32 add_bf16 = (route_mode >> 10u) & 1u;
+    u32 unit_bf16 = (route_mode >> 11u) & 1u;
     route_mode &= 0xffu;
 
     u32 warp = threadIdx.x >> 5u;
@@ -193,7 +238,9 @@ extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_WARPS * TESSERA_LANES) voi
             u32 idx = j * 32u + lane;
             if (idx < width) {
                 float sc = route_score_at(scores, base + idx, scores_bf16);
-                reg_val[j] = (has_bias != 0u) ? (sc + route_bias_at(bias, idx, bias_bf16)) : sc;
+                reg_val[j] = (has_bias != 0u)
+                    ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16)
+                    : sc;
             } else {
                 reg_val[j] = neg_inf;
             }
@@ -262,91 +309,102 @@ extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_WARPS * TESSERA_LANES) voi
     if (route_mode != 0u) {
         sum = route_lane(sum, 0u);
         if (lane < k) {
-            route_store_gate(out_gates, out_base + lane, (my_gate_sc / sum) * route_scale, out_bf16);
+            route_store_norm_gate(
+                out_gates, out_base + lane, my_gate_sc, sum, route_scale, unit_bf16, out_bf16);
         }
     }
 }
 
-// Streaming fused router or top-k for arbitrary width.
-extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void rocm_route_wide(
-    ROUTE_PARAMS) {
-    u32 scores_bf16 = (route_mode >> 8u) & 1u;
-    u32 out_bf16 = (route_mode >> 9u) & 1u;
-    route_mode &= 0xffu;
-    u32 row = blockIdx.x;
-    if (row >= rows) return;
-
-    __shared__ float sm_v[ROUTE_WIDE_WARPS];
-    __shared__ u32 sm_i[ROUTE_WIDE_WARPS];
-    __shared__ u32 sm_pick[ROUTE_MAX_K];
-    __shared__ float sm_sc[ROUTE_MAX_K];
-
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    float neg_inf = route_neg_inf();
-    u64 base = u64(row) * width;
-
-    for (u32 p = 0u; p < k; p++) {
-        float bv = neg_inf;
-        u32 bi = 0xffffffffu;
-        for (u32 idx = tid; idx < width; idx += ROUTE_WIDE_THREADS) {
-            bool used = false;
-            for (u32 prev = 0u; prev < p; prev++) {
-                if (sm_pick[prev] == idx) {
-                    used = true;
-                    break;
-                }
-            }
-            if (!used) {
-                float v = route_score_at(scores, base + idx, scores_bf16);
-                if (has_bias != 0u) {
-                    v += route_bias_at(bias, idx, bias_bf16);
-                }
-                if (v > neg_inf && route_better(v, idx, bv, bi)) {
-                    bv = v;
-                    bi = idx;
-                }
-            }
-        }
-        route_wave_best(bv, bi);
-        if (lane == 0u) {
-            sm_v[warp] = bv;
-            sm_i[warp] = bi;
-        }
-        prim::block_sync();
-
-        if (warp == 0u) {
-            float wv = (lane < ROUTE_WIDE_WARPS) ? sm_v[lane] : neg_inf;
-            u32 wi = (lane < ROUTE_WIDE_WARPS) ? sm_i[lane] : 0xffffffffu;
-            route_wave_best(wv, wi);
-            if (lane == 0u) {
-                sm_pick[p] = wi;
-                sm_sc[p] = (wi < width) ? route_score_at(scores, base + wi, scores_bf16) : 0.0f;
-            }
-        }
-        prim::block_sync();
-    }
-
-    if (tid == 0u && route_mode != 0u) {
-        float sum = 0.0f;
-        for (u32 p = 0u; p < k; p++) {
-            sum += sm_sc[p];
-        }
-        sm_v[0] = sum;
-    }
-    prim::block_sync();
-
-    if (tid < k) {
-        u64 out_base = u64(row) * k;
-        u32 wi = sm_pick[tid];
-        if (write_ids != 0u) {
-            out_ids[out_base + tid] = (wi < width) ? (first + wi) : whole;
-        }
-        if (route_mode != 0u) {
-            route_store_gate(out_gates, out_base + tid, (sm_sc[tid] / sm_v[0]) * route_scale, out_bf16);
-        }
-    }
+#define ROUTE_WIDE_ENTRY(NAME, EXT_BF16)                                                        \
+extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void NAME(            \
+    ROUTE_PARAMS) {                                                                             \
+    u32 scores_bf16 = (EXT_BF16) ? ((route_mode >> 8u) & 1u) : 0u;                              \
+    u32 out_bf16 = (EXT_BF16) ? ((route_mode >> 9u) & 1u) : 0u;                                 \
+    u32 add_bf16 = (EXT_BF16) ? ((route_mode >> 10u) & 1u) : 0u;                                \
+    u32 unit_bf16 = (EXT_BF16) ? ((route_mode >> 11u) & 1u) : 0u;                               \
+    if (EXT_BF16) route_mode &= 0xffu;                                                          \
+    u32 row = blockIdx.x;                                                                       \
+    if (row >= rows) return;                                                                    \
+    __shared__ float sm_v[ROUTE_WIDE_WARPS];                                                    \
+    __shared__ u32 sm_i[ROUTE_WIDE_WARPS];                                                      \
+    __shared__ u32 sm_pick[ROUTE_MAX_K];                                                        \
+    __shared__ float sm_sc[ROUTE_MAX_K];                                                        \
+    u32 tid = threadIdx.x;                                                                      \
+    u32 warp = tid >> 5u;                                                                       \
+    u32 lane = tid & 31u;                                                                       \
+    float neg_inf = route_neg_inf();                                                            \
+    u64 base = u64(row) * width;                                                                \
+    for (u32 p = 0u; p < k; p++) {                                                              \
+        float bv = neg_inf;                                                                     \
+        u32 bi = 0xffffffffu;                                                                   \
+        for (u32 idx = tid; idx < width; idx += ROUTE_WIDE_THREADS) {                           \
+            bool used = false;                                                                  \
+            for (u32 prev = 0u; prev < p; prev++) {                                             \
+                if (sm_pick[prev] == idx) {                                                     \
+                    used = true;                                                                \
+                    break;                                                                      \
+                }                                                                               \
+            }                                                                                   \
+            if (!used) {                                                                        \
+                float sc = (EXT_BF16) ? route_score_at(scores, base + idx, scores_bf16)         \
+                                      : scores[base + idx];                                     \
+                float v = sc;                                                                   \
+                if (has_bias != 0u) {                                                           \
+                    v = (EXT_BF16) ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16)         \
+                                   : (sc + route_bias_at(bias, idx, bias_bf16));                \
+                }                                                                               \
+                if (v > neg_inf && route_better(v, idx, bv, bi)) {                              \
+                    bv = v;                                                                     \
+                    bi = idx;                                                                   \
+                }                                                                               \
+            }                                                                                   \
+        }                                                                                       \
+        route_wave_best(bv, bi);                                                                \
+        if (lane == 0u) {                                                                       \
+            sm_v[warp] = bv;                                                                    \
+            sm_i[warp] = bi;                                                                    \
+        }                                                                                       \
+        prim::block_sync();                                                                     \
+        if (warp == 0u) {                                                                       \
+            float wv = (lane < ROUTE_WIDE_WARPS) ? sm_v[lane] : neg_inf;                        \
+            u32 wi = (lane < ROUTE_WIDE_WARPS) ? sm_i[lane] : 0xffffffffu;                      \
+            route_wave_best(wv, wi);                                                            \
+            if (lane == 0u) {                                                                   \
+                sm_pick[p] = wi;                                                                \
+                sm_sc[p] = (wi < width)                                                         \
+                    ? ((EXT_BF16) ? route_score_at(scores, base + wi, scores_bf16)              \
+                                  : scores[base + wi])                                          \
+                    : 0.0f;                                                                     \
+            }                                                                                   \
+        }                                                                                       \
+        prim::block_sync();                                                                     \
+    }                                                                                           \
+    if (tid == 0u && route_mode != 0u) {                                                        \
+        float sum = 0.0f;                                                                       \
+        for (u32 p = 0u; p < k; p++) sum += sm_sc[p];                                           \
+        sm_v[0] = sum;                                                                          \
+    }                                                                                           \
+    prim::block_sync();                                                                         \
+    if (tid < k) {                                                                              \
+        u64 out_base = u64(row) * k;                                                            \
+        u32 wi = sm_pick[tid];                                                                  \
+        if (write_ids != 0u) out_ids[out_base + tid] = (wi < width) ? (first + wi) : whole;     \
+        if (route_mode != 0u) {                                                                 \
+            if (EXT_BF16) {                                                                     \
+                route_store_norm_gate(                                                          \
+                    out_gates, out_base + tid, sm_sc[tid], sm_v[0], route_scale, unit_bf16,     \
+                    out_bf16);                                                                  \
+            } else {                                                                            \
+                out_gates[out_base + tid] = (sm_sc[tid] / sm_v[0]) * route_scale;               \
+            }                                                                                   \
+        }                                                                                       \
+    }                                                                                           \
 }
+
+// Streaming fused router or top-k for arbitrary F32 width.
+ROUTE_WIDE_ENTRY(rocm_route_wide, false)
+
+// Streaming fused router or top-k for wide BF16 rows.
+ROUTE_WIDE_ENTRY(rocm_route_wide_bf16, true)
 
 #endif
