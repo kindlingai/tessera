@@ -1,3 +1,11 @@
+// Tiled 3x3 convolution over gathered neighbours.
+
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+#include <tessera/1/e4m3>
+
+using namespace metal;
+
 static inline float nb_load_f32(device const uchar* base, ulong idx, uint fmt) {
     if (fmt == 0u) {
         return reinterpret_cast<device const float*>(base)[idx];

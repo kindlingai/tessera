@@ -3,6 +3,9 @@
 mod guards;
 #[cfg(test)]
 mod guards_test;
+mod include;
+#[cfg(test)]
+mod include_test;
 pub mod table;
 #[cfg(test)]
 mod table_test;
@@ -251,6 +254,31 @@ fn key(krate: &str, file: &str) -> String {
     format!("{}/{}", family(krate), stem(file))
 }
 
+/// The text of file `name` that `krate` registers.
+fn local(krate: &str, name: &str) -> Option<&'static str> {
+    let texts = MODULES.iter().filter(|m| m.krate == krate);
+    let heads = HEADERS.iter().filter(|h| h.krate == krate);
+    let mut files = texts
+        .map(|m| (m.file, m.raw))
+        .chain(heads.map(|h| (h.file, h.raw)));
+    files.find(|f| f.0 == name).map(|f| f.1)
+}
+
+/// The module's text with its include lines resolved.
+pub fn included_text(m: &'static Module) -> &'static str {
+    type Texts = BTreeMap<(&'static str, &'static str), &'static str>;
+    static TEXTS: Mutex<Texts> = Mutex::new(BTreeMap::new());
+    let mut texts = TEXTS.lock().unwrap();
+    texts.entry((m.krate, m.file)).or_insert_with(|| {
+        let local = |name: &str| local(m.krate, name);
+        match include::resolve(m.raw, &local, &mut vec![m.file.into()]) {
+            Ok(Some(text)) => Box::leak(text.into_boxed_str()),
+            Ok(None) => m.raw,
+            Err(fault) => panic!("{}: {}: {fault}", m.krate, m.file),
+        }
+    })
+}
+
 impl Base {
     pub fn key(&self) -> String {
         key(self.krate, self.file)
@@ -419,6 +447,19 @@ pub fn module(key: &str, backend: Backend) -> Option<&'static Module> {
 /// Each way the linked bases and modules disagree.
 pub fn faults() -> Vec<String> {
     let mut out = Vec::new();
+    let texts = MODULES.iter().map(|m| (m.krate, m.file, m.raw));
+    let heads = HEADERS.iter().map(|h| (h.krate, h.file, h.raw));
+    for (krate, file, raw) in texts.chain(heads) {
+        for name in include::quoted(raw) {
+            if local(krate, name).is_none() {
+                out.push(format!("{krate}: {file} includes {name}, unregistered"));
+            }
+        }
+    }
+    // A text function stops on such a file.
+    if !out.is_empty() {
+        return out;
+    }
     let mut bases = Vec::new();
     for b in BASES.iter() {
         let key = b.key();
