@@ -522,3 +522,81 @@ fn atomic_batch_grow() {
     assert_eq!(kept.pages(a).unwrap().len(), 2);
     assert_eq!(kept.pages(a).unwrap(), lanes[a as usize].as_slice());
 }
+
+#[test]
+fn headless_shared_preempt_spill() {
+    let (paged, page, ctx) = tight_paged(3, 3);
+    let mut t_cfg = mla_cfg(true, 128);
+    t_cfg.stack.max_seqs = 3;
+    t_cfg.stack.max_context = ctx as u64;
+    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+    let m_graph = mtp::headless_stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
+    let settings = host_settings();
+    let t_w = weights(&t_graph, &mut Noise(271));
+    let (t_stored, m_stored) = (float_weights(&t_graph, 271), float_weights(&m_graph, 277));
+    let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
+
+    // Shared sub-page prefixes force COW copies after headless unembed.
+    let make = |salt: u32| -> Vec<u32> {
+        let mut v = vec![7, 11, 13];
+        v.extend((0..(page - 1) as u32).map(|i| (i * salt + 19 + salt) % 120));
+        v
+    };
+    let (p0, p1, p2) = (make(3), make(5), make(7));
+    let evict: Vec<u32> = (0..(page * 2 + 2) as u32)
+        .map(|i| (i * 11 + 61) % 120)
+        .collect();
+    let mut p0_ext = p0.clone();
+    p0_ext.extend_from_slice(&[23, 29]);
+    let conc = [(p0, 8usize), (p1, 8), (p2, 8)];
+    let expected = greedy_answers(&mut baseline, &conc);
+    let want_ext = gen_ids(&mut baseline, req(&p0_ext, 6));
+
+    let tmp = tessera_testkit::scratch(&format!("{}-headless-preempt", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mk_cfg = |sub: &str| {
+        let dir = tmp.join(sub);
+        let spec = format!("ssd:{},size=64M,persist=off,keep=all", dir.display());
+        tessera_kv::KvConfig::parse_all(&[spec], None).unwrap()
+    };
+    let (tk, mk) = (mk_cfg("target"), mk_cfg("mtp"));
+
+    let mut target = Engine::open(t_graph, ctx, &paged, &settings).unwrap();
+    target.load(&t_stored).unwrap();
+    target.set_kv_store(&tk).unwrap();
+    let mut drafter = MtpDrafter::open(m_graph, ctx, &paged, &settings).unwrap();
+    drafter.load(&m_stored).unwrap();
+    drafter.set_kv_store(&mk).unwrap();
+
+    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(page / 2 + 1)
+        .with_admit_headroom(0);
+    batch.reuse();
+    run_and_check(&mut batch, &conc, &expected, "headless shared preempt");
+
+    let target_files = count_kv_files(&tmp.join("target"));
+    let mtp_files = count_kv_files(&tmp.join("mtp"));
+    assert!(
+        target_files >= 3,
+        "expected target SSD spills for all prompts, got {target_files}"
+    );
+    assert_eq!(
+        target_files, mtp_files,
+        "target ({target_files}) and MTP ({mtp_files}) SSD page counts must match"
+    );
+
+    // Flush RAM, then restore p0_ext from SSD.
+    let (tx_e, rx_e) = std::sync::mpsc::channel();
+    batch.submit(req(&evict, 2), Box::new(move |e| tx_e.send(e).is_ok()));
+    while batch.step().unwrap() {}
+    let _ = rx_e.try_iter().count();
+
+    let (tx_r, rx_r) = std::sync::mpsc::channel();
+    batch.submit(req(&p0_ext, 6), Box::new(move |e| tx_r.send(e).is_ok()));
+    while batch.step().unwrap() {}
+    let evs: Vec<_> = rx_r.try_iter().collect();
+    assert!(kept_count(&evs) >= page, "expected SSD restore for p0_ext");
+    assert_eq!(collect_ids(&evs), want_ext);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

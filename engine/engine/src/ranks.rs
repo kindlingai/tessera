@@ -95,9 +95,12 @@ impl Engine {
             if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
                 lanes.apply(&t.patches);
             }
-            for &(page, copy, sparse) in &t.copies {
-                if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
-                    return Err(Error::RowPlace);
+            if !t.copies.is_empty() {
+                self.ensure_kept_plan()?;
+                for &(page, copy, sparse) in &t.copies {
+                    if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
+                        return Err(Error::RowPlace);
+                    }
                 }
             }
             self.run(&t.rows, &t.picks, t.head, t.wants)?;
@@ -492,6 +495,7 @@ impl Engine {
             return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
+        self.ensure_kept_plan()?;
         if cfg.tiers.len() == 1
             && let tessera_kv::StoreKind::Ram { bytes } = cfg.tiers[0].store
         {
@@ -538,6 +542,9 @@ impl Engine {
     pub(crate) fn disk_exec(&mut self, msg: DiskMsg, lead: bool) -> Result<usize, Error> {
         if msg.is_empty() || self.disk.is_none() {
             return Ok(0);
+        }
+        if matches!(msg, DiskMsg::Save(_) | DiskMsg::Load(_)) {
+            self.ensure_kept_plan()?;
         }
         if lead && self.control.as_ref().is_some_and(|c| c.rank() == 0) {
             let _ = self.told(&msg.encode())?;
@@ -634,6 +641,10 @@ impl Engine {
         vram: usize,
         count: usize,
     ) -> Result<usize, Error> {
+        if self.disk.is_none() {
+            return Ok(0);
+        }
+        self.ensure_kept_plan()?;
         let Some(disk) = self.disk.as_mut() else {
             return Ok(0);
         };
