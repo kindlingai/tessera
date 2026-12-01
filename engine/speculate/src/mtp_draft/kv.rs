@@ -40,6 +40,25 @@ impl MtpDrafter {
         Ok(())
     }
 
+    /// Loads `count` shifted MTP KV pages past `vram` into `pages`.
+    pub(crate) fn load_kv_pages(
+        &mut self,
+        pages: &[u32],
+        tokens: &[u32],
+        vram: usize,
+        count: usize,
+    ) -> Result<usize, Error> {
+        let Some(disk) = self.core.disk.as_mut() else {
+            return Ok(0);
+        };
+        let run = &mut self.core.runner;
+        disk.load_pages_for_with(pages, tokens, vram, count, true, Error::Store, |p, g, b| {
+            run.upload_kept_pages(p, g, b)?
+                .then_some(())
+                .ok_or(Error::RowPlace)
+        })
+    }
+
     /// Spills full shifted MTP KV pages for `slot`.
     pub(crate) fn spill_kv(
         &mut self,
@@ -56,7 +75,7 @@ impl MtpDrafter {
             return;
         };
         if let Some(pages) = kept.pages(slot) {
-            let pairs = disk.spill_pairs(pages, &history[1..1 + n]);
+            let pairs = disk.spill_pairs_with(pages, &history[..1 + n], true);
             if !pairs.is_empty() {
                 let run = &mut self.core.runner;
                 let _ = disk.save_pairs(&pairs, Error::Store, |p, g, b| {
@@ -70,33 +89,9 @@ impl MtpDrafter {
 
     /// Local MTP KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
     pub(crate) fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
-        let d = self.core.disk.as_ref()?;
-        if tokens.len() <= 1 {
-            return Some((skip / d.page, 0));
-        }
-        let (vram, keys) = d.missing_keys(&tokens[1..], skip);
-        Some((vram, d.prefix(&keys)))
-    }
-
-    /// Loads `count` shifted MTP KV pages past `vram` into `pages`.
-    pub(crate) fn load_kv_pages(
-        &mut self,
-        pages: &[u32],
-        tokens: &[u32],
-        vram: usize,
-        count: usize,
-    ) -> Result<usize, Error> {
-        let Some(disk) = self.core.disk.as_mut() else {
-            return Ok(0);
-        };
-        let Some(shifted) = tokens.get(1..) else {
-            return Ok(0);
-        };
-        let run = &mut self.core.runner;
-        disk.load_pages_for(pages, shifted, vram, count, Error::Store, |p, g, b| {
-            run.upload_kept_pages(p, g, b)?
-                .then_some(())
-                .ok_or(Error::RowPlace)
-        })
+        self.core
+            .disk
+            .as_ref()
+            .map(|d| d.prefix_local(tokens, skip, true))
     }
 }

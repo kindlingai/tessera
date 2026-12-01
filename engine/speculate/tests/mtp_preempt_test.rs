@@ -3,23 +3,66 @@
 mod common;
 
 use common::{
-    collect_ids, float_weights, greedy_answers, host_settings, kept_count, loopback_links, mla_cfg,
-    open_target, req, two_place,
+    collect_ids, float_weights, gen_ids, greedy_answers, host_settings, kept_count, loopback_links,
+    mla_cfg, open_drafter, open_target, req, two_place,
 };
-use tessera_engine::{Engine, Recipe};
-use tessera_graph::Graph;
+use tessera_engine::{Engine, Recipe, VisualPrompt, VisualSpan};
+use tessera_graph::{Bf16, Graph};
+use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::{mla, mtp};
-use tessera_speculate::{BatchMtp, Drafter, MtpDrafter};
+use tessera_speculate::{BatchMtp, CostModel, Drafter, DualSelector, MtpDrafter, SpecLen};
 use tessera_testkit::{Noise, weights};
 
-#[test]
-fn batch_mtp_preempts() {
+fn tight_paged(pool_pages: usize, ctx_pages: usize) -> (Recipe, usize, usize) {
     let mut paged = Recipe::default();
     paged.share_kept(1);
     let page = paged.kept.page().expect("paged layout");
-    let ctx = page * 3;
+    paged.share_kept(page * pool_pages);
+    (paged, page, page * ctx_pages)
+}
+
+fn open_tp_pair(
+    (tg, mg, ctx): (Graph, Graph, usize),
+    (r, s): (&Recipe, &tessera_lower::Settings),
+    (t_seed, m_seed): (u64, u64),
+    sum: Box<dyn tessera_engine::comm::Transport>,
+    ctl: Box<dyn tessera_engine::comm::Transport>,
+) -> (Engine, MtpDrafter) {
+    let [ts, ms] = Drafter::share_transport(sum);
+    let (tw, mw) = (float_weights(&tg, t_seed), float_weights(&mg, m_seed));
+    let mut te = Engine::open_ranked(tg, ctx, (r, s), two_place(true), ts, ctl).unwrap();
+    te.load(&tw).unwrap();
+    let mut dr = MtpDrafter::open_ranked(mg, ctx, (r, s), two_place(true), ms).unwrap();
+    dr.load(&mw).unwrap();
+    (te, dr)
+}
+
+fn run_and_check(
+    batch: &mut BatchMtp<'_>,
+    prompts: &[(Vec<u32>, usize)],
+    expected: &[Vec<u32>],
+    tag: &str,
+) {
+    let mut rxs = Vec::new();
+    for (toks, max_tokens) in prompts {
+        let (tx, rx) = std::sync::mpsc::channel();
+        batch.submit(
+            req(toks, *max_tokens),
+            Box::new(move |e| tx.send(e).is_ok()),
+        );
+        rxs.push(rx);
+    }
+    while batch.step().unwrap() {}
+    for (i, (rx, want)) in rxs.into_iter().zip(expected).enumerate() {
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(&collect_ids(&evs), want, "{tag} req {i} mismatch");
+    }
+}
+
+#[test]
+fn batch_mtp_preempts() {
     // Pool holds two pages, smaller than two active runs.
-    paged.share_kept(page * 2);
+    let (paged, page, ctx) = tight_paged(2, 3);
     let mut t_cfg = mla_cfg(true, 16);
     t_cfg.stack.max_seqs = 3;
     t_cfg.stack.max_context = ctx as u64;
@@ -47,34 +90,18 @@ fn batch_mtp_preempts() {
             .with_prefill_chunk(page / 2 + 1)
             .with_admit_headroom(headroom);
         batch.reuse();
-        let mut rxs = Vec::new();
-        for (toks, max_tokens) in &prompts {
-            let (tx, rx) = std::sync::mpsc::channel();
-            batch.submit(
-                req(toks, *max_tokens),
-                Box::new(move |e| tx.send(e).is_ok()),
-            );
-            rxs.push(rx);
-        }
-        while batch.step().unwrap() {}
-        for (i, (rx, want)) in rxs.into_iter().zip(&expected).enumerate() {
-            let evs: Vec<_> = rx.try_iter().collect();
-            assert_eq!(
-                &collect_ids(&evs),
-                want,
-                "headroom={headroom} req {i} mismatch"
-            );
-        }
+        run_and_check(
+            &mut batch,
+            &prompts,
+            &expected,
+            &format!("headroom={headroom}"),
+        );
     }
 }
 
 #[test]
 fn batch_mtp_ssd_restore() {
-    let mut paged = Recipe::default();
-    paged.share_kept(1);
-    let page = paged.kept.page().expect("paged layout");
-    let ctx = page * 3;
-    paged.share_kept(page * 3);
+    let (paged, page, ctx) = tight_paged(3, 3);
     let mut t_cfg = mla_cfg(true, 512);
     t_cfg.stack.vocab = 128;
     t_cfg.stack.max_seqs = 2;
@@ -149,7 +176,7 @@ fn batch_mtp_ssd_restore() {
     let t_weights = weights(&t_graph, &mut Noise(227));
     let mut baseline = open_target(&t_graph, &t_weights, ctx, &settings);
 
-    // A spills to SSD, B evicts RAM, A2 restores.
+    // A spills, B evicts RAM, A2 restores, A_diff0 misses.
     let a: Vec<u32> = (0..(page * 2 + 3) as u32)
         .map(|i| (i * 5 + 1) % 64)
         .collect();
@@ -158,7 +185,9 @@ fn batch_mtp_ssd_restore() {
         .collect();
     let mut a2 = a.clone();
     a2.extend_from_slice(&[9, 13, 17]);
-    let prompts = [(a, 4usize), (b, 4), (a2, 6)];
+    let mut a_diff0 = a2.clone();
+    a_diff0[0] = (a_diff0[0] + 7) % 64;
+    let prompts = [(a, 4usize), (b, 4), (a2, 6), (a_diff0, 6)];
     let expected = greedy_answers(&mut baseline, &prompts);
 
     let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
@@ -184,8 +213,209 @@ fn batch_mtp_ssd_restore() {
         page * 2,
         "expected SSD KV restore of 2 full pages after RAM eviction"
     );
+    assert_eq!(
+        kepts[3], 0,
+        "distinct token 0 must not restore companion or target pages"
+    );
     drop(batch);
     target.dismiss().unwrap();
     follower.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn run_tp_preempt(
+    (tg, mg, ctx, chunk): (Graph, Graph, usize, usize),
+    (paged, settings): (&Recipe, &tessera_lower::Settings),
+    seeds: (u64, u64),
+    lead_kv: Option<(&tessera_kv::KvConfig, &tessera_kv::KvConfig)>,
+    run_lead: impl FnOnce(&mut BatchMtp<'_>),
+) {
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let (tg_f, mg_f, r_f, s_f) = (tg.clone(), mg.clone(), paged.clone(), settings.clone());
+    let follower = std::thread::spawn(move || {
+        let (mut te, mut dr) = open_tp_pair(
+            (tg_f, mg_f, ctx),
+            (&r_f, &s_f),
+            seeds,
+            Box::new(s1),
+            Box::new(c1),
+        );
+        let mut fb = BatchMtp::new(&mut te, &mut dr, 2)
+            .unwrap()
+            .with_prefill_chunk(chunk)
+            .with_admit_headroom(0);
+        fb.reuse();
+        fb.follow().unwrap();
+    });
+    let (mut target, mut drafter) = open_tp_pair(
+        (tg, mg, ctx),
+        (paged, settings),
+        seeds,
+        Box::new(s0),
+        Box::new(c0),
+    );
+    if let Some((tk, mk)) = lead_kv {
+        target.set_kv_store(tk).unwrap();
+        drafter.set_kv_store(mk).unwrap();
+    }
+    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(chunk)
+        .with_admit_headroom(0);
+    batch.reuse();
+    run_lead(&mut batch);
+    drop(batch);
+    target.dismiss().unwrap();
+    follower.join().unwrap();
+}
+
+#[test]
+fn tp_asym_store_preempt() {
+    let (paged, page, ctx) = tight_paged(2, 3);
+    let mut t_cfg = mla_cfg(true, 16);
+    t_cfg.stack.max_seqs = 3;
+    t_cfg.stack.max_context = ctx as u64;
+    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+    let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
+    let settings = host_settings();
+    let tmp = tessera_testkit::scratch(&format!("{}-mtp-tp-asym", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mk_cfg = |sub: &str| {
+        let dir = tmp.join(sub);
+        let spec = format!("ssd:{},size=64M,persist=off,keep=all", dir.display());
+        tessera_kv::KvConfig::parse_all(&[spec], None).unwrap()
+    };
+    let (t_kv, m_kv) = (mk_cfg("target"), mk_cfg("mtp"));
+
+    let t_weights = weights(&t_graph, &mut Noise(233));
+    let mut baseline = open_target(&t_graph, &t_weights, ctx, &settings);
+    let p0: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 3 + 1) % 16).collect();
+    let p1: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 5 + 2) % 16).collect();
+    let p2: Vec<u32> = (0..(page + 2) as u32).map(|i| (i * 7 + 4) % 16).collect();
+    let prompts = [(p0, 10usize), (p1, 10), (p2, 8)];
+    let expected = greedy_answers(&mut baseline, &prompts);
+
+    // Follower has no store while lead uses SSD.
+    run_tp_preempt(
+        (t_graph, m_graph, ctx, page / 2 + 1),
+        (&paged, &settings),
+        (233, 239),
+        Some((&t_kv, &m_kv)),
+        |batch| run_and_check(batch, &prompts, &expected, "tp asym preempt"),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn dual_preempt_resume() {
+    let (paged, page, ctx) = tight_paged(2, 3);
+    let settings = host_settings();
+    let p0: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 3 + 1) % 16).collect();
+    let p1: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 5 + 2) % 16).collect();
+    let p2: Vec<u32> = (0..(page + 2) as u32).map(|i| (i * 7 + 4) % 16).collect();
+    let prompts = [(p0, 10usize), (p1, 10), (p2, 8)];
+
+    for d_seqs in [1u64, 3u64] {
+        let mut t_cfg = mla_cfg(false, 16);
+        t_cfg.stack.max_seqs = 3;
+        t_cfg.stack.max_context = ctx as u64;
+        let spec = TargetSpec {
+            vocab: t_cfg.stack.vocab,
+            hidden: t_cfg.stack.hidden,
+            layers: t_cfg.stack.layers,
+            tied: false,
+        };
+        let d_cfg = dflash::Config::toy(&spec, 4, 0, d_seqs, ctx as u64);
+        t_cfg.stack.taps = d_cfg
+            .tap_layers()
+            .into_iter()
+            .chain([mtp::tap_layer(&t_cfg)])
+            .collect();
+        let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+        let d_graph = dflash::stepper::<()>(&d_cfg);
+        let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, false));
+        let t_w = weights(&t_graph, &mut Noise(241));
+        let d_w = weights(&d_graph, &mut Noise(251));
+        let (t_stored, m_stored) = (float_weights(&t_graph, 241), float_weights(&m_graph, 257));
+        let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
+        let expected = greedy_answers(&mut baseline, &prompts);
+
+        let mut target = Engine::open(t_graph, ctx, &paged, &settings).unwrap();
+        target.load(&t_stored).unwrap();
+        let mut dflash_dr = open_drafter(&d_graph, &d_w, ctx, 4, 0, &settings);
+        let mut mtp_dr = MtpDrafter::open(m_graph, ctx, &paged, &settings).unwrap();
+        mtp_dr.load(&m_stored).unwrap();
+        let sel = DualSelector::new(
+            SpecLen::adaptive(3, CostModel::dual_dflash()),
+            SpecLen::adaptive(2, CostModel::dual_mtp()).with_mtp_seeds(),
+        );
+        let mut batch = BatchMtp::new_dual(&mut target, &mut dflash_dr, &mut mtp_dr, 2, sel)
+            .unwrap()
+            .with_prefill_chunk(page / 2 + 1)
+            .with_admit_headroom(0);
+        batch.reuse();
+        run_and_check(
+            &mut batch,
+            &prompts,
+            &expected,
+            &format!("dual d_seqs={d_seqs}"),
+        );
+    }
+}
+
+#[test]
+fn visual_skip_preempt() {
+    let (paged, page, ctx) = tight_paged(2, 3);
+    let mut t_cfg = mla_cfg(true, 16);
+    t_cfg.stack.max_seqs = 2;
+    t_cfg.stack.max_context = ctx as u64;
+    t_cfg.multimodal = true;
+    let hidden = t_cfg.stack.hidden as usize;
+    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+    let m_graph = mtp::stepper::<mla::Moe>(&mtp::config(&t_cfg, true));
+    let t_w = weights(&t_graph, &mut Noise(263));
+    let settings = host_settings();
+
+    let p_vis: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 3 + 1) % 16).collect();
+    let p_txt: Vec<u32> = (0..(page - 2) as u32).map(|i| (i * 5 + 2) % 16).collect();
+    let emb: Vec<f32> = (0..2 * hidden)
+        .map(|i| f32::from(Bf16::from(((i % 13) as f32 - 6.0) * 0.1)))
+        .collect();
+    let vis = VisualPrompt {
+        spans: vec![VisualSpan {
+            pos: 2,
+            len: 2,
+            embed_off: 0,
+            grid_h: 1,
+            grid_w: 2,
+            row_stride: 2,
+        }],
+        embeddings: emb,
+        hidden,
+    };
+    let mk_vis = || {
+        let mut r = req(&p_vis, 8);
+        r.visual = Some(vis.clone());
+        r
+    };
+
+    let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
+    let want_vis = gen_ids(&mut baseline, mk_vis());
+    let want_txt = gen_ids(&mut baseline, req(&p_txt, 8));
+
+    run_tp_preempt(
+        (t_graph, m_graph, ctx, page / 2 + 1),
+        (&paged, &settings),
+        (263, 269),
+        None,
+        |batch| {
+            let (tx0, rx0) = std::sync::mpsc::channel();
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            batch.submit(mk_vis(), Box::new(move |e| tx0.send(e).is_ok()));
+            batch.submit(req(&p_txt, 8), Box::new(move |e| tx1.send(e).is_ok()));
+            while batch.step().unwrap() {}
+            assert_eq!(collect_ids(&rx0.try_iter().collect::<Vec<_>>()), want_vis);
+            assert_eq!(collect_ids(&rx1.try_iter().collect::<Vec<_>>()), want_txt);
+        },
+    );
 }

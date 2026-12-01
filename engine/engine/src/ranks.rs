@@ -609,9 +609,9 @@ impl Engine {
 
     /// Local KV store prefix match past `skip`: `(vram_pages, hit_pages)`.
     pub(crate) fn kv_prefix_local(&self, tokens: &[u32], skip: usize) -> Option<(usize, usize)> {
-        let d = self.disk.as_ref()?;
-        let (vram, keys) = d.missing_keys(tokens, skip);
-        Some((vram, d.prefix(&keys)))
+        self.disk
+            .as_ref()
+            .map(|d| d.prefix_local(tokens, skip, false))
     }
 
     /// Loads `count` KV pages past `vram` into `pages`.

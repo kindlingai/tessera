@@ -764,7 +764,9 @@ impl BatchMtp<'_> {
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
                     continue;
                 }
-                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if !self.active.is_empty() => {
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_)))
+                    if !self.active.is_empty() && !self.core.target.has_slot_visual(seq.slot) =>
+                {
                     self.pause_prefill_seq(seq);
                     return Ok(());
                 }
