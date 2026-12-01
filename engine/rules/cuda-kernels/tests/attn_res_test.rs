@@ -277,29 +277,19 @@ fn check_selection(platform: Platform, prefix: &str) {
             same.steps[0].kernel.identity(),
             p.steps[0].kernel.identity()
         );
+        // A rows entry holds for plans of 16 rows alone.
+        let mut ranged = dev.clone();
+        ranged.knobs.parse("attn_res:warps=4,rows=16..32").unwrap();
+        let ranged = lower(&g, 0, &[(Rows, m)], &ranged).unwrap();
+        let kept = ranged.steps[0].kernel.identity() == p.steps[0].kernel.identity();
+        assert_eq!(kept, m < 16, "rows={m}");
+        // The sm_100 entry reaches the CUDA text alone.
+        let mut chip = dev.clone();
+        chip.platform.arch = "sm_100".into();
+        let chip = lower(&g, 0, &[(Rows, m)], &chip).unwrap();
+        let kept = chip.steps[0].kernel.identity() == p.steps[0].kernel.identity();
+        assert_eq!(kept, prefix != "attn_res_cuda", "{want}");
     }
-}
-
-/// The CUDA text `dev` plans for `m` rows.
-fn text_at(dev: &Device, queries: u64, m: u64) -> String {
-    let g = attn_res_graph(4, 2304, queries, true);
-    let p = lower(&g, 0, &[(Rows, m)], dev).unwrap();
-    assert_eq!(p.steps.len(), 1);
-    tessera_run::kernel_text(&p.steps[0], Backend::Cuda)
-}
-
-#[test]
-fn values_follow_plan() {
-    let pins = Pins::default().pin("q", BF16_FORM);
-    let mut dev = Device::guess(&Settings::default())
-        .on(cuda_platform())
-        .pinned(pins);
-    dev.knobs.parse("attn_res:warps=4,rows=16..32").unwrap();
-    assert!(text_at(&dev, 1, 4).contains("#define AR_WARPS 9\n"));
-    assert!(text_at(&dev, 1, 16).contains("#define AR_WARPS 4\n"));
-    assert!(text_at(&dev, 3, 4).contains("#define AR_MIN_GROUPS_N3 0\n"));
-    dev.platform.arch = "sm_100".into();
-    assert!(text_at(&dev, 3, 4).contains("#define AR_MIN_GROUPS_N3 3\n"));
 }
 
 #[test]
