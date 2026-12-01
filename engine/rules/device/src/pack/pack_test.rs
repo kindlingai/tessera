@@ -16,6 +16,7 @@ fn cuda_platform(arch: &str, compiler: bool) -> LowerPlatform {
             compiler,
             pdl: false,
             msl_bfloat: false,
+            ..Limits::assumed()
         },
         units: 48,
         bandwidth: 273e9,

@@ -133,7 +133,7 @@ fn hc_post_norm_parity() {
             .iter()
             .filter_map(|s| match s.kernel.source() {
                 Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
+                Source::Made(_) | Source::Prebuilt { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -255,7 +255,7 @@ fn gate_norm_parity() {
             .iter()
             .filter_map(|s| match s.kernel.source() {
                 Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
+                Source::Made(_) | Source::Prebuilt { .. } => None,
             })
             .collect();
         assert_eq!(entries, [want_entry], "{rows}x{groups}x{width} d={has_d}");
@@ -313,7 +313,7 @@ fn norm_gate_parity() {
             .iter()
             .filter_map(|s| match s.kernel.source() {
                 Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
+                Source::Made(_) | Source::Prebuilt { .. } => None,
             })
             .collect();
         assert_eq!(entries, [want_entry], "{rows}x{width} silu={silu}");

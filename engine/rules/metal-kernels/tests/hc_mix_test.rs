@@ -127,7 +127,7 @@ fn plan_entries(plan: &tessera_lower::Plan) -> Vec<&'static str> {
         .iter()
         .filter_map(|s| match s.kernel.source() {
             Source::Fixed { entry, .. } => Some(entry),
-            Source::Made(_) => None,
+            Source::Made(_) | Source::Prebuilt { .. } => None,
         })
         .collect()
 }

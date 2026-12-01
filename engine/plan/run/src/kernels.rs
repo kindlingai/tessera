@@ -273,12 +273,14 @@ impl<T> Kernels<T> {
                     continue;
                 }
                 let source = step.kernel.source();
+                if matches!(source, Source::Prebuilt { .. }) {
+                    continue;
+                }
                 let (text, entry) = fixed_text(&source, backend).unwrap_or_default();
                 let job = Job::Fixed { text, entry };
                 if seen.insert((text.as_ptr() as usize, entry)) && !ready(job) {
                     out.push(Pending::Fixed { text, entry });
                 }
-                Source::Prebuilt { .. } => {}
             }
         }
         merge(&mut out);
@@ -324,7 +326,9 @@ impl<T: Clone> Kernels<T> {
                             Source::Made(body) => {
                                 body.text().bounded(Dialect::of(backend), Some(grp))
                             }
-                            Source::Fixed { .. } => unreachable!("identity_info matched Made"),
+                            Source::Fixed { .. } | Source::Prebuilt { .. } => {
+                                unreachable!("identity_info matched Made")
+                            }
                         },
                     };
                     let compiled = (made(&text, &entry)?, self.fresh_id());

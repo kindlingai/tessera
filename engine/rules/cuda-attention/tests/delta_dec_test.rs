@@ -27,7 +27,7 @@ fn low(g: &Graph, b: &[(DimName, u64)], d: &Device) -> Plan {
 fn entry_of(p: &Plan, idx: usize) -> &str {
     match p.steps[idx].kernel.source() {
         Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => "",
+        Source::Made(_) | Source::Prebuilt { .. } => "",
     }
 }
 
