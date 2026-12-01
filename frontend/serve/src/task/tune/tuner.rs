@@ -84,7 +84,7 @@ fn marked(i: usize, streams: usize) -> String {
     if streams == 1 {
         return String::new();
     }
-    // Up to 94 streams, no two share a first token.
+    // Best effort: tokenizers may still share a first token.
     let leads = usize::from(b'~' - b'!') + 1;
     let lead = char::from(b'!' + (i % leads) as u8);
     format!("{lead} {i}\n")
