@@ -336,3 +336,55 @@ fn row1_peek_commit() {
     let diff = max_abs_diff(got_next.floats().unwrap(), want_next[0].floats().unwrap());
     assert!(diff < 1e-4, "post-commit row1 diff={diff:e}");
 }
+
+#[test]
+fn row1_large_scale_finite() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(s) = runs().into_iter().find(|r| r.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let c = Case::new(256, 4, 1, 128, Some(3e38), false);
+    let g = build_graph(&c);
+    let dev = Device::guess(&s);
+    let plan = lower(&g, 0, &[(Seqs, 6), (Rows, 1)], &dev).unwrap();
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].kernel.name(), "conv_silu_rms_cuda");
+
+    // Keep large scale finite without inv * scale overflow.
+    let mut w_vals = vec![0.0f32; (c.width * c.taps) as usize];
+    for ch in 0..c.width as usize {
+        w_vals[ch * c.taps as usize + (c.taps as usize - 1)] = 1.0;
+    }
+    let x_t = Tensor::f32(vec![1, c.width as usize], vec![1.0; c.width as usize]);
+    let w_t = Tensor::f32(vec![c.width as usize, c.taps as usize], w_vals);
+    let sl_t = Tensor::u32(vec![1], vec![0]);
+    let ps_t = Tensor::u32(vec![1], vec![0]);
+    let inp = vec![x_t, w_t, sl_t, ps_t];
+
+    let mut store = Store::default();
+    let want = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
+    let mut runner = open(plan, &s).unwrap();
+    let vs: Vec<_> = inp.iter().map(Tensor::view).collect();
+    let got = runner.run(&vs).unwrap().remove(0);
+
+    let g_vals = got.floats().unwrap();
+    let w_ref = want[0].floats().unwrap();
+    assert!(
+        g_vals.iter().all(|v| v.is_finite()),
+        "expected finite output for large scale, got {:?}",
+        &g_vals[..4]
+    );
+    let max_rel = g_vals
+        .iter()
+        .zip(w_ref.iter())
+        .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_rel < 1e-5,
+        "large-scale row1 rms mismatch: max_rel={max_rel:e} got={} want={}",
+        g_vals[0],
+        w_ref[0]
+    );
+}

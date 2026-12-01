@@ -53,8 +53,12 @@ TESSERA_FN float4 finish_post(float4 sum, float eps, float scale, u32 rms_dim) {
     for (u32 off = rms_dim >> 3u; off > 0u; off >>= 1u) {
         ss += __shfl_xor_sync(0xFFFFFFFFu, ss, int(off));
     }
-    float inv = rsqrtf(ss / float(rms_dim) + eps) * scale;
-    return make_float4(y.x * inv, y.y * inv, y.z * inv, y.w * inv);
+    float inv = rsqrtf(ss / float(rms_dim) + eps);
+    return make_float4(
+        __fmul_rn(__fmul_rn(y.x, inv), scale),
+        __fmul_rn(__fmul_rn(y.y, inv), scale),
+        __fmul_rn(__fmul_rn(y.z, inv), scale),
+        __fmul_rn(__fmul_rn(y.w, inv), scale));
 }
 
 // Shifts kept conv history for one decoded row.
