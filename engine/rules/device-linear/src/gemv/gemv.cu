@@ -3,7 +3,7 @@
 #include "common.cuh"
 
 #ifndef TM_WARPS
-#define TM_WARPS 8u
+#define TM_WARPS 8
 #endif
 #ifndef GEMV_BF16_WARPS
 #define GEMV_BF16_WARPS TM_WARPS
@@ -200,24 +200,29 @@ static __device__ __forceinline__ float fg_mxfp8_accum(float acc, const u32* sm_
     return acc;
 }
 
+static __device__ __forceinline__ float fg_int4_dot4(u32 q, float x0, float x1, float x2, float x3) {
+    float w0 = static_cast<float>(static_cast<int>(q & 0xFu) - 8);
+    float w1 = static_cast<float>(static_cast<int>((q >> 4) & 0xFu) - 8);
+    float w2 = static_cast<float>(static_cast<int>((q >> 8) & 0xFu) - 8);
+    float w3 = static_cast<float>(static_cast<int>((q >> 12) & 0xFu) - 8);
+    return fmaf(w0, x0, fmaf(w1, x1, fmaf(w2, x2, w3 * x3)));
+}
+
 template <u32 STEPS>
 static __device__ __forceinline__ void fg_int4_accum(float& acc0, float& acc1, const u8* sm_u8,
                                                      const u32* x_h, u32 lane) {
 #pragma unroll
     for (u32 step = 0u; step < STEPS; step++) {
         uint2 xq = *reinterpret_cast<const uint2*>(x_h + (((step << 7) + (lane << 2)) >> 1));
+        float x0 = mma::f16_to_f32(xq.x & 0xFFFFu), x1 = mma::f16_to_f32(xq.x >> 16);
+        float x2 = mma::f16_to_f32(xq.y & 0xFFFFu), x3 = mma::f16_to_f32(xq.y >> 16);
         u32 b0 = ((step << 2) + (lane >> 3)) * 18u, b1 = 576u + b0, q_off = 2u + ((lane & 7u) << 1);
         float sc0 = mma::f16_to_f32(*reinterpret_cast<const u16*>(sm_u8 + b0));
         float sc1 = mma::f16_to_f32(*reinterpret_cast<const u16*>(sm_u8 + b1));
         u32 q0 = *reinterpret_cast<const u16*>(sm_u8 + b0 + q_off);
         u32 q1 = *reinterpret_cast<const u16*>(sm_u8 + b1 + q_off);
-        u32 a0, a1, b0h, b1h;
-        asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(a0) : "r"(0x64006400u | (q0 & 0x0Fu) | ((q0 & 0xF0u) << 12)), "r"(0x64086408u));
-        asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(a1) : "r"(0x64006400u | ((q0 >> 8) & 0x0Fu) | (((q0 >> 8) & 0xF0u) << 12)), "r"(0x64086408u));
-        asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(b0h) : "r"(0x64006400u | (q1 & 0x0Fu) | ((q1 & 0xF0u) << 12)), "r"(0x64086408u));
-        asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(b1h) : "r"(0x64006400u | ((q1 >> 8) & 0x0Fu) | (((q1 >> 8) & 0xF0u) << 12)), "r"(0x64086408u));
-        acc0 = fmaf(sc0, fg_dot4(a0, a1, xq), acc0);
-        acc1 = fmaf(sc1, fg_dot4(b0h, b1h, xq), acc1);
+        acc0 = fmaf(sc0, fg_int4_dot4(q0, x0, x1, x2, x3), acc0);
+        acc1 = fmaf(sc1, fg_int4_dot4(q1, x0, x1, x2, x3), acc1);
     }
 }
 
@@ -387,7 +392,9 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
 #else
 #define GEMV_MXFP8_ENTRY GEMV_CAT(GEMV_CAT(tessera_gemv_mxfp8_w, GEMV_MXFP8_WARPS), GEMV_IO_TAG)
 #endif
-#if GEMV_INT4_WARPS == 8
+#if defined(GEMV_INT4_K256)
+#define GEMV_INT4_ENTRY GEMV_CAT(GEMV_CAT(tessera_gemv_int4_k256_w, GEMV_INT4_WARPS), GEMV_IO_TAG)
+#elif GEMV_INT4_WARPS == 8
 #define GEMV_INT4_ENTRY tessera_gemv_int4
 #else
 #define GEMV_INT4_ENTRY GEMV_CAT(GEMV_CAT(tessera_gemv_int4_w, GEMV_INT4_WARPS), GEMV_IO_TAG)
