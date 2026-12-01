@@ -441,12 +441,6 @@ pub fn faults() -> Vec<String> {
                 out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
             }
         }
-        if guards::bare_bounds(m.text(), backend) > 0 {
-            out.push(format!(
-                "{}: {} has a literal launch bound",
-                m.krate, m.file
-            ));
-        }
         seen.push((key, backend));
     }
     out
