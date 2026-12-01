@@ -366,7 +366,7 @@ impl Product {
         threads.is_some_and(|t| u32::try_from(t).is_ok())
     }
 
-    /// Chunk rows below `m`, through the stages.
+    /// Chunk rows from `start` on, through the stages.
     pub(crate) fn split_rows(&self, rows: usize, sums: &str) -> Stmt {
         let row = Expr::bin(BinOp::Add, Expr::var("base"), Expr::var("r"));
         let sum = Expr::index(Expr::var(sums), Expr::var("r"));
@@ -378,7 +378,7 @@ impl Product {
             step: Expr::Int(1),
             unroll: 0,
             body: vec![Stmt::If {
-                cond: Expr::bin(BinOp::Lt, row, Expr::var("m")),
+                cond: Expr::bin(BinOp::Ge, row, Expr::var("start")),
                 then: finish(&self.after, sum, at),
                 els: Vec::new(),
             }],

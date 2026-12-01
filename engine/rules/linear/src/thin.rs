@@ -85,10 +85,16 @@ fn thin_split(
     #[build] out_form: &'static dyn Stored,
 ) {
     let col = gid() % n;
-    let base = gid() / n * rows as u32;
-    if base >= m {
+    let start = gid() / n * rows as u32;
+    if start >= m {
         return;
     }
+    // The last chunk moves back to end at `m`.
+    let mut base = start;
+    if start + rows as u32 > m {
+        base = m - rows as u32;
+    }
+    let from = base as u64 * k as u64;
     let mut sums = local::<f32>(rows);
     for r in 0..rows as u32 {
         sums[r as usize] = 0.0;
@@ -96,12 +102,7 @@ fn thin_split(
     for i in 0..k {
         let c = w[col as u64 * k as u64 + i as u64];
         for r in 0..rows as u32 {
-            // Rows past the end repeat the last row.
-            let mut row = base + r;
-            if row >= m {
-                row = m - 1;
-            }
-            sums[r as usize] += x[row as u64 * k as u64 + i as u64] * c;
+            sums[r as usize] += x[from + r as u64 * k as u64 + i as u64] * c;
         }
     }
 }

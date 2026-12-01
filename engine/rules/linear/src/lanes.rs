@@ -31,12 +31,12 @@ const ENTRIES: [&str; 2] = ["linear", "linear_split"];
 macro_rules! linear_kernel {
     (
         $(#[$doc:meta])* $name:ident,
-        [$n:ident, $k:ident, $group:ident, $col:ident, $r:ident, $row:ident],
+        [$n:ident, $k:ident, $group:ident, $col:ident, $r:ident],
         [$cap:ident, $count:ident],
         [$($scalars:tt)*],
         [$($builds:tt)*],
         [$($column:tt)*],
-        [$($pick:tt)*]
+        [$($from:tt)*]
     ) => {
         $(#[$doc])*
         #[kernel]
@@ -74,8 +74,7 @@ macro_rules! linear_kernel {
                     let o = i + h * gap;
                     let c = w.load4(at + o as u64);
                     for $r in 0..$count as u32 {
-                        $($pick)*
-                        let v = x.load4($row as u64 * $k as u64 + o as u64);
+                        let v = x.load4($($from)* $r as u64 * $k as u64 + o as u64);
                         s[$r as usize] += v.x * c.x;
                         s[$r as usize] += v.y * c.y;
                         s[$r as usize] += v.z * c.z;
@@ -96,7 +95,7 @@ macro_rules! linear_kernel {
 linear_kernel!(
     /// Lanes sum parts of every row, then the group reduces.
     linear,
-    [n, k, col, col, r, r],
+    [n, k, col, col, r],
     [rows_cap, m],
     [],
     [#[build] m: usize, #[build] rows_cap: usize,],
@@ -111,24 +110,24 @@ linear_kernel!(
 linear_kernel!(
     /// `linear` for many rows: each SIMD group sums `rows` rows.
     linear_split,
-    [n, k, group, col, r, row],
+    [n, k, group, col, r],
     [rows, rows],
     [m: u32,],
     [#[build] rows: usize,],
     [
         let col = group % n;
-        let base = group / n * rows as u32;
-        if base >= m {
+        let start = group / n * rows as u32;
+        if start >= m {
             return;
         }
-    ],
-    [
-        // Rows past the end repeat the last row.
-        let mut row = base + r;
-        if row >= m {
-            row = m - 1;
+        // The last chunk moves back to end at `m`.
+        let mut base = start;
+        if start + rows as u32 > m {
+            base = m - rows as u32;
         }
-    ]
+        let from = base as u64 * k as u64;
+    ],
+    [from +]
 );
 
 /// `x[m, k]` times `w[n, k]` transposed, per SIMD group.
