@@ -26,6 +26,9 @@ pub(crate) mod mode;
 #[cfg(test)]
 mod mode_test;
 mod preempt;
+pub(crate) mod tuned;
+#[cfg(test)]
+mod tuned_test;
 mod wire;
 use preempt::{PausedActive, PausedPrefill, ResumeState};
 pub(crate) use preempt::{notify_kept, queue_request};
@@ -43,6 +46,8 @@ pub(crate) struct BatchCore<'a> {
     pub(crate) free: Vec<u32>,
     pub(crate) kept: Option<Kept>,
     pub(crate) admit: Box<dyn admit::Admit>,
+    /// KV pool growth, then idle pool size, as percents.
+    pub(crate) pool: [usize; 2],
     pub(crate) hash: u32,
 }
 
@@ -77,6 +82,7 @@ impl<'a> BatchCore<'a> {
             free,
             kept,
             admit: Box::new(admit::Headroom::default()),
+            pool: [200, 200],
             hash: FNV_SEED,
         }
     }
@@ -146,7 +152,7 @@ impl<'a> BatchCore<'a> {
         if cur >= max || need <= cur {
             return;
         }
-        let target = (cur * 2).max(need).min(max);
+        let target = self.grown(cur).max(need).min(max);
         if let Ok(got) = self.target.resize_kv_pool(target)
             && let Some(kept) = &mut self.kept
         {
