@@ -1,8 +1,9 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
-use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged, rocm_bk, sunk_args};
-use tessera_device::{Backend, ROCM_LACKS, cuda_rule, f32_only, needs, rocm_rule};
+use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged_io, rocm_bk, sunk_args};
+use tessera_device::{Backend, ROCM_LACKS, cuda_prefixed, cuda_rule, io_defs, needs, rocm_rule};
 use tessera_graph::Order;
+use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree, load_key,
 };
@@ -14,13 +15,7 @@ const BQ: usize = WARPS * 16;
 const THREADS: usize = WARPS * 32;
 
 fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
-    if width < 256 {
-        64
-    } else if fp8_mma {
-        32
-    } else {
-        16
-    }
+    if width < 256 || fp8_mma { 64 } else { 16 }
 }
 
 tessera_device::device_module!(pub cuda_sunk_source = Cuda("sunk_cuda.kernel", CUDA_KERNEL));
@@ -72,8 +67,13 @@ impl SunkSpec {
             let bf16_total =
                 2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 4;
             let fp8_bk = cuda_bk(self.m.width, true);
+            let fp8_q_sk = if self.m.width >= 256 {
+                0
+            } else {
+                self.m.width / 32
+            };
             let fp8_total = 2 * fp8_bk * self.m.width
-                + WARPS * (self.m.width / 32) * 32 * 16
+                + WARPS * fp8_q_sk * 32 * 16
                 + WARPS * 32 * 16
                 + BQ * 4
                 + (BQ + fp8_bk) * 16 * 2
@@ -106,11 +106,16 @@ impl SunkSpec {
 
     fn source(&self) -> Source {
         if self.cuda {
-            Source::cuda(cuda_sunk_source(), self.entry)
+            let defs = io_defs([], self.m.x_bf16, self.m.y_bf16, false);
+            Source::cuda(cuda_prefixed(cuda_sunk_source(), defs), self.entry)
         } else {
             Source::rocm(rocm_sunk_source(), self.entry)
         }
     }
+}
+
+fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
+    form.name() == if k.0.m.y_bf16 { "bf16" } else { "f32" }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -120,7 +125,7 @@ impl SunkSpec {
     work = self.0.m.rows.most() * self.0.m.heads * self.0.m.seen() * self.0.m.width,
     guess = if self.0.fp8_mma { GUESS * 0.24 } else { GUESS * 0.25 },
     accepts = self.0.m.accepts(input, form),
-    emits = f32_only,
+    emits = pf_emits,
     needs = pf_needs(&self.0),
     order = Order::PerConfig,
     source = self.0.source(),
@@ -136,6 +141,8 @@ impl SunkSpec {
         self.0.m.kv_form.name(),
         self.0.cuda,
         self.0.fp8_mma,
+        self.0.m.x_bf16,
+        self.0.m.y_bf16,
     )),
 )]
 struct FlashSunk(SunkSpec);
@@ -170,14 +177,16 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
     } else {
         rocm_bk(m.width)
     };
-    let q_bytes = (4 * len) as f64;
+    let q_elem = if m.x_bf16 { 2 } else { 4 };
+    let y_elem = if m.y_bf16 { 2 } else { 4 };
+    let q_bytes = (q_elem * len) as f64;
     let kv_bytes = (m.kv_form.bytes(seen * m.kv_heads * m.width) * blocks) as f64;
     let mut load = Load {
         threads: groups * THREADS,
         group: THREADS,
         trips: seen.div_ceil(bk) as f64,
         reads: vec![q_bytes, kv_bytes, kv_bytes],
-        written: (4 * len) as f64,
+        written: (y_elem * len) as f64,
         flight: 1024.0,
         group_bytes: k.0.smem() as f64,
         ..Load::default()
@@ -214,7 +223,7 @@ fn check_sunk_for(
     cuda: bool,
     fp8_mma: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged(tree, at)? {
+    let (m, reads) = match parse_ragged_io(tree, at, cuda)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -251,7 +260,7 @@ fn check_sunk_for(
 }
 
 fn check_sunk_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, _) = match parse_ragged(tree, at)? {
+    let (m, _) = match parse_ragged_io(tree, at, true)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -260,7 +269,7 @@ fn check_sunk_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 fn check_sunk_cuda_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, _) = match parse_ragged(tree, at)? {
+    let (m, _) = match parse_ragged_io(tree, at, true)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };

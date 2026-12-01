@@ -11,11 +11,11 @@ use tessera_gpukit::{
 use tessera_graph::{
     DType, Dim, DimName,
     DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs},
-    EntryKind, Graph, Mask, PathSeg, Port, Role, TensorType,
+    EntryKind, Graph, Mask, Op, PathSeg, Port, Role, TensorType,
 };
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, Pins};
-use tessera_lower::{Compute, Device, Limits, Settings, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, Pins, Site};
+use tessera_lower::{Compute, Device, Limits, Settings, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -483,7 +483,7 @@ fn cuda_sunk_selection() {
     assert_eq!(&*step_fp8.kernel.entry(), "cuda_flash_sunk_256_fp8");
     assert_eq!(&*step_fb.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
     assert_eq!(&*step_ada.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
-    assert_eq!(step_fp8.kernel.load(128 * 24 * 256).unwrap().trips, 4.0);
+    assert_eq!(step_fp8.kernel.load(128 * 24 * 256).unwrap().trips, 2.0);
     assert_eq!(step_fb.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
     assert_eq!(step_ada.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
     assert_ne!(step_fp8.kernel.load_key(), step_fb.kernel.load_key());
@@ -495,6 +495,55 @@ fn cuda_sunk_selection() {
         .pinned(Pins::default().kept(BF16_FORM));
     let plan75 = lower(&g128, 0, &sizes, &dev75).unwrap();
     assert!(plan75.steps.iter().all(|s| s.rule != r_cu));
+
+    // BF16 Q/output I/O emits X_BF16 / Y_BF16 defs and distinct load_key.
+    let mut g256_bf16 = g256.clone();
+    g256_bf16.entries[0].inputs[0].ty.dtype = DType::Bf16;
+    for node in &mut g256_bf16.nodes {
+        if matches!(node.op, Op::Input { port: 0, .. }) {
+            node.ty.dtype = DType::Bf16;
+        }
+    }
+    let dev_bf16 = Device::guess(&Settings::default())
+        .on(cuda_gpu_named("sm_121", "NVIDIA GB10"))
+        .with_compute(Compute::Bf16)
+        .pinned(
+            Pins::default()
+                .kept(FP8_FORM)
+                .site(Site::Attention, BF16_FORM)
+                .outputs(BF16_FORM),
+        );
+    let plan_bf16 = lower(&g256_bf16, 0, &sizes128, &dev_bf16).unwrap();
+    let step_bf16 = plan_bf16
+        .steps
+        .iter()
+        .find(|s| s.rule == r_cu)
+        .expect("flash_sunk_cuda with BF16 I/O");
+    assert_eq!(&*step_bf16.kernel.entry(), "cuda_flash_sunk_256_fp8");
+    assert_ne!(step_bf16.kernel.load_key(), step_fp8.kernel.load_key());
+    assert!(step_bf16.kernel.accepts(0, BF16_FORM));
+    assert!(!step_bf16.kernel.accepts(0, F32_FORM));
+    assert!(step_bf16.kernel.emits(BF16_FORM));
+    assert!(!step_bf16.kernel.emits(F32_FORM));
+    let Source::Fixed { text, .. } = step_bf16.kernel.source() else {
+        panic!("expected fixed CUDA source");
+    };
+    assert!(
+        text.0.iter().any(|s| s.contains("#define X_BF16 1")),
+        "missing X_BF16 define"
+    );
+    assert!(
+        text.0.iter().any(|s| s.contains("#define Y_BF16 1")),
+        "missing Y_BF16 define"
+    );
+
+    // Decode rows=1 must stay off flash_sunk_cuda.
+    let dev_dec = Device::guess(&Settings::default())
+        .on(cuda_gpu_named("sm_121", "NVIDIA GB10"))
+        .with_compute(Compute::Bf16)
+        .pinned(Pins::default().kept(FP8_FORM));
+    let plan_dec = lower(&g256, 0, &[(Context, 128), (Rows, 1)], &dev_dec).unwrap();
+    assert!(plan_dec.steps.iter().all(|s| s.rule != r_cu));
 }
 
 #[test]
