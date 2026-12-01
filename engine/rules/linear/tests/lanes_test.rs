@@ -13,9 +13,9 @@ use common::{Finish, finished, linear, noise, terms};
 use tessera_interp::Tensor;
 use tessera_lower::Pins;
 use tessera_lower::form::named;
-use tessera_lower::{Device, Dialect, Source, lower};
+use tessera_lower::{Device, Dialect, Settings, Source, lower};
 use tessera_run::open;
-use tessera_run_device::testing::{emulations as runs, host};
+use tessera_run_device::testing::{emulations as runs, host, lockstep};
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
 use tessera_trace::Act;
 
@@ -103,6 +103,50 @@ fn lanes_match_cpu() {
             for (r, out) in rows.filter(|_| bare) {
                 let want: Vec<f32> = (0..n).map(|c| ws[c * k + pick(r)]).collect();
                 assert_eq!(out, &want[..], "{label}: row {r}");
+            }
+        }
+    }
+}
+
+/// `thin` past its row limit, with 64 host lanes.
+#[test]
+fn split_matches_cpu() {
+    let mut draws = Noise(29);
+    let residual: Finish = |x, product| x.add(&product);
+    let gate: Finish = |x, product| product.act(Act::Silu).mul(x);
+    // Three chunks, the last one short.
+    let (k, n, m) = (64usize, 64usize, 70usize);
+    for (finish, form) in [(residual, "f32"), (gate, "bf16")] {
+        let form = named(form).unwrap();
+        let g = finished(k as u64, n as u64, finish);
+        let w = noise(vec![n, k], &mut draws);
+        let rounded = form.roundtrip(w.floats().unwrap());
+        let weights = [Tensor::f32(w.shape.clone(), rounded)];
+        let x = noise(vec![m, k], &mut draws);
+        let want = run(&g, &weights, 0, std::slice::from_ref(&x)).unwrap();
+        for settings in runs() {
+            let settings = Settings {
+                host_lanes: 64,
+                ..settings
+            };
+            let mut device = Device::guess(&settings)
+                .favoring("thin")
+                .pinned(Pins::all(form));
+            device.knobs.parse("thin:split=1").unwrap();
+            let plan = lower(&g, 0, &[(Rows, m as u64)], &device).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert_eq!(names, [form.suffixed("thin_split")]);
+            for open in [open, lockstep] {
+                let mut runner = open(plan.clone(), &settings).unwrap();
+                runner.load(0, weights[0].view()).unwrap();
+                let got = runner.run(&[x.view()]).unwrap().remove(0);
+                let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+                assert!(
+                    off <= 1e-3,
+                    "{} on {}: {off:e}",
+                    form.name(),
+                    runner.device()
+                );
             }
         }
     }
