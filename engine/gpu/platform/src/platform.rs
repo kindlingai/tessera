@@ -91,11 +91,6 @@ impl LowerPlatform {
         format!("{} {}", self.backend, self.arch)
     }
 
-    /// Whether the table knows this architecture.
-    pub fn tabled(&self) -> bool {
-        self.row.is_some()
-    }
-
     /// The matrix unit's tile, if the table lists one.
     pub fn tile(&self) -> Option<[usize; 3]> {
         self.row.as_ref()?.tile
@@ -223,19 +218,9 @@ impl Platform {
         }
     }
 
-    /// The backend and architecture, which rows and samples key on.
-    pub fn id(&self) -> String {
-        format!("{} {}", self.backend, self.arch)
-    }
-
     /// Whether the table knows this architecture.
     pub fn tabled(&self) -> bool {
         self.row.is_some()
-    }
-
-    /// The matrix unit's tile, if the table lists one.
-    pub fn tile(&self) -> Option<[usize; 3]> {
-        self.row.as_ref()?.tile
     }
 
     /// The bf16 tile, if the table lists one.
