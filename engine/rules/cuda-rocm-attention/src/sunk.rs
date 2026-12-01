@@ -1,7 +1,9 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
-use crate::decode::{RaggedMeta, decode_row_cap, parse_ragged_io, rocm_bk, sunk_args};
-use tessera_device::{Backend, ROCM_LACKS, cuda_prefixed, cuda_rule, io_defs, needs, rocm_rule};
+use crate::decode::{
+    RaggedMeta, decode_row_cap, parse_ragged, parse_ragged_io, rocm_bk, sunk_args,
+};
+use tessera_device::{Backend, ROCM_LACKS, cuda_rule, needs, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -21,27 +23,37 @@ fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
 tessera_device::device_module!(pub cuda_sunk_source = Cuda("sunk_cuda.kernel", CUDA_KERNEL));
 tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL));
 
-fn sunk_entry(cuda: bool, width: usize, kv_form: &str, fp8_mma: bool) -> Option<&'static str> {
-    match (cuda, width, kv_form, fp8_mma) {
-        (true, 64, "f32", _) => Some("cuda_flash_sunk_64_f32"),
-        (true, 64, "bf16", _) => Some("cuda_flash_sunk_64_bf16"),
-        (true, 64, "fp8", _) => Some("cuda_flash_sunk_64_fp8"),
-        (true, 128, "f32", _) => Some("cuda_flash_sunk_128_f32"),
-        (true, 128, "bf16", _) => Some("cuda_flash_sunk_128_bf16"),
-        (true, 128, "fp8", _) => Some("cuda_flash_sunk_128_fp8"),
-        (true, 256, "f32", _) => Some("cuda_flash_sunk_256_f32"),
-        (true, 256, "bf16", _) => Some("cuda_flash_sunk_256_bf16"),
-        (true, 256, "fp8", true) => Some("cuda_flash_sunk_256_fp8"),
-        (true, 256, "fp8", false) => Some("cuda_flash_sunk_256_fp8_bf16"),
-        (false, 64, "f32", _) => Some("rocm_flash_sunk_64_f32"),
-        (false, 64, "bf16", _) => Some("rocm_flash_sunk_64_bf16"),
-        (false, 64, "fp8", _) => Some("rocm_flash_sunk_64_fp8"),
-        (false, 128, "f32", _) => Some("rocm_flash_sunk_128_f32"),
-        (false, 128, "bf16", _) => Some("rocm_flash_sunk_128_bf16"),
-        (false, 128, "fp8", _) => Some("rocm_flash_sunk_128_fp8"),
-        (false, 256, "f32", _) => Some("rocm_flash_sunk_256_f32"),
-        (false, 256, "bf16", _) => Some("rocm_flash_sunk_256_bf16"),
-        (false, 256, "fp8", _) => Some("rocm_flash_sunk_256_fp8"),
+fn sunk_entry(
+    cuda: bool,
+    width: usize,
+    kv_form: &str,
+    fp8_mma: bool,
+    x_bf16: bool,
+    y_bf16: bool,
+) -> Option<&'static str> {
+    match (cuda, width, kv_form, fp8_mma, x_bf16, y_bf16) {
+        (true, 64, "f32", _, false, false) => Some("cuda_flash_sunk_64_f32"),
+        (true, 64, "bf16", _, false, false) => Some("cuda_flash_sunk_64_bf16"),
+        (true, 64, "fp8", _, false, false) => Some("cuda_flash_sunk_64_fp8"),
+        (true, 128, "f32", _, false, false) => Some("cuda_flash_sunk_128_f32"),
+        (true, 128, "bf16", _, false, false) => Some("cuda_flash_sunk_128_bf16"),
+        (true, 128, "fp8", _, false, false) => Some("cuda_flash_sunk_128_fp8"),
+        (true, 256, "f32", _, false, false) => Some("cuda_flash_sunk_256_f32"),
+        (true, 256, "bf16", _, false, false) => Some("cuda_flash_sunk_256_bf16"),
+        (true, 256, "fp8", true, false, false) => Some("cuda_flash_sunk_256_fp8"),
+        (true, 256, "fp8", true, true, false) => Some("cuda_flash_sunk_256_fp8_xbf16"),
+        (true, 256, "fp8", true, false, true) => Some("cuda_flash_sunk_256_fp8_ybf16"),
+        (true, 256, "fp8", true, true, true) => Some("cuda_flash_sunk_256_fp8_xbf16_ybf16"),
+        (true, 256, "fp8", false, false, false) => Some("cuda_flash_sunk_256_fp8_bf16"),
+        (false, 64, "f32", _, false, false) => Some("rocm_flash_sunk_64_f32"),
+        (false, 64, "bf16", _, false, false) => Some("rocm_flash_sunk_64_bf16"),
+        (false, 64, "fp8", _, false, false) => Some("rocm_flash_sunk_64_fp8"),
+        (false, 128, "f32", _, false, false) => Some("rocm_flash_sunk_128_f32"),
+        (false, 128, "bf16", _, false, false) => Some("rocm_flash_sunk_128_bf16"),
+        (false, 128, "fp8", _, false, false) => Some("rocm_flash_sunk_128_fp8"),
+        (false, 256, "f32", _, false, false) => Some("rocm_flash_sunk_256_f32"),
+        (false, 256, "bf16", _, false, false) => Some("rocm_flash_sunk_256_bf16"),
+        (false, 256, "fp8", _, false, false) => Some("rocm_flash_sunk_256_fp8"),
         _ => None,
     }
 }
@@ -106,8 +118,7 @@ impl SunkSpec {
 
     fn source(&self) -> Source {
         if self.cuda {
-            let defs = io_defs([], self.m.x_bf16, self.m.y_bf16, false);
-            Source::cuda(cuda_prefixed(cuda_sunk_source(), defs), self.entry)
+            Source::cuda(cuda_sunk_source(), self.entry)
         } else {
             Source::rocm(rocm_sunk_source(), self.entry)
         }
@@ -223,7 +234,7 @@ fn check_sunk_for(
     cuda: bool,
     fp8_mma: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged_io(tree, at, cuda)? {
+    let (m, reads) = match parse_ragged_io(tree, at, cuda && fp8_mma)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -239,7 +250,8 @@ fn check_sunk_for(
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below {min_rows}")));
     }
-    let Some(entry) = sunk_entry(cuda, m.width, m.kv_form.name(), fp8_mma) else {
+    let Some(entry) = sunk_entry(cuda, m.width, m.kv_form.name(), fp8_mma, m.x_bf16, m.y_bf16)
+    else {
         return Some(Err(format!(
             "unsupported width {} or kv form {}",
             m.width,
@@ -269,7 +281,7 @@ fn check_sunk_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 fn check_sunk_cuda_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, _) = match parse_ragged_io(tree, at, true)? {
+    let (m, _) = match parse_ragged(tree, at)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
