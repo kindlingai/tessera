@@ -67,7 +67,7 @@ pub fn step_attrs<D: Device>(
                 (threads, shared)
             }
         };
-        let attr = match ids.filter(|_| files.is_none()) {
+        let attr = match ids {
             Some(ids) => *seen
                 .entry((ids[i], threads, shared))
                 .or_insert_with(|| ctx.attrs(&kernels[i], threads, shared)),

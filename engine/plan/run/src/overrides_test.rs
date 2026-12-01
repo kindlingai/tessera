@@ -212,7 +212,7 @@ fn cache_key_hash() {
 fn edits_wake_watch() {
     fn quiet(files: &mut Overrides<(String, Vec<String>)>) -> bool {
         let stale = files.stale();
-        files.settle();
+        files.settle([]);
         !stale
     }
     let dir = tessera_testkit::scratch(&format!("overrides-watch-{}", std::process::id()));

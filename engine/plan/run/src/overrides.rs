@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
@@ -260,8 +260,6 @@ pub struct Overrides<K> {
     backend: Backend,
     dialect: Dialect,
     files: HashMap<String, File<K>>,
-    /// Hashes of the planned texts of each entry.
-    variants: HashMap<String, HashSet<u64>>,
     watch: Watch,
     /// Set when a change may wait for a scan.
     unread: bool,
@@ -388,6 +386,13 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// Planned text hashes by kernel file, for every runner.
+static VARIANTS: LazyLock<Mutex<HashMap<PathBuf, HashSet<u64>>>> = LazyLock::new(Mutex::default);
+
+fn variants() -> MutexGuard<'static, HashMap<PathBuf, HashSet<u64>>> {
+    VARIANTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl<K> Overrides<K> {
     pub fn new(dir: PathBuf, backend: Backend) -> Self {
         Self {
@@ -395,7 +400,6 @@ impl<K> Overrides<K> {
             backend,
             dialect: Dialect::of(backend),
             files: HashMap::new(),
-            variants: HashMap::new(),
             watch: Watch::Closed,
             unread: false,
         }
@@ -424,8 +428,19 @@ impl<K> Overrides<K> {
         self.unread
     }
 
-    /// Marks each change before the last `stale` as read.
-    pub fn settle(&mut self) {
+    /// Marks changes read and records scanned entries without files.
+    pub fn settle<'a>(&mut self, scanned: impl IntoIterator<Item = &'a str>) {
+        for entry in scanned {
+            if !self.files.contains_key(entry) {
+                let absent = File {
+                    source: None,
+                    launch: None,
+                    deps: Vec::new(),
+                    active: None,
+                };
+                self.files.insert(entry.into(), absent);
+            }
+        }
         self.unread = false;
     }
 
@@ -436,13 +451,9 @@ impl<K> Overrides<K> {
     }
 
     /// Notes `text` as a planned text of `entry`.
-    pub fn know(&mut self, entry: &str, text: &str) {
-        let hash = text_hash(text);
-        if let Some(known) = self.variants.get_mut(entry) {
-            known.insert(hash);
-            return;
-        }
-        self.variants.insert(entry.into(), HashSet::from([hash]));
+    pub fn know(&self, entry: &str, text: &str) {
+        let path = self.path(entry);
+        variants().entry(path).or_default().insert(text_hash(text));
     }
 
     /// Inspects `entry`'s file, headers and sidecar without mutating state.
@@ -476,8 +487,8 @@ impl<K> Overrides<K> {
             resident,
             planned,
             |text| {
-                self.variants
-                    .get(entry)
+                variants()
+                    .get(&path)
                     .is_some_and(|k| k.contains(&text_hash(text)))
             },
         );

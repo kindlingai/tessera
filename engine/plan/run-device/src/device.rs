@@ -126,6 +126,8 @@ pub(crate) struct Runner<D: Device> {
     knobs: Knobs,
     /// Per-runner chip arch for scoped knob resolution.
     chip: String,
+    /// Kernel file reloads that changed kernels, so far.
+    swaps: u64,
 }
 
 /// Launches a closed gate holds, under any driver queue.
@@ -207,6 +209,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             sampler: None,
             knobs: Knobs::default(),
             chip: String::new(),
+            swaps: 0,
         };
         runner.replan(&plan)?;
         Ok(runner)
@@ -492,36 +495,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.maintain_pager(wait, end)?;
         Ok((secs, None))
-    }
-
-    /// Notes each step's entry, once per distinct entry.
-    fn index(&mut self, plan: &Plan) {
-        (self.entries, self.uses) = (Vec::new(), Vec::new());
-        let Some(files) = &mut self.overrides else {
-            return;
-        };
-        let mut variants = HashSet::new();
-        for (i, step) in plan.steps.iter().enumerate() {
-            let source = step.kernel.source();
-            let entry = overrides::entry(&source);
-            let at = self.entries.iter().position(|(e, _)| e == entry);
-            self.uses.push(at.unwrap_or(self.entries.len()));
-            if at.is_none() {
-                self.entries.push((entry.to_string(), i));
-            }
-            if variants.insert((source.hash(), kernels::group(step))) {
-                files.know(entry, &overrides::text(step, D::BACKEND));
-            }
-        }
-        files.want(self.entries.iter().map(|(e, _)| e.as_str()));
-        // A served model's kernels need files to edit too.
-        match self.write_files(plan) {
-            Ok(written) if !written.is_empty() => {
-                eprintln!("tessera: wrote {} kernel files", written.len())
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("tessera: kernel files: {e}"),
-        }
     }
 
     /// Writes `plan`'s kernel text as files, keeping existing ones.

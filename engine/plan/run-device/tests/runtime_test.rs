@@ -434,7 +434,17 @@ fn variant_files_stay() {
     assert!(runner.refresh().unwrap().is_empty());
     runner.replan(&a).unwrap();
     assert!(runner.refresh().unwrap().is_empty());
+    ctx.state().attr_calls.clear();
+    for plan in [&b, &a, &b] {
+        runner.replan(plan).unwrap();
+        runner.submit(0..1).unwrap();
+    }
+    // Unchanged files keep each cached plan's kernels and attrs.
+    assert!(ctx.state().attr_calls.is_empty());
     assert_eq!(ctx.stats_snapshot().2, compiles);
+    // A second runner, like an MTP drafter, knows these texts.
+    let mut drafter = open_runner_with(b.clone(), true, Some(dir.clone()));
+    assert!(drafter.refresh().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

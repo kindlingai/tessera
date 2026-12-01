@@ -5,6 +5,7 @@ use super::tally::Tally;
 use crate::cache::Prepared;
 use crate::marks;
 use crate::paged;
+use std::collections::HashSet;
 use std::time::Instant;
 use tessera_gpukit::device::{Device, cached_prefixed, cached_source};
 use tessera_gpukit::launch::Launch;
@@ -12,6 +13,7 @@ use tessera_lower::Plan;
 use tessera_mem::Buffer;
 use tessera_run::Error;
 use tessera_run::kernels::{self, Pending};
+use tessera_run::overrides;
 use tessera_run::rank::Sum;
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
@@ -40,6 +42,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             waits: std::mem::take(&mut self.waits),
             resident: std::mem::take(&mut self.resident),
             planned_marked: std::mem::take(&mut self.planned_marked),
+            step_marked: std::mem::take(&mut self.step_marked),
+            swaps: self.swaps,
             attrs: std::mem::take(&mut self.attrs),
             range_dims: std::mem::take(&mut self.range_dims),
             bound,
@@ -50,8 +54,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.plans.insert(id, saved);
     }
 
-    /// Installs a cached plan's tables as active.
-    fn restore_plan(&mut self, mut cached: Prepared<<D as Device>::Kernel>, reuse_bound: bool) {
+    /// Installs a cached plan. True if later reloads outdate it.
+    fn restore_plan(
+        &mut self,
+        mut cached: Prepared<<D as Device>::Kernel>,
+        reuse_bound: bool,
+    ) -> bool {
         self.base.swap(&mut cached.plan, &mut cached.launches);
         self.kernels = cached.kernels;
         self.planned = cached.planned;
@@ -63,6 +71,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.waits = cached.waits;
         self.resident = cached.resident;
         self.planned_marked = cached.planned_marked;
+        self.step_marked = cached.step_marked;
         self.attrs = cached.attrs;
         self.range_dims = cached.range_dims;
         if reuse_bound {
@@ -70,6 +79,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.ptrs = cached.ptrs;
             self.base.beside = cached.beside;
         }
+        cached.swaps != self.swaps
     }
 
     /// Reads each step's compiled resource counts.
@@ -85,10 +95,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Finishes switching to a plan whose kernels are already built.
-    fn rebind(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.apply();
-        if self.overrides.is_some() {
-            self.read_attrs(plan, None);
+    fn rebind(&mut self, plan: &Plan, stale: bool) -> Result<(), Error> {
+        if stale {
+            self.apply();
+            if self.overrides.is_some() {
+                self.read_attrs(plan, None);
+            }
         }
         self.sync_grid();
         self.ready(plan)?;
@@ -123,12 +135,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let prev_gen = Some(self.base.held.generation());
             let prev_beside = self.base.beside;
             self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
-            self.restore_plan(cached, true);
+            let stale = self.restore_plan(cached, true);
             self.kv.bind(&self.base.plan);
-            self.apply();
-            if self.overrides.is_some() || self.grid.get_mut().is_some() {
+            if stale {
+                self.apply();
+            }
+            if (stale && self.overrides.is_some()) || self.grid.get_mut().is_some() {
                 let active = std::mem::take(&mut self.base.plan);
-                if self.overrides.is_some() {
+                if stale && self.overrides.is_some() {
                     self.read_attrs(&active, None);
                 }
                 let res = self.ready(&active);
@@ -228,14 +242,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             pager.unlend(self.ctx, tail)?;
         }
         if plan.id != 0 && plan.id == self.base.plan.id && self.kernels.len() == plan.steps.len() {
-            return self.rebind(plan);
+            return self.rebind(plan, false);
         }
         if plan.id != 0
             && let Some(cached) = self.plans.remove(&plan.id)
         {
             self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
-            self.restore_plan(cached, false);
-            return self.rebind(plan);
+            let stale = self.restore_plan(cached, false);
+            return self.rebind(plan, stale);
         }
         let compile_start = self.base.profile.is_some().then(Instant::now);
         if let Some(g) = sum {
@@ -312,5 +326,35 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         }
         Ok(())
+    }
+
+    /// Notes each step's entry, once per distinct entry.
+    fn index(&mut self, plan: &Plan) {
+        (self.entries, self.uses) = (Vec::new(), Vec::new());
+        let Some(files) = &mut self.overrides else {
+            return;
+        };
+        let mut variants = HashSet::new();
+        for (i, step) in plan.steps.iter().enumerate() {
+            let source = step.kernel.source();
+            let entry = overrides::entry(&source);
+            let at = self.entries.iter().position(|(e, _)| e == entry);
+            self.uses.push(at.unwrap_or(self.entries.len()));
+            if at.is_none() {
+                self.entries.push((entry.to_string(), i));
+            }
+            if variants.insert((source.hash(), kernels::group(step))) {
+                files.know(entry, &overrides::text(step, D::BACKEND));
+            }
+        }
+        files.want(self.entries.iter().map(|(e, _)| e.as_str()));
+        // A served model's kernels need files to edit too.
+        match self.write_files(plan) {
+            Ok(written) if !written.is_empty() => {
+                eprintln!("tessera: wrote {} kernel files", written.len())
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("tessera: kernel files: {e}"),
+        }
     }
 }

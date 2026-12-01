@@ -529,6 +529,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         }
         if changed {
+            self.swaps += 1;
             self.flush_stamps()?;
             // Recorded launches and eager kernels must finish before unload.
             if self.graphs.is_empty() && self.evicted.is_empty() {
@@ -548,7 +549,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 reloads.push(reload);
             }
         }
-        files.settle();
+        files.settle(self.entries.iter().map(|(e, _)| e.as_str()));
         if changed {
             self.apply();
             self.attrs = kernels::step_attrs(
