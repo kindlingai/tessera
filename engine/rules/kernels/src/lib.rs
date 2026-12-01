@@ -12,6 +12,7 @@ pub mod gate_mm;
 mod gather;
 mod hadamard;
 mod l2_clip;
+pub mod lmhead;
 mod log_scale;
 mod mask;
 pub mod mean;
