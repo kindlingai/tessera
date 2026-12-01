@@ -7,6 +7,8 @@ pub mod batched;
 mod by_sum;
 mod cast;
 mod causal;
+pub mod gate;
+pub mod gate_mm;
 mod gather;
 mod hadamard;
 mod l2_clip;
@@ -20,6 +22,7 @@ mod rope;
 mod softmax;
 mod softmax_lanes;
 mod take;
+pub mod topk;
 mod view;
 
 pub use hadamard::{BLOCK, spin, spin_inline};
