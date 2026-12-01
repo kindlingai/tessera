@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod attend_test;
 mod group_index;
+mod qsa;
 mod stage;
 #[cfg(test)]
 mod stage_test;
