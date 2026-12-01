@@ -365,6 +365,9 @@ fn offer(site: &Site) -> Option<Vec<Offer>> {
         r.knob(NAME, "route_min_blocks")
             .map(|v| ("ROUTE_MIN_BLOCKS", v)),
     );
+    if route_kernel == ROUTE && r.knob(NAME, "route_gemv_rows").is_some() {
+        route_defs.push(("ROUTE_GEMV_MAX_ROWS".into(), format!("{gemv_rows}u")));
+    }
     if route_kernel == ROUTE_GEMV
         && let Some(v) = r.knob(NAME, "route_min_blocks")
     {

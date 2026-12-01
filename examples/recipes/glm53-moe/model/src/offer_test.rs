@@ -377,3 +377,45 @@ fn moe_extended_knobs() {
     }
     assert!(offer(&bad_bbufs).is_none());
 }
+
+#[test]
+fn route_cutoff_agreement() {
+    type Case<'a> = (usize, &'a [(&'a str, u64)], &'a str, usize, Option<&'a str>);
+    let cases: &[Case<'_>] = &[
+        (7, &[("route_tc_max_rows", 0)], ROUTE, 32, None),
+        (
+            4,
+            &[("route_gemv_rows", 2), ("route_tc_max_rows", 0)],
+            ROUTE,
+            32,
+            Some("2u"),
+        ),
+        (
+            7,
+            &[("route_gemv_rows", 8), ("route_tc_max_rows", 0)],
+            ROUTE_GEMV,
+            128,
+            None,
+        ),
+    ];
+    for &(rows, kvs, kernel, across, gemv_def) in cases {
+        let mut s = site(rows, 256, 512, 256);
+        if let Site::Region { knobs, .. } = &mut s {
+            for &(k, v) in kvs {
+                knobs.push((format!("{NAME}:{k}"), v));
+            }
+        }
+        let got = offer(&s).expect("must accept route cutoff case");
+        assert_eq!(got[0].kernel, kernel);
+        assert!(matches!(
+            got[0].shape,
+            Shape::Grid { across: a, down: 1, threads: 256 } if a == across
+        ));
+        let found = got[0]
+            .defines
+            .iter()
+            .find(|(k, _)| k == "ROUTE_GEMV_MAX_ROWS")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(found, gemv_def);
+    }
+}

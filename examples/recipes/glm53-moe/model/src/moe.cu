@@ -127,7 +127,7 @@ extern "C" __global__ __launch_bounds__(256, ROUTE_MIN_BLOCKS) void glm53_route(
   __shared__ RouteSmem sm;
   float* scores = plan_out + SCORES_OFF;
   u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-  bool use_gemv = rows <= 8u && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
+  bool use_gemv = rows <= ROUTE_GEMV_MAX_ROWS && bf16 && (experts & 1u) == 0u && (hidden & 7u) == 0u;
   bool use_pf_bf = rows >= 64u && bf16 && experts == 256u && picks == PICKS && (hidden & 63u) == 0u;
   bool use_pf = !use_pf_bf && rows >= 64u && (experts & 63u) == 0u && (hidden & 31u) == 0u;
   bool use_tc = !use_gemv && !use_pf_bf && !use_pf && rows > 1u && (experts & 15u) == 0u && (hidden & 255u) == 0u;

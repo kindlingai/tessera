@@ -70,6 +70,9 @@ namespace trellis = tessera::trellis;
 #ifndef ROUTE_PF64_MIN_ROWS
 #define ROUTE_PF64_MIN_ROWS 512u
 #endif
+#ifndef ROUTE_GEMV_MAX_ROWS
+#define ROUTE_GEMV_MAX_ROWS 6u
+#endif
 #ifndef GLM53_SLOT_CAP
 #define GLM53_SLOT_CAP (rows > 16u ? 64u : 8u)
 #endif
