@@ -858,9 +858,17 @@ GQA_DEF(tessera_gqa_attend_bf16, u16, 1u)
 GQA_DEF(tessera_gqa_attend_f32, float, 2u)
 
 // Warp-level reduction of split-K GQA partials for head_dim 128.
-extern "C" __global__ __launch_bounds__(128, GQA_REDUCE_MIN_BLOCKS) void tessera_gqa_reduce(
+#ifdef GQA_REDUCE_THREADS
+#define GQA_THREAD_NAME(N) t ## N ## _tessera_gqa_reduce
+#define GQA_THREAD_ENTRY(N) GQA_THREAD_NAME(N)
+#define GQA_REDUCE_NAME GQA_THREAD_ENTRY(GQA_REDUCE_THREADS)
+#else
+#define GQA_REDUCE_THREADS 128
+#define GQA_REDUCE_NAME tessera_gqa_reduce
+#endif
+extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCKS) void GQA_REDUCE_NAME(
     const float* part, mma::y_t* out, u32 lists, u32 splits) {
-    u32 list = blockIdx.x * 4u + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
+    u32 list = blockIdx.x * (GQA_REDUCE_THREADS / 32u) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
     const float* base = part + u64(list) * splits * 132ull;
     float my_m = (lane < splits) ? base[u64(lane) * 132ull + 128ull] : attn_neg_inf();

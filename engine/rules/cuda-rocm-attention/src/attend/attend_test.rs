@@ -128,6 +128,7 @@ fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
     )
     .unwrap();
     tree.knobs = dev.knobs.clone();
+    tree.chip.clone_from(&dev.platform.arch);
     tree
 }
 
@@ -220,22 +221,27 @@ fn ring_attend_matches() {
 #[test]
 fn mla_attend_knobs() {
     let g = ring_graph(32, 1, MLA_WIDTH as u64, true);
-    let base_dev = Device::default().pinned(Pins::default().kept(BF16_FORM));
+    let mut base_dev = Device::default().pinned(Pins::default().kept(BF16_FORM));
+    base_dev.platform.arch = "sm_120".into();
     let mut tuned_dev = base_dev.clone();
-    tuned_dev.knobs.parse("fast_mla_attend:splits=4").unwrap();
-    tuned_dev
-        .knobs
-        .parse("fast_mla_attend:min_blocks=4")
-        .unwrap();
-    tuned_dev
-        .knobs
-        .parse("fast_mla_attend:reduce_threads=128")
-        .unwrap();
+    for setting in [
+        "split_goal=4,rows=1,chip=sm_120",
+        "splits=1,rows=2",
+        "splits=1,chip=sm_80",
+        "min_blocks=4",
+        "reduce_threads=128",
+    ] {
+        tuned_dev
+            .knobs
+            .parse(&format!("fast_mla_attend:{setting}"))
+            .unwrap();
+    }
     let (t_base, t_tuned) = (ring_tree(&g, &base_dev, 1), ring_tree(&g, &tuned_dev, 1));
     let d_base = check_mla(&t_base, t_base.outputs[0].0).unwrap().unwrap();
     let d_tuned = check_mla(&t_tuned, t_tuned.outputs[0].0).unwrap().unwrap();
     assert_eq!(d_base.len(), 2);
     assert_eq!(d_tuned.len(), 2);
+    assert_eq!(d_tuned[0].kernel.sizes().last(), Some(&2));
     assert_ne!(d_base[0].kernel.identity(), d_tuned[0].kernel.identity());
     let Source::Fixed { text, .. } = d_tuned[0].kernel.source() else {
         panic!("expected fixed source");
