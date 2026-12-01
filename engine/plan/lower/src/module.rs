@@ -450,6 +450,15 @@ pub fn faults() -> Vec<String> {
                 out.push(format!("{}: {file} sets {}, unread", m.krate, d.define));
             }
         }
+        for (layer, on) in [(0, None), (1, Some(backend))] {
+            for e in m.entries[layer] {
+                let fault = format!("{key}: chip {:?} is outside the platform tables", e.chip);
+                let known = e.chip.is_none_or(|chip| table::tabled(chip, on));
+                if !known && !out.contains(&fault) {
+                    out.push(fault);
+                }
+            }
+        }
         if guards::bare_bounds(m.text(), backend) > 0 {
             out.push(format!("{}: {} has a bare launch bound", m.krate, m.file));
         }
