@@ -43,6 +43,7 @@ pub(crate) fn loaded_with(
         score: Some(generator.clone()),
         strict,
         asks: None,
+        tune: None,
     });
     slot
 }
@@ -63,6 +64,7 @@ pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
         score: None,
         strict: true,
         asks: None,
+        tune: None,
     });
     slot
 }
