@@ -174,8 +174,14 @@ pub(super) fn attach_kv(
     settings: &Settings,
     eng: &mut Engine,
 ) -> Result<bool, String> {
+    let cfg = resolve_kv(o, settings, eng)?;
+    attach(o, cfg, eng)
+}
+
+/// Attaches `cfg` to `eng`. Returns whether active.
+fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, String> {
     let explicit = !o.kv_stores.is_empty();
-    let Some(cfg) = resolve_kv(o, settings, eng)? else {
+    let Some(cfg) = cfg else {
         return Ok(false);
     };
     match eng.set_kv_store(&cfg) {
@@ -368,9 +374,37 @@ pub(super) fn kv_ready(
     engine: &mut Engine,
     p: &Progress,
 ) -> Result<bool, String> {
-    let kv_on = attach_kv(o, settings, engine)?;
+    let cfg = resolve_kv(o, settings, engine)?;
+    let cfg = kv_agreed(o, cfg, engine)?;
+    let attached = attach(o, cfg, engine);
+    // Each rank hears every verdict before the sync.
+    let mine = attached.as_ref().map(drop).map_err(String::clone);
+    engine.agree(mine).map_err(|e| e.to_string())??;
     ready_ranks(o, engine, p)?;
-    Ok(kv_on)
+    attached
+}
+
+/// `cfg` if ranks attach alike. Else none, or an error.
+fn kv_agreed(
+    o: &Options,
+    cfg: Option<KvConfig>,
+    engine: &mut Engine,
+) -> Result<Option<KvConfig>, String> {
+    // Kinds: 0 none, 1 store, 2 host pool.
+    let kind = cfg.as_ref().map_or(0, |c| 1 + u8::from(engine.pool_pages(c).is_some()));
+    let said = engine.exchange(&[kind, u8::from(!o.kv_stores.is_empty())]);
+    let said = said.map_err(|e| e.to_string())?;
+    let kinds: Vec<u8> = said.iter().map(|m| m.first().copied().unwrap_or(0)).collect();
+    if kinds.iter().all(|&k| k == kind) {
+        return Ok(cfg);
+    }
+    if said.iter().any(|m| m.get(1) == Some(&1)) {
+        return Err(format!("kv store: ranks differ, kinds {kinds:?}"));
+    }
+    if !o.ranks.follows() {
+        eprintln!("kv store: ranks differ, kinds {kinds:?}: attaching none");
+    }
+    Ok(None)
 }
 
 /// Reports lowering on rank 0 and warms plans.
@@ -756,7 +790,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         ple: loaded.ple,
     };
     let seat = load.seat();
-    let (mut engine, kv_on) = source.enter(&seat, links, &o.progress)?;
+    let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress)?;
     check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
     if o.ranks.follows() {
         load.ready();
@@ -809,7 +843,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             (stopped, _) => stopped,
         };
         drop(engine);
-        (engine, _) = match (stopped, &tuner) {
+        (engine, kv_on) = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => {
                 parked = held;
                 let (opened, now, failed) = source.reload(asked.recipe)?;

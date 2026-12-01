@@ -271,20 +271,22 @@ fn host_tier_ratio() {
 
 /// Reopens as `Source::reload` does, over a faux model.
 fn reloaded(o: &Options, now: &Recipe) -> (Opened, Recipe, Option<String>) {
+    reopen(now, Recipe::default(), |r: &Recipe| opened(o, r)).unwrap()
+}
+
+/// Opens a faux model under `r`, as `Source::engine_as` does.
+fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
     let settings = host();
     let g = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
     let stored: Vec<Weight> = weights(&g, &mut Noise(3))
         .into_iter()
         .map(Weight::Floats)
         .collect();
-    let open = |r: &Recipe| {
-        let links = o.ranks.rejoin(&settings, r)?;
-        let mut engine = o.ranks.open(links, g.clone(), 128, (r, &settings))?;
-        engine.load(&stored).map_err(|e| e.to_string())?;
-        let kv_on = kv_ready(o, &settings, &mut engine, &Progress::default())?;
-        Ok((engine, kv_on))
-    };
-    reopen(now, Recipe::default(), open).unwrap()
+    let links = o.ranks.rejoin(&settings, r)?;
+    let mut engine = o.ranks.open(links, g, 128, (r, &settings))?;
+    engine.load(&stored).map_err(|e| e.to_string())?;
+    let kv_on = kv_ready(o, &settings, &mut engine, &Progress::default())?;
+    Ok((engine, kv_on))
 }
 
 #[test]
@@ -295,21 +297,46 @@ fn kv_rolls_back() {
         ..Recipe::default()
     };
     let current = paged.clone();
-    let dir = tessera_testkit::scratch(&format!("{}-kvrb", std::process::id()));
+    let ssd = |rank: u32| {
+        let dir = format!("{}-kvrb{rank}", std::process::id());
+        vec![format!(
+            "ssd:{},size=1M",
+            tessera_testkit::scratch(&dir).display()
+        )]
+    };
+    let (mine, theirs) = (ranked(lead, ssd(0)), ranked(other, ssd(1)));
     let follower = std::thread::spawn(move || {
-        // Rank 1 alone stores KV, which needs paged rows.
-        let ssd = format!("ssd:{},size=1M", dir.display());
-        let o = ranked(other, vec![ssd]);
-        let ((mut eng, kv_on), now, failed) = reloaded(&o, &current);
+        let ((mut eng, kv_on), now, failed) = reloaded(&theirs, &current);
         eng.follow().unwrap();
         (kv_on, now.kept.page().is_some(), failed.unwrap_or_default())
     });
-    let ((mut eng, kv_on), now, failed) = reloaded(&ranked(lead, Vec::new()), &paged);
-    // Rank 1's attach fails, so rank 0's sync fails too.
-    assert!(!kv_on && now.kept.page().is_some() && failed.is_some());
+    // KV stores need paged rows, so every rank rolls back.
+    let ((mut eng, kv_on), now, failed) = reloaded(&mine, &paged);
+    let failed = failed.unwrap_or_default();
+    assert!(kv_on && now.kept.page().is_some() && failed.contains("kv store"));
     eng.dismiss().unwrap();
     let (kv_on, paged, failed) = follower.join().unwrap();
-    assert!(kv_on && paged && failed.starts_with("kv store"), "{failed}");
+    assert!(kv_on && paged && failed.contains("kv store"), "{failed}");
+}
+
+#[test]
+fn kv_kinds_differ() {
+    let [lead, other] = pair();
+    let paged = Recipe {
+        kept: Engine::paged_layout(),
+        kept_rows: Some(32),
+        ..Recipe::default()
+    };
+    let current = paged.clone();
+    // Rank 1 alone would join a host pool round.
+    let theirs = ranked(other, vec!["ram:,size=1M".into()]);
+    let follower = std::thread::spawn(move || opened(&theirs, &current).map(drop));
+    let mine = opened(&ranked(lead, Vec::new()), &paged).map(drop);
+    let theirs = follower.join().unwrap();
+    for failed in [mine, theirs] {
+        let failed = failed.unwrap_err();
+        assert!(failed.contains("ranks differ, kinds [0, 2]"), "{failed}");
+    }
 }
 
 /// Options for `ranks`, with `kv_stores`.

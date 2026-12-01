@@ -148,6 +148,14 @@ impl Engine {
         })
     }
 
+    /// Hands `mine` to every rank. Gives each rank's bytes.
+    pub fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        let Some(control) = self.control.as_mut() else {
+            return Ok(vec![mine.to_vec()]);
+        };
+        Ok(control.exchange(mine).map_err(tessera_run::Error::from)?)
+    }
+
     /// Sets the minimum row count for split-batch overlap.
     pub fn set_split_rows(&mut self, rows: usize) {
         if let Some((_, min)) = &mut self.split {
@@ -506,14 +514,14 @@ impl Engine {
         let Some(control) = self.control.as_mut().filter(|c| c.ranks() > 1) else {
             return Ok(open(&mut self.runner, Backed::Own)? != HostPool::None);
         };
-        // Every rank joins this round, with or without a pool.
+        // Every rank joins both rounds, even after a failed open.
         let lead = control.rank() == 0;
         let mut opened = match lead {
-            true => open(&mut self.runner, Backed::Lead)?,
-            false => HostPool::None,
+            true => open(&mut self.runner, Backed::Lead),
+            false => Ok(HostPool::None),
         };
         let offer = match &opened {
-            HostPool::Shared(offer) => offer.as_bytes(),
+            Ok(HostPool::Shared(offer)) => offer.as_bytes(),
             _ => &[],
         };
         let parts = control.exchange(offer).map_err(tessera_run::Error::from)?;
@@ -522,12 +530,47 @@ impl Engine {
             let by = offer
                 .filter(|o| !o.is_empty())
                 .map_or(Backed::Own, Backed::Follow);
-            opened = open(&mut self.runner, by)?;
+            opened = open(&mut self.runner, by);
         }
         // Wait for follower ranks to finish pinning and verify agreement.
-        let ok = u8::from(opened != HostPool::None);
+        let ok = u8::from(opened.as_ref().is_ok_and(|p| *p != HostPool::None));
         let ready = control.exchange(&[ok]).map_err(tessera_run::Error::from)?;
+        opened?;
         Ok(ready.iter().all(|p| p.first().copied() == Some(1)))
+    }
+
+    /// Host pages of any pool `cfg` shares across ranks.
+    pub fn pool_pages(&self, cfg: &KvConfig) -> Option<usize> {
+        let lanes = self
+            .lanes
+            .as_ref()
+            .filter(|_| !cfg.disabled && !self.stateful)?;
+        let [tier] = &cfg.tiers[..] else {
+            return None;
+        };
+        let tessera_kv::StoreKind::Ram { bytes } = tier.store else {
+            return None;
+        };
+        let (split, page) = (lanes.split(), lanes.page);
+        let plan = self
+            .kept_plan
+            .as_ref()
+            .filter(|_| self.runner.plan().kept.is_empty())
+            .unwrap_or_else(|| self.runner.plan());
+        let page_bytes: usize = plan
+            .kept
+            .iter()
+            .zip(&plan.kept_info)
+            .filter(|(_, i)| (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page)
+            .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
+            .sum();
+        let max_host = match page_bytes {
+            0 => 0,
+            _ => (bytes / page_bytes as u64) as usize,
+        };
+        let host_pages = lanes.tier_limit().min(max_host);
+        let grows = split || lanes.tier_cap(host_pages) > lanes.kv_pages();
+        grows.then_some(host_pages)
     }
 
     /// Attaches a tiered KV store from `cfg`.
@@ -541,35 +584,13 @@ impl Engine {
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
         self.ensure_kept_plan()?;
-        if cfg.tiers.len() == 1
-            && let tessera_kv::StoreKind::Ram { bytes } = cfg.tiers[0].store
+        if let Some(host_pages) = self.pool_pages(cfg)
+            && self.open_host_pool(host_pages, page)?
         {
-            let lanes = self.lanes.as_ref().expect("lanes");
-            let split = lanes.split();
-            let page_bytes: usize = self
-                .runner
-                .plan()
-                .kept
-                .iter()
-                .zip(&self.runner.plan().kept_info)
-                .filter(|(_, i)| {
-                    (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page
-                })
-                .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
-                .sum();
-            let max_host = if page_bytes > 0 {
-                (bytes / page_bytes as u64) as usize
-            } else {
-                0
-            };
-            let host_pages = lanes.tier_limit().min(max_host);
-            let grows = split || lanes.tier_cap(host_pages) > lanes.kv_pages();
-            if grows && self.open_host_pool(host_pages, page)? {
-                let lanes = self.lanes.as_mut().expect("lanes");
-                lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
-                self.disk = None;
-                return Ok(());
-            }
+            let lanes = self.lanes.as_mut().expect("lanes");
+            lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
+            self.disk = None;
+            return Ok(());
         }
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
