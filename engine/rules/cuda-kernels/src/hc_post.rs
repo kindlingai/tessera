@@ -275,15 +275,27 @@ fn match_hc_post(tree: &Tree, at: T) -> Option<PostMatch> {
             continue;
         }
         let (hc, hidden, total) = (hshape[rank - 2], hshape[rank - 1], tree.elements(hyper));
+        let Some(row_stride) = hc.checked_mul(hidden) else {
+            continue;
+        };
         if !(2..=MAX_HC).contains(&hc)
             || hidden == 0
             || total == 0
             || total != tree.elements(at)
-            || !total.is_multiple_of(hc * hidden)
+            || !total.is_multiple_of(row_stride)
         {
             continue;
         }
-        let rows = total / (hc * hidden);
+        let rows = total / row_stride;
+        if u32::try_from(rows).is_err() || u32::try_from(hidden).is_err() {
+            continue;
+        }
+        let Some(y_elems) = rows.checked_mul(hidden) else {
+            continue;
+        };
+        let Some(inj_elems) = rows.checked_mul(hc) else {
+            continue;
+        };
         let (ma, mb) = (mnode.args[0], *mnode.args.get(1)?);
         for (y_ex, i_ex) in [(ma, mb), (mb, ma)] {
             let (Some(y), Some(inj)) = (
@@ -297,7 +309,7 @@ fn match_hc_post(tree: &Tree, at: T) -> Option<PostMatch> {
             else {
                 continue;
             };
-            if tree.elements(y) != rows * hidden || tree.elements(inj) != rows * hc {
+            if tree.elements(y) != y_elems || tree.elements(inj) != inj_elems {
                 continue;
             }
             let (y, yb, gated) =
@@ -328,6 +340,15 @@ fn match_hc_post(tree: &Tree, at: T) -> Option<PostMatch> {
 
 fn check_hc_post(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let m = match_hc_post(tree, at)?;
+    let per_row = if m.hidden.is_multiple_of(8) {
+        m.hidden / 8
+    } else {
+        m.hidden
+    };
+    let items = m.rows.checked_mul(per_row)?;
+    if i32::try_from(items.div_ceil(THREADS)).is_err() {
+        return None;
+    }
     let (flags, gated, reads) = match m.gated {
         Some((y2, gate, y2b, gb)) => (
             m.flags | (u8::from(y2b) << 4) | (u8::from(gb) << 5),
@@ -507,6 +528,12 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
         if tree.node(rms_id).shape != tree.node(post_id).shape
             || tree.elements(at) != pm.total
             || !valid_gain_shape(&tree.node(gain_id).shape, pm.hc, pm.hidden)
+            || pm.hidden > (u32::MAX as usize) - NORM_THREADS
+            || pm
+                .rows
+                .checked_mul(pm.hc)
+                .and_then(|g| i32::try_from(g).ok())
+                .is_none()
         {
             continue;
         }

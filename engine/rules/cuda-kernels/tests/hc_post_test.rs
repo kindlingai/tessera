@@ -13,7 +13,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, Pins, Settings, explain, form::BF16_FORM, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use {tessera_cuda_kernels as _, tessera_kernels as _};
 
 fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, dims: Vec<DimExpr>, dt: DType) -> NodeId {
@@ -34,13 +34,14 @@ struct HcSpec {
     dt: DType,
     swap: (bool, bool),
     export_mul: bool,
+    export_rms: bool,
     gated: bool,
     with_norm: bool,
 }
 
 fn hc_graph(spec: HcSpec) -> Graph {
     let r = DimExpr::from(Rows);
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
+    let mut g = Graph::new(vec![Dim::bounded(Rows, u64::MAX)]);
     let (hd, yd, id) = (
         vec![r.clone(), spec.hc.into(), spec.hidden.into()],
         vec![r.clone(), spec.hidden.into()],
@@ -246,17 +247,23 @@ fn hc_graph(spec: HcSpec) -> Graph {
             role: Role::Logits,
             node: post,
         });
+        if spec.export_rms {
+            outputs.push(Output {
+                role: Role::Logits,
+                node: rms,
+            });
+        }
     } else {
         outputs.push(Output {
             role: Role::Logits,
             node: post,
         });
-        if spec.export_mul {
-            outputs.push(Output {
-                role: Role::Logits,
-                node: mul,
-            });
-        }
+    }
+    if spec.export_mul {
+        outputs.push(Output {
+            role: Role::Logits,
+            node: mul,
+        });
     }
     let inputs = port_dims
         .into_iter()
@@ -372,6 +379,7 @@ fn hc_post_select() {
             dt,
             swap,
             export_mul: false,
+            export_rms: false,
             gated,
             with_norm,
         });
@@ -401,11 +409,50 @@ fn hc_post_select() {
         dt: DType::F32,
         swap: (false, false),
         export_mul: true,
+        export_rms: false,
         gated: false,
         with_norm: false,
     });
-    let plan = lower(&shared, 0, &[(Rows, 8)], &device_for(&s, gb10, false)).unwrap();
+    let plan = lower(
+        &shared,
+        0,
+        &[(Rows, 8)],
+        &device_for(&s, gb10.clone(), false),
+    )
+    .unwrap();
     assert!(!plan.steps.iter().any(|s| s.rule == "cuda_hc_post"));
+
+    // Non-allocating u32 truncation and CUDA grid-bound rejection tests.
+    let dev_f32 = device_for(&s, gb10, false);
+    const U32_OVER: u64 = (1u64 << 32) + 8;
+    const ROWS_OVER: u64 = (1u64 << 32) + 1;
+    for &(rows, hc, hidden, with_norm, banned) in &[
+        (1u64, 4u64, U32_OVER, false, "cuda_hc_post"),
+        (1, 4, U32_OVER, true, "cuda_hc_post_norm"),
+        (1, 4, U32_OVER, true, "cuda_hc_post"),
+        (1, 4, (u32::MAX as u64) - 16, true, "cuda_hc_post_norm"),
+        (ROWS_OVER, 4, 8, false, "cuda_hc_post"),
+        (ROWS_OVER, 4, 8, true, "cuda_hc_post_norm"),
+        (ROWS_OVER, 4, 8, true, "cuda_hc_post"),
+        ((1u64 << 29) + 1, 4, 8, true, "cuda_hc_post_norm"),
+        (1u64 << 31, 4, 2048, false, "cuda_hc_post"),
+    ] {
+        let g = hc_graph(HcSpec {
+            hc,
+            hidden,
+            dt: DType::F32,
+            swap: (false, false),
+            export_mul: false,
+            export_rms: false,
+            gated: false,
+            with_norm,
+        });
+        let p = lower(&g, 0, &[(Rows, rows)], &dev_f32).unwrap();
+        assert!(
+            !p.steps.iter().any(|st| st.rule == banned),
+            "rows={rows} hidden={hidden} norm={with_norm}: must reject {banned}"
+        );
+    }
 }
 
 #[test]
@@ -423,6 +470,7 @@ fn hc_post_parity() {
             dt: DType::F32,
             swap: (false, false),
             export_mul: false,
+            export_rms: false,
             gated: false,
             with_norm: false,
         }),
@@ -454,10 +502,16 @@ fn hc_post_parity() {
             dt,
             swap: (false, false),
             export_mul: false,
+            export_rms: false,
             gated,
             with_norm,
         };
         let g = hc_graph(spec);
+        let g_parent = hc_graph(HcSpec {
+            export_mul: true,
+            export_rms: with_norm,
+            ..spec
+        });
         let g_ref = hc_graph(HcSpec {
             dt: DType::F32,
             ..spec
@@ -470,6 +524,14 @@ fn hc_post_parity() {
             "cuda_hc_post"
         };
         assert_eq!((plan.steps.len(), plan.steps[0].rule), (1, want_rule));
+        let parent_plan = lower(&g_parent, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert!(
+            !parent_plan
+                .steps
+                .iter()
+                .any(|st| st.rule == "cuda_hc_post" || st.rule == "cuda_hc_post_norm"),
+            "unfused parent plan must not select hc_post rules"
+        );
         let mut inputs = vec![
             make_tensor(vec![rows, hc, hidden], dt, &mut rng),
             make_tensor(vec![rows, hidden], dt, &mut rng),
@@ -489,16 +551,34 @@ fn hc_post_parity() {
         let want = run(&g_ref, &[], 0, &ref_inputs).unwrap();
         let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
         let got = open(plan, &settings).unwrap().run(&views).unwrap();
-        let tol = if dt == DType::Bf16 || bf16_out {
-            3e-2
+        let got_parent = open(parent_plan, &settings).unwrap().run(&views).unwrap();
+        let (tol, tol_par, min_cos) = if dt == DType::Bf16 || bf16_out {
+            (3e-2, 5e-2, 0.9999)
         } else {
-            1e-4
+            (1e-4, 1e-4, 0.999999)
         };
-        for (i, (g_out, w_out)) in got.iter().zip(want.iter()).enumerate() {
-            let diff = max_abs_diff(&to_f32(g_out), w_out.floats().unwrap());
+        for (i, ((g_out, p_out), w_out)) in got
+            .iter()
+            .zip(got_parent.iter())
+            .zip(want.iter())
+            .enumerate()
+        {
+            let gv = to_f32(g_out);
+            let pv = to_f32(p_out);
+            let wv = w_out.floats().unwrap();
+            let diff_fp32 = max_abs_diff(&gv, wv);
+            let cos_fp32 = cosine_f32(&gv, wv);
+            let diff_par = max_abs_diff(&gv, &pv);
+            let cos_par = cosine_f32(&gv, &pv);
+            eprintln!(
+                "hc_post_parity out[{i}] rows={rows} hc={hc} hidden={hidden} dt={dt:?} bf16_out={bf16_out} gated={gated} norm={with_norm}: vs_parent(max_abs={diff_par:.6e}, cos={cos_par:.7}) vs_fp32(max_abs={diff_fp32:.6e}, cos={cos_fp32:.7})"
+            );
             assert!(
-                diff <= tol,
-                "out[{i}] rows={rows} hc={hc} hidden={hidden} dt={dt:?} bf16_out={bf16_out} gated={gated} norm={with_norm}: diff={diff}"
+                diff_fp32 <= tol
+                    && cos_fp32 >= min_cos
+                    && diff_par <= tol_par
+                    && cos_par >= min_cos,
+                "out[{i}] rows={rows} hc={hc} hidden={hidden} dt={dt:?} bf16_out={bf16_out} gated={gated} norm={with_norm}: diff_fp32={diff_fp32} cos_fp32={cos_fp32} diff_par={diff_par} cos_par={cos_par}"
             );
         }
     }

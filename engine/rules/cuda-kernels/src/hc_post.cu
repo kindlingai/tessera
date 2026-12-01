@@ -210,7 +210,7 @@ TESSERA_FN void hc_post_norm_body(
     }
 
     float s = 0.0f;
-    for (u32 c = tid; c < hidden; c += 320u) {
+    for (u64 c = tid; c < hidden; c += 320u) {
         float yv = hc_ld1(y, off_y + c, y_bf16);
         if constexpr (GATED) yv += hc_ld1(y2, off_y + c, y2_bf16) * sg;
         float v = hc_ld1(hyper, off_h + c, h_bf16) + yv * iv;
@@ -231,7 +231,7 @@ TESSERA_FN void hc_post_norm_body(
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
     float inv = rsqrtf(tot / float(hidden) + eps);
-    for (u32 c = tid; c < hidden; c += 320u) {
+    for (u64 c = tid; c < hidden; c += 320u) {
         float rv = hc_ld1(hyper_next, off_h + c, o_bf16) * inv;
         float gv = hc_ld1(gain, off_g + c, g_bf16);
         hc_st1(hn, off_h + c, hn_bf16, fmaf(rv, gv, rv));
