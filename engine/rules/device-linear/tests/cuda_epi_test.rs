@@ -8,7 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Device, Limits, Pins, Platform, Site, Source, Weight, lower};
+use tessera_lower::{Device, Limits, Pins, Platform, Site, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
@@ -67,17 +67,18 @@ fn cuda_epi_selection() {
     let mut sm = cuda;
     (sm.limits.group_bytes, sm.limits.dynamic_group_bytes) = (32 * 1024, 0);
     let (sdev, sig) = (bf16_dev(sm), Some(Act::Sigmoid));
-    for (k, n, m, act, gated, d, want) in [
-        (320, 10240, 4096, sig, true, &dev, "tessera_mm_bf128x128"),
-        (2560, 6144, 4096, None, false, &dev, "tessera_mm_bf128x128"),
-        (512, 4304, 192, None, false, &dev, "tessera_mm_bf128"),
-        (512, 256, 4096, None, false, &sdev, "tessera_mm_bf64"),
+    let (big, wide) = ("tessera_mm_bf128x128", "tessera_mm_bf128");
+    for (k, n, m, act, gated, x_bf, d, want) in [
+        (320, 10240, 4096, sig, true, true, &dev, big),
+        (2560, 6144, 4096, None, false, true, &dev, big),
+        (2560, 6144, 4096, None, false, false, &dev, wide),
+        (512, 4304, 192, None, false, true, &dev, wide),
+        (512, 256, 4096, None, false, true, &sdev, "tessera_mm_bf64"),
     ] {
-        let plan = lower(&gated_graph(k, n, act, gated), 0, &[(Rows, m)], d).unwrap();
-        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            panic!()
-        };
-        assert_eq!(entry, want);
+        let base = gated_graph(k, n, act, gated);
+        let g = if x_bf { with_bf16_x(base) } else { base };
+        let plan = lower(&g, 0, &[(Rows, m)], d).unwrap();
+        assert_eq!(plan.steps[0].kernel.source().entry(), want);
     }
 }
 
@@ -112,8 +113,10 @@ fn cuda_epi_gpu_parity() {
         let dev = Device::default().on(plat.clone()).pinned(pins);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         if let Some(w) = we {
-            assert!(
-                matches!(plan.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == w)
+            assert_eq!(
+                plan.steps[0].kernel.source().entry(),
+                w,
+                "{k}x{n}x{m} {io:?}"
             );
         }
         let wf: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.25).collect();
@@ -125,10 +128,8 @@ fn cuda_epi_gpu_parity() {
         let (xr, xg) = x_pair(m as usize, k as usize, io.0, &mut rng);
         let (mut ri, mut gi) = (vec![xr], vec![xg]);
         if gated {
-            let o = Tensor::f32(
-                vec![m as usize, n as usize],
-                (0..(m * n) as usize).map(|_| rng.draw() * 0.5).collect(),
-            );
+            let vals = (0..(m * n) as usize).map(|_| rng.draw() * 0.5).collect();
+            let o = Tensor::f32(vec![m as usize, n as usize], vals);
             ri.push(o.clone());
             gi.push(o);
         }
@@ -149,31 +150,33 @@ fn cuda_epi_gpu_parity() {
             "{k}x{n}x{m}"
         );
     };
+    let (sig, tan) = (Some(Act::Sigmoid), Some(Act::Tanh));
     for (k, n, m, act, gated) in [
-        (2304u64, 3072u64, 1u64, Act::Sigmoid, true),
-        (1024, 64, 1, Act::Sigmoid, true),
-        (2304, 128, 1, Act::Sigmoid, false),
-        (256, 512, 1, Act::Tanh, true),
-        (256, 512, 1, Act::Tanh, false),
-        (2304, 3072, 4, Act::Sigmoid, true),
-        (2304, 128, 4, Act::Sigmoid, false),
-        (2304, 24, 8, Act::Sigmoid, false),
-        (256, 24, 8, Act::Sigmoid, false),
-        (256, 512, 64, Act::Sigmoid, true),
-        (2304, 128, 64, Act::Sigmoid, false),
-        (64, 256, 4, Act::Tanh, true),
-        (64, 256, 64, Act::Tanh, false),
+        (2304u64, 3072u64, 1u64, sig, true),
+        (1024, 64, 1, sig, true),
+        (2304, 128, 1, sig, false),
+        (256, 512, 1, tan, true),
+        (256, 512, 1, tan, false),
+        (2304, 3072, 4, sig, true),
+        (2304, 128, 4, sig, false),
+        (2304, 24, 8, sig, false),
+        (256, 24, 8, sig, false),
+        (256, 512, 64, sig, true),
+        (2304, 128, 64, sig, false),
+        (64, 256, 4, tan, true),
+        (64, 256, 64, tan, false),
     ] {
-        run_case((k, n, m), Some(act), gated, (false, false), None);
+        run_case((k, n, m), act, gated, (false, false), None);
     }
-    for (k, n, m, act, gated, io) in [
-        (16, 1024, 768, None, false, (false, false)),
-        (32, 1024, 768, Some(Act::Sigmoid), true, (true, true)),
-        (48, 768, 1024, None, false, (false, true)),
-        (96, 1280, 773, None, false, (true, false)),
-        (320, 2048, 513, Some(Act::Sigmoid), true, (false, false)),
-        (512, 1408, 2048, None, false, (true, true)),
+    let big = Some("tessera_mm_bf128x128");
+    for (k, n, m, act, gated, io, want) in [
+        (16, 1024, 768, None, false, (true, false), big),
+        (32, 1024, 768, sig, true, (true, true), big),
+        (48, 768, 1024, None, false, (false, true), None),
+        (96, 1280, 773, None, false, (true, false), big),
+        (320, 2048, 513, sig, true, (true, false), big),
+        (512, 1408, 2048, None, false, (true, true), big),
     ] {
-        run_case((k, n, m), act, gated, io, Some("tessera_mm_bf128x128"));
+        run_case((k, n, m), act, gated, io, want);
     }
 }

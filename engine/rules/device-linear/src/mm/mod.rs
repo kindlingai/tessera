@@ -733,7 +733,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             let ks = set.unwrap_or_else(|| r64_ks(m, n, steps));
             if ks > 1 {
                 (MmKind::Bf16TallSplit, ks)
-            } else if n.is_multiple_of(16)
+            } else if x_bf16
+                && n.is_multiple_of(16)
                 && m >= 256
                 && n >= 256
                 && m.div_ceil(128) * n.div_ceil(128) >= 48
