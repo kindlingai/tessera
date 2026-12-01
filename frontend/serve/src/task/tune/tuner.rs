@@ -9,7 +9,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use tessera_engine::turns::Asker;
 use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
-use tessera_engine::{BASES, KnobEntry, Knobs, LAYOUTS, MODULES, Recipe, Report, SITES, Target};
+use tessera_engine::{
+    BASES, KNOB_TABLES, KnobEntry, KnobRead, KnobTable, Knobs, LAYOUTS, MODULES, Recipe, Report,
+    SITES, Target,
+};
 use tessera_engine::{form, labels, layers};
 use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
 
@@ -361,7 +364,11 @@ impl Tuner {
         };
         let (backend, chip) = probe.chip();
         let rules = plan.steps.iter().map(|s| s.rule).collect();
-        out["values"] = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
+        let mut vals = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
+        if let Value::Array(list) = &mut vals {
+            list.extend(plain_values(&report.knobs));
+        }
+        out["values"] = vals;
         out["target"] = json!({"rows": rows, "chip": chip});
         Ok(out)
     }
@@ -423,6 +430,18 @@ pub(super) fn values(
     Value::Array(out)
 }
 
+/// Each plain knob read recorded while explaining a plan.
+pub(super) fn plain_values(reads: &[KnobRead]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(reads.len());
+    for r in reads {
+        out.push(json!({
+            "kind": "plain", "rule": r.rule, "kernel": r.kernel, "name": r.name,
+            "value": r.value, "default": r.default, "from": r.from, "chosen": r.chosen,
+        }));
+    }
+    out
+}
+
 /// Entries of `name` as JSON.
 fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
     let mut out = Vec::new();
@@ -432,8 +451,17 @@ fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
     out
 }
 
+/// Plain knob override entries from `tables` as JSON.
+pub(super) fn plain_entries(tables: &[KnobTable], kernel: &str, name: &str) -> Vec<Value> {
+    tables
+        .iter()
+        .filter(|t| t.kernel == kernel)
+        .flat_map(|t| entries_of(t.entries, name))
+        .collect()
+}
+
 /// A knob as JSON, with any kernel base values.
-pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64)) -> Value {
+fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Option<u64>) -> Value {
     let mut row = json!({"kernel": kernel, "name": name, "least": range.0, "most": range.1});
     let held = BASES.iter().find_map(|b| {
         let d = b.defines.iter().find(|d| d.name == name)?;
@@ -441,6 +469,11 @@ pub(super) fn knob_row(kernel: &str, name: &str, range: (u64, u64)) -> Value {
     });
     let Some((base, d)) = held else {
         row["kind"] = json!("plain");
+        row["default"] = json!(default);
+        let entries = plain_entries(&KNOB_TABLES, kernel, name);
+        if !entries.is_empty() {
+            row["entries"] = json!(entries);
+        }
         return row;
     };
     let mut files = Vec::new();
@@ -648,7 +681,7 @@ impl Tune for Tuner {
         }
         let mut knobs = Vec::new();
         for k in tessera_engine::knobs() {
-            knobs.push(knob_row(k.kernel, k.name, (k.least, k.most)));
+            knobs.push(knob_row(k.kernel, k.name, (k.least, k.most), k.default));
         }
         let mut weights = Vec::new();
         for w in &probe.graph().weights {

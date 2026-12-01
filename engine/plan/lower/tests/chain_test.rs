@@ -520,9 +520,15 @@ fn knobs_and_prefixes() {
         name: "tile",
         least: 8,
         most: 64,
+        default: Some(16),
     });
     assert!(find_knob("guest_test_k", "tile").is_some());
     let mut k = Knobs::default();
+    let target = tessera_lower::module::Target::NONE;
+    assert_eq!(k.value("guest_test_k", "tile"), 16);
+    assert_eq!(k.value_at("guest_test_k", "tile", &target), 16);
+    assert_eq!(k.get_or("guest_test_k", "tile", || 32), 32);
+    assert_eq!(k.at_or("guest_test_k", "tile", &target, || 32), 32);
     k.parse("guest_test_k:tile=16").unwrap();
     assert_eq!(k.get("guest_test_k", "tile"), Some(16));
     assert!(k.parse("guest_test_k:tile=128").is_err());
@@ -545,6 +551,7 @@ fn scoped_plain_knobs() {
             name,
             least: 1,
             most: 64,
+            default: None,
         });
     }
     let mut knobs = Knobs::default();
@@ -621,6 +628,7 @@ fn unbound_rank_uniform() {
         name: "two_shot",
         least: 0,
         most: 1 << 20,
+        default: None,
     });
     let mut chip_only = Knobs::default();
     chip_only
