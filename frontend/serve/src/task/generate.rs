@@ -358,6 +358,21 @@ pub(super) fn ready_ranks(o: &Options, engine: &mut Engine, p: &Progress) -> Res
     })
 }
 
+/// An engine, and whether its KV store attached.
+pub(super) type Opened = (Engine, bool);
+
+/// Attaches any KV store, then syncs ranks. Gives whether attached.
+pub(super) fn kv_ready(
+    o: &Options,
+    settings: &Settings,
+    engine: &mut Engine,
+    p: &Progress,
+) -> Result<bool, String> {
+    let kv_on = attach_kv(o, settings, engine)?;
+    ready_ranks(o, engine, p)?;
+    Ok(kv_on)
+}
+
 /// Reports lowering on rank 0 and warms plans.
 pub(super) fn check_lowering(
     o: &Options,
@@ -550,9 +565,9 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Opens the engine and loads every weight.
-    fn engine(&self, links: Option<Links>, progress: &Progress) -> Result<Engine, String> {
-        self.engine_as(&self.recipe, links, progress)
+    /// Opens the engine and loads every weight. Gives `kv_ready`'s flag.
+    fn engine(&self, links: Option<Links>, p: &Progress) -> Result<Opened, String> {
+        self.engine_as(&self.recipe, links, p)
     }
 
     /// As `engine`, under `recipe`.
@@ -561,7 +576,7 @@ impl Source<'_> {
         recipe: &Recipe,
         links: Option<Links>,
         progress: &Progress,
-    ) -> Result<Engine, String> {
+    ) -> Result<Opened, String> {
         let o = self.o;
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
@@ -581,34 +596,35 @@ impl Source<'_> {
         let take = |at, w: &_| engine.load_weight(at, w);
         let loading = (self.weights).each_counted(progress, count, shares, take);
         loading.map_err(|e| e.to_string())?;
-        ready_ranks(o, &mut engine, progress)?;
-        Ok(engine)
+        // Any rank's KV failure fails every rank's sync.
+        let kv_on = kv_ready(o, &self.settings, &mut engine, progress)?;
+        Ok((engine, kv_on))
     }
 
     /// Opens under `recipe` over fresh links, else under the last.
-    fn reload(&self, recipe: Recipe) -> Result<(Engine, Recipe, Option<String>), String> {
+    fn reload(&self, recipe: Recipe) -> Result<(Opened, Recipe, Option<String>), String> {
         let o = self.o;
         // A rank that fails drops its links, failing every rank.
         let open = |r: &Recipe| {
-            let links = o.ranks.rejoin(&self.settings, &o.knobs())?;
+            let links = o.ranks.rejoin(&self.settings, r)?;
             self.engine_as(r, links, &Progress::default())
         };
         reopen(&self.recipe, recipe, open)
     }
 
     /// Waits for room, loads, and tells the seat the cost.
-    fn enter(&self, seat: &Seated, links: Option<Links>, p: &Progress) -> Result<Engine, String> {
+    fn enter(&self, seat: &Seated, links: Option<Links>, p: &Progress) -> Result<Opened, String> {
         while seat.next() != Turn::Load {}
         for warning in tessera_engine::pressure(&self.settings).warnings() {
             p.note(&warning);
         }
         let start = Instant::now();
-        let engine = self.engine(links, p)?;
+        let (engine, kv_on) = self.engine(links, p)?;
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
         p.note(&format!("{name} on {}: loaded in {seconds:.1} s", engine.device()));
-        Ok(engine)
+        Ok((engine, kv_on))
     }
 }
 
@@ -740,8 +756,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         ple: loaded.ple,
     };
     let seat = load.seat();
-    let mut engine = source.enter(&seat, links, &o.progress)?;
-    let kv_on = attach_kv(o, &settings, &mut engine)?;
+    let (mut engine, kv_on) = source.enter(&seat, links, &o.progress)?;
     check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
     if o.ranks.follows() {
         load.ready();
@@ -794,15 +809,15 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
             (stopped, _) => stopped,
         };
         drop(engine);
-        engine = match (stopped, &tuner) {
+        (engine, _) = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => {
                 parked = held;
-                let (engine, now, failed) = source.reload(asked.recipe)?;
-                let seconds = start.elapsed().as_secs_f64();
-                tuner.loaded(&engine, &now, seconds, failed);
+                let (opened, now, failed) = source.reload(asked.recipe)?;
+                let (seconds, engine) = (start.elapsed().as_secs_f64(), &opened.0);
+                tuner.loaded(engine, &now, seconds, failed);
                 seat.loaded(engine.bytes(), seconds, engine.memory());
                 source.recipe = now;
-                engine
+                opened
             }
             (Stopped::Left(held) | Stopped::Retune(held, _), _) => {
                 parked = held;
@@ -810,7 +825,6 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
                 source.enter(&seat, None, &Progress::default())?
             }
         };
-        let _ = attach_kv(o, &settings, &mut engine)?;
         if let Some(tuner) = &tuner {
             tuner.attach(&mut engine);
         }
@@ -836,9 +850,8 @@ fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
             continue;
         };
         drop(engine);
-        let (opened, now, _) = source.reload(recipe)?;
+        let ((opened, _), now, _) = source.reload(recipe)?;
         (engine, source.recipe) = (opened, now);
-        attach_kv(o, &source.settings, &mut engine)?;
     }
     Ok(())
 }

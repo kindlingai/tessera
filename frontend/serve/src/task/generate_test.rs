@@ -1,11 +1,16 @@
-use super::generate::{check_lowering, lowering};
+use super::generate::{Opened, check_lowering, kv_ready, lowering};
+use super::tune::reopen;
 use super::{Pick, pick};
+use crate::ranks::Ranks;
+use crate::ranks_test::{host, pair};
 use crate::start::{Options, flags};
 use std::sync::{Arc, Mutex};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
-use tessera_engine::{Settings, Site, mla};
+use tessera_engine::{Norm, Settings, Site, Weight, mla};
+use tessera_models::decoder::{Config, Swiglu, stepper};
+use tessera_testkit::{Noise, weights};
 
 /// Owned flags parse, and the most given flags pick.
 #[test]
@@ -262,4 +267,56 @@ fn host_tier_ratio() {
     super::generate::apply_host_tier(&small, &cuda, &g, &mut r_small, false);
     let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
     assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
+}
+
+/// Reopens as `Source::reload` does, over a faux model.
+fn reloaded(o: &Options, now: &Recipe) -> (Opened, Recipe, Option<String>) {
+    let settings = host();
+    let g = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
+    let stored: Vec<Weight> = weights(&g, &mut Noise(3))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let open = |r: &Recipe| {
+        let links = o.ranks.rejoin(&settings, r)?;
+        let mut engine = o.ranks.open(links, g.clone(), 128, (r, &settings))?;
+        engine.load(&stored).map_err(|e| e.to_string())?;
+        let kv_on = kv_ready(o, &settings, &mut engine, &Progress::default())?;
+        Ok((engine, kv_on))
+    };
+    reopen(now, Recipe::default(), open).unwrap()
+}
+
+#[test]
+fn kv_rolls_back() {
+    let [lead, other] = pair();
+    let paged = Recipe {
+        kept: Engine::paged_layout(),
+        ..Recipe::default()
+    };
+    let current = paged.clone();
+    let dir = tessera_testkit::scratch(&format!("{}-kvrb", std::process::id()));
+    let follower = std::thread::spawn(move || {
+        // Rank 1 alone stores KV, which needs paged rows.
+        let ssd = format!("ssd:{},size=1M", dir.display());
+        let o = ranked(other, vec![ssd]);
+        let ((mut eng, kv_on), now, failed) = reloaded(&o, &current);
+        eng.follow().unwrap();
+        (kv_on, now.kept.page().is_some(), failed.unwrap_or_default())
+    });
+    let ((mut eng, kv_on), now, failed) = reloaded(&ranked(lead, Vec::new()), &paged);
+    // Rank 1's attach fails, so rank 0's sync fails too.
+    assert!(!kv_on && now.kept.page().is_some() && failed.is_some());
+    eng.dismiss().unwrap();
+    let (kv_on, paged, failed) = follower.join().unwrap();
+    assert!(kv_on && paged && failed.starts_with("kv store"), "{failed}");
+}
+
+/// Options for `ranks`, with `kv_stores`.
+fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
+    Options {
+        ranks,
+        kv_stores,
+        ..Options::default()
+    }
 }

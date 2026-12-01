@@ -1,5 +1,6 @@
 use super::tuner::{
-    Asked, Measure, Reload, Tuner, plain_entries, plain_values, prepare, prompts, run, values,
+    Asked, Measure, Reload, Tuner, plain_entries, plain_values, prepare, prompts, reopen, run,
+    values,
 };
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, tuned};
@@ -374,4 +375,28 @@ fn measure_times_tokens() {
     // A cut stop ends on a token only `Done` counts.
     let cut = ran(1, 2);
     assert_eq!(cut.last, Some(cut.seconds));
+}
+
+#[test]
+fn reopen_shapes() {
+    let shaped = |warps| {
+        let mut recipe = Recipe::default();
+        recipe.shape.set("attn_res:warps", warps).unwrap();
+        recipe
+    };
+    let (current, candidate) = (shaped(2), shaped(4));
+    let seen = std::cell::RefCell::new(Vec::new());
+    // Each open sees its own recipe's shape. Warps 4 fail.
+    let open = |r: &Recipe| {
+        let warps = r.shape.get("attn_res", "warps");
+        seen.borrow_mut().push(warps);
+        warps.filter(|&w| w == 2).ok_or(format!("{warps:?}"))
+    };
+    let (got, now, failed) = reopen(&current, candidate.clone(), open).unwrap();
+    assert_eq!((got, failed.as_deref()), (2, Some("Some(4)")));
+    assert_eq!(now.shape, current.shape);
+    assert_eq!(seen.take(), [Some(4), Some(2)]);
+    let (_, now, failed) = reopen(&candidate, current.clone(), open).unwrap();
+    assert_eq!((now.shape, failed), (current.shape, None));
+    assert_eq!(seen.take(), [Some(2)]);
 }

@@ -141,13 +141,14 @@ impl Ranks {
         self.joined(settings, knobs, progress, None)
     }
 
-    /// Joins again for a reload, waiting for slower peers.
+    /// Joins again under `recipe`'s shape, waiting for slower peers.
     pub(crate) fn rejoin(
         &self,
         settings: &Settings,
-        knobs: &Knobs,
+        recipe: &Recipe,
     ) -> Result<Option<Links>, String> {
-        self.joined(settings, knobs, &Progress::default(), Some(REJOIN))
+        let progress = &Progress::default();
+        self.joined(settings, &recipe.shape, progress, Some(REJOIN))
     }
 
     /// As `join`. A `wait` replaces the usual patience.

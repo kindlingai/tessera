@@ -799,11 +799,11 @@ impl Tune for Tuner {
 }
 
 /// Opens under `recipe`, else under `current`. Gives the one used.
-pub(crate) fn reopen(
+pub(crate) fn reopen<T>(
     current: &Recipe,
     recipe: Recipe,
-    open: impl Fn(&Recipe) -> Result<Engine, String>,
-) -> Result<(Engine, Recipe, Option<String>), String> {
+    open: impl Fn(&Recipe) -> Result<T, String>,
+) -> Result<(T, Recipe, Option<String>), String> {
     let tried = catch_unwind(AssertUnwindSafe(|| open(&recipe)));
     let failed = match tried.map_err(panicked) {
         Ok(Ok(engine)) => return Ok((engine, recipe, None)),

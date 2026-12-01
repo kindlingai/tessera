@@ -37,7 +37,7 @@ fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<En
 }
 
 /// Settings for the host backend.
-fn host() -> Settings {
+pub(crate) fn host() -> Settings {
     Settings {
         backend: Pick::Host,
         ..Settings::default()
@@ -45,7 +45,7 @@ fn host() -> Settings {
 }
 
 /// Rank 0 and rank 1 of two, on loopback listeners.
-fn pair() -> [Ranks; 2] {
+pub(crate) fn pair() -> [Ranks; 2] {
     let [mine, theirs] = [(); 2].map(|()| tcp_bind().unwrap());
     let addr = |l: &TcpListener| l.local_addr().unwrap().to_string();
     let peers = format!("{},{}", addr(&mine), addr(&theirs));
