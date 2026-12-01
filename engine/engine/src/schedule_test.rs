@@ -1,6 +1,7 @@
 use crate::testing::{host_settings, open_target};
 use crate::{
-    Batch, Engine, Event, Fair, Recipe, Request, Settings, VisualPrompt, VisualSpan, Weight,
+    Batch, Engine, Event, Fair, Read, Recipe, Request, Settings, Steps, VisualPrompt, VisualSpan,
+    Weight,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -277,7 +278,9 @@ fn knobbed(flags: &[&str]) -> Knobs {
 
 /// A loaded toy engine of `slots` under `recipe`.
 fn toy(slots: u64, recipe: &Recipe) -> Engine {
-    let g = stepper::<Norm, Swiglu>(&Config::toy(slots, 64));
+    let mut config = Config::toy(slots, 64);
+    config.stack.steps = Steps::Scored;
+    let g = stepper::<Norm, Swiglu>(&config);
     let w = weights(&g, &mut Noise(19));
     let stored: Vec<Weight> = w.into_iter().map(Weight::Floats).collect();
     let mut engine = Engine::open(g, 64, recipe, &Settings::default()).unwrap();
@@ -410,4 +413,59 @@ fn kv_pool_knobs() {
     assert_eq!(pooled(&["kv:grow_percent=150"]), ((208, 32), want.clone()));
     // Ten times the least 2 pages keeps all 16.
     assert_eq!(pooled(&["kv:keep_percent=1000"]), ((256, 256), want));
+}
+
+#[test]
+fn caps_spare_decodes() {
+    let flags = ["batch:rows=1,rows=2", "batch:prefill_rows=1"];
+    let recipe = Recipe {
+        shape: knobbed(&flags),
+        ..Recipe::default()
+    };
+    let mut engine = toy(3, &recipe);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let made = Arc::new(Mutex::new((0, 0)));
+    let sink = || {
+        let out = made.clone();
+        Box::new(move |e| {
+            let mut out = out.lock().unwrap();
+            match e {
+                Event::Token(_) => out.0 += 1,
+                Event::Scores(_) => out.1 += 1,
+                _ => {}
+            }
+            true
+        })
+    };
+    for tokens in [vec![3, 9], vec![5, 7]] {
+        let max_tokens = 4;
+        batch.submit(
+            Request {
+                tokens,
+                max_tokens,
+                ..Request::default()
+            },
+            sink(),
+        );
+    }
+    batch.step().unwrap();
+    batch.step().unwrap();
+    // Two decodes pass a one-row budget.
+    assert_eq!(*made.lock().unwrap(), (4, 0));
+    let reads = vec![Read {
+        row: 23,
+        ids: vec![1],
+    }];
+    let tokens = vec![1; 24];
+    batch.submit(
+        Request {
+            tokens,
+            reads,
+            ..Request::default()
+        },
+        sink(),
+    );
+    batch.step().unwrap();
+    // A read runs whole before decode, past `batch:prefill_rows`.
+    assert_eq!(*made.lock().unwrap(), (6, 1));
 }

@@ -4,8 +4,9 @@ use super::{Batch, Seq};
 use crate::Engine;
 use tessera_lower::module::Target;
 
-// Step rows, then prompt rows while answers decode.
+// Each step's row budget. Decodes always run, as with `Fair`.
 tessera_lower::knob!("batch", "rows", 1, 65_536);
+// Prompt rows beside decodes. Reads keep `batch:rows` chunks.
 tessera_lower::knob!("batch", "prefill_rows", 1, 65_536);
 // Pool growth, then idle pool size, as percents.
 tessera_lower::knob!("kv", "grow_percent", 101, 1_000);
@@ -42,7 +43,7 @@ impl Batch<'_> {
         self.active.iter().filter(one).count()
     }
 
-    /// The next step's rows, and its decode plus prompt rows.
+    /// The row budget, and its `prefill_rows` cap for `Fair`.
     pub(super) fn rows(&self) -> (usize, usize) {
         let decoding = self.decoding();
         let rows = match self.budget {
