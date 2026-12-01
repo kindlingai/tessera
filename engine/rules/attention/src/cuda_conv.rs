@@ -1,6 +1,8 @@
 //! Vectorized CUDA ragged causal convolution span rule.
 
 use crate::conv::match_site;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, plain};
@@ -13,6 +15,8 @@ const KERNEL: &str = include_str!("cuda_conv.cu");
 const SPAN_ROWS: usize = 65;
 const MAX_HIST: usize = 16;
 const DEFAULT_WARPS: usize = 2;
+const DEFAULT_SPAN_BLK: usize = 8;
+const MAX_SM_THREADS: usize = 1024;
 const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
 const ROWS_SMEM: usize = 576;
@@ -115,18 +119,32 @@ impl CudaConv {
     }
 }
 
+type SpanEntryMap = Mutex<HashMap<(&'static str, usize, usize), &'static str>>;
+
+fn custom_span_entry(base: &'static str, warps: usize, rtile: usize) -> &'static str {
+    static NAMES: OnceLock<SpanEntryMap> = OnceLock::new();
+    let mut map = NAMES.get_or_init(Default::default).lock().unwrap();
+    map.entry((base, warps, rtile))
+        .or_insert_with(|| Box::leak(format!("{base}_w{warps}_r{rtile}").into_boxed_str()))
+}
+
 fn conv_source(k: &CudaConv) -> Source {
-    let entry = out_entry(
+    let base = out_entry(
         k.span,
         k.keeping == Keeping::Commits,
         k.w_form.name() == "bf16",
         k.dynamic,
     );
+    let custom_geom = k.span && (k.warps != DEFAULT_WARPS || k.rtile != RTILE);
+    let entry = if custom_geom {
+        custom_span_entry(base, k.warps, k.rtile)
+    } else {
+        base
+    };
     let mut defs = Vec::new();
-    if k.span && k.warps != DEFAULT_WARPS {
+    if custom_geom {
+        defs.push(("CC_SPAN_CUSTOM", 1));
         defs.push(("CC_SPAN_WARPS", k.warps));
-    }
-    if k.span && k.rtile != RTILE {
         defs.push(("CC_SPAN_RTILE", k.rtile));
     }
     if let Some(mb) = k.min_blocks {
@@ -328,17 +346,26 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         RTILE
     };
-    let min_blocks = tree
-        .knobs
-        .get(
-            if span {
-                "conv_span_cuda"
-            } else {
-                "conv_rows_cuda"
-            },
-            "min_blocks",
-        )
-        .map(|v| v as u32);
+    let threads = if span { warps * 32 } else { ROWS_THREADS };
+    let max_blk = (MAX_SM_THREADS / threads).max(1);
+    let req_blk = tree.knobs.get(
+        if span {
+            "conv_span_cuda"
+        } else {
+            "conv_rows_cuda"
+        },
+        "min_blocks",
+    );
+    if let Some(mb) = req_blk
+        && mb > max_blk
+    {
+        return None;
+    }
+    let min_blocks = match req_blk {
+        Some(mb) => Some(mb as u32),
+        None if span && DEFAULT_SPAN_BLK > max_blk => Some(max_blk as u32),
+        None => None,
+    };
     let k = CudaConv {
         span,
         seqs,

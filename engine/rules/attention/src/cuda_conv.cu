@@ -7,25 +7,37 @@ using namespace tessera;
 #if defined(TESSERA_CUDA)
 
 #ifndef CC_SPAN_WARPS
-#define CC_SPAN_WARPS 2u
+#define CC_SPAN_WARPS 2
 #endif
 #ifndef CC_SPAN_RTILE
-#define CC_SPAN_RTILE 16u
+#define CC_SPAN_RTILE 16
 #endif
 #ifndef CC_SPAN_BLK
-#define CC_SPAN_BLK 8u
+#define CC_SPAN_BLK 8
 #endif
 #ifndef CC_ROWS_BLK
-#define CC_ROWS_BLK 8u
+#define CC_ROWS_BLK 8
+#endif
+#ifndef CC_SPAN_CUSTOM
+#define CC_SPAN_CUSTOM 0
+#endif
+
+#define CC_CAT_INNER(a, b, c) a##_w##b##_r##c
+#define CC_CAT(a, b, c) CC_CAT_INNER(a, b, c)
+#if CC_SPAN_CUSTOM
+#define CC_SPAN_NAME(base) CC_CAT(base, CC_SPAN_WARPS, CC_SPAN_RTILE)
+#else
+#define CC_SPAN_NAME(base) base
 #endif
 
 namespace {
 
-constexpr u32 CC_THREADS = CC_SPAN_WARPS * 32u;
+constexpr u32 CC_THREADS = u32(CC_SPAN_WARPS) * 32u;
 constexpr u32 CC_ROWS_THREADS = 32u;
 constexpr u32 CC_ROWS_MAX = 64u;
-constexpr u32 CC_RTILE = CC_SPAN_RTILE;
+constexpr u32 CC_RTILE = u32(CC_SPAN_RTILE);
 constexpr u32 CC_MAX_HIST = 16u;
+static_assert(CC_THREADS * u32(CC_SPAN_BLK) <= 1024u, "conv_span exceeds SM thread cap");
 
 TESSERA_FN float4 cc_f4_zero() {
     return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -743,7 +755,7 @@ TESSERA_FN void cc_rows_body(
 }  // namespace
 
 #define CUDA_CONV_SPAN_ENTRY(NAME, W_BF16, DYNAMIC)                                                \
-extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void NAME(                        \
+extern "C" __global__ __launch_bounds__(CC_THREADS, CC_SPAN_BLK) void CC_SPAN_NAME(NAME)(          \
     const float* x, const u8* w, const u32* slots, const u32* positions, const float* res,         \
     const float* state, float* out, float* keep, float scale, u32 rows, u32 seqs, u32 width,       \
     u32 taps, u32 dilation, u32 post, u32 phase) {                                                 \

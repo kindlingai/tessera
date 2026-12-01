@@ -101,6 +101,13 @@ fn cuda_text(src: Source) -> &'static str {
     }
 }
 
+fn cuda_entry(src: Source) -> &'static str {
+    match src {
+        Source::Fixed { entry, .. } => entry,
+        Source::Made(_) => panic!("expected fixed cuda source"),
+    }
+}
+
 #[test]
 fn conv_knobs_lower() {
     let base_dev = Device::guess(&host()).on(Platform {
@@ -117,6 +124,7 @@ fn conv_knobs_lower() {
         .iter()
         .find(|s| s.kernel.name() == "conv_span_cuda")
         .expect("default conv_span_cuda step");
+    assert_eq!(cuda_entry(base_step.kernel.source()), "cc_span64_f32_d");
     let base_src = cuda_text(base_step.kernel.source());
     assert!(
         !base_src
@@ -140,7 +148,12 @@ fn conv_knobs_lower() {
         .find(|s| s.kernel.name() == "conv_span_cuda")
         .expect("tuned conv_span_cuda step");
     assert_ne!(base_step.kernel.load_key(), tuned_step.kernel.load_key());
+    assert_eq!(
+        cuda_entry(tuned_step.kernel.source()),
+        "cc_span64_f32_d_w4_r32"
+    );
     let src = cuda_text(tuned_step.kernel.source());
+    assert!(src.contains("#define CC_SPAN_CUSTOM 1"), "{src}");
     assert!(src.contains("#define CC_SPAN_WARPS 4"), "{src}");
     assert!(src.contains("#define CC_SPAN_RTILE 32"), "{src}");
     assert!(src.contains("#define CC_SPAN_BLK 4"), "{src}");
@@ -150,6 +163,48 @@ fn conv_knobs_lower() {
         launches[0].shape,
         Shape::Grid { threads: 128, .. }
     ));
+
+    // Custom rtile alone still isolates entry from default override.
+    let mut rtile_dev = base_dev.clone();
+    rtile_dev.knobs.parse("conv_span_cuda:rtile=32").unwrap();
+    let rtile_plan = lower(&g_span, 0, &[(Seqs, 4), (Rows, 2048)], &rtile_dev).unwrap();
+    let rtile_step = rtile_plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "conv_span_cuda")
+        .expect("rtile conv_span_cuda step");
+    assert_eq!(
+        cuda_entry(rtile_step.kernel.source()),
+        "cc_span64_f32_d_w2_r32"
+    );
+
+    // High warps auto-cap default CC_SPAN_BLK within 1024 threads/SM.
+    let mut wide_dev = base_dev.clone();
+    wide_dev.knobs.parse("conv_span_cuda:warps=16").unwrap();
+    let wide_plan = lower(&g_span, 0, &[(Seqs, 4), (Rows, 2048)], &wide_dev).unwrap();
+    let wide_step = wide_plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "conv_span_cuda")
+        .expect("wide conv_span_cuda step");
+    assert_eq!(
+        cuda_entry(wide_step.kernel.source()),
+        "cc_span64_f32_d_w16_r16"
+    );
+    assert!(cuda_text(wide_step.kernel.source()).contains("#define CC_SPAN_BLK 2"));
+
+    // Impossible warps * 32 * min_blocks > 1024 declines conv_span_cuda.
+    let mut bad_dev = base_dev.clone();
+    bad_dev.knobs.parse("conv_span_cuda:warps=16").unwrap();
+    bad_dev.knobs.parse("conv_span_cuda:min_blocks=16").unwrap();
+    let bad_plan = lower(&g_span, 0, &[(Seqs, 4), (Rows, 2048)], &bad_dev).unwrap();
+    assert!(
+        bad_plan
+            .steps
+            .iter()
+            .all(|s| s.kernel.name() != "conv_span_cuda"),
+        "impossible 16 warps x 16 min_blocks must decline conv_span_cuda"
+    );
 
     // Lowering short batches respects span_rows and conv_rows_cuda:min_blocks.
     let g_short = dynamic_conv_graph(1024, 32, 4);
