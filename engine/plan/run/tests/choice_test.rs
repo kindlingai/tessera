@@ -47,7 +47,7 @@ struct Dear {
     source = Map::plain(Vec::new()).source(),
     launches = Vec::new(),
     work = self.len,
-    needs = Needs::lanes(),
+    needs = Needs::lanes(32),
     guess = 1e-12,
 )]
 struct Lanes {
@@ -522,6 +522,6 @@ fn host_widens_fitting_weights() {
     let mut device = Device::guess(&host()).pinned(pins);
     let form = |d: &Device| d.stored_pins(&g, &[]).form(&g.weights[0].path).name();
     assert_eq!(form(&device), "bf16");
-    device.platform.memory = 31; // 16 bf16 values need 32 bytes.
+    device.platform.host_memory = 31; // 16 bf16 values need 32 bytes.
     assert_eq!(form(&device), "trellis_k4");
 }

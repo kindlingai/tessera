@@ -16,6 +16,7 @@ pub mod rank;
 pub mod run;
 pub mod sizer;
 pub mod testing;
+mod watch;
 
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
@@ -134,7 +135,7 @@ pub fn gpu() -> Option<Backend> {
     check::backend().or_else(tessera_gpukit::backend::picked)
 }
 
-pub use tessera_gpukit::backend::built;
+pub use tessera_gpukit::backend::{built, unbuilt};
 
 /// Why each built GPU runtime failed to load.
 pub fn missing() -> Option<String> {
@@ -231,9 +232,13 @@ pub(crate) fn free(settings: &Settings) -> Option<u64> {
     tessera_gpukit::backend::dispatch(settings.gpu(), Free).ok()?
 }
 
+fn asked_lower(settings: &Settings) -> Option<tessera_gpukit::LowerPlatform> {
+    asked(settings).map(Into::into)
+}
+
 tessera_lower::rule::scatter! {
     #[scatter(tessera_lower::ASKERS)]
-    static ASK: tessera_lower::Ask = asked;
+    static ASK: tessera_lower::Ask = asked_lower;
 }
 
 struct Pin<D: tessera_gpukit::device::Device>(&'static D);

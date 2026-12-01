@@ -8,7 +8,6 @@ use super::hip::{self, Runtime};
 use crate::api::{self, Api, Call, Handle, Kernel, Kind, LaunchSpec};
 use crate::backend::Backend;
 use crate::cache;
-use crate::device::Device;
 use crate::launch::KernelArgs;
 use crate::platform::{Asked, Platform};
 use crate::{Error, Limits};
@@ -18,11 +17,18 @@ pub use crate::api::ContextConfig;
 /// A HIP device plus a cache of loaded modules.
 pub type Context = api::Context<Runtime>;
 
-/// `warpSize`, asked once, and the platform, built once.
+/// The architecture, and the platform once the device is open.
 pub struct Own {
-    lanes: OnceLock<usize>,
+    arch: String,
     platform: OnceLock<Platform>,
     e4m3: E4m3Cache,
+}
+
+/// One `hipDeviceGetAttribute`.
+fn device_attr(r: &Runtime, device: c_int, which: c_int) -> Result<i32, Error> {
+    r.int("hipDeviceGetAttribute", |v| unsafe {
+        (r.hip_device_get_attribute)(v, which, device)
+    })
 }
 
 impl Context {
@@ -40,8 +46,10 @@ impl Context {
             name = format!("HIP device {device}");
         }
 
+        let major = device_attr(runtime, device, hip::ATTR_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = device_attr(runtime, device, hip::ATTR_COMPUTE_CAPABILITY_MINOR)?;
         let own = Own {
-            lanes: OnceLock::new(),
+            arch: format!("gfx{major}_{minor}"),
             platform: OnceLock::new(),
             e4m3: E4m3Cache::default(),
         };
@@ -55,95 +63,90 @@ impl Context {
         let numa = pci.as_deref().and_then(crate::numa::device_node);
         let ctx = Self::made(runtime, own, device, name, numa);
         ctx.set_current()?;
+        let platform = ctx.ask_platform()?;
+        let _ = ctx.own().platform.set(platform);
         Ok(ctx)
     }
 
     /// One `hipDeviceGetAttribute`.
     fn attr(&self, which: c_int) -> Result<i32, Error> {
-        let (r, device) = (self.runtime(), self.device());
-        r.int("hipDeviceGetAttribute", |v| unsafe {
-            (r.hip_device_get_attribute)(v, which, device)
-        })
+        device_attr(self.runtime(), self.device(), which)
     }
 
-    /// Target architecture string, read directly from device attributes.
+    /// Target architecture string, read from device attributes at open.
     fn arch(&self) -> String {
-        let major = self.attr(hip::ATTR_COMPUTE_CAPABILITY_MAJOR).unwrap_or(0);
-        let minor = self.attr(hip::ATTR_COMPUTE_CAPABILITY_MINOR).unwrap_or(0);
-        format!("gfx{major}_{minor}")
+        self.own().arch.clone()
     }
 
-    /// The device as asked, with its row. Zero when unasked.
+    /// The device as asked, with its row.
     pub fn platform(&self) -> Platform {
-        self.own()
-            .platform
-            .get_or_init(|| {
-                let attr = |a| self.attr(a).unwrap_or(0);
-                let mut v: c_int = 0;
-                unsafe { (self.runtime().hip_runtime_get_version)(&mut v) };
-                let mut total: usize = 0;
-                let device = self.device();
-                unsafe { (self.runtime().hip_device_total_mem)(&mut total, device) };
-                let integrated = attr(hip::ATTR_INTEGRATED) != 0;
-                Platform::new(Asked {
-                    backend: crate::backend::Backend::Rocm.name(),
-                    arch: self.arch(),
-                    name: self.name().to_string(),
-                    driver: format!("{}.{}", v / 10_000_000, (v / 100_000) % 100),
-                    limits: self.limits(),
-                    units: attr(hip::ATTR_MULTIPROCESSOR_COUNT) as usize,
-                    bandwidth: api::bandwidth(
-                        attr(hip::ATTR_MEMORY_CLOCK_RATE),
-                        attr(hip::ATTR_MEMORY_BUS_WIDTH),
-                    ),
-                    integrated,
-                    memory: api::device_memory(total as u64, integrated),
-                })
-            })
-            .clone()
+        self.own().platform.get().expect("set when opened").clone()
     }
 
-    /// Lanes come from the device. The rest are AMD constants.
-    pub fn limits(&self) -> Limits {
-        let lanes = *self
-            .own()
-            .lanes
-            .get_or_init(|| self.probe_lanes().unwrap_or(64));
-        Limits {
-            lanes,
-            group_bytes: 64 * 1024,
-            dynamic_group_bytes: 0,
-            group_threads: 1024,
-            compiler: true,
-            pdl: false,
-            msl_bfloat: false,
-        }
-    }
-
-    /// A kernel's `warpSize`: 32 on RDNA, 64 on CDNA.
-    fn probe_lanes(&self) -> Result<usize, Error> {
-        let source = "extern \"C\" __global__ void tessera_lanes(unsigned *out) {
-    if (threadIdx.x == 0) {
-        out[0] = warpSize;
-    }
-}
-";
-        let kernel = self.compile(source, "tessera_lanes")?;
-        let out = self.alloc(4)?;
-        let mut args = crate::launch::KernelArgs::new();
-        args.device_ptr(out);
-        let launched = crate::launch::launch_1d(self, &kernel, 64, &mut args).and_then(|_| {
-            self.synchronize()?;
-            let mut bytes = [0u8; 4];
-            self.download(out, &mut bytes)?;
-            Ok(u32::from_ne_bytes(bytes) as usize)
-        });
-        self.free(out);
-        launched
+    /// Reads every platform field. A failed read stops the open.
+    fn ask_platform(&self) -> Result<Platform, Error> {
+        let mut v: c_int = 0;
+        let rc = unsafe { (self.runtime().hip_runtime_get_version)(&mut v) };
+        self.runtime().check(rc, "hipRuntimeGetVersion")?;
+        let mut total: usize = 0;
+        let rc = unsafe { (self.runtime().hip_device_total_mem)(&mut total, self.device()) };
+        self.runtime().check(rc, "hipDeviceTotalMem")?;
+        let integrated = self.attr(hip::ATTR_INTEGRATED)? != 0;
+        let units = self.attr(hip::ATTR_MULTIPROCESSOR_COUNT)? as usize;
+        let lanes = lanes_checked(self.attr(hip::ATTR_WARP_SIZE))?;
+        // Some runtimes lack clock or bus width.
+        let bandwidth = match (
+            self.attr(hip::ATTR_MEMORY_CLOCK_RATE),
+            self.attr(hip::ATTR_MEMORY_BUS_WIDTH),
+        ) {
+            (Ok(clock), Ok(bus)) => api::bandwidth(clock, bus),
+            (clock, bus) => {
+                let why = clock.err().or(bus.err()).map(|e| e.to_string());
+                eprintln!(
+                    "tessera: rocm: memory bandwidth unknown: {}",
+                    why.unwrap_or_default()
+                );
+                0.0
+            }
+        };
+        Ok(Platform::new(Asked {
+            backend: crate::backend::Backend::Rocm.name(),
+            arch: self.arch(),
+            name: self.name().to_string(),
+            driver: format!("{}.{}", v / 10_000_000, (v / 100_000) % 100),
+            limits: limits_for(lanes),
+            units,
+            bandwidth,
+            integrated,
+            memory: api::device_memory(total as u64, integrated),
+        }))
     }
 
     pub fn runtime(&self) -> &'static Runtime {
         self.api()
+    }
+}
+
+/// Lanes come from the device. The rest are AMD constants.
+fn limits_for(lanes: usize) -> Limits {
+    Limits {
+        lanes,
+        group_bytes: 64 * 1024,
+        dynamic_group_bytes: 0,
+        group_threads: 1024,
+        compiler: true,
+        pdl: false,
+        msl_bfloat: false,
+    }
+}
+
+/// A failed or zero read is an error.
+pub fn lanes_checked(read: Result<i32, Error>) -> Result<usize, Error> {
+    match read {
+        Ok(0) => Err(Error::Rocm("warpSize read zero lanes".into())),
+        Ok(lanes) if lanes < 0 => Err(Error::Rocm(format!("warpSize read {lanes} lanes"))),
+        Ok(lanes) => Ok(lanes as usize),
+        Err(e) => Err(Error::Rocm(format!("warpSize read failed: {e}"))),
     }
 }
 
@@ -321,28 +324,47 @@ impl Api for Runtime {
         self.check(code, "hipMemcpyAsync")
     }
 
-    fn compile(ctx: &Context, name: &str, source: &str) -> Result<Vec<u8>, Error> {
-        Self::compile_with(ctx, name, source, &[])
-    }
-
-    fn compile_with(
+    fn compile_image(
         ctx: &Context,
         name: &str,
         source: &str,
         flags: &[&str],
-    ) -> Result<Vec<u8>, Error> {
+        allow_pack: bool,
+    ) -> Result<(Vec<u8>, bool), Error> {
+        let local = with_key(ctx, name, source, flags, |key, _| {
+            cache::current().load_local(key, "hsaco")
+        });
+        if let Some(bytes) = local {
+            return Ok((bytes, false));
+        }
+        let arch = ctx.arch();
+        if allow_pack
+            && flags.is_empty()
+            && let Some(bytes) =
+                cache::current().load_pack("rocm", &arch, &ROCM_FLAGS, source, "hsaco")
+        {
+            return Ok((bytes, true));
+        }
         ctx.set_current()?;
-        with_key(ctx, name, source, flags, |key, unit| {
+        let image = with_key(ctx, name, source, flags, |key, unit| {
             cache::current().load_or(key, "hsaco", |opts| hip::HIPRTC.compile(unit, source, opts))
-        })
+        })?;
+        Ok((image, false))
     }
 
     fn cached(ctx: &Context, name: &str, source: &str) -> bool {
-        with_key(ctx, name, source, &[], |key, _| {
+        let local = with_key(ctx, name, source, &[], |key, _| {
             cache::current().has(key, "hsaco")
-        })
+        });
+        if local {
+            return true;
+        }
+        let arch = ctx.arch();
+        cache::current().has_pack("rocm", &arch, &ROCM_FLAGS, source, "hsaco")
     }
 }
+
+const ROCM_FLAGS: [&str; 1] = ["-std=c++17"];
 
 fn with_key<T>(
     ctx: &Context,
@@ -358,7 +380,8 @@ fn with_key<T>(
         false if name.contains('.') => name.to_string(),
         false => format!("{name}.hip"),
     };
-    let mut opts = vec!["-std=c++17"];
+    let mut opts = Vec::with_capacity(ROCM_FLAGS.len() + flags.len());
+    opts.extend_from_slice(&ROCM_FLAGS);
     opts.extend_from_slice(flags);
     // Without --offload-arch, hiprtc targets the current device.
     let key = cache::CacheKey {

@@ -126,10 +126,13 @@ pub fn module_text(m: &'static Module) -> &'static str {
     let backend = gpu_backend(m);
     let mut flat = FLAT.lock().unwrap();
     flat.entry((m.krate, m.file)).or_insert_with(|| {
-        let local: Vec<_> = MODULES
+        let texts = MODULES.iter().filter(|x| x.krate == m.krate);
+        let heads = tessera_lower::module::HEADERS
             .iter()
-            .filter(|x| x.krate == m.krate)
+            .filter(|x| x.krate == m.krate);
+        let local: Vec<_> = texts
             .map(|x| (x.file, x.raw))
+            .chain(heads.map(|x| (x.file, x.raw)))
             .collect();
         // The flattener takes `.kernel` names for both backends.
         let name = Path::new(m.file).with_extension("kernel");
@@ -335,8 +338,12 @@ fn device(_: &[Import], backend: Backend) -> bool {
     backend != Backend::Metal
 }
 
+fn trellis(imports: &[Import], backend: Backend) -> bool {
+    has(imports, Import::Trellis) && backend != Backend::Metal
+}
+
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 16] = [
+pub(crate) static HEADERS: [Header; 17] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -397,9 +404,8 @@ pub(crate) static HEADERS: [Header; 16] = [
     header!("matmul.h", Some("TESSERA_CAP_MATMUL"), |i, b| {
         has(i, Import::Matmul) && b != Backend::Metal
     }),
-    header!("trellis.h", Some("TESSERA_CAP_TRELLIS"), |i, b| {
-        has(i, Import::Trellis) && b != Backend::Metal
-    }),
+    header!("trellis.h", Some("TESSERA_CAP_TRELLIS"), trellis),
+    header!("trellis_elem.h", None, trellis),
     header!("whole.h", Some("TESSERA_CAP_WHOLE"), |i, b| {
         has(i, Import::Whole) && b != Backend::Metal
     }),

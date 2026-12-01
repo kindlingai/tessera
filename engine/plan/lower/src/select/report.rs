@@ -1,5 +1,6 @@
 use super::cover::{Cover, EDGE, Variants, fits, grid_mismatch, reads, site_label, writes};
 use super::{Home, Selected, Value};
+use crate::KnobRead;
 use crate::cost::Device;
 use crate::kernels::{AllReduce, GatherRows, ReduceScatter, moved};
 use crate::rule::{Draft, Rule, ways};
@@ -7,7 +8,7 @@ use crate::tree::T;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use tessera_engine_settings::Backend;
-use tessera_platform::Platform;
+use tessera_platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 
 /// Why one candidate fast-path rule did not cover a site.
@@ -42,6 +43,8 @@ pub struct Report {
     pub offered: Vec<(tessera_graph::NodeId, Vec<&'static str>)>,
     /// Costed ways at chosen nodes with more than one.
     pub variants: Vec<Variants>,
+    /// Plain knob reads observed while lowering.
+    pub knobs: Vec<KnobRead>,
 }
 
 impl Report {
@@ -201,7 +204,7 @@ struct GroupKey {
 type Groups = BTreeMap<GroupKey, (usize, f64)>;
 
 /// Whether `rule` targets the active `kind` and `platform` backend.
-fn applicable(rule: &Rule, kind: ZoneKind, platform: &Platform) -> bool {
+fn applicable(rule: &Rule, kind: ZoneKind, platform: &LowerPlatform) -> bool {
     if kind != ZoneKind::Gpu {
         return false;
     }
@@ -219,14 +222,30 @@ fn self_secs(cover: &Cover<'_>, zone: u32, t: T, drafts: &[Draft]) -> Option<f64
     Some(secs)
 }
 
+/// Why each rule proposing at `t` failed in every zone.
+pub(crate) fn refusals(cover: &Cover<'_>, t: T) -> Vec<Rejection> {
+    let mut out = Vec::new();
+    for zone in cover.zones() {
+        let kind = cover.device.cluster.kind(zone as usize);
+        for rule in cover.rules_in(kind) {
+            let Some(rejection) = check_rule(cover, rule, t, zone, None) else {
+                continue;
+            };
+            if !out.contains(&rejection) {
+                out.push(rejection);
+            }
+        }
+    }
+    out
+}
+
 /// Explains why candidate `rule` did not win at `(t, zone)`.
 fn check_rule(
     cover: &Cover<'_>,
     rule: &Rule,
     t: T,
     zone: u32,
-    chosen_rule: &'static str,
-    chosen_secs: Option<f64>,
+    chosen: Option<(&'static str, Option<f64>)>,
 ) -> Option<Rejection> {
     let kind = cover.device.cluster.kind(zone as usize);
     let platform = &cover.device.platform;
@@ -276,7 +295,9 @@ fn check_rule(
             best_secs = Some(secs);
         }
     }
-    let reason = if let Some(cand) = best_secs {
+    let reason = if best_secs.is_some() && chosen.is_none() {
+        "runs here; the plan refused its placement".into()
+    } else if let (Some(cand), Some((chosen_rule, chosen_secs))) = (best_secs, chosen) {
         if cover.device.favors(chosen_rule) {
             format!("outbid by favored rule {chosen_rule}")
         } else if let Some(ch) = chosen_secs
@@ -449,7 +470,7 @@ fn add_regions(
         }
         let mut rejections = Vec::new();
         for rule in &region_rules {
-            if let Some(rej) = check_rule(cover, rule, anchor, EDGE, "unfused", None) {
+            if let Some(rej) = check_rule(cover, rule, anchor, EDGE, Some(("unfused", None))) {
                 rejections.push(rej);
             }
         }
@@ -530,7 +551,7 @@ pub(crate) fn scan_cover(cover: &Cover<'_>, own: &[Option<u32>]) -> Scan {
             if !wants_check {
                 continue;
             }
-            if let Some(rej) = check_rule(cover, rule, t, zone, choice.rule, Some(secs)) {
+            if let Some(rej) = check_rule(cover, rule, t, zone, Some((choice.rule, Some(secs)))) {
                 rejections.push(rej);
             }
         }
@@ -557,7 +578,12 @@ pub(crate) fn scan_cover(cover: &Cover<'_>, own: &[Option<u32>]) -> Scan {
 }
 
 /// Finishes the lowering report once `selected` ops are emitted.
-pub(crate) fn finish_report(mut scan: Scan, cover: &Cover<'_>, selected: &Selected) -> Report {
+pub(crate) fn finish_report(
+    mut scan: Scan,
+    cover: &Cover<'_>,
+    selected: &Selected,
+    mut knobs: Vec<KnobRead>,
+) -> Report {
     let weight_widens = add_widens(&mut scan.groups, selected, cover.device, cover.streams);
     add_regions(
         &mut scan.groups,
@@ -587,6 +613,13 @@ pub(crate) fn finish_report(mut scan: Scan, cover: &Cover<'_>, selected: &Select
         let used = selected.ops.iter().any(|op| op.rule == favor);
         (!used).then(|| favor.to_string())
     });
+    for r in &mut knobs {
+        r.chosen = selected.ops.iter().any(|op| op.rule == r.rule);
+    }
+    knobs.sort_by(|a, b| {
+        (a.rule, &a.kernel, &a.name, a.value, a.from)
+            .cmp(&(b.rule, &b.kernel, &b.name, b.value, b.from))
+    });
     Report {
         label: String::new(),
         total_ops: selected.ops.len(),
@@ -596,5 +629,6 @@ pub(crate) fn finish_report(mut scan: Scan, cover: &Cover<'_>, selected: &Select
         findings,
         offered: scan.offered,
         variants: scan.variants,
+        knobs,
     }
 }

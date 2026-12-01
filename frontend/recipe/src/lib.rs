@@ -4,11 +4,15 @@ mod build;
 mod catalog;
 #[cfg(test)]
 mod catalog_test;
+mod dense;
+#[cfg(test)]
+mod dense_test;
 mod hub;
 #[cfg(test)]
 mod hub_test;
 #[cfg(test)]
 mod lib_test;
+mod manifest;
 mod source;
 #[cfg(test)]
 mod source_test;

@@ -2,6 +2,7 @@
 
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
@@ -30,27 +31,19 @@ const fn required(_: &Port) -> &'static [&'static str] {
     &["warps", "regs"]
 }
 
-const WARPS: usize = tessera_lower::module::at(&DEFINES, "warps");
-const REGS: usize = tessera_lower::module::at(&DEFINES, "regs");
-
-/// The text's value of the define at `slot`.
-fn read(tune: Tune, slot: usize) -> usize {
-    tune.0[slot].expect("the text reads each define")
-}
-
 fn threads(tune: Tune) -> usize {
-    read(tune, WARPS) * LANES
+    tune.warps() * LANES
 }
 
 /// The reduction holds one float for each lane group.
 fn sum_bytes(tune: Tune) -> usize {
-    4 * read(tune, WARPS)
+    4 * tune.warps()
 }
 
 /// The load model's passes over a row of `width`.
 fn row_trips(tune: Tune, width: usize) -> f64 {
     let threads = threads(tune);
-    if width <= threads * read(tune, REGS) * 4 {
+    if width <= threads * tune.regs() * 4 {
         1.0
     } else {
         width.div_ceil(threads * 4) as f64
@@ -597,7 +590,11 @@ pub(crate) fn match_normed(tree: &Tree, at: T, rows: usize, width: usize) -> Opt
 
 /// Drafts the concat or the gate with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-    let tune = port.tune(&tree.knobs);
+    let target = Target {
+        rows: row_dims(tree, at).map_or(0, |(rows, _)| rows as u64),
+        chip: &tree.chip,
+    };
+    let tune = port.tune(&tree.knobs, &target);
     let build = |spec| Gate { spec, port, tune };
     if let Some(draft) = match_rms_concat(tree, at, port, tune) {
         return Some(Ok(vec![draft]));

@@ -136,6 +136,12 @@ pub struct Tree<'a> {
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
     pub knobs: Knobs,
+    /// The platform's architecture name, such as `sm_100`.
+    pub chip: String,
+    /// Threads per SIMD group on the platform.
+    pub lanes: usize,
+    /// Lanes a tile kernel can run with on the platform.
+    pub tile_lanes: usize,
     /// Model config JSON for runtime rules.
     pub config: Option<String>,
     /// How split axes divide, and which part this plan is.
@@ -417,6 +423,9 @@ impl<'a> Tree<'a> {
             compute: Compute::default(),
             computes: Vec::new(),
             knobs: Knobs::default(),
+            chip: String::new(),
+            lanes: crate::module::LANES,
+            tile_lanes: tessera_codegen::TILE_LANES,
             config: None,
             parts: parts.clone(),
             rank,
@@ -561,7 +570,7 @@ impl<'a> Tree<'a> {
                 return Err(Unsupported::Turned { node: i }.into());
             }
             if let (Op::Weight(w), Some(codes)) = (&n.op, form.codes()) {
-                let parts = tree.turned(*w, (&shape, &extents), share, codes, from);
+                let parts = tree.turned(*w, (&shape, &extents), share, form, codes, from)?;
                 at[i] = Some(parts[0]);
                 turned[i] = Some(parts);
                 continue;

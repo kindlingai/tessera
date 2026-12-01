@@ -613,14 +613,11 @@ fn mixed_shape_ok(shape: &Shape) -> bool {
     if shape.inp == 0 || shape.out == 0 || shape.side > INPUT_SIDE {
         return false;
     }
-    if !shape.inp.is_multiple_of(16) || !shape.out.is_multiple_of(16) {
-        return false;
-    }
-    if shape.inp > 16 && !shape.out.is_multiple_of(ENTRY) {
-        return false;
-    }
     let input_side = (shape.side & 0xFFFF) == INPUT_SIDE;
-    !(input_side && shape.out > ENTRY && !shape.inp.is_multiple_of(ENTRY))
+    shape.inp.is_multiple_of(16)
+        && shape.out.is_multiple_of(16)
+        && (shape.inp <= 16 || shape.out.is_multiple_of(ENTRY))
+        && !(input_side && shape.out > ENTRY && !shape.inp.is_multiple_of(ENTRY))
 }
 
 /// A mixed set's table: each matrix's offset and width.
@@ -784,19 +781,25 @@ impl Form for TrellisMix {
     }
 }
 
+/// Byte size of a mixed-width expert set.
+pub fn mixed_bytes(inp: usize, out: usize, widths: &[u32]) -> usize {
+    let bits: usize = widths.iter().map(|&k| k as usize).sum();
+    (MIX_TABLE + MIX_ROW * widths.len()).next_multiple_of(16) + inp * out / 8 * bits
+}
+
 /// A mixed set's buffer, and each matrix's offset.
 pub fn alloc_mixed(inp: usize, out: usize, side: u32, widths: &[u32]) -> (Vec<u8>, Vec<usize>) {
     let mut end = (MIX_TABLE + MIX_ROW * widths.len()).next_multiple_of(16);
     let mut at = Vec::with_capacity(widths.len());
-    for k in widths {
+    for &k in widths {
         at.push(end);
-        end += inp * out * *k as usize / 8;
+        end += inp * out * k as usize / 8;
     }
     let mut bytes = alloc_packed(inp, out, side, end - HEAD);
     bytes[HEAD..HEAD + 4].copy_from_slice(&(widths.len() as u32).to_le_bytes());
-    for (m, (offset, k)) in at.iter().zip(widths).enumerate() {
+    for (m, (&off, &k)) in at.iter().zip(widths).enumerate() {
         let row = MIX_TABLE + MIX_ROW * m;
-        bytes[row..row + 8].copy_from_slice(&(*offset as u64).to_le_bytes());
+        bytes[row..row + 8].copy_from_slice(&(off as u64).to_le_bytes());
         bytes[row + 8..row + 12].copy_from_slice(&k.to_le_bytes());
     }
     (bytes, at)
@@ -804,10 +807,8 @@ pub fn alloc_mixed(inp: usize, out: usize, side: u32, widths: &[u32]) -> (Vec<u8
 
 /// The header, then the entries in the release's layout.
 pub fn packed(inp: usize, out: usize, side: u32, entries: &[u8]) -> Vec<u8> {
-    let shape = Shape { inp, out, side };
-    let mut bytes = Vec::with_capacity(HEAD + entries.len());
-    bytes.extend_from_slice(&shape.write());
-    bytes.extend_from_slice(entries);
+    let mut bytes = alloc_packed(inp, out, side, entries.len());
+    bytes[HEAD..].copy_from_slice(entries);
     bytes
 }
 
@@ -919,13 +920,21 @@ pub fn rotated(t: &[f32], inp: usize, out: usize, suh: &[f32], svh: &[f32]) -> V
 
 /// Parses `trellis_k{2,3,4}[_{mul1,pmcgx}]` for legacy GPU decoders.
 pub fn parse_form(name: &str) -> Option<(u32, u32)> {
+    let (k2, book) = parse_form_half(name)?;
+    (k2 % 2 == 0 && book <= 2).then_some((k2 / 2, book))
+}
+
+/// Parses `trellis_k{1p5,2,2p5,3,4}[_{mul1,pmcgx,pmul1x_f16}]` as `(2*k, book)`.
+pub fn parse_form_half(name: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix("trellis_k")?;
-    let (k, book) = [("_pmcgx", 2), ("_mul1", 1)]
+    let (k, book) = [("_pmul1x_f16", 3), ("_pmcgx", 2), ("_mul1", 1)]
         .into_iter()
         .find_map(|(s, b)| rest.strip_suffix(s).map(|k| (k, b)))
         .unwrap_or((rest, 0));
-    let bits: u32 = k.parse().ok()?;
-    (2..=4).contains(&bits).then_some((bits, book))
+    let k2 = [("1p5", 3), ("2", 4), ("2p5", 5), ("3", 6), ("4", 8)]
+        .into_iter()
+        .find_map(|(s, v)| (s == k && (v % 2 == 0 || book >= 2)).then_some(v))?;
+    Some((k2, book))
 }
 
 /// Parses `trellis_mix[_{mul1,pmcgx}]` for legacy GPU decoders.

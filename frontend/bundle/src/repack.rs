@@ -40,6 +40,15 @@ impl Repack {
         })
     }
 
+    /// Repack into Q4_0 with its native 32-element block alignment.
+    pub(crate) fn q4_0() -> Option<Self> {
+        let form = named("q4_0")?;
+        Some(Self {
+            form,
+            align: [1, form.align().max(1)],
+        })
+    }
+
     /// First candidate policy whose alignment fits `dims`.
     pub(crate) fn first_fit(candidates: &[Option<Self>], dims: [usize; 2]) -> Option<Self> {
         candidates.iter().flatten().copied().find(|t| t.fits(dims))
@@ -223,7 +232,12 @@ pub fn repack_bundle(
 ) -> Result<crate::Bundle, Failure> {
     let target = match form {
         "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable")?,
-        other => return Err(format!("unsupported --weight-dtype `{other}` (use mxfp8)").into()),
+        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable")?,
+        other => {
+            return Err(
+                format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into(),
+            );
+        }
     };
     let matmuls = bundle.graph.matmul_weights();
     repack_matching(bundle, target, ranks, |idx, path| {

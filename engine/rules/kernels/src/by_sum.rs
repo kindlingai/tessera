@@ -4,9 +4,12 @@ use crate::{AHEAD, WIDE, io_name, io_pair, per_lane_row, per_row};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Kernel, Needs, Source, T, Tree, knob, sites};
+use tessera_lower::{Draft, Kernel, Needs, Source, T, Tree, sites};
 
-knob!("lane_sum", "ahead", 1, 16);
+tessera_lower::knob_table! {
+    kernel "lane_sum";
+    ahead = AHEAD as usize, knob 1..=16;
+}
 
 /// One thread per row: the sum, then each element.
 #[kernel]
@@ -43,23 +46,24 @@ fn sum_lanes<const WIDE: u32, const DIVIDE: bool>(
     #[form(out_form)] mut out: BufMut<Dyn>,
     rows: u32,
     width: u32,
+    #[build] lanes: u32,
     #[build] ahead: u32,
     #[build] in_form: &'static dyn Stored,
     #[build] out_form: &'static dyn Stored,
 ) {
-    let row = gid() / LANES as u32;
+    let row = gid() / lanes;
     if row >= rows {
         return;
     }
     let at = row as u64 * width as u64;
     let mut sum = 0.0f32;
-    for i in (lane() * WIDE..width).by(LANES as u32 * WIDE).unroll(ahead) {
+    for i in (lane() * WIDE..width).by(lanes * WIDE).unroll(ahead) {
         let v = x.load4(at + i as u64);
         sum += (v.x + v.y) + (v.z + v.w);
     }
     sum = sum32(sum);
     let mean = sum / width as f32;
-    for i in (lane() * WIDE..width).by(LANES as u32 * WIDE).unroll(ahead) {
+    for i in (lane() * WIDE..width).by(lanes * WIDE).unroll(ahead) {
         let v = x.load4(at + i as u64);
         let mut o = F32x4::zero();
         if DIVIDE {
@@ -122,27 +126,28 @@ fn by_sum_source(k: &BySum) -> Source {
 /// `BySum` with a SIMD group per row.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    sum_lanes::<WIDE>(self.ahead, self.in_form, self.out_form),
+    sum_lanes::<WIDE>(self.lanes as u32, self.ahead, self.in_form, self.out_form),
     variant = self.divide,
     name = match self.divide {
         true => "lane_unit_sum",
         false => "lane_center",
     },
-    threads = self.rows * LANES,
+    threads = self.rows * self.lanes,
     work = self.rows * self.width,
-    needs = Needs::lanes(),
+    needs = Needs::lanes(self.lanes),
     // Rows sum alike at any count. Other kernels differ.
     order = Order::PerConfig,
     accepts = lane_sum_accepts,
     emits = lane_sum_emits,
     source = lane_sum_source,
-    load = Some(per_lane_row(self.rows, self.width, body.trip(), 0.0)),
+    load = Some(per_lane_row(self.rows, self.width, self.lanes, body.trip(), 0.0)),
     load_key = tessera_lower::load_key((self.rows, self.width, self.divide, self.ahead)),
     unproven,
 )]
 pub(crate) struct LaneSum {
     pub rows: usize,
     pub width: usize,
+    pub lanes: usize,
     pub divide: bool,
     pub ahead: u32,
     pub in_form: &'static dyn Stored,
@@ -164,9 +169,9 @@ fn lane_sum_source(k: &LaneSum) -> Source {
         "lane_center"
     };
     let body = if k.divide {
-        sum_lanes_ir::<WIDE, true>(k.ahead, k.in_form, k.out_form)
+        sum_lanes_ir::<WIDE, true>(k.lanes as u32, k.ahead, k.in_form, k.out_form)
     } else {
-        sum_lanes_ir::<WIDE, false>(k.ahead, k.in_form, k.out_form)
+        sum_lanes_ir::<WIDE, false>(k.lanes as u32, k.ahead, k.in_form, k.out_form)
     };
     Source::named(body, io_name(base, k.in_form, k.out_form))
 }
@@ -211,13 +216,11 @@ mod lanes {
         if !width.is_multiple_of(WIDE as usize) {
             return None;
         }
-        let ahead = tree
-            .knobs
-            .get("lane_sum", "ahead")
-            .map_or(AHEAD, |v| v as u32);
+        let ahead = Tune::of(&tree.knobs).ahead() as u32;
         let kernel = LaneSum {
             rows,
             width,
+            lanes: tree.lanes,
             divide,
             ahead,
             in_form,

@@ -139,6 +139,12 @@ impl<'a> BatchDFlash<'a> {
         })
     }
 
+    /// Takes runtime knobs. `--max-batch-rows` goes after.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.core.tune(&knob);
+        self
+    }
+
     /// Configures adaptive or truncated draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
         let tokens = self.adaptive.tokens().clone();
@@ -240,6 +246,10 @@ impl<'a> BatchDFlash<'a> {
             kept.publish();
         }
         Ok(())
+    }
+
+    fn has_paused(&self) -> bool {
+        false
     }
 
     fn work(&self) -> Work {
@@ -434,6 +444,22 @@ impl<'a> BatchDFlash<'a> {
             |s| &s.request.tokens,
         );
         self.ensure_pages(&rows)?;
+        if self.core.target.has_ple() && packed.len() == 1 && self.prefilling.is_empty() {
+            let s = &packed[0];
+            let end = s.pos0 + s.len;
+            let rem = s.seq.request.tokens.len().saturating_sub(end);
+            if rem > 0 {
+                let take = rem.min(self.core.prefill_chunk);
+                let next_rows: Vec<Row> = (end..end + take)
+                    .map(|pos| Row {
+                        slot: s.seq.slot,
+                        position: pos as u32,
+                        token: s.seq.request.tokens[pos],
+                    })
+                    .collect();
+                self.core.target.hint_next_ple(next_rows);
+            }
+        }
         let need_taps = packed.iter().any(|s| {
             let end = s.pos0 + s.len;
             end == s.seq.request.tokens.len()
@@ -590,7 +616,18 @@ impl<'a> RoundHost<'a> for BatchDFlash<'a> {
             self.core.grow_target_kv(front_len);
             let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
             let gated = self.core.target.lanes().is_some();
-            let Some((slot, skip)) = self.core.admit_front((gated, busy, true), |kept, req| {
+            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
+                (Some(k), Some((req, _))) => {
+                    let limit = if reuse && req.visual.is_none() {
+                        req.tokens.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    k.admit_need(&req.tokens, limit, 0)
+                }
+                _ => front_len,
+            };
+            let Some((slot, skip)) = self.core.admit_front((gated, busy, extra), |kept, req| {
                 let limit = if reuse && req.visual.is_none() {
                     req.tokens.len().saturating_sub(1)
                 } else {

@@ -8,17 +8,19 @@ mod by_sum;
 mod cast;
 mod causal;
 pub mod gate;
+pub mod gate_down;
 pub mod gate_mm;
 mod gather;
 mod hadamard;
 mod l2_clip;
+pub mod lmhead;
 mod log_scale;
 mod mask;
 pub mod mean;
-mod neighbours;
+pub mod neighbours;
 mod norm;
 mod radix;
-mod rope;
+pub mod rope;
 pub mod route;
 mod softmax;
 mod softmax_lanes;
@@ -29,7 +31,6 @@ mod view;
 pub use hadamard::{BLOCK, spin, spin_inline};
 pub use norm::rms_norm::RmsNorm;
 
-use tessera_codegen::prelude::LANES;
 use tessera_lower::form::{Load as Stored, plain, writable};
 pub(crate) use tessera_lower::knob as __knob;
 use tessera_work::{Load, Ops};
@@ -57,12 +58,18 @@ pub(crate) const WIDE: u32 = 4;
 pub(crate) const AHEAD: u32 = 4;
 
 /// A SIMD group per row. It reads each row twice.
-pub(crate) fn per_lane_row(rows: usize, width: usize, trip: Ops, shared: f64) -> Load {
+pub(crate) fn per_lane_row(
+    rows: usize,
+    width: usize,
+    lanes: usize,
+    trip: Ops,
+    shared: f64,
+) -> Load {
     let all = 4.0 * (rows * width) as f64;
     Load {
-        threads: rows * LANES,
+        threads: rows * lanes,
         group: 256,
-        trips: (width / (LANES * WIDE as usize)) as f64,
+        trips: (width / (lanes * WIDE as usize)) as f64,
         trip,
         reads: vec![2.0 * all, shared],
         written: all,

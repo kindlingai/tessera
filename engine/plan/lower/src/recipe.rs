@@ -1,11 +1,16 @@
 //! The choices lowering takes, as data a search can edit.
 
+mod knobs;
+
 use crate::form::{Load, Pins, Site, Spot, in_scope, matches, named};
-use crate::rule::{Rule, gather};
+use crate::rule::Rule;
+pub use knobs::{
+    KNOB_TABLES, KNOBS, Knob, KnobRead, KnobTable, Knobs, find_knob, idle_knobs, knob_faults,
+    knobs, register_knob,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 use tessera_codegen::kept::{self, Layout};
 use tessera_graph::{DType, Graph, NodeId, Op, PathSeg, Region, layers, sums_ranks};
 
@@ -266,7 +271,8 @@ impl Recipe {
     }
 }
 
-const SITES: [(&str, Site); 7] = [
+/// Each site a dtype rule can name, by its name.
+pub const SITES: [(&str, Site); 7] = [
     ("norm", Site::Norm),
     ("softmax", Site::Softmax),
     ("logits", Site::Logits),
@@ -478,172 +484,5 @@ impl TryFrom<(String, String)> for Dtype {
 impl From<Dtype> for (String, String) {
     fn from(d: Dtype) -> Self {
         (d.spot, d.value)
-    }
-}
-
-/// One shape number a kernel reads, with its legal range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Knob {
-    pub kernel: &'static str,
-    pub name: &'static str,
-    pub least: u64,
-    pub most: u64,
-}
-
-gather! {
-    #[gather]
-    pub static KNOBS: scattered_collect::ScatteredSlice<Knob>;
-}
-
-static GUEST_KNOBS: OnceLock<Mutex<Vec<Knob>>> = OnceLock::new();
-
-/// Registers a runtime knob for validation and lookup.
-pub fn register_knob(knob: Knob) {
-    let mut guard = GUEST_KNOBS
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("knobs");
-    let same = |k: &Knob| k.kernel == knob.kernel && k.name == knob.name;
-    if KNOBS.iter().any(same) {
-        return;
-    }
-    if let Some(slot) = guard
-        .iter_mut()
-        .find(|k| k.kernel == knob.kernel && k.name == knob.name)
-    {
-        *slot = knob;
-    } else {
-        guard.push(knob);
-    }
-}
-
-/// Finds a registered static or guest knob.
-pub fn find_knob(kernel: &str, name: &str) -> Option<Knob> {
-    if let Some(k) = KNOBS.iter().find(|k| k.kernel == kernel && k.name == name) {
-        return Some(*k);
-    }
-    let guard = GUEST_KNOBS
-        .get_or_init(Mutex::default)
-        .lock()
-        .expect("knobs");
-    guard
-        .iter()
-        .find(|k| k.kernel == kernel && k.name == name)
-        .copied()
-}
-
-/// Each empty range, and each name declared twice.
-pub fn knob_faults() -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = Vec::new();
-    for k in KNOBS.iter() {
-        let spot = (k.kernel, k.name);
-        if k.least > k.most {
-            out.push(format!("{}:{} has an empty range", k.kernel, k.name));
-        }
-        if seen.contains(&spot) {
-            out.push(format!("{}:{} is declared twice", k.kernel, k.name));
-        }
-        seen.push(spot);
-    }
-    out
-}
-
-/// Declares a knob that shape rules may set.
-#[macro_export]
-macro_rules! knob {
-    ($kernel:literal, $name:literal, $least:expr, $most:expr) => {
-        const _: () = {
-            $crate::rule::scatter! {
-                #[scatter($crate::KNOBS)]
-                static KNOB: $crate::Knob = $crate::Knob {
-                    kernel: $kernel,
-                    name: $name,
-                    least: $least,
-                    most: $most,
-                };
-            }
-        };
-    };
-}
-
-/// Kernel shape values by `kernel:knob`. The last match wins.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<(String, u64)>", into = "Vec<(String, u64)>")]
-pub struct Knobs(Vec<(String, u64)>);
-
-impl Knobs {
-    /// Splits `kernel:knob=value` without validating against known knobs.
-    pub fn split_flag(text: &str) -> Result<(&str, &str, u64), String> {
-        let Some((spot, raw)) = text.rsplit_once('=') else {
-            return Err(format!("`{text}` is not kernel:knob=value"));
-        };
-        let Some((kernel, name)) = spot.split_once(':') else {
-            return Err(format!("`{text}` is not kernel:knob=value"));
-        };
-        let value = raw
-            .parse::<u64>()
-            .map_err(|_| format!("`{text}` is not kernel:knob=value"))?;
-        Ok((kernel, name, value))
-    }
-
-    /// Sets `spot`, a `kernel:knob`, to `value`.
-    pub fn set(&mut self, spot: &str, value: u64) -> Result<(), String> {
-        let found = spot.split_once(':').and_then(|(k, n)| find_knob(k, n));
-        match found {
-            Some(k) if (k.least..=k.most).contains(&value) => {
-                self.0.push((spot.into(), value));
-                Ok(())
-            }
-            Some(k) => Err(format!("`{spot}` takes {} to {}", k.least, k.most)),
-            None => Err(format!("no kernel knob called `{spot}`")),
-        }
-    }
-
-    /// Parses `kernel:knob=value`, the flag form.
-    pub fn parse(&mut self, text: &str) -> Result<(), String> {
-        let pair = text.rsplit_once('=');
-        match pair.and_then(|(spot, v)| Some((spot, v.parse().ok()?))) {
-            Some((spot, value)) => self.set(spot, value),
-            None => Err(format!("`{text}` is not kernel:knob=value")),
-        }
-    }
-
-    /// The value set for `knob` of `kernel`, if any.
-    pub fn get(&self, kernel: &str, knob: &str) -> Option<usize> {
-        let named = |(spot, _): &&(String, u64)| spot.split_once(':') == Some((kernel, knob));
-        self.0.iter().rev().find(named).map(|(_, v)| *v as usize)
-    }
-
-    /// Raw `(kernel:knob, value)` pairs in order.
-    pub fn entries(&self) -> &[(String, u64)] {
-        &self.0
-    }
-
-    /// These values, then `later`'s.
-    pub fn then(&self, later: &Knobs) -> Knobs {
-        Knobs(self.0.iter().chain(&later.0).cloned().collect())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl TryFrom<Vec<(String, u64)>> for Knobs {
-    type Error = String;
-
-    fn try_from(pairs: Vec<(String, u64)>) -> Result<Self, String> {
-        let mut knobs = Knobs::default();
-        for (spot, value) in pairs {
-            knobs.set(&spot, value)?;
-        }
-        Ok(knobs)
-    }
-}
-
-impl From<Knobs> for Vec<(String, u64)> {
-    fn from(k: Knobs) -> Self {
-        k.0
     }
 }

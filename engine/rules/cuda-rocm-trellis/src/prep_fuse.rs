@@ -11,7 +11,9 @@ use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
 use tessera_linear::{Epi, is_io, match_cuda_site, match_epi_site};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree};
+use tessera_lower::{
+    Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
+};
 
 const PREP_FUSE: &str = include_str!("prep_fuse.cu");
 
@@ -24,7 +26,11 @@ fn prep_fuse_source(p: &TrellisPrepFused) -> Source {
         return tessera_lower::Source::rocm(prep_fuse_rocm(), "dtr_prep_fused");
     }
     prep_fuse_source_with(
-        "dtr_prep_fused",
+        if p.mx8 {
+            "dtr_prep_fused"
+        } else {
+            "dtr_prep_fused_f16"
+        },
         prefill_dtr_defs(
             p.mx8,
             false,
@@ -405,13 +411,20 @@ fn shared_prep_plan(
         ) {
             continue;
         }
-        let Some(Ok(c)) = Dense::find_with(tree, t, BLOCK, allow_bf16) else {
+        let found_d = if cfg.rocm.is_some() {
+            Dense::find_with(tree, t, BLOCK, allow_bf16)
+        } else {
+            Dense::find_half(tree, t, BLOCK, allow_bf16)
+        };
+        let Some(Ok(c)) = found_d else {
             continue;
         };
+        let c_mx8 = want_c == Compute::Bf16 && c.book != 3 && c.k2.is_multiple_of(2);
         if c.x == h
             && c.m == m
             && c.k == k
             && tree.compute_at(t) == want_c
+            && (cfg.rocm.is_some() || c_mx8 == cfg.mx8)
             && let Some([suh, _]) = c.turn
         {
             found += 1;
@@ -481,27 +494,22 @@ pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     Dense::find(tree, at, BLOCK)?.ok()
 }
 
-fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize, rocm: bool) -> Result<usize, String> {
+pub(crate) fn resolve_tile(
+    tree: &Tree,
+    rule: &str,
+    m: usize,
+    n: usize,
+    rocm: bool,
+) -> Result<usize, String> {
     if rocm {
         return Ok(rocm_pre_tile(m, n));
     }
-    let custom_large = tree.knobs.get(rule, "prefill_large_rows");
-    let custom_groups = tree.knobs.get(rule, "prefill_min_groups");
     match tree.knobs.get(rule, "prefill_tile") {
         Some(32) => Ok(32),
         Some(64) => Ok(64),
         Some(128) => Ok(128),
         Some(v) => Err(format!("prefill_tile={v} (requires 32, 64, or 128)")),
-        None if custom_large.is_none() && custom_groups.is_none() => Ok(dtr_pre_tile(m, n)),
-        None => {
-            let large = custom_large.unwrap_or(128);
-            let groups = custom_groups.unwrap_or(48);
-            if m >= large && m.div_ceil(128) * (n / BLOCK) >= groups {
-                Ok(128)
-            } else {
-                Ok(64)
-            }
-        }
+        None => Ok(dtr_pre_tile(tree, rule, m, n)),
     }
 }
 
@@ -562,6 +570,7 @@ fn append_trellis_drafts(
     };
     let slot_bits = xslot << EPI_SLOT_SHIFT;
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
+    let bits = if cfg.rocm.is_some() { d.bits } else { d.k2 };
     if ks > 1 {
         let mma_idx = drafts.len();
         let mma = TrellisPreMma {
@@ -571,7 +580,7 @@ fn append_trellis_drafts(
             ks,
             tile,
             min_blocks: pre_blk,
-            bits: d.bits,
+            bits,
             book: d.book,
             turned,
             y_bf16: false,
@@ -620,7 +629,7 @@ fn append_trellis_drafts(
         ks: 1,
         tile,
         min_blocks: pre_blk,
-        bits: d.bits,
+        bits,
         book: d.book,
         turned,
         y_bf16: rot_out.is_none() && epi.y_bf16,
@@ -660,6 +669,8 @@ fn try_fuse_chain(
         || !p.turned()
         || p.bits != 4
         || p.book != 0
+        || d.book == 3
+        || !d.k2.is_multiple_of(2)
         || p.m != d.m
         || p.n != d.k
     {
@@ -672,6 +683,8 @@ fn try_fuse_chain(
         && !tree.root(up_t)
         && tree.compute_at(up_t) == tree.compute_at(at)
         && let Some(up) = pick(tree, up_t)
+        && up.book != 3
+        && up.k2.is_multiple_of(2)
         && up.x == p.x
         && up.m == p.m
         && up.n == p.n

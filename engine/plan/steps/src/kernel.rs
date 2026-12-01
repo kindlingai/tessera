@@ -11,7 +11,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 use tessera_engine_settings::Backend;
 use tessera_graph::{DType, DimName, Order};
-use tessera_platform::Platform;
+use tessera_platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 use tessera_work::Load;
 
@@ -234,10 +234,10 @@ impl Needs {
         }
     }
 
-    /// A SIMD group per row, in groups of 256 threads.
-    pub fn lanes() -> Self {
+    /// SIMD groups of `lanes`, in groups of 256 threads.
+    pub fn lanes(lanes: usize) -> Self {
         Needs {
-            lanes: tessera_codegen::LANES,
+            lanes,
             group_threads: 256,
             ..Needs::default()
         }
@@ -251,7 +251,7 @@ impl Needs {
         }
     }
 
-    pub fn fits(&self, platform: &Platform) -> bool {
+    pub fn fits(&self, platform: &LowerPlatform) -> bool {
         let limits = &platform.limits;
         let max_dyn = limits.dynamic_group_bytes.max(limits.group_bytes);
         (self.lanes == 0 || self.lanes == limits.lanes)
@@ -267,7 +267,7 @@ impl Needs {
     }
 
     /// First unmet hardware requirement for `platform`, if any.
-    pub fn mismatch(&self, platform: &Platform) -> Option<String> {
+    pub fn mismatch(&self, platform: &LowerPlatform) -> Option<String> {
         let limits = &platform.limits;
         if let Some(b) = Backend::named(&platform.backend)
             && self.lacks.contains(&b)

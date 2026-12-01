@@ -21,8 +21,16 @@ pub use form::Load;
 pub use numerics::{Precision, Terms, terms};
 pub use tile::hip as hip_tiles;
 
-/// Threads that share sums by shuffles, on every backend.
-pub const LANES: usize = 32;
+/// Lanes the device tile layouts are written for.
+pub const TILE_LANES: usize = 32;
+
+/// Tile lanes for `backend` on a device with `lanes`.
+pub fn tile_lanes(backend: tessera_engine_settings::Backend, lanes: usize) -> usize {
+    match backend {
+        tessera_engine_settings::Backend::Rocm if tile::HIP_LANES.contains(&lanes) => lanes,
+        _ => TILE_LANES,
+    }
+}
 
 #[cfg(test)]
 mod block_test;
