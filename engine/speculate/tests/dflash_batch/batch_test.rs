@@ -505,6 +505,11 @@ fn sliding_window_matches_solo() {
             .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
             .collect();
         assert_eq!(got, want, "chunk={chunk}");
+        let (tap_rows, max_tap_end) = dr.tap_stats();
+        assert!(
+            tap_rows <= 12 + 18 && max_tap_end <= 6 + 10,
+            "chunk={chunk}: expected windowed taps <= 30 / end <= 16, got {tap_rows} / {max_tap_end}"
+        );
     }
     let reuse_prompts: &[(&[u32], usize)] = &[(&p1, 6), (&p3, 6)];
     let want_reuse = run_solo_refs(&t_graph, &d_graph, &tw, &dw, 48, &settings, reuse_prompts);
@@ -517,4 +522,9 @@ fn sliding_window_matches_solo() {
     let (got_reuse, kept) = run_reuse_seq(&mut batch, reuse_prompts);
     assert_eq!(got_reuse, want_reuse);
     assert_eq!(kept, vec![0, 22]);
+    let (tap_rows, max_tap_end) = dr.tap_stats();
+    assert!(
+        tap_rows <= 12 + 12 && max_tap_end <= 6 + 6,
+        "reuse: expected windowed taps <= 24 / end <= 12, got {tap_rows} / {max_tap_end}"
+    );
 }
