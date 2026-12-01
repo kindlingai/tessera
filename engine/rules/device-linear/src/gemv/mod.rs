@@ -176,7 +176,7 @@ fn spec(
         (false, Int4) => (
             int4_entry(k, warps, x_bf16, y_bf16),
             "fast_gemv_int4_g32",
-            512 * 4 + warps * 296 * 4,
+            1024 * 4 + warps * 296 * 4,
             (n / 2).div_ceil(warps),
             Ops {
                 shared: 40.0,

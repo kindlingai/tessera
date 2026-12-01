@@ -16,20 +16,18 @@ use tessera_testkit::graphs::linear;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn mxfp8_dev(platform: Platform) -> Device {
-    let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
     Device::default()
         .on(platform)
-        .pinned(Pins::default().pin("w", mxfp8))
+        .pinned(Pins::default().pin("w", named("mxfp8").unwrap()))
 }
 
 fn bf16_io_graph(k: u64, n: u64) -> Graph {
     let mut g = linear(&[Dim::bounded(Rows, 64)], k, n);
     g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-    for node in &mut g.nodes {
-        if matches!(node.op, Op::Input { port: 0, .. }) {
-            node.ty.dtype = DType::Bf16;
-        }
-    }
+    g.nodes
+        .iter_mut()
+        .filter(|n| matches!(n.op, Op::Input { port: 0, .. }))
+        .for_each(|n| n.ty.dtype = DType::Bf16);
     g
 }
 
@@ -49,17 +47,21 @@ fn cuda_platform() -> Platform {
     }
 }
 
-fn with_cuda(f: impl FnOnce(Platform, &dyn Fn(tessera_lower::Plan, &Weight, &Tensor) -> Tensor)) {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+fn with_cuda(f: impl FnOnce(Platform, &dyn Fn(Plan, &Weight, &Tensor) -> Tensor)) {
+    let Some(settings) = (picked() == Some(Backend::Cuda))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
+        .flatten()
+    else {
         return;
     };
     let g = linear(&[Dim::bounded(Rows, 64)], 64, 64);
-    let probe = lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
-    let eval = |plan: tessera_lower::Plan, weight: &Weight, x: &Tensor| -> Tensor {
+    let plat = open(
+        lower(&g, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap(),
+        &settings,
+    )
+    .unwrap()
+    .platform();
+    let eval = |plan: Plan, weight: &Weight, x: &Tensor| -> Tensor {
         let mut exe = open(plan, &settings).unwrap();
         exe.load_weight(0, weight).unwrap();
         exe.run(&[x.view()]).unwrap().into_iter().next().unwrap()
@@ -88,7 +90,6 @@ fn mxfp8_knobs_lower() {
     let g_wide = linear(&[Dim::bounded(Rows, 64)], 2304, 3072);
     let plan_def = lower(&g_wide, 0, &[(Rows, 1)], &dev).unwrap();
     let step = &plan_def.steps[0];
-    assert_eq!(step.kernel.name(), "fast_gemv_mxfp8");
     let grid = |across, threads| {
         Some(Shape::Grid {
             across,
@@ -96,63 +97,55 @@ fn mxfp8_knobs_lower() {
             threads,
         })
     };
-    assert_eq!(step.kernel.shape(), grid(3072 / 8, 256));
     let (entry_def, p_def) = fixed_meta(step);
+    assert_eq!(step.kernel.name(), "fast_gemv_mxfp8");
+    assert_eq!(step.kernel.shape(), grid(3072 / 8, 256));
     assert_eq!(entry_def, "tessera_gemv_mxfp8");
-    for macro_name in [
-        "GEMV_MXFP8_WARPS",
-        "GEMV_MXFP8_PREFETCH",
-        "GEMV_MXFP8_LOAD",
-        "GEMV_MXFP8_UNROLL",
-    ] {
-        assert!(!p_def.contains(macro_name), "got: {p_def}");
+    for name in ["WARPS", "PREFETCH", "LOAD", "UNROLL"] {
+        assert!(
+            !p_def.contains(&format!("GEMV_MXFP8_{name}")),
+            "got: {p_def}"
+        );
     }
 
     for spec in [
-        "fast_gemv_mxfp8:warps=4",
-        "fast_gemv_mxfp8:narrow_max_n=1024",
-        "fast_gemv_mxfp8:narrow_warps=2",
-        "fast_gemv_mxfp8:prefetch=0",
-        "fast_gemv_mxfp8:load_hint=1",
-        "fast_gemv_mxfp8:unroll=4",
-        "fast_gemv_mxfp8:min_blocks=4",
+        "warps=4",
+        "narrow_max_n=1024",
+        "narrow_warps=2",
+        "prefetch=0",
+        "load_hint=1",
+        "unroll=4",
+        "min_blocks=4",
     ] {
-        dev.knobs.parse(spec).unwrap();
+        dev.knobs.parse(&format!("fast_gemv_mxfp8:{spec}")).unwrap();
     }
 
     let plan_wide = lower(&g_wide, 0, &[(Rows, 1)], &dev).unwrap();
     let sw = &plan_wide.steps[0];
     let (ew, pw) = fixed_meta(sw);
-    assert_eq!(
-        (sw.kernel.name(), ew, sw.kernel.shape()),
-        (
-            "fast_gemv_mxfp8",
-            "tessera_gemv_mxfp8_w4_f32_f32",
-            grid(3072 / 4, 128)
-        )
-    );
-    for def in [
-        "#define GEMV_MXFP8_WARPS 4",
-        "#define GEMV_MXFP8_PREFETCH 0",
-        "#define GEMV_MXFP8_LOAD 1",
-        "#define GEMV_MXFP8_UNROLL 4",
-        "#define GEMV_MXFP8_BLK 4",
+    assert_eq!(sw.kernel.name(), "fast_gemv_mxfp8");
+    assert_eq!(ew, "tessera_gemv_mxfp8_w4_f32_f32");
+    assert_eq!(sw.kernel.shape(), grid(3072 / 4, 128));
+    for (k, v) in [
+        ("WARPS", 4),
+        ("PREFETCH", 0),
+        ("LOAD", 1),
+        ("UNROLL", 4),
+        ("BLK", 4),
     ] {
-        assert!(pw.contains(def), "got: {pw}");
+        assert!(
+            pw.contains(&format!("#define GEMV_MXFP8_{k} {v}")),
+            "got: {pw}"
+        );
     }
 
     let g_narrow = linear(&[Dim::bounded(Rows, 64)], 2304, 384);
     let plan_narrow = lower(&g_narrow, 0, &[(Rows, 1)], &dev).unwrap();
     let sn = &plan_narrow.steps[0];
     let (en, pn) = fixed_meta(sn);
-    assert_eq!(
-        (sn.kernel.name(), en, sn.kernel.shape()),
-        (
-            "fast_gemv_mxfp8",
-            "tessera_gemv_mxfp8_w2_f32_f32",
-            grid(384 / 2, 64)
-        )
-    );
+    assert_eq!(sn.kernel.name(), "fast_gemv_mxfp8");
+    assert_eq!(en, "tessera_gemv_mxfp8_w2_f32_f32");
+    assert_eq!(sn.kernel.shape(), grid(384 / 2, 64));
     assert!(pn.contains("#define GEMV_MXFP8_WARPS 2"));
 
     let mut dev8 = mxfp8_dev(cuda_platform());
@@ -284,6 +277,22 @@ fn gemv_override_abi_isolation() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn input_pair(x_f32: Vec<f32>, bf16: bool) -> (Tensor, Tensor) {
+    let k = x_f32.len();
+    if bf16 {
+        let raw = BF16_FORM.pack(&x_f32);
+        (
+            Tensor::from_bytes(vec![1, k], DType::Bf16, &raw),
+            Tensor::f32(vec![1, k], BF16_FORM.unpack_all(&raw)),
+        )
+    } else {
+        (
+            Tensor::f32(vec![1, k], x_f32.clone()),
+            Tensor::f32(vec![1, k], x_f32),
+        )
+    }
+}
+
 fn unpack_output(got: &Tensor, want: &Tensor, y_bf16: bool) -> (Vec<f32>, Vec<f32>) {
     let want_f = if y_bf16 {
         BF16_FORM.roundtrip(want.floats().unwrap())
@@ -321,18 +330,7 @@ fn mxfp8_knobs_parity() {
             let w_f32: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.25).collect();
             let w_raw = mxfp8.pack(&w_f32);
             let x_f32: Vec<f32> = (0..k as usize).map(|_| rng.draw() * 0.5).collect();
-            let (x_in, ref_x) = if x_bf16 {
-                let raw = BF16_FORM.pack(&x_f32);
-                (
-                    Tensor::from_bytes(vec![1, k as usize], DType::Bf16, &raw),
-                    Tensor::f32(vec![1, k as usize], BF16_FORM.unpack_all(&raw)),
-                )
-            } else {
-                (
-                    Tensor::f32(vec![1, k as usize], x_f32.clone()),
-                    Tensor::f32(vec![1, k as usize], x_f32),
-                )
-            };
+            let (x_in, ref_x) = input_pair(x_f32, x_bf16);
             let ref_w = vec![Tensor::f32(
                 vec![n as usize, k as usize],
                 mxfp8.unpack_all(&w_raw),
@@ -431,10 +429,14 @@ fn int4_warps_parity() {
                 "int4 k={k} warps={warps} y_bf16={y_bf16}: cos={cos} max_abs={diff}"
             );
         }
-        // Large x * nibble stays finite after scaling.
-        for k in [256usize, 1280] {
-            let (g, plan) = gemv_plan(&gpu_plat, int4, &[], (k as u64, 32), (false, false));
-            assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
+        // Preserve F32/BF16 range across full chunks and tails.
+        let sub_f16 = f32::from_bits(0x3300_0000);
+        for (k, x_bf16) in [
+            (1024usize, false),
+            (256, false),
+            (1280, true),
+            (2560, false),
+        ] {
             let mut w_raw = vec![0x88u8; 32 * (k / 32) * 18];
             for r in 0..32 {
                 for blk in 0..(k / 32) {
@@ -445,20 +447,29 @@ fn int4_warps_parity() {
                     }
                 }
             }
-            let mut x_f32 = vec![0.0f32; k];
-            (x_f32[0], x_f32[k - 32]) = (16384.0, 16384.0);
-            let x_in = Tensor::f32(vec![1, k], x_f32);
-            let want = run(
-                &g,
-                &[Tensor::f32(vec![32, k], int4.unpack_all(&w_raw))],
-                0,
-                std::slice::from_ref(&x_in),
-            )
-            .unwrap();
-            let got = eval(plan, &Weight::Packed(int4, w_raw), &x_in);
-            let (got_f, want_f) = unpack_output(&got, &want[0], false);
-            assert!(got_f.iter().all(|v| v.is_finite()), "non-finite at k={k}");
-            assert!(max_abs_diff(&got_f, &want_f) < 1e-3, "finite_range k={k}");
+            let ref_w = [Tensor::f32(vec![32, k], int4.unpack_all(&w_raw))];
+            let ref_g = linear(&[Dim::bounded(Rows, 64)], k as u64, 32);
+            for val in [131072.0f32, sub_f16, 1.0e38] {
+                let (_, plan) = gemv_plan(&gpu_plat, int4, &[], (k as u64, 32), (x_bf16, false));
+                assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_int4_g32");
+                let mut x_f32 = vec![0.0f32; k];
+                (x_f32[0], x_f32[k - 32]) = (val, val);
+                let (x_in, ref_x) = input_pair(x_f32, x_bf16);
+                let want = run(&ref_g, &ref_w, 0, &[ref_x]).unwrap();
+                let got = eval(plan, &Weight::Packed(int4, w_raw.clone()), &x_in);
+                let (got_f, want_f) = unpack_output(&got, &want[0], false);
+                assert!(
+                    got_f.iter().all(|v| v.is_finite() && *v != 0.0),
+                    "range k={k} val={val}"
+                );
+                let rel = max_abs_diff(&got_f, &want_f) / want_f[0].abs();
+                assert!(
+                    rel < 1e-6,
+                    "range k={k} bf16={x_bf16} val={val}: got={} want={}",
+                    got_f[0],
+                    want_f[0]
+                );
+            }
         }
     });
 }
