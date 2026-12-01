@@ -28,6 +28,7 @@ const PTR_TILE_EXTRA: u32 = 32;
 const PTR_ROT_OUT: u32 = 64;
 const PTR_MIX_OUT: u32 = 128;
 const PTR_ZERO_PHASE: u32 = 1 << 24;
+const PTR_MIX_W_BF16: u32 = 1 << 25;
 
 tessera_lower::knob!("picked_trellis", "chunk", 1, 4);
 tessera_lower::knob!("picked_trellis", "min_blocks", 1, 16);
@@ -360,8 +361,8 @@ fn prep_launches(p: &PickedPrep, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
-            across: p.k / BLOCK,
-            down: max_tiles(p.rows, p.count, p.bm),
+            across: max_tiles(p.rows, p.count, p.bm),
+            down: p.k / BLOCK,
             threads: THREADS,
         },
     }]
@@ -506,11 +507,14 @@ struct PickedPrefill {
 fn pre_accepts(k: &PickedPrefill, input: usize, form: &dyn Stored) -> bool {
     let extra_idx = 3 + usize::from(k.site.turned);
     let has_extra = matches!(k.site.post, 1 | 2 | 4);
+    let aux_idx = extra_idx + usize::from(has_extra);
+    let mix_w_bf16 = (k.post_flags & PTR_MIX_W_BF16) != 0;
     match input {
         0 => form.name() == "f32",
         1 => form.name() == k.site.form.name(),
         2 => form.name() == "u32",
         i if has_extra && i == extra_idx => x_accepts(k.site.o_bf16, form),
+        i if k.mix_k > 0 && i == aux_idx => x_accepts(mix_w_bf16, form),
         _ => form.name() == "f32",
     }
 }
@@ -555,10 +559,11 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
     };
     if k.mix_k > 0 {
         let out_rows = s.rows / k.mix_k as usize;
+        let vec_w = if s.y_bf16 { 8 } else { 4 };
         let zero = Launch {
             args: make_args(post_val | PTR_ZERO_PHASE),
             shape: Shape::Grid {
-                across: (out_rows * s.n / 4).div_ceil(THREADS),
+                across: (out_rows * s.n / vec_w).div_ceil(THREADS),
                 down: 1,
                 threads: THREADS,
             },
@@ -588,14 +593,19 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     if (k.post_flags & PTR_ROT_OUT) != 0 {
         reads.push((4 * tiles * s.n) as f64);
     } else if k.mix_k > 0 {
-        reads.push((4 * s.rows) as f64);
+        let w_elem = 4 - 2 * usize::from((k.post_flags & PTR_MIX_W_BF16) != 0);
+        reads.push((w_elem * s.rows) as f64);
     }
+    let y_elem = if s.y_bf16 { 2 } else { 4 };
     let written = if (k.post_flags & PTR_ROT_OUT) != 0 {
         (if k.mx8 { 1 } else { 2 } * s.rows * s.n) as f64
-    } else if k.mix_k > 0 {
-        (4 * (s.rows / k.mix_k as usize) * s.n) as f64
     } else {
-        (if s.y_bf16 { 2 } else { 4 } * s.rows * s.n) as f64
+        let out_rows = if k.mix_k > 0 {
+            s.rows / k.mix_k as usize
+        } else {
+            s.rows
+        };
+        (y_elem * out_rows * s.n) as f64
     };
     let mut load = Load {
         reads,
@@ -657,7 +667,7 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
 fn try_fuse_moe_prefill(
     tree: &Tree,
     down_at: T,
-    mix: Option<(T, usize, usize)>,
+    mix: Option<(T, usize, usize, bool, bool)>,
 ) -> Option<Vec<Draft>> {
     let (mut down, down_reads) = Coded::find_capped(tree, down_at, BLOCK)?;
     let (d_bits, d_book) = parse_trellis(&down)?;
@@ -712,36 +722,28 @@ fn try_fuse_moe_prefill(
             .iter()
             .all(|&k| k.is_multiple_of(2));
     let bm = prefill_bm(tree, down.rows, down.count, mx8);
-    let prep_blk = tree
-        .knobs
-        .get("picked_trellis", "prep_min_blocks")
-        .map(|v| v as u32);
-    let pre_blk = tree
-        .knobs
-        .get("picked_trellis", "pre_min_blocks")
-        .map(|v| v as u32);
+    let knob = |name| tree.knobs.get("picked_trellis", name).map(|v| v as u32);
+    let (prep_blk, pre_blk) = (knob("prep_min_blocks"), knob("pre_min_blocks"));
 
     // Gate emits packed xpre for down.
     up.y_bf16 = gate.o_bf16;
     gate.y_bf16 = false;
 
     let (mix_flags, mix_k, out_len) = match mix {
-        Some((w_t, k_top, inner)) => {
-            if down.y_bf16
-                || inner != down.n
+        Some((w_t, k_top, inner, w_bf16, out_bf16)) => {
+            if inner != down.n
                 || tree.elements(w_t) != down.rows
                 || !down.rows.is_multiple_of(k_top)
                 || u16::try_from(k_top).is_err()
             {
                 return None;
             }
-            (PTR_MIX_OUT, k_top as u32, (down.rows / k_top) * down.n)
+            down.y_bf16 = out_bf16;
+            let flags = PTR_MIX_OUT | if w_bf16 { PTR_MIX_W_BF16 } else { 0 };
+            (flags, k_top as u32, (down.rows / k_top) * down.n)
         }
         None => (0, 0, down.rows * down.n),
     };
-    if mix_k > 0 {
-        down.y_bf16 = false;
-    }
 
     let group = PickGroup {
         rows: down.rows,
@@ -802,7 +804,7 @@ fn try_fuse_moe_prefill(
     if down.post == 1 {
         down_pre_reads.push(Read::Node(down_reads[5]));
     }
-    if let Some((weights_t, _, _)) = mix {
+    if let Some((weights_t, _, _, _, _)) = mix {
         down_pre_reads.push(Read::Node(weights_t));
     }
 
@@ -852,11 +854,13 @@ fn try_fuse_moe_prefill(
 fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     if let Term::Op(Op::Mix(axis)) = node.term
-        && node.form.name() == "f32"
+        && matches!(node.form.name(), "f32" | "bf16")
         && let &[x_t, w_t] = node.args.as_slice()
         && !tree.root(x_t)
-        && tree.node(w_t).form.name() == "f32"
+        && matches!(tree.node(w_t).form.name(), "f32" | "bf16")
     {
+        let out_bf16 = node.form.name() == "bf16";
+        let w_bf16 = tree.node(w_t).form.name() == "bf16";
         let ax = axis as usize;
         let xs = &tree.node(x_t).shape;
         if xs.len() >= 2 && ax + 2 == xs.len() {
@@ -867,7 +871,8 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 && u16::try_from(k_top).is_ok()
                 && tree.elements(w_t) == outer * k_top
                 && tree.elements(at) == outer * inner
-                && let Some(fused) = try_fuse_moe_prefill(tree, x_t, Some((w_t, k_top, inner)))
+                && let Some(fused) =
+                    try_fuse_moe_prefill(tree, x_t, Some((w_t, k_top, inner, w_bf16, out_bf16)))
             {
                 return Some(fused);
             }
