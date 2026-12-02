@@ -563,17 +563,15 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
 
-    // Match picked_trellis Exact fallback for half-bit and pmul1x-f16 forms.
-    let exact_decline = [
-        (dk2, dbook, down_at, down_reads.get(5).copied()),
-        (gk2, gbook, gate_t, Some(up_t)),
-        (uk2, ubook, up_t, None),
+    // Require Compute::Bf16 on every projection.
+    let bf16_all = [
+        (down_at, down_reads.get(5).copied()),
+        (gate_t, Some(up_t)),
+        (up_t, None),
     ]
     .into_iter()
-    .any(|(k2, book, node_t, skip)| {
-        is_k2_form(k2, book) && coded_compute(tree, node_t, skip) == Some(Compute::Exact)
-    });
-    if exact_decline {
+    .all(|(node_t, skip)| coded_compute(tree, node_t, skip) == Some(Compute::Bf16));
+    if !bf16_all {
         return None;
     }
 

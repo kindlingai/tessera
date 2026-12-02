@@ -5,15 +5,16 @@ use tessera_device_linear as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Graph, NodeId, Op, Order, PathSeg, Port, Role, Row, Select, Stage,
-    TensorType,
+    Act, Composite, DType, Dim, DimExpr, Graph, NodeId, Op, Order, PathSeg, Port, Region, Role,
+    Row, Select, Stage, TensorType,
 };
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{
-    Compute, Device, Knobs, Limits, Pins, Platform, Settings, Source, Weight, explain, lower,
+    Compute, Device, Knobs, Limits, Pins, Platform, Recipe, Scoped, Settings, Source, Weight,
+    explain, lower,
 };
 use tessera_mem::trellis;
 use tessera_run::open;
@@ -384,17 +385,19 @@ impl MoeWeights {
 fn decode_moe_selection() {
     let cuda = sm120_platform();
     let g = decode_moe_graph(MoeCfg::new([512, 10, 2560, 512], [true, true], None, false));
-    let dev = Device::default()
-        .on(cuda.clone())
-        .with_compute(Compute::Bf16)
-        .pinned(pins_for("trellis_k3_pmcgx", false));
+    let mk_dev = |c, f, bf| {
+        Device::default()
+            .on(cuda.clone())
+            .with_compute(c)
+            .pinned(pins_for(f, bf))
+    };
+    let dev = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", false);
+    let k3_u = ["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"];
+    let k3_g = ["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"];
 
     // Ungrouped rows=1 with fused signs_in and Order::Any on down.
     let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-    assert_eq!(
-        plan_entries(&p1),
-        vec!["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]
-    );
+    assert_eq!(plan_entries(&p1), k3_u);
     assert_eq!(p1.steps.len(), 2);
     assert_eq!(p1.steps[0].kernel.order(), Order::PerConfig);
     assert_eq!(p1.steps[1].kernel.order(), Order::Any);
@@ -402,20 +405,11 @@ fn decode_moe_selection() {
 
     // Ungrouped for rows=2..3, grouped for rows=4..8.
     for (m, want) in [
-        (2u64, vec!["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]),
-        (3, vec!["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]),
-        (
-            4,
-            vec!["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"],
-        ),
-        (
-            5,
-            vec!["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"],
-        ),
-        (
-            8,
-            vec!["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"],
-        ),
+        (2u64, &k3_u[..]),
+        (3, &k3_u[..]),
+        (4, &k3_g[..]),
+        (5, &k3_g[..]),
+        (8, &k3_g[..]),
     ] {
         let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         assert_eq!(plan_entries(&p), want, "m={m}");
@@ -424,29 +418,60 @@ fn decode_moe_selection() {
     assert!(plan_entries(&lower(&g, 0, &[(Rows, 9)], &dev).unwrap()).is_empty());
 
     // BF16 outputs append ptr_cast_bf16.
-    let dev_bf = Device::default()
-        .on(cuda.clone())
-        .with_compute(Compute::Bf16)
-        .pinned(pins_for("trellis_k3_pmcgx", true));
+    let dev_bf = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", true);
     assert_eq!(
         plan_entries(&lower(&g, 0, &[(Rows, 1)], &dev_bf).unwrap()),
         vec!["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx", "ptr_cast_bf16"]
     );
 
-    // Exact compute allows integer-bit forms, declines half-bit.
-    let dev_ex_k3 = Device::default()
-        .on(cuda.clone())
-        .with_compute(Compute::Exact)
-        .pinned(pins_for("trellis_k3_pmcgx", false));
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 1)], &dev_ex_k3).unwrap()),
-        vec!["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]
-    );
-    let dev_ex_k2 = Device::default()
-        .on(cuda.clone())
-        .with_compute(Compute::Exact)
-        .pinned(pins_for("trellis_k2p5_pmul1x_f16", false));
-    assert!(plan_entries(&lower(&g, 0, &[(Rows, 1)], &dev_ex_k2).unwrap()).is_empty());
+    // Exact compute declines fusion for all forms.
+    for fname in ["trellis_k3_pmcgx", "trellis_k2p5_pmul1x_f16"] {
+        let dev_ex = mk_dev(Compute::Exact, fname, false);
+        assert!(plan_entries(&lower(&g, 0, &[(Rows, 1)], &dev_ex).unwrap()).is_empty());
+    }
+
+    // Scoped Exact on any single matmul declines fusion.
+    let scoped_dev = |c| {
+        let recipe = Recipe {
+            pins: pins_for("trellis_k3_pmcgx", false),
+            compute: Compute::Bf16,
+            scoped: vec![Scoped {
+                at: "layer.0".into(),
+                compute: Some(c),
+                ..Scoped::default()
+            }],
+            ..Recipe::default()
+        };
+        Device::default().on(cuda.clone()).with(&recipe)
+    };
+    let (dev_sc_bf, dev_sc_ex) = (scoped_dev(Compute::Bf16), scoped_dev(Compute::Exact));
+    let matmuls: Vec<usize> = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.op == Op::Matmul).then_some(i))
+        .collect();
+    assert_eq!(matmuls.len(), 3);
+    for (proj, &mm_idx) in ["up", "gate", "down"].iter().zip(&matmuls) {
+        let mut g_sc = g.clone();
+        let mm_id = NodeId(mm_idx as u32);
+        g_sc.regions.push(Region {
+            kind: Composite::Layer,
+            start: mm_id,
+            end: NodeId(mm_id.0 + 1),
+            inputs: g_sc.nodes[mm_idx].args.clone(),
+            outputs: vec![mm_id],
+        });
+        assert_eq!(
+            plan_entries(&lower(&g_sc, 0, &[(Rows, 1)], &dev_sc_bf).unwrap()),
+            k3_u,
+            "scoped bf16 {proj}"
+        );
+        assert!(
+            plan_entries(&lower(&g_sc, 0, &[(Rows, 1)], &dev_sc_ex).unwrap()).is_empty(),
+            "scoped exact {proj}"
+        );
+    }
 
     // Codebook dispatch variants.
     for (fname, fc1, down) in [
@@ -464,13 +489,10 @@ fn decode_moe_selection() {
             "dec_down_s_k2_gen",
         ),
     ] {
-        let d = Device::default()
-            .on(cuda.clone())
-            .with_compute(Compute::Bf16)
-            .pinned(pins_for(fname, false));
+        let d = mk_dev(Compute::Bf16, fname, false);
         assert_eq!(
             plan_entries(&lower(&g, 0, &[(Rows, 1)], &d).unwrap()),
-            vec![fc1, down]
+            [fc1, down]
         );
     }
 }
@@ -492,44 +514,26 @@ fn decode_moe_knobs() {
         dev
     };
 
-    let d_max4 = dev_knobs(&[("picked_trellis_decode:max_rows", 4)]);
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 4)], &d_max4).unwrap()),
-        vec!["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]
-    );
-    assert!(plan_entries(&lower(&g, 0, &[(Rows, 5)], &d_max4).unwrap()).is_empty());
-
-    let d_max12 = dev_knobs(&[("picked_trellis_decode:max_rows", 12)]);
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 12)], &d_max12).unwrap()),
-        vec!["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]
-    );
-
-    let d_grp2 = dev_knobs(&[("picked_trellis_decode:group_min_rows", 2)]);
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 2)], &d_grp2).unwrap()),
-        vec!["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]
-    );
-    let d_grp9 = dev_knobs(&[("picked_trellis_decode:group_min_rows", 9)]);
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 8)], &d_grp9).unwrap()),
-        vec!["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"]
-    );
-
-    let d_dual1 = dev_knobs(&[("picked_trellis_decode:dual_ob_min_rows", 1)]);
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 1)], &d_dual1).unwrap()),
-        vec!["dec_fc1_k3_pmcgx", "dec_down_d_k3_pmcgx"]
-    );
-    let d_dual2 = dev_knobs(&[("picked_trellis_decode:dual_ob_min_rows", 2)]);
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 2)], &d_dual2).unwrap()),
-        vec!["dec_fc1_k3_pmcgx", "dec_down_d_k3_pmcgx"]
-    );
-    assert_eq!(
-        plan_entries(&lower(&g, 0, &[(Rows, 4)], &d_dual2).unwrap()),
-        vec!["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_d_k3_pmcgx"]
-    );
+    let s_u = &["dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"][..];
+    let s_g = &["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_s_k3_pmcgx"][..];
+    let d_u = &["dec_fc1_k3_pmcgx", "dec_down_d_k3_pmcgx"][..];
+    let d_g = &["ptr_group", "dec_fc1_k3_pmcgx", "dec_down_d_k3_pmcgx"][..];
+    for (spec, m, want) in [
+        (("picked_trellis_decode:max_rows", 4), 4u64, s_g),
+        (("picked_trellis_decode:max_rows", 4), 5, &[][..]),
+        (("picked_trellis_decode:max_rows", 12), 12, s_g),
+        (("picked_trellis_decode:group_min_rows", 2), 2, s_g),
+        (("picked_trellis_decode:group_min_rows", 9), 8, s_u),
+        (("picked_trellis_decode:dual_ob_min_rows", 1), 1, d_u),
+        (("picked_trellis_decode:dual_ob_min_rows", 2), 2, d_u),
+        (("picked_trellis_decode:dual_ob_min_rows", 2), 4, d_g),
+    ] {
+        let dev = dev_knobs(&[spec]);
+        assert_eq!(
+            plan_entries(&lower(&g, 0, &[(Rows, m)], &dev).unwrap()),
+            want
+        );
+    }
 }
 
 #[test]
