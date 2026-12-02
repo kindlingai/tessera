@@ -610,7 +610,7 @@ static __device__ __forceinline__ void ptr_store_mx8_direct(u32* g_tile, u8* sm_
 #endif
 static __device__ __forceinline__ bool ptr_prep_tile(
     const u32* meta, u32 rows, u32 k, u32 count, u32 repeat, u32 bm, u32& c0, u32& t, u32& max_t, u32& b, u32& nr, u32* sm_rids) {
-    t = blockIdx.x; c0 = blockIdx.y;
+    c0 = blockIdx.x; t = blockIdx.y;
     if (c0 >= (k >> 7u) || t >= meta[0]) return false;
     max_t = min(rows, (rows / bm) + count + 1u);
     const u32 *tiles = meta + 1u, *order = tiles + 3u * max_t;

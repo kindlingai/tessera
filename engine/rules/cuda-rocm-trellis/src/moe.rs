@@ -343,8 +343,8 @@ fn prep_launches(p: &PickedPrep, step: &Step) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
-            across: max_tiles(p.rows, p.count, p.bm),
-            down: p.k / BLOCK,
+            across: p.k / BLOCK,
+            down: max_tiles(p.rows, p.count, p.bm),
             threads: THREADS,
         },
     }]
