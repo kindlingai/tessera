@@ -61,20 +61,20 @@ static __device__ __forceinline__ float2 gqa_f16x2_to_f32x2(u32 h2) {
     return out;
 }
 
-static __device__ __forceinline__ uint4 gqa_fp8_unpack8_f16(uint2 r) {
-    return make_uint4(
-        attn_e4m3_f16x2(u16(r.x)), attn_e4m3_f16x2(u16(r.x >> 16u)),
-        attn_e4m3_f16x2(u16(r.y)), attn_e4m3_f16x2(u16(r.y >> 16u)));
-}
-
 static __device__ __forceinline__ u32 gqa_e4m3x2_bf16x2(u16 pair) {
     float2 f = gqa_f16x2_to_f32x2(attn_e4m3_f16x2(pair));
     return attn_pack2<true>(f.x, f.y);
 }
 
+static __device__ __forceinline__ uint4 gqa_fp8_unpack8_bf16(uint2 r) {
+    return make_uint4(
+        gqa_e4m3x2_bf16x2(u16(r.x)), gqa_e4m3x2_bf16x2(u16(r.x >> 16u)),
+        gqa_e4m3x2_bf16x2(u16(r.y)), gqa_e4m3x2_bf16x2(u16(r.y >> 16u)));
+}
+
 struct alignas(16) gqa256_fp8_smem {
     union {
-        u16 v_f16[32][256];
+        u16 v_bf16[32][256];
         float s[16][4][32];
     } sv;
     u8 k_u8[32][256];
@@ -184,7 +184,7 @@ static __device__ __forceinline__ void gqa_fp8_softmax_row(
     float om = sm.m[tk], nm = gqa_fmax(om, tmax);
     float p0 = (FULL || ok0) ? gqa_exp2(x0 - nm) : 0.0f;
     float p1 = (FULL || ok1) ? gqa_exp2(x1 - nm) : 0.0f;
-    sm.p16[tk][l16] = attn_pack2<false>(p0, p1);
+    sm.p16[tk][l16] = attn_pack2<true>(p0, p1);
     float ps = p0 + p1;
     ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
     ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
@@ -437,17 +437,17 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         __syncwarp();
         asm volatile("" ::: "memory");
         u32 sw_v0 = ((l16 << 1u) ^ (tk & 7u)) << 3u;
-        *reinterpret_cast<uint4*>(&sm.sv.v_f16[tk][sw_v0]) =
-            gqa_fp8_unpack8_f16(make_uint2(vr[0].x, vr[0].y));
-        *reinterpret_cast<uint4*>(&sm.sv.v_f16[tk][sw_v0 ^ 8u]) =
-            gqa_fp8_unpack8_f16(make_uint2(vr[0].z, vr[0].w));
-        *reinterpret_cast<uint4*>(&sm.sv.v_f16[tk + 16u][sw_v0]) =
-            gqa_fp8_unpack8_f16(make_uint2(vr[1].x, vr[1].y));
-        *reinterpret_cast<uint4*>(&sm.sv.v_f16[tk + 16u][sw_v0 ^ 8u]) =
-            gqa_fp8_unpack8_f16(make_uint2(vr[1].z, vr[1].w));
+        *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0]) =
+            gqa_fp8_unpack8_bf16(make_uint2(vr[0].x, vr[0].y));
+        *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk][sw_v0 ^ 8u]) =
+            gqa_fp8_unpack8_bf16(make_uint2(vr[0].z, vr[0].w));
+        *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0]) =
+            gqa_fp8_unpack8_bf16(make_uint2(vr[1].x, vr[1].y));
+        *reinterpret_cast<uint4*>(&sm.sv.v_bf16[tk + 16u][sw_v0 ^ 8u]) =
+            gqa_fp8_unpack8_bf16(make_uint2(vr[1].z, vr[1].w));
         prim::block_sync();
 
-        // Stage 3: LDG V[nxt] and PV FP32 MMA.
+        // Stage 3: LDG V[nxt] and PV BF16->FP32 MMA.
         if (has_nxt) {
             gqa_fp8_load_u4(
                 v_ptr, v_host, sm.row_off[slot_nxt], next_vmask, next_hmask, tk, l16, vr);
@@ -464,14 +464,14 @@ static __device__ __forceinline__ void gqa256_fp8_body(
             };
             u32 vr_i = (ks << 4u) + vr_sub;
             u32 bv0[4], bv2[4];
-            attn_ldm_x4_t(bv0, &sm.sv.v_f16[vr_i][v_sw0]);
-            attn_ldm_x4_t(bv2, &sm.sv.v_f16[vr_i][v_sw0 ^ 16u]);
+            attn_ldm_x4_t(bv0, &sm.sv.v_bf16[vr_i][v_sw0]);
+            attn_ldm_x4_t(bv2, &sm.sv.v_bf16[vr_i][v_sw0 ^ 16u]);
             u32 b0[2] = {bv0[0], bv0[1]}, b1[2] = {bv0[2], bv0[3]};
             u32 b2[2] = {bv2[0], bv2[1]}, b3[2] = {bv2[2], bv2[3]};
-            attn_mma<false>(acc[0], ap, b0);
-            attn_mma<false>(acc[1], ap, b1);
-            attn_mma<false>(acc[2], ap, b2);
-            attn_mma<false>(acc[3], ap, b3);
+            attn_mma<true>(acc[0], ap, b0);
+            attn_mma<true>(acc[1], ap, b1);
+            attn_mma<true>(acc[2], ap, b2);
+            attn_mma<true>(acc[3], ap, b3);
         }
         if (!has_nxt) break;
         attn_cp_wait0();
