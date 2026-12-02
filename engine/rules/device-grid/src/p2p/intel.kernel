@@ -1,63 +1,32 @@
 #pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable
 #pragma OPENCL EXTENSION cl_khr_int64_extended_atomics : enable
 
-#define MAX_RANKS 8u
-#define MAX_FLOATS (4u << 20)
-#define H16_MAX_FLOATS ((8u << 20) - 16u)
-#define FP8_MAX_FLOATS (14u << 20)
-#define MAX_BYTES ((ulong)MAX_FLOATS * 4ul)
-#define FP8_SCALE_OFF ((ulong)FP8_MAX_FLOATS)
-#define FP8_TAIL_OFF (FP8_SCALE_OFF + (ulong)(FP8_MAX_FLOATS / 16u) * 2ul)
-#define SLOT_BYTES (MAX_BYTES + 4096ul)
-#define RING 4u
-#define CNT_STRIDE (MAX_RANKS + 2u)
-#define STATUS_TIMEOUT 4u
+#define P2P_INTEL 1
+#define P2P_FN static inline
+#define P2P_NOINLINE static inline
+#define P2P_GLOBAL __global
+#define P2P_CAST(T, x) ((T)(x))
 
 #define WIRE_F32 0u
 #define WIRE_BF16 1u
 #define WIRE_FP16 2u
 #define WIRE_FP8 3u
+#define STATUS_TIMEOUT 4u
 
 typedef struct {
     uint4 q;
     ushort s;
 } Fp8Blk;
 
-static inline ulong slot_off(ulong seq, uint src, uint nr) {
-    return ((seq & 1ul) * (ulong)nr + (ulong)src) * SLOT_BYTES;
-}
-
-static inline __global ulong* tail_of(ulong area, ulong seq, uint src, uint nr) {
-    return (__global ulong*)(area + slot_off(seq, src, nr) + MAX_BYTES);
-}
-
-static inline __global ulong* size_of(ulong area, ulong seq, uint src, uint nr) {
-    return tail_of(area, seq, src, nr) + 1;
-}
-
-static inline __global ulong* ag_tail_of(ulong area, ulong seq, uint src, uint nr) {
-    return tail_of(area, seq, src, nr) + 2;
-}
-
-static inline __global ulong* ack_of(ulong area, uint nr, uint peer) {
-    // One 64-byte cache line per peer avoids PCIe false sharing.
-    return (__global ulong*)(area + 2ul * (ulong)nr * SLOT_BYTES) + peer * 8u;
-}
-
-static inline uint chunk_floats(const uint wire) {
-    if (wire == WIRE_FP8) return FP8_MAX_FLOATS;
-    if (wire != WIRE_F32) return H16_MAX_FLOATS;
-    return MAX_FLOATS;
-}
-
-static inline uint tail_base(uint n, const uint wire) {
-    return (wire == WIRE_FP8) ? ((n / 16u) * 16u) : ((n / 4u) * 4u);
-}
-
-static inline __global float* tail_floats(ulong slot_ptr, uint base, const uint wire) {
-    if (wire == WIRE_FP8) return (__global float*)(slot_ptr + FP8_TAIL_OFF);
-    return (__global float*)(slot_ptr + (ulong)base * (wire == WIRE_F32 ? 4ul : 2ul));
-}
+static inline float4 f4_zero(void) { return (float4)(0.0f); }
+static inline uint4 u4_of(uint a, uint b, uint c, uint d) { return (uint4)(a, b, c, d); }
+static inline float4 add4(float4 a, float4 b) { return a + b; }
+static inline uint lane_tid(void) { return (uint)get_local_id(0); }
+static inline uint lane_nt(void) { return (uint)get_local_size(0); }
+static inline uint group_bid(void) { return (uint)get_group_id(0); }
+static inline uint group_blocks(void) { return (uint)get_num_groups(0); }
+static inline bool is_leader_block(void) { return get_group_id(0) == 0u; }
+static inline bool is_leader_thread(void) { return get_local_id(0) == 0u; }
 
 static inline void fence_rel(bool sys) {
     atomic_work_item_fence(
@@ -105,6 +74,15 @@ static inline void cas_fault(__global uint* fault, uint code) {
         memory_order_relaxed,
         memory_scope_device);
 }
+
+static inline float load_fresh_f32(__global const float* p) { return *p; }
+static inline float4 load_fresh_f4(__global const float* p) { return *((__global const float4*)p); }
+static inline ushort load_fresh_u16(__global const ushort* p) { return *p; }
+static inline uint4 load_u4_at(ulong addr, uint idx) { return ((__global const uint4*)addr)[idx]; }
+static inline ushort load_u16_at(ulong addr, uint idx) { return ((__global const ushort*)addr)[idx]; }
+static inline void store_u2_at(ulong addr, uint j, uint2 v) { ((__global uint2*)addr)[j] = v; }
+static inline void store_u4_at(ulong addr, uint idx, uint4 v) { ((__global uint4*)addr)[idx] = v; }
+static inline void store_u16_at(ulong addr, uint idx, ushort v) { ((__global ushort*)addr)[idx] = v; }
 
 static inline uint to_bf16_one(float x) {
     uint b = as_uint(x);
@@ -168,6 +146,9 @@ static inline float from_fp16(ushort h) {
     if (exp == 31u) return as_float(sign | 0x7f800000u | (mant << 13));
     return as_float(sign | ((exp + 112u) << 23) | (mant << 13));
 }
+
+static inline float from_bf16_u16(ushort h) { return as_float((uint)h << 16); }
+static inline float from_fp16_u16(ushort h) { return from_fp16(h); }
 
 static inline uint2 pack_fp16x4(float4 v) {
     uint lo = to_fp16_one(v.x) | (to_fp16_one(v.y) << 16);
@@ -255,7 +236,7 @@ static inline Fp8Blk pack_fp8_blk(float4 v0, float4 v1, float4 v2, float4 v3) {
     return blk;
 }
 
-static inline void unpack_fp8_blk(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {
+static inline void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {
     float s = as_float((uint)blk.s << 16);
     *v0 = from_e4m3x4(blk.q.x) * s;
     *v1 = from_e4m3x4(blk.q.y) * s;
@@ -263,18 +244,8 @@ static inline void unpack_fp8_blk(Fp8Blk blk, float4* v0, float4* v1, float4* v2
     *v3 = from_e4m3x4(blk.q.w) * s;
 }
 
-static inline uint2 pack_wire4(float4 v, const uint wire) {
-    return (wire == WIRE_BF16) ? pack_bf16x4(v) : pack_fp16x4(v);
-}
-
-static inline float4 unpack_wire4(uint2 p, const uint wire) {
-    return (wire == WIRE_BF16) ? unpack_bf16x4(p) : unpack_fp16x4(p);
-}
-
-static inline float4 round_wire4(float4 v, const uint wire) {
-    if (wire == WIRE_BF16) return unpack_bf16x4(pack_bf16x4(v));
-    if (wire == WIRE_FP16) return unpack_fp16x4(pack_fp16x4(v));
-    return v;
+static inline void round_fp8_ptr(float4* v0, float4* v1, float4* v2, float4* v3) {
+    unpack_fp8_ptr(pack_fp8_blk(*v0, *v1, *v2, *v3), v0, v1, v2, v3);
 }
 
 static inline float round_wire(float v, const uint wire) {
@@ -296,56 +267,19 @@ static inline void store_out4(__global float* p, uint j, float4 v, bool aligned)
     vstore4(v, j, p);
 }
 
-static inline void load_blk4(
-    __global const float* p, uint b, bool al,
-    float4* v0, float4* v1, float4* v2, float4* v3) {
-    uint j = b << 2;
-    *v0 = load_vec4(p, j, al);
-    *v1 = load_vec4(p, j + 1u, al);
-    *v2 = load_vec4(p, j + 2u, al);
-    *v3 = load_vec4(p, j + 3u, al);
-}
-
-static inline void store_blk4(
-    __global float* p, uint b, bool al,
-    float4 v0, float4 v1, float4 v2, float4 v3) {
-    uint j = b << 2;
-    store_out4(p, j, v0, al);
-    store_out4(p, j + 1u, v1, al);
-    store_out4(p, j + 2u, v2, al);
-    store_out4(p, j + 3u, v3, al);
-}
-
-static inline Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
-    Fp8Blk blk;
-    blk.q = ((__global const uint4*)slot_ptr)[b];
-    blk.s = ((__global const ushort*)(slot_ptr + FP8_SCALE_OFF))[b];
-    return blk;
-}
-
-static inline void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
-    ((__global uint4*)remote)[b] = blk.q;
-    ((__global ushort*)(remote + FP8_SCALE_OFF))[b] = blk.s;
-}
-
-static inline void store_fp8_pair(ulong remote, uint p, Fp8Blk b0, Fp8Blk b1) {
-    ((__global uint4*)remote)[p << 1] = b0.q;
-    ((__global uint4*)remote)[(p << 1) + 1u] = b1.q;
-    // Pack two scales per uint into one 64-byte line.
-    ((__global uint*)(remote + FP8_SCALE_OFF))[p] = (uint)b0.s | ((uint)b1.s << 16);
-}
-
 static inline float4 load_peer4(ulong slot_ptr, uint j, const uint wire) {
-    if (wire == WIRE_BF16 || wire == WIRE_FP16) {
-        uint2 p = ((__global const uint2*)slot_ptr)[j];
-        return unpack_wire4(p, wire);
-    }
+    if (wire == WIRE_BF16) return unpack_bf16x4(((__global const uint2*)slot_ptr)[j]);
+    if (wire == WIRE_FP16) return unpack_fp16x4(((__global const uint2*)slot_ptr)[j]);
     return ((__global const float4*)slot_ptr)[j];
 }
 
 static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire) {
-    if (wire == WIRE_BF16 || wire == WIRE_FP16) {
-        ((__global uint2*)slot_ptr)[j] = pack_wire4(v, wire);
+    if (wire == WIRE_BF16) {
+        ((__global uint2*)slot_ptr)[j] = pack_bf16x4(v);
+        return;
+    }
+    if (wire == WIRE_FP16) {
+        ((__global uint2*)slot_ptr)[j] = pack_fp16x4(v);
         return;
     }
     ((__global float4*)slot_ptr)[j] = v;
@@ -391,536 +325,15 @@ static inline bool last_cta(__global uint* cnt, __local int* is_last, bool sys) 
     return *is_last != 0;
 }
 
-static inline __global ulong* barrier_gen(__global uint* counters, ulong seq, uint k) {
-    __global ulong* base = (__global ulong*)(counters + RING * CNT_STRIDE);
-    return base + (uint)(seq & (RING - 1u)) * MAX_RANKS + k;
-}
-
-static inline void local_grid_barrier(__global uint* bar, __global ulong* gen, ulong seq) {
-    if (get_num_groups(0) <= 1u) return;
-    work_group_barrier(CLK_GLOBAL_MEM_FENCE);
+static inline bool p2p_begin(
+    __global uint* fault, __global ulong* seq_ptr, ulong* base_seq,
+    __local int* stop, __local ulong* sh_seq) {
     if (get_local_id(0) == 0u) {
-        uint prev = atomic_fetch_add_explicit(
-            (__global atomic_uint*)bar, 1u, memory_order_acq_rel, memory_scope_device);
-        if (prev + 1u == (uint)get_num_groups(0)) {
-            atomic_store_explicit(
-                (__global atomic_uint*)bar, 0u, memory_order_relaxed, memory_scope_device);
-            atomic_store_explicit(
-                (__global atomic_ulong*)gen, seq, memory_order_release, memory_scope_device);
-        } else {
-            while (atomic_load_explicit(
-                (__global atomic_ulong*)gen, memory_order_acquire, memory_scope_device) < seq) {
-            }
-        }
+        *stop = (load_fault(fault) != 0u) ? 1 : 0;
+        *sh_seq = load_acq_sys(seq_ptr);
     }
-    work_group_barrier(CLK_GLOBAL_MEM_FENCE);
-}
-
-static inline void cta_slice(uint seg_lo, uint seg_hi, uint blocks, uint* lo, uint* hi, const uint wire) {
-    uint len = seg_hi - seg_lo;
-    uint al = (wire == WIRE_FP8)
-        ? ((len >= blocks * 128u) ? 128u : ((len >= blocks * 8u) ? 8u : 4u))
-        : 2u;
-    uint per = ((len + blocks - 1u) / blocks + (al - 1u)) & ~(al - 1u);
-    uint l = seg_lo + (uint)get_group_id(0) * per;
-    uint h = l + per;
-    *lo = l > seg_hi ? seg_hi : l;
-    *hi = h > seg_hi ? seg_hi : h;
-}
-
-static inline void chunk_slice(uint n, uint blocks, uint* vec4s, uint* lo4, uint* hi4, const uint wire) {
-    uint v = (wire == WIRE_FP8) ? ((n / 16u) * 4u) : (n / 4u);
-    *vec4s = v;
-    if (wire == WIRE_FP8) {
-        cta_slice(0u, v, blocks, lo4, hi4, wire);
-    } else {
-        uint per = (v + blocks - 1u) / blocks;
-        uint l = min((uint)get_group_id(0) * per, v);
-        *lo4 = l;
-        *hi4 = min(l + per, v);
-    }
-}
-
-static inline void write_slice(
-    ulong area, ulong seq, uint me, uint nr, __global const float* src,
-    uint n, uint lo4, uint hi4, bool aligned, const uint wire) {
-    ulong dst = area + slot_off(seq, me, nr);
-    uint tid = (uint)get_local_id(0);
-    uint nt = (uint)get_local_size(0);
-    if (wire == WIRE_FP8) {
-        uint b0 = lo4 >> 2, b1 = hi4 >> 2;
-        if ((b0 & 1u) != 0u && b0 < b1) {
-            if (tid == 0u) {
-                float4 v0, v1, v2, v3;
-                load_blk4(src, b0, aligned, &v0, &v1, &v2, &v3);
-                store_fp8_blk(dst, b0, pack_fp8_blk(v0, v1, v2, v3));
-            }
-            b0++;
-        }
-        uint p0 = b0 >> 1, p1 = b1 >> 1;
-        for (uint p = p0 + tid; p < p1; p += nt) {
-            float4 v0, v1, v2, v3;
-            load_blk4(src, p << 1, aligned, &v0, &v1, &v2, &v3);
-            Fp8Blk f0 = pack_fp8_blk(v0, v1, v2, v3);
-            load_blk4(src, (p << 1) + 1u, aligned, &v0, &v1, &v2, &v3);
-            Fp8Blk f1 = pack_fp8_blk(v0, v1, v2, v3);
-            store_fp8_pair(dst, p, f0, f1);
-        }
-        if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
-            float4 v0, v1, v2, v3;
-            load_blk4(src, b1 - 1u, aligned, &v0, &v1, &v2, &v3);
-            store_fp8_blk(dst, b1 - 1u, pack_fp8_blk(v0, v1, v2, v3));
-        }
-    } else if (wire != WIRE_F32) {
-        uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
-        uint p1 = hi4 & ~1u;
-        if (lo4 < hi4 && (lo4 & 1u) != 0u && tid == 0u) {
-            store_peer4(dst, lo4, load_vec4(src, lo4, aligned), wire);
-        }
-        for (uint q = (p0 >> 1) + tid; q < (p1 >> 1); q += nt) {
-            uint j = q << 1;
-            uint2 a = pack_wire4(load_vec4(src, j, aligned), wire);
-            uint2 b = pack_wire4(load_vec4(src, j + 1u, aligned), wire);
-            ((__global uint4*)dst)[q] = (uint4)(a.x, a.y, b.x, b.y);
-        }
-        if (p1 < hi4 && p1 >= p0 && tid == 0u) {
-            store_peer4(dst, p1, load_vec4(src, p1, aligned), wire);
-        }
-    } else {
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            store_peer4(dst, j, load_vec4(src, j, aligned), wire);
-        }
-    }
-    if (get_group_id(0) == 0u) {
-        uint base = tail_base(n, wire);
-        if (tid < n - base) {
-            tail_floats(dst, base, wire)[tid] = round_wire(src[base + tid], wire);
-        }
-    }
-}
-
-static inline void sum_mask(
-    ulong mine, ulong seq, uint me, uint nr, uint mask, bool init,
-    __global const float* src, __global float* dst, uint n, uint lo4, uint hi4,
-    bool aligned_src, bool aligned_dst, const uint wire) {
-    uint tid = (uint)get_local_id(0);
-    uint nt = (uint)get_local_size(0);
-    if (wire == WIRE_FP8) {
-        for (uint b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
-            float4 a0, a1, a2, a3, v0, v1, v2, v3;
-            if (init) {
-                a0 = (float4)(0.0f); a1 = a0; a2 = a0; a3 = a0;
-            } else {
-                load_blk4(dst, b, aligned_dst, &a0, &a1, &a2, &a3);
-            }
-            for (uint r = 0u; r < nr; r++) {
-                if (r == me) {
-                    if (!init) continue;
-                    load_blk4(src, b, aligned_src, &v0, &v1, &v2, &v3);
-                    unpack_fp8_blk(pack_fp8_blk(v0, v1, v2, v3), &v0, &v1, &v2, &v3);
-                } else if (mask & (1u << r)) {
-                    unpack_fp8_blk(load_fp8_blk(mine + slot_off(seq, r, nr), b), &v0, &v1, &v2, &v3);
-                } else {
-                    continue;
-                }
-                a0 += v0; a1 += v1; a2 += v2; a3 += v3;
-            }
-            store_blk4(dst, b, aligned_dst, a0, a1, a2, a3);
-        }
-    } else {
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            float4 acc = init ? (float4)(0.0f) : load_vec4(dst, j, aligned_dst);
-            for (uint r = 0u; r < nr; r++) {
-                if (r == me) {
-                    if (init) acc += round_wire4(load_vec4(src, j, aligned_src), wire);
-                } else if (mask & (1u << r)) {
-                    acc += load_peer4(mine + slot_off(seq, r, nr), j, wire);
-                }
-            }
-            store_out4(dst, j, acc, aligned_dst);
-        }
-    }
-    if (get_group_id(0) == 0u) {
-        uint base = tail_base(n, wire);
-        if (tid < n - base) {
-            uint idx = base + tid;
-            float acc = init ? 0.0f : dst[idx];
-            for (uint r = 0u; r < nr; r++) {
-                if (r == me) {
-                    if (init) acc += round_wire(src[idx], wire);
-                } else if (mask & (1u << r)) {
-                    acc += tail_floats(mine + slot_off(seq, r, nr), base, wire)[tid];
-                }
-            }
-            dst[idx] = acc;
-        }
-    }
-}
-
-static inline Fp8Blk add_fp8_one(
-    ulong peer, __global const float* in_ptr, uint b, bool aligned_in, bool round_in,
-    float4* s0, float4* s1, float4* s2, float4* s3) {
-    float4 a0, a1, a2, a3, b0, b1, b2, b3;
-    load_blk4(in_ptr, b, aligned_in, &a0, &a1, &a2, &a3);
-    if (round_in) unpack_fp8_blk(pack_fp8_blk(a0, a1, a2, a3), &a0, &a1, &a2, &a3);
-    unpack_fp8_blk(load_fp8_blk(peer, b), &b0, &b1, &b2, &b3);
-    *s0 = a0 + b0; *s1 = a1 + b1; *s2 = a2 + b2; *s3 = a3 + b3;
-    return pack_fp8_blk(*s0, *s1, *s2, *s3);
-}
-
-static inline void add_pair(
-    ulong dst_area, ulong mine, ulong seq, uint me, uint prev, uint nr,
-    __global const float* in_ptr, __global float* dst_buf, uint n, uint lo4, uint hi4,
-    bool aligned_in, bool aligned_dst, bool round_in, bool write_remote, const uint wire) {
-    ulong remote = write_remote ? (dst_area + slot_off(seq, me, nr)) : 0ul;
-    ulong peer = mine + slot_off(seq, prev, nr);
-    uint tid = (uint)get_local_id(0);
-    uint nt = (uint)get_local_size(0);
-    if (wire == WIRE_FP8) {
-        uint b0 = lo4 >> 2, b1 = hi4 >> 2;
-        if (!write_remote) {
-            for (uint b = b0 + tid; b < b1; b += nt) {
-                float4 a0, a1, a2, a3, b_0, b_1, b_2, b_3;
-                load_blk4(in_ptr, b, aligned_in, &a0, &a1, &a2, &a3);
-                if (round_in) unpack_fp8_blk(pack_fp8_blk(a0, a1, a2, a3), &a0, &a1, &a2, &a3);
-                unpack_fp8_blk(load_fp8_blk(peer, b), &b_0, &b_1, &b_2, &b_3);
-                store_blk4(dst_buf, b, aligned_dst, a0 + b_0, a1 + b_1, a2 + b_2, a3 + b_3);
-            }
-        } else {
-            if ((b0 & 1u) != 0u && b0 < b1) {
-                if (tid == 0u) {
-                    float4 s0, s1, s2, s3;
-                    Fp8Blk f = add_fp8_one(peer, in_ptr, b0, aligned_in, round_in, &s0, &s1, &s2, &s3);
-                    store_fp8_blk(remote, b0, f);
-                    unpack_fp8_blk(f, &s0, &s1, &s2, &s3);
-                    store_blk4(dst_buf, b0, aligned_dst, s0, s1, s2, s3);
-                }
-                b0++;
-            }
-            uint p0 = b0 >> 1, p1 = b1 >> 1;
-            for (uint p = p0 + tid; p < p1; p += nt) {
-                float4 s0, s1, s2, s3;
-                Fp8Blk f0 = add_fp8_one(peer, in_ptr, p << 1, aligned_in, round_in, &s0, &s1, &s2, &s3);
-                Fp8Blk f1 = add_fp8_one(peer, in_ptr, (p << 1) + 1u, aligned_in, round_in, &s0, &s1, &s2, &s3);
-                store_fp8_pair(remote, p, f0, f1);
-                unpack_fp8_blk(f0, &s0, &s1, &s2, &s3);
-                store_blk4(dst_buf, p << 1, aligned_dst, s0, s1, s2, s3);
-                unpack_fp8_blk(f1, &s0, &s1, &s2, &s3);
-                store_blk4(dst_buf, (p << 1) + 1u, aligned_dst, s0, s1, s2, s3);
-            }
-            if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
-                float4 s0, s1, s2, s3;
-                Fp8Blk f = add_fp8_one(peer, in_ptr, b1 - 1u, aligned_in, round_in, &s0, &s1, &s2, &s3);
-                store_fp8_blk(remote, b1 - 1u, f);
-                unpack_fp8_blk(f, &s0, &s1, &s2, &s3);
-                store_blk4(dst_buf, b1 - 1u, aligned_dst, s0, s1, s2, s3);
-            }
-        }
-    } else if (wire != WIRE_F32) {
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            float4 s = round_wire4(load_vec4(in_ptr, j, aligned_in), wire) + load_peer4(peer, j, wire);
-            if (write_remote) {
-                uint2 w = pack_wire4(s, wire);
-                ((__global uint2*)remote)[j] = w;
-                s = unpack_wire4(w, wire);
-            }
-            store_out4(dst_buf, j, s, aligned_dst);
-        }
-    } else {
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            float4 s = load_vec4(in_ptr, j, aligned_in) + load_peer4(peer, j, wire);
-            if (write_remote) store_peer4(remote, j, s, wire);
-            store_out4(dst_buf, j, s, aligned_dst);
-        }
-    }
-    if (get_group_id(0) == 0u) {
-        uint base = tail_base(n, wire);
-        if (tid < n - base) {
-            uint idx = base + tid;
-            float s = round_wire(in_ptr[idx], wire) + tail_floats(peer, base, wire)[tid];
-            if (write_remote) {
-                s = round_wire(s, wire);
-                tail_floats(remote, base, wire)[tid] = s;
-            }
-            dst_buf[idx] = s;
-        }
-    }
-}
-
-static inline bool exchange_all(
-    __global const ulong* areas, __global uint* ci, ulong mine, ulong seq, uint me, uint nr,
-    uint sched, bool pow2, __global const float* src, uint n, uint lo4, uint hi4,
-    bool aligned_src, ulong meta, ulong max_spins, __global uint* fault,
-    __local int* stop, __local int* sh_last, ulong peer_stride, const uint wire) {
-    if (sched == 0u) {
-        for (uint k = 1u; k < nr; k++) {
-            uint peer = (me + k) % nr;
-            if (!spin_ge(ack_of(mine, nr, peer), seq - 2ul, max_spins, fault, stop)) return false;
-        }
-        for (uint k = 1u; k < nr; k++) {
-            uint peer = (me + k) % nr;
-            __global const float* ps = peer_stride == 0ul ? src : (src + (ulong)peer * peer_stride);
-            bool al = peer_stride == 0ul ? aligned_src : ((((ulong)ps) & 15ul) == 0ul);
-            write_slice(areas[peer], seq, me, nr, ps, n, lo4, hi4, al, wire);
-        }
-        if (last_cta(ci + 0, sh_last, true) && get_local_id(0) == 0u) {
-            for (uint k = 1u; k < nr; k++) {
-                uint peer = (me + k) % nr;
-                if (meta != 0ul) store_rel_sys(size_of(areas[peer], seq, me, nr), meta);
-                store_rel_sys(tail_of(areas[peer], seq, me, nr), seq);
-            }
-        }
-        for (uint k = 1u; k < nr; k++) {
-            uint peer = (me + nr - k) % nr;
-            if (!spin_ge(tail_of(mine, seq, peer, nr), seq, max_spins, fault, stop)) return false;
-        }
-        return true;
-    }
-    for (uint k = 1u; k < nr; k++) {
-        uint dst = pow2 ? (me ^ k) : (me + k) % nr;
-        uint peer = pow2 ? (me ^ k) : (me + nr - k) % nr;
-        if (!spin_ge(ack_of(mine, nr, dst), seq - 2ul, max_spins, fault, stop)) return false;
-        __global const float* ps = peer_stride == 0ul ? src : (src + (ulong)dst * peer_stride);
-        bool al = peer_stride == 0ul ? aligned_src : ((((ulong)ps) & 15ul) == 0ul);
-        write_slice(areas[dst], seq, me, nr, ps, n, lo4, hi4, al, wire);
-        if (last_cta(ci + 2u + k, sh_last, true) && get_local_id(0) == 0u) {
-            if (meta != 0ul) store_rel_sys(size_of(areas[dst], seq, me, nr), meta);
-            store_rel_sys(tail_of(areas[dst], seq, me, nr), seq);
-        }
-        if (!spin_ge(tail_of(mine, seq, peer, nr), seq, max_spins, fault, stop)) return false;
-    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (*stop != 0) return false;
+    *base_seq = *sh_seq;
     return true;
 }
-
-static inline void finish_chunk(
-    __global const ulong* areas, __global uint* ci, __global ulong* seq_ptr,
-    ulong seq, uint me, uint nr, bool is_last_chunk, __local int* sh_last) {
-    if (last_cta(ci + 1, sh_last, false) && get_local_id(0) == 0u) {
-        if (is_last_chunk) {
-            store_rel_sys(seq_ptr, seq + 1ul);
-        }
-        for (uint k = 1u; k < nr; k++) {
-            uint peer = (me + k) % nr;
-            store_rel_sys(ack_of(areas[peer], nr, me), seq);
-        }
-    }
-}
-
-static inline bool sync_peer(
-    __global uint* cnt, __global ulong* remote_flag, __global const ulong* local_flag,
-    ulong seq, ulong max_spins, __global uint* fault, __local int* stop, __local int* sh_last) {
-    if (last_cta(cnt, sh_last, true) && get_local_id(0) == 0u) {
-        store_rel_sys(remote_flag, seq);
-    }
-    return spin_ge(local_flag, seq, max_spins, fault, stop);
-}
-
-static inline void ag_copy(
-    ulong remote, ulong peer, __global float* dst, uint lo4, uint hi4,
-    bool aligned_dst, bool write_remote, bool write_dst, const uint wire) {
-    uint tid = (uint)get_local_id(0);
-    uint nt = (uint)get_local_size(0);
-    if (wire == WIRE_FP8) {
-        uint b0 = lo4 >> 2, b1 = hi4 >> 2;
-        if (!write_remote) {
-            for (uint b = b0 + tid; b < b1; b += nt) {
-                Fp8Blk blk = load_fp8_blk(peer, b);
-                if (write_dst) {
-                    float4 v0, v1, v2, v3;
-                    unpack_fp8_blk(blk, &v0, &v1, &v2, &v3);
-                    store_blk4(dst, b, aligned_dst, v0, v1, v2, v3);
-                }
-            }
-        } else {
-            if ((b0 & 1u) != 0u && b0 < b1) {
-                if (tid == 0u) {
-                    Fp8Blk blk = load_fp8_blk(peer, b0);
-                    store_fp8_blk(remote, b0, blk);
-                    if (write_dst) {
-                        float4 v0, v1, v2, v3;
-                        unpack_fp8_blk(blk, &v0, &v1, &v2, &v3);
-                        store_blk4(dst, b0, aligned_dst, v0, v1, v2, v3);
-                    }
-                }
-                b0++;
-            }
-            uint p0 = b0 >> 1, p1 = b1 >> 1;
-            for (uint p = p0 + tid; p < p1; p += nt) {
-                Fp8Blk f0 = load_fp8_blk(peer, p << 1);
-                Fp8Blk f1 = load_fp8_blk(peer, (p << 1) + 1u);
-                store_fp8_pair(remote, p, f0, f1);
-                if (write_dst) {
-                    float4 v0, v1, v2, v3;
-                    unpack_fp8_blk(f0, &v0, &v1, &v2, &v3);
-                    store_blk4(dst, p << 1, aligned_dst, v0, v1, v2, v3);
-                    unpack_fp8_blk(f1, &v0, &v1, &v2, &v3);
-                    store_blk4(dst, (p << 1) + 1u, aligned_dst, v0, v1, v2, v3);
-                }
-            }
-            if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u) {
-                Fp8Blk blk = load_fp8_blk(peer, b1 - 1u);
-                store_fp8_blk(remote, b1 - 1u, blk);
-                if (write_dst) {
-                    float4 v0, v1, v2, v3;
-                    unpack_fp8_blk(blk, &v0, &v1, &v2, &v3);
-                    store_blk4(dst, b1 - 1u, aligned_dst, v0, v1, v2, v3);
-                }
-            }
-        }
-    } else if (wire != WIRE_F32) {
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            uint2 raw = ((__global const uint2*)peer)[j];
-            if (write_remote) ((__global uint2*)remote)[j] = raw;
-            if (write_dst) store_out4(dst, j, unpack_wire4(raw, wire), aligned_dst);
-        }
-    } else {
-        for (uint j = lo4 + tid; j < hi4; j += nt) {
-            float4 v = ((__global const float4*)peer)[j];
-            if (write_remote) ((__global float4*)remote)[j] = v;
-            if (write_dst) store_out4(dst, j, v, aligned_dst);
-        }
-    }
-}
-
-static inline bool rs_ag_4(
-    __global const ulong* areas, __global uint* ci, ulong mine, ulong seq, uint me, uint nr,
-    __global const float* src, __global float* dst_buf, uint n, uint vec4s, uint blocks,
-    bool aligned_src, bool aligned_dst, ulong max_spins, __global uint* fault,
-    __local int* stop, __local int* sh_last, const uint wire) {
-    uint al = (wire == WIRE_FP8) ? ((vec4s >= 512u) ? 128u : ((vec4s >= 32u) ? 8u : 4u)) : 2u;
-    uint mask = ~(al - 1u);
-    uint mid = (vec4s >> 1u) & mask;
-    uint q0 = 0u;
-    uint q1 = (mid >> 1u) & mask;
-    uint q2 = mid;
-    uint q3 = mid + (((vec4s - mid) >> 1u) & mask);
-    uint q4 = vec4s;
-
-    bool upper_half = (me & 1u) != 0u;
-    bool upper_q = (me & 2u) != 0u;
-    uint oth_lo = upper_half ? q0 : q2;
-    uint oth_hi = upper_half ? q2 : q4;
-    uint h_lo = upper_half ? q2 : q0;
-    uint h_mid = upper_half ? q3 : q1;
-    uint h_hi = upper_half ? q4 : q2;
-    uint my_lo = upper_q ? h_mid : h_lo;
-    uint my_hi = upper_q ? h_hi : h_mid;
-    uint p1_lo = upper_q ? h_lo : h_mid;
-    uint p1_hi = upper_q ? h_mid : h_hi;
-
-    uint peer0 = me ^ 1u;
-    uint peer1 = me ^ 2u;
-    uint lo, hi;
-    uint tid = (uint)get_local_id(0);
-    uint nt = (uint)get_local_size(0);
-
-    if (!spin_ge(ack_of(mine, nr, peer0), seq - 2ul, max_spins, fault, stop)) return false;
-    cta_slice(oth_lo, oth_hi, blocks, &lo, &hi, wire);
-    write_slice(areas[peer0], seq, me, nr, src, n, lo, hi, aligned_src, wire);
-    if (!sync_peer(ci + 2, tail_of(areas[peer0], seq, me, nr), tail_of(mine, seq, peer0, nr),
-                   seq, max_spins, fault, stop, sh_last)) return false;
-
-    if (!spin_ge(ack_of(mine, nr, peer1), seq - 2ul, max_spins, fault, stop)) return false;
-    cta_slice(p1_lo, p1_hi, blocks, &lo, &hi, wire);
-    ulong rem1 = areas[peer1] + slot_off(seq, me, nr);
-    ulong p0_slot = mine + slot_off(seq, peer0, nr);
-    if (wire == WIRE_FP8) {
-        uint p0 = lo >> 3, p1 = hi >> 3;
-        for (uint p = p0 + tid; p < p1; p += nt) {
-            float4 a0, a1, a2, a3, b0, b1, b2, b3;
-            uint bi0 = p << 1, bi1 = bi0 + 1u;
-            load_blk4(src, bi0, aligned_src, &a0, &a1, &a2, &a3);
-            unpack_fp8_blk(load_fp8_blk(p0_slot, bi0), &b0, &b1, &b2, &b3);
-            Fp8Blk f0 = pack_fp8_blk(a0 + b0, a1 + b1, a2 + b2, a3 + b3);
-            load_blk4(src, bi1, aligned_src, &a0, &a1, &a2, &a3);
-            unpack_fp8_blk(load_fp8_blk(p0_slot, bi1), &b0, &b1, &b2, &b3);
-            Fp8Blk f1 = pack_fp8_blk(a0 + b0, a1 + b1, a2 + b2, a3 + b3);
-            store_fp8_pair(rem1, p, f0, f1);
-        }
-        if (((hi >> 2) & 1u) != 0u && tid == 0u) {
-            uint bi = (hi >> 2) - 1u;
-            float4 a0, a1, a2, a3, b0, b1, b2, b3;
-            load_blk4(src, bi, aligned_src, &a0, &a1, &a2, &a3);
-            unpack_fp8_blk(load_fp8_blk(p0_slot, bi), &b0, &b1, &b2, &b3);
-            store_fp8_blk(rem1, bi, pack_fp8_blk(a0 + b0, a1 + b1, a2 + b2, a3 + b3));
-        }
-    } else {
-        for (uint j = lo + tid; j < hi; j += nt) {
-            float4 s = round_wire4(load_vec4(src, j, aligned_src), wire) + load_peer4(p0_slot, j, wire);
-            store_peer4(rem1, j, s, wire);
-        }
-    }
-    if (!sync_peer(ci + 3, tail_of(areas[peer1], seq, me, nr), tail_of(mine, seq, peer1, nr),
-                   seq, max_spins, fault, stop, sh_last)) return false;
-
-    uint my_c_lo, my_c_hi;
-    cta_slice(my_lo, my_hi, blocks, &my_c_lo, &my_c_hi, wire);
-    ulong self_slot = mine + slot_off(seq, me, nr);
-    ulong p1_slot = mine + slot_off(seq, peer1, nr);
-    if (wire == WIRE_FP8) {
-        uint p0 = my_c_lo >> 3, p1 = my_c_hi >> 3;
-        for (uint p = p0 + tid; p < p1; p += nt) {
-            float4 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3;
-            uint bi0 = p << 1, bi1 = bi0 + 1u;
-            load_blk4(src, bi0, aligned_src, &a0, &a1, &a2, &a3);
-            unpack_fp8_blk(load_fp8_blk(p0_slot, bi0), &b0, &b1, &b2, &b3);
-            unpack_fp8_blk(load_fp8_blk(p1_slot, bi0), &c0, &c1, &c2, &c3);
-            Fp8Blk f0 = pack_fp8_blk(a0 + b0 + c0, a1 + b1 + c1, a2 + b2 + c2, a3 + b3 + c3);
-            load_blk4(src, bi1, aligned_src, &a0, &a1, &a2, &a3);
-            unpack_fp8_blk(load_fp8_blk(p0_slot, bi1), &b0, &b1, &b2, &b3);
-            unpack_fp8_blk(load_fp8_blk(p1_slot, bi1), &c0, &c1, &c2, &c3);
-            Fp8Blk f1 = pack_fp8_blk(a0 + b0 + c0, a1 + b1 + c1, a2 + b2 + c2, a3 + b3 + c3);
-            store_fp8_pair(rem1, p, f0, f1);
-            store_fp8_pair(self_slot, p, f0, f1);
-            unpack_fp8_blk(f0, &a0, &a1, &a2, &a3);
-            store_blk4(dst_buf, bi0, aligned_dst, a0, a1, a2, a3);
-            unpack_fp8_blk(f1, &a0, &a1, &a2, &a3);
-            store_blk4(dst_buf, bi1, aligned_dst, a0, a1, a2, a3);
-        }
-        if (((my_c_hi >> 2) & 1u) != 0u && tid == 0u) {
-            uint bi = (my_c_hi >> 2) - 1u;
-            float4 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3;
-            load_blk4(src, bi, aligned_src, &a0, &a1, &a2, &a3);
-            unpack_fp8_blk(load_fp8_blk(p0_slot, bi), &b0, &b1, &b2, &b3);
-            unpack_fp8_blk(load_fp8_blk(p1_slot, bi), &c0, &c1, &c2, &c3);
-            Fp8Blk f = pack_fp8_blk(a0 + b0 + c0, a1 + b1 + c1, a2 + b2 + c2, a3 + b3 + c3);
-            store_fp8_blk(rem1, bi, f);
-            store_fp8_blk(self_slot, bi, f);
-            unpack_fp8_blk(f, &a0, &a1, &a2, &a3);
-            store_blk4(dst_buf, bi, aligned_dst, a0, a1, a2, a3);
-        }
-    } else {
-        for (uint j = my_c_lo + tid; j < my_c_hi; j += nt) {
-            float4 h = round_wire4(round_wire4(load_vec4(src, j, aligned_src), wire)
-                                   + load_peer4(p0_slot, j, wire), wire);
-            float4 fin = h + load_peer4(p1_slot, j, wire);
-            if (wire != WIRE_F32) {
-                uint2 w = pack_wire4(fin, wire);
-                ((__global uint2*)rem1)[j] = w;
-                fin = unpack_wire4(w, wire);
-            } else {
-                store_peer4(rem1, j, fin, wire);
-            }
-            store_out4(dst_buf, j, fin, aligned_dst);
-        }
-    }
-    if (!sync_peer(ci + 4, ag_tail_of(areas[peer1], seq, me, nr), ag_tail_of(mine, seq, peer1, nr),
-                   seq, max_spins, fault, stop, sh_last)) return false;
-
-    if (wire == WIRE_FP8) {
-        ag_copy(areas[peer0] + slot_off(seq, me, nr), self_slot, dst_buf, my_c_lo, my_c_hi,
-                aligned_dst, true, false, wire);
-    } else {
-        write_slice(areas[peer0], seq, me, nr, dst_buf, n, my_c_lo, my_c_hi, aligned_dst, wire);
-    }
-    cta_slice(p1_lo, p1_hi, blocks, &lo, &hi, wire);
-    ag_copy(areas[peer0] + slot_off(seq, me, nr), p1_slot, dst_buf, lo, hi,
-            aligned_dst, true, true, wire);
-    if (!sync_peer(ci + 5, ag_tail_of(areas[peer0], seq, me, nr), ag_tail_of(mine, seq, peer0, nr),
-                   seq, max_spins, fault, stop, sh_last)) return false;
-
-    cta_slice(oth_lo, oth_hi, blocks, &lo, &hi, wire);
-    ag_copy(0ul, p0_slot, dst_buf, lo, hi, aligned_dst, false, true, wire);
-    return true;
-}
-

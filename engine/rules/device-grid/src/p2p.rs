@@ -12,13 +12,18 @@ use tessera_mem::DType;
 use tessera_run::Sum;
 
 const KERNEL: &str = include_str!("p2p/p2p.kernel");
+const OPS: &str = include_str!("p2p/ops.kernel");
 const COLLECT: &str = include_str!("p2p/collect.kernel");
 const INTEL: &str = include_str!("p2p/intel.kernel");
-const INTEL_COLLECT: &str = include_str!("p2p/intel_collect.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{COLLECT}")
+    format!("{KERNEL}\n{OPS}\n{COLLECT}")
+}
+
+/// Full Intel OpenCL P2P kernel source.
+pub(crate) fn intel_source() -> String {
+    format!("{INTEL}\n{OPS}\n{COLLECT}")
 }
 const ENTRY: &str = "tessera_p2p_sum";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";
@@ -270,7 +275,7 @@ where
             grid_knob.unwrap_or((units / 2).clamp(LARGE_GRID, COLLECT_GRID_MAX).min(units));
         let cross = [tune.crossover(), tune.scatter_crossover()];
         let (text, flags): (String, &[&str]) = if D::BACKEND == Gpu::Intel {
-            (format!("{INTEL}\n{INTEL_COLLECT}"), &["-cl-std=CL2.0"])
+            (intel_source(), &["-cl-std=CL2.0"])
         } else {
             let options = Options::plain(backend::<D>()?);
             let min_blocks = tune.min_blocks();
