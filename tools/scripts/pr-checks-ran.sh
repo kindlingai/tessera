@@ -1,17 +1,15 @@
 #!/bin/sh
-# Fails unless the newest PR checks run on this commit passed.
+# Fails unless the newest PR gate run on this commit passed.
 # A run that GitHub blocks or skips must not let a PR through.
 # Needs GH_TOKEN, SHA and GITHUB_REPOSITORY in the environment.
 set -e
 runs="repos/$GITHUB_REPOSITORY/actions/runs"
-# A commit pushed before pr-checks.yml existed has a protected.yml run
-# instead. Remove that path when every open PR head has a pr-checks.yml run.
-paths='[".github/workflows/pr-checks.yml", ".github/workflows/protected.yml"]'
-# Removing the label reruns this job while that run is still going.
-# Other added labels skip the job. Skipped runs do not count.
+paths='[".github/workflows/ci-gate.yml", ".github/workflows/pr-checks.yml"]'
+# Removing a hold label reruns success while the gate run is still going.
+# Non-held added labels skip the job. Skipped runs do not count.
 for _ in $(seq 30); do
     run=$(gh api "$runs?head_sha=$SHA&event=pull_request_target&per_page=100" \
-        --jq "[.workflow_runs[] | select(.conclusion != \"skipped\" and (.path | IN($paths[])))][0] // empty
+        --jq "[.workflow_runs[] | select(.conclusion != \"skipped\" and (.path | IN(${paths}[])))][0] // empty
             | \"\\(.status) \\(.conclusion) \\(.html_url)\"")
     case "$run" in
     "completed success "*) exit 0 ;;

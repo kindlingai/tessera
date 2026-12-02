@@ -126,10 +126,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
     runs-on: ubuntu-slim
-    # Labels new size limit breaches for review.
     permissions:
       contents: read
-      pull-requests: write
       actions: write
     outputs:
       review: ${{ steps.stickler.outputs.review }}
@@ -144,7 +142,7 @@ jobs:
         with:
           exclude: simcheck
           artifact-name: checks-stickler
-      # Fork PRs get a read-only token. ci-gate.yml reads this artifact.
+      # ci-gate.yml reads this artifact and applies size-review labels.
       - if: always() && steps.stickler.outputs.review != ''
         env:
           REVIEW: ${{ steps.stickler.outputs.review }}
@@ -154,13 +152,6 @@ jobs:
         with:
           name: stickler-review
           path: ${{ runner.temp }}/review.txt
-      - if: always() && steps.stickler.outputs.review != ''
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          REVIEW: ${{ steps.stickler.outputs.review }}
-        run: echo "$REVIEW" | tr ' ' '\n' | tools/scripts/protected-label.sh
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
@@ -190,7 +181,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features
       # Profiles and test groups live in .config/nextest.toml.
       - run: cargo nextest run --workspace --all-features --profile ci
-      # The report job renders failed and slow tests into the PR comment.
+      # ci-gate.yml renders failed and slow tests into the PR comment.
       - if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
         run: >
           mkdir -p "$RUNNER_TEMP/checks" &&
@@ -367,41 +358,6 @@ jobs:
       - if: failure() && github.event_name == 'merge_group'
         uses: ./.github/actions/cancel-on-failure
 
-  report:
-    # One PR comment for lint, similarity, style and tests (stickler).
-    if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft != true
-    needs: [stickler, linux, similarity]
-    runs-on: ubuntu-slim
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      HEAD: ${{ github.event.pull_request.head.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.HEAD }}
-      - uses: kindlingai/tessera-stickler@v0.4.20
-        with:
-          include: none
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: checks-*
-          path: ${{ runner.temp }}/checks
-          merge-multiple: true
-      # Render the reports that exist. A job can fail before writing one.
-      - run: |
-          set -- "$RUNNER_TEMP"/checks/*.json
-          [ -e "$1" ] || exit 0
-          stickler render "$@" --markdown "$RUNNER_TEMP/checks.md" \
-            "https://github.com/${{ github.repository }}/blob/$HEAD"
-      # Fork PRs get a read-only token and cannot comment.
-      - continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: tools/scripts/pr-comment.sh "$RUNNER_TEMP/checks.md"
-
   platforms:
     # The platform table and every planned kernel against nvcc,
     # cuobjdump and clang's amdgcn backend, without a GPU.
@@ -481,7 +437,7 @@ jobs:
           fi
           [ "$CHANGES" = success ] || exit 1
           [ -z "$cancelled" ] || tools/scripts/runner-missing.sh
-      # Title, body, protected files and fork settings: see pr-checks.yml.
+      # Title, body, protected files and fork settings: see ci-gate.yml.
       - if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
