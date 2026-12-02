@@ -54,13 +54,15 @@ fn file_view(path: &Path, blob: Option<&Result<String, ()>>) -> ui::Col<Msg> {
     col.child(ui::text(spans![ui::span(shown).style(Token::Path)]))
 }
 
+/// A note: `warning` in its tone, anything else muted.
 fn note_view(text: &str) -> ui::TextNode<Msg> {
-    let tone = if text.starts_with("warning") {
-        Tone::Warning
-    } else {
-        Tone::Muted
-    };
-    ui::text(spans![ui::span(text.to_owned()).style(Token::Muted)]).tone(tone)
+    match text.strip_prefix("warning") {
+        Some(rest) => ui::text(spans![
+            ui::span("warning").style(Token::Warning),
+            ui::span(rest.to_owned()),
+        ]),
+        None => ui::text(text.to_owned()).tone(Tone::Muted),
+    }
 }
 
 fn ask_view(command: &str, answer: Option<bool>) -> Node<Msg> {

@@ -169,7 +169,11 @@ impl Steps {
             let last = self.rows.iter().filter_map(|r| r.end).max();
             let secs = last.expect("a settled group ended").saturating_sub(first);
             let secs = secs.as_secs_f64();
-            card = card.meta(format!("{} steps · {secs:.1} s", self.rows.len()));
+            let steps = match self.rows.len() {
+                1 => "1 step".to_owned(),
+                n => format!("{n} steps"),
+            };
+            card = card.meta(format!("{steps} · {secs:.1} s"));
             card = card.collapsed(!stopped);
         }
         for row in &self.rows {
