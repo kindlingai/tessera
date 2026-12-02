@@ -39,43 +39,33 @@ fn unpack_f32(t: &Tensor) -> Vec<f32> {
 }
 
 fn bf16_delta_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4], max_rows: u64) -> Graph {
-    let dims = [
+    let m = Model::new(vec![
         Dim::bounded(Rows, max_rows),
         Dim::fixed(Seqs, seqs),
         Dim::fixed(Heads, h),
         Dim::fixed(KvHeads, kh),
         Dim::fixed(HeadDim, dk),
         Dim::fixed(Hidden, dv),
-    ];
-    let m = Model::new(dims.into());
-    let specs: [(Role, TensorType); 7] = [
-        (
-            Role::Tokens,
-            TensorType::new([Rows, KvHeads, HeadDim], DType::Bf16),
-        ),
-        (
-            Role::Tokens,
-            TensorType::new([Rows, KvHeads, HeadDim], DType::Bf16),
-        ),
-        (
-            Role::Tokens,
-            TensorType::new([Rows, Heads, Hidden], DType::Bf16),
-        ),
-        (Role::Tokens, TensorType::new([Rows, Heads], DType::Bf16)),
-        (Role::Tokens, TensorType::new([Rows, Heads], DType::Bf16)),
-        (Role::Slots, TensorType::new([Rows], DType::U32)),
-        (Role::Positions, TensorType::new([Rows], DType::U32)),
+    ]);
+    let (bf, u) = (DType::Bf16, DType::U32);
+    let qk = TensorType::new([Rows, KvHeads, HeadDim], bf);
+    let v_t = TensorType::new([Rows, Heads, Hidden], bf);
+    let g_t = TensorType::new([Rows, Heads], bf);
+    let i_t = TensorType::new([Rows], u);
+    let specs = [
+        (Role::Tokens, qk.clone()),
+        (Role::Tokens, qk),
+        (Role::Tokens, v_t),
+        (Role::Tokens, g_t.clone()),
+        (Role::Tokens, g_t),
+        (Role::Slots, i_t.clone()),
+        (Role::Positions, i_t),
     ];
     let [q, k, v, d, r, sl, po] =
         m.entry(EntryKind::Step, specs.map(|(role, ty)| Port { role, ty }));
     let st = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
-    let out = m.delta_rows(
-        1.0 / (dk as f32).sqrt(),
-        &st,
-        [&q, &k, &v],
-        [&d, &r],
-        [&sl, &po],
-    );
+    let sc = 1.0 / (dk as f32).sqrt();
+    let out = m.delta_rows(sc, &st, [&q, &k, &v], [&d, &r], [&sl, &po]);
     m.finish([(Role::Logits, &out)])
 }
 
@@ -327,7 +317,7 @@ fn delta_dec_parity() {
             }
         }
 
-        // Out-of-range slots (>= seqs) leave valid slots exact.
+        // Out-of-range slots skip safely without state OOB.
         let (oor_in, _) = gen_batch(dims, &[3, 30, 7, 99], &[0; 4], DType::F32, 401);
         let val_in = slice_batch(&oor_in, &[0, 2], &[3, 7], &[0, 0]);
         let want_v = ref_run(&mut Store::default(), &val_in);
@@ -343,5 +333,37 @@ fn delta_dec_parity() {
                 "oor",
             );
         }
+
+        // Pre-dot Q scaling avoids overflow and handles u32::MAX pos.
+        let mk_wit = |sl: &[u32], po: &[u32], q0: f32, v0: &[f32]| {
+            let (n, qn) = (sl.len(), sl.len() * dims[1] * dims[2]);
+            let (mut qv, mut kv) = (vec![0.0; qn], vec![0.0; qn]);
+            for i in (0..qn).step_by(dims[2]) {
+                qv[i] = q0;
+                kv[i] = 1.0;
+            }
+            let vv: Vec<f32> = v0.iter().flat_map(|&x| vec![x; st]).collect();
+            [
+                Tensor::f32(vec![n, dims[1], dims[2]], qv),
+                Tensor::f32(vec![n, dims[1], dims[2]], kv),
+                Tensor::f32(vec![n, dims[0], dims[3]], vv),
+                Tensor::f32(vec![n, dims[0]], vec![0.0; n * dims[0]]),
+                Tensor::f32(vec![n, dims[0]], vec![1.0; n * dims[0]]),
+                Tensor::u32(vec![n], sl.to_vec()),
+                Tensor::u32(vec![n], po.to_vec()),
+            ]
+        };
+        let ov_in = mk_wit(&[0], &[0], 2.0f32.powi(100), &[2.0f32.powi(29)]);
+        let wo = ref_run(&mut Store::default(), &ov_in);
+        let mut r_ov = open(low(&g_f32, &[(Rows, 1)], &dev), &settings).unwrap();
+        let go_t = run_one(r_ov.as_mut(), &ov_in);
+        let (go, wv) = (go_t.floats().unwrap(), wo.floats().unwrap());
+        assert!(go.iter().all(|v| v.is_finite()) && (go[0] - wv[0]).abs() / wv[0] < 1e-5);
+
+        let pm_in = mk_wit(&[1, 1], &[u32::MAX, 0], 1.0, &[1.0, 2.0]);
+        let want_pm = ref_run(&mut Store::default(), &pm_in);
+        let mut r_pm = open(low(&g_f32, &[(Rows, 2)], &dev), &settings).unwrap();
+        let got_pm = run_one(r_pm.as_mut(), &pm_in);
+        check_t(&got_pm, &want_pm, f32_lim, "pos_max");
     }
 }

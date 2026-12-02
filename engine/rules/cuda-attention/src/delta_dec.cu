@@ -91,7 +91,7 @@ TESSERA_FN void ddec_run(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ decay, const float* __restrict__ rate,
     const u32* __restrict__ slots, const u32* __restrict__ positions,
-    const float* __restrict__ state, float* __restrict__ out, float* __restrict__ keep,
+    const float* state, float* __restrict__ out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store_flags) {
     constexpr u32 DK = 128u;
     constexpr u32 I_PER = 16u;
@@ -147,22 +147,24 @@ TESSERA_FN void ddec_run(
         }
     }
 
-    u32 prev = 0xFFFFFFFFu;
+    bool seen = false;
+    u32 prev = 0u;
     float2 last = make_float2(0.0f, 0.0f);
     u32 m = row_mask;
     while (m != 0u) {
         u32 r = u32(__ffs(m) - 1);
         m &= (m - 1u);
         u32 pos = __shfl_sync(0xFFFFFFFFu, pos_lane, r);
-        if (pos == 0u && prev != 0xFFFFFFFFu && prev != 0u) {
+        if (seen && pos == 0u && prev != 0u) {
 #pragma unroll
             for (u32 u = 0u; u < I_PER; u++) st[u] = make_float2(0.0f, 0.0f);
         }
         u64 vo = (u64(r) * u64(heads) + u64(h)) * u64(width) + u64(j_col);
-        if (pos != prev) {
+        if (!seen || pos != prev) {
             u64 qk_base = (u64(r) * u64(kv_heads) + u64(kh)) * u64(DK) + u64(tid << 1u);
             *reinterpret_cast<float2*>(&sm.k[tid << 1u]) = ddec_ld2(k, qk_base, bf_k);
-            *reinterpret_cast<float2*>(&sm.q[tid << 1u]) = ddec_ld2(q, qk_base, bf_q);
+            float2 q2 = ddec_ld2(q, qk_base, bf_q);
+            *reinterpret_cast<float2*>(&sm.q[tid << 1u]) = make_float2(q2.x * scale, q2.y * scale);
             __syncthreads();
 
             u64 idx = u64(r) * u64(heads) + u64(h);
@@ -209,10 +211,11 @@ TESSERA_FN void ddec_run(
 
             if (i_part == 0u) {
                 last = make_float2(
-                    (sm.red_o[0][j_sub].x + sm.red_o[1][j_sub].x) * scale,
-                    (sm.red_o[0][j_sub].y + sm.red_o[1][j_sub].y) * scale);
+                    sm.red_o[0][j_sub].x + sm.red_o[1][j_sub].x,
+                    sm.red_o[0][j_sub].y + sm.red_o[1][j_sub].y);
             }
             prev = pos;
+            seen = true;
         }
         if (i_part == 0u) ddec_st2(out, vo, last, bf_o);
     }
@@ -232,7 +235,7 @@ extern "C" __global__ __launch_bounds__(DDEC_THREADS, DDEC_GROUPS) void NAME(   
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,      \
     const float* __restrict__ decay, const float* __restrict__ rate,                            \
     const u32* __restrict__ slots, const u32* __restrict__ positions,                           \
-    const float* __restrict__ state, float* __restrict__ out, float* __restrict__ keep,         \
+    const float* state, float* __restrict__ out, float* keep,                                   \
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store_flags) {     \
     ddec_run<HAS_BF16>(                                                                         \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
