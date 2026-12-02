@@ -185,50 +185,79 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_PREP2_N
     __shared__ u32 sm_rids[64];
 #if PF_MX8
     __shared__ alignas(16) u8 sm_sb[2][8][32];
+    __shared__ alignas(16) float sm_su[2][128];
 #else
     __shared__ alignas(16) u32 btab[2][4u * PF_TILE];
 #endif
-    u32 tid = threadIdx.x;
-    if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
-    prim::block_sync();
-
-    u32 lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);
-    u64 su_off = u64(first + b) * hidden + col;
-    float gsu[4], usu[4], sg[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    trellis::load4(gate_su + su_off, gsu);
-    trellis::load4(up_su + su_off, usu);
+    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
+    u32 col = (c0 << 7u) + (lane << 2u);
     bool x_bf16 = (flags & PF_X_BF16) != 0u, has_sg = (flags & PF_HAS_SIGNS_IN) != 0u;
     bool x_rnd = has_sg && ((flags & PF_X_ROUND_BF16) != 0u);
-    if (has_sg) {
-        pf_load4(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
-        if (!x_rnd) {
+    if (tid < nr) sm_rids[tid] = order[off + tid] / repeat;
+#if PF_MX8
+    if (j == 0u) {
+        u64 su_off = u64(first + b) * hidden + col;
+        float gsu[4], usu[4];
+        trellis::load4(gate_su + su_off, gsu);
+        trellis::load4(up_su + su_off, usu);
+        if (has_sg && !x_rnd) {
+            float sg[4];
+            pf_load4(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) { gsu[i] *= sg[i]; usu[i] *= sg[i]; }
         }
+        *reinterpret_cast<float4*>(&sm_su[0][lane << 2u]) = make_float4(gsu[0], gsu[1], gsu[2], gsu[3]);
+        *reinterpret_cast<float4*>(&sm_su[1][lane << 2u]) = make_float4(usu[0], usu[1], usu[2], usu[3]);
     }
+    prim::block_sync();
+#else
+    prim::block_sync();
+    u64 su_off = u64(first + b) * hidden + col;
+    float gsu[4], usu[4];
+    trellis::load4(gate_su + su_off, gsu);
+    trellis::load4(up_su + su_off, usu);
+    if (has_sg && !x_rnd) {
+        float sg[4];
+        pf_load4(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) { gsu[i] *= sg[i]; usu[i] *= sg[i]; }
+    }
+#endif
 
     u32* base_out = reinterpret_cast<u32*>(out) + (u64(t) * nblk + c0) * 2ull * PF_STRIDE;
     u32 active_ti = (nr + 7u) >> 3u;
-    auto load_rot = [&](u32 rid, float vg[4], float vu[4]) {
-        float xv[4];
+    auto load_x = [&](u32 rid, float xv[4]) {
         pf_load4(x, u64(rid) * hidden + col, x_bf16, xv);
         if (x_rnd) {
+            float sg[4];
+            pf_load4(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) xv[i] = prim::round_bf16(xv[i] * sg[i]);
         }
+    };
+    auto scale_rot = [&](const float xv[4], const float su[4], float v[4]) {
 #pragma unroll
-        for (u32 i = 0u; i < 4u; i++) { vg[i] = xv[i] * gsu[i]; vu[i] = xv[i] * usu[i]; }
-        trellis::wht128(vg, trellis::INV_SQRT128);
-        trellis::wht128(vu, trellis::INV_SQRT128);
+        for (u32 i = 0u; i < 4u; i++) v[i] = xv[i] * su[i];
+        trellis::wht128(v, trellis::INV_SQRT128);
     };
 
 #if PF_MX8
     for (u32 ti = 0u; ti < active_ti; ti++) {
         u32 lr = (ti << 3u) + j;
-        float vg[4] = {}, vu[4] = {};
-        if (lr < nr) load_rot(sm_rids[lr], vg, vu);
-        pf_st_mx8(base_out + ti * PF_TILE, sm_sb[0][ti], j, lane, vg);
-        pf_st_mx8(base_out + PF_STRIDE + ti * PF_TILE, sm_sb[1][ti], j, lane, vu);
+        float xv[4] = {}, v[4] = {};
+        if (lr < nr) {
+            load_x(sm_rids[lr], xv);
+            float su[4];
+            trellis::load4(&sm_su[0][lane << 2u], su);
+            scale_rot(xv, su, v);
+        }
+        pf_st_mx8(base_out + ti * PF_TILE, sm_sb[0][ti], j, lane, v);
+        if (lr < nr) {
+            float su[4];
+            trellis::load4(&sm_su[1][lane << 2u], su);
+            scale_rot(xv, su, v);
+        }
+        pf_st_mx8(base_out + PF_STRIDE + ti * PF_TILE, sm_sb[1][ti], j, lane, v);
     }
     prim::block_sync();
     u32 ti_s = tid >> 3u, w = tid & 7u;
@@ -246,10 +275,14 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_PREP2_N
         for (u32 dt = 0u; dt < 4u; dt++) {
             if (dt >= cnt) break;
             u32 lr = ((t0 + dt) << 3u) + j;
-            float vg[4] = {}, vu[4] = {};
-            if (lr < nr) load_rot(sm_rids[lr], vg, vu);
-            pf_store_frag(btab[0] + dt * PF_TILE, j, lane, lr < nr, vg);
-            pf_store_frag(btab[1] + dt * PF_TILE, j, lane, lr < nr, vu);
+            float xv[4] = {}, v[4] = {};
+            if (lr < nr) {
+                load_x(sm_rids[lr], xv);
+                scale_rot(xv, gsu, v);
+            }
+            pf_store_frag(btab[0] + dt * PF_TILE, j, lane, lr < nr, v);
+            if (lr < nr) scale_rot(xv, usu, v);
+            pf_store_frag(btab[1] + dt * PF_TILE, j, lane, lr < nr, v);
         }
         prim::block_sync();
         u32 n_v4 = cnt * (PF_TILE >> 2u), off_v4 = t0 * (PF_TILE >> 2u);
