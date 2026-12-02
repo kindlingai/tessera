@@ -60,3 +60,11 @@ fn flat_record_kv() {
     state.record(json!({"k": "v", "n": 1}), NOW);
     assert_eq!(kinds(&mut state), [json!("kv")]);
 }
+
+#[test]
+fn note_opens_group() {
+    let mut state = State::default();
+    state.note("backend: metal", NOW);
+    state.report(&start(1), NOW);
+    assert_eq!(kinds(&mut state), [json!("card")]);
+}

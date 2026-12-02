@@ -150,8 +150,11 @@ impl Steps {
         known(event.id) || event.parent.is_some_and(known)
     }
 
-    /// The card.
+    /// The card. Notes before any step show bare.
     pub(crate) fn view<M>(&self, now: Duration) -> Node<M> {
+        if self.rows.is_empty() {
+            return ui::col().children(self.notes()).into();
+        }
         let stopped = self.rows.iter().any(|r| r.status() == Status::Error);
         let open = self.rows.iter().rev().find(|r| r.end.is_none());
         let (head, status) = match (stopped, open, self.settled) {
@@ -179,16 +182,27 @@ impl Steps {
         for row in &self.rows {
             card = card.child(row.view(now));
         }
+        card.children(self.notes()).into()
+    }
+
+    /// The facts as one list, then the other notes.
+    fn notes<M>(&self) -> Vec<Node<M>> {
+        let mut out = Vec::new();
         if !self.facts.is_empty() {
             let mut kv = ui::kv().key("facts");
             for (key, value) in &self.facts {
                 kv = kv.item(key.as_str(), value.as_str());
             }
-            card = card.child(kv);
+            out.push(kv.into());
         }
         for (i, line) in self.lines.iter().enumerate() {
-            card = card.child(ui::text(line.as_str()).tone("muted").key(format!("l{i}")));
+            out.push(
+                ui::text(line.as_str())
+                    .tone("muted")
+                    .key(format!("l{i}"))
+                    .into(),
+            );
         }
-        card.into()
+        out
     }
 }

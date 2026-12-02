@@ -107,12 +107,16 @@ impl State {
 
     /// A warning stands alone. Other notes join a `Steps` group.
     pub(crate) fn note(&mut self, text: &str, now: Duration) {
-        if !text.starts_with("warning")
-            && let Some(Block::Steps(steps)) = self.last()
-        {
+        if text.starts_with("warning") {
+            return self.push(Block::Note(text.into()), now);
+        }
+        if let Some(Block::Steps(steps)) = self.last() {
             return steps.fact(text);
         }
-        self.push(Block::Note(text.into()), now);
+        // The steps that follow join this note's group.
+        let mut steps = Steps::default();
+        steps.fact(text);
+        self.push(Block::Steps(steps), now);
     }
 
     /// Pushes an `Ask` for `command`.
