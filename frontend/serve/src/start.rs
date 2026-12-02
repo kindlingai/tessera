@@ -405,9 +405,11 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     let sizer = tessera_engine::sizer::current_scope();
     if check.is_none() && sizer.is_none() {
         let backend = tessera_frontend_settings::read().backend;
-        eprintln!("backend: {}", backend.name());
+        options
+            .progress
+            .note(&format!("backend: {}", backend.name()));
         if let Some(note) = tessera_frontend_settings::no_gpu() {
-            eprintln!("warning: {note}");
+            options.progress.note(&format!("warning: {note}"));
         }
     }
     for (index, options) in std::iter::once(options).chain(also).enumerate() {
@@ -462,13 +464,14 @@ pub fn run(mut options: Options) -> Result<(), String> {
         more.progress = more.progress.also(open.clone());
     }
     let key = options.api_key.take();
+    let progress = options.progress.clone();
     let (models, failed) = spawn_all(options);
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
     if let Some(path) = &port_file {
         write_port(path, bound.port()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    eprintln!("listening on {bound}");
+    progress.note(&format!("listening on {bound}"));
     let serving = std::thread::Builder::new()
         .name("serve-http".into())
         .spawn(move || {

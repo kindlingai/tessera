@@ -651,7 +651,7 @@ impl Threaded {
         let (worker, prep) = BatchWorker::spawn(
             move || {
                 let embedder = Embedder::open(&dir, &settings, &config, &progress)?;
-                eprintln!("{}: embedder loaded", embedder.device());
+                progress.note(&format!("{}: embedder loaded", embedder.device()));
                 let prep = embedder.prep.clone();
                 let limits = prep.limits();
                 Ok((embedder, prep, limits))

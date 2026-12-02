@@ -39,7 +39,7 @@ struct Sibling {
 #[derive(Clone, Copy)]
 pub(crate) struct Get<'a> {
     pub token: Option<&'a str>,
-    progress: &'a Progress,
+    pub(crate) progress: &'a Progress,
     /// The repository step that file bytes add to.
     pub whole: Option<&'a Step>,
 }
@@ -81,7 +81,7 @@ pub fn fetch(
         true => format!("{repo}@{revision}"),
         false => {
             let pinned = format!("{repo}@{}", lookup(repo, revision, token)?.sha);
-            eprintln!("tesserax: model {pinned}");
+            progress.note(&format!("tesserax: model {pinned}"));
             pinned
         }
     };
@@ -897,7 +897,7 @@ fn download(
         } else if tries == TRIES {
             return Err(e);
         }
-        eprintln!("tesserax: {e}: resuming");
+        get.progress.note(&format!("tesserax: {e}: resuming"));
         std::thread::sleep(Duration::from_secs(tries.into()));
         tries += 1;
     }

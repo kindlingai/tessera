@@ -188,11 +188,11 @@ fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, 
         Ok(()) => {
             if !o.ranks.follows() {
                 if let Some((vram, host, cap)) = eng.host_tier_info() {
-                    eprintln!(
+                    o.progress.note(&format!(
                         "kv host tier: {vram} vram + {host} pinned host ({cap} active tokens)"
-                    );
+                    ));
                 } else {
-                    eprintln!("kv store: {}", cfg.describe());
+                    o.progress.note(&format!("kv store: {}", cfg.describe()));
                 }
             }
             Ok(true)
@@ -402,7 +402,7 @@ fn kv_agreed(
         return Err(format!("kv store: ranks differ, kinds {kinds:?}"));
     }
     if !o.ranks.follows() {
-        eprintln!("kv store: ranks differ, kinds {kinds:?}: attaching none");
+        o.progress.note(&format!("kv store: ranks differ, kinds {kinds:?}: attaching none"));
     }
     Ok(None)
 }
@@ -487,7 +487,7 @@ pub(super) fn check_lowering(
     engine.building(inner.clone());
     match engine.prebuild(buckets.iter().map(|&(_, r, p, c)| (r, p, c))) {
         Err(e) if checking => return Err(format!("offline kernel build failed: {e}")),
-        Err(e) if show => eprintln!("warning: kernel build failed: {e}"),
+        Err(e) if show => o.progress.note(&format!("warning: kernel build failed: {e}")),
         _ => {}
     }
     for (kind, rows, prefill, context) in buckets {

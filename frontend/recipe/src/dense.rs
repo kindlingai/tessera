@@ -257,7 +257,7 @@ fn copy(
         if tries >= TRIES {
             return Err(e);
         }
-        eprintln!("tesserax: {e}: resuming");
+        get.progress.note(&format!("tesserax: {e}: resuming"));
         std::thread::sleep(Duration::from_secs(tries.into()));
     }
 }

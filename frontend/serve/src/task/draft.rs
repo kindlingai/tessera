@@ -491,12 +491,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
     let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
-    eprintln!(
+    o.progress.note(&format!(
         "{}: loaded target + dflash (block {}, slots {}) in {seconds:.1} s",
         engine.device(),
         pair.block,
         o.slots,
-    );
+    ));
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     check_lowering(
         o,
