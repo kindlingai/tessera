@@ -1,24 +1,20 @@
 //! Streaming multi-row narrow BF16 matmul rule on CUDA.
 
-use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, Op, Order, Stage};
+use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree, load_key,
 };
 
-const KERNEL: &str = include_str!("mm_bf16_narrow.cu");
+mod site;
+
 const THREADS: usize = 256;
 const SMALL_M_MAX: usize = 32;
 const MAX_N: usize = 16;
 const MIN_K: usize = 64;
 const MAX_ROWS: usize = 1 << 24;
 const MAX_K: usize = 1 << 24;
-
-tessera_device::device_module!(
-    nm_source_text,
-    nm_source_with = Cuda("mm_bf16_narrow.kernel", KERNEL)
-);
 
 const ELEM_ENTRIES: [&str; 4] = [
     "cuda_mm_bf16_narrow_elem_f32_f32",
@@ -98,6 +94,7 @@ fn nm_grid(m: usize, n: usize) -> (usize, usize) {
         self.x_bf16,
         self.y_bf16,
         self.flags,
+        self.tune,
     )),
     unproven,
 )]
@@ -111,6 +108,7 @@ struct NarrowMm {
     x_bf16: bool,
     y_bf16: bool,
     flags: u32,
+    tune: base::Tune,
 }
 
 fn nm_accepts(k: &NarrowMm, input: usize, form: &dyn Stored) -> bool {
@@ -127,11 +125,11 @@ fn nm_emits(k: &NarrowMm, form: &dyn Stored) -> bool {
 }
 
 fn nm_needs(k: &NarrowMm) -> Needs {
-    needs(Backend::Cuda, nm_smem(k.m, k.n), THREADS)
+    PORT.module.needs(nm_smem(k.m, k.n), THREADS)
 }
 
 fn nm_source(k: &NarrowMm) -> Source {
-    nm_source_with(nm_entry(k.m, k.n, k.x_bf16, k.y_bf16), [])
+    PORT.source(k.tune, nm_entry(k.m, k.n, k.x_bf16, k.y_bf16))
 }
 
 fn nm_load(k: &NarrowMm, _: usize) -> Option<Load> {
@@ -188,125 +186,9 @@ fn nm_launches(k: &NarrowMm, step: &Step) -> Vec<Launch> {
     }]
 }
 
-struct Site {
-    mat: T,
-    mode: u32,
-    a: f32,
-    b: f32,
-    other: Option<T>,
-    round_flags: u32,
-}
-
-fn unwrap_scale(tree: &Tree, id: T) -> (T, f32) {
-    let node = tree.node(id);
-    if let Term::Stage(Stage::Scale(s)) = node.term {
-        return (node.args[0], s);
-    }
-    (id, 1.0)
-}
-
-fn match_add(tree: &Tree, at: T) -> Option<Site> {
-    let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Add) {
-        return None;
-    }
-    let [a, b] = node.args[..] else {
-        return None;
-    };
-    for (cand, other) in [(a, b), (b, a)] {
-        if cand == other || tree.root(cand) {
-            continue;
-        }
-        let cn = tree.node(cand);
-        let Some(mat_bf16) = form_bf16(cn.form) else {
-            continue;
-        };
-        if cn.term != Term::Op(Op::Matmul) {
-            continue;
-        }
-        let on = tree.node(other);
-        if form_bf16(on.form).is_none() {
-            continue;
-        }
-        let Some(&cols) = node.shape.last() else {
-            continue;
-        };
-        let mode = if on.shape == [cols] {
-            5
-        } else if on.shape == node.shape {
-            6
-        } else {
-            continue;
-        };
-        return Some(Site {
-            mat: cand,
-            mode,
-            a: 1.0,
-            b: 1.0,
-            other: Some(other),
-            round_flags: u32::from(mat_bf16) << 1,
-        });
-    }
-    None
-}
-
-fn match_site(tree: &Tree, at: T) -> Option<Site> {
-    if let Some(site) = match_add(tree, at) {
-        return Some(site);
-    }
-    let (inner, b) = unwrap_scale(tree, at);
-    let inner_bf16 = form_bf16(tree.node(inner).form)?;
-    if inner != at && tree.root(inner) {
-        return None;
-    }
-    let (mode, src) = match tree.node(inner).term {
-        Term::Op(Op::Matmul) => {
-            let round_mat = inner != at && inner_bf16;
-            return Some(Site {
-                mat: inner,
-                mode: 0,
-                a: b,
-                b: 1.0,
-                other: None,
-                round_flags: u32::from(round_mat) << 1,
-            });
-        }
-        Term::Stage(Stage::Act(Act::Silu)) => (1, tree.node(inner).args[0]),
-        Term::Stage(Stage::Act(Act::Sigmoid)) => (2, tree.node(inner).args[0]),
-        Term::Stage(Stage::Act(Act::Tanh)) => (3, tree.node(inner).args[0]),
-        Term::Stage(Stage::Act(Act::Relu)) => (4, tree.node(inner).args[0]),
-        _ => return None,
-    };
-    let src_bf16 = form_bf16(tree.node(src).form)?;
-    if tree.root(src) {
-        return None;
-    }
-    let (mat, a) = unwrap_scale(tree, src);
-    let mat_bf16 = form_bf16(tree.node(mat).form)?;
-    if mat != src && tree.root(mat) {
-        return None;
-    }
-    if tree.node(mat).term != Term::Op(Op::Matmul) {
-        return None;
-    }
-    let round_mat = mat_bf16;
-    let round_sc1 = mat != src && src_bf16;
-    let round_act = inner != at && inner_bf16;
-    let round_flags =
-        (u32::from(round_mat) << 1) | (u32::from(round_sc1) << 2) | (u32::from(round_act) << 3);
-    Some(Site {
-        mat,
-        mode,
-        a,
-        b,
-        other: None,
-        round_flags,
-    })
-}
-
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let y_bf16 = form_bf16(tree.node(at).form)?;
-    let site = match_site(tree, at)?;
+    let site = site::match_site(tree, at)?;
     let mat = tree.node(site.mat);
     let (x, w) = (mat.args[0], mat.args[1]);
     if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
@@ -343,6 +225,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .and_then(|o| form_bf16(tree.node(o).form))
         .unwrap_or(false);
     let flags = u32::from(o_bf16) | site.round_flags;
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
     let kernel = NarrowMm {
         m,
         n,
@@ -353,9 +239,35 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_bf16,
         y_bf16,
         flags,
+        tune: port.tune(&tree.knobs, &target),
     };
     let reads = [x, w].into_iter().chain(site.other);
     Some(vec![Draft::new(kernel, reads, m * n)])
 }
 
-cuda_rule!("cuda_mm_bf16_narrow", propose);
+mod base {
+    use super::{Draft, T, Tree, propose};
+
+    const REQUIRED: &[&str] = &["threads"];
+
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            threads: NM_THREADS = 256;
+        }
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        propose(tree, at, port).map(Ok)
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        REQUIRED
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "mm_bf16_narrow.cu",
+    base = base,
+    rule = "cuda_mm_bf16_narrow",
+}
