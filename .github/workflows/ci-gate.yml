@@ -1,8 +1,8 @@
 name: CI gate
 
-# Runs PR metadata checks and evaluates completed CI runs from main's
-# trusted context. Posts the stickler comment, review labels, and the
-# required `success` check run for both org and fork pull requests.
+# Runs PR metadata checks on pull_request_target, posts stickler PR
+# comments and size-review labels on workflow_run, and reports the
+# `success` check run through the tessera-ci-gate GitHub App.
 on:
   workflow_run:
     workflows: [CI]
@@ -18,13 +18,10 @@ on:
 
 permissions:
   actions: read
-  checks: write
   contents: read
   issues: write
   pull-requests: write
 
-# Serialize runs for the same commit so pull_request_target and
-# workflow_run do not race when updating the success check run.
 concurrency:
   group: ci-gate-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || inputs.run_id }}
   cancel-in-progress: false
@@ -60,6 +57,13 @@ jobs:
           PR_ACTION: ${{ github.event.action }}
           PR_SHA: ${{ github.event.pull_request.head.sha }}
         run: tools/scripts/ci-gate-meta.sh >> "$GITHUB_OUTPUT"
+      # Mint a GitHub App token so rulesets accept the posted check run.
+      - id: app-token
+        if: steps.meta.outputs.ci_run_id != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.CI_GATE_APP_ID }}
+          private-key: ${{ secrets.CI_GATE_APP_PRIVATE_KEY }}
       - if: steps.meta.outputs.post_comment == 'true'
         uses: kindlingai/tessera-stickler@v0.4.20
         with:
@@ -84,6 +88,7 @@ jobs:
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
+          CHECKS_TOKEN: ${{ steps.app-token.outputs.token }}
           GATE_RUN_ID: ${{ github.run_id }}
           PR_NUMBER: ${{ steps.meta.outputs.pr }}
           PR_ACTION: ${{ steps.meta.outputs.pr_action }}

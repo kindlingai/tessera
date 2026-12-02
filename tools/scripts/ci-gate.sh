@@ -1,10 +1,11 @@
 #!/bin/sh
 # Evaluates pull request checks and completed CI runs from main's
 # trusted context. Posts the stickler comment, review labels, and the
-# required check run on the tested commit.
+# GitHub App check run on the tested commit.
 # Needs GH_TOKEN, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GATE_RUN_ID,
 # CI_EVENT, CI_SHA, CHECKS_DIR, REVIEW_FILE and CHECK_NAME.
-# Optional: PR_NUMBER, PR_ACTION, CI_RUN_ID, CI_RUN_ATTEMPT, POST_COMMENT.
+# Optional: CHECKS_TOKEN, PR_NUMBER, PR_ACTION, CI_RUN_ID,
+# CI_RUN_ATTEMPT, POST_COMMENT.
 set -eu
 
 repo="repos/$GITHUB_REPOSITORY"
@@ -40,7 +41,7 @@ fi
 if [ -z "$ci_run_id" ]; then
     [ -n "$pr" ] || exit 0
     PR="$pr" SHA="$CI_SHA" LABEL_FILES="$label_files" REVIEW="" tools/scripts/pr-checks.sh
-    exit $?
+    exit 0
 fi
 
 jobs_url="$repo/actions/runs/$ci_run_id/attempts/$ci_attempt/jobs?per_page=100"
@@ -78,7 +79,7 @@ while IFS="$tab" read -r name conclusion; do
     esac
 done <"$tmp/jobs"
 
-if [ "$cancelled" -eq 1 ] && [ "$CI_EVENT" = push ]; then
+if [ "$CI_EVENT" = push ] && { [ "$cancelled" -eq 1 ] || [ -z "$changes" ]; }; then
     echo "Jobs cancelled on main, usually by a newer push."
     exit 0
 fi
@@ -148,7 +149,12 @@ else
     summary="CI run $ci_run_id passed."
 fi
 
-gh api -X POST "$repo/check-runs" \
+if [ -z "${CHECKS_TOKEN:-}" ]; then
+    echo "CHECKS_TOKEN is required to post the check run." >&2
+    exit 1
+fi
+
+GH_TOKEN="$CHECKS_TOKEN" gh api -X POST "$repo/check-runs" \
     -f "name=${CHECK_NAME:-success}" \
     -f "head_sha=$CI_SHA" \
     -f "status=completed" \
