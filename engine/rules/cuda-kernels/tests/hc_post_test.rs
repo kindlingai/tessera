@@ -1,6 +1,6 @@
 //! Selection and CUDA parity tests for `cuda_hc_post` kernels.
 
-use tessera_cuda_kernels::cuda_hc_post_source;
+use tessera_cuda_kernels as _;
 use tessera_gpukit::{
     backend::{Backend, picked},
     platform::Platform,
@@ -10,11 +10,11 @@ use tessera_graph::{
     Port, Role, Row, Shape, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::{Device, Limits, Pins, Settings, explain, form::BF16_FORM, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use {tessera_cuda_kernels as _, tessera_kernels as _};
 
 fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, dims: Vec<DimExpr>, dt: DType) -> NodeId {
     let id = NodeId(g.nodes.len() as u32);
@@ -323,7 +323,11 @@ fn device_for(settings: &Settings, platform: Platform, bf16_out: bool) -> Device
 
 #[test]
 fn hc_post_select() {
-    let src = cuda_hc_post_source();
+    let src = tessera_lower::module::MODULES
+        .iter()
+        .find(|m| m.file == "hc_post.cu")
+        .expect("hc_post.cu registered")
+        .text();
     for entry in [
         "cuda_hc_post_f32",
         "cuda_hc_post_bf16",

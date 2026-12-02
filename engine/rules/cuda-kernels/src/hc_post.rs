@@ -1,23 +1,42 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
-use std::sync::OnceLock;
-use tessera_device::{Backend, cuda_rule, flatten_for, needs};
+use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
 
-const KERNEL: &str = include_str!("hc_post.cu");
 const THREADS: usize = 256;
 const NORM_THREADS: usize = 320;
 const NORM_SMEM: usize = 40;
 const MAX_HC: usize = 16;
 
-/// Flattened CUDA source for fused HyperConn residual injection kernels.
-pub fn cuda_hc_post_source() -> &'static str {
-    static CUDA: OnceLock<&'static str> = OnceLock::new();
-    CUDA.get_or_init(|| flatten_for(Backend::Cuda, "hc_post.kernel", KERNEL))
+mod base {
+    use super::{Draft, T, Tree, check_hc_post};
+
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            hcp_threads: HCP_THREADS = 256;
+            hcp_norm_threads: HCP_NORM_THREADS = 320;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["hcp_threads", "hcp_norm_threads"]
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        check_hc_post(tree, at, port)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "hc_post.cu",
+    base = base,
+    rule = "cuda_hc_post",
 }
 
 fn form_bf16(form: &dyn Stored) -> Option<bool> {
@@ -55,10 +74,10 @@ fn post_items(rows: usize, hidden: usize) -> usize {
     accepts = hc_post_accepts,
     emits = hc_post_emits,
     needs = needs(Backend::Cuda, 0, THREADS),
-    source = Source::cuda(cuda_hc_post_source(), entry_name(false, self.gated, self.flags)),
+    source = PORT.source(self.tune, entry_name(false, self.gated, self.flags)),
     launches = hc_post_launches,
     load = hc_post_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune)),
 )]
 struct HcPost {
     rows: usize,
@@ -67,6 +86,7 @@ struct HcPost {
     /// Bitmask: bit0=hyper, bit1=y, bit2=inj, bit3=out, bit4=y2, bit5=gate BF16 flags.
     flags: u8,
     gated: bool,
+    tune: base::Tune,
 }
 
 fn entry_name(norm: bool, gated: bool, flags: u8) -> &'static str {
@@ -338,7 +358,11 @@ fn match_hc_post(tree: &Tree, at: T) -> Option<PostMatch> {
     None
 }
 
-fn check_hc_post(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_hc_post(
+    tree: &Tree,
+    at: T,
+    port: &'static base::Port,
+) -> Option<Result<Vec<Draft>, String>> {
     let m = match_hc_post(tree, at)?;
     let per_row = if m.hidden.is_multiple_of(8) {
         m.hidden / 8
@@ -357,12 +381,17 @@ fn check_hc_post(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ),
         None => (m.flags, false, vec![m.hyper, m.y, m.inj]),
     };
+    let target = Target {
+        rows: m.rows as u64,
+        chip: &tree.chip,
+    };
     let k = HcPost {
         rows: m.rows,
         hc: m.hc,
         hidden: m.hidden,
         flags,
         gated,
+        tune: port.tune(&tree.knobs, &target),
     };
     Some(Ok(vec![Draft::new(k, reads, m.total)]))
 }
@@ -379,10 +408,10 @@ fn check_hc_post(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     emits = hc_pn_emits,
     emits_at = hc_pn_emits_at,
     needs = needs(Backend::Cuda, NORM_SMEM, NORM_THREADS),
-    source = Source::cuda(cuda_hc_post_source(), entry_name(true, self.gated, self.flags)),
+    source = PORT.source(self.tune, entry_name(true, self.gated, self.flags)),
     launches = hc_pn_launches,
     load = hc_pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune)),
 )]
 struct HcPostNorm {
     rows: usize,
@@ -392,6 +421,7 @@ struct HcPostNorm {
     /// Bitmask: bit0=hyper, bit1=y, bit2=inj, bit3=gain, bit4=hn, bit5=hyper_next, bit6=y2, bit7=gate.
     flags: u8,
     gated: bool,
+    tune: base::Tune,
 }
 
 fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -556,6 +586,10 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             ),
             None => (base_flags, false, vec![pm.hyper, pm.y, pm.inj, gain_id]),
         };
+        let target = Target {
+            rows: pm.rows as u64,
+            chip: &tree.chip,
+        };
         let kernel = HcPostNorm {
             rows: pm.rows,
             hc: pm.hc,
@@ -563,6 +597,7 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             eps,
             flags,
             gated,
+            tune: PORT.tune(&tree.knobs, &target),
         };
         let draft = Draft::new(kernel, reads, pm.total).also(post_id, pm.total);
         return Some(Ok(vec![draft]));
@@ -570,5 +605,4 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
     None
 }
 
-cuda_rule!("cuda_hc_post", check = check_hc_post);
 cuda_rule!("cuda_hc_post_norm", check = check_hc_post_norm);

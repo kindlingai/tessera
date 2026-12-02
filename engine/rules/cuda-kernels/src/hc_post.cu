@@ -4,6 +4,13 @@
 
 using namespace tessera;
 
+#ifndef HCP_THREADS
+#define HCP_THREADS 256
+#endif
+#ifndef HCP_NORM_THREADS
+#define HCP_NORM_THREADS 320
+#endif
+
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -241,7 +248,7 @@ TESSERA_FN void hc_post_norm_body(
 }  // namespace
 
 #define HC_POST_ENTRY(NAME, GATED, H, Y, I, O, Y2, G2)                                             \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                        \
+    extern "C" __global__ __launch_bounds__(HCP_THREADS) void NAME(                                \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         void* __restrict__ out, u32 rows, u32 hc, u32 hidden, u32 flags) {                         \
         (void)flags;                                                                               \
@@ -250,7 +257,7 @@ TESSERA_FN void hc_post_norm_body(
     }
 
 #define HC_POST_GATED_ENTRY(NAME, H, Y, I, O, Y2, G2)                                              \
-    extern "C" __global__ __launch_bounds__(256) void NAME(                                        \
+    extern "C" __global__ __launch_bounds__(HCP_THREADS) void NAME(                                \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ y2, const void* __restrict__ gate, void* __restrict__ out,        \
         u32 rows, u32 hc, u32 hidden, u32 flags) {                                                 \
@@ -259,7 +266,7 @@ TESSERA_FN void hc_post_norm_body(
     }
 
 #define HC_PN_ENTRY(NAME, H, Y, I, G, HN, O)                                                       \
-    extern "C" __global__ __launch_bounds__(320) void NAME(                                        \
+    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void NAME(                           \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ gain, void* __restrict__ hn, void* __restrict__ hyper_next,       \
         u32 rows, u32 hc, u32 hidden, float eps, u32 flags) {                                      \
@@ -269,7 +276,7 @@ TESSERA_FN void hc_post_norm_body(
     }
 
 #define HC_PN_GATED_ENTRY(NAME, H, Y, I, G, HN, O, Y2, G2)                                         \
-    extern "C" __global__ __launch_bounds__(320) void NAME(                                        \
+    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void NAME(                           \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ gain, const void* __restrict__ y2, const void* __restrict__ gate, \
         void* __restrict__ hn, void* __restrict__ hyper_next, u32 rows, u32 hc, u32 hidden,        \

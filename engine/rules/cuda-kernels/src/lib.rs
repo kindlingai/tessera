@@ -11,6 +11,4 @@ mod route;
 mod shared_mlp;
 mod topk;
 
-pub use hc_post::cuda_hc_post_source;
-
 use tessera_device::module_text as kernel_text;
