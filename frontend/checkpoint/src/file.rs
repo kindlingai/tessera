@@ -230,14 +230,9 @@ impl File {
         Self::parse(Backing::Disk(Arc::new(disk)), &header, size, reads)
     }
 
-    /// Selects how subsequent disk reads access this file.
-    pub fn with_reads(mut self, reads: Reads) -> Self {
-        self.reads = reads;
-        self
-    }
-
     /// The disk read mode used for this file.
-    pub fn reads(&self) -> Reads {
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> Reads {
         self.reads
     }
 
@@ -583,14 +578,6 @@ impl Shards {
                 .map(|p| File::open_with(p, reads))
                 .collect::<Result<_, _>>()?,
         ))
-    }
-
-    /// Selects how subsequent disk reads access every shard.
-    pub fn with_reads(mut self, reads: Reads) -> Self {
-        for f in &mut self.0 {
-            f.reads = reads;
-        }
-        self
     }
 
     /// The file holding `name`.

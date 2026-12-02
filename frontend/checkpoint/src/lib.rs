@@ -1,6 +1,8 @@
 //! Reads weights from safetensors, GGUF and PyTorch files.
 
 mod disk;
+#[cfg(test)]
+mod disk_test;
 pub mod exlr8;
 #[cfg(test)]
 mod exlr8_experts_test;
