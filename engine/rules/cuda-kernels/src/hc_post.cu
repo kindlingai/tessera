@@ -1,20 +1,18 @@
 // Fused CUDA HyperConn residual injection kernels.
 
 #include <tessera/1/core>
-
+#if defined(TESSERA_CUDA)
 using namespace tessera;
-
 #ifndef HCP_THREADS
 #define HCP_THREADS 256
 #endif
 #ifndef HCP_NORM_THREADS
 #define HCP_NORM_THREADS 320
 #endif
-
-#if defined(TESSERA_CUDA)
-
+#ifndef HCP_NORM_MIN_BLOCKS
+#define HCP_NORM_MIN_BLOCKS 3
+#endif
 namespace {
-
 constexpr u32 HCP_NORM_WARPS = HCP_NORM_THREADS >> 5u;
 
 TESSERA_FN float4 hc_unpack4(u32 lo, u32 hi) {
@@ -222,17 +220,54 @@ TESSERA_FN void hc_post_body(
     }
 }
 
+TESSERA_FN void hc_inj_accum8(float4& acc, float4 n0, float4 n1, const u16* __restrict__ w, u32 j0, u32 cnt, u32 k, u32 col) {
+    u64 b = u64(j0) * k + col;
+    if (cnt > 0u) acc.x += hc_dot8_bf16(n0, n1, __ldg(reinterpret_cast<const uint4*>(w + b)));
+    if (cnt > 1u) acc.y += hc_dot8_bf16(n0, n1, __ldg(reinterpret_cast<const uint4*>(w + b + k)));
+    if (cnt > 2u) acc.z += hc_dot8_bf16(n0, n1, __ldg(reinterpret_cast<const uint4*>(w + b + u64(k) * 2u)));
+    if (cnt > 3u) acc.w += hc_dot8_bf16(n0, n1, __ldg(reinterpret_cast<const uint4*>(w + b + u64(k) * 3u)));
+}
+TESSERA_FN void hc_inj_accum1(float4& acc, float nv, const u16* __restrict__ w, u32 j0, u32 cnt, u32 k, u32 col) {
+    u64 b = u64(j0) * k + col;
+    if (cnt > 0u) acc.x = fmaf(prim::from_bf16(__ldg(w + b)), nv, acc.x);
+    if (cnt > 1u) acc.y = fmaf(prim::from_bf16(__ldg(w + b + k)), nv, acc.y);
+    if (cnt > 2u) acc.z = fmaf(prim::from_bf16(__ldg(w + b + u64(k) * 2u)), nv, acc.z);
+    if (cnt > 3u) acc.w = fmaf(prim::from_bf16(__ldg(w + b + u64(k) * 3u)), nv, acc.w);
+}
+TESSERA_FN float hc_wr_sum(float v) {
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+TESSERA_FN void hc_inj_reduce_store(float4 acc, float* ws, void* __restrict__ io, u64 dst, u32 cnt, float s1, float s2, u32 ifl, u32 tid, u32 warp, u32 lane) {
+    if (cnt > 0u) { float v = hc_wr_sum(acc.x); if (lane == 0u) ws[warp * 4u + 0u] = v; }
+    if (cnt > 1u) { float v = hc_wr_sum(acc.y); if (lane == 0u) ws[warp * 4u + 1u] = v; }
+    if (cnt > 2u) { float v = hc_wr_sum(acc.z); if (lane == 0u) ws[warp * 4u + 2u] = v; }
+    if (cnt > 3u) { float v = hc_wr_sum(acc.w); if (lane == 0u) ws[warp * 4u + 3u] = v; }
+    prim::block_sync();
+    if (tid < cnt) {
+        float s = 0.0f;
+#pragma unroll
+        for (u32 wi = 0u; wi < HCP_NORM_WARPS; ++wi) s += ws[wi * 4u + tid];
+        if ((ifl & 2u) != 0u) s = prim::round_bf16(s);
+        float t = s1 * s;
+        if ((ifl & 4u) != 0u) t = prim::round_bf16(t);
+        float v = hc_sigmoid(t);
+        if ((ifl & 8u) != 0u) v = prim::round_bf16(v);
+        hc_st1(io, dst + tid, (ifl & 1u) != 0u, s2 * v);
+    }
+}
+
 // Fused HyperConn residual injection, RMSNorm, and optional inject projection.
-template <bool GATED, u32 MAX_INJ>
+template <bool GATED, bool INJECT>
 TESSERA_FN void hc_norm_body(
     const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj_in,
     const void* __restrict__ gain, const u16* __restrict__ w_inj, const void* __restrict__ y2,
     const void* __restrict__ gate, void* __restrict__ inj_out, void* __restrict__ hn,
     void* __restrict__ hyper_next, u32 rows, u32 hc, u32 hidden, u32 n_inj, float eps, float s1,
-    float s2, bool h_bf16, bool y_bf16, bool i_bf16, bool g_bf16, bool hn_bf16, bool o_bf16,
-    bool y2_bf16, bool g2_bf16, u32 inj_flags) {
+    float s2, u32 flags, u32 inj_flags) {
     u32 r, h_lo, h_hi;
-    if constexpr (MAX_INJ == 0u) {
+    if constexpr (!INJECT) {
         u32 rh = blockIdx.x;
         r = rh / hc;
         h_lo = rh - r * hc;
@@ -245,121 +280,102 @@ TESSERA_FN void hc_norm_body(
     if (r >= rows) return;
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    constexpr u32 WS_COLS = MAX_INJ > 0u ? MAX_INJ : 1u;
+    constexpr u32 WS_COLS = INJECT ? 4u : 1u;
     __shared__ float ws[HCP_NORM_WARPS * WS_COLS];
     float sg = 0.0f;
-    if constexpr (GATED) sg = hc_sigmoid(hc_ld1(gate, r, g2_bf16));
-    u64 off_y = u64(r) * hidden, k_dim = u64(hc) * hidden;
-
-    float acc[WS_COLS];
-    if constexpr (MAX_INJ > 0u) {
-#pragma unroll
-        for (u32 j = 0u; j < MAX_INJ; ++j) acc[j] = 0.0f;
-    }
+    if constexpr (GATED) sg = hc_sigmoid(hc_ld1(gate, r, (flags & 128u) != 0u));
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     if ((hidden & 7u) == 0u && hidden <= (HCP_NORM_THREADS << 3u)) {
         u32 c = tid << 3u;
         float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (c < hidden) {
-            hc_ld8(y, off_y + c, y_bf16, y0, y1);
+            u64 off_y = u64(r) * hidden + c;
+            hc_ld8(y, off_y, (flags & 2u) != 0u, y0, y1);
             if constexpr (GATED) {
                 float4 s0, s1;
-                hc_ld8(y2, off_y + c, y2_bf16, s0, s1);
+                hc_ld8(y2, off_y, (flags & 64u) != 0u, s0, s1);
                 y0 = hc_axpy4(y0, s0, sg);
                 y1 = hc_axpy4(y1, s1, sg);
             }
         }
         for (u32 h = h_lo; h < h_hi; ++h) {
-            float iv = hc_ld1(inj_in, u64(r) * hc + h, i_bf16);
-            u64 off_h = (u64(r) * hc + h) * hidden, off_g = u64(h) * hidden;
+            float iv = hc_ld1(inj_in, u64(r) * hc + h, (flags & 4u) != 0u);
+            u64 off_h = (u64(r) * hc + h) * hidden;
             float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             float s = 0.0f;
             if (c < hidden) {
                 float4 hp0, hp1;
-                hc_ld8(hyper, off_h + c, h_bf16, hp0, hp1);
+                hc_ld8(hyper, off_h + c, (flags & 1u) != 0u, hp0, hp1);
                 o0 = hc_axpy4(hp0, y0, iv);
                 o1 = hc_axpy4(hp1, y1, iv);
-                hc_st8_round(hyper_next, off_h + c, o_bf16, o0, o1);
+                hc_st8_round(hyper_next, off_h + c, (flags & 32u) != 0u, o0, o1);
                 s = o0.x * o0.x + o0.y * o0.y + o0.z * o0.z + o0.w * o0.w
                   + o1.x * o1.x + o1.y * o1.y + o1.z * o1.z + o1.w * o1.w;
             }
             float inv = hc_rms_inv_fast(s, o0, o1, c < hidden, hidden, eps, ws, warp, lane);
             if (c < hidden) {
+                u32 col = h * hidden + c;
                 float4 ga, gb;
-                hc_ld8(gain, off_g + c, g_bf16, ga, gb);
-                float4 n0 = hc_gain4(o0, ga, inv), n1 = hc_gain4(o1, gb, inv);
-                if constexpr (MAX_INJ == 0u) {
-                    hc_st8(hn, off_h + c, hn_bf16, n0, n1);
+                hc_ld8(gain, col, (flags & 8u) != 0u, ga, gb);
+                o0 = hc_gain4(o0, ga, inv);
+                o1 = hc_gain4(o1, gb, inv);
+                if constexpr (!INJECT) {
+                    hc_st8(hn, off_h + c, (flags & 16u) != 0u, o0, o1);
                 } else {
-                    hc_st8_round(hn, off_h + c, hn_bf16, n0, n1);
-                    u64 w_col = off_g + c;
-#pragma unroll
-                    for (u32 j = 0u; j < MAX_INJ; ++j) {
-                        if (j < n_inj) {
-                            uint4 wv = __ldg(
-                                reinterpret_cast<const uint4*>(w_inj + u64(j) * k_dim + w_col));
-                            acc[j] += hc_dot8_bf16(n0, n1, wv);
-                        }
-                    }
+                    hc_st8_round(hn, off_h + c, (flags & 16u) != 0u, o0, o1);
+                    hc_inj_accum8(acc, o0, o1, w_inj, 0u, n_inj, hc * hidden, col);
                 }
             }
         }
     } else {
+        u64 off_y = u64(r) * hidden;
         for (u32 h = h_lo; h < h_hi; ++h) {
-            float iv = hc_ld1(inj_in, u64(r) * hc + h, i_bf16);
-            u64 off_h = (u64(r) * hc + h) * hidden, off_g = u64(h) * hidden;
+            float iv = hc_ld1(inj_in, u64(r) * hc + h, (flags & 4u) != 0u);
+            u64 off_h = (u64(r) * hc + h) * hidden;
+            u32 off_g = h * hidden;
             float s = 0.0f;
             for (u64 c = tid; c < hidden; c += HCP_NORM_THREADS) {
-                float yv = hc_ld1(y, off_y + c, y_bf16);
-                if constexpr (GATED) yv += hc_ld1(y2, off_y + c, y2_bf16) * sg;
+                float yv = hc_ld1(y, off_y + c, (flags & 2u) != 0u);
+                if constexpr (GATED) yv += hc_ld1(y2, off_y + c, (flags & 64u) != 0u) * sg;
                 float v = hc_st1_round(
-                    hyper_next, off_h + c, o_bf16, hc_ld1(hyper, off_h + c, h_bf16) + yv * iv);
+                    hyper_next, off_h + c, (flags & 32u) != 0u,
+                    hc_ld1(hyper, off_h + c, (flags & 1u) != 0u) + yv * iv);
                 s += v * v;
             }
-            float inv = hc_rms_inv_slow(s, hyper_next, off_h, o_bf16, tid, hidden, eps, ws, warp, lane);
+            float inv = hc_rms_inv_slow(
+                s, hyper_next, off_h, (flags & 32u) != 0u, tid, hidden, eps, ws, warp, lane);
             for (u64 c = tid; c < hidden; c += HCP_NORM_THREADS) {
-                float rv = hc_ld1(hyper_next, off_h + c, o_bf16) * inv;
-                float gv = hc_ld1(gain, off_g + c, g_bf16);
-                if constexpr (MAX_INJ == 0u) {
-                    hc_st1(hn, off_h + c, hn_bf16, fmaf(rv, gv, rv));
+                float rv = hc_ld1(hyper_next, off_h + c, (flags & 32u) != 0u) * inv;
+                float gv = hc_ld1(gain, u64(off_g) + c, (flags & 8u) != 0u);
+                if constexpr (!INJECT) {
+                    hc_st1(hn, off_h + c, (flags & 16u) != 0u, fmaf(rv, gv, rv));
                 } else {
-                    float nv = hc_st1_round(hn, off_h + c, hn_bf16, fmaf(rv, gv, rv));
-                    u64 w_col = off_g + c;
-#pragma unroll
-                    for (u32 j = 0u; j < MAX_INJ; ++j) {
-                        if (j < n_inj) {
-                            float wv = prim::from_bf16(__ldg(w_inj + u64(j) * k_dim + w_col));
-                            acc[j] = fmaf(wv, nv, acc[j]);
-                        }
-                    }
+                    float nv = hc_st1_round(hn, off_h + c, (flags & 16u) != 0u, fmaf(rv, gv, rv));
+                    hc_inj_accum1(acc, nv, w_inj, 0u, n_inj, hc * hidden, u32(off_g + c));
                 }
             }
         }
     }
 
-    if constexpr (MAX_INJ > 0u) {
-#pragma unroll
-        for (u32 j = 0u; j < MAX_INJ; ++j) {
-            if (j < n_inj) {
-                float v = acc[j];
-#pragma unroll
-                for (u32 off = 16u; off > 0u; off >>= 1u) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-                if (lane == 0u) ws[warp * MAX_INJ + j] = v;
+    if constexpr (INJECT) {
+        u32 k_dim = hc * hidden;
+        u64 dst_row = u64(r) * n_inj;
+        hc_inj_reduce_store(
+            acc, ws, inj_out, dst_row, n_inj < 4u ? n_inj : 4u, s1, s2, inj_flags, tid, warp, lane);
+        for (u32 j0 = 4u; j0 < n_inj; j0 += 4u) {
+            prim::block_sync();
+            u32 cnt = (n_inj - j0 < 4u) ? (n_inj - j0) : 4u;
+            acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            u64 row_hn = u64(r) * k_dim;
+            for (u32 k = tid; k < k_dim; k += HCP_NORM_THREADS) {
+                float nv = hc_ld1(hn, row_hn + k, (flags & 16u) != 0u);
+                hc_inj_accum1(acc, nv, w_inj, j0, cnt, k_dim, k);
             }
-        }
-        prim::block_sync();
-        if (tid < n_inj) {
-            float s = 0.0f;
-#pragma unroll
-            for (u32 wi = 0u; wi < HCP_NORM_WARPS; ++wi) s += ws[wi * MAX_INJ + tid];
-            if ((inj_flags & 2u) != 0u) s = prim::round_bf16(s);
-            float t = s1 * s;
-            if ((inj_flags & 4u) != 0u) t = prim::round_bf16(t);
-            float v = hc_sigmoid(t);
-            if ((inj_flags & 8u) != 0u) v = prim::round_bf16(v);
-            hc_st1(inj_out, u64(r) * n_inj + tid, (inj_flags & 1u) != 0u, s2 * v);
+            hc_inj_reduce_store(
+                acc, ws, inj_out, dst_row + j0, cnt, s1, s2, inj_flags, tid, warp, lane);
         }
     }
 }
@@ -367,76 +383,34 @@ TESSERA_FN void hc_norm_body(
 }  // namespace
 
 #define HC_BIT(B) ((flags & (1u << (B))) != 0u)
-#define HC_P(N, H, Y, I, O)                                                                        \
-    extern "C" __global__ __launch_bounds__(HCP_THREADS) void N(                                   \
-        const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i,        \
-        void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 flags) {                                  \
-        (void)flags;                                                                               \
-        hc_post_body<false>(h, y, i, nullptr, nullptr, o, r, hc, hd, H, Y, I, O, false, false);    \
-    }
-#define HC_PG(N, H, Y, I, O, Y2, G2)                                                               \
-    extern "C" __global__ __launch_bounds__(HCP_THREADS) void N(                                   \
-        const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i,        \
-        const void* __restrict__ y2, const void* __restrict__ g, void* __restrict__ o, u32 r,      \
-        u32 hc, u32 hd, u32 flags) {                                                               \
-        (void)flags;                                                                               \
-        hc_post_body<true>(h, y, i, y2, g, o, r, hc, hd, H, Y, I, O, Y2, G2);                      \
-    }
-#define HC_PN(N, H, Y, I, G, HN, O)                                                                \
-    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void N(                              \
-        const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i,        \
-        const void* __restrict__ g, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc,    \
-        u32 hd, float eps, u32 flags) {                                                            \
-        (void)flags;                                                                               \
-        hc_norm_body<false, 0u>(h, y, i, g, nullptr, nullptr, nullptr, nullptr, hn, o, r, hc, hd,  \
-                                0u, eps, 1.0f, 1.0f, H, Y, I, G, HN, O, false, false, 0u);         \
-    }
-#define HC_PNG(N, H, Y, I, G, HN, O, Y2, G2)                                                       \
-    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void N(                              \
-        const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i,        \
-        const void* __restrict__ g, const void* __restrict__ y2, const void* __restrict__ gt,      \
-        void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, float eps, u32 flags) {\
-        (void)flags;                                                                               \
-        hc_norm_body<true, 0u>(h, y, i, g, nullptr, y2, gt, nullptr, hn, o, r, hc, hd, 0u, eps,    \
-                               1.0f, 1.0f, H, Y, I, G, HN, O, Y2, G2, 0u);                         \
-    }
-#define HC_PNI(N, M, H, Y, I, G, HN, O)                                                            \
-    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void N(                              \
-        const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i,        \
-        const void* __restrict__ g, const u16* __restrict__ w, void* __restrict__ io,              \
-        void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 ni, float eps,     \
-        float s1, float s2, u32 flags, u32 ifl) {                                                  \
-        (void)flags;                                                                               \
-        hc_norm_body<false, M>(h, y, i, g, w, nullptr, nullptr, io, hn, o, r, hc, hd, ni, eps, s1, \
-                               s2, H, Y, I, G, HN, O, false, false, ifl);                          \
-    }
-#define HC_PNIG(N, M, H, Y, I, G, HN, O, Y2, G2)                                                   \
-    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void N(                              \
-        const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i,        \
-        const void* __restrict__ g, const u16* __restrict__ w, const void* __restrict__ y2,        \
-        const void* __restrict__ gt, void* __restrict__ io, void* __restrict__ hn,                 \
-        void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 ni, float eps, float s1, float s2,        \
-        u32 flags, u32 ifl) {                                                                      \
-        (void)flags;                                                                               \
-        hc_norm_body<true, M>(h, y, i, g, w, y2, gt, io, hn, o, r, hc, hd, ni, eps, s1, s2, H, Y,  \
-                              I, G, HN, O, Y2, G2, ifl);                                           \
-    }
+#define HC_P(N, H, Y, I, O) \
+    extern "C" __global__ __launch_bounds__(HCP_THREADS) void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 flags) { (void)flags; hc_post_body<false>(h, y, i, nullptr, nullptr, o, r, hc, hd, H, Y, I, O, false, false); }
+#define HC_PG(N, H, Y, I, O, Y2, G2) \
+    extern "C" __global__ __launch_bounds__(HCP_THREADS) void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ y2, const void* __restrict__ g, void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 flags) { (void)flags; hc_post_body<true>(h, y, i, y2, g, o, r, hc, hd, H, Y, I, O, Y2, G2); }
+#define HC_PN(N, FL) \
+    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_MIN_BLOCKS) void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, float eps, u32 flags) { (void)flags; hc_norm_body<false, false>(h, y, i, g, nullptr, nullptr, nullptr, nullptr, hn, o, r, hc, hd, 0u, eps, 1.0f, 1.0f, FL, 0u); }
+#define HC_PNG(N, FL) \
+    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, const void* __restrict__ y2, const void* __restrict__ gt, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, float eps, u32 flags) { (void)flags; hc_norm_body<true, false>(h, y, i, g, nullptr, y2, gt, nullptr, hn, o, r, hc, hd, 0u, eps, 1.0f, 1.0f, FL, 0u); }
+#define HC_PNI(N, FL) \
+    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_MIN_BLOCKS) void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, const u16* __restrict__ w, void* __restrict__ io, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 ni, float eps, float s1, float s2, u32 flags, u32 ifl) { (void)flags; hc_norm_body<false, true>(h, y, i, g, w, nullptr, nullptr, io, hn, o, r, hc, hd, ni, eps, s1, s2, FL, ifl); }
+#define HC_PNIG(N, FL) \
+    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_MIN_BLOCKS) void N(const void* __restrict__ h, const void* __restrict__ y, const void* __restrict__ i, const void* __restrict__ g, const u16* __restrict__ w, const void* __restrict__ y2, const void* __restrict__ gt, void* __restrict__ io, void* __restrict__ hn, void* __restrict__ o, u32 r, u32 hc, u32 hd, u32 ni, float eps, float s1, float s2, u32 flags, u32 ifl) { (void)flags; hc_norm_body<true, true>(h, y, i, g, w, y2, gt, io, hn, o, r, hc, hd, ni, eps, s1, s2, FL, ifl); }
 
 HC_P(cuda_hc_post_f32, false, false, false, false)
 HC_P(cuda_hc_post_bf16, true, true, true, true)
 HC_P(cuda_hc_post_mixed, HC_BIT(0), HC_BIT(1), HC_BIT(2), HC_BIT(3))
 HC_PG(cuda_hc_post_gated_bf16, true, true, true, true, true, true)
 HC_PG(cuda_hc_post_gated_mixed, HC_BIT(0), HC_BIT(1), HC_BIT(2), HC_BIT(3), HC_BIT(4), HC_BIT(5))
-HC_PN(cuda_hc_post_norm_bf16, true, true, true, true, true, true)
-HC_PN(cuda_hc_post_norm_f32, false, false, false, false, false, false)
-HC_PN(cuda_hc_post_norm_mixed, HC_BIT(0), HC_BIT(1), HC_BIT(2), HC_BIT(3), HC_BIT(4), HC_BIT(5))
-HC_PNG(cuda_hc_post_norm_gated_bf16, true, true, true, true, true, true, true, true)
-HC_PNG(cuda_hc_post_norm_gated_mixed, HC_BIT(0), HC_BIT(1), HC_BIT(2), HC_BIT(3), HC_BIT(4), HC_BIT(5), HC_BIT(6), HC_BIT(7))
-HC_PNI(cuda_hc_post_norm_inject_bf16, 4u, true, true, true, true, true, true)
-HC_PNI(cuda_hc_post_norm_inject_f32, 16u, false, false, false, false, false, false)
-HC_PNI(cuda_hc_post_norm_inject_mixed, 16u, HC_BIT(0), HC_BIT(1), HC_BIT(2), HC_BIT(3), HC_BIT(4), HC_BIT(5))
-HC_PNIG(cuda_hc_post_norm_inject_gated_bf16, 4u, true, true, true, true, true, true, true, true)
-HC_PNIG(cuda_hc_post_norm_inject_gated_mixed, 16u, HC_BIT(0), HC_BIT(1), HC_BIT(2), HC_BIT(3), HC_BIT(4), HC_BIT(5), HC_BIT(6), HC_BIT(7))
+HC_PN(cuda_hc_post_norm_bf16, 0x3Fu)
+HC_PN(cuda_hc_post_norm_f32, 0u)
+HC_PN(cuda_hc_post_norm_mixed, flags)
+HC_PNG(cuda_hc_post_norm_gated_bf16, 0xFFu)
+HC_PNG(cuda_hc_post_norm_gated_mixed, flags)
+HC_PNI(cuda_hc_post_norm_inject_bf16, 0x3Fu)
+HC_PNI(cuda_hc_post_norm_inject_f32, 0u)
+HC_PNI(cuda_hc_post_norm_inject_mixed, flags)
+HC_PNIG(cuda_hc_post_norm_inject_gated_bf16, 0xFFu)
+HC_PNIG(cuda_hc_post_norm_inject_gated_mixed, flags)
 
 #undef HC_BIT
 #undef HC_P

@@ -11,8 +11,7 @@ use tessera_lower::{
 const THREADS: usize = 256;
 pub(super) const NORM_THREADS: usize = 320;
 const NORM_SMEM: usize = 40;
-pub(super) const NORM_INJ4_SMEM: usize = 160;
-pub(super) const NORM_INJ16_SMEM: usize = 640;
+pub(super) const NORM_INJ_SMEM: usize = 160;
 const MAX_HC: usize = 16;
 pub(super) const MAX_INJ: usize = 16;
 
@@ -26,11 +25,12 @@ pub(super) mod base {
         concrete {
             hcp_threads: HCP_THREADS = 256;
             hcp_norm_threads: HCP_NORM_THREADS = 320;
+            hcp_norm_min_blocks: HCP_NORM_MIN_BLOCKS = 3;
         }
     }
 
     const fn required(_: &Port) -> &'static [&'static str] {
-        &["hcp_threads", "hcp_norm_threads"]
+        &["hcp_threads", "hcp_norm_threads", "hcp_norm_min_blocks"]
     }
 
     pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {

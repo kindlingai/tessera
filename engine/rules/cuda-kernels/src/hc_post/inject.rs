@@ -9,20 +9,20 @@ use tessera_lower::{
 };
 
 use super::{
-    MAX_INJ, NORM_INJ4_SMEM, NORM_INJ16_SMEM, NORM_THREADS, PORT, base, flag_bf16, flag_bytes,
-    flag_form, form_bf16, match_hc_post_norm,
+    MAX_INJ, NORM_INJ_SMEM, NORM_THREADS, PORT, base, flag_bf16, flag_bytes, flag_form, form_bf16,
+    match_hc_post_norm,
 };
 
 /// Minimum rows where 1 block/row beats parallel small-M kernels.
 const INJECT_MIN_ROWS: usize = 33;
 
-fn inject_spec(gated: bool, flags: u8, n_inj: usize) -> (&'static str, usize) {
-    match (gated, flags, n_inj <= 4) {
-        (false, 0b11_1111, true) => ("cuda_hc_post_norm_inject_bf16", NORM_INJ4_SMEM),
-        (false, 0, _) => ("cuda_hc_post_norm_inject_f32", NORM_INJ16_SMEM),
-        (false, _, _) => ("cuda_hc_post_norm_inject_mixed", NORM_INJ16_SMEM),
-        (true, 0b1111_1111, true) => ("cuda_hc_post_norm_inject_gated_bf16", NORM_INJ4_SMEM),
-        (true, _, _) => ("cuda_hc_post_norm_inject_gated_mixed", NORM_INJ16_SMEM),
+fn inject_entry(gated: bool, flags: u8) -> &'static str {
+    match (gated, flags) {
+        (false, 0b11_1111) => "cuda_hc_post_norm_inject_bf16",
+        (false, 0) => "cuda_hc_post_norm_inject_f32",
+        (false, _) => "cuda_hc_post_norm_inject_mixed",
+        (true, 0b1111_1111) => "cuda_hc_post_norm_inject_gated_bf16",
+        (true, _) => "cuda_hc_post_norm_inject_gated_mixed",
     }
 }
 
@@ -37,8 +37,8 @@ fn inject_spec(gated: bool, flags: u8, n_inj: usize) -> (&'static str, usize) {
     accepts = pni_accepts,
     emits = pni_emits,
     emits_at = pni_emits_at,
-    needs = needs(Backend::Cuda, inject_spec(self.gated, self.flags, self.n_inj).1, NORM_THREADS),
-    source = PORT.source(self.tune, inject_spec(self.gated, self.flags, self.n_inj).0),
+    needs = needs(Backend::Cuda, NORM_INJ_SMEM, NORM_THREADS),
+    source = PORT.source(self.tune, inject_entry(self.gated, self.flags)),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((
@@ -126,7 +126,6 @@ fn pni_load(k: &HcPostNormInject, _: usize) -> Option<Load> {
         ]);
     }
     let inj_b = if (k.inj_flags & 1) != 0 { 2 } else { 4 } * k.rows * k.n_inj;
-    let smem = inject_spec(k.gated, k.flags, k.n_inj).1;
     Some(Load {
         threads: k.rows * NORM_THREADS,
         group: NORM_THREADS,
@@ -134,7 +133,7 @@ fn pni_load(k: &HcPostNormInject, _: usize) -> Option<Load> {
         reads,
         written: flag_bytes(k.flags, 4, h_el) + flag_bytes(k.flags, 5, h_el) + inj_b as f64,
         flight: NORM_THREADS as f64,
-        group_bytes: smem as f64,
+        group_bytes: NORM_INJ_SMEM as f64,
         ..Load::default()
     })
 }
