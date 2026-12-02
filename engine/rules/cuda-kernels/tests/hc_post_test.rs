@@ -536,6 +536,7 @@ const INJ_CASES: &[InjCase] = &[
     (36, 4, 3072, 4, B, true, true, Some(0.25), Some(2.0)),
     (41, 4, 13, 3, F, false, true, Some(0.5), Some(1.5)),
     (35, 2, 64, 16, B, true, false, None, None),
+    (38, 4, 2560, 7, B, true, true, Some(0.25), Some(2.0)),
     (64, 4, 2560, 8, B, true, true, Some(0.25), Some(2.0)),
 ];
 
@@ -554,6 +555,9 @@ fn hc_inject_select() {
         let g = hc_graph(sp_inj(hc as u64, hidden as u64, dt, gated, ic));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!((plan.steps.len(), plan.steps[0].rule), (1, PNI));
+        if n_inj > 4 {
+            assert!(plan.steps[0].kernel.entry().ends_with("_mixed"));
+        }
         let reads = plan.steps[0].kernel.load(1).unwrap().reads.len();
         assert_eq!(reads, 5 + 2 * usize::from(gated));
         keys.push(plan.steps[0].kernel.load_key().unwrap());
@@ -610,6 +614,9 @@ fn hc_inject_parity() {
         let dev = device_for(&s, plat.clone(), bf16, true);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!((plan.steps.len(), plan.steps[0].rule), (1, PNI));
+        if n_inj > 4 {
+            assert!(plan.steps[0].kernel.entry().ends_with("_mixed"));
+        }
         let k_dim = hc * hidden;
         let sc = (k_dim as f32).sqrt().recip();
         let w = make_scaled(vec![n_inj, k_dim], B, sc, &mut rng);

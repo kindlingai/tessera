@@ -16,13 +16,13 @@ use super::{
 /// Minimum rows where 1 block/row beats parallel small-M kernels.
 const INJECT_MIN_ROWS: usize = 33;
 
-fn inject_entry(gated: bool, flags: u8) -> &'static str {
-    match (gated, flags) {
-        (false, 0b11_1111) => "cuda_hc_post_norm_inject_bf16",
-        (false, 0) => "cuda_hc_post_norm_inject_f32",
-        (false, _) => "cuda_hc_post_norm_inject_mixed",
-        (true, 0b1111_1111) => "cuda_hc_post_norm_inject_gated_bf16",
-        (true, _) => "cuda_hc_post_norm_inject_gated_mixed",
+fn inject_entry(gated: bool, flags: u8, n_inj: usize) -> &'static str {
+    match (gated, flags, n_inj <= 4) {
+        (false, 0b11_1111, true) => "cuda_hc_post_norm_inject_bf16",
+        (false, 0, true) => "cuda_hc_post_norm_inject_f32",
+        (false, _, _) => "cuda_hc_post_norm_inject_mixed",
+        (true, 0b1111_1111, true) => "cuda_hc_post_norm_inject_gated_bf16",
+        (true, _, _) => "cuda_hc_post_norm_inject_gated_mixed",
     }
 }
 
@@ -38,7 +38,7 @@ fn inject_entry(gated: bool, flags: u8) -> &'static str {
     emits = pni_emits,
     emits_at = pni_emits_at,
     needs = needs(Backend::Cuda, NORM_INJ_SMEM, NORM_THREADS),
-    source = PORT.source(self.tune, inject_entry(self.gated, self.flags)),
+    source = PORT.source(self.tune, inject_entry(self.gated, self.flags, self.n_inj)),
     launches = pni_launches,
     load = pni_load,
     load_key = load_key((

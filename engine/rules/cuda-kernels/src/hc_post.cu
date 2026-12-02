@@ -317,7 +317,7 @@ TESSERA_FN void hc_norm_body(
             }
             float inv = hc_rms_inv_fast(s, o0, o1, c < hidden, hidden, eps, ws, warp, lane);
             if (c < hidden) {
-                u32 col = h * hidden + c;
+                u64 col = u64(h) * hidden + c;
                 float4 ga, gb;
                 hc_ld8(gain, col, (flags & 8u) != 0u, ga, gb);
                 o0 = hc_gain4(o0, ga, inv);
@@ -326,7 +326,7 @@ TESSERA_FN void hc_norm_body(
                     hc_st8(hn, off_h + c, (flags & 16u) != 0u, o0, o1);
                 } else {
                     hc_st8_round(hn, off_h + c, (flags & 16u) != 0u, o0, o1);
-                    hc_inj_accum8(acc, o0, o1, w_inj, 0u, n_inj, hc * hidden, col);
+                    hc_inj_accum8(acc, o0, o1, w_inj, 0u, n_inj, hc * hidden, u32(col));
                 }
             }
         }
@@ -335,7 +335,7 @@ TESSERA_FN void hc_norm_body(
         for (u32 h = h_lo; h < h_hi; ++h) {
             float iv = hc_ld1(inj_in, u64(r) * hc + h, (flags & 4u) != 0u);
             u64 off_h = (u64(r) * hc + h) * hidden;
-            u32 off_g = h * hidden;
+            u64 off_g = u64(h) * hidden;
             float s = 0.0f;
             for (u64 c = tid; c < hidden; c += HCP_NORM_THREADS) {
                 float yv = hc_ld1(y, off_y + c, (flags & 2u) != 0u);
@@ -349,7 +349,7 @@ TESSERA_FN void hc_norm_body(
                 s, hyper_next, off_h, (flags & 32u) != 0u, tid, hidden, eps, ws, warp, lane);
             for (u64 c = tid; c < hidden; c += HCP_NORM_THREADS) {
                 float rv = hc_ld1(hyper_next, off_h + c, (flags & 32u) != 0u) * inv;
-                float gv = hc_ld1(gain, u64(off_g) + c, (flags & 8u) != 0u);
+                float gv = hc_ld1(gain, off_g + c, (flags & 8u) != 0u);
                 if constexpr (!INJECT) {
                     hc_st1(hn, off_h + c, (flags & 16u) != 0u, fmaf(rv, gv, rv));
                 } else {
@@ -370,9 +370,9 @@ TESSERA_FN void hc_norm_body(
             u32 cnt = (n_inj - j0 < 4u) ? (n_inj - j0) : 4u;
             acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             u64 row_hn = u64(r) * k_dim;
-            for (u32 k = tid; k < k_dim; k += HCP_NORM_THREADS) {
+            for (u64 k = tid; k < k_dim; k += HCP_NORM_THREADS) {
                 float nv = hc_ld1(hn, row_hn + k, (flags & 16u) != 0u);
-                hc_inj_accum1(acc, nv, w_inj, j0, cnt, k_dim, k);
+                hc_inj_accum1(acc, nv, w_inj, j0, cnt, k_dim, u32(k));
             }
             hc_inj_reduce_store(
                 acc, ws, inj_out, dst_row + j0, cnt, s1, s2, inj_flags, tid, warp, lane);
