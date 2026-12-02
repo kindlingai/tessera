@@ -13,7 +13,7 @@ use tessera_engine::keys::{Keys, Offered};
 use tessera_engine::trellis::{Codebook, form_for};
 use tessera_engine::{Norm, PathSeg};
 
-struct Mock(Vec<Slice>);
+pub(crate) struct Mock(pub(crate) Vec<Slice>);
 
 impl Offer for Mock {
     fn slices(&self) -> Vec<Slice> {
@@ -30,7 +30,7 @@ impl Offer for Mock {
     }
 }
 
-fn sl(name: impl Into<String>, shape: &[usize]) -> Slice {
+pub(crate) fn sl(name: impl Into<String>, shape: &[usize]) -> Slice {
     Slice {
         name: name.into(),
         shape: shape.to_vec(),
@@ -62,7 +62,7 @@ fn draft_slices(layers: usize) -> Vec<Slice> {
     out
 }
 
-fn read_cfg(json: &str, target: &TargetSpec) -> Config {
+pub(crate) fn read_cfg(json: &str, target: &TargetSpec) -> Config {
     let offer = Offered::parse("config.json", json).unwrap();
     let mut keys = Keys::new(std::slice::from_ref(&offer));
     let cfg = Config::read(&mut keys, target, 1, 64);

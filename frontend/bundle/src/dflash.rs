@@ -3,6 +3,7 @@
 use crate::names::Rule;
 use crate::repack::{self, Repack};
 use crate::{Bundle, Overrides, Stream, Weights, load_tapped, offer};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
@@ -881,6 +882,17 @@ fn melded_config(
     crate::df2p::read_synth_config(MELDED_FILE, json, target, at)
 }
 
+/// Resolves `<target>/drafter` when `--draft auto` passes `target_dir`.
+pub(crate) fn resolve_baked_dir<'a>(target_dir: &Path, draft_dir: &'a Path) -> Cow<'a, Path> {
+    let baked = target_dir.join("drafter");
+    let has = baked.is_dir() && (exlr8::is_release(&baked) || baked.join("config.json").is_file());
+    if draft_dir == target_dir && has {
+        Cow::Owned(baked)
+    } else {
+        Cow::Borrowed(draft_dir)
+    }
+}
+
 /// Loads a tapped target model and its DFlash drafter.
 pub fn load(
     [target_dir, draft_dir]: [&Path; 2],
@@ -895,6 +907,8 @@ pub fn load(
         Some(_) => None,
         None => open_melded(draft_dir)?,
     };
+    let baked = resolve_baked_dir(target_dir, draft_dir);
+    let draft_dir = baked.as_ref();
     let target_offer = offer(target_dir, manifest)?;
     let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
     let draft_over = overrides.under("draft");

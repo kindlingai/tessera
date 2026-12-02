@@ -587,3 +587,89 @@ fn qwen4_dense_rules() {
         );
     }
 }
+
+#[test]
+fn dspine_exlr8_auto() {
+    use crate::dflash::{Overlay, draft_pins, extra_rules, resolve_baked_dir as pick};
+    use crate::dflash_test::{Mock, read_cfg, sl};
+    use tessera_engine::dflash::{TargetSpec, stepper_rotated};
+    let base = tessera_testkit::scratch(&format!("baked-draft-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (m, b, other) = (base.join("m"), base.join("m/drafter"), base.join("other"));
+    assert_eq!(pick(&m, &m), m);
+    for rel in ["dense/exlr8-vocab.safetensors", "config.json"] {
+        let _ = std::fs::remove_dir_all(&b);
+        std::fs::create_dir_all(b.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(b.join(rel), "{}").unwrap();
+        assert_eq!(pick(&m, &m), b);
+    }
+    assert_eq!(pick(&m, &other), other);
+    let _ = std::fs::remove_dir_all(&base);
+
+    let target = TargetSpec {
+        vocab: 512,
+        hidden: 256,
+        layers: 4,
+        tied: false,
+    };
+    let json = r#"{"block_size":16,"hidden_size":256,"intermediate_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"draft_block_causal":true,"mask_token_id":1,"target_layer_ids":[0,3],"selected_prefix_code_bridge":{"code_size":128,"rank":64,"eps":1e-6}}}"#;
+    let cfg = read_cfg(json, &target);
+    let g = stepper_rotated::<tessera_engine::Norm>(&cfg);
+    let mut d: Vec<Slice> = [
+        ("hidden_norm.weight", &[256][..]),
+        ("norm.weight", &[256]),
+        ("layers.0.input_layernorm.weight", &[256]),
+        ("layers.0.post_attention_layernorm.weight", &[256]),
+        ("layers.0.self_attn.q_norm.weight", &[64]),
+        ("layers.0.self_attn.k_norm.weight", &[64]),
+        ("selected_prefix_bridge.codebook", &[512, 128]),
+        ("selected_prefix_bridge.gate.weight", &[64, 128]),
+        ("selected_prefix_bridge.gate.bias", &[64]),
+        ("selected_prefix_bridge.predecessor_gate.weight", &[64, 128]),
+        ("selected_prefix_bridge.prev.weight", &[64, 128]),
+        ("selected_prefix_bridge.read_weight", &[128, 256]),
+        (
+            "selected_prefix_bridge.feature_write_weights",
+            &[1, 256, 64],
+        ),
+    ]
+    .into_iter()
+    .map(|(n, s)| sl(n, s))
+    .collect();
+    for (p, r, c) in [
+        ("fc", 256, 512),
+        ("layers.0.self_attn.q_proj", 256, 256),
+        ("layers.0.self_attn.k_proj", 128, 256),
+        ("layers.0.self_attn.v_proj", 128, 256),
+        ("layers.0.self_attn.o_proj", 256, 256),
+        ("layers.0.mlp.gate_proj", 512, 256),
+        ("layers.0.mlp.up_proj", 512, 256),
+        ("layers.0.mlp.down_proj", 256, 512),
+    ] {
+        let mut w = sl(format!("{p}.weight"), &[r, c]);
+        w.stored = Stored::Other;
+        d.push(w);
+        d.push(sl(format!("{p}.suh"), &[c]));
+        d.push(sl(format!("{p}.svh"), &[r]));
+    }
+    let a = Mock(d.clone());
+    let b = Mock(vec![
+        sl("model.embed_tokens.weight", &[512, 256]),
+        sl("lm_head.weight", &[512, 256]),
+    ]);
+    let r = extra_rules(&cfg, &d);
+    let pins = draft_pins(&g, &Overlay::new(&a, &b), 1, &[&r], cfg.quant).unwrap();
+    for (dot, want) in [
+        ("bridge.codebook", "bf16"),
+        ("layers.0.bridge_read", "mxfp8"),
+        ("layers.0.bridge_write", "q4_0"),
+    ] {
+        let p = &g
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == dot)
+            .unwrap()
+            .path;
+        assert_eq!(pins.form(p).name(), want);
+    }
+}
