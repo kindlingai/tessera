@@ -163,6 +163,7 @@ typedef float wmma_f32 __attribute__((ext_vector_type(8)));
 #if defined(__GFX12__)
 typedef _Float16 wmma_f16 __attribute__((ext_vector_type(8)));
 typedef short wmma_bf16 __attribute__((ext_vector_type(8)));
+typedef int wmma_fp8 __attribute__((ext_vector_type(2)));
 TESSERA_FN u32 wmma_row(u32 half, u32 e) { return half * 8u + e; }
 TESSERA_FN u32 wmma_koff(u32 lane) { return (lane >> 4u) << 3u; }
 TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
@@ -170,6 +171,9 @@ TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
 }
 TESSERA_FN wmma_f32 mma_bf16(wmma_f32 acc, wmma_bf16 a, wmma_bf16 b) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, acc);
+}
+TESSERA_FN wmma_f32 mma_fp8(wmma_f32 acc, wmma_fp8 a, wmma_fp8 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
 }
 #else
 typedef _Float16 wmma_f16 __attribute__((ext_vector_type(16)));
@@ -405,7 +409,13 @@ TESSERA_FN float from_e4m3(u8 b) {
 
 // Packs four floats into four OCP E4M3 bytes.
 TESSERA_FN u32 to_e4m3x4(float4 v) {
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(TESSERA_HIP) && defined(__GFX12__)
+    auto clamp_e4m3 = [](float x) {
+        return x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
+    };
+    u32 out = __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v.x), clamp_e4m3(v.y), 0u, false);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(v.z), clamp_e4m3(v.w), out, true);
+#elif defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u16 lo, hi;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v.y), "f"(v.x));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v.w), "f"(v.z));
@@ -418,7 +428,12 @@ TESSERA_FN u32 to_e4m3x4(float4 v) {
 
 // Widens four OCP E4M3 bytes into four floats.
 TESSERA_FN float4 from_e4m3x4(u32 p) {
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(TESSERA_HIP) && defined(__GFX12__)
+    typedef float v2f __attribute__((ext_vector_type(2)));
+    v2f lo = __builtin_amdgcn_cvt_pk_f32_fp8(p, false);
+    v2f hi = __builtin_amdgcn_cvt_pk_f32_fp8(p, true);
+    return make_float4(lo[0], lo[1], hi[0], hi[1]);
+#elif defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u32 h0, h1;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(static_cast<u16>(p)));
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(static_cast<u16>(p >> 16)));

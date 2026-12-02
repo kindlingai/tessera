@@ -151,16 +151,33 @@ TESSERA_FN u32 rocm_f16_to_e4m3(u32 h) {
 
 // Packs two E4M3-rounded f16 values into two E4M3 bytes.
 TESSERA_FN u16 rocm_pack_e4m3x2(u32 h2) {
+#if defined(__GFX12__)
+    float a = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h2 & 0xFFFFu)));
+    float b = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<u16>(h2 >> 16u)));
+    auto clamp_e4m3 = [](float x) {
+        return x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
+    };
+    return static_cast<u16>(__builtin_amdgcn_cvt_pk_fp8_f32(clamp_e4m3(a), clamp_e4m3(b), 0u, false));
+#else
     return static_cast<u16>(rocm_f16_to_e4m3(h2 & 0xFFFFu) | (rocm_f16_to_e4m3(h2 >> 16u) << 8u));
+#endif
 }
 
 // Expands two E4M3 bytes selected by `sel` into exact f16x2.
 TESSERA_FN u32 rocm_e4m3x2_f16x2(u32 w, u32 sel) {
+#if defined(__GFX12__)
+    typedef float v2f __attribute__((ext_vector_type(2)));
+    v2f fv = (sel == 0x04010400u) ? __builtin_amdgcn_cvt_pk_f32_fp8(w, false)
+                                  : __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
+    trellis::f16x2 v = {static_cast<_Float16>(fv[0]), static_cast<_Float16>(fv[1])};
+    return __builtin_bit_cast(u32, v);
+#else
     u32 p = __builtin_amdgcn_perm(0u, w, sel);
     u32 h = ((p << 8u) & 0x80008000u) | ((p << 7u) & 0x3FFF3FFFu);
     trellis::f16x2 v = __builtin_bit_cast(trellis::f16x2, h) *
                        (trellis::f16x2){static_cast<_Float16>(256.0f), static_cast<_Float16>(256.0f)};
     return __builtin_bit_cast(u32, v);
+#endif
 }
 
 // Unpacks tile-packed E4M3 weights into one WMMA fragment.
