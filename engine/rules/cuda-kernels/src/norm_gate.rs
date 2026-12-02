@@ -1,6 +1,6 @@
 //! Fused CUDA RMSNorm with output activation gate.
 
-use tessera_device::{Backend, cuda_rule, f32_only, needs};
+use tessera_device::{Backend, f32_only, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
@@ -8,16 +8,10 @@ use tessera_lower::{
     load_key,
 };
 
-const KERNEL: &str = include_str!("norm_gate.cu");
 const WARP_LANES: usize = 32;
 pub(crate) const SMALL_ROW_LIMIT: usize = 256;
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - 4;
 pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - 128;
-
-tessera_device::device_module!(
-    norm_gate_source,
-    norm_gate_with = Cuda("norm_gate.kernel", KERNEL)
-);
 
 fn pick_entry(warps: usize, w_bf16: bool) -> &'static str {
     match (warps, w_bf16) {
@@ -72,7 +66,11 @@ fn ng_accepts(k: &NormGateCuda, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn ng_source(k: &NormGateCuda) -> Source {
-    norm_gate_with(pick_entry(k.warps, k.w_form.name() == "bf16"), [])
+    tessera_device::cuda_source_with(
+        MODULE.text(),
+        pick_entry(k.warps, k.w_form.name() == "bf16"),
+        [],
+    )
 }
 
 fn ng_load(k: &NormGateCuda, _: usize) -> Option<Load> {
@@ -258,4 +256,30 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-cuda_rule!("norm_gate_cuda", propose);
+mod base {
+    use super::{Draft, T, Tree, propose};
+
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            w1_threads: NG_W1_THREADS = 32;
+            w1_min_groups: NG_W1_MIN_GROUPS = 8;
+            w4_threads: NG_W4_THREADS = 128;
+            w4_min_groups: NG_W4_MIN_GROUPS = 4;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["w1_threads", "w1_min_groups", "w4_threads", "w4_min_groups"]
+    }
+
+    pub fn check(tree: &Tree, at: T, _: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        propose(tree, at).map(Ok)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "norm_gate.cu",
+    base = base,
+    rule = "norm_gate_cuda",
+}

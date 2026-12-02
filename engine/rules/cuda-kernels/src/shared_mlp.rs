@@ -7,16 +7,35 @@ use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
-const KERNEL: &str = include_str!("shared_mlp.cu");
 const WARPS: usize = 2;
 const THREADS: usize = WARPS * 32;
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - WARPS;
 pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
 
-tessera_device::device_module!(
-    shared_mlp_source,
-    shared_mlp_with = Cuda("shared_mlp.kernel", KERNEL)
-);
+mod base {
+    use super::*;
+
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            min_groups: SMLP_MIN_GROUPS = 8;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["min_groups"]
+    }
+
+    pub fn check(tree: &Tree, at: T, _: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        propose_swiglu(tree, at).map(Ok)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "shared_mlp.cu",
+    base = base,
+    rule = "shared_swiglu_cuda",
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WeightKind {
@@ -121,7 +140,7 @@ fn swiglu_source(k: &SharedSwigluCuda) -> Source {
         WeightKind::Mxfp8 => "smlp_swiglu_mxfp8",
         WeightKind::Int4 => "smlp_swiglu_int4",
     };
-    shared_mlp_with(entry, [])
+    tessera_device::cuda_source_with(MODULE.text(), entry, [])
 }
 
 fn swiglu_load(k: &SharedSwigluCuda, _: usize) -> Option<Load> {
@@ -200,7 +219,7 @@ fn down_source(k: &SharedDownScaledCuda) -> Source {
         WeightKind::Mxfp8 => "smlp_down_mxfp8",
         WeightKind::Int4 => "smlp_down_int4",
     };
-    shared_mlp_with(entry, [])
+    tessera_device::cuda_source_with(MODULE.text(), entry, [])
 }
 
 fn down_load(k: &SharedDownScaledCuda, _: usize) -> Option<Load> {
@@ -473,5 +492,4 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     None
 }
 
-cuda_rule!("shared_swiglu_cuda", propose_swiglu);
 cuda_rule!("shared_down_scaled_cuda", propose_down_scaled);

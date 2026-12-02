@@ -4,6 +4,19 @@
 
 using namespace tessera;
 
+#ifndef NG_W1_THREADS
+#define NG_W1_THREADS 32
+#endif
+#ifndef NG_W1_MIN_GROUPS
+#define NG_W1_MIN_GROUPS 8
+#endif
+#ifndef NG_W4_THREADS
+#define NG_W4_THREADS 128
+#endif
+#ifndef NG_W4_MIN_GROUPS
+#define NG_W4_MIN_GROUPS 4
+#endif
+
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -85,25 +98,25 @@ TESSERA_FN void ng_run_row(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(32, 8) void ng_w1_f32(
+extern "C" __global__ __launch_bounds__(NG_W1_THREADS, NG_W1_MIN_GROUPS) void ng_w1_f32(
     const float* x, const float* w, const float* z, float* out,
     float eps, u32 rows, u32 width, u32 act_silu) {
     ng_run_row<float, 1u>(x, w, z, out, eps, rows, width, act_silu);
 }
 
-extern "C" __global__ __launch_bounds__(32, 8) void ng_w1_bf16(
+extern "C" __global__ __launch_bounds__(NG_W1_THREADS, NG_W1_MIN_GROUPS) void ng_w1_bf16(
     const float* x, const u16* w, const float* z, float* out,
     float eps, u32 rows, u32 width, u32 act_silu) {
     ng_run_row<u16, 1u>(x, w, z, out, eps, rows, width, act_silu);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4) void ng_w4_f32(
+extern "C" __global__ __launch_bounds__(NG_W4_THREADS, NG_W4_MIN_GROUPS) void ng_w4_f32(
     const float* x, const float* w, const float* z, float* out,
     float eps, u32 rows, u32 width, u32 act_silu) {
     ng_run_row<float, 4u>(x, w, z, out, eps, rows, width, act_silu);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4) void ng_w4_bf16(
+extern "C" __global__ __launch_bounds__(NG_W4_THREADS, NG_W4_MIN_GROUPS) void ng_w4_bf16(
     const float* x, const u16* w, const float* z, float* out,
     float eps, u32 rows, u32 width, u32 act_silu) {
     ng_run_row<u16, 4u>(x, w, z, out, eps, rows, width, act_silu);
