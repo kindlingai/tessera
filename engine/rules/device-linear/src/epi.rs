@@ -29,7 +29,7 @@ pub(crate) fn r64_ks(m: usize, n: usize, chunks: usize) -> usize {
     pick_divisor(chunks, want, cap)
 }
 
-pub(crate) fn gemv_load_for(
+pub fn gemv_load_for(
     form: &dyn Stored,
     [n, k]: [usize; 2],
     [groups, group]: [usize; 2],
@@ -49,7 +49,7 @@ pub(crate) fn gemv_load_for(
     })
 }
 
-pub(crate) fn gemv_launch(
+pub fn gemv_launch(
     shape: Shape,
     n: usize,
     k: usize,
