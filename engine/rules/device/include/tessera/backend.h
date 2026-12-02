@@ -143,6 +143,49 @@ TESSERA_FN void pause() {
     __builtin_amdgcn_s_sleep(1);
 }
 
+TESSERA_FN void lds_wait() {
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#else
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+}
+
+TESSERA_FN void lds_barrier() {
+#if defined(__GFX12__)
+    __syncthreads();
+#else
+    asm volatile("s_waitcnt lgkmcnt(0)\ns_barrier" ::: "memory");
+#endif
+}
+
+typedef float wmma_f32 __attribute__((ext_vector_type(8)));
+#if defined(__GFX12__)
+typedef _Float16 wmma_f16 __attribute__((ext_vector_type(8)));
+typedef short wmma_bf16 __attribute__((ext_vector_type(8)));
+TESSERA_FN u32 wmma_row(u32 half, u32 e) { return half * 8u + e; }
+TESSERA_FN u32 wmma_koff(u32 lane) { return (lane >> 4u) << 3u; }
+TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+}
+TESSERA_FN wmma_f32 mma_bf16(wmma_f32 acc, wmma_bf16 a, wmma_bf16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, acc);
+}
+#else
+typedef _Float16 wmma_f16 __attribute__((ext_vector_type(16)));
+typedef short wmma_bf16 __attribute__((ext_vector_type(16)));
+TESSERA_FN u32 wmma_row(u32 half, u32 e) { return 2u * e + half; }
+TESSERA_FN u32 wmma_koff(u32) { return 0u; }
+#if defined(__GFX11__)
+TESSERA_FN wmma_f32 mma_f16(wmma_f32 acc, wmma_f16 a, wmma_f16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
+}
+TESSERA_FN wmma_f32 mma_bf16(wmma_f32 acc, wmma_bf16 a, wmma_bf16 b) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+}
+#endif
+#endif
+
 // Wall clock ticks, at hipDeviceAttributeWallClockRate kHz.
 TESSERA_FN u64 clock_ticks() {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \

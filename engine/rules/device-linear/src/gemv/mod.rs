@@ -220,7 +220,7 @@ fn spec(k: &FastGemv) -> Spec {
                 F32Narrow => ("rocm_gemv_f32_narrow", WARPS * 4, n),
                 _ => ("rocm_gemv_f32", 0, n.div_ceil(4)),
             };
-            let trip = rocm_trip(4.0, 0.0, 0.0, 0.0);
+            let trip = rocm_trip(2.0, 0.0, 0.0, 0.0);
             (entry, "rocm_gemv_f32", smem, groups, trip)
         }
         (_, Int4 | Q4_0) => {
@@ -233,7 +233,7 @@ fn spec(k: &FastGemv) -> Spec {
                 nm,
                 2 * 144 * 4,
                 n.div_ceil(16),
-                rocm_trip(32.0, 32.0, 16.0, 0.0),
+                rocm_trip(16.0, 16.0, 4.5, 0.0),
             )
         }
         (true, Mxfp8) => (
@@ -241,7 +241,7 @@ fn spec(k: &FastGemv) -> Spec {
             "rocm_gemv_mxfp8",
             (2 * 264 + 256) * 4,
             n.div_ceil(16),
-            rocm_trip(32.0, 16.0, 16.0, 32.0),
+            rocm_trip(16.0, 16.0, 8.0, 16.0),
         ),
     };
     Spec {
