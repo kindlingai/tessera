@@ -411,7 +411,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 r.launch_all(steps, None, false)
                     .map_err(Capture::into_error)
             };
-            let secs = self.waited(wait, timed, plain)?;
+            let secs = match self.waited(wait, timed, plain) {
+                Ok(secs) => secs,
+                Err(e) => {
+                    // Drain issued lanes, poisoning the runner if that fails.
+                    if self.ctx.finish().is_err() {
+                        self.dirty = true;
+                    }
+                    return Err(e);
+                }
+            };
             self.maintain_pager(wait, end)?;
             return Ok((secs, None));
         }

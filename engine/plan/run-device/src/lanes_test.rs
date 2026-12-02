@@ -253,25 +253,39 @@ fn commit_lanes() {
 
 #[test]
 fn commit_shared() {
-    let selected = Selected {
-        values: vec![
-            val(16, Home::Input(0)),
-            kept(0, 64),
-            val(16, Home::Temp),
-            val(16, Home::Temp),
-        ],
-        ops: vec![
+    let check = |values, ops, out| {
+        let selected = Selected {
+            values,
+            ops,
+            inputs: vec![Val(0)],
+            outputs: vec![(out, vec![16])],
+            ..Selected::default()
+        };
+        let plan = assign(&selected, &[0, 1]);
+        let commits = &plan.steps[plan.commit()];
+        assert_eq!((commits[0].lane, commits[1].lane), (0, 1));
+        let sync = LaneSync::plan(commits, false);
+        assert!(sync.active && sync.waits[1] == vec![sync.records[0].unwrap()]);
+        commits.to_vec()
+    };
+    let (inp, tmp) = (val(16, Home::Input(0)), val(16, Home::Temp));
+    check(
+        vec![inp, kept(0, 64), tmp, tmp],
+        vec![
             peek("delta_commit", true, vec![Val(0), Val(1)], Val(2)),
             peek("delta_commit", true, vec![Val(2), Val(1)], Val(3)),
         ],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(3), vec![16])],
-        ..Selected::default()
-    };
-    let plan = assign(&selected, &[0, 1]);
-    let commits = &plan.steps[plan.commit()];
-    assert_eq!((commits[0].lane, commits[1].lane), (0, 1));
-    let sync = LaneSync::plan(commits, false);
-    assert!(sync.active);
-    assert_eq!(sync.waits[1], vec![sync.records[0].unwrap()]);
+        Val(3),
+    );
+    // Shared group cache orders across lanes.
+    let grp = check(
+        vec![inp, kept(0, 64), kept(1, 32), kept(2, 32), tmp, tmp],
+        vec![
+            peek("group_pool", false, vec![Val(0), Val(1), Val(2)], Val(4)),
+            peek("group_pool", false, vec![Val(0), Val(1), Val(3)], Val(5)),
+        ],
+        Val(5),
+    );
+    assert_eq!(grp[0].also, vec![grp[0].reads[2], grp[0].reads[1]]);
+    assert_eq!(grp[1].also, vec![grp[1].reads[2], grp[1].reads[1]]);
 }
