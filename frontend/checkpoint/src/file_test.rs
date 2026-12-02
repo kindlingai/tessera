@@ -132,3 +132,115 @@ fn widens_large_tensors() {
     assert_eq!(got_f32, f32_vals);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn honors_reads_mode() {
+    let mut data = Vec::new();
+    data.extend(1.5f32.to_le_bytes());
+    data.extend((-2.0f32).to_le_bytes());
+    data.extend([0x80, 0x3f, 0x00, 0xbf]);
+    data.extend(7i64.to_le_bytes());
+    let path = write("reads_mode", HEADER, &data);
+    for reads in [Reads::Cached, Reads::Direct] {
+        let f = File::open_with(&path, reads).unwrap();
+        assert_eq!(f.reads(), reads);
+        assert_eq!(f.floats("a").unwrap(), [1.5, -2.0]);
+        assert_eq!(f.bytes("b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
+        let mut dst = [0u8; 4];
+        f.read_into("b", 0, &mut dst).unwrap();
+        assert_eq!(dst, [0x80, 0x3f, 0x00, 0xbf]);
+        let opened = crate::open_with(&path, None, reads).unwrap();
+        assert_eq!(opened.packed("b").unwrap(), [0x80, 0x3f, 0x00, 0xbf]);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+fn evicts_buffered_page_cache() {
+    use std::ffi::c_int;
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+
+    const RWF_NOWAIT: c_int = 0x8;
+
+    #[repr(C)]
+    struct IoVec {
+        base: *mut u8,
+        len: usize,
+    }
+
+    unsafe extern "C" {
+        fn preadv2(fd: c_int, iov: *const IoVec, cnt: c_int, off: i64, flags: c_int) -> isize;
+    }
+
+    fn probe_cached(file: &std::fs::File, off: i64) -> Result<bool, ErrorKind> {
+        let mut buf = [0u8; 4096];
+        let iov = IoVec {
+            base: buf.as_mut_ptr(),
+            len: buf.len(),
+        };
+        // SAFETY: `file` and `buf` stay live.
+        let rc = unsafe { preadv2(file.as_raw_fd(), &iov, 1, off, RWF_NOWAIT) };
+        if rc > 0 {
+            return Ok(true);
+        }
+        match std::io::Error::last_os_error().kind() {
+            ErrorKind::WouldBlock => Ok(false),
+            kind => Err(kind),
+        }
+    }
+
+    let payload = vec![0x3cu8; 256 << 10];
+    let header = format!(
+        r#"{{"w":{{"dtype":"BF16","shape":[{}],"data_offsets":[0,{}]}}}}"#,
+        payload.len() / 2,
+        payload.len()
+    );
+    let path = write("evict_cache", &header, &payload);
+    let raw = std::fs::File::open(&path).unwrap();
+    raw.sync_all().unwrap();
+    match probe_cached(&raw, 0) {
+        Ok(true) => {}
+        Err(ErrorKind::Unsupported) => {
+            std::fs::remove_file(path).unwrap();
+            return;
+        }
+        other => panic!("unexpected pre-eviction probe: {other:?}"),
+    }
+    drop(raw);
+
+    let f = File::open_with(&path, Reads::Cached).unwrap();
+    assert_eq!(f.bytes("w").unwrap(), payload);
+
+    let probe = std::fs::File::open(&path).unwrap();
+    assert_eq!(probe_cached(&probe, 0), Ok(false));
+    assert_eq!(probe_cached(&probe, 128 << 10), Ok(false));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn direct_survives_rename() {
+    let header = r#"{"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#;
+    let ones: Vec<u8> = [1.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
+    let twos: Vec<u8> = [2.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
+    let path = write("direct_rename_orig", header, &ones);
+    let repl = write("direct_rename_repl", header, &twos);
+
+    let f = File::open_with(&path, Reads::Direct).unwrap();
+    std::fs::rename(&repl, &path).unwrap();
+
+    assert_eq!(f.floats("w").unwrap(), [1.0; 4]);
+    let mut dst = [0u8; 16];
+    f.filed("w").unwrap().read(&mut dst, Reads::Direct).unwrap();
+    assert_eq!(dst, ones.as_slice());
+
+    // A fresh open sees the replacement file.
+    let fresh = File::open_with(&path, Reads::Direct).unwrap();
+    assert_eq!(fresh.floats("w").unwrap(), [2.0; 4]);
+    std::fs::remove_file(path).unwrap();
+}

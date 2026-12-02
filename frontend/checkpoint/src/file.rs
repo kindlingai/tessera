@@ -55,6 +55,7 @@ pub struct File {
     backing: Backing,
     /// Where tensor bytes start.
     data: u64,
+    reads: Reads,
     entries: BTreeMap<String, Entry>,
     /// The header's `__metadata__` strings.
     meta: BTreeMap<String, String>,
@@ -210,6 +211,11 @@ fn fetch(url: &str, start: u64, len: u64, exact: bool) -> Result<RemoteChunk, Er
 
 impl File {
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_with(path, tessera_frontend_settings::current_reads())
+    }
+
+    /// Opens `path` using `reads` for disk reads.
+    pub fn open_with(path: &Path, reads: Reads) -> Result<Self, Error> {
         let mut file = fs::File::open(path)?;
         let size = file.metadata()?.len();
         let mut len = [0u8; 8];
@@ -221,7 +227,18 @@ impl File {
         let mut header = vec![0u8; len as usize];
         file.read_exact(&mut header)?;
         let disk = Disk::new(path, file);
-        Self::parse(Backing::Disk(Arc::new(disk)), &header, size)
+        Self::parse(Backing::Disk(Arc::new(disk)), &header, size, reads)
+    }
+
+    /// Selects how subsequent disk reads access this file.
+    pub fn with_reads(mut self, reads: Reads) -> Self {
+        self.reads = reads;
+        self
+    }
+
+    /// The disk read mode used for this file.
+    pub fn reads(&self) -> Reads {
+        self.reads
     }
 
     /// A file served over http, one tensor per request.
@@ -274,10 +291,15 @@ impl File {
             bytes.extend(rest.bytes);
         }
         let size = total.unwrap_or(u64::MAX);
-        Self::parse(Backing::Web(url.into()), &bytes[8..need as usize], size)
+        Self::parse(
+            Backing::Web(url.into()),
+            &bytes[8..need as usize],
+            size,
+            Reads::Cached,
+        )
     }
 
-    fn parse(backing: Backing, header: &[u8], size: u64) -> Result<Self, Error> {
+    fn parse(backing: Backing, header: &[u8], size: u64, reads: Reads) -> Result<Self, Error> {
         let len = header.len() as u64;
         let mut all: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(header).map_err(format)?;
@@ -298,6 +320,7 @@ impl File {
         Ok(Self {
             backing,
             data,
+            reads,
             entries,
             meta,
         })
@@ -308,7 +331,7 @@ impl File {
         match &self.backing {
             Backing::Disk(disk) => {
                 let mut bytes = vec![0u8; (end - start) as usize];
-                disk.read(self.data + start, &mut bytes, Reads::Cached)?;
+                disk.read(self.data + start, &mut bytes, self.reads)?;
                 Ok(bytes)
             }
             Backing::Web(url) => Ok(fetch(url, self.data + start, end - start, true)?.bytes),
@@ -406,7 +429,7 @@ impl File {
             return Err(format(format_args!("{name}: bytes {from}.. past its end")));
         }
         match &self.backing {
-            Backing::Disk(disk) => disk.read(self.data + at, dst, Reads::Cached)?,
+            Backing::Disk(disk) => disk.read(self.data + at, dst, self.reads)?,
             Backing::Web(url) => {
                 let chunk = fetch(url, self.data + at, dst.len() as u64, true)?;
                 dst.copy_from_slice(&chunk.bytes);
@@ -454,7 +477,7 @@ impl File {
             // SAFETY: every 4-byte pattern is a valid f32.
             let raw =
                 unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 4) };
-            disk.read(self.data + start, raw, Reads::Cached)?;
+            disk.read(self.data + start, raw, self.reads)?;
             return Ok(out);
         }
         let bytes = self.read(start, end)?;
@@ -541,6 +564,11 @@ pub struct Shards(Vec<File>);
 impl Shards {
     /// Every `.safetensors` file in `dir`, in name order.
     pub fn open(dir: &Path) -> Result<Self, Error> {
+        Self::open_with(dir, tessera_frontend_settings::current_reads())
+    }
+
+    /// Every `.safetensors` file in `dir`, using `reads`.
+    pub fn open_with(dir: &Path, reads: Reads) -> Result<Self, Error> {
         let mut paths: Vec<_> = (std::fs::read_dir(dir)?.flatten())
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
@@ -552,9 +580,17 @@ impl Shards {
         Ok(Self(
             paths
                 .iter()
-                .map(|p| File::open(p))
+                .map(|p| File::open_with(p, reads))
                 .collect::<Result<_, _>>()?,
         ))
+    }
+
+    /// Selects how subsequent disk reads access every shard.
+    pub fn with_reads(mut self, reads: Reads) -> Self {
+        for f in &mut self.0 {
+            f.reads = reads;
+        }
+        self
     }
 
     /// The file holding `name`.
