@@ -3,7 +3,9 @@
 mod attn_res;
 mod gate_down;
 mod gate_mm;
+mod norm_gate;
 mod route;
+mod shared_mlp;
 mod topk;
 
 use tessera_device::module_text as kernel_text;
