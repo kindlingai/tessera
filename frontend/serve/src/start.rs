@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 use tessera_bundle::Overrides;
 use tessera_engine::hf::LAYERS;
+use tessera_engine::note;
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
@@ -405,11 +406,9 @@ fn spawn_all(mut options: Options) -> (Models, Receiver<String>) {
     let sizer = tessera_engine::sizer::current_scope();
     if check.is_none() && sizer.is_none() {
         let backend = tessera_frontend_settings::read().backend;
-        options
-            .progress
-            .note(&format!("backend: {}", backend.name()));
+        note!(options.progress, "backend: {}", backend.name());
         if let Some(note) = tessera_frontend_settings::no_gpu() {
-            options.progress.note(&format!("warning: {note}"));
+            note!(options.progress, "warning: {note}");
         }
     }
     for (index, options) in std::iter::once(options).chain(also).enumerate() {
@@ -471,7 +470,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     if let Some(path) = &port_file {
         write_port(path, bound.port()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    progress.note(&format!("listening on {bound}"));
+    note!(progress, "listening on {bound}");
     let serving = std::thread::Builder::new()
         .name("serve-http".into())
         .spawn(move || {

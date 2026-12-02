@@ -1,5 +1,6 @@
 //! MTP drafting, given `--mtp`. DFlash joins when `--draft` is given.
 
+use tessera_engine::note;
 use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, SpecBatch, SpecRun, auto_batch_adaptive, begin, drive_batch,
     drive_tuned, fine_conf, front, mode_tokens, open_drafter, open_engine, open_target, serve,
@@ -202,12 +203,13 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     })?;
     let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
-    o.progress.note(&format!(
+    note!(
+        o.progress,
         "{}: loaded hy4 + dfly (k={}, slots {}) in {seconds:.1} s",
         engine.device(),
         pair.draft_k,
         o.slots,
-    ));
+    );
     check_lowering(o, &mut engine, Some((depth + 1).min(16)))?;
     let served = serving(load, b.mode, &mut engine, (target, &recipe), &settings, false)?;
     let mut spec = DflySpeculate::new(&mut engine, &mut drafter).map_err(|e| e.to_string())?;
@@ -456,12 +458,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         attach_mtp_kv(o, &settings, &engine, &mut drafter)?;
     }
     let seconds = start.elapsed().as_secs_f64();
-    o.progress.note(&format!(
+    note!(
+        o.progress,
         "{}: loaded target + mtp (layer {}, depth {depth}, slots {}) in {seconds:.1} s",
         engine.device(),
         layer.layer,
         o.slots,
-    ));
+    );
     let max_decode = (o.slots * (depth + 1)).min(settings.own_rows);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_decode)?;
@@ -562,11 +565,12 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         attach_mtp_kv(o, &settings, &engine, &mut mtp)?;
     }
     let seconds = start.elapsed().as_secs_f64();
-    o.progress.note(&format!(
+    note!(
+        o.progress,
         "{}: loaded target + dflash (block {dflash_block}) + mtp (layer {mtp_layer}, depth {depth}, slots {}) in {seconds:.1} s",
         engine.device(),
         o.slots,
-    ));
+    );
     let max_decode = (o.slots * (drafter.draft_k() + 1)).min(settings.own_rows);
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;

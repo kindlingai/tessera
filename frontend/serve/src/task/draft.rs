@@ -1,5 +1,6 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
+use tessera_engine::note;
 use super::generate::{
     VISION_PATH, apply_host_tier, attach_kv, chat, check_lowering, config_with_vision, guides,
     lowering, open_vision, ready_ranks, repack_target, user_rules, wants_paged,
@@ -491,12 +492,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let mut drafter = open_drafter(o, draft_links, &pair, &settings)?;
     let (mut engine, target, recipe) = open_target(load, target_links, pair.target, &settings)?;
     let seconds = start.elapsed().as_secs_f64();
-    o.progress.note(&format!(
+    note!(
+        o.progress,
         "{}: loaded target + dflash (block {}, slots {}) in {seconds:.1} s",
         engine.device(),
         pair.block,
         o.slots,
-    ));
+    );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
     check_lowering(
         o,

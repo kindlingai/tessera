@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tessera_engine::note;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_frontend_settings::{HUB, resolve};
 
@@ -81,7 +82,7 @@ pub fn fetch(
         true => format!("{repo}@{revision}"),
         false => {
             let pinned = format!("{repo}@{}", lookup(repo, revision, token)?.sha);
-            progress.note(&format!("tesserax: model {pinned}"));
+            note!(progress, "tesserax: model {pinned}");
             pinned
         }
     };
@@ -897,7 +898,7 @@ fn download(
         } else if tries == TRIES {
             return Err(e);
         }
-        get.progress.note(&format!("tesserax: {e}: resuming"));
+        note!(get.progress, "tesserax: {e}: resuming");
         std::thread::sleep(Duration::from_secs(tries.into()));
         tries += 1;
     }
