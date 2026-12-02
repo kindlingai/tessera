@@ -79,6 +79,7 @@ fn body(
     let input = session.next(None)?;
     if let Some(input) = input {
         shared.lock().input(input);
+        shared.changed.notify_all();
     }
     if sf.is_none() && !shared.lock().is_empty() {
         *sf = Some(open_flow(session)?);

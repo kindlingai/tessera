@@ -9,7 +9,7 @@ mod steps;
 mod steps_test;
 mod ui;
 
-pub use ui::{Ended, Ui, connect, leave};
+pub use ui::{Ended, connect, leave};
 
 use state::State;
 use std::path::Path;

@@ -68,7 +68,9 @@ fn views(given: &[String]) -> bool {
     let Some(verb) = args.first() else {
         return true;
     };
-    !matches!(verb.as_str(), "mcp" | "-h" | "--help" | "help")
+    // shortcut: chat needs `Sink::turn` in the views, until then plain.
+    let chat = args.len() > 1 && args[..2] == ["task", "chat"];
+    !chat && !matches!(verb.as_str(), "mcp" | "-h" | "--help" | "help")
 }
 
 fn run(given: &[String]) -> Result<(), Stop> {
