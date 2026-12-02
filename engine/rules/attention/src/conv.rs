@@ -123,17 +123,10 @@ slot_scan!(
     },
     write: {
         let mut val = last;
-        if post == 3 || post == 4 {
-            val = last / (1.0f32 + exp(-last));
-            if post == 3 {
+        if post != 0 {
+            val = (x[at] + last) * scale;
+            if post == 2 {
                 val += res[at];
-            }
-        } else {
-            if post != 0 {
-                val = (x[at] + last) * scale;
-                if post == 2 {
-                    val += res[at];
-                }
             }
         }
         out[at] = val;
@@ -189,17 +182,10 @@ fn close_span(
             sum += w[wc as u64 * taps as u64 + j as u64]
                 * lg.val[((taps - 1 - j) * dilation) as usize];
         }
-        if post == 3 || post == 4 {
-            sum = sum / (1.0f32 + exp(-sum));
-            if post == 3 {
+        if post != 0 {
+            sum = (x[gid() as u64] + sum) * scale;
+            if post == 2 {
                 sum += res[gid() as u64];
-            }
-        } else {
-            if post != 0 {
-                sum = (x[gid() as u64] + sum) * scale;
-                if post == 2 {
-                    sum += res[gid() as u64];
-                }
             }
         }
         out[gid() as u64] = sum;
@@ -442,7 +428,7 @@ fn rows_load(k: &ConvRows, _: usize) -> Option<Load> {
         },
         k.w_form.bytes(w_elems) as f64,
     ];
-    if k.post == 2 || k.post == 3 {
+    if k.post == 2 {
         reads.push(row_bytes);
     }
     let (threads, trips) = if k.span {
@@ -469,7 +455,7 @@ fn rows_load(k: &ConvRows, _: usize) -> Option<Load> {
 fn rows_launches(k: &ConvRows, step: &Step) -> Vec<Launch> {
     let jobs = k.seqs * k.width;
     let rows = k.keeping.rows(k.rows);
-    let res = if k.post == 2 || k.post == 3 {
+    let res = if k.post == 2 {
         step.read(4)
     } else {
         step.read(0)
@@ -663,12 +649,13 @@ fn rows_drafts(tree: &Tree, at: T, span: bool) -> Option<Vec<Draft>> {
         if span && rows.most() < SPAN_ROWS {
             return None;
         }
-        if site.post != 0
-            && (node.form.name() != "f32"
-                || tree.node(at).form.name() != "f32"
-                || tree.node(x).form.name() != "f32"
-                || site.res.is_some_and(|r| tree.node(r).form.name() != "f32")
-                || site.mid_flags != 0)
+        if site.post >= 3
+            || (site.post != 0
+                && (node.form.name() != "f32"
+                    || tree.node(at).form.name() != "f32"
+                    || tree.node(x).form.name() != "f32"
+                    || site.res.is_some_and(|r| tree.node(r).form.name() != "f32")
+                    || site.mid_flags != 0))
         {
             return None;
         }
