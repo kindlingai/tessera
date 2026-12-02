@@ -19,21 +19,21 @@ const SKIP: u32 = u32::MAX;
 const SCALE: f32 = 1.0 / 16.0;
 const TIER_HOST_BIT: u32 = 1 << 30;
 
-fn ragged_graph(
-    seqs: u64,
+fn ragged_graph_scaled(
     ctx: u64,
     rows: u64,
     heads: u64,
     kv_heads: u64,
     picks: u64,
     with_sinks: bool,
+    scale: f32,
 ) -> Graph {
     let m = Model::new(vec![
         Dim::fixed(HeadDim, 256),
         Dim::fixed(Heads, heads),
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(Picks, picks),
-        Dim::bounded(Seqs, seqs),
+        Dim::bounded(Seqs, 1),
         Dim::bounded(Context, ctx),
         Dim::bounded(Rows, rows),
     ]);
@@ -62,11 +62,23 @@ fn ragged_graph(
                 &[PathSeg::Field("sinks".into())],
                 TensorType::new([Heads], DType::F32),
             );
-            m.attend_rows_sinks(Mask::Causal, SCALE, qkv, meta, Some(&ids), &s)
+            m.attend_rows_sinks(Mask::Causal, scale, qkv, meta, Some(&ids), &s)
         }
-        false => m.attend_rows(Mask::Causal, SCALE, qkv, meta, Some(&ids)),
+        false => m.attend_rows(Mask::Causal, scale, qkv, meta, Some(&ids)),
     };
     m.finish([(Role::Tokens, &out)])
+}
+
+fn ragged_graph(
+    _seqs: u64,
+    ctx: u64,
+    rows: u64,
+    heads: u64,
+    kv_heads: u64,
+    picks: u64,
+    with_sinks: bool,
+) -> Graph {
+    ragged_graph_scaled(ctx, rows, heads, kv_heads, picks, with_sinks, SCALE)
 }
 
 fn cuda_dev(arch: &str) -> Device {
@@ -607,5 +619,135 @@ fn gqa256_fp8_layouts_host() {
             &vec![1.0f32; out.len()],
             1.0e-2,
         );
+    }
+}
+
+#[test]
+fn gqa256_fp8_accum() {
+    // Cancellation witness and small BF16 Q (~1e-6) parity.
+    let sizes = [(Seqs, 1), (Context, 32), (Rows, 2)];
+    let g_cancel = ragged_graph_scaled(32, 2, 24, 2, 32, false, SCALE);
+    let mut k_c = vec![0.0f32; 2 * 2 * 256];
+    let mut v_c = vec![0.0f32; 2 * 2 * 256];
+    for row in 0..2 {
+        for kh in 0..2 {
+            let b = (row * 2 + kh) * 256;
+            for d in 0..16 {
+                k_c[b + d] = 448.0;
+                k_c[b + 64 + d] = -448.0;
+            }
+            if row == 1 {
+                k_c[b + 63] = 1.0;
+                v_c[b..b + 256].fill(1.0);
+            }
+        }
+    }
+    let mut ids = vec![SKIP; 64];
+    (ids[0], ids[32], ids[33]) = (0, 0, 1);
+    let feeds_c = pack_feeds(
+        Tensor::f32(vec![2, 24, 256], vec![16.0; 2 * 24 * 256]),
+        Tensor::f32(vec![2, 2, 256], k_c),
+        Tensor::f32(vec![2, 2, 256], v_c),
+        ids.clone(),
+        vec![0, 0],
+        vec![0, 1],
+        32,
+    );
+    let want_c = run_kept(&g_cancel, &[], &mut Store::default(), 0, &feeds_c).unwrap();
+    let vc: Vec<_> = feeds_c.iter().map(Tensor::view).collect();
+
+    let g_small = ragged_graph_scaled(32, 2, 24, 2, 32, false, 10.0);
+    let mut k_s = vec![0.0f32; 2 * 2 * 256];
+    let mut v_s = vec![0.0f32; 2 * 2 * 256];
+    k_s[2 * 256..].fill(448.0);
+    v_s[2 * 256..].fill(2.0);
+    let feeds_s = pack_feeds(
+        Tensor::f32(vec![2, 24, 256], vec![1.0e-6; 2 * 24 * 256]),
+        Tensor::f32(vec![2, 2, 256], k_s),
+        Tensor::f32(vec![2, 2, 256], v_s),
+        ids,
+        vec![0, 0],
+        vec![0, 1],
+        32,
+    );
+    let want_s = run_kept(&g_small, &[], &mut Store::default(), 0, &feeds_s).unwrap();
+    let vs: Vec<_> = feeds_s.iter().map(Tensor::view).collect();
+
+    for settings in runs() {
+        if settings.gpu() != Some(Backend::Cuda) {
+            continue;
+        }
+        let dev = Device::guess(&settings)
+            .pinned(Pins::all(F32_FORM).kept(FP8_FORM))
+            .with_compute(Compute::Bf16);
+        let got_c = open(lower(&g_cancel, 0, &sizes, &dev).unwrap(), &settings)
+            .unwrap()
+            .run(&vc)
+            .unwrap();
+        assert_close(
+            "cancellation",
+            got_c[0].floats().unwrap(),
+            want_c[0].floats().unwrap(),
+            1.0e-2,
+        );
+        let got_s = open(lower(&g_small, 0, &sizes, &dev).unwrap(), &settings)
+            .unwrap()
+            .run(&vs)
+            .unwrap();
+        assert_close(
+            "small bf16 q",
+            got_s[0].floats().unwrap(),
+            want_s[0].floats().unwrap(),
+            2.0e-2,
+        );
+    }
+}
+
+#[test]
+fn gqa256_fp8_ring_wrap() {
+    // Stress >8 consecutive leading and internal empty tiles.
+    let (ctx, rows, picks) = (64usize, 16usize, 640usize);
+    let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
+    let g = ragged_graph(1, ctx as u64, rows as u64, 24, 2, picks as u64, false);
+    let mut noise = Noise(1021);
+    let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
+    let k_t = snap_fp8(fill(&g, &g.entries[0].inputs[1].ty, &sizes, &mut noise).unwrap());
+    let v_t = snap_fp8(fill(&g, &g.entries[0].inputs[2].ty, &sizes, &mut noise).unwrap());
+    let positions: Vec<u32> = (0..rows as u32).collect();
+    let mut ids = vec![SKIP; rows * picks];
+    for (r, &pos) in positions.iter().enumerate() {
+        let row = &mut ids[r * picks..(r + 1) * picks];
+        match r % 4 {
+            0 => (row[384], row[423], row[639]) = (0, pos, pos / 2),
+            1 => (row[3], row[421], row[577]) = (0, pos, pos / 2),
+            2 => (row[105], row[416], row[620]) = (pos, 0, pos / 2),
+            _ => {}
+        }
+    }
+    let feeds = pack_feeds(q_t, k_t, v_t, ids, vec![0; rows], positions, picks);
+    let want = run_kept(&g, &[], &mut Store::default(), 0, &feeds).unwrap();
+    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+    for settings in runs() {
+        if settings.gpu() != Some(Backend::Cuda) {
+            continue;
+        }
+        for splits in [1usize, 2] {
+            let mut dev = Device::guess(&settings)
+                .pinned(Pins::all(BF16_FORM).kept(FP8_FORM))
+                .with_compute(Compute::Bf16);
+            dev.knobs
+                .parse(&format!("fast_gqa256_attend:splits={splits}"))
+                .unwrap();
+            let mut runner = open(lower(&g, 0, &sizes, &dev).unwrap(), &settings).unwrap();
+            for rep in 0..8 {
+                let got = runner.run(&views).unwrap();
+                assert_close(
+                    &format!("ring splits={splits} rep={rep}"),
+                    got[0].floats().unwrap(),
+                    want[0].floats().unwrap(),
+                    1.0e-2,
+                );
+            }
+        }
     }
 }
