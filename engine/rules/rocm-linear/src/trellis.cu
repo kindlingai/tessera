@@ -441,9 +441,7 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w
             u32 a = trellis::shfl_u32(__builtin_bit_cast(u32, dot[r][0]), src);
             u32 b = trellis::shfl_u32(__builtin_bit_cast(u32, dot[r][1]), src);
 #if defined(__GFX12__)
-            if ((c.lane >> 4u) == 0u) {
-                acc[0][r] = __builtin_bit_cast(float, (c.lane & 8u) ? b : a);
-            }
+            if ((c.lane >> 4u) == 0u) acc[0][r] = __builtin_bit_cast(float, (c.lane & 8u) ? b : a);
 #else
             if ((c.lane >> 4u) == (r & 1u)) {
                 acc[0][r >> 1u] = __builtin_bit_cast(float, (c.lane & 8u) ? b : a);
@@ -453,12 +451,9 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w
     } else if constexpr (X_PACKED<R>) {
         // Fold lo rows into hi rows per wave layout.
 #if defined(__GFX12__)
-        if constexpr (R == 8u) {
 #pragma unroll
-            for (u32 i = 0u; i < 8u; i++) acc[0][i] += trellis::shfl_xor_f32(acc[0][i], 16u);
-        } else {
-#pragma unroll
-            for (u32 i = 0u; i < R; i++) acc[0][i] += acc[0][i + R];
+        for (u32 i = 0u; i < R; i++) {
+            acc[0][i] += (R == 8u) ? trellis::shfl_xor_f32(acc[0][i], 16u) : acc[0][i + R];
         }
 #else
 #pragma unroll
@@ -474,25 +469,12 @@ TESSERA_FN void rocm_dtr_run(dtr_smem<NT, W, R>& sm, const float* x, const u8* w
 template <u32 STRIDE>
 TESSERA_FN wmma_frag load_w_frag(const u32* w_lds, u32 lane) {
     const u32* wp = w_lds + (lane & 15u) * STRIDE + (prim::wmma_koff(lane) >> 1u);
-#if defined(__GFX12__)
-    if constexpr (STRIDE == 10u) {
-        uint2 v0 = *reinterpret_cast<const uint2*>(wp);
-        uint2 v1 = *reinterpret_cast<const uint2*>(wp + 2u);
-        u32 out[4] = {v0.x, v0.y, v1.x, v1.y};
-        return __builtin_bit_cast(wmma_frag, out);
-    }
-    return *reinterpret_cast<const wmma_frag*>(wp);
-#else
-    if constexpr (STRIDE == 10u) {
-        uint2 v0 = *reinterpret_cast<const uint2*>(wp);
-        uint2 v1 = *reinterpret_cast<const uint2*>(wp + 2u);
-        uint2 v2 = *reinterpret_cast<const uint2*>(wp + 4u);
-        uint2 v3 = *reinterpret_cast<const uint2*>(wp + 6u);
-        u32 out[8] = {v0.x, v0.y, v1.x, v1.y, v2.x, v2.y, v3.x, v3.y};
-        return __builtin_bit_cast(wmma_frag, out);
-    }
-    return *reinterpret_cast<const wmma_frag*>(wp);
-#endif
+    if constexpr (STRIDE != 10u) return *reinterpret_cast<const wmma_frag*>(wp);
+    constexpr u32 NW = sizeof(wmma_frag) / 8u;
+    uint2 v[NW];
+#pragma unroll
+    for (u32 i = 0u; i < NW; i++) v[i] = *reinterpret_cast<const uint2*>(wp + i * 2u);
+    return __builtin_bit_cast(wmma_frag, v);
 }
 
 // Runtime-dispatched decode of staged tile `tw` for non-K4 codebooks.
@@ -695,31 +677,25 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
             u32 u_off = u * 1024u;
             const u32* tw = sm.k.wtiles[cur] + (u * 8u + c.j) * TW;
             if constexpr (NT == 16u) {
-                const _Float16* xp0 = pre_p[0] + u_off;
-                wmma_frag x0 = *reinterpret_cast<const wmma_frag*>(xp0);
-                wmma_frag x1 = *reinterpret_cast<const wmma_frag*>(xp0 + 256u);
-                wmma_frag x2 = *reinterpret_cast<const wmma_frag*>(xp0 + 512u);
-                wmma_frag x3 = *reinterpret_cast<const wmma_frag*>(xp0 + 768u);
+                wmma_frag x[4], nx[4];
+#pragma unroll
+                for (u32 s = 0u; s < 4u; s++) {
+                    x[s] = *reinterpret_cast<const wmma_frag*>(pre_p[0] + u_off + s * 256u);
+                }
                 wmma_frag wf = decode_pre_tile<K, BOOK>(tw, wm, c.lane, w_buf);
 #pragma unroll
                 for (u32 h = 0u; h < 4u; h++) {
-                    wmma_frag nx0, nx1, nx2, nx3;
                     if (h + 1u < 4u) {
-                        const _Float16* nxp = pre_p[h + 1u] + u_off;
-                        nx0 = *reinterpret_cast<const wmma_frag*>(nxp);
-                        nx1 = *reinterpret_cast<const wmma_frag*>(nxp + 256u);
-                        nx2 = *reinterpret_cast<const wmma_frag*>(nxp + 512u);
-                        nx3 = *reinterpret_cast<const wmma_frag*>(nxp + 768u);
+#pragma unroll
+                        for (u32 s = 0u; s < 4u; s++) {
+                            nx[s] = *reinterpret_cast<const wmma_frag*>(pre_p[h + 1u] + u_off +
+                                                                        s * 256u);
+                        }
                     }
-                    acc[h * 4u + 0u] = trellis::wmma_f16(acc[h * 4u + 0u], x0, wf);
-                    acc[h * 4u + 1u] = trellis::wmma_f16(acc[h * 4u + 1u], x1, wf);
-                    acc[h * 4u + 2u] = trellis::wmma_f16(acc[h * 4u + 2u], x2, wf);
-                    acc[h * 4u + 3u] = trellis::wmma_f16(acc[h * 4u + 3u], x3, wf);
-                    if (h + 1u < 4u) {
-                        x0 = nx0;
-                        x1 = nx1;
-                        x2 = nx2;
-                        x3 = nx3;
+#pragma unroll
+                    for (u32 s = 0u; s < 4u; s++) {
+                        acc[h * 4u + s] = trellis::wmma_f16(acc[h * 4u + s], x[s], wf);
+                        if (h + 1u < 4u) x[s] = nx[s];
                     }
                 }
             } else if constexpr (NT == 8u && SPLIT) {

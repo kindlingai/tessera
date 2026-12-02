@@ -43,7 +43,7 @@ TESSERA_FN u32 flash_swiz(u32 d) {
     return ((d ^ (d >> 2u)) & ((BK >> 3u) - 1u)) << 3u;
 }
 
-// Key tile rows. Width 256 takes 16 on RDNA3 to avoid spills; gfx12 4-VGPR fragments fit 32.
+// Key tile rows per wave.
 template <u32 D>
 constexpr u32 flash_bk() {
 #if defined(__GFX12__)

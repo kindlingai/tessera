@@ -648,8 +648,7 @@ TESSERA_FN wmma_frag decode_tile_hip(const u32* tw, const word_map& wm, u32 lane
     w_lds[g * 12u + p + 4u] = fa[2];
     w_lds[(g + 8u) * 12u + p + 4u] = fa[3];
     asm volatile("" ::: "memory");
-    return *reinterpret_cast<const wmma_frag*>(
-        w_lds + (lane & 15u) * 12u + (prim::wmma_koff(lane) >> 1u));
+    return *reinterpret_cast<const wmma_frag*>(w_lds + (lane & 15u) * 12u + (prim::wmma_koff(lane) >> 1u));
 }
 
 #elif defined(TESSERA_CUDA)

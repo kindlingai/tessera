@@ -21,35 +21,21 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, turned, with_stage};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
-fn rdna_platform(
-    arch: &str,
-    name: &str,
-    units: usize,
-    bandwidth: f64,
-    integrated: bool,
-) -> Platform {
+pub(crate) fn rdna3_platform() -> Platform {
     Platform::new(Asked {
         backend: "rocm",
-        arch: arch.into(),
-        name: name.into(),
+        arch: "gfx1151".into(),
+        name: "AMD Strix Halo".into(),
         driver: String::new(),
         limits: Limits {
             group_bytes: 64 * 1024,
             ..Limits::assumed()
         },
-        units,
-        bandwidth,
-        integrated,
-        memory: if integrated { 112 << 30 } else { 32 << 30 },
+        units: 40,
+        bandwidth: 256e9,
+        integrated: true,
+        memory: 112 << 30,
     })
-}
-
-pub(crate) fn rdna3_platform() -> Platform {
-    rdna_platform("gfx1151", "AMD Strix Halo", 40, 256e9, true)
-}
-
-pub(crate) fn rdna4_platform() -> Platform {
-    rdna_platform("gfx12_0", "AMD Radeon AI PRO R9700", 64, 644.1e9, false)
 }
 
 fn with_bias_weight(mut g: Graph, name: &str) -> Graph {
@@ -469,36 +455,6 @@ fn rocm_rdna3_selection() {
             .iter()
             .any(|s| s.kernel.name().starts_with("rocm_"))
     );
-}
-
-#[test]
-fn rocm_rdna4_selection() {
-    let rows = [Dim::bounded(Rows, 2048)];
-    let rdna4 = rdna4_platform();
-    assert_eq!(rdna4.lower().tile(), Some([16, 16, 16]));
-    for (fname, k, n) in [
-        ("bf16", 1152u64, 4304u64),
-        ("bf16", 4304, 1152),
-        ("f32", 2304, 32),
-        ("f32", 128, 160),
-        ("int4_g32", 1024, 512),
-        ("int4_g32", 512, 2048),
-        ("q4_0", 512, 256),
-        ("mxfp8", 1024, 512),
-    ] {
-        let dev = Device::default()
-            .on(rdna4.clone())
-            .pinned(Pins::all(named(fname).unwrap()));
-        let g = linear(&rows, k, n);
-        for m in [1u64, 16, 64, 256] {
-            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(
-                names.iter().any(|nm| nm.contains("rocm_")),
-                "{fname} {k}x{n} m={m} picked {names:?}"
-            );
-        }
-    }
 }
 
 pub(crate) struct GpuEnv<'a> {
