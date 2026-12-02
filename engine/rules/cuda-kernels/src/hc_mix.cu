@@ -6,6 +6,13 @@
 
 using namespace tessera;
 
+#ifndef HCM_THREADS
+#define HCM_THREADS 256
+#endif
+#ifndef HCM_GROUPS
+#define HCM_GROUPS 2
+#endif
+
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -495,7 +502,7 @@ TESSERA_FN void hc_up_mix_body(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(256, 2) void cuda_hc_down_inject_bf16(
+extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_down_inject_bf16(
     const void* __restrict__ x,
     const u16* __restrict__ w_down,
     const u16* __restrict__ w_inj,
@@ -513,7 +520,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void cuda_hc_down_inject_bf16(
         x, w_down, w_inj, inj_out, down_out, m, k, n_dn, n_inj, s1_dn, s1_inj, s2_inj, flags);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void cuda_hc_down_inject_f32(
+extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_down_inject_f32(
     const void* __restrict__ x,
     const u16* __restrict__ w_down,
     const u16* __restrict__ w_inj,
@@ -531,7 +538,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void cuda_hc_down_inject_f32(
         x, w_down, w_inj, inj_out, down_out, m, k, n_dn, n_inj, s1_dn, s1_inj, s2_inj, flags);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void cuda_hc_up_mix_f32(
+extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_f32(
     const void* __restrict__ down_p,
     const u16* __restrict__ w_up,
     const void* __restrict__ hn_p,
@@ -545,7 +552,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void cuda_hc_up_mix_f32(
         down_p, w_up, hn_p, out_p, m, hidden, k, (flags & 2u) != 0u, (flags & 4u) != 0u, sm);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void cuda_hc_up_mix_bf16(
+extern "C" __global__ __launch_bounds__(HCM_THREADS, HCM_GROUPS) void cuda_hc_up_mix_bf16(
     const void* __restrict__ down_p,
     const u16* __restrict__ w_up,
     const void* __restrict__ hn_p,

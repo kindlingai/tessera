@@ -1,6 +1,6 @@
 //! Selection and live CUDA parity tests for `cuda_hc_down_inject` and `cuda_hc_up_mix`.
 
-use tessera_cuda_kernels::cuda_hc_mix_source;
+use tessera_cuda_kernels as _;
 use tessera_gpukit::{
     backend::{Backend, picked},
     platform::Platform,
@@ -10,13 +10,14 @@ use tessera_graph::{
     Output, Port, Region, Role, Row, Shape, Stage, TensorType, View, Weight,
 };
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::{
     Compute, Device, Limits, Pins, Recipe, Scoped, Settings, form::BF16_FORM, lower,
 };
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use {tessera_cuda_kernels as _, tessera_kernels as _, tessera_linear as _};
 
 fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, dims: Vec<DimExpr>, dt: DType) -> NodeId {
     let id = NodeId(g.nodes.len() as u32);
@@ -160,16 +161,7 @@ fn hc_pre_graph(hidden: u64, rank: u64, dt_hn: DType, dt_w: DType) -> Graph {
 }
 
 fn to_f32(t: &Tensor) -> Vec<f32> {
-    if t.dtype() == DType::Bf16 {
-        t.bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16))
-            .collect()
-    } else {
-        t.floats().unwrap().to_vec()
-    }
+    t.view().to_f32().unwrap()
 }
 
 fn make_tensor(shape: Vec<usize>, dt: DType, rng: &mut Noise, scale: f32) -> Tensor {
@@ -272,7 +264,11 @@ fn hc_down_inject_graph(k: u64, n_dn: u64, n_inj: u64, dt_hn: DType, dt_w: DType
 
 #[test]
 fn hc_mix_select() {
-    let src = cuda_hc_mix_source();
+    let src = tessera_lower::module::MODULES
+        .iter()
+        .find(|m| m.file == "hc_mix.cu")
+        .expect("hc_mix.cu registered")
+        .text();
     for sym in [
         "cuda_hc_down_inject_f32",
         "cuda_hc_down_inject_bf16",
