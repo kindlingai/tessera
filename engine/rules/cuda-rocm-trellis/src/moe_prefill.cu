@@ -19,7 +19,11 @@ constexpr u32 PF_STRIDE = 8u * PF_TILE;
 #define PF_THREADS 256
 #endif
 #ifndef PF_PREP_BLK
+#if PF_MX8
+#define PF_PREP_BLK 6
+#else
 #define PF_PREP_BLK 4
+#endif
 #endif
 #ifndef PF_FC1_BLK
 #define PF_FC1_BLK 2
