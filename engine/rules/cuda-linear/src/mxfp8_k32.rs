@@ -63,18 +63,27 @@ enum ExecMode {
     M8,
     M16,
     Tc,
+    Hc4Tc,
+    Hc4128Tc,
+    Mm128Tc,
 }
 
 impl ExecMode {
-    fn pick(m: usize, allow_tc: bool, hc_mix: bool) -> Self {
+    fn pick(m: usize, hc: usize, allow_tc: bool, hc_mix: bool) -> Self {
         if m == 1 {
             Self::M1
         } else if m <= 4 {
             Self::M4
         } else if !hc_mix && m <= 16 {
             Self::M8
+        } else if allow_tc && hc_mix && hc == 4 && m > 64 {
+            Self::Hc4128Tc
+        } else if allow_tc && hc_mix && hc == 4 {
+            Self::Hc4Tc
         } else if allow_tc && m < if hc_mix { TC_MIN_M } else { 33 } {
             Self::M16
+        } else if allow_tc && !hc_mix && m > 64 {
+            Self::Mm128Tc
         } else if allow_tc {
             Self::Tc
         } else {
@@ -84,6 +93,7 @@ impl ExecMode {
 
     fn threads(self, hc_mix: bool) -> usize {
         match self {
+            Self::Hc4Tc | Self::Hc4128Tc | Self::Mm128Tc => MM_TC_THREADS,
             Self::Tc if !hc_mix => MM_TC_THREADS,
             Self::Tc => TC_THREADS,
             Self::M16 => M16_THREADS,
@@ -96,8 +106,9 @@ impl ExecMode {
             (Self::M1 | Self::M4 | Self::M8, _) => 0,
             (Self::M16, true) => 11_232,
             (Self::M16, false) => 8_032,
+            (Self::Hc4Tc, _) | (Self::Tc, false) => 38_144,
+            (Self::Hc4128Tc | Self::Mm128Tc, _) => 47_360,
             (Self::Tc, true) => 44_928,
-            (Self::Tc, false) => 41_600,
         }
     }
 
@@ -107,12 +118,15 @@ impl ExecMode {
             (Self::M4, true) => "mk_hc_m4",
             (Self::M8, true) => "mk_hc_m8",
             (Self::M16, true) => "mk_hc_m16",
+            (Self::Hc4Tc, _) => "mk_hc4_tc",
+            (Self::Hc4128Tc, _) => "mk_hc4_128_tc",
             (Self::Tc, true) => "mk_hc_tc",
             (Self::M1, false) => "mk_mm_m1",
             (Self::M4, false) => "mk_mm_m4",
             (Self::M8, false) => "mk_mm_m8",
             (Self::M16, false) => "mk_mm_m16",
             (Self::Tc, false) => "mk_mm_tc",
+            (Self::Mm128Tc, _) => "mk_mm128_tc",
         }
     }
 
@@ -138,14 +152,29 @@ impl ExecMode {
                 down: m.div_ceil(16),
                 threads: M16_THREADS,
             },
+            Self::Hc4Tc => Shape::Grid {
+                across: out_cols.div_ceil(32),
+                down: m.div_ceil(64),
+                threads: MM_TC_THREADS,
+            },
+            Self::Hc4128Tc => Shape::Grid {
+                across: out_cols.div_ceil(32),
+                down: m.div_ceil(128),
+                threads: MM_TC_THREADS,
+            },
+            Self::Mm128Tc => Shape::Grid {
+                across: out_cols.div_ceil(128),
+                down: m.div_ceil(128),
+                threads: MM_TC_THREADS,
+            },
             Self::Tc if hc_mix => Shape::Grid {
                 across: out_cols.div_ceil(64),
                 down: m.div_ceil(64),
                 threads: TC_THREADS,
             },
             Self::Tc => Shape::Grid {
-                across: out_cols.div_ceil(64),
-                down: m.div_ceil(128),
+                across: out_cols.div_ceil(128),
+                down: m.div_ceil(64),
                 threads: MM_TC_THREADS,
             },
         }
@@ -273,19 +302,36 @@ fn shared_load(
         return None;
     };
     let (trips, trip) = match mode {
-        ExecMode::Tc => {
-            let bm = if hc_mix { 64 } else { 128 };
-            (
-                (hc * k.div_ceil(128)) as f64,
-                Ops {
-                    fp8_flops: (2 * bm * 64 * 128 / threads) as f64,
-                    loads: 1.0,
-                    width: 16.0,
-                    fresh: 1.0,
-                    ..Ops::default()
-                },
-            )
-        }
+        ExecMode::Hc4128Tc | ExecMode::Mm128Tc => (
+            k.div_ceil(64) as f64,
+            Ops {
+                fp8_flops: (2 * 128 * 128 * 64 / threads) as f64,
+                loads: 1.0,
+                width: 16.0,
+                fresh: 1.0,
+                ..Ops::default()
+            },
+        ),
+        ExecMode::Hc4Tc | ExecMode::Tc if !hc_mix || mode == ExecMode::Hc4Tc => (
+            k.div_ceil(64) as f64,
+            Ops {
+                fp8_flops: (2 * 64 * 128 * 64 / threads) as f64,
+                loads: 1.0,
+                width: 16.0,
+                fresh: 1.0,
+                ..Ops::default()
+            },
+        ),
+        ExecMode::Tc => (
+            (hc * k.div_ceil(128)) as f64,
+            Ops {
+                fp8_flops: (2 * 64 * 64 * 128 / threads) as f64,
+                loads: 1.0,
+                width: 16.0,
+                fresh: 1.0,
+                ..Ops::default()
+            },
+        ),
         ExecMode::M16 => (
             (hc * k.div_ceil(128)) as f64,
             Ops {
@@ -527,7 +573,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
             flags |= FLAG_R_MUL;
         }
         let allow_tc = tree.compute_at(mm_t) == Compute::Bf16;
-        let mode = ExecMode::pick(m, allow_tc, true);
+        let mode = ExecMode::pick(m, hc, allow_tc, true);
         let target = Target {
             rows: m as u64,
             chip: &tree.chip,
@@ -587,7 +633,7 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flags |= FLAG_Y_BF16;
     }
     let allow_tc = tree.compute_at(at) == Compute::Bf16;
-    let mode = ExecMode::pick(m, allow_tc, false);
+    let mode = ExecMode::pick(m, 1, allow_tc, false);
     let target = Target {
         rows: m as u64,
         chip: &tree.chip,

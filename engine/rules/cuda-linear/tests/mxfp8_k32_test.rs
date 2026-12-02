@@ -308,7 +308,11 @@ fn check_edges(settings: &Settings) {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let g = mm_graph(32, 96);
     let pins = Pins::all(F32_FORM).pin("w", mx8);
-    for &(m, compute) in &[(1usize, Compute::Exact), (32, Compute::Bf16)] {
+    for &(m, compute) in &[
+        (1usize, Compute::Exact),
+        (32, Compute::Bf16),
+        (129, Compute::Bf16),
+    ] {
         let dev = Device::guess(settings)
             .pinned(pins.clone())
             .with_compute(compute);
@@ -357,7 +361,9 @@ fn hc_up_mxfp8_parity() {
         (12, 4, 48, 320, Compute::Bf16, true, false),
         (17, 4, 48, 320, Compute::Bf16, true, false),
         (64, 4, 64, 320, Compute::Bf16, true, false),
+        (129, 4, 64, 320, Compute::Bf16, true, false),
         (129, 4, 16, 384, Compute::Bf16, false, true),
+        (256, 4, 128, 320, Compute::Bf16, true, false),
         (33, 2, 64, 640, Compute::Bf16, true, false),
         (19, 4, 32, 32, Compute::Exact, false, false),
     ] {
@@ -379,7 +385,9 @@ fn mm_mxfp8_k32_parity() {
         (12, 48, 320, Compute::Bf16, true),
         (17, 48, 320, Compute::Bf16, true),
         (64, 128, 320, Compute::Bf16, true),
+        (129, 128, 320, Compute::Bf16, true),
         (129, 64, 640, Compute::Bf16, false),
+        (256, 256, 320, Compute::Bf16, true),
         (19, 16, 32, Compute::Exact, false),
     ] {
         check_mm_k32(&settings, m, n, k, compute, bf16, 200 + m as u64 + k);

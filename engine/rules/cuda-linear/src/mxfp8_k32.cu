@@ -3,46 +3,13 @@
 #include <tessera/1/core>
 #include <tessera/1/matmul>
 #include <tessera/1/mma>
+#include "mxfp8_k32_tc.cuh"
 
 #if defined(TESSERA_CUDA)
 
 using namespace tessera;
 
 namespace {
-
-constexpr u32 MK_STR_WARPS = 4u;
-constexpr u32 MK_STR_THREADS = MK_STR_WARPS * 32u;
-constexpr u32 MK_M16_THREADS = 64u;
-constexpr u32 MK_TC_THREADS = 128u;
-constexpr u32 MK_MM_THREADS = 256u;
-
-#ifndef MK_STR_MIN
-#define MK_STR_MIN 8
-#endif
-#ifndef MK_M16_MIN
-#define MK_M16_MIN 2
-#endif
-#ifndef MK_TC_MIN
-#define MK_TC_MIN 2
-#endif
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define MK_BLACKWELL 1
-#else
-#define MK_BLACKWELL 0
-#endif
-
-constexpr u32 MK_X_BF16 = 1u << 0u;
-constexpr u32 MK_HN_BF16 = 1u << 1u;
-constexpr u32 MK_Y_BF16 = 1u << 2u;
-constexpr u32 MK_R_MM = 1u << 3u;
-constexpr u32 MK_R_SIG = 1u << 4u;
-constexpr u32 MK_R_MUL = 1u << 5u;
-
-TESSERA_FN float mk_e8m0(u32 eb) {
-    u32 bits = (eb == 0u) ? 0x00400000u : ((eb == 0xFFu) ? 0x7fc00000u : (eb << 23u));
-    return __uint_as_float(bits);
-}
 
 TESSERA_FN float mk_r_bf16(float v) {
     return __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u);
@@ -314,124 +281,6 @@ TESSERA_FN void mk_stage_w(
     matmul::cp_commit();
 }
 
-// Shared 8-elem load with warp-4 amax and NaN reduce.
-TESSERA_FN bool mk_load_grp(
-    const u8* x,
-    u32 m,
-    u32 r0,
-    u32 r,
-    u32 k,
-    u32 col,
-    bool x_bf16,
-    float4& v0,
-    float4& v1,
-    float& am,
-    u32& nan_f) {
-    u32 gr = r0 + r;
-    bool ok = gr < m;
-    v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (ok) {
-        u64 off = u64(gr) * u64(k) + u64(col);
-        v0 = mk_ld_e4(x, off, x_bf16);
-        v1 = mk_ld_e4(x, off + 4ull, x_bf16);
-    }
-    nan_f = u32(isnan(v0.x) || isnan(v0.y) || isnan(v0.z) || isnan(v0.w) ||
-                isnan(v1.x) || isnan(v1.y) || isnan(v1.z) || isnan(v1.w));
-    am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
-    am = fmaxf(am, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
-    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-    nan_f |= __shfl_xor_sync(0xffffffffu, nan_f, 1);
-    nan_f |= __shfl_xor_sync(0xffffffffu, nan_f, 2);
-    return ok;
-}
-
-TESSERA_FN float mk_f16_scale(float amax, float& inv) {
-    if (amax == 0.0f) {
-        inv = 1.0f;
-        return 1.0f;
-    }
-    u32 u = __float_as_uint(__fmul_rn(amax, 0.002232142857f));
-    int e = int(u >> 23u) - 127 + ((u & 0x7FFFFFu) != 0u ? 1 : 0);
-    if (e < -126) e = -126;
-    if (e > 126) e = 126;
-    inv = __uint_as_float(u32(127 - e) << 23u);
-    return __uint_as_float(u32(127 + e) << 23u);
-}
-
-// Quantize tile to E4M3 on Blackwell or FP16 otherwise.
-template <u32 BM, u32 SX_W, u32 SXS_W, u32 THREADS, typename S>
-TESSERA_FN void mk_quant_tile(
-    u32 (&sx)[BM][SX_W],
-    S (&sxs)[BM][SXS_W],
-    const u8* x,
-    u32 m,
-    u32 r0,
-    u32 k,
-    u32 b0,
-    u32 dst_b0,
-    u32 nb,
-    bool x_bf16,
-    u32 tid) {
-    constexpr u32 ROWS_PER_IT = THREADS / 4u;
-    constexpr u32 ITERS = (BM + ROWS_PER_IT - 1u) / ROWS_PER_IT;
-    u32 row_base = tid >> 2u;
-    u32 sub = tid & 3u;
-    for (u32 bk = 0u; bk < nb; bk++) {
-        u32 col = ((b0 + bk) << 5u) + (sub << 3u);
-#pragma unroll
-        for (u32 it = 0u; it < ITERS; it++) {
-            u32 r = it * ROWS_PER_IT + row_base;
-            if (r < BM) {
-                float4 v0;
-                float4 v1;
-                float am;
-                u32 nan_f;
-                bool ok = mk_load_grp(x, m, r0, r, k, col, x_bf16, v0, v1, am, nan_f);
-#if MK_BLACKWELL
-                u32 dst = ((dst_b0 + bk) << 3u) + (sub << 1u);
-                if (ok) {
-                    float inv;
-                    u32 sc = mma::mx_scale(am, inv);
-                    if (nan_f != 0u) sc = 0xFFu;
-                    u16 q0 = mma::f2_e4m3x2(v0.x * inv, v0.y * inv);
-                    u16 q1 = mma::f2_e4m3x2(v0.z * inv, v0.w * inv);
-                    u16 q2 = mma::f2_e4m3x2(v1.x * inv, v1.y * inv);
-                    u16 q3 = mma::f2_e4m3x2(v1.z * inv, v1.w * inv);
-                    sx[r][dst] = u32(q0) | (u32(q1) << 16u);
-                    sx[r][dst + 1u] = u32(q2) | (u32(q3) << 16u);
-                    if (sub == 0u) sxs[r][dst_b0 + bk] = u8(sc);
-                } else {
-                    sx[r][dst] = 0u;
-                    sx[r][dst + 1u] = 0u;
-                    if (sub == 0u) sxs[r][dst_b0 + bk] = 127u;
-                }
-#else
-                (void)dst_b0;
-                u32 dst = (bk << 4u) + (sub << 2u);
-                if (ok) {
-                    float inv;
-                    float sc = mk_f16_scale(am, inv);
-                    if (nan_f != 0u) sc = __uint_as_float(0x7fc00000u);
-                    sx[r][dst] = mma::f32x2_to_f16x2(v0.x * inv, v0.y * inv);
-                    sx[r][dst + 1u] = mma::f32x2_to_f16x2(v0.z * inv, v0.w * inv);
-                    sx[r][dst + 2u] = mma::f32x2_to_f16x2(v1.x * inv, v1.y * inv);
-                    sx[r][dst + 3u] = mma::f32x2_to_f16x2(v1.z * inv, v1.w * inv);
-                    if (sub == 0u) sxs[r][bk] = sc;
-                } else {
-                    sx[r][dst] = 0u;
-                    sx[r][dst + 1u] = 0u;
-                    sx[r][dst + 2u] = 0u;
-                    sx[r][dst + 3u] = 0u;
-                    if (sub == 0u) sxs[r][bk] = 1.0f;
-                }
-#endif
-            }
-        }
-    }
-}
-
 #if MK_BLACKWELL
 
 template <u32 BM, u32 BN, u32 SX_W, u32 SXS_W>
@@ -442,11 +291,11 @@ struct alignas(16) MkMx8Smem {
     u8 w_ph[2][BN];
 };
 
-template <u32 BM, u32 BN, u32 SX_W, u32 SXS_W, u32 WM, u32 WN>
+template <u32 BM, u32 BN, u32 SX_W, u32 SXS_W, u32 SW_W, u32 MAX_BK, u32 WM, u32 WN>
 TESSERA_FN void mk_mma_mx8(
     const u32 (&sx)[BM][SX_W],
     const u8 (&sxs)[BM][SXS_W],
-    const u32 (&sw)[BN][44],
+    const u32 (&sw)[BN][SW_W],
     const u8 (&w_ph)[BN],
     u32 x_b0,
     u32 nb,
@@ -456,7 +305,7 @@ TESSERA_FN void mk_mma_mx8(
     u32 t,
     float (&acc)[WM][WN][4]) {
 #pragma unroll
-    for (u32 bk = 0u; bk < 4u; bk++) {
+    for (u32 bk = 0u; bk < MAX_BK; bk++) {
         if (bk >= nb) break;
         u32 xk = (x_b0 + bk) << 3u;
         u32 a[WM][4];
@@ -499,10 +348,6 @@ struct alignas(16) MkF16Smem {
     u32 sw[2][BN][28];
     u8 w_ph[2][BN];
 };
-
-TESSERA_FN u16 mk_smem_u16(const u8* p, u32 off) {
-    return u16(p[off]) | (u16(p[off + 1u]) << 8u);
-}
 
 template <u32 BM, u32 BN, u32 WM, u32 WN>
 TESSERA_FN void mk_mma_f16(
@@ -749,9 +594,9 @@ TESSERA_FN void mk_tc(
             else matmul::cp_wait0();
             prim::block_sync();
 #if MK_BLACKWELL
-            mk_mma_mx8<BM, BN, SX_W, SXS_W, WM, WN>(sm.sx, sm.sxs, sm.sw[st], sm.w_ph[st],
-                                                    cached_x ? b0 : 0u, nb, m_base, n_base, g, t,
-                                                    acc);
+            mk_mma_mx8<BM, BN, SX_W, SXS_W, SW_W, CH_NB, WM, WN>(sm.sx, sm.sxs, sm.sw[st],
+                                                                 sm.w_ph[st], cached_x ? b0 : 0u,
+                                                                 nb, m_base, n_base, g, t, acc);
 #else
             mk_mma_f16<BM, BN, WM, WN>(sm.sx, sm.sxs, sm.sw[st], sm.w_ph[st], nb, m_base, n_base,
                                        g, t, acc);
@@ -820,9 +665,26 @@ extern "C" __global__ __launch_bounds__(MK_TC_THREADS, MK_TC_MIN) void mk_hc_tc(
     mk_tc<true, 64u, 64u, 2u, 4u, 2u, MK_TC_THREADS, true>(x, w, hn, out, m, h, k, hc, flags);
 }
 
+extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_TC_MIN) void mk_hc4_tc(
+    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
+    (void)hc;
+    mk_tc_fast<true, 64u>(x, w, hn, out, m, h, k, flags);
+}
+
+extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_128_MIN) void mk_hc4_128_tc(
+    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
+    (void)hc;
+    mk_tc_fast<true, 128u>(x, w, hn, out, m, h, k, flags);
+}
+
 extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_TC_MIN) void mk_mm_tc(
     const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {
-    mk_tc<false, 128u, 64u, 2u, 4u, 2u, MK_MM_THREADS, false>(x, w, nullptr, out, m, n, k, 1u, flags);
+    mk_tc_fast<false, 64u>(x, w, nullptr, out, m, n, k, flags);
+}
+
+extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_128_MIN) void mk_mm128_tc(
+    const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {
+    mk_tc_fast<false, 128u>(x, w, nullptr, out, m, n, k, flags);
 }
 
 #endif
