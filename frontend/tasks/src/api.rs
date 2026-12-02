@@ -615,6 +615,7 @@ pub mod watch {
                     run.tokens.store(*tokens, Relaxed);
                     run.cached.store(*cached, Relaxed);
                     let end = match finish {
+                        _ if run.stop.load(Relaxed) => End::Early,
                         Finish::Stop => End::Stop,
                         Finish::Length => End::Length,
                     };
