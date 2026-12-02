@@ -113,7 +113,7 @@ struct CudaConv {
     scale: f32,
     keeping: Keeping,
     w_form: &'static dyn Stored,
-    /// Bitmask: bit0=x_bf16, bit1=res_bf16, bit2=out_bf16.
+    /// Bitmask: bit0=x_bf16, bit1=res_bf16, bit2=out_bf16, bits3..5=mid_flags.
     io_flags: u8,
     warps: usize,
     rtile: usize,
@@ -219,23 +219,19 @@ fn conv_load(k: &CudaConv, _: usize) -> Option<Load> {
     let rows = k.rows.most().max(1);
     let threads = k.threads();
     let smem = k.smem();
+    let c_blocks = k.width.div_ceil(threads * 4);
     let (groups, trips) = if k.span {
-        let c_blocks = k.width.div_ceil(threads * 4);
         (rows.div_ceil(k.rtile) * c_blocks, k.rtile as f64)
     } else {
-        let c_blocks = k.width.div_ceil(threads * 4);
         (k.seqs * c_blocks, rows.div_ceil(k.seqs.max(1)) as f64)
     };
-    let x_bytes = ((if k.bf16(0) { 2 } else { 4 }) * rows * k.width) as f64;
-    let out_bytes = ((if k.bf16(2) { 2 } else { 4 }) * rows * k.width) as f64;
-    let w_elems = if k.dynamic {
-        rows * k.width * k.taps
-    } else {
-        k.width * k.taps
-    };
+    let byte_w = |bit| if k.bf16(bit) { 2 } else { 4 };
+    let x_bytes = (byte_w(0) * rows * k.width) as f64;
+    let out_bytes = (byte_w(2) * rows * k.width) as f64;
+    let w_elems = if k.dynamic { rows } else { 1 } * k.width * k.taps;
     let mut reads = vec![x_bytes, k.w_form.bytes(w_elems) as f64];
     if k.post == 2 || k.post == 3 {
-        reads.push(((if k.bf16(1) { 2 } else { 4 }) * rows * k.width) as f64);
+        reads.push((byte_w(1) * rows * k.width) as f64);
     }
     Some(Load {
         threads: groups * threads,
@@ -339,32 +335,30 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let rows = tree.node(x).extents[0];
-    if rows.most() == 0 {
+    let width = *node.shape.last()?;
+    let (taps, dilation) = (*tree.node(w).shape.last()?, c.dilation as usize);
+    let hist = taps.checked_sub(1)? * dilation;
+    let w_form = plain(tree.node(w).form);
+    if rows.most() == 0
+        || !matches!(w_form.name(), "f32" | "bf16")
+        || !width.is_multiple_of(4)
+        || hist == 0
+        || hist > MAX_HIST
+        || taps > MAX_HIST
+    {
         return None;
     }
     let span_tune = SpanTune::of(&tree.knobs);
     let span = rows.most() >= span_tune.span_rows();
-    let (x_bf16, out_bf16) = (
-        form_bf16(tree.node(x).form)?,
-        form_bf16(tree.node(at).form)?,
-    );
+    let x_bf16 = form_bf16(tree.node(x).form)?;
+    let out_bf16 = form_bf16(tree.node(at).form)?;
     let res_bf16 = site
         .res
         .map_or(Some(false), |r| form_bf16(tree.node(r).form))?;
-    let io_flags = u8::from(x_bf16) | (u8::from(res_bf16) << 1) | (u8::from(out_bf16) << 2);
-    let w_form = plain(tree.node(w).form);
-    if !matches!(w_form.name(), "f32" | "bf16") {
-        return None;
-    }
-    let width = *node.shape.last()?;
-    if !width.is_multiple_of(4) {
-        return None;
-    }
-    let (taps, dilation) = (*tree.node(w).shape.last()?, c.dilation as usize);
-    let hist = taps.checked_sub(1)? * dilation;
-    if hist == 0 || hist > MAX_HIST || taps > MAX_HIST {
-        return None;
-    }
+    let io_flags = u8::from(x_bf16)
+        | (u8::from(res_bf16) << 1)
+        | (u8::from(out_bf16) << 2)
+        | (site.mid_flags << 3);
     let seqs = *tree.fixed_kept(idx)?.first()?;
     let dynamic = tree.node(w).shape.len() > 2;
     let mut reads = vec![

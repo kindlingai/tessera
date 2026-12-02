@@ -2,8 +2,9 @@
 
 use tessera_kernels as _;
 
+use std::slice::from_ref;
 use tessera_graph::DimName::{Context, Hidden, Rows, Seqs, Vocab};
-use tessera_graph::{DType, Dim, TensorType};
+use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, named};
 use tessera_lower::kept::{self, Layout};
@@ -18,6 +19,25 @@ fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
     Tensor::f32(shape, data)
 }
 
+fn port(role: Role, ty: TensorType) -> Port {
+    Port { role, ty }
+}
+
+fn embed_graph(vocab: u64, width: u64, rows: Dim) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Vocab, vocab),
+        Dim::fixed(Hidden, width),
+        rows,
+    ]);
+    let [ids] = m.entry(
+        EntryKind::Forward,
+        [port(Role::Tokens, TensorType::new([Rows], DType::U32))],
+    );
+    let seg = [tessera_graph::PathSeg::Field("embed".into())];
+    let table = m.weight(&seg, TensorType::new([Vocab, Hidden], DType::F32));
+    m.finish([(Role::Logits, &table.gather(&ids))])
+}
+
 #[test]
 fn gather_wide_matches_cpu() {
     let mut noise = Noise(101);
@@ -29,24 +49,7 @@ fn gather_wide_matches_cpu() {
         named("q4_0").unwrap(),
     ];
     for &(vocab, width, rows) in &[(16usize, 64usize, 7usize), (12, 7, 5)] {
-        let model = Model::new(vec![
-            Dim::fixed(Vocab, vocab as u64),
-            Dim::fixed(Hidden, width as u64),
-            Dim::bounded(Rows, 32),
-        ]);
-        let [ids] = model.entry(
-            EntryKind::Forward,
-            [Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows], DType::U32),
-            }],
-        );
-        let table = model.weight(
-            &[tessera_graph::PathSeg::Field("embed".into())],
-            TensorType::new([Vocab, Hidden], DType::F32),
-        );
-        let out = table.gather(&ids);
-        let g = model.finish([(Role::Logits, &out)]);
+        let g = embed_graph(vocab as u64, width as u64, Dim::bounded(Rows, 32));
         let w_raw = draw(vec![vocab, width], &mut noise);
         // Include an out-of-bounds id to verify zero-fill.
         let id_vals = (0..rows)
@@ -59,13 +62,7 @@ fn gather_wide_matches_cpu() {
                 continue;
             }
             let w_ref = Tensor::f32(w_raw.shape.clone(), form.roundtrip(w_raw.floats().unwrap()));
-            let want = run(
-                &g,
-                std::slice::from_ref(&w_ref),
-                0,
-                std::slice::from_ref(&ids_t),
-            )
-            .unwrap();
+            let want = run(&g, from_ref(&w_ref), 0, from_ref(&ids_t)).unwrap();
             for settings in runs() {
                 let device = Device::guess(&settings).pinned(Pins::all(form));
                 let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
@@ -83,6 +80,12 @@ fn gather_wide_matches_cpu() {
 fn kept_gather_wide_matches() {
     let mut noise = Noise(107);
     let layouts: [&'static dyn Layout; 2] = [kept::DENSE, &kept::PAGED16];
+    let cases = [
+        (F32_FORM, false),
+        (BF16_FORM, false),
+        (BF16_FORM, true),
+        (FP8_FORM, false),
+    ];
     for &feat in &[64usize, 7usize] {
         let model = Model::new(vec![
             Dim::bounded(Seqs, 4),
@@ -91,24 +94,17 @@ fn kept_gather_wide_matches() {
             Dim::fixed(Hidden, feat as u64),
         ]);
         let u32_row = TensorType::new([Rows], DType::U32);
-        let p = |role, ty| Port { role, ty };
         let [vals, slots, positions] = model.entry(
             EntryKind::Step,
             [
-                p(Role::Tokens, TensorType::new([Rows, Hidden], DType::F32)),
-                p(Role::Slots, u32_row.clone()),
-                p(Role::Positions, u32_row),
+                port(Role::Tokens, TensorType::new([Rows, Hidden], DType::F32)),
+                port(Role::Slots, u32_row.clone()),
+                port(Role::Positions, u32_row),
             ],
         );
         let cache = model.kept(TensorType::new([Seqs, Context, Hidden], DType::F32));
         let out = vals.append(&cache, [&slots, &positions]).gather(&slots);
         let g = model.finish([(Role::Logits, &out)]);
-        let cases = [
-            (F32_FORM, false),
-            (BF16_FORM, false),
-            (BF16_FORM, true),
-            (FP8_FORM, false),
-        ];
         for (form, bf_out) in cases {
             let tol = match form.name() {
                 "f32" => 1e-4,
@@ -121,7 +117,7 @@ fn kept_gather_wide_matches() {
                 Pins::default().kept(form)
             };
             if bf_out {
-                pins = pins.activations(BF16_FORM);
+                pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
             }
             for &layout in &layouts {
                 for settings in runs() {
@@ -136,6 +132,23 @@ fn kept_gather_wide_matches() {
                     device.kept = layout;
                     let plan =
                         lower(&g, 0, &[(Seqs, 4), (Rows, 6), (Context, 3)], &device).unwrap();
+                    let step = plan
+                        .steps
+                        .iter()
+                        .find(|s| s.kernel.name() == "kept_gather")
+                        .unwrap();
+                    assert_eq!(step.write.form.name(), if bf_out { "bf16" } else { "f32" });
+                    let tessera_lower::Source::Made(body) = step.kernel.source() else {
+                        panic!()
+                    };
+                    let suf = if feat.is_multiple_of(4) { "_x4" } else { "" };
+                    let lnm = layout.name();
+                    let want_entry = match (form.name(), bf_out) {
+                        ("f32", false) => format!("plan_kept_gather{suf}_{lnm}"),
+                        (f, false) => format!("plan_kept_gather{suf}_{lnm}_{f}"),
+                        (f, true) => format!("plan_kept_gather{suf}_{lnm}_{f}_bf16"),
+                    };
+                    assert_eq!(body.entry, want_entry);
                     let table = plan.table;
                     let mut runner = open(plan, &settings).unwrap();
                     if let Some(slot) = table {
@@ -150,9 +163,8 @@ fn kept_gather_wide_matches() {
                     let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
                     assert!(
                         diff < tol,
-                        "kept_gather feat={feat} {} {}: diff={diff:e}",
-                        form.name(),
-                        layout.name()
+                        "kept_gather feat={feat} {} {lnm}: {diff:e}",
+                        form.name()
                     );
                 }
             }
@@ -170,33 +182,18 @@ fn gather_vector_width() {
         (10, 2, "_x2", 2),
         (10, 4, "", 1),
     ] {
-        let m = Model::new(vec![
-            Dim::fixed(Vocab, 13),
-            Dim::fixed(Hidden, width),
-            Dim::fixed(Rows, 3),
-        ]);
-        let [ids] = m.entry(
-            EntryKind::Forward,
-            [Port {
-                role: Role::Tokens,
-                ty: TensorType::new([Rows], DType::U32),
-            }],
-        );
-        let table = m.weight(
-            &[tessera_graph::PathSeg::Field("embed".into())],
-            TensorType::new([Vocab, Hidden], DType::F32),
-        );
-        let g = m.finish([(Role::Logits, &table.gather(&ids))]);
+        let g = embed_graph(13, width, Dim::fixed(Rows, 3));
         let mut dev = Device::guess(&tessera_run_device::testing::host()).favoring("gather");
         dev.knobs.parse(&format!("gather:vector={vector}")).unwrap();
         let plan = lower(&g, 0, &[], &dev).unwrap();
         let step = plan.steps.iter().find(|s| s.rule == "gather").unwrap();
         let tessera_lower::Source::Made(body) = step.kernel.source() else {
-            panic!("expected generated gather")
+            panic!()
         };
         assert_eq!(body.entry, format!("plan_gather{suffix}"));
+        let expected = 3 * width as usize / span;
         assert!(
-            matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == 3 * width as usize / span)
+            matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == expected)
         );
     }
 }

@@ -201,8 +201,13 @@ fn kept_source(k: &KeptGather) -> Source {
         2 => "_x2",
         _ => "",
     };
-    let base = format!("plan_kept_gather{suffix}_{}", k.kept.name());
-    Source::named(body, io_name(&base, k.form, k.out_form))
+    let kept = k.kept.name();
+    let entry = match (k.form.name(), k.out_form.name()) {
+        ("f32", "f32") => format!("plan_kept_gather{suffix}_{kept}"),
+        (f, "f32") => format!("plan_kept_gather{suffix}_{kept}_{f}"),
+        (f, o) => format!("plan_kept_gather{suffix}_{kept}_{f}_{o}"),
+    };
+    Source::named(body, entry)
 }
 
 fn kept_launches(k: &KeptGather, step: &Step) -> Vec<Launch> {

@@ -97,31 +97,45 @@ TESSERA_FN float4 cc_fma4(float4 a, float4 b, float4 c) {
     return make_float4(fmaf(a.x, b.x, c.x), fmaf(a.y, b.y, c.y), fmaf(a.z, b.z, c.z), fmaf(a.w, b.w, c.w));
 }
 
-TESSERA_FN float4 cc_apply_post(float4 sum, float4 xv, float4 rv, float scale, u32 post) {
+TESSERA_FN float4 cc_round_bf16_4(float4 v) {
+    return make_float4(
+        prim::round_bf16(v.x), prim::round_bf16(v.y), prim::round_bf16(v.z), prim::round_bf16(v.w));
+}
+
+TESSERA_FN float4 cc_apply_post(float4 sum, float4 xv, float4 rv, float scale, u32 post, u32 io) {
     if (post == 0u) return sum;
+    if ((io & 8u) != 0u) sum = cc_round_bf16_4(sum);
     if (post == 3u || post == 4u) {
         auto silu = [](float v) { return v / (1.0f + expf(-v)); };
         sum = make_float4(silu(sum.x), silu(sum.y), silu(sum.z), silu(sum.w));
-        if (post == 3u) sum = make_float4(sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
+        if (post == 3u) {
+            if ((io & 16u) != 0u) sum = cc_round_bf16_4(sum);
+            sum = make_float4(sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
+        }
         return sum;
     }
-    sum = make_float4((xv.x + sum.x) * scale, (xv.y + sum.y) * scale, (xv.z + sum.z) * scale, (xv.w + sum.w) * scale);
-    if (post == 2u) sum = make_float4(sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
+    sum = make_float4(xv.x + sum.x, xv.y + sum.y, xv.z + sum.z, xv.w + sum.w);
+    if ((io & 16u) != 0u) sum = cc_round_bf16_4(sum);
+    sum = make_float4(sum.x * scale, sum.y * scale, sum.z * scale, sum.w * scale);
+    if (post == 2u) {
+        if ((io & 32u) != 0u) sum = cc_round_bf16_4(sum);
+        sum = make_float4(sum.x + rv.x, sum.y + rv.y, sum.z + rv.z, sum.w + rv.w);
+    }
     return sum;
 }
 
 TESSERA_FN float4 cc_post4_cur(
-    float4 sum, float4 xv, const float* __restrict__ res, u64 row_off, float scale, u32 post, bool res_bf16) {
-    float4 rv = (post == 2u || post == 3u) ? cc_ld4(res, row_off, res_bf16) : cc_f4_zero();
-    return cc_apply_post(sum, xv, rv, scale, post);
+    float4 sum, float4 xv, const float* __restrict__ res, u64 row_off, float scale, u32 post, u32 io) {
+    float4 rv = (post == 2u || post == 3u) ? cc_ld4(res, row_off, (io & 2u) != 0u) : cc_f4_zero();
+    return cc_apply_post(sum, xv, rv, scale, post, io);
 }
 
 TESSERA_FN float4 cc_post4(
     float4 sum, const float* __restrict__ x, const float* __restrict__ res, u64 row_off,
-    float scale, u32 post, bool x_bf16, bool res_bf16) {
+    float scale, u32 post, u32 io) {
     if (post == 0u) return sum;
-    float4 xv = (post == 3u || post == 4u) ? cc_f4_zero() : cc_ld4(x, row_off, x_bf16);
-    return cc_post4_cur(sum, xv, res, row_off, scale, post, res_bf16);
+    float4 xv = (post == 3u || post == 4u) ? cc_f4_zero() : cc_ld4(x, row_off, (io & 1u) != 0u);
+    return cc_post4_cur(sum, xv, res, row_off, scale, post, io);
 }
 
 // Resolves lag sources for one row into shared memory.
@@ -270,7 +284,7 @@ TESSERA_FN void cc_span_body(
     u32 taps, u32 dilation, u32 post, u32 phase) {
     u32 io_flags = post >> 8u;
     post &= 0xffu;
-    bool x_bf16 = (io_flags & 1u) != 0u, res_bf16 = (io_flags & 2u) != 0u, out_bf16 = (io_flags & 4u) != 0u;
+    bool x_bf16 = (io_flags & 1u) != 0u, out_bf16 = (io_flags & 4u) != 0u;
 
     __shared__ int sm_lag[CC_RTILE][CC_MAX_HIST + 1u];
     __shared__ u32 sm_trow[CC_RTILE], sm_slot[CC_RTILE], sm_mask[CC_SPAN_WARPS], sm_flag;
@@ -319,7 +333,7 @@ TESSERA_FN void cc_span_body(
             float4 cur = cc_ld4(x, row_off, x_bf16);
             if constexpr (DYNAMIC) cc_ld_w4<W_BF16>(w, row_off, w0, w1, w2, w3);
             float4 sum = cc_fma4(cur, w3, cc_fma4(h2, w2, cc_fma4(h1, w1, cc_fma4(h0, w0, cc_f4_zero()))));
-            cc_st4(out, row_off, cc_post4_cur(sum, cur, res, row_off, scale, post, res_bf16), out_bf16);
+            cc_st4(out, row_off, cc_post4_cur(sum, cur, res, row_off, scale, post, io_flags), out_bf16);
             h0 = h1; h1 = h2; h2 = cur;
         }
         return;
@@ -346,7 +360,7 @@ TESSERA_FN void cc_span_body(
                 cc_ld_w<W_BF16>(w, (wc_base + 2u) * taps + j), cc_ld_w<W_BF16>(w, (wc_base + 3u) * taps + j));
             sum = cc_fma4(xv, wv, sum);
         }
-        cc_st4(out, row_off, cc_post4(sum, x, res, row_off, scale, post, x_bf16, res_bf16), out_bf16);
+        cc_st4(out, row_off, cc_post4(sum, x, res, row_off, scale, post, io_flags), out_bf16);
     }
 }
 
@@ -492,7 +506,7 @@ TESSERA_FN void cc_rows_body(
                     auto step_out = [&](float4 cur, float4 rv, u64 off) {
                         float4 sum = cc_fma4(h2, w2, cc_fma4(h1, w1, cc_fma4(h0, w0, cc_fma4(cur, w3, cc_f4_zero()))));
                         h0 = h1; h1 = h2; h2 = cur;
-                        cc_st4(out, off, cc_apply_post(sum, cur, rv, scale, post), out_bf16);
+                        cc_st4(out, off, cc_apply_post(sum, cur, rv, scale, post, io_flags), out_bf16);
                     };
                     step_out(x0, r0, off0);
                     if (n4 > 1u) step_out(x1, r1, off1);
@@ -516,9 +530,9 @@ TESSERA_FN void cc_rows_body(
                 float4 cur = cc_ld4(x, row_off, x_bf16);
                 last = cc_fma4(h2, w2, cc_fma4(h1, w1, cc_fma4(h0, w0, cc_fma4(cur, w3, cc_f4_zero()))));
                 h0 = h1; h1 = h2; h2 = cur; prev = pos;
-                cc_st4(out, row_off, cc_post4_cur(last, cur, res, row_off, scale, post, res_bf16), out_bf16);
+                cc_st4(out, row_off, cc_post4_cur(last, cur, res, row_off, scale, post, io_flags), out_bf16);
             } else {
-                cc_st4(out, row_off, cc_post4(last, x, res, row_off, scale, post, x_bf16, res_bf16), out_bf16);
+                cc_st4(out, row_off, cc_post4(last, x, res, row_off, scale, post, io_flags), out_bf16);
             }
         }
         if (mode == 0u) {
@@ -561,7 +575,7 @@ TESSERA_FN void cc_rows_body(
             }
             prev = pos;
         }
-        if (c < width) cc_st4(out, row_off, cc_post4(last, x, res, row_off, scale, post, x_bf16, res_bf16), out_bf16);
+        if (c < width) cc_st4(out, row_off, cc_post4(last, x, res, row_off, scale, post, io_flags), out_bf16);
     }
     if (mode == 0u) {
         __syncwarp();
