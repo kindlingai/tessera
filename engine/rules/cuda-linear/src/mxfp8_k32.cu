@@ -11,10 +11,6 @@ using namespace tessera;
 
 namespace {
 
-TESSERA_FN float mk_r_bf16(float v) {
-    return __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u);
-}
-
 TESSERA_FN float mk_ld_e(const u8* p, u64 idx, bool bf16) {
     if (bf16) return __uint_as_float(u32(__ldg(reinterpret_cast<const u16*>(p) + idx)) << 16u);
     return __ldg(reinterpret_cast<const float*>(p) + idx);
@@ -620,35 +616,20 @@ TESSERA_FN void mk_tc(
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MK_STR_MIN) void mk_hc_m1(
-    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
-    mk_stream<true, 1u>(x, w, hn, out, m, h, k, hc, flags);
-}
+#define MK_STR_PAIR(TAG, BM, MINB)                                                                \
+    extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MINB) void mk_hc_##TAG(               \
+        const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) { \
+        mk_stream<true, BM>(x, w, hn, out, m, h, k, hc, flags);                                   \
+    }                                                                                             \
+    extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MINB) void mk_mm_##TAG(               \
+        const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {                      \
+        mk_stream<false, BM>(x, w, nullptr, out, m, n, k, 1u, flags);                             \
+    }
 
-extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MK_STR_MIN) void mk_mm_m1(
-    const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {
-    mk_stream<false, 1u>(x, w, nullptr, out, m, n, k, 1u, flags);
-}
-
-extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MK_STR_MIN) void mk_hc_m4(
-    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
-    mk_stream<true, 4u>(x, w, hn, out, m, h, k, hc, flags);
-}
-
-extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MK_STR_MIN) void mk_mm_m4(
-    const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {
-    mk_stream<false, 4u>(x, w, nullptr, out, m, n, k, 1u, flags);
-}
-
-extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MK_STR_MIN) void mk_hc_m8(
-    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
-    mk_stream<true, 8u>(x, w, hn, out, m, h, k, hc, flags);
-}
-
-extern "C" __global__ __launch_bounds__(MK_STR_THREADS, MK_STR_MIN) void mk_mm_m8(
-    const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {
-    mk_stream<false, 8u>(x, w, nullptr, out, m, n, k, 1u, flags);
-}
+MK_STR_PAIR(m1, 1u, MK_STR_MIN)
+MK_STR_PAIR(m4, 4u, MK_M4_MIN)
+MK_STR_PAIR(m8, 8u, MK_M8_MIN)
+#undef MK_STR_PAIR
 
 extern "C" __global__ __launch_bounds__(MK_M16_THREADS, MK_M16_MIN) void mk_hc_m16(
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {

@@ -26,6 +26,9 @@ constexpr u32 MK_MM_THREADS = 256u;
 #define MK_TC_MIN 2
 #endif
 
+#define MK_M4_MIN ((MK_STR_MIN) > 6 ? 6 : (MK_STR_MIN))
+#define MK_M8_MIN ((MK_STR_MIN) > 4 ? 4 : (MK_STR_MIN))
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define MK_BLACKWELL 1
 #define MK_128_MIN MK_TC_MIN
@@ -40,6 +43,19 @@ constexpr u32 MK_Y_BF16 = 1u << 2u;
 constexpr u32 MK_R_MM = 1u << 3u;
 constexpr u32 MK_R_SIG = 1u << 4u;
 constexpr u32 MK_R_MUL = 1u << 5u;
+
+TESSERA_FN float mk_r_bf16(float v) {
+    return __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u);
+}
+
+TESSERA_FN float mk_tc_mix_val(float dot, float hv, u32 flags) {
+    if ((flags & MK_R_MM) != 0u) dot = mk_r_bf16(dot);
+    float sig = 1.0f / (1.0f + __expf(-dot));
+    if ((flags & MK_R_SIG) != 0u) sig = mk_r_bf16(sig);
+    float prod = sig * hv;
+    if ((flags & MK_R_MUL) != 0u) prod = mk_r_bf16(prod);
+    return prod;
+}
 
 TESSERA_FN float mk_e8m0(u32 eb) {
     u32 bits = (eb == 0u) ? 0x00400000u : ((eb == 0xFFu) ? 0x7fc00000u : (eb << 23u));
@@ -350,20 +366,31 @@ TESSERA_FN void mk_quant_fast(
         u32 sub = tid & 1u;
         bool r_ok = (r0 + r) < m;
         u64 row_off = u64(r0 + r) * u64(k) + u64((b0 << 5u) + (sub << 4u));
-        uint4 q0, q1;
-        u32 sc0, sc1;
-        if (x_bf16) {
-            uint4 h00, h01, h10, h11;
-            mk_ld_bf16_16(x, row_off, r_ok, h00, h01);
-            mk_ld_bf16_16(x, row_off + 32ull, r_ok && (nb > 1u), h10, h11);
-            sc0 = mk_pack_bf16_16(h00, h01, r_ok, q0);
-            sc1 = mk_pack_bf16_16(h10, h11, r_ok && (nb > 1u), q1);
-        } else {
-            sc0 = mk_quant_f32_16(x, row_off, r_ok, q0);
-            sc1 = mk_quant_f32_16(x, row_off + 32ull, r_ok && (nb > 1u), q1);
+        u32 sc0;
+        {
+            uint4 q0;
+            if (x_bf16) {
+                uint4 h0, h1;
+                mk_ld_bf16_16(x, row_off, r_ok, h0, h1);
+                sc0 = mk_pack_bf16_16(h0, h1, r_ok, q0);
+            } else {
+                sc0 = mk_quant_f32_16(x, row_off, r_ok, q0);
+            }
+            *reinterpret_cast<uint4*>(&sx[r][mk_sx_swiz(r, sub)]) = q0;
         }
-        *reinterpret_cast<uint4*>(&sx[r][mk_sx_swiz(r, sub)]) = q0;
-        *reinterpret_cast<uint4*>(&sx[r][mk_sx_swiz(r, 2u | sub)]) = q1;
+        u32 sc1;
+        {
+            uint4 q1;
+            bool ok1 = r_ok && (nb > 1u);
+            if (x_bf16) {
+                uint4 h0, h1;
+                mk_ld_bf16_16(x, row_off + 32ull, ok1, h0, h1);
+                sc1 = mk_pack_bf16_16(h0, h1, ok1, q1);
+            } else {
+                sc1 = mk_quant_f32_16(x, row_off + 32ull, ok1, q1);
+            }
+            *reinterpret_cast<uint4*>(&sx[r][mk_sx_swiz(r, 2u | sub)]) = q1;
+        }
         if (sub == 0u) sxs[r] = (sc0 & 0xFFu) | ((sc1 & 0xFFu) << 8u);
     }
 }
@@ -386,11 +413,7 @@ TESSERA_FN void mk_mma_mx8_fast(
     u32 rn1 = rn0 + 8u;
     u32 ph0 = u32(w_ph[rn0]);
     u32 ph1 = u32(w_ph[rn1]);
-    u32 sa_pair[WM];
-#pragma unroll
-    for (u32 mi = 0u; mi < WM; mi++) {
-        sa_pair[mi] = sxs[(mi << 4u) + g + ((t & 1u) << 3u)];
-    }
+    u32 sa_off = g + ((t & 1u) << 3u);
 #pragma unroll
     for (u32 bk = 0u; bk < 2u; bk++) {
         if (bk >= nb) break;
@@ -421,7 +444,8 @@ TESSERA_FN void mk_mma_mx8_fast(
                 mk_ldm4(a_buf[(mi + 1u) & 1u],
                         &sx[mr_n][mk_sx_swiz(mr_n, (bk << 1u) | la_half)]);
             }
-            u32 sa = (bk == 0u) ? (sa_pair[mi] & 0xFFu) : ((sa_pair[mi] >> 8u) & 0xFFu);
+            u32 sp = sxs[(mi << 4u) + sa_off];
+            u32 sa = (bk == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu);
             mma::mma_mx8(acc[mi][0], a_buf[mi & 1u], b0, sa, sb0);
             mma::mma_mx8(acc[mi][1], a_buf[mi & 1u], b1, sa, sb1);
         }
@@ -611,62 +635,11 @@ TESSERA_FN void mk_tc_fast(
         else matmul::cp_wait0();
         prim::block_sync();
 #if MK_BLACKWELL
-        uint4 p_h00 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 p_h01 = p_h00;
-        uint4 p_h10 = p_h00;
-        uint4 p_h11 = p_h00;
-        if (has_next && x_bf16) {
-            if constexpr (BM == 64u) {
-                u32 qr = tid >> 2u;
-                u32 qbk = (tid >> 1u) & 1u;
-                u32 qsub = tid & 1u;
-                bool qok = (r0 + qr < m) && (qbk < nxt_nb);
-                u64 qoff = u64(r0 + qr) * u64(k) + u64(((b0 + 2u + qbk) << 5u) + (qsub << 4u));
-                mk_ld_bf16_16(x, qoff, qok, p_h00, p_h01);
-            } else {
-                u32 qr = tid >> 1u;
-                u32 qsub = tid & 1u;
-                bool qok = (r0 + qr) < m;
-                u64 qoff = u64(r0 + qr) * u64(k) + u64(((b0 + 2u) << 5u) + (qsub << 4u));
-                mk_ld_bf16_16(x, qoff, qok, p_h00, p_h01);
-                mk_ld_bf16_16(x, qoff + 32ull, qok && (nxt_nb > 1u), p_h10, p_h11);
-            }
-        }
         mk_mma_mx8_fast<BM, WM>(sm.k.sx[st], sm.k.sxs[st], sm.k.sw[st], sm.k.w_ph[st], nb, n_base,
                                 lane, acc);
         if (has_next) {
-            if (x_bf16) {
-                if constexpr (BM == 64u) {
-                    u32 qr = tid >> 2u;
-                    u32 qbk = (tid >> 1u) & 1u;
-                    u32 qsub = tid & 1u;
-                    bool qok = (r0 + qr < m) && (qbk < nxt_nb);
-                    uint4 q;
-                    u32 sc = mk_pack_bf16_16(p_h00, p_h01, qok, q);
-                    *reinterpret_cast<uint4*>(
-                        &sm.k.sx[st ^ 1u][qr][mk_sx_swiz(qr, (qbk << 1u) | qsub)]) = q;
-                    u32 sc_hi = __shfl_xor_sync(0xffffffffu, sc, 2);
-                    if ((tid & 3u) == 0u) {
-                        sm.k.sxs[st ^ 1u][qr] = (sc & 0xFFu) | ((sc_hi & 0xFFu) << 8u);
-                    }
-                } else {
-                    u32 qr = tid >> 1u;
-                    u32 qsub = tid & 1u;
-                    bool qok = (r0 + qr) < m;
-                    uint4 q0, q1;
-                    u32 sc0 = mk_pack_bf16_16(p_h00, p_h01, qok, q0);
-                    u32 sc1 = mk_pack_bf16_16(p_h10, p_h11, qok && (nxt_nb > 1u), q1);
-                    *reinterpret_cast<uint4*>(&sm.k.sx[st ^ 1u][qr][mk_sx_swiz(qr, qsub)]) = q0;
-                    *reinterpret_cast<uint4*>(&sm.k.sx[st ^ 1u][qr][mk_sx_swiz(qr, 2u | qsub)]) =
-                        q1;
-                    if (qsub == 0u) {
-                        sm.k.sxs[st ^ 1u][qr] = (sc0 & 0xFFu) | ((sc1 & 0xFFu) << 8u);
-                    }
-                }
-            } else {
-                mk_quant_fast<BM>(sm.k.sx[st ^ 1u], sm.k.sxs[st ^ 1u], x, m, r0, k, b0 + 2u,
-                                  nxt_nb, false, tid);
-            }
+            mk_quant_fast<BM>(sm.k.sx[st ^ 1u], sm.k.sxs[st ^ 1u], x, m, r0, k, b0 + 2u, nxt_nb,
+                              x_bf16, tid);
         }
 #else
         mk_mma_f16_fast<BM, WM>(sm.k.sx, sm.k.sxs, sm.k.sw[st], sm.k.w_ph[st], nb, n_base, g, t,
@@ -711,14 +684,14 @@ TESSERA_FN void mk_tc_fast(
                     float4 hv0;
                     float4 hv1;
                     mk_ld_cs8(hn, hn_row + u64(h) * u64(out_cols), hn_bf16, hv0, hv1);
-                    s0.x = fmaf(hv0.x, 1.0f / (1.0f + __expf(-lg0.x)), s0.x);
-                    s0.y = fmaf(hv0.y, 1.0f / (1.0f + __expf(-lg0.y)), s0.y);
-                    s0.z = fmaf(hv0.z, 1.0f / (1.0f + __expf(-lg0.z)), s0.z);
-                    s0.w = fmaf(hv0.w, 1.0f / (1.0f + __expf(-lg0.w)), s0.w);
-                    s1.x = fmaf(hv1.x, 1.0f / (1.0f + __expf(-lg1.x)), s1.x);
-                    s1.y = fmaf(hv1.y, 1.0f / (1.0f + __expf(-lg1.y)), s1.y);
-                    s1.z = fmaf(hv1.z, 1.0f / (1.0f + __expf(-lg1.z)), s1.z);
-                    s1.w = fmaf(hv1.w, 1.0f / (1.0f + __expf(-lg1.w)), s1.w);
+                    s0.x += mk_tc_mix_val(lg0.x, hv0.x, flags);
+                    s0.y += mk_tc_mix_val(lg0.y, hv0.y, flags);
+                    s0.z += mk_tc_mix_val(lg0.z, hv0.z, flags);
+                    s0.w += mk_tc_mix_val(lg0.w, hv0.w, flags);
+                    s1.x += mk_tc_mix_val(lg1.x, hv1.x, flags);
+                    s1.y += mk_tc_mix_val(lg1.y, hv1.y, flags);
+                    s1.z += mk_tc_mix_val(lg1.z, hv1.z, flags);
+                    s1.w += mk_tc_mix_val(lg1.w, hv1.w, flags);
                 }
                 s0.x *= 0.25f;
                 s0.y *= 0.25f;

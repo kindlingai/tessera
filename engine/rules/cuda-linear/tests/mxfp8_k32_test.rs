@@ -361,6 +361,7 @@ fn hc_up_mxfp8_parity() {
         (12, 4, 48, 320, Compute::Bf16, true, false),
         (17, 4, 48, 320, Compute::Bf16, true, false),
         (64, 4, 64, 320, Compute::Bf16, true, false),
+        (65, 4, 64, 320, Compute::Bf16, true, false),
         (129, 4, 64, 320, Compute::Bf16, true, false),
         (129, 4, 16, 384, Compute::Bf16, false, true),
         (256, 4, 128, 320, Compute::Bf16, true, false),
@@ -368,6 +369,71 @@ fn hc_up_mxfp8_parity() {
         (19, 4, 32, 32, Compute::Exact, false, false),
     ] {
         check_hc_up(&settings, m, hc, h, k, compute, bf16, swap);
+    }
+    check_hc4_tc_rounding(&settings);
+}
+
+fn check_hc4_tc_rounding(settings: &Settings) {
+    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let (hc, h, k) = (4u64, 64u64, 32u64);
+    let g = hc_up_graph(hc, h, k, false, false);
+    let pins = Pins::all(BF16_FORM).pin("up", mx8);
+    let dev = Device::guess(settings)
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
+
+    // Exact MXFP8 inputs isolate BF16 rounding flags.
+    let down_row: Vec<f32> = (0..k as usize)
+        .map(|i| match i % 4 {
+            0 => 1.0,
+            1 => -0.5,
+            2 => 0.0078125,
+            _ => 0.25,
+        })
+        .collect();
+    let up_raw: Vec<f32> = (0..(hc * h * k) as usize)
+        .map(|i| match (i * 7 + 3) % 5 {
+            0 => 1.0,
+            1 => -0.5,
+            2 => 0.25,
+            3 => 0.5,
+            _ => -1.0,
+        })
+        .collect();
+    let hn_row: Vec<f32> = (0..(hc * h) as usize)
+        .map(|i| 8.0 + ((i % 7) as f32) * 1.25)
+        .collect();
+    let up_t = Tensor::f32(vec![(hc * h) as usize, k as usize], up_raw);
+
+    let run_rows = |m: usize| -> Vec<f32> {
+        let down = down_row.repeat(m);
+        let hn = hn_row.repeat(m);
+        let down_t = Tensor::f32(vec![m, k as usize], BF16_FORM.roundtrip(&down));
+        let hn_t = Tensor::f32(vec![m, (hc * h) as usize], BF16_FORM.roundtrip(&hn));
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower hc4 round");
+        assert_eq!(plan.steps[0].rule, "cuda_hc_up_mix_mxfp8");
+        let mut runner = open(plan, settings).expect("open hc4 round");
+        runner.load(0, up_t.view()).expect("load up");
+        runner
+            .run(&[down_t.view(), hn_t.view()])
+            .expect("run hc4 round")
+            .remove(0)
+            .floats()
+            .unwrap()
+            .to_vec()
+    };
+
+    let ref_m1 = run_rows(1);
+    for m in [17usize, 65] {
+        let got = run_rows(m);
+        for row in 0..m {
+            let slice = &got[row * h as usize..(row + 1) * h as usize];
+            let diff = max_abs_diff(&ref_m1, slice);
+            assert!(
+                diff <= 1e-4,
+                "hc4 rounding drift m={m} row={row}: max_abs={diff:e}"
+            );
+        }
     }
 }
 
