@@ -1,0 +1,401 @@
+static inline bool p2p_begin(
+    __global uint* fault, __global ulong* seq_ptr, ulong* base_seq,
+    __local int* stop, __local ulong* sh_seq) {
+    if (get_local_id(0) == 0u) {
+        *stop = (load_fault(fault) != 0u) ? 1 : 0;
+        *sh_seq = load_acq_sys(seq_ptr);
+    }
+    work_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (*stop != 0) return false;
+    *base_seq = *sh_seq;
+    return true;
+}
+
+static inline void sum_body(
+    __global const ulong* areas, __global uint* counters, __global uint* fault,
+    __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint total, uint nr,
+    uint me, uint sched, ulong timeout_ticks,
+    __local int* stop, __local int* sh_last, __local ulong* sh_seq, const uint wire) {
+    ulong seq = 0ul;
+    if (!p2p_begin(fault, seq_ptr, &seq, stop, sh_seq)) return;
+
+    ulong mine = areas[me];
+    bool pow2 = (nr & (nr - 1u)) == 0u;
+    bool scatter = (sched == 3u && nr == 4u);
+    bool butterfly = ((sched == 2u || sched == 3u) && pow2 && nr >= 4u);
+    uint blocks = (uint)get_num_groups(0);
+    uint chunk = chunk_floats(wire);
+
+    for (uint off = 0u; off < total; off += chunk, seq++) {
+        uint n = min(chunk, total - off);
+        __global const float* src = (__global const float*)from_ptr + off;
+        __global float* dst_buf = (__global float*)to_ptr + off;
+        bool al_src = ((((ulong)src) & 15ul) == 0ul);
+        bool al_dst = ((((ulong)dst_buf) & 15ul) == 0ul);
+        uint vec4s, lo4, hi4;
+        chunk_slice(n, blocks, &vec4s, &lo4, &hi4, wire);
+        __global uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
+
+        if (scatter && (n & (wire == WIRE_FP8 ? 15u : 3u)) == 0u
+            && vec4s >= (wire == WIRE_FP8 ? 16u : 8u)) {
+            if (!rs_ag_4(areas, ci, mine, seq, me, nr, src, dst_buf, n, vec4s, blocks,
+                         al_src, al_dst, timeout_ticks, fault, stop, sh_last, wire)) return;
+        } else if (butterfly) {
+            uint peer0 = me ^ 1u;
+            if (!spin_ge(ack_of(mine, nr, peer0), seq - 2ul, timeout_ticks, fault, stop)) return;
+            write_slice(areas[peer0], seq, me, nr, src, n, lo4, hi4, al_src, wire);
+            if (!sync_peer(ci + 2, tail_of(areas[peer0], seq, me, nr), tail_of(mine, seq, peer0, nr),
+                           seq, timeout_ticks, fault, stop, sh_last)) return;
+            uint prev = peer0;
+            uint ci_idx = 3u;
+            for (uint step = 2u; step < nr; step <<= 1u, ci_idx++) {
+                uint peer = me ^ step;
+                if (!spin_ge(ack_of(mine, nr, peer), seq - 2ul, timeout_ticks, fault, stop)) return;
+                __global const float* in_ptr = (step == 2u) ? src : dst_buf;
+                bool in_al = (step == 2u) ? al_src : al_dst;
+                add_pair(areas[peer], mine, seq, me, prev, nr, in_ptr, dst_buf, n, lo4, hi4,
+                         in_al, al_dst, step == 2u, true, wire);
+                if (!sync_peer(ci + ci_idx, tail_of(areas[peer], seq, me, nr),
+                               tail_of(mine, seq, peer, nr), seq, timeout_ticks, fault,
+                               stop, sh_last)) return;
+                prev = peer;
+            }
+            add_pair(0ul, mine, seq, me, prev, nr, dst_buf, dst_buf, n, lo4, hi4,
+                     al_dst, al_dst, false, false, wire);
+        } else {
+            if (!exchange_all(areas, ci, mine, seq, me, nr, sched, pow2, src, n, lo4, hi4,
+                              al_src, 0ul, timeout_ticks, fault, stop, sh_last, 0ul, wire)) return;
+            sum_mask(mine, seq, me, nr, (1u << nr) - 1u, true, src, dst_buf, n, lo4, hi4,
+                     al_src, al_dst, wire);
+        }
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, total - off <= chunk, sh_last);
+    }
+}
+
+static inline float elem_of(float4 v0, float4 v1, float4 v2, float4 v3, uint lane) {
+    float4 v = (lane < 4u) ? v0 : ((lane < 8u) ? v1 : ((lane < 12u) ? v2 : v3));
+    uint c = lane & 3u;
+    return (c == 0u) ? v.x : ((c == 1u) ? v.y : ((c == 2u) ? v.z : v.w));
+}
+
+static inline float peer_elem(
+    ulong slot_ptr, __global const float* src, uint idx, uint base, bool is_me, const uint wire) {
+    if (idx >= base) {
+        return is_me ? round_wire(src[idx], wire) : tail_floats(slot_ptr, base, wire)[idx - base];
+    }
+    if (wire == WIRE_FP8) {
+        uint b = idx >> 4;
+        float4 v0, v1, v2, v3;
+        if (is_me) {
+            bool al = ((((ulong)src) & 15ul) == 0ul);
+            load_blk4(src, b, al, &v0, &v1, &v2, &v3);
+            unpack_fp8_blk(pack_fp8_blk(v0, v1, v2, v3), &v0, &v1, &v2, &v3);
+        } else {
+            unpack_fp8_blk(load_fp8_blk(slot_ptr, b), &v0, &v1, &v2, &v3);
+        }
+        return elem_of(v0, v1, v2, v3, idx & 15u);
+    }
+    if (wire == WIRE_BF16) {
+        if (is_me) return round_wire(src[idx], wire);
+        ushort h = ((__global const ushort*)slot_ptr)[idx];
+        return as_float((uint)h << 16);
+    }
+    if (wire == WIRE_FP16) {
+        if (is_me) return round_wire(src[idx], wire);
+        return from_fp16(((__global const ushort*)slot_ptr)[idx]);
+    }
+    return is_me ? src[idx] : ((__global const float*)slot_ptr)[idx];
+}
+
+static inline void sum_range(
+    __global const ulong* areas, ulong seq, uint me, uint nr, __global const float* src,
+    __global float* dst, uint n, uint rel_lo, uint rel_hi, uint blocks,
+    bool al_src, bool al_dst, const uint wire) {
+    ulong mine = areas[me];
+    uint base = tail_base(n, wire);
+    uint al = (wire == WIRE_FP8) ? 16u : 4u;
+    uint tid = (uint)get_local_id(0);
+    uint nt = (uint)get_local_size(0);
+    if ((rel_lo & (al - 1u)) == 0u && (rel_hi & (al - 1u)) == 0u && rel_hi <= base) {
+        if (wire == WIRE_FP8) {
+            uint b0 = rel_lo >> 4, blks = (rel_hi - rel_lo) >> 4;
+            uint per = (blks + blocks - 1u) / blocks;
+            uint cb0 = min((uint)get_group_id(0) * per, blks), cb1 = min(cb0 + per, blks);
+            for (uint k = cb0 + tid; k < cb1; k += nt) {
+                float4 a0 = (float4)(0.0f), a1 = a0, a2 = a0, a3 = a0;
+                for (uint r = 0u; r < nr; r++) {
+                    float4 v0, v1, v2, v3;
+                    if (r == me) {
+                        load_blk4(src, b0 + k, al_src, &v0, &v1, &v2, &v3);
+                        unpack_fp8_blk(pack_fp8_blk(v0, v1, v2, v3), &v0, &v1, &v2, &v3);
+                    } else {
+                        unpack_fp8_blk(load_fp8_blk(mine + slot_off(seq, r, nr), b0 + k),
+                                       &v0, &v1, &v2, &v3);
+                    }
+                    a0 += v0; a1 += v1; a2 += v2; a3 += v3;
+                }
+                store_blk4(dst, k, al_dst, a0, a1, a2, a3);
+            }
+        } else {
+            uint j0 = rel_lo >> 2, vecs = (rel_hi - rel_lo) >> 2;
+            uint per = (vecs + blocks - 1u) / blocks;
+            uint cj0 = min((uint)get_group_id(0) * per, vecs), cj1 = min(cj0 + per, vecs);
+            for (uint k = cj0 + tid; k < cj1; k += nt) {
+                uint j = j0 + k;
+                float4 acc = (float4)(0.0f);
+                for (uint r = 0u; r < nr; r++) {
+                    acc += (r == me) ? round_wire4(load_vec4(src, j, al_src), wire)
+                                     : load_peer4(mine + slot_off(seq, r, nr), j, wire);
+                }
+                store_out4(dst, k, acc, al_dst);
+            }
+        }
+        return;
+    }
+    uint count = rel_hi - rel_lo;
+    uint first = (uint)get_group_id(0) * nt + tid;
+    uint stride = nt * blocks;
+    for (uint k = first; k < count; k += stride) {
+        uint idx = rel_lo + k;
+        float acc = 0.0f;
+        for (uint r = 0u; r < nr; r++) {
+            acc += peer_elem(mine + slot_off(seq, r, nr), src, idx, base, r == me, wire);
+        }
+        dst[k] = acc;
+    }
+}
+
+static inline void rs_body(
+    __global const ulong* areas, __global uint* counters, __global uint* fault,
+    __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint start, uint len, uint total,
+    uint nr, uint me, uint sched, ulong timeout_ticks,
+    __local int* stop, __local int* sh_last, __local ulong* sh_seq, const uint wire) {
+    ulong seq = 0ul;
+    if (!p2p_begin(fault, seq_ptr, &seq, stop, sh_seq)) return;
+    ulong mine = areas[me];
+    bool pow2 = (nr & (nr - 1u)) == 0u;
+    uint blocks = (uint)get_num_groups(0);
+    uint chunk = chunk_floats(wire);
+    bool even = len > 0u && (ulong)start == (ulong)me * (ulong)len
+                && (ulong)len * (ulong)nr == (ulong)total;
+    uint span = even ? len : total;
+
+    for (uint off = 0u; off < span; off += chunk, seq++) {
+        uint n = min(chunk, span - off);
+        uint vec4s, lo4, hi4;
+        chunk_slice(n, blocks, &vec4s, &lo4, &hi4, wire);
+        __global uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
+        __global const float* base_src = (__global const float*)from_ptr + off;
+        __global const float* src_in = even ? (base_src + (ulong)me * len) : base_src;
+        bool al_src = ((((ulong)src_in) & 15ul) == 0ul);
+        if (!exchange_all(areas, ci, mine, seq, me, nr, sched, pow2, base_src, n, lo4, hi4,
+                          even ? false : al_src, 0ul, timeout_ticks, fault, stop, sh_last,
+                          even ? (ulong)len : 0ul, wire)) return;
+        if (even) {
+            __global float* dst_buf = (__global float*)to_ptr + off;
+            bool al_dst = ((((ulong)dst_buf) & 15ul) == 0ul);
+            sum_mask(mine, seq, me, nr, (1u << nr) - 1u, true, src_in, dst_buf, n, lo4, hi4,
+                     al_src, al_dst, wire);
+        } else {
+            uint s_lo = (off > start) ? off : start;
+            uint s_hi = (off + n < start + len) ? (off + n) : (start + len);
+            if (s_lo < s_hi) {
+                __global float* dst_out = (__global float*)to_ptr + (s_lo - start);
+                bool al_dst = ((((ulong)dst_out) & 15ul) == 0ul);
+                sum_range(areas, seq, me, nr, src_in, dst_out, n, s_lo - off, s_hi - off,
+                          blocks, al_src, al_dst, wire);
+            }
+        }
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, span - off <= chunk, sh_last);
+    }
+}
+
+static inline void copy_gathered(
+    ulong mine, ulong seq, uint r, uint me, uint nr, __global const float* src_chunk,
+    __global float* dst, uint rn, uint blocks, bool al_src, const uint wire) {
+    if (rn == 0u) return;
+    bool is_me = (r == me);
+    bool al_dst = ((((ulong)dst) & 15ul) == 0ul);
+    uint rvec4s, rlo4, rhi4;
+    chunk_slice(rn, blocks, &rvec4s, &rlo4, &rhi4, wire);
+    uint tid = (uint)get_local_id(0);
+    uint nt = (uint)get_local_size(0);
+    if (is_me) {
+        if (wire == WIRE_FP8) {
+            for (uint b = (rlo4 >> 2) + tid; b < (rhi4 >> 2); b += nt) {
+                float4 v0, v1, v2, v3;
+                load_blk4(src_chunk, b, al_src, &v0, &v1, &v2, &v3);
+                unpack_fp8_blk(pack_fp8_blk(v0, v1, v2, v3), &v0, &v1, &v2, &v3);
+                store_blk4(dst, b, al_dst, v0, v1, v2, v3);
+            }
+        } else {
+            for (uint j = rlo4 + tid; j < rhi4; j += nt) {
+                store_out4(dst, j, round_wire4(load_vec4(src_chunk, j, al_src), wire), al_dst);
+            }
+        }
+    } else {
+        ag_copy(0ul, mine + slot_off(seq, r, nr), dst, rlo4, rhi4, al_dst, false, true, wire);
+    }
+    if (get_group_id(0) == 0u) {
+        uint base = tail_base(rn, wire);
+        if (tid < rn - base) {
+            uint idx = base + tid;
+            dst[idx] = is_me ? round_wire(src_chunk[idx], wire)
+                             : tail_floats(mine + slot_off(seq, r, nr), base, wire)[tid];
+        }
+    }
+}
+
+static inline void gather_rows_body(
+    __global const ulong* areas, __global uint* counters, __global uint* fault,
+    __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint start, uint part, uint limit,
+    uint nr, uint me, uint sched, ulong timeout_ticks,
+    __local int* stop, __local int* sh_last, __local ulong* sh_seq, const uint wire) {
+    ulong seq = 0ul;
+    if (!p2p_begin(fault, seq_ptr, &seq, stop, sh_seq)) return;
+    ulong mine = areas[me];
+    bool pow2 = (nr & (nr - 1u)) == 0u;
+    __global const float* from = (__global const float*)from_ptr;
+    __global float* to = (__global float*)to_ptr;
+    uint blocks = (uint)get_num_groups(0);
+    uint chunk = chunk_floats(wire);
+
+    for (uint off = 0u; off < limit; off += chunk, seq++) {
+        uint n = (limit == 1u) ? part : min(chunk, part - off);
+        __global const float* src_chunk = from + off;
+        bool al_src = ((((ulong)src_chunk) & 15ul) == 0ul);
+        uint vec4s, lo4, hi4;
+        chunk_slice(n, blocks, &vec4s, &lo4, &hi4, wire);
+        __global uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
+        ulong my_meta = (ulong)n | ((ulong)(start + off) << 32);
+        if (!exchange_all(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, lo4, hi4,
+                          al_src, my_meta, timeout_ticks, fault, stop, sh_last, 0ul, wire)) return;
+        for (uint r = 0u; r < nr; r++) {
+            ulong meta = (r == me) ? my_meta : load_acq_sys(size_of(mine, seq, r, nr));
+            uint rn = (uint)meta;
+            uint rdst = (uint)(meta >> 32);
+            copy_gathered(mine, seq, r, me, nr, src_chunk, to + rdst, rn, blocks, al_src, wire);
+        }
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, off + chunk >= limit, sh_last);
+    }
+}
+
+#define P2P_SUM_ENTRY(NAME, WIRE) \
+__kernel void NAME( \
+    __global const ulong* areas, __global uint* counters, __global uint* fault, \
+    __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint total, uint nr, \
+    uint me, uint sched, ulong timeout_ticks) { \
+    __local int stop; \
+    __local int sh_last; \
+    __local ulong sh_seq; \
+    sum_body(areas, counters, fault, seq_ptr, from_ptr, to_ptr, total, nr, me, sched, \
+             timeout_ticks, &stop, &sh_last, &sh_seq, WIRE); \
+}
+
+#define P2P_RS_ENTRY(NAME, WIRE) \
+__kernel void NAME( \
+    __global const ulong* areas, __global uint* counters, __global uint* fault, \
+    __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint start, uint len, uint total, \
+    uint nr, uint me, uint sched, ulong timeout_ticks) { \
+    __local int stop; \
+    __local int sh_last; \
+    __local ulong sh_seq; \
+    rs_body(areas, counters, fault, seq_ptr, from_ptr, to_ptr, start, len, total, nr, me, \
+            sched, timeout_ticks, &stop, &sh_last, &sh_seq, WIRE); \
+}
+
+#define P2P_GR_ENTRY(NAME, WIRE) \
+__kernel void NAME( \
+    __global const ulong* areas, __global uint* counters, __global uint* fault, \
+    __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint start, uint part, uint limit, \
+    uint nr, uint me, uint sched, ulong timeout_ticks) { \
+    __local int stop; \
+    __local int sh_last; \
+    __local ulong sh_seq; \
+    gather_rows_body(areas, counters, fault, seq_ptr, from_ptr, to_ptr, start, part, limit, \
+                     nr, me, sched, timeout_ticks, &stop, &sh_last, &sh_seq, WIRE); \
+}
+
+P2P_SUM_ENTRY(tessera_p2p_sum, WIRE_F32)
+P2P_SUM_ENTRY(tessera_p2p_sum_bf16, WIRE_BF16)
+P2P_SUM_ENTRY(tessera_p2p_sum_fp16, WIRE_FP16)
+P2P_SUM_ENTRY(tessera_p2p_sum_fp8, WIRE_FP8)
+
+P2P_RS_ENTRY(tessera_p2p_rs, WIRE_F32)
+P2P_RS_ENTRY(tessera_p2p_rs_bf16, WIRE_BF16)
+P2P_RS_ENTRY(tessera_p2p_rs_fp16, WIRE_FP16)
+P2P_RS_ENTRY(tessera_p2p_rs_fp8, WIRE_FP8)
+
+P2P_GR_ENTRY(tessera_p2p_gather_rows, WIRE_F32)
+P2P_GR_ENTRY(tessera_p2p_gather_rows_bf16, WIRE_BF16)
+P2P_GR_ENTRY(tessera_p2p_gather_rows_fp16, WIRE_FP16)
+P2P_GR_ENTRY(tessera_p2p_gather_rows_fp8, WIRE_FP8)
+
+__kernel void tessera_p2p_gather(
+    __global const ulong* areas, __global uint* counters, __global uint* fault,
+    __global ulong* seq_ptr, ulong from_ptr, ulong to_ptr, uint part, uint total, uint rows,
+    uint nr, uint me, uint sched, ulong timeout_ticks) {
+    __local int stop;
+    __local int sh_last;
+    __local ulong sh_seq;
+    ulong seq = 0ul;
+    if (!p2p_begin(fault, seq_ptr, &seq, &stop, &sh_seq)) return;
+
+    ulong mine = areas[me];
+    bool pow2 = (nr & (nr - 1u)) == 0u;
+    uint cols = total / rows;
+    uint local_w = part / rows;
+    uint step_rows = MAX_FLOATS / cols;
+    if (step_rows == 0u) step_rows = 1u;
+    __global const float* from = (__global const float*)from_ptr;
+    __global float* to = (__global float*)to_ptr;
+    uint blocks = (uint)get_num_groups(0);
+    uint tid = (uint)get_local_id(0);
+    uint nt = (uint)get_local_size(0);
+    uint first = (uint)get_group_id(0) * nt + tid;
+    uint stride = nt * blocks;
+
+    for (uint r0 = 0u; r0 < rows; r0 += step_rows, seq++) {
+        uint r_cnt = min(step_rows, rows - r0);
+        uint n = r_cnt * local_w;
+        __global const float* src_chunk = from + (ulong)r0 * local_w;
+        bool al_src = ((((ulong)src_chunk) & 15ul) == 0ul);
+        uint vec4s, lo4, hi4;
+        chunk_slice(n, blocks, &vec4s, &lo4, &hi4, WIRE_F32);
+        __global uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
+        if (!exchange_all(areas, ci, mine, seq, me, nr, sched, pow2, src_chunk, n, lo4, hi4,
+                          al_src, (ulong)local_w, timeout_ticks, fault, &stop, &sh_last,
+                          0ul, WIRE_F32)) return;
+
+        uint off = 0u;
+        for (uint r = 0u; r < nr; r++) {
+            uint rk_w = (r == me) ? local_w : (uint)load_acq_sys(size_of(mine, seq, r, nr));
+            __global const float* src = (r == me)
+                ? src_chunk
+                : (__global const float*)(mine + slot_off(seq, r, nr));
+            __global float* dst_base = to + (ulong)r0 * cols + off;
+            bool vec4 = (rk_w & 3u) == 0u && (cols & 3u) == 0u
+                        && ((((ulong)dst_base) & 15ul) == 0ul)
+                        && ((((ulong)src) & 15ul) == 0ul);
+            if (vec4) {
+                uint q_w = rk_w >> 2;
+                uint q_tot = r_cnt * q_w;
+                for (uint q = first; q < q_tot; q += stride) {
+                    uint row = q / q_w;
+                    uint c4 = (q % q_w) << 2;
+                    ((__global float4*)(dst_base + (ulong)row * cols + c4))[0] =
+                        ((__global const float4*)(src + (ulong)row * rk_w + c4))[0];
+                }
+            } else {
+                uint e_tot = r_cnt * rk_w;
+                for (uint e = first; e < e_tot; e += stride) {
+                    uint row = e / rk_w;
+                    uint c = e % rk_w;
+                    dst_base[(ulong)row * cols + c] = src[e];
+                }
+            }
+            off += rk_w;
+        }
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, r0 + step_rows >= rows, &sh_last);
+    }
+}
