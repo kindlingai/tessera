@@ -43,10 +43,14 @@ TESSERA_FN u32 flash_swiz(u32 d) {
     return ((d ^ (d >> 2u)) & ((BK >> 3u) - 1u)) << 3u;
 }
 
-// Key tile rows. Width 256 takes 16 to avoid spills.
+// Key tile rows. Width 256 takes 16 on RDNA3 to avoid spills; gfx12 4-VGPR fragments fit 32.
 template <u32 D>
 constexpr u32 flash_bk() {
+#if defined(__GFX12__)
+    return 32u;
+#else
     return (D >= 256u) ? 16u : 32u;
+#endif
 }
 
 // KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3.
@@ -297,6 +301,40 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
     }
 
     float rsum = 0.0f;
+#if defined(__GFX12__)
+    if constexpr (DT >= 16u && NT_K == 2u) {
+#pragma nounroll
+        for (u32 nt = 0u; nt < 2u; nt++) {
+            flash_f32x8 sv = (nt == 0u) ? sc[0] : sc[1];
+            float p0 = Soft::prob(sv[0], m_safe);
+            float p1 = Soft::prob(sv[1], m_safe);
+            float p2 = Soft::prob(sv[2], m_safe);
+            float p3 = Soft::prob(sv[3], m_safe);
+            float p4 = Soft::prob(sv[4], m_safe);
+            float p5 = Soft::prob(sv[5], m_safe);
+            float p6 = Soft::prob(sv[6], m_safe);
+            float p7 = Soft::prob(sv[7], m_safe);
+            rsum += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+            u32 u0 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p0, p1));
+            u32 u1 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p2, p3));
+            u32 u2 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p4, p5));
+            u32 u3 = __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(p6, p7));
+            (void)sel0;
+            (void)sel1;
+            flash_u32x4 pw = {u0, u1, u2, u3};
+            flash_frag pf = __builtin_bit_cast(flash_frag, pw);
+            flash_frag vf0 = Soft::load_v(src, 0u, nt, lane);
+#pragma unroll
+            for (u32 dt = 0u; dt < DT; dt++) {
+                flash_frag vf_next;
+                if (dt + 1u < DT) vf_next = Soft::load_v(src, dt + 1u, nt, lane);
+                o_acc[dt] = prim::mma_f16(o_acc[dt], vf0, pf);
+                vf0 = vf_next;
+            }
+        }
+    } else
+#endif
+    {
 #pragma unroll
     for (u32 nt = 0u; nt < NT_K; nt++) {
         float p0 = Soft::prob(sc[nt][0], m_safe);
@@ -349,6 +387,7 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
                 asm volatile("" ::: "memory");
             }
         }
+    }
     }
     rsum += prim::wave_xor_f32(rsum, 16u);
     l_sum = Soft::lsum(l_sum, alpha, rsum);
