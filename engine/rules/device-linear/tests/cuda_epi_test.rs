@@ -21,14 +21,8 @@ fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {
     if !gated {
         return g;
     }
-    let out_ty = g.nodes[g.entries[0].outputs[0].node.0 as usize].ty.clone();
-    with_stage(g, Stage::Mul, Some(out_ty))
-}
-
-fn bf16_dev(platform: Platform) -> Device {
-    Device::default()
-        .on(platform)
-        .pinned(Pins::default().pin("w", BF16_FORM))
+    let ty = g.nodes[g.entries[0].outputs[0].node.0 as usize].ty.clone();
+    with_stage(g, Stage::Mul, Some(ty))
 }
 
 #[test]
@@ -38,47 +32,59 @@ fn cuda_epi_selection() {
         dynamic_group_bytes: 99 * 1024,
         ..Limits::assumed()
     };
-    let cuda = Platform {
-        backend: "cuda".into(),
-        arch: "sm_120".into(),
-        name: "NVIDIA RTX PRO 6000".into(),
-        units: 188,
-        bandwidth: 1792e9,
-        ..Platform::host(lim)
+    let mut cuda = Platform::host(lim);
+    (cuda.backend, cuda.arch, cuda.name) = ("cuda".into(), "sm_120".into(), "RTX PRO 6000".into());
+    (cuda.units, cuda.bandwidth) = (188, 1792e9);
+    let mk = |p| {
+        Device::default()
+            .on(p)
+            .pinned(Pins::default().pin("w", BF16_FORM))
     };
-    let dev = bf16_dev(cuda.clone());
+    let dev = mk(cuda.clone());
+    let (gv, mm, sig, tan) = ("fast_gemv_bf16", "fast_mm_bf16", Act::Sigmoid, Act::Tanh);
     for (k, n, m, act, gated, want) in [
-        (2304u64, 3072u64, 1u64, Act::Sigmoid, true, "fast_gemv_bf16"),
-        (1024, 64, 1, Act::Sigmoid, true, "fast_gemv_bf16"),
-        (2304, 3072, 4, Act::Sigmoid, true, "fast_mm_bf16"),
-        (2304, 3072, 64, Act::Sigmoid, true, "fast_mm_bf16"),
-        (2304, 128, 1, Act::Sigmoid, false, "fast_gemv_bf16"),
-        (2304, 128, 4, Act::Sigmoid, false, "fast_mm_bf16"),
-        (2304, 128, 64, Act::Sigmoid, false, "fast_mm_bf16"),
-        (256, 2304, 1, Act::Tanh, true, "fast_gemv_bf16"),
-        (256, 2304, 1, Act::Tanh, false, "fast_gemv_bf16"),
-        (64, 2304, 4, Act::Tanh, true, "fast_mm_bf16"),
-        (64, 2304, 64, Act::Tanh, false, "fast_mm_bf16"),
+        (2304u64, 3072u64, 1u64, sig, true, gv),
+        (1024, 64, 1, sig, true, gv),
+        (2304, 3072, 4, sig, true, mm),
+        (2304, 3072, 64, sig, true, mm),
+        (2304, 128, 1, sig, false, gv),
+        (2304, 128, 4, sig, false, mm),
+        (2304, 128, 64, sig, false, mm),
+        (256, 2304, 1, tan, true, gv),
+        (256, 2304, 1, tan, false, gv),
+        (64, 2304, 4, tan, true, mm),
+        (64, 2304, 64, tan, false, mm),
     ] {
         let plan = lower(&gated_graph(k, n, Some(act), gated), 0, &[(Rows, m)], &dev).unwrap();
         let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(names[0].starts_with(want) && !names.iter().any(|nm| nm.starts_with("map")));
     }
-    let mut sm = cuda;
-    (sm.limits.group_bytes, sm.limits.dynamic_group_bytes) = (32 * 1024, 0);
-    let (sdev, sig) = (bf16_dev(sm), Some(Act::Sigmoid));
-    let (big, wide) = ("tessera_mm_bf128x128", "tessera_mm_bf128");
-    for (k, n, m, act, gated, x_bf, d, want) in [
-        (320, 10240, 4096, sig, true, true, &dev, big),
-        (2560, 6144, 4096, None, false, true, &dev, big),
-        (2560, 6144, 4096, None, false, false, &dev, wide),
-        (512, 4304, 192, None, false, true, &dev, wide),
-        (512, 256, 4096, None, false, true, &sdev, "tessera_mm_bf64"),
-    ] {
+    (cuda.limits.group_bytes, cuda.limits.dynamic_group_bytes) = (32 * 1024, 0);
+    let sdev = mk(cuda);
+    let (big, wide, tall) = (
+        "tessera_mm_bf128x128",
+        "tessera_mm_bf128",
+        "tessera_mm_bf64",
+    );
+    let check = |k, n, m, act, gated, x_bf, d, want| {
         let base = gated_graph(k, n, act, gated);
         let g = if x_bf { with_bf16_x(base) } else { base };
         let plan = lower(&g, 0, &[(Rows, m)], d).unwrap();
         assert_eq!(plan.steps[0].kernel.source().entry(), want);
+    };
+    for (k, n, m, act, gated, x_bf, d, want) in [
+        (320, 10240, 4096, Some(sig), true, true, &dev, big),
+        (2560, 6144, 4096, None, false, true, &dev, big),
+        (2560, 6144, 4096, None, false, false, &dev, wide),
+        (256, 256, 2048, None, false, true, &dev, wide),
+        (512, 4304, 192, None, false, true, &dev, wide),
+        (512, 256, 4096, None, false, true, &sdev, tall),
+    ] {
+        check(k, n, m, act, gated, x_bf, d, want);
+    }
+    for n in [256, 336, 480] {
+        check(256, n, 4096, None, false, false, &dev, tall);
+        check(256, n, 4096, None, false, true, &dev, big);
     }
 }
 
@@ -90,34 +96,24 @@ fn cuda_epi_gpu_parity() {
     else {
         return;
     };
-    let p0 = lower(
-        &linear(&[Dim::bounded(Rows, 64)], 64, 64),
-        0,
-        &[(Rows, 1)],
-        &Device::guess(&settings),
-    )
-    .unwrap();
+    let g0 = linear(&[Dim::bounded(Rows, 64)], 64, 64);
+    let p0 = lower(&g0, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
     let (plat, mut rng) = (open(p0, &settings).unwrap().platform(), Noise(0xC0DA_E110));
-    let mut run_case = |dim: (u64, u64, u64), act, gated, io: (bool, bool), we: Option<&str>| {
-        let (k, n, m) = dim;
+    let mut run_case = |(k, n, m): (u64, u64, u64), act, gated, (xb, yb), we: Option<&str>| {
         let base = gated_graph(k, n, act, gated);
-        let g = if io.0 {
+        let g = if xb {
             with_bf16_x(base.clone())
         } else {
             base.clone()
         };
         let mut pins = Pins::default().pin("w", BF16_FORM);
-        if io.1 {
+        if yb {
             pins = pins.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
         }
         let dev = Device::default().on(plat.clone()).pinned(pins);
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         if let Some(w) = we {
-            assert_eq!(
-                plan.steps[0].kernel.source().entry(),
-                w,
-                "{k}x{n}x{m} {io:?}"
-            );
+            assert_eq!(plan.steps[0].kernel.source().entry(), w, "{k}x{n}x{m}");
         }
         let wf: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.25).collect();
         let w_raw = BF16_FORM.pack(&wf);
@@ -125,11 +121,11 @@ fn cuda_epi_gpu_parity() {
             vec![n as usize, k as usize],
             BF16_FORM.unpack_all(&w_raw),
         )];
-        let (xr, xg) = x_pair(m as usize, k as usize, io.0, &mut rng);
+        let (xr, xg) = x_pair(m as usize, k as usize, xb, &mut rng);
         let (mut ri, mut gi) = (vec![xr], vec![xg]);
         if gated {
-            let vals = (0..(m * n) as usize).map(|_| rng.draw() * 0.5).collect();
-            let o = Tensor::f32(vec![m as usize, n as usize], vals);
+            let v = (0..(m * n) as usize).map(|_| rng.draw() * 0.5).collect();
+            let o = Tensor::f32(vec![m as usize, n as usize], v);
             ri.push(o.clone());
             gi.push(o);
         }
@@ -140,7 +136,7 @@ fn cuda_epi_gpu_parity() {
         let views: Vec<_> = gi.iter().map(Tensor::view).collect();
         let got = exe.run(&views).unwrap();
         let wv = want[0].floats().unwrap();
-        let rv = if io.1 {
+        let rv = if yb {
             BF16_FORM.roundtrip(wv)
         } else {
             wv.to_vec()

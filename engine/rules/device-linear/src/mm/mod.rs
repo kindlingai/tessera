@@ -914,7 +914,7 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
         || site.kind == MmKind::Bf16Big
         || !site.n.is_multiple_of(16)
         || site.m <= 64
-        || site.n < 256
+        || site.n < if site.x_bf16 { 256 } else { 512 }
         || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
     {
         return None;
