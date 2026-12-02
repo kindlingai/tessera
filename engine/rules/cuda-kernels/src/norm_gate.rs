@@ -1,8 +1,9 @@
 //! Fused CUDA RMSNorm with output activation gate.
 
-use tessera_device::{Backend, f32_only, needs};
+use tessera_device::f32_only;
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -46,6 +47,7 @@ fn pick_entry(warps: usize, w_bf16: bool) -> &'static str {
         self.warps,
         self.silu,
         self.w_form.name(),
+        self.tune,
     )),
 )]
 struct NormGateCuda {
@@ -55,10 +57,11 @@ struct NormGateCuda {
     eps: f32,
     silu: bool,
     w_form: &'static dyn Stored,
+    tune: base::Tune,
 }
 
 fn ng_needs(k: &NormGateCuda) -> Needs {
-    needs(Backend::Cuda, 0, k.warps * WARP_LANES)
+    PORT.module.needs(0, k.warps * WARP_LANES)
 }
 
 fn ng_accepts(k: &NormGateCuda, input: usize, form: &dyn Stored) -> bool {
@@ -66,11 +69,7 @@ fn ng_accepts(k: &NormGateCuda, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn ng_source(k: &NormGateCuda) -> Source {
-    tessera_device::cuda_source_with(
-        MODULE.text(),
-        pick_entry(k.warps, k.w_form.name() == "bf16"),
-        [],
-    )
+    PORT.source(k.tune, pick_entry(k.warps, k.w_form.name() == "bf16"))
 }
 
 fn ng_load(k: &NormGateCuda, _: usize) -> Option<Load> {
@@ -238,9 +237,13 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
     None
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let site = match_site(tree, at)?;
     let warps = if site.rows <= SMALL_ROW_LIMIT { 1 } else { 4 };
+    let target = Target {
+        rows: site.rows as u64,
+        chip: &tree.chip,
+    };
     let kernel = NormGateCuda {
         rows: site.rows,
         width: site.width,
@@ -248,6 +251,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         eps: site.eps,
         silu: site.silu,
         w_form: site.w_form,
+        tune: port.tune(&tree.knobs, &target),
     };
     Some(vec![Draft::new(
         kernel,
@@ -273,8 +277,8 @@ mod base {
         &["w1_threads", "w1_min_groups", "w4_threads", "w4_min_groups"]
     }
 
-    pub fn check(tree: &Tree, at: T, _: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        propose(tree, at).map(Ok)
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        propose(tree, at, port).map(Ok)
     }
 }
 
