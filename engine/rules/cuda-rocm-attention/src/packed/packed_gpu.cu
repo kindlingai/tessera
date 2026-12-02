@@ -102,7 +102,7 @@ TESSERA_FN float exp2_fast(float x) {
 }
 
 TESSERA_FN u32 shfl_xor_u32(u32 v, int mask) {
-    return __shfl_xor(v, mask);
+    return prim::wave_xor_u32(v, static_cast<u32>(mask));
 }
 
 TESSERA_FN float clamp_fast(float x) {

@@ -369,7 +369,7 @@ TESSERA_FN u32 shfl_u32(u32 v, u32 src) {
 }
 
 TESSERA_FN float shfl_xor_f32(float v, u32 mask) {
-    return __shfl_xor(v, static_cast<int>(mask));
+    return prim::wave_xor_f32(v, mask);
 }
 
 TESSERA_FN u32 ld_nc_u32(const u8* p) {

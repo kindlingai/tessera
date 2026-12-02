@@ -286,7 +286,7 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
         float a1 = Soft::max2(Soft::max2(sc[nt][4], sc[nt][5]), Soft::max2(sc[nt][6], sc[nt][7]));
         rm = Soft::max2(rm, Soft::max2(a0, a1));
     }
-    rm = Soft::max2(rm, __shfl_xor(rm, 16));
+    rm = Soft::max2(rm, prim::wave_xor_f32(rm, 16u));
     float m_new = Soft::max2(m_max, rm);
     float m_safe = (m_new > Soft::CUT) ? m_new : 0.0f;
     float alpha = Soft::alpha(m_max, m_safe);
@@ -350,7 +350,7 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
             }
         }
     }
-    rsum += __shfl_xor(rsum, 16);
+    rsum += prim::wave_xor_f32(rsum, 16u);
     l_sum = Soft::lsum(l_sum, alpha, rsum);
     m_max = m_new;
 }
