@@ -286,7 +286,7 @@ fn live_cuda() -> Option<(Settings, Platform)> {
         ..HcSpec::default()
     });
     let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(&s)).unwrap();
-    let plat = open(plan, &s).unwrap().platform();
+    let plat = open(plan, &s).ok()?.platform();
     Some((s, plat))
 }
 
