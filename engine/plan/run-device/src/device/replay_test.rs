@@ -217,7 +217,8 @@ fn lane_plan() -> Plan {
 
 #[test]
 fn multilane_failure_drains() {
-    let mut runner = Runner::<LaneMock>::new(lane_plan(), &Settings::default()).unwrap();
+    let same_plan = lane_plan();
+    let mut runner = Runner::<LaneMock>::new(same_plan.clone(), &Settings::default()).unwrap();
     // Late failure on lane 2 drains, then recovers.
     runner.ctx.reset(3, false);
     assert!(runner.queue(0..3).is_err());
@@ -238,6 +239,17 @@ fn multilane_failure_drains() {
     assert_eq!(runner.ctx.0.finishes.load(Ordering::SeqCst), 1);
     assert!(matches!(runner.check_ready(), Err(RunError::Inconsistent)));
     assert!(matches!(runner.queue(0..3), Err(RunError::Inconsistent)));
-    // Restore clean finish so Drop does not leak mock state.
-    runner.ctx.0.fail_finish.store(false, Ordering::SeqCst);
+
+    // Same-plan replan cannot clear poison while finish still fails.
+    assert!(runner.replan(&same_plan).is_err());
+    assert!(matches!(runner.check_ready(), Err(RunError::Inconsistent)));
+    assert!(matches!(runner.queue(0..3), Err(RunError::Inconsistent)));
+
+    // Once full-context finish succeeds, same-plan replan clears poison.
+    runner.ctx.reset(0, false);
+    runner.replan(&same_plan).unwrap();
+    assert_eq!(runner.ctx.0.finishes.load(Ordering::SeqCst), 1);
+    assert!(runner.check_ready().is_ok());
+    runner.queue(0..3).unwrap();
+    assert_eq!(runner.ctx.0.launches.load(Ordering::SeqCst), 3);
 }
