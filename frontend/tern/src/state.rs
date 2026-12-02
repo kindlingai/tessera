@@ -110,7 +110,15 @@ impl State {
         if text.starts_with("warning") {
             return self.push(Block::Note(text.into()), now);
         }
-        if let Some(Block::Steps(steps)) = self.last() {
+        let tail = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| !matches!(e.block, Block::Note(_)));
+        if let Some(entry) = tail
+            && let Block::Steps(steps) = &mut entry.block
+        {
+            entry.built = None;
             return steps.fact(text);
         }
         // The steps that follow join this note's group.

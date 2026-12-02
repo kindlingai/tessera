@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
-use tern_sdk::{Error, Options, Session, Surface, SurfaceOptions};
+use tern_sdk::{Error, Font, Options, Session, Surface, SurfaceOptions};
 
 use crate::state::State;
 use crate::{Msg, SHARED, Shared};
@@ -59,9 +59,9 @@ fn join<T>(handle: JoinHandle<thread::Result<T>>) -> T {
     }
 }
 
-/// Opens the flow surface, mono like the shell output around.
+/// Opens the flow surface once the first block exists.
 fn open_flow(session: &mut Session<Msg>) -> Result<Surface, Error> {
-    session.open(SurfaceOptions::flow().title("tesserax"))
+    session.open(SurfaceOptions::flow().title("tesserax").font(Font::Sans))
 }
 
 /// Reads an image and sends it as a blob.

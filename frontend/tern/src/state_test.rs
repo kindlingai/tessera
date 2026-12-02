@@ -51,6 +51,7 @@ fn warning_stands_alone() {
         ..start(1)
     };
     state.report(&done, NOW);
+    state.note("ready: in 1 s", NOW);
     assert_eq!(kinds(&mut state), [json!("card"), json!("text")]);
 }
 

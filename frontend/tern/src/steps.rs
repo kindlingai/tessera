@@ -125,11 +125,13 @@ impl Steps {
         row.last = event.clone();
     }
 
-    /// One note about the steps.
+    /// One note. A short `key: value` is a fact.
     pub(crate) fn fact(&mut self, note: &str) {
         match note.split_once(": ") {
-            Some((key, value)) => self.facts.push((key.into(), value.into())),
-            None => self.lines.push(note.into()),
+            Some((key, value)) if key.split(' ').count() <= 3 => {
+                self.facts.push((key.into(), value.into()))
+            }
+            _ => self.lines.push(note.into()),
         }
     }
 
