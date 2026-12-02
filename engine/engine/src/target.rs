@@ -90,8 +90,22 @@ impl Engine {
         if steps.is_empty() {
             return Ok(());
         }
+        // Queue asynchronously only for local, unmapped device buffers.
+        let held = self.runner.held();
+        let can_queue = !plan.steps[steps.clone()].iter().any(|s| {
+            s.kernel.crosses()
+                || s.reads
+                    .iter()
+                    .chain(std::iter::once(&s.write))
+                    .chain(s.also.iter())
+                    .any(|&slot| held.get(slot).backing().mapped().is_some())
+        });
         self.runner.bind(COMMIT, rows as u32);
-        Ok(self.runner.submit(steps)?)
+        if can_queue {
+            Ok(self.runner.queue(steps)?)
+        } else {
+            Ok(self.runner.submit(steps)?)
+        }
     }
 
     /// Masks rejected and padded slots, binding `COMMIT` to `v.filled`.
