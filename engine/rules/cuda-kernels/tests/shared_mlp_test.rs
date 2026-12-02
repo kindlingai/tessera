@@ -269,3 +269,127 @@ fn shared_mlp_cuda_guards() {
             .all(|s| s.kernel.name() != "shared_down_scaled_add_cuda_bf16")
     );
 }
+
+fn assert_finite_close(got: &[f32], want: &[f32], label: &str) {
+    assert!(
+        got.iter().all(|v| v.is_finite()),
+        "{label}: non-finite GPU output: {got:?} (want {want:?})"
+    );
+    let max_rel = got
+        .iter()
+        .zip(want.iter())
+        .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_rel <= 1e-5,
+        "{label}: finite-range mismatch max_rel={max_rel:e} got={got:?} want={want:?}"
+    );
+}
+
+fn check_swiglu_finite_range(form: &'static dyn Stored, x_big: f32, w_val: f32) {
+    let settings = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Cuda))
+        .expect("CUDA device required");
+    let g = swiglu_graph(2, 32, false, false);
+    let dev = Device::guess(&settings).pinned(Pins::all(form));
+    let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower swiglu range");
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].rule, "shared_swiglu_cuda");
+
+    let mut x_vals = vec![0.0f32; 32];
+    x_vals[0] = x_big;
+    x_vals[1] = 1.0;
+    let mut wg_raw = vec![0.0f32; 64];
+    let mut wu_raw = vec![0.0f32; 64];
+    wg_raw[0] = w_val;
+    wu_raw[1] = 1.0;
+    wg_raw[33] = 1.0;
+    wu_raw[32] = w_val;
+
+    let wg_t = Tensor::f32(vec![2, 32], form.roundtrip(&wg_raw));
+    let wu_t = Tensor::f32(vec![2, 32], form.roundtrip(&wu_raw));
+    let x_in = Tensor::f32(vec![1, 32], x_vals);
+    let want = run(
+        &g,
+        &[wg_t.clone(), wu_t.clone()],
+        0,
+        std::slice::from_ref(&x_in),
+    )
+    .expect("interp swiglu range")
+    .remove(0);
+
+    let mut runner = open(plan, &settings).expect("open swiglu range");
+    runner.load(0, wg_t.view()).expect("load w_gate");
+    runner.load(1, wu_t.view()).expect("load w_up");
+    let got = runner
+        .run(&[x_in.view()])
+        .expect("run swiglu range")
+        .remove(0);
+    assert_finite_close(
+        got.floats().unwrap(),
+        want.floats().unwrap(),
+        &format!("swiglu_range_{}", form.name()),
+    );
+}
+
+fn check_down_finite_range(form: &'static dyn Stored, with_residual: bool, x_big: f32, w_val: f32) {
+    let settings = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Cuda))
+        .expect("CUDA device required");
+    let g = down_scaled_graph(2, 32, with_residual, false, false, false);
+    let dev = Device::guess(&settings).pinned(Pins::all(form));
+    let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower down range");
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].rule, "shared_down_scaled_cuda");
+
+    let mut x_vals = vec![0.0f32; 32];
+    x_vals[0] = x_big;
+    let mut w_raw = vec![0.0f32; 64];
+    w_raw[0] = w_val;
+    w_raw[32] = -w_val;
+
+    let w_t = Tensor::f32(vec![2, 32], form.roundtrip(&w_raw));
+    let mut ins = vec![
+        Tensor::f32(vec![1, 32], x_vals),
+        Tensor::f32(vec![1, 1], vec![1.0]),
+    ];
+    if with_residual {
+        ins.push(Tensor::f32(vec![1, 2], vec![0.0, 0.0]));
+    }
+    let want = run(&g, std::slice::from_ref(&w_t), 0, &ins)
+        .expect("interp down range")
+        .remove(0);
+
+    let mut runner = open(plan, &settings).expect("open down range");
+    runner.load(0, w_t.view()).expect("load w_down");
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).expect("run down range").remove(0);
+    assert_finite_close(
+        got.floats().unwrap(),
+        want.floats().unwrap(),
+        &format!("down_range_{}_res={with_residual}", form.name()),
+    );
+}
+
+#[test]
+fn shared_mlp_range_test() {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let mxfp8 = named("mxfp8").expect("mxfp8 form");
+    let int4 = named("int4_g32").expect("int4_g32 form");
+
+    // MXFP8: `2^121` overflows unscaled `256 * x` without pre-scaling.
+    let x_mxfp8 = f32::from_bits(0x7c00_0000);
+    check_swiglu_finite_range(mxfp8, x_mxfp8, 1.0);
+    check_down_finite_range(mxfp8, false, x_mxfp8, 1.0);
+    check_down_finite_range(mxfp8, true, x_mxfp8, 1.0);
+
+    // INT4_G32: `2^126` overflows unscaled `code * x` without pre-scaling.
+    let x_int4 = f32::from_bits(0x7e80_0000);
+    check_swiglu_finite_range(int4, x_int4, 0.5);
+    check_down_finite_range(int4, false, x_int4, 0.5);
+    check_down_finite_range(int4, true, x_int4, 0.5);
+}

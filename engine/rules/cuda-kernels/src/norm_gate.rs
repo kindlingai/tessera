@@ -10,7 +10,9 @@ use tessera_lower::{
 
 const KERNEL: &str = include_str!("norm_gate.cu");
 const WARP_LANES: usize = 32;
-const SMALL_ROW_LIMIT: usize = 256;
+pub(crate) const SMALL_ROW_LIMIT: usize = 256;
+pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - 4;
+pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - 128;
 
 tessera_device::device_module!(
     norm_gate_source,
@@ -136,6 +138,19 @@ fn peel_reshapes(tree: &Tree, mut t: T, len: usize) -> T {
     t
 }
 
+pub(crate) fn check_bounds(rows: usize, width: usize) -> Option<usize> {
+    if rows == 0 || width == 0 || rows > MAX_ROWS || width > MAX_WIDTH || !width.is_multiple_of(4) {
+        return None;
+    }
+    let warps = if rows <= SMALL_ROW_LIMIT { 1 } else { 4 };
+    let groups = rows.div_ceil(warps);
+    u32::try_from(rows).ok()?;
+    u32::try_from(width).ok()?;
+    u32::try_from(groups).ok()?;
+    rows.checked_mul(width)?;
+    Some(warps)
+}
+
 struct NgSite {
     x: T,
     w: T,
@@ -208,12 +223,9 @@ fn match_site(tree: &Tree, at: T) -> Option<NgSite> {
             continue;
         }
         let rows = len / width;
-        let warps = if rows <= SMALL_ROW_LIMIT { 1 } else { 4 };
-        let groups = rows.div_ceil(warps);
-        u32::try_from(rows).ok()?;
-        u32::try_from(width).ok()?;
-        u32::try_from(groups).ok()?;
-        rows.checked_mul(width)?;
+        if check_bounds(rows, width).is_none() {
+            continue;
+        }
         return Some(NgSite {
             x,
             w,

@@ -41,12 +41,12 @@ TESSERA_FN float smlp_dot4_bf16(float acc, uint2 wv, float4 xv) {
                           fmaf(__uint_as_float(wv.y & 0xffff0000u), xv.w, acc))));
 }
 
-TESSERA_FN float smlp_dot4_nibbles(u32 packed, float4 xv) {
-    float w0 = static_cast<float>(static_cast<int>(packed & 0xfu) - 8);
-    float w1 = static_cast<float>(static_cast<int>((packed >> 4u) & 0xfu) - 8);
-    float w2 = static_cast<float>(static_cast<int>((packed >> 8u) & 0xfu) - 8);
-    float w3 = static_cast<float>(static_cast<int>((packed >> 12u) & 0xfu) - 8);
-    return fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, w3 * xv.w)));
+TESSERA_FN float smlp_dot4_nibbles(float acc, u32 packed, float sc, float4 xv) {
+    float w0 = static_cast<float>(static_cast<int>(packed & 0xfu) - 8) * sc;
+    float w1 = static_cast<float>(static_cast<int>((packed >> 4u) & 0xfu) - 8) * sc;
+    float w2 = static_cast<float>(static_cast<int>((packed >> 8u) & 0xfu) - 8) * sc;
+    float w3 = static_cast<float>(static_cast<int>((packed >> 12u) & 0xfu) - 8) * sc;
+    return fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc))));
 }
 
 TESSERA_FN uint2 smlp_load_u8x8(const u8* q, bool safe_word) {
@@ -78,9 +78,12 @@ TESSERA_FN float smlp_dot8_mxfp8(
     uint2 q = smlp_load_u8x8(gp + 1u + (elem_oct << 3u), safe_word);
     float4 w0 = prim::from_e4m3x4(q.x);
     float4 w1 = prim::from_e4m3x4(q.y);
-    float d0 = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w0.z, x0.z, w0.w * x0.w)));
-    float d1 = fmaf(w1.x, x1.x, fmaf(w1.y, x1.y, fmaf(w1.z, x1.z, w1.w * x1.w)));
-    return fmaf(sc, d0 + d1, acc);
+    acc = fmaf(w0.x * sc, x0.x,
+               fmaf(w0.y * sc, x0.y,
+                    fmaf(w0.z * sc, x0.z, fmaf(w0.w * sc, x0.w, acc))));
+    return fmaf(w1.x * sc, x1.x,
+                fmaf(w1.y * sc, x1.y,
+                     fmaf(w1.z * sc, x1.z, fmaf(w1.w * sc, x1.w, acc))));
 }
 
 TESSERA_FN float smlp_dot8_int4(
@@ -92,7 +95,8 @@ TESSERA_FN float smlp_dot8_int4(
     float sc = prim::from_fp16(__ldg(reinterpret_cast<const u16*>(gp)));
     u32 n0 = __ldg(reinterpret_cast<const u16*>(gp + 2u + (elem_oct << 2u)));
     u32 n1 = __ldg(reinterpret_cast<const u16*>(gp + 4u + (elem_oct << 2u)));
-    return fmaf(sc, smlp_dot4_nibbles(n0, x0) + smlp_dot4_nibbles(n1, x1), acc);
+    acc = smlp_dot4_nibbles(acc, n0, sc, x0);
+    return smlp_dot4_nibbles(acc, n1, sc, x1);
 }
 
 template <bool DUAL>
@@ -135,7 +139,7 @@ TESSERA_FN void smlp_bf16_gemv(
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     u32 i = 0u;
-    for (; i + 256u <= k; i += 256u) {
+    for (; k - i >= 256u; i += 256u) {
         u32 col = i + (lane << 3u);
         float4 x0 = __ldg(reinterpret_cast<const float4*>(x + col));
         float4 x1 = __ldg(reinterpret_cast<const float4*>(x + col + 4u));
@@ -144,7 +148,7 @@ TESSERA_FN void smlp_bf16_gemv(
             acc1 = smlp_dot8_bf16(acc1, __ldg(reinterpret_cast<const uint4*>(r1 + col)), x0, x1);
         }
     }
-    if (i + 128u <= k) {
+    if (k - i >= 128u) {
         u32 col = i + (lane << 2u);
         float4 xv = __ldg(reinterpret_cast<const float4*>(x + col));
         acc0 = smlp_dot4_bf16(acc0, __ldg(reinterpret_cast<const uint2*>(r0 + col)), xv);

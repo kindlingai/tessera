@@ -10,6 +10,8 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("shared_mlp.cu");
 const WARPS: usize = 2;
 const THREADS: usize = WARPS * 32;
+pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - WARPS;
+pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
 
 tessera_device::device_module!(
     shared_mlp_source,
@@ -17,7 +19,7 @@ tessera_device::device_module!(
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum WeightKind {
+pub(crate) enum WeightKind {
     Bf16,
     Mxfp8,
     Int4,
@@ -237,8 +239,8 @@ fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn check_single_row_bounds(kind: WeightKind, n: usize, k: usize) -> Option<()> {
-    if n == 0 || k == 0 || !k.is_multiple_of(32) {
+pub(crate) fn check_single_row_bounds(kind: WeightKind, n: usize, k: usize) -> Option<()> {
+    if n == 0 || k == 0 || n > MAX_ROWS || k > MAX_K || !k.is_multiple_of(32) {
         return None;
     }
     let groups = n.div_ceil(WARPS);

@@ -1,6 +1,8 @@
 //! CUDA kernel files and their rules.
 
 mod attn_res;
+#[cfg(test)]
+mod bounds_test;
 mod gate_down;
 mod gate_mm;
 mod norm_gate;
