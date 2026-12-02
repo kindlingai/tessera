@@ -1968,6 +1968,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kv",
  "tessera-lower",
  "tessera-run",
  "tessera-run-device",
@@ -1987,6 +1988,23 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-rocm-kernels",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-linear"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2624,6 +2642,7 @@ dependencies = [
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-kernels",
+ "tessera-cuda-linear",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
  "tessera-device-linear",

@@ -4,6 +4,8 @@
 mod knobs_test;
 mod mma;
 pub(crate) mod moe;
+mod moe_decode;
+mod moe_prefill;
 mod moe_split;
 #[cfg(test)]
 mod moe_split_test;
@@ -131,7 +133,7 @@ fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
 
 pub(crate) fn dtr_needs(bytes: usize) -> Needs {
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..cuda_needs(bytes)
     }
 }

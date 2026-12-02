@@ -53,7 +53,34 @@ static __device__ __forceinline__ void gi_norm_rope_group(
     float* s_pool, float* s_sum, void* grp, u64 dst, const void* kn,
     u32 tid, u32 dim, u32 start, u32 rope, u32 base_p, u32 kn_bf16, u32 g_bf16,
     float eps, float theta, float local_sq) {
-    gi_norm_rope_group(s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, base_p, kn_bf16, g_bf16, eps, theta, local_sq);
+    float inv = 1.0f;
+    bool do_norm = (eps >= 0.0f);
+    if (do_norm) {
+        for (u32 o = 16u; o > 0u; o >>= 1u) local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, o);
+        if ((tid & 31u) == 0u) s_sum[tid >> 5u] = local_sq;
+        prim::block_sync();
+        inv = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / float(dim) + eps);
+    }
+    for (u32 d = tid; d < start; d += 128u) {
+        float base_v = (dim <= 128u) ? s_pool[d] : gi_load_f(grp, dst + d, g_bf16);
+        float out_v = do_norm ? (base_v * inv * gi_load_f(kn, d, kn_bf16)) : base_v;
+        if (do_norm || dim <= 128u) gi_store_f(grp, dst + d, out_v, g_bf16);
+    }
+    float gpos = float(base_p);
+    u32 pairs = rope >> 1u;
+    for (u32 pr = tid; pr < pairs; pr += 128u) {
+        u32 i0 = start + (pr << 1u);
+        u32 i1 = i0 + 1u;
+        float b0 = (dim <= 128u) ? s_pool[i0] : gi_load_f(grp, dst + i0, g_bf16);
+        float b1 = (dim <= 128u) ? s_pool[i1] : gi_load_f(grp, dst + i1, g_bf16);
+        float x0 = do_norm ? (b0 * inv * gi_load_f(kn, i0, kn_bf16)) : b0;
+        float x1 = do_norm ? (b1 * inv * gi_load_f(kn, i1, kn_bf16)) : b1;
+        float ang = gpos * powf(theta, -float(pr << 1u) / float(rope));
+        float sn, cs;
+        __sincosf(ang, &sn, &cs);
+        gi_store_f(grp, dst + i0, x0 * cs - x1 * sn, g_bf16);
+        gi_store_f(grp, dst + i1, x1 * cs + x0 * sn, g_bf16);
+    }
 }
 
 static __device__ __forceinline__ void gi_pool_write_group(
@@ -114,29 +141,7 @@ static __device__ __forceinline__ void gi_pool_write_group(
         else gi_store_f(grp, dst + d, pooled, g_bf16);
         local_sq += pooled * pooled;
     }
-    for (u32 o = 16u; o > 0u; o >>= 1u) local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, o);
-    if ((tid & 31u) == 0u) s_sum[tid >> 5u] = local_sq;
-    prim::block_sync();
-    float inv = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / float(dim) + eps);
-    for (u32 d = tid; d < start; d += 128u) {
-        float base_v = (dim <= 128u) ? s_pool[d] : gi_load_f(grp, dst + d, g_bf16);
-        gi_store_f(grp, dst + d, base_v * inv * gi_load_f(kn, d, kn_bf16), g_bf16);
-    }
-    float gpos = float(base_p);
-    u32 pairs = rope >> 1u;
-    for (u32 pr = tid; pr < pairs; pr += 128u) {
-        u32 i0 = start + (pr << 1u);
-        u32 i1 = i0 + 1u;
-        float b0 = (dim <= 128u) ? s_pool[i0] : gi_load_f(grp, dst + i0, g_bf16);
-        float b1 = (dim <= 128u) ? s_pool[i1] : gi_load_f(grp, dst + i1, g_bf16);
-        float x0 = b0 * inv * gi_load_f(kn, i0, kn_bf16);
-        float x1 = b1 * inv * gi_load_f(kn, i1, kn_bf16);
-        float ang = gpos * powf(theta, -float(pr << 1u) / float(rope));
-        float sn, cs;
-        __sincosf(ang, &sn, &cs);
-        gi_store_f(grp, dst + i0, x0 * cs - x1 * sn, g_bf16);
-        gi_store_f(grp, dst + i1, x1 * cs + x0 * sn, g_bf16);
-    }
+    gi_norm_rope_group(s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, base_p, kn_bf16, g_bf16, eps, theta, local_sq);
 }
 
 extern "C" __global__ __launch_bounds__(128) void tessera_group_pool(
@@ -368,7 +373,7 @@ static __device__ __forceinline__ void gi_score_tc_body(
     const void* q, const void* hw, const void* grp,
     const u32* slots, const u32* positions, float* scores,
     const u32* page_table, u32 m0, u32 nm, u32 max_groups,
-    u32 ratio, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
+    u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
     u32 q_bf16, u32 hw_bf16, u32 g_bf16) {
     __shared__ gi_qt_smem sm;
     u32 tid = threadIdx.x;
@@ -411,7 +416,7 @@ static __device__ __forceinline__ void gi_score_tc_body(
     u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
     if (my_comp >= group_topk && sm.j_begin < my_comp) {
         u32 m = m0 + lm;
-        u64 qbase = u64(m) * 16ull * 128ull;
+        u64 qbase = u64(m) * u64(heads) * 128ull;
         u64 qr0 = qbase + u64(rg) * 128ull;
         u64 qr8 = qbase + u64(rg + 8u) * 128ull;
 #pragma unroll
@@ -423,8 +428,8 @@ static __device__ __forceinline__ void gi_score_tc_body(
             qr[ks][2] = gi_load_bf16x2(q, qr0 + k8, q_bf16);
             qr[ks][3] = gi_load_bf16x2(q, qr8 + k8, q_bf16);
         }
-        w0 = gi_load_f(hw, u64(m) * 16ull + rg, hw_bf16);
-        w8 = gi_load_f(hw, u64(m) * 16ull + rg + 8u, hw_bf16);
+        w0 = gi_load_f(hw, u64(m) * u64(heads) + rg, hw_bf16);
+        w8 = gi_load_f(hw, u64(m) * u64(heads) + rg + 8u, hw_bf16);
     }
 
     u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
@@ -468,6 +473,41 @@ static __device__ __forceinline__ void gi_score_tc_body(
                 gi_relu_pair(acc + 2u, s1, w0, w8);
                 gi_relu_pair(acc + 4u, s2, w0, w8);
                 gi_relu_pair(acc + 6u, s3, w0, w8);
+                if (heads > 16u) {
+                    u32 m = m0 + lm;
+                    for (u32 h0 = 16u; h0 < heads; h0 += 16u) {
+                        u64 qb = u64(m) * u64(heads) * 128ull + u64(h0) * 128ull;
+                        u64 hr0 = qb + u64(rg) * 128ull;
+                        u64 hr8 = qb + u64(rg + 8u) * 128ull;
+                        float t0[4] = {}, t1[4] = {}, t2[4] = {}, t3[4] = {};
+#pragma unroll
+                        for (u32 ks = 0u; ks < 8u; ks++) {
+                            u32 k0 = ks * 16u + col;
+                            u32 k8 = k0 + 8u;
+                            u32 qh[4];
+                            qh[0] = gi_load_bf16x2(q, hr0 + k0, q_bf16);
+                            qh[1] = gi_load_bf16x2(q, hr8 + k0, q_bf16);
+                            qh[2] = gi_load_bf16x2(q, hr0 + k8, q_bf16);
+                            qh[3] = gi_load_bf16x2(q, hr8 + k8, q_bf16);
+                            u32 b[4];
+                            attn_ldm_x4(b, &sm.k[st][krow0][ks * 16u + kcol]);
+                            attn_mma<true>(t0, qh, b);
+                            attn_mma<true>(t1, qh, b + 2u);
+                            attn_ldm_x4(b, &sm.k[st][krow0 + 16u][ks * 16u + kcol]);
+                            attn_mma<true>(t2, qh, b);
+                            attn_mma<true>(t3, qh, b + 2u);
+                        }
+                        float hw0 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg, hw_bf16);
+                        float hw8 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg + 8u, hw_bf16);
+                        float part[8];
+                        gi_relu_pair(part + 0u, t0, hw0, hw8);
+                        gi_relu_pair(part + 2u, t1, hw0, hw8);
+                        gi_relu_pair(part + 4u, t2, hw0, hw8);
+                        gi_relu_pair(part + 6u, t3, hw0, hw8);
+#pragma unroll
+                        for (u32 u = 0u; u < 8u; u++) acc[u] += part[u];
+                    }
+                }
                 gi_qt_reduce_store(acc, scores, u64(lm) * u64(max_groups), j0, sm.j_end, my_comp, rg, t);
             }
             if (has_next) prim::block_sync();
@@ -629,7 +669,7 @@ extern "C" __global__ __launch_bounds__(256) void tessera_group_batch(
     if (mode == 0u) {
         gi_score_tc_body(
             q, hw, grp, slots, positions, scores, page_table,
-            m0, nm, max_groups, ratio, group_topk, tile_groups, ctx_param, page_shift,
+            m0, nm, max_groups, ratio, heads, group_topk, tile_groups, ctx_param, page_shift,
             q_bf16, hw_bf16, g_bf16);
     } else if (mode == 1u) {
         gi_score_gen_body(
