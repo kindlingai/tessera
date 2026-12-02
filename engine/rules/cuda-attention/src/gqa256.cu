@@ -54,12 +54,28 @@ static __device__ __forceinline__ float gqa_fmax(float a, float b) {
     return (a >= b || isnan(a)) ? a : b;
 }
 
-static __device__ __forceinline__ u32 gqa_e4m3x2_bf16x2(u16 pair) {
-    u32 h = attn_e4m3_f16x2(pair);
-    float f0, f1;
+static __device__ __forceinline__ void gqa_mma_f16acc(u32 d[2], const u32 a[4], const u32 b[2]) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(d[0]), "+r"(d[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+static __device__ __forceinline__ float2 gqa_f16x2_to_f32x2(u32 h2) {
+    float2 out;
     asm("{.reg .b16 lo, hi; mov.b32 {lo, hi}, %2; cvt.f32.f16 %0, lo; cvt.f32.f16 %1, hi;}"
-        : "=f"(f0), "=f"(f1) : "r"(h));
-    return attn_pack2<true>(f0, f1);
+        : "=f"(out.x), "=f"(out.y) : "r"(h2));
+    return out;
+}
+
+static __device__ __forceinline__ uint4 gqa_fp8_unpack8_f16(uint2 r) {
+    return make_uint4(
+        attn_e4m3_f16x2(u16(r.x)), attn_e4m3_f16x2(u16(r.x >> 16u)),
+        attn_e4m3_f16x2(u16(r.y)), attn_e4m3_f16x2(u16(r.y >> 16u)));
+}
+
+static __device__ __forceinline__ u32 gqa_e4m3x2_bf16x2(u16 pair) {
+    float2 f = gqa_f16x2_to_f32x2(attn_e4m3_f16x2(pair));
+    return attn_pack2<true>(f.x, f.y);
 }
 
 static __device__ __forceinline__ uint4 gqa_fp8_unpack8(uint2 r) {
@@ -69,69 +85,137 @@ static __device__ __forceinline__ uint4 gqa_fp8_unpack8(uint2 r) {
 }
 
 struct alignas(16) gqa256_fp8_smem {
-    u16 kv[32][264];
-    float s[4][16][40];
-    u32 p16[16][16];
-    u64 row_off[2][32];
+    union {
+        struct {
+            u16 v_f16[32][256];
+            u8 k_u8[32][256];
+            u32 s[4][16][16];
+            u32 p16[16][16];
+            u64 row_off[8][32];
+        } fast;
+        struct {
+            u16 kv[32][264];
+            float s[4][16][32];
+            u32 p16[16][16];
+            u64 row_off[32];
+        } fb;
+    };
     float m[16];
     float l[16];
     float corr[16];
-    u32 vmask[2];
-    u32 host_mask[2];
-    u32 p_next[2];
+    u32 vmask[8];
+    u32 host_mask[8];
+    u32 row, h0, nh, slot, kv_head, from, to, p_begin, p_end, total_tiles;
 };
 
-static __device__ __forceinline__ void gqa_fp8_resolve(
-    const u32* ids, const u32* pt, u32 row, u32 slot, u32 kv_head, u32 kv_heads,
-    u32 ctx, u32 sh, u32 picks, u32 from, u32 to, u32 p_start, u32 p_end,
-    u32 tid, u32 buf, gqa256_fp8_smem& sm) {
-    if (tid >= 32u) return;
-    u32 p = p_start, vmask = 0u, j = 0xFFFFFFFFu;
-    while (p < p_end) {
-        j = gqa256_pick(ids, row, picks, from, to, p + tid, p_end);
-        vmask = __ballot_sync(0xFFFFFFFFu, j != 0xFFFFFFFFu);
-        if (vmask != 0u) break;
-        p += 32u;
+static __device__ __forceinline__ void gqa_fp8_cp_k(
+    const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask,
+    u32 tk, u32 l16, u8 k_u8[32][256]) {
+    u32 c_off = l16 << 4u;
+    u32 sw_k = (l16 ^ (tk & 7u)) << 4u;
+    if (__builtin_expect(hmask == 0u && vmask == 0xFFFFFFFFu, 1)) {
+        attn_cp_async16(&k_u8[tk][sw_k], dev + row_off[tk] + c_off, 16u);
+        attn_cp_async16(&k_u8[tk + 16u][sw_k], dev + row_off[tk + 16u] + c_off, 16u);
+        attn_cp_commit();
+        return;
     }
-    bool is_host = false;
-    u64 off = 0ull;
-    if (j != 0xFFFFFFFFu) {
-        off = (kv_row_tier(pt, slot, j, ctx, sh, is_host) * kv_heads + kv_head) * 256ull;
+#pragma unroll
+    for (u32 it = 0u; it < 2u; it++) {
+        u32 rr = tk + (it << 4u);
+        if (((vmask >> rr) & 1u) != 0u) {
+            bool is_host = ((hmask >> rr) & 1u) != 0u;
+            if (is_host) {
+                const u8* p = host + row_off[rr] + c_off;
+                *reinterpret_cast<uint4*>(&k_u8[rr][sw_k]) = *reinterpret_cast<const uint4*>(p);
+            } else {
+                attn_cp_async16(&k_u8[rr][sw_k], dev + row_off[rr] + c_off, 16u);
+            }
+        } else {
+            attn_cp_async16(&k_u8[rr][sw_k], dev, 0u);
+        }
     }
-    u32 hmask = __ballot_sync(0xFFFFFFFFu, is_host);
-    sm.row_off[buf][tid] = off;
-    if (tid == 0u) {
-        sm.vmask[buf] = vmask;
-        sm.host_mask[buf] = hmask;
-        sm.p_next[buf] = (vmask != 0u) ? (p + 32u) : p_end;
-    }
+    attn_cp_commit();
 }
 
 static __device__ __forceinline__ void gqa_fp8_load_u4(
     const u8* dev, const u8* host, const u64 row_off[32], u32 vmask, u32 hmask,
     u32 tk, u32 l16, uint4 out[2]) {
     u64 c_off = u64(l16) << 4u;
-    if (hmask == 0u) {
+    if (__builtin_expect(hmask == 0u && vmask == 0xFFFFFFFFu, 1)) {
+        out[0] = __ldg(reinterpret_cast<const uint4*>(dev + row_off[tk] + c_off));
+        out[1] = __ldg(reinterpret_cast<const uint4*>(dev + row_off[tk + 16u] + c_off));
+        return;
+    }
 #pragma unroll
-        for (u32 it = 0u; it < 2u; it++) {
-            u32 rr = tk + (it << 4u);
-            out[it] = (((vmask >> rr) & 1u) != 0u)
-                ? __ldg(reinterpret_cast<const uint4*>(dev + row_off[rr] + c_off))
-                : make_uint4(0u, 0u, 0u, 0u);
+    for (u32 it = 0u; it < 2u; it++) {
+        u32 rr = tk + (it << 4u);
+        if (((vmask >> rr) & 1u) != 0u) {
+            bool is_host = ((hmask >> rr) & 1u) != 0u;
+            const u8* p = (is_host ? host : dev) + row_off[rr] + c_off;
+            out[it] = is_host ? *reinterpret_cast<const uint4*>(p)
+                              : __ldg(reinterpret_cast<const uint4*>(p));
+        } else {
+            out[it] = make_uint4(0u, 0u, 0u, 0u);
         }
-    } else {
-#pragma unroll
-        for (u32 it = 0u; it < 2u; it++) {
-            u32 rr = tk + (it << 4u);
-            if (((vmask >> rr) & 1u) != 0u) {
-                bool is_host = ((hmask >> rr) & 1u) != 0u;
-                const u8* p = (is_host ? host : dev) + row_off[rr] + c_off;
-                out[it] = is_host ? *reinterpret_cast<const uint4*>(p)
-                                  : __ldg(reinterpret_cast<const uint4*>(p));
-            } else {
-                out[it] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
+    }
+}
+
+static __device__ __forceinline__ void gqa_fp8_resolve_half4(
+    const u32* ids, const u32* pt, u32 picks, u32 kv_heads, u32 ctx, u32 sh,
+    u32 tile_base, u32 warp, u32 lane, u32 dst_half, gqa256_fp8_smem& sm) {
+    if (warp >= 4u) return;
+    u32 p_end = sm.p_end;
+    u32 p = sm.p_begin + ((tile_base + warp) << 5u) + lane;
+    const u32* ids_row = ids + u64(sm.row) * picks;
+    u32 c = (p < p_end) ? __ldg(ids_row + p) : 0xFFFFFFFFu;
+    bool ok = (p < p_end) && (c >= sm.from) && (c < sm.to);
+    u32 vm = __ballot_sync(0xFFFFFFFFu, ok);
+    bool ih = false;
+    u64 off = ok
+        ? ((kv_row_tier(pt, sm.slot, c, ctx, sh, ih) * kv_heads + sm.kv_head) << 8u)
+        : 0ull;
+    u32 hm = __ballot_sync(0xFFFFFFFFu, ih);
+    u32 s = dst_half + warp;
+    sm.fast.row_off[s][lane] = off;
+    if (lane == 0u) {
+        sm.vmask[s] = vm;
+        sm.host_mask[s] = hm;
+    }
+}
+
+template <bool FULL>
+static __device__ __forceinline__ void gqa_fp8_softmax_row(
+    float sum0, float sum1, u32 vmask, u32 tk, u32 l16, gqa256_fp8_smem& sm) {
+    float x0 = sum0, x1 = sum1;
+    bool ok0 = true, ok1 = true;
+    if constexpr (!FULL) {
+        u32 k2 = l16 << 1u;
+        ok0 = ((vmask >> k2) & 1u) != 0u;
+        ok1 = ((vmask >> (k2 + 1u)) & 1u) != 0u;
+        float neg_inf = attn_neg_inf();
+        if (!ok0) x0 = neg_inf;
+        if (!ok1) x1 = neg_inf;
+    }
+    float tmax = gqa_fmax(x0, x1);
+    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
+    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u));
+    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u));
+    tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 8u));
+    float om = sm.m[tk], nm = gqa_fmax(om, tmax);
+    float p0 = (FULL || ok0) ? gqa_exp2(x0 - nm) : 0.0f;
+    float p1 = (FULL || ok1) ? gqa_exp2(x1 - nm) : 0.0f;
+    sm.fast.p16[tk][l16] = attn_pack2<false>(p0, p1);
+    float ps = p0 + p1;
+    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
+    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
+    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 4u);
+    ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 8u);
+    if (l16 == 0u) {
+        float ol = sm.l[tk];
+        float alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f;
+        sm.m[tk] = nm;
+        sm.l[tk] = ol * alpha + ps;
+        sm.corr[tk] = alpha;
     }
 }
 
@@ -163,6 +247,138 @@ static __device__ __forceinline__ void gqa256_store_empty(
     }
 }
 
+// Exact BF16+FP32 fallback for out-of-range or non-finite Q.
+static __device__ __forceinline__ void gqa_fp8_fallback_bf16(
+    const mma::x_t* q, const u8* k_ptr, const u8* v_ptr, const u32* ids,
+    const u32* page_table, u32 context, u32 heads, u32 kv_heads, u32 picks,
+    u32 splits, u32 page_shift, u32 has_sinks, float sc_h, const float* sinks,
+    const u8* k_host, const u8* v_host, gqa256_fp8_smem& sm, mma::y_t* part) {
+    constexpr float LN2 = 0.6931471805599453f;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 g = lane >> 2u, t = lane & 3u, wg = warp >> 2u, wl = warp & 3u;
+    u32 d_wl = wl << 6u, d_pv = warp << 5u;
+    u32 row = sm.row, h0 = sm.h0, nh = sm.nh, split = blockIdx.x;
+    bool v0 = g < nh, v1 = (g + 8u) < nh;
+    const mma::x_t* qp0 = v0 ? (q + u64(row * heads + h0 + g) * 256ull + d_wl) : nullptr;
+    const mma::x_t* qp1 = v1 ? (q + u64(row * heads + h0 + g + 8u) * 256ull + d_wl) : nullptr;
+    float acc[4][4] = {};
+    u32 tk = tid >> 4u, l16 = tid & 15u;
+    bool any = false;
+    for (u32 p_base = sm.p_begin; p_base < sm.p_end; p_base += 32u) {
+        if (tid < 32u) {
+            u32 p = p_base + tid;
+            u32 c = (p < sm.p_end) ? ids[u64(row) * picks + p] : 0xFFFFFFFFu;
+            bool ok = (p < sm.p_end) && (c >= sm.from) && (c < sm.to);
+            u32 vm = __ballot_sync(0xFFFFFFFFu, ok);
+            bool ih = false;
+            u64 off = ok
+                ? ((kv_row_tier(page_table, sm.slot, c, context, page_shift, ih) * kv_heads
+                    + sm.kv_head) << 8u)
+                : 0ull;
+            u32 hm = __ballot_sync(0xFFFFFFFFu, ih);
+            sm.fb.row_off[tid] = off;
+            if (tid == 0u) {
+                sm.vmask[0] = vm;
+                sm.host_mask[0] = hm;
+            }
+        }
+        prim::block_sync();
+        u32 vmask = sm.vmask[0], hmask = sm.host_mask[0];
+        if (vmask == 0u) continue;
+        any = true;
+        uint4 raw[2];
+        gqa_fp8_load_u4(k_ptr, k_host, sm.fb.row_off, vmask, hmask, tk, l16, raw);
+        gqa_fp8_store_u4(raw, tk, l16, sm.fb.kv);
+        prim::block_sync();
+        u32 kr_sub = (wg << 4u) + ((lane >> 4u) << 3u) + (lane & 7u);
+        u32 kc_sub = ((lane >> 3u) & 1u) << 3u;
+        float s0[2][4] = {};
+#pragma unroll
+        for (u32 ks = 0u; ks < 4u; ks++) {
+            u32 dc = (ks << 4u) + (t << 1u);
+            u32 qk[4] = {
+                v0 ? attn_load_pack2<true>(qp0 + dc) : 0u,
+                v1 ? attn_load_pack2<true>(qp1 + dc) : 0u,
+                v0 ? attn_load_pack2<true>(qp0 + dc + 8u) : 0u,
+                v1 ? attn_load_pack2<true>(qp1 + dc + 8u) : 0u
+            };
+            u32 kb[4];
+            attn_ldm_x4(kb, &sm.fb.kv[kr_sub][d_wl + (ks << 4u) + kc_sub]);
+            u32 b0[2] = {kb[0], kb[1]}, b1[2] = {kb[2], kb[3]};
+            attn_mma<true>(s0[0], qk, b0);
+            attn_mma<true>(s0[1], qk, b1);
+        }
+#pragma unroll
+        for (u32 kt = 0u; kt < 2u; kt++) {
+            u32 sc = (wg << 4u) + (kt << 3u) + (t << 1u);
+            *reinterpret_cast<float2*>(&sm.fb.s[wl][g][sc]) = make_float2(s0[kt][0], s0[kt][1]);
+            *reinterpret_cast<float2*>(&sm.fb.s[wl][g + 8u][sc]) = make_float2(s0[kt][2], s0[kt][3]);
+        }
+        prim::block_sync();
+        gqa_fp8_load_u4(v_ptr, v_host, sm.fb.row_off, vmask, hmask, tk, l16, raw);
+        u32 k2 = l16 << 1u;
+        float2 s_0 = *reinterpret_cast<const float2*>(&sm.fb.s[0][tk][k2]);
+        float2 s_1 = *reinterpret_cast<const float2*>(&sm.fb.s[1][tk][k2]);
+        float2 s_2 = *reinterpret_cast<const float2*>(&sm.fb.s[2][tk][k2]);
+        float2 s_3 = *reinterpret_cast<const float2*>(&sm.fb.s[3][tk][k2]);
+        bool ok0 = ((vmask >> k2) & 1u) != 0u;
+        bool ok1 = ((vmask >> (k2 + 1u)) & 1u) != 0u;
+        float neg_inf = attn_neg_inf();
+        float x0 = ok0 ? ((s_0.x + s_1.x + s_2.x + s_3.x) * sc_h) : neg_inf;
+        float x1 = ok1 ? ((s_0.y + s_1.y + s_2.y + s_3.y) * sc_h) : neg_inf;
+        float tmax = gqa_fmax(x0, x1);
+        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
+        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u));
+        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u));
+        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 8u));
+        float om = sm.m[tk], nm = gqa_fmax(om, tmax);
+        float p0 = ok0 ? gqa_exp2(x0 - nm) : 0.0f;
+        float p1 = ok1 ? gqa_exp2(x1 - nm) : 0.0f;
+        sm.fb.p16[tk][l16] = attn_pack2<true>(p0, p1);
+        float ps = p0 + p1;
+        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
+        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
+        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 4u);
+        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 8u);
+        if (l16 == 0u) {
+            float ol = sm.l[tk];
+            float alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f;
+            sm.m[tk] = nm;
+            sm.l[tk] = ol * alpha + ps;
+            sm.corr[tk] = alpha;
+        }
+        gqa_fp8_store_u4(raw, tk, l16, sm.fb.kv);
+        prim::block_sync();
+        mla_rescale<4u>(acc, sm.corr, g);
+        u32 vr_sub = lane & 15u, vc_sub = (lane >> 4u) << 3u;
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 po = ks << 3u;
+            u32 ap[4] = {
+                sm.fb.p16[g][po + t], sm.fb.p16[g + 8u][po + t],
+                sm.fb.p16[g][po + t + 4u], sm.fb.p16[g + 8u][po + t + 4u]
+            };
+            u32 vr_i = (ks << 4u) + vr_sub;
+#pragma unroll
+            for (u32 nt = 0u; nt < 4u; nt += 2u) {
+                u32 bv[4];
+                attn_ldm_x4_t(bv, &sm.fb.kv[vr_i][d_pv + (nt << 3u) + vc_sub]);
+                u32 b0[2] = {bv[0], bv[1]}, b1[2] = {bv[2], bv[3]};
+                attn_mma<true>(acc[nt], ap, b0);
+                attn_mma<true>(acc[nt + 1u], ap, b1);
+            }
+        }
+        prim::block_sync();
+    }
+    if (!any) {
+        gqa256_store_empty(part, sinks, has_sinks, row, heads, h0, nh, split, splits, tid);
+        return;
+    }
+    if (splits > 1u && tid < nh) sm.m[tid] *= LN2;
+    attn_store_partials<4u, 256u, 260u>(
+        part, acc, sm.m, sm.l, row, heads, h0, nh, split, splits, d_pv, g, t, tid);
+}
+
 static __device__ __forceinline__ void gqa256_fp8_body(
     const mma::x_t* q, const u8* k_ptr, const u8* v_ptr, const u32* ids,
     const u32* slots, const u32* positions, const float* sinks, mma::y_t* part,
@@ -174,7 +390,6 @@ static __device__ __forceinline__ void gqa256_fp8_body(
     constexpr float LN2 = 0.6931471805599453f;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, t = lane & 3u, wg = warp >> 2u, wl = warp & 3u;
-    u32 d_wl = wl << 6u, d_pv = warp << 5u;
     u32 gqa = heads / kv_heads, per_kv = (gqa + 15u) >> 4u, kg_groups = kv_heads * per_kv;
     u32 split = blockIdx.x, rb = blockIdx.y / kg_groups, kg = blockIdx.y % kg_groups;
     if (rb >= rows || split >= splits) return;
@@ -190,6 +405,19 @@ static __device__ __forceinline__ void gqa256_fp8_body(
     u32 p_begin = split * per, p_end = p_begin + per;
     if (p_begin > picks) p_begin = picks;
     if (p_end > picks) p_end = picks;
+    u32 total_tiles = (p_end > p_begin) ? ((p_end - p_begin + 31u) >> 5u) : 0u;
+    if (tid == 0u) {
+        sm.row = row;
+        sm.h0 = h0;
+        sm.nh = nh;
+        sm.slot = slot;
+        sm.kv_head = kv_head;
+        sm.from = from;
+        sm.to = to;
+        sm.p_begin = p_begin;
+        sm.p_end = p_end;
+        sm.total_tiles = total_tiles;
+    }
     if (tid < 16u) {
         float neg_inf = attn_neg_inf();
         float mi = neg_inf, li = 0.0f;
@@ -201,132 +429,223 @@ static __device__ __forceinline__ void gqa256_fp8_body(
         sm.l[tid] = li;
         sm.corr[tid] = 0.0f;
     }
-    gqa_fp8_resolve(
-        ids, page_table, row, slot, kv_head, kv_heads, context, page_shift,
-        picks, from, to, p_begin, p_end, tid, 0u, sm);
-    prim::block_sync();
-    u32 cur = 0u, vmask = sm.vmask[0];
-    if (vmask == 0u) {
-        gqa256_store_empty(part, sinks, has_sinks, row, heads, h0, nh, split, splits, tid);
-        return;
+
+    if (warp < total_tiles) {
+        u32 p = p_begin + (warp << 5u) + lane;
+        u32 c = (p < p_end) ? __ldg(ids + u64(row) * picks + p) : 0xFFFFFFFFu;
+        bool ok = (p < p_end) && (c >= from) && (c < to);
+        u32 vm = __ballot_sync(0xFFFFFFFFu, ok);
+        bool ih = false;
+        u64 off = ok
+            ? ((kv_row_tier(page_table, slot, c, context, page_shift, ih) * kv_heads + kv_head) << 8u)
+            : 0ull;
+        u32 hm = __ballot_sync(0xFFFFFFFFu, ih);
+        sm.fast.row_off[warp][lane] = off;
+        if (lane == 0u) {
+            sm.vmask[warp] = vm;
+            sm.host_mask[warp] = hm;
+        }
+    } else if (lane == 0u) {
+        sm.vmask[warp] = 0u;
+        sm.host_mask[warp] = 0u;
     }
-    u32 qr0 = g, qr1 = g + 8u;
-    bool v0 = qr0 < nh, v1 = qr1 < nh;
-    const mma::x_t* qp0 = v0 ? (q + u64(row * heads + h0 + qr0) * 256ull + d_wl) : nullptr;
-    const mma::x_t* qp1 = v1 ? (q + u64(row * heads + h0 + qr1) * 256ull + d_wl) : nullptr;
-    float sc_h = scale * LOG2E;
+
+    // Load permuted Q pre-scaled into FP16 (guard |q*scale| <= 2.25).
+    bool v0 = g < nh, v1 = (g + 8u) < nh;
+    u32 q_col = (wl << 6u) + (t << 4u);
+    const mma::x_t* qp0 = v0 ? (q + u64(row * heads + h0 + g) * 256ull + q_col) : nullptr;
+    const mma::x_t* qp1 = v1 ? (q + u64(row * heads + h0 + g + 8u) * 256ull + q_col) : nullptr;
     u32 qf[4][4];
+    float amax = 0.0f, abs_sum = 0.0f;
 #pragma unroll
     for (u32 ks = 0u; ks < 4u; ks++) {
-        u32 dc = (ks << 4u) + (t << 1u);
-        qf[ks][0] = v0 ? attn_load_pack2<true>(qp0 + dc) : 0u;
-        qf[ks][1] = v1 ? attn_load_pack2<true>(qp1 + dc) : 0u;
-        qf[ks][2] = v0 ? attn_load_pack2<true>(qp0 + dc + 8u) : 0u;
-        qf[ks][3] = v1 ? attn_load_pack2<true>(qp1 + dc + 8u) : 0u;
+        u32 dc = ks << 2u;
+        float4 a0 = v0 ? mma::load_x4(qp0 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 a1 = v1 ? mma::load_x4(qp1 + dc) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float s00 = a0.x * scale, s01 = a0.y * scale, s02 = a0.z * scale, s03 = a0.w * scale;
+        float s10 = a1.x * scale, s11 = a1.y * scale, s12 = a1.z * scale, s13 = a1.w * scale;
+        float b0 = fabsf(s00), b1 = fabsf(s01), b2 = fabsf(s02), b3 = fabsf(s03);
+        float c0 = fabsf(s10), c1 = fabsf(s11), c2 = fabsf(s12), c3 = fabsf(s13);
+        abs_sum += (b0 + b1) + (b2 + b3) + (c0 + c1) + (c2 + c3);
+        amax = fmaxf(
+            amax,
+            fmaxf(fmaxf(fmaxf(b0, b1), fmaxf(b2, b3)), fmaxf(fmaxf(c0, c1), fmaxf(c2, c3))));
+        qf[ks][0] = attn_pack2<false>(s00, s01);
+        qf[ks][1] = attn_pack2<false>(s10, s11);
+        qf[ks][2] = attn_pack2<false>(s02, s03);
+        qf[ks][3] = attn_pack2<false>(s12, s13);
     }
-    float acc[4][4];
-#pragma unroll
-    for (u32 nt = 0u; nt < 4u; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
-    float neg_inf = attn_neg_inf();
+    bool q_ok = isfinite(scale) && isfinite(abs_sum) && (amax <= 2.25f);
+    if (__builtin_expect(!__syncthreads_and(q_ok), 0)) {
+        gqa_fp8_fallback_bf16(
+            q, k_ptr, v_ptr, ids, page_table, context, heads, kv_heads, picks, splits,
+            page_shift, has_sinks, scale * LOG2E, sinks, k_host, v_host, sm, part);
+        return;
+    }
+
+    u32 t_cur = 0u;
+    u32 n_tiles = sm.total_tiles;
+    u32 resolved_end = (n_tiles < 8u) ? n_tiles : 8u;
+    while (t_cur < n_tiles) {
+        if (t_cur >= resolved_end) {
+            if (t_cur + warp < n_tiles) {
+                u32 p_end_l = sm.p_end;
+                u32 p = sm.p_begin + ((t_cur + warp) << 5u) + lane;
+                u32 c = (p < p_end_l) ? __ldg(ids + u64(sm.row) * picks + p) : 0xFFFFFFFFu;
+                bool ok = (p < p_end_l) && (c >= sm.from) && (c < sm.to);
+                u32 vm = __ballot_sync(0xFFFFFFFFu, ok);
+                bool ih = false;
+                u64 off = ok
+                    ? ((kv_row_tier(page_table, sm.slot, c, context, page_shift, ih) * kv_heads
+                        + sm.kv_head) << 8u)
+                    : 0ull;
+                u32 hm = __ballot_sync(0xFFFFFFFFu, ih);
+                u32 ds = (t_cur + warp) & 7u;
+                sm.fast.row_off[ds][lane] = off;
+                if (lane == 0u) {
+                    sm.vmask[ds] = vm;
+                    sm.host_mask[ds] = hm;
+                }
+            }
+            resolved_end = t_cur + 8u;
+            prim::block_sync();
+        }
+        if (sm.vmask[t_cur & 7u] != 0u) break;
+        t_cur++;
+    }
+    if (t_cur >= n_tiles) {
+        gqa256_store_empty(part, sinks, has_sinks, sm.row, heads, sm.h0, sm.nh, split, splits, tid);
+        return;
+    }
+
+    float acc[4][4] = {};
     u32 tk = tid >> 4u, l16 = tid & 15u;
-    u32 kr_sub = (wg << 4u) + ((lane >> 4u) << 3u) + (lane & 7u);
-    u32 kc_sub = ((lane >> 3u) & 1u) << 3u;
-    u32 vr_sub = lane & 15u, vc_sub = (lane >> 4u) << 3u;
-    u32 hmask = sm.host_mask[0];
-    uint4 kr[2];
-    gqa_fp8_load_u4(k_ptr, k_host, sm.row_off[0], vmask, hmask, tk, l16, kr);
-    gqa_fp8_store_u4(kr, tk, l16, sm.kv);
-    while (vmask != 0u) {
-        u32 nxt = cur ^ 1u;
-        prim::block_sync();
-        float s0[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    u32 slot_cur = t_cur & 7u;
+    u32 vmask = sm.vmask[slot_cur], hmask = sm.host_mask[slot_cur];
+    gqa_fp8_cp_k(k_ptr, k_host, sm.fast.row_off[slot_cur], vmask, hmask, tk, l16, sm.fast.k_u8);
+    uint4 vr[2];
+    gqa_fp8_load_u4(v_ptr, v_host, sm.fast.row_off[slot_cur], vmask, hmask, tk, l16, vr);
+    attn_cp_wait0();
+    prim::block_sync();
+
+    while (true) {
+        // Stage 1: QK FP16 MMA and background offset resolve.
+        u32 k_r0 = (wg << 4u) + g;
+        u32 k_sw = (((wl << 2u) + t) ^ (k_r0 & 7u)) << 4u;
+        uint4 k0v = *reinterpret_cast<const uint4*>(&sm.fast.k_u8[k_r0][k_sw]);
+        uint4 k1v = *reinterpret_cast<const uint4*>(&sm.fast.k_u8[k_r0 + 8u][k_sw]);
+        u32 k0w[4] = {k0v.x, k0v.y, k0v.z, k0v.w};
+        u32 k1w[4] = {k1v.x, k1v.y, k1v.z, k1v.w};
+        u32 s0[2][2] = {{0u, 0u}, {0u, 0u}};
 #pragma unroll
         for (u32 ks = 0u; ks < 4u; ks++) {
-            u32 dc = d_wl + (ks << 4u) + kc_sub;
-            u32 kb[4];
-            attn_ldm_x4(kb, &sm.kv[kr_sub][dc]);
-            u32 b0[2] = {kb[0], kb[1]}, b1[2] = {kb[2], kb[3]};
-            attn_mma<true>(s0[0], qf[ks], b0);
-            attn_mma<true>(s0[1], qf[ks], b1);
+            u32 b0[2] = {attn_e4m3_f16x2(u16(k0w[ks])), attn_e4m3_f16x2(u16(k0w[ks] >> 16u))};
+            u32 b1[2] = {attn_e4m3_f16x2(u16(k1w[ks])), attn_e4m3_f16x2(u16(k1w[ks] >> 16u))};
+            gqa_mma_f16acc(s0[0], qf[ks], b0);
+            gqa_mma_f16acc(s0[1], qf[ks], b1);
         }
+        u32 s_xor_w = (g & 6u) << 1u;
 #pragma unroll
         for (u32 kt = 0u; kt < 2u; kt++) {
-            u32 sc = (wg << 4u) + (kt << 3u) + (t << 1u);
-            *reinterpret_cast<float2*>(&sm.s[wl][qr0][sc]) = make_float2(s0[kt][0], s0[kt][1]);
-            *reinterpret_cast<float2*>(&sm.s[wl][qr1][sc]) = make_float2(s0[kt][2], s0[kt][3]);
+            u32 sc = ((wg << 3u) + (kt << 2u) + t) ^ s_xor_w;
+            sm.fast.s[wl][g][sc] = s0[kt][0];
+            sm.fast.s[wl][g + 8u][sc] = s0[kt][1];
+        }
+        if (t_cur + 4u >= resolved_end && resolved_end < n_tiles) {
+            u32 dst_half = resolved_end & 7u;
+            gqa_fp8_resolve_half4(
+                ids, page_table, picks, kv_heads, context, page_shift,
+                resolved_end, warp, lane, dst_half, sm);
+            resolved_end += 4u;
         }
         prim::block_sync();
-        uint4 vr[2];
-        gqa_fp8_load_u4(v_ptr, v_host, sm.row_off[cur], vmask, hmask, tk, l16, vr);
-        gqa_fp8_resolve(
-            ids, page_table, row, slot, kv_head, kv_heads, context, page_shift,
-            picks, from, to, sm.p_next[cur], p_end, tid, nxt, sm);
-        u32 k2 = l16 << 1u;
-        float2 s_0 = *reinterpret_cast<const float2*>(&sm.s[0][tk][k2]);
-        float2 s_1 = *reinterpret_cast<const float2*>(&sm.s[1][tk][k2]);
-        float2 s_2 = *reinterpret_cast<const float2*>(&sm.s[2][tk][k2]);
-        float2 s_3 = *reinterpret_cast<const float2*>(&sm.s[3][tk][k2]);
-        bool ok0 = ((vmask >> k2) & 1u) != 0u;
-        bool ok1 = ((vmask >> (k2 + 1u)) & 1u) != 0u;
-        float x0 = ok0 ? ((s_0.x + s_1.x + s_2.x + s_3.x) * sc_h) : neg_inf;
-        float x1 = ok1 ? ((s_0.y + s_1.y + s_2.y + s_3.y) * sc_h) : neg_inf;
-        float tmax = gqa_fmax(x0, x1);
-        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 1u));
-        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2u));
-        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 4u));
-        tmax = gqa_fmax(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 8u));
-        float om = sm.m[tk];
-        float nm = gqa_fmax(om, tmax);
-        float p0 = ok0 ? gqa_exp2(x0 - nm) : 0.0f;
-        float p1 = ok1 ? gqa_exp2(x1 - nm) : 0.0f;
-        sm.p16[tk][l16] = attn_pack2<true>(p0, p1);
-        float ps = p0 + p1;
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 1u);
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 2u);
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 4u);
-        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 8u);
-        if (l16 == 0u) {
-            float ol = sm.l[tk];
-            float alpha = (ol != 0.0f) ? gqa_exp2(om - nm) : 0.0f;
-            sm.m[tk] = nm;
-            sm.l[tk] = ol * alpha + ps;
-            sm.corr[tk] = alpha;
+
+        u32 t_nxt = t_cur + 1u;
+        if (__builtin_expect(t_nxt < n_tiles && sm.vmask[t_nxt & 7u] == 0u, 0)) {
+            while (t_nxt < n_tiles) {
+                if (t_nxt >= resolved_end) {
+                    u32 dst_half = resolved_end & 7u;
+                    gqa_fp8_resolve_half4(
+                        ids, page_table, picks, kv_heads, context, page_shift,
+                        resolved_end, warp, lane, dst_half, sm);
+                    resolved_end += 4u;
+                    prim::block_sync();
+                }
+                if (sm.vmask[t_nxt & 7u] != 0u) break;
+                t_nxt++;
+            }
         }
-        gqa_fp8_store_u4(vr, tk, l16, sm.kv);
+        bool has_nxt = t_nxt < n_tiles;
+        u32 slot_nxt = t_nxt & 7u;
+        u32 next_vmask = has_nxt ? sm.vmask[slot_nxt] : 0u;
+        u32 next_hmask = has_nxt ? sm.host_mask[slot_nxt] : 0u;
+
+        // Stage 2: cp.async K[nxt], softmax, and unpack V[cur].
+        if (has_nxt) {
+            gqa_fp8_cp_k(
+                k_ptr, k_host, sm.fast.row_off[slot_nxt], next_vmask, next_hmask,
+                tk, l16, sm.fast.k_u8);
+        }
+        u32 s_rd_col = l16 ^ ((tk & 6u) << 1u);
+        float2 s_0 = gqa_f16x2_to_f32x2(sm.fast.s[0][tk][s_rd_col]);
+        float2 s_1 = gqa_f16x2_to_f32x2(sm.fast.s[1][tk][s_rd_col]);
+        float2 s_2 = gqa_f16x2_to_f32x2(sm.fast.s[2][tk][s_rd_col]);
+        float2 s_3 = gqa_f16x2_to_f32x2(sm.fast.s[3][tk][s_rd_col]);
+        float sum0 = ((s_0.x + s_1.x) + (s_2.x + s_3.x)) * LOG2E;
+        float sum1 = ((s_0.y + s_1.y) + (s_2.y + s_3.y)) * LOG2E;
+        if (__builtin_expect(vmask == 0xFFFFFFFFu, 1)) {
+            gqa_fp8_softmax_row<true>(sum0, sum1, vmask, tk, l16, sm);
+        } else {
+            gqa_fp8_softmax_row<false>(sum0, sum1, vmask, tk, l16, sm);
+        }
+        u32 sw_v0 = ((l16 << 1u) ^ (tk & 7u)) << 3u;
+        *reinterpret_cast<uint4*>(&sm.fast.v_f16[tk][sw_v0]) =
+            gqa_fp8_unpack8_f16(make_uint2(vr[0].x, vr[0].y));
+        *reinterpret_cast<uint4*>(&sm.fast.v_f16[tk][sw_v0 ^ 8u]) =
+            gqa_fp8_unpack8_f16(make_uint2(vr[0].z, vr[0].w));
+        *reinterpret_cast<uint4*>(&sm.fast.v_f16[tk + 16u][sw_v0]) =
+            gqa_fp8_unpack8_f16(make_uint2(vr[1].x, vr[1].y));
+        *reinterpret_cast<uint4*>(&sm.fast.v_f16[tk + 16u][sw_v0 ^ 8u]) =
+            gqa_fp8_unpack8_f16(make_uint2(vr[1].z, vr[1].w));
         prim::block_sync();
-        u32 next_vmask = sm.vmask[nxt], next_hmask = sm.host_mask[nxt];
-        if (next_vmask != 0u) {
-            gqa_fp8_load_u4(k_ptr, k_host, sm.row_off[nxt], next_vmask, next_hmask, tk, l16, kr);
+
+        // Stage 3: LDG V[nxt] and PV FP32 MMA.
+        if (has_nxt) {
+            gqa_fp8_load_u4(
+                v_ptr, v_host, sm.fast.row_off[slot_nxt], next_vmask, next_hmask, tk, l16, vr);
         }
         mla_rescale<4u>(acc, sm.corr, g);
+        u32 vr_sub = lane & 15u;
+        u32 v_sw0 = (((warp << 2u) + (lane >> 4u)) ^ (vr_sub & 7u)) << 3u;
 #pragma unroll
         for (u32 ks = 0u; ks < 2u; ks++) {
             u32 po = ks << 3u;
             u32 ap[4] = {
-                sm.p16[g][po + t], sm.p16[g + 8u][po + t],
-                sm.p16[g][po + t + 4u], sm.p16[g + 8u][po + t + 4u]
+                sm.fast.p16[g][po + t], sm.fast.p16[g + 8u][po + t],
+                sm.fast.p16[g][po + t + 4u], sm.fast.p16[g + 8u][po + t + 4u]
             };
             u32 vr_i = (ks << 4u) + vr_sub;
-#pragma unroll
-            for (u32 nt = 0u; nt < 4u; nt += 2u) {
-                u32 bv[4];
-                attn_ldm_x4_t(bv, &sm.kv[vr_i][d_pv + (nt << 3u) + vc_sub]);
-                u32 b0[2] = {bv[0], bv[1]}, b1[2] = {bv[2], bv[3]};
-                attn_mma<true>(acc[nt], ap, b0);
-                attn_mma<true>(acc[nt + 1u], ap, b1);
-            }
+            u32 bv0[4], bv2[4];
+            attn_ldm_x4_t(bv0, &sm.fast.v_f16[vr_i][v_sw0]);
+            attn_ldm_x4_t(bv2, &sm.fast.v_f16[vr_i][v_sw0 ^ 16u]);
+            u32 b0[2] = {bv0[0], bv0[1]}, b1[2] = {bv0[2], bv0[3]};
+            u32 b2[2] = {bv2[0], bv2[1]}, b3[2] = {bv2[2], bv2[3]};
+            attn_mma<false>(acc[0], ap, b0);
+            attn_mma<false>(acc[1], ap, b1);
+            attn_mma<false>(acc[2], ap, b2);
+            attn_mma<false>(acc[3], ap, b3);
         }
-        if (next_vmask != 0u) {
-            prim::block_sync();
-            gqa_fp8_store_u4(kr, tk, l16, sm.kv);
-        }
-        cur = nxt;
+        if (!has_nxt) break;
+        attn_cp_wait0();
+        prim::block_sync();
+        t_cur = t_nxt;
         vmask = next_vmask;
         hmask = next_hmask;
     }
-    if (splits > 1u && tid < nh) sm.m[tid] *= LN2;
+    u32 nh_out = sm.nh;
+    if (splits > 1u && tid < nh_out) sm.m[tid] *= LN2;
     attn_store_partials<4u, 256u, 260u>(
-        part, acc, sm.m, sm.l, row, heads, h0, nh, split, splits, d_pv, g, t, tid);
+        part, acc, sm.m, sm.l, sm.row, heads, sm.h0, nh_out, split, splits, warp << 5u, g, t, tid);
 }
 
 template <u32 KV_FMT>
