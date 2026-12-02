@@ -45,6 +45,12 @@ fn warning_stands_alone() {
     state.report(&start(1), NOW);
     state.note("cache: warm", NOW);
     state.note("warning: slow", NOW);
+    // The step's end still lands in its own card.
+    let done = Event {
+        state: Step::Done,
+        ..start(1)
+    };
+    state.report(&done, NOW);
     assert_eq!(kinds(&mut state), [json!("card"), json!("text")]);
 }
 

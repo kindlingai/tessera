@@ -67,8 +67,16 @@ impl State {
         self.entries.push(Entry { block, built: None });
     }
 
-    /// One progress event.
+    /// One progress event. A known step updates its own group.
     pub(crate) fn report(&mut self, event: &Event, now: Duration) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Block::Steps(steps) = &mut entry.block
+                && steps.owns(event)
+            {
+                entry.built = None;
+                return steps.apply(event, now);
+            }
+        }
         if let Some(Block::Steps(steps)) = self.last() {
             return steps.apply(event, now);
         }

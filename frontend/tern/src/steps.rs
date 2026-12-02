@@ -138,8 +138,16 @@ impl Steps {
         self.settled = Some(now);
     }
 
+    /// Settled, and every step in the group ended.
     pub(crate) fn is_settled(&self) -> bool {
-        self.settled.is_some()
+        self.settled.is_some() && self.rows.iter().all(|r| r.end.is_some())
+    }
+
+    /// Whether `event` is about a step of this group.
+    pub(crate) fn owns(&self, event: &Event) -> bool {
+        let known =
+            |id: u64| self.children.contains(&id) || self.rows.iter().any(|r| r.last.id == id);
+        known(event.id) || event.parent.is_some_and(known)
     }
 
     /// The card.
@@ -156,9 +164,11 @@ impl Steps {
         if stopped {
             card = card.tone("error");
         }
-        if let Some(settled) = self.settled {
+        if self.is_settled() {
             let first = self.rows.first().expect("a group starts with a step").start;
-            let secs = settled.saturating_sub(first).as_secs_f64();
+            let last = self.rows.iter().filter_map(|r| r.end).max();
+            let secs = last.expect("a settled group ended").saturating_sub(first);
+            let secs = secs.as_secs_f64();
             card = card.meta(format!("{} steps · {secs:.1} s", self.rows.len()));
             card = card.collapsed(!stopped);
         }
