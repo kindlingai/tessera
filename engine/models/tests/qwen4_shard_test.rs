@@ -153,29 +153,20 @@ fn dflash_rotated_tp2_clean() {
         tied: false,
     };
     let mut cfg = dflash::Config::toy(&target, 16, 0, 1, 2048);
-    cfg.stack.layers = 5;
-    cfg.stack.hidden = 2560;
-    cfg.stack.heads = 16;
-    cfg.kv_heads = 2;
-    cfg.stack.head_dim = 128;
-    cfg.stack.ffn = 512;
+    (cfg.stack.layers, cfg.stack.hidden, cfg.stack.heads) = (5, 2560, 16);
+    (cfg.kv_heads, cfg.stack.head_dim, cfg.stack.ffn) = (2, 128, 512);
     cfg.target_layers = vec![1, 12, 24, 36, 47];
     let g = dflash::stepper_rotated::<Norm>(&cfg);
     let sh = dflash::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
     assert_clean_shard(&sh, 10, "dflash");
-    for suffix in [
+    let ws = &sh.graph.weights;
+    for sfx in [
         "q.w", "q.svh", "k.w", "k.svh", "v.w", "v.svh", "o.w", "o.suh",
     ] {
-        let count = sh
-            .graph
-            .weights
-            .iter()
-            .filter(|w| {
-                PathSeg::dotted(&w.path).ends_with(suffix)
-                    && w.ty.placement != Placement::Replicated
-            })
-            .count();
-        assert_eq!(count, 5, "{suffix}");
+        let ok = |w: &tessera_graph::Weight| {
+            PathSeg::dotted(&w.path).ends_with(sfx) && w.ty.placement != Placement::Replicated
+        };
+        assert_eq!(ws.iter().filter(|w| ok(w)).count(), 5, "{sfx}");
     }
 }
 
