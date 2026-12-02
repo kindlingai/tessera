@@ -8,14 +8,14 @@ mod tokens;
 
 use crate::http::{Body, Request};
 use crate::{Model, Slot, route};
-pub(crate) use chat::{Glm53Chat, MockChat};
+pub(crate) use chat::{MockChat, TemplateChat};
 use embed::MockEmbed;
 pub use generator::MockGenerator;
 use image::MockImage;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::{Info, Tune};
+use tessera_tasks::api::{Chat, Generator, Info};
 pub(crate) use tokens::MockTokens;
 
 /// The mocks as model `m`, 16 tokens of context.
@@ -29,58 +29,58 @@ pub(crate) fn loaded_with(
     strict: bool,
     response: Option<ResponseParser>,
 ) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(model(generator, strict, response));
-    slot
+    Arc::new(OnceLock::from(model(generator, strict, response)))
 }
 
-/// Like `loaded`, with `tune` for the `--tune` routes.
-pub(crate) fn tuned(generator: &Arc<MockGenerator>, tune: Arc<dyn Tune>) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
+/// Like `loaded`, with `change` made to the model.
+pub(crate) fn loaded_as(generator: &Arc<MockGenerator>, change: impl FnOnce(&mut Model)) -> Slot {
     let mut m = model(generator, true, None);
-    m.tune = Some(tune);
-    let _ = slot.set(m);
-    slot
+    change(&mut m);
+    Arc::new(OnceLock::from(m))
 }
 
 /// The mocks as one model.
 fn model(generator: &Arc<MockGenerator>, strict: bool, response: Option<ResponseParser>) -> Model {
-    Model {
-        info: Info {
-            name: "m".into(),
-            context: 16,
-        },
-        tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(MockChat { response })),
-        generator: Some(generator.clone()),
-        embed: Some(Arc::new(MockEmbed)),
-        image: Some(Arc::new(MockImage)),
-        score: Some(generator.clone()),
-        strict,
-        asks: None,
-        tune: None,
-    }
+    let mut m = on_chat(Arc::new(MockChat { response }), generator.clone());
+    m.info.context = 16;
+    m.embed = Some(Arc::new(MockEmbed));
+    m.image = Some(Arc::new(MockImage));
+    m.score = Some(generator.clone());
+    m.strict = strict;
+    m
 }
 
-/// Model `m` with the GLM-5.3 template and sentinel fallback.
-pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(Model {
+/// Model `m` on `chat` alone, 256 tokens of context.
+pub(crate) fn on_chat(chat: Arc<dyn Chat>, generator: Arc<dyn Generator>) -> Model {
+    Model {
         info: Info {
             name: "m".into(),
             context: 256,
         },
         tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(Glm53Chat::new())),
-        generator: Some(generator.clone()),
+        chat: Some(chat),
+        generator: Some(generator),
         embed: None,
         image: None,
         score: None,
         strict: true,
         asks: None,
         tune: None,
-    });
-    slot
+        default_effort: None,
+    }
+}
+
+/// Inkling-2's layout, served with `--default-reasoning-effort`.
+pub(crate) fn inkling(generator: &Arc<MockGenerator>, effort: &str) -> Slot {
+    let mut model = on_chat(Arc::new(TemplateChat::inkling2()), generator.clone());
+    model.default_effort = Some(effort.into());
+    Arc::new(OnceLock::from(model))
+}
+
+/// Model `m` with the GLM-5.3 template and sentinel fallback.
+pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
+    let chat = Arc::new(TemplateChat::glm53());
+    Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
 }
 
 /// The status and body of a call. No body: GET.

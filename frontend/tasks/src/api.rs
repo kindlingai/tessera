@@ -445,4 +445,6 @@ pub struct Model {
     pub asks: Option<tessera_engine::Asks>,
     /// Recipe changes at run time, under `--tune`.
     pub tune: Option<Arc<dyn Tune>>,
+    /// The served `--default-reasoning-effort`.
+    pub default_effort: Option<String>,
 }

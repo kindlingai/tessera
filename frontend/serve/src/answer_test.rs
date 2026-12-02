@@ -231,27 +231,12 @@ fn custom_slot(
     generator: Arc<dyn tessera_tasks::api::Generator>,
     parser: ResponseParser,
 ) -> crate::Slot {
-    let slot: crate::Slot = Arc::new(std::sync::OnceLock::new());
-    slot.set(crate::Model {
-        info: tessera_tasks::api::Info {
-            name: "m".into(),
-            context: 256,
-        },
-        tokens: Arc::new(crate::mocks::MockTokens),
-        chat: Some(Arc::new(crate::mocks::MockChat {
-            response: Some(parser),
-        })),
-        generator: Some(generator),
-        score: None,
-        strict: true,
-        asks: None,
-        tune: None,
-        image: None,
-        embed: None,
-    })
-    .ok()
-    .unwrap();
-    slot
+    let chat = Arc::new(crate::mocks::MockChat {
+        response: Some(parser),
+    });
+    Arc::new(std::sync::OnceLock::from(crate::mocks::on_chat(
+        chat, generator,
+    )))
 }
 
 fn unguided_slot(text: &'static str, parser: ResponseParser) -> crate::Slot {

@@ -1,5 +1,5 @@
 use crate::http::{Body, Request};
-use crate::mocks::{MockChat, MockGenerator, MockTokens, call, json, loaded};
+use crate::mocks::{MockChat, MockGenerator, MockTokens, call, json, loaded, on_chat};
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
 use crate::task::{Load, ready_line};
@@ -108,23 +108,14 @@ impl Score for DeadGenerator {
 
 fn dead_slot(reject_enqueue: bool) -> Slot {
     let dead = Arc::new(DeadGenerator { reject_enqueue });
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(Model {
-        info: Info {
-            name: "m".into(),
-            context: 512,
-        },
-        tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(MockChat { response: None })),
-        generator: Some(dead.clone()),
-        embed: None,
-        image: None,
-        score: Some(dead),
+    let chat = Arc::new(MockChat { response: None });
+    let mut model = Model {
         strict: false,
-        asks: None,
-        tune: None,
-    });
-    slot
+        score: Some(dead.clone()),
+        ..on_chat(chat, dead)
+    };
+    model.info.context = 512;
+    Arc::new(OnceLock::from(model))
 }
 
 fn run_case(

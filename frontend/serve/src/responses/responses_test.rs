@@ -1,30 +1,14 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
 use crate::http::{Body, Request};
-use crate::mocks::{MockChat, MockGenerator, MockTokens};
-use crate::{Model, Slot, route_responses};
+use crate::mocks::{MockChat, MockGenerator, on_chat};
+use crate::{Slot, route_responses};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::Info;
 
 fn make_slot(generator: &Arc<MockGenerator>, response: Option<ResponseParser>) -> Slot {
-    let slot: Slot = Arc::new(OnceLock::new());
-    let _ = slot.set(Model {
-        info: Info {
-            name: "m".into(),
-            context: 128,
-        },
-        tokens: Arc::new(MockTokens),
-        chat: Some(Arc::new(MockChat { response })),
-        generator: Some(generator.clone()),
-        embed: None,
-        image: None,
-        score: None,
-        strict: true,
-        asks: None,
-        tune: None,
-    });
-    slot
+    let chat = Arc::new(MockChat { response });
+    Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
 }
 
 fn send(
