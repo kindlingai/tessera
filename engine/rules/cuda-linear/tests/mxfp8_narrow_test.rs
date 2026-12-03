@@ -6,34 +6,15 @@ use tessera_kernels as _;
 use tessera_linear as _;
 
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Settings, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
-
-fn cuda_platform(arch: &str, name: &str, units: usize, bandwidth: f64) -> Platform {
-    Platform::new(Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: name.into(),
-        driver: String::new(),
-        limits: Limits {
-            lanes: 32,
-            group_bytes: 48 * 1024,
-            ..Limits::assumed()
-        },
-        units,
-        bandwidth,
-        integrated: false,
-        memory: 96 << 30,
-    })
-}
 
 fn narrow_graph(n: u64, k: u64) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 64)]);
@@ -51,17 +32,28 @@ fn narrow_graph(n: u64, k: u64) -> Graph {
     m.finish([(Role::Logits, &x.matmul(&w))])
 }
 
-fn lower_names(platform: &Platform, m: u64, n: u64, k: u64, bf16: bool) -> Vec<String> {
+fn lower_names(
+    (arch, name, units, bw): (&str, &str, usize, f64),
+    (m, n, k): (u64, u64, u64),
+    bf16: bool,
+) -> Vec<String> {
     let g = narrow_graph(n, k);
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
-    let settings = Settings::default();
-    let dev = Device::guess(&settings)
-        .on(platform.clone())
+    let mut plat = Platform::host(Limits {
+        lanes: 32,
+        group_bytes: 48 * 1024,
+        ..Limits::assumed()
+    });
+    (plat.backend, plat.arch, plat.name) = ("cuda".into(), arch.into(), name.into());
+    (plat.units, plat.bandwidth) = (units, bw);
+    let dev = Device::guess(&Settings::default())
+        .on(plat)
         .pinned(Pins::all(act).pin("proj", mx8))
         .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact });
-    let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lower plan");
-    plan.steps
+    lower(&g, 0, &[(Rows, m)], &dev)
+        .expect("lower plan")
+        .steps
         .iter()
         .map(|s| s.kernel.name().to_string())
         .collect()
@@ -69,8 +61,8 @@ fn lower_names(platform: &Platform, m: u64, n: u64, k: u64, bf16: bool) -> Vec<S
 
 #[test]
 fn mxfp8_narrow_lower() {
-    let sm120 = cuda_platform("sm_120", "RTX PRO 6000", 188, 1792e9);
-    let gb10 = cuda_platform("sm_121", "GB10", 48, 273e9);
+    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
+    let gb10 = ("sm_121", "GB10", 48usize, 273e9);
 
     for (n, k, bf16) in [
         (256, 8192, true),
@@ -78,26 +70,26 @@ fn mxfp8_narrow_lower() {
         (512, 8192, true),
         (128, 4096, true),
     ] {
-        let names = lower_names(&sm120, 1, n, k, bf16);
+        let names = lower_names(sm120, (1, n, k), bf16);
         assert!(
             names.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),
             "sm_120 1x{n}x{k} bf16={bf16} got {names:?}"
         );
     }
 
-    let gb10_thin = lower_names(&gb10, 1, 64, 8192, true);
+    let gb10_thin = lower_names(gb10, (1, 64, 8192), true);
     assert!(
         gb10_thin.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),
         "gb10 1x64x8192 got {gb10_thin:?}"
     );
-    let gb10_kv = lower_names(&gb10, 1, 256, 8192, true);
+    let gb10_kv = lower_names(gb10, (1, 256, 8192), true);
     assert!(
         !gb10_kv.iter().any(|s| s == "lanes_mxfp8"),
         "gb10 1x256x8192 should avoid lanes_mxfp8, got {gb10_kv:?}"
     );
 
-    for (tag, plat) in [("sm_120", &sm120), ("gb10", &gb10)] {
-        let wide = lower_names(plat, 1, 2048, 8192, true);
+    for (tag, p) in [("sm_120", sm120), ("gb10", gb10)] {
+        let wide = lower_names(p, (1, 2048, 8192), true);
         assert!(
             wide.iter().any(|s| s == "fast_gemv_mxfp8"),
             "{tag} 1x2048x8192 should stay fast_gemv_mxfp8, got {wide:?}"
@@ -107,7 +99,7 @@ fn mxfp8_narrow_lower() {
             "{tag} 1x2048x8192 should stay wide, got {wide:?}"
         );
 
-        let batch = lower_names(plat, 2, 256, 8192, true);
+        let batch = lower_names(p, (2, 256, 8192), true);
         assert!(
             !batch.iter().any(|s| s == "cuda_gemv_mxfp8_narrow"),
             "{tag} 2x256x8192 should not pick narrow m=1, got {batch:?}"
