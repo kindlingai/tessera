@@ -92,11 +92,6 @@ impl Script {
         self.wasm.reset()
     }
 
-    /// Fuel left after the last call.
-    pub fn fuel_left(&self) -> Option<u64> {
-        self.wasm.fuel_left()
-    }
-
     /// Whether the script exports `function`.
     pub fn has(&mut self, function: &str) -> bool {
         self.wasm.has(function)

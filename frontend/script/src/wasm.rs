@@ -159,10 +159,6 @@ impl Live {
     fn set_fuel(&mut self, fuel: u64) -> Result<(), String> {
         self.store.set_fuel(fuel).map_err(|e| e.to_string())
     }
-
-    fn fuel(&self) -> Option<u64> {
-        self.store.get_fuel().ok()
-    }
 }
 
 fn trap(e: wasmi::Error) -> Trap {
@@ -228,10 +224,6 @@ impl Wasm {
         };
         wasm.reset()?;
         Ok(wasm)
-    }
-
-    pub fn fuel_left(&self) -> Option<u64> {
-        self.live.as_ref().and_then(Live::fuel)
     }
 
     pub fn reset(&mut self) -> Result<(), Error> {
