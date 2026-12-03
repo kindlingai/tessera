@@ -258,7 +258,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         bits: d.k2,
         book: d.book,
         turned,
-        y_bf16: epi.y_bf16,
+        y_bf16: if epi.mode == 0 { d.y_bf16 } else { epi.y_bf16 },
         rocm: RocmSource(None),
         x_bf16: d.x_bf16,
         epi: epi_code,
