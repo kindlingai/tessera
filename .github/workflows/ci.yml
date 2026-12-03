@@ -122,10 +122,12 @@ jobs:
 
   stickler:
     # Code-shape rules, task maps and prose style in one pass.
-    # Near-copy embeddings run in `similarity` on a hosted runner.
+    # Near-copy embeddings run in `similarity`.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
-    runs-on: ubuntu-slim
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-slim' }}
     permissions:
       contents: read
       actions: write
@@ -347,7 +349,9 @@ jobs:
     # and allow.toml pairs that allow nothing. The pull request ran it,
     # so the merge queue skips it.
     if: github.event_name != 'merge_group' && github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    # The org's build-pool runners for this org's branches. A fork's code
+    # runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64"]') || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
