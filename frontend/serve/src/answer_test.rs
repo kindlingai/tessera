@@ -151,24 +151,13 @@ fn chat_tool_calls() {
     assert!(
         sse.contains("\"finish_reason\":\"tool_calls\"") && sse.contains("\"reasoning_tokens\":1")
     );
-    let (mut args, mut chunks) = ([String::new(), String::new()], [0usize; 2]);
-    for v in events(&sse) {
-        for item in v["choices"][0]["delta"]["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let i = item["index"].as_u64().unwrap() as usize;
-            if item["function"]["name"].is_null() {
-                args[i].push_str(item["function"]["arguments"].as_str().unwrap());
-                chunks[i] += 1;
-            }
-        }
-    }
-    assert!(
-        chunks[0] >= 2 && serde_json::from_str::<Value>(&args[0]).unwrap() == json!({"a": "ok"})
+    let (_, args) = streamed(&sse, 2);
+    let first: Value = serde_json::from_str(&args[0].0).unwrap();
+    assert!(args[0].1 >= 2 && first == json!({"a": "ok"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&args[1].0).unwrap(),
+        json!({})
     );
-    assert_eq!(serde_json::from_str::<Value>(&args[1]).unwrap(), json!({}));
     body["parallel_tool_calls"] = json!(false);
     let (s2, sse2) = call(&slot, "/v1/chat/completions", Some(body));
     assert_eq!(s2, 200);
@@ -478,27 +467,31 @@ fn check_xml_tool_case(
     body["stream"] = json!(true);
     let (s_status, sse) = call(&slot, "/v1/chat/completions", Some(body));
     assert_eq!(s_status, 200);
-    let mut args = vec![String::new(); want_args.len()];
-    let mut content = String::new();
-    for v in events(&sse) {
-        if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
-            content.push_str(c);
-        }
-        for item in v["choices"][0]["delta"]["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            let i = item["index"].as_u64().unwrap() as usize;
-            if let Some(a) = item["function"]["arguments"].as_str() {
-                args[i].push_str(a);
-            }
-        }
-    }
-    for (raw, want) in args.iter().zip(want_args) {
+    let (content, args) = streamed(&sse, want_args.len());
+    for ((raw, _), want) in args.iter().zip(want_args) {
         assert_eq!(&serde_json::from_str::<Value>(raw).unwrap(), want);
     }
     assert_eq!(content, want_content);
+}
+
+/// Streamed text, and each call's arguments and chunk count.
+fn streamed(sse: &str, calls: usize) -> (String, Vec<(String, usize)>) {
+    let mut content = String::new();
+    let mut args = vec![(String::new(), 0); calls];
+    for v in events(sse) {
+        let delta = &v["choices"][0]["delta"];
+        if let Some(c) = delta["content"].as_str() {
+            content.push_str(c);
+        }
+        for item in delta["tool_calls"].as_array().into_iter().flatten() {
+            let i = item["index"].as_u64().unwrap() as usize;
+            if let Some(a) = item["function"]["arguments"].as_str() {
+                args[i].0.push_str(a);
+                args[i].1 += usize::from(item["function"]["name"].is_null());
+            }
+        }
+    }
+    (content, args)
 }
 
 fn check_lookahead_tools() {
