@@ -54,12 +54,13 @@ pub(crate) type LoadedParts<M> = (
     M,
 );
 
-/// Spawns a dedicated worker thread hosting one loaded forward `Model`.
+/// Spawns a worker hosting one `Model`. Sizing plans `largest` too.
 pub(crate) fn spawn_model_worker<I, M, L, F>(
     thread_name: &str,
     settings: Settings,
     load: L,
     into_tensors: F,
+    largest: Option<MakeInputs>,
 ) -> Result<(ModelJobs<I>, M), Error>
 where
     I: Send + 'static,
@@ -78,9 +79,8 @@ where
         };
         let opened = Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default());
         let mut model = opened.map_err(|e| e.to_string())?;
-        // Sizing counts the largest launch's buffers now.
-        if tessera_engine::sizer::counting() {
-            model.plan_largest().map_err(|e| e.to_string())?;
+        if let Some(make) = largest {
+            model.plan_for(&make()).map_err(|e| e.to_string())?;
         }
         Ok((model, meta))
     });
@@ -154,6 +154,7 @@ impl VisionTower {
                 Ok((l.graph, l.weights, l.pins, (l.newline, l.pos_embed)))
             },
             |f: MakeInputs| f(),
+            None,
         )?;
         Ok(Self {
             codec,
