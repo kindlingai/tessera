@@ -1,7 +1,8 @@
 //! Two-step RMS norm, scale multiply, and mix for small batches.
 
+use super::rms_gather_mix::is_plain_float;
 use tessera_codegen::prelude::*;
-use tessera_graph::{Op, Stage};
+use tessera_graph::Stage;
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
     Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
@@ -125,7 +126,7 @@ fn rms_scale_mix(
     accepts = scales_accepts,
     emits = form.name() == "f32",
     needs = scales_needs(self),
-    source = scales_source(self),
+    source = made_source(self.body(), "plan_rms_mix_scales"),
     launches = scales_launches,
     load = scales_load,
     load_key = tessera_lower::load_key((
@@ -171,12 +172,19 @@ impl RmsMixScales {
     }
 }
 
+fn made_source(mut body: tessera_codegen::ir::Body, prefix: &str) -> Source {
+    body.entry = format!("{prefix}_{:x}", body.hash());
+    Source::Made(body)
+}
+
 fn scales_accepts(k: &RmsMixScales, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == k.x_form.name(),
-        1 => form.name() == k.w_form.name(),
-        _ => false,
-    }
+    matches!(
+        (input, form.name()),
+        (0, n) if n == k.x_form.name()
+    ) || matches!(
+        (input, form.name()),
+        (1, n) if n == k.w_form.name()
+    )
 }
 
 fn scales_needs(k: &RmsMixScales) -> Needs {
@@ -188,26 +196,25 @@ fn scales_needs(k: &RmsMixScales) -> Needs {
     }
 }
 
-fn scales_source(k: &RmsMixScales) -> Source {
-    let mut body = k.body();
-    body.entry = format!("plan_rms_mix_scales_{:x}", body.hash());
-    Source::Made(body)
-}
-
 fn scales_launches(k: &RmsMixScales, step: &Step) -> Vec<Launch> {
     let body = k.body();
-    let scalar = |name: &str| match name {
-        "rows" => k.rows.arg(),
-        "inner" => k.inner.arg(),
-        "eps" => k.eps.arg(),
-        other => panic!("rms_mix_scales has no field `{other}`"),
-    };
-    let shape = Shape::Grid {
+    let grid = Shape::Grid {
         across: k.rows,
         down: 1,
         threads: k.warps as usize * k.lanes,
     };
-    vec![Launch::of(&body, step, false, &scalar, shape)]
+    vec![Launch::of(
+        &body,
+        step,
+        false,
+        &|name| match name {
+            "rows" => k.rows.arg(),
+            "inner" => k.inner.arg(),
+            "eps" => k.eps.arg(),
+            other => panic!("rms_mix_scales has no field `{other}`"),
+        },
+        grid,
+    )]
 }
 
 fn scales_load(k: &RmsMixScales, _: usize) -> Option<Load> {
@@ -238,8 +245,8 @@ fn scales_load(k: &RmsMixScales, _: usize) -> Option<Load> {
     work = self.outer * self.count * self.inner * 3,
     accepts = mix_accepts,
     emits = form.name() == self.o_form.name(),
-    needs = mix_needs(self),
-    source = mix_source(self),
+    needs = Needs { group_threads: self.group, ..Needs::default() },
+    source = made_source(self.body(), "plan_rms_scale_mix"),
     launches = mix_launches,
     load = mix_load,
     load_key = tessera_lower::load_key((
@@ -267,17 +274,14 @@ impl RmsScaleMix {
         self.inner.div_ceil(self.group * WIDE as usize)
     }
 
-    fn exact(&self) -> bool {
-        self.inner.is_multiple_of(self.group * WIDE as usize)
-    }
-
     fn body(&self) -> tessera_codegen::ir::Body {
+        let exact = self.inner.is_multiple_of(self.group * WIDE as usize);
         rms_scale_mix_ir(
             self.group as u32,
             self.x_form,
             self.s_form,
             self.o_form,
-            self.exact(),
+            exact,
         )
     }
 }
@@ -291,35 +295,27 @@ fn mix_accepts(k: &RmsScaleMix, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mix_needs(k: &RmsScaleMix) -> Needs {
-    Needs {
-        group_threads: k.group,
-        ..Needs::default()
-    }
-}
-
-fn mix_source(k: &RmsScaleMix) -> Source {
-    let mut body = k.body();
-    body.entry = format!("plan_rms_scale_mix_{:x}", body.hash());
-    Source::Made(body)
-}
-
 fn mix_launches(k: &RmsScaleMix, step: &Step) -> Vec<Launch> {
     let body = k.body();
     let bpr = k.bpr();
-    let scalar = |name: &str| match name {
-        "outer" => k.outer.arg(),
-        "count" => k.count.arg(),
-        "inner" => k.inner.arg(),
-        "bpr" => bpr.arg(),
-        other => panic!("rms_scale_mix has no field `{other}`"),
-    };
-    let shape = Shape::Grid {
+    let grid = Shape::Grid {
         across: k.outer * bpr,
         down: 1,
         threads: k.group,
     };
-    vec![Launch::of(&body, step, false, &scalar, shape)]
+    vec![Launch::of(
+        &body,
+        step,
+        false,
+        &|name| match name {
+            "outer" => k.outer.arg(),
+            "count" => k.count.arg(),
+            "inner" => k.inner.arg(),
+            "bpr" => bpr.arg(),
+            other => panic!("rms_scale_mix has no field `{other}`"),
+        },
+        grid,
+    )]
 }
 
 fn mix_load(k: &RmsScaleMix, _: usize) -> Option<Load> {
@@ -340,12 +336,8 @@ fn mix_load(k: &RmsScaleMix, _: usize) -> Option<Load> {
     })
 }
 
-fn is_plain_float(form: &dyn Stored) -> bool {
-    matches!(form.name(), "f32" | "bf16" | "f16")
-}
-
 /// Matches `rms(x)` paired with an already-materialized `scale` tensor.
-fn match_pair(tree: &Tree, a: T, b: T, shape: &[usize]) -> Option<(T, f32, T)> {
+fn match_rms_scale(tree: &Tree, args: [T; 2], shape: &[usize]) -> Option<(T, f32, T)> {
     let try_one = |rms_t: T, scale_t: T| -> Option<(T, f32, T)> {
         if tree.root(rms_t) {
             return None;
@@ -360,40 +352,21 @@ fn match_pair(tree: &Tree, a: T, b: T, shape: &[usize]) -> Option<(T, f32, T)> {
         }
         Some((x, eps, scale_t))
     };
-    try_one(a, b).or_else(|| try_one(b, a))
+    try_one(args[0], args[1]).or_else(|| try_one(args[1], args[0]))
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if tree.lanes < 4 {
-        return None;
-    }
-    let node = tree.node(at);
-    let Term::Op(Op::Mix(axis)) = node.term else {
-        return None;
-    };
-    let (scaled, w) = (*node.args.first()?, *node.args.get(1)?);
-    if tree.root(scaled) {
-        return None;
-    }
-    let mul = tree.node(scaled);
-    if mul.term != Term::Stage(Stage::Mul) {
-        return None;
-    }
-    let shape = &mul.shape;
-    let axis = axis as usize;
-    if axis + 1 >= shape.len() {
-        return None;
-    }
-    let outer: usize = shape[..axis].iter().product();
-    let count = shape[axis];
-    let inner: usize = shape[axis + 1..].iter().product();
-    if outer == 0 || count == 0 || inner < WIDE as usize || !inner.is_multiple_of(WIDE as usize) {
-        return None;
-    }
-    if tree.elements(w) != outer * count || tree.elements(at) != outer * inner {
-        return None;
-    }
-    let (x, eps, scale) = match_pair(tree, mul.args[0], mul.args[1], shape)?;
+#[allow(clippy::too_many_arguments)]
+pub(super) fn propose_small(
+    tree: &Tree,
+    at: T,
+    mul_args: [T; 2],
+    shape: &[usize],
+    outer: usize,
+    count: usize,
+    inner: usize,
+    w: T,
+) -> Option<Vec<Draft>> {
+    let (x, eps, scale) = match_rms_scale(tree, mul_args, shape)?;
     let (xf, sf, wf) = (tree.node(x).form, tree.node(scale).form, tree.node(w).form);
     if !is_plain_float(xf) || !is_plain_float(sf) || !is_plain_float(wf) {
         return None;
@@ -411,7 +384,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let default_scale_warps = if inner >= 1024 { 8 } else { 4 }.min(max_warps);
     let scale_warps = tune.scale_warps(|| default_scale_warps).min(max_warps) as u32;
     let mix_group = (tune.mix_warps().min(max_warps) * tree.lanes).clamp(tree.lanes, 1024);
-    let (x_form, s_form, w_form, o_form) = (plain(xf), plain(sf), plain(wf), writable(node.form));
+    let (x_form, s_form, w_form, o_form) = (
+        plain(xf),
+        plain(sf),
+        plain(wf),
+        writable(tree.node(at).form),
+    );
     let scales = RmsMixScales {
         rows: outer * count,
         inner,
@@ -439,5 +417,3 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ),
     ])
 }
-
-tessera_lower::rule!("rms_scale_mix", propose);
