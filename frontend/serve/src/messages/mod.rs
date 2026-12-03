@@ -466,12 +466,8 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         .render_multimodal(&msgs, &options)
         .map_err(|e| Fail::bad(e.to_string()))?;
     let images = crate::reorder_images(images, &order).map_err(Fail::bad)?;
-    crate::skip_thinking(
-        model,
-        think == Some(false),
-        !tools.is_empty(),
-        &mut rendered,
-    );
+    let off = think == Some(false);
+    crate::skip_thinking(model, off, !tools.is_empty(), &mut rendered);
     let thinking = parser
         .as_ref()
         .is_some_and(|p| p.starts_thinking(&rendered));
@@ -794,6 +790,8 @@ fn open_block(
 pub(crate) fn failed(message: &str) -> Response {
     Fail::internal(message).response()
 }
+
+crate::endpoint!("POST", "/v1/messages", "tessera:messages_requests_total", "Requests to /v1/messages." => |ctx| messages(ctx.slot, ctx.request));
 
 /// Handles `POST /v1/messages`.
 pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {

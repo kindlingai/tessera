@@ -1,4 +1,4 @@
-use crate::mocks::{MockGenerator, call, json, loaded, loaded_with};
+use crate::mocks::{MockGenerator, call, events, json, loaded, loaded_with};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tessera_chat::ResponseParser;
@@ -37,15 +37,8 @@ fn chat_streamed() {
     });
     let (status, text) = call(&slot, "/v1/chat/completions", Some(body));
     assert_eq!(status, 200);
-    let data: Vec<&str> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .collect();
-    assert_eq!(data.last(), Some(&"[DONE]"));
-    let chunks: Vec<Value> = data[..data.len() - 1]
-        .iter()
-        .map(|d| serde_json::from_str(d).unwrap())
-        .collect();
+    assert!(text.ends_with("data: [DONE]\n\n"));
+    let chunks = events(&text);
     let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
     assert_eq!(
         deltas[..3],
@@ -159,12 +152,7 @@ fn chat_tool_calls() {
         sse.contains("\"finish_reason\":\"tool_calls\"") && sse.contains("\"reasoning_tokens\":1")
     );
     let (mut args, mut chunks) = ([String::new(), String::new()], [0usize; 2]);
-    for line in sse
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|d| *d != "[DONE]")
-    {
-        let v: Value = serde_json::from_str(line).unwrap();
+    for v in events(&sse) {
         for item in v["choices"][0]["delta"]["tool_calls"]
             .as_array()
             .into_iter()
@@ -349,12 +337,7 @@ fn check_slot_think(slot: &crate::Slot, want_reason: &str, want_content: &str, w
     assert_eq!(s_status, 200);
     let mut content = String::new();
     let mut reasoning = String::new();
-    for line in sse
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|d| *d != "[DONE]")
-    {
-        let v: Value = serde_json::from_str(line).unwrap();
+    for v in events(&sse) {
         if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
             content.push_str(c);
         }
@@ -497,12 +480,7 @@ fn check_xml_tool_case(
     assert_eq!(s_status, 200);
     let mut args = vec![String::new(); want_args.len()];
     let mut content = String::new();
-    for line in sse
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|d| *d != "[DONE]")
-    {
-        let v: Value = serde_json::from_str(line).unwrap();
+    for v in events(&sse) {
         if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
             content.push_str(c);
         }

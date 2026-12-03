@@ -4,7 +4,7 @@ use crate::exlr8_fixture::{
 };
 use crate::{Offer, Stored};
 use std::path::Path;
-use tessera_engine::block::{INT4_G32, MXFP8};
+use tessera_engine::block::{FP8_G128, INT4_G32, MXFP8};
 use tessera_engine::storage::Form;
 use tessera_engine::{Bf16, trellis};
 
@@ -160,6 +160,7 @@ fn v4_release() {
             ("b.record", "I64", vec![8], record(4, 2, 2, 0)),
             ("b.fp8", "U8", vec![2, 2], vec![0x38, 0x40, 0x38, 0x40]),
             ("b.scale", "F32", vec![1, 1], floats(&[2.0])),
+            ("resid.scale", "F32", vec![2], floats(&[5.0, 6.0])),
         ],
     );
     let names = r#"{"embed_tokens": "model.text.embed_tokens"}"#;
@@ -189,30 +190,31 @@ fn v4_release() {
     assert!(Release::open(&dir).manifest("k5").is_err());
     let release = Release::open(&dir).manifest("k3").unwrap();
     let slices = release.slices();
-    let found = |name: &str| slices.iter().find(|s| s.name == name).map(|s| s.stored);
-    let q = "model.text.layers.0.q.weight";
-    assert_eq!(found(q), Some(Stored::Form(&trellis::TRELLIS_K3_PMCGX_ROT)));
+    let found = |n: &str| slices.iter().find(|s| s.name == n).map(|s| s.stored);
+    let at = |s: &str| format!("model.text.layers.0.{s}");
+    let fl = |n: &str| release.floats(n).unwrap();
+    let q = at("q.weight");
     assert_eq!(
-        found("model.text.layers.0.q.codes"),
+        found(&q),
+        Some(Stored::Form(&trellis::TRELLIS_K3_PMCGX_ROT))
+    );
+    assert_eq!(
+        found(&at("q.codes")),
         Some(Stored::Form(&trellis::TRELLIS_K3_PMCGX))
     );
+    assert_eq!(found(&at("b.scale")), None);
+    assert_eq!(found(&at("resid.scale")), Some(Stored::F32));
     assert!(slices.iter().all(|s| !s.name.contains(".k2")));
-    assert_eq!(
-        release.floats("model.text.embed_tokens.weight").unwrap(),
-        [1.0, 2.0]
-    );
-    assert_eq!(release.floats(extra).unwrap(), [3.0, 4.0]);
-    assert_eq!(
-        Offer::packed(&release, "model.text.layers.0.g.weight").unwrap(),
-        bf16
-    );
-    let fp8_all = Offer::packed(&release, "model.text.layers.0.b.weight").unwrap();
-    let fp8_row = Offer::packed_rows(&release, "model.text.layers.0.b.weight", (1, 1)).unwrap();
-    assert_eq!(fp8_all.len(), 8);
-    assert_eq!(fp8_row, &fp8_all[4..8]);
+    assert_eq!(fl(&at("resid.scale")), [5.0, 6.0]);
+    assert_eq!(fl("model.text.embed_tokens.weight"), [1.0, 2.0]);
+    assert_eq!(fl(extra), [3.0, 4.0]);
+    assert_eq!(Offer::packed(&release, &at("g.weight")).unwrap(), bf16);
+    let fp8_all = Offer::packed(&release, &at("b.weight")).unwrap();
+    let fp8_row = Offer::packed_rows(&release, &at("b.weight"), (1, 1)).unwrap();
+    assert_eq!((fp8_all.len(), fp8_row.as_slice()), (8, &fp8_all[4..8]));
     let codes = trellis::TRELLIS_K3_PMCGX.unpack_all(&trellis::packed(128, 128, 1, &k3));
     let want = trellis::rotated(&codes, 128, 128, &[0.5; 128], &[0.5; 128]);
-    assert_eq!(release.floats(q).unwrap(), want);
+    assert_eq!(release.floats(&q).unwrap(), want);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -590,5 +592,38 @@ fn group_profiles() {
         Offer::packed_rows(&p, "h.weight", (1, 1)).unwrap(),
         floats(&vals[4..])
     );
+    check_fp8_g128(&dir.join("g128"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_fp8_g128(dir: &std::path::Path) {
+    let (out, inp) = (16usize, 256usize);
+    let vc: Vec<u8> = (0..out * inp).map(|i| ((i % 7) as u8) << 4).collect();
+    let vs: Vec<f32> = (0..out).map(|r| 0.001 * (r as f32 + 1.0)).collect();
+    let meta = [
+        ("format", "exlr8-v2"),
+        ("model_profile", "nemotron_parse"),
+        ("hf_names", r#"{"embed_tokens":"decoder.embed_tokens"}"#),
+    ];
+    write_meta(
+        &dir.join("exlr8-vocab.safetensors"),
+        &meta,
+        &[
+            (
+                "embed_tokens.record",
+                "I64",
+                vec![8],
+                record(5, out, inp, 0),
+            ),
+            ("embed_tokens.fp8", "U8", vec![out, inp], vc),
+            ("embed_tokens.scale", "F32", vec![out], floats(&vs)),
+        ],
+    );
+    let r = Release::open(dir);
+    let n = "decoder.embed_tokens.weight";
+    let s = r.slices().into_iter().find(|s| s.name == n).unwrap();
+    assert_eq!(s.stored, Stored::Form(&FP8_G128));
+    let ep = Offer::packed(&r, n).unwrap();
+    assert_eq!(FP8_G128.unpack_all(&ep), r.floats(n).unwrap());
+    assert_eq!(Offer::packed_rows(&r, n, (3, 4)).unwrap(), &ep[792..1848]);
 }

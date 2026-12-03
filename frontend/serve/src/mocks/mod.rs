@@ -6,7 +6,7 @@ mod generator;
 mod image;
 mod tokens;
 
-use crate::http::{Body, Request};
+use crate::http::{Body, Request, Response};
 use crate::{Model, Slot, route};
 pub(crate) use chat::{MockChat, TemplateChat};
 use embed::MockEmbed;
@@ -83,15 +83,20 @@ pub(crate) fn loaded_glm53(generator: &Arc<MockGenerator>) -> Slot {
     Arc::new(OnceLock::from(on_chat(chat, generator.clone())))
 }
 
-/// The status and body of a call. No body: GET.
-pub fn call(slot: &Slot, path: &str, body: Option<Value>) -> (u16, String) {
+/// The status and body of `method` on `path`, through `route`.
+pub(crate) fn exchange(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    route: impl FnOnce(&Request) -> Response,
+) -> (u16, String) {
     let request = Request {
-        method: if body.is_some() { "POST" } else { "GET" }.into(),
+        method: method.into(),
         path: path.into(),
         headers: Vec::new(),
         body: body.map_or_else(Vec::new, |b| b.to_string().into_bytes()),
     };
-    let response = route(slot, &request);
+    let response = route(&request);
     let text = match response.body {
         Body::Full { bytes, .. } => String::from_utf8(bytes).unwrap(),
         Body::Events(events) => events
@@ -105,8 +110,21 @@ pub fn call(slot: &Slot, path: &str, body: Option<Value>) -> (u16, String) {
     (response.status, text)
 }
 
+/// The status and body of a call. No body: GET.
+pub fn call(slot: &Slot, path: &str, body: Option<Value>) -> (u16, String) {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    exchange(method, path, body, |r| route(slot, r))
+}
+
 /// The same, with the body as JSON.
 pub fn json(slot: &Slot, path: &str, body: Option<Value>) -> (u16, Value) {
     let (status, text) = call(slot, path, body);
     (status, serde_json::from_str(&text).unwrap())
+}
+
+/// The JSON data of each `sse` event, apart from `[DONE]`.
+pub(crate) fn events(sse: &str) -> Vec<Value> {
+    let data = sse.lines().filter_map(|l| l.strip_prefix("data: "));
+    let data = data.filter(|d| *d != "[DONE]");
+    data.map(|d| serde_json::from_str(d).unwrap()).collect()
 }
