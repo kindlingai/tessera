@@ -1,13 +1,13 @@
 //! Multi-output streaming MXFP8 decode GEMV sharing one input activation.
 
-use crate::mxfp8_narrow::mxfp8_source_with;
+use crate::mxfp8_narrow::{mxfp8_gemv_load, mxfp8_source_with};
 use crate::{MatmulSite, match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
 
@@ -101,19 +101,17 @@ fn kernel_source(k: &Mxfp8Multi) -> Source {
     } else {
         "tessera_mxfp8_multi3"
     };
-    let mut defs = vec![
-        ("MM_WARPS", k.warps),
-        ("MM_BLK", k.min_blocks),
-        ("MN_LOAD", k.load_hint),
-        ("MM_UNROLL", k.unroll),
-    ];
-    if k.x_bf16 {
-        defs.push(("X_BF16", 1));
-    }
-    if k.y_bf16 {
-        defs.push(("Y_BF16", 1));
-    }
-    mxfp8_source_with(entry, defs)
+    mxfp8_source_with(
+        entry,
+        vec![
+            ("MM_WARPS", k.warps),
+            ("MM_BLK", k.min_blocks),
+            ("MN_LOAD", k.load_hint),
+            ("MM_UNROLL", k.unroll),
+        ],
+        k.x_bf16,
+        k.y_bf16,
+    )
 }
 
 fn kernel_shape(k: &Mxfp8Multi) -> Shape {
@@ -149,32 +147,20 @@ fn kernel_load(k: &Mxfp8Multi, _: usize) -> Option<Load> {
     let total_n = k.total_n();
     let x_w = if k.x_bf16 { 2 } else { 4 };
     let y_w = if k.y_bf16 { 2 } else { 4 };
-    let threads = k.warps * 32;
-    let groups = total_n / k.warps;
     let mut reads = Vec::with_capacity(1 + c);
     reads.push((k.k * x_w) as f64);
     for &n in &k.ns[..c] {
         reads.push(k.form.bytes(n * k.k) as f64);
     }
-    Some(Load {
-        threads: groups * threads,
-        group: threads,
-        trips: (k.k / 1024) as f64,
-        trip: Ops {
-            float: 40.0,
-            int: 48.0,
-            loads: 3.0,
-            width: 16.0,
-            fresh: 1.0,
-            shared: 3.0,
-            e4m3: 32.0,
-            ..Ops::default()
-        },
+    Some(mxfp8_gemv_load(
+        total_n / k.warps,
+        k.warps * 32,
+        (k.k / 1024) as f64,
+        3.0,
+        16.0,
         reads,
-        written: (total_n * y_w) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
+        (total_n * y_w) as f64,
+    ))
 }
 
 fn feeds_epilogue(tree: &Tree, t: T) -> bool {

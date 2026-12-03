@@ -19,8 +19,49 @@ tessera_device::device_module!(
     cuda_source_with = Cuda("mxfp8_narrow.kernel", SRC, &[])
 );
 
-pub(crate) fn mxfp8_source_with(entry: &'static str, defs: Vec<(&'static str, usize)>) -> Source {
+pub(crate) fn mxfp8_source_with(
+    entry: &'static str,
+    mut defs: Vec<(&'static str, usize)>,
+    x_bf16: bool,
+    y_bf16: bool,
+) -> Source {
+    if x_bf16 {
+        defs.push(("X_BF16", 1));
+    }
+    if y_bf16 {
+        defs.push(("Y_BF16", 1));
+    }
     cuda_source_with(entry, defs)
+}
+
+pub(crate) fn mxfp8_gemv_load(
+    groups: usize,
+    threads: usize,
+    trips: f64,
+    shared: f64,
+    width: f64,
+    reads: Vec<f64>,
+    written: f64,
+) -> Load {
+    Load {
+        threads: groups * threads,
+        group: threads,
+        trips,
+        trip: Ops {
+            float: 40.0,
+            int: 48.0,
+            loads: 3.0,
+            width,
+            fresh: 1.0,
+            shared,
+            e4m3: 32.0,
+            ..Ops::default()
+        },
+        reads,
+        written,
+        flight: 512.0,
+        ..Load::default()
+    }
 }
 
 tessera_lower::knob_table! {
@@ -81,19 +122,17 @@ fn kernel_emits(k: &Mxfp8Narrow, form: &dyn Stored) -> bool {
 }
 
 fn kernel_source(k: &Mxfp8Narrow) -> Source {
-    let mut defs = vec![
-        ("MN_WARPS", k.warps),
-        ("MN_BLK", k.min_blocks),
-        ("MN_LOAD", k.load_hint),
-        ("MN_UNROLL", k.unroll),
-    ];
-    if k.x_bf16 {
-        defs.push(("X_BF16", 1));
-    }
-    if k.y_bf16 {
-        defs.push(("Y_BF16", 1));
-    }
-    cuda_source_with(ENTRY, defs)
+    mxfp8_source_with(
+        ENTRY,
+        vec![
+            ("MN_WARPS", k.warps),
+            ("MN_BLK", k.min_blocks),
+            ("MN_LOAD", k.load_hint),
+            ("MN_UNROLL", k.unroll),
+        ],
+        k.x_bf16,
+        k.y_bf16,
+    )
 }
 
 fn kernel_shape(k: &Mxfp8Narrow) -> Shape {
@@ -120,27 +159,16 @@ fn kernel_launches(k: &Mxfp8Narrow, step: &Step) -> Vec<Launch> {
 fn kernel_load(k: &Mxfp8Narrow, _: usize) -> Option<Load> {
     let x_w = if k.x_bf16 { 2 } else { 4 };
     let y_w = if k.y_bf16 { 2 } else { 4 };
-    let threads = k.warps * 32;
     let trips = (k.k as f64 / (k.warps * 1024) as f64).max(1.0);
-    Some(Load {
-        threads: k.n * threads,
-        group: threads,
+    Some(mxfp8_gemv_load(
+        k.n,
+        k.warps * 32,
         trips,
-        trip: Ops {
-            float: 40.0,
-            int: 48.0,
-            loads: 3.0,
-            width: 48.0,
-            fresh: 1.0,
-            shared: 2.0,
-            e4m3: 32.0,
-            ..Ops::default()
-        },
-        reads: vec![k.form.bytes(k.n * k.k) as f64, (k.k * x_w) as f64],
-        written: (k.n * y_w) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
+        2.0,
+        48.0,
+        vec![k.form.bytes(k.n * k.k) as f64, (k.k * x_w) as f64],
+        (k.n * y_w) as f64,
+    ))
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
