@@ -187,6 +187,8 @@ struct Input {
     stop_sequences: Vec<String>,
     #[serde(default)]
     stream: bool,
+    #[serde(default, deserialize_with = "crate::thinking_budget")]
+    thinking_budget: Option<u32>,
 }
 
 /// Joins text blocks into one string.
@@ -458,8 +460,9 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         .render_multimodal(&msgs, &options)
         .map_err(|e| Fail::bad(e.to_string()))?;
     let images = crate::reorder_images(images, &order).map_err(Fail::bad)?;
-    let off = think == Some(false);
-    let ban = crate::skip_thinking(model, off, !tools.is_empty(), &mut rendered);
+    let off = (think == Some(false), !tools.is_empty());
+    let asked = input.thinking_budget;
+    let thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
     let thinking = parser
         .as_ref()
         .is_some_and(|p| p.starts_thinking(&rendered));
@@ -491,7 +494,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         raw: parser.is_some(),
         sampling,
         starts_thinking: thinking,
-        ban,
+        thinking_budget,
         ..Params::default()
     };
     let (sink, steps) = mpsc::channel();
