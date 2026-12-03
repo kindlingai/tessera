@@ -69,32 +69,29 @@ where
 {
     let (tx, rx) = mpsc::channel::<ModelJob<I>>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<M, String>>();
+    // Sizing counts the tower: load in the caller's scopes.
+    let open = crate::worker::scoped(move || {
+        let (graph, weights, pins, meta) = load()?;
+        let recipe = Recipe {
+            pins,
+            ..Recipe::default()
+        };
+        let model = Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default());
+        Ok((model.map_err(|e| e.to_string())?, meta))
+    });
     std::thread::Builder::new()
         .name(thread_name.into())
         .spawn(move || {
-            let (graph, weights, pins, meta) = match load() {
-                Ok(v) => v,
+            let mut model = match open() {
+                Ok((model, meta)) => {
+                    let _ = ready_tx.send(Ok(meta));
+                    model
+                }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
-            let recipe = Recipe {
-                pins,
-                ..Recipe::default()
-            };
-            let mut model =
-                match Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default())
-                {
-                    Ok(m) => {
-                        let _ = ready_tx.send(Ok(meta));
-                        m
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
-                        return;
-                    }
-                };
             while let Ok((packed, reply)) = rx.recv() {
                 let inputs = into_tensors(packed);
                 let res = model
