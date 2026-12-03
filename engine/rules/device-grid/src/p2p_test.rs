@@ -63,74 +63,19 @@ fn p2p_layout_and_schedule() {
     assert_eq!(wire_bytes(65536, DType::F32), 256 << 10);
     assert_eq!(wire_bytes(65536, DType::Bf16), 128 << 10);
     assert_eq!(wire_bytes(65536, DType::Fp8), 65536 + 4096 * 2);
-    assert_eq!(
-        pick(
-            8192 * 4,
-            wire_bytes(8192, DType::Bf16),
-            4,
-            Schedule::Auto,
-            CROSS
-        ),
-        (2, LARGE_GRID)
-    );
-    assert_eq!(
-        pick(
-            65536 * 4,
-            wire_bytes(65536, DType::F32),
-            4,
-            Schedule::Auto,
-            CROSS
-        ),
-        (3, LARGE_GRID)
-    );
-    assert_eq!(
-        pick(
-            65536 * 4,
-            wire_bytes(65536, DType::Bf16),
-            4,
-            Schedule::Auto,
-            CROSS
-        ),
-        (2, LARGE_GRID)
-    );
-    assert_eq!(
-        pick(
-            65536 * 4,
-            wire_bytes(65536, DType::Fp8),
-            4,
-            Schedule::Auto,
-            CROSS
-        ),
-        (2, LARGE_GRID)
-    );
-    assert_eq!(
-        pick(
-            131072 * 4,
-            wire_bytes(131072, DType::Bf16),
-            4,
-            Schedule::Auto,
-            CROSS
-        ),
-        (3, LARGE_GRID)
-    );
-    assert_eq!(
-        pick(
-            131072 * 4,
-            wire_bytes(131072, DType::Fp8),
-            4,
-            Schedule::Auto,
-            CROSS
-        ),
-        (2, LARGE_GRID)
-    );
-    assert_eq!(
-        pick(
-            262144 * 4,
-            wire_bytes(262144, DType::Fp8),
-            4,
-            Schedule::Auto,
-            CROSS
-        ),
-        (3, LARGE_GRID)
-    );
+    for (elems, wire, sched) in [
+        (8192, DType::Bf16, 2),
+        (65536, DType::F32, 3),
+        (65536, DType::Bf16, 2),
+        (65536, DType::Fp8, 2),
+        (131072, DType::Bf16, 3),
+        (131072, DType::Fp8, 2),
+        (262144, DType::Fp8, 3),
+    ] {
+        assert_eq!(
+            pick(elems * 4, wire_bytes(elems, wire), 4, Schedule::Auto, CROSS),
+            (sched, LARGE_GRID),
+            "elems={elems} wire={wire:?}"
+        );
+    }
 }
