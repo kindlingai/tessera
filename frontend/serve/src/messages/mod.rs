@@ -5,7 +5,7 @@ mod messages_test;
 
 use crate::http::{Body, Request, Response};
 use crate::wire::next_id;
-use crate::{Model, Slot};
+use crate::{Model, Slot, thinking_budget};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
@@ -187,7 +187,7 @@ struct Input {
     stop_sequences: Vec<String>,
     #[serde(default)]
     stream: bool,
-    #[serde(default, deserialize_with = "crate::thinking_budget")]
+    #[serde(default, deserialize_with = "thinking_budget")]
     thinking_budget: Option<u32>,
 }
 

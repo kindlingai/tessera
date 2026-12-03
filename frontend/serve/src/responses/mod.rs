@@ -7,7 +7,7 @@ mod stream;
 use crate::answer::{ask, budget, force_prefix, sampling};
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
-use crate::{Model, Slot, with_model};
+use crate::{Model, Slot, thinking_budget, with_model};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -158,7 +158,7 @@ struct Create {
     parallel_tool_calls: Option<bool>,
     #[serde(default)]
     max_output_tokens: Option<usize>,
-    #[serde(default, deserialize_with = "crate::thinking_budget")]
+    #[serde(default, deserialize_with = "thinking_budget")]
     thinking_budget: Option<u32>,
     #[serde(default)]
     temperature: Option<f32>,
