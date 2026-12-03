@@ -224,6 +224,23 @@ impl Model {
         }
     }
 
+    /// Plans the launch with every bounded dimension at its bound.
+    pub fn plan_largest(&mut self) -> Result<(), Error> {
+        let Executor::Planned(p) = &mut self.executor else {
+            return Ok(());
+        };
+        let g = &self.graph;
+        let mut sizes = Vec::with_capacity(self.bounded.len());
+        for d in &g.dims {
+            if let Size::Bounded(most) = d.size {
+                sizes.push((d.name, most));
+            }
+        }
+        let (plan, _) = p.plans.upto(g, 0, &sizes, &self.buckets, &p.device)?;
+        p.runner.replan(plan)?;
+        Ok(())
+    }
+
     /// One launch of the forward entry: every output, in order.
     pub fn run(&mut self, inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
         let g = &self.graph;

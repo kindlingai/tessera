@@ -76,8 +76,13 @@ where
             pins,
             ..Recipe::default()
         };
-        let model = Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default());
-        Ok((model.map_err(|e| e.to_string())?, meta))
+        let opened = Model::open_loaded(graph, &recipe, &settings, &weights, &Progress::default());
+        let mut model = opened.map_err(|e| e.to_string())?;
+        // Sizing counts the largest launch's buffers now.
+        if tessera_engine::sizer::counting() {
+            model.plan_largest().map_err(|e| e.to_string())?;
+        }
+        Ok((model, meta))
     });
     std::thread::Builder::new()
         .name(thread_name.into())
