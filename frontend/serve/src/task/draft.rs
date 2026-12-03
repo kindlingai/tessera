@@ -2,7 +2,7 @@
 
 use super::generate::{
     VISION_PATH, apply_host_tier, attach_kv, chat, check_lowering, config_with_vision, guides,
-    lowering, open_vision, ready_ranks, repack_target, user_rules, wants_paged,
+    lowering, open_towers, ready_ranks, repack_target, user_rules, wants_paged,
 };
 use super::intake::Feed;
 use super::tune::{Asked, Served, Tuner};
@@ -204,8 +204,8 @@ pub(super) fn front(
         Some(mode) => Steer::Unguided(mode),
         None => Steer::Guided(guides(load, engine, &target.tokenizer, &target.stop)?),
     };
-    let chat = chat(target.chat.as_ref())?;
-    let vision = open_vision(load.options, target.vision, settings)?;
+    let chat = chat(target.chat.as_ref(), load.options.default_effort.as_deref())?;
+    let (vision, audio) = open_towers(load.options, target.vision, target.audio, settings)?;
     Ok(Generate {
         tokenizer: target.tokenizer,
         template: chat.template,
@@ -214,6 +214,7 @@ pub(super) fn front(
         steer,
         sampling: true,
         vision,
+        audio,
     })
 }
 
@@ -279,11 +280,10 @@ pub(super) fn open_drafter(
     settings: &Settings,
 ) -> Result<Drafter, String> {
     let base = Recipe {
-        pins: super::generate::draft_kv_pin(o, pair.pins.clone()),
         sums: o.lower.as_ref().map(|r| r.sums.clone()).unwrap_or_default(),
         ..Recipe::default()
     };
-    let recipe = super::generate::dtyped(o, base);
+    let recipe = super::generate::draft_recipe(o, pair.pins.clone(), base);
     phase(&o.progress, "dflash", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
             match links {

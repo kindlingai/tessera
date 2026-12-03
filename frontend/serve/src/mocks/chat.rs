@@ -20,21 +20,37 @@ const GLM53_TEMPLATE: &str = concat!(
     "{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}"
 );
 
-/// GLM-5.3 chat template with multimodal sentinel fallback and built-in parser.
-pub(crate) struct Glm53Chat {
+/// Inkling-2's layout: the effort level, then each turn's text.
+const INKLING2_TEMPLATE: &str = r#"{%- set e = reasoning_effort if reasoning_effort is defined else 0.9 -%}
+{{ {"none": 0, "low": 0.2}[e] if e is string else e }}{% for m in messages %} {{ m.content }}{% endfor %}
+{%- if false %}<|content_invoke_tool_json|>{% endif %}"#;
+
+/// A template, its reply parser and GLM image marks.
+pub(crate) struct TemplateChat {
     template: Template,
     response: ResponseParser,
 }
 
-impl Glm53Chat {
-    pub(crate) fn new() -> Self {
-        let template = Template::new(GLM53_TEMPLATE.into()).unwrap();
-        let response = ResponseParser::builtin(&template).unwrap().unwrap();
+impl TemplateChat {
+    fn new(source: &str, own: Option<ResponseParser>) -> Self {
+        let template = Some(Template::new(source.into()).unwrap());
+        let chat = tessera_chat::Chat::with_parser(template, own).unwrap();
+        let (template, response) = (chat.template.unwrap(), chat.response.unwrap());
         Self { template, response }
+    }
+
+    pub(crate) fn glm53() -> Self {
+        Self::new(GLM53_TEMPLATE, None)
+    }
+
+    /// Inkling-2 with its own `response_template`. It has no `thinking_off`.
+    pub(crate) fn inkling2() -> Self {
+        let own = include_str!("../../../chat/tests/inkling2_tokenizer_config.json");
+        Self::new(INKLING2_TEMPLATE, ResponseParser::from_config(own).unwrap())
     }
 }
 
-impl Chat for Glm53Chat {
+impl Chat for TemplateChat {
     fn render(&self, messages: &[Message], think: bool) -> Result<String, Error> {
         Ok(self.template.render(messages, think)?)
     }

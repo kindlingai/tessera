@@ -156,12 +156,30 @@ pub struct DecoderVision {
     pub max_merged: usize,
 }
 
+impl DecoderVision {
+    /// Parses `[height, width]` bounds from `config.json`.
+    pub fn parse_image_hw(json: &str) -> [usize; 2] {
+        let r: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        let g = |i, k, d| {
+            r["image_size"][i]
+                .as_u64()
+                .or_else(|| r[k].as_u64())
+                .unwrap_or(d) as usize
+        };
+        [
+            g(0, "virtual_canvas_height", 2048),
+            g(1, "virtual_canvas_width", 1664),
+        ]
+    }
+}
+
 /// Vision tower graph, weights, pins, and optional newline.
 pub struct LoadedVision {
     pub graph: Graph,
     pub weights: Vec<Weight>,
     pub pins: Pins,
     pub newline: Option<Vec<f32>>,
+    pub pos_embed: Option<Vec<f32>>,
 }
 
 /// One registered multimodal vision tower weight loader.
@@ -201,6 +219,21 @@ pub fn load_vision(vis: &DecoderVision) -> Result<LoadedVision, Failure> {
     (loader.load)(vis)
 }
 
+/// Audio encoder descriptor paired with a speech-to-text decoder bundle.
+#[derive(Clone, Debug)]
+pub struct DecoderAudio {
+    pub dir: std::path::PathBuf,
+    pub manifest: Option<String>,
+    pub json: String,
+    pub audio_token: u32,
+    pub d_model: usize,
+    pub n_window: usize,
+    pub n_window_infer: usize,
+    pub max_frames: usize,
+}
+
+pub use family::qwen3_asr::load_audio;
+
 pub struct Bundle {
     pub graph: Graph,
     pub weights: Weights,
@@ -216,6 +249,8 @@ pub struct Bundle {
     pub ple: Option<PleConfig>,
     /// Loaded vision tower for multimodal chat models.
     pub vision: Option<DecoderVision>,
+    /// Loaded audio encoder for speech-to-text models.
+    pub audio: Option<DecoderAudio>,
 }
 
 /// `tokenizer_config.json` text and its folder.
@@ -241,6 +276,7 @@ impl ChatConfig {
 pub struct Overrides {
     files: serde_json::Map<String, serde_json::Value>,
     trust_template: bool,
+    device_embed: bool,
     vision_path: Option<PathBuf>,
 }
 
@@ -249,6 +285,7 @@ impl Overrides {
         Self {
             files,
             trust_template: false,
+            device_embed: false,
             vision_path: None,
         }
     }
@@ -256,6 +293,11 @@ impl Overrides {
     /// Allows an unverified GGUF chat template to load.
     pub fn trust_template(&mut self) {
         self.trust_template = true;
+    }
+
+    /// Keeps untied token embeddings on device.
+    pub fn device_embed(&mut self) {
+        self.device_embed = true;
     }
 
     /// Sets an explicit sidecar vision checkpoint path override.
@@ -270,6 +312,10 @@ impl Overrides {
 
     pub(crate) fn trusts_template(&self) -> bool {
         self.trust_template
+    }
+
+    pub(crate) fn uses_device_embed(&self) -> bool {
+        self.device_embed
     }
 
     /// Overridden chat template from `tokenizer_config.json`, if set.
@@ -303,6 +349,7 @@ impl Overrides {
         Self {
             files,
             trust_template: self.trust_template,
+            device_embed: self.device_embed,
             vision_path: self.vision_path.clone(),
         }
     }
@@ -745,11 +792,9 @@ pub fn load_tapped(
         Some(ple) => ple(&ask, &built.1)?,
         None => None,
     };
-    let vision = match arch.vision {
-        Some(vis) => vis(&ask)?,
-        None => None,
-    };
-    dressed(dir, built, Some(json), ple, vision, overrides)
+    let vision = arch.vision.map(|v| v(&ask)).transpose()?.flatten();
+    let audio = arch.audio.map(|a| a(&ask)).transpose()?.flatten();
+    dressed(dir, built, Some(json), ple, vision, audio, overrides)
 }
 
 /// Weights streamed one tensor at a time from an `Offer`.
@@ -840,7 +885,7 @@ pub fn load_module(
     let layers = layers.map_or(0, |d| d.size.max());
     let ask = module_ask(dir, sizes, user, overrides, &json, manifest);
     let built = held(&ask, graph, layers, &[])?;
-    dressed(dir, built, Some(json), None, None, overrides).map(Some)
+    dressed(dir, built, Some(json), None, None, None, overrides).map(Some)
 }
 
 /// `dir`'s whole-prompt graph, its weights and their forms.
@@ -863,9 +908,10 @@ fn dressed(
     config: Option<String>,
     ple: Option<PleConfig>,
     vision: Option<DecoderVision>,
+    audio: Option<DecoderAudio>,
     overrides: &Overrides,
 ) -> Result<Bundle, Box<dyn Error + Send + Sync>> {
-    let tokenizer = Hf::open(&dir.join("tokenizer.json"))?;
+    let tokenizer = Hf::open_dir(dir)?;
     let tok_cfg = overrides.merged("tokenizer_config.json", &dir.join("tokenizer_config.json"))?;
     let chat = ChatConfig {
         dir: dir.to_owned(),
@@ -895,5 +941,6 @@ fn dressed(
         config,
         ple,
         vision,
+        audio,
     })
 }

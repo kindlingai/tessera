@@ -14,8 +14,8 @@ use crate::{Kernel, KernelRef};
 use std::collections::HashMap;
 use tessera_graph::NodeId;
 
-/// Extra output `(len, form, packed_shape)` for `Emit::op`.
-pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]));
+/// Extra output `(len, form, packed_shape, target)` for `Emit::op`.
+pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<Val>);
 
 /// The ops written, and the values they use.
 #[derive(Default)]
@@ -187,39 +187,35 @@ impl<'a> Emit<'a> {
         self.out.counters = self.out.counters.max(d.counters);
         let scratch = (d.scratch > 0)
             .then(|| self.value(d.scratch, Home::Temp, zone, form::F32_FORM, (0, [0; 4])));
-        if let Some(write) = target {
-            self.out.ops.push(Op {
-                kernel: d.kernel,
-                rule,
-                site: site.map(str::to_string),
-                reads,
-                write,
-                also: scratch.into_iter().collect(),
-                counters: d.counters,
-                covers: covers.to_vec(),
-                zone,
-            });
-            return (write, Vec::new());
-        }
-        // Printing kernels is slow, so shared ones alone are keyed.
-        let key = (d.kernel.shared() && also_specs.is_empty() && d.scratch == 0 && d.counters == 0)
-            .then(|| (format!("{:?}", d.kernel), reads.clone()));
-        if let Some(same) = key.as_ref().and_then(|k| self.shared.get(k)) {
-            return (*same, Vec::new());
-        }
-        let same_in = !d.kernel.overwrites()
-            || reads
-                .first()
-                .is_some_and(|r| self.out.values[r.0 as usize].form.name() == form.name());
-        let native = (!form.narrow() || d.kernel.emits_at(0, form)) && same_in;
-        let out_form = if native { form } else { form::F32_FORM };
-        let write = self.value(d.len, Home::Temp, zone, out_form, shape);
+        let (write, native, key) = if let Some(write) = target {
+            (write, true, None)
+        } else {
+            // Printing kernels is slow, so shared ones alone are keyed.
+            let key =
+                (d.kernel.shared() && also_specs.is_empty() && d.scratch == 0 && d.counters == 0)
+                    .then(|| (format!("{:?}", d.kernel), reads.clone()));
+            if let Some(same) = key.as_ref().and_then(|k| self.shared.get(k)) {
+                return (*same, Vec::new());
+            }
+            let same_in = !d.kernel.overwrites()
+                || reads
+                    .first()
+                    .is_some_and(|r| self.out.values[r.0 as usize].form.name() == form.name());
+            let native = (!form.narrow() || d.kernel.emits_at(0, form)) && same_in;
+            let out_form = if native { form } else { form::F32_FORM };
+            let write = self.value(d.len, Home::Temp, zone, out_form, shape);
+            (write, native, key)
+        };
         let mut also = Vec::with_capacity(also_specs.len() + usize::from(scratch.is_some()));
         let mut also_native = Vec::with_capacity(also_specs.len());
-        for (k, &(len, extra_form, extra_shape)) in also_specs.iter().enumerate() {
-            let ok = !extra_form.narrow() || d.kernel.emits_at(k + 1, extra_form);
+        for (k, &(len, extra_form, extra_shape, extra_target)) in also_specs.iter().enumerate() {
+            let ok = extra_target.is_some()
+                || !extra_form.narrow()
+                || d.kernel.emits_at(k + 1, extra_form);
             let stored = if ok { extra_form } else { form::F32_FORM };
-            also.push(self.value(len, Home::Temp, zone, stored, extra_shape));
+            let val = extra_target
+                .unwrap_or_else(|| self.value(len, Home::Temp, zone, stored, extra_shape));
+            also.push(val);
             also_native.push((ok, extra_form));
         }
         let mut op_also = also.clone();
@@ -266,13 +262,7 @@ impl<'a> Emit<'a> {
                 let (all_buf, kept_form) = match &node.term {
                     crate::Term::Op(tessera_graph::Op::GroupIndex(_)) => {
                         let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
-                        let qf = tree.node(node.args[0]).form;
-                        let kf = if qf.name() == "bf16" {
-                            form::BF16_FORM
-                        } else {
-                            form::F32_FORM
-                        };
-                        (sh, kf)
+                        (sh, tree.group_cache_form(node.args[0]))
                     }
                     _ => (node.shape.clone(), node.form),
                 };
@@ -292,25 +282,17 @@ impl<'a> Emit<'a> {
                     context
                 };
                 let alloc = split.is_none().then_some(tree.kept_alloc_rows).flatten();
-                let (rows, pool_pages) = match (layout.page(), cap, alloc) {
-                    (Some(page), Some(cap), alloc) => {
-                        let max_pages = cap.max(min_rows).div_ceil(page);
-                        let pages = match alloc {
-                            Some(a) => a.max(page).div_ceil(page).min(max_pages),
-                            None => max_pages,
+                let (rows, pool_pages) = match layout.page() {
+                    Some(page) => {
+                        let max_pages = match cap {
+                            Some(cap) => cap.max(min_rows).div_ceil(page),
+                            None => layout.rows(all[0], context) / page,
                         };
+                        let pages =
+                            alloc.map_or(max_pages, |a| a.max(page).div_ceil(page).min(max_pages));
                         (pages * page, pages)
                     }
-                    (Some(page), None, alloc) => {
-                        let max_rows = layout.rows(all[0], context);
-                        let max_pages = max_rows / page;
-                        let pages = match alloc {
-                            Some(a) => a.max(page).div_ceil(page).min(max_pages),
-                            None => max_pages,
-                        };
-                        (pages * page, pages)
-                    }
-                    (None, _, _) => (layout.rows(all[0], context), 0),
+                    None => (layout.rows(all[0], context), 0),
                 };
                 let room = rows * width;
                 let entries = kept::entries(layout, all[0], context);

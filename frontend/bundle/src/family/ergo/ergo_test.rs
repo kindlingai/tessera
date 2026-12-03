@@ -1,8 +1,11 @@
-use super::{ErgoOffer, parse_config, rules};
+use super::{ErgoOffer, host_embed, parse_config, ple, rules};
+use crate::arch::Ask;
 use crate::family::mla::has_rotated_experts;
 use crate::names::resolve;
+use crate::{Overrides, Weights};
 use std::collections::HashMap;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
+use tessera_engine::PleStore;
 use tessera_engine::ergo::{Config, program, program_rotated, stepper, stepper_rotated};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
@@ -261,4 +264,38 @@ fn offer_resolves_and_transforms() {
             assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         }
     }
+}
+
+#[test]
+fn host_embed_table() {
+    let dir = tessera_testkit::scratch(&format!("{}-ergo-ple", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vals: Vec<f32> = (0..32).map(|i| i as f32 * 0.25).collect();
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let hdr = format!(
+        r#"{{"tok_embeddings.weight":{{"dtype":"F32","shape":[4,8],"data_offsets":[0,{}]}}}}"#,
+        bytes.len()
+    );
+    let mut raw = (hdr.len() as u64).to_le_bytes().to_vec();
+    raw.extend_from_slice(hdr.as_bytes());
+    raw.extend_from_slice(&bytes);
+    std::fs::write(dir.join("model.safetensors"), raw).unwrap();
+    let mut c = Config::ergo_small();
+    (c.stack.vocab, c.stack.hidden) = (4, 8);
+    let ple_cfg = host_embed(&dir, None, &[], &c).unwrap().unwrap();
+    let row = PleStore::open(ple_cfg)
+        .unwrap()
+        .fill_tokens(&[2], 1)
+        .unwrap();
+    assert_eq!(row.floats().unwrap(), &vals[16..24]);
+    let json = r#"{"hidden_size":8,"vocab_size":4,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":4,"local_attention_window":4,"tie_word_embeddings":false}"#;
+    let (empty, mut ov) = (Weights::Held(Vec::new()), Overrides::default());
+    let ask_ple = |o: &Overrides| ple(&Ask::plain(&dir, [1, 8], o, json), &empty).unwrap();
+    assert!(ask_ple(&ov).is_some());
+    ov.device_embed();
+    assert!(ov.under("sub").uses_device_embed() && ask_ple(&ov).is_none());
+    c.tied = true;
+    assert!(host_embed(&dir, None, &[], &c).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(dir);
 }

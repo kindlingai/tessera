@@ -124,6 +124,8 @@ pub struct Tree<'a> {
     pub(crate) sizes: Vec<(DimName, u64)>,
     /// Where kept rows lie.
     pub kept: &'static dyn Layout,
+    /// Pinned storage form for kept KV caches.
+    pub kept_form: &'static dyn Load,
     /// Shared paged KV row capacity across all slots.
     pub kept_rows: Option<usize>,
     /// Current physical paged KV rows when growing dynamically.
@@ -418,6 +420,7 @@ impl<'a> Tree<'a> {
             ports: Vec::new(),
             sizes: sizes.to_vec(),
             kept,
+            kept_form: pins.kept,
             kept_rows: None,
             kept_alloc_rows: None,
             index_rows: None,
@@ -791,6 +794,16 @@ impl<'a> Tree<'a> {
     pub(crate) fn joins(&self, t: T) -> bool {
         let map = matches!(&self.node(t).term, Term::Stage(s) if map_stage(s).is_some());
         map && !self.root(t) && !self.closes_turn(t)
+    }
+
+    /// Map stage read twice by one square.
+    pub fn joins_square(&self, t: T) -> bool {
+        let map = matches!(&self.node(t).term, Term::Stage(s) if map_stage(s).is_some());
+        map && !self.leaf(t)
+            && !self.appends(t)
+            && !self.is_output[t.0 as usize]
+            && self.readers[t.0 as usize] == 2
+            && !self.closes_turn(t)
     }
 
     /// Region outputs a rule in `rules` covers become roots.

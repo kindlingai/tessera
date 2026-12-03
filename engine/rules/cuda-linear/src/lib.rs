@@ -3,7 +3,11 @@
 #[cfg(test)]
 mod bounds_test;
 mod fp8_g128;
+mod gemv_mxfp8;
+mod mxfp8_decode;
 mod mxfp8_k32;
+mod mxfp8_narrow;
+mod mxfp8_prefill;
 
 use tessera_device::module_text as kernel_text;
 use tessera_graph::Op;

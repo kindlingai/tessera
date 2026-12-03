@@ -4,9 +4,7 @@ use crate::arch::{Arch, Ask, Built, Spot, arch, parse_keys};
 use crate::family::qwen3_vl::{image_token_id_from, pixel_bounds};
 use crate::names::{Rule, repo};
 use crate::parts::{Cut, Part, from_offer};
-use crate::{
-    DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
-};
+use crate::{DecoderVision, LoadedVision, Overrides, Stream, Weights, numbered, pins};
 use std::error::Error;
 use std::path::Path;
 use tessera_checkpoint::{Offer, Shards, exlr8};
@@ -69,22 +67,15 @@ pub(crate) fn host_embed_named(
         return Ok(None);
     }
     let shape_ok = |s: &[usize]| s.len() == 2 && want.is_none_or(|w| s == w);
+    let direct = |p, o, f, s: &[usize]| PleConfig::direct(p, o, f, s[0], s[1], EMBED_CACHE_ROWS);
     if exlr8::is_release(dir) {
         let release = exlr8::open_manifest(dir, manifest)?;
         for stem in stems {
-            let name = format!("{stem}.weight");
-            if let Some(span) = release.raw_location(&name)?
-                && shape_ok(&span.shape)
-                && let Some(fmt) = direct_format(&span.dtype)
+            if let Some(sp) = release.raw_location(&format!("{stem}.weight"))?
+                && shape_ok(&sp.shape)
+                && let Some(fmt) = direct_format(&sp.dtype)
             {
-                return Ok(Some(PleConfig::direct(
-                    span.path,
-                    span.offset,
-                    fmt,
-                    span.shape[0],
-                    span.shape[1],
-                    EMBED_CACHE_ROWS,
-                )));
+                return Ok(Some(direct(sp.path, sp.offset, fmt, &sp.shape)));
             }
         }
         return Ok(None);
@@ -93,19 +84,11 @@ pub(crate) fn host_embed_named(
     for stem in stems {
         let name = format!("{stem}.weight");
         if let Some((path, offset, _)) = shards.location(&name)
-            && let Some(dtype) = shards.dtype(&name)
-            && let Some(fmt) = direct_format(dtype)
+            && let Some(fmt) = shards.dtype(&name).and_then(direct_format)
             && let Some(shape) = shards.shape(&name)
             && shape_ok(shape)
         {
-            return Ok(Some(PleConfig::direct(
-                path.to_path_buf(),
-                offset,
-                fmt,
-                shape[0],
-                shape[1],
-                EMBED_CACHE_ROWS,
-            )));
+            return Ok(Some(direct(path.to_path_buf(), offset, fmt, shape)));
         }
     }
     Ok(None)
@@ -125,12 +108,10 @@ pub(crate) fn host_embed_dir(
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     let mut c = config(ask.dir, ask.sizes, ask.overrides)?;
-    c.stack.steps = ask.steps;
-    c.stack.taps = ask.taps.to_vec();
-    if vision(ask)?.is_some() {
-        c.multimodal = true;
-    }
-    let graph = match host_embed_dir(ask.dir, ask.manifest, ask.user, c.tied)? {
+    (c.stack.steps, c.stack.taps) = (ask.steps, ask.taps.to_vec());
+    c.multimodal |= vision(ask)?.is_some();
+    let off = c.tied || ask.overrides.uses_device_embed();
+    let graph = match host_embed_dir(ask.dir, ask.manifest, ask.user, off)? {
         Some(_) => stepper_host_embed(&c),
         None => stepper(&c),
     };
@@ -146,8 +127,8 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
 }
 
 fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
-    let c = config(ask.dir, ask.sizes, ask.overrides)?;
-    host_embed_dir(ask.dir, ask.manifest, ask.user, c.tied)
+    let off = ask.overrides.uses_device_embed() || config(ask.dir, ask.sizes, ask.overrides)?.tied;
+    host_embed_dir(ask.dir, ask.manifest, ask.user, off)
 }
 
 /// Describes the Qwen3.5 vision tower when present for `ask`.
@@ -182,22 +163,17 @@ crate::vision!("qwen35", load_vision);
 pub(crate) fn load_vision(vis: &DecoderVision) -> Result<LoadedVision> {
     let vcfg = parse_keys(&vis.json, |k| VisionConfig::read(k, vis.max_merged as u64))?
         .ok_or("missing vision_config in config.json")?;
-    let mut overrides = Overrides::default();
-    if let Some(path) = &vis.vision_path {
-        overrides.set_vision_path(path.clone());
-    }
-    let (_, offer) = vision_offer(&vis.dir, vis.manifest.as_deref(), &overrides)?
-        .ok_or("missing Qwen3.5 vision weights in checkpoint")?;
     let graph = vision_program::<Linear>(&vcfg);
     let rules = repo("qwen3_vl").expect("the repository has Qwen3-VL vision rules");
-    let (raw, pins) = pull_raw(&graph, offer.as_ref(), vcfg.depth, &[&rules], &|_| None)?;
-    let weights = raw.into_iter().map(Loaded::into_weight).collect();
-    Ok(LoadedVision {
+    let (loaded, _) = crate::family::pull_vision(
+        vis,
+        &VISION_SIDECARS,
+        VISION_PATCH,
         graph,
-        weights,
-        pins,
-        newline: None,
-    })
+        vcfg.depth,
+        &rules,
+    )?;
+    Ok(loaded)
 }
 
 fn forward(_: &Arch, ask: &Ask) -> Result<Built> {

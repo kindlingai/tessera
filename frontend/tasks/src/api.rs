@@ -230,8 +230,22 @@ pub trait Generator: Send + Sync {
         true
     }
 
+    /// Encodes 16 kHz mono PCM and expands placeholder tokens.
+    fn prepare_audio(
+        &self,
+        _prompt: Vec<u32>,
+        _pcm_16k: &[f32],
+    ) -> Result<(Vec<u32>, VisualPrompt), Error> {
+        Err("this model has no audio encoder".into())
+    }
+
     /// Vision tower identifier advertised on `/v1/models`, when attached.
     fn vision_model(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Audio encoder identifier advertised on `/v1/models`, when attached.
+    fn audio_model(&self) -> Option<&'static str> {
         None
     }
 }
@@ -435,6 +449,8 @@ pub struct Model {
     pub info: Info,
     pub tokens: Arc<dyn Tokens>,
     pub chat: Option<Arc<dyn Chat>>,
+    /// The served `--default-reasoning-effort`.
+    pub default_effort: Option<String>,
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,

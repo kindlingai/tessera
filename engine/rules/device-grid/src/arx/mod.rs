@@ -203,10 +203,6 @@ where
             .u64(self.timeout_ticks);
     }
 
-    fn finish_args(&self, args: &mut KernelArgs) {
-        self.finish_args_with(args, self.mem.lanes);
-    }
-
     fn grid(&self, blocks: u32, full: u32) -> u32 {
         let cap = if self.ctx.active_lane() != 0 {
             (self.ctx.platform().units as u32 / 6).clamp(4, 8)
@@ -301,7 +297,7 @@ where
             _ => ranks * 8,
         };
         let aligned = (from & 15) == 0 && (to & 15) == 0;
-        let two_shot = self.mem.mesh
+        let two_shot = (self.mem.mesh || ranks == 4)
             && aligned
             && wire_bytes(wire, len) > self.two_shot_bytes
             && len.is_multiple_of(align);
@@ -385,7 +381,7 @@ where
         let part_align = pipe_align(wire);
         let aligned = (from & 15) == 0 && (to & 15) == 0;
         let fits = !self.broken
-            && self.mem.mesh
+            && (self.mem.mesh || ranks == 4)
             && aligned
             && len > 0
             && start == self.mem.rank as usize * len
@@ -394,20 +390,31 @@ where
         if !fits {
             return Ok(false);
         }
-        if total > send_fit(wire, ranks) {
-            return Ok(false);
-        }
-        let Ok(n) = u32::try_from(total) else {
+        let Ok(part_stride) = u32::try_from(len) else {
             return Ok(false);
         };
-        let mut args = self.base_args();
-        args.u64(from).u64(to).u32(n);
-        self.finish_args(&mut args);
-        let grid = self.grid(n.div_ceil(pipe_step(wire)), self.max_grid_cap);
-        let kernel = &self.rs[slot(wire)];
-        self.ctx.programmatic(false);
-        self.ctx
-            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        let max_part = ((send_fit(wire, ranks) / ranks) / part_align) * part_align;
+        if max_part == 0 {
+            return Ok(false);
+        }
+        let mut off = 0usize;
+        while off < len {
+            let step = (len - off).min(max_part);
+            let off4 = (off * 4) as u64;
+            let mut args = self.base_args();
+            args.u64(from + off4)
+                .u64(to + off4)
+                .u32(part_stride)
+                .u32(step as u32);
+            self.finish_args_with(&mut args, self.mem.lanes);
+            let elems = (step * ranks) as u32;
+            let grid = self.grid(elems.div_ceil(pipe_step(wire)), self.max_grid_cap);
+            let kernel = &self.rs[slot(wire)];
+            self.ctx.programmatic(false);
+            self.ctx
+                .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+            off += step;
+        }
         Ok(true)
     }
 
@@ -433,7 +440,7 @@ where
         };
         let part_align = pipe_align(wire);
         let aligned = (from & 15) == 0 && (to & 15) == 0;
-        let pipelined = self.mem.mesh
+        let pipelined = (self.mem.mesh || ranks == 4)
             && aligned
             && part.is_multiple_of(part_align)
             && wire_bytes(wire, total) > PIPE_GATHER_BYTES;

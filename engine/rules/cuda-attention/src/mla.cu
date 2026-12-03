@@ -817,7 +817,7 @@ static __device__ __forceinline__ void gqa_stage_vec(const void* ptr, u64 rb, u3
             u32 h0 = 0u, h1 = 0u;
             if (valid) {
                 float4 r = *reinterpret_cast<const float4*>(static_cast<const float*>(ptr) + rb + u64(q4) * 4ull);
-                h0 = mma::f32x2_to_f16x2(r.x, r.y); h1 = mma::f32x2_to_f16x2(r.z, r.w);
+                h0 = attn_pack2<true>(r.x, r.y); h1 = attn_pack2<true>(r.z, r.w);
             }
             *reinterpret_cast<uint2*>(dst + q4 * 2u) = make_uint2(h0, h1);
         }
@@ -831,7 +831,8 @@ static __device__ __forceinline__ void gqa_attend_body(
     u32 context, u32 heads, u32 kv_heads, u32 before, u32 after, u32 splits,
     const u32* page_table, u32 page_shift, u32 has_sinks, const void* k_host, const void* v_host,
     gqa_smem& sm) {
-    constexpr bool USE_BF16 = (KV_FMT == 1u);
+    constexpr bool USE_BF16 = (KV_FMT >= 1u);
+    constexpr bool ASYNC_KV = (KV_FMT == 1u);
     u32 tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, g = lane >> 2, t = lane & 3u;
     u32 gqa = heads / kv_heads, nh = (gqa < 16u) ? gqa : 16u, per_kv = (gqa + 15u) >> 4;
     u32 r_tile = (KV_FMT != 2u && gqa <= 8u) ? ((16u / gqa < rows) ? (16u / gqa) : rows) : 1u;
@@ -915,7 +916,7 @@ static __device__ __forceinline__ void gqa_attend_body(
                 : 0ull;
             gqa_stage_vec<KV_FMT>(is_host ? k_host : k_ptr, kb, lane8, valid, is_host, sm.k[tk]);
             gqa_stage_vec<KV_FMT>(is_host ? v_host : v_ptr, kb, lane8, valid, is_host, sm.v[tk]);
-            if constexpr (USE_BF16) attn_cp_wait1();
+            if constexpr (ASYNC_KV) attn_cp_wait1();
             prim::block_sync();
             attn_qk_tile<2u, 68u, USE_BF16>(sm.q, sm.k, sm.red, warp, g, t);
             prim::block_sync();
@@ -927,7 +928,7 @@ static __device__ __forceinline__ void gqa_attend_body(
                 u32 vmask = (hi > lo) ? (((1u << (hi - lo)) - 1u) << lo) : 0u;
                 attn_softmax_row<USE_BF16>(sm.red, vmask, tid, scale, sm.m, sm.l, sm.corr, sm.p16);
             }
-            if constexpr (USE_BF16) attn_cp_wait0();
+            if constexpr (ASYNC_KV) attn_cp_wait0();
             prim::block_sync();
             attn_pv_tile<4u, 136u, USE_BF16>(o, sm.p16, sm.corr, v16, d_base, g, t);
             if (j0 + 16u < p_end) prim::block_sync();
@@ -962,7 +963,6 @@ static __device__ __forceinline__ void gqa_attend_body(
 GQA_DEF(tessera_gqa_attend_fp8, u8, 0u)
 GQA_DEF(tessera_gqa_attend_bf16, u16, 1u)
 GQA_DEF(tessera_gqa_attend_f32, float, 2u)
-
 // Warp-level reduction of split-K GQA partials for head_dim 128.
 #ifndef GQA_REDUCE_THREADS
 #define GQA_REDUCE_THREADS 128
@@ -977,22 +977,24 @@ extern "C" __global__ __launch_bounds__(GQA_REDUCE_THREADS, GQA_REDUCE_MIN_BLOCK
     u32 list = blockIdx.x * (GQA_REDUCE_THREADS / 32u) + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
     if (list >= lists) return;
     const float* base = part + u64(list) * splits * 132ull;
-    float my_m = (lane < splits) ? base[u64(lane) * 132ull + 128ull] : attn_neg_inf();
-    float my_l = (lane < splits) ? base[u64(lane) * 132ull + 129ull] : 0.0f;
-    float best = (my_l > 0.0f) ? my_m : attn_neg_inf();
-#pragma unroll
+    float best = attn_neg_inf(), denom = 0.0f;
+    for (u32 s = lane; s < splits; s += 32u)
+        if (base[u64(s) * 132ull + 129ull] > 0.0f) best = fmaxf(best, base[u64(s) * 132ull + 128ull]);
     for (u32 off = 16u; off > 0u; off >>= 1) best = fmaxf(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
-    float my_w = (lane < splits && my_l > 0.0f) ? __expf(my_m - best) : 0.0f, denom = my_l * my_w;
-#pragma unroll
+    for (u32 s = lane; s < splits; s += 32u) {
+        float ml = base[u64(s) * 132ull + 129ull];
+        if (ml > 0.0f) denom += ml * __expf(base[u64(s) * 132ull + 128ull] - best);
+    }
     for (u32 off = 16u; off > 0u; off >>= 1) denom += __shfl_xor_sync(0xFFFFFFFFu, denom, off);
     float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
     u32 d4 = lane << 2;
-    for (u32 s = 0u; s < splits; s++) {
-        float w = __shfl_sync(0xFFFFFFFFu, my_w, s);
-        if (w > 0.0f) attn_fma4(sum, base + u64(s) * 132ull + d4, w);
+    for (u32 s0 = 0u; s0 < splits; s0 += 32u) {
+        u32 s = s0 + lane, n = (splits - s0 < 32u) ? (splits - s0) : 32u;
+        float ml = (s < splits) ? base[u64(s) * 132ull + 129ull] : 0.0f;
+        float my_w = (ml > 0.0f) ? __expf(base[u64(s) * 132ull + 128ull] - best) : 0.0f;
+        for (u32 i = 0u; i < n; i++) { float w = __shfl_sync(0xFFFFFFFFu, my_w, i); if (w > 0.0f) attn_fma4(sum, base + u64(s0 + i) * 132ull + d4, w); }
     }
     mma::store_y4(out + u64(list) * 128ull + d4, make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv));
 }
-
 #endif

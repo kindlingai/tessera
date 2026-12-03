@@ -5,6 +5,7 @@ mod knobs_test;
 mod mma;
 pub(crate) mod moe;
 mod moe_decode;
+mod moe_decode_plain;
 mod moe_prefill;
 mod moe_split;
 #[cfg(test)]
@@ -21,7 +22,6 @@ use tune::{DtrTune, PreSkTune};
 
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
-pub use reduce::TrellisReduce;
 pub(crate) use reduce::{TrellisPrep, TrellisRedEpi};
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_linear::Dense;
@@ -234,7 +234,11 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         };
         return Some(prep_fuse::plan_trellis_pre(tree, at, d, epi, cfg));
     }
-    if epi.mode != 0 {
+    let epi_code = tessera_device::epilogue::code(epi.mode);
+    if epi.mode != 0
+        && (tessera_device::epilogue::has_other(epi.mode)
+            || tessera_device::epilogue::rot_out(epi.mode))
+    {
         return None;
     }
     let ks = dtr_ks(m, n, k, tree, rule);
@@ -255,11 +259,18 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         bits: d.k2,
         book: d.book,
         turned,
-        y_bf16: d.y_bf16,
+        y_bf16: if epi.mode == 0 { d.y_bf16 } else { epi.y_bf16 },
         rocm: RocmSource(None),
         x_bf16: d.x_bf16,
+        epi: epi_code,
         form: d.form,
     };
+    Some(Ok(vec![trellis_mma_draft(d, mma)]))
+}
+
+/// Builds a fused split-K draft for `TrellisMma`.
+pub fn trellis_mma_draft(d: &Dense, mma: TrellisMma) -> Draft {
+    let (m, n, ks, tile) = (mma.m, mma.n, mma.ks, mma.tile);
     let reads = [d.x, d.w].into_iter().chain(d.turn.into_iter().flatten());
     let mut draft = Draft::new(mma, reads, m * n);
     if ks > 1 {
@@ -267,7 +278,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
             .scratch(ks * m * n)
             .counters((n / BLOCK) * m.div_ceil(tile));
     }
-    Some(Ok(vec![draft]))
+    draft
 }
 
 pub(crate) fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
@@ -299,11 +310,28 @@ pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {
     max_tiles(rows, count, bm) * (k / BLOCK) * (bm / 8) * 512
 }
 
-pub(crate) fn pre_smem(bm: usize, mx8: bool) -> usize {
-    match (mx8, bm) {
-        (true, 128) => 2 * 16 * 272 * 4 + 1536 * 4,
-        (true, _) => 2 * 8 * 272 * 4 + 2048 * 4,
-        (false, _) => ((bm / 8) * 512 * 4 + 2048 * 4).max(25088),
+pub(crate) fn pre_needs(bytes: usize) -> Needs {
+    Needs {
+        mxfp8_tile: true,
+        ..dtr_needs(bytes)
+    }
+}
+
+pub(crate) fn k2_l2_ok(bm: usize, min_blocks: Option<u32>) -> bool {
+    match (bm, min_blocks) {
+        (128, Some(b)) => b < 3,
+        (_, Some(b)) => b < 4,
+        _ => true,
+    }
+}
+
+pub(crate) fn pre_smem(bm: usize, mx8: bool, k2_l2: bool) -> usize {
+    match (mx8, k2_l2, bm) {
+        (true, true, 128) => 2 * 16 * 272 * 4,
+        (true, true, _) => 32 * 128 * 4 + 4 * 272 * 4 + 2 * 64 * 4,
+        (true, false, 128) => 2 * 16 * 272 * 4 + 1536 * 4,
+        (true, false, _) => 2 * 8 * 272 * 4 + 2048 * 4,
+        (false, _, _) => ((bm / 8) * 512 * 4 + 2048 * 4).max(25088),
     }
 }
 

@@ -209,7 +209,7 @@ pub(crate) fn slice_axis0(
     extents[0] = Extent::Fixed(count);
     let shape = extents.iter().map(Extent::most).collect();
     let (term, args) = if src.term == Term::Op(Op::Select(Select::Gather))
-        && tree.node(src.args[1]).shape == [whole]
+        && tree.node(src.args[1]).shape.first() == Some(&whole)
     {
         let cut_ids = slice_axis0(tree, src.args[1], first, count, sliced);
         (src.term, vec![src.args[0], cut_ids])
@@ -486,6 +486,16 @@ impl<'a> Tree<'a> {
         match self.kept_rings.get(index as usize).copied().flatten() {
             Some(ring) => Some((t, kept::RING, ring)),
             None => Some((t, self.kept, context)),
+        }
+    }
+
+    /// Storage form for `GroupIndex`'s compressed group cache.
+    pub fn group_cache_form(&self, q: T) -> &'static dyn Load {
+        match self.kept_form.name() {
+            "fp8" | "int4" => crate::form::FP8_FORM,
+            "bf16" => crate::form::BF16_FORM,
+            _ if self.node(q).form.name() == "bf16" => crate::form::BF16_FORM,
+            _ => F32_FORM,
         }
     }
 

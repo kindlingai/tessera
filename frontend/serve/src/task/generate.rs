@@ -16,7 +16,7 @@ use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Score, Tune};
-use tessera_tasks::{Generate, Guides, Job, Queued, Steer, VisionTower};
+use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
 use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
@@ -89,7 +89,7 @@ pub(super) fn apply_host_tier(
     recipe: &mut Recipe,
     multi_plain: bool,
 ) {
-    if !wants_host_tier(o, settings, multi_plain) {
+    if !wants_host_tier(o, settings, multi_plain) || tessera_engine::graph_stateful(graph) {
         return;
     }
     let Some(tokens) = o.kv_cache_tokens else {
@@ -216,12 +216,19 @@ pub(super) fn kv_pin(options: &Options, pins: Pins) -> Pins {
     }
 }
 
-/// Applies `--kv-dtype` to drafter pins, mapping `int4` to `fp8`.
-pub(super) fn draft_kv_pin(options: &Options, pins: Pins) -> Pins {
-    if options.kv_dtype.as_deref() == Some("int4") {
-        return pins.kept(tessera_engine::form::FP8_FORM);
+/// Builds a drafter recipe, keeping model-pinned BF16 KV.
+pub(super) fn draft_recipe(o: &Options, pins: Pins, mut base: Recipe) -> Recipe {
+    let keep = pins.kept.name() == "bf16";
+    base.pins = match o.kv_dtype.as_deref() {
+        Some("fp8" | "int4") if keep => pins,
+        Some("int4") => pins.kept(tessera_engine::form::FP8_FORM),
+        _ => kv_pin(o, pins),
+    };
+    let mut r = dtyped(o, base);
+    if keep {
+        tessera_engine::keep_bf16_kept(&mut r);
     }
-    kv_pin(options, pins)
+    r
 }
 
 /// Folds the recipe's dtype and shape rules, then the flags'.
@@ -519,11 +526,17 @@ pub(super) fn check_lowering(
 }
 
 /// The chat template and reply parser `config` declares.
-pub(super) fn chat(config: Option<&ChatConfig>) -> Result<Chat, String> {
-    match config {
-        Some(c) => Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string()),
-        None => Ok(Chat::default()),
+pub(super) fn chat(config: Option<&ChatConfig>, effort: Option<&str>) -> Result<Chat, String> {
+    let chat = match config {
+        Some(c) => Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string())?,
+        None => Chat::default(),
+    };
+    if let Some(effort) = effort {
+        let bad = format!("--default-reasoning-effort {effort}");
+        chat.check_effort(effort)
+            .map_err(|e| format!("{bad}: {e}"))?;
     }
+    Ok(chat)
 }
 
 /// Guides under `--guided`, sized by the engine's mask port.
@@ -735,21 +748,36 @@ pub(crate) fn config_with_vision(o: &Options, settings: &Settings) -> tessera_bu
     config
 }
 
-/// Opens the vision tower on rank 0 when present.
-pub(crate) fn open_vision(
+/// Opens a multimodal tower on rank 0 when present.
+fn open_tower<T, D>(
     o: &Options,
-    vision: Option<tessera_bundle::DecoderVision>,
+    desc: Option<D>,
+    label: &str,
+    open: impl FnOnce(D, Settings) -> Result<T, tessera_tasks::Error>,
     settings: &Settings,
-) -> Result<Option<Arc<VisionTower>>, String> {
+) -> Result<Option<Arc<T>>, String> {
     if o.ranks.follows() {
         return Ok(None);
     }
-    match vision {
-        Some(vis) => Ok(Some(Arc::new(phase(&o.progress, "vision tower", |_| {
-            VisionTower::open(vis, settings.clone()).map_err(|e| e.to_string())
-        })?))),
-        None => Ok(None),
-    }
+    let Some(d) = desc else { return Ok(None) };
+    let t = phase(&o.progress, label, |_| {
+        open(d, settings.clone()).map_err(|e| e.to_string())
+    })?;
+    Ok(Some(Arc::new(t)))
+}
+
+pub(crate) type Towers = (Option<Arc<VisionTower>>, Option<Arc<AudioTower>>);
+
+pub(crate) fn open_towers(
+    o: &Options,
+    v: Option<tessera_bundle::DecoderVision>,
+    a: Option<tessera_bundle::DecoderAudio>,
+    s: &Settings,
+) -> Result<Towers, String> {
+    Ok((
+        open_tower(o, v, "vision tower", VisionTower::open, s)?,
+        open_tower(o, a, "audio encoder", AudioTower::open, s)?,
+    ))
 }
 
 /// Loads the generator, fills the slot, then steps jobs.
@@ -803,8 +831,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         load.ready();
         return follow(&mut source, engine);
     }
-    let chat = chat(loaded.chat.as_ref())?;
-    let vision = open_vision(o, loaded.vision, &settings)?;
+    let chat = chat(loaded.chat.as_ref(), o.default_effort.as_deref())?;
+    let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
     let generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,
@@ -813,6 +841,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         stop: loaded.stop,
         sampling: true,
         vision,
+        audio,
     };
     let tuner = match load.on("--tune") {
         true => {

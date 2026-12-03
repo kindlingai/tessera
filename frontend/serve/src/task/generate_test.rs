@@ -1,4 +1,4 @@
-use super::generate::{Opened, check_lowering, kv_ready, lowering};
+use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering};
 use super::tune::reopen;
 use super::{Pick, pick};
 use crate::ranks::Ranks;
@@ -30,22 +30,20 @@ fn flags_pick_entries() {
     assert_eq!(o.max_batch_rows, Some(64));
     assert!(o.flag("--kv-dtype", "int4_g32".into()).is_none());
     assert!(o.flag("--kv-dtype", "bogus".into()).is_none());
+    let bf16 = Pins::default().kept(BF16_FORM);
+    let kept = |o: &Options, pins| draft_recipe(o, pins, Recipe::default()).pins.kept.name();
     o.flag("--kv-dtype", "int4".into()).unwrap();
-    assert_eq!(o.kv_dtype.as_deref(), Some("int4"));
-    assert_eq!(
-        super::generate::draft_kv_pin(&o, Pins::default())
-            .kept
-            .name(),
-        "fp8"
-    );
+    assert_eq!(kept(&o, Pins::default()), "fp8");
+    o.flag("--kv-dtype", "f32".into()).unwrap();
+    assert_eq!(kept(&o, bf16.clone()), "f32");
+    o.dtypes = vec![Dtype::parse("@kept=fp8").unwrap()];
+    assert_eq!(kept(&o, bf16.clone()), "bf16");
+    o.flag("--kv-dtype", "bf16".into()).unwrap();
+    assert_eq!(kept(&o, Pins::default()), "fp8");
+    o.dtypes.clear();
     o.flag("--kv-dtype", "fp8".into()).unwrap();
-    assert_eq!(o.kv_dtype.as_deref(), Some("fp8"));
-    assert_eq!(
-        super::generate::draft_kv_pin(&o, Pins::default())
-            .kept
-            .name(),
-        "fp8"
-    );
+    assert_eq!(kept(&o, bf16), "bf16");
+    assert_eq!(kept(&o, Pins::default()), "fp8");
     assert!(flags().contains("--head-dtype"));
     assert!(o.flag("--head-dtype", "bogus".into()).is_none());
     assert!(o.flag("--head-dtype", "int4".into()).is_none());
@@ -267,6 +265,14 @@ fn host_tier_ratio() {
     super::generate::apply_host_tier(&small, &cuda, &g, &mut r_small, false);
     let (kv_s, cap_s) = r_small.index_rows.expect("small ram split");
     assert!(cap_s < cap_b && cap_s >= 262_144 && kv_s > kv_b);
+
+    // Stateful (sliding-ring) graphs skip host-tier VRAM shrinking.
+    let mut hcfg = tessera_models::hy4::Config::hy4_small_sparse();
+    (hcfg.stack.max_seqs, hcfg.stack.max_context) = (4, 4096);
+    let hg = tessera_models::hy4::stepper::<tessera_models::hy4::PlainLatent>(&hcfg);
+    let mut r_hy4 = Recipe::default();
+    super::generate::apply_host_tier(&small, &cuda, &hg, &mut r_hy4, false);
+    assert!(tessera_engine::graph_stateful(&hg) && r_hy4.index_rows.is_none());
 }
 
 /// Reopens as `Source::reload` does, over a faux model.

@@ -33,7 +33,7 @@ pub struct TieredHeadConfig {
     pub lo_dim: u64,
 }
 
-/// Adjacent causal injection bridge dimensions for DSpine drafters.
+/// Adjacent causal injection bridge dimensions for KFly drafters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BridgeConfig {
     pub code_size: u64,
@@ -88,11 +88,11 @@ impl TieredHeadConfig {
 impl BridgeConfig {
     fn read(k: &mut Keys, eps: f32) -> Option<Self> {
         let [code_size, rank] = (k.group(BRIDGE, ["code_size", "rank"]))
-            .or_else(|| k.group("dspine_config", ["transfer_rank", "message_size"]))?;
+            .or_else(|| k.group("kfly_config", ["transfer_rank", "message_size"]))?;
         let top_k = k.or(
             &[
                 "dflash_config.selected_prefix_last_write_refine.head_topk",
-                "dspine_config.top_k",
+                "kfly_config.top_k",
             ],
             16u64,
         );
@@ -111,25 +111,18 @@ impl BridgeConfig {
 
 impl MarkovConfig {
     fn read(k: &mut Keys) -> Option<Self> {
-        let rank: u64 = k.or(
-            &[
-                "dflash_config.markov_rank",
-                "dspark_config.markov_rank",
-                "markov_rank",
-            ],
-            0,
-        );
+        let paths = |key: &str| {
+            [
+                format!("{DF}.{key}"),
+                format!("dspark_config.{key}"),
+                key.into(),
+            ]
+        };
+        let rank: u64 = k.or(&paths("markov_rank"), 0);
         if rank == 0 {
             return None;
         }
-        let kind = k.or::<Option<String>>(
-            &[
-                "dflash_config.markov_head_type",
-                "dspark_config.markov_head_type",
-                "markov_head_type",
-            ],
-            None,
-        );
+        let kind = k.or::<Option<String>>(&paths("markov_head_type"), None);
         if let Some(kind) = kind.as_deref()
             && !kind.eq_ignore_ascii_case("vanilla")
         {
@@ -138,22 +131,8 @@ impl MarkovConfig {
                 format!("unsupported markov_head_type `{kind}`"),
             );
         }
-        let enable_conf: bool = k.or(
-            &[
-                "dflash_config.enable_confidence_head",
-                "dspark_config.enable_confidence_head",
-                "enable_confidence_head",
-            ],
-            false,
-        );
-        let with_markov: bool = k.or(
-            &[
-                "dflash_config.confidence_head_with_markov",
-                "dspark_config.confidence_head_with_markov",
-                "confidence_head_with_markov",
-            ],
-            true,
-        );
+        let enable_conf: bool = k.or(&paths("enable_confidence_head"), false);
+        let with_markov: bool = k.or(&paths("confidence_head_with_markov"), true);
         Some(Self {
             rank,
             confidence: enable_conf.then_some(with_markov),
@@ -205,7 +184,7 @@ pub struct Config {
     pub conv: Option<ConvConfig>,
     /// Optional candidate path selector over top-k logits (DFlash2).
     pub selector: Option<SelectorConfig>,
-    /// Optional adjacent causal injection bridge (DSpine).
+    /// Optional adjacent causal injection bridge (KFly).
     pub bridge: Option<BridgeConfig>,
     /// Optional sequential Markov and confidence heads (DSpark).
     pub markov: Option<MarkovConfig>,
@@ -292,10 +271,14 @@ impl Config {
             .then(|| k.or(&top.paths(SLIDING_WINDOW.name), None))
             .flatten()
             .filter(|&w| w > 1);
-        let explicit_causal = k
-            .or::<Option<bool>>(&["dflash_config.causal"], None)
-            .or_else(|| k.or::<Option<bool>>(&["dflash_config.draft_block_causal"], None))
-            .or_else(|| k.or::<Option<bool>>(&["is_causal"], None));
+        let explicit_causal = k.or::<Option<bool>>(
+            &[
+                "dflash_config.causal",
+                "dflash_config.draft_block_causal",
+                "is_causal",
+            ],
+            None,
+        );
         let conv = ConvConfig::read(k, hidden);
         let selector = SelectorConfig::read(k);
         let tiered_head = TieredHeadConfig::read(k);
@@ -330,7 +313,9 @@ impl Config {
         {
             k.misfit("projector_type", "domino projector is unsupported");
         }
-        let causal = explicit_causal.unwrap_or(bridge.is_some());
+        let layer_types: Vec<String> = k.read_or(&top, LAYER_TYPES, Vec::new());
+        let swa = !layer_types.is_empty() && layer_types.iter().all(|t| t == "sliding_attention");
+        let causal = explicit_causal.unwrap_or(bridge.is_some() || swa);
         let output_multiplier = k.or(&["dflash_config.output_multiplier"], 1.0f32);
         let logit_softcap = k
             .or::<Option<f32>>(&["dflash_config.final_logit_softcapping"], None)
@@ -341,8 +326,8 @@ impl Config {
         {
             None | Some("before_correction") => false,
             Some("after_correction") => true,
-            Some(other) => {
-                k.misfit("selector_softcap_mode", format!("unknown mode `{other}`"));
+            Some(o) => {
+                k.misfit("selector_softcap_mode", format!("unknown mode `{o}`"));
                 false
             }
         };

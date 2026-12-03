@@ -147,6 +147,10 @@ fn mxfp8_knobs_lower() {
     assert_eq!(e8, "tessera_gemv_mxfp8");
     assert!(!pre8.contains("GEMV_MXFP8_WARPS"));
 
+    let g_kv = linear(&[Dim::bounded(Rows, 64)], 8192, 256);
+    let p_kv = lower(&g_kv, 0, &[(Rows, 1)], &dev8).unwrap();
+    assert_eq!(p_kv.steps[0].kernel.name(), "fast_gemv_mxfp8");
+
     let g_pre = linear(&[Dim::bounded(Rows, 2048)], 2304, 3072);
     let p_pre = lower(&g_pre, 0, &[(Rows, 2048)], &dev).unwrap();
     assert!(
@@ -154,6 +158,24 @@ fn mxfp8_knobs_lower() {
             .steps
             .iter()
             .all(|s| s.kernel.name() != "fast_gemv_mxfp8")
+    );
+
+    let sm120 = Platform {
+        arch: "sm_120".into(),
+        name: "RTX PRO 6000".into(),
+        units: 188,
+        bandwidth: 1792e9,
+        ..cuda_platform()
+    };
+    let mut bdev = Device::default().on(sm120).pinned(Pins::all(BF16_FORM));
+    assert_eq!(
+        fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], &bdev).unwrap().steps[0]).0,
+        "tessera_gemv_bf16_narrow"
+    );
+    bdev.knobs.parse("fast_gemv_bf16:narrow_max_n=64").unwrap();
+    assert_eq!(
+        fixed_meta(&lower(&g_kv, 0, &[(Rows, 1)], &bdev).unwrap().steps[0]).0,
+        "tessera_gemv_bf16"
     );
 }
 

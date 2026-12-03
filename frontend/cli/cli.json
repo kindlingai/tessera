@@ -94,6 +94,10 @@
           "takes": true
         },
         {
+          "flag": "--default-reasoning-effort",
+          "takes": true
+        },
+        {
           "flag": "--task",
           "takes": true
         },
@@ -175,6 +179,10 @@
         },
         {
           "flag": "--allow-weight-streaming",
+          "takes": false
+        },
+        {
+          "flag": "--no-host-embed",
           "takes": false
         },
         {
