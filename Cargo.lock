@@ -2583,6 +2583,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-http"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+ "serde_json",
+ "tessera-engine",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-inspect"
 version = "0.1.0"
 dependencies = [
@@ -3052,7 +3062,6 @@ dependencies = [
 name = "tessera-serve"
 version = "0.1.0"
 dependencies = [
- "httparse",
  "scattered-collect",
  "serde",
  "serde_json",
@@ -3061,6 +3070,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-comm",
  "tessera-frontend-settings",
+ "tessera-http",
  "tessera-models",
  "tessera-tasks",
  "tessera-testkit",
