@@ -103,11 +103,21 @@ typedef float tile_acc __attribute__((ext_vector_type(",
             $count,
             ")));
 #if defined(__GFX12__)
-typedef _Float16 tile_half __attribute__((ext_vector_type(8)));
-#define TILE_K_SPAN 8
-#define TILE_K_OFF(lane) (((lane) / 16) * 8)
-#define TILE_WMMA_OP __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12
-#define TILE_ROW(e) (((lane) / 16) * 8 + (e))
+typedef _Float16 tile_half __attribute__((ext_vector_type(",
+            $count,
+            ")));
+#define TILE_K_SPAN ",
+            $count,
+            "
+#define TILE_K_OFF(lane) (((lane) / 16) * ",
+            $count,
+            ")
+#define TILE_WMMA_OP __builtin_amdgcn_wmma_f32_16x16x16_f16_w",
+            $wave,
+            "_gfx12
+#define TILE_ROW(e) (((lane) / 16) * ",
+            $count,
+            " + (e))
 #else
 typedef _Float16 tile_half __attribute__((ext_vector_type(16)));
 #define TILE_K_SPAN 16
