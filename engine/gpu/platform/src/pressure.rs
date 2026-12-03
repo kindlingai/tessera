@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 /// How hard the OS works to find free memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub enum Level {
     Normal,
     High,
@@ -21,7 +21,7 @@ impl Level {
 }
 
 /// Physical page fragmentation from Linux `/proc/buddyinfo`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Fragmentation {
     pub level: Level,
     /// Share of free buddy memory below `block_bytes`.
@@ -99,7 +99,7 @@ impl Snapshot {
             out.push(format!(
                 "warning: memory fragmentation is {word} \
                  ({pct}% below {block}, largest block {largest}); \
-                 drop caches and compact memory or reboot"
+                 run 'sudo tesserax compact-memory' or reboot"
             ));
         }
         if let Some(others) = self.others.as_deref().filter(|o| !o.is_empty()) {
@@ -348,4 +348,409 @@ fn darwin_raw() -> u64 {
     return crate::platform::sysctl(c"kern.memorystatus_vm_pressure_level");
     #[cfg(not(target_os = "macos"))]
     0
+}
+
+use std::{fs, io, path::Path};
+
+/// Options for reclaiming contiguous host memory.
+#[derive(Debug)]
+pub struct CompactOptions {
+    pub dry_run: bool,
+    pub report_only: bool,
+    pub force: bool,
+    pub headroom_mib: u64,
+}
+impl Default for CompactOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            report_only: false,
+            force: false,
+            headroom_mib: 4096,
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct HostStats {
+    pub free_kib: u64,
+    pub available_kib: u64,
+    pub sec_page_tables_kib: Option<u64>,
+    pub hardware_corrupted_kib: Option<u64>,
+    pub block_kib: u64,
+    pub target_blocks: Option<u64>,
+    pub fragmentation: Option<Fragmentation>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Sweep {
+    pub page_kib: u64,
+    pub requested: u64,
+    pub allocated: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CompactReport {
+    pub before: HostStats,
+    pub sweeps: Vec<Sweep>,
+    pub after: Option<HostStats>,
+}
+
+fn kib(info: &str, key: &str) -> Option<u64> {
+    let value = info.lines().find_map(|line| line.strip_prefix(key))?;
+    let mut words = value.split_whitespace();
+    let count = words.next()?.parse().ok()?;
+    (words.next() == Some("kB")).then_some(count)
+}
+
+fn host_stats(root: &Path, page: u64, block: u64) -> io::Result<HostStats> {
+    let info = fs::read_to_string(root.join("meminfo"))?;
+    let buddy = fs::read_to_string(root.join("buddyinfo"))?;
+    let required = |key| kib(&info, key).ok_or_else(|| io::Error::other(format!("missing {key}")));
+    let free_kib = required("MemFree:")?;
+    let available_kib = required("MemAvailable:")?;
+    if !page.is_power_of_two() || !block.is_power_of_two() || block < page {
+        return Err(io::Error::other("invalid page or block size"));
+    }
+    let order = (block / page).trailing_zeros() as usize;
+    let target_blocks = buddy
+        .lines()
+        .filter_map(|line| line.split_once("zone "))
+        .map(|(_, rest)| rest.split_whitespace())
+        .filter(|w| matches!(w.clone().next(), Some("Normal" | "Movable")))
+        .map(|mut w| w.nth(order + 1)?.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()
+        .filter(|counts| !counts.is_empty())
+        .and_then(|counts| counts.into_iter().try_fold(0u64, u64::checked_add));
+    Ok(HostStats {
+        free_kib,
+        available_kib,
+        block_kib: block / 1024,
+        target_blocks,
+        sec_page_tables_kib: kib(&info, "SecPageTables:"),
+        hardware_corrupted_kib: kib(&info, "HardwareCorrupted:"),
+        fragmentation: buddy_frag(&buddy, page, block, available_kib.checked_mul(1024)),
+    })
+}
+
+fn gpu_busy(root: &Path) -> io::Result<bool> {
+    for dir in fs::read_dir(root)? {
+        let dir = dir?;
+        let Some(pid) = dir.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let path = dir.path();
+        let check = || -> io::Result<bool> {
+            let cmd = fs::read_to_string(path.join("comm"))?;
+            if [
+                "tesserax",
+                "tessera-serve",
+                "vllm",
+                "VLLM",
+                "gr8",
+                "llama-server",
+            ]
+            .iter()
+            .any(|p| cmd.trim().starts_with(p))
+            {
+                return Ok(true);
+            }
+            for fd in fs::read_dir(path.join("fd"))? {
+                let link = match fs::read_link(fd?.path()) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
+                if link.to_str().is_some_and(|s| {
+                    s.starts_with("/dev/nvidia")
+                        || s.starts_with("/dev/dri/renderD")
+                        || s == "/dev/kfd"
+                }) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        match check() {
+            Ok(true) => return Ok(true),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn count(path: &Path) -> io::Result<u64> {
+    fs::read_to_string(path)?
+        .trim()
+        .parse()
+        .map_err(io::Error::other)
+}
+
+struct Restore<'a> {
+    path: &'a Path,
+    original: u64,
+    armed: bool,
+}
+impl Restore<'_> {
+    fn restore(&mut self) -> io::Result<()> {
+        fs::write(self.path, self.original.to_string())?;
+        if count(self.path)? != self.original {
+            return Err(io::Error::other("could not restore hugepage count"));
+        }
+        self.armed = false;
+        Ok(())
+    }
+}
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.restore();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod signals {
+    use std::io;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use std::os::fd::AsRawFd;
+    static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn interrupt(sig: i32) {
+        SIGNAL.store(sig, Ordering::SeqCst);
+    }
+
+    struct Handler(i32, libc::sigaction);
+    impl Handler {
+        fn install(sig: i32) -> io::Result<Self> {
+            // SAFETY: Both signal actions are initialized before use.
+            unsafe {
+                let mut new: libc::sigaction = std::mem::zeroed();
+                let mut old = std::mem::MaybeUninit::uninit();
+                new.sa_sigaction = interrupt as *const () as usize;
+                new.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut new.sa_mask);
+                if libc::sigaction(sig, &new, old.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self(sig, old.assume_init()))
+            }
+        }
+    }
+    impl Drop for Handler {
+        fn drop(&mut self) {
+            // SAFETY: Restore the action saved by sigaction.
+            unsafe {
+                libc::sigaction(self.0, &self.1, std::ptr::null_mut());
+            }
+        }
+    }
+    pub(super) fn check() -> io::Result<()> {
+        let sig = SIGNAL.load(Ordering::SeqCst);
+        if sig == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("interrupted by signal {sig}"),
+            ))
+        }
+    }
+    pub(crate) fn run<T>(
+        pool_dir: &super::Path,
+        f: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let lock = std::fs::File::open(pool_dir)?;
+        // SAFETY: The directory descriptor stays open through pool restoration.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        SIGNAL.store(0, Ordering::SeqCst);
+        let term = Handler::install(libc::SIGTERM)?;
+        let intr = Handler::install(libc::SIGINT)?;
+        let result = f();
+        drop(intr);
+        drop(term);
+        result.and_then(|v| check().map(|()| v))
+    }
+}
+
+pub(crate) fn pmd_bytes(mm: &Path, page: u64) -> io::Result<u64> {
+    let control = mm.join("transparent_hugepage/hpage_pmd_size");
+    let size = match count(&control) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match page {
+            4096 | 65536 => page * (page / 8),
+            _ => return Err(io::Error::other("unknown PMD size")),
+        },
+        result => result?,
+    };
+    if !page.is_power_of_two() || !size.is_power_of_two() || size <= page {
+        return Err(io::Error::other("invalid PMD size"));
+    }
+    count(&mm.join(format!(
+        "hugepages/hugepages-{}kB/nr_hugepages",
+        size / 1024
+    )))?;
+    Ok(size)
+}
+
+pub(crate) fn reserve(
+    path: &Path,
+    original: u64,
+    target: u64,
+    during: impl FnOnce() -> io::Result<u64>,
+) -> io::Result<u64> {
+    let mut guard = Restore {
+        path,
+        original,
+        armed: true,
+    };
+    eprintln!(
+        "If killed before restoration, restore the pool with: echo {original} | sudo tee {}",
+        path.display()
+    );
+    let result = fs::write(path, target.to_string()).and_then(|()| during());
+    guard.restore()?;
+    result
+}
+
+fn sweep(root: &Path, path: &Path, page_kib: u64, headroom: u64) -> io::Result<Sweep> {
+    let info = fs::read_to_string(root.join("meminfo"))?;
+    let free = kib(&info, "MemFree:").ok_or_else(|| io::Error::other("missing MemFree"))?;
+    let available =
+        kib(&info, "MemAvailable:").ok_or_else(|| io::Error::other("missing MemAvailable"))?;
+    let requested = free.min(available).saturating_sub(headroom) / page_kib;
+    let original = count(path)?;
+    let mut allocated = 0;
+    if requested != 0 {
+        let target = original
+            .checked_add(requested)
+            .ok_or_else(|| io::Error::other("hugepage count overflow"))?;
+        allocated = reserve(path, original, target, || count(path))?.saturating_sub(original);
+    }
+    Ok(Sweep {
+        page_kib,
+        requested,
+        allocated,
+    })
+}
+
+pub(crate) fn compact_at(
+    root: &Path,
+    pools: &Path,
+    page: u64,
+    block: u64,
+    opts: &CompactOptions,
+    sync: impl FnOnce() -> io::Result<()>,
+) -> io::Result<CompactReport> {
+    let before = host_stats(root, page, block)?;
+    let mut report = CompactReport {
+        before,
+        sweeps: Vec::new(),
+        after: None,
+    };
+    if opts.report_only || opts.dry_run {
+        return Ok(report);
+    }
+    let headroom = opts
+        .headroom_mib
+        .checked_mul(1024)
+        .ok_or_else(|| io::Error::other("headroom too large"))?;
+    let ready = || -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        signals::check()?;
+        if !opts.force && gpu_busy(root)? {
+            return Err(io::Error::other(
+                "active GPU or inference process; stop it or use --force",
+            ));
+        }
+        Ok(())
+    };
+    ready()?;
+    let pool = |kib| pools.join(format!("hugepages-{kib}kB/nr_hugepages"));
+    let block_kib = block / 1024;
+    let target = pool(block_kib);
+    let small = pool(2048);
+    let flip = block_kib > 2048 && small.try_exists()?;
+    let drop_caches = root.join("sys/vm/drop_caches");
+    let compact = root.join("sys/vm/compact_memory");
+    for path in [&drop_caches, &compact, &target]
+        .into_iter()
+        .chain(flip.then_some(&small))
+    {
+        fs::OpenOptions::new().write(true).open(path)?;
+    }
+    sync()?;
+    ready()?;
+    fs::write(drop_caches, "3")?;
+    if flip {
+        ready()?;
+        report.sweeps.push(sweep(root, &small, 2048, headroom)?)
+    }
+    for _ in 0..2 {
+        ready()?;
+        fs::write(&compact, "1")?;
+        ready()?;
+        report
+            .sweeps
+            .push(sweep(root, &target, block_kib, headroom)?);
+    }
+    let after = host_stats(root, page, block)?;
+    if after.hardware_corrupted_kib != report.before.hardware_corrupted_kib {
+        return Err(io::Error::other(
+            "HardwareCorrupted changed during compaction",
+        ));
+    }
+    report.after = Some(after);
+    Ok(report)
+}
+
+/// Compact Linux host memory, or inspect the current state.
+pub fn compact_memory(opts: &CompactOptions) -> io::Result<CompactReport> {
+    #[cfg(target_os = "linux")]
+    {
+        let sync = || {
+            unsafe extern "C" {
+                fn sync();
+            }
+            // SAFETY: sync is valid in ordinary process context.
+            unsafe { sync() };
+            Ok(())
+        };
+        let mm = Path::new("/sys/kernel/mm");
+        let op = || {
+            compact_at(
+                Path::new("/proc"),
+                Path::new("/sys/kernel/mm/hugepages"),
+                linux_page_bytes(),
+                pmd_bytes(mm, linux_page_bytes())?,
+                opts,
+                sync,
+            )
+        };
+        (if opts.report_only || opts.dry_run {
+            op()
+        } else {
+            signals::run(&mm.join("hugepages"), op)
+        })
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(e.kind(), format!("{e}; run with sudo"))
+            } else {
+                e
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = opts;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "compact-memory requires Linux",
+        ))
+    }
 }

@@ -982,3 +982,5 @@ impl Engine {
         Ok(out)
     }
 }
+
+pub use tessera_run::{CompactOptions, HostStats, compact_memory};

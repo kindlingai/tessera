@@ -2823,6 +2823,7 @@ name = "tessera-platform"
 version = "0.1.0"
 dependencies = [
  "include_dir",
+ "libc",
  "serde",
  "serde_json",
 ]
