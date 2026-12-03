@@ -2,12 +2,16 @@
 
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, EntryKind, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Port,
-    Role, Select, Sharded, Stage, TensorType, View, shard_mode,
+    Act, DType, Dim,
+    DimExpr::{self, Const as C},
+    EntryKind, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Port, Role, Select, Sharded, Stage,
+    TensorType, View, shard_mode,
 };
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Cache, Device, Pins, T, Term, Tree, Wants, lower};
+use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::{
+    Cache, Cluster, Compute, Device, Limits, Pins, Platform, Settings, T, Term, Tree, Wants, lower,
+};
 use tessera_models::Stack;
 use tessera_models::dflash;
 use tessera_models::qwen4_exp::{self, Index, Ple, RotatedMoe};
@@ -43,12 +47,7 @@ fn assert_clean_shard(sh: &Sharded, want_ar: usize, label: &str) {
 }
 
 fn qwen38_cfg() -> qwen4_exp::Config {
-    let layers = (0..48)
-        .map(|l| match (l + 1) % 4 {
-            0 => Mixing::Full,
-            _ => Mixing::Linear,
-        })
-        .collect();
+    let layers = [Mixing::Linear, Mixing::Linear, Mixing::Linear, Mixing::Full].repeat(12);
     qwen4_exp::Config {
         stack: Stack::sized([248_320, 2560, 48, 16, 256, 512], 1, 2048),
         kv_heads: 2,
@@ -90,32 +89,59 @@ fn qwen38_cfg() -> qwen4_exp::Config {
 #[test]
 fn qwen38_tp2_shard_clean() {
     let g = qwen4_exp::stepper::<RotatedMoe>(&qwen38_cfg());
+    let mut ep = None;
     for (mode, want_split) in [(MoeShard::Ep, 769usize), (MoeShard::Tp, 913)] {
         let sh = shard_mode(&g, &Parts::even(2), &|_, _, _, _| true, mode).unwrap();
         assert_clean_shard(&sh, 96, &format!("{mode:?}"));
-        let split_w = sh
-            .graph
-            .weights
-            .iter()
-            .filter(|w| w.ty.placement != Placement::Replicated)
-            .count();
-        assert_eq!(split_w, want_split, "{mode:?}");
+        let rep = Placement::Replicated;
+        let ws = &sh.graph.weights;
+        let sw = ws.iter().filter(|w| w.ty.placement != rep).count();
+        assert_eq!(sw, want_split, "{mode:?}");
+        if matches!(mode, MoeShard::Ep) {
+            ep = Some(sh.graph.wired(DType::F32));
+        }
     }
-
     let dg = qwen4_exp::stepper::<qwen4_exp::DenseMlp>(&qwen4_exp::Config::qwen4_27b(1, 2048));
     let dsh = shard_mode(&dg, &Parts::even(2), &|_, _, _, _| true, MoeShard::Ep).unwrap();
-    assert!(
-        dsh.whole.is_empty(),
-        "27b: {:?}",
-        &dsh.whole[..dsh.whole.len().min(5)]
-    );
-    let embed = dsh
-        .graph
-        .weights
+    assert!(dsh.whole.is_empty());
+    let dw = &dsh.graph.weights;
+    let e = dw
         .iter()
         .find(|w| PathSeg::dotted(&w.path) == "embed")
         .unwrap();
-    assert_eq!(embed.ty.placement, Placement::Replicated);
+    assert_eq!(e.ty.placement, Placement::Replicated);
+    let mut sm = Platform::assumed(Limits::assumed());
+    (sm.backend, sm.arch) = ("cuda".into(), "sm_121".into());
+    let row = sm.row.as_mut().unwrap();
+    (row.bf16_tile, row.mxfp8_tile) = (Some([16, 8, 16]), Some([16, 8, 32]));
+    let mx_f = named("mxfp8").unwrap();
+    let bf = Pins::all(BF16_FORM).activations(BF16_FORM).kept(BF16_FORM);
+    let chk = |gr: &tessera_graph::Graph, mx: bool, cl: Option<Cluster>, rs: &[u64]| {
+        let mut p = bf.clone();
+        for w in &gr.weights {
+            if mx && matches!(w.ty.shape.0[..], [C(r), C(c)] if r % 16 == 0 && c % 256 == 0) {
+                p = p.pin(&PathSeg::dotted(&w.path), mx_f);
+            }
+        }
+        let d = Device::stored(sm.clone(), &Settings::default()).unwrap();
+        let d = d.with_compute(Compute::Bf16).pinned(p);
+        let d = match cl {
+            Some(c) => d.zoned(c),
+            None => d,
+        };
+        for &r in rs {
+            let sz = [(Seqs, 1), (Rows, r), (Context, r.max(256)), (Picks, 2051)];
+            let pl = lower(gr, 0, &sz, &d).unwrap();
+            let k = |s| pl.steps.iter().filter(|x| x.kernel.name() == s).count();
+            let (a, b) = (k("cuda_hc_post_norm_inject"), k("cuda_hc_post_norm"));
+            let want = if r > 32 { (94, 1, 1) } else { (0, 95, 1) };
+            assert_eq!((a, b, k("cuda_hc_post")), want);
+        }
+    };
+    let c2 = Some(Cluster::two("g0", "g1"));
+    chk(&g, true, None, &[1, 8, 33, 1024, 2048]);
+    chk(&g, false, None, &[1, 1024]);
+    chk(&ep.unwrap(), true, c2, &[1, 1024]);
 }
 
 #[test]
@@ -127,29 +153,20 @@ fn dflash_rotated_tp2_clean() {
         tied: false,
     };
     let mut cfg = dflash::Config::toy(&target, 16, 0, 1, 2048);
-    cfg.stack.layers = 5;
-    cfg.stack.hidden = 2560;
-    cfg.stack.heads = 16;
-    cfg.kv_heads = 2;
-    cfg.stack.head_dim = 128;
-    cfg.stack.ffn = 512;
+    (cfg.stack.layers, cfg.stack.hidden, cfg.stack.heads) = (5, 2560, 16);
+    (cfg.kv_heads, cfg.stack.head_dim, cfg.stack.ffn) = (2, 128, 512);
     cfg.target_layers = vec![1, 12, 24, 36, 47];
     let g = dflash::stepper_rotated::<Norm>(&cfg);
     let sh = dflash::shard(&g, &Parts::even(2), &|_, _, _, _| true).unwrap();
     assert_clean_shard(&sh, 10, "dflash");
-    for suffix in [
+    let ws = &sh.graph.weights;
+    for sfx in [
         "q.w", "q.svh", "k.w", "k.svh", "v.w", "v.svh", "o.w", "o.suh",
     ] {
-        let count = sh
-            .graph
-            .weights
-            .iter()
-            .filter(|w| {
-                PathSeg::dotted(&w.path).ends_with(suffix)
-                    && w.ty.placement != Placement::Replicated
-            })
-            .count();
-        assert_eq!(count, 5, "{suffix}");
+        let ok = |w: &tessera_graph::Weight| {
+            PathSeg::dotted(&w.path).ends_with(sfx) && w.ty.placement != Placement::Replicated
+        };
+        assert_eq!(ws.iter().filter(|w| ok(w)).count(), 5, "{sfx}");
     }
 }
 
