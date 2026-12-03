@@ -350,7 +350,9 @@ fn darwin_raw() -> u64 {
     0
 }
 
-use std::{fs, io, path::Path};
+use std::io;
+#[cfg(target_os = "linux")]
+use std::{fs, path::Path};
 
 /// Options for reclaiming contiguous host memory.
 #[derive(Debug)]
@@ -396,6 +398,7 @@ pub struct CompactReport {
     pub after: Option<HostStats>,
 }
 
+#[cfg(target_os = "linux")]
 fn kib(info: &str, key: &str) -> Option<u64> {
     let value = info.lines().find_map(|line| line.strip_prefix(key))?;
     let mut words = value.split_whitespace();
@@ -403,6 +406,7 @@ fn kib(info: &str, key: &str) -> Option<u64> {
     (words.next() == Some("kB")).then_some(count)
 }
 
+#[cfg(target_os = "linux")]
 fn host_stats(root: &Path, page: u64, block: u64) -> io::Result<HostStats> {
     let info = fs::read_to_string(root.join("meminfo"))?;
     let buddy = fs::read_to_string(root.join("buddyinfo"))?;
@@ -433,6 +437,7 @@ fn host_stats(root: &Path, page: u64, block: u64) -> io::Result<HostStats> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn gpu_busy(root: &Path) -> io::Result<bool> {
     for dir in fs::read_dir(root)? {
         let dir = dir?;
@@ -482,6 +487,7 @@ fn gpu_busy(root: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn count(path: &Path) -> io::Result<u64> {
     fs::read_to_string(path)?
         .trim()
@@ -489,11 +495,13 @@ pub(crate) fn count(path: &Path) -> io::Result<u64> {
         .map_err(io::Error::other)
 }
 
+#[cfg(target_os = "linux")]
 struct Restore<'a> {
     path: &'a Path,
     original: u64,
     armed: bool,
 }
+#[cfg(target_os = "linux")]
 impl Restore<'_> {
     fn restore(&mut self) -> io::Result<()> {
         fs::write(self.path, self.original.to_string())?;
@@ -504,6 +512,7 @@ impl Restore<'_> {
         Ok(())
     }
 }
+#[cfg(target_os = "linux")]
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
         if self.armed {
@@ -579,6 +588,7 @@ pub(crate) mod signals {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn pmd_bytes(mm: &Path, page: u64) -> io::Result<u64> {
     let control = mm.join("transparent_hugepage/hpage_pmd_size");
     let size = match count(&control) {
@@ -598,6 +608,7 @@ pub(crate) fn pmd_bytes(mm: &Path, page: u64) -> io::Result<u64> {
     Ok(size)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn reserve(
     path: &Path,
     original: u64,
@@ -618,6 +629,7 @@ pub(crate) fn reserve(
     result
 }
 
+#[cfg(target_os = "linux")]
 fn sweep(root: &Path, path: &Path, page_kib: u64, headroom: u64) -> io::Result<Sweep> {
     let info = fs::read_to_string(root.join("meminfo"))?;
     let free = kib(&info, "MemFree:").ok_or_else(|| io::Error::other("missing MemFree"))?;
@@ -639,6 +651,7 @@ fn sweep(root: &Path, path: &Path, page_kib: u64, headroom: u64) -> io::Result<S
     })
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn compact_at(
     root: &Path,
     pools: &Path,

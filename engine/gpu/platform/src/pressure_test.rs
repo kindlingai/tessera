@@ -82,6 +82,7 @@ fn reads_buddyinfo() {
     assert_eq!(frag.block_bytes, 2 << 20);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn compact_pools() {
     use crate::pressure::{CompactOptions, compact_at};
@@ -175,6 +176,7 @@ fn compact_pools() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn selects_pmd() {
     use crate::pressure::pmd_bytes;
