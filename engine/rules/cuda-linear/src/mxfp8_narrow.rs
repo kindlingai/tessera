@@ -19,6 +19,10 @@ tessera_device::device_module!(
     cuda_source_with = Cuda("mxfp8_narrow.kernel", SRC, &[])
 );
 
+pub(crate) fn mxfp8_source_with(entry: &'static str, defs: Vec<(&'static str, usize)>) -> Source {
+    cuda_source_with(entry, defs)
+}
+
 tessera_lower::knob_table! {
     kernel "mxfp8_narrow" as Tune;
     warps = 8, knob 1..=8;
