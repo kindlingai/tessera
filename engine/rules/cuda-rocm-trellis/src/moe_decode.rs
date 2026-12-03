@@ -8,7 +8,7 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,
 };
 use tessera_mem::trellis::{parse_form_half, parse_mix_form};
 
@@ -27,16 +27,16 @@ pub(crate) const DEC_X_BF16: u32 = 1 << 1;
 pub(crate) const DEC_HAS_SIGNS_IN: u32 = 1 << 2;
 pub(crate) const DEC_SIGNS_IN_BF16: u32 = 1 << 3;
 pub(crate) const DEC_X_ROUND_BF16: u32 = 1 << 4;
-const DEC_UP_SOFTCAP: u32 = 1 << 5;
-const DEC_UP_Y_BF16: u32 = 1 << 6;
-const DEC_GATE_SOFTCAP: u32 = 1 << 7;
+pub(crate) const DEC_UP_SOFTCAP: u32 = 1 << 5;
+pub(crate) const DEC_UP_Y_BF16: u32 = 1 << 6;
+pub(crate) const DEC_GATE_SOFTCAP: u32 = 1 << 7;
 pub(crate) const DEC_INNER_BF16: u32 = 1 << 8;
 pub(crate) const DEC_PLAIN_RELU2: u32 = 1 << 9;
 
 pub(crate) const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
 pub(crate) const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
 pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
-const DEC_W_BF16: u32 = 1 << 6;
+pub(crate) const DEC_W_BF16: u32 = 1 << 6;
 pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
 pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
@@ -807,128 +807,43 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         total_rows
     };
     let split_k = pick_split_k(gate.k, gate.n, max_slots, tune.fc1_split_k());
-
-    let mut fc1_flags = 0u32;
-    if grouped {
-        fc1_flags |= DEC_GROUPED;
-    }
-    if x_bf16 {
-        fc1_flags |= DEC_X_BF16;
-    }
-    if let Some((_, sg_bf16)) = signs_in {
-        fc1_flags |= DEC_HAS_SIGNS_IN;
-        if sg_bf16 {
-            fc1_flags |= DEC_SIGNS_IN_BF16;
-        }
-        if gate.x_bf16 {
-            fc1_flags |= DEC_X_ROUND_BF16;
-        }
-    }
-    if up.post == 3 {
-        fc1_flags |= DEC_UP_SOFTCAP;
-    }
-    if gate.o_bf16 {
-        fc1_flags |= DEC_UP_Y_BF16;
-    }
-    if gate.post == 4 {
-        fc1_flags |= DEC_GATE_SOFTCAP;
-    }
-    if down.x_bf16 {
-        fc1_flags |= DEC_INNER_BF16;
-    }
-
-    let mut down_flags = 0u32;
-    if grouped {
-        down_flags |= DEC_GROUPED;
-    }
-    if down.post == 1 {
-        down_flags |= DEC_HAS_SIGNS_OUT;
-        if down.o_bf16 {
-            down_flags |= DEC_SIGNS_OUT_BF16;
-        }
-    }
-    if down.y_bf16 {
-        down_flags |= DEC_DOWN_Y_BF16;
-    }
-    if tree.node(w_t).form.name() == "bf16" {
-        down_flags |= DEC_W_BF16;
-    }
-
-    let out_bf16 = node.form.name() == "bf16";
     let sk_ways: Vec<usize> = if tune.fc1_split_k() > 0 || split_k == 1 {
         vec![split_k]
     } else {
         vec![1, split_k]
     };
-    let mut fc1_reads = vec![
-        Read::Node(x_in),
-        Read::Node(down_reads[2]),
-        Read::Node(gate_reads[1]),
-        Read::Node(gate_reads[3]),
-        Read::Node(gate_reads[4]),
-        Read::Node(up_reads[1]),
-        Read::Node(up_reads[3]),
-        Read::Node(up_reads[4]),
-        Read::Node(down_reads[3]),
-    ];
-    if let Some((sg_t, _)) = signs_in {
-        fc1_reads.push(Read::Node(sg_t));
-    }
-    let mut down_step_reads = vec![
-        Read::Draft(0),
-        Read::Node(down_reads[2]),
-        Read::Node(down_reads[1]),
-        Read::Node(down_reads[4]),
-        Read::Node(w_t),
-    ];
-    if down.post == 1 {
-        down_step_reads.push(Read::Node(down_reads[5]));
-    }
-    Some(super::moe_decode_plain::build_decode_drafts(
-        super::moe_decode_plain::DecodeDrafts {
-            fc1: DecFc1 {
-                rows,
-                total_rows,
-                hidden: gate.k,
-                ffn: gate.n,
-                count: down.count,
-                repeat: gate.repeat,
-                first: down.first,
-                max_slots,
-                split_k,
-                gk2,
-                gbook,
-                uk2,
-                ubook,
-                flags: fc1_flags,
-                up_cap: up.cap,
-                gate_cap: gate.cap,
-                gate_form: gate.form,
-                up_form: up.form,
-            },
-            fc1_reads,
-            down: DecDown {
-                rows,
-                total_rows,
-                out_dim,
-                ffn: down.k,
-                count: down.count,
-                k_top,
-                first: down.first,
-                max_slots,
-                dk2,
-                dbook,
-                dual_ob: rows >= tune.dual_ob_min_rows(),
-                flags: down_flags,
-                down_form: down.form,
-            },
-            down_reads: down_step_reads,
-            ids_node: down_reads[2],
+    Some(super::moe_decode_plain::emit_decode_drafts(
+        super::moe_decode_plain::DecodeChain {
+            mix: Some((
+                w_t,
+                tree.node(w_t).form.name() == "bf16",
+                node.form.name() == "bf16",
+            )),
+            rows,
+            k_top,
+            out_dim,
+            total_rows,
+            down,
+            down_reads,
+            dk2,
+            dbook,
+            gate,
+            gate_reads,
+            gk2,
+            gbook,
+            up,
+            up_reads,
+            uk2,
+            ubook,
+            x_in,
+            x_bf16,
+            signs_in,
             grouped,
-            out_len: rows * out_dim,
-            cast_bf16: out_bf16,
+            max_slots,
+            split_k,
             sk_ways,
         },
+        &tune,
     ))
 }
 
