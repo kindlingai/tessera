@@ -85,6 +85,8 @@ pub struct Sampler {
     state: u64,
     /// The thinking limit, and where the answer stands.
     think: Option<(ThinkLimit, Thought)>,
+    /// Stop ids, banned right after a forced close.
+    stop: Vec<u32>,
 }
 
 impl Sampler {
@@ -93,6 +95,7 @@ impl Sampler {
             cfg,
             state: cfg.seed.unwrap_or_else(fresh_seed),
             think: None,
+            stop: Vec::new(),
         }
     }
 
@@ -100,6 +103,9 @@ impl Sampler {
     pub fn of(request: &Request) -> Self {
         Self {
             think: request.think.map(|l| (l, l.start())),
+            stop: request
+                .think
+                .map_or_else(Vec::new, |_| request.stop.clone()),
             ..Self::new(request.sampling)
         }
     }
@@ -119,7 +125,7 @@ impl Sampler {
     /// The next pick's `allowed`, if the thinking limit narrows it.
     pub fn narrow(&self, allowed: Option<&Allowed>, words: Option<usize>) -> Option<Allowed> {
         let (limit, at) = self.think?;
-        limit.narrow(at, allowed, words)
+        limit.narrow(at, allowed, words, &self.stop)
     }
 
     /// The candidate weights of one row, after `edits` and filters.
@@ -248,7 +254,7 @@ impl Sampler {
                     Some((a, e)) => (Some(a), e.as_slice()),
                     None => (None, &[][..]),
                 };
-                let narrowed = ahead.and_then(|(l, t)| l.narrow(t, allowed, None));
+                let narrowed = ahead.and_then(|(l, t)| l.narrow(t, allowed, None, &self.stop));
                 rows.push(self.weights(row, narrowed.as_ref().or(allowed), edits));
                 if let (Some((l, t)), Some(&d)) = (&mut ahead, drafts.get(i)) {
                     *t = l.after(*t, d);
@@ -366,6 +372,8 @@ pub struct Thought {
     pub inside: bool,
     /// Tokens strictly inside blocks so far.
     pub spent: u32,
+    /// Whether the last id closed a block past the budget.
+    pub cut: bool,
 }
 
 impl ThinkLimit {
@@ -374,22 +382,18 @@ impl ThinkLimit {
         Thought {
             inside: self.inside,
             spent: 0,
+            cut: false,
         }
     }
 
     /// The place after `id`.
     pub fn after(&self, t: Thought, id: u32) -> Thought {
-        match t.inside {
-            false => Thought {
-                inside: id == self.open,
-                ..t
-            },
-            true if id == self.close => Thought { inside: false, ..t },
-            true => Thought {
-                spent: t.spent + 1,
-                ..t
-            },
-        }
+        let (inside, spent, cut) = match t.inside {
+            false => (id == self.open, t.spent, false),
+            true if id == self.close => (false, t.spent, t.spent >= self.budget),
+            true => (true, t.spent + 1, false),
+        };
+        Thought { inside, spent, cut }
     }
 
     /// The place after `reply`.
@@ -402,12 +406,13 @@ impl ThinkLimit {
         t.spent >= self.budget
     }
 
-    /// Once bound: only `close` inside, no `open` outside.
+    /// Bound: `close` inside, else no `open`, nor `stop` after cuts.
     pub fn narrow(
         &self,
         t: Thought,
         allowed: Option<&Allowed>,
         words: Option<usize>,
+        stop: &[u32],
     ) -> Option<Allowed> {
         if !self.binds(t) {
             return None;
@@ -417,6 +422,7 @@ impl ThinkLimit {
         Some(match t.inside {
             true if base.allows(self.close) => Allowed::One(self.close),
             true => base.clone(),
+            false if t.cut => base.ban(&[self.open], words).ban(stop, words),
             false => base.ban(&[self.open], words),
         })
     }

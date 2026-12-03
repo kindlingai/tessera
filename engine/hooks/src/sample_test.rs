@@ -116,6 +116,16 @@ fn think_limit_holds() {
     let opens = [0.0, 5.0, 1.0, 3.0];
     assert_eq!(s.verify(&[1], &mut opens.repeat(2), 4, &[], 0), (0, 3));
     let rows = [0.0, 1.0, 2.0, 5.0].repeat(3);
+    let stops = Request {
+        think,
+        stop: vec![3],
+        ..Request::default()
+    };
+    for (reply, want) in [(&[1, 0, 3, 2][..], (0, 2)), (&[1, 0, 2], (1, 3))] {
+        let mut s = Sampler::of(&stops);
+        s.saw(reply);
+        assert_eq!(s.verify(&[3], &mut rows.clone(), 4, &[], 0), want);
+    }
     let sampling = Sampling {
         temperature: 1.0,
         seed: Some(5),
@@ -159,25 +169,32 @@ fn top_logprobs_sorted() {
 /// Spent counts ids inside blocks, binding at the budget.
 #[test]
 fn think_limit_bounds() {
-    let at = |inside, spent| Thought { inside, spent };
+    let at = |inside, spent| Thought {
+        inside,
+        spent,
+        cut: false,
+    };
     assert_eq!(LIMIT.of(&[0, 2, 1, 0, 2, 0, 1, 1]), at(true, 2));
     let (mut open, mut zero) = (LIMIT, LIMIT);
     (open.inside, zero.budget) = (true, 0);
     assert_eq!(open.of(&[0, 2, 0]), at(false, 1));
     let (close, no_open) = (Some(Allowed::One(2)), Some(Allowed::Except(vec![1])));
+    let cut = Some(Allowed::Except(vec![1, 9]));
     let few = Allowed::Few(vec![0, 3]);
-    let cases: [(_, &[u32], _, _); 7] = [
+    let cases: [(_, &[u32], _, _); 9] = [
         (LIMIT, &[1, 0, 0], None, None),
         (LIMIT, &[1, 0, 0, 0], None, close.clone()),
         (LIMIT, &[1, 0, 2, 0, 1, 0, 0], None, close.clone()),
-        (LIMIT, &[1, 0, 0, 0, 2], None, no_open.clone()),
+        (LIMIT, &[1, 0, 0, 0, 2], None, cut.clone()),
+        (LIMIT, &[1, 0, 0, 0, 2, 0], None, no_open.clone()),
+        (LIMIT, &[1, 0, 2], None, None),
         (zero, &[], None, no_open),
-        (zero, &[1], None, close),
+        (zero, &[1, 2], None, cut),
         (LIMIT, &[1, 0, 0, 0], Some(&few), Some(few.clone())),
     ];
     for (limit, reply, allowed, want) in cases {
         assert_eq!(
-            limit.narrow(limit.of(reply), allowed, None),
+            limit.narrow(limit.of(reply), allowed, None, &[9]),
             want,
             "{reply:?}"
         );
