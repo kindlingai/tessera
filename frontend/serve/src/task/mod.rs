@@ -193,6 +193,7 @@ impl<'a> Load<'a> {
             info: self.info.clone(),
             tokens,
             chat: None,
+            default_effort: self.options.default_effort.clone(),
             generator: None,
             embed: None,
             image: None,
@@ -200,7 +201,6 @@ impl<'a> Load<'a> {
             strict: self.options.strict,
             asks: self.asks.clone(),
             tune: None,
-            default_effort: self.options.default_effort.clone(),
         };
         with(&mut model);
         let _ = self.slot.set(model);

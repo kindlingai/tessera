@@ -435,6 +435,8 @@ pub struct Model {
     pub info: Info,
     pub tokens: Arc<dyn Tokens>,
     pub chat: Option<Arc<dyn Chat>>,
+    /// The served `--default-reasoning-effort`.
+    pub default_effort: Option<String>,
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
@@ -445,6 +447,4 @@ pub struct Model {
     pub asks: Option<tessera_engine::Asks>,
     /// Recipe changes at run time, under `--tune`.
     pub tune: Option<Arc<dyn Tune>>,
-    /// The served `--default-reasoning-effort`.
-    pub default_effort: Option<String>,
 }
