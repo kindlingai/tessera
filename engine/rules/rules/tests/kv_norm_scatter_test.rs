@@ -3,14 +3,14 @@
 use tessera_rules as _;
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, Graph, Pairs, Role, Size, TensorType};
+use tessera_graph::{DType, Dim, DimExpr, Graph, Pairs, Role, Size, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, View, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{EntryKind, Mask, Model, Norm, Port};
+use tessera_trace::{EntryKind, Mask, Model, Norm, Port, Vector};
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -18,6 +18,38 @@ enum Mode {
     BareRms,
     WeightedRms(Option<Pairs>),
     QkvWeighted(Option<Pairs>),
+    ZeroCenteredPartial { rotary: u64 },
+    QkvZeroCenteredPartial { rotary: u64, strided_q: bool },
+    QkvMropePartial { rotary: u64, sections: [u32; 3] },
+}
+
+fn zc_norm(
+    x: &tessera_trace::Tensor,
+    gain: tessera_trace::Tensor,
+    eps: f32,
+) -> tessera_trace::Tensor {
+    let r = x.rms(eps);
+    r.add(&r.mul_vector(&Vector::of(gain)))
+}
+
+fn partial_rope(
+    x: tessera_trace::Tensor,
+    pos: &tessera_trace::Tensor,
+    dim: u64,
+    rotary: u64,
+    mrope: Option<[u32; 3]>,
+) -> tessera_trace::Tensor {
+    let turn = |t: tessera_trace::Tensor| match mrope {
+        Some(sec) => t.mrope_pairs(pos, 1_000_000.0, sec, true, Pairs::Halves),
+        None => t.rope(pos, 1_000_000.0, Pairs::Halves),
+    };
+    if rotary == dim {
+        return turn(x);
+    }
+    let axis = x.ty().rank() as u32 - 1;
+    let front = x.slice(axis, 0u64, rotary);
+    let back = x.slice(axis, rotary, dim - rotary);
+    turn(front).concat(&back)
 }
 
 fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: Mode) -> Graph {
@@ -48,9 +80,16 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
         },
     ];
     let m = Model::new(dims);
+    let q_dim_expr = match mode {
+        Mode::QkvZeroCenteredPartial {
+            strided_q: true, ..
+        }
+        | Mode::QkvMropePartial { .. } => DimExpr::from(HeadDim) * 2u64,
+        _ => DimExpr::from(HeadDim),
+    };
     let q_tok = Port {
         role: Role::Tokens,
-        ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
+        ty: TensorType::new(vec![Rows.into(), Heads.into(), q_dim_expr], DType::F32),
     };
     let tok = Port {
         role: Role::Tokens,
@@ -111,6 +150,89 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
             };
             (q_ready, k_ready, v, slots, pos)
         }
+        Mode::ZeroCenteredPartial { rotary } => {
+            let w_port = Port {
+                role: Role::Tokens,
+                ty: TensorType::new([HeadDim], DType::F32),
+            };
+            let [q, k, v, w_in, slots, pos] = m.entry(
+                EntryKind::Step,
+                [
+                    q_tok,
+                    tok.clone(),
+                    tok,
+                    w_port,
+                    id(Role::Slots),
+                    id(Role::Positions),
+                ],
+            );
+            let kn = zc_norm(&k, w_in, 1e-6);
+            (q, partial_rope(kn, &pos, dim, rotary, None), v, slots, pos)
+        }
+        Mode::QkvZeroCenteredPartial { rotary, strided_q } => {
+            let w_port = Port {
+                role: Role::Tokens,
+                ty: TensorType::new([HeadDim], DType::F32),
+            };
+            let [q_in, k, v, qw, kw, slots, pos] = m.entry(
+                EntryKind::Step,
+                [
+                    q_tok,
+                    tok.clone(),
+                    tok,
+                    w_port.clone(),
+                    w_port,
+                    id(Role::Slots),
+                    id(Role::Positions),
+                ],
+            );
+            let q_src = if strided_q {
+                q_in.slice(2, 0u64, HeadDim)
+            } else {
+                q_in
+            };
+            let qn = zc_norm(&q_src, qw, 1e-6);
+            let kn = zc_norm(&k, kw, 1e-6);
+            (
+                partial_rope(qn, &pos, dim, rotary, None),
+                partial_rope(kn, &pos, dim, rotary, None),
+                v,
+                slots,
+                pos,
+            )
+        }
+        Mode::QkvMropePartial { rotary, sections } => {
+            let w_port = Port {
+                role: Role::Tokens,
+                ty: TensorType::new([HeadDim], DType::F32),
+            };
+            let mr_port = Port {
+                role: Role::Positions,
+                ty: TensorType::new(vec![Rows.into(), DimExpr::from(3u64)], DType::U32),
+            };
+            let [q_in, k, v, qw, kw, slots, pos, mr] = m.entry(
+                EntryKind::Step,
+                [
+                    q_tok,
+                    tok.clone(),
+                    tok,
+                    w_port.clone(),
+                    w_port,
+                    id(Role::Slots),
+                    id(Role::Positions),
+                    mr_port,
+                ],
+            );
+            let qn = zc_norm(&q_in.slice(2, 0u64, HeadDim), qw, 1e-6);
+            let kn = zc_norm(&k, kw, 1e-6);
+            (
+                partial_rope(qn, &mr, dim, rotary, Some(sections)),
+                partial_rope(kn, &mr, dim, rotary, Some(sections)),
+                v,
+                slots,
+                pos,
+            )
+        }
         Mode::L2Clip | Mode::BareRms => {
             let [q, k, v, slots, pos] = m.entry(
                 EntryKind::Step,
@@ -125,7 +247,7 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
             let k_ready = match mode {
                 Mode::L2Clip => k.l2_clip(4.0, 1e-6),
                 Mode::BareRms => k.rms(1e-6),
-                Mode::WeightedRms(_) | Mode::QkvWeighted(_) => unreachable!(),
+                _ => unreachable!(),
             };
             (q, k_ready, v.rms(1e-6), slots, pos)
         }
@@ -158,9 +280,18 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
         case.mode,
     );
     let w_count = match case.mode {
-        Mode::QkvWeighted(_) => 2,
-        Mode::WeightedRms(_) => 1,
+        Mode::QkvWeighted(_)
+        | Mode::QkvZeroCenteredPartial { .. }
+        | Mode::QkvMropePartial { .. } => 2,
+        Mode::WeightedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
         Mode::L2Clip | Mode::BareRms => 0,
+    };
+    let q_dim = match case.mode {
+        Mode::QkvZeroCenteredPartial {
+            strided_q: true, ..
+        }
+        | Mode::QkvMropePartial { .. } => case.dim * 2,
+        _ => case.dim,
     };
     let weights: Vec<Tensor> = (0..w_count)
         .map(|_| {
@@ -170,7 +301,7 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
             )
         })
         .collect();
-    let q_elems = case.q_heads * case.dim;
+    let q_elems = case.q_heads * q_dim;
     let elems = case.heads * case.dim;
     for settings in runs() {
         for &(x_f, kv_f, tol) in case.forms {
@@ -180,7 +311,7 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
                 let n = slots.len();
                 let mut inputs = vec![
                     Tensor::f32(
-                        vec![n, case.q_heads, case.dim],
+                        vec![n, case.q_heads, q_dim],
                         (0..n * q_elems).map(|_| draws.draw()).collect(),
                     ),
                     Tensor::f32(
@@ -195,6 +326,11 @@ fn verify_case(case: &Case<'_>, draws: &mut Noise) {
                 inputs.extend(weights.iter().cloned());
                 inputs.push(Tensor::u32(vec![n], slots.clone()));
                 inputs.push(Tensor::u32(vec![n], pos.clone()));
+                if matches!(case.mode, Mode::QkvMropePartial { .. }) {
+                    let coords: Vec<u32> =
+                        pos.iter().flat_map(|&p| [p, p + 3, p * 2 + 1]).collect();
+                    inputs.push(Tensor::u32(vec![n, 3], coords));
+                }
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                 let mut dev = Device::guess(&settings)
                     .with_compute(Compute::Exact)
@@ -308,4 +444,98 @@ fn kv_rope_scatter_matches() {
             &mut draws,
         );
     }
+}
+
+#[test]
+fn kv_partial_rope_matches() {
+    let mut draws = Noise(107);
+    let batches = [(vec![0; 4], (0..4).collect()), (vec![0, 1], vec![4, 0])];
+    let forms: &[(&'static dyn Stored, &'static dyn Stored, f32)] = &[
+        (F32_FORM, F32_FORM, 5e-3),
+        (BF16_FORM, BF16_FORM, 2e-2),
+        (BF16_FORM, FP8_FORM, 2e-1),
+    ];
+    for (q_heads, dim, mode, expect) in [
+        (
+            4,
+            256,
+            Mode::ZeroCenteredPartial { rotary: 64 },
+            "rms_rope_scatter",
+        ),
+        (
+            8,
+            256,
+            Mode::QkvZeroCenteredPartial {
+                rotary: 64,
+                strided_q: true,
+            },
+            "qkv_rope_scatter",
+        ),
+        (
+            4,
+            256,
+            Mode::QkvZeroCenteredPartial {
+                rotary: 256,
+                strided_q: false,
+            },
+            "qkv_rope_scatter",
+        ),
+        (
+            8,
+            256,
+            Mode::QkvMropePartial {
+                rotary: 64,
+                sections: [11, 11, 10],
+            },
+            "qkv_rope_scatter",
+        ),
+    ] {
+        verify_case(
+            &Case {
+                q_heads,
+                heads: 2,
+                dim,
+                window: None,
+                mode,
+                expect,
+                vec_one: false,
+                batches: &batches,
+                forms,
+            },
+            &mut draws,
+        );
+    }
+    // Verify default lowering (without favoring) picks qkv_rope_scatter on CUDA sm_120.
+    let g = scatter_graph(
+        16,
+        2,
+        256,
+        None,
+        Mode::QkvMropePartial {
+            rotary: 64,
+            sections: [11, 11, 10],
+        },
+    );
+    let cuda = tessera_lower::Platform {
+        backend: "cuda".into(),
+        arch: "sm_120".into(),
+        name: "NVIDIA RTX 5090".into(),
+        units: 170,
+        bandwidth: 1792e9,
+        ..tessera_lower::Platform::host(tessera_lower::Limits::assumed())
+    };
+    let dev = Device::default()
+        .on(cuda)
+        .pinned(Pins::all(BF16_FORM).activations(F32_FORM).kept(BF16_FORM));
+    let plan = lower(&g, 0, &[(Context, 32), (Rows, 1)], &dev).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name() == "qkv_rope_scatter"),
+        "expected qkv_rope_scatter in {:?}",
+        plan.steps
+            .iter()
+            .map(|s| (s.rule, s.kernel.name()))
+            .collect::<Vec<_>>()
+    );
 }
