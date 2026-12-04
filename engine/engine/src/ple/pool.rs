@@ -10,6 +10,10 @@ use std::sync::{Arc, Condvar, Mutex};
 const READ_WORKERS: usize = 31;
 
 /// Below this span count Linux `WILLNEED` beats waking worker threads.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 const WILLNEED_MAX_SPANS: usize = 256;
 
 #[cfg(all(
