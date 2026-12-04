@@ -93,12 +93,16 @@ fn cuda_near_bf16_knobs() {
     let mut scoped_dev = dev.clone();
     scoped_dev
         .knobs
-        .parse("fast_mm_bf16_near@rows>=200:min_blocks=1")
+        .parse("fast_mm_bf16_near:min_blocks=1,rows=200..400,chip=sm_121")
         .unwrap();
     let big = lower(&g, 0, &[(Rows, 2)], &scoped_dev).unwrap();
     let small = lower(&g, 0, &[(Rows, 1)], &scoped_dev).unwrap();
+    let mut other_chip = scoped_dev;
+    other_chip.platform.arch = "sm_120".into();
+    let wrong_chip = lower(&g, 0, &[(Rows, 2)], &other_chip).unwrap();
     assert!(source_text(near_step(&big).unwrap()).contains("#define MM_NEAR_BLK 1"));
     assert!(source_text(near_step(&small).unwrap()).contains("#define MM_NEAR_BLK 2"));
+    assert!(source_text(near_step(&wrong_chip).unwrap()).contains("#define MM_NEAR_BLK 2"));
 
     let Some(cuda) = runs().into_iter().find(|s| {
         let p = &Device::guess(s).platform;
