@@ -89,7 +89,7 @@ fn split_k_choices(
         }
         let sk = if active_base <= 1024 && blk_per >= 12 {
             3
-        } else if active_base * 2 <= 2560 {
+        } else if total_rows <= 160 && active_base * 2 <= 2560 {
             2
         } else {
             1
