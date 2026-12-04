@@ -257,25 +257,17 @@ fn feeds_epilogue(tree: &Tree, t: T) -> bool {
     }
 }
 
-fn match_site(tree: &Tree, at: T) -> Option<Site> {
+fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
     let y_bf16 = plain_bf16(tree.node(at).form)?;
-    if feeds_epilogue(tree, at) {
-        return None;
-    }
     let (mat, mode, a, b) = gemv_epilogue(tree, at)?;
-    let mut cur = at;
-    while cur != mat {
-        let prev = tree.node(cur).args[0];
-        if sole_reader(tree, prev) != Some(cur) {
-            return None;
-        }
-        cur = prev;
-    }
     let mnode = tree.node(mat);
     if mnode.term != Term::Op(Op::Matmul) {
         return None;
     }
     let (x, w) = (mnode.args[0], mnode.args[1]);
+    if want_x.is_some_and(|wx| wx != x) {
+        return None;
+    }
     if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
         return None;
     }
@@ -285,6 +277,17 @@ fn match_site(tree: &Tree, at: T) -> Option<Site> {
     };
     if n == 0 || k == 0 || !k.is_multiple_of(8) || tree.elements(x) != k || tree.elements(at) != n {
         return None;
+    }
+    if feeds_epilogue(tree, at) {
+        return None;
+    }
+    let mut cur = at;
+    while cur != mat {
+        let prev = tree.node(cur).args[0];
+        if sole_reader(tree, prev) != Some(cur) {
+            return None;
+        }
+        cur = prev;
     }
     Some(Site {
         out: at,
@@ -302,7 +305,7 @@ fn match_site(tree: &Tree, at: T) -> Option<Site> {
 }
 
 fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
-    let first = match_site(tree, at)?;
+    let first = match_site(tree, at, None)?;
     let want_c = tree.compute_at(first.mat);
     let mut group = Vec::with_capacity(MAX_OUTS);
     let x_id = first.x;
@@ -311,11 +314,10 @@ fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
     group.push(first);
     for i in ((x_id.0 + 1)..at.0).rev() {
         let t = T(i);
-        let Some(s) = match_site(tree, t) else {
+        let Some(s) = match_site(tree, t, Some(x_id)) else {
             continue;
         };
-        if s.x != x_id
-            || s.k != k
+        if s.k != k
             || s.x_bf16 != x_bf16
             || tree.compute_at(s.mat) != want_c
             || tree.outputs.iter().any(|(o, _)| *o == t)
