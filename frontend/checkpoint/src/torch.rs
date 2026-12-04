@@ -255,11 +255,6 @@ impl Torch {
         self.scalars.get(name).copied()
     }
 
-    /// All numeric scalars collected from nested dicts.
-    pub fn scalars(&self) -> &BTreeMap<String, f64> {
-        &self.scalars
-    }
-
     /// A tensor's values in row-major order, widened to f32.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
         let (view, entry) = self
