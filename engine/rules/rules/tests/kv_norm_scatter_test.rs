@@ -101,155 +101,85 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
     };
     let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (keys, vals) = (m.kept(kept.clone()), m.kept(kept));
-    let (q, k_ready, v_ready, slots, pos) = match mode {
+    let w_port = Port {
+        role: Role::Tokens,
+        ty: TensorType::new([HeadDim], DType::F32),
+    };
+    let mut ports = vec![q_tok, tok.clone(), tok];
+    let w_n = match mode {
+        Mode::QkvWeighted(_)
+        | Mode::QkvZeroCenteredPartial { .. }
+        | Mode::QkvMropePartial { .. } => 2,
+        Mode::WeightedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
+        Mode::L2Clip | Mode::BareRms => 0,
+    };
+    for _ in 0..w_n {
+        ports.push(w_port.clone());
+    }
+    ports.push(id(Role::Slots));
+    ports.push(id(Role::Positions));
+    if matches!(mode, Mode::QkvMropePartial { .. }) {
+        ports.push(Port {
+            role: Role::Positions,
+            ty: TensorType::new(vec![Rows.into(), DimExpr::from(3u64)], DType::U32),
+        });
+    }
+    let ins = m.entry_many(EntryKind::Step, &ports);
+    let (q_in, k_in, v_in) = (ins[0].clone(), ins[1].clone(), ins[2].clone());
+    let (slots, pos) = (ins[3 + w_n].clone(), ins[4 + w_n].clone());
+    let (q, k_ready, v_ready) = match mode {
         Mode::WeightedRms(pairs) => {
-            let w_port = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([HeadDim], DType::F32),
-            };
-            let [q, k, v, w_in, slots, pos] = m.entry(
-                EntryKind::Step,
-                [
-                    q_tok,
-                    tok.clone(),
-                    tok,
-                    w_port,
-                    id(Role::Slots),
-                    id(Role::Positions),
-                ],
-            );
-            let normed = k.rms_norm(&Norm::of(w_in), 1e-6);
+            let normed = k_in.rms_norm(&Norm::of(ins[3].clone()), 1e-6);
             let k_ready = match pairs {
                 Some(p) => normed.rope(&pos, 1_000_000.0, p),
                 None => normed,
             };
-            (q, k_ready, v, slots, pos)
+            (q_in, k_ready, v_in)
         }
         Mode::QkvWeighted(pairs) => {
-            let w_port = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([HeadDim], DType::F32),
-            };
-            let [q, k, v, qw, kw, slots, pos] = m.entry(
-                EntryKind::Step,
-                [
-                    q_tok,
-                    tok.clone(),
-                    tok,
-                    w_port.clone(),
-                    w_port,
-                    id(Role::Slots),
-                    id(Role::Positions),
-                ],
-            );
-            let qn = q.rms_norm(&Norm::of(qw), 1e-6);
-            let kn = k.rms_norm(&Norm::of(kw), 1e-6);
+            let qn = q_in.rms_norm(&Norm::of(ins[3].clone()), 1e-6);
+            let kn = k_in.rms_norm(&Norm::of(ins[4].clone()), 1e-6);
             let (q_ready, k_ready) = match pairs {
                 Some(p) => (qn.rope(&pos, 1_000_000.0, p), kn.rope(&pos, 1_000_000.0, p)),
                 None => (qn, kn),
             };
-            (q_ready, k_ready, v, slots, pos)
+            (q_ready, k_ready, v_in)
         }
         Mode::ZeroCenteredPartial { rotary } => {
-            let w_port = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([HeadDim], DType::F32),
-            };
-            let [q, k, v, w_in, slots, pos] = m.entry(
-                EntryKind::Step,
-                [
-                    q_tok,
-                    tok.clone(),
-                    tok,
-                    w_port,
-                    id(Role::Slots),
-                    id(Role::Positions),
-                ],
-            );
-            let kn = zc_norm(&k, w_in, 1e-6);
-            (q, partial_rope(kn, &pos, dim, rotary, None), v, slots, pos)
+            let kn = zc_norm(&k_in, ins[3].clone(), 1e-6);
+            (q_in, partial_rope(kn, &pos, dim, rotary, None), v_in)
         }
         Mode::QkvZeroCenteredPartial { rotary, strided_q } => {
-            let w_port = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([HeadDim], DType::F32),
-            };
-            let [q_in, k, v, qw, kw, slots, pos] = m.entry(
-                EntryKind::Step,
-                [
-                    q_tok,
-                    tok.clone(),
-                    tok,
-                    w_port.clone(),
-                    w_port,
-                    id(Role::Slots),
-                    id(Role::Positions),
-                ],
-            );
             let q_src = if strided_q {
                 q_in.slice(2, 0u64, HeadDim)
             } else {
                 q_in
             };
-            let qn = zc_norm(&q_src, qw, 1e-6);
-            let kn = zc_norm(&k, kw, 1e-6);
+            let qn = zc_norm(&q_src, ins[3].clone(), 1e-6);
+            let kn = zc_norm(&k_in, ins[4].clone(), 1e-6);
             (
                 partial_rope(qn, &pos, dim, rotary, None),
                 partial_rope(kn, &pos, dim, rotary, None),
-                v,
-                slots,
-                pos,
+                v_in,
             )
         }
         Mode::QkvMropePartial { rotary, sections } => {
-            let w_port = Port {
-                role: Role::Tokens,
-                ty: TensorType::new([HeadDim], DType::F32),
-            };
-            let mr_port = Port {
-                role: Role::Positions,
-                ty: TensorType::new(vec![Rows.into(), DimExpr::from(3u64)], DType::U32),
-            };
-            let [q_in, k, v, qw, kw, slots, pos, mr] = m.entry(
-                EntryKind::Step,
-                [
-                    q_tok,
-                    tok.clone(),
-                    tok,
-                    w_port.clone(),
-                    w_port,
-                    id(Role::Slots),
-                    id(Role::Positions),
-                    mr_port,
-                ],
-            );
-            let qn = zc_norm(&q_in.slice(2, 0u64, HeadDim), qw, 1e-6);
-            let kn = zc_norm(&k, kw, 1e-6);
+            let qn = zc_norm(&q_in.slice(2, 0u64, HeadDim), ins[3].clone(), 1e-6);
+            let kn = zc_norm(&k_in, ins[4].clone(), 1e-6);
+            let mr = &ins[5 + w_n];
             (
-                partial_rope(qn, &mr, dim, rotary, Some(sections)),
-                partial_rope(kn, &mr, dim, rotary, Some(sections)),
-                v,
-                slots,
-                pos,
+                partial_rope(qn, mr, dim, rotary, Some(sections)),
+                partial_rope(kn, mr, dim, rotary, Some(sections)),
+                v_in,
             )
         }
         Mode::L2Clip | Mode::BareRms => {
-            let [q, k, v, slots, pos] = m.entry(
-                EntryKind::Step,
-                [
-                    q_tok,
-                    tok.clone(),
-                    tok,
-                    id(Role::Slots),
-                    id(Role::Positions),
-                ],
-            );
             let k_ready = match mode {
-                Mode::L2Clip => k.l2_clip(4.0, 1e-6),
-                Mode::BareRms => k.rms(1e-6),
+                Mode::L2Clip => k_in.l2_clip(4.0, 1e-6),
+                Mode::BareRms => k_in.rms(1e-6),
                 _ => unreachable!(),
             };
-            (q, k_ready, v.rms(1e-6), slots, pos)
+            (q_in, k_ready, v_in.rms(1e-6))
         }
     };
     let by = [&slots, &pos];

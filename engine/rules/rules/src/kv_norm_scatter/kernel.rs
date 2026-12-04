@@ -181,8 +181,10 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
         let mut z2 = v2.z * by;
         let mut z3 = v2.w * by;
         if weighted {
+            let zc = if zero_centered { 1.0f32 } else { 0.0f32 };
+            let mut wt = F32x4::new(0.0, 0.0, 0.0, 0.0);
+            let mut wt2 = F32x4::new(0.0, 0.0, 0.0, 0.0);
             if col < head_width {
-                let mut wt = F32x4::new(1.0, 1.0, 1.0, 1.0);
                 if qkv {
                     if is_q {
                         wt = q_w.load4(col as u64);
@@ -192,42 +194,27 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                 } else {
                     wt = w.load4(col as u64);
                 }
-                if zero_centered {
-                    y0 += y0 * wt.x;
-                    y1 += y1 * wt.y;
-                    y2 += y2 * wt.z;
-                    y3 += y3 * wt.w;
-                } else {
-                    y0 *= wt.x;
-                    y1 *= wt.y;
-                    y2 *= wt.z;
-                    y3 *= wt.w;
-                }
             }
-            if CHUNKS == 2 {
-                if col2 < head_width {
-                    let mut wt2 = F32x4::new(1.0, 1.0, 1.0, 1.0);
-                    if qkv {
-                        if is_q {
-                            wt2 = q_w.load4(col2 as u64);
-                        } else {
-                            wt2 = w.load4(col2 as u64);
-                        }
+            if CHUNKS == 2 && col2 < head_width {
+                if qkv {
+                    if is_q {
+                        wt2 = q_w.load4(col2 as u64);
                     } else {
                         wt2 = w.load4(col2 as u64);
                     }
-                    if zero_centered {
-                        z0 += z0 * wt2.x;
-                        z1 += z1 * wt2.y;
-                        z2 += z2 * wt2.z;
-                        z3 += z3 * wt2.w;
-                    } else {
-                        z0 *= wt2.x;
-                        z1 *= wt2.y;
-                        z2 *= wt2.z;
-                        z3 *= wt2.w;
-                    }
+                } else {
+                    wt2 = w.load4(col2 as u64);
                 }
+            }
+            y0 = y0 * (wt.x + zc);
+            y1 = y1 * (wt.y + zc);
+            y2 = y2 * (wt.z + zc);
+            y3 = y3 * (wt.w + zc);
+            if CHUNKS == 2 {
+                z0 = z0 * (wt2.x + zc);
+                z1 = z1 * (wt2.y + zc);
+                z2 = z2 * (wt2.z + zc);
+                z3 = z3 * (wt2.w + zc);
             }
         }
         let mut o0 = y0;
