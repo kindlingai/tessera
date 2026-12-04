@@ -93,6 +93,37 @@ TESSERA_FN void pbf16_store_y(u8* __restrict__ out, u64 off, float v) {
     }
 }
 
+template <bool X_BF16, bool FUSED, u32 RN>
+TESSERA_FN void pbf16_accum_k(const u8* __restrict__ x, u64 x_row, const u16* __restrict__ w0,
+                              const u16* __restrict__ w1, u64 base_row, u32 c0, u32 n, u32 k,
+                              u32 lane, float g0[RN], float g1[RN], float u0[RN], float u1[RN]) {
+#pragma unroll
+    for (u32 r = 0u; r < RN; r++) {
+        g0[r] = 0.0f;
+        g1[r] = 0.0f;
+        if constexpr (FUSED) {
+            u0[r] = 0.0f;
+            u1[r] = 0.0f;
+        }
+    }
+    for (u32 i = lane << 3u; i < k; i += 256u) {
+        float xv[8];
+        pbf16_load_x8<X_BF16>(x, x_row + i, xv);
+#pragma unroll
+        for (u32 r = 0u; r < RN; r++) {
+            if (c0 + r < n) {
+                u64 w_off = (base_row + r) * u64(k) + i;
+                uint4 wg = *reinterpret_cast<const uint4*>(w0 + w_off);
+                pbf16_fma8(g0[r], g1[r], xv, wg);
+                if constexpr (FUSED) {
+                    uint4 wu = *reinterpret_cast<const uint4*>(w1 + w_off);
+                    pbf16_fma8(u0[r], u1[r], xv, wu);
+                }
+            }
+        }
+    }
+}
+
 template <bool X_BF16, bool Y_BF16, bool FUSED, u32 RN>
 TESSERA_FN void pbf16_dec_run(const u8* __restrict__ x, const u16* __restrict__ w0,
                               const u16* __restrict__ w1, const u32* __restrict__ ids,
@@ -117,33 +148,8 @@ TESSERA_FN void pbf16_dec_run(const u8* __restrict__ x, const u16* __restrict__ 
     u32 id = raw - first;
     u64 base_row = u64(id) * u64(stride) + u64(offset) + u64(c0);
     u64 x_row = u64(repeat == 1u ? row : (row / repeat)) * u64(k);
-    float g0[RN];
-    float g1[RN];
-    float u0[RN];
-    float u1[RN];
-#pragma unroll
-    for (u32 r = 0u; r < RN; r++) {
-        g0[r] = 0.0f;
-        g1[r] = 0.0f;
-        u0[r] = 0.0f;
-        u1[r] = 0.0f;
-    }
-    for (u32 i = lane << 3u; i < k; i += 256u) {
-        float xv[8];
-        pbf16_load_x8<X_BF16>(x, x_row + i, xv);
-#pragma unroll
-        for (u32 r = 0u; r < RN; r++) {
-            if (c0 + r < n) {
-                u64 w_off = (base_row + r) * u64(k) + i;
-                uint4 wg = *reinterpret_cast<const uint4*>(w0 + w_off);
-                pbf16_fma8(g0[r], g1[r], xv, wg);
-                if constexpr (FUSED) {
-                    uint4 wu = *reinterpret_cast<const uint4*>(w1 + w_off);
-                    pbf16_fma8(u0[r], u1[r], xv, wu);
-                }
-            }
-        }
-    }
+    float g0[RN], g1[RN], u0[RN], u1[RN];
+    pbf16_accum_k<X_BF16, FUSED, RN>(x, x_row, w0, w1, base_row, c0, n, k, lane, g0, g1, u0, u1);
 #pragma unroll
     for (u32 r = 0u; r < RN; r++) {
         u32 col = c0 + r;
@@ -184,25 +190,9 @@ TESSERA_FN void pbf16_mix_run(const u8* __restrict__ x, const u16* __restrict__ 
                             : reinterpret_cast<const float*>(gates)[row];
         u32 id = raw - first;
         u64 base_row = u64(id) * u64(stride) + u64(offset) + u64(c0);
-        u64 x_row = u64(row) * u64(k);
-        float a0[RN];
-        float a1[RN];
-#pragma unroll
-        for (u32 r = 0u; r < RN; r++) {
-            a0[r] = 0.0f;
-            a1[r] = 0.0f;
-        }
-        for (u32 i = lane << 3u; i < k; i += 256u) {
-            float xv[8];
-            pbf16_load_x8<X_BF16>(x, x_row + i, xv);
-#pragma unroll
-            for (u32 r = 0u; r < RN; r++) {
-                if (c0 + r < n) {
-                    uint4 wv = *reinterpret_cast<const uint4*>(w + (base_row + r) * u64(k) + i);
-                    pbf16_fma8(a0[r], a1[r], xv, wv);
-                }
-            }
-        }
+        float a0[RN], a1[RN];
+        pbf16_accum_k<X_BF16, false, RN>(x, u64(row) * u64(k), w, nullptr, base_row, c0, n, k, lane,
+                                         a0, a1, a0, a1);
 #pragma unroll
         for (u32 r = 0u; r < RN; r++) {
             if (c0 + r < n) sum[r] = fmaf(gate, a0[r] + a1[r], sum[r]);

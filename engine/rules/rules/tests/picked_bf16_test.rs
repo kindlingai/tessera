@@ -89,6 +89,19 @@ fn dev_for(
     Device::default().on(platform).with(&recipe).pinned(pins)
 }
 
+fn assert_close(got: &[f32], fref: &[f32], tol: f32, tag: &str) {
+    let max_diff = got
+        .iter()
+        .zip(fref.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let cos = cosine_f32(got, fref);
+    assert!(
+        max_diff < tol && cos > 0.9999,
+        "{tag}: max_diff={max_diff} cos={cos}"
+    );
+}
+
 fn rule_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, &'static str)> {
     plan.steps
         .iter()
@@ -202,25 +215,17 @@ fn picked_bf16_parity() {
                             .unwrap();
                     }
                     let y = runner.run(&views).unwrap().remove(0);
-                    let got = y.floats().unwrap();
-                    let fref = want[0].floats().unwrap();
-                    let max_diff = got
-                        .iter()
-                        .zip(fref.iter())
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
                     let tol = if out_form.name() == "bf16" {
                         2e-2
                     } else {
                         1e-4
                     };
-                    let cos = cosine_f32(got, fref);
-                    assert!(
-                        max_diff < tol && cos > 0.9999,
-                        "fused={fused} act={} out={} specs={specs:?}: max_diff={max_diff} cos={cos}",
+                    let tag = format!(
+                        "fused={fused} act={} out={} specs={specs:?}",
                         act_form.name(),
                         out_form.name()
                     );
+                    assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
                 }
             }
         }
@@ -271,24 +276,17 @@ fn picked_bf16_parity() {
                     .load_weight(0, &Weight::Packed(BF16_FORM, wg_raw.clone()))
                     .unwrap();
                 let y = runner.run(&views).unwrap().remove(0);
-                let (got, fref) = (y.floats().unwrap(), want[0].floats().unwrap());
-                let max_diff = got
-                    .iter()
-                    .zip(fref.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
                 let tol = if out_form.name() == "bf16" {
                     4e-2
                 } else {
                     2e-4
                 };
-                let cos = cosine_f32(got, fref);
-                assert!(
-                    max_diff < tol && cos > 0.9999,
-                    "mix act={} out={} specs={specs:?}: max_diff={max_diff} cos={cos}",
+                let tag = format!(
+                    "mix act={} out={} specs={specs:?}",
                     act_form.name(),
                     out_form.name()
                 );
+                assert_close(y.floats().unwrap(), want[0].floats().unwrap(), tol, &tag);
             }
         }
     }
