@@ -21,7 +21,7 @@ fn near_src(plan: &tessera_lower::Plan) -> Option<(u64, &'static str)> {
         panic!()
     };
     let src = text.0.into_iter().find(|s| !s.is_empty()).unwrap();
-    Some((step.kernel.identity(), src))
+    Some((step.kernel.identity().1, src))
 }
 
 #[test]
