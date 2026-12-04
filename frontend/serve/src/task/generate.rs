@@ -272,6 +272,12 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
             recipe.pins = recipe.pins.site(site, form);
         }
         recipe.pins.spots.extend(over.spots);
+    } else {
+        for (pat, form) in base.named {
+            if pat.contains("overlay") {
+                recipe.pins = recipe.pins.pin(&pat, form);
+            }
+        }
     }
     if let Some(form) = options.lower_kept {
         recipe.pins = recipe.pins.kept(form);
@@ -756,11 +762,13 @@ fn serve(
     }
 }
 
-/// Repacks target weights and head for dtype overrides.
+/// Applies overlays, then repacks target weights for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,
     bundle: tessera_bundle::Bundle,
 ) -> Result<tessera_bundle::Bundle, String> {
+    let bundle = tessera_bundle::apply_overlays(bundle, &load.options.overlays)
+        .map_err(|e| e.to_string())?;
     tessera_bundle::repack_weights(
         bundle,
         load.given("--weight-dtype"),

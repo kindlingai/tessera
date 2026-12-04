@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
-use tessera_bundle::Overrides;
+use tessera_bundle::{OverlaySpec, Overrides};
 use tessera_engine::hf::LAYERS;
 use tessera_engine::note;
 use tessera_engine::progress::{Open, Progress, Unit};
@@ -22,7 +22,7 @@ use tessera_tasks::api::{Info, SamplingDefaults};
 /// The flags for `Options::flag` and `Options::switch`.
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
-[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
+[--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <path[:scale]>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
     let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
@@ -48,6 +48,8 @@ pub struct Options {
     pub dtypes: Vec<tessera_engine::Dtype>,
     /// Kernel shape values, after the recipe's.
     pub shapes: tessera_engine::Knobs,
+    /// Repeatable `--overlay` weight patches, applied in order.
+    pub overlays: Vec<OverlaySpec>,
     /// Optional shared paged KV row pool across all slots.
     pub kv_cache_tokens: Option<usize>,
     /// Repeatable `--kv-store` tier specs, or `off`/`none`.
@@ -126,6 +128,7 @@ impl Default for Options {
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
+            overlays: Vec::new(),
             kv_cache_tokens: None,
             kv_stores: Vec::new(),
             kv_keep: None,
@@ -234,6 +237,7 @@ impl Options {
             }
             "--shape" => self.shapes.parse(&value).ok()?,
             "--dtype" => self.dtypes.push(tessera_engine::Dtype::parse(&value).ok()?),
+            "--overlay" => self.overlays.push(OverlaySpec::parse(&value).ok()?),
             "--kv-cache-tokens" => {
                 let n: usize = value.parse().ok()?;
                 if n == 0 {

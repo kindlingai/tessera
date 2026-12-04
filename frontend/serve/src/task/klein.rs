@@ -23,7 +23,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let largest = load.count("--image-size", 512);
     let (dir, config, progress) = (o.model.clone(), o.config.clone(), o.progress.clone());
     let script = load.given("--script").map(PathBuf::from);
-    let mut loras = Vec::new();
+    let mut loras = o.overlays.clone();
     for raw in load.all("--lora") {
         loras.push(LoraSpec::parse(raw)?);
     }

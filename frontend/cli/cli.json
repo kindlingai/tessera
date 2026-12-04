@@ -170,6 +170,10 @@
           "takes": true
         },
         {
+          "flag": "--overlay",
+          "takes": true
+        },
+        {
           "flag": "--clip",
           "takes": true
         },
@@ -536,6 +540,10 @@
             },
             {
               "flag": "--lora",
+              "takes": true
+            },
+            {
+              "flag": "--overlay",
               "takes": true
             },
             {

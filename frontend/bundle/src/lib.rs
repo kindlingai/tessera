@@ -18,6 +18,7 @@ mod mtp_test;
 pub mod names;
 #[cfg(test)]
 mod names_test;
+pub mod overlay;
 #[cfg(test)]
 mod overrides_test;
 pub mod parts;
@@ -28,8 +29,9 @@ pub mod sprite;
 pub mod taps;
 
 pub use arch::architectures;
+pub use overlay::apply_overlays;
 pub use repack::{repack_head, repack_weights};
-pub use tessera_checkpoint::LoraSpec;
+pub use tessera_overlay::{LoraSpec, OverlaySpec};
 
 use names::Rule;
 use serde::Deserialize;

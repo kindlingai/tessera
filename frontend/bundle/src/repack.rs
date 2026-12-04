@@ -193,6 +193,9 @@ impl Stream for RepackStream {
 
 fn keep_float(path: &[PathSeg]) -> bool {
     matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
+        || path
+            .iter()
+            .any(|seg| matches!(seg, PathSeg::Field(f) if f == "overlay"))
 }
 
 fn is_head(path: &[PathSeg]) -> bool {
