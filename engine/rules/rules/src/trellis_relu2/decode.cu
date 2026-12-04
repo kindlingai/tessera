@@ -614,21 +614,21 @@ struct r2_dec_up_run {
 
 #if !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 1
-R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, false, R2_UP_BTAB, r2_dec_up_k2_mul1,
-                 r2_dec_up_k3_mul1, r2_dec_up_k4_mul1, r2_dec_up_k3_pmcgx, r2_dec_up_k4_pmcgx,
-                 r2_dec_up_gen)
+R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, false, R2_UP_BTAB, r2c_dec_up_k2_mul1,
+                 r2c_dec_up_k3_mul1, r2c_dec_up_k4_mul1, r2c_dec_up_k3_pmcgx, r2c_dec_up_k4_pmcgx,
+                 r2c_dec_up_gen)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 4
-R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, true, 2048u, r2_dec_up2_k2_mul1,
-                 r2_dec_up2_k3_mul1, r2_dec_up2_k4_mul1, r2_dec_up2_k3_pmcgx, r2_dec_up2_k4_pmcgx,
-                 r2_dec_up2_gen)
+R2_DEC_EMIT_FAST(R2_DEC_UP_FAST, R2_DEC_UP_GEN, true, 2048u, r2c_dec_up2_k2_mul1,
+                 r2c_dec_up2_k3_mul1, r2c_dec_up2_k4_mul1, r2c_dec_up2_k3_pmcgx, r2c_dec_up2_k4_pmcgx,
+                 r2c_dec_up2_gen)
 #endif
 #else
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 1
-R2_DEC_UP_K2(r2_dec_up_k2_gen, false)
+R2_DEC_UP_K2(r2c_dec_up_k2_gen, false)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 4
-R2_DEC_UP_K2(r2_dec_up2_k2_gen, true)
+R2_DEC_UP_K2(r2c_dec_up2_k2_gen, true)
 #endif
 #endif
 
@@ -935,21 +935,21 @@ struct r2_dec_dn_run {
 
 #if !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 2
-R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, false, 1024u, r2_dec_dn1_k2_mul1,
-                 r2_dec_dn1_k3_mul1, r2_dec_dn1_k4_mul1, r2_dec_dn1_k3_pmcgx, r2_dec_dn1_k4_pmcgx,
-                 r2_dec_dn1_gen)
+R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, false, 1024u, r2c_dec_dn1_k2_mul1,
+                 r2c_dec_dn1_k3_mul1, r2c_dec_dn1_k4_mul1, r2c_dec_dn1_k3_pmcgx, r2c_dec_dn1_k4_pmcgx,
+                 r2c_dec_dn1_gen)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 3
-R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, true, 2048u, r2_dec_dn2_k2_mul1,
-                 r2_dec_dn2_k3_mul1, r2_dec_dn2_k4_mul1, r2_dec_dn2_k3_pmcgx, r2_dec_dn2_k4_pmcgx,
-                 r2_dec_dn2_gen)
+R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, true, 2048u, r2c_dec_dn2_k2_mul1,
+                 r2c_dec_dn2_k3_mul1, r2c_dec_dn2_k4_mul1, r2c_dec_dn2_k3_pmcgx, r2c_dec_dn2_k4_pmcgx,
+                 r2c_dec_dn2_gen)
 #endif
 #else
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 2
-R2_DEC_DN_K2(r2_dec_dn1_k2_gen, false)
+R2_DEC_DN_K2(r2c_dec_dn1_k2_gen, false)
 #endif
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 3
-R2_DEC_DN_K2(r2_dec_dn2_k2_gen, true)
+R2_DEC_DN_K2(r2c_dec_dn2_k2_gen, true)
 #endif
 #endif
 
