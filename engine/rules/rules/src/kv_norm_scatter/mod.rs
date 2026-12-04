@@ -645,68 +645,6 @@ fn match_norm(tree: &Tree, id: T, allow_clip: bool) -> Option<NormMatch> {
     }
 }
 
-struct ResolvedRope {
-    mode: u32,
-    xor: u32,
-    theta: f32,
-    turned: usize,
-    rotary_width: usize,
-    mrope: Option<(T, usize, usize)>,
-}
-
-fn resolve_rope(
-    rope: Option<RopeMatch>,
-    head_width: usize,
-    lane_cap: usize,
-    chunks: u32,
-    lanes: usize,
-) -> Option<ResolvedRope> {
-    match rope {
-        None => Some(ResolvedRope {
-            mode: ROPE_NONE,
-            xor: 0,
-            theta: 10_000.0,
-            turned: head_width / 2,
-            rotary_width: head_width,
-            mrope: None,
-        }),
-        Some(rm) if rm.pairs == Pairs::Adjacent && rm.mrope.is_none() && chunks > 0 => {
-            let rot_w = rm.rotary_width.unwrap_or(head_width);
-            Some(ResolvedRope {
-                mode: ROPE_ADJ,
-                xor: 0,
-                theta: rm.theta,
-                turned: rm.turned.map_or(rot_w / 2, |v| v as usize),
-                rotary_width: rot_w,
-                mrope: None,
-            })
-        }
-        Some(rm) if rm.pairs == Pairs::Halves && chunks > 0 && lanes == 32 => {
-            let rot_w = rm.rotary_width.unwrap_or(head_width);
-            let turned = rm.turned.map_or(rot_w / 2, |v| v as usize);
-            let xor = if rot_w <= lane_cap {
-                if !rot_w.is_multiple_of(8) || !(rot_w / 8).is_power_of_two() {
-                    return None;
-                }
-                (rot_w / 8) as u32
-            } else if chunks == 2 && rot_w == lane_cap * 2 && rm.mrope.is_none() {
-                0
-            } else {
-                return None;
-            };
-            Some(ResolvedRope {
-                mode: ROPE_HALF,
-                xor,
-                theta: rm.theta,
-                turned,
-                rotary_width: rot_w,
-                mrope: rm.mrope,
-            })
-        }
-        Some(_) => None,
-    }
-}
-
 fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     let node = tree.node(at);
     let Term::Op(Op::Append(index)) = node.term else {
@@ -774,57 +712,22 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     } else {
         0
     };
-    let rr = resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;
-    let (mrope_id, mrope_s1, mrope_s2) = match rr.mrope {
-        Some((id, s1, s2)) => (Some(id), s1, s2),
-        None => (None, 0, 0),
-    };
-    let k = KvNormScatter {
+    let rr = qsa_qk::resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;
+    Some(qsa_qk::build_scatter(
+        tree,
         vec,
-        lanes: tree.lanes,
         tok_rows,
         heads,
-        q_heads: 0,
-        q_stride: head_width,
-        q_row_stride: 0,
-        v_row_stride: 0,
-        v_offset: 0,
-        k_plain: false,
-        head_width,
         total_width,
-        slots: node.shape[0],
+        node.shape[0],
         context,
-        is_clip: nm.is_clip,
-        weighted: nm.weight.is_some(),
-        zero_centered: nm.zero_centered,
-        mrope_s1,
-        mrope_s2,
-        rope_mode: rr.mode,
-        rope_xor: rr.xor,
-        rotary_width: rr.rotary_width,
-        turned: rr.turned,
-        threshold: nm.threshold,
-        eps: nm.eps,
-        theta: rr.theta,
+        index,
         kept,
-        sparse: tree.is_sparse_kept(index),
-        x_form: plain(in_node.form),
-        w_form,
-        out_form: writable(node.form),
-        q_form: F32_FORM,
-    };
-    let mut reads = vec![
-        Read::Node(input_id),
-        Read::Node(slots),
-        Read::Node(positions),
-    ];
-    if let Some(mr_id) = mrope_id {
-        reads.push(Read::Node(mr_id));
-    }
-    if let Some(w_id) = nm.weight {
-        reads.push(Read::Node(w_id));
-    }
-    Some((k, reads))
+        &nm,
+        &rr,
+        [plain(in_node.form), w_form, writable(node.form), F32_FORM],
+        [input_id, slots, positions],
+    ))
 }
 
 fn peel_q_input(

@@ -1,9 +1,143 @@
 //! Fused QSA indexer Q norm + RoPE and K paged scatter.
 
-use super::{KvNormScatter, Tune, WIDE, match_norm, match_rope, peel_reshapes, resolve_rope};
-use tessera_graph::{DType, Op, View};
-use tessera_lower::form::{F32_FORM, plain, writable};
+use super::{
+    KvNormScatter, NormMatch, ROPE_ADJ, ROPE_HALF, ROPE_NONE, RopeMatch, Tune, WIDE, match_norm,
+    match_rope, peel_reshapes,
+};
+use tessera_codegen::kept::Layout;
+use tessera_graph::{DType, Op, Pairs, View};
+use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{Draft, Read, T, Term, Tree};
+
+pub(super) struct ResolvedRope {
+    pub mode: u32,
+    pub xor: u32,
+    pub theta: f32,
+    pub turned: usize,
+    pub rotary_width: usize,
+    pub mrope: Option<(T, usize, usize)>,
+}
+
+pub(super) fn resolve_rope(
+    rope: Option<RopeMatch>,
+    head_width: usize,
+    lane_cap: usize,
+    chunks: u32,
+    lanes: usize,
+) -> Option<ResolvedRope> {
+    match rope {
+        None => Some(ResolvedRope {
+            mode: ROPE_NONE,
+            xor: 0,
+            theta: 10_000.0,
+            turned: head_width / 2,
+            rotary_width: head_width,
+            mrope: None,
+        }),
+        Some(rm) if rm.pairs == Pairs::Adjacent && rm.mrope.is_none() && chunks > 0 => {
+            let rot_w = rm.rotary_width.unwrap_or(head_width);
+            Some(ResolvedRope {
+                mode: ROPE_ADJ,
+                xor: 0,
+                theta: rm.theta,
+                turned: rm.turned.map_or(rot_w / 2, |v| v as usize),
+                rotary_width: rot_w,
+                mrope: None,
+            })
+        }
+        Some(rm) if rm.pairs == Pairs::Halves && chunks > 0 && lanes == 32 => {
+            let rot_w = rm.rotary_width.unwrap_or(head_width);
+            let turned = rm.turned.map_or(rot_w / 2, |v| v as usize);
+            let xor = if rot_w <= lane_cap {
+                if !rot_w.is_multiple_of(8) || !(rot_w / 8).is_power_of_two() {
+                    return None;
+                }
+                (rot_w / 8) as u32
+            } else if chunks == 2 && rot_w == lane_cap * 2 && rm.mrope.is_none() {
+                0
+            } else {
+                return None;
+            };
+            Some(ResolvedRope {
+                mode: ROPE_HALF,
+                xor,
+                theta: rm.theta,
+                turned,
+                rotary_width: rot_w,
+                mrope: rm.mrope,
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_scatter(
+    tree: &Tree,
+    vec: u32,
+    tok_rows: usize,
+    heads: usize,
+    total_width: usize,
+    slots_n: usize,
+    context: usize,
+    index: u32,
+    kept: &'static dyn Layout,
+    nm: &NormMatch,
+    rr: &ResolvedRope,
+    forms: [&'static dyn Stored; 4],
+    base_reads: [T; 3],
+) -> (KvNormScatter, Vec<Read>) {
+    let (mrope_id, mrope_s1, mrope_s2) = match rr.mrope {
+        Some((id, s1, s2)) => (Some(id), s1, s2),
+        None => (None, 0, 0),
+    };
+    let k = KvNormScatter {
+        vec,
+        lanes: tree.lanes,
+        tok_rows,
+        heads,
+        q_heads: 0,
+        q_stride: nm.head_width,
+        q_row_stride: 0,
+        v_row_stride: 0,
+        v_offset: 0,
+        k_plain: false,
+        head_width: nm.head_width,
+        total_width,
+        slots: slots_n,
+        context,
+        is_clip: nm.is_clip,
+        weighted: nm.weight.is_some(),
+        zero_centered: nm.zero_centered,
+        mrope_s1,
+        mrope_s2,
+        rope_mode: rr.mode,
+        rope_xor: rr.xor,
+        rotary_width: rr.rotary_width,
+        turned: rr.turned,
+        threshold: nm.threshold,
+        eps: nm.eps,
+        theta: rr.theta,
+        kept,
+        sparse: tree.is_sparse_kept(index),
+        x_form: forms[0],
+        w_form: forms[1],
+        out_form: forms[2],
+        q_form: forms[3],
+    };
+    let mut reads = vec![
+        Read::Node(base_reads[0]),
+        Read::Node(base_reads[1]),
+        Read::Node(base_reads[2]),
+    ];
+    if let Some(mr_id) = mrope_id {
+        reads.push(Read::Node(mr_id));
+    }
+    if let Some(w_id) = nm.weight {
+        reads.push(Read::Node(w_id));
+    }
+    (k, reads)
+}
 
 fn slice_parts(tree: &Tree, raw: T) -> Option<(T, usize, usize, usize)> {
     let t = peel_reshapes(tree, raw);
@@ -118,51 +252,31 @@ pub(super) fn find_qsa_qk_site(tree: &Tree, at: T) -> Option<Draft> {
         return None;
     };
     let rr = resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;
-    let (mrope_id, mrope_s1, mrope_s2) = match rr.mrope {
-        Some((id, s1, s2)) => (Some(id), s1, s2),
-        None => (None, 0, 0),
-    };
-    let k = KvNormScatter {
-        vec: WIDE,
-        lanes: tree.lanes,
+    let (mut k, reads) = build_scatter(
+        tree,
+        WIDE,
         tok_rows,
         heads,
-        q_heads,
-        q_stride: head_width,
-        q_row_stride: in_stride,
-        v_row_stride: in_stride,
-        v_offset,
-        k_plain: true,
-        head_width,
         total_width,
-        slots: node.shape[0],
+        node.shape[0],
         context,
-        is_clip: false,
-        weighted: q_nm.weight.is_some(),
-        zero_centered: q_nm.zero_centered,
-        mrope_s1,
-        mrope_s2,
-        rope_mode: rr.mode,
-        rope_xor: rr.xor,
-        rotary_width: rr.rotary_width,
-        turned: rr.turned,
-        threshold: 1.0,
-        eps: q_nm.eps,
-        theta: rr.theta,
+        index,
         kept,
-        sparse: tree.is_sparse_kept(index),
-        x_form: plain(qk_node.form),
-        w_form,
-        out_form: writable(node.form),
-        q_form: writable(q_node.form),
-    };
-    let mut reads = vec![Read::Node(qk), Read::Node(slots), Read::Node(positions)];
-    if let Some(mr_id) = mrope_id {
-        reads.push(Read::Node(mr_id));
-    }
-    if let Some(w_id) = q_nm.weight {
-        reads.push(Read::Node(w_id));
-    }
+        &q_nm,
+        &rr,
+        [
+            plain(qk_node.form),
+            w_form,
+            writable(node.form),
+            writable(q_node.form),
+        ],
+        [qk, slots, positions],
+    );
+    k.q_heads = q_heads;
+    k.q_row_stride = in_stride;
+    k.v_row_stride = in_stride;
+    k.v_offset = v_offset;
+    k.k_plain = true;
     let k_elems = tok_rows * total_width;
     Some(Draft::new(k, reads, k_elems).also(q_out, q_elems))
 }
