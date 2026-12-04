@@ -424,25 +424,23 @@ fn arx_cuda_parity() {
         }
     }
 
-    // One-shot and pipelined (disjoint and aliased) F32 all_gather.
-    for (rows, width, grid, aliased) in [
-        (2usize, 64usize, 1u32, false),
-        (4usize, 20_480usize, 4u32, false),
-        (4usize, 20_480usize, 4u32, true),
-    ] {
-        let n = rows * width;
-        let v0: Vec<f32> = (0..n).map(|i| (i % 97) as f32 * 0.25 + 1.0).collect();
-        let v1: Vec<f32> = (0..n).map(|i| -((i % 89) as f32) * 0.125 - 0.5).collect();
-        let in_b = [upload_f32(ctx, &v0), upload_f32(ctx, &v1)];
+    // One-shot and pipelined (disjoint and aliased) F32/BF16 all_gather.
+    let run_ag2 = |kernel: &_,
+                   rows: usize,
+                   width: usize,
+                   grid: u32,
+                   elem: usize,
+                   aliased: bool,
+                   b0: &[u8],
+                   b1: &[u8]| {
+        let in_b = [upload_bytes(ctx, b0), upload_bytes(ctx, b1)];
         let mut out_b = [
-            DeviceBuffer::alloc(ctx, n * 2 * 4).unwrap(),
-            DeviceBuffer::alloc(ctx, n * 2 * 4).unwrap(),
+            DeviceBuffer::alloc(ctx, b0.len() * 2).unwrap(),
+            DeviceBuffer::alloc(ctx, b1.len() * 2).unwrap(),
         ];
         if aliased {
-            let b0: Vec<u8> = v0.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let b1: Vec<u8> = v1.iter().flat_map(|v| v.to_le_bytes()).collect();
-            out_b[0].upload(0, &b0).unwrap();
-            out_b[1].upload(0, &b1).unwrap();
+            out_b[0].upload(0, b0).unwrap();
+            out_b[1].upload(0, b1).unwrap();
         }
         ctx.finish().unwrap();
         for r in 0..2 {
@@ -461,74 +459,55 @@ fn arx_cuda_parity() {
                 .u32(2)
                 .u32(1)
                 .u64(timeout);
-            ctx.launch(&k_ag_f32, (grid, 1, 1), (256, 1, 1), 0, &mut args)
+            ctx.launch(kernel, (grid, 1, 1), (256, 1, 1), 0, &mut args)
                 .unwrap();
         }
         ctx.set_lane(0);
         ctx.synchronize().unwrap();
-        let cols = width * 2;
+        let row_b = width * elem;
+        let stride_b = row_b * 2;
+        let mut raw = vec![0u8; rows * stride_b];
         for (r, ob) in out_b.iter().enumerate() {
-            let got = download_f32(ob, rows * cols);
+            ob.download(0, &mut raw).unwrap();
             for row in 0..rows {
-                for col in (0..width).step_by(if width > 1024 { 257 } else { 1 }) {
-                    assert_eq!(got[row * cols + col], v0[row * width + col], "ag_f32 r={r}");
-                    assert_eq!(
-                        got[row * cols + width + col],
-                        v1[row * width + col],
-                        "ag_f32 r={r}"
-                    );
-                }
+                let want0 = &b0[row * row_b..(row + 1) * row_b];
+                let want1 = &b1[row * row_b..(row + 1) * row_b];
+                assert_eq!(
+                    &raw[row * stride_b..row * stride_b + row_b],
+                    want0,
+                    "ag r={r} row={row} s=0"
+                );
+                assert_eq!(
+                    &raw[row * stride_b + row_b..(row + 1) * stride_b],
+                    want1,
+                    "ag r={r} row={row} s=1"
+                );
             }
         }
-    }
-    for (rows, width, grid) in [(2usize, 64usize, 1u32), (4usize, 40_960usize, 4u32)] {
+    };
+    for (rows, width, grid, aliased) in [
+        (2, 64, 1, false),
+        (4, 20_480, 4, false),
+        (4, 20_480, 4, true),
+    ] {
         let n = rows * width;
-        let v0: Vec<u16> = (0..n)
-            .map(|i| f32_to_bf16((i % 73) as f32 * 0.25 + 0.5))
+        let b0: Vec<u8> = (0..n)
+            .flat_map(|i| ((i % 97) as f32 * 0.25 + 1.0).to_le_bytes())
             .collect();
-        let v1: Vec<u16> = (0..n)
-            .map(|i| f32_to_bf16((i % 67) as f32 * 0.125 - 1.0))
+        let b1: Vec<u8> = (0..n)
+            .flat_map(|i| (-((i % 89) as f32) * 0.125 - 0.5).to_le_bytes())
             .collect();
-        let in_b = [upload_bf16(ctx, &v0), upload_bf16(ctx, &v1)];
-        let out_b = [
-            DeviceBuffer::alloc(ctx, n * 2 * 2).unwrap(),
-            DeviceBuffer::alloc(ctx, n * 2 * 2).unwrap(),
-        ];
-        ctx.finish().unwrap();
-        for r in 0..2 {
-            ctx.set_lane(1 + r as u8);
-            let mut args = base_args(r);
-            args.u64(in_b[r].device_ptr())
-                .u64(out_b[r].device_ptr())
-                .u32(rows as u32)
-                .u32(width as u32)
-                .u32(r as u32)
-                .u32(2)
-                .u32(1)
-                .u64(timeout);
-            ctx.launch(&k_ag_bf16, (grid, 1, 1), (256, 1, 1), 0, &mut args)
-                .unwrap();
-        }
-        ctx.set_lane(0);
-        ctx.synchronize().unwrap();
-        let cols = width * 2;
-        for (r, ob) in out_b.iter().enumerate() {
-            let got = download_bf16(ob, rows * cols);
-            for row in 0..rows {
-                for col in (0..width).step_by(if width > 1024 { 257 } else { 1 }) {
-                    assert_eq!(
-                        got[row * cols + col],
-                        v0[row * width + col],
-                        "ag_bf16 r={r}"
-                    );
-                    assert_eq!(
-                        got[row * cols + width + col],
-                        v1[row * width + col],
-                        "ag_bf16 r={r}"
-                    );
-                }
-            }
-        }
+        run_ag2(&k_ag_f32, rows, width, grid, 4, aliased, &b0, &b1);
+    }
+    for (rows, width, grid) in [(2, 64, 1), (4, 40_960, 4)] {
+        let n = rows * width;
+        let b0: Vec<u8> = (0..n)
+            .flat_map(|i| f32_to_bf16((i % 73) as f32 * 0.25 + 0.5).to_le_bytes())
+            .collect();
+        let b1: Vec<u8> = (0..n)
+            .flat_map(|i| f32_to_bf16((i % 67) as f32 * 0.125 - 1.0).to_le_bytes())
+            .collect();
+        run_ag2(&k_ag_bf16, rows, width, grid, 2, false, &b0, &b1);
     }
 
     drop(guard);
