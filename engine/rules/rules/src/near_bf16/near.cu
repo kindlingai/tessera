@@ -1,14 +1,19 @@
+// Pipelined 128x128 BF16 Tensor-Core 3x3 near convolution.
 #include <tessera/1/core>
-#include <tessera/1/mma>
 #include <tessera/1/matmul>
-
-using namespace tessera;
+#include <tessera/1/mma>
 
 #if defined(TESSERA_CUDA)
 
-#ifndef MM_NEAR_BLK
-#define MM_NEAR_BLK 2
-#endif
+using namespace tessera;
+
+union alignas(16) near_smem {
+    struct {
+        u32 sw[3][128][16];
+        u32 sx[3][128][16];
+    } k;
+    float out[64][132];
+};
 
 static __device__ __forceinline__ void near_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -35,14 +40,6 @@ static __device__ __forceinline__ u32 near_swiz(u32 r, u32 c) {
     return (c ^ ((r >> 1u) & 3u)) << 2u;
 }
 
-union alignas(16) near_smem {
-    struct {
-        u32 sw[3][128][16];
-        u32 sx[3][128][16];
-    } k;
-    float out[64][132];
-};
-
 static __device__ __forceinline__ void near_mma_stage(
     const u32 (*sx)[16], const u32 (*sw)[16], u32 mb, u32 nb, u32 lane, float acc[4][4][4]) {
     u32 lar = lane & 15u, lah = lane >> 4u;
@@ -67,6 +64,10 @@ static __device__ __forceinline__ void near_mma_stage(
     }
 }
 
+#ifndef MM_NEAR_STORE_CS
+#define MM_NEAR_STORE_CS 1
+#endif
+
 static __device__ __forceinline__ void near_drain(
     const float (&sm)[64][132], const mma::o_t* other, const u8* bias_p,
     mma::y_t* out, u32 br, u32 n0, u32 m, u32 n, u32 mode, u32 tid) {
@@ -87,7 +88,7 @@ static __device__ __forceinline__ void near_drain(
                 else if (epi::per_col(code)) mma::load_o4(other + col, b);
                 matmul::apply_epi4(other, off, b, vals, mode);
             }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && MM_NEAR_STORE_CS
 #if defined(Y_BF16)
             u32 lo = mma::f32x2_to_bf16x2(vals[0], vals[1]);
             u32 hi = mma::f32x2_to_bf16x2(vals[2], vals[3]);
@@ -107,6 +108,13 @@ static __device__ __forceinline__ void near_drain(
     }
 }
 
+#ifndef MM_NEAR_BLK
+#define MM_NEAR_BLK 2
+#endif
+#ifndef MM_NEAR_SWIZZLE
+#define MM_NEAR_SWIZZLE 8u
+#endif
+
 // 3-stage pipelined BF16 Tensor-Core 3x3 conv, 128x128 per block.
 extern "C" __global__ __launch_bounds__(256, MM_NEAR_BLK) void tessera_mm_bf128x128_near(
     const u16* x, const u16* w, const u32* ids, const mma::o_t* other, const u8* bias_p,
@@ -116,7 +124,7 @@ extern "C" __global__ __launch_bounds__(256, MM_NEAR_BLK) void tessera_mm_bf128x
     u32 nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u;
     if (blockIdx.x >= nb || blockIdx.y >= mb) return;
     u32 bx = blockIdx.x, by = blockIdx.y;
-    matmul::swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by);
+    matmul::swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by, u32(MM_NEAR_SWIZZLE));
     u32 n0 = bx << 7u, r0 = by << 7u, m_base = wm << 5u, n_base = (warp & 1u) << 6u;
     u32 steps = (k + 31u) >> 5u, c_steps = cin >> 5u;
     u32 tr = tid >> 2u, tc = tid & 3u, tsw = near_swiz(tr, tc);

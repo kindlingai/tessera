@@ -1,16 +1,29 @@
 //! Pipelined CUDA BF16 Tensor-Core 3x3 convolution over gathered neighbours.
 
-use crate::io::{THREADS, cuda_needs, epi_accepts, push_epi_reads, x_accepts};
-use crate::{MatmulBase, MmDims, check_mm_base_with, match_cuda_scaled_site};
 use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, has_bias2, has_other};
 use tessera_graph::Order;
+use tessera_linear::io::{THREADS, cuda_needs, epi_accepts, push_epi_reads, x_accepts};
+use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_cuda_scaled_site};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 
+tessera_lower::knob_table! {
+    kernel "fast_mm_bf16_near" as NearTune;
+    min_blocks = 2, knob 1..=8;
+    swizzle = 8, knob 1..=64;
+    store_cs = 1, knob 0..=1;
+    min_n = 64, knob 16..=512;
+    min_m = 1, knob 1..=4096;
+}
+
 const TAPS: usize = 9;
 const SMEM: usize = 48 * 1024;
-const NEAR_BF16: &str = include_str!("near_bf16.cu");
+const MAX_M: usize = (u32::MAX as usize) - 128;
+const MAX_N: usize = (u32::MAX as usize) - 128;
+const MAX_K: usize = (u32::MAX as usize) - 32;
+const NEAR_BF16: &str = include_str!("near.cu");
 
 tessera_device::device_module!(
     near_bf16_src,
@@ -32,7 +45,17 @@ tessera_device::device_module!(
     shape = Shape::grid(near_grid(self.m, self.n), THREADS),
     load = near_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.k, self.pixels, self.cin, self.mode, self.y_bf16, self.o_bf16,
+        self.m,
+        self.n,
+        self.k,
+        self.pixels,
+        self.cin,
+        self.mode,
+        self.y_bf16,
+        self.o_bf16,
+        self.min_blocks,
+        self.swizzle,
+        self.store_cs,
     )),
     unproven,
 )]
@@ -45,6 +68,9 @@ struct FastMmNear {
     mode: u32,
     y_bf16: bool,
     o_bf16: bool,
+    min_blocks: usize,
+    swizzle: usize,
+    store_cs: bool,
 }
 
 fn near_grid(m: usize, n: usize) -> (usize, usize) {
@@ -71,7 +97,12 @@ fn near_needs() -> Needs {
 }
 
 fn near_source(k: &FastMmNear) -> tessera_lower::Source {
-    let mut defs = vec![("X_BF16", 1usize)];
+    let mut defs = vec![
+        ("X_BF16", 1usize),
+        ("MM_NEAR_BLK", k.min_blocks),
+        ("MM_NEAR_SWIZZLE", k.swizzle),
+        ("MM_NEAR_STORE_CS", usize::from(k.store_cs)),
+    ];
     if k.y_bf16 {
         defs.push(("Y_BF16", 1));
     }
@@ -152,7 +183,7 @@ fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
         form,
         ..
     } = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if form.name() != "bf16" || n < 64 || !n.is_multiple_of(16) {
+    if form.name() != "bf16" || !n.is_multiple_of(16) || m > MAX_M || n > MAX_N || k > MAX_K {
         return None;
     }
     let near: Near = tree.site(x)?;
@@ -162,7 +193,18 @@ fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
         || !near.cin.is_multiple_of(32)
         || k != TAPS * near.cin
         || tree.node(near.src).form.name() != "bf16"
+        || m.checked_mul(n).is_none()
+        || u32::try_from(near.pixels).is_err()
+        || u32::try_from(near.cin).is_err()
     {
+        return None;
+    }
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let tune = NearTune::at(&tree.knobs, target);
+    if m < tune.min_m() || n < tune.min_n() {
         return None;
     }
     Some(NearSite {
@@ -182,6 +224,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD {
         return None;
     }
+    let target = Target {
+        rows: site.m as u64,
+        chip: &tree.chip,
+    };
+    let tune = NearTune::at(&tree.knobs, target);
     let mm = FastMmNear {
         m: site.m,
         n: site.n,
@@ -191,6 +238,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         mode: epi.mode,
         y_bf16: epi.y_bf16,
         o_bf16: epi.o_bf16,
+        min_blocks: tune.min_blocks(),
+        swizzle: tune.swizzle(),
+        store_cs: tune.store_cs() != 0,
     };
     let reads = [site.src, site.w, site.ids]
         .into_iter()
