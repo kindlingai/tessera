@@ -36,7 +36,7 @@ staged() {
 }
 
 fail_staged() {
-  echo "::error::npm holds $pkg@$VERSION as staged ($1). Run 'npm stage list $pkg', then 'npm stage approve <id>' to publish it or 'npm stage reject <id>' to let a rerun publish it again. Then rerun this job."
+  echo "::error::npm holds $pkg@$VERSION as staged ($1). Run 'npm stage list $pkg', then 'npm stage approve <id>' to publish it or 'npm stage reject <id>' to let a rerun publish it again. Then rerun this job. If 'npm stage list' shows nothing, npm holds the version where no command can reach it: ask npm support to release it, or publish a new version."
   exit 1
 }
 
