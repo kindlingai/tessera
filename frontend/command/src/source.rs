@@ -266,9 +266,8 @@ pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
 
 /// Opens the raw recipe and explicit `--profile` name.
 pub(crate) fn open_recipe(origin: &Origin) -> Result<(Option<Recipe>, Option<String>), Stop> {
-    let settings = tessera_frontend_settings::read();
-    let cache = settings.recipes;
-    let recipe_side = match origin {
+    let cache = tessera_frontend_settings::read().recipes;
+    let side = match origin {
         Origin::Paired(r, _) => Some(r.as_ref()),
         Origin::Profiled(_, _)
         | Origin::Recipe(_)
@@ -277,15 +276,22 @@ pub(crate) fn open_recipe(origin: &Origin) -> Result<(Option<Recipe>, Option<Str
         | Origin::Kindling(_) => Some(origin),
         Origin::Model(_) | Origin::Hub(_) => None,
     };
-    let Some(side) = recipe_side else {
+    open_recipe_side(side, cache.as_deref())
+}
+
+fn open_recipe_side(
+    side: Option<&Origin>,
+    cache: Option<&Path>,
+) -> Result<(Option<Recipe>, Option<String>), Stop> {
+    let Some(side) = side else {
         return Ok((None, None));
     };
     let (inner, profile) = unwrap_profile(side);
     let recipe = match inner {
-        Origin::Recipe(src) => Some(Recipe::open(src, cache.as_deref())?),
+        Origin::Recipe(src) => Some(Recipe::open(src, cache)?),
         Origin::Builtin(name) => Some(builtin(name).ok_or(Stop::Usage)??),
         Origin::Catalog(family) => Some(choose(family)?.1),
-        Origin::Kindling(spec) => Some(kindling(spec, cache.as_deref())?),
+        Origin::Kindling(spec) => Some(kindling(spec, cache)?),
         _ => None,
     };
     Ok((recipe, profile.map(String::from)))
@@ -331,20 +337,7 @@ impl Source {
             | Origin::Kindling(_) => (Some(&origin), None),
             Origin::Model(_) | Origin::Hub(_) => (None, Some(&origin)),
         };
-        let (raw_recipe, profile) = match recipe_side {
-            Some(side) => {
-                let (inner, p) = unwrap_profile(side);
-                let r = match inner {
-                    Origin::Recipe(src) => Some(Recipe::open(src, cache.as_deref())?),
-                    Origin::Builtin(name) => Some(builtin(name).ok_or(Stop::Usage)??),
-                    Origin::Catalog(family) => Some(choose(family)?.1),
-                    Origin::Kindling(spec) => Some(kindling(spec, cache.as_deref())?),
-                    _ => None,
-                };
-                (r, p.map(String::from))
-            }
-            None => (None, None),
-        };
+        let (raw_recipe, profile) = open_recipe_side(recipe_side, cache.as_deref())?;
         let recipe = match (raw_recipe, profile.as_deref()) {
             (Some(r), Some(p)) => Some(r.apply_profile(p)?),
             (r, _) => r,
