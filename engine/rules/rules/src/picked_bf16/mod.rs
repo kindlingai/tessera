@@ -31,44 +31,41 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_bounds(
-    rows: usize,
-    n: usize,
-    k: usize,
-    count: usize,
-    stride: usize,
-    offset: usize,
-    repeat: usize,
-    first: usize,
-) -> Option<()> {
-    if rows == 0
-        || n == 0
-        || k == 0
-        || !k.is_multiple_of(8)
-        || count == 0
-        || stride == 0
-        || repeat == 0
-        || !rows.is_multiple_of(repeat)
-    {
-        return None;
-    }
-    if offset.checked_add(n)? > stride {
+fn check_bounds(site: &sites::Matmul, pick: &sites::Picked) -> Option<usize> {
+    let (rows, n, k) = (site.m, site.n, site.k);
+    let first = pick.first.unwrap_or(0);
+    let ok = rows > 0
+        && n > 0
+        && k > 0
+        && k.is_multiple_of(8)
+        && pick.count > 0
+        && pick.stride > 0
+        && pick.repeat > 0
+        && rows.is_multiple_of(pick.repeat)
+        && pick.offset.checked_add(n)? <= pick.stride;
+    if !ok {
         return None;
     }
     u16::try_from(rows).ok()?;
-    u32::try_from(n).ok()?;
-    u32::try_from(k).ok()?;
-    u32::try_from(count).ok()?;
-    u32::try_from(stride).ok()?;
-    u32::try_from(offset).ok()?;
-    u32::try_from(repeat).ok()?;
-    u32::try_from(first).ok()?;
-    let x_rows = rows / repeat;
+    for dim in [
+        n,
+        k,
+        pick.count,
+        pick.stride,
+        pick.offset,
+        pick.repeat,
+        first,
+    ] {
+        u32::try_from(dim).ok()?;
+    }
+    let x_rows = rows / pick.repeat;
     x_rows.checked_mul(k)?.checked_mul(4)?;
-    count.checked_mul(stride)?.checked_mul(k)?.checked_mul(2)?;
+    pick.count
+        .checked_mul(pick.stride)?
+        .checked_mul(k)?
+        .checked_mul(2)?;
     rows.checked_mul(n)?.checked_mul(4)?;
-    Some(())
+    Some(x_rows)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -252,28 +249,13 @@ fn match_pick(tree: &Tree, at: T) -> Option<(sites::Matmul, sites::Picked, bool)
         return None;
     }
     let x_bf16 = plain_bf16(tree.node(site.x).form)?;
-    let x_elems = tree.elements(site.x);
-    if site.k == 0 || !x_elems.is_multiple_of(site.k) {
+    let x_rows = check_bounds(&site, &pick)?;
+    if tree.elements(site.x) != x_rows * site.k
+        || tree.elements(pick.ids) != site.m
+        || tree.elements(at) != site.m * site.n
+    {
         return None;
     }
-    let x_rows = x_elems / site.k;
-    if x_rows == 0 || !site.m.is_multiple_of(x_rows) || site.m / x_rows != pick.repeat {
-        return None;
-    }
-    if tree.elements(pick.ids) != site.m || tree.elements(at) != site.m.checked_mul(site.n)? {
-        return None;
-    }
-    let first = pick.first.unwrap_or(0);
-    check_bounds(
-        site.m,
-        site.n,
-        site.k,
-        pick.count,
-        pick.stride,
-        pick.offset,
-        pick.repeat,
-        first,
-    )?;
     Some((site, pick, x_bf16))
 }
 
