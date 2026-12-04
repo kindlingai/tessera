@@ -681,3 +681,135 @@ fn cuda_picked_group_shared() {
     }
     assert_eq!((g_n, p_n - g_n), (1, 2));
 }
+
+/// Input scales constant per 128-channel block, like exlr8 su_block.
+fn block_scales(experts: usize, n: usize, rng: &mut Noise) -> Tensor {
+    let mut v = Vec::with_capacity(experts * n);
+    for _ in 0..experts * n / 128 {
+        let s = -(0.005 + rng.draw().abs() * 0.025);
+        v.extend(std::iter::repeat_n(s, 128));
+    }
+    Tensor::f32(vec![experts, n], v)
+}
+
+/// Runs fused prefill with knobs, returning output and kernels.
+fn one_slot_run(
+    (settings, platform): &(tessera_lower::Settings, Platform),
+    spec: MoeSpec,
+    fname: &str,
+    weights: &[Tensor],
+    packs: &[Vec<u8>],
+    inputs: &[Tensor],
+    knobs: &[&str],
+) -> (Vec<f32>, Vec<String>) {
+    let mut device = Device::default().on(platform.clone()).with(&Recipe {
+        pins: moe_pins(fname, spec.bf16_io),
+        compute: Compute::Bf16,
+        favor: Some("picked_trellis_prefill".into()),
+        ..Recipe::default()
+    });
+    for k in knobs {
+        device.knobs.parse(k).unwrap();
+    }
+    let rows = inputs[0].shape[0] as u64;
+    let plan = lower(&moe_graph(spec, None), 0, &[(Rows, rows)], &device).unwrap();
+    let names = plan
+        .steps
+        .iter()
+        .map(|s| s.kernel.name().to_string())
+        .collect();
+    let form = named(fname).unwrap();
+    let mut runner = open(plan, settings).unwrap();
+    for (i, w) in weights.iter().enumerate() {
+        if i % 3 == 0 && i < 9 {
+            let packed = Weight::Packed(form, packs[i / 3].clone());
+            runner.load_weight(i as u32, &packed).unwrap();
+        } else {
+            runner.load(i as u32, w.view()).unwrap();
+        }
+    }
+    let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    let out = runner.run(&views).unwrap().remove(0);
+    (out.floats().unwrap().to_vec(), names)
+}
+
+#[test]
+fn cuda_one_slot_parity() {
+    let Some(ctx) = live_cuda() else {
+        return;
+    };
+    let spec = MoeSpec {
+        experts: 8,
+        top_k: 4,
+        out_dim: 256,
+        ..MoeSpec::default()
+    };
+    let (e, h, f, rows) = (spec.experts, spec.hidden, spec.ffn, 300usize);
+    for fname in [
+        "trellis_k2_mul1",
+        "trellis_k4_pmcgx",
+        "trellis_k3_pmul1x_f16",
+    ] {
+        let mut rng = Noise(0x51A7);
+        let shapes = [[e, h, f], [e, h, f], [e, f, h]];
+        let packs: Vec<_> = shapes
+            .iter()
+            .map(|&s| pack_form(s, fname, None, 1, &mut rng))
+            .collect();
+        let chan = |n: usize, rng: &mut Noise| {
+            let v = (0..e * n).map(|_| 0.25 + rng.draw().abs() * 0.5).collect();
+            Tensor::f32(vec![e, n], v)
+        };
+        let sign = |rng: &mut Noise| {
+            let v = (0..h)
+                .map(|_| if rng.word() & 1 == 0 { 1.0 } else { -1.0 })
+                .collect();
+            Tensor::f32(vec![h], v)
+        };
+        let form = named(fname).unwrap();
+        let mut weights = Vec::new();
+        for (i, s) in shapes.iter().enumerate() {
+            weights.push(Tensor::f32(
+                vec![s[0], s[2], s[1]],
+                form.unpack_all(&packs[i]),
+            ));
+            let su = if i < 2 {
+                block_scales(e, h, &mut rng)
+            } else {
+                chan(f, &mut rng)
+            };
+            let sv = if i < 2 {
+                chan(f, &mut rng)
+            } else {
+                block_scales(e, h, &mut rng)
+            };
+            weights.extend([su, sv]);
+        }
+        weights.extend([sign(&mut rng), sign(&mut rng)]);
+        let picks = (0..rows * 4)
+            .map(|i| ((i * 3 + i / 4) % e) as u32)
+            .collect();
+        let inputs = [
+            Tensor::f32(
+                vec![rows, h],
+                (0..rows * h).map(|_| rng.draw() * 0.5).collect(),
+            ),
+            Tensor::u32(vec![rows, 4], picks),
+            Tensor::f32(vec![rows, 4], vec![0.25; rows * 4]),
+        ];
+        let want = run(&moe_graph(spec, None), &weights, 0, &inputs).unwrap();
+        let want = want[0].floats().unwrap();
+        let args = (spec, fname, &weights[..], &packs[..], &inputs[..]);
+        let (stock, _) = one_slot_run(&ctx, args.0, args.1, args.2, args.3, args.4, &[]);
+        let knob = ["picked_trellis:one_slot=1"];
+        let (one, names) = one_slot_run(&ctx, args.0, args.1, args.2, args.3, args.4, &knob);
+        let single = |n: &String| n.starts_with("picked_trellis_prep") && !n.contains("prep2");
+        assert!(names.iter().any(single), "{fname}: {names:?}");
+        let (c_stock, c_one) = (cosine_f32(&stock, want), cosine_f32(&one, want));
+        assert!(one.iter().all(|v| v.is_finite()), "{fname}: non-finite");
+        assert!(
+            c_stock >= 0.99 && c_one >= c_stock - 2e-4,
+            "{fname}: one {c_one} stock {c_stock}"
+        );
+    }
+}
