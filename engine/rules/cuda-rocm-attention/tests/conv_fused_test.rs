@@ -484,17 +484,14 @@ fn build_tri_graph(wq: u64, wk: u64, wv: u64, rms: u64, bf16_w: bool) -> Graph {
 
 #[test]
 fn row1_tri_selection() {
-    let cuda = Platform {
-        backend: "cuda".into(),
-        arch: "sm_120".into(),
-        name: "NVIDIA RTX 5090".into(),
-        units: 170,
-        bandwidth: 1792e9,
-        ..Platform::host(Limits::assumed())
-    };
+    let mut plat = Platform::assumed(Limits::assumed());
+    plat.backend = "cuda".into();
+    plat.arch = "sm_120".into();
+    plat.units = 170;
+    plat.bandwidth = 1792e9;
     for (bf16_w, want) in [(false, "cf_row1_tri_f32"), (true, "cf_row1_tri_bf16")] {
         let g = build_tri_graph(2048, 2048, 4096, 128, bf16_w);
-        let mut dev = Device::default().on(cuda.clone());
+        let mut dev = Device::default().on(plat.clone());
         if bf16_w {
             dev = dev.pinned(Pins::all(BF16_FORM));
         }
