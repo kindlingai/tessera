@@ -319,6 +319,7 @@ fn prefill_rows_cap() {
     assert!(guided(&["batch:rows=5", "batch:decode_steps=2"]) < guided(&["batch:rows=5"]));
     assert_eq!(drained(true), drained(false));
     assert_eq!(held(), [true, true, false, false, true, false]);
+    orders();
 }
 
 /// Whether `Hold` offers answers alone after each launch.
@@ -339,6 +340,70 @@ fn held() -> Vec<bool> {
             hold.holds(true, true)
         })
         .collect()
+}
+
+/// A prompt of `n` tokens that ends after `max_tokens`.
+fn prompt(n: u32, max_tokens: usize) -> Request {
+    plain_req((0..n).map(|i| (i * 7 + 3) % 31).collect(), max_tokens)
+}
+
+/// Short prompts first, and long ones served all the same.
+fn orders() {
+    let off = ordered(&["batch:rows=8", "batch:order=0"]);
+    assert_eq!((ordered(&["batch:rows=8"]), off), (1, 6));
+    assert!(starved(&["batch:rows=8"]) < 20);
+    assert!(kept_age());
+}
+
+/// Whether a parked prompt beats a shorter, younger one.
+fn kept_age() -> bool {
+    let mut engine = toy_knobs(2, &["batch:rows=4"]);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let (old, sink) = counter();
+    batch.submit(prompt(12, 1), sink);
+    assert!(batch.step().unwrap());
+    let parked = batch.park().unwrap();
+    let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
+    let (new, sink) = counter();
+    batch.submit(prompt(10, 1), sink);
+    // Keys 8 and 10: the parked prompt goes first.
+    while *old.lock().unwrap() == 0 && *new.lock().unwrap() == 0 {
+        assert!(batch.step().unwrap());
+    }
+    *old.lock().unwrap() > 0
+}
+
+/// First-token step of a short prompt behind a long one.
+fn ordered(flags: &[&str]) -> usize {
+    let mut engine = toy_knobs(2, flags);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    batch.submit(prompt(40, 1), Box::new(|_| true));
+    let (made, sink) = counter();
+    batch.submit(prompt(4, 1), sink);
+    let mut steps = 0;
+    while *made.lock().unwrap() == 0 {
+        assert!(batch.step().unwrap() && steps < 20);
+        steps += 1;
+    }
+    steps
+}
+
+/// First-token step of a long prompt under endless short ones.
+fn starved(flags: &[&str]) -> usize {
+    let mut engine = toy_knobs(8, flags);
+    let mut batch = Batch::new(&mut engine, Box::new(Fair));
+    let (made, sink) = counter();
+    batch.submit(prompt(40, 1), sink);
+    let mut steps = 0;
+    while *made.lock().unwrap() == 0 {
+        // Twelve short prompt rows arrive for each eight-row step.
+        for _ in 0..3 {
+            batch.submit(prompt(4, 1), Box::new(|_| true));
+        }
+        assert!(batch.step().unwrap() && steps < 60);
+        steps += 1;
+    }
+    steps
 }
 
 /// Token events into a shared count.
