@@ -93,6 +93,7 @@ tessera_lower::knob_table! {
     split_k_max_blocks = 0, knob 0..=1024;
     reduce_min_blocks, knob 1..=16, unset;
     pf_min_blocks, knob 1..=4, unset;
+    one_slot = 0, knob 0..=1;
 }
 
 impl<'a> DtrTune<'a> {

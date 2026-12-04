@@ -43,6 +43,7 @@ const PTR_MIX_OUT: u32 = 128;
 const PTR_ZERO_PHASE: u32 = 1 << 24;
 const PTR_MIX_W_BF16: u32 = 1 << 25;
 const PTR_MIX_IN_BF16: u32 = 1 << 26;
+const PTR_SU_IN: u32 = 1 << 27;
 
 use super::tune::PickedTune;
 
@@ -530,6 +531,7 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
             step.read(if has_aux { aux_idx } else { 0 }),
             step.out(),
         ];
+        let su_at = ((k.post_flags & PTR_SU_IN) != 0).then_some(aux_idx + usize::from(has_aux));
         for c in [s.rows, s.n, s.k, s.count, s.first] {
             args.push(Arg::count(c));
         }
@@ -540,6 +542,8 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
             Arg::count(usize::from(s.turned)),
             Arg::value(&post_arg),
             Arg::value(&s.cap),
+            step.read(su_at.unwrap_or(0)),
+            step.read(su_at.map_or(0, |i| i + 1)),
         ]);
         args
     };
@@ -652,6 +656,25 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
     }
 }
 
+/// Prep: two scaled slots, or one rotated slot.
+fn prep_draft(prep: PickedPrep, x: T, su: [T; 2], bm: usize) -> Draft {
+    let len = pre_len(prep.rows, prep.count, prep.k, bm);
+    if !prep.dual {
+        return Draft::new(
+            prep,
+            [Read::Node(x), Read::Draft(0), Read::Node(su[0])],
+            len,
+        );
+    }
+    let reads = [
+        Read::Node(x),
+        Read::Draft(0),
+        Read::Node(su[0]),
+        Read::Node(su[1]),
+    ];
+    Draft::new(prep, reads, 2 * len)
+}
+
 /// Fuses picked MoE prefill: PickGroup + ptr_prep2 + up + gate(ROT_OUT) + down(+Mix).
 fn try_fuse_moe_prefill(
     tree: &Tree,
@@ -735,6 +758,7 @@ fn try_fuse_moe_prefill(
         None => (0, 0, down.rows * down.n, false),
     };
 
+    let one_slot = tune.one_slot() == 1;
     let prep2 = PickedPrep {
         rows: gate.rows,
         k: gate.k,
@@ -743,10 +767,15 @@ fn try_fuse_moe_prefill(
         first: gate.first,
         bm,
         turned: true,
-        dual: true,
+        dual: !one_slot,
         mx8,
         x_bf16: gate.x_bf16,
         min_blocks: prep_blk,
+    };
+    let su_in = if one_slot { PTR_SU_IN } else { 0 };
+    let with_su = |mut r: Vec<Read>, su: [T; 2]| {
+        r.extend(su.iter().filter(|_| one_slot).map(|&t| Read::Node(t)));
+        r
     };
     let up_k = PickedPrefill {
         site: up,
@@ -765,7 +794,7 @@ fn try_fuse_moe_prefill(
         bm,
         mx8,
         min_blocks: pre_blk,
-        post_flags: PTR_XSLOT1 | PTR_TILE_EXTRA | PTR_ROT_OUT,
+        post_flags: if one_slot { 0 } else { PTR_XSLOT1 } | PTR_TILE_EXTRA | PTR_ROT_OUT | su_in,
         mix_k: 0,
     };
     let down_k = PickedPrefill {
@@ -794,16 +823,7 @@ fn try_fuse_moe_prefill(
 
     let mut drafts = vec![
         group_draft(&down, down_reads[2], bm),
-        Draft::new(
-            prep2,
-            [
-                Read::Node(gate_reads[0]),
-                Read::Draft(0),
-                Read::Node(up_reads[3]),
-                Read::Node(gate_reads[3]),
-            ],
-            2 * pre_len(gate.rows, gate.count, gate.k, bm),
-        ),
+        prep_draft(prep2, gate_reads[0], [up_reads[3], gate_reads[3]], bm),
         Draft::new(
             up_k,
             [
@@ -816,14 +836,17 @@ fn try_fuse_moe_prefill(
         ),
         Draft::new(
             gate_k,
-            [
-                Read::Draft(1),
-                Read::Node(gate_reads[1]),
-                Read::Draft(0),
-                Read::Node(gate_reads[4]),
-                Read::Draft(2),
-                Read::Node(down_reads[3]),
-            ],
+            with_su(
+                vec![
+                    Read::Draft(1),
+                    Read::Node(gate_reads[1]),
+                    Read::Draft(0),
+                    Read::Node(gate_reads[4]),
+                    Read::Draft(2),
+                    Read::Node(down_reads[3]),
+                ],
+                [gate_reads[3], up_reads[3]],
+            ),
             pre_len(down.rows, down.count, down.k, bm),
         ),
         Draft::new(down_k, down_pre_reads, out_len),
