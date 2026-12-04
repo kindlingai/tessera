@@ -88,7 +88,7 @@ impl ResponseParser {
         }
     }
 
-    /// Copies `thinking_off` (with its budget) and `in_text` from a built-in with equal markers.
+    /// Copies `thinking_off`, its budget and `in_text` from a matching built-in.
     pub(crate) fn inherit_builtin(
         &mut self,
         chat: &Template,
