@@ -5,7 +5,8 @@ mod common;
 use tessera_cuda_kernels as _;
 
 use common::{
-    assert_entries, diff_cos, exec, fill_f32, group_kb, live_platform, step_entry, tok_port, tuned,
+    assert_entries, diff_cos, exec, fill_f32, group_kb, live_platform, step_dims, step_entry,
+    tok_port, tuned,
 };
 use tessera_device::module_text;
 use tessera_gpukit::backend::Backend;
@@ -31,16 +32,8 @@ const B8: &str = "cuda_gatedown_mx8_b8n16";
 const B16: &str = "cuda_gatedown_mx8_b16n64";
 
 fn gate_down_graph(width: u64, rank: u64, slots: u64, q: u64) -> Graph {
-    let mut dims = vec![
-        Dim::bounded(Rows, 4096),
-        Dim::fixed(Hidden, width),
-        Dim::fixed(GATE_IN, width * 2),
-        Dim::fixed(GATE_RANK, rank),
-    ];
-    if slots > 0 {
-        dims.push(Dim::fixed(SLOTS, slots));
-    }
-    let m = Model::new(dims);
+    let more = [(GATE_IN, width * 2), (GATE_RANK, rank), (SLOTS, slots)];
+    let m = Model::new(step_dims(width, &more));
     let plain_p = tok_port([Rows, Hidden], DType::F32);
     let both = if slots > 0 {
         let sl_p = tok_port([Rows, SLOTS, Hidden], DType::F32);

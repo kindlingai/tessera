@@ -5,8 +5,8 @@ use std::borrow::Borrow;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::{
-    Bf16, DType, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Shape,
-    TensorType,
+    Bf16, DType, Dim, DimExpr, DimName, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role,
+    Shape, TensorType,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, Plan, Settings, Source, Step};
@@ -265,4 +265,19 @@ pub fn assert_entries(src: &str, entries: &[&str]) {
     for entry in entries {
         assert!(src.contains(entry), "missing {entry}");
     }
+}
+
+/// Rows, hidden, then each `more` dim with a nonzero size.
+#[allow(dead_code)]
+pub fn step_dims(width: u64, more: &[(DimName, u64)]) -> Vec<Dim> {
+    let mut dims = vec![
+        Dim::bounded(DimName::Rows, 4096),
+        Dim::fixed(DimName::Hidden, width),
+    ];
+    for &(name, size) in more {
+        if size > 0 {
+            dims.push(Dim::fixed(name, size));
+        }
+    }
+    dims
 }

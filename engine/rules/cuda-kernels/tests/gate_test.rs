@@ -5,7 +5,9 @@ mod common;
 use tessera_cuda_kernels as _;
 use tessera_rocm_kernels as _;
 
-use common::{assert_entries, cuda_plat, exec, fill_f32, group_kb, step_entry, tok_port, tuned};
+use common::{
+    assert_entries, cuda_plat, exec, fill_f32, group_kb, step_dims, step_entry, tok_port, tuned,
+};
 use tessera_device::module_text;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
@@ -217,15 +219,7 @@ fn gate_parity(settings: &Settings, dev: &Device, threads: usize) {
 
 fn gate_mm_norm_graph(width: u64, rank: u64, slots: u64, q: u64) -> Graph {
     let rank_dim = DimName::named("GateRank");
-    let mut dims = vec![
-        Dim::bounded(Rows, 4096),
-        Dim::fixed(Hidden, width),
-        Dim::fixed(rank_dim, rank),
-    ];
-    if slots > 0 {
-        dims.push(Dim::fixed(SLOTS, slots));
-    }
-    let m = Model::new(dims);
+    let m = Model::new(step_dims(width, &[(rank_dim, rank), (SLOTS, slots)]));
     let h_p = tok_port([Rows, Hidden], DType::F32);
     let g_p = tok_port([Rows, rank_dim], DType::F32);
     let (h, msg, g) = if slots > 0 {
