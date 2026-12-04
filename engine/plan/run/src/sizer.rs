@@ -268,6 +268,7 @@ impl Counter {
             }
         }
         sizes.scratch = self.scratch.values().flatten().sum();
+        sizes.kept += crate::run::stage_bytes(plan) as u64;
         let largest = plan.weights.iter().map(|l| l.slot.bytes() as u64).max();
         sizes.largest = largest.unwrap_or(0);
         self.tracked.lock().expect("sizes").record(self.at, sizes);
