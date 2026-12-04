@@ -601,13 +601,13 @@ pub fn text_program<D: Dense>(c: &TextConfig) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "qwen3_vl_vision",
     small: || vision_program::<Linear>(&Config::small().vision),
     forward: |n| vision_program::<Linear>(&Config::qwen3_vl_2b(1, 2048, n).vision),
 );
 
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "qwen3_vl_text",
     small: || text_program::<Linear>(&Config::small().text),
     forward: |n| text_program::<Linear>(&Config::qwen3_vl_2b(1, n, 1024).text),

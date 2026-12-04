@@ -614,7 +614,7 @@ pub fn stepper_rotated_host_embed(c: &Config) -> Graph {
     stepper_of::<CodedExperts>(c, true)
 }
 
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "ergo",
     small: || stepper(&Config::ergo_small()),
     step: |n| stepper(&Config::ergo(1, n)),

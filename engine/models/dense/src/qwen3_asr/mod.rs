@@ -279,13 +279,13 @@ pub fn text_stepper(c: &decoder::Config) -> Graph {
     decoder::stepper_multimodal::<Norm, Swiglu, ()>(c)
 }
 
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "qwen3_asr_audio",
     small: || audio_program::<Linear>(&Config::small().audio),
     forward: |n| audio_program::<Linear>(&Config::qwen3_asr_1_7b(1, n).audio),
 );
 
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "qwen3_asr_text",
     small: || text_stepper(&Config::small().text),
     step: |n| text_stepper(&Config::qwen3_asr_1_7b(1, n).text),

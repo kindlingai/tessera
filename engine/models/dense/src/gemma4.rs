@@ -470,7 +470,7 @@ pub fn small() -> Config {
     }
 }
 
-tessera_models_core::preset!("gemma4", small: || stepper::<trace::Linear>(&small()));
+tessera_models_core::model_preset!("gemma4", small: || stepper::<trace::Linear>(&small()));
 
 /// One forward entry: tokens and positions in, logits out.
 pub fn program<D: Dense>(c: &Config) -> Graph {

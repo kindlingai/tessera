@@ -588,7 +588,7 @@ pub fn small() -> Config {
     }
 }
 
-tessera_models_core::preset!("qwen35", small: || stepper(&small()));
+tessera_models_core::model_preset!("qwen35", small: || stepper(&small()));
 
 /// One forward entry: tokens and positions in, logits out.
 pub fn program(c: &Config) -> Graph {

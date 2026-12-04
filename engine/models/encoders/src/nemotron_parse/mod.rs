@@ -415,13 +415,13 @@ pub fn stepper(c: &Config) -> Graph {
     pick(&m, &logits, allowed.as_ref(), None)
 }
 
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "nemotron_parse",
     small: || stepper(&Config::small()),
     step: |n| stepper(&Config::nemotron_parse(1, n)),
     forward: |n| program(&Config::nemotron_parse(1, n)),
 );
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "nemotron_parse_vision",
     small: || vision_program::<Linear>(&Config::small_vision()),
     forward: |n| vision_program::<Linear>(&Config::nemotron_parse_vision(n)),

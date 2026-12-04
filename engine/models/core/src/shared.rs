@@ -809,24 +809,21 @@ impl Weights for HyperWeights {
     }
 }
 
-/// Declares `Pass`: the state for forward and ragged-row stepping.
+/// Declares `Pass` from `Model`, `Tensor`, `DimExpr`, `Rows` in scope.
 #[macro_export]
 macro_rules! pass {
     ($life:lifetime, $config:ty, $step:ty) => {
         struct Pass<$life> {
-            m: &$life ::tessera_trace::Model,
+            m: &$life Model,
             c: &$life $config,
-            positions: &$life ::tessera_trace::Tensor,
-            step: Option<(&$life ::tessera_trace::Tensor, $step)>,
+            positions: &$life Tensor,
+            step: Option<(&$life Tensor, $step)>,
         }
 
         impl Pass<'_> {
-            fn lead(
-                &self,
-                rest: impl IntoIterator<Item = ::tessera_trace::DimExpr>,
-            ) -> Vec<::tessera_trace::DimExpr> {
+            fn lead(&self, rest: impl IntoIterator<Item = DimExpr>) -> Vec<DimExpr> {
                 let lead = match self.step {
-                    Some(_) => vec![::tessera_trace::DimName::Rows.into()],
+                    Some(_) => vec![Rows.into()],
                     None => $crate::shared::rows([]),
                 };
                 lead.into_iter().chain(rest).collect()

@@ -44,7 +44,7 @@ macro_rules! preset_value {
 
 /// Registers a preset: name, then `field: value` pairs.
 #[macro_export]
-macro_rules! preset {
+macro_rules! model_preset {
     ($name:literal $(, $field:ident: $value:expr)* $(,)?) => {
         #[cfg(not(target_family = "wasm"))]
         const _: () = {
@@ -63,7 +63,7 @@ macro_rules! preset {
 #[macro_export]
 macro_rules! traced {
     ($name:literal, $small:path, $full:path, [$($kind:ty),+]) => {
-        $crate::preset!(
+        $crate::model_preset!(
             $name,
             small: || stepper::<$($kind),+>(&$small()),
             step: |n| stepper::<$($kind),+>(&$full(1, n)),

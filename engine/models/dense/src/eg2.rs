@@ -314,7 +314,7 @@ pub fn small() -> Config {
     }
 }
 
-tessera_models_core::preset!("eg2", small: || program::<tessera_trace::Linear>(&small()));
+tessera_models_core::model_preset!("eg2", small: || program::<tessera_trace::Linear>(&small()));
 
 /// One forward entry: tokens and positions in, embeddings out.
 pub fn program<D: Dense>(c: &Config) -> Graph {

@@ -92,7 +92,7 @@ pub fn small() -> Config {
     }
 }
 
-tessera_models_core::preset!("nanogpt", small: || program(&small()));
+tessera_models_core::model_preset!("nanogpt", small: || program(&small()));
 
 /// One forward entry: tokens and positions in, logits out.
 pub fn program(c: &Config) -> Graph {

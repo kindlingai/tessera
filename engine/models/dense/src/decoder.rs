@@ -563,7 +563,7 @@ impl Pass<'_> {
     }
 }
 
-tessera_models_core::preset!(
+tessera_models_core::model_preset!(
     "qwen2",
     small: || stepper_with::<(), Swiglu, Vector>(&Config::qwen2_small()),
     step: |n| stepper_with::<(), Swiglu, Vector>(&Config::qwen2(1, n)),

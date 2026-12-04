@@ -102,7 +102,7 @@ pub fn small() -> Config {
     }
 }
 
-tessera_models_core::preset!("tagger", small: || program(&small()));
+tessera_models_core::model_preset!("tagger", small: || program(&small()));
 
 /// Logits for every padded row, `[Seqs, Context + 2 * PAD, tags]`.
 pub fn program(c: &Config) -> Graph {
