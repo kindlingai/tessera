@@ -135,7 +135,7 @@ impl SunkSpec {
             };
             return body + meta + 144;
         }
-        let bk = rocm_bk(self.m.width);
+        let bk = rocm_bk(self.m.width, self.m.rdna4);
         let q = BQ * self.m.width * 2;
         let kv_stage = (bk * self.m.width + self.m.width * bk) * 2;
         let rel_stage = if self.m.rel_win > 0 {
@@ -193,7 +193,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
         self.0.fp8_mma,
         self.0.m.rel_win > 0,
         self.0.m.x_bf16,
-        (self.0.m.y_bf16, self.0.extra()),
+        (self.0.m.y_bf16, self.0.m.rdna4, self.0.extra()),
     )),
 )]
 struct FlashSunk(SunkSpec);
@@ -226,7 +226,7 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
     let bk = if k.0.cuda {
         cuda_bk(m.width, k.0.fp8_mma)
     } else {
-        rocm_bk(m.width)
+        rocm_bk(m.width, m.rdna4)
     };
     let q_elem = if m.x_bf16 { 2 } else { 4 };
     let y_elem = if m.y_bf16 { 2 } else { 4 };
