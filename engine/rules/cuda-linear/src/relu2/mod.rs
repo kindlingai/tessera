@@ -33,9 +33,11 @@ const PF_PREP_SMEM: usize = 8 * MX8_TILE_WORDS * 4 + 512;
 const PF_UP_K2_SMEM: usize = 21_248;
 const PF_UP_K3_SMEM: usize = 38_400;
 const PF_UP_K4_SMEM: usize = 42_496;
+const PF_UP_GEN_SMEM: usize = 42_560;
 const PF16_UP_K2_SMEM: usize = 34_816;
 const PF16_UP_K3_SMEM: usize = 40_960;
 const PF16_UP_K4_SMEM: usize = 43_008;
+const PF16_UP_GEN_SMEM: usize = 43_072;
 const PF_DN_K2_SMEM: usize = 17_472;
 const PF_DN_K3_SMEM: usize = 38_464;
 const PF_DN_K4_SMEM: usize = 42_560;
@@ -457,7 +459,7 @@ fn pf_variant(
     book: u32,
     k2: u32,
     names: [&'static str; 6],
-    s: [usize; 3],
+    s: [usize; 4],
 ) -> (&'static str, usize) {
     let (i, si) = match (book, k2) {
         (1, 4) => (0, 0),
@@ -465,7 +467,7 @@ fn pf_variant(
         (1, 8) => (2, 2),
         (2, 6) => (3, 1),
         (2, 8) => (4, 2),
-        _ => (5, 2),
+        _ => (5, 3),
     };
     (names[i], s[si])
 }
@@ -474,10 +476,18 @@ fn pf_up_entry(k: &Relu2PfUp) -> (&'static str, usize) {
     let (names, smems) = if k.d.bm == 128 {
         (
             UP16_NAMES,
-            [PF16_UP_K2_SMEM, PF16_UP_K3_SMEM, PF16_UP_K4_SMEM],
+            [
+                PF16_UP_K2_SMEM,
+                PF16_UP_K3_SMEM,
+                PF16_UP_K4_SMEM,
+                PF16_UP_GEN_SMEM,
+            ],
         )
     } else {
-        (UP8_NAMES, [PF_UP_K2_SMEM, PF_UP_K3_SMEM, PF_UP_K4_SMEM])
+        (
+            UP8_NAMES,
+            [PF_UP_K2_SMEM, PF_UP_K3_SMEM, PF_UP_K4_SMEM, PF_UP_GEN_SMEM],
+        )
     };
     pf_variant(k.ubook, k.uk2, names, smems)
 }
@@ -581,12 +591,23 @@ fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
     let (names, smems) = if k.d.bm == 128 && !k.dual_ob {
         (
             DN16_NAMES,
-            [PF16_DN_K2_SMEM, PF16_DN_K3_SMEM, PF16_DN_K4_SMEM],
+            [
+                PF16_DN_K2_SMEM,
+                PF16_DN_K3_SMEM,
+                PF16_DN_K4_SMEM,
+                PF16_DN_K4_SMEM,
+            ],
         )
     } else if k.dual_ob {
-        (DN2_NAMES, [PF_DN_K2_SMEM, PF_DN_K3_SMEM, PF_DN_K4_SMEM])
+        (
+            DN2_NAMES,
+            [PF_DN_K2_SMEM, PF_DN_K3_SMEM, PF_DN_K4_SMEM, PF_DN_K4_SMEM],
+        )
     } else {
-        (DN1_NAMES, [PF_DN_K2_SMEM, PF_DN_K3_SMEM, PF_DN_K4_SMEM])
+        (
+            DN1_NAMES,
+            [PF_DN_K2_SMEM, PF_DN_K3_SMEM, PF_DN_K4_SMEM, PF_DN_K4_SMEM],
+        )
     };
     pf_variant(k.dbook, k.dk2, names, smems)
 }
