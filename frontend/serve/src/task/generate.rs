@@ -767,15 +767,23 @@ pub(super) fn repack_target(
     load: &Load,
     bundle: tessera_bundle::Bundle,
 ) -> Result<tessera_bundle::Bundle, String> {
-    let bundle = tessera_bundle::apply_overlays(bundle, &load.options.overlays)
+    let cfg = load.options.overlay_config()?;
+    if !cfg.overlays.is_empty() && !load.options.ranks.follows() {
+        note!(load.options.progress, "overlays: {}", cfg.describe());
+    }
+    let wd = load.given("--weight-dtype");
+    let hd = load.options.head_dtype.as_deref();
+    if wd.is_none() && hd.is_none() {
+        return tessera_bundle::apply_overlays(bundle, &cfg.overlays).map_err(|e| e.to_string());
+    }
+    let (pre, post): (Vec<_>, Vec<_>) = cfg
+        .overlays
+        .into_iter()
+        .partition(|s| s.apply != tessera_bundle::Apply::Graph);
+    let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
+    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, load.options.ranks.count())
         .map_err(|e| e.to_string())?;
-    tessera_bundle::repack_weights(
-        bundle,
-        load.given("--weight-dtype"),
-        load.options.head_dtype.as_deref(),
-        load.options.ranks.count(),
-    )
-    .map_err(|e| e.to_string())
+    tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.

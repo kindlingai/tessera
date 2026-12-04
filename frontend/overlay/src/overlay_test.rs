@@ -1,4 +1,7 @@
-use crate::{EntryKind, LoraOffer, LoraSpec, OverlayFile, OverlayOffer, OverlaySpec};
+use crate::{
+    Apply, EntryKind, LoraOffer, LoraSpec, Mode, OverlayConfig, OverlayFile, OverlayOffer,
+    OverlaySpec, Side,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -232,16 +235,7 @@ fn merges_flux2_loras() {
             ("lora_unet_single_blocks_0_linear2.alpha", &[], &[0.5]),
         ],
     );
-    let specs = [
-        LoraSpec {
-            path: p1,
-            scale: 1.0,
-        },
-        LoraSpec {
-            path: p2,
-            scale: 0.5,
-        },
-    ];
+    let specs = [LoraSpec::new(p1, 1.0), LoraSpec::new(p2, 0.5)];
     let merged = LoraOffer::open(base_file(), &specs).unwrap();
     assert_eq!(
         merged
@@ -288,16 +282,7 @@ fn merges_flux2_loras() {
             &[1.0, 1.0],
         )],
     );
-    assert!(
-        LoraOffer::open(
-            base_file(),
-            &[LoraSpec {
-                path: bad,
-                scale: 1.0
-            }]
-        )
-        .is_err()
-    );
+    assert!(LoraOffer::open(base_file(), &[LoraSpec::new(bad, 1.0)]).is_err());
 }
 
 #[test]
@@ -323,11 +308,7 @@ fn merges_spectral_and_replace() {
     );
     let torch = Torch::open(&pt).unwrap();
     assert_eq!(torch.scalar("layers.14.attention.wo.weight.s"), Some(4.0));
-    let file = OverlayFile::open(&OverlaySpec {
-        path: pt.clone(),
-        scale: 1.0,
-    })
-    .unwrap();
+    let file = OverlayFile::open(&OverlaySpec::new(&pt, 1.0)).unwrap();
     assert!(matches!(
         file.entries()[0].kind,
         EntryKind::Spectral {
@@ -346,16 +327,7 @@ fn merges_spectral_and_replace() {
     );
     let merged = OverlayOffer::open(
         Box::new(File::open(&base_path).unwrap()),
-        &[
-            OverlaySpec {
-                path: pt,
-                scale: 1.0,
-            },
-            OverlaySpec {
-                path: rep,
-                scale: 1.0,
-            },
-        ],
+        &[OverlaySpec::new(pt, 1.0), OverlaySpec::new(rep, 1.0)],
     )
     .unwrap();
     assert_eq!(
@@ -366,4 +338,96 @@ fn merges_spectral_and_replace() {
         merged.packed("layers.15.attention.wo.weight").unwrap(),
         bf16_bytes(&[9.0; 6])
     );
+}
+
+#[test]
+fn parses_overlay_specs() {
+    let raw = vec![
+        "path=a.pt,mode=spectral,tensor=*.wo.*,scale=0.5,side=right,apply=graph;b.safetensors:0.25"
+            .into(),
+    ];
+    let cfg = OverlayConfig::parse_all(&raw).unwrap();
+    assert_eq!(cfg.overlays.len(), 2);
+    assert_eq!(cfg.overlays[0].mode, Mode::Spectral);
+    assert_eq!(cfg.overlays[0].tensor.as_deref(), Some("*.wo.*"));
+    assert_eq!(cfg.overlays[0].side, Some(Side::Right));
+    assert_eq!(cfg.overlays[0].apply, Apply::Graph);
+    assert_eq!(OverlayConfig::parse_all(&[cfg.describe()]).unwrap(), cfg);
+    let lora = OverlayConfig::parse_loras(&["a.safetensors:0.5".into()]).unwrap();
+    assert_eq!(lora.overlays[0].mode, Mode::Lora);
+    assert!(OverlayConfig::parse_all(&["off".into(), "a.pt".into()]).is_err());
+    assert!(OverlaySpec::parse("path=a.pt,mode=replace,scale=2").is_err());
+    assert!(OverlaySpec::parse("path=a.pt,mode=lora,side=right").is_err());
+
+    let base = tessera_testkit::scratch("overlay_sq_base.safetensors");
+    save_f32(
+        &base,
+        BTreeMap::new(),
+        &[(
+            "layers.0.attention.wo.weight",
+            &[2, 2],
+            &[1.0, 2.0, 3.0, 4.0],
+        )],
+    );
+    // Bare Q/s bound via tensor= with explicit side=left vs side=right.
+    let bare = tessera_testkit::scratch("overlay_bare_spec.safetensors");
+    save_f32(
+        &bare,
+        BTreeMap::new(),
+        &[("Q", &[2, 1], &[1.0, 0.0]), ("s", &[], &[3.0])],
+    );
+    let spec = |side| {
+        OverlaySpec::parse(&format!(
+            "path={},mode=spectral,tensor=layers.0.attention.wo.weight,side={side}",
+            bare.display()
+        ))
+        .unwrap()
+    };
+    let left = OverlayOffer::open(Box::new(File::open(&base).unwrap()), &[spec("left")]).unwrap();
+    let right = OverlayOffer::open(Box::new(File::open(&base).unwrap()), &[spec("right")]).unwrap();
+    assert_eq!(
+        left.floats("layers.0.attention.wo.weight").unwrap(),
+        vec![3.0, 6.0, 3.0, 4.0]
+    );
+    assert_eq!(
+        right.floats("layers.0.attention.wo.weight").unwrap(),
+        vec![3.0, 2.0, 9.0, 4.0]
+    );
+
+    // PEFT multi-adapter key and mixed replace+adapter rejection.
+    let peft = tessera_testkit::scratch("overlay_peft.safetensors");
+    save_f32(
+        &peft,
+        BTreeMap::new(),
+        &[
+            (
+                "layers.0.attention.wo.lora_A.default.weight",
+                &[1, 2],
+                &[1.0, 0.0],
+            ),
+            (
+                "layers.0.attention.wo.lora_B.default.weight",
+                &[2, 1],
+                &[2.0, 0.0],
+            ),
+        ],
+    );
+    let f =
+        OverlayFile::open(&OverlaySpec::parse_lora(&peft.display().to_string()).unwrap()).unwrap();
+    assert_eq!(f.entries().len(), 1);
+    assert!(matches!(
+        f.entries()[0].kind,
+        EntryKind::LowRank { rank: 1, .. }
+    ));
+
+    let mixed = tessera_testkit::scratch("overlay_mixed_bad.safetensors");
+    save_f32(
+        &mixed,
+        BTreeMap::new(),
+        &[
+            ("layers.0.attention.wo.weight", &[2, 2], &[1.0; 4]),
+            ("layers.0.attention.wo.diff", &[2, 2], &[0.5; 4]),
+        ],
+    );
+    assert!(OverlayFile::open(&OverlaySpec::new(&mixed, 1.0)).is_err());
 }

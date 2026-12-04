@@ -31,7 +31,7 @@ pub mod taps;
 pub use arch::architectures;
 pub use overlay::apply_overlays;
 pub use repack::{repack_head, repack_weights};
-pub use tessera_overlay::{LoraSpec, OverlaySpec};
+pub use tessera_overlay::{Apply, LoraSpec, OverlayConfig};
 
 use names::Rule;
 use serde::Deserialize;

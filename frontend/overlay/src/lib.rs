@@ -5,107 +5,23 @@ pub mod merge;
 mod offer;
 #[cfg(test)]
 mod overlay_test;
+mod spec;
 
 pub use flux2::flux2_targets;
 pub use offer::{LoraOffer, OverlayOffer};
+pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec};
 
 use merge::{LoadedTerm, LowRankData, Side, SliceOp, source_row, transpose_2d};
+use spec::glob_match;
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, File, Offer, Slice, Torch};
 use tessera_engine::form::F32_FORM;
 use tessera_engine::{Graph, GraphOverlay, PathSeg, Pins};
 
 pub(crate) type Failure = Box<dyn Error + Send + Sync>;
-
-/// One overlay file or folder and its scale.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OverlaySpec {
-    pub path: PathBuf,
-    pub scale: f32,
-}
-
-/// Backward-compatible alias for LoRA specs.
-pub type LoraSpec = OverlaySpec;
-
-impl OverlaySpec {
-    /// Parses `<path>` or `<path>:<scale>`.
-    pub fn parse(spec: &str) -> Result<Self, String> {
-        if spec.is_empty() {
-            return Err("empty overlay spec".into());
-        }
-        if Path::new(spec).exists() {
-            return Ok(Self {
-                path: PathBuf::from(spec),
-                scale: 1.0,
-            });
-        }
-        if let Some((left, right)) = spec.rsplit_once(':')
-            && !left.is_empty()
-            && let Ok(scale) = right.parse::<f32>()
-        {
-            if !scale.is_finite() {
-                return Err(format!("non-finite overlay scale: {right}"));
-            }
-            return Ok(Self {
-                path: PathBuf::from(left),
-                scale,
-            });
-        }
-        Ok(Self {
-            path: PathBuf::from(spec),
-            scale: 1.0,
-        })
-    }
-
-    /// Resolves a file or directory to one overlay file.
-    pub fn resolve(&self) -> Result<PathBuf, Failure> {
-        if self.path.is_file() {
-            return Ok(self.path.clone());
-        }
-        if !self.path.is_dir() {
-            return Err(format!("overlay path not found: {}", self.path.display()).into());
-        }
-        for standard in [
-            "adapter_model.safetensors",
-            "pytorch_lora_weights.safetensors",
-            "adapter_model.bin",
-        ] {
-            let p = self.path.join(standard);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.path)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e, "safetensors" | "pt" | "pth" | "bin"))
-            })
-            .collect();
-        found.sort();
-        match found.as_slice() {
-            [one] => Ok(one.clone()),
-            [] => Err(format!("no overlay file in {}", self.path.display()).into()),
-            many => {
-                let names: Vec<String> = many
-                    .iter()
-                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .collect();
-                Err(format!(
-                    "multiple overlay files in {}: pass one directly ({})",
-                    self.path.display(),
-                    names.join(", ")
-                )
-                .into())
-            }
-        }
-    }
-}
 
 enum Source {
     Safetensors(File),
@@ -212,7 +128,7 @@ impl OverlayFile {
         let path = spec.resolve()?;
         let src = Source::open(&path)?;
         let meta = MetaAlpha::read(&src, &path);
-        let entries = parse_entries(&src, &meta, spec.scale)?;
+        let entries = parse_entries(&src, &meta, spec)?;
         Ok(Self { src, entries })
     }
 
@@ -334,6 +250,28 @@ pub struct Plan {
     pub pins: Pins,
 }
 
+/// Drops earlier graph overlays targeting `weight` before a replacement.
+fn clear_graph_weight(
+    weight: u32,
+    graph_ops: &mut Vec<GraphOverlay>,
+    extra: &mut Vec<ExtraWeight>,
+) {
+    let mut kept_ops = Vec::with_capacity(graph_ops.len());
+    let mut kept_extra = Vec::with_capacity(extra.len());
+    for (i, op) in graph_ops.drain(..).enumerate() {
+        let w = match op {
+            GraphOverlay::LowRank { weight, .. } | GraphOverlay::Spectral { weight, .. } => weight,
+        };
+        if w != weight {
+            kept_ops.push(op);
+            kept_extra.push(extra[2 * i].clone());
+            kept_extra.push(extra[2 * i + 1].clone());
+        }
+    }
+    *graph_ops = kept_ops;
+    *extra = kept_extra;
+}
+
 /// Plans overlays against `graph` using `resolve` for stem matching.
 pub fn plan(
     graph: &Graph,
@@ -363,11 +301,24 @@ pub fn plan(
     let (mut float_terms, mut replaces) = (HashMap::<usize, Vec<Term>>::new(), HashMap::new());
     let (mut graph_ops, mut extra) = (Vec::new(), Vec::new());
 
-    for (file_idx, file) in files.iter().enumerate() {
+    for (file_idx, (file, spec)) in files.iter().zip(specs).enumerate() {
         let mut matched = false;
+        let single_explicit =
+            file.entries().len() == 1 && spec.tensor.as_deref().is_some_and(|t| !t.contains('*'));
         for entry in file.entries() {
-            let targets = resolve(&entry.stem);
-            if targets.is_empty() {
+            let mut targets = resolve(&entry.stem);
+            if let Some(pat) = spec.tensor.as_deref() {
+                if targets.is_empty() && single_explicit {
+                    targets = resolve(pat);
+                } else {
+                    targets.retain(|(at, _)| {
+                        glob_match(pat, &PathSeg::dotted(&graph.weights[*at].path))
+                    });
+                }
+                if targets.is_empty() {
+                    continue;
+                }
+            } else if targets.is_empty() {
                 return Err(
                     format!("overlay `{}` did not match a graph weight", entry.stem).into(),
                 );
@@ -375,22 +326,50 @@ pub fn plan(
             for (at, op) in targets {
                 matched = true;
                 let w_path = PathSeg::dotted(&graph.weights[at].path);
-                let term = fit_term(file_idx, entry, &w_path, &shapes[at], op)?;
+                let term = fit_term(file_idx, entry, &w_path, &shapes[at], op, spec.side)?;
                 let form = pins.form(&graph.weights[at].path).name();
-                if matches!(form, "f32" | "bf16" | "f16") {
+                let is_float = matches!(form, "f32" | "bf16" | "f16");
+                if let Term::Replace { file, name } = term {
+                    if spec.apply == Apply::Graph {
+                        return Err(format!("replace `{w_path}` cannot use apply=graph").into());
+                    }
+                    clear_graph_weight(at as u32, &mut graph_ops, &mut extra);
+                    float_terms.remove(&at);
+                    if is_float {
+                        float_terms
+                            .entry(at)
+                            .or_default()
+                            .push(Term::Replace { file, name });
+                    } else {
+                        replaces.insert(at, (file, name));
+                        pins = pins.pin(&w_path, F32_FORM);
+                    }
+                    continue;
+                }
+                let use_graph = match spec.apply {
+                    Apply::Graph => true,
+                    Apply::Merge => {
+                        if !is_float {
+                            return Err(format!(
+                                "apply=merge on `{w_path}` needs F32/BF16/F16, got {form}"
+                            )
+                            .into());
+                        }
+                        false
+                    }
+                    Apply::Auto => !is_float,
+                };
+                if !use_graph {
                     float_terms.entry(at).or_default().push(term);
-                } else if let Term::Replace { file, name } = term {
-                    replaces.insert(at, (file, name));
-                    pins = pins.pin(&w_path, F32_FORM);
                 } else if let Some((g_op, [w1, w2])) = graph_term(at as u32, &term) {
                     if !matmul_ok[at] {
-                        return Err(format!("quantized overlay `{w_path}` is not a matmul").into());
+                        return Err(format!("graph overlay `{w_path}` is not a matmul").into());
                     }
                     graph_ops.push(g_op);
                     extra.extend([w1, w2]);
                 } else {
                     return Err(format!(
-                        "diff overlay on quantized `{w_path}` ({form}) unsupported"
+                        "diff overlay on `{w_path}` ({form}) requires float merge"
                     )
                     .into());
                 }
@@ -470,6 +449,7 @@ pub(crate) fn fit_term(
     target: &str,
     base_shape: &[usize],
     op: SliceOp,
+    forced_side: Option<Side>,
 ) -> Result<Term, Failure> {
     match &entry.kind {
         EntryKind::Diff { name, shape, scale } => {
@@ -506,15 +486,23 @@ pub(crate) fn fit_term(
             if op != SliceOp::Full || base_shape.len() != 2 {
                 return Err(format!("spectral `{q}` targets non-2D `{target}`").into());
             }
-            let side = if *dim == base_shape[0] {
-                Side::Left
-            } else if *dim == base_shape[1] {
-                Side::Right
-            } else {
-                return Err(format!(
-                    "spectral `{q}` dim {dim} mismatches `{target}` {base_shape:?}"
-                )
-                .into());
+            let side = match forced_side {
+                Some(Side::Left) if *dim == base_shape[0] => Side::Left,
+                Some(Side::Right) if *dim == base_shape[1] => Side::Right,
+                Some(side) => {
+                    return Err(format!(
+                        "spectral `{q}` dim {dim} mismatches `{target}` {base_shape:?} for {side:?}"
+                    )
+                    .into());
+                }
+                None if *dim == base_shape[0] => Side::Left,
+                None if *dim == base_shape[1] => Side::Right,
+                None => {
+                    return Err(format!(
+                        "spectral `{q}` dim {dim} mismatches `{target}` {base_shape:?}"
+                    )
+                    .into());
+                }
             };
             Ok(Term::Spectral(SpectralTerm {
                 file,
@@ -703,7 +691,20 @@ fn strip_prefix(mut name: &str) -> &str {
     }
 }
 
-fn parse_suffix(name: &str) -> Result<(&str, Part), Failure> {
+/// Parses PEFT adapter-named keys like `<stem>.lora_A.<adapter>.weight`.
+fn peft_adapter_key(name: &str) -> Option<(&str, Part)> {
+    let head = name.strip_suffix(".weight")?;
+    let (prefix, _adapter) = head.rsplit_once('.')?;
+    if let Some(stem) = prefix.strip_suffix(".lora_A") {
+        return Some((stem, Part::Down));
+    }
+    if let Some(stem) = prefix.strip_suffix(".lora_B") {
+        return Some((stem, Part::Up));
+    }
+    None
+}
+
+fn parse_suffix(name: &str, mode: Mode) -> Result<(&str, Part), Failure> {
     let unsupported = [
         ".dora_scale",
         ".lokr_",
@@ -734,10 +735,25 @@ fn parse_suffix(name: &str) -> Result<(&str, Part), Failure> {
             return Ok((stem, part));
         }
     }
+    if let Some(found) = peft_adapter_key(name) {
+        return Ok(found);
+    }
+    if name == "Q" {
+        return Ok(("", Part::SpectralQ));
+    }
+    if name == "s" {
+        return Ok(("", Part::SpectralS));
+    }
+    if name.contains(".lora") {
+        return Err(format!("unrecognized LoRA tensor key `{name}`").into());
+    }
+    if mode == Mode::Diff {
+        return Ok((name.strip_suffix(".weight").unwrap_or(name), Part::Diff));
+    }
     if let Some(stem) = name.strip_suffix(".weight") {
         return Ok((stem, Part::Replace));
     }
-    if name.ends_with(".bias") {
+    if name.ends_with(".bias") || mode == Mode::Replace {
         return Ok((name, Part::Replace));
     }
     Err(format!("unrecognized overlay tensor key `{name}`").into())
@@ -757,14 +773,35 @@ fn scalar_tensor(src: &Source, name: &str) -> Result<f32, Failure> {
     Err(format!("scalar tensor `{name}` has {} elements", v.len()).into())
 }
 
+fn check_mode(mode: Mode, kind: &EntryKind, stem: &str, scale: f32) -> Result<(), Failure> {
+    let ok = matches!(
+        (mode, kind),
+        (Mode::Auto, _)
+            | (
+                Mode::Lora,
+                EntryKind::LowRank { .. } | EntryKind::Diff { .. }
+            )
+            | (Mode::Spectral, EntryKind::Spectral { .. })
+            | (Mode::Diff, EntryKind::Diff { .. })
+            | (Mode::Replace, EntryKind::Replace { .. })
+    );
+    if !ok {
+        return Err(format!("entry `{stem}` does not match mode={}", mode.as_str()).into());
+    }
+    if matches!(kind, EntryKind::Replace { .. }) && (scale - 1.0).abs() > f32::EPSILON {
+        return Err(format!("replace `{stem}` does not take scale={scale}").into());
+    }
+    Ok(())
+}
+
 fn parse_entries(
     src: &Source,
     meta: &MetaAlpha,
-    user_scale: f32,
+    spec: &OverlaySpec,
 ) -> Result<Vec<OverlayEntry>, Failure> {
     let mut raw: HashMap<String, RawEntry> = HashMap::new();
     for slice in src.slices() {
-        let (stem, part) = parse_suffix(strip_prefix(&slice.name))?;
+        let (stem, part) = parse_suffix(strip_prefix(&slice.name), spec.mode)?;
         let stem = stem.strip_suffix(".weight").unwrap_or(stem);
         let e = raw.entry(stem.to_string()).or_default();
         match part {
@@ -780,9 +817,17 @@ fn parse_entries(
     let mut keys: Vec<String> = raw.keys().cloned().collect();
     keys.sort();
     let mut out = Vec::new();
+    let (mut has_replace, mut has_other) = (false, false);
     for stem in keys {
         let e = &raw[&stem];
-        if let Some(q_name) = &e.spec_q {
+        let kinds = usize::from(e.spec_q.is_some())
+            + usize::from(e.diff.is_some())
+            + usize::from(e.down.is_some() || e.up.is_some())
+            + usize::from(e.replace.is_some());
+        if kinds > 1 {
+            return Err(format!("ambiguous overlay tensors for `{stem}`").into());
+        }
+        let kind = if let Some(q_name) = &e.spec_q {
             let q_shape = src.shape(q_name).unwrap_or_default();
             if q_shape.len() != 2 || q_shape[0] == 0 || q_shape[1] == 0 {
                 return Err(format!("invalid spectral Q shape for `{stem}`: {q_shape:?}").into());
@@ -790,7 +835,11 @@ fn parse_entries(
             let s_val = if let Some(s_name) = &e.spec_s {
                 scalar_tensor(src, s_name)?
             } else {
-                let s_key = format!("{}.s", q_name.strip_suffix(".Q").unwrap_or(q_name));
+                let s_key = if q_name == "Q" {
+                    "s".to_string()
+                } else {
+                    format!("{}.s", q_name.strip_suffix(".Q").unwrap_or(q_name))
+                };
                 src.scalar(&s_key)
                     .ok_or_else(|| format!("spectral `{q_name}` missing scalar `{s_key}`"))?
                     as f32
@@ -798,25 +847,21 @@ fn parse_entries(
             if !s_val.is_finite() {
                 return Err(format!("non-finite spectral scale for `{stem}`: {s_val}").into());
             }
-            out.push(OverlayEntry {
-                stem,
-                kind: EntryKind::Spectral {
-                    q: q_name.clone(),
-                    dim: q_shape[0],
-                    rank: q_shape[1],
-                    alpha: user_scale * (s_val - 1.0),
-                },
-            });
+            has_other = true;
+            EntryKind::Spectral {
+                q: q_name.clone(),
+                dim: q_shape[0],
+                rank: q_shape[1],
+                alpha: spec.scale * (s_val - 1.0),
+            }
         } else if let Some(diff_name) = &e.diff {
             let shape = src.shape(diff_name).ok_or("missing diff shape")?.to_vec();
-            out.push(OverlayEntry {
-                stem,
-                kind: EntryKind::Diff {
-                    name: diff_name.clone(),
-                    shape,
-                    scale: user_scale,
-                },
-            });
+            has_other = true;
+            EntryKind::Diff {
+                name: diff_name.clone(),
+                shape,
+                scale: spec.scale,
+            }
         } else if e.down.is_some() || e.up.is_some() {
             let (Some(a), Some(b)) = (&e.down, &e.up) else {
                 return Err(format!("unpaired LoRA tensors for `{stem}`").into());
@@ -838,27 +883,30 @@ fn parse_entries(
             } else {
                 rank as f32
             };
-            out.push(OverlayEntry {
-                stem,
-                kind: EntryKind::LowRank {
-                    a: a.clone(),
-                    b: b.clone(),
-                    rank,
-                    in_dim: a_sh[1],
-                    out_dim: b_sh[0],
-                    scale: user_scale * alpha / denom,
-                },
-            });
+            has_other = true;
+            EntryKind::LowRank {
+                a: a.clone(),
+                b: b.clone(),
+                rank,
+                in_dim: a_sh[1],
+                out_dim: b_sh[0],
+                scale: spec.scale * alpha / denom,
+            }
         } else if let Some(rep) = &e.replace {
             let shape = src.shape(rep).ok_or("missing replace shape")?.to_vec();
-            out.push(OverlayEntry {
-                stem,
-                kind: EntryKind::Replace {
-                    name: rep.clone(),
-                    shape,
-                },
-            });
-        }
+            has_replace = true;
+            EntryKind::Replace {
+                name: rep.clone(),
+                shape,
+            }
+        } else {
+            continue;
+        };
+        check_mode(spec.mode, &kind, &stem, spec.scale)?;
+        out.push(OverlayEntry { stem, kind });
+    }
+    if spec.mode == Mode::Auto && has_replace && has_other {
+        return Err("mixed replace and adapter tensors: set mode= explicitly".into());
     }
     Ok(out)
 }

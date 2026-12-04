@@ -90,15 +90,20 @@ fn merges_and_rewrites() {
             ("layers.1.self_attn.o_proj.lora_B.weight", &[d, 2], &b),
         ],
     );
-    let specs = [OverlaySpec {
-        path: ov,
-        scale: 1.0,
-    }];
+    let specs = [OverlaySpec::new(&ov, 1.0)];
     assert_eq!(OverlayFile::open(&specs[0]).unwrap().entries().len(), 2);
 
     let merged =
         apply_overlays(toy(graph.clone(), make_f32(), Pins::all(F32_FORM)), &specs).unwrap();
     assert_eq!(merged.graph.weights.len(), graph.weights.len());
+
+    let forced_graph = OverlaySpec::parse(&format!("path={},apply=graph", ov.display())).unwrap();
+    let on_f32 = apply_overlays(
+        toy(graph.clone(), make_f32(), Pins::all(F32_FORM)),
+        &[forced_graph],
+    )
+    .unwrap();
+    assert_eq!(on_f32.graph.weights.len(), graph.weights.len() + 4);
 
     let mut q_pins = Pins::all(F32_FORM);
     for w in &graph.weights {
@@ -106,6 +111,31 @@ fn merges_and_rewrites() {
             q_pins = q_pins.pin(&PathSeg::dotted(&w.path), q_form);
         }
     }
+    let forced_merge = OverlaySpec::parse(&format!("path={},apply=merge", ov.display())).unwrap();
+    assert!(
+        apply_overlays(
+            toy(graph.clone(), make_q(), q_pins.clone()),
+            &[forced_merge]
+        )
+        .is_err()
+    );
+    let rep = tessera_testkit::scratch("bundle_overlay_rep.safetensors");
+    write_st(
+        &rep,
+        &[(
+            "layers.1.self_attn.o_proj.weight",
+            &[d, d],
+            &vec![0.1f32; d * d],
+        )],
+    );
+    let cleared = apply_overlays(
+        toy(graph.clone(), make_q(), q_pins.clone()),
+        &[specs[0].clone(), OverlaySpec::new(&rep, 1.0)],
+    )
+    .unwrap();
+    // Replace on layer 1 clears prior LoRA graph ops.
+    assert_eq!(cleared.graph.weights.len(), graph.weights.len() + 2);
+
     let plain = toy(graph.clone(), make_q(), q_pins.clone());
     let rewritten = apply_overlays(toy(graph.clone(), make_q(), q_pins), &specs).unwrap();
     assert_eq!(rewritten.graph.weights.len(), graph.weights.len() + 4);

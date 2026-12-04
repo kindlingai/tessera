@@ -2,7 +2,8 @@
 
 use crate::flux2::flux2_targets;
 use crate::merge::{SliceOp, merge_floats, merge_packed};
-use crate::{Failure, OverlayFile, OverlaySpec, Term, fit_term, load_terms};
+use crate::spec::glob_match;
+use crate::{Apply, Failure, OverlayFile, OverlaySpec, Term, fit_term, load_terms};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
@@ -51,15 +52,32 @@ impl OverlayOffer {
         let mut files = Vec::with_capacity(specs.len());
         let mut terms: HashMap<String, Vec<Term>> = HashMap::new();
         for spec in specs {
+            if spec.apply == Apply::Graph {
+                return Err("apply=graph is unsupported on direct checkpoint offers".into());
+            }
             let file = OverlayFile::open(spec)?;
             let idx = files.len();
             let mut added = 0usize;
+            let single_explicit = file.entries().len() == 1
+                && spec.tensor.as_deref().is_some_and(|t| !t.contains('*'));
             for entry in file.entries() {
-                for (target, op) in resolve_target(&entry.stem, &base_shapes) {
+                let mut targets = resolve_target(&entry.stem, &base_shapes);
+                if let Some(pat) = spec.tensor.as_deref() {
+                    if !targets.iter().any(|(t, _)| base_shapes.contains_key(t)) && single_explicit
+                    {
+                        targets = resolve_target(pat, &base_shapes);
+                    } else {
+                        targets.retain(|(t, _)| glob_match(pat, t));
+                    }
+                    if targets.is_empty() {
+                        continue;
+                    }
+                }
+                for (target, op) in targets {
                     let base_shape = base_shapes.get(&target).ok_or_else(|| {
                         format!("overlay `{}` targets missing `{target}`", entry.stem)
                     })?;
-                    let term = fit_term(idx, entry, &target, base_shape, op)?;
+                    let term = fit_term(idx, entry, &target, base_shape, op, spec.side)?;
                     terms.entry(target).or_default().push(term);
                     added += 1;
                 }
