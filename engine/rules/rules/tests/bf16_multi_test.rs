@@ -100,13 +100,13 @@ fn bf16_multi_selection() {
             8192,
             &[(4, Epi::Sig(0.25, 2.0)), (256, Epi::Silu(0.25))],
             F32_FORM,
-            "bm_narrow2_f32",
+            "bm_narrow_f32",
         ),
         (
             2048,
             &[(2048, Epi::Plain), (2048, Epi::Plain), (4096, Epi::Plain)],
             F32_FORM,
-            "bm_wide3_f32",
+            "bm_wide_f32",
         ),
         (
             2048,
@@ -117,7 +117,7 @@ fn bf16_multi_selection() {
                 (32, Epi::Sig(1.0, 1.0)),
             ],
             BF16_FORM,
-            "bm_wide4_bf16",
+            "bm_wide_bf16",
         ),
     ];
     for &(k, specs, act, want) in cases {

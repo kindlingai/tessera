@@ -116,19 +116,11 @@ fn multi_emits_at(k: &Bf16Multi, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn multi_source(k: &Bf16Multi) -> Source {
-    let entry = match (k.count, k.narrow, k.x_bf16) {
-        (2, false, false) => "bm_wide2_f32",
-        (2, false, true) => "bm_wide2_bf16",
-        (2, true, false) => "bm_narrow2_f32",
-        (2, true, true) => "bm_narrow2_bf16",
-        (3, false, false) => "bm_wide3_f32",
-        (3, false, true) => "bm_wide3_bf16",
-        (3, true, false) => "bm_narrow3_f32",
-        (3, true, true) => "bm_narrow3_bf16",
-        (4, false, false) => "bm_wide4_f32",
-        (4, false, true) => "bm_wide4_bf16",
-        (4, true, false) => "bm_narrow4_f32",
-        _ => "bm_narrow4_bf16",
+    let entry = match (k.narrow, k.x_bf16) {
+        (false, false) => "bm_wide_f32",
+        (false, true) => "bm_wide_bf16",
+        (true, false) => "bm_narrow_f32",
+        (true, true) => "bm_narrow_bf16",
     };
     let w_def = if k.narrow {
         ("BM_NARROW_WARPS", k.warps)
@@ -153,19 +145,19 @@ fn multi_shape(k: &Bf16Multi) -> Shape {
 
 fn multi_launches(k: &Bf16Multi, step: &Step) -> Vec<Launch> {
     let c = k.count as usize;
-    let mut args = Vec::with_capacity(3 + 6 * c);
+    let mut args = Vec::with_capacity(3 + 6 * MAX_OUTS);
     args.push(step.read(0));
-    for i in 0..c {
-        args.push(step.read(1 + i));
+    for i in 0..MAX_OUTS {
+        args.push(step.read(1 + i.min(c - 1)));
     }
-    for i in 0..c {
-        args.push(step.out_at(i));
+    for i in 0..MAX_OUTS {
+        args.push(step.out_at(i.min(c - 1)));
     }
-    for i in 0..c {
-        args.push(Arg::count(k.ns[i]));
+    for i in 0..MAX_OUTS {
+        args.push(Arg::count(if i < c { k.ns[i] } else { 0 }));
     }
     args.push(Arg::count(k.k));
-    for i in 0..c {
+    for i in 0..MAX_OUTS {
         args.push(Arg::count(k.modes[i] as usize));
         args.push(Arg::value(&k.a[i]));
         args.push(Arg::value(&k.b[i]));

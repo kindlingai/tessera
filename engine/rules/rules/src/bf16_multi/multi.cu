@@ -142,97 +142,40 @@ TESSERA_FN void bm_run_narrow(const void* xp, BmSlot s, u32 k) {
     }
 }
 
-TESSERA_FN bool bm_pick2(
-    u32 row,
-    const u16* w0, const u16* w1,
-    void* y0, void* y1,
-    u32 n0, u32 n1,
-    u32 m0, float a0, float b0,
-    u32 m1, float a1, float b1,
-    u32 y_mask,
-    BmSlot& out) {
-    if (row < n0) {
-        out = {w0, y0, row, m0, a0, b0, (y_mask & 1u) != 0u};
-        return true;
-    }
-    row -= n0;
-    if (row < n1) {
-        out = {w1, y1, row, m1, a1, b1, (y_mask & 2u) != 0u};
-        return true;
-    }
-    return false;
-}
-
-TESSERA_FN bool bm_pick3(
-    u32 row,
-    const u16* w0, const u16* w1, const u16* w2,
-    void* y0, void* y1, void* y2,
-    u32 n0, u32 n1, u32 n2,
-    u32 m0, float a0, float b0,
-    u32 m1, float a1, float b1,
-    u32 m2, float a2, float b2,
-    u32 y_mask,
-    BmSlot& out) {
-    if (bm_pick2(row, w0, w1, y0, y1, n0, n1, m0, a0, b0, m1, a1, b1, y_mask, out)) return true;
-    row -= n0 + n1;
-    if (row < n2) {
-        out = {w2, y2, row, m2, a2, b2, (y_mask & 4u) != 0u};
-        return true;
-    }
-    return false;
-}
-
-TESSERA_FN bool bm_pick4(
-    u32 row,
+template <bool NARROW, bool X_BF16>
+TESSERA_FN void bm_dispatch(
+    const void* xp,
     const u16* w0, const u16* w1, const u16* w2, const u16* w3,
     void* y0, void* y1, void* y2, void* y3,
-    u32 n0, u32 n1, u32 n2, u32 n3,
+    u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
     u32 m0, float a0, float b0,
     u32 m1, float a1, float b1,
     u32 m2, float a2, float b2,
     u32 m3, float a3, float b3,
-    u32 y_mask,
-    BmSlot& out) {
-    if (bm_pick3(row, w0, w1, w2, y0, y1, y2, n0, n1, n2,
-                 m0, a0, b0, m1, a1, b1, m2, a2, b2, y_mask, out)) return true;
-    row -= n0 + n1 + n2;
-    if (row < n3) {
-        out = {w3, y3, row, m3, a3, b3, (y_mask & 8u) != 0u};
-        return true;
+    u32 y_mask) {
+    u32 row = NARROW ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));
+    BmSlot s;
+    if (row < n0) {
+        s = {w0, y0, row, m0, a0, b0, (y_mask & 1u) != 0u};
+    } else if ((row -= n0) < n1) {
+        s = {w1, y1, row, m1, a1, b1, (y_mask & 2u) != 0u};
+    } else if ((row -= n1) < n2) {
+        s = {w2, y2, row, m2, a2, b2, (y_mask & 4u) != 0u};
+    } else if ((row -= n2) < n3) {
+        s = {w3, y3, row, m3, a3, b3, (y_mask & 8u) != 0u};
+    } else {
+        return;
     }
-    return false;
+    if constexpr (NARROW) {
+        bm_run_narrow<X_BF16>(xp, s, k);
+    } else {
+        bm_run_wide<X_BF16>(xp, s, k);
+    }
 }
 
 }  // namespace
 
-#define BM_DEF2(NAME, NARROW, XB, TH)                                                              \
-    extern "C" __global__ __launch_bounds__((TH), BM_BLK) void NAME(                               \
-        const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,       \
-        void* __restrict__ y0, void* __restrict__ y1, u32 n0, u32 n1, u32 k,                       \
-        u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 y_mask) {                      \
-        u32 row = (NARROW) ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));           \
-        BmSlot s;                                                                                  \
-        if (!bm_pick2(row, w0, w1, y0, y1, n0, n1, m0, a0, b0, m1, a1, b1, y_mask, s)) return;     \
-        if constexpr (NARROW) bm_run_narrow<XB>(xp, s, k);                                         \
-        else bm_run_wide<XB>(xp, s, k);                                                            \
-    }
-
-#define BM_DEF3(NAME, NARROW, XB, TH)                                                              \
-    extern "C" __global__ __launch_bounds__((TH), BM_BLK) void NAME(                               \
-        const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,       \
-        const u16* __restrict__ w2, void* __restrict__ y0, void* __restrict__ y1,                  \
-        void* __restrict__ y2, u32 n0, u32 n1, u32 n2, u32 k,                                      \
-        u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,        \
-        u32 y_mask) {                                                                              \
-        u32 row = (NARROW) ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));           \
-        BmSlot s;                                                                                  \
-        if (!bm_pick3(row, w0, w1, w2, y0, y1, y2, n0, n1, n2,                                     \
-                      m0, a0, b0, m1, a1, b1, m2, a2, b2, y_mask, s)) return;                      \
-        if constexpr (NARROW) bm_run_narrow<XB>(xp, s, k);                                         \
-        else bm_run_wide<XB>(xp, s, k);                                                            \
-    }
-
-#define BM_DEF4(NAME, NARROW, XB, TH)                                                              \
+#define BM_ENTRY(NAME, NARROW, XB, TH)                                                             \
     extern "C" __global__ __launch_bounds__((TH), BM_BLK) void NAME(                               \
         const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,       \
         const u16* __restrict__ w2, const u16* __restrict__ w3, void* __restrict__ y0,             \
@@ -240,31 +183,16 @@ TESSERA_FN bool bm_pick4(
         u32 n0, u32 n1, u32 n2, u32 n3, u32 k,                                                     \
         u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,        \
         u32 m3, float a3, float b3, u32 y_mask) {                                                  \
-        u32 row = (NARROW) ? blockIdx.x : (blockIdx.x * BM_WARPS + (threadIdx.x >> 5u));           \
-        BmSlot s;                                                                                  \
-        if (!bm_pick4(row, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3,                         \
-                      m0, a0, b0, m1, a1, b1, m2, a2, b2, m3, a3, b3, y_mask, s)) return;          \
-        if constexpr (NARROW) bm_run_narrow<XB>(xp, s, k);                                         \
-        else bm_run_wide<XB>(xp, s, k);                                                            \
+        bm_dispatch<NARROW, XB>(                                                                   \
+            xp, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, k,                                 \
+            m0, a0, b0, m1, a1, b1, m2, a2, b2, m3, a3, b3, y_mask);                               \
     }
 
-BM_DEF2(bm_wide2_f32, false, false, BM_WARPS * 32)
-BM_DEF2(bm_wide2_bf16, false, true, BM_WARPS * 32)
-BM_DEF2(bm_narrow2_f32, true, false, BM_NARROW_WARPS * 32)
-BM_DEF2(bm_narrow2_bf16, true, true, BM_NARROW_WARPS * 32)
+BM_ENTRY(bm_wide_f32, false, false, BM_WARPS * 32)
+BM_ENTRY(bm_wide_bf16, false, true, BM_WARPS * 32)
+BM_ENTRY(bm_narrow_f32, true, false, BM_NARROW_WARPS * 32)
+BM_ENTRY(bm_narrow_bf16, true, true, BM_NARROW_WARPS * 32)
 
-BM_DEF3(bm_wide3_f32, false, false, BM_WARPS * 32)
-BM_DEF3(bm_wide3_bf16, false, true, BM_WARPS * 32)
-BM_DEF3(bm_narrow3_f32, true, false, BM_NARROW_WARPS * 32)
-BM_DEF3(bm_narrow3_bf16, true, true, BM_NARROW_WARPS * 32)
-
-BM_DEF4(bm_wide4_f32, false, false, BM_WARPS * 32)
-BM_DEF4(bm_wide4_bf16, false, true, BM_WARPS * 32)
-BM_DEF4(bm_narrow4_f32, true, false, BM_NARROW_WARPS * 32)
-BM_DEF4(bm_narrow4_bf16, true, true, BM_NARROW_WARPS * 32)
-
-#undef BM_DEF2
-#undef BM_DEF3
-#undef BM_DEF4
+#undef BM_ENTRY
 
 #endif  // defined(TESSERA_CUDA)
