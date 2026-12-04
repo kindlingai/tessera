@@ -2,23 +2,17 @@
 #include <tessera/1/core>
 #include <tessera/1/matmul>
 #include <tessera/1/mma>
-
 #if defined(TESSERA_CUDA)
-
 using namespace tessera;
 
 union alignas(16) near_smem {
-    struct {
-        u32 sw[3][128][16];
-        u32 sx[3][128][16];
-    } k;
+    struct { u32 sw[3][128][16]; u32 sx[3][128][16]; } k;
     float out[64][132];
 };
 
 static __device__ __forceinline__ void near_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #else
@@ -36,14 +30,11 @@ static __device__ __forceinline__ void near_ldm4(u32 (&r)[4], const void* p) {
 #endif
 }
 
-static __device__ __forceinline__ u32 near_swiz(u32 r, u32 c) {
-    return (c ^ ((r >> 1u) & 3u)) << 2u;
-}
+static __device__ __forceinline__ u32 near_swiz(u32 r, u32 c) { return (c ^ ((r >> 1u) & 3u)) << 2u; }
 
 static __device__ __forceinline__ void near_mma_stage(
     const u32 (*sx)[16], const u32 (*sw)[16], u32 mb, u32 nb, u32 lane, float acc[4][4][4]) {
-    u32 lar = lane & 15u, lah = lane >> 4u;
-    u32 lbr = (lah << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
+    u32 lar = lane & 15u, lah = lane >> 4u, lbr = (lah << 3u) | (lane & 7u), lbh = (lane >> 3u) & 1u;
 #pragma unroll
     for (u32 k = 0u; k < 2u; k++) {
         u32 b[4][2];
@@ -51,8 +42,7 @@ static __device__ __forceinline__ void near_mma_stage(
         for (u32 q = 0u; q < 2u; q++) {
             u32 br = mb + (q << 4u) + lbr, t[4];
             near_ldm4(t, &sx[br][near_swiz(br, (k << 1u) | lbh)]);
-            b[q << 1u][0] = t[0]; b[q << 1u][1] = t[1];
-            b[(q << 1u) + 1u][0] = t[2]; b[(q << 1u) + 1u][1] = t[3];
+            b[q << 1u][0] = t[0]; b[q << 1u][1] = t[1]; b[(q << 1u) + 1u][0] = t[2]; b[(q << 1u) + 1u][1] = t[3];
         }
 #pragma unroll
         for (u32 ni = 0u; ni < 4u; ni++) {
@@ -67,7 +57,6 @@ static __device__ __forceinline__ void near_mma_stage(
 #ifndef MM_NEAR_STORE_CS
 #define MM_NEAR_STORE_CS 1
 #endif
-
 static __device__ __forceinline__ void near_drain(
     const float (&sm)[64][132], const mma::o_t* other, const u8* bias_p,
     mma::y_t* out, u32 br, u32 n0, u32 m, u32 n, u32 mode, u32 tid) {
@@ -90,8 +79,7 @@ static __device__ __forceinline__ void near_drain(
             }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && MM_NEAR_STORE_CS
 #if defined(Y_BF16)
-            u32 lo = mma::f32x2_to_bf16x2(vals[0], vals[1]);
-            u32 hi = mma::f32x2_to_bf16x2(vals[2], vals[3]);
+            u32 lo = mma::f32x2_to_bf16x2(vals[0], vals[1]), hi = mma::f32x2_to_bf16x2(vals[2], vals[3]);
             asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(out + off), "r"(lo), "r"(hi));
 #else
             asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(out + off), "f"(vals[0]), "f"(vals[1]), "f"(vals[2]), "f"(vals[3]));
@@ -114,7 +102,6 @@ static __device__ __forceinline__ void near_drain(
 #ifndef MM_NEAR_SWIZZLE
 #define MM_NEAR_SWIZZLE 8u
 #endif
-
 // 3-stage pipelined BF16 Tensor-Core 3x3 conv, 128x128 per block.
 extern "C" __global__ __launch_bounds__(256, MM_NEAR_BLK) void tessera_mm_bf128x128_near(
     const u16* x, const u16* w, const u32* ids, const mma::o_t* other, const u8* bias_p,
@@ -126,12 +113,9 @@ extern "C" __global__ __launch_bounds__(256, MM_NEAR_BLK) void tessera_mm_bf128x
     u32 bx = blockIdx.x, by = blockIdx.y;
     matmul::swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by, u32(MM_NEAR_SWIZZLE));
     u32 n0 = bx << 7u, r0 = by << 7u, m_base = wm << 5u, n_base = (warp & 1u) << 6u;
-    u32 steps = (k + 31u) >> 5u, c_steps = cin >> 5u;
-    u32 tr = tid >> 2u, tc = tid & 3u, tsw = near_swiz(tr, tc);
-    u32 okm = u32(n0 + tr < n) | (u32(n0 + tr + 64u < n) << 1u)
-            | (u32(r0 + tr < m) << 2u) | (u32(r0 + tr + 64u < m) << 3u);
-    u32 row0 = r0 + tr, row1 = r0 + tr + 64u;
-    u32 p0 = row0 % pixels, p1 = row1 % pixels, b0 = row0 - p0, b1 = row1 - p1;
+    u32 steps = (k + 31u) >> 5u, c_steps = cin >> 5u, tr = tid >> 2u, tc = tid & 3u, tsw = near_swiz(tr, tc);
+    u32 okm = u32(n0 + tr < n) | (u32(n0 + tr + 64u < n) << 1u) | (u32(r0 + tr < m) << 2u) | (u32(r0 + tr + 64u < m) << 3u);
+    u32 row0 = r0 + tr, row1 = r0 + tr + 64u, p0 = row0 % pixels, p1 = row1 % pixels, b0 = row0 - p0, b1 = row1 - p1;
     const u32 *id0_p = ids + u64(p0) * 9u, *id1_p = ids + u64(p1) * 9u;
     const u16* wp0 = w + u64(n0 + tr) * k + (tc << 3u);
     float acc[4][4][4] = {};
@@ -139,39 +123,27 @@ extern "C" __global__ __launch_bounds__(256, MM_NEAR_BLK) void tessera_mm_bf128x
     auto issue = [&](u32 st, u32 si) {
         u32 off = si << 5u;
         bool kok = off + (tc << 3u) < k;
-        u64 k64 = u64(k) << 6u;
         const u16* wpi = wp0 + off;
         matmul::cp16_evict(&sm.k.sw[st][tr][tsw], wpi, (okm & 1u) && kok, wp);
-        matmul::cp16_evict(&sm.k.sw[st][tr + 64u][tsw], wpi + k64, (okm & 2u) && kok, wp);
+        matmul::cp16_evict(&sm.k.sw[st][tr + 64u][tsw], wpi + (u64(k) << 6u), (okm & 2u) && kok, wp);
         u32 tap = si / c_steps, coff = ((si - tap * c_steps) << 5u) + (tc << 3u);
-        u32 id0 = (okm & 4u) ? id0_p[tap] : pixels;
-        u32 id1 = (okm & 8u) ? id1_p[tap] : pixels;
+        u32 id0 = (okm & 4u) ? id0_p[tap] : pixels, id1 = (okm & 8u) ? id1_p[tap] : pixels;
         matmul::cp16(&sm.k.sx[st][tr][tsw], x + u64(b0 + id0) * cin + coff, id0 < pixels);
         matmul::cp16(&sm.k.sx[st][tr + 64u][tsw], x + u64(b1 + id1) * cin + coff, id1 < pixels);
         matmul::cp_commit();
     };
 #pragma unroll
-    for (u32 p = 0u; p < 2u; p++) {
-        if (p < steps) issue(p, p);
-        else matmul::cp_commit();
-    }
+    for (u32 p = 0u; p < 2u; p++) { if (p < steps) issue(p, p); else matmul::cp_commit(); }
     auto step_s = [&](u32 st, u32 ns, u32 s) {
-        u32 nxt = s + 2u;
-        matmul::cp_wait1();
-        prim::block_sync();
-        if (nxt < steps) issue(ns, nxt);
-        else matmul::cp_commit();
+        matmul::cp_wait1(); prim::block_sync();
+        if (s + 2u < steps) issue(ns, s + 2u); else matmul::cp_commit();
         near_mma_stage(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);
     };
     u32 s = 0u;
 #pragma unroll 1
-    for (; s + 2u < steps; s += 3u) {
-        step_s(0u, 2u, s);
-        step_s(1u, 0u, s + 1u);
-        step_s(2u, 1u, s + 2u);
-    }
+    for (; s + 2u < steps; s += 3u) { step_s(0u, 2u, s); step_s(1u, 0u, s + 1u); step_s(2u, 1u, s + 2u); }
     if (s < steps) { step_s(0u, 2u, s); s++; }
-    if (s < steps) { step_s(1u, 0u, s); }
+    if (s < steps) step_s(1u, 0u, s);
     matmul::cp_wait0();
     u32 g = lane >> 2u, t = lane & 3u;
 #pragma unroll 1
@@ -194,5 +166,4 @@ extern "C" __global__ __launch_bounds__(256, MM_NEAR_BLK) void tessera_mm_bf128x
         near_drain(sm.out, other, bias_p, out, r0 + (pass << 6u), n0, m, n, mode, tid);
     }
 }
-
 #endif
