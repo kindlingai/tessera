@@ -376,6 +376,124 @@ fn near_matches_cpu() {
             runner.device()
         );
     }
+    // One-pass bf16 near path on devices with bf16 tiles.
+    let Some(cuda) = runs()
+        .into_iter()
+        .find(|s| platform(s).bf16_tile().is_some())
+    else {
+        return;
+    };
+    let mut device = Device::guess(&cuda)
+        .favoring("tiled")
+        .pinned(Pins::default().pin("w", BF16_FORM))
+        .with_compute(Compute::Bf16);
+    for s in SCHEDULES.iter().chain(&PARTS) {
+        device = device
+            .without(BF16_FORM.suffixed(s.name))
+            .without(BF16_FORM.suffixed(s.near));
+    }
+    for s in &BF16 {
+        device = device.without(BF16_FORM.suffixed(s.name));
+    }
+    let plan = lower(&g, 0, &[(Rows, 2)], &device).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.name().starts_with("near_bf16_"))
+    );
+    let mut runner = open(plan, &cuda).unwrap();
+    runner.load(0, weights[0].view()).unwrap();
+    let packed = BF16_FORM.pack(weights[1].floats().unwrap());
+    runner
+        .load_weight(1, &Weight::Packed(BF16_FORM, packed))
+        .unwrap();
+    let got = runner
+        .run(&x.each_ref().map(Tensor::view))
+        .unwrap()
+        .remove(1);
+    let cos = cosine_f32(got.floats().unwrap(), want.floats().unwrap());
+    assert!(cos > 0.9999, "near bf16 cos {cos}");
+}
+
+#[test]
+fn cuda_near_bf16() {
+    let (pixels, cin, seqs) = (130usize, 64usize, 2usize);
+    let k = 9 * cin;
+    let base = tessera_testkit::graphs::neighbours(
+        &[tessera_trace::Dim::bounded(Rows, 4)],
+        [pixels as u64, 9, cin as u64],
+    );
+    let mut g = base.clone();
+    g.entries[0].inputs[1].ty.dtype = tessera_graph::DType::Bf16;
+    for n in &mut g.nodes {
+        if matches!(n.op, tessera_graph::Op::Input { port: 1, .. }) {
+            n.ty.dtype = tessera_graph::DType::Bf16;
+        }
+    }
+    let pins = Pins::default().pin("w", BF16_FORM).activations(BF16_FORM);
+    let mut mock = tessera_lower::Platform::host(tessera_lower::Limits {
+        group_bytes: 48 * 1024,
+        ..tessera_lower::Limits::assumed()
+    });
+    (mock.backend, mock.arch, mock.name) = ("cuda".into(), "sm_121".into(), "GB10".into());
+    (mock.units, mock.bandwidth) = (48, 273e9);
+    let plan = lower(
+        &g,
+        0,
+        &[(Rows, seqs as u64)],
+        &Device::default().on(mock).pinned(pins.clone()),
+    )
+    .unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.source().entry() == "tessera_mm_bf128x128_near")
+    );
+    let Some(cuda) = runs()
+        .into_iter()
+        .find(|s| platform(s).backend == "cuda" && platform(s).bf16_tile().is_some())
+    else {
+        return;
+    };
+    let plan = lower(
+        &g,
+        0,
+        &[(Rows, seqs as u64)],
+        &Device::guess(&cuda).pinned(pins),
+    )
+    .unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.kernel.source().entry() == "tessera_mm_bf128x128_near")
+    );
+    let mut draws = Noise(0xBEA7);
+    let ids = (0..pixels * 9)
+        .map(|i| ((i / 9 + i % 9) % (pixels + 1)) as f32)
+        .collect();
+    let ids_t = Tensor::f32(vec![pixels, 9], ids);
+    let wv: Vec<f32> = (0..cin * k).map(|_| draws.draw() * 0.25).collect();
+    let wr = BF16_FORM.pack(&wv);
+    let (yr, yg) = tessera_testkit::x_pair(seqs * pixels, cin, true, &mut draws);
+    let x_t = Tensor::f32(vec![seqs, pixels, cin], vec![0.0; seqs * pixels * cin]);
+    let yr = Tensor::f32(vec![seqs, pixels, cin], yr.floats().unwrap().to_vec());
+    let yg = Tensor::from_bytes(
+        vec![seqs, pixels, cin],
+        tessera_graph::DType::Bf16,
+        yg.bytes(),
+    );
+    let rw = [
+        ids_t.clone(),
+        Tensor::f32(vec![cin, k], BF16_FORM.unpack_all(&wr)),
+    ];
+    let want = run(&base, &rw, 0, &[x_t.clone(), yr]).unwrap().remove(1);
+    let mut runner = open(plan, &cuda).unwrap();
+    runner.load(0, ids_t.view()).unwrap();
+    runner
+        .load_weight(1, &Weight::Packed(BF16_FORM, wr))
+        .unwrap();
+    let got = runner.run(&[x_t.view(), yg.view()]).unwrap().remove(1);
+    assert!(cosine_f32(got.floats().unwrap(), want.floats().unwrap()) > 0.9999);
 }
 
 #[test]

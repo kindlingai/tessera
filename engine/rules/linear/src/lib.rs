@@ -3,6 +3,7 @@
 mod dense;
 pub mod io;
 mod lanes;
+mod near;
 mod picked;
 mod product;
 #[cfg(test)]
