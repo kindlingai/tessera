@@ -682,40 +682,12 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     if tree.elements(input_id) != tok_rows * total_width {
         return None;
     }
-    let float_ok = |d: DType| matches!(d, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8);
-    if !float_ok(in_node.form.dtype()) || !float_ok(node.form.dtype()) {
+    if !qsa_qk::float_ok(in_node.form.dtype()) || !qsa_qk::float_ok(node.form.dtype()) {
         return None;
     }
-    let w_form = match nm.weight {
-        Some(w_id) => {
-            let wn = tree.node(w_id);
-            if tree.elements(w_id) != head_width || !float_ok(wn.form.dtype()) {
-                return None;
-            }
-            plain(wn.form)
-        }
-        None => F32_FORM,
-    };
-    let target = tessera_lower::module::Target {
-        rows: tok_rows as u64,
-        chip: &tree.chip,
-    };
-    let cap = Tune::at(&tree.knobs, target).vec();
-    let vec = if cap < WIDE as usize { 1 } else { WIDE };
-    let lane_cap = tree.lanes * WIDE as usize;
-    let chunks = if vec != WIDE {
-        0u32
-    } else if head_width <= lane_cap {
-        1
-    } else if head_width <= lane_cap * 2 {
-        2
-    } else {
-        0
-    };
-    let rr = qsa_qk::resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;
-    Some(qsa_qk::build_scatter(
+    qsa_qk::build_scatter(
         tree,
-        vec,
+        false,
         tok_rows,
         heads,
         total_width,
@@ -724,10 +696,12 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
         index,
         kept,
         &nm,
-        &rr,
-        [plain(in_node.form), w_form, writable(node.form), F32_FORM],
+        rope,
+        plain(in_node.form),
+        writable(node.form),
+        F32_FORM,
         [input_id, slots, positions],
-    ))
+    )
 }
 
 fn peel_q_input(

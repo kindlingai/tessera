@@ -71,10 +71,14 @@ pub(super) fn resolve_rope(
     }
 }
 
+pub(super) fn float_ok(d: DType) -> bool {
+    matches!(d, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_scatter(
     tree: &Tree,
-    vec: u32,
+    require_cached: bool,
     tok_rows: usize,
     heads: usize,
     total_width: usize,
@@ -83,10 +87,43 @@ pub(super) fn build_scatter(
     index: u32,
     kept: &'static dyn Layout,
     nm: &NormMatch,
-    rr: &ResolvedRope,
-    forms: [&'static dyn Stored; 4],
+    rope: Option<RopeMatch>,
+    x_form: &'static dyn Stored,
+    out_form: &'static dyn Stored,
+    q_form: &'static dyn Stored,
     base_reads: [T; 3],
-) -> (KvNormScatter, Vec<Read>) {
+) -> Option<(KvNormScatter, Vec<Read>)> {
+    let head_width = nm.head_width;
+    let w_form = match nm.weight {
+        Some(w_id) => {
+            let wn = tree.node(w_id);
+            if tree.elements(w_id) != head_width || !float_ok(wn.form.dtype()) {
+                return None;
+            }
+            plain(wn.form)
+        }
+        None => F32_FORM,
+    };
+    let target = tessera_lower::module::Target {
+        rows: tok_rows as u64,
+        chip: &tree.chip,
+    };
+    let cap = Tune::at(&tree.knobs, target).vec();
+    let vec = if cap < WIDE as usize { 1 } else { WIDE };
+    let lane_cap = tree.lanes * WIDE as usize;
+    let chunks = if vec != WIDE {
+        0u32
+    } else if head_width <= lane_cap {
+        1
+    } else if head_width <= lane_cap * 2 {
+        2
+    } else {
+        0
+    };
+    if require_cached && chunks == 0 {
+        return None;
+    }
+    let rr = resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;
     let (mrope_id, mrope_s1, mrope_s2) = match rr.mrope {
         Some((id, s1, s2)) => (Some(id), s1, s2),
         None => (None, 0, 0),
@@ -97,12 +134,12 @@ pub(super) fn build_scatter(
         tok_rows,
         heads,
         q_heads: 0,
-        q_stride: nm.head_width,
+        q_stride: head_width,
         q_row_stride: 0,
         v_row_stride: 0,
         v_offset: 0,
         k_plain: false,
-        head_width: nm.head_width,
+        head_width,
         total_width,
         slots: slots_n,
         context,
@@ -120,10 +157,10 @@ pub(super) fn build_scatter(
         theta: rr.theta,
         kept,
         sparse: tree.is_sparse_kept(index),
-        x_form: forms[0],
-        w_form: forms[1],
-        out_form: forms[2],
-        q_form: forms[3],
+        x_form,
+        w_form,
+        out_form,
+        q_form,
     };
     let mut reads = vec![
         Read::Node(base_reads[0]),
@@ -136,7 +173,7 @@ pub(super) fn build_scatter(
     if let Some(w_id) = nm.weight {
         reads.push(Read::Node(w_id));
     }
-    (k, reads)
+    Some((k, reads))
 }
 
 fn slice_parts(tree: &Tree, raw: T) -> Option<(T, usize, usize, usize)> {
@@ -219,42 +256,15 @@ pub(super) fn find_qsa_qk_site(tree: &Tree, at: T) -> Option<Draft> {
     }
     let qk_node = tree.node(qk);
     let q_node = tree.node(q_out);
-    let float_ok = |d: DType| matches!(d, DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8);
     if !float_ok(qk_node.form.dtype())
         || !float_ok(node.form.dtype())
         || !matches!(q_node.form.dtype(), DType::F32 | DType::Bf16 | DType::F16)
     {
         return None;
     }
-    let w_form = match q_nm.weight {
-        Some(w_id) => {
-            let wn = tree.node(w_id);
-            if tree.elements(w_id) != head_width || !float_ok(wn.form.dtype()) {
-                return None;
-            }
-            plain(wn.form)
-        }
-        None => F32_FORM,
-    };
-    let target = tessera_lower::module::Target {
-        rows: tok_rows as u64,
-        chip: &tree.chip,
-    };
-    if Tune::at(&tree.knobs, target).vec() < WIDE as usize {
-        return None;
-    }
-    let lane_cap = tree.lanes * WIDE as usize;
-    let chunks = if head_width <= lane_cap {
-        1u32
-    } else if head_width <= lane_cap * 2 {
-        2
-    } else {
-        return None;
-    };
-    let rr = resolve_rope(rope, head_width, lane_cap, chunks, tree.lanes)?;
     let (mut k, reads) = build_scatter(
         tree,
-        WIDE,
+        true,
         tok_rows,
         heads,
         total_width,
@@ -263,15 +273,12 @@ pub(super) fn find_qsa_qk_site(tree: &Tree, at: T) -> Option<Draft> {
         index,
         kept,
         &q_nm,
-        &rr,
-        [
-            plain(qk_node.form),
-            w_form,
-            writable(node.form),
-            writable(q_node.form),
-        ],
+        rope,
+        plain(qk_node.form),
+        writable(node.form),
+        writable(q_node.form),
         [qk, slots, positions],
-    );
+    )?;
     k.q_heads = q_heads;
     k.q_row_stride = in_stride;
     k.v_row_stride = in_stride;
