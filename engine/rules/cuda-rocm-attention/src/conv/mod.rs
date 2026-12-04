@@ -463,11 +463,9 @@ fn feeds_post(tree: &Tree, t: T) -> bool {
         if tree.root(u) || tree.outputs.iter().any(|(o, _)| *o == u) {
             return None;
         }
-        let mut it = ((u.0 + 1)..tree.len() as u32)
+        ((u.0 + 1)..tree.len() as u32)
             .map(T)
-            .filter(|&v| tree.node(v).args.contains(&u));
-        let first = it.next()?;
-        it.next().is_none().then_some(first)
+            .find(|&v| tree.node(v).args.contains(&u))
     };
     let Some(r1) = reader(t) else {
         return false;
@@ -486,7 +484,11 @@ fn find_tri(tree: &Tree, first: &ConvInfo) -> Option<Draft> {
         return None;
     }
     let at = first.out;
-    let floor = first.slots.0.max(first.positions.0);
+    let floor = first
+        .slots
+        .0
+        .max(first.positions.0)
+        .max(at.0.saturating_sub(256));
     let mut sibs = Vec::with_capacity(2);
     for i in ((floor + 1)..at.0).rev() {
         let t = T(i);
