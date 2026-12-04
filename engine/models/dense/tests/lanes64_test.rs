@@ -11,10 +11,12 @@ use tessera_lower::{
 };
 use tessera_models_core::preset;
 // Links the presets this test names.
+use tessera_models_dense as _;
+use tessera_models_encoders as _;
+use tessera_models_moe as _;
 use tessera_rules as _;
 use tessera_run_device::testing::{host, lockstep};
 use tessera_testkit::{Noise, weights};
-use {tessera_models_dense as _, tessera_models_encoders as _, tessera_models_moe as _};
 
 const PRESETS: &[&str] = &[
     "qwen2",
