@@ -740,6 +740,9 @@ pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = match_cuda_site(tree, at, mxfp8_wide_site)?;
+    if site.form.name() == "mxfp8p" {
+        return None;
+    }
     site.kind = site.kind.fallback_r64()?;
     wide_draft(site, epi)
 }

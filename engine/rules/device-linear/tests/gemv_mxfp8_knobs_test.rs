@@ -285,6 +285,7 @@ fn mxfp8_knobs_parity() {
         (1792, 512, true, false, 16, 0, 0, 4),
         (768, 256, false, true, 1, 1, 1, 8),
         (256, 128, true, true, 4, 0, 2, 2),
+        (512, 256, true, false, 8, 1, 0, 4),
         (1024, 256, false, true, 4, 0, 1, 4),
     ];
     for (k, n, x_bf16, y_bf16, warps, pf, lh, unroll) in cases {

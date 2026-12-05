@@ -100,11 +100,13 @@ fn w_name(k: &GdnAb) -> &'static str {
 }
 
 fn gab_source(k: &GdnAb) -> Source {
-    let entry = match (k.w_mxfp8, k.x_bf16) {
-        (true, true) => "cuda_gdn_ab_mxfp8_bf16",
-        (true, false) => "cuda_gdn_ab_mxfp8_f32",
-        (false, true) => "cuda_gdn_ab_bf16",
-        (false, false) => "cuda_gdn_ab_f32",
+    let entry = match (k.w_mxfp8, k.planar, k.x_bf16) {
+        (true, true, true) => "cuda_gdn_ab_mxfp8p_bf16",
+        (true, true, false) => "cuda_gdn_ab_mxfp8p_f32",
+        (true, false, true) => "cuda_gdn_ab_mxfp8_bf16",
+        (true, false, false) => "cuda_gdn_ab_mxfp8_f32",
+        (false, _, true) => "cuda_gdn_ab_bf16",
+        (false, _, false) => "cuda_gdn_ab_f32",
     };
     let mut defs = vec![("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)];
     if k.rows != 1 {

@@ -6,10 +6,7 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::module::Target;
-use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree, find_knob,
-};
+use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 
 tessera_lower::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
@@ -116,6 +113,11 @@ const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!(
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
 );
 
+const MXFP8P_ENTRIES: [[&str; 4]; 16] = warp_entries!(
+    "tessera_gemv_mxfp8p";
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+);
+
 const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!(
     "tessera_gemv_int4";
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
@@ -168,17 +170,30 @@ fn spec(k: &FastGemv) -> Spec {
             n,
             trip(4, 4, 2, 32),
         ),
-        (false, Mxfp8) => (
-            warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
-            "fast_gemv_mxfp8",
-            1024 * 4 + warps * 268 * 4,
-            n.div_ceil(warps),
-            Ops {
-                shared: 3.0,
-                e4m3: 32.0,
-                ..trip(40, 48, 3, 48)
-            },
-        ),
+        (false, Mxfp8) => {
+            let planar = k.form.name() == "mxfp8p";
+            let (base, tab) = if planar {
+                ("tessera_gemv_mxfp8p", &MXFP8P_ENTRIES)
+            } else {
+                ("tessera_gemv_mxfp8", &MXFP8_ENTRIES)
+            };
+            let smem = if planar {
+                1024 * 4
+            } else {
+                1024 * 4 + warps * 268 * 4
+            };
+            (
+                warped_entry(base, tab, warps, x_bf16, y_bf16),
+                "fast_gemv_mxfp8",
+                smem,
+                n.div_ceil(warps),
+                Ops {
+                    shared: 3.0,
+                    e4m3: 32.0,
+                    ..trip(40, 48, 3, 48)
+                },
+            )
+        }
         (false, Int4) => (
             int4_entry(kk, warps, x_bf16, y_bf16),
             "fast_gemv_int4_g32",
@@ -458,11 +473,10 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8p" if narrow_takes(tree, n, k) => {
-            return Some(Err(format!("{n}x{k} goes to the planar narrow GEMV")));
-        }
         "mxfp8" | "mxfp8p" if k.is_multiple_of(256) => GemvKind::Mxfp8,
-        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
+        "mxfp8" | "mxfp8p" => {
+            return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8")));
+        }
         "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
         "int4_g32" if !k.is_multiple_of(256) => {
             return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
@@ -477,23 +491,6 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         }
     };
     Some(Ok((kind, x, x_bf16, rms_eps)))
-}
-
-/// Whether the faster narrow GEMV takes this MXFP8P `n`x`k`.
-fn narrow_takes(tree: &Tree, n: usize, k: usize) -> bool {
-    let row1 = Target {
-        rows: 1,
-        chip: &tree.chip,
-    };
-    let knob = |name| {
-        let default = find_knob("mxfp8_narrow", name).and_then(|kn| kn.default);
-        let set = tree.knobs.at("mxfp8_narrow", name, &row1);
-        set.map(|v| v as u64).or(default)
-    };
-    match (knob("max_narrow_n"), knob("min_narrow_k")) {
-        (Some(max_n), Some(min_k)) => n as u64 <= max_n && k as u64 >= min_k,
-        _ => false,
-    }
 }
 
 /// The RDNA 3/3.5 kind, or why none fits.

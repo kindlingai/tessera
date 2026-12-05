@@ -227,7 +227,12 @@ fn cuda_run_case(
     let g = linear_graph(n as u64, k as u64, bf16, false);
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).expect("lower");
     assert_eq!(plan.steps.len(), 1, "bf16={bf16} {rows}x{n}x{k}");
-    assert_eq!(step_entry(&plan.steps[0]), entry);
+    let want = if form == "mxfp8p" {
+        entry.replace("mxfp8_", "mxfp8p_")
+    } else {
+        entry.to_string()
+    };
+    assert_eq!(step_entry(&plan.steps[0]), want);
     gpu_out(plan, settings, &[w_t], &[act_in(vec![rows, k], x, bf16)])
 }
 

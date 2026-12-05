@@ -246,6 +246,41 @@ fn narrow_knobs() {
 }
 
 #[test]
+fn mxfp8p_narrow_and_fallback() {
+    let gb10 = common::cuda_gb10("sm_121a");
+    let planar = named("mxfp8p").expect("mxfp8p form");
+    let dev = Device::default()
+        .on(gb10)
+        .pinned(pin_projs(1, BF16_FORM, planar))
+        .with_compute(Compute::Bf16);
+    for (n, k) in [(256, 8192), (512, 2048), (128, 8192)] {
+        let g = proj_graph(&[n], k, 0);
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(
+            plan.steps[0].kernel.name(),
+            "cuda_gemv_mxfp8_narrow",
+            "{n}x{k}: {}",
+            tessera_lower::explain(&g, 0, &[(Rows, 1)], &dev)
+                .unwrap()
+                .format(10)
+        );
+        assert_eq!(common::step_entry(&plan.steps[0]), "tessera_mxfp8p_narrow");
+    }
+    // K off a 1024-column boundary keeps fast_gemv_mxfp8.
+    let p_2560 = lower(&proj_graph(&[128], 2560, 0), 0, &[(Rows, 1)], &dev).unwrap();
+    assert_eq!(p_2560.steps[0].kernel.name(), "fast_gemv_mxfp8");
+    assert_eq!(common::step_entry(&p_2560.steps[0]), "tessera_gemv_mxfp8p");
+    // Excluding narrow or setting fast_gemv knobs keeps fast_gemv_mxfp8.
+    let no_nar = dev.clone().without("cuda_gemv_mxfp8_narrow");
+    let p_ex = lower(&proj_graph(&[256], 8192, 0), 0, &[(Rows, 1)], &no_nar).unwrap();
+    assert_eq!(p_ex.steps[0].kernel.name(), "fast_gemv_mxfp8");
+    let mut tuned = dev;
+    tuned.knobs.parse("fast_gemv_mxfp8:warps=4").unwrap();
+    let p_kn = lower(&proj_graph(&[256], 8192, 0), 0, &[(Rows, 1)], &tuned).unwrap();
+    assert_eq!(p_kn.steps[0].kernel.name(), "fast_gemv_mxfp8");
+}
+
+#[test]
 fn mxfp8_narrow_parity() {
     let Some(settings) = cuda_settings() else {
         return;
@@ -273,5 +308,25 @@ fn mxfp8_narrow_parity() {
         (&[512usize, 512][..], 4096usize, false),
     ] {
         check_layouts(&settings, (ns, k, bf16, bf16, 0), "cuda_gemv_mxfp8_multi");
+    }
+    // Planar narrow and multi honor load_hint and unroll knobs.
+    let mut rng = Noise(0x5EED_4444);
+    let mxp = named("mxfp8p").unwrap();
+    let w_t = rand_tensor(&mut rng, vec![256, 2048], 0.25, mxp);
+    let x_t = rand_tensor(&mut rng, vec![1, 2048], 0.5, BF16_FORM);
+    let g = proj_graph(&[256], 2048, 0);
+    let want = ref_out(&g, std::slice::from_ref(&w_t), std::slice::from_ref(&x_t));
+    for lh in [1, 2] {
+        let dev = common::with_knobs(
+            Device::guess(&settings)
+                .pinned(pin_projs(1, BF16_FORM, mxp))
+                .with_compute(Compute::Bf16)
+                .favoring("cuda_gemv_mxfp8_narrow"),
+            "mxfp8_narrow",
+            &[&format!("load_hint={lh}"), "unroll=2"],
+        );
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        let got = gpu_out(plan, &settings, &[&w_t], std::slice::from_ref(&x_t));
+        assert_close(&want, &got, 0.9999, 0.15, &format!("planar narrow lh={lh}"));
     }
 }

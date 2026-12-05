@@ -239,10 +239,14 @@ pub struct Planar;
 pub const MXFP8P: Planar = Planar;
 crate::form::form!(MXFP8P);
 
-fn count_of(bytes: &[u8]) -> usize {
-    let mut word = [0u8; 8];
-    word.copy_from_slice(&bytes[..8]);
-    u64::from_le_bytes(word) as usize
+fn header_count(bytes: &[u8]) -> Option<usize> {
+    let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+    let count = usize::try_from(u64::from_le_bytes(head)).ok()?;
+    if !count.is_multiple_of(32) {
+        return None;
+    }
+    let want = (count / 32).checked_mul(33)?.checked_add(HEADER)?;
+    (bytes.len() == want).then_some(count)
 }
 
 /// A header for `count` elements, then their codes and scales.
@@ -264,7 +268,11 @@ pub fn to_planar(mx: &[u8], count: usize) -> Vec<u8> {
 
 /// The MXFP8 blocks of elements `at..at + len` of `planar`.
 pub(crate) fn from_planar(planar: &[u8], at: usize, len: usize) -> Vec<u8> {
-    let count = count_of(planar);
+    let count = header_count(planar).expect("valid mxfp8p buffer");
+    assert!(
+        at.checked_add(len).is_some_and(|end| end <= count),
+        "mxfp8p read out of range"
+    );
     let (codes, scales) = planar[HEADER..].split_at(count);
     let mut out = Vec::with_capacity(len.div_ceil(32) * 33);
     for b in at / 32..(at + len).div_ceil(32) {
@@ -284,6 +292,18 @@ impl Form for Planar {
     }
     fn bytes(&self, elements: usize) -> usize {
         HEADER + elements.div_ceil(32) * 33
+    }
+    fn checks_bytes(&self) -> bool {
+        true
+    }
+    fn count(&self, bytes: &[u8]) -> Option<usize> {
+        header_count(bytes)
+    }
+    fn fits_size(&self, elements: usize, bytes: usize) -> bool {
+        elements.is_multiple_of(32) && self.bytes(elements) == bytes
+    }
+    fn fits(&self, elements: usize, bytes: &[u8]) -> bool {
+        header_count(bytes) == Some(elements)
     }
     fn offset(&self, index: usize) -> usize {
         match index {
@@ -320,7 +340,10 @@ impl Form for Planar {
         if [row, at, len].iter().any(|n| !n.is_multiple_of(32)) {
             return None;
         }
-        let total = count_of(bytes);
+        let total = header_count(bytes)?;
+        if outer.checked_mul(row) != Some(total) || at.checked_add(len).is_none_or(|e| e > row) {
+            return None;
+        }
         let (codes, scales) = bytes[HEADER..].split_at(total);
         let (mut c, mut s) = (Vec::new(), Vec::new());
         for o in 0..outer {

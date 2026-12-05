@@ -83,8 +83,17 @@ impl MmKind {
         }
     }
 
-    fn entry(self) -> &'static str {
+    fn entry(self, planar: bool) -> &'static str {
         use MmKind::*;
+        macro_rules! mx {
+            ($s:literal) => {
+                if planar {
+                    concat!("tessera_mm_mxfp8p_", $s)
+                } else {
+                    concat!("tessera_mm_mxfp8_", $s)
+                }
+            };
+        }
         match self {
             Bf16 => "tessera_mm_bf16",
             Bf16Split => "tessera_mm_bf16_ks2",
@@ -93,16 +102,16 @@ impl MmKind {
             Bf16TallSplit => "tessera_mm_bf64_sk",
             Bf16Wide => "tessera_mm_bf128",
             Bf16Big => "tessera_mm_bf128x128",
-            Mxfp8 => "tessera_mm_mxfp8_r8",
-            Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
-            Mxfp8Wide => "tessera_mm_mxfp8_r16",
-            Mxfp8WideSplit => "tessera_mm_mxfp8_r16_sk",
-            Mxfp8Mid => "tessera_mm_mxfp8_r32",
-            Mxfp8MidSplit => "tessera_mm_mxfp8_r32_sk",
-            Mxfp8Tall => "tessera_mm_mxfp8_r64",
-            Mxfp8TallSplit => "tessera_mm_mxfp8_r64_sk",
-            Mxfp8TallDbuf => "tessera_mm_mxfp8_r64_dbuf",
-            Mxfp8TallDbufSplit => "tessera_mm_mxfp8_r64_dbuf_sk",
+            Mxfp8 => mx!("r8"),
+            Mxfp8Split => mx!("r8_sk"),
+            Mxfp8Wide => mx!("r16"),
+            Mxfp8WideSplit => mx!("r16_sk"),
+            Mxfp8Mid => mx!("r32"),
+            Mxfp8MidSplit => mx!("r32_sk"),
+            Mxfp8Tall => mx!("r64"),
+            Mxfp8TallSplit => mx!("r64_sk"),
+            Mxfp8TallDbuf => mx!("r64_dbuf"),
+            Mxfp8TallDbufSplit => mx!("r64_dbuf_sk"),
             Int4 => "tessera_mm_int4_r8",
             Int4Split => "tessera_mm_int4_r8_sk",
             Int4Wide => "tessera_mm_int4_r16",
@@ -147,12 +156,12 @@ impl MmKind {
                     _ => unreachable!("row-scale entry"),
                 }
             } else {
-                self.entry()
+                self.entry(false)
             };
             return bf16_source_with(entry, defs);
         }
         let Some(def) = mm_blk_def(self) else {
-            return int4_source_with(self.entry(), io_defs(None, xb, yb, ob));
+            return int4_source_with(self.entry(false), io_defs(None, xb, yb, ob));
         };
         let mut defs = io_defs(blk.map(|v| (def, v as usize)), xb, yb, ob);
         if dbuf && def.starts_with("MM_MX_R") && self.threads() == 128 {
@@ -164,7 +173,7 @@ impl MmKind {
         if planar {
             defs.push(("MM_MX_PLANAR", 1));
         }
-        linear_source_with(self.entry(), defs)
+        linear_source_with(self.entry(planar), defs)
     }
 
     fn threads(self) -> usize {

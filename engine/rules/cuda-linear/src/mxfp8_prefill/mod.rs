@@ -420,12 +420,22 @@ pub(crate) fn mm128_source(
 }
 
 fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
+    let planar = k.form.name() == "mxfp8p";
+    macro_rules! pick {
+        ($s:literal) => {
+            if planar {
+                concat!("cuda_mxfp8p_", $s)
+            } else {
+                concat!("cuda_mxfp8_", $s)
+            }
+        };
+    }
     match (k.big, k.ks > 1, k.mode == 0) {
-        (true, _, true) => "cuda_mxfp8_256x128_plain",
-        (true, _, false) => "cuda_mxfp8_256x128_epi",
-        (false, true, _) => "cuda_mxfp8_128_sk",
-        (false, false, true) => "cuda_mxfp8_128_plain",
-        (false, false, false) => "cuda_mxfp8_128_epi",
+        (true, _, true) => pick!("256x128_plain"),
+        (true, _, false) => pick!("256x128_epi"),
+        (false, true, _) => pick!("128_sk"),
+        (false, false, true) => pick!("128_plain"),
+        (false, false, false) => pick!("128_epi"),
     }
 }
 

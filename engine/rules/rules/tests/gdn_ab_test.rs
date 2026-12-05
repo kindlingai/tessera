@@ -262,7 +262,11 @@ fn gdn_ab_mxfp8_parity() {
 fn gdn_ab_planar_bits() {
     let run = |name| {
         let form = named(name).expect("form registered");
-        let (f32_e, bf16_e) = ("cuda_gdn_ab_mxfp8_f32", "cuda_gdn_ab_mxfp8_bf16");
+        let (f32_e, bf16_e) = if name == "mxfp8p" {
+            ("cuda_gdn_ab_mxfp8p_f32", "cuda_gdn_ab_mxfp8p_bf16")
+        } else {
+            ("cuda_gdn_ab_mxfp8_f32", "cuda_gdn_ab_mxfp8_bf16")
+        };
         check_parity(form, f32_e, bf16_e, 0x6D4A_B999)
     };
     assert!(run("mxfp8p") == run("mxfp8"), "planar bits differ");

@@ -746,48 +746,59 @@ static __device__ __forceinline__ void fg_mxfp8_m3(
         RUN(x, w0, w1, w2, y0, y1, y2, part, cnt, m, n0, n1, n2, k, ks);                           \
     }
 
+#define FG_CAT2(a, b) a##b
+#define FG_CAT(a, b) FG_CAT2(a, b)
+#if defined(MM_MX_PLANAR)
+#define FG_MX_NAME(s) FG_CAT(tessera_mm_mxfp8p_, s)
+#else
+#define FG_MX_NAME(s) FG_CAT(tessera_mm_mxfp8_, s)
+#endif
+
 // Streaming MXFP8 Tensor-Core matmul, up to 8 rows per block.
-FG_MX_R_DEF(tessera_mm_mxfp8_r8, 128, MM_MX_R8_BLK, fg_mx_smem, (fg_mxfp8_mm<1u, false>))
+FG_MX_R_DEF(FG_MX_NAME(r8), 128, MM_MX_R8_BLK, fg_mx_smem, (fg_mxfp8_mm<1u, false>))
 // Split-K MXFP8 Tensor-Core matmul, up to 8 rows per block.
-FG_MX_FSK_DEF(tessera_mm_mxfp8_r8_sk, 128, MM_MX_R8_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<1u, true>))
+FG_MX_FSK_DEF(FG_MX_NAME(r8_sk), 128, MM_MX_R8_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<1u, true>))
 // Streaming MXFP8 Tensor-Core matmul, up to 16 rows per block.
-FG_MX_R_DEF(tessera_mm_mxfp8_r16, 128, MM_MX_R16_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, false>))
+FG_MX_R_DEF(FG_MX_NAME(r16), 128, MM_MX_R16_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, false>))
 // Split-K MXFP8 Tensor-Core matmul, up to 16 rows per block.
-FG_MX_FSK_DEF(tessera_mm_mxfp8_r16_sk, 128, MM_MX_R16_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, true>))
+FG_MX_FSK_DEF(FG_MX_NAME(r16_sk), 128, MM_MX_R16_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<2u, true>))
 // Streaming MXFP8 Tensor-Core matmul, up to 32 rows per block.
-FG_MX_R_DEF(tessera_mm_mxfp8_r32, 128, MM_MX_R32_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, false>))
+FG_MX_R_DEF(FG_MX_NAME(r32), 128, MM_MX_R32_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, false>))
 // Split-K MXFP8 Tensor-Core matmul, up to 32 rows per block.
-FG_MX_FSK_DEF(tessera_mm_mxfp8_r32_sk, 128, MM_MX_R32_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, true>))
+FG_MX_FSK_DEF(FG_MX_NAME(r32_sk), 128, MM_MX_R32_SK_BLK, fg_mx_smem, (fg_mxfp8_mm<4u, true>))
 // Multi-output streaming MXFP8 matmul sharing one input activation.
-FG_MX_M2_DEF(tessera_mm_mxfp8_r8_m2, 128, MM_MX_R8_BLK, (fg_mxfp8_m2<1u, false>))
-FG_MX_M3_DEF(tessera_mm_mxfp8_r8_m3, 128, MM_MX_R8_BLK, (fg_mxfp8_m3<1u, false>))
-FG_MX_M2_DEF(tessera_mm_mxfp8_r16_m2, 128, MM_MX_R16_BLK, (fg_mxfp8_m2<2u, false>))
-FG_MX_M3_DEF(tessera_mm_mxfp8_r16_m3, 128, MM_MX_R16_BLK, (fg_mxfp8_m3<2u, false>))
-FG_MX_M2_DEF(tessera_mm_mxfp8_r32_m2, 128, MM_MX_R32_BLK, (fg_mxfp8_m2<4u, false>))
-FG_MX_M3_DEF(tessera_mm_mxfp8_r32_m3, 128, MM_MX_R32_BLK, (fg_mxfp8_m3<4u, false>))
-FG_MX_M2_DEF(tessera_mm_mxfp8_r64_m2, 256, MM_MX_R64_BLK, (fg_mxfp8_m2<1u, false, true, false>))
-FG_MX_M3_DEF(tessera_mm_mxfp8_r64_m3, 256, MM_MX_R64_BLK, (fg_mxfp8_m3<1u, false, true, false>))
-FG_MX_M2_DEF(tessera_mm_mxfp8_r64_dbuf_m2, 256, MM_MX_R64_DBUF_BLK, (fg_mxfp8_m2<1u, false, true, true>))
-FG_MX_M3_DEF(tessera_mm_mxfp8_r64_dbuf_m3, 256, MM_MX_R64_DBUF_BLK, (fg_mxfp8_m3<1u, false, true, true>))
+FG_MX_M2_DEF(FG_MX_NAME(r8_m2), 128, MM_MX_R8_BLK, (fg_mxfp8_m2<1u, false>))
+FG_MX_M3_DEF(FG_MX_NAME(r8_m3), 128, MM_MX_R8_BLK, (fg_mxfp8_m3<1u, false>))
+FG_MX_M2_DEF(FG_MX_NAME(r16_m2), 128, MM_MX_R16_BLK, (fg_mxfp8_m2<2u, false>))
+FG_MX_M3_DEF(FG_MX_NAME(r16_m3), 128, MM_MX_R16_BLK, (fg_mxfp8_m3<2u, false>))
+FG_MX_M2_DEF(FG_MX_NAME(r32_m2), 128, MM_MX_R32_BLK, (fg_mxfp8_m2<4u, false>))
+FG_MX_M3_DEF(FG_MX_NAME(r32_m3), 128, MM_MX_R32_BLK, (fg_mxfp8_m3<4u, false>))
+FG_MX_M2_DEF(FG_MX_NAME(r64_m2), 256, MM_MX_R64_BLK, (fg_mxfp8_m2<1u, false, true, false>))
+FG_MX_M3_DEF(FG_MX_NAME(r64_m3), 256, MM_MX_R64_BLK, (fg_mxfp8_m3<1u, false, true, false>))
+FG_MX_M2_DEF(FG_MX_NAME(r64_dbuf_m2), 256, MM_MX_R64_DBUF_BLK, (fg_mxfp8_m2<1u, false, true, true>))
+FG_MX_M3_DEF(FG_MX_NAME(r64_dbuf_m3), 256, MM_MX_R64_DBUF_BLK, (fg_mxfp8_m3<1u, false, true, true>))
 // Split-K multi-output streaming MXFP8 matmul sharing one input activation.
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r8_m2_sk, 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m2<1u, true>))
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r8_m3_sk, 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m3<1u, true>))
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r16_m2_sk, 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m2<2u, true>))
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r16_m3_sk, 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m3<2u, true>))
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r32_m2_sk, 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m2<4u, true>))
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r32_m3_sk, 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m3<4u, true>))
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r64_m2_sk, 256, MM_MX_R64_SK_BLK, (fg_mxfp8_m2<1u, true, true, false>))
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r64_m3_sk, 256, MM_MX_R64_SK_BLK, (fg_mxfp8_m3<1u, true, true, false>))
-FG_MX_M2_SK_DEF(tessera_mm_mxfp8_r64_dbuf_m2_sk, 256, MM_MX_R64_DBUF_SK_BLK, (fg_mxfp8_m2<1u, true, true, true>))
-FG_MX_M3_SK_DEF(tessera_mm_mxfp8_r64_dbuf_m3_sk, 256, MM_MX_R64_DBUF_SK_BLK, (fg_mxfp8_m3<1u, true, true, true>))
+FG_MX_M2_SK_DEF(FG_MX_NAME(r8_m2_sk), 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m2<1u, true>))
+FG_MX_M3_SK_DEF(FG_MX_NAME(r8_m3_sk), 128, MM_MX_R8_SK_BLK, (fg_mxfp8_m3<1u, true>))
+FG_MX_M2_SK_DEF(FG_MX_NAME(r16_m2_sk), 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m2<2u, true>))
+FG_MX_M3_SK_DEF(FG_MX_NAME(r16_m3_sk), 128, MM_MX_R16_SK_BLK, (fg_mxfp8_m3<2u, true>))
+FG_MX_M2_SK_DEF(FG_MX_NAME(r32_m2_sk), 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m2<4u, true>))
+FG_MX_M3_SK_DEF(FG_MX_NAME(r32_m3_sk), 128, MM_MX_R32_SK_BLK, (fg_mxfp8_m3<4u, true>))
+FG_MX_M2_SK_DEF(FG_MX_NAME(r64_m2_sk), 256, MM_MX_R64_SK_BLK, (fg_mxfp8_m2<1u, true, true, false>))
+FG_MX_M3_SK_DEF(FG_MX_NAME(r64_m3_sk), 256, MM_MX_R64_SK_BLK, (fg_mxfp8_m3<1u, true, true, false>))
+FG_MX_M2_SK_DEF(FG_MX_NAME(r64_dbuf_m2_sk), 256, MM_MX_R64_DBUF_SK_BLK, (fg_mxfp8_m2<1u, true, true, true>))
+FG_MX_M3_SK_DEF(FG_MX_NAME(r64_dbuf_m3_sk), 256, MM_MX_R64_DBUF_SK_BLK, (fg_mxfp8_m3<1u, true, true, true>))
 // Staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
-FG_MX_DEF(tessera_mm_mxfp8_r64, 256, MM_MX_R64_BLK, fg_mx64_smem, (fg_mxfp8_r64<false>))
+FG_MX_DEF(FG_MX_NAME(r64), 256, MM_MX_R64_BLK, fg_mx64_smem, (fg_mxfp8_r64<false>))
 // Split-K staged-X MXFP8 Tensor-Core matmul, 64x64 per block.
-FG_MX_SK_DEF(tessera_mm_mxfp8_r64_sk, 256, MM_MX_R64_SK_BLK, fg_mx64_smem, (fg_mxfp8_r64<true>))
+FG_MX_SK_DEF(FG_MX_NAME(r64_sk), 256, MM_MX_R64_SK_BLK, fg_mx64_smem, (fg_mxfp8_r64<true>))
 // Double-buffered sm_120+ MXFP8 matmul, 64x64 per block.
-FG_MX_DBUF_DEF(tessera_mm_mxfp8_r64_dbuf, 256, MM_MX_R64_DBUF_BLK)
+FG_MX_DBUF_DEF(FG_MX_NAME(r64_dbuf), 256, MM_MX_R64_DBUF_BLK)
 // Split-K double-buffered sm_120+ MXFP8 matmul, 64x64 per block.
-FG_MX_DBUF_SK_DEF(tessera_mm_mxfp8_r64_dbuf_sk, 256, MM_MX_R64_DBUF_SK_BLK)
+FG_MX_DBUF_SK_DEF(FG_MX_NAME(r64_dbuf_sk), 256, MM_MX_R64_DBUF_SK_BLK)
+#undef FG_MX_NAME
+#undef FG_CAT
+#undef FG_CAT2
 
 #undef FG_MX_R_DEF
 #undef FG_MX_FSK_DEF

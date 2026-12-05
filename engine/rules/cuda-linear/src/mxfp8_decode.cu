@@ -252,16 +252,23 @@ TESSERA_FN void mxd_nar_run(
     }
 }
 }  // namespace
+#define MXD_CAT2(a, b) a##b
+#define MXD_CAT(a, b) MXD_CAT2(a, b)
+#if defined(MXD_PLANAR)
+#define MXD_NAME(s) MXD_CAT(cuda_mxfp8p_, s)
+#else
+#define MXD_NAME(s) MXD_CAT(cuda_mxfp8_, s)
+#endif
 #define MXD_WIDE_DEF(NAME, M, BLK) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_wide_run<M>(x, w, other, out, n, k, mode); }
 #define MXD_NAR_DEF(NAME, M, W, THREADS, BLK) extern "C" __global__ __launch_bounds__(THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_nar_run<M, W>(x, w, other, out, n, k, mode); }
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m1, 1u, MXD_WIDE_M1_BLK)
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m2, 2u, MXD_WIDE_MN_BLK)
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m3, 3u, MXD_WIDE_MN_BLK)
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m4, 4u, MXD_WIDE_MN_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar4_m2, 2u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar4_m3, 3u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar4_m4, 4u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar8_m2, 2u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar8_m3, 3u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar8_m4, 4u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m1), 1u, MXD_WIDE_M1_BLK)
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m2), 2u, MXD_WIDE_MN_BLK)
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m3), 3u, MXD_WIDE_MN_BLK)
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m4), 4u, MXD_WIDE_MN_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m2), 2u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m3), 3u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m4), 4u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m2), 2u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m3), 3u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m4), 4u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
 #endif

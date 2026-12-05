@@ -78,18 +78,27 @@ impl DecKind {
         }
     }
 
-    fn entry(self, m: usize) -> &'static str {
+    fn entry(self, m: usize, planar: bool) -> &'static str {
+        macro_rules! pick {
+            ($s:literal) => {
+                if planar {
+                    concat!("cuda_mxfp8p_", $s)
+                } else {
+                    concat!("cuda_mxfp8_", $s)
+                }
+            };
+        }
         match (self, m) {
-            (Self::Wide, 1) => "cuda_mxfp8_dec_wide_m1",
-            (Self::Wide, 2) => "cuda_mxfp8_dec_wide_m2",
-            (Self::Wide, 3) => "cuda_mxfp8_dec_wide_m3",
-            (Self::Wide, 4) => "cuda_mxfp8_dec_wide_m4",
-            (Self::Nar4, 2) => "cuda_mxfp8_dec_nar4_m2",
-            (Self::Nar4, 3) => "cuda_mxfp8_dec_nar4_m3",
-            (Self::Nar4, 4) => "cuda_mxfp8_dec_nar4_m4",
-            (Self::Nar8, 2) => "cuda_mxfp8_dec_nar8_m2",
-            (Self::Nar8, 3) => "cuda_mxfp8_dec_nar8_m3",
-            (Self::Nar8, 4) => "cuda_mxfp8_dec_nar8_m4",
+            (Self::Wide, 1) => pick!("dec_wide_m1"),
+            (Self::Wide, 2) => pick!("dec_wide_m2"),
+            (Self::Wide, 3) => pick!("dec_wide_m3"),
+            (Self::Wide, 4) => pick!("dec_wide_m4"),
+            (Self::Nar4, 2) => pick!("dec_nar4_m2"),
+            (Self::Nar4, 3) => pick!("dec_nar4_m3"),
+            (Self::Nar4, 4) => pick!("dec_nar4_m4"),
+            (Self::Nar8, 2) => pick!("dec_nar8_m2"),
+            (Self::Nar8, 3) => pick!("dec_nar8_m3"),
+            (Self::Nar8, 4) => pick!("dec_nar8_m4"),
             _ => unreachable!("mxfp8_decode invalid (kind, m)"),
         }
     }
@@ -190,7 +199,7 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
         defs.push((name, blk as usize));
     }
     let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
-    mxfp8_decode_source_with(k.kind.entry(k.dims[0]), io)
+    mxfp8_decode_source_with(k.kind.entry(k.dims[0], is_planar(k.form)), io)
 }
 
 fn dec_needs(k: &CudaMxfp8Decode) -> Needs {
@@ -262,7 +271,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
     })
 }
 
-fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
+pub(crate) fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
     const M1: [&str; 7] = [
         "warps",
         "narrow_max_n",

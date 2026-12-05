@@ -99,4 +99,17 @@ fn planar_matches_mxfp8() {
         assert_eq!(got, MXFP8P.pack(&want));
         assert!(got[HEADER..].len() == want.len() / 32 * 33);
     }
+    // Header count must match the payload size and alignment.
+    assert!(MXFP8P.checks_bytes());
+    assert!(MXFP8P.fits(data.len(), &planar));
+    assert_eq!(MXFP8P.count(&planar), Some(data.len()));
+    for bad_count in [0u64, 4064, 4097, 8192, u64::MAX] {
+        let mut bad = planar.clone();
+        bad[..8].copy_from_slice(&bad_count.to_le_bytes());
+        assert!(!MXFP8P.fits(data.len(), &bad), "count={bad_count}");
+        assert_eq!(MXFP8P.count(&bad), None, "count={bad_count}");
+        assert_eq!(MXFP8P.share(&bad, [1, 4, 1024], [0, 2]), None);
+    }
+    assert!(!MXFP8P.fits(data.len(), &planar[..4]));
+    assert_eq!(MXFP8P.count(&planar[..HEADER]), None);
 }

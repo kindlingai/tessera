@@ -257,14 +257,22 @@ extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_b
                          dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_mxfp8_f32(
+#if defined(GAB_PLANAR)
+#define GAB_MX8_F32 cuda_gdn_ab_mxfp8p_f32
+#define GAB_MX8_BF16 cuda_gdn_ab_mxfp8p_bf16
+#else
+#define GAB_MX8_F32 cuda_gdn_ab_mxfp8_f32
+#define GAB_MX8_BF16 cuda_gdn_ab_mxfp8_bf16
+#endif
+
+extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void GAB_MX8_F32(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
     gab_run<false, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_mxfp8_bf16(
+extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void GAB_MX8_BF16(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {

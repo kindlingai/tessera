@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{cuda_platform, multi_linear_graph};
+use common::{cuda_platform, multi_graph};
 use tessera_device_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -70,6 +70,9 @@ fn check_bits(cases: &[Case]) {
     let rows = [Dim::bounded(Rows, 2048)];
     let mut rng = Noise(0x0BAD_F8F8);
     for &(k, n, m, x_bf16, y_bf16, rule) in cases {
+        if m > 32 && platform.mxfp8_tile().is_none() {
+            continue;
+        }
         let g = linear(&rows, k, n);
         let g = if x_bf16 { with_bf16_x(g) } else { g };
         let x_vals: Vec<f32> = (0..(m * k) as usize).map(|_| rng.draw() * 0.5).collect();
@@ -106,8 +109,8 @@ fn check_bits(cases: &[Case]) {
         let (want_entry, want) = out("mxfp8");
         let (entry, got) = out("mxfp8p");
         let case = format!("{m}x{n}x{k} {rule}");
-        assert_eq!(entry, want_entry, "{case}");
-        assert!(entry.starts_with("tessera_mm_mxfp8_r"), "{case}: {entry}");
+        assert_eq!(entry, want_entry.replace("mxfp8_", "mxfp8p_"), "{case}");
+        assert!(entry.starts_with("tessera_mm_mxfp8p_r"), "{case}: {entry}");
         assert_same(&got, &want, &format!("{case}: {entry}"));
     }
 }
@@ -130,7 +133,10 @@ fn check_multi(cases: &[(u64, u64, u64)]) {
     let rows = [Dim::bounded(Rows, 64)];
     let mut rng = Noise(0x0BAD_3333);
     for &(m, n, k) in cases {
-        let g = multi_linear_graph(&rows, k, n, 3);
+        if m > 32 && platform.mxfp8_tile().is_none() {
+            continue;
+        }
+        let g = multi_graph(&rows, k, &[n; 3], None, false);
         let weights: Vec<Tensor> = (0..3)
             .map(|_| {
                 let raw = (0..(n * k) as usize).map(|_| rng.draw() * 0.5).collect();
@@ -160,7 +166,11 @@ fn check_multi(cases: &[(u64, u64, u64)]) {
         };
         let (want_entry, want) = out("mxfp8");
         let (entry, got) = out("mxfp8p");
-        assert_eq!(entry, want_entry, "{m}x{n}x{k}");
+        assert_eq!(
+            entry,
+            want_entry.replace("mxfp8_", "mxfp8p_"),
+            "{m}x{n}x{k}"
+        );
         for (g, w) in got.iter().zip(&want) {
             assert_same(g, w, &format!("{m}x{n}x{k} {entry}"));
         }
