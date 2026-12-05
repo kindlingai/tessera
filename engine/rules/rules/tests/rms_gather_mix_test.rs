@@ -1,5 +1,6 @@
 //! Lowering and parity for fused RMS mix rules.
 
+mod scope;
 use tessera_rules as _;
 
 use tessera_graph::DimName::{Experts, Hidden, Rows, TopK};
@@ -133,20 +134,25 @@ fn rms_gather_mix_matches() {
 fn rms_scale_mix_small() {
     check_rms_mix(1, 8, 16, 64, &["rms_mix_scales", "rms_scale_mix"]);
     check_rms_mix(2, 8, 16, 8192, &["rms_mix_scales", "rms_scale_mix"]);
+    let mut d = Device::default().pinned(Pins::all(F32_FORM));
+    d.platform.limits.lanes = 32;
+    let (a, b) = (mix_graphs(4, 8, 64).0, mix_graphs(8, 16, 64).0);
+    scope::off(a, 4, 8, &d, "rms_gather_mix:min_rows=8", "rms_gather_mix");
+    scope::off(b, 2, 8, &d, "rms_scale_mix:max_rows=1", "rms_scale_mix");
 }
 
-#[test]
-fn rms_mix_ep_sharded() {
-    let (rows, topk, experts, width) = (4usize, 4usize, 16usize, 64usize);
+fn ep_setup(
+    rows: usize,
+    topk: usize,
+    experts: usize,
+    width: usize,
+    seed: u64,
+    ids: Vec<u32>,
+) -> (Graph, Tensor, Tensor, Tensor, Tensor, Vec<f32>) {
     let (base, sharded) = mix_graphs(topk, experts, width);
-
-    let mut noise = Noise(77);
+    let mut noise = Noise(seed);
     let x_t = draw(vec![rows, topk, width], &mut noise);
-    // Covers all-unowned row 0 and single-rank row 1.
-    let id_t = Tensor::u32(
-        vec![rows, topk],
-        vec![4, 7, 9, 14, 8, 9, 10, 11, 0, 5, 10, 15, 1, 2, 12, 13],
-    );
+    let id_t = Tensor::u32(vec![rows, topk], ids);
     let w_t = draw(vec![rows, topk], &mut noise);
     let tbl_t = draw(vec![experts, width], &mut noise);
     let want = run(
@@ -156,7 +162,16 @@ fn rms_mix_ep_sharded() {
         &[x_t.clone(), id_t.clone(), w_t.clone()],
     )
     .unwrap();
-    let want_f = want[0].floats().unwrap();
+    let want_f = want[0].floats().unwrap().to_vec();
+    (sharded, x_t, id_t, w_t, tbl_t, want_f)
+}
+
+#[test]
+fn rms_mix_ep_sharded() {
+    let (rows, topk, experts, width) = (4usize, 4usize, 16usize, 64usize);
+    // Covers all-unowned row 0 and single-rank row 1.
+    let ids = vec![4, 7, 9, 14, 8, 9, 10, 11, 0, 5, 10, 15, 1, 2, 12, 13];
+    let (sharded, x_t, id_t, w_t, tbl_t, want_f) = ep_setup(rows, topk, experts, width, 77, ids);
 
     for (knob, want_step) in [
         (None, "rms_gather_mix"),
@@ -205,7 +220,7 @@ fn rms_mix_ep_sharded() {
                         *acc += v;
                     }
                 }
-                let diff = max_abs_diff(&sum, want_f);
+                let diff = max_abs_diff(&sum, &want_f);
                 assert!(
                     diff < tol,
                     "ep sharded knob={knob:?} form={} diff={diff:e}",
@@ -277,25 +292,9 @@ fn gather_split_matches() {
 #[test]
 fn rms_scale_fuses_gather() {
     let (rows, topk, experts, width) = (2usize, 8usize, 16usize, 64usize);
-    let (base, sharded) = mix_graphs(topk, experts, width);
-
-    let mut noise = Noise(91);
-    let x_t = draw(vec![rows, topk, width], &mut noise);
     // Row 0 skips rank 0, row 1 hits all ranks.
-    let id_t = Tensor::u32(
-        vec![rows, topk],
-        vec![4, 5, 6, 7, 8, 9, 12, 15, 0, 1, 5, 6, 9, 10, 13, 14],
-    );
-    let w_t = draw(vec![rows, topk], &mut noise);
-    let tbl_t = draw(vec![experts, width], &mut noise);
-    let want = run(
-        &base,
-        std::slice::from_ref(&tbl_t),
-        0,
-        &[x_t.clone(), id_t.clone(), w_t.clone()],
-    )
-    .unwrap();
-    let want_f = want[0].floats().unwrap();
+    let ids = vec![4, 5, 6, 7, 8, 9, 12, 15, 0, 1, 5, 6, 9, 10, 13, 14];
+    let (sharded, x_t, id_t, w_t, tbl_t, want_f) = ep_setup(rows, topk, experts, width, 91, ids);
 
     for settings in runs() {
         for (form, tol) in [(F32_FORM, 1e-5f32), (BF16_FORM, 3e-2f32)] {
@@ -322,7 +321,7 @@ fn rms_scale_fuses_gather() {
                     *acc += v;
                 }
             }
-            let diff = max_abs_diff(&sum, want_f);
+            let diff = max_abs_diff(&sum, &want_f);
             assert!(diff < tol, "form={} diff={diff:e}", form.name());
         }
     }

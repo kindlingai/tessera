@@ -1,5 +1,6 @@
 //! Lowering and CUDA parity tests for multi-output BF16 decode GEMV.
 
+mod scope;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, Port, Role, TensorType};
@@ -193,6 +194,11 @@ fn bf16_multi_selection() {
             "swiglu rows={rows} k={k} n={n} flip={flip} steps={got:?}"
         );
     }
+    let p = Pins::all(BF16_FORM).outputs(F32_FORM);
+    let d = Device::default().on(cuda).pinned(p);
+    let k = "cuda_bf16_multi:warps=1";
+    scope::gt(build_graph(2048, &[(512, Epi::Plain); 2]), &d, k, [32, 256]);
+    scope::gt(build_swiglu_graph(2048, 512, false), &d, k, [32, 64]);
 }
 
 #[test]

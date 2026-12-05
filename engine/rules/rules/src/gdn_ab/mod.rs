@@ -3,7 +3,6 @@
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -362,11 +361,7 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if decay.alog_bf16 {
         flags |= FLAG_ALOG_BF16;
     }
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = GdnAbTune::at(&tree.knobs, target);
+    let tune = GdnAbTune::at(&tree.knobs, crate::plan_target(tree, rows));
     let kernel = GdnAb {
         rows,
         n,

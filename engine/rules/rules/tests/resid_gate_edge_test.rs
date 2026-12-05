@@ -1,5 +1,6 @@
 //! Resid gate checks the JSON cases cannot state.
 
+mod scope;
 use tessera_rules as _;
 
 use tessera_gpukit::testing::gpu_required;
@@ -97,6 +98,12 @@ fn load_keys_differ() {
             let mut tuned = f32_dev.clone();
             tuned.knobs.parse(knob).unwrap();
             assert_ne!(k0, key(1e-6, saved(), tuned), "{knob}");
+        }
+        let g = resid_gate(&post(max_rows, 8192, 1e-6, saved()));
+        if max_rows == 64 {
+            scope::off(g, 16, 32, &f32_dev, "cuda_resid_gate_norm:min_rows=24", "");
+        } else {
+            scope::off(g, 2, 16, &f32_dev, "cuda_resid_gate_small:max_rows=1", "");
         }
     }
 }

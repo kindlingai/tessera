@@ -1,5 +1,6 @@
 //! Lowering and CUDA parity tests for fused GDN decay/rate GEMV.
 
+mod scope;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, Port, Role, TensorType};
@@ -109,6 +110,9 @@ fn check_selection(w_form: &'static dyn Stored, f32_entry: &str, bf16_entry: &st
             );
         }
     }
+    let p = gab_pins(w_form, BF16_FORM, F32_FORM);
+    let d = Device::default().on(cuda).pinned(p);
+    scope::gt(g, &d, "cuda_gdn_ab:warps=8", [256, 128]);
 }
 
 fn check_parity(w_form: &'static dyn Stored, f32_entry: &str, bf16_entry: &str, seed: u64) {
