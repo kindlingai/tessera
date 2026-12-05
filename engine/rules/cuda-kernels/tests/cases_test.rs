@@ -13,11 +13,13 @@ fn cases_match() {
     tessera_rule_cases::testing::check_dir(
         &dir,
         &[
+            "cuda_gate",
             "cuda_gate_down_mxfp8",
             "cuda_hc_down_inject",
             "cuda_hc_up_mix",
             "cuda_route",
             "fast_top_k",
+            "rocm_gate",
             "rocm_route",
         ],
     );
