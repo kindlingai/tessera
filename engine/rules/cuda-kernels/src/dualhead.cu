@@ -104,23 +104,32 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
     extern __shared__ float xn[];
     __shared__ float floors[DH_MASK * DH_WARPS];
     __shared__ u32 floor_at[DH_MASK * DH_WARPS];
+    __shared__ float l1[DH_MASK];
     u32 groups = k >> 5u;
+    if (threadIdx.x < DH_MASK) l1[threadIdx.x] = 0.0f;
+    prim::block_sync();
     for (u32 t = threadIdx.x; t < rows * groups; t += DH_THREADS) {
         // Scaled by the largest input so squares stay in range.
-        float xv[8], m = 0.0f, ss = 0.0f;
+        float xv[8], m = 0.0f, ss = 0.0f, a1 = 0.0f;
         for (u32 h = 0u; h < 8u; h++) {
             dh_x8(x, x_bf16, u64(t) * 32u + (h & 3u) * 8u, xv);
             for (u32 j = 0u; j < 8u; j++) {
                 float y = h < 4u ? 0.0f : xv[j] / m;
                 m = h < 4u ? fmaxf(m, fabsf(xv[j])) : m, ss = fmaf(y, y, ss);
+                a1 += h < 4u ? fabsf(xv[j]) : 0.0f;
             }
         }
-        xn[t] = m > 0.0f ? m * sqrtf(ss) * 1.0001f : 0.0f;
+        // A norm near the subnormal range certifies nothing.
+        bool tiny = m < 0x1p-100f && step > 0.0f;
+        xn[t] = m > 0.0f ? (tiny ? -dh_neg_inf() : m * sqrtf(ss) * 1.0001f) : 0.0f;
+        atomicAdd(l1 + t / groups, a1);
     }
     for (u32 t = threadIdx.x; t < DH_MASK * DH_WARPS; t += DH_THREADS) floors[t] = dh_neg_inf(), floor_at[t] = n;
     prim::block_sync();
     // Per 256 elements: 128 code bytes, 8 scales, 8 errors.
     const u8* recs = w + DH_HEAD + u64(n) * k * 2u;
+    // Exact dots may overflow past this envelope: rescore every row.
+    float wmax = reinterpret_cast<const float*>(w)[2];
     u32 chunks = k >> 8u;
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 last = min((blockIdx.x + 1u) * DH_TILE, n);
@@ -174,7 +183,8 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
                     // The absolute term covers subnormal rounding in both dots.
                     float a = dh_warp_sum(acc[v][r]), b = dh_warp_sum(bnd[v][r]) + ldexpf(k, -140);
                     if (lane != 0u) continue;
-                    out[u64(r0 + r) * n + i0 + v] = __float_as_uint(a + b);
+                    bool wide = step > 0.0f && !(l1[r0 + r] * wmax * 1.01f <= 0x1p126f);
+                    out[u64(r0 + r) * n + i0 + v] = __float_as_uint(wide ? -dh_neg_inf() : a + b);
                     u32 at = warp * DH_MASK + r0 + r;
                     dh_better(a - b, i0 + v, floors[at], floor_at[at]);
                 }
@@ -216,10 +226,11 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
         for (u32 any = __ballot_sync(0xffffffffu, want != 0u); any != 0u; any &= any - 1u) {
             u32 j = __ffs(any) - 1u;
             u32 rmask = __shfl_sync(0xffffffffu, want, j);
-            for (u32 r0 = 0u; r0 < rows && (rmask >> r0) != 0u; r0 += DH_ROWS) {
+            for (u32 r0 = 0u; r0 < rows; r0 += DH_ROWS) {
+                if (((rmask >> r0) & (DH_ROWS >= 32u ? ~0u : (1u << DH_ROWS) - 1u)) == 0u) continue;
                 float acc[DH_ROWS];
                 dh_exact(w, x + r0 * xr, x_bf16, min(rows - r0, u32(DH_ROWS)), k, g + j, acc);
-                for (u32 r = 0u; r < DH_ROWS && lane == 0u; r++) {
+                for (u32 r = 0u; r < DH_ROWS && r0 + r < rows && lane == 0u; r++) {
                     if ((rmask >> (r0 + r)) & 1u) dh_better(acc[r], g + j, bv[r0 + r], bi[r0 + r]);
                 }
             }

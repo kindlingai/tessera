@@ -13,7 +13,7 @@ use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
 const VOCAB: usize = 8192;
-const K: usize = 512;
+const K: usize = 256;
 
 fn head_graph(vocab: usize, pick: bool) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 64)]);
@@ -104,7 +104,7 @@ fn screened_head_cuda() {
     let mut rng = Noise(77);
     for case in 0..3 {
         let w = weights(case, &mut rng);
-        for rows in [1usize, 3, 32] {
+        for rows in [1usize, 3, 24] {
             let mut x = grid(&mut rng, rows * K, 8.0, 1.0 / 16.0);
             x[K / 2] = 64.0;
             for pick in [true, false] {
@@ -129,7 +129,31 @@ fn screened_head_edges() {
     // The norm overflows: nothing certifies, no padding lane rescores.
     let w = [row(1.0, 0.0), row(0.5, 0.0)].concat();
     check(&dev, &settings, (&w, &row(3e38, 3e38)), true);
-    // BF16 logits round 1 and 1 + 2^-9 alike: row 0.
+    // Subnormal inputs: a norm of 2^-149 cannot certify the screen.
+    let (d, block) = (f32::from_bits(1), |c: [f32; 3]| {
+        [c.as_slice(), &[0.0; 29]].concat()
+    });
+    let w = [
+        block([522240.0, -522240.0, -522240.0]),
+        block([0.0, -520192.0, -520192.0]),
+    ];
+    let w = w.map(|b| b.repeat(K / 32)).concat();
+    check(
+        &dev,
+        &settings,
+        (&w, &block([0.0, -d, -d]).repeat(K / 32)),
+        true,
+    );
+    // Row 0's f32 dot overflows, as in plain BF16.
+    let (w, x) = (
+        [row(128.0, -112.0), row(16.0, 16.0)].concat(),
+        row(2f32.powi(122), 2f32.powi(122)),
+    );
+    let plain = dev.clone().pinned(Pins::all(BF16_FORM));
+    let want = launch(&plain, &settings, (&w, &x), true).0;
+    let (got, screens) = launch(&dev, &settings, (&w, &x), true);
+    assert!(screens && got.indices().unwrap() == want.indices().unwrap());
+    // BF16 logits round 1 and 1 + 2^-9 alike.
     let w = [row(1.0, 0.0), row(1.0, 1.0)].concat();
     let bf16 = dev.clone().pinned(Pins::all(form).activations(BF16_FORM));
     let (got, _) = launch(&bf16, &settings, (&w, &row(1.0, 1.0 / 512.0)), true);
