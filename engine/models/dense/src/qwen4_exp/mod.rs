@@ -73,12 +73,14 @@ impl HyperConn {
     fn pre(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> [Tensor; 2] {
         let inv_hc = (hc_count as f32).recip();
         let hn = grouped_norm(hyper, &self.mix.norm, lead, eps);
+        // Mixing first lets the norm fold the down prep.
+        let mixed = self.mix.mix(&hn, lead, inv_hc);
         let inj = hn
             .matmul(&self.inject)
             .scale(inv_hc)
             .act(Act::Sigmoid)
             .scale(2.0);
-        [self.mix.mix(&hn, lead, inv_hc), inj]
+        [mixed, inj]
     }
 }
 
