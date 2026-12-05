@@ -195,6 +195,7 @@ pub(crate) struct ExactSlot {
     pub(crate) run: RunId,
     tail: Vec<u32>,
     pub(crate) snaps: Vec<(usize, u32)>,
+    pub(crate) kept_at: u64,
 }
 
 /// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
@@ -992,6 +993,7 @@ impl Kept {
                 run,
                 tail: history,
                 snaps,
+                kept_at: self.next_stamp(),
             });
         }
     }

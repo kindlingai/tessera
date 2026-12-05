@@ -573,3 +573,31 @@ fn visual_cut_clears() {
     assert_eq!(kept_k(&ev2), None);
     assert_eq!(collect_ids(&ev2), exp);
 }
+
+/// Host state snapshots wait for room above the memory floor.
+#[test]
+fn snap_floor_waits() {
+    use tessera_engine::testing::{open_engine, toy_decoder};
+    use tessera_engine::{Knobs, Recipe};
+    let recipe = |floor: u32| {
+        let mut shape = Knobs::default();
+        shape.parse(&format!("kv:snap_floor_mib={floor}")).unwrap();
+        Recipe {
+            shape,
+            ..Recipe::default()
+        }
+    };
+    let g = stepper::<Moe>(&Config::tiny());
+    let w = float_weights(&g, 3);
+    for (floor, saved) in [(0, true), (u32::MAX, false)] {
+        let mut e = Engine::open(g.clone(), 16, &recipe(floor), &host_settings()).unwrap();
+        e.load(&w).unwrap();
+        assert_eq!(e.copy_state(0, 4, true).unwrap(), saved);
+        assert_eq!(e.copy_state(0, 4, false).unwrap(), saved);
+        assert!(e.copy_state(0, 2, true).unwrap());
+    }
+    // Zero-byte snapshots pass under any floor.
+    let (g, w) = toy_decoder(4, 64, 5);
+    let mut e = open_engine(&g, &w, 64, &recipe(u32::MAX), &host_settings());
+    assert!(e.copy_state(0, 4, true).unwrap());
+}
