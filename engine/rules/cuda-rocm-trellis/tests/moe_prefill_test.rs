@@ -3,7 +3,8 @@
 mod common;
 
 use common::{
-    MoeSpec, entries, fill_f32, layer_scope, live_cuda, moe_graph, moe_pins, pack_cycled, sm120,
+    MoeSpec, entries, fill_f32, gpu_platform, layer_scope, live_cuda, moe_graph, moe_pins,
+    pack_cycled, sm120,
 };
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
@@ -321,6 +322,34 @@ fn pf_select_rules() {
         let d120 = pf_device(&plat, fname, true, Compute::Bf16);
         let p120 = lower(&g, 0, &[(Rows, 128)], &d120).unwrap();
         assert_ne!(entries(&p86, |_| true), entries(&p120, |_| true));
+    }
+}
+
+#[test]
+fn pf_gb10_mix_mean() {
+    // Measured on GB10: down + mean beats down with atomic Mix.
+    let plat = gpu_platform(
+        ["cuda", "sm_121", "NVIDIA GB10"],
+        48,
+        273e9,
+        [48 * 1024, 99 * 1024],
+        true,
+    );
+    let spec = MoeSpec {
+        experts: 256,
+        top_k: 8,
+        hidden: 6144,
+        ffn: 2048,
+        out_dim: 6144,
+        ..MoeSpec::default()
+    };
+    let g = moe_graph(spec, None);
+    for fname in ["trellis_k4_mul1", "trellis_k2_mul1"] {
+        let dev = pf_device(&plat, fname, true, Compute::Bf16);
+        let plan = lower(&g, 0, &[(Rows, 8192)], &dev).unwrap();
+        let got = entries(&plan, |_| true);
+        assert!(plan.steps.iter().any(|s| s.rule == "mean"), "{got:?}");
+        assert!(!got.iter().any(|e| e.ends_with("_mwb")), "{got:?}");
     }
 }
 
