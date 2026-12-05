@@ -155,4 +155,13 @@ fn pack_and_dot_edges() {
     use crate::block::Encode;
     assert!(Nibble::scale(&[2.0, -2.0, 0.5]) < 0.0);
     assert!(Nibble::scale(&[-2.0, 2.0, 0.5]) > 0.0);
+    // MXINT8 codes: infinities saturate to +-127, NaN packs zero.
+    let mut edge = vec![0.25f32; 64];
+    edge[..3].copy_from_slice(&[f32::NEG_INFINITY, f32::INFINITY, f32::NAN]);
+    edge[32..].fill(f32::NAN);
+    let packed = MXINT8.pack(&edge);
+    let codes: Vec<u8> = [&packed[1..33], &packed[34..66]].concat();
+    assert!(!codes.contains(&0x80), "mxint8 code -128");
+    assert_eq!(&codes[..3], &[0x81, 0x7F, 0x00]);
+    assert!(codes[32..].iter().all(|&c| c == 0), "mxint8 NaN block");
 }
