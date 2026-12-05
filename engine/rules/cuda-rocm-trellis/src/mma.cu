@@ -107,6 +107,7 @@ static __device__ void trellis_k2_by_bits(u32 k2, A&&... a) {
 template <template <u32, u32> class Run, class... A>
 static __device__ void trellis_dispatch(u32 k2, u32 book, A&&... a) {
     if (book == trellis::BOOK_PMCGX) { trellis_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); return; }
+    if (book == trellis::BOOK_PMUL1X) { trellis_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_MUL1) { trellis_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_MCG) trellis_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...);
 }
@@ -115,6 +116,7 @@ static __device__ void trellis_dispatch(u32 k2, u32 book, A&&... a) {
 template <template <u32, u32> class Run, class... A>
 static __device__ void trellis_k2_dispatch(u32 k2, u32 book, A&&... a) {
     if (book == trellis::BOOK_PMUL1X_F16) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X_F16>(k2, static_cast<A&&>(a)...); return; }
+    if (book == trellis::BOOK_PMUL1X) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_PMCGX) trellis_k2_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...);
 }
 
