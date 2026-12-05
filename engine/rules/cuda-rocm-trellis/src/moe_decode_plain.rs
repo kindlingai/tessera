@@ -89,7 +89,11 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         w_form: form(w_bf16),
         out_form: form(out_bf16),
     });
-    let out_len = c.total_rows * c.out_dim;
+    // Pick rows sit in f32 words, so BF16 rows fill half.
+    let out_len = match mix.is_some() && c.down.y_bf16 {
+        true => (c.total_rows * c.out_dim).div_ceil(2),
+        false => c.total_rows * c.out_dim,
+    };
 
     let mut base_fc1_reads = vec![
         Read::Node(c.x_in),

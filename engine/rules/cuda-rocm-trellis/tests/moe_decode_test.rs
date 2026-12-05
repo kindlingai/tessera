@@ -170,6 +170,9 @@ fn decode_moe_selection() {
     let p_bf = lower(&g, 0, &[(Rows, 1)], &dev_bf).unwrap();
     assert_eq!(plan_entries(&p_bf), k3_u);
     assert_eq!(p_bf.steps.len(), 3);
+    // BF16 pick rows take 2 bytes each, not 4.
+    let picks = p_bf.steps[1].write;
+    assert_eq!(picks.form.bytes(picks.len), 2 * 10 * 2560);
 
     // Exact compute declines fusion for all forms.
     for fname in ["trellis_k3_pmcgx", "trellis_k2p5_pmul1x_f16"] {
@@ -411,6 +414,12 @@ fn decode_moe_cuda_parity() {
             weights.load_into(&mut *runner);
             let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
             let got = runner.run(&views).unwrap().remove(0);
+            let again = runner.run(&views).unwrap().remove(0);
+            assert_eq!(
+                got.floats().unwrap(),
+                again.floats().unwrap(),
+                "{label} m={m}"
+            );
 
             let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
             let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
