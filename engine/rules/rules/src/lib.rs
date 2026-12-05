@@ -32,6 +32,7 @@ mod gdn_ab;
 mod kda_ab;
 mod near_bf16;
 mod picked_bf16;
+mod qsa_cert;
 mod resid_gate_norm;
 mod resid_gate_small;
 
