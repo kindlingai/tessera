@@ -3,7 +3,7 @@
 use crate::{flag, match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, DimName, Op, Order, Stage, View};
-use tessera_linear::io::{weight_x_accepts, x_accepts};
+use tessera_linear::io::{mx8_code, mx8_weight, weight_x_accepts, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -246,11 +246,11 @@ pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Op
     },
     accepts = hc_accepts,
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
-    source = PORT.source(self.tune, self.mode.entry(true)),
+    source = PORT.source((self.tune, mx8_code(self.form)), self.mode.entry(true)),
     launches = hc_launches,
     shape = self.mode.grid(self.m, self.h, true),
     load = hc_load,
-    load_key = load_key((self.m, self.hc, self.h, self.k, self.flags, self.mode, self.tune)),
+    load_key = load_key((self.m, self.hc, self.h, self.k, self.flags, self.mode, self.tune, self.form.name())),
 )]
 struct HcUpMixMx8 {
     m: usize,
@@ -390,11 +390,11 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
     },
     accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
-    source = PORT.source(self.tune, self.mode.entry(false)),
+    source = PORT.source((self.tune, mx8_code(self.form)), self.mode.entry(false)),
     launches = mm_launches,
     shape = self.mode.grid(self.m, self.n, false),
     load = mm_load,
-    load_key = load_key((self.m, self.n, self.k, self.flags, self.mode, self.tune)),
+    load_key = load_key((self.m, self.n, self.k, self.flags, self.mode, self.tune, self.form.name())),
 )]
 struct MmMx8K32 {
     m: usize,
@@ -497,7 +497,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
             continue;
         }
         let up_node = tree.node(up_t);
-        if up_node.form.name() != "mxfp8" {
+        if !mx8_weight(up_node.form) {
             continue;
         }
         let [n, k] = up_node.shape[..] else {
@@ -552,7 +552,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
 }
 
 fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site = match_matmul(tree, at, |f| f.name() == "mxfp8", 32)?;
+    let site = match_matmul(tree, at, mx8_weight, 32)?;
     if site.k.is_multiple_of(256) {
         return None;
     }
