@@ -881,7 +881,7 @@ impl BatchMtp<'_> {
                 Err(e) => return Err(e),
             }
         };
-        let s_count = self.active.len();
+        let (s_count, held) = (self.active.len(), self.load_on());
         let drafted = spans.iter().any(|&(_, k)| k > 0);
         let peek = self.exact() || (self.core.target.stateful() && drafted);
         let (mut out, raw_taps) = self.step_verify_batch(&rows, &picks, peek)?;
@@ -903,7 +903,7 @@ impl BatchMtp<'_> {
             let seq = &mut self.active[i];
             if k > 0 {
                 let lp = (!seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
-                seq.spec.observe(k, accepted, lp);
+                seq.spec.observe_held(k, accepted, lp, held);
                 seq.draft_lps.clear();
             }
             seq.draft_vocab.observe(&committed);

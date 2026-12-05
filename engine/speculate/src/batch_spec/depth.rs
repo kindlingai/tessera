@@ -14,6 +14,11 @@ impl BatchMtp<'_> {
         self
     }
 
+    /// Whether the policy picks depths and keeps unused position rates.
+    pub(crate) fn load_on(&self) -> bool {
+        self.load.as_ref().is_some_and(|l| l.on())
+    }
+
     /// Marks the start of a verify round.
     pub(crate) fn mark(&self) -> Mark {
         let paused = self.paused_active.len() + self.paused_prefill.len();
