@@ -14,7 +14,7 @@ use tessera_graph::{
 };
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
-use tessera_lower::{Compute, Device, Pins, Platform, Settings, Shape, Site, explain, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 
@@ -338,6 +338,14 @@ fn mxfp8_exact_rejects_prefill() {
     }
 }
 
+/// Step `fused - 1` is an unfused `tail` that emits `mid`.
+fn assert_unfused(plan: &Plan, (fused, tail): (usize, &str), mid: &dyn Stored, label: &str) {
+    let names = names(plan);
+    assert!(names.len() > fused, "{label} must not fuse: {names:?}");
+    assert_eq!(names[fused - 1], tail);
+    assert!(plan.steps[fused - 1].kernel.emits(mid));
+}
+
 #[test]
 fn mxfp8_bf16_declines_fusion() {
     let settings = Settings::default();
@@ -371,14 +379,8 @@ fn mxfp8_bf16_declines_fusion() {
             let g = mm_graph(n, k, true, DType::Bf16);
             let plan = lower(&g, 0, &[(Rows, m)], &dev.clone().favoring(rule))
                 .expect("bf16 matmul + add lowers");
-            let names = names(&plan);
-            assert!(
-                names.len() > fused_steps,
-                "bf16 matmul -> add -> {} must not fuse: {names:?}",
-                out.name(),
-            );
-            assert_eq!(names[fused_steps - 1], mm_tail);
-            assert!(plan.steps[fused_steps - 1].kernel.emits(BF16_FORM));
+            let label = format!("bf16 matmul -> add -> {}", out.name());
+            assert_unfused(&plan, (fused_steps, mm_tail), BF16_FORM, &label);
             assert!(plan.steps.last().unwrap().kernel.emits(out));
         }
     }
@@ -393,13 +395,8 @@ fn mxfp8_bf16_declines_fusion() {
         let g = sigmoid_mul_graph(n, k);
         let plan = lower(&g, 0, &[(Rows, m)], &dev_mid.clone().favoring(rule))
             .expect("mid-bf16 sigmoid mul lowers");
-        let names = names(&plan);
-        assert!(
-            names.len() > fused_steps,
-            "f32 matmul -> bf16 sigmoid -> f32 mul must not fuse: {names:?}"
-        );
-        assert_eq!(names[fused_steps - 1], mm_tail);
-        assert!(plan.steps[fused_steps - 1].kernel.emits(F32_FORM));
+        let label = "f32 matmul -> bf16 sigmoid -> f32 mul";
+        assert_unfused(&plan, (fused_steps, mm_tail), F32_FORM, label);
     }
 
     // F32 matmul + F32 intermediates still fuse cleanly.
