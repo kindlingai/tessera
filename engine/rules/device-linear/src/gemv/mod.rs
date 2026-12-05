@@ -6,7 +6,9 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
+use tessera_lower::{
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
+};
 
 tessera_lower::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
@@ -349,6 +351,7 @@ fn gemv_source(k: &FastGemv) -> Source {
         ("X_BF16", k.x_bf16.then_some(1)),
         ("Y_BF16", k.y_bf16.then_some(1)),
         ("RMS_EPS_BITS", k.rms_eps.map(f32::to_bits)),
+        ("GEMV_PLANAR", planar(k).map(|_| 1)),
     ] {
         if let Some(v) = val {
             defs.push((name, v as usize));
@@ -392,7 +395,16 @@ fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
         let other = step.read(if gemv_has_other(k) { 2 } else { 0 });
         launches[0].args.insert(2, other);
     }
+    if let Some(soff) = planar(k) {
+        launches[0].args.insert(2, Arg::value(&soff));
+    }
     launches
+}
+
+/// Planar MXFP8 scales start after the header and every code.
+fn planar(k: &FastGemv) -> Option<u64> {
+    let header = tessera_mem::mxfp8::HEADER;
+    (k.form.name() == "mxfp8p").then_some((header + k.n * k.k) as u64)
 }
 
 /// Peels unshared `Stage::Rms` over last dim `k`.
@@ -454,7 +466,7 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8" if k.is_multiple_of(256) => GemvKind::Mxfp8,
+        "mxfp8" | "mxfp8p" if k.is_multiple_of(256) => GemvKind::Mxfp8,
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
         "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
         "int4_g32" if !k.is_multiple_of(256) => {
