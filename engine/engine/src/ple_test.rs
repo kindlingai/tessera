@@ -1,6 +1,18 @@
 use crate::testing::{engram_tables, ple_table, row};
 use crate::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row};
+use std::path::Path;
 use tessera_graph::{Bf16, E4M3};
+use tessera_testkit::Scratch;
+
+fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32, u32) -> f32) {
+    let mut raw = Vec::with_capacity((rows as usize) * (dim as usize) * 4);
+    for r in 0..rows {
+        for d in 0..dim {
+            raw.extend_from_slice(&val(r, d).to_le_bytes());
+        }
+    }
+    std::fs::write(path, &raw).unwrap();
+}
 
 #[test]
 fn ple_slot_reuse() {
@@ -15,8 +27,7 @@ fn ple_slot_reuse() {
     let got = reused.fill(&fresh, 2).unwrap();
     assert_eq!(got.floats().unwrap(), want.floats().unwrap());
     // FP8 E4M3 PLE table read at a non-zero file offset.
-    let dir = tessera_testkit::scratch(&format!("{}-ple-fp8", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-fp8");
     let fp8_path = dir.join("ple_fp8.bin");
     let mut raw = vec![0xAAu8; 32];
     for r in 0..128usize {
@@ -36,16 +47,15 @@ fn ple_slot_reuse() {
         1,
         32,
     );
-    let mut store = PleStore::open(fp8_cfg).unwrap();
     let mut ids = [0u64; 16];
-    store.hash_token(&[5], &mut ids);
+    fp8_cfg.hash_token(&[5], &mut ids);
+    let mut store = PleStore::open(fp8_cfg).unwrap();
     let out = store.fill(&[row(0, 5, 0)], 1).unwrap();
     let expected: Vec<f32> = ids
         .iter()
         .map(|&id| f32::from(E4M3(raw[32 + id as usize])) * 0.5)
         .collect();
     assert_eq!(out.floats().unwrap(), expected);
-    let _ = std::fs::remove_file(fp8_path);
 }
 
 #[test]
@@ -55,10 +65,9 @@ fn ple_hash_orders() {
     cfg.tables[0].multipliers = vec![3, 5, 7, 11];
     cfg.tables[0].offsets = vec![0, 10, 20, 30, 40, 50];
     cfg.tables[0].vocab_sizes = vec![7, 9, 7, 9, 7, 9];
-    let store = PleStore::open(cfg).unwrap();
-    // The 4-gram reaches back to the EOS.
     let mut ids = [0u64; 6];
-    store.hash_token(&[15, 4, 6, 8], &mut ids);
+    cfg.hash_token(&[15, 4, 6, 8], &mut ids);
+    let _store = PleStore::open(cfg).unwrap();
     let two = (8 * 3) ^ (6 * 5);
     let three = two ^ (4 * 7);
     let four = three ^ (15 * 11);
@@ -76,7 +85,7 @@ fn ple_hash_orders() {
 
 #[test]
 fn engram_row_scale() {
-    let dir = tessera_testkit::scratch(&format!("{}-hy4-ple", std::process::id()));
+    let dir = Scratch::new("hy4-ple");
     let cfg = engram_tables(&dir, 2);
     let mut store = PleStore::open(cfg.clone()).unwrap();
 
@@ -93,7 +102,7 @@ fn engram_row_scale() {
 
     // With `stop_at_eos=false`, `pad_token` does not truncate history.
     let mut ids = [0u64; 8];
-    store.hash_token(&[3, 31, 7], &mut ids);
+    cfg.hash_token(&[3, 31, 7], &mut ids);
     for (ti, tbl) in cfg.tables.iter().enumerate() {
         let lut = tbl.token_map.as_ref().unwrap();
         let m0 = i64::from(lut[7]) * tbl.multipliers[0];
@@ -125,21 +134,13 @@ fn engram_row_scale() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn direct_token_table() {
-    let dir = tessera_testkit::scratch(&format!("{}-ple-direct", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-direct");
     let f32_path = dir.join("embed_f32.bin");
-    let mut raw = Vec::new();
-    for tok in 0..4u32 {
-        for d in 0..3u32 {
-            raw.extend_from_slice(&((tok * 10 + d) as f32).to_le_bytes());
-        }
-    }
-    std::fs::write(&f32_path, &raw).unwrap();
+    write_f32_table(&f32_path, 4, 3, |tok, d| (tok * 10 + d) as f32);
     let cfg = crate::PleConfig::direct(f32_path, 0, crate::PleRowFormat::F32, 4, 3, 8);
     let mut store = crate::PleStore::open(cfg).unwrap();
     let rows = [row(0, 2, 0), row(0, 0, 1), row(0, 3, 2)];
@@ -154,23 +155,15 @@ fn direct_token_table() {
     assert_eq!(&tv[0..3], &[10.0, 11.0, 12.0]);
     assert_eq!(&tv[3..6], &[30.0, 31.0, 32.0]);
     assert_eq!(&tv[6..9], &[30.0, 31.0, 32.0]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ple_parallel_spans() {
-    let dir = tessera_testkit::scratch(&format!("{}-ple-spans", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-spans");
     let f32_path = dir.join("embed_20k.bin");
     // 20,480 rows at stride 300 exceed `COALESCE_BYTES`.
     let vocab = 20480u32;
-    let mut raw = Vec::with_capacity((vocab as usize) * 16);
-    for tok in 0..vocab {
-        for d in 0..4u32 {
-            raw.extend_from_slice(&((tok * 7 + d) as f32).to_le_bytes());
-        }
-    }
-    std::fs::write(&f32_path, &raw).unwrap();
+    write_f32_table(&f32_path, vocab, 4, |tok, d| (tok * 7 + d) as f32);
     let cfg = PleConfig::direct(f32_path, 0, PleRowFormat::F32, vocab as usize, 4, 16);
     let c0: Vec<Row> = (0..64u32).map(|p| row(0, p * 300 + 1, p)).collect();
     let c1: Vec<Row> = (0..64u32).map(|p| row(0, p * 300 + 101, 64 + p)).collect();
@@ -182,41 +175,24 @@ fn ple_parallel_spans() {
             }
         }
     };
-    let mut store = PleStore::open(cfg.clone()).unwrap();
+    let mut store = PleStore::open(cfg).unwrap();
     check(store.fill(&c0, 64).unwrap().floats().unwrap(), 1);
-    let mut want_id = [0u64; 1];
-    PleStore::open(cfg)
-        .unwrap()
-        .hash_token(&[1234], &mut want_id);
     store.set_hint(c1.clone());
     store.start_hint(|n| n);
-    let mut got_id = [0u64; 1];
-    store.hash_token(&[1234], &mut got_id);
-    assert_eq!(got_id, want_id);
     check(store.fill(&c1, 64).unwrap().floats().unwrap(), 101);
-    store.hash_token(&[1234], &mut got_id);
-    assert_eq!(got_id, want_id);
     assert!(store.fill(&[row(0, vocab - 1, 128)], 1).is_ok());
     let short_path = dir.join("short.bin");
     std::fs::write(&short_path, vec![0u8; 32]).unwrap();
     let short_cfg = PleConfig::direct(short_path, 0, PleRowFormat::F32, vocab as usize, 4, 16);
     assert!(PleStore::open(short_cfg).unwrap().fill(&c0, 64).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ple_prefetch_rollback() {
-    let dir = tessera_testkit::scratch(&format!("{}-ple-rollback", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-rollback");
     let f32_path = dir.join("ngram_rows.bin");
     let total_rows = 256u32;
-    let mut raw = Vec::with_capacity((total_rows as usize) * 16);
-    for r in 0..total_rows {
-        for d in 0..4u32 {
-            raw.extend_from_slice(&((r * 13 + d + 1) as f32).to_le_bytes());
-        }
-    }
-    std::fs::write(&f32_path, &raw).unwrap();
+    write_f32_table(&f32_path, total_rows, 4, |r, d| (r * 13 + d + 1) as f32);
     let mut cfg = PleConfig::single(
         PleTable {
             shards: vec![PleShard::new(f32_path, 0, u64::from(total_rows))],
@@ -248,18 +224,12 @@ fn ple_prefetch_rollback() {
     let leaked = polluted.fill(&actual, 1).unwrap();
     assert_ne!(want.floats().unwrap(), leaked.floats().unwrap());
 
-    let mut pref = PleStore::open(cfg.clone()).unwrap();
+    let mut pref = PleStore::open(cfg).unwrap();
     pref.fill(&c0, 4).unwrap();
     pref.set_hint(spec.to_vec());
     pref.start_hint(|n| n);
-    let mut ids_during = [0u64; 4];
-    let mut ids_ref = [0u64; 4];
-    pref.hash_token(&[10, 20, 30], &mut ids_during);
-    clean.hash_token(&[10, 20, 30], &mut ids_ref);
-    assert_eq!(ids_during, ids_ref);
     let got = pref.fill(&actual, 1).unwrap();
     assert_eq!(got.floats().unwrap(), want.floats().unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn direct_cfg(
@@ -414,9 +384,7 @@ fn bad_shard_cfgs(fa: &std::path::Path, pa: &std::path::Path) -> Vec<PleConfig> 
 
 #[test]
 fn ple_sharded_tables() {
-    let dir = tessera_testkit::scratch(&format!("{}-ple-sharded", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new("ple-sharded");
     let (shards, rows) = write_bf16_shards(&dir);
 
     // 6 BF16 shards across 2 files deduplicate to 2 FDs.
@@ -433,13 +401,13 @@ fn ple_sharded_tables() {
         2,
         128,
     );
-    let mut store = PleStore::open(cfg).unwrap();
+    let mut store = PleStore::open(cfg.clone()).unwrap();
     assert_eq!(store.table_stats(0).0, 2);
     let seq = [row(0, 5, 0), row(0, 11, 1), row(0, 23, 2), row(0, 41, 3)];
     let mut want = Vec::new();
     for pos in 0..4 {
         let mut ids = [0u64; 4];
-        store.hash_token(&[5, 11, 23, 41][..=pos], &mut ids);
+        cfg.hash_token(&[5, 11, 23, 41][..=pos], &mut ids);
         for id in ids {
             want.extend_from_slice(&rows[id as usize]);
         }
@@ -481,5 +449,4 @@ fn ple_sharded_tables() {
     }
     assert!(PleShard::from_file(shards[0].path.clone(), 0, 0).is_err());
     assert!(PleShard::from_file(shards[0].path.clone(), u64::MAX, 4).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
