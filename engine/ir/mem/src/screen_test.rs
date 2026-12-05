@@ -11,7 +11,7 @@ fn codes_bound_bf16() {
     data.extend((0..RECORD).map(|i| (i as f32 * 0.37).sin() * 0.031));
     let packed = Int4Bf16.pack(&data);
     for (b, block) in data.chunks(GROUP).enumerate() {
-        let rec = HEAD + 2 * data.len() + b / 8 * RECORD_BYTES;
+        let rec = HEAD + b / 8 * RECORD_BYTES;
         let (codes, scale) = (rec + b % 8 * 16, rec + RECORD / 2 + b % 8 * 2);
         let int4 = [&packed[scale..scale + 2], &packed[codes..codes + 16]].concat();
         let s = f32::from(F16(u16::from_le_bytes([int4[0], int4[1]]))).abs();
