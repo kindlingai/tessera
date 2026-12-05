@@ -150,9 +150,21 @@ fn screened_head_edges() {
         row(2f32.powi(122), 2f32.powi(122)),
     );
     let plain = dev.clone().pinned(Pins::all(BF16_FORM));
-    let want = launch(&plain, &settings, (&w, &x), true).0;
-    let (got, screens) = launch(&dev, &settings, (&w, &x), true);
-    assert!(screens && got.indices().unwrap() == want.indices().unwrap());
+    let like_plain = |w: &[f32], x: &[f32]| {
+        // A whole vocabulary makes the plain plan decode by GEMV.
+        let w = [w, &vec![0.0; VOCAB * K - w.len()]].concat();
+        for rows in [1, 3] {
+            let x = x.repeat(rows);
+            let want = launch(&plain, &settings, (&w, &x), true).0;
+            let (got, screens) = launch(&dev, &settings, (&w, &x), true);
+            assert!(screens && got.indices().unwrap() == want.indices().unwrap());
+        }
+    };
+    like_plain(&w, &x);
+    // GEMV order rounds -1 + 2^-25 away: all tie.
+    let x = [[1.0, -1.0, 2f32.powi(-25)].as_slice(), &[0.0; K - 3]].concat();
+    let ones = [[1.0; 3].as_slice(), &[0.0; K - 3]].concat();
+    like_plain(&[vec![0.0; K], ones].concat(), &x);
     // BF16 logits round 1 and 1 + 2^-9 alike.
     let w = [row(1.0, 0.0), row(1.0, 1.0)].concat();
     let bf16 = dev.clone().pinned(Pins::all(form).activations(BF16_FORM));
