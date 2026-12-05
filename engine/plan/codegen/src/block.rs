@@ -8,7 +8,7 @@ use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, kernel};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, Nibble, Scale};
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
-use tessera_mem::screen::Int4Bf16;
+use tessera_mem::screen::{Int4Bf16, Screen};
 
 /// A code, typed for kernel text.
 pub trait LoadCode: Encode {
@@ -272,25 +272,42 @@ impl Load for MlaInt4NoPe {
 
 form!(MlaInt4NoPe);
 
-/// Element `i` of an `int4_g32_bf16` buffer, from its BF16 plane.
-#[helper("form_screened")]
-fn screened_elem(p: Buf<U8>, i: u64) -> f32 {
-    f32::from_bits((p + 16u64 + i * 2u64).half(0) << 16)
+/// Element `i` of `int4_g32_screen` records, as its INT4 value.
+#[helper("form_screen")]
+fn screen_elem(p: Buf<U8>, i: u64) -> f32 {
+    let rec = p + 16u64 + (i / 256u64) * 152u64;
+    let j = i % 256u64;
+    let sc = rec.half((128u64 + (j / 32u64) * 2u64) as u32).f16(0);
+    let nib = (rec[j / 2u64] as u32).bits(((j & 1u64) * 4u64) as u32, 4);
+    sc * (nib as f32 - 8.0)
+}
+
+impl Load for Screen {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_screen({name}, {index})")
+    }
+    fn header(&self) -> Vec<Helper> {
+        vec![screen_elem_ir()]
+    }
 }
 
 impl Load for Int4Bf16 {
     fn ty(&self) -> &'static str {
         "u8"
     }
-    fn load(&self, name: &str, index: &str) -> String {
-        format!("form_screened({name}, {index})")
+    fn load(&self, _: &str, _: &str) -> String {
+        panic!("int4_g32_bf16 lowers to its BF16 rows and records")
     }
-    fn header(&self) -> Vec<Helper> {
-        vec![screened_elem_ir()]
+    fn screen(&self) -> Option<&'static dyn Load> {
+        Some(&Screen)
     }
 }
 
 form!(Int4Bf16);
+form!(Screen);
 
 macro_rules! register_blocks {
     ($(($name:ident, $($rest:tt)*),)*) => {
