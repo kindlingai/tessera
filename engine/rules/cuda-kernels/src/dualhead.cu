@@ -62,7 +62,7 @@ TESSERA_FN void dh_x8(const u8* x, u32 x_bf16, u64 at, float (&v)[8]) {
     }
 }
 
-// Exact BF16 dots of weight row `i` with each input.
+// Row `i`'s dots, summed in fast_gemv's order.
 TESSERA_FN void dh_exact(
     const u8* w, const u8* x, u32 x_bf16, u32 rows, u32 k, u32 i, float (&acc)[DH_ROWS]) {
     const u16* wr = reinterpret_cast<const u16*>(w + DH_HEAD) + u64(i) * k;
@@ -84,10 +84,15 @@ TESSERA_FN void dh_exact(
                 if (r >= rows) break;
                 float xv[8];
                 dh_x8(x, x_bf16, u64(r) * k + e, xv);
+                // The decode GEMV's order: each four elements last to first.
 #pragma unroll
-                for (u32 j = 0u; j < 4u; j++) {
-                    acc[r] = fmaf(__uint_as_float(ws[j] << 16u), xv[2u * j], acc[r]);
-                    acc[r] = fmaf(__uint_as_float(ws[j] & 0xffff0000u), xv[2u * j + 1u], acc[r]);
+                for (u32 q4 = 0u; q4 < 8u; q4 += 4u) {
+#pragma unroll
+                    for (u32 j = q4 + 3u; j + 1u > q4; j--) {
+                        u32 h = ws[j >> 1u];
+                        float wv = __uint_as_float(j & 1u ? h & 0xffff0000u : h << 16u);
+                        acc[r] = fmaf(wv, xv[j], acc[r]);
+                    }
                 }
             }
         }
