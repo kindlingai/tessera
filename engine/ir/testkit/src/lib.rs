@@ -8,6 +8,7 @@ mod net;
 mod noise;
 mod picked;
 mod reference;
+mod route;
 mod scratch;
 mod tools;
 

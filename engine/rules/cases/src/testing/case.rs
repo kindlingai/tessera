@@ -6,7 +6,7 @@ use tessera_graph::DimName;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
 use tessera_run_device::testing::host;
-use tessera_testkit::graphs::{Gate, resid_gate};
+use tessera_testkit::graphs::{Gate, Route, resid_gate, route};
 
 /// One graph, its sizes, one device, one expected plan.
 #[derive(Debug, Deserialize)]
@@ -32,6 +32,7 @@ pub struct Case {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Graph {
     Gate(Gate),
+    Route(Route),
 }
 
 /// The device the pick check lowers for.
@@ -95,6 +96,7 @@ impl Graph {
     pub fn build(&self) -> tessera_graph::Graph {
         match self {
             Graph::Gate(spec) => resid_gate(spec),
+            Graph::Route(spec) => route(spec),
         }
     }
 
@@ -105,6 +107,13 @@ impl Graph {
                 let mut spec = spec.clone();
                 if !sized {
                     (spec.width, spec.max_rows) = (0, 0);
+                }
+                format!("{spec:?}")
+            }
+            Graph::Route(spec) => {
+                let mut spec = spec.clone();
+                if !sized {
+                    (spec.width, spec.top_k, spec.max_rows) = (0, 0, 0);
                 }
                 format!("{spec:?}")
             }
