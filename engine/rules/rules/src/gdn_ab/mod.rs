@@ -2,6 +2,7 @@
 
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_linear::io::{mx8_code, mx8_weight};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -45,14 +46,14 @@ const FLAG_ALOG_BF16: u32 = 8;
     launches = gab_launches,
     shape = gab_shape(self),
     load = gab_load,
-    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
+    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_form.name(), self.flags, self.warps, self.min_blocks)),
 )]
 struct GdnAb {
     rows: usize,
     n: usize,
     k: usize,
     x_bf16: bool,
-    w_mxfp8: bool,
+    w_form: &'static dyn Stored,
     flags: u32,
     decay_scale: f32,
     warps: usize,
@@ -70,7 +71,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 fn gab_accepts(k: &GdnAb, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => plain_bf16(form) == Some(k.x_bf16),
-        1 | 2 => form.name() == if k.w_mxfp8 { "mxfp8" } else { BF16_FORM.name() },
+        1 | 2 => form.name() == k.w_form.name(),
         3 => plain_bf16(form) == Some((k.flags & FLAG_BIAS_BF16) != 0),
         4 => plain_bf16(form) == Some((k.flags & FLAG_ALOG_BF16) != 0),
         _ => false,
@@ -90,24 +91,16 @@ fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn gab_source(k: &GdnAb) -> Source {
-    let entry = match (k.w_mxfp8, k.x_bf16) {
+    let entry = match (mx8_weight(k.w_form), k.x_bf16) {
         (true, true) => "cuda_gdn_ab_mxfp8_bf16",
         (true, false) => "cuda_gdn_ab_mxfp8_f32",
         (false, true) => "cuda_gdn_ab_bf16",
         (false, false) => "cuda_gdn_ab_f32",
     };
-    if k.rows == 1 {
-        gdn_ab_source_with(entry, [("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)])
-    } else {
-        gdn_ab_source_with(
-            entry,
-            [
-                ("GAB_WARPS", k.warps),
-                ("GAB_BLK", k.min_blocks),
-                ("GAB_ROWS", k.rows),
-            ],
-        )
-    }
+    let rows = (k.rows > 1).then_some(("GAB_ROWS", k.rows));
+    let base = [("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)];
+    let defs = base.into_iter().chain(rows).chain(mx8_code(k.w_form));
+    gdn_ab_source_with(entry, defs)
 }
 
 fn gab_shape(k: &GdnAb) -> Shape {
@@ -161,11 +154,7 @@ fn gab_load(k: &GdnAb, _: usize) -> Option<Load> {
     } else {
         4
     };
-    let w_bytes = if k.w_mxfp8 {
-        (k.n * (k.k / 32) * 33) as f64
-    } else {
-        (2 * k.n * k.k) as f64
-    };
+    let w_bytes = k.w_form.bytes(k.n * k.k) as f64;
     let r = k.rows as f64;
     Some(Load {
         threads: k.n * 2 * threads,
@@ -312,17 +301,13 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !tree.leaf(wb) {
         return None;
     }
-    let w_form = tree.node(wb).form.name();
-    let w_mxfp8 = match w_form {
-        "mxfp8" => true,
-        n if n == BF16_FORM.name() => false,
-        _ => return None,
-    };
+    let w_form = tree.node(wb).form;
+    (mx8_weight(w_form) || w_form.name() == BF16_FORM.name()).then_some(())?;
     let x_bf16 = plain_bf16(tree.node(x).form)?;
     let [n, k] = tree.node(wb).shape[..] else {
         return None;
     };
-    let k_align = if w_mxfp8 { 32 } else { 8 };
+    let k_align = if mx8_weight(w_form) { 32 } else { 8 };
     let rows = tree.elements(x).checked_div(k)?;
     if n == 0
         || n > MAX_N
@@ -338,7 +323,7 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let want_c = tree.compute_at(mat_b);
     let floor = (x.0 + 1).max(at.0.saturating_sub(256));
     let decay = (floor..at.0).rev().map(T).find_map(|t| {
-        let d = match_decay(tree, t, x, rows, n, k, w_form)?;
+        let d = match_decay(tree, t, x, rows, n, k, w_form.name())?;
         if tree.compute_at(d.mat) != want_c
             || tree.outputs.iter().any(|(o, _)| *o == t)
             || ((t.0 + 1)..at.0)
@@ -372,7 +357,7 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         n,
         k,
         x_bf16,
-        w_mxfp8,
+        w_form,
         flags,
         decay_scale: decay.scale,
         warps: tune.warps(),

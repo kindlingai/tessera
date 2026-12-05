@@ -85,7 +85,7 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[20], const u32 (*sx_st)[16], cons
         sa[ni] = u32(reinterpret_cast<const u8*>((idx.t & 1u) ? sw1 : sw0)[b_off]);
         cmx_load_fa<SH>(sw0, sw1, w_base, idx.t, fa[ni]);
     }
-    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][prefill_swiz16(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
+    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][matmul::swiz<16u>(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
 #pragma unroll
     for (u32 q = 0u; q < QN; q++) {
         cmx_ldm4_off(fb, sx_base + (q << 10u));
@@ -350,7 +350,7 @@ void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u3
 #endif
     u32 s = (pair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u, ns = k >> 6u;
     u32* dst_tile = reinterpret_cast<u32*>(out) + (u64(by) * ns + s) * 2048ull;
-    *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + prefill_swiz16(r_in_128, c16)]) = q;
+    *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + matmul::swiz<16u>(r_in_128, c16)]) = q;
     u32 sc4 = cmx_pack_sc4(e);
     if (sub8 == 0u) sm_xs[row_in_32] = sc4;
     prim::block_sync();

@@ -68,8 +68,8 @@ static __device__ __forceinline__ u16 fg_u16_at(const u32* s, u32 byte_off) {
     return static_cast<u16>(out);
 }
 
-static __device__ __forceinline__ u32 fg_e4m3_f16(u16 q) {
-    return mma::e4m3x2_to_f16x2(q);
+static __device__ __forceinline__ u32 fg_w8_f16(u16 q) {
+    return mma::w8x2_to_f16x2(q);
 }
 
 // Streaming BF16 Tensor-Core small-batch matmul.
@@ -136,12 +136,12 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
     u32 k_col, u32 g, u32 t, u32 lane, float acc[NT][4]) {
     const u8* sb0 = reinterpret_cast<const u8*>(sw0);
     const u8* sb1 = reinterpret_cast<const u8*>(sw1);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
     u32 e0 = sb0[b_off], e1 = sb1[b_off];
     u32 sa = (lane & 1u) ? e1 : e0;
     u32 q_off = b_off + 1u + (t << 2);
-    u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
-                fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
+    u32 a[4] = {matmul::unaligned_u32(sw0, q_off), matmul::unaligned_u32(sw1, q_off),
+                matmul::unaligned_u32(sw0, q_off + 16u), matmul::unaligned_u32(sw1, q_off + 16u)};
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 tok = r0 + (ti << 3) + g;
@@ -190,10 +190,10 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
 #pragma unroll
     for (u32 ks = 0u; ks < 2u; ks++) {
         u32 q_off = b_off + 1u + (ks << 4) + (t << 1);
-        u32 a[4] = {fg_e4m3_f16(fg_u16_at(sw0, q_off)),
-                    fg_e4m3_f16(fg_u16_at(sw1, q_off)),
-                    fg_e4m3_f16(fg_u16_at(sw0, q_off + 8u)),
-                    fg_e4m3_f16(fg_u16_at(sw1, q_off + 8u))};
+        u32 a[4] = {fg_w8_f16(fg_u16_at(sw0, q_off)),
+                    fg_w8_f16(fg_u16_at(sw1, q_off)),
+                    fg_w8_f16(fg_u16_at(sw0, q_off + 8u)),
+                    fg_w8_f16(fg_u16_at(sw1, q_off + 8u))};
         u32 k_sub = k_col - (t << 2) + (ks << 4) + (t << 1);
         fg_f16_dual_mma_step<NT>(x, a, m, k, r0, k_sub, g, tmp);
     }
@@ -220,12 +220,12 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
         const u8* w0 = w + u64(n0 + r_base) * row_bytes;
         u64 off = u64(ch0 >> 1) * 528ull;
         u64 l16 = u64(lane) << 4;
-        uint4 cur0 = fg_ld_evict4(w0 + off + l16, pol);
-        uint4 cur1 = fg_ld_evict4(w0 + row_bytes + off + l16, pol);
-        uint4 cur2 = fg_ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
-        uint4 cur3 = fg_ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
+        uint4 cur0 = matmul::ld_evict4(w0 + off + l16, pol);
+        uint4 cur1 = matmul::ld_evict4(w0 + row_bytes + off + l16, pol);
+        uint4 cur2 = matmul::ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
+        uint4 cur3 = matmul::ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
         uint4 cur4;
-        if (lane < 4u) cur4 = fg_ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
+        if (lane < 4u) cur4 = matmul::ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
         u32 warp_off = warp * 132u, x_off = warp << 7;
         for (u32 ch = ch0; ch < ch1; ch += 2u) {
 #ifdef MM_MX_DBUF
@@ -242,11 +242,11 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
             prim::block_sync();
             if (ch + 2u < ch1) {
                 off += 528ull;
-                cur0 = fg_ld_evict4(w0 + off + l16, pol);
-                cur1 = fg_ld_evict4(w0 + row_bytes + off + l16, pol);
-                cur2 = fg_ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
-                cur3 = fg_ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
-                if (lane < 4u) cur4 = fg_ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
+                cur0 = matmul::ld_evict4(w0 + off + l16, pol);
+                cur1 = matmul::ld_evict4(w0 + row_bytes + off + l16, pol);
+                cur2 = matmul::ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
+                cur3 = matmul::ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
+                if (lane < 4u) cur4 = matmul::ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
             }
             const u32* sw0 = sm.sw5[buf][g];
             const u32* sw1 = sm.sw5[buf][g + 8u];
@@ -266,10 +266,10 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
         u32 warp_off = warp * 66u;
         u32 odd_g = ((k >> 8) & 1u) & (g & 1u);
         u64 off0 = u64(ch0) * 264ull;
-        uint4 cur0 = fg_ld_evict4(w + ((base01 + off0) & ~15ull) + (col16 << 4), pol);
-        uint4 cur1 = fg_ld_evict4(w + ((base23 + off0) & ~15ull) + (col16 << 4), pol);
+        uint4 cur0 = matmul::ld_evict4(w + ((base01 + off0) & ~15ull) + (col16 << 4), pol);
+        uint4 cur1 = matmul::ld_evict4(w + ((base23 + off0) & ~15ull) + (col16 << 4), pol);
         uint4 cur2;
-        if (lane < 4u) cur2 = fg_ld_evict4(w + ((base_t + off0) & ~15ull) + 256u, pol);
+        if (lane < 4u) cur2 = matmul::ld_evict4(w + ((base_t + off0) & ~15ull) + 256u, pol);
         for (u32 ch = ch0; ch < ch1; ch++) {
             u32 buf = (ch - ch0) & 1u;
             *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + h_row][col16 << 2]) = cur0;
@@ -278,9 +278,9 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
             prim::block_sync();
             if (ch + 1u < ch1) {
                 u64 next_off = u64(ch + 1u) * 264ull;
-                cur0 = fg_ld_evict4(w + ((base01 + next_off) & ~15ull) + (col16 << 4), pol);
-                cur1 = fg_ld_evict4(w + ((base23 + next_off) & ~15ull) + (col16 << 4), pol);
-                if (lane < 4u) cur2 = fg_ld_evict4(w + ((base_t + next_off) & ~15ull) + 256u, pol);
+                cur0 = matmul::ld_evict4(w + ((base01 + next_off) & ~15ull) + (col16 << 4), pol);
+                cur1 = matmul::ld_evict4(w + ((base23 + next_off) & ~15ull) + (col16 << 4), pol);
+                if (lane < 4u) cur2 = matmul::ld_evict4(w + ((base_t + next_off) & ~15ull) + 256u, pol);
             }
             const u32* sw0 = sm.sw[buf][g];
             const u32* sw1 = sm.sw[buf][g + 8u];
@@ -335,7 +335,7 @@ static __device__ __forceinline__ u16 fg_u16_odd(const u32* s, u32 byte_off) {
     return static_cast<u16>(out);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
 static __device__ __forceinline__ void fg_mx64_mma_sub(
     const u32* sw0, const u32* sw1, const u32 (*sx)[36], const u32* sxs,
     u32 base_off, u32 m_base, u32 g, u32 t, u32 lane, float acc[4][4]) {
@@ -348,8 +348,8 @@ static __device__ __forceinline__ void fg_mx64_mma_sub(
         u32 b_off = base_off + blk * 33u;
         u32 sa = (lane & 1u) ? u32(sb1[b_off]) : u32(sb0[b_off]);
         u32 q_off = b_off + 1u + (t << 2u);
-        u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
-                    fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
+        u32 a[4] = {matmul::unaligned_u32(sw0, q_off), matmul::unaligned_u32(sw1, q_off),
+                    matmul::unaligned_u32(sw0, q_off + 16u), matmul::unaligned_u32(sw1, q_off + 16u)};
         u32 xu = (blk << 3u) + t, s_sh = blk << 3u;
 #pragma unroll
         for (u32 ti = 0u; ti < 4u; ti++) {
@@ -403,7 +403,7 @@ static __device__ __forceinline__ void fg_mx64_accum(
     const mma::x_t* x, const u8* w, u32 m, u32 n, u32 k, u32 r0, u32 n0, u32 ch0, u32 ch1,
     u64 row_bytes, bool k512, u32 tid, u32 warp, u32 lane, u32 g, u32 t, u32 n_base, u32 m_base,
     u32 odd_g, fg_mx64_smem& sm, float acc[4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
     if (k512) {
         u64 off = u64(ch0 >> 1u) * 528ull;
         uint4 cur[8], tail;
@@ -467,12 +467,12 @@ static __device__ __forceinline__ void fg_mx64_accum(
             u32 nr = wr_row + dr;
             u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
             *reinterpret_cast<uint4*>(&sm.sw[nr][wr_col << 2]) =
-                (n0 + nr < n) ? fg_ld_nc4(w + aligned + (wr_col << 4)) : make_uint4(0u, 0u, 0u, 0u);
+                (n0 + nr < n) ? matmul::ld_nc4(w + aligned + (wr_col << 4)) : make_uint4(0u, 0u, 0u, 0u);
         }
         if (tid < 64u) {
             u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
             *reinterpret_cast<uint4*>(&sm.sw[tid][64u]) =
-                (n0 + tid < n) ? fg_ld_nc4(w + aligned + 256u) : make_uint4(0u, 0u, 0u, 0u);
+                (n0 + tid < n) ? matmul::ld_nc4(w + aligned + 256u) : make_uint4(0u, 0u, 0u, 0u);
         }
         u32 row_shift = (odd_g ^ (ch & 1u)) << 3u;
         for (u32 sub = 0u; sub < 4u; sub++) {
@@ -499,11 +499,11 @@ static __device__ __forceinline__ void fg_mx64_accum(
                 for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
                     u32 q_off = b_off + 1u + (ks_i << 4) + (t << 1), a[4];
                     if (blk == 0u) {
-                        a[0] = fg_e4m3_f16(fg_u16_odd(sw0, q_off)); a[1] = fg_e4m3_f16(fg_u16_odd(sw1, q_off));
-                        a[2] = fg_e4m3_f16(fg_u16_odd(sw0, q_off + 8u)); a[3] = fg_e4m3_f16(fg_u16_odd(sw1, q_off + 8u));
+                        a[0] = fg_w8_f16(fg_u16_odd(sw0, q_off)); a[1] = fg_w8_f16(fg_u16_odd(sw1, q_off));
+                        a[2] = fg_w8_f16(fg_u16_odd(sw0, q_off + 8u)); a[3] = fg_w8_f16(fg_u16_odd(sw1, q_off + 8u));
                     } else {
-                        a[0] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb0 + q_off)); a[1] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb1 + q_off));
-                        a[2] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb0 + q_off + 8u)); a[3] = fg_e4m3_f16(*reinterpret_cast<const u16*>(sb1 + q_off + 8u));
+                        a[0] = fg_w8_f16(*reinterpret_cast<const u16*>(sb0 + q_off)); a[1] = fg_w8_f16(*reinterpret_cast<const u16*>(sb1 + q_off));
+                        a[2] = fg_w8_f16(*reinterpret_cast<const u16*>(sb0 + q_off + 8u)); a[3] = fg_w8_f16(*reinterpret_cast<const u16*>(sb1 + q_off + 8u));
                     }
                     u32 xu = (blk << 4) + (ks_i << 3) + t;
 #pragma unroll
@@ -607,7 +607,7 @@ template <bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_r64_dbuf_run(
     const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k,
     u32 mode, u32 ks) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
     extern __shared__ uint4 raw_smem[];
     fg_mx64_dbuf_smem& sm = *reinterpret_cast<fg_mx64_dbuf_smem*>(raw_smem);
     u32 is_last = 0u;
@@ -641,7 +641,7 @@ static __device__ __forceinline__ void fg_mxfp8_multi_run(
     u32* c_ptr = SPLIT ? (cnt + ob_base) : nullptr;
     u32 bx_l = SPLIT ? (p * (n >> SH) + ob_l) : ob_l;
     if constexpr (DBUF) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
         extern __shared__ uint4 raw_smem[];
         fg_mx64_dbuf_smem& sm = *reinterpret_cast<fg_mx64_dbuf_smem*>(raw_smem);
         fg_mxfp8_r64<SPLIT, SPLIT>(x, w, nullptr, y, p_ptr, c_ptr, m, n, k, 0u, ks, sm, is_last,
@@ -790,7 +790,7 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_body(
 #pragma unroll
         for (u32 c = 0u; c < MAX_N; c++) {
             if (c < n) {
-                uint4 wv = fg_ld_nc4(w + u64(c) * k + i);
+                uint4 wv = matmul::ld_nc4(w + u64(c) * k + i);
                 acc[c] = fmaf(__uint_as_float(wv.x), xv.x,
                               fmaf(__uint_as_float(wv.y), xv.y,
                                    fmaf(__uint_as_float(wv.z), xv.z,
@@ -799,13 +799,13 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_body(
         }
     }
 #ifdef RMS_EPS_BITS
-    float wss = fg_warp_sum(ss);
+    float wss = matmul::warp_sum(ss);
     if (lane == 0u) sm_ss[warp] = wss;
 #endif
 #pragma unroll
     for (u32 c = 0u; c < MAX_N; c++) {
         if (c < n) {
-            float ws = fg_warp_sum(acc[c]);
+            float ws = matmul::warp_sum(acc[c]);
             if (lane == 0u) sm[warp][c] = ws;
         }
     }
@@ -850,16 +850,16 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_elem(
 #ifdef RMS_EPS_BITS
         ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
 #endif
-        uint4 wv = fg_ld_nc4(wr + i);
+        uint4 wv = matmul::ld_nc4(wr + i);
         acc = fmaf(__uint_as_float(wv.x), xv.x,
                    fmaf(__uint_as_float(wv.y), xv.y,
                         fmaf(__uint_as_float(wv.z), xv.z,
                              fmaf(__uint_as_float(wv.w), xv.w, acc))));
     }
-    float ws = fg_warp_sum(acc);
+    float ws = matmul::warp_sum(acc);
     if (lane == 0u) sm[warp] = ws;
 #ifdef RMS_EPS_BITS
-    float wss = fg_warp_sum(ss);
+    float wss = matmul::warp_sum(ss);
     if (lane == 0u) sm_ss[warp] = wss;
 #endif
     prim::block_sync();

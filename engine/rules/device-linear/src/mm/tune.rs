@@ -39,6 +39,7 @@ tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8" as Mxfp8Tune;
     wide_rows = 8, knob 1..=8;
     tall_rows = 32, knob 1..=32;
+    mxint8_bf16_x = 1, knob 0..=1;
     target_groups = 144, knob 1..=2048;
     tall_min_groups = 160, knob 1..=2048;
     tall_target_groups = 192, knob 1..=2048;
@@ -77,8 +78,9 @@ impl MmKind {
             Bf16SplitK => Bf16SkTune::at(knobs, target).min_blocks(),
             Bf16Tall => Bf16Tune::at(knobs, target).bf64_min_blocks(),
             Bf16TallSplit => Bf16SkTune::at(knobs, target).bf64_min_blocks(),
-            Bf16Wide => Bf16Tune::at(knobs, target).bf128_min_blocks(),
-            Bf16Big => Bf16Tune::at(knobs, target).bf128x128_min_blocks(),
+            Mxint8Split => Bf16SkTune::at(knobs, target).bf64_min_blocks(),
+            Bf16Wide | Mxint8 => Bf16Tune::at(knobs, target).bf128_min_blocks(),
+            Bf16Big | Mxint8Big => Bf16Tune::at(knobs, target).bf128x128_min_blocks(),
             F32Narrow => F32Tune::at(knobs, target).min_blocks(),
             Mxfp8 => Mxfp8Tune::at(knobs, target).min_blocks(),
             Mxfp8Split => Mxfp8SkTune::at(knobs, target).min_blocks(),
@@ -94,7 +96,9 @@ impl MmKind {
     pub(super) fn reduce_min_blocks(self, knobs: &Knobs, target: Target) -> Option<u32> {
         use MmKind::*;
         match self {
-            Bf16SplitK | Bf16TallSplit => Bf16SkTune::at(knobs, target).reduce_min_blocks(),
+            Bf16SplitK | Bf16TallSplit | Mxint8Split => {
+                Bf16SkTune::at(knobs, target).reduce_min_blocks()
+            }
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 Mxfp8SkTune::at(knobs, target).reduce_min_blocks()
             }
