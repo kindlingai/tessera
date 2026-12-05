@@ -1,6 +1,6 @@
 //! The pick check and the parity check of one case.
 
-use crate::testing::case::{Case, Want, form};
+use crate::testing::case::{Case, Tol, Want, form};
 use tessera_graph::Graph;
 use tessera_graph::{DType, Op, PathSeg};
 use tessera_interp::{Tensor, run};
@@ -51,16 +51,25 @@ fn holds(want: &Want, plan: &Plan) -> Result<Vec<&'static str>, String> {
     }
 }
 
-/// Parity on each matching run. Returns the run count.
-pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<usize, String> {
+/// Live runs of one case.
+#[derive(Default)]
+pub struct Parity {
+    /// Runs that matched the reference.
+    pub ran: usize,
+    /// Other chips whose plan lacks the wanted step.
+    pub foreign: Vec<String>,
+}
+
+/// Parity on each matching run.
+pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<Parity, String> {
+    let mut done = Parity::default();
     if !case.want.picks() {
         return match case.tol {
             Some(_) => Err("a case without a pick must not have a tol".into()),
-            None => Ok(0),
+            None => Ok(done),
         };
     }
     let tol = case.tol.ok_or("a pick needs a tol")?;
-    let mut done = 0;
     let mut feeds: Option<Feeds> = None;
     for settings in runs {
         if settings.backend.name() != case.backend() {
@@ -68,7 +77,14 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<usize, String
         }
         let dev = case.tune(Device::guess(settings))?;
         let plan = lower(g, 0, &case.dims()?, &dev).map_err(|e| format!("lower: {e}"))?;
-        holds(&case.want, &plan).map_err(|e| format!("live {e}"))?;
+        if let Err(e) = holds(&case.want, &plan) {
+            let arch = &dev.platform.arch;
+            if case.own_chip(arch) {
+                return Err(format!("live {e}"));
+            }
+            done.foreign.push(arch.clone());
+            continue;
+        }
         if feeds.is_none() {
             feeds = Some(feed(case, g)?);
         }
@@ -81,13 +97,13 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<usize, String
         for runner in &mut runners {
             compare(runner.as_mut(), feeds, tol)?;
         }
-        done += 1;
+        done.ran += 1;
     }
     Ok(done)
 }
 
 /// Loads the weights, runs once and checks each output.
-fn compare(exe: &mut dyn Run, feeds: &Feeds, tol: f32) -> Result<(), String> {
+fn compare(exe: &mut dyn Run, feeds: &Feeds, tol: Tol) -> Result<(), String> {
     for (i, (form, raw)) in feeds.packed.iter().enumerate() {
         let w = Weight::Packed(*form, raw.clone());
         exe.load_weight(i as u32, &w)
@@ -99,13 +115,16 @@ fn compare(exe: &mut dyn Run, feeds: &Feeds, tol: f32) -> Result<(), String> {
         return Err(format!("{} outputs, want {}", got.len(), feeds.want.len()));
     }
     for (i, (g_out, w_out)) in got.iter().zip(&feeds.want).enumerate() {
-        let diff = match (g_out.indices(), w_out.indices()) {
-            (Ok(a), Ok(b)) if a == b => 0.0,
-            (Ok(_), Ok(_)) => f32::INFINITY,
-            _ => max_abs_diff(floats(g_out)?, floats(w_out)?),
+        let (diff, bound) = match (g_out.indices(), w_out.indices()) {
+            (Ok(a), Ok(b)) if a == b => (0.0, tol.abs),
+            (Ok(_), Ok(_)) => (f32::INFINITY, tol.abs),
+            _ => {
+                let want = floats(w_out)?;
+                (max_abs_diff(floats(g_out)?, want), tol.bound(want))
+            }
         };
-        if diff.is_nan() || diff >= tol {
-            return Err(format!("output {i} off by {diff:e}, tol {tol:e}"));
+        if diff.is_nan() || diff >= bound {
+            return Err(format!("output {i} off by {diff:e}, bound {bound:e}"));
         }
     }
     Ok(())
@@ -156,7 +175,9 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     let spread = |w: &tessera_graph::Weight| {
         let name = PathSeg::dotted(&w.path);
         let hit = case.spread.iter().rev().find(|(p, _, _)| *p == name);
-        hit.map_or((0.0, 1.0), |(_, offset, gain)| (*offset, *gain))
+        hit.map_or((0.0, case.gain.weights), |(_, offset, gain)| {
+            (*offset, *gain)
+        })
     };
     for (w, t) in g.weights.iter().zip(weights_with(g, &mut noise, spread)) {
         let form = pins.form(&w.path);
@@ -173,6 +194,13 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     let (mut inputs, mut wide) = (Vec::new(), Vec::new());
     for port in &g.entries[0].inputs {
         let t = fill(g, &port.ty, &sizes, &mut noise).ok_or("an unsized input")?;
+        let t = match t.floats() {
+            Ok(vals) => {
+                let scaled = vals.iter().map(|v| v * case.gain.inputs).collect();
+                Tensor::f32(t.shape.to_vec(), scaled)
+            }
+            Err(_) => t,
+        };
         let t = match (act, t.floats()) {
             (Some(form), Ok(vals)) => Tensor::f32(t.shape.to_vec(), form.roundtrip(vals)),
             _ => t,

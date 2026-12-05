@@ -7,9 +7,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "add_norm_resid_gate"},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "host_add_gate_8192_r3_bf16",
@@ -19,9 +20,10 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "add_norm_resid_gate"},
-    "tol": 0.08
+    "tol": {"abs": 0.08, "peak": 0.0}
   },
   {
     "name": "host_add_norm_8192_r1_bf16",
@@ -31,9 +33,10 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "add_norm_resid_gate_norm"},
-    "tol": 0.08
+    "tol": {"abs": 0.08, "peak": 0.0}
   },
   {
     "name": "host_add_norm_sum_8192_r3_bf16",
@@ -43,9 +46,10 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "add_norm_resid_gate_norm"},
-    "tol": 0.08
+    "tol": {"abs": 0.08, "peak": 0.0}
   },
   {
     "name": "host_gate",
@@ -55,9 +59,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "resid_gate"},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "host_one_gate_128_r3_f32",
@@ -67,9 +72,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "norm_resid_gate"},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "host_one_gate_8192_r1_bf16",
@@ -79,9 +85,10 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "norm_resid_gate"},
-    "tol": 0.08
+    "tol": {"abs": 0.08, "peak": 0.0}
   },
   {
     "name": "host_one_norm_sum_128_r3_f32",
@@ -91,9 +98,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "norm_resid_gate_norm"},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "host_one_norm_sum_8192_r1_bf16",
@@ -103,8 +111,9 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "norm_resid_gate_norm"},
-    "tol": 0.08
+    "tol": {"abs": 0.08, "peak": 0.0}
   }
 ]

@@ -7,9 +7,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
-    "tol": 0.2
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r1_bf16_out_bf16",
@@ -19,9 +20,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
-    "tol": 2.0
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r1_bf16_warps2",
@@ -31,9 +33,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
-    "tol": 0.09
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r1_f32",
@@ -43,9 +46,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_f32"}},
-    "tol": 0.0008
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "bf16_r1_f32_out_bf16",
@@ -55,9 +59,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "bf16", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_f32"}},
-    "tol": 1.0
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r1_f32_warps2",
@@ -67,9 +72,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_f32"}},
-    "tol": 0.003
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "bf16_r4_bf16",
@@ -79,9 +85,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
-    "tol": 0.1
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r4_bf16_out_bf16",
@@ -91,9 +98,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
-    "tol": 2.0
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r4_bf16_warps2",
@@ -103,9 +111,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_bf16"}},
-    "tol": 0.2
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r4_f32",
@@ -115,9 +124,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_f32"}},
-    "tol": 0.002
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "bf16_r4_f32_out_bf16",
@@ -127,9 +137,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "bf16", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_f32"}},
-    "tol": 2.0
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "bf16_r4_f32_warps2",
@@ -139,9 +150,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_f32"}},
-    "tol": 0.004
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "mxfp8_odd_k",
@@ -151,6 +163,7 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": "fails"
   },
@@ -162,9 +175,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
-    "tol": 0.04
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r1_bf16_out_bf16",
@@ -174,9 +188,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
-    "tol": 0.3
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r1_bf16_warps2",
@@ -186,9 +201,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
-    "tol": 0.2
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r1_f32",
@@ -198,9 +214,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
-    "tol": 0.003
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "mxfp8_r1_f32_out_bf16",
@@ -210,9 +227,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "bf16", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
-    "tol": 0.7
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r1_f32_warps2",
@@ -222,9 +240,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
-    "tol": 0.004
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "mxfp8_r4_bf16",
@@ -234,9 +253,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
-    "tol": 0.2
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r4_bf16_out_bf16",
@@ -246,9 +266,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
-    "tol": 2.0
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r4_bf16_warps2",
@@ -258,9 +279,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_bf16"}},
-    "tol": 0.2
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r4_f32",
@@ -270,9 +292,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
-    "tol": 0.004
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "mxfp8_r4_f32_out_bf16",
@@ -282,9 +305,10 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "bf16", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
-    "tol": 2.0
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "mxfp8_r4_f32_warps2",
@@ -294,8 +318,9 @@
     "pins": {"weights": "bf16", "activations": "f32", "outputs": "f32", "named": [["a", "mxfp8"], ["b", "mxfp8"]]},
     "compute": "exact",
     "knobs": ["cuda_gdn_ab:warps=2"],
+    "gain": {"inputs": 0.5, "weights": 0.25},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_gdn_ab", "entry": "cuda_gdn_ab_mxfp8_f32"}},
-    "tol": 0.003
+    "tol": {"abs": 0.0001, "peak": 0.0}
   }
 ]

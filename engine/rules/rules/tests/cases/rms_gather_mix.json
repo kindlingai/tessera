@@ -7,9 +7,10 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "rms_gather_mix"},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "gather_f32",
@@ -19,9 +20,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "rms_gather_mix"},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "scale_r1_bf16",
@@ -31,9 +33,10 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"all": [{"kernel": "rms_mix_scales"}, {"kernel": "rms_scale_mix"}]},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "scale_r1_f32",
@@ -43,9 +46,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"all": [{"kernel": "rms_mix_scales"}, {"kernel": "rms_scale_mix"}]},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "scale_wide_bf16",
@@ -55,9 +59,10 @@
     "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"all": [{"kernel": "rms_mix_scales"}, {"kernel": "rms_scale_mix"}]},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "scale_wide_f32",
@@ -67,8 +72,9 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"all": [{"kernel": "rms_mix_scales"}, {"kernel": "rms_scale_mix"}]},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   }
 ]

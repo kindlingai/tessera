@@ -7,9 +7,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"all": [{"kernel": "hc_pre_mix"}, {"kernel": "hc_post"}]},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "block_32",
@@ -19,9 +20,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"all": [{"kernel": "hc_pre_mix"}, {"kernel": "hc_post"}]},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
     "name": "head_32",
@@ -31,8 +33,9 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"kernel": "hc_head_mix"},
-    "tol": 1e-05
+    "tol": {"abs": 1e-05, "peak": 0.0}
   }
 ]

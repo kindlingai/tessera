@@ -7,6 +7,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "named": [["w", "bf16"]]},
     "compute": "exact",
     "knobs": ["fast_mm_bf16_near:min_m=512"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [["ids", 65.5, 65.5]],
     "want": {"decline": "tessera_mm_bf128x128_near"}
   },
@@ -18,6 +19,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "named": [["w", "bf16"]]},
     "compute": "exact",
     "knobs": ["fast_mm_bf16_near:min_n=128"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [["ids", 65.5, 65.5]],
     "want": {"decline": "tessera_mm_bf128x128_near"}
   },
@@ -29,9 +31,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "named": [["w", "bf16"]]},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [["ids", 65.5, 65.5]],
     "want": {"pick": {"kernel": "fast_mm_bf16_near", "entry": "tessera_mm_bf128x128_near"}},
-    "tol": 0.04
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "scoped_in_rows",
@@ -41,6 +44,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "named": [["w", "bf16"]]},
     "compute": "exact",
     "knobs": ["fast_mm_bf16_near:min_m=512,rows=200..400,chip=sm_121"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [["ids", 65.5, 65.5]],
     "want": {"decline": "tessera_mm_bf128x128_near"}
   },
@@ -52,9 +56,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "named": [["w", "bf16"]]},
     "compute": "exact",
     "knobs": ["fast_mm_bf16_near:min_m=512,rows=200..400,chip=sm_121"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [["ids", 65.5, 65.5]],
     "want": {"pick": {"kernel": "fast_mm_bf16_near", "entry": "tessera_mm_bf128x128_near"}},
-    "tol": 0.04
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "scoped_out_rows",
@@ -64,9 +69,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "named": [["w", "bf16"]]},
     "compute": "exact",
     "knobs": ["fast_mm_bf16_near:min_m=512,rows=200..400,chip=sm_121"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [["ids", 65.5, 65.5]],
     "want": {"pick": {"kernel": "fast_mm_bf16_near", "entry": "tessera_mm_bf128x128_near"}},
-    "tol": 0.04
+    "tol": {"abs": 0.04, "peak": 0.0}
   },
   {
     "name": "tuned_r2",
@@ -76,8 +82,9 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "f32", "named": [["w", "bf16"]]},
     "compute": "exact",
     "knobs": ["fast_mm_bf16_near:min_blocks=1", "fast_mm_bf16_near:swizzle=4", "fast_mm_bf16_near:store_cs=0"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [["ids", 65.5, 65.5]],
     "want": {"pick": {"kernel": "fast_mm_bf16_near", "entry": "tessera_mm_bf128x128_near"}},
-    "tol": 0.04
+    "tol": {"abs": 0.04, "peak": 0.0}
   }
 ]

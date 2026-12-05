@@ -23,15 +23,28 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
     let runs = runs();
     let cases = load(dir);
     let mut won: Vec<&'static str> = Vec::new();
+    // Rules a required GPU must run, and rules it ran.
+    let (mut owed, mut ran): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     let mut failed = Vec::new();
     for case in &cases {
         let g = case.graph.build();
-        match check::pick(case, &g) {
-            Ok(rules) => won.extend(rules),
-            Err(e) => failed.push(format!("{}: pick: {e}", case.name)),
+        let picked = match check::pick(case, &g) {
+            Ok(rules) => rules,
+            Err(e) => {
+                failed.push(format!("{}: pick: {e}", case.name));
+                Vec::new()
+            }
+        };
+        won.extend(&picked);
+        if needs_gpu(case) {
+            owed.extend(&picked);
         }
         match check::parity(case, &g, &runs) {
-            Ok(0) if needs_gpu(case) => {
+            Ok(live) if live.ran > 0 => ran.extend(&picked),
+            Ok(live) if !live.foreign.is_empty() => {
+                println!("{}: other chip {}", case.name, live.foreign.join(" "));
+            }
+            Ok(_) if needs_gpu(case) => {
                 failed.push(format!(
                     "{}: {} parity did not run",
                     case.name,
@@ -48,6 +61,8 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
             failed.push(format!("{name} is not registered"));
         } else if !won.contains(name) {
             failed.push(format!("{name} does not win a case"));
+        } else if owed.contains(name) && !ran.contains(name) {
+            failed.push(format!("{name} did not run on the required GPU"));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));

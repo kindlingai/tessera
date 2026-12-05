@@ -23,11 +23,28 @@ pub struct Case {
     pub pins: PinSet,
     pub compute: Compute,
     pub knobs: Vec<String>,
-    /// Weight paths, with offset and gain for their noise.
+    pub gain: Gain,
+    /// Weight paths whose noise has its own offset and gain.
     pub spread: Vec<(String, f32, f32)>,
     pub want: Want,
     /// Parity bound. Required when the want picks a step.
-    pub tol: Option<f32>,
+    pub tol: Option<Tol>,
+}
+
+/// The scale of input noise and of weight noise.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gain {
+    pub inputs: f32,
+    pub weights: f32,
+}
+
+/// The larger of `abs` and `peak` times the reference peak.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tol {
+    pub abs: f32,
+    pub peak: f32,
 }
 
 /// A graph builder from `tessera_testkit::graphs` and its spec.
@@ -208,7 +225,28 @@ impl Want {
     }
 }
 
+impl Tol {
+    /// The bound for one reference output.
+    pub fn bound(self, want: &[f32]) -> f32 {
+        let mut peak = 0.0f32;
+        for v in want {
+            peak = peak.max(v.abs());
+        }
+        self.abs.max(self.peak * peak)
+    }
+}
+
 impl Case {
+    /// Whether a live device of `arch` is this case's chip.
+    pub fn own_chip(&self, arch: &str) -> bool {
+        match &self.platform {
+            Target::Host => true,
+            Target::Mock(m) => {
+                m.arch == arch && m.group_threads.is_none() && m.group_bytes.is_none()
+            }
+        }
+    }
+
     /// The backend name parity runs on.
     pub fn backend(&self) -> &str {
         match &self.platform {

@@ -7,9 +7,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_add_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_add_save_mix",
@@ -19,9 +20,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_add_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_fp8",
@@ -31,6 +33,7 @@
     "pins": {"weights": "fp8", "activations": "fp8", "outputs": "fp8", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -42,9 +45,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t1_gen_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_gen_f32_4096",
@@ -54,9 +58,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t1_gen_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_gen_mix_2560",
@@ -66,9 +71,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t1_gen_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_gen_mix_4096",
@@ -78,9 +84,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t1_gen_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_host",
@@ -90,6 +97,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -101,9 +109,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": ["cuda_resid_gate_norm:max_rows=2048"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_post_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_knob_min_blocks",
@@ -113,9 +122,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": ["cuda_resid_gate_norm:min_blocks=2"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_post_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_knob_min_rows",
@@ -125,9 +135,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": ["cuda_resid_gate_small:max_rows=2", "cuda_resid_gate_norm:min_rows=4"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_post_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_knob_rows_high",
@@ -137,6 +148,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -148,6 +160,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -159,6 +172,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -170,6 +184,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -181,9 +196,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm", "entry": "cuda_rgn_pf_t2_moe_ns_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_moe_mix",
@@ -193,9 +209,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm", "entry": "cuda_rgn_pf_t2_moe_ns_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_moe_save_f32",
@@ -205,9 +222,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_moe_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_moe_save_f32_6144",
@@ -217,9 +235,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_moe_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_moe_save_mix",
@@ -229,9 +248,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_moe_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_moe_save_mix_6144",
@@ -241,9 +261,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_moe_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_moe_swap_f32",
@@ -253,9 +274,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm", "entry": "cuda_rgn_pf_t2_moe_ns_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_moe_w",
@@ -265,9 +287,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm", "entry": "cuda_rgn_pf_t2_moe_ns_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_moe_w_save",
@@ -277,9 +300,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_moe_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_moe_w_save_4096",
@@ -289,9 +313,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t1_moe_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_one_sm",
@@ -301,9 +326,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_post_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_plain_mix",
@@ -313,9 +339,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_resid_gate_norm", "entry": "cuda_rgn_pf_t2_gen_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_plain_mix_blocks",
@@ -325,9 +352,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": ["cuda_resid_gate_norm:min_blocks=2"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_resid_gate_norm", "entry": "cuda_rgn_pf_t2_gen_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_post_f32",
@@ -337,9 +365,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm", "entry": "cuda_rgn_pf_t2_post_ns_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_post_mix",
@@ -349,9 +378,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm", "entry": "cuda_rgn_pf_t2_post_ns_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_post_save_f32",
@@ -361,9 +391,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_post_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_post_save_mix",
@@ -373,9 +404,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_post_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_post_w",
@@ -385,9 +417,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm", "entry": "cuda_rgn_pf_t2_post_ns_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_post_w_save",
@@ -397,9 +430,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_post_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_post_w_save_4096",
@@ -409,9 +443,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t1_post_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "norm_rocm",
@@ -421,6 +456,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -432,9 +468,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_gen_mix"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_root_shared",
@@ -444,9 +481,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_pf_t2_add_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "norm_rows_high",
@@ -456,6 +494,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -467,6 +506,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -478,6 +518,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -489,6 +530,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_pf_"}
   },
@@ -500,9 +542,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_gen_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_add_w_save",
@@ -512,9 +555,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_add_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_fp8",
@@ -524,6 +568,7 @@
     "pins": {"weights": "fp8", "activations": "fp8", "outputs": "fp8", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -535,6 +580,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -546,6 +592,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": ["cuda_resid_gate_small:max_rows=4"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -557,9 +604,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": ["cuda_resid_gate_norm:min_rows=32", "cuda_resid_gate_small:max_rows=16"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_post_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_knob_norm_min",
@@ -569,6 +617,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": ["cuda_resid_gate_norm:min_rows=32"],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -580,6 +629,7 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -591,6 +641,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -602,6 +653,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -613,9 +665,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_moe_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_moe_save_mix",
@@ -625,9 +678,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_gen_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_moe_swap_f32",
@@ -637,9 +691,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_moe_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_moe_w",
@@ -649,9 +704,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm", "entry": "cuda_rgn_small_t1_moe_ns_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_moe_w_save",
@@ -661,9 +717,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_moe_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_no_out_f32",
@@ -673,9 +730,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate", "entry": "cuda_rgn_small_t1_gen_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_one_sm_1",
@@ -685,9 +743,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_post_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_one_sm_8",
@@ -697,9 +756,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_post_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_plain_mix",
@@ -709,9 +769,10 @@
     "pins": {"weights": "bf16", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_resid_gate_norm", "entry": "cuda_rgn_small_t1_gen_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_post_f32",
@@ -721,9 +782,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm", "entry": "cuda_rgn_small_t1_gen_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_post_save_f32",
@@ -733,9 +795,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_post_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_post_w",
@@ -745,9 +808,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm", "entry": "cuda_rgn_small_t1_post_ns_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_post_w_save",
@@ -757,9 +821,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_post_bf16"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_rocm",
@@ -769,6 +834,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -780,9 +846,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_gen_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_root_shared",
@@ -792,9 +859,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_t1_gen_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_rows_high",
@@ -804,6 +872,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -815,9 +884,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_wide_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_wide_w_f32",
@@ -827,9 +897,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm", "entry": "cuda_rgn_small_wide_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_wide_w_mix",
@@ -839,9 +910,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm", "entry": "cuda_rgn_small_wide_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_wide_w_save_f32",
@@ -851,9 +923,10 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_wide_f32"}},
-    "tol": 0.0001
+    "tol": {"abs": 0.0001, "peak": 0.0}
   },
   {
     "name": "small_wide_w_save_mix",
@@ -863,9 +936,10 @@
     "pins": {"weights": "f32", "activations": "bf16", "outputs": "bf16", "named": []},
     "compute": "bf16",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"pick": {"kernel": "cuda_norm_add_post_resid_gate_norm_save", "entry": "cuda_rgn_small_wide_mix"}},
-    "tol": 0.03
+    "tol": {"abs": 0.03, "peak": 0.0}
   },
   {
     "name": "small_width_1536",
@@ -875,6 +949,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -886,6 +961,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   },
@@ -897,6 +973,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
     "want": {"decline": "cuda_rgn_small_"}
   }
