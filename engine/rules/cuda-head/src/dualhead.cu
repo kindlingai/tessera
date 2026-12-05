@@ -141,9 +141,9 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
     float wmax = reinterpret_cast<const float*>(w)[2];
     u32 chunks = k >> 8u;
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    u32 last = min((blockIdx.x + 1u) * DH_TILE, n);
+    u32 last = min((blockIdx.x + 1u) * u32(DH_TILE), n);
     // Each warp takes DH_VROWS weight rows over one input load.
-    for (u32 i0 = blockIdx.x * DH_TILE + warp * DH_VROWS; i0 < last; i0 += DH_WARPS * DH_VROWS) {
+    for (u32 i0 = blockIdx.x * u32(DH_TILE) + warp * DH_VROWS; i0 < last; i0 += DH_WARPS * DH_VROWS) {
         for (u32 r0 = 0u; r0 < rows; r0 += DH_ROWS) {
             float acc[DH_VROWS][DH_ROWS] = {}, bnd[DH_VROWS][DH_ROWS] = {};
             for (u32 c0 = lane * 8u; c0 < k; c0 += 256u * DH_UNROLL) {
@@ -220,13 +220,13 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
     __shared__ float sv[DH_MASK * DH_WARPS];
     __shared__ u32 si[DH_MASK * DH_WARPS];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    u32 last = min((blockIdx.x + 1u) * DH_TILE, n);
+    u32 last = min((blockIdx.x + 1u) * u32(DH_TILE), n);
     float* bv = sv + warp * DH_MASK;
     u32* bi = si + warp * DH_MASK;
     bv[lane] = dh_neg_inf(), bi[lane] = n;
     __syncwarp();
     u64 xr = u64(k) * (x_bf16 != 0u ? 2u : 4u);
-    for (u32 g = blockIdx.x * DH_TILE + warp * 32u; g < last; g += DH_WARPS * 32u) {
+    for (u32 g = blockIdx.x * u32(DH_TILE) + warp * 32u; g < last; g += DH_WARPS * 32u) {
         u32 want = 0u;
         for (u32 r = 0u; r < rows; r++) {
             // A non-finite bound or floor certifies nothing: rescore.
