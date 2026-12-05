@@ -66,18 +66,6 @@ TESSERA_FN uint2 smlp_load_u8x8(const u8* q, bool safe_word) {
     return make_uint2(q0, q1);
 }
 
-// Eight codes `q` under scale `sc`, against `x0` and `x1`.
-TESSERA_FN float smlp_fma8(float acc, float sc, uint2 q, float4 x0, float4 x1) {
-    float4 w0 = prim::from_e4m3x4(q.x);
-    float4 w1 = prim::from_e4m3x4(q.y);
-    acc = fmaf(w0.x * sc, x0.x,
-               fmaf(w0.y * sc, x0.y,
-                    fmaf(w0.z * sc, x0.z, fmaf(w0.w * sc, x0.w, acc))));
-    return fmaf(w1.x * sc, x1.x,
-                fmaf(w1.y * sc, x1.y,
-                     fmaf(w1.z * sc, x1.z, fmaf(w1.w * sc, x1.w, acc))));
-}
-
 TESSERA_FN float smlp_dot8_mxfp8(
     float acc,
     const u8* gp,
@@ -88,7 +76,14 @@ TESSERA_FN float smlp_dot8_mxfp8(
     u32 eb = __ldg(gp);
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
     uint2 q = smlp_load_u8x8(gp + 1u + (elem_oct << 3u), safe_word);
-    return smlp_fma8(acc, sc, q, x0, x1);
+    float4 w0 = prim::from_e4m3x4(q.x);
+    float4 w1 = prim::from_e4m3x4(q.y);
+    acc = fmaf(w0.x * sc, x0.x,
+               fmaf(w0.y * sc, x0.y,
+                    fmaf(w0.z * sc, x0.z, fmaf(w0.w * sc, x0.w, acc))));
+    return fmaf(w1.x * sc, x1.x,
+                fmaf(w1.y * sc, x1.y,
+                     fmaf(w1.z * sc, x1.z, fmaf(w1.w * sc, x1.w, acc))));
 }
 
 // MXFP8P: codes after a 128-byte header, then every scale.
@@ -97,7 +92,14 @@ TESSERA_FN float smlp_dot8_mxfp8p(
     u32 eb = __ldg(w + 128u + u64(n) * u64(k) + u64(row) * u64(k >> 5u) + g);
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
     uint2 q = __ldg(reinterpret_cast<const uint2*>(w + 128u + u64(row) * u64(k) + col));
-    return smlp_fma8(acc, sc, q, x0, x1);
+    float4 w0 = prim::from_e4m3x4(q.x);
+    float4 w1 = prim::from_e4m3x4(q.y);
+    acc = fmaf(w0.x * sc, x0.x,
+               fmaf(w0.y * sc, x0.y,
+                    fmaf(w0.z * sc, x0.z, fmaf(w0.w * sc, x0.w, acc))));
+    return fmaf(w1.x * sc, x1.x,
+                fmaf(w1.y * sc, x1.y,
+                     fmaf(w1.z * sc, x1.z, fmaf(w1.w * sc, x1.w, acc))));
 }
 
 TESSERA_FN float smlp_dot8_int4(
