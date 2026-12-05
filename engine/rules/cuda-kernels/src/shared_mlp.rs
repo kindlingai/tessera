@@ -27,6 +27,7 @@ kernel_file! {
 pub(crate) enum WeightKind {
     Bf16,
     Mxfp8,
+    Mxint8,
     Int4,
 }
 
@@ -35,6 +36,7 @@ impl WeightKind {
         match form.name() {
             "bf16" => Some(Self::Bf16),
             "mxfp8" => Some(Self::Mxfp8),
+            "mxint8" => Some(Self::Mxint8),
             "int4_g32" => Some(Self::Int4),
             _ => None,
         }
@@ -43,7 +45,7 @@ impl WeightKind {
     fn row_bytes(self, k: usize) -> Option<usize> {
         match self {
             Self::Bf16 => k.checked_mul(2),
-            Self::Mxfp8 => (k / 32).checked_mul(33),
+            Self::Mxfp8 | Self::Mxint8 => (k / 32).checked_mul(33),
             Self::Int4 => (k / 32).checked_mul(18),
         }
     }
@@ -59,7 +61,7 @@ impl WeightKind {
                 fresh: 1.0,
                 ..Ops::default()
             },
-            Self::Mxfp8 => Ops {
+            Self::Mxfp8 | Self::Mxint8 => Ops {
                 float: 12.0 * m,
                 int: 8.0 * m,
                 e4m3: 8.0 * m,
@@ -85,6 +87,7 @@ macro_rules! smlp_entry {
         match $kind {
             WeightKind::Bf16 => concat!("smlp_", $op, "_bf16"),
             WeightKind::Mxfp8 => concat!("smlp_", $op, "_mxfp8"),
+            WeightKind::Mxint8 => concat!("smlp_", $op, "_mxint8"),
             WeightKind::Int4 => concat!("smlp_", $op, "_int4"),
         }
     };

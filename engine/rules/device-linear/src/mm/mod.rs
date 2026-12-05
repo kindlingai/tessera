@@ -3,7 +3,9 @@
 use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
-use tessera_linear::io::{RocmSource, epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{
+    RocmSource, epi_accepts, mx8_code, push_epi_reads, weight_x_accepts, x_accepts,
+};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod multi;
 mod mx8;
@@ -135,6 +137,7 @@ impl MmKind {
         dbuf: bool,
         mode: u32,
         rms_eps: Option<f32>,
+        form: &dyn Stored,
     ) -> tessera_lower::Source {
         if self.in_bf16_mm() {
             let blk_def = mm_blk_def(self).and_then(|d| blk.map(|v| (d, v as usize)));
@@ -162,6 +165,7 @@ impl MmKind {
         if let Some(eps) = rms_eps {
             defs.push(("RMS_EPS_BITS", eps.to_bits() as usize));
         }
+        defs.extend(mx8_code(form));
         linear_source_with(self.entry(), defs)
     }
 
@@ -332,6 +336,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
         self.k.is_multiple_of(512),
         self.mode,
         self.rms_eps,
+        self.form,
     ),
     launches = mm_launches,
     shape = Shape::grid(self.kind.grid(self.m, self.n, self.k, self.ks), self.kind.threads()),
@@ -639,7 +644,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (knd, ks)
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
-        "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
+        f @ ("mxfp8" | "mxint8") if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
             if m <= mx_tune.tall_rows() {
@@ -664,20 +669,22 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             } else {
                 let (min_g, target) = (mx_tune.tall_min_groups(), mx_tune.tall_target_groups());
                 let ks = set.unwrap_or_else(|| mx8::mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));
-                (
-                    if ks > 1 {
-                        MmKind::Mxfp8TallDbufSplit
-                    } else {
-                        MmKind::Mxfp8TallDbuf
-                    },
-                    ks,
-                )
+                // Double-buffered tiles need native E4M3 Tensor-Core codes.
+                let kind = match (ks > 1, f == "mxfp8") {
+                    (true, true) => MmKind::Mxfp8TallDbufSplit,
+                    (false, true) => MmKind::Mxfp8TallDbuf,
+                    (true, false) => MmKind::Mxfp8TallSplit,
+                    (false, false) => MmKind::Mxfp8Tall,
+                };
+                (kind, ks)
             }
         }
-        "mxfp8" if !n.is_multiple_of(16) => {
-            return Some(Err(format!("n={n} is not a multiple of 16 for mxfp8")));
+        f @ ("mxfp8" | "mxint8") if !n.is_multiple_of(16) => {
+            return Some(Err(format!("n={n} is not a multiple of 16 for {f}")));
         }
-        "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
+        f @ ("mxfp8" | "mxint8") => {
+            return Some(Err(format!("k={k} is not a multiple of 256 for {f}")));
+        }
         "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let chunks = k / 256;
             let set = fit_splits(Int4SkTune::at(&tree.knobs, target).splits(), chunks);
@@ -721,7 +728,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "f32" if n <= 128 => return None,
         other => {
             return Some(Err(format!(
-                "weight form {other} (supports bf16, mxfp8, int4_g32)"
+                "weight form {other} (supports bf16, mxfp8, mxint8, int4_g32)"
             )));
         }
     };

@@ -4,7 +4,7 @@ use crate::{MatmulSite, match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Order, Stage};
 use tessera_linear::gemv_epilogue;
-use tessera_linear::io::x_accepts;
+use tessera_linear::io::{mx8_code, mx8_weight, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -120,6 +120,7 @@ fn kernel_source(k: &Mxfp8Gemv) -> Source {
     if k.epi != 0 {
         defs.push(("MN_EPI", usize::from(k.epi)));
     }
+    defs.extend(mx8_code(k.form));
     cuda_source_with(entry, defs)
 }
 
@@ -208,7 +209,7 @@ fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
-    let site = match_matmul(tree, mat, "mxfp8", 1024)?;
+    let site = match_matmul(tree, mat, mx8_weight, 1024)?;
     if site.m != 1 || site.n == 0 {
         return None;
     }
@@ -254,14 +255,15 @@ fn feeds_epilogue(tree: &Tree, t: T) -> bool {
 type SiblingGroup = (MatmulSite, Vec<(T, T, usize)>);
 
 fn match_multi_head(tree: &Tree, at: T, warps: usize) -> Option<MatmulSite> {
-    let first = match_matmul(tree, at, "mxfp8", 1024)?;
+    let first = match_matmul(tree, at, mx8_weight, 1024)?;
     (first.m == 1 && first.n > 0 && first.n.is_multiple_of(warps) && !feeds_epilogue(tree, at))
         .then_some(first)
 }
 
 fn pairable(tree: &Tree, first: &MatmulSite, at: T, t: T, warps: usize) -> Option<MatmulSite> {
-    let s = match_matmul(tree, t, "mxfp8", 1024)?;
+    let s = match_matmul(tree, t, mx8_weight, 1024)?;
     if s.x_t != first.x_t
+        || s.form.name() != first.form.name()
         || s.m != 1
         || s.k != first.k
         || (s.x_bf16, s.y_bf16) != (first.x_bf16, first.y_bf16)

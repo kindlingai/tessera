@@ -6,7 +6,9 @@ use tessera_device::epilogue::{
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{
+    epi_accepts, mx8_code, mx8_weight, push_epi_reads, weight_x_accepts, x_accepts,
+};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -165,6 +167,7 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
         defs.push(("MXD_PLAIN", 1));
     }
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
+    defs.extend(mx8_code(k.form));
     if k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS {
         defs.push(("MXD_WIDE_WARPS", k.wide_warps));
     }
@@ -294,7 +297,7 @@ impl MmDims for DecSite {
 
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
     let base = check_mm_base(tree, mat, true)?.ok()?;
-    if base.x_mx8 || base.form.name() != "mxfp8" || has_blocking_knobs(tree, base.m) {
+    if base.x_mx8 || !mx8_weight(base.form) || has_blocking_knobs(tree, base.m) {
         return None;
     }
     check_bounds(base.m, base.n, base.k)?;
@@ -311,7 +314,7 @@ fn propose_m1_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let [n, k] = w_node.shape[..] else {
         return None;
     };
-    if w_node.form.name() != "mxfp8"
+    if !mx8_weight(w_node.form)
         || k < 2048
         || !k.is_multiple_of(1024)
         || tree.elements(x) != k
