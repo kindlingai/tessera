@@ -4,8 +4,10 @@ use crate::block::INT4_G32;
 use crate::form::{Form, Read, form};
 use tessera_graph::{Bf16, DType};
 
-/// The form's name.
+/// The whole form's name.
 pub const NAME: &str = "int4_g32_bf16";
+/// The name of its INT4 records part.
+pub const SCREEN: &str = "int4_g32_screen";
 /// Bytes before the BF16 plane.
 pub const HEAD: usize = 16;
 /// Elements under one scale and one error code.
@@ -27,14 +29,17 @@ pub fn dot_slack(k: usize) -> f32 {
 }
 
 /// Elements in one record of codes, scales and error codes.
-pub(crate) const RECORD: usize = 256;
+pub const RECORD: usize = 256;
 /// Record bytes: codes, then f16 scales, then error codes.
-pub(crate) const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
+pub const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
 
-/// Head, BF16 plane, then one INT4 record per 256 elements.
+/// Head, BF16 rows, then the `Screen` records.
 pub struct Int4Bf16;
 
-impl Int4Bf16 {
+/// One INT4 record per 256 elements.
+pub struct Screen;
+
+impl Screen {
     /// One block's codes, scale and error code.
     fn group(data: &[f32], codes: &mut [u8], scale: &mut [u8]) -> u8 {
         // Bound the error of the BF16 values that rescoring reads.
@@ -106,36 +111,22 @@ impl Form for Int4Bf16 {
         }
     }
     fn block(&self) -> usize {
-        GROUP
+        RECORD
     }
     fn element_bytes(&self) -> f64 {
         2.0 + RECORD_BYTES as f64 / RECORD as f64
     }
     fn pack(&self, data: &[f32]) -> Vec<u8> {
-        let n = data.len();
-        let mut out = vec![0u8; self.bytes(n)];
-        let at = HEAD + 2 * n;
-        out[..8].copy_from_slice(&(n as u64).to_le_bytes());
-        let (head, records) = out.split_at_mut(at);
-        let mut most = 0.0f32;
-        for (dst, &x) in head[HEAD..].as_chunks_mut::<2>().0.iter_mut().zip(data) {
-            let b = Bf16::from(x);
-            most = most.max(f32::from(b).abs());
-            *dst = b.0.to_le_bytes();
+        let screen = Screen.pack(data);
+        let mut out = screen[..HEAD].to_vec();
+        for &x in data {
+            out.extend_from_slice(&Bf16::from(x).0.to_le_bytes());
         }
-        // The largest BF16 magnitude bounds the dots' partial sums.
-        head[8..12].copy_from_slice(&most.to_le_bytes());
-        let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
-        let per = n.div_ceil(RECORD).div_ceil(threads).max(1);
-        std::thread::scope(|scope| {
-            for (i, part) in records.chunks_mut(per * RECORD_BYTES).enumerate() {
-                scope.spawn(move || Self::fill(data, i * per, part));
-            }
-        });
+        out.extend_from_slice(&screen[HEAD..]);
         out
     }
     fn bytes(&self, elements: usize) -> usize {
-        HEAD + 2 * elements + elements.div_ceil(RECORD) * RECORD_BYTES
+        2 * elements + Screen.bytes(elements)
     }
     /// Whole records, then a partial one after its packed codes.
     fn elements(&self, offset: usize) -> usize {
@@ -143,13 +134,76 @@ impl Form for Int4Bf16 {
         let tail = (body % whole).saturating_sub(RECORD_BYTES) / 2;
         body / whole * RECORD + tail
     }
-    /// Planes do not split along an axis.
+    /// The BF16 rows, then the records.
+    fn split(&self, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let n = self.elements(bytes.len());
+        let (rows, records) = bytes[HEAD..].split_at(2 * n);
+        Some(vec![rows.to_vec(), [&bytes[..HEAD], records].concat()])
+    }
+    /// Parts do not split along an axis.
     fn share(&self, _: &[u8], _: [usize; 3], _: [usize; 2]) -> Option<Vec<u8>> {
         None
     }
-    fn shares(&self, _: &[usize], _: usize, count: usize) -> bool {
-        count == 1
+}
+
+impl Form for Screen {
+    fn name(&self) -> &'static str {
+        SCREEN
+    }
+    fn dtype(&self) -> DType {
+        DType::F32
+    }
+    /// The INT4 value, not the BF16 one.
+    fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
+        let (rec, j) = (HEAD + index / RECORD * RECORD_BYTES, index % RECORD);
+        let at = rec + RECORD / 2 + j / GROUP * 2;
+        let scale = f32::from(tessera_graph::F16(u16::from_le_bytes([
+            bytes[at],
+            bytes[at + 1],
+        ])));
+        let nibble = (bytes[rec + j / 2] >> (4 * (j % 2))) & 15;
+        scale * (f32::from(nibble) - 8.0)
+    }
+    fn read(&self) -> Read {
+        Read::Decode
+    }
+    fn narrow(&self) -> bool {
+        true
+    }
+    fn offset(&self, index: usize) -> usize {
+        match index {
+            0 => 0,
+            _ => HEAD + index / RECORD * RECORD_BYTES,
+        }
+    }
+    fn block(&self) -> usize {
+        RECORD
+    }
+    fn element_bytes(&self) -> f64 {
+        RECORD_BYTES as f64 / RECORD as f64
+    }
+    /// Count and largest BF16 magnitude, then the records.
+    fn pack(&self, data: &[f32]) -> Vec<u8> {
+        let mut out = vec![0u8; self.bytes(data.len())];
+        let most = data.iter().map(|&x| f32::from(Bf16::from(x)).abs()).fold(0.0, f32::max);
+        out[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        out[8..12].copy_from_slice(&most.to_le_bytes());
+        let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+        let per = data.len().div_ceil(RECORD).div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for (i, part) in out[HEAD..].chunks_mut(per * RECORD_BYTES).enumerate() {
+                scope.spawn(move || Self::fill(data, i * per, part));
+            }
+        });
+        out
+    }
+    fn bytes(&self, elements: usize) -> usize {
+        HEAD + elements.div_ceil(RECORD) * RECORD_BYTES
+    }
+    fn elements(&self, offset: usize) -> usize {
+        offset.saturating_sub(HEAD) / RECORD_BYTES * RECORD
     }
 }
 
 form!(Int4Bf16);
+form!(Screen);

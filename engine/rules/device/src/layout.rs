@@ -199,7 +199,10 @@ const KV_KINDS: &[Kind] = &[
     ("FORM_INT4", &tessera_mem::form::MlaInt4, 22),
     ("FORM_INT4_512", &tessera_mem::form::MlaInt4NoPe, 32),
 ];
-const HEAD_KINDS: &[Kind] = &[("FORM_INT4_BF16", &tessera_mem::screen::Int4Bf16, 41)];
+const HEAD_KINDS: &[Kind] = &[
+    ("FORM_INT4_BF16", &tessera_mem::screen::Int4Bf16, 41),
+    ("FORM_INT4_SCREEN", &tessera_mem::screen::Screen, 42),
+];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS
