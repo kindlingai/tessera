@@ -115,7 +115,9 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
     u32 groups = k >> 5u;
     if (threadIdx.x < DH_MASK) l1[threadIdx.x] = 0.0f;
     prim::block_sync();
-    for (u32 t = threadIdx.x; t < rows * groups; t += DH_THREADS) {
+    // INT4 logits alone certify nothing: no norms, no floors.
+    bool cert = step > 0.0f;
+    for (u32 t = threadIdx.x; cert && t < rows * groups; t += DH_THREADS) {
         // Scaled by the largest input so squares stay in range.
         float xv[8], m = 0.0f, ss = 0.0f, a1 = 0.0f;
         for (u32 h = 0u; h < 8u; h++) {
@@ -127,7 +129,7 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
             }
         }
         // A norm near the subnormal range certifies nothing.
-        bool tiny = m < 0x1p-100f && step > 0.0f;
+        bool tiny = m < 0x1p-100f;
         xn[t] = m > 0.0f ? (tiny ? -dh_neg_inf() : m * sqrtf(ss) * 1.0001f) : 0.0f;
         atomicAdd(l1 + t / groups, a1);
     }
@@ -167,7 +169,8 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
                         if (r0 + r >= rows) break;
                         float xv[8];
                         dh_x8(x, x_bf16, u64(r0 + r) * k + e, xv);
-                        float norm = (lane & 3u) == 0u ? xn[(r0 + r) * groups + (e >> 5u)] : 0.0f;
+                        bool own = cert && (lane & 3u) == 0u;
+                        float norm = own ? xn[(r0 + r) * groups + (e >> 5u)] : 0.0f;
 #pragma unroll
                         for (u32 v = 0u; v < DH_VROWS; v++) {
                             float s = mma::f16_to_f32(half[v][c]), d = 0.0f;
@@ -188,13 +191,13 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
                 for (u32 r = 0u; r < DH_ROWS; r++) {
                     if (r0 + r >= rows || i0 + v >= last) break;
                     // The absolute term covers subnormal rounding in both dots.
-                    float b = dh_warp_sum(bnd[v][r]) + (step > 0.0f ? ldexpf(k, -140) : 0.0f);
+                    float b = dh_warp_sum(bnd[v][r]) + (cert ? ldexpf(k, -140) : 0.0f);
                     float a = dh_warp_sum(acc[v][r]);
                     if (lane != 0u) continue;
-                    bool wide = step > 0.0f && !(l1[r0 + r] * wmax * 1.01f <= 0x1p126f);
+                    bool wide = cert && !(l1[r0 + r] * wmax * 1.01f <= 0x1p126f);
                     out[u64(r0 + r) * n + i0 + v] = __float_as_uint(wide ? -dh_neg_inf() : a + b);
                     u32 at = warp * DH_MASK + r0 + r;
-                    dh_better(a - b, i0 + v, floors[at], floor_at[at]);
+                    if (pairs != 0u) dh_better(a - b, i0 + v, floors[at], floor_at[at]);
                 }
             }
         }

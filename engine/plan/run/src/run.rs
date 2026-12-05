@@ -3,6 +3,7 @@
 use crate::held::Held;
 use crate::kernels::Pending;
 use crate::{Backed, Error, HostPool};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -960,10 +961,12 @@ fn parts<R: Run + ?Sized>(
         let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
         let into = l.slot.form;
         let data = match l.share {
-            Some(share) => share
-                .slice(into, &split[at], l.slot.len)
-                .ok_or_else(|| what("an uneven cut"))?,
-            None => split[at].clone(),
+            Some(share) => Cow::Owned(
+                share
+                    .slice(into, &split[at], l.slot.len)
+                    .ok_or_else(|| what("an uneven cut"))?,
+            ),
+            None => Cow::Borrowed(&*split[at]),
         };
         if !fits_slot(into, l.slot, &data) {
             let form = into.name();

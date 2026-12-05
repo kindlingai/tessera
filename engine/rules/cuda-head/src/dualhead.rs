@@ -9,6 +9,8 @@ use tessera_lower::{
 use tessera_mem::screen::{RECORD, RECORD_BYTES, SCREEN, dot_slack, err_step};
 
 const LANES: usize = 32;
+/// Plain BF16 heads this narrow may sum across warps.
+const NARROW: usize = 1024;
 /// Elements one warp pass covers, eight per lane.
 const PASS: usize = 8 * LANES;
 
@@ -275,7 +277,8 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     if tree.node(at).term == Term::Op(Op::Matmul) {
         // Draft logits come from the INT4 records.
-        let ([x, _, records], h) = screened(tree, at, port).filter(|(_, h)| !h.exact)?;
+        let fits = |h: &Head| !h.exact && h.rows <= LANES && h.n > NARROW;
+        let ([x, _, records], h) = screened(tree, at, port).filter(|(_, h)| fits(h))?;
         let h = h.at(Stage::Screen(false));
         let draft = Draft::new(h, [x, records], h.rows * h.n);
         return (tree.node(at).form.name() == "f32").then(|| Ok(vec![draft]));
@@ -298,6 +301,10 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         return Some(Err(format!(
             "{rows} rows of {width} need a whole head, {LANES} rows at most"
         )));
+    }
+    // The rescore sums in the wide GEMV order.
+    if h.n <= NARROW {
+        return Some(Err(format!("a head of {width} may decode narrow")));
     }
     let tiles = h.tiles();
     let screen = Draft::new(h, [x, records], rows * (h.n + 2 * tiles));
