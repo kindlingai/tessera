@@ -76,8 +76,8 @@ TESSERA_FN float smlp_dot8_mxfp8(
     u32 eb = __ldg(gp);
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
     uint2 q = smlp_load_u8x8(gp + 1u + (elem_oct << 3u), safe_word);
-    float4 w0 = prim::from_e4m3x4(q.x);
-    float4 w1 = prim::from_e4m3x4(q.y);
+    float4 w0 = prim::from_w8x4(q.x);
+    float4 w1 = prim::from_w8x4(q.y);
     acc = fmaf(w0.x * sc, x0.x,
                fmaf(w0.y * sc, x0.y,
                     fmaf(w0.z * sc, x0.z, fmaf(w0.w * sc, x0.w, acc))));

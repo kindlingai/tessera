@@ -121,7 +121,7 @@ fn kernel_load(k: &Fp8G128Mv, _: usize) -> Option<Load> {
 }
 
 fn propose(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
-    let site = match_matmul(tree, at, "fp8_g128", 128)?;
+    let site = match_matmul(tree, at, |f| f.name() == "fp8_g128", 128)?;
     if site.m == 0 || site.m > 8 {
         return None;
     }

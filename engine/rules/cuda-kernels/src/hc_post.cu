@@ -1,6 +1,8 @@
 // Fused CUDA HyperConn residual injection kernels.
 
 #include <tessera/1/core>
+#include <tessera/1/mma>
+#include <tessera/1/matmul>
 
 using namespace tessera;
 
@@ -47,13 +49,7 @@ TESSERA_FN float4 hc_ld4(const void* p, u64 o, bool bf16) {
 
 TESSERA_FN void hc_ld8(const void* p, u64 o, bool bf16, float4& a, float4& b) {
     if (bf16) {
-        uint4 u = *reinterpret_cast<const uint4*>(static_cast<const u16*>(p) + o);
-        a = make_float4(
-            prim::from_bf16(u16(u.x)), prim::from_bf16(u16(u.x >> 16u)),
-            prim::from_bf16(u16(u.y)), prim::from_bf16(u16(u.y >> 16u)));
-        b = make_float4(
-            prim::from_bf16(u16(u.z)), prim::from_bf16(u16(u.z >> 16u)),
-            prim::from_bf16(u16(u.w)), prim::from_bf16(u16(u.w >> 16u)));
+        prim::unpack_bf16x8(*reinterpret_cast<const uint4*>(static_cast<const u16*>(p) + o), a, b);
     } else {
         const float4* f = reinterpret_cast<const float4*>(static_cast<const float*>(p) + o);
         a = f[0];
@@ -71,9 +67,7 @@ TESSERA_FN void hc_st1(void* p, u64 o, bool bf16, float v) {
 
 TESSERA_FN void hc_st8(void* p, u64 o, bool bf16, float4 a, float4 b) {
     if (bf16) {
-        *reinterpret_cast<uint4*>(static_cast<u16*>(p) + o) = make_uint4(
-            prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
-            prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
+        *reinterpret_cast<uint4*>(static_cast<u16*>(p) + o) = prim::pack_bf16x8(a, b);
     } else {
         float4* f = reinterpret_cast<float4*>(static_cast<float*>(p) + o);
         f[0] = a;
@@ -81,23 +75,10 @@ TESSERA_FN void hc_st8(void* p, u64 o, bool bf16, float4 a, float4 b) {
     }
 }
 
+// Stores like `hc_st8`, then holds the stored values.
 TESSERA_FN void hc_st8_round(void* p, u64 o, bool bf16, float4& a, float4& b) {
-    if (bf16) {
-        uint4 u = make_uint4(
-            prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w),
-            prim::to_bf16x2(b.x, b.y), prim::to_bf16x2(b.z, b.w));
-        *reinterpret_cast<uint4*>(static_cast<u16*>(p) + o) = u;
-        a = make_float4(
-            prim::from_bf16(u16(u.x)), prim::from_bf16(u16(u.x >> 16u)),
-            prim::from_bf16(u16(u.y)), prim::from_bf16(u16(u.y >> 16u)));
-        b = make_float4(
-            prim::from_bf16(u16(u.z)), prim::from_bf16(u16(u.z >> 16u)),
-            prim::from_bf16(u16(u.w)), prim::from_bf16(u16(u.w >> 16u)));
-    } else {
-        float4* f = reinterpret_cast<float4*>(static_cast<float*>(p) + o);
-        f[0] = a;
-        f[1] = b;
-    }
+    hc_st8(p, o, bf16, a, b);
+    if (bf16) prim::unpack_bf16x8(prim::pack_bf16x8(a, b), a, b);
 }
 
 TESSERA_FN float hc_sigmoid(float x) {
@@ -180,7 +161,7 @@ template <bool GATED>
 TESSERA_FN void hc_post_norm_body(
     const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,
     const void* __restrict__ gain, const void* __restrict__ y2, const void* __restrict__ gate,
-    void* __restrict__ hn, void* __restrict__ hyper_next,
+    void* __restrict__ hn, void* __restrict__ hyper_next, void* __restrict__ xq,
     u32 rows, u32 hc, u32 hidden, float eps,
     bool h_bf16, bool y_bf16, bool i_bf16, bool g_bf16, bool hn_bf16, bool o_bf16,
     bool y2_bf16, bool g2_bf16) {
@@ -204,7 +185,7 @@ TESSERA_FN void hc_post_norm_body(
     if ((hidden & 7u) == 0u && hidden <= 2560u) {
         u32 c = tid << 3u;
         float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 o1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 o1 = o0, n0 = o0, n1 = o0;
         float s = 0.0f;
         if (c < hidden) {
             float4 h0, h1, y0, y1;
@@ -226,14 +207,18 @@ TESSERA_FN void hc_post_norm_body(
         if (c < hidden) {
             float4 ga, gb;
             hc_ld8(gain, off_g + c, g_bf16, ga, gb);
-            float4 n0 = make_float4(
+            n0 = make_float4(
                 fmaf(o0.x * inv, ga.x, o0.x * inv), fmaf(o0.y * inv, ga.y, o0.y * inv),
                 fmaf(o0.z * inv, ga.z, o0.z * inv), fmaf(o0.w * inv, ga.w, o0.w * inv));
-            float4 n1 = make_float4(
+            n1 = make_float4(
                 fmaf(o1.x * inv, gb.x, o1.x * inv), fmaf(o1.y * inv, gb.y, o1.y * inv),
                 fmaf(o1.z * inv, gb.z, o1.z * inv), fmaf(o1.w * inv, gb.w, o1.w * inv));
-            hc_st8(hn, off_h + c, hn_bf16, n0, n1);
+            hc_st8_round(hn, off_h + c, hn_bf16, n0, n1);
         }
+#if defined(HCP_FOLD)
+        // The matmul's prep, from the values `hn` holds.
+        matmul::mx8_store8(xq, rows, hc * hidden, r, h * hidden + c, c < hidden, n0, n1);
+#endif
         return;
     }
 
@@ -283,21 +268,21 @@ TESSERA_FN void hc_post_norm_body(
     extern "C" __global__ HCP_NORM_BOUNDS void NAME(                                               \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ gain, void* __restrict__ hn, void* __restrict__ hyper_next,       \
-        u32 rows, u32 hc, u32 hidden, float eps, u32 flags) {                                      \
+        void* __restrict__ xq, u32 rows, u32 hc, u32 hidden, float eps, u32 flags) {               \
         (void)flags;                                                                               \
-        hc_post_norm_body<false>(hyper, y, inj, gain, nullptr, nullptr, hn, hyper_next, rows, hc,  \
-                                 hidden, eps, H, Y, I, G, HN, O, false, false);                    \
+        hc_post_norm_body<false>(hyper, y, inj, gain, nullptr, nullptr, hn, hyper_next, xq, rows,  \
+                                 hc, hidden, eps, H, Y, I, G, HN, O, false, false);                \
     }
 
 #define HC_PN_GATED_ENTRY(NAME, H, Y, I, G, HN, O, Y2, G2)                                         \
     extern "C" __global__ HCP_NORM_BOUNDS void NAME(                                               \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ gain, const void* __restrict__ y2, const void* __restrict__ gate, \
-        void* __restrict__ hn, void* __restrict__ hyper_next, u32 rows, u32 hc, u32 hidden,        \
-        float eps, u32 flags) {                                                                    \
+        void* __restrict__ hn, void* __restrict__ hyper_next, void* __restrict__ xq, u32 rows,     \
+        u32 hc, u32 hidden, float eps, u32 flags) {                                                \
         (void)flags;                                                                               \
-        hc_post_norm_body<true>(hyper, y, inj, gain, y2, gate, hn, hyper_next, rows, hc, hidden,   \
-                                eps, H, Y, I, G, HN, O, Y2, G2);                                   \
+        hc_post_norm_body<true>(hyper, y, inj, gain, y2, gate, hn, hyper_next, xq, rows, hc,       \
+                                hidden, eps, H, Y, I, G, HN, O, Y2, G2);                           \
     }
 
 HC_POST_ENTRY(cuda_hc_post_f32, false, false, false, false, false, false, false)

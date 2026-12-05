@@ -29,25 +29,13 @@ namespace {
 #define CMX_BLACKWELL 0
 #endif
 #if CMX_BLACKWELL
-#if !defined(X_BF16)
-TESSERA_FN u32 cmx_f4_umax(float4 v) {
-    return max(max(__float_as_uint(v.x) & 0x7FFFFFFFu, __float_as_uint(v.y) & 0x7FFFFFFFu),
-               max(__float_as_uint(v.z) & 0x7FFFFFFFu, __float_as_uint(v.w) & 0x7FFFFFFFu));
-}
-TESSERA_FN u32 cmx_f4_e4m3(float4 v, float inv) {
-    return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv)) | (u32(mma::f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
-}
-#else
+#if defined(X_BF16)
 TESSERA_FN u32 cmx_bf4_e4m3(u32 a, u32 b, float inv) {
     return u32(mma::f2_e4m3x2(__uint_as_float(a << 16u) * inv, __uint_as_float(a & 0xFFFF0000u) * inv))
          | (u32(mma::f2_e4m3x2(__uint_as_float(b << 16u) * inv, __uint_as_float(b & 0xFFFF0000u) * inv)) << 16u);
 }
 TESSERA_FN u32 cmx_bmax_nan(u32 a, u32 b) { u32 r; asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }
 #endif
-TESSERA_FN u32 cmx_pack_sc4(u32 e) {
-    return (e & 0xFFu) | ((__shfl_down_sync(0xFFFFFFFFu, e, 2u) & 0xFFu) << 8u)
-         | ((__shfl_down_sync(0xFFFFFFFFu, e, 4u) & 0xFFu) << 16u) | ((__shfl_down_sync(0xFFFFFFFFu, e, 6u) & 0xFFu) << 24u);
-}
 TESSERA_FN u32 cmx_smem(const void* p) { return static_cast<u32>(__cvta_generic_to_shared(p)); }
 TESSERA_FN void cmx_mbar_init(u64* bar, u32 n) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(cmx_smem(bar)), "r"(n)); }
 TESSERA_FN void cmx_fence_tma_init() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
@@ -85,7 +73,7 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[20], const u32 (*sx_st)[16], cons
         sa[ni] = u32(reinterpret_cast<const u8*>((idx.t & 1u) ? sw1 : sw0)[b_off]);
         cmx_load_fa<SH>(sw0, sw1, w_base, idx.t, fa[ni]);
     }
-    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][prefill_swiz16(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
+    u32 sx_base = cmx_smem(&sx_st[idx.m_base + idx.lb_row][matmul::swiz<16u>(idx.lb_row, C_BASE | idx.lb_half)]), fb[4];
 #pragma unroll
     for (u32 q = 0u; q < QN; q++) {
         cmx_ldm4_off(fb, sx_base + (q << 10u));
@@ -340,18 +328,18 @@ void cuda_mxfp8_prep(const mma::x_t* __restrict__ x, float* __restrict__ out, u3
         v2 = *reinterpret_cast<const float4*>(fp + 8u); v3 = *reinterpret_cast<const float4*>(fp + 12u);
 #endif
     }
-    u32 uam = max(max(cmx_f4_umax(v0), cmx_f4_umax(v1)), max(cmx_f4_umax(v2), cmx_f4_umax(v3)));
+    u32 uam = max(max(mma::umax4(v0), mma::umax4(v1)), max(mma::umax4(v2), mma::umax4(v3)));
     uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
     if (ok) {
         float inv = 1.0f;
         e = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-        q = make_uint4(cmx_f4_e4m3(v0, inv), cmx_f4_e4m3(v1, inv), cmx_f4_e4m3(v2, inv), cmx_f4_e4m3(v3, inv));
+        q = make_uint4(mma::e4m3x4(v0, inv), mma::e4m3x4(v1, inv), mma::e4m3x4(v2, inv), mma::e4m3x4(v3, inv));
     }
 #endif
     u32 s = (pair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u, ns = k >> 6u;
     u32* dst_tile = reinterpret_cast<u32*>(out) + (u64(by) * ns + s) * 2048ull;
-    *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + prefill_swiz16(r_in_128, c16)]) = q;
-    u32 sc4 = cmx_pack_sc4(e);
+    *reinterpret_cast<uint4*>(&dst_tile[(r_in_128 << 4u) + matmul::swiz<16u>(r_in_128, c16)]) = q;
+    u32 sc4 = mma::pack_sc4<2u>(e);
     if (sub8 == 0u) sm_xs[row_in_32] = sc4;
     prim::block_sync();
     if (tid < 8u) {

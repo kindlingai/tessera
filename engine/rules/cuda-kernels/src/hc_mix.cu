@@ -83,15 +83,6 @@ TESSERA_FN uint4 hc_ld_u4_cs(const u16* p) {
 #endif
 }
 
-TESSERA_FN void hc_unpack8(uint4 u, float4& a, float4& b) {
-    a = make_float4(
-        prim::from_bf16(u16(u.x)), prim::from_bf16(u16(u.x >> 16u)),
-        prim::from_bf16(u16(u.y)), prim::from_bf16(u16(u.y >> 16u)));
-    b = make_float4(
-        prim::from_bf16(u16(u.z)), prim::from_bf16(u16(u.z >> 16u)),
-        prim::from_bf16(u16(u.w)), prim::from_bf16(u16(u.w >> 16u)));
-}
-
 TESSERA_FN float hc_dot8(float4 x0, float4 x1, float4 w0, float4 w1, float acc) {
     acc = fmaf(x0.x, w0.x, acc);
     acc = fmaf(x0.y, w0.y, acc);
@@ -105,7 +96,7 @@ TESSERA_FN float hc_dot8(float4 x0, float4 x1, float4 w0, float4 w1, float acc) 
 
 TESSERA_FN void hc_ld_hn8(const void* p, u64 off, bool bf16, float4& a, float4& b) {
     if (bf16) {
-        hc_unpack8(hc_ld_u4_cs(static_cast<const u16*>(p) + off), a, b);
+        prim::unpack_bf16x8(hc_ld_u4_cs(static_cast<const u16*>(p) + off), a, b);
     } else {
         const float* fp = static_cast<const float*>(p) + off;
         a = hc_ld_f4_cs(fp);
@@ -533,7 +524,7 @@ TESSERA_FN float hc_dot8_m1(uint4 w, const void* down_p, u32 i, float acc) {
     float4 x0, x1;
     if constexpr (DOWN_BF16) {
         uint4 xv = __ldg(reinterpret_cast<const uint4*>(static_cast<const u16*>(down_p) + i));
-        hc_unpack8(xv, x0, x1);
+        prim::unpack_bf16x8(xv, x0, x1);
     } else {
         const float* dp = static_cast<const float*>(down_p) + i;
         x0 = __ldg(reinterpret_cast<const float4*>(dp));
@@ -626,7 +617,7 @@ TESSERA_FN void hc_up_mix_dec_body(
         u32 kk = kb + (s << 3u);
         if (kk < k) {
             float4 w0, w1;
-            hc_unpack8(hc_ld_u4_cs(wp + kk), w0, w1);
+            prim::unpack_bf16x8(hc_ld_u4_cs(wp + kk), w0, w1);
 #pragma unroll
             for (u32 r = 0u; r < MR; r++) {
                 if (r < m) {
@@ -635,7 +626,7 @@ TESSERA_FN void hc_up_mix_dec_body(
                     if constexpr (DOWN_BF16) {
                         uint4 xv = __ldg(
                             reinterpret_cast<const uint4*>(static_cast<const u16*>(down_p) + doff));
-                        hc_unpack8(xv, x0, x1);
+                        prim::unpack_bf16x8(xv, x0, x1);
                     } else {
                         const float* dp = static_cast<const float*>(down_p) + doff;
                         x0 = __ldg(reinterpret_cast<const float4*>(dp));

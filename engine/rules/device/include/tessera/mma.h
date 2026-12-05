@@ -18,6 +18,11 @@ TESSERA_FN void load4(const float* p, float v[4]) {
 
 #if defined(TESSERA_CUDA)
 
+// Native MX Tensor-Core paths take E4M3 weight codes only.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && !defined(W_I8)
+#define TESSERA_MX_NATIVE 1
+#endif
+
 template <bool EVICT = false>
 TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -80,6 +85,41 @@ TESSERA_FN float e4m3_to_f32(u32 byte) {
     return e4m3x2_to_f32x2(byte & 0xFFu).x;
 }
 
+// Two signed bytes as f16x2, exact for every byte.
+TESSERA_FN u32 i8x2_to_f16x2(u16 q) {
+    // 0x64XX is 1024 + XX: flipped bytes give 1152 + value.
+    u32 h, out;
+    asm("prmt.b32 %0, %1, %2, 0x5140;" : "=r"(h) : "r"(u32(q) ^ 0x8080u), "r"(0x64646464u));
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(h), "r"(0x64806480u));
+    return out;
+}
+
+// Two weight codes as f16x2: E4M3, or `W_I8` bytes.
+TESSERA_FN u32 w8x2_to_f16x2(u16 q) {
+#if defined(W_I8)
+    return i8x2_to_f16x2(q);
+#else
+    return e4m3x2_to_f16x2(q);
+#endif
+}
+
+// Two weight codes as floats.
+TESSERA_FN float2 w8x2_to_f32x2(u32 packed) {
+#if defined(W_I8)
+    u32 v = packed ^ 0x8080u;
+    const float bias = 8388736.0f;
+    return make_float2(__uint_as_float(0x4B000000u | (v & 0xFFu)) - bias,
+                       __uint_as_float(0x4B000000u | ((v >> 8u) & 0xFFu)) - bias);
+#else
+    return e4m3x2_to_f32x2(packed);
+#endif
+}
+
+// One weight code as a float.
+TESSERA_FN float w8_to_f32(u32 byte) {
+    return w8x2_to_f32x2(byte & 0xFFu).x;
+}
+
 TESSERA_FN u16 f32_to_bf16(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u16 out;
@@ -125,6 +165,33 @@ TESSERA_FN u16 f2_e4m3x2(float a, float b) {
         : "=h"(r)
         : "f"(a), "f"(b));
     return r;
+}
+
+// The largest magnitude's bits. NaN sorts above infinity.
+TESSERA_FN u32 umax4(float4 v) {
+    return max(max(__float_as_uint(v.x) & 0x7FFFFFFFu, __float_as_uint(v.y) & 0x7FFFFFFFu),
+               max(__float_as_uint(v.z) & 0x7FFFFFFFu, __float_as_uint(v.w) & 0x7FFFFFFFu));
+}
+
+TESSERA_FN u32 e4m3x4(float4 v, float inv) {
+    return u32(f2_e4m3x2(v.x * inv, v.y * inv)) | (u32(f2_e4m3x2(v.z * inv, v.w * inv)) << 16u);
+}
+
+// Scale bytes from lanes 0, `STEP`, 2x and 3x down.
+template <u32 STEP> TESSERA_FN u32 pack_sc4(u32 e) {
+    return (e & 0xFFu) | ((__shfl_down_sync(0xFFFFFFFFu, e, STEP) & 0xFFu) << 8u)
+         | ((__shfl_down_sync(0xFFFFFFFFu, e, 2u * STEP) & 0xFFu) << 16u)
+         | ((__shfl_down_sync(0xFFFFFFFFu, e, 3u * STEP) & 0xFFu) << 24u);
+}
+
+// Eight E4M3 codes. Four lanes share one group scale.
+TESSERA_FN uint2 mx8_quant8(float4 a, float4 b, u32& e) {
+    u32 m = max(umax4(a), umax4(b));
+    m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 1u));
+    m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 2u));
+    float inv = 1.0f;
+    e = m > 0x7F800000u ? 0xFFu : mx_scale(__uint_as_float(m), inv);
+    return make_uint2(e4m3x4(a, inv), e4m3x4(b, inv));
 }
 
 TESSERA_FN void mma_mx8(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb) {

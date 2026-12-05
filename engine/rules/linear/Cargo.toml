@@ -20,8 +20,11 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]
-tessera-run-device = { workspace = true }
+tessera-cuda-kernels = { workspace = true }
+tessera-cuda-linear = { workspace = true }
+tessera-device-linear = { workspace = true }
 tessera-testkit = { workspace = true }
+tessera-run-device = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-run = { workspace = true }

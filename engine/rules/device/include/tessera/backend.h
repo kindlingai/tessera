@@ -293,6 +293,17 @@ TESSERA_FN float round_bf16(float x) {
     return from_bf16(to_bf16(x));
 }
 
+TESSERA_FN uint4 pack_bf16x8(float4 a, float4 b) {
+    return make_uint4(to_bf16x2(a.x, a.y), to_bf16x2(a.z, a.w), to_bf16x2(b.x, b.y), to_bf16x2(b.z, b.w));
+}
+
+TESSERA_FN void unpack_bf16x8(uint4 pk, float4& a, float4& b) {
+    a = make_float4(from_bits(pk.x << 16), from_bits(pk.x & 0xFFFF0000u),
+                    from_bits(pk.y << 16), from_bits(pk.y & 0xFFFF0000u));
+    b = make_float4(from_bits(pk.z << 16), from_bits(pk.z & 0xFFFF0000u),
+                    from_bits(pk.w << 16), from_bits(pk.w & 0xFFFF0000u));
+}
+
 // `x` within the finite FP16 range. NaN stays NaN.
 TESSERA_FN float clamp_fp16(float x) {
     return x > 65504.0f ? 65504.0f : (x < -65504.0f ? -65504.0f : x);
@@ -442,6 +453,26 @@ TESSERA_FN float4 from_e4m3x4(u32 p) {
 #else
     return make_float4(from_e4m3(static_cast<u8>(p)), from_e4m3(static_cast<u8>(p >> 8)),
                        from_e4m3(static_cast<u8>(p >> 16)), from_e4m3(static_cast<u8>(p >> 24)));
+#endif
+}
+
+// Widens four signed bytes into four floats.
+TESSERA_FN float4 from_i8x4(u32 p) {
+    // Each byte, sign bit flipped, joins the mantissa of 2^23.
+    u32 v = p ^ 0x80808080u;
+    const float bias = 8388736.0f;
+    return make_float4(from_bits(0x4B000000u | (v & 0xFFu)) - bias,
+                       from_bits(0x4B000000u | ((v >> 8) & 0xFFu)) - bias,
+                       from_bits(0x4B000000u | ((v >> 16) & 0xFFu)) - bias,
+                       from_bits(0x4B000000u | (v >> 24)) - bias);
+}
+
+// Widens four weight codes: E4M3, or signed bytes under `W_I8`.
+TESSERA_FN float4 from_w8x4(u32 p) {
+#if defined(W_I8)
+    return from_i8x4(p);
+#else
+    return from_e4m3x4(p);
 #endif
 }
 
