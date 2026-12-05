@@ -24,6 +24,8 @@ fn cases_match() {
             "fast_top_k",
             "rocm_gate",
             "rocm_route",
+            "shared_down_scaled_cuda",
+            "shared_swiglu_cuda",
         ],
     );
 }
