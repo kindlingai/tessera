@@ -1,0 +1,265 @@
+// Exact BF16 head argmax, screened by an INT4_G32 copy.
+
+#include <tessera/1/core>
+#include <tessera/1/mma>
+
+using namespace tessera;
+
+#if defined(TESSERA_CUDA)
+
+namespace {
+
+constexpr u32 DH_THREADS = DH_WARPS * 32u;
+constexpr u32 DH_FIN_THREADS = DH_FIN_WARPS * 32u;
+constexpr u32 DH_HEAD = 16u;
+// Rows share one `u32` candidate mask.
+constexpr u32 DH_MASK = 32u;
+constexpr float DH_MIN_SCALE = 1.0f / 4194304.0f;
+
+TESSERA_FN float dh_neg_inf() { return __uint_as_float(0xff800000u); }
+
+TESSERA_FN float dh_warp_sum(float v) {
+    for (u32 d = 16u; d > 0u; d >>= 1u) v += __shfl_xor_sync(0xffffffffu, v, d);
+    return v;
+}
+
+TESSERA_FN void dh_better(float v, u32 i, float& bv, u32& bi) {
+    if (v > bv || (v == bv && i < bi)) {
+        bv = v;
+        bi = i;
+    }
+}
+
+// Folds (value, index) pairs across the warp, then the block.
+template <u32 WARPS>
+TESSERA_FN void dh_block_best(float& bv, u32& bi, float* sv, u32* si) {
+    for (u32 d = 16u; d > 0u; d >>= 1u) {
+        float ov = __shfl_xor_sync(0xffffffffu, bv, d);
+        u32 oi = __shfl_xor_sync(0xffffffffu, bi, d);
+        dh_better(ov, oi, bv, bi);
+    }
+    u32 warp = threadIdx.x >> 5u;
+    if ((threadIdx.x & 31u) == 0u) sv[warp] = bv, si[warp] = bi;
+    prim::block_sync();
+    for (u32 j = 0u; j < WARPS; j++) dh_better(sv[j], si[j], bv, bi);
+}
+
+// Eight inputs from element `at`.
+TESSERA_FN void dh_x8(const u8* x, u32 x_bf16, u64 at, float (&v)[8]) {
+    if (x_bf16 != 0u) {
+        uint4 q = __ldg(reinterpret_cast<const uint4*>(x + at * 2u));
+        u32 w[4] = {q.x, q.y, q.z, q.w};
+        for (u32 j = 0u; j < 4u; j++) {
+            v[2u * j] = __uint_as_float(w[j] << 16u);
+            v[2u * j + 1u] = __uint_as_float(w[j] & 0xffff0000u);
+        }
+    } else {
+        float4 a = __ldg(reinterpret_cast<const float4*>(x + at * 4u));
+        float4 b = __ldg(reinterpret_cast<const float4*>(x + at * 4u + 16u));
+        v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w;
+        v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+    }
+}
+
+// Exact BF16 dots of weight row `i` with each input.
+TESSERA_FN void dh_exact(
+    const u8* w, const u8* x, u32 x_bf16, u32 rows, u32 k, u32 i, float (&acc)[DH_ROWS]) {
+    const u16* wr = reinterpret_cast<const u16*>(w + DH_HEAD) + u64(i) * k;
+#pragma unroll
+    for (u32 r = 0u; r < DH_ROWS; r++) acc[r] = 0.0f;
+    for (u32 c0 = (threadIdx.x & 31u) * 8u; c0 < k; c0 += 256u * DH_UNROLL) {
+        uint4 q[DH_UNROLL];
+#pragma unroll
+        for (u32 c = 0u; c < DH_UNROLL; c++) {
+            if (c0 + c * 256u < k) q[c] = __ldg(reinterpret_cast<const uint4*>(wr + c0 + c * 256u));
+        }
+#pragma unroll
+        for (u32 c = 0u; c < DH_UNROLL; c++) {
+            u32 e = c0 + c * 256u;
+            if (e >= k) break;
+            u32 ws[4] = {q[c].x, q[c].y, q[c].z, q[c].w};
+#pragma unroll
+            for (u32 r = 0u; r < DH_ROWS; r++) {
+                if (r >= rows) break;
+                float xv[8];
+                dh_x8(x, x_bf16, u64(r) * k + e, xv);
+#pragma unroll
+                for (u32 j = 0u; j < 4u; j++) {
+                    acc[r] = fmaf(__uint_as_float(ws[j] << 16u), xv[2u * j], acc[r]);
+                    acc[r] = fmaf(__uint_as_float(ws[j] & 0xffff0000u), xv[2u * j + 1u], acc[r]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (u32 r = 0u; r < DH_ROWS; r++) acc[r] = dh_warp_sum(acc[r]);
+}
+
+}  // namespace
+
+// Screen: INT4 logits plus bounds, and each tile's best floor.
+extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
+    const u8* x, const u8* w, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16, float step, float slack) {
+    extern __shared__ float xn[];
+    __shared__ float floors[DH_MASK * DH_WARPS];
+    __shared__ u32 floor_at[DH_MASK * DH_WARPS];
+    u32 groups = k >> 5u;
+    for (u32 t = threadIdx.x; t < rows * groups; t += DH_THREADS) {
+        float xv[8], ss = 0.0f;
+        for (u32 h = 0u; h < 4u; h++) {
+            dh_x8(x, x_bf16, u64(t) * 32u + h * 8u, xv);
+#pragma unroll
+            for (u32 j = 0u; j < 8u; j++) ss = fmaf(xv[j], xv[j], ss);
+        }
+        xn[t] = sqrtf(ss);
+    }
+    for (u32 t = threadIdx.x; t < DH_MASK * DH_WARPS; t += DH_THREADS) floors[t] = dh_neg_inf(), floor_at[t] = n;
+    prim::block_sync();
+    // Per 256 elements: 128 code bytes, 8 scales, 8 errors.
+    const u8* recs = w + DH_HEAD + u64(n) * k * 2u;
+    u32 chunks = k >> 8u;
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 last = min((blockIdx.x + 1u) * DH_TILE, n);
+    // Each warp takes DH_VROWS weight rows over one input load.
+    for (u32 i0 = blockIdx.x * DH_TILE + warp * DH_VROWS; i0 < last; i0 += DH_WARPS * DH_VROWS) {
+        for (u32 r0 = 0u; r0 < rows; r0 += DH_ROWS) {
+            float acc[DH_VROWS][DH_ROWS] = {}, bnd[DH_VROWS][DH_ROWS] = {};
+            for (u32 c0 = lane * 8u; c0 < k; c0 += 256u * DH_UNROLL) {
+                u32 word[DH_VROWS][DH_UNROLL], half[DH_VROWS][DH_UNROLL], err[DH_VROWS][DH_UNROLL];
+#pragma unroll
+                for (u32 v = 0u; v < DH_VROWS; v++) {
+#pragma unroll
+                    for (u32 c = 0u; c < DH_UNROLL; c++) {
+                        u32 ch = (c0 >> 8u) + c;
+                        if (ch >= chunks) break;
+                        const u8* rec = recs + (u64(min(i0 + v, last - 1u)) * chunks + ch) * 152u;
+                        word[v][c] = __ldg(reinterpret_cast<const u32*>(rec + lane * 4u));
+                        half[v][c] = __ldg(reinterpret_cast<const u16*>(rec + 128u) + (lane >> 2u));
+                        err[v][c] = (lane & 3u) == 0u ? __ldg(rec + 144u + (lane >> 2u)) : 0u;
+                    }
+                }
+#pragma unroll
+                for (u32 c = 0u; c < DH_UNROLL; c++) {
+                    u32 e = c0 + c * 256u;
+                    if (e >= k) break;
+#pragma unroll
+                    for (u32 r = 0u; r < DH_ROWS; r++) {
+                        if (r0 + r >= rows) break;
+                        float xv[8];
+                        dh_x8(x, x_bf16, u64(r0 + r) * k + e, xv);
+                        float norm = (lane & 3u) == 0u ? xn[(r0 + r) * groups + (e >> 5u)] : 0.0f;
+#pragma unroll
+                        for (u32 v = 0u; v < DH_VROWS; v++) {
+                            float s = mma::f16_to_f32(half[v][c]), d = 0.0f;
+                            float unit = fmaxf(fabsf(s), DH_MIN_SCALE) * fmaf(float(err[v][c]), step, slack);
+#pragma unroll
+                            for (u32 j = 0u; j < 8u; j++) {
+                                d = fmaf(float(int((word[v][c] >> (4u * j)) & 15u) - 8), xv[j], d);
+                            }
+                            acc[v][r] = fmaf(s, d, acc[v][r]);
+                            bnd[v][r] = fmaf(unit, norm, bnd[v][r]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (u32 v = 0u; v < DH_VROWS; v++) {
+#pragma unroll
+                for (u32 r = 0u; r < DH_ROWS; r++) {
+                    if (r0 + r >= rows || i0 + v >= last) break;
+                    float a = dh_warp_sum(acc[v][r]), b = dh_warp_sum(bnd[v][r]);
+                    if (lane != 0u) continue;
+                    out[u64(r0 + r) * n + i0 + v] = __float_as_uint(a + b);
+                    u32 at = warp * DH_MASK + r0 + r;
+                    dh_better(a - b, i0 + v, floors[at], floor_at[at]);
+                }
+            }
+        }
+    }
+    prim::block_sync();
+    if (threadIdx.x < rows) {
+        float f = dh_neg_inf();
+        u32 fi = n;
+        for (u32 j = threadIdx.x; j < DH_WARPS * DH_MASK; j += DH_MASK) dh_better(floors[j], floor_at[j], f, fi);
+        u64 at = u64(rows) * n + (u64(threadIdx.x) * gridDim.x + blockIdx.x) * 2u;
+        out[at] = __float_as_uint(f);
+        out[at + 1u] = fi;
+    }
+}
+
+// Rescore: exact BF16 logits of candidates, best pair per tile.
+extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
+    const u8* x, const u8* w, const u32* screen, const u32* floors, u32* pairs, u32 rows, u32 n,
+    u32 k, u32 x_bf16) {
+    __shared__ float sv[DH_MASK * DH_WARPS];
+    __shared__ u32 si[DH_MASK * DH_WARPS];
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 last = min((blockIdx.x + 1u) * DH_TILE, n);
+    float* bv = sv + warp * DH_MASK;
+    u32* bi = si + warp * DH_MASK;
+    bv[lane] = dh_neg_inf(), bi[lane] = n;
+    __syncwarp();
+    u64 xr = u64(k) * (x_bf16 != 0u ? 2u : 4u);
+    for (u32 g = blockIdx.x * DH_TILE + warp * 32u; g < last; g += DH_WARPS * 32u) {
+        u32 want = 0u;
+        for (u32 r = 0u; r < rows; r++) {
+            float u = g + lane < last ? __uint_as_float(screen[u64(r) * n + g + lane]) : dh_neg_inf();
+            want |= u32(u >= __uint_as_float(floors[r])) << r;
+        }
+        for (u32 any = __ballot_sync(0xffffffffu, want != 0u); any != 0u; any &= any - 1u) {
+            u32 j = __ffs(any) - 1u;
+            u32 rmask = __shfl_sync(0xffffffffu, want, j);
+            for (u32 r0 = 0u; r0 < rows && (rmask >> r0) != 0u; r0 += DH_ROWS) {
+                float acc[DH_ROWS];
+                dh_exact(w, x + r0 * xr, x_bf16, min(rows - r0, u32(DH_ROWS)), k, g + j, acc);
+                for (u32 r = 0u; r < DH_ROWS && lane == 0u; r++) {
+                    if ((rmask >> (r0 + r)) & 1u) dh_better(acc[r], g + j, bv[r0 + r], bi[r0 + r]);
+                }
+            }
+        }
+    }
+    prim::block_sync();
+    if (threadIdx.x < rows) {
+        float v = dh_neg_inf();
+        u32 b = n;
+        for (u32 j = threadIdx.x; j < DH_WARPS * DH_MASK; j += DH_MASK) dh_better(sv[j], si[j], v, b);
+        u64 at = (u64(threadIdx.x) * gridDim.x + blockIdx.x) * 2u;
+        pairs[at] = __float_as_uint(v);
+        pairs[at + 1u] = b;
+    }
+}
+
+// Fold: each row's best pair, as value or index.
+extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_fold(
+    const u32* pairs, u32* out, u32 rows, u32 n, u32 tiles, u32 skip, u32 values) {
+    __shared__ float sv[DH_FIN_WARPS];
+    __shared__ u32 si[DH_FIN_WARPS];
+    u32 r = blockIdx.x;
+    float bv = dh_neg_inf();
+    u32 bi = n;
+    const u32* p = pairs + skip + u64(r) * tiles * 2u;
+    for (u32 t = threadIdx.x; t < tiles; t += DH_FIN_THREADS) {
+        dh_better(__uint_as_float(p[2u * t]), p[2u * t + 1u], bv, bi);
+    }
+    dh_block_best<DH_FIN_WARPS>(bv, bi, sv, si);
+    if (threadIdx.x == 0u) out[r] = values != 0u ? __float_as_uint(bv) : bi;
+}
+
+// Logits: exact BF16 logits of every row, one warp each.
+extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_logits(
+    const u8* x, const u8* w, u8* y, u32 rows, u32 n, u32 k, u32 x_bf16, u32 y_bf16) {
+    u32 i = blockIdx.x * DH_WARPS + (threadIdx.x >> 5u);
+    if (i >= n) return;
+    for (u32 r0 = 0u; r0 < rows; r0 += DH_ROWS) {
+        float acc[DH_ROWS];
+        u64 at = u64(r0) * k * (x_bf16 != 0u ? 2u : 4u);
+        dh_exact(w, x + at, x_bf16, min(rows - r0, u32(DH_ROWS)), k, i, acc);
+        for (u32 r = 0u; r < DH_ROWS && r0 + r < rows && (threadIdx.x & 31u) == 0u; r++) {
+            u64 at = u64(r0 + r) * n + i;
+            if (y_bf16 != 0u) reinterpret_cast<u16*>(y)[at] = prim::to_bf16(acc[r]);
+            else reinterpret_cast<float*>(y)[at] = acc[r];
+        }
+    }
+}
+
+#endif

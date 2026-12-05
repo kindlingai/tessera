@@ -2284,6 +2284,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
+ "tessera-mem",
  "tessera-rocm-kernels",
  "tessera-run",
  "tessera-run-device",
