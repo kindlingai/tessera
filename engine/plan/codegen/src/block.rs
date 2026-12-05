@@ -8,6 +8,7 @@ use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, kernel};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, Nibble, Scale};
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
+use tessera_mem::screen::Int4Bf16;
 
 /// A code, typed for kernel text.
 pub trait LoadCode: Encode {
@@ -270,6 +271,26 @@ impl Load for MlaInt4NoPe {
 }
 
 form!(MlaInt4NoPe);
+
+/// Element `i` of an `int4_g32_bf16` buffer, from its BF16 plane.
+#[helper("form_screened")]
+fn screened_elem(p: Buf<U8>, i: u64) -> f32 {
+    f32::from_bits((p + 16u64 + i * 2u64).half(0) << 16)
+}
+
+impl Load for Int4Bf16 {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_screened({name}, {index})")
+    }
+    fn header(&self) -> Vec<Helper> {
+        vec![screened_elem_ir()]
+    }
+}
+
+form!(Int4Bf16);
 
 macro_rules! register_blocks {
     ($(($name:ident, $($rest:tt)*),)*) => {
