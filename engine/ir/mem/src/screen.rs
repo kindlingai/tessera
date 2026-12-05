@@ -117,9 +117,14 @@ impl Form for Int4Bf16 {
         let at = HEAD + 2 * n;
         out[..8].copy_from_slice(&(n as u64).to_le_bytes());
         let (head, records) = out.split_at_mut(at);
+        let mut most = 0.0f32;
         for (dst, &x) in head[HEAD..].as_chunks_mut::<2>().0.iter_mut().zip(data) {
-            *dst = Bf16::from(x).0.to_le_bytes();
+            let b = Bf16::from(x);
+            most = most.max(f32::from(b).abs());
+            *dst = b.0.to_le_bytes();
         }
+        // The largest BF16 magnitude bounds the dots' partial sums.
+        head[8..12].copy_from_slice(&most.to_le_bytes());
         let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
         let per = n.div_ceil(RECORD).div_ceil(threads).max(1);
         std::thread::scope(|scope| {
