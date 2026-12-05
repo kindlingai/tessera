@@ -255,15 +255,15 @@ impl Engine {
         picks: &[u32],
         (head, peek): (Head, bool),
         first: &[Role],
-        taps: bool,
+        (taps, screen): (bool, bool),
     ) -> Result<(Vec<Slot>, Option<TapsBuf>), Error> {
-        let width = if taps {
-            self.taps.ok_or(Error::Taps)?
-        } else {
+        let width = if !taps {
             0
+        } else {
+            self.taps.ok_or(Error::Taps)?
         };
         let roles = [first, &[Role::Taps][..taps as usize]].concat();
-        let wants = Wants::roles(&self.graph, self.full, &roles);
+        let wants = Wants::roles(&self.graph, self.full, &roles).screen_if(screen);
         // Outputs come in the entry's order.
         let order = &self.graph.entries[self.full].outputs;
         let wanted = order.iter().filter(|o| roles.contains(&o.role));
@@ -273,10 +273,46 @@ impl Engine {
         let buf = taps
             .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
             .transpose()?;
-        Ok((
-            places[..first.len()].iter().map(|&i| outputs[i]).collect(),
-            buf,
-        ))
+        let out = places[..first.len()].iter().map(|&i| outputs[i]).collect();
+        Ok((out, buf))
+    }
+
+    /// Whether single-rank device sampling can use a screened head.
+    fn screened(&mut self, rows: usize) -> bool {
+        let Some(vocab) = self.vocab else {
+            return false;
+        };
+        self.control.is_none()
+            && Wants::has_screen(&self.graph, self.full, &self.device.pins)
+            && self.runner.can_screen_rows(rows, vocab)
+    }
+
+    /// Whether the runner draws sampled tokens on the device.
+    pub(crate) fn can_sample_rows(&self) -> bool {
+        self.vocab.is_some() && self.runner.can_sample_rows()
+    }
+
+    /// Draws each row's last token on the device.
+    pub(crate) fn last_sampled(
+        &mut self,
+        rows: &[Row],
+        params: &[tessera_run::SampleRow],
+    ) -> Result<Vec<u32>, Error> {
+        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
+        let full = Wants::role(&self.graph, self.full, Role::Logits);
+        let screen = picks.len() <= 32
+            && params.iter().all(|p| p.temp.is_finite())
+            && self.screened(picks.len());
+        let out = self.run(rows, &picks, Head::Full(None), full.screen_if(screen))?[0];
+        let ids = match self.runner.sample_rows(out, vocab, params)? {
+            Some(ids) => ids,
+            None => {
+                let mut logits = self.read_floats(out, picks.len() * vocab)?;
+                crate::sample::host_draws(&mut logits, vocab, params)
+            }
+        };
+        self.report();
+        Ok(ids)
     }
 
     /// Wraps a tap output slot on device or host.
@@ -839,7 +875,8 @@ impl Hooks for Engine {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
+        let peek = self.stateful;
+        let full = || (Head::Full(None), peek);
         let all: Vec<u32> = (0..rows.len() as u32).collect();
         if picks.iter().all(|p| *p == Pick::Top) {
             let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, peek)?;
@@ -847,13 +884,25 @@ impl Hooks for Engine {
         }
         // Greedy and drawn rows stay on device. Host rows download.
         let host = picks.iter().all(|p| *p == Pick::Host);
-        if host || !crate::pick::top_of_logits(&self.graph, self.full) {
+        if let Some(reqs) = Pick::all_verify(picks)
+            && self.screened(reqs.len())
+        {
+            let vocab = self.vocab.ok_or(Error::Scores)?;
+            let (out, taps) = self.tapped(rows, &all, full(), &[Role::Logits], (true, true))?;
+            let res = match self.runner.verify_rows(out[0], vocab, &reqs)? {
+                Some(drawn) => VerifyOut::from_all(vocab, picks, drawn),
+                None => VerifyOut::Logits(self.read_floats(out[0], all.len() * vocab)?, vocab),
+            };
+            self.report();
+            return Ok((res, taps.expect("taps")));
+        }
+        if host || !Wants::top_of_logits(&self.graph, self.full) {
             let (logits, vocab, taps) = self.logits_local(rows, &all, true, peek)?;
-            let out = VerifyOut::Logits(logits, vocab);
-            return Ok((out, taps.expect("taps were asked for")));
+            return Ok((VerifyOut::Logits(logits, vocab), taps.expect("taps")));
         }
         let vocab = self.vocab.ok_or(Error::Scores)?;
-        let (out, taps) = self.tapped(rows, &all, head, &[Role::Tokens, Role::Logits], true)?;
+        let roles = [Role::Tokens, Role::Logits];
+        let (out, taps) = self.tapped(rows, &all, full(), &roles, (true, false))?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(rows.len());
         let slot = out[1];
@@ -864,7 +913,7 @@ impl Hooks for Engine {
         let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
         self.report();
         let out = VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn);
-        Ok((out, taps.expect("taps were asked for")))
+        Ok((out, taps.expect("taps")))
     }
 
     fn prefill_pick(
@@ -876,8 +925,9 @@ impl Hooks for Engine {
             return self.step_taps_last(rows);
         }
         let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
-        let (out, taps) =
-            self.tapped(rows, &[0], (Head::Full(None), false), &[Role::Logits], true)?;
+        let screen = param.temp.is_finite() && self.screened(1);
+        let head = (Head::Full(None), false);
+        let (out, taps) = self.tapped(rows, &[0], head, &[Role::Logits], (true, screen))?;
         let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
             Some(ids) => ids[0],
             None => {
@@ -886,7 +936,7 @@ impl Hooks for Engine {
             }
         };
         self.report();
-        Ok((anchor, taps.expect("taps were asked for")))
+        Ok((anchor, taps.expect("taps")))
     }
 
     fn logits_local(
@@ -896,9 +946,8 @@ impl Hooks for Engine {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
-        let vocab = self.vocab.ok_or(Error::Scores)?;
-        let (out, taps) =
-            self.tapped(rows, picks, (Head::Full(None), peek), &[Role::Logits], taps)?;
+        let (vocab, head) = (self.vocab.ok_or(Error::Scores)?, (Head::Full(None), peek));
+        let (out, taps) = self.tapped(rows, picks, head, &[Role::Logits], (taps, false))?;
         let logits = self.read_floats(out[0], picks.len() * vocab)?;
         self.report();
         Ok((logits, vocab, taps))
@@ -912,7 +961,7 @@ impl Hooks for Engine {
         taps: bool,
         peek: bool,
     ) -> Result<(Vec<u32>, Option<TapsBuf>), Error> {
-        let (out, taps) = self.tapped(rows, picks, (head, peek), &[Role::Tokens], taps)?;
+        let (out, taps) = self.tapped(rows, picks, (head, peek), &[Role::Tokens], (taps, false))?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(picks.len());
         self.report();
@@ -935,33 +984,5 @@ impl Hooks for Engine {
         let (mut row, _, taps) = self.logits_local(rows, &last, taps, false)?;
         let mut sampler = Sampler::new(Sampling::default());
         Ok((sampler.draw_row(&mut row, Some(&rules.0), &rules.1), taps))
-    }
-}
-
-impl Engine {
-    /// Whether the runner draws sampled tokens on the device.
-    pub(crate) fn can_sample_rows(&self) -> bool {
-        self.vocab.is_some() && self.runner.can_sample_rows()
-    }
-
-    /// Draws each row's last token on the device.
-    pub(crate) fn last_sampled(
-        &mut self,
-        rows: &[Row],
-        params: &[tessera_run::SampleRow],
-    ) -> Result<Vec<u32>, Error> {
-        let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
-        let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let out = self.run(rows, &picks, Head::Full(None), wants)?[0];
-        let ids = match self.runner.sample_rows(out, vocab, params)? {
-            Some(ids) => ids,
-            // Packed logits draw on the host, with the same units.
-            None => {
-                let mut logits = self.read_floats(out, picks.len() * vocab)?;
-                crate::sample::host_draws(&mut logits, vocab, params)
-            }
-        };
-        self.report();
-        Ok(ids)
     }
 }

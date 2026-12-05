@@ -1,5 +1,8 @@
 //! On-GPU top-k/top-p/min-p/temperature sampler for F32 logits.
 
+mod screened;
+pub use screened::ScreenedHead;
+
 use crate::Error;
 use crate::device::{Device, DeviceBuffer, cached_source};
 use crate::launch::{KernelArgs, Launch, launch_grid};
@@ -121,6 +124,7 @@ pub struct DeviceSampler<D: Device> {
     verify: Option<D::Kernel>,
     params: Option<DeviceBuffer<D>>,
     out: Option<DeviceBuffer<D>>,
+    screened: Option<screened::Screened<D>>,
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
@@ -140,6 +144,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             verify: None,
             params: None,
             out: None,
+            screened: None,
         })
     }
 

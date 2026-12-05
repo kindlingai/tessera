@@ -2,30 +2,9 @@
 
 use crate::{Allowed, Engine, Error, Head, Row};
 use std::ops::Range;
-use tessera_graph::{DimExpr, Graph, Op, Role, Select, View};
+use tessera_graph::Role;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Slot, Wants};
-
-/// Whether `entry`'s token output is its logits' top 1.
-pub(crate) fn top_of_logits(graph: &Graph, entry: usize) -> bool {
-    let outputs = &graph.entries[entry].outputs;
-    // One output per role, so the plan wants just these.
-    let of = |role| {
-        let all: Vec<_> = outputs.iter().filter(|o| o.role == role).collect();
-        (all.len() == 1).then(|| all[0].node)
-    };
-    let (Some(mut at), Some(logits)) = (of(Role::Tokens), of(Role::Logits)) else {
-        return false;
-    };
-    while let Op::View(View::Reshape(_)) = graph.node(at).op {
-        at = graph.node(at).args[0];
-    }
-    let top = graph.node(at);
-    let Op::Select(Select::TopK { k }) = &top.op else {
-        return false;
-    };
-    *k == DimExpr::Const(1) && top.args == [logits]
-}
 
 impl Engine {
     /// Guided picks without a mask port, from device ids first.
@@ -119,7 +98,7 @@ impl Engine {
         let raw = runner.base().validate(plan, 0).is_ok()
             && plan.steps.iter().all(|s| s.kernel.resident().is_none());
         // A failed install falls back to host picks.
-        Ok(wide && raw && top_of_logits(graph, full) && runner.replan(plan).is_ok())
+        Ok(wide && raw && Wants::top_of_logits(graph, full) && runner.replan(plan).is_ok())
     }
 
     /// The place of `role` among the entry's `roles` outputs.
