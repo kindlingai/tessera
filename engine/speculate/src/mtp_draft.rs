@@ -215,6 +215,11 @@ impl MtpDrafter {
         self.core.plans.hits
     }
 
+    /// Whether the active plan runs a step on `lane`.
+    pub fn has_lane(&self, lane: u8) -> bool {
+        self.core.runner.plan().steps.iter().any(|s| s.lane == lane)
+    }
+
     /// Takes the accumulated kernel profile from the MTP drafter.
     pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
         self.core.runner.take_profile()
