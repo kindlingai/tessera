@@ -13,7 +13,7 @@ use std::error::Error;
 use tessera_engine::Linear;
 use tessera_engine::hy4::{
     Config, IndexKind, KflyMeldConfig, KflyMeldMode, PlainLatent, RotatedLatent, VisionConfig,
-    parse_engram_plan, pcg64_odd_multipliers, program, stepper, vision_program,
+    engram_plan, pcg64_odd_multipliers, program, stepper, vision_program,
 };
 use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleTable};
 
@@ -267,7 +267,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let Some(eng) = &cfg.engram else {
         return Ok(None);
     };
-    let plan = parse_engram_plan(ask.json, eng)?;
+    let plan = engram_plan(eng)?;
     let Weights::Streamed(release) = weights else {
         return Err("Hy4 Engram lookup tables need the open release".into());
     };
