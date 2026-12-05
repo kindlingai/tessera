@@ -1,5 +1,6 @@
 //! Tests for fused CUDA decode ReLU^2 MoE.
 
+mod scope;
 use tessera_device::{Backend, flatten_for};
 use tessera_gpukit::backend::{Backend as GpuBackend, picked};
 use tessera_graph::DimName::Rows;
@@ -962,4 +963,7 @@ fn dec_ergo_knobs() {
     );
     assert!(k2gen_mb[0].0.contains("#define R2_DEC_GEN_BLK 2"));
     assert!(k2gen_mb[1].0.contains("#define R2_DEC_GEN_BLK 2"));
+    let f = "trellis_k2_mul1";
+    let d = make_dev(&plat, f, f, true, Compute::Bf16, 1, 0);
+    scope::off(g, 16, 32, &d, "picked_trellis_relu2_decode:max_rows=1", "");
 }

@@ -4,7 +4,6 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -467,11 +466,7 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<Draft> {
         {
             continue;
         }
-        let target = Target {
-            rows: rows as u64,
-            chip: &tree.chip,
-        };
-        let tune = MultiTune::at(&tree.knobs, target);
+        let tune = MultiTune::at(&tree.knobs, crate::plan_target(tree, rows));
         let kernel = Bf16Multi {
             rows,
             count: 2,
@@ -505,11 +500,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let total_n: usize = group.iter().map(|s| s.n).sum();
     let rows = group[0].rows;
     let k = group[0].k;
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = MultiTune::at(&tree.knobs, target);
+    let tune = MultiTune::at(&tree.knobs, crate::plan_target(tree, rows));
     let narrow = total_n <= tune.narrow_max_n() && k >= tune.narrow_min_k();
     if rows == 1 && !narrow && !k.is_multiple_of(256) {
         return None;

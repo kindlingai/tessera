@@ -1,5 +1,6 @@
 //! Lowering and CUDA parity tests for BF16/MXFP8 picked decode kernels.
 
+mod scope;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Port, Role, TensorType};
@@ -513,4 +514,6 @@ fn picked_bf16_evict_knob() {
     assert!(!bf_def_pre.contains("PBF16_DEC_EVICT"));
     assert!(!bf_ev1_pre.contains("PBF16_DEC_EVICT"));
     assert_eq!(bf_ev1_key, bf_def_key);
+    let base = dev_for(cuda, BF16_FORM, BF16_FORM, F32_FORM, &[]);
+    scope::off(g, 2, 16, &base, "cuda_picked_bf16:max_rows=0", "");
 }
