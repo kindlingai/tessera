@@ -174,18 +174,14 @@ fn mxfp8_narrow_lower() {
     }
 }
 
-fn check_parity(
-    settings: &Settings,
-    ns: &[usize],
-    k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    epi: u8,
-    want_kernel: &str,
-) {
+/// Output rows, depth, bf16 input and output, epilogue.
+type Case<'a> = (&'a [usize], usize, bool, bool, u8);
+
+fn check_parity(settings: &Settings, case: Case, want_kernel: &str, form: &str) -> Vec<f32> {
+    let (ns, k, x_bf16, y_bf16, epi) = case;
     let ns_u64: Vec<u64> = ns.iter().map(|&n| n as u64).collect();
     let g = proj_graph(&ns_u64, k as u64, epi);
-    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let mx8 = named(form).expect("weight form");
     let x_form: &'static dyn Stored = if x_bf16 { BF16_FORM } else { F32_FORM };
     let y_form: &'static dyn Stored = if y_bf16 { BF16_FORM } else { F32_FORM };
     let pins = pin_projs(ns.len(), y_form, mx8).pin("forward.in.0", x_form);
@@ -195,7 +191,8 @@ fn check_parity(
             Compute::Bf16
         } else {
             Compute::Exact
-        });
+        })
+        .favoring(want_kernel);
     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower");
     let label = format!("1x{ns:?}x{k} x_bf16={x_bf16} y_bf16={y_bf16}");
     let got = names(&plan);
@@ -211,6 +208,19 @@ fn check_parity(
     let got = gpu_out(plan, settings, &weights.iter().collect::<Vec<_>>(), &[x_t]);
     let tol = if y_bf16 { 0.15 } else { 1e-3 };
     assert_close(&expected, &got, 0.9999, tol, &label);
+    got
+}
+
+/// Both layouts give the same bits and match the reference.
+fn check_layouts(settings: &Settings, case: Case, want: &str) {
+    let (ns, k) = (case.0, case.1);
+    let run = |form| check_parity(settings, case, want, form);
+    let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    assert_eq!(
+        bits(run("mxfp8p")),
+        bits(run("mxfp8")),
+        "1x{ns:?}x{k} planar"
+    );
 }
 
 #[test]
@@ -250,13 +260,9 @@ fn mxfp8_narrow_parity() {
         (64, 4096, false, true, 0),
         (128, 16384, true, true, 0),
     ] {
-        check_parity(
+        check_layouts(
             &settings,
-            &[n],
-            k,
-            x_bf16,
-            y_bf16,
-            epi,
+            (&[n], k, x_bf16, y_bf16, epi),
             "cuda_gemv_mxfp8_narrow",
         );
     }
@@ -266,6 +272,6 @@ fn mxfp8_narrow_parity() {
         (&[512usize, 512][..], 4096usize, true),
         (&[512usize, 512][..], 4096usize, false),
     ] {
-        check_parity(&settings, ns, k, bf16, bf16, 0, "cuda_gemv_mxfp8_multi");
+        check_layouts(&settings, (ns, k, bf16, bf16, 0), "cuda_gemv_mxfp8_multi");
     }
 }

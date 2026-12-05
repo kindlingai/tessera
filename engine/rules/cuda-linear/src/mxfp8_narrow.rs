@@ -67,6 +67,7 @@ tessera_lower::knob_table! {
         self.min_blocks,
         self.load_hint,
         self.unroll,
+        self.form.name(),
     )),
 )]
 struct Mxfp8Gemv {
@@ -119,6 +120,10 @@ fn kernel_source(k: &Mxfp8Gemv) -> Source {
     let mut defs = io_defs(base, k.x_bf16, k.y_bf16, false);
     if k.epi != 0 {
         defs.push(("MN_EPI", usize::from(k.epi)));
+    }
+    // The kernel finds planar scales from `n`.
+    if k.form.name() == "mxfp8p" {
+        defs.push(("MN_PLANAR", 1));
     }
     cuda_source_with(entry, defs)
 }
@@ -198,6 +203,11 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
     })
 }
 
+/// A matmul on MXFP8 weights in either layout.
+fn match_mx8(tree: &Tree, at: T) -> Option<MatmulSite> {
+    match_matmul(tree, at, "mxfp8", 1024).or_else(|| match_matmul(tree, at, "mxfp8p", 1024))
+}
+
 fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
     Target {
         rows: 1,
@@ -208,7 +218,7 @@ fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
-    let site = match_matmul(tree, mat, "mxfp8", 1024)?;
+    let site = match_mx8(tree, mat)?;
     if site.m != 1 || site.n == 0 {
         return None;
     }
@@ -254,14 +264,15 @@ fn feeds_epilogue(tree: &Tree, t: T) -> bool {
 type SiblingGroup = (MatmulSite, Vec<(T, T, usize)>);
 
 fn match_multi_head(tree: &Tree, at: T, warps: usize) -> Option<MatmulSite> {
-    let first = match_matmul(tree, at, "mxfp8", 1024)?;
+    let first = match_mx8(tree, at)?;
     (first.m == 1 && first.n > 0 && first.n.is_multiple_of(warps) && !feeds_epilogue(tree, at))
         .then_some(first)
 }
 
 fn pairable(tree: &Tree, first: &MatmulSite, at: T, t: T, warps: usize) -> Option<MatmulSite> {
-    let s = match_matmul(tree, t, "mxfp8", 1024)?;
+    let s = match_mx8(tree, t)?;
     if s.x_t != first.x_t
+        || s.form.name() != first.form.name()
         || s.m != 1
         || s.k != first.k
         || (s.x_bf16, s.y_bf16) != (first.x_bf16, first.y_bf16)
