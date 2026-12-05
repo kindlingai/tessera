@@ -83,16 +83,13 @@ unsafe impl Sync for MultiSpan {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReadTask {
-    file: *const File,
-    spans: *const Span,
-    buf: *mut u8,
     multi: *const MultiSpan,
     len: usize,
 }
 
-// SAFETY: Shared only while `read_spans` waits for workers.
+// SAFETY: Shared only while `read_multi` waits for workers.
 unsafe impl Send for ReadTask {}
-// SAFETY: Each span writes a disjoint slice of `buf`.
+// SAFETY: Each span writes a disjoint slice of its buffer.
 unsafe impl Sync for ReadTask {}
 
 struct PoolShared {
@@ -160,30 +157,18 @@ impl Drop for WaitGuard<'_> {
 }
 
 pub(crate) fn drain_spans(task: ReadTask, cursor: &AtomicUsize) -> io::Result<()> {
+    // SAFETY: `multi` points to `task.len` valid entries.
+    let multi = unsafe { std::slice::from_raw_parts(task.multi, task.len) };
     loop {
         let i = cursor.fetch_add(1, Ordering::Relaxed);
         if i >= task.len {
             return Ok(());
         }
-        let res = if task.multi.is_null() {
-            // SAFETY: Caller keeps borrowed inputs alive until `active == 0`.
-            let file = unsafe { &*task.file };
-            // SAFETY: `spans` points to `task.len` valid `Span` entries.
-            let spans = unsafe { std::slice::from_raw_parts(task.spans, task.len) };
-            let s = &spans[i];
-            // SAFETY: Spans partition `buf` into non-overlapping slices.
-            let dst = unsafe { std::slice::from_raw_parts_mut(task.buf.add(s.buf_off), s.bytes) };
-            file.read_exact_at(dst, s.at)
-        } else {
-            // SAFETY: `multi` points to `task.len` valid entries.
-            let multi = unsafe { std::slice::from_raw_parts(task.multi, task.len) };
-            let m = &multi[i];
-            // SAFETY: Each entry owns a disjoint buffer slice.
-            let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
-            // SAFETY: Caller keeps table files alive during `read_multi`.
-            unsafe { &*m.file }.read_exact_at(dst, m.at)
-        };
-        if let Err(e) = res {
+        let m = &multi[i];
+        // SAFETY: Each entry owns a disjoint buffer slice.
+        let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
+        // SAFETY: Caller keeps table files alive during `read_multi`.
+        if let Err(e) = unsafe { &*m.file }.read_exact_at(dst, m.at) {
             cursor.store(task.len, Ordering::Relaxed);
             return Err(e);
         }
@@ -292,22 +277,8 @@ impl ReadPool {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn read_spans(&self, file: &File, spans: &[Span], buf: &mut [u8]) -> io::Result<()> {
-        self.run_task(ReadTask {
-            file,
-            spans: spans.as_ptr(),
-            buf: buf.as_mut_ptr(),
-            multi: std::ptr::null(),
-            len: spans.len(),
-        })
-    }
-
     pub(crate) fn read_multi(&self, multi: &[MultiSpan]) -> io::Result<()> {
         self.run_task(ReadTask {
-            file: std::ptr::null(),
-            spans: std::ptr::null(),
-            buf: std::ptr::null_mut(),
             multi: multi.as_ptr(),
             len: multi.len(),
         })
@@ -358,46 +329,71 @@ pub(super) fn read_multi(pool: &mut Option<ReadPool>, spans: &[MultiSpan]) -> io
         .read_multi(spans)
 }
 
-pub(super) enum BgTask {
+pub(super) enum StoreState {
+    Idle(super::PleInner),
     Prefetch(std::thread::JoinHandle<super::PrefetchDone>),
     Warm(std::thread::JoinHandle<super::PleInner>),
+    Empty,
 }
 
-impl super::TableReader {
-    pub(super) fn prepare_warm(&mut self, jobs: &[(u64, usize)]) -> bool {
-        self.misses.clear();
-        self.spans.clear();
-        for &(row_id, _) in jobs {
-            let idx = self.slot_index(row_id);
-            if self.tags[idx] != row_id {
-                self.misses.push((row_id, 0));
-            }
-        }
-        self.build_spans();
-        !self.spans.is_empty()
+impl StoreState {
+    pub(super) fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle(_))
     }
 
-    pub(super) fn finish_warm(&mut self) {
-        if self.spans.is_empty() {
-            return;
+    pub(super) fn take_idle(&mut self) -> super::PleInner {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Idle(inner) => inner,
+            Self::Prefetch(h) => h.join().expect("ple prefetch").rollback(),
+            Self::Warm(h) => h.join().expect("ple warm"),
+            Self::Empty => unreachable!("ple state empty"),
         }
-        let rb = self.disk_bytes as u64;
-        for s in &self.spans {
-            let sp = &s.span;
-            let r0 = self.misses[sp.start].0;
-            let mut prev_cached = u64::MAX;
-            for k in sp.start..sp.end {
-                let row_id = self.misses[k].0;
-                if row_id != prev_cached {
-                    let rel = sp.buf_off + ((row_id - r0) * rb) as usize;
-                    let src = &self.read_buf[rel..rel + self.cache_bytes];
-                    let idx = self.slot_index(row_id);
-                    let at = idx * self.cache_bytes;
-                    self.data[at..at + self.cache_bytes].copy_from_slice(src);
-                    self.tags[idx] = row_id;
-                    prev_cached = row_id;
-                }
+    }
+
+    pub(super) fn reclaim(&mut self) -> &mut super::PleInner {
+        if !matches!(self, Self::Idle(_)) {
+            let inner = self.take_idle();
+            *self = Self::Idle(inner);
+        }
+        let Self::Idle(inner) = self else {
+            unreachable!();
+        };
+        inner
+    }
+
+    pub(super) fn take_prefetch(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+    ) -> Option<io::Result<tessera_mem::Tensor>> {
+        if !matches!(self, Self::Prefetch(_)) {
+            return None;
+        }
+        let Self::Prefetch(h) = std::mem::replace(self, Self::Empty) else {
+            unreachable!();
+        };
+        let done = h.join().expect("ple prefetch");
+        if done.filled == filled && super::rows_match(&done.rows, rows) {
+            let width = done.inner.embed_dim;
+            *self = Self::Idle(done.inner);
+            return Some(
+                done.result
+                    .map(|out| tessera_mem::Tensor::f32(vec![filled, width], out)),
+            );
+        }
+        *self = Self::Idle(done.rollback());
+        None
+    }
+
+    pub(super) fn finish(&mut self) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Prefetch(h) => {
+                let _ = h.join();
             }
+            Self::Warm(h) => {
+                let _ = h.join();
+            }
+            Self::Idle(_) | Self::Empty => {}
         }
     }
 }
@@ -415,8 +411,7 @@ impl super::PleInner {
             .max()
             .unwrap_or(1)
             .max(1);
-        let total_heads: usize = self.tables.iter().map(|t| t.cfg.heads()).sum();
-        let mut ids = vec![0u64; total_heads];
+        let mut ids = vec![0u64; self.total_heads()];
         let mut hist = Vec::with_capacity(max_ctx);
         let mut scratch: std::collections::HashMap<
             usize,
@@ -453,90 +448,33 @@ impl super::PleInner {
                 };
                 hist.push(t);
             }
-            let mut h_off = 0;
-            for (ti, table) in self.tables.iter().enumerate() {
-                let heads = table.cfg.heads();
-                table.hash_token(
-                    &hist,
-                    self.pad_token,
-                    self.stop_at_eos,
-                    &mut ids[h_off..h_off + heads],
-                );
-                for &id in &ids[h_off..h_off + heads] {
-                    self.jobs[ti].push((id, 0));
-                }
-                h_off += heads;
-            }
+            self.hash_tables(&hist, &mut ids);
+            self.queue_ids(&ids, None);
         }
         let mut any = false;
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            any |= table.prepare_warm(jobs);
+            any |= table.prepare(jobs, None);
         }
         any
-    }
-
-    /// Reads prepared warm spans from disk into the cache.
-    pub(super) fn execute_warm(&mut self) -> io::Result<()> {
-        self.multi.clear();
-        for table in &mut self.tables {
-            for s in &table.spans {
-                self.multi.push(MultiSpan {
-                    file: &*table.files[s.file_idx],
-                    at: s.span.at,
-                    bytes: s.span.bytes,
-                    // SAFETY: Each span covers a disjoint slice of `table.read_buf`.
-                    dst: unsafe { table.read_buf.as_mut_ptr().add(s.span.buf_off) },
-                });
-            }
-        }
-        if !self.multi.is_empty() {
-            read_multi(&mut self.pool, &self.multi)?;
-            for table in &mut self.tables {
-                table.finish_warm();
-            }
-        }
-        Ok(())
     }
 }
 
 impl super::PleStore {
-    pub(super) fn reclaim(&mut self) -> &mut super::PleInner {
-        match self.bg.take() {
-            Some(BgTask::Prefetch(h)) => {
-                let mut done = h.join().expect("ple prefetch");
-                done.inner.tokens.truncate(done.saved_lens.len());
-                for (toks, len) in done.inner.tokens.iter_mut().zip(done.saved_lens) {
-                    toks.truncate(len);
-                }
-                done.inner.prev_pos.fill(u32::MAX);
-                self.inner = Some(done.inner);
-            }
-            Some(BgTask::Warm(h)) => {
-                self.inner = Some(h.join().expect("ple warm"));
-            }
-            None => {}
-        }
-        self.inner.as_mut().expect("ple inner present")
-    }
-
     /// Whether a background prefetch or warm task is in flight.
     pub fn is_busy(&self) -> bool {
-        self.bg.is_some()
+        self.state.is_busy()
     }
 
     /// Warms cache entries for `rows` without mutating token history.
     pub fn warm_cache(&mut self, rows: Vec<crate::Row>) {
-        if rows.is_empty() {
+        if rows.is_empty() || !self.state.reclaim().prepare_warm_rows(&rows) {
             return;
         }
-        if !self.reclaim().prepare_warm_rows(&rows) {
-            return;
-        }
-        let mut inner = self.inner.take().expect("ple inner present");
-        self.bg = Some(BgTask::Warm(std::thread::spawn(move || {
-            let _ = inner.execute_warm();
+        let mut inner = self.state.take_idle();
+        self.state = StoreState::Warm(std::thread::spawn(move || {
+            let _ = inner.run_spans(None);
             inner
-        })));
+        }));
     }
 }
 

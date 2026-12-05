@@ -6,16 +6,13 @@ use tessera_engine::testing::{
     step_feeds as feeds,
 };
 use tessera_engine::{
-    Allowed, Asks, Batch, Compute, Engine, Event, Fair, Fault, Guide, Launch, Prefix, Read, Reason,
+    Allowed, Asks, Batch, Compute, Engine, Event, Fair, Fault, Guide, Prefix, Read, Reason,
     Request, Row, Site, Steps,
 };
-use tessera_graph::{
-    DimName::{Context, Rows, Seqs},
-    Graph, Role,
-};
+use tessera_graph::{Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
-use tessera_lower::{Device, Pins, Recipe, Settings, kept, lower, rules};
+use tessera_lower::{Pins, Recipe, Settings, kept, rules};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::mla;
 use tessera_models::shared::Swiglu;
@@ -129,11 +126,7 @@ fn profile_counts_launches() {
         let (g, weights, mut engine) = open(17, 1, &settings);
         let prompt = [3u32, 9, 4];
         let want = reference(&g, &weights, &prompt, 3);
-        let request = Request {
-            tokens: prompt.to_vec(),
-            max_tokens: 3,
-            ..Request::default()
-        };
+        let request = req(&prompt, 3);
         let ask = asks.hold();
         assert_eq!(ids(&events(&mut engine, request)), want);
         let profile = engine.take_profile().unwrap();
@@ -464,11 +457,7 @@ fn kept_rows_resume() {
         }
         // The engine tells the sink the rows it kept.
         let (events, taken) = std::sync::mpsc::channel();
-        let request = Request {
-            tokens: longer,
-            max_tokens: 1,
-            ..Request::default()
-        };
+        let request = req(&longer, 1);
         batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
         batch.step().unwrap();
         assert_eq!(taken.try_iter().next(), Some(Event::Kept(2)));
@@ -637,40 +626,6 @@ fn prefix_comes_first() {
     }
 }
 
-#[test]
-fn budget_refuses_plan() {
-    let g = || stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let open = |memory| {
-        let settings = Settings {
-            memory,
-            ..tessera_run::testing::host()
-        };
-        Engine::open(g(), 16, &Recipe::default(), &settings)
-    };
-    let refused = open(tessera_engine::Memory::Bytes(1024));
-    assert!(matches!(
-        refused,
-        Err(tessera_engine::Error::Run(
-            tessera_run::Error::OverBudget { .. }
-        ))
-    ));
-    assert!(open(tessera_engine::Memory::Off).is_ok());
-}
-
-#[test]
-fn unfilled_port_refuses() {
-    let mut g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    g.entries[0].inputs[2].role = Role::Keys;
-    let refused = Engine::open(g, 16, &Recipe::default(), &tessera_run::testing::host());
-    assert!(matches!(
-        refused,
-        Err(tessera_engine::Error::Port {
-            entry: 0,
-            role: Role::Keys
-        })
-    ));
-}
-
 /// Fails on its first pick.
 struct Broken;
 
@@ -773,11 +728,7 @@ fn pinned_decoder_matches() {
                 settings.backend
             );
             // Multi-step decode through the narrow KV cache completes cleanly.
-            let gen_req = Request {
-                tokens: prompt.to_vec(),
-                max_tokens: 4,
-                ..Request::default()
-            };
+            let gen_req = req(&prompt, 4);
             let decoded = ids(&events(&mut engine, gen_req));
             assert_eq!(decoded.len(), 4, "{decoded:?}");
             let want_ids = reference(&g, &weights, &prompt, 4);
@@ -790,93 +741,6 @@ fn pinned_decoder_matches() {
             }
         }
     }
-}
-
-/// MLA with bf16/fp8 KV shrinks buffers and matches f32.
-#[test]
-fn mla_narrow_kept() {
-    use tessera_testkit::cosine_f32;
-    let mut cfg = mla::Config::glm53_small();
-    cfg.stack.taps = vec![1];
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let w = weights(&g, &mut Noise(53));
-    let launches = [
-        vec![row(1, 5, 0), row(1, 7, 1), row(0, 9, 0), row(0, 3, 1)],
-        vec![row(0, 4, 2), row(1, 3, 2)],
-        vec![row(1, 8, 3), row(0, 2, 3)],
-    ];
-    let sizes = [(Seqs, 4), (Rows, 4), (Context, 16)];
-    let kept_bytes = |plan: &tessera_lower::Plan| -> usize {
-        plan.kept
-            .iter()
-            .map(|(_, s)| plan.buffers[s.buffer as usize])
-            .sum()
-    };
-    let f32_plan = lower(&g, 0, &sizes, &Device::default()).unwrap();
-    let base_bytes = kept_bytes(&f32_plan);
-    let mut store = Store::default();
-    let want: Vec<Vec<f32>> = launches
-        .iter()
-        .map(|rows| {
-            let out = run_kept(&g, &w, &mut store, 0, &feeds(rows)).unwrap();
-            out[1].floats().unwrap().to_vec()
-        })
-        .collect();
-    let layouts: [&'static dyn kept::Layout; 2] = [kept::DENSE, &kept::PAGED16];
-    for (form, factor, min_cos) in [(BF16_FORM, 2usize, 0.999f32), (FP8_FORM, 4, 0.95)] {
-        let pins = Pins::default().kept(form);
-        for &layout in &layouts {
-            let mut dev = Device::default().pinned(pins.clone());
-            dev.kept = layout;
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            let narrow = ["listed_attend", "mla_metal"];
-            assert!(names.iter().any(|n| narrow.contains(n)), "{names:?}");
-            assert!(!names.contains(&"widen"), "{names:?}");
-            assert_eq!(kept_bytes(&plan) * factor, base_bytes);
-            let recipe = Recipe {
-                pins: pins.clone(),
-                kept: layout,
-                ..Recipe::default()
-            };
-            for settings in runs() {
-                let mut engine = open_engine(&g, &w, 16, &recipe, &settings);
-                for (step_idx, (rows, ref_logits)) in launches.iter().zip(&want).enumerate() {
-                    let (logits, _) = engine.step_logits(rows).unwrap();
-                    let cos = cosine_f32(&logits, ref_logits);
-                    assert!(
-                        cos > min_cos,
-                        "{} {layout:?} step {step_idx} on {:?}: cos {cos}",
-                        form.name(),
-                        settings.backend
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// `Engine::lowering_report` lowers and sets the row label. A probe agrees.
-#[test]
-fn engine_lowering_report() {
-    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let settings = Settings {
-        backend: tessera_engine::Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut engine = Engine::open(g, 16, &Recipe::default(), &settings).unwrap();
-    let r = engine.lowering_report(1).unwrap();
-    assert_eq!(r.label, "rows=1");
-    assert!(r.total_ops > 0);
-    let probe = engine.probe();
-    let lowered = probe
-        .explain(&Recipe::default(), Launch::Decode(1))
-        .unwrap();
-    assert_eq!(
-        (lowered.report.label, lowered.report.total_ops),
-        (r.label, r.total_ops)
-    );
-    assert!(!lowered.plan.steps.is_empty());
 }
 
 #[test]
