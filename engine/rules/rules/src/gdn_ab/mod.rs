@@ -53,7 +53,6 @@ struct GdnAb {
     n: usize,
     k: usize,
     x_bf16: bool,
-    w_mxfp8: bool,
     w_form: &'static dyn Stored,
     flags: u32,
     decay_scale: f32,
@@ -92,7 +91,7 @@ fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn gab_source(k: &GdnAb) -> Source {
-    let entry = match (k.w_mxfp8, k.x_bf16) {
+    let entry = match (mx8_weight(k.w_form), k.x_bf16) {
         (true, true) => "cuda_gdn_ab_mxfp8_bf16",
         (true, false) => "cuda_gdn_ab_mxfp8_f32",
         (false, true) => "cuda_gdn_ab_bf16",
@@ -157,7 +156,7 @@ fn gab_load(k: &GdnAb, _: usize) -> Option<Load> {
     } else {
         4
     };
-    let w_bytes = if k.w_mxfp8 {
+    let w_bytes = if mx8_weight(k.w_form) {
         (k.n * (k.k / 32) * 33) as f64
     } else {
         (2 * k.n * k.k) as f64
@@ -309,11 +308,10 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let w_form = tree.node(wb).form;
-    let w_mxfp8 = match w_form.name() {
-        _ if mx8_weight(w_form) => true,
-        n if n == BF16_FORM.name() => false,
-        _ => return None,
-    };
+    let w_mxfp8 = mx8_weight(w_form);
+    if !w_mxfp8 && w_form.name() != BF16_FORM.name() {
+        return None;
+    }
     let x_bf16 = plain_bf16(tree.node(x).form)?;
     let [n, k] = tree.node(wb).shape[..] else {
         return None;
@@ -368,7 +366,6 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         n,
         k,
         x_bf16,
-        w_mxfp8,
         w_form,
         flags,
         decay_scale: decay.scale,
