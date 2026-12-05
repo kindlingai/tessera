@@ -284,61 +284,69 @@ TESSERA_FN void drain_out(
 }
 
 
-#ifndef MM_MXI8_STAGES
-#define MM_MXI8_STAGES 4
-#endif
+// MXINT8 tile stages: raw blocks, then `x`, per `BM` rows.
+template <u32 BM>
 union alignas(16) mx8_smem {
-    struct { u32 raw[MM_MXI8_STAGES][128][MX8_ROW_W]; u32 sw[128][16]; u32 sx[MM_MXI8_STAGES][64][16]; } k;
+    struct { u32 raw[BM == 64u ? 4u : 3u][128][MX8_ROW_W]; u32 sw[128][16]; u32 sx[BM == 64u ? 4u : 3u][BM][16]; } k;
     float out[64][132];
 };
 
-// MXINT8 weights widened to BF16 tiles: 64x128, 32-wide steps.
-template <bool SPLIT>
+// MXINT8 weights widened to BF16 tiles: `BM`x128, 32-wide steps.
+template <u32 BM, bool SPLIT>
 TESSERA_FN void mx8_tile(
     const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
-    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, mx8_smem& sm) {
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, nb = (n + 127u) >> 7u, mb = (m + 63u) >> 6u;
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, mx8_smem<BM>& sm) {
+    constexpr u32 S = BM == 64u ? 4u : 3u, MH = BM >> 6u, MSH = BM == 64u ? 6u : 7u;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, nb = (n + 127u) >> 7u, mb = (m + BM - 1u) >> MSH;
     u32 ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob, by = blockIdx.y; if constexpr (!SPLIT) swizzle(nb, mb, ob, blockIdx.y, bx, by);
-    u32 n0 = bx << 7u, r0 = by << 6u, n_base = (warp & 3u) << 5u, m_base = (warp >> 2u) << 5u;
+    u32 n0 = bx << 7u, r0 = by << MSH, n_base = (warp & 3u) << 5u, m_base = (warp >> 2u) * (BM >> 1u);
     u32 steps = (k + 31u) >> 5u, sp = SPLIT ? ((steps + ks - 1u) / ks) : steps;
     u32 s0 = SPLIT ? (p * sp) : 0u, s1 = SPLIT ? min(steps, s0 + sp) : steps;
     u64 row_bytes = u64(k >> 5u) * 33ull;
     u32 tr = tid >> 2u, tc = tid & 3u, tsw = swiz<16u>(tr, tc);
-    bool x_ok = r0 + tr < m;
-    float acc[2][4][4] = {};
+    float acc[MH][2][4][4] = {};
     auto issue = [&](u32 st, u32 si) {
         mx8_stage<128u, 256u>(sm.k.raw[st], w, n0, n, row_bytes, si, steps, tid);
 #if defined(X_BF16)
-        cp16(&sm.k.sx[st][tr][tsw], x + u64(r0 + tr) * k + (si << 5u) + (tc << 3u), x_ok);
+        for (u32 h = 0u; h < MH; h++) {
+            u32 r = tr + (h << 6u);
+            cp16(&sm.k.sx[st][r][tsw], x + u64(r0 + r) * k + (si << 5u) + (tc << 3u), r0 + r < m);
+        }
 #endif
         cp_commit();
     };
 #if !defined(X_BF16)
-    auto x_load = [&](u32 si, float4& a, float4& b) {
-        bool ok = x_ok && si < s1;
-        a = b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (ok) {
-            const float* xp = x + u64(r0 + tr) * k + (si << 5u) + (tc << 3u);
-            a = *reinterpret_cast<const float4*>(xp); b = *reinterpret_cast<const float4*>(xp + 4u);
+    float4 xv[MH][2];
+    auto x_load = [&](u32 si) {
+        for (u32 h = 0u; h < MH; h++) {
+            u32 r = tr + (h << 6u);
+            xv[h][0] = xv[h][1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (r0 + r < m && si < s1) {
+                const float* xp = x + u64(r0 + r) * k + (si << 5u) + (tc << 3u);
+                xv[h][0] = *reinterpret_cast<const float4*>(xp);
+                xv[h][1] = *reinterpret_cast<const float4*>(xp + 4u);
+            }
         }
     };
-    auto x_store = [&](u32 st, float4 a, float4 b) {
-        *reinterpret_cast<uint4*>(&sm.k.sx[st][tr][tsw]) =
-            make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
-                       mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+    auto x_store = [&](u32 st) {
+        for (u32 h = 0u; h < MH; h++) {
+            float4 a = xv[h][0], b = xv[h][1];
+            *reinterpret_cast<uint4*>(&sm.k.sx[st][tr + (h << 6u)][tsw]) =
+                make_uint4(mma::f32x2_to_bf16x2(a.x, a.y), mma::f32x2_to_bf16x2(a.z, a.w),
+                           mma::f32x2_to_bf16x2(b.x, b.y), mma::f32x2_to_bf16x2(b.z, b.w));
+        }
     };
 #endif
     // Each thread widens half of row `cr`.
     u32 cr = tid >> 1u, ch = tid & 1u;
-    constexpr u32 S = MM_MXI8_STAGES;
 #pragma unroll
     for (u32 pr = 0u; pr + 1u < S; pr++) {
         if (s0 + pr < s1) {
             issue(pr, s0 + pr);
 #if !defined(X_BF16)
-            float4 a, b; x_load(s0 + pr, a, b); x_store(pr, a, b);
+            x_load(s0 + pr); x_store(pr);
 #endif
         } else {
             cp_commit();
@@ -355,17 +363,26 @@ TESSERA_FN void mx8_tile(
         prim::block_sync();
         if (hn) issue(ns, nxt); else cp_commit();
 #if !defined(X_BF16)
-        float4 xa, xb; x_load(nxt, xa, xb);
+        x_load(nxt);
 #endif
-        bf16_stage<2u, 2u, 16u>(sm.k.sx[st], sm.k.sw, m_base, n_base, lane, acc);
+#pragma unroll
+        for (u32 h = 0u; h < MH; h++)
+            bf16_stage<2u, 2u, 16u>(sm.k.sx[st], sm.k.sw, m_base + (h << 5u), n_base, lane, acc[h]);
 #if !defined(X_BF16)
-        if (hn) x_store(ns, xa, xb);
+        if (hn) x_store(ns);
 #endif
         st = (st + 1u == S) ? 0u : (st + 1u); ns = (ns + 1u == S) ? 0u : (ns + 1u);
     }
     cp_wait0();
-    prim::block_sync(); stage_out<2u, 132u>(sm.out, acc, m_base, n_base, lane); prim::block_sync();
-    drain_out<5u, 132u, SPLIT>(sm.out, other, bias_p, out, r0, n0, m, n, mode, p, tid);
+    // 64 output rows per pass through `out`.
+#pragma unroll 1
+    for (u32 pass = 0u; pass < MH; pass++) {
+        prim::block_sync();
+        if ((m_base >> 6u) == pass)
+            for (u32 h = 0u; h < MH; h++) stage_out<2u, 132u>(sm.out, acc[h], (m_base & 63u) + (h << 5u), n_base, lane);
+        prim::block_sync();
+        drain_out<5u, 132u, SPLIT>(sm.out, other, bias_p, out, r0 + (pass << 6u), n0, m, n, mode, p, tid);
+    }
 }
 
 #endif
