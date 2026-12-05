@@ -363,13 +363,14 @@ fn check_hc_post(
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     accepts = hc_pn_accepts,
-    emits = hc_pn_emits,
+    emits = hc_pn_emits_at(self, 0, form),
     emits_at = hc_pn_emits_at,
     needs = needs(Backend::Cuda, NORM_SMEM, NORM_THREADS),
-    source = PORT.source(self.tune, entry_name(true, self.gated, self.flags)),
+    source = PORT.source((self.tune, self.fold.then_some(("HCP_FOLD", 1))),
+        entry_name(true, self.gated, self.flags)),
     launches = hc_pn_launches,
     load = hc_pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.gated, self.tune, self.fold)),
 )]
 struct HcPostNorm {
     rows: usize,
@@ -380,6 +381,8 @@ struct HcPostNorm {
     flags: u8,
     gated: bool,
     tune: base::Tune,
+    /// Whether output 0 is the next matmul's MXFP8 prep.
+    fold: bool,
 }
 
 fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -392,16 +395,14 @@ fn hc_pn_accepts(k: &HcPostNorm, i: usize, f: &dyn Stored) -> bool {
     form_bf16(f) == Some(flag_bf16(k.flags, bit))
 }
 
-fn hc_pn_emits(k: &HcPostNorm, f: &dyn Stored) -> bool {
-    form_bf16(f) == Some(flag_bf16(k.flags, 4))
-}
-
 fn hc_pn_emits_at(k: &HcPostNorm, output: usize, f: &dyn Stored) -> bool {
-    match output {
-        0 => form_bf16(f) == Some(flag_bf16(k.flags, 4)),
-        1 => form_bf16(f) == Some(flag_bf16(k.flags, 5)),
-        _ => false,
-    }
+    let bit = match output.checked_sub(usize::from(k.fold)) {
+        None => return f.name() == "f32",
+        Some(0) => 4,
+        Some(1) => 5,
+        _ => return false,
+    };
+    form_bf16(f) == Some(flag_bf16(k.flags, bit))
 }
 
 fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
@@ -411,9 +412,14 @@ fn hc_pn_launches(k: &HcPostNorm, step: &Step) -> Vec<Launch> {
         args.push(step.read(4));
         args.push(step.read(5));
     }
+    let hn = usize::from(k.fold);
+    args.extend([step.out_at(hn), step.out_at(hn + 1)]);
+    args.push(if k.fold {
+        step.out_at(0)
+    } else {
+        Arg::value(&0u64)
+    });
     args.extend([
-        step.out_at(0),
-        step.out_at(1),
         Arg::count(k.rows),
         Arg::count(k.hc),
         Arg::count(k.hidden),
@@ -435,12 +441,13 @@ fn hc_pn_load(k: &HcPostNorm, _: usize) -> Option<Load> {
         reads.push(flag_bytes(k.flags, 6, k.rows * k.hidden));
         reads.push(flag_bytes(k.flags, 7, k.rows));
     }
+    let prep = k.rows.div_ceil(128) * 128 * k.hc * k.hidden * 33 / 32 * usize::from(k.fold);
     Some(Load {
         threads: k.rows * k.hc * NORM_THREADS,
         group: NORM_THREADS,
         trips: k.hidden.div_ceil(NORM_THREADS * 8) as f64,
         reads,
-        written: flag_bytes(k.flags, 4, h_elems) + flag_bytes(k.flags, 5, h_elems),
+        written: flag_bytes(k.flags, 4, h_elems) + flag_bytes(k.flags, 5, h_elems) + prep as f64,
         flight: NORM_THREADS as f64,
         group_bytes: NORM_SMEM as f64,
         ..Load::default()
@@ -460,6 +467,20 @@ fn valid_gain_shape(shape: &[usize], hc: usize, hidden: usize) -> bool {
 }
 
 fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    Some(Ok(vec![hc_post_norm_draft(tree, at, None)?]))
+}
+
+/// The norm at `x`, also writing an MXFP8 prep.
+pub fn hc_norm_fold(tree: &Tree, x: T, (m, k, len): (usize, usize, usize)) -> Option<Draft> {
+    let draft = hc_post_norm_draft(tree, peel_reshape_local(tree, x), Some(len))?;
+    let [rows, hc, hidden] = draft.kernel.sizes()[..] else {
+        return None;
+    };
+    let fits = rows == m && hc * hidden == k && hidden.is_multiple_of(128) && hidden <= 2560;
+    fits.then_some(draft)
+}
+
+fn hc_post_norm_draft(tree: &Tree, at: T, fold: Option<usize>) -> Option<Draft> {
     let add = tree.node(at);
     if add.term != Term::Stage(Stage::Add) {
         return None;
@@ -548,9 +569,11 @@ fn check_hc_post_norm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
             flags,
             gated,
             tune: PORT.tune(&tree.knobs, &plan_target(tree, pm.rows)),
+            fold: fold.is_some(),
         };
-        let draft = Draft::new(kernel, reads, pm.total).also(post_id, pm.total);
-        return Some(Ok(vec![draft]));
+        let mut draft = Draft::new(kernel, reads, fold.unwrap_or(pm.total));
+        draft.also.extend(fold.map(|_| (at, pm.total)));
+        return Some(draft.also(post_id, pm.total));
     }
     None
 }

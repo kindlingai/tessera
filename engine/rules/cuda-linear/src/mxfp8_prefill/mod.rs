@@ -6,6 +6,7 @@ mod multi;
 pub(crate) use multi::check_multi_bounds;
 
 use crate::bf16_n256;
+use tessera_cuda_kernels::hc_norm_fold;
 use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other};
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
@@ -25,6 +26,7 @@ struct PrefillSite {
     prep_blk: Option<u32>,
     mm_blk: Option<u32>,
     red_blk: Option<u32>,
+    fold: bool,
 }
 
 impl MmDims for PrefillSite {
@@ -236,6 +238,7 @@ tessera_lower::knob_table! {
     prep_min_blocks, knob 1..=8, unset;
     mm128_min_blocks, knob 1..=2, unset;
     red_min_blocks, knob 1..=8, unset;
+    fold = 1, knob 0..=1;
 }
 
 pub(crate) struct PrefillKnobs {
@@ -570,6 +573,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         prep_blk: opt(tune.prep_min_blocks()),
         mm_blk: (!big).then(|| opt(tune.mm128_min_blocks())).flatten(),
         red_blk: (ks > 1).then(|| opt(tune.red_min_blocks())).flatten(),
+        fold: tune.fold() == 1,
     })
 }
 
@@ -628,20 +632,31 @@ fn mm_kernel(s: &PrefillSite, big: bool, ks: usize, epi: Option<&Epi>) -> CudaMx
     }
 }
 
-fn direct_draft(s: &PrefillSite, epi: &Epi, big: bool) -> Vec<Draft> {
+/// Each prep as its own launch, or in the producer.
+fn with_prep(tree: &Tree, s: &PrefillSite, rest: Vec<Draft>) -> Vec<Draft> {
+    let dims = (s.b.m, s.b.k, pre_len(s.b.m, s.b.k));
+    let fold = hc_norm_fold(tree, s.b.x, dims).filter(|_| s.fold);
+    let firsts = [Some(prep_draft(s)), fold].into_iter().flatten();
+    let way = |(c, first)| {
+        std::iter::once(first)
+            .chain(rest.clone())
+            .map(move |d: Draft| d.choice(c))
+    };
+    firsts.enumerate().flat_map(way).collect()
+}
+
+fn direct_draft(tree: &Tree, s: &PrefillSite, epi: &Epi, big: bool) -> Vec<Draft> {
     let reads = [Read::Draft(0), Read::Node(s.b.w)]
         .into_iter()
         .chain(epi.other.map(Read::Node))
         .chain(epi.bias2.map(Read::Node));
-    vec![
-        prep_draft(s),
-        Draft::new(mm_kernel(s, big, 1, Some(epi)), reads, s.b.m * s.b.n),
-    ]
+    let mm = Draft::new(mm_kernel(s, big, 1, Some(epi)), reads, s.b.m * s.b.n);
+    with_prep(tree, s, vec![mm])
 }
 
 fn propose_256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_mm_site(tree, at, |tr, m| pick_site(tr, m, true))?;
-    epi_supported(tree, at, site.mat, &epi).then(|| direct_draft(&site, &epi, true))
+    epi_supported(tree, at, site.mat, &epi).then(|| direct_draft(tree, &site, &epi, true))
 }
 
 fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -651,17 +666,12 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     if s.ks > 1 {
         let mm = mm_kernel(&s, false, s.ks, None);
-        return Some(vec![
-            prep_draft(&s),
-            Draft::new(
-                mm,
-                [Read::Draft(0), Read::Node(s.b.w)],
-                s.ks * s.b.m * s.b.n,
-            ),
-            split_red_draft(true, s.b.m, s.b.n, s.ks, &epi, 1, s.red_blk),
-        ]);
+        let reads = [Read::Draft(0), Read::Node(s.b.w)];
+        let red = split_red_draft(true, s.b.m, s.b.n, s.ks, &epi, 1, s.red_blk);
+        let rest = vec![Draft::new(mm, reads, s.ks * s.b.m * s.b.n), red];
+        return Some(with_prep(tree, &s, rest));
     }
-    Some(direct_draft(&s, &epi, false))
+    Some(direct_draft(tree, &s, &epi, false))
 }
 
 cuda_rule!("cuda_mm_mxfp8_256x128", propose_256);
