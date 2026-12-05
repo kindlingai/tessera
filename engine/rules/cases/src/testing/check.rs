@@ -172,12 +172,18 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     // Each weight is packed in its pinned form.
     let mut packed = Vec::new();
     let mut ws = Vec::new();
+    let mut names: Vec<String> = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+    names.extend((0..g.entries[0].inputs.len()).map(|i| format!("input:{i}")));
+    for (name, _, _) in &case.spread {
+        if !names.contains(name) {
+            return Err(format!(
+                "spread names {name}: no weight or input has this name"
+            ));
+        }
+    }
     let spread = |w: &tessera_graph::Weight| {
         let name = PathSeg::dotted(&w.path);
-        let hit = case.spread.iter().rev().find(|(p, _, _)| *p == name);
-        hit.map_or((0.0, case.gain.weights), |(_, offset, gain)| {
-            (*offset, *gain)
-        })
+        case.spread_of(&name, case.gain.weights)
     };
     for (w, t) in g.weights.iter().zip(weights_with(g, &mut noise, spread)) {
         let form = pins.form(&w.path);
@@ -192,11 +198,12 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     // Float inputs take the pinned activation form.
     let act = case.pins.activations.as_deref().map(form).transpose()?;
     let (mut inputs, mut wide) = (Vec::new(), Vec::new());
-    for port in &g.entries[0].inputs {
+    for (i, port) in g.entries[0].inputs.iter().enumerate() {
         let t = fill(g, &port.ty, &sizes, &mut noise).ok_or("an unsized input")?;
+        let (offset, gain) = case.spread_of(&format!("input:{i}"), case.gain.inputs);
         let t = match t.floats() {
             Ok(vals) => {
-                let scaled = vals.iter().map(|v| v * case.gain.inputs).collect();
+                let scaled = vals.iter().map(|v| offset + gain * v).collect();
                 Tensor::f32(t.shape.to_vec(), scaled)
             }
             Err(_) => t,

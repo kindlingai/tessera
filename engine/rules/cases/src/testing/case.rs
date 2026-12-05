@@ -24,7 +24,7 @@ pub struct Case {
     pub compute: Compute,
     pub knobs: Vec<String>,
     pub gain: Gain,
-    /// Weight paths whose noise has its own offset and gain.
+    /// Noise offset and gain by weight path or `input:<port>`.
     pub spread: Vec<(String, f32, f32)>,
     pub want: Want,
     /// Parity bound. Required when the want picks a step.
@@ -241,6 +241,14 @@ impl Tol {
 }
 
 impl Case {
+    /// Offset and gain of `name`, else `gain`. Last match wins.
+    pub fn spread_of(&self, name: &str, gain: f32) -> (f32, f32) {
+        match self.spread.iter().rev().find(|(n, _, _)| n == name) {
+            Some((_, offset, gain)) => (*offset, *gain),
+            None => (0.0, gain),
+        }
+    }
+
     /// Whether a live device of `arch` is this case's chip.
     pub fn own_chip(&self, arch: &str) -> bool {
         match &self.platform {
