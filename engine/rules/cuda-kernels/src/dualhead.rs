@@ -147,9 +147,16 @@ impl Head {
         }
     }
 
-    /// Rescored rows: the expected union of each row's candidates.
-    fn union(&self) -> f64 {
-        1.0 - (1.0 - self.share as f64 / 1000.0).powi(self.rows as i32)
+    /// Expected BF16 passes: one per row group holding a candidate.
+    fn rescored(&self) -> f64 {
+        let (group, keep) = (self.tune.rows(), 1.0 - self.share as f64 / 1000.0);
+        let full = (self.rows / group) as f64 * (1.0 - keep.powi(group as i32));
+        full + 1.0 - keep.powi((self.rows % group) as i32)
+    }
+
+    /// Bytes per head element the screen and rescore read.
+    fn reads(&self) -> f64 {
+        SCREEN * self.rows.div_ceil(self.tune.rows()) as f64 + 2.0 * self.rescored()
     }
 
     fn load(&self) -> Load {
@@ -158,11 +165,15 @@ impl Head {
         let (bounds, pairs) = (4.0 * rows * n, 8.0 * rows * self.tiles() as f64);
         let passes = self.rows.div_ceil(self.tune.rows()) as f64;
         let (groups, reads, written) = match self.stage {
-            Stage::Screen => (self.tiles(), vec![x, n * k * SCREEN], bounds + pairs),
+            Stage::Screen => (
+                self.tiles(),
+                vec![x, n * k * SCREEN * passes],
+                bounds + pairs,
+            ),
             Stage::Fold(..) => (self.rows, vec![pairs], 4.0 * rows),
             Stage::Rescore => (
                 self.tiles(),
-                vec![x, bounds, 2.0 * n * k * self.union()],
+                vec![x, bounds, 2.0 * n * k * self.rescored()],
                 pairs,
             ),
             Stage::Logits(_) => (
@@ -287,7 +298,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
             return Err("the pick covers part of the head".into());
         }
         // Past this, screen and candidates outread the BF16 rows.
-        if rows > LANES || (h.exact && 1.0 - h.union() <= SCREEN / 2.0) {
+        if rows > LANES || (h.exact && h.reads() >= 2.0) {
             return Err(format!("{rows} rows: the BF16 head reads less"));
         }
         let (x, w, tiles) = (Read::Node(x), Read::Node(w), h.tiles());
