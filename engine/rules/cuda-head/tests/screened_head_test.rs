@@ -1,5 +1,6 @@
 //! CUDA screened head: picks and logits equal the BF16 head's.
 
+use tessera_cuda_head::SCREEN_KERNEL;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
@@ -71,10 +72,7 @@ fn launch(
 ) -> (Tensor, bool) {
     let (vocab, rows) = (w.len() / K, x.len() / K);
     let plan = lower(&head_graph(vocab, pick), 0, &[(Rows, rows as u64)], dev).unwrap();
-    let screens = plan
-        .steps
-        .iter()
-        .any(|s| s.kernel.name() == "cuda_dh_screen");
+    let screens = plan.steps.iter().any(|s| s.kernel.name() == SCREEN_KERNEL);
     let mut run = open(plan, settings).unwrap();
     run.load(0, Tensor::f32(vec![vocab, K], w.to_vec()).view())
         .unwrap();
