@@ -3,9 +3,7 @@
 mod case;
 mod check;
 
-pub use case::Mock;
-
-use case::{Case, Want};
+use case::Case;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -29,7 +27,7 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
     for case in &cases {
         let g = case.graph.build();
         match check::pick(case, &g) {
-            Ok(rule) => won.extend(rule),
+            Ok(rules) => won.extend(rules),
             Err(e) => failed.push(format!("{}: pick: {e}", case.name)),
         }
         match check::parity(case, &g, &runs) {
@@ -62,11 +60,10 @@ pub fn check_dir(dir: &Path, ours: &[&str]) -> Vec<Group> {
 
 /// A pick case whose backend `TESSERA_REQUIRE_GPU` names.
 fn needs_gpu(case: &Case) -> bool {
-    let pick = matches!(case.want, Want::Pick { .. });
-    pick && Backend::named(case.backend()).is_some_and(gpu_required)
+    case.want.picks() && Backend::named(case.backend()).is_some_and(gpu_required)
 }
 
-/// Every case in `dir`. Each file sorts by name.
+/// Every case in `dir`'s JSON files, in file name order.
 fn load(dir: &Path) -> Vec<Case> {
     let listing = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let mut paths = Vec::new();
@@ -85,7 +82,7 @@ fn load(dir: &Path) -> Vec<Case> {
             serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         for pair in read.windows(2) {
             let (a, b) = (&pair[0].name, &pair[1].name);
-            assert!(a < b, "{}: sort {b} before {a}", path.display());
+            assert!(a < b, "{}: case {b} must sort after {a}", path.display());
         }
         for case in read {
             let twin = cases.iter().any(|c| c.name == case.name);
@@ -101,17 +98,11 @@ fn groups(cases: &[Case]) -> Vec<Group> {
     let mut by_sig: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for case in cases {
         // Sizes and limits decide a decline.
-        let want = match &case.want {
-            Want::Pick { kernel, entry } => {
-                format!("{kernel} {entry} {}", case.graph.shape(false))
-            }
-            Want::Decline(prefix) => format!(
-                "decline {prefix}* {} rows {} {:?}",
-                case.graph.shape(true),
-                case.rows,
-                case.platform
-            ),
-        };
+        let sized = !case.want.picks();
+        let mut want = format!("{:?} {}", case.want, case.graph.shape(sized));
+        if sized {
+            want = format!("{want} {:?} {:?}", case.sizes, case.platform);
+        }
         let sig = format!(
             "{want} | {:?} {:?} [{}] {}",
             case.pins,
