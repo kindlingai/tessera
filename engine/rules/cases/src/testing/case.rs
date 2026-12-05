@@ -8,10 +8,10 @@ use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept};
 use tessera_run_device::testing::host;
 use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
-    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
-    PickedRows, QsaIndex, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend,
-    gate_down, gdn_ab, hc_mix, hc_post, hyper, multi, narrow, near, norm_gate, picked_rows,
-    qsa_index, resid_gate, rms_mix, route, shared_mlp, swiglu, wide_top_k,
+    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Listed, Multi, Narrow, Near,
+    NormGate, PickedRows, QsaIndex, RmsMix, Route, SharedMlp, SplitMla, Swiglu, WideTopK, attn_res,
+    gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, listed, multi, narrow, near, norm_gate,
+    picked_rows, qsa_index, resid_gate, rms_mix, route, shared_mlp, split_mla, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -92,6 +92,7 @@ pub enum Graph {
     NormGate(NormGate),
     QsaIndex(QsaIndex),
     Listed(Listed),
+    SplitMla(SplitMla),
 }
 
 /// The device the pick check lowers for.
@@ -191,6 +192,7 @@ impl Graph {
             Graph::NormGate(spec) => norm_gate(spec),
             Graph::QsaIndex(spec) => qsa_index(spec),
             Graph::Listed(spec) => listed(spec),
+            Graph::SplitMla(spec) => split_mla(spec),
         }
     }
 
@@ -275,6 +277,13 @@ impl Graph {
                 let mut spec = spec.clone();
                 if !sized {
                     (spec.seqs, spec.context) = (0, 0);
+                }
+                format!("{spec:?}")
+            }
+            Graph::SplitMla(spec) => {
+                let mut spec = spec.clone();
+                if !sized {
+                    (spec.seqs, spec.context, spec.max_rows) = (0, 0, 0);
                 }
                 format!("{spec:?}")
             }

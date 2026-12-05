@@ -17,6 +17,7 @@ pub use crate::picked::{PickedRows, picked_ffn, picked_rows};
 pub use crate::qsa::{QsaIndex, qsa_index};
 pub use crate::route::{Bias, Gates, Route, WideTopK, route, wide_top_k};
 pub use crate::shared_mlp::{MlpPart, SharedMlp, shared_mlp};
+pub use crate::split_mla::{SplitMla, split_mla};
 use tessera_graph::DimName::*;
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, DimName, Entry, Graph, Node, NodeId, Op, Output, PathSeg, Port,

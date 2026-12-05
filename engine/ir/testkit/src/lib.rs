@@ -23,6 +23,7 @@ mod reference;
 mod route;
 mod scratch;
 mod shared_mlp;
+mod split_mla;
 mod tools;
 
 pub use compare::{argmax, cosine_f32, max_abs_diff};
