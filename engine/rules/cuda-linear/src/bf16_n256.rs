@@ -6,7 +6,7 @@ use crate::mxfp8_prefill::{
 use tessera_device::epilogue::EPI_SIGMOID;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{epi_accepts, mx8_code, push_epi_reads, weight_x_accepts, x_accepts};
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -137,12 +137,7 @@ pub(crate) fn check_bounds(
                 _ => "cuda_bf16_n256_epi",
             }
         },
-        io_defs(
-            self.evict.map(|v| ("CBF_EVICT", v as usize)),
-            self.x_bf16,
-            self.y_bf16,
-            self.o_bf16,
-        ),
+        n256_defs(self),
     ),
     launches = bf_launches,
     shape = Shape::grid((self.ks, self.m.div_ceil(128)), 512),
@@ -170,6 +165,13 @@ struct CudaBf16N256 {
     o_bf16: bool,
     form: &'static dyn Stored,
     evict: Option<u32>,
+}
+
+fn n256_defs(k: &CudaBf16N256) -> Vec<(&'static str, usize)> {
+    let evict = k.evict.map(|v| ("CBF_EVICT", v as usize));
+    let mut defs = io_defs(evict, k.x_bf16, k.y_bf16, k.o_bf16);
+    defs.extend(mx8_code(k.form));
+    defs
 }
 
 fn bf_accepts(k: &CudaBf16N256, input: usize, form: &dyn Stored) -> bool {
@@ -213,7 +215,8 @@ fn bf_load(k: &CudaBf16N256, _: usize) -> Option<Load> {
 
 fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "bf16" || (!b.x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
+    let weight = matches!(b.form.name(), "bf16" | "mxint8");
+    if b.x_mx8 || !weight || (!b.x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
         return None;
     }
     let target = Target {

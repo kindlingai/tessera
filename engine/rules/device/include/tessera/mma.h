@@ -91,14 +91,14 @@ TESSERA_FN float e4m3_to_f32(u32 byte) {
 
 // Two signed bytes as f16x2, exact for every byte.
 TESSERA_FN u32 i8x2_to_f16x2(u16 q) {
-    // 0x64XX is 1024 + XX; a flipped sign bit gives 1152 + value.
+    // 0x64XX is 1024 + XX: flipped bytes give 1152 + value.
     u32 h, out;
     asm("prmt.b32 %0, %1, %2, 0x5140;" : "=r"(h) : "r"(u32(q) ^ 0x8080u), "r"(0x64646464u));
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(h), "r"(0x64806480u));
     return out;
 }
 
-// Two weight codes as f16x2: E4M3, or signed bytes under `W_I8`.
+// Two weight codes as f16x2: E4M3, or `W_I8` bytes.
 TESSERA_FN u32 w8x2_to_f16x2(u16 q) {
 #if defined(W_I8)
     return i8x2_to_f16x2(q);
