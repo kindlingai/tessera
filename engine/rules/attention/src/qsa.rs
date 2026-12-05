@@ -158,7 +158,7 @@ fn qsa_keys(
         let mut ang = fpos * pow(theta, -((2 * j) as f32) / rotary as f32);
         if has_mrope {
             let mut axis = 0u32;
-            let mut local = j;
+            let mut offset = j;
             let mut denom = rotary;
             if interleaved {
                 let rem = j % 3;
@@ -175,17 +175,17 @@ fn qsa_keys(
                 } else {
                     if j < s0 + s1 {
                         axis = 1;
-                        local = j - s0;
+                        offset = j - s0;
                         denom = 2 * s1;
                     } else {
                         axis = 2;
-                        local = j - s0 - s1;
+                        offset = j - s0 - s1;
                         denom = 2 * s2;
                     }
                 }
             }
             let pos = mrope[mr_row as u64 * axes as u64 + axis as u64] as f32;
-            ang = pos * pow(theta, -((2 * local) as f32) / denom as f32);
+            ang = pos * pow(theta, -((2 * offset) as f32) / denom as f32);
         }
         let cs = cos(ang);
         let sn = sin(ang);

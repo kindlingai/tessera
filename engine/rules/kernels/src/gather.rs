@@ -42,9 +42,9 @@ fn gather(
         let row = ids[(gid() / width4) as u64];
         let mut o = F32x4::zero();
         if row >= first && row - first < table_rows {
-            let local = row - first;
+            let offset = row - first;
             let col = (gid() % width4) * 4;
-            let v = table.load4(local as u64 * width as u64 + col as u64);
+            let v = table.load4(offset as u64 * width as u64 + col as u64);
             o.x = v.x;
             o.y = v.y;
             o.z = v.z;
@@ -61,8 +61,8 @@ fn gather(
         for i in (0..vector).unroll(vector) {
             let mut v = 0.0f32;
             if row >= first && row - first < table_rows {
-                let local = row - first;
-                v = table[local as u64 * width as u64 + (col + i) as u64];
+                let offset = row - first;
+                v = table[offset as u64 * width as u64 + (col + i) as u64];
             }
             out[gid() as u64 * vector as u64 + i as u64] = v;
         }

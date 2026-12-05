@@ -9,9 +9,9 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Device, Pins, kept, lower};
-use tessera_run::open;
+use tessera_run::{kernel_text, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, fill, max_abs_diff};
+use tessera_testkit::{Noise, fill, max_abs_diff, opencl_reserved};
 use tessera_trace::{Model, QsaMrope};
 
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
@@ -300,6 +300,10 @@ fn qsa_whole_matches_interp() {
                 dev = dev.pinned(Pins::all(BF16_FORM));
             }
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            for s in &plan.steps {
+                let bad = opencl_reserved(&kernel_text(s, tessera_gpukit::backend::Backend::Intel));
+                assert!(bad.is_empty(), "{} bound {bad:?}", s.kernel.name());
+            }
             let mut runner = open(plan, &settings).unwrap();
             for (i, t) in w.iter().enumerate() {
                 runner.load(i as u32, t.view()).unwrap();

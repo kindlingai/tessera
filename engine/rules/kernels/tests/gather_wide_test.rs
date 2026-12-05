@@ -10,8 +10,8 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, named};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_run_device::testing::{host, runs};
+use tessera_testkit::{Noise, max_abs_diff, opencl_reserved};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
@@ -196,4 +196,17 @@ fn gather_vector_width() {
             matches!(step.kernel.launches(step)[0].shape, tessera_lower::Shape::Line(n) if n == expected)
         );
     }
+}
+
+#[test]
+fn gather_source_clean() {
+    let g = embed_graph(13, 12, Dim::fixed(Rows, 3));
+    let dev = Device::guess(&host()).favoring("gather");
+    let plan = lower(&g, 0, &[], &dev).unwrap();
+    let step = plan.steps.iter().find(|s| s.rule == "gather").unwrap();
+    let tessera_lower::Source::Made(body) = step.kernel.source() else {
+        panic!()
+    };
+    let found = opencl_reserved(&body.text().bounded(tessera_codegen::Dialect::OpenCl, None));
+    assert!(found.is_empty(), "gather bound {found:?}");
 }
