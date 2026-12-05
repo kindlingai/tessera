@@ -230,7 +230,7 @@ struct Counter {
     tracked: Arc<Mutex<Tracked>>,
     at: usize,
     scratch: HashMap<u32, Vec<u64>>,
-    /// True for a GPU runner. Only a GPU runner holds a state stage.
+    /// GPU runners hold a state stage.
     staged: bool,
 }
 
