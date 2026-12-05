@@ -294,6 +294,18 @@ fn decode_moe_knobs() {
         );
     }
 
+    // Atomic mix adds in the down kernel, no Mean.
+    let atomic = lower(
+        &g,
+        0,
+        &[(Rows, 1)],
+        &dev_knobs(&[("picked_trellis_decode:atomic_mix", 1)]),
+    );
+    let atomic = atomic.unwrap();
+    assert_eq!(plan_entries(&atomic), s_u);
+    assert_eq!(atomic.steps.len(), 2);
+    assert_eq!(atomic.steps[1].kernel.order(), Order::Any);
+
     let dev = dev_knobs(&[
         ("picked_trellis_decode:chunk", 2),
         ("picked_trellis_decode:fc1_k3_min_blocks", 2),

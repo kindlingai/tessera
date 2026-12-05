@@ -28,6 +28,7 @@ constexpr u32 DEC_DOWN_Y_BF16 = 1u << 5u;
 constexpr u32 DEC_W_BF16 = 1u << 6u;
 constexpr u32 DEC_NO_MIX = 1u << 7u;
 constexpr u32 DEC_OUT_BF16 = 1u << 8u;
+constexpr u32 DEC_ZERO_PHASE = 1u << 24u;
 #endif
 }  // namespace
 
@@ -525,6 +526,24 @@ extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_k
 
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 
+// Atomic mix: first launch zeroes the token rows.
+static __device__ __forceinline__ bool dec_maybe_zero(
+    float* out, u32 total_rows, u32 k_top, u32 out_dim, u32 flags) {
+    if ((flags & DEC_ZERO_PHASE) == 0u) return false;
+    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x;
+    u64 n_v4 = (u64(total_rows / k_top) * out_dim) >> 2u;
+    if (idx < n_v4) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(reinterpret_cast<uint4*>(out) + idx), "r"(0u), "r"(0u), "r"(0u), "r"(0u)
+                     : "memory");
+#else
+        reinterpret_cast<float4*>(out)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
+    }
+    return true;
+}
+
 // Off-rank picks get zero rows, so the sum skips them.
 template <bool DUAL>
 static __device__ __forceinline__ void dec_zero_off(
@@ -764,6 +783,7 @@ static __device__ __forceinline__ bool dec_down_setup(
 }
 
 #define DEC_DOWN_PROLOGUE(DUAL, K2ARG, WW)                                                       \
+    if (dec_maybe_zero(out, total_rows, k_top, out_dim, flags)) return;                          \
     __shared__ dec_down_smem<WW> sm; __shared__ u32 sm_rids[8];                                  \
     u32 ob0, slot; bool has1; dec_slot ds;                                                       \
     if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2ARG,       \

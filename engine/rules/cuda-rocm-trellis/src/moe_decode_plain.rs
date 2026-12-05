@@ -1,5 +1,6 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
+use super::PtrCastBf16;
 use super::moe::{BLOCK, coded_compute, group_draft, parse_trellis, prefill_min_rows};
 use super::moe_decode::{
     DEC_BM, DEC_DOWN_Y_BF16, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN,
@@ -60,7 +61,8 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         fc1_flags |= DEC_INNER_BF16;
     }
 
-    let mut down_flags = DEC_NO_MIX;
+    let atomic = !plain && tune.atomic_mix() != 0;
+    let mut down_flags = if atomic { 0 } else { DEC_NO_MIX };
     if dc.grouped {
         down_flags |= DEC_GROUPED;
     }
@@ -71,14 +73,17 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         }
     }
     if c.down.y_bf16 {
-        down_flags |= DEC_DOWN_Y_BF16 | DEC_OUT_BF16;
+        down_flags |= DEC_DOWN_Y_BF16;
+        if !atomic {
+            down_flags |= DEC_OUT_BF16;
+        }
     }
     if let Some((true, _)) = dc.mix {
         down_flags |= DEC_W_BF16;
     }
     let form = |bf16: bool| if bf16 { BF16_FORM } else { F32_FORM };
     // Write rows once, then sum over k in order.
-    let mix = dc.mix.map(|(w_bf16, out_bf16)| Mean {
+    let mix = dc.mix.filter(|_| !atomic).map(|(w_bf16, out_bf16)| Mean {
         outer: Extent::Fixed(c.rows),
         count: Extent::Fixed(c.k_top),
         count_b: 0,
@@ -90,10 +95,12 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         out_form: form(out_bf16),
     });
     // BF16 pick rows fill half the f32 words.
-    let out_len = match mix.is_some() && c.down.y_bf16 {
-        true => (c.total_rows * c.out_dim).div_ceil(2),
-        false => c.total_rows * c.out_dim,
+    let out_len = match (atomic, mix.is_some() && c.down.y_bf16) {
+        (true, _) => c.rows * c.out_dim,
+        (false, true) => (c.total_rows * c.out_dim).div_ceil(2),
+        (false, false) => c.total_rows * c.out_dim,
     };
+    let cast_bf16 = atomic && matches!(dc.mix, Some((_, true)));
 
     let mut base_fc1_reads = vec![
         Read::Node(c.x_in),
@@ -195,6 +202,11 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
             let reads = [rows[0], rows[1], Read::Node(c.w_t)];
             let mixed = Draft::new(mean, reads, c.rows * c.out_dim);
             drafts.push(mixed.choice(way));
+        }
+        if cast_bf16 {
+            let cast = PtrCastBf16 { len: out_len };
+            let draft = Draft::new(cast, [Read::Draft(down_idx)], out_len);
+            drafts.push(draft.choice(way));
         }
     }
     drafts

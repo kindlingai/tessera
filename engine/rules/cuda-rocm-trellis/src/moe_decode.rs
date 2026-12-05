@@ -40,6 +40,7 @@ pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
 pub(crate) const DEC_W_BF16: u32 = 1 << 6;
 pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
 pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
+const DEC_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
     moe_decode_source,
@@ -52,6 +53,7 @@ tessera_lower::knob_table! {
     group_min_rows = 4, knob 2..=33;
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
+    atomic_mix = 0, knob 0..=1;
     chunk, knob 1..=4, unset;
     k3_min_blocks, knob 1..=16, unset;
     fc1_k3_min_blocks, knob 1..=16, unset;
@@ -433,12 +435,12 @@ fn down_source(k: &DecDown) -> Source {
     moe_decode_source_with(entry, defs)
 }
 
-/// Fused decode rotated trellis down projection, one row per pick.
+/// Fused decode trellis down projection, rows or atomic mix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "picked_trellis_dec_down",
     source = down_source(self),
-    order = Order::PerConfig,
+    order = if (self.flags & DEC_NO_MIX) != 0 { Order::PerConfig } else { Order::Any },
     launches = down_launches,
     load = down_load,
     needs = dtr_needs(down_smem(self)),
@@ -550,22 +552,33 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             Arg::value(&flags),
         ]
     };
-    let n_ob = k.out_dim / BLOCK;
-    let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
-    vec![Launch {
-        args: make_args(k.flags),
-        shape: Shape::Grid {
-            across,
-            down: k.max_slots,
-            threads: THREADS,
-        },
-    }]
+    if (k.flags & DEC_NO_MIX) != 0 {
+        let n_ob = k.out_dim / BLOCK;
+        let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
+        return vec![Launch {
+            args: make_args(k.flags),
+            shape: Shape::Grid {
+                across,
+                down: k.max_slots,
+                threads: THREADS,
+            },
+        }];
+    }
+    down_two_phase(
+        k.rows,
+        k.out_dim,
+        k.max_slots,
+        k.dual_ob,
+        make_args(k.flags | DEC_ZERO_PHASE),
+        make_args(k.flags),
+    )
 }
 
 fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     let n_ob = k.out_dim / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let grouped = (k.flags & DEC_GROUPED) != 0;
+    let no_mix = (k.flags & DEC_NO_MIX) != 0;
     let chunks = k.ffn / BLOCK;
     let ids_bytes = if grouped {
         4 * meta_len(k.total_rows, k.count, DEC_BM)
@@ -578,17 +591,21 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         ids_bytes as f64,
         (4 * k.max_slots * k.out_dim) as f64,
     ];
+    if !no_mix {
+        reads.push((elem((k.flags & DEC_W_BF16) != 0) * k.total_rows) as f64);
+    }
     if (k.flags & DEC_HAS_SIGNS_OUT) != 0 {
         let sg_elem = elem((k.flags & DEC_SIGNS_OUT_BF16) != 0);
         reads.push((sg_elem * k.out_dim) as f64);
     }
     let out_elem = elem((k.flags & DEC_OUT_BF16) != 0);
+    let out_rows = if no_mix { k.total_rows } else { k.rows };
     let mut load = Load {
         threads: across * k.max_slots * THREADS,
         group: THREADS,
         trips: chunks as f64,
         reads,
-        written: (out_elem * k.total_rows * k.out_dim) as f64,
+        written: (out_elem * out_rows * k.out_dim) as f64,
         flight: 1024.0,
         group_bytes: down_smem(k) as f64,
         ..Load::default()
