@@ -4,7 +4,7 @@ use tessera_kv::Stats;
 
 /// The pool's room and the next request's need.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Ask {
+pub struct Ask {
     /// The batch has other requests.
     pub busy: bool,
     /// Rows outside the pages of live answers.
@@ -14,7 +14,7 @@ pub(crate) struct Ask {
 }
 
 impl Ask {
-    pub(crate) fn of(pool: Stats, busy: bool, prompt: usize) -> Self {
+    pub fn of(pool: Stats, busy: bool, prompt: usize) -> Self {
         Self {
             busy,
             free: pool.size.saturating_sub(pool.worst.max(pool.active)),
@@ -29,12 +29,12 @@ pub trait Admit: Send {
 }
 
 /// A busy batch keeps spare rows for its answers.
-pub(crate) struct Headroom {
+pub struct Headroom {
     pub rows: usize,
 }
 
 impl Headroom {
-    pub(crate) const DEFAULT_ROWS: usize = 2048;
+    pub const DEFAULT_ROWS: usize = 2048;
 }
 
 impl Default for Headroom {

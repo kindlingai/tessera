@@ -1,70 +1,144 @@
 //! Preemption, resume, and tiered KV restore for `BatchMtp`.
 
-use super::{ActiveSeq, BatchMtp, PrefillSeq, admit};
+use super::{ActiveSeq, BatchCore, BatchMtp, PrefillSeq, admit};
 use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
-use std::collections::VecDeque;
-use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Error, Event, ExactAdopt, Reason, Request, Sink, TapsBuf, VisualPrompt,
+    Error, ExactAdopt, PausedActive, PausedPrefill, Request, ResumeState, Row, Sink, SlicedPrefill,
+    TapsBuf, TapsSlice, VisualPrompt,
 };
 use tessera_lower::Wants;
 
-/// Emits a prefix-reuse event when `skip` rows were kept.
-pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
-    if skip > 0
-        && let Some(cb) = sink
-    {
-        let _ = cb(Event::Kept(skip));
+impl BatchCore<'_> {
+    /// Expands the target paged KV pool when `front_len` needs headroom.
+    pub(crate) fn grow_target_kv(&mut self, front_len: usize) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let Some(need) = kept.grow_needed_for_admit(front_len) else {
+            return;
+        };
+        let (cur, max) = (kept.pool_pages(), self.target.max_pool_pages());
+        if cur >= max || need <= cur {
+            return;
+        }
+        let target = self.grown(cur).max(need).min(max);
+        if let Ok(got) = self.target.resize_kv_pool(target)
+            && let Some(kept) = &mut self.kept
+        {
+            kept.expand(got);
+        }
     }
-}
-
-/// Validates and appends `request` to `waiting`, or finishes at once.
-pub fn queue_request(
-    waiting: &mut VecDeque<(Request, Sink)>,
-    max_ctx: usize,
-    request: Request,
-    mut sink: Sink,
-) {
-    if request.tokens.is_empty() || request.tokens.len() > max_ctx {
-        sink(Event::Done(Reason::Context));
-        return;
-    }
-    if request.max_tokens == 0 {
-        sink(Event::Done(Reason::Length));
-        return;
-    }
-    waiting.push_back((request, sink));
-}
-
-/// Decoding state preserved while a preempted `ActiveSeq` re-prefills its history.
-pub(crate) struct ResumeState {
-    pub(crate) request: Request,
-    pub(crate) history: Vec<u32>,
-    pub(crate) start: usize,
-    pub(crate) anchor: u32,
-    pub(crate) emitted: usize,
-    pub(crate) sampler: Sampler,
-}
-
-/// Preempted prefill waiting for KV pool room to resume.
-pub(crate) struct PausedPrefill {
-    pub(crate) request: Request,
-    pub(crate) sink: Option<Sink>,
-    pub(crate) visual: Option<VisualPrompt>,
-}
-
-/// Preempted active decode waiting for KV pool room to resume.
-pub(crate) struct PausedActive {
-    pub(crate) resume: ResumeState,
-    pub(crate) sink: Option<Sink>,
-    pub(crate) visual: Option<VisualPrompt>,
 }
 
 impl BatchMtp<'_> {
     pub(crate) fn has_paused(&self) -> bool {
         !self.paused_active.is_empty() || !self.paused_prefill.is_empty()
+    }
+
+    pub(crate) fn has_sliced(&self) -> bool {
+        self.prefilling.iter().any(|s| s.sliced.is_some())
+    }
+
+    /// Starts a sliced prefill chunk when active decode waits.
+    pub(super) fn start_slice(
+        &mut self,
+        seq: &mut PrefillSeq,
+        rows: &[Row],
+        pos0: usize,
+        len: usize,
+    ) -> Result<bool, Error> {
+        let base = self.core.prefill_slices.clamp(1, 64);
+        let slices = if len >= 384 {
+            base
+        } else if len >= 128 && base > 1 {
+            base.div_ceil(2).max(2)
+        } else {
+            1
+        };
+        if self.active.is_empty() || slices <= 1 || self.core.target.rank().is_some() {
+            return Ok(false);
+        }
+        let need_rows = self
+            .active
+            .len()
+            .saturating_mul(self.depth.saturating_add(1))
+            .saturating_mul(slices)
+            .saturating_add(64);
+        let free_rows = |k: &tessera_engine_hooks::Kept| {
+            let p = k.totals().pool;
+            p.size.saturating_sub(p.active)
+        };
+        if self
+            .core
+            .kept
+            .as_ref()
+            .is_some_and(|k| free_rows(k) < need_rows)
+        {
+            return Ok(false);
+        }
+        match self.core.target.start_slice(rows, slices)? {
+            TapsSlice::Pending(state) => {
+                seq.sliced = Some(SlicedPrefill {
+                    state,
+                    pos0,
+                    len,
+                    rows_len: rows.len(),
+                });
+            }
+            TapsSlice::Done(taps) => self.finish_chunk(seq, pos0, len, taps)?,
+        }
+        Ok(true)
+    }
+
+    /// Advances a suspended sliced prefill chunk by one slice.
+    pub(super) fn resume_slice(&mut self, mut seq: PrefillSeq) -> Result<(), Error> {
+        let mut sp = seq.sliced.take().expect("sliced prefill");
+        let finish = self.active.is_empty();
+        match self
+            .core
+            .target
+            .resume_slice(&mut sp.state, sp.rows_len, finish)
+        {
+            Ok(Some(taps)) => self.finish_chunk(&mut seq, sp.pos0, sp.len, taps)?,
+            Ok(None) => seq.sliced = Some(sp),
+            Err(Error::Run(tessera_run::Error::Sizing)) => {
+                seq.sliced = Some(sp);
+                self.pause_prefill_seq(seq);
+                return Ok(());
+            }
+            Err(e) => {
+                self.core.target.clear_slice();
+                return Err(e);
+            }
+        }
+        self.prefilling.push_front(seq);
+        Ok(())
+    }
+
+    pub(super) fn finish_chunk(
+        &mut self,
+        seq: &mut PrefillSeq,
+        pos0: usize,
+        len: usize,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        let (n, end) = (seq.request.tokens.len(), pos0 + len);
+        let shifted = &seq.request.tokens[pos0 + 1..end + 1];
+        self.drafter.run_taps(
+            self.core.target,
+            (seq.slot, pos0 as u32),
+            shifted,
+            taps.as_in(),
+            Wants::NONE,
+            true,
+        )?;
+        seq.mtp_valid = end;
+        self.snaps
+            .save(self.exact(), self.core.target, seq.slot, (end, n))?;
+        seq.pos = end;
+        Ok(())
     }
 
     pub(crate) fn retire_slot(
@@ -271,6 +345,9 @@ impl BatchMtp<'_> {
     }
 
     pub(crate) fn pause_prefill_seq(&mut self, seq: PrefillSeq) {
+        if seq.sliced.is_some() {
+            self.core.target.clear_slice();
+        }
         if let Some(resume) = seq.resumed {
             let hist = resume.history.clone();
             let visual = self.retire_slot(seq.slot, hist, seq.mtp_valid);
@@ -280,9 +357,16 @@ impl BatchMtp<'_> {
                 visual,
             });
         } else {
-            let valid = seq.mtp_valid.min(seq.request.tokens.len());
-            let hist = seq.request.tokens[..valid.saturating_add(1).min(seq.request.tokens.len())]
-                .to_vec();
+            let valid = if seq.sliced.is_some() {
+                0
+            } else {
+                seq.mtp_valid.min(seq.request.tokens.len())
+            };
+            let hist = if seq.sliced.is_some() {
+                Vec::new()
+            } else {
+                seq.request.tokens[..valid.saturating_add(1).min(seq.request.tokens.len())].to_vec()
+            };
             let visual = self.retire_slot(seq.slot, hist, valid);
             self.paused_prefill.push_front(PausedPrefill {
                 request: seq.request,
@@ -408,6 +492,9 @@ impl BatchMtp<'_> {
     }
 
     pub(super) fn resume_paused(&mut self) -> Result<(), Error> {
+        if self.has_sliced() {
+            return Ok(());
+        }
         let can_reuse = self.can_reuse();
         while let Some(front) = self.paused_active.front() {
             let tokens = front.resume.history.clone();
@@ -436,6 +523,7 @@ impl BatchMtp<'_> {
                     d_ctx_pos: 0,
                     d_buf: Vec::new(),
                     resumed: Some(paused.resume),
+                    sliced: None,
                 });
             }
         }
@@ -467,6 +555,7 @@ impl BatchMtp<'_> {
                 d_ctx_pos: 0,
                 d_buf: Vec::new(),
                 resumed: None,
+                sliced: None,
             });
         }
         Ok(())

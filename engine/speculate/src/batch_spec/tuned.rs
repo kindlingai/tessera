@@ -2,7 +2,7 @@
 
 use super::admit::Headroom;
 use super::mode::Lone;
-use super::{BatchCore, BatchMtp, RoundHost};
+use super::{BatchCore, BatchMtp, DEFAULT_SLICES, RoundHost};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::spec_len::LoadDepth;
 
@@ -13,6 +13,7 @@ tessera_lower::knob_table! {
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
     tail_answers = Lone::DEFAULT_NEAR, knob 0..=4_096;
     depth_probe = LoadDepth::DEFAULT_PROBE, knob 0..=u64::MAX;
+    prefill_slices = DEFAULT_SLICES, knob 1..=64;
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -23,6 +24,9 @@ impl BatchCore<'_> {
     pub(crate) fn tune(&mut self, knob: Knob) {
         if let Some(rows) = knob("batch", "rows") {
             self.prefill_chunk = rows.max(1);
+        }
+        if let Some(slices) = knob("spec", "prefill_slices") {
+            self.prefill_slices = slices.clamp(1, 64);
         }
         let percent = |name| knob("kv", name).unwrap_or(200);
         self.pool = [percent("grow_percent"), percent("keep_percent")];
