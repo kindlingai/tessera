@@ -103,9 +103,9 @@ fn shape_refusals() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| &r["target"]["rows"])
+        .map(|r| (&r["target"]["rows"], r["step_us"].is_object()))
         .collect();
-    assert_eq!(targets, [&json!(1), &json!(24)]);
+    assert_eq!(targets, [(&json!(1), true), (&json!(24), true)]);
 }
 
 #[test]

@@ -165,6 +165,18 @@ impl Probe {
         view.explain(&mut Cache::default(), launch)
     }
 
+    /// Chip-model seconds and least seconds of each step of `plan`.
+    pub fn step_estimates(&self, recipe: &Recipe, plan: &tessera_lower::Plan) -> Vec<(f64, f64)> {
+        let device = self.device.clone().with(recipe);
+        let mut out = Vec::new();
+        for step in &plan.steps {
+            let est = device.step_seconds(plan, step).unwrap_or(f64::NAN);
+            let bound = device.bound(&*step.kernel, step.write.len).unwrap_or(f64::NAN);
+            out.push((est, bound));
+        }
+        out
+    }
+
     /// The device's name.
     pub fn device(&self) -> &str {
         &self.name
