@@ -542,4 +542,7 @@ fn prefill_tail_fold() {
     assert_eq!(b.fold_take(1024, 0, 1280), Some(1280));
     assert_eq!(b.fold_take(1024, 0, 1281), None);
     assert_eq!(b.fold_take(2048, 0, 2200), None);
+    eng.device.knobs = knobbed(&["batch:tail_fold_pad=0"]);
+    let b = Batch::new(&mut eng, Box::new(Fair));
+    assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
 }
