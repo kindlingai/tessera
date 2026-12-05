@@ -876,7 +876,8 @@ impl BatchMtp<'_> {
             }
         };
         let s_count = self.active.len();
-        let peek = self.core.target.stateful() && spans.iter().any(|&(_, k)| k > 0);
+        let drafted = spans.iter().any(|&(_, k)| k > 0);
+        let peek = self.exact() || (self.core.target.stateful() && drafted);
         let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
         let ranked = self.core.target.rank().is_some();

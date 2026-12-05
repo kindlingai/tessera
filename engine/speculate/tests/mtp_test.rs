@@ -914,10 +914,11 @@ fn mtp_keeps_delivered_tail() {
     zero_last(&mut tw);
     zero_last(&mut mw);
     let (hs, p) = (host_settings(), vec![1u32, 3, 5, 2, 7, 4]);
-    let (mut lps, mut stop) = (req(&p, 10), req(&p, 10));
+    let (mut lps, mut stop, mut late) = (req(&p, 10), req(&p, 10), req(&p, 5));
     (lps.logprobs, stop.stop, stop.min_tokens) = (Some(1), vec![0], 4);
-    // Token cancel, logprob cancel, and a stop that sends nothing.
-    for (first, cut) in [(req(&p, 10), 2), (lps, 5), (stop, 0)] {
+    (late.stop, late.min_tokens) = (vec![0], 4);
+    // Token cancel, logprob cancel, and stops that send nothing.
+    for (first, cut) in [(req(&p, 10), 2), (lps, 5), (stop, 0), (late, 0)] {
         let (mut t, mut d) = (open_target(&g, &tw, 48, &hs), open_mtp(&mg, &mw, 48, &hs));
         let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
         b.reuse();
