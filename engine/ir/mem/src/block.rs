@@ -512,6 +512,7 @@ macro_rules! block_forms {
             (INT2_G32, "int2_g32", 17, F16, Crumb, 32, false, false, "Group-wise int2: an f16 scale, then 32 2-bit codes."),
             (INT2_G128, "int2_g128", 18, F16, Crumb, 128, false, false, "`INT2_G32` with groups of 128."),
             (FP8_G128, "fp8_g128", 31, F32Scale, E4M3, 128, false, false, "Block fp8: an f32 scale, then 128 e4m3 codes."),
+            (MXINT8, "mxint8", 40, E8M0, I8, 32, false, false, "MX int8: an e8m0 scale, then 32 signed bytes."),
         }
     };
 }

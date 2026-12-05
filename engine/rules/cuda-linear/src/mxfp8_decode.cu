@@ -73,8 +73,8 @@ TESSERA_FN void mxd_accum8(
         uint2 qw = mxd_ld_sm2(sm_u32, w0_idx + step * 66u, sh);
         u64 col = col0 + u64(step << 8);
 #if defined(X_BF16)
-        float2 wa0 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x >> 16u), sc);
-        float2 wb0 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.y), sc), wb1 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.y >> 16u), sc);
+        float2 wa0 = mxd_scale2(mma::w8x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc);
+        float2 wb0 = mxd_scale2(mma::w8x2_to_f32x2(qw.y), sc), wb1 = mxd_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc);
 #pragma unroll
         for (u32 r = 0u; r < M; r++) {
             float4 xa, xb;
@@ -83,13 +83,13 @@ TESSERA_FN void mxd_accum8(
             acc[r] = fmaf(wb0.x, xb.x, fmaf(wb0.y, xb.y, fmaf(wb1.x, xb.z, fmaf(wb1.y, xb.w, acc[r]))));
         }
 #else
-        float2 wa0 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.x >> 16u), sc);
+        float2 wa0 = mxd_scale2(mma::w8x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc);
 #pragma unroll
         for (u32 r = 0u; r < M; r++) {
             float4 xa = *reinterpret_cast<const float4*>(x + u64(r) * u64(k) + col);
             acc[r] = fmaf(wa0.x, xa.x, fmaf(wa0.y, xa.y, fmaf(wa1.x, xa.z, fmaf(wa1.y, xa.w, acc[r]))));
         }
-        float2 wb0 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.y), sc), wb1 = mxd_scale2(mma::e4m3x2_to_f32x2(qw.y >> 16u), sc);
+        float2 wb0 = mxd_scale2(mma::w8x2_to_f32x2(qw.y), sc), wb1 = mxd_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc);
 #pragma unroll
         for (u32 r = 0u; r < M; r++) {
             float4 xb = *reinterpret_cast<const float4*>(x + u64(r) * u64(k) + col + 4u);
@@ -112,7 +112,7 @@ TESSERA_FN void mxd_tail256(
     u64 col0 = u64(k_base) + u64(lane << 3);
 #pragma unroll 1
     for (u32 i = 0u; i < 8u; i++) {
-        float wv = mma::e4m3_to_f32(qp[i]) * sc;
+        float wv = mma::w8_to_f32(qp[i]) * sc;
 #pragma unroll
         for (u32 r = 0u; r < M; r++) acc[r] = fmaf(wv, mma::load_e(x, u64(r) * u64(k) + col0 + u64(i)), acc[r]);
     }
