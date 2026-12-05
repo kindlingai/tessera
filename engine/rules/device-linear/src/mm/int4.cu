@@ -81,10 +81,10 @@ static __device__ __forceinline__ void fg_int4_small(
         const u8* wr2 = wr0 + 2ull * row_bytes;
         const u8* wt = w + u64(n0 + r_base + (lane >> 1u)) * row_bytes + 256u + ((lane & 1u) << 4u);
         u64 off0 = u64(ch) * 144ull;
-        uint4 cur0 = fg_ld_nc4(wr0 + off0);
-        uint4 cur1 = fg_ld_nc4(wr2 + off0);
+        uint4 cur0 = matmul::ld_nc4(wr0 + off0);
+        uint4 cur1 = matmul::ld_nc4(wr2 + off0);
         uint4 cur2;
-        if (lane < 8u) cur2 = fg_ld_nc4(wt + off0);
+        if (lane < 8u) cur2 = matmul::ld_nc4(wt + off0);
         for (; ch + 1u < ch1; ch += 2u) {
             if (ch > ch0) prim::block_sync();
             *reinterpret_cast<uint4*>(&sm.sw[r_base + r_pair][c16 << 2u]) = cur0;
@@ -95,9 +95,9 @@ static __device__ __forceinline__ void fg_int4_small(
             prim::block_sync();
             if (ch + 3u < ch1) {
                 u64 noff = u64(ch + 2u) * 144ull;
-                cur0 = fg_ld_nc4(wr0 + noff);
-                cur1 = fg_ld_nc4(wr2 + noff);
-                if (lane < 8u) cur2 = fg_ld_nc4(wt + noff);
+                cur0 = matmul::ld_nc4(wr0 + noff);
+                cur1 = matmul::ld_nc4(wr2 + noff);
+                if (lane < 8u) cur2 = matmul::ld_nc4(wt + noff);
             }
             fg_int4_step<NT, 4u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
         }
@@ -107,10 +107,10 @@ static __device__ __forceinline__ void fg_int4_small(
         u64 off = u64(ch) * 144ull;
         u32 rl = lane >> 3u, cl = lane & 7u;
         *reinterpret_cast<uint4*>(&sm.sw[r_base + rl][cl << 2u]) =
-            fg_ld_nc4(w + u64(n0 + r_base + rl) * row_bytes + off + (cl << 4u));
+            matmul::ld_nc4(w + u64(n0 + r_base + rl) * row_bytes + off + (cl << 4u));
         if (lane < 4u) {
             *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][32u]) =
-                fg_ld_nc4(w + u64(n0 + r_base + lane) * row_bytes + off + 128u);
+                matmul::ld_nc4(w + u64(n0 + r_base + lane) * row_bytes + off + 128u);
         }
         prim::block_sync();
         fg_int4_step<NT, 2u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);

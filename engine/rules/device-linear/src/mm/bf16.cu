@@ -28,7 +28,7 @@
 
 #if !defined(X_BF16)
 template <bool NC> static __device__ __forceinline__ float4 bf_ld4(const float* p) {
-    if constexpr (NC) { uint4 u = fg_ld_nc4(p); return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)); }
+    if constexpr (NC) { uint4 u = matmul::ld_nc4(p); return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w)); }
     return *reinterpret_cast<const float4*>(p);
 }
 static __device__ __forceinline__ uint4 bf_pk8(float4 a, float4 b) {

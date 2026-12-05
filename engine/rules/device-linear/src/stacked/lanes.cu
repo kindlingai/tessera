@@ -53,7 +53,7 @@ extern "C" __global__ __launch_bounds__(256, ST_LANES_BLK) void tessera_stacked_
     const mma::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (u32 i = lane << 3; i < k; i += 256u) {
-        uint4 h = fg_ld_nc4(wr + i);
+        uint4 h = matmul::ld_nc4(wr + i);
         float a0 = __uint_as_float(h.x << 16), a1 = __uint_as_float(h.x & 0xFFFF0000u);
         float a2 = __uint_as_float(h.y << 16), a3 = __uint_as_float(h.y & 0xFFFF0000u);
         float a4 = __uint_as_float(h.z << 16), a5 = __uint_as_float(h.z & 0xFFFF0000u);
@@ -70,7 +70,7 @@ extern "C" __global__ __launch_bounds__(256, ST_LANES_BLK) void tessera_stacked_
 #pragma unroll
     for (u32 r = 0u; r < 8u; r++) {
         if (r >= nr) break;
-        float s = fg_warp_sum(acc[r]);
+        float s = matmul::warp_sum(acc[r]);
         if (lane == 0u) mma::store_y(out, u64(batch) * o_bs + u64(r0 + r) * o_rs + col, s);
     }
 }
