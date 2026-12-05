@@ -81,12 +81,16 @@ pub struct Mock {
     pub units: usize,
     /// Bytes a second.
     pub bandwidth: f64,
+    /// Replaces the base `lanes`.
+    pub lanes: Option<usize>,
     /// Replaces the base `group_threads`.
     pub group_threads: Option<usize>,
     /// Replaces the base `group_bytes`.
     pub group_bytes: Option<usize>,
     /// The bf16 matrix tile, if the device has one.
     pub bf16_tile: Option<[usize; 3]>,
+    /// The block-scaled mxfp8 tile, if the device has one.
+    pub mxfp8_tile: Option<[usize; 3]>,
 }
 
 /// Forms of weights, activations and outputs, by name.
@@ -242,7 +246,8 @@ impl Case {
         match &self.platform {
             Target::Host => true,
             Target::Mock(m) => {
-                m.arch == arch && m.group_threads.is_none() && m.group_bytes.is_none()
+                let limits = [m.lanes, m.group_threads, m.group_bytes];
+                m.arch == arch && limits.iter().all(Option::is_none)
             }
         }
     }
@@ -304,6 +309,9 @@ impl Mock {
         let mut limits = Limits::assumed();
         limits.group_bytes = 48 * 1024;
         limits.dynamic_group_bytes = 99 * 1024;
+        if let Some(lanes) = self.lanes {
+            limits.lanes = lanes;
+        }
         if let Some(threads) = self.group_threads {
             limits.group_threads = threads;
         }
@@ -318,6 +326,7 @@ impl Mock {
         plat.bandwidth = self.bandwidth;
         if let Some(row) = plat.row.as_mut() {
             row.bf16_tile = self.bf16_tile;
+            row.mxfp8_tile = self.mxfp8_tile;
         }
         Ok(plat)
     }
