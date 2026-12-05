@@ -6,7 +6,10 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
+use tessera_lower::module::Target;
+use tessera_lower::{
+    Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree, find_knob,
+};
 
 tessera_lower::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
@@ -455,6 +458,9 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
+        "mxfp8p" if narrow_takes(tree, n, k) => {
+            return Some(Err(format!("{n}x{k} goes to the planar narrow GEMV")));
+        }
         "mxfp8" | "mxfp8p" if k.is_multiple_of(256) => GemvKind::Mxfp8,
         "mxfp8" => return Some(Err(format!("k={k} is not a multiple of 256 for mxfp8"))),
         "int4_g32" if k.is_multiple_of(256) && n.is_multiple_of(2) => GemvKind::Int4,
@@ -471,6 +477,23 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         }
     };
     Some(Ok((kind, x, x_bf16, rms_eps)))
+}
+
+/// Whether the faster narrow GEMV takes this MXFP8P `n`x`k`.
+fn narrow_takes(tree: &Tree, n: usize, k: usize) -> bool {
+    let row1 = Target {
+        rows: 1,
+        chip: &tree.chip,
+    };
+    let knob = |name| {
+        let default = find_knob("mxfp8_narrow", name).and_then(|kn| kn.default);
+        let set = tree.knobs.at("mxfp8_narrow", name, &row1);
+        set.map(|v| v as u64).or(default)
+    };
+    match (knob("max_narrow_n"), knob("min_narrow_k")) {
+        (Some(max_n), Some(min_k)) => n as u64 <= max_n && k as u64 >= min_k,
+        _ => false,
+    }
 }
 
 /// The RDNA 3/3.5 kind, or why none fits.
