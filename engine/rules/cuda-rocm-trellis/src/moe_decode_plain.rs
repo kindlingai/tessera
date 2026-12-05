@@ -77,7 +77,7 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         down_flags |= DEC_W_BF16;
     }
     let form = |bf16: bool| if bf16 { BF16_FORM } else { F32_FORM };
-    // Write rows once; sum over k in order.
+    // Write rows once, then sum over k in order.
     let mix = dc.mix.map(|(w_bf16, out_bf16)| Mean {
         outer: Extent::Fixed(c.rows),
         count: Extent::Fixed(c.k_top),
