@@ -266,27 +266,9 @@ impl Graph {
             Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::AttnRes(spec) => sizeless!(spec, sized, prev, width, max_rows),
             Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
-            Graph::QsaIndex(spec) => {
-                let mut spec = spec.clone();
-                if !sized {
-                    (spec.seqs, spec.context, spec.max_rows) = (0, 0, spec.max_rows.map(|_| 0));
-                }
-                format!("{spec:?}")
-            }
-            Graph::Listed(spec) => {
-                let mut spec = spec.clone();
-                if !sized {
-                    (spec.seqs, spec.context) = (0, 0);
-                }
-                format!("{spec:?}")
-            }
-            Graph::SplitMla(spec) => {
-                let mut spec = spec.clone();
-                if !sized {
-                    (spec.seqs, spec.context, spec.max_rows) = (0, 0, 0);
-                }
-                format!("{spec:?}")
-            }
+            Graph::QsaIndex(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::Listed(spec) => sizeless!(spec, sized, seqs, context),
+            Graph::SplitMla(spec) => sizeless!(spec, sized, seqs, context, max_rows),
         }
     }
 }
