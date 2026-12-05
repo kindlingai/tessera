@@ -133,5 +133,50 @@
     "spread": [],
     "want": {"kernel": "picked_q8_0"},
     "tol": {"abs": 0.0, "peak": 0.001}
+  },
+  {
+    "name": "strix_routed_bf16",
+    "graph": {"routed": {"max_seqs": 4, "max_rows": 8, "experts": 4, "width": 64, "out": 32}},
+    "sizes": {"Seqs": 2, "Rows": 5},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "Radeon 8060S Graphics", "units": 40, "bandwidth": 256000000000.0}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "picked_bf16"},
+    "tol": {"abs": 0.0, "peak": 0.001}
+  },
+  {
+    "name": "strix_routed_f32",
+    "graph": {"routed": {"max_seqs": 4, "max_rows": 8, "experts": 4, "width": 64, "out": 32}},
+    "sizes": {"Seqs": 2, "Rows": 5},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "Radeon 8060S Graphics", "units": 40, "bandwidth": 256000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "picked"},
+    "tol": {"abs": 0.0, "peak": 0.001}
+  },
+  {
+    "name": "strix_routed_q8_0",
+    "graph": {"routed": {"max_seqs": 4, "max_rows": 8, "experts": 4, "width": 64, "out": 32}},
+    "sizes": {"Seqs": 2, "Rows": 5},
+    "platform": {"mock": {"backend": "rocm", "arch": "gfx1151", "name": "Radeon 8060S Graphics", "units": 40, "bandwidth": 256000000000.0}},
+    "pins": {"weights": "q8_0", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "picked_q8_0"},
+    "tol": {"abs": 0.0, "peak": 0.001}
   }
 ]
