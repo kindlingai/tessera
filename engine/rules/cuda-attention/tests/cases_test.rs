@@ -10,6 +10,11 @@ fn cases_match() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
     tessera_rule_cases::testing::check_dir(
         &dir,
-        &["fast_gqa256_attend", "fast_gqa256_f32_attend", "fast_qsa"],
+        &[
+            "fast_gqa256_attend",
+            "fast_gqa256_f32_attend",
+            "fast_mla_attend",
+            "fast_qsa",
+        ],
     );
 }
