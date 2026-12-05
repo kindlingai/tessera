@@ -91,6 +91,7 @@ pub enum Graph {
     AttnRes(AttnRes),
     NormGate(NormGate),
     QsaIndex(QsaIndex),
+    Listed(Listed),
 }
 
 /// The device the pick check lowers for.
@@ -189,6 +190,7 @@ impl Graph {
             Graph::AttnRes(spec) => attn_res(spec),
             Graph::NormGate(spec) => norm_gate(spec),
             Graph::QsaIndex(spec) => qsa_index(spec),
+            Graph::Listed(spec) => listed(spec),
         }
     }
 
@@ -266,6 +268,13 @@ impl Graph {
                 let mut spec = spec.clone();
                 if !sized {
                     (spec.seqs, spec.context, spec.max_rows) = (0, 0, spec.max_rows.map(|_| 0));
+                }
+                format!("{spec:?}")
+            }
+            Graph::Listed(spec) => {
+                let mut spec = spec.clone();
+                if !sized {
+                    (spec.seqs, spec.context) = (0, 0);
                 }
                 format!("{spec:?}")
             }
