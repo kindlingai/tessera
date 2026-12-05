@@ -143,7 +143,7 @@ fn decode_moe_selection() {
     let k3_u = ["dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"];
     let k3_g = ["ptr_group", "dec_fc1_k3_pmcgx_v2", "dec_down_s_k3_pmcgx_v2"];
 
-    // Ungrouped rows=1, fused signs_in, picks summed by a fixed-order mix.
+    // Ungrouped rows=1: fused signs_in, fixed-order mix.
     let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
     assert_eq!(plan_entries(&p1), k3_u);
     assert_eq!(p1.steps.len(), 3);
