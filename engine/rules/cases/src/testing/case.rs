@@ -7,8 +7,10 @@ use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{
-    Gate, GdnAb, Hyper, Multi, Near, PickedRows, RmsMix, Swiglu, gdn_ab, hyper, multi, near,
-    picked_rows, resid_gate, rms_mix, swiglu,
+    Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
+    PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, gate_blend, gate_down, gdn_ab, hc_mix,
+    hc_post, hyper, multi, narrow, near, norm_gate, picked_rows, resid_gate, rms_mix, route,
+    shared_mlp, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -59,6 +61,15 @@ pub enum Graph {
     Near(Near),
     Hyper(Hyper),
     RmsMix(RmsMix),
+    Route(Route),
+    WideTopK(WideTopK),
+    GateDown(GateDown),
+    GateBlend(GateBlend),
+    HcMix(HcMix),
+    HcPost(HcPost),
+    Narrow(Narrow),
+    SharedMlp(SharedMlp),
+    NormGate(NormGate),
 }
 
 /// The device the pick check lowers for.
@@ -122,6 +133,17 @@ pub enum Want {
     All(Vec<Want>),
 }
 
+/// `spec` as text, with `fields` zeroed unless `sized`.
+macro_rules! sizeless {
+    ($spec:expr, $sized:expr, $($field:ident),+) => {{
+        let mut spec = $spec.clone();
+        if !$sized {
+            $(spec.$field = 0;)+
+        }
+        format!("{spec:?}")
+    }};
+}
+
 impl Graph {
     pub fn build(&self) -> tessera_graph::Graph {
         match self {
@@ -133,6 +155,15 @@ impl Graph {
             Graph::Near(spec) => near(spec),
             Graph::Hyper(spec) => hyper(spec),
             Graph::RmsMix(spec) => rms_mix(spec),
+            Graph::Route(spec) => route(spec),
+            Graph::WideTopK(spec) => wide_top_k(spec),
+            Graph::GateDown(spec) => gate_down(spec),
+            Graph::GateBlend(spec) => gate_blend(spec),
+            Graph::HcMix(spec) => hc_mix(spec),
+            Graph::HcPost(spec) => hc_post(spec),
+            Graph::Narrow(spec) => narrow(spec),
+            Graph::SharedMlp(spec) => shared_mlp(spec),
+            Graph::NormGate(spec) => norm_gate(spec),
         }
     }
 
@@ -196,6 +227,15 @@ impl Graph {
                 }
                 format!("{spec:?}")
             }
+            Graph::Route(spec) => sizeless!(spec, sized, width, top_k, max_rows),
+            Graph::WideTopK(spec) => sizeless!(spec, sized, max_rows, max_width, top_k),
+            Graph::GateDown(spec) => sizeless!(spec, sized, rank, max_rows),
+            Graph::GateBlend(spec) => sizeless!(spec, sized, width, rank, max_rows),
+            Graph::HcMix(spec) => sizeless!(spec, sized, hidden, rank, inject, max_rows),
+            Graph::HcPost(spec) => sizeless!(spec, sized, hc, hidden, max_rows),
+            Graph::Narrow(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
         }
     }
 }
