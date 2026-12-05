@@ -866,17 +866,26 @@ PTR_PRE_FAST(ptr_pre16_t, 6u, trellis::BOOK_PMCGX, 16u, PTR_T16_BLK)
 PTR_PRE_FAST(ptr_pre16_k4_t, 8u, trellis::BOOK_PMCGX, 16u, PTR_T16_BLK)
 PTR_PRE_PMCGX(ptr_pre16_pmcgx_t, 16u, PTR_T16_BLK)
 #elif defined(PTR_PRE_ONLY_MUL1)
-#if PRE_ONLY_NT == 16
-#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre16_##N, K, trellis::BOOK_MUL1, 16u, PTR_T16_BLK)
+#if PRE_ONLY_BOOK == 4
+#define PTR_M1_S _pmul1x_t
+#define PTR_M1_BOOK trellis::BOOK_PMUL1X
+#define PTR_M1_K2_BLK DTR_T8_BLK
 #else
-#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre8_##N, K, trellis::BOOK_MUL1, 8u, (K == 4u ? DTR_T8_K2_BLK : DTR_T8_BLK))
+#define PTR_M1_S _mul1_t
+#define PTR_M1_BOOK trellis::BOOK_MUL1
+#define PTR_M1_K2_BLK DTR_T8_K2_BLK
+#endif
+#if PRE_ONLY_NT == 16
+#define PTR_M1(N, K) PTR_PRE_FAST(PTR_CAT(ptr_pre16_##N, PTR_M1_S), K, PTR_M1_BOOK, 16u, PTR_T16_BLK)
+#else
+#define PTR_M1(N, K) PTR_PRE_FAST(PTR_CAT(ptr_pre8_##N, PTR_M1_S), K, PTR_M1_BOOK, 8u, (K == 4u ? PTR_M1_K2_BLK : DTR_T8_BLK))
 #endif
 #if PRE_ONLY_K2 == 4
-PTR_M1(k2_mul1_t, 4u)
+PTR_M1(k2, 4u)
 #elif PRE_ONLY_K2 == 6
-PTR_M1(k3_mul1_t, 6u)
+PTR_M1(k3, 6u)
 #else
-PTR_M1(k4_mul1_t, 8u)
+PTR_M1(k4, 8u)
 #endif
 #endif
 

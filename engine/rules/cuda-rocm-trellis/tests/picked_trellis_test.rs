@@ -71,7 +71,7 @@ fn cuda_picked_trellis_selection() {
         ("trellis_mix_pmcgx", false, true, 0, "ptr_gen_sk"),
         ("trellis_mix", true, true, 0, "ptr_gen_sk"),
         ("trellis_mix_mul1", true, true, 0, "ptr_gen_sk"),
-        ("trellis_k4_pmul1x", true, true, 0, "ptr_gen_sk"),
+        ("trellis_k4_pmul1x", true, true, 0, "ptr_k4_pmul1x_sk"),
     ];
     for (fname, turned, repeat, post, want_entry) in cases {
         let g = picked_trellis([128, 8, 2304, 1152], turned, repeat, post);
@@ -226,14 +226,14 @@ fn cuda_picked_prefill_selection() {
             true,
             2048,
             Compute::Bf16,
-            &["ptr_group", "ptr_prep", "ptr_pre16_gen"],
+            &["ptr_group", "ptr_prep", "ptr_pre16_k4_pmul1x_t"],
         ),
         (
             "trellis_k4_pmul1x",
             true,
             2048,
             Compute::Exact,
-            &["ptr_group", "ptr_pf4_gen"],
+            &["ptr_group", "ptr_pf4_k4_pmul1x"],
         ),
     ];
     for (fname, turned, m, compute, want_entries) in cases {
@@ -531,7 +531,9 @@ fn cuda_picked_trellis_parity() {
         ("trellis_mix_mul1", Some(&mix_w[..]), true, true, 0, 2, 2),
         ("trellis_mix_pmcgx", Some(&mix_w[..]), true, true, 0, 1, 64),
         ("trellis_mix_pmcgx", Some(&mix_w[..]), true, false, 2, 2, 72),
+        ("trellis_k2_pmul1x", None, true, true, 0, 1, 1),
         ("trellis_k3_pmul1x", None, true, false, 1, 2, 4),
+        ("trellis_k4_pmul1x", None, true, true, 0, 2, 64),
         ("trellis_mix_pmul1x", Some(&mix_w[..]), true, true, 0, 1, 64),
     ];
     for (fname, widths, turned, repeat, post, side, m) in cases {
@@ -615,7 +617,8 @@ fn cuda_picked_trellis_parity() {
         ("trellis_k3_pmcgx", None, true, 0, "ptr_pf1_t"),
         ("trellis_k4_pmcgx", None, true, 0, "ptr_pf1_k4_t"),
         ("trellis_mix", Some(&mix16[..]), true, 0, "ptr_pf1_gen"),
-        ("trellis_k4_pmul1x", None, true, 0, "ptr_pf1_gen"),
+        ("trellis_k2_pmul1x", None, true, 0, "ptr_pf1_k2_pmul1x"),
+        ("trellis_k4_pmul1x", None, true, 0, "ptr_pf1_k4_pmul1x"),
     ];
     for (fname, widths, repeat, post, want_entry) in pf1_cases {
         let case = PickedCase {
