@@ -11,8 +11,8 @@ use tessera_engine_hooks::Kept;
 use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Reason, Request, Row, SlotSnaps, TapsBuf, TapsIn,
-    TokenLogprob, VerifyOut, VisualPrompt, split_len,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Pick, Reason, Request, Row, SlotSnaps, TapsBuf,
+    TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, split_len,
 };
 use tessera_lower::Wants;
 
@@ -226,7 +226,7 @@ impl<'a> BatchCore<'a> {
             mtp_valid: 0,
             sampler,
         };
-        let done = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
+        let (done, _) = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
         let ended = done.is_some() || (self.target.rank().is_none() && act.cancelled);
         (act, ended)
     }
@@ -254,23 +254,24 @@ impl<'a> BatchCore<'a> {
     }
 }
 
-/// Builds verify rows, spans, and sampling flag.
+/// Builds verify rows, spans, and how each row picks.
 pub fn verify_rows<T>(
     active: &[T],
     max_ctx: usize,
     seq_of: impl Fn(&T) -> &ActiveSeq,
-) -> (Vec<Row>, Vec<(usize, usize)>, bool) {
+) -> (Vec<Row>, Vec<(usize, usize)>, Vec<Pick>) {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(active.len());
-    let mut sampling = false;
+    let mut picks = Vec::new();
     for item in active {
         let seq = seq_of(item);
         let k = seq.drafts.len().min(seq.room(max_ctx));
         spans.push((rows.len(), k));
+        let drafts = &seq.drafts[..k];
+        picks.extend(Pick::of(&seq.request, &seq.sampler, drafts, rows.len()));
         seq.verify(&mut rows, k);
-        sampling |= !seq.request.fast_greedy();
     }
-    (rows, spans, sampling)
+    (rows, spans, picks)
 }
 
 pub(crate) use tessera_engine_hooks::prefill_len;
@@ -318,23 +319,28 @@ impl ActiveSeq {
         out: &mut VerifyOut,
         max_ctx: usize,
         hash: &mut u32,
-    ) -> (usize, Vec<u32>, Option<Reason>) {
-        let (accepted, bonus, lps) = match out {
-            VerifyOut::Ids(ids) => {
-                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[off..off + 1 + k]));
+    ) -> (usize, Vec<u32>, Option<Reason>, usize) {
+        let (accepted, bonus, lps) = match out.rows(off, !self.request.fast_greedy()) {
+            VerifyRows::Ids(ids) => {
+                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[..1 + k]));
                 (a, b, Vec::new())
             }
-            VerifyOut::Logits(logits, vocab) => {
-                let (lo, hi) = (off * *vocab, (off + 1 + k) * *vocab);
-                self.sampler.verify_lps(
-                    &self.drafts[..k],
-                    &mut logits[lo..hi],
-                    *vocab,
-                    &[],
-                    0,
-                    self.request.logprobs,
-                )
+            VerifyRows::Drawn(drawn) => {
+                // The same uniforms the host verify draws.
+                let units: Vec<f32> = (0..=k).map(|_| self.sampler.unit()).collect();
+                let drawn: Option<Vec<_>> = drawn[..=k].iter().copied().collect();
+                let rows = drawn.expect("each verify row draws");
+                let (a, b) = accept(&self.drafts[..k], Target::Held(&rows, &units));
+                (a, b, Vec::new())
             }
+            VerifyRows::Logits(logits, vocab) => self.sampler.verify_lps(
+                &self.drafts[..k],
+                &mut logits[..(1 + k) * vocab],
+                vocab,
+                &[],
+                0,
+                self.request.logprobs,
+            ),
         };
         self.drafts[..k].iter().for_each(|&d| fnv_u32(hash, d));
         fnv_u32(hash, accepted as u32);
@@ -346,17 +352,17 @@ impl ActiveSeq {
         self.start += commit;
         self.anchor = bonus;
         self.drafts.clear();
-        let done = self.commit_lps(&committed, &lps, max_ctx);
-        (accepted, committed, done)
+        let (done, sent) = self.commit_lps(&committed, &lps, max_ctx);
+        (accepted, committed, done, sent)
     }
 
-    /// Sends tokens with optional logprobs, returning any stop reason.
+    /// Sends tokens and logprobs, returning any stop and delivered count.
     pub(crate) fn commit_lps(
         &mut self,
         tokens: &[u32],
         lps: &[Option<TokenLogprob>],
         max_ctx: usize,
-    ) -> Option<Reason> {
+    ) -> (Option<Reason>, usize) {
         self.sampler.saw(tokens);
         commit_tokens(
             &self.request,
@@ -865,10 +871,10 @@ impl BatchMtp<'_> {
     }
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
-        let (rows, spans, sampling) = loop {
-            let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
+        let (rows, spans, picks) = loop {
+            let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
-                Ok(()) => break (rows, spans, sampling),
+                Ok(()) => break (rows, spans, picks),
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
                     continue;
                 }
@@ -876,8 +882,9 @@ impl BatchMtp<'_> {
             }
         };
         let s_count = self.active.len();
-        let peek = self.core.target.stateful() && spans.iter().any(|&(_, k)| k > 0);
-        let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
+        let drafted = spans.iter().any(|&(_, k)| k > 0);
+        let peek = self.exact() || (self.core.target.stateful() && drafted);
+        let (mut out, raw_taps) = self.step_verify_batch(&rows, &picks, peek)?;
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
@@ -886,7 +893,7 @@ impl BatchMtp<'_> {
         let mut ends = Vec::new();
         for (i, &(off, k)) in spans.iter().enumerate() {
             let (old_start, prev_emitted) = (self.active[i].start as u32, self.active[i].emitted);
-            let (accepted, mut committed, done) = self.active[i].apply_verify(
+            let (accepted, mut committed, done, sent) = self.active[i].apply_verify(
                 k,
                 off,
                 &mut out,
@@ -901,11 +908,8 @@ impl BatchMtp<'_> {
             }
             seq.draft_vocab.observe(&committed);
             let fin = done.is_some() || (!ranked && seq.cancelled);
-            let keep_n = if fin {
-                1 + (seq.emitted - prev_emitted).min(accepted)
-            } else {
-                1 + accepted
-            };
+            let floor = usize::from(!peek).max(usize::from(ranked) * (seq.emitted - prev_emitted));
+            let keep_n = if fin { sent.max(floor) } else { 1 + accepted };
             keep[off..off + keep_n].fill(true);
             seq.history.extend_from_slice(&committed);
             if fin {

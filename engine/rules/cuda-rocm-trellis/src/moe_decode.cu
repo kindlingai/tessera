@@ -51,6 +51,10 @@ constexpr u32 DEC_ZERO_PHASE = 1u << 24u;
 #ifndef DEC_GEN_BLK
 #define DEC_GEN_BLK 2
 #endif
+// Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v2`.
+#define DEC_CAT3(a, b, c) a##b##c
+#define DEC_NAME3(a, b, c) DEC_CAT3(a, b, c)
+#define DEC_DN_EMITX(S, K2, B, W) DEC_DN_EMIT(S, K2, B, W)
 
 template <u32 WT_WORDS>
 union alignas(16) dec_fc1_smem {
@@ -156,6 +160,7 @@ template <template <u32, u32> class Run, class... A>
 static __device__ void dec_dispatch(u32 k2, u32 book, A&&... a) {
     switch (book) {
         case trellis::BOOK_PMCGX: dec_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); break;
+        case trellis::BOOK_PMUL1X: dec_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MUL1: dec_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MCG: dec_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...); break;
         default: break;
@@ -167,6 +172,7 @@ static __device__ void dec_k2_dispatch(u32 k2, u32 book, A&&... a) {
     switch (book) {
         case trellis::BOOK_PMUL1X_F16: dec_k2_by_bits<Run, trellis::BOOK_PMUL1X_F16>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_PMCGX: dec_k2_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); break;
+        case trellis::BOOK_PMUL1X: dec_k2_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MUL1: dec_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MCG: dec_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...); break;
         default: break;
@@ -470,6 +476,10 @@ DEC_FC1_FAST(dec_fc1_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, 1536u, DEC_FC1_K3_BLK
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
 DEC_FC1_FAST(dec_fc1_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, 2048u, DEC_PMCGX_BLK)
 #endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4
+DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_v2), DEC_ONLY_K2, trellis::BOOK_PMUL1X,
+             256u * DEC_ONLY_K2, (DEC_ONLY_K2 == 8 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
+#endif
 #undef DEC_FC1_FAST
 
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && !defined(DEC_ONLY_K2))
@@ -526,6 +536,7 @@ extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_GEN_BLK) void dec_fc1_k
 
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 
+// Atomic mix: first launch zeroes the token rows.
 static __device__ __forceinline__ bool dec_maybe_zero(
     float* out, u32 total_rows, u32 k_top, u32 out_dim, u32 flags) {
     if ((flags & DEC_ZERO_PHASE) == 0u) return false;
@@ -541,6 +552,41 @@ static __device__ __forceinline__ bool dec_maybe_zero(
 #endif
     }
     return true;
+}
+
+// Off-rank picks get zero rows, so the sum skips them.
+template <bool DUAL>
+static __device__ __forceinline__ void dec_zero_off(
+    const u32* meta, float* out, u32 total_rows, u32 out_dim, u32 count, u32 first, u32 flags) {
+    u32 n_ob = out_dim >> 7u;
+    u32 ob0 = DUAL ? (blockIdx.x << 1u) : blockIdx.x;
+    u32 slot = blockIdx.y;
+    if ((flags & DEC_NO_MIX) == 0u || ob0 >= n_ob) return;
+    u32 nr = 1u;
+    const u32* rids = nullptr;
+    if ((flags & DEC_GROUPED) != 0u) {
+        if (slot >= meta[0]) return;
+        u32 max_t = min(total_rows, (total_rows >> 3u) + count + 1u);
+        const u32* td = meta + 1u + 3u * slot;
+        if (td[0] < count) return;
+        rids = meta + 1u + 3u * max_t + td[1];
+        nr = td[2];
+    } else {
+        if (slot >= total_rows) return;
+        u32 raw = meta[slot];
+        if (raw >= first && raw - first < count) return;
+    }
+    u32 cols = (DUAL && ob0 + 1u < n_ob) ? 256u : 128u;
+    bool bf16 = (flags & DEC_OUT_BF16) != 0u;
+    for (u32 i = threadIdx.x; i < nr * cols; i += DEC_THREADS) {
+        u32 rid = rids != nullptr ? rids[i / cols] : slot;
+        u64 off = u64(rid) * out_dim + (ob0 << 7u) + i % cols;
+        if (bf16) {
+            reinterpret_cast<u16*>(out)[off] = 0u;
+        } else {
+            out[off] = 0.0f;
+        }
+    }
 }
 
 template <u32 K2, u32 BOOK>
@@ -751,7 +797,10 @@ static __device__ __forceinline__ bool dec_down_setup(
     __shared__ dec_down_smem<WW> sm; __shared__ u32 sm_rids[8];                                  \
     u32 ob0, slot; bool has1; dec_slot ds;                                                       \
     if (!dec_down_setup<DUAL>(meta, down_w, total_rows, out_dim, ffn, count, first, K2ARG,       \
-                              flags, ob0, has1, slot, sm_rids, ds)) return;
+                              flags, ob0, has1, slot, sm_rids, ds)) {                            \
+        dec_zero_off<DUAL>(meta, out, total_rows, out_dim, count, first, flags);                 \
+        return;                                                                                  \
+    }
 
 #define DEC_DOWN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS)                                            \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, DEC_K3_BLK) void NAME(DEC_DOWN_ARGS) {  \
@@ -815,6 +864,9 @@ DEC_DN_EMIT(k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, 1536u)
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
 DEC_DN_EMIT(k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, 2048u)
+#endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4
+DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_v2), DEC_ONLY_K2, trellis::BOOK_PMUL1X, 256u * DEC_ONLY_K2)
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && !defined(DEC_ONLY_K2))
 DEC_DN_PMCGX

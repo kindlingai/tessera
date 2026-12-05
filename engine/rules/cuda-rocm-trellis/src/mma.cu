@@ -23,6 +23,9 @@ using namespace tessera;
 #ifndef DTR_RED_BLK
 #define DTR_RED_BLK 4
 #endif
+// Names a pmul1x hand entry from `MMA_ONLY_K`.
+#define MMA_CAT3(a, b, c) a##b##c
+#define MMA_NAME3(a, b, c) MMA_CAT3(a, b, c)
 #ifndef PTR_CHUNK
 #define PTR_CHUNK 4u
 #endif
@@ -107,6 +110,7 @@ static __device__ void trellis_k2_by_bits(u32 k2, A&&... a) {
 template <template <u32, u32> class Run, class... A>
 static __device__ void trellis_dispatch(u32 k2, u32 book, A&&... a) {
     if (book == trellis::BOOK_PMCGX) { trellis_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); return; }
+    if (book == trellis::BOOK_PMUL1X) { trellis_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_MUL1) { trellis_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_MCG) trellis_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...);
 }
@@ -115,6 +119,7 @@ static __device__ void trellis_dispatch(u32 k2, u32 book, A&&... a) {
 template <template <u32, u32> class Run, class... A>
 static __device__ void trellis_k2_dispatch(u32 k2, u32 book, A&&... a) {
     if (book == trellis::BOOK_PMUL1X_F16) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X_F16>(k2, static_cast<A&&>(a)...); return; }
+    if (book == trellis::BOOK_PMUL1X) { trellis_k2_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); return; }
     if (book == trellis::BOOK_PMCGX) trellis_k2_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...);
 }
 
@@ -525,6 +530,9 @@ static __device__ __noinline__ void ptr_pmcgx_split_call(
         ptr_split_body<K2, BOOK, true>(x, w, mat, su, part, n, k, repeat, ks, raw, ob, p, r, sm); \
     }
 
+#if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
+PTR_BOOK_SK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _pmul1x_sk), MMA_ONLY_K2, trellis::BOOK_PMUL1X)
+#else
 PTR_BOOK_SK_DEF(ptr_k3_pmcgx_sk_t, 6u, trellis::BOOK_PMCGX)
 PTR_BOOK_SK_DEF(ptr_k4_pmcgx_sk_t, 8u, trellis::BOOK_PMCGX)
 PTR_BOOK_SK_DEF(ptr_k2_mul1_sk, 4u, trellis::BOOK_MUL1)
@@ -562,6 +570,7 @@ extern "C" __global__ __launch_bounds__(256, PTR_SK_GEN_BLK) void ptr_gen_sk(
     trellis_dispatch<ptr_split_run>(ek, book, x, w, mat, su, part, n, k, repeat, turned, ks, raw,
                                     ob, p, r, sm);
 }
+#endif
 
 #else // !PTR_ONLY_SPLIT
 
@@ -608,7 +617,9 @@ static __device__ __noinline__ void ptr_pmcgx_call(
 #define PTR_PMCGX_DEF(NAME, K) PTR_BOOK_DEF(NAME, K, trellis::BOOK_PMCGX)
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 2
-#if !defined(MMA_ONLY_K2_GEN)
+#if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
+PTR_BOOK_DEF(MMA_NAME3(ptr_k, MMA_ONLY_K, _pmul1x_t), MMA_ONLY_K2, trellis::BOOK_PMUL1X)
+#elif !defined(MMA_ONLY_K2_GEN)
 // Specialized rotated picked expert matmuls.
 PTR_PMCGX_DEF(ptr_k3_pmcgx_t, 6u)
 PTR_PMCGX_DEF(ptr_k4_pmcgx_t, 8u)
@@ -666,10 +677,44 @@ extern "C" __global__ __launch_bounds__(256, PTR_GEN_MIN_BLOCKS) void ptr_k2_gen
 #endif
 #endif
 
+// Bucket of routed id `raw`. Off-rank ids share `count`.
+static __device__ __forceinline__ u32 ptr_bucket(u32 raw, u32 count, u32 first) {
+    return (raw >= first && raw - first < count) ? (raw - first) : count;
+}
+
+// Places rows `lo..hi` in order within buckets, from `base`.
+static __device__ __forceinline__ void ptr_place(
+    const u32* ids, u32* order, u32* base, u32 lo, u32 hi, u32 count, u32 first, u32 lane) {
+    constexpr u32 BATCH = 8u;
+    for (u32 w0 = lo; w0 < hi; w0 += 32u * BATCH) {
+        u32 raw[BATCH];
+#pragma unroll
+        for (u32 i = 0u; i < BATCH; i++) {
+            u32 r = w0 + i * 32u + lane;
+            raw[i] = (r < hi) ? ids[r] : 0u;
+        }
+#pragma unroll
+        for (u32 i = 0u; i < BATCH; i++) {
+            u32 r = w0 + i * 32u + lane;
+            u32 b = (r < hi) ? ptr_bucket(raw[i], count, first) : 0xFFFFFFFFu;
+            u32 peers = __match_any_sync(0xFFFFFFFFu, b);
+            u32 below = __popc(peers & ((1u << lane) - 1u));
+            u32 at = (r < hi) ? base[b] : 0u;
+            __syncwarp();
+            if (r < hi) {
+                order[at + below] = r;
+                if (below == 0u) base[b] = at + __popc(peers);
+            }
+            __syncwarp();
+        }
+    }
+}
+
 // Groups routed row indices by expert into fixed-size tiles.
 extern "C" __global__ __launch_bounds__(256) void ptr_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
     __shared__ u32 sh[2048];
+    __shared__ u32 runs_sh[8u * 1024u];
     __shared__ u32 wc_tot[8], wt_tot[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 buckets = count + 1u, max_tiles = min(rows, (rows / bm) + buckets);
@@ -681,7 +726,7 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
     prim::block_sync();
     for (u32 r = tid; r < rows; r += 256u) {
         u32 raw = ids[r];
-        atomicAdd(counts + ((raw >= first && raw - first < count) ? (raw - first) : count), 1u);
+        atomicAdd(counts + ptr_bucket(raw, count, first), 1u);
     }
     prim::block_sync();
     u32 c_carry = 0u, t_carry = 0u;
@@ -728,11 +773,27 @@ extern "C" __global__ __launch_bounds__(256) void ptr_group(
     }
     if (tid == 0u) meta[0] = t_carry;
     prim::block_sync();
-    for (u32 r = tid; r < rows; r += 256u) {
-        u32 raw = ids[r];
-        u32 b = (raw >= first && raw - first < count) ? (raw - first) : count;
-        order[atomicAdd(cursor + b, 1u)] = r;
+    // Warps place runs of rows, so bucket rows keep order.
+    if (buckets > 1024u) {
+        if (warp == 0u) ptr_place(ids, order, cursor, 0u, rows, count, first, lane);
+        return;
     }
+    u32 span = (rows + 7u) >> 3u, lo = min(rows, warp * span), hi = min(rows, lo + span);
+    u32* run = runs_sh + warp * buckets;
+    for (u32 b = lane; b < buckets; b += 32u) run[b] = 0u;
+    __syncwarp();
+    for (u32 r = lo + lane; r < hi; r += 32u) atomicAdd(run + ptr_bucket(ids[r], count, first), 1u);
+    prim::block_sync();
+    for (u32 b = tid; b < buckets; b += 256u) {
+        u32 at = cursor[b];
+        for (u32 w = 0u; w < 8u; w++) {
+            u32 c = runs_sh[w * buckets + b];
+            runs_sh[w * buckets + b] = at;
+            at += c;
+        }
+    }
+    prim::block_sync();
+    ptr_place(ids, order, run, lo, hi, count, first, lane);
 }
 
 template <u32 NT>
@@ -884,7 +945,10 @@ static __device__ void ptr_pf_pmcgx_go(
     }
 
 #if !defined(MMA_ONLY_KIND) || MMA_ONLY_KIND == 3
-#if !defined(MMA_ONLY_K2_GEN)
+#if defined(MMA_ONLY_BOOK) && MMA_ONLY_BOOK == 4
+PTR_PF_BOOK(MMA_NAME3(ptr_pf, MMA_ONLY_NT, MMA_NAME3(_k, MMA_ONLY_K, _pmul1x)), MMA_ONLY_K2,
+            trellis::BOOK_PMUL1X, MMA_ONLY_NT, MMA_NAME3(DTR_T, MMA_ONLY_NT, _BLK))
+#elif !defined(MMA_ONLY_K2_GEN)
 PTR_PF_FAST(ptr_pf1_t, 6u, 1u, DTR_T1_BLK)
 PTR_PF_FAST(ptr_pf2_t, 6u, 2u, DTR_T2_BLK)
 PTR_PF_FAST(ptr_pf4_t, 6u, 4u, DTR_T4_BLK)

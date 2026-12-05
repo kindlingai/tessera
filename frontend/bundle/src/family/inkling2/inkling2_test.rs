@@ -1,4 +1,5 @@
 use super::*;
+use crate::names_test::{St, slice};
 
 const TEXT: &str = r#"{
     "model_type": "inkling2_loop",
@@ -80,13 +81,7 @@ const F: usize = 128;
 
 fn small_release(cfg: &Config, rotated: bool) -> Vec<Slice> {
     let mut out = Vec::new();
-    let mut s = |name: String, shape: &[usize]| {
-        out.push(Slice {
-            name,
-            shape: shape.to_vec(),
-            stored: Stored::F32,
-        })
-    };
+    let mut s = |name: String, shape: &[usize]| out.push(slice(name, shape, Stored::F32));
     let top = "model.llm";
     s(format!("{top}.embed.weight"), &[64, H]);
     s(format!("{top}.unembed.weight"), &[64, H]);
@@ -172,20 +167,6 @@ fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
 }
 
 #[test]
-fn small_rules_resolve() {
-    let mut cfg = Config::small();
-    (cfg.stack.hidden, cfg.stack.ffn) = (256, 128);
-    for (g, rotated) in [
-        (stepper::<Coded>(&cfg), true),
-        (stepper::<Plain>(&cfg), false),
-    ] {
-        let slices = small_slices(&cfg, rotated);
-        let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
-        assert_eq!(claims.len(), g.weights.len());
-    }
-}
-
-#[test]
 fn parses_inkling2_small() {
     let mut v: serde_json::Value = serde_json::from_str(TEXT).unwrap();
     v["model_type"] = "inkling2".into();
@@ -230,20 +211,28 @@ fn parses_inkling2_small() {
 }
 
 #[test]
-fn non_looped_rules_resolve() {
-    let mut cfg = Config::small();
-    (cfg.stack.hidden, cfg.stack.ffn) = (256, 128);
-    (cfg.loop_start, cfg.loop_end, cfg.loop_passes, cfg.gate_rank) = (0, 0, 1, 0);
-    assert!(!cfg.is_looped());
-    assert_eq!(cfg.n_virtual_layers(), 8);
-    for (g, rotated) in [
-        (stepper::<Coded>(&cfg), true),
-        (program::<Coded>(&cfg), true),
-        (stepper::<Plain>(&cfg), false),
-    ] {
-        let slices = small_slices(&cfg, rotated);
-        let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
-        assert_eq!(claims.len(), g.weights.len());
+fn small_rules_resolve() {
+    let mut looped = Config::small();
+    (looped.stack.hidden, looped.stack.ffn) = (256, 128);
+    let mut flat = looped.clone();
+    (
+        flat.loop_start,
+        flat.loop_end,
+        flat.loop_passes,
+        flat.gate_rank,
+    ) = (0, 0, 1, 0);
+    assert!(!flat.is_looped());
+    assert_eq!(flat.n_virtual_layers(), 8);
+    for cfg in [looped, flat] {
+        for (g, rotated) in [
+            (stepper::<Coded>(&cfg), true),
+            (program::<Coded>(&cfg), true),
+            (stepper::<Plain>(&cfg), false),
+        ] {
+            let slices = small_slices(&cfg, rotated);
+            let claims = crate::names::resolve(&g, &slices, &[&rules(&cfg, rotated)]).unwrap();
+            assert_eq!(claims.len(), g.weights.len());
+        }
     }
 }
 
@@ -273,21 +262,13 @@ const SMALL: &str = r#"{
 
 /// Header, loaded and served pins of a written small release.
 fn small_pins() -> [Pins; 3] {
-    let dir = tessera_testkit::scratch(&format!("inkling2-pins-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("inkling2-pins");
     std::fs::write(dir.join("config.json"), SMALL).unwrap();
-    let slices = small_release(&parse_config(SMALL, [1, 16]).unwrap(), false);
-    let bytes: Vec<Vec<u8>> = slices
-        .iter()
-        .map(|s| vec![0; 4 * s.shape.iter().product::<usize>()])
-        .collect();
-    let specs: Vec<_> = slices
-        .iter()
-        .zip(&bytes)
-        .map(|(s, b)| (s.name.as_str(), "F32", &s.shape[..], &b[..]))
-        .collect();
-    crate::names_test::write_safetensors(&dir.join("model.safetensors"), None, &specs);
+    let mut st = St::default();
+    for s in small_release(&parse_config(SMALL, [1, 16]).unwrap(), false) {
+        st.zeros(&s.name, "F32", &s.shape);
+    }
+    st.write(&dir.join("model.safetensors"));
     let overrides = crate::Overrides::default();
     let spec = crate::parts::Spec {
         overrides: &overrides,
@@ -301,7 +282,6 @@ fn small_pins() -> [Pins; 3] {
     let served = build(&Ask::plain(&dir, [1, 16], &overrides, SMALL), true)
         .unwrap()
         .2;
-    let _ = std::fs::remove_dir_all(&dir);
     [part.pins.unwrap(), loaded, served]
 }
 
@@ -310,4 +290,18 @@ fn keeps_bf16_kv() {
     for pins in small_pins() {
         assert_eq!(pins.kept.name(), "bf16");
     }
+}
+
+#[test]
+fn turned_bf16_rows() {
+    let dir = tessera_testkit::Scratch::new("inkling2-rows");
+    let path = dir.join("model.safetensors");
+    let (name, rows) = ("a.k_sconv.weight_proj", (0..8).collect::<Vec<u8>>());
+    St::default()
+        .zeros("a.k_sconv.static_w", "F32", &[2, 1])
+        .raw(name, "BF16", &[4, 1], &rows)
+        .write(&path);
+    let offer = Inkling2Offer::new(tessera_checkpoint::open(&path, None).unwrap());
+    let full = offer.packed(name).unwrap();
+    assert_eq!(offer.packed_rows(name, (1, 2)).unwrap(), full[2..6]);
 }

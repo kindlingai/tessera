@@ -20,12 +20,25 @@ pub(crate) const BUILTIN: &str = include_str!("tune.js");
 /// Poll interval while waiting for an in-place reload.
 const POLL: Duration = Duration::from_millis(20);
 
+/// A secondary workload checked against regressions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Guard {
+    pub prompt_tokens: usize,
+    pub tokens: usize,
+    pub streams: usize,
+    pub target: String,
+}
+
 /// Parsed flags for `tesserax tune`.
 pub(crate) struct Args {
     pub script: Option<PathBuf>,
     pub guest: Option<PathBuf>,
     pub url: Option<String>,
     pub profile_only: bool,
+    pub target: String,
+    pub scope_rows: bool,
+    pub guards: Vec<Guard>,
+    pub probe_rules: bool,
     pub prompt_tokens: usize,
     pub tokens: usize,
     pub streams: usize,
@@ -45,6 +58,10 @@ impl Default for Args {
             guest: None,
             url: None,
             profile_only: false,
+            target: "decode".into(),
+            scope_rows: false,
+            guards: Vec::new(),
+            probe_rules: false,
             prompt_tokens: 128,
             tokens: 32,
             streams: 1,
@@ -78,6 +95,25 @@ pub(crate) fn parse(rest: &[String]) -> Result<Args, Stop> {
             "--guest" => out.guest = Some(PathBuf::from(next_val(&mut it, arg)?)),
             "--url" => out.url = Some(next_val(&mut it, arg)?.clone()),
             "--profile-only" => out.profile_only = true,
+            "--target" => {
+                let raw = next_val(&mut it, arg)?;
+                if !matches!(raw.as_str(), "decode" | "prefill") {
+                    return Err(Stop::Failed(format!(
+                        "invalid --target {raw:?}: want decode or prefill"
+                    )));
+                }
+                out.target = raw.clone();
+            }
+            "--scope-rows" => out.scope_rows = true,
+            "--guard" => {
+                for item in next_val(&mut it, arg)?.split(',') {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        out.guards.push(parse_guard(trimmed)?);
+                    }
+                }
+            }
+            "--probe-rules" => out.probe_rules = true,
             "--prompt-tokens" => out.prompt_tokens = parse_usize(next_val(&mut it, arg)?, arg)?,
             "--tokens" => out.tokens = parse_usize(next_val(&mut it, arg)?, arg)?,
             "--streams" => out.streams = parse_usize(next_val(&mut it, arg)?, arg)?,
@@ -124,6 +160,38 @@ fn parse_usize(raw: &str, flag: &str) -> Result<usize, Stop> {
         .map_err(|_| Stop::Failed(format!("invalid {flag} {raw:?}")))
 }
 
+fn parse_guard(raw: &str) -> Result<Guard, Stop> {
+    let (dims, target) = match raw.split_once(':') {
+        Some((d, t)) => (d, t),
+        None => (raw, "decode"),
+    };
+    if !matches!(target, "decode" | "prefill") {
+        return Err(Stop::Failed(format!(
+            "invalid --guard target {target:?}: want decode or prefill"
+        )));
+    }
+    let parts: Vec<&str> = dims.split('x').collect();
+    if parts.len() != 3 {
+        return Err(Stop::Failed(format!(
+            "invalid --guard {raw:?}: want <prompt>x<tokens>x<streams>[:decode|prefill]"
+        )));
+    }
+    let prompt_tokens = parse_usize(parts[0], "--guard")?;
+    let tokens = parse_usize(parts[1], "--guard")?;
+    let streams = parse_usize(parts[2], "--guard")?;
+    if prompt_tokens == 0 || tokens == 0 || streams == 0 {
+        return Err(Stop::Failed(format!(
+            "invalid --guard {raw:?}: sizes must be at least 1"
+        )));
+    }
+    Ok(Guard {
+        prompt_tokens,
+        tokens,
+        streams,
+        target: target.into(),
+    })
+}
+
 /// Runs `tesserax tune` against a local model or `--url`.
 pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
     let args = parse(rest)?;
@@ -154,8 +222,12 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
             let progress = sink.borrow().progress();
             let src = Source::open_or_kind(origin, Some("generate"), progress)?;
             let mut options = src.options(&args.serve)?;
-            options.flag("--tune", String::new());
-            options.slots = options.slots.max(args.streams);
+            let max_streams = args
+                .guards
+                .iter()
+                .map(|g| g.streams)
+                .fold(args.streams, usize::max);
+            enable_tune(&mut options, max_streams)?;
             let slot = crate::task::load(options)?;
             let backend: Rc<dyn Backend> = Rc::new(LocalBackend(slot));
             drive(
@@ -178,10 +250,38 @@ pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
     Ok(())
 }
 
+/// Enables `--tune` and sizes slots for `streams`.
+pub(crate) fn enable_tune(
+    options: &mut tessera_serve::start::Options,
+    streams: usize,
+) -> Result<(), Stop> {
+    if !options.switch("--tune") {
+        return Err(Stop::Failed("failed to enable --tune".into()));
+    }
+    options.slots = options.slots.max(streams);
+    Ok(())
+}
+
 /// JSON configuration passed into the script's `run(config)`.
 pub(crate) fn script_config(args: &Args) -> Value {
+    let guards: Vec<Value> = args
+        .guards
+        .iter()
+        .map(|g| {
+            json!({
+                "prompt_tokens": g.prompt_tokens,
+                "tokens": g.tokens,
+                "streams": g.streams,
+                "target": g.target,
+            })
+        })
+        .collect();
     json!({
         "profile_only": args.profile_only,
+        "target": args.target,
+        "scope_rows": args.scope_rows,
+        "guards": guards,
+        "probe_rules": args.probe_rules,
         "prompt_tokens": args.prompt_tokens,
         "tokens": args.tokens,
         "streams": args.streams,
@@ -236,7 +336,11 @@ pub(crate) fn drive(
         let mut sink = sink.borrow_mut();
         dispatch(call, args, backend.as_ref(), output.as_deref(), &mut **sink)
     }));
-    let mut script = Script::with_host(guest, name, source, Limits::default(), Some(host))
+    let limits = Limits {
+        fuel: 1 << 44,
+        ..Limits::default()
+    };
+    let mut script = Script::with_host(guest, name, source, limits, Some(host))
         .map_err(|e| Stop::Failed(e.to_string()))?;
     script
         .call("run", config, &mut [])
@@ -245,7 +349,7 @@ pub(crate) fn drive(
 
 fn dispatch(
     name: &str,
-    args: Value,
+    mut args: Value,
     backend: &dyn Backend,
     output: Option<&Path>,
     sink: &mut dyn Sink,
@@ -253,9 +357,30 @@ fn dispatch(
     match name {
         "schema" => backend.schema(),
         "recipe" => backend.recipe(),
-        "explain" => backend.explain(&args),
-        "apply" => apply_and_wait(backend, &args),
-        "measure" => backend.measure(&args),
+        "explain" => {
+            let keep = take_flag(&mut args, "spots");
+            let mut out = backend.explain(&args)?;
+            if !keep {
+                strip_spots(&mut out);
+            }
+            Ok(out)
+        }
+        "apply" => {
+            let keep = take_flag(&mut args, "spots");
+            let mut out = apply_and_wait(backend, &args)?;
+            if !keep && let Some(lowered) = out.get_mut("lowered") {
+                strip_spots(lowered);
+            }
+            Ok(out)
+        }
+        "measure" => {
+            let keep = take_flag(&mut args, "ranks");
+            let mut out = backend.measure(&args)?;
+            if !keep && let Some(map) = out.as_object_mut() {
+                map.remove("ranks");
+            }
+            Ok(out)
+        }
         "save" => save_overlay(&args, output),
         "say" => {
             sink.text(&text_arg(&args)?);
@@ -270,6 +395,31 @@ fn dispatch(
             Ok(Value::Null)
         }
         other => Err(format!("unknown tune host call `{other}`")),
+    }
+}
+
+fn take_flag(args: &mut Value, key: &str) -> bool {
+    args.as_object_mut()
+        .and_then(|m| m.remove(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn strip_spots(report: &mut Value) {
+    let drop_one = |v: &mut Value| {
+        if let Some(m) = v.as_object_mut() {
+            m.remove("spots");
+        }
+    };
+    if let Some(dec) = report.get_mut("decode") {
+        if let Some(list) = dec.as_array_mut() {
+            list.iter_mut().for_each(drop_one);
+        } else {
+            drop_one(dec);
+        }
+    }
+    if let Some(pf) = report.get_mut("prefill") {
+        drop_one(pf);
     }
 }
 

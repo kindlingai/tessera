@@ -1,7 +1,9 @@
 //! Opens the ranks' connections and hands them to the engine.
 
+mod probe;
 mod roce;
 
+pub use probe::{LinkInfo, PeerCap, choose_sums, exchange_caps, resolve_link};
 pub use roce::{port, ports};
 
 use std::cell::RefCell;
@@ -80,15 +82,30 @@ pub fn join(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sums {
     #[default]
+    Auto,
     Host,
     Grid,
     Arx,
     P2p,
 }
 
-/// Parses `--sums host|grid|arx|p2p`.
+impl Sums {
+    /// CLI name of this collective transport.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Host => "host",
+            Self::Grid => "grid",
+            Self::Arx => "arx",
+            Self::P2p => "p2p",
+        }
+    }
+}
+
+/// Parses `--sums auto|host|grid|arx|p2p`.
 pub fn sums_flag(value: &str) -> Option<Sums> {
     match value {
+        "auto" => Some(Sums::Auto),
         "host" => Some(Sums::Host),
         "grid" => Some(Sums::Grid),
         "arx" => Some(Sums::Arx),
@@ -99,13 +116,7 @@ pub fn sums_flag(value: &str) -> Option<Sums> {
 
 /// Parses `--sum-wire f32|bf16|f16|fp8`, the unpinned sum wire dtype.
 pub fn sum_wire_flag(value: &str) -> Option<DType> {
-    match value {
-        "f32" => Some(DType::F32),
-        "bf16" => Some(DType::Bf16),
-        "f16" | "fp16" => Some(DType::F16),
-        "fp8" | "f8" => Some(DType::Fp8),
-        _ => None,
-    }
+    DType::float_named(value)
 }
 
 /// Direct GPU-to-GPU sums over IPC and SM stores.
@@ -463,5 +474,7 @@ fn open(path: &Path, rank: u32, len: usize, room: u64) -> Result<File, Error> {
 
 #[cfg(test)]
 mod lib_test;
+#[cfg(test)]
+mod probe_test;
 #[cfg(test)]
 mod roce_test;

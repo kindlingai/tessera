@@ -83,7 +83,8 @@ macro_rules! metric {
     };
 }
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, MoeShard, Op, PathSeg, Shape, layers,
+    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, GraphOverlay, MoeShard, Op, PathSeg, Shape,
+    apply_overlays, layers,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
@@ -91,7 +92,7 @@ pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
     ActMode, Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan,
-    Recipe, Report, SITES, Settings, Site, Weight, WeightShare, form, kept_row_widths, knobs,
+    Recipe, Report, SITES, Settings, Site, Tag, Weight, WeightShare, form, kept_row_widths, knobs,
     labels, rules,
 };
 pub use tessera_mem::form as storage;

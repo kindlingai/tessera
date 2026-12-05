@@ -30,6 +30,8 @@ mod sample_test;
 mod slot_snaps;
 pub mod spec_len;
 mod taps;
+#[cfg(test)]
+mod taps_test;
 pub mod visual;
 
 pub use guide::{Allowed, Edit, Guide, Rules};
@@ -40,7 +42,7 @@ pub use place::{
 };
 pub use sample::{Sampler, ThinkLimit, Thought};
 pub use slot_snaps::SlotSnaps;
-pub use taps::{TapsBuf, TapsIn, VerifyOut};
+pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
 
 /// One image placeholder span inside a prompt token sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -196,6 +198,9 @@ impl Request {
             .u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think);
+        // Logprobs choose the verify path, so followers need them.
+        let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
+        w.u32s(&logprobs);
         self.sampling.encode(w);
     }
 
@@ -212,11 +217,17 @@ impl Request {
             }),
             _ => return None,
         };
+        let logprobs = match r.u32s()?[..] {
+            [] => None,
+            [n] => Some(n as usize),
+            _ => return None,
+        };
         Some(Self {
             max_tokens,
             tokens,
             stop,
             think,
+            logprobs,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
@@ -531,12 +542,21 @@ pub trait Hooks {
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
-    /// Runs batched verify, reading logits when sampling.
+    /// Runs batched verify, each row picking by `picks`.
+    fn step_verify_rows(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+    ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// As `step_verify_rows`, reading logits when sampling.
     fn step_verify_local(
         &mut self,
         rows: &[Row],
         sampling: bool,
-    ) -> Result<(VerifyOut, TapsBuf), Error>;
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        let pick = if sampling { Pick::Host } else { Pick::Top };
+        self.step_verify_rows(rows, &vec![pick; rows.len()])
+    }
     /// Picks the final prefill anchor with optional logprobs.
     fn pick_anchor(
         &mut self,
