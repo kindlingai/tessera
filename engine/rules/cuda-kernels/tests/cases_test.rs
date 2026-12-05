@@ -13,6 +13,8 @@ fn cases_match() {
     tessera_rule_cases::testing::check_dir(
         &dir,
         &[
+            "attn_res_cuda",
+            "attn_res_rocm",
             "cuda_gate",
             "cuda_gate_down_mxfp8",
             "cuda_hc_down_inject",
@@ -22,6 +24,7 @@ fn cases_match() {
             "cuda_mm_bf16_narrow",
             "cuda_route",
             "fast_top_k",
+            "norm_gate_cuda",
             "rocm_gate",
             "rocm_route",
             "shared_down_scaled_cuda",

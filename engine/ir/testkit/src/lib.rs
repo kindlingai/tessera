@@ -1,5 +1,6 @@
 //! Helpers that tests in every crate share.
 
+mod attn_res;
 mod compare;
 mod epi;
 mod fill;

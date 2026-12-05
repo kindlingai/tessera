@@ -7,10 +7,10 @@ use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{
-    Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
-    PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, gate_blend, gate_down, gdn_ab, hc_mix,
-    hc_post, hyper, multi, narrow, near, norm_gate, picked_rows, resid_gate, rms_mix, route,
-    shared_mlp, swiglu, wide_top_k,
+    AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
+    PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend, gate_down,
+    gdn_ab, hc_mix, hc_post, hyper, multi, narrow, near, norm_gate, picked_rows, resid_gate,
+    rms_mix, route, shared_mlp, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -69,6 +69,7 @@ pub enum Graph {
     HcPost(HcPost),
     Narrow(Narrow),
     SharedMlp(SharedMlp),
+    AttnRes(AttnRes),
     NormGate(NormGate),
 }
 
@@ -163,6 +164,7 @@ impl Graph {
             Graph::HcPost(spec) => hc_post(spec),
             Graph::Narrow(spec) => narrow(spec),
             Graph::SharedMlp(spec) => shared_mlp(spec),
+            Graph::AttnRes(spec) => attn_res(spec),
             Graph::NormGate(spec) => norm_gate(spec),
         }
     }
@@ -235,6 +237,7 @@ impl Graph {
             Graph::HcPost(spec) => sizeless!(spec, sized, hc, hidden, max_rows),
             Graph::Narrow(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::AttnRes(spec) => sizeless!(spec, sized, prev, width, max_rows),
             Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
         }
     }

@@ -788,3 +788,102 @@ mod shared_mlp {
         }
     }
 }
+
+/// Norm gate rounding and range on crafted values.
+mod norm_gate {
+    use super::common::{exec, live_runs};
+    use tessera_gpukit::backend::Backend;
+    use tessera_graph::DimName::Rows;
+    use tessera_graph::{Act, Bf16};
+    use tessera_interp::Tensor;
+    use tessera_lower::form::{BF16_FORM, F32_FORM};
+    use tessera_lower::{Device, Pins, Settings, lower};
+    use tessera_testkit::graphs::{NormGate, norm_gate};
+
+    const PROBES: [u32; 8] = [
+        0x3f80_8000,
+        0x3f81_8000,
+        0xbf80_8000,
+        0xbf81_8000,
+        0x7f7f_0000,
+        0x7f7f_c000,
+        0xff7f_c000,
+        0,
+    ];
+
+    /// One row through a norm gate of weight `w`.
+    fn go(s: &Settings, pins: Pins, eps: f32, ins: [Vec<f32>; 3]) -> Vec<f32> {
+        let [w, x, z] = ins;
+        let width = w.len();
+        let g = norm_gate(&NormGate {
+            heads: 1,
+            width: width as u64,
+            act: Act::Sigmoid,
+            eps,
+            bf16: false,
+            swap_mul: false,
+            flat_gate: false,
+            expose_norm: false,
+            max_rows: 2048,
+        });
+        let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(s).pinned(pins)).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        let row = |v| Tensor::f32(vec![1, 1, width], v);
+        let got = exec(plan, &[Tensor::f32(vec![width], w)], &[row(x), row(z)], s);
+        got[0].view().to_f32().unwrap()
+    }
+
+    /// Bf16 outputs round half to even and saturate.
+    #[test]
+    fn bf16_rounding() {
+        let Some(s) = live_runs(Backend::Cuda) else {
+            return;
+        };
+        let pins = Pins::default()
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM)
+            .pin("norm", F32_FORM);
+        let w: Vec<f32> = (0..128).map(|i| f32::from_bits(PROBES[i % 8])).collect();
+        let got = go(&s, pins, 0.0, [w.clone(), vec![1.0; 128], vec![100.0; 128]]);
+        for (g, w) in got.iter().zip(&w) {
+            assert_eq!(g.to_bits(), u32::from(Bf16::from(*w).0) << 16);
+        }
+    }
+
+    /// Huge, tiny, NaN and inf rows follow the norm.
+    #[test]
+    fn extreme_rows() {
+        let Some(s) = live_runs(Backend::Cuda) else {
+            return;
+        };
+        let pins = Pins::default().pin("norm", F32_FORM);
+        for wl in [128usize, 256] {
+            let z = vec![0.0; wl];
+            for (scale, eps) in [(1e20, 1e-6), (3e38, 1e-6), (1e-22, 0.0), (1e-20, 0.0)] {
+                let got = go(
+                    &s,
+                    pins.clone(),
+                    eps,
+                    [vec![1.0; wl], vec![scale; wl], z.clone()],
+                );
+                assert!(got.iter().all(|v| v.is_finite() && (v - 0.5).abs() < 1e-5));
+            }
+            let got = go(
+                &s,
+                pins.clone(),
+                1e-6,
+                [vec![3e38; wl], vec![0.5; wl], z.clone()],
+            );
+            assert!(
+                got.iter()
+                    .all(|v| v.is_finite() && (v - 1.5e38).abs() < 1.5e33)
+            );
+            let (mut nan, mut inf) = (vec![1.0; wl], vec![1.0; wl]);
+            (nan[wl - 7], inf[17]) = (f32::NAN, f32::INFINITY);
+            let got = go(&s, pins.clone(), 1e-6, [vec![1.0; wl], nan, z.clone()]);
+            assert!(got.iter().all(|v| v.is_nan()));
+            let got = go(&s, pins.clone(), 1e-6, [vec![1.0; wl], inf, z.clone()]);
+            assert!(got[17].is_nan() && got.iter().enumerate().all(|(i, &v)| i == 17 || v == 0.0));
+        }
+    }
+}
