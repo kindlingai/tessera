@@ -209,10 +209,17 @@ fn case_rule(entry: &str) -> &'static str {
     }
 }
 
-fn cuda_run_case(settings: &Settings, bf16: bool, c: Case, w_t: &Tensor, x: &[f32]) -> Vec<f32> {
+fn cuda_run_case(
+    settings: &Settings,
+    bf16: bool,
+    c: Case,
+    w_t: &Tensor,
+    x: &[f32],
+    form: &str,
+) -> Vec<f32> {
     let (rows, n, k, entry) = c;
     let rule = case_rule(entry);
-    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let mx8 = named(form).expect("weight form");
     let act = if bf16 { BF16_FORM } else { F32_FORM };
     let dev = Device::guess(settings)
         .pinned(Pins::default().pin("w", mx8).activations(act).outputs(act))
@@ -252,7 +259,13 @@ fn mxfp8_decode_cuda_parity() {
             let x_ref = Tensor::f32(vec![rows, k], act.roundtrip(&x_raw));
             let ref_g = linear_graph(n as u64, k as u64, false, false);
             let expected = ref_out(&ref_g, std::slice::from_ref(&w_t), &[x_ref]);
-            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw);
+            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw, "mxfp8");
+            // The planar layout gives the same bits.
+            if k.is_multiple_of(512) {
+                let planar = cuda_run_case(&settings, bf16, c, &w_t, &x_raw, "mxfp8p");
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&planar), bits(&got), "{entry} bf16={bf16} planar");
+            }
             let tol = if bf16 { 0.15 } else { 1e-3 };
             assert_close(
                 &expected,
@@ -339,7 +352,7 @@ fn mxfp8_decode_scale_finite() {
                 x_raw[r * k] = x_val;
             }
             let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&w_raw));
-            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw);
+            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw, "mxfp8");
             for r in 0..rows {
                 assert_eq!(
                     got[r * n],

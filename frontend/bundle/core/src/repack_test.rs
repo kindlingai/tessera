@@ -186,4 +186,11 @@ fn repacks_head_and_body() {
         let pins = out.pins.as_ref().unwrap();
         assert_eq!((pins.form(&q).name(), pins.form(&dn).name()), (wq, wd));
     }
+    // Rows of whole 512-element chunks go planar, others stay.
+    let out = repack_weights(toy_bundle(512, 640), Some("mxfp8p"), None, 1).unwrap();
+    let pins = out.pins.as_ref().unwrap();
+    assert_eq!(
+        (pins.form(&q).name(), pins.form(&dn).name()),
+        ("mxfp8p", "mxfp8")
+    );
 }

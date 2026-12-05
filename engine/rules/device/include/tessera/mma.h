@@ -35,6 +35,45 @@ TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
                  : "l"(p));
 }
 
+// Streamed loads. L2 evicts them first when `EVICT`.
+template <bool EVICT>
+struct Stream {
+    u64 pol;
+    TESSERA_FN Stream() : pol(0ull) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (EVICT) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
+    }
+    TESSERA_FN uint4 load4(const void* ptr) const {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (EVICT) {
+            uint4 out;
+            asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w) : "l"(ptr), "l"(pol));
+            return out;
+        }
+#endif
+        u32 d[4];
+        ld_nc_v4(static_cast<const u8*>(ptr), d);
+        return make_uint4(d[0], d[1], d[2], d[3]);
+    }
+    TESSERA_FN uint2 load2(const u8* ptr) const {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (EVICT) {
+            uint2 out;
+            asm("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(out.x), "=r"(out.y) : "l"(ptr), "l"(pol));
+            return out;
+        }
+#endif
+        return __ldg(reinterpret_cast<const uint2*>(ptr));
+    }
+};
+
+// E8M0 scale byte `eb` as a float.
+TESSERA_FN float e8m0_to_f32(u32 eb) {
+    return __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
+}
+
 TESSERA_FN float f16_to_f32(u32 h) {
     float out;
     u16 bits = static_cast<u16>(h);

@@ -15,6 +15,7 @@ use tessera_lower::{
 };
 
 pub(crate) const SRC: &str = include_str!("mxfp8_decode.cu");
+const MXFP8P_HEADER: usize = tessera_mem::mxfp8::HEADER;
 const WIDE_WARPS: usize = 4;
 const SMEM_U32_PER_WARP: usize = 136;
 const NARROW_MAX_N: usize = 512;
@@ -102,6 +103,15 @@ impl DecKind {
     }
 }
 
+fn is_planar(form: &dyn Stored) -> bool {
+    form.name() == "mxfp8p"
+}
+
+/// MXFP8 in either the block or the planar layout.
+fn is_mxfp8(form: &dyn Stored) -> bool {
+    form.name() == "mxfp8" || is_planar(form)
+}
+
 pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     let ok = (1..=MAX_M).contains(&m)
         && (1..=MAX_N).contains(&n)
@@ -164,6 +174,9 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
     if k.mode == 0 && k.dims[2].is_multiple_of(512) {
         defs.push(("MXD_PLAIN", 1));
     }
+    if is_planar(k.form) {
+        defs.push(("MXD_PLANAR", 1));
+    }
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
     if k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS {
         defs.push(("MXD_WIDE_WARPS", k.wide_warps));
@@ -196,15 +209,18 @@ fn dec_accepts(k: &CudaMxfp8Decode, input: usize, form: &dyn Stored) -> bool {
 fn dec_launches(k: &CudaMxfp8Decode, step: &Step) -> Vec<Launch> {
     let [_, n, kk] = k.dims;
     let other = step.read(if has_other(k.mode) { 2 } else { 0 });
-    let args = vec![
-        step.read(0),
-        step.read(1),
+    let mut args = vec![step.read(0), step.read(1)];
+    // Planar scales start after the header and every code.
+    if is_planar(k.form) {
+        args.push(Arg::value(&((MXFP8P_HEADER + n * kk) as u64)));
+    }
+    args.extend([
         other,
         step.out(),
         Arg::count(n),
         Arg::count(kk),
         Arg::value(&k.mode),
-    ];
+    ]);
     vec![Launch {
         args,
         shape: k.shape().expect("a grid"),
@@ -294,7 +310,7 @@ impl MmDims for DecSite {
 
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
     let base = check_mm_base(tree, mat, true)?.ok()?;
-    if base.x_mx8 || base.form.name() != "mxfp8" || has_blocking_knobs(tree, base.m) {
+    if base.x_mx8 || !is_mxfp8(base.form) || has_blocking_knobs(tree, base.m) {
         return None;
     }
     check_bounds(base.m, base.n, base.k)?;
@@ -311,7 +327,7 @@ fn propose_m1_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let [n, k] = w_node.shape[..] else {
         return None;
     };
-    if w_node.form.name() != "mxfp8"
+    if !is_mxfp8(w_node.form)
         || k < 2048
         || !k.is_multiple_of(1024)
         || tree.elements(x) != k

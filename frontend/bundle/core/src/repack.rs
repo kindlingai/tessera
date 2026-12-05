@@ -4,7 +4,7 @@ use crate::names::Rule;
 use crate::{Bundle, Failure, Stream, Weights, numbered};
 use tessera_checkpoint::Offer;
 use tessera_engine::form::{BF16_FORM, Load, named};
-use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
+use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, to_planar, widen_f16};
 use tessera_engine::{DimExpr, Graph, PathSeg, Pins, Reads, Weight, WeightShare};
 
 /// Target form and 2D matrix alignment for load-time repacking.
@@ -34,6 +34,11 @@ impl Repack {
     /// Repack body weights into MXFP8 with 32-element block alignment.
     pub fn mxfp8_body() -> Option<Self> {
         Self::named("mxfp8", [16, 32], 256)
+    }
+
+    /// Repack into planar MXFP8. Rows hold whole 512-element chunks.
+    fn mxfp8p() -> Option<Self> {
+        Self::named("mxfp8p", [16, 512], 0)
     }
 
     /// Repack into INT4_G32 with `fast_mm` and `fast_gemv` alignment.
@@ -193,29 +198,40 @@ fn is_head(path: &[PathSeg]) -> bool {
     matches!(path, [PathSeg::Field(f)] if f == "head")
 }
 
-fn weight_repack(form: &str) -> Result<Repack, Failure> {
+/// Every candidate, or an error naming the missing form.
+fn all(form: &str, list: &[Option<Repack>]) -> Result<Vec<Repack>, Failure> {
+    let found: Option<Vec<Repack>> = list.iter().copied().collect();
+    found.ok_or_else(|| format!("{form} weight form unavailable").into())
+}
+
+/// Candidates for `--weight-dtype`, the first fitting one wins.
+fn weight_repack(form: &str) -> Result<Vec<Repack>, Failure> {
     match form {
-        "mxfp8" => Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable".into()),
-        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
-        other => {
-            Err(format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into())
-        }
+        "mxfp8" => all(form, &[Repack::mxfp8_body()]),
+        "mxfp8p" => all(form, &[Repack::mxfp8p(), Repack::mxfp8_body()]),
+        "int4_g32" => all(form, &[Repack::int4_g32()]),
+        other => Err(format!(
+            "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p or int4_g32)"
+        )
+        .into()),
     }
 }
 
-fn head_repack(form: &str) -> Result<Repack, Failure> {
+/// Candidates for `--head-dtype`, in the same order.
+fn head_repack(form: &str) -> Result<Vec<Repack>, Failure> {
     match form {
-        "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
-        "mxfp8" => Repack::mxfp8().ok_or("mxfp8 weight form unavailable".into()),
+        "int4_g32" => all(form, &[Repack::int4_g32()]),
+        "mxfp8" => all(form, &[Repack::mxfp8()]),
+        "mxfp8p" => all(form, &[Repack::mxfp8p(), Repack::mxfp8()]),
         other => {
             let form = named(other)
                 .filter(|f| f.packs())
                 .ok_or_else(|| format!("unsupported --head-dtype `{other}`"))?;
-            Ok(Repack {
+            Ok(vec![Repack {
                 form,
                 align: [1, form.align().max(1)],
                 min_cols: 0,
-            })
+            }])
         }
     }
 }
@@ -224,7 +240,7 @@ fn head_repack(form: &str) -> Result<Repack, Failure> {
 fn repack_matching(
     mut bundle: crate::Bundle,
     ranks: usize,
-    pick: impl Fn(usize, &[PathSeg]) -> Option<Repack>,
+    pick: impl Fn(usize, &[PathSeg]) -> Vec<Repack>,
 ) -> Result<crate::Bundle, Failure> {
     let ranks = ranks.max(1);
     let mut pins = bundle
@@ -240,7 +256,8 @@ fn repack_matching(
         }
         let src = pins.form(&w.path);
         let next = pick(idx, &w.path)
-            .filter(|t| {
+            .into_iter()
+            .find(|t| {
                 matches!(src.name(), "bf16" | "f32" | "f16")
                     && src.name() != t.form.name()
                     && fixed_shape(&bundle.graph, &w.ty.shape.0).is_some_and(|(outer, [r, c])| {
@@ -288,12 +305,14 @@ pub fn repack_weights(
     }
     let weight = weight.map(weight_repack).transpose()?;
     let head = head.map(head_repack).transpose()?;
-    let matmuls = weight.map(|_| bundle.graph.matmul_weights());
+    let matmuls = weight.as_ref().map(|_| bundle.graph.matmul_weights());
+    let is_matmul = |idx: usize| matmuls.as_ref().is_some_and(|m| m[idx]);
     repack_matching(bundle, ranks, |idx, path| {
-        if is_head(path) {
-            return head.or_else(|| weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx])));
+        let body = weight.clone().filter(|_| is_matmul(idx));
+        match is_head(path) {
+            true => head.clone().or(body).unwrap_or_default(),
+            false => body.filter(|_| !keep_float(path)).unwrap_or_default(),
         }
-        weight.filter(|_| matmuls.as_ref().is_some_and(|m| m[idx]) && !keep_float(path))
     })
 }
 
@@ -429,6 +448,13 @@ fn repack_2d(
 ) -> Vec<u8> {
     if r_cnt == 0 || c_cnt == 0 {
         return Vec::new();
+    }
+    // The planar form reorders MXFP8's blocks.
+    if target.name() == "mxfp8p"
+        && let Some(mx) = named("mxfp8")
+    {
+        let blocks = repack_2d(src, stride, [r0, r_cnt, c0, c_cnt], mx);
+        return to_planar(&blocks, r_cnt * c_cnt);
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];

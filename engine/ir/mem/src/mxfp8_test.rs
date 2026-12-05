@@ -69,3 +69,34 @@ fn packs_like_mxfp8() {
         assert_eq!((&tail[..33], &tail[33..]), (&want[..33], &[0xAA; 33][..]));
     }
 }
+
+/// `MXFP8P` reads MXFP8's values, and its splits keep scales.
+#[test]
+fn planar_matches_mxfp8() {
+    use crate::mxfp8::{HEADER, MXFP8P, from_planar};
+    let data: Vec<f32> = (0..4096)
+        .map(|i| ((i * 37 % 1001) as f32 - 500.0) * 0.013)
+        .collect();
+    let (mx, planar) = (MXFP8.pack(&data), MXFP8P.pack(&data));
+    assert_eq!(planar.len(), MXFP8P.bytes(data.len()));
+    assert_eq!(from_planar(&planar, 0, data.len()), mx);
+    for i in [0, 31, 32, 511, 512, 1500, 4095] {
+        assert_eq!(
+            MXFP8P.unpack(&planar, i).to_bits(),
+            MXFP8.unpack(&mx, i).to_bits()
+        );
+    }
+    let x = &data[..1024];
+    let (p, m) = (MXFP8P.dot(x, &planar, 1024), MXFP8.dot(x, &mx, 1024));
+    assert_eq!(p.to_bits(), m.to_bits());
+    // Two rows of four, then half of every row.
+    for (dims, part, from) in [([1, 4, 1024], [2, 2], 2048), ([4, 2, 512], [1, 1], 512)] {
+        let got = MXFP8P.share(&planar, dims, part).expect("shares");
+        let want: Vec<f32> = match dims[0] {
+            1 => data[from..from + 2048].to_vec(),
+            _ => data.chunks(1024).flat_map(|r| r[512..].to_vec()).collect(),
+        };
+        assert_eq!(got, MXFP8P.pack(&want));
+        assert!(got[HEADER..].len() == want.len() / 32 * 33);
+    }
+}
