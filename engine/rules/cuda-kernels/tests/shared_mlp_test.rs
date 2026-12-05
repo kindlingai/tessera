@@ -220,6 +220,10 @@ fn shared_mlp_cuda_parity() {
         check_down(17, 96, form, true, false, true, base + 7);
         check_down(33, 160, form, false, false, false, base + 8);
     }
+    // Planar MXFP8 rows hold whole 512-element chunks.
+    let planar = named("mxfp8p").expect("mxfp8p form");
+    check_swiglu(640, 2048, planar, false, 300);
+    check_down(2048, 512, planar, true, false, false, 301);
 }
 
 #[test]

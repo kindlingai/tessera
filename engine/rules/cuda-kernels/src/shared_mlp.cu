@@ -66,6 +66,18 @@ TESSERA_FN uint2 smlp_load_u8x8(const u8* q, bool safe_word) {
     return make_uint2(q0, q1);
 }
 
+// Eight codes `q` under scale `sc`, against `x0` and `x1`.
+TESSERA_FN float smlp_fma8(float acc, float sc, uint2 q, float4 x0, float4 x1) {
+    float4 w0 = prim::from_e4m3x4(q.x);
+    float4 w1 = prim::from_e4m3x4(q.y);
+    acc = fmaf(w0.x * sc, x0.x,
+               fmaf(w0.y * sc, x0.y,
+                    fmaf(w0.z * sc, x0.z, fmaf(w0.w * sc, x0.w, acc))));
+    return fmaf(w1.x * sc, x1.x,
+                fmaf(w1.y * sc, x1.y,
+                     fmaf(w1.z * sc, x1.z, fmaf(w1.w * sc, x1.w, acc))));
+}
+
 TESSERA_FN float smlp_dot8_mxfp8(
     float acc,
     const u8* gp,
@@ -76,14 +88,16 @@ TESSERA_FN float smlp_dot8_mxfp8(
     u32 eb = __ldg(gp);
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
     uint2 q = smlp_load_u8x8(gp + 1u + (elem_oct << 3u), safe_word);
-    float4 w0 = prim::from_e4m3x4(q.x);
-    float4 w1 = prim::from_e4m3x4(q.y);
-    acc = fmaf(w0.x * sc, x0.x,
-               fmaf(w0.y * sc, x0.y,
-                    fmaf(w0.z * sc, x0.z, fmaf(w0.w * sc, x0.w, acc))));
-    return fmaf(w1.x * sc, x1.x,
-                fmaf(w1.y * sc, x1.y,
-                     fmaf(w1.z * sc, x1.z, fmaf(w1.w * sc, x1.w, acc))));
+    return smlp_fma8(acc, sc, q, x0, x1);
+}
+
+// MXFP8P: codes after a 128-byte header, then every scale.
+TESSERA_FN float smlp_dot8_mxfp8p(
+    float acc, const u8* w, u32 n, u32 k, u32 row, u32 g, u32 col, float4 x0, float4 x1) {
+    u32 eb = __ldg(w + 128u + u64(n) * u64(k) + u64(row) * u64(k >> 5u) + g);
+    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
+    uint2 q = __ldg(reinterpret_cast<const uint2*>(w + 128u + u64(row) * u64(k) + col));
+    return smlp_fma8(acc, sc, q, x0, x1);
 }
 
 TESSERA_FN float smlp_dot8_int4(
@@ -168,7 +182,7 @@ TESSERA_FN void smlp_bf16_gemv(
     smlp_finish<DUAL>(acc0, acc1, scale, residual, out, row, lane, has_res);
 }
 
-template <bool INT4, bool DUAL>
+template <bool INT4, bool DUAL, bool PLANAR = false>
 TESSERA_FN void smlp_group_gemv(
     const float* __restrict__ x,
     const u8* __restrict__ w0,
@@ -205,6 +219,11 @@ TESSERA_FN void smlp_group_gemv(
                 if constexpr (DUAL) {
                     acc1 = smlp_dot8_int4(acc1, r1 + g_off, elem_oct, x0, x1);
                 }
+            } else if constexpr (PLANAR) {
+                acc0 = smlp_dot8_mxfp8p(acc0, w0, n, k, row, g, x_off, x0, x1);
+                if constexpr (DUAL) {
+                    acc1 = smlp_dot8_mxfp8p(acc1, w1, n, k, row, g, x_off, x0, x1);
+                }
             } else {
                 acc0 = smlp_dot8_mxfp8(acc0, r0 + g_off, elem_oct, x0, x1, safe_word);
                 if constexpr (DUAL) {
@@ -228,6 +247,11 @@ extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp
     smlp_group_gemv<false, true>(x, w_gate, w_up, nullptr, nullptr, out, n, k, 0u);
 }
 
+extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_swiglu_mxfp8p(
+    const float* x, const u8* w_gate, const u8* w_up, float* out, u32 n, u32 k) {
+    smlp_group_gemv<false, true, true>(x, w_gate, w_up, nullptr, nullptr, out, n, k, 0u);
+}
+
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_swiglu_int4(
     const float* x, const u8* w_gate, const u8* w_up, float* out, u32 n, u32 k) {
     smlp_group_gemv<true, true>(x, w_gate, w_up, nullptr, nullptr, out, n, k, 0u);
@@ -243,6 +267,12 @@ extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp
     const float* x, const u8* w, const float* scale, const float* residual,
     float* out, u32 n, u32 k, u32 has_res) {
     smlp_group_gemv<false, false>(x, w, nullptr, scale, residual, out, n, k, has_res);
+}
+
+extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_down_mxfp8p(
+    const float* x, const u8* w, const float* scale, const float* residual,
+    float* out, u32 n, u32 k, u32 has_res) {
+    smlp_group_gemv<false, false, true>(x, w, nullptr, scale, residual, out, n, k, has_res);
 }
 
 extern "C" __global__ __launch_bounds__(SMLP_THREADS, SMLP_MIN_GROUPS) void smlp_down_int4(
