@@ -97,10 +97,8 @@ TESSERA_FN void cbf_n256_run(
     u32 tr = tid >> 2u, tc = tid & 3u, tsw = matmul::swiz<16u>(tr, tc);
     u32 okm = u32(tr < n) | (u32(tr + 128u < n) << 1u) | (u32(r0 + tr < m) << 2u);
     const mma::x_t* xp = x + u64(r0 + tr) * k;
-#if defined(W_I8)
-    // Raw MXINT8 stages and one BF16 tile share `sw`.
-    auto raw = reinterpret_cast<u32 (*)[256][matmul::MX8_ROW_W]>(&sm.k.sw[0][0][0]);
-    auto wide = reinterpret_cast<u32 (*)[16]>(&raw[3][0][0]);
+#if defined(W_I8)  // Raw MXINT8 stages and one BF16 tile share `sw`.
+    auto raw = reinterpret_cast<u32 (*)[256][matmul::MX8_ROW_W]>(&sm.k.sw[0][0][0]); auto wide = reinterpret_cast<u32 (*)[16]>(&raw[3][0][0]);
     u32 cr = tid >> 1u, ch = tid & 1u, kx = (tc << 3u);
     auto issue = [&](u32 st, u32 si) {
         matmul::mx8_stage<256u, CBF_THREADS>(raw[st], static_cast<const u8*>(w), 0u, n, u64(k >> 5u) * 33ull, si, steps, tid);
@@ -110,8 +108,7 @@ TESSERA_FN void cbf_n256_run(
         matmul::cp_commit();
     };
 #else
-    const u16 *w0 = static_cast<const u16*>(w) + u64(tr) * k, *w1 = w0 + u64(128u) * k;
-    auto issue = [&](u32 st, u32 si) { cbf_issue(sm, st, si, xp, w0, w1, k, tr, tc, tsw, okm); };
+    const u16 *w0 = static_cast<const u16*>(w) + u64(tr) * k, *w1 = w0 + u64(128u) * k; auto issue = [&](u32 st, u32 si) { cbf_issue(sm, st, si, xp, w0, w1, k, tr, tc, tsw, okm); };
 #endif
     float acc[4][4][4];
 #pragma unroll
@@ -140,8 +137,7 @@ TESSERA_FN void cbf_n256_run(
         matmul::cp_wait1();
         prim::block_sync();
 #if defined(W_I8)
-        matmul::mx8_widen(raw[st][cr], wide[cr], cr, s, ch);
-        prim::block_sync();
+        matmul::mx8_widen(raw[st][cr], wide[cr], cr, s, ch); prim::block_sync();
         const u32 (*sw)[16] = wide;
 #else
         const u32 (*sw)[16] = sm.k.sw[st];

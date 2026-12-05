@@ -137,7 +137,7 @@ pub(crate) fn check_bounds(
                 _ => "cuda_bf16_n256_epi",
             }
         },
-        n256_defs(self),
+        io_defs(self.evict.map(|v| ("CBF_EVICT", v as usize)), self.x_bf16, self.y_bf16, self.o_bf16).into_iter().chain(mx8_code(self.form)),
     ),
     launches = bf_launches,
     shape = Shape::grid((self.ks, self.m.div_ceil(128)), 512),
@@ -165,13 +165,6 @@ struct CudaBf16N256 {
     o_bf16: bool,
     form: &'static dyn Stored,
     evict: Option<u32>,
-}
-
-fn n256_defs(k: &CudaBf16N256) -> Vec<(&'static str, usize)> {
-    let evict = k.evict.map(|v| ("CBF_EVICT", v as usize));
-    let mut defs = io_defs(evict, k.x_bf16, k.y_bf16, k.o_bf16);
-    defs.extend(mx8_code(k.form));
-    defs
 }
 
 fn bf_accepts(k: &CudaBf16N256, input: usize, form: &dyn Stored) -> bool {
