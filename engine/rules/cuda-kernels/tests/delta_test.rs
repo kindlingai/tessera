@@ -16,6 +16,8 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
+const WY128_SMEM: usize = 99_872;
+
 fn make_inputs(dims: [usize; 4], slots: Vec<u32>, positions: Vec<u32>, seed: u64) -> [Tensor; 7] {
     let [heads, kv_heads, dk, dv] = dims;
     let rows = slots.len();
@@ -263,10 +265,10 @@ fn cuda_delta_launch_knobs() {
 fn cuda_delta_parity() {
     for settings in cuda_runs() {
         let device = Device::guess(&settings);
+        let has_wy = device.platform.bf16_tile().is_some()
+            && device.platform.limits.dynamic_group_bytes >= WY128_SMEM;
         let dev_bf16 = device.clone().with_compute(Compute::Bf16);
         let g = ragged_delta(4, [4, 2, 128, 128], 256);
-        let wy =
-            |g, inp, dec, tol, name| check_wy_case(g, &dev_bf16, &settings, inp, dec, tol, name);
 
         // Multi-slot ragged WY prefill with reset and dup pos.
         let rows = 150usize;
@@ -294,10 +296,12 @@ fn cuda_delta_parity() {
         let want_dec = run_kept(&g, &[], &mut store, 0, &in_dec).unwrap().remove(0);
 
         let plan_wy = lower(&g, 0, &[(Rows, rows as u64)], &dev_bf16).unwrap();
-        assert_eq!(
-            entry_of(&plan_wy.steps[0].kernel.source()),
+        let want_entry = if has_wy {
             "cuda_delta_wy128"
-        );
+        } else {
+            "cuda_delta_128"
+        };
+        assert_eq!(entry_of(&plan_wy.steps[0].kernel.source()), want_entry);
         let mut runner: Box<dyn Run> = open(plan_wy, &settings).unwrap();
         let v_pf: Vec<_> = in_pf.iter().map(|t| t.view()).collect();
         let got_pf = runner.run(&v_pf).unwrap().remove(0);
@@ -346,6 +350,32 @@ fn cuda_delta_parity() {
             0.999999,
             "cuda_delta_dec128_exact",
         );
+
+        // Key width 64 F32 path.
+        let g64 = ragged_delta(2, [4, 2, 64, 64], 64);
+        let in64 = make_inputs(
+            [4, 2, 64, 64],
+            (0..32).map(|i| (i & 1) as u32).collect(),
+            (0..32).map(|i| (i >> 1) as u32).collect(),
+            42,
+        );
+        let mut s64 = Store::default();
+        let w64 = run_kept(&g64, &[], &mut s64, 0, &in64).unwrap().remove(0);
+        let p64 = lower(&g64, 0, &[(Rows, 32)], &device).unwrap();
+        let got64 = exec(p64, &[], &in64, &settings).remove(0);
+        assert_close(
+            got64.floats().unwrap(),
+            w64.floats().unwrap(),
+            1e-4,
+            0.999999,
+            "cuda_delta_64",
+        );
+
+        if !has_wy {
+            continue;
+        }
+        let wy =
+            |g, inp, dec, tol, name| check_wy_case(g, &dev_bf16, &settings, inp, dec, tol, name);
 
         // Unnormalized keys (K=Q=4*e0, beta=1, decay=0, V=0) trigger WY guard.
         let un_rows = 64usize;
@@ -555,26 +585,6 @@ fn cuda_delta_parity() {
         q_d2[63 * 128] = 1.0;
         let in_d2 = h1_case(tb_rows, q_d2, k_d2, v_d2, g_d2, b_d2, 0);
         wy(&g1, &in_d2, Some(&in_tb_dec), 1e-4, "nonzero decay");
-
-        // Key width 64 F32 path.
-        let g64 = ragged_delta(2, [4, 2, 64, 64], 64);
-        let in64 = make_inputs(
-            [4, 2, 64, 64],
-            (0..32).map(|i| (i & 1) as u32).collect(),
-            (0..32).map(|i| (i >> 1) as u32).collect(),
-            42,
-        );
-        let mut s64 = Store::default();
-        let w64 = run_kept(&g64, &[], &mut s64, 0, &in64).unwrap().remove(0);
-        let p64 = lower(&g64, 0, &[(Rows, 32)], &device).unwrap();
-        let got64 = exec(p64, &[], &in64, &settings).remove(0);
-        assert_close(
-            got64.floats().unwrap(),
-            w64.floats().unwrap(),
-            1e-4,
-            0.999999,
-            "cuda_delta_64",
-        );
     }
 }
 

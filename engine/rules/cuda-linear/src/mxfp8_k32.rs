@@ -241,7 +241,7 @@ pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Op
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(Backend::Cuda, self.mode.smem(true), self.mode.threads(true))
     },
     accepts = hc_accepts,
@@ -385,7 +385,7 @@ fn hc_load(k: &HcUpMixMx8, _: usize) -> Option<Load> {
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(Backend::Cuda, self.mode.smem(false), self.mode.threads(false))
     },
     accepts = weight_x_accepts(input, self.flags & FLAG_X_BF16 != 0, self.form, form),

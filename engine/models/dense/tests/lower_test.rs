@@ -207,7 +207,8 @@ fn mla_stacked_permute() {
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
     let mut platform = Platform::assumed(Limits::assumed());
     (platform.units, platform.bandwidth) = (48, 273e9);
-    platform.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let row = platform.row.as_mut().unwrap();
+    (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
     let base = Device::default().pinned(Pins::all(BF16_FORM)).on(platform);
     let sizes = [(Seqs, 4), (Rows, 8), (Context, 64)];
     let dev = base
@@ -619,7 +620,8 @@ fn mla_int4_runs() {
 
     // CUDA GB10 lowers INT4 MLA and keeps indexers FP8.
     let mut sm121 = sm121_plat();
-    sm121.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let row = sm121.row.as_mut().unwrap();
+    (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
     let cuda_dev = Device::stored(sm121, &Settings::default())
         .unwrap()
         .pinned(pins.clone());

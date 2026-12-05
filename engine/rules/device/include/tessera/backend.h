@@ -300,18 +300,22 @@ TESSERA_FN float clamp_fp16(float x) {
 
 // Packs `lo` then `hi` as FP16, clamped to finite range.
 TESSERA_FN u32 to_fp16x2(float lo, float hi) {
+#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     lo = clamp_fp16(lo);
     hi = clamp_fp16(hi);
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 d;
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo));
     return d;
 #elif defined(TESSERA_CUDA)
-    u16 h0, h1;
-    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h0) : "f"(lo));
-    asm("{.reg .b16 tmp; cvt.rn.f16.f32 tmp, %1; mov.b16 %0, tmp;}" : "=h"(h1) : "f"(hi));
-    return u32(h0) | (u32(h1) << 16u);
+    u32 p;
+    asm("{.reg .b16 h0, h1; cvt.rn.f16.f32 h0, %1; cvt.rn.f16.f32 h1, %2; mov.b32 %0, {h0, h1};}"
+        : "=r"(p)
+        : "f"(lo), "f"(hi));
+    u32 d = (p & 0x7FFF7FFFu) ^ 0x7C007C00u;
+    return p - (((0x80008000u - d) & 0x80008000u) >> 15u);
 #else
+    lo = clamp_fp16(lo);
+    hi = clamp_fp16(hi);
     u32 out = 0;
     float v[2] = {lo, hi};
     for (u32 k = 0; k < 2; k++) {

@@ -1,4 +1,4 @@
-//! CUDA warp-cooperative BF16 and MXFP8 picked decode kernels.
+//! CUDA warp-cooperative BF16, MXFP8, and NVFP4 picked decode kernels.
 
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage};
@@ -33,14 +33,62 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-fn check_bounds(site: &sites::Matmul, pick: &sites::Picked, w_mxfp8: bool) -> Option<usize> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum WForm {
+    Bf16 = 0,
+    Mxfp8 = 1,
+    Nvfp4 = 2,
+}
+
+impl WForm {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bf16" => Some(Self::Bf16),
+            "mxfp8" => Some(Self::Mxfp8),
+            "nvfp4" => Some(Self::Nvfp4),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Mxfp8 => "mxfp8",
+            Self::Nvfp4 => "nvfp4",
+        }
+    }
+
+    fn k_align(self) -> usize {
+        match self {
+            Self::Bf16 => 8,
+            Self::Mxfp8 => 32,
+            Self::Nvfp4 => 16,
+        }
+    }
+
+    fn row_bytes(self, k: usize) -> Option<usize> {
+        match self {
+            Self::Bf16 => k.checked_mul(2),
+            Self::Mxfp8 => (k / 32).checked_mul(33),
+            Self::Nvfp4 => (k / 16).checked_mul(9),
+        }
+    }
+
+    fn head_bytes(self) -> usize {
+        match self {
+            Self::Nvfp4 => 4,
+            Self::Bf16 | Self::Mxfp8 => 0,
+        }
+    }
+}
+
+fn check_bounds(site: &sites::Matmul, pick: &sites::Picked, w_form: WForm) -> Option<usize> {
     let (rows, n, k) = (site.m, site.n, site.k);
     let first = pick.first.unwrap_or(0);
-    let k_align = if w_mxfp8 { 32 } else { 8 };
     let ok = rows > 0
         && n > 0
         && k > 0
-        && k.is_multiple_of(k_align)
+        && k.is_multiple_of(w_form.k_align())
         && pick.count > 0
         && pick.stride > 0
         && pick.repeat > 0
@@ -63,12 +111,11 @@ fn check_bounds(site: &sites::Matmul, pick: &sites::Picked, w_mxfp8: bool) -> Op
     }
     let x_rows = rows / pick.repeat;
     x_rows.checked_mul(k)?.checked_mul(4)?;
-    let w_row = if w_mxfp8 {
-        (k / 32).checked_mul(33)?
-    } else {
-        k.checked_mul(2)?
-    };
-    pick.count.checked_mul(pick.stride)?.checked_mul(w_row)?;
+    let w_row = w_form.row_bytes(k)?;
+    pick.count
+        .checked_mul(pick.stride)?
+        .checked_mul(w_row)?
+        .checked_add(w_form.head_bytes())?;
     rows.checked_mul(n)?.checked_mul(4)?;
     Some(x_rows)
 }
@@ -80,22 +127,25 @@ enum PickKind {
     Mix,
 }
 
-/// Warp-cooperative BF16/MXFP8 picked decode matmul, SwiGLU, or down-mix.
+/// Warp-cooperative BF16/MXFP8/NVFP4 picked decode matmul, SwiGLU, or down-mix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = match (self.w_mxfp8, self.kind) {
-        (false, PickKind::Plain) => "cuda_picked_bf16",
-        (false, PickKind::Swiglu) => "cuda_picked_bf16_gu",
-        (false, PickKind::Mix) => "cuda_picked_bf16_mix",
-        (true, PickKind::Plain) => "cuda_picked_mxfp8",
-        (true, PickKind::Swiglu) => "cuda_picked_mxfp8_gu",
-        (true, PickKind::Mix) => "cuda_picked_mxfp8_mix",
+    name = match (self.w_form, self.kind) {
+        (WForm::Bf16, PickKind::Plain) => "cuda_picked_bf16",
+        (WForm::Bf16, PickKind::Swiglu) => "cuda_picked_bf16_gu",
+        (WForm::Bf16, PickKind::Mix) => "cuda_picked_bf16_mix",
+        (WForm::Mxfp8, PickKind::Plain) => "cuda_picked_mxfp8",
+        (WForm::Mxfp8, PickKind::Swiglu) => "cuda_picked_mxfp8_gu",
+        (WForm::Mxfp8, PickKind::Mix) => "cuda_picked_mxfp8_mix",
+        (WForm::Nvfp4, PickKind::Plain) => "cuda_picked_nvfp4",
+        (WForm::Nvfp4, PickKind::Swiglu) => "cuda_picked_nvfp4_gu",
+        (WForm::Nvfp4, PickKind::Mix) => "cuda_picked_nvfp4_mix",
     },
     sizes = [self.rows, self.n, self.k],
     work = self.rows * self.n * self.k * if self.kind == PickKind::Swiglu { 2 } else { 1 },
     accepts = dec_accepts,
     emits = dec_emits,
-    needs = needs(Backend::Cuda, if self.w_mxfp8 { self.warps * 136 * 4 } else { 0 }, self.warps * 32),
+    needs = needs(Backend::Cuda, if self.w_form == WForm::Mxfp8 { self.warps * 136 * 4 } else { 0 }, self.warps * 32),
     order = Order::PerConfig,
     source = dec_source(self),
     launches = dec_launches,
@@ -108,7 +158,7 @@ enum PickKind {
             self.x_bf16,
             self.y_bf16,
             self.g_bf16,
-            self.w_mxfp8,
+            self.w_form,
             self.over_cap,
             self.kind,
             self.warps,
@@ -132,7 +182,7 @@ struct CudaPickedBf16 {
     x_bf16: bool,
     y_bf16: bool,
     g_bf16: bool,
-    w_mxfp8: bool,
+    w_form: WForm,
     over_cap: bool,
     kind: PickKind,
     warps: usize,
@@ -142,7 +192,7 @@ struct CudaPickedBf16 {
 }
 
 fn dec_accepts(k: &CudaPickedBf16, input: usize, form: &dyn Stored) -> bool {
-    let w_name = if k.w_mxfp8 { "mxfp8" } else { "bf16" };
+    let w_name = k.w_form.name();
     match (k.kind, input) {
         (_, 0) => plain_bf16(form) == Some(k.x_bf16),
         (PickKind::Plain, 1) => form.name() == w_name,
@@ -182,7 +232,7 @@ fn dec_source(k: &CudaPickedBf16) -> Source {
         ("PBF16_DEC_X_BF16", usize::from(k.x_bf16)),
         ("PBF16_DEC_Y_BF16", usize::from(k.y_bf16)),
         ("PBF16_DEC_G_BF16", usize::from(k.g_bf16)),
-        ("PBF16_DEC_W_MXFP8", usize::from(k.w_mxfp8)),
+        ("PBF16_DEC_W_FORM", k.w_form as usize),
     ];
     if let Some(ev) = k.evict {
         defs.push(("PBF16_DEC_EVICT", ev));
@@ -226,9 +276,15 @@ fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
     };
     let across = k.n.div_ceil(k.warps * k.rn);
     let threads = k.warps * 32;
-    let w_row_bytes = if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k };
+    let w_row_bytes = k.w_form.row_bytes(k.k)?;
     // Prefer grouped GEMM above `max_rows` while beating scalar `picked`.
-    let w_bytes = (k.rows * k.n * w_row_bytes) as f64 * if k.over_cap { 1.5 } else { 1.0 };
+    let w_bytes = (k.rows * k.n * w_row_bytes + k.w_form.head_bytes()) as f64
+        * if k.over_cap { 1.5 } else { 1.0 };
+    let cap_l = if k.over_cap && k.w_form == WForm::Nvfp4 {
+        1.75
+    } else {
+        1.0
+    };
     let mut reads = vec![w_bytes];
     if k.kind == PickKind::Swiglu {
         reads.push(w_bytes);
@@ -251,7 +307,7 @@ fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
         trip: Ops {
             float: (k.rn * 16) as f64,
             int: (k.rn * 8) as f64,
-            loads: (1 + k.rn) as f64,
+            loads: (1 + k.rn) as f64 * cap_l,
             width: (16 * w_factor) as f64,
             fresh: 1.0,
             ..Ops::default()
@@ -263,23 +319,22 @@ fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
     })
 }
 
-fn match_pick(tree: &Tree, at: T) -> Option<(sites::Matmul, sites::Picked, bool, bool)> {
+fn match_pick(tree: &Tree, at: T) -> Option<(sites::Matmul, sites::Picked, bool, WForm)> {
     let site: sites::Matmul = tree.site(at)?;
     let pick = site.picked?;
-    let w_name = site.form.name();
-    if !matches!(w_name, "bf16" | "mxfp8") || tree.node(pick.ids).form.name() != "u32" {
+    let w_form = WForm::from_name(site.form.name())?;
+    if tree.node(pick.ids).form.name() != "u32" {
         return None;
     }
-    let w_mxfp8 = w_name == "mxfp8";
     let x_bf16 = plain_bf16(tree.node(site.x).form)?;
-    let x_rows = check_bounds(&site, &pick, w_mxfp8)?;
+    let x_rows = check_bounds(&site, &pick, w_form)?;
     if tree.elements(site.x) != x_rows * site.k
         || tree.elements(pick.ids) != site.m
         || tree.elements(at) != site.m * site.n
     {
         return None;
     }
-    Some((site, pick, x_bf16, w_mxfp8))
+    Some((site, pick, x_bf16, w_form))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,7 +345,7 @@ fn make_draft(
     x_bf16: bool,
     y_bf16: bool,
     g_bf16: bool,
-    w_mxfp8: bool,
+    w_form: WForm,
     kind: PickKind,
     topk: usize,
     extra: Option<T>,
@@ -311,8 +366,9 @@ fn make_draft(
         return None;
     }
     let over_cap = site.m > max_rows;
-    let warps = tune.warps().unwrap_or(if w_mxfp8 { 8 } else { 4 });
-    let rn = tune.rn().unwrap_or(if w_mxfp8 { 1 } else { 2 });
+    let is_mx8 = w_form == WForm::Mxfp8;
+    let warps = tune.warps().unwrap_or(if is_mx8 { 8 } else { 4 });
+    let rn = tune.rn().unwrap_or(if is_mx8 { 1 } else { 2 });
     u32::try_from(site.n.div_ceil(warps * rn)).ok()?;
     let dec = CudaPickedBf16 {
         rows: site.m,
@@ -327,13 +383,13 @@ fn make_draft(
         x_bf16,
         y_bf16,
         g_bf16,
-        w_mxfp8,
+        w_form,
         over_cap,
         kind,
         warps,
         rn,
         min_blocks: tune.min_blocks(),
-        evict: if w_mxfp8 { tune.evict() } else { None },
+        evict: if is_mx8 { tune.evict() } else { None },
     };
     let (reads, out_len) = match kind {
         PickKind::Plain => (vec![site.x, site.w, pick.ids], site.m * site.n),
@@ -372,7 +428,7 @@ fn match_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let (site, pick, x_bf16, w_mxfp8) = match_pick(tree, down_at)?;
+    let (site, pick, x_bf16, w_form) = match_pick(tree, down_at)?;
     if pick.repeat != 1 || site.m != total_rows || site.n != out_dim {
         return None;
     }
@@ -383,7 +439,7 @@ fn match_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         x_bf16,
         y_bf16,
         g_bf16,
-        w_mxfp8,
+        w_form,
         PickKind::Mix,
         topk,
         Some(gates_t),
@@ -409,10 +465,10 @@ fn match_fused_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         if tree.root(gate_mat) {
             continue;
         }
-        let Some((gs, gp, x_bf16, w_mxfp8)) = match_pick(tree, gate_mat) else {
+        let Some((gs, gp, x_bf16, w_form)) = match_pick(tree, gate_mat) else {
             continue;
         };
-        let Some((us, up, _, u_mxfp8)) = match_pick(tree, other) else {
+        let Some((us, up, _, u_form)) = match_pick(tree, other) else {
             continue;
         };
         let same = gs.x == us.x
@@ -425,7 +481,7 @@ fn match_fused_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
             && gp.offset == up.offset
             && gp.repeat == up.repeat
             && gp.first == up.first
-            && w_mxfp8 == u_mxfp8;
+            && w_form == u_form;
         if same {
             return make_draft(
                 tree,
@@ -434,7 +490,7 @@ fn match_fused_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
                 x_bf16,
                 y_bf16,
                 false,
-                w_mxfp8,
+                w_form,
                 PickKind::Swiglu,
                 1,
                 Some(us.w),
@@ -452,7 +508,7 @@ fn propose_picked_bf16(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(drafts) = match_fused_gu(tree, at, y_bf16) {
         return Some(drafts);
     }
-    let (site, pick, x_bf16, w_mxfp8) = match_pick(tree, at)?;
+    let (site, pick, x_bf16, w_form) = match_pick(tree, at)?;
     make_draft(
         tree,
         &site,
@@ -460,7 +516,7 @@ fn propose_picked_bf16(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_bf16,
         y_bf16,
         false,
-        w_mxfp8,
+        w_form,
         PickKind::Plain,
         1,
         None,

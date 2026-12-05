@@ -98,7 +98,7 @@ fn mm_graph(n: u64, k: u64) -> Graph {
 
 fn cuda_live() -> Option<Settings> {
     cuda_runner()
-        .filter(|(_, gpu)| gpu.bf16_tile().is_some())
+        .filter(|(_, gpu)| gpu.fp16_tile().is_some())
         .map(|(set, _)| set)
 }
 
@@ -119,7 +119,8 @@ fn run_k32_parity(
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let dev = Device::guess(settings)
         .pinned(Pins::all(act_form).pin(w_key, mx8))
-        .with_compute(compute);
+        .with_compute(compute)
+        .favoring(rule);
     let plan = lower(g, 0, &[(Rows, m as u64)], &dev).expect("lower k32");
     assert_eq!(
         plan.steps.len(),
@@ -220,34 +221,35 @@ fn check_select_guards() {
     let settings = Settings::default();
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let gb10 = cuda_platform("sm_121", "NVIDIA GB10");
-    let sm75 = cuda_platform("sm_75", "NVIDIA T4");
+    let cases = [
+        (gb10.clone(), true),
+        (cuda_platform("sm_70", "Tesla V100"), true),
+        (cuda_platform("sm_61", "NVIDIA GTX 1080 Ti"), false),
+    ];
     let g_hc = hc_up_graph(4, 64, 320, false, false);
     let g_mm = mm_graph(256, 320);
 
     for act in [F32_FORM, BF16_FORM] {
         let pins = Pins::all(act).pin("up", mx8).pin("w", mx8);
         for compute in [Compute::Exact, Compute::Bf16] {
-            let dev_gb10 = Device::guess(&settings)
-                .on(gb10.clone())
-                .pinned(pins.clone())
-                .with_compute(compute);
-            let dev_sm75 = Device::guess(&settings)
-                .on(sm75.clone())
-                .pinned(pins.clone())
-                .with_compute(compute);
-            for m in [1u64, 3, 64] {
-                let p_hc = lower(&g_hc, 0, &[(Rows, m)], &dev_gb10).expect("gb10 hc");
-                assert_eq!(p_hc.steps.len(), 1);
-                assert_eq!(p_hc.steps[0].rule, "cuda_hc_up_mix_mxfp8");
-                let p_mm = lower(&g_mm, 0, &[(Rows, m)], &dev_gb10).expect("gb10 mm");
-                assert_eq!(p_mm.steps.len(), 1);
-                assert_eq!(p_mm.steps[0].rule, "cuda_mm_mxfp8_k32");
-
-                if let Ok(p) = lower(&g_hc, 0, &[(Rows, m)], &dev_sm75) {
-                    assert!(p.steps.iter().all(|s| s.rule != "cuda_hc_up_mix_mxfp8"));
-                }
-                if let Ok(p) = lower(&g_mm, 0, &[(Rows, m)], &dev_sm75) {
-                    assert!(p.steps.iter().all(|s| s.rule != "cuda_mm_mxfp8_k32"));
+            for (plat, hit) in &cases {
+                let dev = Device::guess(&settings)
+                    .on(plat.clone())
+                    .pinned(pins.clone())
+                    .with_compute(compute);
+                for m in [1u64, 3, 64] {
+                    for (g, rule) in [
+                        (&g_hc, "cuda_hc_up_mix_mxfp8"),
+                        (&g_mm, "cuda_mm_mxfp8_k32"),
+                    ] {
+                        let p = lower(g, 0, &[(Rows, m)], &dev);
+                        if *hit {
+                            let p = p.expect(rule);
+                            assert_eq!((p.steps.len(), p.steps[0].rule), (1, rule));
+                        } else if let Ok(p) = p {
+                            assert!(p.steps.iter().all(|s| s.rule != rule));
+                        }
+                    }
                 }
             }
         }
@@ -288,7 +290,8 @@ fn check_edges(settings: &Settings) {
     ] {
         let dev = Device::guess(settings)
             .pinned(pins.clone())
-            .with_compute(compute);
+            .with_compute(compute)
+            .favoring("cuda_mm_mxfp8_k32");
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower edge");
         assert_eq!(plan.steps[0].rule, "cuda_mm_mxfp8_k32");
 
@@ -299,10 +302,7 @@ fn check_edges(settings: &Settings) {
         runner.load(0, w_unit.view()).expect("load w");
         let out_big = runner.run(&[x_big.view()]).expect("run big").remove(0);
         let vals = out_big.floats().unwrap();
-        assert!(
-            vals.iter().all(|v| v.is_finite()),
-            "m={m} non-finite output"
-        );
+        assert!(vals.iter().all(|v| v.is_finite()), "m={m} non-finite");
         let want = 96.0 * 131072.0 * 0.5;
         let rel = (vals[0] - want).abs() / want;
         assert!(rel < 0.05, "m={m} got={} want={want}", vals[0]);

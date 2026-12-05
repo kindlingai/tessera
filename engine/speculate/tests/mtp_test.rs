@@ -711,7 +711,8 @@ fn glm53_tp4_skips_head() {
     let mut gpu = Platform::assumed(Limits::assumed());
     (gpu.backend, gpu.name, gpu.units, gpu.bandwidth) =
         ("cuda".into(), "NVIDIA GB10".into(), 48, 273e9);
-    gpu.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let row = gpu.row.as_mut().unwrap();
+    (row.fp16_tile, row.bf16_tile) = (Some([16, 8, 16]), Some([16, 8, 16]));
     let bf16 = "embed head *.norm *.q_norm *.kv_norm *.k_norm *.k_bias *.mlp_norm.* norm *.router *.router_bias *.weights";
     let mxfp8 = named("mxfp8").unwrap();
     let pins = bf16

@@ -59,7 +59,7 @@ fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
     let smem = dec_mr(k.rows, flag_bf16(k.flags, 0))
         .map_or(UP_MIX_SMEM, |mr| mr * HC_STREAMS * dec_col_tile(mr) * 4);
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(Backend::Cuda, smem, THREADS)
     }
 }

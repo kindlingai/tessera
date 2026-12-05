@@ -814,7 +814,9 @@ fn split(g: &Graph, id: NodeId) -> Option<Graph> {
             continue;
         }
         if node.op == Op::Select(Select::Gather) {
-            pending.push(node.args[0]);
+            if !whole_weight(g, node.args[0], 2) {
+                pending.push(node.args[0]);
+            }
             continue;
         }
         // Keep per-head norm weights replicated.

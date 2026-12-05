@@ -1,4 +1,4 @@
-//! Lowering and CUDA parity tests for BF16/MXFP8 picked decode kernels.
+//! Lowering and CUDA parity tests for BF16/MXFP8/NVFP4 picked decode kernels.
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
@@ -111,21 +111,27 @@ fn assert_close(got: &[f32], fref: &[f32], tol: f32, tag: &str) {
     );
 }
 
-fn rule_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, &'static str, bool)> {
+fn rule_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, &'static str, u32)> {
     plan.steps
         .iter()
         .rev()
         .find_map(|s| match s.kernel.source() {
-            Source::Fixed { text, entry, .. } if s.rule == "cuda_picked_bf16" => Some((
-                s.rule,
-                entry,
-                text[Backend::Cuda].contains("PBF16_DEC_W_MXFP8 1"),
-            )),
+            Source::Fixed { text, entry, .. } if s.rule == "cuda_picked_bf16" => {
+                let src = &text[Backend::Cuda];
+                let form = if src.contains("PBF16_DEC_W_FORM 2") {
+                    2
+                } else if src.contains("PBF16_DEC_W_FORM 1") {
+                    1
+                } else {
+                    0
+                };
+                Some((s.rule, entry, form))
+            }
             _ => None,
         })
 }
 
-fn grouped_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, bool)> {
+fn grouped_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, u32)> {
     plan.steps
         .iter()
         .rev()
@@ -133,7 +139,15 @@ fn grouped_entry(plan: &tessera_lower::Plan) -> Option<(&'static str, bool)> {
             Source::Fixed { text, entry, .. }
                 if s.rule == "picked_bf16" && entry.starts_with("pbf16_") =>
             {
-                Some((entry, text[Backend::Cuda].contains("PBF16_W_MXFP8 1")))
+                let src = &text[Backend::Cuda];
+                let form = if src.contains("PBF16_W_FORM 2") {
+                    2
+                } else if src.contains("PBF16_W_FORM 1") {
+                    1
+                } else {
+                    0
+                };
+                Some((entry, form))
             }
             _ => None,
         })
@@ -175,7 +189,12 @@ fn picked_bf16_selection() {
         })
     };
     let mxfp8 = named("mxfp8").unwrap();
-    for (w_form, is_mx, bad_k) in [(BF16_FORM, false, 12u64), (mxfp8, true, 24u64)] {
+    let nvfp4 = named("nvfp4").unwrap();
+    for (w_form, form_id, bad_k) in [
+        (BF16_FORM, 0u32, 12u64),
+        (mxfp8, 1u32, 24u64),
+        (nvfp4, 2u32, 8u64),
+    ] {
         for (fused, want) in [
             (false, "cuda_picked_bf16_dec"),
             (true, "cuda_picked_bf16_gu"),
@@ -183,19 +202,19 @@ fn picked_bf16_selection() {
             let g = build_graph(fused, 512, 2048);
             let dev = dev_for(cuda.clone(), w_form, F32_FORM, F32_FORM, &[]);
             let p = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-            assert_eq!(rule_entry(&p), Some(("cuda_picked_bf16", want, is_mx)));
+            assert_eq!(rule_entry(&p), Some(("cuda_picked_bf16", want, form_id)));
         }
         let g_mix = build_mix_graph(2048, 512);
         let dev = dev_for(cuda.clone(), w_form, F32_FORM, F32_FORM, &[]);
         let p = lower(&g_mix, 0, &[(Rows, 1)], &dev).unwrap();
         assert_eq!(
             rule_entry(&p),
-            Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", is_mx))
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", form_id))
         );
         let unaligned = build_graph(false, 64, bad_k);
         let dev = dev_for(cuda.clone(), w_form, F32_FORM, F32_FORM, &[]);
         let res = lower(&unaligned, 0, &[(Rows, 1)], &dev);
-        if is_mx {
+        if form_id != 0 {
             assert!(res.is_err());
         } else {
             assert_eq!(rule_entry(&res.unwrap()), None);
@@ -219,8 +238,8 @@ fn picked_bf16_selection() {
                 assert!(
                     matches!(
                         grouped_entry(&p_yield),
-                        Some((e, mx))
-                            if mx == is_mx
+                        Some((e, wf))
+                            if wf == form_id
                                 && (e == "pbf16_gemm_bf16_bf16"
                                     || (fused && e == "pbf16_gu_bf16_bf16"))
                     ),
@@ -239,7 +258,7 @@ fn picked_bf16_selection() {
                     let p_fb = lower(g, 0, &[(Rows, rows)], &dev_dis).unwrap();
                     assert_eq!(
                         rule_entry(&p_fb),
-                        Some(("cuda_picked_bf16", want_dec, is_mx)),
+                        Some(("cuda_picked_bf16", want_dec, form_id)),
                         "w={} spec={spec} plat={}",
                         w_form.name(),
                         plat.arch
@@ -259,14 +278,14 @@ fn picked_bf16_selection() {
         let p_keep = lower(&g_sparse, 0, &[(Rows, 8)], &dev_hi).unwrap();
         assert_eq!(
             rule_entry(&p_keep),
-            Some(("cuda_picked_bf16", "cuda_picked_bf16_gu", is_mx)),
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_gu", form_id)),
             "override w={}",
             w_form.name()
         );
         let p_keep_mix = lower(&g_mix_sparse, 0, &[(Rows, 8)], &dev_hi).unwrap();
         assert_eq!(
             rule_entry(&p_keep_mix),
-            Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", is_mx)),
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", form_id)),
             "override mix w={}",
             w_form.name()
         );
@@ -276,7 +295,7 @@ fn picked_bf16_selection() {
         let p_small = lower(&g_big, 0, &[(Rows, 16)], &dev_small).unwrap();
         assert_eq!(
             rule_entry(&p_small),
-            Some(("cuda_picked_bf16", "cuda_picked_bf16_gu", is_mx))
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_gu", form_id))
         );
 
         // max_rows=0 disables cuda_picked_bf16 explicitly.
@@ -296,7 +315,7 @@ fn picked_bf16_selection() {
         let p_odd = lower(&g_odd, 0, &[(Rows, 16)], &dev_cap).unwrap();
         assert_eq!(
             rule_entry(&p_odd),
-            Some(("cuda_picked_bf16", "cuda_picked_bf16_dec", is_mx))
+            Some(("cuda_picked_bf16", "cuda_picked_bf16_dec", form_id))
         );
     }
 }
@@ -310,6 +329,7 @@ fn picked_bf16_parity() {
         return;
     };
     let mxfp8 = named("mxfp8").unwrap();
+    let nvfp4 = named("nvfp4").unwrap();
     let (n, rows) = (133usize, 3usize);
     let probe = lower(
         &build_graph(false, n as u64, 288),
@@ -329,7 +349,11 @@ fn picked_bf16_parity() {
     );
     let gt_t = Tensor::f32(vec![rows, TOPK], gt_f32);
 
-    for (w_form, is_mx, k) in [(BF16_FORM, false, 264usize), (mxfp8, true, 288usize)] {
+    for (w_form, form_id, k) in [
+        (BF16_FORM, 0u32, 264usize),
+        (mxfp8, 1u32, 288usize),
+        (nvfp4, 2u32, 272usize),
+    ] {
         let x_f32: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
         let x_bf16_ref = Tensor::f32(vec![rows, k], BF16_FORM.unpack_all(&BF16_FORM.pack(&x_f32)));
         let x_f32_t = Tensor::f32(vec![rows, k], x_f32);
@@ -371,7 +395,7 @@ fn picked_bf16_parity() {
                         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
                         assert_eq!(
                             rule_entry(&plan),
-                            Some(("cuda_picked_bf16", want_entry, is_mx))
+                            Some(("cuda_picked_bf16", want_entry, form_id))
                         );
                         let mut runner = open(plan, &settings).unwrap();
                         runner
@@ -432,7 +456,7 @@ fn picked_bf16_parity() {
                     let plan = lower(&g_mix, 0, &[(Rows, rows as u64)], &dev).unwrap();
                     assert_eq!(
                         rule_entry(&plan),
-                        Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", is_mx))
+                        Some(("cuda_picked_bf16", "cuda_picked_bf16_mix", form_id))
                     );
                     let mut runner = open(plan, &settings).unwrap();
                     runner

@@ -331,7 +331,7 @@ fn cuda_settings() -> Option<Settings> {
         &Device::guess(&settings),
     )
     .unwrap();
-    open(probe, &settings).unwrap().platform().bf16_tile()?;
+    open(probe, &settings).unwrap().platform().fp16_tile()?;
     Some(settings)
 }
 
@@ -575,17 +575,26 @@ fn qsa_dense_declines() {
     let p_whole_over = lower(&g_whole_over, 0, &[(Seqs, 1), (Context, 132)], &dev_bf16).unwrap();
     assert!(!has_step(&p_whole_over, "fast_qsa_dense_attend"));
 
-    // Pre-Ampere sm_75 without bf16_tile must decline and lower via fallback.
-    let mut dev75 = Device::default()
-        .on(cuda_platform_arch("sm_75"))
+    // Pre-Volta sm_61 declines while sm_70 and sm_75 select.
+    let mut dev61 = Device::default()
+        .on(cuda_platform_arch("sm_61"))
         .pinned(pins_with(BF16_FORM, FP8_FORM))
         .with_compute(Compute::Bf16);
-    dev75.kept = kept::DENSE;
-    let p75 = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev75).unwrap();
+    dev61.kept = kept::DENSE;
+    let p61 = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev61).unwrap();
     assert!(
-        !has_step(&p75, "fast_qsa_dense_attend"),
-        "sm_75 without bf16_tile must decline fast_qsa_dense_attend"
+        !has_step(&p61, "fast_qsa_dense_attend"),
+        "sm_61 without fp16_tile must decline fast_qsa_dense_attend"
     );
+    for arch in ["sm_70", "sm_75"] {
+        let mut dev = Device::default()
+            .on(cuda_platform_arch(arch))
+            .pinned(pins_with(BF16_FORM, FP8_FORM))
+            .with_compute(Compute::Bf16);
+        dev.kept = kept::DENSE;
+        let p = lower(&g_whole_eq, 0, &[(Seqs, 1), (Context, 64)], &dev).unwrap();
+        assert!(has_step(&p, "fast_qsa_dense_attend"), "{arch} must select");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

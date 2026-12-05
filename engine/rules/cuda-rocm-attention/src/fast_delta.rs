@@ -270,7 +270,7 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     accepts = rec_accepts,
     emits = rec_emits,
-    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, 0, 128) },
+    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, 0, 128) },
     source = delta_source("tessera_fast_delta_rec", self.wy_min_blocks),
     launches = rec_launches,
     load = rec_load,

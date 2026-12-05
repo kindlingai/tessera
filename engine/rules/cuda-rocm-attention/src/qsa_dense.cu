@@ -19,7 +19,7 @@ using namespace tessera;
 #define QSA_DENSE_NAME(BASE) BASE
 #endif
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 namespace {
 
 constexpr u32 QD_DIM = 256u;
@@ -57,59 +57,65 @@ TESSERA_FN float qd_exp2(float x) {
     return y;
 }
 
-TESSERA_FN u32 qd_bf16x2(float lo, float hi) {
-    u32 out;
-    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
-    return out;
+TESSERA_FN u32 qd_pack2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return mma::f32x2_to_bf16x2(lo, hi);
+#else
+    return prim::to_fp16x2(lo, hi);
+#endif
 }
 
 TESSERA_FN u32 qd_load_q_bf16x2(const void* base, u64 off) {
 #if defined(X_BF16)
-    return *reinterpret_cast<const u32*>(static_cast<const u16*>(base) + off);
+    u32 raw = *reinterpret_cast<const u32*>(static_cast<const u16*>(base) + off);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return raw;
+#else
+    return mma::bf16x2_to_f16x2(raw);
+#endif
 #else
     float2 v = *reinterpret_cast<const float2*>(static_cast<const float*>(base) + off);
-    return qd_bf16x2(v.x, v.y);
+    return qd_pack2(v.x, v.y);
 #endif
 }
 
 TESSERA_FN void qd_store_y2(void* base, u64 off, float a, float b) {
 #if defined(Y_BF16)
-    *reinterpret_cast<u32*>(static_cast<u16*>(base) + off) = qd_bf16x2(a, b);
+    *reinterpret_cast<u32*>(static_cast<u16*>(base) + off) = mma::f32x2_to_bf16x2(a, b);
 #else
     *reinterpret_cast<float2*>(static_cast<float*>(base) + off) = make_float2(a, b);
 #endif
 }
 
 TESSERA_FN void qd_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    mma::mma_staged_m16n8k16(d, a, b);
 }
 
 template <bool TRANS>
 TESSERA_FN void qd_ldmatrix(u32 (&frag)[4], const void* ptr) {
-    u32 smem_addr = static_cast<u32>(__cvta_generic_to_shared(ptr));
     if constexpr (TRANS) {
-        asm volatile(
-            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-            : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
-            : "r"(smem_addr));
+        mma::ldmatrix_x4_trans(frag, ptr);
     } else {
-        asm volatile(
-            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-            : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
-            : "r"(smem_addr));
+        mma::ldmatrix_x4(frag, ptr);
     }
 }
 
 TESSERA_FN void qd_async_copy16(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u32 dst_addr = static_cast<u32>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(gmem_src) : "memory");
+#else
+    uint4 v = __ldg(reinterpret_cast<const uint4*>(gmem_src));
+    *reinterpret_cast<uint4*>(smem_dst) = make_uint4(
+        mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
+        mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
+#endif
 }
 
 TESSERA_FN void qd_async_fence_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 
 TESSERA_FN u32 qd_swiz(u32 row, u32 col) {
@@ -126,9 +132,13 @@ TESSERA_FN float qd_row4_sum(float v) {
     return v + __shfl_xor_sync(0xffffffffu, v, 2u);
 }
 
-TESSERA_FN u32 qd_e4m3x2_to_bf16x2(u16 pair) {
+TESSERA_FN u32 qd_e4m3x2_to_mma2(u16 pair) {
     u32 h = mma::e4m3x2_to_f16x2(pair);
-    return qd_bf16x2(mma::f16_to_f32(h & 0xffffu), mma::f16_to_f32(h >> 16u));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xffffu), mma::f16_to_f32(h >> 16u));
+#else
+    return h;
+#endif
 }
 
 TESSERA_FN u64 qd_kept_row(
@@ -152,21 +162,28 @@ TESSERA_FN uint4 qd_load8_kv(const void* buf, u64 off) {
     if constexpr (KV_FMT == 0u) {
         uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const u8*>(buf) + off));
         return make_uint4(
-            qd_e4m3x2_to_bf16x2(u16(raw.x)),
-            qd_e4m3x2_to_bf16x2(u16(raw.x >> 16u)),
-            qd_e4m3x2_to_bf16x2(u16(raw.y)),
-            qd_e4m3x2_to_bf16x2(u16(raw.y >> 16u)));
+            qd_e4m3x2_to_mma2(u16(raw.x)),
+            qd_e4m3x2_to_mma2(u16(raw.x >> 16u)),
+            qd_e4m3x2_to_mma2(u16(raw.y)),
+            qd_e4m3x2_to_mma2(u16(raw.y >> 16u)));
     } else if constexpr (KV_FMT == 1u) {
-        return __ldg(reinterpret_cast<const uint4*>(static_cast<const u16*>(buf) + off));
+        uint4 v = __ldg(reinterpret_cast<const uint4*>(static_cast<const u16*>(buf) + off));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        return v;
+#else
+        return make_uint4(
+            mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
+            mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
+#endif
     } else {
         const float* fp = static_cast<const float*>(buf) + off;
         float4 v0 = __ldg(reinterpret_cast<const float4*>(fp));
         float4 v1 = __ldg(reinterpret_cast<const float4*>(fp + 4u));
         return make_uint4(
-            qd_bf16x2(v0.x, v0.y),
-            qd_bf16x2(v0.z, v0.w),
-            qd_bf16x2(v1.x, v1.y),
-            qd_bf16x2(v1.z, v1.w));
+            qd_pack2(v0.x, v0.y),
+            qd_pack2(v0.z, v0.w),
+            qd_pack2(v1.x, v1.y),
+            qd_pack2(v1.z, v1.w));
     }
 }
 
@@ -183,10 +200,10 @@ TESSERA_FN void qd_pack_exp2_16(
     float p13 = (s1[3] == neg_inf) ? 0.0f : qd_exp2(s1[3] - m1);
     ps0 += p00 + p01 + p10 + p11;
     ps1 += p02 + p03 + p12 + p13;
-    pa[0] = qd_bf16x2(p00, p01);
-    pa[1] = qd_bf16x2(p02, p03);
-    pa[2] = qd_bf16x2(p10, p11);
-    pa[3] = qd_bf16x2(p12, p13);
+    pa[0] = qd_pack2(p00, p01);
+    pa[1] = qd_pack2(p02, p03);
+    pa[2] = qd_pack2(p10, p11);
+    pa[3] = qd_pack2(p12, p13);
 }
 
 TESSERA_FN float qd_sink_inv(

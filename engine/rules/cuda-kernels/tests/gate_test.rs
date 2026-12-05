@@ -396,13 +396,13 @@ fn cuda_gate_mm_parity() {
         "f32 compute",
     );
 
-    // Pre-Ampere GPUs without bf16_tile fall back cleanly.
-    let plat_sm75 = cuda_plat(["sm_75", "NVIDIA T4"], group_kb(48), 40, 300e9);
-    let dev_sm75 = Device::guess(&Settings::default())
-        .on(plat_sm75)
+    // Pre-Volta GPUs without fp16_tile fall back cleanly.
+    let plat_sm61 = cuda_plat(["sm_61", "NVIDIA P40"], group_kb(48), 30, 346e9);
+    let dev_sm61 = Device::guess(&Settings::default())
+        .on(plat_sm61)
         .with_compute(Compute::Bf16)
         .pinned(pins_bf16.clone());
-    skips(&gate_mm_norm_graph(256, 64, 4, 2), 2048, &dev_sm75, "sm_75");
+    skips(&gate_mm_norm_graph(256, 64, 4, 2), 2048, &dev_sm61, "sm_61");
 
     if let Some((settings, live)) = live_device(Backend::Cuda) {
         let live = live.with_compute(Compute::Bf16);

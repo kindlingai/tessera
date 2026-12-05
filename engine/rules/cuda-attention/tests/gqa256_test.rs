@@ -35,7 +35,8 @@ fn gqa256_selection_and_splitk() {
     );
 
     let g_pf = ragged_gqa256_graph(1, 256, 64, 24, 2, 64, false);
-    let plan_pf = lower(&g_pf, 0, &[(Seqs, 1), (Context, 256), (Rows, 64)], &dev).unwrap();
+    let sz_pf = [(Seqs, 1), (Context, 256), (Rows, 64)];
+    let plan_pf = lower(&g_pf, 0, &sz_pf, &dev).unwrap();
     let names_pf: Vec<&str> = plan_pf.steps.iter().map(|s| s.kernel.name()).collect();
     assert!(
         names_pf.contains(&"fast_gqa256_attend"),
@@ -50,15 +51,14 @@ fn gqa256_selection_and_splitk() {
         "expected fast_gqa256_attend on whole listed, got {names_whole:?}"
     );
 
-    let dev75 = cuda_dev("sm_75");
-    let plan75 = lower(&g_pf, 0, &[(Seqs, 1), (Context, 256), (Rows, 64)], &dev75).unwrap();
-    assert!(
-        plan75
+    for (arch, want) in [("sm_61", false), ("sm_70", true), ("sm_75", true)] {
+        let p = lower(&g_pf, 0, &sz_pf, &cuda_dev(arch)).unwrap();
+        let hit = p
             .steps
             .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_attend"),
-        "sm_75 without bf16_tile should not pick fast_gqa256_attend"
-    );
+            .any(|s| s.kernel.name() == "fast_gqa256_attend");
+        assert_eq!(hit, want, "{arch}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,14 +175,8 @@ fn gqa256_ragged_parity() {
 
 #[test]
 fn gqa256_whole_parity() {
-    let (seqs, ctx, heads, kv_heads, picks) = (2usize, 48usize, 24usize, 2usize, 32usize);
-    let g = whole_gqa256_graph(
-        seqs as u64,
-        ctx as u64,
-        heads as u64,
-        kv_heads as u64,
-        picks as u64,
-    );
+    let (seqs, ctx, picks) = (2usize, 48usize, 32usize);
+    let g = whole_gqa256_graph(2, 48, 24, 2, 32);
     let sizes = [(Seqs, seqs as u64), (Context, ctx as u64)];
     let mut noise = Noise(123);
     let q_t = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
