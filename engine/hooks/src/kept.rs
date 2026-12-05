@@ -34,7 +34,7 @@ pub const EXACT_TAIL_SPLIT: usize = 64;
 pub const EXACT_SPLIT_MIN_PROMPT: usize = 512;
 
 /// Long prompt ends take this host ID or the next.
-const PROMPT_END: u32 = 4;
+pub(crate) const PROMPT_END: u32 = 4;
 /// Bucket landmarks take host IDs from here up.
 const FIRST_BUCKET: u32 = 6;
 
@@ -457,7 +457,7 @@ impl Kept {
             };
             if skip > 0
                 && skip < src_len
-                && restored.is_some_and(|id| id >= 4)
+                && restored.is_some_and(|id| id >= PROMPT_END)
                 && let Some(dst_idx) = self.pick_fork_slot(idx, src_len)
             {
                 let dst = self.free[dst_idx];
