@@ -158,6 +158,9 @@ pub struct SpecLen {
 }
 
 impl SpecLen {
+    /// Maximum draft tokens tracked per round.
+    pub const MAX_K: usize = MAX_K;
+
     /// Fixed draft length policy capped at `max_k`.
     pub fn fixed(max_k: usize) -> Self {
         let cap = max_k.clamp(1, MAX_K);
