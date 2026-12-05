@@ -31,6 +31,8 @@ pub struct VisionConfig {
     pub pos_embed_count: u64,
     pub eps: f32,
     pub max_merged: u64,
+    /// The prompt token each image patch replaces.
+    pub image_token: u32,
 }
 
 impl VisionConfig {
@@ -63,6 +65,7 @@ impl VisionConfig {
             pos_embed_count: max_patches + 1,
             eps,
             max_merged,
+            image_token: k.read(&top, "image_token_id"),
         })
     }
 
@@ -80,6 +83,7 @@ impl VisionConfig {
             pos_embed_count: 17,
             eps: 1e-5,
             max_merged: 16,
+            image_token: 63,
         }
     }
 
