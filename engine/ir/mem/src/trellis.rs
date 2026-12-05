@@ -650,11 +650,11 @@ macro_rules! trellis_forms {
             (Pmcgx, "_pmcgx", 5, "2p5", TRELLIS_K2P5_PMCGX, TRELLIS_K2P5_PMCGX_ROT, 28),
             (Pmul1xF16, "_pmul1x_f16", 3, "1p5", TRELLIS_K1P5_PMUL1X_F16, TRELLIS_K1P5_PMUL1X_F16_ROT, 29),
             (Pmul1xF16, "_pmul1x_f16", 5, "2p5", TRELLIS_K2P5_PMUL1X_F16, TRELLIS_K2P5_PMUL1X_F16_ROT, 30),
-            (Pmul1x, "_pmul1x", 4, "2", TRELLIS_K2_PMUL1X, TRELLIS_K2_PMUL1X_ROT, 32),
-            (Pmul1x, "_pmul1x", 6, "3", TRELLIS_K3_PMUL1X, TRELLIS_K3_PMUL1X_ROT, 33),
-            (Pmul1x, "_pmul1x", 8, "4", TRELLIS_K4_PMUL1X, TRELLIS_K4_PMUL1X_ROT, 34),
-            (Pmul1x, "_pmul1x", 3, "1p5", TRELLIS_K1P5_PMUL1X, TRELLIS_K1P5_PMUL1X_ROT, 35),
-            (Pmul1x, "_pmul1x", 5, "2p5", TRELLIS_K2P5_PMUL1X, TRELLIS_K2P5_PMUL1X_ROT, 36),
+            (Pmul1x, "_pmul1x", 4, "2", TRELLIS_K2_PMUL1X, TRELLIS_K2_PMUL1X_ROT, 33),
+            (Pmul1x, "_pmul1x", 6, "3", TRELLIS_K3_PMUL1X, TRELLIS_K3_PMUL1X_ROT, 34),
+            (Pmul1x, "_pmul1x", 8, "4", TRELLIS_K4_PMUL1X, TRELLIS_K4_PMUL1X_ROT, 35),
+            (Pmul1x, "_pmul1x", 3, "1p5", TRELLIS_K1P5_PMUL1X, TRELLIS_K1P5_PMUL1X_ROT, 36),
+            (Pmul1x, "_pmul1x", 5, "2p5", TRELLIS_K2P5_PMUL1X, TRELLIS_K2P5_PMUL1X_ROT, 37),
         }
     };
 }
@@ -733,10 +733,10 @@ pub fn rotated(t: &[f32], inp: usize, out: usize, suh: &[f32], svh: &[f32]) -> V
     back
 }
 
-/// Parses `trellis_k{2,3,4}[_{mul1,pmcgx}]` for legacy GPU decoders.
+/// Parses `trellis_k{2,3,4}[_{mul1,pmcgx,pmul1x}]` for whole-width E4M3 decoders.
 pub fn parse_form(name: &str) -> Option<(u32, u32)> {
     let (k2, book) = parse_form_half(name)?;
-    (k2 % 2 == 0 && book <= 2).then_some((k2 / 2, book))
+    (k2 % 2 == 0 && (book <= 2 || book == 4)).then_some((k2 / 2, book))
 }
 
 /// Parses `trellis_k{1p5,2,2p5,3,4}[_{mul1,pmcgx,pmul1x_f16,pmul1x}]` as `(2*k, book)`.
@@ -757,12 +757,13 @@ pub fn parse_form_half(name: &str) -> Option<(u32, u32)> {
     Some((k2, book))
 }
 
-/// Parses `trellis_mix[_{mul1,pmcgx}]` for legacy GPU decoders.
+/// Parses `trellis_mix[_{mul1,pmcgx,pmul1x}]` for E4M3 GPU decoders.
 pub fn parse_mix_form(name: &str) -> Option<u32> {
     match name.strip_prefix("trellis_mix")? {
         "" => Some(0),
         "_mul1" => Some(1),
         "_pmcgx" => Some(2),
+        "_pmul1x" => Some(4),
         _ => None,
     }
 }
@@ -771,7 +772,6 @@ pub fn parse_mix_form(name: &str) -> Option<u32> {
 pub fn parse_mix_half(name: &str) -> Option<u32> {
     match name {
         "trellis_mix_pmul1x_f16" => Some(3),
-        "trellis_mix_pmul1x" => Some(4),
         _ => parse_mix_form(name),
     }
 }

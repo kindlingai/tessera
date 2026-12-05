@@ -173,7 +173,9 @@ fn mix_names_parse() {
     assert_eq!(parse_mix_form("trellis_k3_pmcgx"), None);
     assert_eq!(parse_mix_form("trellis_mix_rot"), None);
     assert_eq!(parse_mix_form("trellis_mix_pmul1x_f16"), None);
+    assert_eq!(parse_mix_form("trellis_mix_pmul1x"), Some(4));
     assert_eq!(parse_form("trellis_k3_pmcgx"), Some((3, 2)));
+    assert_eq!(parse_form("trellis_k3_pmul1x"), Some((3, 4)));
     assert_eq!(parse_form("trellis_k3_pmul1x_f16"), None);
 }
 

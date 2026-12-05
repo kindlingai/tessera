@@ -214,7 +214,7 @@ macro_rules! trellis_mixes {
             (Mul1, "_mul1", TRELLIS_MIX_MUL1, 20),
             (Pmcgx, "_pmcgx", TRELLIS_MIX_PMCGX, 21),
             (Pmul1xF16, "_pmul1x_f16", TRELLIS_MIX_PMUL1X_F16, 26),
-            (Pmul1x, "_pmul1x", TRELLIS_MIX_PMUL1X, 37),
+            (Pmul1x, "_pmul1x", TRELLIS_MIX_PMUL1X, 38),
         }
     };
 }
