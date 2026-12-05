@@ -2,7 +2,9 @@
 
 pub use crate::epi::with_epi;
 pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
+pub use crate::gate_down::{GateDown, gate_down};
 pub use crate::picked::picked_ffn;
+pub use crate::route::{Bias, Gates, Route, route};
 use tessera_graph::DimName::*;
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, DimName, Entry, Graph, Node, NodeId, Op, Output, PathSeg, Port,

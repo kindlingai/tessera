@@ -1,0 +1,494 @@
+//! Checks on crafted inputs, outside the JSON case format.
+
+mod common;
+
+use tessera_cuda_kernels as _;
+use tessera_kernels as _;
+use tessera_rocm_kernels as _;
+
+use common::{exec, live_runs, to_f32, typed};
+use tessera_gpukit::backend::Backend;
+use tessera_graph::DType;
+use tessera_graph::DimName::Rows;
+use tessera_interp::{Tensor, run};
+use tessera_lower::form::BF16_FORM;
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, lower};
+use tessera_testkit::graphs::{Bias, Gates, Route, route};
+
+fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
+    let max_rows = if gates == Gates::None { 64 } else { 2048 };
+    Route {
+        width,
+        top_k,
+        max_rows,
+        bf16,
+        bias,
+        gates,
+        scale: 1.0,
+    }
+}
+
+fn device(settings: &Settings, bf16: bool, compute: Compute) -> Device {
+    let pins = match bf16 {
+        true => Pins::all(BF16_FORM)
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM),
+        false => Pins::default(),
+    };
+    Device::guess(settings).pinned(pins).with_compute(compute)
+}
+
+fn tensor(bf16: bool, shape: Vec<usize>, vals: &[f32]) -> Tensor {
+    typed(
+        shape,
+        if bf16 { DType::Bf16 } else { DType::F32 },
+        vals.to_vec(),
+    )
+}
+
+/// Moves input 0 to `shift` bytes into a new buffer.
+fn shift_input(plan: &mut Plan, shift: usize) {
+    let buf = plan.buffers.len() as u32;
+    plan.buffers.push(plan.inputs[0].bytes() + shift);
+    if !plan.zones.is_empty() {
+        plan.zones.push(0);
+    }
+    for loc in [&mut plan.inputs[0], &mut plan.steps[0].reads[0]] {
+        (loc.buffer, loc.offset) = (buf, shift);
+    }
+}
+
+/// Runs `spec` on `scores` and the interpreter. NaN matches NaN.
+fn check(settings: &Settings, spec: &Route, dev: &Device, scores: &[f32], shift: usize) {
+    let g = route(spec);
+    let rows = scores.len() / spec.width as usize;
+    let input = tensor(spec.bf16, vec![rows, spec.width as usize], scores);
+    let wide = Tensor::f32(input.shape.to_vec(), to_f32(&input));
+    let f32_spec = Route {
+        bf16: false,
+        ..spec.clone()
+    };
+    let want = run(&route(&f32_spec), &[], 0, &[wide]).unwrap();
+    let mut plan = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
+    assert_eq!(plan.steps.len(), 1, "{spec:?}");
+    if shift > 0 {
+        shift_input(&mut plan, shift);
+    }
+    let got = exec(plan, &[], &[input], settings);
+    let ids = got.len() - 1;
+    let (gi, wi) = (got[ids].indices().unwrap(), want[ids].indices().unwrap());
+    if ids == 0 {
+        assert_eq!(gi, wi, "{spec:?}");
+        return;
+    }
+    let tol = if spec.bf16 { 1e-2 } else { 1e-5 };
+    let (gg, wg) = (to_f32(&got[0]), want[0].floats().unwrap());
+    for i in 0..wg.len() {
+        let (g, w) = (gg[i], wg[i]);
+        assert!(g.is_nan() == w.is_nan(), "{spec:?} slot {i}: {g} vs {w}");
+        assert!(
+            w.is_nan() || (g - w).abs() < tol,
+            "{spec:?} slot {i}: {g} vs {w}"
+        );
+        // A slot of zero weight may name any id.
+        assert!(w == 0.0 || gi[i] == wi[i], "{spec:?} slot {i}");
+    }
+}
+
+fn live() -> Vec<Settings> {
+    [Backend::Cuda, Backend::Rocm]
+        .into_iter()
+        .filter_map(live_runs)
+        .collect()
+}
+
+/// A -0.0 winner keeps its sign bit.
+#[test]
+fn negative_zero_gate() {
+    for settings in live() {
+        for bf16 in [false, true] {
+            let s = spec(256, 2, bf16, Bias::None, Gates::Sum);
+            let mut sc = vec![-1.0f32; 256];
+            (sc[0], sc[1]) = (1.0, -0.0);
+            let dev = device(&settings, bf16, Compute::Exact);
+            let plan = lower(&route(&s), 0, &[(Rows, 1)], &dev).unwrap();
+            let got = to_f32(&exec(plan, &[], &[tensor(bf16, vec![1, 256], &sc)], &settings)[0]);
+            assert_eq!(
+                [got[0].to_bits(), got[1].to_bits()],
+                [0x3f80_0000, 0x8000_0000]
+            );
+        }
+    }
+}
+
+/// A bf16 bias add rounds a near tie down.
+#[test]
+fn bf16_bias_tie() {
+    for settings in live() {
+        for w in [128usize, 512, 576] {
+            let mut sc = vec![0.25f32; w];
+            (sc[0], sc[1]) = (1.0, 1.0);
+            let mut bv = vec![0.0f32; w];
+            bv[1] = 1.0 / 512.0;
+            let s = spec(w as u64, 1, true, Bias::Input, Gates::Sum);
+            let dev = device(&settings, true, Compute::Exact);
+            let plan = lower(&route(&s), 0, &[(Rows, 1)], &dev).unwrap();
+            let ins = [tensor(true, vec![1, w], &sc), tensor(true, vec![w], &bv)];
+            assert_eq!(exec(plan, &[], &ins, &settings)[1].indices().unwrap(), &[0]);
+        }
+    }
+}
+
+/// Rows with -inf, NaN, inf and signed zeros.
+#[test]
+fn special_rows() {
+    for settings in live() {
+        for (w, bf16) in [(128usize, false), (512, false), (576, false), (512, true)] {
+            let mut sc = vec![-8.0f32; 6 * w];
+            (sc[3], sc[5]) = (0.0, 1.0);
+            sc[w..2 * w].fill(f32::NEG_INFINITY);
+            sc[w + 3] = 0.0;
+            sc[2 * w..3 * w].fill(f32::NEG_INFINITY);
+            sc[2 * w + 3] = -5.0;
+            (sc[3 * w], sc[3 * w + 1], sc[3 * w + 7]) = (0.0, 0.0, f32::NAN);
+            (sc[4 * w], sc[4 * w + 6]) = (0.0, f32::INFINITY);
+            sc[5 * w..6 * w].fill(f32::NEG_INFINITY);
+            let picked = spec(w as u64, 2, bf16, Bias::None, Gates::Picked);
+            check(
+                &settings,
+                &picked,
+                &device(&settings, bf16, Compute::Exact),
+                &sc,
+                0,
+            );
+            let mut sc: Vec<f32> = (0..4 * w)
+                .map(|i| ((i * 37 % 101) as f32) / 25.0 - 2.0)
+                .collect();
+            (sc[0], sc[3], sc[2 * w + 7]) = (1.5, 1.5, f32::NAN);
+            sc[w..2 * w].fill(f32::NEG_INFINITY);
+            (sc[w + 2], sc[w + 9], sc[w + 17]) = (-0.0, 0.0, -2.0);
+            sc[3 * w..4 * w].fill(f32::NEG_INFINITY);
+            let soft = spec(w as u64, 8, bf16, Bias::None, Gates::Softmax);
+            check(
+                &settings,
+                &soft,
+                &device(&settings, bf16, Compute::Bf16),
+                &sc,
+                0,
+            );
+        }
+    }
+}
+
+/// A bf16 view two bytes past its buffer start.
+#[test]
+fn misaligned_bf16() {
+    for settings in live() {
+        let sc: Vec<f32> = (0..4 * 512)
+            .map(|i| ((i * 37 % 101) as f32) / 50.0 - 1.0)
+            .collect();
+        let dev = device(&settings, true, Compute::Exact);
+        for gates in [Gates::None, Gates::Sum] {
+            check(
+                &settings,
+                &spec(512, 10, true, Bias::None, gates),
+                &dev,
+                &sc,
+                2,
+            );
+        }
+    }
+}
+
+/// Gate-down checks on overflow, cancellation and leakage.
+mod gate_down {
+    use super::common::{exec, live_platform};
+    use tessera_gpukit::backend::Backend;
+    use tessera_graph::DimName::Rows;
+    use tessera_graph::Graph;
+    use tessera_interp::{Tensor, run};
+    use tessera_lower::form::{BF16_FORM, named};
+    use tessera_lower::{Compute, Device, Pins, Plan, Settings, Site, lower};
+    use tessera_testkit::graphs::{GateDown, gate_down};
+
+    const RULE: &str = "cuda_gate_down_mxfp8";
+
+    fn graph(widths: [u64; 2], rank: u64) -> Graph {
+        gate_down(&GateDown {
+            widths,
+            rank,
+            slots: 0,
+            slot: 0,
+            max_rows: 4096,
+        })
+    }
+
+    fn pins() -> Pins {
+        Pins::all(named("mxfp8").expect("mxfp8 form"))
+    }
+
+    fn live() -> Option<(Settings, Device)> {
+        let mx = |d: Device| d.pinned(pins()).with_compute(Compute::Bf16);
+        let (settings, platform) = live_platform(Backend::Cuda, |s| {
+            lower(
+                &graph([256, 256], 64),
+                0,
+                &[(Rows, 8)],
+                &mx(Device::guess(s)),
+            )
+            .unwrap()
+        })?;
+        platform.mxfp8_tile()?;
+        let dev = mx(Device::guess(&settings).on(platform));
+        Some((settings, dev))
+    }
+
+    /// An mxfp8 weight of `shape`, zero outside `set`.
+    fn sparse(shape: [usize; 2], set: &[(usize, f32)]) -> Tensor {
+        let mut raw = vec![0.0f32; shape[0] * shape[1]];
+        for &(at, val) in set {
+            raw[at] = val;
+        }
+        let mx = named("mxfp8").expect("mxfp8 form");
+        Tensor::f32(shape.to_vec(), mx.roundtrip(&raw))
+    }
+
+    fn fused(plan: &Plan) -> bool {
+        plan.steps.iter().any(|s| s.kernel.name() == RULE)
+    }
+
+    fn out(plan: Plan, w: &Tensor, ins: &[Tensor], settings: &Settings) -> Vec<f32> {
+        let got = exec(plan, std::slice::from_ref(w), ins, settings);
+        got[0].floats().unwrap().to_vec()
+    }
+
+    fn row(rows: usize, width: usize, val: f32) -> Tensor {
+        Tensor::f32(vec![rows, width], vec![val; rows * width])
+    }
+
+    fn rel(g: f32, w: f32) -> f32 {
+        (g - w).abs() / w.abs().max(1.0)
+    }
+
+    /// Huge weights and inputs stay finite. Overflowing squares give zero.
+    #[test]
+    fn extreme_values() {
+        let Some((settings, dev)) = live() else {
+            return;
+        };
+        let g = graph([128, 128], 16);
+        let half = |val: f32| {
+            let set: Vec<_> = (0..16 * 256)
+                .filter(|i| i % 256 < 128)
+                .map(|i| (i, val))
+                .collect();
+            sparse([16, 256], &set)
+        };
+        let (a, b) = (row(1, 128, 4096.0), row(1, 128, 0.0));
+        let w = half(2.0f32.powi(110));
+        let want = run(&g, std::slice::from_ref(&w), 0, &[a.clone(), b.clone()]).unwrap();
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert!(fused(&plan));
+        let got = out(plan.clone(), &w, &[a, b.clone()], &settings);
+        for (&g, &w) in got.iter().zip(want[0].floats().unwrap()) {
+            assert!(g.is_finite() && rel(g, w) < 1e-4, "{g:e} vs {w:e}");
+        }
+        let a = row(1, 128, 2.0f32.powi(70));
+        let got = out(plan, &half(1.0), &[a, b], &settings);
+        assert!(got.iter().all(|&g| g == 0.0));
+    }
+
+    /// An extreme row or column leaves others bit-exact.
+    #[test]
+    fn no_leakage() {
+        let Some((settings, dev)) = live() else {
+            return;
+        };
+        let g = graph([256, 256], 64);
+        let big = 2.0f32.powi(20);
+        let w_row = sparse([64, 512], &[(0, big), (1, -big)]);
+        let mut cols = Vec::new();
+        for col in 1..64 {
+            cols.extend([(col * 512, big), (col * 512 + 1, -big)]);
+        }
+        let w_ord = sparse([64, 512], &cols);
+        cols.push((0, 2.0f32.powi(110)));
+        let w_mix = sparse([64, 512], &cols);
+        for rows in [2usize, 16, 128] {
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+            assert!(fused(&plan));
+            let mut a = vec![1.0f32; rows * 256];
+            a[1] = 1.0 + 1.0 / 32.0;
+            let ord = Tensor::f32(vec![rows, 256], a.clone());
+            let zero = row(rows, 256, 0.0);
+            a[256..512].fill(2.0f32.powi(44));
+            let mixed = Tensor::f32(vec![rows, 256], a);
+            let base = out(
+                plan.clone(),
+                &w_row,
+                &[ord.clone(), zero.clone()],
+                &settings,
+            );
+            let got = out(plan.clone(), &w_row, &[mixed, zero.clone()], &settings);
+            for c in 0..64 {
+                assert_eq!(base[c].to_bits(), got[c].to_bits(), "rows={rows} col={c}");
+                assert_eq!(got[64 + c], 0.0, "rows={rows} col={c}");
+            }
+            if rows <= 8 {
+                let want = run(
+                    &g,
+                    std::slice::from_ref(&w_row),
+                    0,
+                    &[ord.clone(), zero.clone()],
+                );
+                assert!(rel(base[0], want.unwrap()[0].floats().unwrap()[0]) < 1e-4);
+            }
+            let mut tree = vec![2.0f32.powi(50); rows * 256];
+            for r in 0..rows {
+                tree[r * 256] = 2.0f32.powi(64).next_down();
+            }
+            let tree = Tensor::f32(vec![rows, 256], tree);
+            let w_one = sparse([64, 512], &[(0, 1.0)]);
+            let got = out(plan.clone(), &w_one, &[tree, zero.clone()], &settings);
+            assert!((0..rows).all(|r| got[r * 64] == 0.0), "rows={rows}");
+            let base = out(
+                plan.clone(),
+                &w_ord,
+                &[ord.clone(), zero.clone()],
+                &settings,
+            );
+            let got = out(plan, &w_mix, &[ord.clone(), zero.clone()], &settings);
+            let want = run(&g, std::slice::from_ref(&w_mix), 0, &[ord, zero]).unwrap();
+            let want = want[0].floats().unwrap();
+            for r in 0..rows {
+                let at = r * 64;
+                assert!(got[at].is_finite() && rel(got[at], want[at]) < 1e-4);
+                for c in at + 1..at + 64 {
+                    assert_eq!(base[c].to_bits(), got[c].to_bits(), "rows={rows} at={c}");
+                }
+            }
+        }
+    }
+
+    /// Outputs of `dev`'s plan and of the unfused plan.
+    fn with_parent(g: &Graph, dev: &Device, w: &Tensor, ins: &[Tensor; 2]) -> [Vec<f32>; 3] {
+        let (settings, _) = live().expect("a live device");
+        let rows = [(Rows, ins[0].shape[0] as u64)];
+        let plan = lower(g, 0, &rows, dev).unwrap();
+        let parent = lower(g, 0, &rows, &dev.clone().without(RULE)).unwrap();
+        assert!(!fused(&parent));
+        let flag = vec![f32::from(u8::from(fused(&plan)))];
+        [
+            flag,
+            out(plan, w, ins, &settings),
+            out(parent, w, ins, &settings),
+        ]
+    }
+
+    /// One plan against its unfused parent.
+    struct Parent<'a> {
+        g: &'a Graph,
+        dev: &'a Device,
+        w: &'a Tensor,
+        ins: &'a [Tensor; 2],
+        fused: bool,
+        first: f32,
+    }
+
+    /// Rows of one huge lane and many large lanes.
+    fn overflow_rows(rows: usize, width: usize, lanes: &[usize]) -> Tensor {
+        let mut a = vec![0.0f32; rows * width];
+        a[0] = 2.0f32.powi(64).next_down();
+        for &l in lanes {
+            a[l] = 1.25 * 2.0f32.powi(51);
+        }
+        Tensor::f32(vec![rows, width], a)
+    }
+
+    /// Fused and declined plans match the unfused plan.
+    #[test]
+    fn parent_parity() {
+        let Some((_, dev)) = live() else {
+            return;
+        };
+        let mut a = vec![0.0f32; 16 * 256];
+        for r in 0..16 {
+            (a[r * 256], a[r * 256 + 1]) = (1.0, 1.0 + 1.0 / 32.0);
+        }
+        let ins = [Tensor::f32(vec![16, 256], a), row(16, 384, 0.0)];
+        let w = sparse([64, 640], &[(0, 1.0), (1, -1.0)]);
+        let [on, got, want] = with_parent(&graph([256, 384], 64), &dev, &w, &ins);
+        assert_eq!(on, [1.0]);
+        for r in 0..16 {
+            let (g, w) = (got[r * 64], want[r * 64]);
+            assert!(
+                (g - w).abs() < 1e-4 && g.abs() > 0.1,
+                "r={r}: {g:e} vs {w:e}"
+            );
+        }
+        let wide = graph([2304, 2304], 64);
+        let lanes: Vec<usize> = (1..18).map(|j| 128 * j).collect();
+        let ins = [overflow_rows(1, 2304, &lanes), row(1, 2304, 0.0)];
+        let w = sparse([64, 4608], &[(0, 1.0)]);
+        let warps1 = {
+            let mut d = dev.clone();
+            d.knobs.parse("pair_rms_concat:warps=1").unwrap();
+            d
+        };
+        let barred = dev
+            .clone()
+            .without("pair_lane_rms")
+            .without("pair_block_rms");
+        let site = barred.clone().pinned(pins().site(Site::Norm, BF16_FORM));
+        let narrow = graph([512, 512], 64);
+        let lanes: Vec<usize> = [1usize, 2, 4, 8, 16].iter().map(|l| 128 + 4 * l).collect();
+        let ins9 = [overflow_rows(9, 512, &lanes), row(9, 512, 0.0)];
+        let w9 = sparse([64, 1024], &[(0, 1.0)]);
+        let mut a = vec![1.0f32; 512];
+        a[1] = 1.0 + 2.0f32.powi(-10);
+        let ins1 = [Tensor::f32(vec![1, 512], a), row(1, 512, 0.0)];
+        let w1 = sparse([64, 1024], &[(0, 1024.0), (1, -1024.0)]);
+        let runs = [
+            Parent {
+                g: &wide,
+                dev: &dev,
+                w: &w,
+                ins: &ins,
+                fused: true,
+                first: 0.0,
+            },
+            Parent {
+                g: &wide,
+                dev: &warps1,
+                w: &w,
+                ins: &ins,
+                fused: false,
+                first: 48.0,
+            },
+            Parent {
+                g: &narrow,
+                dev: &barred,
+                w: &w9,
+                ins: &ins9,
+                fused: false,
+                first: 0.0,
+            },
+            Parent {
+                g: &narrow,
+                dev: &site,
+                w: &w1,
+                ins: &ins1,
+                fused: false,
+                first: 0.0,
+            },
+        ];
+        for p in runs {
+            let [on, got, want] = with_parent(p.g, p.dev, p.w, p.ins);
+            assert_eq!(
+                (on[0] == 1.0, got[0].to_bits()),
+                (p.fused, want[0].to_bits())
+            );
+            assert!((got[0] - p.first).abs() < 1e-4, "{} vs {}", got[0], p.first);
+        }
+    }
+}

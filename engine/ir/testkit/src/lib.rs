@@ -4,10 +4,12 @@ mod compare;
 mod epi;
 mod fill;
 mod gate;
+mod gate_down;
 mod net;
 mod noise;
 mod picked;
 mod reference;
+mod route;
 mod scratch;
 mod tools;
 
