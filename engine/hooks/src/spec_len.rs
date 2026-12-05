@@ -1,6 +1,6 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
-pub use depth::{LoadDepth, Round};
+pub use depth::LoadDepth;
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use tessera_engine_comm::{Reader, Writer};
 

@@ -630,17 +630,14 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             self.retire_slot(s.slot, s.history, s.mtp_valid);
         }
     }
+    fn load(&mut self) -> Option<&mut LoadDepth> {
+        self.load.as_mut()
+    }
     fn take_timing(&mut self) -> Option<(u32, f64)> {
-        let dual = self.dual.as_mut().and_then(|p| p.pending_timing.take());
-        dual.or_else(|| self.load.as_mut()?.take())
+        self.take_round_ms()
     }
     fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
-        if let (Some(peer), Some((rows, ms))) = (self.dual.as_mut(), timing) {
-            peer.adaptive.observe_step(rows as usize, ms);
-        }
-        if let (Some(load), Some(sent)) = (self.load.as_mut(), timing) {
-            load.observe(sent);
-        }
+        self.fold_round_ms(timing);
     }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         self.exec_round(admitted, follower)
@@ -873,7 +870,7 @@ impl BatchMtp<'_> {
     }
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
-        let start = std::time::Instant::now();
+        let mark = self.mark();
         let (rows, spans, picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
@@ -993,7 +990,7 @@ impl BatchMtp<'_> {
                 )
             })?;
         }
-        self.time_round(start, &spans, chain_n, jobs.len());
+        self.time_round(mark, &spans, chain_n, &jobs);
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
         }
