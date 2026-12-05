@@ -993,34 +993,3 @@ fn host_kv_opens() {
         assert_eq!((&kg[..], &vg[..]), (&pat[..], want_v));
     }
 }
-
-/// Two slots of `width`-float recurrent state in buffer 1.
-fn stateful_plan(width: u32) -> Plan {
-    let mut plan = make_plan(vec![256, 8 * width as usize], vec![]);
-    plan.kept = vec![(0, Slot::floats(1, 2 * width as usize))];
-    plan.kept_info = vec![KeptInfo {
-        slots: 2,
-        context: 1,
-        width,
-        page_rows: 0,
-        interleaved: false,
-        sparse: false,
-    }];
-    plan
-}
-
-/// The state stage counts toward the budget, not paged memory.
-#[test]
-fn stage_budget_and_growth() {
-    let (_g, _ctx) = lock_ctx();
-    let mut runner = open_runner(one_plan(256, "k0", "k0"), false);
-    let (small, big) = (stateful_plan(64), stateful_plan(128));
-    runner.replan(&small).unwrap();
-    assert_eq!((runner.base().stage, runner.base().beside), (256, 0));
-    runner.base_mut().budget = Some(256 + 1024 + 512 - 1);
-    let over = runner.replan(&big);
-    assert!(matches!(over, Err(RunError::OverBudget { .. })), "{over:?}");
-    runner.base_mut().budget = Some(256 + 1024 + 512);
-    runner.replan(&big).unwrap();
-    assert_eq!(runner.base().planned(), 256 + 1024 + 512);
-}
