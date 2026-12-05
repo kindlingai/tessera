@@ -17,9 +17,11 @@ fn moe_layer() -> Selected {
         also: vals(also),
         ..peek(name, false, vals(r), Val(w))
     };
-    // x, h, router input, scores, gates, picks, then four outputs.
+    // Router input and shared output stay wider than route temporaries.
+    let mut values = [vec![val(16, Home::Input(0))], vec![val(16, Home::Temp); 9]].concat();
+    (values[2], values[6]) = (val(256, Home::Temp), val(128, Home::Temp));
     Selected {
-        values: [vec![val(16, Home::Input(0))], vec![val(16, Home::Temp); 9]].concat(),
+        values,
         ops: vec![
             op("norm", &[0], 1, &[2]),
             op("router", &[2], 3, &[]),
@@ -39,7 +41,10 @@ fn moe_layer() -> Selected {
 fn router_lane_waits() {
     let (s, order) = (moe_layer(), [0, 1, 2, 3, 4, 5, 6]);
     let lanes = |p: &Plan| -> Vec<u8> { p.steps.iter().map(|st| st.lane).collect() };
-    assert_eq!(lanes(&assign_side(&s, &order, false)), [0; 7]);
+    let off = assign_side(&s, &order, false);
+    assert_eq!(lanes(&off), [0; 7]);
+    // Without extension, shared reuses the dead router input slot.
+    assert!(overlaps(off.steps[1].reads[0], off.steps[3].write));
     let plan = assign_side(&s, &order, true);
     assert_eq!(lanes(&plan), [0, 3, 3, 0, 0, 0, 0]);
     // The shared step keeps clear of the side buffers.
