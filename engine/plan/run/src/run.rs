@@ -14,7 +14,7 @@ use tessera_engine_settings::{Memory, Reads};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
-use tessera_lower::form::{F32_FORM, Load};
+use tessera_lower::form::Load;
 use tessera_lower::{
     Arg, Extent, Filed, Knobs, Launch, Launching, Loaded, Plan, Shape, Share, Slot, Weight,
 };
@@ -904,12 +904,11 @@ fn load_extra_packed<R: Run + ?Sized>(
             why,
         };
         let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
-        let codes = form.codes().ok_or_else(|| what("no codes"))?;
         for l in extra {
             let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
-            let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
+            let into = l.slot.form;
             let data = &split[at];
-            if into.bytes(l.slot.len) != data.len() || l.slot.form.name() != into.name() {
+            if into.bytes(l.slot.len) != data.len() {
                 let form = into.name();
                 return Err(Error::WeightSize { weight, form });
             }
@@ -957,17 +956,16 @@ fn parts<R: Run + ?Sized>(
         why,
     };
     let split = form.split(bytes).ok_or_else(|| what("no parts"))?;
-    let codes = form.codes().ok_or_else(|| what("no codes"))?;
     for l in loaded {
         let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
-        let into: &dyn Load = if at == 0 { codes } else { F32_FORM };
+        let into = l.slot.form;
         let data = match l.share {
             Some(share) => share
                 .slice(into, &split[at], l.slot.len)
                 .ok_or_else(|| what("an uneven cut"))?,
             None => split[at].clone(),
         };
-        if !fits_slot(into, l.slot, &data) || l.slot.form.name() != into.name() {
+        if !fits_slot(into, l.slot, &data) {
             let form = into.name();
             return Err(Error::WeightSize { weight, form });
         }
