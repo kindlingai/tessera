@@ -567,3 +567,18 @@ fn melded_in_drafter() {
     assert!(open_melded(&dir).unwrap().is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn melded_bad_conv() {
+    let dir = tessera_testkit::scratch(&format!("melded-zero-{}", std::process::id()));
+    let file = open_melded(&write_bad_melded(&dir)).unwrap().unwrap();
+    let target = TargetSpec {
+        vocab: 8,
+        hidden: 4,
+        layers: 2,
+        tied: false,
+    };
+    let err = melded_config_json(&file, &target, false).unwrap_err();
+    assert!(err.to_string().contains("attention_conv"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
