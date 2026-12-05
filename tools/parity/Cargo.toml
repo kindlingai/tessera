@@ -30,7 +30,6 @@ tessera-trace = { workspace = true }
 [dev-dependencies]
 tessera-chat = { workspace = true }
 tessera-codegen = { workspace = true }
-tessera-engine-hooks = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-models = { workspace = true }
 tessera-recipe = { workspace = true }

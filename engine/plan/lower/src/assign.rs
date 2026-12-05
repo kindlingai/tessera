@@ -1,7 +1,9 @@
 //! Packs values into contiguous arenas, for one op order.
 
 use crate::KernelRef;
+use crate::Knobs;
 use crate::kernels::Map;
+use crate::module::Target;
 use crate::select::{Home, Selected, Val, Value};
 use crate::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
 use std::collections::BTreeMap;
@@ -99,12 +101,12 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
     }
     // Side steps keep what they touch until lane zero joins.
     let moved = match side {
-        true => crate::side::router_steps(s, order),
+        true => router_steps(s, order),
         false => Vec::new(),
     };
     for (moved, join) in moved {
         for at in moved {
-            lanes[at] = crate::side::SIDE_LANE;
+            lanes[at] = SIDE_LANE;
             let op = &s.ops[order[at]];
             for &v in op.reads.iter().chain([&op.write]).chain(&op.also) {
                 let bv = s.base_val(v).0 as usize;
@@ -715,4 +717,51 @@ impl Buffers<'_> {
             }
         }
     }
+}
+
+/// The lane the MoE router runs on beside compute.
+const SIDE_LANE: u8 = 3;
+
+crate::knob_table! {
+    kernel "lanes" as LaneKnobs;
+    // 1 moves the router beside compute. Unset: rows 1, sm_121.
+    router, knob 0..=1, unset;
+}
+
+/// Whether `rows` plans on `chip` move the router aside.
+pub fn router_side(knobs: &Knobs, chip: &str, rows: u64) -> bool {
+    let tune = LaneKnobs::at(knobs, Target { rows, chip });
+    tune.router()
+        .map_or(rows == 1 && chip == "sm_121", |on| on == 1)
+}
+
+/// Each route step, its router and its picks' reader.
+fn router_steps(s: &Selected, order: &[usize]) -> Vec<([usize; 2], usize)> {
+    let mut found = Vec::new();
+    for (at, &i) in order.iter().enumerate() {
+        let op = &s.ops[i];
+        let Some(&scores) = op
+            .reads
+            .first()
+            .filter(|_| op.kernel.name() == "cuda_moe_route")
+        else {
+            continue;
+        };
+        let reads = |j: &&usize| s.ops[**j].reads.contains(&scores);
+        let router = order[..at].iter().rposition(|&j| s.ops[j].write == scores);
+        let picks: Vec<Val> = std::iter::once(op.write)
+            .chain(op.also.iter().copied())
+            .collect();
+        let join = order[at + 1..]
+            .iter()
+            .position(|&j| s.ops[j].reads.iter().any(|v| picks.contains(v)));
+        // Lane zero must have work to overlap before the join.
+        match (router, join) {
+            (Some(r), Some(d)) if d > 0 && order.iter().filter(reads).count() == 1 => {
+                found.push(([r, at], at + 1 + d));
+            }
+            _ => {}
+        }
+    }
+    found
 }
