@@ -7,18 +7,18 @@ use crate::mtp_draft::{MtpDrafter, MtpJob};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
-use tessera_engine_hooks::Kept;
-use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Pick, Reason, Request, Row, SlotSnaps, TapsBuf,
-    TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, split_len,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink, SlotSnaps,
+    TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, spec_len::LoadDepth,
+    split_len,
 };
 use tessera_lower::Wants;
 
 pub(crate) mod admit;
 #[cfg(test)]
 mod admit_test;
+mod depth;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
@@ -442,6 +442,7 @@ pub struct BatchMtp<'a> {
     pub(crate) mode: mode::Lone,
     /// Recurrent state checkpoints per slot for exact reuse.
     pub(crate) snaps: SlotSnaps,
+    pub(crate) load: Option<LoadDepth>,
 }
 
 impl<'a> BatchMtp<'a> {
@@ -472,6 +473,9 @@ impl<'a> BatchMtp<'a> {
         Ok(Self {
             core: BatchCore::new(target, slots, max_ctx, true),
             drafter,
+            load: dual
+                .is_none()
+                .then(|| LoadDepth::new(LoadDepth::DEFAULT_PROBE)),
             dual,
             depth,
             spec_len,
@@ -483,12 +487,6 @@ impl<'a> BatchMtp<'a> {
             mode: mode::Lone::default(),
             snaps: SlotSnaps::new(slots),
         })
-    }
-
-    /// Configures adaptive or fixed draft length selection.
-    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
-        self.spec_len = spec_len;
-        self
     }
 
     /// Sets spare KV rows kept before admitting another request.
@@ -633,11 +631,15 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
         }
     }
     fn take_timing(&mut self) -> Option<(u32, f64)> {
-        self.dual.as_mut().and_then(|p| p.pending_timing.take())
+        let dual = self.dual.as_mut().and_then(|p| p.pending_timing.take());
+        dual.or_else(|| self.load.as_mut()?.take())
     }
     fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
         if let (Some(peer), Some((rows, ms))) = (self.dual.as_mut(), timing) {
             peer.adaptive.observe_step(rows as usize, ms);
+        }
+        if let (Some(load), Some(sent)) = (self.load.as_mut(), timing) {
+            load.observe(sent);
         }
     }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
@@ -871,6 +873,7 @@ impl BatchMtp<'_> {
     }
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
+        let start = std::time::Instant::now();
         let (rows, spans, picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
@@ -943,6 +946,7 @@ impl BatchMtp<'_> {
             active: survivors,
             prefilling: self.prefilling.len(),
         };
+        let chain_n = self.chain_for(&jobs);
         let promote = jobs.len() == 1
             && dual_info.is_some_and(|(_, block)| {
                 let seq = &self.active[jobs[0].active_idx];
@@ -976,7 +980,6 @@ impl BatchMtp<'_> {
                     );
                 }
             }
-            let chain_n = jobs.iter().map(|j| j.avail).min().unwrap_or(0);
             self.apply_batch_mtp(&jobs, &raw_taps, chain_n, false, |j| {
                 (
                     j.active_idx,
@@ -990,6 +993,7 @@ impl BatchMtp<'_> {
                 )
             })?;
         }
+        self.time_round(start, &spans, chain_n, jobs.len());
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
         }

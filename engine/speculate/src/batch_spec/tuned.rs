@@ -4,13 +4,15 @@ use super::admit::Headroom;
 use super::mode::Lone;
 use super::{BatchCore, BatchMtp, RoundHost};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_hooks::spec_len::LoadDepth;
 
-// Admit headroom rows, then solo mode thresholds.
+// Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_lower::knob_table! {
     kernel "spec" as SpecKnobs;
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
     tail_answers = Lone::DEFAULT_NEAR, knob 0..=4_096;
+    depth_probe = LoadDepth::DEFAULT_PROBE, knob 0..=1_048_576;
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -49,6 +51,12 @@ impl BatchMtp<'_> {
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
         self.mode = lone(&knob);
+        let probe = knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE);
+        self.load = self
+            .load
+            .take()
+            .filter(|_| probe > 0)
+            .map(|_| LoadDepth::new(probe));
         self
     }
 }

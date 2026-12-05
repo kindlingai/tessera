@@ -1,8 +1,12 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
+pub use depth::{LoadDepth, Round};
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use tessera_engine_comm::{Reader, Writer};
 
+mod depth;
+#[cfg(test)]
+mod depth_test;
 mod length;
 
 /// Speculative decoding telemetry for one generation call.
