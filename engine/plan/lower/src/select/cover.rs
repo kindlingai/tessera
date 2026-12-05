@@ -621,7 +621,61 @@ impl<'a> Cover<'a> {
         for r in absorbed {
             own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))?;
         }
+        // Restore credit a read took for a recomputed non-root.
+        cost += self.recomputed(t, zone, read_buf, write_buf);
         Ok(cost - own)
+    }
+
+    /// Credit a read took for an `also` recomputed inside `t`.
+    fn recomputed(&mut self, t: T, zone: u32, read_buf: &[T], write_buf: &[T]) -> f64 {
+        let flat = self
+            .tree
+            .node(t)
+            .args
+            .iter()
+            .all(|a| self.tree.leaf(*a) || read_buf.contains(a));
+        if flat {
+            return 0.0;
+        }
+        let inside = self.tree.inside_with(t, read_buf, write_buf);
+        let absorbed = |n: &T| *n != t && !write_buf.contains(n) && !self.tree.root(*n);
+        let Some(min_in) = inside.iter().copied().filter(absorbed).map(|n| n.0).min() else {
+            return 0.0;
+        };
+        let (mut extra, mut seen, mut done, mut stack) = (0.0, Vec::new(), Vec::new(), Vec::new());
+        for &r in read_buf {
+            if !self.tree.leaf(r) && r.0 > min_in {
+                let z = if self.tree.root(r) {
+                    zone
+                } else {
+                    self.place(r, zone).map_or(zone, |(z, _)| z)
+                };
+                stack.push((r, z));
+            }
+        }
+        while let Some((cur, cz)) = stack.pop() {
+            if seen.contains(&(cur, cz)) {
+                continue;
+            }
+            seen.push((cur, cz));
+            let (ws, rs) = match self.get_best(cur, cz) {
+                Some(c) if c.drafts.is_empty() => (Vec::new(), vec![self.tree.node(cur).args[0]]),
+                Some(c) => (writes(&c.drafts), reads(&c.drafts)),
+                None => continue,
+            };
+            for w in ws {
+                if absorbed(&w) && inside.contains(&w) && !done.contains(&w) {
+                    done.push(w);
+                    extra += self.solve(w, cz).unwrap_or(0.0);
+                }
+            }
+            for sub in rs {
+                if !self.tree.leaf(sub) && !self.tree.root(sub) && sub.0 > min_in {
+                    stack.push((sub, self.place(sub, cz).map_or(cz, |(z, _)| z)));
+                }
+            }
+        }
+        extra
     }
 
     /// Whether any zone found a cover for `t`.
@@ -678,9 +732,21 @@ impl<'a> Cover<'a> {
                 .device
                 .all_reduce(moved(&*d.kernel, d.len, form.bytes(d.len)));
         }
-        let weight = |r: &Read| matches!(r, Read::Node(t) if self.tree.weighed(*t));
-        let cold = self.streams && d.reads.iter().any(weight);
-        Some(self.device.seconds_ref(zone, &d.kernel, d.len, cold))
+        let w: Vec<_> = d
+            .reads
+            .iter()
+            .filter_map(|r| match r {
+                Read::Node(t) if self.tree.weighed(*t) => {
+                    Some(self.tree.weight_span(*t, &self.device.pins))
+                }
+                _ => None,
+            })
+            .collect();
+        let secs = match self.streams && !w.is_empty() {
+            true => self.device.seconds_streaming(zone, &d.kernel, d.len, &w),
+            false => self.device.seconds_ref(zone, &d.kernel, d.len, false),
+        };
+        Some(secs)
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.
