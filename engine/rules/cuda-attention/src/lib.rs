@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 mod attend_test;
-mod fast_delta;
 mod gqa256;
 mod group_index;
 mod qsa;
@@ -39,34 +38,43 @@ const MLA_I4_32_ENTRY: &str = "tessera_mla_attend_int4_32_v512";
 enum AttendKind {
     Mla,
     Mla64,
+    Mla64NoPe,
     Gqa,
 }
 
 impl AttendKind {
     fn is_mla(self) -> bool {
-        matches!(self, Self::Mla | Self::Mla64)
+        matches!(self, Self::Mla | Self::Mla64 | Self::Mla64NoPe)
     }
 
     fn width(self) -> usize {
-        if self.is_mla() { MLA_WIDTH } else { GQA_WIDTH }
+        match self {
+            Self::Mla | Self::Mla64 => MLA_WIDTH,
+            Self::Mla64NoPe => MLA_LATENT,
+            Self::Gqa => GQA_WIDTH,
+        }
     }
 
     fn smem(self) -> usize {
         match self {
             Self::Mla => 47_104,
-            Self::Mla64 => 0,
+            Self::Mla64 | Self::Mla64NoPe => 0,
             Self::Gqa => 18_432,
         }
     }
 
     fn dynamic_smem(self) -> usize {
-        if self == Self::Mla64 { MLA64_SMEM } else { 0 }
+        if matches!(self, Self::Mla64 | Self::Mla64NoPe) {
+            MLA64_SMEM
+        } else {
+            0
+        }
     }
 
     fn threads(self) -> usize {
         match self {
             Self::Mla => 256,
-            Self::Mla64 => 512,
+            Self::Mla64 | Self::Mla64NoPe => 512,
             Self::Gqa => 128,
         }
     }
@@ -86,7 +94,7 @@ impl AttendKind {
     fn names(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Mla => ("fast_mla_attend", "fast_mla_reduce", "tessera_mla_reduce"),
-            Self::Mla64 => (
+            Self::Mla64 | Self::Mla64NoPe => (
                 "fast_mla_attend_64",
                 "fast_mla_reduce",
                 "tessera_mla_reduce",
@@ -114,6 +122,12 @@ impl AttendKind {
             (Self::Mla64, "bf16", _, _, _) => Some("tessera_mla_attend_64_bf16"),
             (Self::Mla64, "f32", _, _, _) => Some("tessera_mla_attend_64_f32"),
             (Self::Mla64, "int4", _, _, _) => Some("tessera_mla_attend_64_int4"),
+            (Self::Mla64NoPe, "fp8", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_fp8"),
+            (Self::Mla64NoPe, "bf16", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_bf16"),
+            (Self::Mla64NoPe, "f32", MLA_LATENT, _, _) => Some("tessera_mla_attend_64_nope_f32"),
+            (Self::Mla64NoPe, "int4_512", MLA_LATENT, _, _) => {
+                Some("tessera_mla_attend_64_nope_int4")
+            }
             (Self::Gqa, "fp8", _, _, _) => Some("tessera_gqa_attend_fp8"),
             (Self::Gqa, "bf16", _, _, _) => Some("tessera_gqa_attend_bf16"),
             (Self::Gqa, "f32", _, _, _) => Some("tessera_gqa_attend_f32"),
@@ -163,7 +177,7 @@ fn split_count(
     }
     let ends: &[usize] = match kind {
         AttendKind::Mla => &[8, 16, 64, 128],
-        AttendKind::Mla64 => &[1, 2, 4, 8, 16],
+        AttendKind::Mla64 | AttendKind::Mla64NoPe => &[1, 2, 4, 8, 16],
         AttendKind::Gqa if window > 2048 => &[2, 8, 16, 32, 64, 128],
         AttendKind::Gqa => &[16, 32, 64, 128],
     };
@@ -174,14 +188,14 @@ fn attend_source(k: &SplitAttend) -> Source {
     let def = k.min_blocks.map(|v| {
         let name = match k.kind {
             AttendKind::Mla => "MLA_MIN_BLOCKS",
-            AttendKind::Mla64 => "MLA64_MIN_BLOCKS",
+            AttendKind::Mla64 | AttendKind::Mla64NoPe => "MLA64_MIN_BLOCKS",
             AttendKind::Gqa => "GQA_MIN_BLOCKS",
         };
         (name, v as usize)
     });
     attend_entry(
         k.entry,
-        k.kind == AttendKind::Mla64,
+        matches!(k.kind, AttendKind::Mla64 | AttendKind::Mla64NoPe),
         io_defs(def, k.x_bf16, k.y_bf16, false),
     )
 }
@@ -198,7 +212,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     order = Order::PerConfig,
     source = attend_source(self),
     launches = attend_launches,
-    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split))),
+    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16))),
     unproven,
 )]
 struct SplitAttend {
@@ -238,7 +252,7 @@ impl SplitAttend {
         match self.kind {
             AttendKind::Mla if self.entry == MLA_I4_32_ENTRY => self.heads / 32,
             AttendKind::Mla => self.heads.div_ceil(16),
-            AttendKind::Mla64 => self.heads / 64,
+            AttendKind::Mla64 | AttendKind::Mla64NoPe => self.heads / 64,
             AttendKind::Gqa => self.kv_heads * (self.heads / self.kv_heads).div_ceil(16),
         }
     }
@@ -252,13 +266,14 @@ fn attend_accepts(k: &SplitAttend, input: usize, form: &dyn Stored) -> bool {
     match (k.kind, input) {
         (_, 0) => io_match(k.x_bf16, form),
         (_, 5) => io_match(!k.has_sinks && k.x_bf16, form),
-        (AttendKind::Mla | AttendKind::Mla64, 1) | (AttendKind::Gqa, 1 | 2) => {
-            form.name() == k.kv_form.name()
-        }
-        (AttendKind::Mla | AttendKind::Mla64, 6) if k.stage.is_some() => {
+        (AttendKind::Mla | AttendKind::Mla64 | AttendKind::Mla64NoPe, 1)
+        | (AttendKind::Gqa, 1 | 2) => form.name() == k.kv_form.name(),
+        (AttendKind::Mla | AttendKind::Mla64 | AttendKind::Mla64NoPe, 6) if k.stage.is_some() => {
             matches!(form.name(), "f32" | "u32")
         }
-        (AttendKind::Mla | AttendKind::Mla64, 6 | 7) => io_match(k.x_bf16, form),
+        (AttendKind::Mla | AttendKind::Mla64 | AttendKind::Mla64NoPe, 6 | 7) => {
+            io_match(k.x_bf16, form)
+        }
         _ => form.name() == "u32",
     }
 }
@@ -284,7 +299,7 @@ fn attend_load(k: &SplitAttend, _: usize) -> Option<Load> {
     let (q_elem, y_elem) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
     let q_bytes = (q_elem * k.rows * k.heads * w) as f64;
     let kv_mul = match k.kind {
-        AttendKind::Mla | AttendKind::Mla64 => k.hgroups(),
+        AttendKind::Mla | AttendKind::Mla64 | AttendKind::Mla64NoPe => k.hgroups(),
         AttendKind::Gqa => 2 * (k.heads / k.kv_heads).div_ceil(16),
     };
     let kv_bytes = (kv_mul * k.kv_form.bytes(r_groups * seen * k.kv_heads * w)) as f64;
@@ -355,6 +370,7 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
             &mut args,
             k.rows,
             k.heads,
+            k.kind.width(),
             k.q_split,
             k.stage.is_some(),
             step,
@@ -378,7 +394,7 @@ fn attend_launches(k: &SplitAttend, step: &Step) -> Vec<Launch> {
     order = Order::PerConfig,
     source = reduce_source(self),
     launches = red_launches,
-    load = red_load, load_key = tessera_lower::load_key((self.kind, self.lists, self.splits, self.out_width, self.threads, self.min_blocks)),
+    load = red_load, load_key = tessera_lower::load_key((self.kind, self.lists, self.splits, self.out_width, self.threads, self.min_blocks, self.y_bf16)),
     unproven,
 )]
 struct SplitReduce {
@@ -504,7 +520,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     if !a.ragged || !own {
         return None;
     }
-    let (q, q_split) = if kind.is_mla() {
+    let (q, q_split) = if matches!(kind, AttendKind::Mla | AttendKind::Mla64) {
         split_q::peel(tree, q_raw, rows, heads)
     } else {
         (q_raw, None)
@@ -567,7 +583,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let (reads, picks, hgroups) = if kind.is_mla() {
         require!(kv_heads == 1, "kv_heads={kv_heads} (requires 1)");
         let (group_heads, exact) = match (kind, entry) {
-            (AttendKind::Mla64, _) => (64, true),
+            (AttendKind::Mla64 | AttendKind::Mla64NoPe, _) => (64, true),
             (_, Some(MLA_I4_32_ENTRY)) => (32, true),
             _ => (16, false),
         };
@@ -614,7 +630,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         red_threads.is_multiple_of(32),
         "reduce_threads={red_threads} (requires a multiple of 32)"
     );
-    let stage = (kind.is_mla() && a.picked)
+    let stage = (kind.is_mla() && kind != AttendKind::Mla64NoPe && a.picked)
         .then(|| StageHost::plan(tune, rows, keys, context, kept, picks, window, kv_form))
         .flatten();
     let attend = SplitAttend {
@@ -678,6 +694,11 @@ fn check_mla_fallback(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
     check(tree, at, AttendKind::Mla, true)
 }
 fn check_mla64(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    if let Term::Op(Op::Attend(_)) = &tree.node(at).term
+        && tree.node(tree.node(at).args[0]).shape.last() == Some(&MLA_LATENT)
+    {
+        return check(tree, at, AttendKind::Mla64NoPe, false);
+    }
     check(tree, at, AttendKind::Mla64, false)
 }
 fn check_gqa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -732,7 +753,7 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
         ),
     ),
     launches = idx_launches,
-    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry))),
+    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16))),
     unproven,
 )]
 struct FastIndexer {

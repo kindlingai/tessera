@@ -7,10 +7,26 @@ using namespace tessera;
 #ifndef HCP_THREADS
 #define HCP_THREADS 256
 #endif
+#ifndef HCP_MIN_BLOCKS
+#define HCP_MIN_BLOCKS 0
+#endif
+#if HCP_MIN_BLOCKS > 0
+#define HCP_BOUNDS __launch_bounds__(HCP_THREADS, HCP_MIN_BLOCKS)
+#else
+#define HCP_BOUNDS __launch_bounds__(HCP_THREADS)
+#endif
+
 #ifndef HCP_NORM_THREADS
 #define HCP_NORM_THREADS 320
 #endif
-
+#ifndef HCP_NORM_MIN_BLOCKS
+#define HCP_NORM_MIN_BLOCKS 0
+#endif
+#if HCP_NORM_MIN_BLOCKS > 0
+#define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS, HCP_NORM_MIN_BLOCKS)
+#else
+#define HCP_NORM_BOUNDS __launch_bounds__(HCP_NORM_THREADS)
+#endif
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -147,6 +163,18 @@ TESSERA_FN void hc_post_body(
     }
 }
 
+// Row scale from each thread's sum of squares.
+TESSERA_FN float hc_pn_inv(float s, float (&ws)[10], u32 warp, u32 lane, u32 hidden, float eps) {
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+    if (lane == 0u) ws[warp] = s;
+    prim::block_sync();
+    float tot = (lane < 10u) ? ws[lane] : 0.0f;
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
+    return rsqrtf(tot / float(hidden) + eps);
+}
+
 // Fused HyperConn residual injection and grouped RMSNorm.
 template <bool GATED>
 TESSERA_FN void hc_post_norm_body(
@@ -194,14 +222,7 @@ TESSERA_FN void hc_post_norm_body(
             s = o0.x * o0.x + o0.y * o0.y + o0.z * o0.z + o0.w * o0.w
               + o1.x * o1.x + o1.y * o1.y + o1.z * o1.z + o1.w * o1.w;
         }
-#pragma unroll
-        for (u32 off = 16u; off > 0u; off >>= 1u) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
-        if (lane == 0u) ws[warp] = s;
-        prim::block_sync();
-        float tot = (lane < 10u) ? ws[lane] : 0.0f;
-#pragma unroll
-        for (u32 off = 16u; off > 0u; off >>= 1u) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
-        float inv = rsqrtf(tot / float(hidden) + eps);
+        float inv = hc_pn_inv(s, ws, warp, lane, hidden, eps);
         if (c < hidden) {
             float4 ga, gb;
             hc_ld8(gain, off_g + c, g_bf16, ga, gb);
@@ -230,14 +251,7 @@ TESSERA_FN void hc_post_norm_body(
         }
         s += v * v;
     }
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
-    if (lane == 0u) ws[warp] = s;
-    prim::block_sync();
-    float tot = (lane < 10u) ? ws[lane] : 0.0f;
-#pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
-    float inv = rsqrtf(tot / float(hidden) + eps);
+    float inv = hc_pn_inv(s, ws, warp, lane, hidden, eps);
     for (u64 c = tid; c < hidden; c += 320u) {
         float rv = hc_ld1(hyper_next, off_h + c, o_bf16) * inv;
         float gv = hc_ld1(gain, off_g + c, g_bf16);
@@ -248,7 +262,7 @@ TESSERA_FN void hc_post_norm_body(
 }  // namespace
 
 #define HC_POST_ENTRY(NAME, GATED, H, Y, I, O, Y2, G2)                                             \
-    extern "C" __global__ __launch_bounds__(HCP_THREADS) void NAME(                                \
+    extern "C" __global__ HCP_BOUNDS void NAME(                                                    \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         void* __restrict__ out, u32 rows, u32 hc, u32 hidden, u32 flags) {                         \
         (void)flags;                                                                               \
@@ -257,7 +271,7 @@ TESSERA_FN void hc_post_norm_body(
     }
 
 #define HC_POST_GATED_ENTRY(NAME, H, Y, I, O, Y2, G2)                                              \
-    extern "C" __global__ __launch_bounds__(HCP_THREADS) void NAME(                                \
+    extern "C" __global__ HCP_BOUNDS void NAME(                                                    \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ y2, const void* __restrict__ gate, void* __restrict__ out,        \
         u32 rows, u32 hc, u32 hidden, u32 flags) {                                                 \
@@ -266,7 +280,7 @@ TESSERA_FN void hc_post_norm_body(
     }
 
 #define HC_PN_ENTRY(NAME, H, Y, I, G, HN, O)                                                       \
-    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void NAME(                           \
+    extern "C" __global__ HCP_NORM_BOUNDS void NAME(                                               \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ gain, void* __restrict__ hn, void* __restrict__ hyper_next,       \
         u32 rows, u32 hc, u32 hidden, float eps, u32 flags) {                                      \
@@ -276,7 +290,7 @@ TESSERA_FN void hc_post_norm_body(
     }
 
 #define HC_PN_GATED_ENTRY(NAME, H, Y, I, G, HN, O, Y2, G2)                                         \
-    extern "C" __global__ __launch_bounds__(HCP_NORM_THREADS) void NAME(                           \
+    extern "C" __global__ HCP_NORM_BOUNDS void NAME(                                               \
         const void* __restrict__ hyper, const void* __restrict__ y, const void* __restrict__ inj,  \
         const void* __restrict__ gain, const void* __restrict__ y2, const void* __restrict__ gate, \
         void* __restrict__ hn, void* __restrict__ hyper_next, u32 rows, u32 hc, u32 hidden,        \
@@ -308,5 +322,7 @@ HC_PN_GATED_ENTRY(cuda_hc_post_norm_gated_mixed, (flags & 1u) != 0u, (flags & 2u
 #undef HC_POST_GATED_ENTRY
 #undef HC_PN_ENTRY
 #undef HC_PN_GATED_ENTRY
+#undef HCP_BOUNDS
+#undef HCP_NORM_BOUNDS
 
 #endif  // defined(TESSERA_CUDA)

@@ -10,18 +10,14 @@ use crate::spec_loop::span;
 use crate::speculate::{Drafter, TapJob};
 use std::collections::VecDeque;
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
-use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, Error, Head, Hooks, Kept, Row, TapsBuf, TapsIn, VerifyOut,
-};
+use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
 
 mod dflash;
 mod shared;
 pub use shared::*;
 mod dual_batch;
-pub mod interleave;
-#[cfg(test)]
-mod interleave_test;
+use tessera_engine_hooks::interleave;
 
 pub use dflash::BatchDFlash;
 pub(crate) use dual_batch::BatchDfSeq;
@@ -249,7 +245,7 @@ impl<'a> BatchMtp<'a> {
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
         let ranked = self.core.target.rank().is_some();
         let prev_emitted = self.active[0].emitted;
-        let (accepted, committed, done) =
+        let (accepted, committed, done, _) =
             self.active[0].apply_verify(k, 0, &mut out, self.core.max_ctx, &mut self.core.hash);
         let fin = done.is_some() || (!ranked && self.active[0].cancelled);
         let keep_n = if fin {
@@ -437,7 +433,7 @@ impl<'a> BatchMtp<'a> {
         }
         if avail == 0 {
             act.drafts = Vec::new();
-            return Ok(());
+            return self.write_final(act, pos0, &shifted, &taps);
         }
         let hidden = self.drafter.hidden();
         let (old_start, tokens, taps) = if self.dual.is_none() && shifted.len() > 1 {
@@ -477,14 +473,14 @@ impl<'a> BatchMtp<'a> {
     pub(crate) fn step_verify_batch(
         &mut self,
         rows: &[Row],
-        sampling: bool,
+        picks: &[Pick],
         peek: bool,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         if peek || !self.core.target.stateful() {
-            return self.core.target.step_verify_local(rows, sampling);
+            return self.core.target.step_verify_rows(rows, picks);
         }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        if !sampling {
+        if picks.iter().all(|p| *p == Pick::Top) {
             let (ids, taps) =
                 self.core
                     .target
@@ -593,16 +589,7 @@ pub fn pack_prefill<P>(
             break;
         };
         let (slot, pos0, n, greedy) = info(&seq);
-        let mut len = prefill_len(n, pos0, budget, greedy);
-        let off = if n >= EXACT_SPLIT_MIN_PROMPT {
-            tail_split
-        } else {
-            usize::from(n >= 2)
-        };
-        let target = n.saturating_sub(off);
-        if tail_split > 0 && n >= 2 && pos0 < target && pos0 + len > target {
-            len = target - pos0;
-        }
+        let len = split_len(n, pos0, prefill_len(n, pos0, budget, greedy), tail_split);
         let off = rows.len();
         span(
             &mut rows,
@@ -639,16 +626,6 @@ pub fn run_prefill_taps<P>(
     } else {
         let (ids, taps) = target.launch_local(rows, &picks, Head::Full(None), true, false)?;
         Ok((ids, taps.expect("taps were asked for")))
-    }
-}
-
-/// Admits `tokens` into `kept`, shifting when `can_reuse` is set.
-pub fn admit_one(kept: &mut Kept, tokens: &[u32], can_reuse: bool) -> Option<(u32, usize)> {
-    if can_reuse {
-        let limit = tokens.len().saturating_sub(1);
-        kept.admit_shifted(tokens, limit)
-    } else {
-        kept.admit(tokens, 0)
     }
 }
 

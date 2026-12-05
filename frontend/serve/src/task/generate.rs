@@ -13,7 +13,9 @@ use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
-use tessera_engine::{Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore};
+use tessera_engine::{
+    ActMode, Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore,
+};
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Params, Score, Tune};
 use tessera_tasks::scopes::think_limit;
@@ -226,6 +228,9 @@ pub(super) fn draft_recipe(o: &Options, pins: Pins, mut base: Recipe) -> Recipe 
         Some("int4") => pins.kept(tessera_engine::form::FP8_FORM),
         _ => kv_pin(o, pins),
     };
+    if base.pins.act_mode == ActMode::Default {
+        base.pins = base.pins.native_activations();
+    }
     let mut r = dtyped(o, base);
     if keep {
         tessera_engine::keep_bf16_kept(&mut r);
@@ -252,7 +257,9 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
         // Keep checkpoint weight forms when recipe overrides float pins.
         let over = recipe.pins;
         recipe.pins = base;
-        if over.activations.name() != "f32" {
+        if over.act_mode == ActMode::Native {
+            recipe.pins = recipe.pins.native_activations();
+        } else if over.act_mode == ActMode::Pinned || over.activations.name() != "f32" {
             recipe.pins = recipe.pins.activations(over.activations);
         }
         if over.kept.name() != "f32" {
@@ -265,9 +272,18 @@ pub(crate) fn lowering(options: &Options, pins: Option<Pins>) -> Recipe {
             recipe.pins = recipe.pins.site(site, form);
         }
         recipe.pins.spots.extend(over.spots);
+    } else {
+        for (pat, form) in base.named {
+            if pat.contains("overlay") {
+                recipe.pins = recipe.pins.pin(&pat, form);
+            }
+        }
     }
     if let Some(form) = options.lower_kept {
         recipe.pins = recipe.pins.kept(form);
+    }
+    if recipe.pins.act_mode == ActMode::Default {
+        recipe.pins = recipe.pins.native_activations();
     }
     recipe.pins = kv_pin(options, recipe.pins);
     if let Some(tokens) = options.kv_cache_tokens {
@@ -702,7 +718,12 @@ impl Source<'_> {
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
-        note!(p, "{name} on {}: loaded in {seconds:.1} s", engine.device());
+        note!(
+            p,
+            "{name} on {}: loaded in {seconds:.1} s (activations {})",
+            engine.device(),
+            engine.activations()
+        );
         Ok((engine, kv_on))
     }
 }
@@ -741,18 +762,28 @@ fn serve(
     }
 }
 
-/// Repacks target weights and head for dtype overrides.
+/// Applies overlays, then repacks target weights for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,
     bundle: tessera_bundle::Bundle,
 ) -> Result<tessera_bundle::Bundle, String> {
-    tessera_bundle::repack_weights(
-        bundle,
-        load.given("--weight-dtype"),
-        load.options.head_dtype.as_deref(),
-        load.options.ranks.count(),
-    )
-    .map_err(|e| e.to_string())
+    let cfg = load.options.overlay_config()?;
+    if !cfg.overlays.is_empty() && !load.options.ranks.follows() {
+        note!(load.options.progress, "overlays: {}", cfg.describe());
+    }
+    let wd = load.given("--weight-dtype");
+    let hd = load.options.head_dtype.as_deref();
+    if wd.is_none() && hd.is_none() {
+        return tessera_bundle::apply_overlays(bundle, &cfg.overlays).map_err(|e| e.to_string());
+    }
+    let (pre, post): (Vec<_>, Vec<_>) = cfg
+        .overlays
+        .into_iter()
+        .partition(|s| s.apply != tessera_bundle::Apply::Graph);
+    let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
+    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, load.options.ranks.count())
+        .map_err(|e| e.to_string())?;
+    tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
 }
 
 /// Model config overrides with any `--vision-path` or `TESSERA_VISION_PATH`.
@@ -836,7 +867,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     }
     apply_host_tier(o, &settings, &loaded.graph, &mut recipe, !o.ranks.alone());
     if recipe.config.is_none() {
-        recipe.config = loaded.config;
+        recipe.config = loaded.config.clone();
     }
     let mut source = Source {
         o,
@@ -855,7 +886,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     }
     let chat = chat(loaded.chat.as_ref(), o, &loaded.tokenizer)?;
     let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
-    let generate = Generate {
+    let mut generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
         tokenizer: loaded.tokenizer,
         template: chat.template,
@@ -865,6 +896,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         vision,
         audio,
     };
+    let config = loaded.config.as_deref();
+    generate.mark_data(config).map_err(|e| e.to_string())?;
     let tuner = match load.on("--tune") {
         true => {
             let (name, chunk) = (&load.info.name, engine.chunk(o.max_batch_rows));

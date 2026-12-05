@@ -28,8 +28,8 @@ pub mod sprite;
 pub mod taps;
 
 pub use arch::architectures;
-pub use repack::{repack_head, repack_weights};
-pub use tessera_checkpoint::LoraSpec;
+pub use repack::{apply_overlays, repack_head, repack_weights};
+pub use tessera_overlay::{Apply, LoraSpec, OverlayConfig};
 
 use names::Rule;
 use serde::Deserialize;
@@ -87,16 +87,7 @@ impl Weights {
         &self,
         take: impl FnMut(u32, &Weight) -> Result<(), E>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.each_rows(|_| None, take)
-    }
-
-    /// As `each`. Streams read only the kept `rows`.
-    pub fn each_rows<E: Into<Box<dyn Error + Send + Sync>>>(
-        &self,
-        rows: impl Fn(u32) -> Option<(usize, usize)>,
-        take: impl FnMut(u32, &Weight) -> Result<(), E>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.each_share(|at| rows(at).map(|(f, c)| WeightShare::axis(0, f, c)), take)
+        self.each_share(|_| None, take)
     }
 
     /// As `each`. Streams read only the kept share slice.
@@ -260,20 +251,6 @@ pub struct ChatConfig {
     pub text: String,
 }
 
-impl ChatConfig {
-    /// The end token, when a chat template is also given.
-    fn eos_token(&self) -> Result<Option<String>, Failure> {
-        let config: serde_json::Value = serde_json::from_str(&self.text)?;
-        let file = |p| self.dir.join(p).is_file();
-        let templated = config.get("chat_template").is_some_and(|t| !t.is_null())
-            || file("chat_template.jinja")
-            || file("tokenizer-compat/chat_template.jinja");
-        let eos = &config["eos_token"];
-        let eos = eos.as_str().or_else(|| eos["content"].as_str());
-        Ok(eos.filter(|_| templated).map(str::to_owned))
-    }
-}
-
 /// Config values a recipe sets, by the file they override.
 #[derive(Clone, Debug, Default)]
 pub struct Overrides {
@@ -387,7 +364,14 @@ impl Overrides {
 
     /// `path`'s JSON with the recipe's `key` table overlaid on top.
     pub fn merged(&self, key: &str, path: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
-        let text = std::fs::read_to_string(path)?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            // The recipe table alone can carry the config.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.files.contains_key(key) => {
+                "{}".into()
+            }
+            Err(e) => return Err(read_error(key, path, &e).into()),
+        };
         let Some(over) = self.files.get(key) else {
             return Ok(text);
         };
@@ -446,8 +430,6 @@ enum RawData {
     Filed(std::sync::Arc<dyn tessera_engine::Filed>),
 }
 
-type Slot = std::sync::Mutex<Option<Result<Loaded, Failure>>>;
-
 impl Loaded {
     pub(crate) fn into_weight(self) -> Weight {
         match self.data {
@@ -473,7 +455,7 @@ fn load_claim(
     let form = form(slice.stored, !c.parts.is_empty())?;
     let packed = matches!(slice.stored, Stored::Form(src) if src.name() != "f32");
     let data = match (packed, c.rows) {
-        _ if !c.parts.is_empty() => stacked_raw(offer, slice.stored, &c.parts, shape)?,
+        _ if !c.parts.is_empty() => stacked_raw(offer, slice.stored, &c.parts, shape, share)?,
         (true, Some((base, len))) => {
             let rows = match share {
                 Some(s) if s.axis == 0 && s.outer.is_none() => (base + s.first, s.count),
@@ -494,6 +476,38 @@ fn load_claim(
     Ok(Loaded { form, data })
 }
 
+/// Runs `f` over `0..count`, fanning out past `min`.
+fn parallel_map<T: Send, E: Send>(
+    count: usize,
+    min: usize,
+    f: impl Fn(usize) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 8)
+        .min(count);
+    if threads <= 1 || count < min {
+        return (0..count).map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<_> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    && at < count
+                {
+                    *slots[at].lock().expect("slot") = Some(f(at));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|s| s.into_inner().expect("slot").expect("filled"))
+        .collect()
+}
+
 /// Send-safe variant of `pull` for concurrent multi-graph loading.
 pub(crate) fn pull_raw(
     graph: &Graph,
@@ -504,55 +518,16 @@ pub(crate) fn pull_raw(
 ) -> Result<(Vec<Loaded>, Pins), Failure> {
     let slices = offer.slices();
     let claims = names::resolve_offer(graph, offer, &slices, rules)?;
-    let by_name: std::collections::HashMap<&str, &tessera_checkpoint::Slice> =
+    let by_name: std::collections::HashMap<_, _> =
         slices.iter().map(|s| (s.name.as_str(), s)).collect();
-    let count = claims.len();
-    let wanted: Vec<_> = (0..count).map(|i| shares(i as u32)).collect();
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .clamp(1, 8)
-        .min(count);
-    let mut loaded = Vec::with_capacity(count);
-    let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(count);
-    if threads <= 1 || count < 8 {
-        for (at, c) in claims.iter().enumerate() {
-            let item = load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])?;
-            forms.push(item.form);
-            loaded.push(item);
-        }
-        return Ok((
-            loaded,
-            attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
-        ));
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Slot> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let (claims, by_name, wanted, next, results) =
-                (&claims, &by_name, &wanted, &next, &results);
-            scope.spawn(move || {
-                loop {
-                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if at >= count {
-                        break;
-                    }
-                    let c = &claims[at];
-                    let res = load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at]);
-                    *results[at].lock().expect("weight slot") = Some(res);
-                }
-            });
-        }
-    });
-    for slot in results {
-        let item = slot.into_inner().expect("weight slot").expect("loaded")?;
-        forms.push(item.form);
-        loaded.push(item);
-    }
-    Ok((
-        loaded,
-        attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims),
-    ))
+    let wanted: Vec<_> = (0..claims.len()).map(|i| shares(i as u32)).collect();
+    let loaded = parallel_map(claims.len(), 8, |at| {
+        let c = &claims[at];
+        load_claim(graph, offer, by_name[c.name.as_str()], c, at, wanted[at])
+    })?;
+    let forms: Vec<_> = loaded.iter().map(|l| l.form).collect();
+    let pins = attach_mixed(gguf::pins(graph, &forms, layers), graph, offer, &claims);
+    Ok((loaded, pins))
 }
 
 /// As `pull`, reading only each rank's slice when `shares` says.
@@ -592,7 +567,12 @@ pub fn pins(
     ))
 }
 
-fn attach_mixed(mut pins: Pins, graph: &Graph, offer: &dyn Offer, claims: &[names::Claim]) -> Pins {
+pub(crate) fn attach_mixed(
+    mut pins: Pins,
+    graph: &Graph,
+    offer: &dyn Offer,
+    claims: &[names::Claim],
+) -> Pins {
     for (at, c) in claims.iter().enumerate() {
         if let Some(widths) = offer.mixed_widths(&c.name) {
             pins.mixed.insert(
@@ -664,31 +644,42 @@ fn stacked_raw(
     stored: Stored,
     parts: &[String],
     shape: Option<Vec<usize>>,
+    share: Option<WeightShare>,
 ) -> Result<RawData, Box<dyn Error + Send + Sync>> {
-    match stored {
-        Stored::Form(src) if src.name() == "nvfp4" => {
-            let mut each = Vec::with_capacity(parts.len());
-            for p in parts {
-                each.push(offer.packed(p)?);
-            }
-            Ok(RawData::Packed(tessera_engine::block::join_nvfp4(&each)))
+    let outer = shape.as_deref().and_then(|d| d.first()) == Some(&parts.len());
+    let (sub, inner) = match share.filter(|_| outer) {
+        Some(s) if s.axis == 0 && s.outer.is_none() && s.first + s.count <= parts.len() => {
+            (&parts[s.first..s.first + s.count], None)
         }
-        Stored::Form(src) if src.name() != "f32" => {
-            let mut all = Vec::new();
-            for p in parts {
-                all.extend(offer.packed(p)?);
-            }
-            Ok(RawData::Packed(all))
-        }
-        _ => {
-            let mut floats = Vec::new();
-            for p in parts {
-                floats.extend(offer.floats(p)?);
-            }
-            let shape = shape.unwrap_or_else(|| vec![floats.len()]);
-            Ok(RawData::Floats(shape, floats))
-        }
+        Some(s) if s.axis > 0 && s.outer.is_none() => (parts, Some((s.axis - 1, s.first, s.count))),
+        Some(s) if s.axis > 0 => match s.outer.filter(|&(f, c)| f + c <= parts.len()) {
+            Some((f, c)) => (&parts[f..f + c], Some((s.axis - 1, s.first, s.count))),
+            None => (parts, None),
+        },
+        _ => (parts, None),
+    };
+    if let Stored::Form(src) = stored
+        && src.name() != "f32"
+    {
+        let each = parallel_map(sub.len(), 4, |at| match inner {
+            Some((ax, f, c)) => offer.packed_axis(&sub[at], ax, (f, c)),
+            None => offer.packed(&sub[at]),
+        })?;
+        let bytes = if src.name() == "nvfp4" {
+            tessera_engine::block::join_nvfp4(&each)
+        } else {
+            let mut all = Vec::with_capacity(each.iter().map(Vec::len).sum());
+            each.iter().for_each(|c| all.extend_from_slice(c));
+            all
+        };
+        return Ok(RawData::Packed(bytes));
     }
+    let mut floats = Vec::new();
+    for p in parts {
+        floats.extend(offer.floats(p)?);
+    }
+    let dims = shape.unwrap_or_else(|| vec![floats.len()]);
+    Ok(RawData::Floats(dims, floats))
 }
 
 /// A slice's floats, or its `rows`, in the graph's shape.
@@ -871,11 +862,16 @@ pub fn load_module(
     let Some(graph) = module.graph(&json, sizes[0], Some(sizes[1]))? else {
         return Ok(None);
     };
-    let layers = graph.dims.iter().find(|d| d.name == DimName::Layers);
-    let layers = layers.map_or(0, |d| d.size.max());
+    let layers = layer_count(&graph);
     let ask = module_ask(dir, sizes, user, overrides, &json, manifest);
     let built = held(&ask, graph, layers, &[])?;
     dressed(dir, built, Some(json), None, None, None, overrides).map(Some)
+}
+
+/// The top of `graph`'s layers dim, or zero without one.
+pub(crate) fn layer_count(graph: &Graph) -> u64 {
+    let layers = graph.dims.iter().find(|d| d.name == DimName::Layers);
+    layers.map_or(0, |d| d.size.max())
 }
 
 /// `dir`'s whole-prompt graph, its weights and their forms.
@@ -889,6 +885,23 @@ pub fn forward(
         .forward
         .ok_or_else(|| format!("{} has no forward graph yet", arch.name))?;
     forward(arch, &arch::Ask::plain(dir, sizes, overrides, &json))
+}
+
+/// End ids from `generation_config.json` and its recipe table.
+fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failure> {
+    const FILE: &str = "generation_config.json";
+    let path = dir.join(FILE);
+    if !path.is_file() && !overrides.files.contains_key(FILE) {
+        return Ok(Vec::new());
+    }
+    let text = overrides.merged(FILE, &path)?;
+    Ok(
+        match serde_json::from_str::<Generation>(&text)?.eos_token_id {
+            Some(Ids::One(id)) => vec![id],
+            Some(Ids::Many(ids)) => ids,
+            None => Vec::new(),
+        },
+    )
 }
 
 /// The graph and weights with `dir`'s tokenizer, template, stops.
@@ -907,17 +920,12 @@ fn dressed(
         dir: dir.to_owned(),
         text: tok_cfg,
     };
-    let mut stop = match std::fs::read_to_string(dir.join("generation_config.json")) {
-        Ok(text) => match serde_json::from_str::<Generation>(&text)?.eos_token_id {
-            Some(Ids::One(id)) => vec![id],
-            Some(Ids::Many(ids)) => ids,
-            None => Vec::new(),
-        },
-        Err(_) => Vec::new(),
-    };
+    let mut stop = generation_stops(dir, overrides)?;
     // Without `generation_config.json`, stop on the config's end token.
     if stop.is_empty()
-        && let Some(id) = chat.eos_token()?.and_then(|t| tokenizer.id(&t))
+        && let Some(id) = tessera_chat::ChatSettings::read(dir, &chat.text)?
+            .templated_eos()
+            .and_then(|t| tokenizer.id(t))
     {
         stop.push(id);
     }

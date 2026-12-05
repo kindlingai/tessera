@@ -27,8 +27,8 @@ super::entry!(Entry {
     flags: &[
         Flag {
             name: "--mtp",
-            value: "<k>",
-            check: |v| v.parse::<usize>().is_ok_and(|depth| depth > 0),
+            value: "<k|auto>",
+            check: |v| v == "auto" || v.parse::<usize>().is_ok_and(|depth| depth > 0),
             repeat: false,
         },
         ADAPTIVE,
@@ -66,8 +66,10 @@ fn draft_place(
     settings: &Settings,
     ranks: usize,
     grid: Option<Box<dyn tessera_engine::sums::Sum>>,
+    link: tessera_frontend_comm::LinkInfo,
 ) -> Place {
     Place::mesh(ranks, o.ranks.parts().to_vec(), settings.gpu().is_some())
+        .with_link(link.latency, link.rate, link.tag)
         .with_grid(grid)
         .with_moe(o.ranks.moe())
         .with_wire(o.ranks.sum_wire())
@@ -113,8 +115,8 @@ pub(super) fn open_mtp(
     phase(&o.progress, "mtp", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
             match links {
-                Some((sums, grid)) => {
-                    let place = draft_place(o, settings, sums.ranks() as usize, grid);
+                Some((sums, grid, link)) => {
+                    let place = draft_place(o, settings, sums.ranks() as usize, grid, link);
                     MtpDrafter::open_ranked(
                         pair.graph.clone(),
                         o.max_model_len,
@@ -160,8 +162,8 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         let mut d = phase(progress, "compile", |_| {
             let (g, len, mask) = (pair.graph.clone(), o.max_model_len, pair.mask_token);
             match draft_links {
-                Some((sums, grid)) => {
-                    let place = draft_place(o, &settings, sums.ranks() as usize, grid);
+                Some((sums, grid, link)) => {
+                    let place = draft_place(o, &settings, sums.ranks() as usize, grid, link);
                     DflyDrafter::open_ranked(g, len, mask, (&recipe, &settings), place, sums)
                 }
                 None => DflyDrafter::open(g, len, mask, &recipe, &settings),
@@ -287,7 +289,8 @@ fn serve_mtp(
     } else {
         CostModel::mtp()
     };
-    let sl = fine_conf(spec_len(load, cap, cost, true, false));
+    // Batched rounds pick depth from round times instead.
+    let sl = fine_conf(spec_len(load, cap, cost, true, !batched && mtp_auto(load)));
     if o.ranks.follows() {
         load.ready();
         let followed = match batched {
@@ -372,9 +375,25 @@ fn attach_mtp_kv(
         .map_err(|e| format!("mtp kv store: {e}"))
 }
 
+/// Whether `--mtp auto` is given.
+fn mtp_auto(load: &Load) -> bool {
+    load.given("--mtp") == Some("auto")
+}
+
+/// The `--mtp` depth cap. `auto` uses the draft limit.
+fn mtp_depth(load: &Load) -> usize {
+    match mtp_auto(load) {
+        true => SpecLen::MAX_K,
+        false => load.count("--mtp", 1),
+    }
+}
+
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
-    let (o, depth) = (load.options, load.count("--mtp", 1));
+    let (o, depth) = (load.options, mtp_depth(load));
     if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest()) {
+        if mtp_auto(load) {
+            return Err("--mtp auto needs a native MTP layer. Give a depth for DFly.".into());
+        }
         return open_hy4_dfly(load, settings, depth);
     }
     let b = begin(load, &settings, o.slots > 1)?;
@@ -431,7 +450,7 @@ super::entry!(Entry {
 
 /// Shares `links`'s sums and grid across target and both drafters.
 fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Option<DraftLinks>) {
-    let Some(([sums, control], grids)) = links else {
+    let Some(([sums, control], grids, link)) = links else {
         return (None, None, None);
     };
     let [target_sums, dflash_sums, mtp_sums] = Drafter::share_transports(sums);
@@ -443,14 +462,14 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
         other => (other, None, None),
     };
     (
-        Some(([target_sums, control], target_grids)),
-        Some((dflash_sums, dflash_grid)),
-        Some((mtp_sums, mtp_grid)),
+        Some(([target_sums, control], target_grids, link)),
+        Some((dflash_sums, dflash_grid, link)),
+        Some((mtp_sums, mtp_grid, link)),
     )
 }
 
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
-    let (o, depth) = (load.options, load.count("--mtp", 1));
+    let (o, depth) = (load.options, mtp_depth(load));
     let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
@@ -519,7 +538,8 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
     let d_k = drafter.draft_k();
     let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, auto));
-    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
+    let m_auto = auto || mtp_auto(load);
+    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, m_auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&served.generate));
     if batched {
         let knob = engine.knob_reader();

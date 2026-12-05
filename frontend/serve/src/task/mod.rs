@@ -7,7 +7,7 @@ use std::time::Instant;
 use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
-use tessera_tasks::api::{GenerateImage, Info, Tokens};
+use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Tokens};
 
 pub(crate) mod draft;
 pub(crate) mod embed;
@@ -70,16 +70,6 @@ impl Flag {
         }
     }
 
-    /// A repeatable flag validated by `check`.
-    pub const fn many(name: &'static str, value: &'static str, check: fn(&str) -> bool) -> Flag {
-        Flag {
-            name,
-            value,
-            check,
-            repeat: true,
-        }
-    }
-
     /// A flag whose value is a count.
     pub const fn count(name: &'static str, value: &'static str) -> Flag {
         let check = |v: &str| v.parse::<usize>().is_ok();
@@ -139,6 +129,8 @@ pub struct Load<'a> {
     pub asks: Option<tessera_engine::Asks>,
     /// Where models take turns on the device.
     pub turns: &'a Arc<Turns>,
+    /// Values for sampling knobs a request leaves unset.
+    pub sampling: SamplingDefaults,
 }
 
 /// Runs `f` inside one progress step and finishes on `Ok`.
@@ -179,6 +171,7 @@ impl<'a> Load<'a> {
             step: Mutex::new(Some(step)),
             asks,
             turns,
+            sampling: SamplingDefaults::default(),
         }
     }
 
@@ -189,11 +182,6 @@ impl<'a> Load<'a> {
             .get(flag)
             .and_then(|v| v.last())
             .map(String::as_str)
-    }
-
-    /// All values of a repeatable flag an entry owns.
-    pub fn all(&self, flag: &str) -> &[String] {
-        self.options.given.get(flag).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a switch is given.
@@ -241,6 +229,7 @@ impl<'a> Load<'a> {
             chat: None,
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
+            default_sampling: self.sampling,
             generator: None,
             embed: None,
             image: None,

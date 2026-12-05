@@ -17,6 +17,9 @@ mod models;
 #[cfg(test)]
 mod models_test;
 mod progress;
+mod recipe;
+#[cfg(test)]
+mod recipe_test;
 mod serve;
 #[cfg(test)]
 mod serve_test;
@@ -31,6 +34,7 @@ mod task;
 mod teleport;
 #[cfg(test)]
 mod teleport_test;
+mod tune;
 mod version;
 
 use source::{Stop, split};
@@ -39,7 +43,7 @@ use tessera_serve::ranks::FLAGS as RANKS;
 use tessera_serve::start::flags;
 use tessera_tasks::task::Shown;
 
-const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindling:<model>[:<backend>][:<N>x][@<ref>]>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
+const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindling:<model>[:<backend>][:<N>x][@<ref>]>] [--profile <name>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
   [--yes] [--max-tokens <n>] <prompt>...
                  answer one prompt. With no model flag, the default model may
                  pick a command for it instead, and asks first on a terminal.
@@ -49,6 +53,8 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
   models [--readme <path>]
                  print the model architectures and the tested weights. --readme
                  rewrites the Supported Models section of that file
+  recipe [--json] [--list] [--backend <name>] [--arch <arch>] [--device <name>] [--gpus <n>] [--vram-gib <gb>] [--host-gib <gb>] [--integrated <bool>]
+                 print the effective configuration of a recipe and its profiles
   mcp            serve the commands and tasks as MCP tools on stdin and stdout
   size [--ctx <tokens>] [--slots <n>] [--boot]
                  print the memory the model needs and this machine has, as
@@ -57,8 +63,10 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
                  compact Linux host memory or inspect it without making changes
   check-kernels [--arch <sm_XX>] [--max-spills <bytes>] [--file <path>] [--json]
                  compile planned or standalone CUDA kernels offline with NVRTC and ptxas
-  teleport [--from <dir>] [--root <dir>] <user@host | local>...
-                 copy this build to other machines over ssh
+  tune [--script <file>] [--guest <file.wasm>] [--url <url>] [--profile-only] [--target <decode|prefill>] [--scope-rows] [--guard <spec>]... [--probe-rules] [--prompt-tokens <n>] [--tokens <n>] [--streams <n>] [--knobs <list>] [--max-trials <n>] [--no-abba] [--output <file>] [--json] [--arg <k=v>]
+                 profile kernels and sweep runtime tuning knobs via a script
+  teleport [--from <dir>] [--root <dir>] [--host <user@host | local>] <user@host | local | command>...
+                 copy this build to other machines, or run a command on --host
   --version      print version, commit, target and GPU features
   --cli-json     print the commands, flags and words as JSON";
 
@@ -70,13 +78,19 @@ fn views(given: &[String]) -> bool {
     if given == ["--version"] || given == ["--cli-json"] {
         return false;
     }
+    if given.first().map(String::as_str) == Some("teleport") {
+        return !teleport::runs_remote(&given[1..]);
+    }
     let Ok((_, args)) = split(given) else {
         return false;
     };
     let Some(verb) = args.first() else {
         return true;
     };
-    !matches!(verb.as_str(), "mcp" | "-h" | "--help" | "help")
+    if verb == "tune" && args.iter().any(|a| a == "--json") {
+        return false;
+    }
+    !matches!(verb.as_str(), "mcp" | "recipe" | "-h" | "--help" | "help")
 }
 
 fn run(given: &[String]) -> Result<(), Stop> {
@@ -94,6 +108,9 @@ fn run(given: &[String]) -> Result<(), Stop> {
         println!("{:#}", surface::json());
         return Ok(());
     }
+    if given.first().map(String::as_str) == Some("teleport") {
+        return teleport::run(&given[1..]);
+    }
     let (origin, args) = split(given)?;
     let Some((verb, rest)) = args.split_first() else {
         return Err(Stop::Usage);
@@ -106,10 +123,12 @@ fn run(given: &[String]) -> Result<(), Stop> {
         ("task", _) => task::run(origin, rest),
         ("mcp", _) => mcp::run(origin, rest),
         ("models", _) => models::run(rest),
+        ("recipe", _) => recipe::run(origin, rest),
         ("teleport", _) => teleport::run(rest),
         ("size", _) => size::run(origin, rest),
         ("compact-memory", _) if origin.is_none() => compact::run(rest),
         ("check-kernels", _) => check::run(origin, rest),
+        ("tune", _) => tune::run(origin, rest),
         ("-h" | "--help" | "help", _) => Err(Stop::Usage),
         // Other words are a prompt for the default model.
         _ if origin.is_none() => task::route(&args),
@@ -145,6 +164,7 @@ fn finish(result: Result<(), Stop>) -> u8 {
             }
             1
         }
+        Err(Stop::Code(code)) => code,
     }
 }
 

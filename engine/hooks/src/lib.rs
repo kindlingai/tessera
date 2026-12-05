@@ -10,9 +10,15 @@ pub mod adaptive;
 #[cfg(test)]
 mod adaptive_test;
 pub mod dfly;
+pub mod draft_vocab;
+#[cfg(test)]
+mod draft_vocab_test;
 pub mod guide;
 #[cfg(test)]
 mod guide_test;
+pub mod interleave;
+#[cfg(test)]
+mod interleave_test;
 pub mod kept;
 #[cfg(test)]
 mod kept_test;
@@ -21,16 +27,22 @@ mod place;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
+mod slot_snaps;
 pub mod spec_len;
 mod taps;
+#[cfg(test)]
+mod taps_test;
 pub mod visual;
 
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
-pub use place::{Place, open_rank, stored_device};
+pub use place::{
+    Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
+};
 pub use sample::{Sampler, ThinkLimit, Thought};
-pub use taps::{TapsBuf, TapsIn, VerifyOut};
+pub use slot_snaps::SlotSnaps;
+pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
 
 /// One image placeholder span inside a prompt token sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +150,21 @@ pub fn prefill_len(n: usize, pos: usize, chunk: usize, greedy: bool) -> usize {
     len
 }
 
+/// Cuts chunk `len` at the stateful split before prompt end.
+pub fn split_len(n: usize, pos0: usize, len: usize, tail_split: usize) -> usize {
+    let off = if n >= EXACT_SPLIT_MIN_PROMPT {
+        tail_split
+    } else {
+        usize::from(n >= 2)
+    };
+    let target = n.saturating_sub(off);
+    if tail_split > 0 && n >= 2 && pos0 < target && pos0 + len > target {
+        target - pos0
+    } else {
+        len
+    }
+}
+
 /// Removes items matching `slots` and returns them.
 pub fn retire_from<T>(items: &mut Vec<T>, slots: &[u32], slot_of: impl Fn(&T) -> u32) -> Vec<T> {
     items
@@ -171,6 +198,9 @@ impl Request {
             .u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think);
+        // Logprobs choose the verify path, so followers need them.
+        let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
+        w.u32s(&logprobs);
         self.sampling.encode(w);
     }
 
@@ -187,11 +217,17 @@ impl Request {
             }),
             _ => return None,
         };
+        let logprobs = match r.u32s()?[..] {
+            [] => None,
+            [n] => Some(n as usize),
+            _ => return None,
+        };
         Some(Self {
             max_tokens,
             tokens,
             stop,
             think,
+            logprobs,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
@@ -314,7 +350,7 @@ pub fn row_bucket(n: usize) -> usize {
     } else if n <= 64 {
         n.div_ceil(8) * 8
     } else if n <= 256 {
-        n.div_ceil(64) * 64
+        n.div_ceil(32) * 32
     } else if n <= tessera_engine_settings::FAST_MAX_ROWS {
         n.div_ceil(256) * 256
     } else {
@@ -506,12 +542,21 @@ pub trait Hooks {
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
-    /// Runs batched verify, reading logits when sampling.
+    /// Runs batched verify, each row picking by `picks`.
+    fn step_verify_rows(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+    ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// As `step_verify_rows`, reading logits when sampling.
     fn step_verify_local(
         &mut self,
         rows: &[Row],
         sampling: bool,
-    ) -> Result<(VerifyOut, TapsBuf), Error>;
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        let pick = if sampling { Pick::Host } else { Pick::Top };
+        self.step_verify_rows(rows, &vec![pick; rows.len()])
+    }
     /// Picks the final prefill anchor with optional logprobs.
     fn pick_anchor(
         &mut self,
@@ -585,3 +630,5 @@ pub trait Hooks {
 
 #[cfg(test)]
 mod bucket_test;
+#[cfg(all(test, target_pointer_width = "64"))]
+mod wire_test;

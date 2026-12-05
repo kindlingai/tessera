@@ -58,6 +58,7 @@ fn preset_list() -> &'static [Platform] {
                     compiler: true,
                     pdl: false,
                     msl_bfloat: s.msl_bfloat,
+                    tensor_ops: false,
                 },
                 units: s.units,
                 bandwidth: s.bandwidth_gb * 1e9,
@@ -174,6 +175,16 @@ impl LowerPlatform {
     /// The block-scaled mxfp8 tile, if the table lists one.
     pub fn mxfp8_tile(&self) -> Option<[usize; 3]> {
         self.row.as_ref()?.mxfp8_tile
+    }
+
+    /// Whether this hardware executes bf16 activations natively.
+    pub fn native_bf16(&self) -> bool {
+        match self.backend.as_str() {
+            Self::HOST => false,
+            "metal" => self.limits.msl_bfloat,
+            "rocm" => self.tile().is_some(),
+            _ => self.bf16_tile().is_some(),
+        }
     }
 }
 

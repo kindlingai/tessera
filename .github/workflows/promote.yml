@@ -75,6 +75,16 @@ jobs:
         with:
           ref: ${{ steps.v.outputs.commit }}
       - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-promote
+      - uses: ./.github/actions/sccache-setup
+        with:
+          mode: read-write
+          endpoint: ${{ vars.SCCACHE_RELEASE_R2_ENDPOINT }}
+          bucket: ${{ vars.SCCACHE_RELEASE_BUCKET }}
+          access-key-id: ${{ secrets.SCCACHE_RELEASE_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_RELEASE_R2_SECRET_ACCESS_KEY }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22

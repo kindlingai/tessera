@@ -1,11 +1,19 @@
 //! Chat templates, and parsers for the replies a model writes.
 
+mod config;
+#[cfg(test)]
+mod config_test;
+mod marks;
+#[cfg(test)]
+mod marks_test;
 mod pyfloat;
 mod response;
 mod template;
 #[cfg(test)]
 mod template_test;
 
+pub use config::ChatSettings;
+pub use marks::{EDGE_MARK, PLAIN_MARK};
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 
@@ -91,7 +99,11 @@ pub(crate) enum EffortStyle {
     Plain,
     None,
     NoThink,
-    Off { medium: bool },
+    /// `max` holds the level that stands in for it.
+    Off {
+        medium: bool,
+        max: Option<&'static str>,
+    },
 }
 
 fn mentions_quoted(src: &str, word: &str) -> bool {
@@ -108,8 +120,13 @@ impl EffortStyle {
         if !has_enable && mentions_quoted(src, "no_think") {
             Self::NoThink
         } else if mentions_quoted(src, "off") && !has_none {
+            let top = match mentions_quoted(src, "xhigh") {
+                true => "xhigh",
+                false => "high",
+            };
             Self::Off {
                 medium: mentions_quoted(src, "medium"),
+                max: (!mentions_quoted(src, "max")).then_some(top),
             }
         } else if !has_enable && has_none {
             Self::None
@@ -139,7 +156,7 @@ impl EffortStyle {
                 let off = think == Some(false) || matches!(effort, Some("off" | "minimal"));
                 (think, if off { Some("none") } else { effort })
             }
-            Self::Off { medium } => {
+            Self::Off { medium, max } => {
                 if think == Some(false) {
                     return (None, Some("off"));
                 }
@@ -149,6 +166,7 @@ impl EffortStyle {
                 let e = match effort {
                     Some(v) if zero(v) => Some("off"),
                     Some("medium") if !medium => Some("high"),
+                    Some("max") => max.or(effort),
                     other => other,
                 };
                 (if e.is_some() { None } else { think }, e)

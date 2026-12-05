@@ -890,37 +890,84 @@ fn mtp_prefill_skips_head() {
     assert_eq!(collect_ids(&got6), exp2_6[0]);
 }
 
-#[test]
-fn stateful_mtp_no_reuse() {
-    use tessera_engine::qwen35;
+/// Runs one answer. The sink refuses event number `cut`.
+fn cut_turn(b: &mut BatchMtp<'_>, r: Request, cut: usize) -> (Vec<u32>, usize) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut n = 0;
+    let sink = move |e: Event| (n += 1, tx.send(e).is_ok() && n != cut).1;
+    b.submit(r, Box::new(sink));
+    while b.step().unwrap() {}
+    let evs: Vec<_> = rx.try_iter().collect();
+    (collect_ids(&evs), kept_count(&evs))
+}
 
+/// An answer's exact tail ends at its last delivered token.
+#[test]
+fn mtp_keeps_delivered_tail() {
+    use tessera_engine::qwen35;
     let mut c = qwen35::small();
-    c.stack.max_seqs = 2;
-    c.stack.max_context = 32;
+    (c.stack.max_seqs, c.stack.max_context) = (2, 48);
     c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
     let g = qwen35::stepper(&c);
     let mg = qwen35::mtp_stepper(&qwen35::mtp_config(&c));
-    let (tw, mw, hs) = (
-        weights(&g, &mut Noise(211)),
-        weights(&mg, &mut Noise(223)),
-        host_settings(),
-    );
-    let p1 = vec![1u32, 3, 5, 2, 7, 4];
-    let p2 = vec![1u32, 3, 5, 9, 6, 8];
-    let prompts = [(p1, 6usize), (p2, 6)];
-    let mut base = open_target(&g, &tw, 32, &hs);
-    assert!(base.stateful());
-    let expected = greedy_answers(&mut base, &prompts);
+    let (mut tw, mut mw) = (weights(&g, &mut Noise(211)), weights(&mg, &mut Noise(223)));
+    zero_last(&mut tw);
+    zero_last(&mut mw);
+    let (hs, p) = (host_settings(), vec![1u32, 3, 5, 2, 7, 4]);
+    let (mut lps, mut stop, mut late) = (req(&p, 10), req(&p, 10), req(&p, 5));
+    (lps.logprobs, stop.stop, stop.min_tokens) = (Some(1), vec![0], 4);
+    (late.stop, late.min_tokens) = (vec![0], 4);
+    // Token cancel, logprob cancel, and stops that send nothing.
+    for (first, cut) in [(req(&p, 10), 2), (lps, 5), (stop, 0), (late, 0)] {
+        let (mut t, mut d) = (open_target(&g, &tw, 48, &hs), open_mtp(&mg, &mw, 48, &hs));
+        let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+        b.reuse();
+        let (got, _) = cut_turn(&mut b, first, cut);
+        let (_, kept) = cut_turn(&mut b, req(&[&p[..], &got, &[5]].concat(), 2), 0);
+        assert_eq!(kept, p.len() + got.len() - 1);
+    }
+}
 
-    let mut target = open_target(&g, &tw, 32, &hs);
-    let mut drafter = open_mtp(&mg, &mw, 32, &hs);
-    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
-        .unwrap()
-        .with_prefill_chunk(4);
-    batch.reuse();
-    let reused = run_batch_seq(&mut batch, &prompts, &expected);
-    assert!(
-        !reused,
-        "stateful BatchMtp must not adopt partial prefixes without recurrent state"
-    );
+/// Mixed verify keeps host logits and the device top 1.
+#[test]
+fn verify_rows_mixed() {
+    use tessera_engine_hooks::{Hooks, Pick, Row, VerifyOut};
+    let mut t_cfg = mla_cfg(true, 16);
+    t_cfg.stack.max_seqs = 3;
+    let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
+    let t_weights = weights(&t_graph, &mut Noise(83));
+    let mut rows = Vec::new();
+    for (slot, n) in [(0u32, 4u32), (1, 3), (2, 2)] {
+        rows.extend((0..n).map(|p| Row {
+            slot,
+            token: p + 3 + slot,
+            position: p,
+        }));
+    }
+    // Host blocks apart, with greedy rows between.
+    let host = [false, true, false, false, true, true, true, false, false];
+    let picks = host.map(|h| if h { Pick::Host } else { Pick::Top });
+    for settings in runs() {
+        let mut target = open_target(&t_graph, &t_weights, 24, &settings);
+        let (VerifyOut::Logits(all, vocab), _) = target.step_verify_local(&rows, true).unwrap()
+        else {
+            panic!("host logits")
+        };
+        let (
+            VerifyOut::Mixed {
+                ids,
+                logits: part,
+                lo,
+                ..
+            },
+            _,
+        ) = target.step_verify_rows(&rows, &picks).unwrap()
+        else {
+            panic!("mixed rows")
+        };
+        assert_eq!((lo, &part[..]), (1, &all[vocab..7 * vocab]));
+        let top = |r: &[f32]| (0..r.len()).fold(0, |b, i| if r[i] > r[b] { i } else { b });
+        let want: Vec<u32> = all.chunks(vocab).map(|r| top(r) as u32).collect();
+        assert_eq!(ids, want);
+    }
 }

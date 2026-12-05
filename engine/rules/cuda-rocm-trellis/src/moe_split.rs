@@ -1,6 +1,6 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
-use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
+use super::moe::{BLOCK, SMEM, THREADS, picked_needs, pmul1x_only};
 use super::{arg_bits, elem, is_k2_form, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
@@ -95,6 +95,9 @@ fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
         (1, 4) => "ptr_k2_mul1_sk",
         (1, 6) => "ptr_k3_mul1_sk",
         (1, 8) => "ptr_k4_mul1_sk",
+        (4, 4) => "ptr_k2_pmul1x_sk",
+        (4, 6) => "ptr_k3_pmul1x_sk",
+        (4, 8) => "ptr_k4_pmul1x_sk",
         (_, _) => "ptr_gen_sk",
     }
 }
@@ -103,6 +106,7 @@ fn split_source(k: &PickedTrellisSplit) -> Source {
     let entry = split_entry_name(k);
     let mut defs = vec![("PTR_ONLY_SPLIT", 1)];
     k.dk.push_plain(&mut defs, entry == "ptr_gen_sk");
+    pmul1x_only(&mut defs, &k.site, k.bits, k.book);
     trellis_source_with(entry, io_defs(defs, k.site.x_bf16, false, false))
 }
 
@@ -233,7 +237,7 @@ fn reduce_accepts(k: &PickedTrellisReduce, input: usize, form: &dyn Stored) -> b
         0 => form.name() == "f32",
         1 => form.name() == "u32",
         2 if s.turned => form.name() == "f32",
-        i if i == ex_idx && matches!(s.post, 1 | 2 | 4) => x_accepts(s.o_bf16, form),
+        i if i == ex_idx && s.has_extra() => x_accepts(s.o_bf16, form),
         _ => false,
     }
 }
@@ -245,7 +249,7 @@ pub(super) fn reduce_load(k: &PickedTrellisReduce, _: usize) -> Option<Load> {
     let o_bytes = elem(s.o_bf16);
     let extra = match s.post {
         1 => Some(o_bytes * s.n),
-        2 | 4 => Some(o_bytes * out),
+        2 | 4 | 7 => Some(o_bytes * out),
         _ => None,
     };
     let sv = s.turned.then_some(4 * out);
@@ -274,11 +278,7 @@ fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     };
     let sv = step.read(if s.turned { 2 } else { 0 });
     let ex_idx = 2 + usize::from(s.turned);
-    let extra = step.read(if matches!(s.post, 1 | 2 | 4) {
-        ex_idx
-    } else {
-        0
-    });
+    let extra = step.read(if s.has_extra() { ex_idx } else { 0 });
     let args = vec![
         step.read(0),
         step.read(1),
@@ -360,7 +360,7 @@ fn make_split(
     if site.turned {
         red_reads.push(Read::Node(reads[4]));
     }
-    if matches!(site.post, 1 | 2 | 4) {
+    if site.has_extra() {
         red_reads.push(Read::Node(reads[5]));
     }
     [

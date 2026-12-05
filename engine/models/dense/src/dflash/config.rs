@@ -9,6 +9,7 @@ use tessera_trace::hf::*;
 use tessera_trace::{Dim, DimName};
 
 pub(super) const VALID_VOCAB: DimName = DimName::named("ValidVocab");
+pub(super) const KFLY_TAP_FFN: DimName = DimName::named("KflyTapFfn");
 
 /// Dynamic grouped causal convolution dimensions for DFlash2 layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +202,10 @@ pub struct Config {
     pub embed_norm: bool,
     /// On-load quantization mode for eligible BF16 linear weights.
     pub quant: DraftQuant,
+    /// Optional per-tap SwiGLU KFly adapter intermediate width.
+    pub kfly_tap_ffn: Option<u64>,
+    /// Feed `rms_norm(x)` to adapter `up` for fused gate+up.
+    pub kfly_ad_norm_up: bool,
 }
 
 /// Evenly spaced 0-based target layer indices for `draft_layers`.
@@ -345,6 +350,7 @@ impl Config {
                 }
             });
         let embed_norm: bool = k.or(&["dflash_config.embed_norm"], false);
+        let kfly_ad_norm_up: bool = k.or(&["dflash_config.kfly_adapter_norm_up"], false);
         let quant = match k
             .or::<Option<String>>(&["dflash_config.quant"], None)
             .as_deref()
@@ -383,6 +389,8 @@ impl Config {
             valid_vocab,
             embed_norm,
             quant,
+            kfly_tap_ffn: None,
+            kfly_ad_norm_up,
         }
     }
 
@@ -448,6 +456,9 @@ impl Config {
         ]);
         if let Some(vv) = self.valid_vocab {
             dims.push(Dim::fixed(VALID_VOCAB, vv));
+        }
+        if let Some(kf) = self.kfly_tap_ffn {
+            dims.push(Dim::fixed(KFLY_TAP_FFN, kf));
         }
         dims
     }

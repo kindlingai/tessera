@@ -1,9 +1,9 @@
 use crate::family::mla::config;
-use crate::mtp::{mtp_pins, rules};
+use crate::mtp::headless_rules;
 use crate::names::resolve;
+use crate::names_test::{St, rule_slices};
 use crate::repack::Streamed;
 use tessera_checkpoint::{Error, Offer, Slice, Stored};
-use tessera_engine::block::MXFP8;
 use tessera_engine::form::named;
 use tessera_engine::mla::{Moe, RotatedMoe};
 use tessera_engine::{PathSeg, Weight, mtp_model};
@@ -36,135 +36,19 @@ impl Offer for MockOffer {
         };
         Ok(vec![0u8; f.bytes(s.elements())])
     }
-}
-
-fn mock_slices(
-    g: &tessera_engine::Graph,
-    rules: &[crate::names::Rule],
-    stored: Stored,
-    head_stored: Stored,
-) -> Vec<Slice> {
-    let bare = ["bias", ".su", ".sv", "signs_in", "signs_out"];
-    let mut slices = Vec::new();
-    for w in &g.weights {
-        let path = PathSeg::dotted(&w.path);
-        let (_, stem) = rules
-            .iter()
-            .find(|(p, _)| *p == path)
-            .unwrap_or_else(|| panic!("no rule for {path}"));
-        let axis = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        let shape: Vec<usize> = w.ty.shape.0.iter().map(axis).collect();
-        let stored = if path == "head" { head_stored } else { stored };
-        if stem.contains("{}") {
-            for e in 0..shape[0] {
-                let name = format!("{}.weight", stem.replace("{}", &e.to_string()));
-                slices.push(Slice {
-                    name,
-                    shape: shape[1..].to_vec(),
-                    stored,
-                });
-            }
-            continue;
-        }
-        let name = if bare.iter().any(|b| stem.ends_with(b)) {
-            stem.clone()
-        } else {
-            format!("{stem}.weight")
-        };
-        slices.push(Slice {
-            name,
-            shape,
-            stored,
-        });
+    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
+        name.contains(".experts.").then(|| vec![2, 3])
     }
-    slices
 }
 
-fn check_head_mxfp8() {
-    let seg = |s: &str| PathSeg::Field(s.into());
-    let (head, embed, router) = ([seg("head")], [seg("embed")], [seg("moe"), seg("router")]);
-    let mut target = config(GLM_CONFIG, 1, 8).unwrap();
-    let r = rules(target.stack.layers, true, true);
-    let pins_for = |t: &tessera_engine::mla::Config, hs: Stored| {
-        let g = mtp_model::stepper::<RotatedMoe>(&mtp_model::config(t, true));
-        let off = MockOffer(mock_slices(&g, &r, Stored::BF16, hs));
-        let p = mtp_pins(&g, &off, &[&r]).unwrap();
-        (g, off, p)
-    };
-    let (_, _, np) = pins_for(&target, Stored::Form(&MXFP8));
-    assert_eq!(
-        (np.form(&head).name(), np.form(&embed).name()),
-        ("mxfp8", "bf16")
-    );
-    assert_eq!(pins_for(&target, Stored::BF16).2.form(&head).name(), "bf16");
-    target.stack.hidden = 512;
-    let (g_wide, wide_bf16, wp) = pins_for(&target, Stored::BF16);
-    assert_eq!(
-        (
-            wp.form(&head).name(),
-            wp.form(&embed).name(),
-            wp.form(&router).name()
-        ),
-        ("int4_g32", "bf16", "bf16")
-    );
-    let head_at = g_wide.weights.iter().position(|w| w.path == head).unwrap() as u32;
-    let s = Streamed {
-        graph: g_wide,
-        offer: Box::new(wide_bf16),
-        rules: r.clone(),
-        pins: wp,
-    };
-    let mw = crate::Weights::Streamed(Box::new(s));
-    let mut got_head = None;
-    mw.each_share(
-        |at| (at == head_at).then_some(tessera_engine::WeightShare::axis(0, 0, 32)),
-        |at, w| -> Result<(), Error> {
-            if at == head_at
-                && let Weight::Packed(f, b) = w
-            {
-                got_head = Some((f.name(), b.len()));
-            }
-            Ok(())
-        },
-    )
-    .unwrap();
-    let exp = 32 * named("int4_g32").unwrap().bytes(512);
-    assert_eq!(got_head, Some(("int4_g32", exp)));
-    target.stack.hidden = 256;
-    assert_eq!(
-        pins_for(&target, Stored::BF16).2.form(&head).name(),
-        "int4_g32"
-    );
-}
-
-/// Writes one minimal safetensors file with zero-filled tensors.
-fn write_st(path: &std::path::Path, entries: &[(&str, &str, &[usize])]) {
-    let bufs: Vec<Vec<u8>> = entries
-        .iter()
-        .map(|&(_, dt, sh)| {
-            let w = if dt == "F32" {
-                4
-            } else if dt == "F16" || dt == "BF16" {
-                2
-            } else {
-                1
-            };
-            vec![0u8; sh.iter().product::<usize>() * w]
-        })
-        .collect();
-    let specs: Vec<_> = entries
-        .iter()
-        .zip(&bufs)
-        .map(|(&(n, dt, sh), b)| (n, dt, sh, b.as_slice()))
-        .collect();
-    crate::names_test::write_safetensors(path, None, &specs);
+fn mock_slices(g: &tessera_engine::Graph, rules: &[crate::names::Rule], st: Stored) -> Vec<Slice> {
+    let bare = ["bias", ".su", ".sv", "signs_in", "signs_out"];
+    rule_slices(g, rules, st, |stem| bare.iter().any(|b| stem.ends_with(b)))
 }
 
 /// Checks MTP load diagnostics for absent layer and missing codes.
 fn check_missing_mtp() {
-    let dir = tessera_testkit::scratch(&format!("{}-mtp-diag", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("mtp-diag");
     let load_err = |d: &std::path::Path| {
         let ov = crate::Overrides::default();
         crate::mtp::load(d, ([1, 8], tessera_engine::Steps::Plain), &[], &ov, None)
@@ -173,12 +57,11 @@ fn check_missing_mtp() {
             .to_string()
     };
     std::fs::write(dir.join("config.json"), GLM_CONFIG).unwrap();
-    let zero = [
-        ("embed_tokens.weight", "F32", [64, 128].as_slice()),
-        ("norm.weight", "F32", [128].as_slice()),
-        ("lm_head.weight", "F32", [64, 128].as_slice()),
-    ];
-    write_st(&dir.join("dense/exlr8-vocab.safetensors"), &zero);
+    St::default()
+        .zeros("embed_tokens.weight", "F32", &[64, 128])
+        .zeros("norm.weight", "F32", &[128])
+        .zeros("lm_head.weight", "F32", &[64, 128])
+        .write(&dir.join("dense/exlr8-vocab.safetensors"));
     let absent = load_err(&dir);
     let dstr = dir.display().to_string();
     for want in [
@@ -191,28 +74,22 @@ fn check_missing_mtp() {
     }
     // Present MTP dense shard and expert index, missing expert codes.
     let target = config(GLM_CONFIG, 1, 8).unwrap();
-    let g = mtp_model::stepper::<Moe>(&mtp_model::config(&target, false));
-    let r = rules(78, false, false);
-    let dense: Vec<_> = mock_slices(&g, &r, Stored::F32, Stored::F32)
-        .into_iter()
-        .filter(|s| {
-            s.name.strip_prefix("model.layers.78.").is_some_and(|l| {
-                !l.starts_with("mlp.experts.") && !l.starts_with("mlp.shared_experts.")
-            })
-        })
-        .collect();
-    let refs: Vec<_> = dense
-        .iter()
-        .map(|s| (s.name.as_str(), "F32", s.shape.as_slice()))
-        .collect();
-    write_st(&dir.join("dense/exlr8-dense.safetensors"), &refs);
-    write_st(
-        &dir.join("experts/exlr8-layer-078.index.safetensors"),
-        &[
-            ("signs.in", "I8", &[128]),
-            ("k3.gate.svh", "F16", &[2, 128]),
-        ],
-    );
+    let g = mtp_model::headless_stepper::<Moe>(&mtp_model::config(&target, false));
+    let r = headless_rules(78, false, false, true);
+    let mut dense = St::default();
+    for s in mock_slices(&g, &r, Stored::F32) {
+        let Some(l) = s.name.strip_prefix("model.layers.78.") else {
+            continue;
+        };
+        if !l.starts_with("mlp.experts.") && !l.starts_with("mlp.shared_experts.") {
+            dense.zeros(&s.name, "F32", &s.shape);
+        }
+    }
+    dense.write(&dir.join("dense/exlr8-dense.safetensors"));
+    St::default()
+        .zeros("signs.in", "I8", &[128])
+        .zeros("k3.gate.svh", "F16", &[2, 128])
+        .write(&dir.join("experts/exlr8-layer-078.index.safetensors"));
     let err = load_err(&dir);
     for want in [
         "MTP layer 78",
@@ -223,7 +100,6 @@ fn check_missing_mtp() {
     ] {
         assert!(err.contains(want), "{err}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -233,11 +109,11 @@ fn mtp_names_resolve() {
     for (rot, idx) in [(true, true), (false, false)] {
         let mc = mtp_model::config(&target, idx);
         let g = match rot {
-            true => mtp_model::stepper::<RotatedMoe>(&mc),
-            false => mtp_model::stepper::<Moe>(&mc),
+            true => mtp_model::headless_stepper::<RotatedMoe>(&mc),
+            false => mtp_model::headless_stepper::<Moe>(&mc),
         };
-        let r = rules(layer, idx, rot);
-        let slices = mock_slices(&g, &r, Stored::F32, Stored::F32);
+        let r = headless_rules(layer, idx, rot, true);
+        let slices = mock_slices(&g, &r, Stored::F32);
         assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         assert_eq!(crate::family::mla::has_rotated_experts(&slices), rot);
         if rot {
@@ -253,7 +129,6 @@ fn mtp_names_resolve() {
             }
         }
     }
-    check_head_mxfp8();
     check_missing_mtp();
     check_qwen4_mtp();
 }
@@ -271,10 +146,12 @@ fn check_qwen4_mtp() {
             false => q4::mtp_stepper::<q4::Moe>(&moe_cfg),
         };
         let r = crate::family::qwen4_exp::mtp_rules(&moe_cfg, rot, lm, plural);
-        let slices = mock_slices(&g, &r, Stored::BF16, Stored::BF16);
+        let slices = mock_slices(&g, &r, Stored::BF16);
         assert_eq!(resolve(&g, &slices, &[&r]).unwrap().len(), g.weights.len());
         if !rot {
-            let pins = crate::mtp::qwen4_mtp_pins(&g, &MockOffer(slices), &[&r]).unwrap();
+            let off = MockOffer(slices);
+            let pins = crate::mtp::qwen4_mtp_pins(&g, &off, &[&r]).unwrap();
+            assert!(!pins.mixed.is_empty(), "MTP pins keep mixed widths");
             let f = |p: &[&str]| {
                 let segs: Vec<_> = p.iter().map(|s| PathSeg::Field((*s).into())).collect();
                 pins.form(&segs).name()
@@ -283,12 +160,36 @@ fn check_qwen4_mtp() {
                 (f(&["embed"]), f(&["moe", "router"]), f(&["fc_hidden"])),
                 ("bf16", "bf16", "mxfp8")
             );
+            let fc = [PathSeg::Field("fc_hidden".into())];
+            let fc_at = g.weights.iter().position(|w| w.path == fc).unwrap() as u32;
+            let s = Streamed {
+                graph: g,
+                offer: Box::new(off),
+                rules: r,
+                pins,
+            };
+            let mut got = None;
+            crate::Weights::Streamed(Box::new(s))
+                .each_share(
+                    |at| (at == fc_at).then_some(tessera_engine::WeightShare::axis(0, 0, 32)),
+                    |at, w| -> Result<(), Error> {
+                        if at == fc_at
+                            && let Weight::Packed(f, b) = w
+                        {
+                            got = Some((f.name(), b.len()));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let rows = 32 * named("mxfp8").unwrap().bytes(256);
+            assert_eq!(got, Some(("mxfp8", rows)));
         }
     }
     let mut dense_cfg = q4::mtp_config(&q4::Config::tiny());
     (dense_cfg.experts, dense_cfg.top_k) = (0, 0);
     let dg = q4::mtp_stepper::<q4::DenseMlp>(&dense_cfg);
     let dr = crate::family::qwen4_exp::mtp_rules(&dense_cfg, false, "model", false);
-    let ds = mock_slices(&dg, &dr, Stored::BF16, Stored::BF16);
+    let ds = mock_slices(&dg, &dr, Stored::BF16);
     assert_eq!(resolve(&dg, &ds, &[&dr]).unwrap().len(), dg.weights.len());
 }

@@ -5,6 +5,10 @@
       "takes": true
     },
     {
+      "flag": "--profile",
+      "takes": true
+    },
+    {
       "flag": "--model",
       "takes": true
     },
@@ -74,6 +78,14 @@
           "takes": true
         },
         {
+          "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--lora",
+          "takes": true
+        },
+        {
           "flag": "--kv-cache-tokens",
           "takes": true
         },
@@ -99,6 +111,10 @@
         },
         {
           "flag": "--default-thinking-budget",
+          "takes": true
+        },
+        {
+          "flag": "--sampling-defaults",
           "takes": true
         },
         {
@@ -155,10 +171,6 @@
         },
         {
           "flag": "--script",
-          "takes": true
-        },
-        {
-          "flag": "--lora",
           "takes": true
         },
         {
@@ -281,6 +293,48 @@
       "words": false,
       "commands": {}
     },
+    "recipe": {
+      "flags": [
+        {
+          "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--list",
+          "takes": false
+        },
+        {
+          "flag": "--backend",
+          "takes": true
+        },
+        {
+          "flag": "--arch",
+          "takes": true
+        },
+        {
+          "flag": "--device",
+          "takes": true
+        },
+        {
+          "flag": "--gpus",
+          "takes": true
+        },
+        {
+          "flag": "--vram-gib",
+          "takes": true
+        },
+        {
+          "flag": "--host-gib",
+          "takes": true
+        },
+        {
+          "flag": "--integrated",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "mcp": {
       "flags": [],
       "words": false,
@@ -352,6 +406,80 @@
       "words": false,
       "commands": {}
     },
+    "tune": {
+      "flags": [
+        {
+          "flag": "--script",
+          "takes": true
+        },
+        {
+          "flag": "--guest",
+          "takes": true
+        },
+        {
+          "flag": "--url",
+          "takes": true
+        },
+        {
+          "flag": "--profile-only",
+          "takes": false
+        },
+        {
+          "flag": "--target",
+          "takes": true
+        },
+        {
+          "flag": "--scope-rows",
+          "takes": false
+        },
+        {
+          "flag": "--guard",
+          "takes": true
+        },
+        {
+          "flag": "--probe-rules",
+          "takes": false
+        },
+        {
+          "flag": "--prompt-tokens",
+          "takes": true
+        },
+        {
+          "flag": "--tokens",
+          "takes": true
+        },
+        {
+          "flag": "--streams",
+          "takes": true
+        },
+        {
+          "flag": "--knobs",
+          "takes": true
+        },
+        {
+          "flag": "--max-trials",
+          "takes": true
+        },
+        {
+          "flag": "--no-abba",
+          "takes": false
+        },
+        {
+          "flag": "--output",
+          "takes": true
+        },
+        {
+          "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--arg",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "teleport": {
       "flags": [
         {
@@ -360,6 +488,10 @@
         },
         {
           "flag": "--root",
+          "takes": true
+        },
+        {
+          "flag": "--host",
           "takes": true
         }
       ],
@@ -420,10 +552,6 @@
             },
             {
               "flag": "--script",
-              "takes": true
-            },
-            {
-              "flag": "--lora",
               "takes": true
             },
             {

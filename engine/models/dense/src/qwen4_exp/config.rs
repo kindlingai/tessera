@@ -1,5 +1,6 @@
 //! Qwen4 configuration parsing and model presets.
 
+use super::kfly::KflyMeldConfig;
 use crate::qwen35::{
     KEY_DIM, KEY_HEADS, Mixing, Recurrent, VALUE_DIM, VALUE_HEADS, WINDOW, mrope_params, rope_or,
     rotary,
@@ -21,6 +22,7 @@ pub(super) const PLE_WINDOW: DimName = DimName::named("PleWindow");
 pub(super) const PLE_HIST: DimName = DimName::named("PleHist");
 pub(super) const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 pub(super) const INDEX_DIM: DimName = DimName::named("IndexDim");
+pub(super) const INDEX_BLOCK_DIM: DimName = DimName::named("IndexBlockDim");
 pub(super) const INDEX_NOPE: DimName = DimName::named("IndexNope");
 
 /// Layer PLE configuration.
@@ -70,6 +72,7 @@ pub struct Config {
     pub mrope_section: [u32; 3],
     pub mrope_interleaved: bool,
     pub multimodal: bool,
+    pub kfly_meld: Option<KflyMeldConfig>,
 }
 
 /// Layer types, accepting `indexed_attention` alongside full and linear.
@@ -281,6 +284,7 @@ impl Config {
             mrope_section,
             mrope_interleaved,
             multimodal: false,
+            kfly_meld: None,
         }
     }
 
@@ -433,6 +437,7 @@ impl Config {
             mrope_section: [11, 11, 10],
             mrope_interleaved: true,
             multimodal: false,
+            kfly_meld: None,
         }
     }
 
@@ -460,7 +465,11 @@ impl Config {
             own.extend([(ROPE, self.rotary), (NOPE, width - self.rotary)]);
         }
         if let Some(q) = self.qsa {
-            own.extend([(INDEX_HEADS, q.heads), (INDEX_DIM, q.head_dim)]);
+            own.extend([
+                (INDEX_HEADS, q.heads),
+                (INDEX_DIM, q.head_dim),
+                (INDEX_BLOCK_DIM, q.head_dim / q.compress),
+            ]);
             if self.rotary > 0 && self.rotary < q.head_dim {
                 own.push((INDEX_NOPE, q.head_dim - self.rotary));
             }

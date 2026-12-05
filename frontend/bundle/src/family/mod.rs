@@ -8,6 +8,7 @@ pub mod ernie55;
 mod ernie55_test;
 pub mod flux2;
 pub(crate) mod gemma4;
+pub mod glm53f;
 pub mod hy4;
 pub(crate) mod inkling2;
 pub mod kimi_k31;
@@ -125,4 +126,34 @@ pub(crate) fn vision_desc(
         image_token: qwen3_vl::image_token_id_from(ask.json, t.image_token),
         max_merged: (max_pixels / (factor * factor).max(1)).max(1),
     }))
+}
+
+const KFLY_MELD_SIDECARS: [&str; 2] = ["dense/kfly-meld.safetensors", "kfly-meld.safetensors"];
+
+pub(crate) type KflySidecar = (String, Vec<u64>, bool, Box<dyn tessera_checkpoint::Offer>);
+
+pub(crate) fn read_kfly_sidecar(
+    dir: &Path,
+    default_taps: &str,
+) -> Result<Option<KflySidecar>, Box<dyn Error + Send + Sync>> {
+    for rel in KFLY_MELD_SIDECARS {
+        let p = dir.join(rel);
+        if !p.is_file() {
+            continue;
+        }
+        let file = tessera_checkpoint::File::open(&p)?;
+        let mode = file
+            .meta("mode")
+            .ok_or("kfly-meld missing mode")?
+            .to_string();
+        let mut taps = Vec::new();
+        for tap in file.meta("tap_layers").unwrap_or(default_taps).split(',') {
+            let tap = tap.trim();
+            taps.push(tap.parse().map_err(|_| format!("kfly-meld tap {tap:?}"))?);
+        }
+        let head_lock = file.meta("head_lock") == Some("true");
+        let offer = tessera_checkpoint::open(&p, None)?;
+        return Ok(Some((mode, taps, head_lock, offer)));
+    }
+    Ok(None)
 }

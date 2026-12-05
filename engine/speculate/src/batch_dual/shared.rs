@@ -3,7 +3,9 @@ use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::mtp_draft::MtpDrafter;
 use crate::spec_len::{CostModel, SpecLen};
 use tessera_engine_hooks::adaptive::{BatchAdaptive, SlotRates};
-use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf, TapsIn, VerifyOut};
+use tessera_engine_hooks::{
+    Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf, TapsIn, VerifyOut,
+};
 
 /// Paged drafter peer synchronized with target kept KV growth.
 pub trait KeptPeer {
@@ -243,7 +245,7 @@ pub fn admit_dual_queue<T: Default>(
         }) else {
             break;
         };
-        out.push((core.pop_admitted(slot, 0), meta));
+        out.push((core.pop_admitted(slot, ExactAdopt::plain(slot, 0)), meta));
     }
     out
 }
@@ -263,7 +265,8 @@ pub fn step_verified_seq(
     last_lp: Option<&[f32]>,
 ) -> (usize, usize, bool) {
     let (old_start, old_anchor, prev_emitted) = (seq.start, seq.anchor, seq.emitted);
-    let (accepted, committed, done) = seq.apply_verify(k, off, out, core.max_ctx, &mut core.hash);
+    let (accepted, committed, done, _) =
+        seq.apply_verify(k, off, out, core.max_ctx, &mut core.hash);
     let fin = done.is_some() || (!ranked && seq.cancelled);
     let keep_n = 1 + if fin {
         (seq.emitted - prev_emitted).min(accepted)

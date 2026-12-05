@@ -68,7 +68,7 @@ fn decide(
 }
 
 /// A `TESSERA_BACKEND` value this build can use, if any.
-fn chosen(value: Option<&str>) -> Option<Pick> {
+pub fn chosen(value: Option<&str>) -> Option<Pick> {
     match value? {
         "host" => return Some(Pick::Host),
         "cpu" => return Some(Pick::Cpu),
@@ -427,6 +427,12 @@ fn mount_point(_path: &Path) -> bool {
 /// Whether this host boots Kindling OS.
 fn kindling_host() -> bool {
     mount_point(Path::new(Attic::KINDLING_MOUNT))
+}
+
+/// The current user's home directory, if set.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::home_dir()
 }
 
 /// Default carveout lender settings, honoring lender environment overrides.

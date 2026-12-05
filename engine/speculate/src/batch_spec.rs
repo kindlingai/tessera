@@ -7,17 +7,18 @@ use crate::mtp_draft::{MtpDrafter, MtpJob};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
-use tessera_engine_hooks::Kept;
-use tessera_engine_hooks::Sink;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
-    Error, Hooks, Reason, Request, Row, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VisualPrompt,
+    EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink, SlotSnaps,
+    TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt, spec_len::LoadDepth,
+    split_len,
 };
 use tessera_lower::Wants;
 
 pub(crate) mod admit;
 #[cfg(test)]
 mod admit_test;
+mod depth;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
@@ -36,7 +37,7 @@ pub use preempt::{notify_kept, queue_request};
 pub use wire::{RoundHost, drive_follow, drive_step};
 
 /// Boundary checkpoints and peak rows of a kept tail.
-pub(crate) type Snap = (Vec<(usize, u32)>, usize);
+pub(crate) type Snap = (Vec<(usize, u32)>, usize, usize);
 
 /// Shared target, slot pool, and prefix state for batched decoders.
 pub struct BatchCore<'a> {
@@ -133,8 +134,8 @@ impl<'a> BatchCore<'a> {
                 .spill_kv(self.kept.as_ref(), slot, &history, false);
         }
         match (&mut self.kept, exact) {
-            (Some(kept), Some((snaps, peak))) => {
-                kept.finish_exact_snaps(slot, history, snaps, peak)
+            (Some(kept), Some((snaps, drop, peak))) => {
+                kept.finish_exact_drop(slot, history, snaps, (drop, peak))
             }
             (Some(kept), None) => kept.finish(slot, history),
             (None, _) => self.free.push(slot),
@@ -183,12 +184,12 @@ impl<'a> BatchCore<'a> {
         pick(kept, front)
     }
 
-    pub(crate) fn pop_admitted(&mut self, slot: u32, skip: usize) -> Admitted {
+    pub(crate) fn pop_admitted(&mut self, slot: u32, adopt: ExactAdopt) -> Admitted {
         let (mut request, sink) = self.waiting.pop_front().expect("waiting request");
         request.sampling = request.sampling.seeded();
         Admitted {
             slot,
-            skip,
+            adopt,
             request,
             sink: Some(sink),
         }
@@ -225,7 +226,7 @@ impl<'a> BatchCore<'a> {
             mtp_valid: 0,
             sampler,
         };
-        let done = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
+        let (done, _) = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
         let ended = done.is_some() || (self.target.rank().is_none() && act.cancelled);
         (act, ended)
     }
@@ -253,23 +254,24 @@ impl<'a> BatchCore<'a> {
     }
 }
 
-/// Builds verify rows, spans, and sampling flag.
+/// Builds verify rows, spans, and how each row picks.
 pub fn verify_rows<T>(
     active: &[T],
     max_ctx: usize,
     seq_of: impl Fn(&T) -> &ActiveSeq,
-) -> (Vec<Row>, Vec<(usize, usize)>, bool) {
+) -> (Vec<Row>, Vec<(usize, usize)>, Vec<Pick>) {
     let mut rows = Vec::new();
     let mut spans = Vec::with_capacity(active.len());
-    let mut sampling = false;
+    let mut picks = Vec::new();
     for item in active {
         let seq = seq_of(item);
         let k = seq.drafts.len().min(seq.room(max_ctx));
         spans.push((rows.len(), k));
+        let drafts = &seq.drafts[..k];
+        picks.extend(Pick::of(&seq.request, &seq.sampler, drafts, rows.len()));
         seq.verify(&mut rows, k);
-        sampling |= !seq.request.fast_greedy();
     }
-    (rows, spans, sampling)
+    (rows, spans, picks)
 }
 
 pub(crate) use tessera_engine_hooks::prefill_len;
@@ -317,24 +319,30 @@ impl ActiveSeq {
         out: &mut VerifyOut,
         max_ctx: usize,
         hash: &mut u32,
-    ) -> (usize, Vec<u32>, Option<Reason>) {
-        let (accepted, bonus, lps) = match out {
-            VerifyOut::Ids(ids) => {
-                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[off..off + 1 + k]));
+    ) -> (usize, Vec<u32>, Option<Reason>, usize) {
+        let (accepted, bonus, lps) = match out.rows(off, !self.request.fast_greedy()) {
+            VerifyRows::Ids(ids) => {
+                let (a, b) = accept(&self.drafts[..k], Target::Ids(&ids[..1 + k]));
                 (a, b, Vec::new())
             }
-            VerifyOut::Logits(logits, vocab) => {
-                let (lo, hi) = (off * *vocab, (off + 1 + k) * *vocab);
-                self.sampler.verify_lps(
-                    &self.drafts[..k],
-                    &mut logits[lo..hi],
-                    *vocab,
-                    &[],
-                    0,
-                    self.request.logprobs,
-                )
+            VerifyRows::Drawn(drawn) => {
+                // The same uniforms the host verify draws.
+                let units: Vec<f32> = (0..=k).map(|_| self.sampler.unit()).collect();
+                let drawn: Option<Vec<_>> = drawn[..=k].iter().copied().collect();
+                let rows = drawn.expect("each verify row draws");
+                let (a, b) = accept(&self.drafts[..k], Target::Held(&rows, &units));
+                (a, b, Vec::new())
             }
+            VerifyRows::Logits(logits, vocab) => self.sampler.verify_lps(
+                &self.drafts[..k],
+                &mut logits[..(1 + k) * vocab],
+                vocab,
+                &[],
+                0,
+                self.request.logprobs,
+            ),
         };
+        self.drafts[..k].iter().for_each(|&d| fnv_u32(hash, d));
         fnv_u32(hash, accepted as u32);
         fnv_u32(hash, bonus);
         let commit = 1 + accepted;
@@ -344,17 +352,17 @@ impl ActiveSeq {
         self.start += commit;
         self.anchor = bonus;
         self.drafts.clear();
-        let done = self.commit_lps(&committed, &lps, max_ctx);
-        (accepted, committed, done)
+        let (done, sent) = self.commit_lps(&committed, &lps, max_ctx);
+        (accepted, committed, done, sent)
     }
 
-    /// Sends tokens with optional logprobs, returning any stop reason.
+    /// Sends tokens and logprobs, returning any stop and delivered count.
     pub(crate) fn commit_lps(
         &mut self,
         tokens: &[u32],
         lps: &[Option<TokenLogprob>],
         max_ctx: usize,
-    ) -> Option<Reason> {
+    ) -> (Option<Reason>, usize) {
         self.sampler.saw(tokens);
         commit_tokens(
             &self.request,
@@ -400,7 +408,7 @@ pub(crate) struct DraftJob {
 /// Newly admitted session synchronized across ranks.
 pub struct Admitted {
     pub slot: u32,
-    pub(crate) skip: usize,
+    pub(crate) adopt: ExactAdopt,
     pub request: Request,
     pub sink: Option<Sink>,
 }
@@ -432,9 +440,17 @@ pub struct BatchMtp<'a> {
     pub(crate) paused_prefill: VecDeque<PausedPrefill>,
     pub(crate) reuse: bool,
     pub(crate) mode: mode::Lone,
+    /// Recurrent state checkpoints per slot for exact reuse.
+    pub(crate) snaps: SlotSnaps,
+    pub(crate) load: Option<LoadDepth>,
 }
 
 impl<'a> BatchMtp<'a> {
+    /// Hash of anchors, drafts, and accept counts so far.
+    pub fn digest(&self) -> u32 {
+        self.core.hash
+    }
+
     pub(crate) fn init(
         target: &'a mut dyn Hooks,
         drafter: &'a mut MtpDrafter,
@@ -457,6 +473,9 @@ impl<'a> BatchMtp<'a> {
         Ok(Self {
             core: BatchCore::new(target, slots, max_ctx, true),
             drafter,
+            load: dual
+                .is_none()
+                .then(|| LoadDepth::new(LoadDepth::DEFAULT_PROBE)),
             dual,
             depth,
             spec_len,
@@ -466,13 +485,8 @@ impl<'a> BatchMtp<'a> {
             paused_prefill: VecDeque::new(),
             reuse: false,
             mode: mode::Lone::default(),
+            snaps: SlotSnaps::new(slots),
         })
-    }
-
-    /// Configures adaptive or fixed draft length selection.
-    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
-        self.spec_len = spec_len;
-        self
     }
 
     /// Sets spare KV rows kept before admitting another request.
@@ -572,6 +586,7 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             self.can_reuse(),
             self.core.target.lanes().is_some(),
         );
+        let exact = self.exact();
         while let Some((front_len, front_vis)) = self
             .core
             .waiting
@@ -599,12 +614,14 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
                 }
                 _ => front_len,
             };
-            let Some((slot, skip)) = self.core.admit_front((paged, busy, extra), |kept, req| {
-                crate::batch_dual::admit_one(kept, &req.tokens, can_reuse && req.visual.is_none())
+            let Some((slot, adopt)) = self.core.admit_front((paged, busy, extra), |kept, req| {
+                let reuse = can_reuse && req.visual.is_none();
+                kept.admit_mtp(&req.tokens, reuse, exact)
+                    .map(|a| (a.slot, a))
             }) else {
                 break;
             };
-            out.push(self.core.pop_admitted(slot, skip));
+            out.push(self.core.pop_admitted(slot, adopt));
         }
         out
     }
@@ -613,13 +630,14 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
             self.retire_slot(s.slot, s.history, s.mtp_valid);
         }
     }
+    fn load(&mut self) -> Option<&mut LoadDepth> {
+        self.load.as_mut()
+    }
     fn take_timing(&mut self) -> Option<(u32, f64)> {
-        self.dual.as_mut().and_then(|p| p.pending_timing.take())
+        self.take_round_ms()
     }
     fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
-        if let (Some(peer), Some((rows, ms))) = (self.dual.as_mut(), timing) {
-            peer.adaptive.observe_step(rows as usize, ms);
-        }
+        self.fold_round_ms(timing);
     }
     fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
         self.exec_round(admitted, follower)
@@ -629,8 +647,13 @@ impl<'a> RoundHost<'a> for BatchMtp<'a> {
 impl BatchMtp<'_> {
     pub(crate) fn can_reuse(&self) -> bool {
         self.reuse
-            && !self.core.target.stateful()
+            && (!self.core.target.stateful() || self.dual.is_none())
             && (self.core.target.lanes().is_none() || self.drafter.lanes().is_some())
+    }
+
+    /// Whether finished slots keep exact recurrent tails and checkpoints.
+    pub(crate) fn exact(&self) -> bool {
+        self.can_reuse() && self.core.target.stateful()
     }
 
     fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
@@ -644,19 +667,20 @@ impl BatchMtp<'_> {
             let solo_admit = self.dual.is_some()
                 && !self.can_batch_dflash()
                 && self.mode.solo(self.flight(), admitted.len());
-            let can_reuse = self.can_reuse();
+            let (can_reuse, exact) = (self.can_reuse(), self.exact());
             for mut item in admitted {
                 let item_reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
                 if follower && let Some(kept) = &mut self.core.kept {
-                    let Some((slot, _)) =
-                        crate::batch_dual::admit_one(kept, &item.request.tokens, item_reuse)
-                    else {
-                        return Err(Error::RowPlace);
-                    };
-                    debug_assert_eq!(slot, item.slot);
+                    let adopt = kept.admit_mtp(&item.request.tokens, item_reuse, exact);
+                    item.adopt = adopt.ok_or(Error::RowPlace)?;
+                    debug_assert_eq!(item.adopt.slot, item.slot);
                 }
+                let tokens = &item.request.tokens;
                 let skip =
-                    self.restore_store_mtp(item.slot, &item.request.tokens, item.skip, item_reuse)?;
+                    self.restore_store_mtp(item.slot, tokens, item.adopt.skip, item_reuse)?;
+                let adopt = std::mem::take(&mut item.adopt);
+                self.snaps
+                    .adopt(self.core.target, item.slot, adopt, &tokens[..skip])?;
                 notify_kept(&mut item.sink, skip);
                 let n = item.request.tokens.len();
                 let win = solo_admit
@@ -718,7 +742,9 @@ impl BatchMtp<'_> {
         }
         let n = seq.request.tokens.len();
         let pos0 = seq.pos;
+        let split = usize::from(self.exact()) * EXACT_TAIL_SPLIT;
         let len = prefill_len(n, pos0, self.core.prefill_chunk, seq.request.fast_greedy());
+        let len = split_len(n, pos0, len, split);
         let dual_widths = self.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         let chunk = &seq.request.tokens[pos0..pos0 + len];
@@ -794,6 +820,9 @@ impl BatchMtp<'_> {
                     true,
                 )?;
                 seq.mtp_valid = pos0 + len;
+                let on = self.exact();
+                self.snaps
+                    .save(on, self.core.target, seq.slot, (pos0 + len, n))?;
             }
             seq.pos = pos0 + len;
             self.prefilling.push_front(seq);
@@ -807,15 +836,17 @@ impl BatchMtp<'_> {
             seq.mtp_valid,
             true,
         )?;
+        let mut shifted = act.request.tokens[pos0 + 1..].to_vec();
+        shifted.push(act.anchor);
         if ended {
+            self.write_final(&mut act, pos0, &shifted, &taps)?;
             self.retire_slot(act.slot, act.history, act.mtp_valid);
             return Ok(());
         }
+        self.snaps
+            .save(self.exact(), self.core.target, act.slot, (n, n))?;
         act.spec = self.spec_len.fresh();
         act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
-        let mut shifted = Vec::with_capacity(len);
-        shifted.extend_from_slice(&act.request.tokens[pos0 + 1..]);
-        shifted.push(act.anchor);
         if seq.solo_mode {
             let (dt, mt) = self.split_dual_taps(taps, len)?;
             let skip = seq.drop_before.saturating_sub(pos0);
@@ -839,27 +870,30 @@ impl BatchMtp<'_> {
     }
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
-        let (rows, spans, sampling) = loop {
-            let (rows, spans, sampling) = verify_rows(&self.active, self.core.max_ctx, |s| s);
+        let mark = self.mark();
+        let (rows, spans, picks) = loop {
+            let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
             match self.ensure_pages(&rows) {
-                Ok(()) => break (rows, spans, sampling),
+                Ok(()) => break (rows, spans, picks),
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt_other(false) => {
                     continue;
                 }
                 Err(e) => return Err(e),
             }
         };
-        let s_count = self.active.len();
-        let peek = self.core.target.stateful() && spans.iter().any(|&(_, k)| k > 0);
-        let (mut out, raw_taps) = self.step_verify_batch(&rows, sampling, peek)?;
+        let (s_count, held) = (self.active.len(), self.load_on());
+        let drafted = spans.iter().any(|&(_, k)| k > 0);
+        let peek = self.exact() || (self.core.target.stateful() && drafted);
+        let (mut out, raw_taps) = self.step_verify_batch(&rows, &picks, peek)?;
         let dual_info = self.dual.as_ref().map(|p| (p.d_width, p.block));
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DraftJob> = Vec::with_capacity(s_count);
         let mut finished: Vec<bool> = vec![false; s_count];
         let mut keep = vec![false; rows.len()];
+        let mut ends = Vec::new();
         for (i, &(off, k)) in spans.iter().enumerate() {
             let (old_start, prev_emitted) = (self.active[i].start as u32, self.active[i].emitted);
-            let (accepted, committed, done) = self.active[i].apply_verify(
+            let (accepted, mut committed, done, sent) = self.active[i].apply_verify(
                 k,
                 off,
                 &mut out,
@@ -869,20 +903,20 @@ impl BatchMtp<'_> {
             let seq = &mut self.active[i];
             if k > 0 {
                 let lp = (!seq.draft_lps.is_empty()).then_some(seq.draft_lps.as_slice());
-                seq.spec.observe(k, accepted, lp);
+                seq.spec.observe_held(k, accepted, lp, held);
                 seq.draft_lps.clear();
             }
             seq.draft_vocab.observe(&committed);
             let fin = done.is_some() || (!ranked && seq.cancelled);
-            let keep_n = if fin {
-                1 + (seq.emitted - prev_emitted).min(accepted)
-            } else {
-                1 + accepted
-            };
+            let floor = usize::from(!peek).max(usize::from(ranked) * (seq.emitted - prev_emitted));
+            let keep_n = if fin { sent.max(floor) } else { 1 + accepted };
             keep[off..off + keep_n].fill(true);
             seq.history.extend_from_slice(&committed);
             if fin {
                 finished[i] = true;
+                seq.history.truncate(old_start as usize + keep_n + 1);
+                committed.truncate(keep_n);
+                ends.push((i, off, old_start, committed));
                 continue;
             }
             let avail = self.depth.min(seq.room(self.core.max_ctx));
@@ -896,16 +930,20 @@ impl BatchMtp<'_> {
                     tap_row_off: off,
                     avail,
                 });
+            } else {
+                ends.push((i, off, old_start, committed));
             }
         }
         if peek {
             self.core.target.commit_rows(&keep)?;
         }
+        self.write_ends(ends, &raw_taps)?;
         let survivors = finished.iter().filter(|&&f| !f).count();
         let flight = mode::Flight {
             active: survivors,
             prefilling: self.prefilling.len(),
         };
+        let chain_n = self.chain_for(&jobs);
         let promote = jobs.len() == 1
             && dual_info.is_some_and(|(_, block)| {
                 let seq = &self.active[jobs[0].active_idx];
@@ -939,7 +977,6 @@ impl BatchMtp<'_> {
                     );
                 }
             }
-            let chain_n = jobs.iter().map(|j| j.avail).min().unwrap_or(0);
             self.apply_batch_mtp(&jobs, &raw_taps, chain_n, false, |j| {
                 (
                     j.active_idx,
@@ -953,6 +990,7 @@ impl BatchMtp<'_> {
                 )
             })?;
         }
+        self.time_round(mark, &spans, chain_n, &jobs);
         for seq in retire_finished(&mut self.active, &finished) {
             self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
         }

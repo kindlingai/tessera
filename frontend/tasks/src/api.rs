@@ -19,6 +19,16 @@ pub struct Info {
 pub trait Tokens: Send + Sync {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error>;
     fn decode(&self, ids: &[u32]) -> String;
+
+    /// Ids of a prompt the chat template rendered.
+    fn encode_chat(&self, prompt: &str) -> Result<Vec<u32>, Error> {
+        self.encode(prompt)
+    }
+
+    /// Ids of `text` as message data, like an answer.
+    fn encode_data(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.encode(text)
+    }
 }
 
 /// Messages to one prompt, in the model's chat layout.
@@ -63,6 +73,16 @@ pub trait Chat: Send + Sync {
 
     fn response(&self) -> Option<&ResponseParser> {
         None
+    }
+
+    /// `text` marked as message data for the prompt.
+    fn data(&self, text: &str) -> Result<String, Error> {
+        Ok(text.into())
+    }
+
+    /// Whether rendering marks message data.
+    fn marks_data(&self) -> bool {
+        false
     }
 }
 
@@ -446,6 +466,15 @@ pub trait Tune: Send + Sync {
     ) -> Result<serde_json::Value, String>;
 }
 
+/// The model's own values for unset request knobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i64>,
+    pub min_p: Option<f32>,
+}
+
 /// A loaded model: each trait it serves.
 pub struct Model {
     pub info: Info,
@@ -455,6 +484,8 @@ pub struct Model {
     pub default_effort: Option<String>,
     /// The served `--default-thinking-budget`.
     pub default_thinking_budget: Option<u32>,
+    /// The model's own values under `--sampling-defaults model`.
+    pub default_sampling: SamplingDefaults,
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,

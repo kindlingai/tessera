@@ -32,7 +32,13 @@ fn probe(json: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
         return false;
     };
-    if v["model_type"].as_str() == Some("ernie5_5_moe") || v.get("compress_ratios").is_some() {
+    if matches!(
+        v["model_type"].as_str(),
+        Some(
+            "ernie5_5_moe" | "glm5_next" | "glm5_next_text" | "hy_v4" | "hy_v4_vl" | "hy_v4_flash"
+        )
+    ) || v.get("compress_ratios").is_some()
+    {
         return false;
     }
     config(json, 1, 1).is_ok()

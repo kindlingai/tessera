@@ -2,9 +2,10 @@
 
 use crate::decode::kept_mode;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
-use tessera_graph::{Mask, Op, Order};
+use tessera_graph::{DimName, Mask, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{self, Layout};
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape,
     Source, Step, T, Term, Tree, load_key,
@@ -377,8 +378,8 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if rows_n == 0 {
         return None;
     }
-    let target = tessera_lower::module::Target {
-        rows: rows_n as u64,
+    let target = Target {
+        rows: tree.size(DimName::Rows).unwrap_or(rows_n as u64),
         chip: &tree.chip,
     };
     let tune = Tune::at(&tree.knobs, target);
@@ -469,7 +470,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         kv_form,
         entry,
     };
-    // Absorb private QSA while keeping index cache appends live.
+    // Absorb private uncached QSA while keeping appends live.
     let mut reads = vec![
         Read::Node(q),
         Read::Node(k),
@@ -478,7 +479,11 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         Read::Node(positions),
         Read::Node(sinks),
     ];
-    if !tree.root(ids) && tree.leaf(qsa_node.args[2]) && qsa_op.mrope.is_none() {
+    if qsa_op.block_cache.is_none()
+        && !tree.root(ids)
+        && tree.leaf(qsa_node.args[2])
+        && qsa_op.mrope.is_none()
+    {
         reads.push(Read::Node(qsa_node.args[0]));
         reads.push(Read::Node(qsa_node.args[1]));
     } else {
