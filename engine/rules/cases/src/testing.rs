@@ -14,7 +14,6 @@ use tessera_run_device::testing::runs;
 /// Cases that share one signature, so one may dominate another.
 #[derive(Debug)]
 pub struct Group {
-    pub signature: String,
     /// The signature as one short line.
     pub short: String,
     pub cases: Vec<String>,
@@ -187,8 +186,7 @@ fn groups(cases: &[Case]) -> Vec<Group> {
         let kind = format!("{:?}", case.graph);
         let kind = kind.split('(').next().expect("a graph name");
         let short = format!("{kind} {} on {}", case.want.short(), case.arch());
-        let group = by_sig.entry(sig.clone()).or_insert_with(|| Group {
-            signature: sig,
+        let group = by_sig.entry(sig).or_insert_with(|| Group {
             short,
             cases: Vec::new(),
         });
