@@ -14,6 +14,8 @@ pub mod paging;
 #[cfg(test)]
 mod paging_test;
 mod plan;
+#[cfg(test)]
+mod plan_test;
 
 pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
 pub use body::{GUESS, small, source};

@@ -770,13 +770,26 @@ impl<'a> Tree<'a> {
     }
 
     /// Bytes of every weight the tree reads.
-    pub fn weight_bytes(&self) -> usize {
+    pub fn weight_bytes(&self, pins: &Pins) -> usize {
         let weight = |t: &T| self.leaf(*t) && self.weighed(*t);
         (0..self.len() as u32)
             .map(T)
             .filter(weight)
-            .map(|t| self.bytes(t))
+            .map(|t| self.weight_span(t, pins))
             .sum()
+    }
+
+    /// A weight's bytes, at its exact span when mixed.
+    pub fn weight_span(&self, t: T, pins: &Pins) -> usize {
+        let node = self.node(t);
+        let exact = match node.term {
+            Term::Leaf(Home::Weight(w)) => {
+                let path = tessera_graph::PathSeg::dotted(&self.g.weights[w as usize].path);
+                pins.mixed_bytes(&path, self.share(t), &node.shape)
+            }
+            _ => None,
+        };
+        exact.unwrap_or_else(|| self.bytes(t))
     }
 
     /// Whether `t` mutates kept rows or fixed state.

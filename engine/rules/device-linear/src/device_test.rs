@@ -594,15 +594,11 @@ fn norm_mxfp8_device(knobs: Knobs) -> Device {
 
 #[test]
 fn mxfp8_edges_skip_prep() {
-    let g = norm_mxfp8_graph(128);
-    let ns = step_names(&g, 128, &norm_mxfp8_device(Knobs::default()));
-    let no_cast = !ns
-        .iter()
-        .any(|n| n.contains("widen") || n.contains("narrow"));
-    assert!(
-        ns.contains(&"fast_norm_mxfp8") && !ns.contains(&"fast_mm_mxfp8_prep") && no_cast,
-        "{ns:?}"
-    );
+    let dev = norm_mxfp8_device(Knobs::default());
+    let ns = step_names(&norm_mxfp8_graph(128), 64, &dev);
+    let cast = |n: &&str| n.contains("widen") || n.contains("narrow");
+    let prep = ns.contains(&"fast_mm_mxfp8_prep") || !ns.contains(&"fast_norm_mxfp8");
+    assert!(!ns.iter().any(cast) && !prep, "{ns:?}");
 }
 
 #[test]
