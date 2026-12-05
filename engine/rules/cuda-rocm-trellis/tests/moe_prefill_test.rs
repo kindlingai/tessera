@@ -402,6 +402,25 @@ fn pf_cuda_parity() {
         assert_parity(fname, &got, &want, 0.998);
     }
 
+    // Fixed-order mixes repeat bit for bit.
+    for knob in ["pick_rows=1", "pick_rows=2"] {
+        let knobs = [knob];
+        let case = || PfCase {
+            spec,
+            fname: "trellis_k3_pmcgx",
+            rows,
+            knobs: &knobs,
+            picks: picks.clone(),
+            wts: wts.clone(),
+            x_in: None,
+            seed: 0x0DE7_0001,
+        };
+        let (a, want) = run_case(&ctx, case());
+        let (b, _) = run_case(&ctx, case());
+        assert_parity(knob, &a, &want, 0.998);
+        assert_eq!(a, b, "{knob}");
+    }
+
     let cap_spec = MoeSpec {
         softcap: Some(8.0),
         bf16_io: false,

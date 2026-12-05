@@ -6,9 +6,12 @@ use super::{
 };
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
+use tessera_kernels::mean::Mean;
 use tessera_linear::io::x_accepts;
-use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::{
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
+};
 
 const MOE_PREFILL: &str = include_str!("moe_prefill.cu");
 const PF_BM: usize = 64;
@@ -33,6 +36,8 @@ const PF_HAS_SIGNS_OUT: u32 = 1 << 0;
 const PF_SIGNS_OUT_BF16: u32 = 1 << 1;
 const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_W_BF16: u32 = 1 << 3;
+const PF_ROWS: u32 = 1 << 4;
+const PF_ROWS_BF16: u32 = 1 << 5;
 const PF_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
@@ -46,6 +51,7 @@ tessera_lower::knob_table! {
     prep_min_blocks, knob 1..=16, unset;
     fc1_min_blocks, knob 1..=8, unset;
     down_min_blocks, knob 1..=8, unset;
+    pick_rows, knob 0..=2, unset;
 }
 
 fn sm120(chip: &str) -> bool {
@@ -429,11 +435,11 @@ fn down_source(k: &PfDown) -> Source {
     moe_prefill_source_with(entry, defs)
 }
 
-/// Fused prefill down projection and Mix scatter-add.
+/// Fused prefill down: Mix scatter-add, or one row per pick.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "picked_trellis_pf_down",
-    order = Order::Any,
+    order = if (self.flags & PF_ROWS) != 0 { Order::PerConfig } else { Order::Any },
     source = down_source(self),
     launches = down_launches,
     load = down_load,
@@ -452,7 +458,7 @@ fn down_source(k: &PfDown) -> Source {
     )),
     needs = pf_needs(self.mx8, down_entry(self).2),
     accepts = down_accepts,
-    emits = f32_only,
+    emits = down_emits,
     sizes = [self.rows, self.out_dim, self.ffn],
     work = self.rows * self.out_dim * self.ffn,
     unproven,
@@ -488,6 +494,13 @@ fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+fn down_emits(k: &PfDown, form: &dyn Stored) -> bool {
+    match (k.flags & PF_ROWS_BF16) != 0 {
+        true => form.name() == "bf16",
+        false => f32_only(k, form),
+    }
+}
+
 fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
     let sg_slot = if (k.flags & PF_HAS_SIGNS_OUT) != 0 {
         5
@@ -514,14 +527,18 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
             Arg::value(&flags),
         ]
     };
-    crate::moe_decode::down_two_phase(
+    let mut launches = crate::moe_decode::down_two_phase(
         k.rows / k.k_top,
         k.out_dim,
         max_tiles(k.rows, k.count, PF_BM),
         k.dual_ob,
         args_with(k.flags | PF_ZERO_PHASE),
         args_with(k.flags),
-    )
+    );
+    if (k.flags & PF_ROWS) != 0 {
+        launches.remove(0);
+    }
+    launches
 }
 
 fn down_load(k: &PfDown, _: usize) -> Option<Load> {
@@ -539,10 +556,13 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     if (k.flags & PF_HAS_SIGNS_OUT) != 0 {
         reads.push((bpe(PF_SIGNS_OUT_BF16) * k.out_dim) as f64);
     }
-    let out_rows = k.rows / k.k_top;
+    let written = match (k.flags & PF_ROWS) != 0 {
+        true => bpe(PF_ROWS_BF16) * k.rows * k.out_dim,
+        false => 4 * (k.rows / k.k_top) * k.out_dim,
+    };
     let mut load = Load {
         reads,
-        written: (4 * out_rows * k.out_dim) as f64,
+        written: written as f64,
         threads: across * tiles * THREADS,
         group: THREADS,
         trips: (k.ffn / BLOCK) as f64,
@@ -617,8 +637,16 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_step_reads.push(Read::Node(m.down_reads[5]));
     }
 
-    let out_len = m.rows * m.out_dim;
     let out_bf16 = tree.node(at).form.name() == "bf16";
+    // `pick_rows`: 1 sums f32 rows in order, 2 BF16 rows.
+    let rows = tune.pick_rows().unwrap_or(0);
+    if rows > 0 {
+        down_flags |= PF_ROWS | if rows == 2 { PF_ROWS_BF16 } else { 0 };
+    }
+    let out_len = match rows {
+        0 => m.rows * m.out_dim,
+        _ => m.total_rows * m.out_dim,
+    };
     let mut drafts = vec![
         group_draft(&m.down, m.down_reads[2], PF_BM),
         Draft::new(
@@ -683,7 +711,27 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             out_len,
         ),
     ];
-    if out_bf16 {
+    if rows > 0 {
+        let x = tree.node(tree.node(at).args[0]);
+        let outer = match &x.extents[..x.extents.len() - 2] {
+            [one] => *one,
+            _ => Extent::Fixed(m.rows),
+        };
+        let form = |bf16: bool| if bf16 { BF16_FORM } else { F32_FORM };
+        let mean = Mean {
+            outer,
+            count: Extent::Fixed(m.k_top),
+            count_b: 0,
+            inner: m.out_dim,
+            weighted: true,
+            joined: false,
+            x_form: form(rows == 2),
+            w_form: form(tree.node(m.w_t).form.name() == "bf16"),
+            out_form: form(out_bf16),
+        };
+        let reads = [Read::Draft(3), Read::Draft(3), Read::Node(m.w_t)];
+        drafts.push(Draft::new(mean, reads, m.rows * m.out_dim));
+    } else if out_bf16 {
         drafts.push(Draft::new(
             PtrCastBf16 { len: out_len },
             [Read::Draft(3)],

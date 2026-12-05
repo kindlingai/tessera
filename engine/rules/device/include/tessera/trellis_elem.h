@@ -100,6 +100,25 @@ static __device__ __forceinline__ void load_e4_as(const void* p, u64 off, bool b
     else load_e4(reinterpret_cast<const float*>(p) + off, v);
 }
 
+// Stores four values at element `off`, as BF16 or f32.
+static __device__ __forceinline__ void store_e4_as(void* p, u64 off, bool bf16, const float v[4]) {
+    if (bf16) {
+        *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(p) + off) =
+            make_uint2(prim::to_bf16x2(v[0], v[1]), prim::to_bf16x2(v[2], v[3]));
+    } else {
+        *reinterpret_cast<float4*>(reinterpret_cast<float*>(p) + off) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
+// Zeroes columns `col0..col0 + cols` of rows `rids[0..nr]`, block-wide.
+static __device__ __forceinline__ void zero_rows(
+    void* p, const u32* rids, u32 nr, u64 n, u32 col0, u32 cols, bool bf16) {
+    const float z[4] = {};
+    for (u32 i = threadIdx.x, q = cols >> 2u; i < nr * q; i += blockDim.x) {
+        store_e4_as(p, u64(rids[i / q]) * n + col0 + (i % q) * 4u, bf16, z);
+    }
+}
+
 // Streaming global store of four words.
 static __device__ __forceinline__ void store_cs_v4(uint4* dst, uint4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700

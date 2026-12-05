@@ -809,7 +809,9 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
 
 /// Matches MXFP8 large-tile picked trellis prefill and fused MoE + Mix.
 fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if let Some(mx) = match_mix(tree, at)
+    let fixed = crate::moe_prefill::PrefillMoeTune::of(&tree.knobs).pick_rows();
+    if fixed.is_none()
+        && let Some(mx) = match_mix(tree, at)
         && let Some(fused) = try_fuse_moe_prefill(tree, mx.down_at, Some(&mx))
     {
         return Some(fused);
