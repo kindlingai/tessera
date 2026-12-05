@@ -81,10 +81,17 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[20], const u32 (*sx_st)[16], cons
 }
 template <u32 NI, u32 QN, u32 PAR, u16 BB0, u16 BB1>
 TESSERA_FN void cmx_compute_k64(const u32 (*sw_st)[20], const u32 (*sx_st)[16], const u32* sxs, u32 s, const CmxIdx& idx, float acc[NI][QN * 2u][4]) {
+#if defined(CMX_PLANAR)
+    // MXFP8P: 64 codes, then the scale chunk from byte 64.
+    u32 sc = 64u + ((s & 7u) << 1u);
+    cmx_run_k32<NI, QN, 0u, 0u, BB0>(sw_st, sx_st, sxs, 0u, sc, idx, acc);
+    cmx_run_k32<NI, QN, 0u, 2u, BB1>(sw_st, sx_st, sxs, 8u, sc + 1u, idx, acc);
+#else
     u32 rem = (((s & 7u) << 1u) + idx.odd_g) & 15u, w0 = rem >> 2u;
     constexpr u32 SH0 = (PAR == 0u) ? 8u : 24u, SH1 = (PAR == 0u) ? 16u : 0u, W1_ADD = (PAR == 0u) ? 8u : 9u;
     cmx_run_k32<NI, QN, SH0, 0u, BB0>(sw_st, sx_st, sxs, w0, rem, idx, acc);
     cmx_run_k32<NI, QN, SH1, 2u, BB1>(sw_st, sx_st, sxs, w0 + W1_ADD, rem + 33u, idx, acc);
+#endif
 }
 struct CmxSrc { const u8* __restrict__ xq; const u8* __restrict__ w; u32 m, n, k, r0, n0; u64 row_bytes; };
 TESSERA_FN CmxSrc cmx_make_src(const float* __restrict__ xpre, const u8* __restrict__ w, u32 m, u32 n, u32 k, u32 r0, u32 n0) {
@@ -102,13 +109,23 @@ TESSERA_FN CmxWCopy cmx_make_wcopy(const CmxSrc& src, u32 tid) {
 }
 template <bool FULL>
 TESSERA_FN void cmx_cp_w1(u32 (*sw_st)[20], const CmxSrc& src, u32 wr, u32 wc, u64 s_off, bool ok) {
+#if defined(CMX_PLANAR)
+    // `s_off` is the step. Chunk 4 holds its scales.
+    u64 row = u64(src.n0 + wr), sc = 128ull + u64(src.n) * src.k + row * (src.k >> 5u);
+    u64 a = (wc < 4u) ? (128ull + row * src.k + (s_off << 6u)) : (sc + ((s_off << 1u) & ~15ull) - 64ull);
+#else
     u64 a = (u64(src.n0 + wr) * src.row_bytes + s_off) & ~15ull;
+#endif
     if constexpr (FULL) cmx_cp16_full(&sw_st[wr][wc << 2u], src.w + a + (wc << 4u));
     else matmul::cp16(&sw_st[wr][wc << 2u], src.w + a + (wc << 4u), ok);
 }
 template <u32 THREADS, bool FULL>
 TESSERA_FN void cmx_copy_w(u32 (*sw_st)[20], const CmxSrc& src, const CmxWCopy& cp, u32 tid, u32 s) {
+#if defined(CMX_PLANAR)
+    u64 s_off = s;
+#else
     u64 s_off = u64(s) * 66ull;
+#endif
     cmx_cp_w1<FULL>(sw_st, src, cp.wrc & 127u, (cp.wrc >> 7u) & 7u, s_off, (cp.okm & 1u) != 0u);
     if constexpr (THREADS == 256u) {
         cmx_cp_w1<FULL>(sw_st, src, (cp.wrc >> 10u) & 127u, (cp.wrc >> 17u) & 7u, s_off, (cp.okm & 2u) != 0u);

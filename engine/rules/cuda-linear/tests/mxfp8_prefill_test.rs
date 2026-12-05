@@ -422,38 +422,67 @@ fn mxfp8_bf16_declines_fusion() {
     }
 }
 
-fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &str)) {
+type Case<'a> = (bool, bool, usize, usize, usize, &'a str, &'a str);
+
+/// Weight, input and residual draws for one prefill case.
+fn case_data(c: Case) -> (Tensor, Vec<f32>, Vec<f32>) {
+    let (_, _, m, n, k, _, _) = c;
+    let mx8 = named("mxfp8").unwrap();
+    let mut rng = Noise(0x5EED_0000 + (m as u64) * 31 + (n as u64) * 7 + k as u64);
+    let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, mx8);
+    let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
+    let r_raw: Vec<f32> = (0..m * n).map(|_| rng.draw() * 0.5).collect();
+    (w_t, x_raw, r_raw)
+}
+
+/// Step kernels and output of case `c` under weight `form`.
+fn prefill_out(s: &Settings, c: Case, form: &str) -> (Vec<&'static str>, Vec<f32>) {
     let (bf16, add, m, n, k, rule, tail) = c;
-    let (mx8, act) = (
-        named("mxfp8").unwrap(),
-        if bf16 { BF16_FORM } else { F32_FORM },
-    );
+    let act = if bf16 { BF16_FORM } else { F32_FORM };
     let g = mm_graph(
         n as u64,
         k as u64,
         add,
         if bf16 { DType::Bf16 } else { DType::F32 },
     );
+    let pins = pins_mx8(act, act).pin("w", named(form).unwrap());
     let dev = Device::guess(s)
-        .pinned(pins_mx8(act, act))
+        .pinned(pins)
         .with_compute(Compute::Bf16)
         .favoring(rule);
     let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower");
-    assert_eq!(plan.steps[0].kernel.name(), "cuda_mm_mxfp8_prep");
-    assert_eq!(plan.steps.last().unwrap().kernel.name(), tail);
-    let mut rng = Noise(0x5EED_0000 + (m as u64) * 31 + (n as u64) * 7 + k as u64);
-    let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, mx8);
-    let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
-    let r_raw: Vec<f32> = (0..m * n).map(|_| rng.draw() * 0.5).collect();
-    let ref_g = mm_graph(n as u64, k as u64, add, DType::F32);
-    let mut ref_in = vec![Tensor::f32(vec![m, k], act.roundtrip(&x_raw))];
+    let step_names = names(&plan);
+    assert_eq!(step_names[0], "cuda_mm_mxfp8_prep");
+    assert_eq!(step_names.last().copied(), Some(tail));
+    let planar = plan
+        .steps
+        .iter()
+        .any(|st| step_text(st).contains("CMX_PLANAR 1"));
+    assert_eq!(planar, form == "mxfp8p", "{c:?}");
+    let (w_t, x_raw, r_raw) = case_data(c);
     let mut ins = vec![act_in(vec![m, k], &x_raw, bf16)];
     if add {
-        ref_in.push(Tensor::f32(vec![m, n], act.roundtrip(&r_raw)));
         ins.push(act_in(vec![m, n], &r_raw, bf16));
     }
+    (step_names, gpu_out(plan, s, &[&w_t], &ins))
+}
+
+fn cuda_mx8() -> Option<Settings> {
+    let s = cuda_settings()?;
+    Device::guess(&s).platform.mxfp8_tile().map(|_| s)
+}
+
+fn run_prefill_case(s: &Settings, c: Case) {
+    let (bf16, add, m, n, k, _, _) = c;
+    let act = if bf16 { BF16_FORM } else { F32_FORM };
+    let (w_t, x_raw, r_raw) = case_data(c);
+    let ref_g = mm_graph(n as u64, k as u64, add, DType::F32);
+    let mut ref_in = vec![Tensor::f32(vec![m, k], act.roundtrip(&x_raw))];
+    if add {
+        ref_in.push(Tensor::f32(vec![m, n], act.roundtrip(&r_raw)));
+    }
     let want = ref_out(&ref_g, std::slice::from_ref(&w_t), &ref_in);
-    let got = gpu_out(plan, s, &[&w_t], &ins);
+    let got = prefill_out(s, c, "mxfp8").1;
     assert_close(&want, &got, 0.998, 2.0, &format!("{c:?}"));
 }
 
@@ -677,4 +706,27 @@ fn mxfp8_multi_cuda_parity() {
     run_multi_cuda_case(&s, false, 1024, &[256, 144], 512, false);
     run_multi_cuda_case(&s, true, 128, &[256, 128, 144], 1024, true);
     run_multi_cuda_case(&s, false, 128, &[256, 128], 1024, true);
+}
+
+#[test]
+fn mxfp8p_prefill_bits() {
+    let Some(s) = cuda_mx8() else {
+        return;
+    };
+    const K128: &str = "cuda_mm_mxfp8_128";
+    const K256: &str = "cuda_mm_mxfp8_256x128";
+    const KRED: &str = "cuda_mm_mxfp8_reduce";
+    for c in [
+        (true, false, 1024, 2048, 2048, K128, K128),
+        (false, true, 130, 144, 512, K128, K128),
+        (true, false, 1024, 512, 2048, K128, KRED),
+        (true, false, 2048, 768, 1024, K256, K256),
+        (false, true, 1664, 1040, 512, K256, K256),
+    ] {
+        let (want_steps, want) = prefill_out(&s, c, "mxfp8");
+        let (steps, got) = prefill_out(&s, c, "mxfp8p");
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(steps, want_steps, "{c:?}");
+        assert!(bits(&got) == bits(&want), "{c:?}: planar bits differ");
+    }
 }
