@@ -1,8 +1,8 @@
 //! Exact BF16 head argmax over an INT4 screen, on CUDA.
 
-use crate::kit::{form_bf16, target};
 use tessera_graph::{Op, Order, Role};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree, load_key, sites,
 };
@@ -49,6 +49,9 @@ tessera_lower::kernel_module! {
     base = base,
     rule = "cuda_screened_head",
 }
+
+/// The screen's kernel: plans holding it pick through the screen.
+pub const SCREEN_KERNEL: &str = "cuda_dh_screen";
 
 /// One stage of the screened head.
 #[derive(Clone, Copy, Debug, Hash, PartialEq)]
@@ -108,7 +111,7 @@ impl Head {
 
     fn name(&self) -> &'static str {
         match self.stage {
-            Stage::Screen => "cuda_dh_screen",
+            Stage::Screen => SCREEN_KERNEL,
             Stage::Fold(..) => "cuda_dh_fold",
             Stage::Rescore => "cuda_dh_rescore",
             Stage::Logits(_) => "cuda_dh_logits",
@@ -316,4 +319,21 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
             Draft::new(h.at(Stage::Fold(false, false)), [Read::Draft(2)], rows),
         ])
     }))
+}
+
+/// Whether a plain float form is BF16.
+fn form_bf16(form: &dyn Stored) -> Option<bool> {
+    match form.name() {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    }
+}
+
+/// The plan target for `rows` on the tree's chip.
+fn target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
+    Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    }
 }
