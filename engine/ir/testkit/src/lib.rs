@@ -17,6 +17,7 @@ mod net;
 mod noise;
 mod norm_gate;
 mod picked;
+mod qsa;
 mod reference;
 mod route;
 mod scratch;

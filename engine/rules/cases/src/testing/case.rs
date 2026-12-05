@@ -9,9 +9,9 @@ use tessera_run_device::testing::host;
 use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
     AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
-    PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend, gate_down,
-    gdn_ab, hc_mix, hc_post, hyper, multi, narrow, near, norm_gate, picked_rows, resid_gate,
-    rms_mix, route, shared_mlp, swiglu, wide_top_k,
+    PickedRows, QsaIndex, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend,
+    gate_down, gdn_ab, hc_mix, hc_post, hyper, multi, narrow, near, norm_gate, picked_rows,
+    qsa_index, resid_gate, rms_mix, route, shared_mlp, swiglu, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -90,6 +90,7 @@ pub enum Graph {
     SharedMlp(SharedMlp),
     AttnRes(AttnRes),
     NormGate(NormGate),
+    QsaIndex(QsaIndex),
 }
 
 /// The device the pick check lowers for.
@@ -187,6 +188,7 @@ impl Graph {
             Graph::SharedMlp(spec) => shared_mlp(spec),
             Graph::AttnRes(spec) => attn_res(spec),
             Graph::NormGate(spec) => norm_gate(spec),
+            Graph::QsaIndex(spec) => qsa_index(spec),
         }
     }
 
@@ -260,6 +262,13 @@ impl Graph {
             Graph::SharedMlp(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::AttnRes(spec) => sizeless!(spec, sized, prev, width, max_rows),
             Graph::NormGate(spec) => sizeless!(spec, sized, heads, width, max_rows),
+            Graph::QsaIndex(spec) => {
+                let mut spec = spec.clone();
+                if !sized {
+                    (spec.seqs, spec.context, spec.max_rows) = (0, 0, spec.max_rows.map(|_| 0));
+                }
+                format!("{spec:?}")
+            }
         }
     }
 }
