@@ -11,6 +11,7 @@ pub mod form;
 mod layout;
 pub mod mxfp8;
 pub mod ops;
+pub mod screen;
 mod tensor;
 pub mod trellis;
 mod view;

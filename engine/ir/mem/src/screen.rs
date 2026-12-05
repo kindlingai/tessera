@@ -1,0 +1,144 @@
+//! BF16 weights beside an `INT4_G32` copy and its error bounds.
+
+use crate::block::INT4_G32;
+use crate::form::{Form, Read, form};
+use tessera_graph::{Bf16, DType};
+
+/// The form's name.
+pub const NAME: &str = "int4_g32_bf16";
+/// Bytes before the BF16 plane.
+pub const HEAD: usize = 16;
+/// Elements under one scale and one error code.
+pub const GROUP: usize = 32;
+/// The least scale an error bound uses.
+const MIN_SCALE: f32 = 1.0 / (1u32 << 22) as f32;
+/// Error codes run from zero to this.
+const ERR_MAX: u32 = 255;
+
+/// Bound added per error code step, per unit of scale.
+pub fn err_step() -> f32 {
+    ((GROUP as f64).sqrt() * (1.0 + 1.0 / 256.0) / f64::from(ERR_MAX)) as f32
+}
+
+/// F32 rounding bound, per unit scale and input norm.
+pub fn dot_slack(k: usize) -> f32 {
+    let terms = 2.0 * k as f64 / f64::from(1u32 << 24);
+    (17.0 * (GROUP as f64).sqrt() * terms) as f32
+}
+
+/// Elements in one record of codes, scales and error codes.
+const RECORD: usize = 256;
+/// Record bytes: codes, then f16 scales, then error codes.
+const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
+
+/// Head, BF16 plane, then one INT4 record per 256 elements.
+pub struct Int4Bf16;
+
+impl Int4Bf16 {
+    /// One block's codes, scale and error code.
+    fn group(data: &[f32], codes: &mut [u8], scale: &mut [u8]) -> u8 {
+        let mut block = [0.0f32; GROUP];
+        block[..data.len()].copy_from_slice(data);
+        let packed = INT4_G32.pack(&block);
+        scale.copy_from_slice(&packed[..2]);
+        codes.copy_from_slice(&packed[2..]);
+        let mut err = 0.0f64;
+        for (i, &w) in block.iter().enumerate() {
+            let d = f64::from(w) - f64::from(INT4_G32.unpack(&packed, i));
+            err += d * d;
+        }
+        let s = f64::from(Self::scale_of(&packed).max(MIN_SCALE));
+        let unit = s * f64::from(err_step());
+        let code = (err.sqrt() / unit).ceil();
+        assert!(
+            code <= f64::from(ERR_MAX),
+            "int4_g32_bf16: block error {} exceeds its bound",
+            err.sqrt()
+        );
+        code as u8
+    }
+
+    fn scale_of(packed: &[u8]) -> f32 {
+        f32::from(tessera_graph::F16(u16::from_le_bytes([
+            packed[0], packed[1],
+        ])))
+        .abs()
+    }
+
+    /// Packs records `first..` of `data` into `out`.
+    fn fill(data: &[f32], first: usize, out: &mut [u8]) {
+        let records = data[first * RECORD..].chunks(RECORD);
+        for (rec, dst) in records.zip(out.chunks_mut(RECORD_BYTES)) {
+            let (codes, tail) = dst.split_at_mut(RECORD / 2);
+            let (scales, errs) = tail.split_at_mut(RECORD / GROUP * 2);
+            let slots = codes.chunks_mut(16).zip(scales.chunks_mut(2));
+            for ((block, (c, s)), e) in rec.chunks(GROUP).zip(slots).zip(errs.iter_mut()) {
+                *e = Self::group(block, c, s);
+            }
+        }
+    }
+}
+
+impl Form for Int4Bf16 {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+    fn dtype(&self) -> DType {
+        DType::F32
+    }
+    fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
+        let at = HEAD + 2 * index;
+        Bf16(u16::from_le_bytes([bytes[at], bytes[at + 1]])).into()
+    }
+    fn read(&self) -> Read {
+        Read::Decode
+    }
+    fn narrow(&self) -> bool {
+        true
+    }
+    fn offset(&self, index: usize) -> usize {
+        match index {
+            0 => 0,
+            _ => HEAD + 2 * index,
+        }
+    }
+    fn block(&self) -> usize {
+        GROUP
+    }
+    fn element_bytes(&self) -> f64 {
+        2.0 + RECORD_BYTES as f64 / RECORD as f64
+    }
+    fn pack(&self, data: &[f32]) -> Vec<u8> {
+        let n = data.len();
+        let mut out = vec![0u8; self.bytes(n)];
+        let at = HEAD + 2 * n;
+        out[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        let (head, records) = out.split_at_mut(at);
+        for (dst, &x) in head[HEAD..].as_chunks_mut::<2>().0.iter_mut().zip(data) {
+            *dst = Bf16::from(x).0.to_le_bytes();
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+        let per = n.div_ceil(RECORD).div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for (i, part) in records.chunks_mut(per * RECORD_BYTES).enumerate() {
+                scope.spawn(move || Self::fill(data, i * per, part));
+            }
+        });
+        out
+    }
+    fn bytes(&self, elements: usize) -> usize {
+        HEAD + 2 * elements + elements.div_ceil(RECORD) * RECORD_BYTES
+    }
+    fn elements(&self, offset: usize) -> usize {
+        offset.saturating_sub(HEAD) * RECORD / (2 * RECORD + RECORD_BYTES)
+    }
+    /// Planes do not split along an axis.
+    fn share(&self, _: &[u8], _: [usize; 3], _: [usize; 2]) -> Option<Vec<u8>> {
+        None
+    }
+    fn shares(&self, _: &[usize], _: usize, count: usize) -> bool {
+        count == 1
+    }
+}
+
+form!(Int4Bf16);

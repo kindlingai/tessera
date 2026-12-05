@@ -2378,6 +2378,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
+ "tessera-mem",
  "tessera-rocm-kernels",
  "tessera-rule-cases",
  "tessera-run",
