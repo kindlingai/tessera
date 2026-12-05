@@ -97,11 +97,9 @@ fn gab_source(k: &GdnAb) -> Source {
         (false, true) => "cuda_gdn_ab_bf16",
         (false, false) => "cuda_gdn_ab_f32",
     };
-    let mut defs = vec![("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)];
-    if k.rows > 1 {
-        defs.push(("GAB_ROWS", k.rows));
-    }
-    defs.extend(mx8_code(k.w_form));
+    let rows = (k.rows > 1).then_some(("GAB_ROWS", k.rows));
+    let base = [("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)];
+    let defs = base.into_iter().chain(rows).chain(mx8_code(k.w_form));
     gdn_ab_source_with(entry, defs)
 }
 
@@ -156,11 +154,7 @@ fn gab_load(k: &GdnAb, _: usize) -> Option<Load> {
     } else {
         4
     };
-    let w_bytes = if mx8_weight(k.w_form) {
-        (k.n * (k.k / 32) * 33) as f64
-    } else {
-        (2 * k.n * k.k) as f64
-    };
+    let w_bytes = k.w_form.bytes(k.n * k.k) as f64;
     let r = k.rows as f64;
     Some(Load {
         threads: k.n * 2 * threads,
@@ -308,15 +302,12 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let w_form = tree.node(wb).form;
-    let w_mxfp8 = mx8_weight(w_form);
-    if !w_mxfp8 && w_form.name() != BF16_FORM.name() {
-        return None;
-    }
+    (mx8_weight(w_form) || w_form.name() == BF16_FORM.name()).then_some(())?;
     let x_bf16 = plain_bf16(tree.node(x).form)?;
     let [n, k] = tree.node(wb).shape[..] else {
         return None;
     };
-    let k_align = if w_mxfp8 { 32 } else { 8 };
+    let k_align = if mx8_weight(w_form) { 32 } else { 8 };
     let rows = tree.elements(x).checked_div(k)?;
     if n == 0
         || n > MAX_N
