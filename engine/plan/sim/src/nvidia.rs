@@ -229,12 +229,9 @@ pub(crate) fn scaled(
     n
 }
 
-impl Chip for Nvidia {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn estimate(&self, l: &Load) -> Estimate {
+impl Nvidia {
+    /// The estimate with `streamed` more bytes from memory.
+    fn estimate_past(&self, l: &Load, streamed: f64) -> Estimate {
         let s = &self.sm;
         let group = l.group.max(1) as f64;
         let warps = (group / 32.0).ceil();
@@ -282,7 +279,7 @@ impl Chip for Nvidia {
         let waits = t.steps() * s.chain.value + t.loads * stall + tiles;
         let chain = rounds * l.trips * waits;
         let cold = |bytes: &&f64| **bytes > s.cache.value;
-        let far: f64 = l.reads.iter().filter(cold).sum();
+        let far: f64 = l.reads.iter().filter(cold).sum::<f64>() + streamed;
         let peak = if t.fresh < 1.0 { s.scan } else { s.read };
         let stream = through(peak.value, s.wait.value);
         let mut moved = far / stream + l.written / s.write.value;
@@ -316,6 +313,22 @@ impl Chip for Nvidia {
             slowest.limit = Limit::Write;
         }
         slowest
+    }
+}
+
+impl Chip for Nvidia {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn estimate(&self, l: &Load) -> Estimate {
+        self.estimate_past(l, 0.0)
+    }
+
+    /// Fewer bytes than one fill moves hide in the launch.
+    fn estimate_streamed(&self, l: &Load, weights: f64) -> Estimate {
+        let hidden = self.sm.read.value * self.sm.fill.value;
+        self.estimate_past(l, if weights > hidden { weights } else { 0.0 })
     }
 
     /// Float ops at the float32 peak, bytes at stream rates.

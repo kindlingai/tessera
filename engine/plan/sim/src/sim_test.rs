@@ -59,6 +59,11 @@ fn gb10_streams_and_stalls() {
     assert!(thin.seconds > 4.0 * wide.seconds);
     // A buffer that fits the cache never waits on memory.
     assert_eq!(chip.estimate(&stream(8e6, 48 * 1536)).limit, Limit::Cache);
+    // Streamed in, the same weights wait on the bus.
+    let streamed = chip.estimate_streamed(&stream(8e6, 48 * 1536), 8e6);
+    assert_eq!(streamed.limit, Limit::Read);
+    let bus = 8e6 / 255e9;
+    assert!((streamed.seconds - bus).abs() < 1e-5, "{streamed:?}");
     let constants = chip.constants();
     let measured = constants.iter().filter(|(_, c)| c.tag == Tag::Measured);
     assert!(measured.count() > constants.len() / 2);

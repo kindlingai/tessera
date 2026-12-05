@@ -678,9 +678,21 @@ impl<'a> Cover<'a> {
                 .device
                 .all_reduce(moved(&*d.kernel, d.len, form.bytes(d.len)));
         }
-        let weight = |r: &Read| matches!(r, Read::Node(t) if self.tree.weighed(*t));
-        let cold = self.streams && d.reads.iter().any(weight);
-        Some(self.device.seconds_ref(zone, &d.kernel, d.len, cold))
+        let mut weights = Vec::new();
+        for r in &d.reads {
+            if let Read::Node(t) = r
+                && self.tree.weighed(*t)
+            {
+                weights.push(self.tree.bytes(*t));
+            }
+        }
+        if self.streams && !weights.is_empty() {
+            return Some(
+                self.device
+                    .seconds_streaming(zone, &d.kernel, d.len, &weights),
+            );
+        }
+        Some(self.device.seconds_ref(zone, &d.kernel, d.len, false))
     }
 
     /// Seconds to widen reads the drafts cannot take as stored.
