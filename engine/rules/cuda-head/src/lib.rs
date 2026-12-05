@@ -2,6 +2,6 @@
 
 mod dualhead;
 
-pub use dualhead::SCREEN_KERNEL;
+pub use dualhead::{SCREEN_AB_KERNEL, SCREEN_KERNEL};
 
 use tessera_device::module_text as kernel_text;

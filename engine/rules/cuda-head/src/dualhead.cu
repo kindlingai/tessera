@@ -135,8 +135,9 @@ TESSERA_FN void dh_exact(
 
 }  // namespace
 
-// INT4 logits and bounds, plus floor pairs if `pairs`.
-extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
+// INT4 logits and bounds, plus best-INT4 pairs if `pairs`.
+template <bool SPLIT_AB>
+TESSERA_FN void dh_screen_body(
     const u8* x, const u8* w, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16, float step, float slack,
     u32 pairs) {
     extern __shared__ float xn[];
@@ -226,7 +227,14 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
                     float a = dh_warp_sum(acc[v][r]);
                     if (lane != 0u) continue;
                     bool wide = cert && !(l1[r0 + r] * wmax * 1.01f <= 0x1p126f);
-                    out[u64(r0 + r) * n + i0 + v] = __float_as_uint(wide ? -dh_neg_inf() : a + b);
+                    u64 idx = u64(r0 + r) * n + i0 + v;
+                    if (SPLIT_AB) {
+                        u64 a_off = u64(rows) * k;
+                        out[a_off + idx] = __float_as_uint(a);
+                        out[a_off + u64(rows) * n + idx] = __float_as_uint(wide ? -dh_neg_inf() : b);
+                    } else {
+                        out[idx] = __float_as_uint(wide ? -dh_neg_inf() : a + b);
+                    }
                     u32 at = warp * DH_MASK + r0 + r;
                     if (pairs != 0u) dh_better(a, i0 + v, floors[at], floor_at[at]);
                 }
@@ -238,10 +246,36 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
         float f = dh_neg_inf();
         u32 fi = n;
         for (u32 j = threadIdx.x; j < DH_WARPS * DH_MASK; j += DH_MASK) dh_better(floors[j], floor_at[j], f, fi);
-        u64 at = u64(rows) * n + (u64(threadIdx.x) * gridDim.x + blockIdx.x) * 2u;
+        u64 base = SPLIT_AB ? (u64(rows) * k + u64(2u) * rows * n) : u64(rows) * n;
+        u64 at = base + (u64(threadIdx.x) * gridDim.x + blockIdx.x) * 2u;
         out[at] = __float_as_uint(f);
         out[at + 1u] = fi;
     }
+    if (SPLIT_AB && blockIdx.x == 0u) {
+        for (u32 r = 0u; r < rows; r++) {
+            for (u32 j = threadIdx.x * 8u; j < k; j += DH_THREADS * 8u) {
+                float xv[8];
+                dh_x8(x, x_bf16, u64(r) * k + j, xv);
+#pragma unroll
+                for (u32 c = 0u; c < 8u; c++) {
+                    out[u64(r) * k + j + c] = __float_as_uint(xv[c]);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
+    const u8* x, const u8* w, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16, float step, float slack,
+    u32 pairs) {
+    dh_screen_body<false>(x, w, out, rows, n, k, x_bf16, step, slack, pairs);
+}
+
+// Split INT4 logits and error bounds, keeping BF16 rows bound.
+extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen_ab(
+    const u8* x, const u8* w, const u16* /*bf16*/, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16,
+    float step, float slack, u32 pairs) {
+    dh_screen_body<true>(x, w, out, rows, n, k, x_bf16, step, slack, pairs);
 }
 
 // Rescore: exact BF16 logits of candidates, best pair per tile.

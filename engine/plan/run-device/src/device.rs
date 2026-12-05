@@ -880,6 +880,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         matches!(D::BACKEND, Backend::Cuda | Backend::Rocm) && !matches!(self.sampler, Some(None))
     }
 
+    fn can_screen_rows(&mut self, rows: usize, vocab: usize) -> bool {
+        tessera_gpukit::sample::DeviceSampler::ensure_screened(
+            &mut self.sampler,
+            self.ctx,
+            rows,
+            vocab,
+        )
+    }
+
     fn sample_rows(
         &mut self,
         slot: Slot,
