@@ -4,6 +4,7 @@
 #include <tessera/1/matmul>
 #include <tessera/1/mma>
 #include "mxfp8_k32_tc.cuh"
+#include "mxfp8_k32_n16.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -633,6 +634,12 @@ extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_TC_MIN) void mk_hc4_tc
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
     (void)hc;
     mk_tc_fast<true, 64u>(x, w, hn, out, m, h, k, flags);
+}
+
+extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_TC_MIN) void mk_hc4_bf16_tc(
+    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
+    (void)hc;
+    mk_tc_fast<true, 32u, true>(x, w, hn, out, m, h, k, flags);
 }
 
 extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_128_MIN) void mk_hc4_128_tc(

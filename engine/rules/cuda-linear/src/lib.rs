@@ -18,6 +18,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
 use tessera_lower::{T, Term, Tree};
 
 tessera_registry::kernel_header!("mxfp8_k32_tc.cuh");
+tessera_registry::kernel_header!("mxfp8_k32_n16.cuh");
 tessera_registry::kernel_header!("linear_util.cuh");
 
 /// Included texts for `device_module!` files that use the shared helpers.
