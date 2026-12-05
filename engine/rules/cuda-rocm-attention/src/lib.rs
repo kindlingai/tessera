@@ -4,6 +4,7 @@ mod conv;
 mod decode;
 mod fast_delta;
 mod packed;
+mod qsa_cert;
 mod qsa_dense;
 mod sunk;
 

@@ -357,4 +357,4 @@ pub const FP8_FORM: &dyn Load = &Fp8;
 pub const INT4_FORM: &dyn Load = &MlaInt4;
 pub const INT4_512_FORM: &dyn Load = &MlaInt4NoPe;
 pub const U32_FORM: &dyn Load = &U32;
-pub(crate) const U8_FORM: &dyn Load = &U8;
+pub const U8_FORM: &dyn Load = &U8;
