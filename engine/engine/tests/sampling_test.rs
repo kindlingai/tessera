@@ -198,7 +198,7 @@ mod device {
     use tessera_engine_settings::Backend;
     use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
     use tessera_gpukit::launch::Launch;
-    use tessera_gpukit::sample::{DeviceSampler, SampleRow};
+    use tessera_gpukit::sample::{DeviceSampler, NO_DRAFT, SampleRow, VerifyRow};
     use tessera_gpukit::testing;
 
     const VOCAB: usize = 200_058;
@@ -407,6 +407,17 @@ mod device {
                 .unwrap();
             for (&unit, id) in part.iter().zip(got) {
                 assert_eq!(id, weights.draw(unit), "{c:?} at unit {unit}");
+            }
+            // Verify rows redraw without a draft, as on the host.
+            let drafts = [weights.draw(0.5), weights.draw(0.0), 0, NO_DRAFT];
+            let ask = |i: usize| VerifyRow::new(params[i], drafts[i % 4], i as u32);
+            let asks: Vec<_> = (0..params.len()).map(ask).collect();
+            let got = sampler
+                .verify(ctx, buf.device_ptr(), row.len(), &asks)
+                .unwrap();
+            for (a, dev) in asks.iter().zip(got) {
+                let host = weights.drawn(a.draft, a.sample.unit);
+                assert_eq!(dev, host, "{c:?} verify {a:?}");
             }
         }
     }
