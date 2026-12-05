@@ -639,7 +639,7 @@ struct XBf16 {
 }
 
 fn x_bf16_launches(k: &XBf16, step: &Step) -> Vec<Launch> {
-    let args = vec![step.read(0), step.out(), Arg::count(k.len / 4)];
+    let args = vec![step.read(0), step.out(), Arg::value(&((k.len / 4) as u64))];
     vec![Launch {
         args,
         shape: k.shape().expect("a grid"),
