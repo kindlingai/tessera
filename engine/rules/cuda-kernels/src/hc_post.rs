@@ -449,7 +449,7 @@ struct HcPostNorm {
 fn hc_pn_source(k: &HcPostNorm) -> Source {
     let entry = entry_name(true, k.gated, k.flags);
     if k.fold {
-        PORT.source((k.tune.expect("cuda fold"), ("HCP_FOLD", 1)), entry)
+        PORT.source((k.tune.expect("cuda fold"), Some(("HCP_FOLD", 1))), entry)
     } else {
         hc_source(k.tune, "HCP_NORM_WAVES", k.rocm_waves, entry)
     }

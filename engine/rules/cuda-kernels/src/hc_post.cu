@@ -1,10 +1,8 @@
 // Fused CUDA HyperConn residual injection kernels.
 
 #include <tessera/1/core>
-#if defined(HCP_FOLD)
 #include <tessera/1/mma>
 #include <tessera/1/matmul>
-#endif
 
 #ifndef HCP_THREADS
 #define HCP_THREADS 256
@@ -410,7 +408,7 @@ TESSERA_FN void hc_norm_body(
                 }
             }
 #if defined(HCP_FOLD)
-            // The matmul's prep, from the values `hn` holds.
+            // Matmul prep from `hn` values.
             matmul::mx8_store8(inj_out, rows, hc * hidden, r, h * hidden + c, c < hidden, o0, o1);
 #endif
         }

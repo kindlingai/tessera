@@ -21,9 +21,6 @@ tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
 
 [dev-dependencies]
-tessera-cuda-kernels = { workspace = true }
-tessera-cuda-linear = { workspace = true }
-tessera-device-linear = { workspace = true }
 tessera-cuda-head = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
