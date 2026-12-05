@@ -282,6 +282,20 @@ fn screen_elem(p: Buf<U8>, i: u64) -> f32 {
     sc * (nib as f32 - 8.0)
 }
 
+/// Elements `i..i+4` of `int4_g32_screen` records, for host reads.
+#[helper("form_screen_x4")]
+fn screen_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let rec = p + 16u64 + (i / 256u64) * 152u64;
+    let j = i % 256u64;
+    let sc = rec.half((128u64 + (j / 32u64) * 2u64) as u32).f16(0);
+    let w = rec.half((j / 2u64) as u32);
+    let a = sc * (w.bits(0, 4) as f32 - 8.0);
+    let b = sc * (w.bits(4, 4) as f32 - 8.0);
+    let c = sc * (w.bits(8, 4) as f32 - 8.0);
+    let d = sc * (w.bits(12, 4) as f32 - 8.0);
+    F32x4::new(a, b, c, d)
+}
+
 impl Load for Screen {
     fn ty(&self) -> &'static str {
         "u8"
@@ -290,7 +304,7 @@ impl Load for Screen {
         format!("form_screen({name}, {index})")
     }
     fn header(&self) -> Vec<Helper> {
-        vec![screen_elem_ir()]
+        vec![screen_elem_ir(), screen_four_ir()]
     }
 }
 

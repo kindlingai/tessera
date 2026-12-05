@@ -22,7 +22,7 @@ mod base {
         concrete {
             warps: DH_WARPS = 8, knob 1..=32;
             rows: DH_ROWS = 8, knob 1..=32;
-            tile: DH_TILE = 256, knob 1..=u32::MAX as u64;
+            tile: DH_TILE = 256, knob 32..=65536;
             unroll: DH_UNROLL = 4, knob 1..=32;
             vrows: DH_VROWS = 4, knob 1..=32;
             fin_warps: DH_FIN_WARPS = 8, knob 1..=32;
