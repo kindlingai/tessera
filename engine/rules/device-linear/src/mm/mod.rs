@@ -53,6 +53,7 @@ pub(super) enum MmKind {
     Bf16Big,
     Mxint8,
     Mxint8Split,
+    Mxint8Big,
     Mxfp8,
     Mxfp8Split,
     Mxfp8Wide,
@@ -78,7 +79,7 @@ impl MmKind {
         match self {
             Bf16 | Bf16Split | Bf16Tall | Bf16Wide | Bf16Big => "fast_mm_bf16",
             Bf16SplitK | Bf16TallSplit => "fast_mm_bf16_sk",
-            Mxint8 => "fast_mm_mxint8",
+            Mxint8 | Mxint8Big => "fast_mm_mxint8",
             Mxint8Split => "fast_mm_mxint8_sk",
             Mxfp8 | Mxfp8Wide | Mxfp8Mid | Mxfp8Tall | Mxfp8TallDbuf => "fast_mm_mxfp8",
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
@@ -102,6 +103,7 @@ impl MmKind {
             Bf16Big => "tessera_mm_bf128x128",
             Mxint8 => "tessera_mm_mxi8",
             Mxint8Split => "tessera_mm_mxi8_sk",
+            Mxint8Big => "tessera_mm_mxi8_128",
             Mxfp8 => "tessera_mm_mxfp8_r8",
             Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
             Mxfp8Wide => "tessera_mm_mxfp8_r16",
@@ -126,7 +128,7 @@ impl MmKind {
         use MmKind::*;
         matches!(
             self,
-            Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split
+            Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
         )
     }
 
@@ -181,9 +183,9 @@ impl MmKind {
     fn threads(self) -> usize {
         use MmKind::*;
         match self {
-            Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxfp8Tall
-            | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall | Int4TallSplit
-            | F32Narrow => 256,
+            Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
+            | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall
+            | Int4TallSplit | F32Narrow => 256,
             _ => 128,
         }
     }
@@ -199,6 +201,7 @@ impl MmKind {
             Bf16Wide => (2 * (128 + 64) * 32) * 4,
             Bf16Big => (3 * (128 + 128) * 16) * 4,
             Mxint8 | Mxint8Split => (4 * 128 * 10 + 128 * 16 + 4 * 64 * 16) * 4,
+            Mxint8Big => (3 * 128 * 10 + 128 * 16 + 3 * 128 * 16) * 4,
             Mxfp8 | Mxfp8Wide | Mxfp8Mid => mx,
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit => mx + 16,
             Mxfp8Tall => MX64_SMEM,
@@ -246,7 +249,7 @@ impl MmKind {
             Mxfp8MidSplit => ((n / 16) * ks, m.div_ceil(32)),
             Bf16Wide | Mxint8 | Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
             Mxint8Split => (n.div_ceil(128) * ks, m.div_ceil(64)),
-            Bf16Big => (n.div_ceil(128), m.div_ceil(128)),
+            Bf16Big | Mxint8Big => (n.div_ceil(128), m.div_ceil(128)),
             Bf16Tall | Mxfp8Tall | Mxfp8TallDbuf => (n.div_ceil(64), m.div_ceil(64)),
             Bf16TallSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 (n.div_ceil(64) * ks, m.div_ceil(64))
@@ -269,7 +272,7 @@ impl MmKind {
         match self {
             Bf16 | Bf16Tall | Bf16TallSplit | Bf16Wide => 64.0,
             Bf16Split | Bf16SplitK => 128.0,
-            Bf16Big | Mxint8 | Mxint8Split => 32.0,
+            Bf16Big | Mxint8 | Mxint8Split | Mxint8Big => 32.0,
             F32Narrow => 1024.0,
             _ => 256.0,
         }
@@ -311,6 +314,7 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         Bf16Big => "MM_BF128X128_BLK",
         Mxint8 => "MM_MXI8_BLK",
         Mxint8Split => "MM_MXI8_SK_BLK",
+        Mxint8Big => "MM_MXI8_BIG_BLK",
         Mxfp8 => "MM_MX_R8_BLK",
         Mxfp8Split => "MM_MX_R8_SK_BLK",
         Mxfp8Wide => "MM_MX_R16_BLK",
@@ -405,7 +409,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let x_bytes = (if k.x_bf16 { 2 } else { 4 } * k.m * k.k) as f64;
     let (xt, xc) = match k.kind {
         Bf16Tall | Bf16TallSplit => (64, 2),
-        Bf16Wide | Bf16Big | Mxint8 | Mxint8Split => (128, 2),
+        Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big => (128, 2),
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit if k.m > 64 => (64, 63),
         _ => (0, 0),
     };
@@ -441,6 +445,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit => {}
         // A 64x128x32 step: 1024 products per thread.
         Mxint8 | Mxint8Split => set(t, 2048, 4.0),
+        Mxint8Big => set(t, 4096, 4.0),
         Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit => {
             mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n, k.x_bf16);
         }
@@ -678,9 +683,11 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 let steps = k / 32;
                 let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), steps)
                     .unwrap_or_else(|| mxi8_ks(m, n, steps));
-                match ks > 1 {
-                    true => (MmKind::Mxint8Split, ks),
-                    false => (MmKind::Mxint8, 1),
+                let big = m >= 256 && m.div_ceil(128) * n.div_ceil(128) >= 48;
+                match (ks > 1, big) {
+                    (true, _) => (MmKind::Mxint8Split, ks),
+                    (false, true) => (MmKind::Mxint8Big, 1),
+                    (false, false) => (MmKind::Mxint8, 1),
                 }
             } else if m <= mx_tune.tall_rows() {
                 let tier = if m <= mx_tune.wide_rows() {
