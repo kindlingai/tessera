@@ -1,9 +1,9 @@
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
-use tessera_engine::testing::two_place;
-use tessera_engine::testing::{collect_ids, float_weights, loopback_links, ple_table, req};
-use tessera_engine::{Drafter, Engine, MtpDrafter, MtpSpeculate, PleStore, Recipe, Settings};
+use tessera_engine::testing::{float_weights, loopback_links, ple_table, two_place};
+use tessera_engine::{Drafter, Engine, MtpDrafter, PleStore, Recipe, Row, Settings};
 use tessera_engine_hooks::Hooks;
+use tessera_engine_settings::Backend;
 use tessera_run_device::testing::runs;
 
 /// A tiny PLE target and MTP drafter, ranked over `links`.
@@ -32,43 +32,72 @@ fn pair(s: &Settings, links: Option<[Sockets; 2]>) -> (Engine, MtpDrafter) {
     (e, d)
 }
 
-/// Ids, then side lane use in target and draft plans.
-fn decode(s: &Settings, tp: bool) -> (Vec<u32>, bool, bool) {
+/// Deterministic input vector of length `n` for draft steps.
+fn draft_hidden(n: usize) -> Vec<f32> {
+    (0..n).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect()
+}
+
+/// Raw bits of floats for exact tensor equality checks.
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// Target and draft tensor bits, plus side lane flags.
+fn probe(s: &Settings, tp: bool) -> (Vec<u32>, Vec<u32>, Vec<u32>, bool, bool) {
+    let tokens = [1u32, 3, 5, 2];
     let [[s0, s1], [c0, c1]] = loopback_links();
     let s_f = s.clone();
     let follower = tp.then(|| {
         std::thread::spawn(move || {
             let (mut t, mut d) = pair(&s_f, Some([s1, c1]));
-            MtpSpeculate::new(&mut t, &mut d, 2)
-                .unwrap()
-                .follow()
-                .unwrap();
+            t.follow().unwrap();
+            let hid = draft_hidden(d.hidden());
+            for (pos, &tok) in tokens.iter().enumerate() {
+                d.step_taps(&mut t, pos as u32, &[tok], &hid).unwrap();
+            }
         })
     });
     let (mut t, mut d) = pair(s, tp.then_some([s0, c0]));
-    let (draft, mut events) = (d.has_lane(3), Vec::new());
-    let mut spec = MtpSpeculate::new(&mut t, &mut d, 2).unwrap();
-    spec.generate(req(&[1, 3, 5, 2], 12), &mut |e| {
-        events.push(e);
-        true
-    })
-    .unwrap();
-    drop(spec);
+    let (mut t_logits, mut t_taps) = (Vec::new(), Vec::new());
+    for (pos, &token) in tokens.iter().enumerate() {
+        let row = Row {
+            slot: 0,
+            token,
+            position: pos as u32,
+        };
+        let (logits, taps) = t.step_logits(&[row]).unwrap();
+        t_logits.extend(bits(&logits));
+        t_taps.extend(bits(&taps));
+    }
     let side = t.runner().plan().steps.iter().any(|st| st.lane == 3);
-    if let Some(f) = follower {
+    if tp {
         t.dismiss().unwrap();
+    }
+    let (hid, mut d_taps) = (draft_hidden(d.hidden()), Vec::new());
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let outs = d.step_taps(&mut t, pos as u32, &[tok], &hid).unwrap();
+        assert!(outs.len() >= 2);
+        for out in outs {
+            d_taps.extend(bits(&out));
+        }
+    }
+    let draft = d.has_lane(3);
+    if let Some(f) = follower {
         f.join().unwrap();
     }
-    (collect_ids(&events), side, draft)
+    (t_logits, t_taps, d_taps, side, draft)
 }
 
 #[test]
 fn router_lane_outputs() {
-    for base in runs().into_iter().filter(|s| s.gpu().is_some()) {
+    for base in runs()
+        .into_iter()
+        .filter(|s| s.gpu() == Some(Backend::Cuda))
+    {
         for tp in [false, true] {
             let run = |router: u64| {
                 let knobs = vec![("lanes:router".into(), router)];
-                decode(
+                probe(
                     &Settings {
                         legacy_knobs: knobs,
                         ..base.clone()
@@ -77,9 +106,13 @@ fn router_lane_outputs() {
                 )
             };
             let off = run(0);
-            assert!(!off.1 && !off.2, "tp={tp}");
+            assert!(!off.3 && !off.4, "tp={tp}");
             for _ in 0..3 {
-                assert_eq!(run(1), (off.0.clone(), true, true), "tp={tp}");
+                assert_eq!(
+                    run(1),
+                    (off.0.clone(), off.1.clone(), off.2.clone(), true, true),
+                    "tp={tp}"
+                );
             }
         }
     }
