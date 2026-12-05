@@ -4,7 +4,7 @@ use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{Device, Pins, Settings, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -14,23 +14,21 @@ use tessera_testkit::{Noise, cosine_f32};
 /// Decode, verify and prefill rows match the host.
 #[test]
 fn cuda_mxint8_parity() {
-    if picked() != Some(Backend::Cuda) {
+    let cuda = |s: &Settings| s.gpu() == Some(Backend::Cuda);
+    let Some(settings) = runs().into_iter().find(cuda).filter(|_| picked().is_some()) else {
         return;
-    }
-    let settings = runs()
-        .into_iter()
-        .find(|s| s.gpu() == Some(Backend::Cuda))
-        .expect("a CUDA run");
+    };
     let form = named("mxint8").expect("mxint8 form");
     let mut rng = Noise(0x1A78_0001);
-    for (k, n) in [(2048u64, 4096u64), (8192, 256), (4096, 2048)] {
+    let dev = Device::guess(&settings).pinned(Pins::all(form));
+    // 288 has 297-byte rows: no 8-byte row alignment.
+    for (k, n) in [(2048u64, 4096u64), (8192, 256), (4096, 2048), (288, 144)] {
         let g = linear(&[Dim::bounded(Rows, 1024)], k, n);
         let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.5).collect();
         let w = Tensor::f32(vec![n as usize, k as usize], form.roundtrip(&raw));
         for m in [1u64, 2, 4, 8, 24, 64, 1024] {
-            let dev = Device::guess(&settings).pinned(Pins::all(form));
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-            let xs: Vec<f32> = (0..m * k).map(|_| rng.draw()).collect();
+            let xs = (0..m * k).map(|_| rng.draw()).collect();
             let x = Tensor::f32(vec![m as usize, k as usize], xs);
             let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
             let mut runner = open(plan, &settings).unwrap();
