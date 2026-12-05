@@ -119,7 +119,7 @@ pub struct EngramPlan {
 }
 
 /// Engram PLE table sizes from the configured keys.
-pub fn engram_plan(eng: &super::Engram) -> Result<EngramPlan, String> {
+pub fn parse_engram_plan(eng: &super::Engram) -> Result<EngramPlan, String> {
     let row_dim = eng.head_dim as usize;
     let stride = (row_dim + 2).next_multiple_of(128);
     let t = &eng.tables;

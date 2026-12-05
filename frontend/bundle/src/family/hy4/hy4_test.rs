@@ -121,7 +121,7 @@ fn engram_keys_split() {
     tc["engram_layer_head_vocab_sizes"] = serde_json::json!({"2": [vec![5; 8], vec![7; 8]]});
     (tc["engram_seed"], tc["engram_pad_id"]) = (9.into(), 3.into());
     let cfg = parse_config(&v.to_string(), [1, 16]).unwrap();
-    let plan = engram_plan(cfg.engram.as_ref().unwrap()).unwrap();
+    let plan = parse_engram_plan(cfg.engram.as_ref().unwrap()).unwrap();
     let rows: Vec<_> = plan
         .tables
         .iter()
