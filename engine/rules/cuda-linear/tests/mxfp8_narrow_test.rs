@@ -58,7 +58,7 @@ fn pin_projs(count: usize, act: &'static dyn Stored, mx8: &'static dyn Stored) -
 }
 
 fn lower_names(
-    (arch, name, units, bw): (&str, &str, usize, f64),
+    (arch, name, units, bw, bar): (&str, &str, usize, f64, &str),
     m: u64,
     ns: &[u64],
     k: u64,
@@ -77,7 +77,8 @@ fn lower_names(
     let dev = Device::guess(&Settings::default())
         .on(plat)
         .pinned(pin_projs(ns.len(), act, mx8))
-        .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact });
+        .with_compute(if bf16 { Compute::Bf16 } else { Compute::Exact })
+        .without(bar);
     lower(&g, 0, &[(Rows, m)], &dev)
         .expect("lower plan")
         .steps
@@ -88,8 +89,21 @@ fn lower_names(
 
 #[test]
 fn mxfp8_narrow_lower() {
-    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9);
-    let gb10 = ("sm_121", "GB10", 48usize, 273e9);
+    let sm120 = ("sm_120", "RTX PRO 6000", 188usize, 1792e9, "");
+    let gb10 = ("sm_121", "GB10", 48usize, 273e9, "");
+    // Two blocks of weights outgrow the GB10 cache and stream.
+    let qkv = [2048, 2048, 4096, 2048, 2048, 4096];
+    for (m, bar, want) in [2, 3, 4]
+        .into_iter()
+        .flat_map(|m| [(m, "", MULTI), (m, MULTI, "fast_mm_mxfp8_multi")])
+    {
+        let gb = (gb10.0, gb10.1, 48, 273e9, bar);
+        let names = lower_names(gb, m, &qkv, 2048, true);
+        assert!(
+            names.iter().any(|s| s == want),
+            "gb10 {m}x{qkv:?} bar={bar}: {names:?}"
+        );
+    }
 
     for (n, k, bf16) in [
         (256, 8192, true),
@@ -152,6 +166,9 @@ fn mxfp8_narrow_lower() {
     }
 }
 
+const NARROW: &str = "cuda_gemv_mxfp8_narrow";
+const MULTI: &str = "cuda_gemv_mxfp8_multi";
+
 fn cuda_live() -> Option<Settings> {
     if picked() != Some(Backend::Cuda) {
         return None;
@@ -161,11 +178,11 @@ fn cuda_live() -> Option<Settings> {
 
 fn check_parity(
     settings: &Settings,
-    ns: &[usize],
-    k: usize,
+    (rows, ns, k): (usize, &[usize], usize),
     x_bf16: bool,
     y_bf16: bool,
     want_kernel: &str,
+    spike: bool,
 ) {
     let ns_u64: Vec<u64> = ns.iter().map(|&n| n as u64).collect();
     let g = proj_graph(&ns_u64, k as u64);
@@ -175,28 +192,35 @@ fn check_parity(
     let pins = pin_projs(ns.len(), y_form, mx8).pin("forward.in.0", x_form);
     let dev = Device::guess(settings)
         .pinned(pins)
+        .favoring(want_kernel)
         .with_compute(if x_bf16 || y_bf16 {
             Compute::Bf16
         } else {
             Compute::Exact
         });
-    let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower");
+    let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).expect("lower");
     let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
     assert!(
         names.contains(&want_kernel),
-        "1x{ns:?}x{k} x_bf16={x_bf16} y_bf16={y_bf16} lowered to {names:?}"
+        "{rows}x{ns:?}x{k} x_bf16={x_bf16} y_bf16={y_bf16} lowered to {names:?}"
     );
 
     let mut rng = Noise(1000 + ns[0] as u64 + k as u64 + ns.len() as u64);
+    // Spike: 2^-96 weights times 2^125 inputs give 2^29.
+    let mut draw = |i: usize, peak: i32, scale: f32| match spike {
+        true if i.is_multiple_of(k) => 2f32.powi(peak),
+        true => 0.0,
+        false => rng.draw() * scale,
+    };
     let weights: Vec<Tensor> = ns
         .iter()
         .map(|&n| {
-            let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.25).collect();
+            let raw: Vec<f32> = (0..n * k).map(|i| draw(i, -96, 0.25)).collect();
             Tensor::f32(vec![n, k], mx8.roundtrip(&raw))
         })
         .collect();
-    let x_raw: Vec<f32> = (0..k).map(|_| rng.draw() * 0.5).collect();
-    let x_t = Tensor::f32(vec![1, k], x_form.roundtrip(&x_raw));
+    let x_raw: Vec<f32> = (0..rows * k).map(|i| draw(i, 125, 0.5)).collect();
+    let x_t = Tensor::f32(vec![rows, k], x_form.roundtrip(&x_raw));
 
     let expected = run(&g, &weights, 0, std::slice::from_ref(&x_t))
         .expect("interp")
@@ -222,7 +246,7 @@ fn check_parity(
     let tol = if y_bf16 { 0.15 } else { 1e-3 };
     assert!(
         cos > 0.9999 && diff <= tol,
-        "1x{ns:?}x{k} x_bf16={x_bf16} y_bf16={y_bf16}: cos={cos:.6} diff={diff:e}"
+        "{rows}x{ns:?}x{k} x_bf16={x_bf16} y_bf16={y_bf16}: cos={cos:.6} diff={diff:e}"
     );
 }
 
@@ -267,14 +291,24 @@ fn mxfp8_narrow_parity() {
         (64, 4096, false, true),
         (128, 16384, true, true),
     ] {
-        check_parity(&settings, &[n], k, x_bf16, y_bf16, "cuda_gemv_mxfp8_narrow");
+        check_parity(&settings, (1, &[n], k), x_bf16, y_bf16, NARROW, false);
     }
-    for (ns, k, bf16) in [
-        (&[2048usize, 256, 256][..], 8192usize, true),
-        (&[2048usize, 256, 256][..], 8192usize, false),
-        (&[512usize, 512][..], 4096usize, true),
-        (&[512usize, 512][..], 4096usize, false),
+    for (rows, ns, k, bf16) in [
+        (1, &[2048usize, 256, 256][..], 8192usize, true),
+        (1, &[2048usize, 256, 256][..], 8192usize, false),
+        (1, &[512usize, 512][..], 4096usize, true),
+        (1, &[512usize, 512][..], 4096usize, false),
+        (2, &[2048usize, 2048, 4096][..], 2048usize, true),
+        (3, &[512usize, 512][..], 4096usize, false),
+        (8, &[2048usize, 256, 256][..], 8192usize, true),
     ] {
-        check_parity(&settings, ns, k, bf16, bf16, "cuda_gemv_mxfp8_multi");
+        check_parity(&settings, (rows, ns, k), bf16, bf16, MULTI, false);
+    }
+    for (rows, bf16) in [1, 2, 3, 8]
+        .into_iter()
+        .flat_map(|r| [(r, false), (r, true)])
+    {
+        let shape = (rows, &[256usize, 256][..], 4096);
+        check_parity(&settings, shape, bf16, bf16, MULTI, true);
     }
 }
