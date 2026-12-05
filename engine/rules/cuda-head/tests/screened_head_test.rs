@@ -106,36 +106,25 @@ fn screened_head_cuda() {
     let (mut wn, mut xn) = (vec![0.; 2048], vec![0.; 1024]);
     let _ = [(0, 1.), (8, -1.), (256, 2.9802322e-8)].map(|(i, v)| (wn[1024 + i], xn[i]) = (1., v));
     same(&dev, &plain, &wn, &xn, 1024, ex, Some(false));
-}
-
-/// Seeded screen matches BF16 on NaN, inf, ties.
-#[test]
-fn screened_head_seed_edges() {
-    let Some((_, settings, dev)) = cuda() else {
-        return;
-    };
-    let plain = dev.clone().pinned(Pins::all(BF16_FORM));
-    let exact = (true, Role::Logits);
-    let mut rng = Noise(123);
-    let mut w = grid(&mut rng, VOCAB * K, 127.0, 1.0 / 256.0);
-    // Exact three-way tie on rows 0, 7, 19.
-    let base = w[..K].to_vec();
+    let mut ws: Vec<f32> = gd(&mut rng, 8192 * 256, 127., 1. / 256.);
+    let base = ws[..256].to_vec();
     for r in [7usize, 19] {
-        w[r * K..(r + 1) * K].copy_from_slice(&base);
+        ws[r * 256..(r + 1) * 256].copy_from_slice(&base);
     }
-    let check_eq = |x: &[f32]| {
-        let want = launch(&plain, &settings, (&w, x), exact).0;
-        let (got, screens) = launch(&dev, &settings, (&w, x), exact);
-        assert!(screens);
-        assert_eq!(got.indices().unwrap(), want.indices().unwrap());
-    };
     for rows in [1usize, 3, 8, 16, 32] {
-        let x = grid(&mut rng, rows * K, 8.0, 1.0 / 16.0);
-        check_eq(&x);
+        same(
+            &dev,
+            &plain,
+            &ws,
+            &gd(&mut rng, rows * 256, 8., 1. / 16.),
+            256,
+            ex,
+            Some(true),
+        );
     }
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
-        let mut x = grid(&mut rng, 3 * K, 4.0, 1.0 / 16.0);
-        x[K + 5] = bad;
-        check_eq(&x);
+        let mut xb: Vec<f32> = gd(&mut rng, 3 * 256, 4., 1. / 16.);
+        xb[261] = bad;
+        same(&dev, &plain, &ws, &xb, 256, ex, Some(true));
     }
 }

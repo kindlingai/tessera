@@ -2,30 +2,9 @@
 
 use crate::{Allowed, Engine, Error, Head, Row};
 use std::ops::Range;
-use tessera_graph::{DimExpr, Graph, Op, Role, Select, View};
+use tessera_graph::Role;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Slot, Wants};
-
-/// Whether `entry`'s token output is its logits' top 1.
-pub(crate) fn top_of_logits(graph: &Graph, entry: usize) -> bool {
-    let outputs = &graph.entries[entry].outputs;
-    // One output per role, so the plan wants just these.
-    let of = |role| {
-        let all: Vec<_> = outputs.iter().filter(|o| o.role == role).collect();
-        (all.len() == 1).then(|| all[0].node)
-    };
-    let (Some(mut at), Some(logits)) = (of(Role::Tokens), of(Role::Logits)) else {
-        return false;
-    };
-    while let Op::View(View::Reshape(_)) = graph.node(at).op {
-        at = graph.node(at).args[0];
-    }
-    let top = graph.node(at);
-    let Op::Select(Select::TopK { k }) = &top.op else {
-        return false;
-    };
-    *k == DimExpr::Const(1) && top.args == [logits]
-}
 
 impl Engine {
     /// Guided picks without a mask port, from device ids first.
@@ -119,7 +98,7 @@ impl Engine {
         let raw = runner.base().validate(plan, 0).is_ok()
             && plan.steps.iter().all(|s| s.kernel.resident().is_none());
         // A failed install falls back to host picks.
-        Ok(wide && raw && top_of_logits(graph, full) && runner.replan(plan).is_ok())
+        Ok(wide && raw && Wants::top_of_logits(graph, full) && runner.replan(plan).is_ok())
     }
 
     /// The place of `role` among the entry's `roles` outputs.
@@ -152,8 +131,16 @@ impl Engine {
         params: &[tessera_run::SampleRow],
     ) -> Result<Vec<u32>, Error> {
         let (picks, vocab) = (crate::ends(rows), self.vocab.ok_or(Error::Scores)?);
-        let wants = Wants::role(&self.graph, self.full, Role::Logits);
-        let out = self.run(rows, &picks, crate::Head::Full(None), wants)?[0];
+        let full = Wants::role(&self.graph, self.full, Role::Logits);
+        let screen = picks.len() <= 32
+            && params.iter().all(|p| p.temp.is_finite())
+            && self.screened(picks.len());
+        let out = self.run(
+            rows,
+            &picks,
+            crate::Head::Full(None),
+            full.screen_if(screen),
+        )?[0];
         let ids = match self.runner.sample_rows(out, vocab, params)? {
             Some(ids) => ids,
             // Packed logits draw on the host, with the same units.
@@ -180,7 +167,7 @@ impl Engine {
             picks,
             (crate::Head::Full(None), peek),
             &[Role::Logits],
-            taps,
+            (taps, false),
             on_taps,
         )?;
         let logits = self.read_floats(out[0], picks.len() * vocab)?;
@@ -197,10 +184,67 @@ impl Engine {
         peek: bool,
         on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
     ) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), Error> {
-        let (out, taps) = self.tapped(rows, picks, (head, peek), &[Role::Tokens], taps, on_taps)?;
+        let (out, taps) = self.tapped(
+            rows,
+            picks,
+            (head, peek),
+            &[Role::Tokens],
+            (taps, false),
+            on_taps,
+        )?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(picks.len());
         self.report();
         Ok((ids, taps))
+    }
+
+    /// Runs `rows` locally: the `first` outputs, and taps if asked.
+    pub(crate) fn tapped(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        (head, peek): (crate::Head, bool),
+        first: &[Role],
+        (taps, screen): (bool, bool),
+        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<
+        (
+            Vec<tessera_lower::Slot>,
+            Option<tessera_engine_hooks::TapsBuf>,
+        ),
+        Error,
+    > {
+        let width = if !taps {
+            0
+        } else {
+            self.taps.ok_or(Error::Taps)?
+        };
+        let roles = [first, &[Role::Taps][..taps as usize]].concat();
+        let wants = tessera_lower::Wants::roles(&self.graph, self.full, &roles).screen_if(screen);
+        // Outputs come in the entry's order.
+        let order = &self.graph.entries[self.full].outputs;
+        let wanted = order.iter().filter(|o| roles.contains(&o.role));
+        let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
+        let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
+        let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
+        let outputs = match self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)? {
+            tessera_run::SliceOut::Done(out) => out,
+            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
+        };
+        let buf = taps
+            .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
+            .transpose()?;
+        let out = places[..first.len()].iter().map(|&i| outputs[i]).collect();
+        Ok((out, buf))
+    }
+
+    /// Whether single-rank device sampling can use a screened head.
+    pub(crate) fn screened(&mut self, rows: usize) -> bool {
+        let Some(vocab) = self.vocab else {
+            return false;
+        };
+        self.control.is_none()
+            && tessera_lower::Wants::has_screen(&self.graph, self.full, &self.device.pins)
+            && self.runner.can_screen_rows(rows, vocab)
     }
 }

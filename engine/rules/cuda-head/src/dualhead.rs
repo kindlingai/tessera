@@ -52,12 +52,16 @@ tessera_lower::kernel_module! {
 
 /// The screen's kernel: plans holding it pick through the screen.
 pub const SCREEN_KERNEL: &str = "cuda_dh_screen";
+/// Split `(a, b)` screen kernel for exact device sampling.
+pub const SCREEN_AB_KERNEL: &str = "cuda_dh_screen_ab";
 
 /// One stage of the screened head.
 #[derive(Clone, Copy, Debug, Hash, PartialEq)]
 enum Stage {
     /// Best INT4 pairs when set, else only INT4 logits.
     Screen(bool),
+    /// Split INT4 logits and bounds, keeping BF16 rows bound.
+    ScreenAb,
     /// Exact BF16 floor from each row's best INT4 pick.
     Seed,
     /// Folds tile pairs: (from screen pairs, to values).
@@ -73,7 +77,11 @@ enum Stage {
     work = self.rows * self.n * self.k,
     order = Order::PerConfig,
     accepts = self.accepts(input, form),
-    emits = form.name() == if self.stage == Stage::Screen(false) { "f32" } else { "u32" },
+    emits = form.name() == if matches!(self.stage, Stage::Screen(false) | Stage::ScreenAb) {
+        "f32"
+    } else {
+        "u32"
+    },
     needs = self.needs(),
     source = PORT.source(self.tune, self.entry()),
     launches = head_launches,
@@ -112,6 +120,7 @@ impl Head {
     fn name(&self) -> &'static str {
         match self.stage {
             Stage::Screen(_) => SCREEN_KERNEL,
+            Stage::ScreenAb => SCREEN_AB_KERNEL,
             Stage::Seed => "cuda_dh_seed",
             Stage::Fold(..) => "cuda_dh_fold",
             Stage::Rescore => "cuda_dh_rescore",
@@ -129,15 +138,17 @@ impl Head {
             }
             (Stage::Fold(..), _) => false,
             (_, 0) => form_bf16(form) == Some(self.x_bf16),
-            (Stage::Screen(_), 1) => form.name() == SCREEN,
-            (Stage::Seed | Stage::Rescore, 1) => form.name() == BF16_FORM.name(),
+            (Stage::Screen(_) | Stage::ScreenAb, 1) => form.name() == SCREEN,
+            (Stage::ScreenAb, 2) | (Stage::Seed | Stage::Rescore, 1) => {
+                form.name() == BF16_FORM.name()
+            }
             _ => false,
         }
     }
 
     fn needs(&self) -> Needs {
         let norms = match self.stage {
-            Stage::Screen(_) => self.rows * self.k / 32 * 4,
+            Stage::Screen(_) | Stage::ScreenAb => self.rows * self.k / 32 * 4,
             _ => 0,
         };
         Needs {
@@ -177,6 +188,18 @@ impl Head {
                 tiles,
                 vec![x, records * sweeps],
                 bounds + if floors { pairs } else { 0.0 },
+                warp_rows / vrows * chunks * rows,
+                Ops {
+                    float: 10.0 * vrows,
+                    loads: x_loads + vrows / shared,
+                    held: 2.0 * vrows * group + 3.0 * vrows * unroll + 96.0,
+                    ..Ops::default()
+                },
+            ),
+            Stage::ScreenAb => (
+                tiles,
+                vec![x, records * sweeps],
+                2.0 * bounds + pairs,
                 warp_rows / vrows * chunks * rows,
                 Ops {
                     float: 10.0 * vrows,
@@ -238,6 +261,13 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
             a.push(Arg::count(usize::from(pairs)));
             (a, (h.tiles(), 1))
         }
+        Stage::ScreenAb => {
+            let mut a = vec![s.read(0), s.read(1), s.read(2), s.out()];
+            a.extend(sizes);
+            a.extend([Arg::value(&err_step()), Arg::value(&dot_slack(h.k))]);
+            a.push(Arg::count(1));
+            (a, (h.tiles(), 1))
+        }
         Stage::Seed => {
             let skip = h.rows * h.n;
             let mut a = vec![s.read(0), s.read(1), s.read(2), s.out()];
@@ -295,12 +325,21 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
 
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     if tree.node(at).term == Term::Op(Op::Matmul) {
-        // Draft logits come from the INT4 records.
-        let fits = |h: &Head| !h.exact && h.rows <= LANES && h.n > NARROW;
-        let ([x, _, records], h) = screened(tree, at, port).filter(|(_, h)| fits(h))?;
-        let h = h.at(Stage::Screen(false));
-        let draft = Draft::new(h, [x, records], h.rows * h.n);
-        return (tree.node(at).form.name() == "f32").then(|| Ok(vec![draft]));
+        let ([x, w, records], h) = screened(tree, at, port)?;
+        if tree.node(at).form.name() != "f32" || h.rows > LANES || h.n <= NARROW {
+            return None;
+        }
+        if !h.exact {
+            // Draft logits come from the INT4 records.
+            let h = h.at(Stage::Screen(false));
+            return Some(Ok(vec![Draft::new(h, [x, records], h.rows * h.n)]));
+        }
+        if tree.screen_node() == Some(at) {
+            let len = h.rows * (2 * h.n + 2 * h.tiles() + h.k);
+            let h = h.at(Stage::ScreenAb);
+            return Some(Ok(vec![Draft::new(h, [x, records, w], len)]));
+        }
+        return None;
     }
     let sites::Top {
         x: mat,
