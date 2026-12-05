@@ -7,14 +7,128 @@ use tessera_script::Guest;
 use tessera_tasks::task::{Collect, Sink, Task};
 
 fn parse(rest: &[String]) -> Result<Args, Stop> {
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        return Err(Stop::Usage);
-    }
     let tune = Tune::parse(rest, &|flag| {
         Some(flag != "--also" && !tessera_serve::start::Options::default().switch(flag))
     })
     .map_err(|e| Stop::Failed(e.0))?;
     tune.into_args()
+}
+
+/// Mock backend with plan fingerprints for threshold and codegen knobs.
+struct FingerprintMock {
+    shape: RefCell<Vec<Value>>,
+    applies: RefCell<usize>,
+    measures: RefCell<usize>,
+}
+
+impl FingerprintMock {
+    fn new() -> Self {
+        Self {
+            shape: RefCell::new(Vec::new()),
+            applies: RefCell::new(0),
+            measures: RefCell::new(0),
+        }
+    }
+
+    fn val_in(&self, ask: &Value, prefix: &str, def: u64) -> u64 {
+        let from_ask = ask["recipe"]["shape"].as_array().and_then(|a| {
+            a.iter()
+                .rev()
+                .find(|p| p[0].as_str().is_some_and(|s| s.starts_with(prefix)))
+                .and_then(|p| p[1].as_u64())
+        });
+        from_ask.unwrap_or_else(|| {
+            self.shape
+                .borrow()
+                .iter()
+                .rev()
+                .find(|p| p[0].as_str().is_some_and(|s| s.starts_with(prefix)))
+                .and_then(|p| p[1].as_u64())
+                .unwrap_or(def)
+        })
+    }
+}
+
+impl Backend for FingerprintMock {
+    fn schema(&self) -> Result<Value, String> {
+        Ok(json!({
+            "model": "toy-moe", "device": "mock-gpu", "slots": 4, "prefill_rows": 256,
+            "knobs": [
+                { "kernel": "cuda_picked_bf16", "name": "max_rows", "least": 0, "most": 16, "default": 8 },
+                { "kernel": "cuda_picked_bf16", "name": "min_blocks", "least": 1, "most": 4, "default": 2 },
+            ],
+        }))
+    }
+
+    fn recipe(&self) -> Result<Value, String> {
+        Ok(json!({
+            "recipe": { "shape": *self.shape.borrow(), "favor": null },
+            "applying": false, "loads": *self.applies.borrow(), "seconds": 0.01, "error": null,
+        }))
+    }
+
+    fn explain(&self, ask: &Value) -> Result<Value, String> {
+        let max_rows = self.val_in(ask, "cuda_picked_bf16:max_rows", 8);
+        let min_blocks = self.val_in(ask, "cuda_picked_bf16:min_blocks", 2);
+        let active = max_rows >= 1;
+        let fp = format!(
+            "{}-mb{min_blocks}",
+            if active { "picked" } else { "fallback" }
+        );
+        let values = vec![
+            json!({ "kind": "plain", "kernel": "cuda_picked_bf16", "name": "max_rows", "rule": "cuda_picked_bf16", "value": max_rows, "from": "default", "chosen": true }),
+            json!({ "kind": "plain", "kernel": "cuda_picked_bf16", "name": "min_blocks", "rule": "cuda_picked_bf16", "value": min_blocks, "from": "default", "chosen": true }),
+        ];
+        Ok(json!({
+            "decode": [{
+                "fallbacks": false,
+                "findings": [],
+                "kernels": [{ "rule": "cuda_picked_bf16", "kernel": "cuda_picked_bf16", "count": 1 }],
+                "values": values,
+                "fingerprint": fp,
+                "target": { "rows": 1, "chip": "sm_120" },
+            }],
+            "prefill": {
+                "fallbacks": false,
+                "findings": [],
+                "kernels": [],
+                "values": [],
+                "fingerprint": "prefill-fixed",
+                "target": { "rows": 128, "chip": "sm_120" },
+            },
+        }))
+    }
+
+    fn apply(&self, ask: &Value) -> Result<Value, String> {
+        *self.applies.borrow_mut() += 1;
+        if let Some(shape) = ask["recipe"]["shape"].as_array() {
+            *self.shape.borrow_mut() = shape.clone();
+        }
+        Ok(json!({ "applying": true, "lowered": self.explain(ask)? }))
+    }
+
+    fn measure(&self, ask: &Value) -> Result<Value, String> {
+        *self.measures.borrow_mut() += 1;
+        let tokens = ask["tokens"].as_u64().unwrap_or(32);
+        let pt = ask["prompt_tokens"].as_u64().unwrap_or(128);
+        let max_rows = self.val_in(&Value::Null, "cuda_picked_bf16:max_rows", 8);
+        let min_blocks = self.val_in(&Value::Null, "cuda_picked_bf16:min_blocks", 2);
+        let tps = if max_rows == 0 {
+            80.0
+        } else if min_blocks == 4 {
+            140.0
+        } else {
+            100.0
+        };
+        let dec = (tokens.saturating_sub(1)) as f64 / tps;
+        Ok(json!({
+            "launches": 4, "prompt_tokens": pt, "tokens": tokens, "seconds": 0.05 + dec,
+            "spent": {
+                "cuda_picked_bf16 1x64 [l0]": { "seconds": dec, "count": 4, "attrs": { "regs": 64, "local": 0, "shared": 0, "ctas": 4 } },
+            },
+            "ranks": [], "streams": [{ "prompt_tokens": pt, "tokens": tokens, "cached": 0, "first": 0.05, "last": 0.05 + dec, "seconds": 0.05 + dec, "token_ids": [1, 2] }],
+        }))
+    }
 }
 
 struct Mock {
@@ -239,4 +353,60 @@ fn driver_tunes_knobs() {
     assert!(trials.iter().any(|t| t["status"] == "spill"));
     assert!(trials.iter().any(|t| t["status"] == "parity"));
     assert!(trials.iter().any(|t| t["status"] == "regression"));
+}
+
+#[test]
+fn help_flags_succeed() {
+    let tune = crate::task::find("", "tune").expect("tune registered");
+    for flag in ["--help", "-h"] {
+        let mut out = Collect::default();
+        (tune.call)(None, &[flag.into()], &mut out).unwrap();
+        assert!(
+            out.text.contains("usage: tune") && out.text.contains("--scope-rows"),
+            "{flag}: {}",
+            out.text
+        );
+        let code = crate::finish(crate::run(&["tune".into(), flag.into()]));
+        assert_eq!(code, 0, "tesserax tune {flag}");
+    }
+    let serve = crate::task::find("", "serve").expect("serve registered");
+    let mut serve_out = Collect::default();
+    (serve.call)(None, &["--help".into()], &mut serve_out).unwrap();
+    assert!(serve_out.text.contains("usage: serve"));
+}
+
+#[test]
+fn fingerprint_skips_noops() {
+    let guest = Guest::shared().unwrap();
+    let mock = Rc::new(FingerprintMock::new());
+    let sink: Rc<RefCell<Box<dyn Sink>>> = Rc::new(RefCell::new(Box::new(Collect::default())));
+    let cfg = script_config(&Args {
+        scope_rows: true,
+        abba: false,
+        json: true,
+        ..Args::default()
+    });
+    let tuned = drive(guest, "tune.js", BUILTIN, &cfg, mock.clone(), None, sink).unwrap();
+    let trials = tuned["trials"].as_array().unwrap();
+    let noops: Vec<u64> = trials
+        .iter()
+        .filter(|t| t["knob"] == "cuda_picked_bf16:max_rows,rows=1..1" && t["status"] == "noop")
+        .filter_map(|t| t["value"].as_u64())
+        .collect();
+    assert!(noops.contains(&1) && noops.contains(&16), "{trials:?}");
+    let evaluated_max_rows: Vec<u64> = trials
+        .iter()
+        .filter(|t| t["knob"] == "cuda_picked_bf16:max_rows,rows=1..1" && t["status"] != "noop")
+        .filter_map(|t| t["value"].as_u64())
+        .collect();
+    assert_eq!(evaluated_max_rows, vec![0], "{trials:?}");
+    assert_eq!(
+        tuned["shape"],
+        json!([["cuda_picked_bf16:min_blocks,rows=1..1", 4]])
+    );
+    assert!(
+        *mock.applies.borrow() <= 8,
+        "too many applies: {}",
+        *mock.applies.borrow()
+    );
 }
