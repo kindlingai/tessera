@@ -2765,6 +2765,7 @@ dependencies = [
  "tessera-rocm-linear",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
