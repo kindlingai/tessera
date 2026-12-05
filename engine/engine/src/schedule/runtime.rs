@@ -187,7 +187,8 @@ impl Batch<'_> {
         let cap = budget.saturating_add(budget.saturating_mul(k.tail_fold()) / 100);
         let bucket = (next > budget && next <= cap.min(max_rows)).then(|| row_bucket(next))?;
         let pad = bucket.saturating_sub(row_bucket(budget));
-        let fits = (next - budget).saturating_mul(k.tail_fold_pad()) >= pad;
+        let r = k.tail_fold_pad();
+        let fits = r == 0 || (next - budget).saturating_mul(r) >= pad;
         (bucket <= max_rows && fits).then_some(next)
     }
 
