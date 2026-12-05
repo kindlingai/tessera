@@ -5,9 +5,11 @@ use crate::guide::{Edit, edit};
 use crate::{Allowed, Event, Reason, Request, TokenLogprob};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_run::SampleRow;
 
 /// Sampling settings for one answer. Zero temperature is greedy.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,6 +280,15 @@ impl Sampler {
         }
         let units: Vec<f32> = (0..=n).map(|_| self.unit()).collect();
         accept(drafts, Target::Drawn(&rows, &units))
+    }
+
+    /// One row's device sampling settings. Takes one draw.
+    pub fn device_row(&mut self) -> SampleRow {
+        let c = self.cfg;
+        let unit = self.unit();
+        // A top_k past `u32` keeps every candidate, like the host.
+        let top_k = c.top_k.min(u32::MAX as usize) as u32;
+        SampleRow::new(c.temperature, c.top_p, c.min_p, unit, top_k)
     }
 
     /// A uniform in `[0, 1)`. Each row draws one.
@@ -701,6 +712,24 @@ fn each_above(logits: &[f32], floor: f32, mut f: impl FnMut(u32, f32)) {
             }
         }
     }
+}
+
+/// Host argmax where a `top` row's device pick may differ.
+pub fn check_top<E>(
+    ids: &mut [u32],
+    top: impl Fn(usize) -> bool,
+    vocab: usize,
+    mut read: impl FnMut(Range<usize>) -> Result<Vec<f32>, E>,
+) -> Result<(), E> {
+    for (r, id) in ids.iter_mut().enumerate().filter(|(r, _)| top(*r)) {
+        let at = r * vocab + *id as usize;
+        // A normal top logit is the host's finite-only argmax.
+        if (*id as usize) < vocab && read(at..at + 1)?[0].is_normal() {
+            continue;
+        }
+        *id = argmax(&read(r * vocab..(r + 1) * vocab)?, None);
+    }
+    Ok(())
 }
 
 /// Lowest-index argmax over allowed tokens.

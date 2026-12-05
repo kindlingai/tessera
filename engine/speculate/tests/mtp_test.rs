@@ -936,17 +936,16 @@ fn verify_rows_mixed() {
     t_cfg.stack.max_seqs = 3;
     let t_graph = mla::stepper::<mla::Moe>(&t_cfg);
     let t_weights = weights(&t_graph, &mut Noise(83));
-    let spans = [(0u32, 4u32, false), (1, 3, true), (2, 2, false)];
     let mut rows = Vec::new();
-    let mut host = Vec::new();
-    for (slot, n, h) in spans {
+    for (slot, n) in [(0u32, 4u32), (1, 3), (2, 2)] {
         rows.extend((0..n).map(|p| Row {
             slot,
             token: p + 3 + slot,
             position: p,
         }));
-        host.extend((0..n).map(|_| h));
     }
+    // Host blocks apart, with greedy rows between.
+    let host = [false, true, false, false, true, true, true, false, false];
     for settings in runs() {
         let mut target = open_target(&t_graph, &t_weights, 24, &settings);
         let (VerifyOut::Logits(all, vocab), _) = target.step_verify_local(&rows, true).unwrap()
@@ -958,7 +957,7 @@ fn verify_rows_mixed() {
         else {
             panic!("mixed rows")
         };
-        assert_eq!((lo, &part[..]), (4, &all[4 * vocab..7 * vocab]));
+        assert_eq!((lo, &part[..]), (1, &all[vocab..7 * vocab]));
         let top = |r: &[f32]| (0..r.len()).fold(0, |b, i| if r[i] > r[b] { i } else { b });
         let want: Vec<u32> = all.chunks(vocab).map(|r| top(r) as u32).collect();
         assert_eq!(ids, want);

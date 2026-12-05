@@ -852,7 +852,9 @@ impl Hooks for Engine {
         let (out, taps) = self.tapped(rows, &all, head, &[Role::Tokens, Role::Logits], true)?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(rows.len());
-        let logits = self.read_span(out[1], lo * vocab..hi * vocab)?;
+        let slot = out[1];
+        crate::sample::check_top(&mut ids, |r| !host[r], vocab, |at| self.read_span(slot, at))?;
+        let logits = self.read_span(slot, lo * vocab..hi * vocab)?;
         self.report();
         let out = VerifyOut::Mixed(ids, logits, vocab, lo);
         Ok((out, taps.expect("taps were asked for")))
@@ -866,7 +868,7 @@ impl Hooks for Engine {
         if sampler.greedy() {
             return self.step_taps_last(rows);
         }
-        let (param, vocab) = (sample_row(sampler), self.vocab.ok_or(Error::Scores)?);
+        let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
         let (out, taps) =
             self.tapped(rows, &[0], (Head::Full(None), false), &[Role::Logits], true)?;
         let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
@@ -927,15 +929,6 @@ impl Hooks for Engine {
         let mut sampler = Sampler::new(Sampling::default());
         Ok((sampler.draw_row(&mut row, Some(&rules.0), &rules.1), taps))
     }
-}
-
-/// One row's device sampling settings. Takes one draw from `sampler`.
-pub(crate) fn sample_row(sampler: &mut Sampler) -> tessera_run::SampleRow {
-    let c = sampler.config();
-    let unit = sampler.unit();
-    // A top_k past `u32` keeps every candidate, like the host.
-    let top_k = c.top_k.min(u32::MAX as usize) as u32;
-    tessera_run::SampleRow::new(c.temperature, c.top_p, c.min_p, unit, top_k)
 }
 
 impl Engine {

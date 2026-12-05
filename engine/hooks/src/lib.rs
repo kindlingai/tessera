@@ -196,6 +196,9 @@ impl Request {
             .u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think);
+        // Logprobs choose the verify path, so followers need them.
+        let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
+        w.u32s(&logprobs);
         self.sampling.encode(w);
     }
 
@@ -212,11 +215,17 @@ impl Request {
             }),
             _ => return None,
         };
+        let logprobs = match r.u32s()?[..] {
+            [] => None,
+            [n] => Some(n as usize),
+            _ => return None,
+        };
         Some(Self {
             max_tokens,
             tokens,
             stop,
             think,
+            logprobs,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
