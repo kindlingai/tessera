@@ -171,11 +171,11 @@ TESSERA_FN void mk_stream(
                 float dot;
                 if (reg_x8) {
                     uint2 q = mk_ld_u8x8(gp + 1u + ro, safe_word);
-                    dot = mk_fma8(0.0f, prim::from_e4m3x4(q.x), prim::from_e4m3x4(q.y), rx0, rx1);
+                    dot = mk_fma8(0.0f, prim::from_w8x4(q.x), prim::from_w8x4(q.y), rx0, rx1);
                 } else {
                     uint4 q = mk_ld_u8x16(gp + 1u + ro, safe_word);
-                    dot = mk_fma8(0.0f, prim::from_e4m3x4(q.x), prim::from_e4m3x4(q.y), rx0, rx1);
-                    dot = mk_fma8(dot, prim::from_e4m3x4(q.z), prim::from_e4m3x4(q.w), rx2, rx3);
+                    dot = mk_fma8(0.0f, prim::from_w8x4(q.x), prim::from_w8x4(q.y), rx0, rx1);
+                    dot = mk_fma8(dot, prim::from_w8x4(q.z), prim::from_w8x4(q.w), rx2, rx3);
                 }
                 acc[0] = fmaf(sc, dot, acc[0]);
             }
@@ -187,10 +187,10 @@ TESSERA_FN void mk_stream(
                     bool safe_word = not_last_row || (g + 1u < nblk) || (half == 0u);
                     float sc = mk_e8m0(__ldg(gp));
                     uint4 q = mk_ld_u8x16(gp + 1u + (half << 4u), safe_word);
-                    float4 w0 = prim::from_e4m3x4(q.x);
-                    float4 w1 = prim::from_e4m3x4(q.y);
-                    float4 w2 = prim::from_e4m3x4(q.z);
-                    float4 w3 = prim::from_e4m3x4(q.w);
+                    float4 w0 = prim::from_w8x4(q.x);
+                    float4 w1 = prim::from_w8x4(q.y);
+                    float4 w2 = prim::from_w8x4(q.z);
+                    float4 w3 = prim::from_w8x4(q.w);
                     u32 x_off = (g << 5u) + (half << 4u);
 #pragma unroll
                     for (u32 r = 0u; r < RM; r++) {
@@ -393,12 +393,12 @@ TESSERA_FN void mk_mma_f16(
             const u8* swb = reinterpret_cast<const u8*>(sw[rn]);
             u32 qb = u32(w_ph[rn]) + bk * 33u + 1u + (t << 1u);
             u32 b0[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 8u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 8u)),
             };
             u32 b1[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 16u)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 24u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 16u)),
+                mma::w8x2_to_f16x2(mk_smem_u16(swb, qb + 24u)),
             };
             u32 rn0 = n_base + (ni << 3u) + (t << 1u);
             u32 rn1 = rn0 + 1u;
