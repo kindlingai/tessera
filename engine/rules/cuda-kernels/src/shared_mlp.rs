@@ -34,7 +34,7 @@ impl WeightKind {
     fn from_form(form: &dyn Stored) -> Option<Self> {
         match form.name() {
             "bf16" => Some(Self::Bf16),
-            "mxfp8" => Some(Self::Mxfp8),
+            "mxfp8" | "mxint8" => Some(Self::Mxfp8),
             "int4_g32" => Some(Self::Int4),
             _ => None,
         }
@@ -113,11 +113,11 @@ fn smlp_load(n: usize, k: usize, kind: WeightKind, dual: bool, reads: Vec<f64>) 
     needs = PORT.module.needs(0, THREADS),
     accepts = swiglu_accepts,
     emits = f32_only,
-    source = PORT.source(self.tune, smlp_entry!(self.kind, "swiglu")),
+    source = PORT.source((self.tune, tessera_device::mx8_code(self.form)), smlp_entry!(self.kind, "swiglu")),
     launches = swiglu_launches,
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = swiglu_load,
-    load_key = load_key((self.n, self.k, self.kind, self.tune)),
+    load_key = load_key((self.n, self.k, self.kind, self.tune, self.form.name())),
 )]
 struct SharedSwigluCuda {
     n: usize,
@@ -169,11 +169,11 @@ fn swiglu_launches(k: &SharedSwigluCuda, step: &Step) -> Vec<Launch> {
     needs = PORT.module.needs(0, THREADS),
     accepts = down_accepts,
     emits = f32_only,
-    source = PORT.source(self.tune, smlp_entry!(self.kind, "down")),
+    source = PORT.source((self.tune, tessera_device::mx8_code(self.form)), smlp_entry!(self.kind, "down")),
     launches = down_launches,
     shape = Shape::grid((self.n.div_ceil(WARPS), 1), THREADS),
     load = down_load,
-    load_key = load_key((self.n, self.k, self.kind, self.has_residual, self.tune)),
+    load_key = load_key((self.n, self.k, self.kind, self.has_residual, self.tune, self.form.name())),
 )]
 struct SharedDownScaledCuda {
     n: usize,

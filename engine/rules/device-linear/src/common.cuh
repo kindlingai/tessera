@@ -4,17 +4,6 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
-static __device__ __forceinline__ void dl_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
-    (void)d; (void)a; (void)b;
-#endif
-}
-
 #if defined(X_BF16)
 static __device__ __forceinline__ void dl_stage_bf16_x4(const u16* xp, bool ok, u32* dst_h) {
     *reinterpret_cast<uint2*>(dst_h) = ok ? *reinterpret_cast<const uint2*>(xp) : make_uint2(0u, 0u);
@@ -193,11 +182,11 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
             u32 ah[4] = {sm.sxh[kp][g][off], sm.sxh[kp][g + 8u][off], sm.sxh[kp][g][off + 4u],
                          sm.sxh[kp][g + 8u][off + 4u]};
             u32 b[2] = {sm.u.sw[warp][g][off], sm.u.sw[warp][g][off + 4u]};
-            dl_mma_bf16(acc, ah, b);
+            matmul::mma_bf16(acc, ah, b);
 #if !defined(X_BF16)
             u32 al[4] = {sm.sxl[kp][g][off], sm.sxl[kp][g + 8u][off], sm.sxl[kp][g][off + 4u],
                          sm.sxl[kp][g + 8u][off + 4u]};
-            dl_mma_bf16(acc, al, b);
+            matmul::mma_bf16(acc, al, b);
 #endif
         }
         prim::block_sync();
@@ -295,11 +284,11 @@ static __device__ __forceinline__ void fg_bf16_coal16(
             if (row1 < m) fg_bf16_load_row(x + u64(row1) * x_rs + k_col, ah[1], ah[3], al[1], al[3]);
             u32 b0[2] = {sm.sw[g][w_off + off], sm.sw[g][w_off + off + 4u]};
             u32 b1[2] = {sm.sw[g + 8u][w_off + off], sm.sw[g + 8u][w_off + off + 4u]};
-            dl_mma_bf16(acc0, ah, b0);
-            dl_mma_bf16(acc1, ah, b1);
+            matmul::mma_bf16(acc0, ah, b0);
+            matmul::mma_bf16(acc1, ah, b1);
 #if !defined(X_BF16)
-            dl_mma_bf16(acc0, al, b0);
-            dl_mma_bf16(acc1, al, b1);
+            matmul::mma_bf16(acc0, al, b0);
+            matmul::mma_bf16(acc1, al, b1);
 #endif
         }
     }
@@ -329,7 +318,7 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
 union alignas(16) fg_mx64_smem {
     struct {
         u32 sw[2][64][36];
