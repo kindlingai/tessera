@@ -292,3 +292,22 @@ fn think_limit_crosses_ranks() {
         assert_eq!(Request::decode(&mut Reader(&w.0)).unwrap().think, think);
     }
 }
+
+#[test]
+fn wide_scan_matches_plain() {
+    let mut logits: Vec<f32> = (0..1037u32)
+        .map(|i| ((i * 7919) % 613) as f32 / 40.0)
+        .collect();
+    (logits[5], logits[300], logits[1036]) = (f32::NAN, f32::INFINITY, 15.4);
+    let cfg = Sampling {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 40,
+        min_p: 0.0,
+        seed: Some(1),
+    };
+    let s = Sampler::new(cfg);
+    let wide = s.weights(&mut logits.clone(), None, &[]);
+    let plain = s.weights(&mut logits, Some(&Allowed::Except(Vec::new())), &[]);
+    assert_eq!(wide, plain);
+}

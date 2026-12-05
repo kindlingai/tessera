@@ -142,12 +142,16 @@ impl Sampler {
         if self.cfg.greedy() {
             return Weights::one(argmax(logits, allowed));
         }
+        let open = matches!(allowed, None | Some(Allowed::Any));
         let mut max = f32::NEG_INFINITY;
-        each_allowed(logits, allowed, |_, v| {
-            if v > max {
-                max = v;
-            }
-        });
+        match open {
+            true => max = finite_max(logits),
+            false => each_allowed(logits, allowed, |_, v| {
+                if v > max {
+                    max = v;
+                }
+            }),
+        }
         if !max.is_finite() {
             return Weights::one(argmax(logits, allowed));
         }
@@ -157,11 +161,15 @@ impl Sampler {
             floor = floor.max(max + temp * self.cfg.min_p.ln());
         }
         let mut cands = Vec::new();
-        each_allowed(logits, allowed, |id, v| {
+        let mut keep = |id, v| {
             if v >= floor {
                 cands.push((id, v));
             }
-        });
+        };
+        match open {
+            true => each_above(logits, floor, keep),
+            false => each_allowed(logits, allowed, &mut keep),
+        }
         if cands.is_empty() {
             return Weights::one(argmax(logits, allowed));
         }
@@ -657,6 +665,39 @@ fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32
                     }
                     left &= left - 1;
                 }
+            }
+        }
+    }
+}
+
+/// Lanes of one chunk in the wide scans.
+const LANES: usize = 16;
+
+/// The largest finite logit, by vector lanes.
+fn finite_max(logits: &[f32]) -> f32 {
+    let mut lanes = [f32::NEG_INFINITY; LANES];
+    let (chunks, tail) = logits.as_chunks::<LANES>();
+    for chunk in chunks {
+        for (m, &v) in lanes.iter_mut().zip(chunk) {
+            *m = m.max(if v.is_finite() { v } else { f32::NEG_INFINITY });
+        }
+    }
+    let finite = tail.iter().filter(|v| v.is_finite());
+    finite
+        .chain(&lanes)
+        .fold(f32::NEG_INFINITY, |m, &v| m.max(v))
+}
+
+/// Calls `f` for each finite logit at or above `floor`.
+fn each_above(logits: &[f32], floor: f32, mut f: impl FnMut(u32, f32)) {
+    for (c, chunk) in logits.chunks(LANES).enumerate() {
+        // Most chunks hold no candidate.
+        if !chunk.iter().fold(false, |any, &v| any | (v >= floor)) {
+            continue;
+        }
+        for (i, &v) in chunk.iter().enumerate() {
+            if v.is_finite() && v >= floor {
+                f((c * LANES + i) as u32, v);
             }
         }
     }
