@@ -41,7 +41,7 @@ mod base {
 tessera_lower::knob_table! {
     kernel "dualhead" as Share;
     // Expected candidate share per input row, per mille.
-    cand = 56, knob 0..=1000;
+    cand = 2, knob 0..=1000;
 }
 
 tessera_lower::kernel_module! {
@@ -56,9 +56,11 @@ pub const SCREEN_KERNEL: &str = "cuda_dh_screen";
 /// One stage of the screened head.
 #[derive(Clone, Copy, Debug, Hash, PartialEq)]
 enum Stage {
-    /// Floor pairs when set, else only INT4 logits.
+    /// Best INT4 pairs when set, else only INT4 logits.
     Screen(bool),
-    /// Folds tile pairs: (from floors, to values).
+    /// Exact BF16 floor from each row's best INT4 pick.
+    Seed,
+    /// Folds tile pairs: (from screen pairs, to values).
     Fold(bool, bool),
     Rescore,
 }
@@ -102,7 +104,7 @@ impl Head {
 
     fn threads(&self) -> usize {
         match self.stage {
-            Stage::Fold(..) => self.tune.fin_warps() * LANES,
+            Stage::Seed | Stage::Fold(..) => self.tune.fin_warps() * LANES,
             _ => self.tune.warps() * LANES,
         }
     }
@@ -110,6 +112,7 @@ impl Head {
     fn name(&self) -> &'static str {
         match self.stage {
             Stage::Screen(_) => SCREEN_KERNEL,
+            Stage::Seed => "cuda_dh_seed",
             Stage::Fold(..) => "cuda_dh_fold",
             Stage::Rescore => "cuda_dh_rescore",
         }
@@ -121,11 +124,13 @@ impl Head {
 
     fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match (self.stage, input) {
-            (Stage::Fold(..), 0) | (Stage::Rescore, 2 | 3) => form.name() == "u32",
+            (Stage::Fold(..), 0) | (Stage::Seed, 2) | (Stage::Rescore, 2 | 3) => {
+                form.name() == "u32"
+            }
             (Stage::Fold(..), _) => false,
             (_, 0) => form_bf16(form) == Some(self.x_bf16),
             (Stage::Screen(_), 1) => form.name() == SCREEN,
-            (Stage::Rescore, 1) => form.name() == BF16_FORM.name(),
+            (Stage::Seed | Stage::Rescore, 1) => form.name() == BF16_FORM.name(),
             _ => false,
         }
     }
@@ -180,6 +185,13 @@ impl Head {
                     ..Ops::default()
                 },
             ),
+            Stage::Seed => (
+                self.rows,
+                vec![x, 2.0 * rows * k, pairs],
+                4.0 * rows,
+                chunks,
+                Ops::default(),
+            ),
             Stage::Fold(..) => (self.rows, vec![pairs], 4.0 * rows, 1.0, Ops::default()),
             Stage::Rescore => (
                 tiles,
@@ -225,6 +237,13 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
             ]);
             a.push(Arg::count(usize::from(pairs)));
             (a, (h.tiles(), 1))
+        }
+        Stage::Seed => {
+            let skip = h.rows * h.n;
+            let mut a = vec![s.read(0), s.read(1), s.read(2), s.out()];
+            a.extend(sizes);
+            a.extend(counts(&[h.tiles(), skip]));
+            (a, (h.rows, 1))
         }
         Stage::Fold(floors, values) => {
             let skip = usize::from(floors) * h.rows * h.n;
@@ -312,10 +331,11 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     if !h.exact {
         return Some(Ok(vec![screen, guess]));
     }
+    let seed = [Read::Node(x), Read::Node(w), Read::Draft(0)];
     let reads = [Read::Node(x), Read::Node(w), Read::Draft(0), Read::Draft(1)];
     Some(Ok(vec![
         screen,
-        Draft::new(h.at(Stage::Fold(true, true)), [Read::Draft(0)], rows),
+        Draft::new(h.at(Stage::Seed), seed, rows),
         Draft::new(h.at(Stage::Rescore), reads, 2 * rows * tiles),
         Draft::new(h.at(Stage::Fold(false, false)), [Read::Draft(2)], rows),
     ]))
