@@ -556,7 +556,10 @@ pub(crate) fn fit_term(
 }
 
 /// Loads all `terms` from `files` into mergeable f32 buffers.
-pub fn load_terms(files: &[OverlayFile], terms: &[Term]) -> Result<Vec<LoadedTerm>, CpError> {
+pub(crate) fn load_terms(
+    files: &[OverlayFile],
+    terms: &[Term],
+) -> Result<Vec<LoadedTerm>, CpError> {
     let mut out = Vec::with_capacity(terms.len());
     for term in terms {
         match term {

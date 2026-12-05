@@ -23,7 +23,7 @@ pub enum Side {
 }
 
 /// Decoded low-rank factor tensors for `scale * B A`.
-pub struct LowRankData {
+pub(crate) struct LowRankData {
     pub a: Vec<f32>,
     pub b: Vec<f32>,
     pub rank: usize,
@@ -32,7 +32,7 @@ pub struct LowRankData {
 }
 
 /// Decoded overlay operation ready to merge into one tensor.
-pub enum LoadedTerm {
+pub(crate) enum LoadedTerm {
     LowRank(LowRankData),
     Spectral {
         q: Vec<f32>,
@@ -62,7 +62,7 @@ pub(crate) fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 /// Slices a row-major buffer along `share.axis`.
-pub fn slice_grid<T: Copy>(
+pub(crate) fn slice_grid<T: Copy>(
     src: &[T],
     shape: &[usize],
     elem: usize,
@@ -451,7 +451,7 @@ pub(crate) fn merge_packed(raw: &mut [u8], shape: &[usize], terms: &[LoadedTerm]
 }
 
 /// Merges `terms` into a float `Weight`, slicing for `share`.
-pub fn merge_weight(
+pub(crate) fn merge_weight(
     w: Weight,
     shape: &[usize],
     terms: &[LoadedTerm],
@@ -490,5 +490,79 @@ pub fn merge_weight(
             Ok(Weight::Packed(form, raw))
         }
         Weight::Filed(_, _) => unreachable!("held above"),
+    }
+}
+
+impl crate::Plan {
+    /// Whether `at` must be streamed unsharded before float merging.
+    pub fn needs_whole(&self, at: usize) -> bool {
+        self.float_terms.contains_key(&at)
+    }
+
+    /// Applies planned replacements and float merges to one weight.
+    pub fn stream_weight(
+        &self,
+        at: usize,
+        mut w: Weight,
+        share: Option<WeightShare>,
+    ) -> Result<Weight, Failure> {
+        if let Some((file, name)) = self.replaces.get(&at) {
+            let vals = self.files[*file].floats(name)?;
+            let shape = &self.shapes[at];
+            if self.float_terms.contains_key(&at) {
+                w = Weight::Floats(Tensor::f32(shape.clone(), vals));
+            } else {
+                let (s, v) = share.map_or_else(
+                    || (shape.clone(), vals.clone()),
+                    |sh| slice_grid(&vals, shape, 1, sh),
+                );
+                return Ok(Weight::Floats(Tensor::f32(s, v)));
+            }
+        }
+        if let Some(terms) = self.float_terms.get(&at) {
+            let loaded = crate::load_terms(&self.files, terms)?;
+            return merge_weight(w, &self.shapes[at], &loaded, share);
+        }
+        Ok(w)
+    }
+
+    /// Streams appended graph-overlay weights starting at `orig_count`.
+    pub fn stream_extra(
+        &self,
+        orig_count: usize,
+        shares: &dyn Fn(u32) -> Option<WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        for (i, src) in self.extra.iter().enumerate() {
+            let at = (orig_count + i) as u32;
+            let (shape, vals) = src.load(&self.files)?;
+            let (s, v) = shares(at).map_or_else(
+                || (shape.clone(), vals.clone()),
+                |sh| slice_grid(&vals, &shape, 1, sh),
+            );
+            take(at, Weight::Floats(Tensor::f32(s, v)))?;
+        }
+        Ok(())
+    }
+
+    /// Applies planned replacements, float merges and extra weights.
+    pub fn apply_held(&self, held: &mut Vec<Weight>) -> Result<(), Failure> {
+        for (at, (file, name)) in &self.replaces {
+            let vals = self.files[*file].floats(name)?;
+            held[*at] = Weight::Floats(Tensor::f32(self.shapes[*at].clone(), vals));
+        }
+        for (at, terms) in &self.float_terms {
+            let loaded = crate::load_terms(&self.files, terms)?;
+            let prev = std::mem::replace(
+                &mut held[*at],
+                Weight::Floats(Tensor::f32(vec![0], Vec::new())),
+            );
+            held[*at] = merge_weight(prev, &self.shapes[*at], &loaded, None)?;
+        }
+        for src in &self.extra {
+            let (s, v) = src.load(&self.files)?;
+            held.push(Weight::Floats(Tensor::f32(s, v)));
+        }
+        Ok(())
     }
 }
