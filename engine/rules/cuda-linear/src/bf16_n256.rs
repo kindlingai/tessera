@@ -215,7 +215,8 @@ fn bf_load(k: &CudaBf16N256, _: usize) -> Option<Load> {
 
 fn pick_site_for<const TARGET: usize>(tree: &Tree, mat: T) -> Option<Bf16N256Site> {
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    let weight = matches!(b.form.name(), "bf16" | "mxint8");
+    // MXINT8 rows start 8-byte aligned when K%256 == 0.
+    let weight = b.form.name() == "bf16" || (b.form.name() == "mxint8" && b.k.is_multiple_of(256));
     if b.x_mx8 || !weight || (!b.x_bf16 && tree.compute_at(mat) != Compute::Bf16) {
         return None;
     }

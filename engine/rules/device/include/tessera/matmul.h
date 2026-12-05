@@ -128,7 +128,7 @@ TESSERA_FN uint4 mx8_bf16x8(u32 eb, u32 lo, u32 hi) {
                       pair(hi, 0x7650u, 0x7651u), pair(hi, 0x7652u, 0x7653u));
 }
 
-// Copies step `si` of `ROWS` rows from `row0` into `raw`.
+// Copies step `si` of `ROWS` 8-byte aligned rows into `raw`.
 template <u32 ROWS, u32 THREADS>
 TESSERA_FN void mx8_stage(u32 (*raw)[MX8_ROW_W], const u8* w, u32 row0, u32 n, u64 row_bytes,
                           u32 si, u32 steps, u32 tid) {
