@@ -1,9 +1,11 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
+pub use batch::{batch_should_chain, pad_tail, prune_batch_drafts, row_lp, take_cols};
 pub use depth::LoadDepth;
 use length::{ADAPTIVE, FIXED, LENGTHS};
 use tessera_engine_comm::{Reader, Writer};
 
+mod batch;
 mod depth;
 #[cfg(test)]
 mod depth_test;
