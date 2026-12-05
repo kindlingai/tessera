@@ -357,18 +357,21 @@ static __device__ __forceinline__ u16 fg_u16_odd(const u32* s, u32 byte_off) {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Scales from `base_off`, codes from `c_off`, strides `SS`, `CS`.
+template <u32 SS = 33u, u32 CS = 33u>
 static __device__ __forceinline__ void fg_mx64_mma_sub(
     const u32* sw0, const u32* sw1, const u32 (*sx)[36], const u32* sxs,
-    u32 base_off, u32 m_base, u32 g, u32 t, u32 lane, float acc[4][4]) {
+    u32 base_off, u32 m_base, u32 g, u32 t, u32 lane, float acc[4][4], u32 c_off = ~0u) {
+    if (c_off == ~0u) c_off = base_off + 1u;
     const u8 *sb0 = reinterpret_cast<const u8*>(sw0), *sb1 = reinterpret_cast<const u8*>(sw1);
     u32 sxs_v[4];
 #pragma unroll
     for (u32 ti = 0u; ti < 4u; ti++) sxs_v[ti] = sxs[m_base + (ti << 3u) + g];
 #pragma unroll
     for (u32 blk = 0u; blk < 4u; blk++) {
-        u32 b_off = base_off + blk * 33u;
+        u32 b_off = base_off + blk * SS;
         u32 sa = (lane & 1u) ? u32(sb1[b_off]) : u32(sb0[b_off]);
-        u32 q_off = b_off + 1u + (t << 2u);
+        u32 q_off = c_off + blk * CS + (t << 2u);
         u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
                     fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
         u32 xu = (blk << 3u) + t, s_sh = blk << 3u;
@@ -393,6 +396,9 @@ static __device__ __forceinline__ void fg_mx64_accum(
     u64 row_bytes, bool /*k512*/, u32 tid, u32 /*warp*/, u32 lane, u32 g, u32 t, u32 n_base,
     u32 m_base, u32 odd_g, fg_mx64_dbuf_smem& sm, float acc[4][4]) {
     if (ch0 >= ch1) return;
+#if defined(MM_MX_PLANAR)
+    row_bytes = k;
+#endif
     fg_mx64_load_sw256(sm.sw[0], w, n, n0, row_bytes, ch0, tid);
     fg_mx64_quant_pair(sm, x, m, k, r0, ch0, tid);
     matmul::cp_wait0();
@@ -405,11 +411,22 @@ static __device__ __forceinline__ void fg_mx64_accum(
         }
         const u32 *sw0 = sm.sw[cur][n_base + g], *sw1 = sm.sw[cur][n_base + g + 8u];
         u32 row_shift = (odd_g ^ (ch & 1u)) << 3u;
+#if defined(MM_MX_PLANAR)
+        // Codes fill bytes 0-255, this chunk's 8 scales follow.
+        if (r0 + m_base < m) {
+            u32 sc = 256u + ((ch & 1u) << 3u);
+            (void)row_shift;
+            fg_mx64_mma_sub<1u, 32u>(sw0, sw1, sm.sx[0], sm.sxs[0], sc, m_base, g, t, lane, acc, 0u);
+            fg_mx64_mma_sub<1u, 32u>(sw0, sw1, sm.sx[1], sm.sxs[1], sc + 4u, m_base, g, t, lane, acc,
+                                     128u);
+        }
+#else
         if (r0 + m_base < m) {
             fg_mx64_mma_sub(sw0, sw1, sm.sx[0], sm.sxs[0], row_shift, m_base, g, t, lane, acc);
             fg_mx64_mma_sub(sw0, sw1, sm.sx[1], sm.sxs[1], row_shift + 132u, m_base, g, t, lane,
                             acc);
         }
+#endif
         if (more) {
             prim::block_sync();
             fg_mx64_quant_pair(sm, x, m, k, r0, ch + 1u, tid);

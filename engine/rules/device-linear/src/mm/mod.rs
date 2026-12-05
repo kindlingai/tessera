@@ -676,8 +676,6 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                     (_, false) => MmKind::Mxfp8Mid,
                 };
                 (kind, ks)
-            } else if form.name() == "mxfp8p" {
-                return Some(Err(format!("m={m} has no planar mxfp8p kernel")));
             } else {
                 let (min_g, target) = (mx_tune.tall_min_groups(), mx_tune.tall_target_groups());
                 let ks = set.unwrap_or_else(|| mx8::mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));
@@ -819,7 +817,9 @@ pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 pub(crate) fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
     let kind = site.kind.fallback_r64()?;
-    if has_bias2(epi.mode) && (!kind.takes_bias2() || site.form.name() != "bf16") {
+    if site.form.name() == "mxfp8p"
+        || has_bias2(epi.mode) && (!kind.takes_bias2() || site.form.name() != "bf16")
+    {
         return None;
     }
     site.rebind(tree, kind, site.ks);

@@ -677,9 +677,6 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let wide_rows = mx_tune.wide_rows();
     let narrow = site.m > 16 && nb < 16;
     let (kind, ks) = if site.m > 16 && site.m <= tall_rows && !narrow {
-        if planar {
-            return None;
-        }
         let min_g = mx_tune.tall_min_groups();
         let target = mx_tune.tall_target_groups();
         let ks = mxfp8_tile_ks(site.m, site.n, site.k, 64, min_g, 64, target);

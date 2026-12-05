@@ -54,11 +54,20 @@ fn planar_widesk_bits() {
     ]);
 }
 
+#[test]
+fn planar_tall_bits() {
+    check_bits(&[
+        (2048, 2048, 48, true, true, "fast_mm"),
+        (2048, 32, 1024, true, true, "fast_mm"),
+        (8192, 256, 40, false, false, "fast_mm"),
+    ]);
+}
+
 fn check_bits(cases: &[Case]) {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
-    let rows = [Dim::bounded(Rows, 64)];
+    let rows = [Dim::bounded(Rows, 2048)];
     let mut rng = Noise(0x0BAD_F8F8);
     for &(k, n, m, x_bf16, y_bf16, rule) in cases {
         let g = linear(&rows, k, n);
@@ -105,12 +114,22 @@ fn check_bits(cases: &[Case]) {
 
 #[test]
 fn planar_multi_bits() {
+    check_multi(&[(2, 2048, 2048), (8, 512, 4096)]);
+}
+
+#[test]
+fn planar_multi_tall_bits() {
+    check_multi(&[(16, 1024, 2048), (40, 512, 2048)]);
+}
+
+/// `(m, n, k)` for three sibling projections.
+fn check_multi(cases: &[(u64, u64, u64)]) {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
     let rows = [Dim::bounded(Rows, 64)];
     let mut rng = Noise(0x0BAD_3333);
-    for (m, n, k) in [(2u64, 2048u64, 2048u64), (8, 512, 4096), (16, 1024, 2048)] {
+    for &(m, n, k) in cases {
         let g = multi_linear_graph(&rows, k, n, 3);
         let weights: Vec<Tensor> = (0..3)
             .map(|_| {

@@ -334,7 +334,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
     let tier = match first.m {
         1..=8 => 0,
         9..=16 => 1,
-        _ if all_n64 && !planar => 3,
+        _ if all_n64 && (r64_dbuf || !planar) => 3,
         17..=32 => 2,
         _ => return None,
     };
@@ -369,7 +369,11 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         let d = 240usize.div_ceil(total_nb).min(3).min(chunks);
         pick_divisor(chunks, d, d)
     };
-    let ks = super::planar_ks(first.form, first.k, ks);
+    let ks = if tier < 3 {
+        super::planar_ks(first.form, first.k, ks)
+    } else {
+        ks
+    };
     let kernel = FastMmMulti {
         count: group.len() as u8,
         m: first.m,
