@@ -142,6 +142,13 @@ pub struct Tree<'a> {
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
     pub knobs: Knobs,
+    /// Shared memory limit per thread group on the platform.
+    pub group_bytes: usize,
+    pub(crate) is_cuda: bool,
+    pub(crate) favored: Option<String>,
+    pub(crate) barred: Vec<String>,
+    pub(crate) scoped: Vec<crate::recipe::Scoped>,
+    pub(crate) labels: Vec<String>,
     /// The platform's architecture name, such as `sm_100`.
     pub chip: String,
     /// Threads per SIMD group on the platform.
@@ -404,7 +411,11 @@ impl<'a> Tree<'a> {
             // Keep every append a full launch would make.
             let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
             let full = needed(g, &all);
-            roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
+            roots.extend((0..g.nodes.len()).filter(|&i| {
+                full[i]
+                    && (g.nodes[i].op.keeps()
+                        || matches!(g.nodes[i].op, Op::Qsa(q) if q.block_cache.is_some()))
+            }));
         }
         let needed = needed(g, &roots);
         let roles = output_roles(g, entry);
@@ -438,6 +449,12 @@ impl<'a> Tree<'a> {
             compute: Compute::default(),
             computes: Vec::new(),
             knobs: Knobs::default(),
+            group_bytes: usize::MAX,
+            is_cuda: false,
+            favored: None,
+            barred: Vec::new(),
+            scoped: Vec::new(),
+            labels: Vec::new(),
             chip: String::new(),
             lanes: crate::module::LANES,
             tile_lanes: tessera_codegen::TILE_LANES,
@@ -781,7 +798,10 @@ impl<'a> Tree<'a> {
 
     /// Whether `t` mutates kept rows or fixed state.
     pub fn appends(&self, t: T) -> bool {
-        matches!(&self.node(t).term, Term::Op(op) if op.keeps())
+        matches!(
+            &self.node(t).term,
+            Term::Op(op) if op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some())
+        )
     }
 
     pub(crate) fn output(&self, t: T) -> bool {
