@@ -762,11 +762,15 @@ pub(crate) fn open_melded(path: &Path) -> Result<Option<File>> {
         }
         return Ok(Some(file));
     }
-    let bundled = path.join(MELDED_FILE);
-    if bundled.is_file() {
-        let file = File::open(&bundled)?;
-        if file.meta("format") == Some(MELDED_FORMAT) {
-            return Ok(Some(file));
+    for bundled in [
+        path.join(MELDED_FILE),
+        path.join("drafter").join(MELDED_FILE),
+    ] {
+        if bundled.is_file() {
+            let file = File::open(&bundled)?;
+            if file.meta("format") == Some(MELDED_FORMAT) {
+                return Ok(Some(file));
+            }
         }
     }
     Ok(None)
