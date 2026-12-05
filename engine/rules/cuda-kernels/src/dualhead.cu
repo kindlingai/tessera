@@ -23,8 +23,9 @@ TESSERA_FN float dh_warp_sum(float v) {
     return v;
 }
 
+// NaN and -inf never win, as in the plain argmax.
 TESSERA_FN void dh_better(float v, u32 i, float& bv, u32& bi) {
-    if (v > bv || (v == bv && i < bi)) {
+    if (v > dh_neg_inf() && (v > bv || (v == bv && i < bi))) {
         bv = v;
         bi = i;
     }
@@ -105,13 +106,16 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
     __shared__ u32 floor_at[DH_MASK * DH_WARPS];
     u32 groups = k >> 5u;
     for (u32 t = threadIdx.x; t < rows * groups; t += DH_THREADS) {
-        float xv[8], ss = 0.0f;
-        for (u32 h = 0u; h < 4u; h++) {
-            dh_x8(x, x_bf16, u64(t) * 32u + h * 8u, xv);
-#pragma unroll
-            for (u32 j = 0u; j < 8u; j++) ss = fmaf(xv[j], xv[j], ss);
+        // Scaled by the largest input so squares stay in range.
+        float xv[8], m = 0.0f, ss = 0.0f;
+        for (u32 h = 0u; h < 8u; h++) {
+            dh_x8(x, x_bf16, u64(t) * 32u + (h & 3u) * 8u, xv);
+            for (u32 j = 0u; j < 8u; j++) {
+                float y = h < 4u ? 0.0f : xv[j] / m;
+                m = h < 4u ? fmaxf(m, fabsf(xv[j])) : m, ss = fmaf(y, y, ss);
+            }
         }
-        xn[t] = sqrtf(ss);
+        xn[t] = m > 0.0f ? m * sqrtf(ss) * 1.0001f : 0.0f;
     }
     for (u32 t = threadIdx.x; t < DH_MASK * DH_WARPS; t += DH_THREADS) floors[t] = dh_neg_inf(), floor_at[t] = n;
     prim::block_sync();
@@ -167,7 +171,8 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
 #pragma unroll
                 for (u32 r = 0u; r < DH_ROWS; r++) {
                     if (r0 + r >= rows || i0 + v >= last) break;
-                    float a = dh_warp_sum(acc[v][r]), b = dh_warp_sum(bnd[v][r]);
+                    // The absolute term covers subnormal rounding in both dots.
+                    float a = dh_warp_sum(acc[v][r]), b = dh_warp_sum(bnd[v][r]) + ldexpf(k, -140);
                     if (lane != 0u) continue;
                     out[u64(r0 + r) * n + i0 + v] = __float_as_uint(a + b);
                     u32 at = warp * DH_MASK + r0 + r;
@@ -203,8 +208,10 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
     for (u32 g = blockIdx.x * DH_TILE + warp * 32u; g < last; g += DH_WARPS * 32u) {
         u32 want = 0u;
         for (u32 r = 0u; r < rows; r++) {
-            float u = g + lane < last ? __uint_as_float(screen[u64(r) * n + g + lane]) : dh_neg_inf();
-            want |= u32(u >= __uint_as_float(floors[r])) << r;
+            // A non-finite bound or floor certifies nothing: rescore.
+            float u = g + lane < last ? __uint_as_float(screen[u64(r) * n + g + lane]) : 0.0f;
+            float f = __uint_as_float(floors[r]);
+            want |= u32(g + lane < last && (!(u < f) || !isfinite(u) || !isfinite(f))) << r;
         }
         for (u32 any = __ballot_sync(0xffffffffu, want != 0u); any != 0u; any &= any - 1u) {
             u32 j = __ffs(any) - 1u;

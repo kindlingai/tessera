@@ -9,6 +9,8 @@ use tessera_lower::{
 use tessera_mem::screen::{GROUP, NAME, dot_slack, err_step};
 
 const LANES: usize = 32;
+/// INT4 record bytes per element.
+const SCREEN: f64 = 0.5 + 3.0 / GROUP as f64;
 /// Elements one warp pass covers, eight per lane.
 const PASS: usize = 8 * LANES;
 
@@ -83,6 +85,8 @@ struct Head {
     k: usize,
     x_bf16: bool,
     exact: bool,
+    /// Expected candidate share per row, per mille.
+    share: usize,
     tune: base::Tune,
 }
 
@@ -143,21 +147,36 @@ impl Head {
         }
     }
 
+    /// Rescored rows: the expected union of each row's candidates.
+    fn union(&self) -> f64 {
+        1.0 - (1.0 - self.share as f64 / 1000.0).powi(self.rows as i32)
+    }
+
     fn load(&self) -> Load {
         let (rows, n, k) = (self.rows as f64, self.n as f64, self.k as f64);
         let x = rows * k * if self.x_bf16 { 2.0 } else { 4.0 };
-        let (groups, weight) = match self.stage {
-            Stage::Screen => (self.tiles(), n * k * (0.5 + 3.0 / GROUP as f64)),
-            Stage::Fold(..) => (self.rows, 8.0 * rows * self.tiles() as f64),
-            Stage::Rescore => (self.tiles(), 2.0 * n * k / LANES as f64),
-            Stage::Logits(_) => (self.n.div_ceil(self.tune.warps()), 2.0 * n * k),
+        let (bounds, pairs) = (4.0 * rows * n, 8.0 * rows * self.tiles() as f64);
+        let passes = self.rows.div_ceil(self.tune.rows()) as f64;
+        let (groups, reads, written) = match self.stage {
+            Stage::Screen => (self.tiles(), vec![x, n * k * SCREEN], bounds + pairs),
+            Stage::Fold(..) => (self.rows, vec![pairs], 4.0 * rows),
+            Stage::Rescore => (
+                self.tiles(),
+                vec![x, bounds, 2.0 * n * k * self.union()],
+                pairs,
+            ),
+            Stage::Logits(_) => (
+                self.n.div_ceil(self.tune.warps()),
+                vec![x, 2.0 * n * k * passes],
+                bounds,
+            ),
         };
         Load {
             threads: groups * self.threads(),
             group: self.threads(),
             trips: (self.tune.tile() / self.tune.warps() * self.k / PASS) as f64,
-            reads: vec![x, weight, 4.0 * rows * n],
-            written: 4.0 * rows * n,
+            reads,
+            written,
             flight: 16.0,
             ..Load::default()
         }
@@ -233,6 +252,7 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Result<(T, T, Hea
             k,
             x_bf16,
             exact,
+            share: Share::of(&tree.knobs).cand(),
             tune,
         },
     ))
@@ -255,7 +275,10 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         first,
         whole,
     } = tree.site(at)?;
-    let matmul = !tree.root(mat) && tree.node(mat).term == Term::Op(Op::Matmul);
+    // BF16 logits would round ties that the f32 rescore separates.
+    let matmul = !tree.root(mat)
+        && tree.node(mat).term == Term::Op(Op::Matmul)
+        && tree.node(mat).form.name() == "f32";
     if top_k != 1 || !matmul || tree.node(tree.node(mat).args[1]).form.name() != NAME {
         return None;
     }
@@ -263,9 +286,8 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         if h.rows != rows || h.n != width || first != 0 || whole != width {
             return Err("the pick covers part of the head".into());
         }
-        // Past this, candidates are modeled to read every BF16 row.
-        let keep = (1.0 - Share::of(&tree.knobs).cand() as f64 / 1000.0).powi(rows as i32);
-        if rows > LANES || (h.exact && keep <= (0.5 + 3.0 / GROUP as f64) / 2.0) {
+        // Past this, screen and candidates outread the BF16 rows.
+        if rows > LANES || (h.exact && 1.0 - h.union() <= SCREEN / 2.0) {
             return Err(format!("{rows} rows: the BF16 head reads less"));
         }
         let (x, w, tiles) = (Read::Node(x), Read::Node(w), h.tiles());

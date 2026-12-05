@@ -11,7 +11,7 @@ pub const HEAD: usize = 16;
 /// Elements under one scale and one error code.
 pub const GROUP: usize = 32;
 /// The least scale an error bound uses.
-const MIN_SCALE: f32 = 1.0 / (1u32 << 22) as f32;
+pub(crate) const MIN_SCALE: f32 = 1.0 / (1u32 << 22) as f32;
 /// Error codes run from zero to this.
 const ERR_MAX: u32 = 255;
 
@@ -27,9 +27,9 @@ pub fn dot_slack(k: usize) -> f32 {
 }
 
 /// Elements in one record of codes, scales and error codes.
-const RECORD: usize = 256;
+pub(crate) const RECORD: usize = 256;
 /// Record bytes: codes, then f16 scales, then error codes.
-const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
+pub(crate) const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
 
 /// Head, BF16 plane, then one INT4 record per 256 elements.
 pub struct Int4Bf16;
@@ -37,8 +37,11 @@ pub struct Int4Bf16;
 impl Int4Bf16 {
     /// One block's codes, scale and error code.
     fn group(data: &[f32], codes: &mut [u8], scale: &mut [u8]) -> u8 {
+        // Bound the error of the BF16 values that rescoring reads.
         let mut block = [0.0f32; GROUP];
-        block[..data.len()].copy_from_slice(data);
+        for (b, &x) in block.iter_mut().zip(data) {
+            *b = Bf16::from(x).into();
+        }
         let packed = INT4_G32.pack(&block);
         scale.copy_from_slice(&packed[..2]);
         codes.copy_from_slice(&packed[2..]);
@@ -129,8 +132,11 @@ impl Form for Int4Bf16 {
     fn bytes(&self, elements: usize) -> usize {
         HEAD + 2 * elements + elements.div_ceil(RECORD) * RECORD_BYTES
     }
+    /// Whole records, then a partial one after its packed codes.
     fn elements(&self, offset: usize) -> usize {
-        offset.saturating_sub(HEAD) * RECORD / (2 * RECORD + RECORD_BYTES)
+        let (body, whole) = (offset.saturating_sub(HEAD), 2 * RECORD + RECORD_BYTES);
+        let tail = (body % whole).saturating_sub(RECORD_BYTES) / 2;
+        body / whole * RECORD + tail
     }
     /// Planes do not split along an axis.
     fn share(&self, _: &[u8], _: [usize; 3], _: [usize; 2]) -> Option<Vec<u8>> {
