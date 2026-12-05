@@ -926,6 +926,22 @@ fn run_mtp_req(
          start,
          _,
          remaining| {
+            if remaining == 0 {
+                if !pending_tokens.is_empty()
+                    && (*pending_start as usize + pending_tokens.len()) <= max_ctx
+                {
+                    drafter.run_taps(
+                        target,
+                        (0, *pending_start),
+                        pending_tokens,
+                        pending_taps.as_in(),
+                        Wants::NONE,
+                        true,
+                    )?;
+                }
+                *last_lp = None;
+                return Ok(None);
+            }
             let avail = depth
                 .min(spec.max_k())
                 .min(remaining.saturating_sub(1))
@@ -953,14 +969,15 @@ fn run_mtp_req(
          _,
          (pending_start, pending_tokens, pending_taps, spec, last_lp, vocab),
          start,
-         drafted,
-         accepted,
+         (spec_n, spec_acc),
+         commit,
          posterior,
          mut taps,
          stats| {
-            spec.observe(drafted, accepted, last_lp.as_deref());
-            stats.mtp_steps += 1;
-            let commit = 1 + accepted;
+            if spec_n > 0 {
+                spec.observe(spec_n, spec_acc, last_lp.as_deref());
+                stats.mtp_steps += 1;
+            }
             vocab.observe(&posterior[..commit]);
             *pending_start = start as u32;
             *pending_tokens = posterior[..commit].to_vec();
