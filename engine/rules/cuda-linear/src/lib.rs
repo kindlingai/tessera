@@ -53,10 +53,13 @@ pub(crate) fn flag(cond: bool, bit: u32) -> u32 {
     if cond { bit } else { 0 }
 }
 
+/// A weight form check for `match_matmul`.
+pub(crate) type WeightForm = fn(&dyn Stored) -> bool;
+
 pub(crate) fn match_matmul(
     tree: &Tree,
     at: T,
-    form_name: &str,
+    weight: WeightForm,
     k_mult: usize,
 ) -> Option<MatmulSite> {
     let node = tree.node(at);
@@ -70,7 +73,7 @@ pub(crate) fn match_matmul(
         return None;
     }
     let w_node = tree.node(w_t);
-    if w_node.form.name() != form_name {
+    if !weight(w_node.form) {
         return None;
     }
     let [n, k] = w_node.shape[..] else {

@@ -7,7 +7,7 @@ use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
 use tessera_graph::Order;
-use tessera_linear::io::{pick_divisor, x_accepts};
+use tessera_linear::io::{mx8_code, pick_divisor, x_accepts};
 use tessera_linear::{MatmulBase, find_mxfp8_siblings};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -174,6 +174,7 @@ fn multi_source(k: &FastMmMulti) -> Source {
             defs.push(("MM_MX_W8A16", 1));
         }
     }
+    defs.extend(mx8_code(k.form));
     linear_source_with(k.entry(), defs)
 }
 
@@ -378,7 +379,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         k: first.k,
         ks,
         tier,
-        dbuf: tier == 3 && r64_dbuf,
+        dbuf: tier == 3 && r64_dbuf && first.form.name() == "mxfp8",
         w8a16,
         x_bf16: first.x_bf16,
         y_bf16,
@@ -399,9 +400,10 @@ pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>
 
 fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 9, 256)?;
-    if !group
-        .iter()
-        .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
+    if first.form.name() != "mxfp8"
+        || !group
+            .iter()
+            .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
     {
         return None;
     }

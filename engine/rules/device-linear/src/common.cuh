@@ -329,7 +329,7 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(TESSERA_MX_NATIVE)
 union alignas(16) fg_mx64_smem {
     struct {
         u32 sw[2][64][36];

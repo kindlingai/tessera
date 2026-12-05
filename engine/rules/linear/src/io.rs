@@ -35,6 +35,16 @@ pub fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs
     }
 }
 
+/// An MX weight form with 8-bit codes after an E8M0 scale: `mxfp8` or `mxint8`.
+pub fn mx8_weight(form: &dyn Stored) -> bool {
+    matches!(form.name(), "mxfp8" | "mxint8")
+}
+
+/// The kernel define that selects signed-byte weight codes.
+pub fn mx8_code(form: &dyn Stored) -> Option<(&'static str, usize)> {
+    (form.name() == "mxint8").then_some(("W_I8", 1))
+}
+
 pub fn x_accepts(x_bf16: bool, form: &dyn Stored) -> bool {
     form.name() == if x_bf16 { "bf16" } else { "f32" }
 }

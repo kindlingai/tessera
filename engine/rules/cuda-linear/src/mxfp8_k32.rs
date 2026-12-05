@@ -553,7 +553,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
 }
 
 fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site = match_matmul(tree, at, "mxfp8", 32)?;
+    let site = match_matmul(tree, at, |f| f.name() == "mxfp8", 32)?;
     if site.k.is_multiple_of(256) {
         return None;
     }

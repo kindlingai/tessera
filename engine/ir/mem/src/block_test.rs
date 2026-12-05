@@ -1,4 +1,6 @@
-use crate::block::{INT2_G32, INT4_G32, INT4_G128, MXFP4, MXFP8, NVFP4, Q4_0, Q8_0, join_nvfp4};
+use crate::block::{
+    INT2_G32, INT4_G32, INT4_G128, MXFP4, MXFP8, MXINT8, NVFP4, Q4_0, Q8_0, join_nvfp4,
+};
 use crate::form::Form;
 
 /// Each form keeps `data` within a share of its largest.
@@ -12,6 +14,7 @@ fn blocks_round_trip() {
         (&Q4_0, 0.07),
         (&NVFP4, 0.17),
         (&MXFP8, 0.07),
+        (&MXINT8, 0.01),
         (&MXFP4, 0.17),
         (&INT4_G32, 0.07),
         (&INT4_G128, 0.07),
@@ -44,8 +47,13 @@ fn blocks_round_trip() {
         (68, 36, 40)
     );
     assert_eq!(
-        (MXFP8.bytes(64), MXFP4.bytes(64), INT4_G128.bytes(128)),
-        (66, 34, 66)
+        (
+            MXFP8.bytes(64),
+            MXINT8.bytes(64),
+            MXFP4.bytes(64),
+            INT4_G128.bytes(128)
+        ),
+        (66, 66, 34, 66)
     );
     assert_eq!(
         (Q4_0.elements(36), NVFP4.offset(32), NVFP4.offset(0)),
@@ -106,7 +114,7 @@ fn pack_and_dot_edges() {
 
     let forms: &[&dyn Form] = &[
         &Q8_0, &Q4_0, &NVFP4, &MXFP8, &MXFP4, &INT4_G32, &INT4_G128, &INT2_G32, &INT2_G128,
-        &FP8_G128,
+        &FP8_G128, &MXINT8,
     ];
     // Zero blocks must unpack to zero for every code bias.
     let zeros = vec![0.0f32; 128];
