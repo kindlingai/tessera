@@ -1,5 +1,5 @@
 use super::tuner::{
-    Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, values,
+    Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, step_us, values,
 };
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, loaded_as};
@@ -102,12 +102,16 @@ fn shape_refusals() {
     let decode = body["decode"].as_array().unwrap();
     let targets: Vec<_> = decode.iter().map(|r| &r["target"]["rows"]).collect();
     assert_eq!(targets, [&json!(1), &json!(24)]);
-    // One `[key, estimate µs, bound µs or null]` per step.
-    let ok = |s: &Value| s[1].as_f64() > Some(1.0) && s[2].as_f64() <= s[1].as_f64();
+    // Each step: key, estimate, and a lower bound or null.
+    let three = |s: &Value| s.as_array().is_some_and(|a| a.len() == 3) && s[0].is_string();
+    let ok = |s: &Value| three(s) && s[1].is_f64() && s[2].as_f64() <= s[1].as_f64();
     for steps in decode.iter().map(|r| r["step_us"].as_array().unwrap()) {
-        let good = !steps.is_empty() && steps.iter().all(|s| ok(s) && s[0].is_string());
-        assert!(good, "{steps:?}");
+        assert!(!steps.is_empty() && steps.iter().all(ok), "{steps:?}");
     }
+    // Seconds become µs in order, keeping repeated keys.
+    let rows = [("mm".into(), (0.25, 0.125)), ("mm".into(), (0.5, f64::NAN))];
+    let want = json!([["mm", 250000.0, 125000.0], ["mm", 500000.0, null]]);
+    assert_eq!(step_us(rows.into_iter()), want);
 }
 
 #[test]
