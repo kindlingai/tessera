@@ -395,6 +395,7 @@ mod device {
     ) {
         let copies: Vec<f32> = (0..BATCH).flat_map(|_| row.iter().copied()).collect();
         let buf = upload(ctx, &copies);
+        let (ptr, width) = (buf.device_ptr(), row.len());
         let weights = Sampler::new(c).weights(&mut row.to_vec(), None, &[]);
         let top_k = c.top_k.min(u32::MAX as usize) as u32;
         let mut units = units.to_vec();
@@ -402,9 +403,7 @@ mod device {
         for part in units.chunks(BATCH) {
             let each = |&u| SampleRow::new(c.temperature, c.top_p, c.min_p, u, top_k);
             let params: Vec<SampleRow> = part.iter().map(each).collect();
-            let got = sampler
-                .draw(ctx, buf.device_ptr(), row.len(), &params)
-                .unwrap();
+            let got = sampler.draw(ctx, ptr, width, &params).unwrap();
             for (&unit, id) in part.iter().zip(got) {
                 assert_eq!(id, weights.draw(unit), "{c:?} at unit {unit}");
             }
@@ -412,9 +411,7 @@ mod device {
             let drafts = [weights.draw(0.5), weights.draw(0.0), 0, NO_DRAFT];
             let ask = |i: usize| VerifyRow::new(params[i], drafts[i % 4], i as u32);
             let asks: Vec<_> = (0..params.len()).map(ask).collect();
-            let got = sampler
-                .verify(ctx, buf.device_ptr(), row.len(), &asks)
-                .unwrap();
+            let got = sampler.verify(ctx, ptr, width, &asks).unwrap();
             for (a, dev) in asks.iter().zip(got) {
                 let host = weights.drawn(a.draft, a.sample.unit);
                 assert_eq!(dev, host, "{c:?} verify {a:?}");
@@ -469,6 +466,8 @@ mod device {
             cfg(1.0, 0.0, 0.0, 0),
             cfg(1.0, 1.0, 1.0, 0),
             cfg(0.6, 1.0, 0.05, 0),
+            cfg(1.0, 1.0, 2.0, 0),
+            cfg(1.0, 0.9, 2.0, 0),
         ];
         for width in [257, 300, 1 << 16, VOCAB] {
             let row = falling(width);

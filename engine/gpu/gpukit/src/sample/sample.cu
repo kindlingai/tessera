@@ -454,7 +454,9 @@ __device__ void sample_core(
 
         unsigned int n = sm_cnt;
         if (n <= 1u) {
-            if (tid == 0u) sample_one(res, argmax_id, draft, sample_fix(1.0f, scale));
+            // No candidate: the host's argmax, weighing one.
+            unsigned long long one = (n == 0u) ? 1ull : sample_fix(1.0f, scale);
+            if (tid == 0u) sample_one(res, argmax_id, draft, one);
             return;
         }
 
@@ -643,6 +645,8 @@ __device__ void sample_core(
         res->total = total;
         res->held = held;
         if (win == SAMPLE_THREADS) res->id = argmax_id;
+        // Kept weights are at least one: zero means none kept.
+        if (total == 0ull) sample_one(res, argmax_id, draft, 1ull);
     }
     __syncthreads();
 
