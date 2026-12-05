@@ -169,10 +169,28 @@ fn schema_kinds() {
     );
 }
 
+/// Verifies decode fingerprints stay fixed on threshold no-ops.
+fn check_fingerprints(slot: &Slot) {
+    let fp = |shape: Value| {
+        let ask = json!({"recipe": {"shape": shape}, "rows": 4});
+        json(slot, "/tune/explain", Some(ask)).1["decode"]["fingerprint"].clone()
+    };
+    let base = fp(json!([]));
+    assert!(base.as_str().is_some_and(|s| s.len() == 16));
+    assert_eq!(fp(json!([["add_rms_norm:block_min,rows=4..4", 256]])), base);
+    assert_eq!(
+        fp(json!([["add_rms_norm:block_min,rows=4..4", 1024]])),
+        base
+    );
+    assert_ne!(fp(json!([["listed_fused:warps,rows=4..4", 4]])), base);
+    assert_ne!(fp(json!([["argmax:argmax_threads,rows=4..4", 128]])), base);
+}
+
 #[test]
 fn explain_plain_reads() {
+    let slot = slot();
     let ask = json!({"recipe": {"shape": [["lanes:max_rows,rows=2..8", 4]]}, "rows": [1, 4]});
-    let (status, body) = json(&slot(), "/tune/explain", Some(ask));
+    let (status, body) = json(&slot, "/tune/explain", Some(ask));
     assert_eq!(status, 200, "{body}");
     let find_lanes = |i: usize| {
         body["decode"][i]["values"]
@@ -189,6 +207,7 @@ fn explain_plain_reads() {
         (&json!("default"), &json!(32), &json!(32))
     );
     assert_eq!((&r4["from"], &r4["value"]), (&json!("recipe"), &json!(4)));
+    check_fingerprints(&slot);
 }
 
 #[test]
