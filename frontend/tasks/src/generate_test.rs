@@ -133,10 +133,16 @@ fn check_stop_token_identity() {
         .generate(vec![0], params, Box::new(move |step| tx.send(step).is_ok()))
         .unwrap();
     let (_, mut engine_sink) = queue.recv().unwrap();
+    assert!(engine_sink(Event::Spec {
+        drafted: 4,
+        accepted: 2,
+    }));
     assert!(engine_sink(Event::Token(0)));
     assert!(engine_sink(Event::Token(1)));
     assert!(!engine_sink(Event::Done(Reason::Stop)));
     let steps: Vec<Step> = rx.try_iter().collect();
+    let mut want_spec = tessera_engine::SpecStats::default();
+    want_spec.record(4, 2);
     assert_eq!(
         steps,
         vec![
@@ -156,6 +162,7 @@ fn check_stop_token_identity() {
                 token: 2,
                 text: "é".into()
             },
+            Step::Spec(want_spec),
             Step::Done {
                 text: String::new(),
                 finish: Finish::Stop,
