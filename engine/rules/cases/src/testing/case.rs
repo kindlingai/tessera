@@ -6,7 +6,7 @@ use tessera_graph::DimName;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
 use tessera_run_device::testing::host;
-use tessera_testkit::graphs::{Gate, Route, resid_gate, route};
+use tessera_testkit::graphs::{Gate, GateDown, Route, gate_down, resid_gate, route};
 
 /// One graph, its sizes, one device, one expected plan.
 #[derive(Debug, Deserialize)]
@@ -33,6 +33,7 @@ pub struct Case {
 pub enum Graph {
     Gate(Gate),
     Route(Route),
+    GateDown(GateDown),
 }
 
 /// The device the pick check lowers for.
@@ -61,6 +62,8 @@ pub struct Mock {
     pub group_bytes: Option<usize>,
     /// The bf16 matrix tile, if the device has one.
     pub bf16_tile: Option<[usize; 3]>,
+    /// The block-scaled mxfp8 tile, if the device has one.
+    pub mxfp8_tile: Option<[usize; 3]>,
 }
 
 /// Forms of weights, activations and outputs, by name.
@@ -96,6 +99,7 @@ impl Graph {
     pub fn build(&self) -> tessera_graph::Graph {
         match self {
             Graph::Gate(spec) => resid_gate(spec),
+            Graph::GateDown(spec) => gate_down(spec),
             Graph::Route(spec) => route(spec),
         }
     }
@@ -114,6 +118,13 @@ impl Graph {
                 let mut spec = spec.clone();
                 if !sized {
                     (spec.width, spec.top_k, spec.max_rows) = (0, 0, 0);
+                }
+                format!("{spec:?}")
+            }
+            Graph::GateDown(spec) => {
+                let mut spec = spec.clone();
+                if !sized {
+                    (spec.rank, spec.max_rows) = (0, 0);
                 }
                 format!("{spec:?}")
             }
@@ -222,6 +233,7 @@ impl Mock {
         plat.bandwidth = self.bandwidth;
         if let Some(row) = plat.row.as_mut() {
             row.bf16_tile = self.bf16_tile;
+            row.mxfp8_tile = self.mxfp8_tile;
         }
         Ok(plat)
     }

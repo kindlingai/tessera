@@ -4,6 +4,7 @@ mod compare;
 mod epi;
 mod fill;
 mod gate;
+mod gate_down;
 mod net;
 mod noise;
 mod picked;

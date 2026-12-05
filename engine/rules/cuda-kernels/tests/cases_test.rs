@@ -1,0 +1,17 @@
+//! The JSON lowering cases in `tests/cases`.
+
+use tessera_cuda_kernels as _;
+use tessera_kernels as _;
+use tessera_linear as _;
+use tessera_rocm_kernels as _;
+
+use std::path::Path;
+
+#[test]
+fn cases_match() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
+    tessera_rule_cases::testing::check_dir(
+        &dir,
+        &["cuda_gate_down_mxfp8", "cuda_route", "rocm_route"],
+    );
+}
