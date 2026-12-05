@@ -443,8 +443,7 @@ pub struct BatchMtp<'a> {
     pub(crate) mode: mode::Lone,
     /// Recurrent state checkpoints per slot for exact reuse.
     pub(crate) snaps: SlotSnaps,
-    /// Coalesced prefix cut targets per slot, ascending.
-    pub(crate) coalesce_cuts: Vec<Vec<usize>>,
+    pub(crate) coalesce_cuts: tessera_engine_hooks::CoalesceCuts,
     pub(crate) load: Option<LoadDepth>,
 }
 
@@ -489,7 +488,7 @@ impl<'a> BatchMtp<'a> {
             reuse: false,
             mode: mode::Lone::default(),
             snaps: SlotSnaps::new(slots),
-            coalesce_cuts: vec![Vec::new(); slots],
+            coalesce_cuts: tessera_engine_hooks::CoalesceCuts::new(slots, |_, _| None),
         })
     }
 

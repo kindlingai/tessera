@@ -38,8 +38,8 @@ mod taps_test;
 pub mod visual;
 
 pub use coalesce::{
-    CoalesceCfg, CoalesceLeader, coalesce_len, pick_waiting, replay_mtp_admit, take_cut,
-    trim_slot_rows,
+    CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, replay_mtp_admit,
+    take_cut, trim_slot_rows,
 };
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};

@@ -1,8 +1,8 @@
 //! Unit tests for live prefix coalescing and active-slot forking.
 
 use super::{
-    CoalesceCfg, CoalesceLeader, CoalescePlan, add_cut, coalesce_len, pick_waiting, plan_coalesce,
-    take_cut, trim_slot_rows,
+    CoalesceCfg, CoalesceCuts, CoalesceLeader, CoalescePlan, add_cut, coalesce_len, pick_waiting,
+    plan_coalesce, take_cut, trim_slot_rows,
 };
 use crate::{Kept, Read, Request, Row, SnapTrack};
 use std::collections::VecDeque;
@@ -54,7 +54,7 @@ fn plan_coalesce_cases() {
     let empty = SnapTrack::default();
     let id = snaps.pick_or_force(1984, 2200, true);
     snaps.record(1984, id);
-    let no_cuts = vec![Vec::new(); 4];
+    let no_cuts = CoalesceCuts::new(4, |_, _| None);
 
     let run = |src: &[u32], req: &[u32], fed: usize, grow: bool, s: &SnapTrack, cfg| {
         let l = CoalesceLeader {
@@ -115,17 +115,30 @@ fn plan_coalesce_cases() {
         CoalescePlan::None
     );
     // Bounded cuts cap at 2 and reuse existing cuts.
-    let mut cuts = vec![vec![1024, 1536], Vec::new()];
+    let mut cuts = CoalesceCuts::new(2, |_, _| None);
+    cuts[0] = vec![1024, 1536];
     let l = CoalesceLeader::of(0, &lt, (lt.len(), 512, 512), Some(&empty));
+    let hold = |cuts: &CoalesceCuts| plan_coalesce(&[l], cuts, &ft, ft.len() - 1, (64, 0, 0, true));
     assert_eq!(
-        plan_coalesce(&[l], &cuts, &ft, ft.len() - 1, (64, 0, 0, true)),
+        hold(&cuts),
         CoalescePlan::Hold {
             leader_idx: 0,
             target: 1536
         }
     );
-    add_cut(&mut cuts[0], 2048);
+    add_cut(&mut cuts[0], 2048, 2);
     assert_eq!(cuts[0], vec![1024, 1536]);
+    // `coalesce:cuts` raises the cap. `coalesce:min_prefix` skips short prompts.
+    cuts.tune(|_, name| (name == "cuts").then_some(3));
+    assert_eq!(
+        hold(&cuts),
+        CoalescePlan::Hold {
+            leader_idx: 0,
+            target: 2048
+        }
+    );
+    cuts.tune(|_, name| (name == "min_prefix").then_some(ft.len()));
+    assert_eq!(hold(&cuts), CoalescePlan::None);
 
     // Warm adoption preserves extra forced landmark cap across extensions.
     let mut s2 = SnapTrack::default();
@@ -159,8 +172,8 @@ fn plan_coalesce_cases() {
     );
 
     let mut c = Vec::new();
-    add_cut(&mut c, 1984);
-    add_cut(&mut c, 1024);
+    add_cut(&mut c, 1984, 2);
+    add_cut(&mut c, 1024, 2);
     assert_eq!(coalesce_len(&c, 512, 1024), 512);
     assert!(take_cut(&mut c, 1024) && !take_cut(&mut c, 1024));
 }
@@ -202,7 +215,7 @@ fn pick_waiting_edge_cases() {
         ),
     ]);
     let mut free = Vec::new();
-    let mut cuts = vec![Vec::new(); 4];
+    let mut cuts = CoalesceCuts::new(4, |_, _| None);
     let cfg = CoalesceCfg::batch(true, true, true);
     let (picked, need) = pick_waiting(
         (Some(&mut fit_kept), &mut free, &waiting, 0),

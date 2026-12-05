@@ -6,11 +6,62 @@ mod test;
 use crate::kept::{ExactAdopt, FIRST_BUCKET, Kept, PROMPT_END, SnapTrack, TAG};
 use crate::{Error, Hooks, Request, Row};
 use std::collections::VecDeque;
+use std::ops::{Index, IndexMut};
 
-/// Minimum shared prefix tokens to coalesce onto a live leader.
-const MIN_COALESCE: usize = 1024;
-/// Maximum forced host landmark snapshots allocated per active leader.
-const MAX_COALESCE_CUTS: usize = 2;
+const MIN_PREFIX: usize = 1024;
+const MOST_CUTS: usize = 2;
+
+tessera_lower::knob_table! {
+    kernel "coalesce" as CoalesceKnobs;
+    // Shared prompt tokens a follower needs to join a leader.
+    min_prefix = MIN_PREFIX, knob 1..=usize::MAX as u64;
+    // Forced host landmark snapshots per active leader. Zero disables waiting.
+    cuts = MOST_CUTS, knob 0..=usize::MAX as u64;
+}
+
+/// Coalesced prefix cut targets per slot, ascending, and their knobs.
+#[derive(Clone, Debug)]
+pub struct CoalesceCuts {
+    slots: Vec<Vec<usize>>,
+    min: usize,
+    most: usize,
+}
+
+impl CoalesceCuts {
+    /// No cuts for `slots`, with `coalesce:*` knobs from `knob`.
+    pub fn new(slots: usize, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        let mut cuts = Self {
+            slots: vec![Vec::new(); slots],
+            min: MIN_PREFIX,
+            most: MOST_CUTS,
+        };
+        cuts.tune(knob);
+        cuts
+    }
+
+    /// Takes `coalesce:min_prefix` and `coalesce:cuts` when set.
+    pub fn tune(&mut self, knob: impl Fn(&str, &str) -> Option<usize>) {
+        if let Some(min) = knob("coalesce", "min_prefix") {
+            self.min = min;
+        }
+        if let Some(most) = knob("coalesce", "cuts") {
+            self.most = most;
+        }
+    }
+}
+
+impl Index<usize> for CoalesceCuts {
+    type Output = Vec<usize>;
+    fn index(&self, slot: usize) -> &Vec<usize> {
+        &self.slots[slot]
+    }
+}
+
+impl IndexMut<usize> for CoalesceCuts {
+    fn index_mut(&mut self, slot: usize) -> &mut Vec<usize> {
+        &mut self.slots[slot]
+    }
+}
 
 /// Active sequence eligible to share its prefix with waiting followers.
 #[derive(Clone, Copy)]
@@ -117,7 +168,7 @@ pub type WaitQueue<'a, S> = (
 pub fn pick_waiting<S>(
     (mut kept, free, waiting, start): WaitQueue<'_, S>,
     leaders: &[CoalesceLeader<'_>],
-    cuts: &mut [Vec<usize>],
+    cuts: &mut CoalesceCuts,
     cfg: CoalesceCfg,
     allow_reuse: bool,
     mut allow: impl FnMut(tessera_kv::Stats, usize) -> bool,
@@ -148,7 +199,10 @@ pub fn pick_waiting<S>(
         match place_coalesce(k, leaders, cuts, req, limit, (cfg, can, reuse), |extra| {
             allow(pool, extra)
         }) {
-            PlaceResult::Hold(slot, target) => add_cut(&mut cuts[slot as usize], target),
+            PlaceResult::Hold(slot, target) => {
+                let most = cuts.most;
+                add_cut(&mut cuts[slot as usize], target, most);
+            }
             PlaceResult::Adopt(ad) => return (Some((idx, ad, limit)), 0),
             PlaceResult::Grow(need) => return (None, need),
             PlaceResult::Full => return (None, 0),
@@ -173,7 +227,7 @@ enum PlaceResult {
 fn place_coalesce(
     kept: &mut Kept,
     leaders: &[CoalesceLeader<'_>],
-    cuts: &[Vec<usize>],
+    cuts: &CoalesceCuts,
     req: &Request,
     limit: usize,
     (cfg, can_coalesce, reuse): (CoalesceCfg, bool, bool),
@@ -186,7 +240,7 @@ fn place_coalesce(
         && page > 0
         && kept.ring_slack == usize::MAX
         && kept.has_free_slot()
-        && limit >= MIN_COALESCE + drop
+        && limit >= cuts.min + drop
     {
         let fb = kept.best_exact_len(&req.tokens, limit, drop, cfg.exact);
         plan_coalesce(
@@ -324,9 +378,9 @@ pub fn coalesce_len(cuts: &[usize], pos0: usize, len: usize) -> usize {
     }
 }
 
-/// Inserts a deduplicated ascending cut boundary up to `MAX_COALESCE_CUTS`.
-fn add_cut(cuts: &mut Vec<usize>, target: usize) {
-    if !cuts.contains(&target) && cuts.len() < MAX_COALESCE_CUTS {
+/// Inserts a deduplicated ascending cut boundary up to `most` cuts.
+fn add_cut(cuts: &mut Vec<usize>, target: usize, most: usize) {
+    if !cuts.contains(&target) && cuts.len() < most {
         cuts.push(target);
         cuts.sort_unstable();
     }
@@ -341,26 +395,30 @@ pub fn take_cut(cuts: &mut Vec<usize>, pos: usize) -> bool {
     had
 }
 
-/// Caps distinct cuts per leader, reusing an existing cut.
-fn bounded_target(cuts: &[usize], forced: usize, target: usize, free_best: usize) -> Option<usize> {
-    if cuts.contains(&target) || forced + cuts.len() < MAX_COALESCE_CUTS {
-        return Some(target);
+impl CoalesceCuts {
+    /// Caps distinct cuts per leader, reusing an existing cut.
+    fn bounded(&self, slot: u32, forced: usize, target: usize, free_best: usize) -> Option<usize> {
+        let cuts = self.slots.get(slot as usize).map_or(&[][..], Vec::as_slice);
+        if cuts.contains(&target) || forced + cuts.len() < self.most {
+            return Some(target);
+        }
+        cuts.iter()
+            .copied()
+            .filter(|&c| c <= target && c >= self.min && c > free_best)
+            .max()
     }
-    cuts.iter()
-        .copied()
-        .filter(|&c| c <= target && c >= MIN_COALESCE && c > free_best)
-        .max()
 }
 
 /// Decides whether `req_tokens` should hold or live-fork from `leaders`.
 fn plan_coalesce(
     leaders: &[CoalesceLeader<'_>],
-    cuts: &[Vec<usize>],
+    cuts: &CoalesceCuts,
     req_tokens: &[u32],
     limit: usize,
     (page, drop, free_best, stateful): (usize, usize, usize, bool),
 ) -> CoalescePlan {
-    if limit < MIN_COALESCE || page == 0 {
+    let min = cuts.min;
+    if limit < min || page == 0 {
         return CoalescePlan::None;
     }
     let mut best_fork: Option<(usize, u32, Option<u32>)> = None;
@@ -372,7 +430,7 @@ fn plan_coalesce(
             .saturating_sub(1)
             .min(limit)
             .min(leader.tokens.len());
-        if cap < MIN_COALESCE + drop {
+        if cap < min + drop {
             continue;
         }
         // Compare through `cap + drop` for shifted MTP tokens.
@@ -380,15 +438,12 @@ fn plan_coalesce(
         let raw = lcp_len(&leader.tokens[..cmp_cap], &req_tokens[..cmp_cap]);
         let eff = raw.saturating_sub(drop).min(cap);
         let raw_target = align_page(eff, page);
-        if raw_target < MIN_COALESCE || raw_target <= free_best {
+        if raw_target < min || raw_target <= free_best {
             continue;
         }
 
-        let slot_cuts = cuts
-            .get(leader.slot as usize)
-            .map_or(&[][..], Vec::as_slice);
         let forced = leader.snaps.map_or(0, SnapTrack::extra_landmarks);
-        let target = bounded_target(slot_cuts, forced, raw_target, free_best);
+        let target = cuts.bounded(leader.slot, forced, raw_target, free_best);
         let can_wait = leader.can_grow && target.is_some_and(|t| leader.fed < t);
 
         let ready = if stateful {
@@ -396,7 +451,7 @@ fn plan_coalesce(
                 .snaps
                 .and_then(|s| s.best_host_snap(eff))
                 .filter(|&(p, _)| {
-                    p >= MIN_COALESCE
+                    p >= min
                         && p > free_best
                         && p <= leader.fed
                         && p <= leader.mtp_valid
@@ -406,10 +461,8 @@ fn plan_coalesce(
                 .map(|(p, id)| (p, Some(id)))
         } else {
             let pos = align_page(eff.min(leader.fed).min(leader.mtp_valid), page);
-            (pos >= MIN_COALESCE
-                && pos > free_best
-                && (!can_wait || target.is_none_or(|t| pos >= t)))
-            .then_some((pos, None))
+            (pos >= min && pos > free_best && (!can_wait || target.is_none_or(|t| pos >= t)))
+                .then_some((pos, None))
         };
 
         if let Some((skip, snap)) = ready {

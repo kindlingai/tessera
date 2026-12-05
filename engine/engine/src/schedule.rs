@@ -10,7 +10,7 @@ use crate::{
     VisualPrompt, ends, launch_of,
 };
 use std::collections::VecDeque;
-use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, pick_waiting};
+use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
@@ -286,7 +286,7 @@ pub struct Batch<'a> {
     /// Saved prompt prefixes, when asked.
     marks: Option<marks::Marks>,
     /// Coalesced prefix cut targets per slot, ascending.
-    coalesce_cuts: Vec<Vec<usize>>,
+    coalesce_cuts: CoalesceCuts,
 }
 
 impl Engine {
@@ -419,7 +419,7 @@ impl<'a> Batch<'a> {
         if let Some(lanes) = &mut engine.lanes {
             lanes.reset();
         }
-        let slots = engine.slots;
+        let cuts = CoalesceCuts::new(engine.slots, engine.knob_reader());
         let policy = Box::new(Hold::new(policy, engine.decode_steps()));
         let mut batch = Self {
             engine,
@@ -434,7 +434,7 @@ impl<'a> Batch<'a> {
             budget: None,
             closed: false,
             marks: None,
-            coalesce_cuts: vec![Vec::new(); slots],
+            coalesce_cuts: cuts,
         };
         if shared {
             batch.init_kept();
