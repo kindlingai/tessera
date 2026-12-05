@@ -95,7 +95,12 @@ TESSERA_FN void cmx_compute_k64(const u32 (*sw_st)[20], const u32 (*sx_st)[16], 
 }
 struct CmxSrc { const u8* __restrict__ xq; const u8* __restrict__ w; u32 m, n, k, r0, n0; u64 row_bytes; };
 TESSERA_FN CmxSrc cmx_make_src(const float* __restrict__ xpre, const u8* __restrict__ w, u32 m, u32 n, u32 k, u32 r0, u32 n0) {
+#if defined(CMX_PLANAR)
+    // MXFP8P: `row_bytes` holds the scale plane's offset.
+    return {reinterpret_cast<const u8*>(xpre), w, m, n, k, r0, n0, u64(mma::mxfp8p_scales(w) - w)};
+#else
     return {reinterpret_cast<const u8*>(xpre), w, m, n, k, r0, n0, u64(k >> 5u) * 33ull};
+#endif
 }
 // Packed 5-chunk/row weight copy geometry for 128-row W tiles.
 struct CmxWCopy { u32 wrc, okm; };
@@ -111,7 +116,7 @@ template <bool FULL>
 TESSERA_FN void cmx_cp_w1(u32 (*sw_st)[20], const CmxSrc& src, u32 wr, u32 wc, u64 s_off, bool ok) {
 #if defined(CMX_PLANAR)
     // `s_off` is the step. Chunk 4 holds its scales.
-    u64 row = u64(src.n0 + wr), sc = 128ull + u64(src.n) * src.k + row * (src.k >> 5u);
+    u64 row = u64(src.n0 + wr), sc = src.row_bytes + row * (src.k >> 5u);
     u64 a = (wc < 4u) ? (128ull + row * src.k + (s_off << 6u)) : (sc + ((s_off << 1u) & ~15ull) - 64ull);
 #else
     u64 a = (u64(src.n0 + wr) * src.row_bytes + s_off) & ~15ull;

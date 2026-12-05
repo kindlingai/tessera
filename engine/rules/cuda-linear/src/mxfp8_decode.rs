@@ -15,7 +15,6 @@ use tessera_lower::{
 };
 
 pub(crate) const SRC: &str = include_str!("mxfp8_decode.cu");
-const MXFP8P_HEADER: usize = tessera_mem::mxfp8::HEADER;
 const WIDE_WARPS: usize = 4;
 const SMEM_U32_PER_WARP: usize = 136;
 const NARROW_MAX_N: usize = 512;
@@ -209,18 +208,15 @@ fn dec_accepts(k: &CudaMxfp8Decode, input: usize, form: &dyn Stored) -> bool {
 fn dec_launches(k: &CudaMxfp8Decode, step: &Step) -> Vec<Launch> {
     let [_, n, kk] = k.dims;
     let other = step.read(if has_other(k.mode) { 2 } else { 0 });
-    let mut args = vec![step.read(0), step.read(1)];
-    // Planar scales start after the header and every code.
-    if is_planar(k.form) {
-        args.push(Arg::value(&((MXFP8P_HEADER + n * kk) as u64)));
-    }
-    args.extend([
+    let args = vec![
+        step.read(0),
+        step.read(1),
         other,
         step.out(),
         Arg::count(n),
         Arg::count(kk),
         Arg::value(&k.mode),
-    ]);
+    ];
     vec![Launch {
         args,
         shape: k.shape().expect("a grid"),

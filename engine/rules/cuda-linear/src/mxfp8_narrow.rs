@@ -121,7 +121,7 @@ fn kernel_source(k: &Mxfp8Gemv) -> Source {
     if k.epi != 0 {
         defs.push(("MN_EPI", usize::from(k.epi)));
     }
-    // The kernel finds planar scales from `n`.
+    // The kernel finds planar scales from the header.
     if k.form.name() == "mxfp8p" {
         defs.push(("MN_PLANAR", 1));
     }

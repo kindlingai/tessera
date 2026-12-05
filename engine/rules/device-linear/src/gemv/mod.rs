@@ -6,9 +6,7 @@ use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::gemv_epilogue;
 use tessera_linear::io::{THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
-};
+use tessera_lower::{Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree};
 
 tessera_lower::knob_table! {
     kernel "fast_gemv_bf16" as Bf16Tune;
@@ -351,7 +349,7 @@ fn gemv_source(k: &FastGemv) -> Source {
         ("X_BF16", k.x_bf16.then_some(1)),
         ("Y_BF16", k.y_bf16.then_some(1)),
         ("RMS_EPS_BITS", k.rms_eps.map(f32::to_bits)),
-        ("GEMV_PLANAR", planar(k).map(|_| 1)),
+        ("GEMV_PLANAR", (k.form.name() == "mxfp8p").then_some(1)),
     ] {
         if let Some(v) = val {
             defs.push((name, v as usize));
@@ -395,16 +393,7 @@ fn gemv_launches(k: &FastGemv, step: &Step) -> Vec<Launch> {
         let other = step.read(if gemv_has_other(k) { 2 } else { 0 });
         launches[0].args.insert(2, other);
     }
-    if let Some(soff) = planar(k) {
-        launches[0].args.insert(2, Arg::value(&soff));
-    }
     launches
-}
-
-/// Planar MXFP8 scales start after the header and every code.
-fn planar(k: &FastGemv) -> Option<u64> {
-    let header = tessera_mem::mxfp8::HEADER;
-    (k.form.name() == "mxfp8p").then_some((header + k.n * k.k) as u64)
 }
 
 /// Peels unshared `Stage::Rms` over last dim `k`.

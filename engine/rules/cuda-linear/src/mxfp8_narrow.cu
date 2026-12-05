@@ -95,9 +95,9 @@ TESSERA_FN float mxfp8_dot(float acc, const u32* sm_u32, const u8* sm_u8, float4
 struct Planar {
     const u8* cp;
     const u8* sp;
-    TESSERA_FN Planar(const u8* w, u32 row, u32 n, u32 k, u32 lane)
+    TESSERA_FN Planar(const u8* w, u32 row, u32 k, u32 lane)
         : cp(w + 128u + u64(row) * u64(k) + (lane << 2u)),
-          sp(w + 128u + u64(n) * u64(k) + u64(row) * u64(k >> 5u) + (lane >> 3u)) {}
+          sp(mma::mxfp8p_scales(w) + u64(row) * u64(k >> 5u) + (lane >> 3u)) {}
     TESSERA_FN void load(u32 ch, u32 q[8], u32 e[8]) const {
 #pragma unroll
         for (u32 s = 0u; s < 8u; s++) {
@@ -142,7 +142,7 @@ TESSERA_FN void multi_run(const mma::x_t* x, const u8* w, mma::y_t* out, u32 row
 #if defined(MN_PLANAR)
     (void)prefetch;
     (void)sm_u8;
-    Planar pw(w, row, n, k, lane);
+    Planar pw(w, row, k, lane);
     u32 q[8], e[8];
     if (live && chunks > 0u) pw.load(0u, q, e);
     for (u32 ch = 0u; ch < chunks; ch++) {
@@ -211,7 +211,7 @@ extern "C" __global__ __launch_bounds__(MN_WARPS * 32u, MN_BLK) void tessera_mxf
     (void)w0;
     (void)sm_u8;
     (void)pol;
-    mn::Planar pw(w, row, n, k, lane);
+    mn::Planar pw(w, row, k, lane);
     for (u32 ch = warp; ch < chunks; ch += MN_WARPS) {
         u32 q[8], e[8];
         pw.load(ch, q, e);

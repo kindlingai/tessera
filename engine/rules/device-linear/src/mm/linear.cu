@@ -222,7 +222,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
         // Each smem row: 512 codes, then 16 scales.
         row_bytes = k;
         const u8* w0 = w + 128u + u64(n0 + r_base) * row_bytes;
-        const u8* st = w + 128u + u64(n) * k + u64(n0 + r_base + lane) * (k >> 5);
+        const u8* st = mma::mxfp8p_scales(w) + u64(n0 + r_base + lane) * (k >> 5);
         u64 off = u64(ch0 >> 1) * 512ull;
 #define FG_MX_TAIL(o) (st + ((o) >> 5))
 #define FG_MX_STEP 512ull

@@ -380,7 +380,7 @@ static __device__ __forceinline__ void fg_mx64_load_sw256(
     u32 wr_row = tid >> 4u, wr_col = tid & 15u;
 #if defined(MM_MX_PLANAR)
     // MXFP8P: `row_bytes` is k. Codes, then a scale chunk.
-    const u8* sp = w + 128u + u64(n) * row_bytes + ((u64(ch) << 3u) & ~15ull);
+    const u8* sp = mma::mxfp8p_scales(w) + ((u64(ch) << 3u) & ~15ull);
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
         u32 nr = wr_row + (i << 4u);

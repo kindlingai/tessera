@@ -86,10 +86,15 @@ TESSERA_FN float smlp_dot8_mxfp8(
                      fmaf(w1.z * sc, x1.z, fmaf(w1.w * sc, x1.w, acc))));
 }
 
-// MXFP8P: codes after a 128-byte header, then every scale.
+// MXFP8P scales: after the 128-byte header and every code.
+TESSERA_FN const u8* smlp_scales(const u8* w) {
+    return w + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w));
+}
+
+// MXFP8P: codes after the header, scales at `sp`.
 TESSERA_FN float smlp_dot8_mxfp8p(
-    float acc, const u8* w, u32 n, u32 k, u32 row, u32 g, u32 col, float4 x0, float4 x1) {
-    u32 eb = __ldg(w + 128u + u64(n) * u64(k) + u64(row) * u64(k >> 5u) + g);
+    float acc, const u8* w, const u8* sp, u32 k, u32 row, u32 g, u32 col, float4 x0, float4 x1) {
+    u32 eb = __ldg(sp + u64(row) * u64(k >> 5u) + g);
     float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23u));
     uint2 q = __ldg(reinterpret_cast<const uint2*>(w + 128u + u64(row) * u64(k) + col));
     float4 w0 = prim::from_e4m3x4(q.x);
@@ -206,6 +211,12 @@ TESSERA_FN void smlp_group_gemv(
     u32 grp_in_step = lane >> 2u;
     u32 elem_oct = lane & 3u;
     bool not_last_row = (row + 1u) < n;
+    const u8* sp0 = nullptr;
+    const u8* sp1 = nullptr;
+    if constexpr (PLANAR) {
+        sp0 = smlp_scales(w0);
+        if constexpr (DUAL) sp1 = smlp_scales(w1);
+    }
     float acc0 = 0.0f;
     float acc1 = 0.0f;
     for (u32 g_base = 0u; g_base < total_groups; g_base += 8u) {
@@ -222,9 +233,9 @@ TESSERA_FN void smlp_group_gemv(
                     acc1 = smlp_dot8_int4(acc1, r1 + g_off, elem_oct, x0, x1);
                 }
             } else if constexpr (PLANAR) {
-                acc0 = smlp_dot8_mxfp8p(acc0, w0, n, k, row, g, x_off, x0, x1);
+                acc0 = smlp_dot8_mxfp8p(acc0, w0, sp0, k, row, g, x_off, x0, x1);
                 if constexpr (DUAL) {
-                    acc1 = smlp_dot8_mxfp8p(acc1, w1, n, k, row, g, x_off, x0, x1);
+                    acc1 = smlp_dot8_mxfp8p(acc1, w1, sp1, k, row, g, x_off, x0, x1);
                 }
             } else {
                 acc0 = smlp_dot8_mxfp8(acc0, r0 + g_off, elem_oct, x0, x1, safe_word);

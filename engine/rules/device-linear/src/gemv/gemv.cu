@@ -387,9 +387,9 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
 }
 
 #if defined(GEMV_PLANAR)
-// MXFP8P codes, then scales at `w + soff`, by rows.
+// MXFP8P rows: codes, then scales after every code.
 template <u32 BLK_WARPS>
-__device__ __forceinline__ void fg_gemv_planar(const mma::x_t* x, const u8* w, u64 soff,
+__device__ __forceinline__ void fg_gemv_planar(const mma::x_t* x, const u8* w,
                                                const float* other, mma::y_t* out, u32 n, u32 k,
                                                u32 mode, float a, float b) {
     constexpr u32 BLK_THREADS = BLK_WARPS * 32u;
@@ -397,7 +397,7 @@ __device__ __forceinline__ void fg_gemv_planar(const mma::x_t* x, const u8* w, u
     u32 lane = threadIdx.x & 31u, row = blockIdx.x * BLK_WARPS + (threadIdx.x >> 5);
     bool live = row < n;
     const u8* cp = w + 128u + u64(row) * u64(k) + (lane << 2);
-    const u8* sp = w + soff + u64(row) * u64(k >> 5) + (lane >> 3);
+    const u8* sp = mma::mxfp8p_scales(w) + u64(row) * u64(k >> 5) + (lane >> 3);
     u32 q[8], e[8];
     auto steps_at = [&](u32 at) { return (k - at) < 1024u ? (k - at) >> 7 : 8u; };
     auto load = [&](u32 at) {
@@ -461,9 +461,9 @@ __device__ __forceinline__ void fg_gemv_planar(const mma::x_t* x, const u8* w, u
 
 #if defined(GEMV_PLANAR)
 extern "C" __global__ __launch_bounds__(GEMV_MXFP8_WARPS * 32, GEMV_MXFP8_BLK) void GEMV_MXFP8_ENTRY(
-    const mma::x_t* x, const u8* w, u64 soff, const float* other, mma::y_t* out, u32 n, u32 k,
+    const mma::x_t* x, const u8* w, const float* other, mma::y_t* out, u32 n, u32 k,
     u32 mode, float a, float b) {
-    fg_gemv_planar<GEMV_MXFP8_WARPS>(x, w, soff, other, out, n, k, mode, a, b);
+    fg_gemv_planar<GEMV_MXFP8_WARPS>(x, w, other, out, n, k, mode, a, b);
 }
 #else
 extern "C" __global__ __launch_bounds__(GEMV_MXFP8_WARPS * 32, GEMV_MXFP8_BLK) void GEMV_MXFP8_ENTRY(

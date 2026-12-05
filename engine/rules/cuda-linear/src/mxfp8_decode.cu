@@ -24,14 +24,6 @@
 #ifndef MXD_NAR8_BLK
 #define MXD_NAR8_BLK 3
 #endif
-#if defined(MXD_PLANAR)
-// MXFP8P: header, codes, then scales from `w + soff`.
-#define MXD_WEIGHT const u8* __restrict__ w, u64 soff
-#define MXD_W w, soff
-#else
-#define MXD_WEIGHT const u8* __restrict__ w
-#define MXD_W w
-#endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
@@ -135,10 +127,10 @@ TESSERA_FN float mxd_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
 // Accumulates strided 512-elem chunks from code and scale planes.
 template <u32 M, u32 STRIDE, bool PREFETCH>
 TESSERA_FN void mxd_row_accum(
-    float acc[M], u32*, const mma::x_t* __restrict__ x, MXD_WEIGHT, u32 row, u32 k, u32 start_ch, u32 lane, bool) {
+    float acc[M], u32*, const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 row, u32 k, u32 start_ch, u32 lane, bool) {
     u32 chunks = k >> 9;
     const u8* cp = w + 128u + u64(row) * u64(k) + u64(lane << 3);
-    const u8* sp = w + soff + u64(row) * u64(k >> 5) + u64(lane >> 2);
+    const u8* sp = mma::mxfp8p_scales(w) + u64(row) * u64(k >> 5) + u64(lane >> 2);
     MxdStream stream;
     uint2 q0, q1;
     u32 e0, e1;
@@ -220,13 +212,13 @@ TESSERA_FN void mxd_row_accum(
 // MXD_WIDE_WARPS-warp direct-L1 MXFP8 decode (zero K-loop block_sync).
 template <u32 M>
 TESSERA_FN void mxd_wide_run(
-    const mma::x_t* __restrict__ x, MXD_WEIGHT, const mma::o_t* __restrict__ other,
+    const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other,
     mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
     __shared__ __align__(16) u32 sm_buf[MXD_WIDE_WARPS][136];
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, row = blockIdx.x * MXD_WIDE_WARPS + warp;
     if (row >= n) return;
     float acc[M];
-    mxd_row_accum<M, 1u, true>(acc, sm_buf[warp], x, MXD_W, row, k, 0u, lane, true);
+    mxd_row_accum<M, 1u, true>(acc, sm_buf[warp], x, w, row, k, 0u, lane, true);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
         float s = lu_warp_sum(acc[r]);
@@ -236,7 +228,7 @@ TESSERA_FN void mxd_wide_run(
 // 1-row/CTA, W_WARPS K-split MXFP8 narrow decode (zero global atomics).
 template <u32 M, u32 W_WARPS>
 TESSERA_FN void mxd_nar_run(
-    const mma::x_t* __restrict__ x, MXD_WEIGHT, const mma::o_t* __restrict__ other,
+    const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other,
     mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
     __shared__ __align__(16) u32 sm_buf[W_WARPS][136];
     __shared__ float part[M][W_WARPS];
@@ -244,7 +236,7 @@ TESSERA_FN void mxd_nar_run(
     if (row >= n) return;
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     float acc[M];
-    mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, sm_buf[warp], x, MXD_W, row, k, warp, lane, warp == 0u);
+    mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, sm_buf[warp], x, w, row, k, warp, lane, warp == 0u);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
         float ws = lu_warp_sum(acc[r]);
@@ -260,8 +252,8 @@ TESSERA_FN void mxd_nar_run(
     }
 }
 }  // namespace
-#define MXD_WIDE_DEF(NAME, M, BLK) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, MXD_WEIGHT, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_wide_run<M>(x, MXD_W, other, out, n, k, mode); }
-#define MXD_NAR_DEF(NAME, M, W, THREADS, BLK) extern "C" __global__ __launch_bounds__(THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, MXD_WEIGHT, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_nar_run<M, W>(x, MXD_W, other, out, n, k, mode); }
+#define MXD_WIDE_DEF(NAME, M, BLK) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_wide_run<M>(x, w, other, out, n, k, mode); }
+#define MXD_NAR_DEF(NAME, M, W, THREADS, BLK) extern "C" __global__ __launch_bounds__(THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_nar_run<M, W>(x, w, other, out, n, k, mode); }
 MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m1, 1u, MXD_WIDE_M1_BLK)
 MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m2, 2u, MXD_WIDE_MN_BLK)
 MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m3, 3u, MXD_WIDE_MN_BLK)

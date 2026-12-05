@@ -69,6 +69,11 @@ struct Stream {
     }
 };
 
+// MXFP8P scales: after the 128-byte header and every code.
+TESSERA_FN const u8* mxfp8p_scales(const u8* w) {
+    return w + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w));
+}
+
 // E8M0 scale byte `eb` as a float.
 TESSERA_FN float e8m0_to_f32(u32 eb) {
     return __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
