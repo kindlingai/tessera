@@ -189,11 +189,6 @@ impl Sampler {
         Weights::ordered(cands, scale)
     }
 
-    /// Sampling settings for this sequence.
-    pub fn config(&self) -> Sampling {
-        self.cfg
-    }
-
     /// Whether this sampler uses greedy argmax decoding.
     pub fn greedy(&self) -> bool {
         self.cfg.greedy()
@@ -702,7 +697,7 @@ fn finite_max(logits: &[f32]) -> f32 {
 /// Calls `f` for each finite logit at or above `floor`.
 fn each_above(logits: &[f32], floor: f32, mut f: impl FnMut(u32, f32)) {
     for (c, chunk) in logits.chunks(LANES).enumerate() {
-        // Most chunks hold no candidate.
+        // Skip chunks below the floor.
         if !chunk.iter().fold(false, |any, &v| any | (v >= floor)) {
             continue;
         }
