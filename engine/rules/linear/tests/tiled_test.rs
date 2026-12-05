@@ -8,12 +8,14 @@ use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 
 mod common;
-use common::{linear, noise, terms};
+use common::{linear, noise};
+use std::collections::HashMap;
+use tessera_codegen::ir::Param;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::F16;
 use tessera_linear::{BF16, PARTS, SCHEDULES, Schedule};
 use tessera_lower::form::{BF16_FORM, LOADS, named};
-use tessera_lower::{Compute, Device, Pins, Settings, Weight, lower, select};
+use tessera_lower::{Compute, Device, Pins, Plan, Settings, Source, Terms, Weight, lower, select};
 use tessera_run::open;
 use tessera_run_device::testing::{emulations, host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -34,6 +36,31 @@ fn only(name: &str, settings: &Settings, platform: &Platform) -> Device {
 fn platform(settings: &Settings) -> Platform {
     let plan = lower(&linear(4, 4), 0, &[(Rows, 1)], &Device::guess(settings)).unwrap();
     open(plan, settings).unwrap().platform()
+}
+
+/// The sums one output of `plan`'s only step gathers.
+pub fn terms(plan: &Plan) -> Terms {
+    let step = &plan.steps[0];
+    let Source::Made(body) = step.kernel.source() else {
+        panic!("a generated kernel");
+    };
+    let launch = step.kernel.launches(step).remove(0);
+    let mut params = HashMap::new();
+    for (param, arg) in body.params.iter().zip(&launch.args) {
+        let Param::Scalar { name, .. } = param else {
+            continue;
+        };
+        let Param::Scalar { ty, .. } = param else {
+            unreachable!()
+        };
+        let value = match ty {
+            tessera_codegen::ir::Ty::F32 => arg.f32().map(f64::from),
+            _ => arg.u32().map(f64::from),
+        };
+        let value = value.unwrap_or_else(|| panic!("{arg:?} is not a scalar"));
+        params.insert(name.clone(), value);
+    }
+    tessera_lower::terms(&body, &params).expect("every loop bound is a parameter")
 }
 
 /// Calibrate reads the ways to time each schedule.
