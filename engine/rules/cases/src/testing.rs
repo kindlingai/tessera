@@ -119,11 +119,12 @@ fn groups(cases: &[Case]) -> Vec<Group> {
             want = format!("{want} {:?} {:?}", case.sizes, case.platform);
         }
         let sig = format!(
-            "{want} | {:?} {:?} [{}] {} {}",
+            "{want} | {:?} {:?} [{}] {} calls {} {}",
             case.pins,
             case.compute,
             case.knobs.join(" "),
             case.layout,
+            case.calls.len(),
             case.arch()
         );
         by_sig.entry(sig).or_default().push(case.name.clone());

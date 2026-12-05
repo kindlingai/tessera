@@ -6,6 +6,7 @@ use tessera_graph::DimName;
 use tessera_lower::form::{Load, kept_writable, named};
 use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept};
 use tessera_run_device::testing::host;
+use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
     AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
     PickedRows, RmsMix, Route, SharedMlp, Swiglu, WideTopK, attn_res, gate_blend, gate_down,
@@ -27,6 +28,8 @@ pub struct Case {
     pub knobs: Vec<String>,
     /// Where kept rows lie, a `kept` layout name.
     pub layout: String,
+    /// Calls in order over shared kept rows. None runs once.
+    pub calls: Vec<Call>,
     pub gain: Gain,
     /// Noise offset and gain by weight path or `input:<port>`.
     pub spread: Vec<(String, f32, f32)>,
@@ -49,6 +52,20 @@ pub struct Gain {
 pub struct Tol {
     pub abs: f32,
     pub peak: f32,
+}
+
+/// One call: a slot and a position for each row.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub slots: Vec<u32>,
+    pub positions: Vec<u32>,
+}
+
+/// One call's sizes and its stated rows, if any.
+pub struct CallSizes<'a> {
+    pub sizes: Vec<(DimName, u64)>,
+    pub placed: Option<Placed<'a>>,
 }
 
 /// A graph builder from `tessera_testkit::graphs` and its spec.
@@ -337,6 +354,45 @@ impl Case {
                 return Err(format!("no built-in dim named {name}"));
             }
             out.push((dim, *size));
+        }
+        Ok(out)
+    }
+
+    /// Each call's sizes and rows. `Rows` counts the call's rows.
+    pub fn call_sizes(&self) -> Result<Vec<CallSizes<'_>>, String> {
+        let dims = self.dims()?;
+        if self.calls.is_empty() {
+            return Ok(vec![CallSizes {
+                sizes: dims,
+                placed: None,
+            }]);
+        }
+        if !dims.iter().any(|(d, _)| *d == DimName::Rows) {
+            return Err("calls need a Rows size".into());
+        }
+        let mut out = Vec::new();
+        for (i, call) in self.calls.iter().enumerate() {
+            let n = call.slots.len();
+            if n == 0 || n != call.positions.len() {
+                return Err(format!(
+                    "call {i}: {n} slots, {} positions",
+                    call.positions.len()
+                ));
+            }
+            let mut sizes = dims.clone();
+            for (d, size) in &mut sizes {
+                if *d == DimName::Rows {
+                    *size = n as u64;
+                }
+            }
+            let placed = Placed {
+                slots: &call.slots,
+                positions: &call.positions,
+            };
+            out.push(CallSizes {
+                sizes,
+                placed: Some(placed),
+            });
         }
         Ok(out)
     }
