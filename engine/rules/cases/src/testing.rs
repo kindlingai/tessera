@@ -3,7 +3,9 @@
 mod case;
 mod check;
 
-pub use case::{Case, Graph, Mock, PinSet, Target, Want};
+pub use case::Mock;
+
+use case::{Case, Want};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -64,7 +66,7 @@ fn needs_gpu(case: &Case) -> bool {
     pick && Backend::named(case.backend()).is_some_and(gpu_required)
 }
 
-/// Every case in `dir`'s JSON files, in file name order.
+/// Every case in `dir`. Each file sorts by name.
 fn load(dir: &Path) -> Vec<Case> {
     let listing = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     let mut paths = Vec::new();
@@ -81,6 +83,10 @@ fn load(dir: &Path) -> Vec<Case> {
         let text = std::fs::read_to_string(&path).expect("a readable case file");
         let read: Vec<Case> =
             serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for pair in read.windows(2) {
+            let (a, b) = (&pair[0].name, &pair[1].name);
+            assert!(a < b, "{}: sort {b} before {a}", path.display());
+        }
         for case in read {
             let twin = cases.iter().any(|c| c.name == case.name);
             assert!(!twin, "{}: case {} twice", path.display(), case.name);
