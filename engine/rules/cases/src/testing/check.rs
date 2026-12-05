@@ -104,6 +104,7 @@ pub fn parity(case: &Case, g: &Graph, runs: &[Settings]) -> Result<Parity, Strin
 
 /// Loads the weights, runs once and checks each output.
 fn compare(exe: &mut dyn Run, feeds: &Feeds, tol: Tol) -> Result<(), String> {
+    reverse_pages(exe)?;
     for (i, (form, raw)) in feeds.packed.iter().enumerate() {
         let w = Weight::Packed(*form, raw.clone());
         exe.load_weight(i as u32, &w)
@@ -126,6 +127,25 @@ fn compare(exe: &mut dyn Run, feeds: &Feeds, tol: Tol) -> Result<(), String> {
         if diff.is_nan() || diff >= bound {
             return Err(format!("output {i} off by {diff:e}, bound {bound:e}"));
         }
+    }
+    Ok(())
+}
+
+/// Writes each page table in reverse, against identity pages.
+fn reverse_pages(exe: &mut dyn Run) -> Result<(), String> {
+    let plan = exe.plan();
+    let tables: Vec<_> = [plan.table, plan.index_table]
+        .into_iter()
+        .flatten()
+        .collect();
+    for slot in tables {
+        let pages: Vec<u8> = (0..slot.len as u32)
+            .rev()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        exe.held_mut()
+            .upload(slot, &pages)
+            .map_err(|e| format!("page table: {e}"))?;
     }
     Ok(())
 }
@@ -222,12 +242,32 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
             inputs.push(t);
         }
     }
+    keep_form(case, g, &mut wide)?;
+    keep_form(case, g, &mut inputs)?;
     let want = run(&widened(g), &ws, 0, &wide).map_err(|e| format!("interp: {e}"))?;
     Ok(Feeds {
         packed,
         inputs,
         want,
     })
+}
+
+/// Rounds inputs that kept appends store to the kept form.
+fn keep_form(case: &Case, g: &Graph, inputs: &mut [Tensor]) -> Result<(), String> {
+    let kept = form(&case.pins.kept)?;
+    for node in &g.nodes {
+        if !matches!(node.op, Op::Append(_)) {
+            continue;
+        }
+        let Op::Input { entry: 0, port } = g.nodes[node.args[0].0 as usize].op else {
+            continue;
+        };
+        let t = &inputs[port as usize];
+        if let Ok(vals) = t.floats() {
+            inputs[port as usize] = Tensor::f32(t.shape.to_vec(), kept.roundtrip(vals));
+        }
+    }
+    Ok(())
 }
 
 /// `g` with each bf16 port, weight and node as f32.

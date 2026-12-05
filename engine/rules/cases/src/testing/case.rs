@@ -3,8 +3,8 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use tessera_graph::DimName;
-use tessera_lower::form::{Load, named};
-use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform};
+use tessera_lower::form::{Load, kept_writable, named};
+use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept};
 use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{
     AttnRes, Gate, GateBlend, GateDown, GdnAb, HcMix, HcPost, Hyper, Multi, Narrow, Near, NormGate,
@@ -25,6 +25,8 @@ pub struct Case {
     pub pins: PinSet,
     pub compute: Compute,
     pub knobs: Vec<String>,
+    /// Where kept rows lie, a `kept` layout name.
+    pub layout: String,
     pub gain: Gain,
     /// Noise offset and gain by weight path or `input:<port>`.
     pub spread: Vec<(String, f32, f32)>,
@@ -105,7 +107,7 @@ pub struct Mock {
     pub mxfp8_tile: Option<[usize; 3]>,
 }
 
-/// Forms of weights, activations and outputs, by name.
+/// Forms of weights, activations, kept rows and outputs, by name.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PinSet {
@@ -114,6 +116,8 @@ pub struct PinSet {
     #[serde(deserialize_with = "Option::deserialize")]
     pub activations: Option<String>,
     pub outputs: String,
+    /// The form of kept rows.
+    pub kept: String,
     /// Weight path patterns and their forms. The last match wins.
     pub named: Vec<(String, String)>,
 }
@@ -254,6 +258,11 @@ impl PinSet {
         if let Some(act) = &self.activations {
             pins = pins.activations(form(act)?);
         }
+        let kept = form(&self.kept)?;
+        if !kept_writable(kept) {
+            return Err(format!("kept form {} is not writable", self.kept));
+        }
+        pins = pins.kept(kept);
         for (path, name) in &self.named {
             pins = pins.pin(path, form(name)?);
         }
@@ -335,6 +344,7 @@ impl Case {
     /// Adds the case's pins, compute and knobs to `base`.
     pub fn tune(&self, base: Device) -> Result<Device, String> {
         let mut dev = base.pinned(self.pins.pins()?).with_compute(self.compute);
+        dev.kept = kept::named(&self.layout).ok_or(format!("no layout {}", self.layout))?;
         for knob in &self.knobs {
             dev.knobs.parse(knob)?;
         }
