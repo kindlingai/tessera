@@ -583,7 +583,12 @@ pub fn pins(
     ))
 }
 
-fn attach_mixed(mut pins: Pins, graph: &Graph, offer: &dyn Offer, claims: &[names::Claim]) -> Pins {
+pub(crate) fn attach_mixed(
+    mut pins: Pins,
+    graph: &Graph,
+    offer: &dyn Offer,
+    claims: &[names::Claim],
+) -> Pins {
     for (at, c) in claims.iter().enumerate() {
         if let Some(widths) = offer.mixed_widths(&c.name) {
             pins.mixed.insert(
