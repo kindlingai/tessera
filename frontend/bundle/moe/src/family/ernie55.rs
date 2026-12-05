@@ -3,11 +3,10 @@
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::path::Path;
 use std::sync::Arc;
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_routed, push_rules, streamed};
+use tessera_bundle_core::arch::{Spot, push_routed, push_rules};
 use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::parts::{Cut, Part, from_opened};
+use tessera_bundle_core::parts::Family;
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ernie55::{
     Config, Index, Mixing, Moe, RotatedMoe, Yarn, hca_rope_tables, program, stepper,
@@ -243,45 +242,25 @@ pub(crate) fn mlp_shared_layers(slices: &[Slice]) -> HashSet<usize> {
         .collect()
 }
 
-fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
-    let offer: Box<dyn Offer> = Box::new(ErnieOffer::with_rope(
-        tessera_bundle_core::offer(ask.dir, ask.manifest)?,
-        &cfg,
-    ));
-    let mlp_shared = mlp_shared_layers(&offer.slices());
-    let make = |c: &Config, rotated: bool| rules_with(c, rotated, &mlp_shared);
-    let traces = [
+const FAMILY: Family<Config> = Family {
+    config: parse_config,
+    open: |dir, manifest, cfg| {
+        let inner = tessera_bundle_core::offer(dir, manifest)?;
+        Ok(Box::new(ErnieOffer::with_rope(inner, cfg)))
+    },
+    rules: |slices| {
+        let mlp_shared = mlp_shared_layers(slices);
+        Box::new(move |c, rotated| rules_with(c, rotated, &mlp_shared))
+    },
+    stack: |c| &mut c.stack,
+    traces: [
         program::<Moe>,
         stepper::<Moe>,
         program::<RotatedMoe>,
         stepper::<RotatedMoe>,
-    ];
-    streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
-}
-
-fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(127))?;
-    let layers = cfg.stack.layers;
-    let probe = ErnieOffer::with_rope(tessera_bundle_core::offer(&cut.dir, cut.manifest)?, &cfg);
-    let mlp_shared = mlp_shared_layers(&probe.slices());
-    let make = move |c: &Config, rotated: bool| rules_with(c, rotated, &mlp_shared);
-    let open_cfg = cfg.clone();
-    let open = move |dir: &Path, manifest: Option<&str>| -> Result<Box<dyn Offer>> {
-        Ok(Box::new(ErnieOffer::with_rope(
-            tessera_bundle_core::offer(dir, manifest)?,
-            &open_cfg,
-        )))
-    };
-    from_opened(
-        cut,
-        cfg,
-        layers,
-        make,
-        [stepper::<Moe>, stepper::<RotatedMoe>],
-        open,
-    )
-}
+    ],
+    part_context: 127,
+};
 
 tessera_bundle_core::arch!(
     "ernie55",
@@ -289,9 +268,9 @@ tessera_bundle_core::arch!(
         Spot::Type("ernie5_5_moe"),
         Spot::Class("Ernie5_5_MoeForCausalLM"),
     ],
-    step: |_, ask| build(ask, true),
-    forward: |_, ask| build(ask, false),
-    part: part,
+    step: |_, ask| FAMILY.build(ask, true),
+    forward: |_, ask| FAMILY.build(ask, false),
+    part: |_, cut| FAMILY.part(cut),
 );
 
 #[derive(Deserialize)]

@@ -1,14 +1,14 @@
 //! The parts of a model directory, by name.
 
 use crate::Overrides;
-use crate::arch::{self, Arch};
+use crate::arch::{self, Arch, Ask, Built};
 use crate::names::Rule;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use tessera_checkpoint::Offer;
+use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::DimName::{self, Context, Seqs};
 use tessera_engine::wasm::Module;
-use tessera_engine::{Graph, Pins, Weight, WeightShare};
+use tessera_engine::{Graph, Pins, Stack, Weight, WeightShare};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -144,6 +144,48 @@ pub fn from_opened<C>(
             crate::pull_shared(g, offer.as_ref(), layers, &[&rules, &user], shares)
         },
     ))
+}
+
+/// Weight rules for a config, plain or rotated.
+pub type RulesFor<C> = Box<dyn Fn(&C, bool) -> Vec<Rule>>;
+
+/// Opens a family's offer: folder, manifest, config.
+pub type OpenFor<C> = fn(&Path, Option<&str>, &C) -> Result<Box<dyn Offer>>;
+
+/// How one streamed family reads, opens and traces its model.
+pub struct Family<C> {
+    pub config: fn(&str, [u64; 2]) -> Result<C>,
+    pub open: OpenFor<C>,
+    /// Weight rules from the offered slices.
+    pub rules: fn(&[Slice]) -> RulesFor<C>,
+    pub stack: fn(&mut C) -> &mut Stack,
+    /// Forward, step, rotated forward, rotated step.
+    pub traces: [fn(&C) -> Graph; 4],
+    /// Context rows of a part with no given size.
+    pub part_context: u64,
+}
+
+impl<C: Clone + Send + Sync + 'static> Family<C> {
+    /// The step or forward graph with streamed weights.
+    pub fn build(&self, ask: &Ask, is_step: bool) -> Result<Built> {
+        let cfg = (self.config)(ask.json, ask.sizes)?;
+        let offer = (self.open)(ask.dir, ask.manifest, &cfg)?;
+        let make = (self.rules)(&offer.slices());
+        arch::streamed(offer, ask, is_step, cfg, self.stack, make, self.traces)
+    }
+
+    /// The step graph as a model part.
+    pub fn part(&self, cut: &Cut) -> Result<Part> {
+        let cfg = (self.config)(cut.json, cut.sized(self.part_context))?;
+        let layers = (self.stack)(&mut cfg.clone()).layers;
+        let probe = (self.open)(&cut.dir, cut.manifest, &cfg)?;
+        let make = (self.rules)(&probe.slices());
+        let (open, held) = (self.open, cfg.clone());
+        let steps = [self.traces[1], self.traces[3]];
+        from_opened(cut, cfg, layers, make, steps, move |dir, manifest| {
+            open(dir, manifest, &held)
+        })
+    }
 }
 
 /// Options for opening one model part with recipe settings.

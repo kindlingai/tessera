@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, mlp_shared_layers, streamed};
+use tessera_bundle_core::arch::{Spot, mlp_shared_layers};
 use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::parts::{Cut, Part, from_opened};
+use tessera_bundle_core::parts::Family;
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::kimi_k31::{Config, Index, Mixing, Moe, RotatedMoe, program, stepper};
 use tessera_engine::{Filed, Stack};
@@ -152,40 +152,23 @@ fn open_kimi(dir: &Path, manifest: Option<&str>, heads: usize) -> Result<Box<dyn
     )))
 }
 
-fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
-    let offer = open_kimi(ask.dir, ask.manifest, cfg.stack.heads as usize)?;
-    let slices = offer.slices();
-    let prefix = prefix_of(&slices);
-    let mlp_shared = mlp_shared_layers(&slices, prefix);
-    let make = |c: &Config, rotated: bool| rules_with(c, rotated, prefix, &mlp_shared);
-    let traces = [
+const FAMILY: Family<Config> = Family {
+    config: parse_config,
+    open: |dir, manifest, cfg| open_kimi(dir, manifest, cfg.stack.heads as usize),
+    rules: |slices| {
+        let prefix = prefix_of(slices);
+        let mlp_shared = mlp_shared_layers(slices, prefix);
+        Box::new(move |c, rotated| rules_with(c, rotated, prefix, &mlp_shared))
+    },
+    stack: |c| &mut c.stack,
+    traces: [
         program::<Moe>,
         stepper::<Moe>,
         program::<RotatedMoe>,
         stepper::<RotatedMoe>,
-    ];
-    streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
-}
-
-fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(256))?;
-    let layers = cfg.stack.layers;
-    let heads = cfg.stack.heads as usize;
-    let probe = open_kimi(&cut.dir, cut.manifest, heads)?;
-    let slices = probe.slices();
-    let prefix = prefix_of(&slices);
-    let mlp_shared = mlp_shared_layers(&slices, prefix);
-    let make = move |c: &Config, rotated: bool| rules_with(c, rotated, prefix, &mlp_shared);
-    from_opened(
-        cut,
-        cfg,
-        layers,
-        make,
-        [stepper::<Moe>, stepper::<RotatedMoe>],
-        move |dir, manifest| open_kimi(dir, manifest, heads),
-    )
-}
+    ],
+    part_context: 256,
+};
 
 tessera_bundle_core::arch!(
     "kimi_k31",
@@ -195,9 +178,9 @@ tessera_bundle_core::arch!(
         Spot::Class("KimiK31ForConditionalGeneration"),
         Spot::Class("KimiLinearForCausalLM"),
     ],
-    step: |_, ask| build(ask, true),
-    forward: |_, ask| build(ask, false),
-    part: part,
+    step: |_, ask| FAMILY.build(ask, true),
+    forward: |_, ask| FAMILY.build(ask, false),
+    part: |_, cut| FAMILY.part(cut),
 );
 
 #[derive(Deserialize)]
