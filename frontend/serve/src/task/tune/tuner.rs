@@ -401,8 +401,16 @@ fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, Strin
     let (plan, report) = (&lowered.plan, &lowered.report);
     let mut out = summary(report, plan);
     out["spots"] = spots(probe.graph_of(&lowered), plan, report);
-    let keys = plan.steps.iter().map(Profile::key);
-    out["step_us"] = step_us(keys.zip(probe.step_estimates(recipe, plan)));
+    let cost = probe.cost.clone().with(recipe);
+    // The estimate is timed when available.
+    let steps = plan.steps.iter().map(|s| {
+        let est = cost.step_seconds(plan, s).unwrap_or(f64::NAN);
+        (
+            Profile::key(s),
+            (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
+        )
+    });
+    out["step_us"] = step_us(steps);
     let rows = match launch {
         Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
     };
