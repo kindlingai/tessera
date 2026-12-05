@@ -40,7 +40,7 @@ pub use place::{
 };
 pub use sample::{Sampler, ThinkLimit, Thought};
 pub use slot_snaps::SlotSnaps;
-pub use taps::{TapsBuf, TapsIn, VerifyOut};
+pub use taps::{TapsBuf, TapsIn, VerifyOut, VerifyRows};
 
 /// One image placeholder span inside a prompt token sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -531,12 +531,20 @@ pub trait Hooks {
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error>;
-    /// Runs batched verify, reading logits when sampling.
+    /// Runs batched verify, reading logits for `host` rows.
+    fn step_verify_rows(
+        &mut self,
+        rows: &[Row],
+        host: &[bool],
+    ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// As `step_verify_rows`, reading logits when sampling.
     fn step_verify_local(
         &mut self,
         rows: &[Row],
         sampling: bool,
-    ) -> Result<(VerifyOut, TapsBuf), Error>;
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.step_verify_rows(rows, &vec![sampling; rows.len()])
+    }
     /// Picks the final prefill anchor with optional logprobs.
     fn pick_anchor(
         &mut self,
