@@ -3,7 +3,7 @@
 use super::{Batch, Policy, Seq};
 use crate::kept::Kept;
 use crate::{Engine, Error, Row};
-use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT};
+use tessera_engine_hooks::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, row_bucket};
 use tessera_lower::module::Target;
 
 tessera_lower::knob_table! {
@@ -14,6 +14,8 @@ tessera_lower::knob_table! {
     prefill_rows, knob 1..=65_536, unset;
     // Steps feeding answers alone after each prompt chunk.
     decode_steps = 0, knob 0..=usize::MAX as u64;
+    // Extra percent of `rows` folded to absorb a tail.
+    tail_fold = 25, knob 0..=100;
 }
 
 tessera_lower::knob_table! {
@@ -61,6 +63,20 @@ impl Engine {
     /// Idle pool size threshold as a percent of minimum pages.
     pub(super) fn keep_percent(&self) -> usize {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
+    }
+
+    /// Upper bound on rows a folded prefill step launches.
+    pub(super) fn fold_cap(&self) -> usize {
+        let g = self
+            .graph
+            .dims
+            .iter()
+            .find(|d| d.name == tessera_graph::DimName::Rows);
+        let ring = (self.ring_chunk > 0).then_some(self.ring_chunk);
+        let cap = tessera_engine_settings::FAST_MAX_ROWS
+            .min(self.context)
+            .min(ring.unwrap_or(usize::MAX));
+        cap.min(g.map_or(usize::MAX, |d| d.size.max() as usize))
     }
 
     /// As `knob` with no answers decoding, apart from the engine.
@@ -136,36 +152,65 @@ impl Batch<'_> {
         Ok(got > cur)
     }
 
+    /// Target position before `prompt_len` for exact prefix reuse.
+    fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
+        let big = seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT;
+        let target = seq
+            .prompt_len
+            .saturating_sub(if big { EXACT_TAIL_SPLIT } else { 1 });
+        (self.exact_reuse() && seq.prompt_len >= 2 && fed < target).then_some(target)
+    }
+
+    /// Rows `seq` feeds from `fed` until its next cut.
+    pub(super) fn cut_limit_at(&self, seq: &Seq, fed: usize) -> usize {
+        let end = seq.fed + seq.pending();
+        let end = self.exact_target(seq, fed).map_or(end, |t| end.min(t));
+        let mark = seq.marks.iter().rev().find(|&&b| b > fed).copied();
+        mark.map_or(end, |b| end.min(b)).saturating_sub(fed)
+    }
+
+    /// Folded row count absorbing `need` past `budget`, when worthwhile.
+    pub(crate) fn fold_take(&self, budget: usize, used: usize, need: usize) -> Option<usize> {
+        let next = used.saturating_add(need);
+        let target = self.engine.target(self.decoding());
+        let pct = BatchKnobs::at(&self.engine.device.knobs, target).tail_fold();
+        let max_rows = self.engine.fold_cap();
+        let cap = budget.saturating_add(budget.saturating_mul(pct) / 100);
+        let ok = next > budget && next <= cap.min(max_rows);
+        let bucket = ok.then(|| row_bucket(next))?;
+        let pad = bucket.saturating_sub(row_bucket(budget));
+        (bucket <= max_rows && (next - budget).saturating_mul(4) >= pad).then_some(next)
+    }
+
+    /// Raises a pure-prefill `budget` to absorb a tail chunk.
+    pub(super) fn fold_budget(&self, budget: usize) -> usize {
+        if self.decoding() > 0 {
+            return budget;
+        }
+        let mut pre = self.active.iter().filter(|s| s.prefilling());
+        let mut used = 0usize;
+        while let Some(seq) = pre.next() {
+            let need = self.cut_limit_at(seq, seq.fed);
+            if used.saturating_add(seq.pending()) <= budget {
+                used += seq.pending();
+                continue;
+            }
+            if pre.next().is_some() {
+                return budget;
+            }
+            return self.fold_take(budget, used, need).unwrap_or(budget);
+        }
+        budget
+    }
+
     /// Trims near-end prompt rows so a checkpoint lands before `prompt_len`.
     pub(super) fn split_exact_tail(&self, rows: &mut Vec<Row>) {
         if !self.exact_reuse() {
             return;
         }
         for seq in &self.active {
-            if seq.prompt_len < 2 {
-                continue;
-            }
-            let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
-                EXACT_TAIL_SPLIT
-            } else {
-                1
-            };
-            let target = seq.prompt_len - off;
-            if seq.fed >= target {
-                continue;
-            }
-            let mine = rows.iter().filter(|r| r.slot == seq.slot).count();
-            let over = (seq.fed + mine).saturating_sub(target);
-            if over > 0 {
-                let mut drop = over;
-                let mut i = rows.len();
-                while i > 0 && drop > 0 {
-                    i -= 1;
-                    if rows[i].slot == seq.slot {
-                        rows.remove(i);
-                        drop -= 1;
-                    }
-                }
+            if let Some(target) = self.exact_target(seq, seq.fed) {
+                rows.retain(|r| r.slot != seq.slot || (r.position as usize) < target);
             }
         }
     }
