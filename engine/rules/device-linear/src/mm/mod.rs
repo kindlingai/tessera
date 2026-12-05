@@ -351,7 +351,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     order = Order::PerConfig,
     source = self.kind.source(
         self.min_blocks,
-        [self.x_bf16, self.y_bf16, self.o_bf16],
+        [self.x_bf16 || self.x_pairs, self.y_bf16, self.o_bf16],
         self.k.is_multiple_of(512),
         self.mode,
         self.rms_eps,
@@ -362,7 +362,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     load = mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.o_bf16, self.rms_eps.map(f32::to_bits)),
+        (self.x_bf16, self.x_pairs, self.y_bf16, self.o_bf16, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
 )]
@@ -379,6 +379,8 @@ struct FastMm {
     y_bf16: bool,
     o_bf16: bool,
     form: &'static dyn Stored,
+    /// Input 0 holds BF16 pairs in an f32 scratch buffer.
+    x_pairs: bool,
 }
 
 fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
@@ -406,7 +408,7 @@ fn mm_needs(k: &FastMm) -> Needs {
 fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     use MmKind::*;
     let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads());
-    let x_bytes = (if k.x_bf16 { 2 } else { 4 } * k.m * k.k) as f64;
+    let x_bytes = (if k.x_bf16 || k.x_pairs { 2 } else { 4 } * k.m * k.k) as f64;
     let (xt, xc) = match k.kind {
         Bf16Tall | Bf16TallSplit => (64, 2),
         Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big => (128, 2),
@@ -517,6 +519,8 @@ pub(super) struct MmSite {
     pub(super) x_bf16: bool,
     pub(super) x_mx8: bool,
     pub(super) form: &'static dyn Stored,
+    /// Convert f32 input to BF16 once before an MXINT8 tile.
+    pub(super) x_pairs: bool,
 }
 
 impl MmDims for MmSite {
@@ -581,17 +585,27 @@ impl MmSite {
             y_bf16: direct && epi.y_bf16,
             o_bf16: direct && epi.o_bf16,
             form: self.form,
+            x_pairs: self.x_pairs,
         };
+        let len = self.m * self.k;
+        let mut out: Vec<Draft> = match self.x_pairs {
+            true => vec![Draft::new(XBf16 { len }, [self.x], len / 2)],
+            false => Vec::new(),
+        };
+        let x = out.first().map_or(Read::Node(self.x), |_| Read::Draft(0));
         if !direct {
-            return vec![
-                Draft::new(mm, [self.x, self.w], ks * self.m * self.n),
-                self.reduce_draft(0, epi),
-            ];
+            out.push(Draft::new(
+                mm,
+                [x, Read::Node(self.w)],
+                ks * self.m * self.n,
+            ));
+            out.push(self.reduce_draft(out.len() - 1, epi));
+            return out;
         }
-        let reads = [self.x, self.w]
+        let reads = [x, Read::Node(self.w)]
             .into_iter()
-            .chain(epi.other)
-            .chain(epi.bias2);
+            .chain(epi.other.map(Read::Node))
+            .chain(epi.bias2.map(Read::Node));
         let mut d = Draft::new(mm, reads, self.m * self.n);
         if fused {
             let (_, down) = self.kind.grid(self.m, self.n, self.k, ks);
@@ -599,10 +613,51 @@ impl MmSite {
                 .scratch(ks * self.m * self.n)
                 .counters((self.n / 16) * down);
         }
-        vec![d]
+        out.push(d);
+        out
     }
 }
 
+/// f32 rows to BF16 pairs once for the MXINT8 tiles.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "fast_mm_x_bf16",
+    sizes = [self.len],
+    work = self.len,
+    emits = f32_only,
+    needs = needs(Backend::Cuda, 0, 256),
+    order = Order::PerConfig,
+    source = bf16_source_with("tessera_mm_x_bf16", Vec::new()),
+    launches = x_bf16_launches,
+    shape = Shape::grid(((self.len / 4).div_ceil(256), 1), 256),
+    load = x_bf16_load,
+    load_key = tessera_lower::load_key(self.len),
+    unproven,
+)]
+struct XBf16 {
+    len: usize,
+}
+
+fn x_bf16_launches(k: &XBf16, step: &Step) -> Vec<Launch> {
+    let args = vec![step.read(0), step.out(), Arg::count(k.len / 4)];
+    vec![Launch {
+        args,
+        shape: k.shape().expect("a grid"),
+    }]
+}
+
+fn x_bf16_load(k: &XBf16, _: usize) -> Option<Load> {
+    let reads = vec![(4 * k.len) as f64];
+    let written = (2 * k.len) as f64;
+    Some(Load {
+        threads: k.len / 4,
+        group: 256,
+        trips: 1.0,
+        reads,
+        written,
+        ..Load::default()
+    })
+}
 /// Split-K count that fills the device with MXINT8 tiles.
 fn mxi8_ks(m: usize, n: usize, steps: usize) -> usize {
     let base = n.div_ceil(128) * m.div_ceil(64);
@@ -792,6 +847,11 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         x_bf16,
         x_mx8,
         form,
+        x_pairs: matches!(
+            kind,
+            MmKind::Mxint8 | MmKind::Mxint8Split | MmKind::Mxint8Big
+        ) && !x_bf16
+            && Mxfp8Tune::at(&tree.knobs, target).mxint8_bf16_x() == 1,
     }))
 }
 
