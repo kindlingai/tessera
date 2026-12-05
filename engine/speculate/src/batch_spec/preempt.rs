@@ -4,39 +4,12 @@ use super::{ActiveSeq, BatchMtp, PrefillSeq, admit};
 use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
-use std::collections::VecDeque;
+use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{
-    Error, Event, ExactAdopt, Reason, Request, Sink, TapsBuf, VisualPrompt,
-};
+use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, TapsBuf, VisualPrompt};
 use tessera_lower::Wants;
 
-/// Emits a prefix-reuse event when `skip` rows were kept.
-pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
-    if skip > 0
-        && let Some(cb) = sink
-    {
-        let _ = cb(Event::Kept(skip));
-    }
-}
-
-/// Validates and appends `request` to `waiting`, or finishes at once.
-pub fn queue_request(
-    waiting: &mut VecDeque<(Request, Sink)>,
-    max_ctx: usize,
-    request: Request,
-    mut sink: Sink,
-) {
-    if request.tokens.is_empty() || request.tokens.len() > max_ctx {
-        sink(Event::Done(Reason::Context));
-        return;
-    }
-    if request.max_tokens == 0 {
-        sink(Event::Done(Reason::Length));
-        return;
-    }
-    waiting.push_back((request, sink));
-}
+pub use tessera_engine_hooks::spec_wire::{notify_kept, queue_request};
 
 /// Decoding state preserved while a preempted `ActiveSeq` re-prefills its history.
 pub(crate) struct ResumeState {
@@ -46,6 +19,7 @@ pub(crate) struct ResumeState {
     pub(crate) anchor: u32,
     pub(crate) emitted: usize,
     pub(crate) sampler: Sampler,
+    pub(crate) guided: Option<GuidedSeq>,
 }
 
 /// Preempted prefill waiting for KV pool room to resume.
@@ -53,6 +27,10 @@ pub(crate) struct PausedPrefill {
     pub(crate) request: Request,
     pub(crate) sink: Option<Sink>,
     pub(crate) visual: Option<VisualPrompt>,
+    pub(crate) guided: Option<GuidedSeq>,
+    pub(crate) sampler: Option<Sampler>,
+    pub(crate) emitted: usize,
+    pub(crate) cancelled: bool,
 }
 
 /// Preempted active decode waiting for KV pool room to resume.
@@ -288,6 +266,10 @@ impl BatchMtp<'_> {
                 request: seq.request,
                 sink: seq.sink,
                 visual,
+                guided: seq.guided,
+                sampler: seq.sampler,
+                emitted: seq.emitted,
+                cancelled: seq.cancelled,
             });
         }
     }
@@ -303,6 +285,7 @@ impl BatchMtp<'_> {
                 anchor: seq.anchor,
                 emitted: seq.emitted,
                 sampler: seq.sampler,
+                guided: seq.guided,
             },
             sink: seq.sink,
             visual,
@@ -404,6 +387,7 @@ impl BatchMtp<'_> {
             history: resume.history,
             mtp_valid: resume.start,
             sampler: resume.sampler,
+            guided: resume.guided,
         });
     }
 
@@ -436,6 +420,10 @@ impl BatchMtp<'_> {
                     d_ctx_pos: 0,
                     d_buf: Vec::new(),
                     resumed: Some(paused.resume),
+                    guided: None,
+                    sampler: None,
+                    emitted: 0,
+                    cancelled: false,
                 });
             }
         }
@@ -467,6 +455,10 @@ impl BatchMtp<'_> {
                 d_ctx_pos: 0,
                 d_buf: Vec::new(),
                 resumed: None,
+                guided: paused.guided,
+                sampler: paused.sampler,
+                emitted: paused.emitted,
+                cancelled: paused.cancelled,
             });
         }
         Ok(())

@@ -2,7 +2,7 @@
 
 use super::mode::Lone;
 use super::tuned::Policy;
-use super::{Admitted, BatchCore};
+use super::{Admitted, BatchCore, BatchMtp, retire_from};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, ExactAdopt, Request, spec_len::LoadDepth};
 use tessera_run::Error as RunError;
@@ -140,4 +140,99 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     };
     let policy = Policy::decode(&mut r)?;
     Some((hash, cancelled, admitted, timing, policy))
+}
+
+impl<'a> RoundHost<'a> for BatchMtp<'a> {
+    fn core(&mut self) -> &mut BatchCore<'a> {
+        &mut self.core
+    }
+    fn lone(&mut self) -> Option<&mut Lone> {
+        Some(&mut self.mode)
+    }
+    fn is_busy(&self) -> bool {
+        self.busy()
+    }
+    fn collect_cancelled(&self) -> Vec<u32> {
+        self.active
+            .iter()
+            .filter(|s| s.cancelled)
+            .map(|s| s.slot)
+            .collect()
+    }
+    fn admit_local(&mut self) -> Vec<Admitted> {
+        if self.active.iter().any(|s| s.cancelled) || self.has_paused() {
+            return Vec::new();
+        }
+        let (mut out, can_reuse, paged) = (
+            Vec::new(),
+            self.can_reuse(),
+            self.core.target.lanes().is_some(),
+        );
+        if self.core.target.rank().is_some() || self.dual.is_some() {
+            self.core.waiting.retain_mut(|(r, sink)| {
+                if r.guide.is_some() || r.min_tokens > 0 {
+                    let _ = sink(tessera_engine_hooks::Event::Done(
+                        tessera_engine_hooks::Reason::Guide,
+                    ));
+                    return false;
+                }
+                true
+            });
+        }
+        let exact = self.exact();
+        while let Some((front_len, front_vis)) = self
+            .core
+            .waiting
+            .front()
+            .map(|(r, _)| (r.tokens.len(), r.visual.is_some()))
+        {
+            if let Some(need) = self
+                .core
+                .kept
+                .as_ref()
+                .and_then(|k| k.grow_needed_for_admit(front_len))
+            {
+                let _ = self.grow_kv_pool(need);
+            }
+            let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
+            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
+                (Some(k), Some((req, _))) => {
+                    let reuse_req = can_reuse && !front_vis;
+                    let limit = if reuse_req {
+                        front_len.saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    k.admit_need(&req.tokens, limit, usize::from(reuse_req))
+                }
+                _ => front_len,
+            };
+            let Some((slot, adopt)) = self.core.admit_front((paged, busy, extra), |kept, req| {
+                let reuse = can_reuse && req.visual.is_none();
+                kept.admit_mtp(&req.tokens, reuse, exact)
+                    .map(|a| (a.slot, a))
+            }) else {
+                break;
+            };
+            out.push(self.core.pop_admitted(slot, adopt));
+        }
+        out
+    }
+    fn retire_slots(&mut self, slots: &[u32]) {
+        for s in retire_from(&mut self.active, slots, |s| s.slot) {
+            self.retire_slot(s.slot, s.history, s.mtp_valid);
+        }
+    }
+    fn load(&mut self) -> Option<&mut LoadDepth> {
+        self.load.as_mut()
+    }
+    fn take_timing(&mut self) -> Option<(u32, f64)> {
+        self.take_round_ms()
+    }
+    fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
+        self.fold_round_ms(timing);
+    }
+    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
+        self.exec_round(admitted, follower)
+    }
 }

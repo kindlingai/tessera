@@ -7,6 +7,7 @@ use crate::mtp_draft::{MtpDrafter, MtpJob};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use std::collections::VecDeque;
+use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink, SlotSnaps,
@@ -19,6 +20,7 @@ pub(crate) mod admit;
 #[cfg(test)]
 mod admit_test;
 mod depth;
+mod guided;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
@@ -226,6 +228,7 @@ impl<'a> BatchCore<'a> {
             history,
             mtp_valid: 0,
             sampler,
+            guided: None,
         };
         let (done, _) = act.commit_lps(&[anchor], &[anchor_lp], self.max_ctx);
         let ended = done.is_some() || (self.target.rank().is_none() && act.cancelled);
@@ -309,6 +312,7 @@ pub struct ActiveSeq {
     /// Rows written into the MTP drafter KV cache.
     pub(crate) mtp_valid: usize,
     pub(crate) sampler: Sampler,
+    pub(crate) guided: Option<GuidedSeq>,
 }
 
 impl ActiveSeq {
@@ -425,6 +429,10 @@ pub(crate) struct PrefillSeq {
     pub(crate) d_ctx_pos: usize,
     pub(crate) d_buf: Vec<f32>,
     pub(crate) resumed: Option<ResumeState>,
+    pub(crate) guided: Option<GuidedSeq>,
+    pub(crate) sampler: Option<Sampler>,
+    pub(crate) emitted: usize,
+    pub(crate) cancelled: bool,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -560,90 +568,6 @@ macro_rules! batch_methods {
 pub use crate::batch_methods;
 batch_methods!(BatchMtp, reuse);
 
-impl<'a> RoundHost<'a> for BatchMtp<'a> {
-    fn core(&mut self) -> &mut BatchCore<'a> {
-        &mut self.core
-    }
-    fn lone(&mut self) -> Option<&mut mode::Lone> {
-        Some(&mut self.mode)
-    }
-    fn is_busy(&self) -> bool {
-        self.busy()
-    }
-    fn collect_cancelled(&self) -> Vec<u32> {
-        self.active
-            .iter()
-            .filter(|s| s.cancelled)
-            .map(|s| s.slot)
-            .collect()
-    }
-    fn admit_local(&mut self) -> Vec<Admitted> {
-        if self.active.iter().any(|s| s.cancelled) || self.has_paused() {
-            return Vec::new();
-        }
-        let (mut out, can_reuse, paged) = (
-            Vec::new(),
-            self.can_reuse(),
-            self.core.target.lanes().is_some(),
-        );
-        let exact = self.exact();
-        while let Some((front_len, front_vis)) = self
-            .core
-            .waiting
-            .front()
-            .map(|(r, _)| (r.tokens.len(), r.visual.is_some()))
-        {
-            if let Some(need) = self
-                .core
-                .kept
-                .as_ref()
-                .and_then(|k| k.grow_needed_for_admit(front_len))
-            {
-                let _ = self.grow_kv_pool(need);
-            }
-            let busy = !self.active.is_empty() || !self.prefilling.is_empty() || !out.is_empty();
-            let extra = match (&mut self.core.kept, self.core.waiting.front()) {
-                (Some(k), Some((req, _))) => {
-                    let reuse_req = can_reuse && !front_vis;
-                    let limit = if reuse_req {
-                        front_len.saturating_sub(1)
-                    } else {
-                        0
-                    };
-                    k.admit_need(&req.tokens, limit, usize::from(reuse_req))
-                }
-                _ => front_len,
-            };
-            let Some((slot, adopt)) = self.core.admit_front((paged, busy, extra), |kept, req| {
-                let reuse = can_reuse && req.visual.is_none();
-                kept.admit_mtp(&req.tokens, reuse, exact)
-                    .map(|a| (a.slot, a))
-            }) else {
-                break;
-            };
-            out.push(self.core.pop_admitted(slot, adopt));
-        }
-        out
-    }
-    fn retire_slots(&mut self, slots: &[u32]) {
-        for s in retire_from(&mut self.active, slots, |s| s.slot) {
-            self.retire_slot(s.slot, s.history, s.mtp_valid);
-        }
-    }
-    fn load(&mut self) -> Option<&mut LoadDepth> {
-        self.load.as_mut()
-    }
-    fn take_timing(&mut self) -> Option<(u32, f64)> {
-        self.take_round_ms()
-    }
-    fn apply_timing(&mut self, timing: Option<(u32, f64)>) {
-        self.fold_round_ms(timing);
-    }
-    fn run_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
-        self.exec_round(admitted, follower)
-    }
-}
-
 impl BatchMtp<'_> {
     pub(crate) fn can_reuse(&self) -> bool {
         self.reuse
@@ -656,7 +580,11 @@ impl BatchMtp<'_> {
         self.can_reuse() && self.core.target.stateful()
     }
 
-    fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Result<(), Error> {
+    pub(super) fn exec_round(
+        &mut self,
+        admitted: Vec<Admitted>,
+        follower: bool,
+    ) -> Result<(), Error> {
         if !admitted.is_empty() {
             if self.active.len() == 1 && self.active[0].solo.is_some() {
                 self.demote_solo()?;
@@ -669,6 +597,11 @@ impl BatchMtp<'_> {
                 && self.mode.solo(self.flight(), admitted.len());
             let (can_reuse, exact) = (self.can_reuse(), self.exact());
             for mut item in admitted {
+                if (item.request.guide.is_some() || item.request.min_tokens > 0)
+                    && (self.core.target.rank().is_some() || self.dual.is_some())
+                {
+                    return Err(Error::Guided);
+                }
                 let item_reuse = can_reuse && !self.core.target.has_slot_visual(item.slot);
                 if follower && let Some(kept) = &mut self.core.kept {
                     let adopt = kept.admit_mtp(&item.request.tokens, item_reuse, exact);
@@ -682,11 +615,18 @@ impl BatchMtp<'_> {
                 self.snaps
                     .adopt(self.core.target, item.slot, adopt, &tokens[..skip])?;
                 notify_kept(&mut item.sink, skip);
+                let (guided, sampler, emitted, cancelled, early) =
+                    guided::settle_admitted(&mut item.request, &mut item.sink, self.core.max_ctx);
+                if early.is_some() || (self.core.target.rank().is_none() && cancelled) {
+                    self.retire_slot(item.slot, Vec::new(), 0);
+                    continue;
+                }
                 let n = item.request.tokens.len();
-                let win = solo_admit
+                let item_solo = solo_admit && guided.is_none();
+                let win = item_solo
                     .then(|| self.dual.as_ref()?.dflash.sliding_window())
                     .flatten();
-                let drop_before = if solo_admit {
+                let drop_before = if item_solo {
                     win.map_or(skip, |w| n.saturating_sub(w).max(skip))
                 } else if self.can_batch_dflash() {
                     skip + self.initial_df_base(n.saturating_sub(skip))
@@ -699,11 +639,15 @@ impl BatchMtp<'_> {
                     sink: item.sink,
                     pos: skip,
                     mtp_valid: skip,
-                    solo_mode: solo_admit,
+                    solo_mode: item_solo,
                     drop_before,
                     d_ctx_pos: 0,
                     d_buf: Vec::new(),
                     resumed: None,
+                    sampler: guided.is_some().then_some(sampler),
+                    guided,
+                    emitted,
+                    cancelled,
                 });
             }
         }
@@ -743,7 +687,8 @@ impl BatchMtp<'_> {
         let n = seq.request.tokens.len();
         let pos0 = seq.pos;
         let split = usize::from(self.exact()) * EXACT_TAIL_SPLIT;
-        let len = prefill_len(n, pos0, self.core.prefill_chunk, seq.request.fast_greedy());
+        let fast = seq.request.fast_greedy() && seq.guided.is_none();
+        let len = prefill_len(n, pos0, self.core.prefill_chunk, fast);
         let len = split_len(n, pos0, len, split);
         let dual_widths = self.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
@@ -826,6 +771,9 @@ impl BatchMtp<'_> {
             self.prefilling.push_front(seq);
             return Ok(());
         }
+        if seq.guided.is_some() {
+            return self.finish_guided_prefill(seq, &rows, pos0, n);
+        }
         let (mut act, taps, ended) = self.core.finish_prefill(
             seq.slot,
             seq.request,
@@ -868,6 +816,9 @@ impl BatchMtp<'_> {
     }
 
     fn verify_and_draft(&mut self) -> Result<(), Error> {
+        if self.active.iter().any(|s| s.guided.is_some()) {
+            return self.verify_and_draft_guided();
+        }
         let mark = self.mark();
         let (rows, spans, picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| s);
@@ -975,7 +926,27 @@ impl BatchMtp<'_> {
                     );
                 }
             }
-            self.apply_batch_mtp(&jobs, &raw_taps, chain_n, false, |j| {
+            self.run_step_jobs(&jobs, &raw_taps, chain_n)?;
+        }
+        self.time_round(mark, &spans, chain_n, &jobs);
+        for seq in retire_finished(&mut self.active, &finished) {
+            self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_step_jobs(
+        &mut self,
+        jobs: &[DraftJob],
+        raw_taps: &TapsBuf,
+        chain_n: usize,
+    ) -> Result<(), Error> {
+        let cap = self.drafter.context();
+        for r in tessera_engine_hooks::guide::spec::chunk_ranges(
+            jobs.iter().map(|j| j.committed.len()),
+            cap,
+        ) {
+            self.apply_batch_mtp(&jobs[r], raw_taps, chain_n, false, |j| {
                 (
                     j.active_idx,
                     MtpJob {
@@ -987,10 +958,6 @@ impl BatchMtp<'_> {
                     },
                 )
             })?;
-        }
-        self.time_round(mark, &spans, chain_n, &jobs);
-        for seq in retire_finished(&mut self.active, &finished) {
-            self.retire_slot(seq.slot, seq.history, seq.mtp_valid);
         }
         Ok(())
     }
