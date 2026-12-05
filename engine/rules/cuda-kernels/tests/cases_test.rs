@@ -17,6 +17,7 @@ fn cases_match() {
             "cuda_gate_down_mxfp8",
             "cuda_hc_down_inject",
             "cuda_hc_up_mix",
+            "cuda_mm_bf16_narrow",
             "cuda_route",
             "fast_top_k",
             "rocm_gate",
