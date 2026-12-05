@@ -17,6 +17,7 @@ pub mod rule;
 mod schedule;
 mod select;
 mod side;
+pub use side::router_side;
 pub mod sites;
 mod tree;
 
