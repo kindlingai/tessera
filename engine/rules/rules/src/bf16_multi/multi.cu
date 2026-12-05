@@ -1,9 +1,9 @@
-// Multi-output CUDA BF16 decode GEMV sharing one activation row.
+// Multi-output CUDA/HIP BF16 decode GEMV sharing one activation row.
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 using namespace tessera;
 
@@ -19,23 +19,36 @@ using namespace tessera;
 #ifndef BM_ROWS
 #define BM_ROWS 1u
 #endif
+#if defined(TESSERA_HIP)
+#define BM_BOUNDS(TH) __launch_bounds__((TH))
+#else
+#define BM_BOUNDS(TH) __launch_bounds__((TH), BM_BLK)
+#endif
 
 constexpr u32 BM_NARROW_STEP = BM_NARROW_WARPS << 8u;
 
 namespace {
 
 TESSERA_FN uint4 bm_ld_nc4(const void* p) {
+#if defined(TESSERA_CUDA)
     u32 d[4];
     mma::ld_nc_v4(reinterpret_cast<const u8*>(p), d);
     return make_uint4(d[0], d[1], d[2], d[3]);
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
 }
 
 TESSERA_FN float bm_warp_sum(float v) {
+#if defined(TESSERA_CUDA)
     v += __shfl_down_sync(0xffffffffu, v, 16);
     v += __shfl_down_sync(0xffffffffu, v, 8);
     v += __shfl_down_sync(0xffffffffu, v, 4);
     v += __shfl_down_sync(0xffffffffu, v, 2);
     return v + __shfl_down_sync(0xffffffffu, v, 1);
+#else
+    return prim::wave_sum_f32(v);
+#endif
 }
 
 TESSERA_FN float bm_dot4(float acc, u32 h0, u32 h1, float4 xv) {
@@ -48,12 +61,20 @@ TESSERA_FN float bm_dot4(float acc, u32 h0, u32 h1, float4 xv) {
 template <bool X_BF16>
 TESSERA_FN float4 bm_load_x4(const void* xp, u64 off) {
     if constexpr (X_BF16) {
+#if defined(TESSERA_CUDA)
         uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(xp) + off));
+#else
+        uint2 u = *reinterpret_cast<const uint2*>(static_cast<const u16*>(xp) + off);
+#endif
         return make_float4(
             __uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xFFFF0000u),
             __uint_as_float(u.y << 16u), __uint_as_float(u.y & 0xFFFF0000u));
     } else {
+#if defined(TESSERA_CUDA)
         return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(xp) + off));
+#else
+        return *reinterpret_cast<const float4*>(static_cast<const float*>(xp) + off);
+#endif
     }
 }
 
@@ -87,7 +108,11 @@ TESSERA_FN float bm_act(float s, u32 mode, float a, float b) {
 
 TESSERA_FN void bm_store(void* yp, u64 idx, float v, bool y_bf16) {
     if (y_bf16) {
+#if defined(TESSERA_CUDA)
         static_cast<u16*>(yp)[idx] = mma::f32_to_bf16(v);
+#else
+        static_cast<u16*>(yp)[idx] = prim::to_bf16(v);
+#endif
     } else {
         static_cast<float*>(yp)[idx] = v;
     }
@@ -268,20 +293,20 @@ TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(BM_WARPS * 32, BM_BLK) void bm_swiglu_f32(
+extern "C" __global__ BM_BOUNDS(BM_WARPS * 32) void bm_swiglu_f32(
     const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
     void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
     bm_swiglu_run<false>(xp, wg, wu, y, n, k, y_bf16);
 }
 
-extern "C" __global__ __launch_bounds__(BM_WARPS * 32, BM_BLK) void bm_swiglu_bf16(
+extern "C" __global__ BM_BOUNDS(BM_WARPS * 32) void bm_swiglu_bf16(
     const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
     void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
     bm_swiglu_run<true>(xp, wg, wu, y, n, k, y_bf16);
 }
 
 #define BM_ENTRY(NAME, NARROW, XB, TH)                                                             \
-    extern "C" __global__ __launch_bounds__((TH), BM_BLK) void NAME(                               \
+    extern "C" __global__ BM_BOUNDS(TH) void NAME(                                                 \
         const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,       \
         const u16* __restrict__ w2, const u16* __restrict__ w3, void* __restrict__ y0,             \
         void* __restrict__ y1, void* __restrict__ y2, void* __restrict__ y3,                       \
@@ -299,5 +324,6 @@ BM_ENTRY(bm_narrow_f32, true, false, BM_NARROW_WARPS * 32)
 BM_ENTRY(bm_narrow_bf16, true, true, BM_NARROW_WARPS * 32)
 
 #undef BM_ENTRY
+#undef BM_BOUNDS
 
-#endif  // defined(TESSERA_CUDA)
+#endif  // defined(TESSERA_CUDA) || defined(TESSERA_HIP)
