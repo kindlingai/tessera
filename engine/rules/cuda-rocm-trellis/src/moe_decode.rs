@@ -40,7 +40,6 @@ pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
 pub(crate) const DEC_W_BF16: u32 = 1 << 6;
 pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
 pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
-const DEC_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
     moe_decode_source,
@@ -434,12 +433,12 @@ fn down_source(k: &DecDown) -> Source {
     moe_decode_source_with(entry, defs)
 }
 
-/// Fused decode rotated trellis down projection and Mix scatter-add.
+/// Fused decode rotated trellis down projection, one row per pick.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "picked_trellis_dec_down",
     source = down_source(self),
-    order = Order::Any,
+    order = Order::PerConfig,
     launches = down_launches,
     load = down_load,
     needs = dtr_needs(down_smem(self)),
@@ -551,61 +550,45 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             Arg::value(&flags),
         ]
     };
-    if (k.flags & DEC_NO_MIX) != 0 {
-        let n_ob = k.out_dim / BLOCK;
-        let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
-        return vec![Launch {
-            args: make_args(k.flags),
-            shape: Shape::Grid {
-                across,
-                down: k.max_slots,
-                threads: THREADS,
-            },
-        }];
-    }
-    down_two_phase(
-        k.rows,
-        k.out_dim,
-        k.max_slots,
-        k.dual_ob,
-        make_args(k.flags | DEC_ZERO_PHASE),
-        make_args(k.flags),
-    )
+    let n_ob = k.out_dim / BLOCK;
+    let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
+    vec![Launch {
+        args: make_args(k.flags),
+        shape: Shape::Grid {
+            across,
+            down: k.max_slots,
+            threads: THREADS,
+        },
+    }]
 }
 
 fn down_load(k: &DecDown, _: usize) -> Option<Load> {
     let n_ob = k.out_dim / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let grouped = (k.flags & DEC_GROUPED) != 0;
-    let no_mix = (k.flags & DEC_NO_MIX) != 0;
     let chunks = k.ffn / BLOCK;
     let ids_bytes = if grouped {
         4 * meta_len(k.total_rows, k.count, DEC_BM)
     } else {
         4 * k.total_rows
     };
-    let w_elem = elem((k.flags & DEC_W_BF16) != 0);
     let mut reads = vec![
         k.down_form.bytes(k.max_slots * k.out_dim * k.ffn) as f64,
         (4 * k.max_slots * chunks * btab_chunk_words(grouped)) as f64,
         ids_bytes as f64,
         (4 * k.max_slots * k.out_dim) as f64,
     ];
-    if !no_mix {
-        reads.push((w_elem * k.total_rows) as f64);
-    }
     if (k.flags & DEC_HAS_SIGNS_OUT) != 0 {
         let sg_elem = elem((k.flags & DEC_SIGNS_OUT_BF16) != 0);
         reads.push((sg_elem * k.out_dim) as f64);
     }
     let out_elem = elem((k.flags & DEC_OUT_BF16) != 0);
-    let out_rows = if no_mix { k.total_rows } else { k.rows };
     let mut load = Load {
         threads: across * k.max_slots * THREADS,
         group: THREADS,
         trips: chunks as f64,
         reads,
-        written: (out_elem * out_rows * k.out_dim) as f64,
+        written: (out_elem * k.total_rows * k.out_dim) as f64,
         flight: 1024.0,
         group_bytes: down_smem(k) as f64,
         ..Load::default()
