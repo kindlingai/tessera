@@ -3,7 +3,9 @@
 use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
-use tessera_linear::io::{RocmSource, epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{
+    RocmSource, epi_accepts, pick_divisor, push_epi_reads, weight_x_accepts, x_accepts,
+};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod multi;
 mod mx8;
@@ -129,7 +131,7 @@ impl MmKind {
         self,
         blk: Option<u32>,
         [xb, yb, ob]: [bool; 3],
-        dbuf: bool,
+        [dbuf, planar]: [bool; 2],
         mode: u32,
         rms_eps: Option<f32>,
     ) -> tessera_lower::Source {
@@ -158,6 +160,9 @@ impl MmKind {
         }
         if let Some(eps) = rms_eps {
             defs.push(("RMS_EPS_BITS", eps.to_bits() as usize));
+        }
+        if planar {
+            defs.push(("MM_MX_PLANAR", 1));
         }
         linear_source_with(self.entry(), defs)
     }
@@ -304,6 +309,15 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
     })
 }
 
+/// Keeps each planar split on whole 512-column chunks.
+pub(super) fn planar_ks(form: &dyn Stored, k: usize, ks: usize) -> usize {
+    if form.name() == "mxfp8p" {
+        pick_divisor(k / 512, ks, ks)
+    } else {
+        ks
+    }
+}
+
 fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     let aligned = n.is_multiple_of(16);
     let chunks = if aligned { k / 128 } else { k / 256 };
@@ -326,7 +340,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     source = self.kind.source(
         self.min_blocks,
         [self.x_bf16, self.y_bf16, self.o_bf16],
-        self.k.is_multiple_of(512),
+        [self.k.is_multiple_of(512), self.form.name() == "mxfp8p"],
         self.mode,
         self.rms_eps,
     ),
@@ -636,7 +650,10 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (knd, ks)
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
-        "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
+        "mxfp8p" if !k.is_multiple_of(512) => {
+            return Some(Err(format!("k={k} is not a multiple of 512 for mxfp8p")));
+        }
+        "mxfp8" | "mxfp8p" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
             if m <= mx_tune.tall_rows() {
@@ -649,6 +666,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 };
                 let ks =
                     set.unwrap_or_else(|| mx8::mxfp8_ks(n, k, tier > 0, mx_tune.target_groups()));
+                let ks = planar_ks(form, k, ks);
                 let kind = match (tier, ks > 1) {
                     (0, true) => MmKind::Mxfp8Split,
                     (0, false) => MmKind::Mxfp8,
@@ -658,6 +676,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                     (_, false) => MmKind::Mxfp8Mid,
                 };
                 (kind, ks)
+            } else if form.name() == "mxfp8p" {
+                return Some(Err(format!("m={m} has no planar mxfp8p kernel")));
             } else {
                 let (min_g, target) = (mx_tune.tall_min_groups(), mx_tune.tall_target_groups());
                 let ks = set.unwrap_or_else(|| mx8::mxfp8_tile_ks(m, n, k, 64, min_g, 64, target));

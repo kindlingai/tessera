@@ -167,6 +167,9 @@ fn multi_source(k: &FastMmMulti) -> Source {
     if k.tier < 3 && k.k.is_multiple_of(512) {
         defs.push(("MM_MX_DBUF", 1));
     }
+    if k.form.name() == "mxfp8p" {
+        defs.push(("MM_MX_PLANAR", 1));
+    }
     linear_source_with(k.entry(), defs)
 }
 
@@ -323,11 +326,15 @@ fn finish_multi_draft(
 
 fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 2, 256)?;
+    let planar = first.form.name() == "mxfp8p";
+    if planar && !first.k.is_multiple_of(512) {
+        return None;
+    }
     let all_n64 = group.iter().all(|&(_, _, n)| n.is_multiple_of(64));
     let tier = match first.m {
         1..=8 => 0,
         9..=16 => 1,
-        _ if all_n64 => 3,
+        _ if all_n64 && !planar => 3,
         17..=32 => 2,
         _ => return None,
     };
@@ -362,6 +369,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         let d = 240usize.div_ceil(total_nb).min(3).min(chunks);
         pick_divisor(chunks, d, d)
     };
+    let ks = super::planar_ks(first.form, first.k, ks);
     let kernel = FastMmMulti {
         count: group.len() as u8,
         m: first.m,
@@ -389,9 +397,10 @@ pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>
 
 fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 9, 256)?;
-    if !group
-        .iter()
-        .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
+    if first.form.name() == "mxfp8p"
+        || !group
+            .iter()
+            .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
     {
         return None;
     }

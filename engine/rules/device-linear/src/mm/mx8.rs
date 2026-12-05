@@ -665,7 +665,8 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let target = crate::plan_target(tree, site.m);
     let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
     let tall_rows = mx_tune.tall_rows();
-    if site.form.name() != "mxfp8"
+    let planar = site.form.name() == "mxfp8p";
+    if !(planar || site.form.name() == "mxfp8")
         || site.m > 64
         || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()
     {
@@ -676,6 +677,9 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let wide_rows = mx_tune.wide_rows();
     let narrow = site.m > 16 && nb < 16;
     let (kind, ks) = if site.m > 16 && site.m <= tall_rows && !narrow {
+        if planar {
+            return None;
+        }
         let min_g = mx_tune.tall_min_groups();
         let target = mx_tune.tall_target_groups();
         let ks = mxfp8_tile_ks(site.m, site.n, site.k, 64, min_g, 64, target);
@@ -703,6 +707,7 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
             (384, 576)
         };
         let ks = SplitK::new(stop, 128, [4, 12], target).ks(chunks, base);
+        let ks = super::planar_ks(site.form, site.k, ks);
         if ks <= 1 || (site.kind == kind && ks <= site.ks) {
             return None;
         }

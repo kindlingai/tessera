@@ -130,16 +130,17 @@ union alignas(16) fg_mx_smem {
     float red[4][32][17];
 };
 
+// A block's scale byte at `b_off`, its codes from `c_off`.
 template <u32 NT>
 static __device__ __forceinline__ void fg_mx_mma_blk(
-    const u32* sw0, const u32* sw1, u32 b_off, const mma::x_t* x, u32 m, u32 k, u32 r0,
-    u32 k_col, u32 g, u32 t, u32 lane, float acc[NT][4]) {
+    const u32* sw0, const u32* sw1, u32 b_off, u32 c_off, const mma::x_t* x, u32 m, u32 k,
+    u32 r0, u32 k_col, u32 g, u32 t, u32 lane, float acc[NT][4]) {
     const u8* sb0 = reinterpret_cast<const u8*>(sw0);
     const u8* sb1 = reinterpret_cast<const u8*>(sw1);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     u32 e0 = sb0[b_off], e1 = sb1[b_off];
     u32 sa = (lane & 1u) ? e1 : e0;
-    u32 q_off = b_off + 1u + (t << 2);
+    u32 q_off = c_off + (t << 2);
     u32 a[4] = {fg_unaligned_u32(sw0, q_off), fg_unaligned_u32(sw1, q_off),
                 fg_unaligned_u32(sw0, q_off + 16u), fg_unaligned_u32(sw1, q_off + 16u)};
 #pragma unroll
@@ -189,7 +190,7 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
     for (u32 ti = 0u; ti < NT; ti++) tmp[ti][0] = tmp[ti][1] = tmp[ti][2] = tmp[ti][3] = 0.0f;
 #pragma unroll
     for (u32 ks = 0u; ks < 2u; ks++) {
-        u32 q_off = b_off + 1u + (ks << 4) + (t << 1);
+        u32 q_off = c_off + (ks << 4) + (t << 1);
         u32 a[4] = {fg_e4m3_f16(fg_u16_at(sw0, q_off)),
                     fg_e4m3_f16(fg_u16_at(sw1, q_off)),
                     fg_e4m3_f16(fg_u16_at(sw0, q_off + 8u)),
@@ -217,15 +218,31 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     u64 pol = fg_evict_pol();
     if (tl.k512) {
+#if defined(MM_MX_PLANAR)
+        // Each smem row: 512 codes, then 16 scales.
+        row_bytes = k;
+        const u8* w0 = w + 128u + u64(n0 + r_base) * row_bytes;
+        const u8* st = w + 128u + u64(n) * k + u64(n0 + r_base + lane) * (k >> 5);
+        u64 off = u64(ch0 >> 1) * 512ull;
+#define FG_MX_TAIL(o) (st + ((o) >> 5))
+#define FG_MX_STEP 512ull
+#define FG_MX_SOFF (512u + (warp << 2) + blk)
+#define FG_MX_COFF ((warp << 7) + (blk << 5))
+#else
         const u8* w0 = w + u64(n0 + r_base) * row_bytes;
         u64 off = u64(ch0 >> 1) * 528ull;
+#define FG_MX_TAIL(o) (w0 + u64(lane) * row_bytes + (o) + 512u)
+#define FG_MX_STEP 528ull
+#define FG_MX_SOFF b_off
+#define FG_MX_COFF (b_off + 1u)
+#endif
         u64 l16 = u64(lane) << 4;
         uint4 cur0 = fg_ld_evict4(w0 + off + l16, pol);
         uint4 cur1 = fg_ld_evict4(w0 + row_bytes + off + l16, pol);
         uint4 cur2 = fg_ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
         uint4 cur3 = fg_ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
         uint4 cur4;
-        if (lane < 4u) cur4 = fg_ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
+        if (lane < 4u) cur4 = fg_ld_evict4(FG_MX_TAIL(off), pol);
         u32 warp_off = warp * 132u, x_off = warp << 7;
         for (u32 ch = ch0; ch < ch1; ch += 2u) {
 #ifdef MM_MX_DBUF
@@ -241,12 +258,12 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
             if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw5[buf][r_base + lane][128u]) = cur4;
             prim::block_sync();
             if (ch + 2u < ch1) {
-                off += 528ull;
+                off += FG_MX_STEP;
                 cur0 = fg_ld_evict4(w0 + off + l16, pol);
                 cur1 = fg_ld_evict4(w0 + row_bytes + off + l16, pol);
                 cur2 = fg_ld_evict4(w0 + 2ull * row_bytes + off + l16, pol);
                 cur3 = fg_ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
-                if (lane < 4u) cur4 = fg_ld_evict4(w0 + u64(lane) * row_bytes + off + 512u, pol);
+                if (lane < 4u) cur4 = fg_ld_evict4(FG_MX_TAIL(off), pol);
             }
             const u32* sw0 = sm.sw5[buf][g];
             const u32* sw1 = sm.sw5[buf][g + 8u];
@@ -254,9 +271,13 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
             for (u32 blk = 0u; blk < 4u; blk++) {
                 u32 b_off = warp_off + blk * 33u;
                 u32 k_col = (ch << 8) + x_off + (blk << 5) + (t << 2);
-                fg_mx_mma_blk<NT>(sw0, sw1, b_off, x, m, k, r0, k_col, g, t, lane, acc);
+                fg_mx_mma_blk<NT>(sw0, sw1, FG_MX_SOFF, FG_MX_COFF, x, m, k, r0, k_col, g, t, lane, acc);
             }
         }
+#undef FG_MX_TAIL
+#undef FG_MX_STEP
+#undef FG_MX_SOFF
+#undef FG_MX_COFF
     } else {
         u32 x_off = warp << 6;
         u32 h_row = lane >> 4, col16 = lane & 15u;
@@ -289,7 +310,7 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
             for (u32 blk = 0u; blk < 2u; blk++) {
                 u32 b_off = row_shift + warp_off + blk * 33u;
                 u32 k_col = (ch << 8) + x_off + (blk << 5) + (t << 2);
-                fg_mx_mma_blk<NT>(sw0, sw1, b_off, x, m, k, r0, k_col, g, t, lane, acc);
+                fg_mx_mma_blk<NT>(sw0, sw1, b_off, b_off + 1u, x, m, k, r0, k_col, g, t, lane, acc);
             }
         }
     }
