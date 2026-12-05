@@ -45,7 +45,7 @@ const FLAG_ALOG_BF16: u32 = 8;
     launches = gab_launches,
     shape = gab_shape(self),
     load = gab_load,
-    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
+    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.planar, self.flags, self.warps, self.min_blocks)),
 )]
 struct GdnAb {
     rows: usize,
@@ -53,6 +53,8 @@ struct GdnAb {
     k: usize,
     x_bf16: bool,
     w_mxfp8: bool,
+    /// MXFP8 weights in the planar MXFP8P layout.
+    planar: bool,
     flags: u32,
     decay_scale: f32,
     warps: usize,
@@ -70,7 +72,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 fn gab_accepts(k: &GdnAb, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => plain_bf16(form) == Some(k.x_bf16),
-        1 | 2 => form.name() == if k.w_mxfp8 { "mxfp8" } else { BF16_FORM.name() },
+        1 | 2 => form.name() == w_name(k),
         3 => plain_bf16(form) == Some((k.flags & FLAG_BIAS_BF16) != 0),
         4 => plain_bf16(form) == Some((k.flags & FLAG_ALOG_BF16) != 0),
         _ => false,
@@ -89,25 +91,31 @@ fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn gab_source(k: &GdnAb) -> Source {
-    let entry = match (k.w_mxfp8, k.x_bf16) {
-        (true, true) => "cuda_gdn_ab_mxfp8_bf16",
-        (true, false) => "cuda_gdn_ab_mxfp8_f32",
-        (false, true) => "cuda_gdn_ab_bf16",
-        (false, false) => "cuda_gdn_ab_f32",
-    };
-    if k.rows == 1 {
-        gdn_ab_source_with(entry, [("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)])
-    } else {
-        gdn_ab_source_with(
-            entry,
-            [
-                ("GAB_WARPS", k.warps),
-                ("GAB_BLK", k.min_blocks),
-                ("GAB_ROWS", k.rows),
-            ],
-        )
+fn w_name(k: &GdnAb) -> &'static str {
+    match (k.w_mxfp8, k.planar) {
+        (true, true) => "mxfp8p",
+        (true, false) => "mxfp8",
+        _ => BF16_FORM.name(),
     }
+}
+
+fn gab_source(k: &GdnAb) -> Source {
+    let entry = match (k.w_mxfp8, k.planar, k.x_bf16) {
+        (true, true, true) => "cuda_gdn_ab_mxfp8p_bf16",
+        (true, true, false) => "cuda_gdn_ab_mxfp8p_f32",
+        (true, false, true) => "cuda_gdn_ab_mxfp8_bf16",
+        (true, false, false) => "cuda_gdn_ab_mxfp8_f32",
+        (false, _, true) => "cuda_gdn_ab_bf16",
+        (false, _, false) => "cuda_gdn_ab_f32",
+    };
+    let mut defs = vec![("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)];
+    if k.rows != 1 {
+        defs.push(("GAB_ROWS", k.rows));
+    }
+    if k.planar {
+        defs.push(("GAB_PLANAR", 1));
+    }
+    gdn_ab_source_with(entry, defs)
 }
 
 fn gab_shape(k: &GdnAb) -> Shape {
@@ -314,7 +322,7 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let w_form = tree.node(wb).form.name();
     let w_mxfp8 = match w_form {
-        "mxfp8" => true,
+        "mxfp8" | "mxfp8p" => true,
         n if n == BF16_FORM.name() => false,
         _ => return None,
     };
@@ -373,6 +381,7 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k,
         x_bf16,
         w_mxfp8,
+        planar: w_form == "mxfp8p",
         flags,
         decay_scale: decay.scale,
         warps: tune.warps(),

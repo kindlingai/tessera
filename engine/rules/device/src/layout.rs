@@ -200,12 +200,15 @@ const KV_KINDS: &[Kind] = &[
     ("FORM_INT4_512", &tessera_mem::form::MlaInt4NoPe, 32),
 ];
 
+const PLANAR_KINDS: &[Kind] = &[("FORM_MXFP8P", &tessera_mem::mxfp8::MXFP8P, 39)];
+
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS
         .iter()
         .chain(TRELLIS_KINDS)
         .chain(MIX_KINDS)
         .chain(KV_KINDS)
+        .chain(PLANAR_KINDS)
 }
 
 /// `form_kind`, in code order. Zero is no packed form.

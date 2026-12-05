@@ -67,6 +67,7 @@ tessera_lower::knob_table! {
         self.min_blocks,
         self.load_hint,
         self.unroll,
+        self.form.name(),
     )),
 )]
 struct Mxfp8Gemv {
@@ -93,7 +94,12 @@ impl Mxfp8Gemv {
 
 fn kernel_needs(k: &Mxfp8Gemv) -> Needs {
     let extra = if k.count == 1 { k.warps * 4 } else { 4096 };
-    needs(Backend::Cuda, k.warps * 268 * 4 + extra, k.warps * 32)
+    let smem = if k.form.name() == "mxfp8p" {
+        extra
+    } else {
+        k.warps * 268 * 4 + extra
+    };
+    needs(Backend::Cuda, smem, k.warps * 32)
 }
 
 fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
@@ -105,10 +111,14 @@ fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn kernel_source(k: &Mxfp8Gemv) -> Source {
-    let (entry, w, b, u) = match k.count {
-        1 => ("tessera_mxfp8_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
-        2 => ("tessera_mxfp8_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
-        _ => ("tessera_mxfp8_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+    let planar = k.form.name() == "mxfp8p";
+    let (entry, w, b, u) = match (k.count, planar) {
+        (1, false) => ("tessera_mxfp8_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
+        (1, true) => ("tessera_mxfp8p_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
+        (2, false) => ("tessera_mxfp8_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+        (2, true) => ("tessera_mxfp8p_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+        (_, false) => ("tessera_mxfp8_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+        (_, true) => ("tessera_mxfp8p_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
     };
     let base = [
         (w, k.warps),
@@ -119,6 +129,9 @@ fn kernel_source(k: &Mxfp8Gemv) -> Source {
     let mut defs = io_defs(base, k.x_bf16, k.y_bf16, false);
     if k.epi != 0 {
         defs.push(("MN_EPI", usize::from(k.epi)));
+    }
+    if planar {
+        defs.push(("MN_PLANAR", 1));
     }
     cuda_source_with(entry, defs)
 }
@@ -161,12 +174,13 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
     let x_w = if k.x_bf16 { 2 } else { 4 };
     let y_w = if k.y_bf16 { 2 } else { 4 };
     let threads = k.warps * 32;
+    let planar = k.form.name() == "mxfp8p";
     let (groups, trips, shared, width, reads) = if c == 1 {
         (
             total_n,
             (k.k as f64 / (k.warps * 1024) as f64).max(1.0),
-            2.0,
-            48.0,
+            if planar { 0.0 } else { 2.0 },
+            if planar { 20.0 } else { 48.0 },
             vec![k.form.bytes(total_n * k.k) as f64, (k.k * x_w) as f64],
         )
     } else {
@@ -177,14 +191,19 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
         }
         (total_n / k.warps, (k.k / 1024) as f64, 3.0, 16.0, r)
     };
+    let (int, loads) = if c == 1 && planar {
+        (16.0, 2.0)
+    } else {
+        (48.0, 3.0)
+    };
     Some(Load {
         threads: groups * threads,
         group: threads,
         trips,
         trip: Ops {
             float: 40.0,
-            int: 48.0,
-            loads: 3.0,
+            int,
+            loads,
             width,
             fresh: 1.0,
             shared,
@@ -198,6 +217,11 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
     })
 }
 
+/// A matmul on MXFP8 weights in either layout.
+fn match_mx8(tree: &Tree, at: T) -> Option<MatmulSite> {
+    match_matmul(tree, at, "mxfp8", 1024).or_else(|| match_matmul(tree, at, "mxfp8p", 1024))
+}
+
 fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
     Target {
         rows: 1,
@@ -208,8 +232,11 @@ fn row1<'a>(tree: &'a Tree<'_>) -> Target<'a> {
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
-    let site = match_matmul(tree, mat, "mxfp8", 1024)?;
-    if site.m != 1 || site.n == 0 {
+    let site = match_mx8(tree, mat)?;
+    if site.m != 1
+        || site.n == 0
+        || (site.form.name() == "mxfp8p" && crate::mxfp8_decode::has_blocking_knobs(tree, 1))
+    {
         return None;
     }
     let tune = NarrowTune::at(&tree.knobs, row1(tree));
@@ -254,14 +281,15 @@ fn feeds_epilogue(tree: &Tree, t: T) -> bool {
 type SiblingGroup = (MatmulSite, Vec<(T, T, usize)>);
 
 fn match_multi_head(tree: &Tree, at: T, warps: usize) -> Option<MatmulSite> {
-    let first = match_matmul(tree, at, "mxfp8", 1024)?;
+    let first = match_mx8(tree, at)?;
     (first.m == 1 && first.n > 0 && first.n.is_multiple_of(warps) && !feeds_epilogue(tree, at))
         .then_some(first)
 }
 
 fn pairable(tree: &Tree, first: &MatmulSite, at: T, t: T, warps: usize) -> Option<MatmulSite> {
-    let s = match_matmul(tree, t, "mxfp8", 1024)?;
+    let s = match_mx8(tree, t)?;
     if s.x_t != first.x_t
+        || s.form.name() != first.form.name()
         || s.m != 1
         || s.k != first.k
         || (s.x_bf16, s.y_bf16) != (first.x_bf16, first.y_bf16)

@@ -39,6 +39,7 @@ use tessera_lower::{
         self.y_bf16,
         self.min_blocks,
         self.evict,
+        self.form.name(),
     )),
     launches = multi_launches,
     unproven,
@@ -64,32 +65,42 @@ impl FastMmMulti {
     }
 
     fn entry(self) -> &'static str {
+        let planar = self.form.name() == "mxfp8p";
+        macro_rules! mx {
+            ($s:literal) => {
+                if planar {
+                    concat!("tessera_mm_mxfp8p_", $s)
+                } else {
+                    concat!("tessera_mm_mxfp8_", $s)
+                }
+            };
+        }
         let k512 = r64_is_k512(self.k, self.ks);
         match (self.tier, self.dbuf, self.count, self.ks > 1, k512) {
-            (0, _, 2, false, _) => "tessera_mm_mxfp8_r8_m2",
-            (0, _, 3, false, _) => "tessera_mm_mxfp8_r8_m3",
-            (1, _, 2, false, _) => "tessera_mm_mxfp8_r16_m2",
-            (1, _, 3, false, _) => "tessera_mm_mxfp8_r16_m3",
-            (2, _, 2, false, _) => "tessera_mm_mxfp8_r32_m2",
-            (2, _, 3, false, _) => "tessera_mm_mxfp8_r32_m3",
-            (3, false, 2, false, _) => "tessera_mm_mxfp8_r64_m2",
-            (3, false, 3, false, _) => "tessera_mm_mxfp8_r64_m3",
-            (3, true, 2, false, _) => "tessera_mm_mxfp8_r64_dbuf_m2",
-            (3, true, 3, false, _) => "tessera_mm_mxfp8_r64_dbuf_m3",
+            (0, _, 2, false, _) => mx!("r8_m2"),
+            (0, _, 3, false, _) => mx!("r8_m3"),
+            (1, _, 2, false, _) => mx!("r16_m2"),
+            (1, _, 3, false, _) => mx!("r16_m3"),
+            (2, _, 2, false, _) => mx!("r32_m2"),
+            (2, _, 3, false, _) => mx!("r32_m3"),
+            (3, false, 2, false, _) => mx!("r64_m2"),
+            (3, false, 3, false, _) => mx!("r64_m3"),
+            (3, true, 2, false, _) => mx!("r64_dbuf_m2"),
+            (3, true, 3, false, _) => mx!("r64_dbuf_m3"),
             (4, _, 2, false, true) => "tessera_mm_mxfp8_r64_mx8_m2",
             (4, _, 3, false, true) => "tessera_mm_mxfp8_r64_mx8_m3",
             (4, _, 2, false, false) => "tessera_mm_mxfp8_r64_mx8_k256_m2",
             (4, _, 3, false, false) => "tessera_mm_mxfp8_r64_mx8_k256_m3",
-            (0, _, 2, true, _) => "tessera_mm_mxfp8_r8_m2_sk",
-            (0, _, 3, true, _) => "tessera_mm_mxfp8_r8_m3_sk",
-            (1, _, 2, true, _) => "tessera_mm_mxfp8_r16_m2_sk",
-            (1, _, 3, true, _) => "tessera_mm_mxfp8_r16_m3_sk",
-            (2, _, 2, true, _) => "tessera_mm_mxfp8_r32_m2_sk",
-            (2, _, 3, true, _) => "tessera_mm_mxfp8_r32_m3_sk",
-            (3, false, 2, true, _) => "tessera_mm_mxfp8_r64_m2_sk",
-            (3, false, 3, true, _) => "tessera_mm_mxfp8_r64_m3_sk",
-            (3, true, 2, true, _) => "tessera_mm_mxfp8_r64_dbuf_m2_sk",
-            (3, true, 3, true, _) => "tessera_mm_mxfp8_r64_dbuf_m3_sk",
+            (0, _, 2, true, _) => mx!("r8_m2_sk"),
+            (0, _, 3, true, _) => mx!("r8_m3_sk"),
+            (1, _, 2, true, _) => mx!("r16_m2_sk"),
+            (1, _, 3, true, _) => mx!("r16_m3_sk"),
+            (2, _, 2, true, _) => mx!("r32_m2_sk"),
+            (2, _, 3, true, _) => mx!("r32_m3_sk"),
+            (3, false, 2, true, _) => mx!("r64_m2_sk"),
+            (3, false, 3, true, _) => mx!("r64_m3_sk"),
+            (3, true, 2, true, _) => mx!("r64_dbuf_m2_sk"),
+            (3, true, 3, true, _) => mx!("r64_dbuf_m3_sk"),
             (4, _, 2, true, true) => "tessera_mm_mxfp8_r64_mx8_m2_sk",
             (4, _, 3, true, true) => "tessera_mm_mxfp8_r64_mx8_m3_sk",
             (4, _, 2, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_m2_sk",
@@ -166,6 +177,9 @@ fn multi_source(k: &FastMmMulti) -> Source {
     );
     if k.tier < 3 && k.k.is_multiple_of(512) {
         defs.push(("MM_MX_DBUF", 1));
+    }
+    if k.form.name() == "mxfp8p" {
+        defs.push(("MM_MX_PLANAR", 1));
     }
     linear_source_with(k.entry(), defs)
 }
@@ -323,11 +337,15 @@ fn finish_multi_draft(
 
 fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 2, 256)?;
+    let planar = first.form.name() == "mxfp8p";
+    if planar && !first.k.is_multiple_of(512) {
+        return None;
+    }
     let all_n64 = group.iter().all(|&(_, _, n)| n.is_multiple_of(64));
     let tier = match first.m {
         1..=8 => 0,
         9..=16 => 1,
-        _ if all_n64 => 3,
+        _ if all_n64 && (r64_dbuf || !planar) => 3,
         17..=32 => 2,
         _ => return None,
     };
@@ -362,6 +380,11 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         let d = 240usize.div_ceil(total_nb).min(3).min(chunks);
         pick_divisor(chunks, d, d)
     };
+    let ks = if tier < 3 {
+        super::planar_ks(first.form, first.k, ks)
+    } else {
+        ks
+    };
     let kernel = FastMmMulti {
         count: group.len() as u8,
         m: first.m,
@@ -389,9 +412,10 @@ pub(super) fn propose_mm_multi_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>
 
 fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let (first, group, total_nb, y_bf16) = find_multi_group(tree, at, 9, 256)?;
-    if !group
-        .iter()
-        .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
+    if first.form.name() == "mxfp8p"
+        || !group
+            .iter()
+            .all(|&(t, _, n)| n.is_multiple_of(64) && tree.compute_at(t) == Compute::Bf16)
     {
         return None;
     }

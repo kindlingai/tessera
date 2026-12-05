@@ -368,7 +368,13 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     emits = x_accepts(self.y_bf16, form),
     needs = mm_needs(self),
     order = Order::PerConfig,
-    source = mm128_source(mm_entry(self), self.y_bf16, self.o_bf16, self.min_blocks),
+    source = mm128_source(
+        mm_entry(self),
+        self.y_bf16,
+        self.o_bf16,
+        self.min_blocks,
+        self.form.name() == "mxfp8p",
+    ),
     launches = mm_launches,
     shape = mm_shape(self),
     load = mm_load,
@@ -403,25 +409,33 @@ pub(crate) fn mm128_source(
     y_bf16: bool,
     o_bf16: bool,
     min_blocks: Option<u32>,
+    planar: bool,
 ) -> Source {
-    mxfp8_prefill_source_with(
-        entry,
-        io_defs(
-            min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize)),
-            false,
-            y_bf16,
-            o_bf16,
-        ),
-    )
+    let blk = min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize));
+    let mut defs = io_defs(blk, false, y_bf16, o_bf16);
+    if planar {
+        defs.push(("CMX_PLANAR", 1));
+    }
+    mxfp8_prefill_source_with(entry, defs)
 }
 
 fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
+    let planar = k.form.name() == "mxfp8p";
+    macro_rules! pick {
+        ($s:literal) => {
+            if planar {
+                concat!("cuda_mxfp8p_", $s)
+            } else {
+                concat!("cuda_mxfp8_", $s)
+            }
+        };
+    }
     match (k.big, k.ks > 1, k.mode == 0) {
-        (true, _, true) => "cuda_mxfp8_256x128_plain",
-        (true, _, false) => "cuda_mxfp8_256x128_epi",
-        (false, true, _) => "cuda_mxfp8_128_sk",
-        (false, false, true) => "cuda_mxfp8_128_plain",
-        (false, false, false) => "cuda_mxfp8_128_epi",
+        (true, _, true) => pick!("256x128_plain"),
+        (true, _, false) => pick!("256x128_epi"),
+        (false, true, _) => pick!("128_sk"),
+        (false, false, true) => pick!("128_plain"),
+        (false, false, false) => pick!("128_epi"),
     }
 }
 
@@ -523,7 +537,8 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "mxfp8" || b.n < if big { 256 } else { 128 } {
+    let planar = b.form.name() == "mxfp8p" && b.k.is_multiple_of(512);
+    if b.x_mx8 || !(planar || b.form.name() == "mxfp8") || b.n < if big { 256 } else { 128 } {
         return None;
     }
     let tune = PrefillTune::at(

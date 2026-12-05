@@ -3,7 +3,9 @@
 use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
-use tessera_linear::io::{RocmSource, epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{
+    RocmSource, epi_accepts, pick_divisor, push_epi_reads, weight_x_accepts, x_accepts,
+};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod multi;
 mod mx8;
@@ -81,8 +83,17 @@ impl MmKind {
         }
     }
 
-    fn entry(self) -> &'static str {
+    fn entry(self, planar: bool) -> &'static str {
         use MmKind::*;
+        macro_rules! mx {
+            ($s:literal) => {
+                if planar {
+                    concat!("tessera_mm_mxfp8p_", $s)
+                } else {
+                    concat!("tessera_mm_mxfp8_", $s)
+                }
+            };
+        }
         match self {
             Bf16 => "tessera_mm_bf16",
             Bf16Split => "tessera_mm_bf16_ks2",
@@ -91,16 +102,16 @@ impl MmKind {
             Bf16TallSplit => "tessera_mm_bf64_sk",
             Bf16Wide => "tessera_mm_bf128",
             Bf16Big => "tessera_mm_bf128x128",
-            Mxfp8 => "tessera_mm_mxfp8_r8",
-            Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
-            Mxfp8Wide => "tessera_mm_mxfp8_r16",
-            Mxfp8WideSplit => "tessera_mm_mxfp8_r16_sk",
-            Mxfp8Mid => "tessera_mm_mxfp8_r32",
-            Mxfp8MidSplit => "tessera_mm_mxfp8_r32_sk",
-            Mxfp8Tall => "tessera_mm_mxfp8_r64",
-            Mxfp8TallSplit => "tessera_mm_mxfp8_r64_sk",
-            Mxfp8TallDbuf => "tessera_mm_mxfp8_r64_dbuf",
-            Mxfp8TallDbufSplit => "tessera_mm_mxfp8_r64_dbuf_sk",
+            Mxfp8 => mx!("r8"),
+            Mxfp8Split => mx!("r8_sk"),
+            Mxfp8Wide => mx!("r16"),
+            Mxfp8WideSplit => mx!("r16_sk"),
+            Mxfp8Mid => mx!("r32"),
+            Mxfp8MidSplit => mx!("r32_sk"),
+            Mxfp8Tall => mx!("r64"),
+            Mxfp8TallSplit => mx!("r64_sk"),
+            Mxfp8TallDbuf => mx!("r64_dbuf"),
+            Mxfp8TallDbufSplit => mx!("r64_dbuf_sk"),
             Int4 => "tessera_mm_int4_r8",
             Int4Split => "tessera_mm_int4_r8_sk",
             Int4Wide => "tessera_mm_int4_r16",
@@ -129,7 +140,7 @@ impl MmKind {
         self,
         blk: Option<u32>,
         [xb, yb, ob]: [bool; 3],
-        dbuf: bool,
+        [dbuf, planar]: [bool; 2],
         mode: u32,
         rms_eps: Option<f32>,
     ) -> tessera_lower::Source {
@@ -145,12 +156,12 @@ impl MmKind {
                     _ => unreachable!("row-scale entry"),
                 }
             } else {
-                self.entry()
+                self.entry(false)
             };
             return bf16_source_with(entry, defs);
         }
         let Some(def) = mm_blk_def(self) else {
-            return int4_source_with(self.entry(), io_defs(None, xb, yb, ob));
+            return int4_source_with(self.entry(false), io_defs(None, xb, yb, ob));
         };
         let mut defs = io_defs(blk.map(|v| (def, v as usize)), xb, yb, ob);
         if dbuf && def.starts_with("MM_MX_R") && self.threads() == 128 {
@@ -159,7 +170,10 @@ impl MmKind {
         if let Some(eps) = rms_eps {
             defs.push(("RMS_EPS_BITS", eps.to_bits() as usize));
         }
-        linear_source_with(self.entry(), defs)
+        if planar {
+            defs.push(("MM_MX_PLANAR", 1));
+        }
+        linear_source_with(self.entry(planar), defs)
     }
 
     fn threads(self) -> usize {
@@ -304,6 +318,15 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
     })
 }
 
+/// Keeps each planar split on whole 512-column chunks.
+pub(super) fn planar_ks(form: &dyn Stored, k: usize, ks: usize) -> usize {
+    if form.name() == "mxfp8p" {
+        pick_divisor(k / 512, ks, ks)
+    } else {
+        ks
+    }
+}
+
 fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     let aligned = n.is_multiple_of(16);
     let chunks = if aligned { k / 128 } else { k / 256 };
@@ -326,7 +349,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     source = self.kind.source(
         self.min_blocks,
         [self.x_bf16, self.y_bf16, self.o_bf16],
-        self.k.is_multiple_of(512),
+        [self.k.is_multiple_of(512), self.form.name() == "mxfp8p"],
         self.mode,
         self.rms_eps,
     ),
@@ -636,7 +659,10 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (knd, ks)
         }
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 16 for bf16"))),
-        "mxfp8" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
+        "mxfp8p" if !k.is_multiple_of(512) => {
+            return Some(Err(format!("k={k} is not a multiple of 512 for mxfp8p")));
+        }
+        "mxfp8" | "mxfp8p" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
             if m <= mx_tune.tall_rows() {
@@ -649,6 +675,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 };
                 let ks =
                     set.unwrap_or_else(|| mx8::mxfp8_ks(n, k, tier > 0, mx_tune.target_groups()));
+                let ks = planar_ks(form, k, ks);
                 let kind = match (tier, ks > 1) {
                     (0, true) => MmKind::Mxfp8Split,
                     (0, false) => MmKind::Mxfp8,
@@ -799,7 +826,9 @@ pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 pub(crate) fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = tessera_linear::match_cuda_scaled_site(tree, at, mm_site)?;
     let kind = site.kind.fallback_r64()?;
-    if has_bias2(epi.mode) && (!kind.takes_bias2() || site.form.name() != "bf16") {
+    if site.form.name() == "mxfp8p"
+        || has_bias2(epi.mode) && (!kind.takes_bias2() || site.form.name() != "bf16")
+    {
         return None;
     }
     site.rebind(tree, kind, site.ks);

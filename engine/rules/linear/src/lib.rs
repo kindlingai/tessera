@@ -78,7 +78,9 @@ pub fn find_mxfp8_siblings(
 ) -> Option<SiblingGroup> {
     use tessera_lower::T;
     let first = check_mm_base_with(tree, at, true, false)?.ok()?;
-    if first.form.name() != "mxfp8"
+    let planar = first.form.name() == "mxfp8p";
+    if (!planar && first.form.name() != "mxfp8")
+        || (planar && !first.k.is_multiple_of(512))
         || first.x_mx8
         || first.n < min_n
         || !first.n.is_multiple_of(16)
@@ -104,7 +106,7 @@ pub fn find_mxfp8_siblings(
             && s.m == first.m
             && s.k == first.k
             && s.x_bf16 == first.x_bf16
-            && s.form.name() == "mxfp8"
+            && s.form.name() == first.form.name()
             && !s.x_mx8
             && s.n >= min_n
             && s.n.is_multiple_of(16)

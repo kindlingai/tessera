@@ -24,7 +24,13 @@ use tessera_lower::{
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, SMEM_128, 256) },
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.y_bf16, false, self.min_blocks),
+    source = mm128_source(
+        self.entry(),
+        self.y_bf16,
+        false,
+        self.min_blocks,
+        self.form.name() == "mxfp8p",
+    ),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,
@@ -55,11 +61,15 @@ impl CudaMxfp8Multi {
             .sum()
     }
     fn entry(self) -> &'static str {
-        match (self.count, self.ks > 1) {
-            (2, false) => "cuda_mxfp8_128_m2",
-            (3, false) => "cuda_mxfp8_128_m3",
-            (2, true) => "cuda_mxfp8_128_m2_sk",
-            (3, true) => "cuda_mxfp8_128_m3_sk",
+        match (self.count, self.ks > 1, self.form.name() == "mxfp8p") {
+            (2, false, false) => "cuda_mxfp8_128_m2",
+            (3, false, false) => "cuda_mxfp8_128_m3",
+            (2, true, false) => "cuda_mxfp8_128_m2_sk",
+            (3, true, false) => "cuda_mxfp8_128_m3_sk",
+            (2, false, true) => "cuda_mxfp8p_128_m2",
+            (3, false, true) => "cuda_mxfp8p_128_m3",
+            (2, true, true) => "cuda_mxfp8p_128_m2_sk",
+            (3, true, true) => "cuda_mxfp8p_128_m3_sk",
             _ => unreachable!("multi supports 2 or 3 outputs"),
         }
     }

@@ -209,10 +209,17 @@ fn case_rule(entry: &str) -> &'static str {
     }
 }
 
-fn cuda_run_case(settings: &Settings, bf16: bool, c: Case, w_t: &Tensor, x: &[f32]) -> Vec<f32> {
+fn cuda_run_case(
+    settings: &Settings,
+    bf16: bool,
+    c: Case,
+    w_t: &Tensor,
+    x: &[f32],
+    form: &str,
+) -> Vec<f32> {
     let (rows, n, k, entry) = c;
     let rule = case_rule(entry);
-    let mx8 = named("mxfp8").expect("mxfp8 form");
+    let mx8 = named(form).expect("weight form");
     let act = if bf16 { BF16_FORM } else { F32_FORM };
     let dev = Device::guess(settings)
         .pinned(Pins::default().pin("w", mx8).activations(act).outputs(act))
@@ -220,7 +227,12 @@ fn cuda_run_case(settings: &Settings, bf16: bool, c: Case, w_t: &Tensor, x: &[f3
     let g = linear_graph(n as u64, k as u64, bf16, false);
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).expect("lower");
     assert_eq!(plan.steps.len(), 1, "bf16={bf16} {rows}x{n}x{k}");
-    assert_eq!(step_entry(&plan.steps[0]), entry);
+    let want = if form == "mxfp8p" {
+        entry.replace("mxfp8_", "mxfp8p_")
+    } else {
+        entry.to_string()
+    };
+    assert_eq!(step_entry(&plan.steps[0]), want);
     gpu_out(plan, settings, &[w_t], &[act_in(vec![rows, k], x, bf16)])
 }
 
@@ -252,7 +264,13 @@ fn mxfp8_decode_cuda_parity() {
             let x_ref = Tensor::f32(vec![rows, k], act.roundtrip(&x_raw));
             let ref_g = linear_graph(n as u64, k as u64, false, false);
             let expected = ref_out(&ref_g, std::slice::from_ref(&w_t), &[x_ref]);
-            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw);
+            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw, "mxfp8");
+            // The planar layout gives the same bits.
+            if k.is_multiple_of(512) {
+                let planar = cuda_run_case(&settings, bf16, c, &w_t, &x_raw, "mxfp8p");
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&planar), bits(&got), "{entry} bf16={bf16} planar");
+            }
             let tol = if bf16 { 0.15 } else { 1e-3 };
             assert_close(
                 &expected,
@@ -339,7 +357,7 @@ fn mxfp8_decode_scale_finite() {
                 x_raw[r * k] = x_val;
             }
             let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&w_raw));
-            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw);
+            let got = cuda_run_case(&settings, bf16, c, &w_t, &x_raw, "mxfp8");
             for r in 0..rows {
                 assert_eq!(
                     got[r * n],
@@ -349,5 +367,55 @@ fn mxfp8_decode_scale_finite() {
                 );
             }
         }
+    }
+}
+
+/// `x @ w[..v].T`, like the headless MTP unembed.
+fn prefix_graph(n: u64, v: u64, k: u64) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 64)]);
+    let rows: DimExpr = Rows.into();
+    let w = m.weight(
+        &[PathSeg::Field("w".into())],
+        TensorType::new(vec![n.into(), k.into()], DType::F32),
+    );
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty: TensorType::new(vec![rows, k.into()], DType::F32),
+        }],
+    );
+    let y = x.matmul_rows(&w.slice(0, 0u64, v));
+    m.finish([(Role::Logits, &y)])
+}
+
+#[test]
+fn planar_prefix_bits() {
+    let Some(s) = cuda_settings() else {
+        return;
+    };
+    let (n, v, k) = (4096u64, 2560u64, 2048u64);
+    let g = prefix_graph(n, v, k);
+    let mut rng = Noise(0x0BAD_5EED);
+    let raw: Vec<f32> = (0..(n * k) as usize).map(|_| rng.draw() * 0.5).collect();
+    let w = Tensor::f32(vec![n as usize, k as usize], raw);
+    for m in [1u64, 2, 4, 8, 16] {
+        let x = (0..(m * k) as usize).map(|_| rng.draw() * 0.5).collect();
+        let x = Tensor::f32(vec![m as usize, k as usize], x);
+        let out = |name: &str| {
+            let dev = Device::guess(&s).pinned(Pins::all(named(name).unwrap()));
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let name = |s: &tessera_lower::Step| s.kernel.name().replace("mxfp8p", "mxfp8");
+            let steps: Vec<String> = plan.steps.iter().map(name).collect();
+            (steps, gpu_out(plan, &s, &[&w], std::slice::from_ref(&x)))
+        };
+        let (want_steps, want) = out("mxfp8");
+        let (steps, got) = out("mxfp8p");
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(steps, want_steps, "m={m}");
+        assert!(
+            bits(&got) == bits(&want),
+            "m={m} {steps:?}: planar bits differ"
+        );
     }
 }

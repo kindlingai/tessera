@@ -78,18 +78,27 @@ impl DecKind {
         }
     }
 
-    fn entry(self, m: usize) -> &'static str {
+    fn entry(self, m: usize, planar: bool) -> &'static str {
+        macro_rules! pick {
+            ($s:literal) => {
+                if planar {
+                    concat!("cuda_mxfp8p_", $s)
+                } else {
+                    concat!("cuda_mxfp8_", $s)
+                }
+            };
+        }
         match (self, m) {
-            (Self::Wide, 1) => "cuda_mxfp8_dec_wide_m1",
-            (Self::Wide, 2) => "cuda_mxfp8_dec_wide_m2",
-            (Self::Wide, 3) => "cuda_mxfp8_dec_wide_m3",
-            (Self::Wide, 4) => "cuda_mxfp8_dec_wide_m4",
-            (Self::Nar4, 2) => "cuda_mxfp8_dec_nar4_m2",
-            (Self::Nar4, 3) => "cuda_mxfp8_dec_nar4_m3",
-            (Self::Nar4, 4) => "cuda_mxfp8_dec_nar4_m4",
-            (Self::Nar8, 2) => "cuda_mxfp8_dec_nar8_m2",
-            (Self::Nar8, 3) => "cuda_mxfp8_dec_nar8_m3",
-            (Self::Nar8, 4) => "cuda_mxfp8_dec_nar8_m4",
+            (Self::Wide, 1) => pick!("dec_wide_m1"),
+            (Self::Wide, 2) => pick!("dec_wide_m2"),
+            (Self::Wide, 3) => pick!("dec_wide_m3"),
+            (Self::Wide, 4) => pick!("dec_wide_m4"),
+            (Self::Nar4, 2) => pick!("dec_nar4_m2"),
+            (Self::Nar4, 3) => pick!("dec_nar4_m3"),
+            (Self::Nar4, 4) => pick!("dec_nar4_m4"),
+            (Self::Nar8, 2) => pick!("dec_nar8_m2"),
+            (Self::Nar8, 3) => pick!("dec_nar8_m3"),
+            (Self::Nar8, 4) => pick!("dec_nar8_m4"),
             _ => unreachable!("mxfp8_decode invalid (kind, m)"),
         }
     }
@@ -100,6 +109,15 @@ impl DecKind {
             Self::Nar4 | Self::Nar8 => n,
         }
     }
+}
+
+fn is_planar(form: &dyn Stored) -> bool {
+    form.name() == "mxfp8p"
+}
+
+/// MXFP8 in either the block or the planar layout.
+fn is_mxfp8(form: &dyn Stored) -> bool {
+    form.name() == "mxfp8" || is_planar(form)
 }
 
 pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
@@ -164,6 +182,9 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
     if k.mode == 0 && k.dims[2].is_multiple_of(512) {
         defs.push(("MXD_PLAIN", 1));
     }
+    if is_planar(k.form) {
+        defs.push(("MXD_PLANAR", 1));
+    }
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
     if k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS {
         defs.push(("MXD_WIDE_WARPS", k.wide_warps));
@@ -178,7 +199,7 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
         defs.push((name, blk as usize));
     }
     let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
-    mxfp8_decode_source_with(k.kind.entry(k.dims[0]), io)
+    mxfp8_decode_source_with(k.kind.entry(k.dims[0], is_planar(k.form)), io)
 }
 
 fn dec_needs(k: &CudaMxfp8Decode) -> Needs {
@@ -250,7 +271,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
     })
 }
 
-fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
+pub(crate) fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
     const M1: [&str; 7] = [
         "warps",
         "narrow_max_n",
@@ -294,7 +315,7 @@ impl MmDims for DecSite {
 
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
     let base = check_mm_base(tree, mat, true)?.ok()?;
-    if base.x_mx8 || base.form.name() != "mxfp8" || has_blocking_knobs(tree, base.m) {
+    if base.x_mx8 || !is_mxfp8(base.form) || has_blocking_knobs(tree, base.m) {
         return None;
     }
     check_bounds(base.m, base.n, base.k)?;
@@ -311,7 +332,7 @@ fn propose_m1_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let [n, k] = w_node.shape[..] else {
         return None;
     };
-    if w_node.form.name() != "mxfp8"
+    if !is_mxfp8(w_node.form)
         || k < 2048
         || !k.is_multiple_of(1024)
         || tree.elements(x) != k

@@ -665,7 +665,8 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let target = crate::plan_target(tree, site.m);
     let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
     let tall_rows = mx_tune.tall_rows();
-    if site.form.name() != "mxfp8"
+    let planar = site.form.name() == "mxfp8p";
+    if !(planar || site.form.name() == "mxfp8")
         || site.m > 64
         || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()
     {
@@ -703,6 +704,7 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
             (384, 576)
         };
         let ks = SplitK::new(stop, 128, [4, 12], target).ks(chunks, base);
+        let ks = super::planar_ks(site.form, site.k, ks);
         if ks <= 1 || (site.kind == kind && ks <= site.ks) {
             return None;
         }
@@ -738,6 +740,9 @@ pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = match_cuda_site(tree, at, mxfp8_wide_site)?;
+    if site.form.name() == "mxfp8p" {
+        return None;
+    }
     site.kind = site.kind.fallback_r64()?;
     wide_draft(site, epi)
 }

@@ -71,6 +71,20 @@ TESSERA_FN void gab_load_mx8(const u8* row_p, u32 i, bool safe_word, float4& w0,
     w1.x *= sc; w1.y *= sc; w1.z *= sc; w1.w *= sc;
 }
 
+#if defined(GAB_PLANAR)
+// MXFP8P: codes after the 128-byte header, scales at `sp`.
+TESSERA_FN void gab_load_mx8p(const u8* w, const u8* sp, u32 row, u32 k, u32 i, float4& w0,
+                              float4& w1) {
+    u32 eb = __ldg(sp + u64(row) * u64(k >> 5u) + (i >> 5u));
+    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23u)));
+    uint2 q = __ldg(reinterpret_cast<const uint2*>(w + 128u + u64(row) * u64(k) + i));
+    w0 = prim::from_e4m3x4(q.x);
+    w1 = prim::from_e4m3x4(q.y);
+    w0.x *= sc; w0.y *= sc; w0.z *= sc; w0.w *= sc;
+    w1.x *= sc; w1.y *= sc; w1.z *= sc; w1.w *= sc;
+}
+#endif
+
 TESSERA_FN float gab_dot8_f(const float xv[8], float4 w0, float4 w1) {
     float s0 = xv[0] * w0.x;
     float s1 = xv[1] * w0.y;
@@ -142,6 +156,13 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
     u32 lane = threadIdx.x & 31u;
     u64 wbase = u64(row) * u64(k);
     const u8* w_mx_row = w_raw + u64(row) * (u64(k >> 5u) * 33ull);
+#if defined(GAB_PLANAR)
+    // The scale plane follows the header and every code.
+    const u8* sp = w_raw + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w_raw));
+#define GAB_LOAD_MX8(w0, w1) gab_load_mx8p(w_raw, sp, row, k, i, w0, w1)
+#else
+#define GAB_LOAD_MX8(w0, w1) gab_load_mx8(w_mx_row, i, safe_word, w0, w1)
+#endif
 
     if constexpr (GAB_ROWS == 1u) {
         float acc = 0.0f;
@@ -151,7 +172,7 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
             if constexpr (W_MXFP8) {
                 bool safe_word = (row + 1u < n) || (i + 8u < k);
                 float4 w0, w1;
-                gab_load_mx8(w_mx_row, i, safe_word, w0, w1);
+                GAB_LOAD_MX8(w0, w1);
                 acc += gab_dot8_f(xv, w0, w1);
             } else {
                 const u16* w = reinterpret_cast<const u16*>(w_raw);
@@ -178,7 +199,7 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
             if constexpr (W_MXFP8) {
                 bool safe_word = (row + 1u < n) || (i + 8u < k);
                 float4 w0, w1;
-                gab_load_mx8(w_mx_row, i, safe_word, w0, w1);
+                GAB_LOAD_MX8(w0, w1);
 #pragma unroll
                 for (u32 r = 0u; r < GAB_ROWS; r++) {
                     float xv[8];
@@ -212,6 +233,7 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
         }
     }
 }
+#undef GAB_LOAD_MX8
 
 }  // namespace
 
@@ -235,14 +257,22 @@ extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_b
                          dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_mxfp8_f32(
+#if defined(GAB_PLANAR)
+#define GAB_MX8_F32 cuda_gdn_ab_mxfp8p_f32
+#define GAB_MX8_BF16 cuda_gdn_ab_mxfp8p_bf16
+#else
+#define GAB_MX8_F32 cuda_gdn_ab_mxfp8_f32
+#define GAB_MX8_BF16 cuda_gdn_ab_mxfp8_bf16
+#endif
+
+extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void GAB_MX8_F32(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
     gab_run<false, true>(x, wa, wb, dt_bias, a_log, rate_out, decay_out, n, k, decay_scale, flags);
 }
 
-extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void cuda_gdn_ab_mxfp8_bf16(
+extern "C" __global__ __launch_bounds__(GAB_THREADS, GAB_BLK) void GAB_MX8_BF16(
     const u8* __restrict__ x, const u8* __restrict__ wa, const u8* __restrict__ wb,
     const u8* __restrict__ dt_bias, const u8* __restrict__ a_log, u8* __restrict__ rate_out,
     u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {

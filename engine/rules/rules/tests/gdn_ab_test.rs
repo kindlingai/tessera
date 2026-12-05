@@ -111,12 +111,19 @@ fn check_selection(w_form: &'static dyn Stored, f32_entry: &str, bf16_entry: &st
     }
 }
 
-fn check_parity(w_form: &'static dyn Stored, f32_entry: &str, bf16_entry: &str, seed: u64) {
+/// Checks every output against the reference and returns their bits.
+fn check_parity(
+    w_form: &'static dyn Stored,
+    f32_entry: &str,
+    bf16_entry: &str,
+    seed: u64,
+) -> Vec<Vec<u32>> {
+    let mut bits = Vec::new();
     let Some(settings) = (picked() == Some(Backend::Cuda))
         .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
         .flatten()
     else {
-        return;
+        return bits;
     };
     let (n, k) = (32usize, 2048usize);
     let g = build_graph(n as u64, k as u64);
@@ -179,6 +186,7 @@ fn check_parity(w_form: &'static dyn Stored, f32_entry: &str, bf16_entry: &str, 
                     let got_all = rt.run(&views).unwrap();
                     for (oi, (gt, wt)) in got_all.iter().zip(want.iter()).enumerate() {
                         let (got, fref) = (gt.floats().unwrap(), wt.floats().unwrap());
+                        bits.push(got.iter().map(|v| v.to_bits()).collect());
                         let diff = fref
                             .iter()
                             .zip(got.iter())
@@ -202,6 +210,7 @@ fn check_parity(w_form: &'static dyn Stored, f32_entry: &str, bf16_entry: &str, 
             }
         }
     }
+    bits
 }
 
 #[test]
@@ -230,7 +239,7 @@ fn gdn_ab_mxfp8_selection() {
 
 #[test]
 fn gdn_ab_parity() {
-    check_parity(
+    let _ = check_parity(
         BF16_FORM,
         "cuda_gdn_ab_f32",
         "cuda_gdn_ab_bf16",
@@ -241,10 +250,24 @@ fn gdn_ab_parity() {
 #[test]
 fn gdn_ab_mxfp8_parity() {
     let mxfp8 = named("mxfp8").expect("mxfp8 form registered");
-    check_parity(
+    let _ = check_parity(
         mxfp8,
         "cuda_gdn_ab_mxfp8_f32",
         "cuda_gdn_ab_mxfp8_bf16",
         0x6D4A_B888,
     );
+}
+
+#[test]
+fn gdn_ab_planar_bits() {
+    let run = |name| {
+        let form = named(name).expect("form registered");
+        let (f32_e, bf16_e) = if name == "mxfp8p" {
+            ("cuda_gdn_ab_mxfp8p_f32", "cuda_gdn_ab_mxfp8p_bf16")
+        } else {
+            ("cuda_gdn_ab_mxfp8_f32", "cuda_gdn_ab_mxfp8_bf16")
+        };
+        check_parity(form, f32_e, bf16_e, 0x6D4A_B999)
+    };
+    assert!(run("mxfp8p") == run("mxfp8"), "planar bits differ");
 }

@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity, same,
-    tuned,
+    cuda_plat, cuda_platform as live_cuda, device_run, draw, fixed_meta, packed_weight, parity,
+    same, tuned,
 };
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -285,6 +285,7 @@ fn mxfp8_knobs_parity() {
         (1792, 512, true, false, 16, 0, 0, 4),
         (768, 256, false, true, 1, 1, 1, 8),
         (256, 128, true, true, 4, 0, 2, 2),
+        (512, 256, true, false, 8, 1, 0, 4),
         (1024, 256, false, true, 4, 0, 1, 4),
     ];
     for (k, n, x_bf16, y_bf16, warps, pf, lh, unroll) in cases {
@@ -297,9 +298,31 @@ fn mxfp8_knobs_parity() {
         let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
         let (_, plan) = gemv_plan(&plat, mxfp8, &refs, (k, n), (x_bf16, y_bf16));
         assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_mxfp8");
-        let w = packed_weight(mxfp8, vec![n as usize, k as usize], &mut rng);
+        let w_f32 = draw((n * k) as usize, 0.25, &mut rng);
+        let w_raw = mxfp8.pack(&w_f32);
+        let w = (
+            Tensor::f32(vec![n as usize, k as usize], mxfp8.unpack_all(&w_raw)),
+            Weight::Packed(mxfp8, w_raw),
+        );
         let x = x_pair(1, k as usize, x_bf16, &mut rng);
         let g = linear(&[Dim::bounded(Rows, 64)], k, n);
+        // The planar layout gives the same bits.
+        if k.is_multiple_of(512) {
+            let planar = named("mxfp8p").expect("mxfp8p form registered");
+            let (_, plan_a) = gemv_plan(&plat, mxfp8, &refs, (k, n), (x_bf16, y_bf16));
+            let (_, plan_p) = gemv_plan(&plat, planar, &refs, (k, n), (x_bf16, y_bf16));
+            let packed = Weight::Packed(planar, planar.pack(&w_f32));
+            let got = device_run(&settings, plan_a, &[&w.1], &[&x.1]);
+            let got_p = device_run(&settings, plan_p, &[&packed], &[&x.1]);
+            let bits = |t: &Tensor| {
+                t.floats()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&got_p[0]), bits(&got[0]), "k={k} n={n} planar");
+        }
         let (cos, diff) = parity(&settings, plan, &g, &[w], &[x], y_bf16);
         assert!(
             cos > 0.9999 && diff < 0.05,
