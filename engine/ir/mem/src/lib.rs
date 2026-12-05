@@ -12,6 +12,8 @@ mod layout;
 pub mod mxfp8;
 pub mod ops;
 pub mod screen;
+#[cfg(test)]
+mod screen_test;
 mod tensor;
 pub mod trellis;
 mod view;
