@@ -38,12 +38,13 @@ enum codebook : u32 {
     BOOK_MUL1 = 1u,
     BOOK_PMCGX = 2u,
     BOOK_PMUL1X_F16 = 3u,
+    BOOK_MUL1_F16 = 4u,
 };
 
 // Accumulator scale factor for codebook `BOOK`.
 template <u32 BOOK>
 TESSERA_FN constexpr float book_scale() {
-    return (BOOK == BOOK_PMUL1X_F16) ? MUL1_SCALE : 1.0f;
+    return (BOOK == BOOK_PMUL1X_F16 || BOOK == BOOK_MUL1_F16) ? MUL1_SCALE : 1.0f;
 }
 
 // Decodes a trellis `form_kind` into half-bits `2*k` and codebook.
@@ -69,7 +70,10 @@ TESSERA_FN bool from_form_kind_k2(u32 form_kind, u32* k2_out, u32* book_out) {
         *book_out = BOOK_PMUL1X_F16;
         return true;
     }
-    return false;
+    if (form_kind < FORM_TRELLIS_K2_MUL1_F16 || form_kind > FORM_TRELLIS_K6_MUL1_F16) return false;
+    *k2_out = 2u * (2u + (form_kind - FORM_TRELLIS_K2_MUL1_F16));
+    *book_out = BOOK_MUL1_F16;
+    return true;
 }
 
 // Decodes a trellis `form_kind` into bit width and codebook.
@@ -140,18 +144,24 @@ TESSERA_FN word_map map_word_pair(u32 lane) {
     return {i0, (i0 + 1u) % words, b0 & 31u};
 }
 
+// Registers one thread loads of a 64-tile block (`K2`).
+template <u32 K2>
+constexpr u32 blk_regs = 4u * ((K2 + 3u) / 4u);
+
+// Whether thread `tid` holds 16 bytes of chunk `c` (`K2`).
+template <u32 K2>
+TESSERA_FN bool blk_part(u32 c, u32 tid) {
+    return 64u * K2 >= 256u * (c + 1u) || tid + 256u * c < 64u * K2;
+}
+
 // Stores one cooperatively loaded 64-tile block (half-bit width `K2`).
 template <u32 K2>
-TESSERA_FN void blk_store_k2(const u32 reg[8], u32 tid, u32* smem) {
+TESSERA_FN void blk_store_k2(const u32* reg, u32 tid, u32* smem) {
     uint4* dst = reinterpret_cast<uint4*>(smem);
-    if constexpr (K2 == 3u) {
-        if (tid < 192u) dst[tid] = make_uint4(reg[0], reg[1], reg[2], reg[3]);
-    } else {
-        dst[tid] = make_uint4(reg[0], reg[1], reg[2], reg[3]);
-        if constexpr (K2 > 4u) {
-            constexpr u32 rem = 64u * (K2 - 4u);
-            if (K2 == 8u || tid < rem) dst[256u + tid] = make_uint4(reg[4], reg[5], reg[6], reg[7]);
-        }
+#pragma unroll
+    for (u32 c = 0u; c < blk_regs<K2> / 4u; c++) {
+        const u32* r = reg + 4u * c;
+        if (blk_part<K2>(c, tid)) dst[256u * c + tid] = make_uint4(r[0], r[1], r[2], r[3]);
     }
 }
 
@@ -330,6 +340,15 @@ TESSERA_FN u32 decode_pmul1x_f16_int_f16x2(u32 w) {
     return out;
 }
 
+// Decodes two mul1-f16 states to exact fp16x2 integers `sum - 510`.
+TESSERA_FN u32 decode_mul1_f16_int_f16x2(u32 a, u32 b) {
+    u32 sx, sy, out;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(sx) : "r"(a * MUL1), "r"(0x01010101u), "r"(0x6400u));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(sy) : "r"(b * MUL1), "r"(0x01010101u), "r"(0x6400u));
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(prmt(sx, sy, 0x5410u)), "r"(0x65FE65FEu));
+    return out;
+}
+
 TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
     return narrow_f16x2_e4m3(h);
 }
@@ -378,6 +397,14 @@ TESSERA_FN u32 ld_nc_u32(const u8* p) {
 
 TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
     return narrow_f16x2_e4m3_sw(h);
+}
+
+// Decodes two mul1-f16 states to exact fp16x2 integers `sum - 510`.
+TESSERA_FN u32 decode_mul1_f16_int_f16x2(u32 a, u32 b) {
+    u32 za = mul_u24_const<MUL1>(a & 0xFFFFu), zb = mul_u24_const<MUL1>(b & 0xFFFFu);
+    u32 sa = (za & 255u) + ((za >> 8u) & 255u) + ((za >> 16u) & 255u) + (za >> 24u);
+    u32 sb = (zb & 255u) + ((zb >> 8u) & 255u) + ((zb >> 16u) & 255u) + (zb >> 24u);
+    return f32x2_to_f16x2(float(int(sa) - 510), float(int(sb) - 510));
 }
 
 // Rounds one f16 value to E4M3, saturated at 448.
@@ -454,7 +481,8 @@ TESSERA_FN void wht128(float v[4], float scale) {
 
 template <u32 BOOK>
 TESSERA_FN u32 decode_pair(u32 a, u32 b) {
-    return narrow_pair_e4m3(decode_pair_f16x2<BOOK>(a, b));
+    if constexpr (BOOK == BOOK_MUL1_F16) return decode_mul1_f16_int_f16x2(a, b);
+    else return narrow_pair_e4m3(decode_pair_f16x2<BOOK>(a, b));
 }
 
 TESSERA_FN u32 decode_pmcgx(u32 w) {
@@ -463,7 +491,7 @@ TESSERA_FN u32 decode_pmcgx(u32 w) {
 
 // Loads one 64-tile block (1024*K2 bytes) cooperatively.
 template <u32 K2, bool EVICT = false>
-TESSERA_FN void blk_load_k2(const u8* blk, u32 tid, bool aligned, u32 reg[8]) {
+TESSERA_FN void blk_load_k2(const u8* blk, u32 tid, bool aligned, u32* reg) {
     auto load16 = [&](const u8* p, u32* dst) {
         if (aligned) {
             ld_nc_v4<EVICT>(p, dst);
@@ -472,9 +500,9 @@ TESSERA_FN void blk_load_k2(const u8* blk, u32 tid, bool aligned, u32 reg[8]) {
             for (u32 i = 0u; i < 4u; i++) dst[i] = ld_nc_u32(p + (i << 2u));
         }
     };
-    if (K2 != 3u || tid < 192u) load16(blk + (tid << 4u), reg);
-    if constexpr (K2 > 4u) {
-        if (K2 == 8u || tid < 64u * (K2 - 4u)) load16(blk + 4096u + (tid << 4u), reg + 4u);
+#pragma unroll
+    for (u32 c = 0u; c < blk_regs<K2> / 4u; c++) {
+        if (blk_part<K2>(c, tid)) load16(blk + 4096u * c + (tid << 4u), reg + 4u * c);
     }
 }
 
@@ -556,10 +584,28 @@ TESSERA_FN void decode_tile(const u32* tw, const word_map& wm, u32 frag[4]) {
     decode_words<K, BOOK>(tw[wm.i0], tw[wm.i1], wm, frag);
 }
 
+// Decodes a K5 or K6 tile `tw` from three words.
+template <u32 K2, u32 BOOK>
+TESSERA_FN void decode_tile_wide(const u32* tw, const word_map& wm, u32 frag[4]) {
+    constexpr u32 K = K2 / 2u;
+    u32 a = tw[wm.i0], b = tw[wm.i1], c = tw[(wm.i1 + 1u) % (8u * K)], st[8];
+    u32 hi = shf_l(b, a, wm.sh), lo = shf_l(c, b, wm.sh);
+#pragma unroll
+    for (u32 s = 0u; s < 8u; s++) {
+        st[s] = (K * s <= 32u) ? word_at<16u>(hi, lo, K * s) : (lo >> (48u - K * s)) & 0xFFFFu;
+    }
+    frag[0] = decode_pair<BOOK>(st[0], st[1]);
+    frag[1] = decode_pair<BOOK>(st[4], st[5]);
+    frag[2] = decode_pair<BOOK>(st[2], st[3]);
+    frag[3] = decode_pair<BOOK>(st[6], st[7]);
+}
+
 // Decodes the staged tile `tw` (`K2`) into four f16x2 pairs.
 template <u32 K2, u32 BOOK>
 TESSERA_FN void decode_tile_k2(const u32* tw, const word_map& wm, u32 frag[4]) {
-    if constexpr (BOOK == BOOK_PMCGX || BOOK == BOOK_PMUL1X_F16) {
+    if constexpr (K2 > 8u) {
+        decode_tile_wide<K2, BOOK>(tw, wm, frag);
+    } else if constexpr (BOOK == BOOK_PMCGX || BOOK == BOOK_PMUL1X_F16) {
         u32 a = tw[wm.i0];
         u32 b = tw[wm.i1];
         u32 hi = shf_l(b, a, wm.sh);
@@ -841,118 +887,10 @@ TESSERA_FN void store_acc(const float acc[8][4], u32 n, u32 lane, float* buf) {
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-constexpr u32 MX8_TILE = 272u;
-
-TESSERA_FN u32 h2_e4m3x2(u32 h2) {
-    u32 r;
-    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f16x2 t, %1; cvt.u32.u16 %0, t;}"
-        : "=r"(r)
-        : "r"(h2));
-    return r;
-}
-
-template <u32 BOOK>
-TESSERA_FN u32 decode_pair_e4m3(u32 a, u32 b) {
-    return h2_e4m3x2(decode_pair_f16x2<BOOK>(a, b));
-}
-
-TESSERA_FN u32 decode_pmcgx_e4m3(u32 w) {
-    return h2_e4m3x2(decode_pmcgx_f16x2(w));
-}
-
-template <u32 K, u32 BOOK>
-TESSERA_FN void decode_word_e4m3(u32 raw, const word_map& wm, u32& r_lo, u32& r_hi) {
-    u32 a = __shfl_sync(0xFFFFFFFFu, raw, wm.i0);
-    u32 b = (K == 4u) ? raw : __shfl_sync(0xFFFFFFFFu, raw, wm.i1);
-    u32 s0 = (K == 4u) ? 20u : wm.sh;
-    if constexpr (BOOK == BOOK_PMCGX) {
-        u32 sp = s0 - (4u - K), hi = shf_l(b, a, sp), lo = b << sp;
-        r_lo = decode_pmcgx_e4m3(word_at<12u>(hi, lo, 0u)) |
-               (decode_pmcgx_e4m3(word_at<12u>(hi, lo, 2u * K)) << 16u);
-        r_hi = decode_pmcgx_e4m3(word_at<12u>(hi, lo, 4u * K)) |
-               (decode_pmcgx_e4m3(word_at<12u>(hi, lo, 6u * K)) << 16u);
-    } else {
-        u32 hi = shf_l(b, a, s0), lo = b << s0, st[8];
-#pragma unroll
-        for (u32 s = 0u; s < 8u; s++) st[s] = word_at<16u>(hi, lo, K * s);
-        r_lo = decode_pair_e4m3<BOOK>(st[0], st[1]) | (decode_pair_e4m3<BOOK>(st[2], st[3]) << 16u);
-        r_hi = decode_pair_e4m3<BOOK>(st[4], st[5]) | (decode_pair_e4m3<BOOK>(st[6], st[7]) << 16u);
-    }
-}
-
-// Quantizes one 128-vector into permuted-K MXFP8 B-fragments.
-TESSERA_FN void store_bfrag_mx8(u32* tile, u32 row, u32 lane, const float v[4]) {
-    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), inv;
-#pragma unroll
-    for (u32 off = 4u; off > 0u; off >>= 1u) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 8));
-    u32 sb = mx_scale(amax, inv), ks32 = lane >> 3u, sub = lane & 7u;
-    u16 q0 = f2_e4m3x2(v[0] * inv, v[1] * inv), q1 = f2_e4m3x2(v[2] * inv, v[3] * inv);
-    u32 reg = sub >> 2u, hi_half = (sub >> 1u) & 1u, t0 = (sub & 1u) << 1u;
-    u16* p = reinterpret_cast<u16*>(tile + ((ks32 * 32u + row * 4u + t0) * 2u + reg));
-    p[hi_half] = q0; p[4u + hi_half] = q1;
-    if (sub == 0u) reinterpret_cast<u8*>(tile + 256u)[ks32 * 8u + row] = u8(sb);
-}
-
-// Blackwell m16n8k32 MXFP8 MMA with scale byte/lane selectors.
-TESSERA_FN void mma_mx8_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid, u16 tid) {
-    const u16 z = 0u;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(bid), "h"(tid));
-}
-
-// Preloads and transposes 4-K-slice scale words across quad lanes.
-template <u32 NT, bool PARTIAL = false>
-TESSERA_FN void load_sb4_mx8(const u32* btab, u32 lane, u32 sb4[(NT + 3u) >> 2u], u32 active_ti = NT) {
-    u32 g = lane >> 2u, t = lane & 3u, g_lo = g & 3u, g_hi = g >> 2u;
-    u32 base = lane & 19u, sel = 0x0040u + g_lo * 0x0011u, woff = (g_lo << 1u) + g_hi;
-#pragma unroll
-    for (u32 q = 0u; q < ((NT + 3u) >> 2u); q++) {
-        u32 ti = (q << 2u) + t;
-        u32 w = (ti < NT && (!PARTIAL || ti < active_ti)) ? (btab + ti * MX8_TILE + 256u)[woff] : 0u;
-        u32 w0 = __shfl_sync(0xFFFFFFFFu, w, base), w1 = __shfl_sync(0xFFFFFFFFu, w, base | 4u);
-        u32 w2 = __shfl_sync(0xFFFFFFFFu, w, base | 8u), w3 = __shfl_sync(0xFFFFFFFFu, w, base | 12u);
-        sb4[q] = prmt(prmt(w0, w1, sel), prmt(w2, w3, sel), 0x5410u);
-    }
-}
-
-// Decodes one staged 64-tile block with Blackwell m16n8k32 MXFP8 MMA.
-template <u32 K, u32 BOOK, u32 NT, bool PARTIAL = false>
-TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
-                            const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
-    constexpr u32 TW = 8u * K, NQ = (NT + 3u) >> 2u;
-    u32 sb4[NQ];
-    load_sb4_mx8<NT, PARTIAL>(btab, lane, sb4, active_ti);
-#pragma unroll
-    for (u32 p = 0u; p < 4u; p++) {
-        u32 u0 = p << 1u, u1 = u0 + 1u, fa[4];
-        u32 raw0 = (K == 4u || lane < TW) ? wtiles[(u0 * 8u + j) * TW + lane] : 0u;
-        u32 raw1 = (K == 4u || lane < TW) ? wtiles[(u1 * 8u + j) * TW + lane] : 0u;
-        decode_word_e4m3<K, BOOK>(raw0, wm, fa[0], fa[1]);
-        decode_word_e4m3<K, BOOK>(raw1, wm, fa[2], fa[3]);
-#pragma unroll
-        for (u32 t_i = 0u; t_i < 4u; t_i++) {
-#pragma unroll
-            for (u32 q = 0u; q < NQ; q++) {
-                u32 ti = (q << 2u) + t_i;
-                if (ti >= NT || (PARTIAL && ti >= active_ti)) continue;
-                const u32* tile = btab + ti * MX8_TILE;
-                uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
-                u32 fb[2] = {b2.x, b2.y};
-                mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
-            }
-        }
-    }
-}
-#endif
-
-// Staged codebook and weight tiles, or the output `Out`.
-template <typename Out>
+// Staged codebook and `W` weight words, or the output `Out`.
+template <typename Out, u32 W = 2048u>
 union alignas(16) stage_smem {
-    struct { u32 btab[2048]; u32 wtiles[2048]; } k;
+    struct { u32 btab[2048]; u32 wtiles[W]; } k;
     Out out;
 };
 

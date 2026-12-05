@@ -2,7 +2,7 @@ use crate::block_test::same_part;
 use crate::form::Form;
 use crate::trellis::{
     Codebook, HEAD, INPUT_SIDE, MIX_ROW, MIX_TABLE, TRELLIS_K2, TRELLIS_K2_ROT, TRELLIS_MIX_PMCGX,
-    alloc_mixed, form_for, mixed_for, packed, parse_form, parse_mix_form, rotated,
+    alloc_mixed, form_for, mixed_for, packed, parse_form, parse_form_half, parse_mix_form, rotated,
 };
 use tessera_graph::F16;
 
@@ -126,6 +126,40 @@ fn pmul1x_f16_values() {
     }
 }
 
+/// mul1-f16 matches the format's values, table and K6 tile.
+#[test]
+fn mul1_f16_format() {
+    use sha2::{Digest, Sha256};
+    let want = [(0, -510), (1, 95), (0x1234, -85), (0x7FFF, 288)];
+    let more = [(0x8000, -128), (0xBEEF, 24), (0xFFFF, -96)];
+    for (state, int) in want.into_iter().chain(more) {
+        let got = Codebook::Mul1F16.weight(state, false);
+        assert_eq!(got, int as f32 * crate::trellis::MUL1_SCALE, "{state:#x}");
+    }
+    let hex = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    let mut table = Vec::new();
+    for state in 0..=0xFFFF {
+        let int = Codebook::Mul1F16.weight(state, false) / crate::trellis::MUL1_SCALE;
+        table.extend((int as i16).to_le_bytes());
+    }
+    let sum = "85abd370a7531193db8b9df21a70a0a4dd870464ea74d7f33fff5db3213b929b";
+    assert_eq!(hex(&table), sum);
+    let tile: Vec<u8> = (0..32 * 6).map(|j| (37 * j + 11) as u8).collect();
+    let t = form_for(6, Codebook::Mul1F16)
+        .unwrap()
+        .unpack_all(&packed(16, 16, 1, &tile));
+    let rows: Vec<u8> = (0..256)
+        .flat_map(|i| t[i % 16 * 16 + i / 16].to_le_bytes())
+        .collect();
+    assert_eq!(&hex(&rows)[..16], "8194763e86479b2e");
+    assert!(form_for(6, Codebook::Mul1).is_none());
+}
+
 /// A tile of bytes `37j+11` decodes as exlr8's loader does.
 #[test]
 fn pmcgx_tiles() {
@@ -205,6 +239,9 @@ fn mix_names_parse() {
     assert_eq!(parse_mix_form("trellis_mix_pmul1x_f16"), None);
     assert_eq!(parse_form("trellis_k3_pmcgx"), Some((3, 2)));
     assert_eq!(parse_form("trellis_k3_pmul1x_f16"), None);
+    assert_eq!(parse_form_half("trellis_k6_mul1_f16"), Some((12, 4)));
+    assert_eq!(parse_form_half("trellis_k6_mul1"), None);
+    assert_eq!(parse_form("trellis_k5_mul1_f16"), None);
 }
 
 /// Validates mixed-width bounds, widths, offsets, and geometry.

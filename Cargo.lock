@@ -2738,6 +2738,7 @@ name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
  "scattered-collect",
+ "sha2",
  "tessera-graph",
  "thiserror",
 ]

@@ -34,6 +34,8 @@ pub use tune::{DtrTune, pre_sk_splits};
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
 const DTR_SMEM: usize = 4096 * 4;
+/// Shared bytes of mul1-f16 kernels: K6 needs 3072 words.
+const DTR_WIDE_SMEM: usize = (2048 + 3072) * 4;
 
 tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
 tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_source_with = Cuda("prefill.kernel", PREFILL));
@@ -172,7 +174,12 @@ pub(crate) fn elem(bf16: bool) -> usize {
 }
 
 pub(crate) fn is_k2_form(k2: u32, book: u32) -> bool {
-    book == 3 || !k2.is_multiple_of(2)
+    book >= 3 || !k2.is_multiple_of(2)
+}
+
+/// Whether codebook `book` is mul1-f16.
+pub(crate) fn is_mul1_f16(book: u32) -> bool {
+    book == tessera_mem::trellis::MUL1_F16_BOOK
 }
 
 /// Whether every `(k2, book)` code runs on MXFP8 tiles.
