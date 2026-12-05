@@ -1,6 +1,7 @@
 //! Qwen4-35B-A3B MoE with HC, GDN, QSA, and PLE.
 
 mod extra_test;
+mod router_lane_test;
 
 use tessera_models::qwen4_exp::{Config, Moe as Experts, program, stepper};
 use tessera_parity::{DRIFT, Spec, Stepper, suite};

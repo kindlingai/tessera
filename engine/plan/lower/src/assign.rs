@@ -116,15 +116,20 @@ struct Buffers<'a> {
 
 /// Buffers and steps for `s`, its ops in `order`.
 pub fn assign(s: &Selected, order: &[usize]) -> Plan {
-    assign_with(s, order, false)
+    assign_with(s, order, false, false)
+}
+
+/// Buffers and steps, the MoE router aside when `side`.
+pub fn assign_side(s: &Selected, order: &[usize], side: bool) -> Plan {
+    assign_with(s, order, false, side)
 }
 
 /// Buffers and steps, deferring scratch reuse across wave steps.
 pub fn assign_waves(s: &Selected, order: &[usize]) -> Plan {
-    assign_with(s, order, true)
+    assign_with(s, order, true, false)
 }
 
-fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
+fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool) -> Plan {
     let mut last = vec![0; s.values.len()];
     for (at, &i) in order.iter().enumerate() {
         for v in &s.ops[i].reads {
@@ -161,6 +166,23 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool) -> Plan {
             if join > last[v.0 as usize] {
                 last[v.0 as usize] = join;
                 extended[v.0 as usize] = true;
+            }
+        }
+    }
+    // Side steps keep what they touch until lane zero joins.
+    let moved = match side {
+        true => crate::side::router_steps(s, order),
+        false => Vec::new(),
+    };
+    for (moved, join) in moved {
+        for at in moved {
+            lanes[at] = crate::side::SIDE_LANE;
+            let op = &s.ops[order[at]];
+            for v in op.reads.iter().chain([&op.write]) {
+                if join > last[v.0 as usize] {
+                    last[v.0 as usize] = join;
+                    extended[v.0 as usize] = true;
+                }
             }
         }
     }

@@ -13,6 +13,8 @@ mod paged;
 #[cfg(test)]
 mod paged_test;
 mod rank;
+#[cfg(test)]
+mod router_lane_test;
 pub mod testing;
 
 use tessera_engine_settings::Settings;

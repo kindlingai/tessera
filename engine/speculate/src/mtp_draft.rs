@@ -214,6 +214,24 @@ impl MtpDrafter {
         self.core.plans.hits
     }
 
+    /// Whether the active plan runs a step on `lane`.
+    pub fn has_lane(&self, lane: u8) -> bool {
+        self.core.runner.plan().steps.iter().any(|s| s.lane == lane)
+    }
+
+    /// Runs one tapped step and returns every tap output tensor.
+    pub fn step_taps(
+        &mut self,
+        target: &mut dyn Hooks,
+        pos: u32,
+        tokens: &[u32],
+        hidden: &[f32],
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let wants = Wants::role(&self.core.graph, 0, Role::Taps);
+        let outs = self.run_taps(target, 0, pos, tokens, TapsIn::Host(hidden), wants, true)?;
+        outs.into_iter().map(|s| self.read_floats(s)).collect()
+    }
+
     /// Takes the accumulated kernel profile from the MTP drafter.
     pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
         self.core.runner.take_profile()
