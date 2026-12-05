@@ -39,6 +39,8 @@ tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8" as Mxfp8Tune;
     wide_rows = 8, knob 1..=8;
     tall_rows = 32, knob 1..=32;
+    multi_min_rows = 2, knob 2..=64;
+    multi_min_rows = 5, chip "sm_121";
     target_groups = 144, knob 1..=2048;
     tall_min_groups = 160, knob 1..=2048;
     tall_target_groups = 192, knob 1..=2048;

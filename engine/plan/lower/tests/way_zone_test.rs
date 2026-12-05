@@ -289,30 +289,7 @@ fn turned_weight_rank() {
     let dev = Device::default().pinned(Pins::all(rot));
     let parts = dev.division();
     for dims in [&[][..], &[128][..], &[2, 128, 128][..]] {
-        let ty = TensorType {
-            dtype: DType::F32,
-            shape: Shape(dims.iter().copied().map(Into::into).collect()),
-            placement: Placement::Replicated,
-        };
-        let mut g = Graph::new(Vec::new());
-        g.weights.push(Weight {
-            path: Vec::new(),
-            ty: ty.clone(),
-        });
-        g.nodes.push(Node {
-            op: Op::Weight(0),
-            args: Vec::new(),
-            ty,
-            numerics: None,
-        });
-        g.entries.push(Entry {
-            kind: EntryKind::Step,
-            inputs: Vec::new(),
-            outputs: vec![Output {
-                role: Role::Logits,
-                node: NodeId(0),
-            }],
-        });
+        let g = weight_only(dims, Vec::new());
         let Err(err) = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &parts, 0)
         else {
             panic!("non-2D rotated weight should fail for {dims:?}");
@@ -439,4 +416,53 @@ fn knob_explain_trace() {
         && r.value == Some(24)
         && r.from == "entry"));
     assert!(lower(&g, 0, &[(Rows, 8)], &dev).is_ok());
+}
+
+/// A graph whose step returns one weight of shape `dims`.
+fn weight_only(dims: &[u64], path: Vec<tessera_graph::PathSeg>) -> Graph {
+    let ty = TensorType {
+        dtype: DType::F32,
+        shape: Shape(dims.iter().copied().map(Into::into).collect()),
+        placement: Placement::Replicated,
+    };
+    let mut g = Graph::new(Vec::new());
+    g.weights.push(Weight {
+        path,
+        ty: ty.clone(),
+    });
+    g.nodes.push(Node {
+        op: Op::Weight(0),
+        args: Vec::new(),
+        ty,
+        numerics: None,
+    });
+    let node = NodeId(0);
+    let outputs = vec![Output {
+        role: Role::Logits,
+        node,
+    }];
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: Vec::new(),
+        outputs,
+    });
+    g
+}
+
+/// Streaming follows a mixed weight's exact span, not its bound.
+#[test]
+fn mixed_span_streams() {
+    let g = weight_only(
+        &[32, 1024, 2048],
+        vec![tessera_graph::PathSeg::Field("w".into())],
+    );
+    let mut pins = Pins::default().pin("w", named("trellis_mix_pmcgx").expect("mixed form"));
+    pins.mixed.insert("w".into(), vec![2; 32]);
+    let dev = Device::guess(&tessera_lower::Settings::default())
+        .on(gb10_platform())
+        .pinned(pins);
+    let parts = dev.division();
+    let tree = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &parts, 0).unwrap();
+    let (exact, bound) = (tree.weight_bytes(&dev.pins), tree.bytes(T(0)));
+    assert!(!dev.streams(exact) && dev.streams(bound), "{exact} {bound}");
 }

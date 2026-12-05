@@ -378,14 +378,17 @@ fn plan_secs(selected: &Selected, device: &Device, streams: bool) -> f64 {
             }
             _ => {}
         }
-        let reads_weight = op.reads.iter().any(|r| {
-            matches!(
-                selected.values[r.0 as usize].home,
-                Home::Weight(_) | Home::Part(..)
-            )
-        });
-        let cold = streams && reads_weight;
-        total += device.seconds_ref(op.zone, &op.kernel, out.len, cold);
+        let mut weights = Vec::new();
+        for r in &op.reads {
+            let v = &selected.values[r.0 as usize];
+            if matches!(v.home, Home::Weight(_) | Home::Part(..)) {
+                weights.push(v.bytes.unwrap_or_else(|| v.form.bytes(v.len)));
+            }
+        }
+        total += match streams && !weights.is_empty() {
+            true => device.seconds_streaming(op.zone, &op.kernel, out.len, &weights),
+            false => device.seconds_ref(op.zone, &op.kernel, out.len, false),
+        };
     }
     total
 }

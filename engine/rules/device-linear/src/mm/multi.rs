@@ -223,7 +223,8 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
             super::MX64_SMEM as f64
         };
         let t = &mut load.trip;
-        t.fresh = 0.0;
+        // Every column tile re-reads x, waiting behind the weights.
+        (t.fresh, t.serial) = (0.0, true);
         (
             t.held,
             t.bf16_flops,
@@ -331,10 +332,11 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         17..=32 => 2,
         _ => return None,
     };
-    if !r64_dbuf && tier != 3 {
+    let mx_tune = super::tune::Mxfp8Tune::at(&tree.knobs, crate::plan_target(tree, first.m));
+    // GB10 keeps unquantized activations on 2-4 row decodes.
+    if (!r64_dbuf && tier != 3) || first.m < mx_tune.multi_min_rows() {
         return None;
     }
-    let mx_tune = super::tune::Mxfp8Tune::at(&tree.knobs, crate::plan_target(tree, first.m));
     let min_blocks = match tier {
         3 => mx_tune.tall_min_blocks(),
         1 | 2 => mx_tune.wide_min_blocks(),

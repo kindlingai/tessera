@@ -69,7 +69,8 @@ fn native_activations_cost() {
     let probes: [&[(DimName, u64)]; 2] = [&decode, &prefill];
 
     for (backend, arch, want) in [
-        ("cuda", "sm_121", "bf16"),
+        // GB10's bf16 plan streams the gate weight twice.
+        ("cuda", "sm_121", "f32"),
         ("cuda", "sm_75", "f32"),
         ("rocm", "gfx1151", "f32"),
         ("intel", "0xe223", "f32"),
