@@ -306,6 +306,30 @@ fn pack_group(x: Read, group: &[(T, T, usize)]) -> ([usize; 3], Vec<Read>) {
     (ns, reads)
 }
 
+fn multi_kernel(
+    first: &MatmulBase,
+    ns: [usize; 3],
+    count: usize,
+    ks: usize,
+    y_bf16: bool,
+) -> FastMmMulti {
+    FastMmMulti {
+        count: count as u8,
+        m: first.m,
+        ns,
+        k: first.k,
+        ks,
+        tier: 4,
+        dbuf: false,
+        w8a16: false,
+        x_bf16: first.x_bf16,
+        y_bf16,
+        min_blocks: None,
+        evict: None,
+        form: first.form,
+    }
+}
+
 fn finish_multi_draft(
     kernel: FastMmMulti,
     reads: Vec<Read>,
@@ -373,19 +397,11 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         pick_divisor(chunks, d, d)
     };
     let kernel = FastMmMulti {
-        count: group.len() as u8,
-        m: first.m,
-        ns,
-        k: first.k,
-        ks,
         tier,
         dbuf: tier == 3 && r64_dbuf && first.form.name() == "mxfp8",
         w8a16,
-        x_bf16: first.x_bf16,
-        y_bf16,
         min_blocks,
-        evict: None,
-        form: first.form,
+        ..multi_kernel(&first, ns, group.len(), ks, y_bf16)
     };
     Some(vec![finish_multi_draft(kernel, reads, &group, total_nb)])
 }
@@ -430,19 +446,8 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         x_bf16: first.x_bf16,
     };
     let kernel = FastMmMulti {
-        count: group.len() as u8,
-        m: first.m,
-        ns,
-        k: first.k,
-        ks,
-        tier: 4,
-        dbuf: false,
-        w8a16: false,
-        x_bf16: first.x_bf16,
-        y_bf16,
-        min_blocks: None,
         evict,
-        form: first.form,
+        ..multi_kernel(&first, ns, group.len(), ks, y_bf16)
     };
     Some(vec![
         Draft::new(prep, [Read::Node(first.x)], mxfp8_pre_len(first.m, first.k)),
