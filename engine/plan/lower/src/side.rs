@@ -14,7 +14,7 @@ crate::knob_table! {
 }
 
 /// Whether `rows` plans on `chip` move the router aside.
-pub(crate) fn router_side(knobs: &Knobs, chip: &str, rows: u64) -> bool {
+pub fn router_side(knobs: &Knobs, chip: &str, rows: u64) -> bool {
     let tune = LaneKnobs::at(knobs, Target { rows, chip });
     tune.router()
         .map_or(rows == 1 && chip == "sm_121", |on| on == 1)
