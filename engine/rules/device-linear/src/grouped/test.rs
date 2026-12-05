@@ -84,6 +84,7 @@ fn moe_graph(fused: bool) -> Graph {
 #[test]
 fn picked_bf16_selection() {
     let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
+    let nvfp4 = tessera_lower::form::named("nvfp4").unwrap();
     for (fused, act_form, out_form, want_entry) in [
         (false, BF16_FORM, BF16_FORM, "pbf16_gemm_bf16_bf16"),
         (true, BF16_FORM, BF16_FORM, "pbf16_gu_bf16_bf16"),
@@ -93,7 +94,11 @@ fn picked_bf16_selection() {
         (true, F32_FORM, BF16_FORM, "pbf16_gu_f32_bf16"),
     ] {
         let g = moe_graph(fused);
-        for (w_form, want_smem) in [(BF16_FORM, 41_472), (mxfp8, 45_568)] {
+        for (w_form, want_def, want_smem) in [
+            (BF16_FORM, None, 41_472),
+            (mxfp8, Some("PBF16_W_FORM 1"), 45_568),
+            (nvfp4, Some("PBF16_W_FORM 2"), 41_472),
+        ] {
             let pins = Pins::all(w_form).activations(act_form).outputs(out_form);
             let tree = pinned_tree(&g, 16, pins, Knobs::default());
             let drafts =
@@ -101,7 +106,13 @@ fn picked_bf16_selection() {
             assert_eq!(drafts.len(), 4);
             let (src, entry) = fixed_source(&drafts[3]);
             assert_eq!(entry, want_entry);
-            assert_eq!(src.contains("PBF16_W_MXFP8 1"), w_form.name() == "mxfp8");
+            match want_def {
+                Some(def) => assert!(src.contains(def), "missing {def}"),
+                None => assert!(
+                    !src.contains("PBF16_W_FORM 1") && !src.contains("PBF16_W_FORM 2"),
+                    "unexpected quantized PBF16_W_FORM"
+                ),
+            }
             assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
             let load = drafts[3].kernel.load(0).expect("gemm_load");
             assert!(load.trip.loads > 0.0 && load.trip.width == 16.0);

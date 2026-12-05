@@ -15,19 +15,20 @@ using namespace tessera;
 
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 
 TESSERA_FN void prefill_cp4(void* smem, const void* gmem, bool pred) {
+#if __CUDA_ARCH__ >= 800
     u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem));
     if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(dst), "l"(gmem));
     else *reinterpret_cast<u32*>(smem) = 0u;
+#else
+    *reinterpret_cast<u32*>(smem) = pred ? *reinterpret_cast<const u32*>(gmem) : 0u;
+#endif
 }
 
 TESSERA_FN void prefill_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    mma::mma_staged_m16n8k16(d, a, b);
 }
 
 #if __CUDA_ARCH__ >= 1200

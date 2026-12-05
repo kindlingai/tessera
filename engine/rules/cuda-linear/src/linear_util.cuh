@@ -62,17 +62,14 @@ TESSERA_FN uint4 lu_ld_evict4(const void* p, u64 pol) {
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 
 TESSERA_FN u32 lu_swiz16(u32 r, u32 c16) {
     return (c16 ^ ((r >> 1u) & 3u)) << 2u;
 }
 
 TESSERA_FN void lu_ldm4(u32 (&r)[4], const void* p) {
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(addr));
+    mma::ldmatrix_x4(r, p);
 }
 
 #endif

@@ -349,32 +349,32 @@ fn hc_mix_select() {
         );
     }
 
-    // Pre-Ampere sm_75 declines cuda_hc_up_mix across decode and prefill.
-    let sm75 = Platform::new(Asked {
+    // Pre-Volta sm_61 declines cuda_hc_up_mix across decode and prefill.
+    let sm61 = Platform::new(Asked {
         backend: "cuda",
-        arch: "sm_75".into(),
-        name: "NVIDIA T4".into(),
+        arch: "sm_61".into(),
+        name: "NVIDIA P40".into(),
         driver: String::new(),
         limits: Limits {
             lanes: 32,
             group_bytes: 48 * 1024,
             ..Limits::assumed()
         },
-        units: 40,
-        bandwidth: 320e9,
+        units: 30,
+        bandwidth: 346e9,
         integrated: false,
-        memory: 16 << 30,
+        memory: 24 << 30,
     });
-    assert!(sm75.bf16_tile().is_none());
-    let dev_sm75 = Device::guess(&s)
-        .on(sm75)
+    assert!(sm61.fp16_tile().is_none());
+    let dev_sm61 = Device::guess(&s)
+        .on(sm61)
         .pinned(Pins::all(BF16_FORM))
         .with_compute(Compute::Bf16);
     for rows in [1u64, 2, 4, 8, 12, 16, 24, 31, 32] {
         for (tag, graph) in [("f32", &g_up_f32), ("bf16", &g_up_bf)] {
             assert!(
-                !rules(graph, rows, &dev_sm75).contains(&"cuda_hc_up_mix"),
-                "sm_75 must decline cuda_hc_up_mix for rows={rows} {tag}"
+                !rules(graph, rows, &dev_sm61).contains(&"cuda_hc_up_mix"),
+                "sm_61 must decline cuda_hc_up_mix for rows={rows} {tag}"
             );
         }
     }
@@ -481,7 +481,7 @@ fn hc_mix_parity() {
     .unwrap();
     let no_dev = |s: String| s.contains("NO_DEVICE") || s.contains("unavailable");
     let platform = match open(probe, &settings) {
-        Ok(exe) if exe.platform().bf16_tile().is_some() => exe.platform(),
+        Ok(exe) if exe.platform().fp16_tile().is_some() => exe.platform(),
         Ok(_) => return,
         Err(e) if no_dev(e.to_string()) => return,
         Err(e) => panic!("cuda probe failed: {e}"),
@@ -585,7 +585,13 @@ fn hc_mix_parity() {
         let g = hc_down_inject_graph(k as u64, n_dn as u64, n_inj as u64, dt_hn, Bf16);
         let g_ref = hc_down_inject_graph(k as u64, n_dn as u64, n_inj as u64, F32, F32);
         let dev = cuda_dev(&settings, &platform, bf16_store, bf16_store, compute);
-        let plans = lower_pair(&g, rows, &dev, &["cuda_hc_down_inject"], false);
+        let plans = lower_pair(
+            &g,
+            rows,
+            &dev.clone().favoring("cuda_hc_down_inject"),
+            &["cuda_hc_down_inject"],
+            false,
+        );
         let hn_in = make_tensor(vec![rows, k], dt_hn, &mut rng, 0.4);
         let w_dn = make_tensor(vec![n_dn, k], Bf16, &mut rng, 0.15);
         let w_inj = make_tensor(vec![n_inj, k], Bf16, &mut rng, 0.15);

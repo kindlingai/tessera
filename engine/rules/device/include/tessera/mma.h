@@ -29,10 +29,24 @@ TESSERA_FN void ld_nc_v4(const u8* p, u32 dst[4]) {
                      : "l"(p), "l"(pol));
         return;
     }
-#endif
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
                  : "l"(p));
+#else
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+                 : "l"(p));
+#endif
+}
+
+TESSERA_FN u32 ld_nc_u32(const u8* p) {
+    u32 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(out) : "l"(p));
+#else
+    asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(out) : "l"(p));
+#endif
+    return out;
 }
 
 TESSERA_FN float f16_to_f32(u32 h) {
@@ -80,6 +94,62 @@ TESSERA_FN float e4m3_to_f32(u32 byte) {
     return e4m3x2_to_f32x2(byte & 0xFFu).x;
 }
 
+// Decodes 8 packed E2M1 nibbles into two float4 vectors.
+TESSERA_FN void e2m1x8_to_f32(u32 q, float4& lo, float4& hi) {
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    u32 h0, h1, h2, h3;
+    asm("{.reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; "
+        "cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3;}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(q));
+    lo = make_float4(f16_to_f32(h0 & 0xFFFFu), f16_to_f32(h0 >> 16u),
+                     f16_to_f32(h1 & 0xFFFFu), f16_to_f32(h1 >> 16u));
+    hi = make_float4(f16_to_f32(h2 & 0xFFFFu), f16_to_f32(h2 >> 16u),
+                     f16_to_f32(h3 & 0xFFFFu), f16_to_f32(h3 >> 16u));
+#else
+    u32 h04 = ((q & 0x00080008u) << 12u) | ((q & 0x00070007u) << 9u);
+    u32 q1 = q >> 4u, q2 = q >> 8u, q3 = q >> 12u;
+    u32 h15 = ((q1 & 0x00080008u) << 12u) | ((q1 & 0x00070007u) << 9u);
+    u32 h26 = ((q2 & 0x00080008u) << 12u) | ((q2 & 0x00070007u) << 9u);
+    u32 h37 = ((q3 & 0x00080008u) << 12u) | ((q3 & 0x00070007u) << 9u);
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(0x74007400u));
+    lo = make_float4(f16_to_f32(h04 & 0xFFFFu), f16_to_f32(h15 & 0xFFFFu),
+                     f16_to_f32(h26 & 0xFFFFu), f16_to_f32(h37 & 0xFFFFu));
+    hi = make_float4(f16_to_f32(h04 >> 16u), f16_to_f32(h15 >> 16u),
+                     f16_to_f32(h26 >> 16u), f16_to_f32(h37 >> 16u));
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+// Decodes 8 E2M1 nibbles scaled by E4M3 into f16x2.
+TESSERA_FN uint4 e2m1x8_scaled_f16x2(u32 q, u8 sc_e4m3) {
+    u32 sc2 = e4m3x2_to_f16x2(static_cast<u16>(u32(sc_e4m3) * 0x0101u));
+    u32 h04 = ((q & 0x00080008u) << 12u) | ((q & 0x00070007u) << 9u);
+    u32 q1 = q >> 4u, q2 = q >> 8u, q3 = q >> 12u;
+    u32 h15 = ((q1 & 0x00080008u) << 12u) | ((q1 & 0x00070007u) << 9u);
+    u32 h26 = ((q2 & 0x00080008u) << 12u) | ((q2 & 0x00070007u) << 9u);
+    u32 h37 = ((q3 & 0x00080008u) << 12u) | ((q3 & 0x00070007u) << 9u);
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(0x74007400u));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h04) : "r"(h04), "r"(sc2));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h15) : "r"(h15), "r"(sc2));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h26) : "r"(h26), "r"(sc2));
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h37) : "r"(h37), "r"(sc2));
+    u32 r0, r1, r2, r3;
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r0) : "r"(h04), "r"(h15));
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(r1) : "r"(h26), "r"(h37));
+    asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(r2) : "r"(h04), "r"(h15));
+    asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(r3) : "r"(h26), "r"(h37));
+    return make_uint4(r0, r1, r2, r3);
+}
+#endif
+
 TESSERA_FN u16 f32_to_bf16(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u16 out;
@@ -90,13 +160,276 @@ TESSERA_FN u16 f32_to_bf16(float v) {
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#define TESSERA_SM70_U1 _Pragma("unroll 1")
+#else
+#define TESSERA_SM70_U1 _Pragma("unroll")
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+TESSERA_FN u32 sm70_qp_r(u32 lane) { return (lane & 3u) | ((lane & 16u) >> 2u); }
+TESSERA_FN u32 sm70_qp_id(u32 lane) { return (lane >> 2u) & 3u; }
+
+TESSERA_FN void sm70_prep_b(const u32 b[2], u32 qb[2], u32 lane) {
+    constexpr u32 FULL = 0xFFFFFFFFu;
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane);
+    u32 src0 = (r << 2u) | ((qp & 1u) << 1u), src1 = src0 | 1u;
+    bool hi = qp >= 2u;
+    u32 b00 = __shfl_sync(FULL, b[0], src0), b10 = __shfl_sync(FULL, b[1], src0);
+    u32 b01 = __shfl_sync(FULL, b[0], src1), b11 = __shfl_sync(FULL, b[1], src1);
+    qb[0] = hi ? b10 : b00;
+    qb[1] = hi ? b11 : b01;
+}
+
+TESSERA_FN void sm70_prep_a(const u32 a[4], u32 qa[4], u32 lane) {
+    constexpr u32 FULL = 0xFFFFFFFFu;
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane);
+    u32 src0 = (r << 2u) | ((qp & 1u) << 1u), src1 = src0 | 1u;
+    bool hi = qp >= 2u;
+    u32 a00 = __shfl_sync(FULL, a[0], src0), a20 = __shfl_sync(FULL, a[2], src0);
+    u32 a01 = __shfl_sync(FULL, a[0], src1), a21 = __shfl_sync(FULL, a[2], src1);
+    u32 a10 = __shfl_sync(FULL, a[1], src0), a30 = __shfl_sync(FULL, a[3], src0);
+    u32 a11 = __shfl_sync(FULL, a[1], src1), a31 = __shfl_sync(FULL, a[3], src1);
+    qa[0] = hi ? a20 : a00;
+    qa[1] = hi ? a21 : a01;
+    qa[2] = hi ? a30 : a10;
+    qa[3] = hi ? a31 : a11;
+}
+
+TESSERA_FN void sm70_mma_qp(float d[8], u32 a0, u32 a1, u32 b0, u32 b1) {
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]),
+          "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+static __device__ __noinline__ float2 sm70_red_val(
+    float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, u32 lane) {
+    constexpr u32 FULL = 0xFFFFFFFFu;
+    u32 qp = sm70_qp_id(lane), hi4 = qp & 1u, hi8 = qp >> 1u;
+    u32 rg = lane >> 2u, cg = lane & 3u;
+    u32 src_d = ((rg & 4u) << 2u) | ((rg & 2u) << 2u) | ((cg & 2u) << 1u) | ((cg & 1u) << 1u) | (rg & 1u);
+    float p0 = (hi4 ? v4 : v0) + __shfl_xor_sync(FULL, hi4 ? v0 : v4, 4);
+    float p1 = (hi4 ? v5 : v1) + __shfl_xor_sync(FULL, hi4 ? v1 : v5, 4);
+    float p2 = (hi4 ? v6 : v2) + __shfl_xor_sync(FULL, hi4 ? v2 : v6, 4);
+    float p3 = (hi4 ? v7 : v3) + __shfl_xor_sync(FULL, hi4 ? v3 : v7, 4);
+    float q0 = (hi8 ? p2 : p0) + __shfl_xor_sync(FULL, hi8 ? p0 : p2, 8);
+    float q1 = (hi8 ? p3 : p1) + __shfl_xor_sync(FULL, hi8 ? p1 : p3, 8);
+    return make_float2(__shfl_sync(FULL, q0, src_d), __shfl_sync(FULL, q1, src_d));
+}
+
+TESSERA_FN void sm70_reduce_qp(const float v[8], float& o0, float& o1, u32 lane) {
+    float2 r = sm70_red_val(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], lane);
+    o0 = r.x; o1 = r.y;
+}
+
+// Deferred Volta quadpair accumulator for m16n8k16 chains.
+struct Sm70Acc {
+    float d0[8];
+    float d1[8];
+    TESSERA_FN void zero() {
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) { d0[i] = 0.0f; d1[i] = 0.0f; }
+    }
+    TESSERA_FN void mma_qp(const u32 qa[4], const u32 qb[2]) {
+        sm70_mma_qp(d0, qa[0], qa[1], qb[0], qb[1]);
+        sm70_mma_qp(d1, qa[2], qa[3], qb[0], qb[1]);
+    }
+    TESSERA_FN void flush_store(float acc[4], u32 lane) const {
+        sm70_reduce_qp(d0, acc[0], acc[1], lane);
+        sm70_reduce_qp(d1, acc[2], acc[3], lane);
+    }
+    TESSERA_FN void flush_add(float acc[4], u32 lane) const {
+        float t[4];
+        flush_store(t, lane);
+        acc[0] += t[0]; acc[1] += t[1]; acc[2] += t[2]; acc[3] += t[3];
+    }
+};
+
+template <u32 N>
+TESSERA_FN void sm70_zero(Sm70Acc* a) {
+#pragma unroll
+    for (u32 i = 0u; i < N; i++) a[i].zero();
+}
+
+template <u32 N>
+TESSERA_FN void sm70_flush(const Sm70Acc* a, float (*out)[4], u32 lane) {
+#pragma unroll
+    for (u32 i = 0u; i < N; i++) a[i].flush_store(out[i], lane);
+}
+
+// Reads Volta quadpair B fragment directly from trellis btab.
+TESSERA_FN void sm70_btab_b(const u32* xb, u32 off, u32 lane, u32 qb[2]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane);
+    u32 src0 = (r << 2u) | ((qp & 1u) << 1u);
+    const u32* base = (xb - (lane << 1u)) + off + (src0 << 1u) + (qp >> 1u);
+    qb[0] = base[0];
+    qb[1] = base[2];
+}
+
+// Loads unswizzled shared u16 A or B quadpair tile.
+template <u32 S>
+TESSERA_FN void sm70_ld_a(const u16 (*m)[S], u32 row, u32 kc, u32 qa[4]) {
+    uint2 v0 = *reinterpret_cast<const uint2*>(&m[row][kc]);
+    uint2 v1 = *reinterpret_cast<const uint2*>(&m[row + 8u][kc]);
+    qa[0] = v0.x; qa[1] = v0.y; qa[2] = v1.x; qa[3] = v1.y;
+}
+
+template <u32 S>
+TESSERA_FN void sm70_ld_b(const u16 (*m)[S], u32 row, u32 kc, u32 qb[2]) {
+    uint2 v = *reinterpret_cast<const uint2*>(&m[row][kc]);
+    qb[0] = v.x; qb[1] = v.y;
+}
+
+template <u32 KS>
+TESSERA_FN uint2 sm70_swiz_ld(const u32 (*s)[KS], u32 r, u32 ch, u32 wo) {
+    u32 sw = (ch ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
+    return *reinterpret_cast<const uint2*>(&s[r][sw + wo]);
+}
+
+// Volta direct-load MMA stage for swizzled bf16 tiles.
+template <u32 KS_N, u32 NI, u32 KS>
+TESSERA_FN void sm70_swiz_mma(
+    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, Sm70Acc acc[NI][4]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane), wo = (qp & 1u) << 1u;
+#pragma unroll
+    for (u32 k = 0u; k < KS_N; k++) {
+        u32 ch = (k << 1u) | (qp >> 1u), qb[4][2];
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) {
+            uint2 v = sm70_swiz_ld<KS>(sx, mb + (mi << 3u) + r, ch, wo);
+            qb[mi][0] = v.x; qb[mi][1] = v.y;
+        }
+#pragma unroll
+        for (u32 ni = 0u; ni < NI; ni++) {
+            u32 ar = nb + (ni << 4u) + r;
+            uint2 v0 = sm70_swiz_ld<KS>(sw, ar, ch, wo), v1 = sm70_swiz_ld<KS>(sw, ar + 8u, ch, wo);
+            u32 qa[4] = {v0.x, v0.y, v1.x, v1.y};
+#pragma unroll
+            for (u32 mi = 0u; mi < 4u; mi++) acc[ni][mi].mma_qp(qa, qb[mi]);
+        }
+    }
+}
+
+template <u32 KS_N, u32 NI, u32 KS>
+TESSERA_FN void sm70_swiz_mma(
+    const u32 (*sx)[KS], const u32 (*sw)[KS], u32 mb, u32 nb, u32 lane, float acc[NI][4][4]) {
+#pragma unroll
+    for (u32 ni = 0u; ni < NI; ni++) {
+        Sm70Acc t[1][4];
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].zero();
+        sm70_swiz_mma<KS_N, 1u, KS>(sx, sw, mb, nb + (ni << 4u), lane, t);
+#pragma unroll
+        for (u32 mi = 0u; mi < 4u; mi++) t[0][mi].flush_add(acc[ni][mi], lane);
+    }
+}
+
+// Volta direct-load MMA step for grouped u16 tiles.
+template <u32 MI, bool FUSED, u32 S>
+TESSERA_FN void sm70_u16_mma(
+    const u16 (*sa)[S], const u16 (*sb)[S], u32 wm, u32 wn, u32 lane,
+    Sm70Acc* acc_q, float acc[MI][8][4]) {
+    u32 r = sm70_qp_r(lane), qp = sm70_qp_id(lane), ar = (wm * MI << 4u) + r;
+    auto b_row = [&](u32 ni) {
+        return FUSED ? (((ni >> 2u) << 6u) + (wn << 5u) + ((ni & 3u) << 3u))
+                     : ((wn << 6u) + (ni << 3u));
+    };
+    if constexpr (MI == 1u) {
+        (void)acc;
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 kc = (ks << 4u) + (qp << 2u), qa[4];
+            sm70_ld_a(sa, ar, kc, qa);
+#pragma unroll
+            for (u32 ni = 0u; ni < 8u; ni++) {
+                u32 qb[2];
+                sm70_ld_b(sb, b_row(ni) + r, kc, qb);
+                acc_q[ni].mma_qp(qa, qb);
+            }
+        }
+    } else {
+        (void)acc_q;
+        u32 qa[2][2][4];
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 kc = (ks << 4u) + (qp << 2u);
+            sm70_ld_a(sa, ar, kc, qa[ks][0]);
+            sm70_ld_a(sa, ar + 16u, kc, qa[ks][1]);
+        }
+#pragma unroll
+        for (u32 ni = 0u; ni < 8u; ni++) {
+            u32 br = b_row(ni) + r;
+            Sm70Acc t0, t1;
+            t0.zero(); t1.zero();
+#pragma unroll
+            for (u32 ks = 0u; ks < 2u; ks++) {
+                u32 qb[2];
+                sm70_ld_b(sb, br, (ks << 4u) + (qp << 2u), qb);
+                t0.mma_qp(qa[ks][0], qb);
+                t1.mma_qp(qa[ks][1], qb);
+            }
+            t0.flush_add(acc[0][ni], lane);
+            t1.flush_add(acc[1][ni], lane);
+        }
+    }
+}
+
+// Volta direct-btab MMA step for trellis tiles.
+template <u32 NT>
+TESSERA_FN void sm70_btab_mma(
+    const u32 fa[4], const u32* xb, u32 xts, u32 u_off, u32 lane, Sm70Acc* acc) {
+    u32 qa[4];
+    sm70_prep_a(fa, qa, lane);
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 qb[2];
+        sm70_btab_b(xb, ti * xts + u_off, lane, qb);
+        acc[ti].mma_qp(qa, qb);
+    }
+}
+
+static __device__ __noinline__ float4 sm70_mma_one(
+    u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    u32 lane = threadIdx.x & 31u, qa[4] = {a0, a1, a2, a3}, qb[2] = {b0, b1};
+    Sm70Acc acc; acc.zero(); acc.mma_qp(qa, qb);
+    float r[4]; acc.flush_store(r, lane);
+    return make_float4(r[0], r[1], r[2], r[3]);
+}
+
+template <u32 NT>
+TESSERA_FN void sm70_btab_mma(
+    const u32 fa[4], const u32* xb, u32 xts, u32 u_off, u32 lane, float (*acc)[4]) {
+    u32 qa[4];
+    sm70_prep_a(fa, qa, lane);
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 qb[2];
+        sm70_btab_b(xb, ti * xts + u_off, lane, qb);
+        float4 r = sm70_mma_one(qa[0], qa[1], qa[2], qa[3], qb[0], qb[1]);
+        acc[ti][0] += r.x; acc[ti][1] += r.y; acc[ti][2] += r.z; acc[ti][3] += r.w;
+    }
+}
+
+// Volta m8n8k4 tensor-core implementation of m16n8k16 f16 MMA.
+static __device__ __noinline__ float4 mma_m16n8k16_sm70(
+    u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    u32 lane = threadIdx.x & 31u;
+    u32 a[4] = {a0, a1, a2, a3}, b[2] = {b0, b1}, qa[4], qb[2];
+    sm70_prep_b(b, qb, lane);
+    sm70_prep_a(a, qa, lane);
+    return sm70_mma_one(qa[0], qa[1], qa[2], qa[3], qb[0], qb[1]);
+}
+#endif
+
 TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -105,6 +438,207 @@ TESSERA_FN void mma_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
         "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[2]), "r"(a[3]), "r"(b[1]));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    float4 r = mma_m16n8k16_sm70(a[0], a[1], a[2], a[3], b[0], b[1]);
+    d[0] += r.x; d[1] += r.y; d[2] += r.z; d[3] += r.w;
+#else
+    (void)d; (void)a; (void)b;
+#endif
+}
+
+// Clamped bf16x2 to f16x2 conversion for pre-Ampere MMA.
+TESSERA_FN u32 bf16x2_to_f16x2(u32 b2) {
+    return prim::to_fp16x2(__uint_as_float(b2 << 16u), __uint_as_float(b2 & 0xFFFF0000u));
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+// Double-buffered Volta K-loop overlapping global loads with HMMA.
+template <u32 BN, bool X_BF>
+TESSERA_FN void sm70_bf_tile(
+    const void* x, const u16* w, u32 (*sw)[BN][32], u32 (*sx)[64][32],
+    u32 n0, u32 r0, u32 m, u32 n, u32 k, u32 s0, u32 s1, u32 tr, u32 tc, u32 tsw,
+    u32 m_base, u32 n_base, u32 lane, float acc[BN >> 6u][4][4]) {
+    constexpr u32 NI = BN >> 6u, NW = BN >> 5u;
+    bool w_ok[NW];
+#pragma unroll
+    for (u32 q = 0u; q < NW; q++) w_ok[q] = n0 + tr + (q << 5u) < n;
+    bool x0 = r0 + tr < m, x1 = r0 + tr + 32u < m;
+    Sm70Acc acc_q[NI][4];
+    sm70_zero<NI * 4u>(&acc_q[0][0]);
+    auto ld_w = [&](u32 si, uint4 wv[NW]) {
+        u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
+#pragma unroll
+        for (u32 q = 0u; q < NW; q++) {
+            u32 d[4] = {0u, 0u, 0u, 0u};
+            if (w_ok[q] && kok) ld_nc_v4(reinterpret_cast<const u8*>(w + u64(n0 + tr + (q << 5u)) * k + kk), d);
+            wv[q] = make_uint4(d[0], d[1], d[2], d[3]);
+        }
+    };
+    auto st_w = [&](u32 st, const uint4 wv[NW]) {
+#pragma unroll
+        for (u32 q = 0u; q < NW; q++) {
+            *reinterpret_cast<uint4*>(&sw[st][tr + (q << 5u)][tsw]) = make_uint4(
+                bf16x2_to_f16x2(wv[q].x), bf16x2_to_f16x2(wv[q].y),
+                bf16x2_to_f16x2(wv[q].z), bf16x2_to_f16x2(wv[q].w));
+        }
+    };
+    auto ld_x = [&](u32 si, float4 xv[4], uint4 xb[2]) {
+        u32 kk = (si << 6u) + (tc << 3u); bool kok = kk < k;
+        if constexpr (X_BF) {
+            const u16* xp = static_cast<const u16*>(x);
+            xb[0] = (x0 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr) * k + kk)
+                                : make_uint4(0u, 0u, 0u, 0u);
+            xb[1] = (x1 && kok) ? *reinterpret_cast<const uint4*>(xp + u64(r0 + tr + 32u) * k + kk)
+                                : make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            const float* xp = static_cast<const float*>(x);
+            if (x0 && kok) {
+                const float* p = xp + u64(r0 + tr) * k + kk;
+                xv[0] = *reinterpret_cast<const float4*>(p); xv[1] = *reinterpret_cast<const float4*>(p + 4u);
+            } else { xv[0] = xv[1] = make_float4(0.f, 0.f, 0.f, 0.f); }
+            if (x1 && kok) {
+                const float* p = xp + u64(r0 + tr + 32u) * k + kk;
+                xv[2] = *reinterpret_cast<const float4*>(p); xv[3] = *reinterpret_cast<const float4*>(p + 4u);
+            } else { xv[2] = xv[3] = make_float4(0.f, 0.f, 0.f, 0.f); }
+        }
+    };
+    auto st_x = [&](u32 st, const float4 xv[4], const uint4 xb[2]) {
+        if constexpr (X_BF) {
+            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(
+                bf16x2_to_f16x2(xb[0].x), bf16x2_to_f16x2(xb[0].y),
+                bf16x2_to_f16x2(xb[0].z), bf16x2_to_f16x2(xb[0].w));
+            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = make_uint4(
+                bf16x2_to_f16x2(xb[1].x), bf16x2_to_f16x2(xb[1].y),
+                bf16x2_to_f16x2(xb[1].z), bf16x2_to_f16x2(xb[1].w));
+        } else {
+            *reinterpret_cast<uint4*>(&sx[st][tr][tsw]) = make_uint4(
+                prim::to_fp16x2(xv[0].x, xv[0].y), prim::to_fp16x2(xv[0].z, xv[0].w),
+                prim::to_fp16x2(xv[1].x, xv[1].y), prim::to_fp16x2(xv[1].z, xv[1].w));
+            *reinterpret_cast<uint4*>(&sx[st][tr + 32u][tsw]) = make_uint4(
+                prim::to_fp16x2(xv[2].x, xv[2].y), prim::to_fp16x2(xv[2].z, xv[2].w),
+                prim::to_fp16x2(xv[3].x, xv[3].y), prim::to_fp16x2(xv[3].z, xv[3].w));
+        }
+    };
+    if (s0 < s1) {
+        uint4 wv[NW]; float4 xv[4]; uint4 xb[2];
+        ld_w(s0, wv); ld_x(s0, xv, xb);
+        st_w(0u, wv); st_x(0u, xv, xb);
+        prim::block_sync();
+    }
+    for (u32 s = s0; s < s1; s++) {
+        u32 st = (s - s0) & 1u, nxt = st ^ 1u; bool hn = s + 1u < s1;
+        uint4 wv[NW]; float4 xv[4]; uint4 xb[2];
+        if constexpr (BN == 128u) {
+            if (hn) { ld_w(s + 1u, wv); ld_x(s + 1u, xv, xb); }
+            sm70_swiz_mma<4u, NI, 32u>(sx[st], sw[st], m_base, n_base, lane, acc_q);
+            if (hn) { st_w(nxt, wv); st_x(nxt, xv, xb); prim::block_sync(); }
+        } else {
+            if (hn) { ld_w(s + 1u, wv); st_w(nxt, wv); ld_x(s + 1u, xv, xb); st_x(nxt, xv, xb); }
+            sm70_swiz_mma<4u, NI, 32u>(sx[st], sw[st], m_base, n_base, lane, acc_q);
+            if (hn) prim::block_sync();
+        }
+    }
+    sm70_flush<NI * 4u>(&acc_q[0][0], &acc[0][0], lane);
+}
+#endif
+
+TESSERA_FN void mma_bf16_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    u32 fa[4] = {bf16x2_to_f16x2(a[0]), bf16x2_to_f16x2(a[1]),
+                 bf16x2_to_f16x2(a[2]), bf16x2_to_f16x2(a[3])};
+    u32 fb[2] = {bf16x2_to_f16x2(b[0]), bf16x2_to_f16x2(b[1])};
+    mma_m16n8k16(d, fa, fb);
+#endif
+}
+
+// Staged m16n8k16 MMA: BF16 on sm_80+, FP16 on sm_70/sm_75.
+TESSERA_FN void mma_staged_m16n8k16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    mma_m16n8k16(d, a, b);
+#endif
+}
+
+TESSERA_FN void ldmatrix_x2(u32 d[2], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, off = (lane & 3u) << 2u;
+    u32 a0 = __shfl_sync(0xFFFFFFFFu, s, g) + off;
+    u32 a1 = __shfl_sync(0xFFFFFFFFu, s, g + 8u) + off;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[0]) : "r"(a0));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[1]) : "r"(a1));
+#endif
+}
+
+TESSERA_FN void ldmatrix_x4(u32 d[4], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, off = (lane & 3u) << 2u;
+    u32 a0 = __shfl_sync(0xFFFFFFFFu, s, g) + off;
+    u32 a1 = __shfl_sync(0xFFFFFFFFu, s, g + 8u) + off;
+    u32 a2 = __shfl_sync(0xFFFFFFFFu, s, g + 16u) + off;
+    u32 a3 = __shfl_sync(0xFFFFFFFFu, s, g + 24u) + off;
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[0]) : "r"(a0));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[1]) : "r"(a1));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[2]) : "r"(a2));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(d[3]) : "r"(a3));
+#endif
+}
+
+TESSERA_FN void ldmatrix_x2_trans(u32 d[2], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, c2 = (lane & 3u) << 1u, off = g << 1u;
+    auto rd = [&](u32 base) -> u32 {
+        u32 p0 = __shfl_sync(0xFFFFFFFFu, s, base + c2) + off;
+        u32 p1 = __shfl_sync(0xFFFFFFFFu, s, base + c2 + 1u) + off;
+        u16 lo, hi;
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(lo) : "r"(p0));
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(hi) : "r"(p1));
+        return u32(lo) | (u32(hi) << 16u);
+    };
+    d[0] = rd(0u);
+    d[1] = rd(8u);
+#endif
+}
+
+TESSERA_FN void ldmatrix_x4_trans(u32 d[4], const void* smem) {
+    u32 s = static_cast<u32>(__cvta_generic_to_shared(smem));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(s));
+#else
+    u32 lane = threadIdx.x & 31u, g = lane >> 2u, c2 = (lane & 3u) << 1u, off = g << 1u;
+    auto rd = [&](u32 base) -> u32 {
+        u32 p0 = __shfl_sync(0xFFFFFFFFu, s, base + c2) + off;
+        u32 p1 = __shfl_sync(0xFFFFFFFFu, s, base + c2 + 1u) + off;
+        u16 lo, hi;
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(lo) : "r"(p0));
+        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(hi) : "r"(p1));
+        return u32(lo) | (u32(hi) << 16u);
+    };
+    d[0] = rd(0u);
+    d[1] = rd(8u);
+    d[2] = rd(16u);
+    d[3] = rd(24u);
 #endif
 }
 

@@ -390,7 +390,7 @@ fn stacked_fused_parity() {
     let Some((set, plat)) = cuda_platform() else {
         return;
     };
-    if plat.bf16_tile().is_none() {
+    if plat.fp16_tile().is_none() {
         return;
     }
     let base = dev_on(plat, true);

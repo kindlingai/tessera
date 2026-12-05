@@ -87,6 +87,9 @@ fn cuda_mxfp8_mm_parity() {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
+    if platform.bf16_tile().is_none() {
+        return;
+    }
     let rows = [Dim::bounded(Rows, 2048)];
     let mut rng = Noise(0xC0DA_8F08);
     let form = named("mxfp8").unwrap();
@@ -195,6 +198,9 @@ fn cuda_mxfp8_mx8_k2304() {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
+    if platform.bf16_tile().is_none() {
+        return;
+    }
     let rows = [Dim::bounded(Rows, 2048)];
     let form = named("mxfp8").unwrap();
     let mut rng = Noise(0x2304_8F08);
@@ -350,6 +356,9 @@ fn cuda_mxfp8_multi_k2304() {
     let Some((settings, platform)) = cuda_platform() else {
         return;
     };
+    if platform.bf16_tile().is_none() {
+        return;
+    }
     let wide_case = (
         32,
         Some("fast_mm_multi_mx8_wide"),

@@ -238,7 +238,7 @@ fn run_sunk_parity(
     )
     .unwrap();
     let platform = open(probe, &settings).unwrap().platform();
-    if backend == Backend::Cuda && platform.bf16_tile().is_none() {
+    if backend == Backend::Cuda && platform.fp16_tile().is_none() {
         return;
     }
     let dev = Device::guess(&settings).on(platform);
@@ -506,12 +506,19 @@ fn cuda_sunk_selection() {
     assert_ne!(step_fp8.kernel.load_key(), step_fb.kernel.load_key());
     assert_eq!(step_fb.kernel.load_key(), step_ada.kernel.load_key());
 
-    // sm_75 lacks BF16 MMA tiles.
-    let dev75 = Device::guess(&Settings::default())
-        .on(cuda_gpu("sm_75"))
+    // sm_61 lacks FP16 tiles while sm_70 and sm_75 select.
+    let dev61 = Device::guess(&Settings::default())
+        .on(cuda_gpu("sm_61"))
         .pinned(Pins::default().kept(BF16_FORM));
-    let plan75 = lower(&g128, 0, &sizes, &dev75).unwrap();
-    assert!(plan75.steps.iter().all(|s| s.rule != r_cu));
+    let plan61 = lower(&g128, 0, &sizes, &dev61).unwrap();
+    assert!(plan61.steps.iter().all(|s| s.rule != r_cu));
+    for arch in ["sm_70", "sm_75"] {
+        let dev = Device::guess(&Settings::default())
+            .on(cuda_gpu(arch))
+            .pinned(Pins::default().kept(BF16_FORM));
+        let plan = lower(&g128, 0, &sizes, &dev).unwrap();
+        assert!(plan.steps.iter().any(|s| s.rule == r_cu), "{arch}");
+    }
 
     // Distinct keys across all 4 I/O ABIs for d=128/256 FP8.
     let gb10 = cuda_gpu_named("sm_121", "NVIDIA GB10");

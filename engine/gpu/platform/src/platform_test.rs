@@ -33,7 +33,7 @@ fn table_resolves() {
     assert_eq!(bf16("rocm gfx1151"), None);
     let fp16 = |id: &str| row_for(id).and_then(|r| r.fp16_tile);
     assert_eq!(fp16("cuda sm_75"), Some([16, 8, 8]));
-    assert_eq!(fp16("cuda sm_70"), None);
+    assert_eq!(fp16("cuda sm_70"), Some([8, 8, 4]));
     assert_eq!(fp16("cuda sm_121"), Some([16, 8, 16]));
     let mxfp8 = |id: &str| row_for(id).and_then(|r| r.mxfp8_tile);
     assert_eq!(mxfp8("cuda sm_121"), Some([16, 8, 32]));

@@ -207,7 +207,7 @@ fn gqa256_f32_selection() {
         plan75_bf
             .steps
             .iter()
-            .all(|s| s.kernel.name() != "fast_gqa256_f32_attend")
+            .any(|s| s.kernel.name() == "fast_gqa256_f32_attend")
     );
 
     let g_bad = forward_gqa256_graph(Mask::Causal, 1, Some(16), 2, 24, 2, 1);
