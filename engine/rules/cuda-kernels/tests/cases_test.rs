@@ -12,6 +12,13 @@ fn cases_match() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
     tessera_rule_cases::testing::check_dir(
         &dir,
-        &["cuda_gate_down_mxfp8", "cuda_route", "rocm_route"],
+        &[
+            "cuda_gate_down_mxfp8",
+            "cuda_hc_down_inject",
+            "cuda_hc_up_mix",
+            "cuda_route",
+            "fast_top_k",
+            "rocm_route",
+        ],
     );
 }

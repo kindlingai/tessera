@@ -452,3 +452,121 @@ mod gate_down {
         declines(&narrow, &site, &w1, &ins1, 0.0);
     }
 }
+
+/// Hyper-connection mix under a per-node compute scope.
+mod hc_mix {
+    use super::common::gb10_host;
+    use tessera_graph::DimName::Rows;
+    use tessera_graph::{Composite, Graph, NodeId, Op, Region};
+    use tessera_lower::form::BF16_FORM;
+    use tessera_lower::{Compute, Device, Pins, Recipe, Scoped, Settings, lower};
+    use tessera_testkit::graphs::{HcMix, HcPart, hc_mix};
+
+    /// `g` with its matmul `which` in a layer region.
+    fn scoped(mut g: Graph, which: usize) -> Graph {
+        let mut mats = Vec::new();
+        for (i, n) in g.nodes.iter().enumerate() {
+            if n.op == Op::Matmul {
+                mats.push(i);
+            }
+        }
+        let at = mats[which];
+        let id = NodeId(at as u32);
+        g.regions.push(Region {
+            kind: Composite::Layer,
+            start: id,
+            end: NodeId(id.0 + 1),
+            inputs: g.nodes[at].args.clone(),
+            outputs: vec![id],
+        });
+        g
+    }
+
+    /// Exact compute on one matmul rejects its rule.
+    #[test]
+    fn exact_matmul_rejects() {
+        let recipe = Recipe {
+            pins: Pins::all(BF16_FORM),
+            compute: Compute::Bf16,
+            scoped: vec![Scoped {
+                at: "layer.0".into(),
+                compute: Some(Compute::Exact),
+                ..Scoped::default()
+            }],
+            ..Recipe::default()
+        };
+        let dev = Device::guess(&Settings::default())
+            .on(gb10_host())
+            .with(&recipe);
+        let pre = hc_mix(&HcMix {
+            part: HcPart::Pre,
+            hidden: 2560,
+            rank: 320,
+            inject: 4,
+            batch: 0,
+            bf16_down: false,
+            bf16_hn: false,
+            bf16_weights: true,
+            max_rows: 2048,
+        });
+        let banned = [
+            "cuda_hc_down_inject",
+            "cuda_hc_down_inject",
+            "cuda_hc_up_mix",
+        ];
+        for (which, rule) in banned.into_iter().enumerate() {
+            let plan = lower(&scoped(pre.clone(), which), 0, &[(Rows, 2048)], &dev).unwrap();
+            assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
+        }
+    }
+}
+
+/// Wide top-k on rows with many equal values.
+mod wide_top_k {
+    use super::common::{exec, live_runs};
+    use tessera_gpukit::backend::Backend;
+    use tessera_graph::DimName::{Context, Rows};
+    use tessera_interp::{Tensor, run};
+    use tessera_lower::{Device, lower};
+    use tessera_testkit::Noise;
+    use tessera_testkit::graphs::{WideTopK, wide_top_k};
+
+    /// Values on a 1/8 grid tie at the threshold.
+    #[test]
+    fn ties_match() {
+        let Some(settings) = live_runs(Backend::Cuda) else {
+            return;
+        };
+        let mut rng = Noise(4099);
+        for (rows, width, k, knob) in [
+            (1usize, 65_536usize, 2048u64, ""),
+            (256, 16_384, 256, ""),
+            (256, 16_384, 256, "fast_top_k:splits=4"),
+        ] {
+            let spec = WideTopK {
+                max_rows: rows as u64,
+                max_width: width as u64,
+                top_k: k,
+            };
+            let g = wide_top_k(&spec);
+            let mut x: Vec<f32> = (0..rows * width)
+                .map(|_| (rng.draw() * 8.0).round() / 8.0)
+                .collect();
+            (x[0], x[2], x[width - 1]) = (4.0, 4.0, f32::NEG_INFINITY);
+            let inputs = [Tensor::f32(vec![rows, width], x)];
+            let want = run(&g, &[], 0, &inputs).unwrap();
+            let mut dev = Device::guess(&settings);
+            if !knob.is_empty() {
+                dev.knobs.parse(knob).unwrap();
+            }
+            let sizes = [(Rows, rows as u64), (Context, width as u64)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let got = exec(plan, &[], &inputs, &settings);
+            assert_eq!(
+                got[0].indices().unwrap(),
+                want[0].indices().unwrap(),
+                "rows={rows} {knob}"
+            );
+        }
+    }
+}
