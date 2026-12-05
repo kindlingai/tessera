@@ -65,6 +65,9 @@ fn cuda_hc_fold_parity() {
     let dev = Device::guess(&settings)
         .pinned(pins)
         .with_compute(Compute::Bf16);
+    if dev.platform.mxfp8_tile().is_none() {
+        return;
+    }
     let mut off = dev.clone();
     off.knobs.parse("cuda_mm_mxfp8_prefill:fold=0").unwrap();
     let plan = |d: &Device| lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
