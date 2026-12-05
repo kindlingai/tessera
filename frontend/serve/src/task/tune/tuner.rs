@@ -392,11 +392,11 @@ fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, Strin
     let (plan, report) = (&lowered.plan, &lowered.report);
     let mut out = summary(report, plan);
     out["spots"] = spots(probe.graph_of(&lowered), plan, report);
-    let mut est = serde_json::Map::new();
+    let mut est = Vec::new();
     for (step, (e, b)) in plan.steps.iter().zip(probe.step_estimates(recipe, plan)) {
-        est.insert(Profile::key(step), json!([e * 1e6, b * 1e6]));
+        est.push(json!([Profile::key(step), e * 1e6, b * 1e6]));
     }
-    out["step_us"] = Value::Object(est);
+    out["step_us"] = Value::Array(est);
     let rows = match launch {
         Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
     };

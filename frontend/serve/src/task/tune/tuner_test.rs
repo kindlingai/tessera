@@ -99,13 +99,15 @@ fn shape_refusals() {
     let ask = json!({"recipe": {"shape": [["attn_res:warps,rows=24..32", 4]]}, "rows": [1, 24]});
     let (status, body) = json(&slot, "/tune/explain", Some(ask));
     assert_eq!(status, 200, "{body}");
-    let targets: Vec<_> = body["decode"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| (&r["target"]["rows"], r["step_us"].is_object()))
-        .collect();
-    assert_eq!(targets, [(&json!(1), true), (&json!(24), true)]);
+    let decode = body["decode"].as_array().unwrap();
+    let targets: Vec<_> = decode.iter().map(|r| &r["target"]["rows"]).collect();
+    assert_eq!(targets, [&json!(1), &json!(24)]);
+    // One `[key, estimate µs, bound µs or null]` per step.
+    let ok = |s: &Value| s[1].as_f64() > Some(1.0) && s[2].as_f64() <= s[1].as_f64();
+    for steps in decode.iter().map(|r| r["step_us"].as_array().unwrap()) {
+        let good = !steps.is_empty() && steps.iter().all(|s| ok(s) && s[0].is_string());
+        assert!(good, "{steps:?}");
+    }
 }
 
 #[test]
