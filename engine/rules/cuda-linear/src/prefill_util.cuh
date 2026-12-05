@@ -16,28 +16,10 @@ namespace {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
-TESSERA_FN u32 prefill_swiz16(u32 r, u32 c16) {
-    return (c16 ^ ((r >> 1u) & 3u)) << 2u;
-}
-
-TESSERA_FN void prefill_ldm4(u32 (&r)[4], const void* p) {
-    u32 addr = static_cast<u32>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(addr));
-}
-
 TESSERA_FN void prefill_cp4(void* smem, const void* gmem, bool pred) {
     u32 dst = static_cast<u32>(__cvta_generic_to_shared(smem));
     if (pred) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(dst), "l"(gmem));
     else *reinterpret_cast<u32*>(smem) = 0u;
-}
-
-TESSERA_FN void prefill_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
 #if __CUDA_ARCH__ >= 1200

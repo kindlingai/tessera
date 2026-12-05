@@ -35,7 +35,7 @@ pub fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs
     }
 }
 
-/// An MX weight form with 8-bit codes after an E8M0 scale: `mxfp8` or `mxint8`.
+/// An 8-bit MX weight form: `mxfp8` or `mxint8`.
 pub fn mx8_weight(form: &dyn Stored) -> bool {
     matches!(form.name(), "mxfp8" | "mxint8")
 }

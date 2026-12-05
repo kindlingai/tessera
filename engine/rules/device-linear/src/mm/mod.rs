@@ -4,7 +4,7 @@ use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_device::epilogue::{self, EPI_BIAS_ADD, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD};
 use tessera_linear::io::{
-    RocmSource, epi_accepts, mx8_code, push_epi_reads, weight_x_accepts, x_accepts,
+    RocmSource, epi_accepts, mx8_code, pick_divisor, push_epi_reads, weight_x_accepts, x_accepts,
 };
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_cuda_site, match_mm_site};
 mod multi;
@@ -51,6 +51,8 @@ pub(super) enum MmKind {
     Bf16TallSplit,
     Bf16Wide,
     Bf16Big,
+    Mxint8,
+    Mxint8Split,
     Mxfp8,
     Mxfp8Split,
     Mxfp8Wide,
@@ -76,6 +78,8 @@ impl MmKind {
         match self {
             Bf16 | Bf16Split | Bf16Tall | Bf16Wide | Bf16Big => "fast_mm_bf16",
             Bf16SplitK | Bf16TallSplit => "fast_mm_bf16_sk",
+            Mxint8 => "fast_mm_mxint8",
+            Mxint8Split => "fast_mm_mxint8_sk",
             Mxfp8 | Mxfp8Wide | Mxfp8Mid | Mxfp8Tall | Mxfp8TallDbuf => "fast_mm_mxfp8",
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 "fast_mm_mxfp8_sk"
@@ -96,6 +100,8 @@ impl MmKind {
             Bf16TallSplit => "tessera_mm_bf64_sk",
             Bf16Wide => "tessera_mm_bf128",
             Bf16Big => "tessera_mm_bf128x128",
+            Mxint8 => "tessera_mm_mxi8",
+            Mxint8Split => "tessera_mm_mxi8_sk",
             Mxfp8 => "tessera_mm_mxfp8_r8",
             Mxfp8Split => "tessera_mm_mxfp8_r8_sk",
             Mxfp8Wide => "tessera_mm_mxfp8_r16",
@@ -118,7 +124,10 @@ impl MmKind {
 
     fn in_bf16_mm(self) -> bool {
         use MmKind::*;
-        matches!(self, Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big)
+        matches!(
+            self,
+            Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split
+        )
     }
 
     fn takes_bias2(self) -> bool {
@@ -172,8 +181,9 @@ impl MmKind {
     fn threads(self) -> usize {
         use MmKind::*;
         match self {
-            Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxfp8Tall | Mxfp8TallSplit
-            | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall | Int4TallSplit | F32Narrow => 256,
+            Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxfp8Tall
+            | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall | Int4TallSplit
+            | F32Narrow => 256,
             _ => 128,
         }
     }
@@ -188,6 +198,7 @@ impl MmKind {
             Bf16Tall | Bf16TallSplit => (2 * (64 + 64) * 32) * 4,
             Bf16Wide => (2 * (128 + 64) * 32) * 4,
             Bf16Big => (3 * (128 + 128) * 16) * 4,
+            Mxint8 | Mxint8Split => (4 * 128 * 10 + 128 * 16 + 4 * 64 * 16) * 4,
             Mxfp8 | Mxfp8Wide | Mxfp8Mid => mx,
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit => mx + 16,
             Mxfp8Tall => MX64_SMEM,
@@ -233,7 +244,8 @@ impl MmKind {
             Mxfp8WideSplit | Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
             Mxfp8Mid => (n / 16, m.div_ceil(32)),
             Mxfp8MidSplit => ((n / 16) * ks, m.div_ceil(32)),
-            Bf16Wide | Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
+            Bf16Wide | Mxint8 | Int4Tall => (n.div_ceil(128), m.div_ceil(64)),
+            Mxint8Split => (n.div_ceil(128) * ks, m.div_ceil(64)),
             Bf16Big => (n.div_ceil(128), m.div_ceil(128)),
             Bf16Tall | Mxfp8Tall | Mxfp8TallDbuf => (n.div_ceil(64), m.div_ceil(64)),
             Bf16TallSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
@@ -257,7 +269,7 @@ impl MmKind {
         match self {
             Bf16 | Bf16Tall | Bf16TallSplit | Bf16Wide => 64.0,
             Bf16Split | Bf16SplitK => 128.0,
-            Bf16Big => 32.0,
+            Bf16Big | Mxint8 | Mxint8Split => 32.0,
             F32Narrow => 1024.0,
             _ => 256.0,
         }
@@ -269,6 +281,7 @@ impl MmKind {
             self,
             Bf16SplitK
                 | Bf16TallSplit
+                | Mxint8Split
                 | Mxfp8Split
                 | Mxfp8WideSplit
                 | Mxfp8MidSplit
@@ -296,6 +309,8 @@ fn mm_blk_def(kind: MmKind) -> Option<&'static str> {
         Bf16TallSplit => "MM_BF64_SK_BLK",
         Bf16Wide => "MM_BF128_BLK",
         Bf16Big => "MM_BF128X128_BLK",
+        Mxint8 => "MM_MXI8_BLK",
+        Mxint8Split => "MM_MXI8_SK_BLK",
         Mxfp8 => "MM_MX_R8_BLK",
         Mxfp8Split => "MM_MX_R8_SK_BLK",
         Mxfp8Wide => "MM_MX_R16_BLK",
@@ -390,7 +405,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     let x_bytes = (if k.x_bf16 { 2 } else { 4 } * k.m * k.k) as f64;
     let (xt, xc) = match k.kind {
         Bf16Tall | Bf16TallSplit => (64, 2),
-        Bf16Wide | Bf16Big => (128, 2),
+        Bf16Wide | Bf16Big | Mxint8 | Mxint8Split => (128, 2),
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit if k.m > 64 => (64, 63),
         _ => (0, 0),
     };
@@ -424,6 +439,8 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             if k.kind == Bf16Big { 4.0 } else { 6.0 },
         ),
         Bf16Big | Bf16Wide | Bf16Tall | Bf16TallSplit => {}
+        // A 64x128x32 step: 1024 products per thread.
+        Mxint8 | Mxint8Split => set(t, 2048, 4.0),
         Mxfp8 | Mxfp8Split | Mxfp8Wide | Mxfp8WideSplit | Mxfp8Mid | Mxfp8MidSplit => {
             mx8::mxfp8_small_load(&mut load, k.kind, k.ks, k.m, k.n, k.x_bf16);
         }
@@ -581,6 +598,15 @@ impl MmSite {
     }
 }
 
+/// Split-K count that fills the device with MXINT8 tiles.
+fn mxi8_ks(m: usize, n: usize, steps: usize) -> usize {
+    let base = n.div_ceil(128) * m.div_ceil(64);
+    if steps < 8 || base >= 96 {
+        return 1;
+    }
+    let cap = if base >= 32 { 4 } else { 8 }.min(steps / 4);
+    pick_divisor(steps, 96usize.div_ceil(base).clamp(1, cap), cap)
+}
 /// Validates a multi-row 2D matmul site or explains its rejection.
 fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
@@ -647,7 +673,15 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         f @ ("mxfp8" | "mxint8") if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
-            if m <= mx_tune.tall_rows() {
+            if f == "mxint8" && m > mx_tune.tall_rows() {
+                let steps = k / 32;
+                let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), steps)
+                    .unwrap_or_else(|| mxi8_ks(m, n, steps));
+                match ks > 1 {
+                    true => (MmKind::Mxint8Split, ks),
+                    false => (MmKind::Mxint8, 1),
+                }
+            } else if m <= mx_tune.tall_rows() {
                 let tier = if m <= mx_tune.wide_rows() {
                     0u8
                 } else if m <= 16 {

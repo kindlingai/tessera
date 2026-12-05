@@ -447,7 +447,7 @@ TESSERA_FN float4 from_e4m3x4(u32 p) {
 
 // Widens four signed bytes into four floats.
 TESSERA_FN float4 from_i8x4(u32 p) {
-    // Bytes with the sign bit flipped sit in the mantissa of 2^23.
+    // Each byte, sign bit flipped, joins the mantissa of 2^23.
     u32 v = p ^ 0x80808080u;
     const float bias = 8388736.0f;
     return make_float4(from_bits(0x4B000000u | (v & 0xFFu)) - bias,
