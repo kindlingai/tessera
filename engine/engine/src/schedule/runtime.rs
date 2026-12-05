@@ -16,6 +16,8 @@ tessera_lower::knob_table! {
     decode_steps = 0, knob 0..=usize::MAX as u64;
     // Extra percent of `rows` folded to absorb a tail.
     tail_fold = 25, knob 0..=100;
+    // Bucket padding rows allowed per folded row.
+    tail_fold_pad = 4, knob 0..=usize::MAX as u64;
 }
 
 tessera_lower::knob_table! {
@@ -67,15 +69,11 @@ impl Engine {
 
     /// Upper bound on rows a folded prefill step launches.
     pub(super) fn fold_cap(&self) -> usize {
-        let g = self
-            .graph
-            .dims
-            .iter()
-            .find(|d| d.name == tessera_graph::DimName::Rows);
+        let (dims, rows) = (&self.graph.dims, tessera_graph::DimName::Rows);
+        let g = dims.iter().find(|d| d.name == rows);
         let ring = (self.ring_chunk > 0).then_some(self.ring_chunk);
-        let cap = tessera_engine_settings::FAST_MAX_ROWS
-            .min(self.context)
-            .min(ring.unwrap_or(usize::MAX));
+        let cap = self.context.min(tessera_engine_settings::FAST_MAX_ROWS);
+        let cap = cap.min(ring.unwrap_or(usize::MAX));
         cap.min(g.map_or(usize::MAX, |d| d.size.max() as usize))
     }
 
@@ -183,15 +181,14 @@ impl Batch<'_> {
 
     /// Folded row count absorbing `need` past `budget`, when worthwhile.
     pub(crate) fn fold_take(&self, budget: usize, used: usize, need: usize) -> Option<usize> {
-        let next = used.saturating_add(need);
+        let (next, max_rows) = (used.saturating_add(need), self.engine.fold_cap());
         let target = self.engine.target(self.decoding());
-        let pct = BatchKnobs::at(&self.engine.device.knobs, target).tail_fold();
-        let max_rows = self.engine.fold_cap();
-        let cap = budget.saturating_add(budget.saturating_mul(pct) / 100);
-        let ok = next > budget && next <= cap.min(max_rows);
-        let bucket = ok.then(|| row_bucket(next))?;
+        let k = BatchKnobs::at(&self.engine.device.knobs, target);
+        let cap = budget.saturating_add(budget.saturating_mul(k.tail_fold()) / 100);
+        let bucket = (next > budget && next <= cap.min(max_rows)).then(|| row_bucket(next))?;
         let pad = bucket.saturating_sub(row_bucket(budget));
-        (bucket <= max_rows && (next - budget).saturating_mul(4) >= pad).then_some(next)
+        let fits = (next - budget).saturating_mul(k.tail_fold_pad()) >= pad;
+        (bucket <= max_rows && fits).then_some(next)
     }
 
     /// Raises a pure-prefill `budget` to absorb a tail chunk.

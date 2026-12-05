@@ -520,13 +520,12 @@ fn prefill_tail_fold() {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 2048));
     let mut eng = Engine::open(g, 2048, &Recipe::default(), &Settings::default()).unwrap();
     let b = Batch::new(&mut eng, Box::new(Fair));
-    for (cap, need, exp) in [
-        (1024, 1056, None),
-        (1024, 1088, Some(1088)),
-        (1024, 1280, Some(1280)),
-        (1024, 1281, None),
-        (2048, 2200, None),
-    ] {
-        assert_eq!(b.fold_take(cap, 0, need), exp);
-    }
+    assert_eq!(b.fold_take(1024, 0, 1056), None);
+    assert_eq!(b.fold_take(1024, 0, 1088), Some(1088));
+    assert_eq!(b.fold_take(1024, 0, 1280), Some(1280));
+    assert_eq!(b.fold_take(1024, 0, 1281), None);
+    assert_eq!(b.fold_take(2048, 0, 2200), None);
+    eng.device.knobs = knobbed(&["batch:tail_fold_pad=0"]);
+    let b = Batch::new(&mut eng, Box::new(Fair));
+    assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
 }
