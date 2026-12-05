@@ -3206,10 +3206,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-codegen",
  "tessera-cuda-head",
- "tessera-cuda-kernels",
- "tessera-cuda-linear",
  "tessera-device",
- "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",

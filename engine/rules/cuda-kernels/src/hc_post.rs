@@ -634,8 +634,20 @@ struct HcPostNorm {
 
 fn hc_pn_source(k: &HcPostNorm) -> Source {
     let entry = entry_name(true, k.gated, k.flags);
-    let rocm_cfg = k.rocm.then_some(RocmNormCfg { tune: k.rocm_tune, hc: k.hc, n_inj: None });
-    let mut s = norm_source(k.tune, k.rocm_waves, entry, k.slots, k.hidden, k.flags, rocm_cfg);
+    let rocm_cfg = k.rocm.then_some(RocmNormCfg {
+        tune: k.rocm_tune,
+        hc: k.hc,
+        n_inj: None,
+    });
+    let mut s = norm_source(
+        k.tune,
+        k.rocm_waves,
+        entry,
+        k.slots,
+        k.hidden,
+        k.flags,
+        rocm_cfg,
+    );
     if k.fold {
         s = with_cuda_define(s, "HCP_FOLD", 1);
     }

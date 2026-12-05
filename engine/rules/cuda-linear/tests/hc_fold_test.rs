@@ -58,13 +58,16 @@ fn cuda_hc_fold_parity() {
     let Some(settings) = runs().into_iter().find(cuda).filter(|_| picked().is_some()) else {
         return;
     };
-    let (hc, hidden, n, rows) = (4usize, 2048usize, 256usize, 1024usize);
+    let (hc, hidden, n, rows) = (4usize, 2048usize, 2048usize, 1024usize);
     let g = hc_graph(hc as u64, hidden as u64, n as u64);
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let pins = Pins::all(BF16_FORM).pin("w", mx8);
     let dev = Device::guess(&settings)
         .pinned(pins)
         .with_compute(Compute::Bf16);
+    if dev.platform.mxfp8_tile().is_none() {
+        return;
+    }
     let mut off = dev.clone();
     off.knobs.parse("cuda_mm_mxfp8_prefill:fold=0").unwrap();
     let plan = |d: &Device| lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();

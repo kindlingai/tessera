@@ -100,10 +100,9 @@ impl HyperConn {
             ("inject", self.inject.stored()),
         ];
         let body = || {
-            // Down first lets the norm fold the down prep.
-            let down_in = hn.matmul(&self.mix.down).scale(inv_hc);
             let inj_in = hn.matmul(&self.inject).scale(inv_hc);
             let inj = inj_in.act(Act::Sigmoid).scale(2.0);
+            let down_in = hn.matmul(&self.mix.down).scale(inv_hc);
             let values = vec![
                 ("down_scale", down_in.clone()),
                 ("inject_scale", inj_in),
