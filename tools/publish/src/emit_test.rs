@@ -243,7 +243,7 @@ fn legacy_rewrite(meta: &Meta, out: &Out, m: &Member, dir: &Path) -> BTreeMap<Pa
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
                 if path.is_dir() {
-                    if !(d == from && skip.contains(&name)) {
+                    if !(d == from && skip.contains(&name)) && !path.join("Cargo.toml").is_file() {
                         todo.push(path);
                     }
                     continue;

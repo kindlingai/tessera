@@ -6,7 +6,7 @@ use crate::spec_loop::{SpecReq, run_speculate, spec_entry};
 use crate::speculate::DraftCore;
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::dfly::{DflyBatchArgs, DflySeq, pack_step_batch, prepare_graph};
-use tessera_engine_hooks::{Error, Event, Hooks, Lanes, Place, TapsBuf, open_rank};
+use tessera_engine_hooks::{Error, Event, Hooks, Lanes, Place, Request, TapsBuf, open_rank};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Recipe, Settings, Wants, Weight, WeightShare};
 use tessera_run::{Run, open};

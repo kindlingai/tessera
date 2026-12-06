@@ -16,6 +16,8 @@ use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, Verif
 use tessera_lower::Wants;
 
 mod dflash;
+#[cfg(test)]
+mod dflash_test;
 mod shared;
 pub use shared::*;
 mod dual_batch;

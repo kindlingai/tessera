@@ -11,18 +11,19 @@ use crate::mtp_headless::{
 pub(crate) use crate::mtp_headless::{flush_mtp, take_cols};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{D2dCopy, SpecReq, run_speculate, spec_entry};
-use crate::speculate::{DraftCore, draft_methods};
+use crate::speculate::DraftCore;
 use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{
-    Error, Event, Hooks, Lanes, Place, TapsBuf, TapsIn, context_bucket, open_rank,
+    Error, Event, Hooks, Lanes, Place, Request, TapsBuf, TapsIn, context_bucket, open_rank,
 };
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{Recipe, Settings, Slot, Wants, Weight};
+use tessera_lower::{Recipe, Settings, Slot, Wants, Weight, WeightShare};
 use tessera_models::mtp;
 use tessera_run::{Run, open};
+use tessera_speculate_core::draft_methods;
 
 /// One session's rows fed to a batched MTP launch.
 pub(crate) struct MtpSpan<'a> {

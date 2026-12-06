@@ -1,29 +1,35 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
+use crate::spec_len::{DFlashState, DFlashTiming, DraftAction, SpecLen, TapAccum};
+use crate::speculate::{Drafter, SpecStats, TapJob};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Instant;
 use tessera_engine_comm::{Error as CommError, Transport};
 pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
-pub(crate) use tessera_engine_hooks::spec_wire::{
-    FNV_SEED, SpecReq, fnv_u32, follow_loop, run_speculate, span, start_req,
+pub(crate) use tessera_engine_hooks::spec_wire::run_speculate_timed;
+pub use tessera_engine_hooks::spec_wire::{SpecReq, follow_loop, start_req};
+use tessera_engine_hooks::{
+    Error, Hooks, PleRowFormat, PleStore, Request, TapsBuf, TapsIn, context_bucket,
 };
-use tessera_engine_hooks::{Error, PleRowFormat, PleStore};
-use tessera_graph::DimName::Vocab;
+use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs, Vocab};
 use tessera_graph::{Bf16, DType, E4M3, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::form::writable;
-use tessera_lower::{Device, Slot};
+use tessera_lower::{Device, Slot, Wants};
 use tessera_run::{AddNorm, Error as RunError, Run, SliceOp, Sum};
 
 /// Copies `rows` at `dst_row` and pads tail to `pad_to`.
 pub(crate) fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: D2dCopy) -> Result<(), Error> {
     let row_bytes = copy.width * 4;
-    runner.copy_from(
-        dst,
-        copy.dst_row * row_bytes,
-        copy.src,
-        copy.rows * row_bytes,
-    )?;
+    if copy.rows > 0 {
+        runner.copy_from(
+            dst,
+            copy.dst_row * row_bytes,
+            copy.src,
+            copy.rows * row_bytes,
+        )?;
+    }
     let end = copy.dst_row + copy.rows;
     if copy.pad_to > end {
         let base = runner.address(dst).ok_or(RunError::Unaddressed(0))?;
@@ -361,6 +367,223 @@ impl PleState {
     }
 }
 
+/// On-device tap staging state inside the drafter's input buffer.
+pub(crate) struct StagedTaps {
+    filled: usize,
+    slot: Slot,
+    addr: u64,
+    plan_id: u64,
+    rows: usize,
+    cap_ctx: u64,
+    wants: Wants,
+}
+
+impl Drafter {
+    #[doc(hidden)]
+    pub fn has_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn clear_staged(&mut self) {
+        self.staged = None;
+    }
+
+    fn begin_stage(&mut self, filled: usize, max_end: usize) -> Result<bool, Error> {
+        let cap_ctx = context_bucket(max_end.min(self.core.context), self.core.context);
+        if self.core.slots == 1
+            && let Some(lanes) = &self.core.lanes
+            && lanes.pages() < self.core.max_pool_pages
+        {
+            let need = (cap_ctx as usize).div_ceil(lanes.page);
+            if need > lanes.pages() {
+                let target = (lanes.pages() * 2).max(need).min(self.core.max_pool_pages);
+                self.core.resize_kv_pool(target)?;
+            }
+        }
+        let sizes = [
+            (Seqs, self.core.slots as u64),
+            (Rows, filled as u64),
+            (Context, cap_ctx),
+            (Segments, 1),
+            (Picks, 1),
+        ];
+        let wants = self.draft_wants();
+        let (plan, _) = self.core.plans.wanting(
+            &self.core.graph,
+            0,
+            wants,
+            &sizes,
+            &[Context, Segments],
+            &self.core.device,
+        )?;
+        let plan_id = plan.id;
+        let Some(&slot) = plan.inputs.get(4) else {
+            return Ok(false);
+        };
+        let plain4 = slot.form.block() == 1
+            && slot.form.bytes(1) == 4
+            && filled * self.tap_width <= slot.len;
+        if !plain4 {
+            return Ok(false);
+        }
+        self.core.runner.replan(plan)?;
+        let Some(addr) = self.core.runner.address(slot) else {
+            return Ok(false);
+        };
+        self.staged = Some(StagedTaps {
+            filled,
+            slot,
+            addr,
+            plan_id,
+            rows: 0,
+            cap_ctx,
+            wants,
+        });
+        Ok(true)
+    }
+
+    #[doc(hidden)]
+    pub fn stage_taps(
+        &mut self,
+        taps: TapsIn<'_>,
+        cap_rows: usize,
+        max_end: usize,
+    ) -> Result<bool, Error> {
+        let TapsIn::Device { addr, rows, stride } = taps else {
+            return Ok(false);
+        };
+        if rows == 0 {
+            return Ok(true);
+        }
+        if stride > self.tap_width {
+            return Ok(false);
+        }
+        let end_ctx = context_bucket(max_end.min(self.core.context), self.core.context);
+        if self.staged.is_none() {
+            let max_rows = self.core.context.max(self.core.slots * self.block);
+            let filled = Self::tap_bucket(self.block, cap_rows.max(rows), max_rows);
+            if rows > filled || !self.begin_stage(filled, max_end)? {
+                return Ok(false);
+            }
+        }
+        let Some(st) = self.staged.as_mut() else {
+            return Ok(false);
+        };
+        if st.rows + rows > st.filled
+            || end_ctx > st.cap_ctx
+            || self.core.runner.plan().id != st.plan_id
+            || self.core.runner.address(st.slot) != Some(st.addr)
+        {
+            return Ok(false);
+        }
+        let row_bytes = self.tap_width * 4;
+        self.core
+            .runner
+            .copy_from(st.slot, st.rows * row_bytes, addr, rows * row_bytes)?;
+        st.rows += rows;
+        Ok(true)
+    }
+
+    fn read_staged(&self, st: &StagedTaps) -> Result<Vec<f32>, Error> {
+        if st.rows == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.core.runner.read(st.slot)?;
+        let floats = raw.floats().map_err(RunError::from)?;
+        Ok(floats[..st.rows * self.tap_width].to_vec())
+    }
+
+    #[doc(hidden)]
+    pub fn drain_staged(&mut self) -> Result<Option<Vec<f32>>, Error> {
+        let Some(st) = self.staged.take() else {
+            return Ok(None);
+        };
+        Ok(Some(self.read_staged(&st)?))
+    }
+
+    fn staged_flush_ready(
+        &mut self,
+        st: &StagedTaps,
+        start: usize,
+        wants: Wants,
+    ) -> Result<bool, Error> {
+        let need_ctx = context_bucket(start + self.block, self.core.context);
+        if wants != st.wants || need_ctx > st.cap_ctx {
+            return Ok(false);
+        }
+        if self.core.slots == 1
+            && let Some(lanes) = &self.core.lanes
+            && lanes.pages() < self.core.max_pool_pages
+            && (st.cap_ctx as usize).div_ceil(lanes.page) > lanes.pages()
+        {
+            return Ok(false);
+        }
+        if self.core.runner.plan().id != st.plan_id
+            || self.core.runner.address(st.slot) != Some(st.addr)
+        {
+            return Ok(false);
+        }
+        let sizes = [
+            (Seqs, self.core.slots as u64),
+            (Rows, st.filled as u64),
+            (Context, st.cap_ctx),
+            (Segments, 1),
+            (Picks, 1),
+        ];
+        let (plan, _) = self.core.plans.wanting(
+            &self.core.graph,
+            0,
+            wants,
+            &sizes,
+            &[Context, Segments],
+            &self.core.device,
+        )?;
+        Ok(plan.id == st.plan_id && plan.inputs.get(4) == Some(&st.slot))
+    }
+
+    #[doc(hidden)]
+    pub fn flush_staged(
+        &mut self,
+        slot: u32,
+        anchor: u32,
+        start: usize,
+        ctx_pos: usize,
+        wants: Wants,
+    ) -> Result<Vec<Slot>, Error> {
+        let st = self.staged.take().ok_or(Error::Rows)?;
+        let n_new = start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
+        if n_new == 0
+            || n_new != st.rows
+            || n_new > st.filled
+            || slot as usize >= self.core.slots
+            || start + self.block > self.core.context
+        {
+            return Err(Error::RowPlace);
+        }
+        if !self.staged_flush_ready(&st, start, wants)? {
+            let host = self.read_staged(&st)?;
+            return self.run_taps(slot, anchor, start, ctx_pos, TapsIn::Host(&host), wants);
+        }
+        let job = TapJob {
+            slot,
+            anchor,
+            start,
+            ctx_pos,
+            taps: TapsIn::Host(&[]),
+        };
+        let pad = D2dCopy {
+            input: 4,
+            src: 0,
+            dst_row: st.rows,
+            rows: 0,
+            pad_to: st.filled,
+            width: self.tap_width,
+        };
+        self.exec_taps(&[job], st.filled, Some(st.cap_ctx), None, &[pad], wants)
+    }
+}
+
 /// One transport shared by target and drafter in alternation.
 pub(crate) struct SharedTransport(pub(crate) Rc<RefCell<Box<dyn Transport>>>);
 
@@ -450,6 +673,8 @@ impl Sum for SharedSum {
     }
 }
 
+#[doc(hidden)]
+#[macro_export]
 macro_rules! spec_entry {
     (
         $ty:ty,
@@ -473,19 +698,18 @@ macro_rules! spec_entry {
             }
 
             /// Starts or flushes dynamic profiling on the target engine.
-            pub fn settle(&mut self) -> Result<(), tessera_engine_hooks::Error> {
+            pub fn settle(&mut self) -> Result<(), Error> {
                 self.target.settle()
             }
 
             /// Follows rank 0's speculative requests until dismissed.
-            pub fn follow(&mut self) -> Result<(), tessera_engine_hooks::Error> {
+            pub fn follow(&mut self) -> Result<(), Error> {
                 let $this = self;
                 $crate::spec_loop::follow_loop(
                     $this.target,
                     <$policy>::decode,
                     |$target, $req, $p| {
-                        let $emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool =
-                            &mut |_| true;
+                        let $emit: &mut dyn FnMut(Event) -> bool = &mut |_| true;
                         $body?;
                         Ok(())
                     },
@@ -495,9 +719,9 @@ macro_rules! spec_entry {
             /// Greedy speculative decoding matching target output token-for-token.
             pub fn generate(
                 &mut self,
-                request: tessera_engine_hooks::Request,
-                emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool,
-            ) -> Result<$crate::SpecStats, tessera_engine_hooks::Error> {
+                request: Request,
+                emit: &mut dyn FnMut(Event) -> bool,
+            ) -> Result<$crate::SpecStats, Error> {
                 let $this = self;
                 let $p = $this.$field.fresh();
                 let mut $req = $crate::spec_loop::SpecReq {
@@ -518,4 +742,198 @@ macro_rules! spec_entry {
         }
     };
 }
-pub(crate) use spec_entry;
+
+/// Request context for DFlash skip-drafting and split timing.
+pub(crate) struct DFlashCtx {
+    block: usize,
+    tap_width: usize,
+    max_ctx: usize,
+    d_ctx: usize,
+    drop_before: usize,
+    timing: DFlashTiming,
+}
+
+impl DFlashCtx {
+    pub(crate) fn new(
+        target: &dyn Hooks,
+        drafter: &Drafter,
+        policy: &SpecLen,
+        request: &Request,
+    ) -> Self {
+        let win = drafter.sliding_window();
+        Self {
+            block: drafter.block(),
+            tap_width: drafter.tap_width(),
+            max_ctx: target.context(),
+            d_ctx: drafter.context(),
+            drop_before: win.map_or(0, |w| request.tokens.len().saturating_sub(w)),
+            timing: DFlashTiming::new(target.rank(), request.guide.is_some(), policy),
+        }
+    }
+
+    pub(crate) fn on_chunk(
+        &self,
+        drafter: &mut Drafter,
+        pos: usize,
+        prompt: &[u32],
+        len: usize,
+        taps: TapsBuf,
+    ) -> Result<(), Error> {
+        let end = pos + len;
+        if end > self.drop_before && (prompt.len() - self.drop_before) + self.block <= self.d_ctx {
+            let skip = self.drop_before.saturating_sub(pos);
+            let (d_end, d_pos) = (end - self.drop_before, pos + skip - self.drop_before);
+            let (in_t, w) = (taps.as_in_from(skip, self.tap_width), drafter.draft_wants());
+            drafter.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn init(&self, pos: usize, taps: TapsBuf, spec: SpecLen) -> DFlashState {
+        let skip = self.drop_before.saturating_sub(pos);
+        DFlashState::new(pos + skip - self.drop_before, skip, taps, spec)
+    }
+
+    pub(crate) fn draft(
+        &self,
+        target: &dyn Hooks,
+        drafter: &mut Drafter,
+        st: &mut DFlashState,
+        start: usize,
+        anchor: u32,
+        remaining: usize,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let d_start = start - self.drop_before;
+        let fits = start + self.block <= self.max_ctx && d_start + self.block <= self.d_ctx;
+        if remaining == 0 {
+            if d_start > st.taps.ctx_pos() && fits {
+                let _ = flush_dflash_taps(target, drafter, &mut st.taps, anchor, d_start)?;
+            } else if !fits {
+                drafter.clear_staged();
+                st.taps.clear();
+            }
+            st.last_lp = None;
+            st.last_action = DraftAction::Skip;
+            return Ok(None);
+        }
+        let avail = drafter
+            .draft_k()
+            .min(remaining.saturating_sub(1))
+            .min(self.max_ctx.saturating_sub(start + 1));
+        if remaining == 1 || !fits || avail == 0 {
+            st.last_lp = None;
+            st.last_action = DraftAction::Skip;
+            drafter.clear_staged();
+            st.taps.clear();
+            return Ok(None);
+        }
+        let action = st.cooldown.decide(&st.spec, avail);
+        st.last_action = action;
+        if action == DraftAction::Skip {
+            if let Some((in_t, live_rows)) = st.taps.live_in(self.tap_width) {
+                let cap_rows = live_rows + st.cooldown.remaining() + 1;
+                let max_end = (d_start + st.cooldown.remaining() + 1 + self.block).min(self.d_ctx);
+                if drafter.stage_taps(in_t, cap_rows, max_end)? {
+                    st.taps.drop_live();
+                } else {
+                    st.taps.materialize(target.runner(), self.tap_width)?;
+                }
+            }
+            st.last_lp = None;
+            return Ok(None);
+        }
+        let draft_t0 = Instant::now();
+        let (out, flushed) = flush_dflash_taps(target, drafter, &mut st.taps, anchor, d_start)?;
+        let (drafts, lp) = drafter.read_draft(&out)?;
+        if flushed <= self.block {
+            let draft_ms = draft_t0.elapsed().as_secs_f64() * 1e3;
+            self.timing.observe_draft(&mut st.spec, draft_ms);
+        }
+        Ok(st.pick_draft(drafts, lp, avail))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance(
+        &self,
+        target: &dyn Hooks,
+        drafter: &mut Drafter,
+        st: &mut DFlashState,
+        start: usize,
+        spec_acc: (usize, usize),
+        commit: usize,
+        mut block_taps: TapsBuf,
+        stats: &mut SpecStats,
+        verify_ms: f64,
+    ) -> Result<(), Error> {
+        let next_start = start + commit;
+        let next_avail = drafter
+            .draft_k()
+            .min(self.max_ctx.saturating_sub(next_start + 1));
+        let next_d = next_start.saturating_sub(self.drop_before);
+        let fits = next_start + self.block <= self.max_ctx && next_d + self.block <= self.d_ctx;
+        let pass_taps = if !fits {
+            drafter.clear_staged();
+            None
+        } else if drafter.has_staged() {
+            block_taps.keep_rows(commit, self.tap_width);
+            let max_end = (next_d + self.block).min(self.d_ctx);
+            if drafter.stage_taps(block_taps.as_in(), 0, max_end)? {
+                None
+            } else {
+                if let Some(host) = drafter.drain_staged()? {
+                    st.taps.extend_pending(&host);
+                }
+                Some(block_taps)
+            }
+        } else {
+            Some(block_taps)
+        };
+        st.advance(
+            target.runner(),
+            &self.timing,
+            self.tap_width,
+            spec_acc,
+            commit,
+            verify_ms,
+            next_avail,
+            fits,
+            pass_taps,
+            stats,
+        )
+    }
+
+    pub(crate) fn finish(&self, policy: &mut SpecLen) {
+        self.timing.finish(policy);
+    }
+}
+
+fn flush_dflash_taps(
+    target: &dyn Hooks,
+    drafter: &mut Drafter,
+    taps: &mut TapAccum,
+    anchor: u32,
+    d_start: usize,
+) -> Result<(Vec<Slot>, usize), Error> {
+    let (w, tap_width, ctx_pos) = (drafter.draft_wants(), drafter.tap_width(), taps.ctx_pos());
+    let n_new = d_start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
+    if drafter.has_staged() {
+        let out = drafter.flush_staged(0, anchor, d_start, ctx_pos, w)?;
+        taps.finish_flush(d_start);
+        return Ok((out, n_new));
+    }
+    if taps.is_live_only() {
+        let (live, skip) = taps.take_live().expect("live taps");
+        let in_t = live.as_in_from(skip, tap_width);
+        let out = drafter.run_taps(0, anchor, d_start, ctx_pos, in_t, w)?;
+        taps.finish_flush(d_start);
+        return Ok((out, n_new));
+    }
+    taps.materialize(target.runner(), tap_width)?;
+    let buf = taps.pending();
+    if buf.len() != n_new * tap_width {
+        return Err(Error::Rows);
+    }
+    let out = drafter.run_taps(0, anchor, d_start, ctx_pos, TapsIn::Host(buf), w)?;
+    taps.finish_flush(d_start);
+    Ok((out, n_new))
+}
