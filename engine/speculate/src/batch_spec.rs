@@ -28,6 +28,7 @@ pub(crate) const DEFAULT_SLICES: usize = 7;
 
 pub mod mode;
 use mode::Mode;
+mod packed;
 mod preempt;
 pub(crate) mod tuned;
 #[cfg(test)]
@@ -45,6 +46,8 @@ pub struct BatchCore<'a> {
     pub target: &'a mut dyn Hooks,
     pub prefill_chunk: usize,
     pub(crate) prefill_slices: usize,
+    /// Whether several prompts may share one prefill launch.
+    pub(crate) pack: bool,
     pub max_ctx: usize,
     pub waiting: VecDeque<(Request, Sink)>,
     pub(crate) free: Vec<u32>,
@@ -83,6 +86,7 @@ impl<'a> BatchCore<'a> {
             target,
             prefill_chunk: DEFAULT_CHUNK,
             prefill_slices: DEFAULT_SLICES,
+            pack: true,
             max_ctx,
             waiting: VecDeque::new(),
             free,
@@ -535,6 +539,13 @@ pub use crate::batch_methods;
 batch_methods!(BatchMtp, reuse);
 
 impl BatchMtp<'_> {
+    /// Initial draft state for a completed prompt.
+    fn fresh_drafts(&self, act: &mut ActiveSeq) {
+        act.spec = self.spec_len.fresh();
+        act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
+        act.suffix = SuffixState::new(self.core.suffix.when(self.dual.is_none()), &act.history);
+    }
+
     pub(super) fn exec_round(
         &mut self,
         admitted: Vec<Admitted>,
@@ -629,6 +640,8 @@ impl BatchMtp<'_> {
                 && self.can_batch_dflash()
             {
                 self.dual_prefill_step()?;
+            } else if self.packs() {
+                self.packed_step()?;
             } else {
                 self.prefill_step()?;
             }
@@ -765,9 +778,7 @@ impl BatchMtp<'_> {
             self.retire_slot(act.slot, Vec::new(), 0);
             return Err(e);
         }
-        act.spec = self.spec_len.fresh();
-        act.draft_vocab = DraftVocabState::new(&act.history, self.core.target.draft_vocab_cap());
-        act.suffix = SuffixState::new(self.core.suffix.when(self.dual.is_none()), &act.history);
+        self.fresh_drafts(&mut act);
         if seq.solo_mode {
             let (dt, mt) = self.split_dual_taps(taps, len)?;
             let skip = seq.drop_before.saturating_sub(pos0);

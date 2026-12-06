@@ -17,6 +17,7 @@ tessera_knobs::knob_table! {
     suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
+    pack_prefill = 1, knob 0..=1;
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -30,6 +31,9 @@ impl BatchCore<'_> {
         }
         if let Some(slices) = knob("spec", "prefill_slices") {
             self.prefill_slices = slices.clamp(1, 64);
+        }
+        if let Some(pack) = knob("spec", "pack_prefill") {
+            self.pack = pack > 0;
         }
         let percent = |name| knob("kv", name).unwrap_or(200);
         self.pool = [percent("grow_percent"), percent("keep_percent")];
