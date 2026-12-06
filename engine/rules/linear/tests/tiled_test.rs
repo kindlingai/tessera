@@ -9,13 +9,11 @@ use tessera_interp::{Tensor, run};
 
 mod common;
 use common::{linear, noise};
-use std::collections::HashMap;
-use tessera_codegen::ir::Param;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::F16;
 use tessera_linear::{BF16, PARTS, SCHEDULES, Schedule};
 use tessera_lower::form::{BF16_FORM, LOADS, named};
-use tessera_lower::{Compute, Device, Pins, Plan, Settings, Source, Terms, Weight, lower, select};
+use tessera_lower::{Compute, Device, Pins, Settings, Weight, lower, select};
 use tessera_run::open;
 use tessera_run_device::testing::{emulations, host, runs};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -39,18 +37,18 @@ fn platform(settings: &Settings) -> Platform {
 }
 
 /// The sums one output of `plan`'s only step gathers.
-pub fn terms(plan: &Plan) -> Terms {
+fn terms(plan: &tessera_lower::Plan) -> tessera_lower::Terms {
     let step = &plan.steps[0];
-    let Source::Made(body) = step.kernel.source() else {
+    let tessera_lower::Source::Made(body) = step.kernel.source() else {
         panic!("a generated kernel");
     };
     let launch = step.kernel.launches(step).remove(0);
-    let mut params = HashMap::new();
+    let mut params = std::collections::HashMap::new();
     for (param, arg) in body.params.iter().zip(&launch.args) {
-        let Param::Scalar { name, .. } = param else {
+        let tessera_codegen::ir::Param::Scalar { name, .. } = param else {
             continue;
         };
-        let Param::Scalar { ty, .. } = param else {
+        let tessera_codegen::ir::Param::Scalar { ty, .. } = param else {
             unreachable!()
         };
         let value = match ty {
