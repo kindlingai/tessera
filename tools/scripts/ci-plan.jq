@@ -165,7 +165,7 @@ def target($pkg; $expr): {pkg: ([$pkg] | known | .[0]), expr: $expr};
 def parity($re): target("tessera-parity"; "test(/^(" + $re + ")::/)");
 parity("glm53::(whole|module)_test|kimi_k31::extra_test|qwen3::resident_test") as $t_gpu_parity |
 target("tessera-engine"; "(binary_id(tessera-engine::bf16_row_scale_test) | test(/^schedule_test::/))") as $t_engine_gpu |
-target("tessera-engine"; "(binary_id(tessera-engine::engine_test) & (test(=engine_matches_interpreter) | test(=engine_lowering_report)))") as $t_engine_models |
+target("tessera-engine"; "((binary_id(tessera-engine::engine_test) & test(=engine_matches_interpreter)) | (binary_id(tessera-engine) & test(=target_test::engine_lowering_report)))") as $t_engine_models |
 {
   "tessera-models-dense": parity("eg2|ergo|gemma4|granite|nanogpt|qwen2|qwen3|qwen35|qwen3_asr|qwen4_dense|qwen4_moe|smollm2"),
   "tessera-models-moe": parity("deepseek|ergo|ernie55|glm53|hy4|inkling2|kimi_k31"),

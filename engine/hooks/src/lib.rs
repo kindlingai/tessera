@@ -9,6 +9,7 @@ use tessera_run::{Profile, Run};
 pub mod adaptive;
 #[cfg(test)]
 mod adaptive_test;
+pub mod admit;
 pub mod coalesce;
 pub mod dfly;
 pub mod draft_vocab;
@@ -25,6 +26,9 @@ pub mod kept;
 mod kept_test;
 pub mod lanes;
 mod place;
+pub mod ple;
+#[cfg(test)]
+mod ple_test;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
@@ -32,6 +36,8 @@ mod slot_snaps;
 #[cfg(test)]
 mod slot_snaps_test;
 pub mod spec_len;
+pub mod spec_wire;
+pub mod suffix;
 mod taps;
 #[cfg(test)]
 mod taps_test;
@@ -47,6 +53,7 @@ pub use lanes::Lanes;
 pub use place::{
     Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
 };
+pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use sample::{Sampler, ThinkLimit, Thought};
 pub use slot_snaps::{SlotSnaps, release_snaps};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
@@ -301,6 +308,11 @@ pub enum Event {
     Kept(usize),
     /// Log-probabilities for the next taken token.
     Logprob(TokenLogprob),
+    /// Draft and accepted counts for one verify step.
+    Spec {
+        drafted: usize,
+        accepted: usize,
+    },
     Token(u32),
     /// Each read's logits, in the request's order.
     Scores(Vec<Vec<f32>>),
@@ -390,6 +402,34 @@ pub fn row_bucket(n: usize) -> usize {
     } else {
         n.next_power_of_two()
     }
+}
+
+/// Coarse row buckets for 1-layer MTP launches.
+pub fn mtp_row_bucket(m: usize) -> usize {
+    if m <= 4 {
+        m.max(1)
+    } else {
+        m.checked_next_power_of_two().unwrap_or(m)
+    }
+}
+
+/// All `mtp_row_bucket` values up to `cap`.
+pub fn mtp_buckets(cap: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for n in 1..=4usize {
+        if n <= cap {
+            out.push(n);
+        }
+    }
+    let mut p = 8usize;
+    while p <= cap {
+        out.push(p);
+        let Some(next) = p.checked_mul(2) else {
+            break;
+        };
+        p = next;
+    }
+    out
 }
 
 /// The engine calls that speculative decoders make.
