@@ -215,6 +215,24 @@ impl MtpDrafter {
         self.core.plans.hits
     }
 
+    /// Whether the active plan runs a step on `lane`.
+    pub fn has_lane(&self, lane: u8) -> bool {
+        self.core.runner.plan().steps.iter().any(|s| s.lane == lane)
+    }
+
+    /// Runs one tapped step and returns every tap output tensor.
+    pub fn step_taps(
+        &mut self,
+        target: &mut dyn Hooks,
+        pos: u32,
+        tokens: &[u32],
+        hidden: &[f32],
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let w = Wants::role(&self.core.graph, 0, Role::Taps);
+        let o = self.run_taps(target, (0, pos), tokens, TapsIn::Host(hidden), w, true)?;
+        o.into_iter().map(|s| self.read_floats(s)).collect()
+    }
+
     /// Takes the accumulated kernel profile from the MTP drafter.
     pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
         self.core.runner.take_profile()
@@ -223,33 +241,29 @@ impl MtpDrafter {
     /// Warms MTP drafter plans across decode and catchup row buckets.
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
-        let mut rows = mtp_buckets(cap);
-        rows.reverse();
         let mut want_list = vec![Wants::NONE, self.wants()];
-        if let Some((w, _)) = self.wants_conf() {
-            want_list.push(w);
-        }
-        for filled in rows {
+        want_list.extend(self.wants_conf().map(|(w, _)| w));
+        for filled in mtp_buckets(cap).into_iter().rev() {
             for &wants in &want_list {
-                let cap_p = if self.has_head && wants != Wants::NONE {
-                    mtp_row_bucket(self.core.slots.min(filled)).min(filled)
-                } else {
-                    1
+                let cap_p = match self.has_head && wants != Wants::NONE {
+                    true => mtp_row_bucket(self.core.slots.min(filled)).min(filled),
+                    false => 1,
                 };
                 for picks in mtp_buckets(cap_p) {
+                    let ctx = context_bucket(filled, self.core.context);
                     let sizes = [
                         (Seqs, self.core.slots as u64),
                         (Rows, filled as u64),
-                        (Context, context_bucket(filled, self.core.context)),
+                        (Context, ctx),
                         (Segments, 1),
                         (Picks, picks as u64),
                     ];
-                    let n_dim = if self.has_head { 5 } else { 4 };
+                    let s = &sizes[..if self.has_head { 5 } else { 4 }];
                     let (plan, _) = self.core.plans.wanting(
                         &self.core.graph,
                         0,
                         wants,
-                        &sizes[..n_dim],
+                        s,
                         &[Context, Segments],
                         &self.core.device,
                     )?;

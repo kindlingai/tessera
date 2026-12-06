@@ -3054,6 +3054,7 @@ dependencies = [
  "tessera-codegen",
  "tessera-device-grid",
  "tessera-engine",
+ "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
