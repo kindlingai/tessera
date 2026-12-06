@@ -17,8 +17,10 @@ tessera-lower = { workspace = true }
 tessera-knobs = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
+tessera-speculate-core = { workspace = true }
 
 [dev-dependencies]
+tessera-codegen = { workspace = true }
 tessera-speculate-cases = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-run-device = { workspace = true }

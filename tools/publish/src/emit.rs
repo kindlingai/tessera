@@ -245,7 +245,7 @@ fn emit_regular(
                 .unwrap_or_default();
             let top = d == from;
             if path.is_dir() {
-                if !(top && SKIP.contains(&name)) {
+                if !(top && SKIP.contains(&name)) && !path.join("Cargo.toml").is_file() {
                     todo.push(path);
                 }
                 continue;
@@ -348,7 +348,9 @@ fn emit_lint(
                 .unwrap_or_default();
             let top = d == from;
             if path.is_dir() {
-                if top && (name == "target" || name == "benches") {
+                if (top && (name == "target" || name == "benches"))
+                    || path.join("Cargo.toml").is_file()
+                {
                     continue;
                 }
                 let extra = in_extra || (top && (name == "tests" || name == "examples"));

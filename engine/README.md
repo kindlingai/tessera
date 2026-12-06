@@ -70,4 +70,5 @@ and tokens.
 <tr><td><a href="speculate">speculate/</a></td><td>tessera-speculate</td><td>Speculative decoders that draft tokens and verify them on a target</td></tr>
 <tr><td colspan="3"><a href="speculate"><b>speculate/</b></a></td></tr>
 <tr><td>&emsp;<a href="speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
+<tr><td>&emsp;<a href="speculate/core">core/</a></td><td>tessera-speculate-core</td><td>Core drafter runtime and speculative decode loop</td></tr>
 </table>

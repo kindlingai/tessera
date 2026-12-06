@@ -8,10 +8,6 @@ mod mtp_draft;
 mod mtp_headless;
 #[cfg(test)]
 mod mtp_headless_test;
-mod spec_loop;
-mod speculate;
-#[cfg(test)]
-mod speculate_test;
 
 pub use batch_dual::BatchDFlash;
 pub use batch_spec::BatchMtp;
@@ -19,9 +15,17 @@ pub use dfly_draft::{DflyDrafter, DflySpeculate};
 pub use dual::{DualSelector, DualSpeculate};
 pub use mtp_draft::{MtpDrafter, MtpSpeculate};
 pub use spec_len::{CostModel, SpecLen};
-pub use speculate::{Drafter, SpecStats, Speculate};
 pub use tessera_engine_hooks::adaptive::ModeTokens;
 use tessera_engine_hooks::{draft_vocab, spec_len, suffix};
+use tessera_speculate_core::speculate;
+pub use tessera_speculate_core::{Drafter, SpecStats, Speculate};
+mod spec_loop {
+    pub(crate) use tessera_engine_hooks::dfly::DflyCopy as D2dCopy;
+    pub(crate) use tessera_engine_hooks::spec_wire::{
+        FNV_SEED, SpecReq, fnv_u32, run_speculate, span,
+    };
+    pub(crate) use tessera_speculate_core::spec_entry;
+}
 
 #[doc(hidden)]
 pub mod dfly_host {
