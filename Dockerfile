@@ -194,11 +194,14 @@ ARG NEXTEST_VERSION=0.9.152
 ARG TESSERA_COMMIT
 
 ADD --chmod=644 https://repositories.intel.com/gpu/intel-graphics.key /etc/apt/keyrings/intel-graphics.asc
-RUN echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/intel-graphics.asc] https://repositories.intel.com/gpu/ubuntu noble unified" \
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl jq \
+    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/intel-graphics.asc] https://repositories.intel.com/gpu/ubuntu noble unified" \
         > /etc/apt/sources.list.d/intel-gpu.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl jq libze1 intel-level-zero-gpu intel-ocloc \
+        libze1 libze-intel-gpu1 intel-ocloc \
     && rm -rf /var/lib/apt/lists/* \
     && arch=$(uname -m) \
     && nextest="cargo-nextest-${NEXTEST_VERSION}-${arch}-unknown-linux-gnu" \
