@@ -776,6 +776,15 @@ impl<A: Api> Context<A> {
     }
 }
 
+/// Clears this thread's programmatic-launch flag on exit.
+struct ClearPdl<A: Api>(std::marker::PhantomData<A>);
+
+impl<A: Api> Drop for ClearPdl<A> {
+    fn drop(&mut self) {
+        A::programmatic(false);
+    }
+}
+
 impl<A: Api> Launch for Context<A> {
     type Kernel = Kernel<A>;
 
@@ -787,6 +796,7 @@ impl<A: Api> Launch for Context<A> {
         shared_bytes: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
+        let _clear = ClearPdl::<A>(std::marker::PhantomData);
         self.locked(|api| {
             Self::opt_in(api, kernel, shared_bytes)?;
             let stream = self.stream_of(api, A::active_lane().with(Cell::get))?;
@@ -811,6 +821,7 @@ impl<A: Api> Launch for Context<A> {
         block: (u32, u32, u32),
         args: &mut KernelArgs,
     ) -> Result<Box<dyn launch::Apart>, Error> {
+        A::programmatic(false);
         self.locked(|api| {
             let stream = Stream {
                 api,
