@@ -3285,6 +3285,7 @@ dependencies = [
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+ "tessera-tree-kda",
 ]
 
 [[package]]
@@ -3516,6 +3517,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tessera-tree-kda"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
+ "tessera-device",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-trace",
 ]
 
 [[package]]
