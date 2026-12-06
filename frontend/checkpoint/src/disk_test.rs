@@ -120,3 +120,20 @@ fn alignment_and_progress() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn stage_pool_cap() {
+    use crate::disk::{StagePool, push_stage};
+
+    let mut pool = StagePool::default();
+    pool.open();
+    pool.open();
+    for _ in 0..32 {
+        push_stage(&mut pool.stages, vec![0u8; 64]);
+    }
+    assert_eq!(pool.stages.len(), 8);
+    pool.close();
+    assert_eq!(pool.stages.len(), 8);
+    pool.close();
+    assert!(pool.stages.is_empty());
+}

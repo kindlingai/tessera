@@ -589,6 +589,7 @@ impl Drafter {
 
     /// Warms drafter plans across solo and batched row buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
+        let _trim = tessera_run::TrimGuard;
         let (wants, block) = (self.draft_wants(), self.block);
         let max_rows = self.core.context.max(self.core.slots * block);
         // Warm largest bucket first to allocate scratch once.

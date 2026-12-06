@@ -363,6 +363,52 @@ enum Backing<'a> {
     Mapped(&'a Map),
 }
 
+/// Shared open-file count and bounded `O_DIRECT` staging pool.
+#[derive(Default)]
+pub(crate) struct StagePool {
+    open: usize,
+    pub(crate) stages: Vec<Vec<u8>>,
+}
+
+impl StagePool {
+    pub(crate) fn open(&mut self) {
+        self.open += 1;
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.open = self.open.saturating_sub(1);
+        if self.open == 0 {
+            self.stages.clear();
+        }
+    }
+}
+
+pub(crate) static POOL: Mutex<StagePool> = Mutex::new(StagePool {
+    open: 0,
+    stages: Vec::new(),
+});
+
+/// Appends `stage` into `pool` up to the `READERS` cap.
+pub(crate) fn push_stage(pool: &mut Vec<Vec<u8>>, stage: Vec<u8>) {
+    if pool.len() < READERS {
+        pool.push(stage);
+    }
+}
+
+/// Returns a staging buffer to the bounded pool.
+pub(crate) fn put_stage(stage: Vec<u8>) {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    push_stage(&mut pool.stages, stage);
+}
+
+/// Releases pooled `O_DIRECT` staging buffers back to the OS.
+pub fn trim_read_buffers() {
+    POOL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stages
+        .clear();
+}
+
 pub(crate) struct Disk {
     path: PathBuf,
     cached: fs::File,
@@ -371,12 +417,11 @@ pub(crate) struct Disk {
     direct: OnceLock<Option<fs::File>>,
     /// Mapped on the first mmap read.
     mapped: OnceLock<Result<Map, (io::ErrorKind, String)>>,
-    /// Free staging buffers, kept for the next read.
-    stages: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Disk {
     pub(crate) fn new(path: &Path, cached: fs::File) -> Self {
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).open();
         let local = is_local(&cached);
         evict_cache(&cached);
         Self {
@@ -385,7 +430,6 @@ impl Disk {
             local,
             direct: OnceLock::new(),
             mapped: OnceLock::new(),
-            stages: Mutex::new(Vec::new()),
         }
     }
 
@@ -528,10 +572,16 @@ impl Disk {
             Backing::Uncached(file) => file,
         };
         let align = page_size().max(BLOCK as usize);
-        let spare = self.stages.lock().unwrap().pop();
-        let mut stage = spare.unwrap_or_else(|| vec![0u8; STAGE + align]);
+        let need = STAGE + align;
+        let spare = POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stages
+            .pop()
+            .filter(|b| b.len() >= need);
+        let mut stage = spare.unwrap_or_else(|| vec![0u8; need]);
         let done = staged(file, at, into, &mut stage, align, track);
-        self.stages.lock().unwrap().push(stage);
+        put_stage(stage);
         match done {
             // Some file systems refuse direct reads.
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
@@ -549,6 +599,7 @@ impl Drop for Disk {
         // Unmap before eviction so Linux drops mapped boundary pages.
         let _ = self.mapped.take();
         evict_cache(&self.cached);
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).close();
     }
 }
 
