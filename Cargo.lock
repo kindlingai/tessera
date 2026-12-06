@@ -2395,6 +2395,8 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
+ "tessera-knobs",
+ "tessera-linear",
  "tessera-lower",
  "tessera-mem",
  "tessera-rules",
@@ -2848,6 +2850,7 @@ name = "tessera-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
+ "tessera-cuda-head",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
