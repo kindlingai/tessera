@@ -1,7 +1,7 @@
 //! Trellis form names, parsed for GPU decoders.
 
 /// Book 4 of `parse_form_half`: pmul1x, every value E4M3.
-pub const PMUL1X_BOOK: u32 = 4;
+const PMUL1X_BOOK: u32 = 4;
 
 /// Book 5 of `parse_form_half`: mul1-f16.
 pub const MUL1_F16_BOOK: u32 = 5;

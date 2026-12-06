@@ -320,10 +320,8 @@ struct dtr_run {
         const trellis::x_t* x, const u8* w, const float* suh, const float* svh,               \
         trellis::y_t* out, u32 m, u32 n, u32 k, u32 ks, u32 k2, u32 book, u32 turned,         \
         float* part, u32* cnt) {                                                              \
-        (void)k2;                                                                             \
-        (void)book;                                                                           \
-        __shared__ dtr_wide_smem sm;                                                          \
-        __shared__ u32 is_last;                                                               \
+        (void)k2, (void)book;                                                                 \
+        __shared__ dtr_wide_smem sm; __shared__ u32 is_last;                                  \
         dtr_run<NT>::at<MMA_ONLY_M1F, trellis::BOOK_MUL1_F16>::run(                           \
             x, w, suh, svh, out, part, cnt, m, n, k, ks, turned, sm, is_last);                \
     }
