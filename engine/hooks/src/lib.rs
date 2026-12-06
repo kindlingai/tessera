@@ -39,7 +39,6 @@ mod slot_snaps;
 mod slot_snaps_test;
 pub mod spec_len;
 pub mod spec_wire;
-pub mod suffix;
 mod taps;
 #[cfg(test)]
 mod taps_test;
@@ -57,7 +56,7 @@ pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_de
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use sample::{Sampler, ThinkLimit, Thought};
 pub use slot_snaps::{SlotSnaps, release_snaps};
-pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
+pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
 
 /// One image placeholder span inside a prompt token sequence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
