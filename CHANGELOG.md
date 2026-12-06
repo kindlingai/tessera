@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.3](https://github.com/kindlingai/tessera/compare/v0.6.2...v0.6.3) (2026-12-06)
+
+
+### Features
+
+* **rules:** expose remaining __launch_bounds__ knobs and gate bare bounds ([#2301](https://github.com/kindlingai/tessera/issues/2301)) ([02e28c7](https://github.com/kindlingai/tessera/commit/02e28c7c47ff55099c4690d9555c4185fced6d58))
+
+
+### Bug Fixes
+
+* **bundle:** default GLM-5.3 sidecar image_token_id to 154854 when absent ([#2304](https://github.com/kindlingai/tessera/issues/2304)) ([42fb644](https://github.com/kindlingai/tessera/commit/42fb644779ceefc43e6876fcd753510d061fc4b2))
+* **hooks,speculate:** prevent adaptive DFlash timing drift on concave MoE ([#2309](https://github.com/kindlingai/tessera/issues/2309)) ([1aad17e](https://github.com/kindlingai/tessera/commit/1aad17e21b60010c79fb73bf9d0e380505004ddc))
+* **models-core:** drop unused TttOrder re-export ([#2302](https://github.com/kindlingai/tessera/issues/2302)) ([04ee6a4](https://github.com/kindlingai/tessera/commit/04ee6a4de86140b2b8df23414748183e4da74199))
+* **shard,checkpoint:** shard DFlash Markov weights and slice axis-0 reads on disk ([#2305](https://github.com/kindlingai/tessera/issues/2305)) ([0435bed](https://github.com/kindlingai/tessera/commit/0435bed10cd9c27b031d13dcb57ae2485744d528))
+
+
+### Performance
+
+* **cuda-linear:** add lossless ec_mxfp8 form and warp-parallel Huffman decode matmul ([#2294](https://github.com/kindlingai/tessera/issues/2294)) ([cdbfcfd](https://github.com/kindlingai/tessera/commit/cdbfcfdd1524d290cee5d4cc9b7c516b229a8998))
+* **serve,wasm:** reuse pinned host KV pool across tune reloads and cache wasm rule proposals ([#2306](https://github.com/kindlingai/tessera/issues/2306)) ([1f906a7](https://github.com/kindlingai/tessera/commit/1f906a76ca7ff56c32f99b19df3a64a8fdb18944))
+
 ## [0.6.2](https://github.com/kindlingai/tessera/compare/v0.6.1...v0.6.2) (2026-12-06)
 
 
