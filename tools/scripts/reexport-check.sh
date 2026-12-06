@@ -303,5 +303,5 @@ if [ "$fail" = 0 ]; then
 fi
 echo "$name: remove these re-exports, or check with the merged lint as CI does:"
 echo "  cargo run -q -p tessera-publish -- --lint"
-echo "  cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests"
+echo "  tools/scripts/merged-lint.sh"
 exit 1

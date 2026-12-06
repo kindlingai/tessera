@@ -313,10 +313,10 @@ jobs:
           cargo run -q -p tessera-publish
           cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features cuda
           cargo run -q -p tessera-publish -- --lint
-          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features cuda
+          tools/scripts/merged-lint.sh cuda
           cargo clippy --workspace --all-targets --features rocm
           cargo clippy --manifest-path target/publish/Cargo.toml --workspace --features rocm
-          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features rocm
+          tools/scripts/merged-lint.sh rocm
       - if: matrix.features != 'all'
         env:
           MATRIX_FEAT: ${{ matrix.features }}
@@ -339,7 +339,7 @@ jobs:
           LINT_FEAT: ${{ matrix.features == 'cuda' && contains(fromJSON(needs.changes.outputs.features_legs || '[]'), 'rocm') && 'cuda,rocm' || matrix.features }}
         run: |
           cargo run -q -p tessera-publish -- --lint
-          cargo check --manifest-path target/publish-lint/Cargo.toml --workspace --tests --features "$LINT_FEAT"
+          tools/scripts/merged-lint.sh "$LINT_FEAT"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/rust-cache
         with:

@@ -89,7 +89,9 @@ pub(crate) fn write(
     keep: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     let libs = format_ident!("{LIBS}");
+    // Overrides `-D warnings`. tools/scripts/merged-lint.sh decides.
     let main = quote! {
+        #![warn(warnings)]
         mod #libs {
             #(#items)*
         }
