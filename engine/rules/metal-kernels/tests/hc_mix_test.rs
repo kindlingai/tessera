@@ -88,14 +88,29 @@ fn down_inj_graph(hidden: u64, rank: u64, inj_first: bool) -> Graph {
     m.finish(pair)
 }
 
+fn plan_entries(plan: &tessera_lower::Plan) -> Vec<&'static str> {
+    plan.steps
+        .iter()
+        .filter_map(|s| match s.kernel.source() {
+            Source::Fixed { entry, .. } => Some(entry),
+            Source::Made(_) => None,
+        })
+        .collect()
+}
+
+fn bf16_rt(t: &Tensor) -> Tensor {
+    Tensor::f32(t.shape.clone(), BF16_FORM.roundtrip(t.floats().unwrap()))
+}
+
 #[test]
-fn hc_up_mix_parity() {
+fn hc_mix_parity() {
     let Some(settings) = runs()
         .into_iter()
         .find(|s| Device::guess(s).platform.backend == "metal")
     else {
         return;
     };
+    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
     let mut rng = Noise(0x1122_3344);
     for &(rows, hidden, k, want_entry) in &[
         (1usize, 2048usize, 256usize, "mhcm_up_mix_m1"),
@@ -105,19 +120,9 @@ fn hc_up_mix_parity() {
         (6, 256, 320, "mhcm_up_mix_gen"),
     ] {
         let g = up_mix_graph(hidden as u64, k as u64);
-        let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        let entries: Vec<_> = plan
-            .steps
-            .iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
-            })
-            .collect();
-        assert_eq!(entries, [want_entry], "{rows}x{hidden}x{k}");
-        let w = fill(vec![4 * hidden, k], &mut rng);
-        let w_rt = Tensor::f32(w.shape.clone(), BF16_FORM.roundtrip(w.floats().unwrap()));
+        assert_eq!(plan_entries(&plan), [want_entry], "{rows}x{hidden}x{k}");
+        let w_rt = bf16_rt(&fill(vec![4 * hidden, k], &mut rng));
         let down = fill(vec![rows, k], &mut rng);
         let hn = fill(vec![rows, 4 * hidden], &mut rng);
         let want = run(
@@ -133,16 +138,6 @@ fn hc_up_mix_parity() {
         let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(off < 5e-4, "{rows}x{hidden}x{k}: off {off:e}");
     }
-}
-
-#[test]
-fn hc_down_inj_parity() {
-    let Some(settings) = runs()
-        .into_iter()
-        .find(|s| Device::guess(s).platform.backend == "metal")
-    else {
-        return;
-    };
     let mut rng = Noise(0x5566_7788);
     for &(rows, hidden, rank, inj_first, want_entry) in &[
         (1usize, 2048usize, 256usize, true, "mhcm_down_inj_m1"),
@@ -151,32 +146,15 @@ fn hc_down_inj_parity() {
         (3, 128, 32, false, "mhcm_down_inj_gen"),
     ] {
         let g = down_inj_graph(hidden as u64, rank as u64, inj_first);
-        let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        let entries: Vec<_> = plan
-            .steps
-            .iter()
-            .filter_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, .. } => Some(entry),
-                Source::Made(_) => None,
-            })
-            .collect();
         assert_eq!(
-            entries,
+            plan_entries(&plan),
             [want_entry],
             "{rows}x{hidden}x{rank} if={inj_first}"
         );
-        let w_dn = fill(vec![rank, 4 * hidden], &mut rng);
-        let w_in = fill(vec![4, 4 * hidden], &mut rng);
         let ws = [
-            Tensor::f32(
-                w_dn.shape.clone(),
-                BF16_FORM.roundtrip(w_dn.floats().unwrap()),
-            ),
-            Tensor::f32(
-                w_in.shape.clone(),
-                BF16_FORM.roundtrip(w_in.floats().unwrap()),
-            ),
+            bf16_rt(&fill(vec![rank, 4 * hidden], &mut rng)),
+            bf16_rt(&fill(vec![4, 4 * hidden], &mut rng)),
         ];
         let hn = fill(vec![rows, 4 * hidden], &mut rng);
         let want = run(&g, &ws, 0, std::slice::from_ref(&hn)).unwrap();

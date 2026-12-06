@@ -101,73 +101,78 @@ fn scaled_gemv(tree: &Tree, sc_id: T) -> Option<Bf16Gemv> {
     Some(g)
 }
 
-/// Fused `mean_hc(hn * sigmoid(down @ W_up))` for 4-stream HyperConn.
+/// Single-launch Metal 4-stream HyperConn up-projection and stream collapse.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "metal_hc_up_mix",
-    sizes = [self.rows, self.hidden, self.k],
-    work = self.rows * HC_STREAMS * self.hidden * self.k,
-    guess = GUESS * 0.2,
     order = Order::PerConfig,
-    accepts = up_accepts,
-    emits = is_f32(form),
+    guess = GUESS * 0.2,
     needs = Needs::metal(THREADS, 0),
-    source = PORT.source(self.tune, entry_for_rows("up", self.rows)),
-    launches = up_launches,
-    load = up_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.tune)),
+    sizes = [self.rows, self.width, self.rank],
+    work = self.rows * HC_STREAMS * self.width * self.rank,
+    accepts = self.accepts_input(input, form),
+    emits = is_f32(form),
+    source = PORT.source(self.tune, self.entry()),
+    launches = UpMixMetal::emit_launch,
+    load = UpMixMetal::estimate_load,
+    load_key = load_key((self.rows, self.width, self.rank, self.tune)),
 )]
-struct MetalHcUpMix {
+struct UpMixMetal {
     rows: usize,
-    hidden: usize,
-    k: usize,
+    width: usize,
+    rank: usize,
     tune: base::Tune,
 }
 
-fn up_accepts(_: &MetalHcUpMix, i: usize, f: &dyn Stored) -> bool {
-    match i {
-        0 | 2 => is_f32(f),
-        1 => is_bf16(f),
-        _ => false,
+impl UpMixMetal {
+    fn entry(&self) -> &'static str {
+        entry_for_rows("up", self.rows)
     }
-}
 
-fn up_launches(k: &MetalHcUpMix, step: &Step) -> Vec<Launch> {
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.hidden),
-        Arg::count(k.k),
-    ];
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across: k.hidden.div_ceil(SIMDS),
-            down: 1,
-            threads: THREADS,
-        },
-    }]
-}
+    fn accepts_input(&self, idx: usize, form: &dyn Stored) -> bool {
+        match idx {
+            0 | 2 => is_f32(form),
+            1 => is_bf16(form),
+            _ => false,
+        }
+    }
 
-fn up_load(k: &MetalHcUpMix, _: usize) -> Option<Load> {
-    let w_elems = HC_STREAMS * k.hidden * k.k;
-    let groups = k.hidden.div_ceil(SIMDS);
-    Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips: k.k.div_ceil(256) as f64,
-        reads: vec![
-            (4 * k.rows * k.k) as f64,
-            (2 * w_elems) as f64,
-            (4 * k.rows * HC_STREAMS * k.hidden) as f64,
-        ],
-        written: (4 * k.rows * k.hidden) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
+    fn emit_launch(&self, step: &Step) -> Vec<Launch> {
+        vec![Launch {
+            args: vec![
+                step.read(0),
+                step.read(1),
+                step.read(2),
+                step.out(),
+                Arg::count(self.rows),
+                Arg::count(self.width),
+                Arg::count(self.rank),
+            ],
+            shape: Shape::Grid {
+                across: self.width.div_ceil(SIMDS),
+                down: 1,
+                threads: THREADS,
+            },
+        }]
+    }
+
+    fn estimate_load(&self, _: usize) -> Option<Load> {
+        let groups = self.width.div_ceil(SIMDS);
+        let weights = HC_STREAMS * self.width * self.rank;
+        Some(Load {
+            threads: groups * THREADS,
+            group: THREADS,
+            trips: self.rank.div_ceil(256) as f64,
+            reads: vec![
+                (4 * self.rows * self.rank) as f64,
+                (2 * weights) as f64,
+                (4 * self.rows * HC_STREAMS * self.width) as f64,
+            ],
+            written: (4 * self.rows * self.width) as f64,
+            flight: 512.0,
+            ..Load::default()
+        })
+    }
 }
 
 fn up_mix_arm(
@@ -232,10 +237,10 @@ fn propose_up_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<D
     let (down_id, w_id, hn_id, k) = [(a, b), (b, a)]
         .into_iter()
         .find_map(|(s, h)| up_mix_arm(tree, s, h, rows, hidden).map(|(d, w, k)| (d, w, h, k)))?;
-    let kernel = MetalHcUpMix {
+    let kernel = UpMixMetal {
         rows,
-        hidden,
-        k,
+        width: hidden,
+        rank: k,
         tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
     };
     Some(vec![Draft::new(
