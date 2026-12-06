@@ -96,7 +96,7 @@ jobs:
           printf 'build=%s\nreuse=%s\n' "$BUILD" "$reuse" | tee -a "$GITHUB_OUTPUT"
 
   lint:
-    # Co-author trailers, formatting, unused dependencies, install smoke test,
+    # Co-author trailers, formatting, unused and C dependencies, install smoke test,
     # and stickler lint plus style checks in one pass.
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
@@ -127,6 +127,8 @@ jobs:
           tool: cargo-machete@0.9.2
       - if: needs.changes.outputs.has_rs == 'true' || needs.changes.outputs.has_manifest == 'true'
         run: cargo machete
+      - if: needs.changes.outputs.has_manifest == 'true'
+        run: tools/scripts/no-c-build.sh
       - if: needs.changes.outputs.has_install == 'true'
         run: tools/scripts/install-test.sh
       - id: stickler
