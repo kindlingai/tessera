@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.24"
+stickler.version = "0.4.25"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -171,14 +171,14 @@ map_verbs = { define = "mentions", register = "registers", implement = "implemen
 extensions = ["rs", "metal", "cu", "cuh", "h", "hpp", "c", "cc", "cpp", "wgsl", "hip", "kernel"]
 
 # Files with `#` comments, read by the semicolon rule alone.
-hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*"]
+hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*", "tools/scripts/ci-plan.jq"]
 
 # File types the repository may hold, as `hash_comment_files` patterns.
 # The code is pure Rust, apart from GPU kernels.
 file_types = [
     "*.rs", "*.metal", "*.cu", "*.cuh", "*.h", "*.kernel", "*.js",
-    "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.yml", "*.yaml",
-    "*.sh", ".githooks/*", ".gitignore", "LICENSE",
+    "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.jinja", "*.yml", "*.yaml",
+    "*.sh", ".githooks/*", ".gitignore", "LICENSE", "tools/scripts/ci-plan.jq",
     "tools/inspect/src/page.css", "tools/inspect/src/pump.js", "tools/publish/npm/tesserax.js",
 ]
 
@@ -242,7 +242,7 @@ timing_exempt = ["tools/calibrate/"]
 layers = [
     ["engine/ir/"],
     ["engine/gpu/", "engine/settings/"],
-    ["engine/plan/sim/", "engine/plan/kernel-macro/"],
+    ["engine/plan/sim/", "engine/plan/kernel-macro/", "engine/plan/knobs/"],
     ["engine/plan/codegen/"],
     ["engine/plan/steps/"],
     ["engine/plan/lower/", "engine/plan/comm/", "engine/plan/host/"],

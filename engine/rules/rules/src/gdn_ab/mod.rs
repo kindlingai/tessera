@@ -3,7 +3,6 @@
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
@@ -19,10 +18,16 @@ tessera_device::device_module!(
 );
 tessera_device::device_module!(rocm_text = Rocm("gdn_ab.kernel", SRC, &[]));
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "cuda_gdn_ab" as GdnAbTune;
     warps = 4, knob 1..=16;
     min_blocks = 4, knob 1..=16;
+}
+
+tessera_lower::knob_table! {
+    kernel "rocm_gdn_ab" as RocmGdnAbTune;
+    warps = 4, knob 1..=16;
+    waves_per_eu, knob 1..=16, unset;
 }
 
 const FLAG_RATE_BF16: u32 = 1;
@@ -46,7 +51,7 @@ const FLAG_ALOG_BF16: u32 = 8;
     launches = gab_launches,
     shape = gab_shape(self),
     load = gab_load,
-    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks, self.rocm)),
+    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks, self.rocm, self.rocm_waves)),
 )]
 struct GdnAb {
     rows: usize,
@@ -59,6 +64,7 @@ struct GdnAb {
     warps: usize,
     min_blocks: usize,
     rocm: bool,
+    rocm_waves: Option<usize>,
 }
 
 fn plain_bf16(form: &dyn Stored) -> Option<bool> {
@@ -99,12 +105,14 @@ fn gab_source(k: &GdnAb) -> Source {
         (false, false) => "cuda_gdn_ab_f32",
     };
     if k.rocm {
-        let text = if k.rows == 1 {
-            cuda_prefixed(rocm_text(), [("GAB_WARPS", k.warps)])
-        } else {
-            cuda_prefixed(rocm_text(), [("GAB_WARPS", k.warps), ("GAB_ROWS", k.rows)])
-        };
-        Source::rocm(text, entry)
+        let mut defs = vec![("GAB_WARPS", k.warps)];
+        if k.rows != 1 {
+            defs.push(("GAB_ROWS", k.rows));
+        }
+        if let Some(w) = k.rocm_waves {
+            defs.push(("GAB_WAVES", w));
+        }
+        Source::rocm(cuda_prefixed(rocm_text(), defs), entry)
     } else if k.rows == 1 {
         gdn_ab_source_with(entry, [("GAB_WARPS", k.warps), ("GAB_BLK", k.min_blocks)])
     } else {
@@ -371,11 +379,14 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if decay.alog_bf16 {
         flags |= FLAG_ALOG_BF16;
     }
-    let target = Target {
-        rows: rows as u64,
-        chip: &tree.chip,
+    let target = crate::plan_target(tree, rows);
+    let (warps, min_blocks, rocm_waves) = if rocm {
+        let rt = RocmGdnAbTune::at(&tree.knobs, target);
+        (rt.warps(), 0, rt.waves_per_eu())
+    } else {
+        let tune = GdnAbTune::at(&tree.knobs, target);
+        (tune.warps(), tune.min_blocks(), None)
     };
-    let tune = GdnAbTune::at(&tree.knobs, target);
     let kernel = GdnAb {
         rows,
         n,
@@ -384,9 +395,10 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         w_mxfp8,
         flags,
         decay_scale: decay.scale,
-        warps: tune.warps(),
-        min_blocks: tune.min_blocks(),
+        warps,
+        min_blocks,
         rocm,
+        rocm_waves,
     };
     let reads = vec![
         Read::Node(x),

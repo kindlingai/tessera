@@ -15,7 +15,7 @@ use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
-use tessera_mem::trellis::{parse_form_half, parse_mix_half};
+use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
 
 pub(crate) const BLOCK: usize = 128;
 pub(crate) const THREADS: usize = 256;
@@ -44,6 +44,7 @@ const PTR_MIX_OUT: u32 = 128;
 const PTR_ZERO_PHASE: u32 = 1 << 24;
 const PTR_MIX_W_BF16: u32 = 1 << 25;
 const PTR_MIX_IN_BF16: u32 = 1 << 26;
+const PTR_SU_IN: u32 = 1 << 27;
 
 use super::tune::PickedTune;
 
@@ -527,6 +528,7 @@ struct PickedPrefill {
     post_flags: u32,
     mix_k: u32,
     aux_first: usize,
+    su_firsts: [usize; 2],
 }
 
 fn pre_accepts(k: &PickedPrefill, input: usize, form: &dyn Stored) -> bool {
@@ -557,6 +559,11 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
         } else {
             step.read(if has_aux { aux_idx } else { 0 })
         };
+        let su_at = ((k.post_flags & PTR_SU_IN) != 0).then_some(aux_idx + usize::from(has_aux));
+        let su_arg = |off: usize| match su_at {
+            Some(i) => Arg::at(step.reads[i + off], k.su_firsts[off] * s.k),
+            None => step.read(0),
+        };
         let mut args = vec![
             step.read(0),
             step.read(1),
@@ -576,6 +583,8 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
             Arg::count(usize::from(s.turned)),
             Arg::value(&post_arg),
             Arg::value(&s.cap),
+            su_arg(0),
+            su_arg(1),
         ]);
         args
     };
@@ -627,13 +636,13 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
     }
     let written = if (k.post_flags & PTR_ROT_OUT) != 0 {
         (if k.mx8 { 1 } else { 2 } * s.rows * s.n) as f64
+    } else if k.mix_k > 0 {
+        // Each reduction rereads and rewrites an f32 output line.
+        let out_bytes = (4 * (s.rows / k.mix_k as usize) * s.n) as f64;
+        reads.extend(std::iter::repeat_n(out_bytes, k.mix_k as usize));
+        out_bytes * f64::from(k.mix_k + 1)
     } else {
-        let out_rows = if k.mix_k > 0 {
-            s.rows / k.mix_k as usize
-        } else {
-            s.rows
-        };
-        (elem(s.y_bf16) * out_rows * s.n) as f64
+        (elem(s.y_bf16) * s.rows * s.n) as f64
     };
     let mut load = Load {
         reads,
@@ -652,7 +661,10 @@ fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
 
 pub fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
     let name = site.form.name();
-    parse_form_half(name).or_else(|| parse_mix_half(name).map(|b| (0, b)))
+    // Expert sets have no mul1-f16 kernels.
+    parse_form_half(name)
+        .filter(|&(_, book)| book != MUL1_F16_BOOK)
+        .or_else(|| parse_mix_half(name).map(|b| (0, b)))
 }
 
 pub fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
@@ -688,6 +700,16 @@ pub(crate) fn group_bm(tree: &Tree, rows: usize, count: usize) -> usize {
     } else {
         8
     }
+}
+
+/// Prep: two scaled slots, or one rotated slot.
+fn prep_draft(prep: PickedPrep, x: T, su: [T; 2], bm: usize) -> Draft {
+    let len = pre_len(prep.rows, prep.count, prep.k, bm);
+    let mut reads = vec![Read::Node(x), Read::Draft(0), Read::Node(su[0])];
+    if prep.dual {
+        reads.push(Read::Node(su[1]));
+    }
+    Draft::new(prep, reads, if prep.dual { 2 * len } else { len })
 }
 
 /// Fuses picked MoE prefill: PickGroup + ptr_prep2 + up + gate(ROT_OUT) + down(+Mix).
@@ -743,6 +765,7 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         None => (0, 0, down.rows * down.n, false),
     };
 
+    let one_slot = tune.one_slot() == 1;
     let prep2 = PickedPrep {
         rows: gate.rows,
         k: gate.k,
@@ -752,12 +775,13 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         su_firsts: [up.su_first, gate.su_first],
         bm,
         turned: true,
-        dual: true,
+        dual: !one_slot,
         mx8,
         x_bf16: gate.x_bf16,
         min_blocks: prep_blk,
     };
-    let mk_pre = |site, bits, book, post_flags, mix_k, aux_first| PickedPrefill {
+    let su_in = if one_slot { PTR_SU_IN } else { 0 };
+    let mk_pre = |site, bits, book, post_flags, mix_k, aux_first, su_firsts| PickedPrefill {
         site,
         bits,
         book,
@@ -767,18 +791,32 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         post_flags,
         mix_k,
         aux_first,
+        su_firsts,
     };
-    let up_k = mk_pre(up, uk2, ubook, PTR_TILE_OUT, 0, 0);
+    let up_k = mk_pre(up, uk2, ubook, PTR_TILE_OUT, 0, 0, [0, 0]);
+    let gate_flags = if one_slot { 0 } else { PTR_XSLOT1 } | PTR_TILE_EXTRA | PTR_ROT_OUT | su_in;
     let gate_k = mk_pre(
         gate,
         gk2,
         gbook,
-        PTR_XSLOT1 | PTR_TILE_EXTRA | PTR_ROT_OUT,
+        gate_flags,
         0,
         down.su_first,
+        [gate.su_first, up.su_first],
     );
-    let down_k = mk_pre(down, dk2, dbook, mix_flags, mix_k, 0);
+    let down_k = mk_pre(down, dk2, dbook, mix_flags, mix_k, 0, [0, 0]);
 
+    let mut gate_pre_reads = vec![
+        Read::Draft(1),
+        Read::Node(gate_reads[1]),
+        Read::Draft(0),
+        Read::Node(gate_reads[4]),
+        Read::Draft(2),
+        Read::Node(down_reads[3]),
+    ];
+    if one_slot {
+        gate_pre_reads.extend([Read::Node(gate_reads[3]), Read::Node(up_reads[3])]);
+    }
     let mut down_pre_reads = vec![
         Read::Draft(3),
         Read::Node(down_reads[1]),
@@ -791,41 +829,18 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
     if let Some(mx) = mix {
         down_pre_reads.push(Read::Node(mx.w_t));
     }
-
+    let up_pre_reads = [
+        Read::Draft(1),
+        Read::Node(up_reads[1]),
+        Read::Draft(0),
+        Read::Node(up_reads[4]),
+    ];
+    let down_len = pre_len(down.rows, down.count, down.k, bm);
     let mut drafts = vec![
         group_draft(&down, down_reads[2], bm),
-        Draft::new(
-            prep2,
-            [
-                Read::Node(gate_reads[0]),
-                Read::Draft(0),
-                Read::Node(up_reads[3]),
-                Read::Node(gate_reads[3]),
-            ],
-            2 * pre_len(gate.rows, gate.count, gate.k, bm),
-        ),
-        Draft::new(
-            up_k,
-            [
-                Read::Draft(1),
-                Read::Node(up_reads[1]),
-                Read::Draft(0),
-                Read::Node(up_reads[4]),
-            ],
-            up.rows * up.n,
-        ),
-        Draft::new(
-            gate_k,
-            [
-                Read::Draft(1),
-                Read::Node(gate_reads[1]),
-                Read::Draft(0),
-                Read::Node(gate_reads[4]),
-                Read::Draft(2),
-                Read::Node(down_reads[3]),
-            ],
-            pre_len(down.rows, down.count, down.k, bm),
-        ),
+        prep_draft(prep2, gate_reads[0], [up_reads[3], gate_reads[3]], bm),
+        Draft::new(up_k, up_pre_reads, up.rows * up.n),
+        Draft::new(gate_k, gate_pre_reads, down_len),
         Draft::new(down_k, down_pre_reads, out_len),
     ];
     if cast_bf16 {
@@ -885,6 +900,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         post_flags: 0,
         mix_k: 0,
         aux_first: 0,
+        su_firsts: [0, 0],
     };
     let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
     Some(vec![
