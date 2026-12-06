@@ -202,3 +202,8 @@ fn dflash_adaptive_no_drift() {
     tessera_speculate_cases::testing::drift::kimi_prose_calibration();
     tessera_speculate_cases::testing::drift::kimi_concave_no_drift();
 }
+
+#[test]
+fn dflash_suffix_stitch() {
+    tessera_speculate_cases::testing::run_suffix_checks();
+}

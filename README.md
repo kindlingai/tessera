@@ -197,6 +197,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="engine/speculate">speculate/</a></td><td>tessera-speculate</td><td>Speculative decoders that draft tokens and verify them on a target</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/speculate"><b>speculate/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/speculate/suffix">suffix/</a></td><td>tessera-speculate-suffix</td><td>Bounded suffix matcher and DFlash bypass and tail-stitching controller</td></tr>
 <tr><td colspan="3"><a href="examples"><b>examples/</b></a></td></tr>
 <tr><td colspan="3">&emsp;<a href="examples/recipes"><b>recipes/</b></a></td></tr>
 <tr><td colspan="3">&emsp;&emsp;<a href="examples/recipes/glm53-moe"><b>glm53-moe/</b></a></td></tr>

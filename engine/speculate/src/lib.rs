@@ -21,7 +21,8 @@ pub use mtp_draft::{MtpDrafter, MtpSpeculate};
 pub use spec_len::{CostModel, SpecLen};
 pub use speculate::{Drafter, SpecStats, Speculate};
 pub use tessera_engine_hooks::adaptive::ModeTokens;
-use tessera_engine_hooks::{draft_vocab, spec_len, suffix};
+use tessera_engine_hooks::{draft_vocab, spec_len};
+use tessera_speculate_suffix as suffix;
 
 #[doc(hidden)]
 pub mod dfly_host {

@@ -3398,6 +3398,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-speculate-cases",
+ "tessera-speculate-suffix",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3418,6 +3419,15 @@ dependencies = [
  "tessera-speculate",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-speculate-suffix"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine-comm",
+ "tessera-engine-hooks",
+ "tessera-run",
 ]
 
 [[package]]

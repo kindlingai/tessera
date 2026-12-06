@@ -7,6 +7,7 @@ use crate::spec_loop::{
     D2dCopy, PleState, SharedTransport, agree_ple_mode, fill_d2d, spec_entry, ttt_note_launch,
     ttt_read_batch,
 };
+use crate::suffix::{MtpPolicy, SuffixCfg};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
@@ -89,11 +90,7 @@ impl DraftCore {
             Self::init_sizes(&graph, slots, first_rows),
         );
         let mut probe = first.clone();
-        for (d, n) in &mut probe {
-            if *d == Context {
-                *n = context_bucket(first_rows as usize, context);
-            }
-        }
+        probe[2].1 = context_bucket(first_rows as usize, context);
         let device = resolve_engine(&device, &graph, 0, &probe)?;
         let (plan, _) = plans.wanting(&graph, 0, wants, &first, &VARY, &device)?;
         let pool = plan.pool_pages;
@@ -878,9 +875,7 @@ impl Drafter {
         jobs: &[TapJob<'_>],
         filled: usize,
     ) -> Result<(Option<Tensor>, Vec<D2dCopy>), Error> {
-        let mut host = Vec::new();
-        let mut d2d = Vec::new();
-        let mut dst_row = 0usize;
+        let (mut host, mut d2d, mut dst_row) = (Vec::new(), Vec::new(), 0usize);
         let is_device = matches!(jobs[0].taps, TapsIn::Device { .. });
         if !is_device {
             host.reserve(filled * self.tap_width);
@@ -888,16 +883,10 @@ impl Drafter {
         for (idx, job) in jobs.iter().enumerate() {
             let n_new = job.start - job.ctx_pos;
             match job.taps {
-                TapsIn::Host(h) if !is_device => {
-                    if h.len() != n_new * self.tap_width {
-                        return Err(Error::Rows);
-                    }
+                TapsIn::Host(h) if !is_device && h.len() == n_new * self.tap_width => {
                     host.extend_from_slice(h);
                 }
-                TapsIn::Device { addr, rows, stride } if is_device => {
-                    if rows != n_new {
-                        return Err(Error::Rows);
-                    }
+                TapsIn::Device { addr, rows, stride } if is_device && rows == n_new => {
                     let is_last = idx + 1 == jobs.len();
                     let push = |d2d: &mut Vec<D2dCopy>, src, dst_row, rows, pad_to| {
                         d2d.push(D2dCopy {
@@ -947,11 +936,11 @@ impl Drafter {
 
 /// DFlash speculative decoding over a target and drafter pair.
 pub struct Speculate<'a> {
-    gumbel_coupled: bool,
-    prefill_chunk: Option<usize>,
-    spec_len: SpecLen,
-    drafter: &'a mut Drafter,
     target: &'a mut dyn Hooks,
+    drafter: &'a mut Drafter,
+    policy: MtpPolicy,
+    prefill_chunk: Option<usize>,
+    gumbel_coupled: bool,
 }
 
 impl<'a> Speculate<'a> {
@@ -960,19 +949,30 @@ impl<'a> Speculate<'a> {
         if target.tap_width().ok_or(Error::Taps)? != drafter.tap_width() {
             return Err(Error::Rows);
         }
+        let spec = SpecLen::fixed(drafter.draft_k())
+            .with_cost(CostModel::dflash())
+            .with_block_draft();
         Ok(Self {
-            gumbel_coupled: false,
-            prefill_chunk: None,
-            spec_len: SpecLen::fixed(drafter.draft_k())
-                .with_cost(CostModel::dflash())
-                .with_block_draft(),
-            drafter,
             target,
+            drafter,
+            policy: MtpPolicy {
+                spec,
+                suffix: SuffixCfg::default(),
+            },
+            prefill_chunk: None,
+            gumbel_coupled: false,
         })
+    }
+
+    /// Configures adaptive or truncated draft length selection.
+    pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
+        self.policy.spec = spec_len;
+        self
     }
 
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.policy.suffix = SuffixCfg::from_knob(&knob);
         self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
         self
     }
@@ -980,10 +980,10 @@ impl<'a> Speculate<'a> {
 
 spec_entry!(
     Speculate<'a>,
-    SpecLen,
-    spec_len => with_spec_len,
+    MtpPolicy,
+    policy,
     gumbel = gumbel_coupled,
-    |s, target, req, spec, emit| {
-        crate::spec_loop::run_dflash_req(target, s.drafter, &mut s.spec_len, req, spec, emit)
+    |s, target, req, pol, emit| {
+        crate::spec_loop::run_dflash_req(target, s.drafter, &mut s.policy.spec, req, pol, emit)
     }
 );

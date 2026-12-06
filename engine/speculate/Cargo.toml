@@ -17,6 +17,7 @@ tessera-lower = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
+tessera-speculate-suffix = { workspace = true }
 
 [dev-dependencies]
 tessera-speculate-cases = { workspace = true }
