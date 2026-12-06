@@ -319,7 +319,6 @@ pub fn kept_writable(form: &'static dyn Load) -> bool {
     (form.stores() && form.dtype().is_float() && form.block() == 1)
         || form.name() == INT4_FORM.name()
         || form.name() == INT4_512_FORM.name()
-        || form.name() == INT4_G32_FORM.name()
 }
 
 /// `form` if an element-writable float form, else `F32_FORM`.
