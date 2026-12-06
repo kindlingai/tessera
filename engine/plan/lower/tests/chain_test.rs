@@ -63,18 +63,9 @@ fn chain_stops_turn() {
     let x_ty = f32_ty(vec![Rows.into(), 128u64.into()]);
     let w_ty = f32_ty(vec![128u64.into(), 128u64.into()]);
     let v_ty = f32_ty(vec![128u64.into()]);
-    g.weights.push(Weight {
-        path: vec![],
-        ty: w_ty.clone(),
-    });
-    g.weights.push(Weight {
-        path: vec![],
-        ty: v_ty.clone(),
-    });
-    g.weights.push(Weight {
-        path: vec![],
-        ty: v_ty.clone(),
-    });
+    for ty in [w_ty.clone(), v_ty.clone(), v_ty.clone()] {
+        g.weights.push(Weight { path: vec![], ty });
+    }
     let mut push = |op: Op, args: Vec<NodeId>, ty: TensorType| -> NodeId {
         let id = NodeId(g.nodes.len() as u32);
         g.nodes.push(Node {
@@ -87,9 +78,11 @@ fn chain_stops_turn() {
     };
     let x = push(Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone());
     let up = push(Op::Input { entry: 0, port: 1 }, vec![], x_ty.clone());
-    let w = push(Op::Weight(0), vec![], w_ty);
-    let suh = push(Op::Weight(1), vec![], v_ty.clone());
-    let svh = push(Op::Weight(2), vec![], v_ty);
+    let (w, suh, svh) = (
+        push(Op::Weight(0), vec![], w_ty),
+        push(Op::Weight(1), vec![], v_ty.clone()),
+        push(Op::Weight(2), vec![], v_ty),
+    );
     let s1 = push(Op::Row(Row(vec![Stage::Mul])), vec![x, suh], x_ty.clone());
     let h1 = push(
         Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
@@ -128,18 +121,8 @@ fn chain_stops_turn() {
     });
     let dev = Device::default();
     let parts = dev.division();
-    let tree = Tree::upto(
-        &g,
-        0,
-        Wants::ALL,
-        &[(Rows, 1)],
-        &[],
-        &dev.pins,
-        dev.kept,
-        &parts,
-        0,
-    )
-    .expect("tree builds");
+    let r = [(Rows, 1)];
+    let tree = Tree::upto(&g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
     let root = tree.outputs[0].0;
     let chain: Chain = tree.site(root).expect("chain matches");
     // Chain stops at gate rather than svh.
@@ -147,11 +130,7 @@ fn chain_stops_turn() {
     assert_eq!(chain.reads[0], tree.of(gate).unwrap());
 }
 
-struct SameNameKernel {
-    entry: &'static str,
-    src: &'static str,
-    guess: f64,
-}
+struct SameNameKernel(&'static str, &'static str, f64);
 
 impl std::fmt::Debug for SameNameKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -167,12 +146,12 @@ impl Kernel for SameNameKernel {
         vec![8, 640, 2560]
     }
     fn guess(&self) -> f64 {
-        self.guess
+        self.2
     }
     fn source(&self) -> Source {
         Source::Fixed {
-            text: ByBackend::from_fn(|_| self.src),
-            entry: self.entry,
+            text: ByBackend::from_fn(|_| self.1),
+            entry: self.0,
         }
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
@@ -183,42 +162,21 @@ impl Kernel for SameNameKernel {
 #[test]
 fn memo_distinguishes_entry_source() {
     let dev = Device::default();
-    let a = SameNameKernel {
-        entry: "entry_a",
-        src: "kernel_v1",
-        guess: 1e-6,
-    };
-    let b = SameNameKernel {
-        entry: "entry_b",
-        src: "kernel_v1",
-        guess: 9e-6,
-    };
-    let c = SameNameKernel {
-        entry: "entry_a",
-        src: "kernel_v2",
-        guess: 5e-6,
-    };
+    let a = SameNameKernel("entry_a", "kernel_v1", 1e-6);
+    let b = SameNameKernel("entry_b", "kernel_v1", 9e-6);
+    let c = SameNameKernel("entry_a", "kernel_v2", 5e-6);
     let (sa, sb, sc) = (
         dev.seconds(&a, 16),
         dev.seconds(&b, 16),
         dev.seconds(&c, 16),
     );
-    assert!(
-        (sa - sb).abs() > 1e-5,
-        "distinct entries collided: {sa} vs {sb}"
-    );
-    assert!(
-        (sa - sc).abs() > 1e-5,
-        "distinct sources collided: {sa} vs {sc}"
-    );
-    assert!((sb - sc).abs() > 1e-5, "variants collided: {sb} vs {sc}");
+    assert!((sa - sb).abs() > 1e-5, "{sa} vs {sb}");
+    assert!((sa - sc).abs() > 1e-5, "{sa} vs {sc}");
+    assert!((sb - sc).abs() > 1e-5, "{sb} vs {sc}");
 }
 
-struct SameMadeKernel {
-    entry: &'static str,
-    stage: MapStage,
-    guess: f64,
-}
+#[derive(Clone, Copy)]
+struct SameMadeKernel(&'static str, MapStage, f64);
 
 impl std::fmt::Debug for SameMadeKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -234,13 +192,13 @@ impl Kernel for SameMadeKernel {
         vec![8, 640]
     }
     fn guess(&self) -> f64 {
-        self.guess
+        self.2
     }
     fn source(&self) -> Source {
-        let Source::Made(mut body) = Map::plain(vec![self.stage]).source() else {
+        let Source::Made(mut body) = Map::plain(vec![self.1]).source() else {
             unreachable!();
         };
-        body.entry = self.entry.into();
+        body.entry = self.0.into();
         Source::Made(body)
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
@@ -267,74 +225,31 @@ fn step_of<K: Kernel + 'static>(k: K, len: usize) -> Step {
 #[test]
 fn made_source_identity() {
     let dev = Device::default();
-    let a = SameMadeKernel {
-        entry: "made_a",
-        stage: MapStage::Add,
-        guess: 1e-6,
-    };
-    let b = SameMadeKernel {
-        entry: "made_b",
-        stage: MapStage::Add,
-        guess: 9e-6,
-    };
-    let c = SameMadeKernel {
-        entry: "made_a",
-        stage: MapStage::Mul,
-        guess: 5e-6,
-    };
+    let a = SameMadeKernel("made_a", MapStage::Add, 1e-6);
+    let b = SameMadeKernel("made_b", MapStage::Add, 9e-6);
+    let c = SameMadeKernel("made_a", MapStage::Mul, 5e-6);
     let (ia, ib, ic) = (
         kernel_identity(&a),
         kernel_identity(&b),
         kernel_identity(&c),
     );
-    assert_eq!(ia.0.as_ref(), "made_a");
-    assert_eq!(ib.0.as_ref(), "made_b");
-    assert_ne!(ia, ib);
-    assert_ne!(ia, ic);
+    assert_eq!((ia.0.as_ref(), ib.0.as_ref()), ("made_a", "made_b"));
+    assert!(ia != ib && ia != ic);
     let (sa, sb, sc) = (
         dev.seconds(&a, 16),
         dev.seconds(&b, 16),
         dev.seconds(&c, 16),
     );
-    assert!((sa - sb).abs() > 1e-5, "{sa} vs {sb}");
-    assert!((sa - sc).abs() > 1e-5, "{sa} vs {sc}");
-    assert!((sb - sc).abs() > 1e-5, "{sb} vs {sc}");
+    assert!((sa - sb).abs() > 1e-5 && (sa - sc).abs() > 1e-5 && (sb - sc).abs() > 1e-5);
 }
 
 #[test]
 fn timings_prefer_source() {
     let mut dev = Device::default();
-    let a = SameMadeKernel {
-        entry: "made_a",
-        stage: MapStage::Add,
-        guess: 1e-6,
-    };
-    let b = SameMadeKernel {
-        entry: "made_b",
-        stage: MapStage::Mul,
-        guess: 1e-6,
-    };
-    let c = SameMadeKernel {
-        entry: "made_c",
-        stage: MapStage::Act(Act::Silu),
-        guess: 1e-6,
-    };
-    let sa = step_of(
-        SameMadeKernel {
-            entry: "made_a",
-            stage: MapStage::Add,
-            guess: 1e-6,
-        },
-        16,
-    );
-    let sb = step_of(
-        SameMadeKernel {
-            entry: "made_b",
-            stage: MapStage::Mul,
-            guess: 1e-6,
-        },
-        16,
-    );
+    let a = SameMadeKernel("made_a", MapStage::Add, 1e-6);
+    let b = SameMadeKernel("made_b", MapStage::Mul, 1e-6);
+    let c = SameMadeKernel("made_c", MapStage::Act(Act::Silu), 1e-6);
+    let (sa, sb) = (step_of(a, 16), step_of(b, 16));
     dev.fit([(&sa, 1e-3), (&sb, 10e-3)]);
     assert_eq!(dev.samples(), 2);
     assert!((dev.seconds(&a, 16) - 1e-3).abs() < 1e-9);
