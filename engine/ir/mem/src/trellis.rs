@@ -668,11 +668,11 @@ macro_rules! trellis_forms {
             (Pmul1x, "_pmul1x", 8, "4", TRELLIS_K4_PMUL1X, TRELLIS_K4_PMUL1X_ROT, 35),
             (Pmul1x, "_pmul1x", 3, "1p5", TRELLIS_K1P5_PMUL1X, TRELLIS_K1P5_PMUL1X_ROT, 36),
             (Pmul1x, "_pmul1x", 5, "2p5", TRELLIS_K2P5_PMUL1X, TRELLIS_K2P5_PMUL1X_ROT, 37),
-            (Mul1F16, "_mul1_f16", 4, "2", TRELLIS_K2_MUL1_F16, TRELLIS_K2_MUL1_F16_ROT, 39),
-            (Mul1F16, "_mul1_f16", 6, "3", TRELLIS_K3_MUL1_F16, TRELLIS_K3_MUL1_F16_ROT, 40),
-            (Mul1F16, "_mul1_f16", 8, "4", TRELLIS_K4_MUL1_F16, TRELLIS_K4_MUL1_F16_ROT, 41),
-            (Mul1F16, "_mul1_f16", 10, "5", TRELLIS_K5_MUL1_F16, TRELLIS_K5_MUL1_F16_ROT, 42),
-            (Mul1F16, "_mul1_f16", 12, "6", TRELLIS_K6_MUL1_F16, TRELLIS_K6_MUL1_F16_ROT, 43),
+            (Mul1F16, "_mul1_f16", 4, "2", TRELLIS_K2_MUL1_F16, TRELLIS_K2_MUL1_F16_ROT, 43),
+            (Mul1F16, "_mul1_f16", 6, "3", TRELLIS_K3_MUL1_F16, TRELLIS_K3_MUL1_F16_ROT, 44),
+            (Mul1F16, "_mul1_f16", 8, "4", TRELLIS_K4_MUL1_F16, TRELLIS_K4_MUL1_F16_ROT, 45),
+            (Mul1F16, "_mul1_f16", 10, "5", TRELLIS_K5_MUL1_F16, TRELLIS_K5_MUL1_F16_ROT, 46),
+            (Mul1F16, "_mul1_f16", 12, "6", TRELLIS_K6_MUL1_F16, TRELLIS_K6_MUL1_F16_ROT, 47),
         }
     };
 }

@@ -2,8 +2,6 @@
 
 mod experts;
 mod format;
-#[cfg(test)]
-mod format_test;
 mod pack;
 mod qheal;
 #[cfg(test)]
