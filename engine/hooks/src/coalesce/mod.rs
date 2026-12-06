@@ -11,7 +11,7 @@ use std::ops::{Index, IndexMut};
 const MIN_PREFIX: usize = 1024;
 const MOST_CUTS: usize = 2;
 
-tessera_lower::knob_table! {
+tessera_knobs::knob_table! {
     kernel "coalesce" as CoalesceKnobs;
     // Shared prompt tokens a follower needs to join a leader.
     min_prefix = MIN_PREFIX, knob 1..=usize::MAX as u64;
@@ -623,4 +623,50 @@ pub fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
         .map_or(tessera_lower::RING_CHUNK, |d| {
             (d.size.max() as usize).min(tessera_lower::RING_CHUNK)
         })
+}
+
+impl Kept {
+    /// Keeps a slot's rows pinned for exact-tail adoption.
+    pub fn finish_exact(&mut self, slot: u32, history: Vec<u32>) {
+        self.finish_exact_prompt(slot, history, None, 0);
+    }
+
+    /// Keeps a slot's exact tail and optional prompt-boundary checkpoint.
+    pub fn finish_exact_prompt(
+        &mut self,
+        slot: u32,
+        history: Vec<u32>,
+        prompt_len: Option<usize>,
+        written: usize,
+    ) {
+        let snaps = prompt_len.into_iter().map(|p| (p, 0)).collect();
+        self.finish_exact_snaps(slot, history, snaps, written);
+    }
+
+    /// Keeps a slot's exact tail and boundary state checkpoints.
+    pub fn finish_exact_snaps(
+        &mut self,
+        slot: u32,
+        history: Vec<u32>,
+        snaps: Vec<(usize, u32)>,
+        written: usize,
+    ) {
+        self.finish_exact_drop(slot, history, snaps, (0, written));
+    }
+
+    /// Like `finish_exact_snaps`, but the tail keys `drop` extra tokens.
+    pub fn finish_exact_drop(
+        &mut self,
+        slot: u32,
+        history: Vec<u32>,
+        snaps: Vec<(usize, u32)>,
+        (drop, written): (usize, usize),
+    ) {
+        self.finish_exact_key(
+            slot,
+            history.into_iter().map(u128::from).collect(),
+            snaps,
+            (drop, written),
+        );
+    }
 }
