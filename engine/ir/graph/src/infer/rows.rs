@@ -218,8 +218,9 @@ fn place(
         .map(|()| p)
     };
     let (ok, text, crossed) = match rule {
+        // Routed rows are zero off their owner: they sum.
         Place::Reduce => (
-            p == Placement::Partial,
+            matches!(p, Placement::Partial | Placement::Routed),
             "needs partial sums",
             Placement::Replicated,
         ),
