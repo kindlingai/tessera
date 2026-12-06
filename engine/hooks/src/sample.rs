@@ -121,7 +121,7 @@ impl Sampler {
         self.gumbel.map(|(seed, pos)| GumbelKey {
             sampling: self.cfg,
             seed,
-            pos: pos + offset,
+            pos: pos.wrapping_add(offset),
         })
     }
 
@@ -129,7 +129,7 @@ impl Sampler {
     pub(crate) fn draw_next(&mut self, w: &Weights) -> u32 {
         if let Some((seed, pos)) = &mut self.gumbel {
             let id = w.draw_gumbel(*seed, *pos);
-            *pos += 1;
+            *pos = pos.wrapping_add(1);
             return id;
         }
         let u = self.unit();
@@ -313,10 +313,10 @@ impl Sampler {
                 } else {
                     drawn += 1;
                     build(&mut ahead, i, &mut logits[i * vocab..(i + 1) * vocab])
-                        .draw_gumbel(seed, pos + drawn - 1)
+                        .draw_gumbel(seed, pos.wrapping_add(drawn - 1))
                 };
                 if i == n || id != drafts[i] {
-                    self.gumbel = Some((seed, pos + drawn));
+                    self.gumbel = Some((seed, pos.wrapping_add(drawn)));
                     return (i, id);
                 }
             }
@@ -390,9 +390,9 @@ fn goal(unit: f32, total: u64) -> u64 {
 /// One row's kept ids in id order, and their weights.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Weights {
-    cands: Vec<(u32, f32)>,
+    pub(crate) cands: Vec<(u32, f32)>,
     /// Draws sum weights in fixed point, by this unit.
-    scale: f32,
+    pub(crate) scale: f32,
     total: u64,
 }
 
@@ -555,12 +555,15 @@ pub fn accept(drafts: &[u32], target: Target) -> (usize, u32) {
         Target::Gumbel(rows, seed, start_pos) => {
             assert_eq!(rows.len(), n + 1);
             for (i, &draft) in drafts.iter().enumerate() {
-                let pick = rows[i].draw_gumbel(seed, start_pos + i as u64);
+                let pick = rows[i].draw_gumbel(seed, start_pos.wrapping_add(i as u64));
                 if pick != draft {
                     return (i, pick);
                 }
             }
-            (n, rows[n].draw_gumbel(seed, start_pos + n as u64))
+            (
+                n,
+                rows[n].draw_gumbel(seed, start_pos.wrapping_add(n as u64)),
+            )
         }
     }
 }
@@ -970,10 +973,10 @@ pub fn top_logprobs(logits: &[f32], id: u32, top_n: usize) -> (f32, Vec<(u32, f3
         .iter()
         .copied()
         .filter(|v| v.is_finite())
-        .map(|v| ((v - max) as f64).exp())
+        .map(|v| (f64::from(v) - f64::from(max)).exp())
         .sum();
-    let lse = max as f64 + sum_exp.ln();
-    let lp = |v: f32| (v as f64 - lse) as f32;
+    let log_sum = sum_exp.ln();
+    let lp = |v: f32| ((f64::from(v) - f64::from(max)) - log_sum) as f32;
     let chosen = logits
         .get(id as usize)
         .copied()
