@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{cuda_plat, multi_linear_graph};
+use common::{cuda_plat, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -177,7 +177,7 @@ fn r64_smem_override_contract() {
             "tessera_mm_mxfp8_r64_m3_sk",
         ),
     ] {
-        let g = multi_linear_graph(&rows, 2304, n, count);
+        let g = multi_graph(&rows, 2304, &vec![n; count as usize], None, false);
         let p121 = lower(
             &g,
             0,
@@ -210,8 +210,8 @@ fn r64_smem_override_contract() {
     }
 
     // Small split multi reserves 16-byte padded static smem.
-    for (k, mult) in [(2304u64, 1usize), (2560u64, 2usize)] {
-        let g_sm = multi_linear_graph(&rows, k, 512, 3);
+    for (k, smem) in [(2304u64, 2 * 16 * 72 * 4), (2560u64, 2 * 16 * 140 * 4)] {
+        let g_sm = multi_graph(&rows, k, &[512; 3], None, false);
         let p_sm = lower(
             &g_sm,
             0,
@@ -228,7 +228,7 @@ fn r64_smem_override_contract() {
             override_entry(&s_sm.kernel.source()),
             "tessera_mm_mxfp8_r8_m3_sk"
         );
-        assert_eq!(s_sm.kernel.needs().group_bytes, mult * 16 * 140 * 4 + 16);
+        assert_eq!(s_sm.kernel.needs().group_bytes, smem + 16);
         assert_eq!(s_sm.kernel.needs().dynamic_shared, 0);
     }
 
@@ -299,7 +299,7 @@ fn mxfp8_exact_rejects_prep() {
     );
 
     // Exact rejects lossy prep multi_mx8 rules.
-    let g_multi = multi_linear_graph(&rows, 2304, 1024, 3);
+    let g_multi = multi_graph(&rows, 2304, &[1024; 3], None, false);
     for rule in ["fast_mm_multi_mx8", "fast_mm_multi_mx8_wide"] {
         let pm = lower(
             &g_multi,

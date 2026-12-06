@@ -241,11 +241,20 @@ function withKnob(shape, spot, value) {
 }
 
 function planSignature(explained) {
-  const strip = (rep) => ({
-    fallbacks: rep ? Boolean(rep.fallbacks) : false,
-    kernels: rep ? rep.kernels : null,
-    values: rep ? rep.values : null,
-  });
+  const strip = (rep) => {
+    if (!rep) return null;
+    if (typeof rep.fingerprint === "string" && rep.fingerprint.length > 0) {
+      return {
+        fallbacks: Boolean(rep.fallbacks),
+        fingerprint: rep.fingerprint,
+      };
+    }
+    return {
+      fallbacks: Boolean(rep.fallbacks),
+      kernels: rep.kernels,
+      values: rep.values,
+    };
+  };
   const dec = Array.isArray(explained.decode)
     ? explained.decode.map(strip)
     : strip(explained.decode);
@@ -347,6 +356,20 @@ function idsEqual(a, b) {
 
 function scoreOf(metrics, target) {
   return target === "prefill" ? metrics.prefill_tps : metrics.decode_tps;
+}
+
+function trialRecord(knob, value, status, candScore, refScore, metrics) {
+  const gain = refScore > 0 ? (candScore - refScore) / refScore : 0;
+  return {
+    knob,
+    value,
+    status,
+    score: candScore,
+    decode_tps: metrics.decode_tps,
+    prefill_tps: metrics.prefill_tps,
+    ref_tps: refScore,
+    gain_pct: gain * 100,
+  };
 }
 
 function explainRows(config) {
@@ -572,10 +595,17 @@ export function run(config) {
     };
   }
 
-  const baseParity = parityIds(config);
+  let baseParity = parityIds(config);
+  if (baseParity != null && !idsEqual(baseParity, parityIds(config))) {
+    baseParity = null;
+    if (!config.json) {
+      host("note", "baseline greedy token_ids are non-deterministic; skipping parity guard");
+    }
+  }
   let bestShape = baseShape.slice();
   let bestExplain = baseExplain;
   let bestSig = planSignature(baseExplain);
+  const seenSigs = new Set([bestSig]);
   let bestMetrics = baseMetrics;
   let bestGuards = guardBaselines;
   let bestFallbacks = fallbackInfo(baseExplain).count;
@@ -612,10 +642,11 @@ export function run(config) {
         continue;
       }
       const sig = planSignature(explained);
-      if (sig === bestSig) {
+      if (sig === bestSig || seenSigs.has(sig)) {
         trials.push({ knob: spot, value: val, status: "noop" });
         continue;
       }
+      seenSigs.add(sig);
 
       evaluated += 1;
       const applied = applyAndWarm(shape, config, applyExtra);
@@ -640,8 +671,15 @@ export function run(config) {
       if (candScore > refScore * (1 + MIN_GAIN)) {
         if (baseParity != null && !idsEqual(baseParity, parityIds(config))) {
           applyAndWarm(bestShape, config, applyExtra);
-          trials.push({ knob: spot, value: val, status: "parity" });
-          if (!config.json) host("note", `rejected ${spot}=${val}: greedy token_ids mismatch`);
+          const record = trialRecord(spot, val, "parity", candScore, refScore, b1);
+          trials.push(record);
+          if (!config.json) {
+            host("record", record);
+            host(
+              "note",
+              `rejected ${spot}=${val}: greedy token_ids mismatch (${refScore.toFixed(1)} -> ${candScore.toFixed(1)} ${unit}, +${record.gain_pct.toFixed(2)}%)`,
+            );
+          }
           continue;
         }
         guardCheck = checkGuards(guards, bestGuards, config, guardMaxDrop);
@@ -685,17 +723,7 @@ export function run(config) {
       }
 
       if (kept) status = "accepted";
-      const gain = refScore > 0 ? (candScore - refScore) / refScore : 0;
-      const record = {
-        knob: spot,
-        value: val,
-        status,
-        score: candScore,
-        decode_tps: b1.decode_tps,
-        prefill_tps: b1.prefill_tps,
-        ref_tps: refScore,
-        gain_pct: gain * 100,
-      };
+      const record = trialRecord(spot, val, status, candScore, refScore, b1);
       trials.push(record);
       if (!config.json) host("record", record);
       if (kept) {
@@ -705,11 +733,11 @@ export function run(config) {
         bestFallbacks = candFallbacks;
         if (guardCheck && guardCheck.results.length > 0) bestGuards = guardCheck.results;
         currentVal = val;
-        accepted.push({ knob: spot, value: val, gain_pct: gain * 100 });
+        accepted.push({ knob: spot, value: val, gain_pct: record.gain_pct });
         if (!config.json) {
           host(
             "note",
-            `accepted ${spot}=${val}: ${refScore.toFixed(1)} -> ${candScore.toFixed(1)} ${unit} (+${(gain * 100).toFixed(2)}%)`,
+            `accepted ${spot}=${val}: ${refScore.toFixed(1)} -> ${candScore.toFixed(1)} ${unit} (+${record.gain_pct.toFixed(2)}%)`,
           );
         }
       }

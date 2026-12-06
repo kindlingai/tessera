@@ -330,19 +330,25 @@ fn strip_all_reduce(mut g: Graph) -> Graph {
 #[test]
 fn r2_ergo_shards() {
     let base = ergo_moe_graph(R2Cfg::ergo());
-    let tp = strip_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp)
-            .unwrap()
-            .graph,
+    let part = |m| {
+        strip_all_reduce(
+            shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, m)
+                .unwrap()
+                .graph,
+        )
+    };
+    let (tp, ep, epbal) = (
+        part(MoeShard::Tp),
+        part(MoeShard::Ep),
+        part(MoeShard::EpBal(24)),
     );
-    let ep = strip_all_reduce(
-        shard_mode(&base, &Parts::even(4), &|_, _, _, _| true, MoeShard::Ep)
-            .unwrap()
-            .graph,
-    );
-
     for (pname, plat) in [("gb10", gb10_plat()), ("sm120", sm120_plat())] {
-        for (sname, g, rank) in [("tp-r0", &tp, 0u32), ("ep-r0", &ep, 0), ("ep-r1", &ep, 1)] {
+        for (sname, g, rank) in [
+            ("tp-r0", &tp, 0u32),
+            ("ep-r0", &ep, 0),
+            ("ep-r1", &ep, 1),
+            ("epbal-r1", &epbal, 1),
+        ] {
             let f = "trellis_k2_mul1";
             let dev = r2_device(&plat, f, f, true, Compute::Bf16, 4, rank);
             for rows in [1u64, 4, 8, 9, 18, 36, 72] {
@@ -549,7 +555,7 @@ fn r2_needs_and_smem() {
         ("trellis_k2_pmcgx", 64, 0, 42_560, 42_560),
         ("trellis_k2_mul1", 128, 1, 34_816, 17_472),
         ("trellis_k2_mul1", 128, 0, 34_816, 34_880),
-        ("trellis_k3_mul1", 128, 0, 40_960, 41_024),
+        ("trellis_k3_mul1", 128, 0, 34_816, 34_880),
         ("trellis_k4_mul1", 128, 0, 43_008, 43_072),
         ("trellis_k2_pmcgx", 128, 0, 43_072, 43_072),
     ] {
@@ -923,4 +929,40 @@ fn cuda_pf_nt16_tails() {
             assert!(ok, "nr={nr} sh={sh}");
         }
     }
+}
+
+#[test]
+fn cuda_pf_k3_parity() {
+    let Some((set, gpu)) = cuda_mx8_runner() else {
+        return;
+    };
+    let mut rng = Noise(0x3B2F_5090);
+    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, true);
+    let (base, rows) = (ergo_moe_graph(cfg), 96u64);
+    let (g, w) = (
+        with_bf16_x(base.clone()),
+        R2Weights::make(cfg, "trellis_k3_mul1", "trellis_k3_mul1", &mut rng),
+    );
+    let (xr, xg) = make_x(
+        rows as usize,
+        256,
+        true,
+        (0..(rows * 256) as usize)
+            .map(|_| rng.draw() * 0.5)
+            .collect(),
+    );
+    let (ids, gates) = (
+        make_ids(rows as usize, 2, 4, &mut rng),
+        rand_f32(vec![rows as usize, 2], 0.5, &mut rng),
+    );
+    let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone(), gates.clone()]);
+    let mut dev = r2_dev(&gpu, "trellis_k3_mul1", "trellis_k3_mul1", true);
+    dev.knobs = pf_knobs(&[("bm", 128), ("dual_ob", 0)]);
+    let fused = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+    assert_pf_selected(&fused, "k3_mul1/bm=128");
+    let got = eval_plan(fused, &set, &w, &[xg, ids, gates]);
+    assert!(
+        got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995,
+        "k3_mul1/bm=128 parity failed"
+    );
 }

@@ -1,5 +1,5 @@
 use super::tuner::{
-    Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, values,
+    Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, step_us, values,
 };
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, json, loaded_as};
@@ -99,13 +99,19 @@ fn shape_refusals() {
     let ask = json!({"recipe": {"shape": [["attn_res:warps,rows=24..32", 4]]}, "rows": [1, 24]});
     let (status, body) = json(&slot, "/tune/explain", Some(ask));
     assert_eq!(status, 200, "{body}");
-    let targets: Vec<_> = body["decode"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| &r["target"]["rows"])
-        .collect();
+    let decode = body["decode"].as_array().unwrap();
+    let targets: Vec<_> = decode.iter().map(|r| &r["target"]["rows"]).collect();
     assert_eq!(targets, [&json!(1), &json!(24)]);
+    // Each step: key, estimate, and a lower bound or null.
+    let three = |s: &Value| s.as_array().is_some_and(|a| a.len() == 3) && s[0].is_string();
+    let ok = |s: &Value| three(s) && s[1].is_f64() && s[2].as_f64() <= s[1].as_f64();
+    for steps in decode.iter().map(|r| r["step_us"].as_array().unwrap()) {
+        assert!(!steps.is_empty() && steps.iter().all(ok), "{steps:?}");
+    }
+    // Seconds become µs in order, keeping repeated keys.
+    let rows = [("mm".into(), (0.25, 0.125)), ("mm".into(), (0.5, f64::NAN))];
+    let want = json!([["mm", 250000.0, 125000.0], ["mm", 500000.0, null]]);
+    assert_eq!(step_us(rows.into_iter()), want);
 }
 
 #[test]
@@ -141,15 +147,9 @@ fn schema_kinds() {
         )
     );
     let plain = find("fast_gemv_bf16", "warps");
-    assert_eq!(
-        (&plain["kind"], &plain["default"]),
-        (&json!("plain"), &Value::Null)
-    );
+    assert!(plain["kind"] == "plain" && plain["default"].is_null());
     let with_def = find("listed_split", "row_cap");
-    assert_eq!(
-        (&with_def["kind"], &with_def["default"]),
-        (&json!("plain"), &json!(16))
-    );
+    assert!(with_def["kind"] == "plain" && with_def["default"] == 16);
     assert_eq!(find("kv", "grow_percent")["default"], json!(200));
     const E: KnobEntry = KnobEntry {
         name: "tile",
@@ -171,24 +171,34 @@ fn schema_kinds() {
 
 #[test]
 fn explain_plain_reads() {
+    let slot = slot();
     let ask = json!({"recipe": {"shape": [["lanes:max_rows,rows=2..8", 4]]}, "rows": [1, 4]});
-    let (status, body) = json(&slot(), "/tune/explain", Some(ask));
+    let (status, body) = json(&slot, "/tune/explain", Some(ask));
     assert_eq!(status, 200, "{body}");
-    let find_lanes = |i: usize| {
-        body["decode"][i]["values"]
-            .as_array()
-            .unwrap()
-            .iter()
+    let find = |i: usize| {
+        let vals = body["decode"][i]["values"].as_array().unwrap();
+        vals.iter()
             .find(|v| v["kind"] == "plain" && v["kernel"] == "lanes" && v["name"] == "max_rows")
             .unwrap()
-            .clone()
     };
-    let (r1, r4) = (find_lanes(0), find_lanes(1));
-    assert_eq!(
-        (&r1["from"], &r1["value"], &r1["default"]),
-        (&json!("default"), &json!(32), &json!(32))
-    );
-    assert_eq!((&r4["from"], &r4["value"]), (&json!("recipe"), &json!(4)));
+    let (r1, r4) = (find(0), find(1));
+    assert!(r1["from"] == "default" && r1["value"] == 32 && r1["default"] == 32);
+    assert!(r4["from"] == "recipe" && r4["value"] == 4);
+    let fp = |k: &str, v: u64| {
+        let shape = if k.is_empty() {
+            json!([])
+        } else {
+            json!([[k, v]])
+        };
+        let ask = json!({"recipe": {"shape": shape}, "rows": 4});
+        json(&slot, "/tune/explain", Some(ask)).1["decode"]["fingerprint"].clone()
+    };
+    let base = fp("", 0);
+    assert!(base.as_str().is_some_and(|s| s.len() == 16));
+    assert_eq!(fp("add_rms_norm:block_min,rows=4..4", 256), base);
+    assert_eq!(fp("add_rms_norm:block_min,rows=4..4", 1024), base);
+    assert_ne!(fp("listed_fused:warps,rows=4..4", 4), base);
+    assert_ne!(fp("argmax:argmax_threads,rows=4..4", 128), base);
 }
 
 #[test]

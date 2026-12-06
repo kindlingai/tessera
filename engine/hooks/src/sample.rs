@@ -86,9 +86,9 @@ pub struct Sampler {
     cfg: Sampling,
     state: u64,
     /// The thinking limit, and where the answer stands.
-    think: Option<(ThinkLimit, Thought)>,
+    pub(crate) think: Option<(ThinkLimit, Thought)>,
     /// Stop ids, banned right after a forced close.
-    stop: Vec<u32>,
+    pub(crate) stop: Vec<u32>,
 }
 
 impl Sampler {
@@ -351,18 +351,6 @@ impl Weights {
         Self::new(vec![(id, 1.0)], 1.0)
     }
 
-    /// Weights from `(id, weight)` pairs.
-    pub fn of(cands: Vec<(u32, f32)>) -> Self {
-        // Fixed point needs weights of at most one.
-        let top = cands.iter().map(|c| c.1).fold(0.0f32, f32::max);
-        let cands = match top > 0.0 && top != 1.0 {
-            true => cands.into_iter().map(|(id, w)| (id, w / top)).collect(),
-            false => cands,
-        };
-        let scale = fixed_scale(cands.len());
-        Self::new(cands, scale)
-    }
-
     /// `cands` put in id order, summed in fixed point.
     fn new(mut cands: Vec<(u32, f32)>, scale: f32) -> Self {
         if !cands.is_sorted_by_key(|c| c.0) {
@@ -622,7 +610,6 @@ pub fn take_lp(
 }
 
 /// Emits tokens with `lps`. Returns stop reason and delivered count.
-#[allow(clippy::too_many_arguments)]
 pub fn commit_tokens(
     request: &Request,
     emitted: &mut usize,
@@ -630,8 +617,7 @@ pub fn commit_tokens(
     sink: &mut Option<crate::Sink>,
     tokens: &[u32],
     lps: &[Option<TokenLogprob>],
-    start: usize,
-    max_ctx: usize,
+    (start, max_ctx): (usize, usize),
 ) -> (Option<Reason>, usize) {
     let (mut done, mut sent) = (None, 0);
     for (i, &tok) in tokens.iter().enumerate() {
