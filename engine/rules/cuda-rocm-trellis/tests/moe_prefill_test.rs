@@ -40,7 +40,7 @@ fn pf_device(plat: &Platform, fname: &str, bf16: bool, compute: Compute) -> Devi
 
 fn live_gpu() -> Option<GpuCtx> {
     let ctx = live_cuda()?;
-    ctx.1.row.as_ref()?.bf16_tile?;
+    ctx.1.row.as_ref()?.fp16_tile?;
     Some(ctx)
 }
 
