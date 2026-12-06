@@ -167,7 +167,8 @@ TESSERA_FN float hc_block_max(float v, float* ws, u32 warp, u32 lane) {
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
 #else
-    v = prim::wave_max_f32(v);
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) v = fmaxf(v, __shfl_xor(v, int(off)));
 #endif
     if (lane == 0u) ws[warp] = v;
     prim::block_sync();
@@ -177,7 +178,8 @@ TESSERA_FN float hc_block_max(float v, float* ws, u32 warp, u32 lane) {
 #pragma unroll
     for (u32 off = 16u; off > 0u; off >>= 1u) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
 #else
-    mx = prim::wave_max_f32(mx);
+#pragma unroll
+    for (u32 off = 16u; off > 0u; off >>= 1u) mx = fmaxf(mx, __shfl_xor(mx, int(off)));
 #endif
     return mx;
 }
