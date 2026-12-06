@@ -1,11 +1,13 @@
 //! Preemption, resume, and tiered KV restore for `BatchMtp`.
 
-use super::{ActiveSeq, BatchMtp, PrefillSeq, admit};
+use super::{ActiveSeq, BatchCore, BatchMtp, PrefillSeq, Snap, admit};
 use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
 use crate::spec_loop::span;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, TapsBuf, VisualPrompt};
+use tessera_engine_hooks::{
+    Error, ExactAdopt, Request, Sink, TapsBuf, VisualPrompt, release_snaps,
+};
 use tessera_lower::Wants;
 
 /// Decoding state preserved while a preempted `ActiveSeq` re-prefills its history.
@@ -55,6 +57,49 @@ impl PrefillSeq {
     }
 }
 
+impl BatchCore<'_> {
+    /// Retains visual keys when admission uses them.
+    pub fn retire(
+        &mut self,
+        slot: u32,
+        mut history: Vec<u32>,
+        exact: Option<Snap>,
+    ) -> Option<VisualPrompt> {
+        let cut = self.target.slot_visual_cut(slot, history.len());
+        if !self.visual_reuse {
+            if exact.is_some() && cut < history.len() {
+                history.clear();
+            } else {
+                history.truncate(cut);
+            }
+        }
+        let visual = self.target.take_slot_visual_local(slot);
+        if exact.is_none() && !self.target.stateful() {
+            self.target.spill_kv(
+                self.kept.as_ref(),
+                slot,
+                &history[..cut.min(history.len())],
+                false,
+            );
+        }
+        if let Some(kept) = &mut self.kept {
+            let key = tessera_engine_hooks::match_key(
+                &history,
+                visual.as_ref().filter(|_| self.visual_reuse),
+            )
+            .unwrap_or_default();
+            match exact {
+                Some((snaps, drop, peak)) => kept.finish_exact_key(slot, key, snaps, (drop, peak)),
+                None => kept.finish_key(slot, key),
+            }
+        } else {
+            self.free.push(slot);
+        }
+        release_snaps(self.target, self.kept.as_mut(), slot);
+        visual
+    }
+}
+
 impl BatchMtp<'_> {
     pub(crate) fn has_paused(&self) -> bool {
         !self.paused_active.is_empty() || !self.paused_prefill.is_empty()
@@ -77,9 +122,8 @@ impl BatchMtp<'_> {
         } else if self.can_reuse() {
             let valid = mtp_valid.min(self.core.max_ctx);
             let cut = self.core.target.slot_visual_cut(slot, history.len());
-            history.truncate(cut);
             self.drafter
-                .spill_kv(self.core.kept.as_ref(), slot, &history, valid);
+                .spill_kv(self.core.kept.as_ref(), slot, &history[..cut], valid);
             history.truncate(valid);
             self.core.retire(slot, history, None)
         } else {

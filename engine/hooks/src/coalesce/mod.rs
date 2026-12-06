@@ -124,6 +124,7 @@ pub struct CoalesceCfg {
     pub exact: bool,
     pub stateful: bool,
     pub pregrow: bool,
+    visual_reuse: bool,
 }
 
 impl CoalesceCfg {
@@ -135,6 +136,7 @@ impl CoalesceCfg {
             exact,
             stateful,
             pregrow: true,
+            visual_reuse: false,
         }
     }
 
@@ -146,7 +148,14 @@ impl CoalesceCfg {
             exact,
             stateful,
             pregrow: true,
+            visual_reuse: false,
         }
+    }
+
+    /// Enables visual matches on drivers that retain visual keys.
+    pub fn with_visual_reuse(mut self, enabled: bool) -> Self {
+        self.visual_reuse = enabled;
+        self
     }
 
     /// Sets whether `pick_waiting` yields before destructive adoption to grow.
@@ -177,7 +186,12 @@ pub fn pick_waiting<S>(
         let plen = req.tokens.len();
         let vis = req.visual.is_some();
         let plain = !vis && req.reads.is_empty();
-        let reuse = allow_reuse && !vis;
+        let key = crate::match_key(
+            &req.tokens,
+            req.visual.as_ref().filter(|_| cfg.visual_reuse),
+        );
+        let reuse = allow_reuse && (!vis || (cfg.visual_reuse && key.is_some()));
+        let key = key.unwrap_or_else(|| req.tokens.iter().copied().map(u128::from).collect());
         let limit = if !reuse {
             0
         } else if cfg.drop > 0 {
@@ -196,9 +210,15 @@ pub fn pick_waiting<S>(
         };
         let can = cfg.can_coalesce && plain;
         let pool = k.totals().pool;
-        match place_coalesce(k, leaders, cuts, req, limit, (cfg, can, reuse), |extra| {
-            allow(pool, extra)
-        }) {
+        match place_coalesce(
+            k,
+            leaders,
+            cuts,
+            (req, &key),
+            limit,
+            (cfg, can, reuse),
+            |extra| allow(pool, extra),
+        ) {
             PlaceResult::Hold(slot, target) => {
                 let most = cuts.most;
                 add_cut(&mut cuts[slot as usize], target, most);
@@ -228,7 +248,7 @@ fn place_coalesce(
     kept: &mut Kept,
     leaders: &[CoalesceLeader<'_>],
     cuts: &CoalesceCuts,
-    req: &Request,
+    (req, key): (&Request, &[u128]),
     limit: usize,
     (cfg, can_coalesce, reuse): (CoalesceCfg, bool, bool),
     mut allow: impl FnMut(usize) -> bool,
@@ -242,7 +262,7 @@ fn place_coalesce(
         && kept.has_free_slot()
         && limit >= cuts.min + drop
     {
-        let fb = kept.best_exact_len(&req.tokens, limit, drop, cfg.exact);
+        let fb = kept.best_exact_len(key, limit, drop, cfg.exact);
         plan_coalesce(
             leaders,
             cuts,
@@ -280,18 +300,11 @@ fn place_coalesce(
     {
         return PlaceResult::Grow(need);
     }
-    let extra = kept.admit_need(&req.tokens, limit, drop);
+    let extra = kept.admit_key_need(key, limit, drop);
     if !allow(extra) {
         return PlaceResult::Full;
     }
-    let adopted = if cfg.drop > 0 {
-        kept.admit_mtp(&req.tokens, reuse, cfg.exact)
-    } else if cfg.exact {
-        kept.admit_exact_snap(&req.tokens, limit)
-    } else {
-        kept.admit(&req.tokens, limit)
-            .map(|(s, n)| ExactAdopt::plain(s, n))
-    };
+    let adopted = kept.admit_key(key, limit, (cfg.exact, drop));
     match adopted {
         Some(ad) => PlaceResult::Adopt(ad),
         None => PlaceResult::Full,
@@ -541,13 +554,7 @@ impl Kept {
     }
 
     /// Longest cached prefix currently available on free or indexed runs.
-    pub fn best_exact_len(
-        &mut self,
-        prompt: &[u32],
-        limit: usize,
-        drop: usize,
-        exact: bool,
-    ) -> usize {
+    fn best_exact_len(&mut self, prompt: &[u128], limit: usize, drop: usize, exact: bool) -> usize {
         if !exact {
             return self
                 .index
@@ -601,4 +608,19 @@ impl Kept {
             snaps: Vec::new(),
         })
     }
+}
+
+/// Launch row limit when `graph` uses sliding KV rings.
+pub fn ring_chunk(graph: &tessera_graph::Graph) -> usize {
+    let any = (0..graph.kept.len() as u32).any(|i| tessera_lower::sliding_ring(graph, i).is_some());
+    if !any {
+        return 0;
+    }
+    graph
+        .dims
+        .iter()
+        .find(|d| d.name == tessera_graph::DimName::Rows)
+        .map_or(tessera_lower::RING_CHUNK, |d| {
+            (d.size.max() as usize).min(tessera_lower::RING_CHUNK)
+        })
 }

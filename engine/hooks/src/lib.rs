@@ -24,6 +24,7 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+mod match_key;
 mod place;
 pub mod sample;
 #[cfg(test)]
@@ -44,6 +45,7 @@ pub use coalesce::{
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
+pub use match_key::match_key;
 pub use place::{
     Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
 };
