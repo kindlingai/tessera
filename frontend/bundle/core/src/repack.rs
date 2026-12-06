@@ -34,9 +34,9 @@ impl Repack {
         Self::named("mxfp8", [16, 256], 0)
     }
 
-    /// Repack body weights into MXFP8 with 32-element block alignment.
-    pub fn mxfp8_body() -> Option<Self> {
-        Self::named("mxfp8", [16, 32], 256)
+    /// Repack body weights into MX `form` with 32-wide blocks.
+    pub fn body(form: &str) -> Option<Self> {
+        Self::named(form, [16, 32], 256)
     }
 
     /// Repack into INT4_G32 with `fast_mm` and `fast_gemv` alignment.
@@ -198,10 +198,10 @@ fn is_head(path: &[PathSeg]) -> bool {
 
 fn weight_repack(form: &str) -> Result<Repack, Failure> {
     match form {
-        "mxfp8" => Repack::mxfp8_body().ok_or("mxfp8 weight form unavailable".into()),
+        "mxfp8" | "mxint8" => Repack::body(form).ok_or(format!("{form} form unavailable").into()),
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         other => {
-            Err(format!("unsupported --weight-dtype `{other}` (use mxfp8 or int4_g32)").into())
+            Err(format!("unsupported --weight-dtype `{other}` (mxfp8, mxint8, int4_g32)").into())
         }
     }
 }

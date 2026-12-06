@@ -6,7 +6,9 @@ use tessera_device::epilogue::{
 };
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
-use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
+use tessera_linear::io::{
+    epi_accepts, mx8_code, mx8_weight, push_epi_reads, weight_x_accepts, x_accepts,
+};
 use tessera_linear::{Epi, MmDims, match_cuda_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -143,6 +145,7 @@ fn dec_source(k: &CudaMxfp8Decode) -> Source {
         defs.extend(on.then_some((name, 1)));
     }
     defs.extend(k.evict.map(|v| ("MXD_EVICT", v as usize)));
+    defs.extend(mx8_code(k.form));
     defs.extend(
         (k.kind == DecKind::Wide && k.wide_warps != WIDE_WARPS)
             .then_some(("MXD_WIDE_WARPS", k.wide_warps)),
@@ -277,7 +280,7 @@ impl MmDims for DecSite {
 }
 
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
-    let s = match_matmul(tree, mat, "mxfp8", 256)?;
+    let s = match_matmul(tree, mat, mx8_weight, 256)?;
     (!has_blocking_knobs(tree, s.m)).then_some(())?;
     check_bounds(s.m, s.n, s.k)?;
     Some(DecSite(s))
