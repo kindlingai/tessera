@@ -179,18 +179,19 @@ fn metal_route_parity() {
         return;
     };
     let mut rng = Noise(0x2026_1206);
+    let rc = |r, w, k, bf16, bias, gates, scale, entry| (r, w, k, bf16, bias, gates, scale, entry);
     let cases = [
-        (
-            1usize,
-            256u64,
-            8u64,
+        rc(
+            1,
+            256,
+            8,
             false,
             Bias::None,
             Gates::Softmax,
-            1.0f32,
+            1.0,
             "metal_route_wave",
         ),
-        (
+        rc(
             4,
             256,
             8,
@@ -200,7 +201,7 @@ fn metal_route_parity() {
             1.0,
             "metal_route_wave",
         ),
-        (
+        rc(
             2,
             128,
             8,
@@ -210,7 +211,7 @@ fn metal_route_parity() {
             2.5,
             "metal_route_wave",
         ),
-        (
+        rc(
             2,
             256,
             8,
@@ -220,7 +221,7 @@ fn metal_route_parity() {
             1.0,
             "metal_route_wave_bf16",
         ),
-        (
+        rc(
             4,
             512,
             10,
@@ -230,7 +231,7 @@ fn metal_route_parity() {
             1.0,
             "metal_route_wave512",
         ),
-        (
+        rc(
             40,
             512,
             10,
@@ -240,7 +241,7 @@ fn metal_route_parity() {
             1.0,
             "metal_route_wave512",
         ),
-        (
+        rc(
             2,
             576,
             8,
@@ -250,7 +251,7 @@ fn metal_route_parity() {
             1.0,
             "metal_route_wide",
         ),
-        (
+        rc(
             2,
             576,
             8,

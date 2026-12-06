@@ -135,6 +135,77 @@ static inline void mr_shfl_max64(thread ulong &key, thread float &sc, ushort sta
     }
 }
 
+template <uint SLOTS>
+static inline void mr_strided_wave(
+    device const float *scores, device const uchar *bias,
+    device float *out_gates, device uint *out_ids,
+    float route_scale, uint width, uint k, uint first, uint whole,
+    uint has_bias, uint bias_bf16, uint route_mode, uint write_ids,
+    uint scores_bf16, uint out_bf16, uint add_bf16, uint unit_bf16,
+    ulong base, ulong out_base, uint lane) {
+    float neg_inf = mr_neg_inf();
+    float pos_inf = mr_pos_inf();
+    float reg_val[SLOTS];
+    bool lane_bad = false;
+    #pragma unroll
+    for (uint j = 0u; j < SLOTS; j++) {
+        uint idx = j * 32u + lane;
+        if (idx < width) {
+            float sc = mr_score_at(scores, base + idx, scores_bf16);
+            if (!(sc < pos_inf)) lane_bad = true;
+            reg_val[j] = (has_bias != 0u) ? mr_add_bias(sc, bias, idx, bias_bf16, add_bf16) : sc;
+        } else {
+            reg_val[j] = neg_inf;
+        }
+    }
+    if (route_mode == 3u && simd_any(lane_bad)) {
+        mr_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
+        return;
+    }
+    float my_sc = 0.0f, max_sc = neg_inf;
+    bool my_valid = false;
+    for (uint p = 0u; p < k; p++) {
+        float bv = neg_inf;
+        uint bi = 0xffffffffu;
+        #pragma unroll
+        for (uint j = 0u; j < SLOTS; j++) {
+            uint idx = j * 32u + lane;
+            float v = reg_val[j];
+            if (v > neg_inf && mr_better(v, idx, bv, bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        mr_wave_best(bv, bi);
+        bool valid = (bi < width);
+        if (valid && lane == (bi & 31u)) {
+            uint win_slot = bi >> 5u;
+            #pragma unroll
+            for (uint j = 0u; j < SLOTS; j++) {
+                if (j == win_slot) reg_val[j] = neg_inf;
+            }
+        }
+        if (route_mode != 0u) {
+            float wsc = !valid ? 0.0f : (has_bias == 0u) ? bv
+                : simd_shuffle(
+                    (lane == 0u) ? mr_score_at(scores, base + bi, scores_bf16) : 0.0f, 0u);
+            if ((valid || route_mode == 2u) && wsc > max_sc) max_sc = wsc;
+            if (lane == p) {
+                my_valid = valid;
+                my_sc = wsc;
+            }
+        }
+        if (lane == 0u && write_ids != 0u) {
+            out_ids[out_base + p] = valid ? (first + bi) : whole;
+        }
+    }
+    if (route_mode != 0u) {
+        mr_store_wave_gates(
+            out_gates, out_base, lane, k, my_sc, my_valid, max_sc,
+            route_scale, route_mode, unit_bf16, out_bf16);
+    }
+}
+
 template <bool EXT_BF16>
 static inline void mr_wave_body(
     device const float *scores, device const uchar *bias,
@@ -226,70 +297,10 @@ static inline void mr_wave_body(
         return;
     }
 
-    float reg_val[ROUTE_PER_LANE];
-    float reg_sc[ROUTE_PER_LANE];
-    bool lane_bad = false;
-    #pragma unroll
-    for (uint j = 0u; j < ROUTE_PER_LANE; j++) {
-        uint idx = j * 32u + lane;
-        if (idx < width) {
-            float sc = mr_score_at(scores, base + idx, scores_bf16);
-            if (!(sc < pos_inf)) lane_bad = true;
-            reg_sc[j] = sc;
-            reg_val[j] = (has_bias != 0u) ? mr_add_bias(sc, bias, idx, bias_bf16, add_bf16) : sc;
-        } else {
-            reg_sc[j] = 0.0f;
-            reg_val[j] = neg_inf;
-        }
-    }
-    if (route_mode == 3u && simd_any(lane_bad)) {
-        mr_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
-        return;
-    }
-    float my_sc = 0.0f, max_sc = neg_inf;
-    bool my_valid = false;
-    for (uint p = 0u; p < k; p++) {
-        float bv = neg_inf;
-        uint bi = 0xffffffffu;
-        #pragma unroll
-        for (uint j = 0u; j < ROUTE_PER_LANE; j++) {
-            float v = reg_val[j];
-            uint idx = j * 32u + lane;
-            if (v > neg_inf && mr_better(v, idx, bv, bi)) {
-                bv = v;
-                bi = idx;
-            }
-        }
-        mr_wave_best(bv, bi);
-        uint win_lane = bi & 31u;
-        uint win_slot = bi >> 5u;
-        float my_cand = 0.0f;
-        if (bi < width && lane == win_lane) {
-            #pragma unroll
-            for (uint j = 0u; j < ROUTE_PER_LANE; j++) {
-                if (j == win_slot) {
-                    my_cand = reg_sc[j];
-                    reg_val[j] = neg_inf;
-                }
-            }
-        }
-        float win_sc = simd_shuffle(my_cand, ushort(win_lane));
-        bool valid = (bi < width);
-        float sc_p = valid ? win_sc : 0.0f;
-        if ((valid || route_mode == 2u) && sc_p > max_sc) max_sc = sc_p;
-        if (lane == p) {
-            my_valid = valid;
-            my_sc = sc_p;
-        }
-        if (lane == 0u && write_ids != 0u) {
-            out_ids[out_base + p] = valid ? (first + bi) : whole;
-        }
-    }
-    if (route_mode != 0u) {
-        mr_store_wave_gates(
-            out_gates, out_base, lane, k, my_sc, my_valid, max_sc,
-            route_scale, route_mode, unit_bf16, out_bf16);
-    }
+    mr_strided_wave<ROUTE_PER_LANE>(
+        scores, bias, out_gates, out_ids, route_scale, width, k, first, whole,
+        has_bias, bias_bf16, route_mode, write_ids, scores_bf16, out_bf16,
+        add_bf16, unit_bf16, base, out_base, lane);
 }
 
 #define MR_PARAMS                                                                   \
@@ -421,69 +432,10 @@ kernel void metal_route_wave512(
 
     uint row = tg * ROUTE_WAVE512_WARPS + warp;
     if (row >= rows) return;
-    ulong base = ulong(row) * width;
-    ulong out_base = ulong(row) * k;
-    float reg_val[16];
-    bool lane_bad = false;
-    #pragma unroll
-    for (uint j = 0u; j < 16u; j++) {
-        uint idx = j * 32u + lane;
-        if (idx < width) {
-            float sc = mr_score_at(scores, base + idx, scores_bf16);
-            if (!(sc < pos_inf)) lane_bad = true;
-            reg_val[j] = (has_bias != 0u)
-                ? mr_add_bias(sc, bias, idx, bias_bf16, add_bf16)
-                : sc;
-        } else {
-            reg_val[j] = neg_inf;
-        }
-    }
-    if (route_mode == 3u && simd_any(lane_bad)) {
-        mr_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, out_bf16);
-        return;
-    }
-    float my_gate_sc = 0.0f, max_sc = neg_inf;
-    bool my_valid = false;
-    for (uint p = 0u; p < k; p++) {
-        float bv = neg_inf;
-        uint bi = 0xffffffffu;
-        #pragma unroll
-        for (uint j = 0u; j < 16u; j++) {
-            uint idx = j * 32u + lane;
-            float v = reg_val[j];
-            if (v > neg_inf && mr_better(v, idx, bv, bi)) {
-                bv = v;
-                bi = idx;
-            }
-        }
-        mr_wave_best(bv, bi);
-        bool valid = (bi < width);
-        if (valid && lane == (bi & 31u)) {
-            uint win_slot = bi >> 5u;
-            #pragma unroll
-            for (uint j = 0u; j < 16u; j++) {
-                if (j == win_slot) reg_val[j] = neg_inf;
-            }
-        }
-        if (route_mode != 0u) {
-            float wsc = !valid ? 0.0f : (has_bias == 0u) ? bv
-                : simd_shuffle(
-                    (lane == 0u) ? mr_score_at(scores, base + bi, scores_bf16) : 0.0f, 0u);
-            if ((valid || route_mode == 2u) && wsc > max_sc) max_sc = wsc;
-            if (lane == p) {
-                my_valid = valid;
-                my_gate_sc = wsc;
-            }
-        }
-        if (lane == 0u && write_ids != 0u) {
-            out_ids[out_base + p] = valid ? (first + bi) : whole;
-        }
-    }
-    if (route_mode != 0u) {
-        mr_store_wave_gates(
-            out_gates, out_base, lane, k, my_gate_sc, my_valid, max_sc,
-            route_scale, route_mode, unit_bf16, out_bf16);
-    }
+    mr_strided_wave<16u>(
+        scores, bias, out_gates, out_ids, route_scale, width, k, first, whole,
+        has_bias, bias_bf16, route_mode, write_ids, scores_bf16, out_bf16,
+        add_bf16, unit_bf16, ulong(row) * width, ulong(row) * k, lane);
 }
 
 template <bool EXT_BF16>
