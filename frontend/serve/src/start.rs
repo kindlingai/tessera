@@ -23,7 +23,7 @@ use tessera_tasks::api::{Info, SamplingDefaults};
 pub fn flags() -> String {
     let head = "[--host <addr>] [--port <n>] [--port-file <path>] [--max-model-len <tokens>] [--slots <n>] \
 [--max-batch-rows <n>] [--layers <n>] [--kv-dtype <f32|bf16|fp8|int4>] [--head-dtype <form>] [--dtype <spot>=<dtype>]... [--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]... [--overlay <spec>]... [--lora <spec>]... [--kv-cache-tokens <tokens>] [--kv-store <spec>]... [--kv-keep <system|sessions|all>] [--kv-system-after <n>] [--served-model-name <name>] [--default-reasoning-effort <effort>] [--default-thinking-budget <tokens>] [--sampling-defaults <model|greedy>]";
-    let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
+    let tail = "[--max-connections <n>] [--api-key <key>] [--cors-origin <origin>] [--reject-unknown-fields] [--require-favored] [--explain-lowering] [--require-fast-path] [--allow-weight-streaming] [--stage-weights] [--reads <cached|direct|mmap>] [--read-threads <n>] [--no-host-embed] [--trust-chat-template] [--attic] [--kernel-cache <dir|off>] \
 [--priority <n>] [--swap-quantum <x>] [--also <model and its flags>]...";
     format!("{head} {} {tail}", task::usage())
 }
@@ -83,8 +83,10 @@ pub struct Options {
     pub allow_weight_streaming: bool,
     /// Copy paged weights to VRAM ahead of their reader.
     pub stage_weights: bool,
-    /// Weight file read mode: cached or direct.
+    /// Weight file read mode: cached, direct or mmap.
     pub reads: Option<tessera_engine::Reads>,
+    /// Reader threads per weight file, overriding mount defaults.
+    pub read_threads: Option<usize>,
     /// Borrow GB10 display carveout from `atticd` or `dispramd`.
     pub attic: bool,
     /// Compiled kernel image cache directory, or `off`.
@@ -151,6 +153,7 @@ impl Default for Options {
             allow_weight_streaming: false,
             stage_weights: false,
             reads: None,
+            read_threads: None,
             attic: false,
             kernel_cache: None,
             max_connections: 64,
@@ -300,8 +303,12 @@ impl Options {
                 self.reads = Some(match value.as_str() {
                     "cached" => tessera_engine::Reads::Cached,
                     "direct" => tessera_engine::Reads::Direct,
+                    "mmap" => tessera_engine::Reads::Mmap,
                     _ => return None,
                 });
+            }
+            "--read-threads" => {
+                self.read_threads = Some(value.parse().ok().filter(|&n| n > 0)?);
             }
             "--kernel-cache" => {
                 if value.is_empty() {
@@ -625,6 +632,10 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     if let Some(reads) = options.reads {
         settings.reads = reads;
         tessera_frontend_settings::set_reads(reads);
+    }
+    if let Some(threads) = options.read_threads {
+        settings.read_threads = Some(threads);
+        tessera_frontend_settings::set_read_threads(Some(threads));
     }
     if options.attic && settings.attic.is_none() {
         settings.attic = Some(tessera_frontend_settings::attic_default());

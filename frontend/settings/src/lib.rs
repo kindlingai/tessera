@@ -103,8 +103,10 @@ struct Env {
     allow_weight_streaming: Option<bool>,
     /// `true` copies paged weights ahead of their reader.
     stage_weights: Option<bool>,
-    /// `cached` or `direct`.
+    /// `cached`, `direct` or `mmap`.
     reads: Option<String>,
+    /// Reader threads per weight file, overriding mount defaults.
+    read_threads: Option<usize>,
     /// Launches per profile report, or `dynamic`.
     profile: Option<String>,
     kernels: Option<PathBuf>,
@@ -236,6 +238,21 @@ pub fn set_reads(reads: Reads) {
     current.get_or_insert_with(|| parse(&[])).reads = reads;
 }
 
+/// Active reader thread cap, or `None` for mount defaults.
+pub fn read_threads() -> Option<usize> {
+    CURRENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.read_threads)
+}
+
+/// Overrides active reader thread cap from a serve flag.
+pub fn set_read_threads(threads: Option<usize>) {
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    current.get_or_insert_with(|| parse(&[])).read_threads = threads;
+}
+
 /// Reads deprecated env vars declared by `knob_table!` entries.
 fn legacy_knobs(set: &[(String, String)]) -> Vec<(String, u64)> {
     let mut out = Vec::new();
@@ -340,8 +357,11 @@ fn parse(knobs: &[(String, String)]) -> Settings {
     }
     if env.reads.is_some() {
         eprintln!(
-            "tesserax: warning: TESSERA_READS is deprecated; use --reads <cached|direct> or [serve] reads"
+            "tesserax: warning: TESSERA_READS is deprecated; use --reads <cached|direct|mmap> or [serve] reads"
         );
+    }
+    if env.read_threads == Some(0) {
+        panic!("TESSERA_READ_THREADS=0: want a positive integer");
     }
     // The update fills only the feature-gated fields.
     let mut settings = Settings {
@@ -356,6 +376,7 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         weight_streaming: env.allow_weight_streaming.unwrap_or(false),
         weight_staging: env.stage_weights.unwrap_or(false),
         reads: env.reads.map_or(Reads::Cached, |r| reads(&r)),
+        read_threads: env.read_threads,
         hub,
         temp: Some(std::env::temp_dir()),
         hf_token: token(&var, std::env::home_dir()),
@@ -423,7 +444,8 @@ fn reads(value: &str) -> Reads {
     match value {
         "cached" => Reads::Cached,
         "direct" => Reads::Direct,
-        _ => panic!("TESSERA_READS={value}: want cached or direct"),
+        "mmap" => Reads::Mmap,
+        _ => panic!("TESSERA_READS={value}: want cached, direct or mmap"),
     }
 }
 

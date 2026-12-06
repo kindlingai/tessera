@@ -284,5 +284,10 @@ fn sampling_defaults_flag() {
     assert_eq!(o.reads, Some(tessera_engine::Reads::Direct));
     assert!(o.flag("--reads", "cached".into()).is_some());
     assert_eq!(o.reads, Some(tessera_engine::Reads::Cached));
+    assert!(o.flag("--reads", "mmap".into()).is_some());
+    assert_eq!(o.reads, Some(tessera_engine::Reads::Mmap));
     assert!(o.flag("--reads", "bogus".into()).is_none());
+    assert!(o.flag("--read-threads", "8".into()).is_some());
+    assert_eq!(o.read_threads, Some(8));
+    assert!(o.flag("--read-threads", "0".into()).is_none());
 }
