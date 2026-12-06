@@ -286,6 +286,9 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@v4
+        with:
+          # merged-lint.sh diffs a pull request against its base.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       # rustc needs a C toolchain to link build scripts.
       - if: runner.environment == 'self-hosted'
         run: command -v cc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends build-essential; }
@@ -337,6 +340,8 @@ jobs:
           (matrix.features == 'rocm' && !contains(fromJSON(needs.changes.outputs.features_legs || '[]'), 'cuda'))
         env:
           LINT_FEAT: ${{ matrix.features == 'cuda' && contains(fromJSON(needs.changes.outputs.features_legs || '[]'), 'rocm') && 'cuda,rocm' || matrix.features }}
+          # The pull request merge commit: its first parent is the base.
+          MERGED_LINT_DIFF: HEAD^1 HEAD
         run: |
           cargo run -q -p tessera-publish -- --lint
           tools/scripts/merged-lint.sh "$LINT_FEAT"
