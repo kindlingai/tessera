@@ -3,7 +3,9 @@
 
 using namespace metal;
 
-constant constexpr uint MHCP_THREADS = 256u;
+#ifndef MHCP_THREADS
+#define MHCP_THREADS 256u
+#endif
 constant constexpr uint MHCP_WARPS = MHCP_THREADS >> 5u;
 
 static inline float mhcp_sigmoid(float x) {

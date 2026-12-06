@@ -3,9 +3,9 @@
 mod argmax;
 mod attn_res;
 mod batched;
-mod hc_post;
+mod hc_post_metal;
 mod neighbours;
-mod norm_gate;
+mod norm_gate_metal;
 mod rope;
 
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};

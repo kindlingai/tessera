@@ -4,15 +4,39 @@ use crate::form_bf16;
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
-    load_key,
+    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree, load_key,
+    plan_target,
 };
 
-const SOURCE: &str = include_str!("hc_post.metal");
 const THREADS: usize = 256;
 const NORM_SMEM: usize = 32;
 const MAX_HC: usize = 16;
 const LACKS: &[Backend] = Backend::Metal.others();
+
+mod base {
+    use tessera_lower::{Draft, T, Tree};
+
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            threads: MHCP_THREADS = 256;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["threads"]
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        super::propose_gated(tree, at, port).map(Ok)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "hc_post_metal.metal",
+    base = base,
+    rule = "metal_hc_post_gated",
+}
 
 fn is_f32(f: &dyn Stored) -> bool {
     f.name() == F32_FORM.name()
@@ -184,15 +208,16 @@ fn find_post(tree: &Tree, at: T) -> Option<PostSite> {
     accepts = is_f32(form),
     emits = is_f32(form),
     needs = Needs::metal(THREADS, 0),
-    source = Source::metal(SOURCE, "mhcp_post_gated"),
+    source = PORT.source(self.tune, "mhcp_post_gated"),
     launches = gated_launches,
     load = gated_load,
-    load_key = load_key((self.rows, self.hc, self.hidden)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.tune)),
 )]
 struct MetalHcPostGated {
     rows: usize,
     hc: usize,
     hidden: usize,
+    tune: base::Tune,
 }
 
 fn gated_items(rows: usize, hidden: usize) -> usize {
@@ -258,10 +283,10 @@ fn gated_load(k: &MetalHcPostGated, _: usize) -> Option<Load> {
     emits = is_f32(form),
     emits_at = is_f32(form),
     needs = Needs::metal(THREADS, NORM_SMEM),
-    source = Source::metal(SOURCE, if self.gated { "mhcp_post_norm_gated" } else { "mhcp_post_norm_plain" }),
+    source = PORT.source(self.tune, if self.gated { "mhcp_post_norm_gated" } else { "mhcp_post_norm_plain" }),
     launches = pn_launches,
     load = pn_load,
-    load_key = load_key((self.rows, self.hc, self.hidden, self.gated, self.gain_bf16)),
+    load_key = load_key((self.rows, self.hc, self.hidden, self.gated, self.gain_bf16, self.tune)),
 )]
 struct MetalHcPostNorm {
     rows: usize,
@@ -270,6 +295,7 @@ struct MetalHcPostNorm {
     eps: f32,
     gated: bool,
     gain_bf16: bool,
+    tune: base::Tune,
 }
 
 fn pn_accepts(k: &MetalHcPostNorm, i: usize, f: &dyn Stored) -> bool {
@@ -335,7 +361,7 @@ fn gain_shape_ok(shape: &[usize], hc: usize, hidden: usize) -> bool {
     trimmed == [hc * hidden] || trimmed == [hc, hidden]
 }
 
-fn propose_gated(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose_gated(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let site = find_post(tree, at)?;
     let (y2, gate) = site.gated?;
     let items = site.rows.checked_mul(if site.hidden.is_multiple_of(8) {
@@ -348,6 +374,7 @@ fn propose_gated(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: site.rows,
         hc: site.hc,
         hidden: site.hidden,
+        tune: port.tune(&tree.knobs, &plan_target(tree, site.rows)),
     };
     Some(vec![Draft::new(
         k,
@@ -423,6 +450,7 @@ fn propose_post_norm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             eps,
             gated,
             gain_bf16: g_bf16,
+            tune: PORT.tune(&tree.knobs, &plan_target(tree, site.rows)),
         };
         return Some(vec![
             Draft::new(k, reads, site.total).also(post_id, site.total),
@@ -435,12 +463,6 @@ fn why(_: &Tree, _: T) -> Option<String> {
     None
 }
 
-tessera_lower::rule!(
-    "metal_hc_post_gated",
-    propose_gated,
-    why = why,
-    lacks = LACKS
-);
 tessera_lower::rule!(
     "metal_hc_post_norm",
     propose_post_norm,

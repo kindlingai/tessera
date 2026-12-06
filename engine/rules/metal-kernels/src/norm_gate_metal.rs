@@ -4,14 +4,37 @@ use crate::form_bf16;
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
-    load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree, load_key,
+    plan_target,
 };
 
-const SOURCE: &str = include_str!("norm_gate.metal");
 const LANES: usize = 32;
 const SMALL_ROWS: usize = 256;
-const LACKS: &[Backend] = Backend::Metal.others();
+
+mod base {
+    use tessera_lower::{Draft, T, Tree};
+
+    tessera_lower::kernel_base! {
+        abstract {}
+        concrete {
+            lanes: MNG_LANES = 32;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["lanes"]
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        super::propose(tree, at, port).map(Ok)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "norm_gate_metal.metal",
+    base = base,
+    rule = "metal_norm_gate",
+}
 
 fn peel_view(tree: &Tree, mut id: T, len: usize) -> T {
     while let Term::Op(Op::View(View::Reshape(_))) = tree.node(id).term {
@@ -35,10 +58,10 @@ fn peel_view(tree: &Tree, mut id: T, len: usize) -> T {
     accepts = ng_accepts,
     emits = form.name() == F32_FORM.name(),
     needs = Needs::metal(self.simds * LANES, 0),
-    source = Source::metal(SOURCE, if self.simds == 1 { "mng_w1" } else { "mng_w4" }),
+    source = PORT.source(self.tune, if self.simds == 1 { "mng_w1" } else { "mng_w4" }),
     launches = ng_launches,
     load = ng_load,
-    load_key = load_key((self.rows, self.width, self.simds, self.silu, self.w_bf16)),
+    load_key = load_key((self.rows, self.width, self.simds, self.silu, self.w_bf16, self.tune)),
 )]
 struct MetalNormGate {
     rows: usize,
@@ -47,6 +70,7 @@ struct MetalNormGate {
     eps: f32,
     silu: bool,
     w_bf16: bool,
+    tune: base::Tune,
 }
 
 fn ng_accepts(k: &MetalNormGate, i: usize, f: &dyn Stored) -> bool {
@@ -97,7 +121,7 @@ fn ng_load(k: &MetalNormGate, _: usize) -> Option<Load> {
     })
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let mul = tree.node(at);
     let [a, b] = mul.args[..] else { return None };
     if mul.term != Term::Stage(Stage::Mul) || a == b || mul.form.name() != F32_FORM.name() {
@@ -162,14 +186,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             eps,
             silu,
             w_bf16,
+            tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
         };
         return Some(vec![Draft::new(k, [x, w, z], len)]);
     }
     None
 }
-
-fn why(_: &Tree, _: T) -> Option<String> {
-    None
-}
-
-tessera_lower::rule!("metal_norm_gate", propose, why = why, lacks = LACKS);

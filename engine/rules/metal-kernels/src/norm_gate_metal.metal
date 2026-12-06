@@ -3,6 +3,10 @@
 
 using namespace metal;
 
+#ifndef MNG_LANES
+#define MNG_LANES 32u
+#endif
+
 static inline float4 mng_load_w4(device const uchar *w, uint col, bool bf16) {
     if (bf16) {
         ushort4 u = *(device const ushort4 *)((device const ushort *)w + col);
@@ -34,7 +38,7 @@ static inline void mng_body(
     bool silu = (flags & 1u) != 0u;
     bool w_bf16 = (flags & 2u) != 0u;
 
-    if (width == 128u) {
+    if (width == MNG_LANES * 4u) {
         uint col = lane << 2u;
         float4 xv = *(device const float4 *)(x + base + col);
         float4 zv = *(device const float4 *)(z + base + col);
@@ -57,7 +61,7 @@ static inline void mng_body(
     }
 
     float ss = 0.0f;
-    for (uint col = lane << 2u; col < width; col += 128u) {
+    for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
         float4 xv = *(device const float4 *)(x + base + col);
         ss += dot(xv, xv);
     }
@@ -68,13 +72,13 @@ static inline void mng_body(
         inv = rsqrt(mean_sq);
     } else {
         float am = 0.0f;
-        for (uint col = lane << 2u; col < width; col += 128u) {
+        for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
             am = max(am, mng_absmax4(*(device const float4 *)(x + base + col)));
         }
         float amax = simd_max(am);
         if (amax > 0.0f && isfinite(amax)) {
             float ss2 = 0.0f;
-            for (uint col = lane << 2u; col < width; col += 128u) {
+            for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
                 float4 xv = *(device const float4 *)(x + base + col) / amax;
                 ss2 += dot(xv, xv);
             }
@@ -84,7 +88,7 @@ static inline void mng_body(
             inv = rsqrt(mean_sq);
         }
     }
-    for (uint col = lane << 2u; col < width; col += 128u) {
+    for (uint col = lane << 2u; col < width; col += MNG_LANES * 4u) {
         float4 xv = *(device const float4 *)(x + base + col);
         if (pre != 0.0f) xv /= pre;
         float4 zv = *(device const float4 *)(z + base + col);
