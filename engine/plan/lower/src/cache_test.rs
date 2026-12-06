@@ -148,4 +148,8 @@ fn assign_skips_multirank_live() {
     selected.ranks = 6;
     let ranked = assign(&selected, &order);
     assert!(ranked.layer_live.is_empty());
+    assert_eq!(
+        crate::assign::scratch_bytes(&selected, &order),
+        ranked.scratch()
+    );
 }
