@@ -21,6 +21,8 @@ const TC_THREADS: usize = 128;
 const MM_TC_THREADS: usize = 256;
 const MAX_HC: usize = 8;
 const TC_MIN_M: usize = 17;
+/// Max rows using BF16 activations in HyperConn mix.
+const A16_MAX_M: usize = 32;
 
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 128;
 pub(crate) const MAX_N: usize = (u32::MAX as usize) - 64;
@@ -81,6 +83,8 @@ enum ExecMode {
     M16,
     Tc,
     Hc4Tc,
+    /// `Hc4Tc` with BF16 activations: the weights widen exactly.
+    Hc4Bf16,
     Hc4128Tc,
     Mm128Tc,
 }
@@ -93,6 +97,8 @@ impl ExecMode {
             Self::M4
         } else if !hc_mix && m <= 16 {
             Self::M8
+        } else if allow_tc && hc_mix && hc == 4 && m <= A16_MAX_M {
+            Self::Hc4Bf16
         } else if allow_tc && hc_mix && hc == 4 && m >= m128_min_rows {
             Self::Hc4128Tc
         } else if allow_tc && hc_mix && hc == 4 {
@@ -110,7 +116,7 @@ impl ExecMode {
 
     fn threads(self, hc_mix: bool) -> usize {
         match self {
-            Self::Hc4Tc | Self::Hc4128Tc | Self::Mm128Tc => MM_TC_THREADS,
+            Self::Hc4Tc | Self::Hc4Bf16 | Self::Hc4128Tc | Self::Mm128Tc => MM_TC_THREADS,
             Self::Tc if !hc_mix => MM_TC_THREADS,
             Self::Tc => TC_THREADS,
             Self::M16 => M16_THREADS,
@@ -124,6 +130,7 @@ impl ExecMode {
             (Self::M16, true) => 11_232,
             (Self::M16, false) => 8_032,
             (Self::Hc4Tc, _) | (Self::Tc, false) => 38_144,
+            (Self::Hc4Bf16, _) => 38_208,
             (Self::Hc4128Tc | Self::Mm128Tc, _) => 47_360,
             (Self::Tc, true) => 44_928,
         }
@@ -136,6 +143,7 @@ impl ExecMode {
             (Self::M8, true) => "mk_hc_m8",
             (Self::M16, true) => "mk_hc_m16",
             (Self::Hc4Tc, _) => "mk_hc4_tc",
+            (Self::Hc4Bf16, _) => "mk_hc4_bf16_tc",
             (Self::Hc4128Tc, _) => "mk_hc4_128_tc",
             (Self::Tc, true) => "mk_hc_tc",
             (Self::M1, false) => "mk_mm_m1",
@@ -148,52 +156,22 @@ impl ExecMode {
     }
 
     fn grid(self, m: usize, out_cols: usize, hc_mix: bool) -> Shape {
-        match self {
-            Self::M1 => Shape::Grid {
-                across: out_cols.div_ceil(STR_WARPS),
-                down: m,
-                threads: STR_THREADS,
-            },
-            Self::M4 => Shape::Grid {
-                across: out_cols.div_ceil(STR_WARPS),
-                down: m.div_ceil(4),
-                threads: STR_THREADS,
-            },
-            Self::M8 => Shape::Grid {
-                across: out_cols.div_ceil(STR_WARPS),
-                down: m.div_ceil(8),
-                threads: STR_THREADS,
-            },
-            Self::M16 => Shape::Grid {
-                across: out_cols.div_ceil(16),
-                down: m.div_ceil(16),
-                threads: M16_THREADS,
-            },
-            Self::Hc4Tc => Shape::Grid {
-                across: out_cols.div_ceil(32),
-                down: m.div_ceil(64),
-                threads: MM_TC_THREADS,
-            },
-            Self::Hc4128Tc => Shape::Grid {
-                across: out_cols.div_ceil(32),
-                down: m.div_ceil(128),
-                threads: MM_TC_THREADS,
-            },
-            Self::Mm128Tc => Shape::Grid {
-                across: out_cols.div_ceil(128),
-                down: m.div_ceil(128),
-                threads: MM_TC_THREADS,
-            },
-            Self::Tc if hc_mix => Shape::Grid {
-                across: out_cols.div_ceil(64),
-                down: m.div_ceil(64),
-                threads: TC_THREADS,
-            },
-            Self::Tc => Shape::Grid {
-                across: out_cols.div_ceil(128),
-                down: m.div_ceil(64),
-                threads: MM_TC_THREADS,
-            },
+        let (n_tile, m_tile) = match self {
+            Self::M1 => (STR_WARPS, 1),
+            Self::M4 => (STR_WARPS, 4),
+            Self::M8 => (STR_WARPS, 8),
+            Self::M16 => (16, 16),
+            Self::Hc4Bf16 => (32, 32),
+            Self::Hc4Tc => (32, 64),
+            Self::Hc4128Tc => (32, 128),
+            Self::Mm128Tc => (128, 128),
+            Self::Tc if hc_mix => (64, 64),
+            Self::Tc => (128, 64),
+        };
+        Shape::Grid {
+            across: out_cols.div_ceil(n_tile),
+            down: m.div_ceil(m_tile),
+            threads: self.threads(hc_mix),
         }
     }
 }
@@ -296,46 +274,32 @@ fn shared_load(
     else {
         return None;
     };
+    let tc_ops = |flops: usize, bf16: bool| {
+        let f = (flops / threads) as f64;
+        Ops {
+            bf16_flops: if bf16 { f } else { 0.0 },
+            fp8_flops: if bf16 { 0.0 } else { f },
+            loads: 1.0,
+            width: 16.0,
+            fresh: 1.0,
+            ..Ops::default()
+        }
+    };
     let (trips, trip) = match mode {
-        ExecMode::Hc4128Tc | ExecMode::Mm128Tc => (
-            k.div_ceil(64) as f64,
-            Ops {
-                fp8_flops: (2 * 128 * 128 * 64 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-        ),
-        ExecMode::Hc4Tc | ExecMode::Tc if !hc_mix || mode == ExecMode::Hc4Tc => (
-            k.div_ceil(64) as f64,
-            Ops {
-                fp8_flops: (2 * 64 * 128 * 64 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-        ),
+        ExecMode::Hc4128Tc | ExecMode::Mm128Tc => {
+            (k.div_ceil(64) as f64, tc_ops(2 * 128 * 128 * 64, false))
+        }
+        ExecMode::Hc4Bf16 => (k.div_ceil(64) as f64, tc_ops(2 * 32 * 128 * 64, true)),
+        ExecMode::Hc4Tc | ExecMode::Tc if !hc_mix || mode == ExecMode::Hc4Tc => {
+            (k.div_ceil(64) as f64, tc_ops(2 * 64 * 128 * 64, false))
+        }
         ExecMode::Tc => (
             (hc * k.div_ceil(128)) as f64,
-            Ops {
-                fp8_flops: (2 * 64 * 64 * 128 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
+            tc_ops(2 * 64 * 64 * 128, false),
         ),
         ExecMode::M16 => (
             (hc * k.div_ceil(128)) as f64,
-            Ops {
-                fp8_flops: (2 * 16 * 16 * 128 / threads) as f64,
-                loads: 1.0,
-                width: 16.0,
-                fresh: 1.0,
-                ..Ops::default()
-            },
+            tc_ops(2 * 16 * 16 * 128, false),
         ),
         _ => (
             (hc as f64) * (k as f64 / 512.0).max(1.0),

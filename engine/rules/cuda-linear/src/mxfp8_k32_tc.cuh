@@ -409,7 +409,52 @@ TESSERA_FN void mk_mma_mx8_fast(
     }
 }
 
-#else
+#endif
+
+TESSERA_FN u32 mk_bf16_pair(float a, float b) {
+    return mma::f32x2_to_bf16x2(a, b);
+}
+
+// Widens an E4M3 pair to BF16 exactly.
+TESSERA_FN u32 mk_e4m3x2_bf16(u16 q) {
+    u32 h = mma::e4m3x2_to_f16x2(q);
+    return mk_bf16_pair(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
+}
+
+template <bool BF16>
+TESSERA_FN void mk_load_w_k32(
+    const u32 (&sw)[128][28], const u8 (&w_ph)[128], u32 bk, u32 n_base, u32 ni, u32 g, u32 t,
+    u32 (&b0)[2], u32 (&b1)[2], u32& eb0, u32& eb1) {
+    u32 rn = n_base + (ni << 3u) + g;
+    const u8* swb = reinterpret_cast<const u8*>(sw[rn]);
+    u32 qb = u32(w_ph[rn]) + bk * 33u + 1u + (t << 1u);
+    auto cvt = [](u16 q) -> u32 {
+        if constexpr (BF16) return mk_e4m3x2_bf16(q);
+        else return mma::e4m3x2_to_f16x2(q);
+    };
+    b0[0] = cvt(mk_smem_u16(swb, qb));
+    b0[1] = cvt(mk_smem_u16(swb, qb + 8u));
+    b1[0] = cvt(mk_smem_u16(swb, qb + 16u));
+    b1[1] = cvt(mk_smem_u16(swb, qb + 24u));
+    u32 rn0 = n_base + (ni << 3u) + (t << 1u);
+    eb0 = reinterpret_cast<const u8*>(sw[rn0])[u32(w_ph[rn0]) + bk * 33u];
+    eb1 = reinterpret_cast<const u8*>(sw[rn0 + 1u])[u32(w_ph[rn0 + 1u]) + bk * 33u];
+}
+
+template <u32 BM, u32 SX_W>
+TESSERA_FN void mk_load_a_k32(
+    const u32 (&sx)[BM][SX_W], u32 rm0, u32 rm1, u32 xk, u32 t, u32 (&a0)[4], u32 (&a1)[4]) {
+    a0[0] = sx[rm0][xk + t];
+    a0[1] = sx[rm1][xk + t];
+    a0[2] = sx[rm0][xk + t + 4u];
+    a0[3] = sx[rm1][xk + t + 4u];
+    a1[0] = sx[rm0][xk + 8u + t];
+    a1[1] = sx[rm1][xk + 8u + t];
+    a1[2] = sx[rm0][xk + 12u + t];
+    a1[3] = sx[rm1][xk + 12u + t];
+}
+
+#if !MK_BLACKWELL
 
 template <u32 BM, u32 WM>
 TESSERA_FN void mk_mma_f16_fast(
@@ -426,33 +471,14 @@ TESSERA_FN void mk_mma_f16_fast(
         u32 xk = bk << 4u;
 #pragma unroll
         for (u32 ni = 0u; ni < 2u; ni++) {
-            u32 rn = n_base + (ni << 3u) + g;
-            const u8* swb = reinterpret_cast<const u8*>(sw[rn]);
-            u32 qb = u32(w_ph[rn]) + bk * 33u + 1u + (t << 1u);
-            u32 b0[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 8u)),
-            };
-            u32 b1[2] = {
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 16u)),
-                mma::e4m3x2_to_f16x2(mk_smem_u16(swb, qb + 24u)),
-            };
-            u32 rn0 = n_base + (ni << 3u) + (t << 1u);
-            u32 rn1 = rn0 + 1u;
-            float sb0 = lu_e8m0(reinterpret_cast<const u8*>(sw[rn0])[u32(w_ph[rn0]) + bk * 33u]);
-            float sb1 = lu_e8m0(reinterpret_cast<const u8*>(sw[rn1])[u32(w_ph[rn1]) + bk * 33u]);
+            u32 b0[2], b1[2], eb0, eb1;
+            mk_load_w_k32<false>(sw, w_ph, bk, n_base, ni, g, t, b0, b1, eb0, eb1);
+            float sb0 = lu_e8m0(eb0), sb1 = lu_e8m0(eb1);
 #pragma unroll
             for (u32 mi = 0u; mi < WM; mi++) {
-                u32 rm0 = (mi << 4u) + g;
-                u32 rm1 = rm0 + 8u;
-                u32 a0[4] = {
-                    sx[rm0][xk + t], sx[rm1][xk + t],
-                    sx[rm0][xk + t + 4u], sx[rm1][xk + t + 4u],
-                };
-                u32 a1[4] = {
-                    sx[rm0][xk + 8u + t], sx[rm1][xk + 8u + t],
-                    sx[rm0][xk + 12u + t], sx[rm1][xk + 12u + t],
-                };
+                u32 rm0 = (mi << 4u) + g, rm1 = rm0 + 8u;
+                u32 a0[4], a1[4];
+                mk_load_a_k32(sx, rm0, rm1, xk, t, a0, a1);
                 float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 mma::mma_m16n8k16(p, a0, b0);
                 mma::mma_m16n8k16(p, a1, b1);
@@ -468,6 +494,127 @@ TESSERA_FN void mk_mma_f16_fast(
 }
 
 #endif
+
+// BF16 activations with exact widened E4M3 weights.
+union alignas(16) MkBf16Smem {
+    struct {
+        u32 sx[32][36];
+        u32 sl[32][36];
+        u32 sw[2][128][28];
+        u8 w_ph[2][128];
+        signed char sxe[32][2];
+    } k;
+    float out[32][132];
+};
+
+// Splits normalized f32 values into BF16 hi/lo pairs.
+TESSERA_FN void mk_split4(float4 v, u32& h0, u32& h1, u32& l0, u32& l1) {
+    h0 = mk_bf16_pair(v.x, v.y), h1 = mk_bf16_pair(v.z, v.w);
+    float2 a = make_float2(__uint_as_float(h0 << 16u), __uint_as_float(h0 & 0xFFFF0000u));
+    float2 b = make_float2(__uint_as_float(h1 << 16u), __uint_as_float(h1 & 0xFFFF0000u));
+    l0 = mk_bf16_pair(isfinite(a.x) ? v.x - a.x : 0.0f, isfinite(a.y) ? v.y - a.y : 0.0f);
+    l1 = mk_bf16_pair(isfinite(b.x) ? v.z - b.x : 0.0f, isfinite(b.y) ? v.w - b.y : 0.0f);
+}
+
+// Stages two 32-column x blocks with power-of-two scale.
+TESSERA_FN void mk_stage_x_bf16(
+    u32 (&sx)[32][36], u32 (&sl)[32][36], signed char (&sxe)[32][2], const u8* x, u32 m, u32 r0,
+    u32 k, u32 b0, u32 nb, bool x_bf16, u32 tid) {
+    u32 r = tid >> 3u, bk = (tid >> 2u) & 1u, sub = tid & 3u;
+    u32 dst = (bk << 4u) + (sub << 2u);
+    u32 col = ((b0 + bk) << 5u) + (sub << 3u);
+    float4 v0, v1;
+    float am;
+    u32 nan_f;
+    bool ok = mk_load_grp(x, (bk < nb) ? m : 0u, r0, r, k, col, x_bf16, v0, v1, am, nan_f);
+    int ea = 0;
+    float inv = 1.0f;
+    if (ok && am > 0.0f && isfinite(am)) {
+        ea = int(__float_as_uint(am) >> 23u) - 127;
+        if (ea < -126) ea = -126;
+        if (ea > 126) ea = 126;
+        inv = __uint_as_float(u32(127 - ea) << 23u);
+    }
+    v0 = make_float4(v0.x * inv, v0.y * inv, v0.z * inv, v0.w * inv);
+    v1 = make_float4(v1.x * inv, v1.y * inv, v1.z * inv, v1.w * inv);
+    uint4 hi = make_uint4(0u, 0u, 0u, 0u), lo = hi;
+    if (x_bf16) {
+        hi = make_uint4(mk_bf16_pair(v0.x, v0.y), mk_bf16_pair(v0.z, v0.w),
+                        mk_bf16_pair(v1.x, v1.y), mk_bf16_pair(v1.z, v1.w));
+    } else {
+        mk_split4(v0, hi.x, hi.y, lo.x, lo.y);
+        mk_split4(v1, hi.z, hi.w, lo.z, lo.w);
+    }
+    *reinterpret_cast<uint4*>(&sx[r][dst]) = hi;
+    if (!x_bf16) *reinterpret_cast<uint4*>(&sl[r][dst]) = lo;
+    if (sub == 0u) sxe[r][bk] = static_cast<signed char>(ea);
+}
+
+TESSERA_FN float mk_scale_ab(float p, int ea, u32 eb) {
+    if (eb == 0xFFu) return p * lu_e8m0(0xFFu);
+    int s = int(eb) + ea;
+    if (s < 0) return (p * lu_e8m0(u32(s + 127))) * lu_e8m0(0u);
+    if (s > 254) return (p * lu_e8m0(u32(s - 127))) * lu_e8m0(254u);
+    return p * lu_e8m0(u32(s));
+}
+
+TESSERA_FN void mk_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // No BF16 MMA before sm_80: the planner keeps these off.
+    __trap();
+#else
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+// Runs BF16 MMA per block, then applies combined scale.
+template <u32 WM>
+TESSERA_FN void mk_mma_bf16_fast(
+    const u32 (&sx)[32][36], const u32 (&sl)[32][36], const signed char (&sxe)[32][2],
+    const u32 (&sw)[128][28], const u8 (&w_ph)[128], u32 nb, u32 n_base, u32 g, u32 t, bool split,
+    float (&acc)[WM][2][4]) {
+    for (u32 bk = 0u; bk < nb; bk++) {
+        u32 xk = bk << 4u;
+#pragma unroll
+        for (u32 ni = 0u; ni < 2u; ni++) {
+            u32 b0[2], b1[2], eb0, eb1;
+            mk_load_w_k32<true>(sw, w_ph, bk, n_base, ni, g, t, b0, b1, eb0, eb1);
+#pragma unroll
+            for (u32 mi = 0u; mi < WM; mi++) {
+                u32 rm0 = (mi << 4u) + g, rm1 = rm0 + 8u;
+                u32 a0[4], a1[4];
+                mk_load_a_k32(sx, rm0, rm1, xk, t, a0, a1);
+                float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                mk_mma_bf16(p, a0, b0);
+                mk_mma_bf16(p, a1, b1);
+                if (split) {
+                    u32 c0[4], c1[4];
+                    mk_load_a_k32(sl, rm0, rm1, xk, t, c0, c1);
+                    mk_mma_bf16(p, c0, b0);
+                    mk_mma_bf16(p, c1, b1);
+                }
+                int ea0 = int(sxe[rm0][bk]), ea1 = int(sxe[rm1][bk]);
+                acc[mi][ni][0] += mk_scale_ab(p[0], ea0, eb0);
+                acc[mi][ni][1] += mk_scale_ab(p[1], ea0, eb1);
+                acc[mi][ni][2] += mk_scale_ab(p[2], ea1, eb0);
+                acc[mi][ni][3] += mk_scale_ab(p[3], ea1, eb1);
+            }
+        }
+    }
+}
+
+template <bool A16, u32 BM>
+struct MkSmemOf {
+    using T = MkFastSmem<BM>;
+};
+
+template <>
+struct MkSmemOf<true, 32u> {
+    using T = MkBf16Smem;
+};
 
 template <bool HC4>
 TESSERA_FN void mk_stage_fast(
@@ -523,7 +670,7 @@ TESSERA_FN void mk_stage_fast(
     matmul::cp_commit();
 }
 
-template <bool HC4, u32 BM>
+template <bool HC4, u32 BM, bool A16 = false>
 TESSERA_FN void mk_tc_fast(
     const u8* __restrict__ x,
     const u8* __restrict__ w,
@@ -567,13 +714,15 @@ TESSERA_FN void mk_tc_fast(
         for (u32 ni = 0u; ni < 2u; ni++)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
-    __shared__ MkFastSmem<BM> sm;
+    __shared__ typename MkSmemOf<A16, BM>::T sm;
     u32 nchunks = (nblk + 1u) >> 1u;
     u32 st = 0u;
     mk_stage_fast<HC4>(sm.k.sw[0], sm.k.w_ph[0], w, n0, out_cols, row_bytes, w_total, 0u,
                        min(2u, nblk), tid);
 #if MK_BLACKWELL
-    mk_quant_fast<BM>(sm.k.sx[0], sm.k.sxs[0], x, m, r0, k, 0u, min(2u, nblk), x_bf16, tid);
+    if constexpr (!A16) {
+        mk_quant_fast<BM>(sm.k.sx[0], sm.k.sxs[0], x, m, r0, k, 0u, min(2u, nblk), x_bf16, tid);
+    }
 #endif
 
     for (u32 ch = 0u; ch < nchunks; ch++) {
@@ -585,33 +734,44 @@ TESSERA_FN void mk_tc_fast(
             mk_stage_fast<HC4>(sm.k.sw[st ^ 1u], sm.k.w_ph[st ^ 1u], w, n0, out_cols, row_bytes,
                                w_total, b0 + 2u, nxt_nb, tid);
         }
+        if constexpr (A16) {
+            mk_stage_x_bf16(sm.k.sx, sm.k.sl, sm.k.sxe, x, m, r0, k, b0, nb, x_bf16, tid);
+        } else {
 #if !MK_BLACKWELL
-        mk_quant_tile<BM, 34u, 2u, 256u>(sm.k.sx, sm.k.sxs, x, m, r0, k, b0, 0u, nb, x_bf16, tid);
+            mk_quant_tile<BM, 34u, 2u, 256u>(sm.k.sx, sm.k.sxs, x, m, r0, k, b0, 0u, nb, x_bf16, tid);
 #endif
+        }
         if (has_next) matmul::cp_wait1();
         else matmul::cp_wait0();
         prim::block_sync();
+        if constexpr (A16) {
+            mk_mma_bf16_fast<WM>(sm.k.sx, sm.k.sl, sm.k.sxe, sm.k.sw[st], sm.k.w_ph[st], nb, n_base,
+                                 g, t, !x_bf16, acc);
+        } else {
 #if MK_BLACKWELL
-        mk_mma_mx8_fast<BM, WM>(sm.k.sx[st], sm.k.sxs[st], sm.k.sw[st], sm.k.w_ph[st], nb, n_base,
-                                lane, acc);
-        if (has_next) {
-            mk_quant_fast<BM>(sm.k.sx[st ^ 1u], sm.k.sxs[st ^ 1u], x, m, r0, k, b0 + 2u, nxt_nb,
-                              x_bf16, tid);
-        }
+            mk_mma_mx8_fast<BM, WM>(sm.k.sx[st], sm.k.sxs[st], sm.k.sw[st], sm.k.w_ph[st], nb, n_base,
+                                    lane, acc);
+            if (has_next) {
+                mk_quant_fast<BM>(sm.k.sx[st ^ 1u], sm.k.sxs[st ^ 1u], x, m, r0, k, b0 + 2u, nxt_nb,
+                                  x_bf16, tid);
+            }
 #else
-        mk_mma_f16_fast<BM, WM>(sm.k.sx, sm.k.sxs, sm.k.sw[st], sm.k.w_ph[st], nb, n_base, g, t,
-                                acc);
+            mk_mma_f16_fast<BM, WM>(sm.k.sx, sm.k.sxs, sm.k.sw[st], sm.k.w_ph[st], nb, n_base, g, t,
+                                    acc);
 #endif
+        }
         st ^= 1u;
         if (has_next) prim::block_sync();
     }
 
-    constexpr u32 PASSES = BM >> 6u;
+    constexpr u32 PASSES = (BM + 63u) >> 6u;
+    constexpr u32 PASS_ROWS = (BM < 64u) ? BM : 64u;
+    constexpr u32 ML_MAX = PASS_ROWS >> 4u;
 #pragma unroll
     for (u32 pass = 0u; pass < PASSES; pass++) {
         prim::block_sync();
 #pragma unroll
-        for (u32 ml = 0u; ml < 4u; ml++) {
+        for (u32 ml = 0u; ml < ML_MAX; ml++) {
             u32 mi = (pass << 2u) + ml;
             u32 r0_s = (ml << 4u) + g;
             u32 r1_s = r0_s + 8u;
@@ -630,7 +790,7 @@ TESSERA_FN void mk_tc_fast(
             u32 sc = (tid & 3u) << 3u;
             u32 col = n0 + sc;
             u32 row = r0 + (pass << 6u) + sr;
-            if (row < m && col < out_cols) {
+            if (sr < PASS_ROWS && row < m && col < out_cols) {
                 float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 float4 s1 = s0;
                 u64 hn_row = u64(row) * 4ull * u64(out_cols) + u64(col);
