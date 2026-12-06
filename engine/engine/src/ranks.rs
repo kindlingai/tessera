@@ -898,7 +898,7 @@ struct Told {
 fn decode(bytes: &[u8]) -> Option<Told> {
     let mut words = Reader(bytes);
     let (tag, k) = (words.u32()?, words.u32()?);
-    let wants = Wants(words.u32()?);
+    let wants = Wants(words.u32()?, false);
     let patches = decode_patches(&mut words)?;
     let copies = decode_copies(&mut words)?;
     let count = words.u32()? as usize;
