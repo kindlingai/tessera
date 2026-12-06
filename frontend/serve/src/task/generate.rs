@@ -1,9 +1,9 @@
 //! Text generation, batched over slots and ranks.
 
 use super::intake::{Arrival, Feed, Wake, Waker};
+pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
-use super::{Entry, Flag, Load, Pick, lazy_mmap, page_step, phase};
-pub(super) use super::{chat, guides, repack_target};
+use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
@@ -18,7 +18,8 @@ use tessera_engine::{
 };
 use tessera_engine::{Recipe, Settings, Steps};
 use tessera_tasks::api::{Score, Tune};
-use tessera_tasks::{AudioTower, Generate, Job, Queued, Steer, VisionTower};
+use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
+use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
@@ -448,20 +449,23 @@ pub(super) fn check_lowering(
     if show {
         let fell = phase(&o.progress, "check lowering", |_| {
             let mut fell = false;
-            match engine.lowering_report(1) {
+            let mut check = |name, rows, res: Result<tessera_engine::Report, Error>| match res {
                 Ok(report) => {
                     fell |= report.has_fallbacks();
                     if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
                         o.progress.note(&text);
                     }
+                    Ok(())
                 }
-                Err(e) if checking => {
-                    return Err(format!(
-                        "offline lowering failed (phase=decode, rows=1, context=1): {e}"
-                    ));
+                Err(e) if checking => Err(format!(
+                    "offline lowering failed (phase={name}, rows={rows}, context={rows}): {e}"
+                )),
+                Err(e) => {
+                    note!(o.progress, "warning: {name} lowering report failed: {e}");
+                    Ok(())
                 }
-                Err(e) => note!(o.progress, "warning: lowering report failed: {e}"),
-            }
+            };
+            check("decode", 1, engine.lowering_report(1))?;
             if o.explain_lowering
                 && let Some(rows) = extra_rows
                 && rows > 1
@@ -472,18 +476,7 @@ pub(super) fn check_lowering(
             // A prefill step off the fast path runs far slower.
             match engine.prefill_report(chunk) {
                 Ok(_) if chunk == 1 => {}
-                Ok(report) => {
-                    fell |= report.has_fallbacks();
-                    if let Some(text) = report.notice(o.explain_lowering, "--explain-lowering") {
-                        o.progress.note(&text);
-                    }
-                }
-                Err(e) if checking => {
-                    return Err(format!(
-                        "offline lowering failed (phase=prefill, rows={chunk}, context={chunk}): {e}"
-                    ));
-                }
-                Err(e) => note!(o.progress, "warning: prefill lowering report failed: {e}"),
+                res => check("prefill", chunk, res)?,
             }
             Ok(fell)
         })?;
@@ -534,6 +527,24 @@ pub(super) fn check_lowering(
     warming.finish();
     engine.building(o.progress.root());
     Ok(())
+}
+
+/// Guides under `--guided`, sized by the engine's mask port.
+pub(super) fn guides(
+    load: &Load,
+    engine: &Engine,
+    tokenizer: &Hf,
+    stop: &[u32],
+) -> Result<Option<Arc<dyn Guides>>, String> {
+    match (load.on("--guided"), engine.words()) {
+        (false, _) => Ok(None),
+        (true, None) => Err("the model has no mask port".into()),
+        (true, Some(words)) => phase(&load.options.progress, "guides", |_| {
+            tessera_tasks::guides(tokenizer, stop, words)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }),
+    }
 }
 
 /// Notifies `Wake` when dropped so closing the queue wakes `pull`.
@@ -629,20 +640,17 @@ impl Source<'_> {
             }
             engine.set_ple(store);
         }
-        let load_all = |eng: &mut Engine| -> Result<(), String> {
-            let shares: Vec<_> = (0..count).map(|at| eng.share(at)).collect();
-            let take = |at, w: &_| eng.load_weight(at, w);
-            self.weights
-                .each_counted(progress, count, |at| shares[at as usize], take)
-                .map_err(|e| e.to_string())
-        };
         if !lazy {
-            load_all(&mut engine)?;
+            self.weights
+                .load_engine(&mut engine, progress, count)
+                .map_err(|e| e.to_string())?;
         }
         // Any rank's KV failure fails every rank's sync.
         let kv_on = kv_ready(o, &self.settings, &mut engine, progress)?;
         if lazy && o.ranks.follows() {
-            load_all(&mut engine)?;
+            self.weights
+                .load_engine(&mut engine, progress, count)
+                .map_err(|e| e.to_string())?;
             ready_ranks(o, &mut engine, progress)?;
         }
         let reuse = o.given.contains_key("--reuse-prefix") || kv_on;
@@ -680,9 +688,10 @@ impl Source<'_> {
         let seconds = start.elapsed().as_secs_f64();
         seat.loaded(engine.bytes(), seconds, engine.memory());
         let name = self.o.name.as_deref().unwrap_or("model");
-        let tail = match lazy && !self.o.ranks.follows() {
-            true => "paging weights in background",
-            false => "ready",
+        let tail = if lazy && !self.o.ranks.follows() {
+            "paging weights in background"
+        } else {
+            "ready"
         };
         note!(
             p,
@@ -725,7 +734,7 @@ fn serve(
         for (request, sink) in jobs.ready(batch.busy()) {
             batch.submit(request, sink);
         }
-        if page_step(&mut batch, pager, ranked)? {
+        if Pager::advance(pager, &mut batch, ranked).map_err(|e| e.to_string())? {
             seat.stepped((true, batch.running()), batch.bytes());
             continue;
         }
@@ -817,7 +826,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if recipe.config.is_none() {
         recipe.config = loaded.config.clone();
     }
-    let lazy = lazy_mmap(&settings, &loaded.weights, load.on("--tune"));
+    let lazy = Pager::eligible(settings.reads, &loaded.weights, load.on("--tune"));
     let weights = loaded.weights;
     let mut source = Source {
         o,
@@ -834,7 +843,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         load.ready();
         return follow(&mut source, engine);
     }
-    let chat = chat(loaded.chat.as_ref(), o, &loaded.tokenizer)?;
+    let chat = tessera_tasks::open_chat(
+        loaded.chat.as_ref(),
+        o.default_effort.as_deref(),
+        o.default_thinking_budget,
+        &loaded.tokenizer,
+    )?;
     let (vision, audio) = open_towers(o, loaded.vision, loaded.audio, &settings)?;
     let mut generate = Generate {
         steer: Steer::Guided(guides(load, &engine, &loaded.tokenizer, &loaded.stop)?),
@@ -866,11 +880,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let ranked = !o.ranks.alone();
     loop {
         let count = source.graph.weights.len() as u32;
-        let shares: Vec<_> = (0..count).map(|at| engine.share(at)).collect();
         let stopped = std::thread::scope(|scope| {
-            let mut pager = pending
-                .then(|| Pager::spawn(scope, &weights, shares, &o.progress, count))
-                .flatten();
+            let mut pager = Pager::spawn_for(scope, pending, &weights, &engine, &o.progress, count);
             let mut batch = Batch::resumed(&mut engine, Box::new(Fair), parked);
             if let Some(rows) = o.max_batch_rows {
                 batch.budget(rows);

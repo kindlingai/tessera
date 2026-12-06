@@ -233,7 +233,7 @@ pub fn current_reads() -> Reads {
 }
 
 /// Overrides active `Reads` from a serve or recipe flag.
-pub fn set_reads(reads: Reads) {
+pub(crate) fn set_reads(reads: Reads) {
     let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
     current.get_or_insert_with(|| parse(&[])).reads = reads;
 }
@@ -248,7 +248,7 @@ pub fn read_threads() -> Option<usize> {
 }
 
 /// Overrides active reader thread cap from a serve flag.
-pub fn set_read_threads(threads: Option<usize>) {
+pub(crate) fn set_read_threads(threads: Option<usize>) {
     let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
     current.get_or_insert_with(|| parse(&[])).read_threads = threads;
 }
@@ -439,14 +439,32 @@ fn memory(value: &str) -> Memory {
     }
 }
 
+/// Applies CLI read mode and reader thread overrides.
+pub fn apply_reads(settings: &mut Settings, reads: Option<Reads>, threads: Option<usize>) {
+    if let Some(reads) = reads {
+        settings.reads = reads;
+        set_reads(reads);
+    }
+    if let Some(threads) = threads {
+        settings.read_threads = Some(threads);
+        set_read_threads(Some(threads));
+    }
+}
+
+/// Parses a weight read mode name.
+pub fn parse_reads(value: &str) -> Option<Reads> {
+    match value {
+        "cached" => Some(Reads::Cached),
+        "direct" => Some(Reads::Direct),
+        "mmap" => Some(Reads::Mmap),
+        _ => None,
+    }
+}
+
 /// A `TESSERA_READS` value. Bad values panic.
 fn reads(value: &str) -> Reads {
-    match value {
-        "cached" => Reads::Cached,
-        "direct" => Reads::Direct,
-        "mmap" => Reads::Mmap,
-        _ => panic!("TESSERA_READS={value}: want cached, direct or mmap"),
-    }
+    parse_reads(value)
+        .unwrap_or_else(|| panic!("TESSERA_READS={value}: want cached, direct or mmap"))
 }
 
 /// Whether `path` is a Linux mount point.

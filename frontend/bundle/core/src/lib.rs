@@ -18,10 +18,10 @@ mod stream_test;
 pub mod testing;
 
 pub use arch::architectures;
-pub use repack::{apply_overlays, repack_head, repack_weights};
+pub use repack::{apply_overlays, prepare_bundle, repack_head};
 use stream::RawData;
 pub use stream::{Loaded, Pager};
-pub use tessera_overlay::{Apply, LoraSpec, OverlayConfig};
+pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
 use names::Rule;
 use serde::Deserialize;

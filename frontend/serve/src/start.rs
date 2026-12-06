@@ -287,35 +287,14 @@ impl Options {
                 self.kv_system_after = Some(n);
             }
             "--max-connections" => self.max_connections = value.parse().ok()?,
-            "--api-key" => {
-                if value.is_empty() {
-                    return None;
-                }
-                self.api_key = Some(value);
-            }
+            "--api-key" => self.api_key = Some((!value.is_empty()).then_some(value)?),
             "--cors-origin" => {
-                if value.is_empty() || value.contains(['\r', '\n']) {
-                    return None;
-                }
-                self.cors_origin = Some(value);
+                let ok = !value.is_empty() && !value.contains(['\r', '\n']);
+                self.cors_origin = Some(ok.then_some(value)?);
             }
-            "--reads" => {
-                self.reads = Some(match value.as_str() {
-                    "cached" => tessera_engine::Reads::Cached,
-                    "direct" => tessera_engine::Reads::Direct,
-                    "mmap" => tessera_engine::Reads::Mmap,
-                    _ => return None,
-                });
-            }
-            "--read-threads" => {
-                self.read_threads = Some(value.parse().ok().filter(|&n| n > 0)?);
-            }
-            "--kernel-cache" => {
-                if value.is_empty() {
-                    return None;
-                }
-                self.kernel_cache = Some(value);
-            }
+            "--reads" => self.reads = Some(tessera_frontend_settings::parse_reads(&value)?),
+            "--read-threads" => self.read_threads = Some(value.parse().ok().filter(|&n| n > 0)?),
+            "--kernel-cache" => self.kernel_cache = Some((!value.is_empty()).then_some(value)?),
             // Keeps the first n layers, for quick kernel timing.
             "--layers" => {
                 let n: u64 = value.parse().ok().filter(|n| *n > 0)?;
@@ -629,14 +608,7 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     settings.names = options.names.clone().or(settings.names);
     settings.weight_streaming |= options.allow_weight_streaming;
     settings.weight_staging |= options.stage_weights;
-    if let Some(reads) = options.reads {
-        settings.reads = reads;
-        tessera_frontend_settings::set_reads(reads);
-    }
-    if let Some(threads) = options.read_threads {
-        settings.read_threads = Some(threads);
-        tessera_frontend_settings::set_read_threads(Some(threads));
-    }
+    tessera_frontend_settings::apply_reads(&mut settings, options.reads, options.read_threads);
     if options.attic && settings.attic.is_none() {
         settings.attic = Some(tessera_frontend_settings::attic_default());
     }

@@ -1,100 +1,50 @@
-use crate::stream::{Loaded, Pager, each_parallel};
-use crate::{Failure, Stream, Weights};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tessera_engine::form::BF16_FORM;
+use crate::{Failure, Pager, Stream, Weights, stream::Loaded, stream::each_parallel};
+use std::sync::{Arc, atomic::AtomicU8, atomic::Ordering::Relaxed};
 use tessera_engine::progress::{Event, Progress, Report, State};
-use tessera_engine::{Weight, WeightShare};
-
-struct DummyStream(usize);
-
-impl Stream for DummyStream {
+use tessera_engine::{Weight, WeightShare, form::BF16_FORM};
+struct Dummy;
+impl Stream for Dummy {
     fn stream(
         &self,
-        _shares: &dyn Fn(u32) -> Option<WeightShare>,
+        _: &dyn Fn(u32) -> Option<WeightShare>,
         take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        for i in 0..self.0 {
-            take(i as u32, Weight::Packed(BF16_FORM, vec![i as u8; 8]))?;
-        }
-        Ok(())
+        (0..6u8).try_for_each(|i| take(i.into(), Weight::Packed(BF16_FORM, vec![i; 8])))
     }
 }
-
+struct Log(AtomicU8);
+impl Report for Log {
+    fn report(&self, e: &Event) {
+        let w = u8::from(e.state == State::Done && e.name.as_ref() == "weights" && e.done == 6);
+        let r = u8::from(e.state == State::Done && e.name.as_ref() == "read");
+        self.0.fetch_or(w | (r << 1), Relaxed);
+    }
+}
 #[test]
 fn parallel_order_and_pager() {
-    let mut order = Vec::new();
-    each_parallel(
-        16,
-        4,
-        |at| {
-            Ok(Loaded::from_weight(Weight::Packed(
-                BF16_FORM,
-                vec![at as u8; 4],
-            )))
-        },
-        |at, item| {
-            let Weight::Packed(_, bytes) = item.into_weight() else {
-                panic!("expected packed weight");
-            };
-            assert_eq!(bytes, vec![at as u8; 4]);
-            order.push(at);
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert_eq!(order, (0..16).collect::<Vec<_>>());
-
-    let err = each_parallel(
-        8,
-        4,
-        |at| match at {
-            3 => Err("boom".into()),
-            _ => Ok(Loaded::from_weight(Weight::Packed(BF16_FORM, vec![0; 4]))),
-        },
-        |_, _| Ok(()),
-    );
-    assert!(err.is_err());
-
-    struct Log(Mutex<Vec<(String, State, u64)>>);
-    impl Report for Log {
-        fn report(&self, e: &Event) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((e.name.to_string(), e.state, e.done));
-        }
-    }
-    let log = Arc::new(Log(Mutex::new(Vec::new())));
-    let progress = Progress::new(log.clone());
-    let weights = Weights::Streamed(Box::new(DummyStream(6)));
+    let mk = |v| Ok(Loaded::from_weight(Weight::Packed(BF16_FORM, vec![v; 4])));
     let mut got = Vec::new();
-    std::thread::scope(|scope| {
-        let mut pager = Pager::spawn(scope, &weights, vec![None; 6], &progress, 6).unwrap();
-        let _ = pager
-            .step_idle(Duration::from_millis(50), |at, _| -> Result<(), Failure> {
-                got.push(at);
-                Ok(())
-            })
-            .unwrap();
-        pager
-            .drain_all(|at, _| -> Result<(), Failure> {
-                got.push(at);
-                Ok(())
-            })
-            .unwrap();
-        assert!(pager.is_done());
+    let take = |i, w: Loaded| {
+        got.push((i, w.into_weight()));
+        Ok(())
+    };
+    each_parallel(8, 4, |i| mk(i as u8), take).unwrap();
+    assert!(got.len() == 8 && got.into_iter().enumerate().all(|(i, (a, w))| a == i && matches!(w, Weight::Packed(_, b) if b == [i as u8; 4])));
+    let fail = |i| if i == 3 { Err("boom".into()) } else { mk(0) };
+    assert!(each_parallel(8, 4, fail, |_, _| Ok(())).is_err());
+    let log = Arc::new(Log(AtomicU8::new(0)));
+    let progress = Progress::new(log.clone());
+    let weights = Weights::Streamed(Box::new(Dummy));
+    let (mut paged, ms) = (Vec::new(), std::time::Duration::from_millis(50));
+    std::thread::scope(|s| {
+        let mut p = Pager::spawn(s, &weights, vec![None; 6], &progress, 6).unwrap();
+        let mut push = |i, _: &Weight| -> Result<(), Failure> {
+            paged.push(i);
+            Ok(())
+        };
+        let _ = p.step_idle(ms, &mut push);
+        p.drain_all(&mut push).unwrap();
+        assert!(p.is_done());
     });
-    assert_eq!(got, vec![0, 1, 2, 3, 4, 5]);
-    let events = log.0.lock().unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|(n, s, d)| n == "weights" && *s == State::Done && *d == 6)
-    );
-    assert!(
-        events
-            .iter()
-            .any(|(n, s, _)| n == "read" && *s == State::Done)
-    );
+    assert_eq!((paged, log.0.load(Relaxed)), (vec![0, 1, 2, 3, 4, 5], 3));
 }

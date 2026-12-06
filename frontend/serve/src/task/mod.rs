@@ -375,50 +375,6 @@ pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
     Ok(())
 }
 
-/// The chat template and reply parser `config` declares.
-pub(super) fn chat(
-    config: Option<&tessera_bundle::ChatConfig>,
-    o: &Options,
-    tokenizer: &tessera_tokenize::hf::Hf,
-) -> Result<tessera_chat::Chat, String> {
-    let chat = match config {
-        Some(c) => tessera_chat::Chat::from_config(&c.dir, &c.text).map_err(|e| e.to_string())?,
-        None => tessera_chat::Chat::default(),
-    };
-    if let Some(effort) = o.default_effort.as_deref() {
-        let bad = format!("--default-reasoning-effort {effort}");
-        chat.check_effort(effort)
-            .map_err(|e| format!("{bad}: {e}"))?;
-    }
-    if let Some(budget) = o.default_thinking_budget {
-        let params = tessera_tasks::api::Params {
-            thinking_budget: Some(budget),
-            ..tessera_tasks::api::Params::default()
-        };
-        tessera_tasks::scopes::think_limit(chat.response.as_ref(), tokenizer, &params)
-            .map_err(|e| format!("--default-thinking-budget {budget}: {e}"))?;
-    }
-    Ok(chat)
-}
-
-/// Guides under `--guided`, sized by the engine's mask port.
-pub(super) fn guides(
-    load: &Load,
-    engine: &tessera_engine::Engine,
-    tokenizer: &tessera_tokenize::hf::Hf,
-    stop: &[u32],
-) -> Result<Option<Arc<dyn tessera_tasks::Guides>>, String> {
-    match (load.on("--guided"), engine.words()) {
-        (false, _) => Ok(None),
-        (true, None) => Err("the model has no mask port".into()),
-        (true, Some(words)) => phase(&load.options.progress, "guides", |_| {
-            tessera_tasks::guides(tokenizer, stop, words)
-                .map(Some)
-                .map_err(|e| e.to_string())
-        }),
-    }
-}
-
 /// Applies overlays, then repacks target weights for dtype overrides.
 pub(super) fn repack_target(
     load: &Load,
@@ -428,67 +384,16 @@ pub(super) fn repack_target(
     if !cfg.overlays.is_empty() && !load.options.ranks.follows() {
         tessera_engine::note!(load.options.progress, "overlays: {}", cfg.describe());
     }
-    let wd = load.given("--weight-dtype");
-    let hd = load.options.head_dtype.as_deref();
-    if wd.is_none() && hd.is_none() {
-        return tessera_bundle::apply_overlays(bundle, &cfg.overlays).map_err(|e| e.to_string());
-    }
-    let (pre, post): (Vec<_>, Vec<_>) = cfg
-        .overlays
-        .into_iter()
-        .partition(|s| s.apply != tessera_bundle::Apply::Graph);
-    let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
-    let parts = if load.options.ranks.alone() {
-        tessera_engine::Parts::even(1)
-    } else {
-        match load.options.ranks.parts() {
-            [] => tessera_engine::Parts::even(load.options.ranks.count()),
-            p => tessera_engine::Parts(p.to_vec()),
-        }
+    let r = &load.options.ranks;
+    let parts = match (r.alone(), r.parts()) {
+        (true, _) => tessera_engine::Parts::even(1),
+        (false, []) => tessera_engine::Parts::even(r.count()),
+        (false, p) => tessera_engine::Parts(p.to_vec()),
     };
-    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, &parts, load.options.ranks.moe())
-        .map_err(|e| e.to_string())?;
-    tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
-}
-
-/// Whether lazy background mmap paging applies to this load.
-pub(super) fn lazy_mmap(
-    settings: &Settings,
-    weights: &tessera_bundle::Weights,
-    tune: bool,
-) -> bool {
-    settings.reads == tessera_engine::Reads::Mmap
-        && weights.stream_ref().is_some()
-        && !tune
-        && !tessera_engine::sizer::counting()
-        && !tessera_engine::check::active()
-}
-
-/// Advances lazy weight paging before stepping `batch`.
-pub(super) fn page_step(
-    batch: &mut tessera_engine::Batch<'_>,
-    pager: &mut Option<tessera_bundle::Pager<'_>>,
-    ranked: bool,
-) -> Result<bool, String> {
-    let Some(p) = pager.as_mut() else {
-        return Ok(false);
-    };
-    if batch.busy() {
-        p.drain_all(|at, w| batch.load_weight(at, w))
-            .map_err(|e| e.to_string())?;
-    } else {
-        let more = p
-            .step_idle(std::time::Duration::from_millis(5), |at, w| {
-                batch.load_weight(at, w)
-            })
-            .map_err(|e| e.to_string())?;
-        if more {
-            return Ok(true);
-        }
-    }
-    *pager = None;
-    if ranked {
-        batch.ready().map_err(|e| e.to_string())?;
-    }
-    Ok(false)
+    let (wd, hd) = (
+        load.given("--weight-dtype"),
+        load.options.head_dtype.as_deref(),
+    );
+    tessera_bundle::prepare_bundle(bundle, cfg.overlays, wd, hd, &parts, r.moe())
+        .map_err(|e| e.to_string())
 }
