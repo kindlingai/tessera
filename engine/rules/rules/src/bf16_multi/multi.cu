@@ -291,6 +291,93 @@ TESSERA_FN void bm_swiglu_run(const void* xp, const u16* wg, const u16* wu, void
     }
 }
 
+#if defined(TESSERA_HIP)
+template <bool X_BF16>
+TESSERA_FN void bm_run_coop(
+    const void* xp, const u16* w0, const u16* w1, const u16* w2, const u16* w3,
+    void* y0, void* y1, void* y2, void* y3, u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
+    u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,
+    u32 m3, float a3, float b3, u32 y_mask) {
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 g = warp >> 2u, w_in = warp & 3u;
+    u32 row = blockIdx.x * 2u + g;
+    __shared__ float sm[2][4];
+    BmSlot s;
+    bool ok = true;
+    if (row < n0) {
+        s = {w0, y0, row, n0, m0, a0, b0, (y_mask & 1u) != 0u};
+    } else if ((row -= n0) < n1) {
+        s = {w1, y1, row, n1, m1, a1, b1, (y_mask & 2u) != 0u};
+    } else if ((row -= n1) < n2) {
+        s = {w2, y2, row, n2, m2, a2, b2, (y_mask & 4u) != 0u};
+    } else if ((row -= n2) < n3) {
+        s = {w3, y3, row, n3, m3, a3, b3, (y_mask & 8u) != 0u};
+    } else {
+        ok = false;
+    }
+    if (ok) {
+        const u16* wr = s.w + u64(s.local) * u64(k);
+        float s0 = 0.0f, s1 = 0.0f;
+        u32 kk = (w_in * 32u + lane) << 3u;
+        for (; kk + 1024u < k; kk += 2048u) {
+            uint4 h0 = bm_ld_nc4(wr + kk);
+            uint4 h1 = bm_ld_nc4(wr + kk + 1024u);
+            s0 = bm_dot4(s0, h0.x, h0.y, bm_load_x4<X_BF16>(xp, kk));
+            s0 = bm_dot4(s0, h0.z, h0.w, bm_load_x4<X_BF16>(xp, kk + 4u));
+            s1 = bm_dot4(s1, h1.x, h1.y, bm_load_x4<X_BF16>(xp, kk + 1024u));
+            s1 = bm_dot4(s1, h1.z, h1.w, bm_load_x4<X_BF16>(xp, kk + 1028u));
+        }
+        if (kk < k) {
+            s0 = bm_dot8_step<X_BF16>(s0, xp, wr, kk);
+        }
+        float v = bm_warp_sum(s0 + s1);
+        if (lane == 0u) sm[g][w_in] = v;
+    }
+    prim::block_sync();
+    if (ok && w_in == 0u && lane == 0u) {
+        float tot = sm[g][0] + sm[g][1] + sm[g][2] + sm[g][3];
+        bm_store(s.y, s.local, bm_act(tot, s.mode, s.a, s.b), s.y_bf16);
+    }
+}
+
+template <bool X_BF16>
+TESSERA_FN void bm_swiglu_coop(
+    const void* xp, const u16* wg, const u16* wu, void* y, u32 n, u32 k, u32 y_bf16) {
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 g = warp >> 2u, w_in = warp & 3u;
+    u32 row = blockIdx.x * 2u + g;
+    __shared__ float smg[2][4];
+    __shared__ float smu[2][4];
+    if (row < n) {
+        const u16* wrg = wg + u64(row) * u64(k);
+        const u16* wru = wu + u64(row) * u64(k);
+        float ag = 0.0f, au = 0.0f;
+        for (u32 kk = (w_in * 32u + lane) << 3u; kk < k; kk += 1024u) {
+            uint4 hg = bm_ld_nc4(wrg + kk);
+            uint4 hu = bm_ld_nc4(wru + kk);
+            float4 x0 = bm_load_x4<X_BF16>(xp, kk);
+            float4 x1 = bm_load_x4<X_BF16>(xp, kk + 4u);
+            ag = bm_dot4(ag, hg.x, hg.y, x0);
+            ag = bm_dot4(ag, hg.z, hg.w, x1);
+            au = bm_dot4(au, hu.x, hu.y, x0);
+            au = bm_dot4(au, hu.z, hu.w, x1);
+        }
+        ag = bm_warp_sum(ag);
+        au = bm_warp_sum(au);
+        if (lane == 0u) {
+            smg[g][w_in] = ag;
+            smu[g][w_in] = au;
+        }
+    }
+    prim::block_sync();
+    if (row < n && w_in == 0u && lane == 0u) {
+        float vg = smg[g][0] + smg[g][1] + smg[g][2] + smg[g][3];
+        float vu = smu[g][0] + smu[g][1] + smu[g][2] + smu[g][3];
+        bm_store(y, row, (vg / (1.0f + expf(-vg))) * vu, y_bf16 != 0u);
+    }
+}
+#endif
+
 }  // namespace
 
 extern "C" __global__ BM_BOUNDS(BM_WARPS * 32) void bm_swiglu_f32(
@@ -322,6 +409,42 @@ BM_ENTRY(bm_wide_f32, false, false, BM_WARPS * 32)
 BM_ENTRY(bm_wide_bf16, false, true, BM_WARPS * 32)
 BM_ENTRY(bm_narrow_f32, true, false, BM_NARROW_WARPS * 32)
 BM_ENTRY(bm_narrow_bf16, true, true, BM_NARROW_WARPS * 32)
+
+#if defined(TESSERA_HIP)
+extern "C" __global__ __launch_bounds__(256) void bm_coop_f32(
+    const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,
+    const u16* __restrict__ w2, const u16* __restrict__ w3, void* __restrict__ y0,
+    void* __restrict__ y1, void* __restrict__ y2, void* __restrict__ y3,
+    u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
+    u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,
+    u32 m3, float a3, float b3, u32 y_mask) {
+    bm_run_coop<false>(xp, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, k,
+                       m0, a0, b0, m1, a1, b1, m2, a2, b2, m3, a3, b3, y_mask);
+}
+
+extern "C" __global__ __launch_bounds__(256) void bm_coop_bf16(
+    const void* __restrict__ xp, const u16* __restrict__ w0, const u16* __restrict__ w1,
+    const u16* __restrict__ w2, const u16* __restrict__ w3, void* __restrict__ y0,
+    void* __restrict__ y1, void* __restrict__ y2, void* __restrict__ y3,
+    u32 n0, u32 n1, u32 n2, u32 n3, u32 k,
+    u32 m0, float a0, float b0, u32 m1, float a1, float b1, u32 m2, float a2, float b2,
+    u32 m3, float a3, float b3, u32 y_mask) {
+    bm_run_coop<true>(xp, w0, w1, w2, w3, y0, y1, y2, y3, n0, n1, n2, n3, k,
+                      m0, a0, b0, m1, a1, b1, m2, a2, b2, m3, a3, b3, y_mask);
+}
+
+extern "C" __global__ __launch_bounds__(256) void bm_swiglu_c_f32(
+    const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
+    void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
+    bm_swiglu_coop<false>(xp, wg, wu, y, n, k, y_bf16);
+}
+
+extern "C" __global__ __launch_bounds__(256) void bm_swiglu_c_bf16(
+    const void* __restrict__ xp, const u16* __restrict__ wg, const u16* __restrict__ wu,
+    void* __restrict__ y, u32 n, u32 k, u32 y_bf16) {
+    bm_swiglu_coop<true>(xp, wg, wu, y, n, k, y_bf16);
+}
+#endif
 
 #undef BM_ENTRY
 #undef BM_BOUNDS

@@ -95,6 +95,10 @@ impl Bf16Multi {
     fn y_bf16(self, idx: usize) -> bool {
         ((self.y_mask >> idx) & 1) != 0
     }
+
+    fn rocm_coop(self) -> bool {
+        self.rocm && self.rows == 1 && !self.narrow && self.k >= 1024 && self.total_n() <= 16384
+    }
 }
 
 fn plain_bf16(form: &dyn Stored) -> Option<bool> {
@@ -108,9 +112,16 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 }
 
 fn multi_needs(k: &Bf16Multi) -> Needs {
-    let smem = if k.narrow { k.warps * k.rows * 4 } else { 0 };
+    let (smem, threads) = if k.rocm_coop() {
+        (if k.swiglu { 64 } else { 32 }, 256)
+    } else {
+        (
+            if k.narrow { k.warps * k.rows * 4 } else { 0 },
+            k.warps * 32,
+        )
+    };
     let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
-    needs(backend, smem, k.warps * 32)
+    needs(backend, smem, threads)
 }
 
 fn multi_accepts(k: &Bf16Multi, input: usize, form: &dyn Stored) -> bool {
@@ -136,6 +147,15 @@ fn multi_emits_at(k: &Bf16Multi, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn multi_source(k: &Bf16Multi) -> Source {
+    if k.rocm_coop() {
+        let entry = match (k.swiglu, k.x_bf16) {
+            (true, false) => "bm_swiglu_c_f32",
+            (true, true) => "bm_swiglu_c_bf16",
+            (false, false) => "bm_coop_f32",
+            (false, true) => "bm_coop_bf16",
+        };
+        return Source::rocm(rocm_text(), entry);
+    }
     let entry = match (k.swiglu, k.narrow, k.x_bf16) {
         (true, _, false) => "bm_swiglu_f32",
         (true, _, true) => "bm_swiglu_bf16",
@@ -167,6 +187,13 @@ fn multi_source(k: &Bf16Multi) -> Source {
 }
 
 fn multi_shape(k: &Bf16Multi) -> Shape {
+    if k.rocm_coop() {
+        return Shape::Grid {
+            across: k.total_n().div_ceil(2),
+            down: 1,
+            threads: 256,
+        };
+    }
     let across = if k.narrow {
         k.total_n()
     } else {
