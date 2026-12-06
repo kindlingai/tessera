@@ -478,12 +478,15 @@ TESSERA_FN void twy_run(
         }
         __syncthreads();
 
-        // Single-row chunk uses exact F32 step directly.
-        if (cnt == 1u) {
-            twy_seq_step(
-                sm, s_reg, q, k, v, decay, rate, out, scale,
-                heads, kv_heads, width, h, kh, v_base,
-                sm.row_idx[0], io_mask, tid, warp, g, t);
+        // Short chunks use exact F32 recurrence directly.
+        if (cnt <= 3u) {
+#pragma unroll 1
+            for (u32 step = 0u; step < cnt; step++) {
+                twy_seq_step(
+                    sm, s_reg, q, k, v, decay, rate, out, scale,
+                    heads, kv_heads, width, h, kh, v_base,
+                    sm.row_idx[step], io_mask, tid, warp, g, t);
+            }
             if (store == 0u && sm.meta[7] >= rows) break;
             continue;
         }
