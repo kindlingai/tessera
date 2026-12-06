@@ -136,6 +136,7 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         count: c.down.count,
         k_top: c.k_top,
         first: c.down.first,
+        sv_first: c.down.sv_first,
         max_slots: dc.max_slots,
         dk2: c.dk2,
         dbook: c.dbook,
@@ -162,14 +163,16 @@ pub(crate) fn emit_decode_drafts(dc: DecodeChain, tune: &DecodeMoeTune<'_>) -> V
         let fc1_idx = local;
         let mut fc1_reads = base_fc1_reads.clone();
         fc1_reads[1] = ids_read;
+        let (g, u, d) = (c.gate, c.up, c.down);
         let fc1 = DecFc1 {
             rows: c.rows,
             total_rows: c.total_rows,
-            hidden: c.gate.k,
-            ffn: c.gate.n,
-            count: c.down.count,
-            repeat: c.gate.repeat,
-            first: c.down.first,
+            hidden: g.k,
+            ffn: g.n,
+            count: d.count,
+            repeat: g.repeat,
+            first: d.first,
+            scale_firsts: [g.su_first, g.sv_first, u.su_first, u.sv_first, d.su_first],
             max_slots: dc.max_slots,
             split_k: sk,
             gk2: c.gk2,
@@ -239,15 +242,10 @@ fn pick_plain_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usiz
 }
 
 /// Fuses non-gated decode rotated trellis `up(relu^2) -> down(+signs_out)`.
-pub(crate) fn propose_plain_decode(
-    tree: &Tree,
-    at: T,
-    tune: &DecodeMoeTune<'_>,
-) -> Option<Vec<Draft>> {
+pub(crate) fn propose_plain_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (down, down_reads) = Coded::find_capped(tree, at, BLOCK)?;
     let (dk2, dbook) = parse_trellis(&down)?;
-    let pre_min = prefill_min_rows(tree, down.count);
-    if !down.turned || !matches!(down.post, 0 | 1) || down.repeat != 1 || down.rows >= pre_min {
+    if !down.turned || !matches!(down.post, 0 | 1) || down.repeat != 1 {
         return None;
     }
     let up_t = down_reads[0];
@@ -268,7 +266,9 @@ pub(crate) fn propose_plain_decode(
     let total_rows = down.rows;
     let k_top = up.repeat;
     let rows = total_rows / k_top;
-    if rows == 0 || rows > tune.max_rows() {
+    let pre_min = prefill_min_rows(tree, rows, down.count);
+    let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    if rows == 0 || rows > tune.max_rows() || down.rows >= pre_min {
         return None;
     }
     if coded_compute(tree, at, down_reads.get(5).copied()) != Some(Compute::Bf16)
@@ -281,7 +281,7 @@ pub(crate) fn propose_plain_decode(
         Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
         None => (up_reads[0], up.x_bf16, None),
     };
-    let (grouped, max_slots) = decode_slots(tune, rows, total_rows, down.count);
+    let (grouped, max_slots) = decode_slots(&tune, rows, total_rows, down.count);
     let split_k = pick_plain_split_k(up.k, up.n, max_slots, tune.fc1_split_k());
     let chain = MoeChain {
         w_t: down_reads[4],
@@ -313,5 +313,5 @@ pub(crate) fn propose_plain_decode(
         max_slots,
         sk_ways: vec![split_k],
     };
-    Some(emit_decode_drafts(chain, tune))
+    Some(emit_decode_drafts(chain, &tune))
 }

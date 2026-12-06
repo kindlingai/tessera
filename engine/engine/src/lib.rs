@@ -6,7 +6,7 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
-use tessera_engine_hooks::{Head, context_bucket, resolve_engine, row_bucket, stored_device};
+use tessera_engine_hooks::{Head, context_bucket, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{
     Candidates, Context, EditWords, Picks, Rows, Segments, Seqs, VocabWords,
@@ -23,8 +23,6 @@ mod pick;
 #[cfg(test)]
 mod pick_test;
 mod ple;
-#[cfg(test)]
-mod ple_test;
 mod probe;
 mod ranks;
 #[cfg(test)]
@@ -44,7 +42,6 @@ pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
 pub use model::Model;
-pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
@@ -52,7 +49,9 @@ pub(crate) use tessera_engine_hooks::Hooks;
 pub(crate) use tessera_engine_hooks::TokenLogprob;
 pub use tessera_engine_hooks::{
     Error, Event, Place, Read, Reason, Request, Row, Sink, ThinkLimit, VisualPrompt, VisualSpan,
+    row_bucket,
 };
+pub use tessera_engine_hooks::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use tessera_speculate::{
     BatchDFlash, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
     DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
@@ -83,8 +82,8 @@ macro_rules! metric {
     };
 }
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, GraphOverlay, MoeShard, Op, PathSeg, Shape,
-    apply_overlays, layers,
+    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, GraphOverlay, MoeShard, Op, Outer, Parts,
+    PathSeg, Placement, Shape, apply_overlays, layers, shard_mode,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
@@ -406,18 +405,18 @@ impl Engine {
         let recurrent = graph.nodes.iter().any(|n| n.op.recurrent());
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
+        let (own_rows, split_rows) = device.knobs.rank_thresholds();
         let (owned, used_attn) = match place {
-            Some(_) if settings.own_rows > 0 => owned::stage_owned(
+            Some(_) => owned::stage_owned(
                 own_src,
                 full,
-                (slots, context, settings.own_rows),
+                (slots, context, own_rows),
                 &device,
                 runner.as_mut(),
             )?,
-            Some(_) => (ranks::build_owned(own_src, settings.own_rows, false), false),
             None => (None, false),
         };
-        let split = place.and_then(|_| ranks::build_split(own_src, full, settings.split_rows));
+        let split = place.and_then(|_| ranks::build_split(own_src, full, split_rows));
         let split_owned = split
             .as_ref()
             .zip(owned.as_ref())

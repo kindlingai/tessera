@@ -5,7 +5,7 @@ mod common;
 use tessera_cuda_kernels as _;
 use tessera_kernels as _;
 
-use common::{exec, tuned};
+use common::{exec, step_text, tuned};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DimExpr, Graph, TensorType};
@@ -87,10 +87,8 @@ fn check_wy_case(
     if let Some(dec) = in_dec {
         let want_dec = run_kept(g, &[], &mut store, 0, dec).unwrap().remove(0);
         let p_dec = lower(g, 0, &[(Rows, dec[5].len() as u64)], dev_bf16).unwrap();
-        assert_eq!(
-            entry_of(&p_dec.steps[0].kernel.source()),
-            "cuda_delta_dec128"
-        );
+        let entry = ["cuda_delta_dec128", "cuda_delta_one128"][usize::from(dec[5].len() == 1)];
+        assert_eq!(entry_of(&p_dec.steps[0].kernel.source()), entry);
         runner.replan(&p_dec).unwrap();
         let dv: Vec<_> = dec.iter().map(|t| t.view()).collect();
         let got_dec = runner.run(&dv).unwrap().remove(0);
@@ -179,13 +177,6 @@ fn cuda_delta_lowering() {
     assert_eq!(row_entry(&g128, 12, &row_dec), "cuda_delta_dec128");
 }
 
-fn source_text(src: Source) -> &'static str {
-    match src {
-        Source::Fixed { text, .. } => text[Backend::Cuda],
-        Source::Made(_) => "",
-    }
-}
-
 #[test]
 fn cuda_delta_launch_knobs() {
     assert!(tessera_lower::knob_faults().is_empty());
@@ -197,42 +188,41 @@ fn cuda_delta_launch_knobs() {
     let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", "NVIDIA GB10", 99));
     let g128 = ragged_delta(2, [4, 2, 128, 128], 256);
     let g64 = ragged_delta(2, [4, 2, 64, 64], 128);
+    let src =
+        |g: &Graph, r: u64, d: &Device| step_text(&lower(g, 0, &[(Rows, r)], d).unwrap().steps[0]);
 
-    let dec_def = lower(&g128, 0, &[(Rows, 4)], &sm121).unwrap();
-    let dec_def_src = source_text(dec_def.steps[0].kernel.source());
-    assert!(dec_def_src.contains("#define CDL_DEC_GROUPS 2\n"));
-    assert!(dec_def_src.contains("#define CDL_C128_GROUPS 3\n"));
-    assert!(dec_def_src.contains("#define CDL_C64_GROUPS 4\n"));
-    assert!(dec_def_src.contains("#define DWY_GROUPS 1\n"));
-
-    let mut dec_ovr = sm121.clone();
-    dec_ovr.knobs.parse("delta:cdl_dec_groups=3").unwrap();
-    let dec_tuned = lower(&g128, 0, &[(Rows, 4)], &dec_ovr).unwrap();
-    let dec_tuned_src = source_text(dec_tuned.steps[0].kernel.source());
-    assert!(dec_tuned_src.contains("#define CDL_DEC_GROUPS 3\n"));
-    assert_ne!(dec_def_src, dec_tuned_src);
-
-    let mut c128_ovr = sm121.clone();
-    c128_ovr.knobs.parse("delta:cdl_c128_groups=4").unwrap();
-    let c128_def = lower(&g128, 0, &[(Rows, 64)], &sm121).unwrap();
-    let c128_tuned = lower(&g128, 0, &[(Rows, 64)], &c128_ovr).unwrap();
-    assert!(
-        source_text(c128_tuned.steps[0].kernel.source()).contains("#define CDL_C128_GROUPS 4\n")
-    );
-    assert_ne!(
-        source_text(c128_def.steps[0].kernel.source()),
-        source_text(c128_tuned.steps[0].kernel.source())
-    );
-
-    let mut c64_ovr = sm121.clone();
-    c64_ovr.knobs.parse("delta:cdl_c64_groups=7").unwrap();
-    let c64_def = lower(&g64, 0, &[(Rows, 64)], &sm121).unwrap();
-    let c64_tuned = lower(&g64, 0, &[(Rows, 64)], &c64_ovr).unwrap();
-    assert!(source_text(c64_tuned.steps[0].kernel.source()).contains("#define CDL_C64_GROUPS 7\n"));
-    assert_ne!(
-        source_text(c64_def.steps[0].kernel.source()),
-        source_text(c64_tuned.steps[0].kernel.source())
-    );
+    let dec_def_src = src(&g128, 4, &sm121);
+    for def in [
+        "#define CDL_DEC_GROUPS 2\n",
+        "#define CDL_C128_GROUPS 3\n",
+        "#define CDL_C64_GROUPS 4\n",
+        "#define DWY_GROUPS 1\n",
+    ] {
+        assert!(dec_def_src.contains(def));
+    }
+    for (g, r, knob, want) in [
+        (
+            &g128,
+            4u64,
+            "delta:cdl_dec_groups=3",
+            "#define CDL_DEC_GROUPS 3\n",
+        ),
+        (
+            &g128,
+            64,
+            "delta:cdl_c128_groups=4",
+            "#define CDL_C128_GROUPS 4\n",
+        ),
+        (
+            &g64,
+            64,
+            "delta:cdl_c64_groups=7",
+            "#define CDL_C64_GROUPS 7\n",
+        ),
+    ] {
+        let s_ovr = src(g, r, &tuned(&sm121, &[knob]));
+        assert!(s_ovr.contains(want) && s_ovr != src(g, r, &sm121));
+    }
 
     // Plan Rows drives `rows=` scoping (not 2*Rows).
     let mut g2x = ragged_delta(2, [4, 2, 128, 128], 128);
@@ -244,35 +234,27 @@ fn cuda_delta_launch_knobs() {
             }
         }
     };
-    for p in &mut g2x.entries[0].inputs {
-        double_rows(&mut p.ty);
-    }
-    for n in &mut g2x.nodes {
-        double_rows(&mut n.ty);
-    }
+    g2x.entries[0]
+        .inputs
+        .iter_mut()
+        .for_each(|p| double_rows(&mut p.ty));
+    g2x.nodes.iter_mut().for_each(|n| double_rows(&mut n.ty));
     for (scope, hit) in [(4, true), (8, false)] {
-        let mut d = sm121.clone();
-        d.knobs
-            .parse(&format!("delta:cdl_dec_groups=3,rows={scope}..{scope}"))
-            .unwrap();
-        let p = lower(&g2x, 0, &[(Rows, 4)], &d).unwrap();
-        assert_eq!(
-            source_text(p.steps[0].kernel.source()).contains("#define CDL_DEC_GROUPS 3\n"),
-            hit
+        let d = tuned(
+            &sm121,
+            &[format!("delta:cdl_dec_groups=3,rows={scope}..{scope}")],
         );
+        assert_eq!(src(&g2x, 4, &d).contains("#define CDL_DEC_GROUPS 3\n"), hit);
     }
+    let bf16 = sm121.with_compute(Compute::Bf16);
     for (scope, hit) in [(32, true), (64, false)] {
-        let mut d = sm121.clone().with_compute(Compute::Bf16);
-        d.knobs
-            .parse(&format!(
+        let d = tuned(
+            &bf16,
+            &[format!(
                 "cuda_delta_rows:wy_min_rows=100,rows={scope}..{scope}"
-            ))
-            .unwrap();
-        let p = lower(&g2x, 0, &[(Rows, 32)], &d).unwrap();
-        assert_eq!(
-            entry_of(&p.steps[0].kernel.source()) != "cuda_delta_wy128",
-            hit
+            )],
         );
+        assert_eq!(row_entry(&g2x, 32, &d) != "cuda_delta_wy128", hit);
     }
 }
 
@@ -283,6 +265,8 @@ fn cuda_delta_parity() {
         let device = Device::guess(&settings);
         let dev_bf16 = device.clone().with_compute(Compute::Bf16);
         let g = ragged_delta(4, [4, 2, 128, 128], 256);
+        let wy =
+            |g, inp, dec, tol, name| check_wy_case(g, &dev_bf16, &settings, inp, dec, tol, name);
 
         // Multi-slot ragged WY prefill with reset and dup pos.
         let rows = 150usize;
@@ -380,15 +364,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![un_rows], vec![0; un_rows]),
             Tensor::u32(vec![un_rows], (0..un_rows as u32).collect()),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_un,
-            None,
-            1e-5,
-            "cuda_delta_wy128 unnormalized 4*e0",
-        );
+        wy(&g, &in_un, None, 1e-5, "unnormalized 4*e0");
 
         // Nonzero unnormalized keys with follow-up decode check state handoff.
         let mut qk_nz = vec![0.0f32; un_rows * 2 * 128];
@@ -411,15 +387,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![un_rows], vec![0; un_rows]),
             Tensor::u32(vec![un_rows], (0..un_rows as u32).collect()),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_nz,
-            Some(&in_dec),
-            1e-4,
-            "cuda_delta_wy128_unnorm_nz",
-        );
+        wy(&g, &in_nz, Some(&in_dec), 1e-4, "unnorm_nz");
 
         // Internal log-decay swing must not produce Inf*0 NaN.
         let mut qk_swing = vec![0.0f32; un_rows * 2 * 128];
@@ -442,15 +410,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![un_rows], vec![0; un_rows]),
             Tensor::u32(vec![un_rows], (0..un_rows as u32).collect()),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_swing,
-            Some(&in_dec),
-            1e-4,
-            "cuda_delta_wy128 decay swing",
-        );
+        wy(&g, &in_swing, Some(&in_dec), 1e-4, "decay swing");
 
         // Biased U_new first differences must not drift.
         let mut q_dr = vec![0.0f32; un_rows * 2 * 128];
@@ -494,15 +454,7 @@ fn cuda_delta_parity() {
             Tensor::u32(vec![4], vec![0, 1, 2, 3]),
             Tensor::u32(vec![4], vec![64, 64, 64, 64]),
         ];
-        check_wy_case(
-            &g,
-            &dev_bf16,
-            &settings,
-            &in_dr,
-            Some(&in_dr_dec),
-            1e-5,
-            "cuda_delta_wy128 U_new drift",
-        );
+        wy(&g, &in_dr, Some(&in_dr_dec), 1e-5, "U_new drift");
 
         let h1_case = |rows: usize,
                        q: Vec<f32>,
@@ -585,15 +537,7 @@ fn cuda_delta_parity() {
             }
         }
         let in_tb = h1_case(tb_rows, q_tb, k_tb, v_tb, vec![0.0; tb_rows], r_tb, 0);
-        check_wy_case(
-            &g1,
-            &dev_bf16,
-            &settings,
-            &in_tb,
-            Some(&in_tb_dec),
-            1e-5,
-            "cuda_delta_wy128 T_beta hi+lo triplet",
-        );
+        wy(&g1, &in_tb, Some(&in_tb_dec), 1e-5, "T_beta hi+lo");
 
         // Nonzero-decay intra-chunk overwrite + decode handoff (causal A & state K).
         let (mut q_d2, mut k_d2, mut v_d2) = (
@@ -610,15 +554,7 @@ fn cuda_delta_parity() {
         g_d2[1] = -1.0 / 16.0;
         q_d2[63 * 128] = 1.0;
         let in_d2 = h1_case(tb_rows, q_d2, k_d2, v_d2, g_d2, b_d2, 0);
-        check_wy_case(
-            &g1,
-            &dev_bf16,
-            &settings,
-            &in_d2,
-            Some(&in_tb_dec),
-            1e-4,
-            "cuda_delta_wy128 nonzero-decay intra-chunk",
-        );
+        wy(&g1, &in_d2, Some(&in_tb_dec), 1e-4, "nonzero decay");
 
         // Key width 64 F32 path.
         let g64 = ragged_delta(2, [4, 2, 64, 64], 64);
@@ -639,5 +575,35 @@ fn cuda_delta_parity() {
             0.999999,
             "cuda_delta_64",
         );
+    }
+}
+
+/// The one-row entry matches dec128 bit for bit.
+#[test]
+fn cuda_delta_one_exact() {
+    for settings in cuda_runs() {
+        let dev = Device::guess(&settings);
+        let g = ragged_delta(4, [4, 2, 128, 128], 256);
+        let plans = [dev.clone(), tuned(&dev, &["cuda_delta_rows:one_row=0"])]
+            .map(|d| lower(&g, 0, &[(Rows, 1)], &d).unwrap());
+        let entries = plans
+            .each_ref()
+            .map(|p| entry_of(&p.steps[0].kernel.source()).to_string());
+        assert_eq!(entries, ["cuda_delta_one128", "cuda_delta_dec128"]);
+        let mut runners = plans.map(|p| open(p, &settings).unwrap());
+        // Resets, follow-ups, and a second slot.
+        for (i, (slot, pos)) in [(0, 0), (0, 1), (2, 0), (0, 2), (2, 1), (0, 0)]
+            .iter()
+            .enumerate()
+        {
+            let inputs = make_inputs([4, 2, 128, 128], vec![*slot], vec![*pos], 300 + i as u64);
+            let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
+            let [a, b] = runners.each_mut().map(|r| r.run(&views).unwrap().remove(0));
+            let (a, b) = (a.floats().unwrap(), b.floats().unwrap());
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "step {i}"
+            );
+        }
     }
 }

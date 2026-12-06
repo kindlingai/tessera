@@ -12,30 +12,6 @@ fn row(slot: u32, pos: u32) -> Row {
 }
 
 #[test]
-fn grow_rows_matches_single() {
-    let (slots, context, pages, page) = (4, 128, 32, 16);
-    let mut one = Kept::paged(slots, context, pages, page);
-    let mut batched = Kept::paged(slots, context, pages, page);
-    let mut lanes_one = Lanes::new(page, slots * (context / page), slots, pages);
-    let mut lanes_batched = Lanes::new(page, slots * (context / page), slots, pages);
-    let (s0, _) = one.admit(&[1, 2], 0).unwrap();
-    let (s1, _) = one.admit(&[3, 4], 0).unwrap();
-    assert_eq!(batched.admit(&[1, 2], 0).unwrap().0, s0);
-    assert_eq!(batched.admit(&[3, 4], 0).unwrap().0, s1);
-    let mut rows: Vec<Row> = (0..40).map(|p| row(s0, p)).collect();
-    rows.extend((0..20).map(|p| row(s1, p)));
-    rows.push(row(s0, 40));
-    for r in &rows {
-        if let (Some(ps), _) = one.grow(r.slot, r.position as usize + 1).unwrap() {
-            lanes_one.set(r.slot, ps);
-        }
-    }
-    batched.grow_rows(&rows, &mut lanes_batched).unwrap();
-    assert_eq!(lanes_batched.pending(), lanes_one.pending());
-    assert_eq!(batched.totals(), one.totals());
-}
-
-#[test]
 fn tier_demote_reuse() {
     let (slots, context, page) = (2, 128, 16);
     let (kv_pages, idx_pages) = (4, 16);
@@ -143,17 +119,6 @@ fn tail_cow_adopt() {
 
 #[test]
 fn exact_tail_adopt() {
-    let mut dense = Kept::new(2, 32);
-    let (d0, skip) = dense.admit_exact(&[1, 2, 3], 2).unwrap();
-    assert_eq!(skip, 0);
-    dense.finish_exact(d0, vec![1, 2, 3]);
-    let (d1, skip) = dense.admit_exact(&[1, 2, 3, 4], 3).unwrap();
-    assert_eq!((d1, skip), (d0, 3));
-    dense.finish_exact(d1, vec![1, 2, 3, 4]);
-    // Shorter prefix never rewinds an exact tail.
-    let (_, miss) = dense.admit_exact(&[1, 2, 3], 2).unwrap();
-    assert_eq!(miss, 0);
-
     let mut paged = Kept::paged(2, 64, 8, 16);
     let mut lanes = Lanes::new(16, 8, 2, 8);
     let (s0, _) = paged.admit_exact(&[1, 2, 3, 4], 3).unwrap();
@@ -300,9 +265,7 @@ fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
         let a = kept.admit_exact_snap(&prompt, len - 1).unwrap();
         // Later turns resume no earlier than the last prompt end.
         assert!(turn == 0 || a.skip + 1100 >= len, "turn {turn} missed");
-        if a.skip == 0 || a.source_slot != a.slot {
-            host.retain(|&(s, _)| s != a.slot);
-        }
+        host.retain(|&(s, id)| s != a.slot || a.keep().contains(&id));
         let mut track = SnapTrack::adopted(a.snaps, a.restored);
         let mut fed = a.skip;
         // Chunks of 2048 rows, cut for the near-end checkpoint.
@@ -322,6 +285,8 @@ fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
         let reply: Vec<u32> = (0..100).map(|i| (i * 3 + turn) % 50 + 1).collect();
         let history = [&prompt[..], &reply[..99]].concat();
         kept.finish_exact_snaps(a.slot, history, track.into_snaps(), len + 99);
+        let ids = kept.snap_ids(a.slot);
+        host.retain(|&(s, id)| s != a.slot || ids.contains(&id));
         let mut next = [&prompt[..], &reply[..]].concat();
         if !resend {
             next[len] = 99;
@@ -333,6 +298,8 @@ fn landmarks_after(turns: u32, resend: bool) -> (usize, usize, usize) {
     let back = ends[ends.len() - 2];
     let edit = [&prompt[..back], &[99, 98]].concat();
     let a = kept.admit_exact_snap(&edit, edit.len() - 1).unwrap();
+    // The edit keeps only the snapshots it resumes from.
+    host.retain(|&(_, id)| a.keep().contains(&id));
     (host.len(), prompt.len(), back - a.skip)
 }
 
@@ -341,8 +308,53 @@ fn landmarks_stay_bounded() {
     for resend in [true, false] {
         let (held, len, short) = landmarks_after(20, resend);
         assert!(
-            len > 24_576 && held <= 3 && short == 0,
+            len > 24_576 && held <= 2 && short == 0,
             "resend {resend}: {held} at {len}, {short} short"
         );
     }
+}
+
+/// Tails a failed adoption drops report once their slots idle.
+#[test]
+fn failed_adopt_reports_gone() {
+    let mut kept = Kept::paged(3, 128, 8, 16);
+    let tail: Vec<u32> = (1..=40).collect();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let a = kept.admit_exact_snap(&tail, 0).unwrap();
+        kept.grow(a.slot, 40).unwrap();
+        kept.finish_exact_snaps(a.slot, tail.clone(), vec![(20, 6)], 40);
+        held.push(a.slot);
+    }
+    // Retained tails keep their snapshots through cleanup.
+    assert_eq!(kept.take_gone(), Vec::<u32>::new());
+    assert!(held.iter().all(|&s| kept.snap_ids(s) == [6]));
+    let c = kept.admit_exact_snap(&[9; 128], 0).unwrap();
+    kept.grow(c.slot, 128).unwrap();
+    assert!(
+        kept.admit_exact_snap(&[&tail[..], &[7]].concat(), 40)
+            .is_none()
+    );
+    kept.finish(c.slot, Vec::new());
+    held.sort_unstable();
+    assert_eq!(kept.take_gone(), held);
+    // A miss that drops a tail, then fails, reports it.
+    let mut kept = Kept::paged(3, 128, 8, 16);
+    let tails = [1, 2].map(|t| {
+        let a = kept.admit_exact_snap(&[t; 40], 0).unwrap();
+        kept.grow(a.slot, 40).unwrap();
+        kept.finish_exact_snaps(a.slot, vec![t; 40], vec![(20, 6)], 40);
+        a.slot
+    });
+    let c = kept.admit_exact_snap(&[9; 64], 0).unwrap();
+    kept.grow(c.slot, 64).unwrap();
+    assert!(kept.admit_exact_snap(&[8; 128], 0).is_none());
+    kept.finish(c.slot, Vec::new());
+    // One tail is gone. The other keeps its ID.
+    let gone = kept.take_gone();
+    let live = tails.iter().find(|s| !gone.contains(s));
+    assert_eq!(
+        (gone.len(), live.map(|&s| kept.snap_ids(s))),
+        (1, Some(vec![6]))
+    );
 }

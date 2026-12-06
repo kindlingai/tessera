@@ -1,12 +1,33 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
+pub use batch::{batch_should_chain, pad_tail, prune_batch_drafts, row_lp, take_cols};
+pub use depth::LoadDepth;
 use length::{ADAPTIVE, FIXED, LENGTHS};
+use serde::{Deserialize, Serialize};
 use tessera_engine_comm::{Reader, Writer};
 
+mod batch;
+mod depth;
+#[cfg(test)]
+mod depth_test;
 mod length;
 
+tessera_engine_settings::declare_registry!(SPEC = "speculative");
+tessera_engine_settings::declare_metric!(
+    STEPS in SPEC = Counter "tessera:spec_verify_steps_total",
+    "Target verification steps run with draft tokens."
+);
+tessera_engine_settings::declare_metric!(
+    DRAFTED in SPEC = Counter "tessera:spec_draft_tokens_total",
+    "Draft tokens verified by the target model."
+);
+tessera_engine_settings::declare_metric!(
+    ACCEPTED in SPEC = Counter "tessera:spec_accepted_tokens_total",
+    "Draft tokens accepted by the target model."
+);
+
 /// Speculative decoding telemetry for one generation call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecStats {
     /// Target verification launches run.
     pub steps: usize,
@@ -16,6 +37,8 @@ pub struct SpecStats {
     pub accepted: usize,
     /// Total tokens emitted to the caller.
     pub emitted: usize,
+    /// Verify steps by accepted draft count.
+    pub accepted_hist: Vec<usize>,
     /// Verify steps proposed by the DFlash drafter.
     pub dflash_steps: usize,
     /// Verify steps proposed by the MTP drafter.
@@ -25,6 +48,61 @@ pub struct SpecStats {
 }
 
 impl SpecStats {
+    /// Records one verify step's draft and accepted counts.
+    pub fn record(&mut self, drafted: usize, accepted: usize) {
+        self.steps += 1;
+        self.drafted += drafted;
+        self.accepted += accepted;
+        if self.accepted_hist.len() <= accepted {
+            self.accepted_hist.resize(accepted + 1, 0);
+        }
+        self.accepted_hist[accepted] += 1;
+    }
+
+    /// Updates global Prometheus counters for one verify step.
+    pub fn record_metrics(drafted: usize, accepted: usize) {
+        STEPS.add(1);
+        DRAFTED.add(drafted as u64);
+        ACCEPTED.add(accepted as u64);
+    }
+
+    /// Records one verify step, updates metrics, and sends `Event::Spec`.
+    pub fn record_emit(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        emit: &mut dyn FnMut(crate::Event) -> bool,
+    ) -> bool {
+        self.record(drafted, accepted);
+        Self::emit(drafted, accepted, emit)
+    }
+
+    /// Updates global metrics and sends `Event::Spec` to `emit`.
+    pub fn emit(
+        drafted: usize,
+        accepted: usize,
+        emit: &mut dyn FnMut(crate::Event) -> bool,
+    ) -> bool {
+        Self::record_metrics(drafted, accepted);
+        emit(crate::Event::Spec { drafted, accepted })
+    }
+
+    /// Sums `Event::Spec` entries in `events`.
+    pub fn from_events(events: &[crate::Event]) -> Self {
+        let mut out = Self::default();
+        for ev in events {
+            if let crate::Event::Spec { drafted, accepted } = *ev {
+                out.record(drafted, accepted);
+            }
+        }
+        out
+    }
+
+    /// Returns `(steps, drafted, accepted, accepted_hist)` for checks.
+    pub fn counts(&self) -> (usize, usize, usize, &[usize]) {
+        (self.steps, self.drafted, self.accepted, &self.accepted_hist)
+    }
+
     /// Average tokens produced per speculative verify step.
     pub fn mean_step(&self) -> f32 {
         if self.steps == 0 {
@@ -154,6 +232,9 @@ pub struct SpecLen {
 }
 
 impl SpecLen {
+    /// Maximum draft tokens tracked per round.
+    pub const MAX_K: usize = MAX_K;
+
     /// Fixed draft length policy capped at `max_k`.
     pub fn fixed(max_k: usize) -> Self {
         let cap = max_k.clamp(1, MAX_K);
@@ -338,11 +419,17 @@ impl SpecLen {
 
     /// Updates estimates after verifying `k` drafts with `accepted` matches.
     pub fn observe(&mut self, k: usize, accepted: usize, lp: Option<&[f32]>) {
+        self.observe_held(k, accepted, lp, false);
+    }
+
+    /// `observe`. With `hold`, rates past `k` do not decay.
+    pub fn observe_held(&mut self, k: usize, accepted: usize, lp: Option<&[f32]>, hold: bool) {
         let k = k.min(MAX_K);
         if k == 0 {
             return;
         }
-        for j in 1..=MAX_K {
+        let decayed = if hold { k } else { MAX_K };
+        for j in 1..=decayed {
             self.pn[j] *= self.pos_decay;
             self.pk[j] *= self.pos_decay;
             for b in 0..BUCKETS {

@@ -7,7 +7,12 @@ like text and images to tokens for the engine to work with.
 <!-- crate table -->
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
-<tr><td><a href="bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td colspan="3"><a href="bundle"><b>bundle/</b></a></td></tr>
+<tr><td>&emsp;<a href="bundle/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td>&emsp;<a href="bundle/core">core/</a></td><td>tessera-bundle-core</td><td>Bundle, weights and registries that model families share</td></tr>
+<tr><td>&emsp;<a href="bundle/dense">dense/</a></td><td>tessera-bundle-dense</td><td>Dense decoder families, GGUF files and step taps</td></tr>
+<tr><td>&emsp;<a href="bundle/draft">draft/</a></td><td>tessera-bundle-draft</td><td>Draft models that speculate for a target model</td></tr>
+<tr><td>&emsp;<a href="bundle/moe">moe/</a></td><td>tessera-bundle-moe</td><td>Latent-attention and routed-expert families</td></tr>
 <tr><td><a href="chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
 <tr><td><a href="checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td><a href="cli">cli/</a></td><td>tessera-cli</td><td>Installs the tesserax command from the tessera-command release it names</td></tr>
@@ -15,7 +20,7 @@ like text and images to tokens for the engine to work with.
 <tr><td><a href="command">command/</a></td><td>tessera-command</td><td>The tesserax command: opens a recipe, then serves, fetches or runs tasks</td></tr>
 <tr><td><a href="eval">eval/</a></td><td>tessera-eval</td><td>Measures a recipe's model: batch speed, and parity with a reference</td></tr>
 <tr><td><a href="grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
-<tr><td><a href="http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server on std threads with keep-alive and SSE</td></tr>
+<tr><td><a href="http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td><a href="overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
 <tr><td><a href="recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
 <tr><td><a href="script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>

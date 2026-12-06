@@ -245,6 +245,7 @@ pub struct Settings {
     /// Read-only directory of prebuilt portable kernel images.
     pub kernel_pack: Option<PathBuf>,
     /// Toolkit folders set by variable, as `(name, path)`.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub toolkit_homes: Vec<(String, PathBuf)>,
     /// Extra flags passed to NVRTC or hiprtc.
     pub nvrtc: Vec<String>,
@@ -256,10 +257,8 @@ pub struct Settings {
     pub device: Option<usize>,
     /// Display-carveout lender settings. `None` turns borrowing off.
     pub attic: Option<Attic>,
-    /// Minimum batch rows for split-batch comm/compute overlap. `0` disables.
-    pub split_rows: usize,
-    /// Minimum batch rows for row ownership across ranks. `0` disables.
-    pub own_rows: usize,
+    /// Deprecated env vars mapped to `(kernel:knob, value)`.
+    pub legacy_knobs: Vec<(String, u64)>,
     /// Optional sidecar vision checkpoint path override.
     pub vision_path: Option<PathBuf>,
 }
@@ -287,20 +286,32 @@ impl Default for Settings {
             kernels: None,
             kernel_cache: None,
             kernel_pack: None,
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             toolkit_homes: Vec::new(),
             nvrtc: Vec::new(),
             dump_sites: None,
             lower_report: None,
             device: None,
             attic: None,
-            split_rows: 4096,
-            own_rows: 64,
+            legacy_knobs: Vec::new(),
             vision_path: None,
         }
     }
 }
 
 impl Settings {
+    /// Record the toolkit folders. CUDA and ROCm read them.
+    pub fn set_toolkit_homes(&mut self, homes: Vec<(String, PathBuf)>) {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        {
+            self.toolkit_homes = homes;
+        }
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        {
+            let _ = homes;
+        }
+    }
+
     /// The GPU plans run on, or `None` for the host.
     pub fn gpu(&self) -> Option<Backend> {
         match self.backend {

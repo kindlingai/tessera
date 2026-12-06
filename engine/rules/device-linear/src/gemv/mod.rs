@@ -39,6 +39,17 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=16, unset;
 }
 
+tessera_lower::knob_table! {
+    kernel "rocm_gemv_bf16" as RocmBf16Tune;
+    narrow_max_n = 128, knob 1..=1024;
+    narrow4_max_n = 512, knob 1..=2048;
+    coop_min_k = 1024, knob 256..=8192;
+    max_groups = 80, knob 40..=65535;
+    max_groups = 192, chip "gfx1100";
+    max_groups = 120, chip "gfx1101";
+    max_groups = 128, chip "gfx1201";
+}
+
 const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
 
@@ -130,7 +141,7 @@ fn warped_entry(
     x_bf16: bool,
     y_bf16: bool,
 ) -> &'static str {
-    if warps == WARPS || !(1..=16).contains(&warps) {
+    if warps == WARPS {
         return base;
     }
     let io = usize::from(x_bf16) * 2 + usize::from(y_bf16);
@@ -142,7 +153,7 @@ fn int4_entry(k: usize, warps: usize, x_bf16: bool, y_bf16: bool) -> &'static st
         return warped_entry("tessera_gemv_int4", &INT4_ENTRIES, warps, x_bf16, y_bf16);
     }
     let io = usize::from(x_bf16) * 2 + usize::from(y_bf16);
-    INT4_K256_ENTRIES[warps.clamp(1, 16) - 1][io]
+    INT4_K256_ENTRIES[warps - 1][io]
 }
 
 fn spec(k: &FastGemv) -> Spec {
@@ -189,11 +200,16 @@ fn spec(k: &FastGemv) -> Spec {
         (true, Bf16 | Bf16R4 | Bf16R2) => {
             let (entry, rows, smem) = match kind {
                 Bf16R4 => ("rocm_gemv_bf16_r4", 2, 8 * 4),
-                Bf16R2 => ("rocm_gemv_bf16_r2", 2, 0),
+                Bf16R2 => ("rocm_gemv_bf16_r2", 4, 0),
                 _ => ("rocm_gemv_bf16", 16, 0),
             };
             let trip = rocm_trip(8.0, 4.0, 0.0, 0.0);
-            (entry, "rocm_gemv_bf16", smem, n.div_ceil(rows), trip)
+            let groups = match kind {
+                Bf16R4 => n.div_ceil(rows).min(k.max_groups),
+                Bf16R2 => n.div_ceil(rows).min(4096),
+                _ => n.div_ceil(rows),
+            };
+            (entry, "rocm_gemv_bf16", smem, groups, trip)
         }
         (true, Bf16Narrow | Bf16Narrow4) => {
             let (entry, smem) = match kind {
@@ -257,7 +273,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     sizes = [1, self.n, self.k],
     work = self.n * self.k,
     accepts = gemv_accepts,
-    emits = gemv_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = gemv_needs(self),
     order = Order::PerConfig,
     source = gemv_source(self),
@@ -271,7 +287,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
         self.warps, self.custom_warps, self.min_blocks, self.kind, self.form.name(),
-        (self.x_bf16, self.y_bf16, self.rocm, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits)),
+        (self.x_bf16, self.y_bf16, self.rocm, self.prefetch, self.load_hint, self.unroll, self.rms_eps.map(f32::to_bits), self.max_groups),
     )),
     unproven,
 )]
@@ -287,6 +303,7 @@ struct FastGemv {
     prefetch: Option<u32>,
     load_hint: Option<u32>,
     unroll: Option<u32>,
+    max_groups: usize,
     kind: GemvKind,
     rms_eps: Option<f32>,
     x_bf16: bool,
@@ -311,10 +328,6 @@ fn gemv_accepts(k: &FastGemv, input: usize, form: &dyn Stored) -> bool {
         return form.name() == "f32";
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
-}
-
-fn gemv_emits(k: &FastGemv, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
 }
 
 fn gemv_needs(k: &FastGemv) -> Needs {
@@ -370,13 +383,19 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
         GemvKind::F32Narrow => (k.warps * 128) as f64,
         GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::Q4_0 => 1024.0,
     };
-    let trips = k.k as f64 / step;
     let spec = k.spec();
+    let total_groups = match (k.rocm, k.kind) {
+        (true, GemvKind::Bf16R4) => k.n.div_ceil(2),
+        (true, GemvKind::Bf16R2) => k.n.div_ceil(4),
+        _ => spec.groups,
+    };
+    let passes = total_groups.div_ceil(spec.groups.max(1));
+    let trips = (k.k as f64 / step).max(1.0) * passes as f64;
     let mut load = gemv_load_for(
         k.form,
         [k.n, k.k],
         [spec.groups, k.warps * 32],
-        trips.max(1.0),
+        trips,
         spec.trip,
         [if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 }],
     )?;
@@ -408,7 +427,7 @@ pub(crate) fn peel_rms(tree: &Tree, raw_x: T, k: usize) -> Option<(T, f32)> {
     let Term::Stage(Stage::Rms { eps }) = &x_node.term else {
         return None;
     };
-    if *eps < 0.0 {
+    if !eps.is_finite() || *eps < 0.0 {
         return None;
     }
     let &x_in = x_node.args.first()?;
@@ -420,16 +439,10 @@ pub(crate) fn peel_rms(tree: &Tree, raw_x: T, k: usize) -> Option<(T, f32)> {
 type GemvPick = (GemvKind, T, bool, Option<f32>);
 
 /// CUDA kind, peeled input, bf16 flag, and RMS eps.
-fn cuda_kind(
-    tree: &Tree,
-    mat: T,
-    n: usize,
-    k: usize,
-    _mode: u32,
-) -> Option<Result<GemvPick, String>> {
+fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick, String>> {
     let node = tree.node(mat);
     let (raw_x, w) = (node.args[0], node.args[1]);
-    let bf16_tune = Bf16Tune::of(&tree.knobs);
+    let bf16_tune = Bf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
     let narrow_max_n = bf16_tune.narrow_max_n();
     let (x, rms_eps) = if tree.node(w).form.name() == "f32"
         && k.is_multiple_of(4)
@@ -495,11 +508,21 @@ fn rocm_kind(
     if node.form.name() != "f32" || tree.node(x).form.name() != "f32" || !tree.leaf(w) {
         return Some(Err("rocm_gemv requires f32 io and leaf weight".into()));
     }
-    let kind = match tree.node(w).form.name() {
-        "bf16" if k.is_multiple_of(8) && n <= 128 && k >= 1024 => GemvKind::Bf16Narrow,
-        "bf16" if k.is_multiple_of(8) && n <= 512 && k >= 1024 => GemvKind::Bf16Narrow4,
-        "bf16" if k.is_multiple_of(8) && k >= 1024 && n <= 4096 => GemvKind::Bf16R4,
-        "bf16" if k.is_multiple_of(8) && k >= 256 && n <= 2048 => GemvKind::Bf16R2,
+    let w_form = tree.node(w).form.name();
+    if tree.chip.starts_with("gfx12") && matches!(w_form, "int4_g32" | "q4_0" | "mxfp8") {
+        return None;
+    }
+    let tune = RocmBf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
+    let coop_min_k = tune.coop_min_k();
+    let kind = match w_form {
+        "bf16" if k.is_multiple_of(8) && n <= tune.narrow_max_n() && k >= coop_min_k => {
+            GemvKind::Bf16Narrow
+        }
+        "bf16" if k.is_multiple_of(8) && n <= tune.narrow4_max_n() && k >= coop_min_k => {
+            GemvKind::Bf16Narrow4
+        }
+        "bf16" if k.is_multiple_of(8) && k >= coop_min_k => GemvKind::Bf16R4,
+        "bf16" if k.is_multiple_of(8) && k >= 256 => GemvKind::Bf16R2,
         "bf16" if k.is_multiple_of(8) => GemvKind::Bf16,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "f32" if k.is_multiple_of(4) && n <= 128 && k >= 256 => GemvKind::F32Narrow,
@@ -522,7 +545,7 @@ fn rocm_kind(
 }
 
 /// Matmul, mode, scales, and the optional other operand.
-type GemvSite = (T, u32, f32, f32, Option<T>);
+pub type GemvSite = (T, u32, f32, f32, Option<T>);
 
 fn check_gemv(
     tree: &Tree,
@@ -549,24 +572,25 @@ fn check_gemv(
     let picked = if rocm {
         rocm_kind(tree, mat, n, k, mode).map(|r| r.map(|(k, b)| (k, x, b, None)))
     } else {
-        cuda_kind(tree, mat, n, k, mode)
+        cuda_kind(tree, mat, n, k)
     };
     let (kind, x, x_bf16, rms_eps) = match picked? {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
     let bf16 = kind.is_bf16();
+    let target = crate::plan_target(tree, 1);
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let (mut prefetch, mut load_hint, mut unroll) = (None, None, None);
     let (warps, custom_warps, min_blocks) = if rocm {
         let threads = match kind {
             GemvKind::Bf16Narrow | GemvKind::Bf16R4 | GemvKind::F32Narrow => THREADS,
-            GemvKind::Bf16Narrow4 | GemvKind::F32 => 128,
+            GemvKind::Bf16Narrow4 | GemvKind::Bf16R2 | GemvKind::F32 => 128,
             _ => 64,
         };
         (threads / 32, false, None)
     } else if kind == GemvKind::Mxfp8 {
-        let t = Mxfp8Tune::of(&tree.knobs);
+        let t = Mxfp8Tune::at(&tree.knobs, target);
         let w = if t.narrow_max_n() > 0 && n <= t.narrow_max_n() {
             t.narrow_warps()
         } else {
@@ -575,20 +599,25 @@ fn check_gemv(
         (prefetch, load_hint, unroll) = (u(t.prefetch()), u(t.load_hint()), u(t.unroll()));
         (w, w != WARPS, u(t.min_blocks()))
     } else if kind == GemvKind::Int4 {
-        let t = Int4Tune::of(&tree.knobs);
+        let t = Int4Tune::at(&tree.knobs, target);
         let w = t.warps();
         (w, w != WARPS, u(t.min_blocks()))
     } else if matches!(kind, GemvKind::F32 | GemvKind::F32Narrow) {
-        let t = F32Tune::of(&tree.knobs);
+        let t = F32Tune::at(&tree.knobs, target);
         let w = t.warps(|| if n <= 16 && k >= 4096 { 16 } else { WARPS });
         (w, w != WARPS, u(t.min_blocks()))
     } else {
-        let t = Bf16Tune::of(&tree.knobs);
+        let t = Bf16Tune::at(&tree.knobs, target);
         let (w, custom) = match t.warps() {
             Some(w) if bf16 => (w, true),
             _ => (WARPS, false),
         };
         (w, custom, u(t.min_blocks()))
+    };
+    let max_groups = if rocm {
+        RocmBf16Tune::at(&tree.knobs, target).max_groups()
+    } else {
+        usize::MAX
     };
     let kernel = FastGemv {
         n,
@@ -602,6 +631,7 @@ fn check_gemv(
         prefetch,
         load_hint,
         unroll,
+        max_groups,
         kind,
         rms_eps,
         x_bf16,
@@ -614,8 +644,11 @@ fn check_gemv(
     let bf16_narrow = !rocm
         && kind == GemvKind::Bf16
         && n <= 512
-        && k >= Bf16Tune::of(&tree.knobs).narrow_min_k()
-        && tree.knobs.get("fast_gemv_bf16", "narrow_max_n").is_none();
+        && k >= Bf16Tune::at(&tree.knobs, target).narrow_min_k()
+        && tree
+            .knobs
+            .at("fast_gemv_bf16", "narrow_max_n", &target)
+            .is_none();
     if bf16_narrow {
         drafts.push(
             Draft::new(
@@ -632,17 +665,17 @@ fn check_gemv(
     Some(Ok(drafts))
 }
 
-fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
+fn propose_with<const ROCM: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_name = tree.node(at).form.name();
-    if !matches!(y_name, "f32" | "bf16") || (rocm && y_name != "f32") {
+    if !matches!(y_name, "f32" | "bf16") || (ROCM && y_name != "f32") {
         return None;
     }
     let site = gemv_epi(tree, at)?;
-    check_gemv(tree, site, y_name == "bf16", rocm)?.ok()
+    check_gemv(tree, site, y_name == "bf16", ROCM)?.ok()
 }
 
 /// Shared epilogues, `tanh`, and gated `sigmoid` or `tanh`.
-fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
+pub fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
     let node = tree.node(at);
     if node.term == Term::Stage(Stage::Mul)
         && let Some(&b) = node.args.get(1)
@@ -659,6 +692,7 @@ fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
             let mode = match cnode.term {
                 Term::Stage(Stage::Act(Act::Sigmoid)) => 4,
                 Term::Stage(Stage::Act(Act::Tanh)) => 5,
+                Term::Stage(Stage::Act(Act::Silu)) => 6,
                 _ => continue,
             };
             let mat = cnode.args[0];
@@ -677,26 +711,10 @@ fn gemv_epi(tree: &Tree, at: T) -> Option<GemvSite> {
     Some((mat, mode, a, b, None))
 }
 
-fn why_with(tree: &Tree, at: T, rocm: bool) -> Option<String> {
-    let y_bf16 = !rocm && tree.node(at).form.name() == "bf16";
-    check_gemv(tree, (at, 0, 1.0, 1.0, None), y_bf16, rocm)?.err()
+fn why_with<const ROCM: bool>(tree: &Tree, at: T) -> Option<String> {
+    let y_bf16 = !ROCM && tree.node(at).form.name() == "bf16";
+    check_gemv(tree, (at, 0, 1.0, 1.0, None), y_bf16, ROCM)?.err()
 }
 
-fn propose_gemv(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_with(tree, at, false)
-}
-
-fn why_gemv(tree: &Tree, at: T) -> Option<String> {
-    why_with(tree, at, false)
-}
-
-fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_with(tree, at, true)
-}
-
-fn why_rocm(tree: &Tree, at: T) -> Option<String> {
-    why_with(tree, at, true)
-}
-
-cuda_rule!("fast_gemv", propose_gemv, why = why_gemv);
-rocm_rule!("rocm_gemv", propose_rocm, why = why_rocm);
+cuda_rule!("fast_gemv", propose_with::<false>, why = why_with::<false>);
+rocm_rule!("rocm_gemv", propose_with::<true>, why = why_with::<true>);

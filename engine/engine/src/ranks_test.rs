@@ -150,21 +150,23 @@ fn multimodal_mla_ranks() {
     let hidden = c.stack.hidden as usize;
     let g = mla::stepper::<mla::RotatedMoe>(&c);
     let open = |g: tessera_graph::Graph, links: Option<[tessera_engine_comm::Sockets; 2]>, on| {
-        let mut settings = host_settings();
+        let settings = host_settings();
+        let mut recipe = Recipe::default();
         if on {
-            (settings.own_rows, settings.split_rows) = (4, 8);
+            recipe.shape.parse("ranks:own_rows=4").unwrap();
+            recipe.shape.parse("ranks:split_rows=8").unwrap();
         }
         let stored = float_weights(&g, 3);
         let mut eng = match links {
             Some([s, c]) => Engine::open_ranked(
                 g,
                 64,
-                (&Recipe::default(), &settings),
+                (&recipe, &settings),
                 two_place(true),
                 s,
                 Box::new(c) as Box<dyn Transport>,
             ),
-            None => Engine::open(g, 64, &Recipe::default(), &settings),
+            None => Engine::open(g, 64, &recipe, &settings),
         }
         .unwrap();
         eng.load(&stored).unwrap();
@@ -218,4 +220,121 @@ fn multimodal_mla_ranks() {
     assert!(covered.clone().all(|c| (c.0 as usize) < graph.nodes.len()));
     lead.dismiss().unwrap();
     follower.join().unwrap();
+}
+
+fn wide_glm53() -> tessera_graph::Graph {
+    let mut c = tessera_models::mla::Config::glm53_small();
+    c.stack.ffn = 512;
+    tessera_models::mla::stepper::<tessera_models::mla::RotatedMoe>(&c)
+}
+
+#[test]
+fn own_attn_glm53() {
+    use tessera_graph::{
+        Composite, DimExpr, DimName, Op, Parts, Row, Stage, own_rows_attn, shard, split_batch, trim,
+    };
+    let base = trim(
+        &tessera_models::mla::stepper::<tessera_models::mla::RotatedMoe>(
+            &tessera_models::mla::Config::glm53_small(),
+        ),
+        0,
+    )
+    .unwrap();
+    let sharded = shard(&base, &Parts::even(2)).unwrap().graph;
+    for g in [
+        own_rows_attn(&sharded).unwrap(),
+        own_rows_attn(&split_batch(&sharded, 0).unwrap()).unwrap(),
+    ] {
+        let is = |n: &tessera_graph::Node, s: Stage| n.op == Op::Row(Row(vec![s]));
+        let row_ar = g
+            .nodes
+            .iter()
+            .filter(|n| is(n, Stage::AllReduce) && n.ty.shape.0[0] != DimExpr::Dim(DimName::Picks))
+            .count();
+        assert_eq!(row_ar, 0, "unexpected row all_reduce");
+        assert!(g.nodes.iter().any(|n| is(n, Stage::ReduceScatter)));
+        assert!(g.nodes.iter().any(|n| is(n, Stage::GatherRows)));
+        assert!(g.nodes.iter().any(|n| is(n, Stage::OwnRows)));
+        for r in g.regions.iter().filter(|r| r.kind == Composite::Attention) {
+            let span = &g.nodes[r.start.0 as usize..r.end.0 as usize];
+            assert!(!span.iter().any(|n| is(n, Stage::ReduceScatter)));
+            assert!(!span.iter().any(|n| is(n, Stage::AllReduce)));
+            for n in span.iter().filter(|n| matches!(n.op, Op::Attend(_))) {
+                assert_eq!(n.ty.placement, tessera_graph::Placement::Owned { axis: 0 });
+            }
+        }
+    }
+}
+
+#[test]
+fn split_batch_overlaps_glm53() {
+    use tessera_graph::{DimName, HALF_ROWS, Parts, shard, split_batch, trim};
+    use tessera_lower::{Cluster, Device, lower};
+    use tessera_run_device::testing::host;
+
+    let base = trim(&wide_glm53(), 0).unwrap();
+    let parts = Parts::even(2);
+    let mut sharded = shard(&base, &parts).unwrap().graph;
+    for node in &mut sharded.nodes {
+        if let tessera_graph::Op::Row(r) = &node.op
+            && r.0.contains(&tessera_graph::Stage::AllReduce)
+        {
+            node.numerics.get_or_insert_default().wire = Some(tessera_graph::DType::F32);
+        }
+    }
+    let split = split_batch(&sharded, 0).unwrap();
+    let device = Device::guess(&host())
+        .zoned(Cluster::two("a", "b"))
+        .ranked(vec![0, 1])
+        .as_rank(0);
+    let sizes = [
+        (DimName::Seqs, 2),
+        (DimName::Rows, 8),
+        (HALF_ROWS, 4),
+        (DimName::Context, 16),
+        (DimName::Picks, 1),
+    ];
+    let plan = lower(&split, 0, &sizes, &device).unwrap();
+    let comm_steps: Vec<usize> = plan
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.lane == 1)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        comm_steps.len() >= 4,
+        "expected >= 4 lane-1 comm steps, got {}",
+        comm_steps.len()
+    );
+    // Count lane-1 comms overlapped with independent lane-0 compute.
+    let mut overlapped = 0usize;
+    for &ci in &comm_steps {
+        let out = plan.steps[ci].write;
+        let reader = plan.steps[ci + 1..]
+            .iter()
+            .position(|s| {
+                s.reads
+                    .iter()
+                    .any(|r| r.buffer == out.buffer && r.offset == out.offset)
+            })
+            .map(|d| ci + 1 + d);
+        let hidden = reader
+            .map(|ri| {
+                plan.steps[ci + 1..ri]
+                    .iter()
+                    .filter(|s| s.lane == 0)
+                    .count()
+            })
+            .unwrap_or(0);
+        if hidden >= 4 {
+            overlapped += 1;
+        }
+    }
+    // Every body comm except the final half-B join overlaps compute.
+    assert!(
+        overlapped >= 9,
+        "expected >= 9 overlapped body comms, got {overlapped} of {}",
+        comm_steps.len()
+    );
 }

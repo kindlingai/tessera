@@ -51,6 +51,10 @@ constexpr u32 DEC_ZERO_PHASE = 1u << 24u;
 #ifndef DEC_GEN_BLK
 #define DEC_GEN_BLK 2
 #endif
+// Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v2`.
+#define DEC_CAT3(a, b, c) a##b##c
+#define DEC_NAME3(a, b, c) DEC_CAT3(a, b, c)
+#define DEC_DN_EMITX(S, K2, B, W) DEC_DN_EMIT(S, K2, B, W)
 
 template <u32 WT_WORDS>
 union alignas(16) dec_fc1_smem {
@@ -94,10 +98,7 @@ static __device__ __forceinline__ bool dec_resolve_slot(
         const u32* rids = meta + 1u + 3u * max_t + off;
         if (tid < nr) sm_rids[tid] = rids[tid];
         prim::block_sync();
-        ds.b = b;
-        ds.raw = first + b;
-        ds.row0 = off;
-        ds.nr = nr;
+        ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
         if (k2 != 0u && mark_hit && tid == 0u && (slot == 0u || td[-3] != b)) {
             trellis::note_hit(w, b);
         }
@@ -106,10 +107,7 @@ static __device__ __forceinline__ bool dec_resolve_slot(
         u32 raw = meta[slot];
         if (raw < first || raw - first >= count) return false;
         u32 b = raw - first;
-        ds.b = b;
-        ds.raw = raw;
-        ds.row0 = slot;
-        ds.nr = 1u;
+        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u;
         if (k2 != 0u && mark_hit && tid == 0u) trellis::note_hit(w, b);
     }
     ds.mat = trellis::expert_mat(w, n, k, k2, ds.b, ds.ek);
@@ -156,6 +154,7 @@ template <template <u32, u32> class Run, class... A>
 static __device__ void dec_dispatch(u32 k2, u32 book, A&&... a) {
     switch (book) {
         case trellis::BOOK_PMCGX: dec_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); break;
+        case trellis::BOOK_PMUL1X: dec_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MUL1: dec_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MCG: dec_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...); break;
         default: break;
@@ -167,6 +166,7 @@ static __device__ void dec_k2_dispatch(u32 k2, u32 book, A&&... a) {
     switch (book) {
         case trellis::BOOK_PMUL1X_F16: dec_k2_by_bits<Run, trellis::BOOK_PMUL1X_F16>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_PMCGX: dec_k2_by_bits<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...); break;
+        case trellis::BOOK_PMUL1X: dec_k2_by_bits<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MUL1: dec_by_bits<Run, trellis::BOOK_MUL1>(k2, static_cast<A&&>(a)...); break;
         case trellis::BOOK_MCG: dec_by_bits<Run, trellis::BOOK_MCG>(k2, static_cast<A&&>(a)...); break;
         default: break;
@@ -293,7 +293,6 @@ static __device__ __forceinline__ void dec_fc1_arrive(
     float gate_cap, u32 c, u32 slot, u32 raw, u32 row0, u32 nr, u32* sm_btab, u32& sm_last) {
     u32 tid = threadIdx.x;
     u32 chunks = ffn >> 7u;
-    __threadfence();
     prim::block_sync();
     if (tid == 0u) {
         u32 cidx = slot * chunks + c;
@@ -469,6 +468,10 @@ DEC_FC1_FAST(dec_fc1_k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, 1536u, DEC_FC1_K3_BLK
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
 DEC_FC1_FAST(dec_fc1_k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, 2048u, DEC_PMCGX_BLK)
+#endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4
+DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _pmul1x_v2), DEC_ONLY_K2, trellis::BOOK_PMUL1X,
+             256u * DEC_ONLY_K2, (DEC_ONLY_K2 == 8 ? DEC_PMCGX_BLK : DEC_FC1_K3_BLK))
 #endif
 #undef DEC_FC1_FAST
 
@@ -854,6 +857,9 @@ DEC_DN_EMIT(k3_pmcgx_v2, 6u, trellis::BOOK_PMCGX, 1536u)
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && (!defined(DEC_ONLY_K2) || DEC_ONLY_K2 == 8))
 DEC_DN_EMIT(k4_pmcgx_v2, 8u, trellis::BOOK_PMCGX, 2048u)
+#endif
+#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 4
+DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_v2), DEC_ONLY_K2, trellis::BOOK_PMUL1X, 256u * DEC_ONLY_K2)
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 2 && !defined(DEC_ONLY_K2))
 DEC_DN_PMCGX

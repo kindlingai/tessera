@@ -165,12 +165,12 @@ pub(super) struct Begin<'a> {
 pub(super) fn begin<'a>(
     load: &'a Load,
     settings: &Settings,
-    batched: bool,
+    refuse_guided: bool,
 ) -> Result<Begin<'a>, String> {
     if load.on("--prefix-marks") {
         return Err("--prefix-marks does not combine with --draft or --mtp".into());
     }
-    let mode = match (batched, load.options.ranks.alone()) {
+    let mode = match (refuse_guided, load.options.ranks.alone()) {
         (true, _) => Some("batched speculative decoding"),
         (false, false) => Some("speculative decoding over ranks"),
         (false, true) => None,
@@ -558,11 +558,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.slots,
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
-    check_lowering(
-        o,
-        &mut engine,
-        Some((o.slots * (pair.draft_k + 1)).min(settings.own_rows)),
-    )?;
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_rows = (o.slots * (pair.draft_k + 1)).min(own);
+    check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let batched = o.slots > 1;
     let served = serving(

@@ -21,15 +21,20 @@ mod tune;
 use tune::PreSkTune;
 
 pub use mma::{TrellisMma, TrellisPreMma};
+pub use moe::{coded_compute, parse_trellis, prefill_min_rows};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
+pub(crate) use tessera_linear::trellis_form::{
+    arg_bits, elem, is_k2_form, max_tiles, meta_len, mx8_codes,
+};
+pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_cuda_site};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
-pub use tune::{DtrTune, pre_sk_splits};
+pub use tune::{DtrTune, plan_target, pre_sk_splits};
 
 const TRELLIS: &str = include_str!("mma.cu");
 const PREFILL: &str = include_str!("prefill.cu");
@@ -44,7 +49,7 @@ tessera_device::device_module!(pub(crate) prefill_source, pub(crate) prefill_sou
 pub(crate) const TARGET_GROUPS: usize = 288;
 
 pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let ibs = k / BLOCK;
     if let Some(want) = tune.splits() {
         let cap = ibs.clamp(1, 16);
@@ -74,7 +79,7 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> usize {
 }
 
 pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize {
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     let tile32_max = tune.prefill_tile32_max_rows();
     let wide_rows = tune.prefill_wide_rows();
     let wide_cols = tune.prefill_wide_cols();
@@ -99,8 +104,9 @@ pub(crate) fn cuda_pre_ks(
     k: usize,
     tile: usize,
 ) -> usize {
-    let pre = PreSkTune::of(&tree.knobs);
-    let dtr = DtrTune::of(&tree.knobs, rule);
+    let target = plan_target(tree, m);
+    let pre = PreSkTune::at(&tree.knobs, target);
+    let dtr = DtrTune::at(&tree.knobs, target, rule);
     let ibs = k / BLOCK;
     if let Some(want) = pre.splits().or_else(|| dtr.splits()) {
         let cap = want.min((ibs / 2).max(1));
@@ -125,7 +131,7 @@ pub(crate) fn cuda_pre_ks(
 }
 
 pub fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m <= tune.tile8_max_rows() {
         8
     } else if m <= tune.tile16_max_rows() {
@@ -168,55 +174,9 @@ pub(crate) fn prefill_defs(
     io_defs(defs, x_bf16, y_bf16, o_bf16)
 }
 
-/// Bytes of one `f32` or `bf16` element.
-pub(crate) fn elem(bf16: bool) -> usize {
-    if bf16 { 2 } else { 4 }
-}
-
-pub(crate) fn is_k2_form(k2: u32, book: u32) -> bool {
-    book >= 3 || !k2.is_multiple_of(2)
-}
-
 /// Whether codebook `book` is mul1-f16.
 pub(crate) fn is_mul1_f16(book: u32) -> bool {
     book == tessera_mem::trellis::MUL1_F16_BOOK
-}
-
-/// Whether every `(k2, book)` code runs on MXFP8 tiles.
-pub(crate) fn mx8_codes(codes: &[(u32, u32)]) -> bool {
-    codes.iter().all(|&(k2, book)| !is_k2_form(k2, book))
-}
-
-pub(crate) fn arg_bits(bits: u32, book: u32) -> u32 {
-    if is_k2_form(bits, book) {
-        bits
-    } else {
-        bits / 2
-    }
-}
-
-pub fn find_matmul(tree: &Tree, at: T, skip: Option<T>, depth: usize) -> Option<T> {
-    if Some(at) == skip || depth == 0 {
-        return None;
-    }
-    let node = tree.node(at);
-    if node.term == tessera_lower::Term::Op(tessera_graph::Op::Matmul) {
-        return Some(at);
-    }
-    if tree.leaf(at)
-        || matches!(
-            node.term,
-            tessera_lower::Term::Op(tessera_graph::Op::Select(_))
-        )
-    {
-        return None;
-    }
-    for &arg in &node.args {
-        if let Some(mm) = find_matmul(tree, arg, skip, depth - 1) {
-            return Some(mm);
-        }
-    }
-    None
 }
 
 fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<Draft>, String>> {
@@ -226,7 +186,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     } else {
         "trellis_mma"
     };
-    let tune = DtrTune::of(&tree.knobs, rule);
+    let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m >= tune.prefill_min_rows() {
         let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
         let cfg = prep_fuse::PrepCfg {
@@ -284,29 +244,12 @@ pub fn trellis_mma_draft(d: &Dense, mma: TrellisMma) -> Draft {
     draft
 }
 
-pub fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
-    let d = Dense::find_half(tree, at, BLOCK, true)?.ok()?;
-    let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
-    if tree.compute_at(mm) == Compute::Exact && is_k2_form(d.k2, d.book) {
-        return None;
-    }
-    Some(d)
-}
-
 /// Rotated or plain dense trellis matmul.
 fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Some((d, epi)) = match_cuda_site(tree, at, dense_pick) else {
         return Dense::find_half(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
-}
-
-pub(crate) fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
-    (rows / bm + count + 1).min(rows)
-}
-
-pub(crate) fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
-    1 + 3 * max_tiles(rows, count, bm) + rows + 2 * (count + 1)
 }
 
 pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize) -> usize {

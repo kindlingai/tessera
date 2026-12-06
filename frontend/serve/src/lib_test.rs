@@ -113,6 +113,39 @@ fn metrics_text() {
     assert!(has("# TYPE tessera:requests_running gauge"));
     assert!(has("# TYPE tessera:http_connections_open gauge"));
     assert!(has("# TYPE tessera:completion_requests_total counter"));
+    assert!(has("# TYPE tessera:spec_verify_steps_total counter"));
+    assert!(has("# TYPE tessera:spec_draft_tokens_total counter"));
+    assert!(has("# TYPE tessera:spec_accepted_tokens_total counter"));
+}
+
+/// Speculative stats appear under `usage.speculative` on all endpoints.
+#[test]
+fn speculative_usage() {
+    let mut spec = tessera_engine::SpecStats::default();
+    spec.record(4, 2);
+    spec.record(4, 0);
+    let want = json!({"steps": 2, "drafted": 8, "accepted": 2, "accepted_hist": [1, 0, 1]});
+    let mock = MockGenerator {
+        spec: Some(spec),
+        ..MockGenerator::default()
+    };
+    let slot = loaded(&Arc::new(mock), false);
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+    for (path, body) in [
+        ("/v1/chat/completions", json!({"messages": msgs})),
+        ("/v1/responses", json!({"input": "hi"})),
+        ("/v1/messages", json!({"max_tokens": 4, "messages": msgs})),
+    ] {
+        assert_eq!(
+            json(&slot, path, Some(body)).1["usage"]["speculative"],
+            want
+        );
+    }
+    let stream =
+        json!({"messages": msgs, "stream": true, "stream_options": {"include_usage": true}});
+    let (_, sse) = call(&slot, "/v1/chat/completions", Some(stream));
+    let last = crate::mocks::events(&sse).pop().unwrap();
+    assert_eq!(last["usage"]["speculative"], want);
 }
 
 #[test]
@@ -151,10 +184,16 @@ fn warm_rows_buckets() {
     use crate::task::{warm_prefill_rows, warm_rows};
     assert_eq!(warm_rows(1, None), vec![1]);
     assert_eq!(warm_rows(8, Some(4)), vec![1, 2, 4, 8, 3]);
-    assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 8, 10, 12]);
+    assert_eq!(warm_rows(6, Some(12)), vec![1, 2, 4, 6, 3, 5, 7, 8, 9, 12]);
     assert_eq!(
         warm_rows(8, Some(32)),
-        vec![1, 2, 4, 8, 3, 5, 6, 7, 10, 12, 14, 16, 20, 24, 32]
+        vec![1, 2, 4, 8, 3, 5, 6, 7, 9, 12, 16, 24, 32]
+    );
+    assert_eq!(
+        warm_rows(32, Some(256)),
+        vec![
+            1, 2, 4, 8, 16, 32, 3, 5, 6, 7, 9, 12, 24, 40, 48, 56, 64, 96, 128, 160, 192, 224, 256
+        ]
     );
     assert_eq!(warm_prefill_rows(1), Vec::<usize>::new());
     assert_eq!(warm_prefill_rows(4), vec![4]);

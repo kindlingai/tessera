@@ -138,7 +138,7 @@ pub(super) fn run(
             let now = start.elapsed().as_secs_f64();
             // A cut stop's last token shows only in `Done`.
             let count = match &step {
-                Step::Logprob(_) => seen,
+                Step::Logprob(_) | Step::Spec(_) => seen,
                 Step::Token { id, .. } => {
                     token_ids.push(*id);
                     seen + 1
@@ -385,6 +385,15 @@ fn merged(now: &Recipe, ask: &[u8], chunk: usize) -> Result<(Recipe, Lowers), St
     Ok((recipe, lowers))
 }
 
+/// Each step's `[key, estimate µs, bound µs]`, in step order.
+pub(super) fn step_us(steps: impl Iterator<Item = (String, (f64, f64))>) -> Value {
+    Value::Array(
+        steps
+            .map(|(k, (e, b))| json!([k, e * 1e6, b * 1e6]))
+            .collect(),
+    )
+}
+
 /// One report for `launch` under `recipe`.
 fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
     let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
@@ -392,6 +401,16 @@ fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, Strin
     let (plan, report) = (&lowered.plan, &lowered.report);
     let mut out = summary(report, plan);
     out["spots"] = spots(probe.graph_of(&lowered), plan, report);
+    let cost = probe.cost.clone().with(recipe);
+    // The estimate is timed when available.
+    let steps = plan.steps.iter().map(|s| {
+        let est = cost.step_seconds(plan, s).unwrap_or(f64::NAN);
+        (
+            Profile::key(s),
+            (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
+        )
+    });
+    out["step_us"] = step_us(steps);
     let rows = match launch {
         Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
     };
@@ -504,8 +523,17 @@ pub(super) fn plain_entries(tables: &[KnobTable], kernel: &str, name: &str) -> V
 }
 
 /// A knob as JSON, with any kernel base values.
-fn knob_row(kernel: &str, name: &str, range: (u64, u64), default: Option<u64>) -> Value {
+fn knob_row(
+    kernel: &str,
+    name: &str,
+    range: (u64, u64),
+    default: Option<u64>,
+    legacy_env: Option<&str>,
+) -> Value {
     let mut row = json!({"kernel": kernel, "name": name, "least": range.0, "most": range.1});
+    if let Some(env) = legacy_env {
+        row["legacy_env"] = json!(env);
+    }
     let held = BASES.iter().find_map(|b| {
         let d = b.defines.iter().find(|d| d.name == name)?;
         (b.kernel() == kernel).then_some((b, d))
@@ -724,7 +752,13 @@ impl Tune for Tuner {
         }
         let mut knobs = Vec::new();
         for k in tessera_engine::knobs() {
-            knobs.push(knob_row(k.kernel, k.name, (k.least, k.most), k.default));
+            knobs.push(knob_row(
+                k.kernel,
+                k.name,
+                (k.least, k.most),
+                k.default,
+                k.legacy_env,
+            ));
         }
         let mut weights = Vec::new();
         for w in &probe.graph().weights {

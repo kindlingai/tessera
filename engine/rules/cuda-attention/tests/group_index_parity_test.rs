@@ -3,6 +3,8 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 
+mod common;
+
 use std::collections::BTreeSet;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
@@ -129,45 +131,15 @@ fn cuda_sm120() -> Device {
 }
 
 #[test]
-fn group_index_launch_context() {
+fn group_index_long_context() {
     let g = index_graph(1, 1_048_576, 512, 2048);
-    let dev = cuda_sm120();
-    let plan = lower(&g, 0, &[(Rows, 2048), (Seqs, 1), (Context, 8192)], &dev).unwrap();
-    let pool = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_group_pool")
-        .expect("fast_group_pool");
-    let batch = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_group_index")
-        .expect("fast_group_index");
-    assert_eq!(batch.kernel.sizes(), &[2048, 2048, 16, 128]);
-    assert_eq!(pool.kernel.launches(pool).len(), 2);
-
-    let dec = lower(&g, 0, &[(Rows, 1), (Seqs, 1), (Context, 8192)], &dev).unwrap();
-    let dec_pool = dec
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_group_pool")
-        .expect("decode fast_group_pool");
-    assert_eq!(dec_pool.kernel.launches(dec_pool).len(), 1);
-}
-
-#[test]
-fn group_index_knobs_apply() {
-    let g = index_graph(1, 131_072, 512, 2048);
-    let mut dev = cuda_sm120();
-    dev.knobs.parse("fast_group_index:score_batch=32").unwrap();
-    dev.knobs.parse("fast_group_index:tile_groups=256").unwrap();
-    let plan = lower(&g, 0, &[(Rows, 128), (Seqs, 1), (Context, 32768)], &dev).unwrap();
-    let batch = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "fast_group_index")
-        .expect("fast_group_index");
-    assert_eq!(batch.kernel.launches(batch).len(), 8);
+    for rows in [2048, 1] {
+        let sz = [(Rows, rows), (Seqs, 1), (Context, 8192)];
+        let plan = lower(&g, 0, &sz, &cuda_sm120()).unwrap();
+        for name in ["fast_group_pool", "fast_group_index"] {
+            common::step_named(&plan, name);
+        }
+    }
 }
 
 fn bf16_round(v: f32) -> f32 {
@@ -401,4 +373,20 @@ fn check_candidates(
         overlap >= min_overlap,
         "{tag}: candidate overlap {overlap:.4} ({matched}/{total_valid}) below {min_overlap}"
     );
+}
+
+#[test]
+fn group_index_pool_knob() {
+    assert!(tessera_lower::knob_faults().is_empty());
+    assert_eq!(
+        tessera_lower::module::bare_bounds(include_str!("../src/group_index.cu"), Backend::Cuda),
+        0
+    );
+    let dev = cuda_sm120();
+    for bad in [
+        "fast_group_index:pool_min_blocks=0",
+        "fast_group_index:pool_min_blocks=13",
+    ] {
+        assert!(dev.clone().knobs.parse(bad).is_err(), "{bad} should fail");
+    }
 }

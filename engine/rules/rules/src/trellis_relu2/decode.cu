@@ -26,6 +26,15 @@ using namespace tessera;
 #else
 #define R2_DEC_K2_GEN_BLK R2_DEC_GEN_BLK
 #endif
+#ifndef R2_DEC_K2_EVICT
+#ifdef R2_DEC_EVICT
+#define R2_DEC_K2_EVICT R2_DEC_EVICT
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1210
+#define R2_DEC_K2_EVICT 0
+#else
+#define R2_DEC_K2_EVICT 1
+#endif
+#endif
 #ifndef R2_DEC_EVICT
 #define R2_DEC_EVICT 1
 #endif
@@ -78,7 +87,7 @@ static __device__ __forceinline__ const u8* r2_mat(
 
 template <u32 K2, u32 BOOK>
 static __device__ __forceinline__ trellis::word_map r2_dec_map(u32 lane) {
-    if constexpr (BOOK == trellis::BOOK_PMCGX || BOOK == trellis::BOOK_PMUL1X_F16) {
+    if constexpr (trellis::e4m3_pair(BOOK) || BOOK == trellis::BOOK_PMUL1X_F16) {
         return trellis::map_word_pair<K2>(lane);
     } else {
         return trellis::map_word<K2 / 2u>(lane);
@@ -100,6 +109,9 @@ static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
         case (trellis::BOOK_PMCGX << 4u) | 4u: Run<4u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMCGX << 4u) | 6u: Run<6u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMCGX << 4u) | 8u: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 4u: Run<4u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 6u: Run<6u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 8u: Run<8u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MUL1 << 4u) | 4u: Run<4u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MUL1 << 4u) | 6u: Run<6u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MUL1 << 4u) | 8u: Run<8u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
@@ -112,7 +124,7 @@ static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
 
 template <template <u32, u32> class Run, class... A>
 static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
-    if (book != trellis::BOOK_PMUL1X_F16 && book != trellis::BOOK_PMCGX) {
+    if (book != trellis::BOOK_PMUL1X_F16 && !trellis::e4m3_pair(book)) {
         r2_dispatch<Run>(k2, book, static_cast<A&&>(a)...); return;
     }
     u32 hk = (k2 >= 3u && k2 <= 6u) ? k2 : 8u;
@@ -126,6 +138,11 @@ static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
         case (trellis::BOOK_PMCGX << 4u) | 4u: Run<4u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMCGX << 4u) | 5u: Run<5u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMCGX << 4u) | 6u: Run<6u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 3u: Run<3u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 4u: Run<4u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 5u: Run<5u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 6u: Run<6u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_PMUL1X << 4u) | 8u: Run<8u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
         default: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
     }
 }
@@ -166,7 +183,7 @@ static __device__ __forceinline__ void r2_stage_acc(
 }
 
 static __device__ __forceinline__ u64 r2_evict_pol() {
-#if R2_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if R2_DEC_K2_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     u64 pol; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol)); return pol;
 #else
     return 0ull;
@@ -175,7 +192,7 @@ static __device__ __forceinline__ u64 r2_evict_pol() {
 
 static __device__ __forceinline__ void r2_ld_k2_evict(
     const u8* p, bool aligned, u64 pol, u32 dst[4]) {
-#if R2_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if R2_DEC_K2_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if (aligned) {
         asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
             : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]) : "l"(p), "l"(pol));
@@ -258,7 +275,7 @@ static __device__ __forceinline__ bool r2_up_setup(
         u32 b = td[0], off = td[1], nr = td[2];
         if (b >= count || nr == 0u) return false;
         if (lane < nr) rid_lane = (meta + 1u + 3u * max_t + off)[lane] / repeat;
-        ds.b = b; ds.raw = first + b; ds.row0 = off; ds.nr = nr;
+        ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
         if (uk2 != 0u && c == 0u && sk_idx == 0u && tid == 0u && (slot == 0u || td[-3] != b)) {
             trellis::note_hit(up_w, b);
         }
@@ -267,7 +284,7 @@ static __device__ __forceinline__ bool r2_up_setup(
         u32 raw = meta[slot];
         if (raw < first || raw - first >= count) return false;
         u32 b = raw - first;
-        ds.b = b; ds.raw = raw; ds.row0 = slot; ds.nr = 1u;
+        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u;
         if (uk2 != 0u && c == 0u && sk_idx == 0u && tid == 0u) trellis::note_hit(up_w, b);
     }
     ds.mat = r2_mat(up_w, ffn, hidden, uk2, ds.b, ds.ek);
@@ -679,7 +696,7 @@ static __device__ __forceinline__ bool r2_dn_setup(
             if (j < nr) r2_dn_zero<DUAL>(out, meta[1u + 3u * max_t + off + j], out_dim, ob0, has1, lane, out_bf16);
             return false;
         }
-        ds.b = b; ds.raw = first + b; ds.row0 = off; ds.nr = nr;
+        ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
         if (dk2 != 0u && ob0 == 0u && tid == 0u && (slot == 0u || td[-3] != b)) trellis::note_hit(down_w, b);
     } else {
         if (slot >= total_rows) return false;
@@ -689,7 +706,7 @@ static __device__ __forceinline__ bool r2_dn_setup(
             return false;
         }
         u32 b = raw - first;
-        ds.b = b; ds.raw = raw; ds.row0 = slot; ds.nr = 1u;
+        ds.b = b; ds.raw = b; ds.row0 = slot; ds.nr = 1u;
         if (dk2 != 0u && ob0 == 0u && tid == 0u) trellis::note_hit(down_w, b);
     }
     ds.mat = r2_mat(down_w, out_dim, ffn, dk2, ds.b, ds.ek);

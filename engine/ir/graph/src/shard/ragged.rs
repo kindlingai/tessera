@@ -1,8 +1,9 @@
 //! Ragged group sizing for uneven tensor-parallel splits.
 
 use super::{Fit, Shares, misfit, retype};
-use crate::infer::poly;
-use crate::node::{Graph, Op};
+use crate::infer::{poly, same};
+use crate::node::{Graph, Node, NodeId, Op, Row, Select};
+use crate::numerics::Numerics;
 use crate::parts::Parts;
 use crate::stages::Stage;
 use crate::types::Placement;
@@ -126,6 +127,7 @@ pub(crate) fn try_ragged(
             _ => {}
         }
     }
+    let has_3d = claimed.iter().any(|&w| typed.weights[w].ty.rank() == 3);
     let mut base_g = 0usize;
     let mut pref_g = 0usize;
     for (i, n) in typed.nodes.iter().enumerate() {
@@ -155,6 +157,7 @@ pub(crate) fn try_ragged(
             req = lcm(req, wa);
             pref = req;
             if wa == 1
+                && !has_3d
                 && sizes.len() == 2
                 && whole.is_multiple_of(16)
                 && whole / 16 >= split_ranks * 16
@@ -200,4 +203,77 @@ pub(crate) fn try_ragged(
         }
     }
     None
+}
+
+/// Splits 2D weight `w` on axis 1, summing readers.
+pub(crate) fn sum_weight(g: &mut Graph, w: u32) {
+    g.weights[w as usize].ty.placement = Placement::split(1);
+    let mut users: Vec<NodeId> = (0..g.nodes.len())
+        .filter(|&i| {
+            g.nodes[i].op == Op::Matmul
+                && g.nodes[i]
+                    .args
+                    .get(1)
+                    .is_some_and(|&a| g.node(a).op == Op::Weight(w))
+        })
+        .map(|i| NodeId(i as u32))
+        .collect();
+    users.reverse();
+    for target in users {
+        let sum = Node {
+            op: Op::Row(Row(vec![Stage::AllReduce])),
+            args: vec![target],
+            ty: g.node(target).ty.clone(),
+            numerics: Some(Numerics::default()),
+        };
+        super::insert(g, target, sum);
+    }
+}
+
+/// Splits downstream row matmuls coupled through shared column-split feeders.
+pub(crate) fn split_coupled(g: &mut Graph) {
+    loop {
+        let mut cur = g.clone();
+        let mut fail = None;
+        for i in 0..cur.nodes.len() {
+            if super::retype_node(&mut cur, i).is_err() {
+                fail = Some(i);
+                break;
+            }
+        }
+        let Some(at) = fail else {
+            return;
+        };
+        let nid = NodeId(at as u32);
+        if !super::returns(g, nid) {
+            return;
+        }
+        let x = cur.node(cur.node(nid).args[0]);
+        let split_last = matches!(
+            x.ty.placement,
+            Placement::Split { axis, .. } if axis as usize + 1 == x.ty.rank()
+        );
+        if !split_last {
+            return;
+        }
+        let Op::Weight(w) = g.node(g.node(nid).args[1]).op else {
+            return;
+        };
+        sum_weight(g, w);
+    }
+}
+
+/// Whether two weights share the same axis-0 length.
+pub(super) fn same_axis0(g: &Graph, a: u32, b: u32) -> bool {
+    let row = |w: u32| &g.weights[w as usize].ty.shape.0[0];
+    same(&g.dims, row(a), row(b)).unwrap_or(false)
+}
+
+/// Whether every reader of weight `w` is a matching gather.
+pub(super) fn only_gathers(g: &Graph, w: u32, ok: impl Fn(NodeId) -> bool) -> bool {
+    let is_w = |a: NodeId| g.node(a).op == Op::Weight(w);
+    g.nodes.iter().enumerate().all(|(j, n)| {
+        !n.args.iter().any(|&a| is_w(a))
+            || (n.op == Op::Select(Select::Gather) && is_w(n.args[0]) && ok(NodeId(j as u32)))
+    })
 }

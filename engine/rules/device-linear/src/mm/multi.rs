@@ -1,15 +1,17 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
-use super::mx8::{MX8_R64_SMEM, MxIo, Mxfp8Prep, mx_target, mx8_defs, mxfp8_pre_len, r64_is_k512};
+use super::mx8::{
+    MX8_R64_SMEM, MxIo, Mxfp8Prep, R64_KS, R64_WIDE_KS, mx8_defs, mxfp8_pre_len, r64_is_k512,
+};
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
 use tessera_device::Backend;
-use tessera_graph::{Order, Stage};
+use tessera_graph::Order;
 use tessera_linear::io::{pick_divisor, x_accepts};
-use tessera_linear::{MatmulBase, check_mm_base_with};
+use tessera_linear::{MatmulBase, find_mxfp8_siblings};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
 
 /// Two or three sibling MXFP8 projections launched on one grid.
@@ -19,8 +21,8 @@ use tessera_lower::{
     sizes = [self.m, self.total_n(), self.k],
     work = self.m * self.total_n() * self.k,
     accepts = multi_accepts,
-    emits = multi_emits,
-    emits_at = multi_emits_at,
+    emits = x_accepts(self.y_bf16, form),
+    emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
     needs = multi_needs(self),
     order = Order::PerConfig,
     source = multi_source,
@@ -33,6 +35,7 @@ use tessera_lower::{
         self.ks,
         self.tier,
         self.dbuf,
+        self.w8a16,
         self.x_bf16,
         self.y_bf16,
         self.min_blocks,
@@ -49,6 +52,7 @@ struct FastMmMulti {
     ks: usize,
     tier: u8,
     dbuf: bool,
+    w8a16: bool,
     x_bf16: bool,
     y_bf16: bool,
     min_blocks: Option<u32>,
@@ -120,10 +124,10 @@ fn multi_needs(k: &FastMmMulti) -> Needs {
             ..needs(Backend::Cuda, super::MX64_SMEM + split_pad, 256)
         };
     }
-    let mult = if k.k.is_multiple_of(512) { 2 } else { 1 };
+    let mx = super::mx_small_smem(k.k.is_multiple_of(512));
     Needs {
         bf16_tile: true,
-        ..needs(Backend::Cuda, mult * 16 * 140 * 4 + split_pad, 128)
+        ..needs(Backend::Cuda, mx + split_pad, 128)
     }
 }
 
@@ -133,14 +137,6 @@ fn multi_accepts(k: &FastMmMulti, input: usize, form: &dyn Stored) -> bool {
         (0, false) => x_accepts(k.x_bf16, form),
         _ => form.name() == k.form.name(),
     }
-}
-
-fn multi_emits(k: &FastMmMulti, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
-}
-
-fn multi_emits_at(k: &FastMmMulti, output: usize, form: &dyn Stored) -> bool {
-    output >= k.count as usize || x_accepts(k.y_bf16, form)
 }
 
 fn multi_source(k: &FastMmMulti) -> Source {
@@ -170,8 +166,13 @@ fn multi_source(k: &FastMmMulti) -> Source {
         k.y_bf16,
         false,
     );
-    if k.tier < 3 && k.k.is_multiple_of(512) {
-        defs.push(("MM_MX_DBUF", 1));
+    if k.tier < 3 {
+        if k.k.is_multiple_of(512) {
+            defs.push(("MM_MX_DBUF", 1));
+        }
+        if k.w8a16 {
+            defs.push(("MM_MX_W8A16", 1));
+        }
     }
     linear_source_with(k.entry(), defs)
 }
@@ -217,19 +218,28 @@ fn multi_load(k: &FastMmMulti, _: usize) -> Option<Load> {
         load.trip.fp8_flops = if k512 { 16_384.0 } else { 4_096.0 };
         load.trip.loads = if k512 { 10.25 } else { 3.0 };
         load.trip.width = 16.0;
-    } else if k.tier == 3 && k.dbuf {
-        load.trip.held = 80.0;
-        load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
-        load.trip.loads = 20.25;
-        load.trip.width = 16.0;
-        load.trip.e4m3 = 128.0;
     } else if k.tier == 3 {
-        load.trip.held = 80.0;
-        load.trip.bf16_flops = (2 * 64 * 64 * 256 / 256) as f64;
-        load.trip.loads = 20.25;
-        load.trip.width = 16.0;
-        load.trip.float = 128.0;
-        load.trip.e4m3 = 256.0;
+        let (fl, e4, sh) = if k.dbuf {
+            (192.0, 128.0, 32.0)
+        } else {
+            (320.0, 256.0, 48.0)
+        };
+        load.group_bytes = if k.dbuf {
+            super::MX64_DBUF_SMEM as f64
+        } else {
+            super::MX64_SMEM as f64
+        };
+        let t = &mut load.trip;
+        t.fresh = 0.0;
+        (
+            t.held,
+            t.bf16_flops,
+            t.loads,
+            t.width,
+            t.float,
+            t.e4m3,
+            t.shared,
+        ) = (133.0, 8192.0, 20.25, 16.0, fl, e4, sh);
     } else {
         let rows = match k.tier {
             0 => 8,
@@ -270,76 +280,11 @@ fn multi_launches(k: &FastMmMulti, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-fn has_fused_reader(tree: &Tree, t: T) -> bool {
-    if tree.root(t) {
-        return false;
-    }
-    let mut reader = None;
-    for u in ((t.0 + 1)..tree.len() as u32).map(T) {
-        if tree.node(u).args.contains(&t) {
-            if reader.is_some() {
-                return false;
-            }
-            reader = Some(u);
-        }
-    }
-    reader.is_some_and(|u| {
-        matches!(
-            tree.node(u).term,
-            Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_))
-        )
-    })
-}
-
 type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize, bool);
 
 fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<MultiGroup> {
-    let first = check_mm_base_with(tree, at, true, false)?.ok()?;
-    if first.form.name() != "mxfp8"
-        || first.x_mx8
-        || first.m < min_m
-        || first.m > 64
-        || !first.n.is_multiple_of(16)
-        || !first.k.is_multiple_of(k_align)
-        || has_fused_reader(tree, at)
-    {
-        return None;
-    }
-    let y_form = tree.node(at).form.name();
-    let y_bf16 = matches!(y_form, "bf16");
-    if !y_bf16 && y_form != "f32" {
-        return None;
-    }
-    let want_c = tree.compute_at(at);
-    let mut group = Vec::with_capacity(3);
-    group.push((at, first.w, first.n));
-    for i in ((first.x.0 + 1)..at.0).rev() {
-        let t = T(i);
-        let Some(Ok(s)) = check_mm_base_with(tree, t, true, false) else {
-            continue;
-        };
-        if s.x == first.x
-            && s.m == first.m
-            && s.k == first.k
-            && s.x_bf16 == first.x_bf16
-            && s.form.name() == "mxfp8"
-            && !s.x_mx8
-            && s.n.is_multiple_of(16)
-            && tree.node(t).form.name() == y_form
-            && tree.compute_at(t) == want_c
-            && !tree.outputs.iter().any(|(o, _)| *o == t)
-            && !((t.0 + 1)..at.0)
-                .map(T)
-                .any(|u| tree.node(u).args.contains(&t))
-            && !has_fused_reader(tree, t)
-        {
-            group.push((t, s.w, s.n));
-            if group.len() == 3 {
-                break;
-            }
-        }
-    }
-    if group.len() < 2 {
+    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, k_align)?;
+    if first.m < min_m || first.m > 64 {
         return None;
     }
     let total_nb: usize = group.iter().map(|&(_, _, n)| n / 16).sum();
@@ -396,7 +341,9 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
     if !r64_dbuf && tier != 3 {
         return None;
     }
-    let mx_tune = super::tune::Mxfp8Tune::of(&tree.knobs);
+    let target = crate::plan_target(tree, first.m);
+    let mx_tune = super::tune::Mxfp8Tune::at(&tree.knobs, target);
+    let w8a16 = tier < 3 && super::tune::mx_w8a16(&tree.knobs, target, first.m);
     let min_blocks = match tier {
         3 => mx_tune.tall_min_blocks(),
         1 | 2 => mx_tune.wide_min_blocks(),
@@ -405,12 +352,6 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
     .map(|v| v as u32);
     let (ns, reads) = pack_group(Read::Node(first.x), &group);
     let chunks = first.k / 256;
-    let div_down = |n: usize, mut d: usize| {
-        while d > 1 && !n.is_multiple_of(d) {
-            d -= 1;
-        }
-        d.max(1)
-    };
     let ks = if tier == 3 {
         let nb64 = total_nb / 4;
         let base = if chunks > 2 && chunks.is_multiple_of(2) {
@@ -421,12 +362,14 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         if chunks <= 1 || nb64 >= 64 {
             1
         } else {
-            div_down(base, (96 / nb64).clamp(1, 4).min(base))
+            let d = (96 / nb64).clamp(1, 4).min(base);
+            pick_divisor(base, d, d)
         }
     } else if chunks <= 1 || total_nb >= if tier > 0 { 112 } else { 128 } {
         1
     } else {
-        div_down(chunks, 240usize.div_ceil(total_nb).min(3).min(chunks))
+        let d = 240usize.div_ceil(total_nb).min(3).min(chunks);
+        pick_divisor(chunks, d, d)
     };
     let kernel = FastMmMulti {
         count: group.len() as u8,
@@ -436,6 +379,7 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         ks,
         tier,
         dbuf: tier == 3 && r64_dbuf,
+        w8a16,
         x_bf16: first.x_bf16,
         y_bf16,
         min_blocks,
@@ -463,18 +407,9 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     }
     let chunks = first.k / 256;
     let total_nb64 = total_nb / 4;
-    let base_ks = if chunks <= 1 || total_nb64 >= 32 {
-        1
-    } else {
-        let cap = 4usize.min(chunks);
-        pick_divisor(chunks, 48usize.div_ceil(total_nb64).clamp(1, cap), cap)
-    };
+    let base_ks = R64_KS.ks(chunks, total_nb64);
     let ks = if wide {
-        if chunks <= 1 || total_nb64 >= 128 {
-            return None;
-        }
-        let cap = if total_nb64 >= 32 { 6 } else { 9 }.min(chunks);
-        let wide_ks = pick_divisor(chunks, 160usize.div_ceil(total_nb64).clamp(1, cap), cap);
+        let wide_ks = R64_WIDE_KS.ks(chunks, total_nb64);
         if wide_ks <= base_ks {
             return None;
         }
@@ -483,7 +418,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         base_ks
     };
     let (ns, reads) = pack_group(Read::Draft(0), &group);
-    let mx_tune = super::mx8::Mx8Tune::at(&tree.knobs, mx_target(tree, first.m));
+    let mx_tune = super::mx8::Mx8Tune::at(&tree.knobs, crate::plan_target(tree, first.m));
     let evict = mx_tune.evict().map(|v| v as u32);
     let prep = Mxfp8Prep {
         m: first.m,
@@ -500,6 +435,7 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
         ks,
         tier: 4,
         dbuf: false,
+        w8a16: false,
         x_bf16: first.x_bf16,
         y_bf16,
         min_blocks: None,

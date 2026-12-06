@@ -324,35 +324,27 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
     let mut rows = vec![1];
     let mut n = 2usize;
     while n < slots {
-        rows.push(n);
+        let b = tessera_engine::row_bucket(n);
+        if !rows.contains(&b) {
+            rows.push(b);
+        }
         n = n.saturating_mul(2);
     }
     if slots > 1 {
-        rows.push(slots);
-    }
-    if let Some(extra) = extra_rows.filter(|&r| r > 1) {
-        let mut r = 2usize;
-        while r <= extra {
-            if !rows.contains(&r) {
-                rows.push(r);
-            }
-            r += if r < 8 {
-                1
-            } else if r < 16 {
-                2
-            } else if r < 24 {
-                4
-            } else {
-                8
-            };
-        }
-        let top = if extra <= 24 {
-            extra
-        } else {
-            extra.div_ceil(8) * 8
-        };
+        let top = tessera_engine::row_bucket(slots);
         if !rows.contains(&top) {
             rows.push(top);
+        }
+    }
+    if let Some(extra) = extra_rows.filter(|&r| r > 1) {
+        let cap = tessera_engine::row_bucket(extra);
+        let mut r = 2usize;
+        while r <= cap {
+            let b = tessera_engine::row_bucket(r);
+            if !rows.contains(&b) {
+                rows.push(b);
+            }
+            r = b.saturating_add(1);
         }
     }
     rows
@@ -781,7 +773,15 @@ pub(super) fn repack_target(
         .into_iter()
         .partition(|s| s.apply != tessera_bundle::Apply::Graph);
     let bundle = tessera_bundle::apply_overlays(bundle, &pre).map_err(|e| e.to_string())?;
-    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, load.options.ranks.count())
+    let parts = if load.options.ranks.alone() {
+        tessera_engine::Parts::even(1)
+    } else {
+        match load.options.ranks.parts() {
+            [] => tessera_engine::Parts::even(load.options.ranks.count()),
+            p => tessera_engine::Parts(p.to_vec()),
+        }
+    };
+    let bundle = tessera_bundle::repack_weights(bundle, wd, hd, &parts, load.options.ranks.moe())
         .map_err(|e| e.to_string())?;
     tessera_bundle::apply_overlays(bundle, &post).map_err(|e| e.to_string())
 }

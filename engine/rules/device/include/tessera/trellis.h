@@ -38,8 +38,14 @@ enum codebook : u32 {
     BOOK_MUL1 = 1u,
     BOOK_PMCGX = 2u,
     BOOK_PMUL1X_F16 = 3u,
-    BOOK_MUL1_F16 = 4u,
+    BOOK_PMUL1X = 4u,
+    BOOK_MUL1_F16 = 5u,
 };
+
+// Whether `book` holds two E4M3 weights in each 20-bit state.
+TESSERA_FN constexpr bool e4m3_pair(u32 book) {
+    return book == BOOK_PMCGX || book == BOOK_PMUL1X;
+}
 
 // Accumulator scale factor for codebook `BOOK`.
 template <u32 BOOK>
@@ -68,6 +74,12 @@ TESSERA_FN bool from_form_kind_k2(u32 form_kind, u32* k2_out, u32* book_out) {
     if (form_kind == FORM_TRELLIS_K1P5_PMUL1X_F16 || form_kind == FORM_TRELLIS_K2P5_PMUL1X_F16) {
         *k2_out = (form_kind == FORM_TRELLIS_K1P5_PMUL1X_F16) ? 3u : 5u;
         *book_out = BOOK_PMUL1X_F16;
+        return true;
+    }
+    if (form_kind >= FORM_TRELLIS_K2_PMUL1X && form_kind <= FORM_TRELLIS_K2P5_PMUL1X) {
+        const u32 k2s[5] = {4u, 6u, 8u, 3u, 5u};
+        *k2_out = k2s[form_kind - FORM_TRELLIS_K2_PMUL1X];
+        *book_out = BOOK_PMUL1X;
         return true;
     }
     if (form_kind < FORM_TRELLIS_K2_MUL1_F16 || form_kind > FORM_TRELLIS_K6_MUL1_F16) return false;
@@ -329,14 +341,20 @@ TESSERA_FN u32 decode_pmcgx_f16x2(u32 w) {
     return sum;
 }
 
-// Decodes one pmul1x-f16 state to exact fp16x2 integers `S_j - 510`.
-TESSERA_FN u32 decode_pmul1x_f16_int_f16x2(u32 w) {
+// One pmul1x state's pair as fp16x2 `1024 + S_j`.
+TESSERA_FN u32 pmul1x_sums(u32 w) {
     u32 x1 = w * PMUL1X_1, x2 = w * PMUL1X_2;
     u32 b0 = prmt(x1, x2, 0x7610u), b1 = prmt(x1, x2, 0x5432u);
-    u32 s0, s1, out;
+    u32 s0, s1;
     asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s0) : "r"(b0), "r"(0x01010101u), "r"(0x6400u));
     asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(s1) : "r"(b1), "r"(0x01010101u), "r"(0x6400u));
-    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(prmt(s0, s1, 0x5410u)), "r"(0x65FE65FEu));
+    return prmt(s0, s1, 0x5410u);
+}
+
+// Decodes one pmul1x-f16 state to exact fp16x2 integers `S_j - 510`.
+TESSERA_FN u32 decode_pmul1x_f16_int_f16x2(u32 w) {
+    u32 out;
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(pmul1x_sums(w)), "r"(0x65FE65FEu));
     return out;
 }
 
@@ -347,6 +365,11 @@ TESSERA_FN u32 decode_mul1_f16_int_f16x2(u32 a, u32 b) {
     asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(sy) : "r"(b * MUL1), "r"(0x01010101u), "r"(0x6400u));
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(out) : "r"(prmt(sx, sy, 0x5410u)), "r"(0x65FE65FEu));
     return out;
+}
+
+// Decodes one pmul1x state to fp16x2, as mul1 does.
+TESSERA_FN u32 decode_pmul1x_f16x2(u32 w) {
+    return fma_f16x2(pmul1x_sums(w), 0x1EEE1EEEu, 0xC931C931u);
 }
 
 TESSERA_FN u32 narrow_pair_e4m3(u32 h) {
@@ -442,13 +465,22 @@ TESSERA_FN u32 decode_pmcgx_f16x2(u32 w) {
     return __builtin_bit_cast(u32, sum);
 }
 
-// Decodes one pmul1x-f16 state to exact fp16x2 integers `S_j - 510`.
-TESSERA_FN u32 decode_pmul1x_f16_int_f16x2(u32 w) {
+// A pmul1x pair: `S_j - 510`, or mul1's fp16 value.
+template <bool INT>
+TESSERA_FN u32 pmul1x_pair(u32 w) {
     u32 x1 = mul_u24_const<PMUL1X_1>(w), x2 = mul_u24_const<PMUL1X_2>(w);
     u32 s0 = (x1 & 255u) + ((x1 >> 8u) & 255u) + ((x2 >> 16u) & 255u) + (x2 >> 24u);
     u32 s1 = ((x1 >> 16u) & 255u) + (x1 >> 24u) + (x2 & 255u) + ((x2 >> 8u) & 255u);
-    return f32x2_to_f16x2(float(int(s0) - 510), float(int(s1) - 510));
+    if (INT) return f32x2_to_f16x2(float(int(s0) - 510), float(int(s1) - 510));
+    return f32x2_to_f16x2(float(1024u + s0) * MUL1_SCALE + MUL1_OFFSET,
+                          float(1024u + s1) * MUL1_SCALE + MUL1_OFFSET);
 }
+
+// Decodes one pmul1x-f16 state to exact fp16x2 integers `S_j - 510`.
+TESSERA_FN u32 decode_pmul1x_f16_int_f16x2(u32 w) { return pmul1x_pair<true>(w); }
+
+// Decodes one pmul1x state to fp16x2, as mul1 does.
+TESSERA_FN u32 decode_pmul1x_f16x2(u32 w) { return pmul1x_pair<false>(w); }
 
 TESSERA_FN v8f wmma_f16(v8f acc, wmma_frag a, wmma_frag b) {
     return prim::mma_f16(acc, a, b);
@@ -489,6 +521,19 @@ TESSERA_FN u32 decode_pmcgx(u32 w) {
     return narrow_pair_e4m3(decode_pmcgx_f16x2(w));
 }
 
+// One E4M3 pair state to fp16x2, before rounding.
+template <u32 BOOK>
+TESSERA_FN u32 decode_state_f16x2(u32 w) {
+    if constexpr (BOOK == BOOK_PMUL1X) return decode_pmul1x_f16x2(w);
+    else return decode_pmcgx_f16x2(w);
+}
+
+// One E4M3 pair state, rounded to E4M3, as fp16x2.
+template <u32 BOOK>
+TESSERA_FN u32 decode_state(u32 w) {
+    return narrow_pair_e4m3(decode_state_f16x2<BOOK>(w));
+}
+
 // Loads one 64-tile block (1024*K2 bytes) cooperatively.
 template <u32 K2, bool EVICT = false>
 TESSERA_FN void blk_load_k2(const u8* blk, u32 tid, bool aligned, u32* reg) {
@@ -522,7 +567,7 @@ TESSERA_FN u32 word_at(u32 hi, u32 lo, u32 n) {
 template <u32 K, u32 BOOK>
 TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
     u32 s0 = (K == 4u) ? 20u : wm.sh;
-    if constexpr (BOOK == BOOK_PMCGX) {
+    if constexpr (e4m3_pair(BOOK)) {
 #if defined(TESSERA_HIP)
         u32 e0, e1, e2, e3;
         if constexpr (K == 4u) {
@@ -546,18 +591,18 @@ TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
             e3 = hi & 0xFFFFFu;
         }
         // Matmul products ignore the sign of zero.
-        frag[0] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e0));
-        frag[2] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e1));
-        frag[1] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e2));
-        frag[3] = narrow_f16x2_e4m3_sw<false>(decode_pmcgx_f16x2(e3));
+        frag[0] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e0));
+        frag[2] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e1));
+        frag[1] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e2));
+        frag[3] = narrow_f16x2_e4m3_sw<false>(decode_state_f16x2<BOOK>(e3));
 #else
         u32 sp = s0 - (4u - K);
         u32 hi = shf_l(b, a, sp);
         u32 lo = b << sp;
-        frag[0] = decode_pmcgx(word_at<12u>(hi, lo, 0u));
-        frag[2] = decode_pmcgx(word_at<12u>(hi, lo, 2u * K));
-        frag[1] = decode_pmcgx(word_at<12u>(hi, lo, 4u * K));
-        frag[3] = decode_pmcgx(word_at<12u>(hi, lo, 6u * K));
+        frag[0] = decode_state<BOOK>(word_at<12u>(hi, lo, 0u));
+        frag[2] = decode_state<BOOK>(word_at<12u>(hi, lo, 2u * K));
+        frag[1] = decode_state<BOOK>(word_at<12u>(hi, lo, 4u * K));
+        frag[3] = decode_state<BOOK>(word_at<12u>(hi, lo, 6u * K));
 #endif
     } else {
         u32 hi = shf_l(b, a, s0);
@@ -605,14 +650,14 @@ template <u32 K2, u32 BOOK>
 TESSERA_FN void decode_tile_k2(const u32* tw, const word_map& wm, u32 frag[4]) {
     if constexpr (K2 > 8u) {
         decode_tile_wide<K2, BOOK>(tw, wm, frag);
-    } else if constexpr (BOOK == BOOK_PMCGX || BOOK == BOOK_PMUL1X_F16) {
+    } else if constexpr (e4m3_pair(BOOK) || BOOK == BOOK_PMUL1X_F16) {
         u32 a = tw[wm.i0];
         u32 b = tw[wm.i1];
         u32 hi = shf_l(b, a, wm.sh);
         u32 lo = b << wm.sh;
         auto dec = [](u32 st) {
             if constexpr (BOOK == BOOK_PMUL1X_F16) return decode_pmul1x_f16_int_f16x2(st);
-            else return decode_pmcgx(st);
+            else return decode_state<BOOK>(st);
         };
         frag[0] = dec(word_at<12u>(hi, lo, 0u));
         frag[2] = dec(word_at<12u>(hi, lo, K2));
@@ -739,8 +784,8 @@ template <u32 K, u32 BOOK>
 TESSERA_FN lane_map map_lane(u32 lane) {
     constexpr u32 words = 8u * K;
     constexpr u32 ring = 256u * K;
-    u32 start = (BOOK == BOOK_PMCGX) ? (2u * K * (4u * lane + 1u) + ring - 20u) % ring
-                                     : (K * (8u * lane + 1u) + ring - 16u) % ring;
+    u32 start = e4m3_pair(BOOK) ? (2u * K * (4u * lane + 1u) + ring - 20u) % ring
+                                : (K * (8u * lane + 1u) + ring - 16u) % ring;
     u32 q = start >> 5u;
     return {q, (q + 1u) % words, (q + 2u) % words, start & 31u};
 }
@@ -762,10 +807,10 @@ TESSERA_FN void decode_frag(const u32* words, const lane_map& lm, u32 frag[4]) {
     u32 w0 = words[lm.q0], w1 = words[lm.q1], w2 = words[lm.q2];
     u32 hi = shf_l(w1, w0, lm.shift);
     u32 lo = shf_l(w2, w1, lm.shift);
-    if constexpr (BOOK == BOOK_PMCGX) {
+    if constexpr (e4m3_pair(BOOK)) {
         u32 p[4];
 #pragma unroll
-        for (u32 q = 0u; q < 4u; q++) p[q] = decode_pmcgx(word_at<12u>(hi, lo, 2u * K * q));
+        for (u32 q = 0u; q < 4u; q++) p[q] = decode_state<BOOK>(word_at<12u>(hi, lo, 2u * K * q));
         frag[0] = p[0];
         frag[1] = p[2];
         frag[2] = p[1];

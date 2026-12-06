@@ -281,6 +281,18 @@ fn dspark_markov() {
     let d_weights = weights(&d_graph, &mut Noise(61));
     let stats = verify_pair(&t_graph, &t_weights, &d_graph, &d_weights, 8, false);
     assert!(stats.emitted == 8 && stats.steps > 0);
+    let mut kc = tessera_models::kimi_k31::Config::kimi_k31_small();
+    (kc.stack.max_seqs, kc.stack.max_context) = (1, 24);
+    let ks = target_spec(kc.stack.vocab, kc.stack.hidden, kc.stack.layers, false);
+    let mut kd = dspark_cfg(&ks, 24);
+    kd.target_layers = vec![0, 3];
+    kc.stack.taps = kd.tap_layers();
+    let kt = tessera_models::kimi_k31::stepper::<tessera_models::kimi_k31::Moe>(&kc);
+    let kw = weights(&kt, &mut Noise(67));
+    let kdg = dflash::stepper::<Norm>(&kd);
+    let kdw = weights(&kdg, &mut Noise(71));
+    let kstats = verify_pair(&kt, &kw, &kdg, &kdw, 8, true);
+    assert!(kstats.emitted == 8 && kstats.steps > 0);
 }
 
 fn verify_tp_pair(
@@ -639,29 +651,30 @@ fn tp_early_stop() {
 #[test]
 fn dflash_tp3_ragged() {
     let spec = target_spec(64, 32, 2, false);
-    let mut cfg = dflash2_cfg(&spec, 24);
-    cfg.stack.heads = 8;
-    cfg.kv_heads = 4;
-    cfg.stack.head_dim = 4;
-    cfg.stack.ffn = 64;
-    let g = dflash::stepper::<Norm>(&cfg);
-    let sharded = tessera_models::dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true)
-        .unwrap()
-        .graph
-        .wired(tessera_graph::DType::F32);
-    let tap_w = dim_max(&g, Embedding);
-    let w = weights(&g, &mut Noise(91));
-    let feeds = toy_feeds(tap_w);
-    let want = run(&g, &w, 0, &feeds).unwrap();
-    let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
-    assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
-    for (a, b) in got[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(want[1].floats().unwrap())
-    {
-        assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
+    for mut cfg in [dflash2_cfg(&spec, 24), kfly_cfg(&spec, 24)] {
+        cfg.stack.heads = 8;
+        cfg.kv_heads = 4;
+        cfg.stack.head_dim = 4;
+        cfg.stack.ffn = 64;
+        let g = dflash::stepper::<Norm>(&cfg);
+        let sh =
+            tessera_models::dflash_shard::shard(&g, &Parts::even(3), &|_, _, _, _| true).unwrap();
+        assert!(sh.whole.is_empty(), "{:?}", sh.whole);
+        let sharded = sh.graph.wired(tessera_graph::DType::F32);
+        let tap_w = dim_max(&g, Embedding);
+        let w = weights(&g, &mut Noise(91));
+        let feeds = toy_feeds(tap_w);
+        let want = run(&g, &w, 0, &feeds).unwrap();
+        let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
+        assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+        for (a, b) in got[1]
+            .floats()
+            .unwrap()
+            .iter()
+            .zip(want[1].floats().unwrap())
+        {
+            assert!((a - b).abs() < 1e-4, "dflash tp3 {a} vs {b}");
+        }
     }
 }
 

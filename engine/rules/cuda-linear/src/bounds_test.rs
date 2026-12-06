@@ -60,6 +60,7 @@ fn knobs_and_bounds() {
     let srcs = [
         bf16_n256::SRC,
         crate::mxfp8_decode::SRC,
+        crate::mxfp8_k32::SRC,
         crate::mxfp8_prefill::SRC,
         crate::relu2::MOE_RELU2_PF,
         crate::shared_relu2::SHARED_RELU2,
@@ -74,6 +75,10 @@ fn knobs_and_bounds() {
         ("picked_trellis_relu2_prefill:up_min_blocks", 3),
         ("trellis_shared_relu2:evict", 2),
         ("mxfp8_narrow:min_narrow_k", 128),
+        ("mxfp8_k32:str_min", 10),
+        ("mxfp8_k32:m16_min", 9),
+        ("mxfp8_k32:tc_min", 3),
+        ("mxfp8_k32:m128_min_rows", 32),
     ];
     assert!(bad.into_iter().all(|(k, v)| kn.set(k, v).is_err()));
 }
@@ -168,4 +173,15 @@ fn fp8_g128_lowers() {
             );
         }
     }
+}
+
+#[test]
+fn mxfp8_multi_bounds() {
+    use crate::mxfp8_prefill::{MAX_N, check_multi_bounds};
+    assert!(check_multi_bounds(2048, &[2048, 256, 256], 8192, 1).is_some());
+    assert!(check_multi_bounds(128, &[2048, 256, 256], 8192, 5).is_some());
+    assert!(check_multi_bounds(0, &[256, 256], 512, 1).is_none());
+    assert!(check_multi_bounds(128, &[120, 256], 512, 1).is_none());
+    assert!(check_multi_bounds(128, &[MAX_N, 128], 512, 1).is_none());
+    assert!(check_multi_bounds(128, &[256, 256], 512, 0).is_none());
 }

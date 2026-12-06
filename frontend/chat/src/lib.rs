@@ -1,14 +1,19 @@
 //! Chat templates, and parsers for the replies a model writes.
 
+mod config;
+#[cfg(test)]
+mod config_test;
+mod kimi;
+#[cfg(test)]
+mod kimi_test;
 mod marks;
 #[cfg(test)]
 mod marks_test;
 mod pyfloat;
 mod response;
 mod template;
-#[cfg(test)]
-mod template_test;
 
+pub use config::ChatSettings;
 pub use marks::{EDGE_MARK, PLAIN_MARK};
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
@@ -90,8 +95,9 @@ pub(crate) fn zero(effort: &str) -> bool {
 }
 
 /// How a template interprets `reasoning_effort` and `enable_thinking`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum EffortStyle {
+    #[default]
     Plain,
     None,
     NoThink,

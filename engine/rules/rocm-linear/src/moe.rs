@@ -6,6 +6,7 @@ use tessera_device::{f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_launch, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{parse_form, parse_mix_form};
@@ -44,16 +45,17 @@ pub(crate) fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
 }
 
 /// K splits so that low-row decode fills the device.
-pub(crate) fn pick_ks(knobs: &Knobs, s: &Coded) -> usize {
-    let tune = Tune::of(knobs);
+pub(crate) fn pick_ks(knobs: &Knobs, target: Target<'_>, s: &Coded) -> usize {
+    let tune = Tune::at(knobs, target);
     let blocks = s.k / BLOCK;
     let groups = s.rows * (s.n / BLOCK);
     let most = tune.split_max_groups();
-    if blocks <= 1 || groups >= most {
+    if blocks <= 1 || groups >= most || (groups >= 128 && (blocks <= 4 || s.rows >= 32)) {
         return 1;
     }
     let goal = tune.split_goal();
-    let want = goal.div_ceil(groups.max(1)).min(blocks);
+    let cap = if groups >= 64 { blocks / 2 } else { blocks };
+    let want = goal.div_ceil(groups.max(1)).min(cap);
     let mut best = 1;
     for d in 2..=want {
         if blocks.is_multiple_of(d) {
@@ -64,11 +66,13 @@ pub(crate) fn pick_ks(knobs: &Knobs, s: &Coded) -> usize {
 }
 
 fn decode_entry(s: &Coded, book: u32, grouped: bool) -> &'static str {
-    match (grouped, s.turned && book == 2) {
-        (false, true) => "rocm_pick_pmcgx_t",
-        (false, false) => "rocm_pick_gen",
-        (true, true) => "rocm_pick_grp_pmcgxt",
-        (true, false) => "rocm_pick_grp_gen",
+    match (grouped, s.turned, book) {
+        (false, true, 2) => "rocm_pick_pmcgx_t",
+        (false, true, 1) => "rocm_pick_mul1_t",
+        (false, _, _) => "rocm_pick_gen",
+        (true, true, 2) => "rocm_pick_grp_pmcgxt",
+        (true, true, 1) => "rocm_pick_grp_mul1t",
+        (true, _, _) => "rocm_pick_grp_gen",
     }
 }
 
@@ -86,15 +90,19 @@ fn decode_name(s: &Coded, grouped: bool, ks: usize) -> &'static str {
 }
 
 fn prefill_entry(k: &RocmPickedPrefill) -> &'static str {
-    match (k.site.turned && k.book == 2, k.bm) {
-        (true, 16) => "rocm_pick_pf16_pmcgx",
-        (true, 32) => "rocm_pick_pf32_pmcgx",
-        (true, 64) => "rocm_pick_pf64_pmcgx",
-        (true, _) => "rocm_pick_pf128_pmcgx",
-        (false, 16) => "rocm_pick_pf16_gen",
-        (false, 32) => "rocm_pick_pf32_gen",
-        (false, 64) => "rocm_pick_pf64_gen",
-        (false, _) => "rocm_pick_pf128_gen",
+    match (k.site.turned, k.book, k.bm) {
+        (true, 2, 16) => "rocm_pick_pf16_pmcgx",
+        (true, 2, 32) => "rocm_pick_pf32_pmcgx",
+        (true, 2, 64) => "rocm_pick_pf64_pmcgx",
+        (true, 2, _) => "rocm_pick_pf128_pmcgx",
+        (true, 1, 16) => "rocm_pick_pf16_mul1",
+        (true, 1, 32) => "rocm_pick_pf32_mul1",
+        (true, 1, 64) => "rocm_pick_pf64_mul1",
+        (true, 1, _) => "rocm_pick_pf128_mul1",
+        (_, _, 16) => "rocm_pick_pf16_gen",
+        (_, _, 32) => "rocm_pick_pf32_gen",
+        (_, _, 64) => "rocm_pick_pf64_gen",
+        _ => "rocm_pick_pf128_gen",
     }
 }
 
@@ -324,7 +332,7 @@ fn prefill_launches(k: &RocmPickedPrefill, step: &Step) -> Vec<Launch> {
         step.read(0),
         step.read(1),
         step.read(2),
-        read(s.turned, 3),
+        s.read_sv(step, 3),
         read(s.has_extra(), 4),
         step.out(),
         Arg::count(s.rows),
@@ -377,6 +385,7 @@ pub(crate) struct RocmPickPrep {
     pub(crate) k: usize,
     pub(crate) count: usize,
     pub(crate) repeat: usize,
+    pub(crate) su_first: usize,
     pub(crate) bm: usize,
     pub(crate) turned: bool,
     pub(crate) min_blocks: Option<usize>,
@@ -413,7 +422,11 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
         down: max_pick_tiles(p.rows, p.count, p.bm),
         threads: THREADS,
     };
-    let su = step.read(if p.turned { 2 } else { 0 });
+    let su = if p.turned {
+        Arg::at(step.reads[2], p.su_first * p.k)
+    } else {
+        step.read(0)
+    };
     let args = vec![
         step.read(0),
         step.read(1),
@@ -482,7 +495,7 @@ fn reduce_launches(r: &RocmPickReduce, step: &Step) -> Vec<Launch> {
         down: s.rows,
         threads: 32,
     };
-    let sv = step.read(if s.turned { 2 } else { 0 });
+    let sv = s.read_sv(step, 2);
     let post = s.has_extra();
     let extra = step.read(if post { 2 + usize::from(s.turned) } else { 0 });
     let args = vec![
@@ -612,7 +625,8 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(glu) = crate::moe_glu::propose_glu(tree, &site, &reads, bits, book) {
         return Some(glu);
     }
-    let tune = Tune::at(&tree.knobs, plan_target(tree, site.rows));
+    let target = plan_target(tree, site.rows);
+    let tune = Tune::at(&tree.knobs, target);
     let min_blocks = tune.waves_per_eu();
     let prep_blk = tune.prep_waves_per_eu();
     let red_blk = tune.reduce_waves_per_eu();
@@ -629,6 +643,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             k: site.k,
             count: site.count,
             repeat: site.repeat,
+            su_first: site.su_first,
             bm,
             turned: site.turned,
             min_blocks: prep_blk,
@@ -644,7 +659,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(kernel, pf_reads, site.rows * site.n),
         ]);
     }
-    let ks = pick_ks(&tree.knobs, &site);
+    let ks = pick_ks(&tree.knobs, target, &site);
     let len = ks * site.rows * site.n;
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= 16 {
         let kernel = RocmPickedGrouped {

@@ -27,8 +27,8 @@ super::entry!(Entry {
     flags: &[
         Flag {
             name: "--mtp",
-            value: "<k>",
-            check: |v| v.parse::<usize>().is_ok_and(|depth| depth > 0),
+            value: "<k|auto>",
+            check: |v| v == "auto" || v.parse::<usize>().is_ok_and(|depth| depth > 0),
             repeat: false,
         },
         ADAPTIVE,
@@ -179,9 +179,14 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let (dev, dk, slots) = (engine.device(), pair.draft_k, o.slots);
     note!(
         o.progress,
-        "{dev}: loaded hy4 + dfly (k={dk}, slots {slots}) in {secs:.1} s"
+        "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
-    let max_rows = (slots * (depth + 1)).min(settings.own_rows);
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_rows = (slots * (depth + 1)).min(own);
     check_lowering(o, &mut engine, Some(max_rows))?;
     let served = serving(
         load,
@@ -263,7 +268,10 @@ fn mtp_solo<'a>(
     depth: usize,
     sl: &SpecLen,
 ) -> Result<MtpSpeculate<'a>, String> {
-    let mut spec = MtpSpeculate::new(engine, drafter, depth).map_err(|e| e.to_string())?;
+    let knob = engine.knob_reader();
+    let mut spec = MtpSpeculate::new(engine, drafter, depth)
+        .map_err(|e| e.to_string())?
+        .with_knobs(knob);
     if let Some(rows) = o.max_batch_rows {
         spec = spec.with_prefill_chunk(rows);
     }
@@ -289,7 +297,8 @@ fn serve_mtp(
     } else {
         CostModel::mtp()
     };
-    let sl = fine_conf(spec_len(load, cap, cost, true, false));
+    // Batched rounds pick depth from round times instead.
+    let sl = fine_conf(spec_len(load, cap, cost, true, !batched && mtp_auto(load)));
     if o.ranks.follows() {
         load.ready();
         let followed = match batched {
@@ -374,12 +383,30 @@ fn attach_mtp_kv(
         .map_err(|e| format!("mtp kv store: {e}"))
 }
 
+/// Whether `--mtp auto` is given.
+fn mtp_auto(load: &Load) -> bool {
+    load.given("--mtp") == Some("auto")
+}
+
+/// The `--mtp` depth cap. `auto` uses the draft limit.
+fn mtp_depth(load: &Load) -> usize {
+    match mtp_auto(load) {
+        true => SpecLen::MAX_K,
+        false => load.count("--mtp", 1),
+    }
+}
+
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
-    let (o, depth) = (load.options, load.count("--mtp", 1));
-    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest()) {
+    let (o, depth) = (load.options, mtp_depth(load));
+    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
+        .map_err(|e| e.to_string())?
+    {
+        if mtp_auto(load) {
+            return Err("--mtp auto needs a native MTP layer. Give a depth for DFly.".into());
+        }
         return open_hy4_dfly(load, settings, depth);
     }
-    let b = begin(load, &settings, o.slots > 1)?;
+    let b = begin(load, &settings, false)?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
@@ -399,7 +426,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.progress,
         "{dev}: loaded target + mtp (layer {lyr}, depth {depth}, slots {slots}) in {secs:.1} s"
     );
-    let max_decode = (slots * (depth + 1)).min(settings.own_rows);
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_decode = (slots * (depth + 1)).min(own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_decode)?;
     let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
@@ -452,7 +484,7 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
 }
 
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
-    let (o, depth) = (load.options, load.count("--mtp", 1));
+    let (o, depth) = (load.options, mtp_depth(load));
     let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
     let b = begin(load, &settings, o.slots > 1)?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
@@ -505,7 +537,12 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         engine.device(),
         o.slots,
     );
-    let max_decode = (o.slots * (drafter.draft_k() + 1)).min(settings.own_rows);
+    let own = recipe
+        .shape
+        .with_legacy(&settings.legacy_knobs)
+        .rank_thresholds()
+        .0;
+    let max_decode = (o.slots * (drafter.draft_k() + 1)).min(own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_decode)?;
@@ -521,7 +558,8 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
     let d_k = drafter.draft_k();
     let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, auto));
-    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, auto));
+    let m_auto = auto || mtp_auto(load);
+    let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, m_auto));
     let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&served.generate));
     if batched {
         let knob = engine.knob_reader();

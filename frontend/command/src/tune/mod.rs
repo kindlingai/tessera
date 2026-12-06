@@ -12,7 +12,8 @@ use std::thread::sleep;
 use std::time::Duration;
 use tessera_script::{Guest, Host, Limits, Script};
 use tessera_serve::Slot;
-use tessera_tasks::task::Sink;
+use tessera_tasks::Error;
+use tessera_tasks::task::{Collect, Run, Sink, Task};
 
 /// The built-in tuning and profiling script.
 pub(crate) const BUILTIN: &str = include_str!("tune.js");
@@ -20,12 +21,25 @@ pub(crate) const BUILTIN: &str = include_str!("tune.js");
 /// Poll interval while waiting for an in-place reload.
 const POLL: Duration = Duration::from_millis(20);
 
+/// A secondary workload checked against regressions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Guard {
+    pub prompt_tokens: usize,
+    pub tokens: usize,
+    pub streams: usize,
+    pub target: String,
+}
+
 /// Parsed flags for `tesserax tune`.
 pub(crate) struct Args {
     pub script: Option<PathBuf>,
     pub guest: Option<PathBuf>,
     pub url: Option<String>,
     pub profile_only: bool,
+    pub target: String,
+    pub scope_rows: bool,
+    pub guards: Vec<Guard>,
+    pub probe_rules: bool,
     pub prompt_tokens: usize,
     pub tokens: usize,
     pub streams: usize,
@@ -45,6 +59,10 @@ impl Default for Args {
             guest: None,
             url: None,
             profile_only: false,
+            target: "decode".into(),
+            scope_rows: false,
+            guards: Vec::new(),
+            probe_rules: false,
             prompt_tokens: 128,
             tokens: 32,
             streams: 1,
@@ -68,55 +86,146 @@ pub(crate) trait Backend {
     fn measure(&self, ask: &Value) -> Result<Value, String>;
 }
 
-/// Parses `tesserax tune` flags and trailing serve flags.
-pub(crate) fn parse(rest: &[String]) -> Result<Args, Stop> {
-    let mut out = Args::default();
-    let mut it = rest.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--script" => out.script = Some(PathBuf::from(next_val(&mut it, arg)?)),
-            "--guest" => out.guest = Some(PathBuf::from(next_val(&mut it, arg)?)),
-            "--url" => out.url = Some(next_val(&mut it, arg)?.clone()),
-            "--profile-only" => out.profile_only = true,
-            "--prompt-tokens" => out.prompt_tokens = parse_usize(next_val(&mut it, arg)?, arg)?,
-            "--tokens" => out.tokens = parse_usize(next_val(&mut it, arg)?, arg)?,
-            "--streams" => out.streams = parse_usize(next_val(&mut it, arg)?, arg)?,
-            "--max-trials" => out.max_trials = Some(parse_usize(next_val(&mut it, arg)?, arg)?),
-            "--no-abba" => out.abba = false,
-            "--abba" => out.abba = true,
-            "--output" => out.output = Some(PathBuf::from(next_val(&mut it, arg)?)),
-            "--json" => out.json = true,
-            "--knobs" => {
-                for item in next_val(&mut it, arg)?.split(',') {
-                    let trimmed = item.trim();
-                    if !trimmed.is_empty() {
-                        out.knobs.push(trimmed.into());
-                    }
-                }
-            }
-            "--arg" => {
-                let raw = next_val(&mut it, arg)?;
-                let Some((k, v)) = raw.split_once('=') else {
-                    return Err(Stop::Failed(format!("invalid --arg {raw:?}: want key=val")));
-                };
-                let parsed = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.into()));
-                out.extra.insert(k.into(), parsed);
-            }
-            "-h" | "--help" => return Err(Stop::Usage),
-            _ => out.serve.push(arg.clone()),
-        }
-    }
-    if out.prompt_tokens == 0 || out.tokens == 0 || out.streams == 0 {
-        return Err(Stop::Failed(
-            "--prompt-tokens, --tokens, and --streams must be at least 1".into(),
-        ));
-    }
-    Ok(out)
+/// Profile kernels and sweep runtime tuning knobs via script.
+#[derive(Task)]
+pub(crate) struct Tune {
+    /// JavaScript tuning driver replacing the built-in script.
+    #[arg(value = "<file>")]
+    pub script: Option<PathBuf>,
+    /// QuickJS wasm guest replacing the bundled one.
+    #[arg(value = "<file.wasm>")]
+    pub guest: Option<PathBuf>,
+    /// Base URL of a running `tesserax serve --tune` server.
+    #[arg(value = "<url>")]
+    pub url: Option<String>,
+    /// Measure baseline and rank hotspots without sweeping knobs.
+    pub profile_only: bool,
+    /// Primary metric to optimize: decode or prefill.
+    #[arg(value = "<decode|prefill>")]
+    pub target: Option<String>,
+    /// Scope accepted knobs to the active row bucket.
+    pub scope_rows: bool,
+    /// Regression guard spec: <prompt>x<tokens>x<streams>[:decode|prefill].
+    #[arg(value = "<spec>")]
+    pub guard: Vec<String>,
+    /// Probe candidate rules before sweeping knobs.
+    pub probe_rules: bool,
+    /// Prompt length in tokens for measurements.
+    #[arg(value = "<n>")]
+    pub prompt_tokens: Option<usize>,
+    /// Output tokens generated per measurement.
+    #[arg(value = "<n>")]
+    pub tokens: Option<usize>,
+    /// Concurrent request streams per measurement.
+    #[arg(value = "<n>")]
+    pub streams: Option<usize>,
+    /// Restrict sweep to comma-separated knob names.
+    #[arg(value = "<list>")]
+    pub knobs: Vec<String>,
+    /// Maximum candidate trials to run.
+    #[arg(value = "<n>")]
+    pub max_trials: Option<usize>,
+    /// Skip paired ABBA final confirmation.
+    pub no_abba: bool,
+    /// Enable paired ABBA final confirmation.
+    pub abba: bool,
+    /// File path to write the winning overlay.
+    #[arg(value = "<file>")]
+    pub output: Option<PathBuf>,
+    /// Print the final result as JSON.
+    pub json: bool,
+    /// Extra script argument as key=value.
+    #[arg(value = "<k=v>")]
+    pub arg: Vec<String>,
+    /// Flags for the local server and model load.
+    #[arg(extra)]
+    pub flags: Vec<String>,
 }
 
-fn next_val<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<&'a String, Stop> {
-    it.next()
-        .ok_or_else(|| Stop::Failed(format!("{flag} requires a value")))
+impl Tune {
+    pub(crate) fn into_args(self) -> Result<Args, Stop> {
+        let mut out = Args {
+            script: self.script,
+            guest: self.guest,
+            url: self.url,
+            profile_only: self.profile_only,
+            scope_rows: self.scope_rows,
+            probe_rules: self.probe_rules,
+            max_trials: self.max_trials,
+            abba: !self.no_abba || self.abba,
+            output: self.output,
+            json: self.json,
+            serve: self.flags,
+            ..Args::default()
+        };
+        if let Some(raw) = self.target {
+            if !matches!(raw.as_str(), "decode" | "prefill") {
+                return Err(Stop::Failed(format!(
+                    "invalid --target {raw:?}: want decode or prefill"
+                )));
+            }
+            out.target = raw;
+        }
+        if let Some(n) = self.prompt_tokens {
+            out.prompt_tokens = n;
+        }
+        if let Some(n) = self.tokens {
+            out.tokens = n;
+        }
+        if let Some(n) = self.streams {
+            out.streams = n;
+        }
+        for spec in &self.guard {
+            for item in spec.split(',') {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    out.guards.push(parse_guard(trimmed)?);
+                }
+            }
+        }
+        for list in &self.knobs {
+            for item in list.split(',') {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    out.knobs.push(trimmed.into());
+                }
+            }
+        }
+        for raw in &self.arg {
+            let Some((k, v)) = raw.split_once('=') else {
+                return Err(Stop::Failed(format!("invalid --arg {raw:?}: want key=val")));
+            };
+            let parsed = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.into()));
+            out.extra.insert(k.into(), parsed);
+        }
+        if out.prompt_tokens == 0 || out.tokens == 0 || out.streams == 0 {
+            return Err(Stop::Failed(
+                "--prompt-tokens, --tokens, and --streams must be at least 1".into(),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+/// Captures script output when the caller is not a terminal.
+struct SharedSink(Rc<RefCell<Collect>>);
+
+impl Sink for SharedSink {
+    fn text(&mut self, piece: &str) {
+        self.0.borrow_mut().text(piece);
+    }
+
+    fn record(&mut self, record: Value) {
+        self.0.borrow_mut().record(record);
+    }
+
+    fn file(&mut self, path: &Path) {
+        self.0.borrow_mut().file(path);
+    }
+
+    fn note(&mut self, text: &str) {
+        self.0.borrow_mut().note(text);
+    }
 }
 
 fn parse_usize(raw: &str, flag: &str) -> Result<usize, Stop> {
@@ -124,58 +233,118 @@ fn parse_usize(raw: &str, flag: &str) -> Result<usize, Stop> {
         .map_err(|_| Stop::Failed(format!("invalid {flag} {raw:?}")))
 }
 
-/// Runs `tesserax tune` against a local model or `--url`.
-pub fn run(origin: Option<Origin>, rest: &[String]) -> Result<(), Stop> {
-    let args = parse(rest)?;
-    let (name, source) = load_source(args.script.as_deref())?;
-    let guest = load_guest(args.guest.as_deref())?;
-    let config = script_config(&args);
-    let sink = Rc::new(RefCell::new(crate::task::terminal()));
-    let result = match &args.url {
-        Some(url) => {
-            if !args.serve.is_empty() {
-                return Err(Stop::Failed(format!(
-                    "unexpected flags with --url: {}",
-                    args.serve.join(" ")
-                )));
-            }
-            let backend: Rc<dyn Backend> = Rc::new(RemoteBackend::new(url));
-            drive(
-                &guest,
-                &name,
-                &source,
-                &config,
-                backend,
-                args.output.as_deref(),
-                sink,
-            )?
-        }
-        None => {
-            let progress = sink.borrow().progress();
-            let src = Source::open_or_kind(origin, Some("generate"), progress)?;
-            let mut options = src.options(&args.serve)?;
-            enable_tune(&mut options, args.streams)?;
-            let slot = crate::task::load(options)?;
-            let backend: Rc<dyn Backend> = Rc::new(LocalBackend(slot));
-            drive(
-                &guest,
-                &name,
-                &source,
-                &config,
-                backend,
-                args.output.as_deref(),
-                sink,
-            )?
-        }
+fn parse_guard(raw: &str) -> Result<Guard, Stop> {
+    let (dims, target) = match raw.split_once(':') {
+        Some((d, t)) => (d, t),
+        None => (raw, "decode"),
     };
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&result).unwrap_or_default()
-        );
+    if !matches!(target, "decode" | "prefill") {
+        return Err(Stop::Failed(format!(
+            "invalid --guard target {target:?}: want decode or prefill"
+        )));
     }
-    Ok(())
+    let parts: Vec<&str> = dims.split('x').collect();
+    if parts.len() != 3 {
+        return Err(Stop::Failed(format!(
+            "invalid --guard {raw:?}: want <prompt>x<tokens>x<streams>[:decode|prefill]"
+        )));
+    }
+    let prompt_tokens = parse_usize(parts[0], "--guard")?;
+    let tokens = parse_usize(parts[1], "--guard")?;
+    let streams = parse_usize(parts[2], "--guard")?;
+    if prompt_tokens == 0 || tokens == 0 || streams == 0 {
+        return Err(Stop::Failed(format!(
+            "invalid --guard {raw:?}: sizes must be at least 1"
+        )));
+    }
+    Ok(Guard {
+        prompt_tokens,
+        tokens,
+        streams,
+        target: target.into(),
+    })
 }
+
+impl Run<Option<Origin>> for Tune {
+    fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
+        let args = self.into_args()?;
+        let (name, source) = load_source(args.script.as_deref())?;
+        let guest = load_guest(args.guest.as_deref())?;
+        let config = script_config(&args);
+        let (driver_sink, captured) = if sink.passthrough() {
+            (Rc::new(RefCell::new(crate::task::terminal())), None)
+        } else {
+            let buf = Rc::new(RefCell::new(Collect::default()));
+            let boxed: Box<dyn Sink> = Box::new(SharedSink(buf.clone()));
+            (Rc::new(RefCell::new(boxed)), Some(buf))
+        };
+        let result = match &args.url {
+            Some(url) => {
+                if !args.serve.is_empty() {
+                    return Err(Stop::Failed(format!(
+                        "unexpected flags with --url: {}",
+                        args.serve.join(" ")
+                    ))
+                    .into());
+                }
+                let backend: Rc<dyn Backend> = Rc::new(RemoteBackend::new(url));
+                drive(
+                    &guest,
+                    &name,
+                    &source,
+                    &config,
+                    backend,
+                    args.output.as_deref(),
+                    driver_sink,
+                )?
+            }
+            None => {
+                let progress = sink.progress();
+                let src = Source::open_or_kind(origin, Some("generate"), progress)?;
+                let mut options = src.options(&args.serve)?;
+                let max_streams = args
+                    .guards
+                    .iter()
+                    .map(|g| g.streams)
+                    .fold(args.streams, usize::max);
+                enable_tune(&mut options, max_streams)?;
+                let slot = crate::task::load(options)?;
+                let backend: Rc<dyn Backend> = Rc::new(LocalBackend(slot));
+                drive(
+                    &guest,
+                    &name,
+                    &source,
+                    &config,
+                    backend,
+                    args.output.as_deref(),
+                    driver_sink,
+                )?
+            }
+        };
+        if let Some(buf) = captured {
+            let collected = buf.borrow();
+            if !collected.text.is_empty() {
+                sink.text(&collected.text);
+            }
+            for note in &collected.notes {
+                sink.note(note);
+            }
+            for rec in &collected.records {
+                sink.record(rec.clone());
+            }
+            for file in &collected.files {
+                sink.file(file);
+            }
+            sink.record(result);
+        } else if args.json {
+            let pretty = serde_json::to_string_pretty(&result).unwrap_or_default();
+            sink.text(&format!("{pretty}\n"));
+        }
+        Ok(())
+    }
+}
+
+crate::task::register!(Tune, crate::task::OnOrigin<true>, "", false);
 
 /// Enables `--tune` and sizes slots for `streams`.
 pub(crate) fn enable_tune(
@@ -191,8 +360,24 @@ pub(crate) fn enable_tune(
 
 /// JSON configuration passed into the script's `run(config)`.
 pub(crate) fn script_config(args: &Args) -> Value {
+    let guards: Vec<Value> = args
+        .guards
+        .iter()
+        .map(|g| {
+            json!({
+                "prompt_tokens": g.prompt_tokens,
+                "tokens": g.tokens,
+                "streams": g.streams,
+                "target": g.target,
+            })
+        })
+        .collect();
     json!({
         "profile_only": args.profile_only,
+        "target": args.target,
+        "scope_rows": args.scope_rows,
+        "guards": guards,
+        "probe_rules": args.probe_rules,
         "prompt_tokens": args.prompt_tokens,
         "tokens": args.tokens,
         "streams": args.streams,
@@ -247,7 +432,11 @@ pub(crate) fn drive(
         let mut sink = sink.borrow_mut();
         dispatch(call, args, backend.as_ref(), output.as_deref(), &mut **sink)
     }));
-    let mut script = Script::with_host(guest, name, source, Limits::default(), Some(host))
+    let limits = Limits {
+        fuel: 1 << 44,
+        ..Limits::default()
+    };
+    let mut script = Script::with_host(guest, name, source, limits, Some(host))
         .map_err(|e| Stop::Failed(e.to_string()))?;
     script
         .call("run", config, &mut [])
@@ -256,7 +445,7 @@ pub(crate) fn drive(
 
 fn dispatch(
     name: &str,
-    args: Value,
+    mut args: Value,
     backend: &dyn Backend,
     output: Option<&Path>,
     sink: &mut dyn Sink,
@@ -264,9 +453,30 @@ fn dispatch(
     match name {
         "schema" => backend.schema(),
         "recipe" => backend.recipe(),
-        "explain" => backend.explain(&args),
-        "apply" => apply_and_wait(backend, &args),
-        "measure" => backend.measure(&args),
+        "explain" => {
+            let keep = take_flag(&mut args, "spots");
+            let mut out = backend.explain(&args)?;
+            if !keep {
+                strip_spots(&mut out);
+            }
+            Ok(out)
+        }
+        "apply" => {
+            let keep = take_flag(&mut args, "spots");
+            let mut out = apply_and_wait(backend, &args)?;
+            if !keep && let Some(lowered) = out.get_mut("lowered") {
+                strip_spots(lowered);
+            }
+            Ok(out)
+        }
+        "measure" => {
+            let keep = take_flag(&mut args, "ranks");
+            let mut out = backend.measure(&args)?;
+            if !keep && let Some(map) = out.as_object_mut() {
+                map.remove("ranks");
+            }
+            Ok(out)
+        }
         "save" => save_overlay(&args, output),
         "say" => {
             sink.text(&text_arg(&args)?);
@@ -281,6 +491,31 @@ fn dispatch(
             Ok(Value::Null)
         }
         other => Err(format!("unknown tune host call `{other}`")),
+    }
+}
+
+fn take_flag(args: &mut Value, key: &str) -> bool {
+    args.as_object_mut()
+        .and_then(|m| m.remove(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn strip_spots(report: &mut Value) {
+    let drop_one = |v: &mut Value| {
+        if let Some(m) = v.as_object_mut() {
+            m.remove("spots");
+        }
+    };
+    if let Some(dec) = report.get_mut("decode") {
+        if let Some(list) = dec.as_array_mut() {
+            list.iter_mut().for_each(drop_one);
+        } else {
+            drop_one(dec);
+        }
+    }
+    if let Some(pf) = report.get_mut("prefill") {
+        drop_one(pf);
     }
 }
 
@@ -428,8 +663,11 @@ struct RemoteBackend {
 
 impl RemoteBackend {
     fn new(url: &str) -> Self {
-        let base = url.trim_end_matches('/').to_string();
-        let agent = ureq::AgentBuilder::new()
+        let base = url
+            .trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_string();
+        let agent = tessera_http::client::builder()
             .timeout_connect(Duration::from_secs(15))
             .build();
         Self { base, agent }

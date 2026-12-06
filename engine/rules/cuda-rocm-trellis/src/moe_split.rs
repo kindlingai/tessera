@@ -1,13 +1,14 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
-use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
+use super::moe::{BLOCK, SMEM, THREADS, picked_needs, pmul1x_only};
 use super::{arg_bits, elem, is_k2_form, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T};
+use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
 
 use super::tune::PickedTune;
 
@@ -21,8 +22,8 @@ pub(crate) struct DecodeKnobs {
 }
 
 impl DecodeKnobs {
-    pub(crate) fn read(knobs: &Knobs) -> Self {
-        let tune = PickedTune::of(knobs);
+    pub(crate) fn read(knobs: &Knobs, target: Target<'_>) -> Self {
+        let tune = PickedTune::at(knobs, target);
         Self {
             chunk: tune.chunk().map(|v| v as u32),
             min_blocks: tune.min_blocks().map(|v| v as u32),
@@ -95,6 +96,9 @@ fn split_entry_name(k: &PickedTrellisSplit) -> &'static str {
         (1, 4) => "ptr_k2_mul1_sk",
         (1, 6) => "ptr_k3_mul1_sk",
         (1, 8) => "ptr_k4_mul1_sk",
+        (4, 4) => "ptr_k2_pmul1x_sk",
+        (4, 6) => "ptr_k3_pmul1x_sk",
+        (4, 8) => "ptr_k4_pmul1x_sk",
         (_, _) => "ptr_gen_sk",
     }
 }
@@ -103,6 +107,7 @@ fn split_source(k: &PickedTrellisSplit) -> Source {
     let entry = split_entry_name(k);
     let mut defs = vec![("PTR_ONLY_SPLIT", 1)];
     k.dk.push_plain(&mut defs, entry == "ptr_gen_sk");
+    pmul1x_only(&mut defs, &k.site, k.bits, k.book);
     trellis_source_with(entry, io_defs(defs, k.site.x_bf16, false, false))
 }
 
@@ -163,7 +168,7 @@ fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
         down: s.rows,
         threads: THREADS,
     };
-    let su = step.read(if s.turned { 3 } else { 0 });
+    let su = s.read_su(step, 3);
     let args = vec![
         step.read(0),
         step.read(1),
@@ -267,30 +272,25 @@ pub(super) fn reduce_load(k: &PickedTrellisReduce, _: usize) -> Option<Load> {
 
 fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     let s = &k.site;
-    let shape = Shape::Grid {
-        across: s.n / BLOCK,
-        down: s.rows,
-        threads: 32,
-    };
-    let sv = step.read(if s.turned { 2 } else { 0 });
-    let ex_idx = 2 + usize::from(s.turned);
-    let extra = step.read(if s.has_extra() { ex_idx } else { 0 });
-    let args = vec![
+    let turned = usize::from(s.turned);
+    let extra = usize::from(s.has_extra()) * (2 + turned);
+    let mut args = vec![
         step.read(0),
         step.read(1),
-        sv,
-        extra,
+        s.read_sv(step, 2),
+        step.read(extra),
         step.out(),
-        Arg::count(s.rows),
-        Arg::count(s.n),
-        Arg::count(s.count),
-        Arg::count(s.first),
-        Arg::count(k.ks),
-        Arg::count(usize::from(s.turned)),
-        Arg::value(&s.post),
-        Arg::value(&s.cap),
     ];
-    vec![Launch { args, shape }]
+    args.extend([s.rows, s.n, s.count, s.first, k.ks, turned].map(Arg::count));
+    args.extend([Arg::value(&s.post), Arg::value(&s.cap)]);
+    vec![Launch {
+        args,
+        shape: Shape::Grid {
+            across: s.n / BLOCK,
+            down: s.rows,
+            threads: 32,
+        },
+    }]
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -366,7 +366,7 @@ fn make_split(
 }
 
 pub(crate) fn propose_split(
-    knobs: &Knobs,
+    tree: &Tree,
     site: Coded,
     bits: u32,
     book: u32,
@@ -377,7 +377,7 @@ pub(crate) fn propose_split(
     if is_k2_form(bits, book) {
         return None;
     }
-    let tune = PickedTune::of(knobs);
+    let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
     let max_blks = tune.split_k_max_blocks();
     let base_blks = (site.n / BLOCK) * site.rows;
     if max_blks > 0 && base_blks > max_blks {

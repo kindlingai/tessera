@@ -29,7 +29,7 @@ tessera_device::device_module!(
     pub(crate) bf16_n256_source_with = Cuda(
         "bf16_n256.kernel",
         SRC,
-        &[("prefill_util.cuh", include_str!("prefill_util.cuh"))]
+        crate::PREFILL_UTIL
     )
 );
 
@@ -120,7 +120,7 @@ pub(crate) fn check_bounds(
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = bf_accepts,
-    emits = bf_emits,
+    emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         bf16_tile: true,
         dynamic_shared: SMEM_BYTES,
@@ -177,10 +177,6 @@ fn bf_accepts(k: &CudaBf16N256, input: usize, form: &dyn Stored) -> bool {
         return epi_accepts(k.mode, input, 2, k.o_bf16, form);
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
-}
-
-fn bf_emits(k: &CudaBf16N256, form: &dyn Stored) -> bool {
-    x_accepts(k.y_bf16, form)
 }
 
 fn bf_launches(k: &CudaBf16N256, step: &Step) -> Vec<Launch> {
@@ -275,7 +271,7 @@ fn propose_for<const TARGET: usize>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if sk {
         return Some(vec![
             Draft::new(mm, [Read::Node(b.x), Read::Node(b.w)], site.ks * b.m * b.n),
-            split_red_draft(false, b.m, b.n, site.ks, &epi, 0, site.red_blk),
+            split_red_draft(false, b.m, b.n, [site.ks, site.ks], &epi, 0, site.red_blk),
         ]);
     }
     let reads = [b.x, b.w].into_iter().chain(epi.other).chain(epi.bias2);

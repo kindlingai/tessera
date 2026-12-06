@@ -450,7 +450,11 @@ DTR_PK2_T(dtr_pre_pmul_k5, 5u, trellis::BOOK_PMUL1X_F16)
 DTR_PK2_T(dtr_pre_pmul_k6, 6u, trellis::BOOK_PMUL1X_F16)
 #elif PRE_ONLY_BOOK == 3
 DTR_PK2_T(dtr_pre_pmul_k8, 8u, trellis::BOOK_PMUL1X_F16)
+#elif PRE_ONLY_BOOK == 4 && PRE_ONLY_K2 == 3
+DTR_PK2_T(dtr_pre_pmul1x_k3, 3u, trellis::BOOK_PMUL1X)
 #elif PRE_ONLY_BOOK == 4
+DTR_PK2_T(dtr_pre_pmul1x_k5, 5u, trellis::BOOK_PMUL1X)
+#elif PRE_ONLY_BOOK == 5
 DTR_PK2_T(dtr_pre_m1f, PRE_ONLY_K2, trellis::BOOK_MUL1_F16)
 #elif PRE_ONLY_K2 == 3
 DTR_PK2_T(dtr_pre_pmcgx_k3, 3u, trellis::BOOK_PMCGX)
@@ -588,7 +592,7 @@ static __device__ __forceinline__ void ptr_prep_body(
     u32 c0, t, max_t, b, nr, tid = threadIdx.x, nblk = k >> 7u;
     if (!ptr_prep_tile(meta, rows, k, count, repeat, bm, c0, t, max_t, b, nr, sm_rids)) return;
     u32 lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u), nt = bm >> 3u;
-    u64 su_off = u64(first + b) * k + col, slot_stride = u64(max_t) * nblk * (nt * DTR_TILE);
+    (void)first; u64 su_off = u64(b) * k + col, slot_stride = u64(max_t) * nblk * (nt * DTR_TILE);
     float sc0[4] = {1.0f, 1.0f, 1.0f, 1.0f}, sc1[4];
     if (DUAL || turned != 0u) trellis::load4(su0 + su_off, sc0);
     if constexpr (DUAL) trellis::load4(su1 + su_off, sc1);
@@ -695,7 +699,7 @@ static __device__ __forceinline__ bool ptr_pre_start(
         for (u32 r = tid >> 7u; r < pt.nr; r += 2u) trellis::store_y(out, u64(sm_rids[r]) * n + col, 0.0f);
         return false;
     }
-    pt.raw = first + b;
+    (void)first; pt.raw = b;
     pt.keep_l2 = (pt.t + 1u < num_t && td[3] == b);
     if (bits != 0u && tid == 0u && pt.ob == 0u && (pt.t == 0u || td[-3] != b)) trellis::note_hit(w, b);
     pt.mat = trellis::expert_mat(w, n, k, bits, b, pt.ek);
@@ -863,17 +867,26 @@ PTR_PRE_FAST(ptr_pre16_t, 6u, trellis::BOOK_PMCGX, 16u, PTR_T16_BLK)
 PTR_PRE_FAST(ptr_pre16_k4_t, 8u, trellis::BOOK_PMCGX, 16u, PTR_T16_BLK)
 PTR_PRE_PMCGX(ptr_pre16_pmcgx_t, 16u, PTR_T16_BLK)
 #elif defined(PTR_PRE_ONLY_MUL1)
-#if PRE_ONLY_NT == 16
-#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre16_##N, K, trellis::BOOK_MUL1, 16u, PTR_T16_BLK)
+#if PRE_ONLY_BOOK == 4
+#define PTR_M1_S _pmul1x_t
+#define PTR_M1_BOOK trellis::BOOK_PMUL1X
+#define PTR_M1_K2_BLK DTR_T8_BLK
 #else
-#define PTR_M1(N, K) PTR_PRE_FAST(ptr_pre8_##N, K, trellis::BOOK_MUL1, 8u, (K == 4u ? DTR_T8_K2_BLK : DTR_T8_BLK))
+#define PTR_M1_S _mul1_t
+#define PTR_M1_BOOK trellis::BOOK_MUL1
+#define PTR_M1_K2_BLK DTR_T8_K2_BLK
+#endif
+#if PRE_ONLY_NT == 16
+#define PTR_M1(N, K) PTR_PRE_FAST(PTR_CAT(ptr_pre16_##N, PTR_M1_S), K, PTR_M1_BOOK, 16u, PTR_T16_BLK)
+#else
+#define PTR_M1(N, K) PTR_PRE_FAST(PTR_CAT(ptr_pre8_##N, PTR_M1_S), K, PTR_M1_BOOK, 8u, (K == 4u ? PTR_M1_K2_BLK : DTR_T8_BLK))
 #endif
 #if PRE_ONLY_K2 == 4
-PTR_M1(k2_mul1_t, 4u)
+PTR_M1(k2, 4u)
 #elif PRE_ONLY_K2 == 6
-PTR_M1(k3_mul1_t, 6u)
+PTR_M1(k3, 6u)
 #else
-PTR_M1(k4_mul1_t, 8u)
+PTR_M1(k4, 8u)
 #endif
 #endif
 
@@ -900,13 +913,14 @@ static __device__ void ptr_pre_k2_book(PTR_PRE_P, u32 turned, u32 post, float ca
 }
 template <u32 BOOK, u32 NT>
 static __device__ void ptr_pre_k2_one(PTR_PRE_P, u32, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 || BOOK == trellis::BOOK_PMCGX) ptr_pre_k2_book<BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
+    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16 || trellis::e4m3_pair(BOOK)) ptr_pre_k2_book<BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else ptr_pre_book<BOOK, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
 }
 #endif
 template <u32 NT>
 static __device__ void ptr_pre_gen_dispatch(PTR_PRE_P, u32 book, u32 turned, u32 post, float cap, const ptr_tile& pt, ptr_pre_smem<NT>& sm) {
     if (book == trellis::BOOK_PMCGX) ptr_pre_book<trellis::BOOK_PMCGX, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
+    else if (book == trellis::BOOK_PMUL1X) ptr_pre_book<trellis::BOOK_PMUL1X, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else if (book == trellis::BOOK_MUL1) ptr_pre_book<trellis::BOOK_MUL1, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
     else if (book == trellis::BOOK_MCG) ptr_pre_book<trellis::BOOK_MCG, NT>(PTR_PRE_A, turned, post, cap, pt, sm);
 }
@@ -929,6 +943,8 @@ PTR_PRE_GEN(ptr_pre16_gen, ptr_pre_gen_dispatch<16u>, 2u * bits, 16u, PTR_GEN16_
 #endif
 #if PRE_ONLY_BOOK == 3
 PTR_PK2(pmul_k2, trellis::BOOK_PMUL1X_F16)
+#elif PRE_ONLY_BOOK == 4
+PTR_PK2(pmul1x_k2, trellis::BOOK_PMUL1X)
 #elif PRE_ONLY_BOOK == 2
 PTR_PK2(pmcgx_k2, trellis::BOOK_PMCGX)
 #elif PRE_ONLY_BOOK == 1

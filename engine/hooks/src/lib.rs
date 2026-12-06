@@ -9,6 +9,8 @@ use tessera_run::{Profile, Run};
 pub mod adaptive;
 #[cfg(test)]
 mod adaptive_test;
+pub mod admit;
+pub mod coalesce;
 pub mod dfly;
 pub mod draft_vocab;
 #[cfg(test)]
@@ -24,24 +26,36 @@ pub mod kept;
 mod kept_test;
 pub mod lanes;
 mod place;
+pub mod ple;
+#[cfg(test)]
+mod ple_test;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
 mod slot_snaps;
+#[cfg(test)]
+mod slot_snaps_test;
 pub mod spec_len;
+pub mod spec_wire;
+pub mod suffix;
 mod taps;
 #[cfg(test)]
 mod taps_test;
 pub mod visual;
 
+pub use coalesce::{
+    CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, replay_mtp_admit,
+    take_cut, trim_slot_rows,
+};
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
 pub use place::{
     Place, open_rank, resolve_activations, resolve_engine, resolve_for, stored_device,
 };
+pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
 pub use sample::{Sampler, ThinkLimit, Thought};
-pub use slot_snaps::SlotSnaps;
+pub use slot_snaps::{SlotSnaps, release_snaps};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows};
 
 /// One image placeholder span inside a prompt token sequence.
@@ -165,6 +179,33 @@ pub fn split_len(n: usize, pos0: usize, len: usize, tail_split: usize) -> usize 
     }
 }
 
+/// Emits a prefix-reuse event when `skip` rows were kept.
+pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
+    if skip > 0
+        && let Some(cb) = sink
+    {
+        let _ = cb(Event::Kept(skip));
+    }
+}
+
+/// Validates and appends `request` to `waiting`, or finishes at once.
+pub fn queue_request(
+    waiting: &mut std::collections::VecDeque<(Request, Sink)>,
+    max_ctx: usize,
+    request: Request,
+    mut sink: Sink,
+) {
+    if request.tokens.is_empty() || request.tokens.len() > max_ctx {
+        sink(Event::Done(Reason::Context));
+        return;
+    }
+    if request.max_tokens == 0 {
+        sink(Event::Done(Reason::Length));
+        return;
+    }
+    waiting.push_back((request, sink));
+}
+
 /// Removes items matching `slots` and returns them.
 pub fn retire_from<T>(items: &mut Vec<T>, slots: &[u32], slot_of: impl Fn(&T) -> u32) -> Vec<T> {
     items
@@ -267,6 +308,11 @@ pub enum Event {
     Kept(usize),
     /// Log-probabilities for the next taken token.
     Logprob(TokenLogprob),
+    /// Draft and accepted counts for one verify step.
+    Spec {
+        drafted: usize,
+        accepted: usize,
+    },
     Token(u32),
     /// Each read's logits, in the request's order.
     Scores(Vec<Vec<f32>>),
@@ -358,6 +404,34 @@ pub fn row_bucket(n: usize) -> usize {
     }
 }
 
+/// Coarse row buckets for 1-layer MTP launches.
+pub fn mtp_row_bucket(m: usize) -> usize {
+    if m <= 4 {
+        m.max(1)
+    } else {
+        m.checked_next_power_of_two().unwrap_or(m)
+    }
+}
+
+/// All `mtp_row_bucket` values up to `cap`.
+pub fn mtp_buckets(cap: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for n in 1..=4usize {
+        if n <= cap {
+            out.push(n);
+        }
+    }
+    let mut p = 8usize;
+    while p <= cap {
+        out.push(p);
+        let Some(next) = p.checked_mul(2) else {
+            break;
+        };
+        p = next;
+    }
+    out
+}
+
 /// The engine calls that speculative decoders make.
 pub trait Hooks {
     /// Maximum sequence length in tokens.
@@ -390,8 +464,8 @@ pub trait Hooks {
             Ok(false)
         }
     }
-    /// Drops host-backed landmark snapshots owned by `slot`.
-    fn clear_state_snaps(&mut self, _slot: u32) {}
+    /// Drops `slot`'s host-backed landmark snapshots but `keep`.
+    fn clear_state_snaps(&mut self, _slot: u32, _keep: &[u32]) {}
     /// Seeds `slot`'s PLE token history after prefix adoption.
     fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.

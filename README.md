@@ -76,7 +76,7 @@ Run recipes with `tessera --recipe <recipe>`. Recipes include a pinned set of hu
 | `qwen3.8-27b` | [Qwen/Qwen3.8-27B@3756181](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0) | Qwen3.8 27B in BF16: a large chat model |
 | `examples/recipes/flux2-klein-script` | [black-forest-labs/FLUX.2-klein-4B@e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) | FLUX.2 klein 4B: pictures from a text prompt, with a step script |
 | `examples/recipes/glm53-gb10x4` | [kindlingai/glm-5.3-exlr8-k2-k3-k4@9e25c28](https://huggingface.co/kindlingai/glm-5.3-exlr8-k2-k3-k4/tree/9e25c28a2e8808d8b2599d780521fd6af24e7558) | GLM-5.3 exlr8 (bit280) for four GB10 ranks with fused routed MoE |
-| `examples/recipes/glm53f-pro6000` | [kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@901ad08](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4/tree/901ad084f0afd2400820504910d3e684133ce183) | GLM-5.3-Flash exlr8 bit201-k4sh with INT4 KV, MXFP8 head, and DFlash2 speculative decoding for 1x RTX PRO 6000 (96 GB) |
+| `examples/recipes/glm53f-pro6000` | [kindlingai/glm-5.3-flash-exlr8-k2-k3-k4@ed2df04](https://huggingface.co/kindlingai/glm-5.3-flash-exlr8-k2-k3-k4/tree/ed2df048741ed387a9be5d43723057c843a3bcfd) | GLM-5.3-Flash exlr8 bit201-k4sh with 1M context, 1.31M INT4 KV, MXFP8 head, and DFlash2 for 1x RTX PRO 6000 (96 GB) |
 | `examples/recipes/hy4-flash` | [kindlingai/Hy4-flash-exlr8-k2-k3-k4@e423a85](https://huggingface.co/kindlingai/Hy4-flash-exlr8-k2-k3-k4/tree/e423a8517d2ea804d40bece8ec4929e6ff7f73b9) | Hy4-flash exlr8 (MXFP8, BF16 compute, INT4 KV, DFly2) with profiles: gb10x1, gb10x2, pro6000 |
 | `examples/recipes/qwen3-graph` | [Qwen/Qwen3-0.6B@c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca) | Qwen3 0.6B, with its step graph built by a wasm recipe module |
 | `examples/recipes/smollm2` | [HuggingFaceTB/SmolLM2-1.7B-Instruct@31b70e2](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct/tree/31b70e2e869a7173562077fd711b654946d38674) | SmolLM2 1.7B Instruct: chat with OpenAI tool calling |
@@ -169,6 +169,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/plan/steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>
 <tr><td colspan="3">&emsp;<a href="engine/rules"><b>rules/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, QSA, and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
@@ -204,7 +205,12 @@ for offline analysis.
 <tr><td colspan="3">&emsp;&emsp;<a href="examples/recipes/tessera-small"><b>tessera-small/</b></a></td></tr>
 <tr><td>&emsp;&emsp;&emsp;<a href="examples/recipes/tessera-small/model">model/</a></td><td>tessera-sprite-module</td><td>tessera-small's graph and tables, as a recipe module</td></tr>
 <tr><td colspan="3"><a href="frontend"><b>frontend/</b></a></td></tr>
-<tr><td>&emsp;<a href="frontend/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td colspan="3">&emsp;<a href="frontend/bundle"><b>bundle/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/bundle">bundle/</a></td><td>tessera-bundle</td><td>A Hugging Face model directory as graph, weights and tokenizer</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/core">core/</a></td><td>tessera-bundle-core</td><td>Bundle, weights and registries that model families share</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/dense">dense/</a></td><td>tessera-bundle-dense</td><td>Dense decoder families, GGUF files and step taps</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/draft">draft/</a></td><td>tessera-bundle-draft</td><td>Draft models that speculate for a target model</td></tr>
+<tr><td>&emsp;&emsp;<a href="frontend/bundle/moe">moe/</a></td><td>tessera-bundle-moe</td><td>Latent-attention and routed-expert families</td></tr>
 <tr><td>&emsp;<a href="frontend/chat">chat/</a></td><td>tessera-chat</td><td>Chat templates and the replies a model writes back</td></tr>
 <tr><td>&emsp;<a href="frontend/checkpoint">checkpoint/</a></td><td>tessera-checkpoint</td><td>Reads weights from safetensors files</td></tr>
 <tr><td>&emsp;<a href="frontend/cli">cli/</a></td><td>tessera-cli</td><td>Installs the tesserax command from the tessera-command release it names</td></tr>
@@ -212,7 +218,7 @@ for offline analysis.
 <tr><td>&emsp;<a href="frontend/command">command/</a></td><td>tessera-command</td><td>The tesserax command: opens a recipe, then serves, fetches or runs tasks</td></tr>
 <tr><td>&emsp;<a href="frontend/eval">eval/</a></td><td>tessera-eval</td><td>Measures a recipe's model: batch speed, and parity with a reference</td></tr>
 <tr><td>&emsp;<a href="frontend/grammar">grammar/</a></td><td>tessera-grammar</td><td>Grammars that limit which tokens a decode step may pick</td></tr>
-<tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server on std threads with keep-alive and SSE</td></tr>
+<tr><td>&emsp;<a href="frontend/http">http/</a></td><td>tessera-http</td><td>HTTP/1.1 server with keep-alive and SSE, and HTTPS client agents</td></tr>
 <tr><td>&emsp;<a href="frontend/overlay">overlay/</a></td><td>tessera-overlay</td><td>Weight overlays for LoRA, spectral edits, deltas and replacements</td></tr>
 <tr><td>&emsp;<a href="frontend/recipe">recipe/</a></td><td>tessera-recipe</td><td>A model, weights, and plan and serve settings, from disk or git</td></tr>
 <tr><td>&emsp;<a href="frontend/script">script/</a></td><td>tessera-script</td><td>Operator scripts called with plain data and float arrays</td></tr>

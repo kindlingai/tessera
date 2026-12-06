@@ -1,0 +1,666 @@
+//! Blackwell high-occupancy MXFP8 prefill prep and matmul rules.
+
+mod multi;
+
+#[cfg(test)]
+pub(crate) use multi::check_multi_bounds;
+
+use crate::bf16_n256;
+use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD, EPI_SIGMOID, has_bias2, has_other};
+use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
+use tessera_graph::Order;
+use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
+use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
+use tessera_lower::form::Load as Stored;
+use tessera_lower::module::Target;
+use tessera_lower::{
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
+};
+
+struct PrefillSite {
+    mat: T,
+    b: MatmulBase,
+    ks: usize,
+    strip: [usize; 2],
+    evict: Option<u32>,
+    prep_blk: Option<u32>,
+    mm_blk: Option<u32>,
+    red_blk: Option<u32>,
+}
+
+impl MmDims for PrefillSite {
+    fn dims(&self) -> (usize, usize) {
+        (self.b.m, self.b.n)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_split_k(
+    base: usize,
+    min_base: usize,
+    target: usize,
+    chunks: usize,
+    min_div: usize,
+    max_ks: usize,
+    m: usize,
+    n: usize,
+) -> usize {
+    if base >= min_base || chunks < 4 {
+        return 1;
+    }
+    let out_bytes = m.saturating_mul(n).saturating_mul(4).max(1);
+    let by_l2 = (8 * 1024 * 1024) / out_bytes;
+    let cap = (chunks / min_div).min(max_ks).min(by_l2).max(1);
+    target.div_ceil(base).clamp(1, cap)
+}
+
+fn pick_sk(m: usize, n: usize, k: usize, min_groups: usize, target: usize) -> usize {
+    let base = m.div_ceil(128) * n.div_ceil(128);
+    pick_split_k(base, min_groups, target, k / 128, 4, 8, m, n)
+}
+
+pub(crate) fn mm_prefill_launches(
+    step: &Step,
+    shape: Shape,
+    m: usize,
+    n: usize,
+    k: usize,
+    ks: usize,
+    mode: u32,
+) -> Vec<Launch> {
+    let mut args = vec![step.read(0), step.read(1)];
+    if ks == 1 && mode != 0 {
+        let pick = |ok, i| step.read(if ok { i } else { 0 });
+        args.extend([pick(has_other(mode), 2), pick(has_bias2(mode), 3)]);
+    }
+    args.extend([step.out(), Arg::count(m), Arg::count(n), Arg::count(k)]);
+    if ks > 1 {
+        args.push(Arg::count(ks));
+    } else if mode != 0 {
+        args.push(Arg::value(&mode));
+    }
+    vec![Launch { args, shape }]
+}
+
+/// Split-K reduction kernel for prefill matmuls.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.mxfp8 { "cuda_mm_mxfp8_reduce" } else { "cuda_mm_bf16_n256_reduce" },
+    sizes = [self.m, self.n, self.ks],
+    work = self.m * self.n * self.ks,
+    accepts = split_red_accepts,
+    emits = x_accepts(self.y_bf16, form),
+    needs = Needs {
+        bf16_tile: !self.mxfp8,
+        mxfp8_tile: self.mxfp8,
+        ..needs(Backend::Cuda, 0, 256)
+    },
+    order = Order::PerConfig,
+    source = split_red_source(self),
+    launches = split_red_launches,
+    shape = Shape::grid(((self.m * (self.n / 4)).div_ceil(256), 1), 256),
+    load = split_red_load,
+    load_key = load_key((self.mxfp8, self.m, self.n, self.ks, self.mode, self.y_bf16, self.o_bf16, self.min_blocks)),
+    row_plan = self.mxfp8.then_some(tessera_lower::RowPlan { rows: self.m, align: 1, min_rows: 1, row_reads: if has_other(self.mode) && epilogue::per_out(self.mode) { 2 } else { 0 }, packed_reads: 1, packed_writes: 0, stream_reads: 0, stream_writes: 0 }),
+    slice_rows = Some((tessera_lower::KernelRef::new(Self { m: rows, ks: (self.ks * self.m.div_ceil(rows)).min(self.max_ks), ..*self }), Vec::new())),
+    unproven,
+)]
+struct CudaSplitReduce {
+    mxfp8: bool,
+    m: usize,
+    n: usize,
+    ks: usize,
+    max_ks: usize,
+    mode: u32,
+    y_bf16: bool,
+    o_bf16: bool,
+    min_blocks: Option<u32>,
+}
+
+fn split_red_source(r: &CudaSplitReduce) -> Source {
+    let defs = io_defs(
+        r.min_blocks.map(|v| ("CBF_RED_MIN_BLK", v as usize)),
+        false,
+        r.y_bf16,
+        r.o_bf16,
+    );
+    let entry = match r.mode {
+        0 => "cuda_bf16_red_plain",
+        EPI_SIGMOID => "cuda_bf16_red_sig",
+        _ => "cuda_bf16_red_epi",
+    };
+    bf16_n256::bf16_n256_source_with(entry, defs)
+}
+
+fn split_red_accepts(r: &CudaSplitReduce, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => form.name() == "f32",
+        _ => epi_accepts(r.mode, input, 1, r.o_bf16, form),
+    }
+}
+
+fn split_red_launches(r: &CudaSplitReduce, step: &Step) -> Vec<Launch> {
+    let pick = |ok, i| step.read(if ok { i } else { 0 });
+    let args = vec![
+        step.read(0),
+        pick(has_other(r.mode), 1),
+        pick(has_bias2(r.mode), 2),
+        step.out(),
+        Arg::count(r.m),
+        Arg::count(r.n),
+        Arg::count(r.ks),
+        Arg::value(&r.mode),
+    ];
+    vec![Launch {
+        args,
+        shape: r.shape().expect("a grid"),
+    }]
+}
+
+fn split_red_load(r: &CudaSplitReduce, _: usize) -> Option<Load> {
+    let y_elem = if r.y_bf16 { 2 } else { 4 };
+    let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
+    push_epi_reads(&mut reads, r.mode, r.o_bf16, r.m, r.n);
+    let groups = (r.m * (r.n / 4)).div_ceil(256);
+    Some(Load {
+        threads: groups * 256,
+        group: 256,
+        trips: r.ks as f64,
+        reads,
+        written: (y_elem * r.m * r.n) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+pub(crate) fn split_red_draft(
+    mxfp8: bool,
+    m: usize,
+    n: usize,
+    ks: [usize; 2],
+    epi: &Epi,
+    partial_draft: usize,
+    min_blocks: Option<u32>,
+) -> Draft {
+    let red = CudaSplitReduce {
+        mxfp8,
+        m,
+        n,
+        ks: ks[0],
+        max_ks: ks[1],
+        mode: epi.mode,
+        y_bf16: epi.y_bf16,
+        o_bf16: epi.o_bf16,
+        min_blocks,
+    };
+    let reads = [Read::Draft(partial_draft)]
+        .into_iter()
+        .chain(epi.other.map(Read::Node))
+        .chain(epi.bias2.map(Read::Node));
+    Draft::new(red, reads, m * n)
+}
+
+pub(crate) const SRC: &str = include_str!("../mxfp8_prefill.cu");
+const SMEM_256: usize = 81_952;
+pub(crate) const SMEM_128: usize = 37_904;
+const MIN_ROWS_256: usize = 256;
+const MIN_ROWS_128: usize = 128;
+const MIN_GROUPS_256: usize = 48;
+const MIN_GROUPS_128: usize = 48;
+const TARGET_SK_GROUPS: usize = 96;
+
+pub(crate) const MAX_M: usize = (u32::MAX as usize) - 256;
+pub(crate) const MAX_N: usize = (u32::MAX as usize) - 128;
+pub(crate) const MAX_K: usize = (u32::MAX as usize) - 256;
+
+tessera_device::device_module!(
+    pub(crate) mxfp8_prefill_source,
+    pub(crate) mxfp8_prefill_source_with = Cuda(
+        "mxfp8_prefill.kernel",
+        SRC,
+        crate::PREFILL_UTIL
+    )
+);
+
+tessera_lower::knob_table! {
+    kernel "cuda_mm_mxfp8_prefill" as PrefillTune;
+    evict, knob 0..=1, unset;
+    min_rows_256 = MIN_ROWS_256, knob 64..=4096;
+    min_rows_128 = MIN_ROWS_128, knob 16..=4096;
+    min_groups_256 = MIN_GROUPS_256, knob 1..=1024;
+    min_groups_128 = MIN_GROUPS_128, knob 1..=1024;
+    target_sk_groups = TARGET_SK_GROUPS, knob 1..=1024;
+    prep_min_blocks, knob 1..=8, unset;
+    mm128_min_blocks, knob 1..=2, unset;
+    red_min_blocks, knob 1..=8, unset;
+}
+
+pub(crate) struct PrefillKnobs {
+    pub(crate) min_rows_128: usize,
+    pub(crate) min_groups_128: usize,
+    pub(crate) target_sk_groups: usize,
+    pub(crate) evict: Option<u32>,
+    pub(crate) prep_blk: Option<u32>,
+    pub(crate) mm_blk: Option<u32>,
+    pub(crate) red_blk: Option<u32>,
+}
+
+pub(crate) fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
+    let t = Target {
+        rows: rows as u64,
+        chip: &tree.chip,
+    };
+    let tune = PrefillTune::at(&tree.knobs, t);
+    let opt = |v: Option<usize>| v.map(|x| x as u32);
+    PrefillKnobs {
+        min_rows_128: tune.min_rows_128(),
+        min_groups_128: tune.min_groups_128(),
+        target_sk_groups: tune.target_sk_groups(),
+        evict: opt(tune.evict()),
+        prep_blk: opt(tune.prep_min_blocks()),
+        mm_blk: opt(tune.mm128_min_blocks()),
+        red_blk: opt(tune.red_min_blocks()),
+    }
+}
+
+pub(crate) fn pre_len(m: usize, k: usize) -> usize {
+    m.div_ceil(128) * k * 33
+}
+
+fn prep_grid(m: usize, k: usize) -> (usize, usize) {
+    (k / 128, m.div_ceil(128) * 4)
+}
+
+pub(crate) fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
+    let ok = (1..=MAX_M).contains(&m)
+        && (128..=MAX_N).contains(&n)
+        && (1..=MAX_K).contains(&k)
+        && ks > 0
+        && n.is_multiple_of(16)
+        && k.is_multiple_of(256);
+    if !ok {
+        return None;
+    }
+    let (mb128, out_elems) = (m.div_ceil(128), m.checked_mul(n)?);
+    n.checked_mul((k / 32).checked_mul(33)?)?;
+    let x_elems = mb128.checked_mul(128)?.checked_mul(k)?;
+    x_elems.checked_mul(4)?;
+    (x_elems / 128).checked_mul(33)?.checked_mul(4)?;
+    out_elems.checked_mul(ks)?.checked_mul(4)?;
+    for v in [
+        m,
+        n,
+        k,
+        ks,
+        mb128.checked_mul(4)?,
+        n.div_ceil(128).checked_mul(ks)?,
+        (out_elems / 4).div_ceil(256),
+    ] {
+        u32::try_from(v).ok()?;
+    }
+    Some(())
+}
+
+/// Streaming MXFP8 activation quantizer (evict-first X loads, L2-cached xq/xs).
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_mm_mxfp8_prep",
+    sizes = [self.m, self.k],
+    work = self.m * self.k,
+    accepts = x_accepts(self.x_bf16, form),
+    emits = f32_only,
+    needs = Needs {
+        mxfp8_tile: true,
+        ..needs(Backend::Cuda, 128, 256)
+    },
+    order = Order::PerConfig,
+    source = prep_source(self),
+    launches = prep_launches,
+    shape = Shape::grid(prep_grid(self.m, self.k), 256),
+    load = prep_load,
+    load_key = load_key((self.m, self.k, self.x_bf16, self.evict, self.min_blocks)),
+    shared,
+    row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
+    slice_rows = Some((tessera_lower::KernelRef::new(Self { m: rows, evict: if rows <= 512 { self.evict.or(Some(0)) } else { self.evict }, ..*self }), vec![pre_len(rows, self.k)])),
+    unproven,
+)]
+struct CudaMxfp8Prep {
+    m: usize,
+    k: usize,
+    x_bf16: bool,
+    evict: Option<u32>,
+    min_blocks: Option<u32>,
+}
+
+fn prep_source(p: &CudaMxfp8Prep) -> Source {
+    let defs = p
+        .evict
+        .map(|v| ("CMX_EVICT", v as usize))
+        .into_iter()
+        .chain(p.min_blocks.map(|v| ("CMX_PREP_MIN_BLK", v as usize)));
+    mxfp8_prefill_source_with("cuda_mxfp8_prep", io_defs(defs, p.x_bf16, false, false))
+}
+
+fn prep_launches(p: &CudaMxfp8Prep, step: &Step) -> Vec<Launch> {
+    vec![Launch::plain(step, &[p.m, p.k], p.shape().expect("a grid"))]
+}
+
+fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
+    let (gx, gy) = prep_grid(p.m, p.k);
+    let groups = gx * gy;
+    let x_elem = if p.x_bf16 { 2 } else { 4 };
+    // Evict-first X loads keep quantized xq/xs L2-resident.
+    let mut load = Load {
+        threads: groups * 256,
+        group: 256,
+        trips: 1.0,
+        reads: vec![(x_elem * p.m * p.k) as f64],
+        written: 0.0,
+        flight: 512.0,
+        ..Load::default()
+    };
+    load.trip.fresh = 1.0;
+    Some(load)
+}
+
+/// Blackwell MXFP8 prefill matmul (256x128 3-stage or 128x128 occ=2).
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.big { "cuda_mm_mxfp8_256x128" } else if self.ks > 1 { "cuda_mm_mxfp8_128_sk" } else { "cuda_mm_mxfp8_128" },
+    sizes = [self.m, self.n, self.k],
+    work = self.m * self.n * self.k,
+    accepts = mm_accepts,
+    emits = x_accepts(self.y_bf16, form),
+    needs = mm_needs(self),
+    order = Order::PerConfig,
+    source = mm128_source(mm_entry(self), self.y_bf16, self.o_bf16, self.min_blocks),
+    launches = mm_launches,
+    shape = mm_shape(self),
+    load = mm_load,
+    load_key = load_key((
+        self.big,
+        self.m,
+        self.n,
+        self.k,
+        self.ks,
+        self.mode,
+        [self.y_bf16, self.o_bf16],
+        self.form.name(),
+        self.min_blocks,
+    )),
+    row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: if self.big { 256 } else { 128 }, min_rows: self.strip[0], row_reads: if self.ks == 1 && has_other(self.mode) && epilogue::per_out(self.mode) { 4 } else { 0 }, packed_reads: 1, packed_writes: u16::from(self.ks > 1), stream_reads: 0, stream_writes: 0 }),
+    slice_rows = { let ks = if self.ks > 1 { (self.ks * self.m.div_ceil(rows)).min(self.strip[1]) } else { 1 }; check_bounds(rows, self.n, self.k, ks).map(|()| (tessera_lower::KernelRef::new(Self { m: rows, ks, ..*self }), vec![ks * rows * self.n])) },
+    unproven,
+)]
+struct CudaMxfp8Mm {
+    big: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    ks: usize,
+    strip: [usize; 2],
+    mode: u32,
+    y_bf16: bool,
+    o_bf16: bool,
+    form: &'static dyn Stored,
+    min_blocks: Option<u32>,
+}
+
+pub(crate) fn mm128_source(
+    entry: &'static str,
+    y_bf16: bool,
+    o_bf16: bool,
+    min_blocks: Option<u32>,
+) -> Source {
+    mxfp8_prefill_source_with(
+        entry,
+        io_defs(
+            min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize)),
+            false,
+            y_bf16,
+            o_bf16,
+        ),
+    )
+}
+
+fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
+    match (k.big, k.ks > 1, k.mode == 0) {
+        (true, _, true) => "cuda_mxfp8_256x128_plain",
+        (true, _, false) => "cuda_mxfp8_256x128_epi",
+        (false, true, _) => "cuda_mxfp8_128_sk",
+        (false, false, true) => "cuda_mxfp8_128_plain",
+        (false, false, false) => "cuda_mxfp8_128_epi",
+    }
+}
+
+fn mm_needs(k: &CudaMxfp8Mm) -> Needs {
+    let (smem, dyn_smem, th) = if k.big {
+        (0, SMEM_256, 512)
+    } else {
+        (SMEM_128, 0, 256)
+    };
+    Needs {
+        mxfp8_tile: true,
+        dynamic_shared: dyn_smem,
+        ..needs(Backend::Cuda, smem, th)
+    }
+}
+
+fn mm_shape(k: &CudaMxfp8Mm) -> Shape {
+    let (bm, th) = if k.big { (256, 512) } else { (128, 256) };
+    Shape::grid((k.n.div_ceil(128) * k.ks, k.m.div_ceil(bm)), th)
+}
+
+fn mm_accepts(k: &CudaMxfp8Mm, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => form.name() == "f32",
+        1 => form.name() == k.form.name(),
+        _ => epi_accepts(k.mode, input, 2, k.o_bf16, form),
+    }
+}
+
+fn mm_launches(k: &CudaMxfp8Mm, step: &Step) -> Vec<Launch> {
+    let shape = k.shape().expect("a grid");
+    mm_prefill_launches(step, shape, k.m, k.n, k.k, k.ks, k.mode)
+}
+
+pub(crate) fn prefill_base_load(
+    groups: usize,
+    group: usize,
+    reads: Vec<f64>,
+    (trips, written, held, loads): (f64, f64, f64, f64),
+) -> Load {
+    let mut load = Load {
+        threads: groups * group,
+        group,
+        trips,
+        reads,
+        written,
+        flight: 1024.0,
+        ..Load::default()
+    };
+    (
+        load.trip.fresh,
+        load.trip.held,
+        load.trip.loads,
+        load.trip.width,
+    ) = (1.0, held, loads, 16.0);
+    load
+}
+
+fn mm_load(k: &CudaMxfp8Mm, _: usize) -> Option<Load> {
+    let (bm, group, shared) = if k.big {
+        (256, 512, 4.0)
+    } else {
+        (128, 256, 0.0)
+    };
+    let groups = k.n.div_ceil(128) * k.ks * k.m.div_ceil(bm);
+    let y_elem = if k.ks > 1 {
+        4 * k.ks
+    } else if k.y_bf16 {
+        2
+    } else {
+        4
+    };
+    let mut reads = vec![
+        k.form.bytes(k.n * k.k) as f64,
+        (4 * pre_len(k.m, k.k)) as f64,
+    ];
+    // Model sw=8 weight-group re-reads across M-tile waves.
+    let m_tiles = k.m.div_ceil(bm);
+    if k.ks == 1 && m_tiles > 1 {
+        let w_grp = k.form.bytes(k.n.min(1024) * k.k) as f64;
+        reads.resize(reads.len() + k.n.div_ceil(1024) * (m_tiles / 2), w_grp);
+    }
+    if k.ks == 1 {
+        push_epi_reads(&mut reads, k.mode, k.o_bf16, k.m, k.n);
+    }
+    let stats = (
+        (k.k / 64) as f64 / k.ks as f64,
+        (y_elem * k.m * k.n) as f64,
+        112.0,
+        10_240.0 / (group as f64 * 16.0),
+    );
+    let mut load = prefill_base_load(groups, group, reads, stats);
+    (load.trip.shared, load.trip.fp8_flops) = (shared, (2 * bm * 128 * 64 / group) as f64);
+    Some(load)
+}
+
+fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
+    if tree.compute_at(mat) != Compute::Bf16 {
+        return None;
+    }
+    let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
+    if b.x_mx8 || b.form.name() != "mxfp8" || b.n < if big { 256 } else { 128 } {
+        return None;
+    }
+    let tune = PrefillTune::at(
+        &tree.knobs,
+        Target {
+            rows: b.m as u64,
+            chip: &tree.chip,
+        },
+    );
+    let (bm, min_rows, mg) = if big {
+        (256, tune.min_rows_256(), tune.min_groups_256())
+    } else {
+        (128, tune.min_rows_128(), tune.min_groups_128())
+    };
+    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < mg) {
+        return None;
+    }
+    let ks = if big {
+        1
+    } else {
+        pick_sk(b.m, b.n, b.k, mg, tune.target_sk_groups())
+    };
+    check_bounds(b.m, b.n, b.k, ks)?;
+    let gm = if big || b.k >= 1024 {
+        mg.div_ceil(b.n.div_ceil(128)) * bm
+    } else {
+        min_rows
+    };
+    let strip = [
+        min_rows.max(if ks > 1 { 256 } else { gm }),
+        (b.k / 512).min(8).max(ks),
+    ];
+    let opt = |v: Option<usize>| v.map(|x| x as u32);
+    Some(PrefillSite {
+        mat,
+        b,
+        ks,
+        strip,
+        evict: opt(tune.evict()),
+        prep_blk: opt(tune.prep_min_blocks()),
+        mm_blk: (!big).then(|| opt(tune.mm128_min_blocks())).flatten(),
+        red_blk: (ks > 1).then(|| opt(tune.red_min_blocks())).flatten(),
+    })
+}
+
+pub(crate) fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
+    if epi.y_mx8 || epi.o_mx8 || epilogue::code(epi.mode) == EPI_ROW_SCALE_ADD {
+        return false;
+    }
+    epi.mode == 0
+        || (tree.node(mat).form.name() == "f32"
+            && tree.node(at).args.iter().all(|&a| {
+                a == mat
+                    || Some(a) == epi.other
+                    || Some(a) == epi.bias2
+                    || tree.node(a).form.name() == "f32"
+            }))
+}
+
+pub(crate) fn prep_draft_for(
+    x: T,
+    m: usize,
+    k: usize,
+    x_bf16: bool,
+    evict: Option<u32>,
+    min_blocks: Option<u32>,
+) -> Draft {
+    let prep = CudaMxfp8Prep {
+        m,
+        k,
+        x_bf16,
+        evict,
+        min_blocks,
+    };
+    Draft::new(prep, [Read::Node(x)], pre_len(m, k))
+}
+
+fn prep_draft(s: &PrefillSite) -> Draft {
+    prep_draft_for(s.b.x, s.b.m, s.b.k, s.b.x_bf16, s.evict, s.prep_blk)
+}
+
+fn mm_kernel(s: &PrefillSite, big: bool, ks: usize, epi: Option<&Epi>) -> CudaMxfp8Mm {
+    CudaMxfp8Mm {
+        big,
+        m: s.b.m,
+        n: s.b.n,
+        k: s.b.k,
+        ks,
+        strip: s.strip,
+        mode: epi.map_or(0, |e| e.mode),
+        y_bf16: epi.is_some_and(|e| e.y_bf16),
+        o_bf16: epi.is_some_and(|e| e.o_bf16),
+        form: s.b.form,
+        min_blocks: s.mm_blk,
+    }
+}
+
+fn direct_draft(s: &PrefillSite, epi: &Epi, big: bool) -> Vec<Draft> {
+    let reads = [Read::Draft(0), Read::Node(s.b.w)]
+        .into_iter()
+        .chain(epi.other.map(Read::Node))
+        .chain(epi.bias2.map(Read::Node));
+    vec![
+        prep_draft(s),
+        Draft::new(mm_kernel(s, big, 1, Some(epi)), reads, s.b.m * s.b.n),
+    ]
+}
+
+fn propose_256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (site, epi) = match_mm_site(tree, at, |tr, m| pick_site(tr, m, true))?;
+    epi_supported(tree, at, site.mat, &epi).then(|| direct_draft(&site, &epi, true))
+}
+
+fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let (s, epi) = match_mm_site(tree, at, |tr, m| pick_site(tr, m, false))?;
+    if !epi_supported(tree, at, s.mat, &epi) {
+        return None;
+    }
+    if s.ks > 1 {
+        let mm = Draft::new(
+            mm_kernel(&s, false, s.ks, None),
+            [Read::Draft(0), Read::Node(s.b.w)],
+            s.ks * s.b.m * s.b.n,
+        );
+        let red = split_red_draft(true, s.b.m, s.b.n, [s.ks, s.strip[1]], &epi, 1, s.red_blk);
+        return Some(vec![prep_draft(&s), mm, red]);
+    }
+    Some(direct_draft(&s, &epi, false))
+}
+
+cuda_rule!("cuda_mm_mxfp8_256x128", propose_256);
+cuda_rule!("cuda_mm_mxfp8_128", propose_128);

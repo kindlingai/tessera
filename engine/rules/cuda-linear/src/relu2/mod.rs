@@ -1,8 +1,11 @@
 //! Fused CUDA prefill 2-projection ReLU^2 rotated trellis MoE.
 
+use crate::flag;
+use tessera_cuda_rocm_trellis::{coded_compute, parse_trellis, prefill_min_rows};
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, DimName, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
+pub use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
@@ -10,7 +13,6 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
-use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_form};
 
 const MOE_RELU2_GROUP: &str = include_str!("group.cu");
 pub(crate) const MOE_RELU2_PF: &str = include_str!("prefill.cu");
@@ -63,65 +65,12 @@ tessera_lower::knob_table! {
     dn_min_blocks, knob 1..=2, unset;
 }
 
-fn parse_trellis(site: &Coded) -> Option<(u32, u32)> {
-    let name = site.form.name();
-    // Expert sets have no mul1-f16 kernels.
-    parse_form_half(name)
-        .filter(|&(_, book)| book != MUL1_F16_BOOK)
-        .or_else(|| parse_mix_form(name).map(|b| (0, b)))
-        .or_else(|| (name == "trellis_mix_pmul1x_f16").then_some((0, 3)))
-}
-
-/// Reports whether `(k2, book)` uses the generic 2-bit kernel.
-pub fn is_k2_form(k2: u32, book: u32) -> bool {
-    book == 3 || !k2.is_multiple_of(2)
-}
-
-fn find_matmul(tree: &Tree, at: T, skip: Option<T>, depth: usize) -> Option<T> {
-    if Some(at) == skip || depth == 0 {
-        return None;
-    }
-    let node = tree.node(at);
-    if node.term == Term::Op(Op::Matmul) {
-        return Some(at);
-    }
-    if tree.leaf(at) || matches!(node.term, Term::Op(Op::Select(_))) {
-        return None;
-    }
-    for &arg in &node.args {
-        if let Some(mm) = find_matmul(tree, arg, skip, depth - 1) {
-            return Some(mm);
-        }
-    }
-    None
-}
-
-/// Upper bound on grouped expert tiles for `rows` routed picks.
-pub fn max_tiles(rows: usize, count: usize, bm: usize) -> usize {
-    (rows / bm + count + 1).min(rows)
-}
-
-/// Element count of the `r2_pf_group` metadata buffer.
-pub fn meta_len(rows: usize, count: usize, bm: usize) -> usize {
-    1 + 3 * max_tiles(rows, count, bm) + rows + 2 * (count + 1)
-}
-
 fn pre_needs(bytes: usize) -> Needs {
     Needs {
         fp16_tile: true,
         mxfp8_tile: true,
         ..cuda_needs(bytes)
     }
-}
-
-fn prefill_min_rows(tree: &Tree, count: usize) -> usize {
-    let per = tree
-        .knobs
-        .read_default("picked_trellis", "pre_min_rows_per_expert", None, &[], 24);
-    tree.knobs
-        .read_or("picked_trellis", "pre_min_rows", None, &[], || {
-            count.saturating_mul(per)
-        })
 }
 
 fn decode_moe_max_rows(tree: &Tree) -> usize {
@@ -131,10 +80,6 @@ fn decode_moe_max_rows(tree: &Tree) -> usize {
 
 fn pf_pre_len(d: PfDims) -> usize {
     max_tiles(d.rows, d.count, d.bm) * (d.k / BLOCK) * (d.bm / 8) * MX8_TILE_WORDS
-}
-
-fn coded_compute(tree: &Tree, at: T, skip: Option<T>) -> Option<Compute> {
-    find_matmul(tree, at, skip, 12).map(|mm| tree.compute_at(mm))
 }
 
 fn resolve_signs_in(
@@ -225,7 +170,8 @@ pub fn match_relu2_chain(tree: &Tree, at: T, prefill_only: bool) -> Option<Relu2
         return None;
     }
     let (x_in, x_bf16, signs_in) = resolve_signs_in(tree, up_reads[0], up.k, up.x_bf16);
-    let (total_rows, pre_min) = (down.rows, prefill_min_rows(tree, down.count));
+    let pre_min = prefill_min_rows(tree, down.rows, down.count);
+    let total_rows = down.rows;
     Some(Relu2Chain {
         x_rows: total_rows / up.repeat,
         total_rows,
@@ -325,14 +271,8 @@ fn pf_group_emits(_: &Relu2PfGroup, form: &dyn Stored) -> bool {
 
 fn pf_group_launches(g: &Relu2PfGroup, step: &Step) -> Vec<Launch> {
     let d = g.d;
-    let args = count_args(
-        vec![step.read(0), step.out()],
-        &[d.rows, d.count, d.first, d.bm],
-    );
-    vec![Launch {
-        args,
-        shape: Shape::grid((1, 1), THREADS),
-    }]
+    let counts = [d.rows, d.count, d.first, d.bm];
+    vec![Launch::plain(step, &counts, Shape::grid((1, 1), THREADS))]
 }
 
 /// Rotates routed prefill inputs into a single MXFP8 slot.
@@ -355,6 +295,7 @@ fn pf_group_launches(g: &Relu2PfGroup, step: &Step) -> Vec<Launch> {
 struct Relu2PfPrep {
     d: PfDims,
     repeat: usize,
+    su_first: usize,
     flags: u32,
     pre_cs: bool,
     min_blocks: Option<u32>,
@@ -381,7 +322,7 @@ fn pf_prep_launches(p: &Relu2PfPrep, step: &Step) -> Vec<Launch> {
     let base = vec![
         step.read(0),
         step.read(1),
-        step.read(2),
+        Arg::at(step.reads[2], p.su_first * p.d.k),
         step.read(sg),
         step.out(),
     ];
@@ -444,10 +385,11 @@ fn pf_variant(
     names: [&'static str; 6],
     s: [usize; 3],
     gen_extra: usize,
+    k3_reg: bool,
 ) -> (&'static str, usize) {
     let (i, si, extra) = match (book, k2) {
         (1, 4) => (0, 0, 0),
-        (1, 6) => (1, 1, 0),
+        (1, 6) => (1, if k3_reg { 0 } else { 1 }, 0),
         (1, 8) => (2, 2, 0),
         (2, 6) => (3, 1, 0),
         (2, 8) => (4, 2, 0),
@@ -462,7 +404,7 @@ fn pf_up_entry(k: &Relu2PfUp) -> (&'static str, usize) {
     } else {
         (UP8_NAMES, PF_UP_SMEM)
     };
-    pf_variant(k.ubook, k.uk2, names, smems, PF_UP_GEN_EXTRA)
+    pf_variant(k.ubook, k.uk2, names, smems, PF_UP_GEN_EXTRA, k.d.bm == 128)
 }
 
 fn pf_up_source(k: &Relu2PfUp) -> Source {
@@ -499,6 +441,8 @@ fn pf_up_source(k: &Relu2PfUp) -> Source {
 struct Relu2PfUp {
     d: PfDims,
     up_form: &'static dyn Stored,
+    sv_first: usize,
+    down_su_first: usize,
     uk2: u32,
     ubook: u32,
     flags: u32,
@@ -517,18 +461,19 @@ fn pf_up_accepts(k: &Relu2PfUp, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn pf_up_launches(k: &Relu2PfUp, step: &Step) -> Vec<Launch> {
-    let base = (0..5).map(|i| step.read(i)).chain([step.out()]).collect();
-    let mut args = count_args(base, &[k.d.rows, k.d.k, k.d.n, k.d.count, k.d.first]);
-    args.extend([
-        Arg::value(&k.uk2),
-        Arg::value(&k.ubook),
-        Arg::value(&k.flags),
-    ]);
     let shape = Shape::grid(
         (k.d.n / BLOCK, max_tiles(k.d.rows, k.d.count, k.d.bm)),
         THREADS,
     );
-    vec![Launch { args, shape }]
+    let mut launch = Launch::plain(step, &[k.d.rows, k.d.k, k.d.n, k.d.count, k.d.first], shape);
+    launch.args[3] = Arg::at(step.reads[3], k.sv_first * k.d.n);
+    launch.args[4] = Arg::at(step.reads[4], k.down_su_first * k.d.n);
+    launch.args.extend([
+        Arg::value(&k.uk2),
+        Arg::value(&k.ubook),
+        Arg::value(&k.flags),
+    ]);
+    vec![launch]
 }
 
 fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
@@ -563,7 +508,7 @@ fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
         (_, true) => (DN2_NAMES, PF_DN_SMEM),
         _ => (DN1_NAMES, PF_DN_SMEM),
     };
-    pf_variant(k.dbook, k.dk2, names, smems, 0)
+    pf_variant(k.dbook, k.dk2, names, smems, 0, full && !k.dual_ob)
 }
 
 fn pf_dn_source(k: &Relu2PfDown) -> Source {
@@ -585,7 +530,7 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
     order = Order::PerConfig,
     needs = pre_needs(pf_dn_entry(self).1),
     accepts = pf_dn_accepts,
-    emits = pf_dn_emits,
+    emits = x_accepts(self.flags & R2_OUT_BF16 != 0, form),
     sizes = [self.d.rows, self.d.n, self.d.k, self.d.bm],
     work = self.d.rows * self.d.n * self.d.k,
     source = pf_dn_source(self),
@@ -596,6 +541,7 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
 struct Relu2PfDown {
     d: PfDims,
     down_form: &'static dyn Stored,
+    sv_first: usize,
     dual_ob: bool,
     down_swizzle: u32,
     flags: u32,
@@ -617,20 +563,17 @@ fn pf_dn_accepts(k: &Relu2PfDown, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn pf_dn_emits(k: &Relu2PfDown, form: &dyn Stored) -> bool {
-    x_accepts((k.flags & R2_OUT_BF16) != 0, form)
-}
-
 fn pf_dn_launches(k: &Relu2PfDown, step: &Step) -> Vec<Launch> {
     let sg = usize::from((k.flags & R2_HAS_SIGNS_OUT) != 0) * 4;
     let n_ob = k.d.n / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
     let down = max_tiles(k.d.rows, k.d.count, k.d.bm)
         * (1 + usize::from((k.flags & R2_DN_SPLIT_HALF) != 0));
-    let base = (0..4)
+    let mut base: Vec<_> = (0..4)
         .map(|i| step.read(i))
         .chain([step.read(sg), step.out()])
         .collect();
+    base[3] = Arg::at(step.reads[3], k.sv_first * k.d.n);
     let mut args = count_args(base, &[k.d.rows, k.d.n, k.d.k, k.d.count, k.d.first]);
     args.extend([
         Arg::value(&k.dk2),
@@ -744,10 +687,6 @@ fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
     })
 }
 
-fn flag(cond: bool, bit: u32) -> u32 {
-    if cond { bit } else { 0 }
-}
-
 /// Builds a shared tile-grouping draft for routed ReLU^2 MoE picks.
 pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
     let d = PfDims {
@@ -831,6 +770,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let prep = Relu2PfPrep {
         d: up_dims,
         repeat: m.up.repeat,
+        su_first: m.up.su_first,
         flags: prep_flags,
         pre_cs,
         min_blocks: opt(tune.prep_min_blocks()),
@@ -841,6 +781,8 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let up = Relu2PfUp {
         d: up_dims,
         up_form: m.up.form,
+        sv_first: m.up.sv_first,
+        down_su_first: m.down.su_first,
         uk2: m.uk2,
         ubook: m.ubook,
         flags: up_flags,
@@ -851,6 +793,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let down = Relu2PfDown {
         d: dn_dims,
         down_form: m.down.form,
+        sv_first: m.down.sv_first,
         dual_ob,
         down_swizzle: tune.down_swizzle() as u32,
         flags: down_flags,

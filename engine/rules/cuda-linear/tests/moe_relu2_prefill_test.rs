@@ -1,5 +1,9 @@
 //! Planner, needs, source, and CUDA tests for ReLU^2 prefill.
 
+mod common;
+
+use tessera_cuda_linear as _;
+
 #[derive(Clone, Copy)]
 struct R2Cfg {
     experts: u64,
@@ -12,30 +16,26 @@ struct R2Cfg {
     extra_relu_reader: bool,
 }
 
+use common::{cuda_runner, cuda_sized, find_step, names, opt_bf16_x, push_weight, ref_out};
+use common::{step_entry, step_text, without_prefix};
 use tessera_device::{Backend, flatten_for};
-use tessera_gpukit::backend::picked;
 use tessera_graph::{
-    Act, Bf16, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, MoeShard, NodeId,
-    Numerics, Op, Output, Parts, PathSeg, Placement, Port, Role, Row, Select, Shape as GShape,
-    Stage, TensorType, View, shard_mode,
+    Act, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, MoeShard, NodeId, Numerics,
+    Op, Output, Parts, PathSeg, Placement, Port, Role, Row, Select, Shape as GShape, Stage,
+    TensorType, View, shard_mode,
 };
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::{
-    Cluster, Compute, Device, Knobs, Limits, Pins, Plan, Platform, Settings, Source, Step, Weight,
-    ZoneKind, form, lower,
+    Cluster, Compute, Device, Knobs, Pins, Plan, Platform, Settings, Weight, ZoneKind, form, lower,
 };
 use tessera_mem::trellis;
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, graphs};
+use tessera_testkit::{Noise, cosine_f32, graphs, x_pair_of};
 
 use form::{BF16_FORM, Load as Stored, named};
-use graphs::{linear, push_node, with_bf16_x};
-use tessera_cuda_linear as _;
+use graphs::{push_node, with_bf16_x};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
 
 impl R2Cfg {
     const fn new(e: u64, tk: u64, h: u64, f: u64, si: bool, so: bool, tail: bool) -> Self {
@@ -59,13 +59,7 @@ impl R2Cfg {
 }
 
 fn cuda_plat(arch: &str, name: &str, units: usize, bw: f64, mx8: bool) -> Platform {
-    let mut lim = Limits::assumed();
-    (lim.group_bytes, lim.dynamic_group_bytes) = (48 * 1024, 99 * 1024);
-    let mut plat = Platform::host(lim);
-    (plat.backend, plat.arch, plat.name) = ("cuda".into(), arch.into(), name.into());
-    (plat.units, plat.bandwidth) = (units, bw);
-    plat.row.as_mut().unwrap().mxfp8_tile = mx8.then_some([16, 8, 32]);
-    plat
+    cuda_sized(arch, name, units, bw, Some(mx8))
 }
 
 fn gb10_plat() -> Platform {
@@ -120,13 +114,7 @@ fn pf_knobs(pairs: &[(&str, u64)]) -> Knobs {
 }
 
 fn add_weight(g: &mut Graph, path: &[&str], shape: Vec<DimExpr>) -> NodeId {
-    let (idx, ty) = (g.weights.len() as u32, TensorType::new(shape, DType::F32));
-    let segs = path.iter().map(|s| PathSeg::Field((*s).into())).collect();
-    g.weights.push(tessera_graph::Weight {
-        path: segs,
-        ty: ty.clone(),
-    });
-    push_node(g, Op::Weight(idx), vec![], ty)
+    push_weight(g, path, TensorType::new(shape, DType::F32))
 }
 
 fn add_row(g: &mut Graph, stage: Stage, args: Vec<NodeId>, ty: TensorType) -> NodeId {
@@ -260,33 +248,16 @@ fn ergo_moe_graph(c: R2Cfg) -> Graph {
     g
 }
 
-fn step_names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
-}
-
-fn find_step<'a>(plan: &'a Plan, name: &str) -> &'a Step {
-    plan.steps
-        .iter()
-        .find(|s| s.kernel.name() == name)
-        .unwrap_or_else(|| panic!("missing step {name}"))
-}
-
-fn step_entry<'a>(plan: &'a Plan, name: &str) -> &'a str {
-    match find_step(plan, name).kernel.source() {
-        Source::Fixed { entry, .. } => entry,
-        _ => panic!("unexpected non-Fixed source for {name}"),
-    }
+fn entry_of<'a>(plan: &'a Plan, name: &str) -> &'a str {
+    step_entry(find_step(plan, name))
 }
 
 fn has_def(plan: &Plan, name: &str, needle: &str) -> bool {
-    match find_step(plan, name).kernel.source() {
-        Source::Fixed { text, .. } => text.0.iter().any(|s| s.contains(needle)),
-        _ => panic!("expected fixed source"),
-    }
+    step_text(find_step(plan, name)).contains(needle)
 }
 
 fn assert_pf_selected(plan: &Plan, label: &str) {
-    let names = step_names(plan);
+    let names = names(plan);
     for want in [
         "picked_trellis_r2_pf_group",
         "picked_trellis_r2_pf_prep",
@@ -307,7 +278,7 @@ fn assert_pf_selected(plan: &Plan, label: &str) {
 }
 
 fn assert_pf_declined(plan: &Plan, label: &str) {
-    let names = step_names(plan);
+    let names = names(plan);
     assert!(
         !names.iter().any(|n| n.starts_with("picked_trellis_r2_pf_")),
         "{label}: unexpected r2_pf step in {names:?}"
@@ -394,8 +365,8 @@ fn r2_ergo_shards() {
                 } else {
                     ("r2_pf_up_k2_mul1", "r2_pf_dn2_k2_mul1")
                 };
-                let up_e = step_entry(&p, "picked_trellis_r2_pf_up");
-                let dn_e = step_entry(&p, "picked_trellis_r2_pf_down");
+                let up_e = entry_of(&p, "picked_trellis_r2_pf_up");
+                let dn_e = entry_of(&p, "picked_trellis_r2_pf_down");
                 assert_eq!((up_e, dn_e), (want_up, want_dn), "{lbl}");
             }
             let ex = r2_device(&plat, f, f, true, Compute::Exact, 4, rank);
@@ -441,7 +412,7 @@ fn r2_step_fusion() {
     let dev = r2_dev(&gb10_plat(), "trellis_k2_mul1", "trellis_k2_mul1", true);
     let pf = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
     assert_eq!(
-        step_names(&pf),
+        names(&pf),
         vec![
             "picked_trellis_r2_pf_group",
             "picked_trellis_r2_pf_prep",
@@ -516,14 +487,14 @@ fn knob_overrides_apply() {
     let (pf, pf16) = (lk(&[("dual_ob", 0)]), lk(&[("bm", 128)]));
     assert_pf_selected(&pf, "knob-prefill");
     assert_pf_selected(&pf16, "knob-bm128");
-    assert_eq!(step_entry(&pf, d), "r2_pf_dn1_k2_mul1");
-    assert_eq!(step_entry(&pf16, u), "r2_pf16_up_k2_mul1");
-    assert_eq!(step_entry(&pf16, d), "r2_pf16_dn1_k2_mul1");
+    assert_eq!(entry_of(&pf, d), "r2_pf_dn1_k2_mul1");
+    assert_eq!(entry_of(&pf16, u), "r2_pf16_up_k2_mul1");
+    assert_eq!(entry_of(&pf16, d), "r2_pf16_dn1_k2_mul1");
     assert!(!has_def(&pf16, d, "#define R2_PF_DN_SWIZZLE 8"));
     let dn2 = lk(&[("bm", 128), ("dual_ob", 1)]);
-    assert_eq!(step_entry(&dn2, d), "r2_pf_dn2_k2_mul1");
+    assert_eq!(entry_of(&dn2, d), "r2_pf_dn2_k2_mul1");
     let sh = lk(&[("bm", 128), ("dual_ob", 0), ("dn_split_half", 1)]);
-    assert_eq!(step_entry(&sh, d), "r2_pf_dn1_k2_mul1");
+    assert_eq!(entry_of(&sh, d), "r2_pf_dn1_k2_mul1");
     assert_eq!(find_step(&sh, d).kernel.needs().group_bytes, 17_472);
     assert_ne!(lkey(&pf16, d), lkey(&sh, d));
     for (base, bm, dob, shv) in [(&pf16, 128, 0, 0), (&dn2, 128, 1, 0), (&pf, 64, 0, 1)] {
@@ -578,7 +549,7 @@ fn r2_needs_and_smem() {
         ("trellis_k2_pmcgx", 64, 0, 42_560, 42_560),
         ("trellis_k2_mul1", 128, 1, 34_816, 17_472),
         ("trellis_k2_mul1", 128, 0, 34_816, 34_880),
-        ("trellis_k3_mul1", 128, 0, 40_960, 41_024),
+        ("trellis_k3_mul1", 128, 0, 34_816, 34_880),
         ("trellis_k4_mul1", 128, 0, 43_008, 43_072),
         ("trellis_k2_pmcgx", 128, 0, 43_072, 43_072),
     ] {
@@ -649,13 +620,7 @@ fn r2_source_symbols() {
 }
 
 fn cuda_mx8_runner() -> Option<(Settings, Platform)> {
-    let set = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()?;
-    let g = linear(&[Dim::bounded(Rows, 256)], 64, 64);
-    let p = lower(&g, 0, &[(Rows, 1)], &Device::guess(&set)).unwrap();
-    let gpu = open(p, &set).unwrap().platform();
-    gpu.mxfp8_tile().is_some().then_some((set, gpu))
+    cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
 }
 
 fn rand_f32(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
@@ -752,25 +717,8 @@ impl R2Weights {
     }
 }
 
-fn opt_bf16_x(g: Graph, bf16: bool) -> Graph {
-    if bf16 { with_bf16_x(g) } else { g }
-}
-
 fn make_x(rows: usize, hidden: usize, bf16: bool, vals: Vec<f32>) -> (Tensor, Tensor) {
-    if bf16 {
-        let b: Vec<Bf16> = vals.iter().map(|&v| Bf16::from(v)).collect();
-        let rf: Vec<f32> = b.iter().map(|v| f32::from(*v)).collect();
-        let raw: Vec<u8> = b.iter().flat_map(|v| v.0.to_le_bytes()).collect();
-        (
-            Tensor::f32(vec![rows, hidden], rf),
-            Tensor::from_bytes(vec![rows, hidden], DType::Bf16, &raw),
-        )
-    } else {
-        (
-            Tensor::f32(vec![rows, hidden], vals.clone()),
-            Tensor::f32(vec![rows, hidden], vals),
-        )
-    }
+    x_pair_of(vec![rows, hidden], vals, bf16)
 }
 
 fn make_ids(rows: usize, top_k: usize, experts: u32, rng: &mut Noise) -> Tensor {
@@ -783,33 +731,19 @@ fn make_ids(rows: usize, top_k: usize, experts: u32, rng: &mut Noise) -> Tensor 
 }
 
 fn unfused_plan(g: &Graph, rows: u64, base_dev: &Device) -> Plan {
-    let mut dev = base_dev.clone();
-    loop {
-        let p = lower(g, 0, &[(Rows, rows)], &dev).unwrap();
-        let hit: Vec<String> = p
-            .steps
+    let p = without_prefix(g, rows, base_dev, "picked_trellis_r2_pf_");
+    let names = names(&p);
+    assert!(
+        names.contains(&"picked_trellis_group"),
+        "missing group: {names:?}"
+    );
+    assert!(
+        names
             .iter()
-            .filter(|s| s.kernel.name().starts_with("picked_trellis_r2_pf_"))
-            .map(|s| s.kernel.name().to_string())
-            .collect();
-        if hit.is_empty() {
-            let names = step_names(&p);
-            assert!(
-                names.contains(&"picked_trellis_group"),
-                "missing group: {names:?}"
-            );
-            assert!(
-                names
-                    .iter()
-                    .any(|n| n.starts_with("picked_pf_t_") || n.starts_with("picked_trellis_prep")),
-                "missing unfused trellis baseline: {names:?}"
-            );
-            return p;
-        }
-        for name in hit {
-            dev = dev.clone().without(&name);
-        }
-    }
+            .any(|n| n.starts_with("picked_pf_t_") || n.starts_with("picked_trellis_prep")),
+        "missing unfused trellis baseline: {names:?}"
+    );
+    p
 }
 
 fn eval_plan(plan: Plan, set: &Settings, w: &R2Weights, ins: &[Tensor]) -> Vec<f32> {
@@ -826,10 +760,7 @@ fn eval_plan(plan: Plan, set: &Settings, w: &R2Weights, ins: &[Tensor]) -> Vec<f
 }
 
 fn eval_ref(base: &Graph, w: &R2Weights, cfg: R2Cfg, ins: &[Tensor]) -> Vec<f32> {
-    run(base, &w.ref_tensors(cfg), 0, ins).unwrap()[0]
-        .floats()
-        .unwrap()
-        .to_vec()
+    ref_out(base, &w.ref_tensors(cfg), ins)
 }
 
 #[test]
@@ -985,11 +916,47 @@ fn cuda_pf_nt16_tails() {
             dev.knobs = pf_knobs(&[("bm", 128), ("dual_ob", 0), ("dn_split_half", sh)]);
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
             assert_pf_selected(&plan, &format!("nt16-tail-{nr}-sh{sh}"));
-            assert_eq!(step_entry(&plan, up), "r2_pf16_up_k2_mul1");
-            assert_eq!(step_entry(&plan, dn), dn_e);
+            assert_eq!(entry_of(&plan, up), "r2_pf16_up_k2_mul1");
+            assert_eq!(entry_of(&plan, dn), dn_e);
             let got = eval_plan(plan, &set, &w, &[xg.clone(), ids.clone()]);
             let ok = got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995;
             assert!(ok, "nr={nr} sh={sh}");
         }
     }
+}
+
+#[test]
+fn cuda_pf_k3_parity() {
+    let Some((set, gpu)) = cuda_mx8_runner() else {
+        return;
+    };
+    let mut rng = Noise(0x3B2F_5090);
+    let cfg = R2Cfg::new(4, 2, 256, 256, true, true, true);
+    let (base, rows) = (ergo_moe_graph(cfg), 96u64);
+    let (g, w) = (
+        with_bf16_x(base.clone()),
+        R2Weights::make(cfg, "trellis_k3_mul1", "trellis_k3_mul1", &mut rng),
+    );
+    let (xr, xg) = make_x(
+        rows as usize,
+        256,
+        true,
+        (0..(rows * 256) as usize)
+            .map(|_| rng.draw() * 0.5)
+            .collect(),
+    );
+    let (ids, gates) = (
+        make_ids(rows as usize, 2, 4, &mut rng),
+        rand_f32(vec![rows as usize, 2], 0.5, &mut rng),
+    );
+    let ref_y = eval_ref(&base, &w, cfg, &[xr, ids.clone(), gates.clone()]);
+    let mut dev = r2_dev(&gpu, "trellis_k3_mul1", "trellis_k3_mul1", true);
+    dev.knobs = pf_knobs(&[("bm", 128), ("dual_ob", 0)]);
+    let fused = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+    assert_pf_selected(&fused, "k3_mul1/bm=128");
+    let got = eval_plan(fused, &set, &w, &[xg, ids, gates]);
+    assert!(
+        got.iter().all(|v| v.is_finite()) && cosine_f32(&got, &ref_y) >= 0.995,
+        "k3_mul1/bm=128 parity failed"
+    );
 }

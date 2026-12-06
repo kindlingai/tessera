@@ -16,25 +16,29 @@ const LANES: usize = 32;
 
 const MUL1_SCALE: f32 = 1774.0 / 262_144.0;
 
+/// Half, pair and mul1-f16 tiles `trellis_k2_words` decodes.
+const TILES: usize = 11;
+
 const HAND: &str = r#"#include <tessera/1/core>
 #include <tessera/1/trellis>
 
 using namespace tessera;
 
-// pmcgx, mcg, mul1, pmul1x-f16 and mul1-f16 pairs.
+// pmcgx, mcg, mul1, pmul1x-f16 integer, pmul1x and mul1-f16 pairs.
 extern "C" __global__ void trellis_states(u32* out) {
     u32 s = blockIdx.x * blockDim.x + threadIdx.x;
     out[s] = trellis::decode_pmcgx(s);
     out[1179648u + s] = trellis::decode_pmul1x_f16_int_f16x2(s);
+    out[2228224u + s] = trellis::decode_state<trellis::BOOK_PMUL1X>(s);
     if (s < 65536u) {
         out[1048576u + s] = trellis::decode_pair<trellis::BOOK_MCG>(s, 65535u - s);
         out[1114112u + s] = trellis::decode_pair<trellis::BOOK_MUL1>(s, 65535u - s);
-        out[2228224u + s] = trellis::decode_pair<trellis::BOOK_MUL1_F16>(s, 65535u - s);
+        out[3276800u + s] = trellis::decode_pair<trellis::BOOK_MUL1_F16>(s, 65535u - s);
     }
 }
 "#;
-/// pmcgx, mcg, mul1, pmul1x-f16 and mul1-f16 pairs.
-const WORDS: usize = 2 * (1 << 20) + 3 * (1 << 16);
+/// pmcgx, mcg, mul1, pmul1x-f16, pmul1x and mul1-f16 pairs.
+const WORDS: usize = 3 * (1 << 20) + 3 * (1 << 16);
 
 const K2_WORD: &str = r#"#include <tessera/1/core>
 #include <tessera/1/trellis>
@@ -59,16 +63,19 @@ TESSERA_FN void run_tile(const u32* tile, float* out) {
     }
 }
 
-// Decodes 8 tiles and checks form_kind decoders (0..64).
+// Decodes 11 half, pair and mul1-f16 tiles and checks form_kind decoders (0..64).
 extern "C" __global__ void trellis_k2_words(const u32* tiles, float* out, u32* kinds) {
     run_tile<3u, trellis::BOOK_PMCGX>(tiles, out);
     run_tile<5u, trellis::BOOK_PMCGX>(tiles + 12u, out + 256u);
     run_tile<3u, trellis::BOOK_PMUL1X_F16>(tiles + 32u, out + 512u);
     run_tile<4u, trellis::BOOK_PMUL1X_F16>(tiles + 44u, out + 768u);
     run_tile<5u, trellis::BOOK_PMUL1X_F16>(tiles + 60u, out + 1024u);
-    run_tile<8u, trellis::BOOK_MUL1_F16>(tiles + 80u, out + 1280u);
-    run_tile<10u, trellis::BOOK_MUL1_F16>(tiles + 112u, out + 1536u);
-    run_tile<12u, trellis::BOOK_MUL1_F16>(tiles + 152u, out + 1792u);
+    run_tile<3u, trellis::BOOK_PMUL1X>(tiles + 80u, out + 1280u);
+    run_tile<4u, trellis::BOOK_PMUL1X>(tiles + 92u, out + 1536u);
+    run_tile<5u, trellis::BOOK_PMUL1X>(tiles + 108u, out + 1792u);
+    run_tile<8u, trellis::BOOK_MUL1_F16>(tiles + 128u, out + 2048u);
+    run_tile<10u, trellis::BOOK_MUL1_F16>(tiles + 160u, out + 2304u);
+    run_tile<12u, trellis::BOOK_MUL1_F16>(tiles + 200u, out + 2560u);
     for (u32 fk = threadIdx.x; fk < 64u; fk += 32u) {
         u32 k = 0x55u, b = 0xAAu, k2 = 0x55u, b2 = 0xAAu;
         u32 ok1 = trellis::from_form_kind(fk, &k, &b) ? 1u : 0u;
@@ -166,7 +173,10 @@ fn trellis_states_match() {
                     Codebook::Pmul1xF16 => {
                         ((1 << 20) + 2 * (1 << 16) + s as usize, s, MUL1_SCALE)
                     }
-                    Codebook::Mul1F16 => ((2 << 20) + 2 * (1 << 16) + s as usize, 65535 - s, MUL1_SCALE),
+                    Codebook::Pmul1x => ((2 << 20) + 2 * (1 << 16) + s as usize, s, 1.0),
+                    Codebook::Mul1F16 => {
+                        ((3 << 20) + 2 * (1 << 16) + s as usize, 65535 - s, MUL1_SCALE)
+                    }
                 };
                 let pair = [codebook.weight(s, false), codebook.weight(other, $pairs)];
                 let cuda = [
@@ -180,9 +190,6 @@ fn trellis_states_match() {
     }
     tessera_mem::codebooks!(each_book);
 }
-
-/// Tiles `trellis_k2_words` decodes.
-const K2_TILES: usize = 8;
 
 /// Decoded half, pair and mul1-f16 tiles on GPU.
 struct K2Words {
@@ -200,7 +207,7 @@ impl OnGpu for K2Words {
             .expect("compiles");
         let inp = DeviceBuffer::alloc(ctx, self.tiles.len()).expect("allocates");
         inp.write_bytes(&self.tiles).expect("writes");
-        let out = DeviceBuffer::alloc(ctx, 4 * K2_TILES * 256).expect("allocates");
+        let out = DeviceBuffer::alloc(ctx, 4 * TILES * 256).expect("allocates");
         let kinds = DeviceBuffer::alloc(ctx, 4 * 128).expect("allocates");
         let mut args = KernelArgs::new();
         args.device_ptr(inp.device_ptr());
@@ -209,7 +216,7 @@ impl OnGpu for K2Words {
         ctx.launch(&kernel, (1, 1, 1), (32, 1, 1), 0, &mut args)
             .expect("launches");
         ctx.finish().expect("finishes");
-        let mut bytes = vec![0u8; 4 * K2_TILES * 256];
+        let mut bytes = vec![0u8; 4 * TILES * 256];
         out.read_bytes(&mut bytes).expect("reads");
         let (words, _) = bytes.as_chunks::<4>();
         let floats = words.iter().map(|w| f32::from_le_bytes(*w)).collect();
@@ -246,6 +253,9 @@ fn trellis_k2_word_match() {
         (3, Codebook::Pmul1xF16),
         (4, Codebook::Pmul1xF16),
         (5, Codebook::Pmul1xF16),
+        (3, Codebook::Pmul1x),
+        (4, Codebook::Pmul1x),
+        (5, Codebook::Pmul1x),
         (8, Codebook::Mul1F16),
         (10, Codebook::Mul1F16),
         (12, Codebook::Mul1F16),
@@ -296,7 +306,10 @@ fn trellis_k2_word_match() {
             28 => (1 << 16) | (5 << 8) | 2,
             29 => (1 << 16) | (3 << 8) | 3,
             30 => (1 << 16) | (5 << 8) | 3,
-            33..=37 => (1 << 16) | ((2 * (fk - 31)) << 8) | 4,
+            33..=35 => (1 << 16) | ((2 * (fk - 31)) << 8) | 4,
+            36 => (1 << 16) | (3 << 8) | 4,
+            37 => (1 << 16) | (5 << 8) | 4,
+            39..=43 => (1 << 16) | ((2 * (fk - 37)) << 8) | 5,
             _ => sentinel,
         };
         assert_eq!(kinds[fk as usize], want1, "from_form_kind({fk})");

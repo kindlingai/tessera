@@ -2,7 +2,6 @@
 
 use super::tune::{Mxfp8SkTune, Mxfp8Tune, fit_splits, sk_knobs};
 use super::*;
-use tessera_lower::module::Target;
 
 tessera_lower::knob_table! {
     kernel "fast_mm_mxfp8_mx8" as Mx8Tune;
@@ -259,11 +258,7 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         k.form.bytes(k.n * k.k) as f64,
         (4 * mxfp8_pre_len(k.m, k.k)) as f64,
     ];
-    if matches!(k.mode, 1 | 3 | 4) {
-        reads.push(o_elem * (k.m * k.n) as f64);
-    } else if k.mode == 2 {
-        reads.push(o_elem * k.n as f64);
-    }
+    push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     let k512 = k.r64 && r64_is_k512(k.k, k.ks);
     let step = if k512 { 512.0 } else { 128.0 };
     let mut load = Load {
@@ -363,11 +358,7 @@ fn mx8_red_load(r: &Mxfp8Reduce, _: usize) -> Option<Load> {
     let o_elem = r.o_io.elem_bytes();
     let y_elem = r.y_io.elem_bytes();
     let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
-    if matches!(r.mode, 1 | 3 | 4) {
-        reads.push(o_elem * (r.m * r.n) as f64);
-    } else if r.mode == 2 {
-        reads.push(o_elem * r.n as f64);
-    }
+    push_epi_reads_sized(&mut reads, r.mode, o_elem, r.m, r.n);
     Some(Load {
         threads: (r.n / 4).div_ceil(256) * r.m * 256,
         group: 256,
@@ -453,16 +444,9 @@ fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
     drafts
 }
 
-pub(super) fn mx_target<'a>(tree: &'a Tree<'_>, rows: usize) -> Target<'a> {
-    Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    }
-}
-
 fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site_mx8(tree, mat)?;
-    let target = mx_target(tree, site.m);
+    let target = crate::plan_target(tree, site.m);
     let mx_tune = Mx8Tune::at(&tree.knobs, target);
     let sk_tune = Mx8SkTune::at(&tree.knobs, target);
     if site.form.name() != "mxfp8" || site.m < mx_tune.min_rows() {
@@ -487,9 +471,26 @@ fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     Some(site)
 }
 
+fn r64_eligible(tree: &Tree, at: T, site: &MmSite, epi: &Epi) -> bool {
+    !site.x_mx8
+        && tree.compute_at(at) == Compute::Bf16
+        && site.m > 16
+        && site.m <= 64
+        && site.n >= 256
+        && site.k.is_multiple_of(256)
+        && !epi.y_mx8
+        && !epi.o_mx8
+        && !has_bias2(epi.mode)
+        && epilogue::code(epi.mode) != EPI_BIAS_ADD
+}
+
 fn draft_mx8_128(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let f = if wide { mx8_wide_site } else { mx8_site };
     let (site, epi) = match_mm_site(tree, at, f)?;
+    let target = crate::plan_target(tree, site.m);
+    if Mx8Tune::at(&tree.knobs, target).min_rows() == 64 && r64_eligible(tree, at, &site, &epi) {
+        return None;
+    }
     Some(draft_mx8(site, epi, false))
 }
 
@@ -502,7 +503,7 @@ fn mx8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     if !site.x_mx8 && tree.compute_at(mat) != Compute::Bf16 {
         return None;
     }
-    let target = mx_target(tree, site.m);
+    let target = crate::plan_target(tree, site.m);
     let sk_tune = Mx8SkTune::at(&tree.knobs, target);
     if fit_splits(sk_tune.splits(), site.k / 256).is_some()
         || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()
@@ -536,13 +537,8 @@ fn mx8_r64_site(tree: &Tree, mat: T) -> Option<MmSite> {
     }
     let chunks = site.k / 256;
     let base = site.n.div_ceil(64) * site.m.div_ceil(64);
-    site.ks = if chunks <= 1 || base >= 32 {
-        1
-    } else {
-        let cap = 4usize.min(chunks);
-        pick_divisor(chunks, 48usize.div_ceil(base).clamp(1, cap), cap)
-    };
-    let target = mx_target(tree, site.m);
+    site.ks = R64_KS.ks(chunks, base);
+    let target = crate::plan_target(tree, site.m);
     let mx_tune = Mx8Tune::at(&tree.knobs, target);
     site.min_blocks = None;
     site.prep_min_blocks = mx_tune.prep_min_blocks().map(|v| v as u32);
@@ -574,11 +570,7 @@ fn mx8_r64_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mx8_r64_site(tree, mat)?;
     let chunks = site.k / 256;
     let base = site.n.div_ceil(64) * site.m.div_ceil(64);
-    if chunks <= 1 || base >= 128 {
-        return None;
-    }
-    let cap = if base >= 32 { 6 } else { 9 }.min(chunks);
-    let ks = pick_divisor(chunks, 160usize.div_ceil(base).clamp(1, cap), cap);
+    let ks = R64_WIDE_KS.ks(chunks, base);
     if ks <= site.ks {
         return None;
     }
@@ -590,16 +582,15 @@ pub(crate) fn propose_r64_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     draft_r64_mx8(tree, at, true)
 }
 
+/// The r64 MX8 split, then its wide variant.
+pub(super) const R64_KS: SplitK = SplitK::new(32, 0, [4, 4], 48);
+pub(super) const R64_WIDE_KS: SplitK = SplitK::new(128, 32, [6, 9], 160);
+
 pub(super) fn mxfp8_ks(n: usize, k: usize, wide: bool, target: usize) -> usize {
     let chunks = k / 256;
     let nb = n / 16;
-    let max_nb = if wide { 112 } else { 128 };
-    if chunks <= 1 || nb >= max_nb {
-        return 1;
-    }
-    let cap = if nb >= 32 { 6 } else { 12 }.min(chunks);
-    let want = target.div_ceil(nb).clamp(1, cap);
-    pick_divisor(chunks, want, cap)
+    let stop = if wide { 112 } else { 128 };
+    SplitK::new(stop, 32, [6, 12], target).ks(chunks, nb)
 }
 
 pub(super) fn mxfp8_tile_ks(
@@ -613,12 +604,7 @@ pub(super) fn mxfp8_tile_ks(
 ) -> usize {
     let chunks = k / 256;
     let base = n.div_ceil(tile) * m.div_ceil(tile);
-    if chunks <= 1 || base >= min_groups {
-        return 1;
-    }
-    let cap = if base >= mid_groups { 4 } else { 12 }.min(chunks);
-    let want = target.div_ceil(base).clamp(1, cap);
-    pick_divisor(chunks, want, cap)
+    SplitK::new(min_groups, mid_groups, [4, 12], target).ks(chunks, base)
 }
 
 pub(super) fn mxfp8_tile_ops(load: &mut Load, rows: usize, m: usize, x_bf16: bool) {
@@ -633,6 +619,12 @@ pub(super) fn mxfp8_tile_ops(load: &mut Load, rows: usize, m: usize, x_bf16: boo
         16 => 96.0,
         _ => 80.0,
     };
+    if rows == 32 {
+        load.group_bytes = 17_920.0;
+        load.trip.fresh = 0.0;
+        load.trip.float = 32.0;
+        load.trip.shared = 20.0;
+    }
     load.trip.bf16_flops = (2 * 2 * 16 * rows * 256 / 128) as f64;
     load.trip.loads = loads;
     load.trip.width = bytes / loads;
@@ -662,9 +654,9 @@ pub(super) fn mxfp8_small_load(
 
 fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site(tree, mat)?;
-    let target = super::mm_target(tree, site.m);
+    let target = crate::plan_target(tree, site.m);
     let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
-    let tall_rows = mx_tune.tall_rows().min(32);
+    let tall_rows = mx_tune.tall_rows();
     if site.form.name() != "mxfp8"
         || site.m > 64
         || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()
@@ -697,12 +689,12 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
             return None;
         };
         let base = nb * down;
-        if chunks <= 1 || base >= 384 || (site.m > tall_rows && base >= 96) {
-            return None;
-        }
-        let cap = if base >= 128 { 4 } else { 12 }.min(chunks);
-        let target: usize = if site.m > tall_rows { 192 } else { 576 };
-        let ks = pick_divisor(chunks, target.div_ceil(base).clamp(1, cap), cap);
+        let (stop, target) = if site.m > tall_rows {
+            (96, 192)
+        } else {
+            (384, 576)
+        };
+        let ks = SplitK::new(stop, 128, [4, 12], target).ks(chunks, base);
         if ks <= 1 || (site.kind == kind && ks <= site.ks) {
             return None;
         }
