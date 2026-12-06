@@ -88,7 +88,7 @@ fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
     step_entry(&lower(g, 0, &[(Rows, rows)], dev).unwrap().steps[0]).to_string()
 }
 
-/// Lowering selects dec128, wy128, fallbacks, chunk64, and scoped knobs.
+/// Lowering selects dec128, wide128, wy128, fallbacks, chunk64, and scoped knobs.
 #[test]
 fn cuda_delta_lowering() {
     let s = Settings::default();
@@ -115,6 +115,9 @@ fn cuda_delta_lowering() {
     let row_dec = tuned(&dev_bf16, &["cuda_delta_rows:dec_max_rows=2,rows=1..8"]);
     assert_eq!(re(4, &row_dec), "cuda_delta_128");
     assert_eq!(re(12, &row_dec), "cuda_delta_dec128");
+    let gs = ragged_delta(32, [4, 2, 128, 128], 256);
+    let (w, c) = (row_entry(&gs, 32, &sm121), row_entry(&gs, 33, &sm121));
+    assert_eq!([w, c], ["cuda_delta_wide128", "cuda_delta_128"]);
 }
 
 #[test]
@@ -188,21 +191,25 @@ fn cuda_delta_parity() {
     let v_pf: Vec<_> = in_pf.iter().map(Tensor::view).collect();
     let v_dec: Vec<_> = in_dec.iter().map(Tensor::view).collect();
     let plan_dec = lower(&g, 0, &[(Rows, 4)], &dev_bf16).unwrap();
+    let wd = tuned(&dev, &["cuda_delta_rows:wide_rows=64"]);
     let cases = [
         (&dev_bf16, "cuda_delta_wy128", 5e-3, 0.9995, "wy", "dec_wy"),
         (&dev, "cuda_delta_128", 1e-4, 0.999999, "d128", "dec_ex"),
+        (&wd, "cuda_delta_wide128", 1e-4, 0.999999, "wd", "dec_wd"),
     ];
-    for (d, entry, tol, cos, t0, t1) in cases {
+    let bits = cases.map(|(d, entry, tol, cos, t0, t1)| {
         let plan = lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
         assert_eq!(step_entry(&plan.steps[0]), entry);
         let mut r: Box<dyn Run> = open(plan, &settings).unwrap();
         let chk = |got: &Tensor, w: &Tensor, tag| {
             assert_close(got.floats().unwrap(), w.floats().unwrap(), tol, cos, tag);
+            got.bytes().to_vec()
         };
-        chk(&r.run(&v_pf).unwrap()[0], &want_pf, t0);
+        let pf = chk(&r.run(&v_pf).unwrap()[0], &want_pf, t0);
         r.replan(&plan_dec).unwrap();
-        chk(&r.run(&v_dec).unwrap()[0], &want_dec, t1);
-    }
+        [pf, chk(&r.run(&v_dec).unwrap()[0], &want_dec, t1)]
+    });
+    assert!(bits[1] == bits[2], "wide128 bits differ from chunk128");
     let (un_rows, z, f) = (64usize, |n| vec![0.0f32; n], |n, v| vec![v; n]);
     let sp64 = || [vec![0; 64], (0..64).collect()];
     let s4 = [64, 4, 2, 128, 128];
