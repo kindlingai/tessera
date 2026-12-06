@@ -11,29 +11,11 @@ use tessera_lower::{
 const LANES: usize = 32;
 const SMALL_ROWS: usize = 256;
 
-mod base {
-    use tessera_lower::{Draft, T, Tree};
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            lanes: MNG_LANES = 32;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &["lanes"]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        super::propose(tree, at, port).map(Ok)
-    }
-}
-
-tessera_lower::kernel_module! {
+crate::metal_module! {
     file = "norm_gate_metal.metal",
-    base = base,
     rule = "metal_norm_gate",
+    check = propose,
+    define = lanes: MNG_LANES = 32,
 }
 
 fn peel_view(tree: &Tree, mut id: T, len: usize) -> T {

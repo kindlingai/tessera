@@ -20,3 +20,43 @@ pub(crate) fn form_bf16(f: &dyn Stored) -> Option<bool> {
         None
     }
 }
+
+macro_rules! metal_module {
+    (
+        file = $file:literal,
+        rule = $rule:literal,
+        check = $check:ident,
+        define = $name:ident : $define:ident = $value:expr $(,)?
+    ) => {
+        mod base {
+            use tessera_lower::{Draft, T, Tree};
+
+            tessera_lower::kernel_base! {
+                abstract {}
+                concrete {
+                    $name: $define = $value;
+                }
+            }
+
+            const fn required(_: &Port) -> &'static [&'static str] {
+                &[stringify!($name)]
+            }
+
+            pub fn check(
+                tree: &Tree,
+                at: T,
+                port: &'static Port,
+            ) -> Option<Result<Vec<Draft>, String>> {
+                super::$check(tree, at, port).map(Ok)
+            }
+        }
+
+        tessera_lower::kernel_module! {
+            file = $file,
+            base = base,
+            rule = $rule,
+        }
+    };
+}
+
+pub(crate) use metal_module;

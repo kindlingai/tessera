@@ -13,29 +13,11 @@ const NORM_SMEM: usize = 32;
 const MAX_HC: usize = 16;
 const LACKS: &[Backend] = Backend::Metal.others();
 
-mod base {
-    use tessera_lower::{Draft, T, Tree};
-
-    tessera_lower::kernel_base! {
-        abstract {}
-        concrete {
-            threads: MHCP_THREADS = 256;
-        }
-    }
-
-    const fn required(_: &Port) -> &'static [&'static str] {
-        &["threads"]
-    }
-
-    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
-        super::propose_gated(tree, at, port).map(Ok)
-    }
-}
-
-tessera_lower::kernel_module! {
+crate::metal_module! {
     file = "hc_post_metal.metal",
-    base = base,
     rule = "metal_hc_post_gated",
+    check = propose_gated,
+    define = threads: MHCP_THREADS = 256,
 }
 
 fn is_f32(f: &dyn Stored) -> bool {
