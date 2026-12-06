@@ -14,8 +14,8 @@ const CASES: &[(&str, &str)] = &[
          float outer();\n#line 3 \"kernel.metal\"\nline3\n",
     ),
     (
-        "#include <metal_stdlib>\nkernel void k() {}\n",
-        "#line 1 \"kernel.metal\"\n#include <metal_stdlib>\nkernel void k() {}\n",
+        "#include <metal_stdlib>\n#include \"other.h\"\nkernel void k() {}\n",
+        "#line 1 \"kernel.metal\"\n#include <metal_stdlib>\n#include \"other.h\"\nkernel void k() {}\n",
     ),
     (
         "// #include \"missing.metal\"\n  #include \"inner.metal\" // note\n",
