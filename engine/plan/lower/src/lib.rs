@@ -22,7 +22,7 @@ pub mod sites;
 mod tree;
 
 pub use assign::{assign, assign_waves};
-pub use cache::Cache;
+pub use cache::{Cache, CacheKey};
 pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use error::{Size, Uncovered, Unsupported};
 pub use form::{Filed, Pins, Site, Weight};
@@ -43,9 +43,10 @@ pub use tessera_mem::{Buffer, DType, Tensor, View};
 pub use tessera_platform::{Limits, LowerPlatform, Platform};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
-    Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, Launch, Loaded,
-    Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, Step, ToArg,
-    WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
+    Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Launch,
+    Loaded, Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, SourceKey,
+    Step, ToArg, WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
+    source_key,
 };
 pub use tessera_work::{Load, Ops};
 pub use tree::{
@@ -131,7 +132,7 @@ knob_table! {
 }
 
 /// The same, with `upto` dimensions read at launch.
-pub(crate) fn lower_upto(
+pub fn lower_upto(
     g: &Graph,
     entry: usize,
     wants: Wants,

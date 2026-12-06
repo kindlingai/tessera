@@ -578,11 +578,11 @@ impl Drafter {
         let _ = self.core.runner.tap_stage(TapStageOp::Drop { slot });
     }
 
-    fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
-        if total_new <= block {
+    fn tap_bucket(block: usize, n: usize, max_rows: usize) -> usize {
+        if n <= block {
             block
         } else {
-            total_new.next_power_of_two().min(max_rows)
+            n.next_power_of_two().min(max_rows)
         }
     }
 
@@ -604,30 +604,28 @@ impl Drafter {
             rows.reverse();
             rows
         };
-        let mut replan = |filled: usize, jobs: usize, end: usize| -> Result<(), Error> {
-            let sizes = [
-                (Seqs, self.core.slots as u64),
-                (Rows, filled as u64),
-                (Context, context_bucket(end, self.core.context)),
-                (Segments, jobs as u64),
-                (Picks, jobs as u64),
-            ];
-            let (plan, _) = self.core.plans.wanting(
-                &self.core.graph,
-                0,
-                wants,
-                &sizes,
-                &VARY,
-                &self.core.device,
-            )?;
-            Ok(self.core.runner.replan(plan)?)
-        };
-        for filled in buckets_desc(max_prefill.clamp(block, max_rows)) {
-            replan(filled, 1, filled.saturating_add(block))?;
+        let (upto, slots) = (&VARY[..], self.core.slots as u64);
+        let dims = [Seqs, Rows, Context, Segments, Picks];
+        let mut specs = Vec::new();
+        for jobs in 1..=self.core.slots {
+            let hi = [jobs * block, max_prefill.clamp(block, max_rows)][usize::from(jobs == 1)];
+            for filled in buckets_desc(hi) {
+                let end = [block * 2, filled.saturating_add(block)][usize::from(jobs == 1)];
+                let c = context_bucket(end, self.core.context);
+                let vals = [slots, filled as u64, c, jobs as u64, jobs as u64];
+                let sizes = dims.into_iter().zip(vals).collect();
+                specs.push(tessera_run::PlanSpec {
+                    graph: &self.core.graph,
+                    entry: 0,
+                    wants,
+                    sizes,
+                    upto,
+                });
+            }
         }
-        for jobs in 2..=self.core.slots {
-            for filled in buckets_desc(jobs * block) {
-                replan(filled, jobs, block * 2)?;
+        for chunk in specs.chunks(8) {
+            for plan in tessera_run::wanting_batch(&mut self.core.plans, chunk, &self.core.device) {
+                self.core.runner.replan_shared(plan?)?;
             }
         }
         Ok(())

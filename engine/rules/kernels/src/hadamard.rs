@@ -145,6 +145,7 @@ fn hadamard_pair(
     accepts = hadamard_accepts,
     emits = hadamard_emits,
     source = hadamard_source,
+    source_key = tessera_lower::source_key((self.lanes, self.per == 4, self.x_form.name(), self.out_form.name())),
     needs = Needs::lanes(self.lanes),
 )]
 pub struct Hadamard {
