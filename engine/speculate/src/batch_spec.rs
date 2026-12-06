@@ -12,8 +12,8 @@ use tessera_engine_hooks::guide::spec::GuidedSeq;
 use tessera_engine_hooks::sample::{Sampler, Target, accept, commit_tokens};
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, VisualPrompt,
-    coalesce_len, release_snaps, replay_mtp_admit, spec_len::LoadDepth, split_len,
+    SlicedPrefill, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, VerifyOut, VerifyRows, coalesce_len,
+    replay_mtp_admit, spec_len::LoadDepth, split_len,
 };
 use tessera_lower::Wants;
 
@@ -54,6 +54,7 @@ pub struct BatchCore<'a> {
     pub(crate) pool: [usize; 2],
     pub(crate) suffix: SuffixCfg,
     pub hash: u32,
+    visual_reuse: bool,
 }
 
 impl<'a> BatchCore<'a> {
@@ -91,6 +92,7 @@ impl<'a> BatchCore<'a> {
             pool: [200, 200],
             suffix: SuffixCfg::default(),
             hash: FNV_SEED,
+            visual_reuse: false,
         }
     }
 
@@ -118,35 +120,6 @@ impl<'a> BatchCore<'a> {
         }
         self.target
             .restore_kv(self.kept.as_mut(), slot, tokens, skip, false)
-    }
-
-    /// Frees `slot`, or keeps its tail when `exact` is set.
-    pub fn retire(
-        &mut self,
-        slot: u32,
-        mut history: Vec<u32>,
-        exact: Option<Snap>,
-    ) -> Option<VisualPrompt> {
-        let cut = self.target.slot_visual_cut(slot, history.len());
-        if exact.is_some() && cut < history.len() {
-            history.clear();
-        } else {
-            history.truncate(cut);
-        }
-        let visual = self.target.take_slot_visual_local(slot);
-        if exact.is_none() && !self.target.stateful() {
-            self.target
-                .spill_kv(self.kept.as_ref(), slot, &history, false);
-        }
-        match (&mut self.kept, exact) {
-            (Some(kept), Some((snaps, drop, peak))) => {
-                kept.finish_exact_drop(slot, history, snaps, (drop, peak))
-            }
-            (Some(kept), None) => kept.finish(slot, history),
-            (None, _) => self.free.push(slot),
-        }
-        release_snaps(self.target, self.kept.as_mut(), slot);
-        visual
     }
 
     /// Picks a slot for the front waiting request.
@@ -448,8 +421,10 @@ impl<'a> BatchMtp<'a> {
         let spec_len = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
             .with_mtp_seeds();
+        let mut core = BatchCore::new(target, slots, max_ctx, true);
+        core.visual_reuse = core.target.rank().is_none();
         Ok(Self {
-            core: BatchCore::new(target, slots, max_ctx, true),
+            core,
             drafter,
             load: dual
                 .is_none()
