@@ -179,90 +179,29 @@ fn metal_route_parity() {
         return;
     };
     let mut rng = Noise(0x2026_1206);
-    let rc = |r, w, k, bf16, bias, gates, scale, entry| (r, w, k, bf16, bias, gates, scale, entry);
-    let cases = [
-        rc(
-            1,
-            256,
-            8,
-            false,
-            Bias::None,
-            Gates::Softmax,
-            1.0,
-            "metal_route_wave",
-        ),
-        rc(
-            4,
-            256,
-            8,
-            false,
-            Bias::None,
-            Gates::Softmax,
-            1.0,
-            "metal_route_wave",
-        ),
-        rc(
-            2,
-            128,
-            8,
-            false,
-            Bias::Input,
-            Gates::Picked,
-            2.5,
-            "metal_route_wave",
-        ),
-        rc(
-            2,
-            256,
-            8,
-            true,
-            Bias::None,
-            Gates::Softmax,
-            1.0,
-            "metal_route_wave_bf16",
-        ),
-        rc(
-            4,
-            512,
-            10,
-            false,
-            Bias::None,
-            Gates::Softmax,
-            1.0,
-            "metal_route_wave512",
-        ),
-        rc(
-            40,
-            512,
-            10,
-            true,
-            Bias::Input,
-            Gates::Picked,
-            1.0,
-            "metal_route_wave512",
-        ),
-        rc(
-            2,
-            576,
-            8,
-            false,
-            Bias::None,
-            Gates::Picked,
-            1.0,
-            "metal_route_wide",
-        ),
-        rc(
-            2,
-            576,
-            8,
-            true,
-            Bias::Input,
-            Gates::Picked,
-            2.5,
-            "metal_route_wide_bf16",
-        ),
+    // flags: bit0=bf16, bit1=input bias, bit2=softmax gates.
+    let cases: &[(usize, u64, u64, u8, f32, &str)] = &[
+        (1, 256, 8, 4, 1.0, "metal_route_wave"),
+        (4, 256, 8, 4, 1.0, "metal_route_wave"),
+        (2, 128, 8, 2, 2.5, "metal_route_wave"),
+        (2, 256, 8, 5, 1.0, "metal_route_wave_bf16"),
+        (4, 512, 10, 4, 1.0, "metal_route_wave512"),
+        (40, 512, 10, 3, 1.0, "metal_route_wave512"),
+        (2, 576, 8, 0, 1.0, "metal_route_wide"),
+        (2, 576, 8, 3, 2.5, "metal_route_wide_bf16"),
     ];
-    for (rows, width, top_k, bf16, bias, gates, scale, want_entry) in cases {
+    for &(rows, width, top_k, flags, scale, want_entry) in cases {
+        let bf16 = (flags & 1) != 0;
+        let bias = if (flags & 2) != 0 {
+            Bias::Input
+        } else {
+            Bias::None
+        };
+        let gates = if (flags & 4) != 0 {
+            Gates::Softmax
+        } else {
+            Gates::Picked
+        };
         let spec = Route {
             width,
             top_k,
