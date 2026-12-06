@@ -3,51 +3,20 @@
 pub use crate::spec_len::SpecStats;
 use crate::spec_len::{CostModel, SpecLen};
 pub(crate) use crate::spec_loop::SharedSum;
-use crate::spec_loop::{
-    D2dCopy, PleState, SharedTransport, SpecReq, agree_ple_mode, fill_d2d, run_speculate,
-    spec_entry,
-};
+use crate::spec_loop::{D2dCopy, PleState, SharedTransport, agree_ple_mode, fill_d2d, spec_entry};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
+use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits};
 use tessera_engine_hooks::{
-    Error, Event, Hooks, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine,
+    Error, Hooks, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine,
     stored_device,
 };
 use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-use tessera_run::{Error as RunError, Run, Sum, open};
-
-/// Greedy walk returning tokens and softmax log-probs.
-fn walk_lattice(cands: &[u32], scores: &[f32], n: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
-    let mut out = Vec::with_capacity(n);
-    let mut lp = Vec::with_capacity(n);
-    let mut pred = 0usize;
-    for slot in 0..n {
-        let base = (slot * k + pred) * k;
-        let mut best = 0usize;
-        let mut val = f32::NEG_INFINITY;
-        for c in 0..k {
-            let v = scores[base + c];
-            if v > val {
-                val = v;
-                best = c;
-            }
-        }
-        let mut sum = 0.0f32;
-        if val.is_finite() {
-            for c in 0..k {
-                sum += (scores[base + c] - val).exp();
-            }
-        }
-        lp.push(if sum > 0.0 { -sum.ln() } else { f32::NAN });
-        out.push(cands[slot * k + best]);
-        pred = best;
-    }
-    (out, lp)
-}
+use tessera_run::{Error as RunError, Run, Sum, TapStageOp, open};
 
 /// Shared runner, plan cache and profile state for drafters.
 pub(crate) struct DraftCore {
@@ -342,11 +311,17 @@ pub struct Drafter {
     causal: bool,
     selector_k: Option<usize>,
     has_conf: bool,
+    has_markov: bool,
+    has_logits: bool,
+    last_wants: Wants,
     ple: PleState,
     comm: Option<Box<dyn Transport>>,
     sliding_window: Option<usize>,
     tap_rows: u64,
     max_tap_end: usize,
+    stage_cap: usize,
+    stage_d2d: u64,
+    stage_host: u64,
 }
 
 draft_methods!(Drafter);
@@ -389,6 +364,7 @@ pub(crate) struct TapJob<'a> {
     pub(crate) start: usize,
     pub(crate) ctx_pos: usize,
     pub(crate) taps: TapsIn<'a>,
+    pub(crate) gumbel: Option<GumbelKey>,
 }
 
 impl Drafter {
@@ -513,6 +489,16 @@ impl Drafter {
         } else {
             Wants::role(&graph, 0, Role::Tokens)
         };
+        let has_markov = has_conf
+            || graph.weights.iter().any(|w| {
+                w.path
+                    .iter()
+                    .any(|s| matches!(s, tessera_graph::PathSeg::Field(f) if f == "markov_head"))
+            });
+        let has_logits = graph
+            .entries
+            .first()
+            .is_some_and(|e| e.outputs.iter().any(|o| o.role == Role::Logits));
         let core = DraftCore::open(
             graph,
             context,
@@ -534,11 +520,17 @@ impl Drafter {
             causal: false,
             selector_k,
             has_conf,
+            has_markov,
+            has_logits,
+            last_wants: wants,
             ple,
             comm: None,
             sliding_window,
             tap_rows: 0,
             max_tap_end: 0,
+            stage_cap: tessera_run::DEFAULT_STAGE_ROWS,
+            stage_d2d: 0,
+            stage_host: 0,
         })
     }
 
@@ -575,6 +567,11 @@ impl Drafter {
         self.sliding_window
     }
 
+    /// Whether this drafter emits per-position confidence scores.
+    pub fn has_conf(&self) -> bool {
+        self.has_conf
+    }
+
     /// Number of drafter launches executed so far.
     pub fn launches(&self) -> u64 {
         self.core.launches
@@ -583,6 +580,34 @@ impl Drafter {
     /// Total ingested tap rows and peak drafter context end position.
     pub fn tap_stats(&self) -> (u64, usize) {
         (self.tap_rows, self.max_tap_end)
+    }
+
+    /// Sets max tap rows staged on device per slot.
+    pub fn set_stage_cap(&mut self, max_rows: usize) {
+        self.stage_cap = max_rows;
+    }
+
+    /// Returns `(d2d_copies, host_fallbacks)` from skipped tap staging.
+    pub fn stage_stats(&self) -> (u64, u64) {
+        (self.stage_d2d, self.stage_host)
+    }
+
+    pub(crate) fn stage_cap(&self) -> usize {
+        self.stage_cap
+    }
+
+    /// Mutable runner handle for device tap staging.
+    pub fn runner_mut(&mut self) -> &mut dyn Run {
+        &mut *self.core.runner
+    }
+
+    pub(crate) fn note_stage(&mut self, (d2d, host): (u64, u64)) {
+        self.stage_d2d += d2d;
+        self.stage_host += host;
+    }
+
+    pub(crate) fn drop_stage(&mut self, slot: u32) {
+        let _ = self.core.runner.tap_stage(TapStageOp::Drop { slot });
     }
 
     fn tap_bucket(block: usize, total_new: usize, max_rows: usize) -> usize {
@@ -595,14 +620,12 @@ impl Drafter {
 
     /// Warms drafter plans across solo and batched row buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
-        let wants = self.draft_wants();
-        let max_rows = self.core.context.max(self.core.slots * self.block);
-        let block = self.block;
+        let (wants, block) = (self.draft_wants(), self.block);
+        let max_rows = self.core.context.max(self.core.slots * block);
         // Warm largest bucket first to allocate scratch once.
         let buckets_desc = |hi: usize| -> Vec<usize> {
             let cap = Self::tap_bucket(block, hi, max_rows);
-            let mut rows = vec![block];
-            let mut r = block.saturating_add(1).next_power_of_two();
+            let (mut rows, mut r) = (vec![block], block.saturating_add(1).next_power_of_two());
             while r < cap {
                 rows.push(r);
                 r = r.saturating_mul(2);
@@ -632,8 +655,7 @@ impl Drafter {
             self.core.runner.replan(plan)?;
             Ok(())
         };
-        let top = max_prefill.clamp(block, max_rows);
-        for filled in buckets_desc(top) {
+        for filled in buckets_desc(max_prefill.clamp(block, max_rows)) {
             replan(filled, 1, filled.saturating_add(block))?;
         }
         for jobs in 2..=self.core.slots {
@@ -651,56 +673,101 @@ impl Drafter {
     }
 
     pub(crate) fn draft_wants(&self) -> Wants {
+        self.draft_wants_for(false, false)
+    }
+
+    pub(crate) fn draft_wants_for(&self, any_gumbel: bool, any_greedy: bool) -> Wants {
+        let g = &self.core.graph;
         if self.selector_k.is_some() {
-            Wants::roles(&self.core.graph, 0, &[Role::Candidates, Role::Taps])
+            Wants::roles(g, 0, &[Role::Candidates, Role::Taps])
+        } else if any_gumbel && self.has_logits {
+            let mut roles = Vec::with_capacity(3);
+            if any_greedy || self.has_markov {
+                roles.push(Role::Tokens);
+            }
+            if self.has_conf {
+                roles.push(Role::Taps);
+            }
+            roles.push(Role::Logits);
+            Wants::roles(g, 0, &roles)
         } else if self.has_conf {
-            Wants::roles(&self.core.graph, 0, &[Role::Tokens, Role::Taps])
+            Wants::roles(g, 0, &[Role::Tokens, Role::Taps])
         } else {
-            Wants::role(&self.core.graph, 0, Role::Tokens)
+            Wants::role(g, 0, Role::Tokens)
         }
+    }
+
+    fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
+        let entry = self.core.graph.entries.first()?;
+        entry
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| self.last_wants.has(i))
+            .zip(outputs)
+            .find(|((_, o), _)| o.role == role)
+            .map(|(_, &s)| s)
     }
 
     pub(crate) fn read_draft(&mut self, outputs: &[Slot]) -> Result<DraftOut, Error> {
-        Ok(self.read_draft_batch(outputs, 1)?.pop().expect("one draft"))
+        Ok(self
+            .read_draft_coupled(outputs, &[None])?
+            .pop()
+            .expect("one draft"))
     }
 
-    pub(crate) fn read_draft_batch(
+    pub(crate) fn read_draft_coupled(
         &mut self,
         outputs: &[Slot],
-        count: usize,
+        keys: &[Option<GumbelKey>],
     ) -> Result<Vec<DraftOut>, Error> {
-        let n = self.draft_k;
+        let (n, count) = (self.draft_k, keys.len());
         if let Some(k) = self.selector_k {
-            let cands = self.core.runner.ids(outputs[0])?;
-            let raw = self.core.runner.read(outputs[1])?;
+            let c_slot = self
+                .slot_by_role(outputs, Role::Candidates)
+                .ok_or(Error::Rows)?;
+            let s_slot = self.slot_by_role(outputs, Role::Taps).ok_or(Error::Rows)?;
+            let cands = self.core.runner.ids(c_slot)?;
+            let raw = self.core.runner.read(s_slot)?;
             let scores = raw.floats().map_err(tessera_run::Error::from)?;
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let c = &cands[i * n * k..(i + 1) * n * k];
-                let s = &scores[i * n * k * k..(i + 1) * n * k * k];
-                let (ids, lp) = walk_lattice(c, s, n, k);
-                out.push((ids, Some(lp)));
-            }
-            return Ok(out);
+            return Ok(decode_lattice(&cands, scores, n, k, keys));
         }
-        let ids = self.core.runner.ids(outputs[0])?;
-        let probs = if self.has_conf {
-            let raw = self.core.runner.read(outputs[1])?;
+        let probs = if let Some(s) = self.slot_by_role(outputs, Role::Taps) {
+            let raw = self.core.runner.read(s)?;
             Some(raw.floats().map_err(tessera_run::Error::from)?.to_vec())
         } else {
             None
         };
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let lp = probs.as_ref().map(|p| {
-                p[i * n..(i + 1) * n]
-                    .iter()
-                    .map(|&v| v.clamp(1e-6, 1.0).ln())
-                    .collect()
-            });
-            out.push((ids[i * n..(i + 1) * n].to_vec(), lp));
+        if let Some(l_slot) = self.slot_by_role(outputs, Role::Logits)
+            && keys.iter().any(Option::is_some)
+        {
+            let toks = match self.slot_by_role(outputs, Role::Tokens) {
+                Some(t_slot) => Some(self.core.runner.ids(t_slot)?),
+                None => None,
+            };
+            let raw = self.core.runner.read(l_slot)?;
+            let logits = raw.floats().map_err(tessera_run::Error::from)?;
+            return decode_logits(
+                logits,
+                toks.as_deref(),
+                probs.as_deref(),
+                (n, self.has_markov),
+                keys,
+            )
+            .ok_or(Error::Rows);
         }
-        Ok(out)
+        let t_slot = self
+            .slot_by_role(outputs, Role::Tokens)
+            .ok_or(Error::Rows)?;
+        let ids = self.core.runner.ids(t_slot)?;
+        Ok((0..count)
+            .map(|i| {
+                (
+                    ids[i * n..(i + 1) * n].to_vec(),
+                    conf_lps(probs.as_deref(), i, n),
+                )
+            })
+            .collect())
     }
 
     pub(crate) fn run_taps(
@@ -718,6 +785,7 @@ impl Drafter {
             start,
             ctx_pos,
             taps,
+            gumbel: None,
         };
         self.run_taps_batch(&[job], wants)
     }
@@ -730,9 +798,7 @@ impl Drafter {
         if jobs.is_empty() || jobs.len() > self.core.slots {
             return Err(Error::Rows);
         }
-        let mut total_new = 0usize;
-        let mut max_end = 0usize;
-        let mut max_start = 0usize;
+        let (mut total_new, mut max_end, mut max_start) = (0usize, 0usize, 0usize);
         for job in jobs {
             let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
             if n_new == 0 {
@@ -741,9 +807,11 @@ impl Drafter {
             if job.slot as usize >= self.core.slots || job.start + self.block > self.core.context {
                 return Err(Error::RowPlace);
             }
-            total_new += n_new;
-            max_start = max_start.max(job.start);
-            max_end = max_end.max(job.start + self.block);
+            (total_new, max_start, max_end) = (
+                total_new + n_new,
+                max_start.max(job.start),
+                max_end.max(job.start + self.block),
+            );
         }
         let max_rows = self.core.context.max(self.core.slots * self.block);
         if total_new > max_rows {
@@ -751,41 +819,30 @@ impl Drafter {
         }
         let filled = Self::tap_bucket(self.block, total_new, max_rows);
         let (tap_tensor, d2d) = self.pack_taps(jobs, filled)?;
-        let total_blk = jobs.len() * self.block;
-        let kv_len = filled + total_blk;
-        let mut kv_pos = Vec::with_capacity(kv_len);
-        let mut kv_slots = Vec::with_capacity(kv_len);
+        let (total_blk, kv_len) = (jobs.len() * self.block, filled + jobs.len() * self.block);
+        let (mut kv_pos, mut kv_slots) = (Vec::with_capacity(kv_len), Vec::with_capacity(kv_len));
         for job in jobs {
-            for p in job.ctx_pos..job.start {
-                kv_pos.push(p as u32);
-                kv_slots.push(job.slot);
-            }
+            kv_pos.extend((job.ctx_pos..job.start).map(|p| p as u32));
+            kv_slots.extend(std::iter::repeat_n(job.slot, job.start - job.ctx_pos));
         }
         let last = jobs.last().expect("non-empty jobs");
-        for _ in total_new..filled {
-            kv_pos.push((last.start - 1) as u32);
-            kv_slots.push(last.slot);
-        }
-        let mut block_tokens = Vec::with_capacity(total_blk);
-        let mut block_pos = Vec::with_capacity(total_blk);
-        let mut block_slots = Vec::with_capacity(total_blk);
-        let mut attend_pos = Vec::with_capacity(total_blk);
+        kv_pos.resize(filled, (last.start - 1) as u32);
+        kv_slots.resize(filled, last.slot);
+        let (mut block_tokens, mut block_pos) =
+            (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
+        let (mut block_slots, mut attend_pos) =
+            (Vec::with_capacity(total_blk), Vec::with_capacity(total_blk));
         for job in jobs {
             block_tokens.push(job.anchor);
-            for _ in 1..self.block {
-                block_tokens.push(self.mask_token);
-            }
+            block_tokens.extend(std::iter::repeat_n(self.mask_token, self.block - 1));
+            let end_p = (job.start + self.block - 1) as u32;
             for p in job.start..job.start + self.block {
                 let pu = p as u32;
                 block_pos.push(pu);
                 block_slots.push(job.slot);
                 kv_pos.push(pu);
                 kv_slots.push(job.slot);
-                attend_pos.push(if self.causal {
-                    pu
-                } else {
-                    (job.start + self.block - 1) as u32
-                });
+                attend_pos.push(if self.causal { pu } else { end_p });
             }
         }
         let ple = self
@@ -812,6 +869,7 @@ impl Drafter {
         let slots = self
             .core
             .exec_tap(&feeds[..n_feeds], &d2d, &sizes, wants, true)?;
+        self.last_wants = wants;
         self.tap_rows += total_new as u64;
         self.max_tap_end = self.max_tap_end.max(max_start);
         Ok(slots)
@@ -846,9 +904,10 @@ impl Drafter {
                     if stride > self.tap_width {
                         for r in 0..rows {
                             let pad_to = if is_last && r + 1 == rows { filled } else { 0 };
+                            let src = addr + (r * stride * 4) as u64;
                             d2d.push(D2dCopy {
                                 input: 4,
-                                src: addr + (r * stride * 4) as u64,
+                                src,
                                 dst_row: dst_row + r,
                                 rows: 1,
                                 pad_to,
@@ -856,12 +915,13 @@ impl Drafter {
                             });
                         }
                     } else {
+                        let pad_to = if is_last { filled } else { 0 };
                         d2d.push(D2dCopy {
                             input: 4,
                             src: addr,
                             dst_row,
                             rows,
-                            pad_to: if is_last { filled } else { 0 },
+                            pad_to,
                             width: self.tap_width,
                         });
                     }
@@ -883,26 +943,34 @@ impl Drafter {
 
 /// DFlash speculative decoding over a target and drafter pair.
 pub struct Speculate<'a> {
-    target: &'a mut dyn Hooks,
-    drafter: &'a mut Drafter,
-    spec_len: SpecLen,
+    gumbel_coupled: bool,
     prefill_chunk: Option<usize>,
+    spec_len: SpecLen,
+    drafter: &'a mut Drafter,
+    target: &'a mut dyn Hooks,
 }
 
 impl<'a> Speculate<'a> {
     /// Pairs a tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
-        let width = target.tap_width().ok_or(Error::Taps)?;
-        if width != drafter.tap_width() {
+        if target.tap_width().ok_or(Error::Taps)? != drafter.tap_width() {
             return Err(Error::Rows);
         }
-        let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::dflash());
         Ok(Self {
-            target,
-            drafter,
-            spec_len,
+            gumbel_coupled: false,
             prefill_chunk: None,
+            spec_len: SpecLen::fixed(drafter.draft_k())
+                .with_cost(CostModel::dflash())
+                .with_block_draft(),
+            drafter,
+            target,
         })
+    }
+
+    /// Takes runtime speculation knobs.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
+        self
     }
 }
 
@@ -910,82 +978,8 @@ spec_entry!(
     Speculate<'a>,
     SpecLen,
     spec_len => with_spec_len,
-    |s, target, req, spec, emit| run_dflash_req(target, s.drafter, req, spec, emit)
+    gumbel = gumbel_coupled,
+    |s, target, req, spec, emit| {
+        crate::spec_loop::run_dflash_req(target, s.drafter, &mut s.spec_len, req, spec, emit)
+    }
 );
-
-fn run_dflash_req(
-    target: &mut dyn Hooks,
-    drafter: &mut Drafter,
-    req: SpecReq,
-    spec: SpecLen,
-    emit: &mut dyn FnMut(Event) -> bool,
-) -> Result<SpecStats, Error> {
-    let (block, tap_width) = (drafter.block(), drafter.tap_width());
-    let (max_ctx, d_ctx) = (target.context(), drafter.context());
-    let win = drafter.sliding_window();
-    let drop_before = win.map_or(0, |w| req.request.tokens.len().saturating_sub(w));
-    run_speculate(
-        target,
-        drafter,
-        req,
-        emit,
-        |_, drafter, pos, prompt, len, taps| {
-            let end = pos + len;
-            if end > drop_before && (prompt.len() - drop_before) + block <= d_ctx {
-                let skip = drop_before.saturating_sub(pos);
-                let (d_end, d_pos) = (end - drop_before, pos + skip - drop_before);
-                let (in_t, w) = (taps.as_in_from(skip, tap_width), drafter.draft_wants());
-                drafter.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
-            }
-            Ok(())
-        },
-        |_, _, pos, _, _, taps| {
-            let skip = drop_before.saturating_sub(pos);
-            Ok((pos + skip - drop_before, skip, taps, spec, None::<Vec<f32>>))
-        },
-        |_, drafter, (ctx_pos, skip, pending, spec, last_lp), start, anchor, remaining| {
-            let d_start = start - drop_before;
-            if remaining == 0 {
-                if d_start > *ctx_pos && start + block <= max_ctx && d_start + block <= d_ctx {
-                    let (in_t, w) = (pending.as_in_from(*skip, tap_width), drafter.draft_wants());
-                    drafter.run_taps(0, anchor, d_start, *ctx_pos, in_t, w)?;
-                }
-                *last_lp = None;
-                return Ok(None);
-            }
-            if remaining == 1 || start + block > max_ctx || d_start + block > d_ctx {
-                return Ok(None);
-            }
-            let (in_t, w) = (pending.as_in_from(*skip, tap_width), drafter.draft_wants());
-            let out = drafter.run_taps(0, anchor, d_start, *ctx_pos, in_t, w)?;
-            let (mut drafts, lp) = drafter.read_draft(&out)?;
-            let avail = drafts.len().min(remaining - 1).min(max_ctx - start - 1);
-            if avail == 0 {
-                return Ok(None);
-            }
-            let k = spec.choose(lp.as_deref(), avail, drafts.len());
-            *last_lp = lp;
-            drafts.truncate(k);
-            Ok(Some(drafts))
-        },
-        |_,
-         _,
-         (ctx_pos, skip, pending, spec, last_lp),
-         start,
-         (spec_n, spec_acc),
-         commit,
-         _,
-         mut block_taps,
-         stats| {
-            if spec_n > 0 {
-                spec.observe(spec_n, spec_acc, last_lp.as_deref());
-                stats.dflash_steps += 1;
-            }
-            *ctx_pos = start - drop_before;
-            *skip = 0;
-            block_taps.keep_rows(commit, tap_width);
-            *pending = block_taps;
-            Ok(())
-        },
-    )
-}

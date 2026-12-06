@@ -1,6 +1,8 @@
 //! Runs lowered plans on a live GPU.
 
 mod cache;
+#[cfg(test)]
+mod cache_test;
 mod device;
 mod frame;
 mod kv;
@@ -14,6 +16,7 @@ mod paged;
 #[cfg(test)]
 mod paged_test;
 mod rank;
+mod tap_stage;
 pub mod testing;
 
 use tessera_engine_settings::Settings;

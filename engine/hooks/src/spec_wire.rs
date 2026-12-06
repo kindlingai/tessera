@@ -1,14 +1,50 @@
 //! Shared speculative wire helpers, device copies, and rank transport wrappers.
 
+use crate::dfly::DflyCopy;
 use crate::guide::spec::{GuidedSeq, MAX_FF_BLOCK, WalkPlan};
+use crate::gumbel::GumbelKey;
 use crate::lanes::{Lanes, decode_patches, encode_patches};
 use crate::sample::{Sampler, Target, accept, take_lp};
 use crate::spec_len::SpecStats;
-use crate::{Error, Event, Head, Hooks, Reason, Request, Row, TapsBuf, TokenLogprob};
+use crate::{
+    Error, Event, Head, Hooks, PleRowFormat, PleStore, Reason, Request, Row, TapsBuf, TokenLogprob,
+};
+use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
+use tessera_graph::DimName::Vocab;
+use tessera_graph::{Bf16, E4M3, Graph, Role};
+use tessera_interp::Tensor;
+use tessera_lower::form::writable;
+use tessera_lower::{Device, Slot};
+use tessera_run::{Error as RunError, Run};
+
+/// Copies `rows` at `dst_row` and pads tail to `pad_to`.
+pub fn fill_d2d(runner: &mut dyn Run, dst: Slot, copy: DflyCopy) -> Result<(), Error> {
+    let row_bytes = copy.width * 4;
+    runner.copy_from(
+        dst,
+        copy.dst_row * row_bytes,
+        copy.src,
+        copy.rows * row_bytes,
+    )?;
+    let end = copy.dst_row + copy.rows;
+    if copy.pad_to > end {
+        let base = runner.address(dst).ok_or(RunError::Unaddressed(0))?;
+        let (tail, mut have) = (end - 1, 1usize);
+        let tail_addr = base + (tail * row_bytes) as u64;
+        while tail + have < copy.pad_to {
+            let chunk = have.min(copy.pad_to - (tail + have));
+            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
+            have += chunk;
+        }
+    }
+    Ok(())
+}
 
 /// Wire tag identifying an SPMD speculative request header.
 const SPEC_REQ_TAG: u32 = 1;
+/// Wire tag identifying an SPMD Gumbel-coupled request header.
+const SPEC_REQ_GUMBEL_TAG: u32 = 2;
 
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
@@ -34,10 +70,11 @@ pub fn span(rows: &mut Vec<Row>, slot: u32, start: usize, tokens: impl IntoItera
     }
 }
 
-/// Speculative request paired with an optional prefill chunk limit.
+/// Speculative request paired with chunk limit and coupling mode.
 pub struct SpecReq {
     pub request: Request,
     pub chunk: Option<usize>,
+    pub gumbel: bool,
 }
 
 /// Maps slot zero for a shared paged pool.
@@ -75,7 +112,12 @@ pub fn start_req(
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
-        w.u32(SPEC_REQ_TAG).u32(spec_req.chunk.unwrap_or(0) as u32);
+        let tag = if spec_req.gumbel {
+            SPEC_REQ_GUMBEL_TAG
+        } else {
+            SPEC_REQ_TAG
+        };
+        w.u32(tag).u32(spec_req.chunk.unwrap_or(0) as u32);
         request.encode(&mut w);
         encode_patches(&mut w, &patches);
         extra(&mut w);
@@ -91,9 +133,12 @@ fn decode_req<T>(
     extra: impl FnOnce(&mut Reader) -> Option<T>,
 ) -> Option<DecodedReq<T>> {
     let mut r = Reader(bytes);
-    if r.u32()? != SPEC_REQ_TAG {
-        return None;
-    }
+    let tag = r.u32()?;
+    let gumbel = match tag {
+        SPEC_REQ_TAG => false,
+        SPEC_REQ_GUMBEL_TAG => true,
+        _ => return None,
+    };
     let chunk = r.u32()? as usize;
     let request = Request::decode(&mut r)?;
     let patches = decode_patches(&mut r)?;
@@ -101,6 +146,7 @@ fn decode_req<T>(
     let req = SpecReq {
         request,
         chunk: (chunk > 0).then_some(chunk),
+        gumbel,
     };
     Some((req, patches, policy))
 }
@@ -160,7 +206,7 @@ pub fn run_speculate<D, S>(
     drafter: &mut D,
     spec_req: SpecReq,
     emit: &mut dyn FnMut(Event) -> bool,
-    mut on_chunk: impl FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
+    on_chunk: impl FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
     init: impl FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
     mut draft: impl FnMut(
         &mut dyn Hooks,
@@ -182,6 +228,62 @@ pub fn run_speculate<D, S>(
         &mut SpecStats,
     ) -> Result<(), Error>,
 ) -> Result<SpecStats, Error> {
+    run_speculate_timed(
+        target,
+        drafter,
+        spec_req,
+        emit,
+        (
+            on_chunk,
+            init,
+            |t, d, s, st, a, r, _| draft(t, d, s, st, a, r),
+            |t: &mut dyn Hooks,
+             d: &mut D,
+             s: &mut S,
+             st: usize,
+             acc: (usize, usize),
+             c: usize,
+             post: &[u32],
+             taps: TapsBuf,
+             stats: &mut SpecStats,
+             _: f64| advance(t, d, s, st, acc, c, post, taps, stats),
+        ),
+    )
+}
+
+/// Shared SPMD speculative decode loop reporting verify duration.
+pub fn run_speculate_timed<D, S, C, I, F, A>(
+    target: &mut dyn Hooks,
+    drafter: &mut D,
+    spec_req: SpecReq,
+    emit: &mut dyn FnMut(Event) -> bool,
+    (mut on_chunk, init, mut draft, mut advance): (C, I, F, A),
+) -> Result<SpecStats, Error>
+where
+    C: FnMut(&mut dyn Hooks, &mut D, usize, &[u32], usize, TapsBuf) -> Result<(), Error>,
+    I: FnOnce(&mut dyn Hooks, &mut D, usize, &[u32], u32, TapsBuf) -> Result<S, Error>,
+    F: FnMut(
+        &mut dyn Hooks,
+        &mut D,
+        &mut S,
+        usize,
+        u32,
+        usize,
+        Option<GumbelKey>,
+    ) -> Result<Option<Vec<u32>>, Error>,
+    A: FnMut(
+        &mut dyn Hooks,
+        &mut D,
+        &mut S,
+        usize,
+        (usize, usize),
+        usize,
+        &[u32],
+        TapsBuf,
+        &mut SpecStats,
+        f64,
+    ) -> Result<(), Error>,
+{
     let ranked = target.rank().is_some();
     let lead = target.rank().is_none_or(|r| r == 0);
     let mut request = spec_req.request;
@@ -190,7 +292,7 @@ pub fn run_speculate<D, S>(
         sim_emitted: 0,
         stopped: false,
         hash: FNV_SEED,
-        sampler: Sampler::of(&request),
+        sampler: Sampler::of(&request).with_gumbel(spec_req.gumbel),
     };
     let sampling = !request.fast_greedy();
     let mut prompt = std::mem::take(&mut request.tokens);
@@ -308,7 +410,7 @@ pub fn run_speculate<D, S>(
                 && g.queue().len() > q_cap
             {
                 if remaining > 1 {
-                    let _ = draft(target, drafter, &mut state, start, anchor, 0)?;
+                    let _ = draft(target, drafter, &mut state, start, anchor, 0, None)?;
                 }
                 let take_n = q_cap.min(g.queue().len() - 1).max(1);
                 let chunk = g.drain_front(take_n);
@@ -334,6 +436,7 @@ pub fn run_speculate<D, S>(
                         &chunk,
                         taps,
                         &mut discard,
+                        0.0,
                     )?;
                 } else {
                     target.fill_local(&rows)?;
@@ -350,7 +453,8 @@ pub fn run_speculate<D, S>(
             } else {
                 1
             };
-            let drafts = draft(target, drafter, &mut state, start, anchor, draft_rem)?;
+            let gkey = st.sampler.gumbel_key(0);
+            let drafts = draft(target, drafter, &mut state, start, anchor, draft_rem, gkey)?;
             let max_block = remaining
                 .saturating_sub(1)
                 .min(target.context().saturating_sub(start + 1))
@@ -379,6 +483,7 @@ pub fn run_speculate<D, S>(
                 [anchor].into_iter().chain(block.iter().copied()),
             );
             let (pick_rows, pick_rules) = plan.pick_rows(0);
+            let verify_t0 = Instant::now();
             let (accepted, bonus, posterior, block_taps, mut step_lps) = if sampling {
                 let (mut logits, vocab, taps) =
                     target.logits_local(&verify, &pick_rows, need_taps, has_spec)?;
@@ -424,6 +529,7 @@ pub fn run_speculate<D, S>(
             if has_spec {
                 target.commit(accepted + 1)?;
             }
+            let verify_ms = verify_t0.elapsed().as_secs_f64() * 1e3;
             let spec_n = plan.spec_count();
             let spec_acc = plan.spec_accepted(accepted);
             if spec_n > 0 && lead && !st.stopped {
@@ -486,6 +592,7 @@ pub fn run_speculate<D, S>(
                     &posterior,
                     block_taps,
                     stat_ref,
+                    verify_ms,
                 )?;
             }
             start += 1 + accepted;
@@ -515,4 +622,200 @@ fn take_one(
     g.take_one(id, lp, request.logprobs, |tok, tlp| {
         st.take(request, (tok, tlp), lead, emit)
     })
+}
+
+/// Expected `(vocab, hidden)` for a graph with a `Role::Ple` input.
+pub fn ple_shape(graph: &Graph) -> Result<Option<(usize, usize)>, Error> {
+    let Some(port) = graph.entries[0].inputs.iter().find(|p| p.role == Role::Ple) else {
+        return Ok(None);
+    };
+    let hidden = port
+        .ty
+        .shape
+        .0
+        .last()
+        .and_then(|d| d.value(&graph.dims, &|_| None))
+        .map(|n| n as usize)
+        .ok_or(Error::Taps)?;
+    let vocab = graph
+        .dims
+        .iter()
+        .find(|d| d.name == Vocab)
+        .map(|d| d.size.max() as usize)
+        .ok_or(Error::Taps)?;
+    Ok(Some((vocab, hidden)))
+}
+
+/// Validates a direct `PleStore` against `want = (vocab, hidden)`.
+pub fn validate_ple(
+    want: Option<(usize, usize)>,
+    tp_attached: bool,
+    store: &mut PleStore,
+) -> Result<(), Error> {
+    let bad = |msg: String| Error::Ple(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
+    if tp_attached {
+        return Err(bad("dflash TP PLE store cannot be replaced".into()));
+    }
+    let Some((want_vocab, want_hidden)) = want else {
+        return Err(Error::Port {
+            entry: 0,
+            role: Role::Ple,
+        });
+    };
+    let Some((vocab, hidden, _)) = store.direct_spec() else {
+        return Err(bad(
+            "dflash requires an unmapped single direct PLE table".into()
+        ));
+    };
+    if vocab != want_vocab || hidden != want_hidden {
+        return Err(bad(format!(
+            "dflash PLE shape [{vocab}, {hidden}] does not match [{want_vocab}, {want_hidden}]"
+        )));
+    }
+    store.check_extent()?;
+    Ok(())
+}
+
+/// Host `Role::Ple` activation rounding mode matching device `Gather`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PleRound {
+    None,
+    Bf16Hw,
+    Bf16Cuda,
+    Bf16Soft,
+    Fp8Hw,
+    Fp8Soft,
+}
+
+/// Resolves the `head`-scope gather output rounding mode once on open.
+pub fn ple_round(device: &Device) -> PleRound {
+    let act = writable(device.pins.at("head").activations).name();
+    let backend = device.platform.backend.as_str();
+    let sm = device
+        .platform
+        .arch
+        .strip_prefix("sm_")
+        .and_then(|s| s.parse::<u32>().ok());
+    match act {
+        "bf16" => match backend {
+            "host" => PleRound::Bf16Hw,
+            "metal" if device.platform.limits.msl_bfloat => PleRound::Bf16Hw,
+            "cuda" if sm.is_some_and(|v| v >= 80) => PleRound::Bf16Cuda,
+            _ => PleRound::Bf16Soft,
+        },
+        "fp8" => match backend {
+            "host" => PleRound::Fp8Hw,
+            "cuda" if sm.is_some_and(|v| v >= 89) => PleRound::Fp8Hw,
+            _ => PleRound::Fp8Soft,
+        },
+        _ => PleRound::None,
+    }
+}
+
+/// Rounds host `Role::Ple` floats to match device gather output form.
+pub fn round_ple(ple: Tensor, fmt: PleRowFormat, mode: PleRound) -> Tensor {
+    if mode == PleRound::None || (mode == PleRound::Bf16Soft && fmt == PleRowFormat::Bf16) {
+        return ple;
+    }
+    let Ok(src) = ple.floats() else {
+        return ple;
+    };
+    if fmt == PleRowFormat::Bf16
+        && matches!(mode, PleRound::Bf16Hw | PleRound::Bf16Cuda)
+        && !src.iter().any(|v| v.is_nan())
+    {
+        return ple;
+    }
+    let out: Vec<f32> = match mode {
+        PleRound::Bf16Hw => src.iter().map(|&v| f32::from(Bf16::from(v))).collect(),
+        PleRound::Bf16Cuda => src
+            .iter()
+            .map(|&v| {
+                if v.is_nan() {
+                    f32::from(Bf16(0x7fff))
+                } else {
+                    f32::from(Bf16::from(v))
+                }
+            })
+            .collect(),
+        PleRound::Bf16Soft => src
+            .iter()
+            .map(|&v| {
+                let b = v.to_bits();
+                let h = (b.wrapping_add(0x7fff).wrapping_add((b >> 16) & 1) >> 16) as u16;
+                f32::from(Bf16(h))
+            })
+            .collect(),
+        PleRound::Fp8Hw => src.iter().map(|&v| f32::from(E4M3::from(v))).collect(),
+        PleRound::Fp8Soft => src
+            .iter()
+            .map(|&v| {
+                let b = E4M3::from(v).0;
+                if (b & 0x7f) == 0x7f {
+                    if b & 0x80 != 0 { -480.0 } else { 480.0 }
+                } else {
+                    f32::from(E4M3(b))
+                }
+            })
+            .collect(),
+        PleRound::None => return ple,
+    };
+    Tensor::f32(ple.shape, out)
+}
+
+pub use tessera_run::{SharedSum, SharedTransport};
+
+const PLE_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn ple_slot(row: u64, mask: usize) -> usize {
+    (row.wrapping_mul(PLE_HASH) as usize) & mask
+}
+
+/// Whether every in-vocab token in `tokens` is cached in `tags`.
+pub fn ple_all_cached(tags: &[u64], vocab: usize, tokens: &[u32]) -> bool {
+    if tags.is_empty() {
+        return false;
+    }
+    let mask = tags.len() - 1;
+    tokens.iter().all(|&t| {
+        let id = u64::from(t);
+        id >= vocab as u64 || tags[ple_slot(id, mask)] == id
+    })
+}
+
+/// Records `tokens` into the direct-mapped PLE cache tag table.
+pub fn ple_mark_cached(
+    tags: &mut Vec<u64>,
+    seen: &mut Vec<u32>,
+    epoch: &mut u32,
+    cache_len: usize,
+    vocab: usize,
+    tokens: &[u32],
+) {
+    if tags.len() != cache_len {
+        tags.clear();
+        tags.resize(cache_len, u64::MAX);
+        seen.clear();
+        seen.resize(cache_len, 0);
+        *epoch = 0;
+    }
+    *epoch = epoch.wrapping_add(1);
+    if *epoch == 0 {
+        seen.fill(0);
+        *epoch = 1;
+    }
+    let mask = cache_len - 1;
+    for &t in tokens {
+        let id = u64::from(t);
+        if id >= vocab as u64 {
+            continue;
+        }
+        let slot = ple_slot(id, mask);
+        if seen[slot] != *epoch {
+            seen[slot] = *epoch;
+            tags[slot] = id;
+        } else if tags[slot] != id {
+            tags[slot] = u64::MAX;
+        }
+    }
 }

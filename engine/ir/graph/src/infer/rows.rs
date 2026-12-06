@@ -2,8 +2,8 @@
 
 use crate::dims::{Dim, DimExpr, Shape};
 use crate::infer::{ErrorKind, TypeError, finite, front, need, poly, same_shape, side};
-use crate::stages::{Check, Place, Stage, Takes};
-use crate::types::{DType, Outer, Placement, TensorType};
+use crate::stages::{Check, Lower, Place, Stage, Takes};
+use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 
 /// Integer positions lead the rows of `x`, on every rank.
 fn positions(
@@ -123,9 +123,20 @@ pub(crate) fn row(
     let width = x.shape.0.last().expect("rank checked");
     let mut p = x.placement;
     let mut rest = args[1..].iter();
+    let mut crossed = false;
     for s in stages {
         let f = s.facts();
         f.check.holds()?;
+        if f.lower == Lower::Crossing {
+            need(!crossed, ErrorKind::Placement, || {
+                format!("{s:?} follows another collective")
+            })?;
+            crossed = true;
+        } else if crossed {
+            need(f.operand == Takes::Nothing, ErrorKind::Placement, || {
+                format!("{s:?} takes an operand after a collective")
+            })?;
+        }
         match *s {
             Stage::L2Clip { eps, .. } => {
                 need(eps.is_finite() && eps >= 0.0, ErrorKind::Value, || {
@@ -220,7 +231,14 @@ fn place(
     let (ok, text, crossed) = match rule {
         // Routed rows are zero off their owner: they sum.
         Place::Reduce => (
-            matches!(p, Placement::Partial | Placement::Routed),
+            matches!(p, Placement::Partial | Placement::Routed)
+                || matches!(
+                    p,
+                    Placement::GroupEp {
+                        kind: EpPart::Partial,
+                        ..
+                    }
+                ),
             "needs partial sums",
             Placement::Replicated,
         ),
@@ -230,7 +248,15 @@ fn place(
             Placement::Replicated,
         ),
         Place::Scatter => (
-            p == Placement::Partial && x.rank() >= 2,
+            (p == Placement::Partial
+                || matches!(
+                    p,
+                    Placement::GroupEp {
+                        kind: EpPart::Partial,
+                        ..
+                    }
+                ))
+                && x.rank() >= 2,
             "needs partial sums over rows",
             Placement::Owned { axis: 0 },
         ),
@@ -250,7 +276,33 @@ fn place(
         format!("{s:?} {text}, got {p:?}")
     })?;
     match rule {
-        Place::Keep => Ok(p),
+        Place::Keep => {
+            need(
+                !matches!(
+                    p,
+                    Placement::GroupEp {
+                        kind: EpPart::Split,
+                        ..
+                    } | Placement::Group {
+                        outer: Outer::Split,
+                        ..
+                    } | Placement::Overlap { .. }
+                ) && (!matches!(
+                    p,
+                    Placement::GroupEp { .. }
+                        | Placement::Group {
+                            outer: Outer::Routed,
+                            ..
+                        }
+                ) || !matches!(
+                    s,
+                    Stage::LogScale { .. } | Stage::Rope { .. } | Stage::Mrope { .. }
+                )),
+                ErrorKind::Placement,
+                || format!("{s:?} cannot run on outer-EP placement {p:?}"),
+            )?;
+            Ok(p)
+        }
         Place::Sum | Place::Product => {
             let o = operand.expect("joining stages take an operand");
             combine(rule == Place::Sum, s, p, o.placement, x.rank() - o.rank())
@@ -263,6 +315,9 @@ fn place(
                     Placement::Group {
                         outer: Outer::Split,
                         ..
+                    } | Placement::GroupEp {
+                        kind: EpPart::Split | EpPart::Partial,
+                        ..
                     }
                 )
                 && (!matches!(
@@ -270,6 +325,10 @@ fn place(
                     Placement::Routed
                         | Placement::Group {
                             outer: Outer::Routed,
+                            ..
+                        }
+                        | Placement::GroupEp {
+                            kind: EpPart::Routed,
                             ..
                         }
                 ) || keeps_zero),
@@ -290,6 +349,42 @@ fn broadcast(dims: &[Dim], x: &Shape, o: &Shape) -> Result<(), TypeError> {
     })
 }
 
+/// Combines placements when at least one is `GroupEp`.
+fn combine_group_ep(sum: bool, p: Placement, q: Placement, lead: usize) -> Option<Placement> {
+    use EpPart::{Partial as EpPartial, Routed as EpRouted};
+    use Placement::{GroupEp, Partial, Replicated};
+    if matches!(q, GroupEp { .. }) && lead != 0 {
+        return None;
+    }
+    let ge = |tp, kind| GroupEp { tp, kind };
+    match (p, q) {
+        (GroupEp { tp, kind }, Replicated) | (Replicated, GroupEp { tp, kind })
+            if !sum && kind != EpPart::Split =>
+        {
+            Some(ge(tp, kind))
+        }
+        (GroupEp { tp: a, kind: ka }, GroupEp { tp: b, kind: kb }) if a == b => match (ka, kb) {
+            (EpPartial, EpRouted) | (EpRouted, EpPartial) if !sum => Some(ge(a, EpPartial)),
+            (EpPartial, EpPartial) if sum => Some(ge(a, EpPartial)),
+            (EpRouted, EpRouted) => Some(ge(a, EpRouted)),
+            _ => None,
+        },
+        (
+            GroupEp {
+                kind: EpPartial, ..
+            },
+            Partial,
+        )
+        | (
+            Partial,
+            GroupEp {
+                kind: EpPartial, ..
+            },
+        ) if sum => Some(Partial),
+        _ => None,
+    }
+}
+
 /// A sum or product of `p` and operand placement `q`.
 fn combine(
     sum: bool,
@@ -300,6 +395,9 @@ fn combine(
 ) -> Result<Placement, TypeError> {
     use Placement::*;
     let clash = || ErrorKind::Placement.err(format!("{s:?} cannot combine {p:?} with {q:?}"));
+    if matches!(p, GroupEp { .. }) || matches!(q, GroupEp { .. }) {
+        return combine_group_ep(sum, p, q, lead).ok_or_else(clash);
+    }
     match (p, q) {
         (Partial, Partial) if sum => Ok(Partial),
         (Partial, Replicated) if !sum => Ok(Partial),
@@ -367,7 +465,14 @@ pub(crate) fn shift(q: Placement, lead: usize) -> Placement {
 /// `x` without `axis`, as a sum over whole values.
 pub(crate) fn mean(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
     need(
-        x.placement != Placement::Partial,
+        x.placement != Placement::Partial
+            && !matches!(
+                x.placement,
+                Placement::GroupEp {
+                    kind: EpPart::Partial,
+                    ..
+                }
+            ),
         ErrorKind::Placement,
         || "a mean cannot read partial sums".into(),
     )?;
@@ -383,8 +488,14 @@ fn collapse(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
         format!("no axis {axis} in {}", x.shape)
     })?;
     need(
-        !matches!(x.placement, Placement::Group { .. })
-            && !matches!(x.placement, Placement::Owned { axis: owned } if owned == axis),
+        !matches!(
+            x.placement,
+            Placement::Group { .. }
+                | Placement::GroupEp {
+                    kind: EpPart::Split | EpPart::Routed,
+                    ..
+                }
+        ) && !matches!(x.placement, Placement::Owned { axis: owned } if owned == axis),
         ErrorKind::Placement,
         || "a mean cannot collapse owned or grouped rows".into(),
     )?;
@@ -392,7 +503,11 @@ fn collapse(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
     shape.remove(axis as usize);
     // Each rank sums its own rows.
     let placement = match x.placement {
-        Placement::Routed => Placement::Partial,
+        Placement::Routed
+        | Placement::GroupEp {
+            kind: EpPart::Partial,
+            ..
+        } => Placement::Partial,
         Placement::Owned { axis: owned } => Placement::Owned {
             axis: owned - u32::from(axis < owned),
         },
@@ -450,6 +565,17 @@ pub(crate) fn keeps_zero(s: &Stage) -> bool {
     }
 }
 
+/// Whether a stage keeps zero rows without weight overflow.
+fn keeps_zero_pure(s: &Stage) -> bool {
+    matches!(
+        *s,
+        Stage::Rms { eps } if eps >= f32::MIN_POSITIVE
+    ) || matches!(
+        *s,
+        Stage::L2Clip { threshold, .. } if threshold >= f32::MIN_POSITIVE
+    )
+}
+
 fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
     let ok = match p {
         Placement::Replicated => true,
@@ -461,12 +587,19 @@ fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
             ..
         } => axis < last,
         Placement::Routed => keeps_zero(s),
+        Placement::GroupEp {
+            kind: EpPart::Routed,
+            ..
+        } => keeps_zero_pure(s),
         Placement::Group {
             axis,
             outer: Outer::Routed,
             ..
-        } => axis < last && keeps_zero(s),
-        Placement::Partial | Placement::Overlap { .. } | Placement::Group { .. } => false,
+        } => axis < last && keeps_zero_pure(s),
+        Placement::Partial
+        | Placement::Overlap { .. }
+        | Placement::Group { .. }
+        | Placement::GroupEp { .. } => false,
     };
     need(ok, ErrorKind::Placement, || {
         format!("{s:?} needs whole rows, got {p:?}")

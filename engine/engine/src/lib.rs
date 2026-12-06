@@ -82,8 +82,8 @@ macro_rules! metric {
     };
 }
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, F16, Graph, GraphOverlay, MoeShard, Op, Outer, Parts,
-    PathSeg, Placement, Shape, apply_overlays, layers, shard_mode,
+    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, GraphOverlay, MoeShard, Op, Outer,
+    Parts, PathSeg, Placement, Shape, apply_overlays, layers, shard_mode,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
@@ -929,7 +929,7 @@ impl Engine {
             ple.warm_cache(rows.to_vec());
         }
         let start = Instant::now();
-        let (plan, bound) = self.plans.wanting(
+        let (plan, bound) = self.plans.wanting_shared(
             graph,
             entry,
             wants,
@@ -940,7 +940,7 @@ impl Engine {
         let lowered = Instant::now();
         let outputs = plan.outputs.iter().map(|o| o.slot).collect();
         let tables = (plan.table, plan.index_table);
-        self.runner.replan(plan)?;
+        self.runner.replan_shared(plan)?;
         let planned = Instant::now();
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
