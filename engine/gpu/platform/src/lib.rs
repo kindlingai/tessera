@@ -1,5 +1,8 @@
 //! Plain hardware description. No driver is touched here.
 
+pub mod heap;
+#[cfg(test)]
+mod heap_test;
 pub mod limits;
 pub mod platform;
 #[cfg(test)]

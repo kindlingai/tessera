@@ -979,4 +979,4 @@ impl Engine {
     }
 }
 
-pub use tessera_run::{CompactOptions, HostStats, compact_memory};
+pub use tessera_run::{CompactOptions, HostStats, compact_memory, configure_heap, trim_heap};
