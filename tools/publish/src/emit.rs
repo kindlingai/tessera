@@ -210,7 +210,7 @@ fn emit_group(
     emit_lint(meta, out, group, dir)
 }
 
-/// Whether `dir` is the root of a workspace package, which emits its own files.
+/// Whether `dir` is a workspace package root.
 fn is_package(meta: &Meta, dir: &Path) -> bool {
     meta.packages.iter().any(|p| p.dir() == dir)
 }
