@@ -157,6 +157,8 @@ pub struct Request {
     /// Think block phase markers for phase-aware sampling.
     #[serde(default)]
     pub think_phase: Option<ThinkPhase>,
+    #[serde(skip)]
+    pub spans: Vec<tessera_kv::TokenSpan>,
 }
 
 /// Chunks `n` prompt tokens within `chunk`, holding non-greedy finals.

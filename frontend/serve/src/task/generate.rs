@@ -23,6 +23,8 @@ use tessera_tokenize::hf::Hf;
 
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
+/// Pluggable KV page filter preset or JS/TS script path.
+pub(super) const KV_FILTER: Flag = Flag::text("--kv-filter", "<preset|path>");
 
 super::entry!(Entry {
     task: "generate",
@@ -35,12 +37,16 @@ super::entry!(Entry {
         Flag::text("--manifest", "<name>"),
         Flag::text("--weight-dtype", "<form>"),
         VISION_PATH,
+        KV_FILTER,
     ],
     open,
 });
 
 /// Whether KV store settings require the paged KV layout.
 pub(super) fn wants_paged(o: &Options, settings: &Settings) -> bool {
+    if o.given.contains_key("--kv-filter") {
+        return true;
+    }
     if !o.kv_stores.is_empty() {
         return KvConfig::parse_all(&o.kv_stores, o.kv_keep)
             .is_ok_and(|c| !c.disabled && !c.tiers.is_empty());
@@ -188,6 +194,15 @@ pub(super) fn attach_kv(
 
 /// Attaches `cfg` to `eng`. Returns whether active.
 fn attach(o: &Options, cfg: Option<KvConfig>, eng: &mut Engine) -> Result<bool, String> {
+    if let Some(spec) = o.given.get("--kv-filter").and_then(|v| v.last()) {
+        let filter = tessera_tasks::kv_filter::open_kv_filter(spec)?;
+        if !o.ranks.follows() {
+            note!(o.progress, "kv filter: {}", filter.name());
+        }
+        if !eng.set_kv_filter(filter) {
+            return Err("--kv-filter needs paged KV".into());
+        }
+    }
     let explicit = !o.kv_stores.is_empty();
     let Some(cfg) = cfg else {
         return Ok(false);

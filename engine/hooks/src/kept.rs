@@ -2,7 +2,7 @@
 
 use crate::Error;
 use tessera_kv::{
-    EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Spot, Stats, Tag,
+    EVICT_COLD, EVICT_PINNED, Move, Oldest, PageCopy, Pool, Prefixes, RunId, Stats, Tag,
 };
 
 pub(crate) const TAG: Tag = Tag(0);
@@ -867,20 +867,18 @@ impl Kept {
     }
 
     /// Classifies each pool page for `TIER_HOST` eviction priority.
-    fn page_priorities(&self, lanes: &crate::lanes::Lanes) -> Vec<u8> {
+    fn page_priorities(&self, lanes: &mut crate::lanes::Lanes) -> Vec<u8> {
         let mut priority = vec![EVICT_COLD; lanes.pages()];
         let live = self.runs.iter().filter(|r| r.is_some()).count();
         for slot in 0..self.runs.len() {
-            let Some(pages) = self.pages(slot as u32) else {
-                continue;
-            };
-            let len = pages.len();
-            for (at, &p) in pages.iter().enumerate() {
-                let holders = self.pool.live_holders(p);
-                let cls = lanes.class(Spot { at, len, holders }, live);
-                if let Some(pr) = priority.get_mut(p as usize) {
-                    *pr = (*pr).max(cls);
-                }
+            if let Some(pages) = self.pages(slot as u32) {
+                lanes.classify_slot(
+                    slot as u32,
+                    pages,
+                    live,
+                    |p| self.pool.live_holders(p),
+                    &mut priority,
+                );
             }
         }
         priority

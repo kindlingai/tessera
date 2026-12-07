@@ -120,3 +120,46 @@ fn tokens_end_drop() {
         text: "a".into()
     }));
 }
+
+#[test]
+fn kv_filter_scripts() {
+    use crate::kv_filter::{ScriptedKvFilter, open_kv_filter, token_spans};
+    use tessera_engine::kv::{FilterContext, KvFilter, PageAction, PageInfo, SpanKind};
+    assert_eq!(
+        open_kv_filter("thinking-cold").unwrap().name(),
+        "thinking-cold"
+    );
+    assert!(open_kv_filter("no-such-filter").is_err());
+    assert!(!token_spans("<|im_start|>system\nhi<|im_end|>", 16).is_empty());
+    let src = r#"export function filter(ctx) {
+        return { actions: ctx.pages.map(p => ({
+            page: p.idx,
+            op: p.spans.includes("system") ? "pin" : p.spans.includes("thinking") ? "cold" : "middle"
+        })) };
+    }"#;
+    let mut f = ScriptedKvFilter::from_source("test.js", src).unwrap();
+    let page = |idx, spans| PageInfo {
+        idx,
+        start_pos: idx * 16,
+        end_pos: (idx + 1) * 16,
+        age_pages: 1 - idx,
+        tier: "vram",
+        holders: 1,
+        shared: false,
+        spans,
+    };
+    let ctx = FilterContext {
+        slot: 0,
+        seq_len: 32,
+        page_rows: 16,
+        vram_pages: 4,
+        vram_free: 1,
+        host_pages: 4,
+        host_free: 4,
+        pages: vec![page(0, SpanKind::SYSTEM), page(1, SpanKind::THINKING)],
+    };
+    assert_eq!(
+        f.filter(&ctx),
+        vec![(0, PageAction::Pin), (1, PageAction::Cold)]
+    );
+}

@@ -136,6 +136,9 @@ impl<'a> BatchCore<'a> {
             history.truncate(cut);
         }
         let visual = self.target.take_slot_visual_local(slot);
+        if let Some(lanes) = self.target.lanes_mut() {
+            lanes.clear_slot(slot);
+        }
         if exact.is_none() && !self.target.stateful() {
             self.target
                 .spill_kv(self.kept.as_ref(), slot, &history, false);

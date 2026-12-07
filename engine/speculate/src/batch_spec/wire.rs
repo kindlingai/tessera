@@ -50,6 +50,9 @@ pub fn drive_step<'a>(host: &mut impl RoundHost<'a>) -> Result<bool, Error> {
         host.core()
             .target
             .set_slot_visual(a.slot, a.request.visual.clone());
+        if let Some(lanes) = host.core().target.lanes_mut() {
+            lanes.set_spans(a.slot, a.request.spans.clone(), a.request.tokens.len());
+        }
     }
     if host.core().target.rank().is_some() {
         let msg = encode_round(hash, &cancelled, &admitted, timing, policy, &ttt);

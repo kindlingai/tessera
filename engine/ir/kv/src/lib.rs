@@ -1,6 +1,7 @@
 //! Pages of kept rows, shared between runs by refcount.
 
 mod evict;
+mod filter;
 mod flight;
 mod lanes;
 mod pool;
@@ -12,6 +13,7 @@ mod tier;
 mod tiering;
 
 pub use evict::{Evict, Oldest};
+pub use filter::{FilterContext, KvFilter, PageAction, PageInfo, Preset, SpanKind, TokenSpan};
 pub use flight::{Move, pair_runs};
 pub use lanes::Lanes;
 pub use pool::{Error, PageCopy, Pool, RunId, Stats, Tag};
@@ -21,6 +23,9 @@ pub use spec::{Keep, KvConfig, StoreKind, TierSpec};
 pub use store::{DiskKv, DiskMsg, PageStore, StoreStats, decode_msg, page_keys};
 pub use tier::{RamStore, TieredStore};
 pub use tiering::{Aged, EVICT_COLD, EVICT_PINNED, Room, Spot, Tiering};
+
+#[cfg(test)]
+mod filter_test;
 
 #[cfg(test)]
 mod flight_test;

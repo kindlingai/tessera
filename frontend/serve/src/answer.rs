@@ -142,7 +142,7 @@ pub(crate) fn budget(
 fn start(
     model: &Model,
     kind: Kind,
-    (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
+    (prompt, images, kv_spans): (Vec<u32>, Vec<Vec<u8>>, Vec<tessera_engine::kv::TokenSpan>),
     asked: Option<usize>,
     common: Common,
     parsing: Parsing,
@@ -196,6 +196,7 @@ fn start(
         logprobs,
         tool_choice: parsing.guide_choice.clone(),
         thinking_budget: parsing.thinking_budget,
+        kv_spans,
     };
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
@@ -249,7 +250,7 @@ fn complete(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Ref
     start(
         model,
         Kind::Text,
-        (prompt, Vec::new()),
+        (prompt, Vec::new(), Vec::new()),
         c.common.max_tokens,
         c.common,
         parsing,
@@ -290,10 +291,12 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     )?;
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut prompt, &tool_choice)?;
+    let prompt_text = prompt;
     let prompt = model
         .tokens
-        .encode_chat(&prompt)
+        .encode_chat(&prompt_text)
         .map_err(|e| bad(e.to_string(), "messages"))?;
+    let kv_spans = tessera_tasks::kv_filter::token_spans(&prompt_text, prompt.len());
     let asked = c.max_completion_tokens.or(c.common.max_tokens);
     let parsing = Parsing {
         parser,
@@ -310,7 +313,7 @@ fn chat(model: &Model, body: &[u8], ask: Option<Ask>) -> Result<Started, Refusal
     start(
         model,
         Kind::Chat,
-        (prompt, images),
+        (prompt, images, kv_spans),
         asked,
         c.common,
         parsing,

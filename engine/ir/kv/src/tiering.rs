@@ -12,6 +12,7 @@ pub const EVICT_PINNED: u8 = 4;
 /// A page's place in its slot's lane.
 #[derive(Clone, Copy, Debug)]
 pub struct Spot {
+    pub slot: u32,
     pub at: usize,
     /// Pages in the lane.
     pub len: usize,

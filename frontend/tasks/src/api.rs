@@ -115,6 +115,8 @@ pub struct Params {
     pub tool_choice: ToolChoice,
     /// Most tokens inside think blocks, if limited.
     pub thinking_budget: Option<u32>,
+    /// Semantic token spans for pluggable KV page filtering.
+    pub kv_spans: Vec<tessera_engine::kv::TokenSpan>,
 }
 
 /// Tool-calling policy for one chat answer.
