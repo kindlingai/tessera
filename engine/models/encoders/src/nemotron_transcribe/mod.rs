@@ -87,18 +87,16 @@ impl AsrConfig {
     }
 
     pub fn small() -> Self {
-        Self {
-            hidden: 32,
-            layers: 2,
-            heads: 4,
-            ffn: 64,
-            mel_bins: 8,
-            subsampling: 4,
-            rope_theta: 10_000.0,
-            rotary_fraction: 0.5,
-            eps: 1e-5,
-            max_frames: 16,
-        }
+        let mut c = Self::release(16);
+        (
+            c.hidden,
+            c.layers,
+            c.heads,
+            c.ffn,
+            c.mel_bins,
+            c.subsampling,
+        ) = (32, 2, 4, 64, 8, 4);
+        c
     }
 
     pub fn head_dim(&self) -> u64 {
@@ -242,38 +240,34 @@ impl DiarConfig {
 
     pub fn release(max_frames: u64) -> Self {
         Self {
-            hidden: 512,
-            layers: 31,
-            heads: 8,
-            ffn: 2048,
-            mel_bins: 128,
-            subsampling: 8,
+            cache: CacheConfig::release(),
             head_hidden: 192,
             num_speakers: 8,
-            rope_theta: 10_000.0,
             rotary_fraction: 1.0,
+            rope_theta: 10_000.0,
             eps: 1e-5,
             max_frames,
-            cache: CacheConfig::release(),
+            subsampling: 8,
+            mel_bins: 128,
+            ffn: 2048,
+            heads: 8,
+            layers: 31,
+            hidden: 512,
         }
     }
 
     pub fn small() -> Self {
-        Self {
-            hidden: 32,
-            layers: 2,
-            heads: 4,
-            ffn: 64,
-            mel_bins: 8,
-            subsampling: 4,
-            head_hidden: 16,
-            num_speakers: 4,
-            rope_theta: 10_000.0,
-            rotary_fraction: 1.0,
-            eps: 1e-5,
-            max_frames: 16,
-            cache: CacheConfig::release(),
-        }
+        let mut c = Self::release(16);
+        (
+            c.hidden,
+            c.layers,
+            c.heads,
+            c.ffn,
+            c.mel_bins,
+            c.subsampling,
+        ) = (32, 2, 4, 64, 8, 4);
+        (c.head_hidden, c.num_speakers) = (16, 4);
+        c
     }
 
     pub fn head_dim(&self) -> u64 {
@@ -433,20 +427,9 @@ impl CtcConfig {
     }
 
     pub fn small() -> Self {
-        Self {
-            hidden: 32,
-            layers: 2,
-            heads: 4,
-            ffn: 16,
-            vocab: 64,
-            blank_id: 63,
-            upsample: 2,
-            residual_scale: 0.1,
-            rope_theta: 10_000.0,
-            rotary_fraction: 0.5,
-            eps: 1e-5,
-            max_frames: 8,
-        }
+        let mut c = Self::release(8);
+        (c.hidden, c.heads, c.ffn, c.vocab, c.blank_id) = (32, 4, 16, 64, 63);
+        c
     }
 
     pub fn head_dim(&self) -> u64 {
