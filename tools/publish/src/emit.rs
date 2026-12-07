@@ -211,7 +211,7 @@ fn emit_group(
 }
 
 /// Whether `dir` is a workspace package root.
-fn is_package(meta: &Meta, dir: &Path) -> bool {
+pub(crate) fn is_package(meta: &Meta, dir: &Path) -> bool {
     meta.packages.iter().any(|p| p.dir() == dir)
 }
 
