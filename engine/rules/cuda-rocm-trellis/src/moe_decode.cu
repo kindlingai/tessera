@@ -645,54 +645,32 @@ static __device__ __forceinline__ void dec_down_body(
     u32 nw[8];
     trellis::blk_load_k2<K2, true>(base0, tid, aln0, nw);
 
-    if constexpr (!DUAL) {
-        const u8* gb = base0;
-        float acc[1][4] = {};
-        u32 buf = 0u;
-        uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
-        for (u32 c = 0u; c < chunks; c++) {
-            trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[buf]);
-            if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[buf])[tid] = b4;
-            prim::block_sync();
-            if (c + 1u < chunks) {
-                gb += sG;
-                trellis::blk_load_k2<K2, true>(gb, tid, aln0, nw);
-                if (tid < n_v4) {
-                    b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
-                }
-            }
-            dec_down_mma<K2, BOOK>(sm.k.wtiles[buf], sm.k.btab[buf], j, lane, !compact, wm, acc);
-            buf ^= 1u;
+    uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
+    u32 ob1 = ob0 + 1u;
+    u64 local1 = (DUAL && has1) ? (input_side ? (u64(ob1) * 64u) : (u64(ob1) * (ffn >> 1u))) : local0;
+    const u8* gb0 = base0;
+    const u8* gb1 = mat + local1 * TB;
+    bool aln1 = DUAL && has1 && ((reinterpret_cast<u64>(gb1) & 15ull) == 0ull);
+    float acc0[1][4] = {}, acc1[1][4] = {};
+    u32 bbuf = 0u;
+    for (u32 c = 0u; c < chunks; c++) {
+        u32 wslot = DUAL ? 0u : bbuf;
+        trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[wslot]);
+        if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
+        prim::block_sync();
+        if (DUAL && has1) {
+            trellis::blk_load_k2<K2, true>(gb1, tid, aln1, nw);
+            gb1 += sG;
+        } else if (c + 1u < chunks) {
+            gb0 += sG;
+            trellis::blk_load_k2<K2, true>(gb0, tid, aln0, nw);
         }
-        trellis::scale_acc<BOOK, 1u>(acc);
-        dec_down_epilogue(acc, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0, raw,
-                          nr, sm_rids, j, lane, sm.out);
-    } else {
-        uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
-        if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
-        u32 ob1 = ob0 + 1u;
-        u64 local1 = has1 ? (input_side ? (u64(ob1) * 64u) : (u64(ob1) * (ffn >> 1u))) : local0;
-        const u8* gb0 = base0;
-        const u8* gb1 = mat + local1 * TB;
-        bool aln1 = has1 && ((reinterpret_cast<u64>(gb1) & 15ull) == 0ull);
-        float acc0[1][4] = {}, acc1[1][4] = {};
-        u32 bbuf = 0u;
-        for (u32 c = 0u; c < chunks; c++) {
-            trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[0]);
-            if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
-            prim::block_sync();
-            if (has1) {
-                trellis::blk_load_k2<K2, true>(gb1, tid, aln1, nw);
-                gb1 += sG;
-            } else if (c + 1u < chunks) {
-                gb0 += sG;
-                trellis::blk_load_k2<K2, true>(gb0, tid, aln0, nw);
-            }
-            if (c + 1u < chunks && tid < n_v4) {
-                b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
-            }
-            dec_down_mma<K2, BOOK>(sm.k.wtiles[0], sm.k.btab[bbuf], j, lane, !compact, wm, acc0);
+        if (c + 1u < chunks && tid < n_v4) {
+            b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
+        }
+        dec_down_mma<K2, BOOK>(sm.k.wtiles[wslot], sm.k.btab[bbuf], j, lane, !compact, wm, acc0);
+        if constexpr (DUAL) {
             if (has1) {
                 trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[1]);
                 prim::block_sync();
@@ -704,11 +682,13 @@ static __device__ __forceinline__ void dec_down_body(
             } else if (c + 1u < chunks) {
                 prim::block_sync();
             }
-            bbuf ^= 1u;
         }
-        trellis::scale_acc<BOOK, 1u>(acc0);
-        dec_down_epilogue(acc0, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0,
-                          raw, nr, sm_rids, j, lane, sm.out);
+        bbuf ^= 1u;
+    }
+    trellis::scale_acc<BOOK, 1u>(acc0);
+    dec_down_epilogue(acc0, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob0,
+                      raw, nr, sm_rids, j, lane, sm.out);
+    if constexpr (DUAL) {
         if (has1) {
             trellis::scale_acc<BOOK, 1u>(acc1);
             dec_down_epilogue(acc1, down_sv, signs_out, wts, out, out_dim, k_top, flags, slot, ob1,
