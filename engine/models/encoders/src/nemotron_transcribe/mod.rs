@@ -106,24 +106,40 @@ impl AsrConfig {
     }
 
     pub fn dims(&self) -> Vec<Dim> {
-        let hd = self.head_dim();
-        assert!(self.hidden.is_multiple_of(self.heads) && hd.is_multiple_of(4));
-        let mut out = vec![
-            Dim::bounded(FRAMES, self.max_frames),
-            Dim::fixed(SUB_IN, self.subsampling * self.mel_bins),
-            Dim::fixed(Hidden, self.hidden),
-            Dim::fixed(Ffn, self.ffn),
-            Dim::fixed(Heads, self.heads),
-            Dim::fixed(HeadDim, hd),
-            Dim::fixed(Layers, self.layers),
-            Dim::fixed(QKV_DIM, 3 * self.hidden),
-        ];
-        if let Some((r, n)) = rotary_dims(hd, self.rotary_fraction) {
-            out.push(Dim::fixed(ROPE, r));
-            out.push(Dim::fixed(NOPE, n));
-        }
-        out
+        encoder_dims(
+            self.max_frames,
+            [self.hidden, self.ffn, self.heads, self.layers],
+            self.rotary_fraction,
+            &[(SUB_IN, self.subsampling * self.mel_bins)],
+        )
     }
+}
+
+fn encoder_dims(
+    max_frames: u64,
+    [hidden, ffn, heads, layers]: [u64; 4],
+    rotary_fraction: f32,
+    extra: &[(DimName, u64)],
+) -> Vec<Dim> {
+    let hd = hidden / heads;
+    assert!(hidden.is_multiple_of(heads) && hd.is_multiple_of(4));
+    let mut out = vec![
+        Dim::bounded(FRAMES, max_frames),
+        Dim::fixed(Hidden, hidden),
+        Dim::fixed(Ffn, ffn),
+        Dim::fixed(Heads, heads),
+        Dim::fixed(HeadDim, hd),
+        Dim::fixed(Layers, layers),
+        Dim::fixed(QKV_DIM, 3 * hidden),
+    ];
+    for &(name, val) in extra {
+        out.push(Dim::fixed(name, val));
+    }
+    if let Some((r, n)) = rotary_dims(hd, rotary_fraction) {
+        out.push(Dim::fixed(ROPE, r));
+        out.push(Dim::fixed(NOPE, n));
+    }
+    out
 }
 
 /// Streaming speaker cache settings for Sortformer diarization.
@@ -265,26 +281,17 @@ impl DiarConfig {
     }
 
     pub fn dims(&self) -> Vec<Dim> {
-        let hd = self.head_dim();
-        assert!(self.hidden.is_multiple_of(self.heads) && hd.is_multiple_of(4));
-        let mut out = vec![
-            Dim::bounded(FRAMES, self.max_frames),
-            Dim::fixed(Hidden, self.hidden),
-            Dim::fixed(Ffn, self.ffn),
-            Dim::fixed(Heads, self.heads),
-            Dim::fixed(HeadDim, hd),
-            Dim::fixed(Layers, self.layers),
-            Dim::fixed(QKV_DIM, 3 * self.hidden),
-            Dim::fixed(HEAD_HID, self.head_hidden),
-            Dim::fixed(SUBPIXEL_IN, 3 * self.head_hidden),
-            Dim::fixed(SUBPIXEL_OUT, self.subsampling * self.head_hidden),
-            Dim::fixed(SPEAKERS, self.num_speakers),
-        ];
-        if let Some((r, n)) = rotary_dims(hd, self.rotary_fraction) {
-            out.push(Dim::fixed(ROPE, r));
-            out.push(Dim::fixed(NOPE, n));
-        }
-        out
+        encoder_dims(
+            self.max_frames,
+            [self.hidden, self.ffn, self.heads, self.layers],
+            self.rotary_fraction,
+            &[
+                (HEAD_HID, self.head_hidden),
+                (SUBPIXEL_IN, 3 * self.head_hidden),
+                (SUBPIXEL_OUT, self.subsampling * self.head_hidden),
+                (SPEAKERS, self.num_speakers),
+            ],
+        )
     }
 }
 
@@ -447,24 +454,15 @@ impl CtcConfig {
     }
 
     pub fn dims(&self) -> Vec<Dim> {
-        let hd = self.head_dim();
-        assert!(self.hidden.is_multiple_of(self.heads) && hd.is_multiple_of(4));
-        let mut out = vec![
-            Dim::bounded(FRAMES, self.max_frames),
-            Dim::fixed(Hidden, self.hidden),
-            Dim::fixed(Ffn, self.ffn),
-            Dim::fixed(Heads, self.heads),
-            Dim::fixed(HeadDim, hd),
-            Dim::fixed(Layers, self.layers),
-            Dim::fixed(QKV_DIM, 3 * self.hidden),
-            Dim::fixed(UP_DIM, self.upsample * self.hidden),
-            Dim::fixed(CTC_VOCAB, self.vocab),
-        ];
-        if let Some((r, n)) = rotary_dims(hd, self.rotary_fraction) {
-            out.push(Dim::fixed(ROPE, r));
-            out.push(Dim::fixed(NOPE, n));
-        }
-        out
+        encoder_dims(
+            self.max_frames,
+            [self.hidden, self.ffn, self.heads, self.layers],
+            self.rotary_fraction,
+            &[
+                (UP_DIM, self.upsample * self.hidden),
+                (CTC_VOCAB, self.vocab),
+            ],
+        )
     }
 }
 

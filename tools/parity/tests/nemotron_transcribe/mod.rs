@@ -8,86 +8,55 @@ use tessera_parity::{Spec, suite};
 use tessera_trace::Composite::{Attention, Mlp};
 use tessera_trace::{Graph, Linear};
 
+fn base() -> Graph {
+    proj_program::<Linear>(&ProjConfig::release(600))
+}
+
+const BASE: Spec = Spec {
+    name: "nemotron_transcribe_proj",
+    release: base,
+    parameters: 3_445_904,
+    regions: &[],
+    stepper: None,
+    small: None,
+    files: &[],
+    golden: None,
+};
+
+suite!(BASE);
+
 mod asr {
     use super::*;
-
-    fn release() -> Graph {
-        asr_program::<Linear>(&AsrConfig::release(600))
-    }
-
     const SPEC: Spec = Spec {
         name: "nemotron_transcribe_asr",
-        release,
+        release: || asr_program::<Linear>(&AsrConfig::release(600)),
         parameters: 630_887_424,
         regions: &[(Attention, 32), (Mlp, 32)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..BASE
     };
-
     suite!(SPEC);
 }
 
 mod diar {
     use super::*;
-
-    fn release() -> Graph {
-        diar_program::<Linear>(&DiarConfig::release(600))
-    }
-
     const SPEC: Spec = Spec {
         name: "nemotron_transcribe_diar",
-        release,
+        release: || diar_program::<Linear>(&DiarConfig::release(600)),
         parameters: 98_701_704,
         regions: &[(Attention, 31), (Mlp, 31)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..BASE
     };
-
-    suite!(SPEC);
-}
-
-mod proj {
-    use super::*;
-
-    fn release() -> Graph {
-        proj_program::<Linear>(&ProjConfig::release(600))
-    }
-
-    const SPEC: Spec = Spec {
-        name: "nemotron_transcribe_proj",
-        release,
-        parameters: 3_445_904,
-        regions: &[],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
-    };
-
     suite!(SPEC);
 }
 
 mod ctc {
     use super::*;
-
-    fn release() -> Graph {
-        ctc_program::<Linear>(&CtcConfig::release(600))
-    }
-
     const SPEC: Spec = Spec {
         name: "nemotron_transcribe_ctc",
-        release,
+        release: || ctc_program::<Linear>(&CtcConfig::release(600)),
         parameters: 50_252_983,
         regions: &[(Attention, 2), (Mlp, 2)],
-        stepper: None,
-        small: None,
-        files: &[],
-        golden: None,
+        ..BASE
     };
-
     suite!(SPEC);
 }
