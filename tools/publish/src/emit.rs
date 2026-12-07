@@ -210,6 +210,11 @@ fn emit_group(
     emit_lint(meta, out, group, dir)
 }
 
+/// Whether `dir` is the root of a workspace package, which emits its own files.
+fn is_package(meta: &Meta, dir: &Path) -> bool {
+    meta.packages.iter().any(|p| p.dir() == dir)
+}
+
 fn emit_regular(
     meta: &Meta,
     out: &Out,
@@ -246,7 +251,7 @@ fn emit_regular(
                 .unwrap_or_default();
             let top = d == from;
             if path.is_dir() {
-                if !(top && SKIP.contains(&name)) {
+                if !(top && SKIP.contains(&name)) && !is_package(meta, &path) {
                     todo.push(path);
                 }
                 continue;
@@ -349,7 +354,7 @@ fn emit_lint(
                 .unwrap_or_default();
             let top = d == from;
             if path.is_dir() {
-                if top && (name == "target" || name == "benches") {
+                if top && (name == "target" || name == "benches") || is_package(meta, &path) {
                     continue;
                 }
                 let extra = in_extra || (top && (name == "tests" || name == "examples"));
