@@ -80,6 +80,34 @@ fn rocm_delta_selection() {
     }
 }
 
+fn delta_ab(
+    m: &Model,
+    g: &tessera_trace::Tensor,
+    b: &tessera_trace::Tensor,
+    heads: u64,
+    fuse: bool,
+) -> (tessera_trace::Tensor, tessera_trace::Tensor) {
+    if !fuse {
+        return (g.clone(), b.clone());
+    }
+    let bias = Vector::declare(
+        m,
+        &mut vec![PathSeg::Field("dt_bias".into())],
+        &[heads.into()],
+    );
+    let alog = Vector::declare(
+        m,
+        &mut vec![PathSeg::Field("a_log".into())],
+        &[heads.into()],
+    );
+    let d = g
+        .add_vector(&bias)
+        .act(Act::Softplus)
+        .mul(&alog.stored().act(Act::Exp))
+        .scale(-1.0);
+    (d, b.act(Act::Sigmoid))
+}
+
 fn build_delta(
     [seqs, max_rows, heads, kv, dk]: [u64; 5],
     vec_decay: bool,
@@ -142,26 +170,7 @@ fn build_delta(
             &mut vec![PathSeg::Field("norm".into())],
             &[128u64.into()],
         );
-        let (decay, rate) = if fuse_ab {
-            let bias = Vector::declare(
-                &m,
-                &mut vec![PathSeg::Field("dt_bias".into())],
-                &[heads.into()],
-            );
-            let alog = Vector::declare(
-                &m,
-                &mut vec![PathSeg::Field("a_log".into())],
-                &[heads.into()],
-            );
-            let d = g
-                .add_vector(&bias)
-                .act(Act::Softplus)
-                .mul(&alog.stored().act(Act::Exp))
-                .scale(-1.0);
-            (d, b.act(Act::Sigmoid))
-        } else {
-            (g, b)
-        };
+        let (decay, rate) = delta_ab(&m, &g, &b, heads, fuse_ab);
         m.delta_rows(0.125, &kept, [&q, &k, &v], [&decay, &rate], [&slots, &pos])
             .rms_norm(&w, 1e-6)
             .mul(&z.act(act))
@@ -883,27 +892,7 @@ fn build_delta_conv(act: Act, fuse_ab: bool) -> Graph {
         DType::F32,
     ));
     let w = Norm::declare(&m, &mut vec![PathSeg::Field("norm".into())], &[d.into()]);
-    let (decay, rate) = if fuse_ab {
-        let bias = Vector::declare(
-            &m,
-            &mut vec![PathSeg::Field("dt_bias".into())],
-            &[heads.into()],
-        );
-        let alog = Vector::declare(
-            &m,
-            &mut vec![PathSeg::Field("a_log".into())],
-            &[heads.into()],
-        );
-        (
-            g.add_vector(&bias)
-                .act(Act::Softplus)
-                .mul(&alog.stored().act(Act::Exp))
-                .scale(-1.0),
-            b.act(Act::Sigmoid),
-        )
-    } else {
-        (g, b)
-    };
+    let (decay, rate) = delta_ab(&m, &g, &b, heads, fuse_ab);
     let out = m
         .delta_rows(0.125, &kept, [&q, &k, &v], [&decay, &rate], [&slots, &pos])
         .rms_norm(&w, 1e-6)
