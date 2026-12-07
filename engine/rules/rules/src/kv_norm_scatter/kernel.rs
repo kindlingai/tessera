@@ -116,7 +116,8 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                 for c in 0u32..CHUNKS {
                     let cc = if c == 0u32 { col } else { col2 };
                     if cc < head_width {
-                        out.store4(v_out_at + cc as u64, v_in.load4(v_in_at + cc as u64));
+                        let vv = v_in.load4(v_in_at + cc as u64);
+                        out.store4(v_out_at + cc as u64, vv);
                     }
                 }
                 return;
