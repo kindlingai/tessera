@@ -447,6 +447,22 @@ static inline void gi_mma_score_tile(
     }
 }
 
+struct GiBatchCfg {
+    uint m0;
+    uint nm;
+    uint max_groups;
+    uint ratio;
+    uint heads;
+    uint dim;
+    uint group_topk;
+    uint cand_topk;
+    uint tile_groups;
+    uint kept_param;
+    uint page_shift;
+    uint page_mask;
+    uint flags;
+};
+
 static inline void gi_score_mma_body(
     device const uchar *q,
     device const uchar *hw,
@@ -455,52 +471,42 @@ static inline void gi_score_mma_body(
     device const uint *positions,
     device float *scores,
     device const uint *page_table,
-    uint m0,
-    uint nm,
-    uint max_groups,
-    uint ratio,
-    uint heads,
-    uint group_topk,
-    uint tile_groups,
-    uint kept_param,
-    uint page_shift,
-    uint page_mask,
-    uint flags,
+    GiBatchCfg c,
     uint3 tg,
     uint tid,
     threadgroup GiMmaSmem &sm) {
-    uint kept_mode = flags & 3u;
-    uint q_fmt = (flags >> 2u) & 3u;
-    uint hw_fmt = (flags >> 4u) & 3u;
-    uint g_fmt = (flags >> 6u) & 3u;
+    uint kept_mode = c.flags & 3u;
+    uint q_fmt = (c.flags >> 2u) & 3u;
+    uint hw_fmt = (c.flags >> 4u) & 3u;
+    uint g_fmt = (c.flags >> 6u) & 3u;
 
     uint r0 = tg.y * 2u;
-    uint j_begin = tg.x * tile_groups;
-    uint j_end = min(j_begin + tile_groups, max_groups);
-    if (r0 >= nm || j_begin >= j_end) return;
+    uint j_begin = tg.x * c.tile_groups;
+    uint j_end = min(j_begin + c.tile_groups, c.max_groups);
+    if (r0 >= c.nm || j_begin >= j_end) return;
 
-    uint nr = min(nm - r0, 2u);
-    uint m_a = m0 + r0;
-    uint cg_a = min(positions[m_a] / ratio, max_groups);
-    uint comp_a = (cg_a >= group_topk) ? cg_a : 0u;
+    uint nr = min(c.nm - r0, 2u);
+    uint m_a = c.m0 + r0;
+    uint cg_a = min(positions[m_a] / c.ratio, c.max_groups);
+    uint comp_a = (cg_a >= c.group_topk) ? cg_a : 0u;
     uint slot_a = slots[m_a];
     uint comp_b = 0u;
     uint slot_b = slot_a;
     if (nr > 1u) {
         uint m_b = m_a + 1u;
-        uint cg_b = min(positions[m_b] / ratio, max_groups);
-        comp_b = (cg_b >= group_topk) ? cg_b : 0u;
+        uint cg_b = min(positions[m_b] / c.ratio, c.max_groups);
+        comp_b = (cg_b >= c.group_topk) ? cg_b : 0u;
         slot_b = slots[m_b];
     }
     uint max_comp = max(comp_a, comp_b);
-    if (max_comp < group_topk || j_begin >= max_comp) return;
+    if (max_comp < c.group_topk || j_begin >= max_comp) return;
 
     uint simd = tid >> 5u;
     uint lane = tid & 31u;
     uint tile_row = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
     uint tile_col = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
 
-    bool shared_k = (nr == 2u && slot_a == slot_b && comp_a >= group_topk && comp_b >= group_topk);
+    bool shared_k = (nr == 2u && slot_a == slot_b && comp_a >= c.group_topk && comp_b >= c.group_topk);
     if (shared_k) {
         uint j_lim = min(max_comp, j_end);
         threadgroup half *q0 = sm.qk;
@@ -510,25 +516,25 @@ static inline void gi_score_mma_body(
         uint kh = simd & 1u;
         uint my_comp = (ri == 0u) ? comp_a : comp_b;
         uint my_lm = r0 + ri;
-        for (uint hc = 0u; hc < heads; hc += 16u) {
+        for (uint hc = 0u; hc < c.heads; hc += 16u) {
             if (tid < 32u) {
                 uint ridx = tid >> 4u;
                 uint h = tid & 15u;
-                sm.w[tid] = gi_load_f(hw, ulong(m_a + ridx) * heads + hc + h, hw_fmt);
+                sm.w[tid] = gi_load_f(hw, ulong(m_a + ridx) * c.heads + hc + h, hw_fmt);
             }
             for (uint idx = tid; idx < 1024u; idx += GI_SCORE_THREADS) {
                 uint ridx = idx >> 9u;
                 uint rem = idx & 511u;
                 uint h = rem >> 5u;
                 uint q4 = rem & 31u;
-                ulong qoff = (ulong(m_a + ridx) * heads + hc + h) * 128ull + ulong(q4) * 4ull;
+                ulong qoff = (ulong(m_a + ridx) * c.heads + hc + h) * 128ull + ulong(q4) * 4ull;
                 *(threadgroup half4 *)(sm.qk + (ridx * 16u + h) * GI_STRIDE + q4 * 4u) =
                     gi_load4_h4(q, qoff, q_fmt);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint j0 = j_begin; j0 < j_lim; j0 += 16u) {
                 gi_load_k_tile(
-                    grp, k_s, slot_a, ratio, kept_mode, kept_param, page_shift, page_mask,
+                    grp, k_s, slot_a, c.ratio, kept_mode, c.kept_param, c.page_shift, c.page_mask,
                     page_table, j0, j_lim, 16u, tid, g_fmt);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 uint gj = j0 + kh * 8u;
@@ -536,7 +542,7 @@ static inline void gi_score_mma_body(
                 if (gj < lim) {
                     gi_mma_score_tile(
                         (ri == 0u) ? q0 : q1, k_s + kh * 8u * GI_STRIDE, sm.w + ri * 16u, scores,
-                        ulong(my_lm) * max_groups, gj, lim, tile_row, tile_col, hc > 0u);
+                        ulong(my_lm) * c.max_groups, gj, lim, tile_row, tile_col, hc > 0u);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -548,32 +554,32 @@ static inline void gi_score_mma_body(
     threadgroup half *k_s = sm.qk + 16u * GI_STRIDE;
     for (uint pass = 0u; pass < nr; pass++) {
         uint comp = (pass == 0u) ? comp_a : comp_b;
-        if (comp < group_topk || j_begin >= comp) continue;
+        if (comp < c.group_topk || j_begin >= comp) continue;
         uint m = m_a + pass;
         uint lm = r0 + pass;
         uint slot = (pass == 0u) ? slot_a : slot_b;
         uint j_lim = min(comp, j_end);
-        for (uint hc = 0u; hc < heads; hc += 16u) {
+        for (uint hc = 0u; hc < c.heads; hc += 16u) {
             if (tid < 16u) {
-                sm.w[tid] = gi_load_f(hw, ulong(m) * heads + hc + tid, hw_fmt);
+                sm.w[tid] = gi_load_f(hw, ulong(m) * c.heads + hc + tid, hw_fmt);
             }
             for (uint idx = tid; idx < 512u; idx += GI_SCORE_THREADS) {
                 uint h = idx >> 5u;
                 uint q4 = idx & 31u;
-                ulong qoff = (ulong(m) * heads + hc + h) * 128ull + ulong(q4) * 4ull;
+                ulong qoff = (ulong(m) * c.heads + hc + h) * 128ull + ulong(q4) * 4ull;
                 *(threadgroup half4 *)(q_s + h * GI_STRIDE + q4 * 4u) =
                     gi_load4_h4(q, qoff, q_fmt);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint j0 = j_begin; j0 < j_lim; j0 += 32u) {
                 gi_load_k_tile(
-                    grp, k_s, slot, ratio, kept_mode, kept_param, page_shift, page_mask,
+                    grp, k_s, slot, c.ratio, kept_mode, c.kept_param, c.page_shift, c.page_mask,
                     page_table, j0, j_lim, 32u, tid, g_fmt);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 uint gj = j0 + simd * 8u;
                 if (gj < j_lim) {
                     gi_mma_score_tile(
-                        q_s, k_s + simd * 8u * GI_STRIDE, sm.w, scores, ulong(lm) * max_groups, gj,
+                        q_s, k_s + simd * 8u * GI_STRIDE, sm.w, scores, ulong(lm) * c.max_groups, gj,
                         j_lim, tile_row, tile_col, hc > 0u);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -590,47 +596,37 @@ static inline void gi_score_gen_body(
     device const uint *positions,
     device float *scores,
     device const uint *page_table,
-    uint m0,
-    uint nm,
-    uint max_groups,
-    uint ratio,
-    uint heads,
-    uint dim,
-    uint group_topk,
-    uint kept_param,
-    uint page_shift,
-    uint page_mask,
-    uint flags,
+    GiBatchCfg c,
     uint3 tg,
     uint tid) {
     uint lm = tg.y;
-    if (lm >= nm) return;
-    uint m = m0 + lm;
-    uint cur_g = positions[m] / ratio;
-    uint complete = min(cur_g, max_groups);
-    if (complete < group_topk) return;
+    if (lm >= c.nm) return;
+    uint m = c.m0 + lm;
+    uint cur_g = positions[m] / c.ratio;
+    uint complete = min(cur_g, c.max_groups);
+    if (complete < c.group_topk) return;
     uint g = tg.x * GI_SCORE_THREADS + tid;
     if (g >= complete) return;
-    uint kept_mode = flags & 3u;
-    uint q_fmt = (flags >> 2u) & 3u;
-    uint hw_fmt = (flags >> 4u) & 3u;
-    uint g_fmt = (flags >> 6u) & 3u;
+    uint kept_mode = c.flags & 3u;
+    uint q_fmt = (c.flags >> 2u) & 3u;
+    uint hw_fmt = (c.flags >> 4u) & 3u;
+    uint g_fmt = (c.flags >> 6u) & 3u;
     uint slot = slots[m];
-    uint row_w = dim / ratio;
-    uint krow = kv_kept_row(slot, g * ratio, kept_mode, kept_param, page_shift, page_mask, page_table);
+    uint row_w = c.dim / c.ratio;
+    uint krow = kv_kept_row(slot, g * c.ratio, kept_mode, c.kept_param, c.page_shift, c.page_mask, page_table);
     ulong goff = ulong(krow) * ulong(row_w);
-    ulong qbase = ulong(m) * ulong(heads) * ulong(dim);
-    ulong hwbase = ulong(m) * ulong(heads);
+    ulong qbase = ulong(m) * ulong(c.heads) * ulong(c.dim);
+    ulong hwbase = ulong(m) * ulong(c.heads);
     float total = 0.0f;
-    for (uint h = 0u; h < heads; h++) {
-        ulong qh = qbase + ulong(h) * ulong(dim);
+    for (uint h = 0u; h < c.heads; h++) {
+        ulong qh = qbase + ulong(h) * ulong(c.dim);
         float dot = 0.0f;
-        for (uint d = 0u; d < dim; d++) {
+        for (uint d = 0u; d < c.dim; d++) {
             dot += gi_load_f(q, qh + d, q_fmt) * gi_load_f(grp, goff + d, g_fmt);
         }
         if (dot > 0.0f) total += gi_load_f(hw, hwbase + h, hw_fmt) * dot;
     }
-    scores[ulong(lm) * max_groups + g] = total;
+    scores[ulong(lm) * c.max_groups + g] = total;
 }
 
 static inline void gi_topk_body(
@@ -766,14 +762,14 @@ kernel void gi_batch_metal(
         GiMmaSmem mma;
         GiTopkSmem topk;
     } sm;
+    GiBatchCfg cfg = {
+        m0, nm, max_groups, ratio, heads, dim, group_topk, cand_topk,
+        tile_groups, kept_param, page_shift, page_mask, flags
+    };
     if (mode == 0u) {
-        gi_score_mma_body(
-            q, hw, grp, slots, positions, scores, page_table, m0, nm, max_groups, ratio, heads,
-            group_topk, tile_groups, kept_param, page_shift, page_mask, flags, tg, tid, sm.mma);
+        gi_score_mma_body(q, hw, grp, slots, positions, scores, page_table, cfg, tg, tid, sm.mma);
     } else if (mode == 1u) {
-        gi_score_gen_body(
-            q, hw, grp, slots, positions, scores, page_table, m0, nm, max_groups, ratio, heads,
-            dim, group_topk, kept_param, page_shift, page_mask, flags, tg, tid);
+        gi_score_gen_body(q, hw, grp, slots, positions, scores, page_table, cfg, tg, tid);
     } else {
         gi_topk_body(
             scores, positions, out, m0, nm, max_groups, ratio, group_topk, cand_topk, tg, tid,
