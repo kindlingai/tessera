@@ -3414,6 +3414,7 @@ dependencies = [
  "serde_json",
  "tessera-engine",
  "tessera-engine-hooks",
+ "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
