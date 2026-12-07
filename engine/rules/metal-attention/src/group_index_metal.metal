@@ -535,58 +535,37 @@ static inline void gi_score_mma_body(
     uint tile_col = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
 
     bool shared_k = (nr == 2u && slot_a == slot_b && comp_a >= c.group_topk && comp_b >= c.group_topk);
-    if (shared_k) {
-        uint j_lim = min(max_comp, j_end);
-        threadgroup half *q0 = sm.qk;
-        threadgroup half *q1 = sm.qk + 16u * GI_STRIDE;
-        threadgroup half *k_s = sm.qk + 32u * GI_STRIDE;
-        uint ri = simd >> 1u;
-        uint kh = simd & 1u;
-        uint my_comp = (ri == 0u) ? comp_a : comp_b;
-        uint my_lm = r0 + ri;
-        for (uint hc = 0u; hc < c.heads; hc += 16u) {
-            gi_load_qw_tile(q, hw, sm.qk, sm.w, m_a, 2u, hc, c.heads, q_fmt, hw_fmt, tid);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint j0 = j_begin; j0 < j_lim; j0 += 16u) {
-                gi_load_k_tile(
-                    grp, k_s, slot_a, c.ratio, kept_mode, c.kept_param, c.page_shift, c.page_mask,
-                    page_table, j0, j_lim, 16u, tid, g_fmt);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                uint gj = j0 + kh * 8u;
-                uint lim = min(my_comp, j_end);
-                if (gj < lim) {
-                    gi_mma_score_tile(
-                        (ri == 0u) ? q0 : q1, k_s + kh * 8u * GI_STRIDE, sm.w + ri * 16u, scores,
-                        ulong(my_lm) * c.max_groups, gj, lim, tile_row, tile_col, hc > 0u);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-        return;
-    }
+    uint passes = shared_k ? 1u : nr;
+    uint n_rows = shared_k ? 2u : 1u;
+    uint bk = shared_k ? 16u : 32u;
+    threadgroup half *k_s = sm.qk + (n_rows * 16u) * GI_STRIDE;
 
-    threadgroup half *q_s = sm.qk;
-    threadgroup half *k_s = sm.qk + 16u * GI_STRIDE;
-    for (uint pass = 0u; pass < nr; pass++) {
-        uint comp = (pass == 0u) ? comp_a : comp_b;
+    for (uint pass = 0u; pass < passes; pass++) {
+        uint comp = shared_k ? max_comp : ((pass == 0u) ? comp_a : comp_b);
         if (comp < c.group_topk || j_begin >= comp) continue;
-        uint m = m_a + pass;
-        uint lm = r0 + pass;
-        uint slot = (pass == 0u) ? slot_a : slot_b;
+        uint m_base = m_a + pass;
+        uint slot = shared_k ? slot_a : ((pass == 0u) ? slot_a : slot_b);
         uint j_lim = min(comp, j_end);
+        uint ri = shared_k ? (simd >> 1u) : 0u;
+        uint k_sub = shared_k ? (simd & 1u) : simd;
+        uint my_comp = shared_k ? ((ri == 0u) ? comp_a : comp_b) : comp;
+        uint my_lm = r0 + (shared_k ? ri : pass);
+        uint my_lim = min(my_comp, j_end);
+        threadgroup half *my_q = sm.qk + (ri * 16u) * GI_STRIDE;
+        threadgroup float *my_w = sm.w + ri * 16u;
         for (uint hc = 0u; hc < c.heads; hc += 16u) {
-            gi_load_qw_tile(q, hw, q_s, sm.w, m, 1u, hc, c.heads, q_fmt, hw_fmt, tid);
+            gi_load_qw_tile(q, hw, sm.qk, sm.w, m_base, n_rows, hc, c.heads, q_fmt, hw_fmt, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint j0 = j_begin; j0 < j_lim; j0 += 32u) {
+            for (uint j0 = j_begin; j0 < j_lim; j0 += bk) {
                 gi_load_k_tile(
                     grp, k_s, slot, c.ratio, kept_mode, c.kept_param, c.page_shift, c.page_mask,
-                    page_table, j0, j_lim, 32u, tid, g_fmt);
+                    page_table, j0, j_lim, bk, tid, g_fmt);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                uint gj = j0 + simd * 8u;
-                if (gj < j_lim) {
+                uint gj = j0 + k_sub * 8u;
+                if (gj < my_lim) {
                     gi_mma_score_tile(
-                        q_s, k_s + simd * 8u * GI_STRIDE, sm.w, scores, ulong(lm) * c.max_groups, gj,
-                        j_lim, tile_row, tile_col, hc > 0u);
+                        my_q, k_s + k_sub * 8u * GI_STRIDE, my_w, scores,
+                        ulong(my_lm) * c.max_groups, gj, my_lim, tile_row, tile_col, hc > 0u);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
