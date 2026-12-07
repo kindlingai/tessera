@@ -277,13 +277,7 @@ fn needs_swap(s: &Slice) -> Option<Swap> {
     }
 }
 
-pub(crate) fn swap_bytes(
-    raw: &[u8],
-    outer: usize,
-    rows: usize,
-    cols: usize,
-    elem: usize,
-) -> Vec<u8> {
+fn swap_bytes(raw: &[u8], outer: usize, rows: usize, cols: usize, elem: usize) -> Vec<u8> {
     let mat = rows * cols * elem;
     let mut out = vec![0u8; outer * mat];
     for e in 0..outer {
@@ -300,7 +294,7 @@ pub(crate) fn swap_bytes(
     out
 }
 
-pub(crate) fn swap_floats(raw: &[f32], outer: usize, rows: usize, cols: usize) -> Vec<f32> {
+fn swap_floats(raw: &[f32], outer: usize, rows: usize, cols: usize) -> Vec<f32> {
     let mat = rows * cols;
     let mut out = vec![0.0f32; outer * mat];
     for e in 0..outer {
@@ -315,11 +309,7 @@ pub(crate) fn swap_floats(raw: &[f32], outer: usize, rows: usize, cols: usize) -
     out
 }
 
-pub(crate) fn check_range(
-    name: &str,
-    (first, count): (usize, usize),
-    limit: usize,
-) -> Read<(usize, usize)> {
+fn check_range(name: &str, (first, count): (usize, usize), limit: usize) -> Read<(usize, usize)> {
     let ok = first.checked_add(count).is_some_and(|end| end <= limit);
     if !ok {
         return Err(CpError::Format(format!(
@@ -338,6 +328,29 @@ pub(crate) struct ErgoOffer {
 }
 
 impl ErgoOffer {
+    /// Wraps `inner`, transposing every slice for which `pick` returns `Some`.
+    pub(crate) fn swapping(inner: Box<dyn Offer>, pick: impl Fn(&Slice) -> Option<Swap>) -> Self {
+        let mut slices = Vec::new();
+        let mut swaps = HashMap::new();
+        for mut s in inner.slices() {
+            if let Some(sw) = pick(&s) {
+                s.shape = if sw.outer > 1 {
+                    vec![sw.outer, sw.cols, sw.rows]
+                } else {
+                    vec![sw.cols, sw.rows]
+                };
+                swaps.insert(s.name.clone(), sw);
+            }
+            slices.push(s);
+        }
+        Self {
+            inner,
+            slices,
+            qkv: HashMap::new(),
+            swaps,
+        }
+    }
+
     pub(crate) fn new(inner: Box<dyn Offer>, c: &Config) -> Self {
         let q = (c.stack.heads * c.stack.head_dim) as usize;
         let kv = (c.kv_heads * c.stack.head_dim) as usize;

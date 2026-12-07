@@ -3,23 +3,21 @@
 #[cfg(test)]
 mod nemotron_h_test;
 
-use super::ergo::{Swap, check_range, plain_elem, swap_bytes, swap_floats};
-use std::collections::{HashMap, HashSet};
+use super::ergo::{ErgoOffer, Swap, plain_elem};
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
-use std::sync::Arc;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys, push_rules, streamed};
 use tessera_bundle_core::names::{Rule, has_rotated_experts};
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
-use tessera_checkpoint::{Error as CpError, Offer, Slice};
+use tessera_checkpoint::{Offer, Slice};
+use tessera_engine::PleConfig;
 use tessera_engine::nemotron_h::{
     BlockKind, Config, program, program_rotated, stepper, stepper_host_embed, stepper_rotated,
     stepper_rotated_host_embed,
 };
-use tessera_engine::{Filed, PleConfig};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-type Read<T> = std::result::Result<T, CpError>;
 
 tessera_bundle_core::arch!(
     "nemotron_h",
@@ -45,9 +43,12 @@ fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
     parse_keys(json, |keys| Config::read(keys, seqs, context))
 }
 
+pub(crate) fn wrap_offer(inner: Box<dyn Offer>) -> Box<dyn Offer> {
+    Box::new(ErgoOffer::swapping(inner, needs_swap))
+}
+
 fn open(dir: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>> {
-    let inner = tessera_bundle_core::offer(dir, manifest)?;
-    Ok(Box::new(NemotronOffer::new(inner)))
+    Ok(wrap_offer(tessera_bundle_core::offer(dir, manifest)?))
 }
 
 fn load_ple(ask: &Ask, cfg: &Config) -> Result<Option<PleConfig>> {
@@ -290,141 +291,4 @@ fn needs_swap(s: &Slice) -> Option<Swap> {
         cols,
         elem,
     })
-}
-
-/// Adapts Nemotron-H checkpoints by transposing `(E, in, out)` experts.
-pub(crate) struct NemotronOffer {
-    inner: Box<dyn Offer>,
-    slices: Vec<Slice>,
-    swaps: HashMap<String, Swap>,
-}
-
-impl NemotronOffer {
-    pub(crate) fn new(inner: Box<dyn Offer>) -> Self {
-        let mut slices = Vec::new();
-        let mut swaps = HashMap::new();
-        for mut s in inner.slices() {
-            if let Some(sw) = needs_swap(&s) {
-                s.shape = vec![sw.outer, sw.cols, sw.rows];
-                swaps.insert(s.name.clone(), sw);
-            }
-            slices.push(s);
-        }
-        Self {
-            inner,
-            slices,
-            swaps,
-        }
-    }
-
-    fn read_swapped(&self, name: &str, sw: Swap, rows: Option<(usize, usize)>) -> Read<Vec<u8>> {
-        let (first, count) = match rows {
-            Some(r) => check_range(name, r, sw.outer)?,
-            None => (0, sw.outer),
-        };
-        let raw = match rows {
-            Some(_) => match self.inner.packed_rows(name, (first, count)) {
-                Ok(b) => b,
-                Err(CpError::DType(_)) => {
-                    let all = self.inner.packed(name)?;
-                    let mat = sw.rows * sw.cols * sw.elem;
-                    all[first * mat..(first + count) * mat].to_vec()
-                }
-                Err(e) => return Err(e),
-            },
-            None => self.inner.packed(name)?,
-        };
-        Ok(swap_bytes(&raw, count, sw.rows, sw.cols, sw.elem))
-    }
-}
-
-impl Offer for NemotronOffer {
-    fn slices(&self) -> Vec<Slice> {
-        self.slices.clone()
-    }
-
-    fn floats(&self, name: &str) -> Read<Vec<f32>> {
-        let v = self.inner.floats(name)?;
-        Ok(match self.swaps.get(name) {
-            Some(&sw) => swap_floats(&v, sw.outer, sw.rows, sw.cols),
-            None => v,
-        })
-    }
-
-    fn float_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<f32>> {
-        if self.swaps.contains_key(name) {
-            return Err(CpError::DType(format!("{name} needs full transpose")));
-        }
-        self.inner.float_rows(name, rows)
-    }
-
-    fn packed(&self, name: &str) -> Read<Vec<u8>> {
-        match self.swaps.get(name) {
-            Some(&sw) => self.read_swapped(name, sw, None),
-            None => self.inner.packed(name),
-        }
-    }
-
-    fn i64s(&self, name: &str) -> Read<Vec<i64>> {
-        self.inner.i64s(name)
-    }
-
-    fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
-        if self.swaps.contains_key(name) {
-            return None;
-        }
-        self.inner.filed(name)
-    }
-
-    fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
-        match self.swaps.get(name) {
-            Some(&sw) => self.read_swapped(name, sw, Some(rows)),
-            None => self.inner.packed_rows(name, rows),
-        }
-    }
-
-    fn packed_share(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
-        match self.swaps.get(name) {
-            Some(&sw) => self.read_swapped(name, sw, Some(rows)),
-            None => self.inner.packed_share(name, rows),
-        }
-    }
-
-    fn packed_axis(&self, name: &str, axis: u32, range: (usize, usize)) -> Read<Vec<u8>> {
-        if axis == 0 {
-            return self.packed_share(name, range);
-        }
-        if self.swaps.contains_key(name) {
-            return self.packed(name);
-        }
-        self.inner.packed_axis(name, axis, range)
-    }
-
-    fn packed_axes(
-        &self,
-        name: &str,
-        axis0: (usize, usize),
-        inner: (u32, usize, usize),
-    ) -> Read<Vec<u8>> {
-        if self.swaps.contains_key(name) {
-            return self.packed(name);
-        }
-        self.inner.packed_axes(name, axis0, inner)
-    }
-
-    fn max_readers(&self) -> usize {
-        self.inner.max_readers()
-    }
-
-    fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
-        self.inner.mixed_widths(name)
-    }
-
-    fn notes(&self) -> Vec<String> {
-        self.inner.notes()
-    }
-
-    fn origin(&self) -> Option<String> {
-        self.inner.origin()
-    }
 }
