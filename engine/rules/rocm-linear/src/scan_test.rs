@@ -6,11 +6,12 @@ use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::{Device, Knobs, PEEK, Settings, Shape, Source, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::{Device, Knobs, PEEK, Pins, Settings, Shape, Source, Weight, lower};
 use tessera_run::open;
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, unit_keys};
-use tessera_trace::{EntryKind, Model, Port, TensorType};
+use tessera_trace::{EntryKind, Model, Norm, PathSeg, Port, TensorType, Weights};
 
 fn draw_f32(shape: Vec<usize>, scale: f32, bias: f32, rng: &mut Noise) -> Tensor {
     let n: usize = shape.iter().product();
@@ -663,4 +664,115 @@ fn rocm_conv_knobs() {
     assert!(!rep.knobs.iter().any(|k| {
         k.kernel == "rocm_conv_rows" && k.name == "warps" && k.chosen && k.value == Some(8)
     }));
+}
+
+fn delta_ng_graph(act: Act) -> Graph {
+    let m = Model::new(vec![Dim::fixed(Seqs, 4), Dim::bounded(Rows, 64)]);
+    let r = DimExpr::from(Rows);
+    let f = |s: &[u64]| {
+        let mut d = vec![r.clone()];
+        d.extend(s.iter().copied().map(DimExpr::Const));
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new(d, DType::F32),
+        }
+    };
+    let ids = TensorType::new(vec![r.clone()], DType::U32);
+    let [q, k, v, g, b, z, slots, pos] = m.entry(
+        EntryKind::Step,
+        [
+            f(&[4, 128]),
+            f(&[4, 128]),
+            f(&[8, 128]),
+            f(&[8]),
+            f(&[8]),
+            f(&[8, 128]),
+            Port {
+                role: Role::Slots,
+                ty: ids.clone(),
+            },
+            Port {
+                role: Role::Positions,
+                ty: ids,
+            },
+        ],
+    );
+    let kept = m.kept(TensorType::new(
+        vec![
+            DimExpr::from(Seqs),
+            DimExpr::Const(8),
+            DimExpr::Const(128),
+            DimExpr::Const(128),
+        ],
+        DType::F32,
+    ));
+    let w = Norm::declare(
+        &m,
+        &mut vec![PathSeg::Field("norm".into())],
+        &[128u64.into()],
+    );
+    let out = m
+        .delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos])
+        .rms_norm(&w, 1e-6)
+        .mul(&z.act(act));
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn rocm_delta_ng_parity() {
+    let rdna = rdna3_platform();
+    let gpu = rocm_gpu_setup();
+    let mut rng = Noise(77);
+    for (act, w_form) in [(Act::Silu, BF16_FORM), (Act::Sigmoid, F32_FORM)] {
+        let g = delta_ng_graph(act);
+        let pins = Pins::default().pin("norm", w_form);
+        let dev = Device::guess(&Settings::default())
+            .on(rdna.clone())
+            .pinned(pins.clone());
+        let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].kernel.name(), "rocm_delta_ng");
+        let wdev =
+            dev_knobs(rdna.clone(), &["rocm_delta_rows:waves_per_eu=2"]).pinned(pins.clone());
+        let (_, wtxt) = fixed_rocm(
+            lower(&g, 0, &[(Rows, 1)], &wdev).unwrap().steps[0]
+                .kernel
+                .source(),
+        );
+        assert!(wtxt.starts_with("#define ROCM_DELTA_WAVES 2\n"));
+        let peek = lower(&g, 0, &[(Rows, 4), (PEEK, 1)], &dev).unwrap();
+        assert!(peek.steps[0].kernel.commit().is_some());
+        let Some((settings, platform)) = gpu.as_ref() else {
+            continue;
+        };
+        let live_dev = Device::default().on(platform.clone()).pinned(pins);
+        let live_plan = lower(&g, 0, &[(Rows, 4)], &live_dev).unwrap();
+        assert_eq!(live_plan.steps.len(), 1);
+        let w_vals: Vec<f32> = (0..128).map(|_| 0.5 + rng.draw() * 0.2).collect();
+        let w_bytes = w_form.pack(&w_vals);
+        let w_ref = Tensor::f32(vec![128], w_form.unpack_all(&w_bytes));
+        let mut runner = open(live_plan, settings).unwrap();
+        runner
+            .load_weight(0, &Weight::Packed(w_form, w_bytes))
+            .unwrap();
+        let mut store = Store::default();
+        for step in 0..2u32 {
+            let mut ins = delta_inputs(4, [8, 4, 128, 128], &mut rng);
+            ins.push(draw_f32(vec![4, 8, 128], 0.5, 0.0, &mut rng));
+            ins.push(Tensor::u32(vec![4], vec![0, 1, 0, 2]));
+            ins.push(Tensor::u32(
+                vec![4],
+                vec![step * 2, step, step * 2 + 1, step],
+            ));
+            let want = run_kept(&g, std::slice::from_ref(&w_ref), &mut store, 0, &ins).unwrap();
+            let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+            let got = runner.run(&views).unwrap().remove(0);
+            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(
+                cos >= 0.9999 && diff < 1e-3,
+                "step={step} cos={cos} diff={diff}"
+            );
+        }
+    }
 }
