@@ -225,17 +225,17 @@ struct QkvPart {
 
 /// Matrix stored as `[.., in, out]` that needs last-two-axis transpose.
 #[derive(Clone, Copy)]
-struct Swap {
+pub(crate) struct Swap {
     /// Leading count: `1` for 2D, `experts` for 3D.
-    outer: usize,
+    pub(crate) outer: usize,
     /// Original rows (`in`) and cols (`out`).
-    rows: usize,
-    cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
     /// Bytes per element (`2` for bf16/f16, `4` for f32).
-    elem: usize,
+    pub(crate) elem: usize,
 }
 
-fn plain_elem(stored: Stored) -> Option<usize> {
+pub(crate) fn plain_elem(stored: Stored) -> Option<usize> {
     match stored {
         Stored::Form(f) if matches!(f.name(), "bf16" | "f16") => Some(2),
         Stored::Form(f) if f.name() == "f32" => Some(4),
@@ -277,7 +277,13 @@ fn needs_swap(s: &Slice) -> Option<Swap> {
     }
 }
 
-fn swap_bytes(raw: &[u8], outer: usize, rows: usize, cols: usize, elem: usize) -> Vec<u8> {
+pub(crate) fn swap_bytes(
+    raw: &[u8],
+    outer: usize,
+    rows: usize,
+    cols: usize,
+    elem: usize,
+) -> Vec<u8> {
     let mat = rows * cols * elem;
     let mut out = vec![0u8; outer * mat];
     for e in 0..outer {
@@ -294,7 +300,7 @@ fn swap_bytes(raw: &[u8], outer: usize, rows: usize, cols: usize, elem: usize) -
     out
 }
 
-fn swap_floats(raw: &[f32], outer: usize, rows: usize, cols: usize) -> Vec<f32> {
+pub(crate) fn swap_floats(raw: &[f32], outer: usize, rows: usize, cols: usize) -> Vec<f32> {
     let mat = rows * cols;
     let mut out = vec![0.0f32; outer * mat];
     for e in 0..outer {
@@ -309,7 +315,11 @@ fn swap_floats(raw: &[f32], outer: usize, rows: usize, cols: usize) -> Vec<f32> 
     out
 }
 
-fn check_range(name: &str, (first, count): (usize, usize), limit: usize) -> Read<(usize, usize)> {
+pub(crate) fn check_range(
+    name: &str,
+    (first, count): (usize, usize),
+    limit: usize,
+) -> Read<(usize, usize)> {
     let ok = first.checked_add(count).is_some_and(|end| end <= limit);
     if !ok {
         return Err(CpError::Format(format!(
