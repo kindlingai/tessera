@@ -80,16 +80,17 @@ fn rocm_delta_selection() {
     }
 }
 
-fn delta_graph(
-    dk: u64,
+fn build_delta(
+    [seqs, max_rows, heads, kv, dk]: [u64; 5],
     vec_decay: bool,
     static_rows: Option<u64>,
     extra_rows: bool,
     tail_silu: bool,
+    ng: Option<Act>,
 ) -> Graph {
-    let mut dims = vec![Dim::fixed(Seqs, 8)];
+    let mut dims = vec![Dim::fixed(Seqs, seqs)];
     if static_rows.is_none() || extra_rows {
-        dims.push(Dim::bounded(Rows, 2048));
+        dims.push(Dim::bounded(Rows, max_rows));
     }
     let m = Model::new(dims);
     let r = static_rows.map_or_else(|| DimExpr::from(Rows), DimExpr::Const);
@@ -102,41 +103,86 @@ fn delta_graph(
         }
     };
     let ids = TensorType::new(vec![r.clone()], DType::U32);
-    let g_dims: &[u64] = if vec_decay { &[48, dk] } else { &[48] };
-    let [q, k, v, g, b, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            f(&[16, dk]),
-            f(&[16, dk]),
-            f(&[48, 128]),
-            f(g_dims),
-            f(&[48]),
-            Port {
-                role: Role::Slots,
-                ty: ids.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: ids,
-            },
-        ],
-    );
+    let sp = [
+        Port {
+            role: Role::Slots,
+            ty: ids.clone(),
+        },
+        Port {
+            role: Role::Positions,
+            ty: ids,
+        },
+    ];
+    let g_dims: &[u64] = if vec_decay { &[heads, dk] } else { &[heads] };
     let kept = m.kept(TensorType::new(
         vec![
             DimExpr::from(Seqs),
-            DimExpr::Const(48),
+            DimExpr::Const(heads),
             DimExpr::Const(dk),
             DimExpr::Const(128),
         ],
         DType::F32,
     ));
-    let out = m.delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos]);
-    let out = if tail_silu {
-        out.reshape(vec![DimExpr::Const(24576)]).act(Act::Silu)
+    let out = if let Some(act) = ng {
+        let [q, k, v, g, b, z, slots, pos] = m.entry(
+            EntryKind::Step,
+            [
+                f(&[kv, dk]),
+                f(&[kv, dk]),
+                f(&[heads, 128]),
+                f(g_dims),
+                f(&[heads]),
+                f(&[heads, 128]),
+                sp[0].clone(),
+                sp[1].clone(),
+            ],
+        );
+        let w = Norm::declare(
+            &m,
+            &mut vec![PathSeg::Field("norm".into())],
+            &[128u64.into()],
+        );
+        m.delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos])
+            .rms_norm(&w, 1e-6)
+            .mul(&z.act(act))
     } else {
-        out
+        let [q, k, v, g, b, slots, pos] = m.entry(
+            EntryKind::Step,
+            [
+                f(&[kv, dk]),
+                f(&[kv, dk]),
+                f(&[heads, 128]),
+                f(g_dims),
+                f(&[heads]),
+                sp[0].clone(),
+                sp[1].clone(),
+            ],
+        );
+        let d = m.delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos]);
+        if tail_silu {
+            d.reshape(vec![DimExpr::Const(24576)]).act(Act::Silu)
+        } else {
+            d
+        }
     };
     m.finish([(Role::Logits, &out)])
+}
+
+fn delta_graph(
+    dk: u64,
+    vec_decay: bool,
+    static_rows: Option<u64>,
+    extra_rows: bool,
+    tail_silu: bool,
+) -> Graph {
+    build_delta(
+        [8, 2048, 48, 16, dk],
+        vec_decay,
+        static_rows,
+        extra_rows,
+        tail_silu,
+        None,
+    )
 }
 
 /// Scalar hand rule declines KDA vector decay.
@@ -666,65 +712,13 @@ fn rocm_conv_knobs() {
     }));
 }
 
-fn delta_ng_graph(act: Act) -> Graph {
-    let m = Model::new(vec![Dim::fixed(Seqs, 4), Dim::bounded(Rows, 64)]);
-    let r = DimExpr::from(Rows);
-    let f = |s: &[u64]| {
-        let mut d = vec![r.clone()];
-        d.extend(s.iter().copied().map(DimExpr::Const));
-        Port {
-            role: Role::Tokens,
-            ty: TensorType::new(d, DType::F32),
-        }
-    };
-    let ids = TensorType::new(vec![r.clone()], DType::U32);
-    let [q, k, v, g, b, z, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            f(&[4, 128]),
-            f(&[4, 128]),
-            f(&[8, 128]),
-            f(&[8]),
-            f(&[8]),
-            f(&[8, 128]),
-            Port {
-                role: Role::Slots,
-                ty: ids.clone(),
-            },
-            Port {
-                role: Role::Positions,
-                ty: ids,
-            },
-        ],
-    );
-    let kept = m.kept(TensorType::new(
-        vec![
-            DimExpr::from(Seqs),
-            DimExpr::Const(8),
-            DimExpr::Const(128),
-            DimExpr::Const(128),
-        ],
-        DType::F32,
-    ));
-    let w = Norm::declare(
-        &m,
-        &mut vec![PathSeg::Field("norm".into())],
-        &[128u64.into()],
-    );
-    let out = m
-        .delta_rows(0.125, &kept, [&q, &k, &v], [&g, &b], [&slots, &pos])
-        .rms_norm(&w, 1e-6)
-        .mul(&z.act(act));
-    m.finish([(Role::Logits, &out)])
-}
-
 #[test]
 fn rocm_delta_ng_parity() {
     let rdna = rdna3_platform();
     let gpu = rocm_gpu_setup();
     let mut rng = Noise(77);
     for (act, w_form) in [(Act::Silu, BF16_FORM), (Act::Sigmoid, F32_FORM)] {
-        let g = delta_ng_graph(act);
+        let g = build_delta([4, 64, 8, 4, 128], false, None, false, false, Some(act));
         let pins = Pins::default().pin("norm", w_form);
         let dev = Device::guess(&Settings::default())
             .on(rdna.clone())

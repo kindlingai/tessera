@@ -10,6 +10,7 @@ using namespace tessera;
 namespace {
 
 constexpr u32 RDL_THREADS = 128u;
+constexpr u32 RDL_NG_THREADS = 256u;
 constexpr u32 RDL_CHUNK = 8u;
 constexpr u32 RDL_DEC_MAX = 16u;
 
@@ -231,12 +232,12 @@ TESSERA_FN void rdl_chunk_body(
 #define RDL_BOUNDS \
     __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
 #define RDL_NG_BOUNDS \
-    __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
+    __launch_bounds__(RDL_NG_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_DELTA_WAVES, 16)))
 #else
 #define RDL_BOUNDS_MIN(MINW) \
     __launch_bounds__(RDL_THREADS) __attribute__((amdgpu_waves_per_eu(MINW, 16)))
 #define RDL_BOUNDS __launch_bounds__(RDL_THREADS)
-#define RDL_NG_BOUNDS __launch_bounds__(256)
+#define RDL_NG_BOUNDS __launch_bounds__(RDL_NG_THREADS)
 #endif
 
 // Coalesced float4 decode body for 128-wide keys with optional norm+gate.
