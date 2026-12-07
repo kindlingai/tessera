@@ -288,6 +288,13 @@ impl Batch<'_> {
         Ok(())
     }
 
+    /// Attaches per-slot visual embeddings and KV filter spans on admit.
+    pub(super) fn bind_slot(&mut self, slot: u32, request: &crate::Request) {
+        self.engine.set_slot_visual(slot, request.visual.clone());
+        self.engine
+            .set_slot_spans(slot, request.spans.clone(), request.tokens.len());
+    }
+
     /// Releases `slot`, dropping exact state on visual cuts.
     pub(super) fn release_slot(
         &mut self,
@@ -298,6 +305,7 @@ impl Batch<'_> {
     ) {
         self.coalesce_cuts[slot as usize].clear();
         self.engine.set_slot_visual(slot, None);
+        self.engine.clear_slot_spans(slot);
         let exact = self.exact_reuse();
         if exact && history.len() < written {
             history.clear();

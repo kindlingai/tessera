@@ -5,7 +5,9 @@ use super::draft::{
     drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, mode_tokens,
     open_drafter, open_engine, open_target, serve, serve_tuned, serving, spec_len, split_links,
 };
-use super::generate::{VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv};
+use super::generate::{
+    KV_FILTER, VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv,
+};
 use super::tune::{Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
@@ -35,6 +37,7 @@ super::entry!(Entry {
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
         VISION_PATH,
+        KV_FILTER,
     ],
     open,
 });

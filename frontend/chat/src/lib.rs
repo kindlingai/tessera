@@ -11,11 +11,15 @@ mod marks;
 mod marks_test;
 mod pyfloat;
 mod response;
+mod spans;
+#[cfg(test)]
+mod spans_test;
 mod template;
 
 pub use config::ChatSettings;
 pub use marks::{EDGE_MARK, PLAIN_MARK};
 pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
+pub use spans::prompt_token_spans;
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 
 use std::error::Error;

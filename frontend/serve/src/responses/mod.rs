@@ -763,6 +763,7 @@ fn start(
         starts_content: content,
         tool_choice: guide_choice,
         thinking_budget,
+        kv_spans: tessera_tasks::kv_filter::token_spans(&rendered, prompt.len()),
         ..Params::default()
     };
     let input_tokens = prompt.len();

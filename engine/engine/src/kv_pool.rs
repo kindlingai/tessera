@@ -101,4 +101,37 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Attaches a KV filter. Returns false without paged KV.
+    pub fn set_kv_filter(&mut self, filter: Box<dyn tessera_kv::KvFilter>) -> bool {
+        let Some(lanes) = &mut self.lanes else {
+            return false;
+        };
+        lanes.set_filter(filter);
+        true
+    }
+
+    /// Name of the active KV page filter, if any.
+    pub fn kv_filter_name(&self) -> Option<&str> {
+        self.lanes.as_ref().and_then(tessera_kv::Lanes::filter_name)
+    }
+
+    /// Records semantic token spans for `slot`'s KV filter.
+    pub(crate) fn set_slot_spans(
+        &mut self,
+        slot: u32,
+        spans: Vec<tessera_kv::TokenSpan>,
+        seq_len: usize,
+    ) {
+        if let Some(lanes) = &mut self.lanes {
+            lanes.set_spans(slot, spans, seq_len);
+        }
+    }
+
+    /// Clears `slot`'s KV filter spans and cached page overrides.
+    pub(crate) fn clear_slot_spans(&mut self, slot: u32) {
+        if let Some(lanes) = &mut self.lanes {
+            lanes.clear_slot(slot);
+        }
+    }
 }

@@ -1,6 +1,7 @@
 //! Host page tables and two-tier sparse KV mapping.
 
 use crate::Error;
+use crate::filter::{FilterState, KvFilter, TokenSpan};
 use crate::flight::{Flights, Move};
 use crate::tiering::{EVICT_COLD, Load, Room, Spot, Tiering};
 use std::ops::Range;
@@ -378,6 +379,7 @@ pub struct Lanes {
     table: Table,
     index_table: Option<Table>,
     tier: Option<TierMap>,
+    filter: Option<FilterState>,
 }
 
 impl Lanes {
@@ -395,6 +397,7 @@ impl Lanes {
             table: Table::new(table, slots),
             index_table: None,
             tier: None,
+            filter: None,
         }
     }
 
@@ -441,8 +444,107 @@ impl Lanes {
         }
     }
 
+    /// Attaches a pluggable KV page filter policy.
+    pub fn set_filter(&mut self, filter: Box<dyn KvFilter>) {
+        let slots = self.table.dirty.len();
+        self.filter = Some(FilterState::new(filter, slots));
+    }
+
+    /// Name of the active KV filter policy, if installed.
+    pub fn filter_name(&self) -> Option<&str> {
+        self.filter.as_ref().map(FilterState::name)
+    }
+
+    /// Replaces semantic token spans recorded for `slot`.
+    pub fn set_spans(&mut self, slot: u32, spans: Vec<TokenSpan>, seq_len: usize) {
+        if let Some(f) = &mut self.filter {
+            f.set_spans(slot, spans, seq_len);
+        }
+    }
+
+    /// Appends one semantic token span for `slot`.
+    pub fn push_span(&mut self, slot: u32, span: TokenSpan, seq_len: usize) {
+        if let Some(f) = &mut self.filter {
+            f.push_span(slot, span, seq_len);
+        }
+    }
+
+    /// Clears recorded spans and priority overrides for `slot`.
+    pub fn clear_slot(&mut self, slot: u32) {
+        if let Some(f) = &mut self.filter {
+            f.clear_slot(slot);
+        }
+    }
+
+    /// Re-evaluates the active filter policy for `slot` at `seq_len`.
+    pub fn refresh_filter(
+        &mut self,
+        slot: u32,
+        seq_len: usize,
+        pages: &[u32],
+        holders_of: impl Fn(u32) -> u32,
+    ) {
+        let Some(filter) = &mut self.filter else {
+            return;
+        };
+        let (vram_free, host_pages, host_free) = match &self.tier {
+            Some(t) => (t.vram_free.len(), t.host_cap, t.host_free.len()),
+            None => (self.pool.saturating_sub(pages.len()), 0, 0),
+        };
+        let tier = &self.tier;
+        filter.refresh(
+            slot,
+            seq_len,
+            self.page,
+            pages,
+            self.pool,
+            vram_free,
+            host_pages,
+            host_free,
+            |p| match tier.as_ref().and_then(|t| t.at(p)) {
+                Some(Loc::Vram(_) | Loc::Leaving(_)) => "vram",
+                Some(Loc::Host(_)) => "host",
+                None if tier.is_none() => "vram",
+                None => "unmapped",
+            },
+            holders_of,
+        );
+    }
+
+    /// Refreshes the filter and updates `priority` for `slot`'s pages.
+    pub fn classify_slot(
+        &mut self,
+        slot: u32,
+        pages: &[u32],
+        live: usize,
+        holders_of: impl Fn(u32) -> u32,
+        priority: &mut [u8],
+    ) {
+        self.refresh_filter(slot, pages.len() * self.page, pages, &holders_of);
+        let len = pages.len();
+        for (at, &p) in pages.iter().enumerate() {
+            let spot = Spot {
+                slot,
+                at,
+                len,
+                holders: holders_of(p),
+            };
+            let cls = self.class(spot, live);
+            if let Some(pr) = priority.get_mut(p as usize) {
+                *pr = (*pr).max(cls);
+            }
+        }
+    }
+
     /// The tier policy's level for a lane's page.
     pub fn class(&self, spot: Spot, slots: usize) -> u8 {
+        if let Some(ov) = self
+            .filter
+            .as_ref()
+            .and_then(|f| f.override_for(spot.slot, spot.at, spot.len, spot.holders))
+        {
+            return ov;
+        }
         let load = Load {
             pages: self.pool,
             slots,
@@ -504,6 +606,9 @@ impl Lanes {
     pub fn reset(&mut self) {
         if let Some(t) = &mut self.tier {
             t.reset();
+        }
+        if let Some(f) = &mut self.filter {
+            f.reset();
         }
         if let Some(idx) = &mut self.index_table {
             idx.fill(|_| 0);

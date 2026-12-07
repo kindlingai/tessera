@@ -21,6 +21,7 @@ pub mod guided;
 pub mod klein;
 #[cfg(test)]
 mod klein_test;
+pub mod kv_filter;
 pub mod paint;
 pub mod pictures;
 #[cfg(test)]

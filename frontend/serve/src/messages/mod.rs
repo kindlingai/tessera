@@ -485,6 +485,7 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         starts_thinking: thinking,
         starts_content: content,
         thinking_budget,
+        kv_spans: tessera_tasks::kv_filter::token_spans(&rendered, len),
         ..Params::default()
     };
     let (sink, steps) = mpsc::channel();

@@ -320,6 +320,7 @@ impl Generator for Queued {
             think,
             think_phase,
             visual,
+            spans: params.kv_spans,
             ..Request::default()
         };
         let generate = self.generate.clone();

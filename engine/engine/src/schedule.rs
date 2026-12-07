@@ -642,8 +642,7 @@ impl<'a> Batch<'a> {
             seq.fed = skip;
             seq.marks = self.plan_marks(&tokens, skip, &seq.request);
             self.coalesce_cuts[ad.slot as usize].clear();
-            self.engine
-                .set_slot_visual(ad.slot, seq.request.visual.clone());
+            self.bind_slot(ad.slot, &seq.request);
             self.active.push(seq);
         }
         if self.closed {
@@ -672,8 +671,7 @@ impl<'a> Batch<'a> {
                 sampler,
                 marks,
             };
-            self.engine
-                .set_slot_visual(ad.slot, seq.request.visual.clone());
+            self.bind_slot(ad.slot, &seq.request);
             if skip > 0 {
                 (seq.sink)(Event::Kept(skip));
             }
