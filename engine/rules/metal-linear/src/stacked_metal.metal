@@ -173,29 +173,16 @@ static inline void st_dec_nt_body(
     if (rows == 1u) {
         float a0 = 0.0f;
         float a1 = 0.0f;
-        if (x_fmt == 0u && has1) {
-            const device float* xf = reinterpret_cast<const device float*>(x) + x_base;
-            for (uint i = lane * 4u; i < k4; i += 128u) {
-                float4 xv = float4(*reinterpret_cast<const device packed_float4*>(xf + i));
-                a0 += dot(xv, st_w_load4<W_FMT>(w, wb0 + i));
-                a1 += dot(xv, st_w_load4<W_FMT>(w, wb1 + i));
-            }
-        } else {
-            for (uint i = lane * 4u; i < k4; i += 128u) {
-                float4 xv = st_load4_dyn(x, x_base + i, x_fmt);
-                a0 += dot(xv, st_w_load4<W_FMT>(w, wb0 + i));
-                if (has1) {
-                    a1 += dot(xv, st_w_load4<W_FMT>(w, wb1 + i));
-                }
-            }
+        for (uint i = lane * 4u; i < k4; i += 128u) {
+            float4 xv = st_load4_dyn(x, x_base + i, x_fmt);
+            a0 += dot(xv, st_w_load4<W_FMT>(w, wb0 + i));
+            if (has1) a1 += dot(xv, st_w_load4<W_FMT>(w, wb1 + i));
         }
         if (lane == 0u) {
             for (uint i = k4; i < k; ++i) {
                 float xv = st_load1_dyn(x, x_base + i, x_fmt);
                 a0 += xv * st_w_load1<W_FMT>(w, wb0 + i);
-                if (has1) {
-                    a1 += xv * st_w_load1<W_FMT>(w, wb1 + i);
-                }
+                if (has1) a1 += xv * st_w_load1<W_FMT>(w, wb1 + i);
             }
         }
         a0 = simd_sum(a0);
@@ -214,44 +201,24 @@ static inline void st_dec_nt_body(
     bool r2 = rows > 2u;
     bool r3 = rows > 3u;
 
-    if (x_fmt == 0u && has1 && rows == 4u) {
-        const device float* xf = reinterpret_cast<const device float*>(x) + x_base;
-        for (uint i = lane * 4u; i < k4; i += 128u) {
-            float4 w0 = st_w_load4<W_FMT>(w, wb0 + i);
-            float4 w1 = st_w_load4<W_FMT>(w, wb1 + i);
-            float4 x0 = float4(*reinterpret_cast<const device packed_float4*>(xf + i));
-            float4 x1 = float4(*reinterpret_cast<const device packed_float4*>(xf + xrs + i));
-            float4 x2 = float4(*reinterpret_cast<const device packed_float4*>(xf + 2ul * xrs + i));
-            float4 x3 = float4(*reinterpret_cast<const device packed_float4*>(xf + 3ul * xrs + i));
-            a00 += dot(x0, w0);
-            a01 += dot(x0, w1);
-            a10 += dot(x1, w0);
-            a11 += dot(x1, w1);
+    for (uint i = lane * 4u; i < k4; i += 128u) {
+        float4 w0 = st_w_load4<W_FMT>(w, wb0 + i);
+        float4 w1 = has1 ? st_w_load4<W_FMT>(w, wb1 + i) : float4(0.0f);
+        float4 x0 = st_load4_dyn(x, x_base + i, x_fmt);
+        float4 x1 = st_load4_dyn(x, x_base + xrs + i, x_fmt);
+        a00 += dot(x0, w0);
+        if (has1) a01 += dot(x0, w1);
+        a10 += dot(x1, w0);
+        if (has1) a11 += dot(x1, w1);
+        if (r2) {
+            float4 x2 = st_load4_dyn(x, x_base + 2ul * xrs + i, x_fmt);
             a20 += dot(x2, w0);
-            a21 += dot(x2, w1);
-            a30 += dot(x3, w0);
-            a31 += dot(x3, w1);
+            if (has1) a21 += dot(x2, w1);
         }
-    } else {
-        for (uint i = lane * 4u; i < k4; i += 128u) {
-            float4 w0 = st_w_load4<W_FMT>(w, wb0 + i);
-            float4 w1 = has1 ? st_w_load4<W_FMT>(w, wb1 + i) : float4(0.0f);
-            float4 x0 = st_load4_dyn(x, x_base + i, x_fmt);
-            float4 x1 = st_load4_dyn(x, x_base + xrs + i, x_fmt);
-            a00 += dot(x0, w0);
-            if (has1) a01 += dot(x0, w1);
-            a10 += dot(x1, w0);
-            if (has1) a11 += dot(x1, w1);
-            if (r2) {
-                float4 x2 = st_load4_dyn(x, x_base + 2ul * xrs + i, x_fmt);
-                a20 += dot(x2, w0);
-                if (has1) a21 += dot(x2, w1);
-            }
-            if (r3) {
-                float4 x3 = st_load4_dyn(x, x_base + 3ul * xrs + i, x_fmt);
-                a30 += dot(x3, w0);
-                if (has1) a31 += dot(x3, w1);
-            }
+        if (r3) {
+            float4 x3 = st_load4_dyn(x, x_base + 3ul * xrs + i, x_fmt);
+            a30 += dot(x3, w0);
+            if (has1) a31 += dot(x3, w1);
         }
     }
     if (lane == 0u && k4 < k) {
