@@ -463,6 +463,34 @@ struct GiBatchCfg {
     uint flags;
 };
 
+static inline void gi_load_qw_tile(
+    device const uchar *q,
+    device const uchar *hw,
+    threadgroup half *q_dst,
+    threadgroup float *w_dst,
+    uint m_base,
+    uint n_rows,
+    uint hc,
+    uint heads,
+    uint q_fmt,
+    uint hw_fmt,
+    uint tid) {
+    uint nw = n_rows * 16u;
+    if (tid < nw) {
+        w_dst[tid] = gi_load_f(hw, ulong(m_base + (tid >> 4u)) * heads + hc + (tid & 15u), hw_fmt);
+    }
+    uint total = n_rows * 512u;
+    for (uint idx = tid; idx < total; idx += GI_SCORE_THREADS) {
+        uint ridx = idx >> 9u;
+        uint rem = idx & 511u;
+        uint h = rem >> 5u;
+        uint q4 = rem & 31u;
+        ulong qoff = (ulong(m_base + ridx) * heads + hc + h) * 128ull + ulong(q4) * 4ull;
+        *(threadgroup half4 *)(q_dst + (ridx * 16u + h) * GI_STRIDE + q4 * 4u) =
+            gi_load4_h4(q, qoff, q_fmt);
+    }
+}
+
 static inline void gi_score_mma_body(
     device const uchar *q,
     device const uchar *hw,
@@ -517,20 +545,7 @@ static inline void gi_score_mma_body(
         uint my_comp = (ri == 0u) ? comp_a : comp_b;
         uint my_lm = r0 + ri;
         for (uint hc = 0u; hc < c.heads; hc += 16u) {
-            if (tid < 32u) {
-                uint ridx = tid >> 4u;
-                uint h = tid & 15u;
-                sm.w[tid] = gi_load_f(hw, ulong(m_a + ridx) * c.heads + hc + h, hw_fmt);
-            }
-            for (uint idx = tid; idx < 1024u; idx += GI_SCORE_THREADS) {
-                uint ridx = idx >> 9u;
-                uint rem = idx & 511u;
-                uint h = rem >> 5u;
-                uint q4 = rem & 31u;
-                ulong qoff = (ulong(m_a + ridx) * c.heads + hc + h) * 128ull + ulong(q4) * 4ull;
-                *(threadgroup half4 *)(sm.qk + (ridx * 16u + h) * GI_STRIDE + q4 * 4u) =
-                    gi_load4_h4(q, qoff, q_fmt);
-            }
+            gi_load_qw_tile(q, hw, sm.qk, sm.w, m_a, 2u, hc, c.heads, q_fmt, hw_fmt, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint j0 = j_begin; j0 < j_lim; j0 += 16u) {
                 gi_load_k_tile(
@@ -560,16 +575,7 @@ static inline void gi_score_mma_body(
         uint slot = (pass == 0u) ? slot_a : slot_b;
         uint j_lim = min(comp, j_end);
         for (uint hc = 0u; hc < c.heads; hc += 16u) {
-            if (tid < 16u) {
-                sm.w[tid] = gi_load_f(hw, ulong(m) * c.heads + hc + tid, hw_fmt);
-            }
-            for (uint idx = tid; idx < 512u; idx += GI_SCORE_THREADS) {
-                uint h = idx >> 5u;
-                uint q4 = idx & 31u;
-                ulong qoff = (ulong(m) * c.heads + hc + h) * 128ull + ulong(q4) * 4ull;
-                *(threadgroup half4 *)(q_s + h * GI_STRIDE + q4 * 4u) =
-                    gi_load4_h4(q, qoff, q_fmt);
-            }
+            gi_load_qw_tile(q, hw, q_s, sm.w, m, 1u, hc, c.heads, q_fmt, hw_fmt, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint j0 = j_begin; j0 < j_lim; j0 += 32u) {
                 gi_load_k_tile(
