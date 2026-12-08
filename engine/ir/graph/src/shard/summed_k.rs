@@ -759,3 +759,27 @@ pub(super) fn split_summed_k(out: &mut Graph, fit: &Fit, mut fast: bool, mut bas
         }
     }
 }
+
+/// Down halves of low-rank pairs whose input views split rows.
+pub(super) fn low_rank_heads(g: &Graph, seen: &[bool], col_weights: &[usize]) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    for node in g.nodes.iter().filter(|n| n.op == Op::Matmul) {
+        let Op::Weight(up) = g.node(node.args[1]).op else {
+            continue;
+        };
+        let up = up as usize;
+        let down = node.args[0];
+        let d = g.node(down);
+        if !col_weights.contains(&up) || d.op != Op::Matmul || !whole_weight(g, d.args[1], 2) {
+            continue;
+        }
+        let mut src = d.args[0];
+        while let Op::View(_) = g.node(src).op {
+            src = g.node(src).args[0];
+        }
+        if seen[src.0 as usize] {
+            found.push(down);
+        }
+    }
+    found
+}

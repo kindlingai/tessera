@@ -13,7 +13,8 @@ use ragged::{
     try_ragged,
 };
 use summed_k::{
-    Tx, adopt_tx, count_uses, is_typed, leave_region, merge, retype_tx, settle_tx, split_summed_k,
+    Tx, adopt_tx, count_uses, is_typed, leave_region, low_rank_heads, merge, retype_tx, settle_tx,
+    split_summed_k,
 };
 
 use crate::infer::{TypeError, infer, keeps_zero, poly};
@@ -783,6 +784,12 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
         if matches!(node.op, Op::Mix(_)) {
             continue;
         }
+        if let Op::Hca(_) = node.op {
+            // HCA splits q and sinks by heads, keys stay whole.
+            pending.push(node.args[0]);
+            col_weights.extend(whole_weight(g, node.args[8], 1).then(|| weight_idx(node.args[8])));
+            continue;
+        }
         if node.op == Op::Select(Select::Gather) {
             // 2D gather splits axis 0 to Routed, incompatible with matmul.
             if !whole_weight(g, node.args[0], 2) {
@@ -818,6 +825,7 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
     }
     col_weights.extend(head_scales);
     let mut row_readers = vec![id];
+    row_readers.extend(low_rank_heads(g, &seen, &col_weights));
     if has_overlay {
         for (i, node) in g.nodes.iter().enumerate() {
             let nid = NodeId(i as u32);
