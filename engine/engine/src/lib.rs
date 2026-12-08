@@ -111,16 +111,16 @@ pub fn graph_stateful(graph: &Graph) -> bool {
     graph.nodes.iter().any(|n| n.op.recurrent()) || schedule::ring_chunk(graph) > 0
 }
 
-/// Restores BF16 KV when rules downgraded it to FP8/INT4.
+/// Restores BF16 KV when rules downgraded it to FP8/INT4/NVFP4.
 pub fn keep_bf16_kept(recipe: &mut Recipe) {
     let bf16 = form::BF16_FORM;
-    if matches!(recipe.pins.kept.name(), "fp8" | "int4") {
+    if matches!(recipe.pins.kept.name(), "fp8" | "int4" | "nvfp4") {
         recipe.pins = std::mem::take(&mut recipe.pins).kept(bf16);
     }
     for spot in &mut recipe.pins.spots {
         if spot
             .kept
-            .is_some_and(|f| matches!(f.name(), "fp8" | "int4"))
+            .is_some_and(|f| matches!(f.name(), "fp8" | "int4" | "nvfp4"))
         {
             spot.kept = Some(bf16);
         }
