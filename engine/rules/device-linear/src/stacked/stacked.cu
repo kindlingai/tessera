@@ -106,13 +106,13 @@ static __device__ __forceinline__ void st_stacked_a(const u32 (*sxh)[18], const 
 #endif
 }
 
-template <u32 SW_STRIDE>
-struct alignas(16) st_stacked_smem {
-    u32 sxh[16][18];
+template <u32 BM, u32 BN, u32 SW_STRIDE>
+struct alignas(16) st_tile_smem {
+    u32 sxh[BM][18];
 #if !defined(X_BF16)
-    u32 sxl[16][18];
+    u32 sxl[BM][18];
 #endif
-    u16 sw[32][SW_STRIDE];
+    u16 sw[BN][SW_STRIDE];
 };
 
 template <typename S>
@@ -185,6 +185,41 @@ static __device__ __forceinline__ void st_put_w(
     }
 }
 
+template <u32 BM, u32 BN, u32 X_STEP, u32 NI, bool TRANSPOSED, bool EVICT, u32 SW_STRIDE>
+static __device__ __forceinline__ void st_kloop(
+    st_tile_smem<BM, BN, SW_STRIDE>& sm, float (&acc)[NI][4], const mma::x_t* xb,
+    const st_w_t* wb, u32 r0, u32 rows, u32 n0, u32 k, u32 step, u32 x_rs, u32 m_base, u32 n_base) {
+    constexpr u32 BN_SH = (BN == 32u) ? 2u : 3u;
+    constexpr u32 XOR_MASK = 1u << BN_SH;
+    u32 tid = threadIdx.x, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
+    u32 xr0 = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
+    u32 wr_r = tid >> 2u, wr_c = (tid & 3u) << 3u;
+    u32 wk = tid >> BN_SH, wc = (tid & (XOR_MASK - 1u)) << 3u;
+    uint4 cur = st_fetch_w<TRANSPOSED, EVICT>(wb, 0u, n0, wk, wc, wr_r, wr_c, step);
+    for (u32 k0 = 0u; k0 < k; k0 += 32u) {
+#pragma unroll
+        for (u32 dr = 0u; dr < BM; dr += X_STEP) {
+            st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr0 + dr, xc, xw, sm.sxh, st_sxl(sm));
+        }
+        st_put_w<TRANSPOSED, SW_STRIDE, XOR_MASK>(sm.sw, wc, wk, wr_r, wr_c, cur);
+        prim::block_sync();
+        if (k0 + 32u < k) {
+            cur = st_fetch_w<TRANSPOSED, EVICT>(wb, k0 + 32u, n0, wk, wc, wr_r, wr_c, step);
+        }
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) {
+            u32 ah[4], al[4];
+            st_stacked_a(sm.sxh, st_sxl(sm), m_base + g, (ks << 3u) + t, ah, al);
+            u32 wk0 = (ks << 4u) + (t << 1u);
+#pragma unroll
+            for (u32 ni = 0u; ni < NI; ni++) {
+                st_mma_tile(acc[ni], ah, al, sm.sw, n_base + (ni << 3u) + g, wk0);
+            }
+        }
+        prim::block_sync();
+    }
+}
+
 // Tensor-Core BF16 stacked matmul, 16x32 per CTA (non-transposed or transposed).
 template <bool TRANSPOSED>
 static __device__ __forceinline__ void st_stacked_16(
@@ -193,38 +228,22 @@ static __device__ __forceinline__ void st_stacked_16(
     u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs, u32 mat_off, u32 rope_w, u32 rot_stride, u32 rot_off,
     u32 rope_out_off, u32 turned, u32 adjacent, float theta) {
     constexpr u32 SW_STRIDE = TRANSPOSED ? 34u : 40u;
-    __shared__ st_stacked_smem<SW_STRIDE> sm;
+    __shared__ st_tile_smem<16u, 32u, SW_STRIDE> sm;
     u32 tile = blockIdx.x, rtiles = (rows + 15u) >> 4u;
     u32 batch = blockIdx.y / rtiles, r0 = (blockIdx.y % rtiles) * 16u, n0 = tile << 5u;
     u32 tid = threadIdx.x, wt = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
-    u32 xr = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
-    u32 wk = tid >> 2u, wc = (tid & 3u) << 3u;
     const mma::x_t* xb = x + u64(batch) * x_bs;
     const st_w_t* wb = w + u64(batch) * block + first;
     mma::y_t* ob = out + u64(batch) * o_bs;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint4 cur = st_fetch_w<TRANSPOSED, true>(wb, 0u, n0, wk, wc, wk, wc, step);
-    for (u32 k0 = 0u; k0 < k; k0 += 32u) {
-        st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr, xc, xw, sm.sxh, st_sxl(sm));
-        st_put_w<TRANSPOSED, SW_STRIDE, 4u>(sm.sw, wc, wk, wk, wc, cur);
-        prim::block_sync();
-        if (k0 + 32u < k) {
-            cur = st_fetch_w<TRANSPOSED, true>(wb, k0 + 32u, n0, wk, wc, wk, wc, step);
-        }
-#pragma unroll
-        for (u32 ks = 0u; ks < 2u; ks++) {
-            u32 ah[4], al[4];
-            st_stacked_a(sm.sxh, st_sxl(sm), g, (ks << 3u) + t, ah, al);
-            st_mma_tile(acc, ah, al, sm.sw, (wt << 3u) + g, (ks << 4u) + (t << 1u));
-        }
-        prim::block_sync();
-    }
+    float acc[1][4] = {};
+    st_kloop<16u, 32u, 16u, 1u, TRANSPOSED, true>(sm, acc, xb, wb, r0, rows, n0, k, step, x_rs, 0u,
+                                                  wt << 3u);
     u32 col = n0 + (wt << 3u) + (t << 1u);
     if (r0 + g < rows) {
-        mma::store_y2(ob + u64(r0 + g) * o_rs + mat_off + col, acc[0], acc[1]);
+        mma::store_y2(ob + u64(r0 + g) * o_rs + mat_off + col, acc[0][0], acc[0][1]);
     }
     if (r0 + g + 8u < rows) {
-        mma::store_y2(ob + u64(r0 + g + 8u) * o_rs + mat_off + col, acc[2], acc[3]);
+        mma::store_y2(ob + u64(r0 + g + 8u) * o_rs + mat_off + col, acc[0][2], acc[0][3]);
     }
     if constexpr (TRANSPOSED) {
         if (tile == 0u && rope_w > 0u) {
@@ -251,15 +270,6 @@ extern "C" __global__ __launch_bounds__(ST_WIDE_THREADS, ST_WIDE_BLK) void tesse
                          x_rs, o_bs, o_rs, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f);
 }
 
-template <u32 SW_STRIDE>
-struct alignas(16) st64_k {
-    u32 sxh[64][18];
-#if !defined(X_BF16)
-    u32 sxl[64][18];
-#endif
-    u16 sw[64][SW_STRIDE];
-};
-
 // Widened 64x64 BF16 Tensor-Core stacked matmul (non-transposed or transposed).
 template <bool TRANSPOSED>
 static __device__ __forceinline__ void st_stacked_64(
@@ -269,7 +279,7 @@ static __device__ __forceinline__ void st_stacked_64(
     u32 rope_out_off, u32 turned, u32 adjacent, float theta) {
     constexpr u32 SW_STRIDE = TRANSPOSED ? 34u : 40u;
     union alignas(16) st64_smem {
-        st64_k<SW_STRIDE> k;
+        st_tile_smem<64u, 64u, SW_STRIDE> k;
         float out[32][68];
     };
     __shared__ st64_smem sm;
@@ -281,36 +291,12 @@ static __device__ __forceinline__ void st_stacked_64(
     u32 n0 = tile << 6u;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 wm = warp >> 1u, wn = warp & 1u, m_base = wm << 4u, n_base = wn << 5u;
-    u32 xr0 = tid >> 3u, xc = (tid & 7u) << 2u, xw = (tid & 7u) << 1u;
     const mma::x_t* xb = x + u64(batch) * x_bs;
     const st_w_t* wb = w + u64(batch) * block + first;
     mma::y_t* ob = out + u64(batch) * o_bs;
-    u32 wr_r = tid >> 2u, wr_c = (tid & 3u) << 3u;
-    u32 wk = tid >> 3u, wc = (tid & 7u) << 3u;
-    uint4 cur = st_fetch_w<TRANSPOSED>(wb, 0u, n0, wk, wc, wr_r, wr_c, step);
     float acc[4][4] = {};
-    for (u32 k0 = 0u; k0 < k; k0 += 32u) {
-#pragma unroll
-        for (u32 dr = 0u; dr < 64u; dr += 32u) {
-            st_stacked_x_bf16(xb, r0, rows, x_rs, k0, xr0 + dr, xc, xw, sm.k.sxh, st_sxl(sm.k));
-        }
-        st_put_w<TRANSPOSED, SW_STRIDE, 8u>(sm.k.sw, wc, wk, wr_r, wr_c, cur);
-        prim::block_sync();
-        if (k0 + 32u < k) {
-            cur = st_fetch_w<TRANSPOSED>(wb, k0 + 32u, n0, wk, wc, wr_r, wr_c, step);
-        }
-#pragma unroll
-        for (u32 ks = 0u; ks < 2u; ks++) {
-            u32 ah[4], al[4];
-            st_stacked_a(sm.k.sxh, st_sxl(sm.k), m_base + g, (ks << 3u) + t, ah, al);
-            u32 wk0 = (ks << 4u) + (t << 1u);
-#pragma unroll
-            for (u32 ni = 0u; ni < 4u; ni++) {
-                st_mma_tile(acc[ni], ah, al, sm.k.sw, n_base + (ni << 3u) + g, wk0);
-            }
-        }
-        prim::block_sync();
-    }
+    st_kloop<64u, 64u, 32u, 4u, TRANSPOSED, false>(sm.k, acc, xb, wb, r0, rows, n0, k, step, x_rs,
+                                                   m_base, n_base);
     u32 sr = tid >> 4u, sc4 = (tid & 15u) << 2u;
 #pragma unroll
     for (u32 half = 0u; half < 2u; half++) {
