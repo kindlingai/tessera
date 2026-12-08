@@ -68,6 +68,7 @@ struct alignas(16) SsdSmem {
 };
 static_assert(sizeof(SsdSmem) == 29360u, "SsdSmem size");
 TESSERA_FN float& twy_aux(TwySmem& sm, u32 bank, u32 i) { return sm.work_lcq.tri.CQ[(bank << 1u) + (i >> 4u)][16u + (i & 15u)]; }
+TESSERA_FN float& twy_aux(SsdSmem& sm, u32 bank, u32 i) { return sm.aux[bank][i]; }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 
@@ -387,35 +388,102 @@ TESSERA_FN void twy_invert_32x32(float (&L)[TWY_CHUNK][TWY_CHUNK], u32 cnt, u32 
 }
 
 // Chunked WY GDN kernel body.
+template <u32 NT>
+TESSERA_FN void twy_scale_s(float s_reg[2][NT][4], float factor) {
+#pragma unroll
+    for (u32 mi = 0u; mi < 2u; mi++)
+#pragma unroll
+        for (u32 ni = 0u; ni < NT; ni++) { s_reg[mi][ni][0] *= factor; s_reg[mi][ni][1] *= factor; s_reg[mi][ni][2] *= factor; s_reg[mi][ni][3] *= factor; }
+}
+
+struct TwyCtx {
+    u32 s, h, kh, v_base, tid, warp, lane, g, t, wm, wn;
+    u32 q_fmt, k_fmt, v_fmt, g_fmt, r_fmt, o_fmt;
+    bool bf16_u4, f32_f4;
+    u64 state_base;
+};
+
+template <u32 VTILE>
+TESSERA_FN bool twy_init_cta(
+    TwyCtx& c, const void* q, const void* k, const u32* slots, u32 meta[12],
+    u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 io_mask
+) {
+    u32 v_tiles = (width + VTILE - 1u) / VTILE, v_tile = blockIdx.x % v_tiles, sh = blockIdx.x / v_tiles;
+    c.s = sh / heads; c.h = sh % heads; c.v_base = v_tile * VTILE; c.tid = threadIdx.x;
+    if (c.s >= seqs || rows == 0u || !twy_slot_hit(slots, rows, c.s, c.tid)) return false;
+    c.kh = c.h / (heads / kv_heads); c.warp = c.tid >> 5u; c.lane = c.tid & 31u;
+    c.g = c.lane >> 2u; c.t = c.lane & 3u; c.wm = c.warp >> 1u; c.wn = c.warp & 1u;
+    c.q_fmt = io_mask & 3u; c.k_fmt = (io_mask >> 2u) & 3u; c.v_fmt = (io_mask >> 4u) & 3u;
+    c.g_fmt = (io_mask >> 6u) & 3u; c.r_fmt = (io_mask >> 8u) & 3u; c.o_fmt = (io_mask >> 10u) & 3u;
+    u64 qk_bits = reinterpret_cast<u64>(k) | reinterpret_cast<u64>(q);
+    c.bf16_u4 = (c.k_fmt == 1u && c.q_fmt == 1u && (qk_bits & 15ull) == 0ull);
+    c.f32_f4 = (c.k_fmt == 0u && c.q_fmt == 0u && (qk_bits & 15ull) == 0ull);
+    c.state_base = u64(sh) * u64(TWY_DK) * u64(width) + u64(c.v_base);
+    if (c.tid == 0u) { meta[4] = 0u; meta[5] = 0xFFFFFFFFu; meta[6] = 0xFFFFFFFFu; meta[7] = 0u; }
+    __syncthreads();
+    return true;
+}
+
+template <u32 VTILE, u32 NT>
+TESSERA_FN u32 twy_fetch_chunk(
+    const TwyCtx& c, float s_reg[2][NT][4], const u32* slots, const u32* positions,
+    const float* state, void* out, u32 heads, u32 width, u32 rows,
+    u32 row_idx[TWY_CHUNK], u32 meta[12]
+) {
+    twy_scan_chunk(slots, positions, rows, c.s, row_idx, meta, c.warp, c.lane);
+    u32 cnt = meta[0], action = meta[2], dup_r = meta[3];
+    if (dup_r != 0xFFFFFFFFu) {
+        twy_copy_dup(out, dup_r, meta[6], heads, c.h, width, c.v_base, VTILE, c.o_fmt, c.tid, meta);
+        return 0xFFFFFFFFu;
+    }
+    if (cnt == 0u) return 0u;
+    if (c.tid == 0u) { meta[4] = 1u; meta[5] = meta[8]; meta[6] = row_idx[cnt - 1u]; meta[7] = meta[1]; }
+    if (action == 2u) twy_zero_s<NT>(s_reg);
+    else if (action == 1u) twy_load_s<NT>(s_reg, state, c.state_base, width, c.v_base, c.warp, c.g, c.t);
+    __syncthreads();
+    return cnt;
+}
+
+template <bool SSD, typename Smem>
+TESSERA_FN bool twy_scan_decay_rate(
+    Smem& sm, const void* decay, const void* rate, u32 heads, u32 h, u32 cnt,
+    u32 g_fmt, u32 r_fmt, u32 lane
+) {
+    bool bad = false;
+    float gv = 0.0f, bv = 0.0f;
+    if (lane < cnt) {
+        u64 rh = u64(sm.row_idx[lane]) * u64(heads) + u64(h);
+        float raw_g = twy_load_io(decay, rh, g_fmt); bv = twy_load_io(rate, rh, r_fmt);
+        if constexpr (SSD) { if (!(raw_g <= 0.0f) || !(fabsf(bv) <= 1e4f)) bad = true; }
+        else { if (!(raw_g <= 0.0f && raw_g >= -88.0f) || !(fabsf(bv) <= 16.0f)) bad = true; }
+        gv = fmaxf(fminf(raw_g, 0.0f), -88.0f);
+    }
+    twy_aux(sm, 1u, lane) = bv;
+    float sc = gv;
+#pragma unroll
+    for (u32 off = 1u; off < TWY_CHUNK; off <<= 1u) { float up = __shfl_up_sync(0xFFFFFFFFu, sc, off); if (lane >= off) sc += up; }
+    float gc_val = (lane < cnt) ? sc : 0.0f, gc_leaf = __shfl_sync(0xFFFFFFFFu, gc_val, cnt - 1u);
+    float eg = (lane < cnt) ? __expf(gc_val) : 0.0f, cd = (lane < cnt) ? __expf(gc_leaf - gc_val) : 0.0f;
+    twy_aux(sm, 0u, lane) = gc_val; twy_aux(sm, 2u, lane) = eg; twy_aux(sm, 3u, lane) = cd;
+    if constexpr (!SSD) { if (!(fabsf(eg) <= 64.0f && fabsf(cd) <= 64.0f)) bad = true; }
+    return bad;
+}
+
 TESSERA_FN void twy_run(
     const void* q, const void* k, const void* v, const void* decay, const void* rate,
     const u32* slots, const u32* positions, const float* state, void* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, u32 io_mask) {
-    u32 v_tiles = (width + TWY_VTILE - 1u) >> 4u, v_tile = blockIdx.x % v_tiles, sh = blockIdx.x / v_tiles;
-    u32 s = sh / heads, h = sh % heads, v_base = v_tile << 4u, tid = threadIdx.x;
-    if (s >= seqs || rows == 0u || !twy_slot_hit(slots, rows, s, tid)) return;
-    u32 kh = h / (heads / kv_heads), warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u, wm = warp >> 1u, wn = warp & 1u;
-    u32 q_fmt = io_mask & 3u, k_fmt = (io_mask >> 2u) & 3u, v_fmt = (io_mask >> 4u) & 3u;
-    u32 g_fmt = (io_mask >> 6u) & 3u, r_fmt = (io_mask >> 8u) & 3u, o_fmt = (io_mask >> 10u) & 3u;
-    bool bf16_u4 = (k_fmt == 1u && q_fmt == 1u && ((reinterpret_cast<u64>(k) | reinterpret_cast<u64>(q)) & 15ull) == 0ull);
-    bool f32_f4 = (k_fmt == 0u && q_fmt == 0u && ((reinterpret_cast<u64>(k) | reinterpret_cast<u64>(q)) & 15ull) == 0ull);
-
     __shared__ TwySmem sm;
-    if (tid == 0u) { sm.meta[4] = 0u; sm.meta[5] = 0xFFFFFFFFu; sm.meta[6] = 0xFFFFFFFFu; sm.meta[7] = 0u; }
-    __syncthreads();
-    u64 state_base = u64(sh) * u64(TWY_DK) * u64(width) + u64(v_base);
+    TwyCtx c;
+    if (!twy_init_cta<TWY_VTILE>(c, q, k, slots, sm.meta, seqs, heads, kv_heads, width, rows, io_mask)) return;
+    u32 h = c.h, kh = c.kh, v_base = c.v_base, tid = c.tid, warp = c.warp, lane = c.lane, g = c.g, t = c.t, wm = c.wm, wn = c.wn;
+    u32 q_fmt = c.q_fmt, k_fmt = c.k_fmt, v_fmt = c.v_fmt, g_fmt = c.g_fmt, r_fmt = c.r_fmt, o_fmt = c.o_fmt;
     float s_reg[2][2][4]; twy_zero_s<2u>(s_reg);
 
     while (sm.meta[7] < rows) {
-        twy_scan_chunk(slots, positions, rows, s, sm.row_idx, sm.meta, warp, lane);
-        u32 cnt = sm.meta[0], action = sm.meta[2], dup_r = sm.meta[3];
-        if (dup_r != 0xFFFFFFFFu) { twy_copy_dup(out, dup_r, sm.meta[6], heads, h, width, v_base, TWY_VTILE, o_fmt, tid, sm.meta); continue; }
+        u32 cnt = twy_fetch_chunk<TWY_VTILE, 2u>(c, s_reg, slots, positions, state, out, heads, width, rows, sm.row_idx, sm.meta);
+        if (cnt == 0xFFFFFFFFu) continue;
         if (cnt == 0u) break;
-        u32 leaf = cnt - 1u;
-        if (tid == 0u) { sm.meta[4] = 1u; sm.meta[5] = sm.meta[8]; sm.meta[6] = sm.row_idx[leaf]; sm.meta[7] = sm.meta[1]; }
-        if (action == 2u) twy_zero_s<2u>(s_reg);
-        else if (action == 1u) twy_load_s<2u>(s_reg, state, state_base, width, v_base, warp, g, t);
-        __syncthreads();
         if (cnt <= 3u) {
 #pragma unroll 1
             for (u32 step = 0u; step < cnt; step++)
@@ -423,25 +491,8 @@ TESSERA_FN void twy_run(
             if (store == 0u && sm.meta[7] >= rows) break;
             continue;
         }
-        bool bad = false;
-        if (warp == 0u) {
-            float gv = 0.0f, bv = 0.0f;
-            if (lane < cnt) {
-                u64 rh = u64(sm.row_idx[lane]) * u64(heads) + u64(h);
-                float raw_g = twy_load_io(decay, rh, g_fmt); bv = twy_load_io(rate, rh, r_fmt);
-                if (!(raw_g <= 0.0f && raw_g >= -88.0f) || !(fabsf(bv) <= 16.0f)) bad = true;
-                gv = fmaxf(fminf(raw_g, 0.0f), -88.0f);
-            }
-            twy_aux(sm, 1u, lane) = bv;
-            float sc = gv;
-#pragma unroll
-            for (u32 off = 1u; off < TWY_CHUNK; off <<= 1u) { float up = __shfl_up_sync(0xFFFFFFFFu, sc, off); if (lane >= off) sc += up; }
-            float gc_val = (lane < cnt) ? sc : 0.0f, gc_leaf = __shfl_sync(0xFFFFFFFFu, gc_val, leaf);
-            float eg = (lane < cnt) ? __expf(gc_val) : 0.0f, cd = (lane < cnt) ? __expf(gc_leaf - gc_val) : 0.0f;
-            twy_aux(sm, 0u, lane) = gc_val; twy_aux(sm, 2u, lane) = eg; twy_aux(sm, 3u, lane) = cd;
-            if (!(fabsf(eg) <= 64.0f && fabsf(cd) <= 64.0f)) bad = true;
-        }
-        bad |= twy_load_qk<false>(sm.buf_k, sm.work_a.buf_q, sm.row_idx, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, bf16_u4, f32_f4, tid, 0x4280u, 64.0f);
+        bool bad = (warp == 0u) && twy_scan_decay_rate<false>(sm, decay, rate, heads, h, cnt, g_fmt, r_fmt, lane);
+        bad |= twy_load_qk<false>(sm.buf_k, sm.work_a.buf_q, sm.row_idx, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, c.bf16_u4, c.f32_f4, tid, 0x4280u, 64.0f);
         twy_pack_s0_hilo(sm.work_b.buf_s, s_reg, warp, g, t);
         __syncthreads();
 
@@ -520,13 +571,10 @@ TESSERA_FN void twy_run(
             }
         }
         if (store == 0u && sm.meta[7] >= rows) break;
-        float dec_leaf = twy_aux(sm, 2u, leaf);
+        float dec_leaf = twy_aux(sm, 2u, cnt - 1u);
         if (warp == 0u) sm.work_a.solve.rhs[lane >> 4u][lane & 15u] = twy_aux(sm, 3u, lane);
         __syncthreads();
-#pragma unroll
-        for (u32 mi = 0u; mi < 2u; mi++)
-#pragma unroll
-            for (u32 ni = 0u; ni < 2u; ni++) { s_reg[mi][ni][0] *= dec_leaf; s_reg[mi][ni][1] *= dec_leaf; s_reg[mi][ni][2] *= dec_leaf; s_reg[mi][ni][3] *= dec_leaf; }
+        twy_scale_s<2u>(s_reg, dec_leaf);
 #pragma unroll 1
         for (u32 it = 0u; it < 8u; it++) {
             u32 lin = tid + (it << 7u), dp = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, d0 = dp << 1u, hi0, lo0, hi1, lo1;
@@ -548,7 +596,7 @@ TESSERA_FN void twy_run(
                               twy_smem_addr(&sm.work_a.solve.u_hilo[0][0][0]), twy_smem_addr(&sm.work_a.solve.u_hilo[1][0][0]), warp, (cnt <= 16u) ? 1u : 2u);
         __syncthreads();
     }
-    if (store != 0u && sm.meta[4] != 0u) twy_store_s<2u>(s_reg, keep, state_base, width, v_base, warp, g, t);
+    if (store != 0u && sm.meta[4] != 0u) twy_store_s<2u>(s_reg, keep, c.state_base, width, v_base, warp, g, t);
 }
 
 // Exact F32 sequential Mamba-2 SSD fallback step.
@@ -591,67 +639,29 @@ TESSERA_FN void ssd_run(
     const void* q, const void* k, const void* v, const void* decay, const void* rate,
     const u32* slots, const u32* positions, const float* state, void* out, float* keep,
     u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store, u32 io_mask) {
-    u32 v_tiles = (width + SSD_VTILE - 1u) >> 5u, v_tile = blockIdx.x % v_tiles, sh = blockIdx.x / v_tiles;
-    u32 s = sh / heads, h = sh % heads, v_base = v_tile << 5u, tid = threadIdx.x;
-    if (s >= seqs || rows == 0u || !twy_slot_hit(slots, rows, s, tid)) return;
-    u32 kh = h / (heads / kv_heads), warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u, wm = warp >> 1u, wn = warp & 1u;
-    u32 q_fmt = io_mask & 3u, k_fmt = (io_mask >> 2u) & 3u, v_fmt = (io_mask >> 4u) & 3u;
-    u32 g_fmt = (io_mask >> 6u) & 3u, r_fmt = (io_mask >> 8u) & 3u, o_fmt = (io_mask >> 10u) & 3u;
-    bool bf16_u4 = (k_fmt == 1u && q_fmt == 1u && ((reinterpret_cast<u64>(k) | reinterpret_cast<u64>(q)) & 15ull) == 0ull);
-    bool f32_f4 = (k_fmt == 0u && q_fmt == 0u && ((reinterpret_cast<u64>(k) | reinterpret_cast<u64>(q)) & 15ull) == 0ull);
-    bool v_bf16_u4 = (v_fmt == 1u && (reinterpret_cast<u64>(v) & 15ull) == 0ull);
-    bool v_f32_f4 = (v_fmt == 0u && (reinterpret_cast<u64>(v) & 15ull) == 0ull);
-    bool o_bf16_u4 = (o_fmt == 1u && (reinterpret_cast<u64>(out) & 15ull) == 0ull);
-
     __shared__ SsdSmem sm;
-    if (tid == 0u) { sm.meta[4] = 0u; sm.meta[5] = 0xFFFFFFFFu; sm.meta[6] = 0xFFFFFFFFu; sm.meta[7] = 0u; }
-    __syncthreads();
-    u64 state_base = u64(sh) * u64(TWY_DK) * u64(width) + u64(v_base);
+    TwyCtx c;
+    if (!twy_init_cta<SSD_VTILE>(c, q, k, slots, sm.meta, seqs, heads, kv_heads, width, rows, io_mask)) return;
+    bool v_bf16_u4 = (c.v_fmt == 1u && (reinterpret_cast<u64>(v) & 15ull) == 0ull);
+    bool v_f32_f4 = (c.v_fmt == 0u && (reinterpret_cast<u64>(v) & 15ull) == 0ull);
+    bool o_bf16_u4 = (c.o_fmt == 1u && (reinterpret_cast<u64>(out) & 15ull) == 0ull);
     float s_reg[2][4][4]; twy_zero_s<4u>(s_reg);
 
     while (sm.meta[7] < rows) {
-        twy_scan_chunk(slots, positions, rows, s, sm.row_idx, sm.meta, warp, lane);
-        u32 cnt = sm.meta[0], action = sm.meta[2], dup_r = sm.meta[3];
-        if (dup_r != 0xFFFFFFFFu) { twy_copy_dup(out, dup_r, sm.meta[6], heads, h, width, v_base, SSD_VTILE, o_fmt, tid, sm.meta); continue; }
+        u32 cnt = twy_fetch_chunk<SSD_VTILE, 4u>(c, s_reg, slots, positions, state, out, heads, width, rows, sm.row_idx, sm.meta);
+        if (cnt == 0xFFFFFFFFu) continue;
         if (cnt == 0u) break;
-        u32 leaf = cnt - 1u;
-        if (tid == 0u) { sm.meta[4] = 1u; sm.meta[5] = sm.meta[8]; sm.meta[6] = sm.row_idx[leaf]; sm.meta[7] = sm.meta[1]; }
-        if (action == 2u) twy_zero_s<4u>(s_reg);
-        else if (action == 1u) twy_load_s<4u>(s_reg, state, state_base, width, v_base, warp, g, t);
-        __syncthreads();
-        if (cnt <= 3u) {
-#pragma unroll 1
-            for (u32 step = 0u; step < cnt; step++)
-                ssd_seq_step(sm, s_reg, q, k, v, decay, rate, out, heads, kv_heads, width, h, kh, v_base, sm.row_idx[step], io_mask, tid, warp, g, t);
-            if (store == 0u && sm.meta[7] >= rows) break;
-            continue;
-        }
-        bool bad = false;
-        if (warp == 0u) {
-            float gv = 0.0f, bv = 0.0f;
-            if (lane < cnt) {
-                u64 rh = u64(sm.row_idx[lane]) * u64(heads) + u64(h);
-                float raw_g = twy_load_io(decay, rh, g_fmt); bv = twy_load_io(rate, rh, r_fmt);
-                if (!(raw_g <= 0.0f) || !(fabsf(bv) <= 1e4f)) bad = true;
-                gv = fmaxf(fminf(raw_g, 0.0f), -88.0f);
-            }
-            sm.aux[1][lane] = bv;
-            float sc = gv;
-#pragma unroll
-            for (u32 off = 1u; off < TWY_CHUNK; off <<= 1u) { float up = __shfl_up_sync(0xFFFFFFFFu, sc, off); if (lane >= off) sc += up; }
-            float gc_val = (lane < cnt) ? sc : 0.0f, gc_leaf = __shfl_sync(0xFFFFFFFFu, gc_val, leaf);
-            sm.aux[0][lane] = gc_val;
-            sm.aux[2][lane] = (lane < cnt) ? __expf(gc_val) : 0.0f;
-            sm.aux[3][lane] = (lane < cnt) ? __expf(gc_leaf - gc_val) : 0.0f;
-        }
-        bad |= twy_load_qk<true>(sm.buf_k, sm.buf_q, sm.row_idx, q, k, kv_heads, kh, cnt, q_fmt, k_fmt, bf16_u4, f32_f4, tid, 0x461Cu, 1e4f);
+        bool bad = (cnt <= 3u) || ((c.warp == 0u) && twy_scan_decay_rate<true>(sm, decay, rate, heads, c.h, cnt, c.g_fmt, c.r_fmt, c.lane));
+        if (cnt > 3u) bad |= twy_load_qk<true>(sm.buf_k, sm.buf_q, sm.row_idx, q, k, kv_heads, c.kh, cnt, c.q_fmt, c.k_fmt, c.bf16_u4, c.f32_f4, c.tid, 0x461Cu, 1e4f);
         if (__syncthreads_or(bad ? 1 : 0) != 0) {
 #pragma unroll 1
             for (u32 step = 0u; step < cnt; step++)
-                ssd_seq_step(sm, s_reg, q, k, v, decay, rate, out, heads, kv_heads, width, h, kh, v_base, sm.row_idx[step], io_mask, tid, warp, g, t);
+                ssd_seq_step(sm, s_reg, q, k, v, decay, rate, out, heads, kv_heads, width, c.h, c.kh, c.v_base, sm.row_idx[step], io_mask, c.tid, c.warp, c.g, c.t);
             if (store == 0u && sm.meta[7] >= rows) break;
             continue;
         }
+        u32 h = c.h, v_base = c.v_base, tid = c.tid, warp = c.warp, lane = c.lane, g = c.g, t = c.t, wm = c.wm, wn = c.wn;
+        u32 v_fmt = c.v_fmt, o_fmt = c.o_fmt;
 #pragma unroll
         for (u32 ni = 0u; ni < 4u; ni++) {
             u32 col0 = (ni << 3u) + (t << 1u), col1 = col0 + 1u;
@@ -768,11 +778,7 @@ TESSERA_FN void ssd_run(
         }
         if (store == 0u && sm.meta[7] >= rows) break;
         // Decay state and apply MMA update S += K_dec @ U.
-        float dec_leaf = sm.aux[2][leaf];
-#pragma unroll
-        for (u32 mi = 0u; mi < 2u; mi++)
-#pragma unroll
-            for (u32 ni = 0u; ni < 4u; ni++) { s_reg[mi][ni][0] *= dec_leaf; s_reg[mi][ni][1] *= dec_leaf; s_reg[mi][ni][2] *= dec_leaf; s_reg[mi][ni][3] *= dec_leaf; }
+        twy_scale_s<4u>(s_reg, sm.aux[2][cnt - 1u]);
 #pragma unroll 1
         for (u32 it = 0u; it < 8u; it++) {
             u32 lin = tid + (it << 7u), dp = lin >> 4u, ap = lin & 15u, a0 = ap << 1u, a1 = a0 + 1u, d0 = dp << 1u;
@@ -799,7 +805,7 @@ TESSERA_FN void ssd_run(
         }
         __syncthreads();
     }
-    if (store != 0u && sm.meta[4] != 0u) twy_store_s<4u>(s_reg, keep, state_base, width, v_base, warp, g, t);
+    if (store != 0u && sm.meta[4] != 0u) twy_store_s<4u>(s_reg, keep, c.state_base, width, c.v_base, c.warp, c.g, c.t);
 }
 
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
