@@ -9,7 +9,7 @@ use common::{
 };
 use tessera_engine::kv::KvConfig;
 use tessera_engine::{
-    Event, Penalties, Prefix, Recipe, Sampling, Settings, Steps, VisualPrompt, VisualSpan,
+    Event, Penalties, Prefix, Recipe, Request, Sampling, Settings, Steps, VisualPrompt, VisualSpan,
 };
 use tessera_graph::{Bf16, Graph};
 use tessera_models::dflash;
@@ -338,21 +338,34 @@ fn visual_fixture() -> (Recipe, usize, usize, Graph, Graph, Vec<u32>, VisualProm
     (paged, page, ctx, t_graph, m_graph, p_vis, vis)
 }
 
+/// An 8-token request for `p` with the image `vis`.
+fn vis_req(p: &[u32], vis: &VisualPrompt) -> Request {
+    let mut r = req(p, 8);
+    r.visual = Some(vis.clone());
+    r
+}
+
+/// Settings, then target-only answers for the image and `next`.
+fn vis_wants(
+    t_graph: &Graph,
+    ctx: usize,
+    (p_vis, vis): (&[u32], &VisualPrompt),
+    next: &[u32],
+) -> (Settings, Vec<u32>, Vec<u32>) {
+    let t_w = weights(t_graph, &mut Noise(263));
+    let settings = host_settings();
+    let mut baseline = open_target(t_graph, &t_w, ctx, &settings);
+    let want_vis = gen_ids(&mut baseline, vis_req(p_vis, vis));
+    let want_next = gen_ids(&mut baseline, req(next, 8));
+    (settings, want_vis, want_next)
+}
+
 #[test]
 fn visual_skip_preempt() {
     let (paged, page, ctx, t_graph, m_graph, p_vis, vis) = visual_fixture();
     let p_txt = ramp(page - 2, 5, 2);
-    let t_w = weights(&t_graph, &mut Noise(263));
-    let settings = host_settings();
-    let mk_vis = || {
-        let mut r = req(&p_vis, 8);
-        r.visual = Some(vis.clone());
-        r
-    };
-
-    let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
-    let want_vis = gen_ids(&mut baseline, mk_vis());
-    let want_txt = gen_ids(&mut baseline, req(&p_txt, 8));
+    let (settings, want_vis, want_txt) = vis_wants(&t_graph, ctx, (&p_vis, &vis), &p_txt);
+    let mk_vis = || vis_req(&p_vis, &vis);
 
     run_tp_preempt(
         (t_graph, m_graph, ctx, page / 2 + 1),
@@ -386,17 +399,8 @@ fn count_kv_files(dir: &std::path::Path) -> usize {
 #[test]
 fn two_visual_preempt() {
     let (paged, page, ctx, t_graph, m_graph, p_vis, vis) = visual_fixture();
-    let t_w = weights(&t_graph, &mut Noise(263));
-    let settings = host_settings();
-    let mk_vis = || {
-        let mut r = req(&p_vis, 8);
-        r.visual = Some(vis.clone());
-        r
-    };
-
-    let mut baseline = open_target(&t_graph, &t_w, ctx, &settings);
-    let want_vis = gen_ids(&mut baseline, mk_vis());
-    let want_txt_same = gen_ids(&mut baseline, req(&p_vis, 8));
+    let (settings, want_vis, want_txt_same) = vis_wants(&t_graph, ctx, (&p_vis, &vis), &p_vis);
+    let mk_vis = || vis_req(&p_vis, &vis);
     let (tmp, tk, mk) = ssd_stores("mtp-two-vis");
 
     run_tp_preempt(
