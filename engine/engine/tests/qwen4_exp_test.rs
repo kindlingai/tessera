@@ -194,6 +194,17 @@ fn bits(floats: &[f32]) -> Vec<u32> {
     floats.iter().map(|x| x.to_bits()).collect()
 }
 
+/// Equal bits when `exact`, else within 1e-5.
+fn same_floats(got: &[f32], want: &[f32], exact: bool) {
+    if exact {
+        assert_eq!(bits(got), bits(want));
+        return;
+    }
+    // A GPU may pick another matmul kernel per row count.
+    let diff = tessera_testkit::max_abs_diff(got, want);
+    assert!(diff < 1e-5, "diff {diff:e}");
+}
+
 /// Multi-slot `commit_rows` keeps per-slot counts and preserves idle slots.
 #[test]
 fn commit_rows_multi() {
