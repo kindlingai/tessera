@@ -222,7 +222,7 @@ fn scoped_trellis_knobs() {
     let miss_r: Vec<&str> = miss_s.iter().map(String::as_str).collect();
     let hit = scoped_tree(&g, 16, "sm_120", &hit_r);
     let miss_rows = scoped_tree(&g, 16, "sm_120", &miss_r);
-    let miss_chip = scoped_tree(&g, 16, "sm_121", &hit_r);
+    let miss_chip = scoped_tree(&g, 16, "sm_90", &hit_r);
     let eval = |t: &Tree| {
         (
             dtr_ks(4, 1024, 4096, t, "trellis_turned"),
@@ -239,13 +239,21 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&miss_rows), miss_want);
     assert_eq!(eval(&miss_chip), miss_want);
 
-    for (chip, tile, qa, o) in [("sm_120", 128, 6, 2), ("sm_121", 64, 1, 1)] {
+    for (chip, tile_sm, tile_md, qa, o, rpe, sw) in [
+        ("sm_120", 128, 128, 6, 2, 192, 0),
+        ("sm_121", 64, 128, 3, 1, 64, 1),
+        ("sm_90", 64, 64, 1, 1, 192, 0),
+    ] {
         let t = scoped_tree(&g, 512, chip, &[]);
+        let pf = super::moe_prefill::PrefillMoeTune::at(&t.knobs, super::plan_target(&t, 512));
         let got = (
+            resolve_tile(&t, "trellis_turned", 512, 128, false),
             resolve_tile(&t, "trellis_turned", 512, 512, false),
             cuda_pre_ks(&t, "trellis_turned", 512, 2048, 6144, 128),
             cuda_pre_ks(&t, "trellis_turned", 512, 6144, 4096, 128),
+            moe::prefill_min_rows(&t, 64, 8),
+            pf.down_swizzle(),
         );
-        assert_eq!(got, (Ok(tile), qa, o));
+        assert_eq!(got, (Ok(tile_sm), Ok(tile_md), qa, o, rpe, sw));
     }
 }

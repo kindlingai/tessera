@@ -52,7 +52,8 @@ tessera_registry::knob_table! {
     down_min_blocks, knob 1..=8, unset;
     ordered, knob 0..=1, unset;
     bm, knob 16..=64, unset;
-    down_swizzle, knob 0..=16, unset;
+    down_swizzle = 0, knob 0..=16;
+    down_swizzle = 1, chip "sm_121";
 }
 
 fn prep_smem(mx8: bool, bm: usize) -> usize {
@@ -754,11 +755,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .down_min_blocks()
         .map(|v| v as u32)
         .or((!mx8 && bm <= 32 && m.dk2 == 3).then_some(3));
-    let down_swizzle = if order {
-        0
-    } else {
-        tune.down_swizzle().unwrap_or(0) as u32
-    };
+    let down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
     let out_len = m.rows * m.out_dim;
     let out_bf16 = tree.node(at).form.name() == "bf16";
     let mut drafts = vec![
