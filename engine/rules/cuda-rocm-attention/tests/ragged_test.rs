@@ -210,7 +210,7 @@ fn hit(k: K, s: &Step, be: &str) -> bool {
     }
 }
 
-/// What a plan must hold.
+/// Expected plan contents.
 #[derive(Clone, Copy)]
 enum W {
     /// The kernel names of all steps, in order.
