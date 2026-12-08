@@ -20,6 +20,8 @@ pub enum StepInput<'a> {
     Host(&'a Tensor),
     /// Device-resident F32 buffer copied D2D (`[rows, width]`).
     Device { addr: u64, width: usize },
+    /// Device-resident U32 vector copied D2D (`[rows]`).
+    DeviceU32 { addr: u64 },
     /// Host F32 prefix rows followed by device F32 tail.
     Prepend {
         head: &'a [f32],
@@ -373,6 +375,15 @@ impl StepRunner {
                     }
                     fill_d2d(&mut *self.runner, slot, addr, width, rows, filled)?;
                 }
+                StepInput::DeviceU32 { addr } => {
+                    let plain_u32 = slot.form.dtype() == DType::U32
+                        && slot.form.block() == 1
+                        && slot.form.bytes(1) == 4;
+                    if !plain_u32 || rows == 0 || slot.len != filled {
+                        return Err(RunError::InputShape(at).into());
+                    }
+                    fill_d2d(&mut *self.runner, slot, addr, 1, rows, filled)?;
+                }
                 StepInput::Prepend {
                     head,
                     tail_addr,
@@ -539,6 +550,89 @@ impl StepRunner {
         Ok(Some((ptr, width)))
     }
 
+    /// Stages `rows` leading U32 elements of active plan `inputs`.
+    pub fn stage_inputs_u32(
+        &mut self,
+        stage_id: u32,
+        inputs: &[usize],
+        rows: usize,
+    ) -> Result<Option<Vec<u64>>, Error> {
+        if rows == 0 || inputs.is_empty() {
+            return Ok(None);
+        }
+        let mut src_addrs = Vec::with_capacity(inputs.len());
+        let plan_in = &self.runner.plan().inputs;
+        for &idx in inputs {
+            let Some(&slot) = plan_in.get(idx) else {
+                return Ok(None);
+            };
+            let plain_u32 = slot.form.dtype() == DType::U32
+                && slot.form.block() == 1
+                && slot.form.bytes(1) == 4;
+            if !plain_u32 || slot.len < rows {
+                return Ok(None);
+            }
+            let Some(addr) = self.runner.address(slot) else {
+                return Ok(None);
+            };
+            src_addrs.push(addr);
+        }
+        let chunk = rows * 4;
+        let Some((base, epoch)) = self.alloc_stage(stage_id, inputs.len() * chunk)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(inputs.len());
+        for (i, src_addr) in src_addrs.into_iter().enumerate() {
+            let dst_off = i * chunk;
+            self.runner.tap_stage(TapStageOp::Copy {
+                slot: stage_id,
+                epoch,
+                dst_off,
+                src_addr,
+                bytes: chunk,
+            })?;
+            out.push(base + dst_off as u64);
+        }
+        Ok(Some(out))
+    }
+
+    /// Allocates a device staging buffer of `bytes` under `stage_id`.
+    pub fn alloc_stage(
+        &mut self,
+        stage_id: u32,
+        bytes: usize,
+    ) -> Result<Option<(u64, u64)>, Error> {
+        let TapStageOut::Addr { ptr, epoch } = self.runner.tap_stage(TapStageOp::Alloc {
+            slot: stage_id,
+            bytes,
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((ptr, epoch)))
+    }
+
+    /// Reads `count` little-endian `u32` values from stage `stage_id`.
+    pub fn read_stage_u32(
+        &mut self,
+        stage_id: u32,
+        epoch: u64,
+        count: usize,
+    ) -> Result<Vec<u32>, Error> {
+        let mut raw = vec![0u8; count * 4];
+        self.runner.tap_stage(TapStageOp::Read {
+            slot: stage_id,
+            epoch,
+            dst: &mut raw,
+        })?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect())
+    }
+
     /// Draws one token per row from F32 logits on device.
     pub fn sample_rows(
         &mut self,
@@ -547,6 +641,20 @@ impl StepRunner {
         rows: &[tessera_run::SampleRow],
     ) -> Result<Option<Vec<u32>>, Error> {
         Ok(self.runner.sample_rows(slot, vocab, rows)?)
+    }
+
+    /// Queues row sampling into device pointer `dst` without sync.
+    pub fn sample_rows_into(
+        &mut self,
+        slot: Slot,
+        vocab: usize,
+        rows: &[tessera_run::SampleRow],
+        dst: u64,
+        param_slot: (usize, usize),
+    ) -> Result<bool, Error> {
+        Ok(self
+            .runner
+            .sample_rows_into(slot, vocab, rows, dst, param_slot)?)
     }
 
     /// Executes `entry` on `inputs`, returning every output in `wants`.

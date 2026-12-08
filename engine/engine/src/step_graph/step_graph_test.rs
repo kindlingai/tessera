@@ -99,13 +99,33 @@ fn bucketed_prefill_matches_interp() {
     assert_eq!(filled0, 12);
     let _ = runner.output_addr(slots0[0]);
     let _ = runner.stage_rows(slots0[0], 0, 10, filled0).unwrap();
-    let _ = runner
-        .sample_rows(
-            slots0[0],
-            h,
-            &[tessera_run::SampleRow::new(0.0, 1.0, 0.0, 0.5, 1)],
-        )
-        .unwrap();
+    assert!(runner.stage_inputs_u32(2, &[1, 2], 10).unwrap().is_none());
+    assert!(runner.alloc_stage(1, 16).unwrap().is_none());
+    let _ = runner.read_stage_u32(1, 0, 0).unwrap();
+    let sample_row = [tessera_run::SampleRow::new(0.0, 1.0, 0.0, 0.5, 1)];
+    let _ = runner.sample_rows(slots0[0], h, &sample_row).unwrap();
+    assert!(
+        !runner
+            .sample_rows_into(slots0[0], h, &sample_row, 0, (0, 1))
+            .unwrap()
+    );
+    assert!(
+        runner
+            .launch_step(
+                0,
+                &[
+                    StepInput::Host(&ple0),
+                    StepInput::DeviceU32 { addr: 0 },
+                    StepInput::Host(&sl0),
+                ],
+                10,
+                9,
+                1,
+                taps_only,
+                true,
+            )
+            .is_err()
+    );
     let got0 = runner.read_rows(slots0[0], 10, filled0).unwrap();
     assert_eq!(got0.len(), 10 * h);
     let last_r = runner.read_row(slots0[0], 9, filled0).unwrap();

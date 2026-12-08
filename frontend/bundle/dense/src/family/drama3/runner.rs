@@ -625,6 +625,26 @@ impl Drama3Runner {
         } else {
             (None, out0[0])
         };
+        let params_for = |slots_state: &[SlotState], cb_idx: usize| -> Vec<_> {
+            live.iter()
+                .map(|&(_, s, _)| {
+                    residual_sample_row(
+                        &slots_state[s].sampling,
+                        slots_state[s].frame_idx,
+                        cb_idx as u32,
+                    )
+                })
+                .collect()
+        };
+        let staged_meta = (n_res > 1)
+            .then(|| self.tower.stage_inputs_u32(2, &[3, 4], m))
+            .transpose()?
+            .flatten();
+        let stage = (n_res > 0)
+            .then(|| self.tower.alloc_stage(1, n_res * m * 4))
+            .transpose()?
+            .flatten();
+        let mut async_codes: Option<(u64, u64)> = None;
         let mut prev_codes = vec![0u32; m];
         let draw_layer = |tower: &mut StepRunner,
                           slots_state: &[SlotState],
@@ -634,16 +654,7 @@ impl Drama3Runner {
                           results: &mut [[i32; ROW_WIDTH]],
                           prev_codes: &mut [u32]|
          -> Result<()> {
-            let params: Vec<_> = live
-                .iter()
-                .map(|&(_, s, _)| {
-                    residual_sample_row(
-                        &slots_state[s].sampling,
-                        slots_state[s].frame_idx,
-                        cb_idx as u32,
-                    )
-                })
-                .collect();
+            let params = params_for(slots_state, cb_idx);
             if let Some(drawn) = tower.sample_rows(logits_slot, res_vocab, &params)? {
                 for (row_i, &(out_i, _, _)) in live.iter().enumerate() {
                     let code = drawn[row_i].min(res_vocab as u32 - 1);
@@ -664,28 +675,48 @@ impl Drama3Runner {
             Ok(())
         };
 
-        draw_layer(
-            &mut self.tower,
-            &self.slots,
-            logits0_slot,
-            filled0,
-            1,
-            &mut results,
-            &mut prev_codes,
-        )?;
+        let p0 = params_for(&self.slots, 1);
+        if let Some((codes_ptr, codes_epoch)) = stage
+            && self
+                .tower
+                .sample_rows_into(logits0_slot, res_vocab, &p0, codes_ptr, (0, n_res))?
+        {
+            async_codes = Some((codes_ptr, codes_epoch));
+        } else {
+            draw_layer(
+                &mut self.tower,
+                &self.slots,
+                logits0_slot,
+                filled0,
+                1,
+                &mut results,
+                &mut prev_codes,
+            )?;
+        }
 
-        // Entries 2..=R: residual layers with device-chained hidden state.
+        // Entries 2..=R: residual layers chained on device.
         for r in 1..n_res {
-            let code_t = Tensor::u32(vec![m], prev_codes.clone());
             let prev_h = carried.take().expect("carried hidden");
+            let code_t = async_codes
+                .is_none()
+                .then(|| Tensor::u32(vec![m], prev_codes.clone()));
+            let code_in = match (&async_codes, &code_t) {
+                (Some((codes_ptr, _)), _) => StepInput::DeviceU32 {
+                    addr: codes_ptr + ((r - 1) * m * 4) as u64,
+                },
+                (None, Some(t)) => StepInput::Host(t),
+                _ => unreachable!(),
+            };
+            let (pos_in, sl_in) = match staged_meta.as_deref() {
+                Some([pos_addr, sl_addr]) => (
+                    StepInput::DeviceU32 { addr: *pos_addr },
+                    StepInput::DeviceU32 { addr: *sl_addr },
+                ),
+                _ => (StepInput::Host(&pos_t), StepInput::Host(&sl_t)),
+            };
             let (out_r, filled_r) = self.tower.launch_step(
                 1 + r,
-                &[
-                    prev_h.as_input(),
-                    StepInput::Host(&code_t),
-                    StepInput::Host(&pos_t),
-                    StepInput::Host(&sl_t),
-                ],
+                &[prev_h.as_input(), code_in, pos_in, sl_in],
                 m,
                 furthest,
                 m,
@@ -703,15 +734,38 @@ impl Drama3Runner {
             } else {
                 out_r[0]
             };
-            draw_layer(
-                &mut self.tower,
-                &self.slots,
-                logits_slot,
-                filled_r,
-                r + 1,
-                &mut results,
-                &mut prev_codes,
-            )?;
+            if let Some((codes_ptr, _)) = async_codes {
+                let pr = params_for(&self.slots, r + 1);
+                if !self.tower.sample_rows_into(
+                    logits_slot,
+                    res_vocab,
+                    &pr,
+                    codes_ptr + (r * m * 4) as u64,
+                    (r, n_res),
+                )? {
+                    return Err("device sampler unavailable mid-tower".into());
+                }
+            } else {
+                draw_layer(
+                    &mut self.tower,
+                    &self.slots,
+                    logits_slot,
+                    filled_r,
+                    r + 1,
+                    &mut results,
+                    &mut prev_codes,
+                )?;
+            }
+        }
+
+        if let Some((_, codes_epoch)) = async_codes {
+            let all = self.tower.read_stage_u32(1, codes_epoch, n_res * m)?;
+            for r in 0..n_res {
+                for (row_i, &(out_i, _, _)) in live.iter().enumerate() {
+                    let code = all[r * m + row_i].min(res_vocab as u32 - 1);
+                    results[out_i][2 + r] = code as i32;
+                }
+            }
         }
 
         for &(out_i, s, _) in &live {
