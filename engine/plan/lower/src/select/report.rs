@@ -29,6 +29,16 @@ pub struct Finding {
     pub rejections: Vec<Rejection>,
 }
 
+/// A composite body outside a rule's verified list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unverified {
+    pub rule: &'static str,
+    pub composite: &'static str,
+    pub body: u64,
+    /// The composite's last output.
+    pub node: tessera_graph::NodeId,
+}
+
 /// Summary of fast-path misses and weight widenings for a plan.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
@@ -38,6 +48,8 @@ pub struct Report {
     pub unused_favor: Option<String>,
     pub weight_widens: usize,
     pub findings: Vec<Finding>,
+    /// Composites a rule declined for an unlisted body.
+    pub unverified: Vec<Unverified>,
     /// Rules that proposed at each chosen graph node.
     pub offered: Vec<(tessera_graph::NodeId, Vec<&'static str>)>,
     /// Costed ways at chosen nodes with more than one.
@@ -49,7 +61,8 @@ pub struct Report {
 impl Report {
     /// Whether any site fell off fast path or widened weights.
     pub fn has_fallbacks(&self) -> bool {
-        !self.findings.is_empty() || self.unused_favor.is_some() || self.weight_widens > 0
+        let found = !self.findings.is_empty() || !self.unverified.is_empty();
+        found || self.unused_favor.is_some() || self.weight_widens > 0
     }
 
     fn site_count(&self, region: bool) -> usize {
@@ -117,6 +130,10 @@ impl Report {
         if self.weight_widens > 0 {
             parts.push(format!("{} weight widens", self.weight_widens));
         }
+        if !self.unverified.is_empty() {
+            let n = self.unverified.len();
+            parts.push(format!("{n} unverified composite bodies"));
+        }
         let ms = self.fallback_ms();
         if self.total_ms > 0.0 && ms > 0.0 {
             let pct = self.percent(ms);
@@ -161,6 +178,13 @@ impl Report {
         );
         if let Some(favor) = &self.unused_favor {
             let _ = writeln!(out, "  favored rule `{favor}` covered 0 steps");
+        }
+        for u in &self.unverified {
+            let (rule, name, body, node) = (u.rule, u.composite, u.body, u.node.0);
+            let _ = writeln!(
+                out,
+                "  rule `{rule}` declined `{name}` at node {node}: body {body:#018x} is unverified"
+            );
         }
         for (i, f) in self.findings.iter().take(top).enumerate() {
             let share = if self.total_ms > 0.0 && f.ms > 0.0 {
@@ -476,6 +500,35 @@ fn add_regions(
     }
 }
 
+/// Named regions with a body outside a rule's list.
+fn unverified(cover: &Cover<'_>) -> Vec<Unverified> {
+    let kind = cover.device.cluster.kind(EDGE as usize);
+    let mut out = Vec::new();
+    for want in crate::sites::WANTS.iter() {
+        let rule = cover.rules.iter().find(|r| r.name == want.rule);
+        let runs =
+            |r: &&Rule| applicable(r, kind, &cover.device.platform) || cover.device.favors(r.name);
+        if !rule.is_some_and(runs) {
+            continue;
+        }
+        for region in &cover.tree.g.regions {
+            let named = region.named.as_ref().filter(|n| n.name == want.name);
+            let (Some(named), Some(_)) = (named, cover.tree.anchor(region)) else {
+                continue;
+            };
+            if !want.bodies.contains(&named.body) {
+                out.push(Unverified {
+                    rule: want.rule,
+                    composite: want.name,
+                    body: named.body,
+                    node: *region.outputs.iter().max().expect("an anchored region"),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Intermediate cover scan captured before choices are consumed.
 pub(crate) struct Scan {
     groups: Groups,
@@ -608,6 +661,7 @@ pub(crate) fn finish_report(
         unused_favor,
         weight_widens,
         findings,
+        unverified: unverified(cover),
         offered: scan.offered,
         variants: scan.variants,
         knobs,

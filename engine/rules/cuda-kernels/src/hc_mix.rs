@@ -150,7 +150,7 @@ tessera_lower::want! {
         inputs: ["x", "down", "inject"],
         outputs: ["down", "inject"],
         values: ["down_scale", "inject_scale", "inject_gain"],
-        bodies: [0x20ba_9517_653a_6df6],
+        bodies: [0x5832_18a0_7bd4_12ca],
     }
 }
 
@@ -186,6 +186,7 @@ fn check_hc_down_inject(
         inputs: [x, w_dn, w_inj],
         outputs: [down, inject],
         values: [s1_dn, s1_inj, s2_inj],
+        counts: [],
         compute,
     } = sites::Named::find(tree, at, &DOWN_INJECT)?;
     let hn_bf16 = form_bf16(tree.node(x).form)?;

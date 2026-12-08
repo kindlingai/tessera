@@ -329,7 +329,7 @@ tessera_lower::want! {
         inputs: ["x", "down", "inject"],
         outputs: ["down", "inject"],
         values: ["down_scale", "inject_scale", "inject_gain"],
-        bodies: [0x20ba_9517_653a_6df6],
+        bodies: [0x5832_18a0_7bd4_12ca],
     }
 }
 
@@ -338,6 +338,7 @@ fn propose_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         inputs: [x, w_dn, w_inj],
         outputs: [down, inject],
         values: [s1_dn, s1_inj, s2_inj],
+        counts: [],
         ..
     } = sites::Named::find(tree, at, &DOWN_INJECT)?;
     let [rows, n_dn, k] = gemv_sizes(tree, x, w_dn, down)?;

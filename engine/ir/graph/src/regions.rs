@@ -1,6 +1,6 @@
 //! Checks composite regions, and cuts them out of a graph.
 
-use crate::dims::{DimExpr, Shape};
+use crate::dims::DimExpr;
 use crate::infer::{ErrorKind, TypeError};
 use crate::node::{
     Act, Attend, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Named,
@@ -96,8 +96,15 @@ fn value_node(g: &Graph, r: &Region, v: &Value) -> Option<NodeId> {
     inside(r, id).then_some(id)
 }
 
-/// Reads the constant of value `name` in `r`.
-pub fn value(g: &Graph, r: &Region, name: &str) -> Result<f32, String> {
+/// A named value, read from its node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Number {
+    Float(f32),
+    Count(u64),
+}
+
+/// Reads value `name` of `r` from its node.
+pub fn value(g: &Graph, r: &Region, name: &str) -> Result<Number, String> {
     let named = r.named.as_ref().ok_or("the region has no name")?;
     let lost = |why: &str| format!("composite `{}`: value `{name}` {why}", named.name);
     let v = named.values.iter().find(|v| v.name == name);
@@ -105,9 +112,13 @@ pub fn value(g: &Graph, r: &Region, name: &str) -> Result<f32, String> {
     let id = value_node(g, r, v).ok_or_else(|| lost("points outside the composite"))?;
     match &g.node(id).op {
         Op::Row(Row(stages)) => match stages[..] {
-            [Stage::Scale(by)] => Ok(by),
+            [Stage::Scale(by)] => Ok(Number::Float(by)),
             _ => Err(lost("points at a node without one constant")),
         },
+        Op::Conv(c) => Ok(Number::Count(c.dilation.into())),
+        Op::Select(Select::TopK {
+            k: DimExpr::Const(k),
+        }) => Ok(Number::Count(*k)),
         _ => Err(lost("points at a node without one constant")),
     }
 }
@@ -186,49 +197,75 @@ impl Hasher for Fnv {
     }
 }
 
-/// Hashes kernel parameters. Floats, sizes and ids stay out.
+/// Hashes what fixes a formula. Counts and ids stay out.
 trait Keyed {
     fn key<H: Hasher>(&self, h: &mut H);
 }
 
-macro_rules! key_by_hash {
-    ($($ty:ty),*) => {$(
+/// Hashes a variant's name, so variants can move.
+fn tag<H: Hasher>(h: &mut H, name: &str) {
+    name.hash(h);
+}
+
+impl Keyed for bool {
+    fn key<H: Hasher>(&self, h: &mut H) {
+        self.hash(h);
+    }
+}
+
+impl Keyed for f32 {
+    fn key<H: Hasher>(&self, _: &mut H) {}
+}
+
+impl<T: Keyed> Keyed for Option<T> {
+    fn key<H: Hasher>(&self, h: &mut H) {
+        self.is_some().hash(h);
+        if let Some(inner) = self {
+            inner.key(h);
+        }
+    }
+}
+
+/// Tags an enum of plain variants by name.
+macro_rules! key_tags {
+    ($ty:ident { $($variant:ident),* }) => {
         impl Keyed for $ty {
             fn key<H: Hasher>(&self, h: &mut H) {
-                self.hash(h);
+                tag(h, match self {$($ty::$variant => stringify!($variant),)*});
             }
         }
-    )*};
+    };
 }
 
-macro_rules! key_skipped {
-    ($($ty:ty),*) => {$(
-        impl Keyed for $ty {
-            fn key<H: Hasher>(&self, _: &mut H) {}
-        }
-    )*};
-}
+key_tags!(Act {
+    Gelu,
+    GeluTanh,
+    Silu,
+    Sigmoid,
+    Relu,
+    Softplus,
+    Exp,
+    Tanh,
+    SignedSqrt
+});
+key_tags!(DType {
+    F32,
+    Bf16,
+    F16,
+    Fp8,
+    I32,
+    U32,
+    U8,
+    Bool
+});
+key_tags!(Pairs { Adjacent, Halves });
 
-key_by_hash!(
-    u32,
-    bool,
-    [u32; 3],
-    Vec<u32>,
-    Option<u32>,
-    Pairs,
-    Act,
-    DType,
-    Mask
-);
-key_by_hash!(Option<QsaMrope>);
-key_skipped!(f32, DimExpr, Shape);
-
-/// Keys every field. `kept` fields count as set or unset.
+/// Keys the first fields. `kept` fields count as set.
 macro_rules! key_fields {
-    ($ty:ident { $($f:ident),* } kept { $($k:ident),* }) => {
+    ($ty:ident { $($f:ident),* } counts { $($c:ident),* } kept { $($k:ident),* }) => {
         impl Keyed for $ty {
             fn key<H: Hasher>(&self, h: &mut H) {
-                let $ty { $($f,)* $($k,)* } = self;
+                let $ty { $($f,)* $($c: _,)* $($k,)* } = self;
                 $($f.key(h);)*
                 $($k.is_some().hash(h);)*
             }
@@ -236,13 +273,40 @@ macro_rules! key_fields {
     };
 }
 
-key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias } kept {});
-key_fields!(Conv { dilation, tree } kept { state });
-key_fields!(Delta { scale, tree } kept { state });
-key_fields!(Ssm {} kept { state });
-key_fields!(GroupIndex { ratio, rope, theta, eps, group_topk, candidate_topk } kept { raw_state, group_cache });
-key_fields!(Hca { ratio, window, rope, scale, eps } kept { state });
-key_fields!(Qsa { compress, budget, rotary, theta, eps, ragged, mrope } kept { block_cache });
+key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias } counts {} kept {});
+key_fields!(Conv { tree } counts { dilation } kept { state });
+key_fields!(Delta { scale, tree } counts {} kept { state });
+key_fields!(Ssm {} counts {} kept { state });
+key_fields!(GroupIndex { theta, eps } counts { ratio, rope, group_topk, candidate_topk } kept { raw_state, group_cache });
+key_fields!(Hca { scale, eps } counts { ratio, window, rope } kept { state });
+key_fields!(Qsa { theta, eps, ragged, mrope } counts { compress, budget, rotary } kept { block_cache });
+key_fields!(QsaMrope { interleaved } counts { sections } kept {});
+
+/// A stage field. Integers there are counts.
+trait StageField {
+    fn field<H: Hasher>(&self, h: &mut H);
+}
+
+macro_rules! stage_fields {
+    (counts { $($c:ty),* } keyed { $($k:ty),* }) => {
+        $(impl StageField for $c {
+            fn field<H: Hasher>(&self, _: &mut H) {}
+        })*
+        $(impl StageField for $k {
+            fn field<H: Hasher>(&self, h: &mut H) {
+                self.key(h);
+            }
+        })*
+    };
+}
+
+stage_fields!(counts { u32, [u32; 3] } keyed { f32, bool, Act, Pairs });
+
+impl StageField for Option<u32> {
+    fn field<H: Hasher>(&self, h: &mut H) {
+        self.is_some().hash(h);
+    }
+}
 
 macro_rules! key_stages {
     ($(
@@ -253,13 +317,20 @@ macro_rules! key_stages {
         $(as $method:ident)?
         => $lower:tt {$($col:tt)*}
     )*) => {
+        impl Stage {
+            /// The variant's name, whatever its position.
+            pub(crate) fn tag(&self) -> &'static str {
+                match self {$(Stage::$name { .. } => stringify!($name),)*}
+            }
+        }
+
         impl Keyed for Stage {
             fn key<H: Hasher>(&self, h: &mut H) {
-                std::mem::discriminant(self).hash(h);
+                tag(h, self.tag());
                 match self {$(
                     Stage::$name $(($tb))? $({$($f),*})? => {
-                        $($tb.key(h);)?
-                        $($($f.key(h);)*)?
+                        $($tb.field(h);)?
+                        $($($f.field(h);)*)?
                     }
                 )*}
             }
@@ -269,43 +340,64 @@ macro_rules! key_stages {
 
 crate::stages!(key_stages);
 
+impl Keyed for Mask {
+    fn key<H: Hasher>(&self, h: &mut H) {
+        match self {
+            Mask::Causal => tag(h, "Causal"),
+            Mask::Bidirectional => tag(h, "Bidirectional"),
+            // The distance is a count.
+            Mask::Within(_) => tag(h, "Within"),
+            Mask::Back(_) => tag(h, "Back"),
+            Mask::Packed { causal } => {
+                tag(h, "Packed");
+                causal.key(h);
+            }
+        }
+    }
+}
+
 impl Keyed for Select {
     fn key<H: Hasher>(&self, h: &mut H) {
-        std::mem::discriminant(self).hash(h);
         match self {
-            Select::Gather | Select::Take => {}
-            Select::TopK { k } => k.key(h),
-            Select::Balance { experts, extra } => {
-                experts.key(h);
-                extra.key(h);
-            }
+            Select::Gather => tag(h, "Gather"),
+            Select::Take => tag(h, "Take"),
+            Select::TopK { k: _ } => tag(h, "TopK"),
+            Select::Balance {
+                experts: _,
+                extra: _,
+            } => tag(h, "Balance"),
         }
     }
 }
 
 impl Keyed for View {
     fn key<H: Hasher>(&self, h: &mut H) {
-        std::mem::discriminant(self).hash(h);
         match self {
-            View::Reshape(shape) => shape.key(h),
-            View::Slice { axis, start, len } => {
-                axis.key(h);
-                start.key(h);
-                len.key(h);
+            View::Reshape(_) => tag(h, "Reshape"),
+            View::Slice {
+                axis,
+                start: _,
+                len: _,
+            } => {
+                tag(h, "Slice");
+                h.write_u32(*axis);
             }
-            View::Permute(order) => order.key(h),
-            View::Expand { axis, to } => {
-                axis.key(h);
-                to.key(h);
+            View::Permute(order) => {
+                tag(h, "Permute");
+                order.hash(h);
             }
-            View::Concat => {}
+            View::Expand { axis, to: _ } => {
+                tag(h, "Expand");
+                h.write_u32(*axis);
+            }
+            View::Concat => tag(h, "Concat"),
         }
     }
 }
 
 impl Keyed for Op {
     fn key<H: Hasher>(&self, h: &mut H) {
-        std::mem::discriminant(self).hash(h);
+        tag(h, self.tag());
         match self {
             // Ports, weights and kept rows are ids.
             Op::Input { .. } | Op::Weight(_) | Op::Append(_) | Op::Matmul => {}
@@ -321,7 +413,7 @@ impl Keyed for Op {
             Op::Select(s) => s.key(h),
             Op::View(v) => v.key(h),
             Op::Cast(to) => to.key(h),
-            Op::Mean(axis) | Op::Mix(axis) => axis.key(h),
+            Op::Mean(axis) | Op::Mix(axis) => h.write_u32(*axis),
         }
     }
 }

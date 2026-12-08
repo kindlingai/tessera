@@ -273,7 +273,7 @@ pub struct Hca {
 }
 
 /// Multi-axis rotary parameters for QSA block keys.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct QsaMrope {
     /// Pairs per axis, zero-padded to three axes.
@@ -364,7 +364,7 @@ impl Mask {
 pub struct Row(pub Vec<Stage>);
 
 /// Which two elements of a row rotate together.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pairs {
     /// Elements `2j` and `2j + 1`.
     Adjacent,
@@ -373,7 +373,7 @@ pub enum Pairs {
     Halves,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     /// `0.5 * x * (1 + erf(x / sqrt(2)))`.
     Gelu,

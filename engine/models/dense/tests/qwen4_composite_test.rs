@@ -3,7 +3,7 @@ use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
 use tessera_graph::{Act, DimExpr, DimName, Graph, Op, Row, Stage, body_hash, trim};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::sites::{WANTS, Want, unmet};
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Recipe, Settings, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Recipe, Settings, explain, lower};
 use tessera_models_core::Stack;
 use tessera_models_dense::qwen4_exp::{self, HC_DOWN_INJECT, Ple, RotatedMoe};
 use tessera_models_dense::qwen35::Recurrent;
@@ -109,11 +109,28 @@ fn composite_lowers() {
     assert_eq!(fused(&relu(false)), 0);
 }
 
-/// A changed activation under the same name stops lowering.
+/// An unlisted body lowers by nodes and is reported.
 #[test]
-#[should_panic(expected = "is not verified for body")]
-fn changed_body_panics() {
-    fused(&relu(true));
+fn changed_body_declines() {
+    let g = relu(true);
+    assert_eq!(fused(&g), 0);
+    let report = explain(&g, 0, &SIZES, &device()).unwrap();
+    let body = g
+        .regions
+        .iter()
+        .find_map(|r| r.named.as_ref())
+        .unwrap()
+        .body;
+    let found = report.unverified.iter();
+    let found: Vec<_> = found.map(|u| (u.rule, u.composite, u.body)).collect();
+    assert_eq!(found, [("cuda_hc_down_inject", HC_DOWN_INJECT, body); 4]);
+    assert!(
+        report
+            .format(0)
+            .contains("declined `hc_down_inject` at node")
+    );
+    let traced = explain(&traced(), 0, &SIZES, &device()).unwrap();
+    assert_eq!(traced.unverified, []);
 }
 
 /// Trim keeps a pre-mix whose nodes share one row set.

@@ -22,7 +22,7 @@ use crate::Compute;
 use crate::rule::{Read, gather};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
-use tessera_graph::{Composite, Graph, NodeId, Op, Stage as Step, body_hash, value};
+use tessera_graph::{Composite, Graph, NodeId, Number, Op, Stage as Step, body_hash, value};
 
 /// A pattern a rule asks for at a node.
 pub trait Pattern: Sized {
@@ -157,6 +157,8 @@ pub struct Want {
     pub inputs: &'static [&'static str],
     pub outputs: &'static [&'static str],
     pub values: &'static [&'static str],
+    /// Integer values, read from an op's count.
+    pub counts: &'static [&'static str],
     /// Each `body_hash` the rule is verified against.
     pub bodies: &'static [u64],
 }
@@ -185,6 +187,7 @@ macro_rules! want {
             inputs: [$($input:literal),* $(,)?],
             outputs: [$($output:literal),* $(,)?],
             values: [$($value:literal),* $(,)?],
+            $(counts: [$($count:literal),* $(,)?],)?
             bodies: [$($body:literal),* $(,)?] $(,)?
         }
     ) => {
@@ -195,6 +198,7 @@ macro_rules! want {
             inputs: &[$($input),*],
             outputs: &[$($output),*],
             values: &[$($value),*],
+            counts: &[$($($count),*)?],
             bodies: &[$($body),*],
         };
         const _: () = {
@@ -208,13 +212,15 @@ macro_rules! want {
 
 /// A named composite met at its last output.
 #[derive(Clone, Debug)]
-pub struct Named<const I: usize, const O: usize, const V: usize> {
+pub struct Named<const I: usize, const O: usize, const V: usize, const C: usize> {
     /// One node per wanted input, in the want's order.
     pub inputs: [T; I],
     /// One node per wanted output, in the want's order.
     pub outputs: [T; O],
     /// One value per wanted value, in the want's order.
     pub values: [f32; V],
+    /// One count per wanted count, in the want's order.
+    pub counts: [u64; C],
     /// The precision all its nodes share, if one.
     pub compute: Option<Compute>,
 }
@@ -233,18 +239,15 @@ fn sized<X, const N: usize>(want: &Want, kind: &str, found: Vec<X>) -> [X; N] {
     }
 }
 
-impl<const I: usize, const O: usize, const V: usize> Named<I, O, V> {
+impl<const I: usize, const O: usize, const V: usize, const C: usize> Named<I, O, V, C> {
     /// The composite `want` names, met at `at`.
     pub fn find(tree: &Tree, at: T, want: &Want) -> Option<Self> {
         let regions = tree.regions_at(at).iter().map(|&i| &tree.g.regions[i]);
         let (region, named) = regions
             .filter_map(|r| Some((r, r.named.as_ref()?)))
             .find(|(_, n)| n.name == want.name)?;
-        if let Some(why) = want.unverified(named.body) {
-            panic!("{why}");
-        }
-        // A graph pass changed the body. Inside nodes lower it.
-        if body_hash(tree.g, region) != named.body {
+        // Inside nodes lower an unlisted or changed body.
+        if !want.bodies.contains(&named.body) || body_hash(tree.g, region) != named.body {
             return None;
         }
         let node = |ids: &[NodeId], kind: &str, declared: &[String], name: &str| {
@@ -256,10 +259,11 @@ impl<const I: usize, const O: usize, const V: usize> Named<I, O, V> {
         let outputs = outputs.map(|n| node(&region.outputs, "output", &named.outputs, n));
         let (inputs, outputs): (Option<Vec<T>>, Option<Vec<T>>) =
             (inputs.collect(), outputs.collect());
-        let mut values = Vec::with_capacity(want.values.len());
-        for name in want.values {
+        let (mut values, mut counts) = (Vec::new(), Vec::new());
+        for name in want.values.iter().chain(want.counts) {
             match value(tree.g, region, name) {
-                Ok(value) => values.push(value),
+                Ok(Number::Float(value)) => values.push(value),
+                Ok(Number::Count(count)) => counts.push(count),
                 Err(why) => panic!("{why}"),
             }
         }
@@ -267,6 +271,7 @@ impl<const I: usize, const O: usize, const V: usize> Named<I, O, V> {
             inputs: sized(want, "inputs", inputs?),
             outputs: sized(want, "outputs", outputs?),
             values: sized(want, "values", values),
+            counts: sized(want, "counts", counts),
             compute: tree.compute_in(region),
         })
     }
@@ -294,6 +299,7 @@ pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
             ("input", want.inputs, &n.inputs),
             ("output", want.outputs, &n.outputs),
             ("value", want.values, &values),
+            ("value", want.counts, &values),
         ];
         for (kind, wanted, declared) in sides {
             if let Some(lost) = wanted.iter().find(|w| !declared.iter().any(|d| d == *w)) {
