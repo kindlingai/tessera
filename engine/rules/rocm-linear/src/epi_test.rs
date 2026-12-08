@@ -205,7 +205,7 @@ fn rocm_bf16_wmma_selection() {
     let int4 = tessera_lower::form::named("int4_g32").unwrap();
     let int4_dev = dev.pinned(Pins::default().pin("w", int4));
     for (k, n, m, want_entry) in [
-        (2304u64, 2304u64, 1u64, "rocm_gemv_int4"),
+        (2304u64, 2304u64, 1u64, "rocm_g12_int4_r4"),
         (2304, 2304, 8, "rocm_mm_int4_r16_sk"),
         (2304, 3072, 32, "rocm_mm_int4_r32_sk"),
         (2304, 200058, 32, "rocm_mm_int4_r32"),
