@@ -1,4 +1,4 @@
-use super::runner::{Drama3Runner, residual_tower_rules, shared_tower_rules};
+use super::runner::{Drama3Runner, tower_rules};
 use super::sample::FrameSampling;
 use super::sliced::{ArcOffer, SlicedHeadOffer};
 use std::path::Path;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tessera_bundle_core::pins;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::Settings;
-use tessera_engine::drama3::{Config, tower_residual_stepper, tower_shared_stepper};
+use tessera_engine::drama3::{Config, tower_stepper};
 use tessera_tokenize::hf::Hf;
 
 struct Mem(Vec<(Slice, Vec<f32>)>);
@@ -167,18 +167,16 @@ fn sliced_head_pins() {
 
     let cfg = Config::small();
     let offer = tiny_offer();
+    let heads = vec![
+        ("audio_decoder_mtp.heads.0.weight".into(), 16),
+        ("audio_decoder_mtp.heads.1.weight".into(), 16),
+    ];
+    let tw_offer = SlicedHeadOffer::wrap_prefixes(Box::new(ArcOffer(offer)), &heads).unwrap();
     pins(
-        &tower_shared_stepper(&cfg.tower, 2, 16),
-        &*offer,
-        1,
-        &[&shared_tower_rules(1)],
-    )
-    .unwrap();
-    pins(
-        &tower_residual_stepper(&cfg.tower, 2, 16),
-        &ArcOffer(offer),
-        1,
-        &[&residual_tower_rules(0)],
+        &tower_stepper(&cfg.tower, 2, 16),
+        &*tw_offer,
+        3,
+        &[&tower_rules(1, 2)],
     )
     .unwrap();
 }
@@ -218,6 +216,22 @@ fn runner_prefill_and_step() {
     assert_eq!(f1_a, f1_b);
     let valid_main = |t: i32| t == cfg.special.eos as i32 || cfg.special.is_semantic(t as u32);
     assert!(valid_main(f0_a[0][0]) && valid_main(f1_a[0][0]));
+    // Bucketed prefill (10 paired rows -> bucket 12) matches deterministically.
+    let mut long_prompt = vec![0i32; 11 * 11];
+    for i in 0..11 {
+        long_prompt[i * 11] = if i % 2 == 0 { 3 } else { 17 };
+        if i % 2 == 1 {
+            (
+                long_prompt[i * 11 + 1],
+                long_prompt[i * 11 + 2],
+                long_prompt[i * 11 + 3],
+            ) = (1, 2, 3);
+        }
+    }
+    r1.prefill_slot(1, &long_prompt, 11, &samp).unwrap();
+    r2.prefill_slot(1, &long_prompt, 11, &samp).unwrap();
+    assert_eq!(r1.step_frames(&[1]).unwrap(), r2.step_frames(&[1]).unwrap());
+
     r1.deactivate_slot(0);
     assert_eq!(r1.step_tower(&[0]).unwrap()[0][0], cfg.special.eos as i32);
     assert!(Drama3Runner::open(Path::new("/nonexistent/drama3"), None, 1, 16, &settings).is_err());

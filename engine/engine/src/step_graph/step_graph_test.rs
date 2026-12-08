@@ -1,4 +1,4 @@
-use super::StepRunner;
+use super::{StepInput, StepRunner};
 use tessera_graph::Role;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
@@ -57,4 +57,76 @@ fn matches_interp_wants() {
     assert!(max_abs_diff(out0[0].floats().unwrap(), want0[0].floats().unwrap()) < 1e-4);
     assert!(max_abs_diff(out1[0].floats().unwrap(), want1[0].floats().unwrap()) < 1e-4);
     assert!(max_abs_diff(out1[1].floats().unwrap(), want1[1].floats().unwrap()) < 1e-4);
+}
+
+#[test]
+fn bucketed_prefill_matches_interp() {
+    let cfg = Config::small();
+    let g = tts_stepper::<PlainExperts>(&cfg);
+    let mut noise = Noise(19);
+    let ws = weights(&g, &mut noise);
+    let loaded: Vec<Weight> = ws.iter().cloned().map(Weight::Floats).collect();
+    let settings = Settings::default();
+    let mut runner = StepRunner::open(g.clone(), 16, &Recipe::default(), &settings).unwrap();
+    for (at, w) in loaded.iter().enumerate() {
+        runner.load_one(at as u32, w).unwrap();
+    }
+
+    // 10 rows pad into row_bucket(10) = 12, then decode row 10.
+    assert_eq!(runner.bucket_rows(10), 12);
+    let taps_only = Wants::role(&g, 0, Role::Taps);
+    runner.warm_step(0, 10, 1, taps_only).unwrap();
+
+    let h = cfg.stack.hidden as usize;
+    let ple0 = Tensor::f32(vec![10, h], (0..10 * h).map(|_| noise.draw()).collect());
+    let pos0 = Tensor::u32(vec![10], (0..10).collect());
+    let sl0 = Tensor::u32(vec![10], vec![0; 10]);
+    let (slots0, filled0) = runner
+        .launch_step(
+            0,
+            &[
+                StepInput::Host(&ple0),
+                StepInput::Host(&pos0),
+                StepInput::Host(&sl0),
+            ],
+            10,
+            9,
+            1,
+            taps_only,
+            true,
+        )
+        .unwrap();
+    assert_eq!(filled0, 12);
+    let _ = runner.output_addr(slots0[0]);
+    let _ = runner.stage_rows(slots0[0], 0, 10, filled0).unwrap();
+    let _ = runner
+        .sample_rows(
+            slots0[0],
+            h,
+            &[tessera_run::SampleRow::new(0.0, 1.0, 0.0, 0.5, 1)],
+        )
+        .unwrap();
+    let got0 = runner.read_rows(slots0[0], 10, filled0).unwrap();
+    assert_eq!(got0.len(), 10 * h);
+
+    let ple1 = Tensor::f32(vec![1, h], (0..h).map(|_| noise.draw()).collect());
+    let pos1 = Tensor::u32(vec![1], vec![10]);
+    let sl1 = Tensor::u32(vec![1], vec![0]);
+    let got1 = runner
+        .run_step(
+            0,
+            &[ple1.clone(), pos1.clone(), sl1.clone()],
+            1,
+            10,
+            1,
+            Wants::ALL,
+        )
+        .unwrap();
+
+    let mut store = Store::default();
+    let want0 = run_kept(&g, &ws, &mut store, 0, &[ple0, pos0, sl0]).unwrap();
+    let want1 = run_kept(&g, &ws, &mut store, 0, &[ple1, pos1, sl1]).unwrap();
+    assert!(max_abs_diff(got0.floats().unwrap(), want0[0].floats().unwrap()) < 1e-4);
+    assert!(max_abs_diff(got1[0].floats().unwrap(), want1[0].floats().unwrap()) < 1e-4);
+    assert!(max_abs_diff(got1[1].floats().unwrap(), want1[1].floats().unwrap()) < 1e-4);
 }
