@@ -799,7 +799,7 @@ pub fn reference(model: &str) -> Option<PathBuf> {
 }
 
 /// The header hiprtc gives each kernel.
-pub const HIPRTC_H: &str = include_str!("../../../models/dense/tests/hiprtc.h");
+pub const HIPRTC_H: &str = include_str!("../../../models/dense/src/hiprtc.h");
 /// nvcc flags that emit PTX.
 pub const CUDA_FLAGS: &str = "nvcc --std=c++17 --diag-suppress=177 -ptx";
 /// From this major version, nvcc targets take the `a` suffix.
