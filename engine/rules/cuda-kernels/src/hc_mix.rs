@@ -146,10 +146,11 @@ fn hc_di_load(k: &HcDownInject, _: usize) -> Option<Load> {
 
 tessera_lower::want! {
     /// HyperConn down rows and inject gates of one input.
-    const DOWN_INJECT = "hc_down_inject" {
+    const DOWN_INJECT = "cuda_hc_down_inject" reads "hc_down_inject" {
         inputs: ["x", "down", "inject"],
         outputs: ["down", "inject"],
         values: ["down_scale", "inject_scale", "inject_gain"],
+        bodies: [0xfce7_0f63_1f4c_3a46],
     }
 }
 

@@ -22,7 +22,7 @@ use crate::Compute;
 use crate::rule::{Read, gather};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
-use tessera_graph::{Composite, Graph, NodeId, Op, Stage as Step};
+use tessera_graph::{Composite, Graph, NodeId, Op, Stage as Step, body_hash, value};
 
 /// A pattern a rule asks for at a node.
 pub trait Pattern: Sized {
@@ -151,10 +151,23 @@ fn scale(tree: &Tree, inputs: &[T], t: T) -> Option<(usize, usize)> {
 /// The composite, ports and values a rule reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Want {
+    /// The rule that reads the composite.
+    pub rule: &'static str,
     pub name: &'static str,
     pub inputs: &'static [&'static str],
     pub outputs: &'static [&'static str],
     pub values: &'static [&'static str],
+    /// Each `body_hash` the rule is verified against.
+    pub bodies: &'static [u64],
+}
+
+impl Want {
+    /// Why `body` is outside `bodies`, if it is.
+    fn unverified(&self, body: u64) -> Option<String> {
+        let (rule, name) = (self.rule, self.name);
+        let why = format!("rule `{rule}` is not verified for body {body:#018x} of `{name}`");
+        (!self.bodies.contains(&body)).then_some(why)
+    }
 }
 
 gather! {
@@ -168,18 +181,21 @@ gather! {
 macro_rules! want {
     (
         $(#[$meta:meta])*
-        $vis:vis const $id:ident = $name:literal {
+        $vis:vis const $id:ident = $rule:literal reads $name:literal {
             inputs: [$($input:literal),* $(,)?],
             outputs: [$($output:literal),* $(,)?],
-            values: [$($value:literal),* $(,)?] $(,)?
+            values: [$($value:literal),* $(,)?],
+            bodies: [$($body:literal),* $(,)?] $(,)?
         }
     ) => {
         $(#[$meta])*
         $vis const $id: $crate::sites::Want = $crate::sites::Want {
+            rule: $rule,
             name: $name,
             inputs: &[$($input),*],
             outputs: &[$($output),*],
             values: &[$($value),*],
+            bodies: &[$($body),*],
         };
         const _: () = {
             $crate::rule::scatter! {
@@ -224,6 +240,13 @@ impl<const I: usize, const O: usize, const V: usize> Named<I, O, V> {
         let (region, named) = regions
             .filter_map(|r| Some((r, r.named.as_ref()?)))
             .find(|(_, n)| n.name == want.name)?;
+        if let Some(why) = want.unverified(named.body) {
+            panic!("{why}");
+        }
+        // A graph pass changed the body. Inside nodes lower it.
+        if body_hash(tree.g, region) != named.body {
+            return None;
+        }
         let node = |ids: &[NodeId], kind: &str, declared: &[String], name: &str| {
             tree.of(ids[place(want, kind, declared, name)])
         };
@@ -235,9 +258,9 @@ impl<const I: usize, const O: usize, const V: usize> Named<I, O, V> {
             (inputs.collect(), outputs.collect());
         let mut values = Vec::with_capacity(want.values.len());
         for name in want.values {
-            match named.values.iter().find(|(v, _)| v == name) {
-                Some((_, value)) => values.push(*value),
-                None => panic!("composite `{}` does not declare value `{name}`", want.name),
+            match value(tree.g, region, name) {
+                Ok(value) => values.push(value),
+                Err(why) => panic!("{why}"),
             }
         }
         Some(Self {
@@ -263,7 +286,10 @@ pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
         ));
     }
     for n in named {
-        let values: Vec<String> = n.values.iter().map(|(v, _)| v.clone()).collect();
+        if let Some(why) = want.unverified(n.body) {
+            return Some(why);
+        }
+        let values: Vec<String> = n.values.iter().map(|v| v.name.clone()).collect();
         let sides = [
             ("input", want.inputs, &n.inputs),
             ("output", want.outputs, &n.outputs),

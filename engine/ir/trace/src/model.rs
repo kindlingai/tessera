@@ -5,9 +5,9 @@ use crate::weights::{Embed, Linears};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_graph::{
-    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Named,
-    Node, NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, Ssm,
-    TensorType, Weight, infer, verify,
+    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Node,
+    NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, Ssm, TensorType,
+    Weight, infer, name_region, verify,
 };
 
 /// Shared by every tensor the description creates.
@@ -433,32 +433,27 @@ impl Model {
     }
 
     /// Marks `body`'s nodes as composite `name`, with named ports.
-    pub fn named<const N: usize>(
+    pub fn named<'v, const N: usize>(
         &self,
         name: &str,
         inputs: &[(&str, &Tensor)],
         outputs: [&str; N],
-        values: &[(&str, f32)],
-        body: impl FnOnce() -> [Tensor; N],
+        body: impl FnOnce() -> ([Tensor; N], Vec<(&'v str, Tensor)>),
     ) -> [Tensor; N] {
-        let outs = self.composite(Composite::Named, body);
-        let mut g = self.g.borrow_mut();
-        let region = g.regions.last_mut().expect("the region just marked");
-        assert_eq!(
-            region.inputs.len(),
-            inputs.len(),
-            "`{name}` must name each value it reads"
-        );
-        let port = |id: &NodeId| match inputs.iter().find(|(_, t)| t.id == *id) {
-            Some((port, _)) => port.to_string(),
-            None => panic!("`{name}` reads node {} through no named port", id.0),
-        };
-        region.named = Some(Named {
-            name: name.into(),
-            inputs: region.inputs.iter().map(port).collect(),
-            outputs: outputs.map(String::from).to_vec(),
-            values: values.iter().map(|(v, x)| (v.to_string(), *x)).collect(),
+        let mut values = Vec::new();
+        let outs = self.composite(Composite::Named, || {
+            let (outs, named) = body();
+            values = named;
+            outs
         });
+        let mut g = self.g.borrow_mut();
+        let mut region = g.regions.pop().expect("the region just marked");
+        let ports: Vec<_> = inputs.iter().map(|(port, t)| (*port, t.id)).collect();
+        let values: Vec<_> = values.iter().map(|(value, t)| (*value, t.id)).collect();
+        if let Err(why) = name_region(&g, &mut region, name, &ports, &outputs, &values) {
+            panic!("{why}");
+        }
+        g.regions.push(region);
         drop(g);
         outs
     }

@@ -1,6 +1,6 @@
 //! Checks the named composite of `qwen4_exp` against linked rules.
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::Graph;
+use tessera_graph::{Act, DimName, Graph, Op, Row, Stage, body_hash};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::sites::{WANTS, Want, unmet};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Recipe, Settings, lower};
@@ -35,11 +35,10 @@ fn wants_declared() {
     for want in WANTS.iter() {
         assert_eq!(unmet(want, &[&g]), None);
     }
+    let real = WANTS.iter().find(|w| w.name == HC_DOWN_INJECT);
     let port = Want {
-        name: HC_DOWN_INJECT,
         inputs: &["x", "gate"],
-        outputs: &[],
-        values: &[],
+        ..*real.expect("a linked want")
     };
     let lost = unmet(&port, &[&g]).expect("an undeclared port");
     assert!(lost.contains("input `gate`"), "{lost}");
@@ -51,10 +50,8 @@ fn wants_declared() {
     assert!(lost.contains("composite `hc_gone`"), "{lost}");
 }
 
-/// Each traced pre-mix lowers to the fused kernel.
-#[test]
-fn composite_lowers() {
-    let g = traced();
+/// A mock GB10 that favors the fused rule.
+fn device() -> Device {
     let platform = Platform {
         backend: "cuda".into(),
         arch: "sm_121".into(),
@@ -74,11 +71,35 @@ fn composite_lowers() {
         favor: Some("cuda_hc_down_inject".into()),
         ..Recipe::default()
     };
-    let dev = Device::guess(&Settings::default())
-        .on(platform)
-        .with(&recipe);
-    let sizes = [(Seqs, 1), (Rows, 32), (Context, 64)];
-    let plan = lower(&g, 0, &sizes, &dev).unwrap();
+    let dev = Device::guess(&Settings::default());
+    dev.on(platform).with(&recipe)
+}
+
+const SIZES: [(DimName, u64); 3] = [(Seqs, 1), (Rows, 32), (Context, 64)];
+
+/// Each traced pre-mix lowers to the fused kernel.
+#[test]
+fn composite_lowers() {
+    let plan = lower(&traced(), 0, &SIZES, &device()).unwrap();
     let fused = |s: &&tessera_lower::Step| s.rule == "cuda_hc_down_inject";
     assert_eq!(plan.steps.iter().filter(fused).count(), 4);
+}
+
+/// A changed activation under the same name stops lowering.
+#[test]
+#[should_panic(expected = "is not verified for body")]
+fn changed_body_panics() {
+    let mut g = traced();
+    let silu = Op::Row(Row(vec![Stage::Act(Act::Silu)]));
+    for i in 0..g.regions.len() {
+        if g.regions[i].named.is_none() {
+            continue;
+        }
+        let at = g.regions[i].outputs[0].0 as usize;
+        assert_eq!(g.nodes[at].op, silu);
+        g.nodes[at].op = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
+        let body = body_hash(&g, &g.regions[i]);
+        g.regions[i].named.as_mut().unwrap().body = body;
+    }
+    let _ = lower(&g, 0, &SIZES, &device());
 }

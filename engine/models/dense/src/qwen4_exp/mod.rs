@@ -43,10 +43,6 @@ struct FinalMixer {
 }
 
 impl FinalMixer {
-    fn down_rows(&self, hn: &Tensor, inv_hc: f32) -> Tensor {
-        hn.matmul(&self.down).scale(inv_hc).act(Act::Silu)
-    }
-
     fn up_mix(&self, hn: &Tensor, down: &Tensor, lead: &[DimExpr]) -> Tensor {
         let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
         hn.mul(&mix_w)
@@ -55,7 +51,8 @@ impl FinalMixer {
     }
 
     fn mix(&self, hn: &Tensor, lead: &[DimExpr], inv_hc: f32) -> Tensor {
-        self.up_mix(hn, &self.down_rows(hn, inv_hc), lead)
+        let down = hn.matmul(&self.down).scale(inv_hc).act(Act::Silu);
+        self.up_mix(hn, &down, lead)
     }
 
     fn apply(&self, hyper: &Tensor, lead: &[DimExpr], hc_count: u64, eps: f32) -> Tensor {
@@ -85,21 +82,18 @@ impl HyperConn {
             ("down", self.mix.down.stored()),
             ("inject", self.inject.stored()),
         ];
-        let values = [
-            ("down_scale", inv_hc),
-            ("inject_scale", inv_hc),
-            ("inject_gain", 2.0),
-        ];
         let body = || {
-            let inj = hn
-                .matmul(&self.inject)
-                .scale(inv_hc)
-                .act(Act::Sigmoid)
-                .scale(2.0);
-            [self.mix.down_rows(&hn, inv_hc), inj]
+            let inj_in = hn.matmul(&self.inject).scale(inv_hc);
+            let inj = inj_in.act(Act::Sigmoid).scale(2.0);
+            let down_in = hn.matmul(&self.mix.down).scale(inv_hc);
+            let values = vec![
+                ("down_scale", down_in.clone()),
+                ("inject_scale", inj_in),
+                ("inject_gain", inj.clone()),
+            ];
+            ([down_in.act(Act::Silu), inj], values)
         };
-        let outputs = ["down", "inject"];
-        let [down, inj] = m.named(HC_DOWN_INJECT, &inputs, outputs, &values, body);
+        let [down, inj] = m.named(HC_DOWN_INJECT, &inputs, ["down", "inject"], body);
         [self.mix.up_mix(&hn, &down, lead), inj]
     }
 }

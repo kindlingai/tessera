@@ -4,8 +4,8 @@ use crate::graphs::push_node;
 use serde::Deserialize;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, Named, NodeId, Op, Output, Port,
-    Region, Role, Row, Shape, Stage, TensorType, View, Weight,
+    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Region,
+    Role, Row, Shape, Stage, TensorType, View, Weight, name_region,
 };
 
 /// The part of the chain in the graph.
@@ -88,19 +88,21 @@ impl Build {
         self.push(Op::Row(Row(vec![stage])), vec![arg], dims.to_vec())
     }
 
-    fn down(&mut self, hn: NodeId, w: NodeId, width: u64) -> NodeId {
+    /// The down output, then its scale node.
+    fn down(&mut self, hn: NodeId, w: NodeId, width: u64) -> [NodeId; 2] {
         let dd = self.with(width);
         let dn = self.push(Op::Matmul, vec![hn, w], dd.clone());
         let dn = self.stage(Stage::Scale(0.25), dn, &dd);
-        self.stage(Stage::Act(Act::Silu), dn, &dd)
+        [self.stage(Stage::Act(Act::Silu), dn, &dd), dn]
     }
 
-    fn inject(&mut self, hn: NodeId, w: NodeId, width: u64) -> NodeId {
+    /// The inject output, then its first scale node.
+    fn inject(&mut self, hn: NodeId, w: NodeId, width: u64) -> [NodeId; 2] {
         let id = self.with(width);
         let inj = self.push(Op::Matmul, vec![hn, w], id.clone());
-        let inj = self.stage(Stage::Scale(0.25), inj, &id);
-        let inj = self.stage(Stage::Act(Act::Sigmoid), inj, &id);
-        self.stage(Stage::Scale(2.0), inj, &id)
+        let first = self.stage(Stage::Scale(0.25), inj, &id);
+        let inj = self.stage(Stage::Act(Act::Sigmoid), first, &id);
+        [self.stage(Stage::Scale(2.0), inj, &id), first]
     }
 
     /// Down and inject outputs of `hn`, in either build order.
@@ -112,39 +114,40 @@ impl Build {
         inject_first: bool,
     ) -> [NodeId; 2] {
         let start = NodeId(self.g.nodes.len() as u32);
-        let outs = if inject_first {
+        let (down, inj) = if inject_first {
             let inj = self.inject(hn, w[1], widths[1]);
-            [self.down(hn, w[0], widths[0]), inj]
+            (self.down(hn, w[0], widths[0]), inj)
         } else {
             let down = self.down(hn, w[0], widths[0]);
-            [down, self.inject(hn, w[1], widths[1])]
+            (down, self.inject(hn, w[1], widths[1]))
         };
         let end = NodeId(self.g.nodes.len() as u32);
-        let inputs = self.g.reads(start, end);
-        let ports = [(hn, "x"), (w[0], "down"), (w[1], "inject")];
-        let port = |id: &NodeId| {
-            let found = ports.iter().find(|(p, _)| p == id);
-            found.expect("a named port").1.to_string()
-        };
-        let values = [
-            ("down_scale", 0.25),
-            ("inject_scale", 0.25),
-            ("inject_gain", 2.0),
-        ];
-        self.g.regions.push(Region {
+        let mut region = Region {
             kind: Composite::Named,
             start,
             end,
-            named: Some(Named {
-                name: "hc_down_inject".into(),
-                inputs: inputs.iter().map(port).collect(),
-                outputs: vec!["down".into(), "inject".into()],
-                values: values.map(|(v, x)| (v.to_string(), x)).to_vec(),
-            }),
-            inputs,
-            outputs: outs.to_vec(),
-        });
-        outs
+            inputs: self.g.reads(start, end),
+            outputs: vec![down[0], inj[0]],
+            named: None,
+        };
+        let ports = [("x", hn), ("down", w[0]), ("inject", w[1])];
+        let values = [
+            ("down_scale", down[1]),
+            ("inject_scale", inj[1]),
+            ("inject_gain", inj[0]),
+        ];
+        let outputs = ["down", "inject"];
+        name_region(
+            &self.g,
+            &mut region,
+            "hc_down_inject",
+            &ports,
+            &outputs,
+            &values,
+        )
+        .expect("a well formed composite");
+        self.g.regions.push(region);
+        [down[0], inj[0]]
     }
 
     /// The mean of four gated up rows.

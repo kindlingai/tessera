@@ -2,8 +2,10 @@
 
 use crate::infer::{ErrorKind, TypeError};
 use crate::node::{
-    Composite, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Region, Role,
+    Composite, Entry, EntryKind, Graph, Named, Node, NodeId, Op, Output, Port, Region, Role, Row,
+    Value,
 };
+use crate::stages::Stage;
 
 fn inside(r: &Region, id: NodeId) -> bool {
     r.start <= id && id < r.end
@@ -79,6 +81,146 @@ fn check_named(r: &Region) -> Result<(), String> {
         return Err(format!("`{}` must name each port once", named.name));
     }
     Ok(())
+}
+
+/// The inside node that `v` points at.
+fn value_node(g: &Graph, r: &Region, v: &Value) -> Option<NodeId> {
+    let mut id = *r.outputs.get(v.output as usize)?;
+    for _ in 0..v.back {
+        id = *g.node(id).args.first()?;
+    }
+    inside(r, id).then_some(id)
+}
+
+/// Reads the constant of value `name` in `r`.
+pub fn value(g: &Graph, r: &Region, name: &str) -> Result<f32, String> {
+    let named = r.named.as_ref().ok_or("the region has no name")?;
+    let lost = |why: &str| format!("composite `{}`: value `{name}` {why}", named.name);
+    let v = named.values.iter().find(|v| v.name == name);
+    let v = v.ok_or_else(|| lost("is undeclared"))?;
+    let id = value_node(g, r, v).ok_or_else(|| lost("points outside the composite"))?;
+    match &g.node(id).op {
+        Op::Row(Row(stages)) => match stages[..] {
+            [Stage::Scale(by)] => Ok(by),
+            _ => Err(lost("points at a node without one constant")),
+        },
+        _ => Err(lost("points at a node without one constant")),
+    }
+}
+
+/// Names region `r` of `g`. `ports` and `values` give nodes.
+pub fn name_region(
+    g: &Graph,
+    r: &mut Region,
+    name: &str,
+    ports: &[(&str, NodeId)],
+    outputs: &[&str],
+    values: &[(&str, NodeId)],
+) -> Result<(), String> {
+    if ports.len() != r.inputs.len() {
+        return Err(format!("`{name}` must name each value it reads"));
+    }
+    let mut inputs = Vec::with_capacity(ports.len());
+    for id in &r.inputs {
+        let port = ports.iter().find(|(_, p)| p == id);
+        let port = port.ok_or_else(|| format!("`{name}` reads node {} unnamed", id.0))?;
+        inputs.push(port.0.to_string());
+    }
+    let mut found = Vec::with_capacity(values.len());
+    for (value, at) in values {
+        let chain = |output: usize| {
+            let mut id = r.outputs[output];
+            let mut back = 0;
+            while id != *at {
+                id = *g.node(id).args.first().filter(|a| inside(r, **a))?;
+                back += 1;
+            }
+            Some(Value {
+                name: value.to_string(),
+                output: output as u32,
+                back,
+            })
+        };
+        let v = (0..r.outputs.len()).find_map(chain);
+        found
+            .push(v.ok_or_else(|| format!("`{name}`: value `{value}` is off every output chain"))?);
+    }
+    (r.kind, r.named) = (
+        Composite::Named,
+        Some(Named {
+            name: name.into(),
+            inputs,
+            outputs: outputs.iter().map(|o| o.to_string()).collect(),
+            values: found,
+            body: 0,
+        }),
+    );
+    for (value_name, _) in values {
+        value(g, r, value_name)?;
+    }
+    let body = body_hash(g, r);
+    r.named.as_mut().expect("just named").body = body;
+    Ok(())
+}
+
+fn fnv(hash: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *hash = (*hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+/// The leading identifier of a `Debug` form.
+fn head(debug: &str) -> &str {
+    let end = debug.find(|c: char| !c.is_alphanumeric());
+    &debug[..end.unwrap_or(debug.len())]
+}
+
+/// An op's kind, without sizes or constants.
+fn kind(op: &Op) -> String {
+    match op {
+        Op::Row(Row(stages)) => {
+            let stage = |s: &Stage| match s {
+                Stage::Act(act) => format!("Act:{act:?}"),
+                _ => head(&format!("{s:?}")).to_string(),
+            };
+            format!(
+                "Row[{}]",
+                stages.iter().map(stage).collect::<Vec<_>>().join(",")
+            )
+        }
+        Op::View(view) => format!("View:{}", head(&format!("{view:?}"))),
+        _ => head(&format!("{op:?}")).to_string(),
+    }
+}
+
+/// Hashes op kinds, wiring, ports and value places of `r`.
+pub fn body_hash(g: &Graph, r: &Region) -> u64 {
+    const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+    let named = r.named.as_ref().expect("a named region");
+    let mut hashes = vec![0u64; (r.end.0 - r.start.0) as usize];
+    for i in r.start.0..r.end.0 {
+        let node = g.node(NodeId(i));
+        let mut h = SEED;
+        fnv(&mut h, kind(&node.op).as_bytes());
+        for a in &node.args {
+            match r.inputs.iter().position(|p| p == a) {
+                Some(port) => fnv(&mut h, format!("<{}>", named.inputs[port]).as_bytes()),
+                None => fnv(&mut h, &hashes[(a.0 - r.start.0) as usize].to_le_bytes()),
+            }
+        }
+        for v in &named.values {
+            if value_node(g, r, v) == Some(NodeId(i)) {
+                fnv(&mut h, format!("@{}", v.name).as_bytes());
+            }
+        }
+        hashes[(i - r.start.0) as usize] = h;
+    }
+    let mut all = SEED;
+    for (name, o) in named.outputs.iter().zip(&r.outputs) {
+        fnv(&mut all, format!(">{name}").as_bytes());
+        fnv(&mut all, &hashes[(o.0 - r.start.0) as usize].to_le_bytes());
+    }
+    all
 }
 
 fn check_nesting(regions: &[Region]) -> Result<(), TypeError> {
