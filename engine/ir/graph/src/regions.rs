@@ -1,11 +1,15 @@
 //! Checks composite regions, and cuts them out of a graph.
 
+use crate::dims::{DimExpr, Shape};
 use crate::infer::{ErrorKind, TypeError};
 use crate::node::{
-    Composite, Entry, EntryKind, Graph, Named, Node, NodeId, Op, Output, Port, Region, Role, Row,
-    Value,
+    Act, Attend, Composite, Conv, Delta, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Named,
+    Node, NodeId, Op, Output, Pairs, Port, Qsa, QsaMrope, Region, Role, Row, Select, Ssm, Value,
+    View,
 };
 use crate::stages::Stage;
+use crate::types::DType;
+use std::hash::{Hash, Hasher};
 
 fn inside(r: &Region, id: NodeId) -> bool {
     r.start <= id && id < r.end
@@ -163,33 +167,162 @@ pub fn name_region(
     Ok(())
 }
 
-fn fnv(hash: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *hash = (*hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+/// FNV-1a, the same on every target.
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
     }
 }
 
-/// The leading identifier of a `Debug` form.
-fn head(debug: &str) -> &str {
-    let end = debug.find(|c: char| !c.is_alphanumeric());
-    &debug[..end.unwrap_or(debug.len())]
+/// Hashes kernel parameters. Floats, sizes and ids stay out.
+trait Keyed {
+    fn key<H: Hasher>(&self, h: &mut H);
 }
 
-/// An op's kind, without sizes or constants.
-fn kind(op: &Op) -> String {
-    match op {
-        Op::Row(Row(stages)) => {
-            let stage = |s: &Stage| match s {
-                Stage::Act(act) => format!("Act:{act:?}"),
-                _ => head(&format!("{s:?}")).to_string(),
-            };
-            format!(
-                "Row[{}]",
-                stages.iter().map(stage).collect::<Vec<_>>().join(",")
-            )
+macro_rules! key_by_hash {
+    ($($ty:ty),*) => {$(
+        impl Keyed for $ty {
+            fn key<H: Hasher>(&self, h: &mut H) {
+                self.hash(h);
+            }
         }
-        Op::View(view) => format!("View:{}", head(&format!("{view:?}"))),
-        _ => head(&format!("{op:?}")).to_string(),
+    )*};
+}
+
+macro_rules! key_skipped {
+    ($($ty:ty),*) => {$(
+        impl Keyed for $ty {
+            fn key<H: Hasher>(&self, _: &mut H) {}
+        }
+    )*};
+}
+
+key_by_hash!(
+    u32,
+    bool,
+    [u32; 3],
+    Vec<u32>,
+    Option<u32>,
+    Pairs,
+    Act,
+    DType,
+    Mask
+);
+key_by_hash!(Option<QsaMrope>);
+key_skipped!(f32, DimExpr, Shape);
+
+/// Keys every field. `kept` fields count as set or unset.
+macro_rules! key_fields {
+    ($ty:ident { $($f:ident),* } kept { $($k:ident),* }) => {
+        impl Keyed for $ty {
+            fn key<H: Hasher>(&self, h: &mut H) {
+                let $ty { $($f,)* $($k,)* } = self;
+                $($f.key(h);)*
+                $($k.is_some().hash(h);)*
+            }
+        }
+    };
+}
+
+key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias } kept {});
+key_fields!(Conv { dilation, tree } kept { state });
+key_fields!(Delta { scale, tree } kept { state });
+key_fields!(Ssm {} kept { state });
+key_fields!(GroupIndex { ratio, rope, theta, eps, group_topk, candidate_topk } kept { raw_state, group_cache });
+key_fields!(Hca { ratio, window, rope, scale, eps } kept { state });
+key_fields!(Qsa { compress, budget, rotary, theta, eps, ragged, mrope } kept { block_cache });
+
+macro_rules! key_stages {
+    ($(
+        $(#[$m:meta])*
+        $name:ident
+        $(($tb:ident: $tty:ty = $ts:expr))?
+        $({$($(#[$fm:meta])* $f:ident: $fty:ty = $fs:expr),* $(,)?})?
+        $(as $method:ident)?
+        => $lower:tt {$($col:tt)*}
+    )*) => {
+        impl Keyed for Stage {
+            fn key<H: Hasher>(&self, h: &mut H) {
+                std::mem::discriminant(self).hash(h);
+                match self {$(
+                    Stage::$name $(($tb))? $({$($f),*})? => {
+                        $($tb.key(h);)?
+                        $($($f.key(h);)*)?
+                    }
+                )*}
+            }
+        }
+    };
+}
+
+crate::stages!(key_stages);
+
+impl Keyed for Select {
+    fn key<H: Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        match self {
+            Select::Gather | Select::Take => {}
+            Select::TopK { k } => k.key(h),
+            Select::Balance { experts, extra } => {
+                experts.key(h);
+                extra.key(h);
+            }
+        }
+    }
+}
+
+impl Keyed for View {
+    fn key<H: Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        match self {
+            View::Reshape(shape) => shape.key(h),
+            View::Slice { axis, start, len } => {
+                axis.key(h);
+                start.key(h);
+                len.key(h);
+            }
+            View::Permute(order) => order.key(h),
+            View::Expand { axis, to } => {
+                axis.key(h);
+                to.key(h);
+            }
+            View::Concat => {}
+        }
+    }
+}
+
+impl Keyed for Op {
+    fn key<H: Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        match self {
+            // Ports, weights and kept rows are ids.
+            Op::Input { .. } | Op::Weight(_) | Op::Append(_) | Op::Matmul => {}
+            Op::Attend(a) => a.key(h),
+            Op::Delta(d) => d.key(h),
+            Op::Ssm(s) => s.key(h),
+            Op::Qsa(q) => q.key(h),
+            Op::Conv(c) => c.key(h),
+            Op::GroupIndex(g) => g.key(h),
+            Op::Hca(a) => a.key(h),
+            Op::Mask(m) => m.key(h),
+            Op::Row(Row(stages)) => stages.iter().for_each(|s| s.key(h)),
+            Op::Select(s) => s.key(h),
+            Op::View(v) => v.key(h),
+            Op::Cast(to) => to.key(h),
+            Op::Mean(axis) | Op::Mix(axis) => axis.key(h),
+        }
     }
 }
 
@@ -200,27 +333,26 @@ pub fn body_hash(g: &Graph, r: &Region) -> u64 {
     let mut hashes = vec![0u64; (r.end.0 - r.start.0) as usize];
     for i in r.start.0..r.end.0 {
         let node = g.node(NodeId(i));
-        let mut h = SEED;
-        fnv(&mut h, kind(&node.op).as_bytes());
+        let mut h = Fnv(SEED);
+        node.op.key(&mut h);
         for a in &node.args {
             match r.inputs.iter().position(|p| p == a) {
-                Some(port) => fnv(&mut h, format!("<{}>", named.inputs[port]).as_bytes()),
-                None => fnv(&mut h, &hashes[(a.0 - r.start.0) as usize].to_le_bytes()),
+                Some(port) => (0u8, &named.inputs[port]).hash(&mut h),
+                None => (1u8, hashes[(a.0 - r.start.0) as usize]).hash(&mut h),
             }
         }
         for v in &named.values {
             if value_node(g, r, v) == Some(NodeId(i)) {
-                fnv(&mut h, format!("@{}", v.name).as_bytes());
+                (2u8, &v.name).hash(&mut h);
             }
         }
-        hashes[(i - r.start.0) as usize] = h;
+        hashes[(i - r.start.0) as usize] = h.finish();
     }
-    let mut all = SEED;
+    let mut all = Fnv(SEED);
     for (name, o) in named.outputs.iter().zip(&r.outputs) {
-        fnv(&mut all, format!(">{name}").as_bytes());
-        fnv(&mut all, &hashes[(o.0 - r.start.0) as usize].to_le_bytes());
+        (name, hashes[(o.0 - r.start.0) as usize]).hash(&mut all);
     }
-    all
+    all.finish()
 }
 
 fn check_nesting(regions: &[Region]) -> Result<(), TypeError> {

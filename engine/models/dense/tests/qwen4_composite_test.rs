@@ -1,6 +1,6 @@
 //! Checks the named composite of `qwen4_exp` against linked rules.
-use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{Act, DimName, Graph, Op, Row, Stage, body_hash};
+use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
+use tessera_graph::{Act, DimExpr, DimName, Graph, Op, Row, Stage, body_hash, trim};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::sites::{WANTS, Want, unmet};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Recipe, Settings, lower};
@@ -77,18 +77,8 @@ fn device() -> Device {
 
 const SIZES: [(DimName, u64); 3] = [(Seqs, 1), (Rows, 32), (Context, 64)];
 
-/// Each traced pre-mix lowers to the fused kernel.
-#[test]
-fn composite_lowers() {
-    let plan = lower(&traced(), 0, &SIZES, &device()).unwrap();
-    let fused = |s: &&tessera_lower::Step| s.rule == "cuda_hc_down_inject";
-    assert_eq!(plan.steps.iter().filter(fused).count(), 4);
-}
-
-/// A changed activation under the same name stops lowering.
-#[test]
-#[should_panic(expected = "is not verified for body")]
-fn changed_body_panics() {
+/// Swaps each pre-mix activation. `stamp` renews the stored hash.
+fn relu(stamp: bool) -> Graph {
     let mut g = traced();
     let silu = Op::Row(Row(vec![Stage::Act(Act::Silu)]));
     for i in 0..g.regions.len() {
@@ -98,8 +88,45 @@ fn changed_body_panics() {
         let at = g.regions[i].outputs[0].0 as usize;
         assert_eq!(g.nodes[at].op, silu);
         g.nodes[at].op = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
-        let body = body_hash(&g, &g.regions[i]);
-        g.regions[i].named.as_mut().unwrap().body = body;
+        if stamp {
+            let body = body_hash(&g, &g.regions[i]);
+            g.regions[i].named.as_mut().unwrap().body = body;
+        }
     }
-    let _ = lower(&g, 0, &SIZES, &device());
+    g
+}
+
+fn fused(g: &Graph) -> usize {
+    let plan = lower(g, 0, &SIZES, &device()).unwrap();
+    let fused = |s: &&tessera_lower::Step| s.rule == "cuda_hc_down_inject";
+    plan.steps.iter().filter(fused).count()
+}
+
+/// A pre-mix fuses. A stale body lowers by nodes.
+#[test]
+fn composite_lowers() {
+    assert_eq!(fused(&traced()), 4);
+    assert_eq!(fused(&relu(false)), 0);
+}
+
+/// A changed activation under the same name stops lowering.
+#[test]
+#[should_panic(expected = "is not verified for body")]
+fn changed_body_panics() {
+    fused(&relu(true));
+}
+
+/// Trim keeps a pre-mix whose nodes share one row set.
+#[test]
+fn trim_keeps_whole() {
+    let g = trim(&traced(), 0).unwrap();
+    let mut picked = Vec::new();
+    for r in g.regions.iter().filter(|r| r.named.is_some()) {
+        assert_eq!(body_hash(&g, r), r.named.as_ref().unwrap().body);
+        let rows = &g.node(r.outputs[0]).ty.shape.0[0];
+        picked.push((r.start, *rows == DimExpr::Dim(Picks)));
+    }
+    picked.sort();
+    let picked: Vec<bool> = picked.iter().map(|p| p.1).collect();
+    assert_eq!(picked, [false, false, true]);
 }
