@@ -27,8 +27,8 @@ tessera_bundle_core::arch!(
         Spot::Type("nemo_speechlm"),
         Spot::Class("Nemotron3_5TranscribeForConditionalGeneration"),
     ],
-    step: step,
-    forward: forward,
+    step: |_, ask| build(ask, true),
+    forward: |_, ask| build(ask, false),
     part: part,
     ple: ple,
 );
@@ -92,26 +92,21 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let slices = offer.slices();
     adjust_padded_ffn(&mut cfg, &slices);
     let make = |c: &Config, rotated: bool| rules_with(c, rotated, &slices);
-    let hosted = is_step && load_ple(ask, &cfg)?.is_some();
-    let traces = if hosted {
-        [
-            program,
-            stepper_host_embed,
-            program_rotated,
-            stepper_rotated_host_embed,
-        ]
+    type Trace = fn(&Config) -> tessera_engine::Graph;
+    let [step_fn, rot_step_fn]: [Trace; 2] = if is_step && load_ple(ask, &cfg)?.is_some() {
+        [stepper_host_embed, stepper_rotated_host_embed]
     } else {
-        [program, stepper, program_rotated, stepper_rotated]
+        [stepper, stepper_rotated]
     };
-    streamed(offer, ask, is_step, cfg, |c| &mut c.stack, make, traces)
-}
-
-fn step(_: &Arch, ask: &Ask) -> Result<Built> {
-    build(ask, true)
-}
-
-fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
-    build(ask, false)
+    streamed(
+        offer,
+        ask,
+        is_step,
+        cfg,
+        |c| &mut c.stack,
+        make,
+        [program, step_fn, program_rotated, rot_step_fn],
+    )
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
