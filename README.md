@@ -99,6 +99,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 | `kimi_k31` | `kimi_k31`, `kimi_linear` | `KimiK31ForConditionalGeneration`, `KimiLinearForCausalLM` |
 | `llama` | `llama` |  |
 | `mla` | DeepSeek-V3 config keys |  |
+| `nemotron_h` | `nemotron_h`, `nemo_speechlm` | `NemotronHForCausalLM`, `Nemotron3_5TranscribeForConditionalGeneration` |
 | `nemotron_parse` | `nemotron_parse` | `RadioMBartPrefixForCausalLM` |
 | `qwen2` | `qwen2` |  |
 | `qwen3` | `qwen3` |  |
@@ -185,6 +186,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense, GEMV, stacked and grouped matmul rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/guest">guest/</a></td><td>tessera-guest</td><td>The recipe module ABI: memory hand-off and the table format</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/intel-linear">intel-linear/</a></td><td>tessera-intel-linear</td><td>Intel Xe2 OpenCL C linear matmul and GEMV lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/intel-trellis">intel-trellis/</a></td><td>tessera-intel-trellis</td><td>Intel Xe2 EXLR8 trellis decode rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/kernels">kernels/</a></td><td>tessera-kernels</td><td>Kernels and the lowering rules for each</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/linear">linear/</a></td><td>tessera-linear</td><td>Generated matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention, indexer and DeltaNet kernels, registered as lowering rules</td></tr>

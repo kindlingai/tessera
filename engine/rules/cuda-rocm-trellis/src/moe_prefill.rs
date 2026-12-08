@@ -52,13 +52,16 @@ tessera_registry::knob_table! {
     down_min_blocks, knob 1..=8, unset;
     ordered, knob 0..=1, unset;
     bm, knob 16..=64, unset;
-    down_swizzle, knob 0..=16, unset;
+    min_rows_per_expert = 0, knob 0..=1024;
+    down_swizzle = 0, knob 0..=16;
+    min_rows_per_expert = 8, chip "sm_121";
+    down_swizzle = 1, chip "sm_121";
 }
 
 fn prep_smem(mx8: bool, bm: usize) -> usize {
     let nt = bm / 8;
     if mx8 {
-        bm * 4 + 2 * nt * 32 + 1024
+        bm * 4 + 2 * nt.min(2) * 272 * 4 + 1024
     } else {
         bm * 4 + 2 * nt.min(4) * 512 * 4
     }
@@ -170,6 +173,13 @@ fn prep2_accepts(p: &PfPrep2, input: usize, form: &dyn Stored) -> bool {
 
 fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
     let has_sg = (p.flags & PF_HAS_SIGNS_IN) != 0;
+    let (tiles, nblk) = (max_tiles(p.rows, p.count, p.bm), p.hidden / BLOCK);
+    let x_bytes = (p.rows / p.repeat) * p.hidden * elem((p.flags & PF_X_BF16) != 0);
+    let (across, down) = if x_bytes >= 16 << 20 {
+        (tiles, nblk)
+    } else {
+        (nblk, tiles)
+    };
     vec![Launch {
         args: vec![
             step.read(0),
@@ -186,8 +196,8 @@ fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
             Arg::value(&p.flags),
         ],
         shape: Shape::Grid {
-            across: p.hidden / BLOCK,
-            down: max_tiles(p.rows, p.count, p.bm),
+            across,
+            down,
             threads: THREADS,
         },
     }]
@@ -259,7 +269,11 @@ fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> (&'static
             2048
         };
         let smem = pf_smem(slot, false, bm, ww);
-        return (["pf_fc1_k2", "pf_dn1_k2", "pf_dn2_k2"][slot], true, smem);
+        let names = match (k2, book) {
+            (9, 3) => ["pf_fc1_k4p5", "pf_dn1_k4p5", "pf_dn2_k4p5"],
+            _ => ["pf_fc1_k2", "pf_dn1_k2", "pf_dn2_k2"],
+        };
+        return (names[slot], true, smem);
     }
     if codes.iter().all(|&c| c == (k2, book)) {
         for (code, names, ww) in PF_FAST {
@@ -327,6 +341,9 @@ fn pf_source(
     }
     if k2_gen {
         defs.push(("PF_ONLY_K2_GEN", 1));
+        if codes.contains(&(9, 3)) {
+            defs.push(("TRELLIS_K4P5", 1));
+        }
         let (k2, book) = codes[0];
         if codes.iter().all(|&(_, b)| b == book) {
             defs.push(("PF_K2_BOOK", book as usize));
@@ -665,12 +682,20 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
 /// Fuses prefill rotated trellis MoE with Mix.
 fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = crate::moe_decode::match_moe_chain(tree, at)?;
-    if m.total_rows < m.pre_min || m.gate.rows <= m.gate.repeat {
+    // Mixed wide FC1 needs local memory. Keep projections separate.
+    if (m.gk2 == 9 || m.uk2 == 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
+        return None;
+    }
+    let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, m.rows));
+    let (rpe, mut pre_min) = (tune.min_rows_per_expert(), m.pre_min);
+    if rpe > 0 && pre_min == m.down.count * 24 {
+        pre_min = m.down.count * rpe;
+    }
+    if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
     let fp8_cost = sm120(&tree.chip);
     let mx8 = fp8_cost && mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
-    let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, m.rows));
 
     let mut prep_flags = if m.x_bf16 { PF_X_BF16 } else { 0 };
     let mut prep_reads = vec![
@@ -743,11 +768,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .down_min_blocks()
         .map(|v| v as u32)
         .or((!mx8 && bm <= 32 && m.dk2 == 3).then_some(3));
-    let down_swizzle = if order {
-        0
-    } else {
-        tune.down_swizzle().unwrap_or(0) as u32
-    };
+    let down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
     let out_len = m.rows * m.out_dim;
     let out_bf16 = tree.node(at).form.name() == "bf16";
     let mut drafts = vec![

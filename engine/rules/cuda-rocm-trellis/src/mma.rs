@@ -20,32 +20,32 @@ const ROCM_SMEM_PRE: usize = 21_504;
 /// x rows the ROCm `_v1`, `_v3`, `_n1`, `_n2` entries stage.
 const ROCM_NARROW_ROWS: [usize; 4] = [1, 3, 4, 8];
 
+/// Plain and split entry names per x-row staging.
+macro_rules! entry_set {
+    ($base:literal, $($rows:literal),*) => {
+        [$(concat!($base, $rows), concat!($base, $rows, "s")),*]
+    };
+}
+
 fn dtr_entry(t: &TrellisMma) -> &'static str {
     let ti = usize::from(t.tile > 8) + usize::from(t.tile > 16);
     if is_mul1_f16(t.book) {
         return ["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"][ti];
     }
+    if t.bits == 9 {
+        return ["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"][ti];
+    }
     if is_k2_form(t.bits, t.book) {
         return ["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"][ti];
     }
     let s = usize::from(t.ks > 1);
-    match (t.tile, t.bits, t.book, t.turned) {
-        (8, 8, 0, true) => ["dtr_k4_t1", "dtr_k4_t1s"][s],
-        (8, 8, 0, false) => ["dtr_k4_p1", "dtr_k4_p1s"][s],
-        (16, 8, 0, true) => ["dtr_k4_t2", "dtr_k4_t2s"][s],
-        (32, 8, 0, true) => ["dtr_k4_t4", "dtr_k4_t4s"][s],
-        (8, 8, 1, true) => ["dtr_k4_mul1_t1", "dtr_k4_mul1_t1s"][s],
-        (16, 8, 1, true) => ["dtr_k4_mul1_t2", "dtr_k4_mul1_t2s"][s],
-        (32, 8, 1, true) => ["dtr_k4_mul1_t4", "dtr_k4_mul1_t4s"][s],
+    match (t.bits, t.book, t.turned) {
+        (8, 0, true) => entry_set!("dtr_k4_", "t1", "t2", "t4")[2 * ti + s],
+        (8, 0, false) if t.tile == 8 => ["dtr_k4_p1", "dtr_k4_p1s"][s],
+        (8, 1, true) => entry_set!("dtr_k4_mul1_", "t1", "t2", "t4")[2 * ti + s],
+        (8, 4, true) => entry_set!("dtr_k4_pmul1x_", "t1", "t2", "t4")[2 * ti + s],
         _ => ["dtr_gen1", "dtr_gen2", "dtr_gen4"][ti],
     }
-}
-
-/// Plain and split entry names per x-row staging.
-macro_rules! rocm_set {
-    ($base:literal, $($rows:literal),*) => {
-        [$(concat!($base, $rows), concat!($base, $rows, "s")),*]
-    };
 }
 
 fn rocm_small_entry(t: &TrellisMma) -> &'static str {
@@ -55,10 +55,10 @@ fn rocm_small_entry(t: &TrellisMma) -> &'static str {
         "rocm_dtr_gen2"
     };
     let set = match (t.bits, t.book, t.turned) {
-        (4, 0, true) => rocm_set!("rocm_dtr_k4_", "t1", "v1", "v3", "n1", "n2"),
-        (4, 0, false) => rocm_set!("rocm_dtr_k4_", "p1", "p1", "p1", "p1", "p1"),
-        (3, 2, true) => rocm_set!("rocm_dtr_k3_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
-        (2, 2, true) => rocm_set!("rocm_dtr_k2_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
+        (4, 0, true) => entry_set!("rocm_dtr_k4_", "t1", "v1", "v3", "n1", "n2"),
+        (4, 0, false) => entry_set!("rocm_dtr_k4_", "p1", "p1", "p1", "p1", "p1"),
+        (3, 2, true) => entry_set!("rocm_dtr_k3_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
+        (2, 2, true) => entry_set!("rocm_dtr_k2_pmcgx_", "t1", "v1", "v3", "n1", "n2"),
         _ => return generic,
     };
     let mut rows = 0;
@@ -120,8 +120,13 @@ fn dtr_source(t: &TrellisMma) -> Source {
     defs.push(("MMA_ONLY_KIND", 1));
     if is_mul1_f16(t.book) {
         defs.push(("MMA_ONLY_M1F", t.bits as usize));
+    } else if entry.starts_with("dtr_k4_pmul1x_") {
+        defs.push(("MMA_ONLY_DTR_PMUL1X", 1));
     } else if is_k2_form(t.bits, t.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
+        if t.bits == 9 {
+            defs.push(("TRELLIS_K4P5", 1));
+        }
     }
     if t.epi != 0 {
         defs.push(("DTR_EPI", t.epi as usize));
@@ -215,7 +220,7 @@ dtr_mma_kernel! {
         accepts: mma_accepts,
         emits: mma_emits,
         rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
-        cuda_smem: |t: &TrellisMma| if is_mul1_f16(t.book) { DTR_WIDE_SMEM } else { DTR_SMEM },
+        cuda_smem: |t: &TrellisMma| if is_mul1_f16(t.book) { DTR_WIDE_SMEM } else if t.bits == 9 { DTR_SMEM + 1024 } else { DTR_SMEM },
         rocm_entry: rocm_small_entry,
         cuda_source: dtr_source,
         launches: mma_launches,
@@ -307,6 +312,7 @@ macro_rules! pre_k2_entry {
             (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, $t.ks > 1),
             (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, $t.ks > 1),
             (3, 6) => pre_k2_entry!(@pair "dtr_pre_pmul_k6_", $nt, $t.ks > 1),
+            (3, 9) => pre_k2_entry!(@pair "dtr_pre_pmul_k9_", $nt, $t.ks > 1),
             (3, _) => pre_k2_entry!(@pair "dtr_pre_pmul_k8_", $nt, $t.ks > 1),
             (4, 3) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k3_", $nt, $t.ks > 1),
             (4, _) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k5_", $nt, $t.ks > 1),

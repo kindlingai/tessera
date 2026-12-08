@@ -2431,6 +2431,7 @@ dependencies = [
 name = "tessera-cuda-kernels"
 version = "0.1.0"
 dependencies = [
+ "tessera-attention",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2601,6 +2602,7 @@ name = "tessera-engine-hooks"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "sha2",
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",
@@ -2801,6 +2803,18 @@ dependencies = [
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-intel-trellis"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-graph",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3296,6 +3310,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-intel-linear",
+ "tessera-intel-trellis",
  "tessera-interp",
  "tessera-kernels",
  "tessera-linear",

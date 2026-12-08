@@ -47,7 +47,8 @@ TESSERA_FN u32 flash_pack_f16(float a, float b) {
 TESSERA_FN u32 flash_e4m3x2_to_f16x2(u32 p, bool hi) {
 #if defined(__GFX12__)
     typedef float v2f __attribute__((ext_vector_type(2)));
-    v2f v = __builtin_amdgcn_cvt_pk_f32_fp8(p, hi);
+    v2f v = hi ? __builtin_amdgcn_cvt_pk_f32_fp8(p, true)
+               : __builtin_amdgcn_cvt_pk_f32_fp8(p, false);
     return __builtin_bit_cast(u32, __builtin_amdgcn_cvt_pkrtz(v[0], v[1]));
 #else
     u32 sel = hi ? 0x04030402u : 0x04010400u;
@@ -74,10 +75,12 @@ constexpr u32 flash_bk() {
 #endif
 }
 
-// KV_FMT: 0 = f32, 1 = bf16, 2 = fp8 e4m3, 3 = int4_g32.
+// KV_FMT: f32(0), bf16(1), fp8(2), int4(3), nvfp4(4).
 template <u32 KV_FMT>
 TESSERA_FN float4 flash_load4(const u8* buf, u64 off) {
-    if constexpr (KV_FMT == 3u) {
+    if constexpr (KV_FMT == 4u) {
+        return prim::load_nvfp4x4(buf, off);
+    } else if constexpr (KV_FMT == 3u) {
         const u8* p = buf + (off >> 5u) * 18ull;
         float sc = prim::from_fp16(*reinterpret_cast<const u16*>(p));
         u16 w = *reinterpret_cast<const u16*>(p + 2u + (static_cast<u32>(off & 31u) >> 1u));

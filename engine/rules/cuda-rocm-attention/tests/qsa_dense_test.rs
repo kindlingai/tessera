@@ -10,7 +10,7 @@ use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Qsa, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_run::open;
@@ -308,7 +308,7 @@ fn qsa_dense_selection() {
                     ..Default::default()
                 })
             };
-            for &kv in &[FP8_FORM, BF16_FORM, F32_FORM] {
+            for &kv in &[FP8_FORM, BF16_FORM, F32_FORM, NVFP4_FORM] {
                 for &io in &[F32_FORM, BF16_FORM] {
                     let dev = cuda_device(layout, pins_with(io, kv), Compute::Bf16);
                     let plan = lower(&g_case, 0, &sizes, &dev).unwrap();
@@ -580,7 +580,12 @@ fn qsa_dense_ragged() {
             cfg: qsa_cfg(4, 128),
             ..Default::default()
         };
-        for &(kv, tol) in &[(F32_FORM, 2.5e-2), (BF16_FORM, 2.5e-2), (FP8_FORM, 6.0e-2)] {
+        for &(kv, tol) in &[
+            (F32_FORM, 2.5e-2),
+            (BF16_FORM, 2.5e-2),
+            (FP8_FORM, 6.0e-2),
+            (NVFP4_FORM, 1.5e-1),
+        ] {
             for &io in &[F32_FORM, BF16_FORM] {
                 run_ragged_parity(
                     &settings,
