@@ -568,19 +568,6 @@ impl Engine {
         Ok((ids, taps.into_host(self.runner.as_ref(), width)?))
     }
 
-    /// One launch of `rows`: full logits and tapped states.
-    pub fn step_logits(&mut self, rows: &[Row]) -> Result<(Vec<f32>, Vec<f32>), Error> {
-        let width = self.taps.ok_or(Error::Taps)?;
-        let vocab = self.vocab.ok_or(Error::Scores)?;
-        let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let wants = Wants::roles(&self.graph, self.full, &[Role::Logits, Role::Taps]);
-        let outputs = self.run(rows, &all, Head::Full(None), wants)?;
-        let logits = self.read_floats(outputs[0], rows.len() * vocab)?;
-        let taps = self.read_floats(outputs[1], rows.len() * width)?;
-        self.report();
-        Ok((logits, taps))
-    }
-
     /// One launch: the likeliest token after each slot's last row.
     pub fn last(&mut self, rows: &[Row]) -> Result<Vec<u32>, Error> {
         self.launch(rows, &ends(rows), Head::Full(None))

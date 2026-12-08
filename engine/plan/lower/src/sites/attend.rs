@@ -380,17 +380,6 @@ impl Pattern for Ssm {
     }
 }
 
-impl Ssm {
-    /// Output elements at the most rows.
-    pub fn out(&self) -> usize {
-        let count = match self.state {
-            Some(_) => self.rows.most(),
-            None => self.seqs * self.rows.most(),
-        };
-        count * self.heads * self.head_dim
-    }
-}
-
 /// A compressed group DSA indexer site, whole-sequence or ragged.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupIndex {
