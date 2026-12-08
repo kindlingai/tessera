@@ -55,15 +55,19 @@ impl AsrConfig {
     /// Parses `audio_config.asr_config` from `config.json`.
     pub fn read(k: &mut Keys, max_frames: u64) -> Self {
         let at = At::top().child("audio_config").child("asr_config");
-        k.fix(&at, HIDDEN_ACT.name, json!("gelu"));
-        let (rope_theta, rotary_fraction) = read_rope(k, &at, 0.5);
+        Self::read_at(k, &at, 0.5, max_frames)
+    }
+
+    fn read_at(k: &mut Keys, at: &At, default_frac: f32, max_frames: u64) -> Self {
+        k.fix(at, HIDDEN_ACT.name, json!("gelu"));
+        let (rope_theta, rotary_fraction) = read_rope(k, at, default_frac);
         Self {
-            hidden: k.read(&at, HIDDEN),
-            layers: k.read(&at, LAYERS),
-            heads: k.read(&at, HEADS),
-            ffn: k.read(&at, FFN),
-            mel_bins: k.read_or(&at, "num_mel_bins", 128),
-            subsampling: k.read_or(&at, "subsampling_factor", 8),
+            hidden: k.read(at, HIDDEN),
+            layers: k.read(at, LAYERS),
+            heads: k.read(at, HEADS),
+            ffn: k.read(at, FFN),
+            mel_bins: k.read_or(at, "num_mel_bins", 128),
+            subsampling: k.read_or(at, "subsampling_factor", 8),
             rope_theta,
             rotary_fraction,
             eps: 1e-5,
@@ -103,13 +107,17 @@ impl AsrConfig {
         self.hidden / self.heads
     }
 
-    pub fn dims(&self) -> Vec<Dim> {
+    fn dims_with(&self, extra: &[(DimName, u64)]) -> Vec<Dim> {
         encoder_dims(
             self.max_frames,
             [self.hidden, self.ffn, self.heads, self.layers],
             self.rotary_fraction,
-            &[(SUB_IN, self.subsampling * self.mel_bins)],
+            extra,
         )
+    }
+
+    pub fn dims(&self) -> Vec<Dim> {
+        self.dims_with(&[(SUB_IN, self.subsampling * self.mel_bins)])
     }
 }
 
@@ -198,18 +206,9 @@ impl CacheConfig {
 /// Configuration for the 31-layer Sortformer diarization model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiarConfig {
-    pub hidden: u64,
-    pub layers: u64,
-    pub heads: u64,
-    pub ffn: u64,
-    pub mel_bins: u64,
-    pub subsampling: u64,
+    pub encoder: AsrConfig,
     pub head_hidden: u64,
     pub num_speakers: u64,
-    pub rope_theta: f32,
-    pub rotary_fraction: f32,
-    pub eps: f32,
-    pub max_frames: u64,
     pub cache: CacheConfig,
 }
 
@@ -219,73 +218,49 @@ impl DiarConfig {
         let diar = At::top().child("audio_config").child("diarization_config");
         let aud = diar.child("audio_config");
         let head = diar.child("head_config");
-        k.fix(&aud, HIDDEN_ACT.name, json!("gelu"));
-        let (rope_theta, rotary_fraction) = read_rope(k, &aud, 1.0);
         Self {
-            hidden: k.read(&aud, HIDDEN),
-            layers: k.read(&aud, LAYERS),
-            heads: k.read(&aud, HEADS),
-            ffn: k.read(&aud, FFN),
-            mel_bins: k.read_or(&aud, "num_mel_bins", 128),
-            subsampling: k.read_or(&aud, "subsampling_factor", 8),
+            encoder: AsrConfig::read_at(k, &aud, 1.0, max_frames),
             head_hidden: k.read_or(&head, HIDDEN.name, 192),
             num_speakers: k.read_or(&head, "num_speakers", 8),
-            rope_theta,
-            rotary_fraction,
-            eps: 1e-5,
-            max_frames,
             cache: CacheConfig::read(k, &diar),
         }
     }
 
     pub fn release(max_frames: u64) -> Self {
+        let mut encoder = AsrConfig::release(max_frames);
+        (
+            encoder.hidden,
+            encoder.layers,
+            encoder.heads,
+            encoder.ffn,
+            encoder.rotary_fraction,
+        ) = (512, 31, 8, 2048, 1.0);
         Self {
-            cache: CacheConfig::release(),
+            encoder,
             head_hidden: 192,
             num_speakers: 8,
-            rotary_fraction: 1.0,
-            rope_theta: 10_000.0,
-            eps: 1e-5,
-            max_frames,
-            subsampling: 8,
-            mel_bins: 128,
-            ffn: 2048,
-            heads: 8,
-            layers: 31,
-            hidden: 512,
+            cache: CacheConfig::release(),
         }
     }
 
     pub fn small() -> Self {
-        let mut c = Self::release(16);
-        (
-            c.hidden,
-            c.layers,
-            c.heads,
-            c.ffn,
-            c.mel_bins,
-            c.subsampling,
-        ) = (32, 2, 4, 64, 8, 4);
-        (c.head_hidden, c.num_speakers) = (16, 4);
-        c
-    }
-
-    pub fn head_dim(&self) -> u64 {
-        self.hidden / self.heads
+        let mut encoder = AsrConfig::small();
+        encoder.rotary_fraction = 1.0;
+        Self {
+            encoder,
+            head_hidden: 16,
+            num_speakers: 4,
+            cache: CacheConfig::release(),
+        }
     }
 
     pub fn dims(&self) -> Vec<Dim> {
-        encoder_dims(
-            self.max_frames,
-            [self.hidden, self.ffn, self.heads, self.layers],
-            self.rotary_fraction,
-            &[
-                (HEAD_HID, self.head_hidden),
-                (SUBPIXEL_IN, 3 * self.head_hidden),
-                (SUBPIXEL_OUT, self.subsampling * self.head_hidden),
-                (SPEAKERS, self.num_speakers),
-            ],
-        )
+        self.encoder.dims_with(&[
+            (HEAD_HID, self.head_hidden),
+            (SUBPIXEL_IN, 3 * self.head_hidden),
+            (SUBPIXEL_OUT, self.encoder.subsampling * self.head_hidden),
+            (SPEAKERS, self.num_speakers),
+        ])
     }
 }
 
@@ -700,28 +675,29 @@ pub fn diar_program<D: Dense>(c: &DiarConfig) -> Graph {
             port(Role::Allowed, vec![fr, c3, c1], DType::F32),
         ],
     );
-    let mut x = layer_norm(&embeds, &w.embed_norm, &w.embed_norm_bias, c.eps);
+    let enc = &c.encoder;
+    let mut x = layer_norm(&embeds, &w.embed_norm, &w.embed_norm_bias, enc.eps);
     let ctx = BlockCtx {
         m: &m,
         pos: &pos,
         bounds: &bounds,
         frames: FRAMES.into(),
-        scale: (c.head_dim() as f32).sqrt().recip(),
-        eps: c.eps,
-        theta: c.rope_theta,
-        partial: rotary_dims(c.head_dim(), c.rotary_fraction).is_some(),
+        scale: (enc.head_dim() as f32).sqrt().recip(),
+        eps: enc.eps,
+        theta: enc.rope_theta,
+        partial: rotary_dims(enc.head_dim(), enc.rotary_fraction).is_some(),
     };
     for b in &w.layers {
         x = run_block(&ctx, &x, b, None);
     }
-    let enc = layer_norm(&x, &w.final_norm, &w.final_norm_bias, c.eps);
-    let h = affine(&enc, &w.encoder_proj, &w.encoder_proj_bias);
+    let out = layer_norm(&x, &w.final_norm, &w.final_norm_bias, enc.eps);
+    let h = affine(&out, &w.encoder_proj, &w.encoder_proj_bias);
     let g = h
         .gather(&conv_ids)
         .mul(&conv_mask.expand(2, HEAD_HID))
         .permute(&[0, 2, 1])
         .reshape([FRAMES, SUBPIXEL_IN]);
-    let up_frames: DimExpr = DimExpr::from(FRAMES) * c.subsampling;
+    let up_frames: DimExpr = DimExpr::from(FRAMES) * enc.subsampling;
     let up = affine(&g, &w.subpixel, &w.subpixel_bias).reshape(vec![up_frames, HEAD_HID.into()]);
     let c1 = affine(&up.act(Act::Relu), &w.head_fc1, &w.head_fc1_bias).act(Act::Relu);
     let logits = affine(&c1, &w.head_out, &w.head_out_bias);

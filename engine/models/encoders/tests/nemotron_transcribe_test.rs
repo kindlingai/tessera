@@ -216,11 +216,12 @@ fn encoders_match_reference() {
     // Sortformer diarizer parity.
     let dws = weights(&dg, &mut Noise(2));
     let (cids, cmask) = subpixel_inputs(frames);
-    let demb: Vec<f32> = (0..frames * dc.hidden as usize)
+    let de = &dc.encoder;
+    let demb: Vec<f32> = (0..frames * de.hidden as usize)
         .map(|_| rng.draw() * 0.2)
         .collect();
     let din = [
-        Tensor::f32(vec![frames, dc.hidden as usize], demb.clone()),
+        Tensor::f32(vec![frames, de.hidden as usize], demb.clone()),
         Tensor::u32(vec![frames], pos),
         Tensor::u32(vec![frames, 2], bounds),
         Tensor::u32(vec![frames, 3], cids),
@@ -229,16 +230,16 @@ fn encoders_match_reference() {
     let dout = run(&dg, &dws, 0, &din).unwrap();
     let dm = wmap(&dg, &dws);
     let mut dx = Vec::with_capacity(frames);
-    for r in demb.chunks(dc.hidden as usize) {
-        dx.push(ln(r, &dm["embed_norm"], &dm["embed_norm_bias"], dc.eps));
+    for r in demb.chunks(de.hidden as usize) {
+        dx.push(ln(r, &dm["embed_norm"], &dm["embed_norm_bias"], de.eps));
     }
-    let dhd = dc.head_dim() as usize;
-    let dd = [dc.layers as usize, dc.heads as usize, dhd, dhd];
-    let dx = ref_stack(&dm, dx, dd, dc.rope_theta, dc.eps, false);
+    let dhd = de.head_dim() as usize;
+    let dd = [de.layers as usize, de.heads as usize, dhd, dhd];
+    let dx = ref_stack(&dm, dx, dd, de.rope_theta, de.eps, false);
     let hh = dc.head_hidden as usize;
     let mut dproj = Vec::with_capacity(frames);
     for r in &dx {
-        let n = ln(r, &dm["final_norm"], &dm["final_norm_bias"], dc.eps);
+        let n = ln(r, &dm["final_norm"], &dm["final_norm_bias"], de.eps);
         dproj.push(matvec(
             &dm["encoder_proj"],
             Some(&dm["encoder_proj_bias"]),
