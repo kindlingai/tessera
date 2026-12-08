@@ -52,7 +52,9 @@ tessera_registry::knob_table! {
     down_min_blocks, knob 1..=8, unset;
     ordered, knob 0..=1, unset;
     bm, knob 16..=64, unset;
+    min_rows_per_expert = 0, knob 0..=1024;
     down_swizzle = 0, knob 0..=16;
+    min_rows_per_expert = 8, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
 }
 
@@ -677,12 +679,16 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if (m.gk2 == 9 || m.uk2 == 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
         return None;
     }
-    if m.total_rows < m.pre_min || m.gate.rows <= m.gate.repeat {
+    let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, m.rows));
+    let (rpe, mut pre_min) = (tune.min_rows_per_expert(), m.pre_min);
+    if rpe > 0 && pre_min == m.down.count * 24 {
+        pre_min = m.down.count * rpe;
+    }
+    if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
     let fp8_cost = sm120(&tree.chip);
     let mx8 = fp8_cost && mx8_codes(&[(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)]);
-    let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, m.rows));
 
     let mut prep_flags = if m.x_bf16 { PF_X_BF16 } else { 0 };
     let mut prep_reads = vec![

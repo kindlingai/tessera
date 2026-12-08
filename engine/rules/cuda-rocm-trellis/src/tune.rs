@@ -119,7 +119,6 @@ tessera_registry::knob_table! {
     one_slot = 0, knob 0..=1;
     group_min_blocks, knob 1..=8, unset;
     cast_min_blocks, knob 1..=8, unset;
-    pre_min_rows_per_expert = 8, chip "sm_121";
 }
 
 impl<'a> DtrTune<'a> {
