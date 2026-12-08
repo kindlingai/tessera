@@ -1,76 +1,27 @@
 //! Native Metal Mamba-2 selective state-space decode and scan rule.
 
+mod mode;
+
+use self::mode::{DEC_MAX_ROWS, Mode, pick_mode};
 use tessera_graph::Order;
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Backend, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape,
-    Source, Step, T, Tree, load_key, plan_target, sites,
+    Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape, Step, T,
+    Tree, load_key, plan_target, sites,
 };
 
-const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("ssm_metal.metal");
-const DEC_MAX_ROWS: usize = 16;
-const SSM128_TG_BYTES: usize = 8_352;
-const SSM64_TG_BYTES: usize = 4_256;
+crate::metal_module! {
+    file = "ssm_metal.metal",
+    rule = "metal_ssm",
+    check = propose,
+    define = threads: MSM_SCAN_THREADS = 128,
+}
 
 tessera_registry::knob_table! {
     kernel "metal_ssm_rows" as MetalSsmTune;
     dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
     one_row = 1, knob 0..=1;
     one_shift = 3, knob 1..=3;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    One128(u8),
-    Dec128,
-    Scan128,
-    Scan64,
-}
-
-impl Mode {
-    fn entry(self) -> &'static str {
-        match self {
-            Self::One128(1) => "msm_one128_s1",
-            Self::One128(2) => "msm_one128_s2",
-            Self::One128(_) => "msm_one128_s3",
-            Self::Dec128 => "msm_dec128",
-            Self::Scan128 => "msm_scan128",
-            Self::Scan64 => "msm_scan64",
-        }
-    }
-
-    fn threads(self) -> usize {
-        match self {
-            Self::One128(_) => 32,
-            Self::Dec128 | Self::Scan128 | Self::Scan64 => 128,
-        }
-    }
-
-    fn tile_cols(self) -> usize {
-        match self {
-            Self::One128(sh) => (32 >> sh) * 4,
-            Self::Dec128 => 64,
-            Self::Scan128 | Self::Scan64 => 32,
-        }
-    }
-
-    fn tg_bytes(self) -> usize {
-        match self {
-            Self::One128(_) => 0,
-            Self::Dec128 | Self::Scan128 => SSM128_TG_BYTES,
-            Self::Scan64 => SSM64_TG_BYTES,
-        }
-    }
-
-    fn tag(self) -> u8 {
-        match self {
-            Self::One128(sh) => sh,
-            Self::Dec128 => 8,
-            Self::Scan128 => 9,
-            Self::Scan64 => 10,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -83,7 +34,7 @@ impl Mode {
     emits = form.name() == F32_FORM.name(),
     needs = Needs::metal(self.mode.threads(), self.mode.tg_bytes()),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, self.mode.entry()),
+    source = PORT.source(self.tune, self.mode.entry()),
     launches = launches,
     commit = commit,
     load = load,
@@ -94,6 +45,7 @@ struct MetalSsm {
     site: sites::Ssm,
     keeping: Keeping,
     mode: Mode,
+    tune: base::Tune,
 }
 
 fn out_elems(s: &sites::Ssm) -> usize {
@@ -103,7 +55,7 @@ fn out_elems(s: &sites::Ssm) -> usize {
 fn key(k: &MetalSsm) -> u64 {
     let s = &k.site;
     load_key((
-        (k.mode.tag(), k.keeping as u8),
+        (k.mode.tag(), k.keeping as u8, k.tune),
         (s.seqs, s.rows, s.heads, s.groups, s.state_dim, s.head_dim),
     ))
 }
@@ -196,21 +148,7 @@ fn commit(k: &MetalSsm) -> Option<KernelRef> {
     k.keeping.twin(|keeping| MetalSsm { keeping, ..*k })
 }
 
-fn pick_mode(s: &sites::Ssm, dec_max: usize, one_row: usize, one_shift: usize) -> Option<Mode> {
-    if dec_max > DEC_MAX_ROWS {
-        return None;
-    }
-    let one = one_row == 1 && s.rows.most() == 1 && dec_max >= 1;
-    match s.state_dim {
-        128 if one && s.head_dim.is_multiple_of(16) => Some(Mode::One128(one_shift as u8)),
-        128 if s.rows.most() <= dec_max && s.head_dim.is_multiple_of(16) => Some(Mode::Dec128),
-        128 => Some(Mode::Scan128),
-        64 => Some(Mode::Scan64),
-        _ => None,
-    }
-}
-
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let site: sites::Ssm = tree.site(at)?;
     if site.head_dim == 0
         || !site.head_dim.is_multiple_of(8)
@@ -250,8 +188,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         site,
         keeping: tree.keeping(),
         mode,
+        tune: port.tune(&tree.knobs, &target),
     };
     Some(vec![Draft::new(kernel, reads, out_elems(&site))])
 }
-
-tessera_lower::rule!("metal_ssm", propose, lacks = LACKS);

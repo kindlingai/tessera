@@ -4,7 +4,6 @@
 
 using namespace metal;
 
-constant uint MSM_SCAN_THREADS = 128u;
 constant uint MSM_CHUNK = 8u;
 
 template <uint J_LANES, typename V>
