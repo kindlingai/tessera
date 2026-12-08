@@ -13,8 +13,7 @@ use ragged::{
     try_ragged,
 };
 use summed_k::{
-    Tx, adopt_tx, count_uses, is_typed, leave_region, low_rank_heads, merge, retype_tx, settle_tx,
-    split_summed_k,
+    Tx, adopt_tx, count_uses, is_typed, leave_region, merge, retype_tx, settle_tx, split_summed_k,
 };
 
 use crate::infer::{TypeError, infer, keeps_zero, poly};
@@ -103,6 +102,8 @@ pub fn shard_mode(
         let Some((mut tx, split_res)) = split_tx(&mut out, &mut uses, id, has_overlay, fast) else {
             continue;
         };
+        let moved = |n: NodeId| tx.moved(n);
+        let (head_in, id) = (moved(head_in), moved(id));
         let res = settle_tx(&mut out, &mut tx, split_res, Some(head_in), fast);
         if adopt_tx(
             &mut out,
@@ -117,7 +118,7 @@ pub fn shard_mode(
         ) {
             fast = true;
             base_clean = true;
-            at += 1;
+            at = id.0 as usize + 2;
         }
     }
     let moe_grid = match moe {
@@ -825,7 +826,6 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
     }
     col_weights.extend(head_scales);
     let mut row_readers = vec![id];
-    row_readers.extend(low_rank_heads(g, &seen, &col_weights));
     if has_overlay {
         for (i, node) in g.nodes.iter().enumerate() {
             let nid = NodeId(i as u32);
