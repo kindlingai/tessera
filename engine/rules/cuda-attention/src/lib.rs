@@ -264,7 +264,7 @@ fn attend_emits(k: &SplitAttend, form: &dyn Stored) -> bool {
 fn attend_needs(k: &SplitAttend) -> Needs {
     Needs {
         dynamic_shared: k.kind.dynamic_smem(),
-        bf16_tile: true,
+        fp16_tile: true,
         mxfp8_tile: k.entry == MLA_I4_32_ENTRY,
         ..needs(Backend::Cuda, k.kind.smem(), k.threads())
     }
@@ -697,7 +697,7 @@ cuda_rule!("fast_gqa_attend", check = check_gqa);
 
 const IDX_SM_WORDS: usize = 4608;
 const IDX_SMEM: usize = IDX_SM_WORDS * 8 + 128 * 4;
-const IDX_QT_SMEM: usize = 3 * 64 * 128 + 32;
+const IDX_QT_SMEM: usize = 2 * 64 * 128 * 2 + 256 * 4 * 4 + 32;
 const IDX_MAX_HEADS: usize = 128;
 
 fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Option<&'static str> {
@@ -776,7 +776,7 @@ fn idx_emits(k: &FastIndexer, form: &dyn Stored) -> bool {
 
 fn idx_needs(k: &FastIndexer) -> Needs {
     Needs {
-        bf16_tile: true,
+        fp16_tile: true,
         ..needs(
             Backend::Cuda,
             if k.qt { IDX_QT_SMEM } else { IDX_SMEM },
@@ -910,19 +910,17 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     require!(fits, "heads={heads}, dim={dim} exceed shared memory");
     let kf = k_node.form.name();
     let tune = tune::indexer(tree, rows);
-    let qt = rows >= tune.qt_min_rows() && heads == 32 && dim == 128;
+    let min_qt_rows = if kf == "bf16" {
+        tune.qt_bf16_min_rows()
+            .unwrap_or_else(|| tune.qt_min_rows())
+    } else {
+        tune.qt_min_rows()
+    };
+    let qt = rows >= min_qt_rows && heads == 32 && dim == 128;
     let tile_keys = if let Some(v) = tune.tile_keys() {
         v
     } else if qt {
-        tune.qt_tile_keys(|| {
-            if rows <= tune.qt_small_rows() {
-                tune.qt_short_tile()
-            } else if out_keys > tune.qt_long_keys() {
-                tune.qt_long_tile()
-            } else {
-                tune.qt_mid_tile()
-            }
-        })
+        tune.qt_tile_keys(|| tune::indexer_qt_tile(rows, out_keys, tune))
     } else if rows <= tune.small_rows() {
         tune.small_tile_keys()
     } else {
