@@ -834,8 +834,8 @@ pub(crate) fn transcribe_audio(
         let (expanded, visual) = generator
             .prepare_audio(prompt_ids.clone(), chunk)
             .map_err(|e| TranscribeError::bad(e.to_string(), "file"))?;
-        let cap = if is_nemotron { 4096 } else { 1024 };
-        let max_tokens = model.info.context.saturating_sub(expanded.len()).min(cap);
+        let rem = model.info.context.saturating_sub(expanded.len());
+        let max_tokens = if is_nemotron { rem } else { rem.min(1024) };
         let params = crate::api::Params {
             max_tokens,
             sampling: tessera_engine::Sampling {

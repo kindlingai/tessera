@@ -532,7 +532,8 @@ impl AudioTower {
             out.hidden,
         )?;
         let params = Params {
-            max_tokens: 4096,
+            // Bounded by the engine context limit.
+            max_tokens: u32::MAX as usize,
             sampling: tessera_engine::Sampling {
                 temperature: req.temperature,
                 ..tessera_engine::Sampling::default()
