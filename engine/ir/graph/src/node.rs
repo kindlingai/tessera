@@ -462,6 +462,25 @@ pub struct Region {
     pub named: Option<Named>,
 }
 
+impl Region {
+    /// A region with no name.
+    pub fn new(
+        kind: Composite,
+        [start, end]: [NodeId; 2],
+        inputs: Vec<NodeId>,
+        outputs: Vec<NodeId>,
+    ) -> Self {
+        Region {
+            kind,
+            start,
+            end,
+            inputs,
+            outputs,
+            named: None,
+        }
+    }
+}
+
 /// A composite's name, port names and values.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
