@@ -480,7 +480,11 @@ fn qsa_dense_declines() {
             .pinned(pins_with(BF16_FORM, FP8_FORM))
             .with_compute(Compute::Bf16);
         dev.kept = kept::DENSE;
-        assert_eq!(dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev), want, "{arch}");
+        assert_eq!(
+            dense(&g_eq, &[(Seqs, 1), (Context, 64)], &dev),
+            want,
+            "{arch}"
+        );
     }
 }
 
