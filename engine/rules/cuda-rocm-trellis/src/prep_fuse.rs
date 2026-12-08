@@ -552,7 +552,7 @@ fn append_trellis_drafts(
     let tile = resolve_tile(tree, rule, m, n, cfg.rocm.is_some())?;
     let ks = if !cfg.rocm.is_some() {
         cuda_pre_ks(tree, rule, m, n, k, tile)
-    } else if turned && (d.book == 1 || (d.bits == 4 && d.book == 0)) {
+    } else if turned && ((d.book == 1 && matches!(d.bits, 2..=4)) || (d.bits == 4 && d.book == 0)) {
         rocm_pre_ks(m, n, k)
     } else {
         1
@@ -648,7 +648,8 @@ fn try_fuse_chain(
         false => match_cuda_site(tree, d.x, pick)?,
     };
     let same = (p.bits, p.book) == (d.bits, d.book);
-    let ok = (p.bits == 4 && p.book == 0 && (!rocm || same)) || (rocm && same && p.book == 1);
+    let mul1 = rocm && same && p.book == 1 && matches!(p.bits, 2..=4);
+    let ok = mul1 || (p.bits == 4 && p.book == 0 && (!rocm || same));
     if p_epi.bias2.is_some()
         || !p.turned()
         || !ok
