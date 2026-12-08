@@ -539,6 +539,7 @@ mod hc_mix {
             bf16_hn: false,
             bf16_weights: true,
             max_rows: 2048,
+            inject_first: false,
         });
         let banned = [
             "cuda_hc_down_inject",
