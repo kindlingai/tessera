@@ -108,10 +108,32 @@ fn bucketed_prefill_matches_interp() {
         .unwrap();
     let got0 = runner.read_rows(slots0[0], 10, filled0).unwrap();
     assert_eq!(got0.len(), 10 * h);
+    let last_r = runner.read_row(slots0[0], 9, filled0).unwrap();
+    assert_eq!(last_r, &got0.floats().unwrap()[9 * h..10 * h]);
+    // Run Forward unembed via Prepend before testing slot prefix copy.
+    let (head_slots, head_filled) = runner
+        .launch_step(
+            1,
+            &[StepInput::Prepend {
+                head: &last_r,
+                tail_addr: 0,
+                width: h,
+            }],
+            1,
+            0,
+            1,
+            Wants::ALL,
+            true,
+        )
+        .unwrap();
+    let head_logits = runner.read_rows(head_slots[0], 1, head_filled).unwrap();
 
+    // Copy slot 0 prefix after Forward plan switch.
+    assert!(runner.copy_slot_prefix(0, 1, 10).unwrap());
     let ple1 = Tensor::f32(vec![1, h], (0..h).map(|_| noise.draw()).collect());
     let pos1 = Tensor::u32(vec![1], vec![10]);
     let sl1 = Tensor::u32(vec![1], vec![0]);
+    let sl1_copy = Tensor::u32(vec![1], vec![1]);
     let got1 = runner
         .run_step(
             0,
@@ -122,10 +144,25 @@ fn bucketed_prefill_matches_interp() {
             Wants::ALL,
         )
         .unwrap();
+    let got1_copy = runner
+        .run_step(
+            0,
+            &[ple1.clone(), pos1.clone(), sl1_copy],
+            1,
+            10,
+            1,
+            Wants::ALL,
+        )
+        .unwrap();
+    assert_eq!(got1[0].floats().unwrap(), got1_copy[0].floats().unwrap());
+    assert_eq!(got1[1].floats().unwrap(), got1_copy[1].floats().unwrap());
 
     let mut store = Store::default();
     let want0 = run_kept(&g, &ws, &mut store, 0, &[ple0, pos0, sl0]).unwrap();
     let want1 = run_kept(&g, &ws, &mut store, 0, &[ple1, pos1, sl1]).unwrap();
+    let head_rows = cfg.special.main_head_rows() as usize;
+    let want_last_logits = &want0[1].floats().unwrap()[9 * head_rows..10 * head_rows];
+    assert!(max_abs_diff(head_logits.floats().unwrap(), want_last_logits) < 1e-4);
     assert!(max_abs_diff(got0.floats().unwrap(), want0[0].floats().unwrap()) < 1e-4);
     assert!(max_abs_diff(got1[0].floats().unwrap(), want1[0].floats().unwrap()) < 1e-4);
     assert!(max_abs_diff(got1[1].floats().unwrap(), want1[1].floats().unwrap()) < 1e-4);

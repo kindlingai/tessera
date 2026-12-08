@@ -256,3 +256,73 @@ fn runner_prefill_and_step() {
     );
     assert!(r1.tokenizer().encode("a").is_ok());
 }
+
+#[test]
+fn prefix_cache_matches_uncached() {
+    let mut cfg_cached = Config::small();
+    cfg_cached.stack.max_seqs = 4;
+    let cfg_plain = Config::small();
+    let tok_json = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    let offer = tiny_offer();
+    let settings = Settings::default();
+    let mut cached = Drama3Runner::from_parts(
+        cfg_cached.clone(),
+        Hf::from_json(tok_json.as_bytes()).unwrap(),
+        Arc::clone(&offer),
+        2,
+        16,
+        &settings,
+    )
+    .unwrap();
+    let mut plain = Drama3Runner::from_parts(
+        cfg_plain,
+        Hf::from_json(tok_json.as_bytes()).unwrap(),
+        offer,
+        2,
+        16,
+        &settings,
+    )
+    .unwrap();
+    let eos = cfg_cached.special.eos as i32;
+    let build = |mains: &[i32]| -> Vec<i32> {
+        let mut flat = vec![0i32; mains.len() * 11];
+        for (i, &t) in mains.iter().enumerate() {
+            flat[i * 11] = t;
+            if cfg_cached.special.is_semantic(t as u32) {
+                (flat[i * 11 + 1], flat[i * 11 + 2], flat[i * 11 + 3]) = (1, 2, 3);
+            }
+        }
+        flat
+    };
+    let samp = FrameSampling {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 8,
+        repetition_penalty: 1.0,
+        seed: 123,
+    };
+    // Exercises turn save, LCP upgrade, exact hit, and 1-row.
+    let prompts = [
+        build(&[3, 17, 18, 19, eos, 4, 5, 6, 7, 8, eos, 9]),
+        build(&[3, 17, 18, 19, eos, 4, 5, 10, 11, 12, 13, eos, 9]),
+        build(&[3, 17, 18, 19, eos, 4, 5, 14, 15, eos, 9]),
+        build(&[3, 17, 18, 19, eos, 4, 5]),
+        build(&[9]),
+    ];
+    for (idx, p) in prompts.iter().enumerate() {
+        let n = p.len() / 11;
+        let slot = idx % 2;
+        cached.prefill_slot(slot, p, n, &samp).unwrap();
+        plain.prefill_slot(slot, p, n, &samp).unwrap();
+        assert_eq!(
+            cached.step_frames(&[slot]).unwrap(),
+            plain.step_frames(&[slot]).unwrap(),
+            "frame 0 mismatch on prompt {idx}"
+        );
+        assert_eq!(
+            cached.step_frames(&[slot]).unwrap(),
+            plain.step_frames(&[slot]).unwrap(),
+            "frame 1 mismatch on prompt {idx}"
+        );
+    }
+}

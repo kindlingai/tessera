@@ -20,6 +20,12 @@ pub enum StepInput<'a> {
     Host(&'a Tensor),
     /// Device-resident F32 buffer copied D2D (`[rows, width]`).
     Device { addr: u64, width: usize },
+    /// Host F32 prefix rows followed by device F32 tail.
+    Prepend {
+        head: &'a [f32],
+        tail_addr: u64,
+        width: usize,
+    },
 }
 
 fn init_sizes(graph: &Graph, slots: usize) -> Vec<(DimName, u64)> {
@@ -58,6 +64,33 @@ fn plain_f32(slot: Slot) -> bool {
     slot.form.dtype() == DType::F32 && slot.form.block() == 1 && slot.form.bytes(1) == 4
 }
 
+fn pad_d2d_tail(
+    runner: &mut dyn Run,
+    slot: Slot,
+    width: usize,
+    rows: usize,
+    filled: usize,
+) -> Result<(), Error> {
+    if filled <= rows {
+        return Ok(());
+    }
+    let row_bytes = width * 4;
+    let base = runner.address(slot).ok_or(RunError::Unaddressed(0))?;
+    let (tail, mut have) = (rows - 1, 1usize);
+    let tail_addr = base + (tail * row_bytes) as u64;
+    while tail + have < filled {
+        let chunk = have.min(filled - (tail + have));
+        runner.copy_from(
+            slot,
+            (tail + have) * row_bytes,
+            tail_addr,
+            chunk * row_bytes,
+        )?;
+        have += chunk;
+    }
+    Ok(())
+}
+
 fn fill_d2d(
     runner: &mut dyn Run,
     slot: Slot,
@@ -66,24 +99,49 @@ fn fill_d2d(
     rows: usize,
     filled: usize,
 ) -> Result<(), Error> {
-    let row_bytes = width * 4;
-    runner.copy_from(slot, 0, addr, rows * row_bytes)?;
-    if filled > rows {
-        let base = runner.address(slot).ok_or(RunError::Unaddressed(0))?;
-        let (tail, mut have) = (rows - 1, 1usize);
-        let tail_addr = base + (tail * row_bytes) as u64;
-        while tail + have < filled {
-            let chunk = have.min(filled - (tail + have));
-            runner.copy_from(
-                slot,
-                (tail + have) * row_bytes,
-                tail_addr,
-                chunk * row_bytes,
-            )?;
-            have += chunk;
-        }
+    runner.copy_from(slot, 0, addr, rows * width * 4)?;
+    pad_d2d_tail(runner, slot, width, rows, filled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_prepend(
+    runner: &mut dyn Run,
+    slot: Slot,
+    head: &[f32],
+    tail_addr: u64,
+    width: usize,
+    rows: usize,
+    filled: usize,
+    at: usize,
+) -> Result<(), Error> {
+    if !plain_f32(slot) || rows == 0 || width == 0 || slot.len != filled * width {
+        return Err(RunError::InputShape(at).into());
     }
-    Ok(())
+    if !head.len().is_multiple_of(width) {
+        return Err(RunError::InputShape(at).into());
+    }
+    let head_rows = head.len() / width;
+    if head_rows > rows {
+        return Err(RunError::InputShape(at).into());
+    }
+    let row_bytes = width * 4;
+    if head_rows > 0 {
+        let mut bytes = Vec::with_capacity(head.len() * 4);
+        for &v in head {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        runner.held_mut().upload_at(slot, 0, &bytes)?;
+    }
+    let tail_rows = rows - head_rows;
+    if tail_rows > 0 {
+        runner.copy_from(
+            slot,
+            head_rows * row_bytes,
+            tail_addr,
+            tail_rows * row_bytes,
+        )?;
+    }
+    pad_d2d_tail(runner, slot, width, rows, filled)
 }
 
 /// Runs arbitrary multi-slot step graphs while keeping KV/recurrent state.
@@ -307,14 +365,30 @@ impl StepRunner {
             }
         }
         for (at, (slot, inp)) in plan_in.iter().copied().zip(inputs).enumerate() {
-            if let StepInput::Device { addr, width } = *inp {
-                let plain = slot.form.dtype() == DType::F32
-                    && slot.form.block() == 1
-                    && slot.form.bytes(1) == 4;
-                if !plain || rows == 0 || slot.len != filled * width {
-                    return Err(RunError::InputShape(at).into());
+            match *inp {
+                StepInput::Host(_) => {}
+                StepInput::Device { addr, width } => {
+                    if !plain_f32(slot) || rows == 0 || slot.len != filled * width {
+                        return Err(RunError::InputShape(at).into());
+                    }
+                    fill_d2d(&mut *self.runner, slot, addr, width, rows, filled)?;
                 }
-                fill_d2d(&mut *self.runner, slot, addr, width, rows, filled)?;
+                StepInput::Prepend {
+                    head,
+                    tail_addr,
+                    width,
+                } => {
+                    fill_prepend(
+                        &mut *self.runner,
+                        slot,
+                        head,
+                        tail_addr,
+                        width,
+                        rows,
+                        filled,
+                        at,
+                    )?;
+                }
             }
         }
         let steps = self.runner.plan().steps.len();
@@ -344,6 +418,94 @@ impl StepRunner {
         ))
     }
 
+    /// Reads one F32 row `row` from padded output `slot`.
+    pub fn read_row(&self, slot: Slot, row: usize, filled: usize) -> Result<Vec<f32>, Error> {
+        if filled == 0 || row >= filled || !slot.len.is_multiple_of(filled) {
+            return Err(RunError::InputShape(0).into());
+        }
+        let width = slot.len / filled;
+        if plain_f32(slot) {
+            let mut bytes = vec![0u8; width * 4];
+            self.runner
+                .held()
+                .download(slot, row * width * 4, &mut bytes)?;
+            return Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect());
+        }
+        let raw = self.runner.read(slot)?;
+        let slice = raw.floats().map_err(|_| RunError::InputShape(0))?;
+        Ok(slice[row * width..(row + 1) * width].to_vec())
+    }
+
+    /// Copies dense KV prefix and recurrent state between slots.
+    pub fn copy_slot_prefix(
+        &mut self,
+        src_slot: usize,
+        dst_slot: usize,
+        prefix_rows: usize,
+    ) -> Result<bool, Error> {
+        if src_slot >= self.slots || dst_slot >= self.slots {
+            return Err(RunError::InputShape(0).into());
+        }
+        if src_slot == dst_slot {
+            return Ok(true);
+        }
+        if self.runner.plan().kept.len() < self.graph.kept.len() {
+            self.warm_step(0, 1, 1, Wants::NONE)?;
+        }
+        let plan = self.runner.plan();
+        if plan.table.is_some() || plan.kept.len() < self.graph.kept.len() {
+            return Ok(false);
+        }
+        let mut copies = Vec::with_capacity(plan.kept.len());
+        for (&(_, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
+            if info.interleaved
+                || src_slot as u32 >= info.slots
+                || dst_slot as u32 >= info.slots
+                || !(info.width as usize).is_multiple_of(slot.form.block())
+            {
+                return Ok(false);
+            }
+            let (stride, elems) = if info.context > 1 {
+                if info.page_rows != info.context {
+                    return Ok(false);
+                }
+                let rows = prefix_rows.min(info.context as usize);
+                (
+                    info.context as usize * info.width as usize,
+                    rows * info.width as usize,
+                )
+            } else {
+                (info.width as usize, info.width as usize)
+            };
+            let bytes = slot.form.bytes(elems);
+            if bytes > 0 {
+                copies.push((
+                    slot,
+                    slot.form.offset(src_slot * stride),
+                    slot.form.offset(dst_slot * stride),
+                    bytes,
+                ));
+            }
+        }
+        let mut scratch = Vec::new();
+        for (slot, src_off, dst_off, bytes) in copies {
+            if let Some(base) = self.runner.address(slot) {
+                self.runner
+                    .copy_from(slot, dst_off, base + src_off as u64, bytes)?;
+            } else {
+                scratch.resize(bytes, 0);
+                self.runner.held().download(slot, src_off, &mut scratch)?;
+                self.runner.held_mut().upload_at(slot, dst_off, &scratch)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Stages `rows` leading F32 rows of `slot` on device.
     pub fn stage_rows(
         &mut self,
@@ -352,9 +514,7 @@ impl StepRunner {
         rows: usize,
         filled: usize,
     ) -> Result<Option<(u64, usize)>, Error> {
-        let plain =
-            slot.form.dtype() == DType::F32 && slot.form.block() == 1 && slot.form.bytes(1) == 4;
-        if !plain || rows == 0 || filled == 0 || !slot.len.is_multiple_of(filled) {
+        if !plain_f32(slot) || rows == 0 || filled == 0 || !slot.len.is_multiple_of(filled) {
             return Ok(None);
         }
         let Some(src_addr) = self.runner.address(slot) else {
