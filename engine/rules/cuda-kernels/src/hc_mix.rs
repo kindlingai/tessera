@@ -6,7 +6,6 @@ use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Tree, load_key,
-    sites,
 };
 
 mod up_mix;
@@ -144,7 +143,7 @@ fn hc_di_load(k: &HcDownInject, _: usize) -> Option<Load> {
     })
 }
 
-tessera_lower::want! {
+tessera_composites::want! {
     /// HyperConn down rows and inject gates of one input.
     const DOWN_INJECT = "cuda_hc_down_inject" reads "hc_down_inject" {
         inputs: ["x", "down", "inject"],
@@ -182,13 +181,13 @@ fn check_hc_down_inject(
     at: T,
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let sites::Named {
+    let tessera_composites::Named {
         inputs: [x, w_dn, w_inj],
         outputs: [down, inject],
         values: [s1_dn, s1_inj, s2_inj],
         counts: [],
         compute,
-    } = sites::Named::find(tree, at, &DOWN_INJECT)?;
+    } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
     let hn_bf16 = form_bf16(tree.node(x).form)?;
     if !hn_bf16 && compute != Some(Compute::Bf16) {
         return None;

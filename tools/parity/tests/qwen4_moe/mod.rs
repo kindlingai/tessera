@@ -1,5 +1,6 @@
 //! Qwen4-35B-A3B MoE with HC, GDN, QSA, and PLE.
 
+mod composite_test;
 mod extra_test;
 
 use tessera_models::qwen4_exp::{Config, Moe as Experts, program, stepper};

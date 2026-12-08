@@ -613,14 +613,6 @@ impl<'a> Tree<'a> {
             .unwrap_or(self.compute)
     }
 
-    /// The precision all of `region`'s nodes share, if one.
-    pub fn compute_in(&self, region: &Region) -> Option<Compute> {
-        let at = |i: u32| self.computes.get(i as usize).copied().flatten();
-        let first = at(region.start.0).unwrap_or(self.compute);
-        let same = |i: u32| at(i).unwrap_or(self.compute) == first;
-        (region.start.0..region.end.0).all(same).then_some(first)
-    }
-
     /// The same tree, with matrix-unit precision `compute`.
     pub(crate) fn with_compute(mut self, compute: Compute) -> Self {
         self.compute = compute;

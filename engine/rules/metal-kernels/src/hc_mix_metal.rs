@@ -4,7 +4,7 @@ use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree, load_key,
-    plan_target, sites,
+    plan_target,
 };
 
 const HC_STREAMS: usize = 4;
@@ -323,7 +323,7 @@ fn di_load(k: &MetalHcDownInject, _: usize) -> Option<Load> {
     })
 }
 
-tessera_lower::want! {
+tessera_composites::want! {
     /// HyperConn down rows and inject gates of one input.
     const DOWN_INJECT = "metal_hc_down_inject" reads "hc_down_inject" {
         inputs: ["x", "down", "inject"],
@@ -334,13 +334,13 @@ tessera_lower::want! {
 }
 
 fn propose_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let sites::Named {
+    let tessera_composites::Named {
         inputs: [x, w_dn, w_inj],
         outputs: [down, inject],
         values: [s1_dn, s1_inj, s2_inj],
         counts: [],
         ..
-    } = sites::Named::find(tree, at, &DOWN_INJECT)?;
+    } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
     let [rows, n_dn, k] = gemv_sizes(tree, x, w_dn, down)?;
     let [_, n_inj, k_inj] = gemv_sizes(tree, x, w_inj, inject)?;
     let f32_out = is_f32(tree.node(down).form) && is_f32(tree.node(inject).form);
