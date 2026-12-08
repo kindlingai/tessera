@@ -37,6 +37,9 @@ pub struct HcMix {
     pub bf16_hn: bool,
     pub bf16_weights: bool,
     pub max_rows: u64,
+    /// Whether the inject chain precedes the down chain.
+    #[serde(default)]
+    pub inject_first: bool,
 }
 
 fn dt(bf16: bool) -> DType {
@@ -85,16 +88,35 @@ impl Build {
         self.push(Op::Row(Row(vec![stage])), vec![arg], dims.to_vec())
     }
 
-    /// Down and inject outputs of `hn`.
-    fn down_inject(&mut self, hn: NodeId, w: [NodeId; 2], widths: [u64; 2]) -> [NodeId; 2] {
-        let (dd, id) = (self.with(widths[0]), self.with(widths[1]));
-        let dn = self.push(Op::Matmul, vec![hn, w[0]], dd.clone());
+    fn down(&mut self, hn: NodeId, w: NodeId, width: u64) -> NodeId {
+        let dd = self.with(width);
+        let dn = self.push(Op::Matmul, vec![hn, w], dd.clone());
         let dn = self.stage(Stage::Scale(0.25), dn, &dd);
-        let down = self.stage(Stage::Act(Act::Silu), dn, &dd);
-        let inj = self.push(Op::Matmul, vec![hn, w[1]], id.clone());
+        self.stage(Stage::Act(Act::Silu), dn, &dd)
+    }
+
+    fn inject(&mut self, hn: NodeId, w: NodeId, width: u64) -> NodeId {
+        let id = self.with(width);
+        let inj = self.push(Op::Matmul, vec![hn, w], id.clone());
         let inj = self.stage(Stage::Scale(0.25), inj, &id);
         let inj = self.stage(Stage::Act(Act::Sigmoid), inj, &id);
-        [down, self.stage(Stage::Scale(2.0), inj, &id)]
+        self.stage(Stage::Scale(2.0), inj, &id)
+    }
+
+    /// Down and inject outputs of `hn`, in either build order.
+    fn down_inject(
+        &mut self,
+        hn: NodeId,
+        w: [NodeId; 2],
+        widths: [u64; 2],
+        inject_first: bool,
+    ) -> [NodeId; 2] {
+        if inject_first {
+            let inj = self.inject(hn, w[1], widths[1]);
+            return [self.down(hn, w[0], widths[0]), inj];
+        }
+        let down = self.down(hn, w[0], widths[0]);
+        [down, self.inject(hn, w[1], widths[1])]
     }
 
     /// The mean of four gated up rows.
@@ -139,7 +161,7 @@ pub fn hc_mix(spec: &HcMix) -> Graph {
             let hn = b.input(b.with(k), dt(spec.bf16_hn));
             let w = [b.weight([rank, k], wt), b.weight([spec.inject, k], wt)];
             let w_up = b.weight([k, rank], wt);
-            let [down, inj] = b.down_inject(hn, w, [rank, spec.inject]);
+            let [down, inj] = b.down_inject(hn, w, [rank, spec.inject], spec.inject_first);
             vec![b.up_mix(down, hn, w_up, spec.hidden), inj]
         }
         HcPart::DownInject => {
@@ -149,9 +171,18 @@ pub fn hc_mix(spec: &HcMix) -> Graph {
             );
             let hn = b.input(b.with(k), dt(spec.bf16_hn));
             let w = [b.weight([rank, k], wt), b.weight([spec.inject, k], wt)];
-            let [down, inj] = b.down_inject(hn, w, [rank, spec.inject]);
-            let dd = b.with(rank);
-            vec![b.stage(Stage::Scale(1.0), down, &dd), inj]
+            let [down, inj] = b.down_inject(hn, w, [rank, spec.inject], spec.inject_first);
+            // The earlier chain's rows go through one more stage.
+            match spec.inject_first {
+                true => {
+                    let id = b.with(spec.inject);
+                    vec![down, b.stage(Stage::Act(Act::Relu), inj, &id)]
+                }
+                false => {
+                    let dd = b.with(rank);
+                    vec![b.stage(Stage::Scale(1.0), down, &dd), inj]
+                }
+            }
         }
     };
     let outputs = outs
