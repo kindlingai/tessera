@@ -4,7 +4,7 @@ mod extra_test;
 
 use tessera_models::qwen4_exp::{Config, Moe as Experts, program, stepper};
 use tessera_parity::{DRIFT, Spec, Stepper, suite};
-use tessera_trace::Composite::{Attention, Layer, Model, Moe};
+use tessera_trace::Composite::{Attention, Layer, Model, Moe, Named};
 use tessera_trace::Graph;
 
 fn small() -> Graph {
@@ -25,7 +25,13 @@ const SPEC: Spec = Spec {
     name: "qwen4_moe",
     release,
     parameters: 35_037_607_040,
-    regions: &[(Attention, 40), (Layer, 40), (Moe, 40), (Model, 1)],
+    regions: &[
+        (Attention, 40),
+        (Layer, 40),
+        (Moe, 40),
+        (Model, 1),
+        (Named, 80),
+    ],
     small: Some(small),
     stepper: Some(STEPPER),
     files: &[],
