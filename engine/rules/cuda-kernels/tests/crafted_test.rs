@@ -509,6 +509,7 @@ mod hc_mix {
             end: NodeId(id.0 + 1),
             inputs: g.nodes[at].args.clone(),
             outputs: vec![id],
+            named: None,
         });
         g
     }

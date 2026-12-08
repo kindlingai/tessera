@@ -18,10 +18,11 @@ pub use near::Near;
 pub use stage::{PostGateNorm, Stage};
 pub use top::Top;
 
-use crate::rule::Read;
+use crate::Compute;
+use crate::rule::{Read, gather};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
-use tessera_graph::{Composite, Op, Stage as Step};
+use tessera_graph::{Composite, Graph, NodeId, Op, Stage as Step};
 
 /// A pattern a rule asks for at a node.
 pub trait Pattern: Sized {
@@ -145,4 +146,137 @@ fn scale(tree: &Tree, inputs: &[T], t: T) -> Option<(usize, usize)> {
     let codes = Term::Leaf(Home::Part(weight, 0));
     let place = inputs.iter().position(|i| tree.node(*i).term == codes)?;
     Some((place, part as usize - 1))
+}
+
+/// The composite, ports and values a rule reads.
+#[derive(Clone, Copy, Debug)]
+pub struct Want {
+    pub name: &'static str,
+    pub inputs: &'static [&'static str],
+    pub outputs: &'static [&'static str],
+    pub values: &'static [&'static str],
+}
+
+gather! {
+    /// Every want linked into this binary.
+    #[gather]
+    pub static WANTS: scattered_collect::ScatteredSlice<Want>;
+}
+
+/// Declares a `Want` constant and registers it.
+#[macro_export]
+macro_rules! want {
+    (
+        $(#[$meta:meta])*
+        $vis:vis const $id:ident = $name:literal {
+            inputs: [$($input:literal),* $(,)?],
+            outputs: [$($output:literal),* $(,)?],
+            values: [$($value:literal),* $(,)?] $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis const $id: $crate::sites::Want = $crate::sites::Want {
+            name: $name,
+            inputs: &[$($input),*],
+            outputs: &[$($output),*],
+            values: &[$($value),*],
+        };
+        const _: () = {
+            $crate::rule::scatter! {
+                #[scatter($crate::sites::WANTS)]
+                static WANT: $crate::sites::Want = $id;
+            }
+        };
+    };
+}
+
+/// A named composite met at its last output.
+#[derive(Clone, Debug)]
+pub struct Named<const I: usize, const O: usize, const V: usize> {
+    /// One node per wanted input, in the want's order.
+    pub inputs: [T; I],
+    /// One node per wanted output, in the want's order.
+    pub outputs: [T; O],
+    /// One value per wanted value, in the want's order.
+    pub values: [f32; V],
+    /// The precision all its nodes share, if one.
+    pub compute: Option<Compute>,
+}
+
+fn place(want: &Want, kind: &str, declared: &[String], name: &str) -> usize {
+    match declared.iter().position(|d| d == name) {
+        Some(at) => at,
+        None => panic!("composite `{}` does not declare {kind} `{name}`", want.name),
+    }
+}
+
+fn sized<X, const N: usize>(want: &Want, kind: &str, found: Vec<X>) -> [X; N] {
+    match found.try_into() {
+        Ok(found) => found,
+        Err(_) => panic!("the rule reads {N} {kind} of `{}`", want.name),
+    }
+}
+
+impl<const I: usize, const O: usize, const V: usize> Named<I, O, V> {
+    /// The composite `want` names, met at `at`.
+    pub fn find(tree: &Tree, at: T, want: &Want) -> Option<Self> {
+        let regions = tree.regions_at(at).iter().map(|&i| &tree.g.regions[i]);
+        let (region, named) = regions
+            .filter_map(|r| Some((r, r.named.as_ref()?)))
+            .find(|(_, n)| n.name == want.name)?;
+        let node = |ids: &[NodeId], kind: &str, declared: &[String], name: &str| {
+            tree.of(ids[place(want, kind, declared, name)])
+        };
+        let inputs = want.inputs.iter();
+        let inputs = inputs.map(|n| node(&region.inputs, "input", &named.inputs, n));
+        let outputs = want.outputs.iter();
+        let outputs = outputs.map(|n| node(&region.outputs, "output", &named.outputs, n));
+        let (inputs, outputs): (Option<Vec<T>>, Option<Vec<T>>) =
+            (inputs.collect(), outputs.collect());
+        let mut values = Vec::with_capacity(want.values.len());
+        for name in want.values {
+            match named.values.iter().find(|(v, _)| v == name) {
+                Some((_, value)) => values.push(*value),
+                None => panic!("composite `{}` does not declare value `{name}`", want.name),
+            }
+        }
+        Some(Self {
+            inputs: sized(want, "inputs", inputs?),
+            outputs: sized(want, "outputs", outputs?),
+            values: sized(want, "values", values),
+            compute: tree.compute_in(region),
+        })
+    }
+}
+
+/// Why no region of `graphs` meets `want`, if none does.
+pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
+    let regions = graphs.iter().flat_map(|g| &g.regions);
+    let mut named = regions
+        .filter_map(|r| r.named.as_ref())
+        .filter(|n| n.name == want.name)
+        .peekable();
+    if named.peek().is_none() {
+        return Some(format!(
+            "the models do not declare composite `{}`",
+            want.name
+        ));
+    }
+    for n in named {
+        let values: Vec<String> = n.values.iter().map(|(v, _)| v.clone()).collect();
+        let sides = [
+            ("input", want.inputs, &n.inputs),
+            ("output", want.outputs, &n.outputs),
+            ("value", want.values, &values),
+        ];
+        for (kind, wanted, declared) in sides {
+            if let Some(lost) = wanted.iter().find(|w| !declared.iter().any(|d| d == *w)) {
+                let name = want.name;
+                return Some(format!(
+                    "composite `{name}` does not declare {kind} `{lost}`"
+                ));
+            }
+        }
+    }
+    None
 }

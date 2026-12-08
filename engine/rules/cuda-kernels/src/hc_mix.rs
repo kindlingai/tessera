@@ -1,12 +1,12 @@
 //! Fused CUDA HyperConn pre-mix kernels: down+inject and up-mix.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, leaf_mm, plan_target};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
 use tessera_device::{Backend, needs};
-use tessera_graph::{Act, Op, Order, Stage};
+use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree,
-    load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Tree, load_key,
+    sites,
 };
 
 mod up_mix;
@@ -144,116 +144,36 @@ fn hc_di_load(k: &HcDownInject, _: usize) -> Option<Load> {
     })
 }
 
-fn match_scaled_mm(tree: &Tree, at: T) -> Option<(T, T, usize, usize, usize, f32)> {
-    let sc = tree.node(at);
-    let Term::Stage(Stage::Scale(scale)) = sc.term else {
+tessera_lower::want! {
+    /// HyperConn down rows and inject gates of one input.
+    const DOWN_INJECT = "hc_down_inject" {
+        inputs: ["x", "down", "inject"],
+        outputs: ["down", "inject"],
+        values: ["down_scale", "inject_scale", "inject_gain"],
+    }
+}
+
+/// Rows, width and depth of `x` by BF16 leaf `w`.
+fn sizes(tree: &Tree, x: T, w: T, at: T) -> Option<[usize; 3]> {
+    if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
+        return None;
+    }
+    let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    let mat_id = sc.args[0];
-    if tree.root(mat_id) || tree.node(mat_id).term != Term::Op(Op::Matmul) {
+    if n == 0 || k == 0 || k > MAX_DIM || !k.is_multiple_of(32) {
         return None;
     }
-    let limits = |n: usize, k: usize| n != 0 && k != 0 && k <= MAX_DIM && k.is_multiple_of(32);
-    let m = leaf_mm(tree, mat_id, at, limits)?;
-    if !m.x_bf16 && tree.compute_at(mat_id) != Compute::Bf16 {
+    if tree.node(x).shape.last() != Some(&k) || tree.node(at).shape.last() != Some(&n) {
         return None;
     }
-    if !(MIN_ROWS..=MAX_ROWS).contains(&m.rows) || tree.elements(at) != m.rows * m.n {
+    let total_x = tree.elements(x);
+    if !total_x.is_multiple_of(k) {
         return None;
     }
-    Some((m.x, m.w, m.rows, m.n, m.k, scale))
-}
-
-/// One scaled matmul branch and its last stage.
-#[derive(Clone, Copy)]
-struct Branch {
-    at: T,
-    x: T,
-    w: T,
-    rows: usize,
-    n: usize,
-    k: usize,
-    s1: f32,
-    bf16: bool,
-}
-
-/// The branch under row stage `at`, through `sc`.
-fn branch(tree: &Tree, at: T, sc: T) -> Option<Branch> {
-    let bf16 = form_bf16(tree.node(at).form)?;
-    if tree.root(sc) {
-        return None;
-    }
-    let (x, w, rows, n, k, s1) = match_scaled_mm(tree, sc)?;
-    (tree.elements(at) == rows * n).then_some(Branch {
-        at,
-        x,
-        w,
-        rows,
-        n,
-        k,
-        s1,
-        bf16,
-    })
-}
-
-/// The inject branch ending at `at`, and its last scale.
-fn peel_inject(tree: &Tree, at: T) -> Option<(Branch, f32)> {
-    let node = tree.node(at);
-    let Term::Stage(Stage::Scale(s2)) = node.term else {
-        return None;
-    };
-    let sig_id = node.args[0];
-    if tree.root(sig_id) || tree.node(sig_id).term != Term::Stage(Stage::Act(Act::Sigmoid)) {
-        return None;
-    }
-    let b = branch(tree, at, tree.node(sig_id).args[0])?;
-    (b.n <= 64).then_some((b, s2))
-}
-
-/// The down branch ending at `at`.
-fn peel_down(tree: &Tree, at: T) -> Option<Branch> {
-    let node = tree.node(at);
-    if node.term != Term::Stage(Stage::Act(Act::Silu)) {
-        return None;
-    }
-    let b = branch(tree, at, node.args[0])?;
-    (b.n >= 32).then_some(b)
-}
-
-/// Whether both branches fit one launch ending at `at`.
-fn pairs(tree: &Tree, dn: &Branch, inj: &Branch, at: T) -> bool {
-    let first = if dn.at == at { inj.at } else { dn.at };
-    dn.x == inj.x
-        && dn.rows == inj.rows
-        && dn.k == inj.k
-        && u32::try_from(dn.n + inj.n).is_ok()
-        && !tree.outputs.iter().any(|(o, _)| *o == first)
-        && !((first.0 + 1)..at.0)
-            .map(T)
-            .any(|u| tree.node(u).args.contains(&first))
-}
-
-/// The down and inject branches whose later one is `at`.
-fn find_pair(tree: &Tree, at: T) -> Option<(Branch, Branch, f32)> {
-    if let Some((inj, s2)) = peel_inject(tree, at) {
-        for i in ((inj.x.0 + 1)..at.0).rev() {
-            if let Some(dn) = peel_down(tree, T(i))
-                && pairs(tree, &dn, &inj, at)
-            {
-                return Some((dn, inj, s2));
-            }
-        }
-        return None;
-    }
-    let dn = peel_down(tree, at)?;
-    for i in ((dn.x.0 + 1)..at.0).rev() {
-        if let Some((inj, s2)) = peel_inject(tree, T(i))
-            && pairs(tree, &dn, &inj, at)
-        {
-            return Some((dn, inj, s2));
-        }
-    }
-    None
+    let rows = total_x / k;
+    let fits = (MIN_ROWS..=MAX_ROWS).contains(&rows) && tree.elements(at) == rows * n;
+    fits.then_some([rows, n, k])
 }
 
 fn check_hc_down_inject(
@@ -261,24 +181,48 @@ fn check_hc_down_inject(
     at: T,
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let (dn, inj, s2_inj) = find_pair(tree, at)?;
-    let hn_bf16 = form_bf16(tree.node(dn.x).form)?;
-    let down_main = dn.at == at;
-    let flags = u8::from(hn_bf16) | (u8::from(inj.bf16) << 1) | (u8::from(dn.bf16) << 2);
-    let kernel = HcDownInject {
-        rows: dn.rows,
-        k: dn.k,
-        n_dn: dn.n,
-        n_inj: inj.n,
-        s1_dn: dn.s1,
-        s1_inj: inj.s1,
-        s2_inj,
-        flags,
-        down_main,
-        tune: port.tune(&tree.knobs, &plan_target(tree, dn.rows)),
+    let sites::Named {
+        inputs: [x, w_dn, w_inj],
+        outputs: [down, inject],
+        values: [s1_dn, s1_inj, s2_inj],
+        compute,
+    } = sites::Named::find(tree, at, &DOWN_INJECT)?;
+    let hn_bf16 = form_bf16(tree.node(x).form)?;
+    if !hn_bf16 && compute != Some(Compute::Bf16) {
+        return None;
+    }
+    let [rows, n_dn, k] = sizes(tree, x, w_dn, down)?;
+    let [_, n_inj, k_inj] = sizes(tree, x, w_inj, inject)?;
+    let (dn_bf16, inj_bf16) = (
+        form_bf16(tree.node(down).form)?,
+        form_bf16(tree.node(inject).form)?,
+    );
+    let down_main = down == at;
+    let (main, other) = if down_main {
+        (n_dn, (inject, rows * n_inj))
+    } else {
+        (n_inj, (down, rows * n_dn))
     };
-    let (main, other) = if down_main { (dn, inj) } else { (inj, dn) };
-    let draft = Draft::new(kernel, [dn.x, dn.w, inj.w], main.rows * main.n)
-        .also(other.at, other.rows * other.n);
+    if n_dn < 32
+        || n_inj > 64
+        || k != k_inj
+        || u32::try_from(n_dn + n_inj).is_err()
+        || tree.outputs.iter().any(|(o, _)| *o == other.0)
+    {
+        return None;
+    }
+    let kernel = HcDownInject {
+        rows,
+        k,
+        n_dn,
+        n_inj,
+        s1_dn,
+        s1_inj,
+        s2_inj,
+        flags: u8::from(hn_bf16) | (u8::from(inj_bf16) << 1) | (u8::from(dn_bf16) << 2),
+        down_main,
+        tune: port.tune(&tree.knobs, &plan_target(tree, rows)),
+    };
+    let draft = Draft::new(kernel, [x, w_dn, w_inj], rows * main).also(other.0, other.1);
     Some(Ok(vec![draft]))
 }

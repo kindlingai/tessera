@@ -54,6 +54,7 @@ fn with_regions(spans: &[Span]) -> Graph {
             end,
             inputs: g.reads(start, end),
             outputs: outputs.iter().copied().map(NodeId).collect(),
+            named: None,
         });
     }
     g

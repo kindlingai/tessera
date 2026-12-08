@@ -148,6 +148,7 @@ pub fn scope_node(g: &mut Graph, at: NodeId) {
         end: NodeId(at.0 + 1),
         inputs: g.nodes[at.0 as usize].args.clone(),
         outputs: vec![at],
+        named: None,
     });
 }
 

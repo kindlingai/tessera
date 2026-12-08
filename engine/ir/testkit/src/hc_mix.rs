@@ -4,8 +4,8 @@ use crate::graphs::push_node;
 use serde::Deserialize;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Shape,
-    Stage, TensorType, View, Weight,
+    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, Named, NodeId, Op, Output, Port,
+    Region, Role, Row, Shape, Stage, TensorType, View, Weight,
 };
 
 /// The part of the chain in the graph.
@@ -111,12 +111,40 @@ impl Build {
         widths: [u64; 2],
         inject_first: bool,
     ) -> [NodeId; 2] {
-        if inject_first {
+        let start = NodeId(self.g.nodes.len() as u32);
+        let outs = if inject_first {
             let inj = self.inject(hn, w[1], widths[1]);
-            return [self.down(hn, w[0], widths[0]), inj];
-        }
-        let down = self.down(hn, w[0], widths[0]);
-        [down, self.inject(hn, w[1], widths[1])]
+            [self.down(hn, w[0], widths[0]), inj]
+        } else {
+            let down = self.down(hn, w[0], widths[0]);
+            [down, self.inject(hn, w[1], widths[1])]
+        };
+        let end = NodeId(self.g.nodes.len() as u32);
+        let inputs = self.g.reads(start, end);
+        let ports = [(hn, "x"), (w[0], "down"), (w[1], "inject")];
+        let port = |id: &NodeId| {
+            let found = ports.iter().find(|(p, _)| p == id);
+            found.expect("a named port").1.to_string()
+        };
+        let values = [
+            ("down_scale", 0.25),
+            ("inject_scale", 0.25),
+            ("inject_gain", 2.0),
+        ];
+        self.g.regions.push(Region {
+            kind: Composite::Named,
+            start,
+            end,
+            named: Some(Named {
+                name: "hc_down_inject".into(),
+                inputs: inputs.iter().map(port).collect(),
+                outputs: vec!["down".into(), "inject".into()],
+                values: values.map(|(v, x)| (v.to_string(), x)).to_vec(),
+            }),
+            inputs,
+            outputs: outs.to_vec(),
+        });
+        outs
     }
 
     /// The mean of four gated up rows.

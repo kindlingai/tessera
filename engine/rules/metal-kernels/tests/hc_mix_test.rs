@@ -71,15 +71,28 @@ fn down_inj_graph(hidden: u64, rank: u64, inj_first: bool) -> Graph {
     let w: DownInjW = tessera_trace::declare(&m);
     let h_ty = TensorType::new(vec![Rows.into(), HC * Hidden], DType::F32);
     let [hn] = m.entry(EntryKind::Forward, [port(h_ty)]);
-    let (inj, down) = if inj_first {
-        let inj = hn.matmul(&w.inj).scale(0.25).act(Act::Sigmoid).scale(2.0);
+    let inputs = [
+        ("x", &hn),
+        ("down", w.down.stored()),
+        ("inject", w.inj.stored()),
+    ];
+    let values = [
+        ("down_scale", 0.25),
+        ("inject_scale", 0.25),
+        ("inject_gain", 2.0),
+    ];
+    let body = || {
+        if inj_first {
+            let inj = hn.matmul(&w.inj).scale(0.25).act(Act::Sigmoid).scale(2.0);
+            return [hn.matmul(&w.down).scale(0.25).act(Act::Silu), inj];
+        }
         let down = hn.matmul(&w.down).scale(0.25).act(Act::Silu);
-        (inj, down)
-    } else {
-        let down = hn.matmul(&w.down).scale(0.25).act(Act::Silu);
-        let inj = hn.matmul(&w.inj).scale(0.25).act(Act::Sigmoid).scale(2.0);
-        (inj, down)
+        [
+            down,
+            hn.matmul(&w.inj).scale(0.25).act(Act::Sigmoid).scale(2.0),
+        ]
     };
+    let [down, inj] = m.named("hc_down_inject", &inputs, ["down", "inject"], &values, body);
     let pair = if inj_first {
         [(Role::Logits, &down), (Role::Logits, &inj)]
     } else {

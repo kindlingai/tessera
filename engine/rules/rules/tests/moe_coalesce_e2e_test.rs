@@ -92,6 +92,7 @@ fn router_pin_graph() -> Graph {
             end: NodeId(6),
             inputs: vec![NodeId(0), NodeId(1)],
             outputs: vec![NodeId(5)],
+            named: None,
         }],
     }
 }

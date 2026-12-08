@@ -1,7 +1,9 @@
 //! Checks composite regions, and cuts them out of a graph.
 
 use crate::infer::{ErrorKind, TypeError};
-use crate::node::{Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Region, Role};
+use crate::node::{
+    Composite, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Region, Role,
+};
 
 fn inside(r: &Region, id: NodeId) -> bool {
     r.start <= id && id < r.end
@@ -50,6 +52,9 @@ pub(crate) fn check(g: &Graph) -> Result<(), TypeError> {
         if r.outputs.is_empty() || !r.outputs.iter().all(|&o| inside(r, o)) {
             return fail(i, format!("outputs {:?} must be inside it", r.outputs));
         }
+        if let Err(msg) = check_named(r) {
+            return fail(i, msg);
+        }
         for u in r.start.0..r.end.0 {
             if last_use[u as usize] >= r.end.0 && !r.outputs.contains(&NodeId(u)) {
                 return fail(i, format!("node {u} leaks out"));
@@ -57,6 +62,23 @@ pub(crate) fn check(g: &Graph) -> Result<(), TypeError> {
         }
     }
     check_nesting(&g.regions)
+}
+
+/// A named kind has one name per input and output.
+fn check_named(r: &Region) -> Result<(), String> {
+    let Some(named) = &r.named else {
+        return match r.kind {
+            Composite::Named => Err("a named kind needs a name".into()),
+            _ => Ok(()),
+        };
+    };
+    if r.kind != Composite::Named {
+        return Err(format!("a name needs kind `Named`, found {:?}", r.kind));
+    }
+    if named.inputs.len() != r.inputs.len() || named.outputs.len() != r.outputs.len() {
+        return Err(format!("`{}` must name each port once", named.name));
+    }
+    Ok(())
 }
 
 fn check_nesting(regions: &[Region]) -> Result<(), TypeError> {
@@ -239,6 +261,7 @@ fn carve(g: &Graph, nodes: &[NodeId], outputs: &[NodeId], keep: bool) -> Graph {
             end: NodeId(moved(&NodeId(r.end.0 - 1)).0 + 1),
             inputs: r.inputs.iter().map(moved).collect(),
             outputs: r.outputs.iter().map(moved).collect(),
+            named: r.named.clone(),
         });
     }
     let mut out_list: Vec<Output> = outputs

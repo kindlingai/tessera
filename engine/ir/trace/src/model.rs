@@ -5,9 +5,9 @@ use crate::weights::{Embed, Linears};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_graph::{
-    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Node,
-    NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, Ssm, TensorType,
-    Weight, infer, verify,
+    Attend, Composite, Delta, Dim, DimName, Entry, EntryKind, Graph, GroupIndex, Hca, Mask, Named,
+    Node, NodeId, Numerics, Op, Output, PathSeg, Port, Qsa, Region, Role, Select, Size, Ssm,
+    TensorType, Weight, infer, verify,
 };
 
 /// Shared by every tensor the description creates.
@@ -432,6 +432,37 @@ impl Model {
         )
     }
 
+    /// Marks `body`'s nodes as composite `name`, with named ports.
+    pub fn named<const N: usize>(
+        &self,
+        name: &str,
+        inputs: &[(&str, &Tensor)],
+        outputs: [&str; N],
+        values: &[(&str, f32)],
+        body: impl FnOnce() -> [Tensor; N],
+    ) -> [Tensor; N] {
+        let outs = self.composite(Composite::Named, body);
+        let mut g = self.g.borrow_mut();
+        let region = g.regions.last_mut().expect("the region just marked");
+        assert_eq!(
+            region.inputs.len(),
+            inputs.len(),
+            "`{name}` must name each value it reads"
+        );
+        let port = |id: &NodeId| match inputs.iter().find(|(_, t)| t.id == *id) {
+            Some((port, _)) => port.to_string(),
+            None => panic!("`{name}` reads node {} through no named port", id.0),
+        };
+        region.named = Some(Named {
+            name: name.into(),
+            inputs: region.inputs.iter().map(port).collect(),
+            outputs: outputs.map(String::from).to_vec(),
+            values: values.iter().map(|(v, x)| (v.to_string(), *x)).collect(),
+        });
+        drop(g);
+        outs
+    }
+
     /// Marks the nodes `body` traces as one composite region.
     pub fn composite<const N: usize>(
         &self,
@@ -453,6 +484,7 @@ impl Model {
             end,
             inputs,
             outputs,
+            named: None,
         });
         drop(g);
         outs

@@ -477,6 +477,7 @@ fn rotated_scoped_exact_declined() {
         end: b,
         inputs: g.reads(a, b),
         outputs: vec![a],
+        named: None,
     });
     let cuda = cuda_sm120();
     let recipe = Recipe {
