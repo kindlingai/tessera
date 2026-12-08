@@ -22,7 +22,9 @@ use crate::Compute;
 use crate::rule::{Read, gather};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
-use tessera_graph::{Composite, Graph, NodeId, Number, Op, Stage as Step, body_hash, value};
+use tessera_graph::{
+    Composite, Graph, NodeId, Number, Op, Region as Marked, Stage as Step, body_hash, value,
+};
 
 /// A pattern a rule asks for at a node.
 pub trait Pattern: Sized {
@@ -170,6 +172,22 @@ impl Want {
         let why = format!("rule `{rule}` is not verified for body {body:#018x} of `{name}`");
         (!self.bodies.contains(&body)).then_some(why)
     }
+
+    /// Value `name` of `r`, read as `kind` through `get`.
+    fn read<X>(
+        &self,
+        (g, r): (&Graph, &Marked),
+        name: &str,
+        (kind, get): (&str, fn(Number) -> Option<X>),
+    ) -> Result<X, String> {
+        let found = value(g, r, name)?;
+        let (rule, composite) = (self.rule, self.name);
+        get(found).ok_or_else(|| {
+            format!(
+                "rule `{rule}` wants value `{name}` of `{composite}` as a {kind}, found {found:?}"
+            )
+        })
+    }
 }
 
 gather! {
@@ -210,6 +228,9 @@ macro_rules! want {
     };
 }
 
+const FLOAT: (&str, fn(Number) -> Option<f32>) = ("float", Number::float);
+const COUNT: (&str, fn(Number) -> Option<u64>) = ("count", Number::count);
+
 /// A named composite met at its last output.
 #[derive(Clone, Debug)]
 pub struct Named<const I: usize, const O: usize, const V: usize, const C: usize> {
@@ -226,17 +247,18 @@ pub struct Named<const I: usize, const O: usize, const V: usize, const C: usize>
 }
 
 fn place(want: &Want, kind: &str, declared: &[String], name: &str) -> usize {
-    match declared.iter().position(|d| d == name) {
-        Some(at) => at,
-        None => panic!("composite `{}` does not declare {kind} `{name}`", want.name),
-    }
+    let lost = || panic!("composite `{}` does not declare {kind} `{name}`", want.name);
+    declared.iter().position(|d| d == name).unwrap_or_else(lost)
+}
+
+fn must<X>(read: Result<X, String>) -> X {
+    read.unwrap_or_else(|why| panic!("{why}"))
 }
 
 fn sized<X, const N: usize>(want: &Want, kind: &str, found: Vec<X>) -> [X; N] {
-    match found.try_into() {
-        Ok(found) => found,
-        Err(_) => panic!("the rule reads {N} {kind} of `{}`", want.name),
-    }
+    let name = want.name;
+    let lost = |_| panic!("the rule reads {N} {kind} of `{name}`");
+    found.try_into().unwrap_or_else(lost)
 }
 
 impl<const I: usize, const O: usize, const V: usize, const C: usize> Named<I, O, V, C> {
@@ -259,14 +281,10 @@ impl<const I: usize, const O: usize, const V: usize, const C: usize> Named<I, O,
         let outputs = outputs.map(|n| node(&region.outputs, "output", &named.outputs, n));
         let (inputs, outputs): (Option<Vec<T>>, Option<Vec<T>>) =
             (inputs.collect(), outputs.collect());
-        let (mut values, mut counts) = (Vec::new(), Vec::new());
-        for name in want.values.iter().chain(want.counts) {
-            match value(tree.g, region, name) {
-                Ok(Number::Float(value)) => values.push(value),
-                Ok(Number::Count(count)) => counts.push(count),
-                Err(why) => panic!("{why}"),
-            }
-        }
+        let at = (tree.g, region);
+        let values = want.values.iter().map(|n| must(want.read(at, n, FLOAT)));
+        let counts = want.counts.iter().map(|n| must(want.read(at, n, COUNT)));
+        let (values, counts): (Vec<f32>, Vec<u64>) = (values.collect(), counts.collect());
         Some(Self {
             inputs: sized(want, "inputs", inputs?),
             outputs: sized(want, "outputs", outputs?),
@@ -279,10 +297,12 @@ impl<const I: usize, const O: usize, const V: usize, const C: usize> Named<I, O,
 
 /// Why no region of `graphs` meets `want`, if none does.
 pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
-    let regions = graphs.iter().flat_map(|g| &g.regions);
+    let regions = graphs
+        .iter()
+        .flat_map(|g| g.regions.iter().map(move |r| (*g, r)));
     let mut named = regions
-        .filter_map(|r| r.named.as_ref())
-        .filter(|n| n.name == want.name)
+        .filter_map(|at| Some((at, at.1.named.as_ref()?)))
+        .filter(|(_, n)| n.name == want.name)
         .peekable();
     if named.peek().is_none() {
         return Some(format!(
@@ -290,7 +310,7 @@ pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
             want.name
         ));
     }
-    for n in named {
+    for (at, n) in named {
         if let Some(why) = want.unverified(n.body) {
             return Some(why);
         }
@@ -308,6 +328,11 @@ pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
                     "composite `{name}` does not declare {kind} `{lost}`"
                 ));
             }
+        }
+        let floats = want.values.iter().map(|v| want.read(at, v, FLOAT).err());
+        let counts = want.counts.iter().map(|v| want.read(at, v, COUNT).err());
+        if let Some(why) = floats.chain(counts).flatten().next() {
+            return Some(why);
         }
     }
     None

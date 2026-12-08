@@ -9,7 +9,6 @@ use crate::node::{
 };
 use crate::stages::Stage;
 use crate::types::DType;
-use std::hash::{Hash, Hasher};
 
 fn inside(r: &Region, id: NodeId) -> bool {
     r.start <= id && id < r.end
@@ -103,6 +102,22 @@ pub enum Number {
     Count(u64),
 }
 
+impl Number {
+    pub fn float(self) -> Option<f32> {
+        match self {
+            Number::Float(value) => Some(value),
+            Number::Count(_) => None,
+        }
+    }
+
+    pub fn count(self) -> Option<u64> {
+        match self {
+            Number::Count(count) => Some(count),
+            Number::Float(_) => None,
+        }
+    }
+}
+
 /// Reads value `name` of `r` from its node.
 pub fn value(g: &Graph, r: &Region, name: &str) -> Result<Number, String> {
     let named = r.named.as_ref().ok_or("the region has no name")?;
@@ -178,48 +193,53 @@ pub fn name_region(
     Ok(())
 }
 
-/// FNV-1a, the same on every target.
+/// FNV-1a over bytes this file lays out.
 struct Fnv(u64);
 
-impl Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
+impl Fnv {
     fn write(&mut self, bytes: &[u8]) {
         for b in bytes {
             self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
         }
     }
 
-    fn write_usize(&mut self, n: usize) {
-        self.write_u64(n as u64);
+    fn u32(&mut self, n: u32) {
+        self.write(&n.to_le_bytes());
+    }
+
+    fn u64(&mut self, n: u64) {
+        self.write(&n.to_le_bytes());
+    }
+
+    fn flag(&mut self, on: bool) {
+        self.write(&[u8::from(on)]);
+    }
+
+    /// A name, as its length then its bytes.
+    fn tag(&mut self, name: &str) {
+        self.u64(name.len() as u64);
+        self.write(name.as_bytes());
     }
 }
 
 /// Hashes what fixes a formula. Counts and ids stay out.
 trait Keyed {
-    fn key<H: Hasher>(&self, h: &mut H);
-}
-
-/// Hashes a variant's name, so variants can move.
-fn tag<H: Hasher>(h: &mut H, name: &str) {
-    name.hash(h);
+    fn key(&self, h: &mut Fnv);
 }
 
 impl Keyed for bool {
-    fn key<H: Hasher>(&self, h: &mut H) {
-        self.hash(h);
+    fn key(&self, h: &mut Fnv) {
+        h.flag(*self);
     }
 }
 
 impl Keyed for f32 {
-    fn key<H: Hasher>(&self, _: &mut H) {}
+    fn key(&self, _: &mut Fnv) {}
 }
 
 impl<T: Keyed> Keyed for Option<T> {
-    fn key<H: Hasher>(&self, h: &mut H) {
-        self.is_some().hash(h);
+    fn key(&self, h: &mut Fnv) {
+        h.flag(self.is_some());
         if let Some(inner) = self {
             inner.key(h);
         }
@@ -230,8 +250,8 @@ impl<T: Keyed> Keyed for Option<T> {
 macro_rules! key_tags {
     ($ty:ident { $($variant:ident),* }) => {
         impl Keyed for $ty {
-            fn key<H: Hasher>(&self, h: &mut H) {
-                tag(h, match self {$($ty::$variant => stringify!($variant),)*});
+            fn key(&self, h: &mut Fnv) {
+                h.tag(match self {$($ty::$variant => stringify!($variant),)*});
             }
         }
     };
@@ -264,10 +284,10 @@ key_tags!(Pairs { Adjacent, Halves });
 macro_rules! key_fields {
     ($ty:ident { $($f:ident),* } counts { $($c:ident),* } kept { $($k:ident),* }) => {
         impl Keyed for $ty {
-            fn key<H: Hasher>(&self, h: &mut H) {
+            fn key(&self, h: &mut Fnv) {
                 let $ty { $($f,)* $($c: _,)* $($k,)* } = self;
                 $($f.key(h);)*
-                $($k.is_some().hash(h);)*
+                $(h.flag($k.is_some());)*
             }
         }
     };
@@ -284,16 +304,16 @@ key_fields!(QsaMrope { interleaved } counts { sections } kept {});
 
 /// A stage field. Integers there are counts.
 trait StageField {
-    fn field<H: Hasher>(&self, h: &mut H);
+    fn field(&self, h: &mut Fnv);
 }
 
 macro_rules! stage_fields {
     (counts { $($c:ty),* } keyed { $($k:ty),* }) => {
         $(impl StageField for $c {
-            fn field<H: Hasher>(&self, _: &mut H) {}
+            fn field(&self, _: &mut Fnv) {}
         })*
         $(impl StageField for $k {
-            fn field<H: Hasher>(&self, h: &mut H) {
+            fn field(&self, h: &mut Fnv) {
                 self.key(h);
             }
         })*
@@ -303,8 +323,8 @@ macro_rules! stage_fields {
 stage_fields!(counts { u32, [u32; 3] } keyed { f32, bool, Act, Pairs });
 
 impl StageField for Option<u32> {
-    fn field<H: Hasher>(&self, h: &mut H) {
-        self.is_some().hash(h);
+    fn field(&self, h: &mut Fnv) {
+        h.flag(self.is_some());
     }
 }
 
@@ -325,8 +345,8 @@ macro_rules! key_stages {
         }
 
         impl Keyed for Stage {
-            fn key<H: Hasher>(&self, h: &mut H) {
-                tag(h, self.tag());
+            fn key(&self, h: &mut Fnv) {
+                h.tag(self.tag());
                 match self {$(
                     Stage::$name $(($tb))? $({$($f),*})? => {
                         $($tb.field(h);)?
@@ -341,15 +361,15 @@ macro_rules! key_stages {
 crate::stages!(key_stages);
 
 impl Keyed for Mask {
-    fn key<H: Hasher>(&self, h: &mut H) {
+    fn key(&self, h: &mut Fnv) {
         match self {
-            Mask::Causal => tag(h, "Causal"),
-            Mask::Bidirectional => tag(h, "Bidirectional"),
+            Mask::Causal => h.tag("Causal"),
+            Mask::Bidirectional => h.tag("Bidirectional"),
             // The distance is a count.
-            Mask::Within(_) => tag(h, "Within"),
-            Mask::Back(_) => tag(h, "Back"),
+            Mask::Within(_) => h.tag("Within"),
+            Mask::Back(_) => h.tag("Back"),
             Mask::Packed { causal } => {
-                tag(h, "Packed");
+                h.tag("Packed");
                 causal.key(h);
             }
         }
@@ -357,47 +377,48 @@ impl Keyed for Mask {
 }
 
 impl Keyed for Select {
-    fn key<H: Hasher>(&self, h: &mut H) {
+    fn key(&self, h: &mut Fnv) {
         match self {
-            Select::Gather => tag(h, "Gather"),
-            Select::Take => tag(h, "Take"),
-            Select::TopK { k: _ } => tag(h, "TopK"),
+            Select::Gather => h.tag("Gather"),
+            Select::Take => h.tag("Take"),
+            Select::TopK { k: _ } => h.tag("TopK"),
             Select::Balance {
                 experts: _,
                 extra: _,
-            } => tag(h, "Balance"),
+            } => h.tag("Balance"),
         }
     }
 }
 
 impl Keyed for View {
-    fn key<H: Hasher>(&self, h: &mut H) {
+    fn key(&self, h: &mut Fnv) {
         match self {
-            View::Reshape(_) => tag(h, "Reshape"),
+            View::Reshape(_) => h.tag("Reshape"),
             View::Slice {
                 axis,
                 start: _,
                 len: _,
             } => {
-                tag(h, "Slice");
-                h.write_u32(*axis);
+                h.tag("Slice");
+                h.u32(*axis);
             }
             View::Permute(order) => {
-                tag(h, "Permute");
-                order.hash(h);
+                h.tag("Permute");
+                h.u64(order.len() as u64);
+                order.iter().for_each(|axis| h.u32(*axis));
             }
             View::Expand { axis, to: _ } => {
-                tag(h, "Expand");
-                h.write_u32(*axis);
+                h.tag("Expand");
+                h.u32(*axis);
             }
-            View::Concat => tag(h, "Concat"),
+            View::Concat => h.tag("Concat"),
         }
     }
 }
 
 impl Keyed for Op {
-    fn key<H: Hasher>(&self, h: &mut H) {
-        tag(h, self.tag());
+    fn key(&self, h: &mut Fnv) {
+        h.tag(self.tag());
         match self {
             // Ports, weights and kept rows are ids.
             Op::Input { .. } | Op::Weight(_) | Op::Append(_) | Op::Matmul => {}
@@ -413,7 +434,7 @@ impl Keyed for Op {
             Op::Select(s) => s.key(h),
             Op::View(v) => v.key(h),
             Op::Cast(to) => to.key(h),
-            Op::Mean(axis) | Op::Mix(axis) => h.write_u32(*axis),
+            Op::Mean(axis) | Op::Mix(axis) => h.u32(*axis),
         }
     }
 }
@@ -429,22 +450,30 @@ pub fn body_hash(g: &Graph, r: &Region) -> u64 {
         node.op.key(&mut h);
         for a in &node.args {
             match r.inputs.iter().position(|p| p == a) {
-                Some(port) => (0u8, &named.inputs[port]).hash(&mut h),
-                None => (1u8, hashes[(a.0 - r.start.0) as usize]).hash(&mut h),
+                Some(port) => {
+                    h.write(&[0]);
+                    h.tag(&named.inputs[port]);
+                }
+                None => {
+                    h.write(&[1]);
+                    h.u64(hashes[(a.0 - r.start.0) as usize]);
+                }
             }
         }
         for v in &named.values {
             if value_node(g, r, v) == Some(NodeId(i)) {
-                (2u8, &v.name).hash(&mut h);
+                h.write(&[2]);
+                h.tag(&v.name);
             }
         }
-        hashes[(i - r.start.0) as usize] = h.finish();
+        hashes[(i - r.start.0) as usize] = h.0;
     }
     let mut all = Fnv(SEED);
     for (name, o) in named.outputs.iter().zip(&r.outputs) {
-        (name, hashes[(o.0 - r.start.0) as usize]).hash(&mut all);
+        all.tag(name);
+        all.u64(hashes[(o.0 - r.start.0) as usize]);
     }
-    all.finish()
+    all.0
 }
 
 fn check_nesting(regions: &[Region]) -> Result<(), TypeError> {

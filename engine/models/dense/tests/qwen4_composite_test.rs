@@ -42,6 +42,23 @@ fn wants_declared() {
     };
     let lost = unmet(&port, &[&g]).expect("an undeclared port");
     assert!(lost.contains("input `gate`"), "{lost}");
+    let count = Want {
+        values: &[],
+        counts: &["down_scale"],
+        ..port
+    };
+    let lost = unmet(
+        &Want {
+            inputs: &["x"],
+            ..count
+        },
+        &[&g],
+    )
+    .expect("a float read as a count");
+    assert!(
+        lost.contains("wants value `down_scale` of `hc_down_inject` as a count, found Float"),
+        "{lost}"
+    );
     let kind = Want {
         name: "hc_gone",
         ..port
@@ -106,7 +123,16 @@ fn fused(g: &Graph) -> usize {
 #[test]
 fn composite_lowers() {
     assert_eq!(fused(&traced()), 4);
-    assert_eq!(fused(&relu(false)), 0);
+    let stale = relu(false);
+    assert_eq!(fused(&stale), 0);
+    let report = explain(&stale, 0, &SIZES, &device()).unwrap();
+    assert_eq!((report.changed.len(), report.unverified.len()), (4, 0));
+    assert!(report.changed.iter().all(|c| c.stored != c.found));
+    assert!(
+        report
+            .format(0)
+            .contains("body changed after trace: stored")
+    );
 }
 
 /// An unlisted body lowers by nodes and is reported.
@@ -130,7 +156,7 @@ fn changed_body_declines() {
             .contains("declined `hc_down_inject` at node")
     );
     let traced = explain(&traced(), 0, &SIZES, &device()).unwrap();
-    assert_eq!(traced.unverified, []);
+    assert_eq!((traced.unverified, traced.changed), (vec![], vec![]));
 }
 
 /// Trim keeps a pre-mix whose nodes share one row set.

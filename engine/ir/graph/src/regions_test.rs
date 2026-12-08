@@ -115,7 +115,12 @@ fn named_counts_stay_out() {
     let (g, r) = conv_region(3);
     assert_eq!(value(&g, &r, "dilation"), Ok(Number::Count(3)));
     let (_, wide) = conv_region(5);
-    assert_eq!(r.named.unwrap().body, wide.named.unwrap().body);
+    let body = r.named.unwrap().body;
+    assert_eq!(body, wide.named.unwrap().body);
+    assert_eq!(
+        body, 0x2b9d_e0fe_8b73_38d5,
+        "the hasher or its byte layout changed"
+    );
 }
 
 #[test]

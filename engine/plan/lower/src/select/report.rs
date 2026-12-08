@@ -29,13 +29,21 @@ pub struct Finding {
     pub rejections: Vec<Rejection>,
 }
 
-/// A composite body outside a rule's verified list.
+/// A body outside a rule's list, at its last output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unverified {
     pub rule: &'static str,
     pub composite: &'static str,
     pub body: u64,
-    /// The composite's last output.
+    pub node: tessera_graph::NodeId,
+}
+
+/// A composite body a graph pass changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub composite: &'static str,
+    pub stored: u64,
+    pub found: u64,
     pub node: tessera_graph::NodeId,
 }
 
@@ -50,6 +58,8 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// Composites a rule declined for an unlisted body.
     pub unverified: Vec<Unverified>,
+    /// Composites whose body differs from the traced one.
+    pub changed: Vec<Changed>,
     /// Rules that proposed at each chosen graph node.
     pub offered: Vec<(tessera_graph::NodeId, Vec<&'static str>)>,
     /// Costed ways at chosen nodes with more than one.
@@ -61,7 +71,8 @@ pub struct Report {
 impl Report {
     /// Whether any site fell off fast path or widened weights.
     pub fn has_fallbacks(&self) -> bool {
-        let found = !self.findings.is_empty() || !self.unverified.is_empty();
+        let declined = !self.unverified.is_empty() || !self.changed.is_empty();
+        let found = !self.findings.is_empty() || declined;
         found || self.unused_favor.is_some() || self.weight_widens > 0
     }
 
@@ -130,9 +141,11 @@ impl Report {
         if self.weight_widens > 0 {
             parts.push(format!("{} weight widens", self.weight_widens));
         }
-        if !self.unverified.is_empty() {
-            let n = self.unverified.len();
-            parts.push(format!("{n} unverified composite bodies"));
+        let (unverified, changed) = (self.unverified.len(), self.changed.len());
+        if unverified + changed > 0 {
+            parts.push(format!(
+                "{unverified} unverified and {changed} changed composite bodies"
+            ));
         }
         let ms = self.fallback_ms();
         if self.total_ms > 0.0 && ms > 0.0 {
@@ -184,6 +197,13 @@ impl Report {
             let _ = writeln!(
                 out,
                 "  rule `{rule}` declined `{name}` at node {node}: body {body:#018x} is unverified"
+            );
+        }
+        for c in &self.changed {
+            let (name, node, stored, found) = (c.composite, c.node.0, c.stored, c.found);
+            let _ = writeln!(
+                out,
+                "  `{name}` at node {node}: body changed after trace: stored {stored:#018x}, found {found:#018x}"
             );
         }
         for (i, f) in self.findings.iter().take(top).enumerate() {
@@ -500,33 +520,46 @@ fn add_regions(
     }
 }
 
-/// Named regions with a body outside a rule's list.
-fn unverified(cover: &Cover<'_>) -> Vec<Unverified> {
+/// Named regions a rule of this device declines by body.
+fn declined(cover: &Cover<'_>) -> (Vec<Unverified>, Vec<Changed>) {
     let kind = cover.device.cluster.kind(EDGE as usize);
-    let mut out = Vec::new();
-    for want in crate::sites::WANTS.iter() {
-        let rule = cover.rules.iter().find(|r| r.name == want.rule);
-        let runs =
-            |r: &&Rule| applicable(r, kind, &cover.device.platform) || cover.device.favors(r.name);
-        if !rule.is_some_and(runs) {
+    let fits =
+        |r: &Rule| applicable(r, kind, &cover.device.platform) || cover.device.favors(r.name);
+    let runs = |name: &str| cover.rules.iter().any(|r| r.name == name && fits(r));
+    let (mut unverified, mut changed) = (Vec::new(), Vec::new());
+    for region in &cover.tree.g.regions {
+        let (Some(named), Some(_)) = (&region.named, cover.tree.anchor(region)) else {
             continue;
+        };
+        let wants = crate::sites::WANTS.iter();
+        let wants: Vec<_> = wants
+            .filter(|w| w.name == named.name && runs(w.rule))
+            .collect();
+        let Some(first) = wants.first() else {
+            continue;
+        };
+        let node = *region.outputs.iter().max().expect("an anchored region");
+        let found = tessera_graph::body_hash(cover.tree.g, region);
+        if found != named.body {
+            changed.push(Changed {
+                composite: first.name,
+                stored: named.body,
+                found,
+                node,
+            });
         }
-        for region in &cover.tree.g.regions {
-            let named = region.named.as_ref().filter(|n| n.name == want.name);
-            let (Some(named), Some(_)) = (named, cover.tree.anchor(region)) else {
-                continue;
-            };
+        for want in wants {
             if !want.bodies.contains(&named.body) {
-                out.push(Unverified {
+                unverified.push(Unverified {
                     rule: want.rule,
                     composite: want.name,
                     body: named.body,
-                    node: *region.outputs.iter().max().expect("an anchored region"),
+                    node,
                 });
             }
         }
     }
-    out
+    (unverified, changed)
 }
 
 /// Intermediate cover scan captured before choices are consumed.
@@ -654,6 +687,7 @@ pub(crate) fn finish_report(
         (a.rule, &a.kernel, &a.name, a.value, a.from)
             .cmp(&(b.rule, &b.kernel, &b.name, b.value, b.from))
     });
+    let (unverified, changed) = declined(cover);
     Report {
         label: String::new(),
         total_ops: selected.ops.len(),
@@ -661,7 +695,8 @@ pub(crate) fn finish_report(
         unused_favor,
         weight_widens,
         findings,
-        unverified: unverified(cover),
+        unverified,
+        changed,
         offered: scan.offered,
         variants: scan.variants,
         knobs,

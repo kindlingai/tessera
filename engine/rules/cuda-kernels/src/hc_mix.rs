@@ -150,7 +150,7 @@ tessera_lower::want! {
         inputs: ["x", "down", "inject"],
         outputs: ["down", "inject"],
         values: ["down_scale", "inject_scale", "inject_gain"],
-        bodies: [0x5832_18a0_7bd4_12ca],
+        bodies: [0x475b_f638_685d_629b],
     }
 }
 
