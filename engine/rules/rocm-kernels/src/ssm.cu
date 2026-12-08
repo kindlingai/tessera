@@ -390,8 +390,9 @@ TESSERA_FN void rsm_gate_norm_body(
     u64 base = u64(row) * u64(groups * width) + u64(g_off);
     float inv_w = 1.0f / static_cast<float>(width);
     bool w_bf16 = (flags & 2u) != 0u;
-    u32 hd_shift = ((head_dim & (head_dim - 1u)) == 0u) ? static_cast<u32>(__ffs(head_dim) - 1)
-                                                        : 0xFFFFFFFFu;
+    u32 hd_shift = ((head_dim & (head_dim - 1u)) == 0u)
+                       ? static_cast<u32>(__builtin_ctz(head_dim))
+                       : 0xFFFFFFFFu;
 
     if (width <= 512u) {
         float4 buf[4];
