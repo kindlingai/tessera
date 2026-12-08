@@ -1,0 +1,19 @@
+name: runs-on probe
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/runs-on-probe.yml
+
+permissions: {}
+
+jobs:
+  probe:
+    # ubuntu-24.04 means github.job is set when runs-on is evaluated.
+    # ubuntu-22.04 means it is empty there.
+    runs-on: ${{ github.job == 'probe' && 'ubuntu-24.04' || 'ubuntu-22.04' }}
+    steps:
+      - run: |
+          echo "job in step: ${{ github.job }}"
+          echo "runner image: $ImageOS"
+          echo "vars test: ${{ fromJSON('{"probe":"hit"}')[github.job] || 'miss' }}"
