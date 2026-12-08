@@ -1,7 +1,7 @@
 use super::Pattern;
 use crate::form::{BF16_FORM, F32_FORM, Load as Stored};
-use crate::{Arg, Launch, Load, Shape, Step, load_key};
 use crate::tree::{T, Term, Tree, map_stage};
+use crate::{Arg, Launch, Load, Shape, Step, load_key};
 use tessera_graph::{Act, Op, Stage as Row, View};
 
 /// One row stage that is not elementwise.
