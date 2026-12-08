@@ -83,6 +83,8 @@ fn hca_pool_blocks(
     let slot_base = s as u64 * slot_rows as u64 * dim as u64;
     let dst = slot_base + blk as u64 * dim as u64;
 
+    // Norm and rope in shared memory, then per-thread global writes.
+    let mut buf = shared::<f32>(dim);
     let mut partial_sq = 0.0f32;
     for d in (lid()..dim).by(POOL_THREADS) {
         let mut mg = f32::NEG_INFINITY;
@@ -100,7 +102,7 @@ fn hca_pool_blocks(
             mg = m_new;
         }
         let pooled = acc / sum_e;
-        state_out[dst + d as u64] = pooled;
+        buf[d] = pooled;
         partial_sq += pooled * pooled;
     }
     red[lid()] = partial_sq;
@@ -118,17 +120,21 @@ fn hca_pool_blocks(
     // One pass: norm plain dims, rotate rope pairs.
     for j in (lid()..start + half).by(POOL_THREADS) {
         if j < start {
-            state_out[dst + j as u64] = state_out[dst + j as u64] * inv * norm[j as u64];
+            buf[j] = buf[j] * inv * norm[j as u64];
         } else {
-            let pr = (j - start) as u64;
-            let a = start as u64 + 2 * pr;
-            let x0 = state_out[dst + a] * inv * norm[a];
-            let x1 = state_out[dst + a + 1] * inv * norm[a + 1];
-            let cs = cos_t[row + pr];
-            let sn = sin_t[row + pr];
-            state_out[dst + a] = x0 * cs - x1 * sn;
-            state_out[dst + a + 1] = x1 * cs + x0 * sn;
+            let pr = j - start;
+            let a = start + 2 * pr;
+            let x0 = buf[a] * inv * norm[a as u64];
+            let x1 = buf[a + 1] * inv * norm[(a + 1) as u64];
+            let cs = cos_t[row + pr as u64];
+            let sn = sin_t[row + pr as u64];
+            buf[a] = x0 * cs - x1 * sn;
+            buf[a + 1] = x1 * cs + x0 * sn;
         }
+    }
+    barrier();
+    for d in (lid()..dim).by(POOL_THREADS) {
+        state_out[dst + d as u64] = buf[d];
     }
 }
 
@@ -167,14 +173,18 @@ fn hca_pool<const RAGGED: bool>(
     let half = rope / 2;
     let start = dim - rope;
     let mut red = shared::<f32>(POOL_THREADS);
+    let mut buf = shared::<f32>(dim);
     let slot_rows = max_blocks + 2 * ratio;
     let slot_elems = slot_rows * dim;
     let slot_base = group as u64 * slot_elems as u64;
+    // Thread d % POOL_THREADS owns column d of every state row.
     if RAGGED && copy_state != 0 {
-        for i in (lid()..slot_elems).by(POOL_THREADS) {
-            state_out[slot_base + i as u64] = state_in[slot_base + i as u64];
+        for sr in 0..slot_rows {
+            for d in (lid()..dim).by(POOL_THREADS) {
+                let i = slot_base + sr as u64 * dim as u64 + d as u64;
+                state_out[i] = state_in[i];
+            }
         }
-        barrier();
     }
     let iters = if RAGGED { rows } else { 1u32 };
     let mut skip_until = 0u32;
@@ -285,11 +295,7 @@ fn hca_pool<const RAGGED: bool>(
                     }
                     pooled = acc / sum_e;
                 }
-                if RAGGED {
-                    state_out[dst + d as u64] = pooled;
-                } else {
-                    comp_out[dst + d as u64] = pooled;
-                }
+                buf[d] = pooled;
                 partial_sq += pooled * pooled;
             }
             red[lid()] = partial_sq;
@@ -303,47 +309,39 @@ fn hca_pool<const RAGGED: bool>(
             }
             let inv = rsqrt(red[0] / dim as f32 + eps);
             barrier();
-            for d in (lid()..start).by(POOL_THREADS) {
-                if RAGGED {
-                    state_out[dst + d as u64] = state_out[dst + d as u64] * inv * norm[d as u64];
+            let row = (blk * ratio) as u64 * half as u64;
+            for j in (lid()..start + half).by(POOL_THREADS) {
+                if j < start {
+                    buf[j] = buf[j] * inv * norm[j as u64];
                 } else {
-                    comp_out[dst + d as u64] = comp_out[dst + d as u64] * inv * norm[d as u64];
+                    let pr = j - start;
+                    let a = start + 2 * pr;
+                    let x0 = buf[a] * inv * norm[a as u64];
+                    let x1 = buf[a + 1] * inv * norm[(a + 1) as u64];
+                    let cs = cos_t[row + pr as u64];
+                    let sn = sin_t[row + pr as u64];
+                    buf[a] = x0 * cs - x1 * sn;
+                    buf[a + 1] = x1 * cs + x0 * sn;
                 }
             }
-            let bpos = blk * ratio;
-            for pr in (lid()..half).by(POOL_THREADS) {
-                let i0 = start + 2 * pr;
-                let i1 = i0 + 1;
-                let x0 = if RAGGED {
-                    state_out[dst + i0 as u64]
-                } else {
-                    comp_out[dst + i0 as u64]
-                } * inv
-                    * norm[i0 as u64];
-                let x1 = if RAGGED {
-                    state_out[dst + i1 as u64]
-                } else {
-                    comp_out[dst + i1 as u64]
-                } * inv
-                    * norm[i1 as u64];
-                let cs = cos_t[(bpos as u64) * (half as u64) + pr as u64];
-                let sn = sin_t[(bpos as u64) * (half as u64) + pr as u64];
+            barrier();
+            for d in (lid()..dim).by(POOL_THREADS) {
                 if RAGGED {
-                    state_out[dst + i0 as u64] = x0 * cs - x1 * sn;
-                    state_out[dst + i1 as u64] = x1 * cs + x0 * sn;
+                    state_out[dst + d as u64] = buf[d];
                 } else {
-                    comp_out[dst + i0 as u64] = x0 * cs - x1 * sn;
-                    comp_out[dst + i1 as u64] = x1 * cs + x0 * sn;
+                    comp_out[dst + d as u64] = buf[d];
                 }
             }
             barrier();
         }
     }
     if RAGGED && copy_comp != 0 {
-        let comp_elems = max_blocks * dim;
-        let comp_base = group as u64 * comp_elems as u64;
-        for i in (lid()..comp_elems).by(POOL_THREADS) {
-            comp_out[comp_base + i as u64] = state_out[slot_base + i as u64];
+        let comp_base = group as u64 * (max_blocks * dim) as u64;
+        for b in 0..max_blocks {
+            for d in (lid()..dim).by(POOL_THREADS) {
+                let o = b as u64 * dim as u64 + d as u64;
+                comp_out[comp_base + o] = state_out[slot_base + o];
+            }
         }
     }
 }
