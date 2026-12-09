@@ -4,11 +4,11 @@ use super::{HC_STREAMS, MAX_DIM, MAX_ROWS, PORT, THREADS, UP_MIX_SMEM, base};
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
 use tessera_composites::{Named, Want};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
-use tessera_graph::{Act, Op, Order, Stage, View};
+use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term,
-    Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree,
+    load_key,
 };
 
 tessera_device::device_module!(
@@ -232,15 +232,22 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
     Some(Draft::new(kernel, site.reads, rows * hidden))
 }
 
-tessera_composites::want! {
-    /// The gated mean of HyperConn streams, on CUDA.
-    const UP_MIX = "cuda_hc_up_mix" reads "hc_up_mix" {
-        inputs: ["down", "up", "x"],
-        outputs: ["mix"],
-        values: [],
-        bodies: [0xa2e7_ac78_7e48_90e2, 0x2fc5_4fe3_7d75_176e],
-    }
+/// Declares what one backend's up-mix rule reads.
+macro_rules! up_mix_want {
+    ($id:ident, $rule:literal) => {
+        tessera_composites::want! {
+            /// The gated mean of HyperConn streams.
+            const $id = $rule reads "hc_up_mix" {
+                inputs: ["down", "up", "x"],
+                outputs: ["mix"],
+                values: [],
+                bodies: [0xa2e7_ac78_7e48_90e2, 0x2fc5_4fe3_7d75_176e],
+            }
+        }
+    };
 }
+up_mix_want!(UP_MIX, "cuda_hc_up_mix");
+up_mix_want!(ROCM_UP_MIX, "rocm_hc_up_mix");
 
 fn check_named(tree: &Tree, at: T, want: &Want, rocm: bool) -> Option<Vec<Draft>> {
     let Named {
@@ -280,107 +287,12 @@ fn check_named(tree: &Tree, at: T, want: &Want, rocm: bool) -> Option<Vec<Draft>
     Some(vec![fused(tree, &site, rocm)?])
 }
 
-fn check_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Mean(axis)) = node.term else {
-        return None;
-    };
-    let o_bf16 = form_bf16(node.form)?;
-    let res_id = node.args[0];
-    if tree.root(res_id) {
-        return None;
-    }
-    let res = tree.node(res_id);
-    let Term::Op(Op::View(View::Reshape(_))) = res.term else {
-        return None;
-    };
-    let rrank = res.shape.len();
-    if rrank < 2 || axis as usize != rrank - 2 {
-        return None;
-    }
-    let (hc, hidden) = (res.shape[rrank - 2], res.shape[rrank - 1]);
-    if hc != HC_STREAMS || hidden == 0 || hidden > MAX_DIM || !hidden.is_multiple_of(32) {
-        return None;
-    }
-    let mul_id = res.args[0];
-    if tree.root(mul_id) {
-        return None;
-    }
-    let mul = tree.node(mul_id);
-    if mul.term != Term::Stage(Stage::Mul) {
-        return None;
-    }
-    let total_hc = tree.elements(mul_id);
-    if total_hc == 0 || !total_hc.is_multiple_of(hc * hidden) {
-        return None;
-    }
-    let rows = total_hc / (hc * hidden);
-    if rows == 0 || rows > MAX_ROWS || tree.elements(at) != rows * hidden {
-        return None;
-    }
-
-    let (a, b) = (mul.args[0], *mul.args.get(1)?);
-    for (sig_id, hn_id) in [(a, b), (b, a)] {
-        if tree.root(sig_id) {
-            continue;
-        }
-        let sig = tree.node(sig_id);
-        if sig.term != Term::Stage(Stage::Act(Act::Sigmoid)) {
-            continue;
-        }
-        if tree.node(hn_id).shape != sig.shape {
-            continue;
-        }
-        let mat_id = sig.args[0];
-        if tree.root(mat_id) {
-            continue;
-        }
-        let mat = tree.node(mat_id);
-        if mat.term != Term::Op(Op::Matmul) {
-            continue;
-        }
-        let (down_id, w_id) = (mat.args[0], mat.args[1]);
-        if !tree.leaf(w_id) || tree.node(w_id).form.name() != BF16_FORM.name() {
-            continue;
-        }
-        let [n, k] = tree.node(w_id).shape[..] else {
-            continue;
-        };
-        if n != hc * hidden || k == 0 || k > MAX_DIM || !k.is_multiple_of(16) {
-            continue;
-        }
-        if tree.node(down_id).shape.last() != Some(&k)
-            || tree.elements(down_id) != rows * k
-            || tree.elements(mat_id) != total_hc
-            || tree.elements(hn_id) != total_hc
-        {
-            continue;
-        }
-        let (Some(d_bf16), Some(h_bf16)) = (
-            form_bf16(tree.node(down_id).form),
-            form_bf16(tree.node(hn_id).form),
-        ) else {
-            continue;
-        };
-        let site = Site {
-            reads: [down_id, w_id, hn_id],
-            sizes: [rows, hidden, k],
-            bf16: [d_bf16, h_bf16, o_bf16],
-            tiled: tree.compute_at(mat_id) == Compute::Bf16,
-        };
-        if let Some(draft) = fused(tree, &site, rocm) {
-            return Some(Ok(vec![draft]));
-        }
-    }
-    None
-}
-
 fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     check_named(tree, at, &UP_MIX, false).map(Ok)
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_with(tree, at, true)
+    check_named(tree, at, &ROCM_UP_MIX, true).map(Ok)
 }
 
 cuda_rule!("cuda_hc_up_mix", check = check_hc_up_mix);
