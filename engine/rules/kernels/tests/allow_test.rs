@@ -40,7 +40,7 @@ fn allow_graph(vocab: u64, words: u64, edit_words: u64) -> Graph {
     m.finish([(Role::Logits, &out)])
 }
 
-/// Each form picks `kernel`, needs no GPU widen, and matches.
+/// Each form picks `kernel` and matches. GPU plans skip `widen`.
 fn check_forms(g: &Graph, rows: u64, kernel: &str, inputs: &[Tensor], label: &str) {
     let want = run(g, &[], 0, inputs).unwrap();
     let want = want[0].floats().unwrap();
