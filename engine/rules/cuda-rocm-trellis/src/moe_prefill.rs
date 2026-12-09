@@ -2,8 +2,8 @@
 
 use super::moe::{BLOCK, THREADS, group_draft};
 use super::{
-    cast_kernel, dtr_needs, elem, is_k2_form, max_tiles, meta_len, mx8_codes, pre_len, pre_needs,
-    sm120,
+    cast_kernel, dtr_needs, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes, pre_len,
+    pre_needs, sm120,
 };
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
@@ -879,7 +879,9 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
     let wide_fuse = mx8 && m.total_rows <= ex.saturating_mul(tune.fuse_wide_max_rpe());
-    let can_dual_c = bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 8));
+    // q7x two-way fc1 spills, so it stays on fc1f1.
+    let q7x_ok = !is_q7x(m.gbook);
+    let can_dual_c = q7x_ok && bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 8));
     let fuse_ok = (m.gate.n <= 512 || wide_fuse) && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
     let auto_ways = if bm == 16 && mx8 { 1 } else { max_fuse };

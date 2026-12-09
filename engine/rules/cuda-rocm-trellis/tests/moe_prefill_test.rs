@@ -798,6 +798,20 @@ fn pf_fuse_and_swizzle() {
         assert_entries(tag, &p, &[ent]);
         assert!(has_def(&p, ent, def));
     }
+    // q7x never lowers the spilling two-way fc1, even when forced.
+    for p in [&gb10, &p86] {
+        for ks in [&["bm=32"][..], &f2[..]] {
+            let got = entries(&pk(p, &g, "trellis_k1_q7x", 64, ks), |_| true);
+            let fc1 = got
+                .iter()
+                .find(|e| e.starts_with("pf_fc1"))
+                .unwrap_or_else(|| panic!("{got:?}"));
+            assert!(
+                fc1.contains("q7x") && !fc1.starts_with("pf_fc1f2_"),
+                "{got:?}"
+            );
+        }
+    }
 }
 #[test]
 fn pf_cuda_fcast_sync() {
