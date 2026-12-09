@@ -74,6 +74,7 @@ pub(crate) struct KvNormScatter {
     pub theta: f32,
     pub kept: &'static dyn Layout,
     pub sparse: bool,
+    pub hadamard: bool,
     pub x_form: &'static dyn Stored,
     pub w_form: &'static dyn Stored,
     pub out_form: &'static dyn Stored,
@@ -130,6 +131,7 @@ impl KvNormScatter {
             ),
             (
                 self.has_mrope(),
+                self.hadamard,
                 self.kept.name(),
                 self.x_form.name(),
                 self.w_form.name(),
@@ -218,6 +220,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
                 k.rope_mode,
                 k.rope_xor,
                 out_quant,
+                k.hadamard,
                 k.x_form,
                 k.w_form,
                 ir_out,
@@ -308,8 +311,9 @@ fn norm_scatter_source(k: &KvNormScatter) -> Source {
     } else {
         String::new()
     };
+    let h_tag = if k.hadamard { "_wht" } else { "" };
     let entry = format!(
-        "plan_{kind}_scatter_{}{c}{z_tag}{m_tag}{r_tag}{w_tag}_{}_{}{q_tag}",
+        "plan_{kind}_scatter_{}{c}{z_tag}{m_tag}{r_tag}{w_tag}{h_tag}_{}_{}{q_tag}",
         k.kept.name(),
         k.x_form.name(),
         k.out_form.name(),
@@ -426,6 +430,18 @@ fn peel_reshapes(tree: &Tree, mut t: T) -> T {
         t = tree.node(t).args[0];
     }
     t
+}
+
+fn peel_hadamard(tree: &Tree, raw: T, require_inner: bool) -> (T, bool) {
+    let t = peel_reshapes(tree, raw);
+    if !tree.leaf(t)
+        && (!require_inner || !tree.root(t))
+        && tree.node(t).term == Term::Stage(Stage::Hadamard { block: 128 })
+    {
+        (tree.node(t).args[0], true)
+    } else {
+        (raw, false)
+    }
 }
 
 struct NormMatch {
@@ -650,7 +666,8 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     if tok_rows == 0 || tree.elements(positions) != tok_rows {
         return None;
     }
-    let (norm_id, rope) = match_rope(tree, raw_src, positions, tok_rows);
+    let (src_pre, hadamard) = peel_hadamard(tree, raw_src, true);
+    let (norm_id, rope) = match_rope(tree, src_pre, positions, tok_rows);
     let nm = match_norm(tree, norm_id, rope.is_none())?;
     let head_width = nm.head_width;
     if head_width == 0 || !head_width.is_multiple_of(WIDE as usize) {
@@ -673,7 +690,14 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
         return None;
     }
     let out_form = kept_out_form(node.form)?;
-    qsa_qk::build_scatter(
+    if hadamard
+        && (out_form.name() != "int4_g32"
+            || tree.lanes != 32
+            || !head_width.is_multiple_of(128))
+    {
+        return None;
+    }
+    let (mut k, reads) = qsa_qk::build_scatter(
         tree,
         false,
         tok_rows,
@@ -689,7 +713,12 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
         out_form,
         F32_FORM,
         [input_id, slots, positions],
-    )
+    )?;
+    if hadamard && !k.cached() {
+        return None;
+    }
+    k.hadamard = hadamard;
+    Some((k, reads))
 }
 
 fn peel_q_input(
@@ -753,14 +782,22 @@ fn find_qkv_site(tree: &Tree, at: T) -> Option<Draft> {
     {
         return None;
     }
-    let v_in = peel_reshapes(tree, v_raw);
+    let (v_pre, v_had) = peel_hadamard(tree, v_raw, true);
+    if v_had != k.hadamard {
+        return None;
+    }
+    let v_in = peel_reshapes(tree, v_pre);
     if tree.elements(v_in) != k.tok_rows * k.total_width
         || plain(tree.node(v_in).form).name() != k.x_form.name()
     {
         return None;
     }
     let q_node = tree.node(q_out);
-    let (q_norm_id, q_rope) = match_rope(tree, q_out, v_pos, k.tok_rows);
+    let (q_pre, q_had) = peel_hadamard(tree, q_out, false);
+    if q_had != k.hadamard {
+        return None;
+    }
+    let (q_norm_id, q_rope) = match_rope(tree, q_pre, v_pos, k.tok_rows);
     match (k.rope_mode != ROPE_NONE, q_rope) {
         (true, Some(rm)) => {
             let want_pairs = if k.rope_mode == ROPE_ADJ {
