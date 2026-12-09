@@ -2,13 +2,17 @@
 
 mod common;
 
+use tessera_rule_cases::testing::{
+    cuda::cuda_host, cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+};
+
 use tessera_cuda_linear as _;
 
 use tessera_device_linear as _;
 
-use common::{Epi, act_in, assert_close, avoids, cuda_host, cuda_runner, exact_layer0, gpu_out};
-use common::{lin_graph, names};
-use common::{rand_tensor, ref_out, step_entry, step_text, with_knobs, with_matmul_layer};
+use common::lin_graph;
+use common::{Epi, act_in, assert_close, avoids, exact_layer0, gpu_out};
+use common::{rand_tensor, with_knobs, with_matmul_layer};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;

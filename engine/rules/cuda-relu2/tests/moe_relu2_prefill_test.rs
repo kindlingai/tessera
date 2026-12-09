@@ -1,8 +1,7 @@
 //! Planner, needs, source, and CUDA tests for ReLU^2 prefill.
 
-mod common;
-
 use tessera_cuda_linear as _;
+use tessera_cuda_relu2 as _;
 
 #[derive(Clone, Copy)]
 struct R2Cfg {
@@ -16,8 +15,6 @@ struct R2Cfg {
     extra_relu_reader: bool,
 }
 
-use common::{cuda_runner, cuda_sized, find_step, names, opt_bf16_x, push_f32_weight, ref_out};
-use common::{step_entry, step_text, without_prefix};
 use tessera_device::{Backend, flatten_for};
 use tessera_graph::{
     Act, DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, MoeShard, NodeId, Numerics,
@@ -29,6 +26,9 @@ use tessera_lower::{
     Cluster, Compute, Device, Knobs, Pins, Plan, Platform, Settings, Weight, ZoneKind, form, lower,
 };
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_sized, find_step, opt_bf16_x};
+use tessera_rule_cases::testing::cuda::{push_f32_weight, ref_out, step_entry, step_text};
+use tessera_rule_cases::testing::{cuda::without_prefix, names};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, graphs, x_pair_of};
 
@@ -36,6 +36,8 @@ use form::{BF16_FORM, Load as Stored, named};
 use graphs::{push_node, with_bf16_x};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
+use tessera_kernels as _;
+use tessera_linear as _;
 
 impl R2Cfg {
     const fn new(e: u64, tk: u64, h: u64, f: u64, si: bool, so: bool, tail: bool) -> Self {
@@ -87,10 +89,13 @@ fn r2_device(
     if bf16 {
         (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
     }
+    // Prefill alone: the decode rule in this crate takes the small row counts.
     let mut dev = Device::default()
         .on(plat.clone())
         .with_compute(compute)
-        .pinned(pins);
+        .pinned(pins)
+        .without("picked_trellis_r2_dec_up")
+        .without("picked_trellis_r2_dec_down");
     if ranks > 1 {
         dev = dev
             .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
