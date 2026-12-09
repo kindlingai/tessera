@@ -20,6 +20,8 @@ pub struct Want {
     pub values: &'static [&'static str],
     /// Integer values, read from an op's count.
     pub counts: &'static [&'static str],
+    /// Inside nodes a rule may read.
+    pub taps: &'static [&'static str],
     /// Each `body_hash` the rule is verified against.
     pub bodies: &'static [u64],
 }
@@ -50,15 +52,15 @@ impl Want {
 }
 
 gather! {
-    /// Linked wants and one placeholder. Read `wants`.
+    /// Linked wants and one placeholder. Only `want!` names this.
     #[doc(hidden)]
     #[gather]
-    pub static WANTS: scattered_collect::ScatteredSlice<Want>;
+    pub static RAW_WANTS: scattered_collect::ScatteredSlice<Want>;
 }
 
 /// Every want a rule linked into this binary.
 pub fn wants() -> impl Iterator<Item = &'static Want> {
-    WANTS.iter().filter(|w| !w.rule.is_empty())
+    RAW_WANTS.iter().filter(|w| !w.rule.is_empty())
 }
 
 /// Declares a `Want` constant and registers it.
@@ -71,6 +73,7 @@ macro_rules! want {
             outputs: [$($output:literal),* $(,)?],
             values: [$($value:literal),* $(,)?],
             $(counts: [$($count:literal),* $(,)?],)?
+            $(taps: [$($tap:literal),* $(,)?],)?
             bodies: [$($body:literal),* $(,)?] $(,)?
         }
     ) => {
@@ -82,11 +85,12 @@ macro_rules! want {
             outputs: &[$($output),*],
             values: &[$($value),*],
             counts: &[$($($count),*)?],
+            taps: &[$($($tap),*)?],
             bodies: &[$($body),*],
         };
         const _: () = {
             $crate::scatter! {
-                #[scatter($crate::WANTS)]
+                #[scatter($crate::RAW_WANTS)]
                 static WANT: $crate::Want = $id;
             }
         };
@@ -190,7 +194,9 @@ pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
             return Some(why);
         }
         let values: Vec<String> = n.values.iter().map(|v| v.name.clone()).collect();
+        let taps: Vec<String> = n.taps.iter().map(|p| p.name.clone()).collect();
         let sides = [
+            ("tap", want.taps, &taps),
             ("input", want.inputs, &n.inputs),
             ("output", want.outputs, &n.outputs),
             ("value", want.values, &values),
