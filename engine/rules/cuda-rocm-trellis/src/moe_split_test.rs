@@ -1,5 +1,7 @@
+use super::moe_decode::{dec_pick, push_dec_prune};
+use super::moe_prefill::{pf_pick, push_pf_prune};
 use super::moe_split::{
-    DecodeKnobs, PickedTrellisReduce, PickedTrellisSplit, reduce_load, split_load,
+    DecodeKnobs, PickedTrellisReduce, PickedTrellisSplit, pre_entry_row, reduce_load, split_load,
 };
 use tessera_lower::form::named;
 use tessera_lower::sites::Coded;
@@ -74,4 +76,47 @@ fn split_reduce_load_stages() {
     );
     assert_eq!(r2.reads[3], (2 * 8 * 1024) as f64);
     assert_eq!(r7.reads[3], (2 * 8 * 1024) as f64);
+}
+
+/// Uniform q7x decode, prefill, and picked entries.
+#[test]
+fn q7x_entries() {
+    let tags = [(3, "k0p75"), (4, "k1"), (5, "k1p25")];
+    let chk = |defs: &[(&str, usize)], pfx: &str, k4: u32| {
+        let get = |k: &str| defs.iter().find(|d| d.0 == k).map(|d| d.1);
+        assert_eq!(get(&format!("{pfx}_ONLY_BOOK")), Some(6));
+        assert_eq!(get(&format!("{pfx}_ONLY_K2")), Some(k4 as usize));
+        assert_eq!(get(&format!("{pfx}_ONLY_K")), None);
+    };
+    let pf_slots = ["pf_fc1", "pf_fc1f1", "pf_fc1f2", "pf_dn1", "pf_dn2"];
+    for (k4, tag) in tags {
+        for (slot, kind) in ["fc1", "down_s", "down_d"].iter().enumerate() {
+            let (e, k2, _) = dec_pick(slot, &[(k4, 6); 3]);
+            assert_eq!(
+                (e, k2),
+                (format!("dec_{kind}_{tag}_q7x_v3").as_str(), false)
+            );
+            let mut defs = Vec::new();
+            push_dec_prune(&mut defs, e);
+            chk(&defs, "DEC", k4);
+        }
+        for (slot, pfx) in pf_slots.iter().enumerate() {
+            for (mx8, sfx) in [(true, ""), (false, "_f16")] {
+                let (e, k2, _) = pf_pick(slot, &[(k4, 6); 3], mx8, 64);
+                assert_eq!((e, k2), (format!("{pfx}_{tag}_q7x{sfx}").as_str(), false));
+                let mut defs = Vec::new();
+                push_pf_prune(&mut defs, e);
+                chk(&defs, "PF", k4);
+            }
+        }
+    }
+    assert_eq!(dec_pick(0, &[(3, 6), (5, 6), (4, 6)]).0, "dec_fc1_q7x_v3");
+    for (bm, nt) in [(64, 8), (128, 16)] {
+        for (k4, tag) in tags {
+            let row = pre_entry_row(bm, false, true, 6, k4);
+            assert_eq!(row[0], format!("ptr_pre{nt}_{tag}_q7x_t"));
+        }
+        let f16 = pre_entry_row(bm, true, true, 6, 4);
+        assert_eq!(f16[0], format!("ptr_pre{nt}_q7x_f16"));
+    }
 }

@@ -287,7 +287,7 @@ macro_rules! pf_fast {
 
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
 
-const PF_FAST: [PfFast; 15] = pf_fast![
+const PF_FAST: [PfFast; 18] = pf_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -302,24 +302,33 @@ const PF_FAST: [PfFast; 15] = pf_fast![
     (3, 8, "k4_pmul1xf", 2048),
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
-    (4, 8, "k4_pmul1x", 2048)
+    (4, 8, "k4_pmul1x", 2048),
+    (6, 3, "k0p75_q7x", 384),
+    (6, 4, "k1_q7x", 512),
+    (6, 5, "k1p25_q7x", 640)
 ];
 
-const PF_FALLBACK: [[[&str; 2]; 5]; 3] = [
+const PF_FALLBACK: [[[&str; 2]; 5]; 4] = [
     pf_fast!(@row "gen"),
     pf_fast!(@row "pmcgx"),
     pf_fast!(@row "mul1"),
+    pf_fast!(@row "q7x"),
 ];
 const PF_K2: [[[&str; 2]; 5]; 2] = [pf_fast!(@row "k2"), pf_fast!(@row "k4p5")];
 
 /// Entry `slot` (fc1, fc1f1, fc1f2, dn1, dn2) for `codes`.
-fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> (&'static str, bool, usize) {
+pub(crate) fn pf_pick(
+    slot: usize,
+    codes: &[(u32, u32)],
+    mx8: bool,
+    bm: usize,
+) -> (&'static str, bool, usize) {
     let pick = |pair: [&'static str; 2]| pair[usize::from(!mx8)];
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
     if !pf_mx8_codes(codes, mx8) {
         let ww = if k2 != 0 && uniform {
-            256 * k2 as usize
+            (if book == 6 { 128 } else { 256 }) * k2 as usize
         } else {
             2048
         };
@@ -331,6 +340,8 @@ fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> (&'static
     }
     let pm = if codes.iter().all(|&(_, b)| b == 2) {
         1
+    } else if codes.iter().all(|&(_, b)| b == 6) {
+        3
     } else {
         2 * usize::from(codes.iter().all(|&(_, b)| b == 1))
     };
@@ -338,18 +349,22 @@ fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> (&'static
     (e, false, pf_smem(slot, mx8, bm, 2048))
 }
 
-fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
+pub(crate) fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     let base = entry.strip_suffix("_f16").unwrap_or(entry);
     let fast = PF_FAST.iter().find(|f| f.1.iter().any(|n| n[0] == base));
     let (book, k2) = match fast {
         Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
         None if base.ends_with("_mul1") => (1, None),
         None if base.ends_with("_pmcgx") => (2, None),
+        None if base.ends_with("_q7x") => (6, None),
         None => (0, None),
     };
     defs.push(("PF_ONLY_BOOK", book));
     if let Some(k2) = k2 {
-        defs.extend([("PF_ONLY_K2", k2), ("PF_ONLY_K", k2 / 2)]);
+        defs.push(("PF_ONLY_K2", k2));
+        if book != 6 {
+            defs.push(("PF_ONLY_K", k2 / 2));
+        }
     }
 }
 

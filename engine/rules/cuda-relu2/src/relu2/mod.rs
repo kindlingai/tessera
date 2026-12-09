@@ -5,7 +5,7 @@ use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
+use tessera_linear::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
@@ -172,7 +172,14 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
             == (down.rows, down.k, down.count, down.first, down_reads[2]);
     let down_c = coded_compute(tree, at, down_reads.get(5).copied())?;
     let up_c = coded_compute(tree, up_t, None)?;
-    if !up_ok || uk2 == 9 || dk2 == 9 || down_c != Compute::Bf16 || up_c != Compute::Bf16 {
+    if !up_ok
+        || is_q7x(ubook)
+        || is_q7x(dbook)
+        || uk2 == 9
+        || dk2 == 9
+        || down_c != Compute::Bf16
+        || up_c != Compute::Bf16
+    {
         return None;
     }
     let (x_in, x_bf16, signs_in) = resolve_signs_in(tree, up_reads[0], up.k, up.x_bf16);

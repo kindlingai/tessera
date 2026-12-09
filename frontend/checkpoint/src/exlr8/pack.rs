@@ -169,7 +169,7 @@ pub(crate) fn pack_turned(
     name: &str,
     out_total: usize,
     inp: usize,
-    k: u32,
+    k4: u32,
     side: i64,
     rows: Option<(usize, usize)>,
 ) -> Result<Vec<u8>, Error> {
@@ -186,7 +186,7 @@ pub(crate) fn pack_turned(
             f.byte_len(&svh_name)? as usize,
         ),
         Some((first, count)) => {
-            let entry = inp * 128 * k as usize / 8;
+            let entry = inp * 128 * k4 as usize / 32;
             if side == trellis::INPUT_SIDE as i64 || first % 128 != 0 || count % 128 != 0 {
                 return Err(Error::DType(format!(
                     "{name}: rows {first}.. are not whole entries"

@@ -1,7 +1,7 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
 use super::{
-    DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dtr_needs,
+    DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick_cuda, dtr_needs,
     dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
 };
 use crate::{f32_only, io_defs};
@@ -430,7 +430,7 @@ fn shared_prep_plan(
         let found_d = if cfg.rocm.is_some() {
             Dense::find_with(tree, t, BLOCK, true)
         } else {
-            Dense::find_half(tree, t, BLOCK, true)
+            Dense::find_cuda(tree, t, BLOCK, true)
         };
         let Some(Ok(c)) = found_d else {
             continue;
@@ -684,7 +684,11 @@ fn try_fuse_chain(
         return None;
     }
     let rocm = cfg.rocm.is_some();
-    let pick = if rocm { rocm_dense_pick } else { dense_pick };
+    let pick = if rocm {
+        rocm_dense_pick
+    } else {
+        dense_pick_cuda
+    };
     let (p, p_epi) = match_cuda_site(tree, d.x, pick)?;
     let same = (p.bits, p.book) == (d.bits, d.book);
     let mul1 = matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4) && (!rocm || same);

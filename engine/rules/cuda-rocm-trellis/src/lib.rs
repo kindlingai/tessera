@@ -30,7 +30,7 @@ pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
 pub(crate) use tessera_linear::trellis_form::{
-    arg_bits, elem, is_k2_form, max_tiles, meta_len, mx8_codes,
+    arg_bits, dense_pick_cuda, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes,
 };
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_cuda_site};
@@ -281,8 +281,8 @@ pub fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
 
 /// Rotated or plain dense trellis matmul.
 fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_cuda_site(tree, at, dense_pick) else {
-        return Dense::find_half(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
+    let Some((d, epi)) = match_cuda_site(tree, at, dense_pick_cuda) else {
+        return Dense::find_cuda(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
 }
