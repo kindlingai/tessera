@@ -68,6 +68,7 @@ tessera-jit = { path = "engine/plan/jit" }
 tessera-kernel-macro = { path = "engine/plan/kernel-macro" }
 tessera-kernels = { path = "engine/rules/kernels" }
 tessera-kv = { path = "engine/ir/kv" }
+tessera-composites = { path = "engine/rules/composites" }
 tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
@@ -103,6 +104,7 @@ tessera-models-diffusion = { path = "engine/models/diffusion" }
 tessera-models-encoders = { path = "engine/models/encoders" }
 tessera-models-moe = { path = "engine/models/moe" }
 tessera-platform = { path = "engine/gpu/platform" }
+tessera-realtime = { path = "frontend/realtime" }
 tessera-recipe = { path = "frontend/recipe" }
 tessera-references = { path = "tools/references" }
 tessera-parity = { path = "tools/parity" }
@@ -119,6 +121,7 @@ tessera-speculate-core = { path = "engine/speculate/core" }
 tessera-speculate-tree = { path = "engine/speculate/tree" }
 tessera-steps = { path = "engine/plan/steps" }
 tessera-work = { path = "engine/gpu/work" }
+tessera-ws = { path = "frontend/ws" }
 tessera-tasks = { path = "frontend/tasks" }
 tessera-task-derive = { path = "frontend/task-derive" }
 tessera-tern = { path = "frontend/tern" }

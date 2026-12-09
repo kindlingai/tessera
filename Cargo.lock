@@ -2340,6 +2340,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-composites"
+version = "0.1.0"
+dependencies = [
+ "scattered-collect",
+ "tessera-graph",
+ "tessera-lower",
+]
+
+[[package]]
 name = "tessera-cpu"
 version = "0.1.0"
 dependencies = [
@@ -2432,6 +2441,7 @@ name = "tessera-cuda-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2970,6 +2980,7 @@ dependencies = [
 name = "tessera-metal-kernels"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3115,6 +3126,7 @@ dependencies = [
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-codegen",
+ "tessera-composites",
  "tessera-device-grid",
  "tessera-engine",
  "tessera-engine-settings",
@@ -3200,6 +3212,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-realtime"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-tasks",
+ "tessera-testkit",
+ "tessera-tokenize",
+ "tessera-ws",
+]
+
+[[package]]
 name = "tessera-recipe"
 version = "0.1.0"
 dependencies = [
@@ -3253,6 +3279,7 @@ name = "tessera-rocm-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -3422,6 +3449,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-models",
+ "tessera-realtime",
  "tessera-speech",
  "tessera-tasks",
  "tessera-testkit",
@@ -3509,6 +3537,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-tasks",
@@ -3663,6 +3693,14 @@ dependencies = [
 [[package]]
 name = "tessera-work"
 version = "0.1.0"
+
+[[package]]
+name = "tessera-ws"
+version = "0.1.0"
+dependencies = [
+ "tessera-http",
+ "tessera-testkit",
+]
 
 [[package]]
 name = "thiserror"

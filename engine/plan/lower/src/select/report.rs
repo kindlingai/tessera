@@ -38,6 +38,8 @@ pub struct Report {
     pub unused_favor: Option<String>,
     pub weight_widens: usize,
     pub findings: Vec<Finding>,
+    /// One line per composite body a linked scan found declined.
+    pub declined: Vec<String>,
     /// Rules that proposed at each chosen graph node.
     pub offered: Vec<(tessera_graph::NodeId, Vec<&'static str>)>,
     /// Costed ways at chosen nodes with more than one.
@@ -49,7 +51,8 @@ pub struct Report {
 impl Report {
     /// Whether any site fell off fast path or widened weights.
     pub fn has_fallbacks(&self) -> bool {
-        !self.findings.is_empty() || self.unused_favor.is_some() || self.weight_widens > 0
+        let found = !self.findings.is_empty() || !self.declined.is_empty();
+        found || self.unused_favor.is_some() || self.weight_widens > 0
     }
 
     fn site_count(&self, region: bool) -> usize {
@@ -117,6 +120,9 @@ impl Report {
         if self.weight_widens > 0 {
             parts.push(format!("{} weight widens", self.weight_widens));
         }
+        if !self.declined.is_empty() {
+            parts.push(format!("{} declined composite bodies", self.declined.len()));
+        }
         let ms = self.fallback_ms();
         if self.total_ms > 0.0 && ms > 0.0 {
             let pct = self.percent(ms);
@@ -161,6 +167,9 @@ impl Report {
         );
         if let Some(favor) = &self.unused_favor {
             let _ = writeln!(out, "  favored rule `{favor}` covered 0 steps");
+        }
+        for line in &self.declined {
+            let _ = writeln!(out, "  {line}");
         }
         for (i, f) in self.findings.iter().take(top).enumerate() {
             let share = if self.total_ms > 0.0 && f.ms > 0.0 {
@@ -357,15 +366,20 @@ fn plan_secs(selected: &Selected, device: &Device, streams: bool) -> f64 {
     let mut total = 0.0;
     for op in &selected.ops {
         let out = &selected.values[op.write.0 as usize];
-        let reads_weight = op.reads.iter().any(|r| {
-            matches!(
-                selected.values[r.0 as usize].home,
-                Home::Weight(_) | Home::Part(..)
-            )
-        });
-        let cold = streams && reads_weight;
+        let weights: Vec<usize> = if streams {
+            op.reads
+                .iter()
+                .filter_map(|r| {
+                    let v = &selected.values[r.0 as usize];
+                    matches!(v.home, Home::Weight(_) | Home::Part(..))
+                        .then(|| v.bytes.unwrap_or_else(|| v.form.bytes(v.len)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let stored = |len| out.form.bytes(len);
-        let secs = device.launch_secs(op.zone, &op.kernel, out.len, stored, cold);
+        let secs = device.launch_secs(op.zone, &op.kernel, out.len, stored, &weights);
         total += secs.map_or(f64::INFINITY, |s| s.0);
     }
     total
@@ -601,6 +615,11 @@ pub(crate) fn finish_report(
         (a.rule, &a.kernel, &a.name, a.value, a.from)
             .cmp(&(b.rule, &b.kernel, &b.name, b.value, b.from))
     });
+    let kind = cover.device.cluster.kind(EDGE as usize);
+    let fits =
+        |r: &Rule| applicable(r, kind, &cover.device.platform) || cover.device.favors(r.name);
+    let runs = |name: &str| cover.rules.iter().any(|r| r.name == name && fits(r));
+    let scans = crate::rule::DECLINES.iter();
     Report {
         label: String::new(),
         total_ops: selected.ops.len(),
@@ -608,6 +627,7 @@ pub(crate) fn finish_report(
         unused_favor,
         weight_widens,
         findings,
+        declined: scans.flat_map(|scan| scan(cover.tree, &runs)).collect(),
         offered: scan.offered,
         variants: scan.variants,
         knobs,
