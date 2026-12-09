@@ -518,6 +518,26 @@ TESSERA_FN float4 load_nvfp4x4(const u8* buf, u64 off) {
         from_e2m1(b1 & 0xFu) * sc, from_e2m1(b1 >> 4u) * sc);
 }
 
+// Widens four signed bytes into four floats.
+TESSERA_FN float4 from_i8x4(u32 p) {
+    // Each byte, sign bit flipped, joins the mantissa of 2^23.
+    u32 v = p ^ 0x80808080u;
+    const float bias = 8388736.0f;
+    return make_float4(from_bits(0x4B000000u | (v & 0xFFu)) - bias,
+                       from_bits(0x4B000000u | ((v >> 8) & 0xFFu)) - bias,
+                       from_bits(0x4B000000u | ((v >> 16) & 0xFFu)) - bias,
+                       from_bits(0x4B000000u | (v >> 24)) - bias);
+}
+
+// Widens four weight codes: E4M3, or signed bytes under `W_I8`.
+TESSERA_FN float4 from_w8x4(u32 p) {
+#if defined(W_I8)
+    return from_i8x4(p);
+#else
+    return from_e4m3x4(p);
+#endif
+}
+
 struct Fp8Blk {
     uint4 q;
     u16 s;
@@ -664,6 +684,19 @@ TESSERA_FN int wave_max_i32(int v) {
         int o = __shfl_xor(v, off);
         v = (o > v) ? o : v;
     }
+    return v;
+#endif
+}
+
+TESSERA_FN float wave_max_f32(float v) {
+#if defined(__GFX12__)
+#define TESSERA_FMAX_STEP(A, B) A = fmaxf(A, __builtin_bit_cast(float, B))
+    TESSERA_DPP_REDUCE(v, TESSERA_FMAX_STEP);
+#undef TESSERA_FMAX_STEP
+    return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor(v, off));
     return v;
 #endif
 }

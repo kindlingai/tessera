@@ -219,9 +219,9 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 128, 32)?;
+    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, 32)?;
     let tune = prefill_knobs(tree, first.m);
-    if first.m < tune.min_rows_128 {
+    if first.form.name() != "mxfp8" || first.m < tune.min_rows_128 {
         return None;
     }
     let (mut ns, count) = ([0usize; 3], group.len());
