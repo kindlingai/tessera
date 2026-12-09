@@ -10,7 +10,7 @@ use tessera_lower::{Draft, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree
 
 const ROCM_GEMV_G12: &str = include_str!("gemv.cu");
 
-tessera_device::device_module!(rocm_g12_gemv = Rocm("rocm_gemv_g12.kernel", ROCM_GEMV_G12, LOCAL));
+tessera_device::device_module!(pub(crate) rocm_g12_gemv = Rocm("rocm_gemv_g12.kernel", ROCM_GEMV_G12, LOCAL));
 
 tessera_lower::knob_table! {
     kernel "rocm_gemv_g12";
@@ -22,6 +22,9 @@ enum G12Form {
     Int4,
     Q40,
     Mxfp8,
+    RocmFp4,
+    RocmFp4Fast,
+    RocmFp2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,6 +49,9 @@ macro_rules! g12_entries {
 const INT4_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_int4");
 const Q40_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_q40");
 const MXFP8_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_mxfp8");
+const ROCMFP4_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_rocmfp4");
+const ROCMFP4_FAST_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_rocmfp4_fast");
+const ROCMFP2_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_rocmfp2");
 
 struct G12Spec {
     entry: &'static str,
@@ -67,6 +73,9 @@ fn spec(form: G12Form, shape: G12Shape, n: usize) -> G12Spec {
         G12Form::Int4 => (&INT4_ENTRIES, "rocm_gemv_int4_g32", 148),
         G12Form::Q40 => (&Q40_ENTRIES, "rocm_gemv_q4_0", 148),
         G12Form::Mxfp8 => (&MXFP8_ENTRIES, "rocm_gemv_mxfp8", 268),
+        G12Form::RocmFp4 => (&ROCMFP4_ENTRIES, "rocm_gemv_rocmfp4", 148),
+        G12Form::RocmFp4Fast => (&ROCMFP4_FAST_ENTRIES, "rocm_gemv_rocmfp4_fast", 140),
+        G12Form::RocmFp2 => (&ROCMFP2_ENTRIES, "rocm_gemv_rocmfp2", 84),
     };
     let pad = if shape == G12Shape::Narrow { 4 } else { 0 };
     let scale = (rows.max(2) / 2) as f64;
@@ -207,6 +216,9 @@ fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         "int4_g32" => G12Form::Int4,
         "q4_0" => G12Form::Q40,
         "mxfp8" => G12Form::Mxfp8,
+        "rocmfp4" => G12Form::RocmFp4,
+        "rocmfp4_fast" => G12Form::RocmFp4Fast,
+        "rocmfp2" => G12Form::RocmFp2,
         _ => return None,
     };
     if tree.node(at).form.name() != "f32"

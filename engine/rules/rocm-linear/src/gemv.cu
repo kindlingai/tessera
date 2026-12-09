@@ -13,8 +13,14 @@ template <u32 FORM>
 struct G12Spec {
     static constexpr bool MXFP8 = (FORM == 2u);
     static constexpr bool Q4_0 = (FORM == 1u);
-    static constexpr u32 BLK = MXFP8 ? 33u : 18u;
-    static constexpr u32 SB_WORDS = MXFP8 ? 268u : 148u;
+    static constexpr bool ROCMFP4 = (FORM == 3u);
+    static constexpr bool ROCMFP4_FAST = (FORM == 4u);
+    static constexpr bool ROCMFP2 = (FORM == 5u);
+    static constexpr bool NEEDS_XSUM = (FORM == 0u || FORM == 1u);
+    static constexpr u32 BLK =
+        MXFP8 ? 33u : (ROCMFP2 ? 10u : (ROCMFP4_FAST ? 17u : 18u));
+    static constexpr u32 SB_WORDS =
+        MXFP8 ? 268u : (ROCMFP2 ? 84u : (ROCMFP4_FAST ? 140u : 148u));
 };
 
 struct G12Tile {
@@ -123,6 +129,90 @@ TESSERA_FN float dot_mxfp8_tail(const u8* bp, const float* xp) {
     return sc * part;
 }
 
+TESSERA_FN float dot4_i8_f32(u32 p, float4 x, float acc) {
+    acc = fmaf(static_cast<float>(static_cast<signed char>(p & 0xFFu)), x.x, acc);
+    acc = fmaf(static_cast<float>(static_cast<signed char>((p >> 8u) & 0xFFu)), x.y, acc);
+    acc = fmaf(static_cast<float>(static_cast<signed char>((p >> 16u) & 0xFFu)), x.z, acc);
+    return fmaf(static_cast<float>(static_cast<signed char>(p >> 24u)), x.w, acc);
+}
+
+template <bool FAST>
+TESSERA_FN float dot_rocmfp4_x(const u32* dst, u32 lane, const float4 xv[8]) {
+    u32 byte0 = lane * (FAST ? 17u : 18u);
+    u32 d0 = byte0 >> 2u;
+    u32 rem = byte0 & 3u;
+    u32 cur = dst[d0];
+    float p0 = 0.0f, p1 = 0.0f;
+#pragma unroll
+    for (u32 q = 0u; q < 4u; q++) {
+        u32 nxt = dst[d0 + q + 1u];
+        u32 w4 = __builtin_amdgcn_alignbyte(nxt, cur, rem);
+        cur = nxt;
+        uint2 lh = rocmfp4_unpack8_i8(w4);
+        p0 = dot4_i8_f32(lh.x, xv[q], p0);
+        p1 = dot4_i8_f32(lh.y, xv[4u + q], p1);
+    }
+    if constexpr (FAST) {
+        u32 e = (cur >> (rem << 3u)) & 0xFFu;
+        return rocmfpx_ue4m3(e) * (p0 + p1);
+    } else {
+        u32 es = __builtin_amdgcn_alignbyte(dst[d0 + 5u], cur, rem);
+        return rocmfpx_ue4m3(es & 0xFFu) * p0 + rocmfpx_ue4m3((es >> 8u) & 0xFFu) * p1;
+    }
+}
+
+template <bool FAST>
+TESSERA_FN float dot_rocmfp4_tail(const u8* bp, const float* xp) {
+    float p0 = 0.0f, p1 = 0.0f;
+#pragma unroll
+    for (u32 q = 0u; q < 4u; q++) {
+        u32 w4;
+        __builtin_memcpy(&w4, bp + q * 4u, 4u);
+        uint2 lh = rocmfp4_unpack8_i8(w4);
+        p0 = dot4_i8_f32(lh.x, *reinterpret_cast<const float4*>(xp + q * 4u), p0);
+        p1 = dot4_i8_f32(lh.y, *reinterpret_cast<const float4*>(xp + 16u + q * 4u), p1);
+    }
+    if constexpr (FAST) {
+        return rocmfpx_ue4m3(bp[16u]) * (p0 + p1);
+    } else {
+        return rocmfpx_ue4m3(bp[16u]) * p0 + rocmfpx_ue4m3(bp[17u]) * p1;
+    }
+}
+
+TESSERA_FN float dot_rocmfp2_x(const u32* dst, u32 lane, const float4 xv[8]) {
+    u32 byte0 = lane * 10u;
+    u32 d0 = byte0 >> 2u;
+    u32 rem = byte0 & 3u;
+    u32 cur = dst[d0];
+    u32 n1 = dst[d0 + 1u];
+    u32 q0 = __builtin_amdgcn_alignbyte(n1, cur, rem);
+    u32 n2 = dst[d0 + 2u];
+    u32 q1 = __builtin_amdgcn_alignbyte(n2, n1, rem);
+    u32 es = __builtin_amdgcn_alignbyte(dst[d0 + 3u], n2, rem);
+    float p0 = 0.0f, p1 = 0.0f;
+#pragma unroll
+    for (u32 b = 0u; b < 4u; b++) {
+        p0 = dot4_i8_f32(rocmfp2_unpack4_i8((q0 >> (b << 3u)) & 0xFFu), xv[b], p0);
+        p1 = dot4_i8_f32(rocmfp2_unpack4_i8((q1 >> (b << 3u)) & 0xFFu), xv[4u + b], p1);
+    }
+    return rocmfpx_ue4m3(es & 0xFFu) * p0 + rocmfpx_ue4m3((es >> 8u) & 0xFFu) * p1;
+}
+
+TESSERA_FN float dot_rocmfp2_tail(const u8* bp, const float* xp) {
+    u32 q0, q1;
+    __builtin_memcpy(&q0, bp, 4u);
+    __builtin_memcpy(&q1, bp + 4u, 4u);
+    float p0 = 0.0f, p1 = 0.0f;
+#pragma unroll
+    for (u32 b = 0u; b < 4u; b++) {
+        p0 = dot4_i8_f32(rocmfp2_unpack4_i8((q0 >> (b << 3u)) & 0xFFu),
+                         *reinterpret_cast<const float4*>(xp + b * 4u), p0);
+        p1 = dot4_i8_f32(rocmfp2_unpack4_i8((q1 >> (b << 3u)) & 0xFFu),
+                         *reinterpret_cast<const float4*>(xp + 16u + b * 4u), p1);
+    }
+    return rocmfpx_ue4m3(bp[8u]) * p0 + rocmfpx_ue4m3(bp[9u]) * p1;
+}
+
 template <u32 FORM>
 TESSERA_FN float load_x_tile(const float* x, u32 g, u32 lane, float4 (&xv)[8]) {
     const float* xp = x + ((g + lane) << 5u);
@@ -130,7 +220,9 @@ TESSERA_FN float load_x_tile(const float* x, u32 g, u32 lane, float4 (&xv)[8]) {
 #pragma unroll
     for (u32 q = 0u; q < 8u; q++) {
         xv[q] = *reinterpret_cast<const float4*>(xp + q * 4u);
-        if constexpr (!G12Spec<FORM>::MXFP8) xsum += (xv[q].x + xv[q].y) + (xv[q].z + xv[q].w);
+        if constexpr (G12Spec<FORM>::NEEDS_XSUM) {
+            xsum += (xv[q].x + xv[q].y) + (xv[q].z + xv[q].w);
+        }
     }
     return xsum;
 }
@@ -143,21 +235,25 @@ TESSERA_FN uint4 ld16(const u8* p) {
 
 template <u32 FORM>
 TESSERA_FN G12Tile load_w_tile(const u8* wp, u32 lane) {
-    constexpr bool MXFP8 = G12Spec<FORM>::MXFP8;
+    using S = G12Spec<FORM>;
+    constexpr u32 V1_LANES = S::MXFP8 ? 32u : (S::ROCMFP2 ? 0u : (S::ROCMFP4_FAST ? 2u : 4u));
     G12Tile t;
-    t.v0 = ld16(wp + lane * 16u);
-    t.v1 = (MXFP8 || lane < 4u) ? ld16(wp + (lane + 32u) * 16u) : make_uint4(0u, 0u, 0u, 0u);
-    t.v2 = (MXFP8 && lane < 2u) ? ld16(wp + (lane + 64u) * 16u) : make_uint4(0u, 0u, 0u, 0u);
+    t.v0 = (!S::ROCMFP2 || lane < 20u) ? ld16(wp + lane * 16u) : make_uint4(0u, 0u, 0u, 0u);
+    t.v1 = (lane < V1_LANES) ? ld16(wp + (lane + 32u) * 16u) : make_uint4(0u, 0u, 0u, 0u);
+    t.v2 = (S::MXFP8 && lane < 2u) ? ld16(wp + (lane + 64u) * 16u) : make_uint4(0u, 0u, 0u, 0u);
     return t;
 }
 
 template <u32 FORM>
 TESSERA_FN void store_w_tile(u32* dst, u32 lane, const G12Tile& t) {
-    constexpr bool MXFP8 = G12Spec<FORM>::MXFP8;
+    using S = G12Spec<FORM>;
+    constexpr u32 V1_LANES = S::MXFP8 ? 32u : (S::ROCMFP2 ? 0u : (S::ROCMFP4_FAST ? 2u : 4u));
     uint4* dst4 = reinterpret_cast<uint4*>(dst);
-    dst4[lane] = t.v0;
-    if (MXFP8 || lane < 4u) dst4[lane + 32u] = t.v1;
-    if constexpr (MXFP8) {
+    if (!S::ROCMFP2 || lane < 20u) dst4[lane] = t.v0;
+    if constexpr (V1_LANES > 0u) {
+        if (lane < V1_LANES) dst4[lane + 32u] = t.v1;
+    }
+    if constexpr (S::MXFP8) {
         if (lane < 2u) dst4[lane + 64u] = t.v2;
     }
 }
@@ -165,17 +261,19 @@ TESSERA_FN void store_w_tile(u32* dst, u32 lane, const G12Tile& t) {
 template <u32 FORM>
 TESSERA_FN float dot_w_tile(const u32* dst, u32 lane, const float4 (&xv)[8], float xsum) {
     asm volatile("" ::: "memory");
-    if constexpr (G12Spec<FORM>::MXFP8) {
-        return dot_mxfp8_x(dst, lane, xv);
-    }
+    if constexpr (G12Spec<FORM>::MXFP8) return dot_mxfp8_x(dst, lane, xv);
+    if constexpr (G12Spec<FORM>::ROCMFP4) return dot_rocmfp4_x<false>(dst, lane, xv);
+    if constexpr (G12Spec<FORM>::ROCMFP4_FAST) return dot_rocmfp4_x<true>(dst, lane, xv);
+    if constexpr (G12Spec<FORM>::ROCMFP2) return dot_rocmfp2_x(dst, lane, xv);
     return dot_int4_x<G12Spec<FORM>::Q4_0>(dst, lane, xv, xsum);
 }
 
 template <u32 FORM>
 TESSERA_FN float dot_w_tail(const u8* bp, const float* xp) {
-    if constexpr (G12Spec<FORM>::MXFP8) {
-        return dot_mxfp8_tail(bp, xp);
-    }
+    if constexpr (G12Spec<FORM>::MXFP8) return dot_mxfp8_tail(bp, xp);
+    if constexpr (G12Spec<FORM>::ROCMFP4) return dot_rocmfp4_tail<false>(bp, xp);
+    if constexpr (G12Spec<FORM>::ROCMFP4_FAST) return dot_rocmfp4_tail<true>(bp, xp);
+    if constexpr (G12Spec<FORM>::ROCMFP2) return dot_rocmfp2_tail(bp, xp);
     return dot_int4_tail<G12Spec<FORM>::Q4_0>(bp, xp);
 }
 
@@ -284,6 +382,9 @@ TESSERA_FN void gemv_narrow_run(const float* x, const u8* w, const float* other,
 ROCM_G12_FORM_DEF(rocm_g12_int4, 0u)
 ROCM_G12_FORM_DEF(rocm_g12_q40, 1u)
 ROCM_G12_FORM_DEF(rocm_g12_mxfp8, 2u)
+ROCM_G12_FORM_DEF(rocm_g12_rocmfp4, 3u)
+ROCM_G12_FORM_DEF(rocm_g12_rocmfp4_fast, 4u)
+ROCM_G12_FORM_DEF(rocm_g12_rocmfp2, 5u)
 
 #undef ROCM_G12_FORM_DEF
 #undef ROCM_G12_ROW_DEF

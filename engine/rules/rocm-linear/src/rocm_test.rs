@@ -1,6 +1,12 @@
 use crate::{
-    conv::rocm_conv_source, delta::rocm_delta_source, mm::rocm_mm_source, moe::rocm_moe_source,
-    moe_glu::rocm_glu_source, softcap_test::inkling_moe_graph, trellis::rocm_trellis_source,
+    conv::rocm_conv_source,
+    delta::rocm_delta_source,
+    gemv::rocm_g12_gemv,
+    mm::{rocm_mm_iu8, rocm_mm_source},
+    moe::rocm_moe_source,
+    moe_glu::rocm_glu_source,
+    softcap_test::inkling_moe_graph,
+    trellis::rocm_trellis_source,
 };
 use tessera_device_linear::rocm_gemv_source;
 use tessera_gpukit::backend::{Backend, picked};
@@ -97,8 +103,35 @@ fn rocm_sources_list_entries() {
     for r in [16, 32, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_bf16_r{r}")));
     }
-    for form in ["rocm_mm_int4, false", "rocm_mm_q4_0, true"] {
+    for form in [
+        "rocm_mm_int4, 0u",
+        "rocm_mm_q4_0, 1u",
+        "rocm_mm_rocmfp4, 2u",
+        "rocm_mm_rocmfp4_fast, 3u",
+        "rocm_mm_rocmfp2, 4u",
+    ] {
         assert!(lin.contains(&format!("ROCM_MM_INT4_FORM({form})")));
+    }
+    let g12 = rocm_g12_gemv();
+    for form in [
+        "rocm_g12_int4, 0u",
+        "rocm_g12_q40, 1u",
+        "rocm_g12_mxfp8, 2u",
+        "rocm_g12_rocmfp4, 3u",
+        "rocm_g12_rocmfp4_fast, 4u",
+        "rocm_g12_rocmfp2, 5u",
+    ] {
+        assert!(g12.contains(&format!("ROCM_G12_FORM_DEF({form})")));
+    }
+    let iu8 = rocm_mm_iu8();
+    for form in [
+        "rocm_mm_int4, 0u",
+        "rocm_mm_q4_0, 1u",
+        "rocm_mm_rocmfp4, 2u",
+        "rocm_mm_rocmfp4_fast, 3u",
+        "rocm_mm_rocmfp2, 4u",
+    ] {
+        assert!(iu8.contains(&format!("ROCM_MM_IU8_FORM({form})")));
     }
     for r in [16, 64, 128] {
         assert!(lin.contains(&format!("rocm_mm_mxfp8_r{r}")));
@@ -285,12 +318,15 @@ fn rocm_rdna3_selection() {
         }
     }
 
-    // INT4_G32, Q4_0 and MXFP8 selection for GEMV and GEMM.
+    // INT4_G32, Q4_0, MXFP8, and ROCmFPX selection for GEMV and GEMM.
     for (fname, k, n) in [
         ("int4_g32", 6144u64, 2048u64),
         ("int4_g32", 4096, 12288),
         ("q4_0", 2560, 2560),
         ("mxfp8", 2048, 2048),
+        ("rocmfp4", 2560, 2560),
+        ("rocmfp4_fast", 2560, 2560),
+        ("rocmfp2", 2560, 2560),
     ] {
         let dev = Device::default()
             .on(rdna.clone())
@@ -669,7 +705,7 @@ fn rocm_gpu_parity() {
         }
     }
 
-    // F32, INT4_G32, Q4_0 and MXFP8: GEMV, tiles and split-K.
+    // F32, INT4_G32, Q4_0, MXFP8, and ROCmFPX: GEMV, tiles and split-K.
     for (fname, k, n) in [
         ("f32", 2304u64, 32u64),
         ("f32", 128, 160),
@@ -677,6 +713,9 @@ fn rocm_gpu_parity() {
         ("int4_g32", 512, 2048),
         ("q4_0", 512, 256),
         ("mxfp8", 1024, 512),
+        ("rocmfp4", 512, 256),
+        ("rocmfp4_fast", 512, 256),
+        ("rocmfp2", 512, 256),
     ] {
         for m in [1u64, 16, 64, 256] {
             check_gpu_case(fname, [m, k, n], 0.9995, &mut env);

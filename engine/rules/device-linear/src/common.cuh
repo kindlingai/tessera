@@ -666,6 +666,58 @@ TESSERA_FN float fma8(float s, const float (&w)[8], float4 x0, float4 x1) {
     return fmaf(w[7], x1.w, s);
 }
 
+// ROCmFPX unsigned finite E4M3 scale byte -> f32 (> 0x7e yields 0.0).
+TESSERA_FN float rocmfpx_ue4m3(u32 e) {
+    if (e > 0x7Eu) return 0.0f;
+    u32 exp = e >> 3u;
+    u32 man = e & 7u;
+    if (exp == 0u) return static_cast<float>(man) * 0.0009765625f;
+    return __uint_as_float(((exp + 119u) << 23u) | (man << 20u));
+}
+
+// Packed int8 LUT for scaled ROCmFP4 Codebook10.
+struct RocmFp4Lut {
+    u32 v0, v1, v2, v3;
+};
+
+TESSERA_FN RocmFp4Lut rocmfp4_scaled_lut(u32 rq) {
+    u32 v0 = 0x03020100u * rq;
+    u32 v1 = 0x0A080604u * rq;
+    u32 v2 = ((0u - rq) & 0xFFu) << 8u | (((0u - 2u * rq) & 0xFFu) << 16u) |
+             (((0u - 3u * rq) & 0xFFu) << 24u);
+    u32 v3 = ((0u - 4u * rq) & 0xFFu) | (((0u - 6u * rq) & 0xFFu) << 8u) |
+             (((0u - 8u * rq) & 0xFFu) << 16u) | (((0u - 10u * rq) & 0xFFu) << 24u);
+    return {v0, v1, v2, v3};
+}
+
+// Expands 4 byte-aligned nibbles into 4 signed int8s.
+TESSERA_FN u32 rocmfp4_unpack4_lut(u32 q, const RocmFp4Lut& lut) {
+    u32 mag = q & 0x07070707u;
+    u32 pos = __builtin_amdgcn_perm(lut.v1, lut.v0, mag);
+    u32 neg = __builtin_amdgcn_perm(lut.v3, lut.v2, mag);
+    u32 sel = 0x03020100u | ((q & 0x08080808u) >> 1u);
+    return __builtin_amdgcn_perm(neg, pos, sel);
+}
+
+// Expands 4 ROCmFP4 bytes into low/high i8x4 pairs.
+TESSERA_FN uint2 rocmfp4_unpack8_i8(u32 w4) {
+    constexpr RocmFp4Lut unit = {0x03020100u, 0x0A080604u, 0xFDFEFF00u, 0xF6F8FAFCu};
+    return make_uint2(rocmfp4_unpack4_lut(w4, unit), rocmfp4_unpack4_lut(w4 >> 4u, unit));
+}
+
+// Packed int8 LUT for scaled ROCmFP2 S40.
+TESSERA_FN u32 rocmfp2_scaled_lut(u32 rq) {
+    return ((0u - 4u * rq) & 0xFFu) | (((0u - rq) & 0xFFu) << 8u) | ((rq & 0xFFu) << 16u) |
+           (((4u * rq) & 0xFFu) << 24u);
+}
+
+// Expands 4 linear 2-bit ROCmFP2 codes into i8x4.
+TESSERA_FN u32 rocmfp2_unpack4_i8(u32 b, u32 lut = 0x0401FFFCu) {
+    u32 sel = (b & 3u) | (((b >> 2u) & 3u) << 8u) | (((b >> 4u) & 3u) << 16u) |
+              (((b >> 6u) & 3u) << 24u);
+    return __builtin_amdgcn_perm(0u, lut, sel);
+}
+
 #endif
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 

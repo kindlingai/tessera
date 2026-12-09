@@ -33,26 +33,73 @@ TESSERA_FN uint2 unpack8_q40(u32 w0, u32 w1, u32 rqa, u32 bias2) {
     return make_uint2(evens, odds);
 }
 
-template <bool Q4_0>
-TESSERA_FN void unpack_scaled_lds(uint4 q, int r_signed, u8 dst[32], u32 cl) {
-    bool neg = (r_signed < 0);
-    u32 rqa = static_cast<u32>(neg ? -r_signed : r_signed);
-    u32 b = neg ? (128u - 7u * rqa) : (128u - 8u * rqa);
-    u32 bias2 = b | (b << 16u);
-    u32 xm = neg ? 0xFFFFFFFFu : 0u;
-    u32 w0 = q.x ^ xm, w1 = q.y ^ xm, w2 = q.z ^ xm, w3 = q.w ^ xm;
-    if constexpr (Q4_0) {
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) = unpack8_q40(w0, w1, rqa, bias2);
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) = unpack8_q40(w2, w3, rqa, bias2);
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) =
-            unpack8_q40(w0 >> 4u, w1 >> 4u, rqa, bias2);
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) =
-            unpack8_q40(w2 >> 4u, w3 >> 4u, rqa, bias2);
+TESSERA_FN uint2 pack_even_odd_i8(u32 p0, u32 p1) {
+    return make_uint2(__builtin_amdgcn_perm(p1, p0, 0x06040200u),
+                      __builtin_amdgcn_perm(p1, p0, 0x07050301u));
+}
+
+template <u32 KIND>
+TESSERA_FN void unpack_scaled_lds(uint4 q, u32 r0_raw, u32 r1_raw, u8 dst[32], u32 cl) {
+    if constexpr (KIND <= 1u) {
+        int r_signed = static_cast<int>(static_cast<signed char>(r0_raw & 0xFFu));
+        bool neg = (r_signed < 0);
+        u32 rqa = static_cast<u32>(neg ? -r_signed : r_signed);
+        u32 b = neg ? (128u - 7u * rqa) : (128u - 8u * rqa);
+        u32 bias2 = b | (b << 16u);
+        u32 xm = neg ? 0xFFFFFFFFu : 0u;
+        u32 w0 = q.x ^ xm, w1 = q.y ^ xm, w2 = q.z ^ xm, w3 = q.w ^ xm;
+        if constexpr (KIND == 1u) {
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) = unpack8_q40(w0, w1, rqa, bias2);
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) = unpack8_q40(w2, w3, rqa, bias2);
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) =
+                unpack8_q40(w0 >> 4u, w1 >> 4u, rqa, bias2);
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) =
+                unpack8_q40(w2 >> 4u, w3 >> 4u, rqa, bias2);
+        } else {
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) = unpack8_int4(w0, rqa, bias2);
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) = unpack8_int4(w1, rqa, bias2);
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) = unpack8_int4(w2, rqa, bias2);
+            *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) = unpack8_int4(w3, rqa, bias2);
+        }
+    } else if constexpr (KIND == 2u || KIND == 3u) {
+        RocmFp4Lut lut0 = rocmfp4_scaled_lut(r0_raw & 0xFFu);
+        RocmFp4Lut lut1 = (KIND == 2u) ? rocmfp4_scaled_lut(r1_raw & 0xFFu) : lut0;
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) =
+            pack_even_odd_i8(rocmfp4_unpack4_lut(q.x, lut0), rocmfp4_unpack4_lut(q.y, lut0));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) =
+            pack_even_odd_i8(rocmfp4_unpack4_lut(q.z, lut0), rocmfp4_unpack4_lut(q.w, lut0));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) = pack_even_odd_i8(
+            rocmfp4_unpack4_lut(q.x >> 4u, lut1), rocmfp4_unpack4_lut(q.y >> 4u, lut1));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) = pack_even_odd_i8(
+            rocmfp4_unpack4_lut(q.z >> 4u, lut1), rocmfp4_unpack4_lut(q.w >> 4u, lut1));
     } else {
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) = unpack8_int4(w0, rqa, bias2);
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) = unpack8_int4(w1, rqa, bias2);
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) = unpack8_int4(w2, rqa, bias2);
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) = unpack8_int4(w3, rqa, bias2);
+        u32 lut0 = rocmfp2_scaled_lut(r0_raw & 0xFFu);
+        u32 lut1 = rocmfp2_scaled_lut(r1_raw & 0xFFu);
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) = pack_even_odd_i8(
+            rocmfp2_unpack4_i8(q.x & 0xFFu, lut0), rocmfp2_unpack4_i8((q.x >> 8u) & 0xFFu, lut0));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) = pack_even_odd_i8(
+            rocmfp2_unpack4_i8((q.x >> 16u) & 0xFFu, lut0), rocmfp2_unpack4_i8(q.x >> 24u, lut0));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) = pack_even_odd_i8(
+            rocmfp2_unpack4_i8(q.y & 0xFFu, lut1), rocmfp2_unpack4_i8((q.y >> 8u) & 0xFFu, lut1));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) = pack_even_odd_i8(
+            rocmfp2_unpack4_i8((q.y >> 16u) & 0xFFu, lut1), rocmfp2_unpack4_i8(q.y >> 24u, lut1));
+    }
+}
+
+template <u32 KIND>
+TESSERA_FN void load_iu8_qs(const u8* __restrict__ wrow, u32 g, uint4& rq) {
+    if constexpr (KIND <= 1u) {
+        __builtin_memcpy(&rq, wrow + u64(g) * 18u + 2u, 16u);
+    } else if constexpr (KIND == 2u) {
+        __builtin_memcpy(&rq, wrow + u64(g) * 18u, 16u);
+    } else if constexpr (KIND == 3u) {
+        __builtin_memcpy(&rq, wrow + u64(g) * 17u, 16u);
+    } else {
+        const u8* bp = wrow + u64(g) * 10u;
+        u32 q0, q1;
+        __builtin_memcpy(&q0, bp, 4u);
+        __builtin_memcpy(&q1, bp + 4u, 4u);
+        rq = make_uint4(q0, q1, 0u, 0u);
     }
 }
 
@@ -88,8 +135,8 @@ TESSERA_FN void quant_q8_run(const float* __restrict__ x, float* __restrict__ ou
     if (lane == 0u) xs[u64(row) * ng256 + g256] = sc;
 }
 
-// Folded-scale W4A8 iu8 WMMA GEMM over G=256 groups.
-template <u32 BM, u32 BN, u32 NT, bool SPLIT, bool Q4_0>
+// Folded-scale W4A8/W2A8 iu8 WMMA GEMM over G=256.
+template <u32 BM, u32 BN, u32 NT, bool SPLIT, u32 KIND>
 TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __restrict__ w,
                                 const float* other, const u8* bias_p, float* __restrict__ y, u32 m,
                                 u32 n, u32 k, u32 mode, u32 ks) {
@@ -105,6 +152,9 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
     (void)mode;
     (void)ks;
 #else
+    constexpr u32 BLK = (KIND == 4u) ? 10u : ((KIND == 3u) ? 17u : 18u);
+    constexpr bool DUAL_SC = (KIND == 2u || KIND == 4u);
+    constexpr float MAX_R = (KIND <= 1u) ? 15.0f : ((KIND == 4u) ? 31.0f : 12.0f);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 bm, bn, split;
     swizzle_cta<BM, SPLIT, 4u>(ks, bm, bn, split);
@@ -130,7 +180,7 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
 
     u32 cl = tid >> 1u, sg_w = tid & 1u, col = c0 + cl;
     bool col_ok = (col < n);
-    const u8* wrow = w + u64(col_ok ? col : 0u) * u64(ng) * 18u;
+    const u8* wrow = w + u64(col_ok ? col : 0u) * u64(ng) * BLK;
 
     constexpr bool X_HALF = (NT == BM * 4u);
     u32 rl = X_HALF ? (tid >> 2u) : (tid >> 1u);
@@ -144,23 +194,42 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
 
     for (u32 g256 = b0; g256 < b1; g256++) {
         u32 gb0 = g256 << 3u;
-        float sc[4], amax = 0.0f;
+        float sc0[4], sc1[4], amax = 0.0f;
 #pragma unroll
         for (u32 q = 0u; q < 4u; q++) {
-            u16 sb = 0u;
-            if (col_ok) __builtin_memcpy(&sb, wrow + u64(gb0 + q * 2u + sg_w) * 18u, 2u);
-            sc[q] = static_cast<float>(__builtin_bit_cast(_Float16, sb));
-            amax = fmaxf(amax, fabsf(sc[q]));
+            u32 gidx = gb0 + q * 2u + sg_w;
+            if constexpr (KIND <= 1u) {
+                u16 sb = 0u;
+                if (col_ok) __builtin_memcpy(&sb, wrow + u64(gidx) * 18u, 2u);
+                sc0[q] = static_cast<float>(__builtin_bit_cast(_Float16, sb));
+                sc1[q] = 0.0f;
+                amax = fmaxf(amax, fabsf(sc0[q]));
+            } else {
+                constexpr u32 SC_OFF = (KIND == 4u) ? 8u : 16u;
+                if (col_ok) {
+                    const u8* bp = wrow + u64(gidx) * BLK;
+                    sc0[q] = rocmfpx_ue4m3(bp[SC_OFF]);
+                    sc1[q] = DUAL_SC ? rocmfpx_ue4m3(bp[SC_OFF + 1u]) : sc0[q];
+                } else {
+                    sc0[q] = 0.0f;
+                    sc1[q] = 0.0f;
+                }
+                amax = fmaxf(amax, fmaxf(sc0[q], sc1[q]));
+            }
         }
         amax = fmaxf(amax, prim::wave_xor_f32(amax, 1u));
-        float inv_max = (amax > 0.0f) ? (15.0f * __builtin_amdgcn_rcpf(amax)) : 0.0f;
-        u32 rq_pack = 0u;
+        float inv_max = (amax > 0.0f) ? (MAX_R * __builtin_amdgcn_rcpf(amax)) : 0.0f;
+        u32 rq_pack = 0u, rq_pack1 = 0u;
 #pragma unroll
         for (u32 q = 0u; q < 4u; q++) {
-            int r = static_cast<int>(__builtin_rintf(sc[q] * inv_max));
-            rq_pack |= (u32(r & 0xFF) << (q * 8u));
+            int r0 = static_cast<int>(__builtin_rintf(sc0[q] * inv_max));
+            rq_pack |= (u32(r0 & 0xFF) << (q * 8u));
+            if constexpr (DUAL_SC) {
+                int r1 = static_cast<int>(__builtin_rintf(sc1[q] * inv_max));
+                rq_pack1 |= (u32(r1 & 0xFF) << (q * 8u));
+            }
         }
-        if (sg_w == 0u) s_wsc[cl] = amax * (1.0f / 15.0f);
+        if (sg_w == 0u) s_wsc[cl] = amax * (1.0f / MAX_R);
         if (sg_x == 0u && hx == 0u) s_xsc[rl] = row_ok ? xs_row[g256] : 0.0f;
 
         prim::wmma_i32 iacc[WM][WN];
@@ -172,7 +241,7 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
 
         uint4 rq = make_uint4(0u, 0u, 0u, 0u);
         uint4 rx0 = make_uint4(0u, 0u, 0u, 0u), rx1 = make_uint4(0u, 0u, 0u, 0u);
-        if (col_ok) __builtin_memcpy(&rq, wrow + u64(gb0 + sg_w) * 18u + 2u, 16u);
+        if (col_ok) load_iu8_qs<KIND>(wrow, gb0 + sg_w, rq);
         if (row_ok) {
             const uint4* qp = reinterpret_cast<const uint4*>(xq_row + u64(gb0 + sg_x) * 8u);
             if constexpr (X_HALF) {
@@ -200,15 +269,17 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
                 *reinterpret_cast<uint2*>(&s_x[sg_x][rl][b8_swiz_off(rl, 3u)]) =
                     make_uint2(rx1.z, rx1.w);
             }
-            int rs = static_cast<int>(static_cast<signed char>(rq_pack & 0xFFu));
+            u32 r0 = rq_pack & 0xFFu;
+            u32 r1 = DUAL_SC ? (rq_pack1 & 0xFFu) : r0;
             rq_pack >>= 8u;
-            unpack_scaled_lds<Q4_0>(rq, rs, s_w[sg_w][cl], cl);
+            if constexpr (DUAL_SC) rq_pack1 >>= 8u;
+            unpack_scaled_lds<KIND>(rq, r0, r1, s_w[sg_w][cl], cl);
             lds_sync();
 
             if (q + 1u < 4u) {
                 u32 nw = gb0 + (q + 1u) * 2u + sg_w;
                 u32 nx = gb0 + (q + 1u) * 2u + sg_x;
-                if (col_ok) __builtin_memcpy(&rq, wrow + u64(nw) * 18u + 2u, 16u);
+                if (col_ok) load_iu8_qs<KIND>(wrow, nw, rq);
                 if (row_ok) {
                     const uint4* qp = reinterpret_cast<const uint4*>(xq_row + u64(nx) * 8u);
                     if constexpr (X_HALF) {
@@ -289,24 +360,27 @@ extern "C" __global__ ROCM_Q8_BOUNDS void rocm_quant_q8(const float* __restrict_
     quant_q8_run(x, out, m, k);
 }
 
-#define ROCM_MM_IU8_DEF(NAME, BM, BN, NT, SPLIT, Q4_0, MINW)                             \
+#define ROCM_MM_IU8_DEF(NAME, BM, BN, NT, SPLIT, KIND, MINW)                             \
     extern "C" __global__ ROCM_IU8_BOUNDS(NT, MINW) void NAME(                           \
         const float* x, const u8* w, const float* other, const u8* bias_p, float* y,     \
         u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                         \
-        mm_int4_iu8_run<BM, BN, NT, SPLIT, Q4_0>(x, w, other, bias_p, y, m, n, k, mode,  \
+        mm_int4_iu8_run<BM, BN, NT, SPLIT, KIND>(x, w, other, bias_p, y, m, n, k, mode,  \
                                                  ks);                                    \
     }
 
-#define ROCM_MM_IU8_FORM(PRE, Q4_0)                                           \
-    ROCM_MM_IU8_DEF(PRE##_iu8_r64, 64u, 64u, 128u, false, Q4_0, 4)            \
-    ROCM_MM_IU8_DEF(PRE##_iu8_r64_sk, 64u, 64u, 128u, true, Q4_0, 4)          \
-    ROCM_MM_IU8_DEF(PRE##_iu8_r64x128, 64u, 128u, 256u, false, Q4_0, 4)       \
-    ROCM_MM_IU8_DEF(PRE##_iu8_r64x128_sk, 64u, 128u, 256u, true, Q4_0, 4)     \
-    ROCM_MM_IU8_DEF(PRE##_iu8_r128, 128u, 128u, 256u, false, Q4_0, 2)         \
-    ROCM_MM_IU8_DEF(PRE##_iu8_r128_sk, 128u, 128u, 256u, true, Q4_0, 2)
+#define ROCM_MM_IU8_FORM(PRE, KIND)                                           \
+    ROCM_MM_IU8_DEF(PRE##_iu8_r64, 64u, 64u, 128u, false, KIND, 4)            \
+    ROCM_MM_IU8_DEF(PRE##_iu8_r64_sk, 64u, 64u, 128u, true, KIND, 4)          \
+    ROCM_MM_IU8_DEF(PRE##_iu8_r64x128, 64u, 128u, 256u, false, KIND, 4)       \
+    ROCM_MM_IU8_DEF(PRE##_iu8_r64x128_sk, 64u, 128u, 256u, true, KIND, 4)     \
+    ROCM_MM_IU8_DEF(PRE##_iu8_r128, 128u, 128u, 256u, false, KIND, 2)         \
+    ROCM_MM_IU8_DEF(PRE##_iu8_r128_sk, 128u, 128u, 256u, true, KIND, 2)
 
-ROCM_MM_IU8_FORM(rocm_mm_int4, false)
-ROCM_MM_IU8_FORM(rocm_mm_q4_0, true)
+ROCM_MM_IU8_FORM(rocm_mm_int4, 0u)
+ROCM_MM_IU8_FORM(rocm_mm_q4_0, 1u)
+ROCM_MM_IU8_FORM(rocm_mm_rocmfp4, 2u)
+ROCM_MM_IU8_FORM(rocm_mm_rocmfp4_fast, 3u)
+ROCM_MM_IU8_FORM(rocm_mm_rocmfp2, 4u)
 #undef ROCM_MM_IU8_FORM
 #undef ROCM_MM_IU8_DEF
 #undef ROCM_IU8_BOUNDS
