@@ -280,16 +280,6 @@ fn mla_fp8_opt() {
     let d32 = check_mla(&ti, oi).unwrap().unwrap();
     let d16 = check_mla_fallback(&ti, oi).unwrap().unwrap();
     assert!(d32[0].kernel.needs().mxfp8_tile && !d16[0].kernel.needs().mxfp8_tile);
-    // Nonuniform Q (+8.25/-8.0) needs default F16 Q precision.
-    let (mut dot_ref, mut dot_f16) = (0.0f32, 0.0f32);
-    for i in 0..64 {
-        let q = if i % 2 == 1 { -8.0f32 } else { 8.25f32 };
-        dot_ref += q * 8.0;
-        dot_f16 += f32::from_bits(q.to_bits() & !0x1FFF) * 8.0;
-    }
-    let (p_ref, p_f16) = ((-dot_ref / 24.0).exp(), (-dot_f16 / 24.0).exp());
-    let (out_ref, out_f16) = ((1.0 - p_ref) / (1.0 + p_ref), (1.0 - p_f16) / (1.0 + p_f16));
-    assert!((out_ref - out_f16).abs() < 1e-4 && out_f16 > 0.85);
 }
 
 fn indexer_graph() -> Graph {
@@ -301,27 +291,18 @@ fn indexer_graph() -> Graph {
         Dim::fixed(KvHeads, 1),
         Dim::fixed(HeadDim, 128),
     ]);
-    let ty = |s: &[tessera_graph::DimName], d| {
-        TensorType::new(
-            s.iter()
-                .copied()
-                .map(Into::into)
-                .collect::<Vec<tessera_graph::DimExpr>>(),
-            d,
-        )
-    };
     let (q_ty, k_in_ty) = (
-        ty(&[Rows, Heads, HeadDim], DType::F32),
-        ty(&[Rows, HeadDim], DType::F32),
+        TensorType::new([Rows, Heads, HeadDim], DType::F32),
+        TensorType::new([Rows, HeadDim], DType::F32),
     );
     let (kept_ty, w_ty) = (
-        ty(&[Seqs, Context, HeadDim], DType::F32),
-        ty(&[Rows, KvHeads, Heads], DType::F32),
+        TensorType::new([Seqs, Context, HeadDim], DType::F32),
+        TensorType::new([Rows, KvHeads, Heads], DType::F32),
     );
     let (ids_ty, hc, rc) = (
-        ty(&[Rows], DType::U32),
-        ty(&[Rows, Heads, Context], DType::F32),
-        ty(&[Rows, Context], DType::F32),
+        TensorType::new([Rows], DType::U32),
+        TensorType::new([Rows, Heads, Context], DType::F32),
+        TensorType::new([Rows, Context], DType::F32),
     );
     let inp = |port| Op::Input { entry: 0, port };
     let pt = |role, ty| Port { role, ty };
@@ -336,7 +317,7 @@ fn indexer_graph() -> Graph {
         &mut g,
         Op::Select(Select::Gather),
         vec![k_app, slots],
-        ty(&[Rows, Context, HeadDim], DType::F32),
+        TensorType::new([Rows, Context, HeadDim], DType::F32),
     );
     let hits = push_node(&mut g, Op::Matmul, vec![q, k_gath], hc.clone());
     let relu = push_node(
@@ -349,7 +330,7 @@ fn indexer_graph() -> Graph {
         &mut g,
         Op::View(View::Permute(vec![0, 2, 1])),
         vec![relu],
-        ty(&[Rows, Context, Heads], DType::F32),
+        TensorType::new([Rows, Context, Heads], DType::F32),
     );
     let scored = push_node(&mut g, Op::Matmul, vec![perm, w], rc.clone());
     let out = push_node(
