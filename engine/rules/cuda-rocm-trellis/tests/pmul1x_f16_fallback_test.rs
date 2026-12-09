@@ -143,6 +143,9 @@ fn dense_pmul1x_cuda_select() {
     let whole = ["trellis_k3_pmul1x", "trellis_k4_pmul1x", "trellis_k4_pmcgx"];
     check_cuda_select(&g, &whole, 32, "trellis_mma", "dtr_pre_gen4_k", false);
     check_cuda_select(&g, &whole, 32, "trellis_mma", "dtr_reduce_epi", false);
+    let (tg, pm) = (turned(&[Dim::bounded(Rows, 64)]), ["trellis_k4_pmcgx"]);
+    check_cuda_select(&tg, &pm, 4, "trellis_mma", "dtr_k4_pmcgx_t1", false);
+    check_cuda_select(&tg, &pm, 16, "trellis_mma", "dtr_k4_pmcgx_t2", false);
     let (cuda, rocm) = (cuda_sm120(), rocm_gfx942());
     for rows in [4, 32] {
         check_declined(
@@ -677,18 +680,23 @@ fn mul1_f16_cuda() {
                 );
             }
         }
+    }
+    let sign = |n: usize, r: &mut Noise| {
+        let vals = (0..n)
+            .map(|_| r.draw().signum() * (0.5 + r.draw().abs()))
+            .collect();
+        Weight::Floats(Tensor::f32(vec![n], vals))
+    };
+    let turned_cases: &[(u32, Codebook, &[usize])] = &[
+        (8, Codebook::Mul1F16, &[4, 37]),
+        (10, Codebook::Mul1F16, &[4, 37]),
+        (12, Codebook::Mul1F16, &[4, 37]),
+        (8, Codebook::Mcg, &[1, 4, 12]),
+        (8, Codebook::Pmcgx, &[1, 4, 12]),
+    ];
+    for &(tk2, tbook, ms) in turned_cases {
         let (load, _, weight) =
-            make_dense_weight([512, 128], k2, Codebook::Mul1F16, INPUT_SIDE, || {
-                rng.word() as u8
-            });
-        let sign = |n: usize, r: &mut Noise| {
-            Weight::Floats(Tensor::f32(
-                vec![n],
-                (0..n)
-                    .map(|_| r.draw().signum() * (0.5 + r.draw().abs()))
-                    .collect(),
-            ))
-        };
+            make_dense_weight([512, 128], tk2, tbook, INPUT_SIDE, || rng.word() as u8);
         let ws = [sign(512, &mut rng), weight, sign(128, &mut rng)];
         let run_t = |s: &Settings, x: &Tensor| {
             let dev = Device::guess(s)
@@ -700,13 +708,13 @@ fn mul1_f16_cuda() {
             }
             first_out(&mut *r, std::slice::from_ref(x))
         };
-        for m in [4usize, 37] {
+        for &m in ms {
             let x = Tensor::f32(vec![m, 512], (0..m * 512).map(|_| rng.draw()).collect());
             let (got, want) = (run_t(&target, &x), run_t(&native, &x));
             let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             assert!(
                 max_abs_diff(&got, &want) / top < 4e-3 && cosine_f32(&got, &want) > 0.99999,
-                "{fname} turned m={m}"
+                "k2={tk2} turned {tbook:?} m={m}"
             );
         }
     }
