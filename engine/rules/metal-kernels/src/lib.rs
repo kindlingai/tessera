@@ -5,6 +5,7 @@ mod attn_res;
 mod batched;
 mod hc_mix_metal;
 mod hc_post_metal;
+mod mhc;
 mod neighbours;
 mod norm_gate_metal;
 mod rope;
