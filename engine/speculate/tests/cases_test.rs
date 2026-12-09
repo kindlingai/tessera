@@ -48,7 +48,6 @@ cases!(
     keep_history: [
         mtp,
         dflash,
-        #[ignore = "S3: MTP keeps the rows it sent on cancel, DFlash keeps the rows it counted"]
         mtp_cancel,
         mtp_apart,
         dual_solo,
