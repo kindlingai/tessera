@@ -48,7 +48,7 @@ macro_rules! fwd_hooks {
 }
 
 impl FaultHooks<'_> {
-    /// Counts a hit when armed and `on` holds.
+    /// Counts a hit if `on` is true while armed.
     fn trip(&self, on: bool) -> bool {
         let hit = on && self.armed.load(Ordering::SeqCst);
         if hit {
