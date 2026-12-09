@@ -3509,6 +3509,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-tasks",
