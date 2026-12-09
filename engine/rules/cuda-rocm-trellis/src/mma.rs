@@ -5,6 +5,7 @@ use super::{
     prefill_source_with, trellis_source_with,
 };
 use crate::io_defs;
+use tessera_device::cuda_prefixed;
 use tessera_graph::Order;
 use tessera_linear::io::{
     BLOCK, RocmSource, THREADS, epi_accepts, epi_args, push_epi_reads, rocm_needs,
@@ -120,7 +121,11 @@ fn dtr_source(t: &TrellisMma) -> Source {
     let mut defs = vec![("MMA_ONLY_KIND", 1)];
     defs.extend(t.min_blocks.map(|v| v as usize).or(fit).map(|v| (def, v)));
     if is_mul1_f16(t.book) {
-        defs.push(("MMA_ONLY_M1F", t.bits as usize));
+        defs.extend([
+            ("MMA_ONLY_M1F", t.bits as usize),
+            ("MMA_M1F_TURNED", usize::from(t.turned)),
+            ("MMA_M1F_SPLIT", usize::from(t.ks > 1)),
+        ]);
     } else if entry.starts_with("dtr_k4_pmcgx_") {
         defs.push(("MMA_ONLY_DTR_PMCGX", 1));
     } else if entry.starts_with("dtr_k4_pmul1x_") {
@@ -170,6 +175,7 @@ macro_rules! dtr_mma_kernel {
             rocm_needs: $rneeds:expr,
             cuda_smem: $csmem:expr,
             rocm_entry: $rentry:path,
+            rocm_x_bf16: $rx:expr,
             cuda_source: $csource:ident,
             launches: $launches:ident,
             load: $load:ident,
@@ -187,7 +193,10 @@ macro_rules! dtr_mma_kernel {
             needs = if self.rocm.is_some() { ($rneeds)(self) } else { dtr_needs(($csmem)(self)) },
             order = Order::PerConfig,
             source = if let Some(src) = self.rocm.0 {
-                tessera_lower::Source::rocm(src, $rentry(self))
+                tessera_lower::Source::rocm(
+                    cuda_prefixed(src, io_defs([], ($rx)(self), self.y_bf16, self.o_bf16)),
+                    $rentry(self),
+                )
             } else {
                 $csource(self)
             },
@@ -243,6 +252,7 @@ dtr_mma_kernel! {
             base + usize::from(t.ks > 1) * 4
         },
         rocm_entry: rocm_small_entry,
+        rocm_x_bf16: |t: &TrellisMma| t.x_bf16,
         cuda_source: dtr_source,
         launches: mma_launches,
         load: mma_load,
@@ -339,11 +349,9 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
         (step.out(), step.out())
     };
     args.extend([part, cnt]);
-    if !t.rocm.is_some() {
-        let other_at = 2 + usize::from(t.turned) * 2;
-        let (other, bias) = epi_args(step, other_at, t.epi, t.epi != 0, false);
-        args.extend([other, bias, Arg::value(&t.epi)]);
-    }
+    let other_at = 2 + usize::from(t.turned) * 2;
+    let (other, bias) = epi_args(step, other_at, t.epi, t.epi != 0, false);
+    args.extend([other, bias, Arg::value(&t.epi)]);
     vec![Launch { args, shape }]
 }
 
@@ -495,6 +503,7 @@ dtr_mma_kernel! {
             (_, false) => 49_152,
         },
         rocm_entry: rocm_pre_entry,
+        rocm_x_bf16: |_: &TrellisPreMma| false,
         cuda_source: dtr_pre_source,
         launches: pre_mma_launches,
         load: pre_mma_load,

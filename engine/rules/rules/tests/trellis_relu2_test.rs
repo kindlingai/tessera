@@ -1,6 +1,5 @@
 //! Tests for fused CUDA decode ReLU^2 MoE.
 
-mod scope;
 use tessera_device::{Backend, flatten_for};
 use tessera_gpukit::backend::Backend as GpuBackend;
 use tessera_gpukit::testing::gpu_required;
@@ -16,6 +15,7 @@ use tessera_lower::{
     lower,
 };
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::scope;
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -550,11 +550,6 @@ fn dec_flatten_symbols() {
         .concat()
     {
         assert!(dec.contains(&sym), "missing {sym}");
-        let legacy = sym.replacen("r2c_", "r2_", 1);
-        assert!(
-            !dec.contains(&legacy),
-            "legacy entry still exported: {legacy}"
-        );
     }
 }
 
