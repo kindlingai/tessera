@@ -540,6 +540,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let comb = match_combine(tree, at, rows, width)?;
+    if comb.routed.is_none() && !comb.gate_sigmoid {
+        return None;
+    }
     Some(vec![make_draft(tree, at, at, comb, None, rows, width)?])
 }
 
