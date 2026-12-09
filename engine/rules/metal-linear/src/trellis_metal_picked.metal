@@ -452,25 +452,8 @@ static inline void tm_pickmix_pf_body(
             uint at = (u * 8u + simd) * tw;
             half4 wa, wb;
             tm_decode_words<K, BOOK>(tiles[at + i0], tiles[at + i1], sh, rsh, rsh3, wa, wb);
-            *(threadgroup half2 *)(wown + wt0) = wa.xy;
-            *(threadgroup half2 *)(wown + wt0 + 8u) = wa.zw;
-            *(threadgroup half2 *)(wown + wt1) = wb.xy;
-            *(threadgroup half2 *)(wown + wt1 + 8u) = wb.zw;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (uint k8 = 0u; k8 < 16u; k8 += 8u) {
-                simdgroup_half8x8 tb0, tb1;
-                simdgroup_load(tb0, wown + k8, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                simdgroup_load(
-                    tb1, wown + 8u * TM_PF_WST_STRIDE + k8, TM_PF_WST_STRIDE, ulong2(0ul), true);
-                #pragma unroll
-                for (uint tm = 0u; tm < TM; tm++) {
-                    simdgroup_half8x8 ta;
-                    simdgroup_load(ta, &xs[tm * 8u][u * 16u + k8], TM_PF_XS_STRIDE);
-                    simdgroup_multiply_accumulate(acc[tm][0], ta, tb0, acc[tm][0]);
-                    simdgroup_multiply_accumulate(acc[tm][1], ta, tb1, acc[tm][1]);
-                }
-            }
+            tm_pf_mma_step<TM, TM_PF_WST_STRIDE, TM_PF_XS_STRIDE>(
+                wown, wt0, wt1, wa, wb, &xs[0][0], u, acc);
         }
         gb += walk.stride;
     }
