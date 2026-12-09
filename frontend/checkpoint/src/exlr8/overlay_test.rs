@@ -558,14 +558,15 @@ fn overlay_manifest() {
 
 fn check_vocab_override(dir: &Path) {
     make_overlay_release(dir);
-    let m_json = r#"{"format":"exlr8-v4-manifest","name":"layer0","dense":{"0":{"q":3}}}"#;
     let make_ov = |name: &str, t: Tensor| {
+        let m_json =
+            format!(r#"{{"format":"exlr8-v4-manifest","name":"{name}","dense":{{"0":{{"q":3}}}}}}"#);
         write_overlay(
             dir,
             name,
             &[
                 ("format", "exlr8-v4-manifest"),
-                ("manifest", m_json),
+                ("manifest", &m_json),
                 ("name", name),
                 ("slices", "{}"),
             ],
