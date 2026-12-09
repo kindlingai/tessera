@@ -14,7 +14,7 @@ pub fn ssd_pair(ctx: usize) -> (Graph, Graph) {
     (mla::stepper::<mla::Moe>(&c), mtp::stepper::<mla::Moe>(&m))
 }
 
-/// Prompts `a` and `b`; `b` evicts `a` to SSD.
+/// Prompt `b` evicts prompt `a` to SSD.
 pub fn spill_prompts(page: usize) -> (Vec<u32>, Vec<u32>) {
     let a = (0..(page * 2 + 3) as u32).map(|i| (i * 5 + 1) % 64);
     let b = (0..(page * 2 + 5) as u32).map(|i| (i * 11 + 65) % 128);
