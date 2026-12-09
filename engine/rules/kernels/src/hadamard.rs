@@ -42,14 +42,14 @@ fn across(v: f32, #[build] levels: u32) -> f32 {
 
 /// One lane's two values of a block.
 #[derive(Group)]
-struct Two {
-    a: f32,
-    b: f32,
+pub struct Two {
+    pub a: f32,
+    pub b: f32,
 }
 
 /// A SIMD group's block, two values a lane, turned.
 #[kernel]
-fn spin_pair(x: f32, y: f32, #[build] levels: u32) -> Two {
+pub fn spin_pair(x: f32, y: f32, #[build] levels: u32) -> Two {
     let scale = rsqrt((2u32 << levels) as f32);
     let sum = across(x + y, levels);
     let diff = across(x - y, levels);

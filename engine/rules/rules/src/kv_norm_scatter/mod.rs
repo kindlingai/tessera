@@ -267,26 +267,20 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
 
 fn norm_scatter_source(k: &KvNormScatter) -> Source {
     let body = norm_scatter_body(k);
-    let kind = if k.k_plain {
-        match k.rope_mode {
-            ROPE_ADJ => "qk_rope_adj",
-            ROPE_HALF => "qk_rope_half",
-            _ => "qk_rms",
-        }
+    let r = ["rms", "rope_adj", "rope_half"][(k.rope_mode as usize).min(2)];
+    let p = if k.k_plain {
+        "qk_"
     } else if k.qkv() {
-        match k.rope_mode {
-            ROPE_ADJ => "qkv_rope_adj",
-            ROPE_HALF => "qkv_rope_half",
-            _ => "qkv_rms",
-        }
-    } else if k.is_clip {
-        "l2_clip"
-    } else if k.rope_mode == ROPE_ADJ {
-        "rms_rope_adj"
-    } else if k.rope_mode == ROPE_HALF {
-        "rms_rope_half"
+        "qkv_"
     } else {
-        "rms"
+        ""
+    };
+    let kind = if k.is_clip {
+        "l2_clip".into()
+    } else if p.is_empty() && k.rope_mode != ROPE_NONE {
+        format!("rms_{r}")
+    } else {
+        format!("{p}{r}")
     };
     let c = match (k.vec, k.chunks()) {
         (1, _) => "_v1",
@@ -296,28 +290,22 @@ fn norm_scatter_source(k: &KvNormScatter) -> Source {
     };
     let z_tag = if k.zero_centered { "_zc" } else { "" };
     let m_tag = if k.has_mrope() { "_mr" } else { "" };
-    let r_tag = if k.rope_mode == ROPE_HALF && k.rope_xor != 16 {
-        format!("_rx{}", k.rope_xor)
-    } else {
-        String::new()
-    };
-    let w_tag = if k.weighted {
-        format!("_w{}", k.w_form.name())
-    } else {
-        String::new()
-    };
-    let q_tag = if k.qkv() {
-        format!("_q{}", k.q_form.name())
-    } else {
-        String::new()
-    };
     let h_tag = if k.hadamard { "_wht" } else { "" };
-    let entry = format!(
-        "plan_{kind}_scatter_{}{c}{z_tag}{m_tag}{r_tag}{w_tag}{h_tag}_{}_{}{q_tag}",
-        k.kept.name(),
+    let mut entry = format!("plan_{kind}_scatter_{}{c}{z_tag}{m_tag}", k.kept.name());
+    if k.rope_mode == ROPE_HALF && k.rope_xor != 16 {
+        entry.push_str(&format!("_rx{}", k.rope_xor));
+    }
+    if k.weighted {
+        entry.push_str(&format!("_w{}", k.w_form.name()));
+    }
+    entry.push_str(&format!(
+        "{h_tag}_{}_{}",
         k.x_form.name(),
-        k.out_form.name(),
-    );
+        k.out_form.name()
+    ));
+    if k.qkv() {
+        entry.push_str(&format!("_q{}", k.q_form.name()));
+    }
     Source::named(body, entry)
 }
 
@@ -670,30 +658,22 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
     let (norm_id, rope) = match_rope(tree, src_pre, positions, tok_rows);
     let nm = match_norm(tree, norm_id, rope.is_none())?;
     let head_width = nm.head_width;
-    if head_width == 0 || !head_width.is_multiple_of(WIDE as usize) {
-        return None;
-    }
     let total_width: usize = node.shape[2..].iter().product();
-    if total_width == 0 || !total_width.is_multiple_of(head_width) {
-        return None;
-    }
-    let heads = total_width / head_width;
-    if tree.elements(norm_id) != tok_rows * total_width {
-        return None;
-    }
     let input_id = peel_reshapes(tree, nm.input);
     let in_node = tree.node(input_id);
-    if tree.elements(input_id) != tok_rows * total_width {
-        return None;
-    }
-    if !qsa_qk::float_ok(in_node.form.dtype()) {
+    if head_width == 0
+        || !head_width.is_multiple_of(WIDE as usize)
+        || total_width == 0
+        || !total_width.is_multiple_of(head_width)
+        || tree.elements(norm_id) != tok_rows * total_width
+        || tree.elements(input_id) != tok_rows * total_width
+        || !qsa_qk::float_ok(in_node.form.dtype())
+    {
         return None;
     }
     let out_form = kept_out_form(node.form)?;
     if hadamard
-        && (out_form.name() != "int4_g32"
-            || tree.lanes != 32
-            || !head_width.is_multiple_of(128))
+        && (out_form.name() != "int4_g32" || tree.lanes != 32 || !head_width.is_multiple_of(128))
     {
         return None;
     }
@@ -701,7 +681,7 @@ fn find_site(tree: &Tree, at: T) -> Option<(KvNormScatter, Vec<Read>)> {
         tree,
         false,
         tok_rows,
-        heads,
+        total_width / head_width,
         total_width,
         node.shape[0],
         context,
