@@ -4,14 +4,19 @@ use crate::form_bf16;
 use tessera_graph::{DimExpr, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Backend, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term,
-    Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Step, T, Term, Tree, load_key,
+    plan_target,
 };
 
-const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("mhc_metal.metal");
 const SINKHORN_THREADS: usize = 128;
 const MIX_THREADS: usize = 256;
+
+crate::metal_module! {
+    file = "mhc_metal.metal",
+    rule = "metal_mhc",
+    check = propose,
+    define = threads: MHC_THREADS = 256,
+}
 
 fn is_form(bf16: bool, f: &dyn Stored) -> bool {
     form_bf16(f) == Some(bf16)
@@ -62,16 +67,17 @@ fn pack_bf16(tree: &Tree, inputs: &[T], out: T) -> Option<u32> {
     accepts = sinkhorn_accepts,
     emits = sinkhorn_emits,
     needs = Needs::metal(SINKHORN_THREADS, 0),
-    source = Source::metal(SOURCE, "metal_mhc_sinkhorn"),
+    source = PORT.source(self.tune, "metal_mhc_sinkhorn"),
     launches = sinkhorn_launches,
     load = sinkhorn_load,
-    load_key = load_key((self.rows, self.iters, self.mask)),
+    load_key = load_key((self.rows, self.iters, self.mask, self.tune)),
 )]
 struct MetalSinkhorn {
     rows: usize,
     iters: usize,
     eps: f32,
     mask: u32,
+    tune: base::Tune,
 }
 
 fn sinkhorn_accepts(k: &MetalSinkhorn, i: usize, f: &dyn Stored) -> bool {
@@ -130,15 +136,16 @@ fn sinkhorn_launches(k: &MetalSinkhorn, step: &Step) -> Vec<Launch> {
     accepts = post_mix_accepts,
     emits = post_mix_emits,
     needs = Needs::metal(MIX_THREADS, 0),
-    source = Source::metal(SOURCE, "metal_mhc_post_mix"),
+    source = PORT.source(self.tune, "metal_mhc_post_mix"),
     launches = post_mix_launches,
     load = post_mix_load,
-    load_key = load_key((self.rows, self.dim, self.mask)),
+    load_key = load_key((self.rows, self.dim, self.mask, self.tune)),
 )]
 struct MetalPostMix {
     rows: usize,
     dim: usize,
     mask: u32,
+    tune: base::Tune,
 }
 
 fn post_mix_accepts(k: &MetalPostMix, i: usize, f: &dyn Stored) -> bool {
@@ -201,14 +208,15 @@ fn post_mix_launches(k: &MetalPostMix, step: &Step) -> Vec<Launch> {
     accepts = scale_bias_accepts,
     emits = scale_bias_emits,
     needs = Needs::metal(MIX_THREADS, 0),
-    source = Source::metal(SOURCE, "metal_mhc_scale_bias"),
+    source = PORT.source(self.tune, "metal_mhc_scale_bias"),
     launches = scale_bias_launches,
     load = scale_bias_load,
-    load_key = load_key((self.rows, self.mask)),
+    load_key = load_key((self.rows, self.mask, self.tune)),
 )]
 struct MetalScaleBias {
     rows: usize,
     mask: u32,
+    tune: base::Tune,
 }
 
 fn scale_bias_accepts(k: &MetalScaleBias, i: usize, f: &dyn Stored) -> bool {
@@ -295,6 +303,7 @@ fn propose_sinkhorn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         iters: steps.div_ceil(2),
         eps,
         mask,
+        tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
     };
     Some(vec![Draft::new(k, [src], rows * 16)])
 }
@@ -356,7 +365,12 @@ fn propose_post_mix(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some((hyper, comb_t, y, post))
     })?;
     let mask = pack_bf16(tree, &[hyper, y, post, comb_t], at)?;
-    let k = MetalPostMix { rows, dim, mask };
+    let k = MetalPostMix {
+        rows,
+        dim,
+        mask,
+        tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
+    };
     Some(vec![Draft::new(
         k,
         [hyper, y, post, comb_t],
@@ -421,14 +435,16 @@ fn propose_scale_bias(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some((proj, scale, base))
     })?;
     let mask = pack_bf16(tree, &[proj, scale, base], at)?;
-    let k = MetalScaleBias { rows, mask };
+    let k = MetalScaleBias {
+        rows,
+        mask,
+        tune: PORT.tune(&tree.knobs, &plan_target(tree, rows)),
+    };
     Some(vec![Draft::new(k, [proj, scale, base], rows * 24)])
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, _: &'static base::Port) -> Option<Vec<Draft>> {
     propose_sinkhorn(tree, at)
         .or_else(|| propose_post_mix(tree, at))
         .or_else(|| propose_scale_bias(tree, at))
 }
-
-tessera_lower::rule!("metal_mhc", propose, lacks = LACKS);

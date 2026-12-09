@@ -102,11 +102,12 @@ kernel void metal_mhc_post_mix(
     constant uint &rows [[buffer(5)]],
     constant uint &dim [[buffer(6)]],
     constant uint &bf16_mask [[buffer(7)]],
-    uint gid [[thread_position_in_grid]]
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
     uint d4_count = dim >> 2u;
     ulong total = ulong(rows) * ulong(d4_count);
-    ulong idx = ulong(gid);
+    ulong idx = ulong(tg) * ulong(MHC_THREADS) + ulong(tid);
     if (idx >= total) return;
 
     uint row = uint(idx / ulong(d4_count));
@@ -146,9 +147,10 @@ kernel void metal_mhc_scale_bias(
     device uchar *out [[buffer(3)]],
     constant uint &rows [[buffer(4)]],
     constant uint &bf16_mask [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
-    ulong idx = ulong(gid);
+    ulong idx = ulong(tg) * ulong(MHC_THREADS) + ulong(tid);
     ulong total = ulong(rows) * 24ul;
     if (idx >= total) return;
     uint col = uint(idx % 24ul);
