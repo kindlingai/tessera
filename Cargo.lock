@@ -2490,7 +2490,6 @@ dependencies = [
  "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-device-linear",
- "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
