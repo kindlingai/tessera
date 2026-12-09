@@ -4,10 +4,8 @@ use crate::cost::Device;
 use crate::kernels::{Map, MapStage};
 use crate::{Draft, Propose, Rule, T, Term, Tree, Wants, assign, schedule, select};
 use std::sync::Arc;
-use tessera_graph::{
-    DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
-    TensorType,
-};
+use tessera_graph::{DimName, Stage};
+use tessera_testkit::graphs::scale_add_chain;
 
 struct TestMap;
 
@@ -37,42 +35,9 @@ fn test_device() -> Device {
     Device::default().adding(&TEST_RULE)
 }
 
-fn chain_graph(layers: usize) -> Graph {
-    let mut g = Graph::new(vec![Dim::bounded(DimName::Rows, 16)]);
-    let ty = TensorType::new(vec![DimName::Rows.into(), 8u64.into()], DType::F32);
-    let mut push = |op: Op, args: Vec<NodeId>| -> NodeId {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty: ty.clone(),
-            numerics: None,
-        });
-        id
-    };
-    let inp = push(Op::Input { entry: 0, port: 0 }, vec![]);
-    let mut cur = inp;
-    for _ in 0..layers {
-        let a = push(Op::Row(Row(vec![Stage::Scale(1.0)])), vec![cur]);
-        cur = push(Op::Row(Row(vec![Stage::Add])), vec![a, cur]);
-    }
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: vec![Port {
-            role: Role::Tokens,
-            ty,
-        }],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: cur,
-        }],
-    });
-    g
-}
-
 #[test]
 fn cache_evicts_by_steps() {
-    let g = chain_graph(3);
+    let g = scale_add_chain(3);
     let dev = test_device();
     let rows = |n| [(DimName::Rows, n)];
     let get = |cache: &mut Cache, n| {
@@ -108,7 +73,7 @@ fn cache_evicts_by_steps() {
 
 #[test]
 fn assign_skips_multirank_live() {
-    let g = chain_graph(3);
+    let g = scale_add_chain(3);
     let dev = test_device();
     let mut selected = select(&g, 0, &[(DimName::Rows, 4)], &dev).unwrap();
     for (i, op) in selected.ops.iter_mut().enumerate() {

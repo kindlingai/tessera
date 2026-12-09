@@ -1,11 +1,9 @@
 use std::sync::Arc;
-use tessera_graph::{
-    DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Placement, Port, Role,
-    Row, Shape, Stage, TensorType,
-};
+use tessera_graph::{DimName, Stage};
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::{Cache, Device, Draft, Propose, Rule, T, Term, Tree, Wants};
 use tessera_run::{PlanSpec, wanting_batch};
+use tessera_testkit::graphs::scale_add_chain;
 
 struct TestMap;
 
@@ -31,45 +29,9 @@ static TEST_RULE: Rule = Rule {
     module: "test_rules",
 };
 
-fn chain_graph(layers: usize) -> Graph {
-    let mut g = Graph::new(vec![Dim::bounded(DimName::Rows, 16)]);
-    let ty = TensorType {
-        dtype: DType::F32,
-        shape: Shape(vec![DimName::Rows.into(), 8u64.into()]),
-        placement: Placement::Replicated,
-    };
-    let mut push = |op: Op, args: Vec<NodeId>| -> NodeId {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty: ty.clone(),
-            numerics: None,
-        });
-        id
-    };
-    let mut cur = push(Op::Input { entry: 0, port: 0 }, vec![]);
-    for _ in 0..layers {
-        let a = push(Op::Row(Row(vec![Stage::Scale(1.0)])), vec![cur]);
-        cur = push(Op::Row(Row(vec![Stage::Add])), vec![a, cur]);
-    }
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: vec![Port {
-            role: Role::Tokens,
-            ty,
-        }],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: cur,
-        }],
-    });
-    g
-}
-
 #[test]
 fn batch_matches_serial() {
-    let g = chain_graph(3);
+    let g = scale_add_chain(3);
     let dev = Device::default().adding(&TEST_RULE);
     let spec = |r| PlanSpec {
         graph: &g,
