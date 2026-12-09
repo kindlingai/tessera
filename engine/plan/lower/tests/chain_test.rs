@@ -106,18 +106,8 @@ fn chain_stops_turn() {
     });
     let dev = Device::default();
     let parts = dev.division();
-    let tree = Tree::upto(
-        g,
-        0,
-        Wants::ALL,
-        &[(Rows, 1)],
-        &[],
-        &dev.pins,
-        dev.kept,
-        &parts,
-        0,
-    )
-    .expect("tree builds");
+    let r = [(Rows, 1)];
+    let tree = Tree::upto(g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
     let root = tree.outputs[0].0;
     let chain: Chain = tree.site(root).expect("chain matches");
     // Chain stops at gate rather than svh.
@@ -125,15 +115,7 @@ fn chain_stops_turn() {
     assert_eq!(chain.reads[0], tree.of(gate).unwrap());
 }
 
-struct SameNameKernel {
-    entry: &'static str,
-    src: &'static str,
-    guess: f64,
-}
-
-fn same_name(entry: &'static str, src: &'static str, guess: f64) -> SameNameKernel {
-    SameNameKernel { entry, src, guess }
-}
+struct SameNameKernel(&'static str, &'static str, f64);
 
 impl std::fmt::Debug for SameNameKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -149,12 +131,12 @@ impl Kernel for SameNameKernel {
         vec![8, 640, 2560]
     }
     fn guess(&self) -> f64 {
-        self.guess
+        self.2
     }
     fn source(&self) -> Source {
         Source::Fixed {
-            text: ByBackend::from_fn(|_| self.src),
-            entry: self.entry,
+            text: ByBackend::from_fn(|_| self.1),
+            entry: self.0,
         }
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
@@ -165,38 +147,21 @@ impl Kernel for SameNameKernel {
 #[test]
 fn memo_distinguishes_entry_source() {
     let dev = Device::default();
-    let a = same_name("entry_a", "kernel_v1", 1e-6);
-    let b = same_name("entry_b", "kernel_v1", 9e-6);
-    let c = same_name("entry_a", "kernel_v2", 5e-6);
+    let a = SameNameKernel("entry_a", "kernel_v1", 1e-6);
+    let b = SameNameKernel("entry_b", "kernel_v1", 9e-6);
+    let c = SameNameKernel("entry_a", "kernel_v2", 5e-6);
     let (sa, sb, sc) = (
         dev.seconds(&a, 16),
         dev.seconds(&b, 16),
         dev.seconds(&c, 16),
     );
-    assert!(
-        (sa - sb).abs() > 1e-5,
-        "distinct entries collided: {sa} vs {sb}"
-    );
-    assert!(
-        (sa - sc).abs() > 1e-5,
-        "distinct sources collided: {sa} vs {sc}"
-    );
-    assert!((sb - sc).abs() > 1e-5, "variants collided: {sb} vs {sc}");
+    assert!((sa - sb).abs() > 1e-5, "{sa} vs {sb}");
+    assert!((sa - sc).abs() > 1e-5, "{sa} vs {sc}");
+    assert!((sb - sc).abs() > 1e-5, "{sb} vs {sc}");
 }
 
-struct SameMadeKernel {
-    entry: &'static str,
-    stage: MapStage,
-    guess: f64,
-}
-
-fn same_made(entry: &'static str, stage: MapStage, guess: f64) -> SameMadeKernel {
-    SameMadeKernel {
-        entry,
-        stage,
-        guess,
-    }
-}
+#[derive(Clone, Copy)]
+struct SameMadeKernel(&'static str, MapStage, f64);
 
 impl std::fmt::Debug for SameMadeKernel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -212,13 +177,13 @@ impl Kernel for SameMadeKernel {
         vec![8, 640]
     }
     fn guess(&self) -> f64 {
-        self.guess
+        self.2
     }
     fn source(&self) -> Source {
-        let Source::Made(mut body) = Map::plain(vec![self.stage]).source() else {
+        let Source::Made(mut body) = Map::plain(vec![self.1]).source() else {
             unreachable!();
         };
-        body.entry = self.entry.into();
+        body.entry = self.0.into();
         Source::Made(body)
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
@@ -245,36 +210,31 @@ fn step_of<K: Kernel + 'static>(k: K, len: usize) -> Step {
 #[test]
 fn made_source_identity() {
     let dev = Device::default();
-    let a = same_made("made_a", MapStage::Add, 1e-6);
-    let b = same_made("made_b", MapStage::Add, 9e-6);
-    let c = same_made("made_a", MapStage::Mul, 5e-6);
+    let a = SameMadeKernel("made_a", MapStage::Add, 1e-6);
+    let b = SameMadeKernel("made_b", MapStage::Add, 9e-6);
+    let c = SameMadeKernel("made_a", MapStage::Mul, 5e-6);
     let (ia, ib, ic) = (
         kernel_identity(&a),
         kernel_identity(&b),
         kernel_identity(&c),
     );
-    assert_eq!(ia.0.as_ref(), "made_a");
-    assert_eq!(ib.0.as_ref(), "made_b");
-    assert_ne!(ia, ib);
-    assert_ne!(ia, ic);
+    assert_eq!((ia.0.as_ref(), ib.0.as_ref()), ("made_a", "made_b"));
+    assert!(ia != ib && ia != ic);
     let (sa, sb, sc) = (
         dev.seconds(&a, 16),
         dev.seconds(&b, 16),
         dev.seconds(&c, 16),
     );
-    assert!((sa - sb).abs() > 1e-5, "{sa} vs {sb}");
-    assert!((sa - sc).abs() > 1e-5, "{sa} vs {sc}");
-    assert!((sb - sc).abs() > 1e-5, "{sb} vs {sc}");
+    assert!((sa - sb).abs() > 1e-5 && (sa - sc).abs() > 1e-5 && (sb - sc).abs() > 1e-5);
 }
 
 #[test]
 fn timings_prefer_source() {
     let mut dev = Device::default();
-    let a = same_made("made_a", MapStage::Add, 1e-6);
-    let b = same_made("made_b", MapStage::Mul, 1e-6);
-    let c = same_made("made_c", MapStage::Act(Act::Silu), 1e-6);
-    let sa = step_of(same_made("made_a", MapStage::Add, 1e-6), 16);
-    let sb = step_of(same_made("made_b", MapStage::Mul, 1e-6), 16);
+    let a = SameMadeKernel("made_a", MapStage::Add, 1e-6);
+    let b = SameMadeKernel("made_b", MapStage::Mul, 1e-6);
+    let c = SameMadeKernel("made_c", MapStage::Act(Act::Silu), 1e-6);
+    let (sa, sb) = (step_of(a, 16), step_of(b, 16));
     dev.fit([(&sa, 1e-3), (&sb, 10e-3)]);
     assert_eq!(dev.samples(), 2);
     assert!((dev.seconds(&a, 16) - 1e-3).abs() < 1e-9);
@@ -359,12 +319,13 @@ fn made_identity_no_leak() {
     let plan = Plan::default();
     let id = step.kernel.identity();
     for _ in 0..100 {
-        assert_eq!(step.kernel.identity(), id);
-        assert_eq!(step.kernel.entry(), id.0);
+        assert_eq!(
+            (step.kernel.identity(), step.kernel.entry()),
+            (id.clone(), id.0.clone())
+        );
         assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-
     // Entry-only calls cache without computing identity hash.
     let entry_calls = Arc::new(AtomicUsize::new(0));
     let k = KernelRef::new(counting(&entry_calls, None, None, false));
@@ -386,8 +347,7 @@ fn unmeasured_skips_source() {
     assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     dev.fit([(&step, 2e-3)]);
-    assert!((dev.seconds(&k, 16) - 2e-3).abs() < 1e-9);
-    assert!(calls.load(Ordering::Relaxed) > 0);
+    assert!((dev.seconds(&k, 16) - 2e-3).abs() < 1e-9 && calls.load(Ordering::Relaxed) > 0);
 }
 
 fn gb10_device() -> Device {
@@ -412,9 +372,10 @@ fn unmeasured_caches_chip_model() {
     for _ in 0..100 {
         assert_eq!(dev.seconds(&k, 256), first);
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(loads.load(Ordering::Relaxed), 1);
-
+    assert_eq!(
+        (calls.load(Ordering::Relaxed), loads.load(Ordering::Relaxed)),
+        (0, 1)
+    );
     // Distinct load keys never alias on the same device.
     let other_loads = Arc::new(AtomicUsize::new(0));
     let other = counting(&calls, Some(&other_loads), Some(2), true);
@@ -430,11 +391,10 @@ fn unmeasured_caches_chip_model() {
 #[test]
 #[should_panic(expected = "load_key misses a field")]
 fn unmeasured_key_misses_field() {
-    let dev = gb10_device();
-    let made = |scale| counting(&Arc::default(), Some(&Arc::default()), Some(3), scale);
+    let (dev, c, l) = (gb10_device(), Arc::default(), Arc::default());
     // Without the check, the scaled kernel gets the plain estimate.
-    dev.seconds(&made(false), 16_777_216);
-    dev.seconds(&made(true), 16_777_216);
+    dev.seconds(&counting(&c, Some(&l), Some(3), false), 16_777_216);
+    dev.seconds(&counting(&c, Some(&l), Some(3), true), 16_777_216);
 }
 
 #[test]
@@ -489,9 +449,7 @@ fn scaled_map(scale: bool) -> Map {
     }])
 }
 
-struct LoadPolicy {
-    binary: bool,
-}
+struct LoadPolicy(bool);
 
 impl std::fmt::Debug for LoadPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -507,25 +465,22 @@ impl std::fmt::Debug for LoadPolicy {
     launches = Vec::new(),
     load = self.map().load(len),
 )]
-struct PolicyKernel {
-    policy: LoadPolicy,
-}
+struct PolicyKernel(LoadPolicy);
 
 impl PolicyKernel {
     fn map(&self) -> Map {
-        scaled_map(!self.policy.binary)
+        scaled_map(!self.0.0)
     }
 }
 
 #[test]
 fn derived_load_key_explicit() {
-    let len = 16_777_216;
-    let a = DerivedKeyed { scale: false };
-    let b = DerivedKeyed { scale: true };
-    assert!(a.load_key().is_some());
-    assert!(b.load_key().is_some());
-    assert_ne!(a.load_key(), b.load_key());
-
+    let (len, a, b) = (
+        16_777_216,
+        DerivedKeyed { scale: false },
+        DerivedKeyed { scale: true },
+    );
+    assert!(a.load_key().is_some() && b.load_key().is_some() && a.load_key() != b.load_key());
     let dev = gb10_device();
     DERIVED_LOADS.with(|n| n.set(0));
     let sa = dev.seconds(&a, len);
@@ -533,21 +488,19 @@ fn derived_load_key_explicit() {
         assert_eq!(dev.seconds(&a, len), sa);
     }
     assert_eq!(DERIVED_LOADS.with(Cell::get), 1);
-
     let sb = dev.seconds(&b, len);
     assert_eq!(DERIVED_LOADS.with(Cell::get), 2);
     assert_eq!(order_free(&a, &b, len), (sa, sb));
 
     // Missing load_key stays uncached even with equal Debug text.
-    let pa = PolicyKernel {
-        policy: LoadPolicy { binary: true },
-    };
-    let pb = PolicyKernel {
-        policy: LoadPolicy { binary: false },
-    };
-    assert_eq!(format!("{pa:?}"), format!("{pb:?}"));
-    assert_eq!(pa.load_key(), None);
-    assert_eq!(pb.load_key(), None);
+    let (pa, pb) = (
+        PolicyKernel(LoadPolicy(true)),
+        PolicyKernel(LoadPolicy(false)),
+    );
+    assert_eq!(
+        (format!("{pa:?}"), pa.load_key(), pb.load_key()),
+        (format!("{pb:?}"), None, None)
+    );
     order_free(&pa, &pb, len);
 }
 
@@ -571,7 +524,6 @@ fn gpu_skips_lacked_rules() {
         propose: &MetalOnly,
         module: module_path!(),
     };
-
     let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
     let ty = TensorType::new([Rows], DType::F32);
     g.entries.push(Entry {
@@ -587,12 +539,9 @@ fn gpu_skips_lacked_rules() {
     });
     let x = push(&mut g, Op::Input { entry: 0, port: 0 }, vec![], ty.clone());
     push(&mut g, row(Stage::Act(Act::Silu)), vec![x], ty);
-
     PROBES.store(0, Ordering::Relaxed);
-    let cuda = gb10_device().adding(&RULE);
-    let _ = select(&g, 0, &[(Rows, 8)], &cuda);
+    let _ = select(&g, 0, &[(Rows, 8)], &gb10_device().adding(&RULE));
     assert_eq!(PROBES.load(Ordering::Relaxed), 0);
-
     let metal = Device::default()
         .on(tessera_lower::Platform {
             name: "Apple M4".into(),
