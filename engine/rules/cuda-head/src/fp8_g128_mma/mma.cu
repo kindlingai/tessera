@@ -1,6 +1,15 @@
 // Warp-cooperative FP16 MMA kernel for `fp8_g128` (`m = 5..=16`).
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#ifndef FG128_MMA_THREADS
+#define FG128_MMA_THREADS 128u
+#endif
+#ifndef FG128_MMA8_BLK
+#define FG128_MMA8_BLK 3u
+#endif
+#ifndef FG128_MMA16_BLK
+#define FG128_MMA16_BLK 2u
+#endif
 using namespace tessera;
 
 namespace {
@@ -189,12 +198,12 @@ TESSERA_FN void fp8_mma_run(const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k
 
 }  // namespace
 
-extern "C" __global__ __launch_bounds__(128u, 3u) void tessera_fp8_g128_mma8(
+extern "C" __global__ __launch_bounds__(FG128_MMA_THREADS, FG128_MMA8_BLK) void tessera_fp8_g128_mma8(
     const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
     fp8_mma_run<1u>(x, w, y, m, n, k, flags);
 }
 
-extern "C" __global__ __launch_bounds__(128u, 2u) void tessera_fp8_g128_mma16(
+extern "C" __global__ __launch_bounds__(FG128_MMA_THREADS, FG128_MMA16_BLK) void tessera_fp8_g128_mma16(
     const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
     fp8_mma_run<2u>(x, w, y, m, n, k, flags);
 }
