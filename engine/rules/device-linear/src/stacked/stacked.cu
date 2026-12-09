@@ -366,6 +366,25 @@ TESSERA_FN void st_deq_i8g64(u32 (*sw)[32], u32 wr, u32 sub, const u32 q[4], u32
     *reinterpret_cast<uint4*>(&sw[wr][(((sub << 1u) | 1u) ^ (wr & 7u)) << 2u]) = make_uint4(b[4], b[5], b[6], b[7]);
 }
 
+template <u32 NI, u32 STRIDE, typename T>
+TESSERA_FN void st_stage_acc(T (*dst)[STRIDE], const float acc[2][NI][4], u32 row_base, u32 wn, u32 g, u32 t) {
+#pragma unroll
+    for (u32 mi = 0u; mi < 2u; mi++) {
+        u32 lr = row_base + (mi << 4u) + g;
+#pragma unroll
+        for (u32 ni = 0u; ni < NI; ni++) {
+            u32 lc = wn + (ni << 3u) + (t << 1u);
+            if constexpr (sizeof(T) == 2u) {
+                *reinterpret_cast<u32*>(&dst[lr][lc]) = mma::f32x2_to_bf16x2(acc[mi][ni][0], acc[mi][ni][1]);
+                *reinterpret_cast<u32*>(&dst[lr + 8u][lc]) = mma::f32x2_to_bf16x2(acc[mi][ni][2], acc[mi][ni][3]);
+            } else {
+                *reinterpret_cast<float2*>(&dst[lr][lc]) = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+                *reinterpret_cast<float2*>(&dst[lr + 8u][lc]) = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+            }
+        }
+    }
+}
+
 // 64xBNx64 BF16 Tensor-Core stacked matmul for int8_g64 weights.
 template <bool TRANSPOSED, u32 BN>
 TESSERA_FN void st_stacked_64_i8g64(
@@ -442,16 +461,7 @@ TESSERA_FN void st_stacked_64_i8g64(
     u32 al = o_rs | o_bs | mat_off;
 #if defined(Y_BF16)
     prim::block_sync();
-#pragma unroll
-    for (u32 mi = 0u; mi < 2u; mi++) {
-        u32 lr = wm + (mi << 4u) + g;
-#pragma unroll
-        for (u32 ni = 0u; ni < NI; ni++) {
-            u32 lc = wn + (ni << 3u) + (t << 1u);
-            *reinterpret_cast<u32*>(&sm.out16[lr][lc]) = mma::f32x2_to_bf16x2(acc[mi][ni][0], acc[mi][ni][1]);
-            *reinterpret_cast<u32*>(&sm.out16[lr + 8u][lc]) = mma::f32x2_to_bf16x2(acc[mi][ni][2], acc[mi][ni][3]);
-        }
-    }
+    st_stage_acc<NI>(sm.out16, acc, wm, wn, g, t);
     prim::block_sync();
     constexpr u32 RS = (BN == 128u) ? 4u : 3u, STEP = 256u >> RS;
     u32 sr = tid >> RS, sc8 = (tid & ((1u << RS) - 1u)) << 3u;
@@ -470,18 +480,7 @@ TESSERA_FN void st_stacked_64_i8g64(
 #pragma unroll
     for (u32 half = 0u; half < 2u; half++) {
         prim::block_sync();
-        if ((warp >> 2u) == half) {
-#pragma unroll
-            for (u32 mi = 0u; mi < 2u; mi++) {
-                u32 lr = (mi << 4u) + g;
-#pragma unroll
-                for (u32 ni = 0u; ni < NI; ni++) {
-                    u32 lc = wn + (ni << 3u) + (t << 1u);
-                    *reinterpret_cast<float2*>(&sm.out[lr][lc]) = make_float2(acc[mi][ni][0], acc[mi][ni][1]);
-                    *reinterpret_cast<float2*>(&sm.out[lr + 8u][lc]) = make_float2(acc[mi][ni][2], acc[mi][ni][3]);
-                }
-            }
-        }
+        if ((warp >> 2u) == half) st_stage_acc<NI>(sm.out, acc, 0u, wn, g, t);
         prim::block_sync();
         st_flush_f32<BN>(sm.out, ob, r0, half, rows, o_rs, o_bs, mat_off, n0, cs_out);
     }
