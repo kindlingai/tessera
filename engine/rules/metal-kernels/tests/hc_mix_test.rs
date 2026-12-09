@@ -54,10 +54,20 @@ fn up_mix_graph(hidden: u64, k: u64) -> Graph {
     let d_ty = TensorType::new([Rows, RANK], DType::F32);
     let h_ty = TensorType::new(vec![Rows.into(), HC * Hidden], DType::F32);
     let [down, hn] = m.entry(EntryKind::Forward, [port(d_ty), port(h_ty)]);
-    let mix = hn
-        .mul(&down.matmul(&w.up).act(Act::Sigmoid))
-        .reshape(vec![Rows.into(), HC.into(), Hidden.into()])
-        .mean(1);
+    let ports = [("down", &down), ("up", w.up.stored()), ("x", &hn)];
+    let [mix] = m.tapped("hc_up_mix", &ports, ["mix"], || {
+        let gate = down.matmul(&w.up);
+        let mix_w = gate.act(Act::Sigmoid);
+        let gated = hn.mul(&mix_w);
+        let streams = gated.reshape(vec![Rows.into(), HC.into(), Hidden.into()]);
+        let taps = vec![
+            ("gate", gate),
+            ("mix_w", mix_w),
+            ("gated", gated),
+            ("streams", streams.clone()),
+        ];
+        ([streams.mean(1)], Vec::new(), taps)
+    });
     m.finish([(Role::Logits, &mix)])
 }
 
@@ -130,7 +140,9 @@ fn hc_mix_parity() {
     else {
         return;
     };
-    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
+    let dev = Device::guess(&settings)
+        .pinned(Pins::all(BF16_FORM))
+        .favoring("metal_hc_up_mix");
     let mut rng = Noise(0x1122_3344);
     for &(rows, hidden, k, want_entry) in &[
         (1usize, 2048usize, 256usize, "mhcm_up_mix_m1"),
