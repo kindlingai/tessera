@@ -84,6 +84,7 @@ fn diar_runner_streams() {
     );
     let runner = NemotronDiarRunner::open(&dir, &Settings::default()).unwrap();
     assert_eq!(runner.config().diar.num_speakers, 4);
+    assert!(!runner.device().is_empty());
     let pcm: Vec<f32> = (0..16_000).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
     let off = runner.diarize_offline(&pcm).unwrap();
     assert_eq!((off.frames, off.probs.len()), (100, 400));

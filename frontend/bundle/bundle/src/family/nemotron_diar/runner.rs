@@ -41,7 +41,6 @@ impl std::error::Error for DiarError {}
 /// Complete offline diarization output.
 #[derive(Clone, Debug)]
 pub struct DiarOutput {
-    pub logits: Vec<f32>,
     pub probs: Vec<f32>,
     pub frames: usize,
     pub num_speakers: usize,
@@ -56,7 +55,6 @@ pub struct DiarStep {
     pub frames: usize,
     pub num_speakers: usize,
     pub frame_ms: u32,
-    pub logits: Vec<f32>,
     pub probs: Vec<f32>,
 }
 
@@ -97,7 +95,6 @@ struct OfflineReq {
 enum Job {
     Step(Box<StepReq>),
     Offline(Box<OfflineReq>),
-    Profile(mpsc::Sender<Option<tessera_engine::Profile>>),
 }
 
 struct WorkerState {
@@ -251,7 +248,6 @@ impl WorkerState {
             req.audio_dur,
         );
         Ok(DiarOutput {
-            logits: all_logits,
             probs,
             frames: req.valid_mel,
             num_speakers: ns,
@@ -372,9 +368,6 @@ impl NemotronDiarRunner {
                             let res = state.run_offline(*req);
                             let _ = reply.send(res);
                         }
-                        Job::Profile(reply) => {
-                            let _ = reply.send(state.model.take_profile());
-                        }
                     }
                 }
             })
@@ -404,13 +397,6 @@ impl NemotronDiarRunner {
         &self.device
     }
 
-    /// Takes the accumulated GPU kernel profile when profiling is enabled.
-    pub fn take_profile(&self) -> Option<tessera_engine::Profile> {
-        let (tx, rx) = mpsc::channel();
-        self.worker.send(Job::Profile(tx)).ok()?;
-        rx.recv().ok()?
-    }
-
     /// Parsed standalone diarizer configuration.
     pub fn config(&self) -> &StandaloneConfig {
         &self.cfg
@@ -431,7 +417,6 @@ impl NemotronDiarRunner {
         let ns = self.cfg.diar.num_speakers as usize;
         if valid_mel == 0 {
             return Ok(DiarOutput {
-                logits: Vec::new(),
                 probs: Vec::new(),
                 frames: 0,
                 num_speakers: ns,
@@ -649,8 +634,7 @@ impl NemotronDiarSession {
         };
         let l0 = cached_len * sub * ns;
         let l1 = l0 + out_mels * ns;
-        let slice = logits[l0..l1].to_vec();
-        let probs: Vec<f32> = slice.iter().map(|&x| sigmoid(x)).collect();
+        let probs: Vec<f32> = logits[l0..l1].iter().map(|&x| sigmoid(x)).collect();
         let start_frame = self.emitted_frames;
         self.emitted_frames += out_mels;
         Ok(DiarStep {
@@ -658,7 +642,6 @@ impl NemotronDiarSession {
             frames: out_mels,
             num_speakers: ns,
             frame_ms: FRAME_MS,
-            logits: slice,
             probs,
         })
     }

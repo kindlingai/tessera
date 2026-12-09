@@ -202,9 +202,6 @@ impl Model {
                         runner.replan(&full)?;
                     }
                 }
-                if settings.profile.is_some() {
-                    runner.profiling(true);
-                }
                 Executor::Planned(Box::new(Planned {
                     runner,
                     device,
@@ -286,14 +283,6 @@ impl Model {
         match &self.executor {
             Executor::Planned(p) => p.runner.device(),
             Executor::Interpreted(..) => "interpreter".into(),
-        }
-    }
-
-    /// Takes the accumulated kernel profile when profiling is active.
-    pub fn take_profile(&mut self) -> Option<tessera_run::Profile> {
-        match &mut self.executor {
-            Executor::Planned(p) => p.runner.take_profile(),
-            Executor::Interpreted(..) => None,
         }
     }
 

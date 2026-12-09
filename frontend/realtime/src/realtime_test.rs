@@ -336,7 +336,6 @@ fn realtime_live_speaker_tags() {
     let solo = spans_to_diarization(&spans, &keep, 0.4, Some("en".into()));
     assert_eq!((solo.speakers.len(), solo.segments.len()), (2, 2));
     let diar = DiarOutput {
-        logits: vec![],
         probs: p.to_vec(),
         frames: 4,
         num_speakers: 4,

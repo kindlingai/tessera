@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
-use tessera_device::epilogue::{self, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
+use tessera_device::epilogue::{self, EPI_RELU2, EPI_ROT_OUT, EPI_SILU_MUL, EPI_SLOT_SHIFT};
 use tessera_graph::{Order, Stage};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, pick_divisor, rocm_needs, x_accepts};
@@ -669,9 +669,18 @@ fn try_fuse_chain(
     let same = (p.bits, p.book) == (d.bits, d.book);
     let mul1 = matches!(p.book, 1 | 2) && matches!(p.bits, 2..=4) && (!rocm || same);
     let ok = mul1 || (p.bits == 4 && p.book == 0 && (!rocm || same));
+    let sr2_owned = !rocm
+        && p.book == 1
+        && p.bits == 4
+        && d.book == 1
+        && d.bits == 4
+        && epilogue::code(p_epi.mode) == EPI_RELU2
+        && d_epi.mode == 0
+        && matches!(tree.compute_at(at), Compute::Bf16);
     if p_epi.bias2.is_some()
         || !p.turned()
         || !ok
+        || sr2_owned
         || is_k2_form(d.k2, d.book)
         || (p.m, p.n) != (d.m, d.k)
     {

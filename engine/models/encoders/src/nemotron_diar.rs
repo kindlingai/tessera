@@ -19,37 +19,24 @@ pub enum DiarStreamMode {
     LowLatency,
     VeryLowLatency,
     UltraLowLatency,
-    Custom(usize, usize),
 }
 
 impl DiarStreamMode {
-    /// Parses a mode name from `processor_config.json` or API config.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "low_latency" => Some(Self::LowLatency),
-            "very_low_latency" => Some(Self::VeryLowLatency),
-            "ultra_low_latency" => Some(Self::UltraLowLatency),
-            _ => None,
-        }
-    }
-
     /// Default `(chunk_length, chunk_right_context)` in encoder frames.
     pub fn default_sizes(self) -> (usize, usize) {
         match self {
             Self::LowLatency => (9, 4),
             Self::VeryLowLatency => (6, 2),
             Self::UltraLowLatency => (3, 1),
-            Self::Custom(c, r) => (c.max(1), r),
         }
     }
 
     /// Key name in `processor_config.json`'s `streaming_modes`.
-    pub fn key(self) -> Option<&'static str> {
+    pub fn key(self) -> &'static str {
         match self {
-            Self::LowLatency => Some("low_latency"),
-            Self::VeryLowLatency => Some("very_low_latency"),
-            Self::UltraLowLatency => Some("ultra_low_latency"),
-            Self::Custom(_, _) => None,
+            Self::LowLatency => "low_latency",
+            Self::VeryLowLatency => "very_low_latency",
+            Self::UltraLowLatency => "ultra_low_latency",
         }
     }
 }
@@ -105,12 +92,10 @@ impl StreamingModes {
 
     /// Resolves `(chunk_length, chunk_right_context)` for `mode`.
     pub fn sizes(&self, mode: DiarStreamMode) -> (usize, usize) {
-        if let Some(k) = mode.key()
-            && let Some(&pair) = self.modes.get(k)
-        {
-            return pair;
-        }
-        mode.default_sizes()
+        self.modes
+            .get(mode.key())
+            .copied()
+            .unwrap_or_else(|| mode.default_sizes())
     }
 
     /// Maximum `(chunk_length + chunk_right_context)` across all modes.
