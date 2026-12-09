@@ -559,17 +559,21 @@ fn overlay_manifest() {
 fn check_vocab_override(dir: &Path) {
     make_overlay_release(dir);
     let m_json = r#"{"format":"exlr8-v4-manifest","name":"layer0","dense":{"0":{"q":3}}}"#;
-    write_overlay(
-        dir,
-        "layer0",
-        &[
-            ("format", "exlr8-v4-manifest"),
-            ("manifest", m_json),
-            ("name", "layer0"),
-            ("slices", "{}"),
-        ],
-        &[bf16t("dense.L000.norm.weight", &[2.0; 4])],
-    );
+    let make_ov = |name: &str, t: Tensor| {
+        write_overlay(
+            dir,
+            name,
+            &[
+                ("format", "exlr8-v4-manifest"),
+                ("manifest", m_json),
+                ("name", name),
+                ("slices", "{}"),
+            ],
+            &[t],
+        );
+    };
+    make_ov("layer0", bf16t("dense.L000.norm.weight", &[2.0; 4]));
+    make_ov("vnorm", bf16t("vocab.norm.weight", &[3.0; 4]));
     let ov_path = dir.join("alt-vocab.safetensors");
     write(
         &ov_path,
@@ -588,7 +592,7 @@ fn check_vocab_override(dir: &Path) {
         [2.0; 4]
     );
     // Manifest modifying a changed vocab tensor fails.
-    let err = exlr8::open_manifest_vocab(dir, Some("qh225"), Some(&ov_path))
+    let err = exlr8::open_manifest_vocab(dir, Some("vnorm"), Some(&ov_path))
         .err()
         .expect("conflicting vocab manifest must fail");
     let msg = err.to_string();

@@ -479,7 +479,9 @@ impl Overlay {
         let Some(map) = self.shards.get(shard) else {
             return Ok(());
         };
-        for (stored, full) in map {
+        let mut pairs: Vec<_> = map.iter().collect();
+        pairs.sort_unstable();
+        for (stored, full) in pairs {
             let (Some(v_dt), Some(v_sh)) = (vocab.dtype(stored), vocab.shape(stored)) else {
                 return Err(Error::Format(format!(
                     "overlay {full}: absent from target vocab override {}",
@@ -525,7 +527,9 @@ impl Overlay {
         let Some(map) = self.shards.get(shard) else {
             return Ok(());
         };
-        for (stored, full) in map {
+        let mut pairs: Vec<_> = map.iter().collect();
+        pairs.sort_unstable();
+        for (stored, full) in pairs {
             let (Some(b_dt), Some(b_sh)) = (base.dtype(stored), base.shape(stored)) else {
                 return Err(Error::Format(format!(
                     "overlay {full}: absent from {shard}.safetensors"
