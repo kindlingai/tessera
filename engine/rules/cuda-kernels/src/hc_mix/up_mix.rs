@@ -2,6 +2,7 @@
 
 use super::{HC_STREAMS, MAX_DIM, MAX_ROWS, PORT, THREADS, UP_MIX_SMEM, base};
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
+use tessera_composites::{Named, Want};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
@@ -194,6 +195,91 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
     })
 }
 
+/// One up-mix site.
+struct Site {
+    /// Down rows, the up weight and `hn`.
+    reads: [T; 3],
+    /// Rows, hidden width and rank.
+    sizes: [usize; 3],
+    /// BF16 forms of down, `hn` and the output.
+    bf16: [bool; 3],
+    /// Whether the matmul may compute in BF16.
+    tiled: bool,
+}
+
+/// The kernel for `site`, if one fits.
+fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
+    let ([rows, hidden, k], [d_bf16, h_bf16, o_bf16]) = (site.sizes, site.bf16);
+    if !rocm && dec_mr(rows, d_bf16).is_none() && !d_bf16 && !site.tiled {
+        return None;
+    }
+    let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
+    let target = plan_target(tree, rows);
+    let (tune, rocm_waves) = if rocm {
+        (None, RocmTune::at(&tree.knobs, target).waves_per_eu())
+    } else {
+        (Some(PORT.tune(&tree.knobs, &target)), None)
+    };
+    let kernel = HcUpMix {
+        rows,
+        hidden,
+        k,
+        flags,
+        tune,
+        rocm,
+        rocm_waves,
+    };
+    Some(Draft::new(kernel, site.reads, rows * hidden))
+}
+
+tessera_composites::want! {
+    /// The gated mean of HyperConn streams, on CUDA.
+    const UP_MIX = "cuda_hc_up_mix" reads "hc_up_mix" {
+        inputs: ["down", "up", "x"],
+        outputs: ["mix"],
+        values: [],
+        bodies: [0xa2e7_ac78_7e48_90e2, 0x2fc5_4fe3_7d75_176e],
+    }
+}
+
+fn check_named(tree: &Tree, at: T, want: &Want, rocm: bool) -> Option<Vec<Draft>> {
+    let Named {
+        inputs: [down, w, hn],
+        outputs: [mix],
+        values: [],
+        counts: [],
+        compute,
+    } = Named::find(tree, at, want)?;
+    let &hidden = tree.node(mix).shape.last()?;
+    if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
+        return None;
+    }
+    let [n, k] = tree.node(w).shape[..] else {
+        return None;
+    };
+    let widths = [hidden, k].iter().all(|&d| d > 0 && d <= MAX_DIM);
+    if !widths || !hidden.is_multiple_of(32) || !k.is_multiple_of(16) || n != HC_STREAMS * hidden {
+        return None;
+    }
+    let rows = tree.elements(mix) / hidden;
+    if rows == 0
+        || rows > MAX_ROWS
+        || tree.node(down).shape.last() != Some(&k)
+        || tree.elements(down) != rows * k
+        || tree.elements(hn) != rows * n
+    {
+        return None;
+    }
+    let forms = [down, hn, mix].map(|t| form_bf16(tree.node(t).form));
+    let site = Site {
+        reads: [down, w, hn],
+        sizes: [rows, hidden, k],
+        bf16: [forms[0]?, forms[1]?, forms[2]?],
+        tiled: compute == Some(Compute::Bf16),
+    };
+    Some(vec![fused(tree, &site, rocm)?])
+}
+
 fn check_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::Mean(axis)) = node.term else {
@@ -276,40 +362,21 @@ fn check_with(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Strin
         ) else {
             continue;
         };
-        if !rocm
-            && dec_mr(rows, d_bf16).is_none()
-            && !d_bf16
-            && tree.compute_at(mat_id) != Compute::Bf16
-        {
-            continue;
+        let site = Site {
+            reads: [down_id, w_id, hn_id],
+            sizes: [rows, hidden, k],
+            bf16: [d_bf16, h_bf16, o_bf16],
+            tiled: tree.compute_at(mat_id) == Compute::Bf16,
+        };
+        if let Some(draft) = fused(tree, &site, rocm) {
+            return Some(Ok(vec![draft]));
         }
-        let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
-        let target = plan_target(tree, rows);
-        let (tune, rocm_waves) = if rocm {
-            (None, RocmTune::at(&tree.knobs, target).waves_per_eu())
-        } else {
-            (Some(PORT.tune(&tree.knobs, &target)), None)
-        };
-        let kernel = HcUpMix {
-            rows,
-            hidden,
-            k,
-            flags,
-            tune,
-            rocm,
-            rocm_waves,
-        };
-        return Some(Ok(vec![Draft::new(
-            kernel,
-            [down_id, w_id, hn_id],
-            rows * hidden,
-        )]));
     }
     None
 }
 
 fn check_hc_up_mix(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    check_with(tree, at, false)
+    check_named(tree, at, &UP_MIX, false).map(Ok)
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
