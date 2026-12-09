@@ -159,33 +159,19 @@ static inline void tm_picked_body(
         TM_PICKED_K(BOOK, false, 0u)                                                         \
     }
 
-// Rotated PMCGX experts, each at its own width.
-kernel void tm_pickmix_pmcgx_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_PMCGX, true, post)
-}
+#define TM_PICKMIX_KERNEL(NAME, BOOK)                                                        \
+    kernel void NAME(TM_PICKED_ARGS) {                                                       \
+        (void)book; (void)turned;                                                            \
+        TM_PICKED_START                                                                      \
+        TM_PICKED_K(BOOK, true, post)                                                        \
+    }
 
-// Rotated PMUL1X experts, each at its own width.
-kernel void tm_pickmix_pmul1x_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_PMUL1X, true, post)
-}
-
-// Rotated PMUL1X-F16 experts, each at its own width.
-kernel void tm_pickmix_pmul1xf16_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_PMUL1X_F16, true, post)
-}
-
-// Rotated MUL1 experts, each at its own width.
-kernel void tm_pickmix_mul1_t(TM_PICKED_ARGS) {
-    (void)book; (void)turned;
-    TM_PICKED_START
-    TM_PICKED_K(TM_BOOK_MUL1, true, post)
-}
+// Rotated experts, each at its own width.
+TM_PICKMIX_KERNEL(tm_pickmix_mcg_t, TM_BOOK_MCG)
+TM_PICKMIX_KERNEL(tm_pickmix_mul1_t, TM_BOOK_MUL1)
+TM_PICKMIX_KERNEL(tm_pickmix_pmcgx_t, TM_BOOK_PMCGX)
+TM_PICKMIX_KERNEL(tm_pickmix_pmul1x_t, TM_BOOK_PMUL1X)
+TM_PICKMIX_KERNEL(tm_pickmix_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
 
 // Split-K partial product for one rotated picked matrix slice.
 template <uint K, uint BOOK>
@@ -270,6 +256,7 @@ static inline void tm_picked_sk_body(
                 x, w, mat, su, partial, rows, n, k, repeat, ks, e, ob, p, r, tid, xs);       \
     }
 
+TM_PICK_SK_KERNEL(tm_pick_sk_mcg_t, TM_BOOK_MCG)
 TM_PICK_SK_KERNEL(tm_pick_sk_mul1_t, TM_BOOK_MUL1)
 TM_PICK_SK_KERNEL(tm_pick_sk_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICK_SK_KERNEL(tm_pick_sk_pmul1x_t, TM_BOOK_PMUL1X)
@@ -757,6 +744,7 @@ static inline void tm_pick_grp_body(
     }
 
 // Grouped decode for rotated mixed-width experts.
+TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_mcg_t, TM_BOOK_MCG)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_mul1_t, TM_BOOK_MUL1)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmcgx_t, TM_BOOK_PMCGX)
 TM_PICK_GRP_PAIR_KERNEL(tm_pickgrp_pmul1x_t, TM_BOOK_PMUL1X)
@@ -849,6 +837,7 @@ kernel void tm_pickgrp_gen(TM_PICKED_ARGS) {
         }                                                                                    \
     }
 
+TM_PICKMIX_PF_BOOK(mcg, TM_BOOK_MCG)
 TM_PICKMIX_PF_BOOK(mul1, TM_BOOK_MUL1)
 TM_PICKMIX_PF_BOOK(pmcgx, TM_BOOK_PMCGX)
 TM_PICKMIX_PF_BOOK(pmul1x, TM_BOOK_PMUL1X)

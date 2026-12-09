@@ -857,15 +857,15 @@ TM_DEC_DEF(tm_k4_d1, 4u, TM_BOOK_MCG, 1u)
     TM_DEC_DEF(tm_##PFX##_k4_d##M, 4u, BOOK, M##u)
 
 #define TM_BOOK_DM_ALL(PFX, BOOK)                                                            \
-    TM_BOOK_DM(PFX, BOOK, 1)                                                                 \
-    TM_BOOK_DM(PFX, BOOK, 2)                                                                 \
-    TM_BOOK_DM(PFX, BOOK, 3)                                                                 \
-    TM_BOOK_DM(PFX, BOOK, 4)                                                                 \
-    TM_BOOK_DM(PFX, BOOK, 5)                                                                 \
-    TM_BOOK_DM(PFX, BOOK, 6)                                                                 \
-    TM_BOOK_DM(PFX, BOOK, 7)                                                                 \
-    TM_BOOK_DM(PFX, BOOK, 8)
+    TM_BOOK_DM(PFX, BOOK, 1) TM_BOOK_DM(PFX, BOOK, 2)                                        \
+    TM_BOOK_DM(PFX, BOOK, 3) TM_BOOK_DM(PFX, BOOK, 4)                                        \
+    TM_BOOK_DM(PFX, BOOK, 5) TM_BOOK_DM(PFX, BOOK, 6)                                        \
+    TM_BOOK_DM(PFX, BOOK, 7) TM_BOOK_DM(PFX, BOOK, 8)
 
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 2) TM_BOOK_DM(mcg, TM_BOOK_MCG, 3)
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 4) TM_BOOK_DM(mcg, TM_BOOK_MCG, 5)
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 6) TM_BOOK_DM(mcg, TM_BOOK_MCG, 7)
+TM_BOOK_DM(mcg, TM_BOOK_MCG, 8)
 TM_BOOK_DM_ALL(pmcgx, TM_BOOK_PMCGX)
 TM_BOOK_DM_ALL(mul1, TM_BOOK_MUL1)
 
