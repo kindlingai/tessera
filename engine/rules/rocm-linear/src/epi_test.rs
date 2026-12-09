@@ -2,14 +2,14 @@
 
 use crate::rocm_test::{
     check_epi_gpu, check_epi_scaled, check_trellis_case, fixed_rocm, gpu_env, rdna3_platform,
-    run_close, with_bias_weight,
+    run_close,
 };
 use tessera_gpukit::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, Graph, Op, Stage};
 use tessera_lower::form::{BF16_FORM, F16_FORM, named};
 use tessera_lower::{Device, Pins, Settings, Shape, Source, explain, lower};
-use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
+use tessera_testkit::graphs::{linear, with_bf16_x, with_epi, with_stage};
 
 /// `k`, `n`, `m`, activation, gated, and first kernel.
 type Case = (u64, u64, u64, Act, bool, &'static str);
@@ -365,16 +365,11 @@ fn rocm_rdna4_selection() {
     assert_ne!(p_r3.steps[0].kernel.name(), "rocm_quant_q8");
 
     let g_i4_160 = linear(&rows, 160, 2048);
-    let l_i4_r4 = lower(&g_i4_160, 0, &[(Rows, 64)], &dev_i4).unwrap().steps[0]
-        .kernel
-        .load(0)
-        .unwrap();
-    let l_i4_r3 = lower(&g_i4_160, 0, &[(Rows, 64)], &dev_r3).unwrap().steps[0]
-        .kernel
-        .load(0)
-        .unwrap();
-    assert_eq!((l_i4_r4.trips, l_i4_r4.group_bytes), (3.0, 16_384.0));
-    assert_eq!((l_i4_r3.trips, l_i4_r3.group_bytes), (5.0, 16_384.0));
+    for (dev, trips) in [(&dev_i4, 3.0), (&dev_r3, 5.0)] {
+        let plan = lower(&g_i4_160, 0, &[(Rows, 64)], dev).unwrap();
+        let load = plan.steps[0].kernel.load(0).unwrap();
+        assert_eq!((load.trips, load.group_bytes), (trips, 16_384.0));
+    }
 
     let mxfp8_pins = Pins::all(mxfp8);
     let dev_mx_r4 = Device::default().on(rdna4).pinned(mxfp8_pins.clone());
@@ -528,11 +523,7 @@ fn rocm_f16_parity() {
         (1024, 256, 128, None),
     ] {
         let g = match act {
-            Some(Act::Gelu) => with_stage(
-                with_bias_weight(linear(&rows, k, n), "b"),
-                Stage::Act(Act::Gelu),
-                None,
-            ),
+            Some(Act::Gelu) => with_epi(linear(&rows, k, n), 16 | 7),
             Some(a) => with_stage(linear(&rows, k, n), Stage::Act(a), None),
             None => linear(&rows, k, n),
         };
@@ -551,7 +542,7 @@ fn rocm_f16_parity() {
 fn rocm_bf16_io_parity() {
     let pins = Pins::default()
         .pin("w", BF16_FORM)
-        .pin("b", BF16_FORM)
+        .pin("bias", BF16_FORM)
         .activations(BF16_FORM)
         .outputs(BF16_FORM);
     let dev = Device::guess(&Settings::default())
@@ -560,16 +551,13 @@ fn rocm_bf16_io_parity() {
     let rows = [Dim::bounded(Rows, 2048)];
     let mk = |k: u64, n: u64, mode: u8| {
         let base = with_bf16_x(linear(&rows, k, n));
-        if mode == 0 {
-            return base;
+        if mode < 2 {
+            return with_epi(base, [0, 16 | 7][mode as usize]);
         }
-        let b = with_bias_weight(base, "b");
+        let b = with_epi(base, 16 | 2);
         let mut ty = b.nodes[b.entries[0].outputs[0].node.0 as usize].ty.clone();
         ty.dtype = DType::Bf16;
-        match mode {
-            1 => with_stage(b, Stage::Act(Act::Gelu), None),
-            _ => with_stage(b, Stage::Add, Some(ty)),
-        }
+        with_stage(b, Stage::Add, Some(ty))
     };
     let cases = [
         (128u64, 144u64, 137u64, 1u8),
