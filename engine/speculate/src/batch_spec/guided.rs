@@ -386,10 +386,7 @@ impl BatchMtp<'_> {
         let peek = self.exact() || (self.core.target.stateful() && any_spec);
         let all_greedy = self.active.iter().all(|s| s.request.fast_greedy());
         let mut run = run_guided_target(self.core.target, &batch, all_greedy, peek)?;
-        let rule = KeepRule {
-            ranked: self.core.target.rank().is_some(),
-            offset: 1,
-        };
+        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
         let mut round = MtpRound::new(self.active.len(), batch.rows.len(), true);
         for (i, gv) in batch.plans.iter().enumerate() {
             let seq = &mut self.active[i];

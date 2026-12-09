@@ -262,7 +262,7 @@ pub fn step_verified_seq(
     keep: &mut [bool],
     (ranked, observe_spec, last_lp): (bool, bool, Option<&[f32]>),
 ) -> Verified {
-    let rule = KeepRule { ranked, offset: 0 };
+    let rule = KeepRule::taken(ranked);
     let v = seq.verified(span, out, (core.max_ctx, &mut core.hash), rule);
     v.mark(keep);
     let tally = (span.1, v.accepted);

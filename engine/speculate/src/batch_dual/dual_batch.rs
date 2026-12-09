@@ -503,7 +503,7 @@ impl BatchMtp<'_> {
         let ranked = self.core.target.rank().is_some();
         let mut jobs: Vec<DualDfJob> = Vec::with_capacity(s_count);
         let mut finished = vec![false; s_count];
-        let rule = KeepRule { ranked, offset: 1 };
+        let rule = KeepRule::mtp(ranked, self.exact());
         for (i, &span) in spans.iter().enumerate() {
             let (off, k) = span;
             let seq = &mut self.active[i];

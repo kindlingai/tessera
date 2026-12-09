@@ -786,10 +786,7 @@ impl BatchMtp<'_> {
         let drafted = spans.iter().any(|&(_, k)| k > 0);
         let peek = self.exact() || (self.core.target.stateful() && drafted);
         let (mut out, raw_taps) = self.step_verify_batch(&rows, &picks, peek)?;
-        let rule = KeepRule {
-            ranked: self.core.target.rank().is_some(),
-            offset: 1,
-        };
+        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
         let mut round = MtpRound::new(self.active.len(), rows.len(), false);
         for (i, &(off, k)) in spans.iter().enumerate() {
             let seq = &mut self.active[i];

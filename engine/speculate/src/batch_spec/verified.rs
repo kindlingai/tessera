@@ -13,6 +13,28 @@ pub struct KeepRule {
     pub ranked: bool,
     /// History tokens past kept rows: 1 for MTP, else 0.
     pub offset: usize,
+    /// Count sent tokens, not taken ones: exact MTP reuse.
+    pub sent: bool,
+}
+
+impl KeepRule {
+    /// MTP history holds the anchor. Exact reuse keeps sent tokens.
+    pub fn mtp(ranked: bool, exact: bool) -> Self {
+        let sent = exact && !ranked;
+        Self {
+            ranked,
+            offset: 1,
+            sent,
+        }
+    }
+    /// DFlash and DFly: no anchor in history, keep taken tokens.
+    pub fn taken(ranked: bool) -> Self {
+        Self {
+            ranked,
+            offset: 0,
+            sent: false,
+        }
+    }
 }
 
 /// One slot after verify and emit.
@@ -110,7 +132,7 @@ impl ActiveSeq {
             self.cancelled = true;
             let _ = cb(Event::Done(Reason::Stop));
         }
-        let done = match (gv, &mut self.guided) {
+        let (done, sent) = match (gv, &mut self.guided) {
             (Some(gv), Some(g)) => {
                 let mut ctx = EmitCtx {
                     request: &self.request,
@@ -120,12 +142,16 @@ impl ActiveSeq {
                     sampler: &mut self.sampler,
                 };
                 let start = self.start;
-                finish_guided_step(g, gv, accepted, bonus, lps, start, max_ctx, &mut ctx).0
+                finish_guided_step(g, gv, accepted, bonus, lps, start, max_ctx, &mut ctx)
             }
-            _ => self.commit_lps(&committed, &lps, max_ctx).0,
+            _ => self.commit_lps(&committed, &lps, max_ctx),
         };
         let fin = done.is_some() || (!rule.ranked && self.cancelled);
-        let made = gv.map_or(0, |g| g.fixed) + (self.emitted - prev);
+        let made = gv.map_or(0, |g| g.fixed)
+            + match rule.sent {
+                true => sent,
+                false => self.emitted - prev,
+            };
         let n = match fin {
             true => made.min(accepted + rule.offset),
             false => accepted + rule.offset,

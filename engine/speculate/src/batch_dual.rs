@@ -283,10 +283,7 @@ impl<'a> BatchMtp<'a> {
         self.bump_peak(&rows);
         let sampling = !self.active[0].request.fast_greedy();
         let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
-        let rule = KeepRule {
-            ranked: self.core.target.rank().is_some(),
-            offset: 1,
-        };
+        let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
         let ctx = (self.core.max_ctx, &mut self.core.hash);
         let v = self.active[0].verified((0, k), &mut out, ctx, rule);
         let (accepted, committed, fin, keep_n) = (v.accepted, v.committed, v.fin, v.keep_n);

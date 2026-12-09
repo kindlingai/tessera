@@ -286,7 +286,7 @@ impl BatchDFlash<'_> {
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());
         let (mut jobs, mut finished) = (Vec::with_capacity(s_count), vec![false; s_count]);
         let (mut keep, mut cached_host) = (vec![false; batch.rows.len()], None);
-        let rule = KeepRule { ranked, offset: 0 };
+        let rule = KeepRule::taken(ranked);
         for (i, gv) in batch.plans.iter().enumerate() {
             let item = &mut self.active[i];
             let ctx = (max_ctx, true, &mut self.core.hash);
