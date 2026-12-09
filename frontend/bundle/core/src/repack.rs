@@ -234,11 +234,13 @@ fn is_head(path: &[PathSeg]) -> bool {
 
 fn weight_repack(form: &str) -> Result<Repack, Failure> {
     match form {
-        "mxfp8" | "mxint8" => Repack::body(form).ok_or(format!("{form} form unavailable").into()),
+        "mxfp8" | "mxint8" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2" => {
+            Repack::body(form).ok_or(format!("{form} form unavailable").into())
+        }
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, ec_mxfp8, or int4_g32)"
+            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, ec_mxfp8, int4_g32, rocmfp4, rocmfp4_fast, or rocmfp2)"
         )
         .into()),
     }

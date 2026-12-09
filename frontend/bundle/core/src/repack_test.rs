@@ -201,7 +201,15 @@ fn repacks_head_and_body() {
     let f = |s: &str| PathSeg::Field(s.into());
     let (head, ep, p1) = ([f("head")], MoeShard::Ep, Parts::even(1));
     let toy = || toy_sized(32, 512, 4, 512);
-    for want in ["int4_g32", "bf16", "f16", "ec_mxfp8"] {
+    for want in [
+        "int4_g32",
+        "bf16",
+        "f16",
+        "ec_mxfp8",
+        "rocmfp4",
+        "rocmfp4_fast",
+        "rocmfp2",
+    ] {
         let out = repack_weights(toy(), Some("mxfp8"), Some(want), &p1, ep).unwrap();
         let pins = out.pins.as_ref().unwrap();
         assert_eq!(pins.form(&head).name(), want);
