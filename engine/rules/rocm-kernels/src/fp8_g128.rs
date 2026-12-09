@@ -1,6 +1,6 @@
 //! Streaming ROCm decode matmul for `fp8_g128` weights.
 
-use tessera_device::{Backend, needs, rocm_rule};
+use tessera_device::{Backend, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
 use tessera_lower::module::Target;
@@ -9,20 +9,42 @@ use tessera_lower::{
     load_key,
 };
 
-const SRC: &str = include_str!("fp8_g128.cu");
 const FLAG_X_BF16: u32 = 1 << 0;
 const FLAG_Y_BF16: u32 = 1 << 1;
 const WMMA_SMEM: usize = 4 * 16 * 128 * 2 + 16 * 132 * 4;
 const WMMA_THREADS: usize = 128;
 
-tessera_device::device_module!(rocm_text = Rocm("rocm_fp8_g128.kernel", SRC, &[]));
-
 tessera_registry::knob_table! {
-    kernel "rocm_fp8_g128" as Tune;
-    warps = 4, knob 1..=8;
-    rn, knob 1..=4, dynamic;
-    nt_min_mib = 32, knob 0..=4096;
+    kernel "rocm_fp8_g128" as Fp8Tune;
     wmma_min_m = 5, knob 1..=17;
+}
+
+mod base {
+    use tessera_lower::{Draft, T, Tree};
+
+    tessera_registry::kernel_base! {
+        abstract {}
+        concrete {
+            warps: ROCM_FG128_WARPS = 4, knob 1..=8;
+            rn: ROCM_FG128_RN = 0, knob 1..=4, unset;
+            nt_min_mib: ROCM_FG128_NT_MIB = 32, knob 0..=4096;
+            wmma_threads: ROCM_FG128_WMMA_THREADS = 128;
+        }
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["warps", "nt_min_mib", "wmma_threads"]
+    }
+
+    pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        super::propose(tree, at, port).map(Ok)
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "fp8_g128.cu",
+    base = base,
+    rule = "rocm_fp8_g128",
 }
 
 /// ROCm streaming and FP16-WMMA `fp8_g128` decode matmul kernel.
@@ -45,10 +67,10 @@ tessera_registry::knob_table! {
         self.n,
         self.k,
         self.flags,
-        self.warps,
         self.rn,
-        self.nt_min_mib,
+        self.r1_one,
         self.wmma,
+        self.tune,
     )),
 )]
 struct RocmFp8G128 {
@@ -56,10 +78,10 @@ struct RocmFp8G128 {
     n: usize,
     k: usize,
     flags: u32,
-    warps: usize,
     rn: usize,
-    nt_min_mib: usize,
+    r1_one: bool,
     wmma: bool,
+    tune: base::Tune,
     form: &'static dyn Stored,
 }
 
@@ -96,14 +118,18 @@ fn kernel_smem(k: &RocmFp8G128) -> usize {
     if k.wmma {
         WMMA_SMEM
     } else if k.m == 1 {
-        256 * 4 + k.warps * 264 * 4
+        256 * 4 + k.tune.warps() * 264 * 4
     } else {
         256 * 4
     }
 }
 
 fn kernel_needs(k: &RocmFp8G128) -> Needs {
-    let threads = if k.wmma { WMMA_THREADS } else { k.warps * 32 };
+    let threads = if k.wmma {
+        WMMA_THREADS
+    } else {
+        k.tune.warps() * 32
+    };
     Needs {
         tile: k.wmma,
         ..needs(Backend::Rocm, kernel_smem(k), threads)
@@ -111,13 +137,10 @@ fn kernel_needs(k: &RocmFp8G128) -> Needs {
 }
 
 fn kernel_source(k: &RocmFp8G128) -> Source {
-    let defs = [
-        ("ROCM_FG128_WARPS", k.warps),
-        ("ROCM_FG128_RN", k.rn),
-        ("ROCM_FG128_NT_MIB", k.nt_min_mib),
-    ];
     let entry = if k.wmma {
         "rocm_fp8_g128_wmma"
+    } else if k.r1_one {
+        "rocm_fp8_g128_r1_1"
     } else {
         match k.m {
             1 => "rocm_fp8_g128_r1",
@@ -127,7 +150,7 @@ fn kernel_source(k: &RocmFp8G128) -> Source {
             _ => "rocm_fp8_g128_r16",
         }
     };
-    Source::rocm(tessera_device::cuda_prefixed(rocm_text(), defs), entry)
+    PORT.source(k.tune, entry)
 }
 
 fn kernel_shape(k: &RocmFp8G128) -> Shape {
@@ -138,10 +161,11 @@ fn kernel_shape(k: &RocmFp8G128) -> Shape {
             threads: WMMA_THREADS,
         };
     }
+    let warps = k.tune.warps();
     Shape::Grid {
-        across: k.n.div_ceil(k.warps * k.rn),
+        across: k.n.div_ceil(warps * k.rn),
         down: 1,
-        threads: k.warps * 32,
+        threads: warps * 32,
     }
 }
 
@@ -154,14 +178,11 @@ fn kernel_launches(k: &RocmFp8G128, step: &Step) -> Vec<Launch> {
 fn kernel_load(k: &RocmFp8G128, _: usize) -> Option<Load> {
     let x_w = if (k.flags & FLAG_X_BF16) != 0 { 2 } else { 4 };
     let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
+    let warps = k.tune.warps();
     let (across, threads, trips) = if k.wmma {
         (k.n.div_ceil(16), WMMA_THREADS, (k.k / 512) as f64)
     } else {
-        (
-            k.n.div_ceil(k.warps * k.rn),
-            k.warps * 32,
-            (k.k / 128) as f64,
-        )
+        (k.n.div_ceil(warps * k.rn), warps * 32, (k.k / 128) as f64)
     };
     Some(Load {
         threads: across * threads,
@@ -186,7 +207,7 @@ fn is_rdna_wmma(chip: &str) -> bool {
     chip.starts_with("gfx11") || chip.starts_with("gfx12")
 }
 
-fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     if node.term != Term::Op(Op::Matmul) {
         return None;
@@ -218,29 +239,24 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let flags = if x_bf16 { FLAG_X_BF16 } else { 0 } | if y_bf16 { FLAG_Y_BF16 } else { 0 };
-    let tune = Tune::at(
-        &tree.knobs,
-        Target {
-            rows: m as u64,
-            chip: &tree.chip,
-        },
-    );
+    let target = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let tune = port.tune(&tree.knobs, &target);
+    let fp8_tune = Fp8Tune::at(&tree.knobs, target);
     let nt_min_mib = tune.nt_min_mib();
-    let wmma = m >= tune.wmma_min_m() && k.is_multiple_of(512) && is_rdna_wmma(&tree.chip);
+    let wmma = m >= fp8_tune.wmma_min_m() && k.is_multiple_of(512) && is_rdna_wmma(&tree.chip);
     let w_bytes = (n as u64)
         .saturating_mul((k / 128) as u64)
         .saturating_mul(132);
     let large_nt = nt_min_mib > 0 && w_bytes >= ((nt_min_mib as u64) << 20);
-    let rn = if wmma || m >= 5 {
+    let rn_override = tune.rn().filter(|&v| v > 0);
+    let r1_one = !wmma && m == 1 && rn_override.is_none() && large_nt && k.is_multiple_of(1024);
+    let rn = if wmma || m >= 5 || r1_one {
         1
     } else {
-        tune.rn(|| {
-            if m == 1 && large_nt && k.is_multiple_of(1024) {
-                1
-            } else {
-                4
-            }
-        })
+        rn_override.unwrap_or(4)
     };
     Some(vec![Draft::new(
         RocmFp8G128 {
@@ -248,15 +264,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             n,
             k,
             flags,
-            warps: if wmma { 4 } else { tune.warps() },
             rn,
-            nt_min_mib,
+            r1_one,
             wmma,
+            tune,
             form: w_node.form,
         },
         [x_t, w_t],
         m * n,
     )])
 }
-
-rocm_rule!("rocm_fp8_g128", propose);

@@ -14,15 +14,19 @@ using namespace tessera;
 #define ROCM_FG128_NT_MIB 32u
 #endif
 #define ROCM_FG128_THREADS (ROCM_FG128_WARPS * 32u)
+#ifndef ROCM_FG128_WMMA_THREADS
+#define ROCM_FG128_WMMA_THREADS 128u
+#endif
+static constexpr u32 FG128_RN = (ROCM_FG128_RN > 0u) ? ROCM_FG128_RN : 4u;
 
 namespace {
 
 TESSERA_FN float warp_sum_32(float v) {
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    return v + __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 16);
+    v += __shfl_xor(v, 8);
+    v += __shfl_xor(v, 4);
+    v += __shfl_xor(v, 2);
+    return v + __shfl_xor(v, 1);
 }
 
 TESSERA_FN float4 load_x4(const u8* x, u64 idx, u32 flags) {
@@ -307,14 +311,15 @@ TESSERA_FN void rocm_fp8_g128_wmma_run(const u8* __restrict__ x, const u8* __res
         const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {                     \
         rocm_fp8_g128_mv_run<M_TILE, RN>(x, w, y, m, n, k, flags);                             \
     }
-ROCM_FG128_DEF(rocm_fp8_g128_r1, 1u, ROCM_FG128_RN)
-ROCM_FG128_DEF(rocm_fp8_g128_r2, 2u, ROCM_FG128_RN)
-ROCM_FG128_DEF(rocm_fp8_g128_r4, 4u, ROCM_FG128_RN)
+ROCM_FG128_DEF(rocm_fp8_g128_r1, 1u, FG128_RN)
+ROCM_FG128_DEF(rocm_fp8_g128_r1_1, 1u, 1u)
+ROCM_FG128_DEF(rocm_fp8_g128_r2, 2u, FG128_RN)
+ROCM_FG128_DEF(rocm_fp8_g128_r4, 4u, FG128_RN)
 ROCM_FG128_DEF(rocm_fp8_g128_r8, 8u, 1u)
 ROCM_FG128_DEF(rocm_fp8_g128_r16, 16u, 1u)
 #undef ROCM_FG128_DEF
 
-extern "C" __global__ __launch_bounds__(128) void rocm_fp8_g128_wmma(
+extern "C" __global__ __launch_bounds__(ROCM_FG128_WMMA_THREADS) void rocm_fp8_g128_wmma(
     const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
 #if defined(__GFX11__) || defined(__GFX12__)
     rocm_fp8_g128_wmma_run(x, w, y, m, n, k, flags);
