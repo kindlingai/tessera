@@ -72,7 +72,7 @@ pub fn spin(x: f32, y: f32, z: f32, w: f32) -> Four {
     let mut c = xy - zw;
     let mut d = xy_minus - zw_minus;
     // Then five exchanges across the lanes.
-    for level in 0..5 {
+    for level in (0..5u32).unroll(5) {
         let mask = 1u32 << level;
         let upper = (lane() & mask) != 0;
         a = butterfly(a, shfl_xor(a, mask), upper);

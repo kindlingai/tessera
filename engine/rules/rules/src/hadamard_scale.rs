@@ -15,7 +15,7 @@ fn spin_quad(x: f32, y: f32, z: f32, w: f32) -> F32x4 {
     let mut b = (x - y) + (z - w);
     let mut c = (x + y) - (z + w);
     let mut d = (x - y) - (z - w);
-    for level in 0..5 {
+    for level in (0..5u32).unroll(5) {
         let mask = 1u32 << level;
         let up = (lane() & mask) != 0;
         let oa = shfl_xor(a, mask);
