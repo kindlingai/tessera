@@ -1,15 +1,12 @@
-use crate::assign::scratch_bytes;
-use crate::cache::Cache;
-use crate::cost::Device;
+//! Cache tests and a shared Scale/Add test device.
+
 use crate::kernels::{Map, MapStage};
-use crate::{Draft, Propose, Rule, T, Term, Tree, Wants, assign, schedule, select};
-use std::sync::Arc;
-use tessera_graph::{DimName, Stage};
-use tessera_testkit::graphs::scale_add_chain;
+use crate::{Device, Draft, Propose, Rule, T, Term, Tree};
+use tessera_graph::Stage;
 
-struct TestMap;
+struct ScaleAdd;
 
-impl Propose for TestMap {
+impl Propose for ScaleAdd {
     fn at(&self, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let node = tree.node(at);
         let stage = match node.term {
@@ -25,70 +22,82 @@ impl Propose for TestMap {
     }
 }
 
-static TEST_RULE: Rule = Rule {
-    name: "test_cache_map",
-    propose: &TestMap,
+static SCALE_ADD: Rule = Rule {
+    name: "test_scale_add_map",
+    propose: &ScaleAdd,
     module: "test_rules",
 };
 
-fn test_device() -> Device {
-    Device::default().adding(&TEST_RULE)
+/// The default device plus the `Scale`/`Add` map rule.
+pub fn scale_add_device() -> Device {
+    Device::default().adding(&SCALE_ADD)
 }
 
-#[test]
-fn cache_evicts_by_steps() {
-    let g = scale_add_chain(3);
-    let dev = test_device();
-    let rows = |n| [(DimName::Rows, n)];
-    let get = |cache: &mut Cache, n| {
-        let (plan, _) = cache
-            .wanting_shared(&g, 0, Wants::ALL, &rows(n), &[], &dev)
-            .unwrap();
-        plan
-    };
-    let per_plan = get(&mut Cache::default(), 1).steps.len();
-    assert!(per_plan > 0);
+#[cfg(test)]
+mod tests {
+    use super::scale_add_device;
+    use crate::assign::scratch_bytes;
+    use crate::cache::Cache;
+    use crate::{Wants, assign, schedule, select};
+    use std::sync::Arc;
+    use tessera_graph::DimName;
+    use tessera_testkit::graphs::scale_add_chain;
 
-    // Budget holds at most two plans.
-    let mut cache = Cache::bounded(8, per_plan * 2);
-    let a = get(&mut cache, 1);
-    assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
-    assert_eq!(cache.hits, 1);
+    #[test]
+    fn cache_evicts_by_steps() {
+        let g = scale_add_chain(3);
+        let dev = scale_add_device();
+        let rows = |n| [(DimName::Rows, n)];
+        let get = |cache: &mut Cache, n| {
+            let (plan, _) = cache
+                .wanting_shared(&g, 0, Wants::ALL, &rows(n), &[], &dev)
+                .unwrap();
+            plan
+        };
+        let per_plan = get(&mut Cache::default(), 1).steps.len();
+        assert!(per_plan > 0);
 
-    let b = get(&mut cache, 2);
-    assert_eq!(cache.len(), 2);
-    assert_eq!(cache.total_steps(), per_plan * 2);
+        // Budget holds at most two plans.
+        let mut cache = Cache::bounded(8, per_plan * 2);
+        let a = get(&mut cache, 1);
+        assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
+        assert_eq!(cache.hits, 1);
 
-    // Touch rows 1 so rows 2 evicts on rows 4.
-    assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
-    let c = get(&mut cache, 4);
-    assert_eq!(cache.len(), 2);
-    assert_eq!(cache.total_steps(), per_plan * 2);
-    assert!(!Arc::ptr_eq(&b, &c));
+        let b = get(&mut cache, 2);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_steps(), per_plan * 2);
 
-    // Rows 1 stays cached. Rows 2 lowers again.
-    assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
-    assert!(!Arc::ptr_eq(&b, &get(&mut cache, 2)));
-}
+        // Touch rows 1 so rows 2 evicts on rows 4.
+        assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
+        let c = get(&mut cache, 4);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_steps(), per_plan * 2);
+        assert!(!Arc::ptr_eq(&b, &c));
 
-#[test]
-fn assign_skips_multirank_live() {
-    let g = scale_add_chain(3);
-    let dev = test_device();
-    let mut selected = select(&g, 0, &[(DimName::Rows, 4)], &dev).unwrap();
-    for (i, op) in selected.ops.iter_mut().enumerate() {
-        op.site = Some(format!("layer.{i}.op"));
-    }
-    let order = schedule(&selected);
-
-    let single = assign(&selected, &order);
-    assert!(!single.layer_live.is_empty());
-    for (_, spans) in &single.layer_live {
-        assert_eq!(spans.capacity(), spans.len());
+        // Rows 1 stays cached. Rows 2 lowers again.
+        assert!(Arc::ptr_eq(&a, &get(&mut cache, 1)));
+        assert!(!Arc::ptr_eq(&b, &get(&mut cache, 2)));
     }
 
-    selected.ranks = 6;
-    let ranked = assign(&selected, &order);
-    assert!(ranked.layer_live.is_empty());
-    assert_eq!(scratch_bytes(&selected, &order), ranked.scratch());
+    #[test]
+    fn assign_skips_multirank_live() {
+        let g = scale_add_chain(3);
+        let dev = scale_add_device();
+        let mut selected = select(&g, 0, &[(DimName::Rows, 4)], &dev).unwrap();
+        for (i, op) in selected.ops.iter_mut().enumerate() {
+            op.site = Some(format!("layer.{i}.op"));
+        }
+        let order = schedule(&selected);
+
+        let single = assign(&selected, &order);
+        assert!(!single.layer_live.is_empty());
+        for (_, spans) in &single.layer_live {
+            assert_eq!(spans.capacity(), spans.len());
+        }
+
+        selected.ranks = 6;
+        let ranked = assign(&selected, &order);
+        assert!(ranked.layer_live.is_empty());
+        assert_eq!(scratch_bytes(&selected, &order), ranked.scratch());
+    }
 }

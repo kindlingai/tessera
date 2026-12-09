@@ -1,38 +1,15 @@
 use std::sync::Arc;
-use tessera_graph::{DimName, Stage};
+use tessera_graph::DimName;
+use tessera_lower::cache_test::scale_add_device;
 use tessera_lower::kernels::{Map, MapStage};
-use tessera_lower::{Cache, Device, Draft, Propose, Rule, T, Term, Tree, Wants};
+use tessera_lower::{Cache, Wants};
 use tessera_run::{PlanSpec, wanting_batch};
 use tessera_testkit::graphs::scale_add_chain;
-
-struct TestMap;
-
-impl Propose for TestMap {
-    fn at(&self, tree: &Tree, at: T) -> Option<Vec<Draft>> {
-        let node = tree.node(at);
-        let stage = match node.term {
-            Term::Stage(Stage::Scale(s)) => MapStage::Scale(s),
-            Term::Stage(Stage::Add) => MapStage::Add,
-            _ => return None,
-        };
-        Some(vec![Draft::new(
-            Map::plain(vec![stage]),
-            node.args.iter().copied(),
-            tree.elements(at),
-        )])
-    }
-}
-
-static TEST_RULE: Rule = Rule {
-    name: "test_batch_map",
-    propose: &TestMap,
-    module: "test_rules",
-};
 
 #[test]
 fn batch_matches_serial() {
     let g = scale_add_chain(3);
-    let dev = Device::default().adding(&TEST_RULE);
+    let dev = scale_add_device();
     let spec = |r| PlanSpec {
         graph: &g,
         entry: 0,
