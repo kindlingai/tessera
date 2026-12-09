@@ -89,7 +89,7 @@ fn r2_device(
     if bf16 {
         (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
     }
-    // Bar decode, which takes the small row counts.
+    // Without this bar, decode takes small row counts.
     let mut dev = Device::default()
         .on(plat.clone())
         .with_compute(compute)
