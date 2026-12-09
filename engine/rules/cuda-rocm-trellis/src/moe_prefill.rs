@@ -59,6 +59,7 @@ tessera_registry::knob_table! {
     min_rows_per_expert = 0, knob 0..=1024;
     down_swizzle = 0, knob 0..=16;
     mx8_f16 = 0, knob 0..=1;
+    min_rows_per_expert = 8, chip "sm_120";
     min_rows_per_expert = 8, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     ordered_max_mb = 8, chip "sm_121";
@@ -106,7 +107,8 @@ fn prep_smem(mx8: bool, bm: usize) -> usize {
 
 fn pf_smem(slot: usize, mx8: bool, bm: usize, ww: usize) -> usize {
     let (nt, tile) = (bm / 8, if mx8 { 272 } else { 512 });
-    let db = mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960;
+    let wt_db = mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960;
+    let db = !(slot == 3 && mx8 && (2 * nt * tile + 2 * ww) * 4 > 32768) && wt_db;
     let k_bytes = (2 * nt * tile + (1 + usize::from(db)) * ww) * 4;
     if slot < 3 {
         let ep_bytes = nt * tile * 4 + 2 * (8 * if nt <= 2 { 1 } else { 2 }) * 132 * 4;

@@ -40,6 +40,7 @@ pub(crate) const DEC_W_BF16: u32 = 1 << 6;
 pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
 pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
 pub(crate) const DEC_DOWN_COMPACT_ONE: u32 = 1 << 9;
+pub(crate) const DEC_FIXED_MIX: u32 = 1 << 10;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
 
 tessera_device::device_module!(
@@ -53,6 +54,7 @@ tessera_registry::knob_table! {
     group_min_rows = 4, knob 2..=33;
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
+    fc1_split_k_wide = 0, knob 0..=8;
     atomic_mix = 0, knob 0..=1;
     compact_one = 1, knob 0..=1;
     chunk, knob 1..=4, unset;
@@ -63,6 +65,7 @@ tessera_registry::knob_table! {
     gen_min_blocks, knob 1..=16, unset;
     group_min_rows = 2, chip "sm_121";
     fc1_split_k = 8, chip "sm_121";
+    fc1_split_k_wide = 2, chip "sm_121";
 }
 
 /// Decode kernel defines that knobs set.
@@ -121,7 +124,25 @@ impl DecKnobs {
     }
 }
 
-fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> usize {
+pub(crate) fn eff_split_k(
+    tree: &Tree,
+    tgt: tessera_registry::Target<'_>,
+    tune: &DecodeMoeTune<'_>,
+    base_ctas: usize,
+) -> usize {
+    if base_ctas > 800
+        && tune.fc1_split_k_wide() > 0
+        && tree
+            .knobs
+            .at("picked_trellis_decode", "fc1_split_k", &tgt)
+            .is_none()
+    {
+        return tune.fc1_split_k_wide();
+    }
+    tune.fc1_split_k()
+}
+
+pub(crate) fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> usize {
     let blk_per = hidden / BLOCK;
     if blk_per <= 1 {
         return 1;
@@ -470,7 +491,7 @@ fn down_source(k: &DecDown) -> Source {
 #[launch(
     name = "picked_trellis_dec_down",
     source = down_source(self),
-    order = if (self.flags & DEC_NO_MIX) != 0 { Order::PerConfig } else { Order::Any },
+    order = if (self.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 { Order::PerConfig } else { Order::Any },
     launches = down_launches,
     load = down_load,
     needs = dtr_needs(down_smem(self)),
@@ -564,6 +585,7 @@ pub(crate) fn down_two_phase(
 
 fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
     let has_sg = (k.flags & DEC_HAS_SIGNS_OUT) != 0;
+    let fixed_mix = (k.flags & DEC_FIXED_MIX) != 0;
     let make_args = |flags: u32| {
         vec![
             step.read(0),
@@ -573,6 +595,8 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             step.read(4),
             step.read(if has_sg { 5 } else { 0 }),
             step.out(),
+            step.out_at(if fixed_mix { 1 } else { 0 }),
+            step.out_at(if fixed_mix { 2 } else { 0 }),
             Arg::count(k.total_rows),
             Arg::count(k.out_dim),
             Arg::count(k.ffn),
@@ -584,7 +608,7 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             Arg::value(&flags),
         ]
     };
-    if (k.flags & DEC_NO_MIX) != 0 {
+    if (k.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 {
         let n_ob = k.out_dim / BLOCK;
         let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
         return vec![Launch {
@@ -902,13 +926,15 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Some(m) = match_moe_chain(tree, at) else {
         return propose_plain_decode(tree, at);
     };
-    let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, m.rows));
+    let tgt = crate::plan_target(tree, m.rows);
+    let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     if m.rows > tune.max_rows() || m.total_rows >= m.pre_min {
         return None;
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
-    let split_k = pick_split_k(m.gate.k, m.gate.n, max_slots, tune.fc1_split_k());
-    let sk_ways: Vec<usize> = if tune.fc1_split_k() > 0 || split_k == 1 {
+    let knob_sk = eff_split_k(tree, tgt, &tune, (m.gate.n / BLOCK) * 2 * max_slots);
+    let split_k = pick_split_k(m.gate.k, m.gate.n, max_slots, knob_sk);
+    let sk_ways: Vec<usize> = if knob_sk > 0 || split_k == 1 {
         vec![split_k]
     } else {
         vec![1, split_k]

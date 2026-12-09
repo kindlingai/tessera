@@ -102,7 +102,7 @@ fn gen1_groups() -> usize {
 }
 
 fn is_k2_spec(bits: u32, book: u32) -> bool {
-    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4)
+    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {
@@ -349,11 +349,9 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
         (step.out(), step.out())
     };
     args.extend([part, cnt]);
-    if !t.rocm.is_some() {
-        let other_at = 2 + usize::from(t.turned) * 2;
-        let (other, bias) = epi_args(step, other_at, t.epi, t.epi != 0, false);
-        args.extend([other, bias, Arg::value(&t.epi)]);
-    }
+    let other_at = 2 + usize::from(t.turned) * 2;
+    let (other, bias) = epi_args(step, other_at, t.epi, t.epi != 0, false);
+    args.extend([other, bias, Arg::value(&t.epi)]);
     vec![Launch { args, shape }]
 }
 
