@@ -93,11 +93,13 @@ pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize
     let wide_cols = tune.prefill_wide_cols();
     let large = tune.prefill_large_rows();
     let groups = tune.prefill_min_groups();
+    let g128 = m.div_ceil(128) * (n / BLOCK);
+    let g64 = m.div_ceil(64) * (n / BLOCK);
+    let tail_lo = tune.prefill_t128_tail_min();
+    let t64_fits = tail_lo > 0 && g128 > tail_lo && g64 <= tune.prefill_t64_wave_max();
     if m <= tile32_max {
         32
-    } else if (m > wide_rows && n >= wide_cols)
-        || (m >= large && m.div_ceil(128) * (n / BLOCK) >= groups)
-    {
+    } else if !t64_fits && ((m > wide_rows && n >= wide_cols) || (m >= large && g128 >= groups)) {
         128
     } else {
         64
@@ -187,6 +189,11 @@ pub(crate) fn is_mul1_f16(book: u32) -> bool {
     book == tessera_mem::trellis::MUL1_F16_BOOK
 }
 
+/// Whether a dense trellis form may use native MXFP8 prefill.
+pub(crate) fn dense_mx8_ok(k2: u32, book: u32, mx8_f16: bool) -> bool {
+    !is_k2_form(k2, book) || (mx8_f16 && book == 3 && matches!(k2, 4 | 6 | 8))
+}
+
 fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<Draft>, String>> {
     let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
     let rule = if turned {
@@ -198,7 +205,8 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     if m >= tune.prefill_min_rows() {
         let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
         let cfg = prep_fuse::PrepCfg {
-            mx8: tree.compute_at(mm) == Compute::Bf16 && !is_k2_form(d.k2, d.book),
+            mx8: tree.compute_at(mm) == Compute::Bf16
+                && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0),
             rocm: RocmSource(None),
             prep_blk: tune.prep_min_blocks().map(|v| v as u32),
             red_blk: tune.reduce_min_blocks().map(|v| v as u32),

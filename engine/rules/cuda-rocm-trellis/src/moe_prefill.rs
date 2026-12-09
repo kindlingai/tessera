@@ -58,17 +58,20 @@ tessera_registry::knob_table! {
     bm, knob 16..=64, unset;
     min_rows_per_expert = 0, knob 0..=1024;
     down_swizzle = 0, knob 0..=16;
+    swizzle_wide_mb = 20, knob 0..=64;
     mx8_f16 = 0, knob 0..=1;
+    fused_cast = 0, knob 0..=1;
     min_rows_per_expert = 8, chip "sm_120";
     min_rows_per_expert = 8, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
-    ordered_max_mb = 8, chip "sm_121";
+    ordered_max_mb = 11, chip "sm_121";
+    fused_cast = 1, chip "sm_121";
 }
 
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
     codes
         .iter()
-        .all(|&(k2, b)| !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 4 | 6 | 8)))
+        .all(|&(k2, b)| !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 3 | 4 | 6 | 8)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,7 +110,8 @@ fn prep_smem(mx8: bool, bm: usize) -> usize {
 
 fn pf_smem(slot: usize, mx8: bool, bm: usize, ww: usize) -> usize {
     let (nt, tile) = (bm / 8, if mx8 { 272 } else { 512 });
-    let db = mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960;
+    let wt_db = mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960;
+    let db = !(slot == 3 && mx8 && (2 * nt * tile + 2 * ww) * 4 > 32768) && wt_db;
     let k_bytes = (2 * nt * tile + (1 + usize::from(db)) * ww) * 4;
     if slot < 3 {
         let ep_bytes = nt * tile * 4 + 2 * (8 * if nt <= 2 { 1 } else { 2 }) * 132 * 4;
@@ -257,7 +261,7 @@ macro_rules! pf_fast {
 
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
 
-const PF_FAST: [PfFast; 14] = pf_fast![
+const PF_FAST: [PfFast; 15] = pf_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -266,6 +270,7 @@ const PF_FAST: [PfFast; 14] = pf_fast![
     (1, 8, "k4_mul1", 2048),
     (2, 6, "k3", 1536),
     (2, 8, "k4", 2048),
+    (3, 3, "k1p5_pmul1xf", 768),
     (3, 4, "k2_pmul1xf", 1024),
     (3, 6, "k3_pmul1xf", 1536),
     (3, 8, "k4_pmul1xf", 2048),
@@ -595,13 +600,14 @@ fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
-    let (sg_slot, order) = (
+    let (sg_slot, order, has_aux) = (
         if k.b.has(PF_HAS_SIGNS_OUT) { 5 } else { 0 },
         k.b.has(PF_ORDER),
+        k.b.has(PF_ORDER) || k.b.has(PF_OUT_BF16),
     );
     let args_with = |flags: u32| {
         let opt_out = |i| {
-            if order {
+            if has_aux {
                 step.out_at(i)
             } else {
                 Arg::value(&0u64)
@@ -652,9 +658,14 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     if k.b.has(PF_HAS_SIGNS_OUT) {
         reads.push((bpe(PF_SIGNS_OUT_BF16) * k.out_dim) as f64);
     }
+    let out_bytes = if !k.b.has(PF_ORDER) && k.b.has(PF_OUT_BF16) {
+        6 * (k.b.rows / k.k_top) * k.out_dim
+    } else {
+        bpe(PF_OUT_BF16) * (k.b.rows / k.k_top) * k.out_dim
+    };
     pf_load(
         reads,
-        (bpe(PF_OUT_BF16) * (k.b.rows / k.k_top) * k.out_dim) as f64,
+        out_bytes as f64,
         across * tiles * THREADS,
         k.ffn / BLOCK,
         down_entry(k).2,
@@ -770,8 +781,22 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .lookup_at("picked_trellis_moe_prefill", "down_swizzle", &tgt)
         .is_some();
     let mut down_swizzle = if order { 0 } else { tune.down_swizzle() as u32 };
-    if !sw_set && down_swizzle == 1 && down_pre > (16 << 20) {
+    let sw_mb = if !mx8 { 16 } else { tune.swizzle_wide_mb() };
+    if !sw_set && down_swizzle == 1 && down_pre > (sw_mb << 20) {
         down_swizzle = if !mx8 { 7 } else { 4 };
+    }
+    let fc_set = tree
+        .knobs
+        .lookup_at("picked_trellis_moe_prefill", "fused_cast", &tgt)
+        .is_some();
+    let fc_active =
+        m.rows * BLOCK * 4 * (1 + usize::from(dual_ob)) * (down_swizzle as usize).max(1);
+    let fused_cast = out_bf16
+        && !order
+        && tune.fused_cast() != 0
+        && (fc_set || (down_swizzle > 0 && fc_active <= (16 << 20)));
+    if fused_cast {
+        down_flags |= PF_OUT_BF16;
     }
     let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
@@ -853,14 +878,16 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             out_len,
         ),
     ]);
-    if order {
+    if order || fused_cast {
         let down = drafts.pop().expect("down draft");
-        drafts.push(
-            down.scratch(m.total_rows * m.out_dim)
-                .counters(m.out_dim / BLOCK * m.rows),
-        );
+        let (scratch, counters) = if order {
+            (m.total_rows * m.out_dim, m.out_dim / BLOCK * m.rows)
+        } else {
+            (m.rows * m.out_dim, m.out_dim / BLOCK)
+        };
+        drafts.push(down.scratch(scratch).counters(counters));
     }
-    if out_bf16 && !order {
+    if out_bf16 && !order && !fused_cast {
         let down_idx = drafts.len() - 1;
         drafts.push(Draft::new(
             cast_kernel(tree, out_len, m.rows),

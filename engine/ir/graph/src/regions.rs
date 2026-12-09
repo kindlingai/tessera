@@ -138,6 +138,15 @@ fn place_of(g: &Graph, r: &Region, name: &str, at: NodeId) -> Option<Place> {
     None
 }
 
+/// The inside node that tap `name` of `r` names.
+pub fn tap(g: &Graph, r: &Region, name: &str) -> Result<NodeId, String> {
+    let named = r.named.as_ref().ok_or("the region has no name")?;
+    let lost = |why: &str| format!("composite `{}`: tap `{name}` {why}", named.name);
+    let p = named.taps.iter().find(|p| p.name == name);
+    let p = p.ok_or_else(|| lost("is undeclared"))?;
+    place_node(g, r, p).ok_or_else(|| lost("points outside the composite"))
+}
+
 /// A named value, read from its node.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Number {
@@ -171,7 +180,7 @@ pub fn value(g: &Graph, r: &Region, name: &str) -> Result<Number, String> {
     match &g.node(id).op {
         Op::Row(Row(stages)) => match stages[..] {
             [Stage::Scale(by)] => Ok(Number::Float(by)),
-            [Stage::Rms { eps }] => Ok(Number::Float(eps)),
+            [Stage::Rms { eps } | Stage::RmsNorm { eps }] => Ok(Number::Float(eps)),
             _ => Err(lost("points at a node without one constant")),
         },
         Op::Conv(c) => Ok(Number::Count(c.dilation.into())),

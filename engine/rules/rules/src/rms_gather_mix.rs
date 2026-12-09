@@ -366,7 +366,9 @@ fn site(tree: &Tree, at: T) -> Option<Site> {
         outputs: [_],
         values: [eps],
         counts: [],
+        taps: [],
         compute: _,
+        body: _,
     } = tessera_composites::Named::find(tree, at, &MIX)?;
     let [x, table, ids, w] = reads;
     let Term::Op(Op::Mix(axis)) = tree.node(at).term else {

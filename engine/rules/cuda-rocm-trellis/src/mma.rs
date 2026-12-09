@@ -101,8 +101,8 @@ fn gen1_groups() -> usize {
         .min(SM_SHARED / DTR_SMEM)
 }
 
-fn is_k2_spec(bits: u32, book: u32) -> bool {
-    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4)
+pub(crate) fn is_k2_spec(bits: u32, book: u32) -> bool {
+    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {
@@ -493,6 +493,7 @@ dtr_mma_kernel! {
             (128, _) if t.bits > 8 => 45_056,
             (64, false) if t.bits > 8 => 28_672,
             _ if t.bits > 8 => 40_960,
+            (128, true) if is_k2_form(t.bits, t.book) && t.bits == 4 => 43_008,
             (32, true) => 25_088,
             (32, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => 24_576,
             (32, false) => 32_768,

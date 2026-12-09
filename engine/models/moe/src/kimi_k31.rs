@@ -4,6 +4,7 @@ use tessera_models_core::shared::{
     Attend, Dense, NOPE, ROPE, Stack, Steps, TapSink, cat, layer_norm, part, rows, turn_index,
 };
 use tessera_models_core::shared::{CodedExperts, ExpertSet, Indexer, PlainExperts, Swiglu};
+use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
@@ -21,6 +22,10 @@ const INDEX_DIM: DimName = DimName::named("IndexDim");
 const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
+/// The `f_a` projection with both KDA gates.
+const KDA_AB: &str = "kda_ab";
+/// The `f_b` projection with the vector-decay gate.
+const KDA_DECAY: &str = "kda_decay";
 const L2_EPS: f32 = 1e-6;
 
 /// Token mixer kind per layer.
@@ -216,27 +221,66 @@ pub struct GatedMla {
     pub o: Linear,
 }
 
-pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
-    // Rewrite sigmoid via tanh so zero maps to zero.
-    let half = gate.scale(1.0 / beta).act(Act::Tanh).scale(0.5 * beta);
-    let g = half.add(&half.mul(&gate.scale(0.5).act(Act::Tanh)));
-    let u = if linear_beta > 0.0 {
-        up.scale(1.0 / linear_beta)
-            .act(Act::Tanh)
-            .scale(linear_beta)
-    } else {
-        up
-    };
-    g.mul(&u)
+/// The SiTU product and the inside nodes its composite marks.
+struct Situ {
+    y: Tensor,
+    g_inv: Tensor,
+    half: Tensor,
+    cap: Option<[Tensor; 2]>,
 }
 
-pub(crate) fn eval_situ<D: Dense>(
-    mlp: &Swiglu<D>,
+fn situ_parts(gate: &Tensor, up: &Tensor, beta: f32, linear_beta: f32) -> Situ {
+    // Rewrite sigmoid via tanh so zero maps to zero.
+    let g_inv = gate.scale(1.0 / beta);
+    let half = g_inv.act(Act::Tanh).scale(0.5 * beta);
+    let g = half.add(&half.mul(&gate.scale(0.5).act(Act::Tanh)));
+    let cap = (linear_beta > 0.0).then(|| {
+        let u_inv = up.scale(1.0 / linear_beta);
+        let u = u_inv.act(Act::Tanh).scale(linear_beta);
+        [u_inv, u]
+    });
+    let y = g.mul(cap.as_ref().map_or(up, |[_, u]| u));
+    Situ {
+        y,
+        g_inv,
+        half,
+        cap,
+    }
+}
+
+pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
+    situ_parts(&gate, &up, beta, linear_beta).y
+}
+
+/// The SiTU MLP, with gate and up as one composite.
+pub(crate) fn eval_situ(
+    m: &Model,
+    mlp: &Swiglu,
     h: &Tensor,
     beta: f32,
     linear_beta: f32,
 ) -> Tensor {
-    let inner = situ_join(mlp.gate.apply(h), mlp.up.apply(h), beta, linear_beta);
+    let name = if linear_beta > 0.0 {
+        "situ"
+    } else {
+        "situ_plain"
+    };
+    let ports = [
+        ("x", h),
+        ("gate", mlp.gate.stored()),
+        ("up", mlp.up.stored()),
+    ];
+    let [inner] = m.tapped(name, &ports, ["y"], || {
+        let (gate, up) = (h.matmul(&mlp.gate), h.matmul(&mlp.up));
+        let s = situ_parts(&gate, &up, beta, linear_beta);
+        let mut values = vec![("g_inv", s.g_inv), ("g_half", s.half.clone())];
+        let mut taps = vec![("gate", gate), ("up", up), ("half", s.half)];
+        if let Some([u_inv, u]) = s.cap {
+            values.extend([("u_inv", u_inv), ("u_cap", u.clone())]);
+            taps.push(("cap", u));
+        }
+        ([s.y], values, taps)
+    });
     mlp.down.apply(&inner)
 }
 
@@ -281,7 +325,13 @@ impl<E: ExpertSet> Routed for MoeOf<E> {
             .0
             .rms_norm(&self.routed_norm, c.eps)
             .matmul(&self.up_proj);
-        routed.add(&eval_situ(&self.shared, h, c.situ_beta, c.situ_linear_beta))
+        routed.add(&eval_situ(
+            m,
+            &self.shared,
+            h,
+            c.situ_beta,
+            c.situ_linear_beta,
+        ))
     }
 }
 
@@ -414,6 +464,46 @@ impl Pass<'_> {
         v.mix(cand_axis, &probs).rms_norm(out_norm, self.c.eps)
     }
 
+    /// The decay and rate gates of one KDA layer.
+    fn kda_gates(&self, w: &Kda, h: &Tensor) -> [Tensor; 2] {
+        let (m, c) = (self.m, self.c);
+        let (f_b, dt_bias, a_log) = (w.f_b.stored(), w.dt_bias.stored(), w.a_log.stored());
+        let ports = [
+            ("x", h),
+            ("f_a", w.f_a.stored()),
+            ("f_b", f_b),
+            ("dt_bias", dt_bias),
+            ("a_log", a_log),
+            ("b", w.b.stored()),
+        ];
+        m.named(KDA_AB, &ports, ["decay", "rate"], || {
+            let low = h.matmul(&w.f_a);
+            let ports = [
+                ("x", &low),
+                ("f_b", f_b),
+                ("dt_bias", dt_bias),
+                ("a_log", a_log),
+            ];
+            let [scaled] = m.tapped(KDA_DECAY, &ports, ["decay"], || {
+                let fb = low.matmul(&w.f_b).add_vector(&w.dt_bias);
+                let exp = a_log.act(Act::Exp);
+                let a_exp = exp
+                    .reshape(vec![Heads.into(), 1u64.into()])
+                    .expand(1, HeadDim)
+                    .reshape(vec![Heads * HeadDim]);
+                let scaled = fb.mul(&a_exp).act(Act::Sigmoid).scale(c.gate_lower_bound);
+                (
+                    [scaled.clone()],
+                    vec![("scale", scaled)],
+                    vec![("exp", exp)],
+                )
+            });
+            let decay = scaled.reshape(self.lead([Heads.into(), HeadDim.into()]));
+            let rate = h.matmul(&w.b).act(Act::Sigmoid);
+            ([decay, rate], vec![])
+        })
+    }
+
     fn kda(&self, l: usize, w: &Kda, h: &Tensor) -> Tensor {
         let (m, c) = (self.m, self.c);
         let step_cache = self.step.as_ref().map(|(slots, caches)| match &caches[l] {
@@ -437,32 +527,21 @@ impl Pass<'_> {
         let width = c.stack.head_dim as f32;
         let q = q.rms(L2_EPS / width);
         let k = k.rms(L2_EPS / width).scale(width.sqrt().recip());
-        let fb = h.matmul(&w.f_a).matmul(&w.f_b).add_vector(&w.dt_bias);
-        let a_exp = w
-            .a_log
-            .stored()
-            .act(Act::Exp)
-            .reshape(vec![Heads.into(), 1u64.into()])
-            .expand(1, HeadDim)
-            .reshape(vec![Heads * HeadDim]);
-        let decay = fb
-            .mul(&a_exp)
-            .act(Act::Sigmoid)
-            .scale(c.gate_lower_bound)
-            .reshape(self.lead([Heads.into(), HeadDim.into()]));
-        let rate = h.matmul(&w.b).act(Act::Sigmoid);
+        let [decay, rate] = self.kda_gates(w, h);
         let out = match step_cache {
             Some((_, state, ids)) => {
                 m.delta_rows(width.recip(), state, [&q, &k, &v], [&decay, &rate], ids)
             }
             None => m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let gate = h
-            .matmul(&w.g)
-            .reshape(self.lead([Heads.into(), HeadDim.into()]))
-            .act(Act::Sigmoid);
-        out.rms_norm(&w.o_norm, c.eps)
-            .mul(&gate)
+        let by = NormGate {
+            norm: &w.o_norm,
+            eps: c.eps,
+            act: Act::Sigmoid,
+            gate_first: true,
+        };
+        let shape = self.lead([Heads.into(), HeadDim.into()]);
+        norm_gate(m, &by, &out, &h.matmul(&w.g), shape)
             .reshape(self.lead([Heads * HeadDim]))
             .matmul(&w.o)
     }
@@ -616,7 +695,7 @@ impl Pass<'_> {
                     );
                     let [y_ffn] = match &layer.ffn {
                         FfnBlock::Dense(mlp) => m.composite(Composite::Mlp, || {
-                            [eval_situ(mlp, &x_ffn, c.situ_beta, c.situ_linear_beta)]
+                            [eval_situ(m, mlp, &x_ffn, c.situ_beta, c.situ_linear_beta)]
                         }),
                         FfnBlock::Moe(moe) => {
                             m.composite(Composite::Moe, || [moe.apply(m, c, &x_ffn)])

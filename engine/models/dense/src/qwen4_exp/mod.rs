@@ -19,6 +19,7 @@ use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, ExpertSet, NOPE, PlainExperts, Steps, Swiglu, TapSink, cat,
     hc_post, part, port, push_visual, routed_calib, rows, step_ports_vis,
 };
+use tessera_models_core::shared::{NormGate, norm_gate};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, CalibTap, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask,
@@ -49,13 +50,20 @@ impl FinalMixer {
     fn up_mix(&self, m: &Model, hn: &Tensor, down: &Tensor, lead: &[DimExpr]) -> Tensor {
         let inputs = [("down", down), ("up", self.up.stored()), ("x", hn)];
         let body = || {
-            let mix_w = down.matmul(&self.up).act(Act::Sigmoid);
-            let streams = hn
-                .mul(&mix_w)
-                .reshape(cat(lead, [HC.into(), Hidden.into()]));
-            ([streams.mean(lead.len() as u32)], Vec::new())
+            let gate = down.matmul(&self.up);
+            let mix_w = gate.act(Act::Sigmoid);
+            let gated = hn.mul(&mix_w);
+            let streams = gated.reshape(cat(lead, [HC.into(), Hidden.into()]));
+            let mix = streams.mean(lead.len() as u32);
+            let taps = vec![
+                ("gate", gate),
+                ("mix_w", mix_w),
+                ("gated", gated),
+                ("streams", streams),
+            ];
+            ([mix], Vec::new(), taps)
         };
-        let [mix] = m.named(HC_UP_MIX, &inputs, ["mix"], body);
+        let [mix] = m.tapped(HC_UP_MIX, &inputs, ["mix"], body);
         mix
     }
 
@@ -335,9 +343,13 @@ impl Pass<'_> {
             ),
             None => self.m.delta(width.recip(), [&q, &k, &v], [&decay, &rate]),
         };
-        let z = z_raw.reshape(cat(lead, val));
-        let gated = out.rms_norm(&d.norm, c.eps).mul(&z.act(c.gate_act));
-        gated
+        let by = NormGate {
+            norm: &d.norm,
+            eps: c.eps,
+            act: c.gate_act,
+            gate_first: false,
+        };
+        norm_gate(self.m, &by, &out, &z_raw, cat(lead, val))
             .reshape(cat(lead, [VALUE_HEADS * VALUE_DIM]))
             .matmul(&d.out)
     }

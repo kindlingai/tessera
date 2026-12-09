@@ -186,7 +186,9 @@ fn check_hc_down_inject(
         outputs: [down, inject],
         values: [s1_dn, s1_inj, s2_inj],
         counts: [],
+        taps: [],
         compute,
+        body: _,
     } = tessera_composites::Named::find(tree, at, &DOWN_INJECT)?;
     let hn_bf16 = form_bf16(tree.node(x).form)?;
     if !hn_bf16 && compute != Some(Compute::Bf16) {
