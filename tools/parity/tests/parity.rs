@@ -1,6 +1,7 @@
 //! Every model's tests, one folder each.
 
 mod all;
+mod bailing;
 mod deepseek;
 mod drama3;
 mod eg2;
