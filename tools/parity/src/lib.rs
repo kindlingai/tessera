@@ -128,7 +128,7 @@ pub fn wants_met() {
         }
     }
     let graphs: Vec<&Graph> = graphs.iter().collect();
-    for want in tessera_composites::WANTS.iter() {
+    for want in tessera_composites::wants() {
         let lost = tessera_composites::unmet(want, &graphs);
         assert_eq!(lost, None, "rule `{}`", want.rule);
     }
