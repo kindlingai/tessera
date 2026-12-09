@@ -242,7 +242,9 @@ fn decode_moe_selection() {
         let es = plan_entries(&p);
         assert!(es.contains(&e_f) && es.contains(&e_d));
         let blk = dims[2] / 128;
-        let sk = blk.div_ceil(blk.div_ceil(8));
+        let max_slots = (m as usize * dims[1]).min(dims[0]);
+        let wide = (dims[3] / 128) * 2 * max_slots > 800;
+        let sk = blk.div_ceil(blk.div_ceil(if wide { 2 } else { 8 }));
         assert_eq!(
             grid(&p, "picked_trellis_dec_fc1").1,
             (dims[3] / 128) * 2 * sk
