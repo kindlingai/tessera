@@ -2,12 +2,12 @@
 
 use crate::plan_target;
 use tessera_cuda_rocm_trellis::{
-    PrepCfg, TrellisMma, plan_trellis_pre, rocm_dense_pick, trellis_mma_draft,
+    PrepCfg, TrellisMma, plan_trellis_pre, rocm_dense_pick, trellis_mma_epi_draft,
 };
 use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource};
-use tessera_linear::match_epi_site;
+use tessera_linear::match_cuda_site;
 use tessera_lower::{Draft, T, Tree};
 
 const ROCM_TRELLIS: &str = include_str!("trellis.cu");
@@ -45,6 +45,7 @@ fn trellis_slice(m: usize, bits: u32, book: u32, turned: bool) -> (usize, usize,
 
 fn trellis_text(
     slice: (usize, usize, usize),
+    epi: Option<usize>,
     waves: Option<usize>,
     prep_waves: Option<usize>,
     red_waves: Option<usize>,
@@ -53,6 +54,7 @@ fn trellis_text(
         Some(("TRELLIS_PHASE", slice.0)),
         Some(("TRELLIS_BOOK", slice.1)),
         Some(("TRELLIS_BITS", slice.2)),
+        epi.map(|v| ("DTR_EPI", v)),
         waves.map(|v| ("ROCM_DTR_WAVES", v)),
         prep_waves.map(|v| ("ROCM_DTR_PREP_WAVES", v)),
         red_waves.map(|v| ("ROCM_DTR_RED_WAVES", v)),
@@ -74,16 +76,21 @@ fn dtr_ks_for(m: usize, n: usize, k: usize, narrow_m: usize, targets: [usize; 2]
 }
 
 fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_epi_site(tree, at, rocm_dense_pick) else {
-        return Dense::find(tree, at, BLOCK).and_then(|r| r.err().map(Err));
+    let Some((d, epi)) = match_cuda_site(tree, at, rocm_dense_pick) else {
+        return Dense::find_with(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     let (m, n, k, turned) = (d.m, d.n, d.k, d.turned());
-    if m < 33 && epi.mode != 0 {
+    if m < 33
+        && epi.mode != 0
+        && (tessera_device::epilogue::rot_out(epi.mode)
+            || tessera_device::epilogue::per_row_bias2(epi.mode))
+    {
         return None;
     }
     let tune = Tune::at(&tree.knobs, plan_target(tree, m));
     let rocm = RocmSource(Some(trellis_text(
         trellis_slice(m, d.bits, d.book, turned),
+        (m < 33 && epi.mode != 0).then_some((epi.mode & 15) as usize),
         tune.waves_per_eu(),
         tune.prep_waves_per_eu(),
         tune.reduce_waves_per_eu(),
@@ -109,14 +116,14 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         bits: d.bits,
         book: d.book,
         turned,
-        x_bf16: false,
-        epi: 0,
-        o_bf16: false,
-        y_bf16: false,
+        x_bf16: d.x_bf16,
+        epi: epi.mode,
+        o_bf16: epi.o_bf16,
+        y_bf16: if epi.mode == 0 { d.y_bf16 } else { epi.y_bf16 },
         rocm,
         form: d.form,
     };
-    Some(Ok(vec![trellis_mma_draft(&d, mma)]))
+    Some(Ok(vec![trellis_mma_epi_draft(&d, epi, mma)]))
 }
 
 rocm_rule!("rocm_trellis_mma", check = eval_rocm_trellis);

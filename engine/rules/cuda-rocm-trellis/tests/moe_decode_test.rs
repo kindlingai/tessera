@@ -1,11 +1,5 @@
 //! Selection and CUDA parity tests for decode trellis MoE.
 
-mod common;
-
-use common::{
-    CancelFix, MoeSpec, entries, fill_f32, first_out, has_def, live_cuda, low, moe_dev, moe_graph,
-    moe_pins, moe_spec, pack_cycled, scope_node, scoped_recipe, sm120,
-};
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -16,6 +10,10 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Platform, Shape, Source, Weight, explain};
+use tessera_rule_cases::testing::trellis::{
+    CancelFix, MoeSpec, entries, fill_f32, first_out, has_def, live_cuda, low, moe_dev, moe_graph,
+    moe_pins, moe_spec, pack_cycled, scope_node, scoped_recipe, sm120,
+};
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
 use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};
@@ -99,11 +97,10 @@ fn decode_moe_selection() {
     let k3_u = ["dec_fc1_k3_pmcgx_v3", "dec_down_s_k3_pmcgx_v3"];
     let k3_g = ["ptr_group", "dec_fc1_k3_pmcgx_v3", "dec_down_s_k3_pmcgx_v3"];
 
-    // Ungrouped rows=1: fused signs_in, fixed-order mix.
+    // Ungrouped rows=1: fused signs_in and fixed-order mix in down.
     let p1 = low(&g, 1, &dev);
     assert_eq!(plan_entries(&p1), k3_u);
-    assert_eq!(p1.steps.len(), 3);
-    assert_eq!(p1.steps[2].kernel.name(), "mix");
+    assert_eq!(p1.steps.len(), 2);
     assert_ne!(p1.order(), Order::Any);
     assert!(!explain(&g, 0, &[(Rows, 1)], &dev).unwrap().has_fallbacks());
 
@@ -118,7 +115,7 @@ fn decode_moe_selection() {
         let p = low(&g, m, &dev);
         assert_eq!(
             (plan_entries(&p), p.steps.len()),
-            (want.to_vec(), want.len() + 1),
+            (want.to_vec(), want.len()),
             "m={m}"
         );
     }
@@ -130,11 +127,12 @@ fn decode_moe_selection() {
         assert_eq!(plan_entries(&low(&g, m, &d121)), want);
     }
 
-    // BF16 outputs come from the mix, with no cast.
+    // BF16 outputs come from fused down+mix with BF16 scratch.
     let dev_bf = mk_dev(Compute::Bf16, "trellis_k3_pmcgx", true);
     let p_bf = low(&g, 1, &dev_bf);
-    assert_eq!((plan_entries(&p_bf), p_bf.steps.len()), (k3_u.to_vec(), 3));
-    let picks = p_bf.steps[1].write;
+    assert_eq!((plan_entries(&p_bf), p_bf.steps.len()), (k3_u.to_vec(), 2));
+    assert_eq!(p_bf.steps[1].write.form.name(), "bf16");
+    let picks = p_bf.steps[1].also[0];
     assert_eq!(picks.form.bytes(picks.len), 2 * 10 * 2560);
 
     // Exact compute declines fusion for all forms.
