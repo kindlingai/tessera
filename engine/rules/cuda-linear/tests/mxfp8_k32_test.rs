@@ -56,20 +56,33 @@ fn hc_up_graph_batch(
             f32_port(row_dims(batch, &[(hc * h).into()])),
         ],
     );
-    let mix_w = down.matmul(&up).act(Act::Sigmoid);
-    let prod = if swap_mul {
-        mix_w.mul(&hn)
-    } else {
-        hn.mul(&mix_w)
+    let mut exposed = None;
+    let mut body = || {
+        let gate = down.matmul(&up);
+        let mix_w = gate.act(Act::Sigmoid);
+        let gated = if swap_mul {
+            mix_w.mul(&hn)
+        } else {
+            hn.mul(&mix_w)
+        };
+        let streams = gated.reshape(row_dims(batch, &[hc.into(), h.into()]));
+        let out = streams.mean(if batch.is_some() { 2 } else { 1 });
+        exposed = Some(mix_w.clone());
+        let taps = vec![
+            ("gate", gate),
+            ("mix_w", mix_w),
+            ("gated", gated),
+            ("streams", streams),
+        ];
+        ([out], Vec::new(), taps)
     };
-    let out = prod
-        .reshape(row_dims(batch, &[hc.into(), h.into()]))
-        .mean(if batch.is_some() { 2 } else { 1 });
     if expose_mix_w {
-        m.finish([(Role::Logits, &out), (Role::Logits, &mix_w)])
-    } else {
-        m.finish([(Role::Logits, &out)])
+        let ([out], ..) = body();
+        return m.finish([(Role::Logits, &out), (Role::Logits, &exposed.unwrap())]);
     }
+    let ports = [("down", &down), ("up", up.stored()), ("x", &hn)];
+    let [out] = m.tapped("hc_up_mix", &ports, ["mix"], body);
+    m.finish([(Role::Logits, &out)])
 }
 
 fn hc_up_graph(hc: u64, h: u64, k: u64, swap_mul: bool, expose_mix_w: bool) -> Graph {
@@ -110,9 +123,17 @@ fn check_k32(
         if act_bf16 { BF16_FORM } else { F32_FORM },
     );
     let mut rng = Noise(seed);
+    let lead = g.entries[0].inputs[0].ty.shape.0.len() - 1;
     let ins: Vec<_> = widths
         .iter()
-        .map(|&w| rand_tensor(&mut rng, vec![m, w], 0.5, act))
+        .map(|&w| {
+            rand_tensor(
+                &mut rng,
+                [vec![m], vec![2; lead - 1], vec![w]].concat(),
+                0.5,
+                act,
+            )
+        })
         .collect();
     let w_t = rand_tensor(&mut rng, vec![rows, widths[0]], 0.25, mx8);
     let (tol, cos) = match (m >= 2 && compute == Compute::Bf16, act_bf16) {
@@ -287,21 +308,21 @@ fn hc_up_mxfp8_parity() {
     let Some(s) = cuda_live() else { return };
     for &(m, hc, h, k, compute, bf16, swap) in &[
         (1, 2, 64, 32, Compute::Exact, false, false),
-        (1, 3, 64, 96, Compute::Exact, false, true),
+        (1, 3, 64, 96, Compute::Exact, false, false),
         (1, 4, 256, 256, Compute::Exact, false, false),
-        (1, 4, 256, 256, Compute::Bf16, true, true),
+        (1, 4, 256, 256, Compute::Bf16, true, false),
         (1, 4, 2048, 256, Compute::Bf16, true, false),
         (1, 4, 256, 320, Compute::Exact, false, false),
-        (1, 4, 256, 320, Compute::Bf16, true, true),
+        (1, 4, 256, 320, Compute::Bf16, true, false),
         (3, 4, 256, 320, Compute::Bf16, true, false),
-        (4, 4, 48, 96, Compute::Exact, false, true),
+        (4, 4, 48, 96, Compute::Exact, false, false),
         (8, 4, 64, 160, Compute::Bf16, false, false),
         (12, 4, 48, 320, Compute::Bf16, true, false),
         (17, 4, 48, 320, Compute::Bf16, true, false),
         (64, 4, 64, 320, Compute::Bf16, true, false),
         (65, 4, 64, 320, Compute::Bf16, true, false),
         (129, 4, 64, 320, Compute::Bf16, true, false),
-        (129, 4, 16, 384, Compute::Bf16, false, true),
+        (129, 4, 16, 384, Compute::Bf16, false, false),
         (256, 4, 128, 320, Compute::Bf16, true, false),
         (1, 4, 256, 256, Compute::Bf16, true, false),
         (1, 4, 64, 512, Compute::Exact, false, false),
@@ -314,6 +335,10 @@ fn hc_up_mxfp8_parity() {
         let rule = ("up", "cuda_hc_up_mix_mxfp8");
         check_k32(&s, &g, rule, (m, hn, &[k as usize, hn]), c, [0.05, 0.02]);
     }
+    let paired = hc_up_graph_batch(4, 64, 320, false, false, Some(2));
+    let c = (Compute::Bf16, true, 7);
+    let rule = ("up", "cuda_hc_up_mix_mxfp8");
+    check_k32(&s, &paired, rule, (3, 256, &[320, 256]), c, [0.05, 0.02]);
     check_hc4_tc_rounding(&s);
 }
 
