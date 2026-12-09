@@ -24,5 +24,6 @@ mod qwen3_asr;
 mod qwen3_vl;
 mod qwen4_dense;
 mod qwen4_moe;
+mod silero_vad;
 mod smollm2;
 mod tagger;
