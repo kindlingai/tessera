@@ -400,7 +400,8 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
         .iter()
         .position(|&b| b == book)
         .expect("gen book");
-    PGEN[usize::from(t.ks > 1)][pre_nt(t.tile).ilog2() as usize - 2][k2 as usize / 2 - 2][at]
+    let si = usize::from(t.ks > 1) + 2 * usize::from(t.ks <= 1 && t.rot_out);
+    PGEN[si][pre_nt(t.tile).ilog2() as usize - 2][k2 as usize / 2 - 2][at]
 }
 
 /// Rows of one prefill tile thread group.
@@ -434,7 +435,11 @@ macro_rules! pgen_names {
     };
 }
 
-const PGEN: [[[[&str; 4]; 3]; 3]; 2] = [pgen_names!(""; 4, 8, 16), pgen_names!("s"; 4, 8, 16)];
+const PGEN: [[[[&str; 4]; 3]; 3]; 3] = [
+    pgen_names!(""; 4, 8, 16),
+    pgen_names!("s"; 4, 8, 16),
+    pgen_names!("r"; 4, 8, 16),
+];
 
 /// The books of `PGEN`'s last index.
 const PGEN_BOOKS: [u32; 4] = [0, 1, 2, 4];
@@ -475,6 +480,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
             ("PRE_ONLY_K2", bits as usize),
         ]);
         defs.extend((t.ks > 1).then_some(("PRE_ONLY_SPLIT", 1)));
+        defs.extend((t.ks <= 1 && t.rot_out).then_some(("PRE_ONLY_ROT", 1)));
         defs.extend(k2.then_some(("PRE_ONLY_K2_GEN", 1)));
         let k2_t = t.ks == 1;
         defs.extend(k2_t.then_some(("PRE_ONLY_TURNED", usize::from(t.turned))));
@@ -490,8 +496,11 @@ dtr_mma_kernel! {
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
-            (128, _) if t.bits > 8 => 45_056,
+            (128, true) if t.bits > 8 => 34_832,
+            (128, false) if t.bits > 8 => 45_056,
+            (64, true) if t.bits > 8 => 20_736,
             (64, false) if t.bits > 8 => 28_672,
+            (_, true) if t.bits > 8 => 33_280,
             _ if t.bits > 8 => 40_960,
             (128, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
                 (8704 + 2 * 256 * t.bits as usize) * 4
