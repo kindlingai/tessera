@@ -333,6 +333,58 @@ static inline void mla_load_int4(
     }
 }
 
+template <uint FMT>
+static inline half4 mla_load4_as(device const uchar *base, ulong off, half4) {
+    return kv_load4_h4<FMT>(base, off);
+}
+
+template <uint FMT>
+static inline float4 mla_load4_as(device const uchar *base, ulong off, float4) {
+    return kv_load4_f32<FMT>(base, off);
+}
+
+#if __METAL_VERSION__ >= 310
+template <uint FMT>
+static inline bfloat4 mla_load4_as(device const uchar *base, ulong off, bfloat4) {
+    if constexpr (FMT == KV_BF16) {
+        return *(device const bfloat4 *)(base + (off << 1u));
+    } else {
+        return bfloat4(kv_load4_f32<FMT>(base, off));
+    }
+}
+#endif
+
+template <uint KV_FMT, typename T, typename T4, uint D, uint STRIDE, uint STEP>
+static inline void mla_stage_kv(
+    thread const MlaCtx &c,
+    thread const MlaRange &r,
+    uint p0,
+    uint kr,
+    uint kt,
+    threadgroup T *kv_s,
+    threadgroup uint *valid_s) {
+    constexpr uint Q4S = D >> 2u;
+    uint j_id = mla_pick_id(c.ids, r.row, c.picks, r.from_list, r.from, r.to, p0 + kr, r.p_end);
+    if (kt == 0u) valid_s[kr] = (j_id != 0xFFFFFFFFu) ? 1u : 0u;
+    if (j_id != 0xFFFFFFFFu) {
+        uint kv_row = kv_kept_row(
+            r.slot, j_id, r.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
+        if constexpr (KV_FMT == KV_INT4) {
+            mla_load_int4<T4, D, STRIDE, STEP>(c.kv_buf, kv_row, kr, kt, (threadgroup T4 *)kv_s);
+        } else {
+            ulong kv_base = ulong(kv_row) * D;
+            for (uint q4 = kt; q4 < Q4S; q4 += STEP) {
+                *(threadgroup T4 *)(kv_s + kr * STRIDE + q4 * 4u) =
+                    mla_load4_as<KV_FMT>(c.kv_buf, kv_base + q4 * 4u, T4(0));
+            }
+        }
+    } else {
+        for (uint q4 = kt; q4 < Q4S; q4 += STEP) {
+            *(threadgroup T4 *)(kv_s + kr * STRIDE + q4 * 4u) = T4(0);
+        }
+    }
+}
+
 // Grouped-Q MMA MLA kernel.
 template <uint KV_FMT, uint D, uint OUT_W, uint BK, typename T, typename T4, typename Mat8>
 static inline void mla_mma_body(
@@ -416,37 +468,10 @@ static inline void mla_mma_body(
 
     uint kr = (BK == 16u) ? simd : (tid >> 6u);
     uint kt = (BK == 16u) ? lane : (tid & 63u);
-    uint kstep = (BK == 16u) ? 32u : 64u;
+    constexpr uint KSTEP = (BK == 16u) ? 32u : 64u;
     uint col_base = dg * (NT * 8u);
     for (uint p0 = r.p_begin; p0 < r.p_end; p0 += BK) {
-        uint j_id =
-            mla_pick_id(c.ids, r.row, c.picks, r.from_list, r.from, r.to, p0 + kr, r.p_end);
-        if (kt == 0u) {
-            sm.valid_s[kr] = (j_id != 0xFFFFFFFFu) ? 1u : 0u;
-        }
-        if (j_id != 0xFFFFFFFFu) {
-            uint kv_row = kv_kept_row(
-                r.slot, j_id, r.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
-            if constexpr (KV_FMT == KV_INT4) {
-                mla_load_int4<T4, D, STRIDE, 32u>(
-                    c.kv_buf, kv_row, kr, kt, (threadgroup T4 *)sm.kv_s);
-            } else {
-                ulong kv_base = ulong(kv_row) * D;
-                for (uint q4 = kt; q4 < Q4S; q4 += kstep) {
-                    if constexpr (BK == 16u) {
-                        *(threadgroup T4 *)(sm.kv_s + kr * STRIDE + q4 * 4u) =
-                            kv_load4_h4<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
-                    } else {
-                        *(threadgroup T4 *)(sm.kv_s + kr * STRIDE + q4 * 4u) =
-                            kv_load4_f32<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
-                    }
-                }
-            }
-        } else {
-            for (uint q4 = kt; q4 < Q4S; q4 += kstep) {
-                *(threadgroup T4 *)(sm.kv_s + kr * STRIDE + q4 * 4u) = T4(0);
-            }
-        }
+        mla_stage_kv<KV_FMT, T, T4, D, STRIDE, KSTEP>(c, r, p0, kr, kt, sm.kv_s, sm.valid_s);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -809,15 +834,6 @@ using MlaDevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
 using MlaTgB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
 using MlaTgF = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
 
-template <uint FMT>
-static inline bfloat4 mla_load4_bf4(device const uchar *base, ulong elem_off) {
-    if constexpr (FMT == KV_BF16) {
-        return *(device const bfloat4 *)(base + (elem_off << 1u));
-    } else {
-        return bfloat4(kv_load4_f32<FMT>(base, elem_off));
-    }
-}
-
 template <uint GH, uint BK, uint STRIDE>
 struct MlaTxSmem {
     bfloat kv_s[BK * STRIDE];
@@ -833,7 +849,7 @@ static inline void mla_tx_body(
     uint3 tg,
     uint tid,
     threadgroup MlaTxSmem<GH, BK, D + 8u> &sm) {
-    constexpr uint NTH = SGS * 32u, OUT_W = 512u, STRIDE = D + 8u, Q4S = D >> 2u;
+    constexpr uint NTH = SGS * 32u, OUT_W = 512u, STRIDE = D + 8u;
     MlaRange r;
     r.kept_mode = c.flags & 3u;
     r.from_list = (c.flags >> 2u) & 1u;
@@ -892,25 +908,8 @@ static inline void mla_tx_body(
     uint kr = tid / LPR, kt = tid - kr * LPR;
     float qscale = c.scale * MLA_LOG2E;
     for (uint p0 = r.p_begin; p0 < r.p_end; p0 += BK) {
-        uint j_id = mla_pick_id(c.ids, r.row, c.picks, r.from_list, r.from, r.to, p0 + kr, r.p_end);
-        if (kt == 0u) sm.valid_s[kr] = (j_id != 0xFFFFFFFFu) ? 1u : 0u;
-        if (j_id != 0xFFFFFFFFu) {
-            uint kv_row = kv_kept_row(r.slot, j_id, r.kept_mode, c.kept_param, c.page_shift, c.page_mask, c.page_table);
-            if constexpr (KV_FMT == KV_INT4) {
-                mla_load_int4<bfloat4, D, STRIDE, LPR>(
-                    c.kv_buf, kv_row, kr, kt, (threadgroup bfloat4 *)sm.kv_s);
-            } else {
-                ulong kv_base = ulong(kv_row) * D;
-                for (uint q4 = kt; q4 < Q4S; q4 += LPR) {
-                    *(threadgroup bfloat4 *)(sm.kv_s + kr * STRIDE + q4 * 4u) =
-                        mla_load4_bf4<KV_FMT>(c.kv_buf, kv_base + q4 * 4u);
-                }
-            }
-        } else {
-            for (uint q4 = kt; q4 < Q4S; q4 += LPR) {
-                *(threadgroup bfloat4 *)(sm.kv_s + kr * STRIDE + q4 * 4u) = bfloat4(0.0bf);
-            }
-        }
+        mla_stage_kv<KV_FMT, bfloat, bfloat4, D, STRIDE, LPR>(
+            c, r, p0, kr, kt, sm.kv_s, sm.valid_s);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (r.q_fmt == KV_BF16) { qk_op.run(tqb, tk, ts); } else { qk_op.run(tqf, tk, ts); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
