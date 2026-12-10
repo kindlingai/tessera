@@ -24,6 +24,9 @@ const WAIT: u64 = 60;
 /// How long the saved state may lag a ready answer.
 const LAG: Duration = Duration::from_secs(5);
 
+/// Polls of one error at unchanged bytes before failing.
+const STUCK: u32 = 10;
+
 /// The priority of tesserax requests.
 const PRIORITY: i32 = 10;
 
@@ -249,16 +252,21 @@ pub(crate) fn find_entry(
         (0, _) => fail("no entry: add one to its catalog.yaml".into()),
         (1, 1) if pinned(revision) => Ok((hits[0].name.clone(), Some(hits[0].revision.clone()))),
         _ => fail(format!(
-            "no entry at {revision}, it has {}",
+            "no entry at {revision}, it has {}: pin the recipe to the catalog's \
+             revision, or set the catalog entry's revision to {revision}",
             revisions.join(", ")
         )),
     }
 }
 
-/// A request name for catalog model `model`.
-pub(crate) fn request_name(model: &str) -> String {
+/// A request name per catalog model and expert selection.
+pub(crate) fn request_name(model: &str, width: Option<u32>, manifest: Option<&str>) -> String {
+    let pick = match manifest {
+        Some(manifest) => manifest.to_string(),
+        None => format!("k{}", width.unwrap_or(WIDTH)),
+    };
     let mut name = String::from("tessera-");
-    for c in model.chars() {
+    for c in format!("{model}-{pick}").chars() {
         let keep = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
         name.push(if keep { c } else { '_' });
     }
@@ -498,10 +506,11 @@ impl Job<'_> {
         let mut st = self.client.put(&self.name, &self.body())?;
         let label = format!("model-loader {}: {what}", self.model);
         let step = self.progress.step(label, Unit::Bytes, Some(st.bytes_total));
-        while st.state != "ready" && st.state != "invalid" {
+        let mut stuck = 0;
+        while st.state != "ready" && st.state != "invalid" && stuck < STUCK {
             step.set_total(st.bytes_total);
             step.set(st.bytes_done);
-            if !st.error.is_empty() {
+            if !st.error.is_empty() && stuck == 0 {
                 note!(
                     self.progress,
                     "tesserax: model-loader {}: {}",
@@ -509,15 +518,23 @@ impl Job<'_> {
                     st.error
                 );
             }
+            let seen = (st.error.clone(), st.bytes_done);
             st = self.client.wait(&self.name, WAIT)?;
+            // A new error or new bytes restarts the count.
+            let same = !st.error.is_empty() && (st.error.clone(), st.bytes_done) == seen;
+            stuck = if same { stuck + 1 } else { 0 };
         }
         step.finish();
-        if st.state == "invalid" {
-            let why = format!("request {} is invalid: {}", self.name, st.error);
-            return Err(Error::Http(format!("model-loader {}", self.model), why));
-        }
-        self.revision = Some(st.revision.clone());
-        Ok(st)
+        let why = match st.state.as_str() {
+            "ready" => {
+                self.revision = Some(st.revision.clone());
+                return Ok(st);
+            }
+            "invalid" => "is invalid".to_string(),
+            _ => format!("is stuck after {STUCK} polls"),
+        };
+        let why = format!("request {} {why}: {}", self.name, st.error);
+        Err(Error::Http(format!("model-loader {}", self.model), why))
     }
 }
 
@@ -538,7 +555,7 @@ pub(crate) fn snapshot(
     let mut job = Job {
         client,
         progress,
-        name: request_name(&model),
+        name: request_name(&model, width, manifest),
         model: model.clone(),
         revision: ask_rev,
         include: FIRST.iter().map(|s| s.to_string()).collect(),

@@ -239,11 +239,13 @@ fn catalog_entries() {
     );
     assert!(find_entry(&one, ("org/other", COMMIT), None).is_err());
     assert!(find_entry(&one, ("org/other", "main"), Some("m")).is_ok());
-    assert!(find_entry(&one, ("org/m", "dev"), None).is_err());
+    let err = find_entry(&one, ("org/m", "dev"), None).unwrap_err();
+    assert!(err.to_string().contains("pin the recipe"), "{err}");
     let two = [entry("m", "main"), entry("m", COMMIT)];
     let hit = find_entry(&two, ("org/m", COMMIT), None).unwrap();
     assert_eq!(hit.1.as_deref(), Some(COMMIT));
-    assert_eq!(request_name("org/d x"), "tessera-org_d_x");
+    assert_eq!(request_name("org/d x", None, None), "tessera-org_d_x-k3");
+    assert_eq!(request_name("m", Some(2), Some("a b")), "tessera-m-a_b");
 }
 
 #[test]
@@ -256,6 +258,8 @@ fn errors_name_cause() {
     };
     let (bad, _) = mock("invalid", &files, None, "invalid");
     assert!(fail(&bad, COMMIT).contains("is invalid: bad"));
+    let (stuck, _) = mock("stuck", &files, None, "fetching");
+    assert!(fail(&stuck, COMMIT).contains("tessera-m-k3 is stuck after 10 polls: bad"));
     let (loader, _) = mock("pins", &files, None, "ready");
     assert!(fail(&loader, &"f".repeat(40)).contains("the recipe pins"));
     let down = ModelLoader {
