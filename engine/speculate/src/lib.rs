@@ -33,8 +33,8 @@ pub mod dfly_host {
         At, Host, Launched, Packed, Prefill, Res, Round, RoundEnd, Slot, SlotDraft,
     };
     pub use crate::batch_dual::{
-        DualCfg, PackedSlice, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages,
-        run_prefill_taps, taps_slice,
+        DualCfg, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages, run_prefill_taps,
+        taps_slice,
     };
     pub use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 }
