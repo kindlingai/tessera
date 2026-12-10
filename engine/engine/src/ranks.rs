@@ -268,7 +268,7 @@ impl Engine {
         }
         match self.heard(mine)? {
             Heard::Launch(told) => Ok(Some(told)),
-            // Only `heed` takes tunes.
+            // Tunes go through `heed`.
             Heard::Tune(_) => Err(Error::Wire),
         }
     }
