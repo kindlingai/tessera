@@ -665,6 +665,7 @@ fn kernel_identity_uncached(k: &dyn Kernel) -> (Arc<str>, u64, bool) {
             (id.0, id.1, false)
         }
         Source::Made(body) => (Arc::from(body.entry.as_str()), source.hash(), true),
+        Source::Prebuilt { entry, .. } => (Arc::from(entry.as_str()), source.hash(), false),
     }
 }
 
@@ -673,5 +674,6 @@ fn kernel_entry(k: &dyn Kernel) -> Arc<str> {
     match k.source() {
         Source::Fixed { entry, .. } => Arc::from(entry),
         Source::Made(body) => Arc::from(body.entry),
+        Source::Prebuilt { entry, .. } => Arc::from(entry),
     }
 }

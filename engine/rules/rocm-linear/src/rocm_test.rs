@@ -743,7 +743,7 @@ fn rocm_gpu_parity() {
 pub(crate) fn fixed_rocm(src: Source) -> (&'static str, &'static str) {
     match src {
         Source::Fixed { entry, text } => (entry, text[Backend::Rocm]),
-        Source::Made(_) => panic!("expected fixed ROCm source"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("expected fixed ROCm source"),
     }
 }
 
@@ -759,7 +759,7 @@ pub(crate) fn knobbed(mut dev: Device, specs: &[&str]) -> Device {
 fn has_define(plan: &Plan, define: &str) -> bool {
     plan.steps.iter().any(|s| match s.kernel.source() {
         Source::Fixed { text, .. } => text[Backend::Rocm].starts_with(define),
-        Source::Made(_) => false,
+        Source::Made(_) | Source::Prebuilt { .. } => false,
     })
 }
 
@@ -840,7 +840,7 @@ fn rocm_launch_bounds_knobs() {
                 && t.contains("#define ROCM_DTR_PREP_WAVES 4\n")
                 && t.contains("#define ROCM_DTR_RED_WAVES 4\n")
         }
-        Source::Made(_) => false,
+        Source::Made(_) | Source::Prebuilt { .. } => false,
     }));
 
     // rocm_picked_trellis decode split-K and prefill prep defines.

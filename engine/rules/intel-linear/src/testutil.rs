@@ -616,7 +616,7 @@ fn attn_device(kpf: u64) -> Device {
 fn attn_text(step: &tessera_lower::Step) -> &'static str {
     match step.kernel.source() {
         Source::Fixed { text, .. } => text[Backend::Intel],
-        Source::Made(_) => panic!("intel_attn ships hand-written text"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("intel_attn ships hand-written text"),
     }
 }
 

@@ -200,6 +200,7 @@ fn cache_key_hash() {
                     Ok(count)
                 },
                 |_, _| unreachable!(),
+                |_, _| unreachable!(),
             )
             .unwrap()
             .kernel
@@ -222,6 +223,7 @@ fn cache_key_hash() {
                 mb += 1;
                 Ok(mb)
             },
+            |_, _| unreachable!(),
         )
         .unwrap()
         .kernel

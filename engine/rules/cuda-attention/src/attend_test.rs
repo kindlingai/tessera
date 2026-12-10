@@ -41,7 +41,7 @@ fn draft_out(t: &Tree, f: Check) -> Vec<Draft> {
 fn draft_cuda_text(d: &Draft) -> &'static str {
     match d.kernel.source() {
         Source::Fixed { text, .. } => text[Backend::Cuda],
-        Source::Made(_) => "",
+        Source::Made(_) | Source::Prebuilt { .. } => "",
     }
 }
 

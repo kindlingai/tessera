@@ -98,7 +98,7 @@ fn make_inputs(at: &[(u32, u32)], c: &Case, rng: &mut Noise) -> Vec<Tensor> {
 fn cuda_entry(src: Source) -> &'static str {
     match src {
         Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => panic!("expected fixed cuda entry"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("expected fixed cuda entry"),
     }
 }
 

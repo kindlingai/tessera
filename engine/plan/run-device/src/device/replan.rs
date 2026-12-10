@@ -706,8 +706,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     }
                 };
             let made = |s: &str, e: &str| -> Result<_, Error> { Ok(ctx.compile(s, e)?) };
+            let prebuilt = |path: &std::path::Path, entry: &str| -> Result<_, Error> {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| D::error(format!("read {}: {e}", path.display())))?;
+                Ok(ctx.load_image(&bytes, entry)?)
+            };
             // Generated and `pdl` kernels wait on `griddepcontrol`.
-            let got = self.compiled.get(step, D::BACKEND, fixed, made)?;
+            let got = self.compiled.get(step, D::BACKEND, fixed, made, prebuilt)?;
             kernels.push(got.kernel);
             waits.push(got.waits);
             ids.push(got.id);
@@ -779,7 +784,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if at.is_none() {
                 self.entries.push((entry.to_string(), i));
             }
-            if variants.insert((source.hash(), kernels::group(step))) {
+            if !matches!(source, tessera_lower::Source::Prebuilt { .. })
+                && variants.insert((source.hash(), kernels::group(step)))
+            {
                 files.know(entry, &overrides::text(step, D::BACKEND));
             }
         }

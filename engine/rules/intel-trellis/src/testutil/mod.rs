@@ -55,7 +55,9 @@ pub fn b70_preset() -> Platform {
 pub fn intel_src(src: &tessera_lower::Source) -> &'static str {
     match src {
         tessera_lower::Source::Fixed { text, .. } => text[tessera_lower::Backend::Intel],
-        tessera_lower::Source::Made(_) => panic!("expected fixed OpenCL source"),
+        tessera_lower::Source::Made(_) | tessera_lower::Source::Prebuilt { .. } => {
+            panic!("expected fixed OpenCL source")
+        }
     }
 }
 

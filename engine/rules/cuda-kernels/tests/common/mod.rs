@@ -154,7 +154,7 @@ pub fn sig_gate(heads: u64, width: u64, eps: f32, max_rows: u64) -> Graph {
 pub fn step_entry(step: &Step) -> &'static str {
     match step.kernel.source() {
         Source::Fixed { entry, .. } => entry,
-        Source::Made(_) => panic!("expected fixed source"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("expected fixed source"),
     }
 }
 
@@ -162,7 +162,7 @@ pub fn step_entry(step: &Step) -> &'static str {
 pub fn step_text_for(step: &Step, backend: Backend) -> &'static str {
     match step.kernel.source() {
         Source::Fixed { text, .. } => text[backend],
-        Source::Made(_) => "",
+        Source::Made(_) | Source::Prebuilt { .. } => "",
     }
 }
 

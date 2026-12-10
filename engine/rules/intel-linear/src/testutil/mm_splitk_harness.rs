@@ -72,7 +72,7 @@ fn steps(plan: &Plan) -> Vec<Step> {
 fn text_of(step: &tessera_lower::Step) -> String {
     match step.kernel.source() {
         Source::Fixed { text, .. } => text[Backend::Intel].to_string(),
-        Source::Made(_) => panic!("intel_mm ships fixed text"),
+        Source::Made(_) | Source::Prebuilt { .. } => panic!("intel_mm ships fixed text"),
     }
 }
 

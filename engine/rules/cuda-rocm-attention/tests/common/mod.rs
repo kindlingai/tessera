@@ -429,7 +429,7 @@ pub fn compare(
 pub fn fixed_src(src: Source, be: Backend) -> &'static str {
     match src {
         Source::Fixed { text, .. } => text[be],
-        Source::Made(_) => "",
+        Source::Made(_) | Source::Prebuilt { .. } => "",
     }
 }
 
