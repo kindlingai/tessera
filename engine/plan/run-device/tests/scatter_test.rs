@@ -36,7 +36,7 @@ fn scatter_wide_parity() {
             [0u32, 0, 1, 1, 2, 2],
         ),
         ("paged16", 1, 6, [0; 6], [0, 1, 2, 3, 4, 5]),
-        // The first of repeated filler rows keeps its row.
+        // The last of repeated rows keeps the row.
         ("dense", 2, 2, [0, 1, 0, 1, 1, 1], [0, 0, 1, 1, 1, 1]),
         ("paged16", 1, 4, [0; 6], [0, 1, 2, 3, 3, 3]),
     ];

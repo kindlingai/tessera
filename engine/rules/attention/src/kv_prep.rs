@@ -42,6 +42,15 @@ pub(crate) fn rope_angle(pos: u32, pair: u32, width: u32, turned: u32, theta: f3
     if pair < turned { phase } else { 0.0 }
 }
 
+/// Whether the next row writes the same kept row.
+#[kernel]
+fn repeats_next(slots: Buf<U32>, positions: Buf<U32>, row: u32, rows: u32) -> bool {
+    let next = row + 1u32;
+    next < rows
+        && slots[next as u64] == slots[row as u64]
+        && positions[next as u64] == positions[row as u64]
+}
+
 /// RMS-norms `0..latent`, rotates `latent..latent+rope`, scatters into kept.
 #[kernel]
 fn kv_scatter(
@@ -69,17 +78,13 @@ fn kv_scatter(
     #[build] out_form: &'static dyn Stored,
 ) {
     let row = if lanes != 0 { gid() / lanes } else { gid() };
-    if row >= rows {
+    if row >= rows || repeats_next(slots, positions, row, rows) {
         return;
     }
     let width = latent + rope;
     let in_at = row as u64 * width as u64;
     let slot = slots[row as u64];
     let pos = positions[row as u64];
-    // Only the first of repeated filler rows writes.
-    if row > 0u32 && slots[(row - 1u32) as u64] == slot && positions[(row - 1u32) as u64] == pos {
-        return;
-    }
     let out_at = kept_row(slot, pos) as u64 * width as u64;
     if lanes != 0 {
         let l = lane();
@@ -224,17 +229,13 @@ fn kv_scatter_int4(
     #[build] w_form: &'static dyn Stored,
 ) {
     let row = gid() / lanes;
-    if row >= rows {
+    if row >= rows || repeats_next(slots, positions, row, rows) {
         return;
     }
     let l = lane();
     let in_at = row as u64 * 576u64;
     let slot = slots[row as u64];
     let pos = positions[row as u64];
-    // Only the first of repeated filler rows writes.
-    if row > 0u32 && slots[(row - 1u32) as u64] == slot && positions[(row - 1u32) as u64] == pos {
-        return;
-    }
     let dst_row = kept_row(slot, pos) as u64 * 416u64;
     let mut vals = [0.0f32; 16];
     let mut acc = 0.0f32;

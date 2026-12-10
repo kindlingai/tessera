@@ -38,10 +38,10 @@ fn scatter(
         } else {
             gid() % quads
         };
-        // Only the first of repeated filler rows writes.
-        if r > 0u32
-            && slots[(r - 1u32) as u64] == slots[r as u64]
-            && positions[(r - 1u32) as u64] == positions[r as u64]
+        // Only the last of repeated rows writes.
+        if r + 1u32 < rows
+            && slots[(r + 1u32) as u64] == slots[r as u64]
+            && positions[(r + 1u32) as u64] == positions[r as u64]
         {
             return;
         }
@@ -55,10 +55,10 @@ fn scatter(
         }
         let r = gid() / width;
         let j = gid() % width;
-        // Only the first of repeated filler rows writes.
-        if r > 0u32
-            && slots[(r - 1u32) as u64] == slots[r as u64]
-            && positions[(r - 1u32) as u64] == positions[r as u64]
+        // Only the last of repeated rows writes.
+        if r + 1u32 < rows
+            && slots[(r + 1u32) as u64] == slots[r as u64]
+            && positions[(r + 1u32) as u64] == positions[r as u64]
         {
             return;
         }
@@ -86,10 +86,10 @@ fn scatter_int4(
     }
     let r = gid() / groups;
     let g = gid() % groups;
-    // Only the first of repeated filler rows writes.
-    if r > 0u32
-        && slots[(r - 1u32) as u64] == slots[r as u64]
-        && positions[(r - 1u32) as u64] == positions[r as u64]
+    // Only the last of repeated rows writes.
+    if r + 1u32 < rows
+        && slots[(r + 1u32) as u64] == slots[r as u64]
+        && positions[(r + 1u32) as u64] == positions[r as u64]
     {
         return;
     }
@@ -169,10 +169,10 @@ fn scatter_nvfp4(
     }
     let r = gid() / groups;
     let g = gid() % groups;
-    // Only the first of repeated filler rows writes.
-    if r > 0u32
-        && slots[(r - 1u32) as u64] == slots[r as u64]
-        && positions[(r - 1u32) as u64] == positions[r as u64]
+    // Only the last of repeated rows writes.
+    if r + 1u32 < rows
+        && slots[(r + 1u32) as u64] == slots[r as u64]
+        && positions[(r + 1u32) as u64] == positions[r as u64]
     {
         return;
     }

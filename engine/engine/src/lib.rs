@@ -832,14 +832,14 @@ impl Engine {
             0
         };
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
-        // Padded launches keep order, so copies follow their row.
+        // Padded launches keep order, so copies stay adjacent.
         let order = if chunks > 0 && filled == rows.len() && ranks::order_free(graph, entry, wants)
         {
             ranks::zigzag_order(filled, chunks, self.device.division().ranks(), page)
         } else {
             None
         };
-        // The last row fills out. Copies skip its kept row.
+        // The last row fills out. Its last copy writes.
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data = match &order {

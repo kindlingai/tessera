@@ -97,10 +97,6 @@ impl Held {
                 let msg = format!("row {r} at slot {s}, position {p} is outside the kept rows");
                 return Err(Error::Mismatch(msg));
             }
-            // Only the first of repeated filler rows writes.
-            if r > 0 && (slots[r - 1], positions[r - 1]) == (s, p) {
-                continue;
-            }
             all[(s * len + p) * row_bytes..][..row_bytes].copy_from_slice(row);
             written[s * len + p] = true;
         }

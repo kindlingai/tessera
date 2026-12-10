@@ -81,10 +81,10 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     let tok = hr / total_heads;
     let slot_h = hr % total_heads;
     let pos_u = positions[tok as u64];
-    // Only the first of repeated filler rows writes cache.
-    let dup = tok > 0u32
-        && slots[(tok - 1u32) as u64] == slots[tok as u64]
-        && positions[(tok - 1u32) as u64] == pos_u;
+    // Only the last of repeated rows writes cache.
+    let dup = tok + 1u32 < head_rows / total_heads
+        && slots[(tok + 1u32) as u64] == slots[tok as u64]
+        && positions[(tok + 1u32) as u64] == pos_u;
     let l = lane();
     let col = l * WIDE;
     let col2 = col + lanes * WIDE;
