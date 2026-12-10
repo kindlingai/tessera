@@ -285,12 +285,8 @@ fn delta_dec_parity() {
         let st = dims[0] * dims[3];
         for (dr, sr) in [(0, 0), (1, 2)] {
             let (g, w) = (got_o.floats().unwrap(), want_v.floats().unwrap());
-            check_slice(
-                &g[sr * st..(sr + 1) * st],
-                &w[dr * st..(dr + 1) * st],
-                lim,
-                "oor",
-            );
+            let (g, w) = (&g[sr * st..(sr + 1) * st], &w[dr * st..(dr + 1) * st]);
+            check_slice(g, w, lim, "oor");
         }
 
         // Pre-dot Q scaling avoids overflow and handles u32::MAX pos.

@@ -11,7 +11,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kv::Move;
 use tessera_lower::{
     Arg, Cache, Compute, Device, Extent, Pins, Settings,
-    form::{BF16_FORM, F32_FORM},
+    form::{BF16_FORM, F32_FORM, Load},
     kept, lower,
 };
 use tessera_run::{Backed, HostPool, open};
@@ -48,10 +48,15 @@ fn noise_feeds(slots: Vec<u32>, pos: Vec<u32>, ctx: usize, seed: &mut u64) -> [T
     common::pack_feeds(qkv, ids, slots, pos, 32)
 }
 
+fn exact_dev(settings: &Settings, kv: &'static dyn Load) -> Device {
+    let pins = Pins::all(F32_FORM).kept(kv);
+    Device::guess(settings)
+        .pinned(pins)
+        .with_compute(Compute::Exact)
+}
+
 fn exact_dev_min1(settings: &tessera_lower::Settings) -> Device {
-    let mut dev = Device::guess(settings)
-        .pinned(Pins::all(F32_FORM))
-        .with_compute(Compute::Exact);
+    let mut dev = exact_dev(settings, F32_FORM);
     dev.knobs
         .parse("fast_gqa256_f32_attend:min_groups=1")
         .unwrap();
@@ -136,9 +141,7 @@ fn check_exact_and_range(settings: &tessera_lower::Settings) {
         Tensor::f32(vec![1, 16, 2, 256], v_ext),
         Tensor::u32(vec![1, 16, 32], ids_multi),
     ];
-    let dev = Device::guess(settings)
-        .pinned(Pins::all(F32_FORM))
-        .with_compute(Compute::Exact);
+    let dev = exact_dev(settings, F32_FORM);
     let sizes = [(Seqs, 1), (Context, 16)];
     let got_257 = run_f32(settings, &dev, &g, &sizes, &ins_257);
     assert!(
@@ -170,9 +173,7 @@ fn check_holes_and_windows(settings: &tessera_lower::Settings) {
         Tensor::u32(vec![1, 16, 32], hole_ids),
     ];
     for kv in [F32_FORM, BF16_FORM] {
-        let dev = Device::guess(settings)
-            .pinned(Pins::all(F32_FORM).kept(kv))
-            .with_compute(Compute::Exact);
+        let dev = exact_dev(settings, kv);
         let sizes = [(Seqs, 1), (Context, 16)];
         let label = format!("holes kv={}", kv.name());
         check_f32(settings, &dev, &g_hole, &sizes, &hole_ins, &label);
@@ -289,12 +290,7 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
                 "mixed d=0 at {i}: got {val}"
             );
         } else {
-            assert_eq!(
-                val.to_bits(),
-                1,
-                "subnormal at {i}: got bits {}",
-                val.to_bits()
-            );
+            assert_eq!(val.to_bits(), 1, "subnormal at {i}: got {val:e}");
         }
     }
 
@@ -322,13 +318,9 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
 }
 
 fn check_split_pool(settings: &tessera_lower::Settings) {
+    let at = |g: &Graph, f: fn(&Op) -> bool| g.nodes.iter().position(|n| f(&n.op)).unwrap();
     let mut g = ragged_gqa256_graph(1, 32, 16, 24, 2, 32, false);
-    let mut extra = g
-        .nodes
-        .iter()
-        .find(|n| n.op == Op::Append(0))
-        .unwrap()
-        .clone();
+    let mut extra = g.nodes[at(&g, |o| *o == Op::Append(0))].clone();
     extra.op = Op::Append(2);
     g.kept.push(g.kept[0].clone());
     let extra_id = NodeId(g.nodes.len() as u32);
@@ -341,29 +333,13 @@ fn check_split_pool(settings: &tessera_lower::Settings) {
 
     // Mixed sparse/dense K vs V must decline fast_gqa256_f32_attend cleanly.
     let mut g_mix = ragged_gqa256_graph(1, 32, 4, 24, 2, 32, false);
-    let v_id = NodeId(
-        g_mix
-            .nodes
-            .iter()
-            .position(|n| n.op == Op::Append(1))
-            .unwrap() as u32,
-    );
-    let mut dense_att = g_mix
-        .nodes
-        .iter()
-        .find(|n| matches!(n.op, Op::Attend(_)))
-        .unwrap()
-        .clone();
+    let v_id = NodeId(at(&g_mix, |o| *o == Op::Append(1)) as u32);
+    let mut dense_att = g_mix.nodes[at(&g_mix, |o| matches!(o, Op::Attend(_)))].clone();
     if let Op::Attend(ref mut a) = dense_att.op {
         a.picked = false;
     }
-    dense_att.args = vec![
-        dense_att.args[0],
-        v_id,
-        v_id,
-        dense_att.args[3],
-        dense_att.args[4],
-    ];
+    let a = &dense_att.args;
+    dense_att.args = vec![a[0], v_id, v_id, a[3], a[4]];
     let touch_id = NodeId(g_mix.nodes.len() as u32);
     g_mix.nodes.push(dense_att);
     let mut v_out = g_mix.entries[0].outputs[0].clone();
@@ -462,28 +438,28 @@ fn pad_u32(t: &Tensor, bucket: usize, fill_val: u32) -> Tensor {
 
 fn check_bucketed_rows(settings: &tessera_lower::Settings) {
     let g = ragged_gqa256_graph(2, 64, 16, 24, 2, 32, false);
-    let dev = Device::guess(settings)
-        .pinned(Pins::all(F32_FORM))
-        .with_compute(Compute::Exact);
+    let dev = exact_dev(settings, F32_FORM);
     let mut cache = Cache::default();
     let (plan, bound) = cache
         .upto(&g, 0, &[(Rows, 3), (Context, 64), (Seqs, 2)], &[Rows], &dev)
         .unwrap();
     let bucket = bound[0].1 as usize;
     assert!(bucket >= 16);
-    let attend = common::step_named(plan, "fast_gqa256_f32_attend");
-    assert!(
+    let rows_arg = &common::step_named(plan, "fast_gqa256_f32_attend").launches()[0].args[9];
+    let dim = |e: &Extent| {
         matches!(
-            attend.launches()[0].args[9],
-            Arg::Size(Extent::Dim {
+            e,
+            Extent::Dim {
                 name: Rows,
                 mul: 1,
                 add: 0,
                 ..
-            })
-        ),
-        "expected runtime Rows arg, got {:?}",
-        attend.launches()[0].args[9]
+            }
+        )
+    };
+    assert!(
+        matches!(rows_arg, Arg::Size(e) if dim(e)),
+        "got {rows_arg:?}"
     );
 
     let mut runner = open(plan.clone(), settings).unwrap();

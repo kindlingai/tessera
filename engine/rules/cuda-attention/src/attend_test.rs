@@ -372,23 +372,15 @@ fn indexer_knobs() {
     for s in ["fp8_q=0", "min_blocks=2", "qt_min_blocks=3"] {
         opt = with_knob(opt, &format!("fast_indexer:{s}"));
     }
-    for (r, de, oe, mac) in [
-        (
-            1,
-            "tessera_indexer_mx8",
-            "tessera_indexer_fp8",
-            "IDX_MIN_BLOCKS 2",
-        ),
-        (
-            8,
-            "tessera_indexer_qt_mx8",
-            "tessera_indexer_qt_fp8",
-            "IDX_QT_MIN_BLOCKS 3",
-        ),
+    for (r, qt, mac) in [
+        (1, "", "IDX_MIN_BLOCKS 2"),
+        (8, "qt_", "IDX_QT_MIN_BLOCKS 3"),
     ] {
         let e0 = entry_of(&ring_tree(&g, &base, r), check_indexer);
         let d = draft_out(&ring_tree(&g, &opt, r), check_indexer);
-        assert_eq!((e0.as_str(), d[0].kernel.source().entry()), (de, oe));
+        assert_eq!(e0, format!("tessera_indexer_{qt}mx8"));
+        let fp8 = d[0].kernel.source().entry().to_owned();
+        assert_eq!(fp8, format!("tessera_indexer_{qt}fp8"));
         assert!(draft_cuda_text(&d[0]).contains(&format!("#define {mac}")));
     }
 }
