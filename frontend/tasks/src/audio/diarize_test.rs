@@ -1,7 +1,8 @@
-use super::audio_test::{StubDiarizer, make_wav, multipart, stub_model};
+use super::audio_test::{diarizer, make_wav, multipart, parsed, stub_model};
 use super::diarize::parse_form;
 use super::*;
-use crate::api::{Diarization, SpeakerSegment, WordTimestamp};
+use crate::api::{Diarization, Model, WordTimestamp};
+use serde_json::json;
 
 #[test]
 fn diarize_forms() {
@@ -49,35 +50,19 @@ fn diarize_forms() {
         assert_eq!((err.status, err.field), (400, Some(want)));
     }
 
-    let out = Diarization {
-        text: Some("hello".into()),
-        language: Some("en".into()),
-        duration: 2.5,
-        speakers: vec!["SPEAKER_00".into(), "SPEAKER_01".into()],
-        segments: vec![
-            SpeakerSegment {
-                speaker: "SPEAKER_00".into(),
-                start: 0.0,
-                end: 1.25,
-                text: Some("hello".into()),
-                words: Some(vec![WordTimestamp {
-                    word: "hello".into(),
-                    start: 0.1,
-                    end: 0.5,
-                    speaker: Some("SPEAKER_00".into()),
-                }]),
-            },
-            SpeakerSegment {
-                speaker: "Speaker 1".into(),
-                start: 1.25,
-                end: 2.5,
-                text: None,
-                words: None,
-            },
+    let out: Diarization = serde_json::from_value(json!({
+        "text": "hello", "language": "en", "duration": 2.5,
+        "speakers": ["SPEAKER_00", "SPEAKER_01"],
+        "segments": [
+            {"speaker": "SPEAKER_00", "start": 0.0, "end": 1.25, "text": "hello",
+             "words": [{"word": "hello", "start": 0.1, "end": 0.5, "speaker": "SPEAKER_00"}]},
+            {"speaker": "Speaker 1", "start": 1.25, "end": 2.5},
         ],
-    };
-    let parse = |fmt: &str| -> serde_json::Value {
-        serde_json::from_slice(&format_diarize(&out, fmt, "m", None).unwrap().bytes).unwrap()
+    }))
+    .unwrap();
+    let parse = |fmt: &str| parsed(format_diarize(&out, fmt, "m", None));
+    let text = |fmt: &str, name| {
+        String::from_utf8(format_diarize(&out, fmt, "m", name).unwrap().bytes).unwrap()
     };
     let j = parse("json");
     assert!(j["segments"][1].get("text").is_none() && j["segments"][1].get("words").is_none());
@@ -102,20 +87,11 @@ fn diarize_forms() {
             speaker: None,
         }]),
     };
-    let pv: serde_json::Value =
-        serde_json::from_slice(&format_plain(&plain_tr, "verbose_json").unwrap().bytes).unwrap();
+    let pv = parsed(format_plain(&plain_tr, "verbose_json"));
     assert_eq!(pv["words"][0]["word"], "hello");
-    let txt = String::from_utf8(format_diarize(&out, "text", "m", None).unwrap().bytes).unwrap();
-    assert_eq!(
-        txt,
-        "[0.00 - 1.25] SPEAKER_00: hello\n[1.25 - 2.50] Speaker 1"
-    );
-    let rttm = String::from_utf8(
-        format_diarize(&out, "rttm", "m", Some("dir/call 1.WAV"))
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
+    let want = "[0.00 - 1.25] SPEAKER_00: hello\n[1.25 - 2.50] Speaker 1";
+    assert_eq!(text("text", None), want);
+    let rttm = text("rttm", Some("dir/call 1.WAV"));
     let want = "SPEAKER call_1 1 0.000 1.250 <NA> <NA> SPEAKER_00 <NA> <NA>\n\
                 SPEAKER call_1 1 1.250 1.250 <NA> <NA> Speaker_1 <NA> <NA>";
     assert_eq!(rttm, want);
@@ -129,43 +105,22 @@ fn diarize_forms() {
 fn diarize_dispatch() {
     let wav = make_wav(8_000, 8_000);
     let (ct, body) = multipart(&[("file", Some("a.wav"), &wav), ("language", None, b"en")]);
-    let none = stub_model(None);
-    assert_eq!(
-        handle_diarize(&none, Some(&ct), &body).unwrap_err().status,
-        404
-    );
-    let ok = stub_model(Some(std::sync::Arc::new(StubDiarizer(None))));
-    assert_eq!(handle_diarize(&ok, None, &body).unwrap_err().status, 400);
-    assert_eq!(
-        handle_diarize(&ok, Some("application/json"), b"{}")
-            .unwrap_err()
-            .status,
-        400
-    );
+    let (none, ok) = (stub_model(None), diarizer(None));
+    let fail = |model: &Model, ct: Option<&str>, body: &[u8]| {
+        let e = handle_diarize(model, ct, body).unwrap_err();
+        (e.status, e.field)
+    };
+    assert_eq!(fail(&none, Some(&ct), &body).0, 404);
+    assert_eq!(fail(&ok, None, &body).0, 400);
+    assert_eq!(fail(&ok, Some("application/json"), b"{}").0, 400);
     let (nf_ct, nf_body) = multipart(&[("language", None, b"en")]);
-    assert_eq!(
-        handle_diarize(&ok, Some(&nf_ct), &nf_body)
-            .unwrap_err()
-            .field,
-        Some("file")
-    );
+    assert_eq!(fail(&ok, Some(&nf_ct), &nf_body).1, Some("file"));
     let (bad_ct, bad_body) = multipart(&[("file", Some("a.wav"), b"not-wav")]);
-    let bad = handle_diarize(&ok, Some(&bad_ct), &bad_body).unwrap_err();
-    assert_eq!((bad.status, bad.field), (400, Some("file")));
-    let got = handle_diarize(&ok, Some(&ct), &body).unwrap();
-    let val: serde_json::Value = serde_json::from_slice(&got.bytes).unwrap();
-    assert_eq!(
-        (got.content_type, val["duration"].as_f64()),
-        ("application/json", Some(1.0))
-    );
-    let refused = stub_model(Some(std::sync::Arc::new(StubDiarizer(Some("refuse")))));
-    let r = handle_diarize(&refused, Some(&ct), &body).unwrap_err();
-    assert_eq!((r.status, r.field), (400, Some("language")));
-    let failed = stub_model(Some(std::sync::Arc::new(StubDiarizer(Some("fail")))));
-    assert_eq!(
-        handle_diarize(&failed, Some(&ct), &body)
-            .unwrap_err()
-            .status,
-        500
-    );
+    assert_eq!(fail(&ok, Some(&bad_ct), &bad_body), (400, Some("file")));
+    let got = handle_diarize(&ok, Some(&ct), &body);
+    assert_eq!(got.as_ref().unwrap().content_type, "application/json");
+    assert_eq!(parsed(got)["duration"].as_f64(), Some(1.0));
+    let refused = fail(&diarizer(Some("refuse")), Some(&ct), &body);
+    assert_eq!(refused, (400, Some("language")));
+    assert_eq!(fail(&diarizer(Some("fail")), Some(&ct), &body).0, 500);
 }

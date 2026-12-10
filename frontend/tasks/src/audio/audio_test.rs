@@ -1,19 +1,17 @@
 use super::*;
+use crate::api::{Diarization, Diarize, DiarizeRequest, Info, Model, Refused, Tokens};
+use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub(super) fn make_wav(sr: u32, n: usize) -> Vec<u8> {
-    let mut wav = Vec::with_capacity(44 + n * 2);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + (n * 2) as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&sr.to_le_bytes());
-    wav.extend_from_slice(&(sr * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&((n * 2) as u32).to_le_bytes());
+    let bytes = (n * 2) as u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + bytes).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(sr.to_le_bytes());
+    wav.extend((sr * 2).to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(bytes.to_le_bytes());
     for i in 0..n {
         let s = (0.25 * (2.0 * PI * 300.0 * i as f64 / sr as f64).sin() * 32767.0) as i16;
         wav.extend_from_slice(&s.to_le_bytes());
@@ -28,10 +26,8 @@ fn decode_resample_split() {
     assert_eq!(clip.sample_rate, 8_000);
     let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE);
     assert_eq!(pcm.len(), 16_000);
-    assert_eq!(
-        split_chunks(&vec![0.0f32; 16_000 * 65], 16_000 * 30).len(),
-        3
-    );
+    let silence = vec![0.0f32; 16_000 * 65];
+    assert_eq!(split_chunks(&silence, 16_000 * 30).len(), 3);
 }
 
 pub(super) fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
@@ -51,8 +47,13 @@ pub(super) fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<
     ("multipart/form-data; boundary=B".into(), body)
 }
 
+/// The JSON of a response body.
+pub(super) fn parsed(body: Result<AudioBody, TranscribeError>) -> Value {
+    serde_json::from_slice(&body.unwrap().bytes).unwrap()
+}
+
 struct StubTokens;
-impl crate::api::Tokens for StubTokens {
+impl Tokens for StubTokens {
     fn encode(&self, _: &str) -> Result<Vec<u32>, Error> {
         Ok(Vec::new())
     }
@@ -61,42 +62,32 @@ impl crate::api::Tokens for StubTokens {
     }
 }
 
-pub(super) struct StubDiarizer(pub Option<&'static str>);
-impl crate::api::Diarize for StubDiarizer {
-    fn diarize(&self, req: &crate::api::DiarizeRequest) -> Result<crate::api::Diarization, Error> {
+struct StubDiarizer(Option<&'static str>);
+impl Diarize for StubDiarizer {
+    fn diarize(&self, req: &DiarizeRequest) -> Result<Diarization, Error> {
         match self.0 {
-            Some("refuse") => Err(Box::new(crate::api::Refused("bad lang".into(), "language"))),
+            Some("refuse") => Err(Box::new(Refused("bad lang".into(), "language"))),
             Some("fail") => Err("boom".into()),
-            _ => Ok(crate::api::Diarization {
-                text: None,
-                language: req.language.clone(),
-                duration: req.duration,
-                speakers: vec!["SPEAKER_00".into()],
-                segments: vec![crate::api::SpeakerSegment {
-                    speaker: "SPEAKER_00".into(),
-                    start: 0.0,
-                    end: req.duration,
-                    text: Some("hi".into()),
-                    words: None,
-                }],
-            }),
+            _ => Ok(serde_json::from_value(json!({
+                "language": req.language, "duration": req.duration, "speakers": ["SPEAKER_00"],
+                "segments": [{"speaker": "SPEAKER_00", "start": 0.0, "end": req.duration, "text": "hi"}],
+            }))?),
         }
-    }
-
-    fn diarizer_model(&self) -> Option<&'static str> {
-        Some("stub")
     }
 }
 
-pub(super) fn stub_model(
-    diarize: Option<std::sync::Arc<dyn crate::api::Diarize>>,
-) -> crate::api::Model {
-    crate::api::Model {
-        info: crate::api::Info {
+/// A model whose diarizer answers as `kind` says.
+pub(super) fn diarizer(kind: Option<&'static str>) -> Model {
+    stub_model(Some(Arc::new(StubDiarizer(kind))))
+}
+
+pub(super) fn stub_model(diarize: Option<Arc<dyn Diarize>>) -> Model {
+    Model {
+        info: Info {
             name: "m".into(),
             context: 16,
         },
-        tokens: std::sync::Arc::new(StubTokens),
+        tokens: Arc::new(StubTokens),
         chat: None,
         default_effort: None,
         default_thinking_budget: None,
@@ -118,46 +109,19 @@ pub(super) fn stub_model(
 fn transcribe_dispatch() {
     let wav = make_wav(8_000, 8_000);
     let (ct, body) = multipart(&[("file", Some("a.wav"), &wav), ("language", None, b"en")]);
-    let none = stub_model(None);
-    let ok = stub_model(Some(std::sync::Arc::new(StubDiarizer(None))));
-    assert_eq!(
-        handle_transcribe(&none, None, &body).unwrap_err().status,
-        400
-    );
-    assert_eq!(
-        handle_transcribe(&none, Some(&ct), &body)
-            .unwrap_err()
-            .status,
-        400
-    );
+    let (none, ok) = (stub_model(None), diarizer(None));
+    let status = |ct, body| handle_transcribe(&none, ct, body).unwrap_err().status;
+    assert_eq!((status(None, &body), status(Some(&ct), &body)), (400, 400));
     let (dj_ct, dj_body) = multipart(&[
         ("file", Some("a.wav"), &wav),
         ("response_format", None, b"diarized_json"),
         ("chunking_strategy", None, br#"{"type":"server_vad"}"#),
     ]);
-    assert_eq!(
-        handle_transcribe(&none, Some(&dj_ct), &dj_body)
-            .unwrap_err()
-            .status,
-        404
-    );
-    let oai: serde_json::Value = serde_json::from_slice(
-        &handle_transcribe(&ok, Some(&dj_ct), &dj_body)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    assert_eq!(
-        (&oai["task"], &oai["text"], &oai["segments"][0]["type"]),
-        (
-            &serde_json::json!("transcribe"),
-            &serde_json::json!("hi"),
-            &serde_json::json!("transcript.text.segment")
-        )
-    );
+    assert_eq!(status(Some(&dj_ct), &dj_body), 404);
+    let oai = parsed(handle_transcribe(&ok, Some(&dj_ct), &dj_body));
+    assert!(oai["task"] == "transcribe" && oai["text"] == "hi");
+    assert_eq!(oai["segments"][0]["type"], "transcript.text.segment");
     let (d_ct, d_body) = multipart(&[("file", Some("a.wav"), &wav), ("diarize", None, b"true")]);
-    let dt: serde_json::Value =
-        serde_json::from_slice(&handle_transcribe(&ok, Some(&d_ct), &d_body).unwrap().bytes)
-            .unwrap();
+    let dt = parsed(handle_transcribe(&ok, Some(&d_ct), &d_body));
     assert_eq!(dt["segments"][0]["id"], "seg_001");
 }
