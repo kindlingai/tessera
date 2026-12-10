@@ -52,6 +52,14 @@ pub trait VisionCodec: Sync {
     fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error>;
 }
 
+/// The type of `VisionCodec::encode` for one codec.
+pub type Encode<T> = fn(&T, &dyn Tower, &[Vec<u8>]) -> Result<EncodedBatch, Error>;
+
+/// Names `encode` so dead code checks see a caller.
+pub const fn caller<T: VisionCodec>(_: &T) -> Encode<T> {
+    T::encode
+}
+
 gather! {
     /// Every registered vision codec.
     #[gather]
@@ -67,6 +75,9 @@ macro_rules! codec {
                 #[scatter($crate::CODECS)]
                 static CODEC: &'static dyn $crate::VisionCodec = &$codec;
             }
+            const _: () = {
+                let _ = $crate::caller(&$codec);
+            };
         };
     };
 }
