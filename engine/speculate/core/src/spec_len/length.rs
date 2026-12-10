@@ -292,7 +292,6 @@ impl StepTiming {
 
     /// Drops stale buckets out of order with a fresh bucket.
     fn evict_regime(&mut self) {
-        let mut drop = [false; MAX_K + 2];
         for r in 1..=MAX_K + 1 {
             let Some(v) = self.verify[r].value() else {
                 continue;
@@ -306,14 +305,9 @@ impl StepTiming {
                 }
                 let f = self.verify[b].ewma;
                 if (b > r && f < v) || (b < r && f > v) {
-                    drop[r] = true;
+                    self.verify[r] = TimedSample::default();
                     break;
                 }
-            }
-        }
-        for r in 1..=MAX_K + 1 {
-            if drop[r] {
-                self.verify[r] = TimedSample::default();
             }
         }
     }
