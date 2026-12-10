@@ -14,9 +14,10 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, TapsIn, VerifyOut,
-    VerifyRows, drop_follower_row,
+    VerifyRows,
 };
 use tessera_models::dflash_ttt::TttState;
+use tessera_speculate_core::follow::drop_follower_row;
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_draft::{Drafter, TapJob};
 
