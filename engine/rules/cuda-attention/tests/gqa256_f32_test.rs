@@ -36,7 +36,7 @@ fn draw_f32(len: usize, state: &mut u64) -> Vec<f32> {
 
 /// Noise q, k and v feeds over 32 picks.
 fn noise_feeds(slots: Vec<u32>, pos: Vec<u32>, ctx: usize, seed: &mut u64) -> [Tensor; 6] {
-    let (rows, ids) = (pos.len(), make_ids(&pos, 32, ctx, false));
+    let (rows, ids) = (pos.len(), make_ids(&pos, 32, ctx));
     let mut draw = |shape: Vec<usize>| {
         let n = shape.iter().product();
         Tensor::f32(shape, draw_f32(n, seed))

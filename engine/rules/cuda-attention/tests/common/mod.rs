@@ -71,19 +71,12 @@ pub fn whole_gqa256_graph(seqs: u64, ctx: u64, heads: u64, kv_heads: u64, picks:
     forward_gqa256_graph(Mask::Causal, seqs, None, ctx, heads, kv_heads, picks)
 }
 
-pub fn make_ids(positions: &[u32], picks: usize, ctx: usize, scatter: bool) -> Vec<u32> {
+pub fn make_ids(positions: &[u32], picks: usize, ctx: usize) -> Vec<u32> {
     let mut ids = vec![SKIP; positions.len() * picks];
     for (r, &pos) in positions.iter().enumerate() {
-        let row = &mut ids[r * picks..(r + 1) * picks];
-        if scatter && r == positions.len() - 1 {
-            continue;
-        }
         let avail = (pos as usize + 1).min(ctx);
-        let take = if scatter && r % 3 == 1 {
-            avail.min(picks / 2)
-        } else {
-            avail.min(picks)
-        };
+        let take = avail.min(picks);
+        let row = &mut ids[r * picks..(r + 1) * picks];
         for (i, dst) in row.iter_mut().take(take).enumerate() {
             let k = if avail <= take {
                 i
@@ -91,9 +84,6 @@ pub fn make_ids(positions: &[u32], picks: usize, ctx: usize, scatter: bool) -> V
                 (i * 13 + r * 7) % avail
             };
             *dst = k as u32;
-        }
-        if scatter && r == 0 && picks >= 4 && pos + 2 < ctx as u32 {
-            row[1] = pos + 2;
         }
     }
     ids
