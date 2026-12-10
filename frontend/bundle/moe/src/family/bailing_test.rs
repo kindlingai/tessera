@@ -15,6 +15,14 @@ fn spot_and_parse() {
     let f = |c: &Config| [c.base.route_scale, c.base.rope_theta, c.gate_lower_bound];
     assert_eq!((g.dims(), f(&g), &g.layers), (w.dims(), f(&w), &w.layers));
     assert_eq!((g.limits, g.shared_limits), (w.limits, w.shared_limits));
+    for (key, bad) in [
+        ("rope_scaling", r#"{"type":"yarn"}"#),
+        ("rope_interleave", "false"),
+        ("num_shared_experts", "2"),
+    ] {
+        let json = SAMPLE.replace("\"rope_theta\"", &format!("\"{key}\":{bad},\"rope_theta\""));
+        assert!(parse_config(&json, [4, 64]).is_err(), "{key}");
+    }
 }
 
 #[test]

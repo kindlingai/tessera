@@ -1,5 +1,6 @@
 //! Ling (`bailing_hybrid`): KDA and gated MLA layers, group-routed MoE.
 
+use crate::glm53f::clamped_swiglu;
 use crate::kda;
 use crate::mla::{self, Attention, DENSE_FFN, DENSE_LAYERS, MOE_LAYERS, MoeOf};
 use tessera_models_core::keys::{At, Keys};
@@ -49,10 +50,12 @@ pub struct Config {
     pub shared_limits: Vec<Option<f32>>,
 }
 
-fn schedule(layers: u64, every: u64) -> Vec<Mixing> {
+/// MLA each `every`-th layer and on the tail.
+pub(crate) fn schedule(layers: u64, every: u64) -> Vec<Mixing> {
+    let tail = layers / every * every;
     let mut kinds = Vec::with_capacity(layers as usize);
     for l in 0..layers {
-        if (l + 1).is_multiple_of(every) {
+        if (l + 1).is_multiple_of(every) || l >= tail {
             kinds.push(Mixing::Mla);
         } else {
             kinds.push(Mixing::Kda);
@@ -83,6 +86,9 @@ impl Config {
             k.fix(&at, name, want);
         }
         k.fix(&at, "tie_word_embeddings", false.into());
+        k.fix(&at, "rope_scaling", serde_json::Value::Null);
+        k.fix(&at, "rope_interleave", true.into());
+        k.fix(&at, "num_shared_experts", 1.into());
         let layers: u64 = k.read(&at, LAYERS);
         let heads: u64 = k.read(&at, HEADS);
         let head_dim: u64 = k.read(&at, "head_dim");
@@ -287,14 +293,14 @@ struct Bailing<E: ExpertSet> {
 pub type Moe = PlainExperts;
 pub type RotatedMoe = CodedExperts;
 
-/// `min(silu(gate), limit) * clamp(up, -limit, limit)`.
+/// vLLM `SwigluStepAndMul`: `min(silu(gate), limit) * clamp(up, -limit, limit)`.
 pub(crate) fn clamp_join(gate: Tensor, up: Tensor, limit: f32) -> Tensor {
     gate.act(Act::Silu)
         .min(limit)
         .mul(&up.min(limit).max(-limit))
 }
 
-/// Large negative scores outside each row's best expert groups.
+/// Masks all but the best groups. Ties may keep more.
 fn group_mask(biased: &Tensor, lead: &[DimExpr]) -> Tensor {
     let axis = lead.len() as u32;
     let grouped = biased.reshape(cat(lead, [GROUPS.into(), GROUP_SIZE.into()]));
@@ -353,7 +359,8 @@ fn apply_moe<E: ExpertSet>(
     let [ids, gates] = &picks;
     let routed = match c.limits[l] {
         Some(lim) => {
-            let join = |g, u| clamp_join(g, u, lim);
+            // vLLM `_swiglu_limit_torch`: `silu(min(gate, limit)) * clamp(up)`.
+            let join = |g, u| clamped_swiglu(g, u, Some(lim));
             w.experts.apply_with(m, h, [ids, gates], &join).0
         }
         None => w.experts.apply(m, h, [ids, gates]),

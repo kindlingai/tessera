@@ -505,8 +505,11 @@ impl Pass<'_> {
             None => {
                 let q = nope.concat(&rope);
                 let [k, v] = keys_values(w, &latent, &shared);
-                // Values pad to the key width, as attention needs.
-                let pad = (c.nope + c.rope).saturating_sub(c.stack.head_dim);
+                // Gated only: host lowering lacks narrow-value attention output.
+                let pad = match gate {
+                    Some(_) => (c.nope + c.rope).saturating_sub(c.stack.head_dim),
+                    None => 0,
+                };
                 if pad == 0 {
                     m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref())
                 } else {

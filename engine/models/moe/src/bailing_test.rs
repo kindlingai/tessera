@@ -1,6 +1,8 @@
 //! Bailing routing and step parity tests.
 
-use crate::bailing::{Config, Moe, RotatedMoe, clamp_join, program, route, stepper};
+use crate::bailing::{
+    Config, Mixing, Moe, RotatedMoe, clamp_join, program, route, schedule, stepper,
+};
 use tessera_graph::verify;
 use tessera_interp::{Store, Tensor as T, run, run_kept};
 use tessera_models_core::shared::port;
@@ -110,4 +112,12 @@ fn step_matches_forward() {
             }
         }
     }
+}
+
+/// Layers past the last full group are all MLA.
+#[test]
+fn schedule_tail_is_mla() {
+    let mla: Vec<bool> = schedule(10, 4).iter().map(|&k| k == Mixing::Mla).collect();
+    let want = [3, 7, 8, 9];
+    assert_eq!(mla, (0..10).map(|l| want.contains(&l)).collect::<Vec<_>>());
 }
