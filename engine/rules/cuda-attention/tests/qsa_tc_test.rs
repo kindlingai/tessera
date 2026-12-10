@@ -70,11 +70,8 @@ fn qsa_tc_selection() {
 
 #[test]
 fn qsa_tc_parity() {
-    let (sz, g, mut n) = (
-        [(Seqs, 2), (Context, 64), (Rows, 32)],
-        ragged_qsa(2, 64, 32, 12, false),
-        Noise(919),
-    );
+    let sz = [(Seqs, 2), (Context, 64), (Rows, 32)];
+    let (g, mut n) = (ragged_qsa(2, 64, 32, 12, false), Noise(919));
     let w = [fill(&g, &TensorType::new([D], DType::F32), &sz, &mut n).unwrap()];
     let mk = |p0: usize, n: &mut Noise| {
         let ps: Vec<_> = (p0..p0 + 16)

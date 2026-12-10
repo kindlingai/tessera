@@ -338,10 +338,8 @@ fn fast_qsa_whole_edges() {
             let sizes = [(Seqs, c.spec.seqs), (Context, c.spec.context)];
             let w = std::slice::from_ref(&c.k_norm);
             let (plan, got, got_p) = fast_and_parent(&settings, &g, &sizes, w, &c.feeds);
-            let picked = plan
-                .steps
-                .iter()
-                .any(|s| s.kernel.name() == "fast_qsa_keys");
+            let keys = |s: &tessera_lower::Step| s.kernel.name() == "fast_qsa_keys";
+            let picked = plan.steps.iter().any(keys);
             assert_eq!(picked, c.fast, "{}: fast_qsa pick", c.label);
             assert_eq!(got, got_p, "{}: parent CUDA", c.label);
             match &c.want {

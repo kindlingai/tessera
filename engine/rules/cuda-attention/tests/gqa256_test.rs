@@ -23,11 +23,7 @@ fn gqa256_bf16_query_entries() {
         (DType::F32, F32_FORM, 1, ""),
     ];
     let distinct = common::io_entries(BF16_FORM, 32, &variants);
-    assert_eq!(
-        distinct,
-        (3, 3),
-        "each I/O variant needs its own entry and key"
-    );
+    assert_eq!(distinct, (3, 3), "one entry and key per variant");
 }
 
 /// Live CUDA on crafted holes, sinks and range.

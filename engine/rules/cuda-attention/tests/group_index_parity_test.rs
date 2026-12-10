@@ -17,6 +17,7 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
 use tessera_lower::{Device, Limits, lower};
 use tessera_run::{Run, open};
+use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, x_pair_of};
 
 const HEADS: u64 = 16;
@@ -24,11 +25,17 @@ const DIM: u64 = 128;
 const RATIO: u64 = 4;
 const ROPE: u64 = 64;
 
-fn index_graph_heads(heads: u64, seqs: u64, cap: u64, group_topk: u64, cand_topk: u64) -> Graph {
+fn index_graph_heads(
+    heads: u64,
+    seqs: u64,
+    capacity: u64,
+    group_topk: u64,
+    cand_topk: u64,
+) -> Graph {
     let mut g = Graph::new(vec![
         Dim::bounded(Seqs, seqs),
         Dim::bounded(Rows, 4096),
-        Dim::bounded(Context, cap),
+        Dim::bounded(Context, capacity),
         Dim::fixed(Heads, heads),
         Dim::fixed(HeadDim, DIM),
     ]);
@@ -48,9 +55,11 @@ fn index_graph_heads(heads: u64, seqs: u64, cap: u64, group_topk: u64, cand_topk
     let mut args = Vec::with_capacity(spec_tys.len());
     for (port_idx, ty) in spec_tys.into_iter().enumerate() {
         args.push(NodeId(g.nodes.len() as u32));
-        let port = port_idx as u32;
         g.nodes.push(Node {
-            op: Op::Input { entry: 0, port },
+            op: Op::Input {
+                entry: 0,
+                port: port_idx as u32,
+            },
             args: Vec::new(),
             ty: ty.clone(),
             numerics: None,
@@ -163,7 +172,7 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
     if picked() != Some(Backend::Cuda) {
         return;
     }
-    let Some(settings) = common::cuda_runs().into_iter().next() else {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
     let (seqs, ctx, group_topk, cand_topk) = (2u64, 256u64, 6u64, 24usize);
@@ -251,7 +260,13 @@ fn check_candidates(
     let mut matched = 0usize;
     for r in 0..rows {
         let (rs, gs) = (valid(ref_ids, r), valid(got_ids, r));
-        assert_eq!(rs.len(), gs.len(), "{tag} row {r}: valid count");
+        assert_eq!(
+            rs.len(),
+            gs.len(),
+            "{tag} row {r}: valid count mismatch {} vs {}",
+            rs.len(),
+            gs.len()
+        );
         total_valid += rs.len();
         matched += rs.intersection(&gs).count();
     }

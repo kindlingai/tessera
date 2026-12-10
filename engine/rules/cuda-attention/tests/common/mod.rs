@@ -320,9 +320,8 @@ pub fn io_entries(kv: &'static dyn Load, picks: u64, variants: &[IoVariant]) -> 
         (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
         let pins = Pins::default().kept(kv).outputs(y_form);
         let mut dev = cuda_dev("sm_121", Compute::Bf16).pinned(pins);
-        dev.knobs
-            .parse(&format!("fast_gqa256_attend:splits={splits}"))
-            .unwrap();
+        let spec = format!("fast_gqa256_attend:splits={splits}");
+        dev.knobs.parse(&spec).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 4)], &dev).unwrap();
         let (entry, key) = find_entry(&plan, "fast_gqa256_attend");
         assert_eq!(

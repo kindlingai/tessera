@@ -57,9 +57,8 @@ fn exact_dev(settings: &Settings, kv: &'static dyn Load) -> Device {
 
 fn exact_dev_min1(settings: &tessera_lower::Settings) -> Device {
     let mut dev = exact_dev(settings, F32_FORM);
-    dev.knobs
-        .parse("fast_gqa256_f32_attend:min_groups=1")
-        .unwrap();
+    let spec = "fast_gqa256_f32_attend:min_groups=1";
+    dev.knobs.parse(spec).unwrap();
     dev
 }
 
@@ -91,9 +90,12 @@ fn check_f32(
     assert_out(label, &got, &want, 1.0e-5);
 }
 
+fn near_max(v: &f32) -> bool {
+    v.is_finite() && (v - f32::MAX).abs() <= f32::MAX * 1.0e-5
+}
+
 fn all_max(got: &[Tensor]) -> bool {
-    let near = |v: &f32| v.is_finite() && (v - f32::MAX).abs() <= f32::MAX * 1.0e-5;
-    got[0].floats().unwrap().iter().all(near)
+    got[0].floats().unwrap().iter().all(near_max)
 }
 
 fn check_exact_and_range(settings: &tessera_lower::Settings) {
@@ -285,10 +287,7 @@ fn check_small_and_extreme(settings: &tessera_lower::Settings) {
     let got = run_f32(settings, &dev, &g_sp, &sp_sizes, &ins_mix);
     for (i, &val) in got[0].floats().unwrap().iter().enumerate() {
         if i % 256 == 0 {
-            assert!(
-                val.is_finite() && (val - f32::MAX).abs() <= f32::MAX * 1.0e-5,
-                "mixed d=0 at {i}: got {val}"
-            );
+            assert!(near_max(&val), "mixed d=0 at {i}: got {val}");
         } else {
             assert_eq!(val.to_bits(), 1, "subnormal at {i}: got {val:e}");
         }

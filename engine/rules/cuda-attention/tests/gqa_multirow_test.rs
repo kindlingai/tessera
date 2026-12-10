@@ -84,9 +84,8 @@ fn opened(
         .on(platform.clone())
         .with_compute(Compute::Bf16)
         .pinned(pins);
-    dev.knobs
-        .parse(&format!("fast_gqa_attend:splits={splits}"))
-        .unwrap();
+    let spec = format!("fast_gqa_attend:splits={splits}");
+    dev.knobs.parse(&spec).unwrap();
     let plan = lower(g, 0, sizes, &dev).unwrap();
     let entry = common::find_entry(&plan, "fast_gqa_attend").0;
     assert_eq!(entry, want_entry, "splits={splits}");

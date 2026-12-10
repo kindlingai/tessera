@@ -32,9 +32,8 @@ fn fp8_dev(settings: &Settings, pins: Pins, splits: Option<usize>) -> Device {
         .pinned(pins)
         .with_compute(Compute::Bf16);
     if let Some(sp) = splits {
-        dev.knobs
-            .parse(&format!("fast_gqa256_attend:splits={sp}"))
-            .unwrap();
+        let spec = format!("fast_gqa256_attend:splits={sp}");
+        dev.knobs.parse(&spec).unwrap();
     }
     dev
 }
