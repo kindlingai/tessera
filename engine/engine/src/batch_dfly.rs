@@ -45,8 +45,8 @@ pub struct Dfly<'a> {
     snaps: SlotSnaps,
     /// End of the rows each slot fed to the drafter.
     fed: Vec<usize>,
-    /// Kept slack of the target and drafter rings.
-    slack: usize,
+    /// End of the drafter ring rows each slot wrote.
+    peak: Vec<usize>,
     /// Whether drafter rows follow kept rows on reuse.
     follows: bool,
 }
@@ -57,8 +57,12 @@ pub type BatchDfly<'a> = Round<'a, Dfly<'a>>;
 impl Dfly<'_> {
     fn step(&mut self, seqs: &[DflySeq<'_>], wants: Wants) -> Res<Vec<Vec<u32>>> {
         let out = self.drafter.step_batch(seqs, wants, true)?;
+        let (block, context) = (self.drafter.draft_k() + 1, self.drafter.context());
         for s in seqs {
-            self.fed[s.slot as usize] = s.ctx_start as usize + s.ctx_len;
+            let slot = s.slot as usize;
+            self.fed[slot] = s.ctx_start as usize + s.ctx_len;
+            let end = (s.anchor_pos as usize + block).min(context);
+            self.peak[slot] = self.peak[slot].max(end);
         }
         Ok(out)
     }
@@ -72,33 +76,34 @@ impl Dfly<'_> {
         r.draft.snaps.save(on, r.core.target, slot, (end, n))
     }
 
-    /// Feeds verified rows without a draft for reuse.
-    fn catch_up(r: &mut BatchDfly<'_>, (i, v): (usize, &Verified), taps: &TapsBuf) -> Res<()> {
-        let (item, draft_k) = (&r.active[i], r.draft.drafter.draft_k());
-        if !r.reuse || item.seq.start + draft_k >= r.core.max_ctx {
-            return Ok(());
+    /// Feeds the kept verify rows. Drafts at most `avail` tokens.
+    fn job(r: &BatchDfly<'_>, (i, v): (usize, &Verified), avail: usize) -> Option<DflyJob> {
+        let item = &r.active[i];
+        if item.seq.start + r.draft.drafter.draft_k() >= r.core.max_ctx {
+            return None;
         }
-        let seq = DflySeq {
+        Some(DflyJob {
+            active_idx: i,
             slot: item.seq.slot,
             ctx_start: v.old_start as u32,
-            ctx_len: 1 + v.accepted,
-            taps: taps_slice(taps, v.off, 1 + v.accepted, r.cfg.tap_width),
-            anchor_row: v.accepted,
-            anchor_pos: item.seq.start as u32,
+            ctx_len: v.keep_n,
+            tap_row_off: v.off,
+            anchor_row: v.keep_n - 1,
+            anchor_pos: (v.old_start + v.keep_n) as u32,
             mrope_delta: item.d,
-            bonus_tok: r.draft.drafter.mask_token(),
-        };
-        r.draft.step(&[seq], Wants::NONE).map(drop)
+            bonus_tok: item.seq.anchor,
+            avail,
+        })
     }
 
     /// Keeps rows and snaps up to the drafter's fed end.
     fn free_slot(r: &mut BatchDfly<'_>, slot: u32, mut history: Vec<u32>) {
-        let len = history.len();
-        let fed = r.draft.fed[slot as usize].min(len);
-        let written = len + r.draft.drafter.draft_k() + 1;
+        let (len, fed) = (history.len(), r.draft.fed[slot as usize]);
+        assert!(fed <= len, "drafter fed {fed} rows past history {len}");
+        let written = r.draft.peak[slot as usize].max(len);
         // Exact state is at the tail end. Lag keeps none.
         let keep = match Self::exact(r) {
-            true if fed == len && written - fed <= r.draft.slack => len,
+            true if fed == len => len,
             true => 0,
             false => fed,
         };
@@ -185,9 +190,13 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         }
         let ring = dfly_ring_slack(drafter);
         let slack = target.exact_tail_slack().min(ring);
-        // Rings need the exact path. Paged kept needs paged drafter.
-        let follows = (target.lanes().is_none() || drafter.lanes().is_some())
-            && (ring == usize::MAX || target.exact_tail_reusable());
+        // Exact reuse needs slack for one block past the tail.
+        let tail = match target.exact_tail_reusable() {
+            true => drafter.draft_k() < slack,
+            false => ring == usize::MAX,
+        };
+        // Paged kept needs paged drafter.
+        let follows = (target.lanes().is_none() || drafter.lanes().is_some()) && tail;
         let (mut core, cfg) = DualCfg::open(
             target,
             drafter.tap_width(),
@@ -202,7 +211,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             drafter,
             snaps: SlotSnaps::new(slots),
             fed: vec![0; slots],
-            slack,
+            peak: vec![0; slots],
             follows,
         };
         Ok((core, cfg, draft))
@@ -353,10 +362,11 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             }
             adopt = mine;
         }
-        // The store holds no drafter rows.
+        // The store keeps target rows only.
         let skip = (r.core).restore_store(item.slot, &tokens[..adopt.skip], adopt.skip)?;
         (r.draft.snaps).adopt(r.core.target, item.slot, adopt, &tokens[..skip])?;
         r.draft.fed[item.slot as usize] = skip;
+        r.draft.peak[item.slot as usize] = skip;
         notify_kept(&mut item.sink, skip);
         let d = mrope_delta(&item.request);
         Ok(Some(Prefill {
@@ -384,34 +394,19 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         r: &mut BatchDfly<'a>,
         (i, v, _): (usize, &Verified, usize),
         _out: &mut VerifyOut,
-        taps: &TapsBuf,
+        _taps: &TapsBuf,
         _host: &mut Host,
     ) -> Res<Option<DflyJob>> {
-        let (draft_k, max_ctx, item) = (r.draft.drafter.draft_k(), r.core.max_ctx, &r.active[i]);
-        let avail = item.seq.room(max_ctx).min(draft_k);
-        if avail == 0 {
-            Self::catch_up(r, (i, v), taps)?;
+        let (draft_k, item) = (r.draft.drafter.draft_k(), &r.active[i]);
+        let avail = item.seq.room(r.core.max_ctx).min(draft_k);
+        if avail == 0 && !r.reuse {
             return Ok(None);
         }
-        if item.seq.start + draft_k >= max_ctx {
-            return Ok(None);
-        }
-        Ok(Some(DflyJob {
-            active_idx: i,
-            slot: item.seq.slot,
-            ctx_start: v.old_start as u32,
-            ctx_len: 1 + v.accepted,
-            tap_row_off: v.off,
-            anchor_row: v.accepted,
-            anchor_pos: item.seq.start as u32,
-            mrope_delta: item.d,
-            bonus_tok: item.seq.anchor,
-            avail,
-        }))
+        Ok(Self::job(r, (i, v), avail))
     }
 
-    fn ended(r: &mut BatchDfly<'a>, v: (usize, &Verified), taps: &TapsBuf) -> Res<()> {
-        Self::catch_up(r, v, taps)
+    fn ended(r: &BatchDfly<'a>, v: (usize, &Verified)) -> Res<Option<DflyJob>> {
+        Ok(Self::job(r, v, 0).filter(|_| r.reuse))
     }
 
     fn finish(r: &mut BatchDfly<'a>, end: RoundEnd<'_, DflyJob>) -> Res<()> {
