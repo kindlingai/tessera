@@ -3,12 +3,13 @@
 use crate::bailing::{
     Config, Mixing, Moe, RotatedMoe, clamp_join, program, route, schedule, stepper,
 };
+use crate::glm53f::clamped_swiglu;
 use tessera_graph::verify;
 use tessera_interp::{Store, Tensor as T, run, run_kept};
 use tessera_models_core::shared::port;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::DimName::*;
-use tessera_trace::{DType, EntryKind, Linear, Model, Role, Vector, Weights};
+use tessera_trace::{DType, EntryKind, Linear, Model, Role, Tensor, Vector, Weights};
 
 #[derive(Weights)]
 struct Router {
@@ -56,27 +57,41 @@ fn route_keeps_best_groups() {
     }
 }
 
-/// The clamp caps the SiLU gate and the up branch.
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// Shared clamps after SiLU, routed before, as vLLM does.
 #[test]
 fn clamp_matches_reference() {
-    let m = Model::new(Config::small().dims());
-    let [g, u] = m.entry(
-        EntryKind::Forward,
-        [Role::Tokens, Role::Positions].map(|r| port(r, [Hidden], DType::F32)),
-    );
-    let y = clamp_join(g, u, 10.0);
-    let graph = m.finish([(Role::Logits, &y)]);
+    type Join = fn(Tensor, Tensor) -> Tensor;
+    type Act = fn(f32) -> f32;
+    let forms: [(Join, Act); 2] = [
+        (|g, u| clamp_join(g, u, 10.0), |g| silu(g).min(10.0)),
+        (
+            |g, u| clamped_swiglu(g, u, Some(10.0)),
+            |g| silu(g.min(10.0)),
+        ),
+    ];
     let n = Config::small().base.stack.hidden as usize;
     let gate: Vec<f32> = (0..n).map(|i| i as f32 - 40.0).collect();
     let up: Vec<f32> = (0..n).map(|i| 60.0 - i as f32).collect();
-    let ins = [T::f32(vec![n], gate.clone()), T::f32(vec![n], up.clone())];
-    let out = run(&graph, &[], 0, &ins).unwrap();
-    for ((y, g), u) in out[0].floats().unwrap().iter().zip(&gate).zip(&up) {
-        let want = (g / (1.0 + (-g).exp())).min(10.0) * u.clamp(-10.0, 10.0);
-        assert!(
-            (y - want).abs() <= 1e-4 * (1.0 + want.abs()),
-            "{g},{u}: {y} vs {want}"
+    for (join, act) in forms {
+        let m = Model::new(Config::small().dims());
+        let [g, u] = m.entry(
+            EntryKind::Forward,
+            [Role::Tokens, Role::Positions].map(|r| port(r, [Hidden], DType::F32)),
         );
+        let graph = m.finish([(Role::Logits, &join(g, u))]);
+        let ins = [T::f32(vec![n], gate.clone()), T::f32(vec![n], up.clone())];
+        let out = run(&graph, &[], 0, &ins).unwrap();
+        for ((y, g), u) in out[0].floats().unwrap().iter().zip(&gate).zip(&up) {
+            let want = act(*g) * u.clamp(-10.0, 10.0);
+            assert!(
+                (y - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                "{g},{u}: {y} vs {want}"
+            );
+        }
     }
 }
 
