@@ -1,11 +1,13 @@
-use super::formats::pick;
-use crate::Template;
+//! Checks which built-in reply format each chat template picks.
+
 use std::collections::BTreeSet;
 use std::path::Path;
+use tessera_chat::{FORMATS, Template, pick_format as pick};
+use tessera_chat_formats as _;
 
 #[test]
 fn picks_builtin_format() {
-    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let hf_cases = [
         ("deepseek", Some("deepseek")),
         ("gemma4", Some("gemma4")),
@@ -29,10 +31,6 @@ fn picks_builtin_format() {
     }
     for (source, want) in [
         ("{{ '<tool_call>[' }}", Some("smollm2")),
-        (
-            "{{ '<|open|>call tool=\"<|open|>argument key=\"' }}",
-            Some("kimi_k31"),
-        ),
         ("no tools", None),
     ] {
         let chat = Template::new(source.into()).unwrap();
@@ -43,15 +41,11 @@ fn picks_builtin_format() {
         }
     }
 
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("formats");
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            let stem = path.file_stem().unwrap().to_str().unwrap();
-            assert!(
-                tested.contains(stem),
-                "format {stem} missing from pick test"
-            );
-        }
+    for format in FORMATS.iter() {
+        let stem = format.name;
+        assert!(
+            tested.contains(stem),
+            "format {stem} missing from pick test"
+        );
     }
 }

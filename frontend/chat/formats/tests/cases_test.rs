@@ -4,6 +4,7 @@ mod runner;
 
 use std::path::Path;
 use tessera_chat::Template;
+use tessera_chat_formats as _;
 
 #[test]
 fn cases_match() {
@@ -13,7 +14,7 @@ fn cases_match() {
 
 #[test]
 fn hf_fixtures_match() {
-    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     runner::fixtures::check_hf(&ws);
 }
 
