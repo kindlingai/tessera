@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::error::Error;
 use std::path::Path;
 
-/// What `tokenizer_config.json` and its directory show a renderer.
+/// Tokenizer config values that a renderer reads to detect.
 pub struct Signs<'a> {
     pub dir: &'a Path,
     pub added: Option<&'a Value>,
