@@ -205,6 +205,20 @@ pub(crate) fn admit_dual_queue<T: Default>(
     out
 }
 
+/// Admits waiting requests with their kept adopts.
+pub(crate) fn admit_kept_queue(core: &mut BatchCore<'_>, busy: bool, reuse: bool) -> Vec<Admitted> {
+    let exact = reuse && core.target.exact_tail_reusable();
+    let rows = admit_dual_queue(core, busy, reuse, |kept, tokens, limit| {
+        kept.admit_any(tokens, limit, (exact, 0))
+            .map(|a| (a.slot, a))
+    });
+    let mut out = Vec::with_capacity(rows.len());
+    for (item, adopt) in rows {
+        out.push(Admitted { adopt, ..item });
+    }
+    out
+}
+
 /// Feeds one verified round to the draft trackers.
 pub(crate) fn observe_verified(
     adaptive: &mut BatchAdaptive,

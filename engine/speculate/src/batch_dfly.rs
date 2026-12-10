@@ -12,7 +12,7 @@ use crate::batch_dual::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use crate::batch_dual::{
-    DualCfg, admit_dual_queue, dual_ensure_pages, dual_ensure_slot_pages, run_prefill_taps,
+    DualCfg, admit_kept_queue, dual_ensure_pages, dual_ensure_slot_pages, run_prefill_taps,
     taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
@@ -152,17 +152,7 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
     }
 
     fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
-        let (reuse, exact) = (r.reuse, Self::exact(r));
-        let rows = admit_dual_queue(&mut r.core, busy, reuse, |kept, tokens, limit| {
-            kept.admit_any(tokens, limit, (exact, 0))
-                .map(|a| (a.slot, a))
-        });
-        let mut out = Vec::with_capacity(rows.len());
-        for (mut item, adopt) in rows {
-            item.adopt = adopt;
-            out.push(item);
-        }
-        out
+        admit_kept_queue(&mut r.core, busy, r.reuse)
     }
 
     fn admit(r: &mut BatchDfly<'a>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
