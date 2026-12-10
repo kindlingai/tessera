@@ -1,6 +1,8 @@
 //! Vision and audio codec traits, their registries and shared code.
 
 pub mod audio;
+#[cfg(test)]
+mod codec_test;
 mod raster;
 
 pub use raster::{
@@ -192,7 +194,7 @@ pub fn run_chunks<T>(
 }
 
 /// Interleaves optional per-row newline embeddings into `all_embeds`.
-pub fn append_chunk_embeds(
+fn append_chunk_embeds(
     grids: &[(usize, usize)],
     floats: &[f32],
     hidden: usize,

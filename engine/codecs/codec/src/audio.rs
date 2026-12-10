@@ -54,6 +54,40 @@ pub struct Diarization {
     pub segments: Vec<SpeakerSegment>,
 }
 
+/// Adds a timed word to its speaker's open segment.
+pub fn push_word(
+    segments: &mut Vec<SpeakerSegment>,
+    label: &str,
+    word: String,
+    [start, end]: [f64; 2],
+    keep_words: bool,
+) {
+    let wt = WordTimestamp {
+        word: word.clone(),
+        start,
+        end,
+        speaker: Some(label.to_string()),
+    };
+    if let Some(last) = segments.last_mut().filter(|s| s.speaker == label) {
+        last.end = last.end.max(end);
+        if let Some(t) = &mut last.text {
+            t.push(' ');
+            t.push_str(&word);
+        }
+        if let Some(ws) = &mut last.words {
+            ws.push(wt);
+        }
+    } else {
+        segments.push(SpeakerSegment {
+            speaker: label.to_string(),
+            start,
+            end,
+            text: Some(word),
+            words: keep_words.then(|| vec![wt]),
+        });
+    }
+}
+
 /// Advertised names and transcription limits of one codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {

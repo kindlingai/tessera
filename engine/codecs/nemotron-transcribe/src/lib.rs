@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tessera_codec::Error;
 use tessera_codec::audio::{
     AudioCodec, Decode, Diarization, DiarizeRequest, Encode, Frames, Host, Plan, Profile, Session,
-    Source, SpeakerSegment, Stages, Tower, WordTimestamp, language_name, run_job, split_language,
+    Source, SpeakerSegment, Stages, Tower, language_name, push_word, run_job, split_language,
 };
 use tessera_mem::Tensor;
 use tessera_models_core::keys::{Keys, Offered};
@@ -545,33 +545,14 @@ fn build_diarization(
             Some(s) => format!("SPEAKER_{s:02}"),
             None => "SPEAKER_00".into(),
         };
-        speakers.insert(label.clone());
-        let wt = WordTimestamp {
-            word: w.text.clone(),
-            start: w.start,
-            end: w.end,
-            speaker: Some(label.clone()),
-        };
-        let same = segments.last().is_some_and(|s| s.speaker == label);
-        if same {
-            let last = segments.last_mut().expect("checked");
-            last.end = last.end.max(w.end);
-            if let Some(t) = &mut last.text {
-                t.push(' ');
-                t.push_str(&w.text);
-            }
-            if let Some(ws) = &mut last.words {
-                ws.push(wt);
-            }
-        } else {
-            segments.push(SpeakerSegment {
-                speaker: label,
-                start: w.start,
-                end: w.end,
-                text: Some(w.text),
-                words: include_words.then(|| vec![wt]),
-            });
-        }
+        push_word(
+            &mut segments,
+            &label,
+            w.text,
+            [w.start, w.end],
+            include_words,
+        );
+        speakers.insert(label);
     }
     Diarization {
         text: Some(full_text),
