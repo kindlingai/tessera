@@ -1,5 +1,6 @@
-//! The vision codec trait, its registry and shared image code.
+//! Vision and audio codec traits, their registries and shared code.
 
+pub mod audio;
 mod raster;
 
 pub use raster::{

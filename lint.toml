@@ -250,7 +250,7 @@ timing_exempt = ["tools/calibrate/"]
 # layer or a lower one, dev-dependencies included.
 layers = [
     ["engine/ir/"],
-    ["engine/codecs/", "engine/gpu/", "engine/settings/"],
+    ["engine/gpu/", "engine/settings/"],
     ["engine/plan/sim/", "engine/plan/kernel-macro/"],
     ["engine/plan/codegen/"],
     ["engine/plan/steps/", "engine/plan/registry/"],
@@ -259,7 +259,7 @@ layers = [
     ["engine/plan/run/"],
     ["engine/plan/run-device/"],
     ["engine/rules/"],
-    ["engine/engine/", "engine/hooks/", "engine/models/", "engine/speculate/"],
+    ["engine/codecs/", "engine/engine/", "engine/hooks/", "engine/models/", "engine/speculate/"],
     ["frontend/"],
     ["tools/"],
     ["examples/"],
