@@ -181,47 +181,39 @@ fn scoped_trellis_knobs() {
         let dm = super::moe_decode::DecodeMoeTune::at(&t.knobs, tgt);
         let tile = |n| resolve_tile(&t, "trellis_turned", 512, n, false);
         let sk = |n, k| cuda_pre_ks(&t, "trellis_turned", 512, n, k, 128);
+        let dtr = super::DtrTune::at(&t.knobs, tgt, "trellis_turned");
+        let ks = |m, n, k| dtr_ks(m, n, k, &t, "trellis_turned");
         assert_eq!(
             (tile(128), tile(512), sk(2048, 6144), sk(6144, 4096)),
             (Ok(sm), Ok(md), qa, o)
         );
-        assert_eq!(
-            (
-                pf.min_rows_per_expert(),
-                pf.down_swizzle(),
-                dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
-                dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
-                dm.fc1_split_k(),
-                dm.fc1_split_k_wide(),
-                gm(&t),
-            ),
-            (
-                rpe,
-                sw,
-                dks.0,
-                dks.1,
-                fsk,
-                usize::from(chip == "sm_121") * 6,
-                gmr
-            )
+        let got = (
+            pf.min_rows_per_expert(),
+            pf.down_swizzle(),
+            ks(1, 6144, 4096),
+            ks(4, 1536, 6144),
+            dm.fc1_split_k(),
+            dm.fc1_split_k_wide(),
+            gm(&t),
+            dtr.l2_prefetch(),
         );
+        let s121 = usize::from(chip == "sm_121");
+        assert_eq!(got, (rpe, sw, dks.0, dks.1, fsk, s121 * 6, gmr, s121 * 256));
         if chip == "sm_121" {
-            assert_eq!(
-                (
-                    dm.max_rows(),
-                    dm.max_rows_per_expert(),
-                    pf.bm16_max_rpe(),
-                    pf.bm32_max_rpe(),
-                    pf.fuse_wide_max_rpe(),
-                    dtr_ks(8, 6144, 4096, &t, "trellis_turned"),
-                    dtr_ks(1, 4096, 2048, &t, "trellis_turned"),
-                    dtr_ks(16, 4096, 512, &t, "trellis_turned"),
-                    dtr_ks(16, 3072, 1536, &t, "trellis_turned"),
-                    dtr_ks(16, 6144, 2048, &t, "trellis_turned"),
-                    dtr_ks(16, 128, 512, &t, "trellis_turned"),
-                ),
-                (32, 2, 3, 6, 6, 2, 4, 1, 2, 1, 4)
+            let s = (
+                dm.max_rows(),
+                dm.max_rows_per_expert(),
+                pf.bm16_max_rpe(),
+                pf.bm32_max_rpe(),
+                pf.fuse_wide_max_rpe(),
+                ks(8, 6144, 4096),
+                ks(1, 4096, 2048),
+                ks(16, 4096, 512),
+                ks(16, 3072, 1536),
+                ks(16, 6144, 2048),
+                ks(16, 128, 512),
             );
+            assert_eq!(s, (32, 2, 3, 6, 6, 2, 4, 1, 2, 1, 4));
         }
     }
     for (ovr, want) in [
@@ -229,10 +221,8 @@ fn scoped_trellis_knobs() {
         (&["picked_trellis_decode:fc1_split_k=4"], [4, 4, 4]),
     ] {
         let t = scoped_tree(&g, 4, "sm_121", ovr);
-        let (tgt, dm) = (
-            plan_target(&t, 4),
-            super::moe_decode::DecodeMoeTune::at(&t.knobs, plan_target(&t, 4)),
-        );
+        let tgt = plan_target(&t, 4);
+        let dm = super::moe_decode::DecodeMoeTune::at(&t.knobs, tgt);
         let got = [(6144, 512, 64), (3584, 512, 16), (3584, 512, 128)].map(|(h, f, s)| {
             let sk = super::moe_decode::eff_split_k(&t, tgt, &dm, (f / 128) * 2 * s);
             super::moe_decode::pick_split_k(h, f, s, sk)
@@ -242,12 +232,8 @@ fn scoped_trellis_knobs() {
     let lo = scoped_tree(&g, 16, "sm_120", &["picked_trellis:group_min_rows=8"]);
     assert_eq!(gm(&lo), 8);
     let s121 = scoped_tree(&g, 256, "sm_121", &[] as &[&str]);
-    let s121_off = scoped_tree(
-        &g,
-        256,
-        "sm_121",
-        &["trellis_turned:prefill_t128_tail_min=0"],
-    );
+    let off = ["trellis_turned:prefill_t128_tail_min=0"];
+    let s121_off = scoped_tree(&g, 256, "sm_121", &off);
     for (m, n, k, want_tile, want_sk) in [
         (192, 4096, 2048, 64, 1),
         (256, 4096, 2048, 64, 1),

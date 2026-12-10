@@ -242,6 +242,10 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         Some(v) => return Some(Err(format!("tile_rows={v} (requires 8, 16, or 32)"))),
         None => dtr_tile(tree, rule, m),
     };
+    let l2_prefetch = match tune.l2_prefetch() {
+        v @ (0 | 128 | 256) => v as u16,
+        v => return Some(Err(format!("l2_prefetch={v} (requires 0, 128, or 256)"))),
+    };
     let mma = TrellisMma {
         m,
         n,
@@ -257,6 +261,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         x_bf16: d.x_bf16,
         epi: epi.mode,
         o_bf16: epi.o_bf16,
+        l2_prefetch,
         form: d.form,
     };
     Some(Ok(vec![trellis_mma_epi_draft(d, epi, mma)]))

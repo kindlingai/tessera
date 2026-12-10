@@ -146,6 +146,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
         }
     }
     defs.extend((t.epi != 0).then_some(("DTR_EPI", (t.epi & 15) as usize)));
+    defs.extend((t.l2_prefetch != 0).then_some(("TRELLIS_L2_PREFETCH", t.l2_prefetch as usize)));
     trellis_source_with(entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
 }
 
@@ -260,6 +261,7 @@ dtr_mma_kernel! {
             x_bf16: bool,
             epi: u32,
             o_bf16: bool,
+            l2_prefetch: u16,
         }
     }
 }
