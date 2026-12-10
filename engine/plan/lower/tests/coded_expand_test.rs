@@ -185,7 +185,7 @@ fn propose_mock_fuse_root(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     )])
 }
 
-/// `narrow_ids` gives one id per row, which `Coded` must reject.
+/// `Coded` must reject one id per row (`narrow_ids`).
 fn build_graph(extra_reader: bool, output_expand: bool, narrow_ids: bool) -> Graph {
     let (experts, top_k, k, n) = (8u64, 4u64, 128u64, 128u64);
     let mut g = Graph::new(vec![Dim::bounded(Rows, 64)]);
