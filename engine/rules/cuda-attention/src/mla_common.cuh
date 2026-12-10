@@ -505,15 +505,17 @@ static __device__ __forceinline__ void mla_stage_fp8_row(
     bool is_host = false;
     u64 src_u = 0ull;
     if (lane_s == 0u) {
-        const u8* p = (j != 0xFFFFFFFFu)
-            ? kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM), is_host)
-            : kv;
+        const u8* p = kv;
+        if (j != 0xFFFFFFFFu) {
+            if (kv_host == nullptr) p = kv + kv_row_at(pt, slot, j, ctx, sh) * u64(K_DIM);
+            else p = kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM), is_host);
+        }
         src_u = reinterpret_cast<u64>(p);
     }
     u32 base_l = (threadIdx.x & 31u) & ~(STEP - 1u);
     u32 lo = __shfl_sync(0xFFFFFFFFu, u32(src_u), base_l);
     u32 hi = __shfl_sync(0xFFFFFFFFu, u32(src_u >> 32u), base_l);
-    is_host = __shfl_sync(0xFFFFFFFFu, int(is_host), base_l) != 0;
+    if (kv_host != nullptr) is_host = __shfl_sync(0xFFFFFFFFu, int(is_host), base_l) != 0;
     const u8* src = reinterpret_cast<const u8*>((u64(hi) << 32u) | u64(lo));
     if (is_host) {
 #pragma unroll
