@@ -226,13 +226,19 @@ pub(crate) struct Status {
 /// The catalog name and revision of `repo` at `revision`.
 pub(crate) fn find_entry(
     entries: &[Entry],
-    repo: &str,
-    revision: &str,
+    (repo, revision): (&str, &str),
+    named: Option<&str>,
 ) -> Result<(String, Option<String>), Error> {
-    let hits: Vec<&Entry> = entries
-        .iter()
-        .filter(|e| e.source.kind == "huggingface" && e.source.repo.eq_ignore_ascii_case(repo))
-        .collect();
+    let hub =
+        |e: &Entry| e.source.kind == "huggingface" && e.source.repo.eq_ignore_ascii_case(repo);
+    let mut hits: Vec<&Entry> = entries.iter().filter(|e| hub(e)).collect();
+    if hits.is_empty() {
+        // MODEL_LOADER_MODEL names it, as gr8 does.
+        hits = entries
+            .iter()
+            .filter(|e| Some(e.name.as_str()) == named)
+            .collect();
+    }
     if let Some(hit) = hits.iter().find(|e| e.revision == revision) {
         return Ok((hit.name.clone(), Some(hit.revision.clone())));
     }
@@ -524,7 +530,11 @@ pub(crate) fn snapshot(
     progress: &Progress,
 ) -> Result<PathBuf, Error> {
     let client = Client::new(loader)?;
-    let (model, ask_rev) = find_entry(&client.catalog()?, repo, revision)?;
+    let (model, ask_rev) = find_entry(
+        &client.catalog()?,
+        (repo, revision),
+        loader.model.as_deref(),
+    )?;
     let mut job = Job {
         client,
         progress,

@@ -278,6 +278,8 @@ pub struct ModelLoader {
     pub store: PathBuf,
     /// The bearer token. TCP needs one.
     pub token: Option<String>,
+    /// The catalog entry for a repo without a huggingface entry.
+    pub model: Option<String>,
 }
 
 impl Default for Settings {

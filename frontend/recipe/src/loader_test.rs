@@ -128,6 +128,7 @@ fn mock(
         addr,
         store: dir,
         token: tcp.map(String::from),
+        model: None,
     };
     (loader, asks)
 }
@@ -233,16 +234,15 @@ fn catalog_entries() {
     };
     let one = [entry("m", "main")];
     assert_eq!(
-        find_entry(&one, "Org/M", COMMIT).unwrap(),
+        find_entry(&one, ("Org/M", COMMIT), None).unwrap(),
         ("m".into(), Some("main".into()))
     );
-    assert!(find_entry(&one, "org/other", COMMIT).is_err());
-    assert!(find_entry(&one, "org/m", "dev").is_err());
+    assert!(find_entry(&one, ("org/other", COMMIT), None).is_err());
+    assert!(find_entry(&one, ("org/other", "main"), Some("m")).is_ok());
+    assert!(find_entry(&one, ("org/m", "dev"), None).is_err());
     let two = [entry("m", "main"), entry("m", COMMIT)];
-    assert_eq!(
-        find_entry(&two, "org/m", COMMIT).unwrap().1.as_deref(),
-        Some(COMMIT)
-    );
+    let hit = find_entry(&two, ("org/m", COMMIT), None).unwrap();
+    assert_eq!(hit.1.as_deref(), Some(COMMIT));
     assert_eq!(request_name("org/d x"), "tessera-org_d_x");
 }
 
