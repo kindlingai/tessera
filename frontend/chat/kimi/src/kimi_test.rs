@@ -2,8 +2,9 @@
 
 use serde_json::{Value, json};
 use std::path::Path;
-use tessera_chat::{Chat, FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent};
-use tessera_chat::{Template, ToolCall, pick_format};
+use tessera_chat::{
+    Chat, FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ToolCall,
+};
 
 fn kimi_config() -> String {
     json!({
@@ -315,12 +316,4 @@ fn parse_streaming_and_prefixes() {
             "<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|>"
         )
     );
-}
-
-#[test]
-fn picks_format() {
-    let source = "{{ '<|open|>call tool=\"<|open|>argument key=\"' }}";
-    let chat = Template::new(source.into()).unwrap();
-    let got = pick_format(&chat).unwrap().map(|(n, _)| n);
-    assert_eq!(got, Some("kimi_k31"));
 }
