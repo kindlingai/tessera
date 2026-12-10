@@ -193,9 +193,14 @@ pub(crate) fn group_index_rows(
     order.sort_by_key(|&r| (slots[r], pos[r]));
     let mut kv_buf = vec![0.0f32; ratio * dim];
     let mut kg_buf = vec![0.0f32; ratio * dim];
+    let mut prev = None;
     for r in order {
         let s = slots[r];
         let p = pos[r];
+        // Only the first of repeated filler rows writes.
+        if prev.replace((s, p)) == Some((s, p)) {
+            continue;
+        }
         if s >= seqs {
             return Err(Error::Mismatch(format!("slot {s} past {seqs}")));
         }

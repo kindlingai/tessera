@@ -109,6 +109,17 @@ fn store_keeps_rows() {
     close(&step(s, &[(0, 3, 7.)]), &[4.]);
 }
 
+#[test]
+fn store_keeps_first() {
+    let (g, s) = (kept(), &mut Store::default());
+    let rows = [(0, 0, 1.), (0, 1, 3.), (0, 1, 9.), (0, 1, 9.)];
+    // Copies of the last row leave its kept row.
+    close(
+        &firsts(run_kept(&g, &[], s, 0, &feeds(&rows))),
+        &[1., 2., 2., 2.],
+    );
+}
+
 fn fill_seq(sh: Vec<usize>, bias: f32) -> Tensor {
     let n: usize = sh.iter().product();
     let v = (0..n)

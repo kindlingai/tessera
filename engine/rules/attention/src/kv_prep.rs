@@ -76,6 +76,10 @@ fn kv_scatter(
     let in_at = row as u64 * width as u64;
     let slot = slots[row as u64];
     let pos = positions[row as u64];
+    // Only the first of repeated filler rows writes.
+    if row > 0u32 && slots[(row - 1u32) as u64] == slot && positions[(row - 1u32) as u64] == pos {
+        return;
+    }
     let out_at = kept_row(slot, pos) as u64 * width as u64;
     if lanes != 0 {
         let l = lane();
@@ -227,6 +231,10 @@ fn kv_scatter_int4(
     let in_at = row as u64 * 576u64;
     let slot = slots[row as u64];
     let pos = positions[row as u64];
+    // Only the first of repeated filler rows writes.
+    if row > 0u32 && slots[(row - 1u32) as u64] == slot && positions[(row - 1u32) as u64] == pos {
+        return;
+    }
     let dst_row = kept_row(slot, pos) as u64 * 416u64;
     let mut vals = [0.0f32; 16];
     let mut acc = 0.0f32;
