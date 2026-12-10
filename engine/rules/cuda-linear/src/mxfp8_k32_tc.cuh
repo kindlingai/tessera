@@ -521,6 +521,25 @@ TESSERA_FN void mk_mma_f16_fast(
 
 #endif
 
+TESSERA_FN void mk_cp_w_vec(u32* sw_row, u8& w_ph, const u8* w, u32 gr, bool ok, u64 row_bytes,
+                            u64 b_off, u64 w_total, u32 bytes, u32 c) {
+    u64 base = u64(gr) * row_bytes + b_off;
+    u32 ph = u32(base & 15ull);
+    if (c == 0u) w_ph = ok ? u8(ph) : 0u;
+    if (c >= ((ph + bytes + 15u) >> 4u)) return;
+    u64 p = (base & ~15ull) + (u64(c) << 4u);
+    if (ok && p + 16ull <= w_total) {
+        matmul::cp16(sw_row + (c << 2u), w + p, true);
+    } else if (ok && p < w_total) {
+        u8* dst = reinterpret_cast<u8*>(sw_row + (c << 2u));
+        u32 rem = u32(w_total - p);
+#pragma unroll
+        for (u32 j = 0u; j < 16u; j++) dst[j] = (j < rem) ? w[p + j] : 0u;
+    } else {
+        *reinterpret_cast<uint4*>(sw_row + (c << 2u)) = make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
 template <bool HC4>
 TESSERA_FN void mk_stage_fast(
     u32 (&sw)[128][28],
@@ -546,22 +565,7 @@ TESSERA_FN void mk_stage_fast(
             gr = n0 + r;
             ok = gr < out_cols;
         }
-        u64 base = u64(gr) * row_bytes + b_off;
-        u32 ph = u32(base & 15ull);
-        if (c == 0u) w_ph[r] = ok ? u8(ph) : 0u;
-        if (c >= ((ph + bytes + 15u) >> 4u)) return;
-        u64 aligned = base & ~15ull;
-        u64 p = aligned + (u64(c) << 4u);
-        if (ok && p + 16ull <= w_total) {
-            matmul::cp16(&sw[r][c << 2u], w + p, true);
-        } else if (ok && p < w_total) {
-            u8* dst = reinterpret_cast<u8*>(&sw[r][c << 2u]);
-            u32 rem = u32(w_total - p);
-#pragma unroll
-            for (u32 j = 0u; j < 16u; j++) dst[j] = (j < rem) ? w[p + j] : 0u;
-        } else {
-            *reinterpret_cast<uint4*>(&sw[r][c << 2u]) = make_uint4(0u, 0u, 0u, 0u);
-        }
+        mk_cp_w_vec(sw[r], w_ph[r], w, gr, ok, row_bytes, b_off, w_total, bytes, c);
     };
     u32 r4 = tid >> 2u;
     u32 c4 = tid & 3u;
@@ -826,22 +830,7 @@ TESSERA_FN void mk_stage_fast_n16(u32 (&sw)[64][24], u8 (&w_ph)[64], const u8* w
     u64 b_off = u64(b0) * 33ull;
     auto load_vec = [&](u32 r, u32 c) {
         u32 gc = n0 + (r & 15u), gr = (r >> 4u) * out_cols + gc;
-        bool ok = gc < out_cols;
-        u64 base = u64(gr) * row_bytes + b_off;
-        u32 ph = u32(base & 15ull);
-        if (c == 0u) w_ph[r] = ok ? u8(ph) : 0u;
-        if (c >= ((ph + bytes + 15u) >> 4u)) return;
-        u64 p = (base & ~15ull) + (u64(c) << 4u);
-        if (ok && p + 16ull <= w_total) {
-            matmul::cp16(&sw[r][c << 2u], w + p, true);
-        } else if (ok && p < w_total) {
-            u8* dst = reinterpret_cast<u8*>(&sw[r][c << 2u]);
-            u32 rem = u32(w_total - p);
-#pragma unroll
-            for (u32 j = 0u; j < 16u; j++) dst[j] = (j < rem) ? w[p + j] : 0u;
-        } else {
-            *reinterpret_cast<uint4*>(&sw[r][c << 2u]) = make_uint4(0u, 0u, 0u, 0u);
-        }
+        mk_cp_w_vec(sw[r], w_ph[r], w, gr, gc < out_cols, row_bytes, b_off, w_total, bytes, c);
     };
     u32 r2 = tid >> 1u, c2 = tid & 1u;
     load_vec(r2, c2);

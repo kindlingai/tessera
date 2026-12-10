@@ -617,23 +617,17 @@ extern "C" __global__ __launch_bounds__(MK_TC_THREADS, MK_TC_MIN) void mk_hc_tc(
     mk_tc<true, 64u, 64u, 2u, 4u, 2u, MK_TC_THREADS, true>(x, w, hn, out, m, h, k, hc, flags);
 }
 
-extern "C" __global__ __launch_bounds__(MK_TC_THREADS, MK_N16_M16_BLK) void mk_hc4_m16_tc(
-    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
-    (void)hc;
-    mk_tc_fast_n16<16u>(x, w, hn, out, m, h, k, flags);
-}
+#define MK_HC4_N16(NAME, BM, BLK)                                                                  \
+    extern "C" __global__ __launch_bounds__(MK_TC_THREADS, BLK) void NAME(                         \
+        const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) { \
+        (void)hc;                                                                                  \
+        mk_tc_fast_n16<BM>(x, w, hn, out, m, h, k, flags);                                         \
+    }
 
-extern "C" __global__ __launch_bounds__(MK_TC_THREADS, MK_N16_M32_BLK) void mk_hc4_m32_tc(
-    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
-    (void)hc;
-    mk_tc_fast_n16<32u>(x, w, hn, out, m, h, k, flags);
-}
-
-extern "C" __global__ __launch_bounds__(MK_TC_THREADS, MK_N16_M64_BLK) void mk_hc4_m64_tc(
-    const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
-    (void)hc;
-    mk_tc_fast_n16<64u>(x, w, hn, out, m, h, k, flags);
-}
+MK_HC4_N16(mk_hc4_m16_tc, 16u, MK_N16_M16_BLK)
+MK_HC4_N16(mk_hc4_m32_tc, 32u, MK_N16_M32_BLK)
+MK_HC4_N16(mk_hc4_m64_tc, 64u, MK_N16_M64_BLK)
+#undef MK_HC4_N16
 
 extern "C" __global__ __launch_bounds__(MK_MM_THREADS, MK_TC_MIN) void mk_hc4_tc(
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {
