@@ -219,7 +219,7 @@ fn dfly_batch_matches_single() {
     let mut drafter = DflyDrafter::open(dfly_g, 32, dcfg.mask_token, &recipe, &settings).unwrap();
     load_drafter(&mut drafter, &dfly_w);
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
-    assert!(!batch.reuse());
+    assert!(batch.reuse());
     assert_eq!(
         collect_dfly_pair(&mut batch, [req(&p0, 8), req(&p1, 8)]),
         [want0.clone(), want1.clone()]
@@ -228,6 +228,34 @@ fn dfly_batch_matches_single() {
         collect_dfly_pair(&mut batch, [ask(&p0, 8, think), req(&p1, 8)]),
         [limited, want1]
     );
+}
+
+/// Turn two reuses turn one's rows and drafter ring.
+#[test]
+fn dfly_batch_reuses() {
+    let (plain_g, tapped_g, dfly_g, dcfg) =
+        dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 1));
+    let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 29));
+    let (recipe, settings) = (Recipe::default(), Settings::default());
+    let mut base = open_loaded(plain_g, 4096, &recipe, &settings, &target_w);
+    let (asks, want) = turns(&mut base, &[1, 3, 5, 7, 9, 11], 12);
+    let mut target = open_loaded(tapped_g, 4096, &recipe, &settings, &target_w);
+    let mut drafter = DflyDrafter::open(dfly_g, 4096, dcfg.mask_token, &recipe, &settings).unwrap();
+    load_drafter(&mut drafter, &dfly_w);
+    assert!(tessera_speculate::dfly_ring_slack(&drafter) < usize::MAX);
+    let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
+    assert!(batch.reuse());
+    let mut kept_rows = Vec::new();
+    for ((p, max), w) in asks.iter().zip(&want) {
+        let (tx, rx) = channel();
+        batch.submit(req(p, *max), Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(&collect_ids(&evs), w);
+        kept_rows.push(kept(&evs));
+    }
+    // Turn one leaves its last token unwritten.
+    assert_eq!(kept_rows, [0, 6 + 12 - 1]);
 }
 
 #[test]

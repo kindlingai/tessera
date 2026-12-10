@@ -71,10 +71,11 @@ pub trait SlotDraft<'a>: Sized {
     type Pre;
     /// Drafter state of one decoding answer.
     type Slot;
-    /// Whether the drafter supports prefix reuse.
-    const REUSE: bool = true;
-
     fn slots(&self) -> usize;
+    /// Whether the drafter supports prefix reuse.
+    fn reuses(&self) -> bool {
+        true
+    }
     /// Whether the last prompt row may join a prefill chunk.
     fn fast(p: &Prefill<Self::Pre>) -> bool;
     /// Returns the draft length policy for the batch.
@@ -177,6 +178,10 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         host: &mut Host,
     ) -> Res<Option<Self::Job>>;
     fn draft(r: &mut Round<'a, Self>, jobs: Vec<Self::Job>, taps: &TapsBuf, host: Host) -> Res<()>;
+    /// Sees one verified slot that ends this round.
+    fn ended(_r: &mut Round<'a, Self>, _v: (usize, &Verified), _taps: &TapsBuf) -> Res<()> {
+        Ok(())
+    }
     /// Drafts the round jobs and records the round time.
     fn finish(r: &mut Round<'a, Self>, end: RoundEnd<'_, Self::Job>) -> Res<()>;
     fn free(r: &mut Round<'a, Self>, slot: u32, history: Vec<u32>, peak: usize);
@@ -379,7 +384,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &picks)?;
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
         let (mut finished, mut keep) = (vec![false; s_count], vec![false; rows.len()]);
-        let mut checked = Vec::with_capacity(s_count);
+        let (mut checked, mut ended) = (Vec::with_capacity(s_count), Vec::new());
         for (i, &(off, k)) in spans.iter().enumerate() {
             let item = &mut self.active[i];
             let df_k = item.seq.suffix.draft_k(k);
@@ -400,11 +405,17 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             );
             D::verified(item, &v);
             match v.fin {
-                true => finished[i] = true,
+                true => {
+                    finished[i] = true;
+                    ended.push((i, v));
+                }
                 false => checked.push((i, v, df_k)),
             }
         }
         self.core.target.commit_rows(&keep)?;
+        for (i, v) in &ended {
+            D::ended(self, (*i, v), &raw_taps)?;
+        }
         let verify_ms = started.elapsed().as_secs_f64() * 1e3;
         let (mut jobs, mut host) = (Vec::with_capacity(s_count), None);
         for (i, v, df_k) in checked {
