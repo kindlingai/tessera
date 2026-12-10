@@ -5,6 +5,7 @@ mod runner;
 use std::path::Path;
 use tessera_chat::Template;
 use tessera_chat_formats as _;
+use tessera_chat_kimi as _;
 
 #[test]
 fn cases_match() {

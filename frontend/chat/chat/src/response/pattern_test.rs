@@ -1,13 +1,17 @@
 use super::pattern::TagDelims;
+use serde_json::Value;
+use tessera_chat_formats as _;
 
 #[test]
 fn tag_inline_flags() {
     let base = r"<parameter=(?P<key>[^>]+)>(?P<value>.*?)</parameter>";
     assert!(TagDelims::from_pattern(&format!("(?s){base}")).is_some());
-    for pat in [
-        r"(?s)<parameter=(?P<key>[^>\n]+)>\n?(?P<value>.*?)\n?</parameter>",
-        r"<arg_key>(?P<key>[\s\S]*?)</arg_key>\s*<arg_value>(?P<value>[\s\S]*?)</arg_value>",
-    ] {
+    for name in ["qwen35", "glm53"] {
+        let format = crate::FORMATS.iter().find(|f| f.name == name);
+        let v: Value = serde_json::from_str(format.expect(name).json).unwrap();
+        let pat = v["fields"]["tool_calls"]["content_args"]["pattern"]
+            .as_str()
+            .unwrap();
         let compiled = if pat.starts_with("(?") {
             pat.to_string()
         } else {

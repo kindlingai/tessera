@@ -2283,6 +2283,9 @@ dependencies = [
  "scattered-collect",
  "serde",
  "serde_json",
+ "sha2",
+ "tessera-chat-formats",
+ "tessera-chat-kimi",
  "tessera-testkit",
 ]
 
@@ -2290,12 +2293,7 @@ dependencies = [
 name = "tessera-chat-formats"
 version = "0.1.0"
 dependencies = [
- "jiff",
- "serde",
- "serde_json",
- "sha2",
  "tessera-chat",
- "tessera-testkit",
 ]
 
 [[package]]

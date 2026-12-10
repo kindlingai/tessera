@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use tessera_chat::{FORMATS, Template, pick_format as pick};
 use tessera_chat_formats as _;
+use tessera_chat_kimi as _;
 
 #[test]
 fn picks_builtin_format() {
@@ -31,6 +32,10 @@ fn picks_builtin_format() {
     }
     for (source, want) in [
         ("{{ '<tool_call>[' }}", Some("smollm2")),
+        (
+            "{{ '<|open|>call tool=\"<|open|>argument key=\"' }}",
+            Some("kimi_k31"),
+        ),
         ("no tools", None),
     ] {
         let chat = Template::new(source.into()).unwrap();

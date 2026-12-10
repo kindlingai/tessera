@@ -626,7 +626,7 @@ fn read_file(root: &Path, dir: &str, name: &str) -> Result<String, String> {
 }
 
 fn read_format(root: &Path, name: &str) -> Result<Value, String> {
-    let text = read_file(root, ".", &format!("{name}.json"))?;
+    let text = read_file(root, "../formats", &format!("{name}.json"))?;
     serde_json::from_str(&text).map_err(|e| format!("{name}.json: {e}"))
 }
 
