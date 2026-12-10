@@ -579,6 +579,46 @@ TESSERA_FN void mk_stage_fast(
     matmul::cp_commit();
 }
 
+template <u32 WM, u32 ML_COUNT, u32 OUT_ROWS, u32 OUT_STRIDE>
+TESSERA_FN void mk_scatter_acc(
+    float (&sm_out)[OUT_ROWS][OUT_STRIDE], const float (&acc)[WM][2][4],
+    u32 base_mi, u32 n_base, u32 g, u32 t) {
+#pragma unroll
+    for (u32 ml = 0u; ml < ML_COUNT; ml++) {
+        u32 mi = base_mi + ml;
+        u32 r0_s = (ml << 4u) + g;
+        u32 r1_s = r0_s + 8u;
+#pragma unroll
+        for (u32 ni = 0u; ni < 2u; ni++) {
+            u32 c_s = n_base + (ni << 3u) + (t << 1u);
+            *reinterpret_cast<float2*>(&sm_out[r0_s][c_s]) =
+                make_float2(acc[mi][ni][0], acc[mi][ni][1]);
+            *reinterpret_cast<float2*>(&sm_out[r1_s][c_s]) =
+                make_float2(acc[mi][ni][2], acc[mi][ni][3]);
+        }
+    }
+}
+
+template <u32 HSHIFT, u32 OUT_ROWS, u32 OUT_STRIDE>
+TESSERA_FN void mk_hc4_reduce8(
+    const float (&sm_out)[OUT_ROWS][OUT_STRIDE], u32 sr, u32 sc, u32 row, u32 col,
+    u32 m, u32 out_cols, const u8* hn, bool hn_bf16, u32 flags, u8* out, bool y_bf16) {
+    if (row >= m || col >= out_cols) return;
+    float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), s1 = s0;
+    u64 hn_row = u64(row) * 4ull * u64(out_cols) + u64(col);
+#pragma unroll
+    for (u32 h = 0u; h < 4u; h++) {
+        float4 lg0 = *reinterpret_cast<const float4*>(&sm_out[sr][(h << HSHIFT) + sc]);
+        float4 lg1 = *reinterpret_cast<const float4*>(&sm_out[sr][(h << HSHIFT) + sc + 4u]);
+        float4 hv0, hv1;
+        mk_ld_cs8(hn, hn_row + u64(h) * u64(out_cols), hn_bf16, hv0, hv1);
+        mk_hc4_add4(s0, lg0, hv0, flags);
+        mk_hc4_add4(s1, lg1, hv1, flags);
+    }
+    mk_st_cs8(out, u64(row) * u64(out_cols) + u64(col), y_bf16,
+              mk_scale4(s0, 0.25f), mk_scale4(s1, 0.25f));
+}
+
 template <bool HC4, u32 BM>
 TESSERA_FN void mk_tc_fast(
     const u8* __restrict__ x,
@@ -668,38 +708,12 @@ TESSERA_FN void mk_tc_fast(
 #pragma unroll
     for (u32 pass = 0u; pass < PASSES; pass++) {
         prim::block_sync();
-#pragma unroll
-        for (u32 ml = 0u; ml < 4u; ml++) {
-            u32 mi = (pass << 2u) + ml;
-            u32 r0_s = (ml << 4u) + g;
-            u32 r1_s = r0_s + 8u;
-#pragma unroll
-            for (u32 ni = 0u; ni < 2u; ni++) {
-                u32 c_s = n_base + (ni << 3u) + (t << 1u);
-                *reinterpret_cast<float2*>(&sm.out[r0_s][c_s]) =
-                    make_float2(acc[mi][ni][0], acc[mi][ni][1]);
-                *reinterpret_cast<float2*>(&sm.out[r1_s][c_s]) =
-                    make_float2(acc[mi][ni][2], acc[mi][ni][3]);
-            }
-        }
+        mk_scatter_acc<WM, 4u>(sm.out, acc, pass << 2u, n_base, g, t);
         prim::block_sync();
         if constexpr (HC4) {
-            u32 sr = tid >> 2u, sc = (tid & 3u) << 3u, col = n0 + sc, row = r0 + (pass << 6u) + sr;
-            if (row < m && col < out_cols) {
-                float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), s1 = s0;
-                u64 hn_row = u64(row) * 4ull * u64(out_cols) + u64(col);
-#pragma unroll
-                for (u32 h = 0u; h < 4u; h++) {
-                    float4 lg0 = *reinterpret_cast<const float4*>(&sm.out[sr][(h << 5u) + sc]);
-                    float4 lg1 = *reinterpret_cast<const float4*>(&sm.out[sr][(h << 5u) + sc + 4u]);
-                    float4 hv0, hv1;
-                    mk_ld_cs8(hn, hn_row + u64(h) * u64(out_cols), hn_bf16, hv0, hv1);
-                    mk_hc4_add4(s0, lg0, hv0, flags);
-                    mk_hc4_add4(s1, lg1, hv1, flags);
-                }
-                mk_st_cs8(out, u64(row) * u64(out_cols) + u64(col), y_bf16,
-                          mk_scale4(s0, 0.25f), mk_scale4(s1, 0.25f));
-            }
+            u32 sr = tid >> 2u, sc = (tid & 3u) << 3u;
+            mk_hc4_reduce8<5u>(sm.out, sr, sc, r0 + (pass << 6u) + sr, n0 + sc,
+                               m, out_cols, hn, hn_bf16, flags, out, y_bf16);
         } else {
             u32 tr = tid >> 4u;
             u32 sc = (tid & 15u) << 3u;
@@ -916,37 +930,13 @@ TESSERA_FN void mk_tc_fast_n16(const u8* __restrict__ x, const u8* __restrict__ 
 #endif
 
     prim::block_sync();
-#pragma unroll
-    for (u32 mi = 0u; mi < WM; mi++) {
-        u32 r0_s = (mi << 4u) + g, r1_s = r0_s + 8u;
-#pragma unroll
-        for (u32 ni = 0u; ni < 2u; ni++) {
-            u32 c_s = n_base + (ni << 3u) + (t << 1u);
-            *reinterpret_cast<float2*>(&sm.out[r0_s][c_s]) =
-                make_float2(acc[mi][ni][0], acc[mi][ni][1]);
-            *reinterpret_cast<float2*>(&sm.out[r1_s][c_s]) =
-                make_float2(acc[mi][ni][2], acc[mi][ni][3]);
-        }
-    }
+    mk_scatter_acc<WM, WM>(sm.out, acc, 0u, n_base, g, t);
     prim::block_sync();
 
     if constexpr (BM == 64u) {
-        u32 sr = tid >> 1u, sc = (tid & 1u) << 3u, col = n0 + sc, row = r0 + sr;
-        if (row < m && col < out_cols) {
-            float4 s0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), s1 = s0;
-            u64 hn_row = u64(row) * 4ull * u64(out_cols) + u64(col);
-#pragma unroll
-            for (u32 h = 0u; h < 4u; h++) {
-                float4 lg0 = *reinterpret_cast<const float4*>(&sm.out[sr][(h << 4u) + sc]);
-                float4 lg1 = *reinterpret_cast<const float4*>(&sm.out[sr][(h << 4u) + sc + 4u]);
-                float4 hv0, hv1;
-                mk_ld_cs8(hn, hn_row + u64(h) * u64(out_cols), hn_bf16, hv0, hv1);
-                mk_hc4_add4(s0, lg0, hv0, flags);
-                mk_hc4_add4(s1, lg1, hv1, flags);
-            }
-            mk_st_cs8(out, u64(row) * u64(out_cols) + u64(col), y_bf16,
-                      mk_scale4(s0, 0.25f), mk_scale4(s1, 0.25f));
-        }
+        u32 sr = tid >> 1u, sc = (tid & 1u) << 3u;
+        mk_hc4_reduce8<4u>(sm.out, sr, sc, r0 + sr, n0 + sc,
+                           m, out_cols, hn, hn_bf16, flags, out, y_bf16);
     } else {
         u32 sr = tid >> 2u, sc = (tid & 3u) << 2u, col = n0 + sc, row = r0 + sr;
         if (sr < BM && row < m && col < out_cols) {
