@@ -99,27 +99,21 @@ pub fn make_ids(positions: &[u32], picks: usize, ctx: usize, scatter: bool) -> V
     ids
 }
 
-pub fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
-    assert_eq!(a.len(), b.len());
-    let mut best = 0.0f32;
-    let mut at = 0usize;
-    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+/// The testkit `max_abs_diff`. Panics on a non-finite value.
+pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    let most = tessera_testkit::max_abs_diff(a, b);
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
         assert!(
             x.is_finite() && y.is_finite(),
             "non-finite at {i}: {x} vs {y}"
         );
-        let d = (x - y).abs();
-        if d > best {
-            best = d;
-            at = i;
-        }
     }
-    (best, at)
+    most
 }
 
 pub fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
-    let (worst, at) = max_abs_diff(got, want);
-    assert!(worst <= tol, "{label}: max_abs={worst:.5} > {tol} at {at}");
+    let worst = max_abs_diff(got, want);
+    assert!(worst <= tol, "{label}: max_abs={worst:.5} > {tol}");
 }
 
 /// `assert_close` on the first output of `got` and `want`.
