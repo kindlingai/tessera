@@ -45,6 +45,20 @@ impl Stream for DraftWeights {
     }
 }
 
+/// Whether the drafter checkpoint carries per-head Q/K norms.
+pub(crate) fn has_norms(slices: &[Slice]) -> bool {
+    slices
+        .iter()
+        .any(|s| s.name.contains("q_norm") || s.name.contains("q.norm"))
+}
+
+/// Drafter KV capacity for sliding-window models.
+pub(crate) fn draft_context(context: u64, sliding_window: Option<u64>) -> u64 {
+    sliding_window.map_or(context, |w| {
+        context.min(w.saturating_add(32_768).next_power_of_two())
+    })
+}
+
 /// Host cache capacity in rows for DFlash token embeddings.
 const DRAFT_EMBED_CACHE_ROWS: usize = 2048;
 
@@ -167,4 +181,114 @@ pub(crate) fn resolve_target_vocab(
     }
     first.map_err(|e| format!("target_vocab override check failed: {e} ({hint})"))?;
     Ok(override_path)
+}
+
+const D2T_NAMES: [&str; 4] = ["d2t", "model.d2t", "d2t.weight", "model.d2t.weight"];
+const D2T_FILES: [&str; 4] = [
+    "d2t.safetensors",
+    "dense/d2t.safetensors",
+    "dense/exlr8-vocab.safetensors",
+    "model.safetensors",
+];
+
+fn decode_d2t_bytes(
+    dtype: &str,
+    raw: &[u8],
+    draft_vocab: usize,
+    target_vocab: u64,
+    origin: &str,
+) -> Result<Vec<u32>> {
+    let mut out = Vec::with_capacity(draft_vocab);
+    match dtype {
+        "U32" => {
+            if raw.len() != draft_vocab * 4 {
+                return Err(format!("{origin}: d2t byte length mismatch").into());
+            }
+            for &c in raw.as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(c));
+            }
+        }
+        "I32" => {
+            if raw.len() != draft_vocab * 4 {
+                return Err(format!("{origin}: d2t byte length mismatch").into());
+            }
+            for &c in raw.as_chunks::<4>().0 {
+                let v = i32::from_le_bytes(c);
+                let u =
+                    u32::try_from(v).map_err(|_| format!("{origin}: negative d2t token id {v}"))?;
+                out.push(u);
+            }
+        }
+        "I64" => {
+            if raw.len() != draft_vocab * 8 {
+                return Err(format!("{origin}: d2t byte length mismatch").into());
+            }
+            for &c in raw.as_chunks::<8>().0 {
+                let v = i64::from_le_bytes(c);
+                let u = u32::try_from(v)
+                    .map_err(|_| format!("{origin}: d2t token id {v} out of u32 range"))?;
+                out.push(u);
+            }
+        }
+        other => {
+            return Err(format!("{origin}: unsupported d2t dtype {other:?}").into());
+        }
+    }
+    if let Some(&bad) = out.iter().find(|&&id| id as u64 >= target_vocab) {
+        return Err(
+            format!("{origin}: d2t token id {bad} out of target vocab 0..{target_vocab}").into(),
+        );
+    }
+    Ok(out)
+}
+
+/// Loads and validates a focused-vocab `d2t` remap table (`[draft_vocab]`).
+pub(crate) fn read_d2t(
+    draft_dir: &std::path::Path,
+    offer: &dyn Offer,
+    draft_vocab: u64,
+    target_vocab: u64,
+) -> Result<Vec<u32>> {
+    let want = draft_vocab as usize;
+    for rel in D2T_FILES {
+        let p = draft_dir.join(rel);
+        if !p.is_file() {
+            continue;
+        }
+        let file = tessera_checkpoint::File::open(&p)?;
+        for name in D2T_NAMES {
+            let Some(shape) = file.shape(name) else {
+                continue;
+            };
+            if shape != [want] {
+                return Err(format!("{}: {name} shape {shape:?} != [{want}]", p.display()).into());
+            }
+            let dtype = file
+                .dtype(name)
+                .ok_or_else(|| format!("{}: {name} missing dtype", p.display()))?;
+            let raw = file.bytes(name)?;
+            return decode_d2t_bytes(dtype, &raw, want, target_vocab, &p.display().to_string());
+        }
+    }
+    for name in D2T_NAMES {
+        if let Some(sp) = offer.raw_span(name)? {
+            if sp.shape != [want] {
+                return Err(format!("{name}: shape {:?} != [{want}]", sp.shape).into());
+            }
+            let file = tessera_checkpoint::File::open(&sp.path)?;
+            let raw = file.bytes(name)?;
+            return decode_d2t_bytes(
+                &sp.dtype,
+                &raw,
+                want,
+                target_vocab,
+                &sp.path.display().to_string(),
+            );
+        }
+    }
+    Err(format!(
+        "draft_vocab_size={draft_vocab} requires a d2t remap tensor in {}",
+        draft_dir.display()
+    )
+    .into())
 }

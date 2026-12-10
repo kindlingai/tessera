@@ -38,3 +38,52 @@ fn target_vocab_resolution() {
         assert!(msg.contains(w), "{msg}");
     }
 }
+
+#[test]
+fn read_d2t_checks() {
+    use crate::dflash_ple::read_d2t;
+    use tessera_checkpoint::{Error, Offer, Slice};
+    struct E;
+    impl Offer for E {
+        fn slices(&self) -> Vec<Slice> {
+            Vec::new()
+        }
+        fn floats(&self, _: &str) -> Result<Vec<f32>, Error> {
+            unreachable!()
+        }
+        fn float_rows(&self, _: &str, _: (usize, usize)) -> Result<Vec<f32>, Error> {
+            unreachable!()
+        }
+        fn packed(&self, _: &str) -> Result<Vec<u8>, Error> {
+            unreachable!()
+        }
+    }
+    let d = tessera_testkit::Scratch::new("d2t");
+    let put = |dt: &str, raw: &[u8]| {
+        let s = format!(
+            r#"{{"d2t":{{"dtype":"{dt}","shape":[3],"data_offsets":[0,{}]}}}}"#,
+            raw.len()
+        );
+        let mut h = s.into_bytes();
+        h.resize(h.len().next_multiple_of(8), b' ');
+        std::fs::write(
+            d.join("d2t.safetensors"),
+            [(h.len() as u64).to_le_bytes().as_slice(), &h, raw].concat(),
+        )
+        .unwrap();
+    };
+    let b = |xs: &[u32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let i = |xs: &[i32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let l = |xs: &[i64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    for (dt, raw, ok) in [
+        ("U32", b(&[2, 9, 15]), Some(vec![2, 9, 15])),
+        ("I32", i(&[1, 4, 8]), Some(vec![1, 4, 8])),
+        ("I32", i(&[1, -1, 8]), None),
+        ("I64", l(&[0, 7, 14]), Some(vec![0, 7, 14])),
+    ] {
+        put(dt, &raw);
+        assert_eq!(read_d2t(&d, &E, 3, 16).ok(), ok);
+    }
+    put("U32", &b(&[2, 9, 15]));
+    assert!(read_d2t(&d, &E, 3, 15).is_err() && read_d2t(&d, &E, 4, 16).is_err());
+}

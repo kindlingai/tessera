@@ -13,7 +13,7 @@ pub use config::{
     BridgeConfig, Config, ConvConfig, DraftQuant, MarkovConfig, MixAsk, SelectorConfig, TargetSpec,
     TargetVocab, TieredHeadConfig, default_layers,
 };
-use config::{KFLY_TAP_FFN, VALID_VOCAB};
+use config::{DRAFT_VOCAB, KFLY_TAP_FFN, VALID_VOCAB};
 use markov::MarkovWeights;
 
 use crate::decoder::{HeadNorm, Layer, Mlp};
@@ -669,11 +669,20 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
         "dflash host embed requires untied output head"
     );
     let m = Model::new(c.dims());
+    let draft_head = |m: &Model| {
+        let mut path = vec![PathSeg::Field("head".into())];
+        Embed::declare(m, &mut path, &[DRAFT_VOCAB.into(), Hidden.into()])
+    };
     let (embed, fc, hidden_norm, layers, norm, head) = if host_embed {
         let (b, head) = if c.tiered_head.is_some() {
             (
                 DrafterBody::<N, F, D>::declare(&m, &mut Vec::new(), &[]),
                 None,
+            )
+        } else if c.draft_vocab.is_some() {
+            (
+                DrafterBody::<N, F, D>::declare(&m, &mut Vec::new(), &[]),
+                Some(draft_head(&m)),
             )
         } else {
             with_head::<DrafterBody<N, F, D>>(&m, c.tied)
@@ -682,6 +691,11 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     } else {
         let (w, head) = if c.tiered_head.is_some() {
             (Drafter::<N, F, D>::declare(&m, &mut Vec::new(), &[]), None)
+        } else if c.draft_vocab.is_some() {
+            (
+                Drafter::<N, F, D>::declare(&m, &mut Vec::new(), &[]),
+                Some(draft_head(&m)),
+            )
         } else {
             with_head::<Drafter<N, F, D>>(&m, c.tied)
         };

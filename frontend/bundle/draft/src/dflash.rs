@@ -78,8 +78,11 @@ pub struct DFlash {
     pub taps: Vec<u64>,
     /// Verified target vocabulary shard override, if any.
     pub target_vocab: Option<PathBuf>,
+    /// Optional draft-to-target token remap table (`draft_vocab_size < vocab_size`).
+    pub d2t: Option<Vec<u32>>,
 }
 
+pub(crate) use crate::dflash_ple::{draft_context, has_norms};
 use crate::dflash_ple::{is_embed, is_embed_norm, is_head, is_stacked_bridge, take_part};
 
 /// Drafter slices supplemented by target embed, embed_norm, and output head.
@@ -255,13 +258,6 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
         }
     }
     rules
-}
-
-/// Whether the drafter checkpoint carries per-head Q/K norms.
-pub(crate) fn has_norms(slices: &[Slice]) -> bool {
-    slices
-        .iter()
-        .any(|s| s.name.contains("q_norm") || s.name.contains("q.norm"))
 }
 
 /// Reads the target's shared dimensions from `dir/config.json`.
@@ -966,6 +962,12 @@ pub fn load(
     })
     .map_err(|e| tessera_bundle_core::names::context(e, "DFlash drafter", None))?;
     drop(combined);
+    let d2t = config
+        .draft_vocab
+        .map(|dv| {
+            crate::dflash_ple::read_d2t(draft_dir, draft_offer.as_ref(), dv, config.stack.vocab)
+        })
+        .transpose()?;
     let weights = Weights::Streamed(Box::new(DraftWeights {
         graph: graph.clone(),
         draft: draft_offer,
@@ -987,13 +989,6 @@ pub fn load(
         causal: config.causal,
         taps: tap_layers,
         target_vocab,
+        d2t,
     })
-}
-
-/// Drafter KV capacity for sliding-window models.
-pub(crate) fn draft_context(context: u64, sliding_window: Option<u64>) -> u64 {
-    match sliding_window {
-        Some(w) => context.min(w.saturating_add(32_768).next_power_of_two()),
-        None => context,
-    }
 }

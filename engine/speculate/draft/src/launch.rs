@@ -93,14 +93,24 @@ pub(crate) fn ttt_read_batch(
     ttt: &mut tessera_models::dflash_ttt::TttState,
     runner: &mut dyn Run,
     outputs: &[Slot],
-    n: usize,
-    count: usize,
+    (n, count): (usize, usize),
+    d2t: Option<&[u32]>,
 ) -> Result<Option<Vec<crate::speculate::DraftOut>>, Error> {
     let Some(o) = ttt.output_order() else {
         return Ok(None);
     };
-    let base = o.base.map(|b| runner.ids(outputs[b])).transpose()?;
-    let (ids, raw) = (runner.ids(outputs[o.ids])?, runner.read(outputs[o.vals])?);
+    let mut base = o.base.map(|b| runner.ids(outputs[b])).transpose()?;
+    let (mut ids, raw) = (runner.ids(outputs[o.ids])?, runner.read(outputs[o.vals])?);
+    if let Some(map) = d2t {
+        for id in &mut ids {
+            *id = map[*id as usize];
+        }
+        if let Some(ref mut b) = base {
+            for id in b {
+                *id = map[*id as usize];
+            }
+        }
+    }
     let vals = raw.floats().map_err(RunError::from)?;
     let conf = o
         .conf

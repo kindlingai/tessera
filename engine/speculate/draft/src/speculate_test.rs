@@ -284,3 +284,55 @@ fn drafter_embed_parity() {
         }
     }
 }
+
+#[test]
+fn d2t_couples_logits() {
+    use tessera_engine_hooks::gumbel::{GumbelKey, decode_logits, decode_logits_mapped};
+    use tessera_engine_hooks::sample::Sampling;
+    let mut cfg = Sampling::default();
+    (cfg.temperature, cfg.top_p, cfg.seed) = (0.9, 0.95, Some(77));
+    let key = GumbelKey {
+        sampling: cfg,
+        think_phase: None,
+        seed: 77,
+        pos: 5,
+    };
+    let (d2t, s0, s1) = ([2u32, 5, 7], [1.4f32, 2.3, 1.9], [0.8f32, 1.2, 2.5]);
+    let mut full = vec![-1e9f32; 20];
+    for (s, row) in [s0, s1].iter().enumerate() {
+        for (j, &t) in d2t.iter().enumerate() {
+            full[s * 10 + t as usize] = row[j];
+        }
+    }
+    let m = decode_logits_mapped(
+        &[s0, s1].concat(),
+        None,
+        None,
+        (2, false),
+        &[Some(key)],
+        Some(&d2t),
+    )
+    .unwrap();
+    let f = decode_logits(&full, None, None, (2, false), &[Some(key)]).unwrap();
+    let g = decode_logits_mapped(
+        &[s0, s1].concat(),
+        Some(&[1, 2]),
+        None,
+        (2, false),
+        &[None],
+        Some(&d2t),
+    )
+    .unwrap();
+    assert_eq!((&m[0].0, &g[0].0), (&f[0].0, &vec![5, 7]));
+    assert!(
+        decode_logits_mapped(
+            &[s0, s1].concat(),
+            None,
+            None,
+            (2, false),
+            &[None],
+            Some(&[0, 1])
+        )
+        .is_none()
+    );
+}

@@ -90,10 +90,15 @@ impl Drafter {
         let (Some(id_s), Some(val_s)) = (at(out.ids_out), at(out.vals_out)) else {
             return Ok(Vec::new());
         };
-        let (ids, vals) = (
+        let (mut ids, vals) = (
             self.core.runner.ids(id_s)?,
             floats(&mut *self.core.runner, val_s)?,
         );
+        if let Some(map) = &self.d2t {
+            for id in &mut ids {
+                *id = map[*id as usize];
+            }
+        }
         Ok(out.parse_top1(&ids, &vals))
     }
 
@@ -182,10 +187,15 @@ impl Drafter {
             .exec_entry(1, &feeds[..nf], &[], &sizes, wants, true)?;
         self.beam.note_launch(picks);
         let role = |r| self.slot_in(1, wants, &out, |_, o| o == r);
-        let ids = self
+        let mut ids = self
             .core
             .runner
             .ids(role(Role::Tokens).ok_or(Error::Rows)?)?;
+        if let Some(map) = &self.d2t {
+            for id in &mut ids {
+                *id = map[*id as usize];
+            }
+        }
         let probs = role(Role::Taps)
             .map(|s| floats(&mut *self.core.runner, s))
             .transpose()?;

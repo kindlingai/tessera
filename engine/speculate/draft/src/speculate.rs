@@ -4,7 +4,7 @@ use crate::launch::{ttt_note_launch, ttt_read_batch};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits};
+use tessera_engine_hooks::gumbel::{GumbelKey, conf_lps, decode_lattice, decode_logits_mapped};
 use tessera_engine_hooks::{
     Error, Lanes, Place, PleStore, TapsIn, context_bucket, open_rank, resolve_engine, stored_device,
 };
@@ -334,6 +334,7 @@ pub struct Drafter {
     pub ttt: TttState,
     pub(crate) beam: BeamState,
     pub(crate) overlap: crate::overlap::OverlapState,
+    pub(crate) d2t: Option<Vec<u32>>,
 }
 
 draft_methods!(Drafter, full);
@@ -540,12 +541,29 @@ impl Drafter {
             ttt,
             beam,
             overlap: crate::overlap::OverlapState::default(),
+            d2t: None,
         })
     }
 
     /// Sets whether draft block queries attend causally within the block.
     pub fn set_causal(&mut self, causal: bool) {
         self.causal = causal;
+    }
+
+    /// Attaches a draft-to-target vocabulary remap table (`[draft_vocab_size]`).
+    pub fn set_d2t(&mut self, d2t: Vec<u32>) -> Result<(), Error> {
+        let want = self
+            .core
+            .graph
+            .dims
+            .iter()
+            .find(|d| d.name == tessera_graph::DimName::named("DraftVocab"))
+            .map(|d| d.size.max() as usize);
+        if want.is_some_and(|w| d2t.len() != w) || d2t.is_empty() {
+            return Err(Error::Rows);
+        }
+        self.d2t = Some(d2t);
+        Ok(())
     }
 
     /// Validates and attaches a host PLE store for `Role::Ple` graphs.
@@ -760,8 +778,13 @@ impl Drafter {
     ) -> Result<Vec<DraftOut>, Error> {
         let (n, count) = (self.draft_k, keys.len());
         if !keys.iter().any(Option::is_some)
-            && let Some(res) =
-                ttt_read_batch(&mut self.ttt, &mut *self.core.runner, outputs, n, count)?
+            && let Some(res) = ttt_read_batch(
+                &mut self.ttt,
+                &mut *self.core.runner,
+                outputs,
+                (n, count),
+                self.d2t.as_deref(),
+            )?
         {
             return Ok(res);
         }
@@ -792,28 +815,36 @@ impl Drafter {
             };
             let raw = self.core.runner.read(l_slot)?;
             let logits = raw.floats().map_err(tessera_run::Error::from)?;
-            let mut out = decode_logits(
+            let mut out = decode_logits_mapped(
                 logits,
                 toks.as_deref(),
                 probs.as_deref(),
                 (n, self.has_markov),
                 keys,
+                self.d2t.as_deref(),
             )
             .ok_or(Error::Rows)?;
-            self.ttt.rerank_mixed(
-                &mut out,
-                logits,
-                toks.as_deref(),
-                probs.as_deref(),
-                n,
-                keys.iter().map(Option::is_some),
-            );
+            if self.d2t.is_none() {
+                self.ttt.rerank_mixed(
+                    &mut out,
+                    logits,
+                    toks.as_deref(),
+                    probs.as_deref(),
+                    n,
+                    keys.iter().map(Option::is_some),
+                );
+            }
             return Ok(out);
         }
         let t_slot = self
             .slot_by_role(outputs, Role::Tokens)
             .ok_or(Error::Rows)?;
-        let ids = self.core.runner.ids(t_slot)?;
+        let mut ids = self.core.runner.ids(t_slot)?;
+        if let Some(map) = &self.d2t {
+            for id in &mut ids {
+                *id = map[*id as usize];
+            }
+        }
         Ok((0..count)
             .map(|i| {
                 (
