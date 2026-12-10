@@ -1,4 +1,4 @@
-use crate::loader::{File, Held, find_entry, snapshot, verified};
+use crate::loader::{File, Held, find_entry, request_name, snapshot, verified};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -45,8 +45,8 @@ fn store(dir: &Path, files: &[(&str, Vec<u8>)]) {
     }
 }
 
-/// Answers the local API, recording each request body.
-fn answer(mut s: impl Read + Write, token: Option<&str>, asks: &Mutex<Vec<Value>>) {
+/// Answers the local API as `state`, recording each request body.
+fn answer(mut s: impl Read + Write, token: Option<&str>, state: &str, asks: &Mutex<Vec<Value>>) {
     let mut reader = BufReader::new(&mut s);
     let (mut line, mut len, mut auth) = (String::new(), 0, String::new());
     reader.read_line(&mut line).unwrap();
@@ -78,7 +78,10 @@ fn answer(mut s: impl Read + Write, token: Option<&str>, asks: &Mutex<Vec<Value>
                 .unwrap()
                 .push(serde_json::from_slice(&body).unwrap());
         }
-        (200, json!({"state": "ready", "revision": "main"}))
+        (
+            200,
+            json!({"state": state, "revision": "main", "error": "bad"}),
+        )
     };
     let out = out.to_string();
     let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\n\r\n", out.len());
@@ -91,6 +94,7 @@ fn mock(
     name: &str,
     files: &[(&str, Vec<u8>)],
     tcp: Option<&str>,
+    state: &'static str,
 ) -> (ModelLoader, Arc<Mutex<Vec<Value>>>) {
     let dir = tessera_testkit::scratch(&format!("{}-loader-{name}", std::process::id()));
     store(&dir, files);
@@ -104,7 +108,7 @@ fn mock(
             let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             std::thread::spawn(move || {
                 for s in listener.incoming() {
-                    answer(s.unwrap(), None, &seen);
+                    answer(s.unwrap(), None, state, &seen);
                 }
             });
             format!("unix:{}", sock.display())
@@ -114,7 +118,7 @@ fn mock(
             let addr = listener.local_addr().unwrap().to_string();
             std::thread::spawn(move || {
                 for s in listener.incoming() {
-                    answer(s.unwrap(), token.as_deref(), &seen);
+                    answer(s.unwrap(), token.as_deref(), state, &seen);
                 }
             });
             addr
@@ -152,8 +156,10 @@ fn exlr8_tier_spans() {
         ("experts/exlr8-layer-001.k2.safetensors", vec![2]),
         ("experts/exlr8-layer-001.k3.safetensors", vec![3]),
         ("experts/exlr8-layer-001.k4.safetensors", vec![4]),
+        ("drafter/d.pack", vec![5]),
+        ("ple/p.bin", vec![6]),
     ];
-    let (loader, asks) = mock("exlr8", &files, None);
+    let (loader, asks) = mock("exlr8", &files, None, "ready");
     let dir = fetch(&loader, Some(3), Some("x"));
     assert_eq!(dir, loader.store.join("models/m/main"));
     let last = asks.lock().unwrap().last().cloned().unwrap();
@@ -164,6 +170,7 @@ fn exlr8_tier_spans() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert!(include.contains(&"experts/exlr8-layer-001.k3.safetensors"));
+    assert!(include.contains(&"drafter/d.pack") && include.contains(&"ple/p.bin"));
     assert!(
         !include
             .iter()
@@ -192,9 +199,12 @@ fn tcp_token_plain() {
         ("model.safetensors", safetensors("0", &["w"])),
         ("README.md", b"x".to_vec()),
     ];
-    let (loader, asks) = mock("tcp", &files, Some("secret"));
+    let (loader, asks) = mock("tcp", &files, Some("secret"), "ready");
     fetch(&loader, None, None);
     let last = asks.lock().unwrap().last().cloned().unwrap();
+    // A second boot asks for the same pieces.
+    fetch(&loader, None, None);
+    assert_eq!(asks.lock().unwrap().last(), Some(&last));
     let include = last["include"].as_array().unwrap();
     assert!(include.contains(&json!("model.safetensors")));
     assert!(!include.contains(&json!("README.md")));
@@ -233,6 +243,26 @@ fn catalog_entries() {
         find_entry(&two, "org/m", COMMIT).unwrap().1.as_deref(),
         Some(COMMIT)
     );
+    assert_eq!(request_name("org/d x"), "tessera-org_d_x");
+}
+
+#[test]
+fn errors_name_cause() {
+    let files = [("config.json", b"{}".to_vec())];
+    let fail = |loader: &ModelLoader, commit: &str| {
+        let spec = ("org/m", commit);
+        let err = snapshot(loader, spec, None, None, &Progress::default()).unwrap_err();
+        err.to_string()
+    };
+    let (bad, _) = mock("invalid", &files, None, "invalid");
+    assert!(fail(&bad, COMMIT).contains("is invalid: bad"));
+    let (loader, _) = mock("pins", &files, None, "ready");
+    assert!(fail(&loader, &"f".repeat(40)).contains("the recipe pins"));
+    let down = ModelLoader {
+        addr: "unix:/tmp/tl-none.sock".into(),
+        ..loader
+    };
+    assert!(fail(&down, COMMIT).contains("is it running"));
 }
 
 #[test]

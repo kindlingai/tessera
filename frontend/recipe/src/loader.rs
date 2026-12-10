@@ -250,7 +250,7 @@ pub(crate) fn find_entry(
 }
 
 /// A request name for catalog model `model`.
-fn request_name(model: &str) -> String {
+pub(crate) fn request_name(model: &str) -> String {
     let mut name = String::from("tessera-");
     for c in model.chars() {
         let keep = c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
