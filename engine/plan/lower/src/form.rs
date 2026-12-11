@@ -7,7 +7,7 @@ use tessera_engine_settings::Reads;
 use tessera_graph::{Graph, PathSeg};
 use tessera_mem::Tensor;
 
-pub(crate) use tessera_codegen::form::INT4_512_FORM;
+pub(crate) use tessera_codegen::form::{INT4_512_FORM, U8_FORM};
 pub use tessera_codegen::form::{
     BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
     NVFP4_G16_FORM, U32_FORM, named,

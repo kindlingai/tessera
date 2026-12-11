@@ -4,7 +4,7 @@
 mod attend_test;
 mod delta_dec;
 mod group_index;
-mod qsa;
+pub mod qsa;
 mod split_q;
 mod stage;
 #[cfg(test)]

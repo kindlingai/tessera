@@ -2,6 +2,7 @@
 
 mod own;
 mod pin;
+mod qsa_cert;
 
 use crate::Extent;
 use crate::Share;
@@ -12,7 +13,8 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
-pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
+pub use own::{sliding_ring, sliding_ring_slack};
+pub use qsa_cert::kept_row_widths;
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
@@ -26,35 +28,6 @@ pub const RING_CHUNK: usize = 2048;
 /// Entry outputs a launch reads, one bit each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Wants(pub u32);
-
-impl Wants {
-    pub const ALL: Self = Self(u32::MAX);
-    /// No outputs: the launch only appends kept rows and state.
-    pub const NONE: Self = Self(0);
-
-    /// The outputs of `entry` with `role`.
-    pub fn role(g: &Graph, entry: usize, role: Role) -> Self {
-        Self::roles(g, entry, &[role])
-    }
-
-    /// The outputs of `entry` matching any of `roles`.
-    pub fn roles(g: &Graph, entry: usize, roles: &[Role]) -> Self {
-        let outputs = g.entries.get(entry).map_or(&[][..], |e| &e.outputs);
-        let at = outputs
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| roles.contains(&o.role));
-        let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(31)));
-        // Wide entries take all or none, `upto` refuses the rest.
-        let some = outputs.len() > 32 && n > 0 && n < outputs.len();
-        Self(if some { 1 } else { bits })
-    }
-
-    /// Whether the launch reads output `output`.
-    pub fn has(self, output: usize) -> bool {
-        self.0 >> output.min(31) & 1 == 1
-    }
-}
 
 /// A node of the view. Arguments come before their readers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -151,6 +124,13 @@ pub struct Tree<'a> {
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
     pub knobs: Knobs,
+    /// Shared memory limit per thread group on the platform.
+    pub group_bytes: usize,
+    pub(crate) is_cuda: bool,
+    pub(crate) favored: Option<String>,
+    pub(crate) barred: Vec<String>,
+    pub(crate) scoped: Vec<crate::recipe::Scoped>,
+    pub(crate) labels: Vec<String>,
     /// The platform's architecture name, such as `sm_100`.
     pub chip: String,
     /// Threads per SIMD group on the platform.
@@ -356,7 +336,11 @@ impl<'a> Tree<'a> {
         let mut roots = outputs.clone();
         if wants != Wants::ALL {
             // Keep every append a full launch would make.
-            roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
+            roots.extend((0..g.nodes.len()).filter(|&i| {
+                full[i]
+                    && (g.nodes[i].op.keeps()
+                        || matches!(g.nodes[i].op, Op::Qsa(q) if q.block_cache.is_some()))
+            }));
         }
         let needed = match wants == Wants::ALL {
             true => full.clone(),
@@ -401,6 +385,12 @@ impl<'a> Tree<'a> {
             compute: Compute::default(),
             computes: Vec::new(),
             knobs: Knobs::default(),
+            group_bytes: usize::MAX,
+            is_cuda: false,
+            favored: None,
+            barred: Vec::new(),
+            scoped: Vec::new(),
+            labels: Vec::new(),
             chip: String::new(),
             lanes: crate::module::LANES,
             tile_lanes: tessera_codegen::TILE_LANES,
@@ -802,7 +792,10 @@ impl<'a> Tree<'a> {
     }
     /// Whether `t` mutates kept rows or fixed state.
     pub fn appends(&self, t: T) -> bool {
-        matches!(&self.node(t).term, Term::Op(op) if op.keeps())
+        matches!(
+            &self.node(t).term,
+            Term::Op(op) if op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some())
+        )
     }
     pub(crate) fn output(&self, t: T) -> bool {
         self.is_output[t.0 as usize]
