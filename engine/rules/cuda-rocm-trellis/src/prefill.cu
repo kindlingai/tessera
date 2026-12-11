@@ -441,7 +441,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_k<K2, BOOK, NT, DTR_PK2_SPLIT>(DTR_PRE_A, turned, mode, ks, sm)
 #endif
 #if defined(DTR_A8)
-#define DTR_PK2_SM(NT) a8::smem<NT, PRE_ONLY_K2>
+#define DTR_PK2_SM(NT) a8::smem<NT, PRE_ONLY_K2, DTR_A8 == 1>
 #define DTR_PMUL_N2(K2) dtr_pre_pmul_i8_k##K2
 #else
 #define DTR_PK2_SM(NT) dtr_pre_smem<NT, DTR_PK2_W, DTR_PK2_SPLIT>

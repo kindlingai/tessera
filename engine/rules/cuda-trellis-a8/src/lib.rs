@@ -69,8 +69,9 @@ pub fn slot_words(bm: usize) -> usize {
 }
 
 /// Shared bytes of one A8 prefill group.
-pub fn mma_smem(nt: usize, k2: u32) -> usize {
-    let words = |ws: usize| (2 * nt * TILE_WORDS + ws * TILE_WORDS * k2 as usize + 16 * nt) * 4;
+pub fn mma_smem(nt: usize, k2: u32, token: bool) -> usize {
+    let slot = nt * TILE_WORDS + if token { 0 } else { 8 * nt };
+    let words = |ws: usize| (2 * slot + ws * TILE_WORDS * k2 as usize) * 4;
     let k_bytes = if words(2) <= 48 * 1024 {
         words(2)
     } else {

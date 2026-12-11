@@ -571,7 +571,7 @@ dtr_mma_kernel! {
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
-            _ if t.a8 != 0 => tessera_cuda_trellis_a8::mma_smem(pre_nt(t.tile), t.bits),
+            _ if t.a8 != 0 => tessera_cuda_trellis_a8::mma_smem(pre_nt(t.tile), t.bits, t.a8 == 1),
             (128, true) if is_q7x(t.book) => (8704 + 2 * 128 * t.bits as usize) * 4,
             (64, true) if is_q7x(t.book) => ((4352 + 2 * 128 * t.bits as usize) * 4).max(20_736),
             (32, true) if is_q7x(t.book) => 20_736,

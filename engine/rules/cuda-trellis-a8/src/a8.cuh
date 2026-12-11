@@ -108,13 +108,14 @@ static __device__ __forceinline__ float row_max(const float v[4]) {
     return warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
 }
 
-template <u32 NT, u32 K2>
+template <u32 NT, u32 K2, bool TOKEN>
 union alignas(16) smem {
-    static constexpr u32 W = 256u * K2, WS = ((2u * NT * TILE + 2u * W + 16u * NT) * 4u <= 49152u) ? 2u : 1u;
-    static constexpr u32 K_BYTES = (2u * NT * TILE + WS * W + 16u * NT) * 4u;
+    static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
+    static constexpr u32 WS = ((2u * SLOT + 2u * W) * 4u <= 49152u) ? 2u : 1u;
+    static constexpr u32 K_BYTES = (2u * SLOT + WS * W) * 4u;
     static constexpr u32 EP_STEP = (NT >= 8u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
-    struct { u32 btab[2][NT * TILE]; u32 wtiles[WS][W]; float sx[2][8u * NT]; } k;
+    struct { u32 btab[2][SLOT]; u32 wtiles[WS][W]; } k;
     float ep[EP_STEP * 8u][EP_STRIDE];
 };
 
@@ -130,7 +131,7 @@ static __device__ __forceinline__ void dense(
     int ia[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
-        acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+        if constexpr (!TOKEN) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
         ia[ti][0] = ia[ti][1] = ia[ti][2] = ia[ti][3] = 0;
     }
     auto load_x = [&](u32 b, u32 c0) {
@@ -139,7 +140,7 @@ static __device__ __forceinline__ void dense(
             const u32* src = xq + (u64(g >> 3u) * blk_total + c0) * 2048u + ((g & 7u) << 8u) + off;
             matmul::cp16(sm.k.btab[b] + (s << 8u) + off, src, true);
         }
-        if (!TOKEN && tid < 2u * active_ti) matmul::cp16(sm.k.sx[b] + (tid << 2u), sx + u64(c0) * mpad + r0 + (tid << 2u), true);
+        if (!TOKEN && tid < 2u * active_ti) matmul::cp16(sm.k.btab[b] + NT * TILE + (tid << 2u), sx + u64(c0) * mpad + r0 + (tid << 2u), true);
     };
     constexpr u32 TW = 4u * K2;
     auto load_w = [&](u32* dst, const u8* src) {
@@ -155,12 +156,17 @@ static __device__ __forceinline__ void dense(
     auto compute = [&](const u32* wt, u32 b) {
         if constexpr (TOKEN) {
             const u32* xb = sm.k.btab[b] + (lane << 1u);
+            constexpr bool AHEAD = S::WS == 2u;
             u32 fa[4], fn[4];
             tile<K2>(wt + j * TW, wm, fa[0], fa[1]);
             tile<K2>(wt + (8u + j) * TW, wm, fa[2], fa[3]);
 #pragma unroll
             for (u32 kk = 0u; kk < 4u; kk++) {
-                if (kk < 3u) {
+                if (!AHEAD && kk > 0u) {
+                    tile<K2>(wt + ((kk << 4u) + j) * TW, wm, fa[0], fa[1]);
+                    tile<K2>(wt + ((kk << 4u) + 8u + j) * TW, wm, fa[2], fa[3]);
+                }
+                if (AHEAD && kk < 3u) {
                     tile<K2>(wt + (((kk + 1u) << 4u) + j) * TW, wm, fn[0], fn[1]);
                     tile<K2>(wt + (((kk + 1u) << 4u) + 8u + j) * TW, wm, fn[2], fn[3]);
                 }
@@ -169,12 +175,12 @@ static __device__ __forceinline__ void dense(
                     if (ti >= active_ti) break;
                     mma(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
                 }
-                if (kk < 3u) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
+                if (AHEAD && kk < 3u) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
             }
         } else {
             u32 fa[4][4];
             decode<K2>(wt, j, wm, fa);
-            mma_scaled<NT>(fa, sm.k.btab[b], sm.k.sx[b], lane, active_ti, acc);
+            mma_scaled<NT>(fa, sm.k.btab[b], reinterpret_cast<const float*>(sm.k.btab[b] + NT * TILE), lane, active_ti, acc);
         }
     };
     if constexpr (S::WS == 2u) {
@@ -215,10 +221,10 @@ static __device__ __forceinline__ void dense(
     }
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
-        if (ti >= active_ti) break;
+        if (!TOKEN && ti >= active_ti) break;
         float2 s = make_float2(W_SCALE, W_SCALE);
         if constexpr (TOKEN) {
-            s = *reinterpret_cast<const float2*>(sx + r0 + (ti << 3u) + sl);
+            s = ti < active_ti ? *reinterpret_cast<const float2*>(sx + r0 + (ti << 3u) + sl) : make_float2(0.0f, 0.0f);
             s.x *= W_SCALE; s.y *= W_SCALE;
             acc[ti][0] = float(ia[ti][0]); acc[ti][1] = float(ia[ti][1]);
             acc[ti][2] = float(ia[ti][2]); acc[ti][3] = float(ia[ti][3]);

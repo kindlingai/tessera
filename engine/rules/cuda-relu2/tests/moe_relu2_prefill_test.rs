@@ -5,7 +5,7 @@ mod common;
 use common::{R2Cfg, entry_of, ergo_moe_graph, r2_knobs, shard4};
 use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
-use tessera_device::{Backend, flatten_for};
+use tessera_device::{Backend, flatten_for, flatten_local};
 use tessera_graph::{DimName::Rows, Graph, MoeShard, PathSeg, Placement};
 use tessera_interp::Tensor;
 use tessera_lower::{Compute, Device, Knobs, Plan, Platform, Settings, Weight, form, lower};
@@ -375,10 +375,11 @@ fn r2_source_symbols() {
         include_str!("../src/relu2/group.cu"),
     );
     assert!(grp_flat.contains("r2_pf_group"), "missing r2_pf_group");
-    let pf_flat = flatten_for(
+    let pf_flat = flatten_local(
         Backend::Cuda,
         "moe_relu2_pf.kernel",
         include_str!("../src/relu2/prefill.cu"),
+        &[("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)],
     );
     for needle in [
         "r2_pf_prep",
