@@ -292,3 +292,34 @@ fn unfilled_port_refuses() {
         })
     ));
 }
+
+#[test]
+fn warm_suffix_verify() {
+    let mut cfg = tessera_models::decoder::Config::toy(4, 64);
+    cfg.stack.taps = vec![1];
+    let g = tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
+        &cfg,
+    );
+    let w: Vec<_> = weights(&g, &mut Noise(29))
+        .into_iter()
+        .map(Weight::Floats)
+        .collect();
+    let mut recipe = Recipe::default();
+    recipe.shape.parse("spec:suffix_max=32").unwrap();
+    let mut e = Engine::open(g, 64, &recipe, &tessera_run::testing::host()).unwrap();
+    e.load(&w).unwrap();
+    e.warm(32, false).unwrap();
+    let warmed = e.plans.len();
+    for segs in [1u32, 2, 4] {
+        let rows: Vec<_> = (0..32u32)
+            .map(|i| Row {
+                slot: i % segs,
+                token: i + 1,
+                position: i / segs,
+            })
+            .collect();
+        e.step_verify_local(&rows, false).unwrap();
+        e.step_verify_local(&rows, true).unwrap();
+    }
+    assert_eq!(e.plans.len(), warmed);
+}
