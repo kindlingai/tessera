@@ -3,6 +3,8 @@
 mod base64;
 pub mod client;
 #[cfg(test)]
+mod client_test;
+#[cfg(test)]
 mod lib_test;
 
 pub use base64::{decode as base64_decode, encode as base64};
