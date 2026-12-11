@@ -230,7 +230,7 @@ impl Torch {
             }
             views.insert(name, (view, entry));
         }
-        crate::disk::evict_cache(&file);
+        tessera_pagecache::evict_cache(&file);
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -242,7 +242,7 @@ impl Torch {
 
     fn read_bytes(&self, at: u64, len: u64) -> Result<Vec<u8>, Error> {
         let bytes = zip::read_at(&self.file, at, len, self.size)?;
-        crate::disk::evict_cache(&self.file);
+        tessera_pagecache::evict_cache(&self.file);
         Ok(bytes)
     }
 
@@ -313,7 +313,7 @@ impl Torch {
             #[cfg(all(unix, target_endian = "little"))]
             if view.storage.dtype == DType::F32 {
                 let out = read_f32_direct(&self.file, byte_start, count, self.size)?;
-                crate::disk::evict_cache(&self.file);
+                tessera_pagecache::evict_cache(&self.file);
                 return Ok(out);
             }
             let bytes = self.read_bytes(byte_start, byte_len)?;
@@ -357,7 +357,7 @@ impl Offer for Torch {
             let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
             let off = entry.start + (view.offset + (first * row_elems) as u64) * 4;
             let out = read_f32_direct(&self.file, off, count * row_elems, self.size)?;
-            crate::disk::evict_cache(&self.file);
+            tessera_pagecache::evict_cache(&self.file);
             return Ok(out);
         }
         let bytes = self.read_row_bytes(view, entry, (first, count))?;

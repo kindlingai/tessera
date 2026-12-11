@@ -4,7 +4,7 @@
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[test]
-fn evicts_buffered_page_cache() {
+fn evicts_cache() {
     use crate::disk::Disk;
     use std::ffi::c_int;
     use std::io::ErrorKind;
@@ -69,24 +69,10 @@ fn evicts_buffered_page_cache() {
 
 #[test]
 fn alignment_and_progress() {
-    use crate::disk::{Disk, dir_max_readers, evict_bounds, page_size, reader_cap};
+    use crate::disk::{Disk, dir_max_readers, reader_cap};
     use std::sync::{Arc, Mutex};
     use tessera_engine::Reads;
     use tessera_engine::progress::{Event, Progress, Report, Unit, track_reads};
-
-    assert!(page_size() >= 4096 && page_size().is_power_of_two());
-    // 64 KiB page-size eviction bounds leave shared boundary pages intact.
-    assert_eq!(evict_bounds(0, 1000, 1_000_000, 65536), (0, 0));
-    assert_eq!(evict_bounds(1000, 2000, 1_000_000, 65536), (65536, 65536));
-    assert_eq!(
-        evict_bounds(1000, 1_049_576, 2_000_000, 65536),
-        (65536, 1_048_576)
-    );
-    assert_eq!(evict_bounds(0, 1000, 1000, 65536), (0, 1000));
-    assert_eq!(
-        evict_bounds(1000, 200_000, 200_000, 65536),
-        (65536, 200_000)
-    );
 
     assert_eq!(reader_cap(false, None), 1);
     assert_eq!(reader_cap(false, Some(8)), 8);
