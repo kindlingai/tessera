@@ -544,12 +544,11 @@ impl Config {
             if valid_vocab.is_some()
                 || tiered_head.is_some()
                 || bridge.is_some()
-                || selector.is_some()
                 || markov.is_some()
             {
                 k.misfit(
                     "draft_vocab_size",
-                    "focused draft_vocab_size cannot combine with valid_vocab, tiered_head, selector, bridge, or markov",
+                    "focused draft_vocab_size cannot combine with valid_vocab, tiered_head, bridge, or markov",
                 );
             }
         }

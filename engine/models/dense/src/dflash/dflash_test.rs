@@ -180,4 +180,32 @@ fn d2t_stepper_runs() {
         .collect();
     assert_eq!(ids.len(), 3);
     assert!(ids.iter().all(|&id| id < 16));
+    cfg.selector = Some(SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    let (gs, gsh) = (stepper::<Norm>(&cfg), stepper_host_embed::<Norm>(&cfg));
+    assert!(tessera_graph::verify(&gs).is_ok() && tessera_graph::verify(&gsh).is_ok());
+    assert!(
+        tessera_models_core::dflash_shard::shard(
+            &gs,
+            &tessera_graph::Parts::even(2),
+            &|_, _, _, _| true,
+        )
+        .is_ok()
+    );
+    let w_s = tessera_testkit::weights(&gs, &mut tessera_testkit::Noise(9));
+    let mut s_f = feeds.clone();
+    s_f.push(Tensor::u32(vec![1], vec![16]));
+    let os = run_kept(&gs, &w_s, &mut Store::default(), 0, &s_f).unwrap();
+    let cands: Vec<u32> = os[0]
+        .bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    assert_eq!(cands.len(), 12);
+    assert!(cands.iter().all(|&id| id < 16));
 }

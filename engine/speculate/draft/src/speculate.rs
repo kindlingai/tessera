@@ -1,6 +1,6 @@
 //! DFlash drafter: cached runner, plans and draft reads.
 
-use crate::launch::{ttt_note_launch, ttt_read_batch};
+use crate::launch::{D2tMap, ttt_note_launch, ttt_read_batch};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
@@ -334,7 +334,7 @@ pub struct Drafter {
     pub ttt: TttState,
     pub(crate) beam: BeamState,
     pub(crate) overlap: crate::overlap::OverlapState,
-    pub(crate) d2t: Option<Vec<u32>>,
+    pub(crate) d2t: D2tMap,
 }
 
 draft_methods!(Drafter, full);
@@ -517,6 +517,7 @@ impl Drafter {
         let ple = PleState::new(&core.graph, &core.device)?;
         let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
         let beam = BeamState::new(beam_cfg, beam_out, has_cached);
+        let d2t = D2tMap::new(&core.graph);
         Ok(Self {
             core,
             block,
@@ -541,7 +542,7 @@ impl Drafter {
             ttt,
             beam,
             overlap: crate::overlap::OverlapState::default(),
-            d2t: None,
+            d2t,
         })
     }
 
@@ -552,18 +553,7 @@ impl Drafter {
 
     /// Attaches a draft-to-target vocabulary remap table (`[draft_vocab_size]`).
     pub fn set_d2t(&mut self, d2t: Vec<u32>) -> Result<(), Error> {
-        let want = self
-            .core
-            .graph
-            .dims
-            .iter()
-            .find(|d| d.name == tessera_graph::DimName::named("DraftVocab"))
-            .map(|d| d.size.max() as usize);
-        if want.is_some_and(|w| d2t.len() != w) || d2t.is_empty() {
-            return Err(Error::Rows);
-        }
-        self.d2t = Some(d2t);
-        Ok(())
+        self.d2t.set(d2t, &self.core.graph)
     }
 
     /// Validates and attaches a host PLE store for `Role::Ple` graphs.
@@ -783,7 +773,7 @@ impl Drafter {
                 &mut *self.core.runner,
                 outputs,
                 (n, count),
-                self.d2t.as_deref(),
+                self.d2t.table(),
             )?
         {
             return Ok(res);
@@ -793,7 +783,8 @@ impl Drafter {
                 .slot_by_role(outputs, Role::Candidates)
                 .ok_or(Error::Rows)?;
             let s_slot = self.slot_by_role(outputs, Role::Taps).ok_or(Error::Rows)?;
-            let cands = self.core.runner.ids(c_slot)?;
+            let mut cands = self.core.runner.ids(c_slot)?;
+            self.d2t.remap(&mut cands);
             let raw = self.core.runner.read(s_slot)?;
             let scores = raw.floats().map_err(tessera_run::Error::from)?;
             return Ok(decode_lattice(&cands, scores, n, k, keys));
@@ -821,10 +812,10 @@ impl Drafter {
                 probs.as_deref(),
                 (n, self.has_markov),
                 keys,
-                self.d2t.as_deref(),
+                self.d2t.table(),
             )
             .ok_or(Error::Rows)?;
-            if self.d2t.is_none() {
+            if self.d2t.table().is_none() {
                 self.ttt.rerank_mixed(
                     &mut out,
                     logits,
@@ -840,11 +831,7 @@ impl Drafter {
             .slot_by_role(outputs, Role::Tokens)
             .ok_or(Error::Rows)?;
         let mut ids = self.core.runner.ids(t_slot)?;
-        if let Some(map) = &self.d2t {
-            for id in &mut ids {
-                *id = map[*id as usize];
-            }
-        }
+        self.d2t.remap(&mut ids);
         Ok((0..count)
             .map(|i| {
                 (
@@ -934,8 +921,9 @@ impl Drafter {
         let ple = self
             .ple
             .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
-        let n_feeds = 7 + usize::from(ple.is_some());
-        let feeds = [
+        let anchors = self.d2t.anchors(jobs.iter().map(|j| j.anchor))?;
+        let mut feeds = Vec::with_capacity(9);
+        feeds.extend([
             Some(Tensor::u32(vec![total_blk], block_tokens)),
             Some(Tensor::u32(vec![total_blk], block_pos)),
             Some(Tensor::u32(vec![total_blk], block_slots)),
@@ -943,8 +931,13 @@ impl Drafter {
             tap_tensor,
             Some(Tensor::u32(vec![kv_len], kv_pos)),
             Some(Tensor::u32(vec![kv_len], kv_slots)),
-            ple,
-        ];
+        ]);
+        if let Some(p) = ple {
+            feeds.push(Some(p));
+        }
+        if let Some(a) = anchors {
+            feeds.push(Some(a));
+        }
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),
@@ -952,9 +945,7 @@ impl Drafter {
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        let slots = self
-            .core
-            .exec_tap(&feeds[..n_feeds], &d2d, &sizes, wants, true)?;
+        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
         self.last_entry = 0;
         self.last_wants = wants;
         if self.ttt.active() {
