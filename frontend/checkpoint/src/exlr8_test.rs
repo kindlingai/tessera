@@ -846,3 +846,43 @@ fn group_profiles() {
     check_mtp_extra();
     check_qwen4_groups();
 }
+
+#[test]
+fn vocab_language_model_prefix() {
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-vocab-lm", std::process::id()));
+    let emb = "language_model.model.embed_tokens.weight";
+    let norm = "language_model.model.norm.weight";
+    let head = "language_model.lm_head.weight";
+    let ln = "language_model.model.layers.0.input_layernorm.weight";
+    write(
+        &dir.join("dense/exlr8-vocab.safetensors"),
+        &[
+            f32t(emb, &[1.0, 2.0]),
+            f32t(norm, &[0.5, 0.25]),
+            f32t(head, &[3.0, 4.0]),
+        ],
+    );
+    write(
+        &dir.join("dense/exlr8-dense-000.safetensors"),
+        &[f32t(ln, &[1.5, 2.5])],
+    );
+    let release = Release::open(&dir);
+    let names: Vec<String> = release.slices().into_iter().map(|s| s.name).collect();
+    for want in [emb, norm, head, ln] {
+        assert!(
+            names.iter().any(|n| n == want),
+            "missing {want} in {names:?}"
+        );
+    }
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.starts_with("model.language_model.")),
+        "unexpected model. prefix in {names:?}"
+    );
+    assert_eq!(release.floats(emb).unwrap(), [1.0, 2.0]);
+    assert_eq!(release.floats(norm).unwrap(), [0.5, 0.25]);
+    assert_eq!(release.floats(head).unwrap(), [3.0, 4.0]);
+    assert_eq!(release.floats(ln).unwrap(), [1.5, 2.5]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

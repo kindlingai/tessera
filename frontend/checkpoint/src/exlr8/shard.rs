@@ -305,6 +305,7 @@ impl Dense {
         let full_names = vocab_file.slices().iter().any(|s| {
             s.name.starts_with("model.")
                 || s.name.starts_with("llm.")
+                || s.name.starts_with("language_model.")
                 || matches!(s.name.as_str(), "lm_head.weight" | "tok_embeddings.weight")
         });
         let vocab = match parse_hf_names(vocab_file, vocab_label)? {
