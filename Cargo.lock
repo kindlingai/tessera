@@ -2316,6 +2316,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-http",
+ "tessera-pagecache",
  "tessera-testkit",
  "thiserror",
  "ureq",
@@ -3284,6 +3285,13 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-testkit",
  "tessera-tokenize",
+]
+
+[[package]]
+name = "tessera-pagecache"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine",
 ]
 
 [[package]]
