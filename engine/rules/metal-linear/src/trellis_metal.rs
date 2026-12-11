@@ -2,6 +2,7 @@
 
 use crate::trellis_picked_sk::{
     MetalReduce, MetalTurnIn, PickedTrellisMetal, SplitConfig, split_k_picked, split_way,
+    why_picked,
 };
 use crate::trellis_tensor::{
     DENSE_SMEM, ROWS as TX_ROWS, TX_THREADS, dense_source, pick_turn_draft, tensor_way,
@@ -14,7 +15,7 @@ use tessera_lower::sites::{Coded, Unscaled, group_launch, group_load};
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
-use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form, parse_form_half, parse_mix_form};
+use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
 
 pub(crate) const BLOCK: usize = 128;
 pub(crate) const THREADS: usize = 256;
@@ -36,20 +37,14 @@ pub(crate) const GUESS: f64 = 2.0e-11;
 pub(crate) const EPI_BIAS: u32 = 1;
 const EPI_GELU: u32 = 2;
 const EPI_GELU_TANH: u32 = 4;
-/// The pmul1x-f16 book, decoded as integers and scaled once.
-const PMUL1X_F16: u32 = 3;
-
-/// `parse_form`'s forms plus whole-width 2-, 3- and 4-bit pmul1x-f16.
-fn metal_form(name: &str) -> Option<(u32, u32)> {
-    parse_form(name).or_else(|| match parse_form_half(name)? {
-        (k2 @ (4 | 6 | 8), PMUL1X_F16) => Some((k2 / 2, PMUL1X_F16)),
-        _ => None,
-    })
+/// Whole- and half-width trellis forms as `(k2, book)`.
+pub(crate) fn metal_form(name: &str) -> Option<(u32, u32)> {
+    parse_form_half(name).filter(|&(k2, book)| book != MUL1_F16_BOOK && k2 <= 9)
 }
 
 /// Books with dedicated rotated kernels.
 fn fast_book(book: u32) -> bool {
-    matches!(book, 0 | 1 | 2 | PMUL1X_F16 | 4)
+    book <= 4
 }
 
 tessera_registry::knob_table! {
@@ -160,7 +155,7 @@ const DENSE_PF: [[[&str; 3]; 3]; 3] = [dense_pf!("pf16"), dense_pf!("pf32"), den
 
 fn entry(t: &TrellisMetal) -> &'static str {
     let [m, n, _] = t.shape;
-    let ki = t.bits.checked_sub(2).filter(|&i| i < 3).map(|i| i as usize);
+    let ki = matches!(t.bits, 4 | 6 | 8).then(|| (t.bits / 2 - 2) as usize);
     if m <= 8 {
         if let Some(k) = ki.filter(|_| t.book <= 2) {
             return DENSE_D[t.book as usize][m - 1][k];
@@ -619,13 +614,13 @@ fn find_unscaled(
 fn find_base(tree: &Tree, at: T, epi: u32, bias: Option<T>) -> Option<Result<MetalSite, String>> {
     if let Some(res) = Dense::find_half(tree, at, BLOCK, false) {
         return Some(res.and_then(|d| {
-            // Half widths and mul1-f16 have no Metal decoder.
-            if d.k2 % 2 == 1 || d.k2 > 8 || d.book == MUL1_F16_BOOK {
+            // Wide and mul1-f16 forms have no Metal decoder here.
+            if d.k2 > 9 || d.book == MUL1_F16_BOOK {
                 return Err(format!("unsupported trellis form {}", d.form.name()));
             }
             Ok(MetalSite {
                 shape: [d.m, d.n, d.k],
-                bits: d.bits,
+                bits: d.k2,
                 book: d.book,
                 form: d.form,
                 xw: [d.x, d.w],
@@ -922,7 +917,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let name = site.form.name();
-    let mixed = parse_mix_form(name).map(|book| (0, book));
+    let mixed = parse_mix_half(name).map(|book| (0, book));
     let (bits, book) = metal_form(name).or(mixed)?;
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
@@ -987,4 +982,9 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
 }
 
-tessera_lower::rule!("picked_trellis_metal", propose_picked, lacks = LACKS);
+tessera_lower::rule!(
+    "picked_trellis_metal",
+    propose_picked,
+    why = why_picked,
+    lacks = LACKS
+);
