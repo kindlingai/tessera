@@ -9,6 +9,3 @@ disallowed-methods = [
     { path = "std::env::temp_dir", reason = "read it in frontend_settings::read" },
     { path = "std::process::exit", reason = "return an error so callers decide; exit skips destructors" },
 ]
-
-# PathBuf is bigger on Windows, so errors need more room.
-large-error-threshold = 160
