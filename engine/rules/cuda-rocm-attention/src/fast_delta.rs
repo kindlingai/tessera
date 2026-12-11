@@ -20,7 +20,7 @@ tessera_registry::knob_table! {
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=4, unset;
     rec_v_tile = 32, knob 16..=32;
-    rec_v_tile = 16, rows 2048..=u64::MAX, chip "sm_120";
+    rec_v_tile = 16, rows 1024..=u64::MAX, chip "sm_120";
     v_split, knob 1..=16, dynamic;
     small_v_split = 8, knob 1..=16;
     small_v_split = 4, chip "sm_121";
