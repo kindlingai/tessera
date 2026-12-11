@@ -299,6 +299,16 @@ fn decode_knobs() {
         let p = run(2, 256, k, true, &[kv]);
         assert_eq!(p.steps[0].kernel.name(), "cuda_mxfp8_decode");
     }
+    let sm120 = mxfp8_dev(&cuda_gb10("sm_120"), true);
+    for (m, n, k, want) in [
+        (2, 256, 8192, "cuda_mxfp8_dec_nar8_m2"),
+        (3, 256, 8192, "cuda_mxfp8_dec_nar8_m3"),
+        (4, 256, 8192, "tessera_mm_mxfp8_r8_sk"),
+        (4, 512, 2048, "tessera_mm_mxfp8_r8_sk"),
+    ] {
+        let p = run_plan(&sm120, m, n, k, true, Epi::Plain);
+        assert_eq!(step_entry(&p.steps[0]), want);
+    }
     let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true);
     for (m, n, k, want) in [
         (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3"),

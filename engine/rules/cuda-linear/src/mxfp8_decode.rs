@@ -35,9 +35,11 @@ tessera_registry::knob_table! {
     evict = 2, chip "sm_121";
     wide_warps = WIDE_WARPS, knob 1..=8;
     narrow_max_n = 512, knob 0..=u32::MAX as u64;
+    narrow_max_n = 0, rows 4..=4, chip "sm_120";
     narrow_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow_min_k = 2048, knob 256..=16384;
     narrow8_max_n = 512, knob 0..=u32::MAX as u64;
+    narrow8_max_n = 0, rows 4..=4, chip "sm_120";
     narrow8_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow8_min_k = 4096, knob 256..=16384;
     narrow8_min_k = 6144, rows 3..=4, chip "sm_121";
