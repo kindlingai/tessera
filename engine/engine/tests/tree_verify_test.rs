@@ -84,15 +84,15 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
     let meta = make_meta(base, &parents);
 
     let mut eng = open_engine(&g, &w, ctx, &recipe, settings);
-    assert!(eng.has_tree_verify());
+    assert!(Hooks::has_tree_verify(&eng));
     eng.fill(&rows_at(&prompt, 0)).unwrap();
     let hp = vec![Pick::Host; tokens.len()];
-    let (out, taps) = eng.step_tree_verify(&tr, &rp, &meta, &hp, true).unwrap();
+    let (out, taps) = Hooks::step_tree_verify(&mut eng, &tr, &rp, &meta, &hp).unwrap();
     let VerifyOut::Logits(tl, vocab) = out else {
         panic!("expected host logits");
     };
     let tw = cfg.stack.hidden as usize;
-    let tt = taps.unwrap().into_host(eng.runner(), tw).unwrap();
+    let tt = taps.into_host(eng.runner(), tw).unwrap();
     assert_eq!(
         (tl.len(), tt.len()),
         (tokens.len() * vocab, tokens.len() * tw)
@@ -131,7 +131,7 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
         [base, base + 1, base + 4, base + 6],
         [base, base + 1, base + 2, base + 3],
     );
-    eng.compact_kv(&[0; 4], &s4, &d4).unwrap();
+    Hooks::compact_kv(&mut eng, &[0; 4], &s4, &d4).unwrap();
     let mut ref_a = ref_a.unwrap();
     for (k, &tok) in [10u32, 15, 4].iter().enumerate() {
         let r = [row(0, tok, base + 4 + k as u32)];
