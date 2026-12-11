@@ -600,9 +600,14 @@ fn pf_one_slot() {
     assert!(has(&off, "picked_trellis_prep2") && !has(&off, "picked_trellis_prep"));
     assert!(has(&on, "picked_trellis_prep") && !has(&on, "picked_trellis_prep2"));
     let mk = "picked_trellis_moe_prefill:mx8_f16";
-    for k in ["k4", "k1p5"] {
+    for (k, f16_fc1) in [
+        ("k4", "pf_fc1_k2"),
+        ("k1p5", "pf_fc1_k2"),
+        ("k2p5", "pf_fc1_k2"),
+        ("k4p5", "pf_fc1_k4p5"),
+    ] {
         let (_, mut d2) = synth_device(&format!("trellis_{k}_pmul1x_f16"), true, Compute::Bf16);
-        assert_entries("f16_off", &low(&g, rows as u64, &d2), &["pf_fc1_k2"]);
+        assert_entries("f16_off", &low(&g, rows as u64, &d2), &[f16_fc1]);
         d2.knobs.parse(&format!("{mk}=1")).unwrap();
         let [fc1, dn2] = ["fc1", "dn2"].map(|s| format!("pf_{s}_{k}_pmul1xf"));
         assert_entries(
@@ -621,8 +626,8 @@ fn pf_one_slot() {
     let rt = (picks, vec![0.25f32; rows * 4]);
     let rp = "picked_trellis_prefill";
     let f_one = "trellis_k2_mul1 trellis_k4_pmcgx trellis_k3_pmul1x_f16";
-    let f_f16 =
-        "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16";
+    let f_f16 = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
+        trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16";
     for (rule, knob, seed, min_c, fnames) in [
         (rp, "picked_trellis:one_slot", 0x51A7u64, 0.99f32, f_one),
         (MOE_PF, mk, 0x6F16, 0.985, f_f16),

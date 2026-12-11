@@ -61,6 +61,10 @@ static __device__ __forceinline__ float pf_silu(float x) {
 #endif
 #if defined(PF_ONLY_K2) && PF_ONLY_K2 == 3
 #define PF_K_TAG k1p5
+#elif defined(PF_ONLY_K2) && PF_ONLY_K2 == 5
+#define PF_K_TAG k2p5
+#elif defined(PF_ONLY_K2) && PF_ONLY_K2 == 9
+#define PF_K_TAG k4p5
 #elif defined(PF_ONLY_K)
 #define PF_K_TAG PF_NAME2(k, PF_ONLY_K)
 #endif
@@ -97,6 +101,9 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2
 #ifndef PF_DN1_BLK
 #ifdef PF_DOWN_BLK
 #define PF_DN1_BLK PF_DOWN_BLK
+#elif defined(PF_ONLY_K2) && PF_ONLY_K2 > 8
+// k4p5 exceeds 3-CTA reg/SMEM cap in dn1.
+#define PF_DN1_BLK 2
 #else
 #define PF_DN1_BLK (PF_MX8 ? 3 : 2)
 #endif

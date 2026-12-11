@@ -244,18 +244,53 @@ TESSERA_FN void decode_word_k2_e4m3(u32 raw, const word_map& wm, u32& r_lo, u32&
                        decode_state_e4m3_h2<BOOK>(word_at<12u>(hi, lo, 3u * K2)));
 }
 
+template <u32 K2, u32 BOOK, u32 BASE>
+TESSERA_FN u32 decode_wide_k2_quad_e4m3(u32 hi, u32 lo) {
+    return h2x2_e4m3x4(decode_state_e4m3_h2<BOOK>(word_at<12u>(hi, lo, BASE * K2)),
+                       decode_state_e4m3_h2<BOOK>(word_at<12u>(hi, lo, (BASE + 1u) * K2)));
+}
+
+template <u32 K2, u32 BOOK>
+TESSERA_FN void decode_wide_k2_e4m3(const u32* tw, const word_map& wm, u32& r_lo, u32& r_hi) {
+    constexpr u32 TW = 4u * K2;
+    u32 a = tw[wm.i0], b = tw[wm.i1];
+    u32 hi = shf_l(b, a, wm.sh);
+    if constexpr (K2 <= 12u) {
+        r_lo = decode_wide_k2_quad_e4m3<K2, BOOK, 0u>(hi, 0u);
+    }
+    u32 c = tw[(wm.i1 + 1u == TW) ? 0u : (wm.i1 + 1u)];
+    u32 lo = shf_l(c, b, wm.sh);
+    if constexpr (K2 > 12u) {
+        r_lo = decode_wide_k2_quad_e4m3<K2, BOOK, 0u>(hi, lo);
+    }
+    r_hi = decode_wide_k2_quad_e4m3<K2, BOOK, 2u>(hi, lo);
+}
+
 // Decodes one staged 64-tile block with Blackwell m16n8k32 MXFP8 MMA.
 template <u32 K, u32 BOOK, u32 NT, bool PARTIAL = false, bool HALF_K = false, bool PIPE_W = false>
 TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
                             const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
     constexpr u32 TW = HALF_K ? (4u * K) : (8u * K), NQ = (NT + 3u) >> 2u;
+    constexpr bool WIDE = TW > 32u;
     constexpr u32 SA = (BOOK == BOOK_PMUL1X_F16 || BOOK == BOOK_MUL1_F16) ? 128u : 127u;
     u32 sb4[NQ];
     load_sb4_mx8<NT, PARTIAL>(btab, lane, sb4, active_ti);
-    if constexpr (!HALF_K && K > 4u && !PARTIAL && (NT == 8u || NT == 16u)) {
+    auto dec_tile = [&](const u32* tw, u32& lo_out, u32& hi_out) {
+        if constexpr (HALF_K) decode_wide_k2_e4m3<K, BOOK>(tw, wm, lo_out, hi_out);
+        else decode_wide_e4m3<K, BOOK>(tw, wm, lo_out, hi_out);
+    };
+    if constexpr (WIDE && !PARTIAL && (NT == 8u || NT == 16u)) {
+        auto dec_q0 = [&](u32 hi, u32 lo) {
+            if constexpr (HALF_K) return decode_wide_k2_quad_e4m3<K, BOOK, 0u>(hi, lo);
+            else return decode_wide_quad_e4m3<K, BOOK, 0u>(hi, lo);
+        };
+        auto dec_q1 = [&](u32 hi, u32 lo) {
+            if constexpr (HALF_K) return decode_wide_k2_quad_e4m3<K, BOOK, 2u>(hi, lo);
+            else return decode_wide_quad_e4m3<K, BOOK, 4u>(hi, lo);
+        };
         u32 fa[4];
-        decode_wide_e4m3<K, BOOK>(wtiles + j * TW, wm, fa[0], fa[1]);
-        decode_wide_e4m3<K, BOOK>(wtiles + (8u + j) * TW, wm, fa[2], fa[3]);
+        dec_tile(wtiles + j * TW, fa[0], fa[1]);
+        dec_tile(wtiles + (8u + j) * TW, fa[2], fa[3]);
         u32 i0 = wm.i0, i1 = wm.i1, i2 = (i1 + 1u == TW) ? 0u : (i1 + 1u), sh = wm.sh;
         constexpr u32 S_MUL = (NT == 16u) ? 2u : 1u;
 #pragma unroll
@@ -274,16 +309,26 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
                     u32 fb[2] = {b2.x, b2.y};
                     mma_mx8_bt(acc[ti], fa, fb, SA, sb4[q], u16(p), u16(t_i));
                     if (p < 3u) {
-                        if (step == 0u) { a0 = tw0[i0]; b0 = tw0[i1]; c0 = tw0[i2]; }
-                        if (step == 1u * S_MUL) { hi0 = shf_l(b0, a0, sh); lo0 = shf_l(c0, b0, sh); }
-                        if (step == 2u * S_MUL) fa_n[0] = decode_wide_quad_e4m3<K, BOOK, 0u>(hi0, lo0);
-                        if (step == 3u * S_MUL) {
-                            fa_n[1] = decode_wide_quad_e4m3<K, BOOK, 4u>(hi0, lo0);
-                            a0 = tw1[i0]; b0 = tw1[i1]; c0 = tw1[i2];
+                        if (step == 0u) {
+                            a0 = tw0[i0]; b0 = tw0[i1];
+                            if constexpr (!HALF_K) c0 = tw0[i2];
                         }
-                        if (step == 4u * S_MUL) { hi0 = shf_l(b0, a0, sh); lo0 = shf_l(c0, b0, sh); }
-                        if (step == 5u * S_MUL) fa_n[2] = decode_wide_quad_e4m3<K, BOOK, 0u>(hi0, lo0);
-                        if (step == 6u * S_MUL) fa_n[3] = decode_wide_quad_e4m3<K, BOOK, 4u>(hi0, lo0);
+                        if (step == 1u * S_MUL) {
+                            hi0 = shf_l(b0, a0, sh);
+                            lo0 = shf_l(HALF_K ? tw0[i2] : c0, b0, sh);
+                        }
+                        if (step == 2u * S_MUL) fa_n[0] = dec_q0(hi0, lo0);
+                        if (step == 3u * S_MUL) {
+                            fa_n[1] = dec_q1(hi0, lo0);
+                            a0 = tw1[i0]; b0 = tw1[i1];
+                            if constexpr (!HALF_K) c0 = tw1[i2];
+                        }
+                        if (step == 4u * S_MUL) {
+                            hi0 = shf_l(b0, a0, sh);
+                            lo0 = shf_l(HALF_K ? tw1[i2] : c0, b0, sh);
+                        }
+                        if (step == 5u * S_MUL) fa_n[2] = dec_q0(hi0, lo0);
+                        if (step == 6u * S_MUL) fa_n[3] = dec_q1(hi0, lo0);
                     }
                     step++;
                 }
@@ -292,7 +337,7 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
         }
         return;
     }
-    constexpr bool DO_PIPE = PIPE_W && (HALF_K || K <= 4u);
+    constexpr bool DO_PIPE = PIPE_W && !WIDE;
     bool ok_k = (!HALF_K && K == 4u) || lane < TW;
     u32 raw0 = 0u, raw1 = 0u;
     if constexpr (DO_PIPE) {
@@ -304,9 +349,9 @@ TESSERA_FN void blk_mma_mx8(const u32* wtiles, const u32* btab, u32 j, u32 lane,
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
         u32 u0 = p << 1u, u1 = u0 + 1u, fa[4];
-        if constexpr (!HALF_K && K > 4u) {
-            decode_wide_e4m3<K, BOOK>(wtiles + (u0 * 8u + j) * TW, wm, fa[0], fa[1]);
-            decode_wide_e4m3<K, BOOK>(wtiles + (u1 * 8u + j) * TW, wm, fa[2], fa[3]);
+        if constexpr (WIDE) {
+            dec_tile(wtiles + (u0 * 8u + j) * TW, fa[0], fa[1]);
+            dec_tile(wtiles + (u1 * 8u + j) * TW, fa[2], fa[3]);
         } else {
             if constexpr (!DO_PIPE) {
                 raw0 = ok_k ? wtiles[(u0 * 8u + j) * TW + lane] : 0u;

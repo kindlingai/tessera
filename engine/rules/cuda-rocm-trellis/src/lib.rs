@@ -205,7 +205,7 @@ pub(crate) fn is_mul1_f16(book: u32) -> bool {
 pub(crate) fn dense_mx8_ok(k2: u32, book: u32, mx8_f16: bool) -> bool {
     !is_k2_form(k2, book)
         || (mx8_f16
-            && ((book == 3 && matches!(k2, 3 | 4 | 6 | 8))
+            && ((book == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
                 || (book == 5 && matches!(k2, 4 | 6 | 8 | 10 | 12))))
 }
 
