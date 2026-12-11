@@ -199,6 +199,61 @@ jobs:
       - if: always() && steps.sccache.outputs.enabled == 'true'
         run: sccache --show-stats || true
 
+  build-windows:
+    # The Windows CUDA binary, with the NVRTC DLLs it loads at run time.
+    # github-release does not require this job, so a failure here does not
+    # stop the Linux and macOS release.
+    needs: release
+    if: needs.release.outputs.run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      TESSERA_COMMIT: ${{ needs.release.outputs.commit }}
+      RUSTFLAGS: -C target-feature=+crt-static
+      PYTHON: python
+      # cuda_nvrtc from NVIDIA's redistrib_13.0.1.json, the CUDA of the Linux image.
+      NVRTC_URL: https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.0.88-archive.zip
+      NVRTC_SHA256: 8c50a52467826167e0dbe99936140c52d62272bfc5849fe2d6587d050c8c5d29
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Embed the published model catalog
+        run: tools/scripts/embed-catalog.sh
+      - run: cargo run -q -p tessera-publish -- --version "$VERSION" --with-git
+      - name: Build tesserax
+        run: |
+          cd target/publish/tessera-cli
+          cargo build --release --features tern,cuda --target-dir "$RUNNER_TEMP/tgt"
+      - name: Stage tesserax and the NVRTC DLLs
+        run: |
+          set -euo pipefail
+          mkdir stage
+          cp "$RUNNER_TEMP/tgt/release/tesserax.exe" stage/
+          curl -fsSL --retry 3 -o nvrtc.zip "$NVRTC_URL"
+          echo "$NVRTC_SHA256  nvrtc.zip" | sha256sum -c -
+          7z e -y -ostage nvrtc.zip -r nvrtc64_130_0.dll nvrtc-builtins64_130.dll
+          ls -l stage
+      - name: Check the binary and pack it
+        run: |
+          set -euo pipefail
+          # --help exits 2, so read it outside the pipeline.
+          help=$(./stage/tesserax.exe --help 2>&1 || true)
+          grep -q usage <<< "$help"
+          ./stage/tesserax.exe --version | grep -q "commit=$TESSERA_COMMIT"
+          tar -czf tesserax-windows-x64.tar.gz -C stage tesserax.exe nvrtc64_130_0.dll nvrtc-builtins64_130.dll
+          tar -tzf tesserax-windows-x64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-windows-x64
+          path: tesserax-windows-x64.tar.gz
+          if-no-files-found: error
+
   crates:
     needs: [release, build]
     runs-on: ${{ fromJSON(vars.RUNNERS_X64)['release-crates'] || fromJSON(vars.RUNNERS_X64).default }}
@@ -800,7 +855,7 @@ jobs:
     # Uploads binaries, SHA256SUMS and provenance attestations to the GitHub Release.
     # Runs when crates, npm or docker fail, so that install.sh still has its assets.
     # Re-running a failed job also re-runs this job to update the notes.
-    needs: [release, build, crates, npm, docker-manifest]
+    needs: [release, build, build-windows, crates, npm, docker-manifest]
     if: >-
       !cancelled()
       && needs.release.outputs.publish == 'true'
@@ -832,8 +887,11 @@ jobs:
           for p in linux-x64 linux-arm64 darwin-arm64; do
             install -m 755 "bins/bin-$p/tesserax" "dist/tesserax-$p"
           done
+          if [ -f bins/bin-windows-x64/tesserax-windows-x64.tar.gz ]; then
+            cp bins/bin-windows-x64/tesserax-windows-x64.tar.gz dist/
+          fi
           install -m 755 tools/publish/install.sh dist/install.sh
-          (cd dist && sha256sum tesserax-linux-x64 tesserax-linux-arm64 tesserax-darwin-arm64 install.sh > SHA256SUMS)
+          (cd dist && sha256sum tesserax-* install.sh > SHA256SUMS)
           cat dist/SHA256SUMS
       - if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
