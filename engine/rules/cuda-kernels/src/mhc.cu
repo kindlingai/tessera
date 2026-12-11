@@ -248,7 +248,6 @@ extern "C" __global__ MHC_PRE_BOUNDS void tessera_mhc_pre_norm(
     __syncthreads();
     float ss = 0.0f;
 
-#if MHC_FAST_PRE
     if ((hb & gb & ob) != 0u && (dim & 7u) == 0u && dim <= MHC_PRE_SLOTS * 4096u) {
         float4 vl[MHC_PRE_SLOTS], vh[MHC_PRE_SLOTS];
 #pragma unroll
@@ -294,37 +293,6 @@ extern "C" __global__ MHC_PRE_BOUNDS void tessera_mhc_pre_norm(
             if (j < d4_cnt) mhc_store_norm4(out, gain, row_o, u64(j << 2u), c[s], inv, gb, ob);
         }
     } else {
-#else
-    float p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3];
-    if ((hb & gb & ob) != 0u && (dim & 7u) == 0u && dim <= 4096u) {
-        u32 off = tid << 3u;
-        float4 vl = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vh = vl;
-        if (off < dim) {
-            const u16* hp = static_cast<const u16*>(hyper) + row_h + u64(off);
-            uint4 h0 = *reinterpret_cast<const uint4*>(hp), h1 = *reinterpret_cast<const uint4*>(hp + dim);
-            uint4 h2 = *reinterpret_cast<const uint4*>(hp + 2ull * dim), h3 = *reinterpret_cast<const uint4*>(hp + 3ull * dim);
-            vl = mhc_lin4(mhc_u2_f4(h0.x, h0.y), mhc_u2_f4(h1.x, h1.y), mhc_u2_f4(h2.x, h2.y), mhc_u2_f4(h3.x, h3.y), p0, p1, p2, p3);
-            vh = mhc_lin4(mhc_u2_f4(h0.z, h0.w), mhc_u2_f4(h1.z, h1.w), mhc_u2_f4(h2.z, h2.w), mhc_u2_f4(h3.z, h3.w), p0, p1, p2, p3);
-            ss = vl.x*vl.x + vl.y*vl.y + vl.z*vl.z + vl.w*vl.w + vh.x*vh.x + vh.y*vh.y + vh.z*vh.z + vh.w*vh.w;
-        }
-        float inv = mhc_block_rsqrt(ss, tid, dim, norm_eps, sm);
-        if (off < dim) {
-            uint4 gu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(gain) + off);
-            float4 gl = mhc_u2_f4(gu.x, gu.y), gh = mhc_u2_f4(gu.z, gu.w);
-            uint2 lo = mhc_f4_u2(make_float4(vl.x*inv*gl.x, vl.y*inv*gl.y, vl.z*inv*gl.z, vl.w*inv*gl.w));
-            uint2 hi = mhc_f4_u2(make_float4(vh.x*inv*gh.x, vh.y*inv*gh.y, vh.z*inv*gh.z, vh.w*inv*gh.w));
-            *reinterpret_cast<uint4*>(static_cast<u16*>(out) + row_o + off) = make_uint4(lo.x, lo.y, hi.x, hi.y);
-        }
-    } else if (d4_cnt <= 1024u) {
-        float4 c0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), c1 = c0;
-        u32 j0 = tid, j1 = tid + 512u;
-        if (j0 < d4_cnt) { c0 = mhc_mix4(hyper, row_h + u64(j0 << 2u), u64(dim), hb, p0, p1, p2, p3); ss += c0.x*c0.x + c0.y*c0.y + c0.z*c0.z + c0.w*c0.w; }
-        if (j1 < d4_cnt) { c1 = mhc_mix4(hyper, row_h + u64(j1 << 2u), u64(dim), hb, p0, p1, p2, p3); ss += c1.x*c1.x + c1.y*c1.y + c1.z*c1.z + c1.w*c1.w; }
-        float inv = mhc_block_rsqrt(ss, tid, dim, norm_eps, sm);
-        if (j0 < d4_cnt) mhc_store_norm4(out, gain, row_o, u64(j0 << 2u), c0, inv, gb, ob);
-        if (j1 < d4_cnt) mhc_store_norm4(out, gain, row_o, u64(j1 << 2u), c1, inv, gb, ob);
-    } else {
-#endif
         for (u32 j = tid; j < d4_cnt; j += 512u) {
             float4 v = mhc_mix4(hyper, row_h + u64(j << 2u), u64(dim), hb, sp[0], sp[1], sp[2], sp[3]);
             ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;

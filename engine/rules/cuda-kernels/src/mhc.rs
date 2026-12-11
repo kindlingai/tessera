@@ -103,8 +103,9 @@ fn mhc_source(k: &Mhc) -> Source {
     let mut src = k.port.source(k.tune, Mhc::ENTRIES[k.kind_idx()]);
     if matches!(k.kind, MhcKind::PreMix(..)) {
         src = with_cuda_define(src, "MHC_FAST_PRE", usize::from(k.fast_pre));
-        if k.fast_pre && matches!(k.kind, MhcKind::PreMix(_, _, Some(_), _)) {
-            src = with_cuda_define(src, "MHC_PRE_SLOTS", k.pre_slots);
+        if matches!(k.kind, MhcKind::PreMix(_, _, Some(_), _)) {
+            let slots = if k.fast_pre { k.pre_slots } else { 1 };
+            src = with_cuda_define(src, "MHC_PRE_SLOTS", slots);
         }
     }
     let Some(mb) = k.min_blocks else {
