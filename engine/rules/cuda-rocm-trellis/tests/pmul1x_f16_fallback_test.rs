@@ -183,6 +183,27 @@ fn dense_pmul1x_cuda_select() {
     check_declined(&rocm, &g, &fnames, (1, &rules, "rocm_"));
 }
 #[test]
+fn dense_a8_ampere_select() {
+    let plat = Platform::preset("cuda", "sm_86").unwrap();
+    let pins = Pins::default().pin("w", named("trellis_k2p5_pmul1x_f16").unwrap());
+    let dev = bf16_dev(&plat, pins, &[("trellis_turned:a8", 1)]);
+    let (g, rows) = (turned(&[Dim::bounded(Rows, 256)]), [(Rows, 130)]);
+    let got = entries(&low(&g, 130, &dev), |_| true);
+    assert!(
+        got.iter().any(|e| e.starts_with("dtr_pre_pmul_i8_k5_")),
+        "{got:?}"
+    );
+    let report = tessera_lower::explain(&g, 0, &rows, &dev).unwrap();
+    let read = |n: &str| {
+        report
+            .knobs
+            .iter()
+            .any(|k| k.kernel == "trellis_turned" && k.name == n)
+    };
+    assert!(read("a8") && read("a8_scale"), "{:?}", report.knobs);
+}
+
+#[test]
 fn picked_pmul1x_cuda_select() {
     let g = picked_trellis([128, 8, 2304, 1152], true, true, 0);
     let fnames: Vec<_> = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
