@@ -5,15 +5,19 @@ mod pagecache_test;
 
 use std::fs;
 use std::io;
-use std::sync::OnceLock;
 use tessera_engine::progress::Step;
 
 /// Bytes prefaulted and evicted per mmap window.
+#[cfg(unix)]
 const MAP_WINDOW: usize = 4 << 20;
 
+#[cfg(unix)]
 const PROT_READ: std::ffi::c_int = 1;
+#[cfg(unix)]
 const MAP_SHARED: std::ffi::c_int = 1;
+#[cfg(unix)]
 const MADV_WILLNEED: std::ffi::c_int = 3;
+#[cfg(unix)]
 const MADV_DONTNEED: std::ffi::c_int = 4;
 #[cfg(all(
     target_os = "linux",
@@ -22,7 +26,15 @@ const MADV_DONTNEED: std::ffi::c_int = 4;
 const MADV_POPULATE_READ: std::ffi::c_int = 22;
 
 /// Runtime OS page size, at least 4 KiB.
+#[cfg(not(unix))]
 pub fn page_size() -> usize {
+    4096
+}
+
+/// Runtime OS page size, at least 4 KiB.
+#[cfg(unix)]
+pub fn page_size() -> usize {
+    use std::sync::OnceLock;
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
         unsafe extern "C" {
@@ -39,6 +51,7 @@ pub fn page_size() -> usize {
 }
 
 /// Strictly interior page-aligned span safe to evict.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn evict_bounds(start: usize, end: usize, file_len: usize, page: usize) -> (usize, usize) {
     let Some(lo) = start.checked_next_multiple_of(page) else {
         return (0, 0);
@@ -70,6 +83,7 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn mmap(
         addr: *mut std::ffi::c_void,
@@ -121,6 +135,7 @@ pub fn evict_range(file: &fs::File, at: u64, len: usize) {
 }
 
 /// Whole read-only file mapping with page-aligned window eviction.
+#[cfg(unix)]
 pub struct Map {
     base: *mut u8,
     len: usize,
@@ -128,10 +143,28 @@ pub struct Map {
 }
 
 // SAFETY: Read-only file mapping shared across reader threads.
+#[cfg(unix)]
 unsafe impl Send for Map {}
 // SAFETY: Read-only file mapping shared across reader threads.
+#[cfg(unix)]
 unsafe impl Sync for Map {}
 
+/// Mapped reads are opt-in and need Unix.
+#[cfg(not(unix))]
+pub struct Map;
+
+#[cfg(not(unix))]
+impl Map {
+    pub fn new(_: &fs::File) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn copy_out(&self, _: &fs::File, _: u64, _: &mut [u8], _: Option<&Step>) -> io::Result<()> {
+        unreachable!("`Map::new` never succeeds off Unix")
+    }
+}
+
+#[cfg(unix)]
 impl Map {
     pub fn new(file: &fs::File) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
@@ -260,6 +293,7 @@ impl Map {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Map {
     fn drop(&mut self) {
         if !self.base.is_null() {

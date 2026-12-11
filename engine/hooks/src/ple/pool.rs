@@ -2,9 +2,9 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use tessera_kv::file_at::FileExt;
 
 /// Persistent reader workers (plus caller) saturating NVMe queue depth.
 const READ_WORKERS: usize = 31;

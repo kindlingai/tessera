@@ -2,9 +2,9 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::progress::{self, Step};
 use tessera_engine::{Filed, Reads};
 use tessera_pagecache::{Map, evict_cache, evict_range, page_size};
@@ -23,10 +23,13 @@ const STAGE: usize = 4 << 20;
 const DIRECT: Option<i32> = Some(0o200000);
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const DIRECT: Option<i32> = Some(0o40000);
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-)))]
+#[cfg(all(
+    unix,
+    not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))
+))]
 const DIRECT: Option<i32> = None;
 
 /// Reader thread limit for one file and optional override.
@@ -92,12 +95,22 @@ pub fn trim_read_buffers() {
 }
 
 /// Opens `path` past cache if it matches `cached`.
+#[cfg(unix)]
 fn uncached(path: &Path, cached: &fs::File) -> Option<fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut open = fs::OpenOptions::new();
     let file = open.read(true).custom_flags(DIRECT?).open(path).ok()?;
-    let (a, b) = (cached.metadata().ok()?, file.metadata().ok()?);
-    ((a.dev(), a.ino()) == (b.dev(), b.ino())).then_some(file)
+    let (a, b) = (
+        file_id(&cached.metadata().ok()?),
+        file_id(&file.metadata().ok()?),
+    );
+    (a == b).then_some(file)
+}
+
+/// Non-Unix targets have no direct-read path.
+#[cfg(not(unix))]
+fn uncached(_: &Path, _: &fs::File) -> Option<fs::File> {
+    None
 }
 
 /// True when `file` resides on a local macOS mount.
@@ -182,11 +195,11 @@ impl Disk {
 
     /// Opens an independent descriptor pinned to `self.cached`'s inode.
     pub(crate) fn open_pinned(&self) -> io::Result<fs::File> {
-        use std::os::unix::fs::MetadataExt;
-        let want = self.cached.metadata()?;
+        let want = file_id(&self.cached.metadata()?);
         if let Ok(fresh) = fs::File::open(&self.path)
             && let Ok(got) = fresh.metadata()
-            && (want.dev(), want.ino()) == (got.dev(), got.ino())
+            && want.is_some()
+            && file_id(&got) == want
         {
             return Ok(fresh);
         }

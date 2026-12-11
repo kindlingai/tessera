@@ -4,10 +4,10 @@ use crate::Row;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tessera_interp::Tensor;
+use tessera_kv::file_at::FileExt;
 
 mod format;
 #[cfg(test)]

@@ -5,9 +5,9 @@ use crate::offer::{Offer, Slice, Stored};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use tessera_engine::block;
+use tessera_engine::kv::file_at::FileExt;
 use tessera_engine::storage::{self, Form};
 
 #[derive(Clone, Debug, PartialEq)]
