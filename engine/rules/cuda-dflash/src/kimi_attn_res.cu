@@ -687,41 +687,31 @@ TESSERA_FN void kar_v8_body(
 
 }  // namespace
 
-extern "C" __global__ KAR_V8_BOUNDS void kar_mix_v8(
-    const void* __restrict__ joined,
-    const void* __restrict__ last,
-    const void* __restrict__ res_norm,
-    const void* __restrict__ res_proj,
-    const void* __restrict__ out_norm,
-    void* __restrict__ out,
-    tessera::u32 rows,
-    tessera::u32 prev,
-    tessera::u32 width,
-    float res_eps,
-    float out_eps,
-    tessera::u32 flags) {
-    using namespace tessera;
-    TESSERA_PDL();
-    u32 row = blockIdx.x;
-    if (row >= rows) return;
+#define KAR_ENTRY(NAME, BOUNDS, WARPS)                                             \
+    extern "C" __global__ BOUNDS void NAME(                                        \
+        const void* __restrict__ joined, const void* __restrict__ last,            \
+        const void* __restrict__ res_norm, const void* __restrict__ res_proj,      \
+        const void* __restrict__ out_norm, void* __restrict__ out,                 \
+        tessera::u32 rows, tessera::u32 prev, tessera::u32 width, float res_eps,   \
+        float out_eps, tessera::u32 flags) {                                       \
+        using namespace tessera;                                                   \
+        TESSERA_PDL();                                                             \
+        u32 row = blockIdx.x;                                                      \
+        if (row >= rows) return;                                                   \
+        u32 tid = threadIdx.x, sg = tid >> 5u, lane = tid & 31u;                   \
+        u64 l_base = u64(row) * u64(width);                                        \
+        u64 j_row = u64(row) * u64(prev) * u64(width);                             \
+        float inv_w = 1.0f / float(width);                                         \
+        __shared__ float red_dot[WARPS][32];                                       \
+        __shared__ float red_sq[WARPS][32];                                        \
+        __shared__ float rms_red[WARPS];                                           \
+        __shared__ float s_wt[32];                                                 \
+        __shared__ u32 s_bad_mask;                                                 \
+        __shared__ u32 s_w_bad;                                                    \
+        if (tid == 0u) s_w_bad = 0u;                                               \
+        prim::block_sync();
 
-    u32 tid = threadIdx.x;
-    u32 sg = tid >> 5u;
-    u32 lane = tid & 31u;
-
-    u64 l_base = u64(row) * u64(width);
-    u64 j_row = u64(row) * u64(prev) * u64(width);
-    float inv_w = 1.0f / float(width);
-
-    __shared__ float red_dot[KAR_V8_WARPS][32];
-    __shared__ float red_sq[KAR_V8_WARPS][32];
-    __shared__ float rms_red[KAR_V8_WARPS];
-    __shared__ float s_wt[32];
-    __shared__ u32 s_bad_mask;
-    __shared__ u32 s_w_bad;
-    if (tid == 0u) s_w_bad = 0u;
-    prim::block_sync();
-
+KAR_ENTRY(kar_mix_v8, KAR_V8_BOUNDS, KAR_V8_WARPS)
 #if KAR_V8_BF16
     using KarSlot = KarSlotBf16;
 #else
@@ -733,42 +723,9 @@ extern "C" __global__ KAR_V8_BOUNDS void kar_mix_v8(
         s_w_bad);
 }
 
-extern "C" __global__ KAR_BOUNDS void kar_mix(
-    const void* __restrict__ joined,
-    const void* __restrict__ last,
-    const void* __restrict__ res_norm,
-    const void* __restrict__ res_proj,
-    const void* __restrict__ out_norm,
-    void* __restrict__ out,
-    tessera::u32 rows,
-    tessera::u32 prev,
-    tessera::u32 width,
-    float res_eps,
-    float out_eps,
-    tessera::u32 flags) {
-    using namespace tessera;
-    TESSERA_PDL();
-    u32 row = blockIdx.x;
-    if (row >= rows) return;
-
-    u32 tid = threadIdx.x;
-    u32 sg = tid >> 5u;
-    u32 lane = tid & 31u;
-
-    u64 l_base = u64(row) * u64(width);
-    u64 j_row = u64(row) * u64(prev) * u64(width);
-    float inv_w = 1.0f / float(width);
+KAR_ENTRY(kar_mix, KAR_BOUNDS, KAR_WARPS)
     bool j_bf16 = (flags & KAR_F_JOINED_BF16) != 0u;
     bool l_bf16 = (flags & KAR_F_LAST_BF16) != 0u;
-
-    __shared__ float red_dot[KAR_WARPS][32];
-    __shared__ float red_sq[KAR_WARPS][32];
-    __shared__ float rms_red[KAR_WARPS];
-    __shared__ float s_wt[32];
-    __shared__ u32 s_bad_mask;
-    __shared__ u32 s_w_bad;
-    if (tid == 0u) s_w_bad = 0u;
-    prim::block_sync();
 
     if (width <= KAR_TH * 4u * KAR_TRIPS) {
         if (!j_bf16 && !l_bf16) {
@@ -866,5 +823,7 @@ extern "C" __global__ KAR_BOUNDS void kar_mix(
         }
     }
 }
+
+#undef KAR_ENTRY
 
 #endif
