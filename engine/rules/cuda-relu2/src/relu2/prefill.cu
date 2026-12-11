@@ -1,6 +1,7 @@
 #include <tessera/1/core>
 #include <tessera/1/matmul>
 #include <tessera/1/trellis>
+#include "a8.cuh"
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 #ifndef R2_THREADS
@@ -33,7 +34,12 @@ using namespace tessera;
 #ifndef R2_PF_PRE_CS
 #define R2_PF_PRE_CS 0
 #endif
-#if !defined(R2_PF_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(R2_PF_A8)
+#define R2_PF_MX8 0
+#define R2_PF_FN(base) base##_a8
+#define R2_PF_TILE a8::TILE
+#define R2_PF_SCALES 8u
+#elif !defined(R2_PF_FORCE_FP16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define R2_PF_MX8 1
 #define R2_PF_FN(base) base
 #define R2_PF_TILE trellis::MX8_TILE
@@ -42,6 +48,10 @@ using namespace tessera;
 #define R2_PF_FN(base) base##_f16
 #define R2_PF_TILE 512u
 #endif
+#ifndef R2_PF_SCALES
+#define R2_PF_SCALES 0u
+#endif
+#define R2_PF_SLOT(NT) ((NT) * (R2_PF_TILE + R2_PF_SCALES))
 #ifndef R2_PF_PREP_BLK
 #define R2_PF_PREP_BLK (R2_PF_MX8 ? 6 : 4)
 #endif
@@ -147,6 +157,7 @@ template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab_nc(
         matmul::cp16(dst + (i << 2u), src + (i << 2u), i < n_v4);
 #endif
     }
+    if (R2_PF_SCALES != 0u && tid < 2u * NT) matmul::cp16(dst + NT * R2_PF_TILE + (tid << 2u), src + NT * R2_PF_TILE + (tid << 2u), true);
 }
 template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab(
     u32* dst, const u32* src, u32 tid, u32 active_ti) { r2p_cp_btab_nc<NT>(dst, src, tid, active_ti); matmul::cp_commit(); }
@@ -190,6 +201,8 @@ template <u32 K2, u32 BOOK, u32 NT> static __device__ __forceinline__ void r2p_r
             default: trellis::blk_mma_mx8<K, BOOK, 8u, false>(wtiles, btab, j, lane, wm, acc); break;
         }
     }
+#elif defined(R2_PF_A8)
+    a8::block<K2, NT>(wtiles, btab, j, lane, active_ti, wm, acc);
 #else
     const u32* x_ptr = btab + (lane << 1u);
     if (active_ti <= 1u) {
@@ -238,7 +251,7 @@ static constexpr bool R2P_F16_WDB = false;
 template <u32 WW, u32 NT> struct r2p_k_smem {
     static constexpr u32 BS = (R2_PF_MX8 && NT == 8u) ? 3u : 2u;
     static constexpr u32 WS = (NT == 8u && (R2_PF_MX8 || (R2P_F16_WDB && WW <= 2048u))) ? 2u : 1u;
-    u32 btab[BS][NT * R2_PF_TILE]; u32 wtiles[WS][WW];
+    u32 btab[BS][R2_PF_SLOT(NT)]; u32 wtiles[WS][WW];
 };
 #if !R2_PF_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_cp_loop_1(
@@ -257,6 +270,13 @@ template <u32 NT> struct r2p_k_smem<0u, NT> {
     u32 btab[2][NT * R2_PF_TILE];
 };
 
+static __device__ __forceinline__ void r2p_frag(u32* tile, u32 j, u32 lane, bool ok, const float v[4], float* sx) {
+#if defined(R2_PF_A8)
+    float s = a8::store_row(tile, j, lane, v, a8::row_max(v)); (void)ok; if (lane == 0u) *sx = s;
+#else
+    (void)sx; trellis::store_frag<R2_PF_MX8>(tile, j, lane, ok, v);
+#endif
+}
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 1
 // Rotates routed prefill inputs into one MXFP8 or FP16 slot.
 extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void R2_PF_FN(r2_pf_prep)(
@@ -267,7 +287,7 @@ extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void R2_PF_F
     if (c0 >= nblk || t >= meta[0]) return; u32 max_t = min(rows, (rows / bm) + count + 1u);
     const u32* tiles = meta + 1u; const u32* order = tiles + 3u * max_t;
     u32 b = tiles[3u * t], off = tiles[3u * t + 1u], nr = tiles[3u * t + 2u];
-    if (b >= count || nr == 0u) return; constexpr u32 BATCH = R2_PF_MX8 ? 8u : 4u;
+    if (b >= count || nr == 0u) return; constexpr u32 BATCH = (R2_PF_MX8 || R2_PF_SCALES) ? 8u : 4u;
     __shared__ u32 sm_rids[128]; __shared__ alignas(16) u32 btab[BATCH * R2_PF_TILE];
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u; u32 col = (c0 << 7u) + (lane << 2u);
     bool x_bf16 = (flags & R2_X_BF16) != 0u, has_sg = (flags & R2_HAS_SIGNS_IN) != 0u;
@@ -286,7 +306,8 @@ extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void R2_PF_F
             for (u32 i = 0u; i < 4u; i++) usu[i] *= sg[i];
         }
     }
-    u32 stride = (bm >> 3u) * R2_PF_TILE;
+    u32 stride = (bm >> 3u) * (R2_PF_TILE + R2_PF_SCALES);
+    float* sx_out = reinterpret_cast<float*>(out) + (u64(t) * nblk + c0) * stride + (bm >> 3u) * R2_PF_TILE;
     u32* base_out = reinterpret_cast<u32*>(out) + (u64(t) * nblk + c0) * stride; u32 active_ti = (nr + 7u) >> 3u;
     auto rot_row = [&](float v[4]) {
         if (x_rnd) {
@@ -305,8 +326,8 @@ extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void R2_PF_F
             float v0[4] = {}, v1[4] = {};
             if (ok0) trellis::load_e4_as(x, u64(sm_rids[lr0]) * hidden + col, x_bf16, v0);
             if (ok1) trellis::load_e4_as(x, u64(sm_rids[lr1]) * hidden + col, x_bf16, v1);
-            if (ok0) rot_row(v0); trellis::store_frag<R2_PF_MX8>(btab + dt * R2_PF_TILE, j, lane, ok0, v0);
-            if (has1) { if (ok1) rot_row(v1); trellis::store_frag<R2_PF_MX8>(btab + (dt + 1u) * R2_PF_TILE, j, lane, ok1, v1); }
+            if (ok0) rot_row(v0); r2p_frag(btab + dt * R2_PF_TILE, j, lane, ok0, v0, sx_out + lr0);
+            if (has1) { if (ok1) rot_row(v1); r2p_frag(btab + (dt + 1u) * R2_PF_TILE, j, lane, ok1, v1, sx_out + lr1); }
         }
         prim::block_sync();
         u32 n_v4 = cnt * (R2_PF_TILE >> 2u), off_v4 = t0 * (R2_PF_TILE >> 2u);
@@ -341,14 +362,14 @@ template <u32 NT> static __device__ __forceinline__ bool r2p_up_start(
         trellis::note_hit(up_w, pt.b);
     }
     pt.mat = r2p_mat(up_w, ffn, hidden, uk2, pt.b, pt.ek);
-    pt.xslot = reinterpret_cast<const u32*>(xpre_f) + u64(pt.t) * (hidden >> 7u) * (NT * R2_PF_TILE);
+    pt.xslot = reinterpret_cast<const u32*>(xpre_f) + u64(pt.t) * (hidden >> 7u) * R2_PF_SLOT(NT);
     return true;
 }
 template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_up_body(
     const u8* up_w, const float* up_sv, const float* down_su, float* down_pre, u32 hidden, u32 ffn,
     u32 flags, const r2_pf_up_tile& pt, r2_pf_up_smem<WW, NT>& sm) {
     constexpr u32 TB = 16u * K2; constexpr u32 BS = r2p_k_smem<WW, NT>::BS;
-    constexpr u32 WS = r2p_k_smem<WW, NT>::WS; constexpr u32 STRIDE = NT * R2_PF_TILE;
+    constexpr u32 WS = r2p_k_smem<WW, NT>::WS; constexpr u32 STRIDE = R2_PF_SLOT(NT);
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, nblk = hidden >> 7u;
     bool u_in = (trellis::word(up_w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
     u64 u_stride = (u_in ? u64(ffn >> 1u) : 64ull) * u64(TB);
@@ -450,7 +471,7 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
                 for (u32 i = 0u; i < 4u; i++) a[i] = r2p_act(uv[i] * usv[i], flags) * dsu[i];
                 trellis::wht128(a, trellis::INV_SQRT128);
             }
-            trellis::store_frag<R2_PF_MX8>(sm.ep.rot + dt * R2_PF_TILE, j, lane, r < pt.nr, a);
+            r2p_frag(sm.ep.rot + dt * R2_PF_TILE, j, lane, r < pt.nr, a, reinterpret_cast<float*>(base_dst + STRIDE - R2_PF_SCALES * NT) + r);
         }
         prim::block_sync();
         u32 n_v4 = n_ti * (R2_PF_TILE >> 2u); uint4* dst = reinterpret_cast<uint4*>(base_dst + h * R2_PF_TILE);
@@ -503,9 +524,9 @@ R2_PF_UP_FAMILY(r2_pf16_up, 16u, R2_PF_UP_BLK)
 #undef R2_PF_UP_FAMILY
 #elif !defined(R2_PF_KIND) || R2_PF_KIND == 2
 #if defined(R2_PF_K2_BOOK) && defined(R2_PF_K2_BITS)
-R2_PF_UP_FAST(r2_pf_up_k2_f16, R2_PF_K2_BITS, R2_PF_K2_BOOK, 256u * R2_PF_K2_BITS, 8u, R2_PF_UP_BLK)
+R2_PF_UP_FAST(R2_PF_FN(r2_pf_up_k2), R2_PF_K2_BITS, R2_PF_K2_BOOK, 256u * R2_PF_K2_BITS, 8u, R2_PF_UP_BLK)
 #else
-R2_PF_UP_GEN(r2_pf_up_k2_f16, 8u)
+R2_PF_UP_GEN(R2_PF_FN(r2_pf_up_k2), 8u)
 #endif
 #endif
 #undef R2_PF_UP_FAST
@@ -604,7 +625,7 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
     const void* signs_out, void* out, u32 rows, u32 n, u32 ffn, u32 count, u32 flags,
     const r2_pf_dn_tile& pt, r2_pf_dn_smem<WW, NT>& sm) {
     constexpr u32 TB = 16u * K2; constexpr u32 BS = r2p_k_smem<WW, NT>::BS;
-    constexpr u32 WS = r2p_k_smem<WW, NT>::WS; constexpr u32 STRIDE = NT * R2_PF_TILE;
+    constexpr u32 WS = r2p_k_smem<WW, NT>::WS; constexpr u32 STRIDE = R2_PF_SLOT(NT);
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u, chunks = ffn >> 7u;
     u32 c_step = ((flags & R2_DN_SPLIT_HALF) != 0u) ? (2u * STRIDE) : STRIDE;
     const u32* dslot = reinterpret_cast<const u32*>(down_pre_f) + u64(pt.t) * chunks * c_step
@@ -764,10 +785,10 @@ R2_PF_DN_FAMILY(r2_pf16_dn1, false, 16u)
 #define R2_PF_DN_K2(NAME, DUAL) R2_PF_DN_GEN(NAME, DUAL, 8u)
 #endif
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 3
-R2_PF_DN_K2(r2_pf_dn1_k2_f16, false)
+R2_PF_DN_K2(R2_PF_FN(r2_pf_dn1_k2), false)
 #endif
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 4
-R2_PF_DN_K2(r2_pf_dn2_k2_f16, true)
+R2_PF_DN_K2(R2_PF_FN(r2_pf_dn2_k2), true)
 #endif
 #undef R2_PF_DN_K2
 #endif

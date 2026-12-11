@@ -1,0 +1,159 @@
+//! Int8 activation (A8) path for rotated pmul1x-f16 trellis matmuls.
+
+use tessera_device::{f32_only, io_defs};
+use tessera_graph::Order;
+use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Step};
+
+/// Device code that `prefill.cu` includes for `DTR_A8` entries.
+pub const A8_CUH: &str = include_str!("a8.cuh");
+
+/// The pmul1x-f16 codebook index.
+const PMUL1X_F16: u32 = 3;
+
+/// Words of one int8 tile: 8 rows, 128 inputs.
+const TILE_WORDS: usize = 256;
+
+/// The largest int8 product, weights and activations both.
+const MAX_PRODUCT: usize = 127 * 127;
+
+tessera_device::device_module!(
+    a8_source,
+    a8_source_with = Cuda(
+        "a8_prep.kernel",
+        include_str!("a8_prep.cu"),
+        &[("a8.cuh", A8_CUH)]
+    )
+);
+
+/// A8 mode: 0 off, 1 token scales, 2 block scales.
+pub fn dense_mode(
+    [on, block]: [usize; 2],
+    chip: &str,
+    [k2, book]: [u32; 2],
+    [turned, bf16]: [bool; 2],
+    k: usize,
+) -> u32 {
+    // Token scales hold one int32 sum over all of `k`.
+    let fits = block != 0 || k.saturating_mul(MAX_PRODUCT) <= i32::MAX as usize;
+    let form = book == PMUL1X_F16 && matches!(k2, 3 | 4 | 5 | 6 | 8);
+    if on == 0 || !turned || !bf16 || !form || !int8_mma(chip) || !fits {
+        return 0;
+    }
+    1 + u32::from(block != 0)
+}
+
+/// Whether `chip` runs `mma.sync` m16n8k32 on int8.
+fn int8_mma(chip: &str) -> bool {
+    let Some(rest) = chip.strip_prefix("sm_") else {
+        return false;
+    };
+    let digits = rest.trim_end_matches(|c: char| !c.is_ascii_digit());
+    digits.parse::<u32>().is_ok_and(|v| v >= 80)
+}
+
+/// Prep output words: tiles, scales, token maxima.
+pub fn xpre_len(m: usize, k: usize, mode: u32) -> usize {
+    let (tiles, blocks) = (m.div_ceil(64), k / BLOCK);
+    let data = tiles * blocks * 8 * TILE_WORDS;
+    match mode {
+        1 => data + tiles * 64 + m * blocks,
+        _ => data + tiles * 64 * blocks,
+    }
+}
+
+/// Words of one routed slot: tiles, then row scales.
+pub fn slot_words(bm: usize) -> usize {
+    bm / 8 * TILE_WORDS + bm
+}
+
+/// Shared bytes of one A8 prefill group.
+pub fn mma_smem(nt: usize, k2: u32) -> usize {
+    let k_bytes = (2 * nt * TILE_WORDS + TILE_WORDS * k2 as usize + 16 * nt) * 4;
+    let step = if nt >= 8 && k_bytes >= 64 * 132 * 4 {
+        8
+    } else {
+        nt.min(4)
+    };
+    let stride = if k_bytes >= 32 * 132 * 4 { 132 } else { 128 };
+    k_bytes.max(step * 8 * stride * 4)
+}
+
+/// Rotates rows and quantizes them to int8 tiles with scales.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "trellis_prep_a8",
+    sizes = [self.m, self.k],
+    work = self.m * self.k,
+    accepts = prep_accepts,
+    emits = f32_only,
+    needs = cuda_needs(8 * TILE_WORDS * 4),
+    order = Order::PerConfig,
+    source = a8_source_with(
+        "a8_prep",
+        io_defs(
+            [("A8_GRAN", self.mode as usize)]
+                .into_iter()
+                .chain(self.min_blocks.map(|v| ("A8_PREP_BLK", v as usize))),
+            self.x_bf16,
+            false,
+            false,
+        ),
+    ),
+    launches = prep_launches,
+    load = prep_load,
+    load_key = tessera_lower::load_key((self.m, self.k, self.mode, self.x_bf16, self.min_blocks)),
+    shared,
+    unproven,
+)]
+pub struct A8Prep {
+    pub m: usize,
+    pub k: usize,
+    pub mode: u32,
+    pub x_bf16: bool,
+    pub min_blocks: Option<u32>,
+}
+
+fn prep_accepts(p: &A8Prep, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => x_accepts(p.x_bf16, form),
+        _ => form.name() == "f32",
+    }
+}
+
+fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
+    let passes = if p.mode == 1 { 2.0 } else { 1.0 };
+    let x_elem = if p.x_bf16 { 2 } else { 4 };
+    Some(Load {
+        threads: (p.k / BLOCK) * p.m.div_ceil(64) * THREADS,
+        group: THREADS,
+        trips: passes,
+        reads: vec![(x_elem * p.m * p.k) as f64 * passes, (4 * p.k) as f64],
+        written: (p.m * p.k) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
+fn prep_launches(p: &A8Prep, step: &Step) -> Vec<Launch> {
+    let first = if p.mode == 1 { 0u32 } else { 1 };
+    let mut launches = Vec::with_capacity(2);
+    for phase in first..2 {
+        let args = vec![
+            step.read(0),
+            step.read(1),
+            step.out(),
+            Arg::count(p.m),
+            Arg::count(p.k),
+            Arg::value(&phase),
+        ];
+        let shape = Shape::Grid {
+            across: p.k / BLOCK,
+            down: p.m.div_ceil(64),
+            threads: THREADS,
+        };
+        launches.push(Launch { args, shape });
+    }
+    launches
+}

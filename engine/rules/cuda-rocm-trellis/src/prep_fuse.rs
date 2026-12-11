@@ -211,6 +211,7 @@ fn prep_fused_launches(p: &TrellisPrepFused, step: &Step) -> Vec<Launch> {
 #[derive(Clone, Copy)]
 pub struct PrepCfg {
     pub mx8: bool,
+    pub a8: u32,
     pub rocm: RocmSource,
     pub prep_blk: Option<u32>,
     pub red_blk: Option<u32>,
@@ -475,6 +476,17 @@ fn shared_prep_plan(
 fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
     let suh = d.turn.map(|[u, _]| u);
     let reads = [d.x].into_iter().chain(suh).map(Read::Node);
+    if cfg.a8 != 0 {
+        let (m, k, mode, x_bf16, min_blocks) = (d.m, d.k, cfg.a8, d.x_bf16, cfg.prep_blk);
+        let prep = tessera_cuda_trellis_a8::A8Prep {
+            m,
+            k,
+            mode,
+            x_bf16,
+            min_blocks,
+        };
+        return Draft::new(prep, reads, tessera_cuda_trellis_a8::xpre_len(m, k, mode));
+    }
     let prep = TrellisPrep {
         m: d.m,
         k: d.k,
@@ -622,6 +634,7 @@ fn append_trellis_drafts(
         o_bf16: false,
         rot_out: false,
         swizzle,
+        a8: cfg.a8,
         form: d.form,
     };
     if ks > 1 {
@@ -676,7 +689,7 @@ fn try_fuse_chain(
     d_epi: Epi,
     cfg: PrepCfg,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let [d_suh, _] = d.turn?;
+    let [d_suh, _] = d.turn.filter(|_| cfg.a8 == 0)?;
     if tree.root(d.x) || tree.compute_at(d.x) != tree.compute_at(at) {
         return None;
     }
@@ -817,7 +830,7 @@ pub fn plan_trellis_pre(
     if let Some(fused) = try_fuse_chain(tree, at, d, epi, cfg) {
         return fused;
     }
-    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn
+    let (prep_d, slot) = if let Some([my_suh, _]) = d.turn.filter(|_| cfg.a8 == 0)
         && let Some((pd, suhs)) = shared_prep_plan(tree, at, d.x, [d.m, d.k], cfg, !tree.root(d.x))
         && let Some(pos) = suhs.iter().position(|&s| s == my_suh)
     {

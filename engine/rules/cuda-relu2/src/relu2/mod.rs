@@ -46,7 +46,11 @@ tessera_device::device_module!(
 
 tessera_device::device_module!(
     pub(crate) moe_relu2_pf_source,
-    pub(crate) moe_relu2_pf_source_with = Cuda("moe_relu2_pf.kernel", MOE_RELU2_PF)
+    pub(crate) moe_relu2_pf_source_with = Cuda(
+        "moe_relu2_pf.kernel",
+        MOE_RELU2_PF,
+        &[("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)]
+    )
 );
 
 tessera_registry::knob_table! {
@@ -64,6 +68,7 @@ tessera_registry::knob_table! {
     up8_k2_min_blocks, knob 1..=4, unset;
     up_min_blocks, knob 1..=2, unset;
     dn_min_blocks, knob 1..=2, unset;
+    a8 = 0, knob 0..=1;
     bm128_rows_per_expert = 64, chip "sm_121";
     mx8_dual_ob = 0, chip "sm_121";
 }
@@ -83,9 +88,13 @@ fn sm120(chip: &str) -> bool {
     digits.parse::<u32>().is_ok_and(|v| v >= 120)
 }
 
-fn pf_pre_len(d: PfDims, mx8: bool) -> usize {
-    let words = if mx8 { MX8_TILE_WORDS } else { 512 };
-    max_tiles(d.rows, d.count, d.bm) * (d.k / BLOCK) * (d.bm / 8) * words
+fn pf_pre_len(d: PfDims, mx8: bool, a8: bool) -> usize {
+    let words = match (mx8, a8) {
+        (true, _) => (d.bm / 8) * MX8_TILE_WORDS,
+        (_, true) => tessera_cuda_trellis_a8::slot_words(d.bm),
+        _ => (d.bm / 8) * 512,
+    };
+    max_tiles(d.rows, d.count, d.bm) * (d.k / BLOCK) * words
 }
 
 fn pf_prep_smem(mx8: bool) -> usize {
@@ -204,6 +213,10 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
     })
 }
 
+fn a8_def(a8: bool) -> Option<(&'static str, usize)> {
+    a8.then_some(("R2_PF_A8", 1))
+}
+
 fn pf_source(
     entry: &'static str,
     kind: usize,
@@ -228,11 +241,16 @@ fn pf_source(
     moe_relu2_pf_source_with(entry, defs)
 }
 
-fn pf_f16_smem(book: u32, k2: u32, extra: usize) -> usize {
+fn pf_f16_smem(book: u32, k2: u32, extra: usize, a8: bool) -> usize {
     let fast = book != 0 && k2 != 0;
     let ww = if fast { 256 * k2 as usize } else { 2048 };
     let ws = if fast && ww <= 2048 { 2 } else { 1 };
-    (2 * 8 * 512 + ws * ww) * 4 + extra
+    let slot = if a8 {
+        tessera_cuda_trellis_a8::slot_words(64)
+    } else {
+        8 * 512
+    };
+    (2 * slot + ws * ww) * 4 + extra
 }
 
 #[derive(Clone, Copy, Debug, Hash)]
@@ -317,22 +335,27 @@ fn pf_group_launches(g: &Relu2PfGroup, step: &Step) -> Vec<Launch> {
     sizes = [self.d.rows, self.d.k, self.d.bm],
     work = self.d.rows * self.d.k,
     source = pf_source(
-        if self.mx8 { "r2_pf_prep" } else { "r2_pf_prep_f16" },
+        match (self.mx8, self.a8) {
+            (true, _) => "r2_pf_prep",
+            (_, true) => "r2_pf_prep_a8",
+            _ => "r2_pf_prep_f16",
+        },
         1,
         (!self.mx8).then_some((0, 0)),
         0,
         self.pre_cs,
-        self.min_blocks.map(|v| ("R2_PF_PREP_BLK", v as usize)),
+        self.min_blocks.map(|v| ("R2_PF_PREP_BLK", v as usize)).into_iter().chain(a8_def(self.a8)),
     ),
     launches = pf_prep_launches,
     load = pf_prep_load,
-    load_key = load_key((self.d, self.repeat, self.mx8, self.flags, self.pre_cs, self.min_blocks)),
+    load_key = load_key((self.d, self.repeat, self.mx8, self.a8, self.flags, self.pre_cs, self.min_blocks)),
 )]
 struct Relu2PfPrep {
     d: PfDims,
     repeat: usize,
     su_first: usize,
     mx8: bool,
+    a8: bool,
     flags: u32,
     pre_cs: bool,
     min_blocks: Option<u32>,
@@ -438,7 +461,8 @@ fn pf_variant(
 fn pf_up_entry(k: &Relu2PfUp) -> (&'static str, usize) {
     if !k.mx8 {
         let extra = usize::from(k.ubook == 0 || k.uk2 == 0) * PF_UP_GEN_EXTRA;
-        return ("r2_pf_up_k2_f16", pf_f16_smem(k.ubook, k.uk2, extra));
+        let name = ["r2_pf_up_k2_f16", "r2_pf_up_k2_a8"][usize::from(k.a8)];
+        return (name, pf_f16_smem(k.ubook, k.uk2, extra, k.a8));
     }
     let bm128 = k.d.bm == 128;
     let (names, smems) = if bm128 {
@@ -454,7 +478,8 @@ fn pf_up_source(k: &Relu2PfUp) -> Source {
         .min_blocks
         .map(|v| ("R2_PF_UP_BLK", v as usize))
         .into_iter()
-        .chain(k.k2_min_blocks.map(|v| ("R2_PF_UP8_K2_BLK", v as usize)));
+        .chain(k.k2_min_blocks.map(|v| ("R2_PF_UP8_K2_BLK", v as usize)))
+        .chain(a8_def(k.a8));
     pf_source(
         pf_up_entry(k).0,
         if k.mx8 && k.d.bm == 128 { 5 } else { 2 },
@@ -480,7 +505,7 @@ fn pf_up_source(k: &Relu2PfUp) -> Source {
     source = pf_up_source(self),
     launches = pf_up_launches,
     load = pf_up_load,
-    load_key = load_key((self.d, self.mx8, self.flags, self.pre_cs, self.up_form.name(), self.min_blocks, self.k2_min_blocks)),
+    load_key = load_key((self.d, self.mx8, self.a8, self.flags, self.pre_cs, self.up_form.name(), self.min_blocks, self.k2_min_blocks)),
 )]
 struct Relu2PfUp {
     d: PfDims,
@@ -490,6 +515,7 @@ struct Relu2PfUp {
     uk2: u32,
     ubook: u32,
     mx8: bool,
+    a8: bool,
     flags: u32,
     pre_cs: bool,
     min_blocks: Option<u32>,
@@ -555,13 +581,13 @@ fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
 
 fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
     if !k.mx8 {
-        let name = if k.dual_ob {
-            "r2_pf_dn2_k2_f16"
-        } else {
-            "r2_pf_dn1_k2_f16"
-        };
+        let names = [
+            ["r2_pf_dn1_k2_f16", "r2_pf_dn1_k2_a8"],
+            ["r2_pf_dn2_k2_f16", "r2_pf_dn2_k2_a8"],
+        ];
         let extra = usize::from(k.dbook == 0 || k.dk2 == 0) * 128;
-        return (name, pf_f16_smem(k.dbook, k.dk2, extra));
+        let name = names[usize::from(k.dual_ob)][usize::from(k.a8)];
+        return (name, pf_f16_smem(k.dbook, k.dk2, extra, k.a8));
     }
     let full = k.d.bm == 128 && (k.flags & R2_DN_SPLIT_HALF) == 0;
     let (names, smems) = match (full, k.dual_ob) {
@@ -579,7 +605,11 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
         (_, true) => 4,
         _ => 3,
     };
-    let extra = k.min_blocks.map(|v| ("R2_PF_DN_BLK", v as usize));
+    let extra = k
+        .min_blocks
+        .map(|v| ("R2_PF_DN_BLK", v as usize))
+        .into_iter()
+        .chain(a8_def(k.a8));
     let f16 = (!k.mx8).then_some((k.dbook, k.dk2));
     pf_source(pf_dn_entry(k).0, kind, f16, k.down_swizzle, false, extra)
 }
@@ -599,13 +629,14 @@ fn pf_dn_source(k: &Relu2PfDown) -> Source {
     source = pf_dn_source(self),
     launches = pf_dn_launches,
     load = pf_dn_load,
-    load_key = load_key((self.d, self.mx8, self.dual_ob, self.flags, self.down_swizzle, self.down_form.name(), self.min_blocks)),
+    load_key = load_key((self.d, self.mx8, self.a8, self.dual_ob, self.flags, self.down_swizzle, self.down_form.name(), self.min_blocks)),
 )]
 struct Relu2PfDown {
     d: PfDims,
     down_form: &'static dyn Stored,
     sv_first: usize,
     mx8: bool,
+    a8: bool,
     dual_ob: bool,
     down_swizzle: u32,
     flags: u32,
@@ -785,7 +816,12 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let tune = PrefillRelu2Tune::at(&tree.knobs, target);
     let whole = whole_experts(tree, m.down_reads[1], m.down.count);
-    let mx8 = sm120(&tree.chip) && !is_k2_form(m.uk2, m.ubook) && !is_k2_form(m.dk2, m.dbook);
+    let a8_ok = |k2, book, k| {
+        tessera_cuda_trellis_a8::dense_mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
+    };
+    let a8 = tune.a8() != 0 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
+    let mx8 =
+        !a8 && sm120(&tree.chip) && !is_k2_form(m.uk2, m.ubook) && !is_k2_form(m.dk2, m.dbook);
     let bm = match (mx8, tune.bm()) {
         (true, Some(v)) if v >= 128 => 128,
         (true, None) if m.total_rows >= whole.saturating_mul(tune.bm128_rows_per_expert()) => 128,
@@ -844,6 +880,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         repeat: m.up.repeat,
         su_first: m.up.su_first,
         mx8,
+        a8,
         flags: prep_flags,
         pre_cs,
         min_blocks: opt(tune.prep_min_blocks()),
@@ -859,6 +896,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         uk2: m.uk2,
         ubook: m.ubook,
         mx8,
+        a8,
         flags: up_flags,
         pre_cs,
         min_blocks: opt(tune.up_min_blocks()),
@@ -869,6 +907,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down_form: m.down.form,
         sv_first: m.down.sv_first,
         mx8,
+        a8,
         dual_ob,
         down_swizzle: tune.down_swizzle() as u32,
         flags: down_flags,
@@ -890,8 +929,8 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     );
     Some(vec![
         grp,
-        Draft::new(prep, prep_reads, pf_pre_len(up_dims, mx8)),
-        Draft::new(up, up_reads, pf_pre_len(dn_dims, mx8)),
+        Draft::new(prep, prep_reads, pf_pre_len(up_dims, mx8, a8)),
+        Draft::new(up, up_reads, pf_pre_len(dn_dims, mx8, a8)),
         Draft::new(down, down_reads, m.total_rows * m.down.n),
     ])
 }

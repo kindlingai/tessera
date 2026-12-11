@@ -104,6 +104,7 @@ fn eval_rocm_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if m >= 33 {
         let cfg = PrepCfg {
             mx8: false,
+            a8: 0,
             rocm,
             prep_blk: tune.prep_waves_per_eu().map(|v| v as u32),
             red_blk: None,

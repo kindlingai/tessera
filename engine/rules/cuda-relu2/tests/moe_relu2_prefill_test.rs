@@ -597,6 +597,14 @@ fn cuda_pf_parity() {
         (256, 256, "trellis_k4_mul1", "trellis_k4_mul1", 1, 96),
         (256, 256, "trellis_k3_pmcgx", "trellis_k3_pmcgx", 6, 96),
         (256, 256, "trellis_k2_mul1", "trellis_k3_pmcgx", 8, 96),
+        (
+            256,
+            256,
+            "trellis_k2p5_pmul1x_f16",
+            "trellis_k3_pmul1x_f16",
+            3,
+            96,
+        ),
     ];
     for (h, f, up_f, dn_f, mask, rows) in cases {
         let (si, so, bf16, tail) = (
@@ -609,10 +617,14 @@ fn cuda_pf_parity() {
         let base = ergo_moe_graph(cfg);
         let g = opt_bf16_x(base.clone(), bf16);
         let w = R2Weights::make(cfg, up_f, dn_f, &mut rng);
-        let dev = r2_dev(&gpu, up_f, dn_f, bf16);
+        let mut dev = r2_dev(&gpu, up_f, dn_f, bf16);
+        let a8 = up_f.ends_with("pmul1x_f16");
+        dev.knobs = pf_knobs(&[("a8", u64::from(a8))]);
         let fused = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         let lbl = format!("{up_f}/{dn_f}/h={h}/bf={bf16}/tail={tail}");
         assert_pf_selected(&fused, &lbl);
+        let a8_up = has_def(&fused, "picked_trellis_r2_pf_up", "#define R2_PF_A8 1");
+        assert_eq!(a8_up, a8, "{lbl}");
         let unfused = unfused_plan(&g, rows, &dev);
         let [r_ins, g_ins] = pf_inputs(cfg, rows as usize, bf16, &mut rng);
         let ref_y = eval_ref(&base, &w, cfg, &r_ins);
