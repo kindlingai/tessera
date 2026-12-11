@@ -138,9 +138,9 @@ fn widen_contiguous(dtype: DType, bytes: &[u8]) -> Vec<f32> {
 }
 
 /// Reads little-endian f32 values directly from `file`.
-#[cfg(all(unix, target_endian = "little"))]
+#[cfg(target_endian = "little")]
 fn read_f32_direct(file: &fs::File, at: u64, count: usize, size: u64) -> Result<Vec<f32>, Error> {
-    use std::os::unix::fs::FileExt;
+    use tessera_engine::kv::file_at::FileExt;
     let len = (count as u64)
         .checked_mul(4)
         .ok_or_else(|| bad("byte length overflow"))?;
@@ -310,7 +310,7 @@ impl Torch {
         let byte_start = entry.start + first * width;
         let byte_len = (end - first) * width;
         if is_contiguous(view) {
-            #[cfg(all(unix, target_endian = "little"))]
+            #[cfg(target_endian = "little")]
             if view.storage.dtype == DType::F32 {
                 let out = read_f32_direct(&self.file, byte_start, count, self.size)?;
                 tessera_pagecache::evict_cache(&self.file);
@@ -349,7 +349,7 @@ impl Offer for Torch {
             .views
             .get(name)
             .ok_or_else(|| Error::Missing(name.into()))?;
-        #[cfg(all(unix, target_endian = "little"))]
+        #[cfg(target_endian = "little")]
         if view.storage.dtype == DType::F32 && is_contiguous(view) {
             let Some(row_elems) = Self::row_span(view, first, count)? else {
                 return Ok(Vec::new());

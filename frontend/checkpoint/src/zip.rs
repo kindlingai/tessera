@@ -3,7 +3,7 @@
 use crate::Error;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::FileExt;
+use tessera_engine::kv::file_at::FileExt;
 
 const MAX_ENTRIES: u64 = 1 << 20;
 const MAX_DIRECTORY: u64 = 64 << 20;
