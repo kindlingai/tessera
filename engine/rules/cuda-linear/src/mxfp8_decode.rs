@@ -31,15 +31,15 @@ tessera_device::device_module!(
 
 tessera_registry::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
+    max_rows = MAX_M, knob 0..=4;
+    max_rows = 2, chip "sm_120";
     evict, knob 0..=2, unset;
     evict = 2, chip "sm_121";
     wide_warps = WIDE_WARPS, knob 1..=8;
     narrow_max_n = 512, knob 0..=u32::MAX as u64;
-    narrow_max_n = 0, rows 4..=4, chip "sm_120";
     narrow_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow_min_k = 2048, knob 256..=16384;
     narrow8_max_n = 512, knob 0..=u32::MAX as u64;
-    narrow8_max_n = 0, rows 4..=4, chip "sm_120";
     narrow8_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow8_min_k = 4096, knob 256..=16384;
     narrow8_min_k = 6144, rows 3..=4, chip "sm_121";
@@ -338,6 +338,7 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (tune, has) = (DecodeTune::at(&tree.knobs, t), |nm| {
         tree.knobs.at("cuda_mxfp8_decode", nm, &t).is_some()
     });
+    (m <= tune.max_rows()).then_some(())?;
     let max_n = tune.narrow_max_n();
     let n8 =
         [tune.narrow8_max_n(), max_n][usize::from(has("narrow_max_n") && !has("narrow8_max_n"))];

@@ -191,6 +191,7 @@ fn cuda_run_case(
     } else {
         &["narrow_max_n=512", "narrow8_max_n=0"]
     };
+    dev = with_knobs(dev, "cuda_mxfp8_decode", &["max_rows=4"]);
     dev = with_knobs(dev, "cuda_mxfp8_decode", kvs);
     let epi = if r.is_some() { Epi::Add } else { Epi::Plain };
     let plan = run_plan(&dev, rows as u64, n as u64, k as u64, bf16, epi);
@@ -302,13 +303,20 @@ fn decode_knobs() {
     let sm120 = mxfp8_dev(&cuda_gb10("sm_120"), true);
     for (m, n, k, want) in [
         (2, 256, 8192, "cuda_mxfp8_dec_nar8_m2"),
-        (3, 256, 8192, "cuda_mxfp8_dec_nar8_m3"),
+        (2, 8192, 2048, "cuda_mxfp8_dec_wide_m2"),
+        (3, 256, 8192, "tessera_mm_mxfp8_r8_sk"),
+        (3, 8192, 2048, "tessera_mm_mxfp8_r8"),
         (4, 256, 8192, "tessera_mm_mxfp8_r8_sk"),
-        (4, 512, 2048, "tessera_mm_mxfp8_r8_sk"),
+        (4, 8192, 2048, "tessera_mm_mxfp8_r8"),
     ] {
         let p = run_plan(&sm120, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
     }
+    let sm120_m4 = with_knobs(sm120, "cuda_mxfp8_decode", &["max_rows=4"]);
+    assert_eq!(
+        step_entry(&run_plan(&sm120_m4, 4, 8192, 2048, true, Epi::Plain).steps[0]),
+        "cuda_mxfp8_dec_wide_m4"
+    );
     let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true);
     for (m, n, k, want) in [
         (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3"),
