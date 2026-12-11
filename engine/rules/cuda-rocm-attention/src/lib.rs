@@ -1,5 +1,44 @@
 //! CUDA and ROCm attention kernels. Linking this crate registers them.
 
+/// Entry `prefix_W_FORM` plus `suffix` for width and KV form.
+macro_rules! dec_table {
+    ($prefix:literal, $suffix:literal, $w:expr, $f:expr) => {
+        dec_table!(@ $prefix, $suffix, $w, $f; 64 128 256)
+    };
+    (@ $prefix:literal, $suffix:literal, $w:expr, $f:expr; $($n:literal)*) => {
+        match ($w, $f) {
+            $(
+                ($n, "f32") => Some(concat!($prefix, "_", $n, "_f32", $suffix)),
+                ($n, "bf16") => Some(concat!($prefix, "_", $n, "_bf16", $suffix)),
+                ($n, "fp8") => Some(concat!($prefix, "_", $n, "_fp8", $suffix)),
+                ($n, "int4_g32") => Some(concat!($prefix, "_", $n, "_int4", $suffix)),
+                ($n, "nvfp4_g16") => Some(concat!($prefix, "_", $n, "_nvfp4", $suffix)),
+            )*
+            _ => None,
+        }
+    };
+}
+
+/// Entry `base` marked for BF16 input `x` and output `y`.
+macro_rules! xy_entry {
+    (suffix $base:literal, $x:expr, $y:expr) => {
+        xy_entry!(@ $x, $y, $base, concat!($base, "_xbf16"), concat!($base, "_ybf16"),
+            concat!($base, "_xbf16_ybf16"))
+    };
+    (prefix $base:literal, $x:expr, $y:expr) => {
+        xy_entry!(@ $x, $y, $base, concat!("bf16x_", $base), concat!("bf16y_", $base),
+            concat!("bf16xy_", $base))
+    };
+    (@ $x:expr, $y:expr, $plain:expr, $xb:expr, $yb:expr, $xyb:expr) => {
+        Some(match ($x, $y) {
+            (false, false) => $plain,
+            (true, false) => $xb,
+            (false, true) => $yb,
+            (true, true) => $xyb,
+        })
+    };
+}
+
 mod conv;
 mod decode;
 mod fast_delta;
@@ -22,6 +61,18 @@ const LOCAL: &[(&str, &str)] = &[
     ("decode_grp.cuh", include_str!("decode_grp.cuh")),
     ("decode_tc.cuh", include_str!("decode_tc.cuh")),
 ];
+
+/// Whether `form` is BF16 when `bf16` is set, else F32.
+pub(crate) fn io_form(bf16: bool, form: &dyn tessera_lower::form::Load) -> bool {
+    form.name() == if bf16 { "bf16" } else { "f32" }
+}
+
+/// The leading SM number of a CUDA chip name.
+pub(crate) fn sm_number(chip: &str) -> Option<u32> {
+    let rest = chip.strip_prefix("sm_")?;
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    rest[..end].parse().ok()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GateSpec {
