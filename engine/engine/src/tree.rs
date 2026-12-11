@@ -84,7 +84,7 @@ impl Engine {
         self.tree.is_some() && self.compact.is_some()
     }
 
-    /// Runs tree-mask verification on `rows` with `rope_pos` and `tree_meta`.
+    /// Runs rank-local tree-mask verification. Multi-rank callers must run lockstep.
     pub fn step_tree_verify(
         &mut self,
         rows: &[Row],
@@ -239,18 +239,19 @@ impl Engine {
         Ok(out)
     }
 
-    /// Compacts accepted tree KV rows from `src_pos` to `dst_pos`.
+    /// Compacts rank-local KV rows. Multi-rank callers must run lockstep.
     pub fn compact_kv(
         &mut self,
         slots: &[u32],
         src_pos: &[u32],
         dst_pos: &[u32],
     ) -> Result<(), Error> {
-        if slots.is_empty() {
-            return Ok(());
-        }
+        let entry = self.compact.ok_or(Error::Rows)?;
         if src_pos.len() != slots.len() || dst_pos.len() != slots.len() {
             return Err(Error::Rows);
+        }
+        if slots.is_empty() {
+            return Ok(());
         }
         for i in 0..slots.len() {
             if slots[i] == u32::MAX {
@@ -263,7 +264,6 @@ impl Engine {
                 return Err(Error::RowPlace);
             }
         }
-        let entry = self.compact.ok_or(Error::Rows)?;
         let (align, cap) = self.row_bucket_ctx();
         let filled = ranks::row_bucket_capped(slots.len(), align, cap).max(slots.len());
         let mut s_pad = Vec::with_capacity(filled);
