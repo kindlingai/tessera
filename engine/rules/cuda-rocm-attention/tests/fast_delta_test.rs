@@ -421,7 +421,7 @@ fn fast_delta_rec_knob() {
     assert!(src_of(rec_both).starts_with("#define FAST_DELTA_REC_BLK 1\n"));
     assert_ne!(rec_wy.kernel.load_key(), rec_both.kernel.load_key());
 
-    // rec_v_tile=16 emits FAST_DELTA_REC_V on sm_120 rows>=2048.
+    // rec_v_tile=16 emits FAST_DELTA_REC_V on sm_120 rows>=1024.
     let v16 = "#define FAST_DELTA_REC_V 16\n";
     let rec = |n, d| lower(&g, 0, &[(Rows, n)], d).unwrap();
     let d16 = with_knob(&dev, "rec_v_tile=16");
@@ -435,8 +435,8 @@ fn fast_delta_rec_knob() {
     let sm120 = Device::default()
         .on(common::test_platform("cuda", "sm_120", 96 * 1024))
         .with_compute(Compute::Bf16);
-    assert!(!src_of(step_of(&rec(64, &sm120), "fast_delta_rec")).contains(v16));
-    assert!(src_of(step_of(&rec(2048, &sm120), "fast_delta_rec")).contains(v16));
+    assert!(!src_of(step_of(&rec(512, &sm120), "fast_delta_rec")).contains(v16));
+    assert!(src_of(step_of(&rec(1024, &sm120), "fast_delta_rec")).contains(v16));
 
     // Plan Rows=32 drives rows= and chip= scoping on 2*Rows graph.
     let g2 = delta_graph(2, [4, 2, 128, 128], 2, DType::F32);
