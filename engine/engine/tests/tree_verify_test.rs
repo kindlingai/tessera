@@ -2,7 +2,7 @@
 
 use tessera_engine::testing::{open_engine, row};
 use tessera_engine::{Engine, Row};
-use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut};
+use tessera_engine_hooks::{Hooks, Pick, VerifyOut};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_lower::form::F32_FORM;
@@ -111,10 +111,11 @@ fn check_tree_layout(settings: &Settings, layout: &'static dyn tessera_lower::ke
     let VerifyOut::Logits(tree_logits, vocab) = out else {
         panic!("expected host logits");
     };
-    let TapsBuf::Host(tree_taps) = taps.expect("taps") else {
-        panic!("expected host taps");
-    };
     let tap_w = cfg.stack.hidden as usize;
+    let tree_taps = taps
+        .expect("taps")
+        .into_host(eng.runner(), tap_w)
+        .expect("host taps");
     assert_eq!(tree_logits.len(), tokens.len() * vocab);
     assert_eq!(tree_taps.len(), tokens.len() * tap_w);
 
