@@ -14,6 +14,7 @@ tessera_registry::knob_table! {
     narrow_min_k = 1024, knob 256..=131072;
     warps, knob 1..=32, unset;
     min_blocks, knob 1..=16, unset;
+    min_blocks = 4, chip "sm_120";
     evict, knob 0..=1, unset;
     narrow_max_n = u32::MAX as usize, chip "sm_121";
 }
