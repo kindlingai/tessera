@@ -24,9 +24,11 @@ const ROWS_SMEM: usize = 576;
 tessera_registry::knob_table! {
     kernel "conv_span_cuda" as SpanTune;
     span_rows = SPAN_ROWS, knob 1..=65;
+    span_rows = 28, chip "sm_121";
     warps = DEFAULT_WARPS, knob 1..=16;
     rtile = RTILE, knob 4..=64;
     min_blocks, knob 1..=16, unset;
+    fast_math = 1, knob 0..=1;
 }
 
 tessera_registry::knob_table! {
@@ -98,7 +100,7 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         (self.post, self.rms_dim, self.eps.to_bits()),
         self.w_form.name(),
         self.io_flags,
-        (self.warps, self.rtile, self.min_blocks),
+        (self.warps, self.rtile, self.min_blocks, self.fast_math),
     )),
     commit = conv_commit,
     no_spare,
@@ -123,6 +125,7 @@ struct CudaConv {
     warps: usize,
     rtile: usize,
     min_blocks: Option<u32>,
+    fast_math: bool,
 }
 
 impl CudaConv {
@@ -210,6 +213,9 @@ fn conv_source(k: &CudaConv) -> Source {
     if let Some(mb) = k.min_blocks {
         let name = if k.span { "CC_SPAN_BLK" } else { "CC_ROWS_BLK" };
         defs.push((name, mb as usize));
+    }
+    if !k.fast_math {
+        defs.push(("CC_FAST_MATH", 0));
     }
     cuda_conv_source_with(entry, defs)
 }
@@ -446,6 +452,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         warps,
         rtile,
         min_blocks,
+        fast_math: span_tune.fast_math() != 0,
     };
     Some(vec![Draft::new(k, reads, rows.most() * width)])
 }

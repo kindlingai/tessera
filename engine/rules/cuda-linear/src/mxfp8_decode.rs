@@ -31,16 +31,16 @@ tessera_device::device_module!(
 
 tessera_registry::knob_table! {
     kernel "cuda_mxfp8_decode" as DecodeTune;
-    evict, knob 0..=1, unset;
+    evict, knob 0..=2, unset;
+    evict = 2, chip "sm_121";
     wide_warps = WIDE_WARPS, knob 1..=8;
     narrow_max_n = 512, knob 0..=u32::MAX as u64;
-    narrow_max_n = u32::MAX as usize, rows 2..=3, chip "sm_121";
-    narrow_max_n = 768, rows 4..=4, chip "sm_121";
+    narrow_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow_min_k = 2048, knob 256..=16384;
     narrow8_max_n = 512, knob 0..=u32::MAX as u64;
-    narrow8_max_n = u32::MAX as usize, rows 2..=2, chip "sm_121";
-    narrow8_max_n = 0, rows 3..=4, chip "sm_121";
+    narrow8_max_n = u32::MAX as usize, rows 2..=4, chip "sm_121";
     narrow8_min_k = 4096, knob 256..=16384;
+    narrow8_min_k = 6144, rows 3..=4, chip "sm_121";
     wide_m1_min_blocks, knob 1..=12, unset;
     wide_mn_min_blocks, knob 1..=7, unset;
     nar4_min_blocks, knob 1..=8, unset;
@@ -215,7 +215,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
         DecKind::Nar8 => (2, 4096.0),
     };
     let held = HELD[ki][(m - 1).min(3) * 2 + usize::from(!x_bf16)];
-    let gb10_m1 = k.gb10 && m == 1 && kk.is_multiple_of(1024);
+    let gb10_m1 = k.gb10 && m == 1 && kk >= 1024 && kk.is_multiple_of(512);
     let x_vl = [0.03125 * m as f64, [4.0, 2.0][usize::from(x_bf16)]][usize::from(gb10_m1)];
     let (tail, wpg) = (!kk.is_multiple_of(512), step_k / 512.0);
     let (vt, tt) = ((kk / 512) as f64 / wpg, if tail { 1.0 / wpg } else { 0.0 });
