@@ -303,3 +303,9 @@ fn peak_rss() -> u64 {
     // After the two times, `ru_maxrss` counts bytes on macOS.
     if failed != 0 { 0 } else { usage[4] as u64 }
 }
+
+/// The most resident memory this process held, in bytes.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peak_rss() -> u64 {
+    0
+}
