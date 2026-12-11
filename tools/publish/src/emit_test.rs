@@ -212,7 +212,7 @@ fn lint_matches_legacy() {
 fn legacy_rewrite(meta: &Meta, out: &Out, m: &Member, dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let from = meta.packages[m.pkg].dir();
     let module = format!("{}::{}", lint::LIBS, m.module);
-    let manifest_rel = m.to.to_string_lossy().into_owned();
+    let manifest_rel = slash(&m.to);
     let mut exports = BTreeSet::new();
     let mut files = BTreeMap::new();
     let mut rewrite_one = |path: &Path| {
