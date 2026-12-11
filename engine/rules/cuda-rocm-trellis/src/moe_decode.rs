@@ -483,7 +483,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         trips,
         reads,
         written: btab_bytes + mid_dram,
-        flight: 6.5,
+        flight: if grouped { 5.0 } else { 6.5 },
         group_bytes: fc1_smem(k) as f64,
         ..Load::default()
     };
