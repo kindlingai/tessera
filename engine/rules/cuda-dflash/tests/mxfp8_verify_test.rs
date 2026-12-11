@@ -113,7 +113,9 @@ fn verify_wins() {
     );
     for m in [8, 16] {
         let base = usize::from(m <= 8) * 2;
-        assert_eq!(meta(&lo(2048, 4096, m, true, 0, &d120)).0, es[base + 1]);
+        let (e120, t120) = meta(&lo(2048, 4096, m, true, 0, &d120));
+        assert_eq!(e120, es[base + 1]);
+        assert_eq!(t120.contains("MV_ONE_CHUNK 1"), m <= 8);
         assert_eq!(meta(&lo(2048, 4096, m, true, 0, &d121)).0, es[base]);
         assert_eq!(meta(&lo(3584, 7168, m, true, 0, &d120)).0, es[base]);
     }
