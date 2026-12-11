@@ -154,6 +154,13 @@ fn signature(name: &str, ptr: Type, call_conv: cranelift_codegen::isa::CallConv)
 fn module() -> Result<JITModule, String> {
     let mut flags = settings::builder();
     flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    // Windows commits stack by page, so big frames need probes.
+    flags
+        .set("enable_probestack", "true")
+        .map_err(|e| e.to_string())?;
+    flags
+        .set("probestack_strategy", "inline")
+        .map_err(|e| e.to_string())?;
     let isa = cranelift_native::builder()
         .map_err(|e| e.to_string())?
         .finish(settings::Flags::new(flags))
