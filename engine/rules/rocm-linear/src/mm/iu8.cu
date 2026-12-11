@@ -154,7 +154,9 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
 #else
     constexpr u32 BLK = (KIND == 4u) ? 10u : ((KIND == 3u) ? 17u : 18u);
     constexpr bool DUAL_SC = (KIND == 2u || KIND == 4u);
-    constexpr float MAX_R = (KIND <= 1u) ? 15.0f : ((KIND == 4u) ? 31.0f : 12.0f);
+    constexpr float MAX_R = (KIND <= 1u) ? 15.0f : ((KIND == 4u) ? 124.0f : 100.0f);
+    constexpr float INV_WSC =
+        (KIND <= 1u) ? (1.0f / 15.0f) : ((KIND == 4u) ? (4.0f / 124.0f) : (8.0f / 100.0f));
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 bm, bn, split;
     swizzle_cta<BM, SPLIT, 4u>(ks, bm, bn, split);
@@ -229,7 +231,7 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
                 rq_pack1 |= (u32(r1 & 0xFF) << (q * 8u));
             }
         }
-        if (sg_w == 0u) s_wsc[cl] = amax * (1.0f / MAX_R);
+        if (sg_w == 0u) s_wsc[cl] = amax * INV_WSC;
         if (sg_x == 0u && hx == 0u) s_xsc[rl] = row_ok ? xs_row[g256] : 0.0f;
 
         prim::wmma_i32 iacc[WM][WN];

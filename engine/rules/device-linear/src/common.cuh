@@ -680,13 +680,17 @@ struct RocmFp4Lut {
     u32 v0, v1, v2, v3;
 };
 
+// Packed int8 LUT for scaled ROCmFP4 Codebook10 (rq = round(sc/amax * 100), >> 3).
 TESSERA_FN RocmFp4Lut rocmfp4_scaled_lut(u32 rq) {
-    u32 v0 = 0x03020100u * rq;
-    u32 v1 = 0x0A080604u * rq;
-    u32 v2 = ((0u - rq) & 0xFFu) << 8u | (((0u - 2u * rq) & 0xFFu) << 16u) |
-             (((0u - 3u * rq) & 0xFFu) << 24u);
-    u32 v3 = ((0u - 4u * rq) & 0xFFu) | (((0u - 6u * rq) & 0xFFu) << 8u) |
-             (((0u - 8u * rq) & 0xFFu) << 16u) | (((0u - 10u * rq) & 0xFFu) << 24u);
+    u32 r3 = 3u * rq, r5 = 5u * rq;
+    u32 p1 = (rq + 4u) >> 3u, p2 = (rq + 2u) >> 2u, p3 = (r3 + 4u) >> 3u;
+    u32 p4 = (rq + 1u) >> 1u, p6 = (r3 + 2u) >> 2u, p10 = (r5 + 2u) >> 2u;
+    u32 v0 = (p1 << 8u) | (p2 << 16u) | (p3 << 24u);
+    u32 v1 = p4 | (p6 << 8u) | (rq << 16u) | (p10 << 24u);
+    u32 v2 = (((0u - p1) & 0xFFu) << 8u) | (((0u - p2) & 0xFFu) << 16u) |
+             (((0u - p3) & 0xFFu) << 24u);
+    u32 v3 = ((0u - p4) & 0xFFu) | (((0u - p6) & 0xFFu) << 8u) |
+             (((0u - rq) & 0xFFu) << 16u) | (((0u - p10) & 0xFFu) << 24u);
     return {v0, v1, v2, v3};
 }
 
@@ -705,10 +709,11 @@ TESSERA_FN uint2 rocmfp4_unpack8_i8(u32 w4) {
     return make_uint2(rocmfp4_unpack4_lut(w4, unit), rocmfp4_unpack4_lut(w4 >> 4u, unit));
 }
 
-// Packed int8 LUT for scaled ROCmFP2 S40.
+// Packed int8 LUT for scaled ROCmFP2 S40 (rq = round(sc/amax * 124), >> 2).
 TESSERA_FN u32 rocmfp2_scaled_lut(u32 rq) {
-    return ((0u - 4u * rq) & 0xFFu) | (((0u - rq) & 0xFFu) << 8u) | ((rq & 0xFFu) << 16u) |
-           (((4u * rq) & 0xFFu) << 24u);
+    u32 p1 = (rq + 2u) >> 2u;
+    return ((0u - rq) & 0xFFu) | (((0u - p1) & 0xFFu) << 8u) | ((p1 & 0xFFu) << 16u) |
+           ((rq & 0xFFu) << 24u);
 }
 
 // Expands 4 linear 2-bit ROCmFP2 codes into i8x4.
