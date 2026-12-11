@@ -2,9 +2,9 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::progress::{self, Step};
 use tessera_engine::{Filed, Reads};
 
@@ -17,11 +17,16 @@ const BLOCK: u64 = 4096;
 /// Bytes one direct read stages.
 const STAGE: usize = 4 << 20;
 /// Bytes prefaulted and evicted per mmap window.
+#[cfg(unix)]
 const MAP_WINDOW: usize = 4 << 20;
 
+#[cfg(unix)]
 const PROT_READ: std::ffi::c_int = 1;
+#[cfg(unix)]
 const MAP_SHARED: std::ffi::c_int = 1;
+#[cfg(unix)]
 const MADV_WILLNEED: std::ffi::c_int = 3;
+#[cfg(unix)]
 const MADV_DONTNEED: std::ffi::c_int = 4;
 #[cfg(all(
     target_os = "linux",
@@ -34,13 +39,23 @@ const MADV_POPULATE_READ: std::ffi::c_int = 22;
 const DIRECT: Option<i32> = Some(0o200000);
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const DIRECT: Option<i32> = Some(0o40000);
-#[cfg(not(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-)))]
+#[cfg(all(
+    unix,
+    not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))
+))]
 const DIRECT: Option<i32> = None;
 
 /// Runtime OS page size, at least 4 KiB.
+#[cfg(not(unix))]
+pub(crate) fn page_size() -> usize {
+    4096
+}
+
+/// Runtime OS page size, at least 4 KiB.
+#[cfg(unix)]
 pub(crate) fn page_size() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
@@ -58,6 +73,7 @@ pub(crate) fn page_size() -> usize {
 }
 
 /// Strictly interior page-aligned span safe to evict.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn evict_bounds(
     start: usize,
     end: usize,
@@ -138,12 +154,22 @@ pub fn trim_read_buffers() {
 }
 
 /// Opens `path` past cache if it matches `cached`.
+#[cfg(unix)]
 fn uncached(path: &Path, cached: &fs::File) -> Option<fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut open = fs::OpenOptions::new();
     let file = open.read(true).custom_flags(DIRECT?).open(path).ok()?;
-    let (a, b) = (cached.metadata().ok()?, file.metadata().ok()?);
-    ((a.dev(), a.ino()) == (b.dev(), b.ino())).then_some(file)
+    let (a, b) = (
+        file_id(&cached.metadata().ok()?),
+        file_id(&file.metadata().ok()?),
+    );
+    (a == b).then_some(file)
+}
+
+/// Non-Unix targets have no direct-read path.
+#[cfg(not(unix))]
+fn uncached(_: &Path, _: &fs::File) -> Option<fs::File> {
+    None
 }
 
 #[cfg(all(
@@ -165,6 +191,7 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn mmap(
         addr: *mut std::ffi::c_void,
@@ -216,6 +243,7 @@ pub(crate) fn evict_range(file: &fs::File, at: u64, len: usize) {
 }
 
 /// Whole read-only file mapping with page-aligned window eviction.
+#[cfg(unix)]
 struct Map {
     base: *mut u8,
     len: usize,
@@ -223,10 +251,28 @@ struct Map {
 }
 
 // SAFETY: Read-only file mapping shared across reader threads.
+#[cfg(unix)]
 unsafe impl Send for Map {}
 // SAFETY: Read-only file mapping shared across reader threads.
+#[cfg(unix)]
 unsafe impl Sync for Map {}
 
+/// Mapped reads are opt-in and need Unix.
+#[cfg(not(unix))]
+struct Map;
+
+#[cfg(not(unix))]
+impl Map {
+    fn new(_: &fs::File) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn copy_out(&self, _: &fs::File, _: u64, _: &mut [u8], _: Option<&Step>) -> io::Result<()> {
+        unreachable!("`Map::new` never succeeds off Unix")
+    }
+}
+
+#[cfg(unix)]
 impl Map {
     fn new(file: &fs::File) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
@@ -355,6 +401,7 @@ impl Map {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Map {
     fn drop(&mut self) {
         if !self.base.is_null() {
@@ -448,11 +495,11 @@ impl Disk {
 
     /// Opens an independent descriptor pinned to `self.cached`'s inode.
     pub(crate) fn open_pinned(&self) -> io::Result<fs::File> {
-        use std::os::unix::fs::MetadataExt;
-        let want = self.cached.metadata()?;
+        let want = file_id(&self.cached.metadata()?);
         if let Ok(fresh) = fs::File::open(&self.path)
             && let Ok(got) = fresh.metadata()
-            && (want.dev(), want.ino()) == (got.dev(), got.ino())
+            && want.is_some()
+            && file_id(&got) == want
         {
             return Ok(fresh);
         }

@@ -101,6 +101,9 @@ fn mock(
     let asks = Arc::new(Mutex::new(Vec::new()));
     let (seen, token) = (asks.clone(), tcp.map(String::from));
     let addr = match tcp {
+        #[cfg(not(unix))]
+        None => unreachable!("unix sockets need a Unix host"),
+        #[cfg(unix)]
         None => {
             // Socket paths have a short length limit.
             let sock = Path::new("/tmp").join(format!("tl-{}-{name}.sock", std::process::id()));
@@ -138,6 +141,7 @@ fn fetch(loader: &ModelLoader, width: Option<u32>, manifest: Option<&str>) -> Pa
     snapshot(loader, ("org/m", COMMIT), width, manifest, &progress).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn exlr8_tier_spans() {
     let layers = r#"{"layers": {"1": {"gate": 3, "up": 3, "down": 3}}, "dense": {"0": {"q": 3}}}"#;
@@ -248,6 +252,7 @@ fn catalog_entries() {
     assert_eq!(request_name("m", Some(2), Some("a b")), "tessera-m-a_b");
 }
 
+#[cfg(unix)]
 #[test]
 fn errors_name_cause() {
     let files = [("config.json", b"{}".to_vec())];

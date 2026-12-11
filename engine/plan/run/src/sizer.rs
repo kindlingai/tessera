@@ -315,11 +315,11 @@ pub fn host() -> [u64; 2] {
 
 /// Available host memory under any cgroup v2 ancestor limit.
 pub fn host_headroom() -> u64 {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
         platform_headroom()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         let mut best = platform_headroom();
         if let Ok(own) = std::fs::read_to_string("/proc/self/cgroup")

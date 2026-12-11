@@ -32,7 +32,11 @@ file_limits = [
 
 # Larger `max` lines for one file, or one crate directory ending in `/`.
 # Each needs a maintainer's approval and a reason.
-line_limits = []
+line_limits = [
+    { path = "frontend/checkpoint/", max = 15050, reason = """\
+The Windows gates in disk.rs add 47 lines. \
+This holds until the mmap reader moves to its own crate.""" },
+]
 
 # Per language in a crate's macros/ directory, outside the crate limits.
 max_macro_files = 5
