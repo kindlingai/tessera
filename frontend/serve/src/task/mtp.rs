@@ -281,7 +281,7 @@ fn serve_mtp(
     settings: &Settings,
     (mut engine, mut drafter): (Engine, MtpDrafter),
     (served, tuner): (Served, Option<Arc<Tuner>>),
-    (depth, max_decode): (usize, usize),
+    (depth, max_mtp): (usize, usize),
     mut kept: Option<Kept<'_>>,
 ) -> Result<(), String> {
     let (o, batched) = (load.options, load.options.slots > 1);
@@ -330,7 +330,7 @@ fn serve_mtp(
             if engine.with_host_kv(&mut saved, |e| attach_kv(o, settings, e))? && o.slots > 1 {
                 attach_mtp_kv(o, settings, &engine, &mut drafter)?;
             }
-            warm_mtp(o, &mut drafter, max_decode)?;
+            warm_mtp(o, &mut drafter, max_mtp)?;
             Ok((engine, drafter))
         };
         let (now, err);
@@ -456,7 +456,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         (engine, drafter),
         served,
-        (depth, max_decode),
+        (depth, max_mtp),
         kept,
     )
 }
