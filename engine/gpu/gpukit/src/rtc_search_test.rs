@@ -1,7 +1,6 @@
 #[cfg(not(windows))]
 use crate::rtc_search::{Root, Search};
 use crate::rtc_search::{expand, pair_windows, versions};
-use std::path::Path;
 use tessera_testkit::Scratch;
 
 #[test]
@@ -54,7 +53,7 @@ fn pairs_builtins() {
     let pair = search.pair(&dir).unwrap();
     assert!(pair.library.ends_with("libnvrtc.so.13"));
     assert!(pair.builtins.ends_with("libnvrtc-builtins.so.13.0"));
-    assert!(search.pair(Path::new("/none")).is_none());
+    assert!(search.pair(std::path::Path::new("/none")).is_none());
 }
 
 #[test]

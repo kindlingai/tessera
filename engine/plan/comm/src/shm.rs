@@ -34,7 +34,7 @@ pub(crate) const ROUND: Duration = Duration::from_secs(300);
 pub(crate) const BLOCK: usize = 1 << 16;
 
 /// A file's first `len` bytes, mapped and shared.
-#[cfg_attr(not(unix), allow(dead_code))] // only `over` builds one, and it is Unix-only
+#[cfg_attr(not(unix), allow(dead_code))] // `over` builds one and needs Unix.
 pub(crate) struct Mapped {
     base: *mut u8,
     len: usize,
