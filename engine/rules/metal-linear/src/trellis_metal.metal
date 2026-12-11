@@ -28,16 +28,17 @@ enum TmBook : uint {
     TM_BOOK_PMCGX = 2u,
     TM_BOOK_PMUL1X_F16 = 3u,
     TM_BOOK_PMUL1X = 4u,
+    TM_BOOK_MUL1_F16 = 5u,
 };
 
 static inline constexpr bool tm_is_pair(uint book) {
     return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X_F16 || book == TM_BOOK_PMUL1X;
 }
 
-// The accumulator factor: pmul1x-f16 is `128 * half(0x1EEE)`.
+// The accumulator factor: f16 books use `128 * half(0x1EEE)`.
 template <uint BOOK>
 static inline constexpr float tm_book_scale() {
-    return BOOK == TM_BOOK_PMUL1X_F16 ? 0.8662109375f : 1.0f;
+    return (BOOK == TM_BOOK_PMUL1X_F16 || BOOK == TM_BOOK_MUL1_F16) ? 0.8662109375f : 1.0f;
 }
 
 // Rounds four half values (|v| < 448) to E4M3.
@@ -98,10 +99,11 @@ static inline half4 tm_mul1_lut4_tg(uint4 s, threadgroup const ushort *lut) {
 template <uint BOOK>
 static inline half4 tm_decode_quad(
     uint a, uint b, uint c, uint d, threadgroup const ushort *lut = nullptr) {
-    if constexpr (BOOK == TM_BOOK_MUL1) {
+    if constexpr (BOOK == TM_BOOK_MUL1 || BOOK == TM_BOOK_MUL1_F16) {
         uint4 z = uint4(a, b, c, d) * TM_MUL1;
         uint4 t = (z & 0x00FF00FFu) + ((z >> 8u) & 0x00FF00FFu);
         uint4 s = (t & 0xFFFFu) + (t >> 16u);
+        if constexpr (BOOK == TM_BOOK_MUL1_F16) return (half4(s) - 510.0h) * 0.0078125h;
         return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
     } else {
         uint4 h = ((uint4(a, b, c, d) * TM_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
@@ -183,6 +185,8 @@ static inline uint tm_extract(uint hi, uint lo) {
         return hi >> (32u - BITS);
     } else if constexpr (OFF <= 32u - BITS) {
         return extract_bits(hi, 32u - BITS - OFF, BITS);
+    } else if constexpr (OFF >= 32u) {
+        return extract_bits(lo, 64u - BITS - OFF, BITS);
     } else {
         return ((hi << (OFF - (32u - BITS))) | (lo >> (64u - BITS - OFF))) & mask;
     }
@@ -234,7 +238,9 @@ static inline void tm_decode_words(
     } else {
         constexpr uint K = K2 >> 1u;
         uint hi = (sh == 0u) ? w0 : ((w0 << sh) | (w1 >> rsh));
-        uint lo = w1 << sh;
+        uint lo;
+        if constexpr (K > 4u) lo = (sh == 0u) ? w1 : ((w1 << sh) | (w2 >> rsh));
+        else lo = w1 << sh;
         wa = tm_decode_quad<BOOK>(
             tm_extract<16u, 0u>(hi, lo), tm_extract<16u, K>(hi, lo),
             tm_extract<16u, 2u * K>(hi, lo), tm_extract<16u, 3u * K>(hi, lo), lut);
@@ -855,6 +861,9 @@ TM_DENSE_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
             if ((VAL) == 3u) { CALL(3u, BOOK, __VA_ARGS__); } \
             else if ((VAL) == 5u) { CALL(5u, BOOK, __VA_ARGS__); } \
             else { if constexpr ((BOOK) == TM_BOOK_PMUL1X_F16) { CALL(9u, BOOK, __VA_ARGS__); } } \
+        } else if constexpr ((BOOK) == TM_BOOK_MUL1_F16) { \
+            if ((VAL) == 10u) { CALL(10u, BOOK, __VA_ARGS__); } \
+            else { CALL(12u, BOOK, __VA_ARGS__); } \
         } \
     }
 
@@ -887,6 +896,23 @@ TM_GEN_DM(5) TM_GEN_DM(6) TM_GEN_DM(7) TM_GEN_DM(8)
 TM_GEN_PF(tm_gen_any_pf16, 2u, false)
 TM_GEN_PF(tm_gen_any_pf32, 4u, true)
 TM_GEN_PF(tm_gen_any_pf64, 8u, true)
+
+#define TM_M1F_DM(M) \
+    kernel void tm_m1f_any_d##M(TM_ARGS) { \
+        (void)m; (void)suh; (void)book; threadgroup float os[(M##u) < 4u ? (M##u) : 4u][128]; \
+        TM_DISPATCH_K_DM(TM_BOOK_MUL1_F16, M##u) \
+    }
+TM_M1F_DM(1) TM_M1F_DM(2) TM_M1F_DM(3) TM_M1F_DM(4)
+TM_M1F_DM(5) TM_M1F_DM(6) TM_M1F_DM(7) TM_M1F_DM(8)
+
+#define TM_M1F_PF(NAME, TM, HI) \
+    kernel void NAME(TM_ARGS) { \
+        (void)book; threadgroup half xs[TM * 8u][TM_XS_STRIDE]; threadgroup half ws[8][16 * TM_PF_WS_STRIDE]; \
+        TM_DISPATCH_PF(TM_BOOK_MUL1_F16, TM, HI) \
+    }
+TM_M1F_PF(tm_m1f_any_pf16, 2u, false)
+TM_M1F_PF(tm_m1f_any_pf32, 4u, true)
+TM_M1F_PF(tm_m1f_any_pf64, 8u, true)
 
 // Sums split-K partials in order and applies output rotation.
 kernel void tm_reduce(

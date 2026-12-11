@@ -32,6 +32,7 @@ pub(crate) fn dense_source(book: u32) -> Source {
         1 => "tm_densetx_mul1",
         3 => "tm_densetx_pmul1xf16",
         4 => "tm_densetx_pmul1x",
+        5 => "tm_densetx_mul1f16",
         _ => "tm_densetx_pmcgx",
     })
 }

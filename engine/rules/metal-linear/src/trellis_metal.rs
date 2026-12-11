@@ -39,7 +39,10 @@ const EPI_GELU: u32 = 2;
 const EPI_GELU_TANH: u32 = 4;
 /// Whole- and half-width trellis forms as `(k2, book)`.
 pub(crate) fn metal_form(name: &str) -> Option<(u32, u32)> {
-    parse_form_half(name).filter(|&(k2, book)| book != MUL1_F16_BOOK && k2 <= 9)
+    parse_form_half(name).filter(|&(k2, book)| match book {
+        MUL1_F16_BOOK => matches!(k2, 4 | 6 | 8 | 10 | 12),
+        _ => k2 <= 9,
+    })
 }
 
 /// Books with dedicated rotated kernels.
@@ -140,6 +143,7 @@ const DENSE: &[(u32, u32, [&str; 11])] = dense_sets![
     (3, "pmul1xf16": 4 "k2", 5 "k2p5", 6 "k3", 8 "k4"),
 ];
 const DENSE_GEN: [&str; 11] = dense_set!("gen", "any");
+const DENSE_M1F: [&str; 11] = dense_set!("m1f", "any");
 
 fn entry(t: &TrellisMetal) -> &'static str {
     let [m, n, _] = t.shape;
@@ -152,6 +156,9 @@ fn entry(t: &TrellisMetal) -> &'static str {
             _ => 10,
         }
     };
+    if t.book == MUL1_F16_BOOK {
+        return DENSE_M1F[tier];
+    }
     let set = DENSE
         .iter()
         .find(|&&(book, k2, _)| book == t.book && k2 == t.bits);
@@ -599,8 +606,11 @@ fn find_unscaled(
 fn find_base(tree: &Tree, at: T, epi: u32, bias: Option<T>) -> Option<Result<MetalSite, String>> {
     if let Some(res) = Dense::find_half(tree, at, BLOCK, false) {
         return Some(res.and_then(|d| {
-            // Wide and mul1-f16 forms have no Metal decoder here.
-            if d.k2 > 9 || d.book == MUL1_F16_BOOK {
+            let ok = match d.book {
+                MUL1_F16_BOOK => matches!(d.k2, 4 | 6 | 8 | 10 | 12),
+                _ => d.k2 <= 9,
+            };
+            if !ok {
                 return Err(format!("unsupported trellis form {}", d.form.name()));
             }
             Ok(MetalSite {
@@ -903,7 +913,9 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let name = site.form.name();
     let mixed = parse_mix_half(name).map(|book| (0, book));
-    let (bits, book) = metal_form(name).or(mixed)?;
+    let (bits, book) = metal_form(name)
+        .filter(|&(_, b)| b != MUL1_F16_BOOK)
+        .or(mixed)?;
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
         let pf_min = tune.pf_min_rows();
