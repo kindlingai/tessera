@@ -101,29 +101,19 @@ fn small_routes() {
 fn metrics_text() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let (status, text) = call(&slot, "/metrics", None);
-    let has = |line: &str| text.lines().any(|l| l == line);
+    let has = |line: String| assert!(text.lines().any(|l| l == line), "{line}");
     assert_eq!(status, 200);
-    assert!(has("# TYPE vllm:kv_cache_size_tokens gauge"));
-    assert!(has("# TYPE tessera:requests_running gauge"));
-    assert!(has("# TYPE tessera:http_connections_open gauge"));
-    assert!(has("# TYPE tessera:completion_requests_total counter"));
-    assert!(has("# TYPE tessera:diarize_requests_total counter"));
-    assert!(has("# TYPE tessera:spec_verify_steps_total counter"));
-    assert!(has("# TYPE tessera:spec_draft_tokens_total counter"));
-    assert!(has("# TYPE tessera:spec_accepted_tokens_total counter"));
-    assert!(has("# TYPE tessera:spec_drafter_steps_total counter"));
-    assert!(has(
-        "# TYPE tessera:spec_drafter_draft_tokens_total counter"
-    ));
-    assert!(has(
-        "# TYPE tessera:spec_drafter_accepted_tokens_total counter"
-    ));
-    assert!(has("# TYPE tessera:spec_suffix_steps_total counter"));
-    assert!(has("# TYPE tessera:spec_suffix_bypass_steps_total counter"));
-    assert!(has("# TYPE tessera:spec_suffix_draft_tokens_total counter"));
-    assert!(has(
-        "# TYPE tessera:spec_suffix_accepted_tokens_total counter"
-    ));
+    let gauges = "vllm:kv_cache_size_tokens tessera:requests_running tessera:http_connections_open";
+    for name in gauges.split(' ') {
+        has(format!("# TYPE {name} gauge"));
+    }
+    let counters = "completion_requests diarize_requests spec_verify_steps spec_draft_tokens
+        spec_accepted_tokens spec_drafter_steps spec_drafter_draft_tokens
+        spec_drafter_accepted_tokens spec_suffix_steps spec_suffix_bypass_steps
+        spec_suffix_draft_tokens spec_suffix_accepted_tokens";
+    for name in counters.split_whitespace() {
+        has(format!("# TYPE tessera:{name}_total counter"));
+    }
 }
 
 /// Speculative stats appear under `usage.speculative` on all endpoints.
@@ -203,6 +193,12 @@ fn warm_rows_buckets() {
         warm_prefill_rows(2048),
         vec![2048, 1024, 512, 256, 128, 64, 48, 32]
     );
+    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);
+    assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 15, 256), 16);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 15, 256), 64);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 64, 256), 65);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 256), 129);
+    assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 128, 64), 64);
 }
 
 /// A plain batch for a speculative one. Fails once stopped.

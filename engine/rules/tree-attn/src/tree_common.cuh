@@ -6,6 +6,12 @@
 #ifndef TREE_MLA_MIN_BLOCKS
 #define TREE_MLA_MIN_BLOCKS 2
 #endif
+#define TREE_MLA16_THREADS 128
+#ifndef TREE_MLA16_MIN_BLOCKS
+#define TREE_MLA16_MIN_BLOCKS 1
+#endif
+#define TREE_MLA32_THREADS 256
+#define TREE_MLA32_MIN_BLOCKS 1
 #define TREE_MLA64_THREADS 512
 #define TREE_MLA64_MIN_BLOCKS 1
 #define TREE_GQA_THREADS 128
@@ -15,7 +21,13 @@
 #define TREE_RED_THREADS 256
 #define TREE_RED_MIN_BLOCKS 2
 #define TREE_IDX_THREADS 128
+#ifndef TREE_IDX_MIN_BLOCKS
 #define TREE_IDX_MIN_BLOCKS 2
+#endif
+#define TREE_IDX_QT_THREADS 256
+#ifndef TREE_IDX_QT_MIN_BLOCKS
+#define TREE_IDX_QT_MIN_BLOCKS 2
+#endif
 #define TREE_CAUSAL_THREADS 256
 #define TREE_CAUSAL_MIN_BLOCKS 2
 #define TREE_COMPACT_THREADS 64
@@ -31,6 +43,12 @@ namespace {
 TESSERA_FN float tree_neg_inf() { return __int_as_float(0xFF800000u); }
 
 TESSERA_FN float tree_bf16_to_f32(u16 b) { return __uint_as_float(u32(b) << 16u); }
+
+TESSERA_FN float tree_f16_to_f32(u16 h) {
+    float r;
+    asm("{.reg .b16 t; mov.b16 t, %1; cvt.f32.f16 %0, t;}" : "=f"(r) : "h"(h));
+    return r;
+}
 
 TESSERA_FN u16 tree_f32_to_bf16(float x) {
     u32 u = __float_as_uint(x);
@@ -76,7 +94,7 @@ TESSERA_FN void tree_store_f32_or_bf16(void* p, u64 idx, float v, u32 is_bf16) {
     }
 }
 
-// KV_FMT: 0 = FP8 E4M3, 1 = BF16, 2 = F32.
+// KV_FMT: 0 FP8, 1 BF16, 2 F32, 3 INT4.
 template <u32 KV_FMT>
 TESSERA_FN float tree_load_kv(const void* p, u64 idx) {
     if constexpr (KV_FMT == 0u) {
@@ -85,6 +103,24 @@ TESSERA_FN float tree_load_kv(const void* p, u64 idx) {
         return tree_bf16_to_f32(static_cast<const u16*>(p)[idx]);
     } else {
         return static_cast<const float*>(p)[idx];
+    }
+}
+
+template <u32 KV_FMT, u32 K_DIM>
+TESSERA_FN float tree_load_kv_row(const void* p, u64 row, u32 d) {
+    if constexpr (KV_FMT == 3u) {
+        constexpr u64 ROW_BYTES = (K_DIM == 512u) ? 288ull : 416ull;
+        const u8* base = static_cast<const u8*>(p) + row * ROW_BYTES;
+        if (d < 512u) {
+            u8 byte = base[d >> 1u];
+            int nib = int((byte >> ((d & 1u) << 2u)) & 0xFu) - 8;
+            u16 sc_h = *reinterpret_cast<const u16*>(base + 256u + (d >> 5u) * 2u);
+            return float(nib) * tree_f16_to_f32(sc_h);
+        }
+        u16 b = *reinterpret_cast<const u16*>(base + 288u + (d - 512u) * 2u);
+        return tree_bf16_to_f32(b);
+    } else {
+        return tree_load_kv<KV_FMT>(p, row * u64(K_DIM) + u64(d));
     }
 }
 
@@ -126,6 +162,18 @@ TESSERA_FN u8* tree_tier_ptr_mut(u8* dev, u8* host, bool is_host) {
     return (is_host && host != nullptr) ? host : dev;
 }
 
+TESSERA_FN void tree_range_bounds(
+    u32 from_list, u32 picks, u32 from, u32 keys, u32 base, u32& range_lo, u32& total) {
+    if (from_list != 0u) {
+        range_lo = 0u;
+        total = picks;
+    } else {
+        u32 hi = (base <= 0xFFFFFFBFu && base + 64u < keys) ? (base + 64u) : keys;
+        range_lo = from;
+        total = (hi > from) ? (hi - from) : 0u;
+    }
+}
+
 TESSERA_FN void tree_split_bounds(u32 total, u32 splits, u32 split, u32& p_begin, u32& p_end) {
     u32 chunk = (total / splits) + u32((total % splits) != 0u);
     u64 beg = u64(split) * u64(chunk);
@@ -134,6 +182,52 @@ TESSERA_FN void tree_split_bounds(u32 total, u32 splits, u32 split, u32& p_begin
     if (end > u64(total)) end = u64(total);
     p_begin = u32(beg);
     p_end = u32(end);
+}
+
+struct TreeGridPos {
+    u32 row;
+    u32 h;
+    u32 split;
+    u32 tid;
+    u32 lane;
+};
+
+template <u32 HEAD_SHIFT>
+TESSERA_FN bool tree_grid_pos(u32 heads, u32 rows, u32 splits, TreeGridPos& gp) {
+    u32 mask = (1u << HEAD_SHIFT) - 1u;
+    u32 h_blocks = (heads + mask) >> HEAD_SHIFT;
+    gp.row = blockIdx.x / h_blocks;
+    u32 h0 = (blockIdx.x % h_blocks) << HEAD_SHIFT;
+    gp.split = blockIdx.y;
+    if (gp.row >= rows || gp.split >= splits) return false;
+    gp.tid = threadIdx.x;
+    gp.lane = gp.tid & 31u;
+    gp.h = h0 + (gp.tid >> 5u);
+    return true;
+}
+
+struct TreeRowCtx {
+    u32 slot;
+    u32 from;
+    u32 base;
+    u32 range_lo;
+    u32 p_begin;
+    u32 p_end;
+    u64 anc_mask;
+};
+
+TESSERA_FN TreeRowCtx tree_row_ctx(
+    const u32* slots, const u32* positions, const u32* tree_meta, u32 row, u32 back_win,
+    u32 from_list, u32 picks, u32 keys, u32 splits, u32 split) {
+    TreeRowCtx c;
+    c.slot = slots[row];
+    u32 pos = positions[row];
+    c.from = (back_win < 0xFFFFFFFFu && pos > back_win) ? (pos - back_win) : 0u;
+    tree_meta_load(tree_meta, row, c.base, c.anc_mask);
+    u32 total = 0u;
+    tree_range_bounds(from_list, picks, c.from, keys, c.base, c.range_lo, total);
+    tree_split_bounds(total, splits, split, c.p_begin, c.p_end);
+    return c;
 }
 
 TESSERA_FN float tree_safe_exp_diff(float x, float m_max) {

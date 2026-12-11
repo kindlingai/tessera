@@ -207,6 +207,7 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         index,
         eps: h.rms_norm_eps,
         multimodal: false,
+        tree_verify: false,
     })
 }
 
@@ -612,6 +613,9 @@ fn open(
         && vision_offer(dir, ov)?.is_some()
     {
         config.multimodal = true;
+    }
+    if step.is_some() && overrides.is_some_and(Overrides::uses_tree_verify) {
+        config.tree_verify = true;
     }
     let target_vocab = overrides.and_then(Overrides::target_vocab);
     let offer: Box<dyn Offer> = match width {

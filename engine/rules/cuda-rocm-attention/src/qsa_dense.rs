@@ -7,22 +7,24 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, ByBackend, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Read, Shape,
-    Source, Step, T, Term, Tree, load_key,
+    Arg, ByBackend, Compute, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Needs, Read,
+    Shape, Source, Step, T, Term, Tree, load_key,
 };
 
 const QSA_DENSE_WIDTH: usize = 256;
 const QSA_DENSE_QBLK: usize = 128;
 const QSA_DENSE_BK: usize = 32;
 const QSA_DENSE_THREADS: usize = 256;
-const QSA_DENSE_SMEM: usize = 67_680;
+const QSA_DENSE_SMEM: usize = 67_744;
 
 tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu")));
 
 tessera_registry::knob_table! {
     kernel "fast_qsa_dense_attend";
     min_rows = 16, knob 1..=256;
+    min_slot_rows = 2, knob 0..=64;
     g_pack, knob 1..=16, unset;
+    mx8 = 1, knob 0..=1;
 }
 
 fn qsa_dense_entry(kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'static str> {
@@ -98,7 +100,7 @@ fn pick_g_pack(g: usize, rows: usize, override_pack: Option<usize>) -> usize {
         (self.rows, self.queries, self.keys, self.heads, self.kv_heads),
         (self.kept.name(), self.kept_mode, self.kept_param, self.page_shift, self.is_index),
         (self.g_pack, self.window, self.ragged, self.sink_mode, self.scale.to_bits()),
-        (self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry),
+        (self.x_bf16, self.y_bf16, self.mx8, self.kv_form.name(), self.entry),
     )),
 )]
 struct FastQsaDense {
@@ -119,6 +121,7 @@ struct FastQsaDense {
     scale: f32,
     x_bf16: bool,
     y_bf16: bool,
+    mx8: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
 }
@@ -167,10 +170,9 @@ fn qsa_dense_needs() -> Needs {
 }
 
 fn qsa_dense_source(k: &FastQsaDense) -> Source {
-    let text = tessera_device::cuda_prefixed(
-        cuda_qsa_dense_source(),
-        io_defs(None, k.x_bf16, k.y_bf16, false),
-    );
+    let mut defs = io_defs(None, k.x_bf16, k.y_bf16, false);
+    defs.push(("QSA_DENSE_MX8", usize::from(k.mx8)));
+    let text = tessera_device::cuda_prefixed(cuda_qsa_dense_source(), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry: k.entry,
@@ -371,6 +373,16 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if rows_n < min_rows {
         return Some(Err(format!("rows {rows_n} below min_rows {min_rows}")));
     }
+    let min_slot_rows = tune.min_slot_rows();
+    if a.ragged
+        && tree.keeping() != Keeping::Peeks
+        && seqs > 1
+        && rows_n < seqs.saturating_mul(min_slot_rows)
+    {
+        return Some(Err(format!(
+            "ragged rows {rows_n} below seqs {seqs} * min_slot_rows {min_slot_rows}"
+        )));
+    }
     let (q_form, y_form) = (tree.node(q).form, node.form);
     if !plain_io(q_form) || !plain_io(y_form) {
         return Some(Err("qsa dense query and output require f32 or bf16".into()));
@@ -452,6 +464,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         scale: a.scale,
         x_bf16,
         y_bf16,
+        mx8: tune.mx8() != 0,
         kv_form,
         entry,
     };

@@ -3676,6 +3676,7 @@ dependencies = [
  "tessera-speculate-cases",
  "tessera-speculate-core",
  "tessera-speculate-draft",
+ "tessera-speculate-tree",
  "tessera-testkit",
  "tessera-trace",
 ]
