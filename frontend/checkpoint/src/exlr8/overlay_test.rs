@@ -17,7 +17,7 @@ use tessera_engine::trellis;
 const EMPTY: [(&str, &str); 2] = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
 
 fn check_xxh64_vectors() {
-    let hundred: Vec<u8> = (0..100).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+    let h: Vec<u8> = (0..100).map(|i| ((i * 37 + 11) % 256) as u8).collect();
     let seq16: Vec<u8> = (0..16).collect();
     let seq32: Vec<u8> = (0..32).collect();
     assert_eq!(xxh64(&[]), 0xef46_db37_51d8_e999);
@@ -25,17 +25,10 @@ fn check_xxh64_vectors() {
     assert_eq!(xxh64(&[b"abc"]), 0x44bc_2cf5_ad77_0999);
     assert_eq!(xxh64(&[&seq16]), 0x44b6_ef2f_b841_69f7);
     assert_eq!(xxh64(&[&seq32]), 0xcbf5_9c51_16ff_32b4);
-    assert_eq!(xxh64(&[&hundred]), 0x4826_e367_566e_a023);
+    assert_eq!(xxh64(&[&h]), 0x4826_e367_566e_a023);
     // Streaming splits across arbitrary boundaries must match one-shot digest.
-    assert_eq!(
-        xxh64(&[
-            &hundred[..7],
-            &hundred[7..40],
-            &hundred[40..99],
-            &hundred[99..]
-        ]),
-        0x4826_e367_566e_a023
-    );
+    let parts = [&h[..7], &h[7..40], &h[40..99], &h[99..]];
+    assert_eq!(xxh64(&parts), 0x4826_e367_566e_a023);
 }
 
 fn check_overlay_dense(dir: &Path) {
@@ -266,12 +259,7 @@ fn check_remote_range_faults(dir: &Path) {
         ("big", false, F::ShortContinuation, "short byte range"),
         ("big", false, F::ContinuationOob, "lies outside the file"),
         ("qh225", false, F::HugeKnownTotal, "header in 64 bytes"),
-        (
-            "qh225",
-            false,
-            F::HugeUnknownTotal,
-            "remote header too large",
-        ),
+        ("qh225", false, F::HugeUnknownTotal, "header too large"),
     ];
     for (name, read, fault, want) in cases {
         let (base, srv) = serve_faulty_remote(dir.to_path_buf(), fault);
@@ -348,6 +336,8 @@ fn check_overlay_bad(dir: &Path) {
     let (f4, suh) = (floats(&[1.0; 4]), "dense.L000.tr.suh");
     let (ch, tt) = ("slices.tp2.k4.rank0.L000.chan", "dense.L000.tr.trellis");
     let (qt, tr) = ("dense.L000.q.k3.trellis.pmcgx", "dense.L000.tr.record");
+    let (h128, b2) = (halves(&[1.0; 128]), bf16_bytes(&[1.0; 2]));
+    let vm = "vocab.missing.weight";
     let cases = vec![
         (e, "F32", vec![2], floats(&[f32::NAN, 1.0]), nf),
         (e, "F32", vec![2], floats(&[f32::INFINITY, 1.0]), nf),
@@ -370,28 +360,10 @@ fn check_overlay_bad(dir: &Path) {
         ("dense.L000.err_gate", "F32", vec![1], floats(&[0.0]), ne),
         ("dense.L000.heldout_tokens", "I32", vec![1], vec![0; 4], ne),
         ("dense.L000.__pad.0", "U8", vec![8], vec![0; 8], ne),
-        (
-            "dense.L000.q.k2.suh",
-            "F16",
-            vec![128],
-            halves(&[1.0; 128]),
-            "unpicked",
-        ),
-        (
-            "vocab.missing.weight",
-            "BF16",
-            vec![4],
-            b4.clone(),
-            "absent from",
-        ),
+        ("dense.L000.q.k2.suh", "F16", vec![128], h128, "unpicked"),
+        (vm, "BF16", vec![4], b4.clone(), "absent from"),
         (v, "F32", vec![4], f4, "expected BF16"),
-        (
-            v,
-            "BF16",
-            vec![2],
-            bf16_bytes(&[1.0; 2]),
-            "expected BF16 [4]",
-        ),
+        (v, "BF16", vec![2], b2, "expected BF16 [4]"),
         ("dense.L099.norm.weight", "BF16", vec![4], b4, "checkpoint"),
     ];
     for (i, (k, dt, sh, b, want)) in cases.into_iter().enumerate() {
@@ -440,11 +412,8 @@ fn check_corrupt_base(dir: &Path) {
     write(&d2.join("dense/exlr8-vocab.safetensors"), &v2);
     let o2 = [f32t("vocab.embed_tokens.scale", &[2.0, 4.0])];
     write_overlay(&d2, "qh", &EMPTY, &o2);
-    let err = Release::open(&d2)
-        .manifest("qh")
-        .unwrap()
-        .floats("model.embed_tokens.weight")
-        .unwrap_err();
+    let r2 = Release::open(&d2).manifest("qh").unwrap();
+    let err = r2.floats("model.embed_tokens.weight").unwrap_err();
     assert!(err.to_string().contains("missing base checksum"), "{err}");
     // Multi-block matrix catches block 1 corruption on row 0.
     let (d3, rows) = (dir.join("multi_block"), 130usize);
@@ -471,23 +440,13 @@ fn check_malformed_record(dir: &Path) {
         [f32t("norm.weight", &[1.0])],
         [f16t("dense.L000.tr.suh", &[128], &[1.0; 128])],
     );
+    let neg = i64s(&[1, -4, 128, 2, 1, 0, 0, 0]);
+    let side = i64s(&[1, 128, 128, 2, 9, 0, 0, 0]);
     let cases = [
         ("short", "I64", vec![3], i64s(&[1, 128, 128]), "malformed"),
         ("dtype", "I32", vec![8], vec![0u8; 32], "expected I64"),
-        (
-            "neg",
-            "I64",
-            vec![8],
-            i64s(&[1, -4, 128, 2, 1, 0, 0, 0]),
-            "invalid out",
-        ),
-        (
-            "side",
-            "I64",
-            vec![8],
-            i64s(&[1, 128, 128, 2, 9, 0, 0, 0]),
-            "invalid side",
-        ),
+        ("neg", "I64", vec![8], neg, "invalid out"),
+        ("side", "I64", vec![8], side, "invalid side"),
     ];
     for (tag, dt, sh, bytes, want) in cases {
         let sub = dir.join(format!("rec_{tag}"));
@@ -651,6 +610,7 @@ fn check_int8(dir: &Path) {
         format::verify_dense(&file, "dense", name).unwrap();
     }
     format::verify_dense(&file, "dense", "mx").unwrap();
+    let rot = r#""copy","rotation":"attn_in""#;
     let bads = [
         (r#""mx":"#, r#""z":"#, None, "mx is not described"),
         (r#""a":{"#, r#""a":{"x":1,"#, None, "unknown field"),
@@ -658,12 +618,7 @@ fn check_int8(dir: &Path) {
         ("mxfp8", "fp8 b32", None, "unknown"),
         (r#""out","unit":128"#, r#""out""#, None, "unknown"),
         ("hessian", "lsq", None, "unknown"),
-        (
-            r#""copy""#,
-            r#""copy","rotation":"attn_in""#,
-            None,
-            "unknown",
-        ),
+        (r#""copy""#, rot, None, "unknown"),
         ("", "", Some((0, 0, 2)), "field 0"),
         ("", "", Some((1, 5, 0x80)), "scale"),
         ("", "", Some((2, 3, 0xB4)), "scale"),
@@ -742,12 +697,8 @@ fn check_dense_overrides(dir: &Path) {
     }
     let qh_j = r#"{"format":"exlr8-v4-manifest","name":"qh_mx","dense":["mxfp8"],"layers":{}}"#;
     let qm = [("format", "exlr8-v4-manifest"), ("manifest", qh_j)];
-    write_overlay(
-        dir,
-        "qh_mx",
-        &qm,
-        &[bf16t("dense.L000.norm.weight", &[9.0; 4])],
-    );
+    let l0t = [bf16t("dense.L000.norm.weight", &[9.0; 4])];
+    write_overlay(dir, "qh_mx", &qm, &l0t);
     let qh = Release::open(dir).manifest("qh_mx").unwrap();
     assert_eq!([fl(&qh, l0n)[0], fl(&qh, p0)[0]], [9.0, 2.5]);
     std::fs::create_dir_all(dir.join("dense/empty_opt")).unwrap();
@@ -804,13 +755,8 @@ fn encoder_weights_match() {
             let f = View::plain(&file);
             let r = record(f, name).unwrap();
             let side = |s: &str| read_halves(f, &format!("{name}.{s}")).unwrap();
-            let got = rotated(
-                &codes(f, name).unwrap(),
-                r.inp,
-                r.out,
-                &side("suh"),
-                &side("svh"),
-            );
+            let (suh, svh) = (side("suh"), side("svh"));
+            let got = rotated(&codes(f, name).unwrap(), r.inp, r.out, &suh, &svh);
             let want: Vec<u16> = dw
                 .bytes(&format!("model.layers.44.{name}.weight"))
                 .unwrap()
