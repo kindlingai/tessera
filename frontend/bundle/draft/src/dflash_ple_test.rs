@@ -87,3 +87,83 @@ fn read_d2t_checks() {
     put("U32", &b(&[2, 9, 15]));
     assert!(read_d2t(&d, &E, 3, 15).is_err() && read_d2t(&d, &E, 4, 16).is_err());
 }
+
+#[test]
+fn overlay_d2t_head() {
+    use crate::dflash::Overlay;
+    use tessera_checkpoint::{Error, Offer, Slice, Stored};
+    struct Mem(Vec<(Slice, Vec<u8>)>);
+    impl Mem {
+        fn get(&self, n: &str) -> &(Slice, Vec<u8>) {
+            self.0.iter().find(|(s, _)| s.name == n).unwrap()
+        }
+    }
+    impl Offer for Mem {
+        fn slices(&self) -> Vec<Slice> {
+            self.0.iter().map(|(s, _)| s.clone()).collect()
+        }
+        fn floats(&self, n: &str) -> Result<Vec<f32>, Error> {
+            Ok(self.get(n).1.iter().map(|&b| b as f32).collect())
+        }
+        fn float_rows(&self, _: &str, _: (usize, usize)) -> Result<Vec<f32>, Error> {
+            unreachable!()
+        }
+        fn packed(&self, n: &str) -> Result<Vec<u8>, Error> {
+            Ok(self.get(n).1.clone())
+        }
+        fn packed_axis(&self, n: &str, ax: u32, (s, c): (usize, usize)) -> Result<Vec<u8>, Error> {
+            let (sl, b) = self.get(n);
+            assert_eq!(ax, 1);
+            let cols = sl.shape[1];
+            Ok((0..sl.shape[0])
+                .flat_map(|r| b[r * cols + s..r * cols + s + c].iter().copied())
+                .collect())
+        }
+    }
+    let mk = |n: &str, r: usize, c: usize, k: u8| {
+        let sl = Slice {
+            name: n.into(),
+            shape: vec![r, c],
+            stored: Stored::BF16,
+        };
+        (sl, (0..r * c).map(|i| k + i as u8).collect())
+    };
+    let (h, e) = ("lm_head.weight", "embed_tokens.weight");
+    let tgt = Mem(vec![mk(e, 6, 4, 100), mk(h, 6, 4, 0)]);
+    let drf = Mem(vec![mk("norm.weight", 1, 4, 50)]);
+    let ov = Overlay::with_d2t(&drf, &tgt, Some(&[5, 1, 3]));
+    let sh = |n: &str| ov.slices().into_iter().find(|s| s.name == n).unwrap().shape;
+    assert_eq!((sh(h), sh(e)), (vec![3, 4], vec![6, 4]));
+    assert_eq!(
+        ov.floats(h).unwrap(),
+        [20., 21., 22., 23., 4., 5., 6., 7., 12., 13., 14., 15.]
+    );
+    assert_eq!(
+        ov.float_rows(h, (1, 2)).unwrap(),
+        [4., 5., 6., 7., 12., 13., 14., 15.]
+    );
+    assert_eq!(
+        ov.packed(h).unwrap(),
+        [20, 21, 22, 23, 4, 5, 6, 7, 12, 13, 14, 15]
+    );
+    assert_eq!(
+        ov.packed_rows(h, (0, 2)).unwrap(),
+        [20, 21, 22, 23, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        ov.packed_axis(h, 1, (1, 2)).unwrap(),
+        [21, 22, 5, 6, 13, 14]
+    );
+    assert_eq!(
+        ov.packed_axes(h, (1, 2), (1, 2, 2)).unwrap(),
+        [6, 7, 14, 15]
+    );
+    assert!(ov.raw_span(h).unwrap().is_none());
+    let own = Mem(vec![mk(h, 3, 4, 90)]);
+    assert_eq!(
+        Overlay::with_d2t(&own, &tgt, Some(&[5, 1, 3]))
+            .packed(h)
+            .unwrap()[0],
+        90
+    );
+}
