@@ -70,7 +70,12 @@ pub fn slot_words(bm: usize) -> usize {
 
 /// Shared bytes of one A8 prefill group.
 pub fn mma_smem(nt: usize, k2: u32) -> usize {
-    let k_bytes = (2 * nt * TILE_WORDS + TILE_WORDS * k2 as usize + 16 * nt) * 4;
+    let words = |ws: usize| (2 * nt * TILE_WORDS + ws * TILE_WORDS * k2 as usize + 16 * nt) * 4;
+    let k_bytes = if words(2) <= 48 * 1024 {
+        words(2)
+    } else {
+        words(1)
+    };
     let step = if nt >= 8 && k_bytes >= 64 * 132 * 4 {
         8
     } else {
@@ -78,6 +83,22 @@ pub fn mma_smem(nt: usize, k2: u32) -> usize {
     };
     let stride = if k_bytes >= 32 * 132 * 4 { 132 } else { 128 };
     k_bytes.max(step * 8 * stride * 4)
+}
+
+/// Int8 code of step `S - 510`, ties toward zero.
+pub fn weight_code(d: i32) -> i32 {
+    let e = d + 1;
+    (e - (e >> 31)) >> 2
+}
+
+/// Int8 codes and dequant scale of one rotated span.
+pub fn quantize(v: &[f32]) -> (Vec<i32>, f32) {
+    let amax = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+    let s = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    let q = v
+        .iter()
+        .map(|x| ((x * s).round_ties_even() as i32).clamp(-127, 127));
+    (q.collect(), amax / 127.0)
 }
 
 /// Rotates rows and quantizes them to int8 tiles with scales.

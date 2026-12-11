@@ -272,7 +272,7 @@ template <u32 NT> struct r2p_k_smem<0u, NT> {
 
 static __device__ __forceinline__ void r2p_frag(u32* tile, u32 j, u32 lane, bool ok, const float v[4], float* sx) {
 #if defined(R2_PF_A8)
-    float s = a8::store_row(tile, j, lane, v, a8::row_max(v)); (void)ok; if (lane == 0u) *sx = s;
+    float s = a8::store_row(tile, j, lane, v, a8::row_max(v)); (void)ok; if (lane == 0u) *sx = 4.0f * s;
 #else
     (void)sx; trellis::store_frag<R2_PF_MX8>(tile, j, lane, ok, v);
 #endif

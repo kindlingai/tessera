@@ -15,11 +15,12 @@ extern "C" __global__ __launch_bounds__(256, A8_PREP_BLK) void a8_prep(
     u32 mt = (m + 63u) >> 6u, mpad = mt << 6u;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);
     __shared__ alignas(16) u32 tile[8u * a8::TILE];
+    __shared__ alignas(16) float sxs[64];
     float* sx = reinterpret_cast<float*>(out + u64(mt) * nblk * 2048u);
     float* part = sx + mpad;
     float sc[4];
     trellis::load4(suh + col, sc);
-#pragma unroll 1
+#pragma unroll 2
     for (u32 ti = 0u; ti < 8u; ti++) {
         u32 r = r0 + (ti << 3u) + j;
         float v[4] = {};
@@ -39,15 +40,13 @@ extern "C" __global__ __launch_bounds__(256, A8_PREP_BLK) void a8_prep(
         amax = a8::warp_max(amax);
 #endif
         float s = a8::store_row(tile + ti * a8::TILE, j, lane, v, amax);
-#if A8_GRAN == 1
-        if (lane == 0u && c0 == 0u) sx[r] = s;
-#else
-        if (lane == 0u) sx[u64(c0) * mpad + r] = s;
-#endif
+        if (lane == 0u) sxs[(ti << 3u) + j] = s;
     }
     if (phase == 0u) return;
     prim::block_sync();
     uint4* dst = reinterpret_cast<uint4*>(out + (u64(rt) * nblk + c0) * 2048u);
     for (u32 i = tid; i < 512u; i += 256u) trellis::store_cs_v4(dst + i, reinterpret_cast<const uint4*>(tile)[i]);
+    float* sx_dst = sx + (A8_GRAN == 1 ? 0ull : u64(c0) * mpad) + r0;
+    if (tid < 16u && (A8_GRAN != 1 || c0 == 0u)) reinterpret_cast<uint4*>(sx_dst)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
 }
 #endif

@@ -5,13 +5,13 @@ using namespace tessera;
 constexpr u32 TILE = 256u;
 constexpr float W_SCALE = 4.0f * trellis::MUL1_SCALE;
 
-// Int8 weights of one pmul1x-f16 state: `(S - 508) >> 2`.
+// Int8 weights of one state, ties toward zero.
 static __device__ __forceinline__ void pair(u32 w, int& q0, int& q1) {
     u32 x1 = w * trellis::PMUL1X_1, x2 = w * trellis::PMUL1X_2;
     u32 b0 = trellis::prmt(x1, x2, 0x7610u), b1 = trellis::prmt(x1, x2, 0x5432u);
-    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q0) : "r"(b0), "r"(0x01010101u), "r"(0xFFFFFE04u));
-    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q1) : "r"(b1), "r"(0x01010101u), "r"(0xFFFFFE04u));
-    q0 >>= 2; q1 >>= 2;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q0) : "r"(b0), "r"(0x01010101u), "r"(0xFFFFFE03u));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(q1) : "r"(b1), "r"(0x01010101u), "r"(0xFFFFFE03u));
+    q0 = (q0 - (q0 >> 31)) >> 2; q1 = (q1 - (q1 >> 31)) >> 2;
 }
 
 // Packs four int32 values into saturated int8 bytes, low first.
@@ -59,8 +59,8 @@ static __device__ __forceinline__ void mma4(int d[4], const u32 fa[4][4], const 
 
 // Adds one block's int8 products times row scales `sx`.
 template <u32 NT>
-static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32* btab, const float* sx, float mul,
-                                                  u32 lane, u32 active_ti, float acc[NT][4]) {
+static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32* btab, const float* sx, u32 lane,
+                                                  u32 active_ti, float acc[NT][4]) {
     const u32* xb = btab + (lane << 1u);
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
@@ -68,7 +68,6 @@ static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32*
         int t[4] = {0, 0, 0, 0};
         mma4(t, fa, xb + ti * TILE);
         float2 s = *reinterpret_cast<const float2*>(sx + (ti << 3u) + ((lane & 3u) << 1u));
-        s.x *= mul; s.y *= mul;
         acc[ti][0] += float(t[0]) * s.x; acc[ti][1] += float(t[1]) * s.y;
         acc[ti][2] += float(t[2]) * s.x; acc[ti][3] += float(t[3]) * s.y;
     }
@@ -80,7 +79,7 @@ static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab,
                                              const trellis::word_map& wm, float acc[NT][4]) {
     u32 fa[4][4];
     decode<K2>(wtiles, j, wm, fa);
-    mma_scaled<NT>(fa, btab, reinterpret_cast<const float*>(btab + NT * TILE), 4.0f, lane, active_ti, acc);
+    mma_scaled<NT>(fa, btab, reinterpret_cast<const float*>(btab + NT * TILE), lane, active_ti, acc);
 }
 
 static __device__ __forceinline__ float warp_max(float v) {
@@ -111,10 +110,11 @@ static __device__ __forceinline__ float row_max(const float v[4]) {
 
 template <u32 NT, u32 K2>
 union alignas(16) smem {
-    static constexpr u32 W = 256u * K2, K_BYTES = (2u * NT * TILE + W + 16u * NT) * 4u;
+    static constexpr u32 W = 256u * K2, WS = ((2u * NT * TILE + 2u * W + 16u * NT) * 4u <= 49152u) ? 2u : 1u;
+    static constexpr u32 K_BYTES = (2u * NT * TILE + WS * W + 16u * NT) * 4u;
     static constexpr u32 EP_STEP = (NT >= 8u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
-    struct { u32 btab[2][NT * TILE]; u32 wtiles[W]; float sx[2][8u * NT]; } k;
+    struct { u32 btab[2][NT * TILE]; u32 wtiles[WS][W]; float sx[2][8u * NT]; } k;
     float ep[EP_STEP * 8u][EP_STRIDE];
 };
 
@@ -141,32 +141,77 @@ static __device__ __forceinline__ void dense(
         }
         if (!TOKEN && tid < 2u * active_ti) matmul::cp16(sm.k.sx[b] + (tid << 2u), sx + u64(c0) * mpad + r0 + (tid << 2u), true);
     };
-    u32 nw[trellis::blk_regs<K2>];
-    trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
-    load_x(0u, ib0);
-    matmul::cp_commit();
-    for (u32 c0 = 0u; c0 < blk_per; c0++) {
-        u32 b = c0 & 1u;
-        bool nxt = c0 + 1u < blk_per;
-        trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles);
-        if (nxt) {
-            gb += sG;
-            trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
-            load_x(b ^ 1u, ib0 + c0 + 1u);
-            matmul::cp_commit(); matmul::cp_wait1();
-        } else matmul::cp_wait0();
-        prim::block_sync();
-        u32 fa[4][4];
-        decode<K2>(sm.k.wtiles, j, wm, fa);
+    constexpr u32 TW = 4u * K2;
+    auto load_w = [&](u32* dst, const u8* src) {
+#pragma unroll
+        for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
+            if (!trellis::blk_part<K2>(c, tid)) continue;
+            u32* p = dst + 1024u * c + (tid << 2u);
+            asm volatile("" : "+l"(p));
+            if (aligned) matmul::cp16(p, src + 4096u * c + (tid << 4u), true);
+            else for (u32 i = 0u; i < 4u; i++) p[i] = trellis::ld_nc_u32(src + 4096u * c + (tid << 4u) + (i << 2u));
+        }
+    };
+    auto compute = [&](const u32* wt, u32 b) {
         if constexpr (TOKEN) {
             const u32* xb = sm.k.btab[b] + (lane << 1u);
+            u32 fa[4], fn[4];
+            tile<K2>(wt + j * TW, wm, fa[0], fa[1]);
+            tile<K2>(wt + (8u + j) * TW, wm, fa[2], fa[3]);
 #pragma unroll
-            for (u32 ti = 0u; ti < NT; ti++) {
-                if (ti >= active_ti) break;
-                mma4(ia[ti], fa, xb + ti * TILE);
+            for (u32 kk = 0u; kk < 4u; kk++) {
+                if (kk < 3u) {
+                    tile<K2>(wt + (((kk + 1u) << 4u) + j) * TW, wm, fn[0], fn[1]);
+                    tile<K2>(wt + (((kk + 1u) << 4u) + 8u + j) * TW, wm, fn[2], fn[3]);
+                }
+#pragma unroll
+                for (u32 ti = 0u; ti < NT; ti++) {
+                    if (ti >= active_ti) break;
+                    mma(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
+                }
+                if (kk < 3u) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
             }
-        } else mma_scaled<NT>(fa, sm.k.btab[b], sm.k.sx[b], 1.0f, lane, active_ti, acc);
-        if (nxt) prim::block_sync();
+        } else {
+            u32 fa[4][4];
+            decode<K2>(wt, j, wm, fa);
+            mma_scaled<NT>(fa, sm.k.btab[b], sm.k.sx[b], lane, active_ti, acc);
+        }
+    };
+    if constexpr (S::WS == 2u) {
+        load_w(sm.k.wtiles[0], gb);
+        load_x(0u, ib0);
+        matmul::cp_commit();
+        for (u32 c0 = 0u; c0 < blk_per; c0++) {
+            u32 b = c0 & 1u;
+            matmul::cp_wait0();
+            prim::block_sync();
+            if (c0 + 1u < blk_per) {
+                gb += sG;
+                load_w(sm.k.wtiles[b ^ 1u], gb);
+                load_x(b ^ 1u, ib0 + c0 + 1u);
+                matmul::cp_commit();
+            }
+            compute(sm.k.wtiles[b], b);
+        }
+    } else {
+        u32 nw[trellis::blk_regs<K2>];
+        trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
+        load_x(0u, ib0);
+        matmul::cp_commit();
+        for (u32 c0 = 0u; c0 < blk_per; c0++) {
+            u32 b = c0 & 1u;
+            bool nxt = c0 + 1u < blk_per;
+            trellis::blk_store_k2<K2>(nw, tid, sm.k.wtiles[0]);
+            if (nxt) {
+                gb += sG;
+                trellis::blk_load_k2<K2, true>(gb, tid, aligned, nw);
+                load_x(b ^ 1u, ib0 + c0 + 1u);
+                matmul::cp_commit(); matmul::cp_wait1();
+            } else matmul::cp_wait0();
+            prim::block_sync();
+            compute(sm.k.wtiles[0], b);
+            if (nxt) prim::block_sync();
+        }
     }
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
