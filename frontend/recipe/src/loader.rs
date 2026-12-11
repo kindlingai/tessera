@@ -7,6 +7,7 @@ use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -80,10 +81,16 @@ impl Client {
             s.read_to_end(&mut raw).map(|_| raw)
         };
         let sent = match self.addr.strip_prefix("unix:") {
+            #[cfg(unix)]
             Some(path) => UnixStream::connect(path).and_then(|mut s| {
                 s.set_read_timeout(timeout)?;
                 send(&mut s)
             }),
+            #[cfg(not(unix))]
+            Some(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unix: addresses need a Unix host; set MODEL_LOADER=host:port and MODEL_LOADER_LOCAL_TOKEN",
+            )),
             None => {
                 let host = self.addr.trim_start_matches("http://");
                 std::net::TcpStream::connect(host).and_then(|mut s| {
