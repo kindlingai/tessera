@@ -43,7 +43,7 @@ pub enum Error {
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
     #[error("{0}: {1}")]
-    Toml(PathBuf, toml::de::Error),
+    Toml(PathBuf, Box<toml::de::Error>),
     #[error("{0}: {1}")]
     Source(String, &'static str),
     #[error("{0}: {1}")]
@@ -133,7 +133,7 @@ impl Recipe {
 
     /// `text` as the recipe file at `path`.
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
-        let bad = |e| Error::Toml(path.into(), e);
+        let bad = |e| Error::Toml(path.into(), Box::new(e));
         let mut recipe: Recipe = toml::from_str(text).map_err(bad)?;
         let table: toml::Table = toml::from_str(text).map_err(bad)?;
         let pins = table.get("lower").and_then(|l| l.get("pins"));
