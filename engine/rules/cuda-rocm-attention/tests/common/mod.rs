@@ -1,6 +1,5 @@
 //! Graph builders and knob helpers for attention tests.
 #![allow(dead_code)]
-
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
@@ -30,11 +29,6 @@ pub struct RaggedCase(
     pub u64,
     pub bool,
 );
-
-pub fn draw_scaled(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
-}
 
 fn port(role: Role, dims: &[DimName], dt: DType) -> Port {
     let sh = tessera_graph::Shape(dims.iter().map(|&d| d.into()).collect());
@@ -190,23 +184,16 @@ pub fn ragged_graph(c: RaggedCase, kept: bool, rows_cap: u64) -> Graph {
         Some((kk, vk)) => (ins[1].append(kk, by), ins[2].append(vk, by)),
         None => (ins[1].clone(), ins[2].clone()),
     };
-    let scale = (width as f32).sqrt().recip();
+    let (scale, qkv) = ((width as f32).sqrt().recip(), [&ins[0], &k, &v]);
     let out = if sink_mode > 0 || rel_win > 0 {
         let rb = (rel_win > 0).then(|| match &proj {
             Some(p) => ins[6].matmul(p),
             None => ins[6].clone(),
         });
         let sink = (sink_mode > 0).then_some(&ins[5]);
-        m.attend_rows_biased(
-            mask,
-            scale,
-            [&ins[0], &k, &v],
-            by,
-            None,
-            [sink, rb.as_ref()],
-        )
+        m.attend_rows_biased(mask, scale, qkv, by, None, [sink, rb.as_ref()])
     } else {
-        m.attend_rows(mask, scale, [&ins[0], &k, &v], by, None)
+        m.attend_rows(mask, scale, qkv, by, None)
     };
     m.finish([(Role::Logits, &out)])
 }
@@ -402,30 +389,19 @@ fn kept_graph_scaled(
     let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let (kk, vk) = (m.kept(kept.clone()), m.kept(kept));
     let sc = (dim as f32).sqrt().recip();
-    let mut ports = vec![
-        q_p,
-        kv_p.clone(),
-        kv_p,
-        id(Role::Slots),
-        id(Role::Positions),
-    ];
+    let (sl, po) = (id(Role::Slots), id(Role::Positions));
+    let mut ports = vec![q_p, kv_p.clone(), kv_p, sl, po];
     if sunk {
         ports.push(tok(vec![r, Heads.into()]));
     }
     let ins = m.entry_many(EntryKind::Step, &ports);
     let by = [&ins[3], &ins[4]];
     let (ka, va) = (ins[1].append(&kk, by), ins[2].append(&vk, by));
+    let qkv = [&ins[0], &ka, &va];
     let out = if sunk {
-        m.attend_rows_biased(
-            mask,
-            sc,
-            [&ins[0], &ka, &va],
-            by,
-            None,
-            [Some(&ins[5]), None],
-        )
+        m.attend_rows_biased(mask, sc, qkv, by, None, [Some(&ins[5]), None])
     } else {
-        m.attend_rows(mask, sc, [&ins[0], &ka, &va], by, None)
+        m.attend_rows(mask, sc, qkv, by, None)
     };
     m.finish([(Role::Logits, &out)])
 }
@@ -501,33 +477,20 @@ impl<'a> KnobTarget<'a> {
             name,
         }
     }
-
     pub fn plan(&self, specs: &[&str]) -> Plan {
         lower(self.g, 0, self.sizes, &with_knobs(self.base, specs)).unwrap()
     }
-
     /// Checks `prefix` and `load_key` change iff `hit`.
     pub fn check_prefix(&self, specs: &[&str], prefix: &str, hit: bool) {
         let (p0, p1) = (self.plan(&[]), self.plan(specs));
-        let (s0, s1) = (
-            find_step(&p0, self.rule, self.name),
-            find_step(&p1, self.rule, self.name),
-        );
-        let head = prefix
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(!fixed_src(s0.kernel.source(), self.be).starts_with(&head));
+        let [s0, s1] = [&p0, &p1].map(|p| find_step(p, self.rule, self.name));
+        let head: Vec<_> = prefix.split_whitespace().take(2).collect();
+        assert!(!fixed_src(s0.kernel.source(), self.be).starts_with(&head.join(" ")));
         let got = fixed_src(s1.kernel.source(), self.be).starts_with(prefix);
         assert_eq!(got, hit, "{specs:?}");
-        assert_eq!(
-            s0.kernel.load_key() != s1.kernel.load_key(),
-            hit,
-            "{specs:?}"
-        );
+        let moved = s0.kernel.load_key() != s1.kernel.load_key();
+        assert_eq!(moved, hit, "{specs:?}");
     }
-
     /// Checks each `"{spec},{tail}"` against `prefix` and `load_key`.
     pub fn check_scoped(&self, spec: &str, prefix: &str, cases: &[(&str, bool)]) {
         for &(tail, hit) in cases {
