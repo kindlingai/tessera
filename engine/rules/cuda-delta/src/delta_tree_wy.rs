@@ -1,7 +1,8 @@
 //! WY GDN rule: BF16 QK MMA, F32 state.
 
-use crate::kit::{delta_args, kernel_file, plan_target, ssm_io_load, ssm_to_delta};
-use tessera_device::{Backend, cuda_rule, needs};
+use crate::kit::{
+    Backend, cuda_rule, delta_args, kernel_file, needs, plan_target, ssm_io_load, ssm_to_delta,
+};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{

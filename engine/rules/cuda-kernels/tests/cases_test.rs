@@ -7,8 +7,6 @@ use tessera_rocm_kernels as _;
 const KERNELS: &[&str] = &[
     "attn_res_cuda",
     "attn_res_rocm",
-    "cuda_delta",
-    "cuda_delta_wy",
     "cuda_gate",
     "cuda_gate_down_mxfp8",
     "cuda_hc_down_inject",
@@ -18,7 +16,6 @@ const KERNELS: &[&str] = &[
     "cuda_hc_up_mix",
     "cuda_mm_bf16_narrow",
     "cuda_route",
-    "cuda_ssm",
     "cuda_ssm_gate_norm",
     "fast_top_k",
     "norm_gate_cuda",

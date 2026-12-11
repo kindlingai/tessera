@@ -1,9 +1,9 @@
 //! Native CUDA Gated DeltaNet and Mamba-2 SSM recurrence rules.
 
 use crate::kit::{
-    delta_args, flag_bf16, form_bf16, kernel_file, plan_target, ssm_io_load, ssm_to_delta,
+    Backend, cuda_rule, delta_args, flag_bf16, form_bf16, kernel_file, needs, plan_target,
+    ssm_io_load, ssm_to_delta,
 };
-use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
