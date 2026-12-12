@@ -428,7 +428,7 @@ fn full_mhc_graph(dim: u64, iters: usize) -> Graph {
     m.finish([(Role::Logits, &collapsed), (Role::Logits, &updated)])
 }
 
-/// Lowers `g` at `rows` and verifies the 4 fused mHC steps.
+/// Lowers `g` and checks all 4 fused mHC steps.
 fn assert_full_mhc_plan(
     g: &Graph,
     dev: &Device,
