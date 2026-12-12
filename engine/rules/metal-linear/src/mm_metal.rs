@@ -166,7 +166,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     } else if (k.epi & EPI_ADD) != 0 {
         reads.push((4 * k.m * k.n) as f64);
     }
-    Some(Load {
+    let mut load = Load {
         threads: gm * gn * threads,
         group: threads,
         trips: k.k.div_ceil(k.bk) as f64,
@@ -175,7 +175,20 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         flight: if k.tensor { 512.0 } else { 64.0 },
         group_bytes: mm_smem(k) as f64,
         ..Load::default()
-    })
+    };
+    if matches!(k.form.name(), "mxfp8" | "fp8") {
+        let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
+        if k.tensor {
+            load.trip.tensor_flops = flops;
+            load.trip.shared = (k.bn * k.bk / 4 / threads) as f64;
+        } else {
+            load.trip.tile_flops = flops;
+            load.trip.shared = (2 * (k.bm + k.bn) * k.bk / threads) as f64;
+        }
+        load.trip.held = (k.bm * k.bn / threads) as f64;
+        load.trip.decode = (4 * k.bn * k.bk / threads) as f64;
+    }
+    Some(load)
 }
 
 fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
@@ -200,6 +213,58 @@ fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
         other,
     ];
     vec![Launch { args, shape }]
+}
+
+const DEQ_THREADS: usize = 256;
+const DEQ_ITERS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "mm_metal_dequant", sizes = [self.n, self.k], work = self.n * self.k,
+    guess = GUESS, accepts = form.name() == self.form.name(), emits = form.name() == "f32",
+    needs = Needs { msl_bfloat: true, tensor_ops: true, lacks: LACKS, ..Needs::metal(DEQ_THREADS, 1024) },
+    order = Order::PerConfig, source = tessera_lower::Source::metal(TX_SOURCE, self.entry),
+    launches = deq_launches, load = deq_load,
+)]
+struct MetalMmDequant {
+    n: usize,
+    k: usize,
+    form: &'static dyn Stored,
+    entry: &'static str,
+}
+
+fn deq_grid(k: &MetalMmDequant) -> (usize, usize) {
+    let items = (k.n * k.k) / 4;
+    (items, items.div_ceil(DEQ_THREADS * DEQ_ITERS))
+}
+
+fn deq_load(k: &MetalMmDequant, _: usize) -> Option<Load> {
+    let (_, groups) = deq_grid(k);
+    let mut load = Load {
+        threads: groups * DEQ_THREADS,
+        group: DEQ_THREADS,
+        trips: DEQ_ITERS as f64,
+        reads: vec![k.form.bytes(k.n * k.k) as f64],
+        written: (2 * k.n * k.k) as f64,
+        flight: 512.0,
+        group_bytes: 1024.0,
+        ..Load::default()
+    };
+    load.trip.decode = 16.0;
+    Some(load)
+}
+
+fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
+    let (items, across) = deq_grid(k);
+    let count = items / if k.form.name() == "mxfp8" { 8 } else { 1 };
+    vec![Launch {
+        args: vec![step.read(0), step.out(), Arg::count(count)],
+        shape: Shape::Grid {
+            across,
+            down: 1,
+            threads: DEQ_THREADS,
+        },
+    }]
 }
 
 fn tx_kernel(site: &sites::Matmul, bk: usize) -> Option<MetalMm> {
@@ -276,17 +341,32 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>) -> Option<Vec<Draft
         .flatten()
         .map(Read::Node)
         .collect();
-    let mut drafts = Vec::with_capacity(2);
-    if epi == 0
-        && compute == Compute::Bf16
-        && aligned
-        && m >= 17
-        && let Some(tx_k) = tx_kernel(&site, bk)
-    {
-        drafts.push(Draft::new(tx_k, reads.clone(), m * n).choice(0));
+    let mut drafts = Vec::with_capacity(4);
+    let mut choice = 0usize;
+    let deq_entry = match fname {
+        "mxfp8" => Some("mm_dequant_mxfp8_bf16"),
+        "fp8" => Some("mm_dequant_fp8_bf16"),
+        _ => None,
+    };
+    if epi == 0 && compute == Compute::Bf16 && aligned {
+        if let Some(entry) = deq_entry
+            && u32::try_from(n.saturating_mul(k) / 4).is_ok()
+            && let Some(tmm) =
+                crate::tensor_mm_metal::draft_raw(m, n, k, Read::Node(site.x), Read::Draft(0))
+        {
+            let deq = MetalMmDequant { n, k, form, entry };
+            drafts.push(Draft::new(deq, [site.w], (n * k) / 2).choice(choice));
+            drafts.push(tmm.choice(choice));
+            choice += 1;
+        }
+        if m >= 17
+            && let Some(tx_k) = tx_kernel(&site, bk)
+        {
+            drafts.push(Draft::new(tx_k, reads.clone(), m * n).choice(choice));
+            choice += 1;
+        }
     }
-    let idx = drafts.len();
-    drafts.push(Draft::new(kernel, reads, m * n).choice(idx));
+    drafts.push(Draft::new(kernel, reads, m * n).choice(choice));
     Some(drafts)
 }
 

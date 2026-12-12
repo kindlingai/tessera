@@ -6,7 +6,8 @@ use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::MapStage;
 use tessera_lower::{
-    Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree,
+    Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Tree,
 };
 
 const BLOCK_64X128: (usize, usize, usize) = (64, 128, 64);
@@ -125,19 +126,58 @@ impl Post {
     sizes = self.product.sizes(),
     work = self.product.work(),
     guess = GUESS,
-    accepts = self.product.accepts(input, form),
+    accepts = (self.raw_bf16 && input == 1 && form.name() == "f32")
+        || self.product.accepts(input, form),
     emits = self.product.emits(form),
     needs = needs(),
     order = Order::PerConfig,
     source = source(self),
     launches = launches,
     load = load,
-    load_key = self.product.key_with((self.post, self.tile)),
+    load_key = self.product.key_with((self.post, self.tile, self.raw_bf16)),
 )]
 struct TensorMmMetal {
     product: Product,
     post: Post,
     tile: Tile,
+    raw_bf16: bool,
+}
+
+fn strides_fit(tile: Tile, m: usize, n: usize, k: usize) -> bool {
+    let (bm, bn, _) = tile.block();
+    m >= MIN_ROWS
+        && n >= MIN_N
+        && k >= MIN_K
+        && k.is_multiple_of(8)
+        && i32::try_from(bm.max(bn).saturating_mul(k)).is_ok()
+        && i32::try_from(m.min(bm).saturating_mul(n)).is_ok()
+}
+
+/// Plain Metal 4 BF16 matmul reading raw BF16 draft bytes.
+pub(crate) fn draft_raw(m: usize, n: usize, k: usize, x: Read, w: Read) -> Option<Draft> {
+    let tile = Tile::pick(m, n);
+    if !strides_fit(tile, m, n, k) {
+        return None;
+    }
+    let product = Product {
+        m,
+        n,
+        k,
+        form: BF16_FORM,
+        x_form: F32_FORM,
+        out_form: F32_FORM,
+        other_forms: Vec::new(),
+        after: Default::default(),
+        picked: None,
+        near: None,
+    };
+    let kernel = TensorMmMetal {
+        product,
+        post: Post::None,
+        tile,
+        raw_bf16: true,
+    };
+    Some(Draft::new(kernel, [x, w], m * n))
 }
 
 fn source(k: &TensorMmMetal) -> Source {
@@ -220,23 +260,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    if product.m < MIN_ROWS
-        || product.n < MIN_N
-        || product.k < MIN_K
-        || !product.k.is_multiple_of(8)
-    {
-        return None;
-    }
     let mm = matmul_node(tree, at)?;
-    if tree.compute_at(mm) != Compute::Bf16 {
-        return None;
-    }
     let tile = Tile::pick(product.m, product.n);
-    let (bm, bn, _) = tile.block();
-    // Tensor strides within one tile are 32-bit signed.
-    if i32::try_from(bm.max(bn).saturating_mul(product.k)).is_err()
-        || i32::try_from(product.m.min(bm).saturating_mul(product.n)).is_err()
-    {
+    if tree.compute_at(mm) != Compute::Bf16 || !strides_fit(tile, product.m, product.n, product.k) {
         return None;
     }
     let post = Post::from_product(&product)?;
@@ -246,6 +272,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             product,
             post,
             tile,
+            raw_bf16: false,
         },
         reads,
         outputs,

@@ -403,4 +403,35 @@ MM_TX_PAIR(mxfp8, MM_MXFP8)
 MM_TX_PAIR(q8_0, MM_Q8_0)
 MM_TX_PAIR(int4_g32, MM_INT4_G32)
 MM_TX_PAIR(q4_0, MM_Q4_0)
+
+// Coalesced MXFP8/FP8 to BF16 dequant for large-M prefill.
+template <bool MX>
+static inline void mm_dequant_e4m3(
+    device const uchar *w, device bfloat4 *out, uint count, uint tg_id, uint tid, threadgroup float *lut) {
+    if (tid < 64u) { uint b = tid << 2u; *(threadgroup float4 *)(&lut[b]) = mm_e4m3_4(uchar4(b, b + 1u, b + 2u, b + 3u)); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = tg_id * 2048u + tid;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+        uint gid = base + j * 256u;
+        if constexpr (MX) {
+            uint blk = gid >> 3u, sub = gid & 7u;
+            if (blk >= count) return;
+            device const uchar *b = w + ulong(blk) * 33ull;
+            float sc = as_type<float>(uint(b[0]) << 23u);
+            uchar4 q = uchar4(*(device const packed_uchar4 *)(b + 1u + sub * 4u));
+            out[ulong(blk) * 8ull + sub] = bfloat4(float4(lut[q.x], lut[q.y], lut[q.z], lut[q.w]) * sc);
+        } else {
+            if (gid >= count) return;
+            uchar4 q = uchar4(*(device const packed_uchar4 *)(w + ulong(gid) * 4ull));
+            out[gid] = bfloat4(float4(lut[q.x], lut[q.y], lut[q.z], lut[q.w]));
+        }
+    }
+}
+#define MM_DEQ_ENTRY(NAME, MX) \
+kernel void NAME(device const uchar *w [[buffer(0)]], device bfloat4 *out [[buffer(1)]], \
+    constant uint &cnt [[buffer(2)]], uint tg_id [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { threadgroup float lut[256]; mm_dequant_e4m3<MX>(w, out, cnt, tg_id, tid, lut); }
+MM_DEQ_ENTRY(mm_dequant_mxfp8_bf16, true)
+MM_DEQ_ENTRY(mm_dequant_fp8_bf16, false)
 #endif
