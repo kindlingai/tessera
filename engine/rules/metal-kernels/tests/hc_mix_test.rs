@@ -428,6 +428,31 @@ fn full_mhc_graph(dim: u64, iters: usize) -> Graph {
     m.finish([(Role::Logits, &collapsed), (Role::Logits, &updated)])
 }
 
+/// Lowers `g` at `rows` and verifies the 4 fused mHC steps.
+fn assert_full_mhc_plan(
+    g: &Graph,
+    dev: &Device,
+    rows: u64,
+    want_proj: &str,
+) -> tessera_lower::Plan {
+    let plan = lower(g, 0, &[(Rows, rows)], dev).unwrap();
+    let entries = plan_entries(&plan);
+    assert_eq!(plan.steps.len(), 4, "rows={rows}: extra steps {entries:?}");
+    assert_eq!(entries.len(), 4, "rows={rows}: got {entries:?}");
+    for want in [
+        want_proj,
+        "metal_mhc_pre_mix",
+        "metal_mhc_sinkhorn",
+        "metal_mhc_post_mix",
+    ] {
+        assert!(
+            entries.contains(&want),
+            "rows={rows}: missing {want} in {entries:?}"
+        );
+    }
+    plan
+}
+
 #[test]
 fn mhc_full_fusion_plan() {
     let g = full_mhc_graph(64, 4);
@@ -438,21 +463,7 @@ fn mhc_full_fusion_plan() {
     };
     let dev = Device::guess(&host()).on(plat).pinned(Pins::all(BF16_FORM));
     for (rows, want_proj) in [(1u64, "metal_mhc_rms_proj"), (64u64, "metal_mhc_rms_wide")] {
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        let entries = plan_entries(&plan);
-        assert_eq!(plan.steps.len(), 4, "rows={rows}: extra steps {entries:?}");
-        assert_eq!(entries.len(), 4, "rows={rows}: got {entries:?}");
-        for want in [
-            want_proj,
-            "metal_mhc_pre_mix",
-            "metal_mhc_sinkhorn",
-            "metal_mhc_post_mix",
-        ] {
-            assert!(
-                entries.contains(&want),
-                "rows={rows}: missing {want} in {entries:?}"
-            );
-        }
+        assert_full_mhc_plan(&g, &dev, rows, want_proj);
     }
 }
 
@@ -472,26 +483,12 @@ fn mhc_full_fusion_parity() {
     ];
     let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
     for rows in [1usize, 4, 20, 64] {
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        let entries = plan_entries(&plan);
-        assert_eq!(plan.steps.len(), 4, "rows={rows}: {entries:?}");
-        assert_eq!(entries.len(), 4, "rows={rows}: {entries:?}");
-        let expected_proj = if rows <= 16 {
+        let want_proj = if rows <= 16 {
             "metal_mhc_rms_proj"
         } else {
             "metal_mhc_rms_wide"
         };
-        for want in [
-            expected_proj,
-            "metal_mhc_pre_mix",
-            "metal_mhc_sinkhorn",
-            "metal_mhc_post_mix",
-        ] {
-            assert!(
-                entries.contains(&want),
-                "rows={rows}: missing {want} in {entries:?}"
-            );
-        }
+        let plan = assert_full_mhc_plan(&g, &dev, rows as u64, want_proj);
         let xs = [
             fill_scaled(vec![rows, 4, 64], &mut rng, 0.5),
             fill_scaled(vec![rows, 64], &mut rng, 0.5),
