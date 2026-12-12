@@ -33,23 +33,35 @@ fn check_xxh64_vectors() {
 
 fn check_overlay_dense(dir: &Path) {
     make_overlay_release(dir);
-    assert_eq!(Release::open(dir).manifests(), ["bit225", "qh225"]);
+    assert_eq!(Release::open(dir).manifests(), ["bit225", "ov225"]);
     let base = Release::open(dir).manifest("bit225").unwrap();
-    let healed = Release::open(dir).manifest("qh225").unwrap();
-    let qh_file = dir.join("manifests/exlr8-manifest-qh225.safetensors");
+    let overridden = Release::open(dir).manifest("ov225").unwrap();
+    let ov_file = dir.join("manifests/exlr8-manifest-ov225.safetensors");
     let l0n = "model.layers.0.norm.weight";
-    assert_eq!(healed.floats(l0n).unwrap(), [2.0; 4]);
-    assert_eq!(Offer::packed(&healed, l0n).unwrap(), bf16_bytes(&[2.0; 4]));
+    assert_eq!(overridden.floats(l0n).unwrap(), [2.0; 4]);
     assert_eq!(
-        Offer::packed_rows(&healed, l0n, (1, 2)).unwrap(),
+        Offer::packed(&overridden, l0n).unwrap(),
+        bf16_bytes(&[2.0; 4])
+    );
+    assert_eq!(
+        Offer::packed_rows(&overridden, l0n, (1, 2)).unwrap(),
         bf16_bytes(&[2.0; 2])
     );
-    let loc = healed.raw_location("model.norm.weight").unwrap().unwrap();
-    assert_eq!(loc.path, qh_file);
-    assert_eq!(healed.floats("model.norm.weight").unwrap(), [3.0; 4]);
-    assert_eq!(healed.floats("aux.norm.weight").unwrap(), [9.0, 10.0]);
-    assert_eq!(healed.floats("model.layers.0.tr.suh").unwrap(), [1.0; 128]);
-    assert_eq!(healed.floats("model.layers.0.tr.svh").unwrap(), [4.0; 128]);
+    let loc = overridden
+        .raw_location("model.norm.weight")
+        .unwrap()
+        .unwrap();
+    assert_eq!(loc.path, ov_file);
+    assert_eq!(overridden.floats("model.norm.weight").unwrap(), [3.0; 4]);
+    assert_eq!(overridden.floats("aux.norm.weight").unwrap(), [9.0, 10.0]);
+    assert_eq!(
+        overridden.floats("model.layers.0.tr.suh").unwrap(),
+        [1.0; 128]
+    );
+    assert_eq!(
+        overridden.floats("model.layers.0.tr.svh").unwrap(),
+        [4.0; 128]
+    );
     let scaled = |name: &str, factor: f32| {
         let want: Vec<f32> = base
             .floats(name)
@@ -57,7 +69,7 @@ fn check_overlay_dense(dir: &Path) {
             .into_iter()
             .map(|v| v * factor)
             .collect();
-        let got = healed.floats(name).unwrap();
+        let got = overridden.floats(name).unwrap();
         assert_eq!(got.len(), want.len(), "{name}");
         for (a, b) in got.iter().zip(&want) {
             assert!((a - b).abs() <= 1e-4, "{name}: {a} != {b}");
@@ -66,11 +78,11 @@ fn check_overlay_dense(dir: &Path) {
     };
     let tr_w = scaled("model.layers.0.tr.weight", 4.0);
     let tr = "model.layers.0.tr.weight";
-    let tr_p = healed.packed(tr, None).unwrap();
+    let tr_p = overridden.packed(tr, None).unwrap();
     assert_eq!(trellis::TRELLIS_K2_ROT.unpack_all(&tr_p), tr_w);
-    assert_eq!(healed.packed(tr, Some((0, 128))).unwrap(), tr_p);
+    assert_eq!(overridden.packed(tr, Some((0, 128))).unwrap(), tr_p);
     let q_w = scaled("model.layers.0.q.weight", 3.0);
-    let q_p = healed.packed("model.layers.0.q.weight", None).unwrap();
+    let q_p = overridden.packed("model.layers.0.q.weight", None).unwrap();
     assert_eq!(trellis::TRELLIS_K3_PMCGX_ROT.unpack_all(&q_p), q_w);
     for (short, form) in [
         ("i4", &INT4_G32 as &dyn Form),
@@ -79,8 +91,11 @@ fn check_overlay_dense(dir: &Path) {
     ] {
         let name = format!("model.layers.0.{short}.weight");
         let want = scaled(&name, 2.0);
-        assert_eq!(form.unpack_all(&healed.packed(&name, None).unwrap()), want);
-        let row = healed.packed(&name, Some((1, 1))).unwrap();
+        assert_eq!(
+            form.unpack_all(&overridden.packed(&name, None).unwrap()),
+            want
+        );
+        let row = overridden.packed(&name, Some((1, 1))).unwrap();
         assert_eq!(form.unpack_all(&row), want[want.len() / 2..]);
     }
     for (name, factor) in [
@@ -90,11 +105,11 @@ fn check_overlay_dense(dir: &Path) {
     ] {
         let want_b = bf16_bytes(&scaled(name, factor));
         let half = &want_b[want_b.len() / 2..];
-        assert_eq!(Offer::packed(&healed, name).unwrap(), want_b, "{name}");
-        assert_eq!(Offer::packed_rows(&healed, name, (1, 1)).unwrap(), half);
+        assert_eq!(Offer::packed(&overridden, name).unwrap(), want_b, "{name}");
+        assert_eq!(Offer::packed_rows(&overridden, name, (1, 1)).unwrap(), half);
     }
     // Switching back to a JSON manifest clears overlay overrides.
-    let reset = healed.manifest("bit225").unwrap();
+    let reset = overridden.manifest("bit225").unwrap();
     assert_eq!(reset.floats("model.norm.weight").unwrap(), [1.0; 4]);
     assert_eq!(reset.floats(l0n).unwrap(), [1.0; 4]);
 }
@@ -176,9 +191,9 @@ fn check_overlay_remote(dir: &Path) {
     write_manifest(dir, "rdup", "{}");
     write_overlay(dir, "rdup", &EMPTY, &[]);
     let (base, server) = serve(dir.to_path_buf());
-    let qh = Release::from_url(&base).manifest("qh225").unwrap();
-    assert_eq!(qh.floats("model.norm.weight").unwrap(), [3.0; 4]);
-    assert_eq!(qh.floats("model.layers.0.tr.suh").unwrap(), [1.0; 128]);
+    let ov = Release::from_url(&base).manifest("ov225").unwrap();
+    assert_eq!(ov.floats("model.norm.weight").unwrap(), [3.0; 4]);
+    assert_eq!(ov.floats("model.layers.0.tr.suh").unwrap(), [1.0; 128]);
     let big = Release::from_url(&base).manifest("big").unwrap();
     assert_eq!(big.floats("model.norm.weight").unwrap(), [4.0; 4]);
     let dup = Release::from_url(&base).manifest("rdup").err().unwrap();
@@ -252,20 +267,20 @@ fn serve_faulty_remote(
 fn check_remote_range_faults(dir: &Path) {
     use RemoteFault as F;
     let cases = [
-        ("qh225", true, F::WrongSpan, "wrong Content-Range"),
-        ("qh225", true, F::MissingRange, "missing Content-Range"),
-        ("qh225", true, F::OverLength, "Content-Length"),
-        ("qh225", true, F::OverStream, "oversized byte range"),
+        ("ov225", true, F::WrongSpan, "wrong Content-Range"),
+        ("ov225", true, F::MissingRange, "missing Content-Range"),
+        ("ov225", true, F::OverLength, "Content-Length"),
+        ("ov225", true, F::OverStream, "oversized byte range"),
         ("big", false, F::ShortContinuation, "short byte range"),
         ("big", false, F::ContinuationOob, "lies outside the file"),
-        ("qh225", false, F::HugeKnownTotal, "header in 64 bytes"),
-        ("qh225", false, F::HugeUnknownTotal, "header too large"),
+        ("ov225", false, F::HugeKnownTotal, "header in 64 bytes"),
+        ("ov225", false, F::HugeUnknownTotal, "header too large"),
     ];
     for (name, read, fault, want) in cases {
         let (base, srv) = serve_faulty_remote(dir.to_path_buf(), fault);
         let err = if read {
-            let qh = Release::from_url(&base).manifest(name).unwrap();
-            qh.floats("model.norm.weight").unwrap_err().to_string()
+            let ov = Release::from_url(&base).manifest(name).unwrap();
+            ov.floats("model.norm.weight").unwrap_err().to_string()
         } else {
             let Err(e) = Release::from_url(&base).manifest(name) else {
                 panic!("{fault:?}");
@@ -280,7 +295,7 @@ fn check_remote_range_faults(dir: &Path) {
 
 fn check_overlay_bad(dir: &Path) {
     let valid_json =
-        r#"{"format":"exlr8-v4-manifest","name":"qh","set_id":"s1","dense":{"0":{"q":3}}}"#;
+        r#"{"format":"exlr8-v4-manifest","name":"ov","set_id":"s1","dense":{"0":{"q":3}}}"#;
     let ok_meta = [("format", "exlr8-v4-manifest"), ("manifest", valid_json)];
     let check_err = |name: &str, meta: &[(&str, &str)], tensors: &[Tensor], want: &str| {
         write_overlay(dir, name, meta, tensors);
@@ -383,8 +398,8 @@ fn check_corrupt_base(dir: &Path) {
         "embed_tokens.fp8",
     );
     // Sparse header-only inspection (manifest + slices) stays valid.
-    let healed = Release::open(&d1).manifest("qh225").unwrap();
-    assert!(!healed.slices().is_empty());
+    let overridden = Release::open(&d1).manifest("ov225").unwrap();
+    assert!(!overridden.slices().is_empty());
     // Every read on a corrupted overridden matrix must fail.
     for name in [
         "model.layers.0.tr.suh",
@@ -394,12 +409,12 @@ fn check_corrupt_base(dir: &Path) {
         "model.layers.0.i4.weight",
         "model.embed_tokens.weight",
     ] {
-        let err = healed.floats(name).unwrap_err();
+        let err = overridden.floats(name).unwrap_err();
         assert!(err.to_string().contains("base checksum"), "{name}: {err}");
         if name.ends_with("suh") || name.ends_with("svh") {
             continue;
         }
-        let err = Offer::packed(&healed, name).unwrap_err();
+        let err = Offer::packed(&overridden, name).unwrap_err();
         assert!(err.to_string().contains("base checksum"), "{name}: {err}");
     }
     // Missing base checksum on an overridden matrix must fail too.
@@ -411,8 +426,8 @@ fn check_corrupt_base(dir: &Path) {
     ];
     write(&d2.join("dense/exlr8-vocab.safetensors"), &v2);
     let o2 = [f32t("vocab.embed_tokens.scale", &[2.0, 4.0])];
-    write_overlay(&d2, "qh", &EMPTY, &o2);
-    let r2 = Release::open(&d2).manifest("qh").unwrap();
+    write_overlay(&d2, "ov", &EMPTY, &o2);
+    let r2 = Release::open(&d2).manifest("ov").unwrap();
     let err = r2.floats("model.embed_tokens.weight").unwrap_err();
     assert!(err.to_string().contains("missing base checksum"), "{err}");
     // Multi-block matrix catches block 1 corruption on row 0.
@@ -428,8 +443,8 @@ fn check_corrupt_base(dir: &Path) {
     ];
     write(&d3.join("dense/exlr8-vocab.safetensors"), &v3);
     let o3 = [f32t("vocab.embed_tokens.scale", &vec![2.0; rows])];
-    write_overlay(&d3, "qh", &EMPTY, &o3);
-    let r3 = Release::open(&d3).manifest("qh").unwrap();
+    write_overlay(&d3, "ov", &EMPTY, &o3);
+    let r3 = Release::open(&d3).manifest("ov").unwrap();
     let err = Offer::packed_rows(&r3, "model.embed_tokens.weight", (0, 1)).unwrap_err();
     assert!(err.to_string().contains("block 1: base checksum"), "{err}");
 }
@@ -456,8 +471,8 @@ fn check_malformed_record(dir: &Path) {
             f16t("tr.suh", &[128], &[0.5; 128]),
         ];
         write(&sub.join("dense/exlr8-dense-000.safetensors"), &dn);
-        write_overlay(&sub, "qh", &EMPTY, &ov);
-        let err = Release::open(&sub).manifest("qh").err().expect(tag);
+        write_overlay(&sub, "ov", &EMPTY, &ov);
+        let err = Release::open(&sub).manifest("ov").err().expect(tag);
         assert!(err.to_string().contains(want), "{tag}: {err}");
     }
 }
@@ -731,12 +746,12 @@ fn check_dense_overrides(dir: &Path) {
             assert_eq!(fl(&r.manifest("base").unwrap(), vn), [1.0; 4]);
         }
     }
-    let qh_j = r#"{"format":"exlr8-v4-manifest","name":"qh_mx","dense":["mxfp8"],"layers":{}}"#;
-    let qm = [("format", "exlr8-v4-manifest"), ("manifest", qh_j)];
+    let ov_j = r#"{"format":"exlr8-v4-manifest","name":"ov_mx","dense":["mxfp8"],"layers":{}}"#;
+    let om = [("format", "exlr8-v4-manifest"), ("manifest", ov_j)];
     let l0t = [bf16t("dense.L000.norm.weight", &[9.0; 4])];
-    write_overlay(dir, "qh_mx", &qm, &l0t);
-    let qh = Release::open(dir).manifest("qh_mx").unwrap();
-    assert_eq!([fl(&qh, l0n)[0], fl(&qh, p0)[0]], [9.0, 2.5]);
+    write_overlay(dir, "ov_mx", &om, &l0t);
+    let ov = Release::open(dir).manifest("ov_mx").unwrap();
+    assert_eq!([fl(&ov, l0n)[0], fl(&ov, p0)[0]], [9.0, 2.5]);
     std::fs::create_dir_all(dir.join("dense/empty_opt")).unwrap();
     for (n, d) in [
         ("missing", r#"["no_such"]"#),

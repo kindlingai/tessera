@@ -380,7 +380,7 @@ fn check_missing_codes(dir: &Path) {
 fn check_overlay_experts(dir: &Path) {
     write_dense_stubs(dir, 2);
     write_layer(dir, 1, &[2, 3, 4], ".mul1");
-    let mjson = r#"{"format": "exlr8-v4-manifest", "name": "qh", "layers": {"1": {"gate": [[3, 3], [2, 2]], "up": [[4, 4], [4, 4]], "down": [3, 2], "shared": {"gate": [4, 4], "up": [4, 4], "down": 4}}}}"#;
+    let mjson = r#"{"format": "exlr8-v4-manifest", "name": "ov", "layers": {"1": {"gate": [[3, 3], [2, 2]], "up": [[4, 4], [4, 4]], "down": [3, 2], "shared": {"gate": [4, 4], "up": [4, 4], "down": 4}}}}"#;
     let meta = [("format", "exlr8-v4-manifest"), ("manifest", mjson)];
     let path = |n: &str| dir.join(format!("manifests/exlr8-manifest-{n}.safetensors"));
     let ovs = [
@@ -392,8 +392,8 @@ fn check_overlay_experts(dir: &Path) {
         f16t("experts.L001.shared.k4.gate.su_block", &[1, 1], &[17.0]),
         f16t("experts.L001.shared.k4.gate.svh", &[1, 128], &[19.0; 128]),
     ];
-    write_meta(&path("qh"), &meta, &ovs);
-    let r = Release::open(dir).manifest("qh").unwrap();
+    write_meta(&path("ov"), &meta, &ovs);
+    let r = Release::open(dir).manifest("ov").unwrap();
     let at = "model.layers.1.mlp.";
     let read = |s: &str| r.floats(&format!("{at}{s}")).unwrap();
     let checks = [
@@ -409,7 +409,7 @@ fn check_overlay_experts(dir: &Path) {
     let s_suh = read("shared_experts.gate_proj.suh");
     assert_eq!((s_suh[0], s_suh[1]), (-17.0, 17.0));
     assert_eq!(read("shared_experts.gate_proj.svh")[0], 19.0);
-    // Shared rotated packed bytes carry the healed suh and svh.
+    // Shared rotated packed bytes carry the overridden suh and svh.
     let s_gate = format!("{at}shared_experts.gate_proj.weight");
     let packed = r.packed(&s_gate, None).unwrap();
     let form = trellis::turned_for(4, trellis::Codebook::Mul1).unwrap();
@@ -443,17 +443,17 @@ fn check_overlay_experts(dir: &Path) {
     std::fs::write(&k3_path, &k3_bytes).unwrap();
     let su = format!("{at}experts.gate.su");
     let gate = format!("{at}experts.gate.weight");
-    let ok_mixed = Release::open(dir).manifest("qh").unwrap();
+    let ok_mixed = Release::open(dir).manifest("ov").unwrap();
     assert!(ok_mixed.floats(&su).is_ok() && ok_mixed.packed(&gate, None).is_ok());
-    // Corrupted selected base codes fail before serving healed vectors.
+    // Corrupted selected base codes fail before serving overridden vectors.
     let has_ck = |e: crate::Error| assert!(e.to_string().contains("base checksum"), "{e}");
     flip_tensor_byte(&k3_path, "trellis.gate.mul1");
-    let bad_routed = Release::open(dir).manifest("qh").unwrap();
+    let bad_routed = Release::open(dir).manifest("ov").unwrap();
     has_ck(bad_routed.floats(&su).unwrap_err());
     has_ck(bad_routed.packed(&gate, None).unwrap_err());
     let k4_path = dir.join("experts/exlr8-layer-001.k4.safetensors");
     flip_tensor_byte(&k4_path, "shared.trellis.gate.mul1");
-    let bad_shared = Release::open(dir).manifest("qh").unwrap();
+    let bad_shared = Release::open(dir).manifest("ov").unwrap();
     let s_suh = format!("{at}shared_experts.gate_proj.suh");
     has_ck(bad_shared.floats(&s_suh).unwrap_err());
     has_ck(bad_shared.packed(&s_gate, None).unwrap_err());
