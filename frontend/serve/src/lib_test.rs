@@ -248,7 +248,7 @@ fn words() -> Generate {
 /// Serves `served` on `engine` in the loop draft servers use.
 fn serving(load: &Load, engine: &mut Engine, served: Served, stop: &AtomicBool) -> String {
     let mut batch = Plain(Batch::new(engine, Box::new(Fair)), stop);
-    drive_batch(load, &mut batch, served).unwrap_err()
+    drive_batch(load, &mut batch, served, None, |_, _| {}).unwrap_err()
 }
 
 /// A `--tune` host engine at `shape`, its load and slot.
@@ -333,12 +333,11 @@ fn drain_on_apply(tuner: &Tuner) {
 #[test]
 fn spec_measures() {
     spec_load(&[], None, |load, engine, at, slot| {
-        let (live, tuner) =
-            Served::tuned(load, words(), engine, Some(at), true, ReloadMode::SpecFull);
+        let (live, tuner) = Served::new(load, words(), engine, Some(at), true, FULL);
         let body = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
         assert!(live.tune.unwrap().apply(body).is_ok());
         drain_on_apply(&tuner.unwrap());
-        let served = Served::new(load, words(), engine, Some(at), true);
+        let served = Served::new(load, words(), engine, Some(at), true, None).0;
         let stop = AtomicBool::new(false);
         let (ended, (got, refused)) = std::thread::scope(|s| {
             let asked = s.spawn(|| ask(slot, &stop));
@@ -356,13 +355,12 @@ fn spec_measures() {
 fn spec_schema() {
     let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
     spec_load(&["batch:rows=2"], peers, |load, engine, at, _| {
-        let (fixed, live) =
-            Served::tuned(load, words(), engine, Some(at), true, ReloadMode::SpecFull);
+        let (fixed, live) = Served::new(load, words(), engine, Some(at), true, FULL);
         assert!(live.is_none());
         let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
         assert!(refused.contains("cannot reload"), "{refused}");
         let mut schema = |batched| {
-            let served = Served::new(load, words(), engine, Some(at), batched);
+            let served = Served::new(load, words(), engine, Some(at), batched, None).0;
             served.tune.unwrap().schema()
         };
         let (one, many) = (schema(false), schema(true));
@@ -387,6 +385,8 @@ fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, 
         .generate(vec![1], Params::default(), Box::new(|_| true));
     (got, refused)
 }
+
+const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
 
 const INFO: Info = Info {
     name: String::new(),

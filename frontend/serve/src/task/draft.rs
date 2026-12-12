@@ -279,10 +279,7 @@ pub(super) fn serving(
     let graph = (load.on("--tune") && !load.options.ranks.follows()).then(|| target.graph.clone());
     let generate = front(load, mode, engine, target, s)?;
     let at = graph.as_ref().map(|g| (g, recipe));
-    Ok(match reload {
-        Some(m) => Served::tuned(load, generate, engine, at, batched, m),
-        None => (Served::new(load, generate, engine, at, batched), None),
-    })
+    Ok(Served::new(load, generate, engine, at, batched, reload))
 }
 
 /// Transport, optional sum grid, and link speed for a drafter.
@@ -419,17 +416,8 @@ pub(super) use impl_spec_batch;
 
 impl_spec_batch!(BatchDFlash<'_>);
 
-/// Runs rank 0's job loop or follower loop on `batch`.
-pub(crate) fn drive_batch(
-    load: &Load,
-    batch: &mut impl SpecBatch,
-    served: Served,
-) -> Result<(), String> {
-    drive_live(load, batch, served, None, |_, _| {})
-}
-
-/// Runs `batch`, invoking `on_live` on each live knob swap.
-fn drive_live<B: SpecBatch>(
+/// Runs `batch` on any rank. `on_live` applies live knobs.
+pub(crate) fn drive_batch<B: SpecBatch>(
     load: &Load,
     batch: &mut B,
     served: Served,
@@ -564,8 +552,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         "{dev}: loaded target + dflash (block {block}, slots {slt}) in {sec:.1} s"
     );
     let kv_on = attach_kv(o, &settings, &mut engine)?;
-    let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
-    let own = shape.rank_thresholds().0;
+    let own = own_rows(&recipe, &settings);
     let max_rows = warm_spec_cap(o, &engine, draft_k, own).max(tree_budget.min(own));
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
@@ -597,7 +584,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         if load.on("--reuse-prefix") || kv_on {
             batch.reuse();
         }
-        drive_live(load, &mut batch, served, tuner.as_deref(), |b, r| {
+        drive_batch(load, &mut batch, served, tuner.as_deref(), |b, r| {
             b.apply_knobs(&r.shape, o.max_batch_rows);
         })?;
     } else {
@@ -619,6 +606,12 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     }
     let _ = engine.dismiss();
     Ok(())
+}
+
+/// Rows the target runs on one rank under `recipe`.
+pub(super) fn own_rows(recipe: &Recipe, settings: &Settings) -> usize {
+    let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
+    shape.rank_thresholds().0
 }
 
 fn apply_live(tuner: Option<&Tuner>, recipe: &Recipe, apply: impl FnOnce()) {

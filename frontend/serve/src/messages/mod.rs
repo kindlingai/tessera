@@ -12,8 +12,7 @@ use std::sync::mpsc;
 use tessera_chat::{
     FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
 };
-use tessera_engine::Sampling;
-use tessera_tasks::api::{Finish, Params, Refused, SamplingDefaults, Step, watch};
+use tessera_tasks::api::{Finish, Params, Refused, Step, watch};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -79,7 +78,6 @@ enum ResultText {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ImageSource {
     Base64 {
-        #[serde(default)]
         media_type: Option<String>,
         data: String,
     },
@@ -109,7 +107,6 @@ enum Block {
     },
     ToolResult {
         tool_use_id: String,
-        #[serde(default)]
         content: Option<ResultText>,
     },
 }
@@ -130,9 +127,7 @@ struct Turn {
 #[derive(Deserialize)]
 struct ToolDef {
     name: String,
-    #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
     input_schema: Option<Value>,
 }
 
@@ -148,10 +143,7 @@ enum Choice {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Think {
-    Enabled {
-        #[serde(default)]
-        budget_tokens: Option<u32>,
-    },
+    Enabled { budget_tokens: Option<u32> },
     Adaptive,
     Disabled,
 }
@@ -164,27 +156,17 @@ struct OutputConfig {
 
 #[derive(Deserialize)]
 struct Input {
-    #[serde(default)]
     model: Option<String>,
     max_tokens: usize,
     messages: Vec<Turn>,
-    #[serde(default)]
     system: Option<System>,
-    #[serde(default)]
     tools: Option<Vec<ToolDef>>,
-    #[serde(default)]
     tool_choice: Option<Choice>,
-    #[serde(default)]
     thinking: Option<Think>,
-    #[serde(default)]
     output_config: Option<OutputConfig>,
-    #[serde(default)]
     temperature: Option<f32>,
-    #[serde(default)]
     think_temperature: Option<f32>,
-    #[serde(default)]
     top_p: Option<f32>,
-    #[serde(default)]
     top_k: Option<i64>,
     #[serde(default)]
     stop_sequences: Vec<String>,
@@ -360,20 +342,6 @@ fn tool_schemas(tools: Option<Vec<ToolDef>>, choice: Option<&Choice>) -> Result<
     Ok(out)
 }
 
-/// Validates Anthropic sampling knobs. `model` fills unset ones.
-fn sampling(input: &Input, model: &SamplingDefaults) -> Result<Sampling, Fail> {
-    model
-        .resolve(
-            input.temperature,
-            input.think_temperature,
-            input.top_p,
-            input.top_k,
-            None,
-            None,
-        )
-        .map_err(|(msg, _)| Fail::bad(msg))
-}
-
 /// Maps engine finish state to Anthropic `stop_reason`.
 fn stop_reason(finish: Finish, called: bool) -> &'static str {
     match (finish, called) {
@@ -451,7 +419,17 @@ fn start(model: &Model, body: &[u8]) -> Result<Started, Fail> {
         .and_then(|c| c.effort.as_deref());
     let (think, effort) =
         tessera_chat::choose_effort(think, asked_effort, model.default_effort.as_deref());
-    let sampling = sampling(&input, &model.default_sampling)?;
+    let sampling = model
+        .default_sampling
+        .resolve(
+            input.temperature,
+            input.think_temperature,
+            input.top_p,
+            input.top_k,
+            None,
+            None,
+        )
+        .map_err(|(msg, _)| Fail::bad(msg))?;
     let (msgs, images) = convert(input.system, input.messages)?;
     let options = RenderOptions {
         think,

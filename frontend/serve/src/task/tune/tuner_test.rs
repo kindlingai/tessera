@@ -19,7 +19,7 @@ use tessera_tasks::api::{Generator, Params, Sink};
 
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
-    tuned_slot().0
+    tuned(ReloadMode::Full).0
 }
 
 /// Host toy engine, graph, and a recipe barring `k`.
@@ -38,12 +38,8 @@ fn toy() -> (Engine, Graph, Recipe) {
     (engine, g, recipe)
 }
 
-/// The same, with the tuner. The running recipe bars `k`.
-fn tuned_slot() -> (Slot, Arc<Tuner>) {
-    tuned_mode(ReloadMode::Full)
-}
-
-fn tuned_mode(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
+/// The tuner under `mode`, too. Its recipe bars `k`.
+fn tuned(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
     let (engine, g, recipe) = toy();
     let asker = Turns::new(RULES).seat("m", 0, 0).asker();
     let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
@@ -224,7 +220,7 @@ fn values_resolve() {
 
 #[test]
 fn apply_keeps_fields() {
-    let (slot, tuner) = tuned_slot();
+    let (slot, tuner) = tuned(ReloadMode::Full);
     let ask = json!({"recipe": {"shape": [["attn_res:warps", 4]]}});
     let (status, body) = json(&slot, "/tune/apply", Some(ask.clone()));
     assert_eq!((status, &body["applying"]), (200, &json!(true)));
@@ -377,7 +373,7 @@ fn reopen_shapes() {
 
 #[test]
 fn live_spec_apply() {
-    let (slot, tuner) = tuned_mode(ReloadMode::SpecOnly);
+    let (slot, tuner) = tuned(ReloadMode::SpecOnly);
     let body = json!({"recipe": {"shape": [["spec:suffix_max", 64]]}});
     let (st, res) = json(&slot, "/tune/apply", Some(body));
     assert!(st == 200 && res["applying"] == true && res["live"] == true);

@@ -24,12 +24,9 @@ fn messages_whole_and_errors() {
     );
     let mock = Arc::new(MockGenerator::default());
     let slot = loaded(&mock, true);
-    let req = json!({
-        "model": "m",
-        "max_tokens": 2,
+    let req = json!({"model": "m", "max_tokens": 2,
         "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
-        "messages": [{"role": "user", "content": [{"type": "text", "text": "h"}]}]
-    });
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "h"}]}]});
     let (status, res) = json(&slot, "/v1/messages", Some(req));
     assert_eq!(
         (status, res["type"].as_str(), res["stop_reason"].as_str()),
@@ -66,14 +63,10 @@ fn messages_tools_and_stream() {
         "<call:go>{\"x\":1}</call>",
     ]));
     let slot = loaded_with(&mock, true, Some(tool_parser()));
-    let body = json!({
-        "model": "m",
-        "max_tokens": 2,
+    let body = json!({"model": "m", "max_tokens": 2, "thinking": {"type": "enabled"},
         "tools": [{"name": "go", "input_schema": {"type": "object"}}],
         "tool_choice": {"type": "tool", "name": "go"},
-        "thinking": {"type": "enabled"},
-        "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]
-    });
+        "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]});
     let (status, whole) = json(&slot, "/v1/messages", Some(body.clone()));
     assert_eq!(
         (status, whole["stop_reason"].as_str()),
@@ -116,13 +109,9 @@ fn messages_stream_tool_deltas() {
         "</arg_value><arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>",
     ]));
     let slot = loaded_with(&mock, true, Some(tags_parser(false)));
-    let body = json!({
-        "model": "m",
-        "max_tokens": 2,
-        "stream": true,
+    let body = json!({"model": "m", "max_tokens": 2, "stream": true,
         "tools": [{"name": "save", "input_schema": {"type": "object"}}],
-        "messages": [{"role": "user", "content": "go"}]
-    });
+        "messages": [{"role": "user", "content": "go"}]});
     let (status, sse) = call(&slot, "/v1/messages", Some(body));
     assert_eq!(status, 200);
     let mut partial = String::new();
@@ -176,10 +165,7 @@ fn glm53_vision_messages() {
     let slot = glm53v(&["TESSERA 60000 ", "and blue."], None);
     let read = json!([{"type": "text", "text": "TESSERA 60000 and blue."}]);
     // Default multimodal request emits text blocks on whole and SSE.
-    let img_req = json!({
-        "model": "m",
-        "max_tokens": 32,
-        "messages": [{"role": "user", "content": [
+    let img_req = json!({"model": "m", "max_tokens": 32, "messages": [{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}},
             {"type": "text", "text": "Read the bottom text."}
         ]}]
@@ -208,11 +194,8 @@ fn glm53_vision_messages() {
     );
     // Text-only GLM-5.3 still emits thinking + text when </think> is present.
     let text_gen = glm53v(&["plan", "</think>answer"], None);
-    let text_req = json!({
-        "model": "m",
-        "max_tokens": 32,
-        "messages": [{"role": "user", "content": "hi"}]
-    });
+    let text_req = json!({"model": "m", "max_tokens": 32,
+        "messages": [{"role": "user", "content": "hi"}]});
     let (t_status, t_whole) = json(&text_gen, "/v1/messages", Some(text_req));
     assert_eq!(t_status, 200);
     assert_eq!(

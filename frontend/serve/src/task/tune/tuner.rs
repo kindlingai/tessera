@@ -23,10 +23,8 @@ struct Ask {
     /// Recipe fields to replace in the running recipe.
     recipe: serde_json::Map<String, Value>,
     /// Decode rows to lower. One by default.
-    #[serde(default)]
     rows: Option<Rows>,
     /// Prefill rows to lower. One step's chunk by default.
-    #[serde(default)]
     prefill_rows: Option<usize>,
 }
 
@@ -53,7 +51,6 @@ pub(super) struct Measure {
     #[serde(default = "one")]
     streams: usize,
     /// Text each stream cycles through. Periodic text can repeat prompts.
-    #[serde(default)]
     text: Option<String>,
 }
 

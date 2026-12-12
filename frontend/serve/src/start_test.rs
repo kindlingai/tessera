@@ -190,10 +190,8 @@ fn stopped_worker_errors() {
     assert!(failed, "{sse}");
     let (_, sse) = stream(&dropped, "/v1/messages", msg);
     assert!(sse.contains("\"type\":\"api_error\""), "{sse}");
-    let decide = json!({
-        "state": "x",
-        "questions": {"c": {"type": "choice", "criteria": {"a": null, "b": null}}}
-    });
+    let decide = json!({"state": "x",
+        "questions": {"c": {"type": "choice", "criteria": {"a": null, "b": null}}}});
     assert_eq!(json(&dropped, "/v1/systemone", Some(decide)).0, 500);
 }
 
