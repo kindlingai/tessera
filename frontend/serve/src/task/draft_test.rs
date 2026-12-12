@@ -56,3 +56,45 @@ fn mtp_recipe_paged() {
     o.kv_stores.push("ram:,size=1M".into());
     assert!(d(&o).kept.page().is_some());
 }
+
+#[test]
+fn retune_target_paths() {
+    use super::{draft::retune_target, intake::Waker, tune::Asked, tune::ReloadMode, tune::Tuner};
+    use tessera_engine::{Engine, Norm, Recipe, turns::Turns};
+    use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
+    use tessera_tasks::api::Tune;
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
+    let o = crate::start::Options::default();
+    let (s, mut cur) = (tessera_engine::testing::host_settings(), Recipe::default());
+    cur.shape.set("spec:tree_budget", 8).unwrap();
+    let mut eng = Engine::open(g.clone(), 16, &cur, &s).unwrap();
+    let ask = Turns::new(crate::mocks::RULES).seat("m", 0, 0).asker();
+    let t = Tuner::new("m", &eng, &g, 4, &cur, (Waker::Seat(ask), None))
+        .reload_mode(ReloadMode::Retune);
+    let call = |e: &mut Engine, c: &mut Recipe, a| retune_target((&o, &s), (e, c), a, &t, (4, 8));
+    let ok = br#"{"recipe":{"shape":[["spec:tree_budget",8],["attn_res:warps",4]]}}"#;
+    assert_eq!(t.apply(ok).unwrap()["live"], false);
+    call(&mut eng, &mut cur, t.take().unwrap()).unwrap();
+    let r = t.recipe();
+    assert_eq!((r["loads"].as_u64(), r["error"].is_null()), (Some(1), true));
+    assert_eq!(eng.knob("attn_res", "warps", 1), Some(4));
+    let kr = br#"{"recipe":{"kept_rows":8}}"#;
+    assert_eq!(t.apply(kr).unwrap()["live"], false);
+    call(&mut eng, &mut cur, t.take().unwrap()).unwrap();
+    assert!(
+        t.recipe()["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("full reload")
+    );
+    assert!(cur.kept_rows.is_none() && cur.shape.get("attn_res", "warps") == Some(4));
+    let mut bad = cur.clone();
+    (bad.favor, bad.require_favored) = (Some("no_such_rule".into()), true);
+    let a = Asked {
+        recipe: bad,
+        ask: vec![],
+        live: false,
+    };
+    let err = call(&mut eng, &mut cur, a).unwrap_err();
+    assert_eq!(t.recipe()["error"].as_str(), Some(err.as_str()));
+}

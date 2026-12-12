@@ -208,7 +208,7 @@ pub(crate) enum ReloadMode {
     #[default]
     Full,
     SpecFull,
-    SpecOnly,
+    Retune,
 }
 
 /// The apply stage and the last reload, under one lock.
@@ -877,8 +877,8 @@ impl Tune for Tuner {
             self.asker.asked();
             return Ok(json!({"applying": true, "live": true}));
         }
-        if self.mode == ReloadMode::SpecOnly {
-            return Err("only live spec knobs reload: restart with the recipe".into());
+        if self.mode == ReloadMode::Retune && boot_spec_changed(&current, &recipe) {
+            return Err("boot-only spec knobs cannot reload: restart with the recipe".into());
         }
         // A recipe that does not lower never reaches the engine.
         let lowered = self.lowered(&recipe, &lowers)?;
@@ -893,11 +893,27 @@ impl Tune for Tuner {
     }
 }
 
+fn spec_knob(spot: &str) -> Option<&str> {
+    let (kernel, rest) = spot.split_once(':')?;
+    (kernel == "spec").then(|| rest.split_once(',').map_or(rest, |(n, _)| n))
+}
+
 fn is_live_entry(spot: &str) -> bool {
-    let Some((kernel, rest)) = spot.split_once(':') else {
-        return false;
-    };
-    kernel == "spec" && tessera_engine::is_live_spec(rest.split_once(',').map_or(rest, |(n, _)| n))
+    spec_knob(spot).is_some_and(tessera_engine::is_live_spec)
+}
+
+fn is_boot_spec_entry(spot: &str) -> bool {
+    spec_knob(spot).is_some_and(|n| !tessera_engine::is_live_spec(n))
+}
+
+/// Whether `now` and `next` differ on any non-live `spec` knob.
+fn boot_spec_changed(now: &Recipe, next: &Recipe) -> bool {
+    let keep = |e: &(String, u64)| is_boot_spec_entry(&e.0);
+    let (na, nb) = (
+        Vec::<(String, u64)>::from(now.shape.clone()),
+        Vec::<(String, u64)>::from(next.shape.clone()),
+    );
+    !na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
 }
 
 /// Whether `now` and `next` differ only on live `spec` knobs.
