@@ -63,8 +63,6 @@ pub struct DFlash {
     pub pins: Pins,
     pub ple: Option<PleConfig>,
     pub block: usize,
-    /// Draft tokens predicted per block (`block` or `block - 1`).
-    pub draft_k: usize,
     pub context: usize,
     pub mask_token: u32,
     pub causal: bool,
@@ -970,7 +968,6 @@ pub fn load(
         pins: draft_pins,
         ple,
         block: config.block_size as usize,
-        draft_k: config.draft_len() as usize,
         context: draft_ctx as usize,
         mask_token: config.mask_token,
         causal: config.causal,
