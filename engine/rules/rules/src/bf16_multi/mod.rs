@@ -12,6 +12,7 @@ use tessera_lower::{
 const SRC: &str = include_str!("multi.cu");
 const MAX_OUTS: usize = 6;
 const MAX_ROWS: usize = 8;
+const MAX_NARROW_ROWS: usize = 16;
 
 tessera_device::device_module!(
     cuda_text,
@@ -394,7 +395,7 @@ fn match_site(tree: &Tree, at: T, want_x: Option<T>) -> Option<Site> {
         || k == 0
         || !k.is_multiple_of(8)
         || rows == 0
-        || rows > MAX_ROWS
+        || rows > MAX_NARROW_ROWS
         || tree.elements(x) != rows * k
         || tree.elements(at) != rows * n
     {
@@ -606,6 +607,9 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         let u2 = rows > 1 && rows <= max_u && k > 2 * step;
         (narrow, w, t.min_blocks(), false, usize::MAX, None, u2)
     };
+    if rows > MAX_ROWS && (!narrow || group.len() < 2) {
+        return None;
+    }
     if rows == 1 && !narrow && !k.is_multiple_of(256) {
         return None;
     }
