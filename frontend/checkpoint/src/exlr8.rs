@@ -686,9 +686,14 @@ impl Release {
 }
 
 impl Release {
-    /// A routed layer and expert name.
+    /// Routed expert. Uncoded shared experts stay in `dense/`.
     fn expert<'a>(&self, name: &'a str) -> Option<(usize, &'a str)> {
-        experts::split(name, self.expert_prefix()?)
+        let (layer, local) = experts::split(name, self.expert_prefix()?)?;
+        let coded = !local.starts_with("shared_experts.")
+            || self
+                .with(&experts::index_file(layer), |f| Ok(experts::has_shared(f)))
+                .unwrap_or(false);
+        coded.then_some((layer, local))
     }
 
     /// The `dense/` file holding `name`, and its stored name.

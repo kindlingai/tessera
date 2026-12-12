@@ -528,6 +528,19 @@ pub(crate) fn check_shared_layout_diagnostics(dir: &Path) {
     let rs = ro_rel.slices();
     assert!(ro_rel.notes().is_empty() && rs.iter().any(|s| s.name.ends_with("experts.up.weight")));
     assert!(rs.iter().all(|s| !s.name.contains("shared_experts.")));
+    // Uncoded shared experts read from `dense/`.
+    let up = "mlp.shared_experts.up_proj.weight";
+    let up_data = floats(&[0.5, -1.5]);
+    write(
+        &ro.join("dense/exlr8-dense-001.safetensors"),
+        &[
+            ("norm.weight", "F32", vec![1], floats(&[1.0])),
+            (up, "F32", vec![2], up_data),
+        ],
+    );
+    let ro_rel = Release::open(&ro).width(2);
+    let up = format!("model.layers.1.{up}");
+    assert_eq!(ro_rel.floats(&up).unwrap(), [0.5, -1.5]);
     let (part, b1, z1) = (
         dir.join("partial_side"),
         halves(&[1.0]),
