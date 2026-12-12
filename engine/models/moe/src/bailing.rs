@@ -127,6 +127,7 @@ impl Config {
             index: None,
             eps: k.read(&at, EPS),
             multimodal: false,
+            tree_verify: false,
         };
         let every: u64 = k.read(&at, "layer_group_size");
         let routed: Vec<f32> = k.read(&at, "expert_swiglu_limit_list");
@@ -171,6 +172,7 @@ impl Config {
                 index: None,
                 eps: 1e-6,
                 multimodal: false,
+                tree_verify: false,
             },
             layers: schedule(72, 8),
             conv_window: 4,

@@ -841,17 +841,21 @@ pub(crate) fn gated_attention(
     slots: Option<&Tensor>,
 ) -> Tensor {
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
-    let step = slots.map(|s| {
-        let kv = m.kept(kv_ty.clone());
-        (s, vec![Cache { kv, index: None }])
+    let caches = slots.map(|_| {
+        vec![Cache {
+            kv: m.kept(kv_ty.clone()),
+            index: None,
+        }]
     });
     let pass = Pass {
         m,
         c,
         positions,
+        rope_positions: positions,
+        tree_meta: None,
         ple: None,
         visual: None,
-        step,
+        step: slots.zip(caches.as_deref()),
         calib: CalibTaps::default(),
     };
     pass.mla(0, attn, h, Keys::All, Some(gate)).0
