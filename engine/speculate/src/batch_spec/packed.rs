@@ -128,7 +128,7 @@ impl BatchMtp<'_> {
             let (n, end) = (seq.request.tokens.len(), pos0 + s.len);
             // A last chunk's final row waits for its anchor.
             let fed = s.len - usize::from(end == n);
-            if fed > 0 {
+            if fed > 0 && !self.core.draft_off {
                 let shifted = &seq.request.tokens[pos0 + 1..pos0 + fed + 1];
                 let hidden = taps_slice(&taps, s.off, fed, width);
                 let target = &mut *self.core.target;
@@ -176,7 +176,11 @@ impl BatchMtp<'_> {
                 None => (ids[i], None),
             };
             let (mut act, _, done) = self.accept_mtp(seq, sampler, (anchor, lp));
-            let avail = self.draft.depth.min(act.seq.room(self.core.max_ctx));
+            let avail = if self.core.draft_off {
+                0
+            } else {
+                self.draft.depth.min(act.seq.room(self.core.max_ctx))
+            };
             if done || avail == 0 {
                 let last = sub_taps(taps, off, width);
                 self.write_final(&mut act, n - 1, &[anchor], &last)?;

@@ -15,12 +15,14 @@ mod depth_test;
 mod length;
 #[cfg(test)]
 mod length_test;
+mod tuned;
 
 pub use length::{
     DFlashState, DFlashTiming, DraftAction, SkipCooldown, SkipEvent, SkipState, StepTiming,
 };
 use length::{pow2_levels, row_bucket_levels};
 pub use tessera_run::StagedTaps;
+pub use tuned::SkipCfg;
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
 tessera_engine_settings::declare_metric!(
@@ -289,6 +291,10 @@ pub struct SpecLen {
     pub(super) allow_zero: bool,
     /// True for single-pass block drafters, false for chained drafters.
     block_draft: bool,
+    /// Draft log-prob sharpening divisor in milli (`1000` = `1.0`).
+    pub(super) lp_scale_milli: u32,
+    /// Cooldown thresholds for `k = 0` skip-drafting.
+    pub(super) skip: SkipCfg,
 }
 
 impl SpecLen {
@@ -320,6 +326,8 @@ impl SpecLen {
             conf_prior: false,
             allow_zero: false,
             block_draft: false,
+            lp_scale_milli: 1000,
+            skip: SkipCfg::default(),
         }
     }
 
@@ -549,6 +557,23 @@ impl SpecLen {
         &self.levels
     }
 
+    /// Draft log-prob sharpening divisor in milli (`1000` = identity).
+    pub fn lp_scale_milli(&self) -> u32 {
+        self.lp_scale_milli
+    }
+
+    /// Cooldown thresholds for `k = 0` skip-drafting.
+    pub fn skip_cfg(&self) -> SkipCfg {
+        self.skip
+    }
+
+    fn eff(&self, lp: f32) -> f32 {
+        if self.lp_scale_milli == 1000 || !lp.is_finite() {
+            return lp;
+        }
+        lp / (self.lp_scale_milli as f32 / 1000.0)
+    }
+
     /// Maps a draft log-probability to its confidence bucket.
     pub fn bucket(lp: f32) -> usize {
         if !lp.is_finite() {
@@ -578,6 +603,7 @@ impl SpecLen {
         if lp.is_nan() {
             return r;
         }
+        let lp = self.eff(lp);
         let b = Self::bucket(lp);
         let (mut n, mut k) = (0.0, 0.0);
         for i in 1..=MAX_K {
@@ -660,7 +686,7 @@ impl SpecLen {
                 && let Some(&v) = lps.get(j - 1)
                 && !v.is_nan()
             {
-                let b = Self::bucket(v);
+                let b = Self::bucket(self.eff(v));
                 self.bn[j][b] += 1.0;
                 self.bk[j][b] += acc;
             }
@@ -691,6 +717,10 @@ impl SpecLen {
             .f64(self.prior)
             .u32(flags);
         self.timing.encode(w);
+        w.u32(self.lp_scale_milli)
+            .u32(self.skip.min as u32)
+            .u32(self.skip.max as u32)
+            .u32(u32::from(self.skip.zero_streak));
     }
 
     /// Decodes static policy settings sent by rank 0.
@@ -718,6 +748,18 @@ impl SpecLen {
         let prior = r.f64()?;
         let flags = r.u32()?;
         let timing = StepTiming::decode(r)?;
+        let lp_scale_milli = r.u32()?;
+        let smin = r.u32()? as usize;
+        let smax = r.u32()? as usize;
+        let streak = r.u32()?;
+        if !(250..=4000).contains(&lp_scale_milli)
+            || !(1..=64).contains(&smin)
+            || !(smin..=256).contains(&smax)
+            || !(1..=64).contains(&streak)
+        {
+            return None;
+        }
+        let zero_streak = streak as u8;
         let mut s = Self::fixed(max_k);
         s.length = length;
         s.levels = levels;
@@ -731,6 +773,12 @@ impl SpecLen {
         s.conf_prior = (flags & 1) != 0;
         s.allow_zero = (flags & 2) != 0;
         s.block_draft = (flags & 4) != 0;
+        s.lp_scale_milli = lp_scale_milli;
+        s.skip = SkipCfg {
+            min: smin,
+            max: smax,
+            zero_streak,
+        };
         s.verify_tbl = s.timing.verify_table(s.seed_cost);
         s.verify_curve = s.timing.fit_curve(s.seed_cost);
         Some(s)

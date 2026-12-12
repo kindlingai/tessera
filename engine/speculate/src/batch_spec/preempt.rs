@@ -250,6 +250,9 @@ impl BatchMtp<'_> {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
+        if self.core.draft_off {
+            return Ok(());
+        }
         let (n, end, slot) = (seq.request.tokens.len(), pos0 + len, seq.slot);
         let shifted = &seq.request.tokens[pos0 + 1..end + 1];
         let tgt = &mut *self.core.target;
@@ -310,7 +313,7 @@ impl BatchMtp<'_> {
         shifted: &[u32],
         taps: &TapsBuf,
     ) -> Result<(), Error> {
-        if self.exact() && act.d.mtp_valid >= pos0 {
+        if !self.core.draft_off && self.exact() && act.d.mtp_valid >= pos0 {
             self.draft.drafter.run_taps(
                 self.core.target,
                 (act.seq.slot, pos0 as u32),
@@ -330,7 +333,7 @@ impl BatchMtp<'_> {
         ends: Vec<(usize, usize, u32, Vec<u32>)>,
         taps: &TapsBuf,
     ) -> Result<(), Error> {
-        if !self.can_reuse() {
+        if self.core.draft_off || !self.can_reuse() {
             return Ok(());
         }
         let width = self.draft.drafter.hidden();

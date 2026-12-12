@@ -267,6 +267,8 @@ pub(crate) fn observe_verified(
 
 pub struct DualCfg {
     pub spec_len: SpecLen,
+    pub(crate) boot_spec: SpecLen,
+    pub(crate) spec_sync: bool,
     pub adaptive: BatchAdaptive,
     pub(crate) moe: Option<(usize, usize)>,
     pub pending_timing: Option<(u32, f64)>,
@@ -298,7 +300,9 @@ impl DualCfg {
     pub(crate) fn of(spec_len: SpecLen, moe: Option<(usize, usize)>) -> Self {
         let adaptive = init_adaptive(&spec_len, moe);
         Self {
+            boot_spec: spec_len.clone(),
             spec_len,
+            spec_sync: false,
             adaptive,
             moe,
             pending_timing: None,
@@ -308,6 +312,19 @@ impl DualCfg {
     }
 
     pub fn set_spec_len(&mut self, spec_len: SpecLen) {
+        self.boot_spec = spec_len.clone();
+        self.apply_spec_len(spec_len);
+    }
+
+    /// Re-derives `spec_len` from the boot policy, keeping learned timing.
+    pub(crate) fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+        let timing = *self.spec_len.timing();
+        let mut next = self.boot_spec.tuned(knob);
+        next.sync_timing(&timing);
+        self.apply_spec_len(next);
+    }
+
+    pub(crate) fn apply_spec_len(&mut self, spec_len: SpecLen) {
         let tokens = self.adaptive.tokens().clone();
         self.adaptive = init_adaptive(&spec_len, self.moe);
         self.adaptive.set_tokens(tokens);

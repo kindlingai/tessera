@@ -92,13 +92,14 @@ impl SuffixCfg {
         });
     }
 
-    /// Encodes batch policy header, suffix thresholds, `gumbel`, and cap.
+    /// Encodes batch policy header, suffix thresholds, `gumbel`, cap, and `draft_off`.
     pub fn encode_batch(
         self,
         w: &mut Writer,
         head: [usize; 6],
         gumbel: bool,
         draft_temp_cap_milli: usize,
+        draft_off: bool,
     ) {
         let [a, b, c, d, e, f] = head;
         let def = Self::default_bypass(self.max_k);
@@ -114,9 +115,12 @@ impl SuffixCfg {
             usize::from(gumbel),
             self.bypass_min,
             draft_temp_cap_milli,
+            usize::from(draft_off),
         ]
         .map(|v| v as u64);
-        let len = if draft_temp_cap_milli != 0 {
+        let len = if draft_off {
+            12
+        } else if draft_temp_cap_milli != 0 {
             11
         } else if self.bypass_min != def {
             10
@@ -128,18 +132,19 @@ impl SuffixCfg {
         w.u64s(&ext[..len]);
     }
 
-    /// Decodes batch policy header, suffix thresholds, `gumbel`, and cap.
-    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool, usize)> {
+    /// Decodes batch policy header, suffix thresholds, `gumbel`, cap, and `draft_off`.
+    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool, usize, bool)> {
         let raw = r.u64s()?;
         let [a, b, c, d, e, f, min_len, max_k] = <[u64; 8]>::try_from(raw.get(..8)?)
             .ok()?
             .map(|v| v as usize);
         let def = Self::default_bypass(max_k);
-        let (gumbel, bypass_min, draft_temp_cap_milli) = match raw.len() {
-            8 => (false, def, 0),
-            9 => (raw[8] != 0, def, 0),
-            10 => (raw[8] != 0, raw[9] as usize, 0),
-            11 => (raw[8] != 0, raw[9] as usize, raw[10] as usize),
+        let (gumbel, bypass_min, draft_temp_cap_milli, draft_off) = match raw.len() {
+            8 => (false, def, 0, false),
+            9 => (raw[8] != 0, def, 0, false),
+            10 => (raw[8] != 0, raw[9] as usize, 0, false),
+            11 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, false),
+            12 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, raw[11] != 0),
             _ => return None,
         };
         Some((
@@ -151,6 +156,7 @@ impl SuffixCfg {
             },
             gumbel,
             draft_temp_cap_milli,
+            draft_off,
         ))
     }
 
@@ -175,6 +181,7 @@ impl SuffixCfg {
 pub struct MtpPolicy {
     pub spec: SpecLen,
     pub suffix: SuffixCfg,
+    pub draft_off: bool,
 }
 
 impl MtpPolicy {
@@ -183,20 +190,25 @@ impl MtpPolicy {
         Self {
             spec: self.spec.fresh(),
             suffix: self.suffix,
+            draft_off: self.draft_off,
         }
     }
 
-    /// Encodes `spec` and `suffix` for follower ranks.
+    /// Encodes `spec`, `suffix`, and optional `draft_off` for follower ranks.
     pub fn encode(&self, w: &mut Writer) {
         self.spec.encode(w);
         self.suffix.encode(w);
+        if self.draft_off {
+            w.u32(1);
+        }
     }
 
-    /// Decodes `spec` and optional `suffix` sent by rank 0.
+    /// Decodes `spec`, optional `suffix`, and `draft_off` from rank 0.
     pub fn decode(r: &mut Reader) -> Option<Self> {
         Some(Self {
             spec: SpecLen::decode(r)?,
             suffix: SuffixCfg::decode(r).unwrap_or(SuffixCfg::OFF),
+            draft_off: r.u32().is_some_and(|v| v != 0),
         })
     }
 }

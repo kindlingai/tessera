@@ -71,6 +71,7 @@ fn policy_sends_depth_probe() {
         },
         gumbel: false,
         draft_temp_cap_milli: 0,
+        draft_off: false,
     };
     let mut w = Writer(Vec::new());
     sent.encode(&mut w);
@@ -84,8 +85,19 @@ fn policy_sends_depth_probe() {
     capped.encode(&mut wc);
     assert_eq!(Policy::decode(&mut Reader(&wc.0)), Some(capped));
     assert_eq!(wc.0.len(), w.0.len() + 8);
-    let round = encode_round(9, &[1], &[], None, sent, &[]);
+    let off = Policy {
+        draft_off: true,
+        ..capped
+    };
+    let mut wo = Writer(Vec::new());
+    off.encode(&mut wo);
+    assert_eq!(Policy::decode(&mut Reader(&wo.0)), Some(off));
+    let round = encode_round(9, &[1], &[], None, sent, &[], None);
     assert!(decode_told(&round, decode_round).unwrap().is_some());
+    let spec = crate::spec_len::SpecLen::fixed(3).tuned(&|_, n| (n == "lp_scale").then_some(1450));
+    let synced = encode_round(9, &[], &[], None, off, &[], Some(&spec));
+    let decoded = decode_told(&synced, decode_round).unwrap().unwrap();
+    assert_eq!(decoded.6, Some(spec));
     let cut = decode_told(&round[..round.len() - 1], decode_round);
     assert!(matches!(cut, Err(Error::Wire)));
     assert!(decode_told(&[], decode_round).unwrap().is_none());

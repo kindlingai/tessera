@@ -269,11 +269,12 @@ fn mtp_solo<'a>(
     let knob = engine.knob_reader();
     let mut spec = MtpSpeculate::new(engine, drafter, depth)
         .map_err(|e| e.to_string())?
+        .with_spec_len(sl.clone())
         .with_knobs(knob);
     if let Some(rows) = o.max_batch_rows {
         spec = spec.with_prefill_chunk(rows);
     }
-    Ok(spec.with_spec_len(sl.clone()))
+    Ok(spec)
 }
 
 fn serve_mtp(
@@ -593,7 +594,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let d_sl = fine_conf(spec_len(load, d_k, CostModel::dual_dflash(), false, d_auto));
     let m_auto = batch_auto || mtp_auto(load);
     let m_sl = fine_conf(spec_len(load, depth, CostModel::dual_mtp(), true, m_auto));
-    let selector = DualSelector::new(d_sl, m_sl).with_mode_tokens(mode_tokens(&served.generate));
+    let selector = DualSelector::new(d_sl, m_sl)
+        .with_mode_tokens(mode_tokens(&served.generate))
+        .with_knobs(engine.knob_reader());
     if batched {
         let knob = engine.knob_reader();
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)

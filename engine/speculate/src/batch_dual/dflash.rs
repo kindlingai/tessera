@@ -138,12 +138,23 @@ impl<'a> Round<'a, DFlash<'a>> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
+        self.cfg.tune_spec_len(&knob);
+        self.draft.timing = *self.cfg.spec_len.timing();
         self
     }
 
     /// Swaps live knobs in place without dropping batch state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
         self.core.apply_knobs(knobs, chunk);
+        let mut next = self
+            .cfg
+            .boot_spec
+            .tuned(&|k, n| self.core.target.knob(k, n));
+        next.sync_timing(&self.draft.timing);
+        if next != self.cfg.spec_len {
+            self.cfg.apply_spec_len(next);
+            self.cfg.spec_sync = true;
+        }
     }
 
     fn exact_reuse(&self) -> bool {
@@ -158,7 +169,8 @@ impl<'a> Round<'a, DFlash<'a>> {
 
     /// Whether a prompt chunk ending at `end` feeds the drafter.
     fn ingests(&self, s: &Prefill<DFlashPre>, end: usize) -> bool {
-        s.request.max_tokens > 1
+        !self.core.draft_off
+            && s.request.max_tokens > 1
             && end > s.d.d_base
             && end - s.d.d_base + self.draft.block <= self.draft.draft_ctx
     }
@@ -249,7 +261,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         let mut rates = self.cfg.adaptive.new_slot();
         rates.scan(self.cfg.adaptive.tokens(), &[anchor]);
         let mut skip = BatchSkip::new(slot, tap_start - d_base, drafter.stage_cap());
-        let fits = tap_start < n && n - d_base + block <= draft_ctx;
+        let fits = !self.core.draft_off && tap_start < n && n - d_base + block <= draft_ctx;
         if !can_spec {
             skip.state.step(SkipEvent::Hold);
             if fits && commit > 0 {
@@ -489,6 +501,11 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         }
     }
 
+    fn sync_spec(r: &mut Round<'a, Self>, mut spec: SpecLen) {
+        spec.sync_timing(&r.draft.timing);
+        r.cfg.apply_spec_len(spec);
+    }
+
     fn timing(r: &mut Round<'a, Self>, timing: Option<(u32, f64)>) {
         let Some((tag, ms)) = timing else {
             return;
@@ -525,7 +542,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             CostModel::dflash(),
         )?;
         crate::spec_loop::drop_all_stages(drafter);
-        cfg.spec_len = cfg.spec_len.with_block_draft();
+        let sl = cfg.spec_len.clone().with_block_draft();
+        cfg.set_spec_len(sl);
         let draft = Self {
             drafter,
             timing: StepTiming::default(),

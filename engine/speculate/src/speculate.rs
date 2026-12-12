@@ -12,6 +12,7 @@ use tessera_speculate_tree::TreeConfig;
 pub struct Speculate<'a> {
     target: &'a mut dyn Hooks,
     drafter: &'a mut Drafter,
+    boot_spec: SpecLen,
     policy: MtpPolicy,
     prefill_chunk: Option<usize>,
     gumbel_coupled: bool,
@@ -32,9 +33,11 @@ impl<'a> Speculate<'a> {
         Ok(Self {
             target,
             drafter,
+            boot_spec: spec.clone(),
             policy: MtpPolicy {
                 spec,
                 suffix: SuffixCfg::default(),
+                draft_off: false,
             },
             prefill_chunk: None,
             gumbel_coupled: false,
@@ -46,35 +49,45 @@ impl<'a> Speculate<'a> {
 
     /// Configures adaptive or truncated draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
+        self.boot_spec = spec_len.clone();
         self.policy.spec = spec_len;
         self
     }
 
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        self.set_live(read_live(&knob));
+        let live = read_live(&self.boot_spec, &knob);
+        self.set_live(live);
         self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self.tree = TreeConfig::from_knobs(&knob).filter(|c| c.budget > 1);
         self
     }
 
-    fn set_live(&mut self, (suffix, gumbel, cap): (SuffixCfg, bool, Option<f32>)) {
-        (self.policy.suffix, self.gumbel_coupled, self.draft_temp_cap) = (suffix, gumbel, cap);
+    fn set_live(&mut self, (mut spec, suffix, gumbel, cap, off): LiveSpec) {
+        spec.sync_timing(self.policy.spec.timing());
+        self.policy.spec = spec;
+        self.policy.suffix = suffix;
+        self.policy.draft_off = off;
+        (self.gumbel_coupled, self.draft_temp_cap) = (gumbel, cap);
     }
 
     /// Swaps live knobs in place without dropping timing state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs) {
         self.target.set_knobs(knobs);
-        let live = read_live(&|k, n| self.target.knob(k, n));
+        let live = read_live(&self.boot_spec, &|k, n| self.target.knob(k, n));
         self.set_live(live);
     }
 }
 
-fn read_live(knob: &impl Fn(&str, &str) -> Option<usize>) -> (SuffixCfg, bool, Option<f32>) {
+type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool);
+
+fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> LiveSpec {
     (
+        boot.tuned(knob),
         SuffixCfg::from_knob(knob),
         knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
         draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0)),
+        knob("spec", "draft_mode").unwrap_or(0) == 1,
     )
 }
 

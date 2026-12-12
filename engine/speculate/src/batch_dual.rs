@@ -621,7 +621,11 @@ impl<'a> BatchMtp<'a> {
         taps: TapsBuf,
     ) -> Result<(), Error> {
         let slot = act.seq.slot;
-        let mut avail = self.draft.depth.min(act.seq.room(self.core.max_ctx));
+        let mut avail = if self.core.draft_off {
+            0
+        } else {
+            self.draft.depth.min(act.seq.room(self.core.max_ctx))
+        };
         if avail >= 2 && self.draft.drafter.lanes().is_some() {
             match self.ensure_slot_pages(slot, n + avail - 1) {
                 Ok(()) => {}

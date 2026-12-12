@@ -159,6 +159,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         let verified = SkipEvent::Verified(&item.spec, avail, spec_n, spec_acc);
         item.d.skip.state.step(verified);
         let (d_new, fits) = self.sync_d_base(idx, old_start);
+        let fits = fits && !self.core.draft_off;
         let slim = self
             .core
             .suffix_room(&self.active[idx].seq, self.active.len());
@@ -207,7 +208,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         let (_, fits) = self.sync_d_base(idx, old_start);
         let item = &mut self.active[idx];
         item.d.skip.state.step(SkipEvent::Hold);
-        if fits && commit > 0 {
+        if !self.core.draft_off && fits && commit > 0 {
             item.d.skip.staged.push_slice(
                 self.draft.drafter.runner_mut(),
                 self.core.target.runner(),

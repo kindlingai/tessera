@@ -114,6 +114,10 @@ pub trait SlotDraft<'a>: Sized {
     fn retire(r: &mut Round<'a, Self>, s: Slot<Self::Slot>);
     /// Cleans up after a failed round.
     fn abort(_r: &mut Round<'a, Self>) {}
+    /// Applies a live `SpecLen` update broadcast by rank 0.
+    fn sync_spec(r: &mut Round<'a, Self>, spec: SpecLen) {
+        r.cfg.apply_spec_len(spec);
+    }
     fn take_timing(r: &mut Round<'a, Self>) -> Option<(u32, f64)> {
         r.cfg.pending_timing.take()
     }

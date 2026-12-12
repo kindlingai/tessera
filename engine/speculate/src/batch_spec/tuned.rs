@@ -37,6 +37,17 @@ tessera_registry::knob_table! {
     pack_prefill = 1, knob 0..=1;
     tree_budget = 0, knob 0..=64;
     tree_width = 4, knob 1..=16;
+    // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
+    draft_mode = 0, knob 0..=3;
+    max_k = 0, knob 0..=15;
+    lp_scale = 1000, knob 250..=4000;
+    cal_prior = 4000, knob 100..=64_000;
+    cal_pos_decay = 900, knob 500..=1000;
+    skip_min = 4, knob 1..=64;
+    skip_max = 16, knob 1..=256;
+    zero_streak = 5, knob 1..=64;
+    dual_dwell = 8, knob 1..=256;
+    dual_margin = 80, knob 0..=1000;
 }
 
 /// Speculation knobs safe to swap without relowering or reopen.
@@ -52,6 +63,14 @@ pub(crate) const LIVE_SPEC: &[&str] = &[
     "gumbel_coupled",
     "draft_temp_cap",
     "pack_prefill",
+    "draft_mode",
+    "max_k",
+    "lp_scale",
+    "cal_prior",
+    "cal_pos_decay",
+    "skip_min",
+    "skip_max",
+    "zero_streak",
 ];
 
 /// Whether `spec:<name>` applies live without relowering.
@@ -76,6 +95,7 @@ struct Tuned {
     suffix: SuffixCfg,
     gumbel: bool,
     draft_temp_cap_milli: usize,
+    draft_off: bool,
 }
 
 impl Tuned {
@@ -92,6 +112,7 @@ impl Tuned {
             suffix: SuffixCfg::from_knob(knob),
             gumbel: knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
             draft_temp_cap_milli: knob("spec", "draft_temp_cap").unwrap_or(0),
+            draft_off: knob("spec", "draft_mode").unwrap_or(0) == 1,
         }
     }
 }
@@ -121,6 +142,7 @@ impl BatchCore<'_> {
         self.suffix = t.suffix;
         self.gumbel_coupled = t.gumbel;
         self.draft_temp_cap_milli = t.draft_temp_cap_milli;
+        self.draft_off = t.draft_off;
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.
@@ -142,6 +164,9 @@ impl BatchMtp<'_> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
+        if self.draft.dual.is_none() {
+            self.cfg.tune_spec_len(&knob);
+        }
         self.draft.coalesce_cuts.tune(&knob);
         self.draft.mode = lone(&knob);
         let probe = knob("spec", "depth_probe").unwrap_or(LoadDepth::DEFAULT_PROBE);
@@ -164,6 +189,8 @@ pub(crate) struct Policy {
     pub gumbel: bool,
     /// Optional proposal temperature cap in millitemps (`0` = disabled).
     pub draft_temp_cap_milli: usize,
+    /// True when `spec:draft_mode = 1` bypasses model drafting.
+    pub draft_off: bool,
 }
 
 impl Policy {
@@ -180,6 +207,7 @@ impl Policy {
             suffix: core.suffix,
             gumbel: core.gumbel_coupled,
             draft_temp_cap_milli: core.draft_temp_cap_milli,
+            draft_off: core.draft_off,
         }
     }
 
@@ -197,6 +225,7 @@ impl Policy {
         core.suffix = self.suffix;
         core.gumbel_coupled = self.gumbel;
         core.draft_temp_cap_milli = self.draft_temp_cap_milli;
+        core.draft_off = self.draft_off;
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
@@ -209,13 +238,23 @@ impl Policy {
             self.lone.near,
             self.probe,
         ];
-        self.suffix
-            .encode_batch(w, head, self.gumbel, self.draft_temp_cap_milli);
+        self.suffix.encode_batch(
+            w,
+            head,
+            self.gumbel,
+            self.draft_temp_cap_milli,
+            self.draft_off,
+        );
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
-        let ([chunk, grow, keep, least, near, probe], suffix, gumbel, draft_temp_cap_milli) =
-            SuffixCfg::decode_batch(r)?;
+        let (
+            [chunk, grow, keep, least, near, probe],
+            suffix,
+            gumbel,
+            draft_temp_cap_milli,
+            draft_off,
+        ) = SuffixCfg::decode_batch(r)?;
         Some(Self {
             chunk,
             pool: [grow, keep],
@@ -224,6 +263,7 @@ impl Policy {
             suffix,
             gumbel,
             draft_temp_cap_milli,
+            draft_off,
         })
     }
 }
