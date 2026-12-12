@@ -22,6 +22,8 @@ tessera_registry::knob_table! {
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;
     pool_min_blocks, knob 1..=12, unset;
+    pool_min_blocks = 10, chip "sm_120";
+    pool_min_blocks = 10, chip "sm_121";
     batch_min_blocks, knob 1..=6, unset;
     mx8 = 1, knob 0..=1;
 }
