@@ -648,3 +648,31 @@ fn int4_knobs() {
         }
     }
 }
+
+#[test]
+fn cuda_rocmfpx_selection() {
+    let rs = [Dim::bounded(Rows, 256)];
+    let g = linear(&rs, 2048, 2048);
+    let cuda = sm121_platform();
+    for (fname, code) in [("rocmfp4", 1), ("rocmfp4_fast", 2), ("rocmfp2", 3)] {
+        let dev = Device::default()
+            .on(cuda.clone())
+            .pinned(Pins::all(named(fname).unwrap()));
+        let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(p1.steps[0].kernel.name(), format!("fast_gemv_{fname}"));
+        assert!(
+            fixed_src(&*p1.steps[0].kernel)
+                .1
+                .contains(&format!("#define GEMV_I4_FORM {code}"))
+        );
+        for m in [4u64, 16, 64] {
+            let pm = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            assert!(pm.steps[0].kernel.name().starts_with(&format!("fast_mm_{fname}")));
+            assert!(
+                fixed_src(&*pm.steps[0].kernel)
+                    .1
+                    .contains(&format!("#define MM_I4_FORM {code}"))
+            );
+        }
+    }
+}

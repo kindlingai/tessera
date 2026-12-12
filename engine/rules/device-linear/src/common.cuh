@@ -666,15 +666,6 @@ TESSERA_FN float fma8(float s, const float (&w)[8], float4 x0, float4 x1) {
     return fmaf(w[7], x1.w, s);
 }
 
-// ROCmFPX unsigned finite E4M3 scale byte -> f32 (> 0x7e yields 0.0).
-TESSERA_FN float rocmfpx_ue4m3(u32 e) {
-    if (e > 0x7Eu) return 0.0f;
-    u32 exp = e >> 3u;
-    u32 man = e & 7u;
-    if (exp == 0u) return static_cast<float>(man) * 0.0009765625f;
-    return __uint_as_float(((exp + 119u) << 23u) | (man << 20u));
-}
-
 // Packed int8 LUT for scaled ROCmFP4 Codebook10.
 struct RocmFp4Lut {
     u32 v0, v1, v2, v3;
@@ -725,6 +716,30 @@ TESSERA_FN u32 rocmfp2_unpack4_i8(u32 b, u32 lut = 0x0401FFFCu) {
 
 #endif
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
+
+// ROCmFPX unsigned finite E4M3 scale byte -> f32.
+TESSERA_FN float rocmfpx_ue4m3(u32 e) {
+    if (e > 0x7Eu) return 0.0f;
+    u32 exp = e >> 3u;
+    u32 man = e & 7u;
+    if (exp == 0u) return static_cast<float>(man) * 0.0009765625f;
+    return __uint_as_float(((exp + 119u) << 23u) | (man << 20u));
+}
+
+// Decodes one ROCmFP4 Codebook10 nibble to signed integer.
+TESSERA_FN int rocmfp4_code_i(u32 c) {
+    u32 m = c & 7u;
+    int v = static_cast<int>(m > 4u ? (m * 2u - 4u) : m);
+    return (c & 8u) ? -v : v;
+}
+
+// Decodes one ROCmFP2 S40 2-bit code to signed integer.
+TESSERA_FN int rocmfp2_code_i(u32 c) {
+    u32 q = c & 3u;
+    int s = static_cast<int>(q & 2u) - 1;
+    int mag = ((q ^ (q >> 1u)) & 1u) ? 1 : 4;
+    return s * mag;
+}
 
 // Scalar activation or gated multiply epilogue for GEMV.
 TESSERA_FN float dl_gemv_act(float v, u32 mode, float a, float b, const float* other, u32 row) {

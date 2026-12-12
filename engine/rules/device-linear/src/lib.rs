@@ -20,3 +20,15 @@ pub const LOCAL: &[(&str, &str)] = &[("common.cuh", include_str!("common.cuh"))]
 const WIDE_COLS: usize = 32;
 const WIDE_THREADS: usize = 128;
 const WARPS: usize = 8;
+
+pub(crate) fn rocmfpx_code(
+    form: &dyn tessera_lower::form::Load,
+    define: &'static str,
+) -> Option<(&'static str, usize)> {
+    match form.name() {
+        "rocmfp4" => Some((define, 1)),
+        "rocmfp4_fast" => Some((define, 2)),
+        "rocmfp2" => Some((define, 3)),
+        _ => None,
+    }
+}

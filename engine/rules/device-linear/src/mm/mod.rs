@@ -192,6 +192,7 @@ impl MmKind {
             if let Some(ev) = evict {
                 defs.push(("MM_I4_EVICT", ev as usize));
             }
+            defs.extend(crate::rocmfpx_code(form, "MM_I4_FORM"));
             return int4_source_with(self.entry(), defs);
         }
         let mut defs = io_defs(blk_def, xb, yb, ob);
@@ -347,7 +348,7 @@ fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
 /// Streaming BF16 and MXFP8 Tensor-Core small-batch matmul.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if is_f16(self.form) { "fast_mm_f16" } else { self.kind.name() },
+    name = mm_name(self.kind, self.form),
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
     accepts = mm_accepts,
@@ -394,6 +395,24 @@ struct FastMm {
 
 fn is_f16(form: &dyn Stored) -> bool {
     form.name() == F16_FORM.name()
+}
+
+fn mm_name(kind: MmKind, form: &dyn Stored) -> &'static str {
+    if is_f16(form) {
+        return "fast_mm_f16";
+    }
+    if kind.is_int4() {
+        return match (form.name(), kind.is_split()) {
+            ("rocmfp4", false) => "fast_mm_rocmfp4",
+            ("rocmfp4", true) => "fast_mm_rocmfp4_sk",
+            ("rocmfp4_fast", false) => "fast_mm_rocmfp4_fast",
+            ("rocmfp4_fast", true) => "fast_mm_rocmfp4_fast_sk",
+            ("rocmfp2", false) => "fast_mm_rocmfp2",
+            ("rocmfp2", true) => "fast_mm_rocmfp2_sk",
+            _ => kind.name(),
+        };
+    }
+    kind.name()
 }
 
 fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
@@ -795,7 +814,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         f @ ("mxfp8" | "mxint8") => {
             return Some(Err(format!("k={k} is not a multiple of 256 for {f}")));
         }
-        "int4_g32" if n.is_multiple_of(16) && k.is_multiple_of(256) => {
+        "int4_g32" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2"
+            if n.is_multiple_of(16) && k.is_multiple_of(256) =>
+        {
             let chunks = k / 256;
             let i4 = Int4Tune::at(&tree.knobs, target);
             let set = fit_splits(Int4SkTune::at(&tree.knobs, target).splits(), chunks);
@@ -822,11 +843,11 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 )
             }
         }
-        "int4_g32" if !n.is_multiple_of(16) => {
-            return Some(Err(format!("n={n} is not a multiple of 16 for int4_g32")));
+        f @ ("int4_g32" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2") if !n.is_multiple_of(16) => {
+            return Some(Err(format!("n={n} is not a multiple of 16 for {f}")));
         }
-        "int4_g32" => {
-            return Some(Err(format!("k={k} is not a multiple of 256 for int4_g32")));
+        f @ ("int4_g32" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2") => {
+            return Some(Err(format!("k={k} is not a multiple of 256 for {f}")));
         }
         "f32" if n <= 16 && k.is_multiple_of(4) && k >= 256 => {
             if let Some((xi, eps)) = crate::gemv::peel_rms(tree, x, k) {

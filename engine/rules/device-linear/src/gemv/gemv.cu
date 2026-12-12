@@ -35,6 +35,9 @@
 #ifndef GEMV_INT4_BLK
 #define GEMV_INT4_BLK 2
 #endif
+#ifndef GEMV_I4_FORM
+#define GEMV_I4_FORM 0
+#endif
 #ifndef GEMV_F32_BLK
 #define GEMV_F32_BLK 2
 #endif
@@ -240,29 +243,59 @@ static __device__ __forceinline__ float fg_int4_dot4(float acc, u32 q, float sc,
     return fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc))));
 }
 
+static __device__ __forceinline__ float fg_i4_dot_row(float acc, const u8* bp, u32 sub, float4 xv) {
+#if GEMV_I4_FORM == 0
+    float sc = mma::f16_to_f32(*reinterpret_cast<const u16*>(bp));
+    u32 q = *reinterpret_cast<const u16*>(bp + 2u + (sub << 1));
+    return fg_int4_dot4(acc, q, sc, xv);
+#elif GEMV_I4_FORM == 1 || GEMV_I4_FORM == 2
+    u32 hi = sub >> 2u, sh = hi << 2u, qo = (sub & 3u) << 2u;
+    float sc = rocmfpx_ue4m3(bp[16u + (GEMV_I4_FORM == 1 ? hi : 0u)]);
+    float d = fmaf(float(rocmfp4_code_i(bp[qo] >> sh)), xv.x,
+                   fmaf(float(rocmfp4_code_i(bp[qo + 1u] >> sh)), xv.y,
+                        fmaf(float(rocmfp4_code_i(bp[qo + 2u] >> sh)), xv.z,
+                             float(rocmfp4_code_i(bp[qo + 3u] >> sh)) * xv.w)));
+    return fmaf(sc, d, acc);
+#else
+    u32 b = bp[sub];
+    float sc = rocmfpx_ue4m3(bp[8u + (sub >> 2u)]);
+    float d = fmaf(float(rocmfp2_code_i(b)), xv.x,
+                   fmaf(float(rocmfp2_code_i(b >> 2u)), xv.y,
+                        fmaf(float(rocmfp2_code_i(b >> 4u)), xv.z,
+                             float(rocmfp2_code_i(b >> 6u)) * xv.w)));
+    return fmaf(sc, d, acc);
+#endif
+}
+
 template <u32 STEPS>
 static __device__ __forceinline__ void fg_int4_accum(float& acc0, float& acc1, const u8* sm_u8,
                                                      const u32* x_h, u32 lane) {
+    constexpr u32 BLK_B = (GEMV_I4_FORM == 3) ? 10u : ((GEMV_I4_FORM == 2) ? 17u : 18u);
+    constexpr u32 ROW_B = BLK_B * 32u;
     const float* x_f = reinterpret_cast<const float*>(x_h);
+    u32 sub = lane & 7u;
 #pragma unroll
     for (u32 step = 0u; step < STEPS; step++) {
         float4 xv = *reinterpret_cast<const float4*>(x_f + (step << 7) + (lane << 2));
-        u32 b0 = ((step << 2) + (lane >> 3)) * 18u, b1 = 576u + b0, q_off = 2u + ((lane & 7u) << 1);
-        float sc0 = mma::f16_to_f32(*reinterpret_cast<const u16*>(sm_u8 + b0));
-        float sc1 = mma::f16_to_f32(*reinterpret_cast<const u16*>(sm_u8 + b1));
-        u32 q0 = *reinterpret_cast<const u16*>(sm_u8 + b0 + q_off);
-        u32 q1 = *reinterpret_cast<const u16*>(sm_u8 + b1 + q_off);
-        acc0 = fg_int4_dot4(acc0, q0, sc0, xv);
-        acc1 = fg_int4_dot4(acc1, q1, sc1, xv);
+        u32 b0 = ((step << 2) + (lane >> 3)) * BLK_B;
+        acc0 = fg_i4_dot_row(acc0, sm_u8 + b0, sub, xv);
+        acc1 = fg_i4_dot_row(acc1, sm_u8 + ROW_B + b0, sub, xv);
     }
 }
 
-// Streaming chunk-tiled MXFP8 or 2-row INT4_G32 decode GEMV.
+// Streaming chunk-tiled MXFP8 or 2-row INT4/ROCmFPX decode GEMV.
 template <bool INT4, u32 BLK_WARPS>
 __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
                                             const float* other, mma::y_t* out, u32 n, u32 k,
                                             u32 mode, float a, float b) {
     constexpr u32 BLK_THREADS = BLK_WARPS * 32u;
+    constexpr u32 I4_BLK_B = (GEMV_I4_FORM == 3) ? 10u : ((GEMV_I4_FORM == 2) ? 17u : 18u);
+    constexpr u32 I4_CH_B = I4_BLK_B * 32u;
+    constexpr u32 I4_ROW_U32 = I4_CH_B >> 2u;
+    constexpr u32 I4_MAIN = (GEMV_I4_FORM == 3) ? 20u : 32u;
+#if GEMV_I4_FORM != 3
+    constexpr u32 I4_TAIL = (GEMV_I4_FORM == 2) ? 2u : 4u;
+#endif
     constexpr bool USE_PREFETCH = INT4 || (GEMV_MXFP8_PREFETCH != 0);
     __shared__ __align__(16) u32 x_h[1024];
     __shared__ __align__(16) u32 sm_buf[BLK_WARPS][INT4 ? 296 : 268];
@@ -271,7 +304,7 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
     u32 row0 = (blockIdx.x * BLK_WARPS + warp) << (INT4 ? 1u : 0u);
     u32 chunks = k >> 10;
     bool live = INT4 ? (row0 + 1u < n) : (row0 < n);
-    u64 row_bytes = u64(k >> 5) * (INT4 ? 18ull : 33ull);
+    u64 row_bytes = u64(k >> 5) * (INT4 ? u64(I4_BLK_B) : 33ull);
     u64 row_off = u64(row0) * row_bytes;
     u32 rem = static_cast<u32>(row_off & 15ull);
     bool align16 = rem == 0u;
@@ -293,11 +326,16 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
             cur1 = fg_mxfp8_ld4(p + 512u + (lane << 4), pol);
             if (lane < tail_lanes) cur2 = fg_mxfp8_ld4(p + 1024u + (lane << 4), pol);
         } else {
-            u64 off = u64(ch) * 576ull;
-            cur0 = fg_ld_nc4(w0 + off + (lane << 4));
-            cur1 = fg_ld_nc4(w1 + off + (lane << 4));
-            if (lane < 4u) cur2 = fg_ld_nc4(w0 + off + 512u + (lane << 4));
-            else if (lane < 8u) cur2 = fg_ld_nc4(w1 + off + 512u + ((lane - 4u) << 4));
+            u64 off = u64(ch) * u64(I4_CH_B);
+            if (lane < I4_MAIN) {
+                cur0 = fg_ld_nc4(w0 + off + (lane << 4));
+                cur1 = fg_ld_nc4(w1 + off + (lane << 4));
+            }
+#if GEMV_I4_FORM != 3
+            if (lane < I4_TAIL) cur2 = fg_ld_nc4(w0 + off + 512u + (lane << 4));
+            else if (lane < 2u * I4_TAIL)
+                cur2 = fg_ld_nc4(w1 + off + 512u + ((lane - I4_TAIL) << 4));
+#endif
         }
     };
     // Constant weights may load before the wait.
@@ -321,11 +359,15 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
                     }
                 }
             } else {
-                *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
-                *reinterpret_cast<uint4*>(sm_u32 + 144u + (lane << 2)) = cur1;
-                if (lane < 4u) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = cur2;
-                else if (lane < 8u)
-                    *reinterpret_cast<uint4*>(sm_u32 + 272u + ((lane - 4u) << 2)) = cur2;
+                if (lane < I4_MAIN) {
+                    *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = cur0;
+                    *reinterpret_cast<uint4*>(sm_u32 + I4_ROW_U32 + (lane << 2)) = cur1;
+                }
+#if GEMV_I4_FORM != 3
+                if (lane < I4_TAIL) *reinterpret_cast<uint4*>(sm_u32 + 128u + (lane << 2)) = cur2;
+                else if (lane < 2u * I4_TAIL)
+                    *reinterpret_cast<uint4*>(sm_u32 + I4_ROW_U32 + 128u + ((lane - I4_TAIL) << 2)) = cur2;
+#endif
             }
             __syncwarp();
             if constexpr (USE_PREFETCH) {
@@ -386,14 +428,23 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
             }
         }
     } else {
+        constexpr u32 V4_512 = (GEMV_I4_FORM == 3) ? 10u : 16u;
+#if GEMV_I4_FORM != 3
+        constexpr u32 T_512 = (GEMV_I4_FORM == 2) ? 1u : 2u;
+#endif
+        constexpr u32 V4_256 = (GEMV_I4_FORM == 3) ? 5u : 9u;
         if ((k & 512u) != 0u) {
             fg_stage_chunk<BLK_THREADS>(x_h, x, chunks << 10, 128u);
             if (live) {
-                u64 off = u64(chunks) * 576ull;
-                if (lane < 16u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(w0 + off + (lane << 4));
-                else *reinterpret_cast<uint4*>(sm_u32 + 144u + ((lane - 16u) << 2)) = fg_ld_nc4(w1 + off + ((lane - 16u) << 4));
-                if (lane < 2u) *reinterpret_cast<uint4*>(sm_u32 + 64u + (lane << 2)) = fg_ld_nc4(w0 + off + 256u + (lane << 4));
-                else if (lane < 4u) *reinterpret_cast<uint4*>(sm_u32 + 208u + ((lane - 2u) << 2)) = fg_ld_nc4(w1 + off + 256u + ((lane - 2u) << 4));
+                u64 off = u64(chunks) * u64(I4_CH_B);
+                if (lane < V4_512) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(w0 + off + (lane << 4));
+                else if (lane >= 16u && lane < 16u + V4_512)
+                    *reinterpret_cast<uint4*>(sm_u32 + I4_ROW_U32 + ((lane - 16u) << 2)) = fg_ld_nc4(w1 + off + ((lane - 16u) << 4));
+#if GEMV_I4_FORM != 3
+                if (lane < T_512) *reinterpret_cast<uint4*>(sm_u32 + 64u + (lane << 2)) = fg_ld_nc4(w0 + off + 256u + (lane << 4));
+                else if (lane < 2u * T_512)
+                    *reinterpret_cast<uint4*>(sm_u32 + I4_ROW_U32 + 64u + ((lane - T_512) << 2)) = fg_ld_nc4(w1 + off + 256u + ((lane - T_512) << 4));
+#endif
                 __syncwarp();
                 fg_int4_accum<4u>(acc0, acc1, sm_u8, x_h, lane);
             }
@@ -402,9 +453,10 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
         if ((k & 256u) != 0u) {
             fg_stage_chunk<BLK_THREADS>(x_h, x, (chunks << 10) + (k & 512u), 64u);
             if (live) {
-                u64 off = u64(chunks) * 576ull + ((k & 512u) ? 288ull : 0ull);
-                if (lane < 9u) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(w0 + off + (lane << 4));
-                else if (lane >= 16u && lane < 25u) *reinterpret_cast<uint4*>(sm_u32 + 144u + ((lane - 16u) << 2)) = fg_ld_nc4(w1 + off + ((lane - 16u) << 4));
+                u64 off = u64(chunks) * u64(I4_CH_B) + ((k & 512u) ? u64(I4_CH_B >> 1u) : 0ull);
+                if (lane < V4_256) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = fg_ld_nc4(w0 + off + (lane << 4));
+                else if (lane >= 16u && lane < 16u + V4_256)
+                    *reinterpret_cast<uint4*>(sm_u32 + I4_ROW_U32 + ((lane - 16u) << 2)) = fg_ld_nc4(w1 + off + ((lane - 16u) << 4));
                 __syncwarp();
                 fg_int4_accum<2u>(acc0, acc1, sm_u8, x_h, lane);
             }
