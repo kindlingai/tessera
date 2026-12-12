@@ -58,6 +58,28 @@ tessera_engine_settings::declare_metric!(
     SUFFIX_BYPASS_STEPS in SPEC = Counter "tessera:spec_suffix_bypass_steps_total",
     "Verify steps served purely by suffix bypass."
 );
+tessera_engine_settings::declare_metric!(
+    SKIP_STEPS in SPEC = Counter "tessera:spec_skip_steps_total",
+    "Draft steps skipped by adaptive skip-drafting."
+);
+tessera_engine_settings::declare_metric!(
+    DRAFT_US in SPEC = Counter "tessera:spec_draft_us_total",
+    "Cumulative drafter forward time in microseconds."
+);
+tessera_engine_settings::declare_metric!(
+    VERIFY_US in SPEC = Counter "tessera:spec_verify_us_total",
+    "Cumulative target verify time in microseconds."
+);
+tessera_engine_settings::declare_metric!(
+    TREE_NODES in SPEC = Counter "tessera:spec_tree_nodes_total",
+    "Speculative tree draft nodes verified by the target model."
+);
+
+fn add_ms(metric: &tessera_engine_settings::metrics::Metric, ms: f64) {
+    if ms.is_finite() && ms > 0.0 {
+        metric.add((ms * 1e3).round() as u64);
+    }
+}
 
 /// Speculative decoding telemetry for one generation call.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +138,33 @@ impl SpecStats {
             if drafter_n == 0 {
                 SUFFIX_BYPASS_STEPS.add(1);
             }
+        }
+    }
+
+    /// Starts a process-global delta window over the speculative counter registry.
+    pub fn metrics_window() -> tessera_engine_settings::metrics::CounterWindow {
+        tessera_engine_settings::metrics::CounterWindow::start(&SPEC)
+    }
+
+    /// Records one adaptively skipped draft step in Prometheus metrics.
+    pub fn record_skip() {
+        SKIP_STEPS.add(1);
+    }
+
+    /// Records drafter forward time (in milliseconds) in microsecond metrics.
+    pub fn record_draft_ms(ms: f64) {
+        add_ms(&DRAFT_US, ms);
+    }
+
+    /// Records target verify time (in milliseconds) in microsecond metrics.
+    pub fn record_verify_ms(ms: f64) {
+        add_ms(&VERIFY_US, ms);
+    }
+
+    /// Records verified speculative tree draft nodes in Prometheus metrics.
+    pub fn record_tree_nodes(nodes: usize) {
+        if nodes > 0 {
+            TREE_NODES.add(nodes as u64);
         }
     }
 

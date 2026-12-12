@@ -6,7 +6,7 @@ use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
 };
-use crate::spec_len::SpecLen;
+use crate::spec_len::{SpecLen, SpecStats};
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::sample::{Sampler, argmax};
@@ -419,6 +419,9 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         }
         self.core.target.commit_rows(&keep)?;
         let verify_ms = started.elapsed().as_secs_f64() * 1e3;
+        if spans.iter().any(|&(_, k)| k > 0) && crate::is_lead(&*self.core.target) {
+            SpecStats::record_verify_ms(verify_ms);
+        }
         for (i, v, df_k) in checked {
             jobs.extend(D::after_verify(
                 self,

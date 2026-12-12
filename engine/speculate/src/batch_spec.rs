@@ -4,7 +4,7 @@ use crate::batch_dual::round::{Prefill, Res, Round, Slot, SlotDraft};
 use crate::batch_dual::{DualCfg, DualPeer};
 use crate::draft_vocab::DraftVocabState;
 use crate::dual::DualState;
-use crate::spec_len::{CostModel, SpecLen};
+use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::{FNV_SEED, fnv_u32, span};
 use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
@@ -863,7 +863,12 @@ impl BatchMtp<'_> {
             }
             self.route_verified(i, v, true, &mut round);
         }
-        self.finish_round(round, (mark, peek), raw_taps, (rows.len(), spans.len()))
+        self.finish_round(
+            round,
+            (mark, peek, drafted),
+            raw_taps,
+            (rows.len(), spans.len()),
+        )
     }
 
     /// Sorts verified slot `i`: finished, drafting, or MTP rows only.
@@ -902,7 +907,7 @@ impl BatchMtp<'_> {
     fn finish_round(
         &mut self,
         round: MtpRound,
-        (mark, peek): (depth::Mark, bool),
+        (mark, peek, has_spec): (depth::Mark, bool, bool),
         raw_taps: TapsBuf,
         (rows, streams): (usize, usize),
     ) -> Result<(), Error> {
@@ -918,6 +923,9 @@ impl BatchMtp<'_> {
             self.core.target.commit_rows(&keep)?;
         }
         let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
+        if has_spec && crate::is_lead(&*self.core.target) {
+            SpecStats::record_verify_ms(verify_ms);
+        }
         self.write_ends(ends, &raw_taps)?;
         if !flush.is_empty() {
             self.flush_mtp_active(&flush, &raw_taps)?;
