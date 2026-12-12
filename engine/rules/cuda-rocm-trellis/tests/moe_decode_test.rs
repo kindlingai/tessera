@@ -655,14 +655,18 @@ fn decode_splitk_sm_units() {
     assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 3, 0), b * 4);
     assert_eq!(fc1(&g, "NVIDIA GB10", 48, 273e9, k3, 1, 4), b * 4);
     assert_eq!(fc1(&g, "NVIDIA sm_120", 170, 1792e9, k3, 1, 1), b);
-    let g4 = moe_graph(
-        moe_spec([256, 8, 6144, 512], [false, false], None, true),
-        None,
-    );
+    let (hi, lo, k4) = ("NVIDIA sm_120", "NVIDIA GB10", "trellis_k4_pmul1x_f16");
+    let g4 = moe_graph(moe_spec([256, 8, 6144, 512], [false; 2], None, true), None);
+    let g2 = moe_graph(moe_spec([256, 8, 2048, 512], [false; 2], None, true), None);
     assert_eq!(
-        [1, 2, 4, 8].map(|r| fc1(&g4, "NVIDIA sm_120", 188, 1792e9, mx, r, 0)),
+        [1, 2, 4, 8].map(|r| fc1(&g4, hi, 188, 1792e9, mx, r, 0)),
         [40, 40, 32, 32]
     );
+    assert_eq!(
+        [1, 2, 4, 8].map(|r| fc1(&g2, hi, 188, 1792e9, k4, r, 0)),
+        [32; 4]
+    );
+    assert_eq!([4, 8].map(|r| fc1(&g2, lo, 48, 273e9, k4, r, 0)), [8; 2]);
 }
 #[test]
 fn decode_abi_override_isolation() {
