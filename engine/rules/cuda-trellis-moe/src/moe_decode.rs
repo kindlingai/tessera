@@ -1,9 +1,10 @@
 //! Fused CUDA decode rotated trellis MoE (`rows=1..8`).
 
-use super::chain::{CodedChain, MixSite, match_mix, walk_chain};
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
-use super::tune::any_knob_set;
-use super::{dtr_needs, elem, is_k2_form, max_tiles, meta_len, moe::prefill_min_rows};
+use super::{
+    CodedChain, MixSite, any_knob_set, down_two_phase, dtr_needs, elem, is_k2_form, match_mix,
+    max_tiles, meta_len, prefill_min_rows, walk_chain,
+};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
@@ -528,28 +529,6 @@ fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
         5 if has_sg => x_accepts((k.flags & DEC_SIGNS_OUT_BF16) != 0, form),
         _ => false,
     }
-}
-
-pub(crate) fn down_two_phase(
-    out_rows: usize,
-    out_dim: usize,
-    down_grid: usize,
-    dual_ob: bool,
-    zero_args: Vec<Arg>,
-    main_args: Vec<Arg>,
-) -> Vec<Launch> {
-    let n_ob = out_dim / BLOCK;
-    let across = if dual_ob { n_ob.div_ceil(2) } else { n_ob };
-    vec![
-        Launch {
-            args: zero_args,
-            shape: Shape::grid(((out_rows * out_dim / 4).div_ceil(THREADS), 1), THREADS),
-        },
-        Launch {
-            args: main_args,
-            shape: Shape::grid((across, down_grid), THREADS),
-        },
-    ]
 }
 
 fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
