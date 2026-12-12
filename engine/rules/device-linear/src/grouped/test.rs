@@ -101,18 +101,15 @@ fn picked_bf16_selection() {
         let g = picked_ffn(64, [8, 4, 256, n], false);
         for wf in [BF16_FORM, mxfp8] {
             let t = pinned_tree(&g, 16, Pins::all(wf), Knobs::default());
-            let ld = propose_picked_bf16(&t, t.outputs[0].0).unwrap()[3]
-                .kernel
-                .load(0)
-                .unwrap();
+            let drafts = propose_picked_bf16(&t, t.outputs[0].0).unwrap();
+            let ld = drafts[3].kernel.load(0).unwrap();
             assert_eq!(ld.threads / ld.group, tiles * 8);
         }
     }
 }
 fn build_tree<'a>(g: &'a Graph, rows: u64, chip: &str, specs: &[&str]) -> Tree<'a> {
-    let pins = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
+    let bf = BF16_FORM;
+    let pins = Pins::all(bf).activations(bf).outputs(bf);
     let mut tree = pinned_tree(g, rows, pins, with_knobs(specs));
     tree.chip = chip.into();
     tree
@@ -129,16 +126,11 @@ fn picked_bf16_knobs() {
         assert_eq!(matched, hit, "{sp}");
     }
     // Density BM threshold and explicit BM with scoped qualifiers.
+    let bm128 = "bm128_rows_per_expert=1,rows=16..16,chip=sm_120";
     for (g, chip, spec, want, want_smem) in [
         (&plain, "sm_120", "", "gemm", 41_472),
         (&plain, "sm_121", "", "gemm_bm64", 30_976),
-        (
-            &plain,
-            "sm_120",
-            "bm128_rows_per_expert=1,rows=16..16,chip=sm_120",
-            "gemm_bm64",
-            30_976,
-        ),
+        (&plain, "sm_120", bm128, "gemm_bm64", 30_976),
         (&fused, "sm_120", "bm=64,chip=sm_120", "gu_bm64", 30_976),
         (&fused, "sm_120", "bm=64,chip=sm_90", "gu", 41_472),
     ] {
@@ -146,10 +138,8 @@ fn picked_bf16_knobs() {
         let specs: Vec<&str> = full.as_deref().into_iter().collect();
         let tree = build_tree(g, 16, chip, &specs);
         let drafts = propose_picked_bf16(&tree, tree.outputs[0].0).expect("matches");
-        assert_eq!(
-            drafts[3].kernel.source().entry(),
-            format!("pbf16_{want}_bf16_bf16")
-        );
+        let entry = format!("pbf16_{want}_bf16_bf16");
+        assert_eq!(drafts[3].kernel.source().entry(), entry);
         assert_eq!(drafts[3].kernel.needs().group_bytes, want_smem);
     }
     // Sort and GEMM occupancy defines respect scope qualifiers.
@@ -177,33 +167,20 @@ fn picked_bf16_knobs() {
         assert!(std::ptr::eq(fixed_src(&*d.kernel).1, cuda_source()));
     }
 }
-
 #[test]
 fn picked_mx8_tc_selection() {
     use tessera_lower::Compute::{Bf16, Exact};
     let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
+    let rpe0 = Some("picked_bf16:mx8_tc_min_rpe=0");
+    let off = Some("picked_bf16:mx8_tc=0");
     for fused in [false, true] {
         let g = picked_ffn(128, [8, 4, 256, 128], fused);
         for (rows, chip, comp, sp, tc, smem) in [
             (96, "sm_121", Bf16, None, true, 33_536),
             (96, "sm_120", Bf16, None, true, 42_496),
             (64, "sm_121", Bf16, None, false, 41_216),
-            (
-                64,
-                "sm_121",
-                Bf16,
-                Some("picked_bf16:mx8_tc_min_rpe=0"),
-                true,
-                33_536,
-            ),
-            (
-                96,
-                "sm_121",
-                Bf16,
-                Some("picked_bf16:mx8_tc=0"),
-                false,
-                41_216,
-            ),
+            (64, "sm_121", Bf16, rpe0, true, 33_536),
+            (96, "sm_121", Bf16, off, false, 41_216),
             (96, "sm_121", Exact, None, false, 41_216),
             (96, "sm_90", Bf16, None, false, 45_568),
         ] {

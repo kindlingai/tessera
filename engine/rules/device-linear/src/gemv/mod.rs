@@ -119,6 +119,9 @@ fn rocm_trip(float: f64, int: f64, shared: f64, e4m3: f64) -> Ops {
 }
 
 macro_rules! warp_entries {
+    ($base:literal) => {
+        warp_entries!($base; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+    };
     ($base:literal; $($w:literal),+) => {[
         $([
             concat!($base, "_w", $w, "_f32_f32"),
@@ -129,20 +132,9 @@ macro_rules! warp_entries {
     ]};
 }
 
-const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!(
-    "tessera_gemv_mxfp8";
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-);
-
-const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!(
-    "tessera_gemv_int4";
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-);
-
-const INT4_K256_ENTRIES: [[&str; 4]; 16] = warp_entries!(
-    "tessera_gemv_int4_k256";
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
-);
+const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_mxfp8");
+const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4");
+const INT4_K256_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4_k256");
 
 fn warped_entry(
     base: &'static str,
@@ -294,11 +286,7 @@ fn blk_def(kind: GemvKind) -> &'static str {
     order = Order::PerConfig,
     source = gemv_source(self),
     launches = gemv_launches,
-    shape = Shape::Grid {
-        across: self.spec().groups,
-        down: 1,
-        threads: self.warps * 32,
-    },
+    shape = Shape::grid((self.spec().groups, 1), self.warps * 32),
     load = gemv_load,
     load_key = tessera_lower::load_key((
         self.n, self.k, self.mode, self.a.to_bits(), self.b.to_bits(),
@@ -494,10 +482,8 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         return Some(Err("weight is not a direct leaf".into()));
     }
     let x_name = tree.node(x).form.name();
-    let x_bf16 = match x_name {
-        "f32" => false,
-        "bf16" => true,
-        _ => return Some(Err(format!("input form {x_name} (requires f32 or bf16)"))),
+    let Some(x_bf16) = tessera_device::form_bf16(tree.node(x).form) else {
+        return Some(Err(format!("input form {x_name} (requires f32 or bf16)")));
     };
     let kind = match tree.node(w).form.name() {
         "bf16" if k.is_multiple_of(8) && n <= narrow_max_n && k >= narrow_min_k => {

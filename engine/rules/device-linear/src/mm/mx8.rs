@@ -157,10 +157,7 @@ fn mx8_prep_load(p: &Mxfp8Prep, _: usize) -> Option<Load> {
 
 fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     let args = vec![step.read(0), step.out(), Arg::count(p.m), Arg::count(p.k)];
-    vec![Launch {
-        args,
-        shape: p.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, p.shape().expect("a grid"))
 }
 
 /// Blackwell native block-scaled MXFP8 Tensor-Core matmul (128x128 or 64x64).
@@ -308,10 +305,7 @@ fn mx8_mm_launches(k: &Mxfp8Mx8, step: &Step) -> Vec<Launch> {
     if k.ks > 1 {
         args.push(Arg::count(k.ks));
     }
-    vec![Launch {
-        args,
-        shape: k.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, k.shape().expect("a grid"))
 }
 
 /// Split-K reduction with optional MXFP8 epilogue and output quantization.
@@ -378,10 +372,7 @@ fn mx8_red_launches(r: &Mxfp8Reduce, step: &Step) -> Vec<Launch> {
         Arg::count(r.ks),
         Arg::value(&r.mode),
     ];
-    vec![Launch {
-        args,
-        shape: r.shape().expect("a grid"),
-    }]
+    crate::one_launch(args, r.shape().expect("a grid"))
 }
 
 fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
@@ -631,6 +622,20 @@ pub(super) fn mxfp8_tile_ops(load: &mut Load, rows: usize, m: usize, x_bf16: boo
     load.trip.bf16_flops = (2 * 2 * 16 * rows * 256 / 128) as f64;
     load.trip.loads = loads;
     load.trip.width = bytes / loads;
+}
+
+/// One 64-row MXFP8 tile step, with optional double buffering.
+pub(super) fn mx64_tile_ops(load: &mut Load, dbuf: bool, group_bytes: usize, serial: bool) {
+    let (fl, e4, sh) = if dbuf {
+        (192.0, 128.0, 32.0)
+    } else {
+        (320.0, 256.0, 48.0)
+    };
+    load.group_bytes = group_bytes as f64;
+    let t = &mut load.trip;
+    (t.fresh, t.serial) = (0.0, serial);
+    (t.held, t.bf16_flops, t.loads, t.width) = (133.0, 8192.0, 20.25, 16.0);
+    (t.float, t.e4m3, t.shared) = (fl, e4, sh);
 }
 
 pub(super) fn mxfp8_small_load(

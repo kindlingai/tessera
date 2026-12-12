@@ -90,11 +90,10 @@ fn stacked_fuses_join_rope() {
     let i8 = tessera_lower::form::named("int8_g64").unwrap();
     let h100 = cuda_chip("sm_90", "NVIDIA H100", 132, 3350e9, Limits::assumed());
     let rtx = cuda_chip("sm_120", "NVIDIA RTX", 188, 1792e9, Limits::assumed());
+    let i8_pins = Pins::all(i8).activations(BF16_FORM);
     for dev in [
         Device::default().on(h100).pinned(Pins::all(BF16_FORM)),
-        Device::default()
-            .on(rtx)
-            .pinned(Pins::all(i8).activations(BF16_FORM)),
+        Device::default().on(rtx).pinned(i8_pins),
     ] {
         for (rows, want) in [
             (1u64, "tessera_stacked_wide"),
