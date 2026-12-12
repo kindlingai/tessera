@@ -14,9 +14,12 @@ use tessera_lower::{
     load_key,
 };
 
+mod swiglu;
+
+pub use swiglu::SRC as SWIGLU_SRC;
 pub const SRC: &str = include_str!("verify.cu");
-const BN: usize = 16;
-const THREADS: usize = 128;
+pub(super) const BN: usize = 16;
+pub(super) const THREADS: usize = 128;
 pub const MIN_M: usize = 5;
 pub const MAX_M: usize = 16;
 pub const MAX_N: usize = (u32::MAX as usize) - BN;
@@ -49,7 +52,7 @@ tessera_registry::knob_table! {
     sk_m16_min_blocks, knob 1..=5, unset;
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+pub(super) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),
         n if n == BF16_FORM.name() => Some(true),
@@ -57,11 +60,11 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-fn one_chunk(k: usize, ks: usize) -> bool {
+pub(super) fn one_chunk(k: usize, ks: usize) -> bool {
     ks > 1 && k.is_multiple_of(512) && ks == k / 512
 }
 
-fn smem_bytes(k: usize, ks: usize) -> usize {
+pub(super) fn smem_bytes(k: usize, ks: usize) -> usize {
     let base = if one_chunk(k, ks) {
         16 * 140 * 4
     } else if k.is_multiple_of(512) {
@@ -72,7 +75,7 @@ fn smem_bytes(k: usize, ks: usize) -> usize {
     base + if ks > 1 { 16 } else { 0 }
 }
 
-fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
+pub(super) fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
     let nchunks = (k / 32).div_ceil(16);
     if nchunks <= 1 {
         return 1;
@@ -272,7 +275,7 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
     })
 }
 
-fn has_blocking_knobs(tree: &Tree, m: usize, n: usize, k: usize) -> bool {
+pub(super) fn has_blocking_knobs(tree: &Tree, m: usize, n: usize, k: usize) -> bool {
     if !n.is_multiple_of(16) || !k.is_multiple_of(256) {
         return false;
     }
