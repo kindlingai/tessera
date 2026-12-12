@@ -68,12 +68,13 @@ fn mxfp8_decode_wins_gb10() {
             let p1 = run_plan(&dev, 1, n, k, bf16, Epi::Plain);
             assert_eq!(p1.steps[0].kernel.name(), "fast_gemv_mxfp8");
             let p2 = run_plan(&d120, 1, n, k, bf16, Epi::Plain);
-            let s = &p2.steps[0];
-            assert_eq!(
-                (s.kernel.name(), step_entry(s)),
-                ("cuda_mxfp8_decode", "cuda_mxfp8_dec_wide_m1")
-            );
+            assert_eq!(p2.steps[0].kernel.name(), "fast_gemv_mxfp8");
         }
+        let p_k512 = run_plan(&d120, 1, 24576, 512, bf16, Epi::Plain);
+        assert_eq!(
+            (p_k512.steps[0].kernel.name(), step_entry(&p_k512.steps[0])),
+            ("cuda_mxfp8_decode", "cuda_mxfp8_dec_wide_m1")
+        );
         for (m, n, k) in wide {
             let p = run_plan(&dev, m, n, k, bf16, Epi::Plain);
             let (s, l) = (&p.steps[0], p.steps[0].kernel.launches(&p.steps[0]));
