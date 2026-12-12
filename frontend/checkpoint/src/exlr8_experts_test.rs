@@ -74,34 +74,25 @@ pub(crate) fn write_layer_projs(
             owned.push((format!("k{k}.{end}"), "F16", vec![2, width], bytes.clone()));
             vecs.push(bytes);
             if k >= 3 {
+                let sk = format!("shared.k{k}.{end}");
                 let sb = halves(&vec![k as f32 * 2.0; width]);
-                owned.push((
-                    format!("shared.k{k}.{end}"),
-                    "F16",
-                    vec![1, width],
-                    sb.clone(),
-                ));
+                owned.push((sk, "F16", vec![1, width], sb.clone()));
                 svecs.push(sb);
             }
         }
         let (mut r_idx, mut r_ck) = (Vec::new(), Vec::new());
         for j in 0..2 {
             for (p_idx, p) in projs.iter().enumerate() {
-                let (a, _) = code_file
-                    .data_range(&format!("trellis.{p}{suffix}"))
-                    .unwrap();
+                let key = format!("trellis.{p}{suffix}");
+                let (a, _) = code_file.data_range(&key).unwrap();
                 r_idx.extend([(a + (j * n) as u64) as i64, n as i64]);
                 let raw = &set[j * n..(j + 1) * n];
                 let chan = &vecs[np + p_idx][j * 256..(j + 1) * 256];
                 r_ck.push(xxh64(&[raw, chan, &vecs[p_idx][j * 2..(j + 1) * 2]]));
             }
         }
-        owned.push((
-            format!("k{k}.index"),
-            "I64",
-            vec![2, np, 1, 2],
-            i64s(&r_idx),
-        ));
+        let idx = format!("k{k}.index");
+        owned.push((idx, "I64", vec![2, np, 1, 2], i64s(&r_idx)));
         owned.push((format!("k{k}.checksum"), "U64", vec![2, np, 1], u64s(&r_ck)));
         if k >= 3 {
             let (mut s_idx, mut s_ck) = (Vec::new(), Vec::new());
@@ -111,10 +102,8 @@ pub(crate) fn write_layer_projs(
                 s_idx.extend([a as i64, n as i64]);
                 s_ck.push(xxh64(&[&one, &svecs[np + p_idx], &svecs[p_idx]]));
             }
-            let (idx, sum) = (
-                format!("shared.k{k}.index"),
-                format!("shared.k{k}.checksum"),
-            );
+            let idx = format!("shared.k{k}.index");
+            let sum = format!("shared.k{k}.checksum");
             owned.push((idx, "I64", vec![1, np, 1, 2], i64s(&s_idx)));
             owned.push((sum, "U64", vec![1, np, 1], u64s(&s_ck)));
         }
@@ -124,22 +113,16 @@ pub(crate) fn write_layer_projs(
         ("signs.out", "I8", vec![128], signs),
     ];
     index.extend(refs(&owned));
-    put(
-        dir,
-        &format!("experts/exlr8-layer-{layer:03}.index.safetensors"),
-        &index,
-    );
+    let path = format!("experts/exlr8-layer-{layer:03}.index.safetensors");
+    put(dir, &path, &index);
 }
 
 pub(crate) fn write_dense_stubs(dir: &Path, layers: usize) {
     let norm = || ("norm.weight", "F32", vec![1], floats(&[1.0]));
     put(dir, "dense/exlr8-vocab.safetensors", &[norm()]);
     for l in 0..layers {
-        put(
-            dir,
-            &format!("dense/exlr8-dense-{l:03}.safetensors"),
-            &[norm()],
-        );
+        let path = format!("dense/exlr8-dense-{l:03}.safetensors");
+        put(dir, &path, &[norm()]);
     }
 }
 
@@ -207,10 +190,8 @@ fn check_axis_slicing(dir: &Path) {
     ];
     write(&k3_path, &refs(&both));
     let brel = Release::open(&big).width(3);
-    let (bg, bd) = (
-        "model.layers.1.mlp.experts.gate.weight",
-        "model.layers.1.mlp.experts.down.weight",
-    );
+    let bg = "model.layers.1.mlp.experts.gate.weight";
+    let bd = "model.layers.1.mlp.experts.down.weight";
     let (gw, dw) = (
         brel.packed(bg, None).unwrap(),
         brel.packed(bd, None).unwrap(),
@@ -354,7 +335,10 @@ fn check_mixed_widths(dir: &Path) {
     let sv = r.floats(&format!("{at}down.sv")).unwrap();
     assert_eq!((sv[0], sv[128]), (4.5, 3.5));
     let mix = trellis::mixed_for(trellis::Codebook::Mcg).unwrap();
-    for (p, shape) in [("gate", [2, 128, 128]), ("down", [2 * 128, 128, 1])] {
+    for (p, shape, axis, e1_shape) in [
+        ("gate", [2, 128, 128], 1, [1, 128, 128]),
+        ("down", [2 * 128, 128, 1], 2, [128, 128, 1]),
+    ] {
         let name = format!("{at}{p}.weight");
         assert_eq!(form_name(&r, &name), "trellis_mix");
         let set = r.packed(&name, None).unwrap();
@@ -368,16 +352,10 @@ fn check_mixed_widths(dir: &Path) {
         assert_eq!(mix.unpack_all(&set), want, "{p}");
         let second = r.packed_share(&name, (1, 1)).unwrap();
         assert_eq!(Some(second), mix.share(&set, [1, 2, 128 * 128], [1, 1]));
-        let axis = if p == "down" { 2 } else { 1 };
         let inner = r.packed_axis(&name, axis, (0, 128)).unwrap();
         assert_eq!(Some(inner), mix.share(&set, shape, [0, 128]), "{p}");
         let grid = r.packed_axes(&name, (1, 1), (axis, 0, 128)).unwrap();
         let e1 = mix.share(&set, [1, 2, 128 * 128], [1, 1]).unwrap();
-        let e1_shape = if p == "down" {
-            [128, 128, 1]
-        } else {
-            [1, 128, 128]
-        };
         assert_eq!(Some(grid), mix.share(&e1, e1_shape, [0, 128]), "{p}");
     }
     write_manifest(dir, "short", r#"{"layers": {"0": {"down": [3, 2, 4]}}}"#);
