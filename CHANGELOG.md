@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.7.2](https://github.com/kindlingai/tessera/compare/v0.7.1...v0.7.2) (2026-12-12)
+
+
+### Features
+
+* **cuda-trellis:** add q7x quad codebook with POPC-free decode ([#3031](https://github.com/kindlingai/tessera/issues/3031)) ([4625127](https://github.com/kindlingai/tessera/commit/4625127bd5e441a7630971a24e00967171bcbaaf))
+* **models,bundle:** add Ling-3.2-Flash (bailing_moe_v3_vl) hybrid KDA and gated MLA loader ([#2904](https://github.com/kindlingai/tessera/issues/2904)) ([2e2911f](https://github.com/kindlingai/tessera/commit/2e2911ff532a92487b4d00ed301ba9ac9f54afbd))
+* **qwen4:** support interleaved U8 sharded safetensors PLE tables and selective fetch ([#3049](https://github.com/kindlingai/tessera/issues/3049)) ([7bdb906](https://github.com/kindlingai/tessera/commit/7bdb906db05484b77613914b508b25928dff39f4))
+* **serve,speculate:** support live spec knob swaps on /tune/apply ([#3069](https://github.com/kindlingai/tessera/issues/3069)) ([8842345](https://github.com/kindlingai/tessera/commit/884234521a3094469687937d24cb6e6520c8aa4e))
+* **speculate:** add live SpecLen, draft_mode, and DualSelector knobs ([#3070](https://github.com/kindlingai/tessera/issues/3070)) ([525de7c](https://github.com/kindlingai/tessera/commit/525de7c4c0d51da2859349cfecec8fcc29cb422e))
+* **trellis:** support k2p5/k4p5 pmul1x_f16 in Blackwell MXFP8 prefill ([#3066](https://github.com/kindlingai/tessera/issues/3066)) ([eeb4936](https://github.com/kindlingai/tessera/commit/eeb493605ffde1ce3cbc72204f440adfe5162f90))
+
+
+### Bug Fixes
+
+* **checkpoint:** compare exlr8 matrices width by normalized quarter-bits ([#3047](https://github.com/kindlingai/tessera/issues/3047)) ([01dfaa7](https://github.com/kindlingai/tessera/commit/01dfaa798e395339f12b6efe7d24dbc2d585d35a))
+* **checkpoint:** detect language_model. full names in exlr8 vocab shards ([#3045](https://github.com/kindlingai/tessera/issues/3045)) ([b6bae26](https://github.com/kindlingai/tessera/commit/b6bae2652f34e98b76ec0f2649aaaaa69ba5911f))
+* **checkpoint:** read uncoded EXLR8 shared experts from dense ([#3081](https://github.com/kindlingai/tessera/issues/3081)) ([692891a](https://github.com/kindlingai/tessera/commit/692891acdc1f601e9b42e1915e4dc929007324c1))
+* **cuda-attention:** set pool_min_blocks=10 on sm_120/sm_121 to eliminate spill ([#3068](https://github.com/kindlingai/tessera/issues/3068)) ([e353788](https://github.com/kindlingai/tessera/commit/e35378815979b0ada1eb4e48a94326b7dd2be3b7))
+* **cuda-linear:** eliminate register spills in cuda_mxfp8_128_m3_sk ([#3078](https://github.com/kindlingai/tessera/issues/3078)) ([baae372](https://github.com/kindlingai/tessera/commit/baae372833c4308cd746972595f775e068f9d508))
+* **fixtures:** repoint inkling2 provenance to rewritten HF revision ([#2990](https://github.com/kindlingai/tessera/issues/2990)) ([80dfea6](https://github.com/kindlingai/tessera/commit/80dfea63d3c5404bc489d1174cdb4e1cabb1cee9))
+* **recipe:** show the HTTPS CPU refusal on the Hub path ([#3039](https://github.com/kindlingai/tessera/issues/3039)) ([2d28b89](https://github.com/kindlingai/tessera/commit/2d28b89a6a0b32bba20c6ed176a4975914c01346))
+* **recipe:** verify the Windows model-loader process on each connection ([#3056](https://github.com/kindlingai/tessera/issues/3056)) ([a0cd31f](https://github.com/kindlingai/tessera/commit/a0cd31f5197a7dca2823ed0d296f0ef5275d3b9f))
+
+
+### Performance
+
+* **codegen:** use native OCP FP8 rounding on gfx950 ([#3063](https://github.com/kindlingai/tessera/issues/3063)) ([3137304](https://github.com/kindlingai/tessera/commit/31373045841934848486e895be7b00c42110196a))
+* **cuda-attention:** add vector-decay (KDA) support and PDL to cuda_delta_dec_fast ([#3065](https://github.com/kindlingai/tessera/issues/3065)) ([47b719d](https://github.com/kindlingai/tessera/commit/47b719d77b264344cb95cc630fc8aaf3391c437a))
+* **cuda-dflash:** fuse M=5..16 MXFP8 SwiGLU in mxfp8_verify ([#3079](https://github.com/kindlingai/tessera/issues/3079)) ([c3949ac](https://github.com/kindlingai/tessera/commit/c3949acf91c9f90c9f72b5db0e96e83218de378e))
+* **cuda-dflash:** fuse M=5..16 MXFP8+BF16 hc_down_inject in mxfp8_verify ([#3080](https://github.com/kindlingai/tessera/issues/3080)) ([29968d0](https://github.com/kindlingai/tessera/commit/29968d0a73d00437a36a51e0f79e85588fcdb924))
+* **cuda-gqa256:** enable FP8 MMA on sm_120 for prefill rows &gt;= 64 ([#3075](https://github.com/kindlingai/tessera/issues/3075)) ([09ae9dd](https://github.com/kindlingai/tessera/commit/09ae9dd08f5afe2e10d458ce056f10db7f546af8))
+* **cuda-kernels:** fuse 4-stream mHC RMSNorm + 24-col proj + scale/bias ([#3086](https://github.com/kindlingai/tessera/issues/3086)) ([bea2543](https://github.com/kindlingai/tessera/commit/bea2543cfabc778cc3b1a3e429221a251840423f))
+* **cuda-linear:** fuse M=1 MXFP8+BF16 hc_down_inject in mxfp8_narrow ([#3077](https://github.com/kindlingai/tessera/issues/3077)) ([42b62e5](https://github.com/kindlingai/tessera/commit/42b62e5c279131b5c8a7db226c5dc5117cb9cf7b))
+* **cuda-linear:** hand off sm_120 M=1 K&gt;=1024 MXFP8 decode to fast_gemv_mxfp8 ([#3040](https://github.com/kindlingai/tessera/issues/3040)) ([b459518](https://github.com/kindlingai/tessera/commit/b45951892deac530a7ad07a1270a1197bb03a116))
+* **cuda-rocm-qsa:** parallelize fast_qsa_keys_inc block dedup scan ([#3073](https://github.com/kindlingai/tessera/issues/3073)) ([ef2867e](https://github.com/kindlingai/tessera/commit/ef2867e921dcc15d7d2038307d1f60b39879b6b2))
+* **cuda-rocm-qsa:** set fast_qsa score_batch=512 on sm_120 ([#3074](https://github.com/kindlingai/tessera/issues/3074)) ([055aeb7](https://github.com/kindlingai/tessera/commit/055aeb742dfc468f705b0407aec2d01d887c7ed1))
+* **cuda:** native Blackwell mma_mx8 path for picked_bf16 MXFP8 MoE ([#3084](https://github.com/kindlingai/tessera/issues/3084)) ([e6bd493](https://github.com/kindlingai/tessera/commit/e6bd49382486ddb359e0ea13af32335b3ddc4cb7))
+* **linear:** share trellis tile lookups in gfx9 picked products ([#3061](https://github.com/kindlingai/tessera/issues/3061)) ([7e1fca1](https://github.com/kindlingai/tessera/commit/7e1fca114fb163b2b98da9a0a9a9adf6c241d6d3))
+* **metal-attention:** use BF16 queries, fast INT4 unpack, and skip-rescale in Metal 4 mla_tx ([#3043](https://github.com/kindlingai/tessera/issues/3043)) ([82b81fc](https://github.com/kindlingai/tessera/commit/82b81fc4dd1606559f4d8a98f92795f101beafc6))
+* **metal-kernels:** fuse 4-stream mHC RMS-proj, pre-mix, and slice/gate peeling ([#3042](https://github.com/kindlingai/tessera/issues/3042)) ([96cc9d9](https://github.com/kindlingai/tessera/commit/96cc9d9d2751129617433b5a82a0b5a116421c33))
+* **metal-linear:** add half-width (k1p5/k2p5/k4p5) and trellis_mix_pmul1x_f16 Metal decoders ([#3044](https://github.com/kindlingai/tessera/issues/3044)) ([ec00ae3](https://github.com/kindlingai/tessera/commit/ec00ae30f1ea1abe9082aa8a6ba954449b6c8681))
+* **metal-linear:** add Metal trellis_metal and Metal 4 tensor-op support for mul1_f16 (K2..K6) ([#3057](https://github.com/kindlingai/tessera/issues/3057)) ([b358af0](https://github.com/kindlingai/tessera/commit/b358af047daa7e7e9076a545cb1b2cb65885f087))
+* **metal-linear:** compile-time dense entries and cheaper decode for pmul1x-f16 ([#3048](https://github.com/kindlingai/tessera/issues/3048)) ([cb24aad](https://github.com/kindlingai/tessera/commit/cb24aada38c02f7c2a296c57a8ffdaf11432dcd7))
+* **metal-linear:** dequant MXFP8/FP8 to BF16 for Metal 4 dynamic-K matmul and optimize bm_mxfp8 decode ([#3062](https://github.com/kindlingai/tessera/issues/3062)) ([8e11263](https://github.com/kindlingai/tessera/commit/8e112635c7e8ddd3a4a1318e6762ba53d60b6190))
+* **rocm-linear:** run pmul1x-f16 on rocm_trellis_mma and trim pair decode on gfx1151 ([#3046](https://github.com/kindlingai/tessera/issues/3046)) ([93e052c](https://github.com/kindlingai/tessera/commit/93e052cc9395ba4ca98d8910542df96370c49af1))
+* **rules:** extend cuda_gdn_ab max rows from 8 to 16 ([#3071](https://github.com/kindlingai/tessera/issues/3071)) ([72d6a29](https://github.com/kindlingai/tessera/commit/72d6a292befbbd75ae60ee9781939c3b5f11fc2e))
+* **rules:** lift cuda_bf16_multi narrow multi-output limit from 8 to 16 rows ([#3072](https://github.com/kindlingai/tessera/issues/3072)) ([82a0fb3](https://github.com/kindlingai/tessera/commit/82a0fb37ca19519b364e6b90104b827df6a1eed4))
+
 ## [0.7.1](https://github.com/kindlingai/tessera/compare/v0.7.0...v0.7.1) (2026-12-12)
 
 
