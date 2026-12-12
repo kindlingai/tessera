@@ -40,11 +40,8 @@ impl Case<'_> {
     fn info(&self, sz: &[(DimName, u64)], arch: &str, sp: &str) -> (Option<u64>, Shape, String) {
         let p = lower(self.0, 0, sz, &dev(arch, 273e9, self.1, self.2, sp)).unwrap();
         let s = p.steps.iter().find(|s| s.kernel.name() == self.3).unwrap();
-        (
-            s.kernel.load_key(),
-            s.launches()[0].shape,
-            fixed_meta(s).1.to_owned(),
-        )
+        let meta = fixed_meta(s).1.to_owned();
+        (s.kernel.load_key(), s.launches()[0].shape, meta)
     }
     fn check(
         &self,

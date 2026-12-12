@@ -252,27 +252,16 @@ fn hist_load(k: &SortHist, _: usize) -> Option<Load> {
     )
 }
 
-fn launch(across: usize, down: usize, threads: usize, args: Vec<Arg>) -> Vec<Launch> {
-    vec![Launch {
-        args,
-        shape: Shape::grid((across, down), threads),
-    }]
-}
-
 fn hist_launches(k: &SortHist, step: &Step) -> Vec<Launch> {
-    launch(
-        k.sort_blocks,
-        1,
-        THREADS,
-        vec![
-            step.read(0),
-            step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.sort_blocks),
-        ],
-    )
+    let args = vec![
+        step.read(0),
+        step.out(),
+        Arg::count(k.rows),
+        Arg::count(k.count),
+        Arg::count(k.first),
+        Arg::count(k.sort_blocks),
+    ];
+    crate::one_launch(args, Shape::grid((k.sort_blocks, 1), THREADS))
 }
 
 /// Pass 2 of deterministic sort: prefix sums and tile schedule.
@@ -314,21 +303,17 @@ fn prefix_load(k: &SortPrefix, _: usize) -> Option<Load> {
 fn prefix_launches(k: &SortPrefix, step: &Step) -> Vec<Launch> {
     let off_start = k.sort_blocks * k.count;
     let zero: u64 = 0;
-    launch(
-        1,
-        1,
-        THREADS,
-        vec![
-            step.read(0),
-            step.out(),
-            Arg::at(step.write, off_start),
-            Arg::value(&zero),
-            Arg::at(step.write, off_start + k.count + 1),
-            Arg::count(k.count),
-            Arg::count(k.sort_blocks),
-            Arg::count(k.tile_m),
-        ],
-    )
+    let args = vec![
+        step.read(0),
+        step.out(),
+        Arg::at(step.write, off_start),
+        Arg::value(&zero),
+        Arg::at(step.write, off_start + k.count + 1),
+        Arg::count(k.count),
+        Arg::count(k.sort_blocks),
+        Arg::count(k.tile_m),
+    ];
+    crate::one_launch(args, Shape::grid((1, 1), THREADS))
 }
 
 /// Pass 3 of deterministic sort: stable scatter into `perm`.
@@ -365,41 +350,30 @@ fn scatter_load(k: &SortScatter, _: usize) -> Option<Load> {
 }
 
 fn scatter_launches(k: &SortScatter, step: &Step) -> Vec<Launch> {
-    launch(
-        k.sort_blocks,
-        1,
-        32,
-        vec![
-            step.read(0),
-            step.read(1),
-            Arg::at(step.reads[1], k.sort_blocks * k.count),
-            step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::count(k.sort_blocks),
-        ],
-    )
+    let args = vec![
+        step.read(0),
+        step.read(1),
+        Arg::at(step.reads[1], k.sort_blocks * k.count),
+        step.out(),
+        Arg::count(k.rows),
+        Arg::count(k.count),
+        Arg::count(k.first),
+        Arg::count(k.sort_blocks),
+    ];
+    crate::one_launch(args, Shape::grid((k.sort_blocks, 1), 32))
 }
 
-const GEMM_ENTRIES: [&str; 16] = [
-    "pbf16_gemm_bf16_bf16",
-    "pbf16_gemm_bf16_f32",
-    "pbf16_gemm_f32_bf16",
-    "pbf16_gemm_f32_f32",
-    "pbf16_gemm_bm64_bf16_bf16",
-    "pbf16_gemm_bm64_bf16_f32",
-    "pbf16_gemm_bm64_f32_bf16",
-    "pbf16_gemm_bm64_f32_f32",
-    "pbf16_gu_bf16_bf16",
-    "pbf16_gu_bf16_f32",
-    "pbf16_gu_f32_bf16",
-    "pbf16_gu_f32_f32",
-    "pbf16_gu_bm64_bf16_bf16",
-    "pbf16_gu_bm64_bf16_f32",
-    "pbf16_gu_bm64_f32_bf16",
-    "pbf16_gu_bm64_f32_f32",
-];
+macro_rules! io_entries {
+    ($($base:literal),+) => {[$(
+        concat!($base, "_bf16_bf16"),
+        concat!($base, "_bf16_f32"),
+        concat!($base, "_f32_bf16"),
+        concat!($base, "_f32_f32"),
+    )+]};
+}
+
+const GEMM_ENTRIES: [&str; 16] =
+    io_entries!("pbf16_gemm", "pbf16_gemm_bm64", "pbf16_gu", "pbf16_gu_bm64");
 
 fn gemm_entry(x_f32: bool, out_f32: bool, fused: bool, tile_m: usize) -> &'static str {
     let idx = (usize::from(fused) << 3)

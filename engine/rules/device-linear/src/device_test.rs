@@ -32,12 +32,8 @@ pub(crate) fn fixed_src(k: &dyn Kernel) -> (&'static str, &'static str) {
     (entry, text[Backend::Cuda])
 }
 fn step_names(g: &Graph, m: u64, d: &Device) -> Vec<&'static str> {
-    lower(g, 0, &[(Rows, m)], d)
-        .unwrap()
-        .steps
-        .into_iter()
-        .map(|s| s.kernel.name())
-        .collect()
+    let plan = lower(g, 0, &[(Rows, m)], d).unwrap();
+    plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 type Entry = (&'static str, &'static str, usize);
 /// The first `propose_mm` draft's kernel, entry and read count.
@@ -133,9 +129,8 @@ fn fast_mm_selection() {
     assert_eq!(sh(128, 64, 8, "mxfp8", &[]), None);
     // Fused epilogues: residual, bias, SwiGLU, mul, silu, GELU, bias+residual.
     let base = linear(&rows, 4096, 12288);
-    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
-        .ty
-        .clone();
+    let y = base.entries[0].outputs[0].node.0 as usize;
+    let out_ty = base.nodes[y].ty.clone();
     let (eb, em) = ("tessera_mm_bf16", "tessera_mm_mxfp8_r8");
     for (g, reads) in [
         (with_epi(base.clone(), 1), 3),
@@ -583,9 +578,8 @@ fn bf16_norm_blk_knobs() {
 #[test]
 fn mx8_epilogue_reads() {
     let base = linear(&[Dim::bounded(Rows, 512)], 6144, 6144);
-    let out_ty = base.nodes[base.entries[0].outputs[0].node.0 as usize]
-        .ty
-        .clone();
+    let y = base.entries[0].outputs[0].node.0 as usize;
+    let out_ty = base.nodes[y].ty.clone();
     let tanh = with_stage(base.clone(), Stage::Act(Act::Tanh), None);
     for g in [
         with_epi(base.clone(), 1),
@@ -614,11 +608,8 @@ fn gb10_sibling_rows() {
     }
     let fused = |s: &tessera_lower::Step| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry.contains("_r8_m"));
     let any = |r| {
-        lower(&g, 0, &[(Rows, r)], &dev)
-            .unwrap()
-            .steps
-            .iter()
-            .any(fused)
+        let plan = lower(&g, 0, &[(Rows, r)], &dev).unwrap();
+        plan.steps.iter().any(fused)
     };
     assert_eq!((any(2), any(4), any(8)), (false, false, true));
 }
