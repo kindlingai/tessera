@@ -4,7 +4,7 @@ use crate::start::Options;
 use crate::task::Load;
 use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
 use crate::task::intake::{Arrival, Feed};
-use crate::task::tune::{Served, Tuner};
+use crate::task::tune::{ReloadMode, Served, Tuner};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -333,7 +333,8 @@ fn drain_on_apply(tuner: &Tuner) {
 #[test]
 fn spec_measures() {
     spec_load(&[], None, |load, engine, at, slot| {
-        let (live, tuner) = Served::reloadable(load, words(), engine, Some(at), true);
+        let (live, tuner) =
+            Served::tuned(load, words(), engine, Some(at), true, ReloadMode::SpecFull);
         let body = br#"{"recipe": {"shape": [["attn_res:warps", 4]]}}"#;
         assert!(live.tune.unwrap().apply(body).is_ok());
         drain_on_apply(&tuner.unwrap());
@@ -355,7 +356,8 @@ fn spec_measures() {
 fn spec_schema() {
     let peers = Some("127.0.0.1:12001,127.0.0.1:12002");
     spec_load(&["batch:rows=2"], peers, |load, engine, at, _| {
-        let (fixed, live) = Served::reloadable(load, words(), engine, Some(at), true);
+        let (fixed, live) =
+            Served::tuned(load, words(), engine, Some(at), true, ReloadMode::SpecFull);
         assert!(live.is_none());
         let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
         assert!(refused.contains("cannot reload"), "{refused}");

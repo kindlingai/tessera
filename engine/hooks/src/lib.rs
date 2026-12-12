@@ -561,6 +561,12 @@ pub trait Hooks {
     fn moe_shape(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Reads a runtime knob from the active recipe.
+    fn knob(&self, _kernel: &str, _name: &str) -> Option<usize> {
+        None
+    }
+    /// Swaps runtime knobs without relowering plans.
+    fn set_knobs(&mut self, _knobs: &tessera_lower::Knobs) {}
     /// This engine's rank, when launches cross ranks.
     fn rank(&self) -> Option<u32>;
     /// The page table, when kept rows are paged.

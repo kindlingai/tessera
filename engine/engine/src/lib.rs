@@ -63,6 +63,7 @@ pub use tessera_engine_hooks::{
 pub use tessera_speculate::{
     BatchDFlash, BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
     DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
+    is_live_spec,
 };
 
 // The front end reaches the engine crates only through these.

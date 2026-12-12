@@ -141,6 +141,11 @@ impl<'a> Round<'a, DFlash<'a>> {
         self
     }
 
+    /// Swaps live knobs in place without dropping batch state.
+    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
+        self.core.apply_knobs(knobs, chunk);
+    }
+
     fn exact_reuse(&self) -> bool {
         self.reuse && self.core.target.exact_tail_reusable()
     }

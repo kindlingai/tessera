@@ -51,6 +51,7 @@ fn knobs_set_policies() {
         core.tune(&|_, _| None);
         assert_eq!(core.draft_temp_cap_milli, 0);
         assert_eq!(core.draft_temp_cap(), None);
+        assert_eq!(probe(core), (150, [200, 200], false));
         let mode = lone(&set);
         assert_eq!((mode.promote(ONE, 149), mode.tail(150)), (false, true));
     });

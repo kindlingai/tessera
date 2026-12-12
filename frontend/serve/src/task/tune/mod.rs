@@ -15,8 +15,8 @@ use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::{Engine, Graph, Recipe};
 use tessera_tasks::api::{Generator, Model, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
-pub(crate) use tuner::Tuner;
 pub(in crate::task) use tuner::{Asked, prepare, reopen};
+pub(crate) use tuner::{ReloadMode, Tuner};
 
 /// Profiles answers on the model, as `body` asks.
 fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {
@@ -127,20 +127,21 @@ impl Served {
         }
     }
 
-    /// Like `new`, allowing `/tune/apply` reloads on a single rank.
-    pub(crate) fn reloadable(
+    /// Like `new`, allowing `/tune/apply` under `mode` on a single rank.
+    pub(crate) fn tuned(
         load: &Load,
         generate: Generate,
         engine: &mut Engine,
         at: Option<(&Graph, &Recipe)>,
         batched: bool,
+        mode: ReloadMode,
     ) -> (Self, Option<Arc<Tuner>>) {
         let wake = Wake::default();
         let (tune, live) = match at {
             Some(at) => {
                 let tuner = build_tuner(load, engine, at, &wake, batched);
                 if load.options.ranks.alone() {
-                    let tuner = Arc::new(tuner);
+                    let tuner = Arc::new(tuner.reload_mode(mode));
                     (Some(tuner.clone() as Arc<dyn Tune>), Some(tuner))
                 } else {
                     (Some(Arc::new(Fixed(tuner)) as Arc<dyn Tune>), None)

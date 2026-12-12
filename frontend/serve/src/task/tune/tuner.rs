@@ -201,6 +201,17 @@ pub(crate) struct Asked {
     pub(crate) recipe: Recipe,
     /// The request body, sent on to the other ranks.
     pub(crate) ask: Vec<u8>,
+    /// True when only live speculation knobs changed.
+    pub(crate) live: bool,
+}
+
+/// Which reload paths a tuner accepts on `/tune/apply`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReloadMode {
+    #[default]
+    Full,
+    SpecFull,
+    SpecOnly,
 }
 
 /// The apply stage and the last reload, under one lock.
@@ -271,6 +282,8 @@ pub(crate) struct Tuner {
     ranked: bool,
     /// Answers the engine runs at once.
     slots: usize,
+    /// Reload mode for `/tune/apply`.
+    mode: ReloadMode,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -308,7 +321,14 @@ impl Tuner {
             profiles: (Mutex::new(profiles), sender),
             ranked: false,
             slots: 1,
+            mode: ReloadMode::Full,
         }
+    }
+
+    /// Sets which reload paths `/tune/apply` accepts.
+    pub(crate) fn reload_mode(mut self, mode: ReloadMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     /// The same tuner, leading the ranks that follow.
@@ -353,6 +373,12 @@ impl Tuner {
         *lock(&self.probe) = engine.probe();
         *lock(&self.recipe) = recipe.clone();
         lock(&self.reload).done(seconds, error);
+    }
+
+    /// Records a fast-path live knob swap.
+    pub(crate) fn loaded_live(&self, recipe: &Recipe, seconds: f64) {
+        *lock(&self.recipe) = recipe.clone();
+        lock(&self.reload).done(seconds, None);
     }
 
     /// The running recipe with the asked fields replaced.
@@ -530,7 +556,10 @@ fn knob_row(
     default: Option<u64>,
     legacy_env: Option<&str>,
 ) -> Value {
-    let mut row = json!({"kernel": kernel, "name": name, "least": range.0, "most": range.1});
+    let live = kernel == "spec" && tessera_engine::is_live_spec(name);
+    let mut row = json!({
+        "kernel": kernel, "name": name, "least": range.0, "most": range.1, "live": live,
+    });
     if let Some(env) = legacy_env {
         row["legacy_env"] = json!(env);
     }
@@ -838,14 +867,52 @@ impl Tune for Tuner {
     }
 
     fn apply(&self, ask: &[u8]) -> Result<Value, String> {
-        let (recipe, lowers) = self.read(ask)?;
+        let current = lock(&self.recipe).clone();
+        let (recipe, lowers) = merged(&current, ask, self.chunk)?;
+        let live = self.mode != ReloadMode::Full && only_live_spec(&current, &recipe);
+        if live {
+            let asked = Asked {
+                recipe,
+                ask: ask.to_vec(),
+                live: true,
+            };
+            lock(&self.reload).ask(asked)?;
+            self.asker.asked();
+            return Ok(json!({"applying": true, "live": true}));
+        }
+        if self.mode == ReloadMode::SpecOnly {
+            return Err("only live spec knobs reload: restart with the recipe".into());
+        }
         // A recipe that does not lower never reaches the engine.
         let lowered = self.lowered(&recipe, &lowers)?;
-        let ask = ask.to_vec();
-        lock(&self.reload).ask(Asked { recipe, ask })?;
+        let asked = Asked {
+            recipe,
+            ask: ask.to_vec(),
+            live: false,
+        };
+        lock(&self.reload).ask(asked)?;
         self.asker.asked();
-        Ok(json!({"applying": true, "lowered": lowered}))
+        Ok(json!({"applying": true, "live": false, "lowered": lowered}))
     }
+}
+
+fn is_live_entry(spot: &str) -> bool {
+    let Some((kernel, rest)) = spot.split_once(':') else {
+        return false;
+    };
+    kernel == "spec" && tessera_engine::is_live_spec(rest.split_once(',').map_or(rest, |(n, _)| n))
+}
+
+/// Whether `now` and `next` differ only on live `spec` knobs.
+pub(super) fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
+    let (mut a, mut b) = (now.clone(), next.clone());
+    (a.shape, b.shape) = (Knobs::default(), Knobs::default());
+    let keep = |e: &(String, u64)| !is_live_entry(&e.0);
+    let (na, nb) = (
+        Vec::<(String, u64)>::from(now.shape.clone()),
+        Vec::<(String, u64)>::from(next.shape.clone()),
+    );
+    a == b && na.into_iter().filter(keep).eq(nb.into_iter().filter(keep))
 }
 
 /// Opens under `recipe`, else under `current`. Gives the one used.

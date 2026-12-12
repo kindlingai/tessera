@@ -8,7 +8,7 @@ use super::draft::{
 use super::generate::{
     VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv, warm_spec_cap,
 };
-use super::tune::{Served, Tuner, reopen};
+use super::tune::{ReloadMode, Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -193,7 +193,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         .rank_thresholds()
         .0;
     check_lowering(o, &mut engine, Some((slots * (depth + 1)).min(own)))?;
-    let served = serving(load, b.mode, &mut engine, (target, &recipe), s, false)?;
+    let (served, _) = serving(load, b.mode, &mut engine, (target, &recipe), s, false, None)?;
     let adp = auto_batch_adaptive(slots, load.on("--spec-len"), engine.moe_shape());
     let sl = spec_len(load, dk, CostModel::mtp(), false, adp);
     let err = |e: tessera_engine::Error| e.to_string();
@@ -321,6 +321,12 @@ fn serve_mtp(
             break;
         };
         let start = Instant::now();
+        if asked.live {
+            engine.set_knobs(&asked.recipe.shape);
+            tuner.loaded_live(&asked.recipe, start.elapsed().as_secs_f64());
+            kept.recipe = asked.recipe;
+            continue;
+        }
         let mut saved = engine.take_host_kv();
         drop((engine, drafter));
         let open = |r: &Recipe| {
@@ -450,7 +456,14 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     });
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let at = graph.as_ref().map(|g| (g, &recipe));
-    let served = Served::reloadable(load, generate, &mut engine, at, batched);
+    let served = Served::tuned(
+        load,
+        generate,
+        &mut engine,
+        at,
+        batched,
+        ReloadMode::SpecFull,
+    );
     serve_mtp(
         load,
         &settings,
@@ -560,13 +573,14 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     super::draft::warm_drafter(o, &engine, &mut drafter)?;
     warm_mtp(o, &mut mtp, max_mtp)?;
     let batched = o.slots > 1;
-    let served = serving(
+    let (served, _) = serving(
         load,
         b.mode,
         &mut engine,
         (target, &recipe),
         &settings,
         batched,
+        None,
     )?;
     let batch_auto = auto_batch_adaptive(o.slots, load.on("--spec-len"), engine.moe_shape());
     let d_auto = auto_dflash_adaptive(

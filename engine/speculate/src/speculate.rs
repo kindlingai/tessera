@@ -52,13 +52,30 @@ impl<'a> Speculate<'a> {
 
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        self.policy.suffix = SuffixCfg::from_knob(&knob);
-        self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
-        self.draft_temp_cap = draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0));
+        self.set_live(read_live(&knob));
         self.dflash_overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self.tree = TreeConfig::from_knobs(&knob).filter(|c| c.budget > 1);
         self
     }
+
+    fn set_live(&mut self, (suffix, gumbel, cap): (SuffixCfg, bool, Option<f32>)) {
+        (self.policy.suffix, self.gumbel_coupled, self.draft_temp_cap) = (suffix, gumbel, cap);
+    }
+
+    /// Swaps live knobs in place without dropping timing state.
+    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs) {
+        self.target.set_knobs(knobs);
+        let live = read_live(&|k, n| self.target.knob(k, n));
+        self.set_live(live);
+    }
+}
+
+fn read_live(knob: &impl Fn(&str, &str) -> Option<usize>) -> (SuffixCfg, bool, Option<f32>) {
+    (
+        SuffixCfg::from_knob(knob),
+        knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
+        draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0)),
+    )
 }
 
 spec_entry!(

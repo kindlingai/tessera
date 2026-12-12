@@ -1,5 +1,6 @@
 use super::tuner::{
-    Asked, Measure, Reload, Tuner, plain_entries, prepare, prompts, reopen, run, step_us, values,
+    Asked, Measure, Reload, ReloadMode, Tuner, plain_entries, prepare, prompts, reopen, run,
+    step_us, values,
 };
 use crate::Slot;
 use crate::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
@@ -39,10 +40,14 @@ fn toy() -> (Engine, Graph, Recipe) {
 
 /// The same, with the tuner. The running recipe bars `k`.
 fn tuned_slot() -> (Slot, Arc<Tuner>) {
+    tuned_mode(ReloadMode::Full)
+}
+
+fn tuned_mode(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
     let (engine, g, recipe) = toy();
     let asker = Turns::new(RULES).seat("m", 0, 0).asker();
     let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
-    let tuner = Arc::new(tuner.slots(4));
+    let tuner = Arc::new(tuner.slots(4).reload_mode(mode));
     let generator = Arc::new(MockGenerator::default());
     (
         loaded_as(&generator, |m| m.tune = Some(tuner.clone())),
@@ -144,6 +149,9 @@ fn schema_kinds() {
     let with_def = find("listed_split", "row_cap");
     assert!(with_def["kind"] == "plain" && with_def["default"] == 16);
     assert_eq!(find("kv", "grow_percent")["default"], json!(200));
+    assert_eq!(find("spec", "suffix_max")["live"], json!(true));
+    assert_eq!(find("spec", "tree_budget")["live"], json!(false));
+    assert_eq!(warps["live"], json!(false));
     const E: KnobEntry = KnobEntry {
         name: "tile",
         value: 8,
@@ -235,6 +243,7 @@ fn reload_stages() {
     let asked = || Asked {
         recipe: Recipe::default(),
         ask: Vec::new(),
+        live: false,
     };
     let mut reload = Reload::default();
     assert!(!reload.applying() && reload.take().is_none());
@@ -364,4 +373,24 @@ fn reopen_shapes() {
     let (_, now, failed) = reopen(&candidate, current.clone(), open).unwrap();
     assert_eq!((now.shape, failed), (current.shape, None));
     assert_eq!(seen.take(), [Some(2)]);
+}
+
+#[test]
+fn live_spec_apply() {
+    let (slot, tuner) = tuned_mode(ReloadMode::SpecOnly);
+    let body = json!({"recipe": {"shape": [["spec:suffix_max", 64]]}});
+    let (st, res) = json(&slot, "/tune/apply", Some(body));
+    assert!(st == 200 && res["applying"] == true && res["live"] == true);
+    let asked = tuner.take().unwrap();
+    assert!(asked.live && asked.recipe.shape.get("spec", "suffix_max") == Some(64));
+    tuner.loaded_live(&asked.recipe, 0.001);
+    assert_eq!(json(&slot, "/tune/recipe", None).1["loads"], json!(1));
+    assert_eq!(
+        refused(&slot, "/tune/apply", json!([["spec:tree_budget", 8]])).0,
+        400
+    );
+    assert_eq!(
+        refused(&slot, "/tune/apply", json!([["attn_res:warps", 4]])).0,
+        400
+    );
 }
