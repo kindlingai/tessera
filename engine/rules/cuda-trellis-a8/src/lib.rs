@@ -1,10 +1,12 @@
 //! Int8 activation (A8) path for rotated pmul1x-f16 trellis matmuls.
 
 use tessera_device::{f32_only, io_defs};
-use tessera_graph::Order;
+use tessera_graph::{DimName, Order};
+use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Kernel, Launch, Load, Shape, Step};
+use tessera_lower::module::Target;
+use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
 
 /// Device code that `prefill.cu` includes for `DTR_A8` entries.
 pub const A8_CUH: &str = include_str!("a8.cuh");
@@ -27,8 +29,95 @@ tessera_device::device_module!(
     )
 );
 
+macro_rules! a8_knobs {
+    ($($kernel:literal as $name:ident;)*) => {$(
+        tessera_registry::knob_table! {
+            kernel $kernel as $name;
+            a8 = 0, knob 0..=1;
+            a8_scale = 0, knob 0..=1;
+        }
+    )*};
+}
+
+a8_knobs! {
+    "trellis_mma" as MmaA8;
+    "trellis_turned" as TurnedA8;
+}
+
+/// Prefill entry names by tile rows, `k2` and split.
+macro_rules! pre_names {
+    ($($nt:literal),*) => {[$(pre_names!(@k2 $nt; 3, 4, 5, 6, 8)),*]};
+    (@k2 $nt:literal; $($k2:literal),*) => {[$([
+        concat!("dtr_pre_pmul_i8_k", $k2, "_", $nt),
+        concat!("dtr_pre_pmul_i8_k", $k2, "_", $nt, "s"),
+    ]),*]};
+}
+
+/// The int8 prefill entry for `nt` tile rows.
+pub fn pre_entry(nt: usize, k2: u32, split: bool) -> &'static str {
+    const NAMES: [[[&str; 2]; 5]; 3] = pre_names!(4, 8, 16);
+    let ki = [3, 4, 5, 6, 8]
+        .iter()
+        .position(|&v| v == k2)
+        .expect("A8 width");
+    NAMES[nt.ilog2() as usize - 2][ki][usize::from(split)]
+}
+
+/// A8 mode of a dense prefill site.
+pub fn dense_mode(tree: &Tree, mm: T, d: &Dense) -> u32 {
+    let rows = tree.size(DimName::Rows).unwrap_or(d.m as u64);
+    let target = Target {
+        rows,
+        chip: &tree.chip,
+    };
+    let kernel = if d.turned() {
+        "trellis_turned"
+    } else {
+        "trellis_mma"
+    };
+    // A set `mx8_f16` keeps the MXFP8 path.
+    if tree
+        .knobs
+        .lookup_at(kernel, "mx8_f16", &target)
+        .is_some_and(|v| v != 0)
+    {
+        return 0;
+    }
+    let on = if d.turned() {
+        let t = TurnedA8::at(&tree.knobs, target);
+        [t.a8(), t.a8_scale()]
+    } else {
+        let t = MmaA8::at(&tree.knobs, target);
+        [t.a8(), t.a8_scale()]
+    };
+    let ok = [d.turned(), tree.compute_at(mm) == Compute::Bf16];
+    mode(on, &tree.chip, [d.k2, d.book], ok, d.k)
+}
+
+/// Int8 prep draft, or `plain` when A8 is off.
+pub fn prep_or(
+    d: &Dense,
+    mode: u32,
+    min_blocks: Option<u32>,
+    reads: Vec<Read>,
+    plain: impl FnOnce(Vec<Read>) -> Draft,
+) -> Draft {
+    if mode == 0 {
+        return plain(reads);
+    }
+    let (m, k, x_bf16) = (d.m, d.k, d.x_bf16);
+    let prep = A8Prep {
+        m,
+        k,
+        mode,
+        x_bf16,
+        min_blocks,
+    };
+    Draft::new(prep, reads, xpre_len(m, k, mode))
+}
+
 /// A8 mode: 0 off, 1 token scales, 2 block scales.
-pub fn dense_mode(
+pub fn mode(
     [on, block]: [usize; 2],
     chip: &str,
     [k2, book]: [u32; 2],
@@ -54,7 +143,7 @@ fn int8_mma(chip: &str) -> bool {
 }
 
 /// Prep output words: tiles, scales, token maxima.
-pub fn xpre_len(m: usize, k: usize, mode: u32) -> usize {
+fn xpre_len(m: usize, k: usize, mode: u32) -> usize {
     let (tiles, blocks) = (m.div_ceil(64), k / BLOCK);
     let data = tiles * blocks * 8 * TILE_WORDS;
     match mode {
@@ -129,12 +218,12 @@ pub fn quantize(v: &[f32]) -> (Vec<i32>, f32) {
     shared,
     unproven,
 )]
-pub struct A8Prep {
-    pub m: usize,
-    pub k: usize,
-    pub mode: u32,
-    pub x_bf16: bool,
-    pub min_blocks: Option<u32>,
+struct A8Prep {
+    m: usize,
+    k: usize,
+    mode: u32,
+    x_bf16: bool,
+    min_blocks: Option<u32>,
 }
 
 fn prep_accepts(p: &A8Prep, input: usize, form: &dyn Stored) -> bool {

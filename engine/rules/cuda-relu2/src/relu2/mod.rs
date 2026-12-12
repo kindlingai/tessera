@@ -817,7 +817,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = PrefillRelu2Tune::at(&tree.knobs, target);
     let whole = whole_experts(tree, m.down_reads[1], m.down.count);
     let a8_ok = |k2, book, k| {
-        tessera_cuda_trellis_a8::dense_mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
+        tessera_cuda_trellis_a8::mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
     };
     let a8 = tune.a8() != 0 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
     let mx8 =

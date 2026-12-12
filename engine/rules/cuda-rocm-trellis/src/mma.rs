@@ -382,11 +382,7 @@ macro_rules! pre_k2_entry {
     ($nt:literal, $t:expr) => {
         match ($t.book, $t.bits) {
             (5, _) => pre_k2_entry!(@pair "dtr_pre_m1f_", $nt, $t.ks > 1),
-            (3, 3) if $t.a8 != 0 => pre_k2_entry!(@pair "dtr_pre_pmul_i8_k3_", $nt, $t.ks > 1),
-            (3, 4) if $t.a8 != 0 => pre_k2_entry!(@pair "dtr_pre_pmul_i8_k4_", $nt, $t.ks > 1),
-            (3, 5) if $t.a8 != 0 => pre_k2_entry!(@pair "dtr_pre_pmul_i8_k5_", $nt, $t.ks > 1),
-            (3, 6) if $t.a8 != 0 => pre_k2_entry!(@pair "dtr_pre_pmul_i8_k6_", $nt, $t.ks > 1),
-            (3, 8) if $t.a8 != 0 => pre_k2_entry!(@pair "dtr_pre_pmul_i8_k8_", $nt, $t.ks > 1),
+            (3, k2) if $t.a8 != 0 => tessera_cuda_trellis_a8::pre_entry($nt, k2, $t.ks > 1),
             (3, 3) => pre_k2_entry!(@pair "dtr_pre_pmul_k3_", $nt, $t.ks > 1),
             (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, $t.ks > 1),
             (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, $t.ks > 1),
@@ -563,10 +559,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
 dtr_mma_kernel! {
     /// Prefill dense trellis matmul from pre-rotated input blocks.
     struct TrellisPreMma {
-        name: |t: &TrellisPreMma| match t.a8 {
-            0 => trellis_name(t.form, t.rocm.is_some(), t.turned, Some(t.mx8)),
-            _ => t.form.suffixed("trellis_turned_a8"),
-        },
+        name: |t: &TrellisPreMma| trellis_name(t.form, t.rocm.is_some(), t.turned, Some(t.mx8)),
         accepts: pre_mma_accepts,
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),

@@ -367,6 +367,29 @@ fn r2_needs_and_smem() {
     }
 }
 
+/// A8 needs int8 `mma.sync` and `cp.async`, so sm_86 qualifies.
+#[test]
+fn a8_ampere_select() {
+    let f = "trellis_k2p5_pmul1x_f16";
+    let mut dev = r2_dev(&Platform::preset("cuda", "sm_86").unwrap(), f, f, false);
+    dev.knobs = pf_knobs(&[("a8", 1)]);
+    let (g, at) = (
+        ergo_moe_graph(R2Cfg::new(8, 2, 256, 256, false, false, false)),
+        [(Rows, 96)],
+    );
+    let plan = lower(&g, 0, &at, &dev).unwrap();
+    assert!(has_def(
+        &plan,
+        "picked_trellis_r2_pf_up",
+        "#define R2_PF_A8 1"
+    ));
+    let knobs = tessera_lower::explain(&g, 0, &at, &dev).unwrap().knobs;
+    assert!(
+        knobs.iter().any(|k| k.kernel == R2_PF && k.name == "a8"),
+        "{knobs:?}"
+    );
+}
+
 #[test]
 fn r2_source_symbols() {
     let grp_flat = flatten_for(

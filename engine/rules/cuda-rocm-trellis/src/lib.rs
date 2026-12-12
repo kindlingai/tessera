@@ -219,15 +219,10 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m >= tune.prefill_min_rows() {
         let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
-        let (bf16, on) = (
-            tree.compute_at(mm) == Compute::Bf16,
-            [tune.a8(), tune.a8_scale()],
-        );
-        let a8 =
-            tessera_cuda_trellis_a8::dense_mode(on, &tree.chip, [d.k2, d.book], [turned, bf16], k);
         let cfg = prep_fuse::PrepCfg {
-            mx8: a8 == 0 && bf16 && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0),
-            a8,
+            mx8: tree.compute_at(mm) == Compute::Bf16
+                && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0),
+            a8: tessera_cuda_trellis_a8::dense_mode(tree, mm, d),
             rocm: RocmSource(None),
             prep_blk: tune.prep_min_blocks().map(|v| v as u32),
             red_blk: tune.reduce_min_blocks().map(|v| v as u32),

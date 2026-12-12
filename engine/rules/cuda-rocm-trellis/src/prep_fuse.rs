@@ -475,18 +475,7 @@ fn shared_prep_plan(
 
 fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
     let suh = d.turn.map(|[u, _]| u);
-    let reads = [d.x].into_iter().chain(suh).map(Read::Node);
-    if cfg.a8 != 0 {
-        let (m, k, mode, x_bf16, min_blocks) = (d.m, d.k, cfg.a8, d.x_bf16, cfg.prep_blk);
-        let prep = tessera_cuda_trellis_a8::A8Prep {
-            m,
-            k,
-            mode,
-            x_bf16,
-            min_blocks,
-        };
-        return Draft::new(prep, reads, tessera_cuda_trellis_a8::xpre_len(m, k, mode));
-    }
+    let reads = [d.x].into_iter().chain(suh).map(Read::Node).collect();
     let prep = TrellisPrep {
         m: d.m,
         k: d.k,
@@ -496,7 +485,8 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
         x_bf16: d.x_bf16,
         rocm: cfg.rocm,
     };
-    Draft::new(prep, reads, pre_len(d.m, d.k))
+    let plain = |reads| Draft::new(prep, reads, pre_len(d.m, d.k));
+    tessera_cuda_trellis_a8::prep_or(d, cfg.a8, cfg.prep_blk, reads, plain)
 }
 
 fn rocm_pre_tile(m: usize, n: usize, k: usize) -> usize {
@@ -689,7 +679,7 @@ fn try_fuse_chain(
     d_epi: Epi,
     cfg: PrepCfg,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let [d_suh, _] = d.turn.filter(|_| cfg.a8 == 0)?;
+    let [d_suh, _] = d.turn?;
     if tree.root(d.x) || tree.compute_at(d.x) != tree.compute_at(at) {
         return None;
     }

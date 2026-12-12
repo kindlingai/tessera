@@ -1,4 +1,13 @@
 #pragma once
+// Prefill smem and entry names, int8 or 16-bit.
+#if defined(DTR_A8)
+#define DTR_PK2_SM(NT) a8::smem<NT, PRE_ONLY_K2, DTR_A8 == 1>
+#define DTR_PMUL_N2(K2) dtr_pre_pmul_i8_k##K2
+#else
+#define DTR_A8 0
+#define DTR_PK2_SM(NT) dtr_pre_smem<NT, DTR_PK2_W, DTR_PK2_SPLIT>
+#define DTR_PMUL_N2(K2) dtr_pre_pmul_k##K2
+#endif
 #if defined(TESSERA_CUDA)
 namespace a8 {
 using namespace tessera;
