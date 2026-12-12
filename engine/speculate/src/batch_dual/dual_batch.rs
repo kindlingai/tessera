@@ -8,7 +8,7 @@ use super::{
 use crate::batch_spec::mode::SeqMode;
 use crate::batch_spec::{BatchMtp, KeepRule, PrefillSeq, retire_finished, verify_rows};
 use crate::dual::{DualSelector, read_dev_cols};
-use crate::spec_len::take_cols;
+use crate::spec_len::{SpecStats, take_cols};
 use crate::spec_loop::span;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -481,6 +481,10 @@ impl BatchMtp<'_> {
         let s_count = self.active.len();
         let t0 = Instant::now();
         let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &picks)?;
+        let lead = crate::is_lead(&*self.core.target);
+        if lead && spans.iter().any(|&(_, k)| k > 0) {
+            SpecStats::record_verify_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
         let p = self.draft.peer();
         let (d_w, m_w, block, draft_ctx) = (p.d_width, p.m_width, p.block, p.draft_ctx);
         let total = d_w + m_w;
@@ -599,6 +603,7 @@ impl BatchMtp<'_> {
             }
         }
         // Consume raw_taps for DFlash before MTP unembed replans target.
+        let draft_t0 = Instant::now();
         let (df_raw, staged_m) = if !df_jobs.is_empty() {
             let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
             let runner = self.core.target.runner();
@@ -621,6 +626,9 @@ impl BatchMtp<'_> {
         if !mtp_jobs.is_empty() {
             self.run_dual_mtp_jobs(&mtp_jobs, &raw_taps)?;
         }
+        if lead && (!df_jobs.is_empty() || !mtp_jobs.is_empty()) {
+            SpecStats::record_draft_ms(draft_t0.elapsed().as_secs_f64() * 1e3);
+        }
         if let Some(raw) = df_raw {
             self.assign_dual_df_drafts(&df_jobs, raw, Some(&finished));
         }
@@ -630,7 +638,7 @@ impl BatchMtp<'_> {
             && !df_jobs.is_empty()
             && df_jobs.len() + mtp_jobs.len() == s_count
             && !finished.iter().any(|&f| f);
-        if steady && self.core.target.rank().is_none_or(|r| r == 0) {
+        if steady && lead {
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             self.draft.peer_mut().pending_timing = Some((rows.len() as u32, ms));
         }
@@ -740,6 +748,8 @@ impl BatchMtp<'_> {
         if jobs.is_empty() {
             return Ok(());
         }
+        let lead = crate::is_lead(&*self.core.target);
+        let t0 = Instant::now();
         let runner = self.core.target.runner();
         let p = self.draft.peer_mut();
         let mut taps = DualTaps {
@@ -750,6 +760,9 @@ impl BatchMtp<'_> {
             staged: None,
         };
         let raw = run_dflash_chunks(p.dflash, (p.draft_ctx, p.block), jobs, &mut taps)?;
+        if lead {
+            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
         self.assign_dual_df_drafts(jobs, raw, finished);
         Ok(())
     }

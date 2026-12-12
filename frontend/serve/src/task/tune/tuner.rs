@@ -44,30 +44,41 @@ const SENTENCE: &str = "The quick brown fox jumps over the lazy dog. ";
 #[serde(deny_unknown_fields)]
 pub(super) struct Measure {
     /// Prompt tokens, so prefill runs at this many rows.
-    prompt_tokens: usize,
+    prompt_tokens: Option<usize>,
     /// Tokens to decode after the prompt.
     tokens: usize,
     /// Answers that run at once. One by default.
-    #[serde(default = "one")]
-    streams: usize,
+    streams: Option<usize>,
     /// Text each stream cycles through. Periodic text can repeat prompts.
     text: Option<String>,
-}
-
-fn one() -> usize {
-    1
+    /// Explicit prompts, one per stream.
+    prompts: Option<Vec<String>>,
 }
 
 /// One prompt per stream. See `marked` and `cycled`.
 pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>>, String> {
     let encode = |text: &str| tokens.encode(text).map_err(|e| e.to_string());
+    if let Some(list) = &ask.prompts {
+        if ask.text.is_some() || ask.prompt_tokens.is_some() || ask.streams.is_some() {
+            return Err("`prompts` conflicts with `prompt_tokens`, `streams`, or `text`".into());
+        }
+        let ids: Vec<_> = list.iter().map(|p| encode(p)).collect::<Result<_, _>>()?;
+        if ids.iter().any(Vec::is_empty) {
+            return Err("`prompts` entry has no tokens".into());
+        }
+        return Ok(ids);
+    }
+    let Some(prompt_tokens) = ask.prompt_tokens else {
+        return Err("give `prompt_tokens` or `prompts`".into());
+    };
+    let streams = ask.streams.unwrap_or(1);
     let Some(text) = &ask.text else {
-        let body = encode(&SENTENCE.repeat(ask.prompt_tokens))?;
-        let mut out = Vec::with_capacity(ask.streams);
-        for i in 0..ask.streams {
-            let mut prompt = encode(&marked(i, ask.streams))?;
+        let body = encode(&SENTENCE.repeat(prompt_tokens))?;
+        let mut out = Vec::with_capacity(streams);
+        for i in 0..streams {
+            let mut prompt = encode(&marked(i, streams))?;
             prompt.extend_from_slice(&body);
-            prompt.truncate(ask.prompt_tokens.max(1));
+            prompt.truncate(prompt_tokens.max(1));
             out.push(prompt);
         }
         return Ok(out);
@@ -76,7 +87,7 @@ pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>
     if once.is_empty() {
         return Err("`text` has no tokens".into());
     }
-    Ok(cycled(&once, ask))
+    Ok(cycled(&once, streams, prompt_tokens))
 }
 
 /// Stream `i`'s lead character and number. None for one stream.
@@ -91,11 +102,11 @@ fn marked(i: usize, streams: usize) -> String {
 }
 
 /// Stream `i` starts `i / streams` into `once`, cycling.
-fn cycled(once: &[u32], ask: &Measure) -> Vec<Vec<u32>> {
-    let mut out = Vec::with_capacity(ask.streams);
-    for i in 0..ask.streams {
-        let cycled = once.iter().cycle().skip(i * once.len() / ask.streams);
-        out.push(cycled.take(ask.prompt_tokens.max(1)).copied().collect());
+fn cycled(once: &[u32], streams: usize, prompt_tokens: usize) -> Vec<Vec<u32>> {
+    let mut out = Vec::with_capacity(streams);
+    for i in 0..streams {
+        let cycled = once.iter().cycle().skip(i * once.len() / streams);
+        out.push(cycled.take(prompt_tokens.max(1)).copied().collect());
     }
     out
 }
@@ -116,6 +127,9 @@ pub(super) struct Ran {
     /// Generated token ids, for parity checks.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) token_ids: Vec<u32>,
+    /// Speculative decoding stats for this stream, if active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) spec: Option<tessera_engine::SpecStats>,
 }
 
 /// Answers every prompt at once through `generator`.
@@ -129,13 +143,17 @@ pub(super) fn run(
     let count = prompts.len();
     for (at, prompt) in prompts.into_iter().enumerate() {
         let (done, prompt_tokens) = (done.clone(), prompt.len());
-        let (mut first, mut last, mut seen) = (None, None, 0);
+        let (mut first, mut last, mut seen, mut spec) = (None, None, 0, None);
         let mut token_ids = Vec::with_capacity(tokens);
         let sink = move |step| {
             let now = start.elapsed().as_secs_f64();
             // A cut stop's last token shows only in `Done`.
             let count = match &step {
-                Step::Logprob(_) | Step::Spec(_) => seen,
+                Step::Logprob(_) => seen,
+                Step::Spec(s) => {
+                    spec = Some(s.clone());
+                    seen
+                }
                 Step::Token { id, .. } => {
                     token_ids.push(*id);
                     seen + 1
@@ -159,6 +177,7 @@ pub(super) fn run(
                 last,
                 seconds: now,
                 token_ids: std::mem::take(&mut token_ids),
+                spec: spec.take(),
             };
             let _ = done.send((at, ran));
             false
@@ -840,16 +859,22 @@ impl Tune for Tuner {
         generator: &dyn Generator,
     ) -> Result<Value, String> {
         let ask: Measure = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-        if !(1..=self.slots).contains(&ask.streams) {
+        if ask.prompts.is_none() && !(1..=self.slots).contains(&ask.streams.unwrap_or(1)) {
             return Err(format!("`streams` takes 1 to {}", self.slots));
         }
         let prompts = prompts(tokens, &ask)?;
+        if !(1..=self.slots).contains(&prompts.len()) {
+            return Err(format!("`prompts` takes 1 to {}", self.slots));
+        }
         let profiles = lock(&self.profiles.0);
         while profiles.try_recv().is_ok() {}
         let ticket = self.asks.hold();
+        // Process-global counter delta. `/tune/measure` assumes exclusive traffic.
+        let spec_win = tessera_engine::SpecStats::metrics_window();
         let start = Instant::now();
         let streams = run(prompts, ask.tokens, generator)?;
         let seconds = start.elapsed().as_secs_f64();
+        let spec_metrics = spec_win.finish();
         // Profiling stops at the engine's next step: wake it.
         drop(ticket);
         self.asker.asked();
@@ -860,6 +885,7 @@ impl Tune for Tuner {
         Ok(json!({
             "launches": ranks.launches, "prompt_tokens": prompt_tokens, "tokens": made,
             "seconds": seconds, "spent": spent, "ranks": each, "streams": streams,
+            "spec_metrics": spec_metrics,
         }))
     }
 

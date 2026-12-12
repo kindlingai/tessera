@@ -2,6 +2,7 @@
 
 use super::mode::Mode;
 use super::{BatchMtp, DraftJob, SpecLen, admit};
+use crate::spec_len::SpecStats;
 use std::time::Instant;
 use tessera_speculate_core::spec_len::ProbeHold;
 
@@ -112,6 +113,9 @@ impl BatchMtp<'_> {
             kept.extend(kp);
         }
         let dms = d0.elapsed().as_secs_f64() * 1e3;
+        if crate::is_lead(&*self.core.target) {
+            SpecStats::record_draft_ms(dms);
+        }
         if let Some(load) = self.draft.load.as_mut().filter(|l| l.on()) {
             let slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();
             load.record_kept(&slots, &kept);

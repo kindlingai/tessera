@@ -99,8 +99,16 @@ pub fn run_tree_checks() {
         for kept in [kept::DENSE as &dyn kept::Layout, &kept::PAGED16] {
             let env = (ctx, kept, &s);
             let (gl, _, _) = run_sp(p, env, (0, false, 0), req(&pr, 12));
+            let win = tessera_engine::SpecStats::metrics_window();
             let (gt, _, gd) = run_sp(p, env, (12, false, 0), req(&pr, 12));
+            let m = win.finish();
             assert!(gd > 0 && gt == gl);
+            assert!(
+                m["tessera:spec_tree_nodes_total"] > 0
+                    && m["tessera:spec_draft_us_total"] > 0
+                    && m["tessera:spec_verify_us_total"] > 0,
+                "{m:?}"
+            );
             let rec = Recipe {
                 pins: Pins::all(F32_FORM),
                 kept,

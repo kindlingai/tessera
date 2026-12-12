@@ -16,7 +16,8 @@ use crate::batch_dual::{
     taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
-use crate::{CostModel, DflyDrafter, SpecLen, dfly_ring_slack};
+use crate::{CostModel, DflyDrafter, SpecLen, SpecStats, dfly_ring_slack};
+use std::time::Instant;
 
 tessera_engine_settings::declare_registry!(DFLY_METRICS = "dfly");
 tessera_engine_settings::declare_metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "tessera:dfly_rounds_total", "DFly2 verify rounds.");
@@ -295,7 +296,11 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
                 bonus_tok: act.anchor,
             };
             let wants = r.draft.drafter.draft_wants();
+            let t0 = Instant::now();
             let mut drafts = r.draft.step(&[seq], wants)?.pop().unwrap_or_default();
+            if crate::is_lead(&*r.core.target) {
+                SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+            }
             let k = spec.choose(None, avail, drafts.len());
             drafts.truncate(k);
             act.drafts = drafts;
@@ -325,7 +330,11 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
                 bonus_tok: job.bonus_tok,
             })
             .collect();
+        let t0 = Instant::now();
         let batched = r.draft.step(&seqs, wants)?;
+        if crate::is_lead(&*r.core.target) {
+            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
         for (job, mut drafts) in jobs.iter().zip(batched) {
             let item = &mut r.active[job.active_idx];
             let k = item.spec.choose(None, job.avail, drafts.len());
@@ -409,7 +418,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         if !end.jobs.is_empty() {
             Self::draft(r, end.jobs, end.taps, end.host)?;
         }
-        if r.cfg.spec_len.is_adaptive() && steady && r.core.target.rank().is_none_or(|k| k == 0) {
+        if r.cfg.spec_len.is_adaptive() && steady && crate::is_lead(&*r.core.target) {
             let ms = end.started.elapsed().as_secs_f64() * 1e3;
             r.cfg.pending_timing = Some((end.rows as u32, ms));
         }

@@ -42,13 +42,21 @@ fn dflash_skip_resume() {
         let mut target = open_target(&t_graph, &t_w, 48, &settings);
         let mut dr = open_dr(dg, dw, 48, &settings);
         let sl = fast_skip_policy(3, true);
+        let win = tessera_engine::SpecStats::metrics_window();
         let (got, _) = spec_events(|e| {
             Speculate::new(&mut target, &mut dr)
                 .unwrap()
                 .with_spec_len(sl)
                 .generate(req(prompt, 24), e)
         });
+        let m = win.finish();
         assert_eq!(collect_ids(&got), want);
+        assert!(
+            m["tessera:spec_skip_steps_total"] > 0
+                && m["tessera:spec_draft_us_total"] > 0
+                && m["tessera:spec_verify_us_total"] > 0,
+            "{m:?}"
+        );
         assert!((2..=11).contains(&dr.launches()), "{}", dr.launches());
         if exact_rows {
             let (tap_rows, max_end) = dr.tap_stats();
@@ -111,7 +119,16 @@ fn dflash_batch_skip() {
                 .unwrap()
                 .with_spec_len(fast_skip_policy(3, allow_zero))
                 .with_prefill_chunk(3);
+            let win = tessera_engine::SpecStats::metrics_window();
             run_checked(&mut batch, &prompts[..count], &wants[..count]);
+            let m = win.finish();
+            assert!(
+                m["tessera:spec_draft_us_total"] > 0 && m["tessera:spec_verify_us_total"] > 0,
+                "{m:?}"
+            );
+            if allow_zero {
+                assert!(m["tessera:spec_skip_steps_total"] > 0, "{m:?}");
+            }
             dr.launches()
         };
         let (skip_n, base_n) = (run_one(true), run_one(false));

@@ -4,6 +4,7 @@ use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::spec_entry;
 use std::sync::Arc;
+use std::time::Instant;
 use switch::{DWELL, SWITCHES};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn};
@@ -450,6 +451,22 @@ impl DualState {
 
     /// Proposes drafts, keeping `live` device taps on GPU when possible.
     pub(crate) fn draft_live(
+        &mut self,
+        target: &mut dyn Hooks,
+        dflash: &mut Drafter,
+        mtp: &mut MtpDrafter,
+        step: DualStep,
+        live: Option<(TapsBuf, usize)>,
+    ) -> Result<(Vec<u32>, Option<usize>), Error> {
+        let t0 = Instant::now();
+        let out = self.draft_live_step(target, dflash, mtp, step, live)?;
+        if crate::is_lead(target) {
+            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(out)
+    }
+
+    fn draft_live_step(
         &mut self,
         target: &mut dyn Hooks,
         dflash: &mut Drafter,

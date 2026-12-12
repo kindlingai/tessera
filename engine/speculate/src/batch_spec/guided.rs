@@ -410,6 +410,6 @@ impl BatchMtp<'_> {
             self.route_verified(i, v, can_spec, &mut round);
         }
         let shape = (batch.rows.len(), batch.spans.len());
-        self.finish_round(round, (mark, peek), run.raw_taps, shape)
+        self.finish_round(round, (mark, peek, any_spec), run.raw_taps, shape)
     }
 }

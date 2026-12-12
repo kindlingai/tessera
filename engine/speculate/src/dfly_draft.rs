@@ -4,6 +4,7 @@ use crate::SpecStats;
 use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
+use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_graph::Role;
 use tessera_lower::Wants;
@@ -129,7 +130,7 @@ impl SoloDraft for DflySolo<'_> {
 
     fn draft(
         &mut self,
-        _: &mut dyn Hooks,
+        t: &mut dyn Hooks,
         st: &mut DflyState,
         (start, bonus_tok, rem): (usize, u32, usize),
         _: Option<GumbelKey>,
@@ -169,10 +170,14 @@ impl SoloDraft for DflySolo<'_> {
             mrope_delta: st.mrope_delta,
             bonus_tok,
         };
+        let t0 = Instant::now();
         let mut ids = d
             .step_batch(&[seq], self.wants, true)?
             .pop()
             .unwrap_or_default();
+        if crate::is_lead(t) {
+            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
         ids.truncate(avail);
         Ok(Some(ids))
     }
