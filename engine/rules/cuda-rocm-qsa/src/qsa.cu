@@ -355,8 +355,13 @@ extern "C" __global__ QSA_KEY_BOUNDS void tessera_qsa_keys_inc(
     }
     u32 b = pos / compress, s = slots[g];
     if (b >= max_blocks || s >= seqs) return;
-    for (u32 j = g + 1u; j < live_rows; j++) {
-        if (slots[j] == s && (positions[j] / compress) == b) return;
+    u32 b_lo = b * compress;
+    if (g + 1u < live_rows && qsa_same_block(slots, positions, g + 1u, s, b_lo, compress)) return;
+    if (g + 2u < live_rows) {
+        int dup = 0;
+        for (u32 j = g + 2u + threadIdx.x; j < live_rows; j += QSA_KEY_THREADS)
+            if (qsa_same_block(slots, positions, j, s, b_lo, compress)) { dup = 1; break; }
+        if (__syncthreads_or(dup) != 0) return;
     }
     qsa_pool_and_finish<true>(
         k_ptr, k_host, kn_ptr, nullptr, bk_ptr, bk_host, 0ull, page_table, mrope, mrope_host,
