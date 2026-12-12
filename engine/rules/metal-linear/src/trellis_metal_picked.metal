@@ -533,7 +533,6 @@ static inline void tm_pick_grp_body(
     TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint sh = (K2 == 8u) ? 20u : wm.sh;
     uint rsh = 32u - sh, rsh3 = 26u - sh;
-    uint i0 = wm.i0, i1 = wm.i1, i2 = wm.i2;
     device const float *sue = su + ulong(e) * k;
     uint s_kb = simd / M;
     uint s_r = simd - s_kb * M;
@@ -573,19 +572,12 @@ static inline void tm_pick_grp_body(
                 uint ra[4], rb[4], rc[4];
                 #pragma unroll
                 for (uint j = 0u; j < 4u; j++) {
-                    uint at = ((u0 + j) * 8u + simd) * tw;
-                    if constexpr (K2 == 8u) ra[j] = tiles[at + lane];
-                    else {
-                        ra[j] = tiles[at + i0];
-                        rb[j] = tiles[at + i1];
-                        if constexpr (K2 > 8u) rc[j] = tiles[at + i2];
-                    }
+                    tm_fetch_tile<K2>(tiles, ((u0 + j) * 8u + simd) * tw, lane, wm, ra[j], rb[j], rc[j]);
                 }
                 #pragma unroll
                 for (uint j = 0u; j < 4u; j++) {
                     half4 wa, wb;
-                    if constexpr (K2 == 8u) tm_decode_tile<8u, BOOK>(ra[j], wm, wa, wb);
-                    else tm_decode_words<K2, BOOK>(ra[j], rb[j], sh, rsh, rsh3, wa, wb, nullptr, (K2 > 8u) ? rc[j] : 0u);
+                    tm_decode_fetched<K2, BOOK>(ra[j], rb[j], rc[j], wm, sh, rsh, rsh3, wa, wb);
                     uint xb = (u0 + j) * 16u + (rr << 2u);
                     #pragma unroll
                     for (uint r = 0u; r < M; r++) {

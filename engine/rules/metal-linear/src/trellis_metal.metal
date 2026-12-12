@@ -346,6 +346,29 @@ static inline void tm_put_swiz(threadgroup half *dst, half4 v) {
     dst[0] = v.x; dst[1] = v.y; dst[4] = v.z; dst[5] = v.w;
 }
 
+// Loads packed tile words for lane `lane`.
+template <uint K2>
+static inline void tm_fetch_tile(
+    device const uint *tiles, uint at, uint lane, TmWordMap wm,
+    thread uint &a, thread uint &b, thread uint &c) {
+    if constexpr (K2 == 8u) {
+        a = tiles[at + lane];
+    } else {
+        a = tiles[at + wm.i0];
+        b = tiles[at + wm.i1];
+        if constexpr (K2 > 8u) c = tiles[at + wm.i2];
+    }
+}
+
+// Decodes fetched tile words into two weight quads.
+template <uint K2, uint BOOK>
+static inline void tm_decode_fetched(
+    uint a, uint b, uint c, TmWordMap wm, uint sh, uint rsh, uint rsh3,
+    thread half4 &wa, thread half4 &wb) {
+    if constexpr (K2 == 8u) tm_decode_tile<8u, BOOK>(a, wm, wa, wb);
+    else tm_decode_words<K2, BOOK>(a, b, sh, rsh, rsh3, wa, wb, nullptr, (K2 > 8u) ? c : 0u);
+}
+
 // Stages four input blocks per barrier, then streams their tiles.
 template <uint K2, uint BOOK>
 static inline void tm_dec1_run(
@@ -354,7 +377,6 @@ static inline void tm_dec1_run(
     constexpr uint tw = 4u * K2;
     uint rr = lane & 3u, put = ((lane >> 2u) << 4u) + ((lane & 1u) << 3u) + (lane & 2u);
     uint sh = (K2 == 8u) ? 20u : wm.sh, rsh = 32u - sh, rsh3 = 26u - sh;
-    uint i0 = wm.i0, i1 = wm.i1, i2 = wm.i2;
     device const uchar *gb = walk.at;
     for (uint c0 = 0u; c0 < walk.blocks; c0 += 4u) {
         uint nb = min(4u, walk.blocks - c0);
@@ -372,19 +394,12 @@ static inline void tm_dec1_run(
             uint ra[8], rb[8], rc[8];
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
-                uint at = (u * 8u + simd) * tw;
-                if constexpr (K2 == 8u) ra[u] = tiles[at + lane];
-                else {
-                    ra[u] = tiles[at + i0];
-                    rb[u] = tiles[at + i1];
-                    if constexpr (K2 > 8u) rc[u] = tiles[at + i2];
-                }
+                tm_fetch_tile<K2>(tiles, (u * 8u + simd) * tw, lane, wm, ra[u], rb[u], rc[u]);
             }
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
                 half4 wa, wb;
-                if constexpr (K2 == 8u) tm_decode_tile<8u, BOOK>(ra[u], wm, wa, wb);
-                else tm_decode_words<K2, BOOK>(ra[u], rb[u], sh, rsh, rsh3, wa, wb, nullptr, (K2 > 8u) ? rc[u] : 0u);
+                tm_decode_fetched<K2, BOOK>(ra[u], rb[u], rc[u], wm, sh, rsh, rsh3, wa, wb);
                 half4 xv = *(threadgroup const half4 *)(&xs[b][u * 16u + (rr << 2u)]);
                 h0 = fma(xv.xy, wa.xy, fma(xv.zw, wa.zw, h0));
                 h1 = fma(xv.xy, wb.xy, fma(xv.zw, wb.zw, h1));
