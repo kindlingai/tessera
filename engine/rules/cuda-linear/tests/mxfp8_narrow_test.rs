@@ -130,7 +130,7 @@ fn mxfp8_narrow_lower() {
         assert!(!lower_names(gb10, 1, &[256], 8192, epi == 0, epi).contains(&"lanes_mxfp8"));
     }
     for (p, want, is_narrow) in [
-        (sm120, "cuda_mxfp8_decode", false),
+        (sm120, "fast_gemv_mxfp8", false),
         (gb10, "cuda_gemv_mxfp8_narrow", true),
     ] {
         let wide = lower_names(p, 1, &[2048], 8192, true, 0);
@@ -147,12 +147,10 @@ fn mxfp8_narrow_lower() {
         }
         let four = lower_names(p, 1, &[1024; 4], 1536, true, 0);
         let cnt = |k| four.iter().filter(|&&n| n == k).count();
-        let tail = if is_narrow {
-            "fast_gemv_mxfp8"
-        } else {
-            "cuda_mxfp8_decode"
-        };
-        assert_eq!((cnt("cuda_gemv_mxfp8_multi"), cnt(tail)), (1, 1));
+        assert_eq!(
+            (cnt("cuda_gemv_mxfp8_multi"), cnt("fast_gemv_mxfp8")),
+            (1, 1)
+        );
         // Five siblings emit two disjoint multi groups (3 + 2).
         let (mut seen, mut multi) = (std::collections::HashSet::new(), 0usize);
         for st in lower_plan(p, 1, &[1024; 5], 1536, true, 0).steps {
