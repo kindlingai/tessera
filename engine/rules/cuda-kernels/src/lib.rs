@@ -10,6 +10,7 @@ mod hc_post;
 mod kfly_meld;
 mod kit;
 mod mhc;
+mod mhc_post_rms;
 mod mm_bf16_narrow;
 mod norm_gate;
 mod route;
