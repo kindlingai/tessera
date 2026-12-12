@@ -92,6 +92,13 @@ pub fn form_bf16(form: &dyn tessera_lower::form::Load) -> Option<bool> {
     }
 }
 
+/// CUDA SM version of `chip`, such as 121 for `sm_121a`.
+pub fn sm_arch(chip: &str) -> Option<u32> {
+    let s = chip.strip_prefix("sm_")?;
+    let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
+    digits.parse().ok()
+}
+
 /// Whether `flags` sets `bit`, the BF16 flag of one tensor.
 pub fn flag_bf16(flags: u8, bit: u8) -> bool {
     (flags & (1 << bit)) != 0

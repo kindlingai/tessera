@@ -518,16 +518,7 @@ pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     dense_pick(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
 }
 
-pub fn resolve_tile(
-    tree: &Tree,
-    rule: &str,
-    m: usize,
-    n: usize,
-    rocm: bool,
-) -> Result<usize, String> {
-    if rocm {
-        return Ok(rocm_pre_tile(m, n, 1024));
-    }
+pub fn resolve_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> Result<usize, String> {
     match crate::tune::DtrTune::at(&tree.knobs, crate::plan_target(tree, m), rule).prefill_tile() {
         Some(32) => Ok(32),
         Some(64) => Ok(64),
@@ -573,7 +564,7 @@ fn append_trellis_drafts(
     let mut tile = if cfg.rocm.is_some() {
         rocm_pre_tile(m, n, k)
     } else {
-        resolve_tile(tree, rule, m, n, false)?
+        resolve_tile(tree, rule, m, n)?
     };
     // Downshift tile on small-K narrow-N CUDA sites.
     if !cfg.rocm.is_some() && k / BLOCK < 8 {

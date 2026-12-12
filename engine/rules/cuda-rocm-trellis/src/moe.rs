@@ -8,13 +8,13 @@ use super::moe_split::{
 pub use super::tune::prefill_min_rows;
 pub(crate) use super::tune::{group_bm, prefill_bm, prefill_bm_with};
 use super::{
-    arg_bits, cast_kernel, elem, find_matmul, is_k2_form, is_q7x, k2_l2_ok, max_tiles, meta_len,
-    mx8_codes, pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with,
-    prep_entry, sm120, trellis_source_with,
+    DTR_SMEM, arg_bits, cast_kernel, elem, find_matmul, is_k2_form, is_q7x, k2_l2_ok, max_tiles,
+    meta_len, mx8_codes, pre_len, pre_name, pre_needs, pre_smem, prefill_defs, prefill_source_with,
+    prep_entry, sm_arch, trellis_source_with,
 };
 use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
+use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::global_experts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch};
@@ -23,12 +23,9 @@ use tessera_lower::{
 };
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_cuda, parse_mix_half};
 
-pub(crate) const BLOCK: usize = 128;
-pub(crate) const THREADS: usize = 256;
-pub(crate) const SMEM: usize = 4096 * 4;
-const PF_SMEM: usize = SMEM + 128;
-const PREP_SMEM: usize = SMEM + 512;
-const PREP2_SMEM: usize = 2 * SMEM + 512;
+const PF_SMEM: usize = DTR_SMEM + 128;
+const PREP_SMEM: usize = DTR_SMEM + 512;
+const PREP2_SMEM: usize = 2 * DTR_SMEM + 512;
 const PREP_MX8_SMEM: usize = 1024;
 const PREP2_MX8_SMEM: usize = 1536;
 const GROUP_SMEM: usize = (2064 + 8 * 1024) * 4;
@@ -183,9 +180,10 @@ struct PickedTrellis {
 }
 
 pub(crate) fn picked_needs(grouped: bool) -> Needs {
+    let smem = if grouped { PF_SMEM } else { DTR_SMEM };
     Needs {
         fp16_tile: true,
-        ..needs(Backend::Cuda, if grouped { PF_SMEM } else { SMEM }, THREADS)
+        ..needs(Backend::Cuda, smem, THREADS)
     }
 }
 
@@ -696,8 +694,7 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         global_experts(tree, down_reads[1], down.count),
         PickedTune::at(&tree.knobs, crate::plan_target(tree, fallback_rows)),
     );
-    let pre_min = tune.pre_min_rows(|| ex.saturating_mul(tune.pre_min_rows_per_expert()));
-    if down.rows < pre_min || gate.rows <= gate.repeat {
+    if down.rows < prefill_min_rows(tree, fallback_rows, ex) || gate.rows <= gate.repeat {
         return None;
     }
     let k2 = !mx8_codes(&[(gk2, gbook), (uk2, ubook), (dk2, dbook)]);
@@ -802,7 +799,7 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
         Read::Draft(0),
         Read::Node(up_reads[4]),
     ];
-    let mx8_tile = mx8 && sm120(&tree.chip);
+    let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let down_len = pre_len(down.rows, down.count, down.k, bm, mx8_tile);
     let mut drafts = vec![
         group_draft(tree, &down, down_reads[2], bm),
@@ -877,7 +874,7 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         su_firsts: [0, 0],
     };
     let [prep_reads, pre_reads] = site.prep_pf_reads(&reads);
-    let mx8_tile = mx8 && sm120(&tree.chip);
+    let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     Some(vec![
         group_draft(tree, &site, reads[2], bm),
         Draft::new(

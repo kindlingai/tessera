@@ -1,12 +1,12 @@
 //! Fused CUDA decode rotated trellis MoE (`rows=1..8`).
 
-use super::moe::{BLOCK, THREADS, coded_compute, parse_trellis, prefill_min_rows};
+use super::moe::{coded_compute, parse_trellis, prefill_min_rows};
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
 use super::tune::any_knob_set;
 use super::{dtr_needs, elem, is_k2_form, max_tiles, meta_len};
 use crate::{cuda_rule, f32_only};
 use tessera_graph::{Op, Order, Stage};
-use tessera_linear::io::x_accepts;
+use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{batched_sk_cap, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;

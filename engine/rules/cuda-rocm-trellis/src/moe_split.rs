@@ -1,10 +1,10 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
-use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
-use super::{arg_bits, elem, is_k2_form, is_q7x, trellis_source_with};
+use super::moe::picked_needs;
+use super::{DTR_SMEM, arg_bits, elem, is_k2_form, is_q7x, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
+use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{allow_split_k, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -228,7 +228,7 @@ fn split_accepts(k: &PickedTrellisSplit, input: usize, form: &dyn Stored) -> boo
 /// Fills per-K-block decode trip ops and occupancy bounds for `picked_trellis`.
 pub(crate) fn apply_decode_trip(site: Coded, load: &mut Load) {
     let block_bytes = site.form.bytes(BLOCK * BLOCK) as f64 / THREADS as f64;
-    load.group_bytes = SMEM as f64;
+    load.group_bytes = DTR_SMEM as f64;
     load.flight = block_bytes;
     load.trip.fresh = 1.0;
     load.trip.loads = 1.0;

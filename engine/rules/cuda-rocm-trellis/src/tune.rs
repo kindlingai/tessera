@@ -1,14 +1,7 @@
 use super::TARGET_GROUPS;
-use tessera_graph::DimName;
 use tessera_lower::module::Target;
+pub use tessera_lower::plan_target;
 use tessera_lower::{Knobs, Tree};
-
-pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
-        chip: &tree.chip,
-    }
-}
 
 #[derive(Clone, Copy)]
 enum DtrTuneInner<'a> {

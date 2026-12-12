@@ -1,13 +1,13 @@
 //! Fused CUDA prefill rotated trellis MoE.
 
-use super::moe::{BLOCK, THREADS, group_draft};
+use super::moe::group_draft;
 use super::{
     cast_kernel, dtr_needs, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes, pre_len,
-    pre_needs, sm120,
+    pre_needs, sm_arch,
 };
 use crate::{cuda_rule, f32_only};
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
+use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
@@ -734,7 +734,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let tgt = crate::plan_target(tree, m.rows);
     let tune = PrefillMoeTune::at(&tree.knobs, tgt);
-    let fp8_cost = sm120(&tree.chip);
+    let fp8_cost = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let allow_f16 = tune.mx8_f16() != 0
         && (m.gbook != 3 && m.ubook != 3 || (m.gk2, m.gbook) == (m.uk2, m.ubook));
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
