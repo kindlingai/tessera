@@ -1,6 +1,7 @@
 //! Fused CUDA prefill rotated trellis MoE.
 
 use super::moe::group_draft;
+use super::moe_split::wide_k2_def;
 use super::{
     cast_kernel, dtr_needs, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes, pre_len,
     pre_needs, sm_arch,
@@ -11,22 +12,18 @@ use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
-
 const MOE_PREFILL: &str = include_str!("moe_prefill.cu");
 const PF_BM_DEFAULT: usize = 64;
-
 const PF_X_BF16: u32 = 1 << 0;
 const PF_HAS_SIGNS_IN: u32 = 1 << 1;
 const PF_SIGNS_IN_BF16: u32 = 1 << 2;
 const PF_X_ROUND_BF16: u32 = 1 << 3;
-
 const PF_UP_SOFTCAP: u32 = 1 << 0;
 const PF_UP_Y_BF16: u32 = 1 << 1;
 const PF_GATE_SOFTCAP: u32 = 1 << 2;
 const PF_INNER_BF16: u32 = 1 << 3;
 const PF_UP_CLAMP: u32 = 1 << 4;
 const PF_GATE_CLAMP: u32 = 1 << 5;
-
 const PF_HAS_SIGNS_OUT: u32 = 1 << 0;
 const PF_SIGNS_OUT_BF16: u32 = 1 << 1;
 const PF_DOWN_Y_BF16: u32 = 1 << 2;
@@ -35,7 +32,6 @@ const PF_ORDER: u32 = 1 << 6;
 const PF_OUT_BF16: u32 = 1 << 7;
 const PF_FCAST: u32 = 1 << 8;
 const PF_ZERO_PHASE: u32 = 1 << 24;
-
 tessera_device::device_module!(
     moe_prefill_source,
     moe_prefill_source_with = Cuda(
@@ -47,7 +43,6 @@ tessera_device::device_module!(
         )]
     )
 );
-
 tessera_registry::knob_table! {
     kernel "picked_trellis_moe_prefill" as PrefillMoeTune;
     dual_ob, knob 0..=1, unset;
@@ -98,13 +93,14 @@ tessera_registry::knob_table! {
     down_pipe_w = 1, chip "sm_121";
     down_btab_l1 = 1, chip "sm_121";
 }
-
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
     codes.iter().all(|&(k2, b)| {
-        !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+        !is_k2_form(k2, b)
+            || (f16
+                && ((b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+                    || (b == 5 && matches!(k2, 4 | 6 | 8 | 10 | 12))))
     })
 }
-
 #[derive(Clone, Copy, Debug)]
 struct PfBase {
     rows: usize,
@@ -117,7 +113,6 @@ struct PfBase {
     min_blocks: Option<u32>,
     evict: Option<u8>,
 }
-
 impl PfBase {
     fn key(self) -> ([usize; 4], u8, u32, Option<u32>, Option<u8>) {
         (
@@ -132,7 +127,6 @@ impl PfBase {
         (self.flags & mask) != 0
     }
 }
-
 fn prep_smem(mx8: bool, bm: usize) -> usize {
     let nt = bm / 8;
     bm * 4
@@ -142,7 +136,6 @@ fn prep_smem(mx8: bool, bm: usize) -> usize {
             2 * nt.min(4) * 512 * 4
         }
 }
-
 fn pf_smem(slot: usize, mx8: bool, bm: usize, ww: usize) -> usize {
     let (nt, tile) = (bm / 8, if mx8 { 272 } else { 512 });
     let wt_db = mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960;
@@ -154,13 +147,11 @@ fn pf_smem(slot: usize, mx8: bool, bm: usize, ww: usize) -> usize {
         k_bytes.max(bm.min(32) * 132 * 4 + 2 * bm * 4) + 96 + 2 * bm * 4
     }
 }
-
 fn exp_tiles(rows: usize, count: usize, bm: usize) -> usize {
     let active = count.min(rows).max(1);
     let (q, rem) = (rows / active, rows % active);
     (rem * (q + 1).div_ceil(bm) + (active - rem) * q.div_ceil(bm)).max(1)
 }
-
 fn routed_shape(b: PfBase, ep_total: usize) -> (usize, usize, usize) {
     let local = b.rows.saturating_mul(b.count).div_ceil(ep_total.max(1));
     (
@@ -169,7 +160,6 @@ fn routed_shape(b: PfBase, ep_total: usize) -> (usize, usize, usize) {
         exp_tiles(local, b.count, b.bm),
     )
 }
-
 fn pf_needs(mx8: bool, bytes: usize) -> Needs {
     if mx8 {
         pre_needs(bytes)
@@ -177,11 +167,9 @@ fn pf_needs(mx8: bool, bytes: usize) -> Needs {
         dtr_needs(bytes)
     }
 }
-
 fn bit(cond: bool, mask: u32) -> u32 {
     if cond { mask } else { 0 }
 }
-
 /// Rotates routed prefill inputs into interleaved gate/up slots.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -205,7 +193,6 @@ struct PfPrep2 {
     repeat: usize,
     su_firsts: [usize; 2],
 }
-
 fn prep2_accepts(p: &PfPrep2, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => x_accepts(p.b.has(PF_X_BF16), form),
@@ -215,7 +202,6 @@ fn prep2_accepts(p: &PfPrep2, input: usize, form: &dyn Stored) -> bool {
         _ => false,
     }
 }
-
 fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
     let (tiles, nblk) = (max_tiles(p.b.rows, p.b.count, p.b.bm), p.hidden / BLOCK);
     let x_bytes = (p.b.rows / p.repeat) * p.hidden * elem(p.b.has(PF_X_BF16));
@@ -236,7 +222,6 @@ fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
     args.push(Arg::value(&p.b.flags));
     crate::one_launch(args, Shape::grid(dims, THREADS))
 }
-
 fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
     let mut reads = vec![
         (elem(p.b.has(PF_X_BF16)) * (p.b.rows / p.repeat) * p.hidden) as f64,
@@ -258,7 +243,6 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
         ..Load::default()
     })
 }
-
 /// Hand entries by code: MX8, f16 names, weight words.
 macro_rules! pf_fast {
     ($(($book:literal, $k2:literal, $tag:literal, $ww:literal)),*) => {
@@ -277,10 +261,8 @@ macro_rules! pf_fast {
         [concat!($pre, $tag), concat!($pre, $tag, "_f16")]
     };
 }
-
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
-
-const PF_FAST: [PfFast; 20] = pf_fast![
+const PF_FAST: [PfFast; 25] = pf_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -298,19 +280,27 @@ const PF_FAST: [PfFast; 20] = pf_fast![
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048),
+    (5, 4, "k2_mul1f", 1024),
+    (5, 6, "k3_mul1f", 1536),
+    (5, 8, "k4_mul1f", 2048),
+    (5, 10, "k5_mul1f", 2560),
+    (5, 12, "k6_mul1f", 3072),
     (6, 3, "k0p75_q7x", 384),
     (6, 4, "k1_q7x", 512),
     (6, 5, "k1p25_q7x", 640)
 ];
-
 const PF_FALLBACK: [[[&str; 2]; 5]; 4] = [
     pf_fast!(@row "gen"),
     pf_fast!(@row "pmcgx"),
     pf_fast!(@row "mul1"),
     pf_fast!(@row "q7x"),
 ];
-const PF_K2: [[[&str; 2]; 5]; 2] = [pf_fast!(@row "k2"), pf_fast!(@row "k4p5")];
-
+const PF_K2: [[[&str; 2]; 5]; 4] = [
+    pf_fast!(@row "k2"),
+    pf_fast!(@row "k4p5"),
+    pf_fast!(@row "k5"),
+    pf_fast!(@row "k6"),
+];
 /// Entry `slot` (fc1, fc1f1, fc1f2, dn1, dn2) for `codes`.
 pub(crate) fn pf_pick(
     slot: usize,
@@ -322,12 +312,13 @@ pub(crate) fn pf_pick(
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
     if !pf_mx8_codes(codes, mx8) {
+        let wide = wide_k2_def(codes);
         let ww = if k2 != 0 && uniform {
             (if book == 6 { 128 } else { 256 }) * k2 as usize
         } else {
-            2048
+            wide.map_or(2048, |w| w.2)
         };
-        let names = PF_K2[usize::from((k2, book) == (9, 3))];
+        let names = PF_K2[wide.map_or(0, |w| w.1 + 1)];
         return (names[slot][0], true, pf_smem(slot, false, bm, ww));
     }
     if uniform && let Some((_, names, ww)) = PF_FAST.iter().find(|f| f.0 == (book, k2)) {
@@ -343,7 +334,6 @@ pub(crate) fn pf_pick(
     let e = pick(PF_FALLBACK[pm][slot]);
     (e, false, pf_smem(slot, mx8, bm, 2048))
 }
-
 pub(crate) fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     let base = entry.strip_suffix("_f16").unwrap_or(entry);
     let fast = PF_FAST.iter().find(|f| f.1.iter().any(|n| n[0] == base));
@@ -362,7 +352,6 @@ pub(crate) fn push_pf_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) 
         }
     }
 }
-
 fn pf_load(
     reads: Vec<f64>,
     written: f64,
@@ -390,7 +379,6 @@ fn pf_load(
     }
     Some(load)
 }
-
 fn pf_source(
     kind: usize,
     (entry, k2_gen, _): (&'static str, bool, usize),
@@ -418,7 +406,9 @@ fn pf_source(
         let same_b = codes.iter().all(|&(_, b)| b == book);
         let same_k = k2 != 0 && codes.iter().all(|&(k, _)| k == k2);
         add(true, "PF_ONLY_K2_GEN", 1);
-        add(codes.contains(&(9, 3)), "TRELLIS_K4P5", 1);
+        if let Some((def, _, _)) = wide_k2_def(codes) {
+            add(true, def, 1);
+        }
         add(same_b, "PF_K2_BOOK", book as usize);
         add(same_k, "PF_K2_BITS", k2 as usize);
     } else if kind > 1 {
@@ -440,11 +430,9 @@ fn pf_source(
     }
     moe_prefill_source_with(entry, defs)
 }
-
 fn fc1_entry(k: &PfFc1) -> (&'static str, bool, usize) {
     pf_pick(k.fuse_prep as usize, &k.codes, k.b.mx8, k.b.bm)
 }
-
 fn fc1_key(k: &PfFc1) -> u64 {
     tessera_lower::load_key((
         k.b.key(),
@@ -453,7 +441,6 @@ fn fc1_key(k: &PfFc1) -> u64 {
         (k.forms.0.name(), k.forms.1.name()),
     ))
 }
-
 /// Fused prefill gate+up matmuls, SwiGLU, and down rotation.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -485,7 +472,6 @@ struct PfFc1 {
     scale_firsts: [usize; 3],
     su_firsts: [usize; 2],
 }
-
 fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
     let f = form.name();
     match input {
@@ -501,7 +487,6 @@ fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
         _ => false,
     }
 }
-
 fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
     let mut args = vec![
         step.read(0),
@@ -535,7 +520,6 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
     let down = max_tiles(k.b.rows, k.b.count, k.b.bm);
     crate::one_launch(args, Shape::grid((across, down), THREADS))
 }
-
 fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     let (_, packed_rows, tiles) = routed_shape(k.b, k.ep_total);
     let (bpe, fused) = (if k.b.mx8 { 1 } else { 2 }, k.fuse_prep != 0);
@@ -571,11 +555,9 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         k.fp8_cost,
     )
 }
-
 fn down_entry(k: &PfDown) -> (&'static str, bool, usize) {
     pf_pick(3 + usize::from(k.dual_ob), &[k.code], k.b.mx8, k.b.bm)
 }
-
 fn down_key(k: &PfDown) -> u64 {
     tessera_lower::load_key((
         k.b.key(),
@@ -589,7 +571,6 @@ fn down_key(k: &PfDown) -> u64 {
         ),
     ))
 }
-
 /// Fused prefill down projection and Mix scatter-add.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -620,7 +601,6 @@ struct PfDown {
     k_top: usize,
     sv_first: usize,
 }
-
 fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
     let f = form.name();
     match input {
@@ -632,7 +612,6 @@ fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
         _ => false,
     }
 }
-
 fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
     let (sg_slot, order, has_aux) = (
         if k.b.has(PF_HAS_SIGNS_OUT) { 5 } else { 0 },
@@ -676,7 +655,6 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
     }
     launches
 }
-
 fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     let (local_rows, packed_rows, tiles) = routed_shape(k.b, k.ep_total);
     let n_ob = k.out_dim / BLOCK;
@@ -707,19 +685,19 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
         k.fp8_cost,
     )
 }
-
 /// Fuses prefill rotated trellis MoE with Mix.
 fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = crate::moe_decode::match_moe_chain(tree, at)?;
     // Mixed wide FC1 needs local memory. Keep projections separate.
-    if (m.gk2 == 9 || m.uk2 == 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
+    if (m.gk2 >= 9 || m.uk2 >= 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
         return None;
     }
     let tgt = crate::plan_target(tree, m.rows);
     let tune = PrefillMoeTune::at(&tree.knobs, tgt);
     let fp8_cost = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let allow_f16 = tune.mx8_f16() != 0
-        && (m.gbook != 3 && m.ubook != 3 || (m.gk2, m.gbook) == (m.uk2, m.ubook));
+        && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5)
+            || (m.gk2, m.gbook) == (m.uk2, m.ubook));
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
     let is_set = |k| {
@@ -739,7 +717,6 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
-
     let mut prep_flags = bit(m.x_bf16, PF_X_BF16);
     let mut prep_reads = vec![
         Read::Node(m.x_in),
@@ -762,7 +739,6 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         _ => 0,
     } | bit(m.gate.o_bf16, PF_UP_Y_BF16)
         | bit(m.down.x_bf16, PF_INNER_BF16);
-
     // Ordered mode sums picks in route order when L2 fits.
     let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
     let has_fast =
@@ -976,5 +952,4 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     Some(drafts)
 }
-
 cuda_rule!("picked_trellis_moe_prefill", propose_moe_prefill);
