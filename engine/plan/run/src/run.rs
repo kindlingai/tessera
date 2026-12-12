@@ -438,6 +438,11 @@ pub trait Run {
         false
     }
 
+    /// Whether CUDA screened sampling is open and reserved.
+    fn can_screen_rows(&mut self, _rows: usize, _vocab: usize) -> bool {
+        false
+    }
+
     /// Draws one token per row from F32 logits on device.
     fn sample_rows(
         &mut self,

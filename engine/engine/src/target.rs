@@ -237,42 +237,6 @@ impl Engine {
         Ok((ids[0], taps.expect("taps were asked for")))
     }
 
-    /// Runs `rows` locally: the `first` outputs, and taps if asked.
-    pub(crate) fn tapped(
-        &mut self,
-        rows: &[Row],
-        picks: &[u32],
-        (head, peek): (Head, bool),
-        first: &[Role],
-        taps: bool,
-        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
-    ) -> Result<(Vec<Slot>, Option<TapsBuf>), Error> {
-        let width = if taps {
-            self.taps.ok_or(Error::Taps)?
-        } else {
-            0
-        };
-        let roles = [first, &[Role::Taps][..taps as usize]].concat();
-        let wants = Wants::roles(&self.graph, self.full, &roles);
-        // Outputs come in the entry's order.
-        let order = &self.graph.entries[self.full].outputs;
-        let wanted = order.iter().filter(|o| roles.contains(&o.role));
-        let at = |role| wanted.clone().position(|o| o.role == role).unwrap_or(0);
-        let places: Vec<usize> = roles.iter().map(|&r| at(r)).collect();
-        let tap_cb = on_taps.filter(|_| taps).map(|cb| (places[first.len()], cb));
-        let outputs = match self.run_sliced(rows, picks, head, wants, peek, 1, tap_cb)? {
-            tessera_run::SliceOut::Done(out) => out,
-            tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
-        };
-        let buf = taps
-            .then(|| self.taps_buf(outputs[places[first.len()]], rows.len(), width))
-            .transpose()?;
-        Ok((
-            places[..first.len()].iter().map(|&i| outputs[i]).collect(),
-            buf,
-        ))
-    }
-
     /// Wraps a tap output slot on device or host.
     pub(crate) fn taps_buf(
         &mut self,
@@ -851,7 +815,8 @@ impl Hooks for Engine {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
+        let peek = self.stateful;
+        let full = || (Head::Full(None), peek);
         let all: Vec<u32> = (0..rows.len() as u32).collect();
         if picks.iter().all(|p| *p == Pick::Top) {
             let (ids, taps) = self.launch_local(rows, &all, Head::Full(None), true, peek)?;
@@ -859,14 +824,26 @@ impl Hooks for Engine {
         }
         // Greedy and drawn rows stay on device. Host rows download.
         let host = picks.iter().all(|p| *p == Pick::Host);
-        if host || !crate::pick::top_of_logits(&self.graph, self.full) {
+        if let Some(reqs) = Pick::all_verify(picks)
+            && self.screened(reqs.len())
+        {
+            let vocab = self.vocab.ok_or(Error::Scores)?;
+            let (out, taps) =
+                self.tapped(rows, &all, full(), &[Role::Logits], (true, true), None)?;
+            let res = match self.runner.verify_rows(out[0], vocab, &reqs)? {
+                Some(drawn) => VerifyOut::from_all(vocab, picks, drawn),
+                None => VerifyOut::Logits(self.read_floats(out[0], all.len() * vocab)?, vocab),
+            };
+            self.report();
+            return Ok((res, taps.expect("taps")));
+        }
+        if host || !Wants::top_of_logits(&self.graph, self.full) {
             let (logits, vocab, taps) = self.logits_local(rows, &all, true, peek)?;
-            let out = VerifyOut::Logits(logits, vocab);
-            return Ok((out, taps.expect("taps were asked for")));
+            return Ok((VerifyOut::Logits(logits, vocab), taps.expect("taps")));
         }
         let vocab = self.vocab.ok_or(Error::Scores)?;
-        let (out, taps) =
-            self.tapped(rows, &all, head, &[Role::Tokens, Role::Logits], true, None)?;
+        let roles = [Role::Tokens, Role::Logits];
+        let (out, taps) = self.tapped(rows, &all, full(), &roles, (true, false), None)?;
         let mut ids = self.runner.ids(out[0])?;
         ids.truncate(rows.len());
         let slot = out[1];
@@ -877,7 +854,7 @@ impl Hooks for Engine {
         let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
         self.report();
         let out = VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn);
-        Ok((out, taps.expect("taps were asked for")))
+        Ok((out, taps.expect("taps")))
     }
 
     fn has_tree_verify(&self) -> bool {
@@ -908,14 +885,9 @@ impl Hooks for Engine {
             return self.step_taps_last(rows);
         }
         let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
-        let (out, taps) = self.tapped(
-            rows,
-            &[0],
-            (Head::Full(None), false),
-            &[Role::Logits],
-            true,
-            None,
-        )?;
+        let screen = param.temp.is_finite() && self.screened(1);
+        let head = (Head::Full(None), false);
+        let (out, taps) = self.tapped(rows, &[0], head, &[Role::Logits], (true, screen), None)?;
         let anchor = match self.runner.sample_rows(out[0], vocab, &[param])? {
             Some(ids) => ids[0],
             None => {
@@ -924,7 +896,7 @@ impl Hooks for Engine {
             }
         };
         self.report();
-        Ok((anchor, taps.expect("taps were asked for")))
+        Ok((anchor, taps.expect("taps")))
     }
 
     fn logits_local(

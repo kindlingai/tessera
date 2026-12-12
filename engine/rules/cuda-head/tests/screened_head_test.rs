@@ -106,4 +106,25 @@ fn screened_head_cuda() {
     let (mut wn, mut xn) = (vec![0.; 2048], vec![0.; 1024]);
     let _ = [(0, 1.), (8, -1.), (256, 2.9802322e-8)].map(|(i, v)| (wn[1024 + i], xn[i]) = (1., v));
     same(&dev, &plain, &wn, &xn, 1024, ex, Some(false));
+    let mut ws: Vec<f32> = gd(&mut rng, 8192 * 256, 127., 1. / 256.);
+    let base = ws[..256].to_vec();
+    for r in [7usize, 19] {
+        ws[r * 256..(r + 1) * 256].copy_from_slice(&base);
+    }
+    for rows in [1usize, 3, 8, 16, 32] {
+        same(
+            &dev,
+            &plain,
+            &ws,
+            &gd(&mut rng, rows * 256, 8., 1. / 16.),
+            256,
+            ex,
+            Some(true),
+        );
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let mut xb: Vec<f32> = gd(&mut rng, 3 * 256, 4., 1. / 16.);
+        xb[261] = bad;
+        same(&dev, &plain, &ws, &xb, 256, ex, Some(true));
+    }
 }
