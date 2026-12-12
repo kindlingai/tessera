@@ -89,6 +89,21 @@
     "tol": {"abs": 0.035, "peak": 0.0}
   },
   {
+    "name": "mma_parity_fp8_kv_sm120_prefill",
+    "graph": {"listed": {"queries": {"step": 64}, "seqs": 1, "context": 64, "heads": 24, "kv_heads": 2, "head_dim": 256, "picks": 64, "sinks": false, "scale": 0.0625, "mask": "Causal"}},
+    "sizes": {"Seqs": 1, "Context": 64, "Rows": 64},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX PRO 6000", "units": 188, "bandwidth": 1792000000000.0, "group_threads": null, "group_bytes": 98304, "bf16_tile": [16, 8, 16], "mxfp8_tile": [16, 8, 32]}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "fp8", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"kernel": "fast_gqa256_attend"},
+    "tol": {"abs": 0.035, "peak": 0.0}
+  },
+  {
     "name": "mma_parity_gqa24_sinks",
     "graph": {"listed": {"queries": {"step": 32}, "seqs": 1, "context": 48, "heads": 24, "kv_heads": 1, "head_dim": 256, "picks": 32, "sinks": true, "scale": 0.0625, "mask": "Causal"}},
     "sizes": {"Seqs": 1, "Context": 48, "Rows": 32},
