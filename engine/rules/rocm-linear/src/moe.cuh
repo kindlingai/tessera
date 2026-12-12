@@ -93,9 +93,14 @@ TESSERA_FN void rocm_ptr_u_loop(const u32* wtile, const _Float16 (&xs)[R][128],
     constexpr u32 TW = 8u * K;
 #pragma clang loop unroll(disable)
     for (u32 u = 0u; u < 8u; u++) {
-        u32 raw = (K == 4u || lane < TW) ? wtile[(u * 8u + j) * TW + lane] : 0u;
         u32 fa[4];
+#if defined(__GFX12__)
+        const u32* tw = &wtile[(u * 8u + j) * TW];
+        trellis::decode_words<K, BOOK>(tw[wm.i0], tw[wm.i1], wm, fa);
+#else
+        u32 raw = (K == 4u || lane < TW) ? wtile[(u * 8u + j) * TW + lane] : 0u;
         trellis::decode_word<K, BOOK>(raw, wm, fa);
+#endif
         u32 xoff = u * 16u + (p << 2u);
 #pragma unroll
         for (u32 ri = 0u; ri < NR; ri++) {
@@ -269,10 +274,10 @@ TESSERA_FN u16 rocm_pack_e4m3x2_fast(u32 h2) {
 
 // Decodes 16x16 E4M3 tile into XOR-swizzled LDS slot.
 template <u32 K, u32 BOOK>
-TESSERA_FN void rocm_decode_wmma_fp8_store(u32 raw, const trellis::word_map& wm, u32 lane,
+TESSERA_FN void rocm_decode_wmma_fp8_store(u32 a, u32 b, const trellis::word_map& wm, u32 lane,
                                            u32* w_lds) {
     u32 fa[4], g = lane >> 2u, p = lane & 3u;
-    trellis::decode_word<K, BOOK, false>(raw, wm, fa);
+    trellis::decode_words<K, BOOK, false>(a, b, wm, fa);
     u16* w16 = reinterpret_cast<u16*>(w_lds);
     w16[g * 8u + p] = rocm_pack_e4m3x2_fast<BOOK>(fa[0]);
     w16[(g + 8u) * 8u + p + 4u] = rocm_pack_e4m3x2_fast<BOOK>(fa[1]);
@@ -346,10 +351,12 @@ TESSERA_FN void rocm_pf_acc(rocm_pf_smem<NT>& sm, const u16* pre, const u8* w, c
         prim::wmma_fp8 wf[8];
 #pragma unroll
         for (u32 u = 0u; u < 8u; u += 2u) {
-            u32 raw0 = (K == 4u || lane < TW) ? sm.k.wtiles[cur][(u * 8u + j) * TW + lane] : 0u;
-            u32 raw1 = (K == 4u || lane < TW) ? sm.k.wtiles[cur][((u + 1u) * 8u + j) * TW + lane] : 0u;
-            rocm_decode_wmma_fp8_store<K, BOOK>(raw0, wm, lane, w_buf);
-            rocm_decode_wmma_fp8_store<K, BOOK>(raw1, wm, lane, w_buf + 64u);
+            const u32* tw0 = &sm.k.wtiles[cur][(u * 8u + j) * TW];
+            const u32* tw1 = &sm.k.wtiles[cur][((u + 1u) * 8u + j) * TW];
+            u32 a0 = tw0[wm.i0], b0 = tw0[wm.i1];
+            u32 a1 = tw1[wm.i0], b1 = tw1[wm.i1];
+            rocm_decode_wmma_fp8_store<K, BOOK>(a0, b0, wm, lane, w_buf);
+            rocm_decode_wmma_fp8_store<K, BOOK>(a1, b1, wm, lane, w_buf + 64u);
             asm volatile("" ::: "memory");
             wf[u] = rocm_decode_wmma_fp8_load(lane, w_buf);
             wf[u + 1u] = rocm_decode_wmma_fp8_load(lane, w_buf + 64u);
