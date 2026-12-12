@@ -135,11 +135,12 @@ impl PfBase {
 
 fn prep_smem(mx8: bool, bm: usize) -> usize {
     let nt = bm / 8;
-    if mx8 {
-        bm * 4 + 2 * nt.min(2) * 272 * 4 + 1024
-    } else {
-        bm * 4 + 2 * nt.min(4) * 512 * 4
-    }
+    bm * 4
+        + if mx8 {
+            2 * nt.min(2) * 272 * 4 + 1024
+        } else {
+            2 * nt.min(4) * 512 * 4
+        }
 }
 
 fn pf_smem(slot: usize, mx8: bool, bm: usize, ww: usize) -> usize {
@@ -148,8 +149,7 @@ fn pf_smem(slot: usize, mx8: bool, bm: usize, ww: usize) -> usize {
     let db = !(slot == 3 && mx8 && (2 * nt * tile + 2 * ww) * 4 > 32768) && wt_db;
     let k_bytes = (2 * nt * tile + (1 + usize::from(db)) * ww) * 4;
     if slot < 3 {
-        let ep_bytes = nt * tile * 4 + 2 * (8 * if nt <= 2 { 1 } else { 2 }) * 132 * 4;
-        k_bytes.max(ep_bytes) + 64
+        k_bytes.max(nt * tile * 4 + 2 * (8 * (1 + usize::from(nt > 2))) * 132 * 4) + 64
     } else {
         k_bytes.max(bm.min(32) * 132 * 4 + 2 * bm * 4) + 96 + 2 * bm * 4
     }
@@ -219,7 +219,7 @@ fn prep2_accepts(p: &PfPrep2, input: usize, form: &dyn Stored) -> bool {
 fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
     let (tiles, nblk) = (max_tiles(p.b.rows, p.b.count, p.b.bm), p.hidden / BLOCK);
     let x_bytes = (p.b.rows / p.repeat) * p.hidden * elem(p.b.has(PF_X_BF16));
-    let (across, down) = if x_bytes >= 16 << 20 {
+    let dims = if x_bytes >= 16 << 20 {
         (tiles, nblk)
     } else {
         (nblk, tiles)
@@ -234,14 +234,7 @@ fn prep2_launches(p: &PfPrep2, step: &Step) -> Vec<Launch> {
     ];
     args.extend([p.b.rows, p.hidden, p.b.count, p.repeat, p.b.first].map(Arg::count));
     args.push(Arg::value(&p.b.flags));
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across,
-            down,
-            threads: THREADS,
-        },
-    }]
+    crate::one_launch(args, Shape::grid(dims, THREADS))
 }
 
 fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
@@ -494,15 +487,15 @@ struct PfFc1 {
 }
 
 fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
-    let fused = k.fuse_prep != 0;
+    let f = form.name();
     match input {
-        0 if fused => x_accepts((k.prep_flags & PF_X_BF16) != 0, form),
-        0 | 3 | 5 | 6 => form.name() == "f32",
-        1 => form.name() == "u32",
-        2 => form.name() == k.forms.0.name(),
-        4 => form.name() == k.forms.1.name(),
-        7 | 8 if fused => form.name() == "f32",
-        9 if fused && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 => {
+        0 if k.fuse_prep != 0 => x_accepts((k.prep_flags & PF_X_BF16) != 0, form),
+        1 => f == "u32",
+        2 => f == k.forms.0.name(),
+        4 => f == k.forms.1.name(),
+        0 | 3 | 5 | 6 => f == "f32",
+        7 | 8 if k.fuse_prep != 0 => f == "f32",
+        9 if k.fuse_prep != 0 && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 => {
             x_accepts((k.prep_flags & PF_SIGNS_IN_BF16) != 0, form)
         }
         _ => false,
@@ -538,21 +531,9 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
             Arg::value(&k.prep_flags),
         ]);
     }
-    let chunks = k.ffn / BLOCK;
-    let across = if k.fuse_prep >= 2 {
-        chunks.div_ceil(2)
-    } else {
-        chunks
-    };
+    let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let down = max_tiles(k.b.rows, k.b.count, k.b.bm);
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across,
-            down,
-            threads: THREADS,
-        },
-    }]
+    crate::one_launch(args, Shape::grid((across, down), THREADS))
 }
 
 fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {

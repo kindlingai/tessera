@@ -358,16 +358,17 @@ pub(crate) fn cast_kernel(tree: &Tree, len: usize, rows: usize) -> PtrCastBf16 {
     PtrCastBf16 { len, min_blocks }
 }
 
+/// One launch of `args` over `shape`.
+pub(crate) fn one_launch(args: Vec<Arg>, shape: Shape) -> Vec<Launch> {
+    vec![Launch { args, shape }]
+}
+
 fn cast_bf16_launches(k: &PtrCastBf16, step: &Step) -> Vec<Launch> {
     let n_v4 = k.len / 4;
-    vec![Launch {
-        args: vec![step.read(0), step.out(), Arg::count(n_v4)],
-        shape: Shape::Grid {
-            across: n_v4.div_ceil(256),
-            down: 1,
-            threads: 256,
-        },
-    }]
+    one_launch(
+        vec![step.read(0), step.out(), Arg::count(n_v4)],
+        Shape::grid((n_v4.div_ceil(256), 1), 256),
+    )
 }
 
 fn cast_bf16_load(k: &PtrCastBf16, _: usize) -> Option<Load> {

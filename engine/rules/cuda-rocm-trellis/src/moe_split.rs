@@ -53,18 +53,15 @@ impl DecodeKnobs {
 
     /// Appends the defines of an ungrouped entry.
     fn push_plain(self, out: &mut Vec<(&'static str, usize)>, generic: bool) {
-        if let Some(c) = self.chunk {
-            out.push(("PTR_CHUNK", c as usize));
-        }
-        if let Some(ev) = self.evict {
-            out.push(("PTR_EVICT", ev as usize));
-        }
-        if !generic {
-            if let Some(mb) = self.min_blocks {
-                out.push(("PTR_K3_MIN_BLOCKS", mb as usize));
+        let mb = if generic {
+            ("PTR_GEN_MIN_BLOCKS", self.gen_min_blocks)
+        } else {
+            ("PTR_K3_MIN_BLOCKS", self.min_blocks)
+        };
+        for (def, val) in [("PTR_CHUNK", self.chunk), ("PTR_EVICT", self.evict), mb] {
+            if let Some(v) = val {
+                out.push((def, v as usize));
             }
-        } else if let Some(mb) = self.gen_min_blocks {
-            out.push(("PTR_GEN_MIN_BLOCKS", mb as usize));
         }
     }
 
@@ -82,12 +79,12 @@ impl DecodeKnobs {
 pub(crate) fn pf_blk(entry: &str, bm: usize, spec_k2: bool) -> (&'static str, u32) {
     if entry.ends_with("_gen") && !spec_k2 {
         ("DTR_GEN_BLK", 2)
-    } else if bm == 8 {
-        ("DTR_T1_BLK", 4)
-    } else if bm == 16 {
-        ("DTR_T2_BLK", 3)
     } else {
-        ("DTR_T4_BLK", 2)
+        match bm {
+            8 => ("DTR_T1_BLK", 4),
+            16 => ("DTR_T2_BLK", 3),
+            _ => ("DTR_T4_BLK", 2),
+        }
     }
 }
 
@@ -266,30 +263,22 @@ pub(super) fn split_load(k: &PickedTrellisSplit, _: usize) -> Option<Load> {
 
 fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
     let s = &k.site;
-    let shape = Shape::Grid {
-        across: (s.n / BLOCK) * k.ks,
-        down: s.rows,
-        threads: THREADS,
-    };
-    let su = s.read_su(step, 3);
-    let args = vec![
+    let shape = Shape::grid(((s.n / BLOCK) * k.ks, s.rows), THREADS);
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
-        su,
+        s.read_su(step, 3),
         step.out(),
-        Arg::count(s.rows),
-        Arg::count(s.n),
-        Arg::count(s.k),
-        Arg::count(s.count),
-        Arg::count(s.repeat),
-        Arg::count(s.first),
+    ];
+    args.extend([s.rows, s.n, s.k, s.count, s.repeat, s.first].map(Arg::count));
+    args.extend([
         Arg::value(&arg_bits(k.bits, k.book)),
         Arg::value(&k.book),
         Arg::count(usize::from(s.turned)),
         Arg::count(k.ks),
-    ];
-    vec![Launch { args, shape }]
+    ]);
+    crate::one_launch(args, shape)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -305,14 +294,8 @@ fn split_launches(k: &PickedTrellisSplit, step: &Step) -> Vec<Launch> {
     launches = split_launches,
     load = split_load,
     load_key = tessera_lower::load_key((
-        self.site.rows,
-        self.site.n,
-        self.site.k,
-        self.site.count,
-        self.site.repeat,
-        self.site.turned,
-        self.site.form.name(),
-        (self.site.x_bf16, self.ks, self.dk.evict),
+        [self.site.rows, self.site.n, self.site.k, self.site.count, self.site.repeat, self.ks],
+        (self.site.turned, self.site.x_bf16, self.dk.evict, self.site.form.name()),
     )),
     unproven,
 )]
@@ -386,14 +369,7 @@ fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     ];
     args.extend([s.rows, s.n, s.count, s.first, k.ks, turned].map(Arg::count));
     args.extend([Arg::value(&s.post), Arg::value(&s.cap)]);
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across: s.n / BLOCK,
-            down: s.rows,
-            threads: 32,
-        },
-    }]
+    crate::one_launch(args, Shape::grid((s.n / BLOCK, s.rows), 32))
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -409,13 +385,8 @@ fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
     launches = reduce_launches,
     load = reduce_load,
     load_key = tessera_lower::load_key((
-        self.site.rows,
-        self.site.n,
-        self.site.turned,
-        self.site.post,
-        self.site.y_bf16,
-        self.site.o_bf16,
-        self.ks,
+        [self.site.rows, self.site.n, self.ks],
+        (self.site.turned, self.site.post, self.site.y_bf16, self.site.o_bf16),
     )),
     unproven,
 )]

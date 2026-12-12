@@ -187,47 +187,37 @@ fn scoped_trellis_knobs() {
             (Ok(sm), Ok(md), qa, o)
         );
         assert_eq!(pf.fuse_f16_max_rpe(), if chip == "sm_120" { 24 } else { 0 });
-        assert_eq!(
-            (
-                pf.min_rows_per_expert(),
-                pf.down_swizzle(),
-                dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
-                dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
-                dm.fc1_split_k(),
-                dm.fc1_split_k_wide(),
-                gm(&t),
-            ),
-            (
-                rpe,
-                sw,
-                dks.0,
-                dks.1,
-                fsk,
-                match chip {
-                    "sm_120" => 4,
-                    "sm_121" => 6,
-                    _ => 0,
-                },
-                gmr
-            )
+        let got = (
+            pf.min_rows_per_expert(),
+            pf.down_swizzle(),
+            dtr_ks(1, 6144, 4096, &t, "trellis_turned"),
+            dtr_ks(4, 1536, 6144, &t, "trellis_turned"),
+            dm.fc1_split_k(),
+            dm.fc1_split_k_wide(),
+            gm(&t),
         );
+        let wide = match chip {
+            "sm_120" => 4,
+            "sm_121" => 6,
+            _ => 0,
+        };
+        assert_eq!(got, (rpe, sw, dks.0, dks.1, fsk, wide, gmr));
         let dec_rows = (dm.max_rows(), dm.max_rows_per_expert(), dm.group_min_rows());
         assert_eq!(dec_rows, dec, "{chip}");
         if chip == "sm_121" {
-            assert_eq!(
-                (
-                    pf.bm16_max_rpe(),
-                    pf.bm32_max_rpe(),
-                    pf.fuse_wide_max_rpe(),
-                    dtr_ks(8, 6144, 4096, &t, "trellis_turned"),
-                    dtr_ks(1, 4096, 2048, &t, "trellis_turned"),
-                    dtr_ks(16, 4096, 512, &t, "trellis_turned"),
-                    dtr_ks(16, 3072, 1536, &t, "trellis_turned"),
-                    dtr_ks(16, 6144, 2048, &t, "trellis_turned"),
-                    dtr_ks(16, 128, 512, &t, "trellis_turned"),
-                ),
-                (3, 6, 6, 2, 4, 1, 2, 1, 4)
+            let ks = |m, n, k| dtr_ks(m, n, k, &t, "trellis_turned");
+            let s121_got = (
+                pf.bm16_max_rpe(),
+                pf.bm32_max_rpe(),
+                pf.fuse_wide_max_rpe(),
+                ks(8, 6144, 4096),
+                ks(1, 4096, 2048),
+                ks(16, 4096, 512),
+                ks(16, 3072, 1536),
+                ks(16, 6144, 2048),
+                ks(16, 128, 512),
             );
+            assert_eq!(s121_got, (3, 6, 6, 2, 4, 1, 2, 1, 4));
         }
     }
     for (ovr, want) in [
@@ -277,37 +267,19 @@ fn scoped_trellis_knobs() {
 
 #[test]
 fn trellis_entries() {
-    for entry in [
-        "dtr_prep(",
-        "DTR_PRE_DEF(dtr_pre_k4_t4,",
-        "DTR_PRE_DEF(dtr_pre_k4_t4s,",
-        "DTR_PRE_DEF(dtr_pre_k4_t4r,",
-        "DTR_PRE_DEF(dtr_pre_k4_t8,",
-        "DTR_PRE_DEF(dtr_pre_k4_t8s,",
-        "DTR_PRE_DEF(dtr_pre_k4_t8r,",
-        "DTR_PRE_DEF(dtr_pre_k4_t16,",
-        "DTR_PRE_DEF(dtr_pre_k4_t16s,",
-        "DTR_PRE_DEF(dtr_pre_k4_t16r,",
-        "dtr_reduce_epi(",
-        "PTR_M1(k2, 4u)",
-        "PTR_M1(k3, 6u)",
-        "PTR_M1(k4, 8u)",
-    ] {
-        assert!(prefill_source().contains(entry), "missing {entry}");
+    let pre = "dtr_prep( dtr_reduce_epi( PTR_M1(k2,|4u) PTR_M1(k3,|6u) PTR_M1(k4,|8u) \
+        DTR_PRE_DEF(dtr_pre_k4_t4, DTR_PRE_DEF(dtr_pre_k4_t4s, DTR_PRE_DEF(dtr_pre_k4_t4r, \
+        DTR_PRE_DEF(dtr_pre_k4_t8, DTR_PRE_DEF(dtr_pre_k4_t8s, DTR_PRE_DEF(dtr_pre_k4_t8r, \
+        DTR_PRE_DEF(dtr_pre_k4_t16, DTR_PRE_DEF(dtr_pre_k4_t16s, DTR_PRE_DEF(dtr_pre_k4_t16r,";
+    for entry in pre.split_whitespace() {
+        let e = entry.replace('|', " ");
+        assert!(prefill_source().contains(&e), "missing {e}");
     }
-    for entry in [
-        "DTR_K4_PAIR(dtr_k4_pmcgx_t1,",
-        "DTR_K4_PAIR(dtr_k4_t4,",
-        "DTR_K4_PAIR(dtr_k4_mul1_t1,",
-        "DTR_K4_PAIR(dtr_k4_mul1_t4,",
-        "DTR_GEN_DEF(dtr_gen4,",
-        "PTR_PMCGX_DEF(ptr_k3_pmcgx_t,",
-        "PTR_PMCGX_DEF(ptr_k4_pmcgx_t,",
-        "PTR_BOOK_DEF(ptr_k2_mul1_t,",
-        "PTR_BOOK_DEF(ptr_k4_mul1_t,",
-        "ptr_pmcgx_t(",
-        "ptr_gen(",
-    ] {
+    let tr = "DTR_K4_PAIR(dtr_k4_pmcgx_t1, DTR_K4_PAIR(dtr_k4_t4, DTR_K4_PAIR(dtr_k4_mul1_t1, \
+        DTR_K4_PAIR(dtr_k4_mul1_t4, DTR_GEN_DEF(dtr_gen4, PTR_PMCGX_DEF(ptr_k3_pmcgx_t, \
+        PTR_PMCGX_DEF(ptr_k4_pmcgx_t, PTR_BOOK_DEF(ptr_k2_mul1_t, PTR_BOOK_DEF(ptr_k4_mul1_t, \
+        ptr_pmcgx_t( ptr_gen(";
+    for entry in tr.split_whitespace() {
         assert!(trellis_source().contains(entry), "missing {entry}");
     }
 }

@@ -9,7 +9,6 @@ use tessera_graph::{Order, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{batched_sk_cap, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,
 };
@@ -271,16 +270,11 @@ pub(crate) fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool
     let k2_gen = codes.iter().any(|&(k2, book)| is_k2_form(k2, book));
     let idx = if k2_gen {
         0
-    } else if codes.iter().all(|&(_, b)| b == 1) {
-        1
-    } else if codes.iter().all(|&(_, b)| b == 2) {
-        2
-    } else if codes.iter().all(|&(_, b)| b == 4) {
-        3
-    } else if codes.iter().all(|&(_, b)| b == 6) {
-        4
     } else {
-        5
+        [1, 2, 4, 6]
+            .iter()
+            .position(|&want| codes.iter().all(|&(_, b)| b == want))
+            .map_or(5, |i| i + 1)
     };
     (DEC_FALLBACK[idx][slot], k2_gen, dec_smem(2048)[slot])
 }
@@ -304,19 +298,14 @@ pub(crate) fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str)
     }
 }
 
-fn fc1_entry(k: &DecFc1) -> (&'static str, bool) {
-    let (entry, k2_gen, _) = dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)]);
-    (entry, k2_gen)
-}
-
-fn fc1_smem(k: &DecFc1) -> usize {
-    dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)]).2
-}
-
-fn fc1_source(k: &DecFc1) -> Source {
-    let (entry, k2_gen) = fc1_entry(k);
-    let mut defs = vec![("DEC_ONLY_KIND", 1usize)];
-    if k2_gen && (k.gk2 == 9 || k.uk2 == 9) {
+fn dec_source(
+    kind: usize,
+    (entry, k2_gen, _): (&'static str, bool, usize),
+    k4p5: bool,
+    knobs: DecKnobs,
+) -> Source {
+    let mut defs = vec![("DEC_ONLY_KIND", kind)];
+    if k2_gen && k4p5 {
         defs.push(("TRELLIS_K4P5", 1));
     }
     if k2_gen {
@@ -324,8 +313,12 @@ fn fc1_source(k: &DecFc1) -> Source {
     } else {
         push_dec_prune(&mut defs, entry);
     }
-    k.knobs.push(entry, &mut defs);
+    knobs.push(entry, &mut defs);
     moe_decode_source_with(entry, defs)
+}
+
+fn fc1_pick(k: &DecFc1) -> (&'static str, bool, usize) {
+    dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)])
 }
 
 /// Fused decode split-K rotated trellis gate, up, and SwiGLU prep.
@@ -333,30 +326,18 @@ fn fc1_source(k: &DecFc1) -> Source {
 #[launch(
     name = "picked_trellis_dec_fc1",
     order = Order::PerConfig,
-    source = fc1_source(self),
+    source = dec_source(1, fc1_pick(self), self.gk2 == 9 || self.uk2 == 9, self.knobs),
     launches = fc1_launches,
     load = fc1_load,
     load_key = tessera_lower::load_key((
-        self.rows,
-        self.total_rows,
-        self.hidden,
-        self.ffn,
-        self.count,
-        self.repeat,
-        self.max_slots,
-        self.split_k,
-        self.flags,
-        self.gate_form.name(),
-        self.up_form.name(),
+        [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.split_k],
+        (self.flags, self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
-    work = self.max_slots
-        * if (self.flags & DEC_PLAIN_RELU2) != 0 { 1 } else { 2 }
-        * self.hidden
-        * self.ffn,
+    work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
     accepts = fc1_accepts,
     emits = f32_only,
-    needs = dtr_needs(fc1_smem(self)),
+    needs = dtr_needs(fc1_pick(self).2),
     unproven,
     pdl,
 )]
@@ -397,50 +378,44 @@ fn fc1_accepts(k: &DecFc1, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn fc1_launches(k: &DecFc1, step: &Step) -> Vec<Launch> {
-    let has_sg = (k.flags & DEC_HAS_SIGNS_IN) != 0;
-    let chunks = k.ffn / BLOCK;
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            Arg::at(step.reads[3], k.scale_firsts[0] * k.hidden),
-            Arg::at(step.reads[4], k.scale_firsts[1] * k.ffn),
-            step.read(5),
-            Arg::at(step.reads[6], k.scale_firsts[2] * k.hidden),
-            Arg::at(step.reads[7], k.scale_firsts[3] * k.ffn),
-            Arg::at(step.reads[8], k.scale_firsts[4] * k.ffn),
-            step.read(if has_sg { 9 } else { 0 }),
-            step.out(),
-            step.out_at(1),
-            step.out_at(2),
-            Arg::count(k.total_rows),
-            Arg::count(k.hidden),
-            Arg::count(k.ffn),
-            Arg::count(k.count),
-            Arg::count(k.repeat),
-            Arg::count(k.first),
-            Arg::count(k.split_k),
-            Arg::value(&k.gk2),
-            Arg::value(&k.gbook),
-            Arg::value(&k.uk2),
-            Arg::value(&k.ubook),
-            Arg::value(&k.flags),
-            Arg::value(&k.up_cap),
-            Arg::value(&k.gate_cap),
-        ],
-        shape: Shape::Grid {
-            across: chunks
-                * if (k.flags & DEC_PLAIN_RELU2) != 0 {
-                    1
-                } else {
-                    2
-                }
-                * k.split_k,
-            down: k.max_slots,
-            threads: THREADS,
-        },
-    }]
+    let mut args = vec![
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        Arg::at(step.reads[3], k.scale_firsts[0] * k.hidden),
+        Arg::at(step.reads[4], k.scale_firsts[1] * k.ffn),
+        step.read(5),
+        Arg::at(step.reads[6], k.scale_firsts[2] * k.hidden),
+        Arg::at(step.reads[7], k.scale_firsts[3] * k.ffn),
+        Arg::at(step.reads[8], k.scale_firsts[4] * k.ffn),
+        step.read(if (k.flags & DEC_HAS_SIGNS_IN) != 0 {
+            9
+        } else {
+            0
+        }),
+        step.out(),
+        step.out_at(1),
+        step.out_at(2),
+    ];
+    let counts = [
+        k.total_rows,
+        k.hidden,
+        k.ffn,
+        k.count,
+        k.repeat,
+        k.first,
+        k.split_k,
+    ];
+    args.extend(counts.map(Arg::count));
+    args.extend(
+        [k.gk2, k.gbook, k.uk2, k.ubook, k.flags]
+            .iter()
+            .map(Arg::value),
+    );
+    args.extend([Arg::value(&k.up_cap), Arg::value(&k.gate_cap)]);
+    let mult = 2 - usize::from((k.flags & DEC_PLAIN_RELU2) != 0);
+    let shape = Shape::grid(((k.ffn / BLOCK) * mult * k.split_k, k.max_slots), THREADS);
+    crate::one_launch(args, shape)
 }
 
 fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
@@ -491,7 +466,7 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
         reads,
         written: btab_bytes + mid_dram,
         flight: if grouped { 5.0 } else { 6.5 },
-        group_bytes: fc1_smem(k) as f64,
+        group_bytes: fc1_pick(k).2 as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -501,51 +476,26 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     Some(load)
 }
 
-fn down_entry(k: &DecDown) -> (&'static str, bool) {
-    let (entry, k2_gen, _) = dec_pick(1 + usize::from(k.dual_ob), &[(k.dk2, k.dbook)]);
-    (entry, k2_gen)
-}
-
-fn down_smem(k: &DecDown) -> usize {
-    dec_pick(1 + usize::from(k.dual_ob), &[(k.dk2, k.dbook)]).2
-}
-
-fn down_source(k: &DecDown) -> Source {
-    let (entry, k2_gen) = down_entry(k);
-    let mut defs = vec![("DEC_ONLY_KIND", if k.dual_ob { 3usize } else { 2usize })];
-    if k2_gen {
-        defs.push(("DEC_ONLY_K2_GEN", 1));
-    } else {
-        push_dec_prune(&mut defs, entry);
-    }
-    k.knobs.push(entry, &mut defs);
-    moe_decode_source_with(entry, defs)
+fn down_pick(k: &DecDown) -> (&'static str, bool, usize) {
+    dec_pick(1 + usize::from(k.dual_ob), &[(k.dk2, k.dbook)])
 }
 
 /// Fused decode trellis down projection, rows or atomic mix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "picked_trellis_dec_down",
-    source = down_source(self),
+    source = dec_source(if self.dual_ob { 3 } else { 2 }, down_pick(self), false, self.knobs),
     order = if (self.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 { Order::PerConfig } else { Order::Any },
     launches = down_launches,
     load = down_load,
-    needs = dtr_needs(down_smem(self)),
+    needs = dtr_needs(down_pick(self).2),
     accepts = down_accepts,
-    emits = down_emits,
+    emits = x_accepts((self.flags & DEC_OUT_BF16) != 0, form),
     sizes = [self.rows, self.out_dim, self.ffn],
     work = self.max_slots * self.out_dim * self.ffn,
     load_key = tessera_lower::load_key((
-        self.rows,
-        self.total_rows,
-        self.out_dim,
-        self.ffn,
-        self.count,
-        self.k_top,
-        self.max_slots,
-        self.dual_ob,
-        self.flags,
-        self.down_form.name(),
+        [self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.k_top, self.max_slots],
+        (self.dual_ob, self.flags, self.down_form.name()),
     )),
     unproven,
     pdl,
@@ -566,15 +516,6 @@ pub(crate) struct DecDown {
     pub(crate) flags: u32,
     pub(crate) down_form: &'static dyn Stored,
     pub(crate) knobs: DecKnobs,
-}
-
-fn down_emits(k: &DecDown, form: &dyn Stored) -> bool {
-    let want = if (k.flags & DEC_OUT_BF16) != 0 {
-        "bf16"
-    } else {
-        "f32"
-    };
-    form.name() == want
 }
 
 fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
@@ -602,19 +543,11 @@ pub(crate) fn down_two_phase(
     vec![
         Launch {
             args: zero_args,
-            shape: Shape::Grid {
-                across: (out_rows * out_dim / 4).div_ceil(THREADS),
-                down: 1,
-                threads: THREADS,
-            },
+            shape: Shape::grid(((out_rows * out_dim / 4).div_ceil(THREADS), 1), THREADS),
         },
         Launch {
             args: main_args,
-            shape: Shape::Grid {
-                across,
-                down: down_grid,
-                threads: THREADS,
-            },
+            shape: Shape::grid((across, down_grid), THREADS),
         },
     ]
 }
@@ -623,7 +556,7 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
     let has_sg = (k.flags & DEC_HAS_SIGNS_OUT) != 0;
     let fixed_mix = (k.flags & DEC_FIXED_MIX) != 0;
     let make_args = |flags: u32| {
-        vec![
+        let mut a = vec![
             step.read(0),
             step.read(1),
             step.read(2),
@@ -633,28 +566,18 @@ fn down_launches(k: &DecDown, step: &Step) -> Vec<Launch> {
             step.out(),
             step.out_at(if fixed_mix { 1 } else { 0 }),
             step.out_at(if fixed_mix { 2 } else { 0 }),
-            Arg::count(k.total_rows),
-            Arg::count(k.out_dim),
-            Arg::count(k.ffn),
-            Arg::count(k.count),
-            Arg::count(k.k_top),
-            Arg::count(k.first),
-            Arg::value(&k.dk2),
-            Arg::value(&k.dbook),
-            Arg::value(&flags),
-        ]
+        ];
+        a.extend([k.total_rows, k.out_dim, k.ffn, k.count, k.k_top, k.first].map(Arg::count));
+        a.extend([k.dk2, k.dbook, flags].iter().map(Arg::value));
+        a
     };
     if (k.flags & (DEC_NO_MIX | DEC_FIXED_MIX)) != 0 {
         let n_ob = k.out_dim / BLOCK;
         let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
-        return vec![Launch {
-            args: make_args(k.flags),
-            shape: Shape::Grid {
-                across,
-                down: k.max_slots,
-                threads: THREADS,
-            },
-        }];
+        return crate::one_launch(
+            make_args(k.flags),
+            Shape::grid((across, k.max_slots), THREADS),
+        );
     }
     down_two_phase(
         k.rows,
@@ -699,7 +622,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         reads,
         written: (out_elem * out_rows * k.out_dim) as f64,
         flight: 1024.0,
-        group_bytes: down_smem(k) as f64,
+        group_bytes: down_pick(k).2 as f64,
         ..Load::default()
     };
     load.trip.fresh = 1.0;
@@ -739,22 +662,18 @@ pub(crate) struct MoeChain {
     pub(crate) k_top: usize,
     pub(crate) out_dim: usize,
     pub(crate) total_rows: usize,
-    pub(crate) down: Coded,
-    pub(crate) down_reads: Vec<T>,
-    pub(crate) dk2: u32,
-    pub(crate) dbook: u32,
-    pub(crate) gate: Coded,
-    pub(crate) gate_reads: Vec<T>,
-    pub(crate) gk2: u32,
-    pub(crate) gbook: u32,
-    pub(crate) up: Coded,
-    pub(crate) up_reads: Vec<T>,
-    pub(crate) uk2: u32,
-    pub(crate) ubook: u32,
+    pub(crate) coded: CodedChain,
     pub(crate) x_in: T,
     pub(crate) x_bf16: bool,
     pub(crate) signs_in: Option<(T, bool)>,
     pub(crate) pre_min: usize,
+}
+
+impl std::ops::Deref for MoeChain {
+    type Target = CodedChain;
+    fn deref(&self) -> &CodedChain {
+        &self.coded
+    }
 }
 
 pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
@@ -767,29 +686,15 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
         ..
     } = match_mix(tree, at)?;
     let total_rows = rows * k_top;
-    let CodedChain {
-        down,
-        down_reads,
-        dk2,
-        dbook,
-        gate,
-        gate_reads,
-        gk2,
-        gbook,
-        up,
-        up_reads,
-        uk2,
-        ubook,
-        compute,
-    } = walk_chain(tree, down_at)?;
-    if compute != Compute::Bf16 || (down.n, down.rows) != (out_dim, total_rows) {
+    let coded = walk_chain(tree, down_at)?;
+    if coded.compute != Compute::Bf16 || (coded.down.n, coded.down.rows) != (out_dim, total_rows) {
         return None;
     }
-    let ex = global_experts(tree, down_reads[1], down.count);
+    let ex = global_experts(tree, coded.down_reads[1], coded.down.count);
     let pre_min = prefill_min_rows(tree, rows, ex);
-    let (x_in, x_bf16, signs_in) = match match_signs_in(tree, gate_reads[0], gate.k) {
+    let (x_in, x_bf16, signs_in) = match match_signs_in(tree, coded.gate_reads[0], coded.gate.k) {
         Some((src, src_bf16, vec, vec_bf16)) => (src, src_bf16, Some((vec, vec_bf16))),
-        None => (gate_reads[0], gate.x_bf16, None),
+        None => (coded.gate_reads[0], coded.gate.x_bf16, None),
     };
     Some(MoeChain {
         w_t,
@@ -797,18 +702,7 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
         k_top,
         out_dim,
         total_rows,
-        down,
-        down_reads,
-        dk2,
-        dbook,
-        gate,
-        gate_reads,
-        gk2,
-        gbook,
-        up,
-        up_reads,
-        uk2,
-        ubook,
+        coded,
         x_in,
         x_bf16,
         signs_in,

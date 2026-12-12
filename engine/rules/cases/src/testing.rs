@@ -7,6 +7,7 @@ mod kit;
 mod parity;
 pub mod scope;
 pub mod trellis;
+pub mod trellis_graphs;
 
 pub use check::{opened, qsa_spec, reverse_pages};
 pub use kit::{

@@ -7,9 +7,10 @@ use tessera_graph::Graph;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Platform, Settings, Source, lower};
+use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Platform, Settings, lower};
 use tessera_rule_cases::testing::trellis::{
-    PickedCase, entries, entry_of, live_cuda, low, moe_dev, moe_graph, moe_spec, pre_step, sm120,
+    PickedCase, cuda_preamble, entries, entry_of, live_cuda, low, moe_dev, moe_graph, moe_spec,
+    pre_step, set_knobs, sm120,
 };
 use tessera_testkit::graphs::picked_trellis;
 use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
@@ -24,24 +25,19 @@ fn dev_with(platform: Platform, form_name: &str, bf16_out: bool, specs: &str) ->
     if bf16_out {
         pins = pins.outputs(BF16_FORM);
     }
-    let mut knobs = Knobs::default();
-    for spec in specs.split(',').filter(|s| !s.is_empty()) {
-        let full = format!("picked_trellis:{spec}");
-        knobs.parse(&full).unwrap_or_else(|e| panic!("{full}: {e}"));
-    }
     let mut dev = Device::default()
         .on(platform)
         .with_compute(Compute::Exact)
         .pinned(pins);
-    dev.knobs = knobs;
+    set_knobs(
+        &mut dev,
+        "picked_trellis",
+        specs.split(',').filter(|s| !s.is_empty()),
+    );
     dev
 }
-fn preamble(step: &tessera_lower::Step) -> String {
-    let Source::Fixed { text, .. } = step.kernel.source() else {
-        panic!("expected fixed source");
-    };
-    let cuda = text.0.iter().find(|s| s.contains("TESSERA_CUDA")).unwrap();
-    cuda.split("#line 1 ").next().unwrap_or("").to_string()
+fn preamble(step: &tessera_lower::Step) -> &str {
+    cuda_preamble(step)
 }
 fn ptr_steps(
     plat: &Platform,

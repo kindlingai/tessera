@@ -236,14 +236,9 @@ fn launches(k: &PickedTrellis, step: &Step) -> Vec<Launch> {
         Some(bm) => max_tiles(k.site.rows, k.site.count, bm),
         None => k.site.rows,
     };
-    let shape = Shape::Grid {
-        across: k.site.n / BLOCK,
-        down,
-        threads: THREADS,
-    };
     let mut args = k.site.args(step, arg_bits(k.bits, k.book), k.book);
     args.push(Arg::value(&k.site.cap));
-    vec![Launch { args, shape }]
+    crate::one_launch(args, Shape::grid((k.site.n / BLOCK, down), THREADS))
 }
 
 fn u32_form(_: &PickGroup, form: &dyn Stored) -> bool {
@@ -359,6 +354,32 @@ struct PickedPrep {
     min_blocks: Option<u32>,
 }
 
+impl PickedPrep {
+    fn from_site(
+        s: &Coded,
+        su_firsts: [usize; 2],
+        bm: usize,
+        dual: bool,
+        mx8: bool,
+        min_blocks: Option<u32>,
+    ) -> Self {
+        Self {
+            rows: s.rows,
+            k: s.k,
+            count: s.count,
+            repeat: s.repeat,
+            first: s.first,
+            su_firsts,
+            bm,
+            turned: dual || s.turned,
+            dual,
+            mx8,
+            x_bf16: s.x_bf16,
+            min_blocks,
+        }
+    }
+}
+
 fn prep_accepts(p: &PickedPrep, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => x_accepts(p.x_bf16, form),
@@ -375,20 +396,12 @@ fn prep_launches(p: &PickedPrep, step: &Step) -> Vec<Launch> {
         let s0 = if p.turned { su(0) } else { step.read(0) };
         vec![step.read(0), step.read(1), s0, step.out()]
     };
-    for c in [p.rows, p.k, p.count, p.repeat, p.first, p.bm] {
-        args.push(Arg::count(c));
-    }
+    args.extend([p.rows, p.k, p.count, p.repeat, p.first, p.bm].map(Arg::count));
     if !p.dual {
         args.push(Arg::count(usize::from(p.turned)));
     }
-    vec![Launch {
-        args,
-        shape: Shape::Grid {
-            across: p.k / BLOCK,
-            down: max_tiles(p.rows, p.count, p.bm),
-            threads: THREADS,
-        },
-    }]
+    let shape = Shape::grid((p.k / BLOCK, max_tiles(p.rows, p.count, p.bm)), THREADS);
+    crate::one_launch(args, shape)
 }
 
 fn prep_load(p: &PickedPrep, _: usize) -> Option<Load> {
@@ -461,16 +474,18 @@ fn pre_source(k: &PickedPrefill) -> Source {
         defs.push(("PTR_MIX_W_BF16_KEY", 1));
     }
     if only_mul1 {
-        defs.push(("PTR_PRE_ONLY_MUL1", 1));
-        defs.push(("PRE_ONLY_NT", if k.bm == 128 { 16 } else { 8 }));
-        defs.push(("PRE_ONLY_K2", k.bits as usize));
-        defs.push(("PRE_ONLY_BOOK", k.book as usize));
+        let nt = if k.bm == 128 { 16 } else { 8 };
+        defs.extend([
+            ("PTR_PRE_ONLY_MUL1", 1),
+            ("PRE_ONLY_NT", nt),
+            ("PRE_ONLY_K2", k.bits as usize),
+            ("PRE_ONLY_BOOK", k.book as usize),
+        ]);
     } else if !only_pmcgx {
-        defs.push(("PTR_PRE_ONLY_GEN", 1));
-        defs.push(("PRE_ONLY_NT", if k.bm == 128 { 16 } else { 8 }));
+        let nt = if k.bm == 128 { 16 } else { 8 };
+        defs.extend([("PTR_PRE_ONLY_GEN", 1), ("PRE_ONLY_NT", nt)]);
         if k2 {
-            defs.push(("PRE_ONLY_K2_GEN", 1));
-            defs.push(("PRE_ONLY_BOOK", k.book as usize));
+            defs.extend([("PRE_ONLY_K2_GEN", 1), ("PRE_ONLY_BOOK", k.book as usize)]);
         }
     }
     prefill_source_with(entry, defs)
@@ -560,9 +575,7 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
             aux,
             step.out(),
         ];
-        for c in [s.rows, s.n, s.k, s.count, s.first] {
-            args.push(Arg::count(c));
-        }
+        args.extend([s.rows, s.n, s.k, s.count, s.first].map(Arg::count));
         let bits = if pre_uses_k2(k) || is_q7x(k.book) {
             k.bits
         } else {
@@ -579,27 +592,21 @@ fn pre_launches(k: &PickedPrefill, step: &Step) -> Vec<Launch> {
         ]);
         args
     };
-    let main = Launch {
-        args: make_args(post_val),
-        shape: Shape::Grid {
-            across: s.n / BLOCK,
-            down: max_tiles(s.rows, s.count, k.bm),
-            threads: THREADS,
-        },
-    };
+    let down = max_tiles(s.rows, s.count, k.bm);
     if k.mix_k > 0 {
-        let out_rows = s.rows / k.mix_k as usize;
-        let zero = Launch {
-            args: make_args(post_val | PTR_ZERO_PHASE),
-            shape: Shape::Grid {
-                across: (out_rows * s.n / 4).div_ceil(THREADS),
-                down: 1,
-                threads: THREADS,
-            },
-        };
-        return vec![zero, main];
+        return crate::moe_decode::down_two_phase(
+            s.rows / k.mix_k as usize,
+            s.n,
+            down,
+            false,
+            make_args(post_val | PTR_ZERO_PHASE),
+            make_args(post_val),
+        );
     }
-    vec![main]
+    crate::one_launch(
+        make_args(post_val),
+        Shape::grid((s.n / BLOCK, down), THREADS),
+    )
 }
 
 fn pre_load(k: &PickedPrefill, _: usize) -> Option<Load> {
@@ -730,20 +737,14 @@ fn try_fuse_moe_prefill(tree: &Tree, down_at: T, mix: Option<&MixSite>) -> Optio
     };
 
     let one_slot = tune.one_slot() == 1;
-    let prep2 = PickedPrep {
-        rows: gate.rows,
-        k: gate.k,
-        count: gate.count,
-        repeat: gate.repeat,
-        first: gate.first,
-        su_firsts: [up.su_first, gate.su_first],
+    let prep2 = PickedPrep::from_site(
+        &gate,
+        [up.su_first, gate.su_first],
         bm,
-        turned: true,
-        dual: !one_slot,
+        !one_slot,
         mx8,
-        x_bf16: gate.x_bf16,
-        min_blocks: prep_blk,
-    };
+        prep_blk,
+    );
     let su_in = if one_slot { PTR_SU_IN } else { 0 };
     let mk_pre = |site, bits, book, post_flags, mix_k, aux_first, su_firsts| PickedPrefill {
         site,
@@ -847,20 +848,8 @@ fn propose_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mx8 = !is_k2_form(bits, book);
     let bm = prefill_bm(tree, site.rows, ex, mx8);
     let tune = PickedTune::at(&tree.knobs, crate::plan_target(tree, site.rows));
-    let prep = PickedPrep {
-        rows: site.rows,
-        k: site.k,
-        count: site.count,
-        repeat: site.repeat,
-        first: site.first,
-        su_firsts: [site.su_first, 0],
-        bm,
-        turned: site.turned,
-        dual: false,
-        mx8,
-        x_bf16: site.x_bf16,
-        min_blocks: tune.prep_min_blocks().map(|v| v as u32),
-    };
+    let prep_blk = tune.prep_min_blocks().map(|v| v as u32);
+    let prep = PickedPrep::from_site(&site, [site.su_first, 0], bm, false, mx8, prep_blk);
     let pre = PickedPrefill {
         site,
         bits,

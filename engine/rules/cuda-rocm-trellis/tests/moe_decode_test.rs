@@ -9,10 +9,10 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Platform, Source, Weight, explain};
+use tessera_lower::{Compute, Device, Platform, Source, explain};
 use tessera_rule_cases::testing::trellis::{
-    CancelFix, MoeSpec, entries, fill_f32, first_out, grid, has_def, live_cuda, low, moe_dev,
-    moe_graph, moe_pins, moe_spec, pack_cycled, scope_node, scoped_recipe, sm120,
+    CancelFix, MoeFix, MoeSpec, cuda_preamble, entries, fill_f32, first_out, grid, has_def,
+    live_cuda, low, moe_dev, moe_graph, moe_pins, moe_spec, scope_node, scoped_recipe, sm120,
 };
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
@@ -23,56 +23,6 @@ fn sm120_platform() -> Platform {
 }
 fn plan_entries(plan: &tessera_lower::Plan) -> Vec<&'static str> {
     entries(plan, |rule| rule == "picked_trellis_decode")
-}
-struct MoeWeights {
-    form: &'static dyn tessera_lower::form::Load,
-    packed: [Vec<u8>; 3],
-    scales: [Tensor; 6],
-    signs_out: Option<Tensor>,
-    signs_in: Option<Tensor>,
-}
-impl MoeWeights {
-    fn make(cfg: MoeSpec, fname: &str, side: u32, rng: &mut Noise) -> Self {
-        let (e, h, f) = (cfg.experts, cfg.hidden, cfg.ffn);
-        Self {
-            form: named(fname).unwrap(),
-            packed: [
-                pack_cycled([e, h, f], fname, side, rng),
-                pack_cycled([e, h, f], fname, side, rng),
-                pack_cycled([e, f, h], fname, side, rng),
-            ],
-            scales: [h, f, h, f, f, h].map(|d| fill_f32(vec![e, d], 0.5, rng)),
-            signs_out: cfg.signs_out.then(|| fill_f32(vec![h], 0.5, rng)),
-            signs_in: cfg.signs_in.then(|| fill_f32(vec![h], 0.5, rng)),
-        }
-    }
-    fn ref_tensors(&self, cfg: MoeSpec) -> Vec<Tensor> {
-        let (e, h, f) = (cfg.experts, cfg.hidden, cfg.ffn);
-        let mut out = Vec::with_capacity(11);
-        for (i, sh) in [[e, f, h], [e, f, h], [e, h, f]].into_iter().enumerate() {
-            out.push(Tensor::f32(
-                sh.into(),
-                self.form.unpack_all(&self.packed[i]),
-            ));
-            out.extend([self.scales[i * 2].clone(), self.scales[i * 2 + 1].clone()]);
-        }
-        out.extend(self.signs_out.iter().chain(&self.signs_in).cloned());
-        out
-    }
-    fn load_into(&self, runner: &mut dyn tessera_run::Run) {
-        for i in 0..3 {
-            let w = Weight::Packed(self.form, self.packed[i].clone());
-            runner.load_weight((i * 3) as u32, &w).unwrap();
-            for j in 0..2 {
-                runner
-                    .load((i * 3 + 1 + j) as u32, self.scales[i * 2 + j].view())
-                    .unwrap();
-            }
-        }
-        for (i, t) in self.signs_out.iter().chain(&self.signs_in).enumerate() {
-            runner.load(9 + i as u32, t.view()).unwrap();
-        }
-    }
 }
 fn set_dec(d: &mut Device, ks: &[(&str, u64)]) {
     for &(k, v) in ks {
@@ -324,18 +274,12 @@ fn decode_moe_knobs() {
         assert!(has_def(&pm, &fc1, P) && has_def(&pm, &dn, dn_def) && !has_def(&pm, &dn, absent));
     }
     // Evict omits defines unset and routes fc1/down.
-    let prefix = |p: &tessera_lower::Plan, want: &str| {
-        p.steps
+    let prefix = |p: &tessera_lower::Plan, want: &str| -> String {
+        let s = p
+            .steps
             .iter()
-            .find_map(|s| match s.kernel.source() {
-                Source::Fixed { entry, text } if entry == want => text
-                    .0
-                    .iter()
-                    .find(|t| !t.is_empty())
-                    .map(|t| t.split("#line 1 ").next().unwrap()),
-                _ => None,
-            })
-            .unwrap()
+            .find(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want));
+        cuda_preamble(s.unwrap()).into()
     };
     assert!(s_u.iter().all(|e| !prefix(&plan, e).contains("DEC_EVICT")));
     let mut d_ev = dev_knobs(&[]);
@@ -399,8 +343,8 @@ fn decode_moe_cuda_parity() {
         let fname = fname.as_str();
         let g = moe_graph(cfg, None);
         let (e, tk, h) = (cfg.experts, cfg.top_k, cfg.hidden);
-        let weights = MoeWeights::make(cfg, fname, side, &mut rng);
-        let ref_w = weights.ref_tensors(cfg);
+        let weights = MoeFix::make(cfg, fname, side, false, [0.5; 3], &mut rng);
+        let ref_w = &weights.ref_w;
         let dev = moe_dev(&platform, Compute::Bf16, fname, bf16);
         for &m in row_list {
             let x = fill_f32(vec![m, h], 0.5, &mut rng);
@@ -415,7 +359,7 @@ fn decode_moe_cuda_parity() {
                 Tensor::u32(vec![m, tk], ids),
                 Tensor::f32(vec![m, tk], wts),
             ];
-            let want = run(&g, &ref_w, 0, &inputs).unwrap();
+            let want = run(&g, ref_w, 0, &inputs).unwrap();
             let plan = low(&g, m as u64, &dev);
             assert!(!plan_entries(&plan).is_empty(), "{label} m={m}");
             let mut runner = open(plan, &settings).unwrap();
@@ -441,8 +385,7 @@ fn decode_bf16_cancel_cuda() {
                    with_mix: bool,
                    out_bf16: bool,
                    sv_down: &Tensor,
-                   wts_vals: &[f32]|
-     -> Vec<f32> {
+                   wts_vals: &[f32]| {
         let mut g = moe_graph(moe_spec([2, 2, 128, 128], [false, false], None, bf_w), None);
         if !with_mix {
             let mix_id = g.entries[0].outputs[0].node;
@@ -493,8 +436,8 @@ fn decode_moe_edges_cuda() {
         "trellis_mix_mul1",
         "trellis_k4",
     ] {
-        let weights = MoeWeights::make(cfg, fname, 1, &mut rng);
-        let ref_w = weights.ref_tensors(cfg);
+        let weights = MoeFix::make(cfg, fname, 1, false, [0.5; 3], &mut rng);
+        let ref_w = &weights.ref_w;
         let run_cuda = |m: usize, dual: u64, cmp: u64, x: &Tensor, ids: &[u32], wts: &[f32]| {
             let mut dev = moe_dev(&platform, Compute::Bf16, fname, false);
             let ks = [
@@ -511,7 +454,7 @@ fn decode_moe_edges_cuda() {
             let wt = Tensor::f32(vec![m, tk], wts.to_vec());
             first_out(&mut *runner, &[x.clone(), it, wt])
         };
-        let run_ref = |m: usize, x: &Tensor, ids: &[u32], wts: &[f32]| -> Vec<f32> {
+        let run_ref = |m: usize, x: &Tensor, ids: &[u32], wts: &[f32]| {
             let safe = ids
                 .iter()
                 .map(|&id| if id < e as u32 { id } else { 0 })
@@ -526,7 +469,9 @@ fn decode_moe_edges_cuda() {
                 Tensor::u32(vec![m, tk], safe),
                 Tensor::f32(vec![m, tk], mask),
             ];
-            run(&g, &ref_w, 0, &ins).unwrap()[0]
+            run(&g, ref_w, 0, &ins)
+                .unwrap()
+                .remove(0)
                 .floats()
                 .unwrap()
                 .to_vec()
@@ -602,8 +547,8 @@ fn decode_splitk_cuda() {
     let cfg = moe_spec([8, 4, 640, 256], [true, true], None, false);
     let g = moe_graph(cfg, None);
     for fname in ["trellis_k3_pmcgx", "trellis_k1p5_pmul1x_f16"] {
-        let weights = MoeWeights::make(cfg, fname, 1, &mut rng);
-        let ref_w = weights.ref_tensors(cfg);
+        let weights = MoeFix::make(cfg, fname, 1, false, [0.5; 3], &mut rng);
+        let ref_w = &weights.ref_w;
         for m in [1usize, 4] {
             let x = fill_f32(vec![m, 640], 0.5, &mut rng);
             let ids: Vec<u32> = (0..m * 4).map(|i| ((i * 3 + m) % 8) as u32).collect();
@@ -613,7 +558,7 @@ fn decode_splitk_cuda() {
                 Tensor::u32(vec![m, 4], ids),
                 Tensor::f32(vec![m, 4], wts),
             ];
-            let want = run(&g, &ref_w, 0, &inputs).unwrap()[0]
+            let want = run(&g, ref_w, 0, &inputs).unwrap()[0]
                 .floats()
                 .unwrap()
                 .to_vec();
