@@ -323,7 +323,7 @@ extern "C" __global__ MHC_PRE_BOUNDS void tessera_mhc_pre_norm(
 }
 
 // Single-pass RMSNorm, 24-column bf16 projection, scale, and bias.
-extern "C" __global__ __launch_bounds__(256) void tessera_mhc_rms_proj(
+extern "C" __global__ __launch_bounds__(MHC_MIX_THREADS) void tessera_mhc_rms_proj(
     const void* x, const void* w, const void* scale, const void* base, void* out,
     u32 rows, u32 k, float eps, u32 mask) {
     TESSERA_PDL();
@@ -395,7 +395,7 @@ static __device__ __forceinline__ void mhc_rms_wide_load(
 }
 
 // Single-pass BF16 tensor-core RMSNorm, 24-col projection, scale, and bias.
-extern "C" __global__ __launch_bounds__(128) void tessera_mhc_rms_wide(
+extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS) void tessera_mhc_rms_wide(
     const void* x, const void* w, const void* scale, const void* base, void* out,
     u32 rows, u32 k, float eps, u32 mask) {
     TESSERA_PDL();
