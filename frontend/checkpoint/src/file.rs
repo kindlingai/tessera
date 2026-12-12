@@ -674,6 +674,11 @@ impl Shards {
         self.holding(name).ok()?.dtype(name)
     }
 
+    /// A `__metadata__` value from the file holding `name`.
+    pub fn meta(&self, name: &str, key: &str) -> Option<&str> {
+        self.holding(name).ok()?.meta(key)
+    }
+
     /// Disk path, file byte offset and byte length of `name`.
     pub fn location(&self, name: &str) -> Option<(&Path, u64, u64)> {
         self.holding(name).ok()?.location(name)

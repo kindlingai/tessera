@@ -34,19 +34,32 @@ pub(crate) fn is_layer_shard(name: &str) -> bool {
     split_dense_file(name).is_some_and(|(_, file)| file.starts_with("exlr8-dense-"))
 }
 
-/// Checks each dense override directory has at least one shard.
-pub(crate) fn validate_overrides(names: &[String], overrides: &[String]) -> Result<(), String> {
+fn validate_dirs(
+    names: &[String],
+    overrides: &[String],
+    label: &str,
+    prefix: &str,
+    has: impl Fn(&str, &str) -> bool,
+) -> Result<(), String> {
     for opt in overrides {
-        let present = names
-            .iter()
-            .any(|n| matches!(split_dense_file(n), Some((Some(dir), _)) if dir == opt));
-        if !present {
+        if !names.iter().any(|n| has(n, opt)) {
             return Err(format!(
-                "dense override directory dense/{opt} not found in repository"
+                "{label} override directory {prefix}/{opt} not found in repository"
             ));
         }
     }
     Ok(())
+}
+
+/// Checks each dense override directory has at least one shard.
+pub(crate) fn validate_overrides(names: &[String], overrides: &[String]) -> Result<(), String> {
+    validate_dirs(
+        names,
+        overrides,
+        "dense",
+        "dense",
+        |n, opt| matches!(split_dense_file(n), Some((Some(dir), _)) if dir == opt),
+    )
 }
 
 /// Dense shard paths selected by `overrides` (later wins).
@@ -60,6 +73,69 @@ pub(crate) fn selected_files<'a>(names: &'a [String], overrides: &[String]) -> H
     for opt in overrides {
         for name in names {
             if let Some((Some(dir), file)) = split_dense_file(name)
+                && dir == opt
+            {
+                by_file.insert(file, name.as_str());
+            }
+        }
+    }
+    by_file.into_values().collect()
+}
+
+/// Splits a `ple/` file path into `(optional single-level subdir, filename)`.
+fn split_ple_file(name: &str) -> Option<(Option<&str>, &str)> {
+    let rest = name.strip_prefix("ple/")?;
+    let ok = rest.ends_with(".safetensors") || rest.ends_with(".bin") || rest.ends_with(".json");
+    if !ok {
+        return None;
+    }
+    match rest.split_once('/') {
+        None => Some((None, rest)),
+        Some((opt, file)) if !opt.is_empty() && !file.is_empty() && !file.contains('/') => {
+            Some((Some(opt), file))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Checks each PLE override directory has at least one file.
+pub(crate) fn validate_ple(names: &[String], overrides: &[String]) -> Result<(), String> {
+    validate_dirs(names, overrides, "PLE", "ple", |n, opt| {
+        matches!(
+            split_ple_file(n),
+            Some((Some(dir), file))
+                if dir == opt && (file.ends_with(".safetensors") || file.ends_with(".bin"))
+        )
+    })
+}
+
+/// PLE paths selected by `overrides`, skipping unreferenced option directories.
+pub(crate) fn selected_ple<'a>(names: &'a [String], overrides: &[String]) -> HashSet<&'a str> {
+    let has_safe = overrides.iter().any(|opt| {
+        names.iter().any(|n| {
+            matches!(
+                split_ple_file(n),
+                Some((Some(dir), file)) if dir == opt.as_str() && file.ends_with(".safetensors")
+            )
+        })
+    });
+    if has_safe {
+        let keep: HashSet<&str> = overrides.iter().map(String::as_str).collect();
+        return names
+            .iter()
+            .filter(|n| matches!(split_ple_file(n), Some((Some(dir), _)) if keep.contains(dir)))
+            .map(String::as_str)
+            .collect();
+    }
+    let mut by_file: BTreeMap<&str, &str> = BTreeMap::new();
+    for name in names {
+        if let Some((None, file)) = split_ple_file(name) {
+            by_file.insert(file, name.as_str());
+        }
+    }
+    for opt in overrides {
+        for name in names {
+            if let Some((Some(dir), file)) = split_ple_file(name)
                 && dir == opt
             {
                 by_file.insert(file, name.as_str());

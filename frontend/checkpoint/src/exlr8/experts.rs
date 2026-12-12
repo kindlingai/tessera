@@ -53,11 +53,13 @@ pub(crate) struct Widths {
     map: HashMap<(usize, bool, Proj), Width>,
 }
 
-/// Dense overrides/widths and expert widths from one exlr8 manifest.
+/// Dense/PLE overrides and widths from one exlr8 manifest.
 #[derive(Default)]
 pub struct Manifest {
     /// Ordered `dense/<OPTION>/` override subdirectories (later wins).
     pub(crate) dense_overrides: Vec<String>,
+    /// Ordered `ple/<OPTION>/` override subdirectories (later wins).
+    pub(crate) ple_overrides: Vec<String>,
     /// Dense widths by layer, then matrix.
     pub(crate) dense: BTreeMap<usize, BTreeMap<String, u32>>,
     pub(crate) experts: Widths,
@@ -70,13 +72,15 @@ impl Manifest {
         Self::read(&m)
     }
 
-    /// Reads the `dense` and `layers` entries of a decoded manifest.
+    /// Reads the `dense`, `ple` and `layers` entries.
     pub(crate) fn read(m: &serde_json::Value) -> Result<Self, String> {
         let (dense_overrides, dense) = super::shard::parse_dense_field(&m["dense"])?;
+        let ple_overrides = super::shard::parse_ple_field(&m["ple"])?;
         let mut experts = Widths::default();
         experts.parse(&m["layers"])?;
         Ok(Self {
             dense_overrides,
+            ple_overrides,
             dense,
             experts,
         })
@@ -85,6 +89,11 @@ impl Manifest {
     /// Ordered `dense/<OPTION>/` override subdirectories (later wins).
     pub fn dense_overrides(&self) -> &[String] {
         &self.dense_overrides
+    }
+
+    /// Ordered `ple/<OPTION>/` override subdirectories (later wins).
+    pub fn ple_overrides(&self) -> &[String] {
+        &self.ple_overrides
     }
 
     /// Dense widths by layer, then matrix.

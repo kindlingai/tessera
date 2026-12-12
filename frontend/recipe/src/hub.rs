@@ -424,6 +424,8 @@ pub(crate) fn snapshot(
     if exlr8 {
         dense::validate_overrides(&names, read.dense_overrides())
             .map_err(|e| Error::Http(repo.into(), e))?;
+        dense::validate_ple(&names, read.ple_overrides())
+            .map_err(|e| Error::Http(repo.into(), e))?;
     }
     let mut want = match exlr8 {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
@@ -626,6 +628,7 @@ pub(crate) fn exlr8_files<'a>(
 ) -> Vec<&'a str> {
     let picked = manifest.map(|m| format!("exlr8-manifest-{m}.safetensors"));
     let keep_dense = dense::selected_files(names, read.dense_overrides());
+    let keep_ple = dense::selected_ple(names, read.ple_overrides());
     let mut out = Vec::new();
     for name in names {
         let keep = match name.split_once('/') {
@@ -636,7 +639,8 @@ pub(crate) fn exlr8_files<'a>(
                 Some(want) => file.ends_with(".json") || file == want,
                 None => file.ends_with(".json") || file.ends_with(".safetensors"),
             },
-            Some(("engram" | "ple", file)) => file.ends_with(".bin") || file.ends_with(".json"),
+            Some(("engram", file)) => file.ends_with(".bin") || file.ends_with(".json"),
+            Some(("ple", _)) => keep_ple.contains(name.as_str()),
             Some(("drafter", file)) => {
                 file.ends_with(".pack") || file.ends_with(".json") || file.ends_with(".safetensors")
             }

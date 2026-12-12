@@ -606,6 +606,8 @@ pub(crate) fn snapshot(
     if exlr8 {
         dense::validate_overrides(&names, read.dense_overrides())
             .map_err(|e| Error::Http(repo.into(), e))?;
+        dense::validate_ple(&names, read.ple_overrides())
+            .map_err(|e| Error::Http(repo.into(), e))?;
     }
     let want = match exlr8 {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),

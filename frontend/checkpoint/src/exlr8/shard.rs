@@ -108,24 +108,40 @@ pub(crate) struct Dense {
     pub(crate) experts: experts::Widths,
 }
 
-/// Parses validated, unique dense override directory names.
-fn parse_override_list(raw: &serde_json::Value) -> Result<Vec<String>, String> {
-    let arr = raw.as_array().ok_or("dense overrides must be an array")?;
+/// Parses validated, unique override directory names.
+fn parse_override_list(raw: &serde_json::Value, kind: &str) -> Result<Vec<String>, String> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| format!("{kind} overrides must be an array"))?;
     let (mut out, mut seen) = (Vec::with_capacity(arr.len()), HashSet::new());
     for item in arr {
-        let name = item.as_str().ok_or("dense override must be a string")?;
+        let name = item
+            .as_str()
+            .ok_or_else(|| format!("{kind} override must be a string"))?;
         let mut b = name.bytes();
         let ok = b.next().is_some_and(|c| c.is_ascii_alphanumeric())
             && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
         if !ok {
-            return Err(format!("invalid dense override {name:?}"));
+            return Err(format!("invalid {kind} override {name:?}"));
         }
         if !seen.insert(name) {
-            return Err(format!("duplicate dense override {name:?}"));
+            return Err(format!("duplicate {kind} override {name:?}"));
         }
         out.push(name.into());
     }
     Ok(out)
+}
+
+/// Parses manifest `ple` override directory name or list.
+pub(crate) fn parse_ple_field(raw: &serde_json::Value) -> Result<Vec<String>, String> {
+    match raw {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(_) => {
+            parse_override_list(&serde_json::Value::Array(vec![raw.clone()]), "ple")
+        }
+        serde_json::Value::Array(_) => parse_override_list(raw, "ple"),
+        _ => Err("ple must be a string or array".into()),
+    }
 }
 
 /// Per-layer, per-matrix dense width selections.
@@ -138,11 +154,11 @@ pub(crate) fn parse_dense_field(
     let (mut overrides, mut widths) = (Vec::new(), DenseWidths::new());
     match raw {
         serde_json::Value::Null => {}
-        serde_json::Value::Array(_) => overrides = parse_override_list(raw)?,
+        serde_json::Value::Array(_) => overrides = parse_override_list(raw, "dense")?,
         serde_json::Value::Object(map) => {
             for (key, value) in map {
                 if key == "overrides" {
-                    overrides = parse_override_list(value)?;
+                    overrides = parse_override_list(value, "dense")?;
                     continue;
                 }
                 let layer: usize = key.parse().map_err(|_| format!("layer {key}"))?;

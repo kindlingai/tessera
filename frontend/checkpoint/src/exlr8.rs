@@ -79,6 +79,26 @@ pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
     open_with(dir, name, tessera_frontend_settings::current_reads())
 }
 
+/// Active `ple/<OPTION>/` subdirectories named by the selected manifest.
+pub fn manifest_ple(dir: &Path, name: Option<&str>) -> Result<Vec<String>, Error> {
+    let all = overlay::list_manifests(dir);
+    let picked = match (name, all.as_slice()) {
+        (Some(name), _) => name.to_string(),
+        (None, []) => return Ok(Vec::new()),
+        (None, [one]) => one.clone(),
+        (None, many) if is_release(dir) => {
+            return Err(Error::Format(format!(
+                "the release has manifests {}: pick one",
+                many.join(", ")
+            )));
+        }
+        (None, _) => return Ok(Vec::new()),
+    };
+    let opened = overlay::open_dir(dir, &picked, Reads::Cached)?;
+    let (source, m, _) = overlay::decode_opened(opened)?;
+    shard::parse_ple_field(&m["ple"]).map_err(|e| Error::DType(format!("{source}: {e}")))
+}
+
 /// As `open_manifest`, replacing the vocabulary shard when `vocab` is set.
 pub fn open_manifest_vocab(
     dir: &Path,
