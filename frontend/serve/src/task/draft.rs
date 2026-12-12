@@ -5,7 +5,7 @@ use super::generate::{
     open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
-use super::tune::{Asked, Served, Tuner};
+use super::tune::{Asked, ReloadMode, Served, Tuner};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -274,16 +274,15 @@ pub(super) fn serving(
     (target, recipe): (Bundle, &Recipe),
     s: &Settings,
     batched: bool,
-) -> Result<Served, String> {
+    reload: Option<ReloadMode>,
+) -> Result<(Served, Option<std::sync::Arc<Tuner>>), String> {
     let graph = (load.on("--tune") && !load.options.ranks.follows()).then(|| target.graph.clone());
     let generate = front(load, mode, engine, target, s)?;
-    Ok(Served::new(
-        load,
-        generate,
-        engine,
-        graph.as_ref().map(|g| (g, recipe)),
-        batched,
-    ))
+    let at = graph.as_ref().map(|g| (g, recipe));
+    Ok(match reload {
+        Some(m) => Served::tuned(load, generate, engine, at, batched, m),
+        None => (Served::new(load, generate, engine, at, batched), None),
+    })
 }
 
 /// Transport, optional sum grid, and link speed for a drafter.
@@ -426,11 +425,25 @@ pub(crate) fn drive_batch(
     batch: &mut impl SpecBatch,
     served: Served,
 ) -> Result<(), String> {
+    drive_live(load, batch, served, None, |_, _| {})
+}
+
+/// Runs `batch`, invoking `on_live` on each live knob swap.
+fn drive_live<B: SpecBatch>(
+    load: &Load,
+    batch: &mut B,
+    served: Served,
+    tuner: Option<&Tuner>,
+    mut on_live: impl FnMut(&mut B, &Recipe),
+) -> Result<(), String> {
     if load.options.ranks.follows() {
         load.ready();
         return batch.follow().map_err(|e| e.to_string());
     }
-    drive_tuned(batch, &mut served.queue(load), None)?;
+    let mut jobs = served.queue(load);
+    while let Some(asked) = drive_tuned(batch, &mut jobs, tuner)? {
+        apply_live(tuner, &asked.recipe, || on_live(batch, &asked.recipe));
+    }
     Ok(())
 }
 
@@ -557,7 +570,15 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);
-    let served = serving(load, b.mode, &mut engine, (target, &recipe), s, batched)?;
+    let (served, tuner) = serving(
+        load,
+        b.mode,
+        &mut engine,
+        (target, &recipe),
+        s,
+        batched,
+        Some(ReloadMode::SpecOnly),
+    )?;
     let (exp, cost) = (load.given("--spec-len").is_some(), CostModel::dual_dflash());
     let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
     let sl = fine_conf(spec_len(load, draft_k, cost, false, auto));
@@ -576,7 +597,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         if load.on("--reuse-prefix") || kv_on {
             batch.reuse();
         }
-        drive_batch(load, &mut batch, served)?;
+        drive_live(load, &mut batch, served, tuner.as_deref(), |b, r| {
+            b.apply_knobs(&r.shape, o.max_batch_rows);
+        })?;
     } else {
         let mut spec = Speculate::new(&mut engine, &mut drafter)
             .map_err(|e| e.to_string())?
@@ -585,10 +608,25 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         if let Some(rows) = o.max_batch_rows {
             spec = spec.with_prefill_chunk(rows);
         }
-        serve(load, &settings, served, "dflash", &mut spec)?;
+        serve_live(
+            load,
+            &settings,
+            (served, tuner.as_deref()),
+            "dflash",
+            &mut spec,
+            |sp, r| sp.apply_knobs(&r.shape),
+        )?;
     }
     let _ = engine.dismiss();
     Ok(())
+}
+
+fn apply_live(tuner: Option<&Tuner>, recipe: &Recipe, apply: impl FnOnce()) {
+    let t0 = Instant::now();
+    apply();
+    if let Some(t) = tuner {
+        t.loaded_live(recipe, t0.elapsed().as_secs_f64());
+    }
 }
 
 /// Serves speculative decode jobs over one target and drafter.
@@ -599,11 +637,25 @@ pub(super) fn serve(
     label: &str,
     spec: &mut impl SpecRun,
 ) -> Result<(), String> {
+    serve_live(load, settings, (served, None), label, spec, |_, _| {})
+}
+
+fn serve_live<S: SpecRun>(
+    load: &Load,
+    settings: &Settings,
+    (served, tuner): (Served, Option<&Tuner>),
+    label: &str,
+    spec: &mut S,
+    mut on_live: impl FnMut(&mut S, &Recipe),
+) -> Result<(), String> {
     if load.options.ranks.follows() {
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
-    serve_tuned(settings, &mut served.queue(load), None, label, spec)?;
+    let mut jobs = served.queue(load);
+    while let Some(asked) = serve_tuned(settings, &mut jobs, tuner, label, spec)? {
+        apply_live(tuner, &asked.recipe, || on_live(spec, &asked.recipe));
+    }
     Ok(())
 }
 

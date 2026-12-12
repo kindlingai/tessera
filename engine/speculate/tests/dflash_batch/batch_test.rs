@@ -373,6 +373,30 @@ fn batch_dflash_knobs() {
         "spec:headroom_rows=0",
     ];
     assert_eq!(run(&pool, None).1, want);
+    // Live in-place knob swap keeps greedy output identical.
+    let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
+    let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
+    let mut live = tessera_lower::Knobs::default();
+    live.parse("spec:suffix_max=8").unwrap();
+    batch.apply_knobs(&live, None);
+    assert_eq!(stepped(&mut batch, prompts).2, want);
+    batch.apply_knobs(&tessera_lower::Knobs::default(), None);
+    assert_eq!(stepped(&mut batch, prompts).2, want);
+    // Every `spec:*` knob is live or boot-only.
+    let boot: std::collections::BTreeSet<&str> = "dflash_overlap ttt_lr ttt_every beam_passes \
+        beam_width beam_chain_conf beam_fork_gap tree_budget tree_width"
+        .split_whitespace()
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for k in tessera_lower::knobs()
+        .into_iter()
+        .filter(|k| k.kernel == "spec")
+    {
+        let live = tessera_speculate::is_live_spec(k.name);
+        assert!(live ^ boot.contains(k.name), "spec:{}", k.name);
+        seen.insert(k.name);
+    }
+    assert!(seen.len() > boot.len());
 }
 
 #[test]

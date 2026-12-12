@@ -581,6 +581,14 @@ impl Hooks for Engine {
         Engine::moe_shape(self)
     }
 
+    fn knob(&self, kernel: &str, name: &str) -> Option<usize> {
+        self.knob_reader()(kernel, name)
+    }
+
+    fn set_knobs(&mut self, knobs: &tessera_lower::Knobs) {
+        Engine::set_knobs(self, knobs);
+    }
+
     fn rank(&self) -> Option<u32> {
         self.control.as_ref().map(|c| c.rank())
     }

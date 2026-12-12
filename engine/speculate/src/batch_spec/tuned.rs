@@ -39,6 +39,26 @@ tessera_registry::knob_table! {
     tree_width = 4, knob 1..=16;
 }
 
+/// Speculation knobs safe to swap without relowering or reopen.
+pub(crate) const LIVE_SPEC: &[&str] = &[
+    "headroom_rows",
+    "solo_least",
+    "tail_answers",
+    "depth_probe",
+    "suffix_min",
+    "suffix_max",
+    "suffix_bypass",
+    "prefill_slices",
+    "gumbel_coupled",
+    "draft_temp_cap",
+    "pack_prefill",
+];
+
+/// Whether `spec:<name>` applies live without relowering.
+pub fn is_live_spec(name: &str) -> bool {
+    LIVE_SPEC.contains(&name)
+}
+
 /// Reads `kernel:name` from the recipe of the target.
 pub(crate) type Knob<'k> = &'k dyn Fn(&str, &str) -> Option<usize>;
 
@@ -47,26 +67,60 @@ pub(crate) fn draft_temp_cap_of(milli: usize) -> Option<f32> {
     (milli > 0).then_some(milli as f32 / 1000.0)
 }
 
+struct Tuned {
+    chunk: Option<usize>,
+    slices: usize,
+    pack: bool,
+    pool: [usize; 2],
+    headroom: usize,
+    suffix: SuffixCfg,
+    gumbel: bool,
+    draft_temp_cap_milli: usize,
+}
+
+impl Tuned {
+    fn read(knob: Knob) -> Self {
+        let percent = |name| knob("kv", name).unwrap_or(200);
+        Self {
+            chunk: knob("batch", "rows").map(|r| r.max(1)),
+            slices: knob("spec", "prefill_slices")
+                .unwrap_or(DEFAULT_SLICES)
+                .clamp(1, 64),
+            pack: knob("spec", "pack_prefill").unwrap_or(1) > 0,
+            pool: [percent("grow_percent"), percent("keep_percent")],
+            headroom: knob("spec", "headroom_rows").unwrap_or(Headroom::DEFAULT_ROWS),
+            suffix: SuffixCfg::from_knob(knob),
+            gumbel: knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
+            draft_temp_cap_milli: knob("spec", "draft_temp_cap").unwrap_or(0),
+        }
+    }
+}
+
 impl BatchCore<'_> {
     /// Takes the prefill chunk, KV pool and admit knobs.
     pub(crate) fn tune(&mut self, knob: Knob) {
-        if let Some(rows) = knob("batch", "rows") {
+        self.apply_tuned(Tuned::read(knob));
+    }
+
+    /// Swaps live knobs on `target` and refreshes runtime policy.
+    pub(crate) fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
+        self.target.set_knobs(knobs);
+        let tuned = Tuned::read(&|k, n| self.target.knob(k, n));
+        self.apply_tuned(tuned);
+        if let Some(rows) = chunk {
             self.prefill_chunk = rows.max(1);
         }
-        if let Some(slices) = knob("spec", "prefill_slices") {
-            self.prefill_slices = slices.clamp(1, 64);
+    }
+
+    fn apply_tuned(&mut self, t: Tuned) {
+        if let Some(rows) = t.chunk {
+            self.prefill_chunk = rows;
         }
-        if let Some(pack) = knob("spec", "pack_prefill") {
-            self.pack = pack > 0;
-        }
-        let percent = |name| knob("kv", name).unwrap_or(200);
-        self.pool = [percent("grow_percent"), percent("keep_percent")];
-        if let Some(rows) = knob("spec", "headroom_rows") {
-            self.admit = Box::new(Headroom { rows });
-        }
-        self.suffix = SuffixCfg::from_knob(knob);
-        self.gumbel_coupled = knob("spec", "gumbel_coupled").unwrap_or(0) != 0;
-        self.draft_temp_cap_milli = knob("spec", "draft_temp_cap").unwrap_or(0);
+        (self.prefill_slices, self.pack, self.pool) = (t.slices, t.pack, t.pool);
+        self.admit = Box::new(Headroom { rows: t.headroom });
+        self.suffix = t.suffix;
+        self.gumbel_coupled = t.gumbel;
+        self.draft_temp_cap_milli = t.draft_temp_cap_milli;
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.

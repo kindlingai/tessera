@@ -266,6 +266,13 @@ impl Engine {
         )))
     }
 
+    /// Swaps runtime knobs without relowering plans.
+    pub fn set_knobs(&mut self, knobs: &tessera_lower::Knobs) {
+        self.device.set_knobs(knobs);
+        self.runner
+            .knobs(&self.device.knobs, &self.device.platform.arch);
+    }
+
     /// Relowers for `recipe` in place when weights stay compatible.
     pub fn retune(&mut self, recipe: &Recipe) -> Result<bool, Error> {
         let mut settled = recipe.clone();
