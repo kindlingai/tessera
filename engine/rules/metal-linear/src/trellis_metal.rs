@@ -5,7 +5,8 @@ use crate::trellis_picked_sk::{
     io_bytes, split_k_picked, split_way, why_picked,
 };
 use crate::trellis_tensor::{
-    DENSE_SMEM, TX_THREADS, dense_source, dense_tx_bm, pick_turn_draft, tensor_way, tx_rows,
+    TX_THREADS, dense_source, dense_tx_bm, pick_turn_draft, tensor_way, tx_in_bytes, tx_rows,
+    tx_smem,
 };
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::Dense;
@@ -16,7 +17,6 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
-use tessera_metal_trellis_a8::prep_words;
 
 pub(crate) const BLOCK: usize = 128;
 pub(crate) const THREADS: usize = 256;
@@ -176,10 +176,9 @@ fn smem_bytes(m: usize, n: usize, book: u32, mid_rows: usize, pf32_max_rows: usi
 
 fn metal_needs(t: &TrellisMetal) -> Needs {
     if t.tx > 0 {
-        let smem = [DENSE_SMEM, tessera_metal_trellis_a8::SMEM][usize::from(t.a8 != 0)];
         return Needs {
             tensor_ops: true,
-            ..Needs::metal(TX_THREADS, smem)
+            ..Needs::metal(TX_THREADS, tx_smem(t.a8))
         };
     }
     let [m, n, _] = t.shape;
@@ -280,10 +279,8 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let th = if t.tx > 0 { TX_THREADS } else { THREADS };
     let down = m.div_ceil(bm);
     let groups = (n / BLOCK) * t.splits * down;
-    let x_bytes = if t.tx > 0 && t.a8 != 0 {
-        4 * prep_words(m, k, t.a8)
-    } else if t.tx > 0 {
-        2 * down * t.tx * k
+    let x_bytes = if t.tx > 0 {
+        tx_in_bytes(m, k, t.tx, t.a8)
     } else if m <= 8 || t.half_in || t.x_bf16 {
         2 * m * k
     } else {

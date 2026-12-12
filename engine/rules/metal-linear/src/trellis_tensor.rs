@@ -129,6 +129,24 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// Tensor-op matmul group memory.
+pub(crate) fn tx_smem(a8: u32) -> usize {
+    if a8 != 0 {
+        tessera_metal_trellis_a8::SMEM
+    } else {
+        DENSE_SMEM
+    }
+}
+
+/// Tensor-op matmul input bytes for tiles of `bm` rows.
+pub(crate) fn tx_in_bytes(m: usize, k: usize, bm: usize, a8: u32) -> usize {
+    if a8 != 0 {
+        4 * tessera_metal_trellis_a8::prep_words(m, k, a8)
+    } else {
+        2 * m.next_multiple_of(bm) * k
+    }
+}
+
 /// Tensor-op rows: padded half, or int8 and scales for `a8`.
 pub(crate) fn tx_rows(turn_in: MetalTurnIn, reads: Vec<Read>, a8: u32) -> Draft {
     use tessera_metal_trellis_a8::{A8Prep, prep_words};
