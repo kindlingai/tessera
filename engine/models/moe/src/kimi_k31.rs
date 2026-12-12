@@ -1,5 +1,6 @@
 //! Kimi-K3.1-Pro: hybrid KDA, gated NoPE MLA-DSA, Block AttnRes, Latent MoE.
 
+use crate::kda;
 use tessera_models_core::shared::{
     Attend, Dense, NOPE, ROPE, Stack, Steps, TapSink, cat, layer_norm, part, rows, turn_index,
 };
@@ -24,8 +25,6 @@ const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
 /// The `f_a` projection with both KDA gates.
 const KDA_AB: &str = "kda_ab";
-/// The `f_b` projection with the vector-decay gate.
-const KDA_DECAY: &str = "kda_decay";
 const L2_EPS: f32 = 1e-6;
 
 /// Token mixer kind per layer.
@@ -478,26 +477,8 @@ impl Pass<'_> {
         ];
         m.named(KDA_AB, &ports, ["decay", "rate"], || {
             let low = h.matmul(&w.f_a);
-            let ports = [
-                ("x", &low),
-                ("f_b", f_b),
-                ("dt_bias", dt_bias),
-                ("a_log", a_log),
-            ];
-            let [scaled] = m.tapped(KDA_DECAY, &ports, ["decay"], || {
-                let fb = low.matmul(&w.f_b).add_vector(&w.dt_bias);
-                let exp = a_log.act(Act::Exp);
-                let a_exp = exp
-                    .reshape(vec![Heads.into(), 1u64.into()])
-                    .expand(1, HeadDim)
-                    .reshape(vec![Heads * HeadDim]);
-                let scaled = fb.mul(&a_exp).act(Act::Sigmoid).scale(c.gate_lower_bound);
-                (
-                    [scaled.clone()],
-                    vec![("scale", scaled)],
-                    vec![("exp", exp)],
-                )
-            });
+            let parts = (&w.f_b, &w.dt_bias, [f_b, dt_bias, a_log]);
+            let scaled = kda::decay(m, &low, parts, c.gate_lower_bound, [Heads, HeadDim]);
             let decay = scaled.reshape(self.lead([Heads.into(), HeadDim.into()]));
             let rate = h.matmul(&w.b).act(Act::Sigmoid);
             ([decay, rate], vec![])

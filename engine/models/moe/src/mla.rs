@@ -3,7 +3,7 @@
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::{
     Attend, CalibTaps, CodedExperts, Dense, ExpertSet, NOPE, PlainExperts, ROPE, Stack, Steps,
-    Swiglu, TapSink, port, push_visual, routed_calib, rows, step_ports_vis,
+    Swiglu, TapSink, cat, port, push_visual, routed_calib, rows, step_ports_vis,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
@@ -17,15 +17,15 @@ const Q_LATENT: DimName = DimName::named("QLatent");
 /// Width of the low-rank keys and values.
 const LATENT: DimName = DimName::named("Latent");
 /// A dense layer's MLP width. Experts use `Ffn`.
-const DENSE_FFN: DimName = DimName::named("DenseFfn");
+pub(crate) const DENSE_FFN: DimName = DimName::named("DenseFfn");
 const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 const INDEX_DIM: DimName = DimName::named("IndexDim");
 /// Unrotated tail of an indexer key or query.
 const INDEX_NOPE: DimName = DimName::named("IndexNope");
 /// Keys an indexer keeps for each query.
 const INDEX_KEEP: DimName = DimName::named("IndexKeep");
-const DENSE_LAYERS: DimName = DimName::named("DenseLayers");
-const MOE_LAYERS: DimName = DimName::named("MoeLayers");
+pub(crate) const DENSE_LAYERS: DimName = DimName::named("DenseLayers");
+pub(crate) const MOE_LAYERS: DimName = DimName::named("MoeLayers");
 /// Layers that run their own indexer.
 pub(crate) const INDEX_LAYERS: DimName = DimName::named("IndexLayers");
 
@@ -166,6 +166,11 @@ impl Config {
     }
 
     pub fn dims(&self) -> Vec<Dim> {
+        self.dims_with(&[])
+    }
+
+    /// As `dims`, with a caller's own named sizes.
+    pub(crate) fn dims_with(&self, extra: &[(DimName, u64)]) -> Vec<Dim> {
         let layers = self.stack.layers;
         let indexing = (0..layers).filter(|&l| self.indexes(l)).count();
         let mut own = vec![
@@ -190,6 +195,7 @@ impl Config {
                 own.push((INDEX_NOPE, i.dim - self.rope));
             }
         }
+        own.extend_from_slice(extra);
         self.stack.dims(&own)
     }
 }
@@ -415,7 +421,7 @@ impl Pass<'_> {
         let h = x.rms_norm(&a.norm, c.eps);
         self.note(CalibTap::AttnIn, &h);
         let picks = matches!(read, Keys::Pick(_));
-        let attend = || self.mla(l, a, &h, read);
+        let attend = || self.mla(l, a, &h, read, None);
         let (attn, keys) = self.region(Composite::Attention, picks, attend);
         let x = x.add(&attn);
         let h = x.rms_norm(&w.mlp_norm[l], c.eps);
@@ -461,7 +467,14 @@ impl Pass<'_> {
     }
 
     /// The output, and the keys it picked, if any.
-    fn mla(&self, l: usize, w: &Attention, h: &Tensor, read: Keys) -> (Tensor, Option<Tensor>) {
+    fn mla(
+        &self,
+        l: usize,
+        w: &Attention,
+        h: &Tensor,
+        read: Keys,
+        gate: Option<&Linear>,
+    ) -> (Tensor, Option<Tensor>) {
         let (m, c) = (self.m, self.c);
         let feature = self.lead([]).len() as u32;
         let shape = [Heads.into(), Heads.into(), HeadDim.into()];
@@ -492,7 +505,18 @@ impl Pass<'_> {
             None => {
                 let q = nope.concat(&rope);
                 let [k, v] = keys_values(w, &latent, &shared);
-                m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref())
+                // Gated only: host lowering lacks narrow-value attention output.
+                let pad = match gate {
+                    Some(_) => (c.nope + c.rope).saturating_sub(c.stack.head_dim),
+                    None => 0,
+                };
+                if pad == 0 {
+                    m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref())
+                } else {
+                    let v = v.concat(&k.slice(head, 0u64, pad).scale(0.0));
+                    let out = m.attend(Mask::Causal, scale, [&q, &k, &v], keys.as_ref());
+                    out.slice(head, 0u64, HeadDim)
+                }
             }
             Some((slots, caches)) => {
                 let by = [*slots, self.positions];
@@ -510,6 +534,15 @@ impl Pass<'_> {
                     self.tree_meta,
                 )
             }
+        };
+        let out = match gate {
+            Some(g) => {
+                let lead = self.lead([]);
+                let by_head = h.matmul(g).act(Act::Sigmoid);
+                let by_head = by_head.reshape(cat(&lead, [Heads.into(), 1u64.into()]));
+                out.mul(&by_head.expand(lead.len() as u32 + 1, HeadDim))
+            }
+            None => out,
         };
         let o_in = heads.merge_in(out);
         self.note(CalibTap::OIn, &o_in);
@@ -798,6 +831,36 @@ fn stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     m.finish_many(&outs)
 }
 
+/// Low-rank attention with a sigmoid gate on each head.
+pub(crate) fn gated_attention(
+    m: &Model,
+    c: &Config,
+    (attn, gate): (&Attention, &Linear),
+    h: &Tensor,
+    positions: &Tensor,
+    slots: Option<&Tensor>,
+) -> Tensor {
+    let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
+    let caches = slots.map(|_| {
+        vec![Cache {
+            kv: m.kept(kv_ty.clone()),
+            index: None,
+        }]
+    });
+    let pass = Pass {
+        m,
+        c,
+        positions,
+        rope_positions: positions,
+        tree_meta: None,
+        ple: None,
+        visual: None,
+        step: slots.zip(caches.as_deref()),
+        calib: CalibTaps::default(),
+    };
+    pass.mla(0, attn, h, Keys::All, Some(gate)).0
+}
+
 /// One cached MLA and MoE layer pass.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_layer<R: Routed>(
@@ -834,7 +897,9 @@ pub(crate) fn step_layer<R: Routed>(
     };
     let [out] = m.composite(Composite::Layer, || {
         let h = x.rms_norm(&attn.norm, c.eps);
-        let [a] = m.composite(Composite::Attention, || [pass.mla(0, attn, &h, read).0]);
+        let [a] = m.composite(Composite::Attention, || {
+            [pass.mla(0, attn, &h, read, None).0]
+        });
         let x = x.add(&a);
         let h = x.rms_norm(mlp_norm, c.eps);
         let [mlp] = m.composite(Composite::Moe, || [moe.apply(m, c, &h)]);

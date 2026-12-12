@@ -86,6 +86,7 @@ Other weights can be automatically loaded with `tessera --model hf:<owner>/<name
 
 | Architecture | `model_type` | `architectures` or `_class_name` |
 | --- | --- | --- |
+| `bailing` | `bailing_moe_v3_vl`, `bailing_hybrid` | `BailingMoeV3VLForConditionalGeneration` |
 | `drama3` | `fish_omni`, `fish_omni_text` | `FishOmniModel` |
 | `eg2` |  | `EmbeddingGemma2Model` |
 | `ergo` | `ergo` | `ErgoForCausalLM` |
