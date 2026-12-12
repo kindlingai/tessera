@@ -656,32 +656,26 @@ fn check_matrices_width(dir: &Path) {
         );
         format::record(View::plain(&File::open(&path).unwrap()), "tr")
     };
-    for (i, (fmt, raw, want_k4)) in [
-        ("trellis k1", -104, 4),
-        ("trellis k1", 1, 4),
-        ("trellis k1", 0, 4),
-        ("trellis k0.75", -103, 3),
-        ("trellis k1.25", -105, 5),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let rec = open(&format!("ok{i}"), fmt, [1, 16, 16, raw, 0, 0, 0, 0]).unwrap();
-        assert_eq!(rec.k4, want_k4, "case {i}");
-    }
     for (i, (fmt, rec0, raw, want)) in [
-        ("trellis k1", 1, -105, "field 3 -105, not 1"),
-        ("trellis k1", 1, 2, "field 3 2, not 1"),
-        ("trellis k1", 1, -101, "field 3 -101, not 1"),
-        ("mxfp8", 3, -104, "field 3 -104, not 0"),
+        ("trellis k1", 1, -104, Ok(4)),
+        ("trellis k1", 1, 1, Ok(4)),
+        ("trellis k1", 1, 0, Ok(4)),
+        ("trellis k0.75", 1, -103, Ok(3)),
+        ("trellis k1.25", 1, -105, Ok(5)),
+        ("trellis k1", 1, -105, Err("field 3 -105, not 1")),
+        ("trellis k1", 1, 2, Err("field 3 2, not 1")),
+        ("trellis k1", 1, -101, Err("field 3 -101, not 1")),
+        ("mxfp8", 3, -104, Err("field 3 -104, not 0")),
     ]
     .into_iter()
     .enumerate()
     {
-        let err = open(&format!("bad{i}"), fmt, [rec0, 16, 16, raw, 0, 0, 0, 0])
-            .err()
-            .expect("mismatch must fail");
-        assert!(err.to_string().contains(want), "case {i}: {err}");
+        let got = open(&format!("w{i}"), fmt, [rec0, 16, 16, raw, 0, 0, 0, 0]);
+        match (got, want) {
+            (Ok(rec), Ok(k4)) => assert_eq!(rec.k4, k4, "case {i}"),
+            (Err(err), Err(msg)) => assert!(err.to_string().contains(msg), "case {i}: {err}"),
+            (got, _) => panic!("case {i}: {:?}", got.map(|r| r.k4)),
+        }
     }
 }
 
