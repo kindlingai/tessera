@@ -317,7 +317,8 @@ fn pf_cuda_parity() {
         trellis_k1p5_pmul1x_f16+trellis_k2p5_pmul1x_f16 \
         trellis_k1p5_pmul1x_f16+trellis_k2p5_pmcgx trellis_k4p5_pmul1x_f16 \
         trellis_k2p5_pmcgx trellis_k3_pmul1x_f16 trellis_k3_pmul1x \
-        trellis_k4_pmul1x trellis_mix_pmul1x trellis_k2p5_pmul1x";
+        trellis_k4_pmul1x trellis_mix_pmul1x trellis_k2p5_pmul1x \
+        trellis_k2_mul1_f16 trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16";
     for (idx, fname) in formats.split_whitespace().enumerate() {
         let (got, want) = run(spec, fname, &[], 0xA11C_0001 + idx as u64);
         assert_parity(fname, &got, &want, 0.998);
@@ -555,7 +556,8 @@ fn pf_one_slot() {
     let rp = "picked_trellis_prefill";
     let f_one = "trellis_k2_mul1 trellis_k4_pmcgx trellis_k3_pmul1x_f16";
     let f_f16 = "trellis_k1p5_pmul1x_f16 trellis_k2_pmul1x_f16 trellis_k2p5_pmul1x_f16 \
-        trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16";
+        trellis_k3_pmul1x_f16 trellis_k4_pmul1x_f16 trellis_k4p5_pmul1x_f16 \
+        trellis_k4_mul1_f16 trellis_k5_mul1_f16 trellis_k6_mul1_f16";
     for (rule, knob, seed, min_c, fnames) in [
         (rp, "picked_trellis:one_slot", 0x51A7u64, 0.99f32, f_one),
         (MOE_PF, mk, 0x6F16, 0.985, f_f16),
@@ -654,10 +656,8 @@ fn pf_fuse_and_swizzle() {
         ("sm120_f16_fuse_hi", 64, "", "pf_prep2_f16 pf_fc1_k2", false),
         ("sm120_f16_fuse_uncap", 64, f0, "pf_fc1f2_k2", true),
     ] {
-        let (ks, ws): (Vec<_>, Vec<_>) = (
-            k.split_whitespace().collect(),
-            want.split_whitespace().collect(),
-        );
+        let ks: Vec<_> = k.split_whitespace().collect();
+        let ws: Vec<_> = want.split_whitespace().collect();
         let p = pk(&p120, &kimi, k1p5, rows, &ks);
         assert_entries(tag, &p, &ws);
         assert_eq!(has_def(&p, ws[0], "#define PF_BM 32"), bm32, "{tag}");
@@ -735,10 +735,7 @@ fn pf_fuse_and_swizzle() {
     for p in [&gb10, &p86] {
         for ks in [&["bm=32"][..], &f2[..]] {
             let got = entries(&pk(p, &g, "trellis_k1_q7x", 64, ks), |_| true);
-            let fc1 = got
-                .iter()
-                .find(|e| e.starts_with("pf_fc1"))
-                .unwrap_or_else(|| panic!("{got:?}"));
+            let fc1 = got.iter().find(|e| e.starts_with("pf_fc1")).unwrap();
             assert!(
                 fc1.contains("q7x") && !fc1.starts_with("pf_fc1f2_"),
                 "{got:?}"
@@ -776,12 +773,8 @@ fn pf_cuda_fcast_sync() {
         fix.load_into(&mut *runner);
         for iter in 0..40 {
             let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
-            assert_parity(
-                &format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io)),
-                &got,
-                &want,
-                0.99,
-            );
+            let tag = format!("fcast_b{}_d{dual}_it{iter}", u8::from(bf16_io));
+            assert_parity(&tag, &got, &want, 0.99);
         }
     }
 }
