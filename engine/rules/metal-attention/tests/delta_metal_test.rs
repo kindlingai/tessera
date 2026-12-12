@@ -8,7 +8,7 @@ use tessera_kernels as _;
 use tessera_metal_attention as _;
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
-use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role};
+use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role, Shape};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
 use tessera_lower::{Device, Pins, lower};
@@ -31,38 +31,6 @@ fn ragged() -> [(Vec<u32>, Vec<u32>); 3] {
         (vec![0, 0, 2], vec![12, 12, 10]),
         (vec![0, 2, 2], vec![0, 11, 12]),
     ]
-}
-
-fn ragged_conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64) -> Graph {
-    let dims = vec![
-        Dim::fixed(Seqs, seqs),
-        Dim::fixed(Hidden, width),
-        Dim::bounded(Rows, max_rows),
-    ];
-    let m = Model::new(dims);
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let id_ty = TensorType::new([Rows], DType::U32);
-    let [x, slots, pos] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Tokens, x_ty),
-            port(Role::Slots, id_ty.clone()),
-            port(Role::Positions, id_ty),
-        ],
-    );
-    let mut path = vec![PathSeg::Field("taps".into())];
-    let w = Taps::declare(&m, &mut path, &[width.into(), taps.into()]);
-    let hist = (taps - 1) * dilation;
-    let state = m.kept(TensorType::new(
-        vec![
-            DimExpr::from(Seqs),
-            DimExpr::Const(hist),
-            DimExpr::from(Hidden),
-        ],
-        DType::F32,
-    ));
-    let out = x.conv_rows(&w, dilation as u32, &state, [&slots, &pos]);
-    m.finish([(Role::Logits, &out)])
 }
 
 #[test]
@@ -130,7 +98,7 @@ fn conv_metal_matches() {
     let forms: [(Option<&'static dyn Load>, f32); 2] = [(None, 1e-4), (Some(BF16_FORM), 2e-2)];
     for &dilation in &[1u64, 2u64] {
         let (seqs, width, taps) = (4u64, 32u64, 4u64);
-        let g = ragged_conv_graph(seqs, width, taps, dilation, 32);
+        let g = conv_graph(seqs, width, taps, dilation, 32, 0);
         let w = draws.tensor(vec![width as usize, taps as usize]);
         for (w_form, tol) in forms {
             let mut pins = Pins::default();
@@ -153,7 +121,7 @@ fn conv_metal_matches() {
     }
     // Single-sequence prefill must stay race-free across chunk continuations.
     let (seqs, width, taps) = (1u64, 256u64, 4u64);
-    let g = ragged_conv_graph(seqs, width, taps, 1, 64);
+    let g = conv_graph(seqs, width, taps, 1, 64, 0);
     let w = draws.tensor(vec![width as usize, taps as usize]);
     let batches = vec![
         (vec![0; 40], (0..40).collect()),
@@ -174,11 +142,12 @@ fn conv_metal_matches() {
     );
 }
 
-fn sconv_graph(seqs: u64, width: u64, taps: u64, mode: u8) -> Graph {
+/// Modes: conv, half sum, plus input, plus conv, SiLU.
+fn conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64, mode: u8) -> Graph {
     let dims = vec![
         Dim::fixed(Seqs, seqs),
         Dim::fixed(Hidden, width),
-        Dim::bounded(Rows, 32),
+        Dim::bounded(Rows, max_rows),
     ];
     let m = Model::new(dims);
     let x_ty = TensorType::new([Rows, Hidden], DType::F32);
@@ -210,18 +179,18 @@ fn sconv_graph(seqs: u64, width: u64, taps: u64, mode: u8) -> Graph {
     let state = m.kept(TensorType::new(
         vec![
             DimExpr::from(Seqs),
-            DimExpr::Const(taps - 1),
+            DimExpr::Const((taps - 1) * dilation),
             DimExpr::from(Hidden),
         ],
         DType::F32,
     ));
-    let y = x.conv_rows(&w, 1, &state, [&slots, &pos]);
-    let s = x.add(&y).scale(0.5);
+    let y = x.conv_rows(&w, dilation as u32, &state, [&slots, &pos]);
     let out = match mode {
-        1 => s,
-        2 => h_opt.unwrap().add(&s),
-        4 => y.act(tessera_graph::Act::Silu),
-        _ => y.add(&s),
+        0 => y,
+        1 => x.add(&y).scale(0.5),
+        2 => h_opt.unwrap().add(&x.add(&y).scale(0.5)),
+        3 => y.add(&x.add(&y).scale(0.5)),
+        _ => y.act(tessera_graph::Act::Silu),
     };
     m.finish([(Role::Logits, &out)])
 }
@@ -231,7 +200,7 @@ fn conv_sconv_modes() {
     let dev = Device::guess(&host()).on(m4_pro()).favoring("conv_metal");
     // Positive checks for fused modes 1, 2, and SiLU (4).
     for mode in [1u8, 2, 4] {
-        let g = sconv_graph(2, 32, 4, mode);
+        let g = conv_graph(2, 32, 4, 1, 32, mode);
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 8)], &dev).unwrap();
         let convs: Vec<_> = plan
             .steps
@@ -246,7 +215,7 @@ fn conv_sconv_modes() {
         );
     }
     // Self-residual must not advance stateful conv twice.
-    let g_self = sconv_graph(1, 4, 4, 3);
+    let g_self = conv_graph(1, 4, 4, 1, 32, 3);
     let plan_self = lower(&g_self, 0, &[(Seqs, 1), (Rows, 1)], &dev).unwrap();
     let conv_count = plan_self
         .steps
@@ -300,7 +269,7 @@ fn conv_sconv_modes() {
     };
     let mut draws = Noise(89);
     for mode in [1u8, 2, 4] {
-        let g = sconv_graph(2, 32, 4, mode);
+        let g = conv_graph(2, 32, 4, 1, 32, mode);
         let w = draws.tensor(vec![32, 4]);
         let mut store = Store::default();
         let mut runner = None;
@@ -332,24 +301,21 @@ fn kda_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4]) -> Graph {
         Dim::fixed(HeadDim, dk),
         Dim::fixed(Hidden, dv),
     ]);
-    let p = |role, ty| Port { role, ty };
-    let qk = TensorType::new([Rows, KvHeads, HeadDim], DType::F32);
+    let p = |role, dims: Shape, dtype| Port {
+        role,
+        ty: TensorType::new(dims, dtype),
+    };
+    let tok = |dims: Shape| p(Role::Tokens, dims, DType::F32);
     let x = m.entry(
         EntryKind::Step,
         [
-            p(Role::Tokens, qk.clone()),
-            p(Role::Tokens, qk),
-            p(
-                Role::Tokens,
-                TensorType::new([Rows, Heads, Hidden], DType::F32),
-            ),
-            p(
-                Role::Tokens,
-                TensorType::new([Rows, Heads, HeadDim], DType::F32),
-            ),
-            p(Role::Tokens, TensorType::new([Rows, Heads], DType::F32)),
-            p(Role::Slots, TensorType::new([Rows], DType::U32)),
-            p(Role::Positions, TensorType::new([Rows], DType::U32)),
+            tok([Rows, KvHeads, HeadDim].into()),
+            tok([Rows, KvHeads, HeadDim].into()),
+            tok([Rows, Heads, Hidden].into()),
+            tok([Rows, Heads, HeadDim].into()),
+            tok([Rows, Heads].into()),
+            p(Role::Slots, [Rows].into(), DType::U32),
+            p(Role::Positions, [Rows].into(), DType::U32),
         ],
     );
     let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
