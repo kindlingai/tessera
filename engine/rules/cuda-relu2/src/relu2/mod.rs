@@ -2,7 +2,7 @@
 
 use tessera_cuda_linear::flag;
 use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill_min_rows};
-use tessera_device::{Backend, cuda_rule, f32_only, needs};
+use tessera_device::{Backend, cuda_rule, f32_only, needs, sm_arch};
 use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
@@ -78,14 +78,6 @@ fn pf_needs(mx8: bool, bytes: usize) -> Needs {
         mxfp8_tile: mx8,
         ..dtr_needs(bytes)
     }
-}
-
-fn sm120(chip: &str) -> bool {
-    let digits = chip
-        .strip_prefix("sm_")
-        .unwrap_or("")
-        .trim_end_matches(|c: char| !c.is_ascii_digit());
-    digits.parse::<u32>().is_ok_and(|v| v >= 120)
 }
 
 fn pf_pre_len(d: PfDims, mx8: bool, a8: bool) -> usize {
@@ -820,8 +812,10 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tessera_cuda_trellis_a8::mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
     };
     let a8 = tune.a8() != 0 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
-    let mx8 =
-        !a8 && sm120(&tree.chip) && !is_k2_form(m.uk2, m.ubook) && !is_k2_form(m.dk2, m.dbook);
+    let mx8 = !a8
+        && sm_arch(&tree.chip).is_some_and(|v| v >= 120)
+        && !is_k2_form(m.uk2, m.ubook)
+        && !is_k2_form(m.dk2, m.dbook);
     let bm = match (mx8, tune.bm()) {
         (true, Some(v)) if v >= 128 => 128,
         (true, None) if m.total_rows >= whole.saturating_mul(tune.bm128_rows_per_expert()) => 128,

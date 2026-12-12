@@ -21,7 +21,7 @@ fn tree_with<'a>(g: &'a Graph, kernel: &str, pairs: &str) -> Tree<'a> {
 #[test]
 fn t7_tile_knobs() {
     let g = base_graph();
-    let tile = |t: &Tree, m, n| resolve_tile(t, "trellis_turned", m, n, false);
+    let tile = |t: &Tree, m, n| resolve_tile(t, "trellis_turned", m, n);
     let base = tree_with(&g, "trellis_turned", "");
     for (m, n, want) in [
         (24, 1024, 32),
@@ -158,7 +158,7 @@ fn scoped_trellis_knobs() {
         (
             dtr_ks(4, 1024, 4096, t, "trellis_turned"),
             dtr_tile(t, "trellis_mma", 4),
-            resolve_tile(t, "trellis_turned", 24, 1024, false),
+            resolve_tile(t, "trellis_turned", 24, 1024),
             cuda_pre_ks(t, "trellis_turned", 64, 1024, 4096, 64),
             moe::prefill_min_rows(t, 64, 8),
             moe::prefill_bm(t, 64, 8, true),
@@ -179,7 +179,7 @@ fn scoped_trellis_knobs() {
         let tgt = plan_target(&t, 512);
         let pf = super::moe_prefill::PrefillMoeTune::at(&t.knobs, tgt);
         let dm = super::moe_decode::DecodeMoeTune::at(&t.knobs, tgt);
-        let tile = |n| resolve_tile(&t, "trellis_turned", 512, n, false);
+        let tile = |n| resolve_tile(&t, "trellis_turned", 512, n);
         let sk = |n, k| cuda_pre_ks(&t, "trellis_turned", 512, n, k, 128);
         assert_eq!(
             (tile(128), tile(512), sk(2048, 6144), sk(6144, 4096)),
@@ -264,12 +264,12 @@ fn scoped_trellis_knobs() {
         (64, 6144, 4096, 64, 1),
         (256, 2048, 6144, 128, 3),
     ] {
-        let tile = resolve_tile(&s121, "trellis_turned", m, n, false).unwrap();
+        let tile = resolve_tile(&s121, "trellis_turned", m, n).unwrap();
         let sk = cuda_pre_ks(&s121, "trellis_turned", m, n, k, tile);
         assert_eq!((tile, sk), (want_tile, want_sk), "m={m} n={n} k={k}");
     }
     assert_eq!(
-        resolve_tile(&s121_off, "trellis_turned", 256, 4096, false),
+        resolve_tile(&s121_off, "trellis_turned", 256, 4096),
         Ok(128)
     );
 }

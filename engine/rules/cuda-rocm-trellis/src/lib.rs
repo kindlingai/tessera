@@ -26,7 +26,7 @@ pub use moe_decode::{MixSite, match_mix};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
-pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
+pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm_arch};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
 pub(crate) use tessera_linear::trellis_form::{
@@ -286,13 +286,6 @@ fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         return Dense::find_cuda(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)
-}
-
-pub(crate) fn sm120(chip: &str) -> bool {
-    let s = chip.strip_prefix("sm_").unwrap_or("");
-    s.trim_end_matches(|c: char| !c.is_ascii_digit())
-        .parse::<u32>()
-        .is_ok_and(|v| v >= 120)
 }
 
 pub(crate) fn pre_len(rows: usize, count: usize, k: usize, bm: usize, mx8: bool) -> usize {

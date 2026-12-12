@@ -41,13 +41,6 @@ pub struct MatmulSite {
     pub y_bf16: bool,
 }
 
-pub(crate) fn sm120(chip: &str) -> bool {
-    let s = chip.strip_prefix("sm_").unwrap_or("");
-    s.trim_end_matches(|c: char| !c.is_ascii_digit())
-        .parse::<u32>()
-        .is_ok_and(|v| v >= 120)
-}
-
 pub fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),

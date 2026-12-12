@@ -1,7 +1,6 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
-use super::cast_kernel;
-use super::moe::{BLOCK, coded_compute, group_draft, parse_trellis, prefill_min_rows};
+use super::moe::{coded_compute, group_draft, parse_trellis, prefill_min_rows};
 use super::moe_decode::{
     DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_FIXED_MIX, DEC_GATE_CLAMP,
     DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
@@ -9,6 +8,7 @@ use super::moe_decode::{
     DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, match_signs_in,
 };
+use super::{BLOCK, cast_kernel};
 use tessera_linear::trellis_form::global_experts;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};

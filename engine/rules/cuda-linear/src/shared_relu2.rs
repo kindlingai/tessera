@@ -342,7 +342,7 @@ fn plan_prefill(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<V
     let dn_turn = dn
         .map(|d| d.turn.ok_or("shared_down missing rotation"))
         .transpose()?;
-    let tile = resolve_tile(tree, RULE, up.m, up.n, false)?;
+    let tile = resolve_tile(tree, RULE, up.m, up.n)?;
     let (len, kind) = match dn_turn.is_some() {
         true => (pre_len(up.m, up.n), PRE_UP_ROT),
         false => (up.m * up.n, PRE_UP_RELU2),
@@ -353,7 +353,7 @@ fn plan_prefill(tree: &Tree, up: &Dense, dn: Option<&Dense>, rf: u8) -> Result<V
     let cfg = (sr2_pre_ks(up, tile, ublk, false, tree), tile, ublk);
     out.push(sr2_draft(up, kind, cfg, rf, None, reads, len));
     if let (Some(dn), Some([_, sv_d])) = (dn, dn_turn) {
-        let dt = resolve_tile(tree, RULE, dn.m, dn.n, false)?;
+        let dt = resolve_tile(tree, RULE, dn.m, dn.n)?;
         let df = if dn.y_bf16 { F_Y } else { 0 };
         let dr = [Read::Draft(1), Read::Node(dn.w), Read::Node(sv_d)];
         let dblk = pre_blk(tune, dt);
@@ -374,7 +374,7 @@ fn dispatch(
     if up.m >= tune.prefill_min_rows() {
         let split = pre_sk_splits(&tree.knobs, target).is_some_and(|s| s > 1)
             || tune.splits().is_some_and(|s| s > 1);
-        if split || !crate::sm120(&tree.chip) {
+        if split || !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120) {
             return None;
         }
         return Some(plan_prefill(tree, up, dn, rf));
