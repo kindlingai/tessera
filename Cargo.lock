@@ -3741,6 +3741,7 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kv",
  "tessera-lower",
  "tessera-models",
  "tessera-run",

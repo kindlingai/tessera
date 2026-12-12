@@ -47,6 +47,28 @@ macro_rules! impl_kept_peer {
 impl_kept_peer!(MtpDrafter);
 impl_kept_peer!(DflyDrafter);
 
+impl KeptPeer for () {
+    fn peer_lanes(&self) -> Option<&Lanes> {
+        None
+    }
+    fn peer_lanes_mut(&mut self) -> Option<&mut Lanes> {
+        None
+    }
+    fn peer_max_pages(&self) -> usize {
+        usize::MAX
+    }
+    fn peer_resize(&mut self, target: usize) -> Result<usize, Error> {
+        Ok(target)
+    }
+    fn peer_copy_pages(
+        &mut self,
+        _page: usize,
+        _copies: &[tessera_kv::PageCopy],
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 pub(crate) fn dual_max_pool_pages(core: &BatchCore<'_>, peer: &impl KeptPeer) -> usize {
     let base = core.target.max_pool_pages();
     peer.peer_lanes()
@@ -77,7 +99,7 @@ pub(crate) fn dual_grow_kv_pool(
     Ok(got > cur)
 }
 
-fn dual_with_growth<P: KeptPeer>(
+pub(crate) fn dual_with_growth<P: KeptPeer>(
     core: &mut BatchCore<'_>,
     peer: &mut P,
     mut grow: impl FnMut(&mut BatchCore<'_>, &mut P) -> Result<(), Error>,

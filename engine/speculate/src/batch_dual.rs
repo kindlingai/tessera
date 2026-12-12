@@ -72,31 +72,14 @@ impl<'a> BatchMtp<'a> {
     }
 
     pub(crate) fn maybe_shrink_kv_pool(&mut self) {
-        if !self.active.is_empty()
-            || !self.prefilling.is_empty()
-            || !self.draft.paused_active.is_empty()
-            || !self.draft.paused_prefill.is_empty()
-            || !self.core.waiting.is_empty()
-        {
-            return;
-        }
-        let min = self.core.target.min_pool_pages();
-        let keep = self.core.pool[1];
-        if !self
-            .core
-            .kept
-            .as_ref()
-            .is_some_and(|k| k.oversized(min, keep))
-        {
-            return;
-        }
-        if self.core.target.resize_kv_pool(min).is_ok() {
-            if self.draft.drafter.lanes().is_some() {
-                let _ = self.draft.drafter.resize_kv_pool(min);
-            }
-            if let Some(kept) = &mut self.core.kept {
-                kept.shrink(min);
-            }
+        let idle = self.active.is_empty()
+            && self.prefilling.is_empty()
+            && self.draft.paused_active.is_empty()
+            && self.draft.paused_prefill.is_empty()
+            && self.core.waiting.is_empty();
+        if self.core.maybe_shrink_kv_pool(idle) && self.draft.drafter.lanes().is_some() {
+            let min = self.core.target.min_pool_pages();
+            let _ = self.draft.drafter.resize_kv_pool(min);
         }
     }
 
