@@ -132,9 +132,19 @@ static inline uint4 tm_pmul1x_sums(uint w0, uint w1) {
     return uint4(s0.x, s1.x, s0.y, s1.y);
 }
 
-// Two pmul1x-f16 pairs as `(sum - 510) / 128`, exact in half.
+// The same sums, one pair per word.
+static inline uint2 tm_pmul1x_f16_sums(uint w0, uint w1) {
+    uint2 w = uint2(w0, w1);
+    uint2 a = w * TM_PMUL1X_1;
+    uint2 b = rotate(w * TM_PMUL1X_2, uint2(16u));
+    return ((a & 0x00FF00FFu) + (b & 0x00FF00FFu))
+        + (((a >> 8u) & 0x00FF00FFu) + ((b >> 8u) & 0x00FF00FFu));
+}
+
+// Exact `(sum - 510) / 128`. Half `0x6400 | sum` is `1024 + sum`.
 static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
-    return (half4(tm_pmul1x_sums(w0, w1)) - 510.0h) * 0.0078125h;
+    half4 h = as_type<half4>(tm_pmul1x_f16_sums(w0, w1) | 0x64006400u);
+    return fma(h, half4(0.0078125h), half4(-11.984375h));
 }
 
 static inline half4 tm_decode_pmul1x2(uint w0, uint w1) {
@@ -812,36 +822,29 @@ static inline void tm_pf_dense_body(
             ((BOOK) == TM_BOOK_MUL1 && (M) == 8u) ? lut : nullptr); \
     }
 
-TM_DEC_DEF(tm_k2_d1, 4u, TM_BOOK_MCG, 1u)
-TM_DEC_DEF(tm_k3_d1, 6u, TM_BOOK_MCG, 1u)
-TM_DEC_DEF(tm_k4_d1, 8u, TM_BOOK_MCG, 1u)
-
-#define TM_BOOK_DM(PFX, BOOK, M) \
-    TM_DEC_DEF(tm_##PFX##_k2_d##M, 4u, BOOK, M##u) \
-    TM_DEC_DEF(tm_##PFX##_k3_d##M, 6u, BOOK, M##u) \
-    TM_DEC_DEF(tm_##PFX##_k4_d##M, 8u, BOOK, M##u)
-#define TM_BOOK_DM_ALL(PFX, BOOK) \
-    TM_BOOK_DM(PFX, BOOK, 1) TM_BOOK_DM(PFX, BOOK, 2) TM_BOOK_DM(PFX, BOOK, 3) TM_BOOK_DM(PFX, BOOK, 4) \
-    TM_BOOK_DM(PFX, BOOK, 5) TM_BOOK_DM(PFX, BOOK, 6) TM_BOOK_DM(PFX, BOOK, 7) TM_BOOK_DM(PFX, BOOK, 8)
-TM_BOOK_DM(mcg, TM_BOOK_MCG, 2) TM_BOOK_DM(mcg, TM_BOOK_MCG, 3) TM_BOOK_DM(mcg, TM_BOOK_MCG, 4)
-TM_BOOK_DM(mcg, TM_BOOK_MCG, 5) TM_BOOK_DM(mcg, TM_BOOK_MCG, 6) TM_BOOK_DM(mcg, TM_BOOK_MCG, 7)
-TM_BOOK_DM(mcg, TM_BOOK_MCG, 8)
-TM_BOOK_DM_ALL(pmcgx, TM_BOOK_PMCGX)
-TM_BOOK_DM_ALL(mul1, TM_BOOK_MUL1)
-
 #define TM_PF_DEF(NAME, K2, BOOK, TM, HI) \
     kernel void NAME(TM_ARGS) { \
         (void)bits; (void)book; \
         threadgroup half xs[TM * 8u][TM_XS_STRIDE]; threadgroup half ws[8][16 * TM_PF_WS_STRIDE]; \
         tm_pf_dense_body<K2, BOOK, TM, HI>(x, w, suh, svh, bias, out, m, n, k, ks, turned, tg.x, tg.y, tid, xs, ws); \
     }
-#define TM_PF_BOOK(PFX, BOOK) \
-    TM_PF_DEF(tm_##PFX##k2_pf16, 4u, BOOK, 2u, false) TM_PF_DEF(tm_##PFX##k3_pf16, 6u, BOOK, 2u, false) TM_PF_DEF(tm_##PFX##k4_pf16, 8u, BOOK, 2u, false) \
-    TM_PF_DEF(tm_##PFX##k2_pf32, 4u, BOOK, 4u, true)  TM_PF_DEF(tm_##PFX##k3_pf32, 6u, BOOK, 4u, true)  TM_PF_DEF(tm_##PFX##k4_pf32, 8u, BOOK, 4u, true) \
-    TM_PF_DEF(tm_##PFX##k2_pf64, 4u, BOOK, 8u, true)  TM_PF_DEF(tm_##PFX##k3_pf64, 6u, BOOK, 8u, true)  TM_PF_DEF(tm_##PFX##k4_pf64, 8u, BOOK, 8u, true)
-TM_PF_BOOK(, TM_BOOK_MCG)
-TM_PF_BOOK(pmcgx_, TM_BOOK_PMCGX)
-TM_PF_BOOK(mul1_, TM_BOOK_MUL1)
+
+// One book and width: decode `d1..d8`, prefill `pf16..pf64`.
+#define TM_DENSE_SET(PFX, KN, K2, BOOK) \
+    TM_DEC_DEF(tm_##PFX##_##KN##_d1, K2, BOOK, 1u) TM_DEC_DEF(tm_##PFX##_##KN##_d2, K2, BOOK, 2u) \
+    TM_DEC_DEF(tm_##PFX##_##KN##_d3, K2, BOOK, 3u) TM_DEC_DEF(tm_##PFX##_##KN##_d4, K2, BOOK, 4u) \
+    TM_DEC_DEF(tm_##PFX##_##KN##_d5, K2, BOOK, 5u) TM_DEC_DEF(tm_##PFX##_##KN##_d6, K2, BOOK, 6u) \
+    TM_DEC_DEF(tm_##PFX##_##KN##_d7, K2, BOOK, 7u) TM_DEC_DEF(tm_##PFX##_##KN##_d8, K2, BOOK, 8u) \
+    TM_PF_DEF(tm_##PFX##_##KN##_pf16, K2, BOOK, 2u, false) \
+    TM_PF_DEF(tm_##PFX##_##KN##_pf32, K2, BOOK, 4u, true) \
+    TM_PF_DEF(tm_##PFX##_##KN##_pf64, K2, BOOK, 8u, true)
+#define TM_DENSE_BOOK(PFX, BOOK) \
+    TM_DENSE_SET(PFX, k2, 4u, BOOK) TM_DENSE_SET(PFX, k3, 6u, BOOK) TM_DENSE_SET(PFX, k4, 8u, BOOK)
+TM_DENSE_BOOK(mcg, TM_BOOK_MCG)
+TM_DENSE_BOOK(mul1, TM_BOOK_MUL1)
+TM_DENSE_BOOK(pmcgx, TM_BOOK_PMCGX)
+TM_DENSE_BOOK(pmul1xf16, TM_BOOK_PMUL1X_F16)
+TM_DENSE_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
 
 #define TM_DISPATCH_K2(BOOK, VAL, CALL, ...) \
     if ((VAL) == 4u) { CALL(4u, BOOK, __VA_ARGS__); } \
@@ -866,7 +869,7 @@ TM_PF_BOOK(mul1_, TM_BOOK_MUL1)
     tm_decM_swiz_body<K2, BOOK, M>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os)
 #define TM_DISPATCH_K_DM(BOOK, M) TM_DISPATCH_K2(BOOK, bits, TM_CALL_DM, M)
 #define TM_GEN_DM(M) \
-    kernel void tm_gen_d##M(TM_ARGS) { \
+    kernel void tm_gen_any_d##M(TM_ARGS) { \
         (void)m; (void)suh; threadgroup float os[(M##u) < 4u ? (M##u) : 4u][128]; \
         TM_BOOK_SWITCH(TM_DISPATCH_K_DM, M##u) \
     }
@@ -881,9 +884,9 @@ TM_GEN_DM(5) TM_GEN_DM(6) TM_GEN_DM(7) TM_GEN_DM(8)
         threadgroup half xs[TM * 8u][TM_XS_STRIDE]; threadgroup half ws[8][16 * TM_PF_WS_STRIDE]; \
         TM_BOOK_SWITCH(TM_DISPATCH_PF, TM, HI) \
     }
-TM_GEN_PF(tm_gen_pf16, 2u, false)
-TM_GEN_PF(tm_gen_pf32, 4u, true)
-TM_GEN_PF(tm_gen_pf64, 8u, true)
+TM_GEN_PF(tm_gen_any_pf16, 2u, false)
+TM_GEN_PF(tm_gen_any_pf32, 4u, true)
+TM_GEN_PF(tm_gen_any_pf64, 8u, true)
 
 // Sums split-K partials in order and applies output rotation.
 kernel void tm_reduce(
