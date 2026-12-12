@@ -14,6 +14,9 @@ enum PmKind : uint {
     PM_Q8_0 = 5u,
     PM_INT4_G32 = 6u,
     PM_Q4_0 = 7u,
+    PM_ROCMFP4 = 8u,
+    PM_ROCMFP4_FAST = 9u,
+    PM_ROCMFP2 = 10u,
 };
 
 // Branchless E4M3FN byte quad to float4.
@@ -65,6 +68,8 @@ template <uint KIND>
 static inline constexpr uint pm_blk_bytes() {
     if constexpr (KIND == PM_MXFP8) return 33u;
     else if constexpr (KIND == PM_Q8_0) return 34u;
+    else if constexpr (KIND == PM_ROCMFP4_FAST) return 17u;
+    else if constexpr (KIND == PM_ROCMFP2) return 10u;
     else return 18u;
 }
 
@@ -93,6 +98,18 @@ static inline void pm_blk8(
         uint p1 = u[2u + sub * 2u];
         w0 = float4(p0 & 15u, (p0 >> 4u) & 15u, (p0 >> 8u) & 15u, p0 >> 12u) - 8.0f;
         w1 = float4(p1 & 15u, (p1 >> 4u) & 15u, (p1 >> 8u) & 15u, p1 >> 12u) - 8.0f;
+    } else if constexpr (KIND == PM_ROCMFP4 || KIND == PM_ROCMFP4_FAST) {
+        uint hi = sub >> 1u, sh = hi * 4u, bo = (sub & 1u) * 8u;
+        sc = rf_ue4m3(b[16u + ((KIND == PM_ROCMFP4) ? hi : 0u)]);
+        uchar4 c0 = uchar4(*(device const packed_uchar4 *)(b + bo));
+        uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + bo + 4u));
+        w0 = float4(rf4_code(c0.x >> sh), rf4_code(c0.y >> sh), rf4_code(c0.z >> sh), rf4_code(c0.w >> sh));
+        w1 = float4(rf4_code(c1.x >> sh), rf4_code(c1.y >> sh), rf4_code(c1.z >> sh), rf4_code(c1.w >> sh));
+    } else if constexpr (KIND == PM_ROCMFP2) {
+        sc = rf_ue4m3(b[8u + (sub >> 1u)]);
+        uint b0 = b[sub * 2u], b1 = b[sub * 2u + 1u];
+        w0 = float4(rf2_code(b0), rf2_code(b0 >> 2u), rf2_code(b0 >> 4u), rf2_code(b0 >> 6u));
+        w1 = float4(rf2_code(b1), rf2_code(b1 >> 2u), rf2_code(b1 >> 4u), rf2_code(b1 >> 6u));
     } else {
         device const ushort *u = (device const ushort *)b;
         sc = float(as_type<half>(u[0]));
@@ -318,3 +335,6 @@ PM_BLOCK(pm_mxfp8, PM_MXFP8)
 PM_BLOCK(pm_q8_0, PM_Q8_0)
 PM_BLOCK(pm_int4_g32, PM_INT4_G32)
 PM_BLOCK(pm_q4_0, PM_Q4_0)
+PM_BLOCK(pm_rocmfp4, PM_ROCMFP4)
+PM_BLOCK(pm_rocmfp4_fast, PM_ROCMFP4_FAST)
+PM_BLOCK(pm_rocmfp2, PM_ROCMFP2)

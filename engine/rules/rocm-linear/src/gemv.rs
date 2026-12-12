@@ -6,11 +6,12 @@ use tessera_device_linear::{LOCAL, gemv_epi, gemv_launch, gemv_load_for};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{rocm_needs, weight_x_accepts};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree};
+use tessera_lower::sites::{Matmul, Picked};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree};
 
 const ROCM_GEMV_G12: &str = include_str!("gemv.cu");
 
-tessera_device::device_module!(rocm_g12_gemv = Rocm("rocm_gemv_g12.kernel", ROCM_GEMV_G12, LOCAL));
+tessera_device::device_module!(pub(crate) rocm_g12_gemv = Rocm("rocm_gemv_g12.kernel", ROCM_GEMV_G12, LOCAL));
 
 tessera_lower::knob_table! {
     kernel "rocm_gemv_g12";
@@ -22,6 +23,9 @@ enum G12Form {
     Int4,
     Q40,
     Mxfp8,
+    RocmFp4,
+    RocmFp4Fast,
+    RocmFp2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,6 +50,9 @@ macro_rules! g12_entries {
 const INT4_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_int4");
 const Q40_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_q40");
 const MXFP8_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_mxfp8");
+const ROCMFP4_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_rocmfp4");
+const ROCMFP4_FAST_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_rocmfp4_fast");
+const ROCMFP2_ENTRIES: [&str; 4] = g12_entries!("rocm_g12_rocmfp2");
 
 struct G12Spec {
     entry: &'static str,
@@ -67,6 +74,9 @@ fn spec(form: G12Form, shape: G12Shape, n: usize) -> G12Spec {
         G12Form::Int4 => (&INT4_ENTRIES, "rocm_gemv_int4_g32", 148),
         G12Form::Q40 => (&Q40_ENTRIES, "rocm_gemv_q4_0", 148),
         G12Form::Mxfp8 => (&MXFP8_ENTRIES, "rocm_gemv_mxfp8", 268),
+        G12Form::RocmFp4 => (&ROCMFP4_ENTRIES, "rocm_gemv_rocmfp4", 148),
+        G12Form::RocmFp4Fast => (&ROCMFP4_FAST_ENTRIES, "rocm_gemv_rocmfp4_fast", 140),
+        G12Form::RocmFp2 => (&ROCMFP2_ENTRIES, "rocm_gemv_rocmfp2", 84),
     };
     let pad = if shape == G12Shape::Narrow { 4 } else { 0 };
     let scale = (rows.max(2) / 2) as f64;
@@ -207,6 +217,9 @@ fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         "int4_g32" => G12Form::Int4,
         "q4_0" => G12Form::Q40,
         "mxfp8" => G12Form::Mxfp8,
+        "rocmfp4" => G12Form::RocmFp4,
+        "rocmfp4_fast" => G12Form::RocmFp4Fast,
+        "rocmfp2" => G12Form::RocmFp2,
         _ => return None,
     };
     if tree.node(at).form.name() != "f32"
@@ -239,3 +252,161 @@ fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 rocm_rule!("rocm_gemv_g12", check = check_gemv_g12);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PickForm {
+    Fp4,
+    Fp4Fast,
+    Fp2,
+}
+
+fn pick_entry_smem(form: PickForm) -> (&'static str, usize) {
+    match form {
+        PickForm::Fp4 => ("rocm_pick_rocmfp4", 2 * 148 * 4),
+        PickForm::Fp4Fast => ("rocm_pick_rocmfp4_fast", 2 * 140 * 4),
+        PickForm::Fp2 => ("rocm_pick_rocmfp2", 2 * 84 * 4),
+    }
+}
+
+/// RDNA 3/3.5/4 streaming picked MoE matmul for ROCmFPX weights.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.form.suffixed("rocm_picked"),
+    sizes = self.dims,
+    work = self.dims[0] * self.dims[1] * self.dims[2],
+    accepts = picked_accepts,
+    emits = f32_only,
+    needs = rocm_needs(pick_entry_smem(self.g12_form).1, 64, false),
+    order = Order::PerConfig,
+    source = rocm_source(
+        rocm_g12_gemv(),
+        "ROCM_G12_WAVES",
+        self.waves,
+        pick_entry_smem(self.g12_form).0,
+    ),
+    launches = picked_launches,
+    shape = Shape::Grid {
+        across: self.dims[1].div_ceil(4),
+        down: self.dims[0],
+        threads: 64,
+    },
+    load = picked_load,
+    load_key = tessera_lower::load_key((self.dims, self.pick, self.g12_form, self.waves)),
+    unproven,
+)]
+struct RocmPickedG12 {
+    dims: [usize; 3],
+    pick: [usize; 5],
+    g12_form: PickForm,
+    form: &'static dyn Stored,
+    waves: Option<usize>,
+}
+
+fn picked_accepts(k: &RocmPickedG12, input: usize, form: &dyn Stored) -> bool {
+    form.name()
+        == match input {
+            0 => "f32",
+            1 => k.form.name(),
+            2 => "u32",
+            _ => "",
+        }
+}
+
+fn picked_load(k: &RocmPickedG12, _: usize) -> Option<Load> {
+    let [rows, n, depth] = k.dims;
+    let groups = n.div_ceil(4) * rows;
+    let mut load = Load {
+        threads: groups * 64,
+        group: 64,
+        trips: (depth as f64 / 1024.0).max(1.0),
+        reads: vec![
+            k.form.bytes(rows * n * depth) as f64,
+            (4 * (rows / k.pick[3].max(1)) * depth) as f64,
+            (4 * rows) as f64,
+        ],
+        written: (4 * rows * n) as f64,
+        flight: 1024.0,
+        group_bytes: pick_entry_smem(k.g12_form).1 as f64,
+        ..Load::default()
+    };
+    load.trip = Ops {
+        float: 4.0,
+        int: 4.0,
+        shared: 1.125,
+        loads: 1.0,
+        width: 16.0,
+        fresh: 1.0,
+        ..Ops::default()
+    };
+    Some(load)
+}
+
+fn picked_launches(k: &RocmPickedG12, step: &Step) -> Vec<Launch> {
+    let [rows, n, depth] = k.dims;
+    let [count, stride, offset, repeat, first] = k.pick;
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.out(),
+            Arg::count(rows),
+            Arg::count(n),
+            Arg::count(depth),
+            Arg::count(count),
+            Arg::count(stride),
+            Arg::count(offset),
+            Arg::count(repeat),
+            Arg::count(first),
+        ],
+        shape: k.shape().expect("a grid"),
+    }]
+}
+
+fn check_picked_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    if !tree.chip.starts_with("gfx11") && !tree.chip.starts_with("gfx12") {
+        return None;
+    }
+    let site: Matmul = tree.site(at)?;
+    let Picked {
+        count,
+        stride,
+        offset,
+        repeat,
+        first,
+        ..
+    } = site.picked?;
+    let g12_form = match site.form.name() {
+        "rocmfp4" => PickForm::Fp4,
+        "rocmfp4_fast" => PickForm::Fp4Fast,
+        "rocmfp2" => PickForm::Fp2,
+        _ => return None,
+    };
+    if site.m == 0 || site.n == 0 || site.k == 0 {
+        return None;
+    }
+    if tree.node(site.x).form.name() != "f32"
+        || tree.node(at).form.name() != "f32"
+        || !tree.leaf(site.w)
+    {
+        return Some(Err("rocm_picked_g12 requires f32 io and leaf weight".into()));
+    }
+    if !site.k.is_multiple_of(32) {
+        return Some(Err(format!(
+            "k={} is not a multiple of 32 for {}",
+            site.k,
+            site.form.name()
+        )));
+    }
+    let waves = Tune::at(&tree.knobs, plan_target(tree, site.m)).waves_per_eu();
+    let kernel = RocmPickedG12 {
+        dims: [site.m, site.n, site.k],
+        pick: [count, stride, offset, repeat, first.unwrap_or(0)],
+        g12_form,
+        form: site.form,
+        waves,
+    };
+    Some(Ok(vec![Draft::new(kernel, site.reads(), site.m * site.n)]))
+}
+
+rocm_rule!("rocm_picked_g12", check = check_picked_g12);

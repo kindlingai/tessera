@@ -10,6 +10,9 @@ enum BmKind : uint {
     BM_Q8_0 = 1u,
     BM_INT4_G32 = 2u,
     BM_Q4_0 = 3u,
+    BM_ROCMFP4 = 4u,
+    BM_ROCMFP4_FAST = 5u,
+    BM_ROCMFP2 = 6u,
 };
 
 // Packed uint2 E4M3 to half4 decode.
@@ -52,6 +55,18 @@ static inline void bm_decode8(
         ushort2 hi1 = ushort2((raw2.y >> 8u) & 0xFu, raw2.y >> 12u) | ushort2(0x6400u);
         wa = half4(as_type<half2>(lo0), as_type<half2>(hi0)) - half4(1032.0h);
         wb = half4(as_type<half2>(lo1), as_type<half2>(hi1)) - half4(1032.0h);
+    } else if constexpr (KIND == BM_ROCMFP4 || KIND == BM_ROCMFP4_FAST) {
+        uint hi = lane_sub >> 1u, sh = hi * 4u, bo = (lane_sub & 1u) * 8u;
+        scale = rf_ue4m3(b[16u + ((KIND == BM_ROCMFP4) ? hi : 0u)]);
+        uchar4 c0 = uchar4(*(device const packed_uchar4 *)(b + bo));
+        uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + bo + 4u));
+        wa = half4(rf4_code(c0.x >> sh), rf4_code(c0.y >> sh), rf4_code(c0.z >> sh), rf4_code(c0.w >> sh));
+        wb = half4(rf4_code(c1.x >> sh), rf4_code(c1.y >> sh), rf4_code(c1.z >> sh), rf4_code(c1.w >> sh));
+    } else if constexpr (KIND == BM_ROCMFP2) {
+        scale = rf_ue4m3(b[8u + (lane_sub >> 1u)]);
+        uint b0 = b[lane_sub * 2u], b1 = b[lane_sub * 2u + 1u];
+        wa = half4(rf2_code(b0), rf2_code(b0 >> 2u), rf2_code(b0 >> 4u), rf2_code(b0 >> 6u));
+        wb = half4(rf2_code(b1), rf2_code(b1 >> 2u), rf2_code(b1 >> 4u), rf2_code(b1 >> 6u));
     } else {
         // Low nibbles hold elements 0..15, high hold 16..31.
         scale = float(*(device const half *)b);
@@ -99,6 +114,8 @@ template <uint KIND>
 static inline constexpr uint bm_block_bytes() {
     if constexpr (KIND == BM_MXFP8) return 33u;
     else if constexpr (KIND == BM_Q8_0) return 34u;
+    else if constexpr (KIND == BM_ROCMFP4_FAST) return 17u;
+    else if constexpr (KIND == BM_ROCMFP2) return 10u;
     else return 18u;
 }
 
@@ -667,6 +684,9 @@ BM_DEF(bm_int4_g32_m1_c2, BM_INT4_G32, 1u, 2u)
 BM_FORM(bm_int4_g32, BM_INT4_G32, 8u)
 BM_DEF(bm_q4_0_m1_c2, BM_Q4_0, 1u, 2u)
 BM_FORM(bm_q4_0, BM_Q4_0, 8u)
+BM_FORM(bm_rocmfp4, BM_ROCMFP4, 4u)
+BM_FORM(bm_rocmfp4_fast, BM_ROCMFP4_FAST, 4u)
+BM_FORM(bm_rocmfp2, BM_ROCMFP2, 4u)
 
 #define BM_DEF_G128(NAME, MT) \
 kernel void NAME( \

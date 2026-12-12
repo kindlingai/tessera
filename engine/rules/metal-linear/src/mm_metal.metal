@@ -10,6 +10,7 @@ constant uint MM_STRIDE = 36u;
 enum MmKind : uint {
     MM_F16 = 0u, MM_FP8 = 1u, MM_MXFP8 = 2u, MM_Q8_0 = 3u,
     MM_INT4_G32 = 4u, MM_Q4_0 = 5u, MM_BF16 = 6u,
+    MM_ROCMFP4 = 7u, MM_ROCMFP4_FAST = 8u, MM_ROCMFP2 = 9u,
 };
 
 // Branchless E4M3FN byte quad to float4.
@@ -57,6 +58,21 @@ static inline void mm_load_w8(
         uint p0 = b[1u + sub * 2u], p1 = b[2u + sub * 2u];
         v0 = (float4(p0 & 15u, (p0 >> 4u) & 15u, (p0 >> 8u) & 15u, p0 >> 12u) - 8.0f) * sc;
         v1 = (float4(p1 & 15u, (p1 >> 4u) & 15u, (p1 >> 8u) & 15u, p1 >> 12u) - 8.0f) * sc;
+    } else if constexpr (KIND == MM_ROCMFP4 || KIND == MM_ROCMFP4_FAST) {
+        constexpr uint BLK = (KIND == MM_ROCMFP4) ? 18u : 17u;
+        device const uchar *b = w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * BLK;
+        uint hi = sub >> 1u, sh = hi * 4u, bo = (sub & 1u) * 8u;
+        float sc = rf_ue4m3(b[16u + ((KIND == MM_ROCMFP4) ? hi : 0u)]);
+        uchar4 c0 = uchar4(*(device const packed_uchar4 *)(b + bo));
+        uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + bo + 4u));
+        v0 = float4(rf4_code(c0.x >> sh), rf4_code(c0.y >> sh), rf4_code(c0.z >> sh), rf4_code(c0.w >> sh)) * sc;
+        v1 = float4(rf4_code(c1.x >> sh), rf4_code(c1.y >> sh), rf4_code(c1.z >> sh), rf4_code(c1.w >> sh)) * sc;
+    } else if constexpr (KIND == MM_ROCMFP2) {
+        device const uchar *b = w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * 10u;
+        float sc = rf_ue4m3(b[8u + (sub >> 1u)]);
+        uint b0 = b[sub * 2u], b1 = b[sub * 2u + 1u];
+        v0 = float4(rf2_code(b0), rf2_code(b0 >> 2u), rf2_code(b0 >> 4u), rf2_code(b0 >> 6u)) * sc;
+        v1 = float4(rf2_code(b1), rf2_code(b1 >> 2u), rf2_code(b1 >> 4u), rf2_code(b1 >> 6u)) * sc;
     } else {
         device const ushort *b = (device const ushort *)(w + (ulong(r) * (k >> 5u) + (k0 >> 5u)) * 18u);
         float sc = float(as_type<half>(b[0]));
@@ -349,6 +365,9 @@ MM_BLOCK(mxfp8, MM_MXFP8)
 MM_BLOCK(q8_0, MM_Q8_0)
 MM_BLOCK(int4_g32, MM_INT4_G32)
 MM_BLOCK(q4_0, MM_Q4_0)
+MM_BLOCK(rocmfp4, MM_ROCMFP4)
+MM_BLOCK(rocmfp4_fast, MM_ROCMFP4_FAST)
+MM_BLOCK(rocmfp2, MM_ROCMFP2)
 
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
@@ -403,4 +422,7 @@ MM_TX_PAIR(mxfp8, MM_MXFP8)
 MM_TX_PAIR(q8_0, MM_Q8_0)
 MM_TX_PAIR(int4_g32, MM_INT4_G32)
 MM_TX_PAIR(q4_0, MM_Q4_0)
+MM_TX_PAIR(rocmfp4, MM_ROCMFP4)
+MM_TX_PAIR(rocmfp4_fast, MM_ROCMFP4_FAST)
+MM_TX_PAIR(rocmfp2, MM_ROCMFP2)
 #endif
