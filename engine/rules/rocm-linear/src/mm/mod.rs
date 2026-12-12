@@ -17,6 +17,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step,
 
 const ROCM_MM: &str = include_str!("mm.cu");
 const ROCM_MM_IU8: &str = include_str!("iu8.cu");
+const ROCM_MM_BF16_SMALL: &str = include_str!("bf16_small.cu");
 const MM_COMMON: (&str, &str) = ("mm_common.cuh", include_str!("mm_common.cuh"));
 const MM_LOCAL: &[(&str, &str)] = &[
     LOCAL[0],
@@ -28,11 +29,17 @@ const MM_THREADS: usize = 128;
 
 tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM, MM_LOCAL));
 tessera_device::device_module!(rocm_mm_iu8 = Rocm("rocm_mm_iu8.kernel", ROCM_MM_IU8, MM_IU8_LOCAL));
+tessera_device::device_module!(
+    rocm_mm_bf16_small = Rocm(
+        "rocm_mm_bf16_small.kernel",
+        ROCM_MM_BF16_SMALL,
+        MM_IU8_LOCAL
+    )
+);
 
 tessera_kernel_registry::knob_table! {
     kernel "rocm_mm";
     splits = 0, knob 0..=16;
-    splits = 1, rows 5..=8, chip "gfx1201";
     mv_max_groups = 160, knob 40..=65535;
     nt_min_elems = 0, knob 0..=67_108_864;
     wide_n_min = 8192, knob 512..=32_768;
@@ -258,13 +265,21 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
         self.smem(),
         self.threads(),
         !is_bf16_mv(self.kind, self.m)
+            && !self.is_bf16_mv8()
+            && !self.is_bf16_mv8_w8()
             && !is_bf16_narrow_n(self.kind, self.m, self.n, self.k)
             && self.kind != RocmMmForm::F32,
     ),
     order = Order::PerConfig,
     source = Source::rocm(
         mm_text(
-            if self.iu8 { rocm_mm_iu8() } else { rocm_mm_source() },
+            if self.iu8 {
+                rocm_mm_iu8()
+            } else if self.is_bf16_mv8() || self.is_bf16_mv8_w8() {
+                rocm_mm_bf16_small()
+            } else {
+                rocm_mm_source()
+            },
             self.min_blocks,
             None,
             (self.nt_min_elems != 0).then_some(self.nt_min_elems),
@@ -354,10 +369,38 @@ const MV_ENTRIES: [[[[&str; 2]; 5]; 1]; 3] = [
 ];
 
 impl RocmMm {
+    fn is_bf16_mv8(&self) -> bool {
+        self.rdna4
+            && self.kind == RocmMmForm::Bf16
+            && self.ks == 1
+            && self.m > 4
+            && self.m <= 8
+            && self.n > 4
+            && (self.k <= 1024 || self.n < 512)
+            && self.k.is_multiple_of(8)
+    }
+
+    fn is_bf16_mv8_w8(&self) -> bool {
+        self.rdna4
+            && self.kind == RocmMmForm::Bf16
+            && self.ks == 1
+            && self.m > 4
+            && self.m <= 8
+            && self.n >= 512
+            && self.k > 1024
+            && self.k.is_multiple_of(8)
+    }
+
     fn entry(&self) -> &'static str {
         let split = self.ks > 1;
         if is_bf16_narrow_n(self.kind, self.m, self.n, self.k) {
             return "rocm_mm_bf16_narrow_n";
+        }
+        if self.is_bf16_mv8() {
+            return "rocm_mm_bf16_mv8";
+        }
+        if self.is_bf16_mv8_w8() {
+            return "rocm_mm_bf16_mv8_w8";
         }
         if !is_bf16_mv(self.kind, self.m) {
             let (bm, bn) = mm_tile(self.kind, self.m, self.n, self.k, self.wide_n_min);
@@ -385,6 +428,9 @@ impl RocmMm {
         if is_bf16_narrow_n(self.kind, self.m, self.n, self.k) {
             return 4 * 8 * 4;
         }
+        if self.is_bf16_mv8() || self.is_bf16_mv8_w8() {
+            return 0;
+        }
         if is_bf16_mv(self.kind, self.m) {
             let (rn, g, nw, _) = mv_cfg(self.n, self.k);
             return if nw > 1 { g * rn * self.m * nw * 4 } else { 0 };
@@ -403,6 +449,10 @@ impl RocmMm {
     fn threads(&self) -> usize {
         if is_bf16_narrow_n(self.kind, self.m, self.n, self.k) {
             THREADS
+        } else if self.is_bf16_mv8() {
+            64
+        } else if self.is_bf16_mv8_w8() {
+            THREADS
         } else if is_bf16_mv(self.kind, self.m) {
             mv_cfg(self.n, self.k).3
         } else {
@@ -417,6 +467,12 @@ impl RocmMm {
     fn grid(&self) -> (usize, usize) {
         if is_bf16_narrow_n(self.kind, self.m, self.n, self.k) {
             return (self.m.min(self.mv_cap), 1);
+        }
+        if self.is_bf16_mv8() {
+            return (self.n.div_ceil(4), 1);
+        }
+        if self.is_bf16_mv8_w8() {
+            return (self.n.div_ceil(8), 1);
         }
         if is_bf16_mv(self.kind, self.m) {
             let (rn, g, _, _) = mv_cfg(self.n, self.k);
@@ -680,6 +736,14 @@ fn rocm_mm_ks(
         return pick_divisor(chunks, want, cap);
     }
     if bk == 128 {
+        if rdna4 && kind == RocmMmForm::Bf16 && m > 4 && m <= 8 {
+            // Keep ks=2 on 8x2048x2048 so sibling projections fuse into bm_wide_f32;
+            // all other single projections use zero-LDS mv8 / mv8_w8 (ks=1).
+            if n == 2048 && k == 2048 {
+                return 2;
+            }
+            return 1;
+        }
         let (cap, want) = if matches!(kind, RocmMmForm::Int4 | RocmMmForm::Q4_0) {
             if chunks < 8 || base >= 96 {
                 return 1;
