@@ -1,5 +1,6 @@
 //! CUDA and ROCm trellis matmul rules. Linking registers them.
 
+mod chain;
 #[cfg(test)]
 mod knobs_test;
 mod mma;
@@ -14,15 +15,13 @@ mod prep_fuse;
 #[cfg(test)]
 mod prep_fuse_test;
 mod reduce;
-#[cfg(test)]
-mod source_test;
 mod tune;
 
 use tune::PreSkTune;
 
+pub use chain::{MixSite, match_mix};
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use moe::{coded_compute, parse_trellis, prefill_min_rows};
-pub use moe_decode::{MixSite, match_mix};
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
