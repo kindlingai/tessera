@@ -1,8 +1,8 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
 use super::{
-    DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick_cuda, dtr_needs,
-    dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
+    DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dense_pick_cuda,
+    dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
 };
 use crate::{f32_only, io_defs};
 use tessera_device::cuda_prefixed;
@@ -428,7 +428,7 @@ fn shared_prep_plan(
             continue;
         }
         let found_d = if cfg.rocm.is_some() {
-            Dense::find_with(tree, t, BLOCK, true)
+            rocm_dense_pick(tree, t).map(Ok)
         } else {
             Dense::find_cuda(tree, t, BLOCK, true)
         };
@@ -511,9 +511,9 @@ fn rocm_pre_ks(m: usize, n: usize, k: usize) -> usize {
     pick_divisor(ibs, want, cap)
 }
 
-/// Dense trellis site for ROCm rules.
+/// ROCm sites: whole widths, or book 3 to `k2` 8.
 pub fn rocm_dense_pick(tree: &Tree, at: T) -> Option<Dense> {
-    Dense::find_with(tree, at, BLOCK, true)?.ok()
+    dense_pick(tree, at).filter(|d| !is_k2_form(d.k2, d.book) || (d.book == 3 && d.k2 <= 8))
 }
 
 pub fn resolve_tile(
@@ -590,9 +590,7 @@ fn append_trellis_drafts(
     }
     let ks = if !cfg.rocm.is_some() {
         cuda_pre_ks(tree, rule, m, n, k, tile)
-    } else if turned
-        && ((matches!(d.book, 1 | 2) && matches!(d.bits, 2..=4)) || (d.bits == 4 && d.book == 0))
-    {
+    } else if turned && matches!((d.book, d.bits), (1 | 2, 2..=4) | (0, 4) | (3, _)) {
         rocm_pre_ks(m, n, k)
     } else {
         1
@@ -607,7 +605,6 @@ fn append_trellis_drafts(
     let slot_bits = xslot << EPI_SLOT_SHIFT;
     let mx8 = !cfg.rocm.is_some() && cfg.mx8;
     let swizzle = DtrTune::at(&tree.knobs, plan_target(tree, m), rule).prefill_swizzle();
-    let bits = if cfg.rocm.is_some() { d.bits } else { d.k2 };
     let split = TrellisPreMma {
         m,
         n,
@@ -615,7 +612,7 @@ fn append_trellis_drafts(
         ks,
         tile,
         min_blocks: pre_blk,
-        bits,
+        bits: d.k2,
         book: d.book,
         turned,
         y_bf16: false,
