@@ -55,26 +55,33 @@ fn dtr_entry(t: &TrellisMma) -> &'static str {
 
 macro_rules! rocm_dec {
     ($a:literal, $b:literal, $c:literal; $($r:literal),*) => { [$(concat!($a, $b, $c, $r), concat!($a, $b, $c, $r, "s")),*] };
+    (@pair $k:literal) => { rocm_dec!("rocm_dtr_pmul_k", $k, "_"; "t1", "v1", "v3", "n1", "n2", "t2") };
     ($k:literal, $b:literal) => { rocm_dec!("rocm_dtr_k", $k, $b; "t1", "v1", "v3", "n1", "n2", "t2") };
 }
 macro_rules! rocm_books {
     ($m:ident; $($b:literal),*) => { [$([$m!("2", $b), $m!("3", $b), $m!("4", $b)]),*] };
     ($m:ident) => { rocm_books!($m; "_mul1_", "_pmcgx_") };
 }
+/// pmul1x-f16 sets for `k2` 3 to 8, with 7 unused.
+macro_rules! rocm_pairs {
+    ($m:ident) => { [$m!(@pair "3"), $m!(@pair "4"), $m!(@pair "5"), $m!(@pair "6"), $m!(@pair "7"), $m!(@pair "8")] };
+}
 fn rocm_small_entry(t: &TrellisMma) -> &'static str {
     const BOOKS: [[[&str; 12]; 3]; 2] = rocm_books!(rocm_dec);
+    const PAIRS: [[&str; 12]; 6] = rocm_pairs!(rocm_dec);
     let generic = ["rocm_dtr_gen2", "rocm_dtr_gen1"][usize::from(t.tile == 16)];
     let set = match (t.bits, t.book, t.turned) {
-        (4, 0, true) => rocm_dec!("4", "_"),
-        (4, 0, false) => rocm_dec!("rocm_dtr_k", "4", "_"; "p1", "p1", "p1", "p1", "p1", "t2"),
-        (2..=4, 1 | 2, true) => BOOKS[t.book as usize - 1][t.bits as usize - 2],
+        (8, 0, true) => rocm_dec!("4", "_"),
+        (8, 0, false) => rocm_dec!("rocm_dtr_k", "4", "_"; "p1", "p1", "p1", "p1", "p1", "t2"),
+        (4 | 6 | 8, 1 | 2, true) => BOOKS[t.book as usize - 1][t.bits as usize / 2 - 2],
+        (3..=8, 3, true) => PAIRS[t.bits as usize - 3],
         _ => return generic,
     };
     let s = usize::from(t.ks > 1);
     let i = ROCM_NARROW_ROWS.iter().position(|&m| t.m <= m);
     match (t.tile, t.bits, t.book, t.turned) {
         (16, ..) => set[s + i.map_or(0, |a| 2 * a + 2)],
-        (32, 4, 0..=2, true) => set[10 + s],
+        (32, 8, 0..=2, true) => set[10 + s],
         _ => generic,
     }
 }
@@ -501,15 +508,18 @@ const PGEN_BOOKS: [u32; 4] = [0, 1, 2, 4];
 
 macro_rules! rocm_pre_set {
     (@gen $($n:literal),*) => { [$(concat!("rocm_dtr_pre_gen", $n)),*] };
+    (@pair $k:literal) => { rocm_pre_set!("rocm_dtr_pre_pmul_k", $k, "_"; "t4", "t4s", "t4r", "t8", "t8s", "t8r", "t16") };
     ($a:literal, $b:literal, $c:literal; $($s:literal),*) => { [$(concat!($a, $b, $c, $s)),*, "rocm_dtr_pre_gen16", concat!($a, $b, $c, "t16r")] };
     ($k:literal, $b:literal) => { rocm_pre_set!("rocm_dtr_pre_k", $k, $b; "t4", "t4s", "t4r", "t8", "t8s", "t8r", "t16") };
 }
 fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
     const BOOKS: [[[&str; 9]; 3]; 2] = rocm_books!(rocm_pre_set);
+    const PAIRS: [[&str; 9]; 6] = rocm_pairs!(rocm_pre_set);
     let ti = usize::from(t.tile == 128) + 2 * usize::from(t.tile == 256);
     let set = match (t.bits, t.book, t.turned && matches!(t.tile, 64 | 128 | 256)) {
-        (4, 0, true) => rocm_pre_set!("4", "_"),
-        (2..=4, 1 | 2, true) => BOOKS[t.book as usize - 1][t.bits as usize - 2],
+        (8, 0, true) => rocm_pre_set!("4", "_"),
+        (4 | 6 | 8, 1 | 2, true) => BOOKS[t.book as usize - 1][t.bits as usize / 2 - 2],
+        (3..=8, 3, true) => PAIRS[t.bits as usize - 3],
         _ => return rocm_pre_set!(@gen 4, 8, 16)[ti],
     };
     set[3 * ti + usize::from(t.ks > 1) + 2 * usize::from(t.ks <= 1 && t.rot_out)]
