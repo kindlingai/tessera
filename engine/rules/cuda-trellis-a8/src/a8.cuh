@@ -98,6 +98,7 @@ static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32*
         }
 #pragma unroll
         for (u32 c = 0u; c < CH; c++) {
+            if (t0 + c >= active_ti) break;
             float2 s = *reinterpret_cast<const float2*>(sx + ((t0 + c) << 3u) + ((lane & 3u) << 1u));
             acc[t0 + c][0] += float(t[c][0]) * s.x; acc[t0 + c][1] += float(t[c][1]) * s.y;
             acc[t0 + c][2] += float(t[c][2]) * s.x; acc[t0 + c][3] += float(t[c][3]) * s.y;
@@ -115,6 +116,7 @@ static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab,
         stream<K2, NT>(wtiles, btab + (lane << 1u), j, active_ti, wm, t);
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
+            if (ti >= active_ti) break;
             float2 s = *reinterpret_cast<const float2*>(sx + (ti << 3u) + ((lane & 3u) << 1u));
             acc[ti][0] += float(t[ti][0]) * s.x; acc[ti][1] += float(t[ti][1]) * s.y;
             acc[ti][2] += float(t[ti][2]) * s.x; acc[ti][3] += float(t[ti][3]) * s.y;
