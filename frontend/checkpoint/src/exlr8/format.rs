@@ -58,7 +58,15 @@ pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
     let field = |i: usize| chunks.get(i).map_or(0, |c| i64::from_le_bytes(*c));
     let desc: [i64; 9] = match described(f.file(), name)? {
         Some(mut desc) => {
-            let differs = |&i: &usize| field(i) != 0 && field(i) != desc[i];
+            let differs = |&i: &usize| {
+                let got = field(i);
+                got != 0
+                    && if i == 3 {
+                        width_k4(got) != width_k4(desc[i])
+                    } else {
+                        got != desc[i]
+                    }
+            };
             if let Some(i) = [0, 3, 4, 5, 6, 7].into_iter().find(differs) {
                 let (got, want) = (field(i), desc[i]);
                 return Err(Error::Format(format!("{key}: field {i} {got}, not {want}")));
@@ -71,13 +79,7 @@ pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
     let bad = |what: &str, v: i64| Error::Format(format!("{key}: invalid {what} {v}"));
     let out = usize::try_from(desc[1]).map_err(|_| bad("out", desc[1]))?;
     let inp = usize::try_from(desc[2]).map_err(|_| bad("in", desc[2]))?;
-    let k4 = match desc[3] {
-        v @ 0.. => u32::try_from(v).ok().and_then(|k| k.checked_mul(4)),
-        v @ -99..=-1 => Some((-v) as u32 * 2),
-        v if v <= -103 => (-100i64).checked_sub(v).and_then(|q| u32::try_from(q).ok()),
-        _ => None,
-    }
-    .ok_or_else(|| bad("width", desc[3]))?;
+    let k4 = width_k4(desc[3]).ok_or_else(|| bad("width", desc[3]))?;
     let side = desc[4];
     if !(0..=2).contains(&side) {
         return Err(bad("side", side));
@@ -94,6 +96,16 @@ pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
         side,
         group,
     })
+}
+
+/// Legacy record width field decoded to quarter-bits (`k4`).
+fn width_k4(v: i64) -> Option<u32> {
+    match v {
+        0.. => u32::try_from(v).ok().and_then(|k| k.checked_mul(4)),
+        -99..=-1 => Some((-v) as u32 * 2),
+        v if v <= -103 => (-100i64).checked_sub(v).and_then(|q| u32::try_from(q).ok()),
+        _ => None,
+    }
 }
 
 /// One `matrices` entry, before its strings are read.

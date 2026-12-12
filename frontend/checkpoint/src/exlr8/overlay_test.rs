@@ -516,6 +516,7 @@ fn overlay_manifest() {
     check_corrupt_base(&dir.join("corrupt"));
     check_malformed_record(&dir.join("malformed"));
     check_int8(&dir.join("int8"));
+    check_matrices_width(&dir.join("mat-width"));
     check_vocab_override(&dir.join("vocab-ov"));
     check_dense_overrides(&dir.join("dense-ov"));
     std::fs::remove_dir_all(dir).unwrap();
@@ -686,6 +687,47 @@ fn check_int8(dir: &Path) {
     let sp = dir.join("sums.safetensors");
     build(&sp, descs, &|t| t[7].3[0] ^= 1);
     assert!(format::verify_dense(&File::open(&sp).unwrap(), "dense", "b").is_err());
+}
+
+/// Tests `matrices` trellis widths against equivalent legacy `record[3]` codes.
+fn check_matrices_width(dir: &Path) {
+    let open = |name: &str, fmt: &str, rec: [i64; 8]| {
+        let path = dir.join(format!("{name}.safetensors"));
+        let meta = format!(r#"{{"tr":{{"format":"{fmt}","side":"replicated","solve":"rtn"}}}}"#);
+        write_meta(
+            &path,
+            &[("matrices", &meta)],
+            &[("tr.record", "I64", vec![8], i64s(&rec))],
+        );
+        format::record(View::plain(&File::open(&path).unwrap()), "tr")
+    };
+    for (i, (fmt, raw, want_k4)) in [
+        ("trellis k1", -104, 4),
+        ("trellis k1", 1, 4),
+        ("trellis k1", 0, 4),
+        ("trellis k0.75", -103, 3),
+        ("trellis k1.25", -105, 5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rec = open(&format!("ok{i}"), fmt, [1, 16, 16, raw, 0, 0, 0, 0]).unwrap();
+        assert_eq!(rec.k4, want_k4, "case {i}");
+    }
+    for (i, (fmt, rec0, raw, want)) in [
+        ("trellis k1", 1, -105, "field 3 -105, not 1"),
+        ("trellis k1", 1, 2, "field 3 2, not 1"),
+        ("trellis k1", 1, -101, "field 3 -101, not 1"),
+        ("mxfp8", 3, -104, "field 3 -104, not 0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = open(&format!("bad{i}"), fmt, [rec0, 16, 16, raw, 0, 0, 0, 0])
+            .err()
+            .expect("mismatch must fail");
+        assert!(err.to_string().contains(want), "case {i}: {err}");
+    }
 }
 
 fn check_dense_overrides(dir: &Path) {
