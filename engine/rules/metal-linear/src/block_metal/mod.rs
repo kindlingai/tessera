@@ -33,119 +33,34 @@ tessera_registry::knob_table! {
     max_splits = SPLIT_K_MAX, knob 1..=32;
 }
 
+macro_rules! bm_entry {
+    ($f:literal, $c2:expr) => {
+        (
+            $f,
+            [
+                concat!("bm_", $f, "_m1"),
+                concat!("bm_", $f, "_m2"),
+                concat!("bm_", $f, "_m3"),
+                concat!("bm_", $f, "_m4"),
+                concat!("bm_", $f, "_m5"),
+                concat!("bm_", $f, "_m6"),
+                concat!("bm_", $f, "_m7"),
+                concat!("bm_", $f, "_m8"),
+            ],
+            $c2,
+        )
+    };
+}
+
 const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
-    (
-        "mxfp8",
-        [
-            "bm_mxfp8_m1",
-            "bm_mxfp8_m2",
-            "bm_mxfp8_m3",
-            "bm_mxfp8_m4",
-            "bm_mxfp8_m5",
-            "bm_mxfp8_m6",
-            "bm_mxfp8_m7",
-            "bm_mxfp8_m8",
-        ],
-        None,
-    ),
-    (
-        "q8_0",
-        [
-            "bm_q8_0_m1",
-            "bm_q8_0_m2",
-            "bm_q8_0_m3",
-            "bm_q8_0_m4",
-            "bm_q8_0_m5",
-            "bm_q8_0_m6",
-            "bm_q8_0_m7",
-            "bm_q8_0_m8",
-        ],
-        None,
-    ),
-    (
-        "int4_g32",
-        [
-            "bm_int4_g32_m1",
-            "bm_int4_g32_m2",
-            "bm_int4_g32_m3",
-            "bm_int4_g32_m4",
-            "bm_int4_g32_m5",
-            "bm_int4_g32_m6",
-            "bm_int4_g32_m7",
-            "bm_int4_g32_m8",
-        ],
-        Some("bm_int4_g32_m1_c2"),
-    ),
-    (
-        "q4_0",
-        [
-            "bm_q4_0_m1",
-            "bm_q4_0_m2",
-            "bm_q4_0_m3",
-            "bm_q4_0_m4",
-            "bm_q4_0_m5",
-            "bm_q4_0_m6",
-            "bm_q4_0_m7",
-            "bm_q4_0_m8",
-        ],
-        Some("bm_q4_0_m1_c2"),
-    ),
-    (
-        "rocmfp4",
-        [
-            "bm_rocmfp4_m1",
-            "bm_rocmfp4_m2",
-            "bm_rocmfp4_m3",
-            "bm_rocmfp4_m4",
-            "bm_rocmfp4_m5",
-            "bm_rocmfp4_m6",
-            "bm_rocmfp4_m7",
-            "bm_rocmfp4_m8",
-        ],
-        None,
-    ),
-    (
-        "rocmfp4_fast",
-        [
-            "bm_rocmfp4_fast_m1",
-            "bm_rocmfp4_fast_m2",
-            "bm_rocmfp4_fast_m3",
-            "bm_rocmfp4_fast_m4",
-            "bm_rocmfp4_fast_m5",
-            "bm_rocmfp4_fast_m6",
-            "bm_rocmfp4_fast_m7",
-            "bm_rocmfp4_fast_m8",
-        ],
-        None,
-    ),
-    (
-        "rocmfp2",
-        [
-            "bm_rocmfp2_m1",
-            "bm_rocmfp2_m2",
-            "bm_rocmfp2_m3",
-            "bm_rocmfp2_m4",
-            "bm_rocmfp2_m5",
-            "bm_rocmfp2_m6",
-            "bm_rocmfp2_m7",
-            "bm_rocmfp2_m8",
-        ],
-        None,
-    ),
-    (
-        "fp8_g128",
-        [
-            "bm_fp8_g128_m1",
-            "bm_fp8_g128_m2",
-            "bm_fp8_g128_m3",
-            "bm_fp8_g128_m4",
-            "bm_fp8_g128_m5",
-            "bm_fp8_g128_m6",
-            "bm_fp8_g128_m7",
-            "bm_fp8_g128_m8",
-        ],
-        None,
-    ),
+    bm_entry!("mxfp8", None),
+    bm_entry!("q8_0", None),
+    bm_entry!("int4_g32", Some("bm_int4_g32_m1_c2")),
+    bm_entry!("q4_0", Some("bm_q4_0_m1_c2")),
+    bm_entry!("rocmfp4", None),
+    bm_entry!("rocmfp4_fast", None),
+    bm_entry!("rocmfp2", None),
+    bm_entry!("fp8_g128", None),
 ];
 
 fn block_elems(form: &str) -> usize {

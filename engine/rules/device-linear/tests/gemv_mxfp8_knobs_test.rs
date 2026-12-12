@@ -287,3 +287,43 @@ fn int4_warps_parity() {
         }
     }
 }
+#[test]
+fn rocmfpx_cuda_parity() {
+    let Some((settings, plat)) = live_cuda() else {
+        return;
+    };
+    let mut rng = Noise(0x524F_434D);
+    let cases = [
+        (1024u64, 256u64, 1u64, false),
+        (512, 256, 1, true),
+        (1024, 256, 4, false),
+        (1024, 256, 16, true),
+        (2048, 256, 64, false),
+    ];
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let form = named(fname).unwrap();
+        for (k, n, m, bf) in cases {
+            let mut pins = Pins::default().pin("w", form);
+            if bf {
+                pins = pins.outputs(BF16_FORM);
+            }
+            let dev = Device::default().on(plat.clone()).pinned(pins);
+            let base = linear(&[Dim::bounded(Rows, 64)], k, n);
+            let g = if bf {
+                with_bf16_x(base.clone())
+            } else {
+                base.clone()
+            };
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let nm = plan.steps[0].kernel.name();
+            assert!(nm.contains(fname), "{fname} m={m}: {nm}");
+            let w = packed_weight(form, vec![n as usize, k as usize], &mut rng);
+            let x = x_pair(m as usize, k as usize, bf, &mut rng);
+            let (cos, diff) = parity(&settings, plan, &base, &[w], &[x], bf);
+            assert!(
+                cos > 0.9995 && diff < 0.1,
+                "{fname} m={m} k={k} {nm}: {cos} {diff}"
+            );
+        }
+    }
+}
