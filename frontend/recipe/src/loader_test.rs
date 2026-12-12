@@ -131,6 +131,8 @@ fn mock(
         addr,
         store: dir,
         token: tcp.map(String::from),
+        #[cfg(windows)]
+        owner: None,
         model: None,
     };
     (loader, asks)
