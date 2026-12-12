@@ -373,7 +373,7 @@ fn reopen_shapes() {
 
 #[test]
 fn live_spec_apply() {
-    let (slot, tuner) = tuned(ReloadMode::SpecOnly);
+    let (slot, tuner) = tuned(ReloadMode::Retune);
     let body = json!({"recipe": {"shape": [["spec:suffix_max", 64]]}});
     let (st, res) = json(&slot, "/tune/apply", Some(body));
     assert!(st == 200 && res["applying"] == true && res["live"] == true);
@@ -381,12 +381,18 @@ fn live_spec_apply() {
     assert!(asked.live && asked.recipe.shape.get("spec", "suffix_max") == Some(64));
     tuner.loaded_live(&asked.recipe, 0.001);
     assert_eq!(json(&slot, "/tune/recipe", None).1["loads"], json!(1));
-    assert_eq!(
-        refused(&slot, "/tune/apply", json!([["spec:tree_budget", 8]])).0,
-        400
-    );
-    assert_eq!(
-        refused(&slot, "/tune/apply", json!([["attn_res:warps", 4]])).0,
-        400
-    );
+    for bad in [
+        json!([["spec:tree_budget", 8]]),
+        json!([["spec:dflash_overlap", 0]]),
+        json!([["spec:ttt_lr", 100]]),
+        json!([["spec:dual_dwell", 12]]),
+        json!([["spec:tree_budget", 8], ["attn_res:warps", 4]]),
+    ] {
+        let (st, msg) = refused(&slot, "/tune/apply", bad);
+        assert!(st == 400 && msg.contains("boot-only spec"), "{st}: {msg}");
+    }
+    let body = json!({"recipe": {"shape": [["spec:lp_scale", 1200], ["attn_res:warps", 4]]}});
+    let (st, res) = json(&slot, "/tune/apply", Some(body));
+    assert!(st == 200 && res["live"] == false && res["lowered"].is_object());
+    assert!(!tuner.take().unwrap().live);
 }

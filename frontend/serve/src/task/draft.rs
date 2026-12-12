@@ -564,48 +564,141 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         (target, &recipe),
         s,
         batched,
-        Some(ReloadMode::SpecOnly),
+        Some(ReloadMode::Retune),
     )?;
     let (exp, cost) = (load.given("--spec-len").is_some(), CostModel::dual_dflash());
     let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
     let sl = fine_conf(spec_len(load, draft_k, cost, false, auto));
-    let (adaptive, knob) = (sl.is_adaptive(), engine.knob_reader());
-    if batched {
-        let mut batch = BatchDFlash::new(&mut engine, &mut drafter)
-            .map_err(|e| e.to_string())?
-            .with_spec_len(sl)
-            .with_knobs(knob);
-        if adaptive {
-            batch = batch.with_mode_tokens(mode_tokens(&served.generate));
-        }
-        if let Some(rows) = o.max_batch_rows {
-            batch = batch.with_prefill_chunk(rows);
-        }
-        if load.on("--reuse-prefix") || kv_on {
-            batch.reuse();
-        }
-        drive_batch(load, &mut batch, served, tuner.as_deref(), |b, r| {
-            b.apply_knobs(&r.shape, o.max_batch_rows);
-        })?;
-    } else {
-        let mut spec = Speculate::new(&mut engine, &mut drafter)
-            .map_err(|e| e.to_string())?
-            .with_spec_len(sl)
-            .with_knobs(knob);
-        if let Some(rows) = o.max_batch_rows {
-            spec = spec.with_prefill_chunk(rows);
-        }
-        serve_live(
-            load,
-            &settings,
-            (served, tuner.as_deref()),
-            "dflash",
-            &mut spec,
-            |sp, r| sp.apply_knobs(&r.shape),
-        )?;
-    }
+    let reuse = load.on("--reuse-prefix") || kv_on;
+    serve_dflash(
+        (load, s),
+        (&mut engine, &mut drafter),
+        (served, tuner.as_deref()),
+        (recipe, sl, reuse, (draft_k, tree_budget)),
+    )?;
     let _ = engine.dismiss();
     Ok(())
+}
+
+fn drain_live<T>(
+    target: &mut T,
+    (tuner, current): (Option<&Tuner>, &mut Recipe),
+    mut next: impl FnMut(&mut T) -> Result<Option<Asked>, String>,
+    mut apply: impl FnMut(&mut T, &Recipe),
+) -> Result<Option<Asked>, String> {
+    while let Some(asked) = next(target)? {
+        if !asked.live {
+            return Ok(Some(asked));
+        }
+        apply_live(tuner, &asked.recipe, || apply(target, &asked.recipe));
+        *current = asked.recipe;
+    }
+    Ok(None)
+}
+
+fn serve_dflash(
+    (load, settings): (&Load, &Settings),
+    (engine, drafter): (&mut Engine, &mut Drafter),
+    (served, tuner): (Served, Option<&Tuner>),
+    (mut current, sl, reuse, caps): (Recipe, SpecLen, bool, (usize, usize)),
+) -> Result<(), String> {
+    let (o, batched) = (load.options, load.options.slots > 1);
+    let modes = (batched && sl.is_adaptive()).then(|| mode_tokens(&served.generate));
+    if o.ranks.follows() {
+        load.ready();
+        return if batched {
+            dflash_batch(o, (engine, drafter), &sl, modes.as_ref(), reuse)?.follow()
+        } else {
+            dflash_solo(o, (engine, drafter), &sl)?.follow()
+        }
+        .map_err(|e| e.to_string());
+    }
+    let mut jobs = served.queue(load);
+    loop {
+        let slow = if batched {
+            let mut b = dflash_batch(o, (engine, drafter), &sl, modes.as_ref(), reuse)?;
+            let apply =
+                |b: &mut BatchDFlash<'_>, r: &Recipe| b.apply_knobs(&r.shape, o.max_batch_rows);
+            drain_live(
+                &mut b,
+                (tuner, &mut current),
+                |b| drive_tuned(b, &mut jobs, tuner),
+                apply,
+            )?
+        } else {
+            let mut s = dflash_solo(o, (engine, drafter), &sl)?;
+            let next = |s: &mut Speculate<'_>| serve_tuned(settings, &mut jobs, tuner, "dflash", s);
+            drain_live(&mut s, (tuner, &mut current), next, |s, r| {
+                s.apply_knobs(&r.shape)
+            })?
+        };
+        let (Some(asked), Some(tuner)) = (slow, tuner) else {
+            break;
+        };
+        retune_target((o, settings), (engine, &mut current), asked, tuner, caps)?;
+    }
+    Ok(())
+}
+
+fn dflash_batch<'a>(
+    o: &Options,
+    (engine, drafter): (&'a mut Engine, &'a mut Drafter),
+    sl: &SpecLen,
+    modes: Option<&ModeTokens>,
+    reuse: bool,
+) -> Result<BatchDFlash<'a>, String> {
+    let knob = engine.knob_reader();
+    let mut b = BatchDFlash::new(engine, drafter).map_err(|e| e.to_string())?;
+    b = b.with_spec_len(sl.clone()).with_knobs(knob);
+    if let Some(m) = modes {
+        b = b.with_mode_tokens(m.clone());
+    }
+    if let Some(rows) = o.max_batch_rows {
+        b = b.with_prefill_chunk(rows);
+    }
+    if reuse {
+        b.reuse();
+    }
+    Ok(b)
+}
+
+fn dflash_solo<'a>(
+    o: &Options,
+    (engine, drafter): (&'a mut Engine, &'a mut Drafter),
+    sl: &SpecLen,
+) -> Result<Speculate<'a>, String> {
+    let knob = engine.knob_reader();
+    let mut s = Speculate::new(engine, drafter).map_err(|e| e.to_string())?;
+    s = s.with_spec_len(sl.clone()).with_knobs(knob);
+    if let Some(rows) = o.max_batch_rows {
+        s = s.with_prefill_chunk(rows);
+    }
+    Ok(s)
+}
+
+pub(in crate::task) fn retune_target(
+    (o, settings): (&Options, &Settings),
+    (engine, current): (&mut Engine, &mut Recipe),
+    asked: Asked,
+    tuner: &Tuner,
+    (draft_k, tree_budget): (usize, usize),
+) -> Result<(), String> {
+    let start = Instant::now();
+    let (err, fatal) = match engine.retune(&asked.recipe) {
+        Ok(true) => {
+            let own = own_rows(&asked.recipe, settings);
+            let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
+            *current = asked.recipe;
+            (check_lowering(o, engine, Some(max_rows)).err(), None)
+        }
+        Ok(false) => (
+            Some("recipe requires a full reload: restart with the recipe".into()),
+            None,
+        ),
+        Err(e) => (Some(e.to_string()), Some(e.to_string())),
+    };
+    tuner.loaded(engine, current, start.elapsed().as_secs_f64(), err);
+    fatal.map_or(Ok(()), Err)
 }
 
 /// Rows the target runs on one rank under `recipe`.
@@ -630,25 +723,12 @@ pub(super) fn serve(
     label: &str,
     spec: &mut impl SpecRun,
 ) -> Result<(), String> {
-    serve_live(load, settings, (served, None), label, spec, |_, _| {})
-}
-
-fn serve_live<S: SpecRun>(
-    load: &Load,
-    settings: &Settings,
-    (served, tuner): (Served, Option<&Tuner>),
-    label: &str,
-    spec: &mut S,
-    mut on_live: impl FnMut(&mut S, &Recipe),
-) -> Result<(), String> {
     if load.options.ranks.follows() {
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
     let mut jobs = served.queue(load);
-    while let Some(asked) = serve_tuned(settings, &mut jobs, tuner, label, spec)? {
-        apply_live(tuner, &asked.recipe, || on_live(spec, &asked.recipe));
-    }
+    let _ = serve_tuned(settings, &mut jobs, None, label, spec)?;
     Ok(())
 }
 
