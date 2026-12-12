@@ -262,7 +262,10 @@ fn fast_delta_wy_knob() {
         .into_iter()
         .filter(|s| s.backend == Pick::Gpu(Backend::Cuda));
     for s in cuda {
-        let cdev = Device::guess(&s).with_compute(Compute::Bf16);
+        let mut cdev = Device::guess(&s).with_compute(Compute::Bf16);
+        cdev.knobs
+            .parse("cuda_delta_dec_fast:dec_max_rows=0")
+            .unwrap();
         let d = [16usize, 16, 128, 128];
         let gk = delta_graph(2, [16, 16, 128, 128], 1, DType::F32);
         if !common::has_step(&low(&gk, 1, &cdev), "fast_delta_rows") {
@@ -596,7 +599,10 @@ fn fast_delta_multislot_selection() {
         for rows in [1u64, 4, 8, 12, 16, 32, 64] {
             let p = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
             let ks: Vec<_> = p.steps.iter().map(|x| x.kernel.name()).collect();
-            let ok = ks.iter().any(|n| n.starts_with("fast_delta_")) && !ks.contains(&"delta_rows");
+            let ok = ks
+                .iter()
+                .any(|n| n.starts_with("fast_delta_") || *n == "cuda_delta_dec_fast")
+                && !ks.contains(&"delta_rows");
             assert!(ok, "s={s} h={h} {dt:?} rows={rows}: got {ks:?}");
         }
     }
