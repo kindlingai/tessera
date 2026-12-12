@@ -78,32 +78,9 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
     decodes && entry && dense && narrow && short && few
 }
 
-macro_rules! dec_table {
-    ($prefix:literal, $w:expr, $f:expr) => {
-        match ($w, $f) {
-            (64, "f32") => Some(concat!($prefix, "_64_f32")),
-            (64, "bf16") => Some(concat!($prefix, "_64_bf16")),
-            (64, "fp8") => Some(concat!($prefix, "_64_fp8")),
-            (64, "int4_g32") => Some(concat!($prefix, "_64_int4")),
-            (64, "nvfp4_g16") => Some(concat!($prefix, "_64_nvfp4")),
-            (128, "f32") => Some(concat!($prefix, "_128_f32")),
-            (128, "bf16") => Some(concat!($prefix, "_128_bf16")),
-            (128, "fp8") => Some(concat!($prefix, "_128_fp8")),
-            (128, "int4_g32") => Some(concat!($prefix, "_128_int4")),
-            (128, "nvfp4_g16") => Some(concat!($prefix, "_128_nvfp4")),
-            (256, "f32") => Some(concat!($prefix, "_256_f32")),
-            (256, "bf16") => Some(concat!($prefix, "_256_bf16")),
-            (256, "fp8") => Some(concat!($prefix, "_256_fp8")),
-            (256, "int4_g32") => Some(concat!($prefix, "_256_int4")),
-            (256, "nvfp4_g16") => Some(concat!($prefix, "_256_nvfp4")),
-            _ => None,
-        }
-    };
-}
-
 /// WMMA verify entry for f32, bf16, fp8, or int4_g32 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
-    dec_table!("rocm_dec_grp", m.width, m.kv_form.name())
+    dec_table!("rocm_dec_grp", "", m.width, m.kv_form.name())
 }
 
 tessera_registry::knob_table! {
@@ -158,9 +135,9 @@ tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KE
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     if verify {
-        dec_table!("rocm_dec_verify", width, kv_form)
+        dec_table!("rocm_dec_verify", "", width, kv_form)
     } else {
-        dec_table!("rocm_dec_sunk", width, kv_form)
+        dec_table!("rocm_dec_sunk", "", width, kv_form)
     }
 }
 
@@ -260,14 +237,7 @@ impl RaggedMeta {
 
     pub fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match input {
-            0 => {
-                form.name()
-                    == if self.x_bf16 {
-                        BF16_FORM.name()
-                    } else {
-                        F32_FORM.name()
-                    }
-            }
+            0 => crate::io_form(self.x_bf16, form),
             1 | 2 => form.name() == self.kv_form.name(),
             3 | 4 => form.name() == "u32",
             5 => self.sink_mode == 0 || form.name() == F32_FORM.name(),
@@ -292,18 +262,9 @@ impl RaggedMeta {
         let page_table = step
             .kept_for(self.kept, self.is_index)
             .unwrap_or_else(|| step.read(3));
-        vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.read(4),
-            step.read(5),
-            step.read(6),
-            step.read(7),
-            page_table,
-            step.out(),
-        ]
+        let mut args: Vec<Arg> = (0..8).map(|i| step.read(i)).collect();
+        args.extend([page_table, step.out()]);
+        args
     }
 }
 
@@ -327,20 +288,6 @@ fn peel_rel(tree: &Tree, lists: usize, rel_win: usize, rel: T) -> Option<(T, T, 
         _ => return None,
     };
     Some((m.x, m.w, mode))
-}
-
-/// Parses a ragged unpicked `Op::Attend` node (f32 I/O).
-pub(crate) fn parse_ragged(tree: &Tree, at: T) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
-    parse_ragged_with(tree, at, false, false)
-}
-
-/// Parses a ragged `Op::Attend` node with optional BF16 I/O.
-pub(crate) fn parse_ragged_io(
-    tree: &Tree,
-    at: T,
-    allow_bf16: bool,
-) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
-    parse_ragged_with(tree, at, allow_bf16, false)
 }
 
 /// Resolves kept KV layout, context capacity, and index-pool flag.
@@ -644,14 +591,7 @@ struct DecodeMerge(DecodeSpec);
 fn merge_accepts(k: &DecodeMerge, input: usize, form: &dyn Stored) -> bool {
     match input {
         1 if k.0.m.sink_mode == 0 => true,
-        2 if k.0.gate.mode > 0 => {
-            form.name()
-                == if k.0.gate.bf16 {
-                    BF16_FORM.name()
-                } else {
-                    F32_FORM.name()
-                }
-        }
+        2 if k.0.gate.mode > 0 => crate::io_form(k.0.gate.bf16, form),
         _ => form.name() == F32_FORM.name(),
     }
 }
@@ -947,7 +887,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
 }
 
 fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged(tree, at)? {
+    let (m, reads) = match parse_ragged_with(tree, at, false, false)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
