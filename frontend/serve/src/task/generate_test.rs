@@ -169,9 +169,32 @@ fn dtypes_fold() {
     assert_eq!(opts.draft_knobs().get("p2p_sum", "threads"), Some(128));
     assert!(opts.draft_dtypes().is_empty());
     opts.draft_shapes = Default::default();
-    let dr = draft_recipe(&opts, Pins::default(), dl);
+    let dr = draft_recipe(&opts, Pins::default(), dl.clone());
     assert_eq!(dr.shape.get("p2p_sum", "threads"), Some(64));
     assert!(dr.dtype.is_empty());
+    // Explicit `[draft.lower].pins` still honors CLI `--kv-dtype`.
+    let mut dl_pins = dl;
+    dl_pins.pins.weights = tessera_engine::form::named("fp8").unwrap();
+    opts.flag("--kv-dtype", "int4".into()).unwrap();
+    assert_eq!(
+        draft_recipe(&opts, Pins::default(), dl_pins)
+            .pins
+            .kept
+            .name(),
+        "fp8"
+    );
+    let dl_f32 = Recipe {
+        pins: Pins::all(F32_FORM).kept(BF16_FORM),
+        ..Recipe::default()
+    };
+    opts.flag("--kv-dtype", "f32".into()).unwrap();
+    assert_eq!(
+        draft_recipe(&opts, Pins::all(BF16_FORM), dl_f32)
+            .pins
+            .kept
+            .name(),
+        "f32"
+    );
 }
 
 fn with_backend(backend: DevicePick) -> Settings {

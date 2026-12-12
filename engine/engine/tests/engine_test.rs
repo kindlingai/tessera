@@ -735,7 +735,7 @@ fn audio_codecs_registered() {
 
 #[test]
 fn host_tier_ratio() {
-    use tessera_engine::{Backend, Knobs, Pick};
+    use tessera_engine::{Backend, Pick};
     let mut cfg = mla::Config::glm53_small();
     (cfg.stack.layers, cfg.dense_layers) = (8, 1);
     (cfg.stack.max_seqs, cfg.stack.max_context) = (4, 4096);
@@ -793,6 +793,11 @@ fn host_tier_ratio() {
         Some(small_mb << 20),
     );
     assert!(tessera_engine::graph_stateful(&hg) && r_hy4.index_rows.is_none());
+}
+
+#[test]
+fn draft_knob_helpers() {
+    use tessera_engine::Knobs;
     // Duplicate entries drop cleanly so TryFrom/JSON round-trip succeeds.
     let (mut a, mut b) = (Knobs::default(), Knobs::default());
     a.set("spec:suffix_max", 8).unwrap();

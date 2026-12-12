@@ -568,12 +568,9 @@ pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
         }
     }
     if let Some(draft_lower) = recipe.draft.as_ref().and_then(|d| d.lower.as_ref()) {
-        let diff = lower_diff(draft_lower)?;
-        if !diff.is_empty() {
-            let mut draft = toml::Table::new();
-            draft.insert("lower".into(), toml::Value::Table(diff));
-            root.insert("draft".into(), toml::Value::Table(draft));
-        }
+        let mut draft = toml::Table::new();
+        draft.insert("lower".into(), toml::Value::Table(lower_diff(draft_lower)?));
+        root.insert("draft".into(), toml::Value::Table(draft));
     }
     if !recipe.serve.is_empty() {
         root.insert("serve".into(), toml::Value::Table(recipe.serve.clone()));

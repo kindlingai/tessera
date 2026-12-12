@@ -87,10 +87,7 @@ fn draft_lower_checks() {
     let ok = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\ncompute=\"bf16\"\nshape=[[\"p2p_sum:threads\",256]]\n";
     let r = Recipe::parse(ok, Path::new("/r/r.toml")).unwrap();
     let dl = r.draft.as_ref().and_then(|d| d.lower.as_ref()).unwrap();
-    assert_eq!(
-        (dl.compute, dl.shape.get("p2p_sum", "threads")),
-        (Compute::Bf16, Some(256))
-    );
+    assert!(dl.compute == Compute::Bf16 && dl.shape.get("p2p_sum", "threads") == Some(256));
     let bad = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
     let err = Recipe::parse(bad, Path::new("/r/r.toml")).unwrap_err();
     assert!(matches!(err, Error::Draft(_)) && err.to_string().contains("spec:suffix_max"));

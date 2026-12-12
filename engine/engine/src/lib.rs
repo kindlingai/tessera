@@ -48,7 +48,8 @@ pub use guide::{
 };
 pub use model::Model;
 pub use owned::{
-    draft_knobs, draft_recipe, host_tier_split, layer_knobs, lower_recipe, parse_spec_defaults,
+    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, host_tier_split, layer_knobs, lower_recipe,
+    parse_spec_defaults,
 };
 pub use probe::{Launch, Probe};
 pub use sample::Sampling;

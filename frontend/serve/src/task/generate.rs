@@ -14,8 +14,8 @@ use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe, SavedKv,
-    Settings, Steps,
+    Batch, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
+    SavedKv, Settings, Steps,
 };
 use tessera_tasks::api::{Diarize, Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
@@ -65,9 +65,6 @@ pub(super) fn wants_host_tier(o: &Options, settings: &Settings, multi_plain: boo
             && matches!(c.tiers[0].store, tessera_engine::kv::StoreKind::Ram { .. })
     })
 }
-
-/// Default discrete-GPU host RAM tier cap when `--kv-store` is omitted.
-const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
 
 /// Explicit single-tier RAM capacity from `--kv-store`, if given.
 fn explicit_ram_bytes(o: &Options) -> Option<u64> {

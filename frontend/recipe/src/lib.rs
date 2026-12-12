@@ -101,7 +101,6 @@ pub struct Recipe {
     /// Lowering choices. `None` keeps the model's own.
     pub lower: Option<tessera_engine::Recipe>,
     /// Drafter-specific lowering choices under `[draft.lower]`.
-    #[serde(default)]
     pub draft: Option<Draft>,
     /// A wasm module of lowering rules, relative to the recipe.
     pub module: Option<PathBuf>,

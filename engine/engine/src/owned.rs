@@ -51,10 +51,14 @@ fn kv_pin(kv_dtype: Option<&str>, pins: Pins) -> Pins {
     }
 }
 
+/// Default host RAM cap for index-tier spilling (64 GiB).
+pub const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
+
 /// Layers `over` onto `base`, dropping redundant entries.
 pub fn layer_knobs(base: &Knobs, over: &Knobs) -> Knobs {
     let mut out = Knobs::default();
     for (spot, val) in Vec::<(String, u64)>::from(base.then(over)) {
+        // Inputs are already validated `Knobs`. `set` only normalizes duplicates.
         let _ = out.set(&spot, val);
     }
     out
@@ -90,17 +94,19 @@ pub fn draft_recipe(
 ) -> Recipe {
     let explicit_pins = base.pins != Pins::default();
     let keep = pins.kept.name() == "bf16" && !explicit_pins;
-    let seeded = match kv_dtype {
-        Some("fp8" | "int4" | "nvfp4") if pins.kept.name() == "bf16" => pins,
-        Some("int4" | "nvfp4") => pins.kept(tessera_lower::form::FP8_FORM),
-        _ => kv_pin(kv_dtype, pins),
-    };
-    if !explicit_pins {
-        base.pins = seeded;
+    let src = if !explicit_pins {
+        pins
     } else if base.pins.weights.name() == "f32" && base.pins.named.is_empty() {
-        base.pins = seeded.override_floats(base.pins);
+        pins.override_floats(base.pins)
+    } else {
+        base.pins
+    };
+    base.pins = match kv_dtype {
+        Some("fp8" | "int4" | "nvfp4") if src.kept.name() == "bf16" => src,
+        Some("int4" | "nvfp4") => src.kept(tessera_lower::form::FP8_FORM),
+        _ => kv_pin(kv_dtype, src),
     }
-    base.pins = base.pins.default_native();
+    .default_native();
     base.dtype = dtypes.to_vec();
     base.shape = shape;
     base.settle();
@@ -161,7 +167,6 @@ pub fn host_tier_split(
     (slots, max_model_len, tokens, max_batch_rows): (usize, usize, usize, Option<usize>),
     explicit_ram: Option<u64>,
 ) {
-    const DEFAULT_RAM_CAP: u64 = 64u64 << 30;
     let full = slots.saturating_mul(max_model_len);
     if full <= tokens || crate::graph_stateful(graph) {
         return;
