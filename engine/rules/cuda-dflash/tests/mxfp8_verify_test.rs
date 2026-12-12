@@ -1,7 +1,7 @@
 //! Lowering, bounds, knob scope, and CUDA parity tests for `cuda_mxfp8_verify`.
 
 use tessera_cuda_dflash::mxfp8_verify::{
-    MAX_K, MAX_M, MAX_N, MIN_M, SRC, SWIGLU_SRC, check_bounds as cb,
+    HC_DI_SRC, MAX_K, MAX_M, MAX_N, MIN_M, SRC, SWIGLU_SRC, check_bounds as cb,
 };
 use tessera_device::Backend;
 use tessera_gpukit::backend::{Backend as Gpu, picked};
@@ -163,6 +163,64 @@ fn verify_parity() {
     }
 }
 
+fn rand_mat(rng: &mut Noise, r: usize, c: usize, f: &dyn Load, scale: f32) -> Tensor {
+    let v: Vec<f32> = (0..(r * c)).map(|_| rng.draw() * scale).collect();
+    Tensor::f32(vec![r, c], f.roundtrip(&v))
+}
+
+struct ParityCtx<'a> {
+    g: &'a Graph,
+    ref_g: &'a Graph,
+    m: u64,
+    pins: Pins,
+    rule: &'a str,
+    bf16_io: bool,
+    tag: String,
+}
+
+fn check_cuda_2w_parity(ctx: ParityCtx<'_>, ws: &[Tensor; 2], x_f32: &Tensor) {
+    let cu = runs().into_iter().find(|s| s.gpu() == Some(Gpu::Cuda));
+    let Some(set) = cu.filter(|_| picked() == Some(Gpu::Cuda)) else {
+        return;
+    };
+    let d0 = Device::guess(&set);
+    let rt0 = open(lo(64, 64, 5, true, 0, &d0), &set).unwrap();
+    if rt0.platform().mxfp8_tile().is_none() {
+        return;
+    }
+    let dev = d0.pinned(ctx.pins).with_compute(Compute::Bf16);
+    let pl = lower(ctx.g, 0, &[(Rows, ctx.m)], &dev).unwrap();
+    assert!(pl.steps.iter().any(|st| st.rule == ctx.rule));
+    let x = if ctx.bf16_io {
+        Tensor::from_bytes(
+            x_f32.shape.clone(),
+            DType::Bf16,
+            &BF16_FORM.pack(x_f32.floats().unwrap()),
+        )
+    } else {
+        x_f32.clone()
+    };
+    let want = run(ctx.ref_g, ws, 0, std::slice::from_ref(x_f32)).unwrap();
+    let mut rt = open(pl, &set).unwrap();
+    rt.load(0, ws[0].view()).unwrap();
+    rt.load(1, ws[1].view()).unwrap();
+    let got = rt.run(&[x.view()]).unwrap();
+    assert_eq!(got.len(), want.len());
+    for (i, (g_t, w_t)) in got.iter().zip(&want).enumerate() {
+        let wv = w_t.view().to_f32().unwrap();
+        let gv = g_t.view().to_f32().unwrap();
+        let d2: f32 = wv.iter().zip(&gv).map(|(a, b)| (a - b) * (a - b)).sum();
+        let w2: f32 = wv.iter().map(|a| a * a).sum();
+        let cos = cosine_f32(&wv, &gv);
+        let rel = (d2 / w2.max(1e-12)).sqrt();
+        assert!(
+            cos >= 0.994 && rel <= 0.10,
+            "{} out={i}: cos={cos:.6} rel={rel:.4}",
+            ctx.tag
+        );
+    }
+}
+
 #[test]
 fn swiglu_verify_parity() {
     use tessera_trace::Act;
@@ -194,7 +252,7 @@ fn swiglu_verify_parity() {
             md.finish([(Logits, &y)])
         };
         let dt = [DType::F32, DType::Bf16][usize::from(bf16_io)];
-        let g = mk_g(dt);
+        let (g, ref_g) = (mk_g(dt), mk_g(DType::F32));
         let act = if bf16_io { BF16_FORM } else { F32_FORM };
         let pins = Pins::all(act).pin("gate", mx8).pin("up", mx8);
         let d120 = dev_p("sm_120", 188, 1792e9, true, bf16_io, Compute::Bf16).pinned(pins.clone());
@@ -207,53 +265,99 @@ fn swiglu_verify_parity() {
         );
         assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify_swiglu");
         let _ = pl.steps[0].kernel.source();
-        let cu = runs().into_iter().find(|s| s.gpu() == Some(Gpu::Cuda));
-        let Some(set) = cu.filter(|_| picked() == Some(Gpu::Cuda)) else {
-            continue;
+        let ws = [
+            rand_mat(&mut rng, n as usize, k as usize, mx8, 0.25),
+            rand_mat(&mut rng, n as usize, k as usize, mx8, 0.25),
+        ];
+        let x_f32 = rand_mat(&mut rng, m as usize, k as usize, act, 0.5);
+        let tag = format!("swiglu m={m} n={n} k={k} bf16={bf16_io} swap={swap}");
+        check_cuda_2w_parity(
+            ParityCtx {
+                g: &g,
+                ref_g: &ref_g,
+                m,
+                pins,
+                rule: "cuda_mxfp8_verify_swiglu",
+                bf16_io,
+                tag,
+            },
+            &ws,
+            &x_f32,
+        );
+    }
+}
+
+#[test]
+fn hc_down_inject_parity() {
+    use tessera_testkit::graphs::{HcMix, HcPart, hc_mix};
+    assert_eq!(
+        tessera_registry::module::bare_bounds(HC_DI_SRC, Backend::Cuda),
+        0
+    );
+    let mx8 = named("mxfp8").unwrap();
+    let d120 = dev_p("sm_120", 188, 1792e9, true, true, Compute::Bf16);
+    let mut rng = Noise(0x4843_5638);
+    let cases = [
+        (8u64, false, false, 128u64, 64u64, 4u64),
+        (16, true, false, 512, 64, 4),
+        (16, false, true, 512, 256, 4),
+        (5, false, true, 128, 32, 4),
+    ];
+    for (m, inject_first, bf16_io, hidden, rank, inject) in cases {
+        let mk_g = |bf16| {
+            let mut g = hc_mix(&HcMix {
+                part: HcPart::DownInject,
+                hidden,
+                rank,
+                inject,
+                batch: 0,
+                bf16_down: false,
+                bf16_hn: bf16,
+                bf16_weights: false,
+                max_rows: 16,
+                inject_first,
+            });
+            g.weights[0].path = vec![PathSeg::Field("down".into())];
+            g.weights[1].path = vec![PathSeg::Field("inject".into())];
+            g
         };
-        let d0 = Device::guess(&set);
-        let rt0 = open(lo(64, 64, 5, true, 0, &d0), &set).unwrap();
-        if rt0.platform().mxfp8_tile().is_none() {
-            continue;
-        }
-        let dev = d0.pinned(pins).with_compute(Compute::Bf16);
+        let (g, ref_g) = (mk_g(bf16_io), mk_g(false));
+        let act = if bf16_io { BF16_FORM } else { F32_FORM };
+        let mut pins = Pins::all(act);
+        pins.weights = BF16_FORM;
+        let pins = pins.pin("down", mx8);
+        let dev = d120.clone().pinned(pins.clone());
         let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify_swiglu");
-        let mut mk = |r: u64, c: u64, f: &dyn Load, scale: f32| {
-            let v: Vec<f32> = (0..(r * c) as usize).map(|_| rng.draw() * scale).collect();
-            Tensor::f32(vec![r as usize, c as usize], f.roundtrip(&v))
-        };
-        let w_g = mk(n, k, mx8, 0.25);
-        let w_u = mk(n, k, mx8, 0.25);
-        let x_f32 = mk(m, k, act, 0.5);
-        let x_t = if bf16_io {
-            Tensor::from_bytes(
-                vec![m as usize, k as usize],
-                DType::Bf16,
-                &BF16_FORM.pack(x_f32.floats().unwrap()),
-            )
-        } else {
-            x_f32.clone()
-        };
-        let want = run(
-            &mk_g(DType::F32),
-            &[w_g.clone(), w_u.clone()],
-            0,
-            std::slice::from_ref(&x_f32),
-        )
-        .unwrap();
-        let mut rt = open(pl, &set).unwrap();
-        rt.load(0, w_g.view()).unwrap();
-        rt.load(1, w_u.view()).unwrap();
-        let got = rt.run(&[x_t.view()]).unwrap()[0].view().to_f32().unwrap();
-        let wv = want[0].view().to_f32().unwrap();
-        let d2: f32 = wv.iter().zip(&got).map(|(a, b)| (a - b) * (a - b)).sum();
-        let w2: f32 = wv.iter().map(|a| a * a).sum();
-        let cos = cosine_f32(&wv, &got);
-        let rel = (d2 / w2.max(1e-12)).sqrt();
-        assert!(
-            cos >= 0.994 && rel <= 0.10,
-            "swiglu m={m} n={n} k={k} bf16={bf16_io} swap={swap}: cos={cos:.6} rel={rel:.4}"
+        let st = pl
+            .steps
+            .iter()
+            .find(|st| st.rule == "cuda_hc_down_inject_mxfp8_verify")
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing cuda_hc_down_inject_mxfp8_verify for m={m}: {:?}",
+                    pl.steps.iter().map(|st| st.rule).collect::<Vec<_>>()
+                )
+            });
+        let _ = st.kernel.source();
+        let k = (4 * hidden) as usize;
+        let ws = [
+            rand_mat(&mut rng, rank as usize, k, mx8, 0.25),
+            rand_mat(&mut rng, inject as usize, k, BF16_FORM, 0.25),
+        ];
+        let x_f32 = rand_mat(&mut rng, m as usize, k, act, 0.5);
+        let tag = format!("hc_di_ver m={m} if={inject_first} bf16={bf16_io}");
+        check_cuda_2w_parity(
+            ParityCtx {
+                g: &g,
+                ref_g: &ref_g,
+                m,
+                pins,
+                rule: "cuda_hc_down_inject_mxfp8_verify",
+                bf16_io,
+                tag,
+            },
+            &ws,
+            &x_f32,
         );
     }
 }
