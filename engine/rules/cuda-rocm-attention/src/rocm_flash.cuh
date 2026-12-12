@@ -159,7 +159,7 @@ TESSERA_FN uint2 flash_unpack4_int4_f16(u16 w, float sc) {
     return make_uint2(flash_pack_f16(f0, f1), flash_pack_f16(f2, f3));
 }
 
-// Loads one 32-element (18B) int4_g32 block as scale + 4 packed u32 nibble words.
+// Loads one 32-element int4_g32 block (scale + 4 nibble words).
 TESSERA_FN void flash_load_int4_blk(const u8* buf, u64 blk_idx, float& sc, u32 nibs[4]) {
     const u8* bp = buf + blk_idx * 18ull;
     sc = prim::from_fp16(*reinterpret_cast<const u16*>(bp));
