@@ -66,4 +66,4 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       - run: cargo clippy -p tessera-cli --features cuda
-      - run: cargo nextest run -p tessera-kv -p tessera-dl -p tessera-gpukit --features tessera-gpukit/cuda --profile ci
+      - run: cargo nextest run -p tessera-kv -p tessera-dl -p tessera-gpukit -p tessera-publish -p tessera-jit -p tessera-http --features tessera-gpukit/cuda --profile ci
