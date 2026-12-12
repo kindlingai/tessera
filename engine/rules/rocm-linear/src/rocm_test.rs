@@ -712,6 +712,18 @@ fn rocm_mv_parity() {
 }
 
 #[test]
+fn rocm_rocmfpx_gpu_parity() {
+    let Some(mut env) = gpu_env(42) else {
+        return;
+    };
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        for m in [1u64, 16, 64, 256] {
+            check_gpu_case(fname, [m, 512, 256], 0.9995, &mut env);
+        }
+    }
+}
+
+#[test]
 fn rocm_gpu_parity() {
     let Some(mut env) = gpu_env(42) else {
         return;
@@ -725,7 +737,7 @@ fn rocm_gpu_parity() {
         }
     }
 
-    // F32, INT4_G32, Q4_0, MXFP8, and ROCmFPX: GEMV, tiles and split-K.
+    // F32, INT4_G32, Q4_0, and MXFP8: GEMV, tiles and split-K.
     for (fname, k, n) in [
         ("f32", 2304u64, 32u64),
         ("f32", 128, 160),
@@ -733,9 +745,6 @@ fn rocm_gpu_parity() {
         ("int4_g32", 512, 2048),
         ("q4_0", 512, 256),
         ("mxfp8", 1024, 512),
-        ("rocmfp4", 512, 256),
-        ("rocmfp4_fast", 512, 256),
-        ("rocmfp2", 512, 256),
     ] {
         for m in [1u64, 16, 64, 256] {
             check_gpu_case(fname, [m, k, n], 0.9995, &mut env);

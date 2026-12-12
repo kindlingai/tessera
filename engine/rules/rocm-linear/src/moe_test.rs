@@ -295,11 +295,23 @@ fn rocm_picked_rocmfpx_parity() {
             .map(|_| env.draws.draw() * 0.5)
             .collect();
         let bytes = form.pack(&raw);
-        let weights = vec![Tensor::f32(vec![experts, out, inp], form.unpack_all(&bytes))];
+        let weights = vec![Tensor::f32(
+            vec![experts, out, inp],
+            form.unpack_all(&bytes),
+        )];
         for (repeat, m) in [(true, 1u64), (false, 16u64)] {
-            let g = picked_trellis_graph([experts, top_k, inp, out].map(|d| d as u64), false, repeat, 0);
+            let g = picked_trellis_graph(
+                [experts, top_k, inp, out].map(|d| d as u64),
+                false,
+                repeat,
+                0,
+            );
             let ms = m as usize;
-            let x_sh = if repeat { vec![ms, inp] } else { vec![ms, top_k, inp] };
+            let x_sh = if repeat {
+                vec![ms, inp]
+            } else {
+                vec![ms, top_k, inp]
+            };
             let x_len: usize = x_sh.iter().product();
             let inputs = vec![
                 Tensor::f32(x_sh, (0..x_len).map(|_| env.draws.draw() * 0.5).collect()),
@@ -316,7 +328,11 @@ fn rocm_picked_rocmfpx_parity() {
             let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert_eq!(names, [format!("rocm_picked_{fname}")]);
             let mut runner = open(plan, &env.settings).unwrap();
-            load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes.clone()))]);
+            load_all(
+                &mut *runner,
+                &weights,
+                &[Some(Weight::Packed(form, bytes.clone()))],
+            );
             let tag = format!("rocm_picked_{fname} repeat={repeat} m={m}");
             run_close(&mut *runner, &inputs, &want[0], [0.99999, 1e-3], &tag);
         }
