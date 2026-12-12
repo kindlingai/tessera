@@ -30,77 +30,31 @@ tessera_registry::knob_table! {
     max_splits = SPLIT_K_MAX, knob 1..=32;
 }
 
+macro_rules! bm_entries {
+    ($p:literal) => {
+        [
+            concat!($p, "_m1"),
+            concat!($p, "_m2"),
+            concat!($p, "_m3"),
+            concat!($p, "_m4"),
+            concat!($p, "_m5"),
+            concat!($p, "_m6"),
+            concat!($p, "_m7"),
+            concat!($p, "_m8"),
+        ]
+    };
+}
+
 const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
-    (
-        "mxfp8",
-        [
-            "bm_mxfp8_m1",
-            "bm_mxfp8_m2",
-            "bm_mxfp8_m3",
-            "bm_mxfp8_m4",
-            "bm_mxfp8_m5",
-            "bm_mxfp8_m6",
-            "bm_mxfp8_m7",
-            "bm_mxfp8_m8",
-        ],
-        None,
-    ),
-    (
-        "q8_0",
-        [
-            "bm_q8_0_m1",
-            "bm_q8_0_m2",
-            "bm_q8_0_m3",
-            "bm_q8_0_m4",
-            "bm_q8_0_m5",
-            "bm_q8_0_m6",
-            "bm_q8_0_m7",
-            "bm_q8_0_m8",
-        ],
-        None,
-    ),
+    ("mxfp8", bm_entries!("bm_mxfp8"), None),
+    ("q8_0", bm_entries!("bm_q8_0"), None),
     (
         "int4_g32",
-        [
-            "bm_int4_g32_m1",
-            "bm_int4_g32_m2",
-            "bm_int4_g32_m3",
-            "bm_int4_g32_m4",
-            "bm_int4_g32_m5",
-            "bm_int4_g32_m6",
-            "bm_int4_g32_m7",
-            "bm_int4_g32_m8",
-        ],
+        bm_entries!("bm_int4_g32"),
         Some("bm_int4_g32_m1_c2"),
     ),
-    (
-        "q4_0",
-        [
-            "bm_q4_0_m1",
-            "bm_q4_0_m2",
-            "bm_q4_0_m3",
-            "bm_q4_0_m4",
-            "bm_q4_0_m5",
-            "bm_q4_0_m6",
-            "bm_q4_0_m7",
-            "bm_q4_0_m8",
-        ],
-        Some("bm_q4_0_m1_c2"),
-    ),
-    (
-        "fp8_g128",
-        [
-            "bm_fp8_g128_m1",
-            "bm_fp8_g128_m2",
-            "bm_fp8_g128_m3",
-            "bm_fp8_g128_m4",
-            "bm_fp8_g128_m5",
-            "bm_fp8_g128_m6",
-            "bm_fp8_g128_m7",
-            "bm_fp8_g128_m8",
-        ],
-        None,
-    ),
+    ("q4_0", bm_entries!("bm_q4_0"), Some("bm_q4_0_m1_c2")),
+    ("fp8_g128", bm_entries!("bm_fp8_g128"), None),
 ];
 
 fn block_elems(form: &str) -> usize {
@@ -108,22 +62,30 @@ fn block_elems(form: &str) -> usize {
 }
 
 fn lut_smem(form: &str) -> usize {
-    if form == "fp8_g128" { LUT_SMEM } else { 0 }
+    if matches!(form, "fp8_g128" | "mxfp8") {
+        LUT_SMEM
+    } else {
+        0
+    }
 }
 
-fn uses_mma(m: usize) -> bool {
+fn uses_split_k(m: usize) -> bool {
     (5..=8).contains(&m)
 }
 
+fn uses_mma(form: &str, m: usize) -> bool {
+    form != "mxfp8" && uses_split_k(m)
+}
+
 fn split_k(form: &str, m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
-    if !(5..=8).contains(&m) {
+    if !uses_split_k(m) {
         return 1;
     }
     let blocks = (k / block_elems(form)).max(1);
     if let Some(forced) = cfg.splits() {
         return forced.min(blocks).max(1);
     }
-    let n_tiles = n.div_ceil(32);
+    let n_tiles = n.div_ceil(if form == "mxfp8" { 16 } else { 32 });
     if k < cfg.split_min_k() || n_tiles > cfg.max_ntiles() {
         return 1;
     }
@@ -136,7 +98,7 @@ fn split_k(form: &str, m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usi
 }
 
 fn cols_per_tg(form: &str, m: usize, n: usize, small_n: usize) -> usize {
-    if uses_mma(m) {
+    if uses_mma(form, m) {
         return 64;
     }
     match form {
@@ -147,7 +109,7 @@ fn cols_per_tg(form: &str, m: usize, n: usize, small_n: usize) -> usize {
 }
 
 fn row_tiles(m: usize) -> usize {
-    if uses_mma(m) {
+    if uses_split_k(m) {
         1
     } else {
         m.div_ceil(TILE_ROWS)
@@ -174,7 +136,7 @@ fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str>
     guess = if self.m <= 8 { GUESS } else { tessera_lower::GUESS },
     accepts = accepts,
     emits = crate::f32_only,
-    needs = metal_needs(uses_mma(self.m), lut_smem(self.form.name())),
+    needs = metal_needs(uses_mma(self.form.name(), self.m), lut_smem(self.form.name())),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = launches,
@@ -265,7 +227,7 @@ fn metal_needs(mma: bool, lut: usize) -> Needs {
 
 fn load(b: &BlockMetal, _: usize) -> Option<Load> {
     let rtiles = row_tiles(b.m);
-    let down = if uses_mma(b.m) { b.splits } else { rtiles };
+    let down = if uses_split_k(b.m) { b.splits } else { rtiles };
     let groups = b.n.div_ceil(b.cols) * down;
     let mut l = Load {
         threads: groups * THREADS,
@@ -278,15 +240,25 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
         ],
         written: (4 * b.splits * b.m * b.n) as f64,
         flight: 512.0,
+        group_bytes: lut_smem(b.form.name()) as f64,
         ..Load::default()
     };
     // Thirty-two lanes read contiguous 256-element stretches.
     l.trip.fresh = 1.0;
+    if b.m > 8 && b.form.name() == "mxfp8" {
+        let blks = 256 / block_elems(b.form.name());
+        l.reads[1] *= b.n.div_ceil(b.cols) as f64;
+        l.trip.float = (2 * TILE_ROWS * b.cols * 256 / THREADS) as f64;
+        l.trip.decode = (4 * b.cols * 256 / THREADS) as f64;
+        l.trip.shared = (b.cols * 256 / THREADS) as f64;
+        l.trip.loads = (blks * (TILE_ROWS + b.cols / 4)) as f64;
+        l.trip.held = 16.0;
+    }
     Some(l)
 }
 
 fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
-    let mma = uses_mma(b.m);
+    let split = uses_split_k(b.m);
     let mut args = vec![
         step.read(0),
         step.read(1),
@@ -295,7 +267,7 @@ fn launches(b: &BlockMetal, step: &Step) -> Vec<Launch> {
         Arg::count(b.n),
         Arg::count(b.k),
     ];
-    let down = if mma {
+    let down = if split {
         args.push(Arg::count(b.splits));
         b.splits
     } else {
