@@ -59,7 +59,8 @@ pub fn prep_words(m: usize, k: usize, mode: u32) -> usize {
     work = self.m * self.k,
     accepts = f32_reads,
     emits = f32_only,
-    needs = Needs::metal(THREADS, 0),
+    // Group memory: one row amax per simdgroup.
+    needs = Needs::metal(THREADS, (THREADS / 32) * 4),
     order = Order::PerConfig,
     source = Source::metal(self.text, "tm_a8_prep"),
     launches = prep_launches,
@@ -87,7 +88,7 @@ fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
     Some(Load {
         threads: p.m.next_multiple_of(ROWS) * THREADS,
         group: THREADS,
-        trips: (p.k / BLOCK / 8) as f64 * passes,
+        trips: (p.k / BLOCK).div_ceil(THREADS / 32) as f64 * passes,
         reads: vec![(4 * p.m * p.k) as f64 * passes, (4 * p.k) as f64 * passes],
         written: (4 * prep_words(p.m, p.k, p.mode)) as f64,
         flight: 512.0,

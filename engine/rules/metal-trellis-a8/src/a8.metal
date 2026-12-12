@@ -57,14 +57,13 @@ struct TmA8Bits {
     float operator[](uint16_t i) thread { return as_type<float>((*acc)[i]); }
 };
 
-// Row sums times each row's scale.
+// Row sums times each row's staged scale.
 template <typename A>
 struct TmA8Rows {
     thread A *acc;
-    device const float *xs;
-    uint r0;
+    threadgroup const float *rs;
     float operator[](uint16_t i) thread {
-        return float((*acc)[i]) * xs[r0 + uint(acc->get_multidimensional_index(i)[1])];
+        return float((*acc)[i]) * rs[uint(acc->get_multidimensional_index(i)[1])];
     }
 };
 
@@ -133,7 +132,9 @@ static inline void tm_a8_body(
         tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, turned, ob, r0, nr,
             tid, os, nullptr);
     } else {
-        TmA8Rows<decltype(acc)> vals{&acc, xs, r0};
+        // The store's first barrier publishes the staged scales.
+        if (tid < TM_TX_ROWS) rs[0][tid] = xs[r0 + tid];
+        TmA8Rows<decltype(acc)> vals{&acc, rs[0]};
         tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, turned, ob, r0, nr,
             tid, os, nullptr);
     }
