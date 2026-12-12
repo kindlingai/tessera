@@ -149,6 +149,7 @@ fn lookup(repo: &str, revision: &str, token: Option<&str>) -> Result<Info, Error
             let why = "not found, or gated: set HF_TOKEN";
             Error::Http(repo.into(), why.into())
         }
+        ureq::Error::Transport(_) if refused(&e) => Error::Http(repo.into(), e.to_string()),
         ureq::Error::Transport(_) => Error::Http(repo.into(), "no network".into()),
         other => http(&api)(other),
     })?;
@@ -160,6 +161,13 @@ fn lookup(repo: &str, revision: &str, token: Option<&str>) -> Result<Info, Error
         return Err(Error::Source(repo.into(), "no weight files"));
     }
     Ok(info)
+}
+
+/// Whether this CPU refused HTTPS, not a network fault.
+pub(crate) fn refused(e: &ureq::Error) -> bool {
+    let cause = std::error::Error::source(e);
+    let kind = cause.and_then(|c| c.downcast_ref::<std::io::Error>());
+    kind.is_some_and(|c| c.kind() == std::io::ErrorKind::Unsupported)
 }
 
 fn get(url: &str, token: Option<&str>) -> Result<ureq::Response, Box<ureq::Error>> {

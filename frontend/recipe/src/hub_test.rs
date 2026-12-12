@@ -1,5 +1,5 @@
 use crate::hub::{
-    Files, Get, exlr8_files, has_weights, header_only, part_of, read_manifest, safe_path,
+    Files, Get, exlr8_files, has_weights, header_only, part_of, read_manifest, refused, safe_path,
     small_spans, sole_manifest, wanted,
 };
 use crate::manifest::{
@@ -352,6 +352,13 @@ fn check_sole_manifest() {
     ] {
         assert_eq!(sole_manifest(&ws(line)), None);
     }
+}
+
+#[test]
+fn check_refused_cpu() {
+    let io = |kind| ureq::Error::from(std::io::Error::from(kind));
+    assert!(refused(&io(std::io::ErrorKind::Unsupported)));
+    assert!(!refused(&io(std::io::ErrorKind::ConnectionRefused)));
 }
 
 #[test]
