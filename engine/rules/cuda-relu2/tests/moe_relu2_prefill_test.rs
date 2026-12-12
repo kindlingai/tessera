@@ -399,11 +399,12 @@ fn a8_ampere_select() {
         }
         let g = tessera_testkit::graphs::turned(&[tessera_graph::Dim::bounded(Rows, 256)]);
         let plan = lower(&g, 0, &[(Rows, 130)], &dev).unwrap();
-        let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(
-            names.iter().any(|n| n.starts_with("trellis_turned_a8")),
-            "{f}: {names:?}"
-        );
+        let a8 = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with("trellis_turned_a8"));
+        let a8 = a8.unwrap_or_else(|| panic!("{f}: no A8 step"));
+        assert!(step_text(a8).contains("#define DTR_FORCE_FP16 1"), "{f}");
         let knobs = tessera_lower::explain(&g, 0, &[(Rows, 130)], &dev)
             .unwrap()
             .knobs;
