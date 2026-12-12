@@ -15,7 +15,7 @@ use tessera_engine::dflash::{
     stepper_rotated_host_embed,
 };
 use tessera_engine::mxfp8::widen_f16;
-use tessera_engine::{Graph, Norm, PathSeg, Pins, PleConfig, Steps};
+use tessera_engine::{Graph, Knobs, Norm, PathSeg, Pins, PleConfig, Steps};
 
 const MELDED_FORMAT: &str = "gr8-ink2-dflash2-melded-v1";
 const MELDED_FILE: &str = "dflash2-melded.safetensors";
@@ -55,7 +55,7 @@ pub(crate) fn draft_pins(
     })
 }
 
-/// Loaded target bundle paired with its DFlash drafter.
+/// Bundled target and drafter fields.
 pub struct DFlash {
     pub target: Bundle,
     pub graph: Graph,
@@ -74,6 +74,8 @@ pub struct DFlash {
     pub target_vocab: Option<PathBuf>,
     /// Optional draft-to-target token remap table (`draft_vocab_size < vocab_size`).
     pub d2t: Option<Vec<u32>>,
+    /// Bundled default live `spec:*` knobs from `dflash_config.knobs`.
+    pub spec_defaults: Knobs,
 }
 
 use crate::dflash_ple::{
@@ -873,6 +875,7 @@ pub fn load(
             cfg
         }
     };
+    let spec_defaults = tessera_engine::parse_spec_defaults(&config.knobs)?;
     let mut target_overrides = overrides.clone();
     let target_vocab = match &config.target_vocab {
         Some(tv) => {
@@ -974,5 +977,6 @@ pub fn load(
         taps: tap_layers,
         target_vocab,
         d2t,
+        spec_defaults,
     })
 }

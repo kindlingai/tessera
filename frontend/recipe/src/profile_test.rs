@@ -208,3 +208,26 @@ fn filter_bounds() {
             .any(|m| m.starts_with("min_vram_gib:"))
     );
 }
+
+#[test]
+fn profile_draft_lower() {
+    let text = "name=\"m\"\n[weights]\npath=\"w\"\n[draft.lower]\ncompute=\"bf16\"\n\
+        [profile.fast.draft.lower]\nfavor=\"flash\"\nshape=[[\"p2p_sum:threads\",256]]\n\
+        [profile.bad.draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
+    let base = Recipe::parse(text, Path::new("/r/r.toml")).unwrap();
+    let fast = base.apply_profile("fast").unwrap();
+    let rendered = fast.effective_toml().unwrap();
+    let reparsed = Recipe::parse(&rendered, Path::new("/r/eff.toml")).unwrap();
+    for r in [&fast, &reparsed] {
+        let dl = r.draft.as_ref().and_then(|d| d.lower.as_ref()).unwrap();
+        assert_eq!(
+            (
+                dl.compute,
+                dl.favor.as_deref(),
+                dl.shape.get("p2p_sum", "threads")
+            ),
+            (Compute::Bf16, Some("flash"), Some(256))
+        );
+    }
+    assert!(matches!(base.apply_profile("bad"), Err(Error::Draft(_))));
+}
