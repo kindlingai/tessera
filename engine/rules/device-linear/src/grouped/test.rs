@@ -177,3 +177,43 @@ fn picked_bf16_knobs() {
         assert!(std::ptr::eq(fixed_src(&*d.kernel).1, cuda_source()));
     }
 }
+
+#[test]
+fn picked_mx8_tc_selection() {
+    use tessera_lower::Compute::{Bf16, Exact};
+    let mxfp8 = tessera_lower::form::named("mxfp8").unwrap();
+    for fused in [false, true] {
+        let g = picked_ffn(128, [8, 4, 256, 128], fused);
+        for (rows, chip, comp, sp, tc, smem) in [
+            (96, "sm_121", Bf16, None, true, 33_536),
+            (96, "sm_120", Bf16, None, true, 42_496),
+            (64, "sm_121", Bf16, None, false, 41_216),
+            (
+                64,
+                "sm_121",
+                Bf16,
+                Some("picked_bf16:mx8_tc_min_rpe=0"),
+                true,
+                33_536,
+            ),
+            (
+                96,
+                "sm_121",
+                Bf16,
+                Some("picked_bf16:mx8_tc=0"),
+                false,
+                41_216,
+            ),
+            (96, "sm_121", Exact, None, false, 41_216),
+            (96, "sm_90", Bf16, None, false, 45_568),
+        ] {
+            let pins = Pins::all(mxfp8).activations(BF16_FORM).outputs(BF16_FORM);
+            let mut t = pinned_tree(&g, rows, pins, with_knobs(sp.as_slice()));
+            (t.chip, t.compute) = (chip.into(), comp);
+            let d = &propose_picked_bf16(&t, t.outputs[0].0).unwrap()[3].kernel;
+            assert_eq!(fixed_src(&**d).1.contains("PBF16_MX8_TC 1"), tc);
+            assert_eq!((d.needs().mxfp8_tile, d.needs().group_bytes), (tc, smem));
+            assert_eq!(d.load(0).unwrap().trip.e4m3 == 0.0, tc);
+        }
+    }
+}
