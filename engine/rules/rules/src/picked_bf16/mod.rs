@@ -394,7 +394,6 @@ fn match_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let out_dim = xs[ax + 1];
     let total_rows = toks.checked_mul(topk)?;
     if toks == 0
-        || toks > 16
         || topk <= 1
         || tree.elements(gates_t) != total_rows
         || tree.elements(at) != toks.checked_mul(out_dim)?

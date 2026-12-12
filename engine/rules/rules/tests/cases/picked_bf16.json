@@ -1094,6 +1094,21 @@
     "tol": {"abs": 0.0005, "peak": 0.0}
   },
   {
+    "name": "mxfp8_live_mix_toks32_sm120",
+    "graph": {"picked_rows": {"kind": "mix", "experts": 256, "top_k": 8, "k": 512, "n": 256, "max_rows": 256}},
+    "sizes": {"Rows": 32},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX 5090", "units": 170, "bandwidth": 1792000000000.0, "bf16_tile": [16, 8, 16]}},
+    "pins": {"weights": "mxfp8", "activations": "bf16", "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["cuda_picked_bf16:max_rows=512", "cuda_picked_bf16:rn=1", "cuda_picked_bf16:warps=4"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 1.0, "weights": 1.0},
+    "spread": [],
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_mix", "entry": "cuda_picked_bf16_mix"}},
+    "tol": {"abs": 0.03, "peak": 0.0}
+  },
+  {
     "name": "mxfp8_live_plain_bf16_bf16",
     "graph": {"picked_rows": {"kind": "plain", "experts": 8, "top_k": 4, "k": 288, "n": 133, "max_rows": 16}},
     "sizes": {"Rows": 3},
