@@ -100,9 +100,9 @@ tessera_registry::knob_table! {
 }
 
 fn pf_mx8_codes(codes: &[(u32, u32)], f16: bool) -> bool {
-    codes
-        .iter()
-        .all(|&(k2, b)| !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 3 | 4 | 6 | 8)))
+    codes.iter().all(|&(k2, b)| {
+        !is_k2_form(k2, b) || (f16 && b == 3 && matches!(k2, 3 | 4 | 5 | 6 | 8 | 9))
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -287,7 +287,7 @@ macro_rules! pf_fast {
 
 type PfFast = ((u32, u32), [[&'static str; 2]; 5], usize);
 
-const PF_FAST: [PfFast; 18] = pf_fast![
+const PF_FAST: [PfFast; 20] = pf_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -298,8 +298,10 @@ const PF_FAST: [PfFast; 18] = pf_fast![
     (2, 8, "k4", 2048),
     (3, 3, "k1p5_pmul1xf", 768),
     (3, 4, "k2_pmul1xf", 1024),
+    (3, 5, "k2p5_pmul1xf", 1280),
     (3, 6, "k3_pmul1xf", 1536),
     (3, 8, "k4_pmul1xf", 2048),
+    (3, 9, "k4p5_pmul1xf", 2304),
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
     (4, 8, "k4_pmul1x", 2048),
@@ -784,7 +786,8 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
     let has_fast =
         !mx8_codes(&[(m.gk2, m.gbook)]) || PF_FAST.iter().any(|f| f.0 == (m.gbook, m.gk2));
-    let can_fuse = has_fast && m.gk2 != 0 && m.gk2 <= 8 && m.gk2 == m.uk2 && m.gbook == m.ubook;
+    let can_fuse =
+        has_fast && m.gk2 != 0 && (m.gk2 <= 8 || mx8) && m.gk2 == m.uk2 && m.gbook == m.ubook;
     let ffn_ok = (256..=512).contains(&m.gate.n);
     let x_bytes = (m.total_rows / m.gate.repeat) * m.gate.k * elem(m.x_bf16);
     let base_lim = 32 + 16 * usize::from(can_fuse && ffn_ok);
@@ -881,7 +884,7 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let wide_fuse = mx8 && m.total_rows <= ex.saturating_mul(tune.fuse_wide_max_rpe());
     // q7x two-way fc1 spills, so it stays on fc1f1.
     let q7x_ok = !is_q7x(m.gbook);
-    let can_dual_c = q7x_ok && bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 8));
+    let can_dual_c = q7x_ok && bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 9));
     let fuse_ok = (m.gate.n <= 512 || wide_fuse) && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
     let auto_ways = if bm == 16 && mx8 { 1 } else { max_fuse };

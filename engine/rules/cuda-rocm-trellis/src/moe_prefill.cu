@@ -61,6 +61,10 @@ static __device__ __forceinline__ float pf_silu(float x) {
 #endif
 #if defined(PF_ONLY_K2) && PF_ONLY_K2 == 3
 #define PF_K_TAG k1p5
+#elif defined(PF_ONLY_K2) && PF_ONLY_K2 == 5
+#define PF_K_TAG k2p5
+#elif defined(PF_ONLY_K2) && PF_ONLY_K2 == 9
+#define PF_K_TAG k4p5
 #elif defined(PF_ONLY_K)
 #define PF_K_TAG PF_NAME2(k, PF_ONLY_K)
 #endif
@@ -97,6 +101,9 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2
 #ifndef PF_DN1_BLK
 #ifdef PF_DOWN_BLK
 #define PF_DN1_BLK PF_DOWN_BLK
+#elif defined(PF_ONLY_K2) && PF_ONLY_K2 > 8
+// k4p5 exceeds 3-CTA reg/SMEM cap in dn1.
+#define PF_DN1_BLK 2
 #else
 #define PF_DN1_BLK (PF_MX8 ? 3 : 2)
 #endif
@@ -627,6 +634,20 @@ template <u32 BOOK, bool K2B> static __device__ __forceinline__ void pf_fc1_same
     }
     pf_fc1_epilogue(ag, au, gate_sv, up_sv, down_su, down_pre, pt, pt.c, ffn, flags, up_cap, gate_cap, tid, j, lane, sm);
 }
+template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, u32 gbook, u32 ubook) {
+    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
+    auto run = [&](u32 bk, const u8* w, const u8* mat, u32 s, u32 k, float a[PF_NT][4]) {
+        #define PF_B(B) pf_fc1_bits<B>(pt.xslot, w, mat, hidden, ffn, pt.c, s, k, pt.active_ti, tid, j, lane, sm, a)
+        #define PF_H(B) pf_fc1_k2b<B>(pt.xslot, w, mat, hidden, ffn, pt.c, s, k, pt.active_ti, tid, j, lane, sm, a)
+        if constexpr (K2) {
+            if (bk == trellis::BOOK_PMUL1X_F16) PF_H(trellis::BOOK_PMUL1X_F16); else if (bk == trellis::BOOK_PMCGX) PF_H(trellis::BOOK_PMCGX); else if (bk == trellis::BOOK_PMUL1X) PF_H(trellis::BOOK_PMUL1X); else if (bk == trellis::BOOK_MUL1) PF_B(trellis::BOOK_MUL1); else if (bk == trellis::BOOK_Q7X) PF_B(trellis::BOOK_Q7X); else PF_B(trellis::BOOK_MCG);
+        } else { PF_W4_BOOKS(bk, PF_B); }
+        #undef PF_H
+        #undef PF_B
+    };
+    run(gbook, gate_w, pt.g_mat, 0u, pt.g_ek, ag); prim::block_sync(); run(ubook, up_w, pt.u_mat, 1u, pt.u_ek, au);
+    pf_fc1_epilogue(ag, au, gate_sv, up_sv, down_su, down_pre, pt, pt.c, ffn, flags, up_cap, gate_cap, tid, j, lane, sm);
+}
 #endif
 #define PF_FC1_PROLOGUE(GK2, UK2, GB, UB) __shared__ pf_fc1_tile pt; __shared__ bool ok; if (threadIdx.x == 0u) ok = pf_fc1_start(xpre_f, meta, gate_w, up_w, rows, hidden, ffn, count, first, GK2, UK2, GB, UB, pt); prim::block_sync(); if (!ok) return; __shared__ pf_fc1_smem<trellis::runtime_words> sm;
 
@@ -673,14 +694,7 @@ PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_K_TAG, PF_PMUL_SFX)), PF_ONLY_K2, PF_
 #endif
 // Fused gate+up+SwiGLU for generic integer-bit trellis codebooks.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_FN(pf_fc1_gen)(PF_FC1_ARGS) {
-    (void)rows; PF_FC1_PROLOGUE(gk2, uk2, gbook, ubook)
-    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
-    #define PF_GB(B) pf_fc1_bits<B>(pt.xslot, gate_w, pt.g_mat, hidden, ffn, pt.c, 0u, pt.g_ek, pt.active_ti, tid, j, lane, sm, ag)
-    #define PF_UB(B) pf_fc1_bits<B>(pt.xslot, up_w, pt.u_mat, hidden, ffn, pt.c, 1u, pt.u_ek, pt.active_ti, tid, j, lane, sm, au)
-    PF_W4_BOOKS(gbook, PF_GB); prim::block_sync(); PF_W4_BOOKS(ubook, PF_UB);
-    #undef PF_UB
-    #undef PF_GB
-    pf_fc1_epilogue(ag, au, gate_sv, up_sv, down_su, down_pre, pt, pt.c, ffn, flags, up_cap, gate_cap, tid, j, lane, sm);
+    (void)rows; PF_FC1_PROLOGUE(gk2, uk2, gbook, ubook) pf_fc1_mixed<false>(PF_PR_A, gbook, ubook);
 }
 #endif
 #elif !PF_MX8
@@ -696,15 +710,7 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void pf_fc1_k2(P
 #if defined(PF_K2_BOOK)
     (void)gbook; (void)ubook; pf_fc1_same_book<PF_K2_BOOK, true>(PF_PR_A);
 #else
-    u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u; float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
-    #define PF_H(B, W, M, S, K, A) pf_fc1_k2b<B>(pt.xslot, W, M, hidden, ffn, pt.c, S, K, pt.active_ti, tid, j, lane, sm, A)
-    #define PF_B(B, W, M, S, K, A) pf_fc1_bits<B>(pt.xslot, W, M, hidden, ffn, pt.c, S, K, pt.active_ti, tid, j, lane, sm, A)
-    #define PF_RUN(BK, W, M, S, K, A) if ((BK) == trellis::BOOK_PMUL1X_F16) PF_H(trellis::BOOK_PMUL1X_F16, W, M, S, K, A); else if ((BK) == trellis::BOOK_PMCGX) PF_H(trellis::BOOK_PMCGX, W, M, S, K, A); else if ((BK) == trellis::BOOK_PMUL1X) PF_H(trellis::BOOK_PMUL1X, W, M, S, K, A); else if ((BK) == trellis::BOOK_MUL1) PF_B(trellis::BOOK_MUL1, W, M, S, K, A); else if ((BK) == trellis::BOOK_Q7X) PF_B(trellis::BOOK_Q7X, W, M, S, K, A); else PF_B(trellis::BOOK_MCG, W, M, S, K, A)
-    PF_RUN(gbook, gate_w, pt.g_mat, 0u, pt.g_ek, ag); prim::block_sync(); PF_RUN(ubook, up_w, pt.u_mat, 1u, pt.u_ek, au);
-    #undef PF_RUN
-    #undef PF_B
-    #undef PF_H
-    pf_fc1_epilogue(ag, au, gate_sv, up_sv, down_su, down_pre, pt, pt.c, ffn, flags, up_cap, gate_cap, tid, j, lane, sm);
+    pf_fc1_mixed<true>(PF_PR_A, gbook, ubook);
 #endif
 }
 #endif
