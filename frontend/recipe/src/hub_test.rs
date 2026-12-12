@@ -315,6 +315,16 @@ fn check_safe_manifest() {
         exlr8_files(&unified, 3, None, &Manifest::default()),
         [v, d0, mf]
     );
+
+    // PLE overrides fetch only the selected sharded option.
+    let (p0, ps0) = (
+        "ple/ple-00001-of-00006.safetensors",
+        "ple/small/ple-00001-of-00003.safetensors",
+    );
+    let pr = owned(&[v, p0, ps0, mf]);
+    let sm = Manifest::parse(r#"{"ple":"small","layers":{}}"#).unwrap();
+    assert_eq!(exlr8_files(&pr, 3, Some("qh248"), &sm), [v, ps0, mf]);
+    assert_eq!(exlr8_files(&pr, 3, None, &Manifest::default()), [v, p0, mf]);
 }
 
 fn check_sole_manifest() {

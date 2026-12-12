@@ -1,5 +1,6 @@
 use crate::dense::{
-    Widths, is_layer_shard, plan, selected_files, spans, subtract, validate_overrides,
+    Widths, is_layer_shard, plan, selected_files, selected_ple, spans, subtract,
+    validate_overrides, validate_ple,
 };
 use tessera_checkpoint::exlr8::Manifest;
 
@@ -44,18 +45,12 @@ fn subtract_leaves_gaps() {
 #[test]
 fn dense_override_selection() {
     let f = |s| format!("dense/{s}.safetensors");
-    let names = [
-        "exlr8-vocab",
-        "vision-bf16",
-        "exlr8-dense-000",
-        "exlr8-dense-001",
-        "mxfp8/exlr8-dense-000",
-        "mxfp8/exlr8-dense-001",
-        "bf16_l0/exlr8-dense-000",
-        "bf16/exlr8-dense-000",
-        "nested/deep/exlr8-dense-000",
-    ]
-    .map(f);
+    let names: Vec<_> = "exlr8-vocab vision-bf16 exlr8-dense-000 exlr8-dense-001 \
+        mxfp8/exlr8-dense-000 mxfp8/exlr8-dense-001 bf16_l0/exlr8-dense-000 \
+        bf16/exlr8-dense-000 nested/deep/exlr8-dense-000"
+        .split_whitespace()
+        .map(f)
+        .collect();
     assert!(is_layer_shard(&names[2]) && is_layer_shard(&names[4]));
     assert!(!is_layer_shard(&names[0]) && !is_layer_shard(&names[8]));
     let pick = |ov: &[String]| {
@@ -72,4 +67,42 @@ fn dense_override_selection() {
     );
     let miss = Manifest::parse(r#"{"dense":["none"],"layers":{}}"#).unwrap();
     assert!(validate_overrides(&names, miss.dense_overrides()).is_err());
+}
+
+#[test]
+fn ple_override_selection() {
+    let f = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let names = f(
+        "ple/p-1.safetensors ple/p-2.safetensors ple/small/s-1.safetensors \
+        ple/small/s-2.safetensors ple/empty/note.json ple/nested/deep/x.safetensors \
+        ple/nf4/n-1.safetensors ple/hot_bin/L1.bin ple/opt1/a.safetensors ple/opt2/b.safetensors",
+    );
+    fn pick<'a>(list: &'a [String], ov: &[String]) -> Vec<&'a str> {
+        let mut v: Vec<_> = selected_ple(list, ov).into_iter().collect();
+        v.sort();
+        v
+    }
+    let ov = |j: &str| Manifest::parse(j).unwrap().ple_overrides().to_vec();
+    let s = ov(r#"{"ple":"small"}"#);
+    assert_eq!(pick(&names, &[]), [&names[0], &names[1]]);
+    for (o, want) in [
+        (s.clone(), [&names[2], &names[3]]),
+        (ov(r#"{"ple":["small"]}"#), [&names[2], &names[3]]),
+        (ov(r#"{"ple":["nf4","hot_bin"]}"#), [&names[7], &names[6]]),
+        (ov(r#"{"ple":["opt1","opt2"]}"#), [&names[8], &names[9]]),
+    ] {
+        validate_ple(&names, &o).unwrap();
+        assert_eq!(pick(&names, &o), want);
+    }
+    for b in [r#"{"ple":"none"}"#, r#"{"ple":"empty"}"#] {
+        assert!(validate_ple(&names, &ov(b)).is_err());
+    }
+    for b in ["123", r#"["../x"]"#, r#"["a","a"]"#] {
+        assert!(
+            Manifest::parse(&format!(r#"{{"ple":{b}}}"#)).is_err(),
+            "{b}"
+        );
+    }
+    let leg = f("ple/L1.bin ple/L1.json ple/L2.bin ple/small/L1.bin");
+    assert_eq!(pick(&leg, &s), [&leg[1], &leg[2], &leg[3]]);
 }
