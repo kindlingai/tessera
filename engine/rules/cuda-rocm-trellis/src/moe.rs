@@ -1,7 +1,7 @@
 //! CUDA picked trellis matmul for MoE experts.
 
+use super::chain::{CodedChain, MixSite, match_mix, walk_chain};
 use super::mma::is_k2_spec;
-use super::moe_decode::{CodedChain, MixSite, match_mix, walk_chain};
 use super::moe_split::{
     DecodeKnobs, apply_decode_trip, book_k_entry, pre_entry_row, propose_split, single_book_only,
 };

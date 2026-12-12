@@ -1,5 +1,6 @@
 use super::prep_fuse::resolve_tile;
 use super::{cuda_pre_ks, dtr_ks, dtr_tile, moe, plan_target, tune::PickedTune};
+use crate::{prefill_source, trellis_source};
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::kept::Dense;
 use tessera_lower::{Knobs, Pins, Tree};
@@ -272,4 +273,41 @@ fn scoped_trellis_knobs() {
         resolve_tile(&s121_off, "trellis_turned", 256, 4096),
         Ok(128)
     );
+}
+
+#[test]
+fn trellis_entries() {
+    for entry in [
+        "dtr_prep(",
+        "DTR_PRE_DEF(dtr_pre_k4_t4,",
+        "DTR_PRE_DEF(dtr_pre_k4_t4s,",
+        "DTR_PRE_DEF(dtr_pre_k4_t4r,",
+        "DTR_PRE_DEF(dtr_pre_k4_t8,",
+        "DTR_PRE_DEF(dtr_pre_k4_t8s,",
+        "DTR_PRE_DEF(dtr_pre_k4_t8r,",
+        "DTR_PRE_DEF(dtr_pre_k4_t16,",
+        "DTR_PRE_DEF(dtr_pre_k4_t16s,",
+        "DTR_PRE_DEF(dtr_pre_k4_t16r,",
+        "dtr_reduce_epi(",
+        "PTR_M1(k2, 4u)",
+        "PTR_M1(k3, 6u)",
+        "PTR_M1(k4, 8u)",
+    ] {
+        assert!(prefill_source().contains(entry), "missing {entry}");
+    }
+    for entry in [
+        "DTR_K4_PAIR(dtr_k4_pmcgx_t1,",
+        "DTR_K4_PAIR(dtr_k4_t4,",
+        "DTR_K4_PAIR(dtr_k4_mul1_t1,",
+        "DTR_K4_PAIR(dtr_k4_mul1_t4,",
+        "DTR_GEN_DEF(dtr_gen4,",
+        "PTR_PMCGX_DEF(ptr_k3_pmcgx_t,",
+        "PTR_PMCGX_DEF(ptr_k4_pmcgx_t,",
+        "PTR_BOOK_DEF(ptr_k2_mul1_t,",
+        "PTR_BOOK_DEF(ptr_k4_mul1_t,",
+        "ptr_pmcgx_t(",
+        "ptr_gen(",
+    ] {
+        assert!(trellis_source().contains(entry), "missing {entry}");
+    }
 }
