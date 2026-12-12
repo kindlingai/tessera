@@ -90,7 +90,7 @@ static inline void tm_a8_body(
     device const float *xs =
         (device const float *)(xq + ulong((m + TM_TX_ROWS - 1u) / TM_TX_ROWS * TM_TX_ROWS) * k);
     TmWordMap wm = tm_word_map<K2, TM_BOOK_PMUL1X_I8>(lane);
-    uint wrt0 = (simd * 32u + cc) * TM_TX_WS + (rr << 1u);
+    uint wrt0 = (simd * 16u + cc) * TM_TX_WS + (rr << 1u);
     uint sh = (K2 == 8u) ? 20u : wm.sh;
     constexpr auto desc = matmul2d_descriptor(
         BM, 128, TM_TX_KC, false, true, false,
@@ -98,8 +98,8 @@ static inline void tm_a8_body(
     constexpr auto desc_mul = matmul2d_descriptor(
         BM, 128, TM_TX_KC, false, true, false,
         matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<4>> op;
-    matmul2d<desc_mul, execution_simdgroups<4>> op0;
+    matmul2d<desc, execution_simdgroups<8>> op;
+    matmul2d<desc_mul, execution_simdgroups<8>> op0;
     auto acc = op.template get_destination_cooperative_tensor<TmA8Dev, TmA8Group, int>();
     auto sum = tm_a8_sums<BLOCKED>(op);
     #pragma unroll
