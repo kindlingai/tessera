@@ -7,12 +7,17 @@ using namespace tessera;
 #ifndef PF_DOWN_SWIZZLE
 #define PF_DOWN_SWIZZLE 0u
 #endif
-namespace { constexpr u32 PF_THREADS = 256u, PF_ORDER = 1u << 6u, PF_OUT_BF16 = 1u << 7u, PF_FCAST = 1u << 8u, PF_ZERO_PHASE = 1u << 24u; }
+#ifndef PF_THREADS
+#define PF_THREADS 256u
+#endif
+namespace { constexpr u32 PF_WARPS = PF_THREADS >> 5u, PF_ORDER = 1u << 6u, PF_OUT_BF16 = 1u << 7u, PF_FCAST = 1u << 8u, PF_F16_PICK = 1u << 9u, PF_BF16_DIRECT = 1u << 10u, PF_ZERO_PHASE = 1u << 24u; }
 struct pf_order { float* pick; u32* done; u32 rows, k_top; };
 
 static __device__ __forceinline__ bool pf_down_zero(float* out, u32 rows, u32 k_top, u32 n, u32 flags) {
     if ((flags & PF_ZERO_PHASE) == 0u) return false;
-    u64 idx = u64(blockIdx.x) * 256ull + threadIdx.x, n_v4 = (u64(rows / k_top) * n) >> 2u;
+    u64 elems = u64(rows / k_top) * n;
+    u64 idx = u64(blockIdx.x) * u64(PF_THREADS) + threadIdx.x;
+    u64 n_v4 = ((flags & PF_BF16_DIRECT) != 0u) ? (elems >> 3u) : (elems >> 2u);
     if (idx < n_v4) trellis::store_cs_v4(reinterpret_cast<uint4*>(out) + idx, make_uint4(0u, 0u, 0u, 0u));
     return true;
 }
@@ -57,7 +62,7 @@ static __device__ __forceinline__ void pf_order_finish(
     u32 done = ntok, j = tid >> 5u, lane = tid & 31u, c = lane << 2u;
     if (done == 0u) return;
     const float* base = o.pick + u64(ob) * o.rows * 128u;
-    for (u32 i = j; i < done; i += 8u) {
+    for (u32 i = j; i < done; i += PF_WARPS) {
         u32 m = toks[i]; float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
         for (u32 s = 0u; s < o.k_top; s++) {
             float4 v = __ldcg(reinterpret_cast<const float4*>(base + u64(m * o.k_top + s) * 128u + c));
@@ -96,13 +101,15 @@ static __device__ __forceinline__ u32 pf_add_rel(u32* p, u32 v) {
 #endif
 }
 // First CTA per output block zeroes its L2 scratch slice.
-static __device__ __forceinline__ void pf_cast_init(const pf_order& o, u32 ob, u32 n, bool& mine) {
+static __device__ __forceinline__ void pf_cast_init(const pf_order& o, u32 ob, u32 n, bool f16_pick, bool& mine) {
     u32* flag = o.done + (n >> 7u) + ob;
     if (threadIdx.x == 0u) mine = (pf_ld_acq(flag) != 2u) && (atomicCAS(flag, 0u, 1u) == 0u);
     prim::block_sync();
     if (!mine) return;
-    u32 tokens = o.rows / o.k_top, n_v4 = tokens * 32u;
-    float* base = o.pick + u64(ob) * tokens * 128u;
+    u32 tokens = o.rows / o.k_top, n_v4 = tokens * (f16_pick ? 16u : 32u);
+    float* base = f16_pick
+        ? reinterpret_cast<float*>(reinterpret_cast<u16*>(o.pick) + u64(ob) * tokens * 128u)
+        : (o.pick + u64(ob) * tokens * 128u);
     for (u32 i = threadIdx.x; i < n_v4; i += PF_THREADS)
         pf_order_st(base + (i << 2u), make_float4(0.f, 0.f, 0.f, 0.f));
     __threadfence();
@@ -130,14 +137,14 @@ static __device__ __forceinline__ void pf_cast_empty(float* out, u32 n, u32 rows
     u32 ob0 = dual ? (blockIdx.x << 1u) : blockIdx.x, lim = min(n_ob, ob0 + (dual ? 2u : 1u));
     u32 tokens = rows / k_top, j = threadIdx.x >> 5u, c = (threadIdx.x & 31u) << 2u;
     for (u32 ob = ob0; ob < lim; ob++)
-        for (u32 m = j; m < tokens; m += 8u) {
+        for (u32 m = j; m < tokens; m += PF_WARPS) {
             if (out_bf16) *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(out) + u64(m) * n + (ob << 7u) + c) = make_uint2(0u, 0u);
             else *reinterpret_cast<float4*>(out + u64(m) * n + (ob << 7u) + c) = make_float4(0.f, 0.f, 0.f, 0.f);
         }
 }
-// Flushes finished f32 scratch slice and discards L2.
+// Flushes finished f32 or f16 scratch slice and discards L2.
 static __device__ __forceinline__ void pf_cast_finish(
-    const pf_order& o, u32 ob, u32 num_t, float* out, u32 n, bool out_bf16, bool& last) {
+    const pf_order& o, u32 ob, u32 num_t, float* out, u32 n, bool out_bf16, bool f16_pick, bool& last) {
     u32 tid = threadIdx.x;
     prim::block_sync();
     if (tid == 0u) last = (pf_add_rel(o.done + ob, 1u) == num_t - 1u);
@@ -151,22 +158,45 @@ static __device__ __forceinline__ void pf_cast_finish(
     __threadfence();
 #endif
     u32 tokens = o.rows / o.k_top, j = tid >> 5u, lane = tid & 31u, c = lane << 2u;
-    const float* base = o.pick + u64(ob) * tokens * 128u;
-    for (u32 m = j; m < tokens; m += 8u) {
-        float4 v = __ldcg(reinterpret_cast<const float4*>(base + u64(m) * 128u + c));
-        if (out_bf16) {
-            u16* dst = reinterpret_cast<u16*>(out) + u64(m) * n + (ob << 7u) + c;
-            u32 p0 = prim::to_bf16x2(v.x, v.y), p1 = prim::to_bf16x2(v.z, v.w);
-            asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(dst), "r"(p0), "r"(p1) : "memory");
-        } else {
-            float* dst = out + u64(m) * n + (ob << 7u) + c;
-            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-        }
-        __syncwarp();
+    if (f16_pick) {
+        const u16* base = reinterpret_cast<const u16*>(o.pick) + u64(ob) * tokens * 128u;
+        for (u32 m = j; m < tokens; m += PF_WARPS) {
+            uint2 h = __ldcg(reinterpret_cast<const uint2*>(base + u64(m) * 128u + c));
+            float4 v = make_float4(
+                prim::from_fp16(u16(h.x)), prim::from_fp16(u16(h.x >> 16u)),
+                prim::from_fp16(u16(h.y)), prim::from_fp16(u16(h.y >> 16u)));
+            if (out_bf16) {
+                u16* dst = reinterpret_cast<u16*>(out) + u64(m) * n + (ob << 7u) + c;
+                u32 p0 = prim::to_bf16x2(v.x, v.y), p1 = prim::to_bf16x2(v.z, v.w);
+                asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(dst), "r"(p0), "r"(p1) : "memory");
+            } else {
+                float* dst = out + u64(m) * n + (ob << 7u) + c;
+                asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+            }
+            __syncwarp();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        if ((lane & 7u) == 0u)
-            asm volatile("discard.global.L2 [%0], 128;" :: "l"(base + u64(m) * 128u + c) : "memory");
+            if ((lane & 15u) == 0u)
+                asm volatile("discard.global.L2 [%0], 128;" :: "l"(base + u64(m) * 128u + c) : "memory");
 #endif
+        }
+    } else {
+        const float* base = o.pick + u64(ob) * tokens * 128u;
+        for (u32 m = j; m < tokens; m += PF_WARPS) {
+            float4 v = __ldcg(reinterpret_cast<const float4*>(base + u64(m) * 128u + c));
+            if (out_bf16) {
+                u16* dst = reinterpret_cast<u16*>(out) + u64(m) * n + (ob << 7u) + c;
+                u32 p0 = prim::to_bf16x2(v.x, v.y), p1 = prim::to_bf16x2(v.z, v.w);
+                asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(dst), "r"(p0), "r"(p1) : "memory");
+            } else {
+                float* dst = out + u64(m) * n + (ob << 7u) + c;
+                asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+            }
+            __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if ((lane & 7u) == 0u)
+                asm volatile("discard.global.L2 [%0], 128;" :: "l"(base + u64(m) * 128u + c) : "memory");
+#endif
+        }
     }
     prim::block_sync();
     if (tid == 0u) { o.done[ob] = 0u; o.done[(n >> 7u) + ob] = 0u; }
