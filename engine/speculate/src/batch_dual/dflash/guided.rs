@@ -7,7 +7,7 @@ use crate::batch_spec::guided::{
     guided_slots, long_queue_rows, run_guided_target, settle_guided_anchor,
 };
 use crate::batch_spec::{ActiveSeq, KeepRule};
-use crate::spec_len::SkipEvent;
+use crate::spec_len::{SkipEvent, SpecStats};
 use crate::spec_loop::span;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
@@ -179,6 +179,9 @@ impl<'a> Round<'a, DFlash<'a>> {
         )?;
         self.draft.drafter.note_stage(item.d.skip.take_stats());
         let Some((d_old, use_pending)) = staged else {
+            if fits && avail > 0 && crate::is_lead(&*self.core.target) {
+                SpecStats::record_skip();
+            }
             item.seq.drafts.clear();
             item.d.last_lp = None;
             return Ok(None);
@@ -342,6 +345,9 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.core.target.commit_rows(&keep)?;
         }
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if any_spec && crate::is_lead(&*self.core.target) {
+            SpecStats::record_verify_ms(verify_ms);
+        }
         self.end_round(RoundEnd {
             rows: batch.rows.len(),
             started: t0,

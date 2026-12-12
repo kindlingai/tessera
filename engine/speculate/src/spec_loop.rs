@@ -89,7 +89,7 @@ macro_rules! spec_entry {
                 }
                 let _guard = tessera_engine_settings::metrics::enter_request(
                     $req.request.tokens.len(),
-                    $this.target.rank().is_none_or(|r| r == 0),
+                    $crate::is_lead($this.target),
                 );
                 let ($target, $emit) = (&mut *$this.target, emit);
                 let stats = $body;
@@ -184,6 +184,47 @@ impl<'a> DFlashCtx<'a> {
         };
         st.taps.finish_flush(dr.runner_mut(), d_start);
         Ok((out, flushed))
+    }
+
+    fn prepare_step(
+        &mut self,
+        t: &dyn Hooks,
+        st: &mut DFlashSuffix,
+        (fits, rem, room): (bool, usize, usize),
+        (gkey_none, allow): (bool, bool),
+    ) -> Result<Option<usize>, Error> {
+        let [_, tap_w, ..] = self.dims;
+        let dr = &mut *self.dr;
+        let max_k = if gkey_none {
+            dr.max_draft_k(false).min(st.state.spec.max_k())
+        } else {
+            dr.draft_k()
+        };
+        let avail = max_k.min(room);
+        let ready = st
+            .state
+            .prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
+        dr.note_stage(st.state.taps.take_stats());
+        if ready.is_none() || !allow {
+            if ready.is_none() && fits && rem > 1 && avail > 0 && crate::is_lead(t) {
+                SpecStats::record_skip();
+            }
+            dr.drain_overlap()?;
+            dr.ttt.clear_cached([0]);
+            self.last_anchor = None;
+            return Ok(None);
+        }
+        Ok(Some(avail))
+    }
+
+    fn note_draft(&self, t: &dyn Hooks, st: &mut DFlashSuffix, t0: Instant, flushed: usize) {
+        let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if crate::is_lead(t) {
+            SpecStats::record_draft_ms(draft_ms);
+        }
+        if flushed <= self.dims[0] {
+            self.timing.observe_draft(&mut st.state.spec, draft_ms);
+        }
     }
 }
 
@@ -306,22 +347,11 @@ impl SoloDraft for DFlashCtx<'_> {
             self.last_anchor = None;
             return Ok(bypassed);
         }
-        let max_k = if gkey.is_none() {
-            dr.max_draft_k(false).min(st.state.spec.max_k())
-        } else {
-            dr.draft_k()
-        };
-        let avail = max_k.min(room);
-        let ready = st
-            .state
-            .prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
-        dr.note_stage(st.state.taps.take_stats());
-        if ready.is_none() {
-            dr.drain_overlap()?;
-            dr.ttt.clear_cached([0]);
-            self.last_anchor = None;
+        let Some(avail) = self.prepare_step(t, st, (fits, rem, room), (gkey.is_none(), true))?
+        else {
             return Ok(None);
-        }
+        };
+        let dr = &mut *self.dr;
         let t0 = Instant::now();
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
             (dr.run_cached_query(0, anchor, d_start, w)?, 0)
@@ -337,13 +367,10 @@ impl SoloDraft for DFlashCtx<'_> {
             let tree = dr.beam_expand(0, d_start, anchor, &drafts, lp.as_deref(), &top1, avail)?;
             (drafts, lp) = (tree.best_linear, tree.best_lps);
         }
-        if flushed <= block {
-            self.timing
-                .observe_draft(&mut st.state.spec, t0.elapsed().as_secs_f64() * 1e3);
-        }
+        self.note_draft(t, st, t0, flushed);
         let picked = st.finish_draft(drafts, lp, avail, slim);
         if picked.is_none() {
-            dr.ttt.clear_cached([0]);
+            self.dr.ttt.clear_cached([0]);
             self.last_anchor = None;
         } else {
             self.last_anchor = Some(anchor);
@@ -385,22 +412,12 @@ impl SoloDraft for DFlashCtx<'_> {
             return Ok(DraftProposal::Linear(v));
         }
         let budget = tcfg.budget.min(max_ctx.saturating_sub(start));
-        let max_k = if gkey.is_none() {
-            dr.max_draft_k(false).min(st.state.spec.max_k())
-        } else {
-            dr.draft_k()
-        };
-        let avail = max_k.min(room);
-        let ready = st
-            .state
-            .prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
-        dr.note_stage(st.state.taps.take_stats());
-        if ready.is_none() || budget < 2 {
-            dr.drain_overlap()?;
-            dr.ttt.clear_cached([0]);
-            self.last_anchor = None;
+        let Some(avail) =
+            self.prepare_step(t, st, (fits, rem, room), (gkey.is_none(), budget >= 2))?
+        else {
             return Ok(DraftProposal::None);
-        }
+        };
+        let dr = &mut *self.dr;
         let t0 = Instant::now();
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
             (dr.run_cached_query(0, anchor, d_start, w)?, 0)
@@ -412,11 +429,8 @@ impl SoloDraft for DFlashCtx<'_> {
             self.last_anchor = None;
             return Ok(DraftProposal::None);
         };
-        if flushed <= block {
-            self.timing
-                .observe_draft(&mut st.state.spec, t0.elapsed().as_secs_f64() * 1e3);
-        }
         let depth_n = avail.min(dr.draft_k()).min(tcfg.max_depth);
+        self.note_draft(t, st, t0, flushed);
         let steps: Vec<MarkovStep> = (0..depth_n)
             .map(|d| {
                 let c_row = &cands[d * k..(d + 1) * k];
@@ -445,7 +459,7 @@ impl SoloDraft for DFlashCtx<'_> {
         st.state.last_lp = None;
         st.suffix.reset_round();
         if tree.len() <= 1 {
-            dr.ttt.clear_cached([0]);
+            self.dr.ttt.clear_cached([0]);
             self.last_anchor = None;
             return Ok(DraftProposal::None);
         }

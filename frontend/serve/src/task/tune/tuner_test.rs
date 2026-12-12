@@ -281,38 +281,44 @@ fn measure_streams() {
     assert_eq!(built(json!({"prompt_tokens": 5, "tokens": 1})), ["The q"]);
     let ask = json!({"prompt_tokens": 6, "tokens": 2, "streams": 2, "text": "abcd"});
     assert_eq!(built(ask.clone()), ["abcdab", "cdabcd"]);
+    let p = json!({"prompts": ["hi", "yo"], "tokens": 1});
+    assert_eq!(built(p), ["hi", "yo"]);
     let each = prompts(&MockTokens, &serde_json::from_value(ask).unwrap()).unwrap();
-    let ran = run(each, 2, &MockGenerator::default()).unwrap();
-    let sizes: Vec<_> = ran
-        .iter()
-        .map(|r| (r.prompt_tokens, r.tokens, r.cached))
-        .collect();
-    assert_eq!(sizes, [(6, 2, 3), (6, 2, 3)]);
-    assert!(
-        ran.iter()
-            .all(|r| r.first <= r.last && r.last <= Some(r.seconds))
-    );
-    let slot = slot();
-    let cases = [
-        (json!({"streams": 0}), "`streams` takes 1 to 4"),
-        (json!({"streams": 5}), "`streams` takes 1 to 4"),
-        (json!({"text": ""}), "`text` has no tokens"),
-    ];
-    for (extra, want) in cases {
-        let mut ask = json!({"prompt_tokens": 2, "tokens": 1});
-        ask.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let (status, body) = json(&slot, "/tune/measure", Some(ask));
-        assert_eq!(status, 400, "{body}");
-        assert_eq!(body["error"]["message"], want);
+    let mut spec = tessera_engine::SpecStats::default();
+    spec.record(3, 2);
+    let mock = MockGenerator {
+        spec: Some(spec.clone()),
+        ..Default::default()
+    };
+    let ran = run(each, 2, &mock).unwrap();
+    assert_eq!(ran.len(), 2);
+    for r in &ran {
+        let ok =
+            r.spec.as_ref() == Some(&spec) && (r.prompt_tokens, r.tokens, r.cached) == (6, 2, 3);
+        assert!(ok && r.first <= r.last && r.last <= Some(r.seconds));
+    }
+    let (slot, s) = (slot(), "`streams` takes 1 to 4");
+    for (raw, want) in [
+        (r#"{"prompt_tokens":2,"streams":0}"#, s),
+        (r#"{"prompt_tokens":2,"streams":5}"#, s),
+        (r#"{"prompt_tokens":2,"text":""}"#, "`text` has no tokens"),
+        ("{}", "give `prompt_tokens` or `prompts`"),
+        (r#"{"prompts":[]}"#, "`prompts` takes 1 to 4"),
+        (r#"{"prompts":[""]}"#, "`prompts` entry has no tokens"),
+        (r#"{"prompts":["a"],"text":"b"}"#, "`prompts` conflicts"),
+        (r#"{"prompts":["a"],"streams":9}"#, "`prompts` conflicts"),
+    ] {
+        let mut ask: Value = serde_json::from_str(raw).unwrap();
+        ask["tokens"] = json!(1);
+        let (st, b) = json(&slot, "/tune/measure", Some(ask));
+        let msg = b["error"]["message"].as_str().unwrap_or("");
+        assert!(st == 400 && msg.contains(want), "{st}: {msg}");
     }
     for streams in [8, 65] {
         let ask = json!({"prompt_tokens": 12, "tokens": 1, "streams": streams});
         let each = prompts(&MockTokens, &serde_json::from_value(ask).unwrap()).unwrap();
         let firsts: BTreeSet<u32> = each.iter().map(|p| p[0]).collect();
-        assert_eq!(firsts.len(), streams);
-        assert!(each.iter().all(|p| p.len() == 12));
+        assert!(firsts.len() == streams && each.iter().all(|p| p.len() == 12));
     }
 }
 

@@ -6,6 +6,7 @@ use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
 use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
+use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
 use tessera_speculate_draft::{MtpDrafter, draft_mtp, split_tail_prefill, warm_solo_ple};
@@ -228,6 +229,7 @@ impl SoloDraft for MtpSolo<'_> {
             warm_solo_ple(target, 0, start, anchor, &drafts);
             return Ok(Some(drafts));
         }
+        let t0 = Instant::now();
         let (mut drafts, lp) = draft_mtp(
             target,
             drafter,
@@ -241,6 +243,9 @@ impl SoloDraft for MtpSolo<'_> {
             avail,
             vocab.limit(),
         )?;
+        if crate::is_lead(target) {
+            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+        }
         if suffix.extend(hist, &mut drafts, slim) {
             warm_solo_ple(target, 0, start, anchor, &drafts);
         }

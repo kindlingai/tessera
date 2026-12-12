@@ -369,7 +369,7 @@ pub(crate) fn run_solo<D: SoloDraft>(
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
     let ranked = target.rank().is_some();
-    let lead = target.rank().is_none_or(|r| r == 0);
+    let lead = crate::is_lead(target);
     let mut request = spec_req.request;
     let mut st = LoopState {
         stats: SpecStats::default(),
@@ -550,7 +550,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 let need_taps = remaining > 1;
                 let tr =
                     verify_tree_round(target, tree, start, sampling, &request, &mut st, need_taps)?;
-                if tr.spec_n > 0 && lead && !st.stopped {
+                if lead && !st.stopped && tr.spec_n > 0 {
+                    SpecStats::record_verify_ms(tr.verify_ms);
+                    SpecStats::record_tree_nodes(tree.len().saturating_sub(1));
                     st.stopped = !st.stats.record_emit(tr.spec_n, tr.spec_acc, emit);
                 }
                 for v in [start as u32, tree.len() as u32] {
@@ -691,7 +693,8 @@ pub(crate) fn run_solo<D: SoloDraft>(
             }
             let verify_ms = verify_t0.elapsed().as_secs_f64() * 1e3;
             let (spec_n, spec_acc) = (plan.spec_count(), plan.spec_accepted(accepted));
-            if spec_n > 0 && lead && !st.stopped {
+            if lead && !st.stopped && spec_n > 0 {
+                SpecStats::record_verify_ms(verify_ms);
                 let (drafter_counts, suffix_counts) = drafter.split_spec(&state, spec_n, spec_acc);
                 SpecStats::record_source_metrics(drafter_counts, suffix_counts);
                 st.stopped = !st.stats.record_emit(spec_n, spec_acc, emit);
