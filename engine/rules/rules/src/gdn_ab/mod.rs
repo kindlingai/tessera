@@ -11,7 +11,7 @@ use tessera_lower::{
 
 const SRC: &str = include_str!("gdn_ab.cu");
 const MAX_N: usize = 256;
-const MAX_ROWS: usize = 8;
+const MAX_ROWS: usize = 16;
 
 tessera_device::device_module!(
     gdn_ab_text,
