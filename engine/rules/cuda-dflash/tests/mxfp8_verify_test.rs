@@ -1,6 +1,8 @@
 //! Lowering, bounds, knob scope, and CUDA parity tests for `cuda_mxfp8_verify`.
 
-use tessera_cuda_dflash::mxfp8_verify::{MAX_K, MAX_M, MAX_N, MIN_M, SRC, check_bounds as cb};
+use tessera_cuda_dflash::mxfp8_verify::{
+    MAX_K, MAX_M, MAX_N, MIN_M, SRC, SWIGLU_SRC, check_bounds as cb,
+};
 use tessera_device::Backend;
 use tessera_gpukit::backend::{Backend as Gpu, picked};
 use tessera_graph::{DType, Dim, DimName::Rows, Graph, PathSeg, TensorType};
@@ -158,5 +160,100 @@ fn verify_parity() {
         let d2: f32 = want.iter().zip(&got).map(|(x, y)| (x - y) * (x - y)).sum();
         let w2: f32 = want.iter().map(|x| x * x).sum();
         assert!(cosine_f32(&want, &got) >= 0.994 && (d2 / w2.max(1e-12)).sqrt() <= 0.10);
+    }
+}
+
+#[test]
+fn swiglu_verify_parity() {
+    use tessera_trace::Act;
+    assert_eq!(
+        tessera_registry::module::bare_bounds(SWIGLU_SRC, Backend::Cuda),
+        0
+    );
+    let mx8 = named("mxfp8").unwrap();
+    let mut rng = Noise(0x5357_4947);
+    let cases = [
+        (16u64, 512u64, 2048u64, true, false),
+        (8, 512, 2048, false, true),
+        (5, 64, 576, true, true),
+    ];
+    for (m, n, k, bf16_io, swap) in cases {
+        let mk_g = |dt| {
+            let md = Model::new(vec![Dim::bounded(Rows, 64)]);
+            let wt = TensorType::new(vec![n.into(), k.into()], dt);
+            let wg = Linear::of(md.weight(&[PathSeg::Field("gate".into())], wt.clone()));
+            let wu = Linear::of(md.weight(&[PathSeg::Field("up".into())], wt));
+            let pt = Port {
+                role: Logits,
+                ty: TensorType::new(vec![Rows.into(), k.into()], dt),
+            };
+            let [x] = md.entry(Forward, [pt]);
+            let g_act = x.matmul(&wg).act(Act::Silu);
+            let up = x.matmul(&wu);
+            let y = if swap { up.mul(&g_act) } else { g_act.mul(&up) };
+            md.finish([(Logits, &y)])
+        };
+        let dt = [DType::F32, DType::Bf16][usize::from(bf16_io)];
+        let g = mk_g(dt);
+        let act = if bf16_io { BF16_FORM } else { F32_FORM };
+        let pins = Pins::all(act).pin("gate", mx8).pin("up", mx8);
+        let d120 = dev_p("sm_120", 188, 1792e9, true, bf16_io, Compute::Bf16).pinned(pins.clone());
+        let pl = lower(&g, 0, &[(Rows, m)], &d120).unwrap();
+        assert_eq!(
+            pl.steps.len(),
+            1,
+            "steps: {:?}",
+            pl.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
+        );
+        assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify_swiglu");
+        let _ = pl.steps[0].kernel.source();
+        let cu = runs().into_iter().find(|s| s.gpu() == Some(Gpu::Cuda));
+        let Some(set) = cu.filter(|_| picked() == Some(Gpu::Cuda)) else {
+            continue;
+        };
+        let d0 = Device::guess(&set);
+        let rt0 = open(lo(64, 64, 5, true, 0, &d0), &set).unwrap();
+        if rt0.platform().mxfp8_tile().is_none() {
+            continue;
+        }
+        let dev = d0.pinned(pins).with_compute(Compute::Bf16);
+        let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify_swiglu");
+        let mut mk = |r: u64, c: u64, f: &dyn Load, scale: f32| {
+            let v: Vec<f32> = (0..(r * c) as usize).map(|_| rng.draw() * scale).collect();
+            Tensor::f32(vec![r as usize, c as usize], f.roundtrip(&v))
+        };
+        let w_g = mk(n, k, mx8, 0.25);
+        let w_u = mk(n, k, mx8, 0.25);
+        let x_f32 = mk(m, k, act, 0.5);
+        let x_t = if bf16_io {
+            Tensor::from_bytes(
+                vec![m as usize, k as usize],
+                DType::Bf16,
+                &BF16_FORM.pack(x_f32.floats().unwrap()),
+            )
+        } else {
+            x_f32.clone()
+        };
+        let want = run(
+            &mk_g(DType::F32),
+            &[w_g.clone(), w_u.clone()],
+            0,
+            std::slice::from_ref(&x_f32),
+        )
+        .unwrap();
+        let mut rt = open(pl, &set).unwrap();
+        rt.load(0, w_g.view()).unwrap();
+        rt.load(1, w_u.view()).unwrap();
+        let got = rt.run(&[x_t.view()]).unwrap()[0].view().to_f32().unwrap();
+        let wv = want[0].view().to_f32().unwrap();
+        let d2: f32 = wv.iter().zip(&got).map(|(a, b)| (a - b) * (a - b)).sum();
+        let w2: f32 = wv.iter().map(|a| a * a).sum();
+        let cos = cosine_f32(&wv, &got);
+        let rel = (d2 / w2.max(1e-12)).sqrt();
+        assert!(
+            cos >= 0.994 && rel <= 0.10,
+            "swiglu m={m} n={n} k={k} bf16={bf16_io} swap={swap}: cos={cos:.6} rel={rel:.4}"
+        );
     }
 }
