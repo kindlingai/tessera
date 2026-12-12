@@ -119,6 +119,7 @@ fn metal_trellis_matches_cpu() {
         ("trellis_k4_pmul1x_f16", 8, 0, &[1, 8, 40, 64]),
         ("trellis_k1p5_pmul1x_f16", 3, 1, &[1, 4, 24, 64]),
         ("trellis_k2p5_pmcgx", 5, 1, &[1, 4, 24, 64]),
+        ("trellis_k2p5_pmul1x_f16", 5, 2, &[1, 5, 12, 40, 80]),
         ("trellis_k4p5_pmul1x_f16", 9, 1, &[1, 3, 8, 24, 64, 80]),
         ("trellis_k4_pmcgx", 8, 3, &[1, 4, 12, 40]),
         ("trellis_k4_pmcgx", 8, 5, &[1, 4, 12, 40]),
@@ -206,7 +207,8 @@ fn dense_takes_tensor_ops() {
         (true, "trellis_k2_mul1", "tm_densetx_mul1"),
         (true, "trellis_k4_pmul1x", "tm_densetx_pmul1x"),
         (true, "trellis_k3_pmul1x_f16", "tm_densetx_pmul1xf16"),
-        (false, "trellis_k4", "tm_k4_pf64"),
+        (false, "trellis_k4", "tm_mcg_k4_pf64"),
+        (false, "trellis_k2p5_pmul1x_f16", "tm_pmul1xf16_k2p5_pf64"),
     ] {
         let mut d = Device::guess(&host()).on(if tx { m5_max() } else { m4_pro(false) });
         d = d

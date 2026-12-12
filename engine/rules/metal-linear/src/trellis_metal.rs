@@ -110,67 +110,52 @@ fn tile_rows(m: usize, n: usize, mid_rows: usize, pf32_max_rows: usize) -> usize
     }
 }
 
-macro_rules! k3 {
-    ($p:literal, $s:literal) => {
+macro_rules! dense_set {
+    ($b:literal, $k:literal) => {
         [
-            concat!("tm_", $p, "k2_", $s),
-            concat!("tm_", $p, "k3_", $s),
-            concat!("tm_", $p, "k4_", $s),
+            concat!("tm_", $b, "_", $k, "_d1"),
+            concat!("tm_", $b, "_", $k, "_d2"),
+            concat!("tm_", $b, "_", $k, "_d3"),
+            concat!("tm_", $b, "_", $k, "_d4"),
+            concat!("tm_", $b, "_", $k, "_d5"),
+            concat!("tm_", $b, "_", $k, "_d6"),
+            concat!("tm_", $b, "_", $k, "_d7"),
+            concat!("tm_", $b, "_", $k, "_d8"),
+            concat!("tm_", $b, "_", $k, "_pf16"),
+            concat!("tm_", $b, "_", $k, "_pf32"),
+            concat!("tm_", $b, "_", $k, "_pf64"),
         ]
     };
 }
-macro_rules! dense_d {
-    ($p:literal, $($s:literal),+) => { [$(k3!($p, $s)),+] };
-}
-macro_rules! dense_pf {
-    ($s:literal) => {
-        [k3!("", $s), k3!("mul1_", $s), k3!("pmcgx_", $s)]
+macro_rules! dense_sets {
+    ($(($book:literal, $b:literal: $($k2:literal $k:literal),+)),+ $(,)?) => {
+        &[$($(($book, $k2, dense_set!($b, $k))),+),+]
     };
 }
-const DENSE_D: [[[&str; 3]; 8]; 3] = [
-    [
-        k3!("", "d1"),
-        k3!("mcg_", "d2"),
-        k3!("mcg_", "d3"),
-        k3!("mcg_", "d4"),
-        k3!("mcg_", "d5"),
-        k3!("mcg_", "d6"),
-        k3!("mcg_", "d7"),
-        k3!("mcg_", "d8"),
-    ],
-    dense_d!("mul1_", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"),
-    dense_d!("pmcgx_", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"),
+/// Compile-time entries as `(book, k2, [d1..d8, pf16, pf32, pf64])`.
+const DENSE: &[(u32, u32, [&str; 11])] = dense_sets![
+    (0, "mcg": 4 "k2", 6 "k3", 8 "k4"),
+    (1, "mul1": 4 "k2", 6 "k3", 8 "k4"),
+    (2, "pmcgx": 4 "k2", 6 "k3", 8 "k4"),
+    (3, "pmul1xf16": 4 "k2", 5 "k2p5", 6 "k3", 8 "k4"),
 ];
-const DENSE_D_GEN: [&str; 8] = [
-    "tm_gen_d1",
-    "tm_gen_d2",
-    "tm_gen_d3",
-    "tm_gen_d4",
-    "tm_gen_d5",
-    "tm_gen_d6",
-    "tm_gen_d7",
-    "tm_gen_d8",
-];
-const DENSE_PF: [[[&str; 3]; 3]; 3] = [dense_pf!("pf16"), dense_pf!("pf32"), dense_pf!("pf64")];
+const DENSE_GEN: [&str; 11] = dense_set!("gen", "any");
 
 fn entry(t: &TrellisMetal) -> &'static str {
     let [m, n, _] = t.shape;
-    let ki = matches!(t.bits, 4 | 6 | 8).then(|| (t.bits / 2 - 2) as usize);
-    if m <= 8 {
-        if let Some(k) = ki.filter(|_| t.book <= 2) {
-            return DENSE_D[t.book as usize][m - 1][k];
+    let tier = if m <= 8 {
+        m - 1
+    } else {
+        match tile_rows(m, n, t.mid_rows, t.pf32_max_rows) {
+            16 => 8,
+            32 => 9,
+            _ => 10,
         }
-        return DENSE_D_GEN[m - 1];
-    }
-    let tier = match tile_rows(m, n, t.mid_rows, t.pf32_max_rows) {
-        16 => 0,
-        32 => 1,
-        _ => 2,
     };
-    match ki {
-        Some(k) if t.book <= 2 => DENSE_PF[tier][t.book as usize][k],
-        _ => ["tm_gen_pf16", "tm_gen_pf32", "tm_gen_pf64"][tier],
-    }
+    let set = DENSE
+        .iter()
+        .find(|&&(book, k2, _)| book == t.book && k2 == t.bits);
+    set.map_or(DENSE_GEN, |s| s.2)[tier]
 }
 
 fn smem_bytes(m: usize, n: usize, book: u32, mid_rows: usize, pf32_max_rows: usize) -> usize {
