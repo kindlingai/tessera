@@ -24,7 +24,7 @@ tessera_lower::knob_table! {
     stream = 1, rows 256..=u64::MAX, chip "sm_121";
 }
 
-fn bf16_mask(flags: &[bool]) -> u8 {
+pub(crate) fn bf16_mask(flags: &[bool]) -> u8 {
     flags
         .iter()
         .enumerate()
@@ -503,7 +503,24 @@ fn peel_post(tree: &Tree, post: T, rows: usize) -> Option<(T, f32)> {
     Some((peel_scaled_slice(tree, sl, rows, 4, 4)?, scale))
 }
 
-fn propose_post_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+/// Matched 4-stream post-mix operands and Sinkhorn parameters.
+pub(crate) struct PostMixMatch {
+    pub hyper: T,
+    pub y: T,
+    pub post: T,
+    pub comb_in: T,
+    pub rows: usize,
+    pub dim: usize,
+    pub scale: f32,
+    pub fused: bool,
+    pub sh_it: usize,
+    pub sh_eps: f32,
+    pub sh_st: usize,
+    pub sh_off: usize,
+}
+
+/// Matches a 4-stream post-mix node `at`.
+pub(crate) fn match_post_mix(tree: &Tree, at: T) -> Option<PostMixMatch> {
     let end = tree.node(at);
     let rank = end.shape.len();
     if end.term != Term::Stage(Stage::Add) || rank < 2 || end.shape[rank - 2] != 4 {
@@ -532,14 +549,32 @@ fn propose_post_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec
     } else {
         (comb_t, 0, 0.0, 16, 0)
     };
+    Some(PostMixMatch {
+        hyper,
+        y,
+        post,
+        comb_in,
+        rows,
+        dim,
+        scale,
+        fused,
+        sh_it,
+        sh_eps,
+        sh_st,
+        sh_off,
+    })
+}
+
+fn propose_post_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+    let pm = match_post_mix(tree, at)?;
     let mask = bf16_mask(&[
-        form_bf16(tree.node(hyper).form)?,
-        form_bf16(tree.node(y).form)?,
-        form_bf16(tree.node(post).form)?,
-        form_bf16(tree.node(comb_in).form)?,
-        form_bf16(writable(end.form))?,
+        form_bf16(tree.node(pm.hyper).form)?,
+        form_bf16(tree.node(pm.y).form)?,
+        form_bf16(tree.node(pm.post).form)?,
+        form_bf16(tree.node(pm.comb_in).form)?,
+        form_bf16(writable(tree.node(at).form))?,
     ]);
-    let tgt = plan_target(tree, rows);
+    let tgt = plan_target(tree, pm.rows);
     let mhc_t = MhcTune::at(&tree.knobs, tgt);
     let has = |k| tree.knobs.at("mhc", k, &tgt).is_some();
     let mb = if has("mix_min_blocks") && !has("post_min_blocks") {
@@ -547,11 +582,13 @@ fn propose_post_mix(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec
     } else {
         mhc_t.post_min_blocks().or_else(|| mhc_t.mix_min_blocks())
     };
-    let kind = MhcKind::PostMix(dim, scale, fused, sh_it, sh_eps, sh_st, sh_off);
+    let kind = MhcKind::PostMix(
+        pm.dim, pm.scale, pm.fused, pm.sh_it, pm.sh_eps, pm.sh_st, pm.sh_off,
+    );
     Some(vec![Draft::new(
-        Mhc::tuned(tree, rows, mask, port, kind, mb),
-        [hyper, y, post, comb_in],
-        rows * 4 * dim,
+        Mhc::tuned(tree, pm.rows, mask, port, kind, mb),
+        [pm.hyper, pm.y, pm.post, pm.comb_in],
+        pm.rows * 4 * pm.dim,
     )])
 }
 
@@ -742,7 +779,8 @@ fn try_rms_proj(
     Some(drafts)
 }
 
-fn propose_scale_bias(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+/// Matches a 24-column mHC scale+bias node `at`.
+pub(crate) fn match_scale_bias_site(tree: &Tree, at: T) -> Option<(T, T, T, usize)> {
     let end = tree.node(at);
     let rank = end.shape.len();
     if end.term != Term::Stage(Stage::Add) || rank < 2 || end.shape[rank - 1] != 24 {
@@ -762,9 +800,15 @@ fn propose_scale_bias(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
     };
     let (proj, scale, base) =
         try_pair(end.args[0], end.args[1]).or_else(|| try_pair(end.args[1], end.args[0]))?;
+    Some((proj, scale, base, rows))
+}
+
+fn propose_scale_bias(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+    let (proj, scale, base, rows) = match_scale_bias_site(tree, at)?;
     if let Some(fused) = try_rms_proj(tree, at, proj, scale, base, rows, port) {
         return Some(fused);
     }
+    let end = tree.node(at);
     let mask = bf16_mask(&[
         form_bf16(tree.node(proj).form)?,
         form_bf16(tree.node(scale).form)?,
@@ -782,6 +826,7 @@ fn propose_scale_bias(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     propose_sinkhorn(tree, at, port)
         .or_else(|| propose_post_mix(tree, at, port))
+        .or_else(|| crate::mhc_post_rms::propose_post_rms(tree, at, port))
         .or_else(|| propose_scale_bias(tree, at, port))
         .or_else(|| propose_pre_mix(tree, at, port))
         .map(Ok)
@@ -798,3 +843,5 @@ kernel_file! {
         pre_threads: MHC_PRE_THREADS = 512;
     }
 }
+
+pub(crate) use base::{Port as MhcPort, Tune as MhcPortTune};
