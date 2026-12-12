@@ -144,13 +144,13 @@ extern "C" __global__ void check_sw(float* out) {
         .unwrap()
         .remove(0);
     let got = out.floats().unwrap();
-    assert_eq!(trellis::Codebook::Mul1.weight(167, false), -2.0);
+    assert_eq!(trellis::Codebook::Mul1.weight_at(167, 0), -2.0);
     for st in 0..n as u32 {
         let (base, pm) = (st as usize * 6, st * 16 + (st & 15));
         let refs = [
-            trellis::Codebook::Mul1.weight(st, false),
-            trellis::Codebook::Mcg.weight(st, false),
-            trellis::Codebook::Pmcgx.weight(pm, false),
+            trellis::Codebook::Mul1.weight_at(st, 0),
+            trellis::Codebook::Mcg.weight_at(st, 0),
+            trellis::Codebook::Pmcgx.weight_at(pm, 0),
         ];
         for (k, &want) in refs.iter().enumerate() {
             let (packed, scalar) = (got[base + k * 2], got[base + k * 2 + 1]);

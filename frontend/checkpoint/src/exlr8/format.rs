@@ -1,5 +1,6 @@
 //! exlr8 matrix formats: records and their decoders.
 
+use super::experts::width_tag;
 use super::overlay::View;
 use super::pack::{e4m3_lut, fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
 use crate::RawSpan;
@@ -24,12 +25,12 @@ pub(crate) const INT2: i64 = 10;
 /// `int8 gG`: no legacy code, so only `matrices` names it.
 pub(crate) const INT8: i64 = 11;
 
-/// A matrix's record: format, shape, trellis width, sharded side.
+/// A matrix's record: format, shape, quarter-bit trellis width, sharded side.
 pub(crate) struct Record {
     pub(crate) format: i64,
     pub(crate) out: usize,
     pub(crate) inp: usize,
-    pub(crate) k: u32,
+    pub(crate) k4: u32,
     pub(crate) side: i64,
     /// Inputs per int8 scale, else 0.
     pub(crate) group: usize,
@@ -70,7 +71,13 @@ pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
     let bad = |what: &str, v: i64| Error::Format(format!("{key}: invalid {what} {v}"));
     let out = usize::try_from(desc[1]).map_err(|_| bad("out", desc[1]))?;
     let inp = usize::try_from(desc[2]).map_err(|_| bad("in", desc[2]))?;
-    let k = u32::try_from(desc[3]).map_err(|_| bad("width", desc[3]))?;
+    let k4 = match desc[3] {
+        v @ 0.. => u32::try_from(v).ok().and_then(|k| k.checked_mul(4)),
+        v @ -99..=-1 => Some((-v) as u32 * 2),
+        v if v <= -103 => (-100i64).checked_sub(v).and_then(|q| u32::try_from(q).ok()),
+        _ => None,
+    }
+    .ok_or_else(|| bad("width", desc[3]))?;
     let side = desc[4];
     if !(0..=2).contains(&side) {
         return Err(bad("side", side));
@@ -83,7 +90,7 @@ pub(crate) fn record(f: View<'_>, name: &str) -> Result<Record, Error> {
         format,
         out,
         inp,
-        k,
+        k4,
         side,
         group,
     })
@@ -138,7 +145,15 @@ fn entry(e: Entry, rotations: &str) -> Option<[i64; 9]> {
     ];
     let (kind, arg) = e.format.split_once(' ').unwrap_or((&e.format, ""));
     let num = |p: char| arg.strip_prefix(p)?.parse::<i64>().ok();
-    let k = num('k').filter(|k| (1..=8).contains(k));
+    let k = match arg {
+        "k0.75" => Some(-103),
+        "k1.25" => Some(-105),
+        "k1.5" => Some(-3),
+        "k2.5" => Some(-5),
+        "k3.5" => Some(-7),
+        "k4.5" => Some(-9),
+        _ => num('k').filter(|k| (1..=8).contains(k)),
+    };
     let g = num('g').filter(|g| matches!(g, 16 | 32 | 64 | 128));
     let (format, k, group) = match kind {
         "trellis" => (TRELLIS, k?, 0),
@@ -232,7 +247,11 @@ pub(crate) fn row_trellis(f: View<'_>, local: &str) -> Result<Option<RowTrellisS
     let Some(span) = f.raw_span(&tensor)? else {
         return Ok(None);
     };
-    let Some(rb) = trellis::row_bytes(r.k, codebook, r.inp) else {
+    if !r.k4.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let k = r.k4 / 4;
+    let Some(rb) = trellis::row_bytes(k, codebook, r.inp) else {
         return Ok(None);
     };
     if span.bytes != (r.out as u64).saturating_mul(rb as u64) {
@@ -245,7 +264,7 @@ pub(crate) fn row_trellis(f: View<'_>, local: &str) -> Result<Option<RowTrellisS
     }
     Ok(Some(RowTrellisSpan {
         span,
-        k: r.k,
+        k,
         codebook,
         suh,
         svh,
@@ -262,8 +281,13 @@ pub(crate) fn rows<T: Clone + Send>(
     let (tensor, book) = coded(f, &format!("{name}.rows"))?;
     let side = |s: &str| halves(f, &format!("{name}.{s}"));
     let (suh, svh) = (side("suh")?, side("svh")?);
-    let bad = || Error::DType(format!("{name}: unreadable K{} {book:?} rows", r.k));
-    trellis::rows(r.k, book, &f.bytes(&tensor)?, [&suh, &svh], each).ok_or_else(bad)
+    let bad = || {
+        Error::DType(format!(
+            "{name}: unreadable {} {book:?} rows",
+            width_tag(r.k4)
+        ))
+    };
+    trellis::rows_quarter(r.k4, book, &f.bytes(&tensor)?, [&suh, &svh], each).ok_or_else(bad)
 }
 
 /// Trellis matrix `name` packed: a header, then its entries.
@@ -278,8 +302,8 @@ fn packed(f: View<'_>, name: &str, r: &Record) -> Result<Vec<u8>, Error> {
 /// Trellis matrix `name` as f32 `[out][in]`, before its rotations.
 fn decoded(f: View<'_>, name: &str, r: &Record) -> Result<Vec<f32>, Error> {
     let book = coded(f, &format!("{name}.trellis"))?.1;
-    let form = trellis::form_for(r.k, book)
-        .ok_or_else(|| Error::DType(format!("{name}: K{} {book:?}", r.k)))?;
+    let form = trellis::form_for_quarter(r.k4, book)
+        .ok_or_else(|| Error::DType(format!("{name}: {} {book:?}", width_tag(r.k4))))?;
     let bytes = packed(f, name, r)?;
     Ok(form.unpack_all(&bytes))
 }
@@ -313,7 +337,7 @@ pub(crate) fn codes_packed(
         return packed(f, name, &r);
     };
     // Output-side entries are 128 rows: a range is whole entries.
-    let entry = r.inp * 128 * r.k as usize / 8;
+    let entry = r.inp * 128 * r.k4 as usize / 32;
     if r.side == trellis::INPUT_SIDE as i64 || first % 128 != 0 || count % 128 != 0 {
         return Err(Error::DType(format!(
             "{name}: rows {first}.. are not whole entries"
@@ -347,7 +371,7 @@ pub(crate) fn turned(
         let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
         return Err(Error::DType(what));
     }
-    pack_turned(f, name, r.out, r.inp, r.k, r.side, rows)
+    pack_turned(f, name, r.out, r.inp, r.k4, r.side, rows)
 }
 
 /// True if fp8-row aligns to fp8_g128 fast kernels.

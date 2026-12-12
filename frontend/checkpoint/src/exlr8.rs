@@ -366,13 +366,13 @@ impl Release {
         self
     }
 
-    /// Half-bit trellis width (`2*k`) for one layer's expert projection.
+    /// Quarter-bit trellis width (`4*k`) for one layer's expert projection.
     fn expert_width(&self, layer: usize, shared: bool, proj: experts::Proj) -> u32 {
-        let fallback = self.width * 2;
+        let fallback = self.width * 4;
         self.experts_widths().get(layer, shared, proj, fallback)
     }
 
-    /// Each routed expert's half-bit width, where a projection mixes them.
+    /// Each routed expert's quarter-bit width, where a projection mixes them.
     fn expert_mix(&self, layer: usize, proj: experts::Proj) -> Option<&[u32]> {
         self.experts_widths().mixed(layer, proj)
     }
@@ -407,8 +407,8 @@ impl Release {
         for &p in projs {
             let kr = self.expert_width(layer, false, p);
             let ks = self.expert_width(layer, true, p);
-            let book = |k2: u32, is_shared: bool| -> Result<Codebook, String> {
-                let file = experts::codes_file(layer, k2);
+            let book = |k4: u32, is_shared: bool| -> Result<Codebook, String> {
+                let file = experts::codes_file(layer, k4);
                 if !self.exists(&file) {
                     return Err(format!(
                         "layer {layer}: {index}.safetensors has no {file}.safetensors"
@@ -417,10 +417,10 @@ impl Release {
                 let book = self
                     .with(&file, |f| experts::codebook(f, is_shared, p))
                     .map_err(|e| format!("layer {layer}: {file}.safetensors: {e}"))?;
-                let tag = experts::width_tag(k2);
+                let tag = experts::width_tag(k4);
                 let ok = match is_shared {
-                    true => trellis::turned_for_half(k2, book).is_some(),
-                    false => trellis::form_for_half(k2, book).is_some(),
+                    true => trellis::turned_for_quarter(k4, book).is_some(),
+                    false => trellis::form_for_quarter(k4, book).is_some(),
                 };
                 ok.then_some(book).ok_or_else(|| {
                     format!("layer {layer}: {file}.safetensors lacks {tag} {book:?}")
@@ -430,28 +430,28 @@ impl Release {
             routed[p as usize] = Some(match self.expert_mix(layer, p) {
                 // Every width's file must use one codebook.
                 Some(each) => {
-                    for k2 in experts::distinct(each) {
-                        if !k2.is_multiple_of(2) {
-                            let tag = experts::width_tag(k2);
+                    for k4 in experts::distinct(each) {
+                        if !k4.is_multiple_of(4) {
+                            let tag = experts::width_tag(k4);
                             return Err(format!(
                                 "layer {layer}: mixed {} {tag} unsupported",
                                 p.name()
                             ));
                         }
-                        if book(k2, false)? != rbook {
+                        if book(k4, false)? != rbook {
                             return Err(format!("layer {layer}: mixed {} codebooks", p.name()));
                         }
                     }
                     trellis::mixed_for(rbook)
                         .ok_or_else(|| format!("layer {layer}: mixed {rbook:?} unsupported"))?
                 }
-                None => trellis::form_for_half(kr, rbook).ok_or_else(|| {
+                None => trellis::form_for_quarter(kr, rbook).ok_or_else(|| {
                     let tag = experts::width_tag(kr);
                     format!("layer {layer}: {tag} {rbook:?} unsupported")
                 })?,
             });
             if want_shared {
-                shared[p as usize] = trellis::turned_for_half(ks, book(ks, true)?);
+                shared[p as usize] = trellis::turned_for_quarter(ks, book(ks, true)?);
                 self.with(&index, |f| Ok(experts::check_shared_side(f, layer, ks, p)))
                     .map_err(|e| format!("layer {layer}: {index}.safetensors: {e}"))??;
             }
@@ -633,7 +633,7 @@ impl Release {
             let target = experts::target(local);
             let k = target
                 .map(|(shared, proj)| self.expert_width(layer, shared, proj))
-                .unwrap_or(self.width * 2);
+                .unwrap_or(self.width * 4);
             let mix = target.and_then(|(shared, proj)| match shared {
                 true => None,
                 false => self.expert_mix(layer, proj),
@@ -864,7 +864,7 @@ impl Offer for Release {
         let (shared, proj) = experts::target(local)?;
         (!shared && local.ends_with(".weight")).then(|| {
             self.expert_mix(layer, proj)
-                .map(|w| w.iter().map(|k2| k2 / 2).collect())
+                .map(|w| w.iter().map(|k4| k4 / 4).collect())
         })?
     }
 

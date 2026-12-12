@@ -680,12 +680,12 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
         let Some(entries) = f.shape(&tensor) else {
             continue;
         };
-        let k = (entries[0] * entries[1] * 8 / (inp * outp)) as u32;
-        let Some(form) = trellis::form_for(k, book) else {
+        let k4 = (entries[0] * entries[1] * 32 / (inp * outp)) as u32;
+        let Some(form) = trellis::form_for_quarter(k4, book) else {
             continue;
         };
         // Keep the matrix packed, its rotations beside the codes.
-        let whole = trellis::turned_for(k, book).map_or(Stored::F32, Stored::Form);
+        let whole = trellis::turned_for_quarter(k4, book).map_or(Stored::F32, Stored::Form);
         let parts = [
             ("weight", vec![outp, inp], whole),
             ("codes", vec![outp, inp], Stored::Form(form)),

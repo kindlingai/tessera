@@ -287,7 +287,7 @@ pub(crate) fn apply_meta(
         let need = need.as_str().unwrap_or_default();
         let known = need.split_once(' ').is_some_and(|(width, book)| {
             let found = experts::parse_tag(width).zip(Codebook::named(book));
-            found.is_some_and(|(k2, book)| trellis::form_for_half(k2, book).is_some())
+            found.is_some_and(|(k4, book)| trellis::form_for_quarter(k4, book).is_some())
         });
         if !known {
             return Err(bad(format!("needs trellis {need}: this engine lacks it")));
@@ -745,9 +745,13 @@ fn parse_key(full: &str) -> Option<Entry<'_>> {
     }
 }
 
-/// Whether `w` is an integer or half-integer width tag.
+/// Whether `w` is an integer, half, or quarter width tag.
 fn is_width(w: &str) -> bool {
-    let digits = w.strip_suffix("p5").unwrap_or(w);
+    let digits = w
+        .strip_suffix("p25")
+        .or_else(|| w.strip_suffix("p5"))
+        .or_else(|| w.strip_suffix("p75"))
+        .unwrap_or(w);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 

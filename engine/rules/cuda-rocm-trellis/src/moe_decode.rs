@@ -125,10 +125,10 @@ impl DecKnobs {
                 true,
                 "k1p5_pmul1x_f16_v3" | "k2_pmul1x_f16_v3" | "k3_pmul1x_f16_v3" | "k4_pmul1x_f16_v3"
                 | "k2_mcg_v3" | "k3_mcg_v3" | "k2_mul1_v3" | "k3_mul1_v3" | "k3_pmcgx_v3"
-                | "k2_pmul1x_v3" | "k3_pmul1x_v3",
+                | "k2_pmul1x_v3" | "k3_pmul1x_v3" | "k0p75_q7x_v3" | "k1_q7x_v3" | "k1p25_q7x_v3",
             ) => ("DEC_FC1_K3_BLK", wide_or(self.fc1_k3_blk)),
             (_, "mul1_v3") => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
-            (_, "pmul1x_v3") if !entry.starts_with("dec_down_s_") => {
+            (_, "pmul1x_v3" | "q7x_v3") if !entry.starts_with("dec_down_s_") => {
                 ("DEC_PMUL1X_BLK", self.pmcgx_blk)
             }
             (true, _) | (false, "pmcgx_v3") => ("DEC_PMCGX_BLK", self.pmcgx_blk),
@@ -224,7 +224,7 @@ macro_rules! dec_fast {
 
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
 
-const DEC_FAST: [DecFast; 16] = dec_fast![
+const DEC_FAST: [DecFast; 19] = dec_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -240,19 +240,23 @@ const DEC_FAST: [DecFast; 16] = dec_fast![
     (3, 9, "k4p5_pmul1x_f16", 2304),
     (4, 4, "k2_pmul1x", 1024),
     (4, 6, "k3_pmul1x", 1536),
-    (4, 8, "k4_pmul1x", 2048)
+    (4, 8, "k4_pmul1x", 2048),
+    (6, 3, "k0p75_q7x", 384),
+    (6, 4, "k1_q7x", 512),
+    (6, 5, "k1p25_q7x", 640)
 ];
 
-const DEC_FALLBACK: [[&str; 3]; 5] = [
+const DEC_FALLBACK: [[&str; 3]; 6] = [
     dec_names!("k2_gen"),
     dec_names!("mul1"),
     dec_names!("pmcgx"),
     dec_names!("pmul1x"),
+    dec_names!("q7x"),
     dec_names!("gen"),
 ];
 
 /// Entry `slot` (fc1, down_s, down_d) for `codes`, and its smem.
-fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
+pub(crate) fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
     let (k2, book) = codes[0];
     if codes.iter().all(|&c| c == (k2, book)) {
         for (code, names, smem) in DEC_FAST {
@@ -273,25 +277,28 @@ fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> (&'static str, bool, usize) {
         2
     } else if codes.iter().all(|&(_, b)| b == 4) {
         3
-    } else {
+    } else if codes.iter().all(|&(_, b)| b == 6) {
         4
+    } else {
+        5
     };
     (DEC_FALLBACK[idx][slot], k2_gen, dec_smem(2048)[slot])
 }
 
-fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
+pub(crate) fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, entry: &str) {
     let fast = DEC_FAST.iter().find(|f| f.1.contains(&entry));
     let (book, k2) = match fast {
         Some(&((book, k2), ..)) => (book as usize, Some(k2 as usize)),
         None if entry.ends_with("_mul1_v3") => (1, None),
         None if entry.ends_with("_pmcgx_v3") => (2, None),
         None if entry.ends_with("_pmul1x_v3") => (4, None),
+        None if entry.ends_with("_q7x_v3") => (6, None),
         None => (0, None),
     };
     defs.push(("DEC_ONLY_BOOK", book));
     if let Some(k2) = k2 {
         defs.push(("DEC_ONLY_K2", k2));
-        if k2.is_multiple_of(2) {
+        if book != 6 && k2.is_multiple_of(2) {
             defs.push(("DEC_ONLY_K", k2 / 2));
         }
     }
