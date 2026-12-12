@@ -2494,6 +2494,7 @@ dependencies = [
 name = "tessera-cuda-dflash"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
