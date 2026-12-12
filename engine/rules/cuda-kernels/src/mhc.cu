@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include <tessera/1/matmul>
 
 using namespace tessera;
 
@@ -317,6 +318,151 @@ extern "C" __global__ MHC_PRE_BOUNDS void tessera_mhc_pre_norm(
         for (u32 j = tid; j < d4_cnt; j += 512u) {
             u64 off = u64(j << 2u);
             mhc_store_norm4(out, gain, row_o, off, mhc_mix4(hyper, row_h + off, u64(dim), hb, sp[0], sp[1], sp[2], sp[3]), inv, gb, ob);
+        }
+    }
+}
+
+// Single-pass RMSNorm, 24-column bf16 projection, scale, and bias.
+extern "C" __global__ __launch_bounds__(256) void tessera_mhc_rms_proj(
+    const void* x, const void* w, const void* scale, const void* base, void* out,
+    u32 rows, u32 k, float eps, u32 mask) {
+    TESSERA_PDL();
+    u32 row = blockIdx.x, col = blockIdx.y;
+    if (row >= rows || col >= 24u) return;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 xb = mask & 1u, wb = (mask >> 1u) & 1u, sc_b = (mask >> 2u) & 1u, bs_b = (mask >> 3u) & 1u, ob = (mask >> 4u) & 1u;
+    u64 w_base = u64(col) * u64(k), x_base = u64(row) * u64(k);
+    float dot = 0.0f, sq = 0.0f;
+    for (u32 i = tid << 3u; i < k; i += 256u << 3u) {
+        float4 w0, w1, x0, x1;
+        if (wb != 0u) {
+            uint4 wu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(w) + w_base + u64(i));
+            w0 = mhc_u2_f4(wu.x, wu.y); w1 = mhc_u2_f4(wu.z, wu.w);
+        } else {
+            const float* wp = static_cast<const float*>(w) + w_base + u64(i);
+            w0 = *reinterpret_cast<const float4*>(wp);
+            w1 = *reinterpret_cast<const float4*>(wp + 4u);
+        }
+        if (xb != 0u) {
+            uint4 xu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(x) + x_base + u64(i));
+            x0 = mhc_u2_f4(xu.x, xu.y); x1 = mhc_u2_f4(xu.z, xu.w);
+        } else {
+            const float* xp = static_cast<const float*>(x) + x_base + u64(i);
+            x0 = *reinterpret_cast<const float4*>(xp);
+            x1 = *reinterpret_cast<const float4*>(xp + 4u);
+        }
+        dot = fmaf(x0.x, w0.x, fmaf(x0.y, w0.y, fmaf(x0.z, w0.z, fmaf(x0.w, w0.w, dot))));
+        dot = fmaf(x1.x, w1.x, fmaf(x1.y, w1.y, fmaf(x1.z, w1.z, fmaf(x1.w, w1.w, dot))));
+        sq = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x0.z, x0.z, fmaf(x0.w, x0.w, sq))));
+        sq = fmaf(x1.x, x1.x, fmaf(x1.y, x1.y, fmaf(x1.z, x1.z, fmaf(x1.w, x1.w, sq))));
+    }
+    for (u32 o = 16u; o > 0u; o >>= 1u) {
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, o);
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, o);
+    }
+    __shared__ float sm_d[8], sm_s[8];
+    if (lane == 0u) { sm_d[warp] = dot; sm_s[warp] = sq; }
+    __syncthreads();
+    if (tid == 0u) {
+        float dt = 0.0f, st = 0.0f;
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) { dt += sm_d[i]; st += sm_s[i]; }
+        float inv = rsqrtf(st / float(k) + eps);
+        u32 si = (col < 4u) ? 0u : ((col < 8u) ? 1u : 2u);
+        float sv = mhc_load_f(scale, u64(si), sc_b);
+        float bv = mhc_load_f(base, u64(col), bs_b);
+        mhc_store_f(out, u64(row) * 24ull + u64(col), fmaf(dt * inv, sv, bv), ob);
+    }
+}
+
+static __device__ __forceinline__ void mhc_rms_wide_load(
+    u32 (&sx)[3][64][36], u32 (&sw)[3][24][36], const u16* xp, const u16* wp,
+    u32 st, u32 r0, u32 rows, u32 k, u32 kb, u32 tid, u64 xpol) {
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        u32 idx = tid + (i << 7u), r = idx >> 3u, c4 = idx & 7u, gr = r0 + r;
+        matmul::cp16_evict(&sx[st][r][c4 << 2u], xp + u64(gr) * u64(k) + u64(kb + (c4 << 3u)), gr < rows, xpol);
+    }
+#pragma unroll
+    for (u32 i = 0u; i < 2u; i++) {
+        u32 idx = tid + (i << 7u);
+        if (idx < 192u) {
+            u32 r = idx >> 3u, c4 = idx & 7u;
+            matmul::cp16(&sw[st][r][c4 << 2u], wp + u64(r) * u64(k) + u64(kb + (c4 << 3u)), true);
+        }
+    }
+    matmul::cp_commit();
+}
+
+// Single-pass BF16 tensor-core RMSNorm, 24-col projection, scale, and bias.
+extern "C" __global__ __launch_bounds__(128) void tessera_mhc_rms_wide(
+    const void* x, const void* w, const void* scale, const void* base, void* out,
+    u32 rows, u32 k, float eps, u32 mask) {
+    TESSERA_PDL();
+    u32 r0 = blockIdx.x << 6u;
+    if (r0 >= rows) return;
+    __shared__ alignas(16) u32 sx[3][64][36];
+    __shared__ alignas(16) u32 sw[3][24][36];
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    u32 g = lane >> 2u, tg = lane & 3u;
+    u32 sc_b = (mask >> 2u) & 1u, bs_b = (mask >> 3u) & 1u, ob = (mask >> 4u) & 1u;
+    const u16* xp = static_cast<const u16*>(x);
+    const u16* wp = static_cast<const u16*>(w);
+    u64 xpol = matmul::evict_pol();
+    u32 chunks = k >> 6u;
+    mhc_rms_wide_load(sx, sw, xp, wp, 0u, r0, rows, k, 0u, tid, xpol);
+    if (chunks > 1u) mhc_rms_wide_load(sx, sw, xp, wp, 1u, r0, rows, k, 64u, tid, xpol);
+    float acc[3][4] = {};
+    float sq_lo = 0.0f, sq_hi = 0.0f;
+    u32 r_lo = (warp << 4u) + g, r_hi = r_lo + 8u;
+    u32 cur = 0u, load_st = 2u;
+    for (u32 c = 0u; c < chunks; c++) {
+        if (c + 1u < chunks) matmul::cp_wait1();
+        else matmul::cp_wait0();
+        __syncthreads();
+        if (c + 2u < chunks) {
+            mhc_rms_wide_load(sx, sw, xp, wp, load_st, r0, rows, k, (c + 2u) << 6u, tid, xpol);
+            load_st = (load_st == 2u) ? 0u : (load_st + 1u);
+        }
+#pragma unroll
+        for (u32 k16 = 0u; k16 < 4u; k16++) {
+            u32 ku = k16 << 3u;
+            u32 a[4] = {
+                sx[cur][r_lo][ku + tg], sx[cur][r_hi][ku + tg],
+                sx[cur][r_lo][ku + tg + 4u], sx[cur][r_hi][ku + tg + 4u]
+            };
+            float4 flo = mhc_u2_f4(a[0], a[2]), fhi = mhc_u2_f4(a[1], a[3]);
+            sq_lo = fmaf(flo.x, flo.x, fmaf(flo.y, flo.y, fmaf(flo.z, flo.z, fmaf(flo.w, flo.w, sq_lo))));
+            sq_hi = fmaf(fhi.x, fhi.x, fmaf(fhi.y, fhi.y, fmaf(fhi.z, fhi.z, fmaf(fhi.w, fhi.w, sq_hi))));
+#pragma unroll
+            for (u32 nt = 0u; nt < 3u; nt++) {
+                u32 b[2] = { sw[cur][nt * 8u + g][ku + tg], sw[cur][nt * 8u + g][ku + tg + 4u] };
+                mma::mma_staged_m16n8k16(acc[nt], a, b);
+            }
+        }
+        cur = (cur == 2u) ? 0u : (cur + 1u);
+    }
+    sq_lo += __shfl_xor_sync(0xFFFFFFFFu, sq_lo, 1u);
+    sq_lo += __shfl_xor_sync(0xFFFFFFFFu, sq_lo, 2u);
+    sq_hi += __shfl_xor_sync(0xFFFFFFFFu, sq_hi, 1u);
+    sq_hi += __shfl_xor_sync(0xFFFFFFFFu, sq_hi, 2u);
+    float inv_lo = rsqrtf(sq_lo / float(k) + eps);
+    float inv_hi = rsqrtf(sq_hi / float(k) + eps);
+    u32 gr_lo = r0 + r_lo, gr_hi = r0 + r_hi;
+#pragma unroll
+    for (u32 nt = 0u; nt < 3u; nt++) {
+        u32 c0 = nt * 8u + (tg << 1u), c1 = c0 + 1u;
+        u32 si = (c0 < 4u) ? 0u : ((c0 < 8u) ? 1u : 2u);
+        float sv = mhc_load_f(scale, u64(si), sc_b);
+        float b0 = mhc_load_f(base, u64(c0), bs_b);
+        float b1 = mhc_load_f(base, u64(c1), bs_b);
+        if (gr_lo < rows) {
+            mhc_store_f(out, u64(gr_lo) * 24ull + u64(c0), fmaf(acc[nt][0] * inv_lo, sv, b0), ob);
+            mhc_store_f(out, u64(gr_lo) * 24ull + u64(c1), fmaf(acc[nt][1] * inv_lo, sv, b1), ob);
+        }
+        if (gr_hi < rows) {
+            mhc_store_f(out, u64(gr_hi) * 24ull + u64(c0), fmaf(acc[nt][2] * inv_hi, sv, b0), ob);
+            mhc_store_f(out, u64(gr_hi) * 24ull + u64(c1), fmaf(acc[nt][3] * inv_hi, sv, b1), ob);
         }
     }
 }
