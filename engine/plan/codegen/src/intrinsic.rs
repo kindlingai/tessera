@@ -765,7 +765,7 @@ f_fn u32 f_pair_bf16(float hi, float lo) {{
                         [5, 10],
                         65504.0,
                         530,
-                        Some(HIP_ROUND_F16),
+                        |_| HIP_ROUND_F16.into(),
                         "f_fn float f_rounded_f16(float x) {
     unsigned short h;
     float r;
@@ -785,11 +785,12 @@ f_fn u32 f_pair_bf16(float hi, float lo) {{
             /// `round_e4m3(x)`: `x` to e4m3, nearest even, 448 at most.
             // Ada on converts and saturates in one instruction.
             RoundE4M3 = fn round_e4m3(f32) -> f32 {
-                device: rounded(
+                device: rounded_with(
                     "e4m3",
                     [4, 3],
                     448.0,
                     890,
+                    hip_round_e4m3,
                     "f_fn float f_rounded_e4m3(float x) {
     unsigned short e;
     u32 h;
