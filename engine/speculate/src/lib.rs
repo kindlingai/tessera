@@ -25,3 +25,8 @@ pub use tessera_speculate_draft::{DflyDrafter, Drafter, MtpDrafter};
 
 #[doc(hidden)]
 pub use batch_dual::round::SlotDraft;
+
+/// Whether `target` is rank 0 or unranked (owns metric recording).
+pub(crate) fn is_lead(target: &dyn tessera_engine_hooks::Hooks) -> bool {
+    target.rank().is_none_or(|r| r == 0)
+}

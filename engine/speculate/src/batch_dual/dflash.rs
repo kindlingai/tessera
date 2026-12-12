@@ -8,7 +8,9 @@ use super::{
     initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
-use crate::spec_len::{BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, StepTiming};
+use crate::spec_len::{
+    BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, SpecStats, StepTiming,
+};
 use crate::suffix::SuffixState;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
@@ -364,6 +366,9 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         self.assign_drafts(&jobs, raw, finished);
         let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if crate::is_lead(&*self.core.target) {
+            SpecStats::record_draft_ms(draft_ms);
+        }
         let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
         let live = self.active.len().saturating_sub(dead);
         for job in &jobs {
@@ -765,7 +770,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         );
         let steady_all = jobs.len() == s_count && !any_fin && max_f <= block;
         let draft_ms = r.run_draft_jobs(jobs, taps, host, Some(finished))?;
-        if adaptive && !any_fin && r.core.target.rank().is_none_or(|k| k == 0) {
+        if adaptive && !any_fin && crate::is_lead(&*r.core.target) {
             r.cfg.pending_timing = if s_count == 1 {
                 Some(StepTiming::pack_single(
                     any_draft, rows, max_f, block, verify_ms, draft_ms,
