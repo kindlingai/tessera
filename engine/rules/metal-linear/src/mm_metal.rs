@@ -8,9 +8,13 @@ use tessera_lower::{
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("mm_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("rocmfpx.metal"),
+    include_str!("mm_metal.metal")
+);
 const TX_SOURCE: &str = concat!(
     "// tessera:safe_math\n// tessera:metal4\n",
+    include_str!("rocmfpx.metal"),
     include_str!("mm_metal.metal")
 );
 /// Low default guess so Metal prefers native prefill matmul.

@@ -22,13 +22,16 @@ const WIDE_THREADS: usize = 128;
 const WARPS: usize = 8;
 
 pub(crate) fn rocmfpx_code(
-    form: &dyn tessera_lower::form::Load,
-    define: &'static str,
+    f: &dyn tessera_lower::form::Load,
+    d: &'static str,
 ) -> Option<(&'static str, usize)> {
-    match form.name() {
-        "rocmfp4" => Some((define, 1)),
-        "rocmfp4_fast" => Some((define, 2)),
-        "rocmfp2" => Some((define, 3)),
-        _ => None,
-    }
+    Some((
+        d,
+        match f.name() {
+            "rocmfp4" => 1,
+            "rocmfp4_fast" => 2,
+            "rocmfp2" => 3,
+            _ => return None,
+        },
+    ))
 }

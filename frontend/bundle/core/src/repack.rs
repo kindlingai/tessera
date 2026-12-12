@@ -287,14 +287,12 @@ fn axis_fits(
         .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, axis, n))
 }
 
-fn allows_3d_repack(name: &str) -> bool {
-    matches!(name, "mxfp8" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2")
-}
+const REPACK_3D: &[&str] = &["mxfp8", "rocmfp4", "rocmfp4_fast", "rocmfp2"];
 
 /// Whether `target` fits `dims` under its sharded `placement`.
 fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts: &Parts) -> bool {
     let (outer, [r, c]) = dims;
-    if (outer.is_some() && !allows_3d_repack(target.form.name())) || !target.fits([r, c]) {
+    if (outer.is_some() && !REPACK_3D.contains(&target.form.name())) || !target.fits([r, c]) {
         return false;
     }
     if parts.ranks() <= 1 {
@@ -533,7 +531,7 @@ fn repack_matching(
                     (false, _) => fits_placement(t, dims, Placement::Replicated, parts),
                     // Defer ragged splits so sharder can pick aligned groups.
                     (true, Some(p)) if is_ragged(p) => {
-                        (dims.0.is_none() || allows_3d_repack(t.form.name())) && t.fits(dims.1)
+                        (dims.0.is_none() || REPACK_3D.contains(&t.form.name())) && t.fits(dims.1)
                     }
                     (true, Some(p)) => fits_placement(t, dims, p, parts),
                     (true, None) => false,

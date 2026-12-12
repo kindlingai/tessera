@@ -13,7 +13,10 @@ const THREADS: usize = 128;
 const COLS_PER_TG: usize = 16;
 const BLOCK: usize = 32;
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("moe_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("../rocmfpx.metal"),
+    include_str!("moe_metal.metal")
+);
 /// Low default guess so Metal prefers coalesced MoE matmul.
 const GUESS: f64 = 1.0e-12;
 

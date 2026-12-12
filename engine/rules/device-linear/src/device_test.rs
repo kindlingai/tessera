@@ -363,6 +363,9 @@ fn bf16_inputs_skip_widen() {
         ("bf16", &[1u64, 16, 64, 256][..]),
         ("mxfp8", &[1, 16, 64]),
         ("int4_g32", &[1, 16]),
+        ("rocmfp4", &[1, 16, 64]),
+        ("rocmfp4_fast", &[1, 16, 64]),
+        ("rocmfp2", &[1, 16, 64]),
         ("trellis_k4", &[1, 64]),
     ] {
         let pins = Pins::all(named(w_form).unwrap())
@@ -645,34 +648,6 @@ fn int4_knobs() {
             assert!(s0.contains(&format!("#define MM_I4_{}_BLK 1", we.to_uppercase())));
             assert!((0..b.len()).all(|i| b[i].kernel.load_key() != a[i].kernel.load_key()));
             assert!(b.len() < 2 || fixed_src(&*a[1].kernel).1.contains("#define MM_RED_BLK 4"));
-        }
-    }
-}
-
-#[test]
-fn cuda_rocmfpx_selection() {
-    let rs = [Dim::bounded(Rows, 256)];
-    let g = linear(&rs, 2048, 2048);
-    let cuda = sm121_platform();
-    for (fname, code) in [("rocmfp4", 1), ("rocmfp4_fast", 2), ("rocmfp2", 3)] {
-        let dev = Device::default()
-            .on(cuda.clone())
-            .pinned(Pins::all(named(fname).unwrap()));
-        let p1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(p1.steps[0].kernel.name(), format!("fast_gemv_{fname}"));
-        assert!(
-            fixed_src(&*p1.steps[0].kernel)
-                .1
-                .contains(&format!("#define GEMV_I4_FORM {code}"))
-        );
-        for m in [4u64, 16, 64] {
-            let pm = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-            assert!(pm.steps[0].kernel.name().starts_with(&format!("fast_mm_{fname}")));
-            assert!(
-                fixed_src(&*pm.steps[0].kernel)
-                    .1
-                    .contains(&format!("#define MM_I4_FORM {code}"))
-            );
         }
     }
 }

@@ -19,26 +19,6 @@ enum PmKind : uint {
     PM_ROCMFP2 = 10u,
 };
 
-static inline float pm_rf_ue4m3(uint e) {
-    if (e > 0x7Eu) return 0.0f;
-    uint exp = e >> 3u, man = e & 7u;
-    if (exp == 0u) return float(man) * 0.0009765625f;
-    return as_type<float>(((exp + 119u) << 23u) | (man << 20u));
-}
-
-static inline float pm_rf4_code(uint c) {
-    uint m = c & 7u;
-    int v = int(m > 4u ? (m * 2u - 4u) : m);
-    return float((c & 8u) ? -v : v);
-}
-
-static inline float pm_rf2_code(uint c) {
-    uint q = c & 3u;
-    int s = int(q & 2u) - 1;
-    int mag = ((q ^ (q >> 1u)) & 1u) ? 1 : 4;
-    return float(s * mag);
-}
-
 // Branchless E4M3FN byte quad to float4.
 static inline float4 pm_e4m3(uchar4 raw) {
     uint2 u = uint2(uint(raw.x) | (uint(raw.y) << 16u), uint(raw.z) | (uint(raw.w) << 16u));
@@ -120,16 +100,16 @@ static inline void pm_blk8(
         w1 = float4(p1 & 15u, (p1 >> 4u) & 15u, (p1 >> 8u) & 15u, p1 >> 12u) - 8.0f;
     } else if constexpr (KIND == PM_ROCMFP4 || KIND == PM_ROCMFP4_FAST) {
         uint hi = sub >> 1u, sh = hi * 4u, bo = (sub & 1u) * 8u;
-        sc = pm_rf_ue4m3(b[16u + ((KIND == PM_ROCMFP4) ? hi : 0u)]);
+        sc = rf_ue4m3(b[16u + ((KIND == PM_ROCMFP4) ? hi : 0u)]);
         uchar4 c0 = uchar4(*(device const packed_uchar4 *)(b + bo));
         uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + bo + 4u));
-        w0 = float4(pm_rf4_code(c0.x >> sh), pm_rf4_code(c0.y >> sh), pm_rf4_code(c0.z >> sh), pm_rf4_code(c0.w >> sh));
-        w1 = float4(pm_rf4_code(c1.x >> sh), pm_rf4_code(c1.y >> sh), pm_rf4_code(c1.z >> sh), pm_rf4_code(c1.w >> sh));
+        w0 = float4(rf4_code(c0.x >> sh), rf4_code(c0.y >> sh), rf4_code(c0.z >> sh), rf4_code(c0.w >> sh));
+        w1 = float4(rf4_code(c1.x >> sh), rf4_code(c1.y >> sh), rf4_code(c1.z >> sh), rf4_code(c1.w >> sh));
     } else if constexpr (KIND == PM_ROCMFP2) {
-        sc = pm_rf_ue4m3(b[8u + (sub >> 1u)]);
+        sc = rf_ue4m3(b[8u + (sub >> 1u)]);
         uint b0 = b[sub * 2u], b1 = b[sub * 2u + 1u];
-        w0 = float4(pm_rf2_code(b0), pm_rf2_code(b0 >> 2u), pm_rf2_code(b0 >> 4u), pm_rf2_code(b0 >> 6u));
-        w1 = float4(pm_rf2_code(b1), pm_rf2_code(b1 >> 2u), pm_rf2_code(b1 >> 4u), pm_rf2_code(b1 >> 6u));
+        w0 = float4(rf2_code(b0), rf2_code(b0 >> 2u), rf2_code(b0 >> 4u), rf2_code(b0 >> 6u));
+        w1 = float4(rf2_code(b1), rf2_code(b1 >> 2u), rf2_code(b1 >> 4u), rf2_code(b1 >> 6u));
     } else {
         device const ushort *u = (device const ushort *)b;
         sc = float(as_type<half>(u[0]));

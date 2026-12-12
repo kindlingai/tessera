@@ -401,18 +401,15 @@ fn mm_name(kind: MmKind, form: &dyn Stored) -> &'static str {
     if is_f16(form) {
         return "fast_mm_f16";
     }
-    if kind.is_int4() {
-        return match (form.name(), kind.is_split()) {
-            ("rocmfp4", false) => "fast_mm_rocmfp4",
-            ("rocmfp4", true) => "fast_mm_rocmfp4_sk",
-            ("rocmfp4_fast", false) => "fast_mm_rocmfp4_fast",
-            ("rocmfp4_fast", true) => "fast_mm_rocmfp4_fast_sk",
-            ("rocmfp2", false) => "fast_mm_rocmfp2",
-            ("rocmfp2", true) => "fast_mm_rocmfp2_sk",
-            _ => kind.name(),
-        };
+    match (kind.is_int4(), form.name(), kind.is_split()) {
+        (true, "rocmfp4", false) => "fast_mm_rocmfp4",
+        (true, "rocmfp4", true) => "fast_mm_rocmfp4_sk",
+        (true, "rocmfp4_fast", false) => "fast_mm_rocmfp4_fast",
+        (true, "rocmfp4_fast", true) => "fast_mm_rocmfp4_fast_sk",
+        (true, "rocmfp2", false) => "fast_mm_rocmfp2",
+        (true, "rocmfp2", true) => "fast_mm_rocmfp2_sk",
+        _ => kind.name(),
     }
-    kind.name()
 }
 
 fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {

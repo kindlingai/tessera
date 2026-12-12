@@ -15,26 +15,6 @@ enum BmKind : uint {
     BM_ROCMFP2 = 6u,
 };
 
-static inline float bm_rf_ue4m3(uint e) {
-    if (e > 0x7Eu) return 0.0f;
-    uint exp = e >> 3u, man = e & 7u;
-    if (exp == 0u) return float(man) * 0.0009765625f;
-    return as_type<float>(((exp + 119u) << 23u) | (man << 20u));
-}
-
-static inline half bm_rf4_code(uint c) {
-    uint m = c & 7u;
-    int v = int(m > 4u ? (m * 2u - 4u) : m);
-    return half((c & 8u) ? -v : v);
-}
-
-static inline half bm_rf2_code(uint c) {
-    uint q = c & 3u;
-    int s = int(q & 2u) - 1;
-    int mag = ((q ^ (q >> 1u)) & 1u) ? 1 : 4;
-    return half(s * mag);
-}
-
 // Packed uint2 E4M3 to half4 decode.
 static inline half4 bm_e4m3_4(uchar4 raw) {
     uint2 u = uint2(uint(raw.x) | (uint(raw.y) << 16u), uint(raw.z) | (uint(raw.w) << 16u));
@@ -77,16 +57,16 @@ static inline void bm_decode8(
         wb = half4(as_type<half2>(lo1), as_type<half2>(hi1)) - half4(1032.0h);
     } else if constexpr (KIND == BM_ROCMFP4 || KIND == BM_ROCMFP4_FAST) {
         uint hi = lane_sub >> 1u, sh = hi * 4u, bo = (lane_sub & 1u) * 8u;
-        scale = bm_rf_ue4m3(b[16u + ((KIND == BM_ROCMFP4) ? hi : 0u)]);
+        scale = rf_ue4m3(b[16u + ((KIND == BM_ROCMFP4) ? hi : 0u)]);
         uchar4 c0 = uchar4(*(device const packed_uchar4 *)(b + bo));
         uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + bo + 4u));
-        wa = half4(bm_rf4_code(c0.x >> sh), bm_rf4_code(c0.y >> sh), bm_rf4_code(c0.z >> sh), bm_rf4_code(c0.w >> sh));
-        wb = half4(bm_rf4_code(c1.x >> sh), bm_rf4_code(c1.y >> sh), bm_rf4_code(c1.z >> sh), bm_rf4_code(c1.w >> sh));
+        wa = half4(rf4_code(c0.x >> sh), rf4_code(c0.y >> sh), rf4_code(c0.z >> sh), rf4_code(c0.w >> sh));
+        wb = half4(rf4_code(c1.x >> sh), rf4_code(c1.y >> sh), rf4_code(c1.z >> sh), rf4_code(c1.w >> sh));
     } else if constexpr (KIND == BM_ROCMFP2) {
-        scale = bm_rf_ue4m3(b[8u + (lane_sub >> 1u)]);
+        scale = rf_ue4m3(b[8u + (lane_sub >> 1u)]);
         uint b0 = b[lane_sub * 2u], b1 = b[lane_sub * 2u + 1u];
-        wa = half4(bm_rf2_code(b0), bm_rf2_code(b0 >> 2u), bm_rf2_code(b0 >> 4u), bm_rf2_code(b0 >> 6u));
-        wb = half4(bm_rf2_code(b1), bm_rf2_code(b1 >> 2u), bm_rf2_code(b1 >> 4u), bm_rf2_code(b1 >> 6u));
+        wa = half4(rf2_code(b0), rf2_code(b0 >> 2u), rf2_code(b0 >> 4u), rf2_code(b0 >> 6u));
+        wb = half4(rf2_code(b1), rf2_code(b1 >> 2u), rf2_code(b1 >> 4u), rf2_code(b1 >> 6u));
     } else {
         // Low nibbles hold elements 0..15, high hold 16..31.
         scale = float(*(device const half *)b);

@@ -266,8 +266,8 @@ fn pick_entry_smem(form: G12Form) -> (&'static str, usize) {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.form.suffixed("rocm_picked"),
-    sizes = [self.rows, self.n, self.k],
-    work = self.rows * self.n * self.k,
+    sizes = self.dims,
+    work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = picked_accepts,
     emits = f32_only,
     needs = rocm_needs(pick_entry_smem(self.g12_form).1, 64, false),
@@ -280,52 +280,45 @@ fn pick_entry_smem(form: G12Form) -> (&'static str, usize) {
     ),
     launches = picked_launches,
     shape = Shape::Grid {
-        across: self.n.div_ceil(4),
-        down: self.rows,
+        across: self.dims[1].div_ceil(4),
+        down: self.dims[0],
         threads: 64,
     },
     load = picked_load,
-    load_key = tessera_lower::load_key((
-        self.rows, self.n, self.k, self.count, self.stride,
-        self.offset, self.repeat, self.first, self.g12_form, self.waves,
-    )),
+    load_key = tessera_lower::load_key((self.dims, self.pick, self.g12_form, self.waves)),
     unproven,
 )]
 struct RocmPickedG12 {
-    rows: usize,
-    n: usize,
-    k: usize,
-    count: usize,
-    stride: usize,
-    offset: usize,
-    repeat: usize,
-    first: usize,
+    dims: [usize; 3],
+    pick: [usize; 5],
     g12_form: G12Form,
     form: &'static dyn Stored,
     waves: Option<usize>,
 }
 
 fn picked_accepts(k: &RocmPickedG12, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == "f32",
-        1 => form.name() == k.form.name(),
-        2 => form.name() == "u32",
-        _ => false,
-    }
+    form.name()
+        == match input {
+            0 => "f32",
+            1 => k.form.name(),
+            2 => "u32",
+            _ => "",
+        }
 }
 
 fn picked_load(k: &RocmPickedG12, _: usize) -> Option<Load> {
-    let groups = k.n.div_ceil(4) * k.rows;
+    let [rows, n, depth] = k.dims;
+    let groups = n.div_ceil(4) * rows;
     let mut load = Load {
         threads: groups * 64,
         group: 64,
-        trips: (k.k as f64 / 1024.0).max(1.0),
+        trips: (depth as f64 / 1024.0).max(1.0),
         reads: vec![
-            k.form.bytes(k.rows * k.n * k.k) as f64,
-            (4 * (k.rows / k.repeat.max(1)) * k.k) as f64,
-            (4 * k.rows) as f64,
+            k.form.bytes(rows * n * depth) as f64,
+            (4 * (rows / k.pick[3].max(1)) * depth) as f64,
+            (4 * rows) as f64,
         ],
-        written: (4 * k.rows * k.n) as f64,
+        written: (4 * rows * n) as f64,
         flight: 1024.0,
         group_bytes: pick_entry_smem(k.g12_form).1 as f64,
         ..Load::default()
@@ -343,20 +336,22 @@ fn picked_load(k: &RocmPickedG12, _: usize) -> Option<Load> {
 }
 
 fn picked_launches(k: &RocmPickedG12, step: &Step) -> Vec<Launch> {
+    let [rows, n, depth] = k.dims;
+    let [count, stride, offset, repeat, first] = k.pick;
     vec![Launch {
         args: vec![
             step.read(0),
             step.read(1),
             step.read(2),
             step.out(),
-            Arg::count(k.rows),
-            Arg::count(k.n),
-            Arg::count(k.k),
-            Arg::count(k.count),
-            Arg::count(k.stride),
-            Arg::count(k.offset),
-            Arg::count(k.repeat),
-            Arg::count(k.first),
+            Arg::count(rows),
+            Arg::count(n),
+            Arg::count(depth),
+            Arg::count(count),
+            Arg::count(stride),
+            Arg::count(offset),
+            Arg::count(repeat),
+            Arg::count(first),
         ],
         shape: k.shape().expect("a grid"),
     }]
@@ -388,9 +383,7 @@ fn check_picked_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         || tree.node(at).form.name() != "f32"
         || !tree.leaf(site.w)
     {
-        return Some(Err(
-            "rocm_picked_g12 requires f32 io and leaf weight".into(),
-        ));
+        return Some(Err("rocm_picked_g12 requires f32 io and leaf weight".into()));
     }
     if !site.k.is_multiple_of(32) {
         return Some(Err(format!(
@@ -401,14 +394,8 @@ fn check_picked_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let waves = Tune::at(&tree.knobs, plan_target(tree, site.m)).waves_per_eu();
     let kernel = RocmPickedG12 {
-        rows: site.m,
-        n: site.n,
-        k: site.k,
-        count,
-        stride,
-        offset,
-        repeat,
-        first: first.unwrap_or(0),
+        dims: [site.m, site.n, site.k],
+        pick: [count, stride, offset, repeat, first.unwrap_or(0)],
         g12_form,
         form: site.form,
         waves,
