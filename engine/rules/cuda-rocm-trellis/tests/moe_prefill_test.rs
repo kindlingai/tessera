@@ -812,3 +812,146 @@ fn pf_batched_bm() {
     set_knobs(&mut off, ks);
     assert!(sk(&dev, 1, 1) > 1 && sk(&dev, 16, 16) == 1 && sk(&off, 16, 16) == sk(&dev, 1, 16));
 }
+#[test]
+fn pf_wg2_select() {
+    let gb10 = gb10();
+    let p86 = sm86(&gb10);
+    let glm = moe_graph(spec_dims(256, 8, 6144, 1536, 6144), None);
+    let mk = |plat: &Platform, fname: &str, ks: &[&str], rows: u64| {
+        let mut d = moe_dev(plat, Compute::Bf16, fname, true);
+        set_knobs(&mut d, ks.iter().copied());
+        low(&glm, rows, &d)
+    };
+    let p = mk(&gb10, "trellis_mix_mul1", &["bm=128", "dual_ob=0"], 16384);
+    assert_entries(
+        "wg2",
+        &p,
+        &["pf_prep2", "pf_fc1_mul1", "pf_dn2_mul1", "ptr_cast_bf16"],
+    );
+    for e in ["pf_fc1_mul1", "pf_dn2_mul1"] {
+        assert!(has_def(&p, e, "#define PF_BM 128") && has_def(&p, e, "#define PF_THREADS 512"));
+    }
+    assert!(has_def(&p, "pf_dn2_mul1", "#define PF_DOWN_SWIZZLE 4"));
+    assert_eq!(
+        step(&p, "picked_trellis_pf_fc1")
+            .kernel
+            .needs()
+            .group_threads,
+        512
+    );
+    assert_eq!(
+        step(&p, "picked_trellis_pf_down")
+            .kernel
+            .needs()
+            .group_threads,
+        512
+    );
+    assert_eq!(
+        step(&p, "picked_trellis_pf_prep2")
+            .kernel
+            .needs()
+            .group_threads,
+        256
+    );
+    assert_eq!(
+        step(&p, "picked_trellis_pf_fc1")
+            .kernel
+            .needs()
+            .dynamic_shared,
+        86_016
+    );
+    assert_eq!(
+        step(&p, "picked_trellis_pf_down")
+            .kernel
+            .needs()
+            .dynamic_shared,
+        68_608
+    );
+    // WG2 disables fuse_prep even when requested.
+    let pf = mk(&gb10, "trellis_mix_mul1", &["bm=128", "fuse_prep=2"], 16384);
+    assert!(entries(&pf, |_| true).contains(&"pf_prep2"));
+    assert!(!has_def(&pf, "pf_fc1_mul1", "#define PF_FUSE_PREP 1"));
+    // Auto bm=128, invalid bm decline, down_acc=2, non-MX8 cap.
+    let p2 = mk(&gb10, "trellis_k3_mul1", &["bm128_min_rpe=128"], 2048);
+    let p4 = mk(&gb10, "trellis_k3_mul1", &["bm128_min_rpe=128"], 4096);
+    assert!(!has_def(&p2, "pf_fc1_k3_mul1", "#define PF_BM 128"));
+    assert!(has_def(&p4, "pf_fc1_k3_mul1", "#define PF_BM 128"));
+    assert!(!has_rule(
+        &mk(&gb10, "trellis_k3_mul1", &["bm=96"], 4096),
+        MOE_PF
+    ));
+    let da2 = mk(&gb10, "trellis_mix_mul1", &["bm=128", "down_acc=2"], 16384);
+    assert_entries("da2", &da2, &["pf_dn2_mul1"]);
+    assert!(!entries(&da2, |_| true).contains(&"ptr_cast_bf16"));
+    let p8 = mk(&p86, "trellis_k3_mul1", &["bm=128"], 1024);
+    assert!(!has_def(
+        &p8,
+        "pf_fc1_k3_mul1_f16",
+        "#define PF_THREADS 512"
+    ));
+}
+#[test]
+fn pf_cuda_wg2_parity() {
+    let ok = |c: &GpuCtx| {
+        c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some())
+            && c.1.limits.dynamic_group_bytes >= 92 * 1024
+    };
+    let Some(ctx) = live_fp16_cuda().filter(ok) else {
+        return;
+    };
+    let mut spec = spec_dims(4, 2, 256, 256, 384);
+    (spec.signs_in, spec.signs_out, spec.bf16_io) = (true, true, true);
+    let rows = 140usize;
+    let route = |r| {
+        [
+            (r >= 128) as u32 + (r >= 137) as u32,
+            if r < 113 { 3 } else { 1 },
+        ]
+    };
+    let picks: Vec<u32> = (0..rows).flat_map(route).collect();
+    let wts: Vec<f32> = (0..rows * 2).map(|i| 0.2 + 0.1 * (i % 5) as f32).collect();
+    let cases: &[(&str, &[&str])] = &[
+        ("trellis_k3_mul1", &["bm=128", "ordered=0", "fused_cast=1"]),
+        ("trellis_mix_mul1", &["bm=128", "ordered=0", "fused_cast=1"]),
+        (
+            "trellis_k4_pmul1x_f16",
+            &["bm=128", "mx8_f16=1", "ordered=0", "fused_cast=1"],
+        ),
+        (
+            "trellis_k4p5_pmul1x_f16",
+            &["bm=128", "mx8_f16=1", "ordered=0", "fused_cast=1"],
+        ),
+        (
+            "trellis_k3_mul1+trellis_k4_pmcgx",
+            &["bm=128", "ordered=0", "fused_cast=1"],
+        ),
+        ("trellis_mix_mul1", &["bm=128", "ordered=1"]),
+        ("trellis_k3_mul1", &["bm=128", "ordered=0", "fused_cast=0"]),
+        (
+            "trellis_k3_mul1",
+            &["bm=128", "ordered=0", "fused_cast=1", "down_acc=1"],
+        ),
+        ("trellis_k3_mul1", &["bm=128", "ordered=0", "down_acc=2"]),
+        (
+            "trellis_mix_mul1",
+            &["bm=128", "ordered=0", "fused_cast=1", "down_acc=1"],
+        ),
+        ("trellis_mix_mul1", &["bm=128", "ordered=0", "down_acc=2"]),
+    ];
+    for (idx, &(fname, ks)) in cases.iter().enumerate() {
+        let rt = (picks.clone(), wts.clone());
+        let dev = moe_dev(&ctx.1, Compute::Bf16, fname, spec.bf16_io).favoring(MOE_PF);
+        let (got, want) = run_on(
+            &ctx,
+            spec,
+            fname,
+            ks,
+            rt,
+            None,
+            0xA620_0001 + idx as u64,
+            dev,
+            MOE_PF,
+        );
+        assert_parity(&format!("wg2_{idx}_{fname}"), &got, &want, 0.995);
+    }
+}
