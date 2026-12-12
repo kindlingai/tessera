@@ -407,15 +407,11 @@ pub(crate) struct WireToolCall {
 #[derive(Deserialize)]
 pub(crate) struct Said {
     role: String,
-    #[serde(default)]
     content: Option<Content>,
     reasoning: Option<String>,
     reasoning_content: Option<String>,
-    #[serde(default)]
     tool_calls: Option<Vec<WireToolCall>>,
-    #[serde(default)]
     tool_call_id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
     #[serde(flatten)]
     extra: Bag,
@@ -494,9 +490,7 @@ pub(crate) fn parse_args(value: Value) -> Result<Value, Refusal> {
 #[derive(Deserialize)]
 pub(crate) struct ToolFunction {
     pub(crate) name: String,
-    #[serde(default)]
     pub(crate) description: Option<String>,
-    #[serde(default)]
     pub(crate) parameters: Option<Value>,
     #[serde(rename = "strict")]
     _strict: Option<bool>,
@@ -609,7 +603,6 @@ pub(crate) struct Kwargs {
 #[derive(Deserialize)]
 pub(crate) struct Messages {
     pub(crate) messages: Vec<Said>,
-    #[serde(default)]
     pub(crate) tools: Option<Vec<Tool>>,
     #[serde(default, deserialize_with = "effort")]
     pub(crate) reasoning_effort: Option<String>,
@@ -656,9 +649,7 @@ impl Messages {
 pub(crate) struct Chat {
     #[serde(flatten)]
     pub(crate) messages: Messages,
-    #[serde(default)]
     pub(crate) tool_choice: Option<ToolChoice>,
-    #[serde(default)]
     pub(crate) parallel_tool_calls: Option<bool>,
     pub(crate) max_completion_tokens: Option<usize>,
     #[serde(default, deserialize_with = "thinking_budget")]

@@ -239,11 +239,7 @@ impl Options {
             "--max-model-len" => self.max_model_len = value.parse().ok()?,
             "--slots" => self.slots = value.parse().ok()?,
             "--max-batch-rows" => {
-                let n: usize = value.parse().ok()?;
-                if n == 0 {
-                    return None;
-                }
-                self.max_batch_rows = Some(n);
+                self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--kv-dtype" => {
                 if value == "native" {
@@ -284,11 +280,7 @@ impl Options {
                 self.overlays.push(next);
             }
             "--kv-cache-tokens" => {
-                let n: usize = value.parse().ok()?;
-                if n == 0 {
-                    return None;
-                }
-                self.kv_cache_tokens = Some(n);
+                self.kv_cache_tokens = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--kv-store" => {
                 let mut trial = self.kv_stores.clone();
@@ -300,8 +292,7 @@ impl Options {
                 self.kv_keep = Some(tessera_engine::kv::Keep::parse(&value).ok()?);
             }
             "--kv-system-after" => {
-                let n: u32 = value.parse().ok().filter(|&n| n > 0)?;
-                self.kv_system_after = Some(n);
+                self.kv_system_after = Some(value.parse().ok().filter(|&n| n > 0)?)
             }
             "--loop-guard" => LoopGuard::add(&mut self.loop_guards, value)?,
             "--max-connections" => self.max_connections = value.parse().ok()?,

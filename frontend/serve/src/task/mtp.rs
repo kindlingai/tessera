@@ -3,7 +3,8 @@
 use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, auto_batch_adaptive, auto_dflash_adaptive, begin, drive_batch,
     drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, mode_tokens,
-    open_drafter, open_engine, open_target, serve, serve_tuned, serving, spec_len, split_links,
+    open_drafter, open_engine, open_target, own_rows, serve, serve_tuned, serving, spec_len,
+    split_links,
 };
 use super::generate::{
     VISION_PATH, attach_kv, check_lowering, config_with_vision, resolve_kv, warm_spec_cap,
@@ -187,11 +188,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         o.progress,
         "{dev}: loaded target + dfly (k={dk}, slots {slots}) in {secs:.1} s"
     );
-    let own = recipe
-        .shape
-        .with_legacy(&s.legacy_knobs)
-        .rank_thresholds()
-        .0;
+    let own = own_rows(&recipe, s);
     check_lowering(o, &mut engine, Some((slots * (depth + 1)).min(own)))?;
     let (served, _) = serving(load, b.mode, &mut engine, (target, &recipe), s, false, None)?;
     let adp = auto_batch_adaptive(slots, load.on("--spec-len"), engine.moe_shape());
@@ -208,7 +205,7 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         if load.on("--reuse-prefix") && !batch.reuse() {
             eprintln!("warning: prefix reuse is off for the dfly drafter");
         }
-        drive_batch(load, &mut batch, served)?;
+        drive_batch(load, &mut batch, served, None, |_, _| {})?;
     } else {
         let mut spec = DflySpeculate::new(&mut engine, &mut drafter)
             .map_err(err)?
@@ -436,11 +433,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.progress,
         "{dev}: loaded target + mtp (layer {lyr}, depth {depth}, slots {slots}) in {secs:.1} s"
     );
-    let own = recipe
-        .shape
-        .with_legacy(&settings.legacy_knobs)
-        .rank_thresholds()
-        .0;
+    let own = own_rows(&recipe, &settings);
     let max_mtp = (slots * (depth + 1)).min(own);
     let max_decode = warm_spec_cap(o, &engine, depth, own);
     check_lowering(o, &mut engine, Some(max_decode))?;
@@ -456,14 +449,8 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     });
     let generate = front(load, b.mode, &engine, target, &settings)?;
     let at = graph.as_ref().map(|g| (g, &recipe));
-    let served = Served::tuned(
-        load,
-        generate,
-        &mut engine,
-        at,
-        batched,
-        ReloadMode::SpecFull,
-    );
+    let reload = Some(ReloadMode::SpecFull);
+    let served = Served::new(load, generate, &mut engine, at, batched, reload);
     serve_mtp(
         load,
         &settings,
@@ -562,11 +549,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         engine.device(),
         o.slots,
     );
-    let own = recipe
-        .shape
-        .with_legacy(&settings.legacy_knobs)
-        .rank_thresholds()
-        .0;
+    let own = own_rows(&recipe, &settings);
     let max_mtp = (o.slots * (drafter.draft_k() + 1)).min(own);
     let max_decode = warm_spec_cap(o, &engine, drafter.draft_k(), own);
     check_lowering(o, &mut engine, Some(max_decode))?;
@@ -599,7 +582,8 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         let batch = BatchMtp::new_dual(&mut engine, &mut drafter, &mut mtp, depth, selector)
             .map_err(|e| e.to_string())?
             .with_knobs(knob);
-        drive_batch(load, &mut batch_options(load, batch), served)?;
+        let mut batch = batch_options(load, batch);
+        drive_batch(load, &mut batch, served, None, |_, _| {})?;
     } else {
         let mut spec = DualSpeculate::new(&mut engine, &mut drafter, &mut mtp, depth)
             .map_err(|e| e.to_string())?

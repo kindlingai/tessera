@@ -30,11 +30,8 @@ fn completion_whole() {
 #[test]
 fn chat_streamed() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
-    let body = json!({
-        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
-        "stream": true,
-        "stream_options": {"include_usage": true},
-    });
+    let body = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        "stream": true, "stream_options": {"include_usage": true}});
     let (status, text) = call(&slot, "/v1/chat/completions", Some(body));
     assert!(status == 200 && text.ends_with("data: [DONE]\n\n"));
     let chunks = events(&text);
@@ -106,12 +103,8 @@ fn chat_tool_calls() {
     ]));
     let slot = loaded_with(&mock, true, Some(tool_parser()));
     let tool = json!({"type": "function", "function": {"name": "ping"}});
-    let mut body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [tool],
-        "tool_choice": "auto",
-        "parallel_tool_calls": true,
-    });
+    let mut body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool],
+        "tool_choice": "auto", "parallel_tool_calls": true});
     let (status, got) = json(&slot, "/v1/chat/completions", Some(body.clone()));
     assert_eq!(status, 200);
     assert!(mock.took().raw);
@@ -152,17 +145,9 @@ fn chat_tool_calls() {
 #[test]
 fn sampling_params_accepted() {
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
-    let body = json!({
-        "prompt": "a",
-        "temperature": 0.8,
-        "top_p": 0.95,
-        "top_k": 40,
-        "min_p": 0.05,
-        "seed": 42,
-        "presence_penalty": 0.5,
-        "frequency_penalty": -0.25,
-        "repetition_penalty": 1.1,
-    });
+    let body = json!({"prompt": "a", "temperature": 0.8, "top_p": 0.95, "top_k": 40,
+        "min_p": 0.05, "seed": 42, "presence_penalty": 0.5, "frequency_penalty": -0.25,
+        "repetition_penalty": 1.1});
     assert_eq!(json(&slot, "/v1/completions", Some(body)).0, 200);
 }
 
@@ -179,11 +164,8 @@ fn forced_tool_choice() {
     let tool = json!({"type": "function", "function": {"name": "ping"}});
     // Mismatched function name fails on both whole and SSE.
     let bad_slot = unguided_slot("pong{}<tool_call|>", tool_parser());
-    let req = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [tool],
-        "tool_choice": tool,
-    });
+    let req = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool],
+        "tool_choice": tool});
     let (status, got) = json(&bad_slot, "/v1/chat/completions", Some(req.clone()));
     assert_eq!(status, 500);
     let message = got["error"]["message"].as_str().unwrap();

@@ -107,44 +107,25 @@ fn build_tuner(
 }
 
 impl Served {
-    /// Given `at`, a tuner profiles `engine` at that recipe.
-    pub fn new(
+    /// Tunes `engine` at `at`. One rank reloads under `mode`.
+    pub(crate) fn new(
         load: &Load,
         generate: Generate,
         engine: &mut Engine,
         at: Option<(&Graph, &Recipe)>,
         batched: bool,
-    ) -> Self {
-        let wake = Wake::default();
-        let tune = at.map(|at| {
-            let tuner = build_tuner(load, engine, at, &wake, batched);
-            Arc::new(Fixed(tuner)) as Arc<dyn Tune>
-        });
-        Self {
-            generate,
-            wake,
-            tune,
-        }
-    }
-
-    /// Like `new`, allowing `/tune/apply` under `mode` on a single rank.
-    pub(crate) fn tuned(
-        load: &Load,
-        generate: Generate,
-        engine: &mut Engine,
-        at: Option<(&Graph, &Recipe)>,
-        batched: bool,
-        mode: ReloadMode,
+        mode: Option<ReloadMode>,
     ) -> (Self, Option<Arc<Tuner>>) {
         let wake = Wake::default();
         let (tune, live) = match at {
             Some(at) => {
                 let tuner = build_tuner(load, engine, at, &wake, batched);
-                if load.options.ranks.alone() {
-                    let tuner = Arc::new(tuner.reload_mode(mode));
-                    (Some(tuner.clone() as Arc<dyn Tune>), Some(tuner))
-                } else {
-                    (Some(Arc::new(Fixed(tuner)) as Arc<dyn Tune>), None)
+                match mode.filter(|_| load.options.ranks.alone()) {
+                    Some(mode) => {
+                        let tuner = Arc::new(tuner.reload_mode(mode));
+                        (Some(tuner.clone() as Arc<dyn Tune>), Some(tuner))
+                    }
+                    None => (Some(Arc::new(Fixed(tuner)) as Arc<dyn Tune>), None),
                 }
             }
             None => (None, None),

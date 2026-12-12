@@ -138,6 +138,18 @@ pub(crate) fn budget(
     }
 }
 
+/// Sends steps to `sink`, dropping `ask` once sending stops.
+pub(crate) fn sender(sink: mpsc::Sender<Step>, mut ask: Option<Ask>) -> impl FnMut(Step) -> bool {
+    move |step: Step| {
+        let last = matches!(step, Step::Done { .. });
+        let sent = sink.send(step).is_ok();
+        if last || !sent {
+            drop(ask.take());
+        }
+        sent
+    }
+}
+
 /// Starts the answer to `prompt` on the model's generator.
 fn start(
     model: &Model,
@@ -146,7 +158,7 @@ fn start(
     asked: Option<usize>,
     common: Common,
     parsing: Parsing,
-    mut ask: Option<Ask>,
+    ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
     let generator = model
         .generator
@@ -201,15 +213,7 @@ fn start(
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
     let (id, route) = fresh_id(kind);
-    let each = move |step: Step| {
-        let last = matches!(step, Step::Done { .. });
-        let sent = sink.send(step).is_ok();
-        // The answer ended, or the client left.
-        if last || !sent {
-            drop(ask.take());
-        }
-        sent
-    };
+    let each = sender(sink, ask);
     let each = watched(&id, route, &model.info.name, prompt_tokens, each);
     generator
         .generate_visual(prompt, visual, params, Box::new(each))

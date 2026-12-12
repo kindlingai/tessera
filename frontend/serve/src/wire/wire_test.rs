@@ -199,11 +199,8 @@ fn caps_parallel_calls() {
     ]));
     let slot = loaded_with(&mock, true, Some(tags_parser(false)));
     let tool = json!({"type": "function", "function": {"name": "ping"}});
-    let body = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [tool],
-        "parallel_tool_calls": false,
-    });
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [tool],
+        "parallel_tool_calls": false});
     let (status, got) = json(&slot, "/v1/chat/completions", Some(body.clone()));
     assert_eq!(status, 200);
     let calls = got["choices"][0]["message"]["tool_calls"]

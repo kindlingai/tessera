@@ -4,7 +4,7 @@
 mod responses_test;
 mod stream;
 
-use crate::answer::{ask, budget, force_prefix, sampling};
+use crate::answer::{ask, budget, force_prefix, sampling, sender};
 use crate::http::{Body, Request, Response};
 use crate::wire::{self, Bag, Bagged, Refusal, bad, next_id, paths, refuse};
 use crate::{Model, Slot, thinking_budget, with_model};
@@ -86,15 +86,10 @@ enum Input {
 struct ToolDef {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
     parameters: Option<Value>,
-    #[serde(default)]
     strict: Option<bool>,
-    #[serde(default)]
     tools: Option<Vec<ToolDef>>,
     #[serde(flatten)]
     extra: Bag,
@@ -104,7 +99,6 @@ struct ToolDef {
 struct ReasoningSpec {
     #[serde(default, deserialize_with = "wire::effort")]
     effort: Option<String>,
-    #[serde(default)]
     summary: Option<String>,
     #[serde(flatten)]
     extra: Bag,
@@ -124,9 +118,7 @@ enum TextFormat {
     JsonSchema {
         name: String,
         schema: Value,
-        #[serde(default)]
         description: Option<String>,
-        #[serde(default)]
         strict: Option<bool>,
         #[serde(flatten)]
         extra: Bag,
@@ -135,9 +127,7 @@ enum TextFormat {
 
 #[derive(Deserialize)]
 struct TextSpec {
-    #[serde(default)]
     format: Option<TextFormat>,
-    #[serde(default)]
     verbosity: Option<String>,
     #[serde(flatten)]
     extra: Bag,
@@ -146,45 +136,27 @@ struct TextSpec {
 #[derive(Deserialize)]
 struct Create {
     input: Input,
-    #[serde(default)]
     instructions: Option<String>,
-    #[serde(default)]
     previous_response_id: Option<String>,
-    #[serde(default)]
     store: Option<bool>,
-    #[serde(default)]
     tools: Option<Vec<ToolDef>>,
-    #[serde(default)]
     tool_choice: Option<Value>,
-    #[serde(default)]
     parallel_tool_calls: Option<bool>,
-    #[serde(default)]
     max_output_tokens: Option<usize>,
     #[serde(default, deserialize_with = "thinking_budget")]
     thinking_budget: Option<u32>,
-    #[serde(default)]
     temperature: Option<f32>,
-    #[serde(default)]
     think_temperature: Option<f32>,
-    #[serde(default)]
     top_p: Option<f32>,
-    #[serde(default)]
     top_k: Option<i64>,
-    #[serde(default)]
     min_p: Option<f32>,
-    #[serde(default)]
     seed: Option<i64>,
-    #[serde(default)]
     reasoning: Option<ReasoningSpec>,
-    #[serde(default)]
     text: Option<TextSpec>,
     #[serde(default)]
     stream: bool,
-    #[serde(default)]
     metadata: Option<Value>,
-    #[serde(default)]
     truncation: Option<String>,
-    #[serde(default)]
     background: Option<bool>,
     #[serde(default, rename = "include")]
     _include: Option<Vec<String>>,
@@ -679,7 +651,7 @@ fn start(
     model: &Model,
     store: Arc<dyn ResponseStore>,
     body: &[u8],
-    mut ask: Option<Ask>,
+    ask: Option<Ask>,
 ) -> Result<Started, Refusal> {
     let req: Create = wire::parse(model, body)?;
     if req.background == Some(true) {
@@ -801,14 +773,7 @@ fn start(
     let input_tokens = prompt.len();
     let (sink, steps) = mpsc::channel();
     let id = next_id("resp");
-    let each = move |step: Step| {
-        let last = matches!(step, Step::Done { .. });
-        let sent = sink.send(step).is_ok();
-        if last || !sent {
-            drop(ask.take());
-        }
-        sent
-    };
+    let each = sender(sink, ask);
     let each = watch::watched(&id, "/v1/responses", &model.info.name, input_tokens, each);
     generator
         .generate(prompt, params, Box::new(each))
