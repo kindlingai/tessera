@@ -384,7 +384,7 @@ fn batch_dflash_knobs() {
     assert_eq!(stepped(&mut batch, prompts).2, want);
     // Every `spec:*` knob is live or boot-only.
     let boot: std::collections::BTreeSet<&str> = "dflash_overlap ttt_lr ttt_every beam_passes \
-        beam_width beam_chain_conf beam_fork_gap tree_budget tree_width"
+        beam_width beam_chain_conf beam_fork_gap tree_budget tree_width dual_dwell dual_margin"
         .split_whitespace()
         .collect();
     let mut seen = std::collections::BTreeSet::new();
@@ -474,4 +474,121 @@ fn dflash_qsa_sampling() {
     );
     assert_eq!(solo, want);
     assert_eq!(toy.run(toy.target(), None, vec![ask()]), vec![want]);
+}
+
+fn parse_knobs(spec: &str) -> tessera_lower::Knobs {
+    let mut k = tessera_lower::Knobs::default();
+    spec.split_whitespace().for_each(|s| k.parse(s).unwrap());
+    k
+}
+
+fn adp_spec(k: usize) -> tessera_speculate_core::spec_len::SpecLen {
+    tessera_speculate_core::spec_len::SpecLen::adaptive(
+        k,
+        tessera_speculate_core::spec_len::CostModel::dflash(),
+    )
+    .with_block_draft()
+    .with_fine_levels()
+    .with_conf_prior()
+    .with_allow_zero()
+}
+
+/// Live `spec:draft_mode=1` bypasses drafting, keeps timing, and syncs TP.
+#[test]
+fn draft_mode_off() {
+    use tessera_speculate_core::spec_len::{SpecLen, SpecStats};
+
+    let toy = Toy::new(toy_pair(2, 32, None), 32, (83, 89));
+    let prompts: &[(&[u32], usize)] = &[(&[2, 5, 1, 7, 3, 4, 6], 6)];
+    let want = toy.solo(prompts);
+    let (off, def) = (
+        parse_knobs("spec:draft_mode=1 spec:suffix_min=0"),
+        tessera_lower::Knobs::default(),
+    );
+    // Fresh batched `draft_mode=1` executes zero drafter taps.
+    let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
+    let got_off = {
+        let mut b = BatchDFlash::new(&mut te, &mut dr).unwrap();
+        b.apply_knobs(&off, None);
+        stepped(&mut b, prompts).2
+    };
+    assert_eq!((got_off, dr.tap_stats()), (want.clone(), (0, 0)));
+    // Same batch `off -> on` preserves learned `StepTiming`.
+    let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
+    let mut adp = adp_spec(3);
+    adp.observe_draft(2.5);
+    adp.observe_draft(2.5);
+    let mut b = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_spec_len(adp);
+    let run_s = |b: &mut BatchDFlash, k: &tessera_lower::Knobs| {
+        b.apply_knobs(k, None);
+        let ev = run_all(b, asks(prompts));
+        (ids_of(&ev), SpecStats::from_events(&ev[0]).drafted)
+    };
+    assert_eq!(run_s(&mut b, &off), (want.clone(), 0));
+    b.apply_knobs(&def, None);
+    assert_eq!(b.cfg.spec_len.timing().draft_ms(), Some(2.5));
+    let (g2, d2) = run_s(&mut b, &def);
+    assert!(g2 == want && d2 > 0);
+    // Solo `draft_mode=1` runs zero drafter taps with greedy parity.
+    let (mut te, mut dr) = (toy.target(), toy.drafter());
+    let solo_off = {
+        let mut s = Speculate::new(&mut te, &mut dr).unwrap();
+        s.apply_knobs(&off);
+        collect_ids(&spec_events(|e| s.generate(req(prompts[0].0, 6), e)).0)
+    };
+    assert_eq!((solo_off, dr.tap_stats()), (want[0].clone(), (0, 0)));
+    // 2-rank TP syncs live `SpecLen` knobs to followers.
+    let tp_a = parse_knobs("spec:draft_mode=3 spec:max_k=2 spec:lp_scale=1450 spec:skip_min=2");
+    let tp_b = parse_knobs("spec:draft_mode=2 spec:max_k=1");
+    let (ta, tb) = with_tp_batch(&toy, None, |b| (run_s(b, &tp_a).0, run_s(b, &tp_b).0));
+    assert_eq!((ta, tb), (want.clone(), want));
+    let dk = parse_knobs("spec:dual_dwell=12 spec:dual_margin=150 spec:lp_scale=1450");
+    let sel = tessera_speculate::DualSelector::new(SpecLen::fixed(4), SpecLen::fixed(4))
+        .with_knobs(|k, n| dk.get(k, n));
+    assert_eq!((sel.dwell, sel.margin), (12, 0.15));
+    assert_eq!(sel.dflash.lp_scale_milli(), 1450);
+    assert_eq!(sel.mtp.lp_scale_milli(), 1450);
+}
+
+/// `SpecLen::tuned` handles `lp_scale`, `max_k`, `SkipCfg`, and wire round-trip.
+#[test]
+fn tuned_spec_len() {
+    use tessera_engine_comm::{Reader, Writer};
+    use tessera_speculate_core::spec_len::{DraftAction as A, SkipEvent as E, SkipState, SpecLen};
+
+    let boot = adp_spec(7);
+    let tune = |s: &str| {
+        let k = parse_knobs(s);
+        boot.tuned(&|c, n| k.get(c, n))
+    };
+    assert_eq!(boot.tuned(&|_, _| None), boot);
+    let sharp = tune("spec:lp_scale=1450");
+    let soft = tune("spec:lp_scale=500");
+    let lp = 0.70_f32.ln();
+    assert!(sharp.cond(1, Some(lp)) > boot.cond(1, Some(lp)));
+    assert!(soft.cond(1, Some(lp)) < boot.cond(1, Some(lp)));
+    assert_eq!(sharp.cond(1, Some(f32::NAN)), boot.cond(1, Some(f32::NAN)));
+    let fixed = tune("spec:draft_mode=2 spec:max_k=12");
+    assert!(!fixed.is_adaptive() && !fixed.allow_zero() && fixed.max_k() == 7);
+    let capped = tune(
+        "spec:draft_mode=3 spec:max_k=3 spec:lp_scale=1450 spec:cal_prior=2500 \
+         spec:cal_pos_decay=850 spec:skip_min=1 spec:skip_max=6 spec:zero_streak=2",
+    );
+    let sk = capped.skip_cfg();
+    assert_eq!((capped.max_k(), capped.lp_scale_milli()), (3, 1450));
+    assert_eq!((capped.prior, capped.pos_decay), (2.5, 0.85));
+    assert_eq!((sk.min, sk.max, sk.zero_streak), (1, 6, 2));
+    let mut st = SkipState::default();
+    let z = E::Verified(&capped, 3, 0, 0);
+    let r = E::Ready(&capped, 3);
+    assert_eq!((st.step(z), st.step(z)), (A::Run, A::Run));
+    assert_eq!((st.step(r), st.step(r)), (A::Skip, A::Probe));
+    let mut w = Writer(Vec::new());
+    capped.encode(&mut w);
+    assert_eq!(SpecLen::decode(&mut Reader(&w.0)), Some(capped));
+    let n = w.0.len();
+    w.0[n - 16..n - 12].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(SpecLen::decode(&mut Reader(&w.0)), None);
 }

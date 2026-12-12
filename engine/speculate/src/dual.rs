@@ -123,6 +123,19 @@ impl DualSelector {
         self
     }
 
+    /// Takes runtime speculation knobs for both drafters and switching.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.dflash = self.dflash.tuned(&knob);
+        self.mtp = self.mtp.tuned(&knob);
+        if let Some(dwell) = knob("spec", "dual_dwell") {
+            self.dwell = dwell;
+        }
+        if let Some(margin) = knob("spec", "dual_margin") {
+            self.margin = margin as f64 / 1000.0;
+        }
+        self
+    }
+
     /// Returns a fresh selector for a new request.
     pub fn fresh(&self) -> Self {
         let mut fresh = Self::new(self.dflash.fresh(), self.mtp.fresh())

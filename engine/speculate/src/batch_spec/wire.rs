@@ -4,6 +4,7 @@ use super::tuned::Policy;
 use super::{Admitted, retire_from};
 use crate::batch_dual::round::{Round, SlotDraft};
 use crate::solo::decode_told;
+use crate::spec_len::SpecLen;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, ExactAdopt, Request, Sink, queue_request};
 use tessera_models::dflash_ttt::TttState;
@@ -78,13 +79,22 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         };
         let timing = D::take_timing(self);
         let ttt = self.draft.ttt().map_or_else(Vec::new, TttState::take_wire);
+        let spec = std::mem::take(&mut self.cfg.spec_sync).then(|| self.cfg.spec_len.clone());
         let (hash, policy) = (self.core.hash, Policy::of(self));
         let target = &mut self.core.target;
         for a in &admitted {
             target.set_slot_visual(a.slot, a.request.visual.clone());
         }
         if target.rank().is_some() {
-            let msg = encode_round(hash, &cancelled, &admitted, timing, policy, &ttt);
+            let msg = encode_round(
+                hash,
+                &cancelled,
+                &admitted,
+                timing,
+                policy,
+                &ttt,
+                spec.as_ref(),
+            );
             let _ = target.told(&msg)?;
         }
         self.apply_round(timing, &ttt, &cancelled);
@@ -106,7 +116,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             let Some(told) = target.told(&mine)? else {
                 return Ok(());
             };
-            let Some((want_hash, cancelled, admitted, timing, policy, ttt)) =
+            let Some((want_hash, cancelled, admitted, timing, policy, ttt, spec)) =
                 decode_told(&told, decode_round)?
             else {
                 return Ok(());
@@ -115,6 +125,9 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
                 return Err(RunError::OutputsDisagree.into());
             }
             policy.set(self);
+            if let Some(sl) = spec {
+                D::sync_spec(self, sl);
+            }
             self.apply_round(timing, &ttt, &cancelled);
             self.run_round(admitted, true)?;
         }
@@ -131,6 +144,7 @@ pub(crate) fn encode_round(
     timing: Option<(u32, f64)>,
     policy: Policy,
     ttt: &[u8],
+    spec: Option<&SpecLen>,
 ) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.u32(BATCH_STEP_TAG)
@@ -146,8 +160,11 @@ pub(crate) fn encode_round(
         None => w.u32(0),
     };
     policy.encode(&mut w);
-    if !ttt.is_empty() {
+    if !ttt.is_empty() || spec.is_some() {
         w.bytes(ttt);
+    }
+    if let Some(s) = spec {
+        s.encode(&mut w);
     }
     w.0
 }
@@ -159,6 +176,7 @@ pub(crate) type DecodedRound = (
     Option<(u32, f64)>,
     Policy,
     Vec<u8>,
+    Option<SpecLen>,
 );
 
 pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
@@ -188,6 +206,11 @@ pub(crate) fn decode_round(bytes: &[u8]) -> Option<DecodedRound> {
     } else {
         r.bytes()?.to_vec()
     };
+    let spec = if r.0.is_empty() {
+        None
+    } else {
+        Some(SpecLen::decode(&mut r)?)
+    };
     r.0.is_empty()
-        .then_some((hash, cancelled, admitted, timing, policy, ttt))
+        .then_some((hash, cancelled, admitted, timing, policy, ttt, spec))
 }

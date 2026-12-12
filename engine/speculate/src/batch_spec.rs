@@ -63,6 +63,7 @@ pub struct BatchCore<'a> {
     pub(crate) suffix: SuffixCfg,
     pub(crate) gumbel_coupled: bool,
     pub(crate) draft_temp_cap_milli: usize,
+    pub(crate) draft_off: bool,
     pub hash: u32,
     pub load: LoadGauge,
     visual_reuse: bool,
@@ -107,6 +108,7 @@ impl<'a> BatchCore<'a> {
             suffix: SuffixCfg::default(),
             gumbel_coupled: false,
             draft_temp_cap_milli: 0,
+            draft_off: false,
             hash: FNV_SEED,
             load: LoadGauge::default(),
             visual_reuse: false,
@@ -870,7 +872,11 @@ impl BatchMtp<'_> {
         d.draft_vocab.observe(&v.committed);
         v.mark(&mut round.keep);
         let (off, old_start) = (v.off, v.old_start as u32);
-        let avail = self.draft.depth.min(seq.room(self.core.max_ctx));
+        let avail = if self.core.draft_off {
+            0
+        } else {
+            self.draft.depth.min(seq.room(self.core.max_ctx))
+        };
         if v.fin {
             round.finished[i] = true;
             v.committed.truncate(v.keep_n);

@@ -286,6 +286,9 @@ impl BatchMtp<'_> {
         items: &[MtpEnd],
         taps: &TapsBuf,
     ) -> Result<(), Error> {
+        if self.core.draft_off {
+            return Ok(());
+        }
         let (width, cap) = (self.draft.drafter.hidden(), self.draft.drafter.context());
         for range in chunk_ranges(items.iter().map(|it| it.3.len()), cap) {
             let spans: Vec<MtpSpan<'_>> = items[range]

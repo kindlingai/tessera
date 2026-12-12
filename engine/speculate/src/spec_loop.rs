@@ -108,6 +108,7 @@ struct DFlashCtx<'a> {
     pol: Option<MtpPolicy>,
     dims: [usize; 6],
     overlap: bool,
+    draft_off: bool,
     tree: Option<TreeConfig>,
     timing: DFlashTiming,
     last_anchor: Option<u32>,
@@ -144,11 +145,13 @@ impl<'a> DFlashCtx<'a> {
                 && req.request.guide.is_none()
                 && req.request.min_tokens == 0
         });
+        let draft_off = pol.draft_off;
         Self {
             dr,
             pol: Some(pol),
             dims,
             overlap,
+            draft_off,
             tree,
             timing: DFlashTiming::new(t.rank(), req.request.guide.is_some(), policy),
             last_anchor: None,
@@ -193,7 +196,7 @@ impl SoloDraft for DFlashCtx<'_> {
         start: usize,
         n_rows: usize,
     ) -> Result<bool, Error> {
-        if !self.overlap || self.tree.is_some() {
+        if self.draft_off || !self.overlap || self.tree.is_some() {
             return Ok(false);
         }
         let [block, _, _, d_ctx, drop, _] = self.dims;
@@ -231,6 +234,9 @@ impl SoloDraft for DFlashCtx<'_> {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
+        if self.draft_off {
+            return Ok(());
+        }
         let [block, tap_w, _, d_ctx, drop, _] = self.dims;
         let end = pos + len;
         if end > drop && (p.len() - drop) + block <= d_ctx {
@@ -271,7 +277,7 @@ impl SoloDraft for DFlashCtx<'_> {
         let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
         let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
-        let fits = start + block <= max_ctx && d_start + block <= d_ctx;
+        let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
         if rem == 0 {
             if d_start > st.state.taps.ctx_pos() && fits {
                 let w0 = dr.draft_wants();
@@ -365,7 +371,7 @@ impl SoloDraft for DFlashCtx<'_> {
         let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
         let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
-        let fits = start + block <= max_ctx && d_start + block <= d_ctx;
+        let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
         let room = rem.saturating_sub(1).min(max_ctx.saturating_sub(start + 1));
         let slim = room
             .min(t.exact_tail_slack())
@@ -464,7 +470,9 @@ impl SoloDraft for DFlashCtx<'_> {
         let next = start + commit;
         let max_k = dr.max_draft_k(false).min(st.state.spec.max_k());
         let avail = max_k.min(max_ctx.saturating_sub(next + 1));
-        let fits = next + block <= max_ctx && next.saturating_sub(drop) + block <= d_ctx;
+        let fits = !self.draft_off
+            && next + block <= max_ctx
+            && next.saturating_sub(drop) + block <= d_ctx;
         let block_taps = if dr.take_overlap_launched() {
             let d_end = next.saturating_sub(drop);
             dr.tap_rows += commit as u64;

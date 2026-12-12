@@ -43,6 +43,7 @@ impl<'a> MtpSpeculate<'a> {
             policy: MtpPolicy {
                 spec,
                 suffix: SuffixCfg::default(),
+                draft_off: false,
             },
             prefill_chunk: None,
         })
@@ -56,7 +57,9 @@ impl<'a> MtpSpeculate<'a> {
 
     /// Takes runtime speculation knobs.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
-        self.policy.suffix = SuffixCfg::from_knob(knob);
+        self.policy.spec = self.policy.spec.tuned(&knob);
+        self.policy.suffix = SuffixCfg::from_knob(&knob);
+        self.policy.draft_off = knob("spec", "draft_mode").unwrap_or(0) == 1;
         self
     }
 }
@@ -86,6 +89,7 @@ fn run_mtp_req(
         depth,
         spec: Some(policy.spec),
         scfg,
+        draft_off: policy.draft_off,
     };
     run_solo(target, &mut solo, req, emit)
 }
@@ -97,6 +101,7 @@ struct MtpSolo<'a> {
     max_ctx: usize,
     spec: Option<SpecLen>,
     scfg: SuffixCfg,
+    draft_off: bool,
 }
 
 struct MtpState {
@@ -130,7 +135,7 @@ impl SoloDraft for MtpSolo<'_> {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        if prompt.len() <= self.max_ctx {
+        if !self.draft_off && prompt.len() <= self.max_ctx {
             let t = &prompt[pos + 1..pos + len + 1];
             let d = &mut *self.drafter;
             d.run_taps(target, (0, pos as u32), t, taps.as_in(), Wants::NONE, true)?;
@@ -147,9 +152,12 @@ impl SoloDraft for MtpSolo<'_> {
         let suffix = SuffixState::new(self.scfg, &hist);
         let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
         vocab.observe(&[anchor]);
-        let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
-        let (pstart, ptoks, ptaps) =
-            split_tail_prefill(target, drafter, 0, pos, pend, at.taps, hidden)?;
+        let (pstart, ptoks, ptaps) = if self.draft_off {
+            (pos as u32, Vec::new(), TapsBuf::Host(Vec::new()))
+        } else {
+            let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();
+            split_tail_prefill(target, drafter, 0, pos, pend, at.taps, hidden)?
+        };
         Ok(MtpState {
             pstart,
             ptoks,
@@ -183,6 +191,21 @@ impl SoloDraft for MtpSolo<'_> {
         let flush = |d: &mut MtpDrafter, t: &mut dyn Hooks| {
             d.run_taps(t, (0, *pstart), ptoks, ptaps.as_in(), Wants::NONE, true)
         };
+        if self.draft_off {
+            *last_lp = None;
+            let room = remaining
+                .saturating_sub(1)
+                .min(max_ctx.saturating_sub(start + 1));
+            let slim = room.min(target.exact_tail_slack());
+            if remaining > 0
+                && let Some(drafts) = suffix.peek_direct(hist, slim)
+            {
+                suffix.set_direct(drafts.len());
+                warm_solo_ple(target, 0, start, anchor, &drafts);
+                return Ok(Some(drafts));
+            }
+            return Ok(None);
+        }
         if remaining == 0 {
             if !ptoks.is_empty() && (*pstart as usize + ptoks.len()) <= max_ctx {
                 flush(drafter, target)?;
@@ -242,6 +265,9 @@ impl SoloDraft for MtpSolo<'_> {
         }
         st.hist.extend_from_slice(&posterior[..commit]);
         st.vocab.observe(&posterior[..commit]);
+        if self.draft_off {
+            return Ok(());
+        }
         st.pstart = start as u32;
         st.ptoks = posterior[..commit].to_vec();
         taps.keep_rows(commit, self.hidden);

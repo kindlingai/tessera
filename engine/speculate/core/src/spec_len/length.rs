@@ -29,7 +29,7 @@ const FRESH_WINDOW: u32 = 64;
 const EXPIRE_TICKS: u32 = 512;
 const DEFAULT_GAMMA: f64 = 0.75;
 const GAMMAS: [f64; 6] = [0.55, 0.65, 0.75, 0.85, 0.92, 1.0];
-const ZERO_STREAK_SKIP: u8 = 5;
+pub(super) const ZERO_STREAK_SKIP: u8 = 5;
 
 /// Chooses draft lengths. Ranks name a choice by its index.
 pub(super) trait Length: Sync {
@@ -633,7 +633,8 @@ impl SkipCooldown {
             return DraftAction::Probe;
         }
         if spec.choose(None, avail, 0) == 0 {
-            self.arm(SKIP_MIN, SKIP_MIN - 1, 0);
+            let smin = spec.skip.min;
+            self.arm(smin, smin.saturating_sub(1), 0);
             return DraftAction::Skip;
         }
         DraftAction::Run
@@ -652,12 +653,13 @@ impl SkipCooldown {
             self.reset();
             return;
         }
+        let (smin, smax) = (spec.skip.min, spec.skip.max);
         if action == DraftAction::Run {
             self.probe_hits = 0;
             if verified_k == 0 {
                 self.zero_streak = self.zero_streak.saturating_add(1);
-                if self.zero_streak >= ZERO_STREAK_SKIP {
-                    self.arm(SKIP_MIN, SKIP_MIN, 0);
+                if self.zero_streak >= spec.skip.zero_streak {
+                    self.arm(smin, smin, 0);
                 }
             } else {
                 self.zero_streak = 0;
@@ -668,15 +670,15 @@ impl SkipCooldown {
             return;
         }
         if verified_k == 0 {
-            self.arm(self.cooldown, self.cooldown.max(SKIP_MIN), 0);
+            self.arm(self.cooldown, self.cooldown.max(smin), 0);
         } else if accepted > 0 && spec.choose(None, avail, 0) > 0 {
             self.reset();
         } else if accepted > 0 {
             let hits = self.probe_hits.saturating_add(1);
-            let (rem, next) = if hits >= 2 { (SKIP_MIN, 0) } else { (0, hits) };
-            self.arm(SKIP_MIN, rem, next);
+            let (rem, next) = if hits >= 2 { (smin, 0) } else { (0, hits) };
+            self.arm(smin, rem, next);
         } else {
-            let cd = (self.cooldown.max(SKIP_MIN) * 2).min(SKIP_MAX);
+            let cd = (self.cooldown.max(smin) * 2).min(smax);
             self.arm(cd, cd, 0);
         }
     }
