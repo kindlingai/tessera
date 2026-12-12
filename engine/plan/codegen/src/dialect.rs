@@ -282,9 +282,11 @@ fn hip_round_e4m3(soft: &str) -> String {
     format!(
         "#if defined(__gfx950__)
 f_fn float f_rounded_e4m3(float x) {{
-    float v = x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
-    u32 p = __builtin_amdgcn_cvt_pk_fp8_f32(v, v, 0u, false);
-    return x == 0.0f ? 0.0f : __builtin_amdgcn_cvt_f32_fp8(p, 0);
+    float v = __builtin_fminf(448.0f, __builtin_fmaxf(-448.0f, x));
+    v = __builtin_isnan(x) ? x : v;
+    // Match software rounding of negative zero.
+    u32 p = __builtin_amdgcn_cvt_pk_fp8_f32(v + 0.0f, v + 0.0f, 0u, false);
+    return __builtin_amdgcn_cvt_f32_fp8(p, 0);
 }}
 #else
 {soft}#endif
