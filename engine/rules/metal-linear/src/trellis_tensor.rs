@@ -3,6 +3,7 @@
 use crate::trellis_metal::{
     BLOCK, GUESS, MetalPickGroup, THREADS as TURN_THREADS, fixed, max_pick_tiles,
 };
+use crate::trellis_picked_sk::MetalTurnIn;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
@@ -26,7 +27,16 @@ const SMEM: usize = DENSE_SMEM + ROWS * 4;
 
 pub(crate) const TX_THREADS: usize = THREADS;
 
-pub(crate) fn dense_source(book: u32) -> Source {
+/// `SOURCE` and the A8 kernels, as one library.
+pub(crate) fn a8_text() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| [SOURCE, tessera_metal_trellis_a8::A8_METAL].join("\n"))
+}
+
+pub(crate) fn dense_source(book: u32, a8: u32) -> Source {
+    if a8 != 0 {
+        return Source::metal(a8_text(), tessera_metal_trellis_a8::entry(a8));
+    }
     source(match book {
         0 => "tm_densetx_mcg",
         1 => "tm_densetx_mul1",
@@ -103,6 +113,27 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
         threads: TURN_THREADS,
     };
     vec![Launch { args, shape }]
+}
+
+/// Tensor-op rows: padded half, or int8 and scales for `a8`.
+pub(crate) fn tx_rows(turn_in: MetalTurnIn, reads: Vec<Read>, a8: u32) -> Draft {
+    use tessera_metal_trellis_a8::{A8Prep, prep_words};
+    let [m, k] = turn_in.shape;
+    if a8 != 0 {
+        let text = a8_text();
+        let prep = A8Prep {
+            m,
+            k,
+            mode: a8,
+            text,
+        };
+        return Draft::new(prep, reads, prep_words(m, k, a8)).choice(1);
+    }
+    let pad = MetalTurnIn {
+        pad: true,
+        ..turn_in
+    };
+    Draft::new(pad, reads, (m.next_multiple_of(ROWS) * k) / 2).choice(1)
 }
 
 /// Hoisted rotation draft for grouped prefill tiles of height `bm`.

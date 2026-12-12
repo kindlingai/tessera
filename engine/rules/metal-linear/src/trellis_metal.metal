@@ -29,10 +29,13 @@ enum TmBook : uint {
     TM_BOOK_PMUL1X_F16 = 3u,
     TM_BOOK_PMUL1X = 4u,
     TM_BOOK_MUL1_F16 = 5u,
+    // pmul1x-f16 as int8 codes, for int8 tensor ops.
+    TM_BOOK_PMUL1X_I8 = 6u,
 };
 
 static inline constexpr bool tm_is_pair(uint book) {
-    return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X_F16 || book == TM_BOOK_PMUL1X;
+    return book == TM_BOOK_PMCGX || book == TM_BOOK_PMUL1X_F16 || book == TM_BOOK_PMUL1X
+        || book == TM_BOOK_PMUL1X_I8;
 }
 
 // The accumulator factor: f16 books use `128 * half(0x1EEE)`.
@@ -149,6 +152,12 @@ static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
     return fma(h, half4(0.0078125h), half4(-11.984375h));
 }
 
+// Two pairs as int8 `(S - 510) / 4`, ties to zero.
+static inline half4 tm_decode_pmul1x_i8_2(uint w0, uint w1) {
+    int4 e = int4(tm_pmul1x_sums(w0, w1)) - 509;
+    return half4((e - (e >> 31)) >> 2);
+}
+
 static inline half4 tm_decode_pmul1x2(uint w0, uint w1) {
     return tm_mul1_lut4(tm_pmul1x_sums(w0, w1));
 }
@@ -157,6 +166,7 @@ template <uint BOOK>
 static inline half4 tm_decode_pair2(uint w0, uint w1) {
     if constexpr (BOOK == TM_BOOK_PMUL1X) return tm_decode_pmul1x2(w0, w1);
     if constexpr (BOOK == TM_BOOK_PMUL1X_F16) return tm_decode_pmul1x_f16_2(w0, w1);
+    if constexpr (BOOK == TM_BOOK_PMUL1X_I8) return tm_decode_pmul1x_i8_2(w0, w1);
     return tm_decode_pmcgx2(w0, w1);
 }
 

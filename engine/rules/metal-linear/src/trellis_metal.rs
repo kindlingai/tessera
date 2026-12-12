@@ -5,7 +5,7 @@ use crate::trellis_picked_sk::{
     why_picked,
 };
 use crate::trellis_tensor::{
-    DENSE_SMEM, ROWS as TX_ROWS, TX_THREADS, dense_source, pick_turn_draft, tensor_way,
+    DENSE_SMEM, ROWS as TX_ROWS, TX_THREADS, dense_source, pick_turn_draft, tensor_way, tx_rows,
 };
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::Dense;
@@ -16,6 +16,7 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
+use tessera_metal_trellis_a8::prep_words;
 
 pub(crate) const BLOCK: usize = 128;
 pub(crate) const THREADS: usize = 256;
@@ -58,6 +59,8 @@ tessera_registry::knob_table! {
     split_cap = 8, knob 1..=16;
     mid_rows = 16, knob 8..=64;
     pf32_max_rows = 32, knob 16..=2048;
+    a8 = 0, knob 0..=1;
+    a8_scale = 0, knob 0..=1;
 }
 
 tessera_registry::knob_table! {
@@ -179,9 +182,10 @@ fn smem_bytes(m: usize, n: usize, book: u32, mid_rows: usize, pf32_max_rows: usi
 
 fn metal_needs(t: &TrellisMetal) -> Needs {
     if t.tx {
+        // Int8 weights take half the group memory.
         return Needs {
             tensor_ops: true,
-            ..Needs::metal(TX_THREADS, DENSE_SMEM)
+            ..Needs::metal(TX_THREADS, DENSE_SMEM >> usize::from(t.a8 != 0))
         };
     }
     let [m, n, _] = t.shape;
@@ -196,6 +200,7 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
 
 fn dense_name(t: &TrellisMetal) -> &'static str {
     let base = match (t.tx, t.turned_in || t.turned_out) {
+        _ if t.tx && t.a8 != 0 => "trellis_turned_a8",
         (true, true) => "trellis_turned_tx",
         (true, false) => "trellis_metal_tx",
         (false, true) => "trellis_turned",
@@ -215,7 +220,7 @@ fn dense_name(t: &TrellisMetal) -> &'static str {
     emits = crate::f32_only,
     needs = metal_needs(self),
     order = Order::PerConfig,
-    source = if self.tx { dense_source(self.book) } else { fixed(entry(self)) },
+    source = if self.tx { dense_source(self.book, self.a8) } else { fixed(entry(self)) },
     launches = launches,
     load = load,
     load_key = dense_load_key(self),
@@ -233,6 +238,8 @@ struct TrellisMetal {
     half_in: bool,
     rot_out: bool,
     tx: bool,
+    /// Int8 activation mode of the tensor-op way, 0 when off.
+    a8: u32,
     epi: u32,
     form: &'static dyn Stored,
 }
@@ -241,7 +248,7 @@ fn dense_load_key(t: &TrellisMetal) -> u64 {
     tessera_lower::load_key((
         t.shape,
         [t.splits, t.mid_rows, t.pf32_max_rows],
-        [t.bits, t.book, t.epi],
+        [t.bits, t.book, t.epi, t.a8],
         [
             t.turned_in,
             t.turned_out,
@@ -271,7 +278,9 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let th = if t.tx { TX_THREADS } else { THREADS };
     let down = m.div_ceil(bm);
     let groups = (n / BLOCK) * t.splits * down;
-    let x_bytes = if t.tx {
+    let x_bytes = if t.tx && t.a8 != 0 {
+        4 * prep_words(m, k, t.a8)
+    } else if t.tx {
         2 * down * TX_ROWS * k
     } else if m <= 8 || t.half_in {
         2 * m * k
@@ -431,12 +440,7 @@ fn build_drafts(
             && m >= TX_ROWS
             && i32::try_from(TX_ROWS * k).is_ok()
         {
-            let pad_turn = MetalTurnIn {
-                pad: true,
-                ..turn_in
-            };
-            let padded = m.next_multiple_of(TX_ROWS);
-            out.push(Draft::new(pad_turn, in_reads, (padded * k) / 2).choice(1));
+            out.push(tx_rows(turn_in, in_reads, t.a8));
             out.push(Draft::new(TrellisMetal { tx: true, ..matmul }, m_reads, m * n).choice(1));
         }
         return out;
@@ -454,6 +458,8 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     }
     let [m, n, k] = s.shape;
     let tune = TrellisTune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
+    let on = [tune.a8(), tune.a8_scale()];
+    let a8 = tessera_metal_trellis_a8::mode(on, [s.bits, s.book], s.turn[0].is_some(), k);
     let kernel = TrellisMetal {
         shape: s.shape,
         splits: split_k(tune, m, n, k),
@@ -467,6 +473,7 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
         half_in: false,
         rot_out: false,
         tx: false,
+        a8,
         epi: s.epi,
         form: s.form,
     };
@@ -513,6 +520,7 @@ fn try_chain_metal(tree: &Tree, d: MetalSite) -> Option<Vec<Draft>> {
         half_in: true,
         rot_out,
         tx: false,
+        a8: 0,
         epi,
         form: s.form,
     };
