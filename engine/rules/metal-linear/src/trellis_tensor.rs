@@ -36,7 +36,7 @@ pub(crate) fn dense_tx_bm(m: usize, n: usize, tune: TrellisTune<'_>, a8: u32) ->
     }
     let (nb, goal) = (n / BLOCK, tune.tx_tile_goal());
     if a8 != 0 {
-        ROWS
+        tessera_metal_trellis_a8::tile_rows(a8)
     } else if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
         16
     } else if m <= tune.pf32_max_rows() || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
