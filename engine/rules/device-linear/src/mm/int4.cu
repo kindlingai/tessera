@@ -39,13 +39,8 @@
 static __device__ __forceinline__ uint4 i4_ld_w4(const void* p, u64 pol) {
     return MM_I4_SMALL_EVICT ? fg_ld_evict4(p, pol) : ((void)pol, fg_ld_nc4(p));
 }
-static __device__ __forceinline__ void i4_cp16_w(void* d, const void* s, bool ok, u64 pol) {
-    if (MM_I4_R64_EVICT) matmul::cp16_evict(d, s, ok, pol);
-    else matmul::cp16(d, s, ok);
-}
-static __device__ __forceinline__ void i4_ldm4(u32 (&r)[4], const void* smem_ptr) {
-    mma::ldmatrix_x4(r, smem_ptr);
-}
+static __device__ __forceinline__ void i4_cp16_w(void* d, const void* s, bool ok, u64 pol) { if (MM_I4_R64_EVICT) matmul::cp16_evict(d, s, ok, pol); else matmul::cp16(d, s, ok); }
+static __device__ __forceinline__ void i4_ldm4(u32 (&r)[4], const void* p) { mma::ldmatrix_x4(r, p); }
 
 static __device__ __forceinline__ u32 i4_dec(u32 b) {
     u32 p = b * 0x1001u, v, out;
@@ -63,49 +58,27 @@ static __device__ __forceinline__ u32 i4_dec_s(u32 b, u32 sc_h) {
 #if MM_I4_FORM > 0
 static __device__ __forceinline__ u32 rf_pair_s(const u8* bp, u32 off, u32 sh, float sc) {
 #if MM_I4_FORM == 3
-    u32 byte = bp[off] >> sh;
-    return mma::f32x2_to_f16x2(float(rocmfp2_code_i(byte)) * sc,
-                              float(rocmfp2_code_i(byte >> 2u)) * sc);
+    u32 b = bp[off] >> sh;
+    return mma::f32x2_to_f16x2(float(rocmfp2_code_i(b)) * sc, float(rocmfp2_code_i(b >> 2u)) * sc);
 #else
-    return mma::f32x2_to_f16x2(float(rocmfp4_code_i(bp[off] >> sh)) * sc,
-                              float(rocmfp4_code_i(bp[off + 1u] >> sh)) * sc);
+    return mma::f32x2_to_f16x2(float(rocmfp4_code_i(bp[off] >> sh)) * sc, float(rocmfp4_code_i(bp[off + 1u] >> sh)) * sc);
 #endif
 }
-
 static __device__ __forceinline__ float rf_scale(const u8* bp, u32 ks_i) {
-#if MM_I4_FORM == 1
-    return rocmfpx_ue4m3(bp[16u + ks_i]);
-#elif MM_I4_FORM == 2
-    (void)ks_i;
-    return rocmfpx_ue4m3(bp[16u]);
-#else
-    return rocmfpx_ue4m3(bp[8u + ks_i]);
-#endif
+    return rocmfpx_ue4m3(bp[MM_I4_FORM == 3 ? (8u + ks_i) : (16u + (MM_I4_FORM == 1 ? ks_i : 0u))]);
 }
-
 static __device__ __forceinline__ void rf_load_a(const u8* sb0, const u8* sb1, u32 b_off,
                                                  u32 ks_i, u32 t, float sc0, float sc1, u32 (&a)[4]) {
-#if MM_I4_FORM == 3
-    u32 sh = (t & 1u) << 2u, off0 = b_off + (ks_i << 2u) + (t >> 1u), off8 = off0 + 2u;
-#else
-    u32 sh = ks_i << 2u, off0 = b_off + (t << 1u), off8 = off0 + 8u;
-#endif
-    a[0] = rf_pair_s(sb0, off0, sh, sc0);
-    a[1] = rf_pair_s(sb1, off0, sh, sc1);
-    a[2] = rf_pair_s(sb0, off8, sh, sc0);
-    a[3] = rf_pair_s(sb1, off8, sh, sc1);
+    u32 sh = MM_I4_FORM == 3 ? ((t & 1u) << 2u) : (ks_i << 2u);
+    u32 off0 = b_off + (MM_I4_FORM == 3 ? ((ks_i << 2u) + (t >> 1u)) : (t << 1u));
+    u32 off8 = off0 + (MM_I4_FORM == 3 ? 2u : 8u);
+    a[0] = rf_pair_s(sb0, off0, sh, sc0); a[1] = rf_pair_s(sb1, off0, sh, sc1);
+    a[2] = rf_pair_s(sb0, off8, sh, sc0); a[3] = rf_pair_s(sb1, off8, sh, sc1);
 }
 #endif
 
-union alignas(16) i4_r8_smem {
-    u32 sw[16][76];
-    float red[4][8][17];
-};
-
-union alignas(16) i4_r16_smem {
-    u32 sw[16][76];
-    float red[4][16][17];
-};
+union alignas(16) i4_r8_smem { u32 sw[16][76]; float red[4][8][17]; };
+union alignas(16) i4_r16_smem { u32 sw[16][76]; float red[4][16][17]; };
 
 template <u32 NT, u32 N_BLKS>
 static __device__ __forceinline__ void fg_int4_step(
@@ -140,8 +113,7 @@ static __device__ __forceinline__ void fg_int4_step(
             for (u32 ti = 0u; ti < NT; ti++) tmp[ti][0] = tmp[ti][1] = tmp[ti][2] = tmp[ti][3] = 0.f;
             u32 a[4];
             rf_load_a(sb0, sb1, b_off, ks_i, t, 1.0f, 1.0f, a);
-            u32 k_col = k_base + (blk << 5u) + (ks_i << 4u) + (t << 1u);
-            fg_f16_dual_mma_step<NT>(x, a, m, k, r0, k_col, g, tmp);
+            fg_f16_dual_mma_step<NT>(x, a, m, k, r0, k_base + (blk << 5u) + (ks_i << 4u) + (t << 1u), g, tmp);
             fg_scale_acc<NT>(acc, tmp, rf_scale(sb0 + b_off, ks_i), rf_scale(sb1 + b_off, ks_i));
         }
 #endif
@@ -176,9 +148,7 @@ static __device__ __forceinline__ void fg_int4_small(
             u64 off = u64(ch) * CH_B;
             for (u32 idx = lane; idx < 136u; idx += 32u) {
                 u32 lr = idx / 34u, lc = idx % 34u;
-                *reinterpret_cast<uint2*>(&sm.sw[r_base + lr][lc << 1u]) =
-                    __ldg(reinterpret_cast<const uint2*>(
-                        w + u64(n0 + r_base + lr) * row_bytes + off + (lc << 3u)));
+                *reinterpret_cast<uint2*>(&sm.sw[r_base + lr][lc << 1u]) = __ldg(reinterpret_cast<const uint2*>(w + u64(n0 + r_base + lr) * row_bytes + off + (lc << 3u)));
             }
             prim::block_sync();
             fg_int4_step<NT, 4u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
@@ -190,10 +160,7 @@ static __device__ __forceinline__ void fg_int4_small(
         const u8* wt = w + u64(n0 + r_base + (lane >> 1u)) * row_bytes + 256u + ((lane & 1u) << 4u);
         u64 off0 = u64(ch) * CH_B;
         uint4 cur0, cur1, cur2;
-        if (c16 < V4_2) {
-            cur0 = i4_ld_w4(wr0 + off0, w_pol);
-            cur1 = i4_ld_w4(wr2 + off0, w_pol);
-        }
+        if (c16 < V4_2) { cur0 = i4_ld_w4(wr0 + off0, w_pol); cur1 = i4_ld_w4(wr2 + off0, w_pol); }
         if (MM_I4_FORM != 3 && lane < 8u) cur2 = i4_ld_w4(wt + off0, w_pol);
         for (; ch + 1u < ch1; ch += 2u) {
             if (ch > ch0) prim::block_sync();
@@ -201,16 +168,11 @@ static __device__ __forceinline__ void fg_int4_small(
                 *reinterpret_cast<uint4*>(&sm.sw[r_base + r_pair][c16 << 2u]) = cur0;
                 *reinterpret_cast<uint4*>(&sm.sw[r_base + 2u + r_pair][c16 << 2u]) = cur1;
             }
-            if (MM_I4_FORM != 3 && lane < 8u) {
-                *reinterpret_cast<uint4*>(&sm.sw[r_base + (lane >> 1u)][64u + ((lane & 1u) << 2u)]) = cur2;
-            }
+            if (MM_I4_FORM != 3 && lane < 8u) *reinterpret_cast<uint4*>(&sm.sw[r_base + (lane >> 1u)][64u + ((lane & 1u) << 2u)]) = cur2;
             prim::block_sync();
             if (ch + 3u < ch1) {
                 u64 noff = u64(ch + 2u) * CH_B;
-                if (c16 < V4_2) {
-                    cur0 = i4_ld_w4(wr0 + noff, w_pol);
-                    cur1 = i4_ld_w4(wr2 + noff, w_pol);
-                }
+                if (c16 < V4_2) { cur0 = i4_ld_w4(wr0 + noff, w_pol); cur1 = i4_ld_w4(wr2 + noff, w_pol); }
                 if (MM_I4_FORM != 3 && lane < 8u) cur2 = i4_ld_w4(wt + noff, w_pol);
             }
             fg_int4_step<NT, 4u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
@@ -223,21 +185,13 @@ static __device__ __forceinline__ void fg_int4_small(
 #if MM_I4_FORM == 2
         for (u32 idx = lane; idx < 68u; idx += 32u) {
             u32 lr = idx / 17u, lc = idx % 17u;
-            *reinterpret_cast<uint2*>(&sm.sw[r_base + lr][lc << 1u]) =
-                __ldg(reinterpret_cast<const uint2*>(
-                    w + u64(n0 + r_base + lr) * row_bytes + off + (lc << 3u)));
+            *reinterpret_cast<uint2*>(&sm.sw[r_base + lr][lc << 1u]) = __ldg(reinterpret_cast<const uint2*>(w + u64(n0 + r_base + lr) * row_bytes + off + (lc << 3u)));
         }
 #else
         constexpr u32 V4_1 = (MM_I4_FORM == 3) ? 5u : 8u;
         u32 rl = lane >> 3u, cl = lane & 7u;
-        if (cl < V4_1) {
-            *reinterpret_cast<uint4*>(&sm.sw[r_base + rl][cl << 2u]) =
-                i4_ld_w4(w + u64(n0 + r_base + rl) * row_bytes + off + (cl << 4u), w_pol);
-        }
-        if (MM_I4_FORM != 3 && lane < 4u) {
-            *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][32u]) =
-                i4_ld_w4(w + u64(n0 + r_base + lane) * row_bytes + off + 128u, w_pol);
-        }
+        if (cl < V4_1) *reinterpret_cast<uint4*>(&sm.sw[r_base + rl][cl << 2u]) = i4_ld_w4(w + u64(n0 + r_base + rl) * row_bytes + off + (cl << 4u), w_pol);
+        if (MM_I4_FORM != 3 && lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[r_base + lane][32u]) = i4_ld_w4(w + u64(n0 + r_base + lane) * row_bytes + off + 128u, w_pol);
 #endif
         prim::block_sync();
         fg_int4_step<NT, 2u>(x, sm.sw, acc, m, k, r0, ch << 8u, warp, g, t);
@@ -342,11 +296,7 @@ static __device__ __forceinline__ void fg_int4_r64(
 #if MM_I4_FORM == 2
         for (u32 idx = tid; idx < 128u * 17u; idx += 256u) {
             u32 nr = idx / 17u, lc = idx % 17u;
-            if (n0 + nr < n) {
-                *reinterpret_cast<uint2*>(&sm.k.sw[nr][lc << 1u]) =
-                    __ldg(reinterpret_cast<const uint2*>(
-                        w + u64(n0 + nr) * row_bytes + ch_off + (lc << 3u)));
-            }
+            if (n0 + nr < n) *reinterpret_cast<uint2*>(&sm.k.sw[nr][lc << 1u]) = __ldg(reinterpret_cast<const uint2*>(w + u64(n0 + nr) * row_bytes + ch_off + (lc << 3u)));
         }
         i4_load_x(sm.k.sx[0], x, r0, ch << 8u, m, k, r0_t, col16);
         prim::block_sync();
@@ -408,18 +358,14 @@ static __device__ __forceinline__ void fg_int4_r64(
                                     i4_dec_s(sb1[ni][q_off + 4u], sc1_h[ni])};
 #else
                         u32 a[4];
-                        rf_load_a(sb0[ni], sb1[ni], b_off, ks_i, t,
-                                  rf_scale(sb0[ni] + b_off, ks_i),
-                                  rf_scale(sb1[ni] + b_off, ks_i), a);
+                        rf_load_a(sb0[ni], sb1[ni], b_off, ks_i, t, rf_scale(sb0[ni] + b_off, ks_i), rf_scale(sb1[ni] + b_off, ks_i), a);
 #endif
 #pragma unroll
                         for (u32 mi = 0u; mi < 4u; mi++) mma::mma_m16n8k16(acc[ni][mi], a, fb[mi]);
                     }
                 }
             }
-            if (sub + 1u < 4u) {
-                i4_load_x(sm.k.sx[st ^ 1u], x, r0, (ch << 8u) + ((sub + 1u) << 6u), m, k, r0_t, col16);
-            }
+            if (sub + 1u < 4u) i4_load_x(sm.k.sx[st ^ 1u], x, r0, (ch << 8u) + ((sub + 1u) << 6u), m, k, r0_t, col16);
             prim::block_sync();
         }
     }

@@ -245,24 +245,19 @@ static __device__ __forceinline__ float fg_int4_dot4(float acc, u32 q, float sc,
 
 static __device__ __forceinline__ float fg_i4_dot_row(float acc, const u8* bp, u32 sub, float4 xv) {
 #if GEMV_I4_FORM == 0
-    float sc = mma::f16_to_f32(*reinterpret_cast<const u16*>(bp));
-    u32 q = *reinterpret_cast<const u16*>(bp + 2u + (sub << 1));
-    return fg_int4_dot4(acc, q, sc, xv);
+    return fg_int4_dot4(acc, *reinterpret_cast<const u16*>(bp + 2u + (sub << 1)),
+                        mma::f16_to_f32(*reinterpret_cast<const u16*>(bp)), xv);
 #elif GEMV_I4_FORM == 1 || GEMV_I4_FORM == 2
     u32 hi = sub >> 2u, sh = hi << 2u, qo = (sub & 3u) << 2u;
     float sc = rocmfpx_ue4m3(bp[16u + (GEMV_I4_FORM == 1 ? hi : 0u)]);
-    float d = fmaf(float(rocmfp4_code_i(bp[qo] >> sh)), xv.x,
-                   fmaf(float(rocmfp4_code_i(bp[qo + 1u] >> sh)), xv.y,
-                        fmaf(float(rocmfp4_code_i(bp[qo + 2u] >> sh)), xv.z,
-                             float(rocmfp4_code_i(bp[qo + 3u] >> sh)) * xv.w)));
+    float d = fmaf(float(rocmfp4_code_i(bp[qo] >> sh)), xv.x, fmaf(float(rocmfp4_code_i(bp[qo + 1u] >> sh)), xv.y,
+                   fmaf(float(rocmfp4_code_i(bp[qo + 2u] >> sh)), xv.z, float(rocmfp4_code_i(bp[qo + 3u] >> sh)) * xv.w)));
     return fmaf(sc, d, acc);
 #else
     u32 b = bp[sub];
     float sc = rocmfpx_ue4m3(bp[8u + (sub >> 2u)]);
-    float d = fmaf(float(rocmfp2_code_i(b)), xv.x,
-                   fmaf(float(rocmfp2_code_i(b >> 2u)), xv.y,
-                        fmaf(float(rocmfp2_code_i(b >> 4u)), xv.z,
-                             float(rocmfp2_code_i(b >> 6u)) * xv.w)));
+    float d = fmaf(float(rocmfp2_code_i(b)), xv.x, fmaf(float(rocmfp2_code_i(b >> 2u)), xv.y,
+                   fmaf(float(rocmfp2_code_i(b >> 4u)), xv.z, float(rocmfp2_code_i(b >> 6u)) * xv.w)));
     return fmaf(sc, d, acc);
 #endif
 }

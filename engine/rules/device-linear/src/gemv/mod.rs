@@ -213,9 +213,16 @@ fn spec(k: &FastGemv) -> Spec {
             },
             1024 * 4 + warps * 296 * 4,
             (n / 2).div_ceil(warps),
-            Ops {
-                shared: 40.0,
-                ..trip(80, 160, 3, 48)
+            if k.form.name() == "rocmfp2" {
+                Ops {
+                    shared: 16.0,
+                    ..trip(48, 96, 2, 32)
+                }
+            } else {
+                Ops {
+                    shared: 40.0,
+                    ..trip(80, 160, 3, 48)
+                }
             },
         ),
         (true, Bf16 | Bf16R4 | Bf16R2) => {

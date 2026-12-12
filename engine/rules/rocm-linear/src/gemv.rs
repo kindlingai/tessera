@@ -253,12 +253,18 @@ fn check_gemv_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 
 rocm_rule!("rocm_gemv_g12", check = check_gemv_g12);
 
-fn pick_entry_smem(form: G12Form) -> (&'static str, usize) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PickForm {
+    Fp4,
+    Fp4Fast,
+    Fp2,
+}
+
+fn pick_entry_smem(form: PickForm) -> (&'static str, usize) {
     match form {
-        G12Form::RocmFp4 => ("rocm_pick_rocmfp4", 2 * 148 * 4),
-        G12Form::RocmFp4Fast => ("rocm_pick_rocmfp4_fast", 2 * 140 * 4),
-        G12Form::RocmFp2 => ("rocm_pick_rocmfp2", 2 * 84 * 4),
-        _ => unreachable!("only ROCmFPX forms use rocm_picked_g12"),
+        PickForm::Fp4 => ("rocm_pick_rocmfp4", 2 * 148 * 4),
+        PickForm::Fp4Fast => ("rocm_pick_rocmfp4_fast", 2 * 140 * 4),
+        PickForm::Fp2 => ("rocm_pick_rocmfp2", 2 * 84 * 4),
     }
 }
 
@@ -291,7 +297,7 @@ fn pick_entry_smem(form: G12Form) -> (&'static str, usize) {
 struct RocmPickedG12 {
     dims: [usize; 3],
     pick: [usize; 5],
-    g12_form: G12Form,
+    g12_form: PickForm,
     form: &'static dyn Stored,
     waves: Option<usize>,
 }
@@ -371,9 +377,9 @@ fn check_picked_g12(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         ..
     } = site.picked?;
     let g12_form = match site.form.name() {
-        "rocmfp4" => G12Form::RocmFp4,
-        "rocmfp4_fast" => G12Form::RocmFp4Fast,
-        "rocmfp2" => G12Form::RocmFp2,
+        "rocmfp4" => PickForm::Fp4,
+        "rocmfp4_fast" => PickForm::Fp4Fast,
+        "rocmfp2" => PickForm::Fp2,
         _ => return None,
     };
     if site.m == 0 || site.n == 0 || site.k == 0 {

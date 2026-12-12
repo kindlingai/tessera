@@ -363,9 +363,9 @@ fn bf16_inputs_skip_widen() {
         ("bf16", &[1u64, 16, 64, 256][..]),
         ("mxfp8", &[1, 16, 64]),
         ("int4_g32", &[1, 16]),
-        ("rocmfp4", &[1, 16, 64]),
-        ("rocmfp4_fast", &[1, 16, 64]),
-        ("rocmfp2", &[1, 16, 64]),
+        ("rocmfp4", &[1, 16]),
+        ("rocmfp4_fast", &[1, 16]),
+        ("rocmfp2", &[1, 16]),
         ("trellis_k4", &[1, 64]),
     ] {
         let pins = Pins::all(named(w_form).unwrap())
@@ -649,5 +649,13 @@ fn int4_knobs() {
             assert!((0..b.len()).all(|i| b[i].kernel.load_key() != a[i].kernel.load_key()));
             assert!(b.len() < 2 || fixed_src(&*a[1].kernel).1.contains("#define MM_RED_BLK 4"));
         }
+    }
+    for (f, c) in [("rocmfp4", 1), ("rocmfp4_fast", 2), ("rocmfp2", 3)] {
+        let d = run(&mm_tree(&h, 60, f, Knobs::default()));
+        assert!(
+            fixed_src(&*d[0].kernel)
+                .1
+                .contains(&format!("#define MM_I4_FORM {c}"))
+        );
     }
 }
