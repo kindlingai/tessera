@@ -56,7 +56,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td>&emsp;<a href="rules/composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td>&emsp;<a href="rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
-<tr><td>&emsp;<a href="rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, QSA, and indexer kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet and Mamba-2 SSM kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA listed GQA-256 attention kernels, registered as lowering rules</td></tr>
@@ -66,6 +66,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA fused ReLU^2 rotated trellis MoE kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td>&emsp;<a href="rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>

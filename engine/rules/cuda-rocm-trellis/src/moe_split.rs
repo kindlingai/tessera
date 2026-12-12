@@ -1,7 +1,7 @@
 //! Split-K decode kernels and knob helpers for `picked_trellis`.
 
 use super::moe::{BLOCK, SMEM, THREADS, picked_needs};
-use super::{arg_bits, elem, is_k2_form, trellis_source_with};
+use super::{arg_bits, elem, is_k2_form, is_q7x, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
@@ -106,11 +106,74 @@ macro_rules! book_k_entry {
             (4, 4) => concat!($($pfx,)* "k2_pmul1x", $sfx),
             (4, 6) => concat!($($pfx,)* "k3_pmul1x", $sfx),
             (4, 8) => concat!($($pfx,)* "k4_pmul1x", $sfx),
+            (6, 3) => concat!($($pfx,)* "k0p75_q7x", $sfx),
+            (6, 4) => concat!($($pfx,)* "k1_q7x", $sfx),
+            (6, 5) => concat!($($pfx,)* "k1p25_q7x", $sfx),
             _ => $gen,
         }
     };
 }
 pub(crate) use book_k_entry;
+
+/// One picked prefill entry and its BF16 variants.
+macro_rules! pre_row {
+    ($($part:tt),*) => {
+        [
+            concat!($($part),*),
+            concat!($($part,)* "_ob"),
+            concat!($($part,)* "_yb"),
+            concat!($($part,)* "_yob"),
+            concat!($($part,)* "_mwb"),
+            concat!($($part,)* "_omwb"),
+        ]
+    };
+}
+
+/// Picked prefill entry rows in `prefill.cu` for `$nt` tile rows.
+macro_rules! pre_rows {
+    ($nt:literal, $k2:expr, $turned:expr, $book:expr, $bits:expr) => {
+        match ($k2, $turned, $book, $bits) {
+            (true, _, 3, 9) => pre_row!("ptr_pre", $nt, "_pmul_k9"),
+            (true, _, 3, _) => pre_row!("ptr_pre", $nt, "_pmul_k2"),
+            (true, _, 4, _) => pre_row!("ptr_pre", $nt, "_pmul1x_k2"),
+            (true, _, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_k2"),
+            (true, _, 1, _) => pre_row!("ptr_pre", $nt, "_mul1_f16"),
+            (true, _, 6, _) => pre_row!("ptr_pre", $nt, "_q7x_f16"),
+            (true, _, _, _) => pre_row!("ptr_pre", $nt, "_mcg_f16"),
+            (false, true, 0, 4) => pre_row!("ptr_pre", $nt, "_k2_mcg_t"),
+            (false, true, 0, 6) => pre_row!("ptr_pre", $nt, "_k3_mcg_t"),
+            (false, true, 0, 8) => pre_row!("ptr_pre", $nt, "_k4_mcg_t"),
+            (false, true, 1, 4) => pre_row!("ptr_pre", $nt, "_k2_mul1_t"),
+            (false, true, 1, 6) => pre_row!("ptr_pre", $nt, "_k3_mul1_t"),
+            (false, true, 1, 8) => pre_row!("ptr_pre", $nt, "_k4_mul1_t"),
+            (false, true, 4, 4) => pre_row!("ptr_pre", $nt, "_k2_pmul1x_t"),
+            (false, true, 4, 6) => pre_row!("ptr_pre", $nt, "_k3_pmul1x_t"),
+            (false, true, 4, 8) => pre_row!("ptr_pre", $nt, "_k4_pmul1x_t"),
+            (false, true, 6, 3) => pre_row!("ptr_pre", $nt, "_k0p75_q7x_t"),
+            (false, true, 6, 4) => pre_row!("ptr_pre", $nt, "_k1_q7x_t"),
+            (false, true, 6, 5) => pre_row!("ptr_pre", $nt, "_k1p25_q7x_t"),
+            (false, true, 2, 6) => pre_row!("ptr_pre", $nt, "_t"),
+            (false, true, 2, 8) => pre_row!("ptr_pre", $nt, "_k4_t"),
+            (false, true, 2, _) => pre_row!("ptr_pre", $nt, "_pmcgx_t"),
+            (false, _, _, _) => pre_row!("ptr_pre", $nt, "_gen"),
+        }
+    };
+}
+
+/// Entry variants for picked trellis prefill.
+pub(crate) fn pre_entry_row(
+    bm: usize,
+    k2: bool,
+    turned: bool,
+    book: u32,
+    bits: u32,
+) -> [&'static str; 6] {
+    if bm == 128 {
+        pre_rows!(16, k2, turned, book, bits)
+    } else {
+        pre_rows!(8, k2, turned, book, bits)
+    }
+}
 
 /// Defines for one uniform-book entry in `mma.cu`.
 pub(crate) fn single_book_only(
@@ -125,6 +188,11 @@ pub(crate) fn single_book_only(
             ("MMA_ONLY_BOOK", book as usize),
             ("MMA_ONLY_K", k2 / 2),
             ("MMA_ONLY_K2", k2),
+        ]);
+    } else if site.turned && is_q7x(book) && matches!(bits, 3..=5) {
+        defs.extend([
+            ("MMA_ONLY_BOOK", book as usize),
+            ("MMA_ONLY_K2", bits as usize),
         ]);
     }
 }

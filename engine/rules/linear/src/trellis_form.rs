@@ -10,9 +10,15 @@ pub fn elem(bf16: bool) -> usize {
     if bf16 { 2 } else { 4 }
 }
 
+/// Whether `book` is the `q7x` quad codebook.
+pub fn is_q7x(book: u32) -> bool {
+    book == tessera_mem::trellis::Q7X_BOOK
+}
+
 /// Whether `(k2, book)` needs f16 tiles, not MXFP8.
 pub fn is_k2_form(k2: u32, book: u32) -> bool {
-    book == 3 || book == tessera_mem::trellis::MUL1_F16_BOOK || !k2.is_multiple_of(2)
+    !is_q7x(book)
+        && (book == 3 || book == tessera_mem::trellis::MUL1_F16_BOOK || !k2.is_multiple_of(2))
 }
 
 /// Whether every `(k2, book)` code runs on MXFP8 tiles.
@@ -21,7 +27,7 @@ pub fn mx8_codes(codes: &[(u32, u32)]) -> bool {
 }
 
 pub fn arg_bits(bits: u32, book: u32) -> u32 {
-    if is_k2_form(bits, book) {
+    if is_q7x(book) || is_k2_form(bits, book) {
         bits
     } else {
         bits / 2
@@ -51,6 +57,16 @@ pub fn dense_pick(tree: &Tree, at: T) -> Option<Dense> {
     let d = Dense::find_half(tree, at, BLOCK, true)?.ok()?;
     let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
     if tree.compute_at(mm) == Compute::Exact && is_k2_form(d.k2, d.book) {
+        return None;
+    }
+    Some(d)
+}
+
+/// As `dense_pick`, also accepting CUDA `q7x` quad forms.
+pub fn dense_pick_cuda(tree: &Tree, at: T) -> Option<Dense> {
+    let d = Dense::find_cuda(tree, at, BLOCK, true)?.ok()?;
+    let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
+    if tree.compute_at(mm) == Compute::Exact && (is_k2_form(d.k2, d.book) || is_q7x(d.book)) {
         return None;
     }
     Some(d)

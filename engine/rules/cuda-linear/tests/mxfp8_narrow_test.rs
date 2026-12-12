@@ -130,7 +130,7 @@ fn mxfp8_narrow_lower() {
         assert!(!lower_names(gb10, 1, &[256], 8192, epi == 0, epi).contains(&"lanes_mxfp8"));
     }
     for (p, want, is_narrow) in [
-        (sm120, "cuda_mxfp8_decode", false),
+        (sm120, "fast_gemv_mxfp8", false),
         (gb10, "cuda_gemv_mxfp8_narrow", true),
     ] {
         let wide = lower_names(p, 1, &[2048], 8192, true, 0);
@@ -148,7 +148,7 @@ fn mxfp8_narrow_lower() {
         let four = lower_names(p, 1, &[1024; 4], 1536, true, 0);
         let cnt = |k| four.iter().filter(|&&n| n == k).count();
         assert_eq!(
-            (cnt("cuda_gemv_mxfp8_multi"), cnt("cuda_mxfp8_decode")),
+            (cnt("cuda_gemv_mxfp8_multi"), cnt("fast_gemv_mxfp8")),
             (1, 1)
         );
         // Five siblings emit two disjoint multi groups (3 + 2).
@@ -168,15 +168,9 @@ fn mxfp8_narrow_lower() {
         .pinned(pin_projs(2, BF16_FORM, named("mxfp8").unwrap()))
         .with_compute(Compute::Bf16)
         .without("cuda_gemv_mxfp8_multi");
-    for k in [256u64, 3584] {
+    for (k, want) in [(256u64, "cuda_mxfp8_decode"), (3584, "fast_gemv_mxfp8")] {
         let p = lower(&proj_graph(&[2048, 2048], k, 0), 0, &[(Rows, 1)], &dev).unwrap();
-        assert_eq!(
-            names(&p)
-                .iter()
-                .filter(|&&n| n == "cuda_mxfp8_decode")
-                .count(),
-            2
-        );
+        assert_eq!(names(&p).iter().filter(|&&n| n == want).count(), 2);
     }
 }
 
@@ -240,7 +234,7 @@ fn narrow_knobs() {
     let gb10 = dev.clone().on(narrow_plat("sm_121", None, 48, 273e9));
     let p121 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &gb10).unwrap();
     let p120 = lower(&proj_graph(&[256], 2048, 0), 0, &[(Rows, 1)], &dev).unwrap();
-    assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 2\n"));
+    assert!(step_text(&p121.steps[0]).contains("#define MN_LOAD 1\n"));
     assert!(step_text(&p120.steps[0]).contains("#define MN_LOAD 0\n"));
 }
 

@@ -39,7 +39,7 @@ enum codebook : u32 {
     BOOK_PMCGX = 2u,
     BOOK_PMUL1X_F16 = 3u,
     BOOK_PMUL1X = 4u,
-    BOOK_MUL1_F16 = 5u,
+    BOOK_MUL1_F16 = 5u, BOOK_Q7X = 6u,
 };
 
 // Whether `book` holds two E4M3 weights in each 20-bit state.
@@ -602,13 +602,10 @@ TESSERA_FN void decode_words(u32 a, u32 b, const word_map& wm, u32 frag[4]) {
         frag[1] = NARROW ? narrow_f16x2_e4m3_sw<false>(d2) : d2;
         frag[3] = NARROW ? narrow_f16x2_e4m3_sw<false>(d3) : d3;
 #else
-        u32 sp = s0 - (4u - K);
-        u32 hi = shf_l(b, a, sp);
-        u32 lo = b << sp;
-        frag[0] = decode_state<BOOK>(word_at<12u>(hi, lo, 0u));
-        frag[2] = decode_state<BOOK>(word_at<12u>(hi, lo, 2u * K));
-        frag[1] = decode_state<BOOK>(word_at<12u>(hi, lo, 4u * K));
-        frag[3] = decode_state<BOOK>(word_at<12u>(hi, lo, 6u * K));
+        u32 sp = s0 - (4u - K), hi = shf_l(b, a, (K == 4u) ? 20u : sp), lo = (K == 4u) ? 0u : (b << sp);
+        auto st = [&](u32 n) { return (K == 4u) ? ((n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu) : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu)) : word_at<12u>(hi, lo, n); };
+        frag[0] = decode_state<BOOK>(st(0u)); frag[2] = decode_state<BOOK>(st(2u * K));
+        frag[1] = decode_state<BOOK>(st(4u * K)); frag[3] = decode_state<BOOK>(st(6u * K));
 #endif
     } else {
         u32 st[8];
@@ -667,17 +664,14 @@ TESSERA_FN void decode_tile_k2(const u32* tw, const word_map& wm, u32 frag[4]) {
     } else if constexpr (e4m3_pair(BOOK) || BOOK == BOOK_PMUL1X_F16) {
         u32 a = tw[wm.i0];
         u32 b = tw[wm.i1];
-        u32 hi = shf_l(b, a, wm.sh);
-        u32 lo = b << wm.sh;
-        if constexpr (K2 == 9u) lo = shf_l(tw[(wm.i1 + 1u) % (4u * K2)], b, wm.sh);
         auto dec = [](u32 st) {
             if constexpr (BOOK == BOOK_PMUL1X_F16) return decode_pmul1x_f16_int_f16x2(st);
             else return decode_state<BOOK>(st);
         };
-        frag[0] = dec(word_at<12u>(hi, lo, 0u));
-        frag[2] = dec(word_at<12u>(hi, lo, K2));
-        frag[1] = dec(word_at<12u>(hi, lo, 2u * K2));
-        frag[3] = dec(word_at<12u>(hi, lo, 3u * K2));
+        u32 hi = shf_l(b, a, (K2 == 8u) ? 20u : wm.sh);
+        u32 lo = (K2 == 8u) ? 0u : ((K2 == 9u) ? shf_l(tw[(wm.i1 + 1u) % (4u * K2)], b, wm.sh) : (b << wm.sh));
+        auto st = [&](u32 n) { return (K2 == 8u) ? ((n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu) : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu)) : word_at<12u>(hi, lo, n); };
+        frag[0] = dec(st(0u)); frag[2] = dec(st(K2)); frag[1] = dec(st(2u * K2)); frag[3] = dec(st(3u * K2));
     } else {
         decode_tile<K2 / 2u, BOOK>(tw, wm, frag);
     }
@@ -704,12 +698,12 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
     for (u32 i = 0u; i < 4u; i++) {
         float x = v[i];
         if (post == 1u) v[i] = x * ex[i];
-        else if (post == 2u) v[i] = (x / (1.0f + expf(-x))) * ex[i];
-        else if (post == 3u) v[i] = cap * tanhf(x * inv);
-        else if (post == 4u) { float h = (cap * tanhf(x * inv)) * 0.5f; v[i] = (h + h * tanhf(0.5f * x)) * ex[i]; }
+        else if (post == 2u) v[i] = (x * ::tessera::prim::fast_sigmoid(x)) * ex[i];
+        else if (post == 3u) v[i] = cap * ::tessera::prim::fast_tanh(x * inv);
+        else if (post == 4u) { float h = (cap * ::tessera::prim::fast_tanh(x * inv)) * 0.5f; v[i] = (h + h * ::tessera::prim::fast_tanh(0.5f * x)) * ex[i]; }
         else if (post == 5u) { float rel = fmaxf(x, 0.0f); v[i] = rel * rel; }
         else if (post == 6u) v[i] = fminf(fmaxf(x, -cap), cap);
-        else if (post == 7u) { float g = fminf(x, cap); v[i] = (g / (1.0f + expf(-g))) * ex[i]; }
+        else if (post == 7u) { float g = fminf(x, cap); v[i] = (g * ::tessera::prim::fast_sigmoid(g)) * ex[i]; }
     }
 }
 

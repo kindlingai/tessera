@@ -172,11 +172,13 @@ fn uniform_takes_general_entry() {
         let want = if rotated { MIXED } else { GENERAL };
         assert_eq!(entries(&plan), [want], "rotated {rotated}");
         let args = plan.steps[0].kernel.launches(&plan.steps[0]).remove(0).args;
-        assert_eq!(args[13].u32(), Some(3));
+        assert_eq!(args[13].u32(), Some(6));
         assert_eq!(args[15].u32(), Some(u32::from(rotated)));
     }
     let plain = plan(&picked(false, false), "trellis_mix_pmcgx", apple());
     assert_eq!(entries(&plain), [GENERAL]);
+    let p = plan(&picked(true, false), "trellis_mix_pmul1x_f16", apple());
+    assert_eq!(entries(&p), ["tm_pickmix_pmul1xf16_t"]);
 }
 
 #[test]
@@ -600,4 +602,9 @@ fn mul1_split_matches_cpu() {
 fn pmul1x_f16_matches_cpu() {
     check_ways("trellis_k4_pmul1x_f16", "pmul1xf16", 0x9f16_0004);
     check_ways("trellis_k2_pmul1x_f16", "pmul1xf16", 0x9f16_0002);
+    check_ways("trellis_k4p5_pmul1x_f16", "pmul1xf16", 0x9f16_0009);
+    check_ways("trellis_k2p5_pmul1x_f16", "pmul1xf16", 0x9f16_0005);
+    check_ways("trellis_k1p5_pmul1x_f16", "pmul1xf16", 0x9f16_0003);
+    check_ways("trellis_k2p5_pmcgx", "pmcgx", 0x9f16_0105);
+    check_ways("trellis_k1p5_pmul1x", "pmul1x", 0x9f16_0203);
 }

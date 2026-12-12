@@ -32,12 +32,19 @@ tessera_registry::knob_table! {
     evict, knob 0..=1, unset;
     splits, knob 1..=16, unset;
     min_groups = 128, knob 1..=2048;
+    min_groups = 192, chip "sm_120";
     target_groups = 192, knob 1..=2048;
+    target_groups = 512, chip "sm_120";
+    target_groups = 1024, rows 5..=8, chip "sm_120";
     min_chunks = 1, knob 1..=4;
     m8_min_blocks, knob 1..=6, unset;
+    m8_min_blocks = 4, chip "sm_120";
     m8_min_blocks = 4, chip "sm_121";
     m16_min_blocks, knob 1..=5, unset;
+    m16_min_blocks = 4, chip "sm_120";
+    m16_min_blocks = 4, chip "sm_121";
     sk_m8_min_blocks, knob 1..=6, unset;
+    sk_m8_min_blocks = 4, chip "sm_120";
     sk_m8_min_blocks = 4, chip "sm_121";
     sk_m16_min_blocks, knob 1..=5, unset;
 }

@@ -5,7 +5,7 @@ use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill
 use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{is_k2_form, max_tiles, meta_len};
+use tessera_linear::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{
@@ -52,6 +52,7 @@ tessera_device::device_module!(
 tessera_registry::knob_table! {
     kernel "picked_trellis_relu2_prefill" as PrefillRelu2Tune;
     dual_ob, knob 0..=1, unset;
+    mx8_dual_ob = 1, knob 0..=1;
     bm, knob 64..=128, unset;
     bm128_rows_per_expert = 32, knob 1..=4096;
     down_swizzle = 0, knob 0..=64;
@@ -64,6 +65,7 @@ tessera_registry::knob_table! {
     up_min_blocks, knob 1..=2, unset;
     dn_min_blocks, knob 1..=2, unset;
     bm128_rows_per_expert = 64, chip "sm_121";
+    mx8_dual_ob = 0, chip "sm_121";
 }
 
 fn pf_needs(mx8: bool, bytes: usize) -> Needs {
@@ -170,7 +172,14 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
             == (down.rows, down.k, down.count, down.first, down_reads[2]);
     let down_c = coded_compute(tree, at, down_reads.get(5).copied())?;
     let up_c = coded_compute(tree, up_t, None)?;
-    if !up_ok || uk2 == 9 || dk2 == 9 || down_c != Compute::Bf16 || up_c != Compute::Bf16 {
+    if !up_ok
+        || is_q7x(ubook)
+        || is_q7x(dbook)
+        || uk2 == 9
+        || dk2 == 9
+        || down_c != Compute::Bf16
+        || up_c != Compute::Bf16
+    {
         return None;
     }
     let (x_in, x_bf16, signs_in) = resolve_signs_in(tree, up_reads[0], up.k, up.x_bf16);
@@ -796,7 +805,9 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let up_flags = flag(m.up.y_bf16, R2_UP_Y_BF16)
         | flag(m.relu_bf16, R2_RELU_BF16)
         | flag(m.down.x_bf16, R2_INNER_BF16);
-    let dual_ob = tune.dual_ob().map_or(bm == 64, |v| v != 0);
+    let dual_ob = tune
+        .dual_ob()
+        .map_or(bm == 64 && (!mx8 || tune.mx8_dual_ob() != 0), |v| v != 0);
     let skip_zero = sharded_rgm_consumer(tree, at, &m) && tune.skip_zero().is_none_or(|v| v != 0);
     let split_half = bm == 128 && (dual_ob || tune.dn_split_half().is_some_and(|v| v != 0));
     let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16)

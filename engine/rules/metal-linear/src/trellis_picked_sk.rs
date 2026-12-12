@@ -1,13 +1,29 @@
 //! Decode and split-K reduction for picked trellis experts on Metal.
 
-use crate::trellis_metal::{BLOCK, DEC_SMEM, EPI_BIAS, GUESS, THREADS, fixed};
+use crate::trellis_metal::{BLOCK, DEC_SMEM, EPI_BIAS, GUESS, THREADS, fixed, metal_form};
 use crate::trellis_tensor::ROWS as TX_ROWS;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
+use tessera_mem::trellis::parse_mix_half;
 
 const REDUCE_THREADS: usize = 32;
+
+/// Explains why `picked_trellis_metal` declined a trellis site.
+pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
+    let (s, _) = Coded::find_capped(tree, at, BLOCK)?;
+    let name = s.form.name();
+    name.starts_with("trellis").then_some(())?;
+    if s.any_bf16() {
+        Some("bf16 picked input or output".into())
+    } else if !matches!(s.post, 0 | 1 | 2 | 5) {
+        Some(format!("unsupported picked post {}", s.post))
+    } else {
+        (metal_form(name).is_none() && parse_mix_half(name).is_none())
+            .then(|| format!("unsupported trellis form {name}"))
+    }
+}
 
 /// Tuning parameters for split-K picked decode.
 #[derive(Clone, Copy, Debug)]

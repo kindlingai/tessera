@@ -1,7 +1,7 @@
 //! Trellis MMA kernels: small-batch and prefill from pre-rotated blocks.
 
 use super::{
-    DTR_SMEM, DTR_WIDE_SMEM, dtr_needs, elem, is_k2_form, is_mul1_f16, prefill_defs,
+    DTR_SMEM, DTR_WIDE_SMEM, dtr_needs, elem, is_k2_form, is_mul1_f16, is_q7x, prefill_defs,
     prefill_source_with, trellis_source_with,
 };
 use crate::io_defs;
@@ -30,6 +30,9 @@ macro_rules! entry_set {
 
 fn dtr_entry(t: &TrellisMma) -> &'static str {
     let ti = usize::from(t.tile > 8) + usize::from(t.tile > 16);
+    if is_q7x(t.book) {
+        return ["dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"][ti];
+    }
     if is_mul1_f16(t.book) {
         return ["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"][ti];
     }
@@ -110,6 +113,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
     let spec_k2 = is_k2_spec(t.bits, t.book);
     let def = if entry.starts_with("dtr_k4_")
         || entry.starts_with("dtr_m1f")
+        || entry.starts_with("dtr_q7x_")
         || (spec_k2 && entry.starts_with("dtr_k2_gen"))
     {
         ["DTR_T1_BLK", "DTR_T2_BLK", "DTR_T4_BLK"]
@@ -125,6 +129,12 @@ fn dtr_source(t: &TrellisMma) -> Source {
             ("MMA_ONLY_M1F", t.bits as usize),
             ("MMA_M1F_TURNED", usize::from(t.turned)),
             ("MMA_M1F_SPLIT", usize::from(t.ks > 1)),
+        ]);
+    } else if is_q7x(t.book) {
+        defs.extend([
+            ("MMA_ONLY_Q7X", t.bits as usize),
+            ("MMA_Q7X_TURNED", usize::from(t.turned)),
+            ("MMA_Q7X_SPLIT", usize::from(t.ks > 1)),
         ]);
     } else if entry.starts_with("dtr_k4_pmcgx_") {
         defs.push(("MMA_ONLY_DTR_PMCGX", 1));
@@ -242,6 +252,8 @@ dtr_mma_kernel! {
         cuda_smem: |t: &TrellisMma| {
             let base = if is_mul1_f16(t.book) {
                 DTR_WIDE_SMEM
+            } else if is_q7x(t.book) && t.tile < 32 {
+                (2048 + 2 * 128 * t.bits as usize) * 4
             } else if t.bits == 9 {
                 DTR_SMEM + 1024
             } else if is_k2_spec(t.bits, t.book) && t.tile < 32 {
@@ -316,7 +328,7 @@ fn trellis_mma_load(
 }
 
 fn kernel_bits(rocm: bool, bits: u32, book: u32) -> u32 {
-    if rocm || is_k2_form(bits, book) {
+    if rocm || is_k2_form(bits, book) || is_q7x(book) {
         bits
     } else {
         bits / 2
@@ -378,6 +390,46 @@ macro_rules! pre_k2_entry {
 }
 
 fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
+    if is_q7x(t.book) {
+        const Q7X: [[[&str; 3]; 3]; 2] = [
+            [
+                [
+                    "dtr_pre_gen4_k3_b6",
+                    "dtr_pre_gen4_k4_b6",
+                    "dtr_pre_gen4_k5_b6",
+                ],
+                [
+                    "dtr_pre_gen8_k3_b6",
+                    "dtr_pre_gen8_k4_b6",
+                    "dtr_pre_gen8_k5_b6",
+                ],
+                [
+                    "dtr_pre_gen16_k3_b6",
+                    "dtr_pre_gen16_k4_b6",
+                    "dtr_pre_gen16_k5_b6",
+                ],
+            ],
+            [
+                [
+                    "dtr_pre_gen4_k3_b6s",
+                    "dtr_pre_gen4_k4_b6s",
+                    "dtr_pre_gen4_k5_b6s",
+                ],
+                [
+                    "dtr_pre_gen8_k3_b6s",
+                    "dtr_pre_gen8_k4_b6s",
+                    "dtr_pre_gen8_k5_b6s",
+                ],
+                [
+                    "dtr_pre_gen16_k3_b6s",
+                    "dtr_pre_gen16_k4_b6s",
+                    "dtr_pre_gen16_k5_b6s",
+                ],
+            ],
+        ];
+        let ki = (t.bits as usize).saturating_sub(3).min(2);
+        return Q7X[usize::from(t.ks > 1)][pre_nt(t.tile).ilog2() as usize - 2][ki];
+    }
     if is_k2_form(t.bits, t.book) {
         return match t.tile {
             128 => pre_k2_entry!(16, t),
@@ -417,6 +469,9 @@ fn pre_nt(tile: usize) -> usize {
 
 /// The `k2` and `book` gen branch for `t`.
 fn pgen_branch(t: &TrellisPreMma) -> (u32, u32) {
+    if is_q7x(t.book) {
+        return (t.bits.clamp(3, 5), t.book);
+    }
     let k2 = if matches!(t.bits, 4 | 6) { t.bits } else { 8 };
     let book = if matches!(t.book, 1 | 2 | 4) {
         t.book
@@ -497,6 +552,11 @@ dtr_mma_kernel! {
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
+            (128, true) if is_q7x(t.book) => (8704 + 2 * 128 * t.bits as usize) * 4,
+            (64, true) if is_q7x(t.book) => ((4352 + 2 * 128 * t.bits as usize) * 4).max(20_736),
+            (32, true) if is_q7x(t.book) => 20_736,
+            (32, false) if is_q7x(t.book) => 24_576,
+            (_, false) if is_q7x(t.book) => 32_768 + 2 * 128 * t.bits as usize * 4,
             (128, true) if t.bits > 8 => 34_832,
             (128, false) if t.bits > 8 => 45_056,
             (64, true) if t.bits > 8 => 20_736,

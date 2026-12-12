@@ -87,7 +87,7 @@ fn dense_vocab_prefix() {
 
 #[test]
 fn exlr8_raw_span_inode() {
-    use std::os::unix::fs::FileExt;
+    use tessera_engine::kv::file_at::FileExt;
 
     let d = tessera_testkit::Scratch::new("exlr8-raw-span");
     let (r_bf16, bad, r_fp8) = (

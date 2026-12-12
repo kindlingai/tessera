@@ -2,6 +2,7 @@
 
 use tessera_attention as _;
 use tessera_cuda_attention as _;
+use tessera_cuda_rocm_qsa as _;
 
 use tessera_device::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};

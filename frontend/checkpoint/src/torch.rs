@@ -138,9 +138,9 @@ fn widen_contiguous(dtype: DType, bytes: &[u8]) -> Vec<f32> {
 }
 
 /// Reads little-endian f32 values directly from `file`.
-#[cfg(all(unix, target_endian = "little"))]
+#[cfg(target_endian = "little")]
 fn read_f32_direct(file: &fs::File, at: u64, count: usize, size: u64) -> Result<Vec<f32>, Error> {
-    use std::os::unix::fs::FileExt;
+    use tessera_engine::kv::file_at::FileExt;
     let len = (count as u64)
         .checked_mul(4)
         .ok_or_else(|| bad("byte length overflow"))?;
@@ -230,7 +230,7 @@ impl Torch {
             }
             views.insert(name, (view, entry));
         }
-        crate::disk::evict_cache(&file);
+        tessera_pagecache::evict_cache(&file);
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -242,7 +242,7 @@ impl Torch {
 
     fn read_bytes(&self, at: u64, len: u64) -> Result<Vec<u8>, Error> {
         let bytes = zip::read_at(&self.file, at, len, self.size)?;
-        crate::disk::evict_cache(&self.file);
+        tessera_pagecache::evict_cache(&self.file);
         Ok(bytes)
     }
 
@@ -310,10 +310,10 @@ impl Torch {
         let byte_start = entry.start + first * width;
         let byte_len = (end - first) * width;
         if is_contiguous(view) {
-            #[cfg(all(unix, target_endian = "little"))]
+            #[cfg(target_endian = "little")]
             if view.storage.dtype == DType::F32 {
                 let out = read_f32_direct(&self.file, byte_start, count, self.size)?;
-                crate::disk::evict_cache(&self.file);
+                tessera_pagecache::evict_cache(&self.file);
                 return Ok(out);
             }
             let bytes = self.read_bytes(byte_start, byte_len)?;
@@ -349,7 +349,7 @@ impl Offer for Torch {
             .views
             .get(name)
             .ok_or_else(|| Error::Missing(name.into()))?;
-        #[cfg(all(unix, target_endian = "little"))]
+        #[cfg(target_endian = "little")]
         if view.storage.dtype == DType::F32 && is_contiguous(view) {
             let Some(row_elems) = Self::row_span(view, first, count)? else {
                 return Ok(Vec::new());
@@ -357,7 +357,7 @@ impl Offer for Torch {
             let _ = view.end().ok_or_else(|| bad("a view overflows"))?;
             let off = entry.start + (view.offset + (first * row_elems) as u64) * 4;
             let out = read_f32_direct(&self.file, off, count * row_elems, self.size)?;
-            crate::disk::evict_cache(&self.file);
+            tessera_pagecache::evict_cache(&self.file);
             return Ok(out);
         }
         let bytes = self.read_row_bytes(view, entry, (first, count))?;

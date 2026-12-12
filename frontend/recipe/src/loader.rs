@@ -1,12 +1,13 @@
 //! Hub weights through a local model-loader, read in place.
 
-use crate::dense::{self, SHARD};
+use crate::dense;
 use crate::hub::{EXLR8, MANIFESTS, components, exlr8_files, sole_manifest, wanted};
 use crate::manifest::{self, Pick};
 use crate::{Error, io, pinned, safe_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -80,10 +81,16 @@ impl Client {
             s.read_to_end(&mut raw).map(|_| raw)
         };
         let sent = match self.addr.strip_prefix("unix:") {
+            #[cfg(unix)]
             Some(path) => UnixStream::connect(path).and_then(|mut s| {
                 s.set_read_timeout(timeout)?;
                 send(&mut s)
             }),
+            #[cfg(not(unix))]
+            Some(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unix: addresses need a Unix host; set MODEL_LOADER=host:port and MODEL_LOADER_LOCAL_TOKEN",
+            )),
             None => {
                 let host = self.addr.trim_start_matches("http://");
                 std::net::TcpStream::connect(host).and_then(|mut s| {
@@ -596,6 +603,10 @@ pub(crate) fn snapshot(
         true => Some(components(&dir.join("model_index.json"))?),
         false => None,
     };
+    if exlr8 {
+        dense::validate_overrides(&names, read.dense_overrides())
+            .map_err(|e| Error::Http(repo.into(), e))?;
+    }
     let want = match exlr8 {
         true => exlr8_files(&names, width.unwrap_or(WIDTH), picked, &read),
         false => wanted(&names, folders.as_deref()),
@@ -606,7 +617,7 @@ pub(crate) fn snapshot(
     let widths = read.dense();
     let mut shards = Vec::new();
     for name in &want {
-        if name.starts_with(SHARD) && !widths.is_empty() {
+        if dense::is_layer_shard(name) && !widths.is_empty() {
             shards.push((name.to_string(), sizes[name]));
         }
     }

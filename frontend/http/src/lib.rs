@@ -3,6 +3,8 @@
 mod base64;
 pub mod client;
 #[cfg(test)]
+mod client_test;
+#[cfg(test)]
 mod lib_test;
 
 pub use base64::{decode as base64_decode, encode as base64};
@@ -174,9 +176,25 @@ impl Drain {
         }
     }
 
-    /// No-op outside Unix.
-    #[cfg(not(unix))]
-    pub fn catch_stop() {}
+    /// Catches Ctrl-C, Ctrl-Break and console close. A second kills.
+    #[cfg(windows)]
+    pub fn catch_stop() {
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        extern "system" fn handler(kind: u32) -> i32 {
+            // CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT.
+            if kind > 2 || STOP.swap(true, Ordering::AcqRel) {
+                return 0;
+            }
+            1
+        }
+        // SAFETY: `handler` is `extern "system"` and never freed.
+        unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+    }
 
     /// Whether a SIGTERM or SIGINT has arrived.
     pub fn stopped() -> bool {
