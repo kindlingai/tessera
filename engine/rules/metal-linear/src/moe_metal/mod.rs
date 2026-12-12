@@ -26,6 +26,9 @@ const ENTRIES: &[(&str, &str, bool)] = &[
     ("q8_0", "pm_q8_0", true),
     ("int4_g32", "pm_int4_g32", true),
     ("q4_0", "pm_q4_0", true),
+    ("rocmfp4", "pm_rocmfp4", true),
+    ("rocmfp4_fast", "pm_rocmfp4_fast", true),
+    ("rocmfp2", "pm_rocmfp2", true),
 ];
 
 fn lookup(form: &str) -> Option<(&'static str, bool)> {

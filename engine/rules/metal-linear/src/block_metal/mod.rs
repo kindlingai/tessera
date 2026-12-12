@@ -88,6 +88,48 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
         Some("bm_q4_0_m1_c2"),
     ),
     (
+        "rocmfp4",
+        [
+            "bm_rocmfp4_m1",
+            "bm_rocmfp4_m2",
+            "bm_rocmfp4_m3",
+            "bm_rocmfp4_m4",
+            "bm_rocmfp4_m5",
+            "bm_rocmfp4_m6",
+            "bm_rocmfp4_m7",
+            "bm_rocmfp4_m8",
+        ],
+        None,
+    ),
+    (
+        "rocmfp4_fast",
+        [
+            "bm_rocmfp4_fast_m1",
+            "bm_rocmfp4_fast_m2",
+            "bm_rocmfp4_fast_m3",
+            "bm_rocmfp4_fast_m4",
+            "bm_rocmfp4_fast_m5",
+            "bm_rocmfp4_fast_m6",
+            "bm_rocmfp4_fast_m7",
+            "bm_rocmfp4_fast_m8",
+        ],
+        None,
+    ),
+    (
+        "rocmfp2",
+        [
+            "bm_rocmfp2_m1",
+            "bm_rocmfp2_m2",
+            "bm_rocmfp2_m3",
+            "bm_rocmfp2_m4",
+            "bm_rocmfp2_m5",
+            "bm_rocmfp2_m6",
+            "bm_rocmfp2_m7",
+            "bm_rocmfp2_m8",
+        ],
+        None,
+    ),
+    (
         "fp8_g128",
         [
             "bm_fp8_g128_m1",

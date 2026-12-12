@@ -54,6 +54,30 @@ const ENTRIES: &[Entry] = &[
         "mm64_int4_g32",
     ),
     ("q4_0", 32, 9, Some("mm16_q4_0"), "mm32_q4_0", "mm64_q4_0"),
+    (
+        "rocmfp4",
+        32,
+        9,
+        Some("mm16_rocmfp4"),
+        "mm32_rocmfp4",
+        "mm64_rocmfp4",
+    ),
+    (
+        "rocmfp4_fast",
+        32,
+        9,
+        Some("mm16_rocmfp4_fast"),
+        "mm32_rocmfp4_fast",
+        "mm64_rocmfp4_fast",
+    ),
+    (
+        "rocmfp2",
+        32,
+        9,
+        Some("mm16_rocmfp2"),
+        "mm32_rocmfp2",
+        "mm64_rocmfp2",
+    ),
 ];
 
 fn tx_entry(form: &str, m64: bool) -> Option<&'static str> {
@@ -70,6 +94,12 @@ fn tx_entry(form: &str, m64: bool) -> Option<&'static str> {
         ("int4_g32", true) => "mm_tx64_int4_g32",
         ("q4_0", false) => "mm_tx32_q4_0",
         ("q4_0", true) => "mm_tx64_q4_0",
+        ("rocmfp4", false) => "mm_tx32_rocmfp4",
+        ("rocmfp4", true) => "mm_tx64_rocmfp4",
+        ("rocmfp4_fast", false) => "mm_tx32_rocmfp4_fast",
+        ("rocmfp4_fast", true) => "mm_tx64_rocmfp4_fast",
+        ("rocmfp2", false) => "mm_tx32_rocmfp2",
+        ("rocmfp2", true) => "mm_tx64_rocmfp2",
         _ => return None,
     })
 }

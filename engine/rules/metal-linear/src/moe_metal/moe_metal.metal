@@ -14,7 +14,30 @@ enum PmKind : uint {
     PM_Q8_0 = 5u,
     PM_INT4_G32 = 6u,
     PM_Q4_0 = 7u,
+    PM_ROCMFP4 = 8u,
+    PM_ROCMFP4_FAST = 9u,
+    PM_ROCMFP2 = 10u,
 };
+
+static inline float pm_rf_ue4m3(uint e) {
+    if (e > 0x7Eu) return 0.0f;
+    uint exp = e >> 3u, man = e & 7u;
+    if (exp == 0u) return float(man) * 0.0009765625f;
+    return as_type<float>(((exp + 119u) << 23u) | (man << 20u));
+}
+
+static inline float pm_rf4_code(uint c) {
+    uint m = c & 7u;
+    int v = int(m > 4u ? (m * 2u - 4u) : m);
+    return float((c & 8u) ? -v : v);
+}
+
+static inline float pm_rf2_code(uint c) {
+    uint q = c & 3u;
+    int s = int(q & 2u) - 1;
+    int mag = ((q ^ (q >> 1u)) & 1u) ? 1 : 4;
+    return float(s * mag);
+}
 
 // Branchless E4M3FN byte quad to float4.
 static inline float4 pm_e4m3(uchar4 raw) {
@@ -65,6 +88,8 @@ template <uint KIND>
 static inline constexpr uint pm_blk_bytes() {
     if constexpr (KIND == PM_MXFP8) return 33u;
     else if constexpr (KIND == PM_Q8_0) return 34u;
+    else if constexpr (KIND == PM_ROCMFP4_FAST) return 17u;
+    else if constexpr (KIND == PM_ROCMFP2) return 10u;
     else return 18u;
 }
 
@@ -93,6 +118,18 @@ static inline void pm_blk8(
         uint p1 = u[2u + sub * 2u];
         w0 = float4(p0 & 15u, (p0 >> 4u) & 15u, (p0 >> 8u) & 15u, p0 >> 12u) - 8.0f;
         w1 = float4(p1 & 15u, (p1 >> 4u) & 15u, (p1 >> 8u) & 15u, p1 >> 12u) - 8.0f;
+    } else if constexpr (KIND == PM_ROCMFP4 || KIND == PM_ROCMFP4_FAST) {
+        uint hi = sub >> 1u, sh = hi * 4u, bo = (sub & 1u) * 8u;
+        sc = pm_rf_ue4m3(b[16u + ((KIND == PM_ROCMFP4) ? hi : 0u)]);
+        uchar4 c0 = uchar4(*(device const packed_uchar4 *)(b + bo));
+        uchar4 c1 = uchar4(*(device const packed_uchar4 *)(b + bo + 4u));
+        w0 = float4(pm_rf4_code(c0.x >> sh), pm_rf4_code(c0.y >> sh), pm_rf4_code(c0.z >> sh), pm_rf4_code(c0.w >> sh));
+        w1 = float4(pm_rf4_code(c1.x >> sh), pm_rf4_code(c1.y >> sh), pm_rf4_code(c1.z >> sh), pm_rf4_code(c1.w >> sh));
+    } else if constexpr (KIND == PM_ROCMFP2) {
+        sc = pm_rf_ue4m3(b[8u + (sub >> 1u)]);
+        uint b0 = b[sub * 2u], b1 = b[sub * 2u + 1u];
+        w0 = float4(pm_rf2_code(b0), pm_rf2_code(b0 >> 2u), pm_rf2_code(b0 >> 4u), pm_rf2_code(b0 >> 6u));
+        w1 = float4(pm_rf2_code(b1), pm_rf2_code(b1 >> 2u), pm_rf2_code(b1 >> 4u), pm_rf2_code(b1 >> 6u));
     } else {
         device const ushort *u = (device const ushort *)b;
         sc = float(as_type<half>(u[0]));
@@ -318,3 +355,6 @@ PM_BLOCK(pm_mxfp8, PM_MXFP8)
 PM_BLOCK(pm_q8_0, PM_Q8_0)
 PM_BLOCK(pm_int4_g32, PM_INT4_G32)
 PM_BLOCK(pm_q4_0, PM_Q4_0)
+PM_BLOCK(pm_rocmfp4, PM_ROCMFP4)
+PM_BLOCK(pm_rocmfp4_fast, PM_ROCMFP4_FAST)
+PM_BLOCK(pm_rocmfp2, PM_ROCMFP2)
