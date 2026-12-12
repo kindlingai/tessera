@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_codegen::trellis::{INPUT_SIDE, packed};
 use tessera_graph::DimName::{Ffn, Hidden, Rows};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Weight, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::picked_trellis;
@@ -72,9 +70,7 @@ fn dense_entries(plan: &Plan) -> Vec<&'static str> {
 
 /// Random `k2`-half-bit codes for `OUT` by `inp`, packed.
 fn pack_codes(inp: usize, k2: usize, draws: &mut Noise) -> Vec<u8> {
-    let len = OUT * inp * k2 / 16;
-    let codes: Vec<u8> = (0..len).map(|_| (draws.draw() * 256.0) as u8).collect();
-    packed(inp, OUT, INPUT_SIDE, &codes)
+    packed(inp, OUT, INPUT_SIDE, &codes(OUT * inp * k2 / 16, draws))
 }
 
 /// Packed codes in a form, then `su` and `sv`.
@@ -102,7 +98,6 @@ fn metal_trellis_matches_cpu() {
     let mut draws = Noise(71);
     let su = noise(vec![INP], &mut draws);
     let sv = noise(vec![OUT], &mut draws);
-
     let cases: &[(&str, usize, u8, &[usize])] = &[
         ("trellis_k2_pmcgx", 4, 1, &[1, 2, 3, 5, 8, 12, 24, 64, 80]),
         ("trellis_k3_pmcgx", 6, 1, &[1, 2, 4, 7, 8, 24, 40, 80]),
@@ -130,7 +125,6 @@ fn metal_trellis_matches_cpu() {
         ("trellis_k3_mul1", 6, 6, &[1, 4, 40]),
         ("trellis_k4_pmul1x", 8, 4, &[1, 4, 40]),
     ];
-
     for &(form_name, bits, mode, row_counts) in cases {
         let g = dense_graph(mode);
         let form = named(form_name).unwrap();
@@ -138,7 +132,6 @@ fn metal_trellis_matches_cpu() {
         let dev = Device::guess(&settings)
             .favoring(RULE)
             .pinned(Pins::default().pin("w", form));
-
         for &rows in row_counts {
             let x = noise(vec![rows, INP], &mut draws);
             let want_tx = rows >= 64 && mode <= 2 && dev.platform.limits.tensor_ops;
@@ -237,7 +230,6 @@ fn knobs_override_dense_schedule() {
     let goal = "trellis_metal:split_goal=128";
     assert_eq!(splits(&[goal]), 8);
     assert_eq!(splits(&[goal, "trellis_metal:split_cap=16"]), 16);
-
     // mid_rows=24 keeps pf16 at m=24 across rotated and unscaled modes.
     for mode in [1u8, 2] {
         let g = dense_graph(mode);
@@ -245,12 +237,10 @@ fn knobs_override_dense_schedule() {
         assert_eq!(dense_at(&g, 24, &[]), pf32);
         let mid = dense_at(&g, 24, &["trellis_metal:mid_rows=24"]);
         assert_eq!(mid, ["tm_pmcgx_k3_pf16"]);
-
         // pf32_max_rows=64 keeps pf32 at m=48 instead of pf64.
         assert_eq!(dense_at(&g, 48, &[]), ["tm_turn_in_pf", "tm_pmcgx_k3_pf64"]);
         assert_eq!(dense_at(&g, 48, &["trellis_metal:pf32_max_rows=64"]), pf32);
     }
-
     // Residual add at m=1 must not fuse as bias.
     let g_res = dense_graph_shape(7, OUT, OUT);
     let dev = metal_dev("apple9", RULE, &[]);
@@ -266,7 +256,6 @@ fn knobs_override_picked_schedule() {
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         rule_entries(&plan, PICKED_RULE)
     };
-
     let turned = |k| ["tm_pick_group", "tm_pick_turn_x", k];
     let p = "picked_trellis_metal";
     assert_eq!(pick(4, &[]), ["tm_pickmix_pmcgx_t"]);
@@ -309,7 +298,6 @@ fn knobs_scoped_rows_chip() {
         dense_on("apple8", 48),
         ["tm_turn_in_pf", "tm_pmcgx_k3_pf64"]
     );
-
     let g_pick = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
     let pick_at = |arch: &str, rows: u64, spec: &str| {
         let dev = metal_dev(arch, PICKED_RULE, &[spec]);
@@ -353,7 +341,6 @@ fn knobs_tuned_parity() {
         return;
     }
     let mut draws = Noise(193);
-
     // Dense tuned cases: mid_rows, pf32_max_rows, split_cap, uneven mul1, epilogue split-K.
     let (sw, pf, red) = ("tm_turn_in_swiz", "tm_turn_in_pf", "tm_reduce");
     let mut check =

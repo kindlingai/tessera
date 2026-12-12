@@ -2,16 +2,14 @@
 
 mod common;
 
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, Plan, Settings, Shape, Source, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, graphs, max_abs_diff};
 
@@ -210,7 +208,6 @@ fn knobs_override_schedule() {
         first_launch(1, 1024, 256, "apple9", &["block_metal:small_n=512"]),
         ("bm_int4_g32_m1", 32, 1)
     );
-
     // Direct splits, then the auto split-K thresholds.
     for (n, k, spec, want) in [
         (576, 2304, "splits=4", 4),

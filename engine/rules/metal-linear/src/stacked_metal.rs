@@ -28,43 +28,24 @@ struct Entry {
     tile: bool,
 }
 
+macro_rules! st_row {
+    ($p:literal) => {
+        [
+            concat!($p, "_f32"),
+            concat!($p, "_bf16"),
+            concat!($p, "_f16"),
+            concat!($p, "_fp8"),
+        ]
+    };
+}
+
 const ENTRIES: [[&str; 4]; 6] = [
-    [
-        "st_dec_nt_f32",
-        "st_dec_nt_bf16",
-        "st_dec_nt_f16",
-        "st_dec_nt_fp8",
-    ],
-    [
-        "st_dec_t_f32",
-        "st_dec_t_bf16",
-        "st_dec_t_f16",
-        "st_dec_t_fp8",
-    ],
-    [
-        "st_pf16_nt_f32",
-        "st_pf16_nt_bf16",
-        "st_pf16_nt_f16",
-        "st_pf16_nt_fp8",
-    ],
-    [
-        "st_pf16_t_f32",
-        "st_pf16_t_bf16",
-        "st_pf16_t_f16",
-        "st_pf16_t_fp8",
-    ],
-    [
-        "st_pf32_nt_f32",
-        "st_pf32_nt_bf16",
-        "st_pf32_nt_f16",
-        "st_pf32_nt_fp8",
-    ],
-    [
-        "st_pf32_t_f32",
-        "st_pf32_t_bf16",
-        "st_pf32_t_f16",
-        "st_pf32_t_fp8",
-    ],
+    st_row!("st_dec_nt"),
+    st_row!("st_dec_t"),
+    st_row!("st_pf16_nt"),
+    st_row!("st_pf16_t"),
+    st_row!("st_pf32_nt"),
+    st_row!("st_pf32_t"),
 ];
 
 fn pick_entry(k: &MetalStacked) -> Entry {

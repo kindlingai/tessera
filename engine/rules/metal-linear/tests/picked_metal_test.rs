@@ -2,19 +2,16 @@
 
 mod common;
 
-// The other matmul rules come from here.
-use tessera_kernels as _;
-use tessera_linear as _;
-use tessera_metal_linear as _;
-
 use common::*;
 use tessera_codegen::trellis::{INPUT_SIDE, alloc_mixed, packed};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::Act;
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Shape, Weight, lower};
+use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
 use tessera_trace::{
@@ -123,14 +120,9 @@ fn picked_graph_sized(
     m.finish([(Role::Logits, &out)])
 }
 
-/// Default-count picked graph. `post`: 0, 1 signs, 2 gate.
-fn picked_graph(rotated: bool, post: u32, repeat: usize) -> Graph {
-    picked_graph_experts(COUNT, rotated, post, repeat)
-}
-
 /// Rows on picked experts. `post` scales rotated rows by signs.
 fn picked(rotated: bool, post: bool) -> Graph {
-    picked_graph(rotated, u32::from(post), 1)
+    picked_graph_experts(COUNT, rotated, u32::from(post), 1)
 }
 
 fn plan_rows(g: &Graph, form: &str, rows: u64, on: Platform) -> Plan {
@@ -258,11 +250,6 @@ fn other_backends_skip() {
             assert!(entries(&plan).is_empty(), "{backend} {form}");
         }
     }
-}
-
-/// Random code bytes for `len` bytes.
-fn codes(len: usize, draws: &mut Noise) -> Vec<u8> {
-    (0..len).map(|_| (draws.draw() * 256.0) as u8).collect()
 }
 
 /// Packs `count` expert matrices, mixed or uniform.

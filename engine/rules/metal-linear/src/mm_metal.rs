@@ -57,21 +57,14 @@ const ENTRIES: &[Entry] = &[
 ];
 
 fn tx_entry(form: &str, m64: bool) -> Option<&'static str> {
-    Some(match (form, m64) {
-        ("f16", false) => "mm_tx32_f16",
-        ("f16", true) => "mm_tx64_f16",
-        ("fp8", false) => "mm_tx32_fp8",
-        ("fp8", true) => "mm_tx64_fp8",
-        ("mxfp8", false) => "mm_tx32_mxfp8",
-        ("mxfp8", true) => "mm_tx64_mxfp8",
-        ("q8_0", false) => "mm_tx32_q8_0",
-        ("q8_0", true) => "mm_tx64_q8_0",
-        ("int4_g32", false) => "mm_tx32_int4_g32",
-        ("int4_g32", true) => "mm_tx64_int4_g32",
-        ("q4_0", false) => "mm_tx32_q4_0",
-        ("q4_0", true) => "mm_tx64_q4_0",
-        _ => return None,
-    })
+    macro_rules! tx {
+        ($($f:literal),+) => {
+            [$(($f, [concat!("mm_tx32_", $f), concat!("mm_tx64_", $f)])),+]
+        };
+    }
+    const TX: &[(&str, [&str; 2])] = &tx!("f16", "fp8", "mxfp8", "q8_0", "int4_g32", "q4_0");
+    let (_, pair) = TX.iter().find(|(f, _)| *f == form)?;
+    Some(pair[usize::from(m64)])
 }
 
 fn tail_entry(form: &str, m32: bool) -> &'static str {

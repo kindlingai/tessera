@@ -175,8 +175,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(drafts)
 }
 
-fn why(_: &Tree, _: T) -> Option<String> {
-    None
-}
-
-tessera_lower::rule!("moe_metal", propose, why = why, lacks = LACKS);
+tessera_lower::rule!("moe_metal", propose, lacks = LACKS);
