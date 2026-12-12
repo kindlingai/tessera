@@ -14,24 +14,25 @@ using TmTxDev = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
 using TmTxGroup = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 
 // Stores two decoded quads into stride-72 scratch.
-static inline void tm_tx_put(threadgroup half *d, half4 wa, half4 wb) {
-    *(threadgroup half2 *)(d) = wa.xy;
-    *(threadgroup half2 *)(d + 8u) = wa.zw;
-    *(threadgroup half2 *)(d + 8u * TM_TX_WS) = wb.xy;
-    *(threadgroup half2 *)(d + 8u * TM_TX_WS + 8u) = wb.zw;
+template <typename E>
+static inline void tm_tx_put(threadgroup E *d, vec<E, 4> wa, vec<E, 4> wb) {
+    *(threadgroup vec<E, 2> *)(d) = wa.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u) = wa.zw;
+    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS) = wb.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS + 8u) = wb.zw;
 }
 
 // Decodes one chunk of group `cg` into shared weights.
-template <uint K2, uint BOOK>
+template <uint K2, uint BOOK, typename E>
 static inline void tm_tx_decode(
-    device const uint *tiles, uint c, uint cg, uint lane, threadgroup half *ws, uint wrt0,
+    device const uint *tiles, uint c, uint cg, uint lane, threadgroup E *ws, uint wrt0,
     TmWordMap wm, uint sh, uint rsh, uint rsh3) {
     constexpr uint tw = 4u * K2;
     constexpr uint steps = TM_TX_KC / 16u;
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
         uint at = ((c * steps + s) * 8u + cg * 2u) * tw;
-        half4 wa0, wb0, wa1, wb1;
+        vec<E, 4> wa0, wb0, wa1, wb1;
         if constexpr (K2 == 8u) {
             tm_decode_tile<8u, BOOK>(tiles[at + lane], wm, wa0, wb0);
             tm_decode_tile<8u, BOOK>(tiles[at + tw + lane], wm, wa1, wb1);
@@ -45,6 +46,42 @@ static inline void tm_tx_decode(
         }
         tm_tx_put(ws + s * 16u + wrt0, wa0, wb0);
         tm_tx_put(ws + 16u * TM_TX_WS + s * 16u + wrt0, wa1, wb1);
+    }
+}
+
+// Writes `vals` in 16-row slices, scaled and rotated.
+template <bool PICKED, typename A, typename V>
+static inline void tm_tx_store(
+    thread A &acc, thread V &vals, float scale, device const float *sv,
+    device const float *extra, device float *out, uint n, uint post, uint turned, uint ob,
+    uint r0, uint nr, uint tid, threadgroup float *os, threadgroup const uint *row_ids) {
+    uint simd = tid >> 5u, lane = tid & 31u;
+    uint base = (ob << 7u) + (lane << 2u);
+    bool turn_out = PICKED || ((turned & 2u) != 0u);
+    float4 sv_sc =
+        (PICKED || ((turned & 4u) != 0u)) ? *(device const float4 *)(sv + base) : float4(1.0f);
+    for (uint r_off = 0u; r_off < nr; r_off += TM_TX_OUT_ROWS) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto at = acc.get_multidimensional_index(i);
+                uint col = uint(at[0]), row = uint(at[1]);
+                if (row >= r_off && row < r_off + TM_TX_OUT_ROWS) {
+                    os[(row - r_off) * 128u + col] = vals[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint r_end = min(TM_TX_OUT_ROWS, nr - r_off);
+        for (uint r = simd; r < r_end; r += 4u) {
+            uint rr_idx = PICKED ? row_ids[r_off + r] : (r0 + r_off + r);
+            ulong off = ulong(rr_idx) * n + base;
+            float4 y = tm_get4(os + r * 128u + (lane << 2u)) * scale;
+            if (turn_out) y = tm_turn_out(y, sv_sc, lane);
+            if constexpr (PICKED) y = tm_pick_post(y, post, extra, base, off);
+            *(device float4 *)(out + off) = y;
+        }
     }
 }
 
@@ -73,7 +110,7 @@ static inline void tm_tx_body(
     device const uchar *gb = walk.at;
     for (uint b = 0u; b < walk.blocks; b++) {
         for (uint c = 0u; c < 128u / TM_TX_KC; c++) {
-            tm_tx_decode<K2, BOOK>(
+            tm_tx_decode<K2, BOOK, half>(
                 (device const uint *)gb, c, simd, lane, ws, wrt0, wm, sh, rsh, rsh3);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             TmTxDev ta((device half *)(xt + (b << 7u) + c * TM_TX_KC),
@@ -84,33 +121,8 @@ static inline void tm_tx_body(
         gb += walk.stride;
     }
 
-    uint base = (ob << 7u) + (lane << 2u);
-    bool turn_out = PICKED || ((turned & 2u) != 0u);
-    float4 sv_sc =
-        (PICKED || ((turned & 4u) != 0u)) ? *(device const float4 *)(sv + base) : float4(1.0f);
-    for (uint r_off = 0u; r_off < nr; r_off += TM_TX_OUT_ROWS) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                auto at = acc.get_multidimensional_index(i);
-                uint col = uint(at[0]), row = uint(at[1]);
-                if (row >= r_off && row < r_off + TM_TX_OUT_ROWS) {
-                    os[(row - r_off) * 128u + col] = acc[i];
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint r_end = min(TM_TX_OUT_ROWS, nr - r_off);
-        for (uint r = simd; r < r_end; r += 4u) {
-            uint rr_idx = PICKED ? row_ids[r_off + r] : (r0 + r_off + r);
-            ulong off = ulong(rr_idx) * n + base;
-            float4 y = tm_get4(os + r * 128u + (lane << 2u)) * tm_book_scale<BOOK>();
-            if (turn_out) y = tm_turn_out(y, sv_sc, lane);
-            if constexpr (PICKED) y = tm_pick_post(y, post, extra, base, off);
-            *(device float4 *)(out + off) = y;
-        }
-    }
+    tm_tx_store<PICKED>(acc, acc, tm_book_scale<BOOK>(), sv, extra, out, n, post, turned, ob, r0, nr,
+        tid, os, row_ids);
 }
 
 #define TM_PICKTX_CALL(K2, BOOK, _u)                                                             \
