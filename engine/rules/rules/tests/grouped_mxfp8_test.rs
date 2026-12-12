@@ -4,7 +4,7 @@ use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Placement, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Device, Knobs, Pins, Recipe, Source, Weight, lower};
+use tessera_lower::{Compute, Device, Knobs, Pins, Recipe, Source, Weight, lower};
 use tessera_rule_cases::testing::cuda::cuda_runner;
 use tessera_rules as _;
 use tessera_run::open;
@@ -76,49 +76,57 @@ fn grouped_mxfp8_cuda_parity() {
                 (BF16_FORM, BF16_FORM, &x_bf16),
                 (F32_FORM, F32_FORM, &x_f32_t),
             ] {
-                for spec in ["picked_bf16:bm=64", "picked_bf16:bm=128"] {
-                    let mut knobs = Knobs::default();
-                    knobs.parse(spec).unwrap();
-                    let recipe = Recipe {
-                        shape: knobs,
-                        ..Recipe::default()
-                    };
-                    let pins = Pins::all(mxfp8).activations(act).outputs(out);
-                    let dev = Device::default()
-                        .on(plat.clone())
-                        .with(&recipe)
-                        .pinned(pins)
-                        .favoring("picked_bf16");
-                    let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-                    let gemm = plan
-                        .steps
-                        .iter()
-                        .rev()
-                        .find(|s| s.rule == "picked_bf16")
-                        .expect("selects picked_bf16");
-                    let Source::Fixed { text, .. } = gemm.kernel.source() else {
-                        panic!("expected fixed source");
-                    };
-                    assert!(text[Backend::Cuda].contains("PBF16_W_MXFP8 1"));
-                    let mut rt = open(plan, &settings).unwrap();
-                    rt.load_weight(0, &Weight::Packed(mxfp8, wg_raw.clone()))
-                        .unwrap();
-                    if fused {
-                        rt.load_weight(1, &Weight::Packed(mxfp8, wu_raw.clone()))
+                let ins = [x_t.clone(), ids.clone()];
+                let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+                let exp = run(&g, &ref_w, 0, &ins).unwrap().remove(0);
+                let ev = exp.floats().unwrap();
+                let mut modes = vec![(Compute::Exact, "PBF16_W_MXFP8 1", 0.9999f32, 3e-2f32)];
+                if plat.mxfp8_tile().is_some() {
+                    modes.push((Compute::Bf16, "PBF16_MX8_TC 1", 0.998, 0.25));
+                }
+                for (compute, want_def, cos_min, tol) in modes {
+                    for spec in ["picked_bf16:bm=64", "picked_bf16:bm=128"] {
+                        let mut knobs = Knobs::default();
+                        knobs.parse(spec).unwrap();
+                        knobs.parse("picked_bf16:mx8_tc_min_rpe=0").unwrap();
+                        let recipe = Recipe {
+                            shape: knobs,
+                            ..Recipe::default()
+                        };
+                        let pins = Pins::all(mxfp8).activations(act).outputs(out);
+                        let dev = Device::default()
+                            .on(plat.clone())
+                            .with(&recipe)
+                            .pinned(pins)
+                            .with_compute(compute)
+                            .favoring("picked_bf16");
+                        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                        let gemm = plan
+                            .steps
+                            .iter()
+                            .rev()
+                            .find(|s| s.rule == "picked_bf16")
+                            .expect("selects picked_bf16");
+                        let Source::Fixed { text, .. } = gemm.kernel.source() else {
+                            panic!("expected fixed source");
+                        };
+                        assert!(text[Backend::Cuda].contains(want_def));
+                        let mut rt = open(plan, &settings).unwrap();
+                        rt.load_weight(0, &Weight::Packed(mxfp8, wg_raw.clone()))
                             .unwrap();
+                        if fused {
+                            rt.load_weight(1, &Weight::Packed(mxfp8, wu_raw.clone()))
+                                .unwrap();
+                        }
+                        let got = rt.run(&views).unwrap().remove(0);
+                        let gv = got.floats().unwrap();
+                        let (max_abs, cos) = (max_abs_diff(gv, ev), cosine_f32(gv, ev));
+                        assert!(
+                            max_abs < tol && cos > cos_min,
+                            "w=mxfp8 k={k} fused={fused} act={} spec={spec} {want_def}: max_abs={max_abs} cos={cos}",
+                            act.name()
+                        );
                     }
-                    let ins = [x_t.clone(), ids.clone()];
-                    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-                    let got = rt.run(&views).unwrap().remove(0);
-                    let exp = run(&g, &ref_w, 0, &ins).unwrap().remove(0);
-                    let (gv, ev) = (got.floats().unwrap(), exp.floats().unwrap());
-                    let max_abs = max_abs_diff(gv, ev);
-                    let cos = cosine_f32(gv, ev);
-                    assert!(
-                        max_abs < 3e-2 && cos > 0.9999,
-                        "w=mxfp8 k={k} fused={fused} act={} spec={spec}: max_abs={max_abs} cos={cos}",
-                        act.name()
-                    );
                 }
             }
         }
