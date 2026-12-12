@@ -319,10 +319,12 @@ static inline void mla_load_int4(
         #pragma unroll
         for (uint j = 0u; j < 2u; j++) {
             uint v = w[j];
-            dst[j * 2u] = T4((float4(float(v & 0xFu), float((v >> 4u) & 0xFu),
-                float((v >> 8u) & 0xFu), float((v >> 12u) & 0xFu)) - 8.0f) * sc);
-            dst[j * 2u + 1u] = T4((float4(float((v >> 16u) & 0xFu), float((v >> 20u) & 0xFu),
-                float((v >> 24u) & 0xFu), float((v >> 28u) & 0xFu)) - 8.0f) * sc);
+            ushort2 lo0 = ushort2(v & 0xFu, (v >> 4u) & 0xFu) | ushort2(0x6400u);
+            ushort2 hi0 = ushort2((v >> 8u) & 0xFu, (v >> 12u) & 0xFu) | ushort2(0x6400u);
+            ushort2 lo1 = ushort2((v >> 16u) & 0xFu, (v >> 20u) & 0xFu) | ushort2(0x6400u);
+            ushort2 hi1 = ushort2((v >> 24u) & 0xFu, v >> 28u) | ushort2(0x6400u);
+            dst[j * 2u] = T4(float4(half4(as_type<half2>(lo0), as_type<half2>(hi0)) - half4(1032.0h)) * sc);
+            dst[j * 2u + 1u] = T4(float4(half4(as_type<half2>(lo1), as_type<half2>(hi1)) - half4(1032.0h)) * sc);
         }
     }
     if constexpr (D == 576u) {
@@ -841,6 +843,7 @@ struct MlaTxSmem {
     bfloat p_s[GH * BK];
     float m_s[GH], l_s[GH], corr_s[GH];
     uint valid_s[BK], stop_s;
+    atomic_uint any_corr;
 };
 
 template <uint KV_FMT, uint D, uint GH, uint BK, uint SGS>
@@ -903,13 +906,12 @@ static inline void mla_tx_body(
     MlaTgB tk(sm.kv_s, dextents<int32_t, 2>(int(D), int(BK)), array<int32_t, 2>({1, int(STRIDE)}));
     MlaTgF ts(sm.s_s, dextents<int32_t, 2>(int(BK), int(r.nh)), array<int32_t, 2>({1, int(BK)}));
     MlaTgB tp(sm.p_s, dextents<int32_t, 2>(int(BK), int(GH)), array<int32_t, 2>({1, int(BK)}));
-
     constexpr uint LPR = NTH / BK;
     uint kr = tid / LPR, kt = tid - kr * LPR;
     float qscale = c.scale * MLA_LOG2E;
     for (uint p0 = r.p_begin; p0 < r.p_end; p0 += BK) {
-        mla_stage_kv<KV_FMT, bfloat, bfloat4, D, STRIDE, LPR>(
-            c, r, p0, kr, kt, sm.kv_s, sm.valid_s);
+        mla_stage_kv<KV_FMT, bfloat, bfloat4, D, STRIDE, LPR>(c, r, p0, kr, kt, sm.kv_s, sm.valid_s);
+        if (tid == 0u) atomic_store_explicit(&sm.any_corr, 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (r.q_fmt == KV_BF16) { qk_op.run(tqb, tk, ts); } else { qk_op.run(tqf, tk, ts); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -925,13 +927,18 @@ static inline void mla_tx_body(
             float pv = ok ? exp2(score - safe) : 0.0f, psum = pv;
             for (uint d = 1u; d <= 8u; d <<= 1u) psum += simd_shuffle_xor(psum, d);
             sm.p_s[idx] = bfloat(pv);
-            if (sk == 0u) { sm.m_s[sh] = next_m; sm.l_s[sh] = old_l * corr + psum; sm.corr_s[sh] = corr; }
+            if (sk == 0u) {
+                sm.m_s[sh] = next_m; sm.l_s[sh] = old_l * corr + psum; sm.corr_s[sh] = corr;
+                if (old_l > 0.0f && corr != 1.0f) atomic_store_explicit(&sm.any_corr, 1u, memory_order_relaxed);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-            if (o0.is_valid_element(i)) {
-                float rc = sm.corr_s[uint(o0.get_multidimensional_index(i)[1])];
-                o0[i] *= rc; o1[i] *= rc; o2[i] *= rc; o3[i] *= rc;
+        if (p0 > r.p_begin && atomic_load_explicit(&sm.any_corr, memory_order_relaxed) != 0u) {
+            for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                if (o0.is_valid_element(i)) {
+                    float rc = sm.corr_s[uint(o0.get_multidimensional_index(i)[1])];
+                    if (rc != 1.0f) { o0[i] *= rc; o1[i] *= rc; o2[i] *= rc; o3[i] *= rc; }
+                }
             }
         }
         #define MLA_TX_PV(O, VC) { MlaTgB tv(sm.kv_s + (VC) * 128u, dextents<int32_t, 2>(128, int(BK)), array<int32_t, 2>({1, int(STRIDE)})); pv_op.run(tp, tv, O); }
@@ -983,4 +990,9 @@ MLA_TX_ENTRY(mla_tx32_nope_512_bf16, KV_BF16, 512u, 32u, 8u)
 MLA_TX_ENTRY(mla_tx32_nope_512_f16, KV_F16, 512u, 32u, 8u)
 MLA_TX_ENTRY(mla_tx32_nope_512_fp8, KV_FP8, 512u, 32u, 8u)
 MLA_TX_ENTRY(mla_tx32_nope_512_int4, KV_INT4, 512u, 32u, 8u)
+kernel void mla_cast_q_bf16(
+    device const float4 *src [[buffer(0)]], device bfloat4 *dst [[buffer(1)]],
+    constant uint &n4 [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < n4) dst[gid] = bfloat4(src[gid]);
+}
 #endif
