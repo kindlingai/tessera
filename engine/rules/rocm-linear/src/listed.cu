@@ -292,6 +292,34 @@ TESSERA_FN void listed_grp_stage(
     u32 tid) {
     u32 stid = tid;
     asm volatile("" : "+v"(stid));
+#if defined(__GFX12__)
+    if constexpr (D == 256u && KV_FMT == 3u && GRP_BK == 16u) {
+        u32 kr = stid >> 3u;
+        u32 blk = stid & 7u;
+        u32 kc0 = blk << 5u;
+        bool live = kr < n_tile;
+        float sc_k = 0.0f, sc_v = 0.0f;
+        u32 nk[4] = {}, nv[4] = {};
+        if (live) {
+            u64 bidx = (u64(act_rows[kr]) * kv_heads + hkv) * 8ull + blk;
+            flash_load_int4_blk(k_buf, bidx, sc_k, nk);
+            flash_load_int4_blk(v_buf, bidx, sc_v, nv);
+        }
+        #pragma nounroll
+        for (u32 q = 0u; q < 4u; q++) {
+            u32 c0 = kc0 + (q << 3u);
+            uint2 kp0 = live ? flash_unpack4_int4_f16(u16(nk[q]), sc_k) : make_uint2(0u, 0u);
+            uint2 kp1 = live ? flash_unpack4_int4_f16(u16(nk[q] >> 16u), sc_k) : make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, c0)]) = kp0;
+            *reinterpret_cast<uint2*>(&s_k[kr][sunk_swiz_d<D>(kr, c0 + 4u)]) = kp1;
+            uint2 vp0 = live ? flash_unpack4_int4_f16(u16(nv[q]), sc_v) : make_uint2(0u, 0u);
+            uint2 vp1 = live ? flash_unpack4_int4_f16(u16(nv[q] >> 16u), sc_v) : make_uint2(0u, 0u);
+            flash_store_vt<D, GRP_BK>(s_vt, kr, c0, vp0.x, vp0.y);
+            flash_store_vt<D, GRP_BK>(s_vt, kr, c0 + 4u, vp1.x, vp1.y);
+        }
+        return;
+    }
+#endif
     constexpr u32 VECS = D / 4u;
     constexpr u32 TOT = GRP_BK * VECS;
     #pragma nounroll
