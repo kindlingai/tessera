@@ -23,11 +23,15 @@ fn a8_turned_parity() {
         let scale = format!("trellis_metal:a8_scale={}", usize::from(span < 512));
         let knobs = ["trellis_metal:a8=1".to_string(), scale];
         // Tensor ops also run on chips the gate declines.
-        let mut plat = live.clone();
-        plat.limits.tensor_ops = true;
-        let [on, gated] = [&plat, &live].map(|p| tuned(&pinned(p, Compute::Bf16, &fname), &knobs));
+        let (mut plat, mut no_tx) = (live.clone(), live.clone());
+        (plat.limits.tensor_ops, no_tx.limits.tensor_ops) = (true, false);
+        let [on, gated, off] = [&plat, &live, &no_tx].map(|p| {
+            tuned(&pinned(p, Compute::Bf16, &fname), &knobs)
+                .without(load.suffixed("trellis_turned"))
+        });
+        assert!(!a8(&low(&g, m as u64, &off)), "{fname}");
         assert_eq!(a8(&low(&g, m as u64, &gated)), live.limits.tensor_ops);
-        let plan = low(&g, m as u64, &on.without(load.suffixed("trellis_turned")));
+        let plan = low(&g, m as u64, &on);
         assert!(a8(&plan), "{fname}");
         let bytes = pack_form([1, 512, 128], &fname, None, INPUT_SIDE, &mut rng);
         let ts = [vec![512], vec![128], vec![m, 512]].map(|s| fill_f32(s, 1.0, &mut rng));

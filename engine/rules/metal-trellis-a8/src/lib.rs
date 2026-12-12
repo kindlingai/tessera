@@ -16,10 +16,18 @@ const BLOCK: usize = 128;
 /// Rows of one tensor-op tile, as `TM_TX_ROWS`.
 const ROWS: usize = 64;
 
+/// Rows of one block-scaled A8 tile, halving accumulator registers.
+const BLK_ROWS: usize = 32;
+
 const THREADS: usize = 256;
 
-/// Matmul group bytes: two int8 tiles, two scale sets.
-pub const SMEM: usize = 2 * 128 * 72 + 2 * ROWS * 4;
+/// Matmul group bytes: two int8 tiles and staged row scales.
+pub const SMEM: usize = 2 * 128 * 72 + ROWS * 4;
+
+/// Matmul tile rows for A8 `mode`.
+pub fn tile_rows(mode: u32) -> usize {
+    if mode == 2 { BLK_ROWS } else { ROWS }
+}
 
 /// The largest int8 product, weights and activations both.
 const MAX_PRODUCT: usize = 127 * 127;

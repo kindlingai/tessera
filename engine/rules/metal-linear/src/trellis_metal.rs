@@ -271,7 +271,7 @@ fn accepts(k: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
 fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let [m, n, k] = t.shape;
     let bm = if t.tx {
-        TX_ROWS
+        tessera_metal_trellis_a8::tile_rows(t.a8)
     } else {
         tile_rows(m, n, t.mid_rows, t.pf32_max_rows)
     };
@@ -301,7 +301,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
         reads.push((4 * n) as f64);
     }
     let smem = if t.tx {
-        DENSE_SMEM
+        [DENSE_SMEM, tessera_metal_trellis_a8::SMEM][usize::from(t.a8 != 0)]
     } else {
         smem_bytes(m, n, t.book, t.mid_rows, t.pf32_max_rows)
     };
@@ -330,7 +330,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
 fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
     let [m, n, k] = t.shape;
     let bm = if t.tx {
-        TX_ROWS
+        tessera_metal_trellis_a8::tile_rows(t.a8)
     } else {
         tile_rows(m, n, t.mid_rows, t.pf32_max_rows)
     };
