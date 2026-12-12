@@ -282,3 +282,43 @@ fn rocm_picked_mix_parity() {
         run_close(&mut *runner, &inputs, &want[0], [0.9999, 1e-2], &tag);
     }
 }
+
+#[test]
+fn rocm_picked_rocmfpx_parity() {
+    let Some(mut env) = gpu_env(97) else {
+        return;
+    };
+    let [experts, top_k, inp, out] = [8usize, 4, 1056, 259];
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let form = named(fname).unwrap();
+        let raw: Vec<f32> = (0..experts * out * inp)
+            .map(|_| env.draws.draw() * 0.5)
+            .collect();
+        let bytes = form.pack(&raw);
+        let weights = vec![Tensor::f32(vec![experts, out, inp], form.unpack_all(&bytes))];
+        for (repeat, m) in [(true, 1u64), (false, 16u64)] {
+            let g = picked_trellis_graph([experts, top_k, inp, out].map(|d| d as u64), false, repeat, 0);
+            let ms = m as usize;
+            let x_sh = if repeat { vec![ms, inp] } else { vec![ms, top_k, inp] };
+            let x_len: usize = x_sh.iter().product();
+            let inputs = vec![
+                Tensor::f32(x_sh, (0..x_len).map(|_| env.draws.draw() * 0.5).collect()),
+                Tensor::u32(
+                    vec![ms, top_k],
+                    (0..ms * top_k).map(|i| (i % experts) as u32).collect(),
+                ),
+            ];
+            let want = run(&g, &weights, 0, &inputs).unwrap();
+            let dev = Device::default()
+                .on(env.platform.clone())
+                .pinned(Pins::default().pin("w", form));
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert_eq!(names, [format!("rocm_picked_{fname}")]);
+            let mut runner = open(plan, &env.settings).unwrap();
+            load_all(&mut *runner, &weights, &[Some(Weight::Packed(form, bytes.clone()))]);
+            let tag = format!("rocm_picked_{fname} repeat={repeat} m={m}");
+            run_close(&mut *runner, &inputs, &want[0], [0.99999, 1e-3], &tag);
+        }
+    }
+}

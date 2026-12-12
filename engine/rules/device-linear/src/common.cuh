@@ -680,7 +680,7 @@ struct RocmFp4Lut {
     u32 v0, v1, v2, v3;
 };
 
-// Packed int8 LUT for scaled ROCmFP4 Codebook10 (rq = round(sc/amax * 100), >> 3).
+// Packed int8 LUT for scaled ROCmFP4 Codebook10 (>> 3).
 TESSERA_FN RocmFp4Lut rocmfp4_scaled_lut(u32 rq) {
     u32 r3 = 3u * rq, r5 = 5u * rq;
     u32 p1 = (rq + 4u) >> 3u, p2 = (rq + 2u) >> 2u, p3 = (r3 + 4u) >> 3u;
@@ -709,7 +709,7 @@ TESSERA_FN uint2 rocmfp4_unpack8_i8(u32 w4) {
     return make_uint2(rocmfp4_unpack4_lut(w4, unit), rocmfp4_unpack4_lut(w4 >> 4u, unit));
 }
 
-// Packed int8 LUT for scaled ROCmFP2 S40 (rq = round(sc/amax * 124), >> 2).
+// Packed int8 LUT for scaled ROCmFP2 S40 (>> 2).
 TESSERA_FN u32 rocmfp2_scaled_lut(u32 rq) {
     u32 p1 = (rq + 2u) >> 2u;
     return ((0u - rq) & 0xFFu) | (((0u - p1) & 0xFFu) << 8u) | ((p1 & 0xFFu) << 16u) |

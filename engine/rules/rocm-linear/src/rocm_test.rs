@@ -123,6 +123,13 @@ fn rocm_sources_list_entries() {
     ] {
         assert!(g12.contains(&format!("ROCM_G12_FORM_DEF({form})")));
     }
+    for form in [
+        "rocm_pick_rocmfp4, 3u",
+        "rocm_pick_rocmfp4_fast, 4u",
+        "rocm_pick_rocmfp2, 5u",
+    ] {
+        assert!(g12.contains(&format!("ROCM_G12_PICK_DEF({form})")));
+    }
     let iu8 = rocm_mm_iu8();
     for form in [
         "rocm_mm_int4, 0u",
@@ -376,6 +383,19 @@ fn rocm_rdna3_selection() {
             );
             let r = explain(&g, 0, &[(Rows, m)], &dev).unwrap();
             assert!(!r.has_fallbacks(), "{fname} m={m}: {}", r.format(10));
+        }
+    }
+
+    // Picked ROCmFPX MoE selection on RDNA 3/4.
+    for fname in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let g = picked_trellis_graph([8, 4, 256, 256], false, true, 0);
+        let dev = Device::default()
+            .on(rdna.clone())
+            .pinned(Pins::default().pin("w", named(fname).unwrap()));
+        for m in [1u64, 16] {
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+            assert_eq!(names, [format!("rocm_picked_{fname}")]);
         }
     }
 

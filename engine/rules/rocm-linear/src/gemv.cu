@@ -351,6 +351,60 @@ TESSERA_FN void gemv_narrow_run(const float* x, const u8* w, const float* other,
     }
 }
 
+template <u32 RN, u32 FORM>
+TESSERA_FN void picked_row_run(const float* x, const u8* w, const u32* ids, float* y, u32 rows,
+                               u32 n, u32 k, u32 count, u32 stride, u32 offset, u32 repeat,
+                               u32 first) {
+    u32 row = blockIdx.y;
+    if (row >= rows) return;
+    using S = G12Spec<FORM>;
+    u32 warp = threadIdx.x >> 5u;
+    u32 base = blockIdx.x * (2u * RN) + warp * RN;
+    if (base >= n) return;
+    u32 lane = threadIdx.x & 31u;
+    u32 cnt = (n - base > RN) ? RN : (n - base);
+    u32 raw_id = ids[row];
+    if (raw_id < first || (raw_id - first) >= count) {
+        if (lane == 0u) {
+            for (u32 off = 0u; off < cnt; off++) y[u64(row) * n + base + off] = 0.0f;
+        }
+        return;
+    }
+    u64 w_row0 = u64(raw_id - first) * u64(stride) + u64(offset) + u64(base);
+    const float* xr = x + u64(row / repeat) * u64(k);
+    u32 ng = k >> 5u;
+    alignas(16) __shared__ u32 sb[2][S::SB_WORDS];
+    u32* dst = sb[warp];
+    if (lane == 0u) dst[S::SB_WORDS - 4u] = 0u;
+    float sum[RN] = {};
+    u32 g = 0u;
+    for (; g + 32u <= ng; g += 32u) {
+        float4 xv[8];
+        float xsum = load_x_tile<FORM>(xr, g, lane, xv);
+        G12Tile cur = load_w_tile<FORM>(w + (w_row0 * ng + g) * S::BLK, lane);
+        for (u32 off = 0u; off < cnt; off++) {
+            store_w_tile<FORM>(dst, lane, cur);
+            if (off + 1u < cnt) {
+                cur = load_w_tile<FORM>(w + ((w_row0 + off + 1u) * ng + g) * S::BLK, lane);
+            }
+            sum[off] += dot_w_tile<FORM>(dst, lane, xv, xsum);
+        }
+    }
+    if (g + lane < ng) {
+        const float* xp = xr + ((g + lane) << 5u);
+        for (u32 off = 0u; off < cnt; off++) {
+            sum[off] += dot_w_tail<FORM>(w + ((w_row0 + off) * ng + g + lane) * S::BLK, xp);
+        }
+    }
+#pragma unroll
+    for (u32 off = 0u; off < RN; off++) {
+        if (off < cnt) {
+            float v = wave_sum(sum[off]);
+            if (lane == 0u) y[u64(row) * n + base + off] = v;
+        }
+    }
+}
+
 }  // namespace
 
 #define ROCM_G12_ROW_THREADS 64
@@ -379,13 +433,25 @@ TESSERA_FN void gemv_narrow_run(const float* x, const u8* w, const float* other,
         gemv_narrow_run<FORM>(x, w, other, y, n, k, mode, a, b);                               \
     }
 
+#define ROCM_G12_PICK_DEF(NAME, FORM)                                                          \
+    extern "C" __global__ ROCM_G12_BOUNDS(ROCM_G12_ROW_THREADS) void NAME(                     \
+        const float* x, const u8* w, const u32* ids, float* y, u32 rows, u32 n, u32 k,         \
+        u32 count, u32 stride, u32 offset, u32 repeat, u32 first) {                            \
+        picked_row_run<2u, FORM>(x, w, ids, y, rows, n, k, count, stride, offset, repeat,      \
+                                 first);                                                       \
+    }
+
 ROCM_G12_FORM_DEF(rocm_g12_int4, 0u)
 ROCM_G12_FORM_DEF(rocm_g12_q40, 1u)
 ROCM_G12_FORM_DEF(rocm_g12_mxfp8, 2u)
 ROCM_G12_FORM_DEF(rocm_g12_rocmfp4, 3u)
 ROCM_G12_FORM_DEF(rocm_g12_rocmfp4_fast, 4u)
 ROCM_G12_FORM_DEF(rocm_g12_rocmfp2, 5u)
+ROCM_G12_PICK_DEF(rocm_pick_rocmfp4, 3u)
+ROCM_G12_PICK_DEF(rocm_pick_rocmfp4_fast, 4u)
+ROCM_G12_PICK_DEF(rocm_pick_rocmfp2, 5u)
 
+#undef ROCM_G12_PICK_DEF
 #undef ROCM_G12_FORM_DEF
 #undef ROCM_G12_ROW_DEF
 

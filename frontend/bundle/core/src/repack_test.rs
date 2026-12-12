@@ -334,6 +334,20 @@ fn repacks_moe_modes() {
         kstep::<Moe>(&cfg),
         Weights::Streamed(Box::new(NoStream(Vec::new()))),
     );
+    for rf in ["rocmfp4", "rocmfp4_fast", "rocmfp2"] {
+        let out = repack_weights(
+            bundle_of(
+                kstep::<Moe>(&cfg),
+                Weights::Streamed(Box::new(NoStream(Vec::new()))),
+            ),
+            Some(rf),
+            None,
+            &Parts::even(2),
+            MoeShard::Ep,
+        )
+        .unwrap();
+        assert_eq!(forms(&out, [&gate, &down, &dp]), [rf, rf, rf]);
+    }
     let ec = repack_weights(b, Some("ec_mxfp8"), None, &Parts::even(1), MoeShard::Ep).unwrap();
     let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
     let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];
