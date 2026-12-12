@@ -277,6 +277,21 @@ const HIP_ROUND_F16: &str = "f_fn float f_rounded_f16(float x) {
 }
 ";
 
+/// gfx950 has OCP FP8. gfx94x uses FNUZ instead.
+fn hip_round_e4m3(soft: &str) -> String {
+    format!(
+        "#if defined(__gfx950__)
+f_fn float f_rounded_e4m3(float x) {{
+    float v = x > 448.0f ? 448.0f : (x < -448.0f ? -448.0f : x);
+    u32 p = __builtin_amdgcn_cvt_pk_fp8_f32(v, v, 0u, false);
+    return x == 0.0f ? 0.0f : __builtin_amdgcn_cvt_f32_fp8(p, 0);
+}}
+#else
+{soft}#endif
+"
+    )
+}
+
 /// Metal native `half` bits for `to_f16`.
 const METAL_TO_F16: &str = "f_fn u32 f_f16_bits(float x) {
     return (u32)as_type<u16>((half)clamp(x, -65504.0f, 65504.0f));
@@ -442,7 +457,7 @@ fn rounded_with(
     eb: [u32; 2],
     top: f32,
     arch: u32,
-    hip_text: Option<&str>,
+    hip_text: fn(&str) -> String,
     cuda: &str,
 ) -> [String; 2] {
     let name = format!("f_rounded_{call}");
@@ -452,13 +467,7 @@ fn rounded_with(
         "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= {arch}\n{cuda}#else\n{soft}#endif\n"
     );
     let alias = format!("#define f_round_{call}(x) {name}(x)\n");
-    let hip_body = hip_text.unwrap_or(&soft);
-    [metal + &alias, hip(hip_body, &gated) + &alias]
-}
-
-/// `f_{call}(x)` by soft rounding, or CUDA's own text from `arch`.
-fn rounded(call: &str, eb: [u32; 2], top: f32, arch: u32, cuda: &str) -> [String; 2] {
-    rounded_with(call, eb, top, arch, None, cuda)
+    [metal + &alias, hip(&hip_text(&soft), &gated) + &alias]
 }
 
 /// `f_pair_bf16` in integer steps, reading float bits with `bits`.
