@@ -19,21 +19,26 @@ static inline float tm_a8_amax(float4 v) {
     return simd_max(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
 }
 
-// Rotates and quantizes rows, padded to tiles, with scales.
+// One group per row rotates, quantizes and scales it.
 kernel void tm_a8_prep(
     device const float *x [[buffer(0)]], device const float *suh [[buffer(1)]],
     device int8_t *out [[buffer(2)]], constant uint &m [[buffer(3)]],
     constant uint &k [[buffer(4)]], constant uint &blocked [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    uint lane = tid & 31u, row = tg.y * 8u + (tid >> 5u), kb = k >> 7u;
+    uint simd = tid >> 5u, lane = tid & 31u, row = tg.y, kb = k >> 7u;
     uint rows = (m + TM_TX_ROWS - 1u) / TM_TX_ROWS * TM_TX_ROWS;
     device float *sc = (device float *)(out + ulong(rows) * k);
-    if (row >= rows) return;
+    threadgroup float part[8];
     float amax = 0.0f;
-    for (uint b = 0u; b < kb && blocked == 0u; b++) {
-        amax = max(amax, tm_a8_amax(tm_a8_rot(x, suh, row, m, k, b, lane)));
+    if (blocked == 0u) {
+        for (uint b = simd; b < kb; b += 8u) {
+            amax = max(amax, tm_a8_amax(tm_a8_rot(x, suh, row, m, k, b, lane)));
+        }
+        if (lane == 0u) part[simd] = amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0u; s < 8u; s++) amax = max(amax, part[s]);
     }
-    for (uint b = 0u; b < kb; b++) {
+    for (uint b = simd; b < kb; b += 8u) {
         float4 v = tm_a8_rot(x, suh, row, m, k, b, lane);
         float a = blocked ? tm_a8_amax(v) : amax;
         float s = a > 0.0f ? precise::divide(127.0f, a) : 0.0f;
@@ -45,19 +50,41 @@ kernel void tm_a8_prep(
     }
 }
 
-// Reads a cooperative int32 tensor's elements as float bits.
+// Block sums: float bits kept in an int32 tensor.
 template <typename A>
 struct TmA8Bits {
     thread A *acc;
     float operator[](uint16_t i) thread { return as_type<float>((*acc)[i]); }
 };
 
+// Row sums times each row's scale.
+template <typename A>
+struct TmA8Rows {
+    thread A *acc;
+    device const float *xs;
+    uint r0;
+    float operator[](uint16_t i) thread {
+        return float((*acc)[i]) * xs[r0 + uint(acc->get_multidimensional_index(i)[1])];
+    }
+};
+
+// The block sums tensor, in block mode only.
+template <bool BLOCKED, typename Op>
+static inline auto tm_a8_sums(thread Op &op) {
+    if constexpr (BLOCKED) {
+        return op.template get_destination_cooperative_tensor<TmA8Dev, TmA8Group, int>();
+    } else {
+        return 0;
+    }
+}
+
 // Int8 rows by int8 codes, scaled per row or block.
 template <uint K2, bool BLOCKED>
 static inline void tm_a8_body(
     device const int8_t *xq, TmWalk walk, device const float *sv, device float *out, uint m,
-    uint n, uint k, uint turned, uint ob, uint r0, uint tid, threadgroup int8_t *ws,
-    threadgroup float *os) {
+    uint n, uint k, uint turned, uint ob, uint r0, uint tid,
+    threadgroup int8_t (*ws)[128u * TM_TX_WS], threadgroup float *os,
+    threadgroup float (*rs)[TM_TX_ROWS]) {
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u, kb = k >> 7u;
     device const float *xs =
         (device const float *)(xq + ulong((m + TM_TX_ROWS - 1u) / TM_TX_ROWS * TM_TX_ROWS) * k);
@@ -69,41 +96,52 @@ static inline void tm_a8_body(
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto acc = op.template get_destination_cooperative_tensor<TmA8Dev, TmA8Group, int>();
-    // Float sums, as bits, in a same-layout tensor.
-    auto sum = op.template get_destination_cooperative_tensor<TmA8Dev, TmA8Group, int>();
+    auto sum = tm_a8_sums<BLOCKED>(op);
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         acc[i] = 0;
-        sum[i] = 0;
+        if constexpr (BLOCKED) sum[i] = 0;
     }
-    TmA8Group tb(ws, dextents<int32_t, 2>(TM_TX_KC, 128), array<int32_t, 2>({1, int(TM_TX_WS)}));
     device const uchar *gb = walk.at;
+    uint step = 0u;
     for (uint b = 0u; b < walk.blocks; b++) {
-        for (uint c = 0u; c < 128u / TM_TX_KC; c++) {
+        if (BLOCKED && tid < TM_TX_ROWS) rs[b & 1u][tid] = xs[(r0 + tid) * kb + b];
+        for (uint c = 0u; c < 128u / TM_TX_KC; c++, step++) {
+            // Two tiles, so one barrier per chunk suffices.
+            threadgroup int8_t *buf = ws[step & 1u];
             tm_tx_decode<K2, TM_BOOK_PMUL1X_I8, int8_t>(
-                (device const uint *)gb, c, simd, lane, ws, wrt0, wm, sh, 32u - sh, 26u - sh);
+                (device const uint *)gb, c, simd, lane, buf, wrt0, wm, sh, 32u - sh, 26u - sh);
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            TmA8Group tb(buf, dextents<int32_t, 2>(TM_TX_KC, 128),
+                         array<int32_t, 2>({1, int(TM_TX_WS)}));
             TmA8Dev ta((device int8_t *)(xq + ulong(r0) * k + (b << 7u) + c * TM_TX_KC),
                        dextents<int32_t, 2>(TM_TX_KC, TM_TX_ROWS), array<int32_t, 2>({1, int(k)}));
             op.run(ta, tb, acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint16_t i = 0; i < acc.get_capacity() && (BLOCKED || b + 1u == walk.blocks); ++i) {
-            if (!acc.is_valid_element(i)) continue;
-            uint row = r0 + uint(acc.get_multidimensional_index(i)[1]);
-            float s = BLOCKED ? xs[row * kb + b] : xs[row];
-            sum[i] = as_type<int>(fma(float(acc[i]), s, as_type<float>(sum[i])));
-            acc[i] = 0;
+        if constexpr (BLOCKED) {
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                float s = rs[b & 1u][uint(acc.get_multidimensional_index(i)[1])];
+                sum[i] = as_type<int>(fma(float(acc[i]), s, as_type<float>(sum[i])));
+                acc[i] = 0;
+            }
         }
         gb += walk.stride;
     }
-    TmA8Bits<decltype(sum)> vals{&sum};
-    tm_tx_store<false>(sum, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, turned, ob, r0,
-        min(TM_TX_ROWS, m - r0), tid, os, nullptr);
+    uint nr = min(TM_TX_ROWS, m - r0);
+    if constexpr (BLOCKED) {
+        TmA8Bits<decltype(sum)> vals{&sum};
+        tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, turned, ob, r0, nr,
+            tid, os, nullptr);
+    } else {
+        TmA8Rows<decltype(acc)> vals{&acc, xs, r0};
+        tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, turned, ob, r0, nr,
+            tid, os, nullptr);
+    }
 }
 
 #define TM_A8_CALL(K2, BOOK, BLOCKED)                                                            \
     tm_a8_body<K2, BLOCKED>((device const int8_t *)x, tm_walk<K2>(w, n, k, 1u, ob, 0u), svh,     \
-        out, m, n, k, turned, ob, r0, tid, scratch.ws, scratch.os)
+        out, m, n, k, turned, ob, r0, tid, scratch.ws, scratch.os, rs)
 
 #define TM_A8_KERNEL(NAME, BLOCKED)                                                              \
     kernel void NAME(TM_ARGS) {                                                                  \
@@ -111,9 +149,10 @@ static inline void tm_a8_body(
         uint ob = tg.x, r0 = tg.y * TM_TX_ROWS;                                                  \
         if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
         threadgroup union {                                                                      \
-            int8_t ws[128u * TM_TX_WS];                                                          \
+            int8_t ws[2][128u * TM_TX_WS];                                                       \
             float os[TM_TX_OUT_ROWS * 128u];                                                     \
         } scratch;                                                                               \
+        threadgroup float rs[(BLOCKED) ? 2u : 1u][TM_TX_ROWS];                                   \
         TM_DISPATCH_K2(TM_BOOK_PMUL1X_I8, bits, TM_A8_CALL, BLOCKED)                             \
     }
 

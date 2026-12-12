@@ -18,6 +18,9 @@ const ROWS: usize = 64;
 
 const THREADS: usize = 256;
 
+/// Matmul group bytes: two int8 tiles, two scale sets.
+pub const SMEM: usize = 2 * 128 * 72 + 2 * ROWS * 4;
+
 /// The largest int8 product, weights and activations both.
 const MAX_PRODUCT: usize = 127 * 127;
 
@@ -82,9 +85,9 @@ fn f32_only(_: &A8Prep, form: &dyn Stored) -> bool {
 fn prep_load(p: &A8Prep, _: usize) -> Option<Load> {
     let passes = if p.mode == 1 { 2.0 } else { 1.0 };
     Some(Load {
-        threads: p.m.next_multiple_of(ROWS) / 8 * THREADS,
+        threads: p.m.next_multiple_of(ROWS) * THREADS,
         group: THREADS,
-        trips: (p.k / BLOCK) as f64 * passes,
+        trips: (p.k / BLOCK / 8) as f64 * passes,
         reads: vec![(4 * p.m * p.k) as f64 * passes, (4 * p.k) as f64 * passes],
         written: (4 * prep_words(p.m, p.k, p.mode)) as f64,
         flight: 512.0,
@@ -103,7 +106,7 @@ fn prep_launches(p: &A8Prep, step: &Step) -> Vec<Launch> {
     ];
     let shape = Shape::Grid {
         across: 1,
-        down: p.m.next_multiple_of(ROWS) / 8,
+        down: p.m.next_multiple_of(ROWS),
         threads: THREADS,
     };
     vec![Launch { args, shape }]

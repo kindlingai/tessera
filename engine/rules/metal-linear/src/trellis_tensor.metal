@@ -15,11 +15,11 @@ using TmTxGroup = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 
 // Stores two decoded quads into stride-72 scratch.
 template <typename E>
-static inline void tm_tx_put(threadgroup E *d, half4 wa, half4 wb) {
-    *(threadgroup vec<E, 2> *)(d) = vec<E, 2>(wa.xy);
-    *(threadgroup vec<E, 2> *)(d + 8u) = vec<E, 2>(wa.zw);
-    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS) = vec<E, 2>(wb.xy);
-    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS + 8u) = vec<E, 2>(wb.zw);
+static inline void tm_tx_put(threadgroup E *d, vec<E, 4> wa, vec<E, 4> wb) {
+    *(threadgroup vec<E, 2> *)(d) = wa.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u) = wa.zw;
+    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS) = wb.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS + 8u) = wb.zw;
 }
 
 // Decodes one chunk of 16 columns into shared weights.
@@ -37,7 +37,7 @@ static inline void tm_tx_decode(
     }
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
-        half4 wa, wb;
+        vec<E, 4> wa, wb;
         tm_decode_fetched<K2, BOOK>(ra[s], rb[s], rc[s], wm, sh, rsh, rsh3, wa, wb);
         tm_tx_put(ws + s * 16u + wrt0, wa, wb);
     }
