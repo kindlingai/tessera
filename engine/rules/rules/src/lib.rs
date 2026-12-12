@@ -3,6 +3,7 @@
 use tessera_attention as _;
 use tessera_cpu as _;
 use tessera_cuda_attention as _;
+use tessera_cuda_delta as _;
 use tessera_cuda_dflash as _;
 use tessera_cuda_gqa256 as _;
 use tessera_cuda_head as _;

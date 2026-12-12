@@ -2474,6 +2474,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-delta"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-registry",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-cuda-dflash"
 version = "0.1.0"
 dependencies = [
@@ -3538,6 +3555,7 @@ dependencies = [
  "tessera-composites",
  "tessera-cpu",
  "tessera-cuda-attention",
+ "tessera-cuda-delta",
  "tessera-cuda-dflash",
  "tessera-cuda-gqa256",
  "tessera-cuda-head",
