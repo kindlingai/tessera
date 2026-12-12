@@ -292,25 +292,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.node(x).form.name() != "f32" {
         return None;
     }
-    let (w_read, form, n, k) = match &tree.node(w).term {
+    let [n, k] = tree.node(w).shape[..] else {
+        return None;
+    };
+    let w_read = match &tree.node(w).term {
         Term::Op(Op::View(tessera_graph::View::Slice {
             axis: 0,
             start: tessera_graph::DimExpr::Const(0),
             ..
-        })) => {
-            let base = tree.node(w).args[0];
-            let [n, k] = tree.node(w).shape[..] else {
-                return None;
-            };
-            (base, tree.node(base).form, n, k)
-        }
-        _ => {
-            let [n, k] = tree.node(w).shape[..] else {
-                return None;
-            };
-            (w, tree.node(w).form, n, k)
-        }
+        })) => tree.node(w).args[0],
+        _ => w,
     };
+    let form = tree.node(w_read).form;
     if n == 0 || k == 0 || !k.is_multiple_of(block_elems(form.name())) {
         return None;
     }
@@ -343,8 +336,4 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
 }
 
-fn why(_: &Tree, _: T) -> Option<String> {
-    None
-}
-
-tessera_lower::rule!("block_metal", propose, why = why, lacks = LACKS);
+tessera_lower::rule!("block_metal", propose, lacks = LACKS);
