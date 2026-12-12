@@ -278,6 +278,9 @@ pub struct ModelLoader {
     pub store: PathBuf,
     /// The bearer token. TCP needs one.
     pub token: Option<String>,
+    /// Expected Windows server PID and creation time (FILETIME).
+    #[cfg(windows)]
+    pub owner: Option<(u32, u64)>,
     /// The catalog entry for a repo without a huggingface entry.
     pub model: Option<String>,
 }

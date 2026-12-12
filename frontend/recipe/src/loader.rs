@@ -34,10 +34,15 @@ const PRIORITY: i32 = 10;
 /// The first request, before the file list is known.
 const FIRST: [&str; 2] = ["*.json", "manifests/*.json"];
 
+#[cfg(windows)]
+mod owner;
+
 /// The local request API.
 pub(crate) struct Client {
     addr: String,
     token: Option<String>,
+    #[cfg(windows)]
+    owner: Option<(u32, u64)>,
 }
 
 /// One answer: status code and body.
@@ -51,7 +56,12 @@ impl Client {
             return Err(Error::Http(loader.addr.clone(), why.into()));
         }
         let (addr, token) = (loader.addr.clone(), loader.token.clone());
-        Ok(Client { addr, token })
+        Ok(Client {
+            addr,
+            token,
+            #[cfg(windows)]
+            owner: loader.owner,
+        })
     }
 
     fn fail(&self, why: impl std::fmt::Display) -> Error {
@@ -94,6 +104,10 @@ impl Client {
             None => {
                 let host = self.addr.trim_start_matches("http://");
                 std::net::TcpStream::connect(host).and_then(|mut s| {
+                    #[cfg(windows)]
+                    if let Some(expected) = self.owner {
+                        owner::verify(&s, expected)?;
+                    }
                     s.set_read_timeout(timeout)?;
                     send(&mut s)
                 })

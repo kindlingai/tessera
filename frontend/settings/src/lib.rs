@@ -234,6 +234,7 @@ pub fn env_vars() -> Vec<String> {
         "HF_HUB_CACHE",
         "HF_TOKEN",
         "MODEL_LOADER",
+        "MODEL_LOADER_LOCAL_OWNER",
         "MODEL_LOADER_LOCAL_TOKEN",
         "MODEL_LOADER_MODEL",
         "MODEL_LOADER_STORE",
@@ -513,6 +514,12 @@ fn model_loader(var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<ModelLoader> {
     Some(ModelLoader {
         addr: addr.unwrap_or_else(socket),
         token: text("MODEL_LOADER_LOCAL_TOKEN").filter(|t| !t.is_empty()),
+        #[cfg(windows)]
+        owner: text("MODEL_LOADER_LOCAL_OWNER").map(|s| {
+            let why = "MODEL_LOADER_LOCAL_OWNER must be PID:FILETIME";
+            let (pid, created) = s.split_once(':').expect(why);
+            (pid.parse().expect(why), created.parse().expect(why))
+        }),
         model: text("MODEL_LOADER_MODEL").filter(|m| !m.is_empty()),
         store,
     })
