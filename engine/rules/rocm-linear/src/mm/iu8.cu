@@ -33,9 +33,12 @@ TESSERA_FN uint2 unpack8_q40(u32 w0, u32 w1, u32 rqa, u32 bias2) {
     return make_uint2(evens, odds);
 }
 
-TESSERA_FN uint2 pack_even_odd_i8(u32 p0, u32 p1) {
-    return make_uint2(__builtin_amdgcn_perm(p1, p0, 0x06040200u),
-                      __builtin_amdgcn_perm(p1, p0, 0x07050301u));
+TESSERA_FN uint2 rocmfp2_unpack8_eo(u32 w, u32 lut) {
+    u32 se = (w & 3u) | (((w >> 4u) & 3u) << 8u) | (((w >> 8u) & 3u) << 16u) |
+             (((w >> 12u) & 3u) << 24u);
+    u32 so = ((w >> 2u) & 3u) | (((w >> 6u) & 3u) << 8u) | (((w >> 10u) & 3u) << 16u) |
+             (((w >> 14u) & 3u) << 24u);
+    return make_uint2(__builtin_amdgcn_perm(0u, lut, se), __builtin_amdgcn_perm(0u, lut, so));
 }
 
 template <u32 KIND>
@@ -64,25 +67,25 @@ TESSERA_FN void unpack_scaled_lds(uint4 q, u32 r0_raw, u32 r1_raw, u8 dst[32], u
     } else if constexpr (KIND == 2u || KIND == 3u) {
         RocmFp4Lut lut0 = rocmfp4_scaled_lut(r0_raw & 0xFFu);
         RocmFp4Lut lut1 = (KIND == 2u) ? rocmfp4_scaled_lut(r1_raw & 0xFFu) : lut0;
+        u32 e01 = __builtin_amdgcn_perm(q.y, q.x, 0x06040200u);
+        u32 o01 = __builtin_amdgcn_perm(q.y, q.x, 0x07050301u);
+        u32 e23 = __builtin_amdgcn_perm(q.w, q.z, 0x06040200u);
+        u32 o23 = __builtin_amdgcn_perm(q.w, q.z, 0x07050301u);
         *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) =
-            pack_even_odd_i8(rocmfp4_unpack4_lut(q.x, lut0), rocmfp4_unpack4_lut(q.y, lut0));
+            make_uint2(rocmfp4_unpack4_lut(e01, lut0), rocmfp4_unpack4_lut(o01, lut0));
         *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) =
-            pack_even_odd_i8(rocmfp4_unpack4_lut(q.z, lut0), rocmfp4_unpack4_lut(q.w, lut0));
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) = pack_even_odd_i8(
-            rocmfp4_unpack4_lut(q.x >> 4u, lut1), rocmfp4_unpack4_lut(q.y >> 4u, lut1));
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) = pack_even_odd_i8(
-            rocmfp4_unpack4_lut(q.z >> 4u, lut1), rocmfp4_unpack4_lut(q.w >> 4u, lut1));
+            make_uint2(rocmfp4_unpack4_lut(e23, lut0), rocmfp4_unpack4_lut(o23, lut0));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) =
+            make_uint2(rocmfp4_unpack4_lut(e01 >> 4u, lut1), rocmfp4_unpack4_lut(o01 >> 4u, lut1));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) =
+            make_uint2(rocmfp4_unpack4_lut(e23 >> 4u, lut1), rocmfp4_unpack4_lut(o23 >> 4u, lut1));
     } else {
         u32 lut0 = rocmfp2_scaled_lut(r0_raw & 0xFFu);
         u32 lut1 = rocmfp2_scaled_lut(r1_raw & 0xFFu);
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) = pack_even_odd_i8(
-            rocmfp2_unpack4_i8(q.x & 0xFFu, lut0), rocmfp2_unpack4_i8((q.x >> 8u) & 0xFFu, lut0));
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) = pack_even_odd_i8(
-            rocmfp2_unpack4_i8((q.x >> 16u) & 0xFFu, lut0), rocmfp2_unpack4_i8(q.x >> 24u, lut0));
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) = pack_even_odd_i8(
-            rocmfp2_unpack4_i8(q.y & 0xFFu, lut1), rocmfp2_unpack4_i8((q.y >> 8u) & 0xFFu, lut1));
-        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) = pack_even_odd_i8(
-            rocmfp2_unpack4_i8((q.y >> 16u) & 0xFFu, lut1), rocmfp2_unpack4_i8(q.y >> 24u, lut1));
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 0u)]) = rocmfp2_unpack8_eo(q.x, lut0);
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 1u)]) = rocmfp2_unpack8_eo(q.x >> 16u, lut0);
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 2u)]) = rocmfp2_unpack8_eo(q.y, lut1);
+        *reinterpret_cast<uint2*>(&dst[b8_swiz_off(cl, 3u)]) = rocmfp2_unpack8_eo(q.y >> 16u, lut1);
     }
 }
 
@@ -210,8 +213,15 @@ TESSERA_FN void mm_int4_iu8_run(const float* __restrict__ x_q8, const u8* __rest
                 constexpr u32 SC_OFF = (KIND == 4u) ? 8u : 16u;
                 if (col_ok) {
                     const u8* bp = wrow + u64(gidx) * BLK;
-                    sc0[q] = rocmfpx_ue4m3(bp[SC_OFF]);
-                    sc1[q] = DUAL_SC ? rocmfpx_ue4m3(bp[SC_OFF + 1u]) : sc0[q];
+                    if constexpr (DUAL_SC) {
+                        u16 es;
+                        __builtin_memcpy(&es, bp + SC_OFF, 2u);
+                        sc0[q] = rocmfpx_ue4m3(es & 0xFFu);
+                        sc1[q] = rocmfpx_ue4m3(es >> 8u);
+                    } else {
+                        sc0[q] = rocmfpx_ue4m3(bp[SC_OFF]);
+                        sc1[q] = sc0[q];
+                    }
                 } else {
                     sc0[q] = 0.0f;
                     sc1[q] = 0.0f;
