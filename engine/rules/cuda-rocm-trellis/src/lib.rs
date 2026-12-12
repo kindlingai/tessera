@@ -49,7 +49,7 @@ tessera_device::device_module!(
     pub(crate) prefill_source_with = Cuda(
         "prefill.kernel",
         PREFILL,
-        &[("prefill_wide.cuh", include_str!("prefill_wide.cuh"))]
+        &[("prefill_wide.cuh", include_str!("prefill_wide.cuh")), ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)]
     )
 );
 
@@ -222,6 +222,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         let cfg = prep_fuse::PrepCfg {
             mx8: tree.compute_at(mm) == Compute::Bf16
                 && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0),
+            a8: tessera_cuda_trellis_a8::dense_mode(tree, mm, d),
             rocm: RocmSource(None),
             prep_blk: tune.prep_min_blocks().map(|v| v as u32),
             red_blk: tune.reduce_min_blocks().map(|v| v as u32),
@@ -324,30 +325,21 @@ pub(crate) fn pre_smem(bm: usize, mx8: bool, k2_l2: bool) -> usize {
     }
 }
 
+/// Each `$base` bare, with `$b`, with `$a`, then with both.
+macro_rules! suffix_grid {
+    ($($base:literal),*; $a:literal, $b:literal) => {
+        [$([[$base, concat!($base, $b)], [concat!($base, $a), concat!($base, $a, $b)]]),*]
+    };
+}
+
 pub(crate) fn pre_name(turned: bool, mx8: bool, bm: usize) -> &'static str {
-    match (bm, mx8, turned) {
-        (128, true, true) => "picked_pre16_t",
-        (128, true, false) => "picked_pre16",
-        (128, false, true) => "picked_pre16_f16_t",
-        (128, false, false) => "picked_pre16_f16",
-        (_, true, true) => "picked_pre8_t",
-        (_, true, false) => "picked_pre8",
-        (_, false, true) => "picked_pre8_f16_t",
-        (_, false, false) => "picked_pre8_f16",
-    }
+    let names = suffix_grid!("picked_pre8", "picked_pre16"; "_f16", "_t");
+    names[usize::from(bm == 128)][usize::from(!mx8)][usize::from(turned)]
 }
 
 pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
-    match (dual, mx8, x_bf16) {
-        (true, true, true) => "ptr_prep2_bf16",
-        (true, true, false) => "ptr_prep2",
-        (true, false, true) => "ptr_prep2_f16_bf16",
-        (true, false, false) => "ptr_prep2_f16",
-        (false, true, true) => "ptr_prep_bf16",
-        (false, true, false) => "ptr_prep",
-        (false, false, true) => "ptr_prep_f16_bf16",
-        (false, false, false) => "ptr_prep_f16",
-    }
+    let names = suffix_grid!("ptr_prep", "ptr_prep2"; "_f16", "_bf16");
+    names[usize::from(dual)][usize::from(!mx8)][usize::from(x_bf16)]
 }
 
 /// Vectorized F32-to-BF16 cast after F32-accumulated MoE Mix.

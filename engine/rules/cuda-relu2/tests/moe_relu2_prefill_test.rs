@@ -5,7 +5,7 @@ mod common;
 use common::{R2Cfg, entry_of, ergo_moe_graph, r2_knobs, shard4};
 use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
-use tessera_device::{Backend, flatten_for};
+use tessera_device::{Backend, flatten_for, flatten_local};
 use tessera_graph::{DimName::Rows, Graph, MoeShard, PathSeg, Placement};
 use tessera_interp::Tensor;
 use tessera_lower::{Compute, Device, Knobs, Plan, Platform, Settings, Weight, form, lower};
@@ -367,6 +367,29 @@ fn r2_needs_and_smem() {
     }
 }
 
+/// A8 needs int8 `mma.sync` and `cp.async`, so sm_86 qualifies.
+#[test]
+fn a8_ampere_select() {
+    let f = "trellis_k2p5_pmul1x_f16";
+    let mut dev = r2_dev(&Platform::preset("cuda", "sm_86").unwrap(), f, f, false);
+    dev.knobs = pf_knobs(&[("a8", 1)]);
+    let (g, at) = (
+        ergo_moe_graph(R2Cfg::new(8, 2, 256, 256, false, false, false)),
+        [(Rows, 96)],
+    );
+    let plan = lower(&g, 0, &at, &dev).unwrap();
+    assert!(has_def(
+        &plan,
+        "picked_trellis_r2_pf_up",
+        "#define R2_PF_A8 1"
+    ));
+    let knobs = tessera_lower::explain(&g, 0, &at, &dev).unwrap().knobs;
+    assert!(
+        knobs.iter().any(|k| k.kernel == R2_PF && k.name == "a8"),
+        "{knobs:?}"
+    );
+}
+
 #[test]
 fn r2_source_symbols() {
     let grp_flat = flatten_for(
@@ -375,10 +398,11 @@ fn r2_source_symbols() {
         include_str!("../src/relu2/group.cu"),
     );
     assert!(grp_flat.contains("r2_pf_group"), "missing r2_pf_group");
-    let pf_flat = flatten_for(
+    let pf_flat = flatten_local(
         Backend::Cuda,
         "moe_relu2_pf.kernel",
         include_str!("../src/relu2/prefill.cu"),
+        &[("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)],
     );
     for needle in [
         "r2_pf_prep",
@@ -597,6 +621,14 @@ fn cuda_pf_parity() {
         (256, 256, "trellis_k4_mul1", "trellis_k4_mul1", 1, 96),
         (256, 256, "trellis_k3_pmcgx", "trellis_k3_pmcgx", 6, 96),
         (256, 256, "trellis_k2_mul1", "trellis_k3_pmcgx", 8, 96),
+        (
+            256,
+            256,
+            "trellis_k2p5_pmul1x_f16",
+            "trellis_k3_pmul1x_f16",
+            3,
+            96,
+        ),
     ];
     for (h, f, up_f, dn_f, mask, rows) in cases {
         let (si, so, bf16, tail) = (
@@ -609,10 +641,14 @@ fn cuda_pf_parity() {
         let base = ergo_moe_graph(cfg);
         let g = opt_bf16_x(base.clone(), bf16);
         let w = R2Weights::make(cfg, up_f, dn_f, &mut rng);
-        let dev = r2_dev(&gpu, up_f, dn_f, bf16);
+        let mut dev = r2_dev(&gpu, up_f, dn_f, bf16);
+        let a8 = up_f.ends_with("pmul1x_f16");
+        dev.knobs = pf_knobs(&[("a8", u64::from(a8))]);
         let fused = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         let lbl = format!("{up_f}/{dn_f}/h={h}/bf={bf16}/tail={tail}");
         assert_pf_selected(&fused, &lbl);
+        let a8_up = has_def(&fused, "picked_trellis_r2_pf_up", "#define R2_PF_A8 1");
+        assert_eq!(a8_up, a8, "{lbl}");
         let unfused = unfused_plan(&g, rows, &dev);
         let [r_ins, g_ins] = pf_inputs(cfg, rows as usize, bf16, &mut rng);
         let ref_y = eval_ref(&base, &w, cfg, &r_ins);

@@ -382,6 +382,7 @@ macro_rules! pre_k2_entry {
     ($nt:literal, $t:expr) => {
         match ($t.book, $t.bits) {
             (5, _) => pre_k2_entry!(@pair "dtr_pre_m1f_", $nt, $t.ks > 1),
+            (3, k2) if $t.a8 != 0 => tessera_cuda_trellis_a8::pre_entry($nt, k2, $t.ks > 1),
             (3, 3) => pre_k2_entry!(@pair "dtr_pre_pmul_k3_", $nt, $t.ks > 1),
             (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, $t.ks > 1),
             (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, $t.ks > 1),
@@ -537,6 +538,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let blk = t.min_blocks.map(|v| (def, v));
     let mut defs = prefill_defs(false, t.mx8, only_k4, blk, [false, t.y_bf16, t.o_bf16]);
     defs.extend((t.swizzle != 16).then_some(("DTR_PRE_SWIZZLE", t.swizzle)));
+    defs.extend((t.a8 != 0).then_some(("DTR_A8", t.a8 as usize)));
     if !only_k4 {
         let (bits, book) = if k2 { (t.bits, t.book) } else { pgen_branch(t) };
         defs.extend([
@@ -562,6 +564,7 @@ dtr_mma_kernel! {
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
         cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
+            _ if t.a8 != 0 => tessera_cuda_trellis_a8::mma_smem(pre_nt(t.tile), t.bits, t.a8 == 1),
             (128, true) if is_q7x(t.book) => (8704 + 2 * 128 * t.bits as usize) * 4,
             (64, true) if is_q7x(t.book) => ((4352 + 2 * 128 * t.bits as usize) * 4).max(20_736),
             (32, true) if is_q7x(t.book) => 20_736,
@@ -602,6 +605,7 @@ dtr_mma_kernel! {
             o_bf16: bool,
             rot_out: bool,
             swizzle: usize,
+            a8: u32,
         }
     }
 }
@@ -621,7 +625,7 @@ fn pre_mma_accepts(k: &TrellisPreMma, input: usize, form: &dyn Stored) -> bool {
 
 fn pre_mma_load(t: &TrellisPreMma, _: usize) -> Option<Load> {
     let scales: &[usize] = if t.turned && t.ks == 1 { &[t.n] } else { &[] };
-    let x_elem = if t.mx8 { 1 } else { 2 };
+    let x_elem = if t.mx8 || t.a8 != 0 { 1 } else { 2 };
     let y_elem = if t.rot_out { x_elem } else { elem(t.y_bf16) };
     let mut load = trellis_mma_load(
         t.form,
