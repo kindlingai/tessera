@@ -4,8 +4,8 @@ use super::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use super::{
-    ChunkTaps, DualCfg, admit_kept_queue, alloc_batch_drafts, initial_dflash_base,
-    run_dflash_chunks, run_prefill_taps, taps_slice,
+    ChunkTaps, DualCfg, admit_kept_queue, alloc_batch_drafts, dual_with_growth,
+    initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, StepTiming};
@@ -165,6 +165,9 @@ impl<'a> Round<'a, DFlash<'a>> {
         let exact = self.exact_reuse().then_some((snaps, 0, peak));
         self.core
             .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
+        let idle =
+            self.active.is_empty() && self.prefilling.is_empty() && self.core.waiting.is_empty();
+        self.core.maybe_shrink_kv_pool(idle);
     }
 
     fn trim_suffix_drafts(&mut self) -> bool {
@@ -204,10 +207,10 @@ impl<'a> Round<'a, DFlash<'a>> {
     }
 
     fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
-        let Some(kept) = &mut self.core.kept else {
-            return Ok(());
-        };
-        self.core.target.grow_kept(kept, rows)
+        dual_with_growth(&mut self.core, &mut (), |core, _| match &mut core.kept {
+            Some(kept) => core.target.grow_kept(kept, rows),
+            None => Ok(()),
+        })
     }
 
     fn activate_prefill(
@@ -635,6 +638,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             usize::from(r.reuse) * request.tokens.len().saturating_sub(1)
         };
         let exact = r.exact_reuse();
+        if follower {
+            r.core.grow_target_kv(request.tokens.len());
+        }
         let adopt = if !follower {
             told
         } else if let Some(kept) = r.core.kept.as_mut() {

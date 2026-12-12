@@ -102,23 +102,32 @@ impl PrefillSeq {
 impl BatchCore<'_> {
     /// Expands the target paged KV pool when `front_len` needs headroom.
     pub(crate) fn grow_target_kv(&mut self, front_len: usize) {
-        let Some((cur, need)) = self
+        let Some(need) = self
             .kept
             .as_ref()
-            .and_then(|k| Some((k.pool_pages(), k.grow_needed_for_admit(front_len)?)))
+            .and_then(|k| k.grow_needed_for_admit(front_len))
         else {
             return;
         };
-        let max = self.target.max_pool_pages();
-        if cur >= max || need <= cur {
-            return;
+        let _ = crate::batch_dual::dual_grow_kv_pool(self, &mut (), need);
+    }
+
+    /// Shrinks an oversized idle target paged KV pool to floor.
+    pub(crate) fn maybe_shrink_kv_pool(&mut self, idle: bool) -> bool {
+        if !idle {
+            return false;
         }
-        let target = self.grown(cur).max(need).min(max);
-        if let Ok(got) = self.target.resize_kv_pool(target)
-            && let Some(kept) = &mut self.kept
-        {
-            kept.expand(got);
+        let (min, keep) = (self.target.min_pool_pages(), self.pool[1]);
+        if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
+            return false;
         }
+        if self.target.resize_kv_pool(min).is_ok() {
+            if let Some(kept) = &mut self.kept {
+                kept.shrink(min);
+            }
+            return true;
+        }
+        false
     }
 
     /// Retains visual keys when admission uses them.
