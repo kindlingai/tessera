@@ -17,7 +17,6 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step,
 
 const ROCM_MM: &str = include_str!("mm.cu");
 const ROCM_MM_IU8: &str = include_str!("iu8.cu");
-const ROCM_MM_BF16_SMALL: &str = include_str!("bf16_small.cu");
 const MM_COMMON: (&str, &str) = ("mm_common.cuh", include_str!("mm_common.cuh"));
 const MM_LOCAL: &[(&str, &str)] = &[
     LOCAL[0],
@@ -29,13 +28,6 @@ const MM_THREADS: usize = 128;
 
 tessera_device::device_module!(pub(crate) rocm_mm_source = Rocm("rocm_mm.kernel", ROCM_MM, MM_LOCAL));
 tessera_device::device_module!(rocm_mm_iu8 = Rocm("rocm_mm_iu8.kernel", ROCM_MM_IU8, MM_IU8_LOCAL));
-tessera_device::device_module!(
-    rocm_mm_bf16_small = Rocm(
-        "rocm_mm_bf16_small.kernel",
-        ROCM_MM_BF16_SMALL,
-        MM_IU8_LOCAL
-    )
-);
 
 tessera_kernel_registry::knob_table! {
     kernel "rocm_mm";
@@ -273,10 +265,8 @@ fn prepend_prep(prep: Draft, mut drafts: Vec<Draft>) -> Vec<Draft> {
     order = Order::PerConfig,
     source = Source::rocm(
         mm_text(
-            if self.iu8 {
+            if self.iu8 || self.is_bf16_mv8() || self.is_bf16_mv8_w8() {
                 rocm_mm_iu8()
-            } else if self.is_bf16_mv8() || self.is_bf16_mv8_w8() {
-                rocm_mm_bf16_small()
             } else {
                 rocm_mm_source()
             },
@@ -737,8 +727,7 @@ fn rocm_mm_ks(
     }
     if bk == 128 {
         if rdna4 && kind == RocmMmForm::Bf16 && m > 4 && m <= 8 {
-            // Keep ks=2 on 8x2048x2048 so sibling projections fuse into bm_wide_f32;
-            // all other single projections use zero-LDS mv8 / mv8_w8 (ks=1).
+            // Keep ks=2 on 8x2048x2048 for bm_wide_f32 fusion.
             if n == 2048 && k == 2048 {
                 return 2;
             }
