@@ -2,6 +2,7 @@
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_gqa256 as _;
+use tessera_cuda_rocm_qsa as _;
 use tessera_kernels as _;
 mod common;
 use common::{f32_port, has_step, qsa_cfg, upload_tables};

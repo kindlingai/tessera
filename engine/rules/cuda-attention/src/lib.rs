@@ -4,15 +4,14 @@
 mod attend_test;
 mod delta_dec;
 mod group_index;
-mod qsa;
 mod split_q;
 mod stage;
 #[cfg(test)]
 mod stage_test;
 mod tune;
 
+pub use stage::{KeptSpan, page_shift, parse_span};
 use stage::{StageHost, kept_context, kept_stride};
-pub use stage::{page_shift, parse_span};
 pub use tune::wave_splits;
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};

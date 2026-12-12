@@ -1,7 +1,8 @@
 //! CUDA QSA block key, tiled score, and top-k rule.
 
-use super::stage::{KeptSpan, page_shift, parse_span};
-use super::{MLA_COMMON_CUH, io_match, plain_io};
+use tessera_cuda_attention::{
+    KeptSpan, MLA_COMMON_CUH, io_match, page_shift, parse_span, plain_io,
+};
 use tessera_device::{Backend, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Op, Order, Qsa, QsaMrope};
 use tessera_lower::form::Load as Stored;
