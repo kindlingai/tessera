@@ -3576,6 +3576,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-cuda-trellis-a8",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",

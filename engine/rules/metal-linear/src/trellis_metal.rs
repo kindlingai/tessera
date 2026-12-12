@@ -182,10 +182,10 @@ fn smem_bytes(m: usize, n: usize, book: u32, mid_rows: usize, pf32_max_rows: usi
 
 fn metal_needs(t: &TrellisMetal) -> Needs {
     if t.tx {
-        // Int8 weights take half the group memory.
+        let smem = [DENSE_SMEM, tessera_metal_trellis_a8::SMEM][usize::from(t.a8 != 0)];
         return Needs {
             tensor_ops: true,
-            ..Needs::metal(TX_THREADS, DENSE_SMEM >> usize::from(t.a8 != 0))
+            ..Needs::metal(TX_THREADS, smem)
         };
     }
     let [m, n, _] = t.shape;

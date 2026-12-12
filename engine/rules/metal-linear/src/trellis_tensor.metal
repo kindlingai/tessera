@@ -15,11 +15,11 @@ using TmTxGroup = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 
 // Stores two decoded quads into stride-72 scratch.
 template <typename E>
-static inline void tm_tx_put(threadgroup E *d, half4 wa, half4 wb) {
-    *(threadgroup vec<E, 2> *)(d) = vec<E, 2>(wa.xy);
-    *(threadgroup vec<E, 2> *)(d + 8u) = vec<E, 2>(wa.zw);
-    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS) = vec<E, 2>(wb.xy);
-    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS + 8u) = vec<E, 2>(wb.zw);
+static inline void tm_tx_put(threadgroup E *d, vec<E, 4> wa, vec<E, 4> wb) {
+    *(threadgroup vec<E, 2> *)(d) = wa.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u) = wa.zw;
+    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS) = wb.xy;
+    *(threadgroup vec<E, 2> *)(d + 8u * TM_TX_WS + 8u) = wb.zw;
 }
 
 // Decodes one chunk of group `cg` into shared weights.
@@ -32,7 +32,7 @@ static inline void tm_tx_decode(
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
         uint at = ((c * steps + s) * 8u + cg * 2u) * tw;
-        half4 wa0, wb0, wa1, wb1;
+        vec<E, 4> wa0, wb0, wa1, wb1;
         if constexpr (K2 == 8u) {
             tm_decode_tile<8u, BOOK>(tiles[at + lane], wm, wa0, wb0);
             tm_decode_tile<8u, BOOK>(tiles[at + tw + lane], wm, wa1, wb1);
