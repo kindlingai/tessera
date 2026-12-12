@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.3](https://github.com/kindlingai/tessera/compare/v0.7.2...v0.7.3) (2026-12-12)
+
+
+### Features
+
+* **serve:** allow target retune under --draft on /tune/apply ([#3090](https://github.com/kindlingai/tessera/issues/3090)) ([13398f4](https://github.com/kindlingai/tessera/commit/13398f4c6e104d5bd02b10be10ff9cf086be2bf4))
+
+
+### Performance
+
+* **cuda-kernels:** fuse 4-stream mHC post-mix + RMSNorm + 24-col proj ([#3088](https://github.com/kindlingai/tessera/issues/3088)) ([d9477ed](https://github.com/kindlingai/tessera/commit/d9477eda274d0ff819334c839faf92d34f38acd6))
+* **cuda-trellis:** add WG2 BM=128 MXFP8 MoE prefill and BF16 direct atomic down_acc=2 ([#3091](https://github.com/kindlingai/tessera/issues/3091)) ([2f56e4b](https://github.com/kindlingai/tessera/commit/2f56e4bbd0acb4a452af450ae56b212691953215))
+
 ## [0.7.2](https://github.com/kindlingai/tessera/compare/v0.7.1...v0.7.2) (2026-12-12)
 
 
