@@ -1,11 +1,12 @@
 //! Fused CUDA/ROCm decode conv with SiLU and per-head RMS.
 
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
+use crate::io_form;
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, form_bf16, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape,
-    Source, Step, T, Term, Tree, load_key, plan_target,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Source,
+    Step, T, Term, Tree, load_key, plan_target,
 };
 
 const KERNEL: &str = include_str!("conv_fused.cu");
@@ -46,16 +47,6 @@ tessera_device::device_module!(
     conv_fused_with = Cuda("conv_fused.kernel", KERNEL)
 );
 tessera_device::device_module!(rocm_conv_source = Rocm("conv_fused.kernel", KERNEL));
-
-fn form_bf16(form: &dyn Stored) -> Option<bool> {
-    (form.name() == "bf16")
-        .then_some(true)
-        .or_else(|| (form.name() == "f32").then_some(false))
-}
-
-fn io_matches(io_bf16: bool, form: &dyn Stored) -> bool {
-    form_bf16(form) == Some(io_bf16)
-}
 
 fn bias_mode(form: Option<&'static dyn Stored>) -> usize {
     form.map_or(0, |f| if f.name() == "bf16" { 2 } else { 1 })
@@ -166,7 +157,7 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
     work = self.rows.most() * self.width * self.taps,
     guess = GUESS * 0.2,
     order = Order::PerConfig,
-    needs = fused_needs(self),
+    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, 0, WARP_THREADS),
     accepts = fused_accepts,
     emits = fused_emits,
     source = fused_source(self),
@@ -211,17 +202,9 @@ fn fused_source(k: &ConvFused) -> Source {
     conv_source(k.rocm, k.bound, entry)
 }
 
-fn fused_needs(k: &ConvFused) -> Needs {
-    needs(
-        if k.rocm { Backend::Rocm } else { Backend::Cuda },
-        0,
-        WARP_THREADS,
-    )
-}
-
 fn fused_accepts(k: &ConvFused, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => io_matches(k.io_bf16, form),
+        0 => io_form(k.io_bf16, form),
         1 => form.name() == k.w_form.name(),
         2 | 3 => !form.narrow(),
         4 if k.bias_form.is_some() => k.bias_form.is_some_and(|bf| form.name() == bf.name()),
@@ -231,7 +214,7 @@ fn fused_accepts(k: &ConvFused, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn fused_emits(k: &ConvFused, form: &dyn Stored) -> bool {
-    io_matches(k.io_bf16, form)
+    io_form(k.io_bf16, form)
 }
 
 fn fused_commit(k: &ConvFused) -> Option<KernelRef> {
@@ -357,7 +340,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
     let io_bf16 = form_bf16(node.form)?;
     let silu_conv = match (&node.term, &node.args[..]) {
         (Term::Stage(Stage::Act(Act::Silu)), &[u]) => Some(u),
-        (Term::Op(Op::View(View::Reshape(_))), &[u]) if io_matches(io_bf16, tree.node(u).form) => {
+        (Term::Op(Op::View(View::Reshape(_))), &[u]) if io_form(io_bf16, tree.node(u).form) => {
             match tree.inner(u, &Term::Stage(Stage::Act(Act::Silu))) {
                 Some(&[v]) => Some(v),
                 _ => return None,
@@ -386,7 +369,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         return None;
     };
     let rms_dim = *rms_node.shape.last()?;
-    if !io_matches(io_bf16, rms_node.form)
+    if !io_form(io_bf16, rms_node.form)
         || !eps.is_finite()
         || eps < 0.0
         || !scale.is_finite()
@@ -402,7 +385,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         let (&[u], false) = (&tree.node(mid).args[..], tree.root(mid)) else {
             return None;
         };
-        if !io_matches(io_bf16, tree.node(mid).form) {
+        if !io_form(io_bf16, tree.node(mid).form) {
             return None;
         }
         mid = u;
@@ -411,7 +394,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         return None;
     };
     let conv_node = tree.node(conv);
-    if !io_matches(io_bf16, tree.node(mid).form)
+    if !io_form(io_bf16, tree.node(mid).form)
         || !matches!(conv_node.term, Term::Op(Op::Conv(c)) if c.state.is_some())
         || !conv_node.shape.last()?.is_multiple_of(CHANNELS_PER_CTA)
         || tree.elements(at) != tree.elements(conv)
@@ -521,23 +504,21 @@ fn tri_accepts(k: &ConvTri, input: usize, form: &dyn Stored) -> bool {
     let st = tri_state_base(k);
     match input {
         0 | 1 => !form.narrow(),
-        2 | 4 | 6 => io_matches(k.io_bf16, form),
+        2 | 4 | 6 => io_form(k.io_bf16, form),
         3 | 5 | 7 => form.name() == k.w_form.name(),
-        8..=10 if tri_has_bias(k) => k.bias_forms[input - 8].map_or_else(
-            || io_matches(k.io_bf16, form),
-            |bf| form.name() == bf.name(),
-        ),
+        8..=10 if tri_has_bias(k) => k.bias_forms[input - 8]
+            .map_or_else(|| io_form(k.io_bf16, form), |bf| form.name() == bf.name()),
         i if i >= st && i < st + 3 => form.name() == "f32",
         _ => false,
     }
 }
 
 fn tri_emits(k: &ConvTri, form: &dyn Stored) -> bool {
-    io_matches(k.io_bf16, form)
+    io_form(k.io_bf16, form)
 }
 
 fn tri_emits_at(k: &ConvTri, output: usize, form: &dyn Stored) -> bool {
-    output >= 3 || io_matches(k.io_bf16, form)
+    output >= 3 || io_form(k.io_bf16, form)
 }
 
 fn tri_load(k: &ConvTri, _: usize) -> Option<Load> {
@@ -629,8 +610,8 @@ fn match_info(tree: &Tree, at: T, rocm: bool) -> Option<ConvInfo> {
         return None;
     };
     if conv.shape.len() != 2
-        || !io_matches(site.io_bf16, conv.form)
-        || !io_matches(site.io_bf16, tree.node(x).form)
+        || !io_form(site.io_bf16, conv.form)
+        || !io_form(site.io_bf16, tree.node(x).form)
     {
         return None;
     }

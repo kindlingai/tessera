@@ -56,21 +56,17 @@ fn packed_source(
     x_bf16: bool,
     y_bf16: bool,
 ) -> Source {
-    let mut defs = Vec::new();
-    if let Some(v) = bound {
-        let key = if rocm {
-            "FA2_PACKED_WAVES"
-        } else {
-            "FA2_PACKED_MIN_BLOCKS"
-        };
-        defs.push((key, v));
-    }
-    if x_bf16 {
-        defs.push(("FA2_X_BF16", 1));
-    }
-    if y_bf16 {
-        defs.push(("FA2_Y_BF16", 1));
-    }
+    let bound_key = if rocm {
+        "FA2_PACKED_WAVES"
+    } else {
+        "FA2_PACKED_MIN_BLOCKS"
+    };
+    let defs = [
+        bound.map(|v| (bound_key, v)),
+        x_bf16.then_some(("FA2_X_BF16", 1)),
+        y_bf16.then_some(("FA2_Y_BF16", 1)),
+    ];
+    let defs = defs.into_iter().flatten();
     if rocm {
         Source::rocm(cuda_prefixed(packed_rocm_source(), defs), entry)
     } else {
@@ -165,12 +161,12 @@ fn packed_accepts(k: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
     if input == 3 {
         form.name() == "u32"
     } else {
-        form.name() == if k.x_bf16 { "bf16" } else { "f32" }
+        crate::io_form(k.x_bf16, form)
     }
 }
 
 fn packed_emits(k: &PackedAttend, form: &dyn Stored) -> bool {
-    form.name() == if k.y_bf16 { "bf16" } else { "f32" }
+    crate::io_form(k.y_bf16, form)
 }
 
 fn packed_needs(k: &PackedAttend) -> Needs {
@@ -219,11 +215,8 @@ fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
         down: a.queries.div_ceil(bq),
         threads: packed_threads(k.rocm, a.width),
     };
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
+    let mut args: Vec<Arg> = (0..4).map(|i| step.read(i)).collect();
+    args.extend([
         step.out(),
         Arg::value(&k.scale),
         Arg::count(a.queries),
@@ -231,7 +224,7 @@ fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
         Arg::count(a.kv_heads),
         Arg::count(a.width),
         Arg::count(usize::from(a.mask.causal())),
-    ];
+    ]);
     for i in 0..3 {
         args.push(Arg::count(k.strides[i]));
         args.push(Arg::count(k.offs[i]));
