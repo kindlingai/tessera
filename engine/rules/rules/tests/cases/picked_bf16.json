@@ -1269,7 +1269,7 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"all": [{"kernel": "picked_mxfp8"}, {"decline": "cuda_picked_"}]},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.4, "peak": 0.0}
   },
   {
@@ -1299,7 +1299,7 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"all": [{"kernel": "picked_mxfp8"}, {"decline": "cuda_picked_"}]},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.3, "peak": 0.0}
   },
   {
@@ -1329,7 +1329,7 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu", "entry": "cuda_picked_bf16_gu"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu_grp4", "entry": "cuda_picked_mxfp8_gu_grp4"}},
     "tol": {"abs": 10.0, "peak": 0.0}
   },
   {
@@ -1419,7 +1419,7 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"all": [{"kernel": "picked_mxfp8"}, {"decline": "cuda_picked_"}]},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.4, "peak": 0.0}
   },
   {
@@ -1449,7 +1449,7 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"all": [{"kernel": "picked_mxfp8"}, {"decline": "cuda_picked_"}]},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_grp4", "entry": "cuda_picked_mxfp8_grp4"}},
     "tol": {"abs": 0.3, "peak": 0.0}
   },
   {
@@ -1479,7 +1479,7 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu", "entry": "cuda_picked_bf16_gu"}},
+    "want": {"pick": {"kernel": "cuda_picked_mxfp8_gu_grp4", "entry": "cuda_picked_mxfp8_gu_grp4"}},
     "tol": {"abs": 8.0, "peak": 0.0}
   },
   {

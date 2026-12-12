@@ -8,6 +8,8 @@ use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, load_key,
 };
 
+mod grouped;
+
 const SRC: &str = include_str!("decode.cu");
 
 tessera_device::device_module!(
@@ -26,9 +28,14 @@ tessera_registry::knob_table! {
     evict, knob 0..=2, unset;
     rn = 1, chip "sm_121";
     evict = 2, chip "sm_121";
+    grp_min_rows = 49, knob 0..=1024;
+    grp_max_rpe = 0, knob 0..=64;
+    grp_max_rpe = 6, chip "sm_121";
+    grp_warps = 4, knob 1..=8;
+    grp_min_blocks = 4, knob 1..=8;
 }
 
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
+pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),
         n if n == BF16_FORM.name() => Some(true),
@@ -77,7 +84,7 @@ fn check_bounds(site: &sites::Matmul, pick: &sites::Picked, w_mxfp8: bool) -> Op
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PickKind {
+pub(crate) enum PickKind {
     Plain,
     Swiglu,
     Mix,
@@ -323,8 +330,17 @@ fn make_draft(
     let target = crate::plan_target(tree, tok_rows);
     let tune = PickedBf16Tune::at(&tree.knobs, target);
     let max_rows = tune.max_rows();
+    if max_rows == 0 {
+        return None;
+    }
+    if w_mxfp8
+        && let Some(drafts) =
+            grouped::make_grouped_draft(site, pick, x_bf16, y_bf16, kind, extra, &tune)
+    {
+        return Some(drafts);
+    }
     // Skip `down + mix` above `max_rows` so `down` selects grouped.
-    if max_rows == 0 || (kind == PickKind::Mix && site.m > max_rows) {
+    if kind == PickKind::Mix && site.m > max_rows {
         return None;
     }
     let over_cap = site.m > max_rows;
