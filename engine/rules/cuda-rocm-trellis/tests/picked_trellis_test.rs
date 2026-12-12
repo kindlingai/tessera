@@ -3,7 +3,7 @@
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage};
+use tessera_graph::{Graph, NodeId, Op, PathSeg, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -13,6 +13,7 @@ use tessera_rule_cases::testing::trellis::{
     MoeSpec, PickedCase, PickedFix, entries, entry_of, first_out, gpu_platform, live_cuda, low,
     moe_dev, moe_graph, pack_form, pinned, scope_node, scoped_recipe, sm120,
 };
+use tessera_rule_cases::testing::trellis_graphs::picked_softcap_graph;
 use tessera_run::open;
 use tessera_testkit::graphs::{picked_trellis, push_node};
 use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};
@@ -57,72 +58,37 @@ fn last_picked(plan: &Plan) -> &'static str {
 fn cuda_picked_trellis_selection() {
     let cuda = cuda_platform();
     let cases = [
-        ("trellis_mix_pmcgx", true, true, 0u32, "ptr_pmcgx_sk_t"),
-        ("trellis_mix_pmcgx", true, false, 1, "ptr_pmcgx_sk_t"),
-        ("trellis_mix_pmcgx", true, true, 2, "ptr_pmcgx_sk_t"),
-        ("trellis_k2_pmcgx", true, true, 0, "ptr_pmcgx_sk_t"),
-        ("trellis_k3_pmcgx", true, true, 0, "ptr_k3_pmcgx_sk_t"),
-        ("trellis_k4_pmcgx", true, true, 0, "ptr_k4_pmcgx_sk_t"),
-        ("trellis_mix_pmcgx", false, true, 0, "ptr_gen_sk"),
-        ("trellis_mix", true, true, 0, "ptr_gen_sk"),
-        ("trellis_mix_mul1", true, true, 0, "ptr_gen_sk"),
-        ("trellis_k2", true, true, 0, "ptr_k2_mcg_sk"),
-        ("trellis_k3", true, true, 0, "ptr_k3_mcg_sk"),
-        ("trellis_k4", true, true, 0, "ptr_k4_mcg_sk"),
-        ("trellis_k4", false, true, 0, "ptr_gen_sk"),
-        ("trellis_k4_pmul1x", true, true, 0, "ptr_k4_pmul1x_sk"),
+        ("trellis_mix_pmcgx", 1u8, 0u32, "ptr_pmcgx_sk_t"),
+        ("trellis_mix_pmcgx", 0, 1, "ptr_pmcgx_sk_t"),
+        ("trellis_mix_pmcgx", 1, 2, "ptr_pmcgx_sk_t"),
+        ("trellis_k2_pmcgx", 1, 0, "ptr_pmcgx_sk_t"),
+        ("trellis_k3_pmcgx", 1, 0, "ptr_k3_pmcgx_sk_t"),
+        ("trellis_k4_pmcgx", 1, 0, "ptr_k4_pmcgx_sk_t"),
+        ("trellis_mix_pmcgx", 2, 0, "ptr_gen_sk"),
+        ("trellis_mix", 1, 0, "ptr_gen_sk"),
+        ("trellis_mix_mul1", 1, 0, "ptr_gen_sk"),
+        ("trellis_k2", 1, 0, "ptr_k2_mcg_sk"),
+        ("trellis_k3", 1, 0, "ptr_k3_mcg_sk"),
+        ("trellis_k4", 1, 0, "ptr_k4_mcg_sk"),
+        ("trellis_k4", 2, 0, "ptr_gen_sk"),
+        ("trellis_k4_pmul1x", 1, 0, "ptr_k4_pmul1x_sk"),
     ];
-    for (fname, turned, repeat, post, want_entry) in cases {
+    for (fname, flags, post, want_entry) in cases {
+        let (turned, repeat) = (flags != 2, flags != 0);
         let g = picked_trellis([128, 8, 2304, 1152], turned, repeat, post);
         let dev = pinned(&cuda, Compute::Exact, fname);
-        let plan = low(&g, 1, &dev);
-        let step = plan.steps.iter().find(|s| s.rule == "picked_trellis");
+        let step = low(&g, 1, &dev)
+            .steps
+            .into_iter()
+            .find(|s| s.rule == "picked_trellis");
         assert_eq!(
-            entry_of(step.unwrap()),
+            entry_of(&step.unwrap()),
             want_entry,
-            "{fname} turned={turned} post={post}"
+            "{fname} {turned} {post}"
         );
         let r = explain(&g, 0, &[(Rows, 1)], &dev).unwrap();
         assert!(!r.has_fallbacks(), "{fname}: {}", r.format(10));
     }
-}
-fn picked_softcap_graph(dims: [u64; 4], repeat: bool, post: u32, cap: f32) -> Graph {
-    let mut g = picked_trellis(dims, true, repeat, 0);
-    let cur = g.entries[0].outputs[0].node;
-    let ty = g.nodes[cur.0 as usize].ty.clone();
-    let row = |g: &mut Graph, st: Stage, args: Vec<NodeId>| {
-        push_node(g, Op::Row(Row(vec![st])), args, ty.clone())
-    };
-    let out = if post == 5 {
-        let r = row(&mut g, Stage::Act(Act::Relu), vec![cur]);
-        row(&mut g, Stage::Mul, vec![r, r])
-    } else {
-        let s1 = row(&mut g, Stage::Scale(cap.recip()), vec![cur]);
-        let th = row(&mut g, Stage::Act(Act::Tanh), vec![s1]);
-        let capped = row(&mut g, Stage::Scale(cap), vec![th]);
-        if post == 3 {
-            capped
-        } else {
-            g.entries[0].inputs.push(Port {
-                role: Role::Logits,
-                ty: ty.clone(),
-            });
-            let extra = push_node(
-                &mut g,
-                Op::Input { entry: 0, port: 2 },
-                Vec::new(),
-                ty.clone(),
-            );
-            let half = row(&mut g, Stage::Scale(0.5), vec![capped]);
-            let g_half = row(&mut g, Stage::Scale(0.5), vec![cur]);
-            let g_th = row(&mut g, Stage::Act(Act::Tanh), vec![g_half]);
-            let swung = row(&mut g, Stage::Mul, vec![half, g_th]);
-            let lhs = row(&mut g, Stage::Add, vec![half, swung]);
-            row(&mut g, Stage::Mul, vec![lhs, extra])
-        }
-    };
-    g.entries[0].outputs[0].node = out;
-    g
 }
 #[test]
 fn cuda_picked_softcap_selection() {
@@ -391,33 +357,34 @@ fn cuda_picked_trellis_parity() {
     };
     let mix_w = [2u32, 3, 4, 3, 2, 4, 3, 4];
     let cases = [
-        ("trellis_k2_pmcgx", None, true, true, 0u32, 1u32, 1u64),
-        ("trellis_k3_pmcgx", None, true, false, 1, 2, 4),
-        ("trellis_k4_pmcgx", None, true, true, 2, 1, 1),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), true, true, 0, 1, 1),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), true, false, 1, 2, 4),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), true, true, 2, 1, 4),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), false, true, 0, 1, 2),
-        ("trellis_mix", Some(&mix_w[..]), true, true, 0, 1, 1),
-        ("trellis_mix_mul1", Some(&mix_w[..]), true, true, 0, 2, 2),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), true, true, 0, 1, 64),
-        ("trellis_mix_pmcgx", Some(&mix_w[..]), true, false, 2, 2, 72),
-        ("trellis_k2_pmul1x", None, true, true, 0, 1, 1),
-        ("trellis_k3_pmul1x", None, true, false, 1, 2, 4),
-        ("trellis_k2", None, true, true, 0, 1, 1),
-        ("trellis_k3", None, true, false, 1, 2, 4),
-        ("trellis_k4", None, true, true, 0, 2, 64),
-        ("trellis_k4_pmul1x", None, true, true, 0, 2, 64),
-        ("trellis_mix_pmul1x", Some(&mix_w[..]), true, true, 0, 1, 64),
+        ("trellis_k2_pmcgx", 1u8, 0u32, 1u32, 1u64),
+        ("trellis_k3_pmcgx", 0, 1, 2, 4),
+        ("trellis_k4_pmcgx", 1, 2, 1, 1),
+        ("trellis_mix_pmcgx", 5, 0, 1, 1),
+        ("trellis_mix_pmcgx", 4, 1, 2, 4),
+        ("trellis_mix_pmcgx", 5, 2, 1, 4),
+        ("trellis_mix_pmcgx", 6, 0, 1, 2),
+        ("trellis_mix", 5, 0, 1, 1),
+        ("trellis_mix_mul1", 5, 0, 2, 2),
+        ("trellis_mix_pmcgx", 5, 0, 1, 64),
+        ("trellis_mix_pmcgx", 4, 2, 2, 72),
+        ("trellis_k2_pmul1x", 1, 0, 1, 1),
+        ("trellis_k3_pmul1x", 0, 1, 2, 4),
+        ("trellis_k2", 1, 0, 1, 1),
+        ("trellis_k3", 0, 1, 2, 4),
+        ("trellis_k4", 1, 0, 2, 64),
+        ("trellis_k4_pmul1x", 1, 0, 2, 64),
+        ("trellis_mix_pmul1x", 5, 0, 1, 64),
     ];
-    for (fname, widths, turned, repeat, post, side, m) in cases {
+    // flags: bit0=repeat, bit1=not-turned, bit2=mix_w
+    for (fname, f, post, side, m) in cases {
         let case = PickedCase {
             dims: DIMS,
             fname,
-            widths,
+            widths: ((f & 4) != 0).then_some(&mix_w[..]),
             side,
-            turned,
-            repeat,
+            turned: (f & 2) == 0,
+            repeat: (f & 1) != 0 || (f & 2) != 0,
             post,
         };
         check(case, &case.graph(), m, None, &mut rng);
@@ -449,7 +416,6 @@ fn cuda_picked_trellis_parity() {
             "softcap post={post} cap={cap} m={m} compute={compute:?}: cos={cos} max_abs={diff}"
         );
     }
-    // Cover bm=8 (ptr_pf1_*): count=16, m=8 -> rows=32.
     let pf1_dims = [16, DIMS[1], DIMS[2], DIMS[3]];
     let mix16 = [2u32, 3, 4, 3, 2, 4, 3, 4, 3, 2, 4, 2, 3, 4, 2, 3];
     let m16 = Some(&mix16[..]);

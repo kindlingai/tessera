@@ -17,37 +17,37 @@ use tessera_testkit::graphs::{picked_trellis, push_node};
 use tessera_testkit::{Noise, cosine_f32};
 
 fn append_turned_down(g: &mut Graph, inner: NodeId, ids: NodeId, dims: [u64; 4]) -> NodeId {
-    let [experts, top_k, hidden, ffn] = dims;
-    let (r, tk, h, f) = (
-        DimExpr::from(Rows),
-        DimExpr::Const(top_k),
-        DimExpr::Const(hidden),
-        DimExpr::Const(ffn),
-    );
-    let ex = DimExpr::Const(experts);
-    let add_w =
-        |g: &mut Graph, name: &str, shape| push_weight(g, name, TensorType::new(shape, DType::F32));
+    let [ex, tk, h, f] = dims.map(DimExpr::Const);
+    let r = DimExpr::from(Rows);
+    let ty = |shape| TensorType::new(shape, DType::F32);
+    let add_w = |g: &mut Graph, name: &str, shape| push_weight(g, name, ty(shape));
     let w_d = add_w(g, "w_d", vec![ex.clone(), h.clone(), f.clone()]);
     let su_d = add_w(g, "su_d", vec![ex.clone(), f.clone()]);
     let sv_d = add_w(g, "sv_d", vec![ex, h.clone()]);
     let sg_out = add_w(g, "signs_out", vec![h.clone()]);
-    let row_f = TensorType::new(vec![r.clone(), tk.clone(), f.clone()], DType::F32);
-    let row_h = TensorType::new(vec![r.clone(), tk.clone(), h.clone()], DType::F32);
-    let scale_turn = |g: &mut Graph, src: NodeId, vec_w: NodeId, ty: &TensorType, pre: bool| {
-        let gathered = push_node(g, Op::Select(Select::Gather), vec![vec_w, ids], ty.clone());
+    let (row_f, row_h) = (
+        ty(vec![r.clone(), tk.clone(), f.clone()]),
+        ty(vec![r.clone(), tk.clone(), h.clone()]),
+    );
+    let scale_turn = |g: &mut Graph, src: NodeId, vec_w: NodeId, t: &TensorType, pre: bool| {
+        let gathered = push_node(g, Op::Select(Select::Gather), vec![vec_w, ids], t.clone());
         let had = Op::Row(Row(vec![Stage::Hadamard { block: 128 }]));
         let mul = Op::Row(Row(vec![Stage::Mul]));
         if pre {
-            let m = push_node(g, mul, vec![src, gathered], ty.clone());
-            push_node(g, had, vec![m], ty.clone())
+            let m = push_node(g, mul, vec![src, gathered], t.clone());
+            push_node(g, had, vec![m], t.clone())
         } else {
-            let t = push_node(g, had, vec![src], ty.clone());
-            push_node(g, mul, vec![t, gathered], ty.clone())
+            let turned = push_node(g, had, vec![src], t.clone());
+            push_node(g, mul, vec![turned, gathered], t.clone())
         }
     };
     let rot_in = scale_turn(g, inner, su_d, &row_f, true);
-    let w_ty = TensorType::new(vec![r, tk, h, f], DType::F32);
-    let pick_d = push_node(g, Op::Select(Select::Gather), vec![w_d, ids], w_ty);
+    let pick_d = push_node(
+        g,
+        Op::Select(Select::Gather),
+        vec![w_d, ids],
+        ty(vec![r, tk, h, f]),
+    );
     let mm_d = push_node(g, Op::Matmul, vec![rot_in, pick_d], row_h.clone());
     let scaled = scale_turn(g, mm_d, sv_d, &row_h, false);
     push_node(

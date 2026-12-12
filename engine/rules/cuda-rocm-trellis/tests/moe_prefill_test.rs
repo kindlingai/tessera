@@ -7,15 +7,14 @@ use tessera_graph::{Graph, Order};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::named;
-use tessera_lower::{Compute, Device, Plan, Platform, Settings, Source, Weight};
+use tessera_lower::{Compute, Device, Plan, Platform, Settings, Source};
 use tessera_rule_cases::testing::trellis::{
-    MoeSpec, entries, fill_f32, gpu_platform, grid, has_def, layer_scope, live_cuda, low, moe_dev,
-    moe_graph, pack_cycled, sm120,
+    MoeFix, MoeSpec, assert_entries, assert_parity, entries, fill_f32, gb10, grid, has_def,
+    layer_scope, live_fp16_cuda, low, moe_dev, moe_graph, set_knobs as apply_knobs, sm86, sm120,
 };
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
-use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};
+use tessera_testkit::{Noise, Scratch, cosine_f32};
 
 type GpuCtx = (Settings, Platform);
 const MOE_PF: &str = "picked_trellis_moe_prefill";
@@ -24,49 +23,19 @@ fn synth_device(fname: &str, bf16: bool, compute: Compute) -> (Platform, Device)
     let plat = sm120("NVIDIA RTX 5090", 170, 1792e9);
     (plat.clone(), moe_dev(&plat, compute, fname, bf16))
 }
-fn gb10_plat() -> Platform {
-    let sm = [48 << 10, 99 << 10];
-    gpu_platform(["cuda", "sm_121", "NVIDIA GB10"], 48, 273e9, sm, true)
-}
-fn plat86(base: &Platform) -> Platform {
-    let mut p = base.clone();
-    p.arch = "sm_86".into();
-    if let Some(r) = p.row.as_mut() {
-        r.mxfp8_tile = None;
-    }
-    p
-}
 fn spec_dims(experts: usize, top_k: usize, hidden: usize, ffn: usize, out_dim: usize) -> MoeSpec {
     let mut s = MoeSpec::default();
     (s.experts, s.top_k, s.hidden, s.ffn, s.out_dim) = (experts, top_k, hidden, ffn, out_dim);
     s
 }
-/// Parses `ks`. Bare knobs go to `picked_trellis_moe_prefill`.
 fn set_knobs<'a>(d: &mut Device, ks: impl IntoIterator<Item = &'a str>) {
-    for k in ks {
-        let full = if k.contains(':') {
-            k.into()
-        } else {
-            format!("{MOE_PF}:{k}")
-        };
-        d.knobs.parse(&full).unwrap();
-    }
+    apply_knobs(d, MOE_PF, ks);
 }
 fn step<'a>(p: &'a Plan, kernel: &str) -> &'a tessera_lower::Step {
     p.steps.iter().find(|s| s.kernel.name() == kernel).unwrap()
 }
 fn has_rule(p: &Plan, rule: &str) -> bool {
     p.steps.iter().any(|s| s.rule == rule)
-}
-fn live_gpu() -> Option<GpuCtx> {
-    let ctx = live_cuda()?;
-    ctx.1.row.as_ref()?.fp16_tile.map(|_| ctx)
-}
-fn assert_entries(tag: &str, plan: &Plan, wants: &[&str]) {
-    let got = entries(plan, |_| true);
-    for &want in wants {
-        assert!(got.contains(&want), "{tag}: missing {want} in {got:?}");
-    }
 }
 type Route = (Vec<u32>, Vec<f32>);
 fn perm_rows<T: Copy>(src: &[T], perm: &[usize], width: usize) -> Vec<T> {
@@ -117,74 +86,16 @@ fn run_on(
     if rule == MOE_PF && spec.signs_in && !spec.bf16_w {
         assert!(!has_rule(&plan, "map"));
     }
-    let (loads, ref_w) = pf_weights(spec, fname, block_su, &mut rng);
+    let fix = MoeFix::make(spec, fname, 1, block_su, [1.0, 0.25, 1.0], &mut rng);
     let mut runner = open(plan, &ctx.0).unwrap();
-    for (i, w) in (0u32..).zip(&loads) {
-        runner.load_weight(i, w).unwrap();
-    }
+    fix.load_into(&mut *runner);
     let x_t = x_in.unwrap_or_else(|| fill_f32(vec![rows, spec.hidden], 0.5, &mut rng));
     let p_t = Tensor::u32(vec![rows, spec.top_k], picks);
     let w_t = Tensor::f32(vec![rows, spec.top_k], wts);
     let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
     let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
-    let want = take(run(&g, &ref_w, 0, &[x_t, p_t, w_t]).unwrap());
+    let want = take(run(&g, &fix.ref_w, 0, &[x_t, p_t, w_t]).unwrap());
     (got, want)
-}
-/// Weights of `spec` in load order, and their F32 reference.
-fn pf_weights(
-    spec: MoeSpec,
-    fname: &str,
-    block_su: bool,
-    rng: &mut Noise,
-) -> (Vec<Weight>, Vec<Tensor>) {
-    let (up_n, gate_n) = fname.split_once('+').unwrap_or((fname, fname));
-    let (h, f, o) = (spec.hidden, spec.ffn, spec.out_dim);
-    let (mut loads, mut ref_w) = (Vec::new(), Vec::new());
-    let dims = [(up_n, h, f), (gate_n, h, f), (up_n, f, o)];
-    for (idx, (name, in_d, out_d)) in dims.into_iter().enumerate() {
-        let form = named(name).unwrap();
-        let packed = pack_cycled([spec.experts, in_d, out_d], name, 1, rng);
-        let su = if block_su && idx < 2 {
-            let mut v = Vec::with_capacity(spec.experts * in_d);
-            for _ in 0..spec.experts * in_d / 128 {
-                let s = -(0.005 + rng.draw().abs() * 0.025);
-                v.extend(std::iter::repeat_n(s, 128));
-            }
-            Tensor::f32(vec![spec.experts, in_d], v)
-        } else {
-            fill_f32(vec![spec.experts, in_d], 1.0, rng)
-        };
-        let sv = fill_f32(vec![spec.experts, out_d], 0.25, rng);
-        let raw = Tensor::f32(vec![spec.experts, out_d, in_d], form.unpack_all(&packed));
-        loads.extend([
-            Weight::Packed(form, packed),
-            Weight::Floats(su.clone()),
-            Weight::Floats(sv.clone()),
-        ]);
-        ref_w.extend([raw, su, sv]);
-    }
-    for (on, dim) in [(spec.signs_out, o), (spec.signs_in, h)] {
-        if on {
-            let sg = fill_f32(vec![dim], 1.0, rng);
-            loads.push(Weight::Floats(sg.clone()));
-            ref_w.push(sg);
-        }
-    }
-    (loads, ref_w)
-}
-fn assert_parity(tag: &str, got: &[f32], want: &[f32], min_cos: f32) {
-    assert_eq!(got.len(), want.len(), "{tag}: length");
-    assert!(got.iter().all(|v| v.is_finite()), "{tag}: non-finite");
-    let peak = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-    if peak == 0.0 {
-        assert!(got.iter().all(|&v| v == 0.0), "{tag}: non-zero");
-        return;
-    }
-    let (cos, diff) = (cosine_f32(got, want), max_abs_diff(got, want));
-    assert!(
-        cos >= min_cos && diff < 0.08 * peak + 1e-3,
-        "{tag}: cos={cos:.6} diff={diff:.6}"
-    );
 }
 #[test]
 fn pf_select_rules() {
@@ -281,28 +192,23 @@ fn pf_select_rules() {
             "{got:?}"
         );
     }
-    let p86_plat = plat86(&plat);
-    for (fname, tag) in [
-        ("trellis_k2", "k2_mcg"),
-        ("trellis_k3", "k3_mcg"),
-        ("trellis_k4", "k4_mcg"),
-        ("trellis_k2_mul1", "k2_mul1"),
-        ("trellis_k3_mul1", "k3_mul1"),
-        ("trellis_k4_mul1", "k4_mul1"),
-        ("trellis_mix_mul1", "mul1"),
-        ("trellis_k3_pmcgx", "k3"),
-        ("trellis_k4_pmul1x", "k4_pmul1x"),
-    ] {
+    let p86_plat = sm86(&plat);
+    for item in "k2:k2_mcg k3:k3_mcg k4:k4_mcg k2_mul1 k3_mul1 k4_mul1 mix_mul1:mul1 \
+                 k3_pmcgx:k3 k4_pmul1x"
+        .split_whitespace()
+    {
+        let (f, tag) = item.split_once(':').unwrap_or((item, item));
+        let fname = format!("trellis_{f}");
         let [fc1, dn] = ["fc1", "dn2"].map(|s| format!("pf_{s}_{tag}_f16"));
-        let p86 = pbf(&p86_plat, fname, 128);
-        assert_entries(fname, &p86, &["pf_prep2_f16", &fc1, &dn, "ptr_cast_bf16"]);
+        let p86 = pbf(&p86_plat, &fname, 128);
+        assert_entries(&fname, &p86, &["pf_prep2_f16", &fc1, &dn, "ptr_cast_bf16"]);
         assert_ne!(
             entries(&p86, |_| true),
-            entries(&pbf(&plat, fname, 128), |_| true)
+            entries(&pbf(&plat, &fname, 128), |_| true)
         );
     }
     // Measured on GB10: down + mean beats down with atomic Mix.
-    let gb10 = gb10_plat();
+    let gb10 = gb10();
     let glm = moe_graph(spec_dims(256, 8, 6144, 2048, 6144), None);
     for fname in ["trellis_k4_mul1", "trellis_k2_mul1"] {
         let plan = pfor(&gb10, &glm, fname, 8192, true, Compute::Bf16);
@@ -363,7 +269,7 @@ fn pf_knobs_route() {
     }
     // Check unset knobs and prefill evict/dn1_min_blocks routing.
     let k3 = "trellis_k3_pmcgx";
-    for plat in [synth_device(k3, true, Compute::Bf16).0, gb10_plat()] {
+    for plat in [synth_device(k3, true, Compute::Bf16).0, gb10()] {
         let mut d0 = moe_dev(&plat, Compute::Bf16, k3, true);
         d0.knobs.parse("picked_trellis:evict=0").unwrap();
         let p0 = low(&g, 128, &d0);
@@ -401,7 +307,7 @@ fn skewed(rows: usize) -> (Vec<u32>, Vec<f32>) {
 }
 #[test]
 fn pf_cuda_parity() {
-    let Some(ctx) = live_gpu() else { return };
+    let Some(ctx) = live_fp16_cuda() else { return };
     let (rows, spec) = (73usize, spec_dims(6, 3, 256, 256, 384));
     let (picks, wts) = skewed(rows);
     let run = |s, f, k, sd| run_case(&ctx, s, f, k, (picks.clone(), wts.clone()), None, sd);
@@ -452,22 +358,35 @@ fn pf_cuda_parity() {
     assert_parity("clamp_k4_dual", &got_cl, &want_cl, 0.998);
     let (mut sw, k1p5, k2) = (spec, "trellis_k1p5_pmul1x_f16", "trellis_k2_pmul1x_f16");
     sw.out_dim = 640;
-    for (t, f, k, sd) in [
-        ("bm16", k1p5, &["bm=16"][..], 1),
-        ("bm32_sw2", k1p5, &["bm=32", "down_swizzle=2"][..], 2),
-        ("bm16_ord", k1p5, &["bm=16", "ordered=1"][..], 3),
-        ("mx8_bm32", "trellis_k3_pmcgx", &["bm=32"][..], 4),
-        ("fuse1", k1p5, &["bm=32", "fuse_prep=1"][..], 5),
-        ("fuse2", k1p5, &["bm=32", "fuse_prep=2"][..], 6),
-        ("fuse2_k2", k2, &["bm=32", "fuse_prep=2"][..], 7),
-    ] {
-        let (got, want) = run(sw, f, k, 0xB116_0000 + sd);
+    for (idx, (t, f, k)) in [
+        ("bm16", k1p5, "bm=16"),
+        ("bm32_sw2", k1p5, "bm=32 down_swizzle=2"),
+        ("bm16_ord", k1p5, "bm=16 ordered=1"),
+        ("mx8_bm32", "trellis_k3_pmcgx", "bm=32"),
+        ("fuse1", k1p5, "bm=32 fuse_prep=1"),
+        ("fuse2", k1p5, "bm=32 fuse_prep=2"),
+        ("fuse2_k2", k2, "bm=32 fuse_prep=2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ks: Vec<_> = k.split_whitespace().collect();
+        let (got, want) = run_case(
+            &ctx,
+            sw,
+            f,
+            &ks,
+            (picks.clone(), wts.clone()),
+            None,
+            0xB116_0001 + idx as u64,
+        );
         assert_parity(t, &got, &want, 0.998);
     }
 }
 #[test]
 fn pf_cuda_exact_chain() {
-    let Some(ctx) = live_gpu().filter(|c| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some()))
+    let Some(ctx) =
+        live_fp16_cuda().filter(|c| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some()))
     else {
         return;
     };
@@ -501,7 +420,7 @@ fn pf_cuda_exact_chain() {
 }
 #[test]
 fn pf_cuda_edges() {
-    let Some(ctx) = live_gpu() else { return };
+    let Some(ctx) = live_fp16_cuda() else { return };
     let mut spec = spec_dims(4, 2, 128, 128, 384);
     (spec.signs_in, spec.signs_out, spec.bf16_w) = (false, false, false);
     let rows = 68usize;
@@ -545,7 +464,7 @@ fn pf_cuda_edges() {
 }
 #[test]
 fn pf_cuda_odd_tails() {
-    let Some(ctx) = live_gpu() else { return };
+    let Some(ctx) = live_fp16_cuda() else { return };
     // Odd MX8 tails: nr = 1, 17, 33, 49.
     let (spec, rows) = (spec_dims(4, 2, 128, 128, 256), 50usize);
     let (k1p5, k3) = ("trellis_k1p5_pmul1x_f16", "trellis_k3_pmcgx");
@@ -555,18 +474,27 @@ fn pf_cuda_odd_tails() {
     let wts = (0..rows * 2).map(|i| 0.25 + 0.1 * (i % 4) as f32).collect();
     let rt = (picks, wts);
     for (idx, (tag, f, k)) in [
-        ("odd_mx8_k3_dual", k3, &[][..]),
-        ("odd_mx8_k3_single", k3, &["dual_ob=0"][..]),
-        ("odd_mx8_mix_dual", "trellis_mix_pmcgx", &[][..]),
-        ("odd_k1p5_dual", k1p5, &[][..]),
-        ("odd_k1p5_single", k1p5, &["dual_ob=0"][..]),
-        ("odd_k1p5_ord", k1p5, &["ordered=1"][..]),
-        ("odd_mix_f16_dual", "trellis_mix_pmul1x_f16", &[][..]),
+        ("odd_mx8_k3_dual", k3, ""),
+        ("odd_mx8_k3_single", k3, "dual_ob=0"),
+        ("odd_mx8_mix_dual", "trellis_mix_pmcgx", ""),
+        ("odd_k1p5_dual", k1p5, ""),
+        ("odd_k1p5_single", k1p5, "dual_ob=0"),
+        ("odd_k1p5_ord", k1p5, "ordered=1"),
+        ("odd_mix_f16_dual", "trellis_mix_pmul1x_f16", ""),
     ]
     .into_iter()
     .enumerate()
     {
-        let (got, want) = run_case(&ctx, spec, f, k, rt.clone(), None, 0x0DD7_0001 + idx as u64);
+        let ks: Vec<_> = k.split_whitespace().collect();
+        let (got, want) = run_case(
+            &ctx,
+            spec,
+            f,
+            &ks,
+            rt.clone(),
+            None,
+            0x0DD7_0001 + idx as u64,
+        );
         assert_parity(tag, &got, &want, 0.998);
     }
 }
@@ -617,7 +545,7 @@ fn pf_one_slot() {
         );
     }
     let ok_mx8 = |c: &GpuCtx| c.1.row.as_ref().is_some_and(|r| r.mxfp8_tile.is_some());
-    let Some(ctx) = live_gpu().filter(ok_mx8) else {
+    let Some(ctx) = live_fp16_cuda().filter(ok_mx8) else {
         return;
     };
     let picks = (0..rows * 4)
@@ -658,8 +586,8 @@ fn pf_one_slot() {
 fn pf_fuse_and_swizzle() {
     let mk = |h, f, o| moe_graph(spec_dims(16, 8, h, f, o), None);
     let (gb10, p86, k1p5) = (
-        gb10_plat(),
-        plat86(&sm120("sm_86", 82, 936e9)),
+        gb10(),
+        sm86(&sm120("sm_86", 82, 936e9)),
         "trellis_k1p5_pmul1x_f16",
     );
     let g = mk(512, 512, 512);
@@ -820,7 +748,7 @@ fn pf_fuse_and_swizzle() {
 }
 #[test]
 fn pf_cuda_fcast_sync() {
-    let Some(ctx) = live_gpu() else { return };
+    let Some(ctx) = live_fp16_cuda() else { return };
     // High-CTA fused_cast stress across both single-OB and dual-OB launches.
     let (mut spec, rows, fname) = (
         spec_dims(128, 8, 256, 256, 512),
@@ -835,9 +763,9 @@ fn pf_cuda_fcast_sync() {
     let x_t = fill_f32(vec![rows, spec.hidden], 0.5, &mut rng);
     let p_t = Tensor::u32(vec![rows, spec.top_k], picks);
     let w_t = Tensor::f32(vec![rows, spec.top_k], vec![0.125f32; rows * spec.top_k]);
-    let (loads, ref_w) = pf_weights(spec, fname, false, &mut rng);
+    let fix = MoeFix::make(spec, fname, 1, false, [1.0, 0.25, 1.0], &mut rng);
     let take = |mut v: Vec<Tensor>| v.remove(0).floats().unwrap().to_vec();
-    let want = take(run(&g, &ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()]).unwrap());
+    let want = take(run(&g, &fix.ref_w, 0, &[x_t.clone(), p_t.clone(), w_t.clone()]).unwrap());
     for (bf16_io, dual) in [(true, 0u8), (true, 1), (false, 0), (false, 1)] {
         let mut dev = moe_dev(&ctx.1, Compute::Bf16, fname, bf16_io);
         let ks = format!("ordered=0 fused_cast=1 bm=16 down_swizzle=2 dual_ob={dual}");
@@ -845,9 +773,7 @@ fn pf_cuda_fcast_sync() {
         let plan = low(&g, rows as u64, &dev);
         assert!(has_rule(&plan, MOE_PF));
         let mut runner = open(plan, &ctx.0).unwrap();
-        for (i, w) in (0u32..).zip(&loads) {
-            runner.load_weight(i, w).unwrap();
-        }
+        fix.load_into(&mut *runner);
         for iter in 0..40 {
             let got = take(runner.run(&[x_t.view(), p_t.view(), w_t.view()]).unwrap());
             assert_parity(
@@ -864,7 +790,7 @@ fn pf_cuda_fcast_sync() {
 fn pf_batched_bm() {
     use tessera_graph::DimName::{Rows, Segments, Seqs};
     let g = moe_graph(spec_dims(256, 8, 512, 1536, 512), None);
-    let (gb10, rtx) = (gb10_plat(), sm120("NVIDIA RTX 5090", 170, 1792e9));
+    let (gb10, rtx) = (gb10(), sm120("NVIDIA RTX 5090", 170, 1792e9));
     for (tag, plat) in [("sm_121", &gb10), ("sm_120", &rtx)] {
         let dev = moe_dev(plat, Compute::Bf16, "trellis_k3_pmcgx", true);
         for (s, m, want) in [(64, 128, 16), (64, 256, 16), (64, 384, 32), (1, 4096, 64)] {

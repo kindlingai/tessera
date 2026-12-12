@@ -131,17 +131,16 @@ fn dtr_source(t: &TrellisMma) -> Source {
     let fit = (entry == "dtr_gen1").then(gen1_groups);
     let mut defs = vec![("MMA_ONLY_KIND", 1)];
     defs.extend(t.min_blocks.map(|v| v as usize).or(fit).map(|v| (def, v)));
-    if is_mul1_f16(t.book) {
+    if is_mul1_f16(t.book) || is_q7x(t.book) {
+        let [k_def, t_def, s_def] = if is_mul1_f16(t.book) {
+            ["MMA_ONLY_M1F", "MMA_M1F_TURNED", "MMA_M1F_SPLIT"]
+        } else {
+            ["MMA_ONLY_Q7X", "MMA_Q7X_TURNED", "MMA_Q7X_SPLIT"]
+        };
         defs.extend([
-            ("MMA_ONLY_M1F", t.bits as usize),
-            ("MMA_M1F_TURNED", usize::from(t.turned)),
-            ("MMA_M1F_SPLIT", usize::from(t.ks > 1)),
-        ]);
-    } else if is_q7x(t.book) {
-        defs.extend([
-            ("MMA_ONLY_Q7X", t.bits as usize),
-            ("MMA_Q7X_TURNED", usize::from(t.turned)),
-            ("MMA_Q7X_SPLIT", usize::from(t.ks > 1)),
+            (k_def, t.bits as usize),
+            (t_def, usize::from(t.turned)),
+            (s_def, usize::from(t.ks > 1)),
         ]);
     } else if entry.starts_with("dtr_k4_pmcgx_") {
         defs.push(("MMA_ONLY_DTR_PMCGX", 1));
@@ -351,11 +350,7 @@ fn mma_load(t: &TrellisMma, _: usize) -> Option<Load> {
 }
 
 fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: (t.n / BLOCK) * t.ks,
-        down: t.m.div_ceil(t.tile),
-        threads: THREADS,
-    };
+    let shape = Shape::grid(((t.n / BLOCK) * t.ks, t.m.div_ceil(t.tile)), THREADS);
     let sizes = [t.m, t.n, t.k, t.ks];
     let arg_bits = kernel_bits(t.rocm.is_some(), t.bits, t.book);
     let mut args = launch_args(step, sizes, arg_bits, t.book, t.turned);
@@ -371,7 +366,7 @@ fn mma_launches(t: &TrellisMma, step: &Step) -> Vec<Launch> {
     let other_at = 2 + usize::from(t.turned) * 2;
     let (other, bias) = epi_args(step, other_at, t.epi, t.epi != 0, false);
     args.extend([other, bias, Arg::value(&t.epi)]);
-    vec![Launch { args, shape }]
+    crate::one_launch(args, shape)
 }
 
 /// K2-form entry names in `prefill.cu` for `$nt` tile rows.
@@ -379,62 +374,32 @@ macro_rules! pre_k2_entry {
     (@pair $name:literal, $nt:literal, $split:expr) => {
         [concat!($name, $nt), concat!($name, $nt, "s")][usize::from($split)]
     };
-    ($nt:literal, $t:expr) => {
+    ($nt:literal, $t:expr) => {{
+        let s = $t.ks > 1;
         match ($t.book, $t.bits) {
-            (5, _) => pre_k2_entry!(@pair "dtr_pre_m1f_", $nt, $t.ks > 1),
-            (3, k2) if $t.a8 != 0 => tessera_cuda_trellis_a8::pre_entry($nt, k2, $t.ks > 1),
-            (3, 3) => pre_k2_entry!(@pair "dtr_pre_pmul_k3_", $nt, $t.ks > 1),
-            (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, $t.ks > 1),
-            (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, $t.ks > 1),
-            (3, 6) => pre_k2_entry!(@pair "dtr_pre_pmul_k6_", $nt, $t.ks > 1),
-            (3, 9) => pre_k2_entry!(@pair "dtr_pre_pmul_k9_", $nt, $t.ks > 1),
-            (3, _) => pre_k2_entry!(@pair "dtr_pre_pmul_k8_", $nt, $t.ks > 1),
-            (4, 3) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k3_", $nt, $t.ks > 1),
-            (4, _) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k5_", $nt, $t.ks > 1),
-            (_, 3) => pre_k2_entry!(@pair "dtr_pre_pmcgx_k3_", $nt, $t.ks > 1),
-            (_, _) => pre_k2_entry!(@pair "dtr_pre_pmcgx_k5_", $nt, $t.ks > 1),
+            (5, _) => pre_k2_entry!(@pair "dtr_pre_m1f_", $nt, s),
+            (3, k2) if $t.a8 != 0 => tessera_cuda_trellis_a8::pre_entry($nt, k2, s),
+            (3, 3) => pre_k2_entry!(@pair "dtr_pre_pmul_k3_", $nt, s),
+            (3, 4) => pre_k2_entry!(@pair "dtr_pre_pmul_k4_", $nt, s),
+            (3, 5) => pre_k2_entry!(@pair "dtr_pre_pmul_k5_", $nt, s),
+            (3, 6) => pre_k2_entry!(@pair "dtr_pre_pmul_k6_", $nt, s),
+            (3, 9) => pre_k2_entry!(@pair "dtr_pre_pmul_k9_", $nt, s),
+            (3, _) => pre_k2_entry!(@pair "dtr_pre_pmul_k8_", $nt, s),
+            (4, 3) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k3_", $nt, s),
+            (4, _) => pre_k2_entry!(@pair "dtr_pre_pmul1x_k5_", $nt, s),
+            (_, 3) => pre_k2_entry!(@pair "dtr_pre_pmcgx_k3_", $nt, s),
+            (_, _) => pre_k2_entry!(@pair "dtr_pre_pmcgx_k5_", $nt, s),
         }
-    };
+    }};
+}
+
+macro_rules! q7x_names {
+    ($sfx:literal; $($nt:literal),*) => { [$([concat!("dtr_pre_gen", $nt, "_k3_b6", $sfx), concat!("dtr_pre_gen", $nt, "_k4_b6", $sfx), concat!("dtr_pre_gen", $nt, "_k5_b6", $sfx)]),*] };
 }
 
 fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
     if is_q7x(t.book) {
-        const Q7X: [[[&str; 3]; 3]; 2] = [
-            [
-                [
-                    "dtr_pre_gen4_k3_b6",
-                    "dtr_pre_gen4_k4_b6",
-                    "dtr_pre_gen4_k5_b6",
-                ],
-                [
-                    "dtr_pre_gen8_k3_b6",
-                    "dtr_pre_gen8_k4_b6",
-                    "dtr_pre_gen8_k5_b6",
-                ],
-                [
-                    "dtr_pre_gen16_k3_b6",
-                    "dtr_pre_gen16_k4_b6",
-                    "dtr_pre_gen16_k5_b6",
-                ],
-            ],
-            [
-                [
-                    "dtr_pre_gen4_k3_b6s",
-                    "dtr_pre_gen4_k4_b6s",
-                    "dtr_pre_gen4_k5_b6s",
-                ],
-                [
-                    "dtr_pre_gen8_k3_b6s",
-                    "dtr_pre_gen8_k4_b6s",
-                    "dtr_pre_gen8_k5_b6s",
-                ],
-                [
-                    "dtr_pre_gen16_k3_b6s",
-                    "dtr_pre_gen16_k4_b6s",
-                    "dtr_pre_gen16_k5_b6s",
-                ],
-            ],
-        ];
+        const Q7X: [[[&str; 3]; 3]; 2] = [q7x_names!(""; 4, 8, 16), q7x_names!("s"; 4, 8, 16)];
         let ki = (t.bits as usize).saturating_sub(3).min(2);
         return Q7X[usize::from(t.ks > 1)][pre_nt(t.tile).ilog2() as usize - 2][ki];
     }
@@ -466,12 +431,10 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
 
 /// Rows of one prefill tile thread group.
 fn pre_nt(tile: usize) -> usize {
-    if tile == 128 {
-        16
-    } else if tile == 64 {
-        8
-    } else {
-        4
+    match tile {
+        128 => 16,
+        64 => 8,
+        _ => 4,
     }
 }
 
@@ -556,6 +519,46 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     prefill_source_with(entry, defs)
 }
 
+fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
+    if t.a8 != 0 {
+        return tessera_cuda_trellis_a8::mma_smem(pre_nt(t.tile), t.bits, t.a8 == 1);
+    }
+    let (ti, w) = (
+        usize::from(t.tile == 64) + 2 * usize::from(t.tile == 128),
+        t.bits as usize,
+    );
+    if is_q7x(t.book) {
+        return if t.mx8 {
+            [
+                20_736,
+                ((4352 + 256 * w) * 4).max(20_736),
+                (8704 + 256 * w) * 4,
+            ][ti]
+        } else if t.tile == 32 {
+            24_576
+        } else {
+            32_768 + 1024 * w
+        };
+    }
+    if t.bits > 8 {
+        return [[40_960, 28_672, 45_056], [33_280, 20_736, 34_832]][usize::from(t.mx8)][ti];
+    }
+    let small_k2 = is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4);
+    match (t.tile, t.mx8, small_k2) {
+        (32, true, true) => 20_736,
+        (32, true, false) => 25_088,
+        (64, true, true) => (4352 + 512 * w) * 4,
+        (64, true, false) if t.ks > 1 => 20_736,
+        (128, true, true) => (8704 + 512 * w) * 4,
+        (128, true, false) => 34_832,
+        (_, true, _) => 33_792,
+        (32, false, true) => 24_576,
+        (32, false, false) => 32_768,
+        (_, false, true) => 32_768 + 2048 * w,
+        (_, false, false) => 49_152,
+    }
+}
+
 dtr_mma_kernel! {
     /// Prefill dense trellis matmul from pre-rotated input blocks.
     struct TrellisPreMma {
@@ -563,37 +566,7 @@ dtr_mma_kernel! {
         accepts: pre_mma_accepts,
         emits: pre_mma_emits,
         rocm_needs: |_: &TrellisPreMma| rocm_needs(ROCM_SMEM_PRE, THREADS, true),
-        cuda_smem: |t: &TrellisPreMma| match (t.tile, t.mx8) {
-            _ if t.a8 != 0 => tessera_cuda_trellis_a8::mma_smem(pre_nt(t.tile), t.bits, t.a8 == 1),
-            (128, true) if is_q7x(t.book) => (8704 + 2 * 128 * t.bits as usize) * 4,
-            (64, true) if is_q7x(t.book) => ((4352 + 2 * 128 * t.bits as usize) * 4).max(20_736),
-            (32, true) if is_q7x(t.book) => 20_736,
-            (32, false) if is_q7x(t.book) => 24_576,
-            (_, false) if is_q7x(t.book) => 32_768 + 2 * 128 * t.bits as usize * 4,
-            (128, true) if t.bits > 8 => 34_832,
-            (128, false) if t.bits > 8 => 45_056,
-            (64, true) if t.bits > 8 => 20_736,
-            (64, false) if t.bits > 8 => 28_672,
-            (_, true) if t.bits > 8 => 33_280,
-            _ if t.bits > 8 => 40_960,
-            (128, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
-                (8704 + 2 * 256 * t.bits as usize) * 4
-            }
-            (32, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => 20_736,
-            (32, true) => 25_088,
-            (32, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => 24_576,
-            (32, false) => 32_768,
-            (64, true) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
-                (4352 + 2 * 256 * t.bits as usize) * 4
-            }
-            (128, true) => 34_832,
-            (64, true) if t.ks > 1 => 20_736,
-            (_, true) => 33_792,
-            (_, false) if is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4) => {
-                32_768 + 2 * 256 * t.bits as usize * 4
-            }
-            (_, false) => 49_152,
-        },
+        cuda_smem: pre_cuda_smem,
         rocm_entry: rocm_pre_entry,
         rocm_x_bf16: |_: &TrellisPreMma| false,
         cuda_source: dtr_pre_source,
@@ -645,30 +618,19 @@ fn pre_mma_load(t: &TrellisPreMma, _: usize) -> Option<Load> {
 }
 
 fn pre_mma_launches(t: &TrellisPreMma, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: (t.n / BLOCK) * t.ks,
-        down: t.m.div_ceil(t.tile),
-        threads: THREADS,
-    };
+    let shape = Shape::grid(((t.n / BLOCK) * t.ks, t.m.div_ceil(t.tile)), THREADS);
     let has_svh = t.turned && t.ks == 1;
     let svh = if has_svh { step.read(2) } else { step.read(0) };
     let (other, bias) = epi_args(step, 2 + usize::from(has_svh), t.mode, t.ks == 1, t.rot_out);
     let arg_bits = kernel_bits(t.rocm.is_some(), t.bits, t.book);
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        svh,
-        other,
-        bias,
-        step.out(),
-        Arg::count(t.m),
-        Arg::count(t.n),
-        Arg::count(t.k),
+    let mut args = vec![step.read(0), step.read(1), svh, other, bias, step.out()];
+    args.extend([t.m, t.n, t.k].map(Arg::count));
+    args.extend([
         Arg::value(&arg_bits),
         Arg::value(&t.book),
         Arg::count(usize::from(t.turned)),
         Arg::value(&t.mode),
         Arg::count(t.ks),
-    ];
-    vec![Launch { args, shape }]
+    ]);
+    crate::one_launch(args, shape)
 }
