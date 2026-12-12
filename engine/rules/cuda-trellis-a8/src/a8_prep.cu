@@ -4,12 +4,13 @@
 #include "a8.cuh"
 using namespace tessera;
 #if defined(TESSERA_CUDA)
+#define A8_PREP_THREADS 256
 #ifndef A8_PREP_BLK
 #define A8_PREP_BLK 4
 #endif
 
 // Phase 0 finds block maxima, phase 1 quantizes.
-extern "C" __global__ __launch_bounds__(256, A8_PREP_BLK) void a8_prep(
+extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_prep(
     const trellis::x_t* x, const float* suh, u32* out, u32 m, u32 k, u32 phase) {
     u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u, nblk = k >> 7u;
     u32 mt = (m + 63u) >> 6u, mpad = mt << 6u;
