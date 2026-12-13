@@ -215,8 +215,8 @@ fn parse_and_toml() {
     assert!(p.guards.len() == 2 && p.guards[0].streams == 8 && p.guards[1].target == "prefill");
     assert!(parse(&["--target".into(), "bogus".into()]).is_err());
     assert!(parse(&["--guard".into(), "bad".into()]).is_err());
-    let p = parse(&words("--regime auto,1x8x2 --stages rules,shape")).unwrap();
-    assert!(p.regimes_auto && p.regimes[0].streams == 2 && p.stages == ["rules", "shape"]);
+    let p = parse(&words("--regime auto,1x8x2 --stages rules,shape,draft")).unwrap();
+    assert!(p.regimes_auto && p.regimes[0].streams == 2 && p.stages == ["rules", "shape", "draft"]);
     assert!(parse(&["--stages".into(), "bogus".into()]).is_err());
     let mut opts = tessera_serve::start::Options::default();
     enable_tune(&mut opts, 4).unwrap();

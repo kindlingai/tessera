@@ -19,7 +19,7 @@ use tessera_tasks::task::{Collect, Run, Sink, Task};
 pub(crate) const BUILTIN: &str = concat!(include_str!("tune.js"), include_str!("search.js"));
 
 /// Stages `--stages` takes, in run order.
-const STAGES: [&str; 5] = ["rules", "launch", "shape", "engine", "kept"];
+const STAGES: [&str; 6] = ["rules", "launch", "shape", "engine", "kept", "draft"];
 
 /// Poll interval while waiting for an in-place reload.
 const POLL: Duration = Duration::from_millis(20);
@@ -122,7 +122,7 @@ pub(crate) struct Tune {
     /// Workload to tune, or `auto`: <prompt>x<tokens>x<streams>[:decode|prefill].
     #[arg(value = "<spec>")]
     pub regime: Vec<String>,
-    /// Comma-separated stages: rules, launch, shape, engine, kept.
+    /// Comma-separated stages: rules, launch, shape, engine, kept, draft.
     #[arg(value = "<list>")]
     pub stages: Vec<String>,
     /// Recipe file to complete with the tuned fields.
