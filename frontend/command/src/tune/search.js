@@ -124,8 +124,9 @@ function regimeAsk(regime, ctx, tokensOverride) {
   const tokens = tokensOverride != null ? tokensOverride : regime.tokens;
   ctx.promptTurn = (ctx.promptTurn || 0) + 1;
   const prompts = [];
+  // Same text every leg keeps drafter acceptance comparable.
   for (let i = 0; i < regime.streams; i++) {
-    const text = list[(ctx.promptTurn + i) % list.length];
+    const text = list[i % list.length];
     prompts.push(reuse ? text : `(${ctx.promptTurn}) ${text}`);
   }
   return { prompts, tokens };
