@@ -141,11 +141,11 @@ pub struct Inputs {
     pub image: Tensor,
     /// Text features, `[Seqs, Context, Embedding]`.
     pub text: Tensor,
-    /// The sinusoids of `1000 * t`, `[Seqs, TIME]`.
+    /// Cosines then sines of `1000 * t`, `[Seqs, TIME]`.
     pub time: Tensor,
     /// The sinusoids of zero. Text rows modulate from them.
     pub zero: Tensor,
-    /// Positions per axis, text first. Any shared offset works.
+    /// Positions per axis, text first, so shift negative ones up.
     pub ids: [Tensor; AXES],
 }
 
