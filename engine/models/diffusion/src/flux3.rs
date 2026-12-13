@@ -20,7 +20,7 @@ pub struct Config {
     pub ffn: u64,
     /// Width of the text encoder's rows.
     pub text_dim: u64,
-    /// Text rows, first and fixed.
+    /// The most text rows in one launch. They come first.
     pub text: u64,
     /// Blocks in each token mode's stack.
     pub modes: u64,
@@ -37,7 +37,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// The transformer `k` describes, `text` rows and up to `max_rows`.
+    /// The transformer `k` describes, with the launch bounds.
     pub fn read(k: &mut Keys, max_seqs: u64, text: u64, max_rows: u64, max_cond: u64) -> Self {
         k.fixed("in_channels", json!(LATENT));
         k.fixed("cond_in_channels", json!(LATENT));
@@ -77,7 +77,7 @@ impl Config {
         let mut dims = vec![
             Dim::bounded(Seqs, self.max_seqs),
             Dim::bounded(Rows, self.max_rows),
-            Dim::fixed(Context, self.text),
+            Dim::bounded(Context, self.text),
             Dim::fixed(Hidden, self.hidden),
             Dim::fixed(Heads, self.heads),
             Dim::fixed(HeadDim, self.hidden / self.heads),

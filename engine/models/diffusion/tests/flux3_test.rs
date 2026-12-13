@@ -15,15 +15,15 @@ fn config(hidden: u64, heads: u64, ffn: u64, [modes, single]: [u64; 2]) -> Confi
         heads,
         ffn,
         text_dim: 6,
-        text: 3,
+        text: 5,
         modes,
         single,
         theta: 10_000.0,
         axes: AXES,
         eps: 1e-6,
         max_seqs: 1,
-        max_rows: 4,
-        max_cond: 2,
+        max_rows: 6,
+        max_cond: 3,
     }
 }
 
