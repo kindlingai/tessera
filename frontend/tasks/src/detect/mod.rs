@@ -679,22 +679,6 @@ pub struct Detector {
 }
 
 impl Detector {
-    /// Opens a YOLO26 detector on a dedicated inference worker thread.
-    pub fn open(
-        path: &Path,
-        image_size: usize,
-        weight_dtype: Option<&str>,
-        recipe: &Recipe,
-        settings: &Settings,
-        progress: &Progress,
-    ) -> Result<Self, String> {
-        let opts = YoloOptions {
-            weight_dtype: weight_dtype.map(str::to_string),
-            ..YoloOptions::default()
-        };
-        Self::open_with(path, image_size, opts, recipe, settings, progress)
-    }
-
     /// Opens a YOLO26/Pose26/YOLOE-26 detector with custom options.
     pub fn open_with(
         path: &Path,
