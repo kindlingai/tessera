@@ -19,7 +19,7 @@ const DENSE: [&str; 11] = [
 const MOE: [&str; 7] = [
     "mla", "kimi_k31", "ernie55", "glm53f", "hy4", "inkling2", "ergo",
 ];
-const FACADE: [&str; 12] = [
+const FACADE: [&str; 13] = [
     "eg2",
     "flux2",
     "flux3",
