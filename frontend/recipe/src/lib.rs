@@ -56,6 +56,8 @@ pub enum Error {
     Kindling(String),
     #[error("recipe profile: {0}")]
     Profile(String),
+    #[error("tuned recipe: {0}")]
+    Tuned(String),
     #[error("recipe draft: {0}")]
     Draft(String),
     #[error("weights need exactly one of path or hf")]

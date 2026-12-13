@@ -3,7 +3,7 @@
 use crate::{Error, Recipe, Weights};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -579,6 +579,40 @@ pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
         root.insert("config".into(), toml::Value::Table(recipe.config.clone()));
     }
     toml::to_string_pretty(&root).map_err(|e| Error::Profile(e.to_string()))
+}
+
+/// Tuned `[lower]` and `[serve]` as TOML, merged onto `base`.
+pub fn tuned_toml(
+    base: Option<&str>,
+    lower: &serde_json::Value,
+    serve: &serde_json::Value,
+) -> Result<String, Error> {
+    let mut patch = toml::Table::new();
+    for (key, part) in [("lower", lower), ("serve", serve)] {
+        match json_to_toml(part) {
+            Some(toml::Value::Table(t)) if !t.is_empty() => {
+                patch.insert(key.into(), toml::Value::Table(t));
+            }
+            Some(toml::Value::Table(_)) | None => {}
+            Some(_) => return Err(Error::Tuned(format!("`{key}` must be a table"))),
+        }
+    }
+    let Some(base) = base else {
+        return toml::to_string_pretty(&patch).map_err(|e| Error::Tuned(e.to_string()));
+    };
+    let path = Path::new("recipe.toml");
+    let bad = |e| Error::Toml(path.into(), Box::new(e));
+    let mut root: toml::Table = toml::from_str(base).map_err(bad)?;
+    merge_toml_table(&mut root, &patch);
+    let body = toml::to_string_pretty(&root).map_err(|e| Error::Tuned(e.to_string()))?;
+    let mut text = String::new();
+    for line in base.lines().take_while(|l| l.starts_with('#')) {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&body);
+    Recipe::parse(&text, path)?;
+    Ok(text)
 }
 
 /// Only emits `[lower]` entries that differ from `tessera_engine::Recipe::default()`.
