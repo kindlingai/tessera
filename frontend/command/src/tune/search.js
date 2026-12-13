@@ -523,6 +523,7 @@ export function run(config) {
   ctx.drafted = drafted(before[ctx.at]);
   // A drafter needs real prompts, so measure the baseline again.
   if (ctx.drafted) before = baselineScores(ctx);
+  if (ctx.drafted) note(ctx, "drafter active: decode varies about 6% between boots, so small decode gains are not proven");
   const metrics = before[ctx.at];
   ctx.before = before;
   ctx.metrics = metrics;
@@ -545,7 +546,7 @@ export function run(config) {
     ctx.parity = null;
     note(ctx, "baseline greedy token_ids are non-deterministic; skipping parity guard");
   }
-  const stages = config.stages && config.stages.length > 0 ? config.stages : STAGES;
+  const stages = config.stages && config.stages.length > 0 ? config.stages : STAGES.filter((s) => s !== "draft");
   runStages(ctx, stages, filters);
   // Rejected trials stay live until the next apply: restore the best.
   send(ctx, ctx.best);
