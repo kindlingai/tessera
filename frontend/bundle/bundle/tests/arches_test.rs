@@ -30,6 +30,7 @@ const FACADE: [&str; 12] = [
     "nemotron_asr_stream",
     "nemotron_parse",
     "qwen3_vl",
+    "qwen_image",
     "silero_vad",
     "vae",
 ];
