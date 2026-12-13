@@ -155,31 +155,24 @@ fn sizing_ranges() {
     data.extend(head);
     let base = data.len();
     data.resize(size, 0);
-    let files = [("config.json", b"{}".to_vec()), ("model.safetensors", data)];
-    let (loader, asks) = mock("size", &files, Some("secret"), "ready");
+    let model = "model.safetensors";
+    let mut files = [("config.json", b"{}".to_vec()), (model, data)];
     let p = Progress::default();
-    let dir = snapshot(&loader, SPEC, None, None, None, HEADERS, &p).unwrap();
-    let last = asks.lock().unwrap().last().cloned().unwrap();
-    let include = last["include"].as_array().unwrap();
-    assert!(include.contains(&json!("config.json")));
-    assert!(!include.contains(&json!("model.safetensors")));
-    assert_eq!(
-        last["ranges"],
-        json!([{"path":"model.safetensors","ranges":[
-            {"offset":0,"length":base},{"offset":base+200000,"length":4}
-        ]}])
-    );
-    assert_eq!(fetch(&loader, None, None), dir);
-    let whole = asks.lock().unwrap().last().cloned().unwrap();
-    let include = whole["include"].as_array().unwrap();
-    assert!(include.contains(&json!("model.safetensors")));
-    let [_, (_, data)] = files;
-    let pack = "drafter/d.pack";
-    let (loader, asks) = mock("pack", &[(pack, data)], Some("secret"), "ready");
-    snapshot(&loader, SPEC, None, None, Some(pack), HEADERS, &p).unwrap();
-    let last = asks.lock().unwrap().last().cloned().unwrap();
-    let ranges = &last["ranges"][0]["ranges"];
-    assert_eq!(*ranges, json!([{"offset":0,"length":1}]));
+    let spans = json!([{"offset":0,"length":base},{"offset":base+200000,"length":4}]);
+    for (path, ranges) in [(model, spans), ("d.pack", json!([{"offset":0,"length":1}]))] {
+        files[1].0 = path;
+        let (loader, asks) = mock(path, &files, Some("secret"), "ready");
+        let file = (path != model).then_some(path);
+        let dir = snapshot(&loader, SPEC, None, None, file, HEADERS, &p).unwrap();
+        let last = asks.lock().unwrap().last().cloned().unwrap();
+        let include = last["include"].as_array().unwrap();
+        assert!(include.contains(&json!("config.json")) && !include.contains(&json!(path)));
+        assert_eq!(last["ranges"], json!([{"path":path,"ranges":ranges}]));
+        let full = snapshot(&loader, SPEC, None, None, file, WHOLE, &p).unwrap();
+        assert_eq!(full, dir);
+        let whole = asks.lock().unwrap().last().cloned().unwrap();
+        assert!(whole["include"].as_array().unwrap().contains(&json!(path)));
+    }
 }
 
 #[cfg(unix)]
@@ -283,18 +276,12 @@ fn catalog_entries() {
     let two = [entry("m", "main"), entry("m", COMMIT)];
     let hit = find_entry(&two, ("org/m", COMMIT), None).unwrap();
     assert_eq!(hit.1.as_deref(), Some(COMMIT));
-    assert_eq!(
-        request_name("org/d x", None, None, None, WHOLE),
-        "tessera-org_d_x-k3"
-    );
-    assert_eq!(
-        request_name("m", Some(2), Some("a b"), None, WHOLE),
-        "tessera-m-a_b"
-    );
-    assert_eq!(
-        request_name("m", None, None, Some("yolo26n.pt"), WHOLE),
-        "tessera-m-file-yolo26n.pt"
-    );
+    let plain = request_name("org/d x", None, None, None, WHOLE);
+    let manifest = request_name("m", Some(2), Some("a b"), None, WHOLE);
+    let file = request_name("m", None, None, Some("yolo26n.pt"), WHOLE);
+    assert_eq!(plain, "tessera-org_d_x-k3");
+    assert_eq!(manifest, "tessera-m-a_b");
+    assert_eq!(file, "tessera-m-file-yolo26n.pt");
     let name = |files| request_name("m", None, Some("x"), None, (files, false));
     assert!(name(Files::Whole).ends_with("x-nodraft"));
     assert_ne!(name(Files::Whole), name(Files::Headers));
