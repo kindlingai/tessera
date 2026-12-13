@@ -354,14 +354,35 @@ fn header_meta(ui: &TuneState, compact: bool) -> String {
 }
 
 fn push_regime(out: &mut String, r: &Regime, width: usize, compact: bool, p: Palette) {
+    if r.baseline <= 0.0 {
+        let title = if compact {
+            compact_regime_title(r)
+        } else {
+            r.title.clone()
+        };
+        let label_w = if compact {
+            width.saturating_sub(15).max(12)
+        } else {
+            26
+        };
+        let _ = writeln!(
+            out,
+            " {:<label_w$} {}Measuring...{}",
+            truncate(&title, label_w),
+            p.d,
+            p.r
+        );
+        return;
+    }
     let gain = r.gain_pct();
-    let (tone, sign) = if gain >= 0.5 {
-        (p.g, "+")
+    let tone = if gain >= 0.5 {
+        p.g
     } else if gain <= -0.5 {
-        (p.e, "")
+        p.e
     } else {
-        (p.d, "+")
+        p.d
     };
+    let sign = if gain >= 0.0 { "+" } else { "" };
     let frac = (gain.max(0.0) / 15.0).clamp(0.0, 1.0);
     let spills = if r.spills == 0 {
         format!("{}0 spills{}", p.d, p.r)
@@ -577,8 +598,9 @@ fn pace_eta(ui: &TuneState, elapsed: Duration) -> Option<String> {
 
 fn push_now(ui: &TuneState, out: &mut String, width: usize, compact: bool, p: Palette) {
     let spin = SPINNER[ui.tick % SPINNER.len()];
+    let action = ui.action_text();
     if compact {
-        let act = truncate(&ui.now_action, width.saturating_sub(8));
+        let act = truncate(action, width.saturating_sub(8));
         let _ = writeln!(out, "\n {}NOW{}  {}{spin}{} {act}", p.b, p.r, p.c, p.r);
         if !ui.now_detail.is_empty() {
             let det = truncate(&ui.now_detail, width.saturating_sub(7));
@@ -592,7 +614,7 @@ fn push_now(ui: &TuneState, out: &mut String, width: usize, compact: bool, p: Pa
         ui.now_detail.chars().count() + 4
     };
     let budget = width.saturating_sub(13 + tail_len).max(20);
-    let act = truncate(&ui.now_action, budget);
+    let act = truncate(action, budget);
     let det_room = width.saturating_sub(13 + act.chars().count() + 4);
     if !ui.now_detail.is_empty() && det_room >= 8 {
         let det = truncate(&ui.now_detail, det_room);
@@ -708,6 +730,11 @@ fn push_footer(ui: &TuneState, out: &mut String, width: usize, compact: bool, p:
         " {}NEXT{}    Gate weight precision & KV separately. Pass {}--verbose{} for raw tables.",
         p.d, p.r, p.c, p.r
     );
+    if ui.final_saved.is_none()
+        && let Some(text) = &ui.saved_text
+    {
+        let _ = writeln!(out, "\n {}OVERLAY{}\n{}", p.b, p.r, text.trim());
+    }
 }
 
 fn short_stage<'a>(key: &str, fallback: &'a str) -> &'a str {
@@ -755,8 +782,11 @@ pub(crate) fn visible_len(s: &str) -> usize {
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars || max_chars < 4 {
+    if s.chars().count() <= max_chars {
         return s.to_string();
+    }
+    if max_chars < 4 {
+        return s.chars().take(max_chars).collect();
     }
     let head: String = s.chars().take(max_chars - 3).collect();
     format!("{head}...")

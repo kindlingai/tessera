@@ -47,7 +47,7 @@ pub(crate) enum Block {
     /// A result with its own view.
     Shown(Node<Msg>),
     /// Live autotune progress and executive scorecard.
-    Tune(Tune),
+    Tune(Box<Tune>),
 }
 
 /// A block and its last built node.
@@ -135,17 +135,30 @@ impl State {
         self.push(Block::Shown(node), now);
     }
 
-    /// Updates the live autotune block, creating it on first event.
+    /// Updates the tune block, starting a fresh one on `init`.
     pub(crate) fn tune(&mut self, event: &serde_json::Value, now: Duration) {
-        for entry in self.entries.iter_mut().rev() {
-            if let Block::Tune(tune) = &mut entry.block {
-                entry.built = None;
-                return tune.apply(event, now);
+        let is_init = event.get("kind").and_then(serde_json::Value::as_str) == Some("init");
+        if !is_init {
+            for entry in self.entries.iter_mut().rev() {
+                if let Block::Tune(tune) = &mut entry.block {
+                    entry.built = None;
+                    return tune.apply(event, now);
+                }
             }
         }
-        let mut tune = Tune::new(now);
+        let mut tune = Box::new(Tune::new(now));
         tune.apply(event, now);
         self.push(Block::Tune(tune), now);
+    }
+
+    /// Whether an active autotune block needs per-second clock ticks.
+    pub(crate) fn has_live_tune(&self) -> bool {
+        !self.done
+            && self
+                .entries
+                .iter()
+                .rev()
+                .any(|e| matches!(&e.block, Block::Tune(t) if t.is_live()))
     }
 
     /// Pushes `block`, settling a `Steps` group before it.
@@ -285,13 +298,13 @@ impl State {
         }
     }
 
-    /// The newest open step's percent.
+    /// The newest open step's or live tune's percent.
     fn percent(&self) -> Option<u8> {
         for entry in self.entries.iter().rev() {
-            if let Block::Steps(steps) = &entry.block
-                && !steps.is_settled()
-            {
-                return steps.percent();
+            match &entry.block {
+                Block::Steps(steps) if !steps.is_settled() => return steps.percent(),
+                Block::Tune(tune) if tune.is_live() => return Some(tune.percent()),
+                _ => {}
             }
         }
         None
@@ -472,7 +485,7 @@ impl State {
                 continue;
             }
             let ticking = matches!(&entry.block, Block::Steps(s) if !s.is_settled())
-                || matches!(&entry.block, Block::Tune(t) if t.is_live());
+                || (!self.done && matches!(&entry.block, Block::Tune(t) if t.is_live()));
             let node = match &entry.built {
                 Some(node) if !ticking => node.clone(),
                 _ => {

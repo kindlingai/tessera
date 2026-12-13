@@ -17,7 +17,7 @@ pub struct Regime {
 impl Regime {
     /// Percentage speedup over baseline throughput.
     pub fn gain_pct(&self) -> f64 {
-        if self.baseline > 0.0 {
+        if self.baseline > 0.0 && self.baseline.is_finite() && self.current.is_finite() {
             ((self.current - self.baseline) / self.baseline) * 100.0
         } else {
             0.0
@@ -84,7 +84,7 @@ impl GuardStats {
 }
 
 /// Shared executive state updated by `search.js` events.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TuneState {
     pub tick: usize,
     pub model: String,
@@ -105,35 +105,18 @@ pub struct TuneState {
     pub guards: GuardStats,
     pub finished: bool,
     pub final_saved: Option<String>,
-}
-
-impl Default for TuneState {
-    fn default() -> Self {
-        Self {
-            tick: 0,
-            model: String::new(),
-            device: String::new(),
-            ranked: false,
-            drafted: false,
-            output_path: None,
-            now_action: "Initializing hardware profile".into(),
-            now_detail: String::new(),
-            regimes: Vec::new(),
-            stages: Vec::new(),
-            active_regime: 0,
-            evaluated: 0,
-            skipped: 0,
-            max_trials: None,
-            wins: Vec::new(),
-            pending: Vec::new(),
-            guards: GuardStats::default(),
-            finished: false,
-            final_saved: None,
-        }
-    }
+    pub saved_text: Option<String>,
 }
 
 impl TuneState {
+    /// Current action text with a sensible startup fallback.
+    pub fn action_text(&self) -> &str {
+        if self.now_action.is_empty() {
+            "Initializing hardware profile"
+        } else {
+            &self.now_action
+        }
+    }
     /// Updates state from one event and returns a milestone line.
     pub fn apply_event(&mut self, kind: &str, ev: &Value) -> Option<String> {
         self.tick = self.tick.wrapping_add(1);
@@ -261,11 +244,21 @@ impl TuneState {
         let knob = str_field(ev, "knob");
         let value = fmt_value(ev.get("value"));
         let idx = u64_field(ev, "regime_index") as usize;
-        let gain = f64_field(ev, "gain_pct");
+        let raw_gain = f64_field(ev, "gain_pct");
+        let gain = if raw_gain.is_finite() { raw_gain } else { 0.0 };
+        if let Some(n) = ev.get("evaluated").and_then(Value::as_u64) {
+            self.evaluated = n as usize;
+        }
+        let has_skipped = ev.get("skipped").and_then(Value::as_u64);
+        if let Some(n) = has_skipped {
+            self.skipped = n as usize;
+        }
 
         match status.as_str() {
             "noop" | "fallback" | "invalid" => {
-                self.skipped += 1;
+                if has_skipped.is_none() {
+                    self.skipped += 1;
+                }
                 return None;
             }
             "spill" => self.guards.spill_blocks += 1,
@@ -317,6 +310,11 @@ impl TuneState {
         self.evaluated = u64_field(ev, "evaluated") as usize;
         self.skipped = u64_field(ev, "skipped") as usize;
         self.final_saved = ev.get("saved").and_then(Value::as_str).map(String::from);
+        self.saved_text = ev
+            .get("saved_text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
         if let Some(card) = ev.get("scorecard").and_then(Value::as_array) {
             for (i, row) in card.iter().enumerate() {
                 if let Some(r) = self.regimes.get_mut(i) {

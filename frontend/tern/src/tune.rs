@@ -30,6 +30,12 @@ impl Tune {
         !self.state.finished
     }
 
+    /// Current completion percent for Tern pane status.
+    pub(crate) fn percent(&self) -> u8 {
+        let (frac, _) = self.state.progress_fraction();
+        (frac.clamp(0.0, 1.0) * 100.0).round() as u8
+    }
+
     /// Applies one structured event from `search.js`.
     pub(crate) fn apply(&mut self, ev: &Value, now: Duration) {
         let Some(kind) = ev.get("kind").and_then(Value::as_str) else {
@@ -37,6 +43,7 @@ impl Tune {
         };
         if kind == "init" {
             self.started = now;
+            self.ended = None;
         }
         let _ = self.state.apply_event(kind, ev);
         if kind == "done" {
@@ -68,6 +75,15 @@ impl Tune {
             col = col.child(self.pending_card());
         }
         if self.state.finished {
+            if self.state.final_saved.is_none()
+                && let Some(text) = &self.state.saved_text
+            {
+                col = col.child(
+                    ui::card()
+                        .head("Winning Recipe Overlay")
+                        .child(ui::code(text.trim().to_owned())),
+                );
+            }
             col = col.child(self.footer_view());
         }
         col.into()
@@ -175,7 +191,7 @@ impl Tune {
         col = col.child(ui::progress().value(frac));
         let pace = format!("{} · {}", pct.trim(), s.pace_summary(elapsed));
         col = col.child(ui::text(spans![ui::span(pace).style(Token::Muted)]));
-        let mut now_spans = vec![ui::span(s.now_action.clone())];
+        let mut now_spans = vec![ui::span(s.action_text().to_owned())];
         if !s.now_detail.is_empty() {
             now_spans.push(ui::span("  "));
             now_spans.push(ui::span(s.now_detail.clone()).style(Token::Mono));

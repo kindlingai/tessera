@@ -224,18 +224,18 @@ function trial(ctx, label, value, cand, opts) {
       explained = lowerAsk(ctx, cand);
     } catch (e) {
       ctx.skipped += 1;
-      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "invalid", reason: e.message });
+      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "invalid", reason: e.message, evaluated: ctx.evaluated, skipped: ctx.skipped });
       return record(ctx, Object.assign(base, { status: "invalid", error: e.message }));
     }
     if (fallbackInfo(explained).count > ctx.bestFallbacks) {
       ctx.skipped += 1;
-      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "fallback" });
+      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "fallback", evaluated: ctx.evaluated, skipped: ctx.skipped });
       return record(ctx, Object.assign(base, { status: "fallback" }));
     }
     const sig = planSignature(explained) + (explained.draft ? planSignature(explained.draft) : "") + JSON.stringify([cand.launch, cand.compute]);
     if (ctx.seen.has(sig)) {
       ctx.skipped += 1;
-      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "noop" });
+      emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "noop", evaluated: ctx.evaluated, skipped: ctx.skipped });
       return record(ctx, Object.assign(base, { status: "noop" }));
     }
     ctx.seen.add(sig);
@@ -273,6 +273,8 @@ function gate(ctx, base, cand, explained, opts) {
       ref_score: refScore,
       gain_pct: out.gain_pct,
       reason: reason || null,
+      evaluated: ctx.evaluated,
+      skipped: ctx.skipped,
       scores: ctx.scores.slice(),
     });
     return record(ctx, out);
@@ -305,6 +307,8 @@ function gate(ctx, base, cand, explained, opts) {
       ref_score: ref,
       gain_pct: ref > 0 ? ((score - ref) / ref) * 100 : 0,
       reason: `guard ${guards.failed.label} ${guards.failed.delta_pct.toFixed(1)}%`,
+      evaluated: ctx.evaluated,
+      skipped: ctx.skipped,
       scores: ctx.scores.slice(),
     });
     return record(ctx, Object.assign(base, { status: "regression", score, ref_tps: ref, guards: guards.results }));
@@ -336,6 +340,8 @@ function gate(ctx, base, cand, explained, opts) {
       score,
       ref_score: refScore,
       gain_pct: gain,
+      evaluated: ctx.evaluated,
+      skipped: ctx.skipped,
       scores: ctx.scores.slice(),
     });
     return record(ctx, r);
@@ -707,6 +713,7 @@ export function run(config) {
     evaluated: ctx.evaluated,
     skipped: ctx.skipped,
     saved: ctx.saved ? ctx.saved.path : null,
+    saved_text: ctx.saved && !ctx.saved.path && ctx.accepted.length > 0 ? ctx.saved.text || null : null,
     boundary: BOUNDARY,
   });
   sayCard(ctx, card);
