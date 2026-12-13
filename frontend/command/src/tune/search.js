@@ -124,6 +124,7 @@ function measureRegime(regime, ctx) {
 }
 
 // Sends the fields that differ from what the server runs.
+// A rejected trial stays live, so the next send diffs it away.
 function send(ctx, state) {
   const ask = changed(ctx.live, state);
   if (Object.keys(ask).length === 0) return {};
@@ -131,8 +132,6 @@ function send(ctx, state) {
   // A failed reload keeps the last recipe.
   if (applied && applied.error) return applied;
   ctx.live = state;
-  const p = ctx.regimes[ctx.at];
-  host("measure", regimeAsk(p, ctx, Math.min(2, p.tokens)));
   return applied || {};
 }
 
@@ -214,17 +213,14 @@ function gate(ctx, base, cand, explained, opts) {
   const rec = (status, score, refScore) =>
     record(ctx, Object.assign(trialRecord(base.knob, base.value, status, score, refScore, b1), { stage: base.stage }));
   if (hasNewSpills(ctx.baseSpills, b1.spills_by_family)) {
-    send(ctx, ctx.best);
     note(ctx, `rejected ${base.knob}=${base.value}: new register spill`);
     return rec("spill", scoreOf(b1, target), ref);
   }
   let score = scoreOf(b1, target);
   if (!(score > ref * (1 + MIN_GAIN))) {
-    send(ctx, ctx.best);
     return rec("rejected", score, ref);
   }
   if (ctx.parity != null && !idsEqual(ctx.parity, parityIds(ctx.config))) {
-    send(ctx, ctx.best);
     const status = opts.precision ? "quality" : "parity";
     const r = rec(status, score, ref);
     if (opts.precision) ctx.pending.push(r);
@@ -233,7 +229,6 @@ function gate(ctx, base, cand, explained, opts) {
   }
   const guards = guardCheck(ctx);
   if (!guards.ok) {
-    send(ctx, ctx.best);
     note(ctx, `rejected ${base.knob}=${base.value}: guard ${guards.failed.label} regressed ${guards.failed.delta_pct.toFixed(2)}%`);
     return record(ctx, Object.assign(base, { status: "regression", score, ref_tps: ref, guards: guards.results }));
   }
@@ -472,6 +467,8 @@ function sayCard(ctx, card) {
   for (const p of ctx.pending) {
     host("say", `  needs a quality gate: ${p.knob}=${p.value} (+${p.gain_pct.toFixed(2)}%)\n`);
   }
+  host("say", "Left to other steps:\n");
+  for (const b of BOUNDARY) host("say", `  ${b.field}: ${b.reason}. Next: ${b.next}\n`);
   if (ctx.saved && ctx.saved.text) host("say", `\n${ctx.saved.text}`);
   if (ctx.saved && ctx.saved.path) host("note", `saved recipe to ${ctx.saved.path}`);
 }
@@ -511,6 +508,8 @@ export function run(config) {
   }
   const stages = config.stages && config.stages.length > 0 ? config.stages : STAGES;
   runStages(ctx, stages, filters);
+  // Rejected trials stay live until the next apply: restore the best.
+  send(ctx, ctx.best);
   const after = baselineScores(ctx);
   const card = scorecard(ctx, before, after);
   save(ctx);

@@ -231,25 +231,3 @@ fn profile_draft_lower() {
     let round = Recipe::parse(&empty.effective_toml().unwrap(), p).unwrap();
     assert!(get(&round).is_some());
 }
-
-#[test]
-fn tuned_toml_merges() {
-    let base = "# head\nname = \"t\"\n[weights]\nhf = \"a/b\"\n[serve]\nkv_dtype = \"fp8\"\n";
-    let lower = serde_json::json!({"shape": [["argmax:parts", 4]], "favor": "r"});
-    let serve = serde_json::json!({"kv_dtype": "bf16"});
-    let text = crate::profile::tuned_toml(Some(base), &lower, &serve).unwrap();
-    assert!(
-        text.starts_with("# head\n") && text.contains("kv_dtype = \"bf16\""),
-        "{text}"
-    );
-    let got = Recipe::parse(&text, Path::new("r.toml"))
-        .unwrap()
-        .lower
-        .unwrap();
-    assert_eq!(
-        (got.favor.as_deref(), got.shape.get("argmax", "parts")),
-        (Some("r"), Some(4))
-    );
-    let bad = serde_json::json!({"shape": [["argmax:nope", 4]]});
-    assert!(crate::profile::tuned_toml(Some(base), &bad, &serve).is_err());
-}

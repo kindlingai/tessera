@@ -620,7 +620,7 @@ pub(crate) fn save_recipe(args: &Value, save: &Save) -> Result<Value, String> {
             serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?
         )
     } else {
-        tessera_recipe::profile::tuned_toml(save.base.as_deref(), &lower, &serve)
+        tessera_recipe::tuned_toml(save.base.as_deref(), &lower, &serve)
             .map_err(|e| e.to_string())?
     };
     let saved_path = match output {

@@ -25,12 +25,16 @@ mod profile_test;
 mod source;
 #[cfg(test)]
 mod source_test;
+mod tuned;
+#[cfg(test)]
+mod tuned_test;
 
 pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
 pub use source::Source;
 pub use tessera_engine::progress;
+pub use tuned::tuned_toml;
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
