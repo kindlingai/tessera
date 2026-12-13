@@ -2,6 +2,9 @@
 
 #[cfg(test)]
 mod tune_test;
+pub(crate) mod ui;
+#[cfg(test)]
+mod ui_test;
 
 use crate::source::{Origin, Source, Stop};
 use serde_json::{Map, Value, json};
@@ -55,6 +58,8 @@ pub(crate) struct Args {
     pub abba: bool,
     pub output: Option<PathBuf>,
     pub json: bool,
+    pub verbose: bool,
+    pub ui: bool,
     pub extra: Map<String, Value>,
     pub serve: Vec<String>,
 }
@@ -82,6 +87,8 @@ impl Default for Args {
             abba: true,
             output: None,
             json: false,
+            verbose: false,
+            ui: false,
             extra: Map::new(),
             serve: Vec::new(),
         }
@@ -154,6 +161,8 @@ pub(crate) struct Tune {
     pub output: Option<PathBuf>,
     /// Print the final result as JSON.
     pub json: bool,
+    /// Print raw kernel profiles, all active knobs, and every trial.
+    pub verbose: bool,
     /// Extra script argument as key=value.
     #[arg(value = "<k=v>")]
     pub arg: Vec<String>,
@@ -176,6 +185,7 @@ impl Tune {
             abba: !self.no_abba || self.abba,
             output: self.output,
             json: self.json,
+            verbose: self.verbose,
             serve: self.flags,
             ..Args::default()
         };
@@ -302,7 +312,13 @@ fn parse_guard(raw: &str) -> Result<Guard, Stop> {
 
 impl Run<Option<Origin>> for Tune {
     fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
-        let args = self.into_args()?;
+        let mut args = self.into_args()?;
+        let custom_script = args.script.is_some();
+        args.ui = sink.passthrough()
+            && !args.json
+            && !args.verbose
+            && !args.profile_only
+            && !custom_script;
         let (name, source) = load_source(args.script.as_deref())?;
         let guest = load_guest(args.guest.as_deref())?;
         let config = script_config(&args);
@@ -324,6 +340,9 @@ impl Run<Option<Origin>> for Tune {
             let boxed: Box<dyn Sink> = Box::new(SharedSink(buf.clone()));
             (Rc::new(RefCell::new(boxed)), Some(buf))
         };
+        let dashboard = args
+            .ui
+            .then(|| Rc::new(RefCell::new(ui::Dashboard::stdio())));
         let result = match &args.url {
             Some(url) => {
                 if !args.serve.is_empty() {
@@ -334,7 +353,16 @@ impl Run<Option<Origin>> for Tune {
                     .into());
                 }
                 let backend: Rc<dyn Backend> = Rc::new(RemoteBackend::new(url));
-                drive(&guest, &name, &source, &config, backend, &save, driver_sink)?
+                drive(
+                    &guest,
+                    &name,
+                    &source,
+                    &config,
+                    backend,
+                    &save,
+                    driver_sink,
+                    dashboard,
+                )?
             }
             None => {
                 let progress = sink.progress();
@@ -348,7 +376,16 @@ impl Run<Option<Origin>> for Tune {
                 enable_tune(&mut options, max_streams)?;
                 let slot = crate::task::load(options)?;
                 let backend: Rc<dyn Backend> = Rc::new(LocalBackend(slot));
-                drive(&guest, &name, &source, &config, backend, &save, driver_sink)?
+                drive(
+                    &guest,
+                    &name,
+                    &source,
+                    &config,
+                    backend,
+                    &save,
+                    driver_sink,
+                    dashboard,
+                )?
             }
         };
         if let Some(buf) = captured {
@@ -418,6 +455,8 @@ pub(crate) fn script_config(args: &Args) -> Value {
         "max_trials": args.max_trials,
         "abba": args.abba,
         "json": args.json,
+        "ui": args.ui,
+        "output_path": args.output.as_ref().map(|p| p.display().to_string()),
         "args": args.extra,
     })
 }
@@ -457,7 +496,8 @@ pub(crate) struct Save {
     pub base: Option<String>,
 }
 
-/// Runs `source` inside QuickJS with `backend` host calls.
+/// Runs `source` inside QuickJS and forwards live events to `dashboard`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drive(
     guest: &Guest,
     name: &str,
@@ -466,11 +506,20 @@ pub(crate) fn drive(
     backend: Rc<dyn Backend>,
     save: &Save,
     sink: Rc<RefCell<Box<dyn Sink>>>,
+    dashboard: Option<Rc<RefCell<ui::Dashboard>>>,
 ) -> Result<Value, Stop> {
     let save = save.clone();
     let host: Host = Rc::new(RefCell::new(move |call: &str, args: Value| {
         let mut sink = sink.borrow_mut();
-        dispatch(call, args, backend.as_ref(), &save, &mut **sink)
+        let mut ui_ref = dashboard.as_ref().map(|d| d.borrow_mut());
+        dispatch(
+            call,
+            args,
+            backend.as_ref(),
+            &save,
+            &mut **sink,
+            ui_ref.as_deref_mut(),
+        )
     }));
     let limits = Limits {
         fuel: 1 << 44,
@@ -489,6 +538,7 @@ fn dispatch(
     backend: &dyn Backend,
     save: &Save,
     sink: &mut dyn Sink,
+    dashboard: Option<&mut ui::Dashboard>,
 ) -> Result<Value, String> {
     match name {
         "schema" => backend.schema(),
@@ -528,6 +578,12 @@ fn dispatch(
         }
         "record" => {
             sink.record(args);
+            Ok(Value::Null)
+        }
+        "event" => {
+            if let Some(ui) = dashboard {
+                ui.handle(&args);
+            }
             Ok(Value::Null)
         }
         other => Err(format!("unknown tune host call `{other}`")),
