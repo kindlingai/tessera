@@ -4,6 +4,7 @@ use crate::compose::{Compose, Typed};
 use crate::page::Page;
 use crate::status::Report;
 use crate::steps::Steps;
+use crate::tune::Tune;
 use crate::{Msg, blocks, board};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,8 @@ pub(crate) enum Block {
     User(String),
     /// A result with its own view.
     Shown(Node<Msg>),
+    /// Live autotune progress and executive scorecard.
+    Tune(Tune),
 }
 
 /// A block and its last built node.
@@ -130,6 +133,19 @@ impl State {
     /// Pushes a `Shown` result.
     pub(crate) fn show(&mut self, node: Node<Msg>, now: Duration) {
         self.push(Block::Shown(node), now);
+    }
+
+    /// Updates the live autotune block, creating it on first event.
+    pub(crate) fn tune(&mut self, event: &serde_json::Value, now: Duration) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Block::Tune(tune) = &mut entry.block {
+                entry.built = None;
+                return tune.apply(event, now);
+            }
+        }
+        let mut tune = Tune::new(now);
+        tune.apply(event, now);
+        self.push(Block::Tune(tune), now);
     }
 
     /// Pushes `block`, settling a `Steps` group before it.
@@ -455,7 +471,8 @@ impl State {
             if hidden.contains(&i) {
                 continue;
             }
-            let ticking = matches!(&entry.block, Block::Steps(s) if !s.is_settled());
+            let ticking = matches!(&entry.block, Block::Steps(s) if !s.is_settled())
+                || matches!(&entry.block, Block::Tune(t) if t.is_live());
             let node = match &entry.built {
                 Some(node) if !ticking => node.clone(),
                 _ => {

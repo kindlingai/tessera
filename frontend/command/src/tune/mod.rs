@@ -3,7 +3,6 @@
 #[cfg(test)]
 mod tune_test;
 pub(crate) mod ui;
-mod ui_render;
 #[cfg(test)]
 mod ui_test;
 
@@ -582,6 +581,10 @@ fn dispatch(
             Ok(Value::Null)
         }
         "event" => {
+            #[cfg(feature = "tern")]
+            if dashboard.is_some() && tessera_tern::tune_event(&args) {
+                return Ok(Value::Null);
+            }
             if let Some(ui) = dashboard {
                 ui.handle(&args);
             }
