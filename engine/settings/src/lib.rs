@@ -90,11 +90,6 @@ impl Asks {
         Ask(self.0.clone())
     }
 
-    /// Whether any request wants a profile.
-    pub fn wanted(&self) -> bool {
-        (self.0.state.load(Ordering::Acquire) as u32) > 0
-    }
-
     /// Whether any request wants a profile, plus the window epoch.
     pub fn state(&self) -> (bool, u64) {
         let s = self.0.state.load(Ordering::Acquire);
