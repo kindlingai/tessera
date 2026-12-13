@@ -1,4 +1,5 @@
 use super::ui::{Dashboard, StageState, friendly_change, friendly_regime, friendly_stage};
+use super::ui_render::visible_len;
 use serde_json::json;
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ fn friendly_labels() {
 
 #[test]
 fn live_and_summary() {
-    let mut ui = Dashboard::new(false, true, 90);
+    let mut ui = Dashboard::new(false, true, 88);
     let mut log = Vec::new();
     let events = [
         (
@@ -120,13 +121,28 @@ fn live_and_summary() {
             log.push(line);
         }
     }
-    let plain = ui.render_frame(90, false, Duration::from_secs(258));
-    let color = ui.render_frame(90, true, Duration::from_secs(258));
+    let plain = ui.render_frame(88, false, Duration::from_secs(258));
+    let color = ui.render_frame(88, true, Duration::from_secs(258));
+    let mobile_live = ui.render_frame(46, true, Duration::from_secs(258));
     assert!(plain.contains("TESSERA AUTOTUNE"));
     assert!(plain.contains("138.2 ->   151.6 tok/s"));
     assert!(plain.contains("2 blocked (1 spill, 1 parity, 0 guard)"));
     assert!(color.contains("\x1b[36m"));
     assert_eq!(ui.stages[0].state, StageState::Done);
+    for line in color.lines() {
+        assert!(
+            visible_len(line) <= 88,
+            "wide live overflow ({}): {line}",
+            visible_len(line)
+        );
+    }
+    for line in mobile_live.lines() {
+        assert!(
+            visible_len(line) <= 46,
+            "mobile live overflow ({}): {line}",
+            visible_len(line)
+        );
+    }
 
     let done = ui
         .apply_event(
@@ -145,9 +161,33 @@ fn live_and_summary() {
     assert!(done.contains("EXECUTIVE SCORECARD"));
     assert!(done.contains("NEEDS QUALITY GATE (1)"));
     assert!(done.contains("Saved finished recipe to tuned/recipe.toml"));
-    let final_color = ui.render_summary(90, true);
+    let final_color = ui.render_summary_at(88, true, Duration::from_secs(402));
+    let mobile_final = ui.render_summary_at(46, true, Duration::from_secs(402));
+    for line in final_color.lines() {
+        assert!(
+            visible_len(line) <= 88,
+            "wide final overflow ({}): {line}",
+            visible_len(line)
+        );
+    }
+    for line in mobile_final.lines() {
+        assert!(
+            visible_len(line) <= 46,
+            "mobile final overflow ({}): {line}",
+            visible_len(line)
+        );
+    }
+    let pipe_wide = format!(
+        "{}\n{}",
+        log[..log.len() - 1].join("\n"),
+        ui.render_summary_at(88, false, Duration::from_secs(402))
+    );
+    let pipe_mobile = format!(
+        "{}\n{}",
+        log[..log.len() - 1].join("\n"),
+        ui.render_summary_at(46, false, Duration::from_secs(402))
+    );
     eprintln!(
-        "@@@SECTION:LIVE@@@\n{color}@@@SECTION:FINAL@@@\n{final_color}@@@SECTION:PIPE@@@\n{}",
-        log.join("\n")
+        "@@@SECTION:LIVE_WIDE@@@\n{color}@@@SECTION:FINAL_WIDE@@@\n{final_color}@@@SECTION:LIVE_MOBILE@@@\n{mobile_live}@@@SECTION:FINAL_MOBILE@@@\n{mobile_final}@@@SECTION:PIPE_WIDE@@@\n{pipe_wide}@@@SECTION:PIPE_MOBILE@@@\n{pipe_mobile}@@@END@@@"
     );
 }

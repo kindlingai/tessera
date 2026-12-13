@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tune_test;
 pub(crate) mod ui;
+mod ui_render;
 #[cfg(test)]
 mod ui_test;
 

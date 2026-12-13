@@ -1,53 +1,10 @@
 //! Executive terminal dashboard for `tesserax tune`.
 
+use super::ui_render::{fmt_elapsed, render_done, render_live};
 use serde_json::Value;
-use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
+use std::process::Command;
 use std::time::{Duration, Instant};
-
-/// Braille spinner frames for live trial feedback.
-const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-
-/// ANSI styles that collapse to empty strings without color.
-#[derive(Clone, Copy)]
-struct Palette {
-    r: &'static str,
-    b: &'static str,
-    d: &'static str,
-    c: &'static str,
-    g: &'static str,
-    y: &'static str,
-    e: &'static str,
-    l: &'static str,
-}
-
-impl Palette {
-    fn of(on: bool) -> Self {
-        if on {
-            Self {
-                r: "\x1b[0m",
-                b: "\x1b[1m",
-                d: "\x1b[2m",
-                c: "\x1b[36m",
-                g: "\x1b[32m",
-                y: "\x1b[33m",
-                e: "\x1b[31m",
-                l: "\x1b[34m",
-            }
-        } else {
-            Self {
-                r: "",
-                b: "",
-                d: "",
-                c: "",
-                g: "",
-                y: "",
-                e: "",
-                l: "",
-            }
-        }
-    }
-}
 
 /// One workload regime tracked on the dashboard.
 #[derive(Clone, Debug)]
@@ -61,7 +18,8 @@ pub(crate) struct RegimeRow {
 }
 
 impl RegimeRow {
-    fn gain_pct(&self) -> f64 {
+    /// Percentage speedup over baseline throughput.
+    pub(crate) fn gain_pct(&self) -> f64 {
         if self.baseline > 0.0 {
             ((self.current - self.baseline) / self.baseline) * 100.0
         } else {
@@ -112,7 +70,8 @@ pub(crate) struct GuardStats {
 }
 
 impl GuardStats {
-    fn total_blocks(&self) -> usize {
+    /// Total candidates blocked by any safety guard.
+    pub(crate) fn total_blocks(&self) -> usize {
         self.spill_blocks + self.parity_blocks + self.regression_blocks
     }
 }
@@ -124,7 +83,7 @@ pub(crate) struct Dashboard {
     width: usize,
     started: Instant,
     drawn_lines: usize,
-    tick: usize,
+    pub(crate) tick: usize,
     pub model: String,
     pub device: String,
     pub ranked: bool,
@@ -146,10 +105,11 @@ pub(crate) struct Dashboard {
 }
 
 impl Dashboard {
-    /// Connects to stderr, enabling live redraw only on a terminal.
+    /// Connects to stderr, adapting width to the active terminal.
     pub(crate) fn stdio() -> Self {
         let tty = std::io::stderr().is_terminal();
-        Self::new(tty, tty, 88)
+        let cols = if tty { detect_cols() } else { 88 };
+        Self::new(tty, tty, cols)
     }
 
     /// Creates a dashboard with explicit display settings.
@@ -157,7 +117,7 @@ impl Dashboard {
         Self {
             tty,
             color,
-            width: width.clamp(72, 120),
+            width: width.clamp(42, 120),
             started: Instant::now(),
             drawn_lines: 0,
             tick: 0,
@@ -430,226 +390,22 @@ impl Dashboard {
 
     /// Renders one live executive dashboard frame.
     pub(crate) fn render_frame(&self, width: usize, color: bool, elapsed: Duration) -> String {
-        let p = Palette::of(color);
-        let inner = width.clamp(72, 112) - 2;
-        let mut out = String::new();
-        let status = if self.finished {
-            format!("{}✓ COMPLETE{}", p.g, p.r)
-        } else {
-            format!("{}● TUNING{}", p.c, p.r)
-        };
-        let right = format!("{}{} elapsed{}", p.d, fmt_elapsed(elapsed), p.r);
-        self.push_header(&mut out, inner, p.c, &status, &right, p);
-
-        let _ = writeln!(out, "\n {}SPEEDUP SO FAR{}", p.b, p.r);
-        if self.regimes.is_empty() {
-            let _ = writeln!(out, " {}Measuring baseline workloads...{}", p.d, p.r);
-        } else {
-            for r in &self.regimes {
-                push_regime(&mut out, r, p);
-            }
-        }
-
-        let _ = writeln!(
-            out,
-            "\n {}SAFETY GUARDS{}  {}",
-            p.b,
-            p.r,
-            format_guards(&self.guards, p)
-        );
-        let _ = writeln!(
-            out,
-            "\n {}PIPELINE{}  {}",
-            p.b,
-            p.r,
-            format_pipeline(&self.stages, p)
-        );
-
-        let (frac, pct) = self.progress_fraction();
-        let bar = render_bar(frac, 24, p.c, p);
-        let pace = self.pace_summary(elapsed);
-        let _ = writeln!(
-            out,
-            " {}PROGRESS{}  {bar}  {pct}  {}{pace}{}",
-            p.b, p.r, p.d, p.r
-        );
-
-        let spin = SPINNER[self.tick % SPINNER.len()];
-        let detail = if self.now_detail.is_empty() {
-            String::new()
-        } else {
-            format!("  {}({}){}", p.d, self.now_detail, p.r)
-        };
-        let _ = writeln!(
-            out,
-            " {}NOW{}       {}{spin}{} {}{detail}",
-            p.b,
-            p.r,
-            p.c,
-            p.r,
-            truncate(&self.now_action, inner.saturating_sub(20))
-        );
-
-        let _ = writeln!(out, "\n {}WINS LOCKED IN ({}){}", p.b, self.wins.len(), p.r);
-        if self.wins.is_empty() {
-            let _ = writeln!(
-                out,
-                " {}Searching for verified speedups above +0.5%...{}",
-                p.d, p.r
-            );
-        } else {
-            let start = self.wins.len().saturating_sub(5);
-            push_wins(&mut out, &self.wins[start..], p);
-        }
-        out
+        render_live(self, width, color, elapsed)
     }
 
-    /// Renders the final executive summary card when tuning finishes.
+    /// Renders the final executive summary card with current elapsed time.
     pub(crate) fn render_summary(&self, width: usize, color: bool) -> String {
-        let p = Palette::of(color);
-        let inner = width.clamp(72, 112) - 2;
-        let mut out = String::new();
-        let status = format!("{}✓ COMPLETE{}", p.g, p.r);
-        let right = format!(
-            "{}{} · {} wins / {} tested{}",
-            p.d,
-            fmt_elapsed(self.started.elapsed()),
-            self.wins.len(),
-            self.evaluated,
-            p.r
-        );
-        self.push_header(&mut out, inner, p.g, &status, &right, p);
-
-        let _ = writeln!(out, "\n {}EXECUTIVE SCORECARD{}", p.b, p.r);
-        for r in &self.regimes {
-            push_regime(&mut out, r, p);
-        }
-        let _ = writeln!(
-            out,
-            "\n {}SAFETY GUARDS{}  {}",
-            p.b,
-            p.r,
-            format_guards(&self.guards, p)
-        );
-
-        if self.wins.is_empty() {
-            let _ = writeln!(
-                out,
-                "\n {}RESULT{}  Default recipe stayed optimal across {} tested ({} skipped).",
-                p.b, p.r, self.evaluated, self.skipped
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "\n {}CHANGES APPLIED ({}){}",
-                p.b,
-                self.wins.len(),
-                p.r
-            );
-            let mut ranked = self.wins.clone();
-            ranked.sort_by(|a, b| b.gain_pct.total_cmp(&a.gain_pct));
-            push_wins(&mut out, &ranked[..ranked.len().min(10)], p);
-            if ranked.len() > 10 {
-                let _ = writeln!(
-                    out,
-                    " {}... and {} more smaller gains applied{}",
-                    p.d,
-                    ranked.len() - 10,
-                    p.r
-                );
-            }
-        }
-
-        if !self.pending.is_empty() {
-            let _ = writeln!(
-                out,
-                "\n {}NEEDS QUALITY GATE ({}){}",
-                p.y,
-                self.pending.len(),
-                p.r
-            );
-            for item in &self.pending {
-                let _ = writeln!(
-                    out,
-                    " {}+{:>5.1}%{}  {} {}({}): run KL/quality check before shipping{}",
-                    p.y, item.gain_pct, p.r, item.plain, p.d, item.detail, p.r
-                );
-            }
-        }
-
-        let _ = write!(out, "\n {}RECIPE{}", p.b, p.r);
-        if let Some(path) = &self.final_saved {
-            let _ = writeln!(out, "  {}✓ Saved finished recipe to {path}{}", p.g, p.r);
-        } else {
-            let _ = writeln!(
-                out,
-                "  {}Preview run (pass --output recipe.toml to save to disk){}",
-                p.d, p.r
-            );
-        }
-        let _ = writeln!(
-            out,
-            " {}NEXT{}    Gate weight precision, KV capacity, and sampling separately. Pass {}--verbose{} for raw kernel tables.",
-            p.d, p.r, p.c, p.r
-        );
-        out
+        render_done(self, width, color, self.started.elapsed())
     }
 
-    fn push_header(
-        &self,
-        out: &mut String,
-        inner: usize,
-        accent: &str,
-        status: &str,
-        right: &str,
-        p: Palette,
-    ) {
-        let left = format!("{}{accent}TESSERA AUTOTUNE{}   {status}", p.b, p.r);
-        let meta = self.header_meta();
-        let shown = truncate(&meta, inner.saturating_sub(2));
-        let top_pad = inner.saturating_sub(visible_len(&left) + visible_len(right) + 2);
-        let sub_pad = inner.saturating_sub(visible_len(&shown) + 2);
-        let _ = writeln!(out, "{accent}╭{}╮{}", "─".repeat(inner), p.r);
-        let _ = writeln!(
-            out,
-            "{accent}│{} {left}{}{right} {accent}│{}",
-            p.r,
-            " ".repeat(top_pad),
-            p.r
-        );
-        let _ = writeln!(
-            out,
-            "{accent}│{} {}{shown}{}{} {accent}│{}",
-            p.r,
-            p.d,
-            p.r,
-            " ".repeat(sub_pad),
-            p.r
-        );
-        let _ = writeln!(out, "{accent}╰{}╯{}", "─".repeat(inner), p.r);
+    /// Renders the final executive summary card with explicit elapsed time.
+    #[cfg(test)]
+    pub(crate) fn render_summary_at(&self, width: usize, color: bool, elapsed: Duration) -> String {
+        render_done(self, width, color, elapsed)
     }
 
-    fn header_meta(&self) -> String {
-        let mut parts = Vec::new();
-        if !self.model.is_empty() {
-            parts.push(self.model.clone());
-        }
-        if !self.device.is_empty() {
-            parts.push(self.device.clone());
-        }
-        if self.ranked {
-            parts.push("Multi-GPU".into());
-        }
-        if self.drafted {
-            parts.push("Speculative Drafter".into());
-        }
-        if let Some(path) = &self.output_path {
-            parts.push(format!("-> {path}"));
-        }
-        parts.join(" · ")
-    }
-
-    fn progress_fraction(&self) -> (f64, String) {
+    /// Computes normalized completion fraction and percentage text.
+    pub(crate) fn progress_fraction(&self) -> (f64, String) {
         if self.finished {
             return (1.0, "100%".into());
         }
@@ -676,7 +432,8 @@ impl Dashboard {
         (f, format!("{:>3.0}%", f * 100.0))
     }
 
-    fn pace_summary(&self, elapsed: Duration) -> String {
+    /// Formats trial counts, pace, and ETA for wide mode.
+    pub(crate) fn pace_summary(&self, elapsed: Duration) -> String {
         let mut bits = vec![
             format!("{} tested", self.evaluated),
             format!("{} skipped", self.skipped),
@@ -694,6 +451,18 @@ impl Dashboard {
         }
         bits.join(" · ")
     }
+}
+
+fn detect_cols() -> usize {
+    Command::new("tput")
+        .arg("cols")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|c| c.clamp(42, 120))
+        .unwrap_or(88)
 }
 
 /// Converts a raw stage key into plain executive English.
@@ -822,119 +591,6 @@ fn build_stages(val: Option<&Value>) -> Vec<StageEntry> {
         state: StageState::Pending,
     });
     out
-}
-
-fn push_regime(out: &mut String, r: &RegimeRow, p: Palette) {
-    let gain = r.gain_pct();
-    let (tone, sign) = if gain >= 0.5 {
-        (p.g, "+")
-    } else if gain <= -0.5 {
-        (p.e, "")
-    } else {
-        (p.d, "+")
-    };
-    let bar = render_bar((gain.max(0.0) / 15.0).clamp(0.0, 1.0), 12, tone, p);
-    let spills = if r.spills == 0 {
-        format!("{}0 spills{}", p.d, p.r)
-    } else {
-        format!("{}{} spills{}", p.y, r.spills, p.r)
-    };
-    let _ = writeln!(
-        out,
-        " {:<26} {:>7.1} -> {:>7.1} tok/s  {bar} {tone}{sign}{:>5.1}%{}  {spills}",
-        truncate(&r.title, 26),
-        r.baseline,
-        r.current,
-        gain,
-        p.r
-    );
-}
-
-fn push_wins(out: &mut String, wins: &[Win], p: Palette) {
-    for win in wins {
-        let _ = writeln!(
-            out,
-            " {}+{:>5.1}%{}  {} {}({}){} {}[{}]{}",
-            p.g, win.gain_pct, p.r, win.plain, p.d, win.detail, p.r, p.l, win.regime, p.r
-        );
-    }
-}
-
-fn format_guards(g: &GuardStats, p: Palette) -> String {
-    let parity = match g.parity_enabled {
-        Some(true) => format!("{}✓ Exact Output Parity{}", p.g, p.r),
-        Some(false) => format!("{}○ Parity Guard Off{}", p.y, p.r),
-        None => format!("{}· Parity Pending{}", p.d, p.r),
-    };
-    let spills = format!("{}✓ Zero New Spills{}", p.g, p.r);
-    let blocked = g.total_blocks();
-    let stops = if blocked == 0 {
-        format!("{}0 blocked{}", p.d, p.r)
-    } else {
-        format!(
-            "{}{} blocked ({} spill, {} parity, {} guard){}",
-            p.y, blocked, g.spill_blocks, g.parity_blocks, g.regression_blocks, p.r
-        )
-    };
-    format!("{parity}   {spills}   {stops}")
-}
-
-fn format_pipeline(stages: &[StageEntry], p: Palette) -> String {
-    stages
-        .iter()
-        .map(|s| match s.state {
-            StageState::Done => format!("{}[✓] {}{}", p.g, s.title, p.r),
-            StageState::Active => format!("{}{}[▶] {}{}", p.b, p.c, s.title, p.r),
-            StageState::Pending => format!("{}[ ] {}{}", p.d, s.title, p.r),
-        })
-        .collect::<Vec<_>>()
-        .join(" -> ")
-}
-
-fn render_bar(frac: f64, slots: usize, fill_color: &str, p: Palette) -> String {
-    let filled = ((frac.clamp(0.0, 1.0) * slots as f64).round() as usize).min(slots);
-    let empty = slots - filled;
-    format!(
-        "{fill_color}{}{}{}{}",
-        "█".repeat(filled),
-        p.d,
-        "░".repeat(empty),
-        p.r
-    )
-}
-
-fn visible_len(s: &str) -> usize {
-    let mut n = 0;
-    let mut esc = false;
-    for ch in s.chars() {
-        if esc {
-            esc = ch != 'm';
-            continue;
-        }
-        if ch == '\x1b' {
-            esc = true;
-            continue;
-        }
-        n += 1;
-    }
-    n
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars || max_chars < 4 {
-        return s.to_string();
-    }
-    let head: String = s.chars().take(max_chars - 3).collect();
-    format!("{head}...")
-}
-
-fn fmt_elapsed(d: Duration) -> String {
-    let total = d.as_secs();
-    match (total / 3600, (total % 3600) / 60, total % 60) {
-        (0, 0, s) => format!("{s}s"),
-        (0, m, s) => format!("{m}m{s:02}s"),
-        (h, m, _) => format!("{h}h{m:02}m"),
-    }
 }
 
 fn str_field(v: &Value, key: &str) -> String {
