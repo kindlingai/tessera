@@ -6,13 +6,16 @@ use std::path::Path;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
 /// Merges tuned fields onto `base`, keeping its order and comments.
-pub fn tuned_toml(base: Option<&str>, lower: &Value, serve: &Value) -> Result<String, Error> {
+pub fn tuned_toml(base: Option<&str>, patch: &Value) -> Result<String, Error> {
     let path = Path::new("recipe.toml");
     let mut doc: DocumentMut = base
         .unwrap_or("")
         .parse()
         .map_err(|e| Error::Tuned(format!("base recipe: {e}")))?;
-    for (key, part) in [("lower", lower), ("serve", serve)] {
+    let Value::Object(parts) = patch else {
+        return Err(Error::Tuned("the patch must be a table".into()));
+    };
+    for (key, part) in parts {
         let fields = match part {
             Value::Null => continue,
             Value::Object(map) if map.is_empty() => continue,

@@ -604,6 +604,10 @@ pub(crate) fn save_recipe(args: &Value, save: &Save) -> Result<Value, String> {
         (None, None) => return Err("save expects {\"lower\": {...}} or {\"shape\": [...]}".into()),
     };
     let serve = args.get("serve").cloned().unwrap_or_else(|| json!({}));
+    let mut body = json!({ "lower": lower, "serve": serve });
+    if let Some(draft) = args.get("draft") {
+        body["draft"] = draft.clone();
+    }
     let output = save.output.as_deref();
     let want_json = args
         .get("format")
@@ -614,14 +618,12 @@ pub(crate) fn save_recipe(args: &Value, save: &Save) -> Result<Value, String> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let text = if want_json {
-        let body = json!({ "lower": lower, "serve": serve });
         format!(
             "{}\n",
             serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?
         )
     } else {
-        tessera_recipe::tuned_toml(save.base.as_deref(), &lower, &serve)
-            .map_err(|e| e.to_string())?
+        tessera_recipe::tuned_toml(save.base.as_deref(), &body).map_err(|e| e.to_string())?
     };
     let saved_path = match output {
         Some(path) => {

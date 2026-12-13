@@ -7,7 +7,11 @@ const BASE: &str = "# head\nname = \"t\"\n\n[weights]\nhf = \"a/b\"\n\n[lower]\n
 #[test]
 fn keeps_layout() {
     let lower = json!({"shape": [["argmax:parts", 4], ["batch:rows", 64]], "favor": "r", "launch": {"graphs": true, "pdl": false}});
-    let text = tuned_toml(Some(BASE), &lower, &json!({"kv_dtype": "bf16"})).unwrap();
+    let text = tuned_toml(
+        Some(BASE),
+        &json!({"lower": lower, "serve": {"kv_dtype": "bf16"}}),
+    )
+    .unwrap();
     assert!(
         text.starts_with("# head\nname = \"t\"\n\n[weights]"),
         "{text}"
@@ -27,8 +31,8 @@ fn keeps_layout() {
         (Some("r"), Some(4))
     );
     assert!(!got.launch.pdl);
-    let gone = tuned_toml(Some(BASE), &json!({"compute": null}), &json!({})).unwrap();
+    let gone = tuned_toml(Some(BASE), &json!({"lower": {"compute": null}})).unwrap();
     assert!(!gone.contains("compute = "), "{gone}");
     let bad = json!({"shape": [["argmax:nope", 4]]});
-    assert!(tuned_toml(Some(BASE), &bad, &json!({})).is_err());
+    assert!(tuned_toml(Some(BASE), &json!({"lower": bad})).is_err());
 }

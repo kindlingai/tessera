@@ -2,7 +2,7 @@
 // Every stage tries recipe candidates through one gated trial.
 
 const TUNED = ["shape", "favor", "barred", "compute", "launch", "pins"];
-const STAGES = ["rules", "launch", "shape", "engine", "kept"];
+const STAGES = ["rules", "launch", "shape", "engine", "kept", "draft"];
 const COMPUTE = ["exact", "bf16"];
 // Kept row forms for `--kv-dtype`.
 const KEPT_FORMS = ["f32", "bf16", "fp8", "int4", "nvfp4"];
@@ -27,6 +27,19 @@ function tunedOf(recipe) {
   out.shape = (out.shape || []).map((e) => [e[0], e[1]]);
   out.barred = out.barred || [];
   return out;
+}
+
+// The drafter shape from `/tune/recipe`, or null without a drafter.
+function draftShapeOf(reply) {
+  const d = reply && reply.draft;
+  if (!d) return null;
+  return (d.shape || []).map((e) => [e[0], e[1]]);
+}
+
+// The drafter patch that turns `now` into `next`, if any.
+function draftPatch(now, next) {
+  if (next.draft_shape == null || same(now.draft_shape, next.draft_shape)) return null;
+  return { shape: next.draft_shape };
 }
 
 function withFields(state, patch) {
@@ -127,8 +140,11 @@ function measureRegime(regime, ctx) {
 // A rejected trial stays live, so the next send diffs it away.
 function send(ctx, state) {
   const ask = changed(ctx.live, state);
-  if (Object.keys(ask).length === 0) return {};
-  const applied = host("apply", Object.assign({ recipe: ask }, ctx.lowerAsk));
+  const draft = draftPatch(ctx.live, state);
+  if (Object.keys(ask).length === 0 && !draft) return {};
+  const body = Object.assign({ recipe: ask }, ctx.lowerAsk);
+  if (draft) body.draft = draft;
+  const applied = host("apply", body);
   // A failed reload keeps the last recipe.
   if (applied && applied.error) return applied;
   ctx.live = state;
@@ -162,7 +178,10 @@ function guardCheck(ctx) {
 }
 
 function lowerAsk(ctx, cand) {
-  return host("explain", Object.assign({ recipe: changed(ctx.live, cand) }, ctx.lowerAsk));
+  const ask = Object.assign({ recipe: changed(ctx.live, cand) }, ctx.lowerAsk);
+  const draft = draftPatch(ctx.live, cand);
+  if (draft) ask.draft = draft;
+  return host("explain", ask);
 }
 
 function note(ctx, text) {
@@ -189,7 +208,7 @@ function trial(ctx, label, value, cand, opts) {
     if (fallbackInfo(explained).count > ctx.bestFallbacks) {
       return record(ctx, Object.assign(base, { status: "fallback" }));
     }
-    const sig = planSignature(explained) + JSON.stringify([cand.launch, cand.compute]);
+    const sig = planSignature(explained) + (explained.draft ? planSignature(explained.draft) : "") + JSON.stringify([cand.launch, cand.compute]);
     if (ctx.seen.has(sig)) return record(ctx, Object.assign(base, { status: "noop" }));
     ctx.seen.add(sig);
     base.sig = sig;
@@ -365,6 +384,20 @@ function stageKept(ctx) {
   }
 }
 
+// Drafter kernel knobs, sent as a `draft` patch. Needs a drafter.
+function stageDraft(ctx, filters) {
+  if (!ctx.drafted || ctx.best.draft_shape == null) return;
+  const block = (ctx.schema.draft && ctx.schema.draft.block) || 1;
+  const ex = host("explain", Object.assign({ recipe: {}, draft: { shape: ctx.best.draft_shape } }, ctx.lowerAsk));
+  for (const knob of activeKnobs(ctx.schema, ex.draft, filters, "decode", block)) {
+    for (const val of candidateValues(knob)) {
+      if (ctx.maxTrials != null && ctx.evaluated >= ctx.maxTrials) return;
+      const draft_shape = withKnob(ctx.best.draft_shape, knob.key, val);
+      trial(ctx, `draft.${knob.key}`, val, withFields(ctx.best, { draft_shape }), { stage: "draft" });
+    }
+  }
+}
+
 function save(ctx) {
   const lower = changed(ctx.start, ctx.best);
   const serve = {};
@@ -372,12 +405,16 @@ function save(ctx) {
     serve.kv_dtype = lower.pins.kept;
     delete lower.pins;
   }
-  ctx.saved = host("save", { lower, serve });
+  const ask = { lower, serve };
+  const draft = draftPatch(ctx.start, ctx.best);
+  if (draft) ask.draft = { lower: draft };
+  ctx.saved = host("save", ask);
   return ctx.saved;
 }
 
 function newContext(config, schema, current, baseExplain) {
   const start = tunedOf(current && current.recipe);
+  start.draft_shape = draftShapeOf(current);
   const { all, primary } = regimesOf(config, schema);
   return {
     config,
@@ -438,6 +475,7 @@ function runStages(ctx, stages, filters) {
   }
   if (stages.includes("engine")) stageEngine(ctx, filters);
   if (stages.includes("kept")) stageKept(ctx);
+  if (stages.includes("draft")) stageDraft(ctx, filters);
 }
 
 function scorecard(ctx, before, after) {
