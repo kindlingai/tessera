@@ -428,7 +428,10 @@ pub fn schema_body(
         "slots": slots,
         "ranked": ranked,
         "world_size": world_size,
-        "build": concat!(env!("CARGO_PKG_VERSION"), "+", env!("TESSERA_BUILD")),
+        "build": match option_env!("TESSERA_BUILD") {
+            Some(tag) if !tag.is_empty() => format!("{}+{tag}", env!("CARGO_PKG_VERSION")),
+            _ => env!("CARGO_PKG_VERSION").to_string(),
+        },
         "layers": layers,
     })
 }

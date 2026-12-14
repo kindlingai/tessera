@@ -379,7 +379,7 @@ fn stages_write_recipe() {
 }
 #[test]
 fn smart_search_gates() {
-    let (n1, p1) = (&[("noise_samples", json!(1))], &[("passes", json!(1))]);
+    let n1 = &[("noise_samples", json!(1))];
     let t = run_m(3, &["engine"], &[], n1).0;
     assert!(ENG.iter().all(|&(k, v)| has_sh(&t, k, v)));
     let reg = &["128x32x1", "128x32x4", "256x1x1:prefill"];
@@ -399,6 +399,10 @@ fn smart_search_gates() {
     let cnt = |k: &str| tr.iter().filter(|x| x["knob"] == k).count();
     let rej = |x: &Value| x["value"] == 2 && x["status"] == "rejected";
     assert!(tr.iter().any(rej) && cnt("k1:w") <= 11 && cnt("k_cold:w") == 5);
+}
+#[test]
+fn bundle_and_quarantine() {
+    let (n1, p1) = (&[("noise_samples", json!(1))], &[("passes", json!(1))]);
     let (tb, apps) = run_m(4, &["shape"], &[], p1);
     assert!(has_sh(&tb, "k_attn:w", 3) && has_sh(&tb, "k_moe:w", 4) && has_sh(&tb, "k_proj:w", 2));
     assert!(has(&tb, "trials", "status", "bundle") && apps <= 7);
