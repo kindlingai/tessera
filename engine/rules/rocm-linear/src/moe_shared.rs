@@ -23,7 +23,11 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Step, T, Term, Tree};
         rocm_moe_source(),
         "ROCM_MOE_WAVES",
         self.min_blocks,
-        if self.book == 1 { "rocm_mix_sh_mul1t" } else { "rocm_mix_sh_pmcgxt" },
+        match self.book {
+            1 => "rocm_mix_sh_mul1t",
+            3 => "rocm_mix_sh_p16t",
+            _ => "rocm_mix_sh_pmcgxt",
+        },
     ),
     launches = mix_sh_launches,
     load = mix_sh_load,

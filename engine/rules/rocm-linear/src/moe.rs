@@ -10,7 +10,17 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_launch, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
-use tessera_mem::trellis::{parse_form, parse_mix_form};
+use tessera_mem::trellis::{parse_form, parse_form_half, parse_mix_half};
+
+/// Parses ROCm-supported whole-bit and mixed picked trellis forms.
+pub(crate) fn parse_rocm_moe(name: &str) -> Option<(u32, u32)> {
+    parse_form(name)
+        .or_else(|| parse_mix_half(name).map(|b| (0, b)))
+        .or_else(|| {
+            let (k2, book) = parse_form_half(name)?;
+            (book == 3 && k2.is_multiple_of(2) && matches!(k2 / 2, 2..=4)).then_some((k2 / 2, book))
+        })
+}
 
 pub(crate) const MAX_GROUP_EXPERTS: usize = 2047;
 pub(crate) const GROUPED_BM: usize = 8;
@@ -237,7 +247,11 @@ fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
         rocm_moe_source(),
         "ROCM_MOE_WAVES",
         self.min_blocks,
-        if self.book == 1 { "rocm_pick_mix_mul1t" } else { "rocm_pick_mix_pmcgxt" },
+        match self.book {
+            1 => "rocm_pick_mix_mul1t",
+            3 => "rocm_pick_mix_p16t",
+            _ => "rocm_pick_mix_pmcgxt",
+        },
     ),
     launches = mix_launches,
     load = mix_load,
@@ -729,9 +743,8 @@ pub(crate) fn match_mix_site(tree: &Tree, at: T) -> Option<MixMatch> {
     {
         return None;
     }
-    let name = site.form.name();
-    let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
-    if !matches!(book, 1 | 2) {
+    let (bits, book) = parse_rocm_moe(site.form.name())?;
+    if !matches!(book, 1..=3) {
         return None;
     }
     let target = plan_target(tree, site.rows);
@@ -792,8 +805,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.any_bf16() {
         return None;
     }
-    let name = site.form.name();
-    let (bits, book) = parse_form(name).or_else(|| parse_mix_form(name).map(|b| (0, b)))?;
+    let (bits, book) = parse_rocm_moe(site.form.name())?;
     if let Some(glu) = crate::moe_glu::propose_glu(tree, &site, &reads, bits, book) {
         return Some(glu);
     }
