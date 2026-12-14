@@ -8,8 +8,8 @@ use tessera_kernels as _;
 
 use common::dev;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
-use tessera_graph::{Dim, Graph};
-use tessera_lower::{Device, Shape, lower, select};
+use tessera_graph::{Dim, Graph, Op};
+use tessera_lower::{Device, Error, Shape, Term, Unsupported, lower, select};
 use tessera_testkit::graphs;
 
 const CUDA: [&str; 3] = ["cuda", "sm_120", "sm_121"];
@@ -158,4 +158,22 @@ fn indexer_knobs_scope() {
     let m = [(Seqs, 2), (Context, 8), (Rows, 16)];
     let sp = "indexer:warps=4,rows=64..64,chip=sm_120";
     Probe(&rg, CUDA, "indexer/indexer_warp").check(&h, &m, sp);
+}
+
+#[test]
+fn wide_head_needs_group() {
+    let lowered = |width, limit| {
+        let pg = graphs::packed_attention(&[Dim::bounded(Rows, 16)], [2, 1, width]);
+        let mut d = tuned("cuda", "sm_120", "attend", "");
+        d.platform.limits.group_threads = limit;
+        lower(&pg, 0, &[(Rows, 8)], &d).err()
+    };
+    assert!(lowered(1152, 1024).is_none());
+    for (width, limit) in [(2560, 1024), (1152, 512)] {
+        let e = lowered(width, limit);
+        let Some(Error::Unsupported(Unsupported::Uncovered(u))) = &e else {
+            panic!("{e:?}")
+        };
+        assert!(matches!(u.term, Term::Op(Op::Attend(_))), "{e:?}");
+    }
 }
