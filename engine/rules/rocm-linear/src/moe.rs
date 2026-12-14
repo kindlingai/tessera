@@ -233,6 +233,18 @@ fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
     Some(split_load(load, &k.site, k.ks))
 }
 
+pub(crate) fn mix_source(min_blocks: Option<usize>, book: u32, shared: bool) -> Source {
+    let entry = match (shared, book) {
+        (false, 1) => "rocm_pick_mix_mul1t",
+        (false, 3) => "rocm_pick_mix_p16t",
+        (false, _) => "rocm_pick_mix_pmcgxt",
+        (true, 1) => "rocm_mix_sh_mul1t",
+        (true, 3) => "rocm_mix_sh_p16t",
+        (true, _) => "rocm_mix_sh_pmcgxt",
+    };
+    rocm_source(rocm_moe_source(), "ROCM_MOE_WAVES", min_blocks, entry)
+}
+
 /// Fused picked trellis decode and weighted expert Mix.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -243,16 +255,7 @@ fn decode_load(k: &RocmPickedDecode, _: usize) -> Option<Load> {
     emits = self.site.emits(form),
     needs = rocm_needs(DECODE_SMEM, THREADS, false),
     order = Order::PerConfig,
-    source = rocm_source(
-        rocm_moe_source(),
-        "ROCM_MOE_WAVES",
-        self.min_blocks,
-        match self.book {
-            1 => "rocm_pick_mix_mul1t",
-            3 => "rocm_pick_mix_p16t",
-            _ => "rocm_pick_mix_pmcgxt",
-        },
-    ),
+    source = mix_source(self.min_blocks, self.book, false),
     launches = mix_launches,
     load = mix_load,
     load_key = tessera_lower::load_key((tile_key(&self.site, 0, 1), self.k_top, self.book)),

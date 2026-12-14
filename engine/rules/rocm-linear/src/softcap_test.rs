@@ -179,27 +179,22 @@ fn rocm_softcap_parity() {
         let dev = Device::default().on(env.platform.clone()).pinned(pins);
         let rng = &mut env.draws;
 
-        let cases: &[(u64, f32, f32, bool)] = if fname == "trellis_mix_pmcgx" {
-            &[
-                (1u64, 4.0f32, 25.0f32, false),
-                (4, 6.5, 15.0, false),
-                (8, 4.0, 25.0, false),
-                (9, 3.5, 18.0, false),
-                (1, 4.0, 25.0, true),
-                (4, 6.5, 15.0, true),
-                (16, 4.0, 25.0, false),
-                (32, 4.0, 25.0, false),
-                (65, 5.0, 20.0, false),
-                (100, 4.5, 22.0, false),
-            ]
+        const ALL: &[(u64, f32, f32, bool)] = &[
+            (1, 4.0, 25.0, false),
+            (4, 6.5, 15.0, true),
+            (16, 4.0, 25.0, false),
+            (32, 4.0, 25.0, false),
+            (65, 5.0, 20.0, false),
+            (4, 6.5, 15.0, false),
+            (8, 4.0, 25.0, false),
+            (9, 3.5, 18.0, false),
+            (1, 4.0, 25.0, true),
+            (100, 4.5, 22.0, false),
+        ];
+        let cases = if fname == "trellis_mix_pmcgx" {
+            ALL
         } else {
-            &[
-                (1, 4.0, 25.0, false),
-                (4, 6.5, 15.0, true),
-                (16, 4.0, 25.0, false),
-                (32, 4.0, 25.0, false),
-                (65, 5.0, 20.0, false),
-            ]
+            &ALL[..5]
         };
         for &(m, gcap, ucap, signs_in) in cases {
             let [ex, tk, h, f] = [8usize, 4, 256, 256];
