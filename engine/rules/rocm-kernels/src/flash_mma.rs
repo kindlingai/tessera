@@ -42,11 +42,11 @@ tessera_lower::kernel_module! {
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * self.a.width,
     accepts = rf_accepts,
     emits = rf_emits,
-    needs = rf_needs(self),
+    needs = self.needs(),
     order = Order::PerConfig,
-    source = rf_source(self),
-    launches = rf_launches,
-    load = rf_load,
+    source = self.source(),
+    launches = RocmFlashMma::launches,
+    load = RocmFlashMma::load,
     load_key = tessera_lower::load_key((self.a.load_key(), self.scale.to_bits(), self.y_bf16)),
     unproven,
 )]
@@ -61,23 +61,11 @@ impl RocmFlashMma {
         self.a.width == 512
     }
 
-    fn bq(&self) -> usize {
-        if self.is_wide() { 32 } else { 64 }
-    }
-
-    fn bk(&self) -> usize {
-        if self.is_wide() { 16 } else { 32 }
-    }
-
-    fn threads(&self) -> usize {
-        if self.is_wide() { 256 } else { 128 }
-    }
-
-    fn smem(&self) -> usize {
+    fn geometry(&self) -> (usize, usize, usize, usize) {
         match self.a.width {
-            64 => 16_384,
-            128 => 32_768,
-            _ => 57_344,
+            64 => (64, 32, 128, 16_384),
+            128 => (64, 32, 128, 32_768),
+            _ => (32, 16, 256, 57_344),
         }
     }
 
@@ -88,6 +76,80 @@ impl RocmFlashMma {
             "tessera_rocm_flash_mma"
         }
     }
+
+    fn needs(&self) -> Needs {
+        let (_, _, threads, smem) = self.geometry();
+        Needs {
+            tile: true,
+            ..needs(Backend::Rocm, smem, threads)
+        }
+    }
+
+    fn source(&self) -> Source {
+        let defs = io_defs(
+            [
+                ("RFLASH_D", self.a.width),
+                ("RFLASH_T128", 128),
+                ("RFLASH_T256", 256),
+            ],
+            false,
+            self.y_bf16,
+            false,
+        );
+        let text = cuda_prefixed(tessera_device::module_text(&MODULE), defs);
+        Source::Fixed {
+            text: ByBackend::from_fn(|_| text),
+            entry: self.entry(),
+        }
+    }
+
+    fn load(&self, len: usize) -> Option<Load> {
+        let (bq, bk, threads, smem) = self.geometry();
+        let q_tiles = self.a.queries.div_ceil(bq);
+        let grid_wgs = q_tiles * self.a.heads * self.a.seqs;
+        let seen = self.a.seen() as f64;
+        let kv_bytes = 2.0 * seen * (self.a.kv_heads * self.a.width * q_tiles * self.a.seqs) as f64;
+        let tile_cells = (bq * bk) as f64;
+        let inv_t = 1.0 / threads as f64;
+        let out_elem = if self.y_bf16 { 2.0 } else { 4.0 };
+        Some(Load {
+            threads: grid_wgs * threads,
+            group: threads,
+            group_bytes: smem as f64,
+            trips: (seen / bk as f64).ceil().max(1.0),
+            trip: Ops {
+                bf16_flops: 4.0 * tile_cells * self.a.width as f64 * inv_t,
+                special: tile_cells * inv_t,
+                float: 3.0 * tile_cells * inv_t,
+                loads: 8.0,
+                ..Ops::default()
+            },
+            reads: vec![2.0 * len as f64, kv_bytes, kv_bytes],
+            written: out_elem * len as f64,
+            flight: 16.0,
+        })
+    }
+
+    fn launches(&self, step: &Step) -> Vec<Launch> {
+        let (bq, _, threads, _) = self.geometry();
+        let mut args = vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.out(),
+            Arg::value(&self.scale),
+        ];
+        args.extend(self.a.args());
+        args.extend(self.a.reach());
+        vec![Launch {
+            args,
+            shape: Shape::Grid {
+                across: self.a.queries.div_ceil(bq),
+                down: self.a.heads * self.a.seqs,
+                threads,
+            },
+        }]
+    }
 }
 
 fn rf_accepts(_: &RocmFlashMma, input: usize, form: &dyn Stored) -> bool {
@@ -96,78 +158,6 @@ fn rf_accepts(_: &RocmFlashMma, input: usize, form: &dyn Stored) -> bool {
 
 fn rf_emits(k: &RocmFlashMma, form: &dyn Stored) -> bool {
     form.name() == if k.y_bf16 { "bf16" } else { "f32" }
-}
-
-fn rf_needs(k: &RocmFlashMma) -> Needs {
-    Needs {
-        tile: true,
-        ..needs(Backend::Rocm, k.smem(), k.threads())
-    }
-}
-
-fn rf_source(k: &RocmFlashMma) -> Source {
-    let defs = io_defs(
-        [
-            ("RFLASH_D", k.a.width),
-            ("RFLASH_T128", 128),
-            ("RFLASH_T256", 256),
-        ],
-        false,
-        k.y_bf16,
-        false,
-    );
-    let text = cuda_prefixed(tessera_device::module_text(&MODULE), defs);
-    Source::Fixed {
-        text: ByBackend::from_fn(|_| text),
-        entry: k.entry(),
-    }
-}
-
-fn rf_groups(k: &RocmFlashMma) -> usize {
-    k.a.queries.div_ceil(k.bq())
-}
-
-fn rf_load(k: &RocmFlashMma, len: usize) -> Option<Load> {
-    let a = &k.a;
-    let threads = k.threads();
-    let (bq, bk) = (k.bq() as f64, k.bk() as f64);
-    let blocks = rf_groups(k) * a.heads * a.seqs;
-    let keys = a.seen() as f64;
-    let bytes = 4.0 * keys * (a.kv_heads * a.width) as f64 * rf_groups(k) as f64 * a.seqs as f64;
-    let per_t = |v: f64| v / threads as f64;
-    Some(Load {
-        threads: blocks * threads,
-        group: threads,
-        group_bytes: k.smem() as f64,
-        trips: (keys / bk).ceil().max(1.0),
-        trip: Ops {
-            bf16_flops: per_t(4.0 * bq * bk * a.width as f64),
-            special: per_t(bq * bk),
-            float: per_t(3.0 * bq * bk),
-            loads: 8.0,
-            ..Ops::default()
-        },
-        reads: vec![2.0 * len as f64, bytes / 2.0, bytes / 2.0],
-        written: (if k.y_bf16 { 2 } else { 4 } * len) as f64,
-        flight: 16.0,
-    })
-}
-
-fn rf_launches(k: &RocmFlashMma, step: &Step) -> Vec<Launch> {
-    let a = &k.a;
-    let buffers = [step.read(0), step.read(1), step.read(2), step.out()];
-    let args = buffers
-        .into_iter()
-        .chain([Arg::value(&k.scale)])
-        .chain(a.args())
-        .chain(a.reach())
-        .collect();
-    let shape = Shape::Grid {
-        across: rf_groups(k),
-        down: a.heads * a.seqs,
-        threads: k.threads(),
-    };
-    vec![Launch { args, shape }]
 }
 
 /// Whole 16-bit sequences on ROCm WMMA tiles.
