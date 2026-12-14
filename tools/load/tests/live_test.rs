@@ -128,6 +128,16 @@ fn scores_turns() {
     assert!(score(&anchors, &text[..3], Wait::TextDone)[0].pending);
     let reply = &score(&anchors, &text, Wait::TextDone)[0];
     assert_eq!((reply.first_text_ms, reply.error), (Some(200.0), None));
+    for (event, wait) in [
+        (Event::ReplyText, Wait::TextDone),
+        (Event::Audio(960), Wait::ResponseDone),
+    ] {
+        let early = [seen(410.0, event), events[4].clone(), events[6].clone()];
+        assert_eq!(
+            score(&anchors, &early, wait)[0].error,
+            Some("reply_before_speech_end")
+        );
+    }
     assert_eq!(
         score(&anchors, &events, Wait::TextDone)[0].error,
         Some("no_first_text")
