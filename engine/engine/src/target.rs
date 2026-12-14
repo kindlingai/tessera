@@ -877,6 +877,10 @@ impl Hooks for Engine {
         self.verify_picks(rows, picks)
     }
 
+    fn vocab(&self) -> Option<usize> {
+        self.vocab
+    }
+
     fn has_tree_verify(&self) -> bool {
         Engine::has_tree_verify(self)
     }

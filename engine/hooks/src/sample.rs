@@ -112,7 +112,10 @@ impl Sampling {
 pub use crate::taps::{PhaseState, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 mod emit;
 pub mod plan;
-pub use emit::{commit_tokens, emit_token, send_done};
+pub use emit::{
+    DEFAULT_PROMPT_LP_MIB, PromptLpPlan, commit_tokens, emit_prompt_lps, emit_token,
+    prompt_lp_chunk, send_done,
+};
 
 /// Per-sequence deterministic PRNG and token sampler.
 pub struct Sampler {

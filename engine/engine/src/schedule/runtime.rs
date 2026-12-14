@@ -34,6 +34,8 @@ tessera_kernel_registry::knob_table! {
     held_mib = 0, knob 0..=usize::MAX as u64;
     // 1 orders prompts by virtual finish, 0 by `active`.
     order = 1, knob 0..=1;
+    // Host MiB cap for F32 logits in one prompt-logprobs chunk.
+    prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
 }
 
 tessera_kernel_registry::knob_table! {
@@ -212,6 +214,15 @@ impl Batch<'_> {
         self.age(rows);
         let at: Vec<usize> = owners.iter().map(|&(at, _)| at).collect();
         self.policy.fed(&self.active, &at);
+    }
+
+    /// Host MiB cap for one prompt-logprobs chunk.
+    pub(super) fn prompt_lp_mib(&self) -> usize {
+        BatchKnobs::at(
+            &self.engine.device.knobs,
+            self.engine.target(self.decoding()),
+        )
+        .prompt_lp_mib()
     }
 
     /// `pages` grown by `kv:grow_percent`, doubled by default.

@@ -100,6 +100,46 @@ fn batch_mtp_preempts() {
                     (collect_ids(&w), w.len(), w.last())
                 );
             }
+            // Prompt logprobs survives mid-prompt preemption without duplicates.
+            let p1 = &prompts[1].0;
+            let rows: Vec<tessera_engine::Row> = p1
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| tessera_engine::Row {
+                    slot: 0,
+                    token,
+                    position: i as u32,
+                })
+                .collect();
+            let picks: Vec<u32> = (0..p1.len() as u32).collect();
+            let (logits, vocab) = baseline.logits_for(&rows, &picks).unwrap();
+            let want_lp: Vec<f32> = (0..p1.len() - 1)
+                .map(|i| {
+                    tessera_engine_hooks::sample::top_logprobs(
+                        &logits[i * vocab..(i + 1) * vocab],
+                        p1[i + 1],
+                        1,
+                    )
+                    .0
+                })
+                .collect();
+            let mut r1 = req(p1, 10);
+            r1.prompt_logprobs = Some(1);
+            let got = run_all(&mut batch, vec![req(&prompts[0].0, 10), r1]);
+            assert_eq!(collect_ids(&got[0]), expected[0]);
+            assert_eq!(collect_ids(&got[1]), expected[1]);
+            let plps: Vec<_> = got[1]
+                .iter()
+                .filter_map(|e| match e {
+                    Event::PromptLogprobs(v) => Some(v.as_slice()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(plps.len(), want_lp.len());
+            for (g, &w) in plps.iter().zip(&want_lp) {
+                assert!((g.logprob - w).abs() < 1e-4, "got {} want {w}", g.logprob);
+            }
         }
     }
 }

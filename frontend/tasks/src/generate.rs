@@ -128,6 +128,10 @@ impl Tokens for Generate {
         self.tokenizer.decode(ids)
     }
 
+    fn decode_raw(&self, ids: &[u32]) -> String {
+        self.tokenizer.decode_raw(ids)
+    }
+
     fn encode_chat(&self, prompt: &str) -> Result<Vec<u32>, Error> {
         self.tokenizer.encode_marked(prompt)
     }
@@ -424,6 +428,7 @@ impl Generate {
             guide,
             sampling: params.sampling,
             logprobs: params.logprobs,
+            prompt_logprobs: params.prompt_logprobs,
             think,
             think_phase,
             visual,
@@ -443,6 +448,7 @@ impl Queued {
         let aside = params
             .logprobs
             .map(|_| "logprobs")
+            .or(params.prompt_logprobs.map(|_| "prompt_logprobs"))
             .or((params.tool_choice != ToolChoice::Auto).then_some("tool_choice"))
             .or(params.format.as_ref().map(|_| "response_format"));
         let server = self.generate.loop_guard.as_ref();
@@ -683,27 +689,12 @@ impl Answer {
                 true
             }
             Event::Logprob(lp) => {
-                let entry_for = |id: u32, logprob: f32| {
-                    let token = self.generate.tokenizer.decode_raw(&[id]);
-                    TopLogprob {
-                        bytes: token.as_bytes().to_vec(),
-                        token,
-                        logprob,
-                    }
-                };
-                let chosen = entry_for(lp.token, lp.logprob);
-                let top_logprobs = lp
-                    .top
-                    .into_iter()
-                    .map(|(tid, score)| entry_for(tid, score))
-                    .collect();
-                self.pending_lp = Some(StepLogprob {
-                    token: chosen.token,
-                    bytes: chosen.bytes,
-                    logprob: chosen.logprob,
-                    top_logprobs,
-                });
+                self.pending_lp = Some(self.decode_lp(lp));
                 true
+            }
+            Event::PromptLogprobs(lps) => {
+                let entries = lps.into_iter().map(|lp| self.decode_lp(lp)).collect();
+                (self.sink)(Step::PromptLogprobs(entries))
             }
             Event::Token(id) => {
                 if !self.token(id) {
@@ -723,6 +714,32 @@ impl Answer {
                 };
                 self.done(finish)
             }
+        }
+    }
+
+    /// Converts one engine token logprob into a decoded step entry.
+    fn decode_lp(&self, lp: tessera_engine::TokenLogprob) -> StepLogprob {
+        let entry_for = |id: u32, logprob: f32| {
+            let token = self.generate.tokenizer.decode_raw(&[id]);
+            TopLogprob {
+                id,
+                bytes: token.as_bytes().to_vec(),
+                token,
+                logprob,
+            }
+        };
+        let chosen = entry_for(lp.token, lp.logprob);
+        let top_logprobs = lp
+            .top
+            .into_iter()
+            .map(|(tid, score)| entry_for(tid, score))
+            .collect();
+        StepLogprob {
+            id: chosen.id,
+            token: chosen.token,
+            bytes: chosen.bytes,
+            logprob: chosen.logprob,
+            top_logprobs,
         }
     }
 

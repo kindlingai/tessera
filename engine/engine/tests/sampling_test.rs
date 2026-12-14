@@ -178,6 +178,61 @@ fn seeded_paths_agree() {
     }
 }
 
+#[test]
+fn batch_prompt_logprobs() {
+    use std::sync::mpsc;
+    use tessera_engine::{Batch, Event, Fair, Row};
+    use tessera_engine_hooks::sample::top_logprobs;
+    let prompt = vec![1u32, 3, 5, 2, 7, 4, 6];
+    let mut ref_eng = engine_on(Steps::Plain, &Settings::default());
+    let rows: Vec<Row> = prompt
+        .iter()
+        .enumerate()
+        .map(|(i, &token)| Row {
+            slot: 0,
+            token,
+            position: i as u32,
+        })
+        .collect();
+    let picks: Vec<u32> = (0..prompt.len() as u32).collect();
+    let (logits, vocab) = ref_eng.logits_for(&rows, &picks).unwrap();
+    let want: Vec<f32> = (0..prompt.len() - 1)
+        .map(|i| top_logprobs(&logits[i * vocab..(i + 1) * vocab], prompt[i + 1], 1).0)
+        .collect();
+    let mut eng = engine_on(Steps::Plain, &Settings::default());
+    let mut batch = Batch::new(&mut eng, Box::new(Fair));
+    batch.reuse();
+    batch.budget(3);
+    for max_tokens in [0usize, 1, 2] {
+        let (tx, rx) = mpsc::channel();
+        batch.submit(
+            Request {
+                tokens: prompt.clone(),
+                max_tokens,
+                logprobs: Some(1),
+                prompt_logprobs: Some(1),
+                ..Request::default()
+            },
+            Box::new(move |e| tx.send(e).is_ok()),
+        );
+        while batch.step().unwrap() {}
+        let mut got_plp = Vec::new();
+        let mut got_toks = Vec::new();
+        for ev in rx.try_iter() {
+            match ev {
+                Event::PromptLogprobs(lps) => got_plp.extend(lps),
+                Event::Token(id) => got_toks.push(id),
+                _ => {}
+            }
+        }
+        assert_eq!(got_toks.len(), max_tokens);
+        assert_eq!(got_plp.len(), want.len());
+        for (g, &w) in got_plp.iter().zip(&want) {
+            assert!((g.logprob - w).abs() < 1e-4, "got {} want {w}", g.logprob);
+        }
+    }
+}
+
 mod device {
     use tessera_engine_hooks::sample::{Sampler, Sampling, Weights};
     use tessera_engine_settings::Backend;
