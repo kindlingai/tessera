@@ -541,7 +541,7 @@ let mm = false, budTo = false, lostPost = false, lateM = false, prFail = false, 
 fn mock() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let recipe = Arc::new(Mutex::new(json!({"shape": []})));
+    let recipe = Arc::new(Mutex::new(json!({})));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut reader = BufReader::new(stream.unwrap());

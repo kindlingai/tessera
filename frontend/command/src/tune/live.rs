@@ -116,7 +116,9 @@ fn revert_of(backend: &RemoteBackend, ask: &Value) -> Result<Value, String> {
     let now = backend.recipe()?;
     let mut back = Map::new();
     for key in patch.keys() {
-        back.insert(key.clone(), now["recipe"][key].clone());
+        // A recipe leaves out its empty lists.
+        let old = now["recipe"].get(key).cloned();
+        back.insert(key.clone(), old.unwrap_or_else(|| json!([])));
     }
     Ok(json!({"recipe": back}))
 }
