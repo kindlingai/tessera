@@ -94,6 +94,13 @@ impl Batch<'_> {
         if tokens.is_empty() {
             return Err(Error::Live("no tokens"));
         }
+        if let Some(prefix) = self.live_tokens(id)
+            && tokens.len() > prefix.len()
+            && let Some(suffix) = tokens.strip_prefix(prefix)
+        {
+            self.live_append(id, suffix)?;
+            return Ok(tokens.len() - suffix.len());
+        }
         self.with_live(id, |b, live| {
             live.idle()?;
             let (keep, from) = live.plan(tokens, b.engine.stateful());
@@ -135,12 +142,9 @@ impl Batch<'_> {
         }
         self.with_live(id, |b, live| {
             let mut logits = live.begin()?;
-            let tokens = live.tokens().to_vec();
-            let n = tokens.len();
-            let request = Request {
-                tokens: tokens.clone(),
-                ..request
-            };
+            let mut request = request;
+            request.tokens = live.tokens().to_vec();
+            let n = request.tokens.len();
             let sampler = Sampler::of(&request);
             let mut seq = Seq {
                 slot: id.0,
@@ -151,7 +155,7 @@ impl Batch<'_> {
                 refeed: n,
                 waited: 0,
                 snaps: SnapTrack::default(),
-                history: tokens,
+                history: request.tokens.clone(),
                 pending: VecDeque::new(),
                 made: 0,
                 next: Allowed::Any,

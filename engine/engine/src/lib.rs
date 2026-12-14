@@ -30,7 +30,6 @@ mod probe;
 mod ranks;
 #[cfg(test)]
 mod ranks_test;
-mod recipe_key;
 mod retune;
 #[cfg(test)]
 mod retune_test;

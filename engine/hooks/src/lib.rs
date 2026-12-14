@@ -21,6 +21,7 @@ mod place;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;
+pub mod recipe_key;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
