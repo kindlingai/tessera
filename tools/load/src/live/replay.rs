@@ -141,9 +141,12 @@ fn open_session(
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let setup = |e: String| format!("session: {e}");
     await_type(rx, "session.created", timeout).map_err(setup)?;
-    let mut update = json!({"type": "session.update", "session": {
-        "audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}}}
-    }});
+    // The legacy server only takes the unformatted 16 kHz default.
+    let session = match lookahead {
+        Some(_) => json!({"audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}}}}),
+        None => json!({"type": "realtime"}),
+    };
+    let mut update = json!({"type": "session.update", "session": session});
     if let Some(extra) = &cfg.session {
         merge(&mut update["session"], extra);
     }
@@ -213,10 +216,7 @@ fn settle(
     seen: &mut Vec<Seen>,
 ) -> Option<String> {
     let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
-    while score(anchors, seen, cfg.conversation)
-        .iter()
-        .any(|r| r.pending)
-    {
+    while score(anchors, seen, cfg.wait()).iter().any(|r| r.pending) {
         let left = deadline.checked_duration_since(Instant::now())?;
         let msg = rx.recv_timeout(left).ok()?;
         if let Some(why) = absorb(msg, t0, seen) {

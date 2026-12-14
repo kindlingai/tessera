@@ -10,8 +10,9 @@ use crate::{Failure, Span};
 use audio::{RATE, parse_wav, voiced_turns};
 pub use config::{Config, Secret, USAGE};
 use replay::replay;
-use score::{Event, TurnReport, score};
+use score::{Event, TurnReport, Wait, score};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use wer::{Wer, wer, words};
 
 /// Nearest-rank percentiles and the longest observation.
@@ -65,6 +66,10 @@ pub struct Summary {
     pub first_audio_ms: Option<Dist>,
     pub response_done_ms: Option<Dist>,
     pub pace_lag_ms: Option<Dist>,
+    /// Responses that were cancelled, failed or incomplete.
+    pub bad_responses: usize,
+    /// The server's own timings per field, over all turns.
+    pub server: BTreeMap<String, Dist>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +87,7 @@ pub struct Profile {
 pub struct Report {
     pub addr: String,
     pub conversation: bool,
+    pub wait: Wait,
     pub baseline: bool,
     pub audio_ms: f64,
     pub tail_ms: usize,
@@ -124,7 +130,7 @@ fn run_once(
             return report;
         }
     };
-    report.turns = score(&capture.anchors, &capture.seen, cfg.conversation);
+    report.turns = score(&capture.anchors, &capture.seen, cfg.wait());
     report.pace_lag_ms = dist(capture.lag_ms);
     for s in &capture.seen {
         if let Event::Error(message) = &s.event {
@@ -164,8 +170,34 @@ fn run_dist(runs: &[RunReport], pick: fn(&RunReport) -> Option<f64>) -> Option<D
     dist(runs.iter().filter_map(pick).collect())
 }
 
+fn server_dist(runs: &[RunReport]) -> BTreeMap<String, Dist> {
+    let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    for turn in runs.iter().flat_map(|r| &r.turns) {
+        let Some(server) = &turn.server else {
+            continue;
+        };
+        for (key, ms) in &server.ms {
+            values.entry(key.clone()).or_default().push(*ms);
+        }
+        if let Some(rtf) = server.tts_rtf {
+            values.entry("tts_rtf".into()).or_default().push(rtf);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (key, v) in values {
+        out.extend(dist(v).map(|d| (key, d)));
+    }
+    out
+}
+
 fn summarize(runs: &[RunReport]) -> Summary {
     Summary {
+        bad_responses: runs
+            .iter()
+            .flat_map(|r| &r.turns)
+            .map(|t| t.bad_responses)
+            .sum(),
+        server: server_dist(runs),
         turns: runs.iter().map(|r| r.turns.len()).sum(),
         wer: run_dist(runs, |r| r.wer.as_ref().map(|w| w.rate)),
         tentative_wer: run_dist(runs, |r| r.tentative_wer.as_ref().map(|w| w.rate)),
@@ -230,6 +262,7 @@ pub fn run_pcm(cfg: &Config, mut pcm: Vec<i16>) -> Result<Report, Failure> {
     Ok(Report {
         addr: cfg.addr.clone(),
         conversation: cfg.conversation,
+        wait: cfg.wait(),
         baseline: cfg.baseline,
         audio_ms,
         tail_ms: cfg.tail_ms,

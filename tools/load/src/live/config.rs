@@ -1,9 +1,10 @@
+use super::score::Wait;
 use crate::Failure;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: tessera-live-bench --wav <file.wav> [--url <ws://host:port>] \
 [--reference <text> | --reference-file <path>] [--lookahead <list>] [--runs <n>] [--warmup <n>] \
-[--conversation] [--baseline] [--api-key-file <path>] [--chunk-ms <n>] [--tail-ms <n>] [--turn-gap-ms <n>] [--voiced-db <dBFS>] \
+[--conversation] [--first-audio-only] [--baseline] [--api-key-file <path>] [--chunk-ms <n>] [--tail-ms <n>] [--turn-gap-ms <n>] [--voiced-db <dBFS>] \
 [--timeout-ms <n>] [--session <json>]";
 
 /// Redacts the bearer token in debug output.
@@ -28,6 +29,8 @@ pub struct Config {
     pub warmup: usize,
     /// Conversation session. Times the first reply audio.
     pub conversation: bool,
+    /// Stop waiting at first reply audio, not `response.done`.
+    pub first_audio_only: bool,
     /// Legacy speech-to-speech server: no intent, no lookahead, no echo checks.
     pub baseline: bool,
     /// From `--api-key-file`. Sent as a bearer token.
@@ -51,6 +54,7 @@ impl Default for Config {
             runs: 5,
             warmup: 1,
             conversation: false,
+            first_audio_only: false,
             baseline: false,
             bearer: None,
             chunk_ms: 20,
@@ -82,10 +86,22 @@ fn address(url: &str) -> Result<String, Failure> {
 }
 
 impl Config {
+    pub fn wait(&self) -> Wait {
+        match (self.conversation, self.first_audio_only) {
+            (false, _) => Wait::Transcript,
+            (true, true) => Wait::FirstAudio,
+            (true, false) => Wait::ResponseDone,
+        }
+    }
+
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, Failure> {
         let mut config = Self::default();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
+            if flag == "--first-audio-only" {
+                config.first_audio_only = true;
+                continue;
+            }
             if flag == "--conversation" || flag == "--baseline" {
                 config.conversation = true;
                 config.baseline |= flag == "--baseline";

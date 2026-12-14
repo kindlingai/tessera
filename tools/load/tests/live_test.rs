@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 use tessera_http::{Body, Limits, Response, base64, base64_decode, run};
 use tessera_load::live::audio::{RATE, Voiced, parse_wav, voiced_turns};
-use tessera_load::live::score::{Anchor, Event, Seen, score};
+use tessera_load::live::score::{Anchor, Event, Seen, Server, Wait, score};
 use tessera_load::live::wer::{wer, words};
 use tessera_load::live::{Config, Secret, run_pcm};
 use tessera_ws::{Message, WebSocket, WsSender, accept};
@@ -76,6 +76,22 @@ fn seen(at_ms: f64, event: Event) -> Seen {
     Seen { at_ms, event }
 }
 
+fn server() -> Server {
+    Server {
+        status: "completed".into(),
+        smart_status: Some("none".into()),
+        tts_rtf: Some(0.5),
+        ms: [("e2e_ms".to_string(), 500.0)].into(),
+    }
+}
+
+fn done(status: &str, latency: Option<Server>) -> Event {
+    Event::Done {
+        status: status.into(),
+        latency: Ok(latency),
+    }
+}
+
 #[test]
 fn scores_turns() {
     let anchor = |first_ms, last_ms| Anchor {
@@ -84,7 +100,11 @@ fn scores_turns() {
         first_ms,
         last_ms,
     };
-    let anchors = [anchor(100.0, 500.0), anchor(2000.0, 2400.0)];
+    let anchors = [
+        anchor(100.0, 500.0),
+        anchor(2000.0, 2400.0),
+        anchor(4000.0, 4400.0),
+    ];
     let events = [
         seen(300.0, Event::Delta("hel".into())),
         seen(450.0, Event::Delta("lo ".into())),
@@ -92,11 +112,14 @@ fn scores_turns() {
         seen(600.0, Event::Stopped),
         seen(650.0, Event::Completed("Hello world".into())),
         seen(900.0, Event::Audio(960)),
-        seen(950.0, Event::Done),
+        seen(950.0, done("completed", Some(server()))),
         seen(2500.0, Event::Completed("again".into())),
-        seen(2600.0, Event::Done),
+        seen(2600.0, done("completed", None)),
+        seen(4500.0, Event::Completed("third".into())),
+        seen(4600.0, Event::Audio(960)),
+        seen(4700.0, done("cancelled", None)),
     ];
-    let turns = score(&anchors, &events, true);
+    let turns = score(&anchors, &events, Wait::ResponseDone);
     let first = &turns[0];
     assert_eq!(first.first_partial_ms, Some(200.0));
     assert_eq!(first.text_complete_ms, Some(60.0));
@@ -104,17 +127,27 @@ fn scores_turns() {
     assert_eq!(first.final_ms, Some(150.0));
     assert_eq!(first.first_audio_ms, Some(400.0));
     assert!(first.error.is_none() && !first.pending);
+    assert_eq!(first.server, Some(server()));
     let second = &turns[1];
     assert_eq!(second.final_ms, Some(100.0));
     assert_eq!(second.error, Some("no_first_audio"));
     assert!(!second.pending, "response.done without audio is final");
-    assert!(score(&anchors, &events[..2], true)[0].pending);
+    let third = &turns[2];
+    assert_eq!(
+        (third.error, third.bad_responses),
+        (Some("response_cancelled"), 1)
+    );
+    // Audio ends a first-audio wait, not a response wait.
+    assert!(score(&anchors, &events[..6], Wait::ResponseDone)[0].pending);
+    assert!(!score(&anchors, &events[..6], Wait::FirstAudio)[0].pending);
+    assert!(score(&anchors, &events[..2], Wait::FirstAudio)[0].pending);
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Behavior {
     Reply,
     NoAudio,
+    Cancelled,
     Silent,
     Refuse,
 }
@@ -162,7 +195,6 @@ fn reply(behavior: Behavior, tx: &WsSender) {
         json!({"type": "conversation.item.input_audio_transcription.completed",
                "transcript": "hello world"}),
         json!({"type": "response.output_audio.delta", "delta": audio}),
-        json!({"type": "response.done"}),
     ];
     for event in events {
         let kind = event["type"].as_str().unwrap();
@@ -171,6 +203,20 @@ fn reply(behavior: Behavior, tx: &WsSender) {
         }
         tx.send_text(&event.to_string()).unwrap();
     }
+    // The response ends after the audio.
+    thread::sleep(Duration::from_millis(100));
+    let status = if behavior == Behavior::Cancelled {
+        "cancelled"
+    } else {
+        "completed"
+    };
+    let latency =
+        r#"{"status":"completed","e2e_s":0.5,"llm_s":0.25,"tts_ttfa_s":null,"version":2}"#;
+    let done = json!({"type": "response.done", "response": {
+        "status": status,
+        "metadata": {"speech_to_speech.turn_latency": latency, "other": "ignored"},
+    }});
+    tx.send_text(&done.to_string()).unwrap();
 }
 
 fn converse(
@@ -193,8 +239,13 @@ fn converse(
                     "input_audio_transcription": {"lookahead": lookahead},
                     "audio": {"input": {"format": {"rate": rate}}},
                 });
-                // The legacy server echoes nothing.
-                let session = if lookahead.is_some() { echo } else { json!({}) };
+                // Legacy sessions use an implicit format.
+                let session = if lookahead.is_some() {
+                    echo
+                } else {
+                    assert_eq!(event["session"], json!({"type": "realtime"}));
+                    json!({})
+                };
                 let ready = json!({"type": "session.updated", "session": session});
                 tx.send_text(&ready.to_string()).unwrap();
             }
@@ -251,6 +302,9 @@ fn replays_paced_audio() {
     assert_eq!(summary.wer.as_ref().unwrap().span.p95, 0.0);
     assert_eq!(summary.tentative_wer.as_ref().unwrap().span.p95, 0.0);
     assert_eq!(summary.first_audio_ms.as_ref().unwrap().n, 2);
+    assert_eq!(summary.server["e2e_ms"].span.p50, 500.0);
+    assert_eq!(summary.server["llm_ms"].span.p50, 250.0);
+    assert!(!summary.server.contains_key("tts_ttfa_ms"));
     for run in &profile.runs {
         let t = &run.turns[0];
         let order = [
@@ -258,6 +312,7 @@ fn replays_paced_audio() {
             t.text_complete_ms,
             t.final_ms,
             t.first_audio_ms,
+            t.response_done_ms,
         ];
         assert!(
             t.last_sent_ms >= t.audio_end_ms,
@@ -278,6 +333,19 @@ fn reports_failures() {
     let turn = &report.profiles[0].runs[0].turns[0];
     assert_eq!(turn.error, Some("no_first_audio"));
     assert_eq!(report.profiles[0].failed_turns, 2);
+
+    let (addr, _) = serve(Behavior::Cancelled, 3840 + 640);
+    let report = run_pcm(
+        &Config {
+            runs: 1,
+            ..config(addr)
+        },
+        clip(),
+    )
+    .unwrap();
+    let turn = &report.profiles[0].runs[0].turns[0];
+    assert_eq!(turn.error, Some("response_cancelled"));
+    assert_eq!(report.profiles[0].summary.bad_responses, 1);
 
     let (addr, _) = serve(Behavior::Silent, 0);
     let report = run_pcm(
