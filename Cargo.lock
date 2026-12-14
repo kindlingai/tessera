@@ -2849,6 +2849,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-frontend-settings",
+ "tessera-recipe",
  "tessera-tasks",
  "tessera-tokenize",
 ]
