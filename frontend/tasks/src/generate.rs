@@ -719,74 +719,67 @@ impl Answer {
 
     /// Converts one engine token logprob into a decoded step entry.
     fn decode_lp(&self, lp: tessera_engine::TokenLogprob) -> StepLogprob {
-        let entry_for = |id: u32, logprob: f32| {
-            let token = self.generate.tokenizer.decode_raw(&[id]);
+        let dec = |id| {
+            let t = self.generate.tokenizer.decode_raw(&[id]);
+            (t.as_bytes().to_vec(), t)
+        };
+        let (bytes, token) = dec(lp.token);
+        let top = lp.top.into_iter().map(|(id, logprob)| {
+            let (bytes, token) = dec(id);
             TopLogprob {
                 id,
-                bytes: token.as_bytes().to_vec(),
                 token,
+                bytes,
                 logprob,
             }
-        };
-        let chosen = entry_for(lp.token, lp.logprob);
-        let top_logprobs = lp
-            .top
-            .into_iter()
-            .map(|(tid, score)| entry_for(tid, score))
-            .collect();
+        });
         StepLogprob {
-            id: chosen.id,
-            token: chosen.token,
-            bytes: chosen.bytes,
-            logprob: chosen.logprob,
-            top_logprobs,
+            id: lp.token,
+            token,
+            bytes,
+            logprob: lp.logprob,
+            top_logprobs: top.collect(),
         }
     }
 
     /// One answer token to the sink. False ends the run.
     fn token(&mut self, id: u32) -> bool {
         self.tokens += 1;
-        let tokens = self.tokens;
-        let lp = self.pending_lp.take();
-        let generate = &self.generate;
-        let raw = self.raw;
-        let piece = self.spool.push(id, |ids| match raw {
-            true => generate.tokenizer.decode_raw(ids),
-            false => generate.tokenizer.decode(ids),
-        });
-        if self.stops.is_buffering() {
-            if let Some(entry) = lp {
+        let (tokens, mut lp) = (self.tokens, self.pending_lp.take());
+        let (tok, dec) = (
+            &self.generate.tokenizer,
+            if self.raw { Hf::decode_raw } else { Hf::decode },
+        );
+        let piece = self.spool.push(id, |s| dec(tok, s));
+        let (text, cut) = if self.stops.is_buffering() {
+            if let Some(entry) = lp.take() {
                 self.buffered_lps.push_back((tokens, entry));
             }
             let (parts, cut) = self.stops.push_tagged(tokens, &piece);
-            for (token, text) in parts {
-                if !self.send_text(token, text) {
-                    self.ended = true;
-                    return false;
-                }
+            if !parts.into_iter().all(|(t, s)| self.send_text(t, s)) {
+                return self.end();
             }
-            if cut {
-                self.ended = true;
-                self.finish(String::new(), Finish::Stop);
-                return false;
+            if !cut {
+                return true;
             }
-            true
+            (String::new(), true)
         } else {
-            let (text, cut) = self.stops.push(&piece);
-            if !cut
-                && let Some(entry) = lp
-                && !(self.sink)(Step::Logprob(entry))
-            {
-                self.ended = true;
-                return false;
-            }
-            if cut {
-                self.ended = true;
-                self.finish(text, Finish::Stop);
-                return false;
-            }
-            (self.sink)(Step::Token { id, text })
+            self.stops.push(&piece)
+        };
+        if cut {
+            self.ended = true;
+            self.finish(text, Finish::Stop);
+            return false;
         }
+        if lp.is_some_and(|e| !(self.sink)(Step::Logprob(e))) {
+            return self.end();
+        }
+        (self.sink)(Step::Token { id, text })
+    }
+
+    fn end(&mut self) -> bool {
+        self.ended = true;
+        false
     }
 
     /// Buffered text for `token`, after its logprob entry if any.
