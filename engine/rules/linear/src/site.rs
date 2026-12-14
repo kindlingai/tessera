@@ -426,57 +426,6 @@ fn peel_row_scale(
     }
 }
 
-fn match_row_scale_add<S: MmDims>(
-    tree: &Tree,
-    inner_t: T,
-    resid: T,
-    target_shape: &[usize],
-    y_bf16: bool,
-    pick: fn(&Tree, T) -> Option<S>,
-    allow_bf16_io: bool,
-) -> Option<(S, Epi)> {
-    let mul = tree.node(inner_t);
-    if mul.term != Term::Stage(Stage::Mul) || !is_io(mul.form, allow_bf16_io) {
-        return None;
-    }
-    let [ma, mb] = mul.args[..] else {
-        return None;
-    };
-    for (mat, exp_t) in [(ma, mb), (mb, ma)] {
-        if mat == exp_t || mat == resid || tree.root(mat) {
-            continue;
-        }
-        let Some(site) = pick(tree, mat) else {
-            continue;
-        };
-        let x = tree.node(mat).args[0];
-        if tree.node(x).form.name() != "bf16" && tree.compute_at(mat) != Compute::Bf16 {
-            continue;
-        }
-        let (m, n) = site.dims();
-        if tree.elements(resid) != m * n || tree.node(resid).shape != target_shape {
-            continue;
-        }
-        let Some(scale) = peel_row_scale(tree, exp_t, target_shape, m, n, allow_bf16_io) else {
-            continue;
-        };
-        if scale == mat {
-            continue;
-        }
-        let scale_bf16 = tree.node(scale).form.name() == "bf16";
-        let epi = Epi {
-            mode: EPI_ROW_SCALE_ADD | if scale_bf16 { EPI_BIAS_BF16 } else { 0 },
-            other: Some(resid),
-            bias2: Some(scale),
-            y_bf16,
-            o_bf16: tree.node(resid).form.name() == "bf16",
-            ..Epi::default()
-        };
-        return Some((site, epi));
-    }
-    None
-}
-
 /// Peels leading-axis broadcasts down to a per-column scale vector.
 fn peel_col_scale(tree: &Tree, mut cur: T, n: usize, allow_bf16_io: bool) -> Option<T> {
     loop {
@@ -500,15 +449,18 @@ fn peel_col_scale(tree: &Tree, mut cur: T, n: usize, allow_bf16_io: bool) -> Opt
     }
 }
 
-fn match_col_scale_add<S: MmDims>(
+fn match_scale_add<S: MmDims>(
     tree: &Tree,
+    at: T,
     inner_t: T,
     resid: T,
-    target_shape: &[usize],
-    y_bf16: bool,
     pick: fn(&Tree, T) -> Option<S>,
     allow_bf16_io: bool,
+    per_col: bool,
 ) -> Option<(S, Epi)> {
+    let target = tree.node(at);
+    let target_shape = target.shape.as_slice();
+    let y_bf16 = target.form.name() == "bf16";
     let mul = tree.node(inner_t);
     if mul.term != Term::Stage(Stage::Mul) || !is_io(mul.form, allow_bf16_io) {
         return None;
@@ -523,19 +475,35 @@ fn match_col_scale_add<S: MmDims>(
         let Some(site) = pick(tree, mat) else {
             continue;
         };
+        if !per_col {
+            let x = tree.node(mat).args[0];
+            if tree.node(x).form.name() != "bf16" && tree.compute_at(mat) != Compute::Bf16 {
+                continue;
+            }
+        }
         let (m, n) = site.dims();
         if tree.elements(resid) != m * n || tree.node(resid).shape != target_shape {
             continue;
         }
-        let Some(scale) = peel_col_scale(tree, scale_in, n, allow_bf16_io) else {
+        let scale = if per_col {
+            peel_col_scale(tree, scale_in, n, allow_bf16_io)
+        } else {
+            peel_row_scale(tree, scale_in, target_shape, m, n, allow_bf16_io)
+        };
+        let Some(scale) = scale else {
             continue;
         };
         if scale == mat {
             continue;
         }
+        let base_mode = if per_col {
+            EPI_BIAS_ADD | EPI_COL_SCALE
+        } else {
+            EPI_ROW_SCALE_ADD
+        };
         let scale_bf16 = tree.node(scale).form.name() == "bf16";
         let epi = Epi {
-            mode: EPI_BIAS_ADD | EPI_COL_SCALE | if scale_bf16 { EPI_BIAS_BF16 } else { 0 },
+            mode: base_mode | if scale_bf16 { EPI_BIAS_BF16 } else { 0 },
             other: Some(resid),
             bias2: Some(scale),
             y_bf16,
@@ -615,35 +583,15 @@ fn match_epi_with<S: MmDims>(
                         return Some((site, epi));
                     }
                 }
-                if row_scale
-                    && !y_f16
-                    && tree.node(resid).form.name() != "f16"
-                    && let Some(hit) = match_row_scale_add(
-                        tree,
-                        inner_t,
-                        resid,
-                        &node.shape,
-                        y_bf16,
-                        pick,
-                        io.bf16,
-                    )
-                {
-                    return Some(hit);
-                }
-                if col_scale
-                    && !y_f16
-                    && tree.node(resid).form.name() != "f16"
-                    && let Some(hit) = match_col_scale_add(
-                        tree,
-                        inner_t,
-                        resid,
-                        &node.shape,
-                        y_bf16,
-                        pick,
-                        io.bf16,
-                    )
-                {
-                    return Some(hit);
+                if !y_f16 && tree.node(resid).form.name() != "f16" {
+                    for (enabled, per_col) in [(row_scale, false), (col_scale, true)] {
+                        if enabled
+                            && let Some(hit) =
+                                match_scale_add(tree, at, inner_t, resid, pick, io.bf16, per_col)
+                        {
+                            return Some(hit);
+                        }
+                    }
                 }
             }
         }
