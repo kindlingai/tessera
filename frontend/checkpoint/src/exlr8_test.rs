@@ -464,6 +464,13 @@ fn check_dit_groups() {
             "single_transformer_blocks.0.",
         ),
         ("h3", "minimax_h3", "blocks", "transformer_blocks.0."),
+        ("qwen", "qwen_image_21", "blocks", "transformer_blocks.0."),
+        (
+            "cond",
+            "flux_3_klein",
+            "cond_mode",
+            "mode_blocks.image_cond.0.",
+        ),
     ];
     for (root, profile, tower, at) in cases {
         let shipped = format!("{at}attn.norm_k.weight");
