@@ -25,6 +25,16 @@ pub(super) struct HeadCheck {
 /// Maximum plans lowered per parallel prebuild chunk.
 const PREBUILD_BATCH: usize = 32;
 
+/// Keep parallel builds and warm passes on identical contexts.
+fn contexts(rows: usize, prefill: bool, at: usize, limit: usize) -> impl Iterator<Item = usize> {
+    let deep = at <= 2048 && (!prefill || rows >= 2048);
+    std::iter::once(at).chain(
+        [8192, 32768]
+            .into_iter()
+            .filter(move |&n| deep && n <= limit),
+    )
+}
+
 impl Engine {
     /// Max decode verify rows per slot warmed for sub-slot batches.
     pub(super) fn warm_per_slot(&self) -> usize {
@@ -81,12 +91,14 @@ impl Engine {
             checks.clear();
         };
         for (rows, prefill, context) in warms {
-            if !entries.is_empty() && entries.len() >= PREBUILD_BATCH {
-                flush(self, &mut entries, &mut checks, &mut buckets);
+            for at in contexts(rows, prefill, context, self.context) {
+                if entries.len() >= PREBUILD_BATCH {
+                    flush(self, &mut entries, &mut checks, &mut buckets);
+                }
+                let start = entries.len();
+                self.warm_specs(rows, prefill, at, &mut entries, &mut checks);
+                buckets.push(start..entries.len());
             }
-            let start = entries.len();
-            self.warm_specs(rows, prefill, context, &mut entries, &mut checks);
-            buckets.push(start..entries.len());
         }
         flush(self, &mut entries, &mut checks, &mut buckets);
         let res = self.runner.build(jobs);
@@ -105,13 +117,8 @@ impl Engine {
         let _trim = tessera_run::TrimGuard;
         let res = (|| {
             let (mut entries, mut checks) = (Vec::new(), Vec::new());
-            self.warm_specs(rows, prefill, context, &mut entries, &mut checks);
-            if context <= 2048 && (!prefill || rows >= 2048) {
-                for deep in [8192usize, 32768] {
-                    if deep <= self.context && deep > context {
-                        self.warm_specs(rows, prefill, deep, &mut entries, &mut checks);
-                    }
-                }
+            for at in contexts(rows, prefill, context, self.context) {
+                self.warm_specs(rows, prefill, at, &mut entries, &mut checks);
             }
             let results = self.lower_warm_entries(&entries);
             let mut by_headless = vec![None; entries.len()];
