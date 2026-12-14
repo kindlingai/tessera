@@ -298,6 +298,31 @@ pub(super) fn gated_kern(
         }
     };
     let col = if wide { c as u64 * 4u64 } else { c as u64 };
+    let mut g_off = 0u64;
+    if seg == 0u32 {
+        let base = if ps0 != 0u32 {
+            seq as u64 * gs0 as u64
+        } else {
+            0u64
+        };
+        g_off = base + go0 as u64 + col;
+    } else {
+        if seg == 1u32 {
+            let base = if ps1 != 0u32 {
+                seq as u64 * gs1 as u64
+            } else {
+                0u64
+            };
+            g_off = base + go1 as u64 + col;
+        } else {
+            let base = if ps2 != 0u32 {
+                seq as u64 * gs2 as u64
+            } else {
+                0u64
+            };
+            g_off = base + go2 as u64 + col;
+        }
+    }
     if wide {
         let idx = i as u64 * 4u64;
         let vx = xs.load4(idx);
@@ -315,27 +340,12 @@ pub(super) fn gated_kern(
         }
         let mut g = F32x4::new(0.0f32, 0.0f32, 0.0f32, 0.0f32);
         if seg == 0u32 {
-            let base = if ps0 != 0u32 {
-                seq as u64 * gs0 as u64
-            } else {
-                0u64
-            };
-            g = g0.load4(base + go0 as u64 + col);
+            g = g0.load4(g_off);
         } else {
             if seg == 1u32 {
-                let base = if ps1 != 0u32 {
-                    seq as u64 * gs1 as u64
-                } else {
-                    0u64
-                };
-                g = g1.load4(base + go1 as u64 + col);
+                g = g1.load4(g_off);
             } else {
-                let base = if ps2 != 0u32 {
-                    seq as u64 * gs2 as u64
-                } else {
-                    0u64
-                };
-                g = g2.load4(base + go2 as u64 + col);
+                g = g2.load4(g_off);
             }
         }
         out.store4(
@@ -355,27 +365,12 @@ pub(super) fn gated_kern(
         }
         let mut g = 0.0f32;
         if seg == 0u32 {
-            let base = if ps0 != 0u32 {
-                seq as u64 * gs0 as u64
-            } else {
-                0u64
-            };
-            g = g0[base + go0 as u64 + col];
+            g = g0[g_off];
         } else {
             if seg == 1u32 {
-                let base = if ps1 != 0u32 {
-                    seq as u64 * gs1 as u64
-                } else {
-                    0u64
-                };
-                g = g1[base + go1 as u64 + col];
+                g = g1[g_off];
             } else {
-                let base = if ps2 != 0u32 {
-                    seq as u64 * gs2 as u64
-                } else {
-                    0u64
-                };
-                g = g2[base + go2 as u64 + col];
+                g = g2[g_off];
             }
         }
         out[idx] = xs[idx] + y * g;
