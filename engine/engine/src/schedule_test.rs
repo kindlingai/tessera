@@ -604,3 +604,160 @@ fn launch_clamps_prefill_picks() {
     assert_eq!(crate::launch_of(&rows, &[15, 31, 47], 4, 2048, ctx).1[1], 4);
     assert_eq!(crate::launch_of(&rows[..2], &[0, 1], 4, 2048, ctx).1[1], 2);
 }
+
+/// Live sequences rewind to what a fresh prefill gives.
+mod live {
+    use crate::qwen35;
+    use crate::testing::{batch_events, collect_ids, open_engine, req, toy_decoder};
+    use crate::{Batch, Engine, Event, Fair, LiveId, Reason, Recipe, Request, Sink};
+    use std::sync::{Arc, Mutex};
+
+    const A: [u32; 6] = [1, 3, 5, 2, 7, 4];
+    const B: [u32; 9] = [1, 3, 5, 2, 7, 4, 9, 6, 2];
+    const C: [u32; 10] = [1, 3, 5, 2, 7, 4, 8, 5, 11, 3];
+    const D: [u32; 5] = [9, 8, 7, 6, 5];
+
+    type Heard = Arc<Mutex<Vec<Event>>>;
+    type Open<'a> = &'a dyn Fn(&Recipe) -> Engine;
+
+    /// Six tokens requested, the sink stopping after `stop`.
+    fn answer(stop: Option<usize>) -> (Request, Sink, Heard) {
+        let heard: Heard = Arc::default();
+        let log = heard.clone();
+        let sink = move |e: Event| {
+            let mut all = log.lock().unwrap();
+            all.push(e);
+            let n = all.iter().filter(|e| matches!(e, Event::Token(_))).count();
+            stop.is_none_or(|stop| n < stop)
+        };
+        (req(&[], 6), Box::new(sink), heard)
+    }
+
+    fn said(heard: &Heard) -> Vec<Event> {
+        heard.lock().unwrap().clone()
+    }
+
+    fn ended(heard: &Heard) -> bool {
+        matches!(said(heard).last(), Some(Event::Done(Reason::Stop)))
+    }
+    fn generated(batch: &mut Batch, id: LiveId, stop: Option<usize>) -> Vec<u32> {
+        let (request, sink, heard) = answer(stop);
+        batch.live_generate(id, request, sink).unwrap();
+        while batch.step().unwrap() {}
+        collect_ids(&said(&heard))
+    }
+
+    fn chances(batch: &Batch, id: LiveId, vocab: u32) -> Vec<f32> {
+        let ids: Vec<u32> = (0..vocab).collect();
+        let p = batch.live_peek(id, &ids).unwrap();
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        p
+    }
+
+    fn near(got: &[f32], want: &[f32]) {
+        assert!(tessera_testkit::max_abs_diff(got, want) < 1e-5);
+    }
+
+    /// A fresh engine's chances after `tokens`, and its answer.
+    fn fresh(open: Open, vocab: u32, tokens: &[u32]) -> (Vec<f32>, Vec<u32>) {
+        let mut engine = open(&Recipe::default());
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        let id = batch.live_open().unwrap();
+        assert_eq!(batch.live_set(id, tokens).unwrap(), 0);
+        let (p, ids) = (chances(&batch, id, vocab), generated(&mut batch, id, None));
+        let mut other = open(&Recipe::default());
+        let plain = batch_events(&mut Batch::new(&mut other, Box::new(Fair)), tokens, 6);
+        assert_eq!(ids, collect_ids(&plain), "a live answer is a plain answer");
+        (p, ids)
+    }
+
+    fn check(open: Open, vocab: u32, (recipe, reuse): (&Recipe, bool)) {
+        let (want_a, _) = fresh(open, vocab, &A);
+        let (want_b, ans_b) = fresh(open, vocab, &B);
+        let (want_c, ans_c) = fresh(open, vocab, &C);
+        let (want_d, ans_d) = fresh(open, vocab, &D);
+        let mut engine = open(recipe);
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        if reuse {
+            batch.reuse();
+        }
+        let id = batch.live_open().unwrap();
+        batch.live_set(id, &A).unwrap();
+        let mark = batch.live_mark(id).unwrap();
+        assert_eq!(batch.live_set(id, &B).unwrap(), A.len());
+        near(&chances(&batch, id, vocab), &want_b);
+        // Diverging rows keep the common start. Equal rows feed nothing.
+        for kept in [A.len(), C.len(), C.len()] {
+            assert_eq!(batch.live_set(id, &C).unwrap(), kept);
+            near(&chances(&batch, id, vocab), &want_c);
+        }
+        batch.live_rewind(id, mark).unwrap();
+        assert_eq!(batch.live_tokens(id).unwrap(), A);
+        near(&chances(&batch, id, vocab), &want_a);
+        batch.live_set(id, &C).unwrap();
+        assert_eq!(generated(&mut batch, id, None), ans_c);
+        // A cancel keeps rows fed. Setting rows rewinds them.
+        batch.live_set(id, &B).unwrap();
+        let (request, sink, heard) = answer(None);
+        batch.live_generate(id, request, sink).unwrap();
+        batch.step().unwrap();
+        batch.live_cancel(id).unwrap();
+        assert!(ended(&heard) && batch.live_peek(id, &[0]).is_err());
+        assert!(batch.live_tokens(id).unwrap().len() > B.len());
+        batch.live_set(id, &B).unwrap();
+        near(&chances(&batch, id, vocab), &want_b);
+        // A sink that declines ends its answer the same way.
+        assert_eq!(generated(&mut batch, id, Some(2)).len(), 2);
+        // A rewind takes over a running answer.
+        let (request, sink, heard) = answer(None);
+        batch.live_set(id, &C).unwrap();
+        batch.live_generate(id, request, sink).unwrap();
+        batch.live_rewind(id, mark).unwrap();
+        assert!(ended(&heard));
+        batch.live_set(id, &B).unwrap();
+        assert_eq!(generated(&mut batch, id, None), ans_b);
+        batch.live_release(id, mark).unwrap();
+        assert!(batch.live_rewind(id, mark).is_err());
+        // Rows that share nothing start again from zero.
+        assert_eq!(batch.live_set(id, &D).unwrap(), 0);
+        near(&chances(&batch, id, vocab), &want_d);
+        assert_eq!(generated(&mut batch, id, None), ans_d);
+        // Closing frees the slot, and the old handle stays dead.
+        let other = batch.live_open();
+        assert!(other.is_ok(), "{:?}", other.err());
+        assert!(batch.live_open().is_err());
+        batch.live_close(id);
+        let again = batch.live_open().unwrap();
+        assert!(batch.live_set(id, &A).is_err() && batch.live_tokens(id).is_none());
+        batch.live_set(again, &A).unwrap();
+    }
+
+    fn recipes() -> [(Recipe, bool); 3] {
+        let mut dense = Recipe::default();
+        dense.shape.parse("kv:snap_floor_mib=0").unwrap();
+        let mut paged = dense.clone();
+        paged.share_kept(128);
+        [(dense.clone(), false), (dense, true), (paged, true)]
+    }
+
+    fn sweep(open: Open, vocab: u32) {
+        for (recipe, reuse) in recipes() {
+            check(open, vocab, (&recipe, reuse));
+        }
+    }
+
+    #[test]
+    fn dense_matches_fresh() {
+        let (g, w) = toy_decoder(2, 48, 31);
+        sweep(&|r| open_engine(&g, &w, 48, r, &super::host_settings()), 32);
+    }
+
+    #[test]
+    fn recurrent_matches_fresh() {
+        let mut c = qwen35::small();
+        (c.stack.max_seqs, c.stack.max_context) = (2, 48);
+        let g = qwen35::stepper(&c);
+        let w = super::weights(&g, &mut super::Noise(43));
+        sweep(&|r| open_engine(&g, &w, 48, r, &super::host_settings()), 64);
+    }
+}
