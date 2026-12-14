@@ -728,6 +728,34 @@ pub struct Model {
     pub recall: Option<Arc<dyn Recall>>,
 }
 
+impl Model {
+    /// Starts a model with no task handlers.
+    pub fn new(info: Info, tokens: Arc<dyn Tokens>) -> Self {
+        Self {
+            info,
+            tokens,
+            chat: None,
+            default_effort: None,
+            default_thinking_budget: None,
+            default_sampling: SamplingDefaults::default(),
+            generator: None,
+            embed: None,
+            image: None,
+            video: None,
+            score: None,
+            decide: None,
+            diarize: None,
+            speech: None,
+            stream_asr: None,
+            detect: None,
+            strict: false,
+            asks: None,
+            tune: None,
+            recall: None,
+        }
+    }
+}
+
 pub mod watch {
     //! A feed of a server's work, for a live view.
 
