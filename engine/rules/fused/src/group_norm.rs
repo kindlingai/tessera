@@ -707,23 +707,7 @@ fn match_site(tree: &Tree, at: T) -> Option<GnSite> {
     if pixels == 0 || groups == 0 || per == 0 || groups * per != width {
         return None;
     }
-    let mut fixed = 1usize;
-    let mut rt = None;
-    for &e in &p2_node.extents[..rank - 3] {
-        match e {
-            Extent::Fixed(v) => fixed = fixed.checked_mul(v)?,
-            Extent::Dim { .. } => {
-                if rt.is_some() {
-                    return None;
-                }
-                rt = Some(e);
-            }
-        }
-    }
-    let seqs = match rt {
-        Some(e) => e.times(fixed),
-        None => Extent::Fixed(fixed),
-    };
+    let seqs = crate::split_glu::leading_rows(&p2_node.extents[..rank - 3])?;
     if seqs.most().checked_mul(pixels)?.checked_mul(width)? != len {
         return None;
     }
