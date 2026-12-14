@@ -460,7 +460,11 @@ impl<'a> Batch<'a> {
     }
 
     fn init_kept(&mut self) {
-        let (slots, context) = (self.engine.slots, self.engine.context);
+        let (slots, mut context) = (self.engine.slots, self.engine.context);
+        // Bounded frames never exceed `c_max` rows.
+        if let Some(c) = self.engine.bounded_c_max() {
+            context = context.min(c);
+        }
         let kept = match &self.engine.lanes {
             Some(lanes) => Kept::paged(slots, context, lanes.pages(), lanes.page),
             None => Kept::new(slots, context),
@@ -527,8 +531,10 @@ impl<'a> Batch<'a> {
     /// Picks the next waiting request, coalescing shared cold prefixes.
     fn place_coalesced(&mut self) -> Option<(usize, ExactAdopt, usize)> {
         let (exact, st) = (self.exact_reuse(), self.engine.stateful());
+        // Compacting frames leave a live leader nothing to fork.
         let on = !self.waiting.is_empty()
             && self.engine.rank().is_none()
+            && self.engine.bounded_plan().is_none()
             && (exact || (!st && self.reuse_exact));
         for pregrow in [true, false] {
             let mut ls = Vec::new();
@@ -573,6 +579,8 @@ impl<'a> Batch<'a> {
             if skip > 0 {
                 self.engine.seed_ple(ad.slot, &tokens[..skip]);
             }
+            // Cursors, shadow pools and bias restart from the reused rows.
+            self.engine.rewind_bounded(ad.slot, skip);
             Ok(skip)
         })();
         if res.is_err() {
@@ -714,12 +722,16 @@ impl<'a> Batch<'a> {
 
     /// Gives each fed slot the pages its rows need.
     fn page(&mut self, rows: &[Row]) -> Result<(), Error> {
+        if self.kept.is_none() {
+            return Ok(());
+        }
+        let rows = self.frame_rows(rows);
         loop {
             let res = {
                 let Some(kept) = &mut self.kept else {
                     return Ok(());
                 };
-                self.engine.grow_kept(kept, rows)
+                self.engine.grow_kept(kept, &rows)
             };
             match res {
                 Ok(()) => return Ok(()),
