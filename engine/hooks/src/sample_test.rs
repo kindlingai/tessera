@@ -107,6 +107,10 @@ fn think_crosses_ranks() {
     assert!(p2.is_last && p2.need_gen && p2.scored() == 0 && p2.picks() == vec![3]);
     let p3 = crate::sample::PromptLpPlan::of(0, 1, 1, 0, 0);
     assert!(p3.is_last && !p3.need_gen && p3.pick_n == 0 && p3.picks().is_empty());
+    let p4 = crate::sample::PromptLpPlan::of(0, 9, 9, 0, 8);
+    assert!(
+        p4.is_last && !p4.need_gen && p4.pick_n > 0 && p4.scored() == 0 && p4.picks().is_empty()
+    );
 }
 
 /// Device picks off a normal logit take the host argmax.

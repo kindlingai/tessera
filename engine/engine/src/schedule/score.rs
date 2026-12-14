@@ -68,7 +68,7 @@ impl Batch<'_> {
             self.active[at].request.max_tokens,
             sent0,
         );
-        if plan.pick_n == 0 {
+        if plan.pick_n == 0 || (plan.is_last && !plan.need_gen && plan.scored() == 0) {
             let mut seq = self.active.swap_remove(at);
             (seq.sink)(Event::Done(Reason::Length));
             self.retire(seq);
