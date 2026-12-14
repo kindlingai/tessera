@@ -583,18 +583,19 @@ function runStages(ctx, stages, filters) {
   }
 }
 
-function regimeUnit(ctx, r, metrics) {
-  return ctx.drafted && r.target === "decode" && metrics && metrics.step_rate != null ? "step/s" : "tok/s";
+function regimeUnit(r, metrics) {
+  return r.target !== "prefill" && metrics && metrics.step_rate != null ? "step/s" : "tok/s";
 }
 
 function scorecard(ctx, before, after) {
   return ctx.regimes.map((r, i) => {
-    const a = scoreOf(before[i], r.target);
-    const b = scoreOf(after[i], r.target);
+    const useStep = regimeUnit(r, before[i]) === "step/s" && regimeUnit(r, after[i]) === "step/s";
+    const a = r.target === "prefill" ? before[i].prefill_tps : (useStep ? before[i].step_rate : before[i].decode_tps);
+    const b = r.target === "prefill" ? after[i].prefill_tps : (useStep ? after[i].step_rate : after[i].decode_tps);
     return {
       regime: r.label,
       rows: r.rows,
-      unit: regimeUnit(ctx, r, after[i] || before[i]),
+      unit: useStep ? "step/s" : "tok/s",
       before: a,
       after: b,
       gain_pct: a > 0 ? ((b - a) / a) * 100 : 0,
@@ -615,7 +616,7 @@ function sayCard(ctx, card) {
   host("say", "\nScorecard:\n");
   for (const c of card) {
     const sign = c.gain_pct >= 0 ? "+" : "";
-    host("say", `  ${c.regime} rows ${c.rows[0]}..${c.rows[1]}: ${c.before.toFixed(1)} -> ${c.after.toFixed(1)} tok/s (${sign}${c.gain_pct.toFixed(2)}%) spills ${c.spills_after}\n`);
+    host("say", `  ${c.regime} rows ${c.rows[0]}..${c.rows[1]}: ${c.before.toFixed(1)} -> ${c.after.toFixed(1)} ${c.unit} (${sign}${c.gain_pct.toFixed(2)}%) spills ${c.spills_after}\n`);
   }
   host("say", `${ctx.accepted.length} accepted of ${ctx.evaluated} measured\n`);
   for (const p of ctx.pending) {
@@ -652,7 +653,7 @@ export function run(config) {
   });
   emit(ctx, "phase", { name: "baseline", detail: "Measuring starting speeds" });
   let before = baselineScores(ctx);
-  ctx.drafted = drafted(before[ctx.at]);
+  ctx.drafted = before.some((m) => drafted(m));
   // A drafter needs real prompts, so measure the baseline again.
   if (ctx.drafted) before = baselineScores(ctx);
   if (ctx.drafted) note(ctx, "drafter active: decode varies about 6% between boots, so small decode gains are not proven");
@@ -672,7 +673,7 @@ export function run(config) {
   emit(ctx, "baseline", {
     drafted: ctx.drafted,
     regimes: ctx.regimes.map((r, i) => ({
-      unit: regimeUnit(ctx, r, before[i]),
+      unit: regimeUnit(r, before[i]),
       score: scoreOf(before[i], r.target),
       spills: before[i].spill_kernels,
     })),

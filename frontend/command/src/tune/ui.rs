@@ -124,10 +124,16 @@ impl Dashboard {
     }
 }
 
+fn tty_stdin() -> Stdio {
+    std::fs::File::open("/dev/tty")
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::inherit())
+}
+
 fn detect_size() -> (usize, usize) {
     if let Some((rows, cols)) = Command::new("stty")
         .arg("size")
-        .stdin(Stdio::inherit())
+        .stdin(tty_stdin())
         .stderr(Stdio::inherit())
         .output()
         .ok()
@@ -142,18 +148,20 @@ fn detect_size() -> (usize, usize) {
     {
         return (cols.clamp(42, 120), rows.clamp(14, 200));
     }
-    let cols = Command::new("tput")
-        .arg("cols")
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|c| c.clamp(42, 120))
-        .unwrap_or(88);
-    (cols, 40)
+    let tput = |cap: &str| {
+        Command::new("tput")
+            .arg(cap)
+            .stdin(tty_stdin())
+            .stderr(Stdio::inherit())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    };
+    let cols = tput("cols").map(|c| c.clamp(42, 120)).unwrap_or(88);
+    let rows = tput("lines").map(|r| r.clamp(14, 200)).unwrap_or(40);
+    (cols, rows)
 }
 
 /// Braille spinner frames for live trial feedback.
@@ -200,7 +208,7 @@ impl Palette {
     }
 }
 
-/// Renders one live executive dashboard frame bounded to `height` rows.
+/// Renders one live dashboard frame bounded to `height - 2` rows.
 pub(crate) fn render_live_bounded(
     ui: &TuneState,
     width: usize,
@@ -209,9 +217,9 @@ pub(crate) fn render_live_bounded(
     elapsed: Duration,
 ) -> String {
     let w = width.clamp(42, 120);
+    let max_rows = height.saturating_sub(2).max(8);
     let compact = w < 86;
     let p = Palette::of(color);
-    let mut out = String::new();
     let status = if ui.finished {
         if compact {
             format!("{}✓ DONE{}", p.g, p.r)
@@ -226,23 +234,57 @@ pub(crate) fn render_live_bounded(
     } else {
         format!("{}{} elapsed{}", p.d, fmt_elapsed(elapsed), p.r)
     };
+    let mut out = String::new();
     push_header(ui, &mut out, w - 2, p.c, &status, &right, p, compact);
 
-    let _ = writeln!(out, "\n {}SPEEDUP SO FAR{}", p.b, p.r);
+    let mut speed = String::new();
+    let _ = writeln!(speed, "\n {}SPEEDUP SO FAR{}", p.b, p.r);
     if ui.regimes.is_empty() {
-        let _ = writeln!(out, " {}Measuring baseline workloads...{}", p.d, p.r);
+        let _ = writeln!(speed, " {}Measuring baseline workloads...{}", p.d, p.r);
     } else {
         for r in &ui.regimes {
-            push_regime(&mut out, r, w, compact, p);
+            push_regime(&mut speed, r, w, compact, p);
+        }
+    }
+    let mut guards = String::new();
+    push_guards(&mut guards, ui, w, compact, p);
+    let mut pipeline = String::new();
+    push_pipeline(&mut pipeline, &ui.stages, w, compact, p);
+    let mut progress = String::new();
+    push_progress(ui, &mut progress, w, compact, elapsed, p);
+    let mut now = String::new();
+    push_now(ui, &mut now, w, compact, p);
+
+    let tail_rows = progress.lines().count() + now.lines().count();
+    let mut used = out.lines().count();
+    if used + speed.lines().count() + tail_rows <= max_rows {
+        out.push_str(&speed);
+        used = out.lines().count();
+        for section in [&guards, &pipeline] {
+            let add = section.lines().count();
+            if add > 0 && used + add + tail_rows <= max_rows {
+                out.push_str(section);
+                used += add;
+            }
+        }
+        out.push_str(&progress);
+        out.push_str(&now);
+    } else {
+        let mut mini = String::new();
+        push_regimes_dense(&mut mini, ui, w, p);
+        if used + mini.lines().count() + tail_rows <= max_rows {
+            out.push_str(&mini);
+            out.push_str(&progress);
+            out.push_str(&now);
+        } else if used + tail_rows <= max_rows {
+            out.push_str(&progress);
+            out.push_str(&now);
+        } else {
+            out.push_str(&progress);
         }
     }
 
-    push_guards(&mut out, ui, w, compact, p);
-    push_pipeline(&mut out, &ui.stages, w, compact, p);
-    push_progress(ui, &mut out, w, compact, elapsed, p);
-    push_now(ui, &mut out, w, compact, p);
-
-    let room = height.saturating_sub(out.lines().count() + 3);
+    let room = max_rows.saturating_sub(out.lines().count() + 2);
     if room > 0 {
         let _ = writeln!(out, "\n {}WINS LOCKED IN ({}){}", p.b, ui.wins.len(), p.r);
         if ui.wins.is_empty() {
@@ -259,7 +301,39 @@ pub(crate) fn render_live_bounded(
             push_wins(&mut out, &ui.wins[start..], w, compact, p);
         }
     }
+    cap_lines(&mut out, max_rows);
     out
+}
+
+fn push_regimes_dense(out: &mut String, ui: &TuneState, width: usize, p: Palette) {
+    if ui.regimes.is_empty() {
+        return;
+    }
+    let _ = writeln!(out);
+    for r in &ui.regimes {
+        let tag = r.tag();
+        let line = if r.baseline > 0.0 {
+            let gain = r.gain_pct();
+            let sign = if gain >= 0.0 { "+" } else { "" };
+            format!(
+                "{tag:<7} {:.1} -> {:.1} {} ({sign}{gain:.1}%)",
+                r.baseline,
+                r.current,
+                r.unit_str()
+            )
+        } else {
+            format!("{tag:<7} pending...")
+        };
+        let _ = writeln!(out, " {}{}{}", p.b, truncate(&line, width - 1), p.r);
+    }
+}
+
+fn cap_lines(out: &mut String, max_rows: usize) {
+    if out.lines().count() <= max_rows {
+        return;
+    }
+    let kept: Vec<&str> = out.lines().take(max_rows).collect();
+    *out = format!("{}\n", kept.join("\n"));
 }
 
 /// Renders the final executive summary card when tuning finishes.

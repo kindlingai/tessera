@@ -121,6 +121,19 @@ fn live_and_summary() {
             "overflow at {w}"
         );
     }
+    for (w, h) in [(80, 24), (42, 16), (88, 20)] {
+        let bounded =
+            super::ui::render_live_bounded(&ui.state, w, h, true, Duration::from_secs(258));
+        assert!(
+            bounded.lines().count() <= h - 2,
+            "height overflow at {w}x{h}: {}",
+            bounded.lines().count()
+        );
+        assert!(
+            bounded.lines().all(|l| visible_len(l) <= w),
+            "width overflow at {w}x{h}"
+        );
+    }
 
     let done = ui
         .apply_event(
