@@ -5,13 +5,6 @@
 
 #if defined(TESSERA_CUDA)
 
-#ifndef F512_MIN_BLOCKS
-#define F512_MIN_BLOCKS 1
-#endif
-#ifndef F512_FP8_MIN_BLOCKS
-#define F512_FP8_MIN_BLOCKS 1
-#endif
-
 #if defined(X_BF16) && defined(Y_BF16)
 #define F512_NAME(BASE) bf16xy_##BASE
 #elif defined(X_BF16)
@@ -569,6 +562,13 @@ extern "C" __global__ __launch_bounds__(F512_THREADS, MB) void F512_NAME(BASE)( 
                   page_shift, sink_mode};                                                     \
     f512_body<FMT, FP8>(args);                                                                \
 }
+
+#ifndef F512_MIN_BLOCKS
+#define F512_MIN_BLOCKS 1
+#endif
+#ifndef F512_FP8_MIN_BLOCKS
+#define F512_FP8_MIN_BLOCKS 1
+#endif
 
 F512_ENTRY(tessera_flash512_f32, 0u, false, F512_MIN_BLOCKS)
 F512_ENTRY(tessera_flash512_bf16, 1u, false, F512_MIN_BLOCKS)

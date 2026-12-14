@@ -1,16 +1,16 @@
 //! CUDA split-D tensor-core ragged flash prefill for D=512.
 
-use super::{LOCAL, io_match, page_shift, parse_span, plain_io};
+use super::gqa512::{WIDTH, attention_args, geometry, page_pool};
+use super::{LOCAL, io_match, plain_io};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::Order;
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, ByBackend, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape,
-    Source, Step, T, Term, Tree, load_key, plan_target,
+    ByBackend, Compute, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape,
+    Source, Step, T, Tree, load_key, plan_target,
 };
 
-const WIDTH: usize = 512;
 const BQ: usize = 32;
 const THREADS: usize = 256;
 const BF16_BK: usize = 16;
@@ -180,33 +180,8 @@ fn pf_load(k: &Flash512, len: usize) -> Option<Load> {
 }
 
 fn pf_launches(k: &Flash512, step: &Step) -> Vec<Launch> {
-    let table = step
-        .kept_for(k.kept, k.is_index)
-        .unwrap_or_else(|| step.read(3));
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.read(5),
-        table,
-        step.out(),
-        Arg::KeptHost(step.reads[1]),
-        Arg::KeptHost(step.reads[2]),
-        Arg::value(&k.scale),
-        Arg::size(k.rows),
-        Arg::size(k.keys),
-        Arg::count(k.context),
-        Arg::count(k.heads),
-        Arg::count(k.kv_heads),
-        Arg::count(k.window.0),
-        Arg::count(k.window.1),
-        Arg::count(page_shift(k.kept)),
-        Arg::count(k.sink_mode),
-    ];
     vec![Launch {
-        args,
+        args: attention_args!(k, step, k.sink_mode),
         shape: Shape::Grid {
             across: k.rows.most().div_ceil(BQ),
             down: k.heads,
@@ -216,24 +191,9 @@ fn pf_launches(k: &Flash512, step: &Step) -> Vec<Launch> {
 }
 
 fn f512_check(tree: &Tree, at: T, fallback: bool) -> Option<Result<Vec<Draft>, String>> {
+    let (a, span, most, kv_heads) = geometry(tree, at)?;
     let node = tree.node(at);
-    let Term::Op(Op::Attend(a)) = &node.term else {
-        return None;
-    };
-    if !a.ragged || a.picked || a.tree || a.rel_bias {
-        return None;
-    }
     let (q, k, v) = (node.args[0], node.args[1], node.args[2]);
-    let &[seqs, most, kv_heads, WIDTH] = &tree.node(k).shape[..] else {
-        return None;
-    };
-    if tree.node(v).shape.last() != Some(&WIDTH) {
-        return None;
-    }
-    let span = parse_span(tree, true, &node.args, seqs, most, Some(WIDTH), true)?;
-    if span.rows == 0 || kv_heads == 0 || !span.heads.is_multiple_of(kv_heads) {
-        return None;
-    }
     if tree.compute_at(at) != Compute::Bf16 {
         return Some(Err("flash512 requires bf16 compute".into()));
     }
@@ -269,15 +229,9 @@ fn f512_check(tree: &Tree, at: T, fallback: bool) -> Option<Result<Vec<Draft>, S
         }
         None => (q, 0),
     };
-    let is_index = match (&tree.node(k).term, &tree.node(v).term) {
-        (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
-            let (ks, vs) = (tree.is_sparse_kept(*ki), tree.is_sparse_kept(*vi));
-            if ks != vs {
-                return Some(Err("flash512 key and value use different page pools".into()));
-            }
-            !ks
-        }
-        _ => false,
+    let is_index = match page_pool(tree, k, v) {
+        Ok(index) => index,
+        Err(e) => return Some(Err(e)),
     };
     let (before, after) = a.mask.window(most);
     let window = (before.min(u32::MAX as usize), after.min(u32::MAX as usize));

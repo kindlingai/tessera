@@ -11,7 +11,7 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM, Pins};
 use tessera_lower::{Compute, Device, Settings, kept, lower};
 use tessera_rule_cases::testing::cuda::{cuda_runs, step_entry};
-use tessera_rule_cases::testing::{close, reverse_pages, run_step, test_platform};
+use tessera_rule_cases::testing::{close, has_step, reverse_pages, run_step, test_platform};
 use tessera_run::open;
 use tessera_testkit::Noise;
 use tessera_trace::Model;
@@ -108,6 +108,13 @@ fn flash512_selection_and_bounds() {
     chk("sm_80", fp, false, false, fb, "tessera_flash512_fp8_bf16");
     chk("sm_121", f3, false, false, m, "tessera_flash512_f32");
     chk("sm_121", n4, false, false, m, "tessera_flash512_nvfp4");
+    let biased = tessera_testkit::graphs::slot_bias_step([8, 2, 512], 512, 1.0, true);
+    let sizes = [(Seqs, 2), (Context, 512), (Rows, 64)];
+    for (chip, kv) in [("sm_121", bf), ("sm_80", fp)] {
+        let dev = mock_dev(chip, kv, true, false, false);
+        let p = lower(&biased, 0, &sizes, &dev).unwrap();
+        assert!(has_step(&p, "listed_attend"));
+    }
     let g = graph(1, 512, Mask::Causal, 0, false);
     for (r, ex) in [(8u64, false), (64, true)] {
         let dev = mock_dev("sm_121", bf, false, false, ex);
