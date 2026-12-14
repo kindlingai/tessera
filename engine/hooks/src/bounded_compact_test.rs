@@ -1,16 +1,10 @@
 //! Unit tests for fast merge exactness and parallel compaction parity.
 
 use crate::bounded_compact::{BoundedState, HeadPool, dot_f32, merge_head_loaded};
-use crate::bounded_io::encode_row;
-use crate::bounded_io_test::{CountBuf, lcg_vec};
-use crate::bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, GlobalKvLayer, RopeSpec};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::bounded_io_test::{CAP, fixture, lcg_vec, runner, same};
+use crate::bounded_kv::{BoundedKvConfig, BoundedKvMode, RopeSpec};
 use tessera_graph::{Pairs, Role};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
-use tessera_lower::{KeptInfo, Plan, Slot};
-use tessera_mem::Buffer;
-use tessera_run::{Held, Run};
 use tessera_testkit::max_abs_diff;
 
 #[test]
@@ -124,8 +118,7 @@ fn merge_head_exact() {
 
 #[test]
 fn parallel_serial_exact() {
-    let (n_layers, kh, hd, c_max) = (4usize, 4usize, 16usize, 256usize);
-    let width = kh * hd;
+    let c_max = CAP;
     let mk_rope = |width, turned, theta, pairs| RopeSpec {
         offset: 0,
         width,
@@ -149,89 +142,9 @@ fn parallel_serial_exact() {
         (BoundedKvMode::Merge, FP8_FORM, false, 0.0, None),
     ];
     for (mode, form, mapped, wp, gate) in cases {
-        let (elems, bytes) = (c_max * width, form.bytes(c_max * width));
-        let info = KeptInfo {
-            slots: 1,
-            context: c_max as u32,
-            width: width as u32,
-            interleaved: false,
-            page_rows: c_max as u32,
-            sparse: false,
-        };
-        let mut plan = Plan {
-            buffers: vec![bytes; n_layers * 2],
-            zones: vec![0; n_layers * 2],
-            kept_info: vec![info; n_layers * 2],
-            ..Plan::default()
-        };
-        let mut layers = Vec::with_capacity(n_layers);
-        for (li, &rope) in ropes.iter().enumerate() {
-            for off in 0..2 {
-                let id = (li * 2 + off) as u32;
-                let mut s = Slot::floats(id, elems);
-                s.form = form;
-                plan.kept.push((id, s));
-            }
-            layers.push(GlobalKvLayer {
-                k_kept: (li * 2) as u32,
-                v_kept: (li * 2 + 1) as u32,
-                kv_heads: kh,
-                k_head_dim: hd,
-                v_head_dim: hd,
-                bias_offset: li * kh,
-                rope: Some(rope),
-                readers: 1,
-            });
-        }
-        let fmt = form.dtype();
-        let rb = form.bytes(width);
-        let init: Vec<Vec<u8>> = (0..n_layers * 2)
-            .map(|bi| {
-                let fl = lcg_vec(100 + bi as u64 * 17, elems);
-                let mut out = vec![0u8; bytes];
-                for r in 0..c_max {
-                    encode_row(
-                        &fl[r * width..(r + 1) * width],
-                        fmt,
-                        &mut out[r * rb..(r + 1) * rb],
-                    );
-                }
-                out
-            })
-            .collect();
-        let mk_run = || -> Box<dyn Run> {
-            let mut r = tessera_run::testing::lockstep(plan.clone(), &tessera_run::testing::host())
-                .unwrap();
-            *r.held_mut() = Held::default();
-            let idx = AtomicUsize::new(0);
-            let zero = Arc::new(AtomicUsize::new(0));
-            r.held_mut()
-                .bind(&plan, |z, _, _| {
-                    let bi = idx.fetch_add(1, Ordering::Relaxed);
-                    Ok(Buffer::new(
-                        z,
-                        CountBuf {
-                            bytes: init[bi].clone(),
-                            mapped,
-                            dl: Arc::clone(&zero),
-                            ul: Arc::clone(&zero),
-                        },
-                    ))
-                })
-                .unwrap();
-            r
-        };
-        let mut cfg = BoundedKvConfig::default();
-        (cfg.mode, cfg.sinks, cfg.merged, cfg.window, cfg.slack) = (mode, 64, 64, 64, 64);
-        (cfg.weight_penalty, cfg.cos_norm_gate) = (wp, gate);
-        let bplan = BoundedKvPlan {
-            config: cfg,
-            layers,
-            total_bias_heads: n_layers * kh,
-            qsa_bypassed: 0,
-            uses_mrope: false,
-        };
-        let (mut r_ser, mut r_par) = (mk_run(), mk_run());
+        let (plan, mut bplan) = fixture(mode, form, c_max, 4, 16, &ropes);
+        (bplan.config.weight_penalty, bplan.config.cos_norm_gate) = (wp, gate);
+        let (mut r_ser, mut r_par) = (runner(&plan, mapped).0, runner(&plan, mapped).0);
         let (mut s_ser, mut s_par) = (
             BoundedState::new(bplan.clone(), 1),
             BoundedState::new(bplan, 1),
@@ -244,27 +157,10 @@ fn parallel_serial_exact() {
             s_par
                 .compact_slot_with(r_par.as_mut(), 0, usize::MAX)
                 .unwrap();
-            for &(_, slot) in &plan.kept {
-                assert_eq!(
-                    r_ser.held().bytes(slot).unwrap(),
-                    r_par.held().bytes(slot).unwrap()
-                );
-            }
-            assert_eq!(
-                s_ser
-                    .feed_port(Role::SlotBias, 1, 1, None)
-                    .unwrap()
-                    .floats()
-                    .unwrap(),
-                s_par
-                    .feed_port(Role::SlotBias, 1, 1, None)
-                    .unwrap()
-                    .floats()
-                    .unwrap(),
-            );
+            same(r_ser.as_ref(), r_par.as_ref(), &s_ser, &s_par);
         }
         if mode == BoundedKvMode::Merge && mapped && wp == 0.0 {
-            let mut zcfg = cfg;
+            let mut zcfg = s_ser.plan.config;
             zcfg.bias_scale = -0.1;
             assert!(zcfg.validate().is_err());
             zcfg.bias_scale = 0.0;

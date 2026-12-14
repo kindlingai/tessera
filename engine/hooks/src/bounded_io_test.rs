@@ -22,11 +22,11 @@ pub(super) fn lcg_vec(mut x: u64, len: usize) -> Vec<f32> {
         .collect()
 }
 
-pub(super) struct CountBuf {
-    pub(super) bytes: Vec<u8>,
-    pub(super) mapped: bool,
-    pub(super) dl: Arc<AtomicUsize>,
-    pub(super) ul: Arc<AtomicUsize>,
+struct CountBuf {
+    bytes: Vec<u8>,
+    mapped: bool,
+    dl: Arc<AtomicUsize>,
+    ul: Arc<AtomicUsize>,
 }
 
 impl Backing for CountBuf {
@@ -57,14 +57,124 @@ impl Backing for CountBuf {
     }
 }
 
+pub(super) const CAP: usize = 256;
+
+pub(super) fn fixture(
+    mode: BoundedKvMode,
+    form: &'static dyn Load,
+    page_rows: usize,
+    heads: usize,
+    dim: usize,
+    ropes: &[RopeSpec],
+) -> (Plan, BoundedKvPlan) {
+    let width = heads * dim;
+    let elems = CAP * width;
+    let n = ropes.len() * 2;
+    let info = KeptInfo {
+        slots: 1,
+        context: CAP as u32,
+        width: width as u32,
+        interleaved: false,
+        page_rows: page_rows as u32,
+        sparse: false,
+    };
+    let mut plan = Plan {
+        buffers: vec![form.bytes(elems); n],
+        zones: vec![0; n],
+        kept_info: vec![info; n],
+        ..Plan::default()
+    };
+    for id in 0..n as u32 {
+        let mut slot = Slot::floats(id, elems);
+        slot.form = form;
+        plan.kept.push((id, slot));
+    }
+    if page_rows < CAP {
+        let pages = CAP.div_ceil(page_rows);
+        let mut table = Slot::floats(n as u32, pages);
+        table.form = U32_FORM;
+        plan.table = Some(table);
+        plan.buffers.push(pages * 4);
+        plan.zones.push(0);
+    }
+    let mut layers = Vec::with_capacity(ropes.len());
+    for (i, &rope) in ropes.iter().enumerate() {
+        layers.push(GlobalKvLayer {
+            k_kept: (2 * i) as u32,
+            v_kept: (2 * i + 1) as u32,
+            kv_heads: heads,
+            k_head_dim: dim,
+            v_head_dim: dim,
+            bias_offset: i * heads,
+            rope: Some(rope),
+            readers: 1,
+        });
+    }
+    let config = BoundedKvConfig {
+        mode,
+        sinks: 64,
+        merged: 64,
+        window: 64,
+        slack: 64,
+        ..Default::default()
+    };
+    let bounded = BoundedKvPlan {
+        config,
+        layers,
+        total_bias_heads: ropes.len() * heads,
+        qsa_bypassed: 0,
+        uses_mrope: false,
+    };
+    (plan, bounded)
+}
+
+pub(super) fn runner(
+    plan: &Plan,
+    mapped: bool,
+) -> (Box<dyn Run>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let (dl, ul) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut r =
+        tessera_run::testing::lockstep(plan.clone(), &tessera_run::testing::host()).unwrap();
+    *r.held_mut() = Held::default();
+    let mut kept = plan.kept.iter().enumerate();
+    r.held_mut()
+        .bind(plan, |z, n, _| {
+            let mut bytes = vec![0u8; n];
+            let slot = kept.next();
+            if let Some((i, (_, s))) = slot {
+                let values = lcg_vec(100 + i as u64 * 17, CAP * plan.kept_info[i].width as usize);
+                encode_row(&values, s.form.dtype(), &mut bytes);
+            } else {
+                let pages = n / 4;
+                for (p, row) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *row = ((pages - 1 - p) as u32).to_le_bytes();
+                }
+            }
+            Ok(Buffer::new(
+                z,
+                CountBuf {
+                    bytes,
+                    mapped: mapped || slot.is_none(),
+                    dl: Arc::clone(&dl),
+                    ul: Arc::clone(&ul),
+                },
+            ))
+        })
+        .unwrap();
+    (r, dl, ul)
+}
+
+pub(super) fn same(a: &dyn Run, b: &dyn Run, sa: &BoundedState, sb: &BoundedState) {
+    for &(_, slot) in &a.plan().kept {
+        assert_eq!(a.held().bytes(slot).unwrap(), b.held().bytes(slot).unwrap());
+    }
+    let bias = |s: &BoundedState| s.feed_port(Role::SlotBias, 1, 1, None).unwrap();
+    assert_eq!(bias(sa).floats().unwrap(), bias(sb).floats().unwrap());
+}
+
 #[test]
 fn bulk_io_parity() {
-    let mk_slot = |b, len, form| {
-        let mut s = Slot::floats(b, len);
-        s.form = form;
-        s
-    };
-    let (c_max, width) = (256usize, 16usize);
+    let c_max = CAP;
     let rope = RopeSpec {
         offset: 0,
         width: 8,
@@ -82,93 +192,9 @@ fn bulk_io_parity() {
         (BoundedKvMode::Merge, F32_FORM, 16),
     ];
     for (mode, form, page_rows) in cases {
-        let (paged, pages) = (page_rows < c_max, c_max.div_ceil(page_rows));
-        let info = KeptInfo {
-            slots: 1,
-            context: c_max as u32,
-            width: width as u32,
-            interleaved: false,
-            page_rows: page_rows as u32,
-            sparse: false,
-        };
-        let (elems, bytes) = (c_max * width, form.bytes(c_max * width));
-        let mut plan = Plan {
-            buffers: vec![bytes, bytes],
-            zones: vec![0, 0],
-            kept: vec![(0, mk_slot(0, elems, form)), (1, mk_slot(1, elems, form))],
-            kept_info: vec![info, info],
-            table: paged.then(|| mk_slot(2, pages, U32_FORM)),
-            ..Plan::default()
-        };
-        if paged {
-            plan.buffers.push(pages * 4);
-            plan.zones.push(0);
-        }
-        let enc = |seed| {
-            let (fl, fmt, rb) = (lcg_vec(seed, elems), form.dtype(), form.bytes(width));
-            let mut out = vec![0u8; bytes];
-            for r in 0..c_max {
-                encode_row(
-                    &fl[r * width..(r + 1) * width],
-                    fmt,
-                    &mut out[r * rb..(r + 1) * rb],
-                );
-            }
-            out
-        };
-        let (init_k, init_v) = (enc(7), enc(13));
-        let tbl: Vec<u32> = (0..pages).map(|p| (pages - 1 - p) as u32).collect();
-        let build = |mapped: bool| -> (Box<dyn Run>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-            let (dl, ul) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-            let mut r = tessera_run::testing::lockstep(plan.clone(), &tessera_run::testing::host())
-                .unwrap();
-            *r.held_mut() = Held::default();
-            let idx = AtomicUsize::new(0);
-            r.held_mut()
-                .bind(&plan, |z, n, _| {
-                    let bi = idx.fetch_add(1, Ordering::Relaxed);
-                    let mut b = vec![0u8; n];
-                    if bi == 0 {
-                        b.copy_from_slice(&init_k);
-                    } else if bi == 1 {
-                        b.copy_from_slice(&init_v);
-                    } else {
-                        for (p, &v) in tbl.iter().enumerate() {
-                            b[p * 4..(p + 1) * 4].copy_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    Ok(Buffer::new(
-                        z,
-                        CountBuf {
-                            bytes: b,
-                            mapped: mapped || bi == 2,
-                            dl: Arc::clone(&dl),
-                            ul: Arc::clone(&ul),
-                        },
-                    ))
-                })
-                .unwrap();
-            (r, dl, ul)
-        };
-        let ((mut rm, _, _), (mut rb, dl, ul)) = (build(true), build(false));
-        let mut cfg = BoundedKvConfig::default();
-        (cfg.mode, cfg.sinks, cfg.merged, cfg.window, cfg.slack) = (mode, 64, 64, 64, 64);
-        let bplan = BoundedKvPlan {
-            config: cfg,
-            layers: vec![GlobalKvLayer {
-                k_kept: 0,
-                v_kept: 1,
-                kv_heads: 2,
-                k_head_dim: 8,
-                v_head_dim: 8,
-                bias_offset: 0,
-                rope: Some(rope),
-                readers: 1,
-            }],
-            total_bias_heads: 2,
-            qsa_bypassed: 0,
-            uses_mrope: false,
-        };
+        let paged = page_rows < c_max;
+        let (plan, bplan) = fixture(mode, form, page_rows, 2, 8, &[rope]);
+        let ((mut rm, _, _), (mut rb, dl, ul)) = (runner(&plan, true), runner(&plan, false));
         let (mut sm, mut sb) = (
             BoundedState::new(bplan.clone(), 1),
             BoundedState::new(bplan, 1),
@@ -190,20 +216,7 @@ fn bulk_io_parity() {
                 (dl.load(Ordering::Relaxed), ul.load(Ordering::Relaxed)),
                 want
             );
-            for ki in 0..2 {
-                let s = rm.plan().kept[ki].1;
-                assert_eq!(rm.held().bytes(s).unwrap(), rb.held().bytes(s).unwrap());
-            }
-            assert_eq!(
-                sm.feed_port(Role::SlotBias, 1, 1, None)
-                    .unwrap()
-                    .floats()
-                    .unwrap(),
-                sb.feed_port(Role::SlotBias, 1, 1, None)
-                    .unwrap()
-                    .floats()
-                    .unwrap(),
-            );
+            same(rm.as_ref(), rb.as_ref(), &sm, &sb);
         }
     }
 }
