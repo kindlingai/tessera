@@ -99,6 +99,7 @@ fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
         strict: false,
         asks: None,
         tune: None,
+        recall: None,
     }
 }
 

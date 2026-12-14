@@ -197,6 +197,7 @@ fn model(stub: Arc<Mock>) -> Model {
         strict: false,
         asks: None,
         tune: None,
+        recall: None,
     }
 }
 #[test]

@@ -256,6 +256,7 @@ impl<'a> Load<'a> {
             strict: self.options.strict,
             asks: self.asks.clone(),
             tune: None,
+            recall: None,
         };
         with(&mut model);
         let _ = self.slot.set(model);
