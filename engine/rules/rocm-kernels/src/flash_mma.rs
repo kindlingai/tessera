@@ -57,23 +57,11 @@ struct RocmFlashMma {
 }
 
 impl RocmFlashMma {
-    fn is_wide(&self) -> bool {
-        self.a.width == 512
-    }
-
     fn geometry(&self) -> (usize, usize, usize, usize) {
         match self.a.width {
             64 => (64, 32, 128, 16_384),
             128 => (64, 32, 128, 32_768),
             _ => (32, 16, 256, 57_344),
-        }
-    }
-
-    fn entry(&self) -> &'static str {
-        if self.is_wide() {
-            "tessera_rocm_flash_mma512"
-        } else {
-            "tessera_rocm_flash_mma"
         }
     }
 
@@ -99,7 +87,7 @@ impl RocmFlashMma {
         let text = cuda_prefixed(tessera_device::module_text(&MODULE), defs);
         Source::Fixed {
             text: ByBackend::from_fn(|_| text),
-            entry: self.entry(),
+            entry: "tessera_rocm_flash_mma",
         }
     }
 

@@ -280,16 +280,22 @@ struct Rf512Smem {
 
 }  // namespace
 
-#if RFLASH_D != 512
+#if RFLASH_D == 512
+#define RFLASH_THREADS RFLASH_T256
+#else
+#define RFLASH_THREADS RFLASH_T128
+#endif
 
-// BF16 WMMA whole-sequence attention for D=64 or D=128.
-extern "C" __global__ RFLASH_BOUNDS(RFLASH_T128) void tessera_rocm_flash_mma(
+// BF16 WMMA whole-sequence attention for D=64, 128, and split-D 512.
+extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
     const u16* q, const u16* k, const u16* v, mma::y_t* out, float scale, u32 queries, u32 keys,
     u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead) {
-    constexpr u32 D = RFLASH_D, BQ = 64u, BK = 32u, NT_K = 2u, DT = D / 16u;
-    alignas(16) __shared__ RfSmem<D, BK> sm;
+    constexpr u32 D = RFLASH_D;
     const u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     const u32 col16 = lane & 15u, half = lane >> 4u;
+#if RFLASH_D != 512
+    constexpr u32 BQ = 64u, BK = 32u, NT_K = 2u, DT = D / 16u;
+    alignas(16) __shared__ RfSmem<D, BK> sm;
     RfCtx<D, BQ, BK, 128u> ctx;
     if (!ctx.init(q, k, v, out, queries, keys, past, heads, kv_heads, back, ahead, tid)) return;
     ctx.stage_q(sm.s_q, tid);
@@ -349,18 +355,10 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_T128) void tessera_rocm_flash_mma(
         if (kb + 1u < ctx.kb_hi) prim::lds_barrier();
     }
     if (st.active) rf_store_out<DT>(ctx.oh + u64(st.my_row) * ctx.q_stride, o_acc, st.l_sum, half);
-}
-
 #else
-
-// Split-D BF16 WMMA whole-sequence attention for D=512.
-extern "C" __global__ RFLASH_BOUNDS(RFLASH_T256) void tessera_rocm_flash_mma512(
-    const u16* q, const u16* k, const u16* v, mma::y_t* out, float scale, u32 queries, u32 keys,
-    u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead) {
-    constexpr u32 D = 512u, BQ = 32u, BK = 16u, DT = 8u;
+    constexpr u32 BQ = 32u, BK = 16u, DT = 8u;
     alignas(16) __shared__ Rf512Smem sm;
-    const u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    const u32 rg = warp >> 2u, dw = warp & 3u, col16 = lane & 15u, half = lane >> 4u;
+    const u32 rg = warp >> 2u, dw = warp & 3u;
     RfCtx<D, BQ, BK, 256u> ctx;
     if (!ctx.init(q, k, v, out, queries, keys, past, heads, kv_heads, back, ahead, tid)) return;
     ctx.stage_q(sm.s_q, tid);
@@ -423,7 +421,7 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_T256) void tessera_rocm_flash_mma512(
         rf_store_out<DT>(
             ctx.oh + u64(st.my_row) * ctx.q_stride + u64(dw) * 128u, o_acc, st.l_sum, half);
     }
+#endif
 }
 
-#endif
 #endif
