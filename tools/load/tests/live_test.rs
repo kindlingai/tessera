@@ -370,7 +370,12 @@ fn reports_failures() {
     .unwrap();
     let turn = &report.profiles[0].runs[0].turns[0];
     assert_eq!(turn.error, Some("response_cancelled"));
-    assert_eq!(report.profiles[0].summary.bad_responses, 1);
+    assert!(turn.first_audio_ms.is_some() && turn.server.is_some());
+    let summary = &report.profiles[0].summary;
+    assert_eq!(summary.bad_responses, 1);
+    assert!(summary.first_audio_ms.is_none());
+    assert!(summary.server.is_empty());
+    assert_eq!(summary.wer.as_ref().unwrap().n, 1);
 
     let (addr, _) = serve(Behavior::Silent, 0);
     let report = run_pcm(
