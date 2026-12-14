@@ -53,10 +53,6 @@ pub fn rot_out(mode: u32) -> bool {
     (mode & EPI_ROT_OUT) != 0
 }
 
-pub fn col_scale(mode: u32) -> bool {
-    (mode & EPI_COL_SCALE) != 0
-}
-
 /// Whether ROCm reads a per-column operand as bf16.
 pub fn rocm_o_bf16(mode: u32) -> bool {
     per_col(mode) && bias_bf16(mode)
