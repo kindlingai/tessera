@@ -249,6 +249,20 @@ TESSERA_FN void rf_zero(rf_f32x8 arr[N]) {
     for (u32 i = 0u; i < N; i++) arr[i] = (rf_f32x8){0, 0, 0, 0, 0, 0, 0, 0};
 }
 
+template <u32 D, u32 BK, u32 DT>
+TESSERA_FN void rf_accum_v(
+    rf_f32x8 o_acc[DT], float alpha, bool do_scale, const u16 (&s_vt)[D][BK],
+    u32 dt_base, u32 nt, u32 lane, rf_bf16 pf) {
+#pragma unroll
+    for (u32 dt = 0u; dt < DT; dt++) {
+        if (do_scale) {
+#pragma unroll
+            for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
+        }
+        o_acc[dt] = prim::mma_bf16(o_acc[dt], rf_vf<D, BK>(s_vt, dt_base + dt, nt, lane), pf);
+    }
+}
+
 template <u32 DT>
 TESSERA_FN void rf_store_out(
     mma::y_t* op, const rf_f32x8 o_acc[DT], float l_sum, u32 half) {
@@ -342,14 +356,7 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
 #pragma unroll
         for (u32 nt = 0u; nt < NT_K; nt++) {
             rf_bf16 pf = rf_prob_frag(sc[nt], m_safe, st.sel0, st.sel1, rsum);
-#pragma unroll
-            for (u32 dt = 0u; dt < DT; dt++) {
-                if (nt == 0u) {
-#pragma unroll
-                    for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
-                }
-                o_acc[dt] = prim::mma_bf16(o_acc[dt], rf_vf<D, BK>(sm.s_vt, dt, nt, lane), pf);
-            }
+            rf_accum_v<D, BK, DT>(o_acc, alpha, nt == 0u, sm.s_vt, 0u, nt, lane, pf);
         }
         st.step_sum(alpha, rsum);
         if (kb + 1u < ctx.kb_hi) prim::lds_barrier();
@@ -408,13 +415,7 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
         ctx.stage_vt(sm.kv.s_vt, k0, kt, tid);
         prim::lds_barrier();
 
-#pragma unroll
-        for (u32 dt = 0u; dt < DT; dt++) {
-#pragma unroll
-            for (u32 e = 0u; e < 8u; e++) o_acc[dt][e] *= alpha;
-            o_acc[dt] = prim::mma_bf16(
-                o_acc[dt], rf_vf<D, BK>(sm.kv.s_vt, dw * DT + dt, 0u, lane), pf);
-        }
+        rf_accum_v<D, BK, DT>(o_acc, alpha, true, sm.kv.s_vt, dw * DT, 0u, lane, pf);
         if (kb + 1u < ctx.kb_hi) prim::lds_barrier();
     }
     if (st.active) {
