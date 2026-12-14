@@ -1,6 +1,6 @@
 //! ROCm BF16 WMMA whole-sequence attention for D=64, 128, and 512.
 
-use tessera_device::{Backend, cuda_prefixed, io_defs, needs, rocm_rule};
+use tessera_device::{Backend, cuda_prefixed, io_defs, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -8,9 +8,32 @@ use tessera_lower::{
     Tree, sites,
 };
 
-tessera_device::device_module!(
-    rocm_flash_text = Rocm("flash_mma.kernel", include_str!("flash_mma.cu"))
-);
+mod base {
+    use super::check_site;
+    use tessera_lower::{Draft, T, Tree};
+
+    tessera_registry::kernel_base! {
+        abstract {}
+        concrete {
+            t128: RFLASH_T128 = 128;
+            t256: RFLASH_T256 = 256;
+        }
+    }
+
+    pub fn check(tree: &Tree, at: T, _: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+        check_site(tree, at)
+    }
+
+    const fn required(_: &Port) -> &'static [&'static str] {
+        &["t128", "t256"]
+    }
+}
+
+tessera_lower::kernel_module! {
+    file = "flash_mma/flash_mma.cu",
+    base = base,
+    rule = "rocm_flash_mma",
+}
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -83,8 +106,17 @@ fn rf_needs(k: &RocmFlashMma) -> Needs {
 }
 
 fn rf_source(k: &RocmFlashMma) -> Source {
-    let defs = io_defs([("RFLASH_D", k.a.width)], false, k.y_bf16, false);
-    let text = cuda_prefixed(rocm_flash_text(), defs);
+    let defs = io_defs(
+        [
+            ("RFLASH_D", k.a.width),
+            ("RFLASH_T128", 128),
+            ("RFLASH_T256", 256),
+        ],
+        false,
+        k.y_bf16,
+        false,
+    );
+    let text = cuda_prefixed(tessera_device::module_text(&MODULE), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry: k.entry(),
@@ -139,7 +171,7 @@ fn rf_launches(k: &RocmFlashMma, step: &Step) -> Vec<Launch> {
 }
 
 /// Whole 16-bit sequences on ROCm WMMA tiles.
-fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+fn check_site(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let site = tree
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())?;
@@ -149,6 +181,7 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         || a.seqs == 0
         || a.heads == 0
         || a.queries > u32::MAX as usize
+        || a.keys.most() > u32::MAX as usize
         || a.seen() > u32::MAX as usize
         || a.seqs.checked_mul(a.heads).is_none_or(|g| g > 65_535)
     {
@@ -184,5 +217,3 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     );
     Some(Ok(vec![draft]))
 }
-
-rocm_rule!("rocm_flash_mma", check = check);

@@ -1,3 +1,5 @@
+// RDNA 3/3.5/4 Wave32 BF16 WMMA whole-sequence attention.
+
 #include <tessera/1/core>
 #include <tessera/1/mma>
 
@@ -5,11 +7,18 @@
 
 using namespace tessera;
 
+namespace {
+
 #ifndef RFLASH_D
 #define RFLASH_D 128
 #endif
-
-namespace {
+#ifndef RFLASH_T128
+#define RFLASH_T128 128u
+#endif
+#ifndef RFLASH_T256
+#define RFLASH_T256 256u
+#endif
+#define RFLASH_BOUNDS(NT) __launch_bounds__(NT)
 
 using rf_f32x8 = prim::wmma_f32;
 using rf_bf16 = prim::wmma_bf16;
@@ -213,7 +222,7 @@ struct Rf512Smem {
 #if RFLASH_D != 512
 
 // BF16 WMMA whole-sequence attention for D=64 or D=128.
-extern "C" __global__ __launch_bounds__(128) void tessera_rocm_flash_mma(
+extern "C" __global__ RFLASH_BOUNDS(RFLASH_T128) void tessera_rocm_flash_mma(
     const u16* q, const u16* k, const u16* v, mma::y_t* out, float scale, u32 queries, u32 keys,
     u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead) {
     constexpr u32 D = RFLASH_D, BQ = 64u, BK = 32u, NT_K = 2u, DT = D / 16u;
@@ -304,7 +313,7 @@ extern "C" __global__ __launch_bounds__(128) void tessera_rocm_flash_mma(
 #else
 
 // Split-D BF16 WMMA whole-sequence attention for D=512.
-extern "C" __global__ __launch_bounds__(256) void tessera_rocm_flash_mma512(
+extern "C" __global__ RFLASH_BOUNDS(RFLASH_T256) void tessera_rocm_flash_mma512(
     const u16* q, const u16* k, const u16* v, mma::y_t* out, float scale, u32 queries, u32 keys,
     u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead) {
     constexpr u32 D = 512u, BQ = 32u, BK = 16u, DT = 8u;
