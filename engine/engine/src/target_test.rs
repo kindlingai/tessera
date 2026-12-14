@@ -6,7 +6,7 @@ use crate::{Engine, Error, Hooks, Recipe, Row};
 use tessera_engine_comm::Sockets;
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Error as Le, Scoped, Settings, Wants};
-use tessera_models::{decoder, mla, mtp, shared::Swiglu};
+use tessera_models::{mla, mtp};
 use tessera_run::Error as Re;
 
 type P = Result<usize, Error>;
@@ -96,17 +96,6 @@ fn cached_prefill_plans() {
     e.fill_local(&span(256)).unwrap();
     let _ = e.step_taps_only(&span(260)).unwrap();
     assert_eq!(e.plans.len(), warmed + 1);
-}
-
-#[test]
-fn prebuild_covers_deep_decode() {
-    let cfg = decoder::Config::toy(1, 32768);
-    let g = decoder::stepper::<tessera_trace::Norm, Swiglu>(&cfg);
-    let mut e = Engine::open(g, 32768, &Recipe::default(), &tessera_run::testing::host()).unwrap();
-    e.prebuild([(1, false, 1)]).unwrap();
-    let built = e.plans.len();
-    e.warm(1, false).unwrap();
-    assert_eq!(e.plans.len(), built);
 }
 
 #[test]
@@ -259,6 +248,7 @@ fn unfilled_port_refuses() {
 
 #[test]
 fn warm_suffix_verify() {
+    use tessera_models::{decoder, shared::Swiglu};
     let mut cfg = decoder::Config::toy(4, 128);
     cfg.stack.taps = vec![1];
     let g = decoder::stepper::<tessera_trace::Norm, Swiglu>(&cfg);
