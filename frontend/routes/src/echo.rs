@@ -5,7 +5,7 @@ use crate::wire::{Refusal, bad};
 use crate::{Usage, take_meta};
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
-use tessera_tasks::api::{Finish, Step, StepLogprob, text_logprobs};
+use tessera_tasks::api::{Finish, Step, StepLogprob};
 
 /// Echo and prompt-logprob settings for one text completion.
 pub(crate) struct EchoPrompt {
@@ -177,11 +177,41 @@ pub(crate) fn parse_logprobs(
     Ok(Some(n as usize))
 }
 
+/// Formats one OpenAI chat `logprobs.content` entry.
+fn chat_logprob(entry: &StepLogprob) -> Value {
+    let top: Vec<Value> = entry
+        .top_logprobs
+        .iter()
+        .map(|t| json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes}))
+        .collect();
+    json!({
+        "token": entry.token,
+        "logprob": entry.logprob,
+        "bytes": entry.bytes,
+        "top_logprobs": top,
+    })
+}
+
+/// Formats OpenAI text-completion `logprobs` for `entries`.
+fn text_logprobs(entries: &[StepLogprob]) -> Value {
+    let tokens: Vec<&str> = entries.iter().map(|e| e.token.as_str()).collect();
+    let token_lps: Vec<f32> = entries.iter().map(|e| e.logprob).collect();
+    let top: Vec<Map<String, Value>> = entries
+        .iter()
+        .map(|e| {
+            (e.top_logprobs.iter())
+                .map(|t| (t.token.clone(), json!(t.logprob)))
+                .collect()
+        })
+        .collect();
+    json!({"tokens": tokens, "token_logprobs": token_lps, "top_logprobs": top})
+}
+
 /// Formats generated `entries` for chat or text completions.
 pub(crate) fn format_logprobs(kind: Kind, enabled: bool, entries: &[StepLogprob]) -> Value {
     match kind {
         _ if !enabled || entries.is_empty() => Value::Null,
-        Kind::Chat => json!({"content": entries.iter().map(StepLogprob::chat).collect::<Vec<_>>()}),
+        Kind::Chat => json!({"content": entries.iter().map(chat_logprob).collect::<Vec<_>>()}),
         Kind::Text => text_logprobs(entries),
     }
 }

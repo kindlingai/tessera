@@ -641,9 +641,9 @@ fn prompt_logprobs_survives_preempt() {
         &[12, 1, 6, 7, 10, 2, 3, 8, 5, 4],
         &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8],
     ];
-    let settings = Settings::default();
-    let want_toks = solo_wants(&g, &w, 32, &settings, &prompts);
-    let mut ref_eng = open_engine(&g, &w, 32, &Recipe::default(), &settings);
+    let s = Settings::default();
+    let want_toks = solo_wants(&g, &w, 32, &s, &prompts);
+    let mut ref_eng = open_engine(&g, &w, 32, &Recipe::default(), &s);
     let ref_lps = |eng: &mut Engine, p: &[u32]| -> Vec<f32> {
         let rows: Vec<Row> = p
             .iter()
@@ -655,33 +655,39 @@ fn prompt_logprobs_survives_preempt() {
             })
             .collect();
         let picks: Vec<u32> = (0..p.len() as u32).collect();
-        let (logits, vocab) = eng.logits_for(&rows, &picks).unwrap();
+        let (l, v) = eng.logits_for(&rows, &picks).unwrap();
         (0..p.len() - 1)
-            .map(|i| top_logprobs(&logits[i * vocab..(i + 1) * vocab], p[i + 1], 1).0)
+            .map(|i| top_logprobs(&l[i * v..(i + 1) * v], p[i + 1], 1).0)
             .collect()
     };
-    let want_lp0 = ref_lps(&mut ref_eng, prompts[0]);
-    let want_lp3 = ref_lps(&mut ref_eng, prompts[3]);
+    let (want_lp0, want_lp3) = (
+        ref_lps(&mut ref_eng, prompts[0]),
+        ref_lps(&mut ref_eng, prompts[3]),
+    );
     let recipe = Recipe {
         kept: &kept::PAGED16,
         kept_rows: Some(32),
         ..Recipe::default()
     };
-    let mut shared = open_engine(&g, &w, 32, &recipe, &settings);
+    let mut shared = open_engine(&g, &w, 32, &recipe, &s);
     let mut batch = Batch::new(&mut shared, Box::new(Fair));
+    batch.reuse();
     batch.budget(4);
-    let mut rxs = Vec::new();
-    for (idx, p) in prompts.iter().enumerate() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let req = Request {
-            tokens: p.to_vec(),
-            max_tokens: 3,
-            prompt_logprobs: (idx == 0 || idx == 3).then_some(1),
-            ..Request::default()
-        };
-        batch.submit(req, Box::new(move |e| tx.send(e).is_ok()));
-        rxs.push(rx);
-    }
+    let rxs: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let req = Request {
+                tokens: p.to_vec(),
+                max_tokens: if idx == 0 { 0 } else { 3 },
+                prompt_logprobs: (idx == 0 || idx == 3).then_some(1),
+                ..Request::default()
+            };
+            batch.submit(req, Box::new(move |e| tx.send(e).is_ok()));
+            rx
+        })
+        .collect();
     while batch.step().unwrap() {}
     for (idx, rx) in rxs.into_iter().enumerate() {
         let (mut toks, mut plps) = (Vec::new(), Vec::new());
@@ -692,17 +698,21 @@ fn prompt_logprobs_survives_preempt() {
                 _ => {}
             }
         }
-        assert_eq!(toks, want_toks[idx]);
-        let want_lp = match idx {
-            0 => Some(&want_lp0),
-            3 => Some(&want_lp3),
-            _ => None,
-        };
-        if let Some(want_lp) = want_lp {
-            assert_eq!(plps.len(), want_lp.len());
-            for (g, &w) in plps.iter().zip(want_lp) {
-                assert!((g.logprob - w).abs() < 1e-4, "got {} want {w}", g.logprob);
+        assert_eq!(
+            toks,
+            if idx == 0 {
+                &[][..]
+            } else {
+                &want_toks[idx][..]
             }
+        );
+        if let Some(want_lp) = [Some(&want_lp0), None, None, Some(&want_lp3)][idx] {
+            assert_eq!(plps.len(), want_lp.len());
+            assert!(
+                plps.iter()
+                    .zip(want_lp)
+                    .all(|(g, &w)| (g.logprob - w).abs() < 1e-4)
+            );
         }
     }
 }

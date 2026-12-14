@@ -186,36 +186,6 @@ pub struct StepLogprob {
     pub top_logprobs: Vec<TopLogprob>,
 }
 
-impl StepLogprob {
-    /// The OpenAI chat `logprobs.content` entry.
-    pub fn chat(&self) -> serde_json::Value {
-        let top: Vec<serde_json::Value> = (self.top_logprobs.iter())
-            .map(|t| serde_json::json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes}))
-            .collect();
-        serde_json::json!({
-            "token": self.token,
-            "logprob": self.logprob,
-            "bytes": self.bytes,
-            "top_logprobs": top,
-        })
-    }
-}
-
-/// OpenAI text-completion `logprobs` for `entries`.
-pub fn text_logprobs(entries: &[StepLogprob]) -> serde_json::Value {
-    let tokens: Vec<&str> = entries.iter().map(|e| e.token.as_str()).collect();
-    let token_lps: Vec<f32> = entries.iter().map(|e| e.logprob).collect();
-    let top: Vec<serde_json::Map<String, serde_json::Value>> = entries
-        .iter()
-        .map(|e| {
-            (e.top_logprobs.iter())
-                .map(|t| (t.token.clone(), serde_json::json!(t.logprob)))
-                .collect()
-        })
-        .collect();
-    serde_json::json!({"tokens": tokens, "token_logprobs": token_lps, "top_logprobs": top})
-}
-
 /// One step of an answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
