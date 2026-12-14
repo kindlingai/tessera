@@ -176,12 +176,12 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
         u64 blk_off = (u64(rt) * nblk + c0) * DTR_STRIDE;
         if (count == 2u || count == 4u) {
             for (u32 pair = 0u; pair < (count >> 1u); pair++) {
-                float t0[4], t1[4];
-                pf_rot(t0, vn, (pair == 0u) ? suh0 : suh2, col, valid, turned);
-                pf_rot(t1, vn, (pair == 0u) ? suh1 : suh3, col, valid, turned);
                 u32 base = buf << 1u;
-                pf_store_frag(sm[base], j, lane, valid, t0);
-                pf_store_frag(sm[base + 1u], j, lane, valid, t1);
+                float t[4];
+                pf_rot(t, vn, (pair == 0u) ? suh0 : suh2, col, valid, turned);
+                pf_store_frag(sm[base], j, lane, valid, t);
+                pf_rot(t, vn, (pair == 0u) ? suh1 : suh3, col, valid, turned);
+                pf_store_frag(sm[base + 1u], j, lane, valid, t);
                 prim::block_sync();
                 u32 s = tid >> 7u, idx = tid & 127u;
                 if (idx < NV4) {
