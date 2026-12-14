@@ -2,13 +2,16 @@
 
 #[cfg(test)]
 mod tune_test;
+#[cfg(feature = "tern")]
 pub(crate) mod ui;
-#[cfg(test)]
+#[cfg(all(test, feature = "tern"))]
 mod ui_test;
 
 use crate::source::{Origin, Source, Stop};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
+#[cfg(feature = "tern")]
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread::sleep;
@@ -60,6 +63,7 @@ pub(crate) struct Args {
     pub json: bool,
     pub verbose: bool,
     pub ui: bool,
+    pub tern: bool,
     pub extra: Map<String, Value>,
     pub serve: Vec<String>,
 }
@@ -89,6 +93,7 @@ impl Default for Args {
             json: false,
             verbose: false,
             ui: false,
+            tern: false,
             extra: Map::new(),
             serve: Vec::new(),
         }
@@ -314,11 +319,20 @@ impl Run<Option<Origin>> for Tune {
     fn run(self, origin: Option<Origin>, sink: &mut dyn Sink) -> Result<(), Error> {
         let mut args = self.into_args()?;
         let custom_script = args.script.is_some();
+        #[cfg(feature = "tern")]
+        let (tern_active, interactive_tty) = (
+            tessera_tern::sink().is_some(),
+            std::io::stderr().is_terminal() && std::io::stdout().is_terminal(),
+        );
+        #[cfg(not(feature = "tern"))]
+        let (tern_active, interactive_tty) = (false, false);
         args.ui = sink.passthrough()
             && !args.json
             && !args.verbose
             && !args.profile_only
-            && !custom_script;
+            && !custom_script
+            && (tern_active || interactive_tty);
+        args.tern = args.ui && tern_active;
         let (name, source) = load_source(args.script.as_deref())?;
         let guest = load_guest(args.guest.as_deref())?;
         let config = script_config(&args);
@@ -340,9 +354,15 @@ impl Run<Option<Origin>> for Tune {
             let boxed: Box<dyn Sink> = Box::new(SharedSink(buf.clone()));
             (Rc::new(RefCell::new(boxed)), Some(buf))
         };
-        let dashboard = args
-            .ui
-            .then(|| Rc::new(RefCell::new(ui::Dashboard::stdio())));
+        #[cfg(feature = "tern")]
+        let on_event: Option<EventSink> = if args.ui && !args.tern {
+            let mut dash = ui::Dashboard::stdio();
+            Some(Rc::new(RefCell::new(move |ev: &Value| dash.handle(ev))))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "tern"))]
+        let on_event: Option<EventSink> = None;
         let result = match &args.url {
             Some(url) => {
                 if !args.serve.is_empty() {
@@ -361,7 +381,7 @@ impl Run<Option<Origin>> for Tune {
                     backend,
                     &save,
                     driver_sink,
-                    dashboard,
+                    on_event,
                 )?
             }
             None => {
@@ -384,7 +404,7 @@ impl Run<Option<Origin>> for Tune {
                     backend,
                     &save,
                     driver_sink,
-                    dashboard,
+                    on_event,
                 )?
             }
         };
@@ -456,6 +476,7 @@ pub(crate) fn script_config(args: &Args) -> Value {
         "abba": args.abba,
         "json": args.json,
         "ui": args.ui,
+        "tern": args.tern,
         "output_path": args.output.as_ref().map(|p| p.display().to_string()),
         "args": args.extra,
     })
@@ -496,7 +517,13 @@ pub(crate) struct Save {
     pub base: Option<String>,
 }
 
-/// Runs `source` inside QuickJS and forwards live events to `dashboard`.
+/// Callback receiving structured live events from `search.js`.
+pub(crate) type EventHandler = RefCell<dyn FnMut(&Value)>;
+
+/// Shared handle to a live event callback.
+pub(crate) type EventSink = Rc<EventHandler>;
+
+/// Runs `source` inside QuickJS and forwards live events to `on_event`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive(
     guest: &Guest,
@@ -506,19 +533,18 @@ pub(crate) fn drive(
     backend: Rc<dyn Backend>,
     save: &Save,
     sink: Rc<RefCell<Box<dyn Sink>>>,
-    dashboard: Option<Rc<RefCell<ui::Dashboard>>>,
+    on_event: Option<EventSink>,
 ) -> Result<Value, Stop> {
     let save = save.clone();
     let host: Host = Rc::new(RefCell::new(move |call: &str, args: Value| {
         let mut sink = sink.borrow_mut();
-        let mut ui_ref = dashboard.as_ref().map(|d| d.borrow_mut());
         dispatch(
             call,
             args,
             backend.as_ref(),
             &save,
             &mut **sink,
-            ui_ref.as_deref_mut(),
+            on_event.as_deref(),
         )
     }));
     let limits = Limits {
@@ -538,7 +564,7 @@ fn dispatch(
     backend: &dyn Backend,
     save: &Save,
     sink: &mut dyn Sink,
-    dashboard: Option<&mut ui::Dashboard>,
+    on_event: Option<&EventHandler>,
 ) -> Result<Value, String> {
     match name {
         "schema" => backend.schema(),
@@ -581,12 +607,11 @@ fn dispatch(
             Ok(Value::Null)
         }
         "event" => {
-            #[cfg(feature = "tern")]
-            if dashboard.is_some() && tessera_tern::tune_event(&args) {
-                return Ok(Value::Null);
-            }
-            if let Some(ui) = dashboard {
-                ui.handle(&args);
+            if let Some(cb) = on_event {
+                (cb.borrow_mut())(&args);
+            } else {
+                #[cfg(feature = "tern")]
+                let _ = tessera_tern::tune_event(&args);
             }
             Ok(Value::Null)
         }

@@ -21,6 +21,7 @@ mod steps;
 #[cfg(test)]
 mod steps_test;
 mod tune;
+pub mod tune_state;
 #[cfg(test)]
 mod tune_test;
 mod ui;

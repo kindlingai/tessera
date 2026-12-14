@@ -3,10 +3,10 @@
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tessera_tasks::tune::state::{
-    GuardStats, PendingGate, Regime, Stage, StageState, TuneState, Win, fmt_elapsed,
+use tessera_tern::tune_state::{
+    PendingGate, Regime, Stage, StageState, TuneState, Win, fmt_elapsed,
 };
 
 /// Live executive dashboard state and terminal writer.
@@ -14,25 +14,33 @@ pub(crate) struct Dashboard {
     tty: bool,
     color: bool,
     width: usize,
+    height: usize,
     started: Instant,
     drawn_lines: usize,
     pub(crate) state: TuneState,
 }
 
 impl Dashboard {
-    /// Connects to stderr, adapting width to the active terminal.
+    /// Connects to stderr, adapting width and height to the terminal.
     pub(crate) fn stdio() -> Self {
         let tty = std::io::stderr().is_terminal();
-        let cols = if tty { detect_cols() } else { 88 };
-        Self::new(tty, tty, cols)
+        let (cols, rows) = if tty { detect_size() } else { (88, 40) };
+        Self::new_sized(tty, tty, cols, rows)
     }
 
     /// Creates a dashboard with explicit display settings.
+    #[cfg(test)]
     pub(crate) fn new(tty: bool, color: bool, width: usize) -> Self {
+        Self::new_sized(tty, color, width, 40)
+    }
+
+    /// Creates a dashboard with explicit width and height bounds.
+    pub(crate) fn new_sized(tty: bool, color: bool, width: usize, height: usize) -> Self {
         Self {
             tty,
             color,
             width: width.clamp(42, 120),
+            height: height.clamp(14, 200),
             started: Instant::now(),
             drawn_lines: 0,
             state: TuneState::default(),
@@ -44,6 +52,9 @@ impl Dashboard {
         let Some(kind) = ev.get("kind").and_then(Value::as_str) else {
             return;
         };
+        if kind == "init" {
+            self.started = Instant::now();
+        }
         let log_line = self.apply_event(kind, ev);
         if self.tty {
             if kind == "done" {
@@ -68,7 +79,13 @@ impl Dashboard {
     }
 
     fn flush_live_tty(&mut self) {
-        let frame = self.render_frame(self.width, self.color, self.started.elapsed());
+        let frame = render_live_bounded(
+            &self.state,
+            self.width,
+            self.height,
+            self.color,
+            self.started.elapsed(),
+        );
         let mut out = std::io::stderr().lock();
         if self.drawn_lines > 0 {
             let _ = write!(out, "\x1b[{}A\r\x1b[J", self.drawn_lines);
@@ -90,8 +107,9 @@ impl Dashboard {
     }
 
     /// Renders one live executive dashboard frame.
+    #[cfg(test)]
     pub(crate) fn render_frame(&self, width: usize, color: bool, elapsed: Duration) -> String {
-        render_live(&self.state, width, color, elapsed)
+        render_live_bounded(&self.state, width, self.height, color, elapsed)
     }
 
     /// Renders the final executive summary card with current elapsed time.
@@ -106,16 +124,36 @@ impl Dashboard {
     }
 }
 
-fn detect_cols() -> usize {
-    Command::new("tput")
+fn detect_size() -> (usize, usize) {
+    if let Some((rows, cols)) = Command::new("stty")
+        .arg("size")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| {
+            let mut it = s.split_whitespace();
+            let r = it.next()?.parse::<usize>().ok()?;
+            let c = it.next()?.parse::<usize>().ok()?;
+            Some((r, c))
+        })
+    {
+        return (cols.clamp(42, 120), rows.clamp(14, 200));
+    }
+    let cols = Command::new("tput")
         .arg("cols")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|c| c.clamp(42, 120))
-        .unwrap_or(88)
+        .unwrap_or(88);
+    (cols, 40)
 }
 
 /// Braille spinner frames for live trial feedback.
@@ -162,10 +200,16 @@ impl Palette {
     }
 }
 
-/// Renders one live executive dashboard frame.
-pub(crate) fn render_live(ui: &TuneState, width: usize, color: bool, elapsed: Duration) -> String {
+/// Renders one live executive dashboard frame bounded to `height` rows.
+pub(crate) fn render_live_bounded(
+    ui: &TuneState,
+    width: usize,
+    height: usize,
+    color: bool,
+    elapsed: Duration,
+) -> String {
     let w = width.clamp(42, 120);
-    let compact = w < 72;
+    let compact = w < 86;
     let p = Palette::of(color);
     let mut out = String::new();
     let status = if ui.finished {
@@ -193,23 +237,27 @@ pub(crate) fn render_live(ui: &TuneState, width: usize, color: bool, elapsed: Du
         }
     }
 
-    push_guards(&mut out, &ui.guards, w, compact, p);
+    push_guards(&mut out, ui, w, compact, p);
     push_pipeline(&mut out, &ui.stages, w, compact, p);
     push_progress(ui, &mut out, w, compact, elapsed, p);
     push_now(ui, &mut out, w, compact, p);
 
-    let _ = writeln!(out, "\n {}WINS LOCKED IN ({}){}", p.b, ui.wins.len(), p.r);
-    if ui.wins.is_empty() {
-        let _ = writeln!(
-            out,
-            " {}{}{}",
-            p.d,
-            truncate("Searching for verified speedups above +0.5%...", w - 1),
-            p.r
-        );
-    } else {
-        let start = ui.wins.len().saturating_sub(5);
-        push_wins(&mut out, &ui.wins[start..], w, compact, p);
+    let room = height.saturating_sub(out.lines().count() + 3);
+    if room > 0 {
+        let _ = writeln!(out, "\n {}WINS LOCKED IN ({}){}", p.b, ui.wins.len(), p.r);
+        if ui.wins.is_empty() {
+            let _ = writeln!(
+                out,
+                " {}{}{}",
+                p.d,
+                truncate("Searching for verified speedups above +0.5%...", w - 1),
+                p.r
+            );
+        } else {
+            let max_wins = room.min(5);
+            let start = ui.wins.len().saturating_sub(max_wins);
+            push_wins(&mut out, &ui.wins[start..], w, compact, p);
+        }
     }
     out
 }
@@ -217,7 +265,7 @@ pub(crate) fn render_live(ui: &TuneState, width: usize, color: bool, elapsed: Du
 /// Renders the final executive summary card when tuning finishes.
 pub(crate) fn render_done(ui: &TuneState, width: usize, color: bool, elapsed: Duration) -> String {
     let w = width.clamp(42, 120);
-    let compact = w < 72;
+    let compact = w < 86;
     let p = Palette::of(color);
     let mut out = String::new();
     let status = if compact {
@@ -250,7 +298,7 @@ pub(crate) fn render_done(ui: &TuneState, width: usize, color: bool, elapsed: Du
     for r in &ui.regimes {
         push_regime(&mut out, r, w, compact, p);
     }
-    push_guards(&mut out, &ui.guards, w, compact, p);
+    push_guards(&mut out, ui, w, compact, p);
 
     if ui.wins.is_empty() {
         let msg = format!(
@@ -402,18 +450,23 @@ fn push_regime(out: &mut String, r: &Regime, width: usize, compact: bool, p: Pal
         );
         let _ = writeln!(
             out,
-            "   {}{:.1} -> {:.1} tok/s{} · {spills}",
-            p.d, r.baseline, r.current, p.r
+            "   {}{:.1} -> {:.1} {}{} · {spills}",
+            p.d,
+            r.baseline,
+            r.current,
+            r.unit_str(),
+            p.r
         );
         return;
     }
     let bar = render_bar(frac, 12, tone, p);
     let _ = writeln!(
         out,
-        " {:<26} {:>7.1} -> {:>7.1} tok/s  {bar} {tone}{sign}{:>5.1}%{}  {spills}",
+        " {:<26} {:>7.1} -> {:>7.1} {:<6} {bar} {tone}{sign}{:>5.1}%{}  {spills}",
         truncate(&r.title, 26),
         r.baseline,
         r.current,
+        r.unit_str(),
         gain,
         p.r
     );
@@ -429,14 +482,17 @@ fn compact_regime_title(r: &Regime) -> String {
     }
 }
 
-fn push_guards(out: &mut String, g: &GuardStats, width: usize, compact: bool, p: Palette) {
+fn push_guards(out: &mut String, ui: &TuneState, width: usize, compact: bool, p: Palette) {
+    let g = &ui.guards;
     let parity = match g.parity_enabled {
         Some(true) if compact => format!("{}✓ Exact Parity{}", p.g, p.r),
         Some(true) => format!("{}✓ Exact Output Parity{}", p.g, p.r),
         Some(false) => format!("{}○ Parity Guard Off{}", p.y, p.r),
         None => format!("{}· Parity Pending{}", p.d, p.r),
     };
-    let spills = if compact {
+    let spills = if !ui.baseline_ready {
+        format!("{}· Spill Guard Pending{}", p.d, p.r)
+    } else if compact {
         format!("{}✓ 0 New Spills{}", p.g, p.r)
     } else {
         format!("{}✓ Zero New Spills{}", p.g, p.r)
@@ -564,7 +620,7 @@ fn push_progress(
             ui.wins.len(),
             p.r
         );
-        if let Some(eta) = pace_eta(ui, elapsed) {
+        if let Some(eta) = ui.eta_summary(elapsed) {
             let _ = writeln!(out, " {}{eta}{}", p.d, p.r);
         }
         return;
@@ -580,20 +636,6 @@ fn push_progress(
         truncate(&pace, width.saturating_sub(33)),
         p.r
     );
-}
-
-fn pace_eta(ui: &TuneState, elapsed: Duration) -> Option<String> {
-    if ui.evaluated == 0 {
-        return None;
-    }
-    let per = elapsed.as_secs_f64() / ui.evaluated as f64;
-    if let Some(max) = ui.max_trials
-        && max > ui.evaluated
-    {
-        let rem = Duration::from_secs_f64(per * (max - ui.evaluated) as f64);
-        return Some(format!("{per:.1}s/trial · ETA ~{}", fmt_elapsed(rem)));
-    }
-    Some(format!("{per:.1}s/trial"))
 }
 
 fn push_now(ui: &TuneState, out: &mut String, width: usize, compact: bool, p: Palette) {
@@ -712,28 +754,23 @@ fn push_footer(ui: &TuneState, out: &mut String, width: usize, compact: bool, p:
             " {}NEXT{}    Gate precision/KV ({}--verbose{})",
             p.d, p.r, p.c, p.r
         );
-        return;
-    }
-    let _ = write!(out, "\n {}RECIPE{}", p.b, p.r);
-    if let Some(path) = &ui.final_saved {
-        let shown = truncate(path, width.saturating_sub(34));
-        let _ = writeln!(out, "  {}✓ Saved finished recipe to {shown}{}", p.g, p.r);
     } else {
+        let _ = write!(out, "\n {}RECIPE{}", p.b, p.r);
+        if let Some(path) = &ui.final_saved {
+            let shown = truncate(path, width.saturating_sub(34));
+            let _ = writeln!(out, "  {}✓ Saved finished recipe to {shown}{}", p.g, p.r);
+        } else {
+            let _ = writeln!(
+                out,
+                "  {}Preview run (pass --output recipe.toml to save to disk){}",
+                p.d, p.r
+            );
+        }
         let _ = writeln!(
             out,
-            "  {}Preview run (pass --output recipe.toml to save to disk){}",
-            p.d, p.r
+            " {}NEXT{}    Gate weight precision & KV separately. Pass {}--verbose{} for raw tables.",
+            p.d, p.r, p.c, p.r
         );
-    }
-    let _ = writeln!(
-        out,
-        " {}NEXT{}    Gate weight precision & KV separately. Pass {}--verbose{} for raw tables.",
-        p.d, p.r, p.c, p.r
-    );
-    if ui.final_saved.is_none()
-        && let Some(text) = &ui.saved_text
-    {
-        let _ = writeln!(out, "\n {}OVERLAY{}\n{}", p.b, p.r, text.trim());
     }
 }
 

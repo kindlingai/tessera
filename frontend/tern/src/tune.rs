@@ -1,17 +1,18 @@
 //! Live executive Tern block for `tesserax tune`.
 
 use crate::board::uptime;
+use crate::tune_state::{StageState, TuneState};
 use serde_json::Value;
 use std::time::Duration;
 use tern_sdk::spans;
 use tern_sdk::ui::{self, Column, Node, StatItem, TableRow, TextAlign, TextCell, Token, Tone};
-use tessera_tasks::tune::state::{StageState, TuneState};
 
 /// Live autotune transcript block updated by `search.js` events.
 #[derive(Debug)]
 pub(crate) struct Tune {
     started: Duration,
     ended: Option<Duration>,
+    aborted: bool,
     state: TuneState,
 }
 
@@ -21,13 +22,22 @@ impl Tune {
         Self {
             started: now,
             ended: None,
+            aborted: false,
             state: TuneState::default(),
         }
     }
 
     /// Whether the block still ticks elapsed time.
     pub(crate) fn is_live(&self) -> bool {
-        !self.state.finished
+        !self.state.finished && !self.aborted
+    }
+
+    /// Settles an unfinished tune block when the command stops early.
+    pub(crate) fn halt(&mut self, now: Duration) {
+        if !self.state.finished && !self.aborted {
+            self.aborted = true;
+            self.ended = Some(now);
+        }
     }
 
     /// Current completion percent for Tern pane status.
@@ -44,6 +54,7 @@ impl Tune {
         if kind == "init" {
             self.started = now;
             self.ended = None;
+            self.aborted = false;
         }
         let _ = self.state.apply_event(kind, ev);
         if kind == "done" {
@@ -59,7 +70,7 @@ impl Tune {
             col = col.child(self.stats_view());
         }
         col = col.child(self.guards_view());
-        if !self.state.finished {
+        if self.is_live() {
             col = col.child(self.live_card(elapsed));
         }
         if !self.state.wins.is_empty() {
@@ -115,6 +126,8 @@ impl Tune {
         }
         let badge = if s.finished {
             ui::badge("Complete").tone(Tone::Success)
+        } else if self.aborted {
+            ui::badge("Stopped").tone(Tone::Warning)
         } else {
             ui::badge("Tuning").tone(Tone::Pending)
         };
@@ -140,7 +153,8 @@ impl Tune {
                     "{:.1} -> {:.1} ({sign}{gain:.1}%) · {} spills",
                     r.baseline, r.current, r.spills
                 );
-                let mut item = StatItem::new(&r.title, format!("{:.1} tok/s", r.current)).sub(sub);
+                let mut item =
+                    StatItem::new(&r.title, format!("{:.1} {}", r.current, r.unit_str())).sub(sub);
                 if gain >= 0.5 {
                     item = item.tone(Tone::Success);
                 } else if gain <= -0.5 {
@@ -159,7 +173,11 @@ impl Tune {
             Some(false) => ui::badge("Parity Guard Off").tone(Tone::Warning),
             None => ui::badge("Parity Pending").tone(Tone::Pending),
         };
-        let spills = ui::badge("✓ Zero New Spills").tone(Tone::Success);
+        let spills = if self.state.baseline_ready {
+            ui::badge("✓ Zero New Spills").tone(Tone::Success)
+        } else {
+            ui::badge("Spill Guard Pending").tone(Tone::Pending)
+        };
         let blocked = g.total_blocks();
         let mut row = ui::row().align("center").child(parity).child(spills);
         if blocked > 0 {

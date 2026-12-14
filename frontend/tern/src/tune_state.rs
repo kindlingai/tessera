@@ -9,12 +9,22 @@ pub struct Regime {
     pub title: String,
     pub target: String,
     pub streams: usize,
+    /// Throughput unit label (`tok/s` or `step/s` under a drafter).
+    pub unit: String,
     pub baseline: f64,
     pub current: f64,
     pub spills: usize,
 }
 
 impl Regime {
+    /// Display unit, defaulting to `tok/s`.
+    pub fn unit_str(&self) -> &str {
+        if self.unit.is_empty() {
+            "tok/s"
+        } else {
+            &self.unit
+        }
+    }
     /// Percentage speedup over baseline throughput.
     pub fn gain_pct(&self) -> f64 {
         if self.baseline > 0.0 && self.baseline.is_finite() && self.current.is_finite() {
@@ -103,6 +113,7 @@ pub struct TuneState {
     pub wins: Vec<Win>,
     pub pending: Vec<PendingGate>,
     pub guards: GuardStats,
+    pub baseline_ready: bool,
     pub finished: bool,
     pub final_saved: Option<String>,
     pub saved_text: Option<String>,
@@ -173,28 +184,37 @@ impl TuneState {
 
     fn on_baseline(&mut self, ev: &Value) -> Option<String> {
         self.drafted = ev.get("drafted").and_then(Value::as_bool).unwrap_or(false);
-        self.set_stage("baseline", StageState::Done);
+        self.baseline_ready = true;
+        self.set_stage_at(Some(0), "baseline", StageState::Done);
         if let Some(arr) = ev.get("regimes").and_then(Value::as_array) {
             for (i, item) in arr.iter().enumerate() {
                 if let Some(r) = self.regimes.get_mut(i) {
                     r.baseline = f64_field(item, "score");
                     r.current = r.baseline;
                     r.spills = u64_field(item, "spills") as usize;
+                    let unit = str_field(item, "unit");
+                    if !unit.is_empty() {
+                        r.unit = unit;
+                    }
                 }
             }
         }
         let parts: Vec<String> = self
             .regimes
             .iter()
-            .map(|r| format!("{} {:.1} tok/s", r.title, r.baseline))
+            .map(|r| format!("{} {:.1} {}", r.title, r.baseline, r.unit_str()))
             .collect();
         Some(format!("[baseline] {}", parts.join(" | ")))
     }
 
     fn on_stage_start(&mut self, ev: &Value) -> Option<String> {
         let stage = str_field(ev, "stage");
+        let slot = ev
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|i| i as usize + 1);
         self.active_regime = u64_field(ev, "regime_index") as usize;
-        self.set_stage(&stage, StageState::Active);
+        self.set_stage_at(slot, &stage, StageState::Active);
         let title = friendly_stage(&stage);
         self.now_action = format!("Starting {title}");
         self.now_detail.clear();
@@ -203,7 +223,11 @@ impl TuneState {
 
     fn on_stage_done(&mut self, ev: &Value) -> Option<String> {
         let stage = str_field(ev, "stage");
-        self.set_stage(&stage, StageState::Done);
+        let slot = ev
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|i| i as usize + 1);
+        self.set_stage_at(slot, &stage, StageState::Done);
         let title = friendly_stage(&stage);
         Some(format!(
             "[stage done] {title}: {} win(s) from {} tested ({} skipped)",
@@ -276,17 +300,17 @@ impl TuneState {
             _ => {}
         }
 
-        if let Some(scores) = ev.get("scores").and_then(Value::as_array) {
-            for (i, s) in scores.iter().enumerate() {
-                if let (Some(v), Some(r)) = (s.as_f64(), self.regimes.get_mut(i))
-                    && v > 0.0
-                {
-                    r.current = v;
+        if status == "accepted" {
+            if let Some(scores) = ev.get("scores").and_then(Value::as_array) {
+                for (i, s) in scores.iter().enumerate() {
+                    if let (Some(v), Some(r)) = (s.as_f64(), self.regimes.get_mut(i))
+                        && v > 0.0
+                        && v.is_finite()
+                    {
+                        r.current = v;
+                    }
                 }
             }
-        }
-
-        if status == "accepted" {
             let tag = self
                 .regimes
                 .get(idx)
@@ -306,7 +330,9 @@ impl TuneState {
 
     fn on_done(&mut self, ev: &Value) -> Option<String> {
         self.finished = true;
-        self.set_stage("final", StageState::Done);
+        self.baseline_ready = true;
+        let last = self.stages.len().checked_sub(1);
+        self.set_stage_at(last, "final", StageState::Done);
         self.evaluated = u64_field(ev, "evaluated") as usize;
         self.skipped = u64_field(ev, "skipped") as usize;
         self.final_saved = ev.get("saved").and_then(Value::as_str).map(String::from);
@@ -321,6 +347,10 @@ impl TuneState {
                     r.baseline = f64_field(row, "before");
                     r.current = f64_field(row, "after");
                     r.spills = u64_field(row, "spills_after") as usize;
+                    let unit = str_field(row, "unit");
+                    if !unit.is_empty() {
+                        r.unit = unit;
+                    }
                 }
             }
         }
@@ -328,8 +358,17 @@ impl TuneState {
     }
 
     fn set_stage(&mut self, key: &str, state: StageState) {
-        for s in &mut self.stages {
-            if s.key == key {
+        self.set_stage_at(None, key, state);
+    }
+
+    fn set_stage_at(&mut self, slot: Option<usize>, key: &str, state: StageState) {
+        let len = self.stages.len();
+        for (i, s) in self.stages.iter_mut().enumerate() {
+            let hit = match slot {
+                Some(idx) if idx < len => i == idx,
+                _ => s.key == key,
+            };
+            if hit {
                 s.state = state.clone();
             } else if state == StageState::Active && s.state == StageState::Active {
                 s.state = StageState::Done;
@@ -365,6 +404,21 @@ impl TuneState {
         (f, format!("{:>3.0}%", f * 100.0))
     }
 
+    /// Formats per-trial pace and estimated remaining time.
+    pub fn eta_summary(&self, elapsed: Duration) -> Option<String> {
+        if self.evaluated == 0 {
+            return None;
+        }
+        let per = elapsed.as_secs_f64() / self.evaluated as f64;
+        if let Some(max) = self.max_trials
+            && max > self.evaluated
+        {
+            let rem = Duration::from_secs_f64(per * (max - self.evaluated) as f64);
+            return Some(format!("{per:.1}s/trial · ETA ~{}", fmt_elapsed(rem)));
+        }
+        Some(format!("{per:.1}s/trial"))
+    }
+
     /// Formats trial counts, pace, and estimated remaining time.
     pub fn pace_summary(&self, elapsed: Duration) -> String {
         let mut bits = vec![
@@ -372,15 +426,8 @@ impl TuneState {
             format!("{} skipped", self.skipped),
             format!("{} wins", self.wins.len()),
         ];
-        if self.evaluated > 0 {
-            let per = elapsed.as_secs_f64() / self.evaluated as f64;
-            bits.push(format!("{per:.1}s/trial"));
-            if let Some(max) = self.max_trials
-                && max > self.evaluated
-            {
-                let rem = Duration::from_secs_f64(per * (max - self.evaluated) as f64);
-                bits.push(format!("ETA ~{}", fmt_elapsed(rem)));
-            }
+        if let Some(eta) = self.eta_summary(elapsed) {
+            bits.push(eta);
         }
         bits.join(" · ")
     }
@@ -482,6 +529,7 @@ fn parse_regimes(val: Option<&Value>) -> Vec<Regime> {
                 title: friendly_regime(&target, streams, prompt_tokens),
                 target,
                 streams,
+                unit: "tok/s".into(),
                 baseline: 0.0,
                 current: 0.0,
                 spills: 0,

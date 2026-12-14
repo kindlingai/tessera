@@ -138,7 +138,9 @@ impl State {
     /// Updates the tune block, starting a fresh one on `init`.
     pub(crate) fn tune(&mut self, event: &serde_json::Value, now: Duration) {
         let is_init = event.get("kind").and_then(serde_json::Value::as_str) == Some("init");
-        if !is_init {
+        if is_init {
+            self.halt_live_tune(now);
+        } else {
             for entry in self.entries.iter_mut().rev() {
                 if let Block::Tune(tune) = &mut entry.block {
                     entry.built = None;
@@ -149,6 +151,18 @@ impl State {
         let mut tune = Box::new(Tune::new(now));
         tune.apply(event, now);
         self.push(Block::Tune(tune), now);
+    }
+
+    /// Marks any unfinished tune blocks stopped at `now`.
+    fn halt_live_tune(&mut self, now: Duration) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Block::Tune(tune) = &mut entry.block
+                && tune.is_live()
+            {
+                tune.halt(now);
+                entry.built = None;
+            }
+        }
     }
 
     /// Whether an active autotune block needs per-second clock ticks.
@@ -434,12 +448,13 @@ impl State {
         self.push(Block::Note(format!("chat ended: {turns}")), now);
     }
 
-    /// The command returned: settles the steps.
+    /// The command returned: settles open steps and tune blocks.
     pub(crate) fn finish(&mut self, now: Duration) {
         self.seal();
         if let Some(Block::Steps(steps)) = self.last() {
             steps.settle(now);
         }
+        self.halt_live_tune(now);
         self.done = true;
     }
 

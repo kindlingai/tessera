@@ -1,6 +1,5 @@
 //! Pure explain, schema and recipe-merge helpers for `Tune`.
 
-pub mod state;
 #[cfg(test)]
 mod tune_test;
 

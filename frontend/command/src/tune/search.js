@@ -247,11 +247,11 @@ function trial(ctx, label, value, cand, opts) {
     applied = send(ctx, cand);
   } catch (e) {
     send(ctx, ctx.best);
-    emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "refused", reason: e.message });
+    emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "refused", evaluated: ctx.evaluated, skipped: ctx.skipped });
     return record(ctx, Object.assign(base, { status: "refused", error: e.message }));
   }
   if (applied.error) {
-    emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "error", reason: applied.error });
+    emit(ctx, "trial", { stage: opts.stage, regime_index: ctx.at, knob: label, value, status: "error", evaluated: ctx.evaluated, skipped: ctx.skipped });
     return record(ctx, Object.assign(base, { status: "error", error: applied.error }));
   }
   return gate(ctx, base, cand, explained, opts);
@@ -264,18 +264,13 @@ function gate(ctx, base, cand, explained, opts) {
   const rec = (status, score, refScore, reason) => {
     const out = Object.assign(trialRecord(base.knob, base.value, status, score, refScore, b1), { stage: base.stage });
     emit(ctx, "trial", {
-      stage: base.stage,
       regime_index: ctx.at,
       knob: base.knob,
       value: base.value,
       status,
-      score,
-      ref_score: refScore,
       gain_pct: out.gain_pct,
-      reason: reason || null,
       evaluated: ctx.evaluated,
       skipped: ctx.skipped,
-      scores: ctx.scores.slice(),
     });
     return record(ctx, out);
   };
@@ -298,18 +293,13 @@ function gate(ctx, base, cand, explained, opts) {
   if (!guards.ok) {
     note(ctx, `rejected ${base.knob}=${base.value}: guard ${guards.failed.label} regressed ${guards.failed.delta_pct.toFixed(2)}%`);
     emit(ctx, "trial", {
-      stage: base.stage,
       regime_index: ctx.at,
       knob: base.knob,
       value: base.value,
       status: "regression",
-      score,
-      ref_score: ref,
       gain_pct: ref > 0 ? ((score - ref) / ref) * 100 : 0,
-      reason: `guard ${guards.failed.label} ${guards.failed.delta_pct.toFixed(1)}%`,
       evaluated: ctx.evaluated,
       skipped: ctx.skipped,
-      scores: ctx.scores.slice(),
     });
     return record(ctx, Object.assign(base, { status: "regression", score, ref_tps: ref, guards: guards.results }));
   }
@@ -332,13 +322,10 @@ function gate(ctx, base, cand, explained, opts) {
     const r = Object.assign(trialRecord(base.knob, base.value, "accepted", score, refScore, last), { stage: base.stage, gain_pct: gain });
     accept(ctx, cand, explained, last, guards, r, base);
     emit(ctx, "trial", {
-      stage: base.stage,
       regime_index: ctx.at,
       knob: base.knob,
       value: base.value,
       status: "accepted",
-      score,
-      ref_score: refScore,
       gain_pct: gain,
       evaluated: ctx.evaluated,
       skipped: ctx.skipped,
@@ -596,6 +583,10 @@ function runStages(ctx, stages, filters) {
   }
 }
 
+function regimeUnit(ctx, r, metrics) {
+  return ctx.drafted && r.target === "decode" && metrics && metrics.step_rate != null ? "step/s" : "tok/s";
+}
+
 function scorecard(ctx, before, after) {
   return ctx.regimes.map((r, i) => {
     const a = scoreOf(before[i], r.target);
@@ -603,6 +594,7 @@ function scorecard(ctx, before, after) {
     return {
       regime: r.label,
       rows: r.rows,
+      unit: regimeUnit(ctx, r, after[i] || before[i]),
       before: a,
       after: b,
       gain_pct: a > 0 ? ((b - a) / a) * 100 : 0,
@@ -613,7 +605,13 @@ function scorecard(ctx, before, after) {
 }
 
 function sayCard(ctx, card) {
-  if (ctx.config.json || ctx.config.ui) return;
+  if (ctx.config.json) return;
+  if (ctx.config.ui) {
+    if (!ctx.config.tern && ctx.saved && !ctx.saved.path && ctx.accepted.length > 0 && ctx.saved.text) {
+      host("say", `\n${ctx.saved.text}`);
+    }
+    return;
+  }
   host("say", "\nScorecard:\n");
   for (const c of card) {
     const sign = c.gain_pct >= 0 ? "+" : "";
@@ -673,18 +671,9 @@ export function run(config) {
   if (ctx.drafted) ctx.userGuards = (config.guards || []).map((g) => scoreOf(measureRegime(g, ctx), g.target));
   emit(ctx, "baseline", {
     drafted: ctx.drafted,
-    knobs_count: knobs.length,
-    fallbacks: fallbackInfo(baseExplain).count,
-    top_hotspots: ranked.slice(0, 5).map((r) => ({ name: r.name, pct: r.pct })),
     regimes: ctx.regimes.map((r, i) => ({
-      label: r.label,
-      target: r.target,
-      streams: r.streams,
-      prompt_tokens: r.prompt_tokens,
+      unit: regimeUnit(ctx, r, before[i]),
       score: scoreOf(before[i], r.target),
-      decode_tps: before[i].decode_tps,
-      prefill_tps: before[i].prefill_tps,
-      ttft_ms: before[i].ttft_ms,
       spills: before[i].spill_kernels,
     })),
   });
@@ -708,13 +697,10 @@ export function run(config) {
   save(ctx);
   emit(ctx, "done", {
     scorecard: card,
-    accepted: ctx.accepted,
-    pending: ctx.pending,
     evaluated: ctx.evaluated,
     skipped: ctx.skipped,
     saved: ctx.saved ? ctx.saved.path : null,
     saved_text: ctx.saved && !ctx.saved.path && ctx.accepted.length > 0 ? ctx.saved.text || null : null,
-    boundary: BOUNDARY,
   });
   sayCard(ctx, card);
   const p = card[ctx.at];
