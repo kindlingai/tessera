@@ -243,7 +243,6 @@ extern "C" __global__ void tessera_hand(const table* t, job* j, u64 from, u64 to
     j->total = total;
     j->wide = wide;
     prim::store_release_gpu64(&j->seq, seq);
-    if (n == 0) return;
     u64 deadline = prim::clock_ticks() + timeout;
     for (u32 spin = 1; prim::load_acquire_gpu64(&j->done) < seq; spin++) {
         if (failed(t, spin)) {

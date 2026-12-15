@@ -13,7 +13,7 @@ use tessera_mem::DType;
 
 pub use tessera_run::Sum;
 
-const KERNEL: &str = include_str!("sum.cu");
+pub(crate) const KERNEL: &str = include_str!("sum.cu");
 const ENTRY: &str = "tessera_sums";
 const HAND: &str = "tessera_hand";
 /// Floats per round. A longer sum takes several.
@@ -29,6 +29,8 @@ const TIMED: usize = 36;
 const TICKS: usize = 56;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// Bounded wait for a persistent grid to stop before aborting.
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most bytes in one relayed put.
 pub const RELAY: usize = ROOM as usize * 4;
@@ -112,8 +114,9 @@ where
         n: u32,
         (rows, total): (u32, u32),
         wide: bool,
+        limit: Duration,
     ) -> Result<(), Error> {
-        let timeout = (TIMEOUT.as_secs_f64() * self.ctx.ticks()) as u64;
+        let timeout = (limit.as_secs_f64() * self.ctx.ticks()) as u64;
         let mut args = KernelArgs::new();
         args.device_ptr(self.resident.table())
             .device_ptr(self.job.device_ptr())
@@ -147,13 +150,41 @@ where
         Ok(())
     }
 
-    /// Stops a running grid and reads its fault.
+    /// Stops a running grid with a bounded timeout.
     fn stop(&mut self) -> Result<(), Error> {
         if !std::mem::take(&mut self.running) {
             return self.resident.status();
         }
-        self.hand(0, 0, 0, (0, 0), false)?;
-        self.resident.join()
+        match self.resident.poll() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.resident.abort();
+                return self.resident.status();
+            }
+            Err(err) => {
+                self.resident.abort();
+                return Err(err);
+            }
+        }
+        if let Err(err) = self.hand(0, 0, 0, (0, 0), false, STOP_TIMEOUT) {
+            self.resident.abort();
+            return Err(err);
+        }
+        if let Err(err) = self.ctx.finish() {
+            self.resident.abort();
+            return Err(err.into());
+        }
+        match self.resident.poll() {
+            Ok(true) => self.resident.join(),
+            Ok(false) => {
+                self.resident.abort();
+                self.resident.status()
+            }
+            Err(err) => {
+                self.resident.abort();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -164,6 +195,13 @@ impl<D: Device, L> Drop for Grid<D, L> {
             let _ = self.ctx.finish();
         }
     }
+}
+
+/// Rejects unsupported BF16 collective ops on `sums=grid` before graph-split deadlock.
+pub(crate) fn reject_bf16(op: &str) -> tessera_run::Error {
+    tessera_run::Error::Sums(Box::new(Error::Plan(format!(
+        "sums=grid does not support BF16 {op}; use --sums arx (or f32 activations)"
+    ))))
 }
 
 impl<D, L> Sum for Grid<D, L>
@@ -186,10 +224,20 @@ where
         let n = u32::try_from(len).map_err(|_| tessera_run::Error::SumTooLong(len))?;
         let queued = match n {
             0 => self.start(),
-            n if self.ctx.capturing() => self.hand(from, to, n, (0, 0), wide),
-            n => (self.start()).and_then(|_| self.hand(from, to, n, (0, 0), wide)),
+            n if self.ctx.capturing() => self.hand(from, to, n, (0, 0), wide, TIMEOUT),
+            n => (self.start()).and_then(|_| self.hand(from, to, n, (0, 0), wide, TIMEOUT)),
         };
         queued.map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
+    fn sum_bf16(
+        &mut self,
+        _from: u64,
+        _to: u64,
+        _len: usize,
+        _wire: DType,
+    ) -> Result<bool, tessera_run::Error> {
+        Err(reject_bf16("all-reduce"))
     }
 
     fn wire(&self) -> DType {
@@ -221,13 +269,45 @@ where
             return Ok(false);
         };
         let queued = match self.ctx.capturing() {
-            true => self.hand(from, to, n, (rows, total), false),
+            true => self.hand(from, to, n, (rows, total), false, TIMEOUT),
             false => self
                 .start()
-                .and_then(|_| self.hand(from, to, n, (rows, total), false)),
+                .and_then(|_| self.hand(from, to, n, (rows, total), false, TIMEOUT)),
         };
         queued.map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
+    }
+
+    fn gather_bf16(
+        &mut self,
+        _from: u64,
+        _to: u64,
+        _part: usize,
+        _total: usize,
+        _rows: usize,
+    ) -> Result<bool, tessera_run::Error> {
+        Err(reject_bf16("all-gather"))
+    }
+
+    fn gather_parts(&mut self, op: tessera_run::GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        if op.bf16 {
+            return Err(reject_bf16("uneven all-gather"));
+        }
+        Ok(false)
+    }
+
+    fn reduce_scatter(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
+        if op.bf16 {
+            return Err(reject_bf16("reduce-scatter"));
+        }
+        Ok(false)
+    }
+
+    fn gather_rows(&mut self, op: tessera_run::SliceOp) -> Result<bool, tessera_run::Error> {
+        if op.bf16 {
+            return Err(reject_bf16("gather-rows"));
+        }
+        Ok(false)
     }
 
     fn capturable(&self) -> bool {
