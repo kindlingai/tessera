@@ -230,22 +230,15 @@ fn sockets_zero_threads() {
             });
         }
     });
-    let drip = |mut s: TcpStream, drain: bool, b: u8| {
-        std::thread::spawn(move || {
-            if drain {
-                s.read_exact(&mut [0u8; 10]).unwrap();
-            }
-            for x in [20u64.to_le_bytes().as_slice(), &[b; 20]].concat() {
-                if s.write_all(&[x]).is_err() {
-                    break;
-                }
-                std::thread::sleep(ms(5));
-            }
-        })
-    };
-    let (a, b) = tcp_pair().unwrap();
+    let (a, mut b) = tcp_pair().unwrap();
     a.set_read_timeout(Some(ms(50))).unwrap();
-    let t = drip(b, true, 0x5A);
+    let t = std::thread::spawn(move || {
+        b.read_exact(&mut [0u8; 10]).unwrap();
+        for x in [20u64.to_le_bytes().as_slice(), &[0x5A; 20]].concat() {
+            b.write_all(&[x]).unwrap();
+            std::thread::sleep(ms(5));
+        }
+    });
     let mut s = Sockets::over(0, vec![None, Some(a)]).unwrap();
     assert_eq!(s.exchange(&[1, 2]).unwrap()[1], [0x5A; 20]);
     t.join().unwrap();
@@ -254,14 +247,32 @@ fn sockets_zero_threads() {
     let mut sock = Sockets::over(0, vec![None, Some(a1), Some(a2)]).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let big = 16u64 << 20;
-        let _ = b1.write_all(&big.to_le_bytes());
-        let chunk = [7u8; 32 << 10];
-        while b1.write_all(&chunk).is_ok() {}
+        let _ = b1.write_all(&(1u64 << 30).to_le_bytes());
+        while b1.write_all(&[7u8; 32 << 10]).is_ok() {}
     });
     std::thread::spawn(move || drop(tx.send(sock.exchange(&[1]))));
     let r = rx.recv_timeout(ms(300)).unwrap();
     assert!(matches!(r, Err(Error::Io(e)) if e.kind() == TimedOut));
+    // Single receive visit bounds allocation on a 1 GiB frame.
+    let (mut va, mut vb) = tcp_pair().unwrap();
+    va.set_nonblocking(true).unwrap();
+    let w = std::thread::spawn(move || {
+        let _ = vb.write_all(&(1u64 << 30).to_le_bytes());
+        let _ = vb.write_all(&vec![3u8; 128 << 10]);
+        vb
+    });
+    let (mut st, cap) = (
+        crate::sockets::PeerState::for_test(1),
+        crate::sockets::VISIT_BYTES,
+    );
+    while !crate::sockets::step_rx(&mut va, &mut st).unwrap() {
+        std::thread::sleep(ms(1));
+    }
+    let sum = |s: &crate::sockets::PeerState| s.rx_chunks.iter().map(Vec::capacity).sum::<usize>();
+    assert!(st.rx_expected == (1 << 30) && !st.rx_done && st.rx_got <= cap && sum(&st) <= cap);
+    let _ = crate::sockets::step_rx(&mut va, &mut st).unwrap();
+    assert!(!st.rx_done && st.rx_got <= 2 * cap && sum(&st) <= 2 * cap);
+    drop(w.join().unwrap());
     let (eof, max) = (&[1u8, 2, 3, 4][..], u64::MAX.to_le_bytes());
     for (w, k) in [(eof, UnexpectedEof), (&max[..], InvalidData)] {
         let (a, mut b) = tcp_pair().unwrap();

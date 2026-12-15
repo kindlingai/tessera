@@ -1,8 +1,8 @@
 //! A plan's sums through a persistent grid and its proxy.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use tessera_device::proxy::Op;
 use tessera_device::resident::{Error, LanePlan, Plan, PoolPlan, Resident, persistent};
 use tessera_device::{Options, flatten};
@@ -33,8 +33,8 @@ const TICKS: usize = 56;
 const FENCE_ONE: usize = 72;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(120);
-/// Pinned host control page size: `[hand_ack, host_abort, grid_done, main_done]`.
-const HOST_CTL_BYTES: usize = 64;
+/// Pinned host control page: `[ack, abort, done, _, lane_done[0..256]]`.
+const HOST_CTL_BYTES: usize = 4096;
 /// Bounded wait for a persistent grid to stop before aborting.
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -93,24 +93,30 @@ pub fn regions(ranks: u32) -> Vec<usize> {
     plan(ranks).regions().to_vec()
 }
 
-/// Pinned host control words `[hand_ack, host_abort, grid_done, main_done]`.
+/// Pinned host control page `[ack, abort, done, _, lane_done[0..256]]`.
 struct PinnedCtl<D: Device> {
     ctx: D,
     host: u64,
     dev: u64,
 }
 
+// SAFETY: `PinnedCtl` owns a pinned page and `D: Send + Sync`.
+unsafe impl<D: Device> Send for PinnedCtl<D> {}
+unsafe impl<D: Device> Sync for PinnedCtl<D> {}
+
 impl<D: Device> PinnedCtl<D> {
     fn word(&self, index: usize) -> &AtomicU64 {
+        debug_assert!(index < HOST_CTL_BYTES / 8);
         let ptr = self.host as *const AtomicU64;
-        // SAFETY: `index < 8` lies within the 64-byte 8-byte-aligned pinned page.
+        // SAFETY: `index < 512` lies within the 4096-byte 8-byte-aligned pinned page.
         unsafe { &*ptr.add(index) }
     }
 
-    /// Mutable 8-byte view of word 3 for `queue_download` DMA registration.
+    /// Mutable 8-byte view of `lane`'s fence slot for `queue_download`.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn main_done_slot(&self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut((self.host as *mut u8).add(24), 8) }
+    unsafe fn lane_done_slot(&self, lane: u8) -> &mut [u8] {
+        let off = (4 + lane as usize) * 8;
+        unsafe { std::slice::from_raw_parts_mut((self.host as *mut u8).add(off), 8) }
     }
 }
 
@@ -120,12 +126,29 @@ impl<D: Device> Drop for PinnedCtl<D> {
     }
 }
 
+/// Restores thread-local active lane on drop.
+struct RestoreLane<'a, D: Device>(&'a D, u8);
+impl<D: Device> Drop for RestoreLane<'_, D> {
+    fn drop(&mut self) {
+        self.0.set_lane(self.1);
+    }
+}
+
+/// Lock-free host abort handle into the pinned control page.
+struct AbortCtl<D: Device>(Arc<PinnedCtl<D>>);
+
+impl<D: Device> AbortHandle for AbortCtl<D> {
+    fn trigger(&self) {
+        self.0.word(1).store(1, Ordering::Release);
+    }
+}
+
 /// GPU and pinned resources used by both streams.
 struct GridResources<D: Device, L> {
     resident: Resident<D, L>,
     job: DeviceBuffer<D>,
     hand: <D as Device>::Kernel,
-    ctl: PinnedCtl<D>,
+    ctl: Arc<PinnedCtl<D>>,
 }
 
 // SAFETY: `D`, `Kernel`, `DeviceBuffer`, `Apart`, and `L` are `Send`.
@@ -143,6 +166,10 @@ where
     start_gen: u64,
     /// Monotonic counter of main-stream `tessera_hand` launches.
     hand_seq: u64,
+    /// Lanes that have queued hands since the last clean stop.
+    used_lanes: Vec<u8>,
+    /// Most recent lane that queued a hand.
+    last_lane: Option<u8>,
     /// The grid stays running across unprofiled submits until stop/drop.
     running: bool,
     /// True after failed stop. Reuse is forbidden.
@@ -153,10 +180,26 @@ where
     last: [u64; 2],
 }
 
-/// Outcome of joining the resident stream before deadline.
-pub(crate) enum JoinOutcome {
-    Done(Result<(), Error>),
-    TimedOut,
+/// Lock-free abort signal shared with the deadline-owning thread.
+pub(crate) trait AbortHandle: Send + 'static {
+    fn trigger(&self);
+}
+
+/// Result of submitting the stop hand and lane fences.
+pub(crate) enum SubmitOutcome {
+    Ok,
+    LaunchErr(Error),
+    FenceErr(Error),
+}
+
+/// Parameters for one bounded stop attempt.
+pub(crate) struct StopCfg {
+    pub(crate) target: u64,
+    pub(crate) start_gen: u64,
+    pub(crate) stop_lane: u8,
+    pub(crate) fault_lanes: Vec<u8>,
+    pub(crate) stop_lanes: Vec<u8>,
+    pub(crate) limit: Duration,
 }
 
 /// Host-side outcome of a bounded stop sequence.
@@ -165,106 +208,166 @@ pub(crate) struct StopResult {
     pub(crate) quarantined: bool,
 }
 
-/// Abstracts the two-stream grid stop handshake and resource quarantine.
-pub(crate) trait StopOps {
+/// Owns all stream resources during off-thread stop and retirement.
+pub(crate) trait StopTarget: Send + 'static {
+    type Abort: AbortHandle;
+    fn abort_handle(&self) -> Self::Abort;
     fn poll_fault(&mut self) -> Result<bool, Error>;
-    fn queue_stop(&mut self, target: u64, limit: Duration) -> Result<(), Error>;
-    fn arm_main_fence(&mut self) -> bool;
-    fn streams_done(&self, target: u64, start_gen: u64) -> bool;
+    fn submit_stop(
+        &mut self,
+        target: u64,
+        stop_lane: u8,
+        lanes: &[u8],
+        limit: Duration,
+    ) -> SubmitOutcome;
+    fn fence_lanes(&mut self, lanes: &[u8]) -> bool;
+    fn streams_done(&self, target: u64, start_gen: u64, lanes: &[u8]) -> bool;
+    fn grid_and_lanes_done(&self, start_gen: u64, lanes: &[u8]) -> bool;
     fn signal_abort(&self);
-    fn join_until(&mut self, rem: Duration) -> JoinOutcome;
-    fn quarantine(&mut self, need_grid: u64, need_main: bool, main_uncertain: bool);
+    fn join(&mut self) -> Result<(), Error>;
 }
 
-fn quarantine_err(
-    ops: &mut impl StopOps,
+/// Waits off-thread for resident and fenced lanes, then retires.
+fn reap_target<T: StopTarget>(
+    mut target: T,
     start_gen: u64,
-    need_main: bool,
-    main_uncertain: bool,
-    err: Error,
-) -> StopResult {
-    ops.signal_abort();
-    ops.quarantine(start_gen, need_main, main_uncertain);
-    StopResult {
-        result: Err(err),
-        quarantined: true,
+    lanes: &[u8],
+    fenced_ok: bool,
+    rel_rx: Option<mpsc::Receiver<()>>,
+) {
+    target.signal_abort();
+    if !fenced_ok {
+        std::mem::forget(target);
+        return;
+    }
+    let mut delay = Duration::from_millis(2);
+    while !target.grid_and_lanes_done(start_gen, lanes) {
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
+    }
+    if let Some(rx) = rel_rx {
+        let _ = rx.recv();
+    }
+    let _ = target.join();
+    drop(target);
+}
+
+/// Spawns off-thread fencing and retirement for a dropped running grid.
+pub(crate) fn spawn_reap<T: StopTarget>(target: T, start_gen: u64, lanes: Vec<u8>) {
+    target.signal_abort();
+    let (tx, rx) = mpsc::channel::<T>();
+    let spawned = std::thread::Builder::new()
+        .name("grid-reap".into())
+        .spawn(move || {
+            let Ok(mut target) = rx.recv() else {
+                return;
+            };
+            let fenced = target.fence_lanes(&lanes);
+            reap_target(target, start_gen, &lanes, fenced, None);
+        });
+    if spawned.is_err() {
+        std::mem::forget(target);
+        return;
+    }
+    if let Err(err) = tx.send(target) {
+        std::mem::forget(err.0);
     }
 }
 
-/// Stops a running grid within a host deadline.
-pub(crate) fn bounded_stop(
-    ops: &mut impl StopOps,
-    target: u64,
-    start_gen: u64,
-    prior_main_work: bool,
-    limit: Duration,
-) -> StopResult {
-    let deadline = Instant::now() + limit;
-    match ops.poll_fault() {
+const STOP_PENDING: u8 = 0;
+const STOP_HANDED: u8 = 1;
+const STOP_ABORTED: u8 = 2;
+
+fn stop_worker<T: StopTarget>(
+    mut target: T,
+    cfg: StopCfg,
+    state: Arc<AtomicU8>,
+    rel_rx: mpsc::Receiver<()>,
+    out_tx: mpsc::Sender<Result<T, Error>>,
+) {
+    let fail = |target: T, lanes: &[u8], fenced: bool, err: Error, rx: mpsc::Receiver<()>| {
+        target.signal_abort();
+        let _ = out_tx.send(Err(err));
+        reap_target(target, cfg.start_gen, lanes, fenced, Some(rx));
+    };
+    match target.poll_fault() {
         Ok(true) => {}
         Ok(false) => {
-            let (nm, unc) = match prior_main_work {
-                true => (true, !ops.arm_main_fence()),
-                false => (false, false),
-            };
-            let err = Error::Plan("sums=grid device fault before stop".into());
-            return quarantine_err(ops, start_gen, nm, unc, err);
+            target.signal_abort();
+            let _ = out_tx.send(Err(Error::Plan(
+                "sums=grid device fault before stop".into(),
+            )));
+            let ok = target.fence_lanes(&cfg.fault_lanes);
+            return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
         }
         Err(err) => {
-            let (nm, unc) = match prior_main_work {
-                true => (true, !ops.arm_main_fence()),
-                false => (false, false),
-            };
-            return quarantine_err(ops, start_gen, nm, unc, err);
+            target.signal_abort();
+            let _ = out_tx.send(Err(err));
+            let ok = target.fence_lanes(&cfg.fault_lanes);
+            return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
         }
     }
-    if let Err(err) = ops.queue_stop(target, limit) {
-        let unc = !ops.arm_main_fence();
-        return quarantine_err(ops, start_gen, true, unc, err);
+    if state.load(Ordering::Acquire) == STOP_ABORTED {
+        let ok = target.fence_lanes(&cfg.fault_lanes);
+        return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
+    }
+    match target.submit_stop(cfg.target, cfg.stop_lane, &cfg.stop_lanes, cfg.limit) {
+        SubmitOutcome::Ok => {}
+        SubmitOutcome::LaunchErr(err) => {
+            target.signal_abort();
+            let _ = out_tx.send(Err(err));
+            let ok = target.fence_lanes(&cfg.fault_lanes);
+            return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
+        }
+        SubmitOutcome::FenceErr(err) => return fail(target, &cfg.stop_lanes, false, err, rel_rx),
     }
     let mut spins = 0u32;
     loop {
-        match ops.poll_fault() {
+        if state.load(Ordering::Acquire) == STOP_ABORTED {
+            return reap_target(target, cfg.start_gen, &cfg.stop_lanes, true, Some(rel_rx));
+        }
+        match target.poll_fault() {
             Ok(true) => {}
             Ok(false) => {
                 let err = Error::Plan("sums=grid device fault during stop".into());
-                return quarantine_err(ops, start_gen, true, false, err);
+                return fail(target, &cfg.stop_lanes, true, err, rel_rx);
             }
-            Err(err) => return quarantine_err(ops, start_gen, true, false, err),
+            Err(err) => return fail(target, &cfg.stop_lanes, true, err, rel_rx),
         }
-        if ops.streams_done(target, start_gen) {
-            match ops.poll_fault() {
+        if target.streams_done(cfg.target, cfg.start_gen, &cfg.stop_lanes) {
+            match target.poll_fault() {
                 Ok(true) => {}
                 Ok(false) => {
                     let err = Error::Plan("sums=grid device fault during stop".into());
-                    return quarantine_err(ops, start_gen, true, false, err);
+                    return fail(target, &cfg.stop_lanes, true, err, rel_rx);
                 }
-                Err(err) => return quarantine_err(ops, start_gen, true, false, err),
+                Err(err) => return fail(target, &cfg.stop_lanes, true, err, rel_rx),
             }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            return match ops.join_until(rem) {
-                JoinOutcome::Done(Ok(())) => StopResult {
-                    result: Ok(()),
-                    quarantined: false,
-                },
-                JoinOutcome::Done(Err(err)) => StopResult {
-                    result: Err(err),
-                    quarantined: true,
-                },
-                JoinOutcome::TimedOut => {
-                    ops.signal_abort();
-                    StopResult {
-                        result: Err(Error::Plan(format!(
-                            "sums=grid stream join timed out after {limit:?}"
-                        ))),
-                        quarantined: true,
+            match target.join() {
+                Ok(()) => {
+                    let won = state
+                        .compare_exchange(
+                            STOP_PENDING,
+                            STOP_HANDED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok();
+                    if won {
+                        let _ = out_tx.send(Ok(target));
+                    } else {
+                        let _ = rel_rx.recv();
+                        drop(target);
                     }
+                    return;
                 }
-            };
-        }
-        if Instant::now() >= deadline {
-            let err = Error::Plan(format!("sums=grid stop timed out after {limit:?}"));
-            return quarantine_err(ops, start_gen, true, false, err);
+                Err(err) => {
+                    let _ = out_tx.send(Err(err));
+                    let _ = rel_rx.recv();
+                    drop(target);
+                    return;
+                }
+            }
         }
         spins = spins.saturating_add(1);
         if spins < 64 {
@@ -275,158 +378,198 @@ pub(crate) fn bounded_stop(
     }
 }
 
-/// Quarantines stream resources until both streams complete.
-fn quarantine_resources<D, L>(
-    res: GridResources<D, L>,
-    need_grid: u64,
-    need_main: bool,
-    main_uncertain: bool,
-    lane: u8,
-) where
-    D: Device + Launch<Kernel = <D as Device>::Kernel>,
-    L: Link + 'static,
-{
-    if main_uncertain {
-        std::mem::forget(res);
-        return;
-    }
-    let (tx, rx) = mpsc::channel::<GridResources<D, L>>();
+/// Runs stop, join, and failure cleanup off the caller thread.
+pub(crate) fn bounded_stop<T: StopTarget>(target: T, cfg: StopCfg) -> (Option<T>, StopResult) {
+    let limit = cfg.limit;
+    let abort = target.abort_handle();
+    let state = Arc::new(AtomicU8::new(STOP_PENDING));
+    let state_w = Arc::clone(&state);
+    let (in_tx, in_rx) = mpsc::channel::<T>();
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+    let (out_tx, out_rx) = mpsc::channel::<Result<T, Error>>();
+    let err_out = |err: Error| {
+        (
+            None,
+            StopResult {
+                result: Err(err),
+                quarantined: true,
+            },
+        )
+    };
+    let timeout = || {
+        err_out(Error::Plan(format!(
+            "sums=grid stop timed out after {limit:?}"
+        )))
+    };
     let spawned = std::thread::Builder::new()
-        .name("grid-reap".into())
+        .name("grid-stop".into())
         .spawn(move || {
-            let Ok(mut res) = rx.recv() else {
-                return;
-            };
-            let mut delay = Duration::from_millis(2);
-            loop {
-                let grid_done = res.ctl.word(2).load(Ordering::Acquire) >= need_grid;
-                let main_done = !need_main || res.ctl.word(3).load(Ordering::Acquire) != 0;
-                if grid_done && main_done {
-                    break;
-                }
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_millis(50));
+            if let Ok(target) = in_rx.recv() {
+                stop_worker(target, cfg, state_w, rel_rx, out_tx);
             }
-            res.ctl.ctx.set_lane(lane);
-            let _ = res.resident.join();
-            drop(res);
         });
     if spawned.is_err() {
-        std::mem::forget(res);
-        return;
+        abort.trigger();
+        drop((abort, rel_tx));
+        std::mem::forget(target);
+        return err_out(Error::Plan("sums=grid failed to spawn stop worker".into()));
     }
-    if let Err(err) = tx.send(res) {
+    if let Err(err) = in_tx.send(target) {
+        abort.trigger();
+        drop((abort, rel_tx));
         std::mem::forget(err.0);
+        return err_out(Error::Plan("sums=grid stop worker exited".into()));
     }
+    let received = match out_rx.recv_timeout(limit) {
+        Ok(res) => Some(res),
+        Err(_) => {
+            let cas = state.compare_exchange(
+                STOP_PENDING,
+                STOP_ABORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            match cas {
+                Ok(_) => {
+                    abort.trigger();
+                    None
+                }
+                Err(_) => out_rx.recv().ok(),
+            }
+        }
+    };
+    let out = match received {
+        Some(Ok(target)) => (
+            Some(target),
+            StopResult {
+                result: Ok(()),
+                quarantined: false,
+            },
+        ),
+        Some(Err(err)) => err_out(err),
+        None => {
+            abort.trigger();
+            timeout()
+        }
+    };
+    drop((abort, rel_tx));
+    out
 }
 
-/// Queues async D2H copy of `1` into `ctl[3]`.
-fn queue_main_fence<D: Device, L>(ctx: &D, res: &GridResources<D, L>) -> bool {
+/// Queues async D2H fences on every lane with outstanding hands.
+fn queue_lane_fences<D: Device, L>(ctx: &D, res: &GridResources<D, L>, lanes: &[u8]) -> bool {
+    if lanes.is_empty() {
+        return true;
+    }
     if ctx.capturing() {
         return false;
     }
-    res.ctl.word(3).store(0, Ordering::Release);
+    let _restore = RestoreLane(ctx, ctx.active_lane());
     let src = res.job.device_ptr() + FENCE_ONE as u64;
-    // SAFETY: `ctl[3]` is idle until `queue_download` registers the DMA destination.
-    let dst = unsafe { res.ctl.main_done_slot() };
-    ctx.queue_download(src, dst).is_ok()
+    for &lane in lanes {
+        res.ctl.word(4 + lane as usize).store(0, Ordering::Release);
+        ctx.set_lane(lane);
+        // SAFETY: slot `4 + lane` is idle until `queue_download` registers it.
+        let dst = unsafe { res.ctl.lane_done_slot(lane) };
+        if ctx.queue_download(src, dst).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
-struct GridStop<'a, D, L>
+/// Launches `tessera_hand` on `lane`, restoring caller lane on exit.
+#[allow(clippy::too_many_arguments)]
+fn launch_hand<D, L>(
+    res: &GridResources<D, L>,
+    lane: u8,
+    from: u64,
+    to: u64,
+    n: u32,
+    (rows, total): (u32, u32),
+    wide: bool,
+    limit: Duration,
+    ack_val: u64,
+) -> Result<(), Error>
 where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
     L: Link + 'static,
 {
-    grid: &'a mut Grid<D, L>,
+    let _restore = RestoreLane(&res.ctl.ctx, res.ctl.ctx.active_lane());
+    res.ctl.ctx.set_lane(lane);
+    let timeout = (limit.as_secs_f64() * res.ctl.ctx.ticks()) as u64;
+    let mut args = KernelArgs::new();
+    args.device_ptr(res.resident.table())
+        .device_ptr(res.job.device_ptr())
+        .u64(from)
+        .u64(to)
+        .u32(n)
+        .u32(rows)
+        .u32(total)
+        .u32(wide as u32)
+        .u64(timeout)
+        .u64(res.ctl.dev)
+        .u64(ack_val);
+    res.ctl.ctx.programmatic(false);
+    let one = (1, 1, 1);
+    Ok(res.ctl.ctx.launch(&res.hand, one, one, 0, &mut args)?)
 }
 
-impl<D, L> StopOps for GridStop<'_, D, L>
+impl<D, L> StopTarget for GridResources<D, L>
 where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
     L: Link + 'static,
 {
-    fn poll_fault(&mut self) -> Result<bool, Error> {
-        self.grid.res_mut()?.resident.poll()
+    type Abort = AbortCtl<D>;
+
+    fn abort_handle(&self) -> Self::Abort {
+        AbortCtl(Arc::clone(&self.ctl))
     }
 
-    fn queue_stop(&mut self, target: u64, limit: Duration) -> Result<(), Error> {
-        self.grid.hand_with(0, 0, 0, (0, 0), false, limit, target)?;
-        let ok = self
-            .grid
-            .res
-            .as_ref()
-            .is_some_and(|r| queue_main_fence(&self.grid.ctx, r));
-        match ok {
-            true => Ok(()),
-            false => Err(Error::Plan("sums=grid failed to queue main fence".into())),
+    fn poll_fault(&mut self) -> Result<bool, Error> {
+        self.resident.poll()
+    }
+
+    fn submit_stop(
+        &mut self,
+        target: u64,
+        stop_lane: u8,
+        lanes: &[u8],
+        limit: Duration,
+    ) -> SubmitOutcome {
+        if let Err(err) = launch_hand(self, stop_lane, 0, 0, 0, (0, 0), false, limit, target) {
+            return SubmitOutcome::LaunchErr(err);
+        }
+        match queue_lane_fences(&self.ctl.ctx, self, lanes) {
+            true => SubmitOutcome::Ok,
+            false => {
+                SubmitOutcome::FenceErr(Error::Plan("sums=grid failed to queue lane fences".into()))
+            }
         }
     }
 
-    fn arm_main_fence(&mut self) -> bool {
-        self.grid
-            .res
-            .as_ref()
-            .is_some_and(|r| queue_main_fence(&self.grid.ctx, r))
+    fn fence_lanes(&mut self, lanes: &[u8]) -> bool {
+        queue_lane_fences(&self.ctl.ctx, self, lanes)
     }
 
-    fn streams_done(&self, target: u64, start_gen: u64) -> bool {
-        self.grid.res.as_ref().is_some_and(|r| {
-            r.ctl.word(0).load(Ordering::Acquire) >= target
-                && r.ctl.word(3).load(Ordering::Acquire) != 0
-                && r.ctl.word(2).load(Ordering::Acquire) >= start_gen
-        })
+    fn streams_done(&self, target: u64, start_gen: u64, lanes: &[u8]) -> bool {
+        self.ctl.word(0).load(Ordering::Acquire) >= target
+            && self.grid_and_lanes_done(start_gen, lanes)
+    }
+
+    fn grid_and_lanes_done(&self, start_gen: u64, lanes: &[u8]) -> bool {
+        self.ctl.word(2).load(Ordering::Acquire) >= start_gen
+            && lanes
+                .iter()
+                .all(|&l| self.ctl.word(4 + l as usize).load(Ordering::Acquire) != 0)
     }
 
     fn signal_abort(&self) {
-        if let Some(res) = &self.grid.res {
-            res.ctl.word(1).store(1, Ordering::Release);
-        }
+        self.ctl.word(1).store(1, Ordering::Release);
     }
 
-    fn join_until(&mut self, rem: Duration) -> JoinOutcome {
-        let Some(res) = self.grid.res.take() else {
-            return JoinOutcome::TimedOut;
-        };
-        let lane = self.grid.ctx.active_lane();
-        let (in_tx, in_rx) = mpsc::channel::<GridResources<D, L>>();
-        let (out_tx, out_rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("grid-join".into())
-            .spawn(move || {
-                let Ok(mut res) = in_rx.recv() else {
-                    return;
-                };
-                res.ctl.ctx.set_lane(lane);
-                let status = res.resident.join();
-                let _ = out_tx.send((res, status));
-            });
-        if spawned.is_err() {
-            std::mem::forget(res);
-            return JoinOutcome::TimedOut;
-        }
-        if let Err(err) = in_tx.send(res) {
-            std::mem::forget(err.0);
-            return JoinOutcome::TimedOut;
-        }
-        match out_rx.recv_timeout(rem) {
-            Ok((res, Ok(()))) => {
-                self.grid.res = Some(res);
-                JoinOutcome::Done(Ok(()))
-            }
-            Ok((res, Err(err))) => {
-                // Both streams finished. Retire resources and disallow reuse.
-                drop(res);
-                JoinOutcome::Done(Err(err))
-            }
-            Err(_) => JoinOutcome::TimedOut,
-        }
-    }
-
-    fn quarantine(&mut self, need_grid: u64, need_main: bool, main_uncertain: bool) {
-        if let Some(res) = self.grid.res.take() {
-            let lane = self.grid.ctx.active_lane();
-            quarantine_resources(res, need_grid, need_main, main_uncertain, lane);
-        }
+    fn join(&mut self) -> Result<(), Error> {
+        self.resident.join()
     }
 }
 
@@ -446,41 +589,7 @@ where
             .ok_or_else(|| Error::Plan("sums=grid resources unavailable".into()))
     }
 
-    /// Queues the hand kernel with an explicit acknowledgment sequence.
-    #[allow(clippy::too_many_arguments)]
-    fn hand_with(
-        &mut self,
-        from: u64,
-        to: u64,
-        n: u32,
-        (rows, total): (u32, u32),
-        wide: bool,
-        limit: Duration,
-        ack_val: u64,
-    ) -> Result<(), Error> {
-        let timeout = (limit.as_secs_f64() * self.ctx.ticks()) as u64;
-        let res = self.res_mut()?;
-        let table = res.resident.table();
-        let job_ptr = res.job.device_ptr();
-        let ctl_dev = res.ctl.dev;
-        let mut args = KernelArgs::new();
-        args.device_ptr(table)
-            .device_ptr(job_ptr)
-            .u64(from)
-            .u64(to)
-            .u32(n)
-            .u32(rows)
-            .u32(total)
-            .u32(wide as u32)
-            .u64(timeout)
-            .u64(ctl_dev)
-            .u64(ack_val);
-        res.ctl.ctx.programmatic(false);
-        let one = (1, 1, 1);
-        Ok(res.ctl.ctx.launch(&res.hand, one, one, 0, &mut args)?)
-    }
-
-    /// Queues a work hand kernel on the main stream.
+    /// Queues a work hand kernel on the caller's active lane.
     fn hand(
         &mut self,
         from: u64,
@@ -490,9 +599,15 @@ where
         wide: bool,
         limit: Duration,
     ) -> Result<(), Error> {
+        let lane = self.ctx.active_lane();
+        if !self.used_lanes.contains(&lane) {
+            self.used_lanes.push(lane);
+        }
+        self.last_lane = Some(lane);
         self.hand_seq += 1;
         let seq = self.hand_seq;
-        self.hand_with(from, to, n, (rows, total), wide, limit, seq)
+        let res = self.res_mut()?;
+        launch_hand(res, lane, from, to, n, (rows, total), wide, limit, seq)
     }
 
     /// Starts the grid unless it runs.
@@ -538,20 +653,39 @@ where
         if !std::mem::take(&mut self.running) {
             return self.res_mut()?.resident.status();
         }
-        let prior_main = self.hand_seq > 0;
+        let Some(res) = self.res.take() else {
+            return Err(Error::Plan("sums=grid resources unavailable".into()));
+        };
+        let fault_lanes = std::mem::take(&mut self.used_lanes);
+        let stop_lane = self
+            .last_lane
+            .take()
+            .unwrap_or_else(|| self.ctx.active_lane());
+        if self.ctx.capturing() {
+            res.ctl.word(1).store(1, Ordering::Release);
+            std::mem::forget(res);
+            self.quarantined = true;
+            return Err(Error::Plan("sums=grid stop called during capture".into()));
+        }
+        let mut stop_lanes = fault_lanes.clone();
+        if !stop_lanes.contains(&stop_lane) {
+            stop_lanes.push(stop_lane);
+        }
         self.hand_seq += 1;
-        let (target, start_gen) = (self.hand_seq, self.start_gen);
-        let res = bounded_stop(
-            &mut GridStop { grid: self },
-            target,
-            start_gen,
-            prior_main,
-            STOP_TIMEOUT,
-        );
-        if res.quarantined {
+        let cfg = StopCfg {
+            target: self.hand_seq,
+            start_gen: self.start_gen,
+            stop_lane,
+            fault_lanes,
+            stop_lanes,
+            limit: STOP_TIMEOUT,
+        };
+        let (back, out) = bounded_stop(res, cfg);
+        self.res = back;
+        if out.quarantined {
             self.quarantined = true;
         }
-        res.result
+        out.result
     }
 }
 
@@ -564,12 +698,12 @@ where
         if std::mem::take(&mut self.running) && !self.quarantined {
             if let Some(res) = self.res.take() {
                 res.ctl.word(1).store(1, Ordering::Release);
-                let (need_main, uncertain) = match self.hand_seq > 0 {
-                    true => (true, !queue_main_fence(&self.ctx, &res)),
-                    false => (false, false),
-                };
-                let lane = self.ctx.active_lane();
-                quarantine_resources(res, self.start_gen, need_main, uncertain, lane);
+                let lanes = std::mem::take(&mut self.used_lanes);
+                if self.ctx.capturing() {
+                    std::mem::forget(res);
+                } else {
+                    spawn_reap(res, self.start_gen, lanes);
+                }
             }
             self.quarantined = true;
         }
@@ -788,11 +922,11 @@ where
     unsafe {
         std::ptr::write_bytes(host as *mut u8, 0, HOST_CTL_BYTES);
     }
-    let ctl = PinnedCtl {
+    let ctl = Arc::new(PinnedCtl {
         ctx: ctx.clone(),
         host,
         dev,
-    };
+    });
     let resident = Resident::open(ctx, &text, ENTRY, link, &plan)?;
     Ok(Box::new(Grid {
         res: Some(GridResources {
@@ -804,6 +938,8 @@ where
         ctx: ctx.clone(),
         start_gen: 0,
         hand_seq: 0,
+        used_lanes: Vec::new(),
+        last_lane: None,
         running: false,
         quarantined: false,
         timed: false,

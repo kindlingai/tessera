@@ -50,14 +50,15 @@ impl Sockets {
 }
 
 /// Per-peer bidirectional non-blocking exchange state.
-struct PeerState {
+pub(crate) struct PeerState {
     rank: usize,
     tx_pos: usize,
     rx_hdr: [u8; HDR_LEN],
     rx_hdr_pos: usize,
-    rx_buf: Vec<u8>,
-    rx_pos: usize,
-    rx_done: bool,
+    pub(crate) rx_chunks: Vec<Vec<u8>>,
+    pub(crate) rx_got: usize,
+    pub(crate) rx_expected: usize,
+    pub(crate) rx_done: bool,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     tx_deadline: Option<Instant>,
@@ -65,7 +66,7 @@ struct PeerState {
 }
 
 impl PeerState {
-    fn new(
+    pub(crate) fn new(
         rank: usize,
         read_timeout: Option<Duration>,
         write_timeout: Option<Duration>,
@@ -76,8 +77,9 @@ impl PeerState {
             tx_pos: 0,
             rx_hdr: [0u8; HDR_LEN],
             rx_hdr_pos: 0,
-            rx_buf: Vec::new(),
-            rx_pos: 0,
+            rx_chunks: Vec::new(),
+            rx_got: 0,
+            rx_expected: 0,
             rx_done: false,
             read_timeout,
             write_timeout,
@@ -85,12 +87,35 @@ impl PeerState {
             rx_deadline: read_timeout.map(|t| now + t),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(rank: usize) -> Self {
+        Self::new(rank, None, None, Instant::now())
+    }
+
+    fn into_rx(mut self) -> io::Result<Vec<u8>> {
+        if self.rx_chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.rx_chunks.len() == 1 {
+            return Ok(self.rx_chunks.pop().unwrap());
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.rx_expected)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame allocation failed"))?;
+        for chunk in self.rx_chunks {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
 }
 
 /// Max bytes per peer visit before yielding.
-const VISIT_BYTES: usize = 64 << 10;
+pub(crate) const VISIT_BYTES: usize = 64 << 10;
 /// Max syscalls per peer visit.
 const VISIT_CALLS: usize = 8;
+/// Stack buffer size for incremental receive reads.
+const RX_CHUNK: usize = 16 << 10;
 
 /// Advances outbound frame without blocking, bounded per peer visit.
 fn step_tx(
@@ -136,21 +161,40 @@ fn step_tx(
     Ok(moved)
 }
 
-/// Allocates a validated receive buffer for wire length `raw`.
-fn alloc_frame(raw: u64) -> io::Result<Vec<u8>> {
-    let len = usize::try_from(raw)
-        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame length overflow"))?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len)
-        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame allocation failed"))?;
-    buf.resize(len, 0);
-    Ok(buf)
+/// Validates wire length `raw` without upfront frame allocation.
+fn parse_frame_len(raw: u64) -> io::Result<usize> {
+    usize::try_from(raw)
+        .ok()
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "frame length overflow"))
+}
+
+/// Appends received bytes into visit-bounded chunks.
+fn push_rx_chunk(state: &mut PeerState, data: &[u8]) -> io::Result<()> {
+    let n = data.len();
+    let rem = state.rx_expected - state.rx_got;
+    let need_new = state
+        .rx_chunks
+        .last()
+        .is_none_or(|c| c.capacity() - c.len() < n);
+    if need_new {
+        let cap = VISIT_BYTES.min(rem).max(n);
+        let mut chunk = Vec::new();
+        chunk
+            .try_reserve_exact(cap)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame allocation failed"))?;
+        state.rx_chunks.push(chunk);
+    }
+    state.rx_chunks.last_mut().unwrap().extend_from_slice(data);
+    state.rx_got += n;
+    Ok(())
 }
 
 /// Advances inbound frame without blocking, bounded per peer visit.
-fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
+pub(crate) fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
     let mut moved = false;
     let (mut bytes, mut calls) = (0usize, 0usize);
+    let mut scratch = [0u8; RX_CHUNK];
     while !state.rx_done && bytes < VISIT_BYTES && calls < VISIT_CALLS {
         calls += 1;
         if state.rx_hdr_pos < HDR_LEN {
@@ -161,11 +205,10 @@ fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
                     bytes += n;
                     moved = true;
                     if state.rx_hdr_pos == HDR_LEN {
-                        let raw = u64::from_le_bytes(state.rx_hdr);
-                        if raw == 0 {
+                        let len = parse_frame_len(u64::from_le_bytes(state.rx_hdr))?;
+                        state.rx_expected = len;
+                        if len == 0 {
                             state.rx_done = true;
-                        } else {
-                            state.rx_buf = alloc_frame(raw)?;
                         }
                     }
                 }
@@ -175,14 +218,15 @@ fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
                 Err(e) => return Err(e),
             }
         } else {
-            let end = (state.rx_pos + (VISIT_BYTES - bytes)).min(state.rx_buf.len());
-            match stream.read(&mut state.rx_buf[state.rx_pos..end]) {
+            let rem = state.rx_expected - state.rx_got;
+            let want = (VISIT_BYTES - bytes).min(rem).min(scratch.len());
+            match stream.read(&mut scratch[..want]) {
                 Ok(0) => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
                 Ok(n) => {
-                    state.rx_pos += n;
+                    push_rx_chunk(state, &scratch[..n])?;
                     bytes += n;
                     moved = true;
-                    if state.rx_pos == state.rx_buf.len() {
+                    if state.rx_got == state.rx_expected {
                         state.rx_done = true;
                     }
                 }
@@ -378,7 +422,8 @@ impl Transport for Sockets {
             }
         }
         for st in states {
-            out[st.rank] = st.rx_buf;
+            let r = st.rank;
+            out[r] = st.into_rx()?;
         }
         Ok(out)
     }
