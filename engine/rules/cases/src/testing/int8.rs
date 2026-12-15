@@ -1,7 +1,7 @@
 //! Host int8 references for rotated trellis matmuls.
 
-use tessera_cuda_trellis_a8::{quantize, weight_code};
 use tessera_mem::trellis::MUL1_SCALE;
+use tessera_mem::trellis::int8::{quantize, weight_code};
 
 /// Scaled Walsh-Hadamard transform of each 128 block.
 fn rotate(v: &mut [f32]) {

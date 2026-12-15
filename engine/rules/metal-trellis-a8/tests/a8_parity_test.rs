@@ -1,12 +1,14 @@
 //! A8 prefill against a host int8 reference, and its gate.
 
 use tessera_graph::{Dim, DimName::Rows};
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::{Backend, Compute, form::Weight, form::named};
 use tessera_mem::trellis::INPUT_SIDE;
+use tessera_metal_linear as _;
 use tessera_metal_trellis_a8::entry;
 use tessera_rule_cases::testing::{gpu_runs, int8::int8_turned, trellis::*, tuned};
 use tessera_testkit::{Noise, graphs::turned};
-use {tessera_kernels as _, tessera_linear as _, tessera_metal_linear as _};
 
 /// Per-row k3, per-block k2p5 and per-row k4, each bit-exact.
 #[test]
