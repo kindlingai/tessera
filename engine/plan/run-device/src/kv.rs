@@ -283,24 +283,24 @@ pub(crate) struct StateSnaps<D: Device> {
 }
 
 /// A snapshot with the expected size.
-enum Held<'a, D: Device> {
+enum SnapHeld<'a, D: Device> {
     Device(&'a DeviceBuffer<D>),
     Host(&'a HostSnap<D>),
 }
 
 impl<D: Device> StateSnaps<D> {
     /// Snapshot `snap` of slot `src`, if it holds `total` bytes.
-    fn held(&self, src: u32, snap: u32, total: usize) -> Option<Held<'_, D>> {
+    fn held(&self, src: u32, snap: u32, total: usize) -> Option<SnapHeld<'_, D>> {
         let s_idx = snap as usize;
         if s_idx < tessera_run::run::STATE_SNAPS {
             let buf = self
                 .device
                 .get(src as usize)
                 .and_then(|v| v[s_idx].as_ref());
-            return buf.filter(|b| b.size() == total).map(Held::Device);
+            return buf.filter(|b| b.size() == total).map(SnapHeld::Device);
         }
         let entry = self.host.get(&(src, snap));
-        entry.filter(|b| b.len() == total).map(Held::Host)
+        entry.filter(|b| b.len() == total).map(SnapHeld::Host)
     }
 
     pub(crate) fn has_device_bufs(&self) -> bool {
@@ -512,10 +512,10 @@ pub(crate) fn restore_dev_state<D: Device>(
         return Ok(false);
     };
     match held {
-        Held::Device(buf) | Held::Host(HostSnap::Unified(buf)) => {
+        SnapHeld::Device(buf) | SnapHeld::Host(HostSnap::Unified(buf)) => {
             copy_dev_snap(ctx, &slices, buf.device_ptr(), false, buf_of)?
         }
-        Held::Host(HostSnap::Bytes(buf)) => {
+        SnapHeld::Host(HostSnap::Bytes(buf)) => {
             match snaps.stage.as_ref().filter(|b| b.size() >= total) {
                 Some(stage) => {
                     stage.write_bytes(buf)?;
