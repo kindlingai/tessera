@@ -46,14 +46,12 @@ fn cuda_sunk_selection() {
     };
     let mut gb10 = cuda_gpu("sm_121");
     gb10.name = "NVIDIA GB10".into();
-    let (s_fp8, s_fb, s_ada) = (
-        pick_step(gb10.clone(), r_cu),
-        pick_step(cuda_gpu("sm_80"), r_fb),
-        pick_step(cuda_gpu("sm_89"), r_fb),
-    );
-    assert_eq!(&*s_fp8.kernel.entry(), "cuda_flash_sunk_256_fp8");
-    assert_eq!(&*s_fb.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
-    assert_eq!(&*s_ada.kernel.entry(), "cuda_flash_sunk_256_fp8_bf16");
+    let s_fp8 = pick_step(gb10.clone(), r_cu);
+    let s_fb = pick_step(cuda_gpu("sm_80"), r_fb);
+    let s_ada = pick_step(cuda_gpu("sm_89"), r_fb);
+    assert_eq!(&*s_fp8.kernel.entry(), "cuda_flash_sunk_v2_256_fp8");
+    assert_eq!(&*s_fb.kernel.entry(), "cuda_flash_sunk_v2_256_fp8_bf16");
+    assert_eq!(&*s_ada.kernel.entry(), "cuda_flash_sunk_v2_256_fp8_bf16");
     assert_eq!(s_fp8.kernel.load(128 * 24 * 256).unwrap().trips, 2.0);
     assert_eq!(s_fb.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
     assert_eq!(s_ada.kernel.load(128 * 24 * 256).unwrap().trips, 8.0);
@@ -61,11 +59,11 @@ fn cuda_sunk_selection() {
     assert_eq!(s_fb.kernel.load_key(), s_ada.kernel.load_key());
     // Distinct keys across 4 I/O ABIs for BF16/FP8 KV.
     for (dim, kv, prefix) in [
-        (64u64, BF16_FORM, "cuda_flash_sunk_64_bf16"),
-        (128u64, BF16_FORM, "cuda_flash_sunk_128_bf16"),
-        (128u64, FP8_FORM, "cuda_flash_sunk_128_fp8"),
-        (256u64, BF16_FORM, "cuda_flash_sunk_256_bf16"),
-        (256u64, FP8_FORM, "cuda_flash_sunk_256_fp8"),
+        (64u64, BF16_FORM, "cuda_flash_sunk_v2_64_bf16"),
+        (128u64, BF16_FORM, "cuda_flash_sunk_v2_128_bf16"),
+        (128u64, FP8_FORM, "cuda_flash_sunk_v2_128_fp8"),
+        (256u64, BF16_FORM, "cuda_flash_sunk_v2_256_bf16"),
+        (256u64, FP8_FORM, "cuda_flash_sunk_v2_256_fp8"),
     ] {
         let g_base = common::kept_graph_seqs(2, Mask::Causal, 256, 256, dim, true);
         let g_xbf16 = with_bf16_x(g_base.clone());
@@ -196,10 +194,8 @@ fn cuda_sunk_fp8_knobs() {
     // D=256 FP8 and D=128 BF16 ignore fp8_min_blocks.
     for (g, kv) in [(&g256, FP8_FORM), (&g128, BF16_FORM)] {
         let base = cuda_dev(cuda_gpu("sm_121"), Compute::Bf16, kv);
-        let (s0, s1) = (
-            lower_flash(g, &sizes, &base),
-            lower_flash(g, &sizes, &fp8_mb(&base, 2)),
-        );
+        let s0 = lower_flash(g, &sizes, &base);
+        let s1 = lower_flash(g, &sizes, &fp8_mb(&base, 2));
         assert!(!csrc(&s1).starts_with(mb_def) && s0.kernel.load_key() == s1.kernel.load_key());
     }
 }

@@ -1,32 +1,24 @@
 use crate::audio::{AudioFormat, AudioIn};
-use crate::session::{RealtimeSession, ResponseHook};
+use crate::route;
 use crate::vad::{EnergyVad, ServerVad, TurnManager, VadAction};
-use crate::{protocol::SessionIntent, route};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
-use tessera_http::{Body, Limits, Request, Response, base64, run};
+use std::sync::Arc;
+use tessera_http::{Limits, Request, Response, base64, run};
 use tessera_tasks::{Error, api::*};
 use tessera_testkit::{tcp_bind, tcp_connect};
-use tessera_ws::{WebSocket, WsSender, accept};
 
-struct Mock(bool);
+pub(crate) struct Mock(pub bool);
 impl Tokens for Mock {
-    fn encode(&self, _: &str) -> Result<Vec<u32>, Error> {
-        Ok(Vec::new())
+    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        Ok(text.bytes().map(u32::from).collect())
     }
     fn decode(&self, _: &[u32]) -> String {
         String::new()
     }
 }
-struct Spy(Arc<Mutex<Vec<String>>>);
-impl ResponseHook for Spy {
-    fn on_transcript(&mut self, _: &str, t: &str, _: &WsSender) {
-        self.0.lock().unwrap().push(t.into());
-    }
-}
-struct StubVad(Arc<Mutex<usize>>);
+struct StubVad(Arc<std::sync::Mutex<usize>>);
 impl VadDetector for StubVad {
     fn frame_samples(&self) -> usize {
         512
@@ -89,9 +81,6 @@ impl StreamAsr for Mock {
         if lang == "xx" {
             return Err(Box::new(Refused("bad language".into(), "language")));
         }
-        if !cfg.lookahead.is_none_or(|la| matches!(la, 0 | 3 | 6 | 13)) {
-            return Err(Box::new(Refused("bad lookahead".into(), "lookahead")));
-        }
         Ok(Box::new(MockStream(lang, 0, 0, self.0)))
     }
     fn open_diarizer(&self) -> Option<Box<dyn DiarStream>> {
@@ -140,34 +129,53 @@ fn append(s: &mut TcpStream, raw: &[u8]) {
     );
     send_frame(s, 0x1, m.as_bytes());
 }
-fn start_ws(stub: Arc<dyn StreamAsr>, spy: Option<Arc<Mutex<Vec<String>>>>) -> TcpStream {
+impl Chat for Mock {
+    fn render(&self, messages: &[tessera_chat::Message], _: bool) -> Result<String, Error> {
+        Ok(messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect())
+    }
+}
+struct Answers(std::sync::mpsc::Sender<(Vec<u32>, Sink)>);
+impl Generator for Answers {
+    fn generate(&self, prompt: Vec<u32>, _: Params, sink: Sink) -> Result<(), Error> {
+        self.0
+            .send((prompt, sink))
+            .map_err(|_| "test stopped".into())
+    }
+}
+fn handshake(
+    query: &str,
+    handler: impl Fn(&Request) -> Response + Send + Sync + 'static,
+) -> (TcpStream, Vec<u8>) {
     let listener = tcp_bind().unwrap();
     let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        run(listener, Limits::default(), move |r| {
-            let headers = accept(r, &["realtime"]).unwrap();
-            let i = SessionIntent::Transcription;
-            let o = RealtimeSession::open(stub.clone(), "m".into(), i, Default::default(), false);
-            let sess = match &spy {
-                Some(s) => o.unwrap().with_hook(Box::new(Spy(s.clone()))),
-                None => o.unwrap(),
-            };
-            let run = Box::new(|st, buf| sess.serve(WebSocket::server(st, buf, 1 << 20).unwrap()));
-            Response {
-                status: 101,
-                body: Body::Upgrade { headers, run },
-            }
-        })
-    });
+    std::thread::spawn(move || run(listener, Limits::default(), handler));
     let mut s = tcp_connect(addr).unwrap();
-    s.write_all(b"GET /v1/realtime?intent=transcription HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: realtime\r\n\r\n").unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    write!(s, "GET /v1/realtime?{query} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: realtime\r\n\r\n").unwrap();
     let (mut head, mut b) = (Vec::new(), [0u8; 1]);
     while !head.ends_with(b"\r\n\r\n") {
         s.read_exact(&mut b).unwrap();
         head.push(b[0]);
     }
+    (s, head)
+}
+fn start_ws(stub: Arc<Mock>, supplied: Option<Model>) -> TcpStream {
+    let mut model = supplied.unwrap_or_else(|| model(stub.clone()));
+    model.stream_asr = Some(stub);
+    let (s, head) = handshake("", move |r| route(&model, r));
     assert!(head.starts_with(b"HTTP/1.1 101 "));
     s
+}
+fn model(stub: Arc<Mock>) -> Model {
+    let info = Info {
+        name: "m".into(),
+        context: 1024,
+    };
+    Model::new(info, stub)
 }
 #[test]
 fn realtime_pipeline() {
@@ -194,7 +202,7 @@ fn realtime_pipeline() {
     assert!(matches!(acts[0], VadAction::SpeechStarted { .. }));
     let stopped = |x: &VadAction| matches!(x, VadAction::SpeechStopped { .. });
     assert!(acts.iter().any(stopped));
-    let resets = Arc::new(Mutex::new(0usize));
+    let resets = Arc::new(std::sync::Mutex::new(0usize));
     let mut ntm = TurnManager::new(Some(vad), Box::new(StubVad(resets.clone())));
     assert!(ntm.push(&vec![0.0; 512]).unwrap().is_empty());
     let mut nacts = ntm.push(&vec![0.5; 512]).unwrap();
@@ -205,27 +213,7 @@ fn realtime_pipeline() {
     let got = Mock(false).transcribe(&vec![0.0; 1700], &c).unwrap();
     assert_eq!(got, "auto:w1 tail");
     let stub = Arc::new(Mock(false));
-    let mut m = Model {
-        info: Info {
-            name: "m".into(),
-            context: 1024,
-        },
-        tokens: stub.clone(),
-        chat: None,
-        default_effort: None,
-        default_thinking_budget: None,
-        default_sampling: Default::default(),
-        generator: None,
-        embed: None,
-        image: None,
-        score: None,
-        diarize: None,
-        speech: None,
-        stream_asr: None,
-        strict: false,
-        asks: None,
-        tune: None,
-    };
+    let mut m = model(stub.clone());
     let req = Request {
         method: "GET".into(),
         path: "/v1/realtime".into(),
@@ -236,9 +224,11 @@ fn realtime_pipeline() {
     assert_eq!(route(&m, &req).status, 404);
     m.stream_asr = Some(stub.clone());
     assert_eq!(route(&m, &req).status, 426);
-    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut s = start_ws(stub.clone(), Some(seen.clone()));
-    assert_eq!(read_json(&mut s)["type"], "transcription_session.created");
+    let mut s = start_ws(stub.clone(), None);
+    let created = read_json(&mut s);
+    assert_eq!(created["type"], "transcription_session.created");
+    let vad = &created["session"]["turn_detection"];
+    assert_eq!(vad["silence_duration_ms"], 500);
     let u1 = r#"{"type":"transcription_session.update","session":{"input_audio_format":"g711_ulaw","input_audio_transcription":{"language":"en","lookahead":3},"turn_detection":null}}"#;
     assert_eq!(ask(&mut s, u1)["type"], "transcription_session.updated");
     let bad = r#"{"type":"session.update","event_id":"e1","session":{"input_audio_transcription":{"language":"xx"}}}"#;
@@ -262,7 +252,234 @@ fn realtime_pipeline() {
     assert!(evs.contains(".completed"));
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    let (mut s, _) = handshake("intent=conversation", move |r| route(&m, r));
+    let session = &read_json(&mut s)["session"];
+    assert_eq!(session["input_audio_transcription"]["lookahead"], 0);
+    assert_eq!(session["turn_detection"]["silence_duration_ms"], 200);
+    let up = r#"{"type":"session.update","session":{"input_audio_format":{"type":"audio/pcm","rate":16000},"input_audio_transcription":{"lookahead":6}}}"#;
+    let updated = ask(&mut s, up);
+    let asr = &updated["session"]["input_audio_transcription"];
+    assert_eq!(asr["lookahead"], 6);
+    let mut pcm = sine(960);
+    pcm.extend([0; 6400]);
+    append(&mut s, &pcm);
+    let stopped = std::iter::repeat_with(|| read_json(&mut s)).nth(3).unwrap();
+    assert_eq!(stopped["type"], "input_audio_buffer.speech_stopped");
+    assert_eq!(stopped["audio_end_ms"], 260);
+    conversation(model(stub.clone()), stub.clone());
+    barge_in(stub);
+}
+
+fn conversation(mut model: Model, stub: Arc<Mock>) {
+    let (tx, replies) = std::sync::mpsc::channel();
+    model.chat = Some(stub.clone());
+    model.generator = Some(Arc::new(Answers(tx)));
+    let mut s = start_ws(stub, Some(model));
+    let timeout = std::time::Duration::from_secs(5);
+    assert_eq!(read_json(&mut s)["type"], "session.created");
+    let config =
+        r#"{"type":"session.update","session":{"instructions":"A","turn_detection":null}}"#;
+    assert_eq!(ask(&mut s, config)["type"], "session.updated");
+    let system = br#"{"type":"conversation.item.create","item":{"type":"message","role":"system","content":[{"type":"input_text","text":"B"}]}}"#;
+    send_frame(&mut s, 1, system);
+    append(&mut s, &[0; 5100]);
+    assert_eq!(read_json(&mut s)["delta"], "auto:w1 ");
+    send_frame(&mut s, 1, br#"{"type":"input_audio_buffer.commit"}"#);
+    let mut done = read_json(&mut s);
+    while done["type"] != "conversation.item.input_audio_transcription.completed" {
+        done = read_json(&mut s);
+    }
+    let create = r#"{"type":"response.create"}"#;
+    let first = ask(&mut s, create);
+    assert_eq!(first["type"], "response.created");
+    let (ids, mut first_sink) = replies.recv_timeout(timeout).unwrap();
+    let decoded: String = ids.into_iter().map(|c| c as u8 as char).collect();
+    let transcript = done["transcript"].as_str().unwrap();
+    assert_eq!(decoded, format!("AB{transcript}"));
+    send_frame(&mut s, 1, system);
+    send_frame(&mut s, 1, create.as_bytes());
+    first_sink(Step::Token {
+        id: 1,
+        text: "ok".into(),
+    });
+    assert_eq!(read_json(&mut s)["delta"], "ok");
+    first_sink(Step::Done {
+        text: "!".into(),
+        finish: Finish::Stop,
+        tokens: 2,
+        cached: 0,
+    });
+    assert_eq!(read_json(&mut s)["delta"], "!");
+    assert_eq!(read_json(&mut s)["text"], "ok!");
+    assert_eq!(read_json(&mut s)["response"]["status"], "completed");
+    assert_eq!(read_json(&mut s)["type"], "response.created");
+    let (ids, mut second_sink) = replies.recv_timeout(timeout).unwrap();
+    assert!(ids.ends_with(&[111, 107, 33, 66]));
+    let cancelled = ask(&mut s, r#"{"type":"response.cancel"}"#);
+    assert_eq!(cancelled["response"]["status"], "cancelled");
+    assert!(!second_sink(Step::Token {
+        id: 2,
+        text: "late".into()
+    }));
+    assert_eq!(ask(&mut s, create)["type"], "response.created");
+    drop(replies.recv_timeout(timeout).unwrap());
+    assert_eq!(read_json(&mut s)["type"], "error");
+    assert_eq!(read_json(&mut s)["response"]["status"], "failed");
+}
+
+fn until(s: &mut TcpStream, stop: &[&str]) -> Vec<Value> {
+    let mut out = Vec::new();
+    loop {
+        out.push(read_json(s));
+        if stop.contains(&out.last().unwrap()["type"].as_str().unwrap()) {
+            return out;
+        }
+    }
+}
+fn pcm_bytes(evs: &[Value]) -> usize {
+    let deltas = evs
+        .iter()
+        .filter(|e| e["type"] == "response.output_audio.delta");
+    deltas
+        .map(|e| {
+            let d = e["delta"].as_str().unwrap();
+            d.len() / 4 * 3 - d.bytes().filter(|&b| b == b'=').count()
+        })
+        .sum()
+}
+fn truncate(s: &mut TcpStream, item: &str, ms: u64, id: &str) -> Value {
+    let raw = format!(
+        r#"{{"type":"conversation.item.truncate","event_id":"{id}","item_id":"{item}","content_index":0,"audio_end_ms":{ms}}}"#
+    );
+    send_frame(s, 1, raw.as_bytes());
+    until(s, &["conversation.item.truncated", "error"])
+        .pop()
+        .unwrap()
+}
+fn user(s: &mut TcpStream, text: &str) {
+    let raw = format!(
+        r#"{{"type":"conversation.item.create","item":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{text}"}}]}}}}"#
+    );
+    send_frame(s, 1, raw.as_bytes());
+    send_frame(s, 1, br#"{"type":"response.create"}"#);
+}
+fn find<'a>(evs: &'a [Value], ty: &str) -> &'a Value {
+    evs.iter()
+        .find(|e| e["type"] == ty)
+        .unwrap_or_else(|| panic!("{ty} missing"))
+}
+fn prompt(ids: Vec<u32>) -> String {
+    ids.into_iter().map(|c| c as u8 as char).collect()
+}
+
+fn barge_in(stub: Arc<Mock>) {
+    let (tx, replies) = std::sync::mpsc::channel();
+    let mut m = model(stub.clone());
+    m.chat = Some(stub.clone());
+    m.generator = Some(Arc::new(Answers(tx)));
+    m.speech = Some(Arc::new(crate::voice_test::Engine));
+    let mut s = start_ws(stub, Some(m));
+    let timeout = std::time::Duration::from_secs(5);
+    assert_eq!(read_json(&mut s)["type"], "session.created");
+    let cfg = r#"{"type":"session.update","session":{"output_modalities":["audio"],"audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}},"turn_detection":null}}"#;
+    assert_eq!(ask(&mut s, cfg)["type"], "session.updated");
+    user(&mut s, "U1");
+    let (_, mut sink) = replies.recv_timeout(timeout).unwrap();
+    for text in ["Hello there, my fr", "iend. How are you"] {
+        sink(Step::Token {
+            id: 1,
+            text: text.into(),
+        });
+    }
+    sink(Step::Done {
+        text: "?".into(),
+        finish: Finish::Stop,
+        tokens: 2,
+        cached: 0,
+    });
+    let evs = until(&mut s, &["response.done"]);
+    for t in [
+        "response.output_audio_transcript.delta",
+        "response.output_audio.done",
+    ] {
+        find(&evs, t);
+    }
+    assert!(pcm_bytes(&evs).abs_diff(9600) <= 32);
+    let transcript = find(&evs, "response.output_audio_transcript.done");
+    assert_eq!(
+        transcript["transcript"],
+        "Hello there, my friend. How are you?"
+    );
+    let item = find(&evs, "response.output_audio.delta")["item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (item, ms, id) in [(item.as_str(), 99_999, "t1"), ("nope", 250, "t2")] {
+        assert_eq!(truncate(&mut s, item, ms, id)["error"]["event_id"], id);
+    }
+    let ack = truncate(&mut s, &item, 250, "t3");
+    assert_eq!(
+        (&ack["type"], &ack["audio_end_ms"]),
+        (&"conversation.item.truncated".into(), &250.into())
+    );
+    assert_eq!(
+        truncate(&mut s, &item, 250, "t4")["error"]["event_id"],
+        "t4"
+    );
+    user(&mut s, "U2");
+    let (ids, mut sink) = replies.recv_timeout(timeout).unwrap();
+    let before = prompt(ids);
+    sink(Step::Token {
+        id: 1,
+        text: "Sure thing, one moment. Then".into(),
+    });
+    let mut evs = Vec::new();
+    while pcm_bytes(&evs) < 6390 {
+        evs.push(read_json(&mut s));
+    }
+    let vad = r#"{"type":"session.update","session":{"audio":{"input":{"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":20,"silence_duration_ms":40,"create_response":false}}}}}"#;
+    assert_eq!(ask(&mut s, vad)["type"], "session.updated");
+    let mut mic: Vec<u8> = (0..4800)
+        .flat_map(|i| (((i as f32 * 0.2).sin() * 12000.0) as i16).to_le_bytes())
+        .collect();
+    mic.extend([0u8; 9600]);
+    append(&mut s, &mic);
+    let more = until(&mut s, &["response.done"]);
+    let at = |t: &str| {
+        more.iter()
+            .position(|e| e["type"] == t)
+            .unwrap_or(usize::MAX)
+    };
+    assert!(
+        at("conversation.item.input_audio_transcription.delta")
+            < at("input_audio_buffer.speech_started")
+    );
+    assert!(at("input_audio_buffer.speech_started") < at("response.done"));
+    assert_eq!(more.last().unwrap()["response"]["status"], "cancelled");
+    assert!(!sink(Step::Token {
+        id: 2,
+        text: "late".into()
+    }));
+    let item = find(&evs, "response.output_audio.delta")["item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(truncate(&mut s, &item, 100, "t5")["audio_end_ms"], 100);
+    // Turn 3: history keeps only fully played clauses, marked interrupted.
+    send_frame(&mut s, 1, br#"{"type":"response.create"}"#);
+    let (ids, _) = replies.recv_timeout(timeout).unwrap();
+    let history = prompt(ids);
+    assert!(before.contains("[interrupted]") && !before.contains("How are"));
+    assert_eq!(history.matches("[interrupted]").count(), 2);
+    for spoken in ["Hello there, my friend.", "Sure thing,"] {
+        let rest = &history[history.find(spoken).unwrap() + spoken.len()..];
+        assert!(rest.trim_start().starts_with("[interrupted]"), "{spoken}");
+    }
+    assert!(
+        !history.contains("How are")
+            && !history.contains("one moment")
+            && !history.contains("Then")
+    );
 }
 
 struct StubDiar(usize);
@@ -303,14 +520,10 @@ fn realtime_live_speaker_tags() {
     );
     assert_eq!(read_json(&mut s)["type"], "input_audio_buffer.committed");
     let done = read_json(&mut s);
-    assert_eq!(
-        (
-            &done["speaker"],
-            &done["words"][0]["word"],
-            &done["words"][0]["speaker"]
-        ),
-        (&"SPEAKER_01".into(), &"hello".into(), &"SPEAKER_01".into())
-    );
+    let word = &done["words"][0];
+    assert_eq!(done["speaker"], "SPEAKER_01");
+    assert_eq!(word["word"], "hello");
+    assert_eq!(word["speaker"], done["speaker"]);
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
 

@@ -219,13 +219,14 @@ impl Engine {
         active: &Plan,
         (old_own, old_split): (usize, usize),
     ) -> Result<Option<Planned>, Error> {
-        let (sizes, _) = launch_of(
+        let (mut sizes, _) = launch_of(
             &FIRST,
             &[0],
             self.slots,
             self.context,
             self.row_bucket_ctx(),
         );
+        crate::bounded::add_frame_dim(&self.graph, &mut sizes);
         let next_device = self.device.clone().with(settled);
         let (new_own, new_split) = next_device.knobs.rank_thresholds();
         let owned_attn = self.used_attn || !self.runner.base().extra_weights.is_empty();
@@ -300,7 +301,8 @@ impl Engine {
             || self.disk.is_some()
             || pins_changed
             || kept_changed
-            || has_resident(active));
+            || has_resident(active)
+            || self.require_synced().is_err());
         let (knob_own, knob_split) = self.device.knobs.rank_thresholds();
         let old_own = self.owned.as_ref().map_or(knob_own, |(_, r)| *r);
         let old_split = self.split.as_ref().map_or(knob_split, |(_, r)| *r);
@@ -360,6 +362,7 @@ impl Engine {
         self.head_pref.clear();
         self.verified = None;
         self.pending_copies.clear();
+        self.pending_state_ops = Some(Vec::new());
         self.slot_visual.fill(None);
         Ok(true)
     }

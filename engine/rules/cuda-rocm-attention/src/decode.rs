@@ -80,7 +80,7 @@ fn slot_decode(tree: &Tree, m: &RaggedMeta) -> bool {
 
 /// WMMA verify entry for f32, bf16, fp8, or int4_g32 KV.
 fn grp_entry(m: &RaggedMeta) -> Option<&'static str> {
-    dec_table!("rocm_dec_grp", "", m.width, m.kv_form.name())
+    dec_table!("rocm_dec_grp_v2", "", m.width, m.kv_form.name())
 }
 
 tessera_registry::knob_table! {
@@ -135,9 +135,9 @@ tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KE
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     if verify {
-        dec_table!("rocm_dec_verify", "", width, kv_form)
+        dec_table!("rocm_dec_verify_v2", "", width, kv_form)
     } else {
-        dec_table!("rocm_dec_sunk", "", width, kv_form)
+        dec_table!("rocm_dec_sunk_v2", "", width, kv_form)
     }
 }
 
@@ -205,6 +205,7 @@ pub struct RaggedMeta {
     pub sink_mode: usize,
     pub rel_win: usize,
     pub rel_mode: u32,
+    pub bias_stride: Option<Extent>,
     pub kept: &'static dyn Layout,
     pub kv_form: &'static dyn Stored,
     pub x_bf16: bool,
@@ -253,17 +254,19 @@ impl RaggedMeta {
                 2 => form.name() == F32_FORM.name(),
                 _ => true,
             },
+            8 => self.bias_stride.is_none() || form.name() == F32_FORM.name(),
             _ => false,
         }
     }
 
-    /// Buffer arguments `0..10` including optional page table and output.
+    /// Buffer arguments `0..12` including page table, output, and host KV.
     pub(crate) fn buffer_args(&self, step: &Step) -> Vec<Arg> {
         let page_table = step
             .kept_for(self.kept, self.is_index)
             .unwrap_or_else(|| step.read(3));
         let mut args: Vec<Arg> = (0..8).map(|i| step.read(i)).collect();
-        args.extend([page_table, step.out()]);
+        let (kh, vh) = (Arg::KeptHost(step.reads[1]), Arg::KeptHost(step.reads[2]));
+        args.extend([page_table, step.out(), kh, vh]);
         args
     }
 }
@@ -323,17 +326,22 @@ pub(crate) fn kv_kept_layout(
     }
 }
 
-pub fn parse_ragged_with(
+pub(crate) fn parse_ragged_all(
     tree: &Tree,
     at: T,
     allow_bf16: bool,
     allow_picked: bool,
-) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
+    allow_slot_bias: bool,
+) -> Option<Result<(RaggedMeta, [T; 9]), String>> {
     let node = tree.node(at);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
     };
-    if !a.ragged || a.tree || (a.picked && (!allow_picked || a.rel_bias)) {
+    if !a.ragged
+        || a.tree
+        || (a.slot_bias && !allow_slot_bias)
+        || (a.picked && (!allow_picked || a.rel_bias || a.slot_bias))
+    {
         return None;
     }
     let [q, k, v, slots, positions] = node.args[..5] else {
@@ -401,6 +409,16 @@ pub fn parse_ragged_with(
         };
         (ra, rb, rel_win, rm, 0)
     };
+    let (slot_bias, bias_stride) = match a.slot_bias_arg() {
+        Some(i) => {
+            let sb = node.args[i];
+            if tree.node(sb).form.name() != F32_FORM.name() {
+                return Some(Err("slot_bias requires f32".into()));
+            }
+            (sb, Some(tree.node(sb).extents[1]))
+        }
+        None => (q, None),
+    };
     let rows = tree.node(q).extents[0];
     // Slots the rows span: one if the launch names none.
     let segments = tree
@@ -420,6 +438,7 @@ pub fn parse_ragged_with(
         sink_mode,
         rel_win,
         rel_mode,
+        bias_stride,
         kept,
         kv_form: k_form,
         x_bf16,
@@ -428,7 +447,20 @@ pub fn parse_ragged_with(
         is_index,
         rdna4: tree.chip.starts_with("gfx12"),
     };
-    Some(Ok((meta, [q, k, v, slots, positions, sinks, rel_a, rel_b])))
+    Some(Ok((
+        meta,
+        [q, k, v, slots, positions, sinks, rel_a, rel_b, slot_bias],
+    )))
+}
+
+pub fn parse_ragged_with(
+    tree: &Tree,
+    at: T,
+    allow_bf16: bool,
+    allow_picked: bool,
+) -> Option<Result<(RaggedMeta, [T; 8]), String>> {
+    parse_ragged_all(tree, at, allow_bf16, allow_picked, false)
+        .map(|r| r.map(|(m, [a, b, c, d, e, f, g, h, _])| (m, [a, b, c, d, e, f, g, h])))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -558,7 +590,14 @@ impl DecodeSpec {
         self.0.m.kv_form.name(),
         self.0.cuda,
         self.0.m.rdna4,
-        (self.0.path, self.0.bound, self.0.sunk_gc, self.0.tc_kv_l1, self.0.fast_exp2),
+        (
+            self.0.path,
+            self.0.bound,
+            self.0.sunk_gc,
+            self.0.tc_kv_l1,
+            self.0.fast_exp2,
+            self.0.m.bias_stride.is_some(),
+        ),
     )),
 )]
 struct DecodeSunk(DecodeSpec);
@@ -697,7 +736,11 @@ fn sunk_launches(k: &DecodeSunk, step: &Step) -> Vec<Launch> {
     let m = &s.m;
     let sink = if s.splits > 1 { 0 } else { m.sink_mode };
     let mut args = sunk_args(m, step, Some(s.splits), sink);
-    args.push(Arg::count(m.picks));
+    args.extend([
+        Arg::count(m.picks),
+        step.read(8),
+        m.bias_stride.map_or(Arg::count(0), Arg::size),
+    ]);
     let shape = Shape::Grid {
         across: s.row_groups(m.rows.most()) * m.kv_heads * s.splits,
         down: 1,
@@ -735,7 +778,7 @@ fn merge_launches(k: &DecodeMerge, step: &Step) -> Vec<Launch> {
 fn build_decode_drafts(
     tree: &Tree,
     m: RaggedMeta,
-    reads: [T; 8],
+    reads: [T; 9],
     entry: &'static str,
     cuda: bool,
     path: Path,
@@ -829,6 +872,7 @@ fn uses_fast_gqa(m: &RaggedMeta) -> bool {
     let gqa = m.heads / m.kv_heads;
     m.picks == 0
         && m.rel_win == 0
+        && m.bias_stride.is_none()
         && m.sink_mode <= 1
         && m.width == 128
         && gqa >= 4
@@ -841,7 +885,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
         None => (at, None),
     };
     let decline = |msg: String| gate_arm.is_none().then_some(Err(msg));
-    let (m, reads) = match parse_ragged_with(tree, att_at, false, true)? {
+    let (m, reads) = match parse_ragged_all(tree, att_at, false, true, cuda)? {
         Ok(ok) => ok,
         Err(e) => return decline(e),
     };
@@ -887,7 +931,7 @@ fn check_decode_for(tree: &Tree, at: T, cuda: bool) -> Option<Result<Vec<Draft>,
 }
 
 fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let (m, reads) = match parse_ragged_with(tree, at, false, false)? {
+    let (m, reads) = match parse_ragged_all(tree, at, false, false, true)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -909,7 +953,7 @@ fn check_decode_verify_tc(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Strin
         tree,
         m,
         reads,
-        "cuda_dec_verify_tc_128_fp8",
+        "cuda_dec_verify_tc_v2_128_fp8",
         true,
         Path::VerifyTc,
         None,

@@ -90,7 +90,7 @@ impl Engine {
         }
         flush(self, &mut entries, &mut checks, &mut buckets);
         let res = self.runner.build(jobs);
-        crate::model::trim_heap();
+        crate::trim_heap();
         Ok(res?)
     }
 
@@ -135,7 +135,7 @@ impl Engine {
             }
             Ok(())
         })();
-        crate::model::trim_heap();
+        crate::trim_heap();
         res
     }
 
@@ -149,6 +149,7 @@ impl Engine {
             .iter()
             .map(|e| {
                 let mut sizes = e.sizes.clone();
+                crate::bounded::add_frame_dim(&self.graph, &mut sizes);
                 let graph =
                     crate::ranks::pick_graph(graphs, &self.device, !e.peek, e.filled, &mut sizes);
                 PlanSpec {

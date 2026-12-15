@@ -73,16 +73,21 @@ TESSERA_FN void dec_tc_stage_tile(
         u32 kr = base_r + st * 16u;
         u32 tk = t_base + kr;
         bool valid = (tk < k_end);
-        u32 kv_row = 0u;
+        u64 kv_row = 0ull; bool is_host = false;
         if (col16 == 0u && valid) {
-            kv_row = dec_kept_row(
-                slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table);
+            kv_row = dec_kept_row(slot, tk, a.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table, is_host);
         }
         kv_row = __shfl_sync(0xffffffffu, kv_row, leader);
+        is_host = __shfl_sync(0xffffffffu, u32(is_host), leader) != 0u;
         u32 sc = (col16 ^ (kr & 7u)) << 4u;
-        u64 off = (u64(kv_row) * a.kv_heads + kvh) * 128ull + u64(col16 << 4u);
-        dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
-        dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        u64 off = (kv_row * a.kv_heads + kvh) * 128ull + u64(col16 << 4u);
+        if (valid && is_host) {
+            *reinterpret_cast<uint4*>(&sm.k[buf][kr][sc]) = *reinterpret_cast<const uint4*>(a.k_host + off);
+            *reinterpret_cast<uint4*>(&sm.v[buf][kr][sc]) = *reinterpret_cast<const uint4*>(a.v_host + off);
+        } else {
+            dec_cp_async16(&sm.k[buf][kr][sc], valid ? (a.k_buf + off) : a.k_buf, valid ? 16u : 0u);
+            dec_cp_async16(&sm.v[buf][kr][sc], valid ? (a.v_buf + off) : a.v_buf, valid ? 16u : 0u);
+        }
     }
 #if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -322,6 +327,10 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
                         float x01 = v01 ? (sm.s[w_m][0][g][col + 1u] + sm.s[w_m][1][g][col + 1u]) * qscale : dec_neg_inf();
                         float x10 = v10 ? (sm.s[w_m][0][g + 8u][col] + sm.s[w_m][1][g + 8u][col]) * qscale : dec_neg_inf();
                         float x11 = v11 ? (sm.s[w_m][0][g + 8u][col + 1u] + sm.s[w_m][1][g + 8u][col + 1u]) * qscale : dec_neg_inf();
+                        if (a.bias_stride > 0u) {
+                            if (v00 || v10) { float sb0 = dec_slot_bias(a, cur_slot, tk0, kvh); if (v00) x00 += sb0; if (v10) x10 += sb0; }
+                            if (v01 || v11) { float sb1 = dec_slot_bias(a, cur_slot, tk1, kvh); if (v01) x01 += sb1; if (v11) x11 += sb1; }
+                        }
                         if (tile_has_rel) {
                             if (v00) x00 += dec_tc_rel_bias(a, list0, p0, tk0);
                             if (v01) x01 += dec_tc_rel_bias(a, list0, p0, tk1);

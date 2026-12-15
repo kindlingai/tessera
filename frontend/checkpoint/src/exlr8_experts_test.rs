@@ -32,29 +32,18 @@ fn write_layer(dir: &Path, layer: usize, widths: &[u32], suffix: &str) {
     write_layer_projs(dir, layer, widths, suffix, true);
 }
 
-pub(crate) fn write_layer_projs(
-    dir: &Path,
-    layer: usize,
-    widths: &[u32],
-    suffix: &str,
-    gated: bool,
-) {
-    let projs: &[&str] = if gated {
-        &["gate", "up", "down"]
-    } else {
-        &["up", "down"]
-    };
-    let ends: &[&str] = if gated {
-        &ENDS
-    } else {
-        &["up.su_block", "down.sv_block", "up.svh", "down.suh"]
-    };
+pub(crate) fn write_layer_projs(dir: &Path, layer: usize, ks: &[u32], suffix: &str, gated: bool) {
+    let projs = &["gate", "up", "down"][usize::from(!gated)..];
+    let ends: Vec<&str> = ENDS
+        .into_iter()
+        .filter(|e| gated || !e.starts_with("gate"))
+        .collect();
     let np = projs.len();
     let signs: Vec<u8> = (0..128)
         .map(|i| if i % 3 == 0 { 0xFF } else { 1 })
         .collect();
     let mut owned: Vec<Entry> = Vec::new();
-    for &k in widths {
+    for &k in ks {
         let n = 128 * 128 * k as usize / 8;
         let (set, one) = (ramp(2 * n, 3 + k as usize), ramp(n, 7 + k as usize));
         let mut names = Vec::new();
@@ -192,10 +181,8 @@ fn check_axis_slicing(dir: &Path) {
     let brel = Release::open(&big).width(3);
     let bg = "model.layers.1.mlp.experts.gate.weight";
     let bd = "model.layers.1.mlp.experts.down.weight";
-    let (gw, dw) = (
-        brel.packed(bg, None).unwrap(),
-        brel.packed(bd, None).unwrap(),
-    );
+    let gw = brel.packed(bg, None).unwrap();
+    let dw = brel.packed(bd, None).unwrap();
     let k3 = trellis::form_for(3, trellis::Codebook::Mcg).unwrap();
     let ax = |n, a| Some(brel.packed_axis(n, a, (128, 128)).unwrap());
     let axes = |n, a| Some(brel.packed_axes(n, (1, 1), (a, 128, 128)).unwrap());
@@ -562,6 +549,11 @@ fn half_width_book(book: &str) {
     assert_eq!(form_name(&r2, &gate), form("k2p5"));
     let w25 = trellis::packed(128, 128, 1, &r2p5);
     assert_eq!(r2.packed(&gate, None).unwrap(), w25);
+    // Codes padded to whole bits fail instead of decoding wrong.
+    write_codes("k2p5", "", &ramp(2 * 128 * 128 * 8 / 16, 13));
+    let padded = Release::open(&dir).manifest("k2p5").unwrap();
+    let err = padded.packed(&gate, None).unwrap_err();
+    assert!(err.to_string().contains("natural k2p5 width"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

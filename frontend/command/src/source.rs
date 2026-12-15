@@ -131,12 +131,21 @@ fn release() -> Option<&'static str> {
     Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
 }
 
+/// Architecture matched against `kindlingai/recipes` entries.
+pub(crate) fn kindling_arch<'a>(backend: &str, arch: &'a str) -> &'a str {
+    if backend == "host" || arch == "cpu" {
+        std::env::consts::ARCH
+    } else {
+        arch
+    }
+}
+
 /// The kindlingai/recipes recipe `spec` names for this machine.
 fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let machine = Machine {
         backend: &specs.backend,
-        arch: &specs.arch,
+        arch: kindling_arch(&specs.backend, &specs.arch),
         version: release(),
         bytes: crate::size::room(&specs),
     };
@@ -212,10 +221,14 @@ pub(crate) fn router_origin(value: &str) -> Result<Origin, Stop> {
         return Ok(Origin::Hub(spec?));
     }
     let origin = recipe_origin(value.to_string());
-    if matches!(origin, Origin::Recipe(_))
-        && !value.starts_with("git+")
-        && !Path::new(value).join("recipe.toml").is_file()
-    {
+    let path = Path::new(value);
+    let is_recipe = path.join("recipe.toml").is_file()
+        || (path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml")));
+    if matches!(origin, Origin::Recipe(_)) && !value.starts_with("git+") && !is_recipe {
         return Ok(Origin::Model(value.to_string()));
     }
     Ok(origin)
@@ -434,22 +447,28 @@ impl Source {
         Err(Stop::Failed(none))
     }
 
-    /// Check local recipes before fetching full weights.
+    /// Sizes recipes before their fetch, and live models together.
     pub(crate) fn serve_options(mut self, flags: &[String]) -> Result<Options, Stop> {
-        if matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
-            && let Some(recipe) = &self.recipe
-            && (recipe.weights.hf.is_some() || !recipe.profile.is_empty())
-        {
-            let end = flags
-                .iter()
-                .position(|f| f == "--also")
-                .unwrap_or(flags.len());
-            let flags = &flags[..end];
+        let end = flags
+            .iter()
+            .position(|f| f == "--also")
+            .unwrap_or(flags.len());
+        let early = matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
+            && self
+                .recipe
+                .as_ref()
+                .is_some_and(|r| r.weights.hf.is_some() || !r.profile.is_empty());
+        if early {
             self.files = Files::Headers;
-            crate::size::preflight(self.one(flags)?)?;
+            crate::size::preflight(self.one(&flags[..end])?)?;
             self.files = Files::Whole;
         }
-        self.options(flags)
+        let options = self.options(flags)?;
+        // Live holds all its models at once: size them first.
+        if options.live() && !early {
+            crate::size::preflight(self.one(&flags[..end])?)?;
+        }
+        Ok(options)
     }
 
     /// Serve options. Each `--also` starts one more model.
@@ -499,6 +518,21 @@ impl Source {
             Some(r) => Some(r.clone()),
             None => None,
         };
+        // A given `--draft auto` needs the bundled drafter.
+        let resolved = resolved.map(|mut r| {
+            if rest.windows(2).any(|w| w[0] == "--draft" && w[1] == "auto") {
+                r.serve.insert("draft".into(), "auto".into());
+            }
+            // A given manifest picks the companion files to fetch.
+            for w in rest.windows(2) {
+                if matches!(w[0].as_str(), "--asr-manifest" | "--tts-manifest") {
+                    let key = w[0].trim_start_matches("--");
+                    r.serve.remove(key);
+                    r.serve.insert(key.replace('-', "_"), w[1].clone().into());
+                }
+            }
+            r
+        });
         if let Some(r) = &resolved {
             let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
             if custom.is_none() {

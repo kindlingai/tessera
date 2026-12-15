@@ -15,6 +15,9 @@ pub mod kindling;
 mod kindling_test;
 #[cfg(test)]
 mod lib_test;
+mod live;
+#[cfg(test)]
+mod live_test;
 mod loader;
 #[cfg(test)]
 mod loader_test;
@@ -25,12 +28,16 @@ mod profile_test;
 mod source;
 #[cfg(test)]
 mod source_test;
+mod tuned;
+#[cfg(test)]
+mod tuned_test;
 
 pub use catalog::{Catalog, Miss, Pick};
 pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
 pub use source::Source;
 pub use tessera_engine::progress;
+pub use tuned::tuned_toml;
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -56,6 +63,8 @@ pub enum Error {
     Kindling(String),
     #[error("recipe profile: {0}")]
     Profile(String),
+    #[error("tuned recipe: {0}")]
+    Tuned(String),
     #[error("recipe draft: {0}")]
     Draft(String),
     #[error("weights need exactly one of path or hf")]
@@ -72,6 +81,8 @@ pub struct Weights {
     pub path: Option<PathBuf>,
     /// `owner/name@commit` on Hugging Face.
     pub hf: Option<String>,
+    /// One weight file inside the repository or directory.
+    pub file: Option<String>,
     /// More `owner/name@commit` repositories, each passed to serve
     /// as `--<name> <dir>`.
     #[serde(default)]
@@ -127,18 +138,37 @@ pub struct Recipe {
     /// Whether `[lower.pins]` names `kept`.
     #[serde(skip)]
     pub(crate) names_kept: bool,
+    /// Whether this recipe came from a remote source.
+    #[serde(skip)]
+    pub(crate) remote: bool,
 }
 
 impl Recipe {
     /// Reads `source`, cloned into `cache` when remote.
     pub fn open(source: &str, cache: Option<&Path>) -> Result<Self, Error> {
-        let dir = Source::parse(source)?.resolve(cache)?;
-        Self::read(&dir)
+        let parsed = Source::parse(source)?;
+        let remote = matches!(parsed, Source::Git { .. });
+        let dir = parsed.resolve(cache)?;
+        let mut recipe = Self::read(&dir)?;
+        recipe.remote = remote;
+        if remote {
+            check_remote(&recipe, source)?;
+        }
+        Ok(recipe)
     }
 
-    /// Reads `recipe.toml` in `dir`.
+    /// Reads `recipe.toml` in `dir`, or a `.toml` file.
     pub fn read(dir: &Path) -> Result<Self, Error> {
-        let path = dir.join("recipe.toml");
+        let is_file = dir.is_file()
+            || (!dir.exists()
+                && dir
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml")));
+        let path = match is_file {
+            true => dir.to_path_buf(),
+            false => dir.join("recipe.toml"),
+        };
         let text = std::fs::read_to_string(&path).map_err(io(&path))?;
         Self::parse(&text, &path)
     }
@@ -151,7 +181,8 @@ impl Recipe {
         let pins = table.get("lower").and_then(|l| l.get("pins"));
         recipe.names_kept = pins.is_some_and(|p| p.get("kept").is_some());
         check_draft_lower(recipe.draft.as_ref().and_then(|d| d.lower.as_ref()))?;
-        recipe.dir = path.parent().unwrap_or(path).to_path_buf();
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        recipe.dir = parent.unwrap_or_else(|| Path::new(".")).to_path_buf();
         Ok(recipe)
     }
 
@@ -185,6 +216,12 @@ impl Recipe {
             return Ok(None);
         };
         let file = match path.join("Cargo.toml").is_file() {
+            true if self.remote => {
+                return Err(Error::Source(
+                    self.name.clone(),
+                    "remote recipe cannot build a crate: clone and pass a local folder",
+                ));
+            }
             true => build::module(&path, cache.ok_or(Error::NoCache)?)?,
             false => path,
         };
@@ -209,8 +246,13 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<PathBuf, Error> {
-        match (&self.weights.path, &self.weights.hf) {
-            (Some(path), None) => Ok(self.dir.join(path)),
+        if let Some(file) = &self.weights.file
+            && (file.is_empty() || !safe_path(file))
+        {
+            return Err(Error::Source(file.into(), "unsafe weight file path"));
+        }
+        let dir = match (&self.weights.path, &self.weights.hf) {
+            (Some(path), None) => self.dir.join(path),
             (None, Some(hf)) => {
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
                 hub::snapshot(
@@ -220,11 +262,17 @@ impl Recipe {
                     progress,
                     self.weights.width,
                     manifest,
+                    self.weights.file.as_deref(),
+                    self.drafts(),
                     files,
-                )
+                )?
             }
-            _ => Err(Error::Weights),
-        }
+            _ => return Err(Error::Weights),
+        };
+        Ok(match &self.weights.file {
+            Some(file) => dir.join(file),
+            None => dir,
+        })
     }
 
     /// Each extra repository, fetched into `cache`, as a serve flag.
@@ -247,11 +295,35 @@ impl Recipe {
     ) -> Result<Vec<(String, PathBuf)>, Error> {
         let mut flags = Vec::new();
         for (name, spec) in &self.weights.extra {
+            if self.serve_sets(name) {
+                continue;
+            }
             let cache = cache.ok_or(Error::NoCache)?;
-            let dir = hub::snapshot(spec, cache, token, progress, None, None, files)?;
+            // Extras are fetched whole, drafter included.
+            let manifest = self.companion_manifest(name);
+            let dir = hub::snapshot(
+                spec, cache, token, progress, None, manifest, None, true, files,
+            )?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
         Ok(flags)
+    }
+
+    /// Whether serve uses the bundled drafter, in any profile.
+    pub fn drafts(&self) -> bool {
+        let auto =
+            |serve: &toml::Table| serve.get("draft").and_then(toml::Value::as_str) == Some("auto");
+        auto(&self.serve) || self.profile.values().any(|p| auto(&p.serve))
+    }
+
+    /// Whether a `[serve]` flag replaces the extra.
+    fn serve_sets(&self, extra: &str) -> bool {
+        let key = extra.replace('-', "_");
+        self.profile.is_empty()
+            && self
+                .serve
+                .iter()
+                .any(|(k, v)| k.replace('-', "_") == key && *v != toml::Value::Boolean(false))
     }
 
     /// `[config]` as JSON tables, by file.
@@ -317,6 +389,163 @@ pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Resul
                 "[draft.lower] cannot set `{spot}`: put spec:* knobs in [lower]"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Safe `[serve]` flags allowed unconditionally in remote recipes.
+pub const REMOTE_ALLOW: &[&str] = &[
+    "allow_weight_streaming",
+    "attic",
+    "bounded_kv",
+    "bounded_kv_bias_scale",
+    "bounded_kv_prefix",
+    "classes",
+    "default_reasoning_effort",
+    "default_thinking_budget",
+    "diarizer_manifest",
+    "draft_shape",
+    "dtype",
+    "explain_lowering",
+    "guided",
+    "head_dtype",
+    "image_size",
+    "kv_cache_tokens",
+    "kv_dtype",
+    "kv_keep",
+    "kv_system_after",
+    "layers",
+    "loop_guard",
+    "manifest",
+    "max_batch_rows",
+    "max_connections",
+    "max_model_len",
+    "moe",
+    "mtp",
+    "no_host_embed",
+    "parts",
+    "prefix_marks",
+    "priority",
+    "read_threads",
+    "reads",
+    "reject_unknown_fields",
+    "require_fast_path",
+    "require_favored",
+    "reuse_prefix",
+    "sampling_defaults",
+    "served_model_name",
+    "shape",
+    "slots",
+    "spec_adaptive",
+    "spec_len",
+    "stage_weights",
+    "sum_wire",
+    "sums",
+    "swap_quantum",
+    "task",
+    "voc_strides",
+    "weight_dtype",
+];
+
+/// `[serve]` flags allowed in remote recipes with restricted values.
+pub const REMOTE_CHECKED: &[&str] = &[
+    "asr_batch",
+    "asr_manifest",
+    "asr_priority",
+    "draft",
+    "kv_store",
+    "live_tts_ahead_ms",
+    "tts_context",
+    "tts_manifest",
+    "tts_slots",
+    "vision_path",
+];
+
+/// Companion weight flags allowed in remote `[weights.extra]`.
+pub const REMOTE_EXTRA: &[&str] = &[
+    "asr",
+    "clip",
+    "codec_path",
+    "diarizer",
+    "draft",
+    "tts",
+    "vad",
+    "vision_path",
+];
+
+const UNSAFE_SERVE: &str =
+    "remote recipe sets disallowed script, [serve], or [weights.extra] option";
+
+/// Allows only `false` or `"auto"` for remote `--draft`.
+fn safe_draft(value: &toml::Value) -> bool {
+    matches!(value, toml::Value::Boolean(false)) || value.as_str() == Some("auto")
+}
+
+/// Allows only keyword modes for remote `--vision-path`.
+fn safe_vision(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Boolean(false) => true,
+        toml::Value::String(s) => matches!(s.as_str(), "auto" | "off" | "none"),
+        _ => false,
+    }
+}
+
+/// Allows only disabled or RAM-only `--kv-store` specs.
+fn safe_kv_store(value: &toml::Value) -> bool {
+    let ok = |s: &str| {
+        !s.trim_start().starts_with('@')
+            && tessera_engine::kv::KvConfig::parse(s).is_ok_and(|cfg| {
+                cfg.tiers
+                    .iter()
+                    .all(|t| matches!(t.store, tessera_engine::kv::StoreKind::Ram { .. }))
+            })
+    };
+    match value {
+        toml::Value::Boolean(false) => true,
+        toml::Value::String(s) => ok(s),
+        toml::Value::Array(items) => items.iter().all(|v| v.as_str().is_some_and(ok)),
+        _ => false,
+    }
+}
+
+/// Whether one `[serve]` entry is safe for remote recipes.
+fn safe_serve_entry(key: &str, value: &toml::Value) -> bool {
+    let norm = key.replace('-', "_");
+    match norm.as_str() {
+        "draft" => safe_draft(value),
+        "vision_path" => safe_vision(value),
+        "kv_store" => safe_kv_store(value),
+        other => live::knob(other, value).unwrap_or_else(|| REMOTE_ALLOW.contains(&other)),
+    }
+}
+
+/// Whether `[weights.extra]` keys and repositories are safe for remote recipes.
+fn safe_extras(extra: &BTreeMap<String, String>) -> bool {
+    extra
+        .iter()
+        .all(|(k, spec)| REMOTE_EXTRA.contains(&k.replace('-', "_").as_str()) && live::pin(spec))
+}
+
+/// Rejects disallowed scripts, serve, or extra weights remotely.
+pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
+    let allowed = |table: &toml::Table| table.iter().all(|(k, v)| safe_serve_entry(k, v));
+    let has_script = recipe.script.is_some() || recipe.profile.values().any(|p| p.script.is_some());
+    let extras_ok = safe_extras(&recipe.weights.extra)
+        && recipe
+            .profile
+            .values()
+            .all(|p| p.weights.as_ref().is_none_or(|w| safe_extras(&w.extra)));
+    if has_script
+        || !extras_ok
+        || !allowed(&recipe.serve)
+        || !recipe.profile.values().all(|p| allowed(&p.serve))
+    {
+        return Err(Error::Source(source.into(), UNSAFE_SERVE));
+    }
+    live::check(recipe).map_err(|why| Error::Source(source.into(), why))?;
+    for (name, prof) in &recipe.profile {
+        let flat = profile::apply(recipe, name, prof)?;
+        live::check(&flat).map_err(|why| Error::Source(source.into(), why))?;
     }
     Ok(())
 }

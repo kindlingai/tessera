@@ -99,7 +99,6 @@ fn flags_pick_entries() {
     let pr = lowering(&page, None);
     assert_eq!((pr.kept.name(), pr.kept_rows), ("paged", Some(1024)));
 }
-
 #[test]
 fn dtypes_fold() {
     let mut lower = Recipe::default();
@@ -196,14 +195,12 @@ fn dtypes_fold() {
         "f32"
     );
 }
-
 fn with_backend(backend: DevicePick) -> Settings {
     Settings {
         backend,
         ..Settings::default()
     }
 }
-
 #[test]
 fn deep_warm_fails_offline() {
     let mut cfg = mla::Config::glm53_small();
@@ -261,12 +258,10 @@ fn deep_warm_fails_offline() {
         "{err}"
     );
 }
-
 /// Reopens as `Source::reload` does, over a faux model.
 fn reloaded(o: &Options, now: &Recipe) -> (Opened, Recipe, Option<String>) {
     reopen(now, Recipe::default(), |r: &Recipe| opened(o, r)).unwrap()
 }
-
 /// Opens a faux model under `r`, as `Source::engine_as` does.
 fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
     let settings = host_settings();
@@ -278,7 +273,6 @@ fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
     let kv_on = kv_ready(o, &settings, &mut engine, &Progress::default())?;
     Ok((engine, kv_on))
 }
-
 #[test]
 fn kv_rolls_back() {
     let [lead, other] = pair();
@@ -308,7 +302,6 @@ fn kv_rolls_back() {
     let (kv_on, paged, failed) = follower.join().unwrap();
     assert!(kv_on && paged && failed.contains("kv store"), "{failed}");
 }
-
 #[test]
 fn kv_kinds_differ() {
     let [lead, other] = pair();
@@ -328,7 +321,6 @@ fn kv_kinds_differ() {
         assert!(failed.contains("ranks differ, kinds [0, 2]"), "{failed}");
     }
 }
-
 /// Options for `ranks`, with `kv_stores`.
 fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
     Options {

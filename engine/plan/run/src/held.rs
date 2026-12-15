@@ -163,9 +163,11 @@ impl Held {
 
     /// Accessible bytes of `slot`: kept room, else `slot.bytes()`.
     pub fn span(&self, slot: Slot) -> usize {
-        let key = (self.bound[slot.buffer as usize], slot.start());
+        let Some(&buf) = self.bound.get(slot.buffer as usize) else {
+            return slot.bytes();
+        };
         self.kept_spans
-            .get(&key)
+            .get(&(buf, slot.start()))
             .copied()
             .unwrap_or_else(|| slot.bytes())
     }
@@ -208,6 +210,11 @@ impl Held {
             }
         }
         out.into_iter().map(|o| o.expect("host memory")).collect()
+    }
+
+    /// Underlying `(buffer_index, byte_offset, byte_len)` for `slot`.
+    pub fn slot_id(&self, slot: Slot) -> (usize, usize, usize) {
+        (self.bound[slot.buffer as usize], slot.start(), slot.bytes())
     }
 
     pub fn view(&self, slot: Slot) -> View<'_> {

@@ -1,10 +1,16 @@
 //! Synthetic bundle and multi-session streaming runner parity tests.
 
-use super::{AsrSessionConfig, AsrStreamError, NemotronAsrStreamRunner};
+use super::worker::WorkerState;
+use super::{
+    AsrSessionConfig, AsrStreamError, NemotronAsrSession, NemotronAsrStreamRunner, metrics,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
+use tessera_bundle_core::Overrides;
 use tessera_engine::Settings;
+use tessera_engine::metrics::CounterWindow;
 use tessera_testkit::{Noise, Scratch, max_abs_diff};
 
 const TINY_CFG: &str = r#"{"architectures":["Nemotron3_5AsrForRNNT"],"model_type":"nemotron3_5_asr","hidden_act":"relu","vocab_size":16,"blank_token_id":15,"decoder_hidden_size":16,"num_decoder_layers":2,"num_prompts":4,"default_prompt_id":1,"prompt_intermediate_size":32,"max_symbols_per_step":3,"encoder_config":{"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":64,"num_mel_bins":128,"subsampling_factor":8,"subsampling_conv_channels":16,"subsampling_conv_kernel_size":3,"subsampling_conv_stride":2,"conv_kernel_size":9,"sliding_window":9,"max_position_embeddings":128,"scale_input":false,"hidden_act":"silu","default_num_lookahead_tokens":3,"supported_num_lookahead_tokens":[3,0]}}"#;
@@ -31,7 +37,7 @@ impl Builder {
     }
 }
 
-fn write_tiny_model(dir: &Path) {
+pub(super) fn write_tiny_model(dir: &Path) {
     fs::write(dir.join("config.json"), TINY_CFG).unwrap();
     let pdict = r#"{"prompt_dictionary":{"en":0,"auto":1,"de":2,"es":3}}"#;
     fs::write(dir.join("processor_config.json"), pdict).unwrap();
@@ -99,6 +105,20 @@ fn runner_parity() {
     assert_eq!(r.info().model, "nemotron_asr_stream");
     assert_eq!((r.info().frame_ms, r.config().encoder.layers), (80, 2));
     assert_eq!(r.devices().len(), 4);
+    let win = CounterWindow::start(&metrics::ASR_STREAM);
+    let (n, sum) = (metrics::CHUNK_SECONDS.count(), metrics::CHUNK_SECONDS.sum());
+    let ms = Duration::from_millis;
+    metrics::chunk(80_000, ms(10), ms(100));
+    metrics::chunk(80_000, Duration::ZERO, ms(50));
+    let d = win.finish();
+    let got = |name: &str| d[name];
+    assert_eq!(metrics::CHUNK_SECONDS.count() - n, 2);
+    assert_eq!(metrics::CHUNK_SECONDS.sum() - sum, 150_000);
+    assert_eq!(got("tessera:asr_stream_chunks_total"), 2);
+    assert_eq!(got("tessera:asr_stream_chunk_us_total"), 150_000);
+    assert_eq!(got("tessera:asr_stream_chunk_queue_us_total"), 10_000);
+    assert_eq!(got("tessera:asr_stream_chunk_budget_us_total"), 160_000);
+    assert_eq!(got("tessera:asr_stream_chunk_deadline_misses_total"), 1);
     let mk = |l: Option<&str>, lookahead| AsrSessionConfig {
         language: l.map(Into::into),
         lookahead,
@@ -153,4 +173,88 @@ fn runner_parity() {
     assert_eq!((ws[2].word.as_str(), ws[3].word.as_str()), ("a", "b"));
     assert!(ws[3].end <= 0.70);
     assert!(super::words::words_from_tokens(&hf, &[0], &[], 0.08, 1.0).is_empty());
+
+    let win = CounterWindow::start(&metrics::ASR_STREAM);
+    let mut s3 = r.open_stream(&mk(None, Some(0))).unwrap();
+    let _ = (s3.push_pcm_16k(&pcm).unwrap(), s3.flush().unwrap());
+    let d = win.finish();
+    let chunks = d["tessera:asr_stream_chunks_total"];
+    assert!(chunks >= 2);
+    assert_eq!(
+        d["tessera:asr_stream_chunk_budget_us_total"],
+        chunks * 80_000
+    );
+    assert!(d["tessera:asr_stream_chunk_queue_us_total"] <= d["tessera:asr_stream_chunk_us_total"]);
+    let text = tessera_engine::metrics::text();
+    assert!(text.contains("# TYPE tessera:asr_stream_chunk_deadline_misses_total counter"));
+    assert!(text.contains("tessera:asr_stream_chunk_seconds_bucket{le=\"0.08\"}"));
+}
+
+fn open(r: &NemotronAsrStreamRunner, lang: &str, lookahead: usize) -> NemotronAsrSession {
+    let cfg = AsrSessionConfig {
+        language: Some(lang.into()),
+        lookahead: Some(lookahead),
+    };
+    r.open_stream(&cfg).unwrap()
+}
+
+fn tone(seed: usize, len: usize) -> Vec<f32> {
+    let f = 0.021 + 0.007 * seed as f32;
+    (0..len).map(|i| (i as f32 * f).sin() * 0.25).collect()
+}
+
+#[test]
+fn batched_sessions_match() {
+    let dir = Scratch::new("nemotron_asr_batch");
+    write_tiny_model(&dir);
+    let (o, s) = (Overrides::default(), Settings::default());
+    let r = NemotronAsrStreamRunner::open_batched(&dir, None, &o, &s, 1024, 4).unwrap();
+    let mut w = WorkerState::open(&dir, None, r.config().clone(), &s).unwrap();
+    let trio = || -> Vec<_> { ["en", "de", "es"].iter().map(|l| open(&r, l, 3)).collect() };
+    let (mut solo, mut both) = (trio(), trio());
+    let win = CounterWindow::start(&metrics::ASR_STREAM);
+    for round in 0..8 {
+        for i in (0..3).filter(|&i| round == if i < 2 { 0 } else { 2 }) {
+            solo[i].buffer_pcm(&tone(i, 24_000));
+            both[i].buffer_pcm(&tone(i, 24_000));
+        }
+        let (mut reqs, mut flights) = (Vec::new(), Vec::new());
+        for i in 0..3 {
+            let (Some((mels, t)), _) = (both[i].pop_mel_chunk(false), solo[i].pop_mel_chunk(false))
+            else {
+                continue;
+            };
+            let (req, flight) = solo[i].begin_chunk(&mels, t);
+            w.run_chunks(vec![req]);
+            solo[i].finish_chunk(flight).unwrap();
+            let (req, flight) = both[i].begin_chunk(&mels, t);
+            reqs.push(req);
+            flights.push((i, flight));
+        }
+        w.run_chunks(reqs);
+        for (i, flight) in flights {
+            both[i].finish_chunk(flight).unwrap();
+        }
+        for (a, b) in solo.iter().zip(&both) {
+            assert_eq!((a.tokens(), a.valid_cache()), (b.tokens(), b.valid_cache()));
+            assert!(max_abs_diff(a.last_enc_proj(), b.last_enc_proj()) < 1e-4);
+        }
+    }
+    let d = win.finish();
+    assert!(d["tessera:asr_stream_batches_total"] < d["tessera:asr_stream_chunks_total"]);
+    // Threads with mixed lookaheads share the queue.
+    let run = |i: usize| {
+        let mut sess = open(&r, ["en", "de", "es", "auto"][i], i % 2 * 3);
+        for c in tone(i, 20_000).chunks(1000) {
+            sess.push_pcm_16k(c).unwrap();
+        }
+        sess.tokens().to_vec()
+    };
+    let want: Vec<_> = (0..4).map(&run).collect();
+    let got: Vec<_> = std::thread::scope(|sc| {
+        let run = &run;
+        let hs: Vec<_> = (0..4).map(|i| sc.spawn(move || run(i))).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(want, got);
 }

@@ -6,6 +6,9 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
+pub mod bounded_compact;
+mod bounded_io;
+pub mod bounded_kv;
 pub mod coalesce;
 pub mod guide;
 #[cfg(test)]
@@ -15,10 +18,12 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+mod live;
 mod place;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;
+pub mod recipe_key;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
@@ -30,6 +35,16 @@ mod taps;
 mod taps_test;
 pub mod visual;
 
+#[cfg(test)]
+mod bounded_compact_test;
+#[cfg(test)]
+mod bounded_io_test;
+#[cfg(test)]
+mod bounded_kv_test;
+
+pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
+pub use bounded_io::{chunk_picks, global_kept_bytes};
+pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
 pub use coalesce::{
     CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
 };
@@ -37,10 +52,14 @@ pub use guide::{Allowed, Edit, Guide, Rules};
 pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
+pub use live::{Live, LiveMark};
 pub use place::{Place, open_rank, resolve_activations, resolve_engine, stored_device};
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
-pub use slot_snaps::{SlotSnaps, release_snaps, snap_need};
+pub use slot_snaps::{
+    SlotSnaps, StateOp, check_launch_head, decode_launch, decode_state_frame, encode_launch,
+    encode_state_frame, release_snaps, snap_need, state_ops_fit,
+};
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
 pub use visual::match_key;
 
@@ -405,6 +424,8 @@ pub enum Error {
     Guided,
     #[error("a rank message does not decode")]
     Wire,
+    #[error("live sequence: {0}")]
+    Live(&'static str),
 }
 
 /// A token at a position, in a slot's sequence.

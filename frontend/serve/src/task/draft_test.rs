@@ -1,10 +1,12 @@
-use super::draft::{SpecRun, serve_tuned};
-use super::intake::{Arrival, Feed};
+use super::draft::{SpecRun, retune_step, serve_tuned, settle};
+use super::intake::{Arrival, Feed, Waker};
+use super::tune::{Asked, ReloadMode, Tuner};
 use std::sync::mpsc;
 use tessera_engine::metrics::WAITING;
-use tessera_engine::{Error, Request, Settings, Sink, SpecStats};
-use tessera_tasks::Job;
-
+use tessera_engine::{Engine, Error, Norm, Recipe, Request, Settings, Sink, SpecStats};
+use tessera_engine::{testing::host_settings, turns::Turns};
+use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
+use tessera_tasks::{Job, api::Tune};
 #[test]
 fn draft_waiting_metrics() {
     struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize);
@@ -44,7 +46,6 @@ fn draft_waiting_metrics() {
     drop(peer);
     assert_eq!(WAITING.get(), 0);
 }
-
 #[test]
 fn mtp_recipe_paged() {
     let (s, mut o) = (
@@ -56,25 +57,27 @@ fn mtp_recipe_paged() {
     o.kv_stores.push("ram:,size=1M".into());
     assert!(d(&o).kept.page().is_some());
 }
-
 #[test]
 fn retune_target_paths() {
-    use super::{draft::retune_target, intake::Waker, tune::Asked, tune::ReloadMode, tune::Tuner};
-    use tessera_engine::{Engine, Norm, Recipe, turns::Turns};
-    use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
-    use tessera_tasks::api::Tune;
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
     let o = crate::start::Options::default();
-    let (s, mut cur) = (tessera_engine::testing::host_settings(), Recipe::default());
+    let (s, mut cur) = (host_settings(), Recipe::default());
     cur.shape.set("spec:tree_budget", 8).unwrap();
     let mut eng = Engine::open(g.clone(), 16, &cur, &s).unwrap();
-    let ask = Turns::new(crate::mocks::RULES).seat("m", 0, 0).asker();
-    let t = Tuner::new("m", &eng, &g, 4, &cur, (Waker::Seat(ask), None))
+    let seat = Turns::new(tessera_routes::mocks::RULES).seat("m", 0, 0);
+    seat.loaded(1, 0.0, 1);
+    let t = Tuner::new("m", &eng, &g, 4, &cur, (Waker::Seat(seat.asker()), None))
         .reload_mode(ReloadMode::Retune);
-    let call = |e: &mut Engine, c: &mut Recipe, a| retune_target((&o, &s), (e, c), a, &t, (4, 8));
+    let call = |e: &mut Engine, c: &mut Recipe, a: Asked| {
+        let (err, fatal) = retune_step((&o, &s), (e, c), a.recipe, (4, 8));
+        settle(&t, fatal, |t| t.loaded(e, c, 0.0, err))
+    };
     let ok = br#"{"recipe":{"shape":[["spec:tree_budget",8],["attn_res:warps",4]]}}"#;
-    assert_eq!(t.apply(ok).unwrap()["live"], false);
-    call(&mut eng, &mut cur, t.take().unwrap()).unwrap();
+    let step = tessera_engine::turns::Turn::Step { admit: true };
+    assert!(t.apply(ok).unwrap()["live"] == false && seat.next() == step);
+    let taken = t.take().unwrap();
+    seat.stepped((false, 0), 1);
+    assert!(call(&mut eng, &mut cur, taken).is_ok() && seat.next() == step);
     let r = t.recipe();
     assert_eq!((r["loads"].as_u64(), r["error"].is_null()), (Some(1), true));
     assert_eq!(eng.knob("attn_res", "warps", 1), Some(4));
@@ -87,9 +90,22 @@ fn retune_target_paths() {
     (bad.favor, bad.require_favored) = (Some("no_such_rule".into()), true);
     let a = Asked {
         recipe: bad,
+        draft: None,
         ask: vec![],
         live: false,
+        draft_reset: false,
+        force: false,
     };
-    let err = call(&mut eng, &mut cur, a).unwrap_err();
-    assert_eq!(t.recipe()["error"].as_str(), Some(err.as_str()));
+    let err = {
+        t.apply(br#"{"force":true}"#).unwrap();
+        t.take().unwrap();
+        call(&mut eng, &mut cur, a).unwrap_err()
+    };
+    let r = t.recipe();
+    assert_eq!(
+        (r["error"].as_str(), &r["closed"]),
+        (Some(err.as_str()), &true.into())
+    );
+    assert_eq!(r["recipe"], serde_json::json!(cur));
+    assert!(t.apply(ok).unwrap_err().contains("worker stopped"));
 }

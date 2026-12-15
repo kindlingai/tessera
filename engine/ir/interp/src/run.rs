@@ -880,7 +880,8 @@ impl Context<'_> {
             Op::Attend(a) if a.tree => crate::cpu_tree_attn::eval_attend(num, a, args),
             Op::Attend(a) if a.ragged => {
                 let keys = a.ids_arg().map(|i| args[i]);
-                let extra = [a.sinks_arg(), a.rel_bias_arg()].map(|i| i.map(|i| args[i]));
+                let extra = [a.sinks_arg(), a.rel_bias_arg(), a.slot_bias_arg()]
+                    .map(|i| i.map(|i| args[i]));
                 cpu::attend_rows(
                     num,
                     a,
@@ -892,7 +893,8 @@ impl Context<'_> {
             }
             Op::Attend(a) => {
                 let keys = a.ids_arg().map(|i| args[i]);
-                let extra = [a.sinks_arg(), a.rel_bias_arg()].map(|i| i.map(|i| args[i]));
+                let extra = [a.sinks_arg(), a.rel_bias_arg(), a.slot_bias_arg()]
+                    .map(|i| i.map(|i| args[i]));
                 cpu::attend(num, a, [args[0], args[1], args[2]], keys, extra)
             }
             Op::Conv(c) => cpu::conv(args[0], args[1], c.dilation as usize),
@@ -927,6 +929,7 @@ impl Context<'_> {
             Op::View(v) => self.view(v, args[0]),
             Op::Cast(dtype) => Ok(args[0].cast(*dtype)?),
             Op::Mean(axis) => cpu::mean(num, args[0], *axis as usize, None),
+            Op::Max(axis) => crate::cpu_tree::max_axis(args[0], *axis as usize),
             Op::Mix(axis) => cpu::mean(num, args[0], *axis as usize, Some(args[1])),
         }
     }

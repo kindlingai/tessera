@@ -1,24 +1,29 @@
 //! Tasks and pipelines the server loads, one file each.
 
 use crate::start::Options;
-use crate::{Model, Slot};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_engine::turns::{Seated, Turns};
-use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Tokens};
+use tessera_routes::{Model, Slot};
+use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Speech, StreamAsr, Tokens};
 
+mod bounded;
+pub(crate) mod clef;
 pub(crate) mod diarize;
 pub(crate) mod draft;
 pub(crate) mod embed;
 pub(crate) mod generate;
 pub(crate) mod klein;
+pub(crate) mod live;
 pub(crate) mod mtp;
+pub(crate) mod priority;
 pub(crate) mod speech;
 pub(crate) mod sprite;
 pub(crate) mod transcribe;
 pub(crate) mod tune;
+pub(crate) mod video;
 
 #[cfg(test)]
 mod draft_test;
@@ -27,6 +32,8 @@ mod generate_test;
 pub(crate) mod intake;
 #[cfg(test)]
 mod intake_test;
+#[cfg(test)]
+mod priority_test;
 
 crate::gather! {
     /// Every task entry linked into this server.
@@ -134,6 +141,17 @@ pub struct Load<'a> {
     pub turns: &'a Arc<Turns>,
     /// Values for sampling knobs a request leaves unset.
     pub sampling: SamplingDefaults,
+    /// Input, then speech, then text.
+    pub priority: Option<priority::Gates>,
+    /// Models that `fill` adds to the filled model.
+    pub beside: Mutex<Beside>,
+}
+
+/// Models a task loads first, for `fill` to attach.
+#[derive(Default)]
+pub struct Beside {
+    pub asr: Option<Arc<dyn StreamAsr>>,
+    pub speech: Option<Arc<dyn Speech>>,
 }
 
 /// Runs `f` inside one progress step and finishes on `Ok`.
@@ -175,6 +193,11 @@ impl<'a> Load<'a> {
             asks,
             turns,
             sampling: SamplingDefaults::default(),
+            beside: Mutex::default(),
+            priority: options
+                .given
+                .contains_key("--asr-priority")
+                .then(Default::default),
         }
     }
 
@@ -200,9 +223,14 @@ impl<'a> Load<'a> {
 
     /// A seat for this model, sized by its files.
     pub fn seat(&self) -> Seated {
-        let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
-        let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
-        let bytes = sizes.filter(|m| m.is_file()).map(|m| m.len()).sum();
+        let bytes = match std::fs::metadata(&self.options.model) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => {
+                let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
+                let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
+                sizes.filter(|m| m.is_file()).map(|m| m.len()).sum()
+            }
+        };
         (self.turns).seat(&self.info.name, self.options.priority, bytes)
     }
 
@@ -229,25 +257,22 @@ impl<'a> Load<'a> {
 
     /// Fills the slot. Traits `with` leaves empty answer 404.
     pub fn fill(&self, tokens: Arc<dyn Tokens>, with: impl FnOnce(&mut Model)) {
+        let beside = std::mem::take(&mut *self.beside.lock().expect("the beside lock"));
         let mut model = Model {
-            info: self.info.clone(),
-            tokens,
-            chat: None,
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
             default_sampling: self.sampling,
-            generator: None,
-            embed: None,
-            image: None,
-            score: None,
-            diarize: None,
-            speech: None,
-            stream_asr: None,
+            speech: beside.speech,
+            stream_asr: beside.asr,
             strict: self.options.strict,
             asks: self.asks.clone(),
-            tune: None,
+            ..Model::new(self.info.clone(), tokens)
         };
         with(&mut model);
+        if let Some(gates) = &self.priority {
+            let asr = model.stream_asr.take();
+            model.stream_asr = asr.map(|asr| priority::Prioritized::wrap(asr, gates.input.clone()));
+        }
         let _ = self.slot.set(model);
         self.ready();
     }
@@ -316,14 +341,16 @@ pub(crate) fn usage() -> String {
     out
 }
 
-/// The pipeline class: the recipe's, else `model_index.json`'s.
+/// The pipeline class: the recipe's, else the model index's.
 fn class(options: &Options) -> Result<String, String> {
-    const FILE: &str = "model_index.json";
-    let index = options.model.join(FILE);
-    let path = index.is_file().then_some(index.as_path());
-    let class = (options.config).read(FILE, path, |k| k.need::<String>(&["_class_name"]));
+    let files = ["model_index.json", "modular_model_index.json"];
+    let held = |file: &&str| options.model.join(file).is_file();
+    let file = files.into_iter().find(held).unwrap_or(files[0]);
+    let path = options.model.join(file);
+    let path = path.is_file().then_some(path.as_path());
+    let class = (options.config).read(file, path, |k| k.need::<String>(&["_class_name"]));
     let task = options.task;
-    class.map_err(|e| format!("--task {task} needs a class in {FILE} or the recipe:\n{e}"))
+    class.map_err(|e| format!("--task {task} needs a class in {file} or the recipe:\n{e}"))
 }
 
 /// The entry the options pick.

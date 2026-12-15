@@ -2424,6 +2424,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-recipe",
+ "tessera-routes",
  "tessera-script",
  "tessera-serve",
  "tessera-tasks",
@@ -2449,6 +2450,7 @@ dependencies = [
  "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
+ "tessera-linear",
  "tessera-lower",
  "tessera-run",
  "tessera-run-device",
@@ -2781,6 +2783,7 @@ dependencies = [
  "tessera-device",
  "tessera-device-grid",
  "tessera-engine-comm",
+ "tessera-engine-forward",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-gpukit",
@@ -2811,6 +2814,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-engine-forward"
+version = "0.1.0"
+dependencies = [
+ "tessera-engine-hooks",
+ "tessera-engine-settings",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-engine-hooks"
 version = "0.1.0"
 dependencies = [
@@ -2827,6 +2847,7 @@ dependencies = [
  "tessera-registry",
  "tessera-run",
  "tessera-testkit",
+ "tessera-trace",
  "thiserror",
 ]
 
@@ -2849,6 +2870,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-frontend-settings",
+ "tessera-recipe",
  "tessera-tasks",
  "tessera-tokenize",
 ]
@@ -3157,6 +3179,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-http",
+ "tessera-ws",
  "ureq",
 ]
 
@@ -3278,10 +3301,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-codegen",
+ "tessera-cuda-dflash",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
+ "tessera-metal-kernels",
  "tessera-models-core",
  "tessera-models-encoders",
  "tessera-models-moe",
@@ -3298,7 +3323,10 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-graph",
+ "tessera-interp",
  "tessera-models-core",
+ "tessera-testkit",
  "tessera-trace",
 ]
 
@@ -3459,6 +3487,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tessera-bundle",
+ "tessera-chat",
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-http",
@@ -3482,6 +3511,7 @@ dependencies = [
  "tessera-testkit",
  "thiserror",
  "toml",
+ "toml_edit",
  "ureq",
  "windows-sys 0.61.2",
 ]
@@ -3560,6 +3590,22 @@ dependencies = [
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-routes"
+version = "0.1.0"
+dependencies = [
+ "scattered-collect",
+ "serde",
+ "serde_json",
+ "tessera-chat",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-realtime",
+ "tessera-speech",
+ "tessera-tasks",
+ "tessera-video",
 ]
 
 [[package]]
@@ -3701,10 +3747,13 @@ dependencies = [
  "tessera-http",
  "tessera-models",
  "tessera-realtime",
+ "tessera-recipe",
+ "tessera-routes",
  "tessera-speech",
  "tessera-tasks",
  "tessera-testkit",
  "tessera-tokenize",
+ "tessera-video",
 ]
 
 [[package]]
@@ -3897,6 +3946,7 @@ dependencies = [
 name = "tessera-tokenize"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "fancy-regex",
  "rmp-serde",
  "serde",
@@ -3957,6 +4007,19 @@ dependencies = [
 [[package]]
 name = "tessera-turns"
 version = "0.1.0"
+
+[[package]]
+name = "tessera-video"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tessera-bundle",
+ "tessera-engine",
+ "tessera-http",
+ "tessera-tasks",
+ "tessera-tokenize",
+]
 
 [[package]]
 name = "tessera-wasm"

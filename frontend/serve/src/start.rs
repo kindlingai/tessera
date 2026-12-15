@@ -1,7 +1,6 @@
 //! Loads each model on a thread and serves HTTP.
 
 use crate::task::{self, Load};
-use crate::{Fault, Models, Slot};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -18,6 +17,7 @@ use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
 use tessera_frontend_comm::mentat::ClusterSession;
+use tessera_routes::{Fault, Models, Slot};
 use tessera_tasks::api::{Info, SamplingSource};
 use tessera_tasks::loopguard::Spec as LoopGuard;
 
@@ -127,7 +127,7 @@ pub struct Options {
     /// More models to serve beside this one.
     pub also: Vec<Options>,
     /// Optional pluggable store for `/v1/responses`.
-    pub response_store: Option<Arc<dyn crate::responses::ResponseStore>>,
+    pub response_store: Option<Arc<dyn tessera_routes::responses::ResponseStore>>,
 }
 
 impl Default for Options {
@@ -230,6 +230,11 @@ impl Options {
     /// Parsed `--overlay` and `--lora` specifications.
     pub fn overlay_config(&self) -> Result<OverlayConfig, String> {
         OverlayConfig::parse_all(&self.overlays)
+    }
+
+    /// Whether the task keeps several models resident together.
+    pub fn live(&self) -> bool {
+        self.task == "live"
     }
 
     /// Optional `--manifest` value from recipe or flags.
@@ -394,7 +399,7 @@ impl Options {
 
 /// Loads the model on a thread and waits for it.
 pub fn open(options: Options) -> Result<Slot, String> {
-    let (models, failed) = spawn_all(options, SamplingSource::Greedy);
+    let (models, failed) = spawn_all(options, SamplingSource::Greedy)?;
     let slot = models.named[0].1.clone();
     loop {
         match failed.recv_timeout(Duration::from_millis(20)) {
@@ -484,12 +489,16 @@ pub(crate) fn spawn_worker<F>(
 }
 
 /// Loads each model on a thread and sends back failures.
-fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, Receiver<String>) {
+fn spawn_all(
+    mut options: Options,
+    default_source: SamplingSource,
+) -> Result<(Models, Receiver<String>), String> {
+    task::live::unshared(&options)?;
     let turns = Turns::new(options.seating());
     let responses = options
         .response_store
         .take()
-        .unwrap_or_else(|| Arc::new(crate::responses::MemoryStore::default()));
+        .unwrap_or_else(|| Arc::new(tessera_routes::responses::MemoryStore::default()));
     let also = std::mem::take(&mut options.also);
     let count = 1 + also.len();
     let (failures, failed) = channel();
@@ -525,7 +534,7 @@ fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, R
             }
         });
     }
-    (
+    Ok((
         Models {
             named,
             fault,
@@ -533,7 +542,7 @@ fn spawn_all(mut options: Options, default_source: SamplingSource) -> (Models, R
             responses,
         },
         failed,
-    )
+    ))
 }
 
 /// Stops the active mentat session when `run` exits.
@@ -551,8 +560,8 @@ impl Drop for SessionGuard {
 pub fn run(mut options: Options) -> Result<(), String> {
     let (host, port) = (options.host.clone(), options.port);
     let port_file = options.port_file.take();
-    let limits = crate::http::Limits {
-        gate: Arc::new(crate::http::Capped::new(options.max_connections)),
+    let limits = tessera_http::Limits {
+        gate: Arc::new(tessera_http::Capped::new(options.max_connections)),
         cors: options.cors_origin.clone(),
         ..Default::default()
     };
@@ -588,7 +597,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let progress = options.progress.clone();
     let max_connections = options.max_connections;
     let drain = limits.drain.clone();
-    let (models, failed) = spawn_all(options, SamplingSource::Auto);
+    let (models, failed) = spawn_all(options, SamplingSource::Auto)?;
     let slots: Vec<Slot> = models.named.iter().map(|(_, s)| s.clone()).collect();
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
     let bound = listener.local_addr().map_err(|e| e.to_string())?;
@@ -600,7 +609,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let serving = std::thread::Builder::new()
         .name("serve-http".into())
         .spawn(move || {
-            crate::http::run(listener, limits, move |request| {
+            tessera_http::run(listener, limits, move |request| {
                 if let Some(expected) = key.as_deref()
                     && let Some(denied) = check_auth(expected, request)
                 {
@@ -667,9 +676,9 @@ fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.
 pub(crate) fn check_auth(
     expected: &str,
-    request: &crate::http::Request,
-) -> Option<crate::http::Response> {
-    if request.method == "GET" && crate::HEALTH.contains(&request.path.as_str()) {
+    request: &tessera_http::Request,
+) -> Option<tessera_http::Response> {
+    if request.method == "GET" && tessera_routes::HEALTH.contains(&request.path.as_str()) {
         return None;
     }
     let bearer = request.header("authorization").and_then(|v| {
@@ -701,12 +710,15 @@ pub(crate) fn check_auth(
             }
         })
     };
-    Some(crate::http::Response::json(401, &body))
+    Some(tessera_http::Response::json(401, &body))
 }
 
 /// Loads the model into `slot`.
 fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), String> {
     let mut settings = tessera_frontend_settings::read();
+    if settings.asks.is_some() {
+        settings.asks = Some(tessera_engine::Asks::default());
+    }
     settings.names = options.names.clone().or(settings.names);
     settings.weight_streaming |= options.allow_weight_streaming;
     settings.weight_staging |= options.stage_weights;
@@ -729,8 +741,8 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
     options.progress = step.progress();
     let mut load = Load::new(&options, info, &slot, step, settings.asks.clone(), turns);
     let source = options.sampling_source;
-    if options.ranks.rank() == 0 && (options.task == "generate" || source == SamplingSource::Model)
-    {
+    let samples = matches!(options.task, "generate" | "live");
+    if options.ranks.rank() == 0 && (samples || source == SamplingSource::Model) {
         load.sampling = source.read(&options.model, &options.config, |msg| {
             options.progress.note(msg)
         })?;

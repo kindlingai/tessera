@@ -1,22 +1,20 @@
-use super::tuner::{
-    Asked, Measure, Reload, ReloadMode, Tuner, plain_entries, prepare, prompts, reopen, run,
-    step_us, values,
-};
-use crate::Slot;
-use crate::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
+use super::tuner::{Asked, Measure, Reload, ReloadMode, Tuner, prepare, prompts, reopen, run};
+use super::{FIXED_REFUSAL, Fixed};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tessera_engine::testing::host_settings;
 use tessera_engine::turns::Turns;
-use tessera_engine::{
-    Engine, Graph, KnobEntry, KnobTable, Knobs, Norm, Pick, Recipe, Settings, Target,
-};
+use tessera_engine::{Drafter, Engine, Graph, Norm, Probe, Recipe};
 use tessera_models::decoder::{Config, stepper};
+use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_tasks::api::{Generator, Params, Sink};
-
+use tessera_routes::Slot;
+use tessera_routes::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
+use tessera_tasks::api::{Generator, Params, Sink, Tune};
+use tessera_tasks::tune::{Lowers, Phase, Rows, merge_recipe};
 /// The mocks, with a tuner over a host toy model.
 fn slot() -> Slot {
     tuned(ReloadMode::Full).0
@@ -24,16 +22,10 @@ fn slot() -> Slot {
 /// Host toy engine, graph, and a recipe barring `k`.
 fn toy() -> (Engine, Graph, Recipe) {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
-    let settings = Settings {
-        backend: Pick::Cpu,
-        ..Settings::default()
-    };
-    let mut recipe = Recipe {
-        barred: vec!["k".into()],
-        ..Recipe::default()
-    };
+    let mut recipe = Recipe::default();
+    recipe.barred.push("k".into());
     recipe.pins.mixed.insert("experts".into(), vec![2, 3]);
-    let engine = Engine::open(g.clone(), 16, &recipe, &settings).unwrap();
+    let engine = Engine::open(g.clone(), 16, &recipe, &host_settings()).unwrap();
     (engine, g, recipe)
 }
 /// The tuner under `mode`, too. Its recipe bars `k`.
@@ -42,171 +34,16 @@ fn tuned(mode: ReloadMode) -> (Slot, Arc<Tuner>) {
     let asker = Turns::new(RULES).seat("m", 0, 0).asker();
     let tuner = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(asker), None));
     let tuner = Arc::new(tuner.slots(4).reload_mode(mode));
-    let generator = Arc::new(MockGenerator::default());
-    (
-        loaded_as(&generator, |m| m.tune = Some(tuner.clone())),
-        tuner,
-    )
+    let mock = Arc::new(MockGenerator::default());
+    (loaded_as(&mock, |m| m.tune = Some(tuner.clone())), tuner)
+}
+fn err_text(body: &Value) -> &str {
+    body["error"]["message"].as_str().unwrap_or("")
 }
 /// The status and error text of a recipe with `shape`.
 fn refused(slot: &Slot, path: &str, shape: Value) -> (u16, String) {
     let (status, body) = json(slot, path, Some(json!({"recipe": {"shape": shape}})));
-    let message: String = body["error"]["message"].as_str().unwrap_or("").into();
-    (status, message)
-}
-#[test]
-fn shape_refusals() {
-    let slot = slot();
-    let cases = [
-        (
-            json!([["attn_res:warps", 99]]),
-            "`attn_res:warps` takes 1 to 32",
-        ),
-        (
-            json!([["attn_res:warps,rows=24..32", 99]]),
-            "`attn_res:warps,rows=24..32` takes 1 to 32",
-        ),
-        (
-            json!([["attn_res:warps", 4], ["attn_res:warps", 4]]),
-            "`attn_res:warps=4` changes nothing",
-        ),
-        (
-            json!([["attn_res:warps,chip=nochip", 4]]),
-            "chip `nochip` is outside the platform tables",
-        ),
-        (
-            json!([["attn_res:nope", 4]]),
-            "no kernel knob called `attn_res:nope`",
-        ),
-    ];
-    for (shape, want) in cases {
-        for path in ["/tune/explain", "/tune/apply"] {
-            let (status, text) = refused(&slot, path, shape.clone());
-            assert_eq!(status, 400, "{path} {shape}: {text}");
-            assert!(text.contains(want), "{path}: `{text}` lacks `{want}`");
-        }
-    }
-    let ask = json!({"recipe": {"shape": [["attn_res:warps,rows=24..32", 4]]}, "rows": [1, 24]});
-    let (status, body) = json(&slot, "/tune/explain", Some(ask));
-    assert_eq!(status, 200, "{body}");
-    let decode = body["decode"].as_array().unwrap();
-    let targets: Vec<_> = decode.iter().map(|r| &r["target"]["rows"]).collect();
-    assert_eq!(targets, [&json!(1), &json!(24)]);
-    // Each step: key, estimate, and a lower bound or null.
-    let three = |s: &Value| s.as_array().is_some_and(|a| a.len() == 3) && s[0].is_string();
-    let ok = |s: &Value| three(s) && s[1].is_f64() && s[2].as_f64() <= s[1].as_f64();
-    for steps in decode.iter().map(|r| r["step_us"].as_array().unwrap()) {
-        assert!(!steps.is_empty() && steps.iter().all(ok), "{steps:?}");
-    }
-    // Seconds become µs in order, keeping repeated keys.
-    let rows = [("mm".into(), (0.25, 0.125)), ("mm".into(), (0.5, f64::NAN))];
-    let want = json!([["mm", 250000.0, 125000.0], ["mm", 500000.0, null]]);
-    assert_eq!(step_us(rows.into_iter()), want);
-}
-#[test]
-fn schema_kinds() {
-    let (status, body) = json(&slot(), "/tune/schema", None);
-    assert_eq!(status, 200);
-    let knobs = body["knobs"].as_array().unwrap();
-    let find = |k: &str, n: &str| {
-        knobs
-            .iter()
-            .find(|x| x["kernel"] == k && x["name"] == n)
-            .unwrap()
-            .clone()
-    };
-    let warps = find("attn_res", "warps");
-    assert_eq!(
-        (&warps["kind"], &warps["base"], &warps["define"]),
-        (&json!("base"), &json!(9), &json!("AR_WARPS"))
-    );
-    assert!(
-        warps["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["backend"] == "cuda" && f["reads"] == true)
-    );
-    let n3 = find("attn_res", "min_groups_n3");
-    let e = json!([
-        {"value": 3, "rows": null, "chip": "sm_100"},
-        {"value": 3, "rows": [1, 64], "chip": "sm_121"}
-    ]);
-    assert_eq!((&n3["unset"], &n3["entries"]), (&json!(true), &e));
-    let plain = find("fast_gemv_bf16", "warps");
-    assert!(plain["kind"] == "plain" && plain["default"].is_null());
-    let with_def = find("listed_split", "row_cap");
-    assert!(with_def["kind"] == "plain" && with_def["default"] == 16);
-    assert_eq!(find("kv", "grow_percent")["default"], json!(200));
-    assert_eq!(find("spec", "suffix_max")["live"], json!(true));
-    assert_eq!(find("spec", "tree_budget")["live"], json!(false));
-    assert_eq!(warps["live"], json!(false));
-    const E: KnobEntry = KnobEntry {
-        name: "tile",
-        value: 8,
-        rows: Some((1, 4)),
-        chip: Some("sm_100"),
-        fault: "",
-    };
-    let t = KnobTable {
-        kernel: "demo",
-        file: "demo.rs",
-        entries: &[E],
-    };
-    assert_eq!(
-        plain_entries(&[t], "demo", "tile"),
-        vec![json!({"value": 8, "rows": [1, 4], "chip": "sm_100"})]
-    );
-}
-#[test]
-fn explain_plain_reads() {
-    let slot = slot();
-    let ask = json!({"recipe": {"shape": [["lanes:max_rows,rows=2..8", 4]]}, "rows": [1, 4]});
-    let (status, body) = json(&slot, "/tune/explain", Some(ask));
-    assert_eq!(status, 200, "{body}");
-    let find = |i: usize| {
-        let vals = body["decode"][i]["values"].as_array().unwrap();
-        vals.iter()
-            .find(|v| v["kind"] == "plain" && v["kernel"] == "lanes" && v["name"] == "max_rows")
-            .unwrap()
-    };
-    let (r1, r4) = (find(0), find(1));
-    assert!(r1["from"] == "default" && r1["value"] == 32 && r1["default"] == 32);
-    assert!(r4["from"] == "recipe" && r4["value"] == 4);
-    let fp = |k: &str, v: u64| {
-        let shape = if k.is_empty() {
-            json!([])
-        } else {
-            json!([[k, v]])
-        };
-        let ask = json!({"recipe": {"shape": shape}, "rows": 4});
-        json(&slot, "/tune/explain", Some(ask)).1["decode"]["fingerprint"].clone()
-    };
-    let base = fp("", 0);
-    assert!(base.as_str().is_some_and(|s| s.len() == 16));
-    assert_eq!(fp("add_rms_norm:block_min,rows=4..4", 256), base);
-    assert_eq!(fp("add_rms_norm:block_min,rows=4..4", 1024), base);
-    assert_ne!(fp("listed_fused:warps,rows=4..4", 4), base);
-    assert_ne!(fp("argmax:argmax_threads,rows=4..4", 128), base);
-}
-#[test]
-fn values_resolve() {
-    let rules = BTreeSet::from(["attn_res_cuda"]);
-    let mut knobs = Knobs::default();
-    knobs.set("attn_res:warps,rows=24..32", 4).unwrap();
-    let at = |rows, chip| values(&rules, "cuda", &Target { rows, chip }, &knobs);
-    let pick = |all: Value, name: &str| {
-        let hit = all.as_array().unwrap().iter().find(|v| v["name"] == name);
-        let hit = hit.unwrap().clone();
-        (hit["value"].clone(), hit["from"].clone())
-    };
-    assert_eq!(pick(at(1, "sm_121"), "warps"), (json!(9), json!("base")));
-    assert_eq!(pick(at(24, "sm_121"), "warps"), (json!(4), json!("recipe")));
-    let n3 = |chip| pick(at(1, chip), "min_groups_n3");
-    assert_eq!(n3("sm_100"), (json!(3), json!("entry")));
-    assert_eq!(n3("sm_121"), (json!(3), json!("entry")));
-    assert_eq!(n3("sm_89"), (json!(0), json!("unset")));
-    assert_eq!(values(&rules, "rocm", &Target::NONE, &knobs), json!([]));
+    (status, err_text(&body).into())
 }
 #[test]
 fn apply_keeps_fields() {
@@ -227,21 +64,52 @@ fn apply_keeps_fields() {
 fn reload_stages() {
     let asked = || Asked {
         recipe: Recipe::default(),
+        draft: None,
         ask: Vec::new(),
         live: false,
+        draft_reset: false,
+        force: false,
     };
     let mut reload = Reload::default();
     assert!(!reload.applying() && reload.take().is_none());
     reload.ask(asked()).unwrap();
-    assert!(reload.applying());
-    assert!(reload.ask(asked()).is_err());
+    assert!(reload.applying() && reload.ask(asked()).is_err());
     assert!(reload.take().is_some());
     // Loading: nothing to take, and a new apply waits.
     assert!(reload.take().is_none() && reload.applying());
     assert!(reload.ask(asked()).is_err());
     reload.done(0.5, Some("failed".into()));
-    assert!(!reload.applying());
-    reload.ask(asked()).unwrap();
+    assert!(!reload.applying() && reload.fenced(0, None).unwrap_err().contains("changed"));
+    assert_eq!(reload.fenced(1, Some(asked())), Ok(2));
+    let busy = reload.fenced(1, None).unwrap_err();
+    assert!(busy.contains("already running"));
+    reload.close("x".into());
+    let g = reload.generation;
+    reload.close("y".into());
+    assert!(reload.generation == g && reload.fenced(g, None).is_err());
+}
+#[test]
+fn load_ids_and_abort() {
+    let (slot, tuner) = tuned(ReloadMode::Full);
+    let w = json!({"recipe": {"shape": [["attn_res:warps", 4]]}});
+    let apply_id = || json(&slot, "/tune/apply", Some(w.clone())).1["load_id"].clone();
+    let rec = || json(&slot, "/tune/recipe", None).1;
+    assert_eq!(apply_id(), 1);
+    let asked = tuner.take().unwrap();
+    tuner.remember((asked.recipe.clone(), lw(1), json!(1)));
+    tuner.loaded(&toy().0, &asked.recipe, 0.0, None);
+    assert!(tuner.cached(&asked.recipe, &lw(1)).is_none());
+    assert!(rec()["error"].is_null() && rec()["load_id"] == 1 && rec()["closed"] == false);
+    let w = json!({"recipe": {"shape": [["attn_res:warps", 2]]}});
+    assert_eq!(json(&slot, "/tune/apply", Some(w.clone())).1["load_id"], 2);
+    tuner.take().unwrap();
+    // A worker leaving fails the reload and refuses later applies.
+    drop(tuner.guard());
+    let r = rec();
+    assert!(r["applying"] == false && r["error"] == "reload aborted" && r["load_id"] == 2);
+    assert_eq!(r["closed"], true);
+    let (status, body) = json(&slot, "/tune/apply", Some(w));
+    assert!(status != 200 && err_text(&body).contains("worker stopped"));
 }
 #[test]
 fn prepare_lowers_ask() {
@@ -284,22 +152,30 @@ fn measure_streams() {
             r.spec.as_ref() == Some(&spec) && (r.prompt_tokens, r.tokens, r.cached) == (6, 2, 3);
         assert!(ok && r.first <= r.last && r.last <= Some(r.seconds));
     }
-    let (slot, s) = (slot(), "`streams` takes 1 to 4");
+    let (slot, s, ctx) = (slot(), "`streams` takes 1 to 4", "exceeds context (16)");
     for (raw, want) in [
         (r#"{"prompt_tokens":2,"streams":0}"#, s),
         (r#"{"prompt_tokens":2,"streams":5}"#, s),
+        (r#"{"prompt_tokens":0}"#, "at least 1"),
+        (r#"{"prompt_tokens":17}"#, ctx),
         (r#"{"prompt_tokens":2,"text":""}"#, "`text` has no tokens"),
         ("{}", "give `prompt_tokens` or `prompts`"),
         (r#"{"prompts":[]}"#, "`prompts` takes 1 to 4"),
         (r#"{"prompts":[""]}"#, "`prompts` entry has no tokens"),
+        (r#"{"prompts":["0123456789abcdef0"]}"#, ctx),
         (r#"{"prompts":["a"],"text":"b"}"#, "`prompts` conflicts"),
+        (r#"{"prompts":["a"],"prompt_tokens":99}"#, "conflicts"),
         (r#"{"prompts":["a"],"streams":9}"#, "`prompts` conflicts"),
+        (r#"{"prompt_tokens":2,"tokens":0}"#, "at least 1"),
+        (r#"{"prompt_tokens":2,"tokens":17}"#, ctx),
+        (r#"{"prompt_tokens":2,"tokens":18446744073709551615}"#, ctx),
     ] {
         let mut ask: Value = serde_json::from_str(raw).unwrap();
-        ask["tokens"] = json!(1);
+        if ask.get("tokens").is_none() {
+            ask["tokens"] = json!(1);
+        }
         let (st, b) = json(&slot, "/tune/measure", Some(ask));
-        let msg = b["error"]["message"].as_str().unwrap_or("");
-        assert!(st == 400 && msg.contains(want), "{st}: {msg}");
+        assert!(st == 400 && err_text(&b).contains(want), "{st}: {b}");
     }
     for streams in [8, 65] {
         let ask = json!({"prompt_tokens": 12, "tokens": 1, "streams": streams});
@@ -310,7 +186,6 @@ fn measure_streams() {
 }
 /// Shows `0` tokens, waits, then ends at `1`.
 struct Delayed(usize, usize);
-
 impl Generator for Delayed {
     fn generate(&self, _: Vec<u32>, _: Params, mut sink: Sink) -> Result<(), tessera_tasks::Error> {
         for id in 0..self.0 as u32 {
@@ -384,4 +259,165 @@ fn live_spec_apply() {
     let (st, res) = json(&slot, "/tune/apply", Some(body));
     assert!(st == 200 && res["live"] == false && res["lowered"].is_object());
     assert!(!tuner.take().unwrap().live);
+    let (st, err) = json(&slot, "/tune/apply", Some(json!({"draft": {"shape": []}})));
+    assert!(st == 400 && err_text(&err).contains("no drafter"));
+}
+fn check_fast(slot: &Slot, tuner: &Arc<Tuner>, r_slot: &Slot, recipe: &Recipe, w: &Value) {
+    let sc_r = json(r_slot, "/tune/schema", None).1;
+    assert!(sc_r["can_reload"] == true && sc_r["draft_reload"] == false);
+    assert!(sc_r["explain_spots"] == true && sc_r["explain_phase"] == true);
+    assert!(sc_r["apply_force"] == true && sc_r["reload_mode"] == "retune");
+    let fx = loaded_as(&Arc::new(MockGenerator::default()), |m| {
+        m.tune = Some(Arc::new(Fixed(tuner.clone())));
+    });
+    let fsc = json(&fx, "/tune/schema", None).1;
+    assert!(fsc["can_reload"] == false && fsc["draft_reload"] == false);
+    assert_eq!(fsc["reload_refusal"], FIXED_REFUSAL);
+    assert!(fsc["explain_phase"] == true && fsc["apply_force"] == false);
+    assert_eq!(fsc["reload_mode"], "fixed");
+    let (fst, ferr) = json(&fx, "/tune/apply", Some(json!({})));
+    assert!(fst == 400 && err_text(&ferr) == FIXED_REFUSAL);
+    let c_ask = json!({"recipe": w, "draft": w, "rows": 1, "spots": false});
+    let cex = json(slot, "/tune/explain", Some(c_ask)).1;
+    assert!(cex["decode"]["spots"].is_null() && cex["draft"]["decode"]["spots"].is_null());
+    let f1 = json(slot, "/tune/apply", Some(json!({"recipe": w, "rows": 1}))).1;
+    assert!(f1["lowered"]["decode"]["spots"].is_object());
+    let _ = (tuner.take(), tuner.loaded_live(recipe, 0.001));
+    let _ = json(slot, "/tune/explain", Some(json!({"recipe": w, "rows": 1})));
+    let fap = json(slot, "/tune/apply", Some(json!({"recipe": w, "rows": [1]}))).1;
+    assert!(fap["lowered"]["decode"][0]["spots"].is_object());
+}
+#[test]
+fn draft_tune_routes() {
+    let (engine, g, recipe) = toy();
+    let (dr0, s) = (Recipe::default(), host_settings());
+    let spec = dflash::TargetSpec {
+        vocab: 16,
+        hidden: 16,
+        layers: 2,
+        tied: false,
+    };
+    let dg = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 1, 16));
+    let drafter = Drafter::open(dg, 16, 4, 0, &dr0, &s).unwrap();
+    let probe = || Probe::for_draft(drafter.probe_parts());
+    let mk = |ranked| {
+        let ask = Turns::new(RULES).seat("m", 0, 0).asker();
+        let t = Tuner::new("m", &engine, &g, 4, &recipe, (Waker::Seat(ask), None));
+        let t = t.with_draft(probe(), &dr0).ranked(ranked);
+        let t = Arc::new(t.reload_mode(ReloadMode::Retune));
+        let mock = Arc::new(MockGenerator::default());
+        (loaded_as(&mock, |m| m.tune = Some(t.clone())), t)
+    };
+    let (slot, tuner) = mk(false);
+    let (st, schema) = json(&slot, "/tune/schema", None);
+    assert!(st == 200 && schema["draft"]["block"] == 4 && schema["draft"]["weights"].is_array());
+    assert!(json(&slot, "/tune/recipe", None).1["draft"].is_object());
+    let bad = json!({"draft": {"shape": [["spec:suffix_max", 8]]}});
+    assert_eq!(json(&slot, "/tune/explain", Some(bad.clone())).0, 400);
+    assert_eq!(json(&slot, "/tune/apply", Some(bad)).0, 400);
+    let w = json!({"shape": [["attn_res:warps", 4]]});
+    let (st, err) = json(&slot, "/tune/apply", Some(json!({"recipe": w, "draft": w})));
+    assert!(st == 400 && err_text(&err).contains("separately"));
+    let d_ask = json!({"draft": w});
+    let ex = json(&slot, "/tune/explain", Some(d_ask.clone())).1;
+    let (st, res) = json(&slot, "/tune/apply", Some(d_ask.clone()));
+    assert!(st == 200 && res["live"] == false && res["lowered"].is_null());
+    assert!(ex["draft"]["decode"]["label"] == "rows=4");
+    assert!(res["draft_lowered"]["decode"]["label"] == "rows=4");
+    let asked = tuner.take().unwrap();
+    let dr = asked.draft.unwrap();
+    assert!(!asked.live && dr.shape.get("attn_res", "warps") == Some(4));
+    tuner.loaded_pair(None, Some((probe(), &dr)), 0.02, None);
+    let rec = json(&slot, "/tune/recipe", None).1;
+    assert!(rec["loads"] == 1 && rec["draft"]["shape"][0][1] == 4);
+    let r_slot = mk(true).0;
+    let (st, err) = json(&r_slot, "/tune/apply", Some(d_ask));
+    assert!(st == 400 && err_text(&err).contains("single rank"));
+    check_fast(&slot, &tuner, &r_slot, &recipe, &w);
+}
+/// Explain phases, their refusals and the apply bypass.
+fn check_phase(slot: &Slot, tuner: &Tuner, w: &Value) {
+    let ex = |ask: Value| json(slot, "/tune/explain", Some(ask));
+    let ap = |ask: Value| json(slot, "/tune/apply", Some(ask));
+    for (phase, n) in [("decode", 1), ("prefill", 1), ("both", 2)] {
+        let (st, b) = ex(json!({"recipe": w, "phase": phase, "spots": false}));
+        let one = n == 2 || b.get(phase).is_some();
+        assert!(st == 200 && b.as_object().unwrap().len() == n && one, "{b}");
+    }
+    for (ask, want) in [
+        (json!({"phase": "decode", "rows": []}), "not be empty"),
+        (json!({"phase": "decode", "rows": 0}), "at least 1"),
+        (json!({"phase": "decode", "rows": [2, 0]}), "at least 1"),
+        (json!({"phase": "prefill", "prefill_rows": 0}), "at least 1"),
+        (json!({"phase": "decode", "prefill_rows": 2}), "conflicts"),
+        (json!({"phase": "prefill", "rows": 2}), "conflicts"),
+    ] {
+        let (st, b) = ex(ask);
+        assert!(st == 400 && err_text(&b).contains(want), "{b}");
+    }
+    let (st, b) = ap(json!({"recipe": w, "phase": "decode"}));
+    assert!(st == 400 && err_text(&b).contains("explain-only"));
+    // Unchanged apply skips the reload. Force reloads anyway.
+    let same = json!({"applying": false, "live": false, "unchanged": true});
+    assert_eq!(ap(json!({"recipe": {"shape": []}})), (200, same));
+    assert!(!tuner.asked() && json(slot, "/tune/recipe", None).1["loads"] == 0);
+    let (st, b) = ap(json!({"force": true}));
+    assert!(st == 200 && b["applying"] == true && b["lowered"].is_object());
+    assert!(err_text(&ap(json!({})).1).contains("already running"));
+    tuner.loaded_live(&tuner.take().unwrap().recipe, 0.0);
+}
+/// Default apply lowers with `n` decode rows.
+fn lw(n: usize) -> Lowers {
+    Lowers {
+        rows: Rows::One(n),
+        prefill: 4,
+        spots: true,
+        phase: Phase::Both,
+    }
+}
+#[test]
+fn phase_cache_apply() {
+    let ((slot, tuner), now) = (tuned(ReloadMode::Full), toy().2);
+    let sc = json(&slot, "/tune/schema", None).1;
+    assert!(sc["reload_mode"] == "full" && sc["apply_force"] == true);
+    assert!(sc["world_size"] == 1 && sc["build"].as_str().unwrap().contains('+'));
+    assert!(json(&slot, "/tune/recipe", None).1["recovered"] == true);
+    // Pinning inherited drafter to equal shape triggers reload.
+    let (e2, g2, r2) = toy();
+    let wk = Waker::Seat(Turns::new(RULES).seat("t", 0, 0).asker());
+    let d_tuner = Tuner::new("t", &e2, &g2, 4, &r2, (wk, None)).with_draft(e2.probe(), &r2);
+    d_tuner.mark_draft(false);
+    let pin = d_tuner.apply(br#"{"draft":{"shape":[]}}"#).unwrap();
+    assert!(pin["applying"] == true && d_tuner.take().unwrap().draft.is_some());
+    d_tuner.close("dead".into());
+    assert!(d_tuner.recipe()["recovered"] == false);
+    for (r, e) in [
+        (json!({"draft_reset": true}), "only"),
+        (json!({"draft_reset": true, "draft": {}}), "conflicts"),
+    ] {
+        assert!(err_text(&json(&slot, "/tune/apply", Some(r)).1).contains(e));
+    }
+    let w = json!({"shape": [["attn_res:warps", 4]]});
+    check_phase(&slot, &tuner, &w);
+    let rec = |warps: u64| {
+        let patch = json!({"shape": [["attn_res:warps", warps]]});
+        merge_recipe(&now, serde_json::from_value(patch).unwrap()).unwrap()
+    };
+    // Seeded entries prove hits skip lowering and keep others.
+    tuner.remember((rec(4), lw(1), json!({"seeded": 4})));
+    tuner.remember((rec(2), lw(1), json!({"seeded": 2})));
+    let ex = json(&slot, "/tune/explain", Some(json!({"recipe": w}))).1;
+    let ap = json(&slot, "/tune/apply", Some(json!({"recipe": w}))).1;
+    assert!(ex == json!({"seeded": 4}) && ap["lowered"] == ex);
+    assert!(tuner.cached(&rec(2), &lw(1)).is_some() && tuner.cached(&rec(4), &lw(1)).is_some());
+    tuner.loaded_live(&tuner.take().unwrap().recipe, 0.0);
+    assert!(tuner.cached(&rec(2), &lw(1)).is_none());
+    for n in 1..=16 {
+        tuner.remember((rec(2), lw(n), json!(n)));
+    }
+    let _ = (
+        tuner.cached(&rec(2), &lw(1)),
+        tuner.remember((rec(2), lw(17), json!(17))),
+    );
+    assert!(tuner.cached(&rec(2), &lw(1)).is_some() && tuner.cached(&rec(2), &lw(2)).is_none());
 }

@@ -7,12 +7,11 @@ mod tuner_test;
 use crate::task::Load;
 use crate::task::generate::seated;
 use crate::task::intake::{Feed, Wake, Waker};
-use crate::wire::{bad, refuse};
-use crate::{Slot, reply};
 use serde_json::Value;
 use std::sync::Arc;
 use tessera_engine::settings::FAST_MAX_ROWS;
-use tessera_engine::{Engine, Graph, Recipe};
+use tessera_engine::{Engine, Graph, Probe, Recipe};
+use tessera_routes::{Slot, bad, endpoint, refuse, reply};
 use tessera_tasks::api::{Generator, Model, Tokens, Tune};
 use tessera_tasks::{Generate, Job};
 pub(in crate::task) use tuner::{Asked, prepare, reopen};
@@ -27,10 +26,10 @@ fn measure(m: &Model, tune: &dyn Tune, body: &[u8]) -> Result<Value, String> {
     tune.measure(body, m.tokens.as_ref(), generator)
 }
 
-crate::endpoint!(prefix "/tune/" => |ctx| Some(route(ctx.slot, &ctx.request.method, &ctx.request.path, &ctx.request.body)));
+endpoint!(prefix "/tune/" => |ctx| Some(route(ctx.slot, &ctx.request.method, &ctx.request.path, &ctx.request.body)));
 
 /// Answers `path` with the model's tuner, or 404 without `--tune`.
-pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> crate::http::Response {
+pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> tessera_http::Response {
     reply(slot, |m| {
         let tune: &dyn Tune = m
             .tune
@@ -48,12 +47,22 @@ pub(crate) fn route(slot: &Slot, method: &str, path: &str, body: &[u8]) -> crate
     })
 }
 
+/// Refusal returned when reload is disabled.
+pub(super) const FIXED_REFUSAL: &str =
+    "a speculative server cannot reload: restart it with the recipe";
+
 /// A tuner on a model that cannot reload. Applies fail.
-struct Fixed(Tuner);
+pub(super) struct Fixed(pub(super) Arc<Tuner>);
 
 impl Tune for Fixed {
     fn schema(&self) -> Value {
-        self.0.schema()
+        let mut out = self.0.schema();
+        out["can_reload"] = serde_json::json!(false);
+        out["draft_reload"] = serde_json::json!(false);
+        out["reload_refusal"] = serde_json::json!(FIXED_REFUSAL);
+        out["apply_force"] = serde_json::json!(false);
+        out["reload_mode"] = serde_json::json!("fixed");
+        out
     }
 
     fn recipe(&self) -> Value {
@@ -65,7 +74,7 @@ impl Tune for Fixed {
     }
 
     fn apply(&self, _ask: &[u8]) -> Result<Value, String> {
-        Err("a speculative server cannot reload: restart it with the recipe".into())
+        Err(FIXED_REFUSAL.into())
     }
 
     fn measure(
@@ -83,13 +92,18 @@ pub(crate) struct Served {
     pub generate: Generate,
     wake: Wake,
     pub tune: Option<Arc<dyn Tune>>,
+    tuner: Option<Arc<Tuner>>,
 }
+
+/// Drafter probe and initial recipe for `--tune`.
+pub(crate) type DraftInit<'a> = (Probe, &'a Recipe);
 
 /// Builds a speculative loop's tuner on `wake`.
 fn build_tuner(
     load: &Load,
     engine: &mut Engine,
     (graph, recipe): (&Graph, &Recipe),
+    draft: Option<DraftInit<'_>>,
     wake: &Wake,
     batched: bool,
 ) -> Tuner {
@@ -100,42 +114,65 @@ fn build_tuner(
         false => (o.max_batch_rows.unwrap_or(FAST_MAX_ROWS), 1),
     };
     let waker = (Waker::Feed(wake.clone()), load.asks.clone());
-    let tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker);
-    let tuner = tuner.ranked(!o.ranks.alone()).slots(slots);
+    let mut tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker)
+        .ranked(!o.ranks.alone())
+        .world_size(o.ranks.count())
+        .slots(slots);
+    if let Some((probe, dr)) = draft {
+        tuner = tuner.with_draft(probe, dr);
+    }
     tuner.attach(engine);
     tuner
 }
 
 impl Served {
-    /// Tunes `engine` at `at`. One rank reloads under `mode`.
+    /// Tunes `engine` at `at`, with optional drafter probe.
     pub(crate) fn new(
         load: &Load,
         generate: Generate,
         engine: &mut Engine,
         at: Option<(&Graph, &Recipe)>,
+        draft: Option<DraftInit<'_>>,
         batched: bool,
         mode: Option<ReloadMode>,
     ) -> (Self, Option<Arc<Tuner>>) {
         let wake = Wake::default();
-        let (tune, live) = match at {
+        let (tune, live, tuner) = match at {
             Some(at) => {
-                let tuner = build_tuner(load, engine, at, &wake, batched);
+                let tuner = build_tuner(load, engine, at, draft, &wake, batched);
                 match mode.filter(|_| load.options.ranks.alone()) {
                     Some(mode) => {
                         let tuner = Arc::new(tuner.reload_mode(mode));
-                        (Some(tuner.clone() as Arc<dyn Tune>), Some(tuner))
+                        (
+                            Some(tuner.clone() as Arc<dyn Tune>),
+                            Some(tuner.clone()),
+                            Some(tuner),
+                        )
                     }
-                    None => (Some(Arc::new(Fixed(tuner)) as Arc<dyn Tune>), None),
+                    None => {
+                        let tuner = Arc::new(tuner);
+                        (
+                            Some(Arc::new(Fixed(tuner.clone())) as Arc<dyn Tune>),
+                            None,
+                            Some(tuner),
+                        )
+                    }
                 }
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let served = Self {
             generate,
             wake,
             tune,
+            tuner,
         };
         (served, live)
+    }
+
+    /// Underlying tuner handle, even when reload is disabled.
+    pub(in crate::task) fn tuner(&self) -> Option<Arc<Tuner>> {
+        self.tuner.clone()
     }
 
     /// The job queue. A measure wakes the loop through it.
@@ -146,6 +183,7 @@ impl Served {
             false,
             Waker::Feed(self.wake),
             self.tune,
+            None,
         )
     }
 }

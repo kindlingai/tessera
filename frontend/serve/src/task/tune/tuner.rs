@@ -3,37 +3,49 @@
 use crate::task::intake::Waker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
-use tessera_engine::{Asks, Engine, Graph, Launch, Op, PathSeg, Plan, Probe, Profile, Ranks};
-use tessera_engine::{
-    BASES, KNOB_TABLES, KnobEntry, KnobRead, KnobTable, Knobs, LAYOUTS, MODULES, Recipe, Report,
-    SITES, Target,
-};
-use tessera_engine::{form, labels, layers};
+use tessera_engine::{Asks, Engine, Graph, Probe, Recipe};
 use tessera_tasks::api::{Generator, Params, Step, Tokens, Tune};
+use tessera_tasks::tune::{
+    Lowers, Phase, ProfileBus, Rows, boot_spec_changed, check_draft_spec, layer_shapes, lower,
+    merge_recipe, only_live_spec, panicked, schema_body, schema_weights, slowest, without_spec,
+};
+
+fn yes() -> bool {
+    true
+}
 
 /// The body of an explain or apply request.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ask {
-    /// Recipe fields to replace in the running recipe.
+    /// Recipe fields to replace in the running target recipe.
+    #[serde(default)]
     recipe: serde_json::Map<String, Value>,
+    /// Recipe fields to replace in the running drafter recipe.
+    #[serde(default)]
+    draft: Option<serde_json::Map<String, Value>>,
     /// Decode rows to lower. One by default.
     rows: Option<Rows>,
     /// Prefill rows to lower. One step's chunk by default.
     prefill_rows: Option<usize>,
-}
-
-/// Decode row counts: one number or a list.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Rows {
-    One(usize),
-    Each(Vec<usize>),
+    /// Include per-label spots and step estimates.
+    #[serde(default = "yes")]
+    spots: bool,
+    /// Reports to lower on explain. Apply takes only `both`.
+    #[serde(default)]
+    phase: Phase,
+    /// Reload on apply even when the recipe is unchanged.
+    #[serde(default)]
+    force: bool,
+    /// Reset an MTP drafter to inherit the target recipe.
+    #[serde(default)]
+    draft_reset: bool,
 }
 
 /// The text a measure repeats when the request gives none.
@@ -71,6 +83,9 @@ pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>
     let Some(prompt_tokens) = ask.prompt_tokens else {
         return Err("give `prompt_tokens` or `prompts`".into());
     };
+    if prompt_tokens == 0 {
+        return Err("`prompt_tokens` must be at least 1".into());
+    }
     let streams = ask.streams.unwrap_or(1);
     let Some(text) = &ask.text else {
         let body = encode(&SENTENCE.repeat(prompt_tokens))?;
@@ -78,7 +93,10 @@ pub(super) fn prompts(tokens: &dyn Tokens, ask: &Measure) -> Result<Vec<Vec<u32>
         for i in 0..streams {
             let mut prompt = encode(&marked(i, streams))?;
             prompt.extend_from_slice(&body);
-            prompt.truncate(prompt_tokens.max(1));
+            prompt.truncate(prompt_tokens);
+            if prompt.is_empty() {
+                return Err("prompt has no tokens".into());
+            }
             out.push(prompt);
         }
         return Ok(out);
@@ -106,7 +124,7 @@ fn cycled(once: &[u32], streams: usize, prompt_tokens: usize) -> Vec<Vec<u32>> {
     let mut out = Vec::with_capacity(streams);
     for i in 0..streams {
         let cycled = once.iter().cycle().skip(i * once.len() / streams);
-        out.push(cycled.take(prompt_tokens.max(1)).copied().collect());
+        out.push(cycled.take(prompt_tokens).copied().collect());
     }
     out
 }
@@ -144,7 +162,7 @@ pub(super) fn run(
     for (at, prompt) in prompts.into_iter().enumerate() {
         let (done, prompt_tokens) = (done.clone(), prompt.len());
         let (mut first, mut last, mut seen, mut spec) = (None, None, 0, None);
-        let mut token_ids = Vec::with_capacity(tokens);
+        let mut token_ids = Vec::with_capacity(tokens.min(4096));
         let sink = move |step| {
             let now = start.elapsed().as_secs_f64();
             // A cut stop's last token shows only in `Done`.
@@ -215,10 +233,16 @@ enum Stage {
 #[derive(Debug)]
 pub(crate) struct Asked {
     pub(crate) recipe: Recipe,
+    /// Updated drafter recipe when `/tune/apply` changed `draft`.
+    pub(crate) draft: Option<Recipe>,
     /// The request body, sent on to the other ranks.
     pub(crate) ask: Vec<u8>,
     /// True when only live speculation knobs changed.
     pub(crate) live: bool,
+    /// The drafter goes back to inheriting the target.
+    pub(crate) draft_reset: bool,
+    /// Forces a full reload instead of live updates.
+    pub(crate) force: bool,
 }
 
 /// Which reload paths a tuner accepts on `/tune/apply`.
@@ -234,9 +258,16 @@ pub(crate) enum ReloadMode {
 #[derive(Debug, Default)]
 pub(super) struct Reload {
     stage: Stage,
-    loads: u32,
+    /// Last finished reload id.
+    loads: u64,
+    /// Bumped on every finished reload.
+    pub(super) generation: u64,
     seconds: f64,
     error: Option<String>,
+    /// The worker left, so applies are refused.
+    closed: bool,
+    /// True once a reload failed without clean fallback.
+    unrecovered: bool,
 }
 
 impl Reload {
@@ -268,14 +299,67 @@ impl Reload {
     /// Loading to running, with the reload's time and error.
     pub(super) fn done(&mut self, seconds: f64, error: Option<String>) {
         self.stage = Stage::Running;
-        self.loads += 1;
+        self.loads = self.loads.saturating_add(1);
+        self.generation += 1;
         self.seconds = seconds;
         self.error = error;
+        self.unrecovered = self.closed;
+    }
+
+    /// Fails any pending reload with `error` and refuses later applies.
+    pub(super) fn close(&mut self, error: String) {
+        let was = self.closed;
+        self.closed = true;
+        self.unrecovered = true;
+        if self.applying() {
+            self.done(0.0, Some(error));
+        } else if !was {
+            self.generation += 1;
+        }
     }
 
     pub(super) fn applying(&self) -> bool {
         !matches!(self.stage, Stage::Running)
     }
+
+    /// Asks `asked` unless a reload ran since `generation`.
+    pub(super) fn fenced(&mut self, generation: u64, asked: Option<Asked>) -> Result<u64, String> {
+        if self.closed {
+            return Err("tuner worker stopped".into());
+        }
+        if self.applying() {
+            return Err("a reload is already running".into());
+        }
+        if self.generation != generation {
+            return Err("recipe changed during apply; retry".into());
+        }
+        let id = self.loads.checked_add(1).ok_or("load ids exhausted")?;
+        if let Some(asked) = asked {
+            self.ask(asked)?;
+        }
+        Ok(id)
+    }
+}
+
+/// Fails a pending apply when its worker leaves.
+pub(crate) struct Abort<'a>(&'a Tuner);
+
+impl Drop for Abort<'_> {
+    fn drop(&mut self) {
+        self.0.close("reload aborted".into());
+    }
+}
+
+/// Attached drafter probe and recipe state.
+struct DraftTune {
+    probe: Mutex<Probe>,
+    layers: Value,
+    recipe: Mutex<Recipe>,
+    block: usize,
+    /// False while the drafter inherits the target's spec.
+    custom: AtomicBool,
+    /// Set by MTP: the drafter can inherit the target.
+    inherits: AtomicBool,
 }
 
 /// Shared by the HTTP routes and the generator loop.
@@ -283,36 +367,42 @@ pub(crate) struct Tuner {
     model: String,
     /// Prefill rows per step, for the prefill report.
     chunk: usize,
+    /// Maximum prompt length the target engine accepts.
+    context: usize,
     /// Locked while it lowers: its device caches costs in place.
     probe: Mutex<Probe>,
     /// Each layer's blocks and weights, from the built graph.
     layers: Value,
     recipe: Mutex<Recipe>,
+    draft: Option<DraftTune>,
     reload: Mutex<Reload>,
     asker: Waker,
     /// Held while a measure runs, so the engine profiles.
     asks: Asks,
-    /// Profiles the engine finishes, with their launch counts.
-    profiles: (Mutex<Receiver<Ranks>>, Sender<Ranks>),
+    /// Serializes concurrent `/tune/measure` calls.
+    measuring: Mutex<()>,
+    /// Profiles the engine finishes, with live attachment tracking.
+    profiles: Arc<ProfileBus>,
     /// Other ranks follow this one and reload with it.
     ranked: bool,
+    /// Ranks in this run.
+    world_size: usize,
     /// Answers the engine runs at once.
     slots: usize,
     /// Reload mode for `/tune/apply`.
     mode: ReloadMode,
+    /// Recent explains, oldest first. A matching apply skips lowering.
+    explained: Mutex<VecDeque<Explained>>,
 }
+
+/// A lowered recipe, its settings and its reports.
+pub(super) type Explained = (Recipe, Lowers, Value);
+
+/// Explains the tuner keeps.
+const EXPLAINED: usize = 16;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The text of a caught panic.
-fn panicked(e: Box<dyn std::any::Any + Send>) -> String {
-    match (e.downcast_ref::<&str>(), e.downcast_ref::<String>()) {
-        (Some(s), _) => s.to_string(),
-        (_, Some(s)) => s.clone(),
-        _ => "lowering panicked".into(),
-    }
 }
 
 impl Tuner {
@@ -324,21 +414,54 @@ impl Tuner {
         recipe: &Recipe,
         (asker, asks): (Waker, Option<Asks>),
     ) -> Self {
-        let (sender, profiles) = channel();
         Self {
             model: model.into(),
             chunk,
+            context: engine.context(),
             probe: Mutex::new(engine.probe()),
             layers: layer_shapes(graph),
             recipe: Mutex::new(recipe.clone()),
+            draft: None,
             reload: Mutex::new(Reload::default()),
             asker,
             asks: asks.unwrap_or_default(),
-            profiles: (Mutex::new(profiles), sender),
+            measuring: Mutex::new(()),
+            profiles: Arc::new(ProfileBus::default()),
             ranked: false,
+            world_size: 1,
             slots: 1,
             mode: ReloadMode::Full,
+            explained: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Attaches a drafter probe and recipe for `/tune/*`.
+    pub(crate) fn with_draft(mut self, probe: Probe, recipe: &Recipe) -> Self {
+        let layers = layer_shapes(probe.graph());
+        let block = probe.draft_block().unwrap_or(1);
+        self.draft = Some(DraftTune {
+            probe: Mutex::new(probe),
+            layers,
+            recipe: Mutex::new(recipe.clone()),
+            block,
+            custom: AtomicBool::new(true),
+            inherits: AtomicBool::new(false),
+        });
+        self
+    }
+
+    /// Marks whether the drafter recipe is explicit.
+    pub(crate) fn mark_draft(&self, custom: bool) {
+        if let Some(d) = &self.draft {
+            d.custom.store(custom, Ordering::Relaxed);
+            d.inherits.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Fails any pending apply and refuses later ones.
+    pub(crate) fn close(&self, error: String) {
+        lock(&self.reload).close(error);
+        self.asker.asked();
     }
 
     /// Sets which reload paths `/tune/apply` accepts.
@@ -353,6 +476,12 @@ impl Tuner {
         self
     }
 
+    /// The same tuner, across `n` ranks.
+    pub(crate) fn world_size(mut self, n: usize) -> Self {
+        self.world_size = n.max(1);
+        self
+    }
+
     /// The same tuner, measuring up to `slots` answers at once.
     pub(crate) fn slots(mut self, slots: usize) -> Self {
         self.slots = slots;
@@ -361,11 +490,17 @@ impl Tuner {
 
     /// Has `engine` hand its profiles here.
     pub(crate) fn attach(&self, engine: &mut Engine) {
-        let sender = self.profiles.1.clone();
-        let sink = move |ranks| {
-            let _ = sender.send(ranks);
-        };
-        engine.profile_into(self.asks.clone(), Box::new(sink));
+        engine.profile_into(self.asks.clone(), self.profiles.attach_sink());
+    }
+
+    /// Wakes a waiting measure on worker loop error.
+    pub(crate) fn track<T>(tuner: Option<&Self>, res: Result<T, String>) -> Result<T, String> {
+        if let Err(e) = &res
+            && let Some(t) = tuner
+        {
+            t.profiles.abort(e);
+        }
+        res
     }
 
     /// Whether an apply waits for the loop.
@@ -378,7 +513,19 @@ impl Tuner {
         lock(&self.reload).take()
     }
 
-    /// Records a reload. `engine` runs `recipe` now.
+    /// Hold while the worker runs. See `Abort`.
+    pub(crate) fn guard(&self) -> Abort<'_> {
+        Abort(self)
+    }
+
+    /// Target and drafter recipes, with the reload generation.
+    fn snapshot(&self) -> (Recipe, Option<Recipe>, u64) {
+        let reload = lock(&self.reload);
+        let draft = self.draft.as_ref().map(|d| lock(&d.recipe).clone());
+        (lock(&self.recipe).clone(), draft, reload.generation)
+    }
+
+    /// Records a target reload. `engine` runs `recipe` now.
     pub(crate) fn loaded(
         &self,
         engine: &Engine,
@@ -386,102 +533,138 @@ impl Tuner {
         seconds: f64,
         error: Option<String>,
     ) {
-        *lock(&self.probe) = engine.probe();
-        *lock(&self.recipe) = recipe.clone();
-        lock(&self.reload).done(seconds, error);
+        self.loaded_pair(Some((engine, recipe)), None, seconds, error);
+    }
+
+    /// Records target and/or drafter reloads under one reload counter tick.
+    pub(crate) fn loaded_pair(
+        &self,
+        target: Option<(&Engine, &Recipe)>,
+        draft: Option<(Probe, &Recipe)>,
+        seconds: f64,
+        error: Option<String>,
+    ) {
+        let mut reload = lock(&self.reload);
+        if let Some((engine, recipe)) = target {
+            let mut probe = lock(&self.probe);
+            *probe = engine.probe();
+            lock(&self.explained).clear();
+            *lock(&self.recipe) = recipe.clone();
+        }
+        if let (Some((probe, recipe)), Some(d)) = (draft, &self.draft) {
+            *lock(&d.probe) = probe;
+            *lock(&d.recipe) = recipe.clone();
+        }
+        reload.done(seconds, error);
+        drop(reload);
+        self.asker.asked();
     }
 
     /// Records a fast-path live knob swap.
     pub(crate) fn loaded_live(&self, recipe: &Recipe, seconds: f64) {
-        *lock(&self.recipe) = recipe.clone();
-        lock(&self.reload).done(seconds, None);
-    }
-
-    /// The running recipe with the asked fields replaced.
-    fn read(&self, ask: &[u8]) -> Result<(Recipe, Lowers), String> {
-        merged(&lock(&self.recipe), ask, self.chunk)
+        {
+            let mut reload = lock(&self.reload);
+            let _probe = lock(&self.probe);
+            lock(&self.explained).clear();
+            *lock(&self.recipe) = recipe.clone();
+            reload.done(seconds, None);
+        }
+        self.asker.asked();
     }
 
     /// Decode and prefill reports for `recipe`.
     fn lowered(&self, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
         lower(&lock(&self.probe), recipe, lowers)
     }
+
+    /// Reports for `recipe`, reusing a matching explain.
+    fn lowered_once(&self, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
+        match self.cached(recipe, lowers) {
+            Some(out) => Ok(out),
+            None => self.lowered(recipe, lowers),
+        }
+    }
+
+    /// Lowers and keeps a miss. Holds the probe until kept.
+    fn explain_target(&self, recipe: Recipe, lowers: Lowers) -> Result<Value, String> {
+        if let Some(out) = self.cached(&recipe, &lowers) {
+            return Ok(out);
+        }
+        let probe = lock(&self.probe);
+        let out = lower(&probe, &recipe, &lowers)?;
+        self.remember((recipe, lowers, out.clone()));
+        Ok(out)
+    }
+
+    /// A kept explain's reports, marked most recent.
+    pub(super) fn cached(&self, recipe: &Recipe, lowers: &Lowers) -> Option<Value> {
+        let mut kept = lock(&self.explained);
+        let at = kept
+            .iter()
+            .position(|(r, l, _)| r == recipe && l == lowers)?;
+        let hit = kept.remove(at)?;
+        let out = hit.2.clone();
+        kept.push_back(hit);
+        Some(out)
+    }
+
+    /// Keeps an explain, dropping the oldest past `EXPLAINED`.
+    pub(super) fn remember(&self, entry: Explained) {
+        let mut kept = lock(&self.explained);
+        kept.retain(|(r, l, _)| (r, l) != (&entry.0, &entry.1));
+        while kept.len() >= EXPLAINED {
+            kept.pop_front();
+        }
+        kept.push_back(entry);
+    }
+
+    /// Merges an optional `draft` patch onto the active drafter recipe.
+    fn merge_draft(
+        patch: Option<serde_json::Map<String, Value>>,
+        cur: Option<Recipe>,
+    ) -> Result<Option<(Recipe, bool)>, String> {
+        let Some(patch) = patch else {
+            return Ok(None);
+        };
+        let cur = cur.ok_or("no drafter is attached")?;
+        let next = merge_recipe(&cur, patch)?;
+        check_draft_spec(&next.shape)?;
+        let changed = next != cur;
+        Ok(Some((next, changed)))
+    }
+
+    /// Lowers a drafter recipe on the attached drafter probe.
+    fn lowered_draft(&self, recipe: &Recipe, ask: &Ask) -> Result<Value, String> {
+        let d = self.draft.as_ref().ok_or("no drafter is attached")?;
+        lower(&lock(&d.probe), recipe, &ask_lowers(ask, d.block, d.block)?)
+    }
+}
+
+/// Lowers settings for `ask`, defaulting decode and prefill rows.
+fn ask_lowers(ask: &Ask, rows: usize, prefill: usize) -> Result<Lowers, String> {
+    match ask.phase {
+        Phase::Decode if ask.prefill_rows.is_some() => {
+            return Err("`prefill_rows` conflicts with `phase: decode`".into());
+        }
+        Phase::Prefill if ask.rows.is_some() => {
+            return Err("`rows` conflicts with `phase: prefill`".into());
+        }
+        _ => {}
+    }
+    Ok(Lowers {
+        rows: ask.rows.clone().unwrap_or(Rows::One(rows)),
+        prefill: ask.prefill_rows.unwrap_or(prefill),
+        spots: ask.spots,
+        phase: ask.phase,
+    })
 }
 
 /// `now` with the asked fields replaced, and rows to lower.
 fn merged(now: &Recipe, ask: &[u8], chunk: usize) -> Result<(Recipe, Lowers), String> {
     let ask: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-    let mut fields = serde_json::to_value(now).map_err(|e| e.to_string())?;
-    for (key, value) in ask.recipe {
-        fields[key] = value;
-    }
-    let mut recipe: Recipe = serde_json::from_value(fields).map_err(|e| e.to_string())?;
-    recipe.settle();
-    recipe.pins.mixed = now.pins.mixed.clone();
-    recipe.rules = now.rules.clone();
-    recipe.config = now.config.clone();
-    let lowers = Lowers {
-        rows: ask.rows.unwrap_or(Rows::One(1)),
-        prefill: ask.prefill_rows.unwrap_or(chunk),
-    };
+    let lowers = ask_lowers(&ask, 1, chunk)?;
+    let recipe = merge_recipe(now, ask.recipe)?;
     Ok((recipe, lowers))
-}
-
-/// Each step's `[key, estimate µs, bound µs]`, in step order.
-pub(super) fn step_us(steps: impl Iterator<Item = (String, (f64, f64))>) -> Value {
-    Value::Array(
-        steps
-            .map(|(k, (e, b))| json!([k, e * 1e6, b * 1e6]))
-            .collect(),
-    )
-}
-
-/// One report for `launch` under `recipe`.
-fn report(probe: &Probe, recipe: &Recipe, launch: Launch) -> Result<Value, String> {
-    let tried = catch_unwind(AssertUnwindSafe(|| probe.explain(recipe, launch)));
-    let lowered = tried.map_err(panicked)?.map_err(|e| e.to_string())?;
-    let (plan, report) = (&lowered.plan, &lowered.report);
-    let mut out = summary(report, plan);
-    out["spots"] = spots(probe.graph_of(&lowered), plan, report);
-    let cost = probe.cost.clone().with(recipe);
-    // The estimate is timed when available.
-    let steps = plan.steps.iter().map(|s| {
-        let est = cost.step_seconds(plan, s).map_or(f64::NAN, |s| s.0);
-        (
-            Profile::key(s),
-            (est, cost.bound(&*s.kernel, s.write.len).unwrap_or(f64::NAN)),
-        )
-    });
-    out["step_us"] = step_us(steps);
-    let rows = match launch {
-        Launch::Decode(rows) | Launch::Prefill(rows) => rows as u64,
-    };
-    let (backend, chip) = probe.chip();
-    let rules = plan.steps.iter().map(|s| s.rule).collect();
-    let mut vals = values(&rules, backend, &Target { rows, chip }, &recipe.shape);
-    if let Value::Array(list) = &mut vals {
-        list.extend(plain_values(&report.knobs));
-    }
-    out["values"] = vals;
-    out["target"] = json!({"rows": rows, "chip": chip});
-    Ok(out)
-}
-
-/// Decode and prefill reports for `recipe` on `probe`.
-fn lower(probe: &Probe, recipe: &Recipe, lowers: &Lowers) -> Result<Value, String> {
-    let decode = |rows| report(probe, recipe, Launch::Decode(rows));
-    let decode = match &lowers.rows {
-        Rows::One(rows) => decode(*rows)?,
-        Rows::Each(each) => {
-            let mut reports = Vec::new();
-            for &rows in each {
-                reports.push(decode(rows)?);
-            }
-            Value::Array(reports)
-        }
-    };
-    let prefill = report(probe, recipe, Launch::Prefill(lowers.prefill))?;
-    Ok(json!({"decode": decode, "prefill": prefill}))
 }
 
 /// The recipe `ask` makes of `now`, if `engine` lowers it.
@@ -491,365 +674,76 @@ pub(crate) fn prepare(
     ask: &[u8],
     chunk: usize,
 ) -> Result<Recipe, String> {
-    let (recipe, lowers) = merged(now, ask, chunk)?;
+    let (recipe, mut lowers) = merged(now, ask, chunk)?;
+    lowers.spots = false;
     lower(&engine.probe(), &recipe, &lowers)?;
     Ok(recipe)
-}
-
-/// The row counts an explain lowers.
-struct Lowers {
-    rows: Rows,
-    prefill: usize,
-}
-
-/// Each knob value the files of `rules` read at `target`.
-pub(super) fn values(
-    rules: &BTreeSet<&str>,
-    backend: &str,
-    target: &Target,
-    knobs: &Knobs,
-) -> Value {
-    let mut out = Vec::new();
-    for m in MODULES.iter() {
-        let on = m.backend().is_some_and(|b| b.name() == backend);
-        if !on || !rules.contains(m.rule) {
-            continue;
-        }
-        for d in m.defines.iter().filter(|d| d.knob.is_some()) {
-            let Some((value, set)) = m.value(d, knobs, target) else {
-                continue;
-            };
-            let from = match (set, value == d.base) {
-                (true, _) => "recipe",
-                (false, false) => "entry",
-                (false, true) if d.unset => "unset",
-                (false, true) => "base",
-            };
-            out.push(json!({
-                "kernel": m.kernel(), "file": m.file, "rule": m.rule, "name": d.name,
-                "define": d.define, "value": value, "from": from,
-            }));
-        }
-    }
-    Value::Array(out)
-}
-
-/// Each plain knob read recorded while explaining a plan.
-pub(super) fn plain_values(reads: &[KnobRead]) -> Vec<Value> {
-    let mut out = Vec::with_capacity(reads.len());
-    for r in reads {
-        out.push(json!({
-            "kind": "plain", "rule": r.rule, "kernel": r.kernel, "name": r.name,
-            "value": r.value, "default": r.default, "from": r.from, "chosen": r.chosen,
-        }));
-    }
-    out
-}
-
-/// Entries of `name` as JSON.
-fn entries_of(entries: &[KnobEntry], name: &str) -> Vec<Value> {
-    let mut out = Vec::new();
-    for e in entries.iter().filter(|e| e.name == name) {
-        out.push(json!({"value": e.value, "rows": e.rows, "chip": e.chip}));
-    }
-    out
-}
-
-/// Plain knob override entries from `tables` as JSON.
-pub(super) fn plain_entries(tables: &[KnobTable], kernel: &str, name: &str) -> Vec<Value> {
-    tables
-        .iter()
-        .filter(|t| t.kernel == kernel)
-        .flat_map(|t| entries_of(t.entries, name))
-        .collect()
-}
-
-/// A knob as JSON, with any kernel base values.
-fn knob_row(
-    kernel: &str,
-    name: &str,
-    range: (u64, u64),
-    default: Option<u64>,
-    legacy_env: Option<&str>,
-) -> Value {
-    let live = kernel == "spec" && tessera_engine::is_live_spec(name);
-    let mut row = json!({
-        "kernel": kernel, "name": name, "least": range.0, "most": range.1, "live": live,
-    });
-    if let Some(env) = legacy_env {
-        row["legacy_env"] = json!(env);
-    }
-    let held = BASES.iter().find_map(|b| {
-        let d = b.defines.iter().find(|d| d.name == name)?;
-        (b.kernel() == kernel).then_some((b, d))
-    });
-    let Some((base, d)) = held else {
-        row["kind"] = json!("plain");
-        row["default"] = json!(default);
-        let entries = plain_entries(&KNOB_TABLES, kernel, name);
-        if !entries.is_empty() {
-            row["entries"] = json!(entries);
-        }
-        return row;
-    };
-    let mut files = Vec::new();
-    for m in MODULES.iter().filter(|m| m.key() == base.key()) {
-        files.push(json!({
-            "backend": m.backend().map(|b| b.name()), "file": m.file,
-            "reads": m.uses(d.define), "entries": entries_of(m.entries[1], name),
-        }));
-    }
-    row["kind"] = json!("base");
-    row["base"] = json!(d.base);
-    row["define"] = json!(d.define);
-    row["unset"] = json!(d.unset);
-    row["entries"] = json!(entries_of(base.entries, name));
-    row["files"] = json!(files);
-    row
-}
-
-/// One report and plan as JSON.
-fn summary(report: &Report, plan: &Plan) -> Value {
-    let mut kernels: BTreeMap<(&str, String), usize> = BTreeMap::new();
-    for step in &plan.steps {
-        *kernels
-            .entry((step.rule, step.kernel.name().to_string()))
-            .or_default() += 1;
-    }
-    let mut counted = Vec::new();
-    for ((rule, kernel), count) in kernels {
-        counted.push(json!({"rule": rule, "kernel": kernel, "count": count}));
-    }
-    let mut findings = Vec::new();
-    for f in &report.findings {
-        let mut rejections = Vec::new();
-        for r in &f.rejections {
-            rejections.push(json!({"rule": r.rule, "reason": r.reason}));
-        }
-        findings.push(json!({
-            "site": f.site, "rule": f.rule, "kernel": f.kernel, "count": f.count,
-            "ms": f.ms, "region": f.region, "rejections": rejections,
-        }));
-    }
-    json!({
-        "label": report.label,
-        "ops": report.total_ops,
-        "ms": report.total_ms,
-        "unused_favor": report.unused_favor,
-        "weight_widens": report.weight_widens,
-        "fallbacks": report.has_fallbacks(),
-        "findings": findings,
-        "kernels": counted,
-        "bytes": bytes(plan),
-        "fingerprint": format!("{:016x}", plan.fingerprint()),
-    })
-}
-
-/// Kernels, proposing rules and written forms, by label.
-fn spots(g: &Graph, plan: &Plan, report: &Report) -> Value {
-    #[derive(Default)]
-    struct Spot<'a> {
-        kernels: BTreeMap<&'a str, usize>,
-        rules: BTreeSet<&'a str>,
-        forms: BTreeMap<&'a str, usize>,
-        keys: BTreeMap<String, usize>,
-        variants: Vec<Value>,
-        steps: Vec<Value>,
-    }
-    let labels = labels(g);
-    let mut out: BTreeMap<&str, Spot> = BTreeMap::new();
-    for (at, rules) in &report.offered {
-        let known = tessera_engine::rules();
-        let named = rules.iter().filter(|r| known.iter().any(|k| k.name == **r));
-        let spot = out.entry(labels[at.0 as usize].as_str()).or_default();
-        spot.rules.extend(named);
-    }
-    for v in &report.variants {
-        let mut ways = Vec::new();
-        for (rule, kernels, ms, ops) in &v.ways {
-            ways.push(json!({"rule": rule, "kernels": kernels, "ms": ms, "ops": ops}));
-        }
-        let spot = out.entry(labels[v.node.0 as usize].as_str()).or_default();
-        let variant = json!({"site": v.site, "chosen": v.chosen, "ways": ways});
-        spot.variants.push(variant);
-    }
-    for step in &plan.steps {
-        let Some(at) = step.covers.first() else {
-            continue;
-        };
-        let spot = out.entry(labels[at.0 as usize].as_str()).or_default();
-        *spot.kernels.entry(step.kernel.name()).or_default() += 1;
-        *spot.forms.entry(step.write.form.name()).or_default() += 1;
-        *spot.keys.entry(Profile::key(step)).or_default() += 1;
-        let mut ops = Vec::new();
-        let mut wire = None;
-        for &c in &step.covers {
-            let n = g.node(c);
-            ops.push(op_name(&n.op));
-            wire = wire.or(n.numerics.and_then(|m| m.wire));
-        }
-        spot.steps.push(json!({
-            "key": Profile::key(step), "rule": step.rule, "lane": step.lane,
-            "ops": ops, "wire": wire.map(|w| format!("{w:?}")),
-        }));
-    }
-    let mut json = serde_json::Map::new();
-    for (label, s) in out {
-        let spot = json!({
-            "kernels": s.kernels, "rules": s.rules, "forms": s.forms, "variants": s.variants, "keys": s.keys, "steps": s.steps,
-        });
-        json.insert(label.into(), spot);
-    }
-    Value::Object(json)
-}
-
-/// A short name for `op`, or a row's stages.
-fn op_name(op: &Op) -> String {
-    let head = |text: String| text.split(['(', ' ', '{']).next().unwrap_or("").to_string();
-    match op {
-        Op::Row(row) => row
-            .0
-            .iter()
-            .map(|s| head(format!("{s:?}")))
-            .collect::<Vec<_>>()
-            .join("+"),
-        op => head(format!("{op:?}")),
-    }
-}
-
-/// Each layer of `g` by number: its blocks and weights.
-fn layer_shapes(g: &Graph) -> Value {
-    let mut by: BTreeMap<u32, Value> = BTreeMap::new();
-    for (k, i) in layers(g) {
-        let layer = &g.regions[i];
-        let mut blocks = Vec::new();
-        for r in &g.regions {
-            if layer.start <= r.start && r.end <= layer.end && r != layer {
-                blocks.push(format!("{:?}", r.kind).to_lowercase());
-            }
-        }
-        let mut weights = Vec::new();
-        for n in &g.nodes[layer.start.0 as usize..layer.end.0 as usize] {
-            for a in &n.args {
-                if let Op::Weight(w) = g.node(*a).op {
-                    weights.push(PathSeg::dotted(&g.weights[w as usize].path));
-                }
-            }
-        }
-        by.entry(k)
-            .or_insert_with(|| json!({"index": k, "blocks": blocks, "weights": weights}));
-    }
-    json!(by.into_values().collect::<Vec<_>>())
-}
-
-/// Device bytes by use: weights, kept rows and the rest.
-fn bytes(plan: &Plan) -> Value {
-    let mut used = vec![0u8; plan.buffers.len()];
-    for w in &plan.weights {
-        used[w.slot.buffer as usize] = 1;
-    }
-    for (_, slot) in &plan.kept {
-        used[slot.buffer as usize] = 2;
-    }
-    let mut sums = [0usize; 3];
-    for (at, size) in plan.buffers.iter().enumerate() {
-        sums[used[at] as usize] += size;
-    }
-    json!({"scratch": sums[0], "weights": sums[1], "kept": sums[2]})
-}
-
-/// Per-rank kernel times, and each key's slowest time.
-fn slowest(ranks: &Ranks) -> (Value, Vec<Value>) {
-    let mut spent = serde_json::Map::new();
-    let mut each = Vec::new();
-    for profile in ranks.profiles.iter().flatten() {
-        let mut mine = serde_json::Map::new();
-        for (key, s) in &profile.spent {
-            let attrs = s.attrs.map(|a| {
-                json!({
-                    "regs": a.regs, "local": a.local_bytes, "shared": a.shared_bytes,
-                    "ctas": a.ctas_per_sm,
-                })
-            });
-            let row = json!({"seconds": s.seconds, "count": s.count, "attrs": attrs});
-            mine.insert(key.clone(), row.clone());
-            let slower = spent
-                .get(key)
-                .is_none_or(|was| was["seconds"].as_f64() < Some(s.seconds));
-            if slower {
-                spent.insert(key.clone(), row);
-            }
-        }
-        each.push(Value::Object(mine));
-    }
-    (Value::Object(spent), each)
 }
 
 impl Tune for Tuner {
     fn schema(&self) -> Value {
         let probe = lock(&self.probe);
         let pins = lock(&self.recipe).pins.clone();
-        let mut forms = Vec::new();
-        for f in form::LOADS.iter() {
-            forms.push(json!({
-                "name": f.name(), "dtype": format!("{:?}", f.dtype()),
-                "stores": f.stores() && f.dtype().is_float(), "packs": f.packs(),
-            }));
+        let mut out = schema_body(
+            &self.model,
+            &probe,
+            &pins,
+            &self.layers,
+            (self.chunk, self.slots, self.ranked, self.world_size),
+        );
+        out["can_reload"] = json!(true);
+        out["draft_reload"] = json!(!self.ranked);
+        out["explain_spots"] = json!(true);
+        out["explain_phase"] = json!(true);
+        out["apply_force"] = json!(true);
+        out["reload_mode"] = json!(match self.mode {
+            ReloadMode::Full => "full",
+            ReloadMode::SpecFull => "spec_full",
+            ReloadMode::Retune => "retune",
+        });
+        if let Some(d) = &self.draft {
+            let dp = lock(&d.probe);
+            let dpins = lock(&d.recipe).pins.clone();
+            out["draft"] = json!({
+                "device": dp.device(),
+                "weights": schema_weights(dp.graph(), &dpins),
+                "layers": d.layers,
+                "block": d.block,
+            });
         }
-        let mut knobs = Vec::new();
-        for k in tessera_engine::knobs() {
-            knobs.push(knob_row(
-                k.kernel,
-                k.name,
-                (k.least, k.most),
-                k.default,
-                k.legacy_env,
-            ));
-        }
-        let mut weights = Vec::new();
-        for w in &probe.graph().weights {
-            weights.push(json!({
-                "path": PathSeg::dotted(&w.path),
-                "shape": w.ty.shape.to_string(),
-                "form": pins.form(&w.path).name(),
-            }));
-        }
-        let mut rules: Vec<&str> = tessera_engine::rules().iter().map(|r| r.name).collect();
-        rules.sort_unstable();
-        rules.dedup();
-        let layouts: Vec<&str> = LAYOUTS.iter().map(|l| l.name()).collect();
-        let sites: Vec<&str> = SITES.iter().map(|(name, _)| *name).collect();
-        json!({
-            "model": self.model,
-            "device": probe.device(),
-            "forms": forms,
-            "sites": sites,
-            "knobs": knobs,
-            "rules": rules,
-            "layouts": layouts,
-            "weights": weights,
-            "prefill_rows": self.chunk,
-            "slots": self.slots,
-            "ranked": self.ranked,
-            "layers": self.layers,
-        })
+        out
     }
 
     fn recipe(&self) -> Value {
-        let recipe = lock(&self.recipe).clone();
         let reload = lock(&self.reload);
-        json!({
-            "recipe": recipe,
+        let mut out = json!({
+            "recipe": lock(&self.recipe).clone(),
             "applying": reload.applying(),
             "loads": reload.loads,
+            "load_id": reload.loads,
+            "closed": reload.closed,
+            "recovered": !reload.closed && !reload.unrecovered,
             "seconds": reload.seconds,
             "error": reload.error,
-        })
+        });
+        if let Some(d) = &self.draft {
+            out["draft"] = json!(lock(&d.recipe).clone());
+            out["draft_custom"] = json!(d.custom.load(Ordering::Relaxed));
+        }
+        out
     }
 
     fn explain(&self, ask: &[u8]) -> Result<Value, String> {
-        let (recipe, lowers) = self.read(ask)?;
-        self.lowered(&recipe, &lowers)
+        let mut parsed: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
+        let (current, draft_cur, _) = self.snapshot();
+        let draft = Self::merge_draft(parsed.draft.take(), draft_cur)?;
+        let recipe = merge_recipe(&current, std::mem::take(&mut parsed.recipe))?;
+        let lowers = ask_lowers(&parsed, 1, self.chunk)?;
+        let mut out = self.explain_target(recipe, lowers)?;
+        if let Some((draft_recipe, _)) = draft {
+            out["draft"] = self.lowered_draft(&draft_recipe, &parsed)?;
+        }
+        Ok(out)
     }
 
     fn measure(
@@ -859,26 +753,43 @@ impl Tune for Tuner {
         generator: &dyn Generator,
     ) -> Result<Value, String> {
         let ask: Measure = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
-        if ask.prompts.is_none() && !(1..=self.slots).contains(&ask.streams.unwrap_or(1)) {
-            return Err(format!("`streams` takes 1 to {}", self.slots));
+        if ask.tokens == 0 {
+            return Err("`tokens` must be at least 1".into());
+        }
+        let ctx = self.context;
+        if ask.tokens > ctx {
+            return Err(format!("`tokens` exceeds context ({ctx})"));
+        }
+        if ask.prompts.is_none() {
+            if !(1..=self.slots).contains(&ask.streams.unwrap_or(1)) {
+                return Err(format!("`streams` takes 1 to {}", self.slots));
+            }
+            if ask.prompt_tokens.is_some_and(|n| n > ctx) {
+                return Err(format!("`prompt_tokens` exceeds context ({ctx})"));
+            }
         }
         let prompts = prompts(tokens, &ask)?;
         if !(1..=self.slots).contains(&prompts.len()) {
             return Err(format!("`prompts` takes 1 to {}", self.slots));
         }
-        let profiles = lock(&self.profiles.0);
-        while profiles.try_recv().is_ok() {}
+        if prompts.iter().any(|p| p.len() > ctx) {
+            return Err(format!("`prompts` entry exceeds context ({ctx})"));
+        }
+        let _measuring = lock(&self.measuring);
+        self.profiles.check()?;
         let ticket = self.asks.hold();
         // Process-global counter delta. `/tune/measure` assumes exclusive traffic.
         let spec_win = tessera_engine::SpecStats::metrics_window();
         let start = Instant::now();
-        let streams = run(prompts, ask.tokens, generator)?;
+        let streams = run(prompts, ask.tokens, generator);
         let seconds = start.elapsed().as_secs_f64();
         let spec_metrics = spec_win.finish();
-        // Profiling stops at the engine's next step: wake it.
+        // Arm before releasing `ticket` so prior flushes are ignored.
+        let wait = streams.is_ok().then(|| self.profiles.arm());
         drop(ticket);
         self.asker.asked();
-        let ranks = profiles.recv().map_err(|e| e.to_string())?;
+        let streams = streams?;
+        let ranks = wait.expect("ok")?.recv()?;
         let (spent, each) = slowest(&ranks);
         let prompt_tokens: usize = streams.iter().map(|s| s.prompt_tokens).sum();
         let made: usize = streams.iter().map(|s| s.tokens).sum();
@@ -890,55 +801,101 @@ impl Tune for Tuner {
     }
 
     fn apply(&self, ask: &[u8]) -> Result<Value, String> {
-        let current = lock(&self.recipe).clone();
-        let (recipe, lowers) = merged(&current, ask, self.chunk)?;
-        let live = self.mode != ReloadMode::Full && only_live_spec(&current, &recipe);
-        if !live && self.mode == ReloadMode::Retune && boot_spec_changed(&current, &recipe) {
+        let mut parsed: Ask = serde_json::from_slice(ask).map_err(|e| e.to_string())?;
+        if parsed.phase != Phase::Both {
+            return Err("`phase` is explain-only: apply lowers both phases".into());
+        }
+        let (current, draft_cur, generation) = self.snapshot();
+        let reset = parsed.draft_reset;
+        if reset && parsed.draft.is_some() {
+            return Err("`draft_reset` conflicts with `draft`".into());
+        }
+        let inherits = self
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.inherits.load(Ordering::Relaxed));
+        if reset && !inherits {
+            return Err("draft_reset is only supported for inherited MTP drafters".into());
+        }
+        let draft_custom = self
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.custom.load(Ordering::Relaxed));
+        let recipe = merge_recipe(&current, std::mem::take(&mut parsed.recipe))?;
+        let draft = match reset {
+            true => draft_cur.map(|mut d| {
+                d.shape = without_spec(&recipe.shape);
+                (d, true)
+            }),
+            false => {
+                // Pinning an inherited drafter is a mode transition.
+                let pin = parsed.draft.is_some() && !draft_custom;
+                Self::merge_draft(parsed.draft.take(), draft_cur)?.map(|(d, c)| (d, c || pin))
+            }
+        };
+        let target_changed = recipe != current;
+        let target_live = only_live_spec(&current, &recipe);
+        let draft_changed = draft.as_ref().is_some_and(|(_, c)| *c);
+        if draft_changed && self.ranked {
+            return Err("drafter reload requires a single rank: restart with the recipe".into());
+        }
+        if draft_changed && target_changed && !target_live && self.mode == ReloadMode::Retune {
+            return Err(
+                "cannot combine target retune and drafter reload: apply target and draft separately"
+                    .into(),
+            );
+        }
+        if !target_changed && !draft_changed && !parsed.force {
+            lock(&self.reload).fenced(generation, None)?;
+            return Ok(json!({"applying": false, "live": false, "unchanged": true}));
+        }
+        let live_ok = !parsed.force && self.mode != ReloadMode::Full;
+        if !draft_changed && live_ok && target_live {
+            let asked = Asked {
+                recipe,
+                draft: None,
+                ask: ask.to_vec(),
+                live: true,
+                draft_reset: false,
+                force: false,
+            };
+            let load_id = lock(&self.reload).fenced(generation, Some(asked))?;
+            self.asker.asked();
+            return Ok(json!({"applying": true, "live": true, "load_id": load_id}));
+        }
+        let target_slow = parsed.force || !draft_changed || (target_changed && !target_live);
+        if target_slow && self.mode == ReloadMode::Retune && boot_spec_changed(&current, &recipe) {
             return Err("boot-only spec knobs cannot reload: restart with the recipe".into());
         }
-        // A recipe that does not lower never reaches the engine.
-        let lowered = (!live)
-            .then(|| self.lowered(&recipe, &lowers))
+        // Any recipe that does not lower never reaches the engine.
+        let lowered = target_slow
+            .then(|| self.lowered_once(&recipe, &ask_lowers(&parsed, 1, self.chunk)?))
             .transpose()?;
-        let ask = ask.to_vec();
-        lock(&self.reload).ask(Asked { recipe, ask, live })?;
+        let draft_lowered = if let Some((ref dr, true)) = draft {
+            Some(self.lowered_draft(dr, &parsed)?)
+        } else {
+            None
+        };
+        let asked = Asked {
+            recipe,
+            draft: draft.and_then(|(dr, c)| c.then_some(dr)),
+            ask: ask.to_vec(),
+            live: false,
+            draft_reset: reset,
+            force: parsed.force,
+        };
+        let load_id = lock(&self.reload).fenced(generation, Some(asked))?;
         self.asker.asked();
-        let mut out = json!({"applying": true, "live": live});
-        if let Some(lowered) = lowered {
-            out["lowered"] = lowered;
+        let mut res = json!({"applying": true, "live": false, "load_id": load_id});
+        if let Some(l) = lowered {
+            res["lowered"] = l;
         }
-        Ok(out)
+        if let Some(dl) = draft_lowered {
+            res["draft_lowered"] = dl;
+        }
+        Ok(res)
     }
 }
-
-fn spec_knob(spot: &str) -> Option<&str> {
-    let (kernel, rest) = spot.split_once(':')?;
-    (kernel == "spec").then(|| rest.split_once(',').map_or(rest, |(n, _)| n))
-}
-
-/// Whether `now` and `next` agree on the knobs `keep` picks.
-fn same_knobs(now: &Recipe, next: &Recipe, keep: impl Fn(&str) -> bool) -> bool {
-    let entries = |r: &Recipe| Vec::<(String, u64)>::from(r.shape.clone());
-    let (na, nb) = (entries(now), entries(next));
-    na.iter()
-        .filter(|e| keep(e.0.as_str()))
-        .eq(nb.iter().filter(|e| keep(e.0.as_str())))
-}
-
-/// Whether `now` and `next` differ on any non-live `spec` knob.
-fn boot_spec_changed(now: &Recipe, next: &Recipe) -> bool {
-    let boot = |s: &str| spec_knob(s).is_some_and(|n| !tessera_engine::is_live_spec(n));
-    !same_knobs(now, next, boot)
-}
-
-/// Whether `now` and `next` differ only on live `spec` knobs.
-pub(super) fn only_live_spec(now: &Recipe, next: &Recipe) -> bool {
-    let (mut a, mut b) = (now.clone(), next.clone());
-    (a.shape, b.shape) = (Knobs::default(), Knobs::default());
-    let live = |s: &str| spec_knob(s).is_some_and(tessera_engine::is_live_spec);
-    a == b && same_knobs(now, next, |s| !live(s))
-}
-
 /// Opens under `recipe`, else under `current`. Gives the one used.
 pub(crate) fn reopen<T>(
     current: &Recipe,
