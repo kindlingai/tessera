@@ -19,6 +19,7 @@ use tune::PreSkTune;
 pub use chain::{CodedChain, MixSite, match_mix, walk_chain};
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use moe::{coded_compute, down_two_phase, group_draft, parse_trellis, prefill_min_rows};
+pub use moe_split::wide_k2_def;
 pub use prep_fuse::{PrepCfg, plan_trellis_pre, resolve_tile, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;

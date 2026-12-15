@@ -58,36 +58,65 @@ fn scoped_moe_knobs() {
     }
 }
 
-/// Uniform q7x decode and prefill entries.
-#[test]
-fn q7x_entries() {
-    let chk = |defs: &[(&str, usize)], pfx: &str, k4: u32| {
-        let get = |k: &str| defs.iter().find(|d| d.0 == k).map(|d| d.1);
-        assert_eq!(get(&format!("{pfx}_ONLY_BOOK")), Some(6));
-        assert_eq!(get(&format!("{pfx}_ONLY_K2")), Some(k4 as usize));
-        assert_eq!(get(&format!("{pfx}_ONLY_K")), None);
+const PF_SLOTS: [&str; 5] = ["pf_fc1", "pf_fc1f1", "pf_fc1f2", "pf_dn1", "pf_dn2"];
+fn chk_prune(defs: &[(&str, usize)], pfx: &str, book: usize, k2: u32, want_k: Option<usize>) {
+    let g = |s| {
+        defs.iter()
+            .find(|d| d.0 == format!("{pfx}_{s}"))
+            .map(|d| d.1)
     };
-    let pf_slots = ["pf_fc1", "pf_fc1f1", "pf_fc1f2", "pf_dn1", "pf_dn2"];
-    for (k4, tag) in [(3, "k0p75"), (4, "k1"), (5, "k1p25")] {
+    let want = (Some(book), Some(k2 as usize), want_k);
+    assert_eq!((g("ONLY_BOOK"), g("ONLY_K2"), g("ONLY_K")), want);
+}
+/// Uniform q7x and mul1-f16 decode and prefill entries.
+#[test]
+fn book_entries() {
+    let chk_dec = |book: u32, k2: u32, tag: &str, want_k: Option<usize>| {
         for (slot, kind) in ["fc1", "down_s", "down_d"].iter().enumerate() {
-            let (e, k2, _) = dec_pick(slot, &[(k4, 6); 3]);
-            assert_eq!(
-                (e, k2),
-                (format!("dec_{kind}_{tag}_q7x_v3").as_str(), false)
-            );
-            let mut defs = Vec::new();
-            push_dec_prune(&mut defs, e);
-            chk(&defs, "DEC", k4);
+            let (e, gen_k2, _) = dec_pick(slot, &[(k2, book); 3]);
+            let want = format!("dec_{kind}_{tag}_v3");
+            assert_eq!((e, gen_k2), (want.as_str(), false));
+            let mut d = Vec::new();
+            push_dec_prune(&mut d, e);
+            chk_prune(&d, "DEC", book as usize, k2, want_k);
         }
-        for (slot, pfx) in pf_slots.iter().enumerate() {
-            for (mx8, sfx) in [(true, ""), (false, "_f16")] {
-                let (e, k2, _) = pf_pick(slot, &[(k4, 6); 3], mx8, 64);
-                assert_eq!((e, k2), (format!("{pfx}_{tag}_q7x{sfx}").as_str(), false));
-                let mut defs = Vec::new();
-                push_pf_prune(&mut defs, e);
-                chk(&defs, "PF", k4);
-            }
+    };
+    let chk_pf = |book: u32, k2: u32, mx8: bool, tag: &str, want_k: Option<usize>| {
+        for (slot, pfx) in PF_SLOTS.iter().enumerate() {
+            let (e, gen_k2, _) = pf_pick(slot, &[(k2, book); 3], mx8, 64);
+            assert_eq!((e, gen_k2), (format!("{pfx}_{tag}").as_str(), false));
+            let mut d = Vec::new();
+            push_pf_prune(&mut d, e);
+            chk_prune(&d, "PF", book as usize, k2, want_k);
+        }
+    };
+    for (k4, tag) in [(3, "k0p75"), (4, "k1"), (5, "k1p25")] {
+        chk_dec(6, k4, &format!("{tag}_q7x"), None);
+        for (mx8, sfx) in [(true, ""), (false, "_f16")] {
+            chk_pf(6, k4, mx8, &format!("{tag}_q7x{sfx}"), None);
         }
     }
     assert_eq!(dec_pick(0, &[(3, 6), (5, 6), (4, 6)]).0, "dec_fc1_q7x_v3");
+    for (k2, tag, pk2) in [
+        (4u32, "k2", "k2"),
+        (6, "k3", "k2"),
+        (8, "k4", "k2"),
+        (10, "k5", "k5"),
+        (12, "k6", "k6"),
+    ] {
+        let wk = Some((k2 / 2) as usize);
+        chk_dec(5, k2, &format!("{tag}_mul1_f16"), wk);
+        chk_pf(5, k2, true, &format!("{tag}_mul1f"), wk);
+        for (slot, pfx) in PF_SLOTS.iter().enumerate() {
+            let want = format!("{pfx}_{pk2}");
+            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64).0, want);
+        }
+    }
+    for (codes, want) in [
+        (&[(12, 5), (10, 5)][..], "dec_fc1_k6_gen_v3"),
+        (&[(10, 5), (8, 3)], "dec_fc1_k5_gen_v3"),
+        (&[(8, 5), (6, 5)], "dec_fc1_k2_gen_v3"),
+    ] {
+        assert_eq!(dec_pick(0, codes).0, want);
+    }
 }

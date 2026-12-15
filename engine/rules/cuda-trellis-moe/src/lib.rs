@@ -9,7 +9,7 @@ mod moe_prefill;
 use tessera_cuda_rocm_trellis::{
     CodedChain, MixSite, any_knob_set, cast_kernel, coded_compute, down_two_phase, dtr_needs,
     group_draft, match_mix, one_launch, parse_trellis, pre_len, pre_needs, prefill_min_rows,
-    walk_chain,
+    walk_chain, wide_k2_def,
 };
 use tessera_device::{cuda_rule, f32_only, sm_arch};
 use tessera_linear::io::BLOCK;
