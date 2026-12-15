@@ -1,6 +1,7 @@
 //! A plan's sums through a persistent grid and its proxy.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tessera_device::proxy::Op;
 use tessera_device::resident::{Error, LanePlan, Plan, PoolPlan, Resident, persistent};
@@ -18,19 +19,21 @@ pub(crate) const KERNEL: &str = include_str!("sum.cu");
 const ENTRY: &str = "tessera_sums";
 const HAND: &str = "tessera_hand";
 /// Floats per round. A longer sum takes several.
-const ROOM: u32 = 256 << 10;
+pub(crate) const ROOM: u32 = 256 << 10;
 const THREADS: u32 = 512;
 /// The grid stays up, so it keeps few blocks.
 const SHARE: u32 = 64;
 /// Bytes of the job the hand kernel passes.
-const JOB: usize = 72;
+const JOB: usize = 80;
 /// Where the job keeps its host-toggled timing flag.
 const TIMED: usize = 36;
 /// Where the job keeps its summed wait and move ticks.
 const TICKS: usize = 56;
+/// Constant `1u64` in job for main-stream fences.
+const FENCE_ONE: usize = 72;
 /// Ranks may still load when the first sum starts.
 const TIMEOUT: Duration = Duration::from_secs(120);
-/// Pinned host control page size: `[ack, abort, grid_done]`.
+/// Pinned host control page size: `[hand_ack, host_abort, grid_done, main_done]`.
 const HOST_CTL_BYTES: usize = 64;
 /// Bounded wait for a persistent grid to stop before aborting.
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -90,134 +93,178 @@ pub fn regions(ranks: u32) -> Vec<usize> {
     plan(ranks).regions().to_vec()
 }
 
-/// A grid that stays up, and its hand kernel.
-struct Grid<D: Device, L> {
-    resident: Option<Resident<D, L>>,
+/// Pinned host control words `[hand_ack, host_abort, grid_done, main_done]`.
+struct PinnedCtl<D: Device> {
     ctx: D,
-    hand: <D as Device>::Kernel,
+    host: u64,
+    dev: u64,
+}
+
+impl<D: Device> PinnedCtl<D> {
+    fn word(&self, index: usize) -> &AtomicU64 {
+        let ptr = self.host as *const AtomicU64;
+        // SAFETY: `index < 8` lies within the 64-byte 8-byte-aligned pinned page.
+        unsafe { &*ptr.add(index) }
+    }
+
+    /// Mutable 8-byte view of word 3 for `queue_download` DMA registration.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn main_done_slot(&self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut((self.host as *mut u8).add(24), 8) }
+    }
+}
+
+impl<D: Device> Drop for PinnedCtl<D> {
+    fn drop(&mut self) {
+        self.ctx.unpin(self.host);
+    }
+}
+
+/// GPU and pinned resources used by both streams.
+struct GridResources<D: Device, L> {
+    resident: Resident<D, L>,
     job: DeviceBuffer<D>,
-    /// Pinned host words `(host_ptr, dev_ptr)` for `[ack, abort, grid_done]`.
-    ctl: (u64, u64),
+    hand: <D as Device>::Kernel,
+    ctl: PinnedCtl<D>,
+}
+
+// SAFETY: `D`, `Kernel`, `DeviceBuffer`, `Apart`, and `L` are `Send`.
+unsafe impl<D: Device, L: Send> Send for GridResources<D, L> {}
+
+/// A grid that stays up, and its hand kernel.
+struct Grid<D, L>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+    L: Link + 'static,
+{
+    res: Option<GridResources<D, L>>,
+    ctx: D,
     /// Generation stamped into `tessera_sums` on each start.
     start_gen: u64,
-    /// Monotonic stop acknowledgment target.
-    stop_gen: u64,
-    /// The grid stays running across unprofiled submits until drop.
+    /// Monotonic counter of main-stream `tessera_hand` launches.
+    hand_seq: u64,
+    /// The grid stays running across unprofiled submits until stop/drop.
     running: bool,
-    /// True once a stop timed out with a wedged grid.
-    wedged: bool,
+    /// True after failed stop. Reuse is forbidden.
+    quarantined: bool,
     /// Whether sums record wait and transfer ticks.
     timed: bool,
     /// Wait and move ticks at the last `spent`.
     last: [u64; 2],
 }
 
+/// Outcome of joining the resident stream before deadline.
+pub(crate) enum JoinOutcome {
+    Done(Result<(), Error>),
+    TimedOut,
+}
+
 /// Host-side outcome of a bounded stop sequence.
 pub(crate) struct StopResult {
     pub(crate) result: Result<(), Error>,
-    pub(crate) wedged: bool,
+    pub(crate) quarantined: bool,
 }
 
-/// Abstracts the grid stop handshake for host-bounded testing.
+/// Abstracts the two-stream grid stop handshake and resource quarantine.
 pub(crate) trait StopOps {
     fn poll_fault(&mut self) -> Result<bool, Error>;
     fn queue_stop(&mut self, target: u64, limit: Duration) -> Result<(), Error>;
-    fn read_ack(&self) -> u64;
-    fn read_grid_done(&self) -> u64;
+    fn arm_main_fence(&mut self) -> bool;
+    fn streams_done(&self, target: u64, start_gen: u64) -> bool;
     fn signal_abort(&self);
-    fn join(&mut self) -> Result<(), Error>;
-    fn status(&mut self) -> Result<(), Error>;
+    fn join_until(&mut self, rem: Duration) -> JoinOutcome;
+    fn quarantine(&mut self, need_grid: u64, need_main: bool, main_uncertain: bool);
 }
 
-fn wait_grid_exit(ops: &impl StopOps, start_gen: u64, grace: Duration) -> bool {
-    let end = Instant::now() + grace;
-    while ops.read_grid_done() < start_gen {
-        if Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    true
-}
-
-fn abort_and_finish(
+fn quarantine_err(
     ops: &mut impl StopOps,
     start_gen: u64,
-    grace: Duration,
-    err: Option<Error>,
+    need_main: bool,
+    main_uncertain: bool,
+    err: Error,
 ) -> StopResult {
     ops.signal_abort();
-    let exited = wait_grid_exit(ops, start_gen, grace);
-    if exited {
-        let joined = ops.join();
-        let result = match err {
-            Some(e) => Err(e),
-            None => joined.and_then(|()| ops.status()),
-        };
-        StopResult {
-            result,
-            wedged: false,
-        }
-    } else {
-        let result =
-            Err(err
-                .unwrap_or_else(|| Error::Plan("sums=grid did not exit after host abort".into())));
-        StopResult {
-            result,
-            wedged: true,
-        }
+    ops.quarantine(start_gen, need_main, main_uncertain);
+    StopResult {
+        result: Err(err),
+        quarantined: true,
     }
 }
 
-/// Stops a running persistent grid within a host wall-clock bound.
+/// Stops a running grid within a host deadline.
 pub(crate) fn bounded_stop(
     ops: &mut impl StopOps,
     target: u64,
     start_gen: u64,
+    prior_main_work: bool,
     limit: Duration,
 ) -> StopResult {
-    let grace = (limit / 2).clamp(Duration::from_millis(10), Duration::from_millis(250));
+    let deadline = Instant::now() + limit;
     match ops.poll_fault() {
         Ok(true) => {}
-        Ok(false) => return abort_and_finish(ops, start_gen, grace, None),
-        Err(err) => return abort_and_finish(ops, start_gen, grace, Some(err)),
+        Ok(false) => {
+            let (nm, unc) = match prior_main_work {
+                true => (true, !ops.arm_main_fence()),
+                false => (false, false),
+            };
+            let err = Error::Plan("sums=grid device fault before stop".into());
+            return quarantine_err(ops, start_gen, nm, unc, err);
+        }
+        Err(err) => {
+            let (nm, unc) = match prior_main_work {
+                true => (true, !ops.arm_main_fence()),
+                false => (false, false),
+            };
+            return quarantine_err(ops, start_gen, nm, unc, err);
+        }
     }
     if let Err(err) = ops.queue_stop(target, limit) {
-        return abort_and_finish(ops, start_gen, grace, Some(err));
+        let unc = !ops.arm_main_fence();
+        return quarantine_err(ops, start_gen, true, unc, err);
     }
-    let deadline = Instant::now() + limit;
     let mut spins = 0u32;
     loop {
-        if ops.read_ack() >= target && ops.read_grid_done() >= start_gen {
-            return match ops.poll_fault() {
-                Ok(true) => StopResult {
-                    result: ops.join(),
-                    wedged: false,
-                },
+        match ops.poll_fault() {
+            Ok(true) => {}
+            Ok(false) => {
+                let err = Error::Plan("sums=grid device fault during stop".into());
+                return quarantine_err(ops, start_gen, true, false, err);
+            }
+            Err(err) => return quarantine_err(ops, start_gen, true, false, err),
+        }
+        if ops.streams_done(target, start_gen) {
+            match ops.poll_fault() {
+                Ok(true) => {}
                 Ok(false) => {
-                    let _ = ops.join();
-                    StopResult {
-                        result: ops.status(),
-                        wedged: false,
-                    }
+                    let err = Error::Plan("sums=grid device fault during stop".into());
+                    return quarantine_err(ops, start_gen, true, false, err);
                 }
-                Err(err) => {
-                    let _ = ops.join();
+                Err(err) => return quarantine_err(ops, start_gen, true, false, err),
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            return match ops.join_until(rem) {
+                JoinOutcome::Done(Ok(())) => StopResult {
+                    result: Ok(()),
+                    quarantined: false,
+                },
+                JoinOutcome::Done(Err(err)) => StopResult {
+                    result: Err(err),
+                    quarantined: true,
+                },
+                JoinOutcome::TimedOut => {
+                    ops.signal_abort();
                     StopResult {
-                        result: Err(err),
-                        wedged: false,
+                        result: Err(Error::Plan(format!(
+                            "sums=grid stream join timed out after {limit:?}"
+                        ))),
+                        quarantined: true,
                     }
                 }
             };
         }
-        match ops.poll_fault() {
-            Ok(true) => {}
-            Ok(false) => return abort_and_finish(ops, start_gen, grace, None),
-            Err(err) => return abort_and_finish(ops, start_gen, grace, Some(err)),
-        }
         if Instant::now() >= deadline {
             let err = Error::Plan(format!("sums=grid stop timed out after {limit:?}"));
-            return abort_and_finish(ops, start_gen, grace, Some(err));
+            return quarantine_err(ops, start_gen, true, false, err);
         }
         spins = spins.saturating_add(1);
         if spins < 64 {
@@ -228,7 +275,68 @@ pub(crate) fn bounded_stop(
     }
 }
 
-struct GridStop<'a, D: Device, L> {
+/// Quarantines stream resources until both streams complete.
+fn quarantine_resources<D, L>(
+    res: GridResources<D, L>,
+    need_grid: u64,
+    need_main: bool,
+    main_uncertain: bool,
+    lane: u8,
+) where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+    L: Link + 'static,
+{
+    if main_uncertain {
+        std::mem::forget(res);
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<GridResources<D, L>>();
+    let spawned = std::thread::Builder::new()
+        .name("grid-reap".into())
+        .spawn(move || {
+            let Ok(mut res) = rx.recv() else {
+                return;
+            };
+            let mut delay = Duration::from_millis(2);
+            loop {
+                let grid_done = res.ctl.word(2).load(Ordering::Acquire) >= need_grid;
+                let main_done = !need_main || res.ctl.word(3).load(Ordering::Acquire) != 0;
+                if grid_done && main_done {
+                    break;
+                }
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(50));
+            }
+            res.ctl.ctx.set_lane(lane);
+            let _ = res.resident.join();
+            drop(res);
+        });
+    if spawned.is_err() {
+        std::mem::forget(res);
+        return;
+    }
+    if let Err(err) = tx.send(res) {
+        std::mem::forget(err.0);
+    }
+}
+
+/// Queues async D2H copy of `1` into `ctl[3]`.
+fn queue_main_fence<D: Device, L>(ctx: &D, res: &GridResources<D, L>) -> bool {
+    if ctx.capturing() {
+        return false;
+    }
+    res.ctl.word(3).store(0, Ordering::Release);
+    let src = res.job.device_ptr() + FENCE_ONE as u64;
+    // SAFETY: `ctl[3]` is idle until `queue_download` registers the DMA destination.
+    let dst = unsafe { res.ctl.main_done_slot() };
+    ctx.queue_download(src, dst).is_ok()
+}
+
+struct GridStop<'a, D, L>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+    L: Link + 'static,
+{
     grid: &'a mut Grid<D, L>,
 }
 
@@ -238,48 +346,87 @@ where
     L: Link + 'static,
 {
     fn poll_fault(&mut self) -> Result<bool, Error> {
-        self.grid.resident_mut()?.poll()
+        self.grid.res_mut()?.resident.poll()
     }
 
     fn queue_stop(&mut self, target: u64, limit: Duration) -> Result<(), Error> {
-        let ack = self.grid.ctl.1;
-        self.grid.hand(0, 0, 0, (0, 0), false, limit, ack, target)
+        self.grid.hand_with(0, 0, 0, (0, 0), false, limit, target)?;
+        let ok = self
+            .grid
+            .res
+            .as_ref()
+            .is_some_and(|r| queue_main_fence(&self.grid.ctx, r));
+        match ok {
+            true => Ok(()),
+            false => Err(Error::Plan("sums=grid failed to queue main fence".into())),
+        }
     }
 
-    fn read_ack(&self) -> u64 {
-        self.grid.ctl_word(0).load(Ordering::Acquire)
+    fn arm_main_fence(&mut self) -> bool {
+        self.grid
+            .res
+            .as_ref()
+            .is_some_and(|r| queue_main_fence(&self.grid.ctx, r))
     }
 
-    fn read_grid_done(&self) -> u64 {
-        self.grid.ctl_word(2).load(Ordering::Acquire)
+    fn streams_done(&self, target: u64, start_gen: u64) -> bool {
+        self.grid.res.as_ref().is_some_and(|r| {
+            r.ctl.word(0).load(Ordering::Acquire) >= target
+                && r.ctl.word(3).load(Ordering::Acquire) != 0
+                && r.ctl.word(2).load(Ordering::Acquire) >= start_gen
+        })
     }
 
     fn signal_abort(&self) {
-        self.grid.ctl_word(1).store(1, Ordering::Release);
-    }
-
-    fn join(&mut self) -> Result<(), Error> {
-        self.grid.resident_mut()?.join()
-    }
-
-    fn status(&mut self) -> Result<(), Error> {
-        self.grid.resident_mut()?.status()
-    }
-}
-
-impl<D: Device, L> Grid<D, L> {
-    fn ctl_word(&self, index: usize) -> &AtomicU64 {
-        let ptr = self.ctl.0 as *const AtomicU64;
-        unsafe { &*ptr.add(index) }
-    }
-
-    fn resident_mut(&mut self) -> Result<&mut Resident<D, L>, Error> {
-        if self.wedged {
-            return Err(Error::Plan("sums=grid wedged after stop timeout".into()));
+        if let Some(res) = &self.grid.res {
+            res.ctl.word(1).store(1, Ordering::Release);
         }
-        self.resident
-            .as_mut()
-            .ok_or_else(|| Error::Plan("sums=grid resident unavailable".into()))
+    }
+
+    fn join_until(&mut self, rem: Duration) -> JoinOutcome {
+        let Some(res) = self.grid.res.take() else {
+            return JoinOutcome::TimedOut;
+        };
+        let lane = self.grid.ctx.active_lane();
+        let (in_tx, in_rx) = mpsc::channel::<GridResources<D, L>>();
+        let (out_tx, out_rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("grid-join".into())
+            .spawn(move || {
+                let Ok(mut res) = in_rx.recv() else {
+                    return;
+                };
+                res.ctl.ctx.set_lane(lane);
+                let status = res.resident.join();
+                let _ = out_tx.send((res, status));
+            });
+        if spawned.is_err() {
+            std::mem::forget(res);
+            return JoinOutcome::TimedOut;
+        }
+        if let Err(err) = in_tx.send(res) {
+            std::mem::forget(err.0);
+            return JoinOutcome::TimedOut;
+        }
+        match out_rx.recv_timeout(rem) {
+            Ok((res, Ok(()))) => {
+                self.grid.res = Some(res);
+                JoinOutcome::Done(Ok(()))
+            }
+            Ok((res, Err(err))) => {
+                // Both streams finished. Retire resources and disallow reuse.
+                drop(res);
+                JoinOutcome::Done(Err(err))
+            }
+            Err(_) => JoinOutcome::TimedOut,
+        }
+    }
+
+    fn quarantine(&mut self, need_grid: u64, need_main: bool, main_uncertain: bool) {
+        if let Some(res) = self.grid.res.take() {
+            let lane = self.grid.ctx.active_lane();
+            quarantine_resources(res, need_grid, need_main, main_uncertain, lane);
+        }
     }
 }
 
@@ -288,8 +435,52 @@ where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
     L: Link + 'static,
 {
-    /// Queues the hand kernel. Zero floats stop the grid.
+    fn res_mut(&mut self) -> Result<&mut GridResources<D, L>, Error> {
+        if self.quarantined {
+            return Err(Error::Plan(
+                "sums=grid quarantined after failed or timed-out stop".into(),
+            ));
+        }
+        self.res
+            .as_mut()
+            .ok_or_else(|| Error::Plan("sums=grid resources unavailable".into()))
+    }
+
+    /// Queues the hand kernel with an explicit acknowledgment sequence.
     #[allow(clippy::too_many_arguments)]
+    fn hand_with(
+        &mut self,
+        from: u64,
+        to: u64,
+        n: u32,
+        (rows, total): (u32, u32),
+        wide: bool,
+        limit: Duration,
+        ack_val: u64,
+    ) -> Result<(), Error> {
+        let timeout = (limit.as_secs_f64() * self.ctx.ticks()) as u64;
+        let res = self.res_mut()?;
+        let table = res.resident.table();
+        let job_ptr = res.job.device_ptr();
+        let ctl_dev = res.ctl.dev;
+        let mut args = KernelArgs::new();
+        args.device_ptr(table)
+            .device_ptr(job_ptr)
+            .u64(from)
+            .u64(to)
+            .u32(n)
+            .u32(rows)
+            .u32(total)
+            .u32(wide as u32)
+            .u64(timeout)
+            .u64(ctl_dev)
+            .u64(ack_val);
+        res.ctl.ctx.programmatic(false);
+        let one = (1, 1, 1);
+        Ok(res.ctl.ctx.launch(&res.hand, one, one, 0, &mut args)?)
+    }
+
+    /// Queues a work hand kernel on the main stream.
     fn hand(
         &mut self,
         from: u64,
@@ -298,44 +489,31 @@ where
         (rows, total): (u32, u32),
         wide: bool,
         limit: Duration,
-        ack_dev: u64,
-        ack_val: u64,
     ) -> Result<(), Error> {
-        let table = self.resident_mut()?.table();
-        let timeout = (limit.as_secs_f64() * self.ctx.ticks()) as u64;
-        let mut args = KernelArgs::new();
-        args.device_ptr(table)
-            .device_ptr(self.job.device_ptr())
-            .u64(from)
-            .u64(to)
-            .u32(n)
-            .u32(rows)
-            .u32(total)
-            .u32(wide as u32)
-            .u64(timeout)
-            .u64(ack_dev)
-            .u64(ack_val);
-        self.ctx.programmatic(false);
-        let one = (1, 1, 1);
-        Ok(self.ctx.launch(&self.hand, one, one, 0, &mut args)?)
+        self.hand_seq += 1;
+        let seq = self.hand_seq;
+        self.hand_with(from, to, n, (rows, total), wide, limit, seq)
     }
 
     /// Starts the grid unless it runs.
     fn start(&mut self) -> Result<(), Error> {
-        if self.wedged {
-            return Err(Error::Plan("sums=grid wedged after stop timeout".into()));
+        if self.quarantined {
+            return Err(Error::Plan(
+                "sums=grid quarantined after failed or timed-out stop".into(),
+            ));
         }
         if self.running {
-            return match self.resident_mut()?.poll()? {
+            return match self.res_mut()?.resident.poll()? {
                 true => Ok(()),
                 false => self.stop(),
             };
         }
         self.start_gen += 1;
         let epoch = self.start_gen;
-        self.ctl_word(1).store(0, Ordering::Release);
-        let job_at = self.job.device_ptr();
-        let ctl_at = self.ctl.1;
+        let res = self.res_mut()?;
+        res.ctl.word(1).store(0, Ordering::Release);
+        let job_at = res.job.device_ptr();
+        let ctl_at = res.ctl.dev;
         let values = [
             ROOM,
             job_at as u32,
@@ -345,57 +523,60 @@ where
             epoch as u32,
             (epoch >> 32) as u32,
         ];
-        self.resident_mut()?.start(&values)?;
+        res.resident.start(&values)?;
         self.running = true;
         Ok(())
     }
 
     /// Stops a running grid within a host wall-clock bound.
     fn stop(&mut self) -> Result<(), Error> {
-        if self.wedged {
-            return Err(Error::Plan("sums=grid wedged after stop timeout".into()));
+        if self.quarantined {
+            return Err(Error::Plan(
+                "sums=grid quarantined after failed or timed-out stop".into(),
+            ));
         }
         if !std::mem::take(&mut self.running) {
-            return self.resident_mut()?.status();
+            return self.res_mut()?.resident.status();
         }
-        self.stop_gen += 1;
-        let (target, start_gen) = (self.stop_gen, self.start_gen);
+        let prior_main = self.hand_seq > 0;
+        self.hand_seq += 1;
+        let (target, start_gen) = (self.hand_seq, self.start_gen);
         let res = bounded_stop(
             &mut GridStop { grid: self },
             target,
             start_gen,
+            prior_main,
             STOP_TIMEOUT,
         );
-        if res.wedged {
-            self.wedged = true;
+        if res.quarantined {
+            self.quarantined = true;
         }
         res.result
     }
 }
 
-impl<D: Device, L> Drop for Grid<D, L> {
+impl<D, L> Drop for Grid<D, L>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>,
+    L: Link + 'static,
+{
     fn drop(&mut self) {
-        if std::mem::take(&mut self.running) && !self.wedged {
-            self.ctl_word(1).store(1, Ordering::Release);
-            let end = Instant::now() + Duration::from_millis(250);
-            while self.ctl_word(2).load(Ordering::Acquire) < self.start_gen {
-                if Instant::now() >= end {
-                    self.wedged = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
+        if std::mem::take(&mut self.running) && !self.quarantined {
+            if let Some(res) = self.res.take() {
+                res.ctl.word(1).store(1, Ordering::Release);
+                let (need_main, uncertain) = match self.hand_seq > 0 {
+                    true => (true, !queue_main_fence(&self.ctx, &res)),
+                    false => (false, false),
+                };
+                let lane = self.ctx.active_lane();
+                quarantine_resources(res, self.start_gen, need_main, uncertain, lane);
             }
-        }
-        if self.wedged {
-            std::mem::forget(self.resident.take());
-        } else {
-            drop(self.resident.take());
-            self.ctx.unpin(self.ctl.0);
+            self.quarantined = true;
         }
     }
 }
 
-/// Rejects unsupported BF16 collectives on `sums=grid` before graph-split hangs.
+/// Rejects unsupported BF16 collectives on `sums=grid`.
 pub(crate) fn reject_bf16(op: &str) -> tessera_run::Error {
     tessera_run::Error::Sums(Box::new(Error::Plan(format!(
         "sums=grid does not support BF16 {op}; use --sums arx (or f32 activations)"
@@ -431,8 +612,8 @@ where
         let n = u32::try_from(len).map_err(|_| tessera_run::Error::SumTooLong(len))?;
         let queued = match n {
             0 => self.start(),
-            n if self.ctx.capturing() => self.hand(from, to, n, (0, 0), wide, TIMEOUT, 0, 0),
-            n => (self.start()).and_then(|_| self.hand(from, to, n, (0, 0), wide, TIMEOUT, 0, 0)),
+            n if self.ctx.capturing() => self.hand(from, to, n, (0, 0), wide, TIMEOUT),
+            n => (self.start()).and_then(|_| self.hand(from, to, n, (0, 0), wide, TIMEOUT)),
         };
         queued.map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
@@ -476,10 +657,10 @@ where
             return Ok(false);
         };
         let queued = match self.ctx.capturing() {
-            true => self.hand(from, to, n, (rows, total), false, TIMEOUT, 0, 0),
+            true => self.hand(from, to, n, (rows, total), false, TIMEOUT),
             false => self
                 .start()
-                .and_then(|_| self.hand(from, to, n, (rows, total), false, TIMEOUT, 0, 0)),
+                .and_then(|_| self.hand(from, to, n, (rows, total), false, TIMEOUT)),
         };
         queued.map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
@@ -515,6 +696,10 @@ where
     }
 
     fn pause(&mut self) -> Result<(), tessera_run::Error> {
+        if self.quarantined {
+            let err = Error::Plan("sums=grid quarantined after failed or timed-out stop".into());
+            return Err(tessera_run::Error::Sums(Box::new(err)));
+        }
         if self.running {
             self.stop()
                 .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
@@ -523,13 +708,13 @@ where
     }
 
     fn check(&mut self) -> Result<(), tessera_run::Error> {
-        if self.wedged {
-            let err = Error::Plan("sums=grid wedged after stop timeout".into());
+        if self.quarantined {
+            let err = Error::Plan("sums=grid quarantined after failed or timed-out stop".into());
             return Err(tessera_run::Error::Sums(Box::new(err)));
         }
         let status = match self.running {
-            false => self.resident_mut().and_then(Resident::status),
-            true => match self.resident_mut().and_then(Resident::poll) {
+            false => self.res_mut().and_then(|r| r.resident.status()),
+            true => match self.res_mut().and_then(|r| r.resident.poll()) {
                 Ok(true) => Ok(()),
                 Ok(false) => self.stop(),
                 Err(e) => {
@@ -542,9 +727,11 @@ where
     }
 
     fn timing(&mut self, on: bool) {
-        if self.timed != on {
+        if self.timed != on
+            && let Some(res) = &self.res
+        {
             self.timed = on;
-            let at = self.job.device_ptr() + TIMED as u64;
+            let at = res.job.device_ptr() + TIMED as u64;
             let _ = self.ctx.upload(at, &u32::from(on).to_ne_bytes());
         }
     }
@@ -553,7 +740,12 @@ where
         if !self.timed {
             return Ok(None);
         }
-        let at = self.job.device_ptr() + TICKS as u64;
+        let at = self
+            .res_mut()
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?
+            .job
+            .device_ptr()
+            + TICKS as u64;
         crate::read_ticks(&self.ctx, at, &mut self.last)
             .map(Some)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
@@ -591,27 +783,29 @@ where
     let hand = ctx.compile(&text, HAND)?;
     let job = DeviceBuffer::alloc(ctx, JOB)?;
     ctx.zero(job.device_ptr(), JOB)?;
-    let ctl = ctx.pin(HOST_CTL_BYTES)?;
+    ctx.upload(job.device_ptr() + FENCE_ONE as u64, &1u64.to_ne_bytes())?;
+    let (host, dev) = ctx.pin(HOST_CTL_BYTES)?;
     unsafe {
-        std::ptr::write_bytes(ctl.0 as *mut u8, 0, HOST_CTL_BYTES);
+        std::ptr::write_bytes(host as *mut u8, 0, HOST_CTL_BYTES);
     }
-    let resident = match Resident::open(ctx, &text, ENTRY, link, &plan) {
-        Ok(r) => r,
-        Err(err) => {
-            ctx.unpin(ctl.0);
-            return Err(err);
-        }
-    };
-    Ok(Box::new(Grid {
-        resident: Some(resident),
+    let ctl = PinnedCtl {
         ctx: ctx.clone(),
-        hand,
-        job,
-        ctl,
+        host,
+        dev,
+    };
+    let resident = Resident::open(ctx, &text, ENTRY, link, &plan)?;
+    Ok(Box::new(Grid {
+        res: Some(GridResources {
+            resident,
+            job,
+            hand,
+            ctl,
+        }),
+        ctx: ctx.clone(),
         start_gen: 0,
-        stop_gen: 0,
+        hand_seq: 0,
         running: false,
-        wedged: false,
+        quarantined: false,
         timed: false,
         last: [0; 2],
     }))

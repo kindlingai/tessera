@@ -249,11 +249,16 @@ fn sockets_zero_threads() {
     let mut s = Sockets::over(0, vec![None, Some(a)]).unwrap();
     assert_eq!(s.exchange(&[1, 2]).unwrap()[1], [0x5A; 20]);
     t.join().unwrap();
-    let ((a1, b1), (a2, _hold)) = (tcp_pair().unwrap(), tcp_pair().unwrap());
+    let ((a1, mut b1), (a2, _hold)) = (tcp_pair().unwrap(), tcp_pair().unwrap());
     a2.set_read_timeout(Some(ms(40))).unwrap();
     let mut sock = Sockets::over(0, vec![None, Some(a1), Some(a2)]).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let _d = drip(b1, false, 1);
+    std::thread::spawn(move || {
+        let big = 16u64 << 20;
+        let _ = b1.write_all(&big.to_le_bytes());
+        let chunk = [7u8; 32 << 10];
+        while b1.write_all(&chunk).is_ok() {}
+    });
     std::thread::spawn(move || drop(tx.send(sock.exchange(&[1]))));
     let r = rx.recv_timeout(ms(300)).unwrap();
     assert!(matches!(r, Err(Error::Io(e)) if e.kind() == TimedOut));

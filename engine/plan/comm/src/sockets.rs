@@ -87,7 +87,12 @@ impl PeerState {
     }
 }
 
-/// Advances outbound frame without blocking, returning progress.
+/// Max bytes per peer visit before yielding.
+const VISIT_BYTES: usize = 64 << 10;
+/// Max syscalls per peer visit.
+const VISIT_CALLS: usize = 8;
+
+/// Advances outbound frame without blocking, bounded per peer visit.
 fn step_tx(
     stream: &mut TcpStream,
     state: &mut PeerState,
@@ -97,19 +102,28 @@ fn step_tx(
     total_tx: usize,
 ) -> io::Result<bool> {
     let mut moved = false;
-    while state.tx_pos < total_tx {
+    let (mut bytes, mut calls) = (0usize, 0usize);
+    while state.tx_pos < total_tx && bytes < VISIT_BYTES && calls < VISIT_CALLS {
+        let room = VISIT_BYTES - bytes;
+        calls += 1;
         let res = if let Some(frame) = small {
-            stream.write(&frame[state.tx_pos..total_tx])
+            let end = (state.tx_pos + room).min(total_tx);
+            stream.write(&frame[state.tx_pos..end])
         } else if state.tx_pos < HDR_LEN {
-            let bufs = [IoSlice::new(&hdr[state.tx_pos..]), IoSlice::new(mine)];
+            let h = &hdr[state.tx_pos..];
+            let m_cap = room.saturating_sub(h.len()).min(mine.len());
+            let bufs = [IoSlice::new(h), IoSlice::new(&mine[..m_cap])];
             stream.write_vectored(&bufs)
         } else {
-            stream.write(&mine[state.tx_pos - HDR_LEN..])
+            let off = state.tx_pos - HDR_LEN;
+            let end = (off + room).min(mine.len());
+            stream.write(&mine[off..end])
         };
         match res {
             Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
             Ok(n) => {
                 state.tx_pos += n;
+                bytes += n;
                 moved = true;
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => break,
@@ -133,15 +147,18 @@ fn alloc_frame(raw: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Advances inbound frame without blocking, returning progress.
+/// Advances inbound frame without blocking, bounded per peer visit.
 fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
     let mut moved = false;
-    while !state.rx_done {
+    let (mut bytes, mut calls) = (0usize, 0usize);
+    while !state.rx_done && bytes < VISIT_BYTES && calls < VISIT_CALLS {
+        calls += 1;
         if state.rx_hdr_pos < HDR_LEN {
             match stream.read(&mut state.rx_hdr[state.rx_hdr_pos..]) {
                 Ok(0) => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
                 Ok(n) => {
                     state.rx_hdr_pos += n;
+                    bytes += n;
                     moved = true;
                     if state.rx_hdr_pos == HDR_LEN {
                         let raw = u64::from_le_bytes(state.rx_hdr);
@@ -158,10 +175,12 @@ fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
                 Err(e) => return Err(e),
             }
         } else {
-            match stream.read(&mut state.rx_buf[state.rx_pos..]) {
+            let end = (state.rx_pos + (VISIT_BYTES - bytes)).min(state.rx_buf.len());
+            match stream.read(&mut state.rx_buf[state.rx_pos..end]) {
                 Ok(0) => return Err(io::Error::from(ErrorKind::UnexpectedEof)),
                 Ok(n) => {
                     state.rx_pos += n;
+                    bytes += n;
                     moved = true;
                     if state.rx_pos == state.rx_buf.len() {
                         state.rx_done = true;
@@ -332,27 +351,28 @@ impl Transport for Sockets {
         loop {
             let mut progress = false;
             let mut pending = false;
-            for st in &mut states {
-                let Some(stream) = self.peers[st.rank].as_mut() else {
+            for i in 0..states.len() {
+                let rank = states[i].rank;
+                let Some(stream) = self.peers[rank].as_mut() else {
                     continue;
                 };
-                if st.tx_pos < total_tx {
-                    progress |= step_tx(stream, st, small, &hdr, mine, total_tx)?;
+                if states[i].tx_pos < total_tx {
+                    progress |= step_tx(stream, &mut states[i], small, &hdr, mine, total_tx)?;
                 }
-                if !st.rx_done {
-                    progress |= step_rx(stream, st)?;
+                if !states[i].rx_done {
+                    progress |= step_rx(stream, &mut states[i])?;
                 }
-                if st.tx_pos < total_tx || !st.rx_done {
+                if states[i].tx_pos < total_tx || !states[i].rx_done {
                     pending = true;
+                }
+                if next_deadline(&states, total_tx).is_some_and(|at| Instant::now() >= at) {
+                    return Err(io::Error::from(ErrorKind::TimedOut).into());
                 }
             }
             if !pending {
                 break;
             }
             let deadline = next_deadline(&states, total_tx);
-            if deadline.is_some_and(|at| Instant::now() >= at) {
-                return Err(io::Error::from(ErrorKind::TimedOut).into());
-            }
             if !progress {
                 wait_ready(&self.peers, &states, total_tx, deadline)?;
             }
