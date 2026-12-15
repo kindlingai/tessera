@@ -1,7 +1,5 @@
 use crate::socket_link::SocketLink;
-use crate::{
-    Blocking, Error, Link, Memory, Put, Shm, Sockets, Span, Transport, exchange_regions, summed,
-};
+use crate::*;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::TcpStream;
@@ -195,8 +193,8 @@ fn socket_large_put() {
 
 #[test]
 fn sockets_zero_threads() {
-    use std::io::{ErrorKind::*, Read};
-    let ms = Duration::from_millis;
+    use {crate::sockets::*, std::io::ErrorKind::*, std::io::Read, std::thread::*};
+    let (ms, cap) = (Duration::from_millis, VISIT_BYTES);
     let (b0, b1) = (&std::sync::Barrier::new(4), &std::sync::Barrier::new(4));
     std::thread::scope(|sc| {
         for (r, p) in connected(4).into_iter().enumerate() {
@@ -223,70 +221,70 @@ fn sockets_zero_threads() {
                 assert_eq!((gs[0].len(), gs[3][999]), (big, 10));
                 b1.wait();
                 #[cfg(target_os = "linux")]
-                if let Some((bt, bf)) = &base {
-                    assert!(snap("/proc/self/task").is_subset(bt));
-                    assert!(snap("/proc/self/fd").is_subset(bf));
+                if let Some((t, f)) = &base {
+                    assert!(snap("/proc/self/task").is_subset(t));
+                    assert!(snap("/proc/self/fd").is_subset(f));
                 }
             });
         }
     });
+    let one = |a| Sockets::over(0, vec![None, Some(a)]).unwrap();
     let (a, mut b) = tcp_pair().unwrap();
     a.set_read_timeout(Some(ms(50))).unwrap();
-    let t = std::thread::spawn(move || {
+    let t = spawn(move || {
         b.read_exact(&mut [0u8; 10]).unwrap();
         for x in [20u64.to_le_bytes().as_slice(), &[0x5A; 20]].concat() {
             b.write_all(&[x]).unwrap();
-            std::thread::sleep(ms(5));
+            sleep(ms(5));
         }
     });
-    let mut s = Sockets::over(0, vec![None, Some(a)]).unwrap();
-    assert_eq!(s.exchange(&[1, 2]).unwrap()[1], [0x5A; 20]);
+    assert_eq!(one(a).exchange(&[1, 2]).unwrap()[1], [0x5A; 20]);
     t.join().unwrap();
     let ((a1, mut b1), (a2, _hold)) = (tcp_pair().unwrap(), tcp_pair().unwrap());
     a2.set_read_timeout(Some(ms(40))).unwrap();
     let mut sock = Sockets::over(0, vec![None, Some(a1), Some(a2)]).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    spawn(move || {
         let _ = b1.write_all(&(1u64 << 30).to_le_bytes());
         while b1.write_all(&[7u8; 32 << 10]).is_ok() {}
     });
-    std::thread::spawn(move || drop(tx.send(sock.exchange(&[1]))));
-    let r = rx.recv_timeout(ms(300)).unwrap();
-    assert!(matches!(r, Err(Error::Io(e)) if e.kind() == TimedOut));
+    spawn(move || drop(tx.send(sock.exchange(&[1]))));
+    assert!(matches!(rx.recv_timeout(ms(300)).unwrap(), Err(Error::Io(e)) if e.kind() == TimedOut));
     // Single receive visit bounds allocation on a 1 GiB frame.
     let (mut va, mut vb) = tcp_pair().unwrap();
     va.set_nonblocking(true).unwrap();
-    let w = std::thread::spawn(move || {
+    let w = spawn(move || {
         let _ = vb.write_all(&(1u64 << 30).to_le_bytes());
         let _ = vb.write_all(&vec![3u8; 128 << 10]);
         vb
     });
-    let (mut st, cap) = (
-        crate::sockets::PeerState::for_test(1),
-        crate::sockets::VISIT_BYTES,
-    );
-    while !crate::sockets::step_rx(&mut va, &mut st).unwrap() {
-        std::thread::sleep(ms(1));
-    }
-    let sum = |s: &crate::sockets::PeerState| s.rx_chunks.iter().map(Vec::capacity).sum::<usize>();
-    assert!(st.rx_expected == (1 << 30) && !st.rx_done && st.rx_got <= cap && sum(&st) <= cap);
-    let _ = crate::sockets::step_rx(&mut va, &mut st).unwrap();
-    assert!(!st.rx_done && st.rx_got <= 2 * cap && sum(&st) <= 2 * cap);
+    let (mut st, mut b) = (PeerState::for_test(1), [0u8; 64]);
+    let mut step = |s: &mut PeerState, n| {
+        while va.peek(&mut b[..n]).unwrap_or(0) < n {
+            sleep(ms(1));
+        }
+        assert!(step_rx(&mut va, s).unwrap());
+    };
+    step(&mut st, 64);
+    let sum = |s: &PeerState| s.rx_chunks.iter().map(Vec::capacity).sum::<usize>();
+    let g1 = st.rx_got;
+    assert!(st.rx_expected == (1 << 30) && !st.rx_done && g1 > 0 && g1 <= cap);
+    assert!(sum(&st) > 0 && sum(&st) <= cap);
+    step(&mut st, 1);
+    assert!(!st.rx_done && st.rx_got > g1 && st.rx_got - g1 <= cap && sum(&st) <= 2 * cap);
     drop(w.join().unwrap());
-    let (eof, max) = (&[1u8, 2, 3, 4][..], u64::MAX.to_le_bytes());
-    for (w, k) in [(eof, UnexpectedEof), (&max[..], InvalidData)] {
+    let max = u64::MAX.to_le_bytes();
+    for (w, k) in [(&[1, 2, 3, 4][..], UnexpectedEof), (&max, InvalidData)] {
         let (a, mut b) = tcp_pair().unwrap();
         b.write_all(w).unwrap();
         drop(b);
-        let mut s = Sockets::over(0, vec![None, Some(a)]).unwrap();
-        assert!(matches!(s.exchange(&[]), Err(Error::Io(e)) if e.kind() == k));
+        assert!(matches!(one(a).exchange(&[]), Err(Error::Io(e)) if e.kind() == k));
     }
 }
 
 #[test]
 fn control_inline_spill() {
-    use crate::ControlTransport;
-    use std::{cell::Cell, rc::Rc};
+    use {crate::ControlTransport, std::cell::Cell, std::rc::Rc};
     struct Counted<T>(T, Rc<Cell<usize>>);
     impl<T: Transport> Transport for Counted<T> {
         fn rank(&self) -> u32 {

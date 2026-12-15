@@ -183,6 +183,10 @@ fn push_rx_chunk(state: &mut PeerState, data: &[u8]) -> io::Result<()> {
         chunk
             .try_reserve_exact(cap)
             .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame allocation failed"))?;
+        state
+            .rx_chunks
+            .try_reserve(1)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame allocation failed"))?;
         state.rx_chunks.push(chunk);
     }
     state.rx_chunks.last_mut().unwrap().extend_from_slice(data);

@@ -1,8 +1,8 @@
 //! A plan's sums through a persistent grid and its proxy.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use tessera_device::proxy::Op;
 use tessera_device::resident::{Error, LanePlan, Plan, PoolPlan, Resident, persistent};
 use tessera_device::{Options, flatten};
@@ -35,6 +35,8 @@ const FENCE_ONE: usize = 72;
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Pinned host control page: `[ack, abort, done, _, lane_done[0..256]]`.
 const HOST_CTL_BYTES: usize = 4096;
+/// Whether `sums=grid` supports CUDA/HIP graph capture.
+pub(crate) const CAPTURABLE: bool = false;
 /// Bounded wait for a persistent grid to stop before aborting.
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -154,6 +156,37 @@ struct GridResources<D: Device, L> {
 // SAFETY: `D`, `Kernel`, `DeviceBuffer`, `Apart`, and `L` are `Send`.
 unsafe impl<D: Device, L: Send> Send for GridResources<D, L> {}
 
+/// Tracks lanes that queued hands since last clean stop.
+#[derive(Default)]
+pub(crate) struct LaneLog {
+    used: Vec<u8>,
+    last: Option<u8>,
+}
+
+impl LaneLog {
+    pub(crate) fn record(&mut self, lane: u8) {
+        if !self.used.contains(&lane) {
+            self.used.push(lane);
+        }
+        self.last = Some(lane);
+    }
+
+    pub(crate) fn take_fault(&mut self) -> Vec<u8> {
+        self.last = None;
+        std::mem::take(&mut self.used)
+    }
+
+    pub(crate) fn take_stop(&mut self, active: u8) -> (u8, Vec<u8>, Vec<u8>) {
+        let fault = std::mem::take(&mut self.used);
+        let stop_lane = self.last.take().unwrap_or(active);
+        let mut stop = fault.clone();
+        if !stop.contains(&stop_lane) {
+            stop.push(stop_lane);
+        }
+        (stop_lane, fault, stop)
+    }
+}
+
 /// A grid that stays up, and its hand kernel.
 struct Grid<D, L>
 where
@@ -167,9 +200,7 @@ where
     /// Monotonic counter of main-stream `tessera_hand` launches.
     hand_seq: u64,
     /// Lanes that have queued hands since the last clean stop.
-    used_lanes: Vec<u8>,
-    /// Most recent lane that queued a hand.
-    last_lane: Option<u8>,
+    lanes: LaneLog,
     /// The grid stays running across unprofiled submits until stop/drop.
     running: bool,
     /// True after failed stop. Reuse is forbidden.
@@ -225,6 +256,7 @@ pub(crate) trait StopTarget: Send + 'static {
     fn grid_and_lanes_done(&self, start_gen: u64, lanes: &[u8]) -> bool;
     fn signal_abort(&self);
     fn join(&mut self) -> Result<(), Error>;
+    fn after_join(&self) {}
 }
 
 /// Waits off-thread for resident and fenced lanes, then retires.
@@ -274,95 +306,133 @@ pub(crate) fn spawn_reap<T: StopTarget>(target: T, start_gen: u64, lanes: Vec<u8
     }
 }
 
-const STOP_PENDING: u8 = 0;
-const STOP_HANDED: u8 = 1;
-const STOP_ABORTED: u8 = 2;
+enum HandoffState<T> {
+    Pending,
+    Ready(Result<T, Error>),
+    TimedOut,
+}
+
+/// Single-step atomic handoff between stop worker and caller.
+struct Handoff<T> {
+    lock: Mutex<HandoffState<T>>,
+    cv: Condvar,
+}
+
+impl<T> Handoff<T> {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(HandoffState::Pending),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn is_timed_out(&self) -> bool {
+        matches!(
+            *self.lock.lock().unwrap_or_else(|e| e.into_inner()),
+            HandoffState::TimedOut
+        )
+    }
+
+    /// Publishes `res` to caller, or retires off-thread if timed out.
+    fn publish(&self, res: Result<T, Error>, rel_rx: Option<mpsc::Receiver<()>>) {
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*g, HandoffState::Pending) {
+            *g = HandoffState::Ready(res);
+            self.cv.notify_one();
+            return;
+        }
+        drop(g);
+        if let Some(rx) = rel_rx {
+            let _ = rx.recv();
+        }
+        drop(res);
+    }
+
+    /// Waits up to `limit`, marking `TimedOut` atomically under the lock.
+    fn wait_until(&self, limit: Duration) -> Option<Result<T, Error>> {
+        let deadline = Instant::now() + limit;
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match std::mem::replace(&mut *g, HandoffState::Pending) {
+                HandoffState::Ready(res) => return Some(res),
+                HandoffState::TimedOut => {
+                    *g = HandoffState::TimedOut;
+                    return None;
+                }
+                HandoffState::Pending => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        *g = HandoffState::TimedOut;
+                        return None;
+                    }
+                    g = self
+                        .cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+        }
+    }
+}
+
+fn check_fault<T: StopTarget>(target: &mut T, msg: &str) -> Result<(), Error> {
+    match target.poll_fault() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::Plan(msg.into())),
+        Err(err) => Err(err),
+    }
+}
 
 fn stop_worker<T: StopTarget>(
     mut target: T,
     cfg: StopCfg,
-    state: Arc<AtomicU8>,
+    handoff: Arc<Handoff<T>>,
     rel_rx: mpsc::Receiver<()>,
-    out_tx: mpsc::Sender<Result<T, Error>>,
 ) {
     let fail = |target: T, lanes: &[u8], fenced: bool, err: Error, rx: mpsc::Receiver<()>| {
         target.signal_abort();
-        let _ = out_tx.send(Err(err));
+        handoff.publish(Err(err), None);
         reap_target(target, cfg.start_gen, lanes, fenced, Some(rx));
     };
-    match target.poll_fault() {
-        Ok(true) => {}
-        Ok(false) => {
-            target.signal_abort();
-            let _ = out_tx.send(Err(Error::Plan(
-                "sums=grid device fault before stop".into(),
-            )));
-            let ok = target.fence_lanes(&cfg.fault_lanes);
-            return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
-        }
-        Err(err) => {
-            target.signal_abort();
-            let _ = out_tx.send(Err(err));
-            let ok = target.fence_lanes(&cfg.fault_lanes);
-            return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
-        }
+    let fail_pre = |mut target: T, err: Error, rx: mpsc::Receiver<()>| {
+        target.signal_abort();
+        handoff.publish(Err(err), None);
+        let ok = target.fence_lanes(&cfg.fault_lanes);
+        reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rx));
+    };
+    if let Err(err) = check_fault(&mut target, "sums=grid device fault before stop") {
+        return fail_pre(target, err, rel_rx);
     }
-    if state.load(Ordering::Acquire) == STOP_ABORTED {
+    if handoff.is_timed_out() {
         let ok = target.fence_lanes(&cfg.fault_lanes);
         return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
     }
     match target.submit_stop(cfg.target, cfg.stop_lane, &cfg.stop_lanes, cfg.limit) {
         SubmitOutcome::Ok => {}
-        SubmitOutcome::LaunchErr(err) => {
-            target.signal_abort();
-            let _ = out_tx.send(Err(err));
-            let ok = target.fence_lanes(&cfg.fault_lanes);
-            return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
-        }
+        SubmitOutcome::LaunchErr(err) => return fail_pre(target, err, rel_rx),
         SubmitOutcome::FenceErr(err) => return fail(target, &cfg.stop_lanes, false, err, rel_rx),
     }
     let mut spins = 0u32;
     loop {
-        if state.load(Ordering::Acquire) == STOP_ABORTED {
+        if handoff.is_timed_out() {
             return reap_target(target, cfg.start_gen, &cfg.stop_lanes, true, Some(rel_rx));
         }
-        match target.poll_fault() {
-            Ok(true) => {}
-            Ok(false) => {
-                let err = Error::Plan("sums=grid device fault during stop".into());
-                return fail(target, &cfg.stop_lanes, true, err, rel_rx);
-            }
-            Err(err) => return fail(target, &cfg.stop_lanes, true, err, rel_rx),
+        if let Err(err) = check_fault(&mut target, "sums=grid device fault during stop") {
+            return fail(target, &cfg.stop_lanes, true, err, rel_rx);
         }
         if target.streams_done(cfg.target, cfg.start_gen, &cfg.stop_lanes) {
-            match target.poll_fault() {
-                Ok(true) => {}
-                Ok(false) => {
-                    let err = Error::Plan("sums=grid device fault during stop".into());
-                    return fail(target, &cfg.stop_lanes, true, err, rel_rx);
-                }
-                Err(err) => return fail(target, &cfg.stop_lanes, true, err, rel_rx),
+            if let Err(err) = check_fault(&mut target, "sums=grid device fault during stop") {
+                return fail(target, &cfg.stop_lanes, true, err, rel_rx);
             }
             match target.join() {
                 Ok(()) => {
-                    let won = state
-                        .compare_exchange(
-                            STOP_PENDING,
-                            STOP_HANDED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok();
-                    if won {
-                        let _ = out_tx.send(Ok(target));
-                    } else {
-                        let _ = rel_rx.recv();
-                        drop(target);
-                    }
+                    target.after_join();
+                    handoff.publish(Ok(target), Some(rel_rx));
                     return;
                 }
                 Err(err) => {
-                    let _ = out_tx.send(Err(err));
+                    handoff.publish(Err(err), None);
                     let _ = rel_rx.recv();
                     drop(target);
                     return;
@@ -382,12 +452,11 @@ fn stop_worker<T: StopTarget>(
 pub(crate) fn bounded_stop<T: StopTarget>(target: T, cfg: StopCfg) -> (Option<T>, StopResult) {
     let limit = cfg.limit;
     let abort = target.abort_handle();
-    let state = Arc::new(AtomicU8::new(STOP_PENDING));
-    let state_w = Arc::clone(&state);
+    let handoff = Arc::new(Handoff::new());
+    let handoff_w = Arc::clone(&handoff);
     let (in_tx, in_rx) = mpsc::channel::<T>();
     let (rel_tx, rel_rx) = mpsc::channel::<()>();
-    let (out_tx, out_rx) = mpsc::channel::<Result<T, Error>>();
-    let err_out = |err: Error| {
+    let fail = |err: Error| {
         (
             None,
             StopResult {
@@ -396,60 +465,40 @@ pub(crate) fn bounded_stop<T: StopTarget>(target: T, cfg: StopCfg) -> (Option<T>
             },
         )
     };
-    let timeout = || {
-        err_out(Error::Plan(format!(
-            "sums=grid stop timed out after {limit:?}"
-        )))
-    };
     let spawned = std::thread::Builder::new()
         .name("grid-stop".into())
         .spawn(move || {
             if let Ok(target) = in_rx.recv() {
-                stop_worker(target, cfg, state_w, rel_rx, out_tx);
+                stop_worker(target, cfg, handoff_w, rel_rx);
             }
         });
-    if spawned.is_err() {
+    let leaked = match spawned {
+        Err(_) => Some((target, "sums=grid failed to spawn stop worker")),
+        Ok(_) => in_tx
+            .send(target)
+            .err()
+            .map(|e| (e.0, "sums=grid stop worker exited")),
+    };
+    if let Some((target, msg)) = leaked {
         abort.trigger();
         drop((abort, rel_tx));
         std::mem::forget(target);
-        return err_out(Error::Plan("sums=grid failed to spawn stop worker".into()));
+        return fail(Error::Plan(msg.into()));
     }
-    if let Err(err) = in_tx.send(target) {
-        abort.trigger();
-        drop((abort, rel_tx));
-        std::mem::forget(err.0);
-        return err_out(Error::Plan("sums=grid stop worker exited".into()));
-    }
-    let received = match out_rx.recv_timeout(limit) {
-        Ok(res) => Some(res),
-        Err(_) => {
-            let cas = state.compare_exchange(
-                STOP_PENDING,
-                STOP_ABORTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            match cas {
-                Ok(_) => {
-                    abort.trigger();
-                    None
-                }
-                Err(_) => out_rx.recv().ok(),
-            }
-        }
-    };
-    let out = match received {
-        Some(Ok(target)) => (
-            Some(target),
+    let out = match handoff.wait_until(limit) {
+        Some(Ok(t)) => (
+            Some(t),
             StopResult {
                 result: Ok(()),
                 quarantined: false,
             },
         ),
-        Some(Err(err)) => err_out(err),
+        Some(Err(err)) => fail(err),
         None => {
             abort.trigger();
-            timeout()
+            fail(Error::Plan(format!(
+                "sums=grid stop timed out after {limit:?}"
+            )))
         }
     };
     drop((abort, rel_tx));
@@ -525,19 +574,11 @@ where
     fn abort_handle(&self) -> Self::Abort {
         AbortCtl(Arc::clone(&self.ctl))
     }
-
     fn poll_fault(&mut self) -> Result<bool, Error> {
         self.resident.poll()
     }
-
-    fn submit_stop(
-        &mut self,
-        target: u64,
-        stop_lane: u8,
-        lanes: &[u8],
-        limit: Duration,
-    ) -> SubmitOutcome {
-        if let Err(err) = launch_hand(self, stop_lane, 0, 0, 0, (0, 0), false, limit, target) {
+    fn submit_stop(&mut self, t: u64, lane: u8, lanes: &[u8], lim: Duration) -> SubmitOutcome {
+        if let Err(err) = launch_hand(self, lane, 0, 0, 0, (0, 0), false, lim, t) {
             return SubmitOutcome::LaunchErr(err);
         }
         match queue_lane_fences(&self.ctl.ctx, self, lanes) {
@@ -547,27 +588,22 @@ where
             }
         }
     }
-
     fn fence_lanes(&mut self, lanes: &[u8]) -> bool {
         queue_lane_fences(&self.ctl.ctx, self, lanes)
     }
-
     fn streams_done(&self, target: u64, start_gen: u64, lanes: &[u8]) -> bool {
         self.ctl.word(0).load(Ordering::Acquire) >= target
             && self.grid_and_lanes_done(start_gen, lanes)
     }
-
     fn grid_and_lanes_done(&self, start_gen: u64, lanes: &[u8]) -> bool {
         self.ctl.word(2).load(Ordering::Acquire) >= start_gen
             && lanes
                 .iter()
                 .all(|&l| self.ctl.word(4 + l as usize).load(Ordering::Acquire) != 0)
     }
-
     fn signal_abort(&self) {
         self.ctl.word(1).store(1, Ordering::Release);
     }
-
     fn join(&mut self) -> Result<(), Error> {
         self.resident.join()
     }
@@ -578,12 +614,18 @@ where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
     L: Link + 'static,
 {
-    fn res_mut(&mut self) -> Result<&mut GridResources<D, L>, Error> {
+    fn check_live(&self) -> Result<(), Error> {
         if self.quarantined {
-            return Err(Error::Plan(
+            Err(Error::Plan(
                 "sums=grid quarantined after failed or timed-out stop".into(),
-            ));
+            ))
+        } else {
+            Ok(())
         }
+    }
+
+    fn res_mut(&mut self) -> Result<&mut GridResources<D, L>, Error> {
+        self.check_live()?;
         self.res
             .as_mut()
             .ok_or_else(|| Error::Plan("sums=grid resources unavailable".into()))
@@ -599,24 +641,19 @@ where
         wide: bool,
         limit: Duration,
     ) -> Result<(), Error> {
+        check_capture(self.ctx.capturing())?;
         let lane = self.ctx.active_lane();
-        if !self.used_lanes.contains(&lane) {
-            self.used_lanes.push(lane);
-        }
-        self.last_lane = Some(lane);
-        self.hand_seq += 1;
-        let seq = self.hand_seq;
+        self.lanes.record(lane);
+        let seq = self.hand_seq + 1;
         let res = self.res_mut()?;
-        launch_hand(res, lane, from, to, n, (rows, total), wide, limit, seq)
+        launch_hand(res, lane, from, to, n, (rows, total), wide, limit, seq)?;
+        self.hand_seq = seq;
+        Ok(())
     }
 
     /// Starts the grid unless it runs.
     fn start(&mut self) -> Result<(), Error> {
-        if self.quarantined {
-            return Err(Error::Plan(
-                "sums=grid quarantined after failed or timed-out stop".into(),
-            ));
-        }
+        self.check_live()?;
         if self.running {
             return match self.res_mut()?.resident.poll()? {
                 true => Ok(()),
@@ -627,16 +664,17 @@ where
         let epoch = self.start_gen;
         let res = self.res_mut()?;
         res.ctl.word(1).store(0, Ordering::Release);
-        let job_at = res.job.device_ptr();
-        let ctl_at = res.ctl.dev;
+        let (job_at, ctl_at) = (res.job.device_ptr(), res.ctl.dev);
+        let lo = |v: u64| v as u32;
+        let hi = |v: u64| (v >> 32) as u32;
         let values = [
             ROOM,
-            job_at as u32,
-            (job_at >> 32) as u32,
-            ctl_at as u32,
-            (ctl_at >> 32) as u32,
-            epoch as u32,
-            (epoch >> 32) as u32,
+            lo(job_at),
+            hi(job_at),
+            lo(ctl_at),
+            hi(ctl_at),
+            lo(epoch),
+            hi(epoch),
         ];
         res.resident.start(&values)?;
         self.running = true;
@@ -645,31 +683,19 @@ where
 
     /// Stops a running grid within a host wall-clock bound.
     fn stop(&mut self) -> Result<(), Error> {
-        if self.quarantined {
-            return Err(Error::Plan(
-                "sums=grid quarantined after failed or timed-out stop".into(),
-            ));
-        }
+        self.check_live()?;
         if !std::mem::take(&mut self.running) {
             return self.res_mut()?.resident.status();
         }
         let Some(res) = self.res.take() else {
             return Err(Error::Plan("sums=grid resources unavailable".into()));
         };
-        let fault_lanes = std::mem::take(&mut self.used_lanes);
-        let stop_lane = self
-            .last_lane
-            .take()
-            .unwrap_or_else(|| self.ctx.active_lane());
+        let (stop_lane, fault_lanes, stop_lanes) = self.lanes.take_stop(self.ctx.active_lane());
         if self.ctx.capturing() {
             res.ctl.word(1).store(1, Ordering::Release);
             std::mem::forget(res);
             self.quarantined = true;
             return Err(Error::Plan("sums=grid stop called during capture".into()));
-        }
-        let mut stop_lanes = fault_lanes.clone();
-        if !stop_lanes.contains(&stop_lane) {
-            stop_lanes.push(stop_lane);
         }
         self.hand_seq += 1;
         let cfg = StopCfg {
@@ -698,7 +724,7 @@ where
         if std::mem::take(&mut self.running) && !self.quarantined {
             if let Some(res) = self.res.take() {
                 res.ctl.word(1).store(1, Ordering::Release);
-                let lanes = std::mem::take(&mut self.used_lanes);
+                let lanes = self.lanes.take_fault();
                 if self.ctx.capturing() {
                     std::mem::forget(res);
                 } else {
@@ -708,6 +734,28 @@ where
             self.quarantined = true;
         }
     }
+}
+
+/// Rejects graph capture on `sums=grid` so replays cannot escape fences.
+pub(crate) fn check_capture(capturing: bool) -> Result<(), Error> {
+    if capturing {
+        Err(Error::Plan(
+            "sums=grid does not support graph capture; use --sums arx".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Validates gather shape fits the `ROOM`-float relay slot.
+pub(crate) fn gather_fits(part: usize, total: usize, rows: usize) -> bool {
+    rows > 0
+        && part > 0
+        && total > 0
+        && part <= total
+        && part.is_multiple_of(rows)
+        && total.is_multiple_of(rows)
+        && total / rows <= ROOM as usize
 }
 
 /// Rejects unsupported BF16 collectives on `sums=grid`.
@@ -744,11 +792,12 @@ where
             other => return Err(tessera_run::Error::Wire(other)),
         };
         let n = u32::try_from(len).map_err(|_| tessera_run::Error::SumTooLong(len))?;
-        let queued = match n {
+        let queued = check_capture(self.ctx.capturing()).and_then(|_| match n {
             0 => self.start(),
-            n if self.ctx.capturing() => self.hand(from, to, n, (0, 0), wide, TIMEOUT),
-            n => (self.start()).and_then(|_| self.hand(from, to, n, (0, 0), wide, TIMEOUT)),
-        };
+            n => self
+                .start()
+                .and_then(|_| self.hand(from, to, n, (0, 0), wide, TIMEOUT)),
+        });
         queued.map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
@@ -774,13 +823,7 @@ where
         total: usize,
         rows: usize,
     ) -> Result<bool, tessera_run::Error> {
-        let fits = rows > 0
-            && part > 0
-            && total > 0
-            && part.is_multiple_of(rows)
-            && total.is_multiple_of(rows)
-            && total / rows <= ROOM as usize;
-        if !fits {
+        if !gather_fits(part, total, rows) {
             return Ok(false);
         }
         let (Ok(n), Ok(rows), Ok(total)) = (
@@ -790,12 +833,9 @@ where
         ) else {
             return Ok(false);
         };
-        let queued = match self.ctx.capturing() {
-            true => self.hand(from, to, n, (rows, total), false, TIMEOUT),
-            false => self
-                .start()
-                .and_then(|_| self.hand(from, to, n, (rows, total), false, TIMEOUT)),
-        };
+        let queued = check_capture(self.ctx.capturing())
+            .and_then(|_| self.start())
+            .and_then(|_| self.hand(from, to, n, (rows, total), false, TIMEOUT));
         queued.map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }
@@ -826,38 +866,29 @@ where
     }
 
     fn capturable(&self) -> bool {
-        true
+        CAPTURABLE
     }
 
     fn pause(&mut self) -> Result<(), tessera_run::Error> {
-        if self.quarantined {
-            let err = Error::Plan("sums=grid quarantined after failed or timed-out stop".into());
-            return Err(tessera_run::Error::Sums(Box::new(err)));
-        }
-        if self.running {
-            self.stop()
-                .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
-        }
-        Ok(())
+        self.check_live()
+            .and_then(|_| if self.running { self.stop() } else { Ok(()) })
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
     fn check(&mut self) -> Result<(), tessera_run::Error> {
-        if self.quarantined {
-            let err = Error::Plan("sums=grid quarantined after failed or timed-out stop".into());
-            return Err(tessera_run::Error::Sums(Box::new(err)));
-        }
-        let status = match self.running {
-            false => self.res_mut().and_then(|r| r.resident.status()),
-            true => match self.res_mut().and_then(|r| r.resident.poll()) {
-                Ok(true) => Ok(()),
-                Ok(false) => self.stop(),
-                Err(e) => {
-                    let _ = self.stop();
-                    Err(e)
-                }
-            },
-        };
-        status.map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+        self.check_live()
+            .and_then(|_| match self.running {
+                false => self.res_mut().and_then(|r| r.resident.status()),
+                true => match self.res_mut().and_then(|r| r.resident.poll()) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.stop(),
+                    Err(e) => {
+                        let _ = self.stop();
+                        Err(e)
+                    }
+                },
+            })
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
     fn timing(&mut self, on: bool) {
@@ -938,8 +969,7 @@ where
         ctx: ctx.clone(),
         start_gen: 0,
         hand_seq: 0,
-        used_lanes: Vec::new(),
-        last_lane: None,
+        lanes: LaneLog::default(),
         running: false,
         quarantined: false,
         timed: false,

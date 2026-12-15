@@ -128,10 +128,19 @@ __device__ bool run_sum(session& s, const float* from, float* to, u32 n, u32 roo
     return true;
 }
 
-__device__ bool run_gather(session& s, const float* from, float* to, u32 n, u32 rows, u32 total,
-                           u32 room, u32 first, u32 stride, u64* met) {
+__device__ bool run_gather(const table* t, session& s, const float* from, float* to, u32 n,
+                           u32 rows, u32 total, u32 room, u32 first, u32 stride, u64* met) {
+    if (rows == 0u || n == 0u || total == 0u || n > total || (n % rows) != 0u ||
+        (total % rows) != 0u) {
+        if (prim::leader()) fail(t, BAD_INPUT);
+        return false;
+    }
     u32 cols = total / rows;
     u32 local_w = n / rows;
+    if (cols > room) {
+        if (prim::leader()) fail(t, BAD_INPUT);
+        return false;
+    }
     u32 step_rows = max(1u, room / cols);
     for (u32 r0 = 0;;) {
         u32 rem = rows - r0;
@@ -145,6 +154,23 @@ __device__ bool run_gather(session& s, const float* from, float* to, u32 n, u32 
         if (!wait(r, true)) return false;
         if (r0 == 0u && met != nullptr && prim::leader()) *met = prim::clock_ticks();
         parts got = received(r);
+        u32 width_sum = 0u;
+        for (u32 k = 0; k < got.count; k++) {
+            if ((got.size[k] % r_cnt) != 0u) {
+                if (prim::leader()) fail(t, PROTOCOL);
+                return false;
+            }
+            u32 rk_w = got.size[k] / r_cnt;
+            if (rk_w > cols - width_sum) {
+                if (prim::leader()) fail(t, PROTOCOL);
+                return false;
+            }
+            width_sum += rk_w;
+        }
+        if (width_sum != cols) {
+            if (prim::leader()) fail(t, PROTOCOL);
+            return false;
+        }
         u32 off = 0;
         for (u32 k = 0; k < got.count; k++) {
             u32 rk_w = got.size[k] / r_cnt;
@@ -254,7 +280,7 @@ extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
         const float* from = reinterpret_cast<const float*>(now.from);
         float* to = reinterpret_cast<float*>(now.to);
         bool ok = now.rows > 0
-                      ? run_gather(s, from, to, now.n, now.rows, now.total, room, first, stride,
+                      ? run_gather(t, s, from, to, now.n, now.rows, now.total, room, first, stride,
                                    met_p)
                   : now.wide != 0
                       ? run_sum<false>(s, from, to, now.n, room, first, stride, met_p)
@@ -282,41 +308,65 @@ extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
     mark_grid_done(j, ctl, gen);
 }
 
-// On the main stream: passes one job, then waits.
+// Main stream: serializes by ack_val, submits job, waits.
 extern "C" __global__ void tessera_hand(const table* t, job* j, u64 from, u64 to, u32 n,
                                         u32 rows, u32 total, u32 wide, u64 timeout, u64* ack,
                                         u64 ack_val) {
     if (ack != nullptr && prim::load_acquire_sys(ack + 1) != 0) {
-        prim::store_release_sys(ack, ack_val);
         return;
     }
-    u64 seq = prim::load_acquire_gpu64(&j->seq) + 1;
-    j->from = from;
-    j->to = to;
-    j->n = n;
-    j->rows = rows;
-    j->total = total;
-    j->wide = wide;
-    prim::store_release_gpu64(&j->seq, seq);
     u64 deadline = prim::clock_ticks() + timeout;
-    for (u32 spin = 1; prim::load_acquire_gpu64(&j->done) < seq; spin++) {
+    u64 want_prev = ack_val > 0 ? ack_val - 1 : 0;
+    for (u32 spin = 1; prim::load_acquire_gpu64(&j->done) < want_prev; spin++) {
         if (failed(t, spin)) {
             u64* page = get<u64>(t, t->doorbell);
             u32 code = *static_cast<volatile u32*>(&get<fault>(t, t->status)->code);
             if (page != nullptr && code != OK) {
                 prim::store_release_sys(page + DOORBELL_FAULT / 8, u64(code));
             }
-            break;
+            return;
         }
         if ((spin & 63) == 0 && ack != nullptr && prim::load_acquire_sys(ack + 1) != 0) {
-            fail(t, TIMEOUT);
-            break;
+            return;
         }
         if ((spin & 1023) == 0 && prim::clock_ticks() > deadline) {
             fail(t, TIMEOUT);
-            break;
+            return;
         }
         prim::pause();
     }
-    if (ack != nullptr) prim::store_release_sys(ack, ack_val);
+    if (ack != nullptr && prim::load_acquire_sys(ack + 1) != 0) {
+        return;
+    }
+    if (!status_ok(t)) {
+        return;
+    }
+    j->from = from;
+    j->to = to;
+    j->n = n;
+    j->rows = rows;
+    j->total = total;
+    j->wide = wide;
+    __threadfence();
+    prim::store_release_gpu64(&j->seq, ack_val);
+    for (u32 spin = 1; prim::load_acquire_gpu64(&j->done) < ack_val; spin++) {
+        if (failed(t, spin)) {
+            u64* page = get<u64>(t, t->doorbell);
+            u32 code = *static_cast<volatile u32*>(&get<fault>(t, t->status)->code);
+            if (page != nullptr && code != OK) {
+                prim::store_release_sys(page + DOORBELL_FAULT / 8, u64(code));
+            }
+            return;
+        }
+        if ((spin & 63) == 0 && ack != nullptr && prim::load_acquire_sys(ack + 1) != 0) {
+            fail(t, TIMEOUT);
+            return;
+        }
+        if ((spin & 1023) == 0 && prim::clock_ticks() > deadline) {
+            fail(t, TIMEOUT);
+            return;
+        }
+        prim::pause();
+    }
+    if (n == 0u && ack != nullptr) prim::store_release_sys(ack, ack_val);
 }
