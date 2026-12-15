@@ -29,7 +29,7 @@ pub(crate) const TX_THREADS: usize = THREADS;
 /// Tensor-op entries for books 0 to 4.
 const TX_ENTRIES: [&str; 5] = book_row!("picktx");
 
-/// Dense tensor-op tile rows, 0 when off; `a8` picks the int8 tile.
+/// Dense tensor-op tile rows, or 0 when off.
 pub(crate) fn dense_tx_bm(m: usize, n: usize, tune: TrellisTune<'_>, a8: u32) -> usize {
     if m < tune.tx_min_rows() {
         return 0;

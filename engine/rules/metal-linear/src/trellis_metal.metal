@@ -29,7 +29,6 @@ enum TmBook : uint {
     TM_BOOK_PMUL1X_F16 = 3u,
     TM_BOOK_PMUL1X = 4u,
     TM_BOOK_MUL1_F16 = 5u,
-    // pmul1x-f16 as int8 codes, for int8 tensor ops.
     TM_BOOK_PMUL1X_I8 = 6u,
 };
 
@@ -169,8 +168,7 @@ static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
 static inline vec<int8_t, 4> tm_decode_pmul1x_i8_2(uint w0, uint w1) {
     uint2 t = tm_pmul1x_f16_sums(w0, w1) + 0x00030003u;
     uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
-    u = (u | (u >> 8u)) & 0xFFFFu;
-    return as_type<vec<int8_t, 4>>(u.x | (u.y << 16u));
+    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
 }
 
 static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
@@ -178,7 +176,6 @@ static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort
     return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
 }
 
-// Two pairs: int8 codes for the int8 book, else halves.
 template <uint BOOK>
 static inline auto tm_decode_pair2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
     if constexpr (BOOK == TM_BOOK_PMUL1X) return tm_decode_pmul1x2(w0, w1, lut);

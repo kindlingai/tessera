@@ -144,14 +144,14 @@ static inline void tm_a8_body(
     uint nr = min(BM, m - r0);
     if constexpr (BLOCKED) {
         TmA8Bits<decltype(sum)> vals{&sum};
-        tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, turned, ob, r0, nr,
-            tid, os, nullptr);
+        tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, 0.0f, turned, ob, r0,
+            nr, tid, os, nullptr);
     } else {
         // The store's first barrier publishes the staged scales.
         if (tid < BM) rs[0][tid] = xs[r0 + tid];
         TmA8Rows<decltype(acc)> vals{&acc, rs[0]};
-        tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, turned, ob, r0, nr,
-            tid, os, nullptr);
+        tm_tx_store<false>(acc, vals, TM_A8_STEP, sv, nullptr, out, n, 0u, 0.0f, turned, ob, r0,
+            nr, tid, os, nullptr);
     }
 }
 
