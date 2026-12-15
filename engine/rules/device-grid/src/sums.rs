@@ -1,7 +1,8 @@
 //! A plan's sums through a persistent grid and its proxy.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tessera_device::proxy::Op;
 use tessera_device::resident::{Error, LanePlan, Plan, PoolPlan, Resident, persistent};
@@ -239,24 +240,22 @@ pub(crate) struct StopResult {
     pub(crate) quarantined: bool,
 }
 
+pub(crate) type PublishGate = Box<dyn FnOnce() + Send>;
+
 /// Owns all stream resources during off-thread stop and retirement.
 pub(crate) trait StopTarget: Send + 'static {
     type Abort: AbortHandle;
     fn abort_handle(&self) -> Self::Abort;
     fn poll_fault(&mut self) -> Result<bool, Error>;
-    fn submit_stop(
-        &mut self,
-        target: u64,
-        stop_lane: u8,
-        lanes: &[u8],
-        limit: Duration,
-    ) -> SubmitOutcome;
+    fn submit_stop(&mut self, t: u64, lane: u8, lanes: &[u8], lim: Duration) -> SubmitOutcome;
     fn fence_lanes(&mut self, lanes: &[u8]) -> bool;
     fn streams_done(&self, target: u64, start_gen: u64, lanes: &[u8]) -> bool;
     fn grid_and_lanes_done(&self, start_gen: u64, lanes: &[u8]) -> bool;
     fn signal_abort(&self);
     fn join(&mut self) -> Result<(), Error>;
-    fn after_join(&self) {}
+    fn take_publish_gate(&mut self) -> Option<PublishGate> {
+        None
+    }
 }
 
 /// Waits off-thread for resident and fenced lanes, then retires.
@@ -265,7 +264,7 @@ fn reap_target<T: StopTarget>(
     start_gen: u64,
     lanes: &[u8],
     fenced_ok: bool,
-    rel_rx: Option<mpsc::Receiver<()>>,
+    rel_rx: Option<&mpsc::Receiver<()>>,
 ) {
     target.signal_abort();
     if !fenced_ok {
@@ -306,72 +305,72 @@ pub(crate) fn spawn_reap<T: StopTarget>(target: T, start_gen: u64, lanes: Vec<u8
     }
 }
 
-enum HandoffState<T> {
-    Pending,
-    Ready(Result<T, Error>),
-    TimedOut,
+const PENDING: u8 = 0;
+const READY: u8 = 1;
+const TIMED_OUT: u8 = 2;
+const TAKEN: u8 = 3;
+
+/// Lock-free single-shot handoff between stop worker and caller.
+struct Handoff<T> {
+    state: AtomicU8,
+    slot: UnsafeCell<Option<Result<T, Error>>>,
+    caller: std::thread::Thread,
 }
 
-/// Single-step atomic handoff between stop worker and caller.
-struct Handoff<T> {
-    lock: Mutex<HandoffState<T>>,
-    cv: Condvar,
-}
+// SAFETY: written before `Release`, read once after `Acquire`.
+unsafe impl<T: Send> Sync for Handoff<T> {}
 
 impl<T> Handoff<T> {
     fn new() -> Self {
         Self {
-            lock: Mutex::new(HandoffState::Pending),
-            cv: Condvar::new(),
+            state: AtomicU8::new(PENDING),
+            slot: UnsafeCell::new(None),
+            caller: std::thread::current(),
         }
     }
-
     fn is_timed_out(&self) -> bool {
-        matches!(
-            *self.lock.lock().unwrap_or_else(|e| e.into_inner()),
-            HandoffState::TimedOut
-        )
+        self.state.load(Ordering::Acquire) == TIMED_OUT
     }
-
-    /// Publishes `res` to caller, or retires off-thread if timed out.
-    fn publish(&self, res: Result<T, Error>, rel_rx: Option<mpsc::Receiver<()>>) {
-        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*g, HandoffState::Pending) {
-            *g = HandoffState::Ready(res);
-            self.cv.notify_one();
-            return;
-        }
-        drop(g);
-        if let Some(rx) = rel_rx {
-            let _ = rx.recv();
-        }
-        drop(res);
+    fn cas(&self, from: u8, to: u8) -> bool {
+        self.state
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
-
-    /// Waits up to `limit`, marking `TimedOut` atomically under the lock.
-    fn wait_until(&self, limit: Duration) -> Option<Result<T, Error>> {
-        let deadline = Instant::now() + limit;
-        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+    /// Publishes `res` lock-free, or drops off-thread on timeout.
+    fn publish(
+        &self,
+        res: Result<T, Error>,
+        rel_rx: &mpsc::Receiver<()>,
+        gate: Option<PublishGate>,
+    ) {
+        // SAFETY: sole writer before `READY`, caller reads after `TAKEN`.
+        unsafe { *self.slot.get() = Some(res) };
+        if let Some(hook) = gate {
+            hook();
+        }
+        let ok = self.cas(PENDING, READY);
+        if ok {
+            self.caller.unpark();
+        }
+        let _ = rel_rx.recv();
+        if !ok || self.state.load(Ordering::Acquire) != TAKEN {
+            // SAFETY: caller exited `wait_until` without taking `slot`.
+            let _ = unsafe { (*self.slot.get()).take() };
+        }
+    }
+    /// Waits lock-free until `deadline`, refusing late results after expiry.
+    fn wait_until(&self, deadline: Instant) -> Option<Result<T, Error>> {
         loop {
-            match std::mem::replace(&mut *g, HandoffState::Pending) {
-                HandoffState::Ready(res) => return Some(res),
-                HandoffState::TimedOut => {
-                    *g = HandoffState::TimedOut;
-                    return None;
-                }
-                HandoffState::Pending => {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        *g = HandoffState::TimedOut;
-                        return None;
-                    }
-                    g = self
-                        .cv
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.state.swap(TIMED_OUT, Ordering::AcqRel);
+                return None;
             }
+            if self.state.load(Ordering::Acquire) == READY && self.cas(READY, TAKEN) {
+                // SAFETY: worker wrote `slot` before `READY` and waits on `rel_rx`.
+                return unsafe { (*self.slot.get()).take() };
+            }
+            std::thread::park_timeout(rem);
         }
     }
 }
@@ -390,50 +389,49 @@ fn stop_worker<T: StopTarget>(
     handoff: Arc<Handoff<T>>,
     rel_rx: mpsc::Receiver<()>,
 ) {
-    let fail = |target: T, lanes: &[u8], fenced: bool, err: Error, rx: mpsc::Receiver<()>| {
+    let fail = |target: T, lanes: &[u8], fenced: bool, err: Error| {
         target.signal_abort();
-        handoff.publish(Err(err), None);
-        reap_target(target, cfg.start_gen, lanes, fenced, Some(rx));
+        handoff.publish(Err(err), &rel_rx, None);
+        reap_target(target, cfg.start_gen, lanes, fenced, Some(&rel_rx));
     };
-    let fail_pre = |mut target: T, err: Error, rx: mpsc::Receiver<()>| {
+    let fail_pre = |mut target: T, err: Error| {
         target.signal_abort();
-        handoff.publish(Err(err), None);
+        handoff.publish(Err(err), &rel_rx, None);
         let ok = target.fence_lanes(&cfg.fault_lanes);
-        reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rx));
+        reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(&rel_rx));
     };
     if let Err(err) = check_fault(&mut target, "sums=grid device fault before stop") {
-        return fail_pre(target, err, rel_rx);
+        return fail_pre(target, err);
     }
     if handoff.is_timed_out() {
         let ok = target.fence_lanes(&cfg.fault_lanes);
-        return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(rel_rx));
+        return reap_target(target, cfg.start_gen, &cfg.fault_lanes, ok, Some(&rel_rx));
     }
     match target.submit_stop(cfg.target, cfg.stop_lane, &cfg.stop_lanes, cfg.limit) {
         SubmitOutcome::Ok => {}
-        SubmitOutcome::LaunchErr(err) => return fail_pre(target, err, rel_rx),
-        SubmitOutcome::FenceErr(err) => return fail(target, &cfg.stop_lanes, false, err, rel_rx),
+        SubmitOutcome::LaunchErr(err) => return fail_pre(target, err),
+        SubmitOutcome::FenceErr(err) => return fail(target, &cfg.stop_lanes, false, err),
     }
     let mut spins = 0u32;
     loop {
         if handoff.is_timed_out() {
-            return reap_target(target, cfg.start_gen, &cfg.stop_lanes, true, Some(rel_rx));
+            return reap_target(target, cfg.start_gen, &cfg.stop_lanes, true, Some(&rel_rx));
         }
         if let Err(err) = check_fault(&mut target, "sums=grid device fault during stop") {
-            return fail(target, &cfg.stop_lanes, true, err, rel_rx);
+            return fail(target, &cfg.stop_lanes, true, err);
         }
         if target.streams_done(cfg.target, cfg.start_gen, &cfg.stop_lanes) {
             if let Err(err) = check_fault(&mut target, "sums=grid device fault during stop") {
-                return fail(target, &cfg.stop_lanes, true, err, rel_rx);
+                return fail(target, &cfg.stop_lanes, true, err);
             }
             match target.join() {
                 Ok(()) => {
-                    target.after_join();
-                    handoff.publish(Ok(target), Some(rel_rx));
+                    let gate = target.take_publish_gate();
+                    handoff.publish(Ok(target), &rel_rx, gate);
                     return;
                 }
                 Err(err) => {
-                    handoff.publish(Err(err), None);
-                    let _ = rel_rx.recv();
+                    handoff.publish(Err(err), &rel_rx, None);
                     drop(target);
                     return;
                 }
@@ -451,6 +449,7 @@ fn stop_worker<T: StopTarget>(
 /// Runs stop, join, and failure cleanup off the caller thread.
 pub(crate) fn bounded_stop<T: StopTarget>(target: T, cfg: StopCfg) -> (Option<T>, StopResult) {
     let limit = cfg.limit;
+    let deadline = Instant::now() + limit;
     let abort = target.abort_handle();
     let handoff = Arc::new(Handoff::new());
     let handoff_w = Arc::clone(&handoff);
@@ -485,7 +484,7 @@ pub(crate) fn bounded_stop<T: StopTarget>(target: T, cfg: StopCfg) -> (Option<T>
         std::mem::forget(target);
         return fail(Error::Plan(msg.into()));
     }
-    let out = match handoff.wait_until(limit) {
+    let out = match handoff.wait_until(deadline) {
         Some(Ok(t)) => (
             Some(t),
             StopResult {
@@ -683,6 +682,7 @@ where
 
     /// Stops a running grid within a host wall-clock bound.
     fn stop(&mut self) -> Result<(), Error> {
+        let entered = Instant::now();
         self.check_live()?;
         if !std::mem::take(&mut self.running) {
             return self.res_mut()?.resident.status();
@@ -704,7 +704,7 @@ where
             stop_lane,
             fault_lanes,
             stop_lanes,
-            limit: STOP_TIMEOUT,
+            limit: STOP_TIMEOUT.saturating_sub(entered.elapsed()),
         };
         let (back, out) = bounded_stop(res, cfg);
         self.res = back;

@@ -1,11 +1,10 @@
 use crate::sums::*;
-use std::sync::atomic::{AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering::*, mpsc};
 use std::thread::{sleep, spawn};
 use std::time::Duration;
 use tessera_device::{Backend, Options, flatten, resident::Error};
 
-/// `[0=ack, 1=abort, 2=done, 3=fault, 4=joined, 5=retired, 6..10=lanes]`.
+/// `[0=ack, 1=abort, 2=done, 3=fault, 4=joined, 5=retired, 6..9=lanes, 9=pub]`.
 #[derive(Default)]
 struct State([AtomicU64; 10], Mutex<Vec<u8>>);
 impl State {
@@ -91,8 +90,12 @@ impl StopTarget for MockTarget {
             false => Ok(()),
         }
     }
-    fn after_join(&self) {
-        let _ = self.post_gate.as_ref().map(|g| g.recv());
+    fn take_publish_gate(&mut self) -> Option<PublishGate> {
+        let (g, s) = (self.post_gate.take()?, self.s.clone());
+        Some(Box::new(move || {
+            s.set(&[9]);
+            let _ = g.recv();
+        }))
     }
 }
 
@@ -156,7 +159,7 @@ fn sums_stop_bounded() {
         }
     }
     // Two lanes serialized by ack_val preserve distinct results before stop.
-    let reg = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+    let reg = Arc::new([const { AtomicU64::new(0) }; 3]);
     let out = Arc::new(Mutex::new(Vec::new()));
     let (rr, ro) = (reg.clone(), out.clone());
     let res_t = spawn(move || {
@@ -186,11 +189,9 @@ fn sums_stop_bounded() {
     let (stop_lane, fl, sl) = log.take_stop(0);
     assert_eq!((stop_lane, &fl[..], &sl[..]), (2, &[1, 2][..], &[1, 2][..]));
     let h3 = launch(stop_lane, 3, 0, 0, &mut LaneLog::default());
-    for h in [h1, h2, h3, res_t] {
-        h.join().unwrap();
-    }
+    let _ = [h1, h2, h3, res_t].map(|h| h.join().unwrap());
     assert_eq!(*out.lock().unwrap(), [0xAA, 0xBB]);
-    let chk_to =
+    let to =
         |r: StopResult| r.quarantined && r.result.unwrap_err().to_string().contains("timed out");
     // Healthy stop returns reusable resources and records fenced lanes.
     let (ok, s) = mock();
@@ -209,18 +210,18 @@ fn sums_stop_bounded() {
     // Held submission times out within deadline and defers retirement.
     let ((mut sub, s), (stx, srx)) = (mock(), mpsc::channel());
     sub.sub_gate = Some(srx);
-    assert!(chk_to(run_stop(sub, &[1], &[1, 2], 40, 100).0) && s.got(1));
+    assert!(to(run_stop(sub, &[1], &[1, 2], 40, 70).0) && s.got(1));
     live(&s, 20);
     let _ = stx.send(());
     s.set(&[2, 8]);
     live(&s, 20);
     s.set(&[7]);
     assert!(s.wait(5, 200));
-    // Post-join pre-publish window still returns within deadline.
+    // Publisher paused at publication point still returns by deadline.
     let ((mut pj, s), (ptx, prx)) = (mock(), mpsc::channel());
     pj.post_gate = Some(prx);
     s.set(&[0, 2, 6]);
-    assert!(chk_to(run_stop(pj, &[0], &[0], 40, 100).0) && s.got(4));
+    assert!(to(run_stop(pj, &[0], &[0], 40, 70).0) && s.got(4) && s.got(9));
     live(&s, 20);
     let _ = ptx.send(());
     assert!(s.wait(5, 200));
@@ -237,7 +238,7 @@ fn sums_stop_bounded() {
     let (mut unc, s) = mock();
     unc.fence_fail = true;
     s.set(&[2, 3]);
-    let r = run_stop(unc, &[1], &[1], 40, 100).0;
+    let r = run_stop(unc, &[1], &[1], 40, 70).0;
     assert!(r.result.is_err() && r.quarantined);
     live(&s, 20);
 }

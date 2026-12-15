@@ -1,9 +1,6 @@
 use crate::socket_link::SocketLink;
 use crate::*;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::net::TcpStream;
-use std::time::Duration;
+use std::{fs::*, io::Write, net::TcpStream, time::Duration};
 use tessera_testkit::{TCP_TIMEOUT, tcp_pair};
 
 #[test]
@@ -254,16 +251,21 @@ fn sockets_zero_threads() {
     let (mut va, mut vb) = tcp_pair().unwrap();
     va.set_nonblocking(true).unwrap();
     let w = spawn(move || {
-        let _ = vb.write_all(&(1u64 << 30).to_le_bytes());
-        let _ = vb.write_all(&vec![3u8; 128 << 10]);
+        vb.write_all(&(1u64 << 30).to_le_bytes()).unwrap();
+        vb.write_all(&vec![3u8; 128 << 10]).unwrap();
         vb
     });
     let (mut st, mut b) = (PeerState::for_test(1), [0u8; 64]);
     let mut step = |s: &mut PeerState, n| {
-        while va.peek(&mut b[..n]).unwrap_or(0) < n {
-            sleep(ms(1));
+        for _ in 0..500 {
+            match va.peek(&mut b[..n]) {
+                Ok(k) if k >= n => return assert!(step_rx(&mut va, s).unwrap()),
+                Ok(0) => panic!("unexpected eof before {n} bytes"),
+                Err(e) if !matches!(e.kind(), WouldBlock | Interrupted) => panic!("peek: {e}"),
+                _ => sleep(ms(1)),
+            }
         }
-        assert!(step_rx(&mut va, s).unwrap());
+        panic!("timed out waiting for {n} bytes");
     };
     step(&mut st, 64);
     let sum = |s: &PeerState| s.rx_chunks.iter().map(Vec::capacity).sum::<usize>();
@@ -304,10 +306,8 @@ fn control_inline_spill() {
     let w = Duration::from_secs(10);
     let m = |n, c| Memory::ranks(n, &exchange_regions(n, c));
     let blk = |n| Blocking::new(m(n, 64).remove(0), 64, w);
-    for (a, b, cap) in [(2, 3, 32), (2, 2, usize::MAX), (2, 2, 64)] {
-        let r = ControlTransport::new(blk(a), blk(b), cap);
-        assert!(matches!(r, Err(Error::Fit(_))));
-    }
+    let fit = |a, b, c| matches!(ControlTransport::new(blk(a), blk(b), c), Err(Error::Fit(_)));
+    assert!(fit(2, 3, 32) && fit(2, 2, usize::MAX) && fit(2, 2, 64));
     std::thread::scope(|sc| {
         for (r, (fl, sl)) in m(3, 128).into_iter().zip(m(3, 4096)).enumerate() {
             sc.spawn(move || {
