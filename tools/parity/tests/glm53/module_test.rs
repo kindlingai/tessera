@@ -180,6 +180,7 @@ fn module_takes_shards() {
         (256, 2usize, MoeShard::Ep),
         (512, 2, MoeShard::Tp),
         (512, 4, MoeShard::Grid(2)),
+        (512, 4, MoeShard::GridBal(2, 4)),
     ] {
         let mut c = small();
         c.stack.heads = ranks as u64;
@@ -213,6 +214,12 @@ fn module_takes_shards() {
                     MoeShard::EpBal(extra) => {
                         let (first, count) = Parts::even(ranks)
                             .overlap_part(32, extra, rank as usize)
+                            .unwrap();
+                        [first as u32, count as u32]
+                    }
+                    MoeShard::GridBal(tp, extra) => {
+                        let (first, count) = Parts::even(ranks)
+                            .group_overlap(32, tp, extra, rank as usize)
                             .unwrap();
                         [first as u32, count as u32]
                     }

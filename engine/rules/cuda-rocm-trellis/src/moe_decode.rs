@@ -8,7 +8,8 @@ use super::{dtr_needs, elem, is_k2_form, max_tiles, meta_len, moe::prefill_min_r
 use crate::{cuda_rule, f32_only};
 use tessera_graph::{Order, Stage};
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{batched_sk_cap, global_experts, is_batched};
+pub(crate) use tessera_linear::trellis_form::pick_split_k;
+use tessera_linear::trellis_form::{batched_sk_cap, cta_target_sk, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,
@@ -53,6 +54,7 @@ tessera_registry::knob_table! {
     dual_ob_min_rows = 33, knob 1..=33;
     fc1_split_k = 0, knob 0..=8;
     fc1_split_k_wide = 0, knob 0..=8;
+    fc1_sk_target = 0, knob 0..=4096;
     atomic_mix = 0, knob 0..=1;
     compact_one = 1, knob 0..=1;
     evict, knob 0..=1, unset;
@@ -145,6 +147,23 @@ impl DecKnobs {
         }
     }
 }
+/// Effective decode `fc1_split_k` with CTA-target scaling and user flag.
+pub(crate) fn decode_knob_sk(
+    tree: &Tree,
+    tgt: tessera_registry::Target<'_>,
+    tune: &DecodeMoeTune<'_>,
+    [ffn, rows, local, ex, mats]: [usize; 5],
+    base_ctas: usize,
+) -> (usize, bool) {
+    let ks = ["fc1_split_k", "fc1_split_k_wide"];
+    let u = any_knob_set(tree, "picked_trellis_decode", &ks, &tgt);
+    let loc = rows.saturating_mul(local).div_ceil(ex.max(1));
+    let raw = eff_split_k(tree, tgt, tune, base_ctas);
+    (
+        cta_target_sk([ffn, loc, local, mats], raw, tune.fc1_sk_target(), u),
+        u,
+    )
+}
 pub(crate) fn eff_split_k(
     tree: &Tree,
     tgt: tessera_registry::Target<'_>,
@@ -161,24 +180,6 @@ pub(crate) fn eff_split_k(
         return tune.fc1_split_k_wide();
     }
     tune.fc1_split_k()
-}
-pub(crate) fn pick_split_k(hidden: usize, ffn: usize, max_slots: usize, knob_sk: usize) -> usize {
-    let blk_per = hidden / BLOCK;
-    if blk_per <= 1 {
-        return 1;
-    }
-    let target = if knob_sk > 0 {
-        knob_sk
-    } else {
-        match (ffn / BLOCK) * 2 * max_slots {
-            ..=160 if blk_per >= 16 => 5,
-            ..=800 => 4,
-            801..=1600 => 2,
-            _ => 1,
-        }
-    };
-    let k_per = blk_per.div_ceil(target.min(blk_per));
-    blk_per.div_ceil(k_per)
 }
 pub(crate) fn btab_chunk_words(grouped: bool) -> usize {
     if grouped { 512 } else { 64 }
@@ -711,13 +712,9 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
-    let knob_sk = eff_split_k(tree, tgt, &tune, (m.gate.n / BLOCK) * 2 * max_slots);
-    let u = any_knob_set(
-        tree,
-        "picked_trellis_decode",
-        &["fc1_split_k", "fc1_split_k_wide"],
-        &tgt,
-    );
+    let base_ctas = (m.gate.n / BLOCK) * 2 * max_slots;
+    let dims = [m.gate.n, m.total_rows, m.down.count, ex, 2];
+    let (knob_sk, u) = decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
     let sk = batched_sk_cap(
         [m.gate.n, m.total_rows, ex, max_slots, 2],
         [is_batched(tree), u],
