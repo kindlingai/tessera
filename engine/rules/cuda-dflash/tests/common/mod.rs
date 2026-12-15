@@ -1,4 +1,4 @@
-//! Graph-building helpers shared by the DSpark rule tests.
+//! Shape, port and weight helpers for DFlash graph tests.
 
 use tessera_graph::{DType, DimExpr, PathSeg, TensorType};
 use tessera_trace::{Model, Port, Role, Tensor};
@@ -8,10 +8,9 @@ pub fn de(d: &[u64]) -> Vec<DimExpr> {
 }
 
 pub fn pt(d: &[u64], dt: DType) -> Port {
-    let ty = TensorType::new(de(d), dt);
     Port {
         role: Role::Tokens,
-        ty,
+        ty: TensorType::new(de(d), dt),
     }
 }
 
