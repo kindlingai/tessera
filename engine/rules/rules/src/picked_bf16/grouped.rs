@@ -1,6 +1,8 @@
 //! Expert-grouped BM=4 warp-cooperative CUDA MXFP8 picked kernels.
 
-use super::{PickKind, PickedBf16Tune, picked_bf16_source_with, plain_bf16};
+use super::{
+    DecSourceSpec, PickKind, PickedBf16Tune, picked_bf16_source_with, picked_dec_source, plain_bf16,
+};
 use tessera_device::{Backend, needs};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
@@ -169,20 +171,16 @@ fn grp_source(k: &CudaPickedMx8Grp) -> Source {
     } else {
         "cuda_picked_mxfp8_grp4"
     };
-    let mut defs = vec![
-        ("PBF16_DEC_WARPS", k.cfg.warps),
-        ("PBF16_DEC_MIN_BLK", k.cfg.min_blocks),
-        ("PBF16_DEC_X_BF16", usize::from(k.cfg.x_bf16())),
-        ("PBF16_DEC_Y_BF16", usize::from(k.cfg.y_bf16())),
-        ("PBF16_DEC_W_MXFP8", 1usize),
-    ];
-    if k.cfg.rn > 1 {
-        defs.push(("PBF16_GRP_RN", k.cfg.rn));
-    }
-    if let Some(ev) = k.cfg.evict {
-        defs.push(("PBF16_DEC_EVICT", ev));
-    }
-    picked_bf16_source_with(entry, defs)
+    let spec = DecSourceSpec {
+        warps: k.cfg.warps,
+        min_blocks: k.cfg.min_blocks,
+        x_bf16: k.cfg.x_bf16(),
+        y_bf16: k.cfg.y_bf16(),
+        w_mxfp8: true,
+        evict: k.cfg.evict,
+    };
+    let rn = [("PBF16_GRP_RN", k.cfg.rn)];
+    picked_dec_source(entry, spec, if k.cfg.rn > 1 { &rn } else { &[] })
 }
 
 fn grp_launches(k: &CudaPickedMx8Grp, step: &Step) -> Vec<Launch> {
