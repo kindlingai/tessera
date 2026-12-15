@@ -50,11 +50,6 @@ impl<F: Transport, S: Transport> ControlTransport<F, S> {
             scratch: Vec::with_capacity(need.min(CONTROL_CAPACITY)),
         })
     }
-
-    /// Maximum payload size handled on the fast path without spilling.
-    pub fn max_inline(&self) -> usize {
-        self.max_inline
-    }
 }
 
 impl<F: Transport, S: Transport> Transport for ControlTransport<F, S> {
