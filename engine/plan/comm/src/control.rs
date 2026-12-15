@@ -33,11 +33,21 @@ impl<F: Transport, S: Transport> ControlTransport<F, S> {
                 slow.ranks()
             )));
         }
+        let need = max_inline
+            .checked_add(1)
+            .ok_or_else(|| Error::Fit("control max_inline overflow".into()))?;
+        if let Some(cap) = fast.max_exchange()
+            && need > cap
+        {
+            return Err(Error::Fit(format!(
+                "control inline {need} exceeds fast capacity {cap}"
+            )));
+        }
         Ok(Self {
             fast,
             slow,
             max_inline,
-            scratch: Vec::with_capacity((max_inline + 1).min(CONTROL_CAPACITY)),
+            scratch: Vec::with_capacity(need.min(CONTROL_CAPACITY)),
         })
     }
 
@@ -54,6 +64,10 @@ impl<F: Transport, S: Transport> Transport for ControlTransport<F, S> {
 
     fn ranks(&self) -> u32 {
         self.fast.ranks()
+    }
+
+    fn max_exchange(&self) -> Option<usize> {
+        self.slow.max_exchange()
     }
 
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {

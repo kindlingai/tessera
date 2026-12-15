@@ -484,6 +484,10 @@ impl Transport for SharedControl {
         self.0.borrow().ranks()
     }
 
+    fn max_exchange(&self) -> Option<usize> {
+        self.0.borrow().max_exchange()
+    }
+
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
         self.0.borrow_mut().exchange(mine)
     }

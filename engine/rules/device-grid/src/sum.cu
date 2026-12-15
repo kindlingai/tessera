@@ -171,9 +171,18 @@ __device__ bool run_gather(session& s, const float* from, float* to, u32 n, u32 
 #define SUM_BOUNDS __launch_bounds__(SUM_THREADS)
 #endif
 
-// Values: floats per round, job. Zero floats stop.
+__device__ void mark_grid_done(u64* ctl, u64 gen) {
+    if (ctl != nullptr && prim::leader()) prim::store_release_sys(ctl + 2, gen);
+}
+
+// Values: room, job, host ctl, generation. Zero floats stop.
 extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
-    if (!check(t)) return;
+    u64* ctl = address<u64>(t, 3);
+    u64 gen = u64(value(t, 5)) | u64(value(t, 6)) << 32;
+    if (!check(t)) {
+        mark_grid_done(ctl, gen);
+        return;
+    }
     u32 room = value(t, 0);
     job* j = address<job>(t, 1);
     u32 first = blockIdx.x * blockDim.x + threadIdx.x;
@@ -185,12 +194,18 @@ extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
     u64 seq = prim::load_acquire_gpu64(&j->done) + 1;
     for (;; seq++) {
         if (prim::leader_thread()) {
+            live = 1;
             for (u32 spin = 1; prim::load_acquire_gpu64(&j->seq) < seq; spin++) {
                 if (failed(t, spin)) break;
+                if ((spin & 63) == 0 && ctl != nullptr &&
+                    prim::load_acquire_sys(ctl + 1) != 0) {
+                    live = 0;
+                    break;
+                }
                 prim::pause();
             }
             seen = prim::clock_ticks();
-            live = status_ok(t) ? 1 : 0;
+            if (live != 0) live = status_ok(t) ? 1 : 0;
             now.from = j->from;
             now.to = j->to;
             now.n = j->n;
@@ -200,9 +215,15 @@ extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
             now.wide = j->wide;
         }
         prim::block_sync();
-        if (live == 0) return;
+        if (live == 0) {
+            mark_grid_done(ctl, gen);
+            return;
+        }
         if (now.n == 0) {
-            if (!grid_sync(t)) return;
+            if (!grid_sync(t)) {
+                mark_grid_done(ctl, gen);
+                return;
+            }
             if (prim::leader()) prim::store_release_gpu64(&j->done, seq);
             break;
         }
@@ -216,10 +237,16 @@ extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
                   : now.wide != 0
                       ? run_sum<false>(s, from, to, now.n, room, first, stride, met_p)
                       : run_sum<true>(s, from, to, now.n, room, first, stride, met_p);
-        if (!ok) return;
+        if (!ok) {
+            mark_grid_done(ctl, gen);
+            return;
+        }
         u64 summed = prim::clock_ticks();
         __threadfence();
-        if (!grid_sync(t)) return;
+        if (!grid_sync(t)) {
+            mark_grid_done(ctl, gen);
+            return;
+        }
         if (prim::leader()) {
             if (now.timed != 0) {
                 u64 mid = met != 0ull ? met : seen;
@@ -230,11 +257,13 @@ extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
         }
     }
     end(s);
+    mark_grid_done(ctl, gen);
 }
 
 // On the main stream: passes one job, then waits.
 extern "C" __global__ void tessera_hand(const table* t, job* j, u64 from, u64 to, u32 n,
-                                        u32 rows, u32 total, u32 wide, u64 timeout) {
+                                        u32 rows, u32 total, u32 wide, u64 timeout, u64* ack,
+                                        u64 ack_val) {
     u64 seq = prim::load_acquire_gpu64(&j->seq) + 1;
     j->from = from;
     j->to = to;
@@ -251,12 +280,16 @@ extern "C" __global__ void tessera_hand(const table* t, job* j, u64 from, u64 to
             if (page != nullptr && code != OK) {
                 prim::store_release_sys(page + DOORBELL_FAULT / 8, u64(code));
             }
-            return;
+            break;
+        }
+        if ((spin & 63) == 0 && ack != nullptr && prim::load_acquire_sys(ack + 1) != 0) {
+            break;
         }
         if ((spin & 1023) == 0 && prim::clock_ticks() > deadline) {
             fail(t, TIMEOUT);
-            return;
+            break;
         }
         prim::pause();
     }
+    if (ack != nullptr) prim::store_release_sys(ack, ack_val);
 }

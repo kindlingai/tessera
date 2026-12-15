@@ -15,8 +15,8 @@ pub struct Sockets {
     rank: u32,
     /// By rank. This rank's own entry is empty.
     peers: Vec<Option<TcpStream>>,
-    /// Shortest read/write timeout observed on the input streams, if any.
-    timeout: Option<Duration>,
+    /// Per-peer `(read, write)` idle stall timeouts.
+    timeouts: Vec<(Option<Duration>, Option<Duration>)>,
 }
 
 impl Sockets {
@@ -29,21 +29,22 @@ impl Sockets {
                 peers.len()
             )));
         }
-        let mut timeout: Option<Duration> = None;
-        for peer in peers.iter().flatten() {
-            for t in [peer.read_timeout()?, peer.write_timeout()?]
-                .into_iter()
-                .flatten()
-            {
-                timeout = Some(timeout.map_or(t, |cur| cur.min(t)));
+        let mut timeouts = Vec::with_capacity(peers.len());
+        for peer in &peers {
+            if let Some(stream) = peer {
+                let rt = stream.read_timeout()?;
+                let wt = stream.write_timeout()?;
+                stream.set_nonblocking(true)?;
+                let _ = stream.set_nodelay(true);
+                timeouts.push((rt, wt));
+            } else {
+                timeouts.push((None, None));
             }
-            peer.set_nonblocking(true)?;
-            let _ = peer.set_nodelay(true);
         }
         Ok(Self {
             rank,
             peers,
-            timeout,
+            timeouts,
         })
     }
 }
@@ -57,10 +58,19 @@ struct PeerState {
     rx_buf: Vec<u8>,
     rx_pos: usize,
     rx_done: bool,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    tx_deadline: Option<Instant>,
+    rx_deadline: Option<Instant>,
 }
 
 impl PeerState {
-    fn new(rank: usize) -> Self {
+    fn new(
+        rank: usize,
+        read_timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
+        now: Instant,
+    ) -> Self {
         Self {
             rank,
             tx_pos: 0,
@@ -69,6 +79,10 @@ impl PeerState {
             rx_buf: Vec::new(),
             rx_pos: 0,
             rx_done: false,
+            read_timeout,
+            write_timeout,
+            tx_deadline: write_timeout.map(|t| now + t),
+            rx_deadline: read_timeout.map(|t| now + t),
         }
     }
 }
@@ -98,12 +112,25 @@ fn step_tx(
                 state.tx_pos += n;
                 moved = true;
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => break,
             Err(e) => return Err(e),
         }
     }
+    if moved {
+        state.tx_deadline = state.write_timeout.map(|t| Instant::now() + t);
+    }
     Ok(moved)
+}
+
+/// Allocates a validated receive buffer for wire length `raw`.
+fn alloc_frame(raw: u64) -> io::Result<Vec<u8>> {
+    let len = usize::try_from(raw)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame length overflow"))?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame allocation failed"))?;
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
 /// Advances inbound frame without blocking, returning progress.
@@ -117,16 +144,17 @@ fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
                     state.rx_hdr_pos += n;
                     moved = true;
                     if state.rx_hdr_pos == HDR_LEN {
-                        let len = u64::from_le_bytes(state.rx_hdr) as usize;
-                        if len == 0 {
+                        let raw = u64::from_le_bytes(state.rx_hdr);
+                        if raw == 0 {
                             state.rx_done = true;
                         } else {
-                            state.rx_buf = vec![0u8; len];
+                            state.rx_buf = alloc_frame(raw)?;
                         }
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         } else {
@@ -139,13 +167,36 @@ fn step_rx(stream: &mut TcpStream, state: &mut PeerState) -> io::Result<bool> {
                         state.rx_done = true;
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
     }
+    if moved {
+        state.rx_deadline = state.read_timeout.map(|t| Instant::now() + t);
+    }
     Ok(moved)
+}
+
+/// Earliest active stall deadline across unfinished peers.
+fn next_deadline(states: &[PeerState], total_tx: usize) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    let mut push = |at: Option<Instant>| {
+        if let Some(d) = at {
+            earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+        }
+    };
+    for st in states {
+        if st.tx_pos < total_tx {
+            push(st.tx_deadline);
+        }
+        if !st.rx_done {
+            push(st.rx_deadline);
+        }
+    }
+    earliest
 }
 
 #[cfg(unix)]
@@ -207,7 +258,9 @@ fn wait_ready(
                 if left.is_zero() {
                     return Err(io::Error::from(ErrorKind::TimedOut));
                 }
-                left.as_millis().clamp(1, c_int::MAX as u128) as c_int
+                left.as_nanos()
+                    .div_ceil(1_000_000)
+                    .clamp(1, c_int::MAX as u128) as c_int
             }
         };
         let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as Nfds, timeout_ms) };
@@ -215,7 +268,12 @@ fn wait_ready(
             return Ok(());
         }
         if rc == 0 {
-            return Err(io::Error::from(ErrorKind::TimedOut));
+            if let Some(at) = deadline
+                && Instant::now() >= at
+            {
+                return Err(io::Error::from(ErrorKind::TimedOut));
+            }
+            continue;
         }
         let err = io::Error::last_os_error();
         if err.kind() == ErrorKind::Interrupted {
@@ -261,13 +319,16 @@ impl Transport for Sockets {
         } else {
             None
         };
+        let start = Instant::now();
         let mut states: Vec<PeerState> = self
             .peers
             .iter()
             .enumerate()
-            .filter_map(|(r, p)| p.as_ref().map(|_| PeerState::new(r)))
+            .filter_map(|(r, p)| {
+                let (rt, wt) = self.timeouts[r];
+                p.as_ref().map(|_| PeerState::new(r, rt, wt, start))
+            })
             .collect();
-        let deadline = self.timeout.map(|t| Instant::now() + t);
         loop {
             let mut progress = false;
             let mut pending = false;
@@ -287,6 +348,10 @@ impl Transport for Sockets {
             }
             if !pending {
                 break;
+            }
+            let deadline = next_deadline(&states, total_tx);
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                return Err(io::Error::from(ErrorKind::TimedOut).into());
             }
             if !progress {
                 wait_ready(&self.peers, &states, total_tx, deadline)?;

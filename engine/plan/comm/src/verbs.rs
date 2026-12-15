@@ -859,6 +859,10 @@ impl Transport for Verbs {
         self.ranks
     }
 
+    fn max_exchange(&self) -> Option<usize> {
+        Some(self.engine.capacity.saturating_sub(HEADER))
+    }
+
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         let e = &mut self.engine;
         if HEADER + mine.len() > e.capacity {

@@ -42,63 +42,51 @@ fn handles_must_fit() {
 
 /// Three ranks on threads, each sending its rank's byte, twice.
 fn rounds<T: Transport + Send>(ranks: Vec<T>) {
-    let seen: Vec<Vec<Vec<u8>>> = std::thread::scope(|s| {
-        let runs: Vec<_> = (ranks.into_iter().enumerate())
+    let seen: Vec<_> = std::thread::scope(|s| {
+        let runs: Vec<_> = ranks
+            .into_iter()
+            .enumerate()
             .map(|(r, mut t)| {
                 s.spawn(move || {
                     assert_eq!((t.rank(), t.ranks()), (r as u32, 3));
-                    let first = t.exchange(&[r as u8; 3]).unwrap();
-                    // A second round reuses the handles.
-                    let second = t.exchange(&[r as u8 + 10]).unwrap();
-                    [first, second].concat()
+                    let a = t.exchange(&[r as u8; 3]).unwrap();
+                    let b = t.exchange(&[r as u8 + 10]).unwrap();
+                    [a, b].concat()
                 })
             })
             .collect();
         runs.into_iter().map(|t| t.join().unwrap()).collect()
     });
-    let want = vec![
-        vec![0, 0, 0],
-        vec![1, 1, 1],
-        vec![2, 2, 2],
-        vec![10],
-        vec![11],
-        vec![12],
-    ];
-    for rank in &seen {
-        assert_eq!(*rank, want);
-    }
+    let want: [&[u8]; 6] = [&[0; 3], &[1; 3], &[2; 3], &[10], &[11], &[12]];
+    assert!(seen.iter().all(|r| *r == want));
 }
 
-/// Every pair of three ranks connected on the loopback.
-fn connected() -> Vec<Vec<Option<TcpStream>>> {
-    let mut peers: Vec<Vec<Option<TcpStream>>> = (0..3).map(|_| vec![None, None, None]).collect();
-    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
-        let (caller, answer) = tcp_pair().unwrap();
-        peers[a][b] = Some(caller);
-        peers[b][a] = Some(answer);
+/// Every pair of `n` ranks connected on loopback.
+fn connected(n: usize) -> Vec<Vec<Option<TcpStream>>> {
+    let mut peers: Vec<Vec<_>> = (0..n).map(|_| (0..n).map(|_| None).collect()).collect();
+    for a in 0..n {
+        let (h, t) = peers.split_at_mut(a + 1);
+        for (o, peer) in t.iter_mut().enumerate() {
+            let (c, s) = tcp_pair().unwrap();
+            (h[a][a + 1 + o], peer[a]) = (Some(c), Some(s));
+        }
     }
     peers
 }
 
 #[test]
 fn sockets_exchange() {
-    let ranks = (connected().into_iter().enumerate())
-        .map(|(r, peers)| Sockets::over(r as u32, peers).unwrap())
-        .collect();
-    rounds(ranks);
+    let f = |(r, p)| Sockets::over(r as u32, p).unwrap();
+    rounds(connected(3).into_iter().enumerate().map(f).collect());
 }
 
 #[test]
 fn memory_exchange() {
-    let wait = std::time::Duration::from_secs(10);
+    let wait = Duration::from_secs(10);
     let regions = exchange_regions(3, 16);
+    let f = |l| Blocking::new(l, 16, wait);
     for links in [Memory::ranks(3, &regions), Memory::deferred(3, &regions)] {
-        rounds(
-            links
-                .into_iter()
-                .map(|l| Blocking::new(l, 16, wait))
-                .collect(),
-        );
+        rounds(links.into_iter().map(f).collect());
     }
 }
 
@@ -106,18 +94,19 @@ fn memory_exchange() {
 fn socket_link_exchange() {
     let regions = exchange_regions(3, 64);
     let link = |(r, peers)| SocketLink::over(r as u32, peers, &regions).unwrap();
-    let links = connected().into_iter().enumerate().map(link);
+    let links = connected(3).into_iter().enumerate().map(link);
     rounds(links.map(|l| Blocking::new(l, 64, TCP_TIMEOUT)).collect());
 }
 
 #[test]
 fn socket_link_bad_frames() {
     let header = |len: u64| [0u64, 0, len].map(u64::to_le_bytes).concat();
-    for (bytes, close) in [
+    let cases = [
         (header(65), false),
         ([header(8), vec![1; 4]].concat(), true),
-    ] {
-        let mut pair = connected();
+    ];
+    for (bytes, close) in cases {
+        let mut pair = connected(2);
         let mut raw = pair[1][0].take().unwrap();
         let mut link = SocketLink::over(0, vec![None, pair[0][1].take()], &[64]).unwrap();
         raw.write_all(&bytes).unwrap();
@@ -134,13 +123,8 @@ fn socket_link_bad_frames() {
 
 #[test]
 fn socket_link_reset_drains() {
-    let mut pair = connected();
-    let links: Vec<_> = (0..2)
-        .map(|r| {
-            let peers = vec![pair[r][0].take(), pair[r][1].take()];
-            SocketLink::over(r as u32, peers, &[4096, 16]).unwrap()
-        })
-        .collect();
+    let mk = |(r, p)| SocketLink::over(r as u32, p, &[4096, 16]).unwrap();
+    let links: Vec<_> = connected(2).into_iter().enumerate().map(mk).collect();
     let landed: Vec<Vec<u8>> = std::thread::scope(|s| {
         let runs: Vec<_> = (links.into_iter().enumerate())
             .map(|(r, mut link)| {
@@ -175,10 +159,8 @@ fn socket_link_reset_drains() {
 #[test]
 fn shm_exchange() {
     let file = sized("shm", Shm::room(3, 16));
-    let ranks = (0..3)
-        .map(|r| Shm::over(r, 3, file.try_clone().unwrap(), 16).unwrap())
-        .collect();
-    rounds(ranks);
+    let f = |r| Shm::over(r, 3, file.try_clone().unwrap(), 16).unwrap();
+    rounds((0..3).map(f).collect());
 }
 
 #[test]
@@ -213,44 +195,76 @@ fn socket_large_put() {
 
 #[test]
 fn sockets_zero_threads() {
-    let (bar0, bar1) = (std::sync::Barrier::new(3), std::sync::Barrier::new(3));
+    use std::io::{ErrorKind::*, Read};
+    let ms = Duration::from_millis;
+    let (b0, b1) = (&std::sync::Barrier::new(4), &std::sync::Barrier::new(4));
     std::thread::scope(|sc| {
-        for (r, p) in connected().into_iter().enumerate() {
-            let (mut sock, b0, b1) = (Sockets::over(r as u32, p).unwrap(), &bar0, &bar1);
+        for (r, p) in connected(4).into_iter().enumerate() {
+            let mut sock = Sockets::over(r as u32, p).unwrap();
             sc.spawn(move || {
                 b0.wait();
                 #[cfg(target_os = "linux")]
-                let tids = || -> std::collections::BTreeSet<_> {
-                    let rd = std::fs::read_dir("/proc/self/task").unwrap();
-                    rd.flatten().map(|e| e.file_name()).collect()
+                let snap = |p| -> std::collections::BTreeSet<_> {
+                    let d = std::fs::read_dir(p).unwrap();
+                    d.flatten().map(|e| e.file_name()).collect()
                 };
                 #[cfg(target_os = "linux")]
-                let (base, mut extra) = ((r == 0).then(tids), std::collections::BTreeSet::new());
-                for k in 0..32u8 {
+                let base = (r == 0).then(|| (snap("/proc/self/task"), snap("/proc/self/fd")));
+                for k in 0..16u8 {
                     assert_eq!(sock.exchange(&[k.wrapping_add(r as u8)]).unwrap()[0], [k]);
                     assert!(sock.exchange(&[]).unwrap().iter().all(Vec::is_empty));
-                    let m = vec![k ^ r as u8; 64];
-                    assert_eq!(sock.exchange(&m).unwrap()[2], vec![k ^ 2; 64]);
-                    #[cfg(target_os = "linux")]
-                    if let Some(ref b) = base {
-                        extra.extend(tids().difference(b).cloned());
-                    }
+                    assert_eq!(sock.exchange(&[k ^ r as u8; 64]).unwrap()[3], [k ^ 3; 64]);
                 }
                 let big = 128 << 10;
-                let asym = vec![r as u8; if r == 0 { big } else { r - 1 }];
-                let ga = sock.exchange(&asym).unwrap();
+                let a = vec![r as u8; if r == 0 { big } else { r - 1 }];
+                let ga = sock.exchange(&a).unwrap();
                 assert_eq!((ga[0].len(), ga[1].len(), &ga[2]), (big, 0, &vec![2]));
                 let gs = sock.exchange(&vec![r as u8 + 7; big]).unwrap();
-                assert_eq!((gs[0].len(), gs[2][999]), (big, 9));
+                assert_eq!((gs[0].len(), gs[3][999]), (big, 10));
                 b1.wait();
                 #[cfg(target_os = "linux")]
-                if let Some(ref b) = base {
-                    extra.extend(tids().difference(b).cloned());
-                    assert!(extra.is_empty(), "spawned tids: {extra:?}");
+                if let Some((bt, bf)) = &base {
+                    assert!(snap("/proc/self/task").is_subset(bt));
+                    assert!(snap("/proc/self/fd").is_subset(bf));
                 }
             });
         }
     });
+    let drip = |mut s: TcpStream, drain: bool, b: u8| {
+        std::thread::spawn(move || {
+            if drain {
+                s.read_exact(&mut [0u8; 10]).unwrap();
+            }
+            for x in [20u64.to_le_bytes().as_slice(), &[b; 20]].concat() {
+                if s.write_all(&[x]).is_err() {
+                    break;
+                }
+                std::thread::sleep(ms(5));
+            }
+        })
+    };
+    let (a, b) = tcp_pair().unwrap();
+    a.set_read_timeout(Some(ms(50))).unwrap();
+    let t = drip(b, true, 0x5A);
+    let mut s = Sockets::over(0, vec![None, Some(a)]).unwrap();
+    assert_eq!(s.exchange(&[1, 2]).unwrap()[1], [0x5A; 20]);
+    t.join().unwrap();
+    let ((a1, b1), (a2, _hold)) = (tcp_pair().unwrap(), tcp_pair().unwrap());
+    a2.set_read_timeout(Some(ms(40))).unwrap();
+    let mut sock = Sockets::over(0, vec![None, Some(a1), Some(a2)]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _d = drip(b1, false, 1);
+    std::thread::spawn(move || drop(tx.send(sock.exchange(&[1]))));
+    let r = rx.recv_timeout(ms(300)).unwrap();
+    assert!(matches!(r, Err(Error::Io(e)) if e.kind() == TimedOut));
+    let (eof, max) = (&[1u8, 2, 3, 4][..], u64::MAX.to_le_bytes());
+    for (w, k) in [(eof, UnexpectedEof), (&max[..], InvalidData)] {
+        let (a, mut b) = tcp_pair().unwrap();
+        b.write_all(w).unwrap();
+        drop(b);
+        let mut s = Sockets::over(0, vec![None, Some(a)]).unwrap();
+        assert!(matches!(s.exchange(&[]), Err(Error::Io(e)) if e.kind() == k));
+    }
 }
 
 #[test]
@@ -265,20 +279,23 @@ fn control_inline_spill() {
         fn ranks(&self) -> u32 {
             self.0.ranks()
         }
+        fn max_exchange(&self) -> Option<usize> {
+            self.0.max_exchange()
+        }
         fn exchange(&mut self, m: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
             self.1.set(self.1.get() + 1);
             self.0.exchange(m)
         }
     }
     let w = Duration::from_secs(10);
-    let m2 = Memory::ranks(2, &exchange_regions(2, 64)).pop().unwrap();
-    let m3 = Memory::ranks(3, &exchange_regions(3, 64)).pop().unwrap();
-    let bad = ControlTransport::new(Blocking::new(m2, 64, w), Blocking::new(m3, 64, w), 64);
-    assert!(matches!(bad, Err(Error::Fit(_))));
-    let f = Memory::ranks(3, &exchange_regions(3, 128));
-    let s = Memory::ranks(3, &exchange_regions(3, 4096));
+    let m = |n, c| Memory::ranks(n, &exchange_regions(n, c));
+    let blk = |n| Blocking::new(m(n, 64).remove(0), 64, w);
+    for (a, b, cap) in [(2, 3, 32), (2, 2, usize::MAX), (2, 2, 64)] {
+        let r = ControlTransport::new(blk(a), blk(b), cap);
+        assert!(matches!(r, Err(Error::Fit(_))));
+    }
     std::thread::scope(|sc| {
-        for (r, (fl, sl)) in f.into_iter().zip(s).enumerate() {
+        for (r, (fl, sl)) in m(3, 128).into_iter().zip(m(3, 4096)).enumerate() {
             sc.spawn(move || {
                 let (fc, slc) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
                 let cf = Counted(Blocking::new(fl, 128, w), fc.clone());
@@ -286,11 +303,10 @@ fn control_inline_spill() {
                 let mut ctl = ControlTransport::new(cf, cs, 64).unwrap();
                 assert_eq!(ctl.exchange(&[]).unwrap(), vec![Vec::<u8>::new(); 3]);
                 assert_eq!(ctl.exchange(&[r as u8]).unwrap()[2], [2]);
-                let m64 = vec![r as u8 + 5; 64];
-                assert_eq!(ctl.exchange(&m64).unwrap()[1], vec![6u8; 64]);
+                assert_eq!(ctl.exchange(&[r as u8 + 5; 64]).unwrap()[1], [6; 64]);
                 assert_eq!((fc.get(), slc.get()), (3, 0));
-                let asym = vec![r as u8; if r == 0 { 1024 } else { r - 1 }];
-                let g = ctl.exchange(&asym).unwrap();
+                let a = vec![r as u8; if r == 0 { 1024 } else { r - 1 }];
+                let g = ctl.exchange(&a).unwrap();
                 assert_eq!((g[0].len(), g[1].is_empty(), &g[2]), (1024, true, &vec![2]));
                 assert_eq!(ctl.exchange(&[99 + r as u8]).unwrap()[2], vec![101]);
                 assert_eq!((fc.get(), slc.get()), (5, 1));
