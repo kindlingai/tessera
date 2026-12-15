@@ -27,6 +27,7 @@ super::entry!(Entry {
     pick: Pick::Given(&["--draft"]),
     flags: &[
         Flag::text("--draft", "<path>"),
+        DRAFT_QUANT,
         ADAPTIVE,
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
@@ -37,6 +38,14 @@ super::entry!(Entry {
 
 /// Picks the draft length from measured acceptance.
 pub(super) const ADAPTIVE: Flag = Flag::switch("--spec-adaptive");
+
+/// Overrides the on-load draft weight quantization policy.
+pub(super) const DRAFT_QUANT: Flag = Flag {
+    name: "--draft-quant",
+    value: "<mxfp8|mxfp8_all|int4|int4_all|bf16>",
+    check: |v| tessera_engine::dflash::DraftQuant::parse(v).is_some(),
+    repeat: false,
+};
 
 /// A fixed or largest draft length.
 pub(super) const SPEC_LEN: Flag = Flag {
@@ -580,10 +589,11 @@ pub(super) fn draft_path<'a>(
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let draft_dir = draft_path(load.given("--draft"), &o.model);
-    let tree_budget = if o.slots == 1 {
-        o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64)
+    let raw_tree = o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64);
+    let tree_budget = if raw_tree > 1 {
+        tessera_engine::row_bucket(raw_tree)
     } else {
-        0
+        raw_tree
     };
     let dual_arx = o.slots == 1
         && tree_budget <= 1
@@ -594,6 +604,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);
+    if let Some(q) = load.given("--draft-quant") {
+        config.set("draft/config.json", "draft_quant", q.into());
+    }
     if tree_budget > 1 {
         config.enable_tree_verify();
     }

@@ -2,11 +2,11 @@
 
 use crate::{Engine, Error, Row, launch_of, ranks};
 use std::time::Instant;
-use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
-use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
+use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, context_bucket, visual};
+use tessera_graph::DimName::{Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{EntryKind, Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{Slot, Wants};
+use tessera_lower::{PEEK, Slot, Wants};
 
 /// Discovered step entries: full, sparse, tree-verify, and KV compact.
 pub(crate) struct StepEntries {
@@ -17,7 +17,11 @@ pub(crate) struct StepEntries {
 }
 
 fn tree_fillable(role: Role) -> bool {
-    visual::fillable(role) || matches!(role, Role::RopePositions | Role::TreeMeta)
+    visual::fillable(role)
+        || matches!(
+            role,
+            Role::RopePositions | Role::TreeMeta | Role::TreeParents
+        )
 }
 
 fn compact_fillable(role: Role) -> bool {
@@ -78,13 +82,51 @@ fn pad_meta(src: &[u32], rows: usize, filled: usize) -> Vec<u32> {
     out
 }
 
+/// Validates per-slot rooted tree masks, bases, and parent rows.
+fn validate_tree_parents(rows: &[Row], tree_meta: &[u32]) -> Result<Vec<u32>, Error> {
+    let mut masks = Vec::with_capacity(rows.len());
+    let mut parents = Vec::with_capacity(rows.len());
+    for i in 0..rows.len() {
+        let base = tree_meta[i * 3];
+        if base.checked_add(i as u32) != Some(rows[i].position)
+            || (0..i).any(|j| rows[j].slot == rows[i].slot && tree_meta[j * 3] != base)
+        {
+            return Err(Error::Rows);
+        }
+        let lo = u64::from(tree_meta[i * 3 + 1]);
+        let hi = u64::from(tree_meta[i * 3 + 2]);
+        let mask = (hi << 32) | lo;
+        let valid = if i >= 63 {
+            u64::MAX
+        } else {
+            (1u64 << (i + 1)) - 1
+        };
+        if (mask & !valid) != 0 || (mask & (1u64 << i)) == 0 {
+            return Err(Error::Rows);
+        }
+        let strict = mask & !(1u64 << i);
+        let parent = if strict == 0 {
+            u32::MAX
+        } else {
+            let p = 63 - strict.leading_zeros();
+            if rows[p as usize].slot != rows[i].slot || strict != masks[p as usize] {
+                return Err(Error::Rows);
+            }
+            p
+        };
+        masks.push(mask);
+        parents.push(parent);
+    }
+    Ok(parents)
+}
+
 impl Engine {
     /// Whether this engine supports tree-mask verification and KV compaction.
     pub fn has_tree_verify(&self) -> bool {
         self.tree.is_some() && self.compact.is_some()
     }
 
-    /// Runs rank-local tree-mask verification. Multi-rank callers must run lockstep.
+    /// Runs lockstep tree-mask verification. Stateful requires per-slot rooted forests.
     pub fn step_tree_verify(
         &mut self,
         rows: &[Row],
@@ -95,12 +137,19 @@ impl Engine {
     ) -> Result<(VerifyOut, Option<TapsBuf>), Error> {
         let entry = self.tree.ok_or(Error::Rows)?;
         self.check_rows(rows)?;
-        if rope_pos.len() != rows.len()
+        let max_nodes = if self.stateful { 32 } else { 64 };
+        if rows.len() > max_nodes
+            || rope_pos.len() != rows.len()
             || tree_meta.len() != rows.len() * 3
             || picks.len() != rows.len()
         {
             return Err(Error::Rows);
         }
+        let parents = if self.stateful {
+            Some(validate_tree_parents(rows, tree_meta)?)
+        } else {
+            None
+        };
         let tap_width = if taps {
             self.taps.ok_or(Error::Taps)?
         } else {
@@ -121,7 +170,8 @@ impl Engine {
         if taps {
             roles.push(Role::Taps);
         }
-        let outputs = self.run_tree_entry(entry, rows, rope_pos, tree_meta, &roles)?;
+        let outputs =
+            self.run_tree_entry(entry, rows, rope_pos, tree_meta, parents.as_deref(), &roles)?;
         let (tok_slot, log_slot, tap_slot) = {
             let order = &self.graph.entries[entry].outputs;
             let find = |role: Role| {
@@ -172,14 +222,33 @@ impl Engine {
         rows: &[Row],
         rope_pos: &[u32],
         tree_meta: &[u32],
+        parents: Option<&[u32]>,
         roles: &[Role],
     ) -> Result<Vec<Slot>, Error> {
         self.require_synced()?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (sizes, [filled, wanted]) =
-            launch_of(rows, &all, self.slots, self.context, self.row_bucket_ctx());
+        let (sizes, [filled, wanted]) = if self.stateful {
+            // Run stateful tree verify unpadded to prevent KV overwrites.
+            let n = rows.len();
+            let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
+            let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            let sizes = vec![
+                (Seqs, self.slots as u64),
+                (Rows, n as u64),
+                (Context, context_bucket(furthest as usize + 1, self.context)),
+                (Segments, seen.len() as u64),
+                (Picks, n as u64),
+                (EditWords, 0),
+                (PEEK, 1),
+            ];
+            (sizes, [n, n])
+        } else {
+            launch_of(rows, &all, self.slots, self.context, self.row_bucket_ctx())
+        };
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();
@@ -195,6 +264,14 @@ impl Engine {
                 Role::RopePositions => Tensor::u32(vec![filled], pad_u32(rope_pos, filled)),
                 Role::TreeMeta => {
                     Tensor::u32(vec![filled, 3], pad_meta(tree_meta, rows.len(), filled))
+                }
+                Role::TreeParents => {
+                    let mut p = match parents {
+                        Some(p) => p.to_vec(),
+                        None => validate_tree_parents(rows, tree_meta)?,
+                    };
+                    p.resize(filled, *p.last().unwrap_or(&u32::MAX));
+                    Tensor::u32(vec![filled], p)
                 }
                 Role::Picks => {
                     let tail = (rows.len() - 1) as u32;
@@ -232,6 +309,9 @@ impl Engine {
         let outputs: Vec<Slot> = plan.outputs.iter().map(|o| o.slot).collect();
         let tables = (plan.table, plan.index_table);
         self.runner.replan_shared(plan)?;
+        if let Some(v) = &mut self.verified {
+            v.stale = true;
+        }
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
         let _ = self.fill_ple_feeds(&ple_feeds, rows, filled, None, &mut feeds)?;
@@ -241,6 +321,20 @@ impl Engine {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         };
+        if self.stateful {
+            let slots_port = self.graph.entries[entry]
+                .inputs
+                .iter()
+                .position(|p| p.role == Role::Slots);
+            self.verified = Some(crate::target::Verified {
+                rows: rows.len(),
+                filled,
+                solo: false,
+                stale: false,
+                slots_port,
+                slots: rows.iter().map(|r| r.slot).collect(),
+            });
+        }
         self.runner
             .note("engine: tree_verify", start.elapsed().as_secs_f64());
         Ok(out)
@@ -309,6 +403,9 @@ impl Engine {
         )?;
         let tables = (plan.table, plan.index_table);
         self.runner.replan_shared(plan)?;
+        if let Some(v) = &mut self.verified {
+            v.stale = true;
+        }
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
