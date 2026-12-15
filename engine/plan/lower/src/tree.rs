@@ -429,12 +429,7 @@ impl<'a> Tree<'a> {
         // Sliced views of replicated nodes for owned readers.
         let mut sliced: HashMap<(T, usize, usize), T> = HashMap::new();
         for i in (0..g.nodes.len()).filter(|i| needed[*i]) {
-            let pins: &Pins = match &labels {
-                Some(l) => spotted
-                    .entry(l[i].as_str())
-                    .or_insert_with(|| base_pins.at(&l[i])),
-                None => base_pins,
-            };
+            let pins = pin::pins_for(i, base_pins, labels.as_deref(), &mut spotted);
             let n = &g.nodes[i];
             let mut extents = sized(g, sizes, upto, &n.ty.shape)?;
             let share = own::split_extents(n, &mut extents, parts, rank)?;
@@ -450,6 +445,7 @@ impl<'a> Tree<'a> {
                 own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
             }
             own::slice_matmul_k(&mut tree, g, n, &mut args);
+            own::slice_bias_heads(&mut tree, g, n, &mut args);
             let form = match &n.op {
                 Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
                 Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
@@ -552,7 +548,8 @@ impl<'a> Tree<'a> {
                     let mut plain = a.clone();
                     plain.picked = false;
                     let mut kept = args[..5].to_vec();
-                    for i in a.sinks_arg().into_iter().chain(a.rel_bias_arg()) {
+                    let extra = [a.sinks_arg(), a.rel_bias_arg(), a.slot_bias_arg()];
+                    for i in extra.into_iter().flatten() {
                         kept.push(args[i]);
                     }
                     push(Term::Op(Op::Attend(plain)), kept, form)

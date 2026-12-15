@@ -32,12 +32,14 @@ use tessera_tree_attn as _;
 use tessera_tree_kda as _;
 
 mod bf16_multi;
+mod dwconv;
 mod gdn_ab;
 mod kda_ab;
 mod near_bf16;
 mod picked_bf16;
 mod resid_gate_norm;
 mod resid_gate_small;
+mod rocm_batched;
 
 #[cfg(test)]
 mod bounds_test;

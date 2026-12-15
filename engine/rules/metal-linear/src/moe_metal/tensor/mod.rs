@@ -1,8 +1,7 @@
 //! Grouped Metal 4 `matmul2d` prefill for BF16 MoE experts.
 
-use crate::trellis_metal::{MetalPickGroup, max_pick_tiles};
+use crate::trellis_metal::{group_draft, max_pick_tiles};
 use tessera_graph::Order;
-use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
 
 const SOURCE: &str = include_str!("moe_tensor.metal");
@@ -15,7 +14,7 @@ const MAX_EXPERTS: usize = 1024;
 const SMEM: usize = BM * STRIDE * 2 + BM * 4;
 const GUESS: f64 = 1.0e-12;
 
-/// Parameters describing a grouped BF16 MoE prefill launch.
+/// Picked MoE matmul sizes and expert layout.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MoeTxShape {
     pub(crate) rows: usize,
@@ -28,13 +27,23 @@ pub(crate) struct MoeTxShape {
     pub(crate) first: usize,
 }
 
+impl MoeTxShape {
+    /// Inputs, output, then the sizes and layout.
+    pub(crate) fn args(&self, step: &Step) -> Vec<Arg> {
+        let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
+        args.extend([self.rows, self.n, self.k, self.count].map(Arg::count));
+        args.extend([self.stride, self.offset, self.repeat, self.first].map(Arg::count));
+        args
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "moe_metal_tx_bf16",
     sizes = [self.shape.rows, self.shape.n, self.shape.k, self.shape.count],
     work = self.shape.rows * self.shape.n * self.shape.k,
     guess = GUESS,
-    accepts = tx_accepts,
+    accepts = matches!((input, form.name()), (0 | 2, "f32") | (1, "bf16")),
     emits = crate::f32_only,
     needs = tx_needs(),
     order = Order::PerConfig,
@@ -44,14 +53,6 @@ pub(crate) struct MoeTxShape {
 )]
 struct MetalMoeTx {
     shape: MoeTxShape,
-}
-
-fn tx_accepts(_: &MetalMoeTx, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 | 2 => form.name() == "f32",
-        1 => form.name() == BF16_FORM.name(),
-        _ => false,
-    }
 }
 
 fn tx_needs() -> Needs {
@@ -78,7 +79,6 @@ fn tx_load(k: &MetalMoeTx, _: usize) -> Option<Load> {
         ],
         written: (4 * s.rows * s.n) as f64,
         flight: 1024.0,
-        group_bytes: SMEM as f64,
         ..Load::default()
     };
     load.trip.tensor_flops = (2 * BM * BN * BK / THREADS) as f64;
@@ -90,27 +90,9 @@ fn tx_load(k: &MetalMoeTx, _: usize) -> Option<Load> {
 fn tx_launches(k: &MetalMoeTx, step: &Step) -> Vec<Launch> {
     let s = k.shape;
     let tiles = max_pick_tiles(s.rows, s.count, BM);
-    vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.out(),
-            Arg::count(s.rows),
-            Arg::count(s.n),
-            Arg::count(s.k),
-            Arg::count(s.count),
-            Arg::count(s.stride),
-            Arg::count(s.offset),
-            Arg::count(s.repeat),
-            Arg::count(s.first),
-        ],
-        shape: Shape::Grid {
-            across: s.n.div_ceil(BN),
-            down: tiles,
-            threads: THREADS,
-        },
-    }]
+    let shape = Shape::grid((s.n.div_ceil(BN), tiles), THREADS);
+    let args = s.args(step);
+    vec![Launch { args, shape }]
 }
 
 /// Grouped `MetalPickGroup` + Metal 4 `matmul2d` drafts for BF16 MoE prefill.
@@ -125,17 +107,9 @@ pub(crate) fn tensor_way(s: MoeTxShape, reads: &[Read]) -> Vec<Draft> {
     {
         return Vec::new();
     }
-    let tiles = max_pick_tiles(s.rows, s.count, BM);
-    let meta = 1 + 3 * tiles + s.rows;
-    let group = MetalPickGroup {
-        rows: s.rows,
-        count: s.count,
-        first: s.first,
-        bm: BM,
-    };
     let tx = MetalMoeTx { shape: s };
     vec![
-        Draft::new(group, [reads[2]], meta).choice(1),
+        group_draft(s.rows, s.count, s.first, BM, reads[2]).choice(1),
         Draft::new(tx, [reads[0], reads[1], Read::Draft(0)], s.rows * s.n).choice(1),
     ]
 }

@@ -10,17 +10,19 @@ use crate::{
     VisualPrompt, ends, launch_of,
 };
 use std::collections::VecDeque;
-use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
+use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, Live, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
+mod live;
 mod marks;
 #[cfg(test)]
 mod marks_test;
 mod runtime;
 mod warm;
 
+pub use live::LiveId;
 pub use runtime::Hold;
 pub(crate) use runtime::ring_chunk;
 
@@ -56,6 +58,8 @@ pub struct Seq {
     sampler: Sampler,
     /// Prompt boundaries to save, last first.
     marks: Vec<usize>,
+    /// The live sequence this answer extends.
+    live: Option<LiveId>,
 }
 
 impl Seq {
@@ -224,13 +228,6 @@ impl Engine {
     pub fn exact_tail_reusable(&self) -> bool {
         self.stateful
     }
-
-    /// Seeds `slot`'s PLE token history with an adopted `prefix`.
-    pub fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
-        if let Some(p) = &mut self.ple {
-            p.seed(slot, prefix);
-        }
-    }
 }
 
 /// Answers a batch gave up when its engine closed.
@@ -240,14 +237,6 @@ pub struct Parked {
     paused: VecDeque<Seq>,
     profile: Option<ParkedProfile>,
     load: LoadGauge,
-}
-
-impl Drop for Parked {
-    fn drop(&mut self) {
-        if let Some(mut profile) = self.profile.take() {
-            profile.flush();
-        }
-    }
 }
 
 /// Many answers over one engine, a step at a time.
@@ -273,6 +262,8 @@ pub struct Batch<'a> {
     marks: Option<marks::Marks>,
     /// Coalesced prefix cut targets per slot, ascending.
     coalesce_cuts: CoalesceCuts,
+    /// Live sequences by slot.
+    live: Vec<Option<Live>>,
     load: LoadGauge,
 }
 
@@ -390,7 +381,8 @@ impl Engine {
 
 impl<'a> Batch<'a> {
     pub fn new(engine: &'a mut Engine, policy: Box<dyn Policy>) -> Self {
-        let free = (0..engine.slots as u32).rev().collect();
+        let slots = engine.slots;
+        let free = (0..slots as u32).rev().collect();
         let shared = engine.lanes.as_ref().is_some_and(Lanes::shared)
             || engine.min_pool_pages() < engine.max_pool_pages();
         if let Some(lanes) = &mut engine.lanes {
@@ -412,6 +404,7 @@ impl<'a> Batch<'a> {
             closed: false,
             marks: None,
             coalesce_cuts: cuts,
+            live: (0..slots).map(|_| None).collect(),
             load: LoadGauge::default(),
         };
         if shared {
@@ -434,6 +427,9 @@ impl<'a> Batch<'a> {
 
     /// Pauses every answer. Gives them up with the queue.
     pub fn park(mut self) -> Result<Parked, Error> {
+        if self.live.iter().any(Option::is_some) {
+            return Err(Error::Live("live sequences stay in their batch"));
+        }
         let profile = self.engine.park_profile()?;
         while let Some(seq) = self.active.pop() {
             self.pause(seq);
@@ -465,6 +461,10 @@ impl<'a> Batch<'a> {
 
     fn init_kept(&mut self) {
         let (slots, context) = (self.engine.slots, self.engine.context);
+        let context = self
+            .engine
+            .bounded_c_max()
+            .map_or(context, |c| c.min(context));
         let kept = match &self.engine.lanes {
             Some(lanes) => Kept::paged(slots, context, lanes.pages(), lanes.page),
             None => Kept::new(slots, context),
@@ -521,7 +521,7 @@ impl<'a> Batch<'a> {
         if !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep)) {
             return;
         }
-        if self.engine.resize_kv_pool(min).is_ok()
+        if self.engine.sync_kv_pool(min).is_ok_and(|got| got == min)
             && let Some(kept) = &mut self.kept
         {
             kept.shrink(min);
@@ -533,6 +533,7 @@ impl<'a> Batch<'a> {
         let (exact, st) = (self.exact_reuse(), self.engine.stateful());
         let on = !self.waiting.is_empty()
             && self.engine.rank().is_none()
+            && self.engine.bounded_plan().is_none()
             && (exact || (!st && self.reuse_exact));
         for pregrow in [true, false] {
             let mut ls = Vec::new();
@@ -577,6 +578,7 @@ impl<'a> Batch<'a> {
             if skip > 0 {
                 self.engine.seed_ple(ad.slot, &tokens[..skip]);
             }
+            self.engine.rewind_bounded(ad.slot, skip);
             Ok(skip)
         })();
         if res.is_err() {
@@ -654,6 +656,7 @@ impl<'a> Batch<'a> {
                 edits: Vec::new(),
                 sampler,
                 marks,
+                live: None,
             };
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
@@ -717,17 +720,15 @@ impl<'a> Batch<'a> {
 
     /// Gives each fed slot the pages its rows need.
     fn page(&mut self, rows: &[Row]) -> Result<(), Error> {
-        loop {
-            let res = {
-                let Some(kept) = &mut self.kept else {
-                    return Ok(());
-                };
-                self.engine.grow_kept(kept, rows)
-            };
-            match res {
-                Ok(()) => return Ok(()),
+        if self.kept.is_none() || self.engine.lanes.is_none() {
+            return Ok(());
+        }
+        let rows = self.frame_rows(rows);
+        while let Some(kept) = &mut self.kept {
+            match self.engine.grow_kept(kept, &rows) {
+                Ok(()) => break,
                 Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
-                    let cur = self.kept.as_ref().map_or(0, Kept::pool_pages);
+                    let cur = kept.pool_pages();
                     let max = self.engine.max_pool_pages();
                     let target = (cur * self.grow_percent() / 100).max(cur + extra).min(max);
                     if cur >= max || !self.grow_kv_pool(target)? {
@@ -737,6 +738,7 @@ impl<'a> Batch<'a> {
                 Err(e) => return Err(e),
             }
         }
+        Ok(())
     }
 
     fn finish(&mut self, i: usize) {
@@ -749,8 +751,7 @@ impl<'a> Batch<'a> {
         if self.active.len() <= 1 {
             return false;
         }
-        let victim = self.policy.victim(&self.active);
-        let Some(at) = victim.filter(|at| *at < self.active.len()) else {
+        let Some(at) = self.paused_victim() else {
             return false;
         };
         let seq = self.active.remove(at);
@@ -778,6 +779,9 @@ impl<'a> Batch<'a> {
 
     /// Frees an answer's slot, or keeps its rows.
     fn retire(&mut self, seq: Seq) {
+        if seq.live.is_some() {
+            return self.live_back(seq);
+        }
         let written = seq.history.len();
         self.release_slot(
             seq.slot,
@@ -793,6 +797,11 @@ impl<'a> Batch<'a> {
         let w = self.waiting.len() + self.paused.len();
         self.load
             .set((self.active.len() + self.reading.len(), w), 0);
+    }
+
+    /// Starts or flushes dynamic profiling on the engine.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        self.engine.settle()
     }
 
     /// One step of the policy's rows. False when nothing ran.
@@ -876,7 +885,7 @@ impl<'a> Batch<'a> {
             .all(|&(at, keep)| !keep || self.engine.edits_fit(self.active[at].edits.len()));
         // Every pick is dropped, so skip the head.
         if owners.iter().all(|&(_, keep)| !keep) {
-            if self.engine.has_ple() && owners.len() == 1 && self.active.len() == 1 {
+            if self.engine.has_ple() && owners.len() == 1 {
                 let seq = &self.active[owners[0].0];
                 let fed_now = rows.len();
                 let rem = self.cut_limit_at(seq, seq.fed + fed_now);
@@ -955,7 +964,8 @@ impl<'a> Batch<'a> {
         };
         self.launched(&owners, rows.len());
         // Advance every slot before optional checkpoint saves.
-        let (mut done, mut save) = (Vec::new(), Vec::new());
+        let (mut done, mut save, mut warm) = (Vec::new(), Vec::new(), Vec::new());
+        let has_ple = self.engine.has_ple();
         for (i, seq) in self.active.iter_mut().enumerate() {
             let n = rows.iter().filter(|r| r.slot == seq.slot).count();
             let Some(k) = ends.iter().position(|e| rows[*e as usize].slot == seq.slot) else {
@@ -967,8 +977,14 @@ impl<'a> Batch<'a> {
                 (seq.sink)(Event::Done(reason));
                 done.push(i);
             } else {
+                if has_ple && !seq.prefilling() {
+                    warm.extend(seq.row(0));
+                }
                 save.push((i, at_prefill));
             }
+        }
+        if !warm.is_empty() {
+            self.engine.warm_ple(warm);
         }
         let mut err = None;
         for (i, at_prefill) in save {
@@ -979,15 +995,5 @@ impl<'a> Batch<'a> {
             self.finish(i);
         }
         err.map_or(Ok(true), Err)
-    }
-
-    /// Uploads one weight into the underlying engine.
-    pub fn load_weight(&mut self, at: u32, w: &crate::Weight) -> Result<(), Error> {
-        self.engine.load_weight(at, w)
-    }
-
-    /// Waits for every rank to be ready before stepping.
-    pub fn ready(&mut self) -> Result<(), Error> {
-        self.engine.ready()
     }
 }

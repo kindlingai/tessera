@@ -129,10 +129,13 @@ struct FlashKept {
     u32 mask;
     const u32* table;
 
-    TESSERA_FN u32 row(u32 slot, u32 pos) const {
-        if (mode == 0u) return slot * param + pos;
-        if (mode == 1u) return slot * param + (pos % param);
-        return (table[u64(slot) * param + (pos >> shift)] << shift) | (pos & mask);
+    TESSERA_FN u64 row(u32 slot, u32 pos, bool& is_host) const {
+        is_host = false;
+        if (mode == 0u) return u64(slot) * param + pos;
+        if (mode == 1u) return u64(slot) * param + (pos % param);
+        u32 entry = table[u64(slot) * param + (pos >> shift)];
+        is_host = (entry >> 30u) != 0u;
+        return (u64(entry & 0x3fffffffu) << shift) | u64(pos & mask);
     }
 };
 
@@ -177,8 +180,8 @@ TESSERA_FN uint4 flash_load8_f16(const u8* buf, u64 off) {
 // Stages one KV tile as f16 K or swizzled V^T.
 template <u32 D, u32 BK, u32 THREADS, u32 KV_FMT, bool IS_V>
 TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK], const u8* buf,
-                            const FlashKept& kept, u32 slot, u32 hkv, u32 kv_heads, u32 k0,
-                            u32 kv_end, u32 tid) {
+                            const u8* host_buf, const FlashKept& kept, u32 slot, u32 hkv,
+                            u32 kv_heads, u32 k0, u32 kv_end, u32 tid) {
     u32 kt = (k0 < kv_end) ? ((kv_end - k0 < BK) ? (kv_end - k0) : BK) : 0u;
 #if defined(__GFX12__)
     if constexpr (D == 256u && THREADS == 128u && (KV_FMT == 1u || KV_FMT == 2u)) {
@@ -191,8 +194,9 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
             u32 kr = r0 + warp;
             uint4 p = make_uint4(0u, 0u, 0u, 0u);
             if (kr < kt) {
-                u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * 256ull + kc;
-                p = flash_load8_f16<KV_FMT>(buf, off);
+                bool is_host = false;
+                u64 off = (kept.row(slot, k0 + kr, is_host) * kv_heads + hkv) * 256ull + kc;
+                p = flash_load8_f16<KV_FMT>(is_host ? host_buf : buf, off);
             }
             if constexpr (IS_V) {
                 flash_store_vt<D, BK>(s_vt, kr, kc, p.x, p.y);
@@ -212,8 +216,9 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
         u32 kc = (idx % VECS) * 4u;
         uint2 p = make_uint2(0u, 0u);
         if (kr < kt) {
-            u64 off = (u64(kept.row(slot, k0 + kr)) * kv_heads + hkv) * u64(D) + kc;
-            p = flash_load4_f16<KV_FMT>(buf, off);
+            bool is_host = false;
+            u64 off = (kept.row(slot, k0 + kr, is_host) * kv_heads + hkv) * u64(D) + kc;
+            p = flash_load4_f16<KV_FMT>(is_host ? host_buf : buf, off);
         }
         if constexpr (IS_V) {
             flash_store_vt<D, BK>(s_vt, kr, kc, p.x, p.y);
@@ -340,6 +345,23 @@ TESSERA_FN void flash_rel_bias(float (&rb)[16u][W], flash_f32x8 sc[NT_K], const 
         #pragma unroll
         for (u32 e = 0u; e < 8u; e++) sc[nt][e] = rb[col16][nt * 16u + prim::wmma_row(half, e)];
     }
+}
+
+// Adds per-slot KV logit bias to active WMMA scores.
+template <u32 NT_K>
+TESSERA_FN void flash_add_slot_bias(flash_f32x8 sc[NT_K], const float* slot_bias, u32 bias_stride,
+                                    u32 slot, u32 hkv, u32 kv_heads, u32 k0, u32 k_end, u32 half) {
+#if defined(ROCM_SLOT_BIAS)
+    if (bias_stride == 0u) return;
+    const float* bp = slot_bias + ((u64(slot) * u64(bias_stride) + u64(k0)) * u64(kv_heads) + u64(hkv));
+    u32 rem = (k0 < k_end) ? (k_end - k0) : 0u;
+    #pragma unroll
+    for (u32 nt = 0u; nt < NT_K; nt++) {
+        #pragma unroll
+        for (u32 e = 0u; e < 8u; e++) { u32 off = nt * 16u + prim::wmma_row(half, e); if (off < rem) sc[nt][e] += bp[off * kv_heads] * FLASH_LOG2E; }
+        asm volatile("" ::: "memory");
+    }
+#endif
 }
 
 // Floors scores outside the row window or past `k_end`.

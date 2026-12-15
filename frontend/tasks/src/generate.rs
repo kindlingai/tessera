@@ -1,8 +1,8 @@
 //! Generation through the engine thread's queue.
 
 use crate::api::{
-    AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, Params, Refused,
-    Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob,
+    AudioCodec, Chat, Diarization, Diarize, DiarizeRequest, Finish, Generator, LiveSequence,
+    Params, Refused, Score, Sink, Step, StepLogprob, Tokens, ToolChoice, TopLogprob, image_slots,
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
@@ -10,21 +10,29 @@ use crate::loopguard::{Action, Ask, LoopGuard, Spec};
 use crate::scopes;
 use crate::vision::tower::VisionTower;
 use crate::{Error, Spool, Stops};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_chat::{
-    EDGE_MARK, Message, MessagePart, PLAIN_MARK, RenderOptions, ResponseParser, Template,
-};
+use tessera_chat::{EDGE_MARK, Message, PLAIN_MARK, RenderOptions, ResponseParser, Template};
 use tessera_engine::{
     Event, PhaseState, Read, Reason, Request, SpecStats, Stacked, ThinkLimit, ThinkPhase, TokenSeq,
     VisualPrompt,
 };
 use tessera_tokenize::hf::Hf;
 
+mod live;
+
+/// Work for the engine thread's batch, run between steps.
+pub type Command = Box<dyn FnOnce(&mut tessera_engine::Batch<'_>) + Send>;
+
 /// A queued request, its sink, and its waiting guard.
 pub struct Job {
     pub request: Request,
     pub sink: tessera_engine::Sink,
+    /// Run this instead of submitting the request.
+    pub live: Option<Command>,
+    /// Runs device compute and yields to priority gates.
+    pub live_compute: bool,
     _queued: tessera_engine::metrics::QueuedGuard,
 }
 
@@ -34,7 +42,18 @@ impl Job {
         Self {
             request,
             sink,
+            live: None,
+            live_compute: false,
             _queued: tessera_engine::metrics::QueuedGuard::enter(),
+        }
+    }
+
+    /// Queues a command for the engine thread's batch.
+    pub fn command(run: Command, compute: bool) -> Self {
+        Self {
+            live: Some(run),
+            live_compute: compute,
+            ..Self::new(Request::default(), Box::new(|_| false))
         }
     }
 
@@ -80,6 +99,23 @@ impl Generate {
             return Err("the chat template changes message data, so marks cannot apply".into());
         }
         self.tokenizer.read_marks(PLAIN_MARK, EDGE_MARK)
+    }
+
+    /// The template and messages, calls inlined when it lacks them.
+    fn active<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> Result<(&'a Template, Cow<'a, [Message]>), Error> {
+        let template = (self.template.as_ref()).ok_or("the model has no chat template")?;
+        if messages.is_empty() {
+            return Err("no messages".into());
+        }
+        match &self.response {
+            Some(parser) if !template.mentions("tool_calls") => {
+                Ok((template, Cow::Owned(parser.inline_calls(messages))))
+            }
+            _ => Ok((template, Cow::Borrowed(messages))),
+        }
     }
 }
 
@@ -128,19 +164,8 @@ impl Chat for Generate {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, Error> {
-        let template = self
-            .template
-            .as_ref()
-            .ok_or("the model has no chat template")?;
-        if messages.is_empty() {
-            return Err("no messages".into());
-        }
-        if let Some(parser) = &self.response
-            && !template.mentions("tool_calls")
-        {
-            return Ok(template.render_options(&parser.inline_calls(messages), options)?);
-        }
-        Ok(template.render_options(messages, options)?)
+        let (template, active) = self.active(messages)?;
+        Ok(template.render_options(&active, options)?)
     }
 
     fn render_multimodal(
@@ -148,33 +173,12 @@ impl Chat for Generate {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<(String, Vec<usize>), Error> {
-        let template = self
-            .template
-            .as_ref()
-            .ok_or("the model has no chat template")?;
-        if messages.is_empty() {
-            return Err("no messages".into());
-        }
-        let inlined;
-        let active = if let Some(parser) = &self.response
-            && !template.mentions("tool_calls")
-        {
-            inlined = parser.inline_calls(messages);
-            inlined.as_slice()
-        } else {
-            messages
-        };
+        let (template, active) = self.active(messages)?;
         if let Some((mark, wrapped)) = self.vision.as_deref().and_then(VisionTower::image_marks) {
-            return Ok(template.render_multimodal(active, options, mark, wrapped)?);
+            return Ok(template.render_multimodal(&active, options, mark, wrapped)?);
         }
-        let prompt = template.render_options(active, options)?;
-        let count = active
-            .iter()
-            .filter_map(|m| m.parts.as_deref())
-            .flatten()
-            .filter(|p| matches!(p, MessagePart::ImageUrl {}))
-            .count();
-        Ok((prompt, (0..count).collect()))
+        let prompt = template.render_options(&active, options)?;
+        Ok((prompt, image_slots(&active)))
     }
 
     fn response(&self) -> Option<&ResponseParser> {
@@ -199,17 +203,15 @@ pub struct Queued {
     pub jobs: Mutex<mpsc::Sender<Job>>,
     /// Called after each job enters the queue.
     pub sent: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Speech lead when live commands are enabled.
+    pub live: Option<u64>,
+    pub speech_start: Option<Box<dyn Fn() -> Box<dyn Send> + Send + Sync>>,
 }
 
 impl Queued {
-    fn send(&self, job: Job) -> Result<(), Error> {
+    fn line(&self) -> Result<live::Line, Error> {
         let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?;
-        jobs.send(job).map_err(|_| "the engine stopped")?;
-        drop(jobs);
-        if let Some(sent) = &self.sent {
-            sent();
-        }
-        Ok(())
+        Ok(live::Line::new(jobs.clone(), self.sent.clone()))
     }
 }
 
@@ -266,12 +268,9 @@ impl Generator for Queued {
         prompt: Vec<u32>,
         pcm_16k: &[f32],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
-        let aud = self
-            .generate
-            .audio
-            .as_ref()
-            .ok_or("this model has no audio encoder")?;
-        aud.encode(prompt, pcm_16k)
+        let aud = self.generate.audio.as_ref();
+        aud.ok_or("this model has no audio encoder")?
+            .encode(prompt, pcm_16k)
     }
 
     fn prepare_visual(
@@ -279,12 +278,9 @@ impl Generator for Queued {
         prompt: Vec<u32>,
         images: &[Vec<u8>],
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
-        let vis = self
-            .generate
-            .vision
-            .as_ref()
-            .ok_or("this model has no vision tower")?;
-        vis.encode(prompt, images)
+        let vis = self.generate.vision.as_ref();
+        vis.ok_or("this model has no vision tower")?
+            .encode(prompt, images)
     }
 
     fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error> {
@@ -300,23 +296,25 @@ impl Generator for Queued {
     ) -> Result<(), Error> {
         let watch = self.watch(&prompt, &visual, &params)?;
         let request = self.generate.request(prompt, &[], visual, &params, 0)?;
-        let answer = Answer {
-            generate: self.generate.clone(),
-            sink,
-            raw: params.raw,
-            spool: Spool::default(),
-            stops: Stops::new(params.stop),
-            tokens: 0,
-            cached: 0,
-            resumed: false,
-            ended: false,
-            spec: SpecStats::default(),
-            pending_lp: None,
-            buffered_lps: VecDeque::new(),
-            max_tokens: params.max_tokens,
-            watch,
-        };
-        self.send(Job::new(request, answer.into_sink()))
+        let answer = Answer::new(self.generate.clone(), params, sink, watch);
+        let job = Job::new(request, answer.into_sink());
+        self.line()?.send(job)
+    }
+
+    fn speech_priority(&self) -> Option<Box<dyn Send>> {
+        self.speech_start.as_ref().map(|start| start())
+    }
+
+    fn speech_lead_ms(&self) -> u64 {
+        self.live.unwrap_or_default()
+    }
+
+    fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
+        if self.live.is_none() {
+            return Ok(None);
+        }
+        let seq = live::Live::open(self.line()?, self.generate.clone())?;
+        Ok(Some(Box::new(seq)))
     }
 }
 
@@ -468,7 +466,7 @@ impl Queued {
             inside: params.starts_thinking,
         };
         let phase_state = phase.start();
-        let jobs = self.jobs.lock().map_err(|_| "the engine stopped")?;
+        let line = self.line()?;
         Ok(Some(Box::new(Watch {
             guard: LoopGuard::new(spec, phrase, ids),
             prompt: prompt.to_vec(),
@@ -479,8 +477,7 @@ impl Queued {
             phase_state,
             closed: false,
             limit,
-            queue: jobs.clone(),
-            sent: self.sent.clone(),
+            line,
             cut: false,
         })))
     }
@@ -519,8 +516,7 @@ struct Watch {
     closed: bool,
     /// The request's thinking budget, over the whole answer.
     limit: Option<ThinkLimit>,
-    queue: mpsc::Sender<Job>,
-    sent: Option<Arc<dyn Fn() + Send + Sync>>,
+    line: live::Line,
     /// The run ended to resume after the guard's tokens.
     cut: bool,
 }
@@ -607,6 +603,25 @@ struct Answer {
 }
 
 impl Answer {
+    fn new(generate: Arc<Generate>, params: Params, sink: Sink, watch: Option<Box<Watch>>) -> Self {
+        Self {
+            generate,
+            sink,
+            raw: params.raw,
+            spool: Spool::default(),
+            stops: Stops::new(params.stop),
+            tokens: 0,
+            cached: 0,
+            resumed: false,
+            ended: false,
+            spec: SpecStats::default(),
+            pending_lp: None,
+            buffered_lps: VecDeque::new(),
+            max_tokens: params.max_tokens,
+            watch,
+        }
+    }
+
     /// The engine sink for this answer's next run.
     fn into_sink(self) -> tessera_engine::Sink {
         let mut slot = Some(self);
@@ -637,7 +652,7 @@ impl Answer {
         let request = self
             .generate
             .request(prompt, &w.reply, visual, &w.params, self.tokens);
-        let (queue, sent) = (w.queue.clone(), w.sent.clone());
+        let line = w.line.clone();
         self.watch = (!w.guard.spent()).then_some(w);
         let request = match request {
             Ok(request) => request,
@@ -647,11 +662,8 @@ impl Answer {
                 return;
             }
         };
-        if queue.send(Job::new(request, self.into_sink())).is_ok()
-            && let Some(sent) = sent
-        {
-            sent();
-        }
+        // The engine already stopped when the send fails.
+        let _ = line.send(Job::new(request, self.into_sink()));
     }
 
     fn event(&mut self, event: Event) -> bool {
@@ -815,30 +827,19 @@ impl Answer {
         false
     }
 
+    /// Sends speculative totals, then the terminal `Done` step.
     fn finish(&mut self, text: String, finish: Finish) {
         let (tokens, cached) = (self.tokens, self.cached);
-        send_done(&mut self.sink, &mut self.spec, text, finish, tokens, cached);
+        if self.spec.steps > 0 {
+            let _ = (self.sink)(Step::Spec(std::mem::take(&mut self.spec)));
+        }
+        let _ = (self.sink)(Step::Done {
+            text,
+            finish,
+            tokens,
+            cached,
+        });
     }
-}
-
-/// Emits speculative totals, then the terminal `Done` step.
-fn send_done(
-    sink: &mut Sink,
-    spec: &mut SpecStats,
-    text: String,
-    finish: Finish,
-    tokens: usize,
-    cached: usize,
-) {
-    if spec.steps > 0 {
-        let _ = sink(Step::Spec(std::mem::take(spec)));
-    }
-    let _ = sink(Step::Done {
-        text,
-        finish,
-        tokens,
-        cached,
-    });
 }
 
 impl Score for Queued {
@@ -849,7 +850,8 @@ impl Score for Queued {
             ..Request::default()
         };
         let (sink, taken) = mpsc::channel();
-        self.send(Job::new(request, Box::new(move |e| sink.send(e).is_ok())))?;
+        let job = Job::new(request, Box::new(move |e| sink.send(e).is_ok()));
+        self.line()?.send(job)?;
         for event in taken {
             match event {
                 Event::Scores(scores) => return Ok(scores),

@@ -302,6 +302,7 @@ codes!(
         EPI_TANH = 12,
         EPI_ROW_SCALE_ADD = 13,
         EPI_RELU2 = 14,
+        EPI_BIAS_SILU = 15,
     }
 );
 
@@ -313,6 +314,8 @@ numbers!(
         EPI_ROT_OUT: u32 = 32,
         /// Two bits that pick a pre-rotated input slot.
         EPI_SLOT_SHIFT: u32 = 6,
+        /// Multiplies output by per-column `bias2` before residual add.
+        EPI_COL_SCALE: u32 = 256,
     }
 );
 

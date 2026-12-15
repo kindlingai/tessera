@@ -1,7 +1,7 @@
 //! Native CUDA and ROCm ragged prefill attention.
 
 use crate::decode::{
-    RaggedMeta, decode_row_cap, decode_target, parse_ragged_with, rocm_bk, sunk_args,
+    RaggedMeta, decode_row_cap, decode_target, parse_ragged_all, rocm_bk, sunk_args,
 };
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
@@ -37,7 +37,7 @@ tessera_registry::knob_table! {
 
 tessera_device::device_module!(
     pub cuda_sunk_source,
-    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL)
+    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL, crate::LOCAL)
 );
 tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL));
 
@@ -61,20 +61,20 @@ fn sunk_entry(
     let io = x_bf16 || y_bf16;
     if !cuda {
         return match (has_rel, io) {
-            (false, false) => dec_table!("rocm_flash_sunk", "", width, kv_form),
-            (true, false) => dec_table!("rocm_flash_sunk", "_rel", width, kv_form),
+            (false, false) => dec_table!("rocm_flash_sunk_v2", "", width, kv_form),
+            (true, false) => dec_table!("rocm_flash_sunk_v2", "_rel", width, kv_form),
             (_, true) => None,
         };
     }
     match (width, kv_form, fp8_mma, io) {
-        (64, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_64_bf16", x_bf16, y_bf16),
-        (128, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_128_bf16", x_bf16, y_bf16),
-        (256, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_256_bf16", x_bf16, y_bf16),
-        (128, "fp8", _, _) => xy_entry!(suffix "cuda_flash_sunk_128_fp8", x_bf16, y_bf16),
-        (256, "fp8", true, _) => xy_entry!(suffix "cuda_flash_sunk_256_fp8", x_bf16, y_bf16),
-        (256, "fp8", false, false) => Some("cuda_flash_sunk_256_fp8_bf16"),
+        (64, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_64_bf16", x_bf16, y_bf16),
+        (128, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_bf16", x_bf16, y_bf16),
+        (256, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_bf16", x_bf16, y_bf16),
+        (128, "fp8", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_fp8", x_bf16, y_bf16),
+        (256, "fp8", true, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_fp8", x_bf16, y_bf16),
+        (256, "fp8", false, false) => Some("cuda_flash_sunk_v2_256_fp8_bf16"),
         (_, "int4_g32", _, _) | (_, _, _, true) => None,
-        _ => dec_table!("cuda_flash_sunk", "", width, kv_form),
+        _ => dec_table!("cuda_flash_sunk_v2", "", width, kv_form),
     }
 }
 
@@ -115,7 +115,7 @@ impl SunkSpec {
                 0
             };
             let bf16_total =
-                2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 4;
+                2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 13;
             let fp8_bk = cuda_bk(self.m.width, true);
             let fp8_q_sk = if self.m.width >= 256 {
                 1
@@ -127,7 +127,7 @@ impl SunkSpec {
                 + WARPS * 32 * 16
                 + BQ * 4
                 + (BQ + fp8_bk) * 16 * 2
-                + fp8_bk * 4;
+                + fp8_bk * 13;
             let body = if self.m.width >= 256 {
                 if self.fp8_mma { fp8_total } else { bf16_total }
             } else if self.m.kv_form.name() == "fp8" {
@@ -167,8 +167,16 @@ impl SunkSpec {
             let defs = self.min_blocks.map(|mb| (name, mb));
             cuda_sunk_source_with(self.entry, defs)
         } else {
-            let defs = self.min_blocks.map(|w| ("ROCM_SUNK_WAVES", w));
-            Source::rocm(cuda_prefixed(rocm_sunk_source(), defs), self.entry)
+            let bias_def = self
+                .m
+                .bias_stride
+                .is_some()
+                .then_some(("ROCM_SLOT_BIAS", 1));
+            let defs = [self.min_blocks.map(|w| ("ROCM_SUNK_WAVES", w)), bias_def];
+            Source::rocm(
+                cuda_prefixed(rocm_sunk_source(), defs.into_iter().flatten()),
+                self.entry,
+            )
         }
     }
 }
@@ -208,6 +216,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
             self.0.m.rdna4,
             self.0.extra(),
             self.0.min_blocks,
+            self.0.m.bias_stride.is_some(),
         ),
     )),
 )]
@@ -266,6 +275,7 @@ fn pf_load(k: &FlashSunk, len: usize) -> Option<Load> {
 fn pf_launches(k: &FlashSunk, step: &Step) -> Vec<Launch> {
     let m = &k.0.m;
     let mut args = sunk_args(m, step, None, m.sink_mode);
+    args.extend([step.read(8), m.bias_stride.map_or(Arg::count(0), Arg::size)]);
     if k.0.cuda {
         args.push(Arg::count(k.0.extra()));
     }
@@ -297,7 +307,7 @@ pub fn qsa_dense_ok(tree: &Tree, at: T, m: &RaggedMeta, reads: &[T; 8]) -> bool 
     let Term::Op(Op::Attend(a)) = &tree.node(at).term else {
         return false;
     };
-    if a.tree || !matches!(a.mask, Mask::Causal | Mask::Back(_)) {
+    if a.tree || a.slot_bias || !matches!(a.mask, Mask::Causal | Mask::Back(_)) {
         return false;
     }
     let qsa_node = tree.node(reads[6]);
@@ -334,7 +344,7 @@ fn check_sunk_for(
     fallback: bool,
 ) -> Option<Result<Vec<Draft>, String>> {
     let allow_bf16 = cuda && !fallback;
-    let (m, reads) = match parse_ragged_with(tree, at, allow_bf16, !cuda)? {
+    let (m, reads) = match parse_ragged_all(tree, at, allow_bf16, !cuda, true)? {
         Ok(ok) => ok,
         Err(e) => return Some(Err(e)),
     };
@@ -343,7 +353,8 @@ fn check_sunk_for(
         return None;
     }
     let fp8_mma = allow_bf16 && wide_fp8;
-    if m.picks > 0 && !qsa_dense_ok(tree, at, &m, &reads) {
+    let [r0, r1, r2, r3, r4, r5, r6, r7, _] = reads;
+    if m.picks > 0 && !qsa_dense_ok(tree, at, &m, &[r0, r1, r2, r3, r4, r5, r6, r7]) {
         return None;
     }
     let bf16_compute = tree.compute_at(at) == Compute::Bf16;

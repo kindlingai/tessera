@@ -1,6 +1,6 @@
 use crate::hub::{
-    Files, Get, exlr8_files, has_weights, header_only, part_of, read_manifest, refused, safe_path,
-    small_spans, sole_manifest, wanted,
+    Files, Get, choose, components, exlr8_files, has_weights, header_only, part_of, read_manifest,
+    refused, safe_path, small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
@@ -34,6 +34,30 @@ fn diffusers_folders() {
     names.extend(owned(&drop));
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
     assert_eq!(wanted(&names, Some(&folders)), keep);
+
+    let manifests = owned(&[
+        "model_index.json",
+        "transformer/manifests/exlr8-manifest-k3.safetensors",
+        "transformer/manifests/exlr8-manifest-k4.safetensors",
+        "transformer/manifests/exlr8-manifest-k4.json",
+        "vae/diffusion_pytorch_model.safetensors",
+    ]);
+    let picked = choose(
+        &manifests,
+        None,
+        Some("k4"),
+        &Manifest::default(),
+        (Some(&folders), false),
+    );
+    assert_eq!(
+        picked,
+        [
+            "model_index.json",
+            "transformer/manifests/exlr8-manifest-k4.safetensors",
+            "transformer/manifests/exlr8-manifest-k4.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ]
+    );
 }
 
 #[test]
@@ -59,10 +83,17 @@ fn plain_repo() {
     );
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
     assert_eq!(wanted(&pt_only, None), ["config.json", "model.pt"]);
+    let multi_pt = owned(&["config.json", "yolo26n.pt", "yolo26m.pt", "sub/other.json"]);
+    assert_eq!(
+        wanted_file(&multi_pt, "yolo26n.pt").unwrap(),
+        ["config.json", "yolo26n.pt"]
+    );
+    assert!(wanted_file(&multi_pt, "missing.pt").is_err());
     assert!(has_weights(&["config.json", "model.pt"]));
     assert!(!has_weights(&["config.json", "README.md"]));
     assert!(safe_path("vae/config.json"));
-    for bad in ["../x.json", "a/../b.json", "/etc/x.json", "a\\b.json"] {
+    let bads = ". ./x.json a//b.json foo/ ../x.json a/../b.json /etc/x.json a\\b.json C:x.json";
+    for bad in bads.split(' ').chain(["", "a\0b.json"]) {
         assert!(!safe_path(bad), "{bad}");
     }
 }
@@ -75,6 +106,8 @@ fn exlr8_one_width() {
         "tokenizer-compat/chat_template.jinja",
         "tokenizer-compat/extra.json",
         "tokenizer-compat/extra.jinja",
+        "codec/exlr8-codec.safetensors",
+        "codec/other.safetensors",
         "dense/exlr8-dense-000.safetensors",
         "dense/exlr8-extra-audio.safetensors",
         "dense/exlr8-extra-vision.safetensors",
@@ -98,13 +131,15 @@ fn exlr8_one_width() {
     ]);
     let at = |k| exlr8_files(&names, k, None, &Manifest::default()).join(" ");
     let head = "config.json tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja \
-                dense/exlr8-dense-000.safetensors \
+                codec/exlr8-codec.safetensors dense/exlr8-dense-000.safetensors \
                 dense/exlr8-extra-audio.safetensors dense/exlr8-extra-vision.safetensors \
                 dense/exlr8-vocab.safetensors \
                 manifests/exlr8-manifest-bit309.json engram/exlr8-engram-L001.bin \
                 engram/exlr8-engram-L001.json ple/exlr8-ple-L001.bin ple/exlr8-ple-L001.json \
                 drafter/dflash.q4_0.pack drafter/config.json drafter/dflash2-melded.safetensors";
     let experts = "experts/exlr8-layer-001";
+    let kept = choose(&names, None, None, &Manifest::default(), (None, false));
+    assert!(kept.contains(&"config.json") && !kept.iter().any(|n| n.starts_with("drafter/")));
     assert_eq!(
         at(4),
         format!("{head} {experts}.index.safetensors {experts}.k4.safetensors")
@@ -123,7 +158,8 @@ fn exlr8_manifest_widths() {
         "layers": {
             "3": { "gate": [2, 2], "up": 2, "down": 2, "shared": { "gate": 4, "up": 4, "down": 4 } },
             "23": { "gate": 3, "up": 3, "down": 3, "shared": { "gate": 4, "up": 4, "down": 4 } },
-            "78": { "gate": 3, "up": 3, "down": 3 }
+            "78": { "gate": 3, "up": 3, "down": 3 },
+            "79": { "gate": 2.5, "up": 2.5, "down": 2.5, "shared": { "gate": 4, "up": 4, "down": 4 } }
         }
     }"#;
     let widths = Manifest::parse(manifest).unwrap();
@@ -141,6 +177,10 @@ fn exlr8_manifest_widths() {
         "experts/exlr8-layer-023.k4.safetensors",
         "experts/exlr8-layer-078.index.safetensors",
         "experts/exlr8-layer-078.k3.safetensors",
+        "experts/exlr8-layer-079.index.safetensors",
+        "experts/exlr8-layer-079.k2p5.safetensors",
+        "experts/exlr8-layer-079.k3.safetensors",
+        "experts/exlr8-layer-079.k4.safetensors",
     ]);
     let got = exlr8_files(&names, 3, Some("mixed"), &widths);
     let want = [
@@ -155,27 +195,9 @@ fn exlr8_manifest_widths() {
         "experts/exlr8-layer-023.k4.safetensors",
         "experts/exlr8-layer-078.index.safetensors",
         "experts/exlr8-layer-078.k3.safetensors",
-    ];
-    assert_eq!(got, want);
-}
-
-#[test]
-fn exlr8_half_bit_manifest() {
-    let text = r#"{"layers": {"3": {"gate": 2.5, "up": 2.5, "down": 2.5,
-        "shared": {"gate": 4, "up": 4, "down": 4}}}}"#;
-    let widths = Manifest::parse(text).unwrap();
-    let names = owned(&[
-        "experts/exlr8-layer-003.index.safetensors",
-        "experts/exlr8-layer-003.k2.safetensors",
-        "experts/exlr8-layer-003.k2p5.safetensors",
-        "experts/exlr8-layer-003.k3.safetensors",
-        "experts/exlr8-layer-003.k4.safetensors",
-    ]);
-    let got = exlr8_files(&names, 3, Some("half"), &widths);
-    let want = [
-        "experts/exlr8-layer-003.index.safetensors",
-        "experts/exlr8-layer-003.k2p5.safetensors",
-        "experts/exlr8-layer-003.k4.safetensors",
+        "experts/exlr8-layer-079.index.safetensors",
+        "experts/exlr8-layer-079.k2p5.safetensors",
+        "experts/exlr8-layer-079.k4.safetensors",
     ];
     assert_eq!(got, want);
 }
@@ -572,5 +594,35 @@ fn check_sparse_ranges() {
     let _ = ureq::get(&url.replace("/shard.safetensors", "/stop")).call();
     srv.join().unwrap();
 
+    // Exclusive dir lock serializes concurrent threads.
+    let active = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let _g = crate::hub::lock_dir(&dir).unwrap().unwrap();
+                assert_eq!(active.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                assert_eq!(active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst), 1);
+            });
+        }
+    });
+
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A modular index keeps each folder in its spec.
+#[test]
+fn modular_folders() {
+    let dir = tessera_testkit::Scratch::new("modular-index");
+    let spec = |folder: &str| serde_json::json!(["transformers", "Model", {"subfolder": folder}]);
+    let index = serde_json::json!({
+        "_class_name": "Pipeline",
+        "text_encoder": spec("text_encoder"),
+        "tokenizer": spec("text_encoder"),
+        "vae": spec("vae"),
+        "prompt_upsampler": spec(""),
+    });
+    std::fs::write(dir.join("modular_model_index.json"), index.to_string()).unwrap();
+    let got = components(&dir.join("modular_model_index.json")).unwrap();
+    assert_eq!(got, ["text_encoder", "text_encoder", "vae"]);
 }

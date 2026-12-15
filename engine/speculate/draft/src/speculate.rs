@@ -1,5 +1,6 @@
 //! DFlash drafter: cached runner, plans and draft reads.
 
+use crate::DraftProbe;
 use crate::launch::{D2tMap, ttt_note_launch, ttt_read_batch};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -317,8 +318,8 @@ pub struct Drafter {
     pub(crate) causal: bool,
     selector_k: Option<usize>,
     pub(crate) has_conf: bool,
-    has_markov: bool,
-    has_logits: bool,
+    pub(crate) has_markov: bool,
+    pub(crate) has_logits: bool,
     pub(crate) last_entry: usize,
     pub(crate) last_wants: Wants,
     pub(crate) ple: PleState,
@@ -354,6 +355,19 @@ impl Drafter {
     /// Returns the name of the backend device running this drafter.
     pub fn device(&self) -> String {
         self.core.runner.device()
+    }
+
+    /// Graph, wants, dimensions and device for offline lowering probes.
+    pub fn probe_parts(&self) -> DraftProbe<'_> {
+        DraftProbe {
+            graph: &self.core.graph,
+            wants: self.draft_wants(),
+            slots: self.core.slots,
+            context: self.core.context,
+            block: self.block,
+            cost: &self.core.device,
+            name: self.core.runner.device(),
+        }
     }
 
     /// Splits one transport into `N` alternating handles.
@@ -751,7 +765,7 @@ impl Drafter {
         }
     }
 
-    fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
+    pub(crate) fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
         self.slot_in(self.last_entry, self.last_wants, outputs, |i, r| {
             r == role && !(self.last_entry == 0 && self.beam.is_beam_out(i))
         })

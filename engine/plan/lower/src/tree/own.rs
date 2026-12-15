@@ -96,6 +96,32 @@ pub(crate) fn split_extents(
     if parts.ranks() <= 1 {
         return Ok(None);
     }
+    /// Narrows fixed axis `a` to the part `part` picks.
+    fn take(
+        extents: &mut [Extent],
+        a: usize,
+        part: impl FnOnce(usize) -> Option<(usize, usize)>,
+    ) -> Option<[usize; 3]> {
+        let whole = extents[a].most();
+        let fixed = extents[a] == Extent::Fixed(whole);
+        let (first, count) = part(whole).filter(|_| fixed)?;
+        extents[a] = Extent::Fixed(count);
+        Some([first, count, whole])
+    }
+    fn share(axis: u32, [first, count, whole]: [usize; 3], extents: &[Extent]) -> Share {
+        let inner = extents[axis as usize + 1..]
+            .iter()
+            .map(Extent::most)
+            .product();
+        Share {
+            axis,
+            first,
+            count,
+            whole,
+            inner,
+            outer_axis: None,
+        }
+    }
     let bad = |ax| {
         Error::from(Size::Split {
             axis: ax,
@@ -103,106 +129,49 @@ pub(crate) fn split_extents(
             parts: parts.clone(),
         })
     };
-    match n.ty.placement {
+    let r = rank as usize;
+    let fits = |&(f, c): &(usize, usize)| u32::try_from(f).is_ok() && u32::try_from(c).is_ok();
+    let outer = |extents: &mut [Extent], tp| {
+        take(extents, 0, |w| parts.group_outer(w, tp, r).filter(fits)).ok_or_else(|| bad(0))
+    };
+    let got = match n.ty.placement {
         Placement::Split { axis, groups } => {
             let a = axis as usize;
-            let whole = extents[a].most();
-            let fixed = extents[a] == Extent::Fixed(whole);
-            let (first, count) = parts
-                .split_part(whole, groups, rank as usize)
-                .filter(|_| fixed)
-                .ok_or_else(|| bad(a))?;
-            extents[a] = Extent::Fixed(count);
-            let inner = extents[a + 1..].iter().map(Extent::most).product();
-            Ok(Some(Share {
-                axis,
-                first,
-                count,
-                whole,
-                inner,
-                outer_axis: None,
-            }))
+            let got = take(extents, a, |w| parts.split_part(w, groups, r)).ok_or_else(|| bad(a))?;
+            share(axis, got, extents)
         }
         Placement::Overlap { extra } => {
-            let whole = extents[0].most();
-            let fixed = extents[0] == Extent::Fixed(whole);
-            let (first, count) = parts
-                .overlap_part(whole, extra, rank as usize)
-                .filter(|_| fixed)
-                .ok_or_else(|| bad(0))?;
-            extents[0] = Extent::Fixed(count);
-            let inner = extents[1..].iter().map(Extent::most).product();
-            Ok(Some(Share {
-                axis: 0,
-                first,
-                count,
-                whole,
-                inner,
-                outer_axis: None,
-            }))
+            let got =
+                take(extents, 0, |w| parts.overlap_part(w, extra, r)).ok_or_else(|| bad(0))?;
+            share(0, got, extents)
         }
         Placement::Group {
             axis,
             tp,
-            outer,
+            outer: side,
             groups,
         } => {
             let a = axis as usize;
-            let (_, tp_rank, _) = parts.group(tp, rank as usize).ok_or_else(|| bad(a))?;
-            let whole = extents[a].most();
-            let fixed = extents[a] == Extent::Fixed(whole);
-            let (first, count) = Parts::even(tp as usize)
-                .split_part(whole, groups, tp_rank)
-                .filter(|_| fixed)
-                .ok_or_else(|| bad(a))?;
-            extents[a] = Extent::Fixed(count);
-            let outer_axis = if outer == Outer::Split {
-                let whole0 = extents[0].most();
-                let fixed0 = extents[0] == Extent::Fixed(whole0);
-                let (first0, count0) = parts
-                    .group_outer(whole0, tp, rank as usize)
-                    .filter(|&(f, c)| {
-                        fixed0 && u32::try_from(f).is_ok() && u32::try_from(c).is_ok()
-                    })
-                    .ok_or_else(|| bad(0))?;
-                extents[0] = Extent::Fixed(count0);
-                Some([first0, count0, whole0])
-            } else {
-                None
+            let (_, tp_rank, _) = parts.group(tp, r).ok_or_else(|| bad(a))?;
+            let even = Parts::even(tp as usize);
+            let got = take(extents, a, |w| even.split_part(w, groups, tp_rank));
+            let got = got.ok_or_else(|| bad(a))?;
+            let outer_axis = match side == Outer::Split {
+                true => Some(outer(extents, tp)?),
+                false => None,
             };
-            let inner = extents[a + 1..].iter().map(Extent::most).product();
-            Ok(Some(Share {
-                axis,
-                first,
-                count,
-                whole,
-                inner,
+            Share {
                 outer_axis,
-            }))
+                ..share(axis, got, extents)
+            }
         }
         Placement::GroupEp {
             tp,
             kind: EpPart::Split,
-        } => {
-            let whole = extents[0].most();
-            let fixed = extents[0] == Extent::Fixed(whole);
-            let (first, count) = parts
-                .group_outer(whole, tp, rank as usize)
-                .filter(|&(f, c)| fixed && u32::try_from(f).is_ok() && u32::try_from(c).is_ok())
-                .ok_or_else(|| bad(0))?;
-            extents[0] = Extent::Fixed(count);
-            let inner = extents[1..].iter().map(Extent::most).product();
-            Ok(Some(Share {
-                axis: 0,
-                first,
-                count,
-                whole,
-                inner,
-                outer_axis: None,
-            }))
-        }
-        _ => Ok(None),
-    }
+        } => share(0, outer(extents, tp)?, extents),
+        _ => return Ok(None),
+    };
+    Ok(Some(got))
 }
 
 /// Restricts the owned axis of `extents` to this rank's share.
@@ -320,15 +289,47 @@ pub(crate) fn slice_matmul_k(
     if x_ty.placement != Placement::Replicated || w_ty.rank() != 2 {
         return;
     }
-    let x = tree.node(args[0]).clone();
-    let last = x.shape.len() - 1;
-    let whole = x.shape[last];
+    let whole = tree.node(args[0]).shape.last().copied().unwrap_or(0);
     let Some((first, count)) = tree.parts.split_part(whole, groups, tree.rank as usize) else {
         return;
     };
-    if count == whole && first == 0 {
+    if count != whole {
+        args[0] = slice_last(tree, args[0], first, count);
+    }
+}
+
+/// Slices a replicated slot bias to this rank's heads.
+pub(crate) fn slice_bias_heads(
+    tree: &mut Tree<'_>,
+    g: &Graph,
+    n: &tessera_graph::Node,
+    args: &mut [T],
+) {
+    let Op::Attend(a) = &n.op else {
+        return;
+    };
+    let Some(at) = a.slot_bias_arg().filter(|_| tree.parts.ranks() > 1) else {
+        return;
+    };
+    let Placement::Split { groups, .. } = g.node(n.args[1]).ty.placement else {
+        return;
+    };
+    if g.node(n.args[at]).ty.placement != Placement::Replicated {
         return;
     }
+    let whole = tree.node(args[at]).shape.last().copied().unwrap_or(0);
+    let Some((first, count)) = tree.parts.split_part(whole, groups, tree.rank as usize) else {
+        return;
+    };
+    if count != whole {
+        args[at] = slice_last(tree, args[at], first, count);
+    }
+}
+
+/// Slices `t`'s last axis to `count` entries from `first`.
+fn slice_last(tree: &mut Tree<'_>, t: T, first: usize, count: usize) -> T {
+    let x = tree.node(t).clone();
+    let last = x.shape.len() - 1;
     let mut extents = x.extents;
     extents[last] = Extent::Fixed(count);
     let shape = extents.iter().map(Extent::most).collect();
@@ -339,12 +340,12 @@ pub(crate) fn slice_matmul_k(
     };
     let node = Node::new(
         Term::Op(Op::View(view)),
-        vec![args[0]],
+        vec![t],
         (shape, extents),
         x.form,
         x.from,
     );
-    args[0] = tree.add(node, None);
+    tree.add(node, None)
 }
 
 /// Sparse KV and dense index kept row widths.

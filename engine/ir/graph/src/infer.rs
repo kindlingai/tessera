@@ -9,7 +9,7 @@ use crate::select;
 use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use attend::{attend, hca, heads_fit, ssm, ssm_rows};
 pub(crate) use rows::keeps_zero;
-use rows::{mean, mix, row, shift};
+use rows::{max_axis, mean, mix, row, shift};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -145,16 +145,14 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             need(!a.ragged || a.mask.causal(), ErrorKind::Value, || {
                 format!("ragged attention is causal only, got {:?}", a.mask)
             })?;
-            need(
-                !a.tree || (a.ragged && a.mask.causal() && !a.packed() && !a.rel_bias),
-                ErrorKind::Value,
-                || "tree attention requires causal ragged attention without rel_bias".into(),
-            )?;
-            need(
-                !a.packed() || (!a.ragged && !a.picked && !a.sinks && !a.rel_bias),
-                ErrorKind::Value,
-                || "packed attention cannot combine with ragged, picked, sinks or rel_bias".into(),
-            )?;
+            let tree_ok = a.ragged && a.mask.causal() && !a.packed() && !a.rel_bias && !a.slot_bias;
+            need(!a.tree || tree_ok, ErrorKind::Value, || {
+                "tree attention needs causal ragged without rel_bias or slot_bias".into()
+            })?;
+            let pack_ok = !a.ragged && !a.picked && !a.sinks && !a.rel_bias && !a.slot_bias;
+            need(!a.packed() || pack_ok, ErrorKind::Value, || {
+                "packed attention rejects ragged, picked, sinks, rel_bias or slot_bias".into()
+            })?;
             attend(&g.dims, a, args)
         }
         Op::Delta(d) => {
@@ -194,6 +192,7 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
         Op::View(View::Concat) => select::concat(&g.dims, args[0], args[1]),
         Op::View(v) => select::view(&g.dims, v, args[0]),
         Op::Mean(axis) => mean(*axis, args[0]),
+        Op::Max(axis) => max_axis(*axis, args[0]),
         Op::Mix(axis) => mix(&g.dims, *axis, args[0], args[1]),
         Op::Cast(dtype) => {
             // Rounding each rank's share is not rounding the sum.

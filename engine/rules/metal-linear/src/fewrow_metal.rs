@@ -32,22 +32,10 @@ const LANES: usize = 32;
 macro_rules! tile_entries {
     ($m:literal) => {
         [
-            [
-                concat!("fewrow_metal_", $m, "_16_4"),
-                concat!("fewrow_metal_", $m, "_16_4_p"),
-            ],
-            [
-                concat!("fewrow_metal_", $m, "_16_8"),
-                concat!("fewrow_metal_", $m, "_16_8_p"),
-            ],
-            [
-                concat!("fewrow_metal_", $m, "_32_4"),
-                concat!("fewrow_metal_", $m, "_32_4_p"),
-            ],
-            [
-                concat!("fewrow_metal_", $m, "_32_8"),
-                concat!("fewrow_metal_", $m, "_32_8_p"),
-            ],
+            names!(["fewrow_metal_" $m "_16_4"] "" "_p"),
+            names!(["fewrow_metal_" $m "_16_8"] "" "_p"),
+            names!(["fewrow_metal_" $m "_32_4"] "" "_p"),
+            names!(["fewrow_metal_" $m "_32_8"] "" "_p"),
         ]
     };
 }
@@ -95,13 +83,8 @@ fn fewrow_source(f: &FewRowMetal) -> Source {
 
 fn fewrow_needs(f: &FewRowMetal) -> Needs {
     Needs {
-        lanes: LANES,
-        group_bytes: 4 * f.splits * f.cols * DEPTH,
-        group_threads: f.splits * LANES,
-        compiler: true,
         tile: true,
-        lacks: LACKS,
-        ..Needs::default()
+        ..Needs::metal(f.splits * LANES, 4 * f.splits * f.cols * DEPTH)
     }
 }
 
@@ -116,7 +99,6 @@ fn fewrow_load(f: &FewRowMetal, _: usize) -> Option<Load> {
         reads: f.product.read_bytes(),
         written: (4 * m * n) as f64,
         flight: form.bytes(widened) as f64,
-        group_bytes: (4 * f.splits * cols * DEPTH) as f64,
         ..Load::default()
     };
     load.trip.loads = (widened / 4 + rows * DEPTH / LANES / 2) as f64;
@@ -132,11 +114,7 @@ fn fewrow_load(f: &FewRowMetal, _: usize) -> Option<Load> {
 
 fn fewrow_launches(f: &FewRowMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = f.product;
-    let shape = Shape::Grid {
-        across: n.div_ceil(f.cols),
-        down: 1,
-        threads: f.splits * LANES,
-    };
+    let shape = Shape::grid((n.div_ceil(f.cols), 1), f.splits * LANES);
     f.post.launch(step, &[m, n, k], shape)
 }
 
@@ -160,16 +138,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let len = product.outputs();
-    Some(vec![Draft::new(
-        FewRowMetal {
-            product,
-            cols,
-            splits,
-            post,
-        },
-        reads,
-        len,
-    )])
+    let kernel = FewRowMetal {
+        product,
+        cols,
+        splits,
+        post,
+    };
+    Some(vec![Draft::new(kernel, reads, len)])
 }
 
 tessera_lower::rule!("fewrow_metal", propose, lacks = LACKS);

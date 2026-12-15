@@ -9,7 +9,7 @@ use crate::batch_spec::{
 use crate::spec_len::{SpecLen, SpecStats};
 use std::collections::VecDeque;
 use std::time::Instant;
-use tessera_engine_hooks::sample::{Sampler, argmax};
+use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Error, Hooks, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
 };
@@ -96,6 +96,10 @@ pub trait SlotDraft<'a>: Sized {
     /// Answers paused outside the batch.
     fn parked(&self) -> usize {
         0
+    }
+    /// Resizes any paged drafter pool alongside the target.
+    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
+        Ok(target)
     }
     fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted>;
     /// Starts prefill for each admitted answer.
@@ -283,9 +287,10 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Runs one packed prefill chunk and starts finished prompts.
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
         let (rows, packed) = pack_prefill(
             &mut self.prefilling,
-            self.core.prefill_chunk,
+            chunk,
             |s| prompt_tail_split(s.request.tokens.len(), s.start_pos, tail),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
@@ -298,7 +303,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         hint_prefill_ple(
             self.core.target,
             (&packed, !self.prefilling.is_empty()),
-            self.core.prefill_chunk,
+            chunk,
             |s| (s.slot, &s.request.tokens),
         );
         let Some((ids, taps, mut logits)) = D::launch(self, &rows, &packed)? else {
@@ -319,19 +324,16 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 continue;
             }
             let mut sampler = D::sampler(self, &s.seq.request);
-            let anchor = match &mut logits {
+            let (anchor, lp) = match &mut logits {
                 Some((all, vocab)) => {
                     let row = &mut all[pick_i * *vocab..(pick_i + 1) * *vocab];
-                    match sampler.bound() {
-                        true => sampler.draw_row(row, None, &[]),
-                        false => argmax(row, None),
-                    }
+                    sampler.draw_lp(row, None, &[], s.seq.request.logprobs)
                 }
-                None => ids[pick_i],
+                None => (ids[pick_i], None),
             };
             pick_i += 1;
             let at = (s.pos0, s.off, s.len);
-            if let Some((act, pre)) = self.accept(s.seq, sampler, (anchor, None)) {
+            if let Some((act, pre)) = self.accept(s.seq, sampler, (anchor, lp)) {
                 jobs.extend(D::activate(self, act, pre, at, &taps, &mut host)?);
             }
         }

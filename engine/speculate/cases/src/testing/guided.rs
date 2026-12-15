@@ -213,6 +213,67 @@ pub fn batch_dflash_guided() {
         "scripts",
     );
 
+    // Multi-span guide verifies GaaD cursor alignment across forced spans.
+    #[derive(Clone)]
+    struct MultiSpanGuide {
+        stage: usize,
+        picks: Vec<Allowed>,
+        spans: Vec<Vec<u32>>,
+    }
+    impl Guide for MultiSpanGuide {
+        fn allowed(&mut self) -> Result<Allowed, Fault> {
+            Ok(self
+                .picks
+                .get(self.stage / 2)
+                .cloned()
+                .unwrap_or(Allowed::Any))
+        }
+        fn forced(&mut self) -> Vec<u32> {
+            if self.stage % 2 == 1
+                && let Some(s) = self.spans.get(self.stage / 2)
+            {
+                self.stage += 1;
+                return s.clone();
+            }
+            Vec::new()
+        }
+        fn accept(&mut self, id: u32) -> Result<(), Fault> {
+            if !self.allowed()?.allows(id) {
+                return Err("disallowed".into());
+            }
+            self.stage += 1;
+            Ok(())
+        }
+        fn done(&self) -> bool {
+            self.stage >= self.picks.len() * 2
+        }
+        fn fork(&self) -> Option<Box<dyn Guide>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+    let multi = MultiSpanGuide {
+        stage: 0,
+        picks: vec![
+            Allowed::Few(vec![1, 2, 3, 4]),
+            Allowed::Few(vec![0, 2, 4, 6]),
+            Allowed::Few(vec![1, 3, 5, 7]),
+        ],
+        spans: vec![vec![2, 4], vec![6]],
+    };
+    check_guided_batch(
+        &mut batch,
+        &mut baseline,
+        || {
+            let mut r0 = req(&p0, 12);
+            r0.guide = Some(Box::new(multi.clone()));
+            let mut r1 = req(&p1, 12);
+            r1.guide = Some(Box::new(multi.clone()));
+            (r1.sampling, r1.logprobs) = (sp, Some(2));
+            vec![r0, r1]
+        },
+        "multi_span",
+    );
+
     // Follow-up unguided request stays clean after early-done reuse.
     check_guided_batch(&mut batch, &mut baseline, || vec![req(&p1, 8)], "after");
 }
@@ -407,5 +468,70 @@ pub fn unguided_host_penalties() {
                 "batch_dflash should draft host penalties"
             );
         }
+    }
+}
+
+/// `spec:draft_mode=1` bypasses MTP drafting on solo and batched paths.
+pub fn mtp_draft_off() {
+    struct Unforked;
+    impl Guide for Unforked {
+        fn allowed(&mut self) -> Result<Allowed, Fault> {
+            Ok(Allowed::Any)
+        }
+        fn accept(&mut self, _: u32) -> Result<(), Fault> {
+            Ok(())
+        }
+    }
+    let mut c = qwen4_exp::Config::tiny();
+    (c.stack.max_seqs, c.stack.max_context) = (4, 48);
+    c.stack.taps = vec![qwen4_exp::mtp_tap_layer(&c)];
+    let (tg, mg) = (
+        qwen4_exp::stepper::<Moe>(&c),
+        qwen4_exp::mtp_stepper::<Moe>(&qwen4_exp::mtp_config(&c)),
+    );
+    let (tw, mw) = (weights(&tg, &mut Noise(71)), weights(&mg, &mut Noise(73)));
+    let open_t = || {
+        let mut t = open_target(&tg, &tw, 48, &host_settings());
+        t.set_ple(tessera_engine::PleStore::open(tessera_engine::testing::ple_table().1).unwrap());
+        t
+    };
+    let mut profiled = host_settings();
+    profiled.profile = Some(u64::MAX);
+    let prompts = [(vec![1, 3, 5, 2, 7, 4, 6, 8], 5)];
+    let want = super::helpers::greedy_answers(&mut open_t(), &prompts);
+    let off = |_: &str, n: &str| {
+        (n == "draft_mode")
+            .then_some(1)
+            .or((n == "suffix_min").then_some(0))
+    };
+    let mk = |n, g: bool| {
+        let mut r = req(&prompts[0].0, n);
+        r.guide = g.then(|| Box::new(Unforked) as Box<dyn Guide>);
+        r
+    };
+    let (mut t, mut d) = (open_t(), open_mtp(&mg, &mw, 48, &host_settings()));
+    let mut sp = MtpSpeculate::new(&mut t, &mut d, 2)
+        .unwrap()
+        .with_knobs(off);
+    let (ev, stats) = super::spec_events(|e| sp.generate(mk(5, false), e));
+    assert_eq!((collect_ids(&ev), stats.drafted), (want[0].clone(), 0));
+    for (chunk, guided) in [(None, false), (Some(3), false), (Some(3), true)] {
+        let (mut t, mut d) = (open_t(), open_mtp(&mg, &mw, 48, &profiled));
+        let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap().with_knobs(off);
+        if let Some(c) = chunk {
+            b = b.with_prefill_chunk(c);
+            b.reuse();
+        }
+        let (s, rx) = super::drive::sink();
+        b.submit(mk(5, guided), s);
+        assert!((0..32).any(|_| !b.step().unwrap()), "stalled {chunk:?}");
+        let got: Vec<_> = rx.try_iter().collect();
+        let d_n = tessera_speculate::SpecStats::from_events(&got).drafted;
+        assert_eq!((collect_ids(&got), d_n), (want[0].clone(), 0));
+        assert!(
+            !guided || super::kept_count(&super::drive::run_all(&mut b, vec![mk(1, true)])[0]) == 0
+        );
+        drop(b);
+        assert!(d.take_profile().unwrap().spent.is_empty());
     }
 }

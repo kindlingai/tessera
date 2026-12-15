@@ -338,7 +338,7 @@ macro_rules! key_fields {
     };
 }
 
-key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias, tree } counts {} kept {});
+key_fields!(Attend { mask, scale, picked, ragged, sinks, rel_bias, tree, slot_bias } counts {} kept {});
 key_fields!(Conv { tree } counts { dilation } kept { state });
 key_fields!(Delta { scale, tree } counts {} kept { state });
 key_fields!(Ssm {} counts {} kept { state });
@@ -479,7 +479,7 @@ impl Keyed for Op {
             Op::Select(s) => s.key(h),
             Op::View(v) => v.key(h),
             Op::Cast(to) => to.key(h),
-            Op::Mean(axis) | Op::Mix(axis) => h.u32(*axis),
+            Op::Mean(axis) | Op::Max(axis) | Op::Mix(axis) => h.u32(*axis),
         }
     }
 }

@@ -11,6 +11,11 @@ pub use base64::{decode as base64_decode, encode as base64};
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
+    String::from_utf8(pct_bytes(raw, false)).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Decodes `%XX` escapes. `plus` maps a bare `+` to space.
+pub fn pct_bytes(raw: &str, plus: bool) -> Vec<u8> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -24,10 +29,14 @@ pub fn decode_pct(raw: &str) -> String {
             i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        if plus && bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+    out
 }
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -74,13 +83,42 @@ impl Request {
     }
 }
 
+/// Server-sent event stream with an optional drop guard.
+pub struct Events {
+    rx: Receiver<String>,
+    _guard: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl Events {
+    /// Wraps `rx` with a stream drop guard.
+    pub fn guarded(rx: Receiver<String>, guard: impl std::any::Any + Send) -> Self {
+        Self {
+            rx,
+            _guard: Some(Box::new(guard)),
+        }
+    }
+}
+
+impl From<Receiver<String>> for Events {
+    fn from(rx: Receiver<String>) -> Self {
+        Self { rx, _guard: None }
+    }
+}
+
+impl std::ops::Deref for Events {
+    type Target = Receiver<String>;
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
 pub enum Body {
     Full {
         content_type: &'static str,
         bytes: Vec<u8>,
     },
     /// One `data:` line per item, until the sender drops.
-    Events(Receiver<String>),
+    Events(Events),
     /// Raw binary chunks written with chunked transfer encoding.
     Stream {
         content_type: &'static str,

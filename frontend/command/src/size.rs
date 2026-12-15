@@ -10,7 +10,7 @@ use tessera_engine::Settings;
 use tessera_engine::progress::{Event, Report, State};
 use tessera_engine::sizer;
 use tessera_recipe::Files;
-use tessera_serve::Model;
+use tessera_routes::Model;
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Shown, Sink, Task};
 
@@ -42,10 +42,7 @@ impl Run<Option<Origin>> for Size {
         let manifest = at.and_then(|at| flags.get(at + 1)).map(String::as_str);
         let source = Source::open_as(origin, sink.progress(), (files, manifest))?;
         let options = source.options(&flags)?;
-        let mut settings = tessera_frontend_settings::read();
-        if options.attic && settings.attic.is_none() {
-            settings.attic = Some(tessera_frontend_settings::attic_default());
-        }
+        let settings = sizing_settings(&options);
         let specs = specs(&settings);
         let [total, available] = specs.host;
         let mut out = json!({
@@ -64,13 +61,18 @@ impl Run<Option<Origin>> for Size {
         if self.boot {
             out["boot"] = self::boot(options, &settings)?;
         } else {
-            let free = specs.free.unwrap_or(specs.memory);
-            let metal = specs.backend == "metal";
-            plan(
-                options,
-                (free, specs.integrated, metal, sizer::attic(&settings)),
-                &mut out,
-            )?;
+            let attic = sizer::attic(&settings);
+            let (sizes, copy, need, avail) = plan(options, &specs, attic)?;
+            out["weights"] = sizes.weights.into();
+            out["kv"] = sizes.kept.into();
+            out["scratch"] = sizes.scratch.into();
+            out["load_copy"] = copy.into();
+            out["need"] = need.into();
+            if attic > 0 {
+                out["attic"] = attic.into();
+            }
+            out["fits"] = (need <= avail).into();
+            out["headroom"] = (avail as i64 - need as i64).into();
         }
         if !sink.show(Shown::Size(&out)) {
             sink.record(out);
@@ -82,6 +84,7 @@ impl Run<Option<Origin>> for Size {
 crate::task::register!(Size, crate::task::OnOrigin<true>, "", false);
 
 /// The device and memory of this machine, in bytes.
+#[derive(Default)]
 pub struct Specs {
     pub name: String,
     pub backend: String,
@@ -138,35 +141,44 @@ pub fn room(specs: &Specs) -> u64 {
     }
 }
 
-/// Loads with runners that count bytes, then compares with `free`.
+fn sizing_settings(options: &tessera_serve::start::Options) -> Settings {
+    let mut settings = tessera_frontend_settings::read();
+    if options.attic && settings.attic.is_none() {
+        settings.attic = Some(tessera_frontend_settings::attic_default());
+    }
+    settings
+}
+
+pub(crate) fn preflight(options: tessera_serve::start::Options) -> Result<(), Stop> {
+    let settings = sizing_settings(&options);
+    let (_, _, need, available) = plan(options, &specs(&settings), sizer::attic(&settings))?;
+    check_room(need, available)
+}
+
+pub(crate) fn check_room(need: u64, available: u64) -> Result<(), Stop> {
+    if need > available {
+        return Err(Stop::Failed(format!(
+            "recipe needs {:.2} GB but only {:.2} GB is available",
+            crate::source::gb(need),
+            crate::source::gb(available)
+        )));
+    }
+    Ok(())
+}
+
+/// Count bytes without loading the weights.
 fn plan(
     options: tessera_serve::start::Options,
-    (free, integrated, metal, attic): (u64, bool, bool, u64),
-    out: &mut Value,
-) -> Result<(), Stop> {
+    specs: &Specs,
+    attic: u64,
+) -> Result<(sizer::Sizes, u64, u64, u64), Stop> {
     let guard = sizer::sizing();
     crate::task::load(options)?;
     let sizes = guard.sized();
-    // Integrated devices share host memory with load copies.
-    let (free, copy) = match integrated {
-        true if metal => (free, sizes.largest),
-        true => (free.min(sizer::host()[1]), sizes.largest),
-        false => (free, 0),
-    };
-    let saved = sizes.kept.min(attic);
-    let avail = free.saturating_add(saved);
+    let copy = if specs.integrated { sizes.largest } else { 0 };
+    let avail = room(specs).saturating_add(sizes.kept.min(attic));
     let need = sizes.weights + sizes.kept + sizes.scratch + copy;
-    out["weights"] = sizes.weights.into();
-    out["kv"] = sizes.kept.into();
-    out["scratch"] = sizes.scratch.into();
-    out["load_copy"] = copy.into();
-    out["need"] = need.into();
-    if attic > 0 {
-        out["attic"] = attic.into();
-    }
-    out["fits"] = (need <= avail).into();
-    out["headroom"] = (avail as i64 - need as i64).into();
-    Ok(())
+    Ok((sizes, copy, need, avail))
 }
 
 /// A step's name, start and seconds once it ends.
@@ -270,9 +282,31 @@ fn first_step(model: &Model) -> Value {
             .map(|_| "generate")
     } else if let Some(image) = &model.image {
         let size = image.sizes().default;
-        image.generate("a red circle", 1, 0, size).map(|_| "image")
+        image
+            .generate("a red circle", 1, 0, [size, size])
+            .map(|_| "image")
     } else if let Some(embed) = &model.embed {
         embed.embed(&["Hello".into()]).map(|_| "embed")
+    } else if let Some(detect) = &model.detect {
+        let img = tessera_tasks::api::Image {
+            width: 64,
+            height: 64,
+            rgba: vec![114u8; 64 * 64 * 4],
+        };
+        let req = tessera_tasks::api::DetectRequest::new(tessera_tasks::png::encode(&img));
+        detect.detect(&req).map(|_| "detect")
+    } else if let Some(decide) = &model.decide {
+        let field = tessera_tasks::api::Field {
+            id: "ok".into(),
+            kind: tessera_tasks::api::FieldKind::Noul,
+            instructions: Some(json!("Is this ok?")),
+            criteria: None,
+        };
+        let rec = tessera_tasks::api::Record {
+            state: json!("Hello"),
+            fields: vec![field],
+        };
+        decide.decide(&rec).map(|_| "decide")
     } else {
         Ok("none")
     };

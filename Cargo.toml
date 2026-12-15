@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "engine/codecs/*",
     "engine/engine",
+    "engine/engine/forward",
     "engine/hooks",
     "engine/gpu/*",
     "engine/ir/*",
@@ -62,6 +63,7 @@ tessera-codec-qwen3-asr = { path = "engine/codecs/qwen3-asr" }
 tessera-codec-qwen35 = { path = "engine/codecs/qwen35" }
 tessera-codegen = { path = "engine/plan/codegen" }
 tessera-engine-comm = { path = "engine/plan/comm" }
+tessera-engine-forward = { path = "engine/engine/forward" }
 tessera-engine-hooks = { path = "engine/hooks" }
 tessera-engine = { path = "engine/engine" }
 tessera-engine-settings = { path = "engine/settings" }
@@ -131,6 +133,7 @@ tessera-platform = { path = "engine/gpu/platform" }
 tessera-realtime = { path = "frontend/realtime" }
 tessera-recipe = { path = "frontend/recipe" }
 tessera-references = { path = "tools/references" }
+tessera-routes = { path = "frontend/routes" }
 tessera-parity = { path = "tools/parity" }
 tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
@@ -138,6 +141,7 @@ tessera-run-device = { path = "engine/plan/run-device" }
 tessera-script = { path = "frontend/script" }
 tessera-serve = { path = "frontend/serve" }
 tessera-speech = { path = "frontend/speech" }
+tessera-video = { path = "frontend/video" }
 tessera-sim = { path = "engine/plan/sim" }
 tessera-speculate = { path = "engine/speculate" }
 tessera-speculate-cases = { path = "engine/speculate/cases" }
@@ -202,3 +206,16 @@ opt-level = 3
 
 [profile.dev.package.proc-macro2]
 opt-level = 2
+
+# Script tests interpret the whole QuickJS guest through wasmi.
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.wasmi_core]
+opt-level = 3
+
+[profile.dev.package.wasmi_ir]
+opt-level = 3
+
+[profile.dev.package.wasmi_collections]
+opt-level = 3

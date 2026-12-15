@@ -149,11 +149,18 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
         self.follows
     }
     fn fast(p: &Prefill<i32>) -> bool {
-        p.request.sampling.greedy()
+        p.request.fast_greedy()
+    }
+
+    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
+        match self.drafter.lanes().is_some() {
+            true => self.drafter.resize_kv_pool(target),
+            false => Ok(target),
+        }
     }
 
     fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
-        admit_kept_queue(&mut r.core, busy, r.reuse)
+        admit_kept_queue(&mut r.core, r.draft.drafter, busy, r.reuse)
     }
 
     fn admit(r: &mut BatchDfly<'a>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
@@ -191,8 +198,9 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             true => drafter.draft_k() < slack,
             false => ring == usize::MAX,
         };
-        // Paged kept needs paged drafter.
-        let follows = (target.lanes().is_none() || drafter.lanes().is_some()) && tail;
+        // In-place ring reuse keeps each slot fixed.
+        let in_place = target.exact_tail_reusable() && slack < usize::MAX;
+        let follows = (target.lanes().is_none() || drafter.lanes().is_some() || in_place) && tail;
         let (mut core, cfg) = DualCfg::open(
             target,
             drafter.tap_width(),
@@ -230,11 +238,8 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let finals = packed
             .iter()
             .filter(|s| s.pos0 + s.len == s.seq.request.tokens.len());
-        // Finals the thinking limit binds pick on the host.
-        let host = finals.clone().any(|s| {
-            let think = s.seq.request.think;
-            think.is_some_and(|l| l.binds(l.start()))
-        });
+        // Sampled, logprob, or thinking-limited finals pick on the host.
+        let host = finals.clone().any(|s| !s.seq.request.fast_greedy());
         if host {
             let picks: Vec<u32> = finals.map(|s| (s.off + s.len - 1) as u32).collect();
             let (logits, vocab, taps) = r.core.target.logits_local(rows, &picks, true, false)?;

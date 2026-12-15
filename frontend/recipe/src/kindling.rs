@@ -27,6 +27,7 @@ pub struct Spec {
 /// The machine a recipe must fit.
 pub struct Machine<'a> {
     pub backend: &'a str,
+    pub arch: &'a str,
     /// This build's release. `None` skips version gates.
     pub version: Option<&'a str>,
     /// Bytes that weights can fill.
@@ -57,6 +58,8 @@ struct Kindling {
 #[derive(Debug, Deserialize)]
 struct Tessera {
     backend: String,
+    arch: Option<String>,
+    auto_select: Option<bool>,
     #[serde(flatten)]
     needs: Needs,
 }
@@ -112,7 +115,21 @@ impl Index {
                 continue;
             };
             models.insert(entry.model.as_str());
-            if !entry.model.eq_ignore_ascii_case(model) || entry.status == "retired" {
+            let arch = if tessera.backend == "host"
+                && (machine.backend != "host" || machine.arch == "cpu" || machine.arch.is_empty())
+            {
+                std::env::consts::ARCH
+            } else {
+                machine.arch
+            };
+            if !entry.model.eq_ignore_ascii_case(model)
+                || entry.status == "retired"
+                || tessera.auto_select == Some(false)
+                || tessera
+                    .arch
+                    .as_deref()
+                    .is_some_and(|want| !crate::profile::glob_match(want, arch))
+            {
                 continue;
             }
             choices.insert(match entry.count {
@@ -173,6 +190,24 @@ impl Index {
     }
 }
 
+/// Rejects local-file hooks and unsafe serve keys in `recipe`.
+pub(crate) fn check_standalone(recipe: &Recipe, source: &str) -> Result<(), Error> {
+    let has_local = recipe.names.is_some()
+        || recipe.module.is_some()
+        || recipe.script.is_some()
+        || recipe.weights.path.is_some()
+        || recipe.profile.values().any(|p| {
+            p.names.is_some()
+                || p.module.is_some()
+                || p.script.is_some()
+                || p.weights.as_ref().is_some_and(|w| w.path.is_some())
+        });
+    if has_local {
+        return Err(Error::Source(source.into(), NOT_ALONE));
+    }
+    crate::check_remote(recipe, source)
+}
+
 /// The recipe `text` names for `machine`, kept in `cache`.
 pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
     let spec = Spec::parse(text)?;
@@ -184,10 +219,9 @@ pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recip
     }
     let name = format!("{}/recipe.toml", entry.path);
     let text_at = file(&spec.reference, &name, cache)?;
-    let recipe = Recipe::parse(&text_at, &kept(&spec.reference, &name, cache))?;
-    if recipe.names.is_some() || recipe.module.is_some() || recipe.weights.path.is_some() {
-        return Err(Error::Source(format!("kindling:{text}"), NOT_ALONE));
-    }
+    let mut recipe = Recipe::parse(&text_at, &kept(&spec.reference, &name, cache))?;
+    recipe.remote = true;
+    check_standalone(&recipe, &format!("kindling:{text}"))?;
     Ok(recipe)
 }
 

@@ -5,7 +5,7 @@ use super::generate::{
     open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
-use super::tune::{Asked, ReloadMode, Served, Tuner};
+use super::tune::{Asked, DraftInit, ReloadMode, Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -16,9 +16,10 @@ use tessera_engine::comm::Transport;
 use tessera_engine::note;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
-    BatchDFlash, CostModel, Drafter, Engine, Graph, Knobs, ModeTokens, Place, PleConfig, PleStore,
-    Recipe, Request, Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
+    BatchDFlash, CostModel, Drafter, Engine, Graph, Knobs, ModeTokens, Pins, Place, PleConfig,
+    PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen, SpecStats, Speculate, Steps,
 };
+use tessera_tasks::tune::{ReloadPlan, only_live_spec, reload_plan};
 use tessera_tasks::{Generate, Job, Steer};
 
 super::entry!(Entry {
@@ -92,7 +93,7 @@ pub(super) fn open_target(
     (verify, held, peak): (usize, u64, impl FnOnce(Option<usize>) -> u64),
 ) -> Result<(Engine, Bundle, Recipe), String> {
     let (o, target) = (load.options, repack_target(load, target)?);
-    let mut recipe = target_recipe(o, settings, &target);
+    let mut recipe = target_recipe(o, settings, &target, false);
     let budget = settings.memory != tessera_engine::Memory::Off;
     let d = tessera_engine::draft_knobs(
         !o.ranks.alone(),
@@ -112,12 +113,12 @@ pub(super) fn open_target(
 }
 
 /// The recipe a target opens with.
-pub(super) fn target_recipe(o: &Options, settings: &Settings, target: &Bundle) -> Recipe {
+pub(super) fn target_recipe(o: &Options, s: &Settings, target: &Bundle, multi: bool) -> Recipe {
     let mut recipe = lowering(o, target.pins.clone());
-    if wants_paged(o, settings) && recipe.kept.page().is_none() {
+    if wants_paged(o, s) && recipe.kept.page().is_none() {
         recipe.kept = Engine::paged_layout();
     }
-    apply_host_tier(o, settings, &target.graph, &mut recipe, false);
+    apply_host_tier(o, s, &target.graph, &mut recipe, multi);
     if recipe.config.is_none() {
         recipe.config = target.config.clone();
     }
@@ -203,6 +204,9 @@ pub(super) fn begin<'a>(
     if load.on("--prefix-marks") {
         return Err("--prefix-marks does not combine with --draft or --mtp".into());
     }
+    if super::bounded::config(load.options)?.is_some() {
+        return Err("--bounded-kv does not combine with --draft or --mtp".into());
+    }
     let mode = match (refuse_guided, load.options.ranks.alone()) {
         (true, _) => Some("batched speculative decoding"),
         (false, false) => Some("speculative decoding over ranks"),
@@ -274,14 +278,16 @@ pub(super) fn serving(
     mode: Option<&'static str>,
     engine: &mut Engine,
     (target, recipe): (Bundle, &Recipe),
+    draft: Option<DraftInit<'_>>,
     s: &Settings,
-    batched: bool,
-    reload: Option<ReloadMode>,
+    (batched, reload): (bool, Option<ReloadMode>),
 ) -> Result<(Served, Option<std::sync::Arc<Tuner>>), String> {
     let graph = (load.on("--tune") && !load.options.ranks.follows()).then(|| target.graph.clone());
     let generate = front(load, mode, engine, target, s)?;
     let at = graph.as_ref().map(|g| (g, recipe));
-    Ok(Served::new(load, generate, engine, at, batched, reload))
+    let recall = crate::recall::open(load, s)?;
+    let (served, live) = Served::new(load, generate, engine, at, draft, batched, reload);
+    Ok((served.with_recall(recall), live))
 }
 
 /// Transport, optional sum grid, and link speed for a drafter.
@@ -326,13 +332,38 @@ pub(super) fn warm_drafter(
     })
 }
 
-/// Opens a single-rank or TP-sharded drafter and streams its weights.
-pub(super) fn open_drafter(
-    o: &Options,
-    links: Option<DraftLinks>,
-    pair: &DFlash,
-    settings: &Settings,
-) -> Result<Drafter, String> {
+/// DFlash drafter bundle fields held apart from the target.
+struct DraftBundle {
+    graph: Graph,
+    weights: Weights,
+    pins: Pins,
+    ple: Option<PleConfig>,
+    context: usize,
+    block: usize,
+    mask_token: u32,
+    causal: bool,
+    d2t: Option<Vec<u32>>,
+}
+
+impl DraftBundle {
+    fn from_dflash(pair: DFlash) -> (Self, Bundle, Knobs) {
+        let bundle = Self {
+            graph: pair.graph,
+            weights: pair.weights,
+            pins: pair.pins,
+            ple: pair.ple,
+            context: pair.context,
+            block: pair.block,
+            mask_token: pair.mask_token,
+            causal: pair.causal,
+            d2t: pair.d2t,
+        };
+        (bundle, pair.target, pair.spec_defaults)
+    }
+}
+
+/// Builds the initial DFlash drafter recipe from CLI/recipe options.
+fn initial_draft_recipe(o: &Options, pins: Pins) -> Recipe {
     let base = match &o.draft_lower {
         Some(dl) => {
             let mut r = dl.clone();
@@ -348,7 +379,17 @@ pub(super) fn open_drafter(
             ..Recipe::default()
         },
     };
-    let recipe = super::generate::draft_recipe(o, pair.pins.clone(), base);
+    super::generate::draft_recipe(o, pins, base)
+}
+
+/// Opens a DFlash drafter under an explicit `recipe`.
+fn open_drafter_at(
+    o: &Options,
+    links: Option<DraftLinks>,
+    pair: &DraftBundle,
+    recipe: &Recipe,
+    settings: &Settings,
+) -> Result<Drafter, String> {
     phase(&o.progress, "dflash", |progress| {
         let mut drafter = phase(progress, "compile", |_| {
             let (ctx, blk, mask) = (pair.context, pair.block, pair.mask_token);
@@ -360,9 +401,9 @@ pub(super) fn open_drafter(
                     let place = Place::mesh(sums.ranks() as usize, parts, gpu)
                         .with_link(link.latency, link.rate, link.tag)
                         .with_wire(o.ranks.sum_wire());
-                    Drafter::open_ranked(g, ctx, blk, mask, (&recipe, settings), place, sums, grid)
+                    Drafter::open_ranked(g, ctx, blk, mask, (recipe, settings), place, sums, grid)
                 }
-                None => Drafter::open(g, ctx, blk, mask, &recipe, settings),
+                None => Drafter::open(g, ctx, blk, mask, recipe, settings),
             }
             .map_err(|e| e.to_string())
         })?;
@@ -377,6 +418,20 @@ pub(super) fn open_drafter(
         load_weights!(drafter, pair.weights, progress, n, "DFlash drafter weights")?;
         Ok(drafter)
     })
+}
+
+/// Opens a single-rank or TP-sharded drafter from a `DFlash` bundle.
+pub(super) fn open_drafter(
+    o: &Options,
+    links: Option<DraftLinks>,
+    pair: DFlash,
+    settings: &Settings,
+) -> Result<(Drafter, usize, Vec<u64>, Knobs), String> {
+    let (taps, block) = (pair.taps.clone(), pair.block);
+    let (bundle, _, spec_defaults) = DraftBundle::from_dflash(pair);
+    let recipe = initial_draft_recipe(o, bundle.pins.clone());
+    let d = open_drafter_at(o, links, &bundle, &recipe, settings)?;
+    Ok((d, block, taps, spec_defaults))
 }
 
 /// Drives a single-slot speculative decoder loop.
@@ -403,27 +458,21 @@ impl_spec_run!(Speculate<'_>);
 pub(crate) trait SpecBatch {
     fn busy(&self) -> bool;
     fn submit(&mut self, request: Request, sink: Sink);
+    fn settle(&mut self) -> Result<(), tessera_engine::Error>;
     fn step(&mut self) -> Result<bool, tessera_engine::Error>;
     fn follow(&mut self) -> Result<(), tessera_engine::Error>;
 }
 
 macro_rules! impl_spec_batch {
-    ($ty:ty) => {
+    ($($ty:ty),+ $(,)?) => {$(
         impl $crate::task::draft::SpecBatch for $ty {
-            fn busy(&self) -> bool {
-                self.busy()
-            }
-            fn submit(&mut self, r: tessera_engine::Request, s: tessera_engine::Sink) {
-                self.submit(r, s);
-            }
-            fn step(&mut self) -> Result<bool, tessera_engine::Error> {
-                self.step()
-            }
-            fn follow(&mut self) -> Result<(), tessera_engine::Error> {
-                self.follow()
-            }
+            fn busy(&self) -> bool { self.busy() }
+            fn submit(&mut self, r: tessera_engine::Request, s: tessera_engine::Sink) { self.submit(r, s); }
+            fn settle(&mut self) -> Result<(), tessera_engine::Error> { self.settle() }
+            fn step(&mut self) -> Result<bool, tessera_engine::Error> { self.step() }
+            fn follow(&mut self) -> Result<(), tessera_engine::Error> { self.follow() }
         }
-    };
+    )+};
 }
 pub(super) use impl_spec_batch;
 
@@ -439,7 +488,11 @@ pub(crate) fn drive_batch(
         load.ready();
         return batch.follow().map_err(|e| e.to_string());
     }
-    drive_tuned(batch, &mut served.queue(load), None).map(drop)
+    let tuner = served.tuner();
+    Tuner::track(
+        tuner.as_deref(),
+        drive_tuned(batch, &mut served.queue(load), None).map(drop),
+    )
 }
 
 /// Steps `batch` until the queue closes or an apply waits.
@@ -449,26 +502,34 @@ pub(crate) fn drive_tuned(
     jobs: &mut Feed<Job>,
     tuner: Option<&Tuner>,
 ) -> Result<Option<Asked>, String> {
-    loop {
-        if let Some(tuner) = tuner.filter(|t| t.asked()) {
-            if !batch.busy() {
-                return Ok(tuner.take());
+    let mut step = || -> Result<Option<Asked>, String> {
+        loop {
+            if let Some(tuner) = tuner.filter(|t| t.asked()) {
+                if !batch.busy() {
+                    batch.settle().map_err(|e| e.to_string())?;
+                    return Ok(tuner.take());
+                }
+            } else {
+                let Some(started) = jobs.pull(batch.busy()) else {
+                    batch.settle().map_err(|e| e.to_string())?;
+                    return Ok(None);
+                };
+                let woke = started.is_empty();
+                if !started.is_empty() {
+                    batch.settle().map_err(|e| e.to_string())?;
+                }
+                for job in started {
+                    let (request, sink) = job.into_parts();
+                    batch.submit(request, sink);
+                }
+                if woke && !batch.busy() && tuner.is_some_and(Tuner::asked) {
+                    continue;
+                }
             }
-        } else {
-            let Some(started) = jobs.pull(batch.busy()) else {
-                return Ok(None);
-            };
-            let woke = started.is_empty();
-            for job in started {
-                let (request, sink) = job.into_parts();
-                batch.submit(request, sink);
-            }
-            if woke && !batch.busy() && tuner.is_some_and(Tuner::asked) {
-                continue;
-            }
+            batch.step().map_err(|e| e.to_string())?;
         }
-        batch.step().map_err(|e| e.to_string())?;
-    }
+    };
+    Tuner::track(tuner, step())
 }
 
 /// Collects backtick and tool-call marker tokens for adaptive mode tracking.
@@ -536,16 +597,20 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     if tree_budget > 1 {
         config.enable_tree_verify();
     }
-    let (mut drafter, target, block, draft_k, spec_defaults) = {
+    let tuned_solo = load.on("--tune") && o.ranks.alone();
+    let (mut drafter, draft_recipe, draft_kept, target, block, draft_k, spec_defaults) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read model", |_| {
             tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
                 .map_err(|e| e.to_string())
         })?;
-        let mut d = open_drafter(o, draft_links, &pair, &settings)?;
+        let (bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
+        let d_recipe = initial_draft_recipe(o, bundle.pins.clone());
+        let mut d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
         d.set_dedicated_sum(dedicated_sum);
-        let max_k = d.max_draft_k(o.slots > 1);
-        (d, pair.target, pair.block, max_k, pair.spec_defaults)
+        let (blk, max_k) = (bundle.block, d.max_draft_k(o.slots > 1));
+        let kept = tuned_solo.then_some(bundle);
+        (d, d_recipe, kept, target, blk, max_k, spec_defaults)
     };
     tessera_engine::trim_heap();
     let v = (o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1)).max(tree_budget);
@@ -565,14 +630,16 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);
+    let tuned = load.on("--tune") && !o.ranks.follows();
+    let draft_init = tuned.then(|| (Probe::for_draft(drafter.probe_parts()), &draft_recipe));
     let (served, tuner) = serving(
         load,
         b.mode,
         &mut engine,
         (target, &recipe),
+        draft_init,
         s,
-        batched,
-        Some(ReloadMode::Retune),
+        (batched, Some(ReloadMode::Retune)),
     )?;
     let (exp, cost) = (load.given("--spec-len").is_some(), CostModel::dual_dflash());
     let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
@@ -580,9 +647,10 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let reuse = load.on("--reuse-prefix") || kv_on;
     serve_dflash(
         (load, s),
-        (&mut engine, &mut drafter),
+        (&mut engine, drafter),
         (served, tuner.as_deref()),
-        (recipe, sl, reuse, (draft_k, tree_budget)),
+        (recipe, draft_recipe, draft_kept, dedicated_sum),
+        (sl, reuse, (draft_k, tree_budget)),
     )?;
     let _ = engine.dismiss();
     Ok(())
@@ -606,25 +674,32 @@ fn drain_live<T>(
 
 fn serve_dflash(
     (load, settings): (&Load, &Settings),
-    (engine, drafter): (&mut Engine, &mut Drafter),
+    (engine, mut drafter): (&mut Engine, Drafter),
     (served, tuner): (Served, Option<&Tuner>),
-    (mut current, sl, reuse, caps): (Recipe, SpecLen, bool, (usize, usize)),
+    (mut current, mut draft_recipe, draft_kept, dedicated_sum): (
+        Recipe,
+        Recipe,
+        Option<DraftBundle>,
+        bool,
+    ),
+    (sl, reuse, caps): (SpecLen, bool, (usize, usize)),
 ) -> Result<(), String> {
     let (o, batched) = (load.options, load.options.slots > 1);
     let modes = (batched && sl.is_adaptive()).then(|| mode_tokens(&served.generate));
     if o.ranks.follows() {
         load.ready();
         return if batched {
-            dflash_batch(o, (engine, drafter), &sl, modes.as_ref(), reuse)?.follow()
+            dflash_batch(o, (engine, &mut drafter), &sl, modes.as_ref(), reuse)?.follow()
         } else {
-            dflash_solo(o, (engine, drafter), &sl)?.follow()
+            dflash_solo(o, (engine, &mut drafter), &sl)?.follow()
         }
         .map_err(|e| e.to_string());
     }
+    let _abort = tuner.map(Tuner::guard);
     let mut jobs = served.queue(load);
     loop {
         let slow = if batched {
-            let mut b = dflash_batch(o, (engine, drafter), &sl, modes.as_ref(), reuse)?;
+            let mut b = dflash_batch(o, (engine, &mut drafter), &sl, modes.as_ref(), reuse)?;
             let apply =
                 |b: &mut BatchDFlash<'_>, r: &Recipe| b.apply_knobs(&r.shape, o.max_batch_rows);
             drain_live(
@@ -634,7 +709,7 @@ fn serve_dflash(
                 apply,
             )?
         } else {
-            let mut s = dflash_solo(o, (engine, drafter), &sl)?;
+            let mut s = dflash_solo(o, (engine, &mut drafter), &sl)?;
             let next = |s: &mut Speculate<'_>| serve_tuned(settings, &mut jobs, tuner, "dflash", s);
             drain_live(&mut s, (tuner, &mut current), next, |s, r| {
                 s.apply_knobs(&r.shape)
@@ -643,9 +718,88 @@ fn serve_dflash(
         let (Some(asked), Some(tuner)) = (slow, tuner) else {
             break;
         };
-        retune_target((o, settings), (engine, &mut current), asked, tuner, caps)?;
+        drafter = apply_slow_dflash(
+            (o, settings),
+            (engine, drafter),
+            (&mut current, &mut draft_recipe, draft_kept.as_ref()),
+            (asked, tuner, dedicated_sum, caps),
+        )?;
     }
     Ok(())
+}
+
+/// Applies a non-live target retune and/or targeted drafter reopen.
+fn apply_slow_dflash(
+    (o, settings): (&Options, &Settings),
+    (engine, mut drafter): (&mut Engine, Drafter),
+    (current, draft_recipe, bundle): (&mut Recipe, &mut Recipe, Option<&DraftBundle>),
+    (asked, tuner, dedicated_sum, caps): (Asked, &Tuner, bool, (usize, usize)),
+) -> Result<Drafter, String> {
+    let start = Instant::now();
+    let plan = reload_plan(
+        asked.recipe != *current,
+        only_live_spec(current, &asked.recipe),
+        asked.draft.is_some(),
+    );
+    let (mut fatal, mut target_done, mut draft_done) = (None, false, false);
+    let err = match plan {
+        ReloadPlan::TargetOnly => {
+            let (te, tf) = retune_step((o, settings), (engine, current), asked.recipe, caps);
+            (fatal, target_done) = (tf, true);
+            te
+        }
+        ReloadPlan::Both => Some(
+            "cannot combine target retune and drafter reload: apply target and draft separately"
+                .into(),
+        ),
+        ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive => {
+            let de = if let (Some(next_draft), Some(bundle)) = (asked.draft, bundle) {
+                drop(drafter);
+                let open_d = |r: &Recipe| {
+                    let mut d = open_drafter_at(o, None, bundle, r, settings)?;
+                    d.set_dedicated_sum(dedicated_sum);
+                    warm_drafter(o, engine, &mut d)?;
+                    Ok(d)
+                };
+                let (d, now, de) = reopen(draft_recipe, next_draft, open_d)?;
+                (drafter, *draft_recipe, draft_done) = (d, now, true);
+                de
+            } else {
+                Some("drafter reload requires a single rank: restart with the recipe".into())
+            };
+            if de.is_none() && plan == ReloadPlan::DraftThenLive {
+                engine.set_knobs(&asked.recipe.shape);
+                *current = asked.recipe;
+                target_done = true;
+            }
+            de
+        }
+    };
+    settle(tuner, fatal, |t| {
+        let target_arg = target_done.then_some((&*engine, &*current));
+        let draft_arg =
+            draft_done.then(|| (Probe::for_draft(drafter.probe_parts()), &*draft_recipe));
+        t.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
+    })?;
+    Ok(drafter)
+}
+
+/// Closes `tuner` on a failed rollback, else runs `record`.
+pub(in crate::task) fn settle(
+    tuner: &Tuner,
+    fatal: Option<String>,
+    record: impl FnOnce(&Tuner),
+) -> Result<(), String> {
+    match fatal {
+        Some(f) => {
+            tuner.close(f.clone());
+            Err(f)
+        }
+        None => {
+            record(tuner);
+            Ok(())
+        }
+    }
 }
 
 fn dflash_batch<'a>(
@@ -684,29 +838,34 @@ fn dflash_solo<'a>(
     Ok(s)
 }
 
-pub(in crate::task) fn retune_target(
+pub(in crate::task) fn retune_step(
     (o, settings): (&Options, &Settings),
     (engine, current): (&mut Engine, &mut Recipe),
-    asked: Asked,
-    tuner: &Tuner,
+    recipe: Recipe,
     (draft_k, tree_budget): (usize, usize),
-) -> Result<(), String> {
-    let start = Instant::now();
-    let (err, fatal) = match engine.retune(&asked.recipe) {
+) -> (Option<String>, Option<String>) {
+    match engine.retune(&recipe) {
         Ok(true) => {
-            let own = own_rows(&asked.recipe, settings);
+            let own = own_rows(&recipe, settings);
             let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
-            *current = asked.recipe;
-            (check_lowering(o, engine, Some(max_rows)).err(), None)
+            let Err(e) = check_lowering(o, engine, Some(max_rows)) else {
+                *current = recipe;
+                return (None, None);
+            };
+            // Roll back, so the engine never serves the failed recipe.
+            let fatal = match engine.retune(current) {
+                Ok(true) => None,
+                Ok(false) => Some(format!("{e}: rollback needs a full reload")),
+                Err(r) => Some(format!("{e}: rollback failed: {r}")),
+            };
+            (Some(e), fatal)
         }
         Ok(false) => (
             Some("recipe requires a full reload: restart with the recipe".into()),
             None,
         ),
         Err(e) => (Some(e.to_string()), Some(e.to_string())),
-    };
-    tuner.loaded(engine, current, start.elapsed().as_secs_f64(), err);
-    fatal.map_or(Ok(()), Err)
+    }
 }
 
 /// Rows the target runs on one rank under `recipe`.
@@ -735,7 +894,11 @@ pub(super) fn serve(
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
-    serve_tuned(settings, &mut served.queue(load), None, label, spec).map(drop)
+    let tuner = served.tuner();
+    Tuner::track(
+        tuner.as_deref(),
+        serve_tuned(settings, &mut served.queue(load), None, label, spec).map(drop),
+    )
 }
 
 /// As `serve`, until an apply waits. Gives its recipe.
@@ -746,32 +909,37 @@ pub(super) fn serve_tuned(
     label: &str,
     spec: &mut impl SpecRun,
 ) -> Result<Option<Asked>, String> {
-    loop {
-        if let Some(tuner) = tuner.filter(|t| t.asked()) {
-            return Ok(tuner.take());
-        }
-        let Some(started) = jobs.pull(false) else {
-            return Ok(None);
-        };
-        if started.is_empty() {
-            spec.settle().map_err(|e| e.to_string())?;
-            continue;
-        }
-        for job in started {
-            let (request, mut sink) = job.into_parts();
-            let t0 = Instant::now();
-            let s = spec
-                .generate(request, &mut sink)
-                .map_err(|e| e.to_string())?;
-            if settings.profile.is_some() && s.steps > 0 {
-                let (ms, mean) = (t0.elapsed().as_secs_f64() * 1e3, s.mean_step());
-                let (em, st, df, mt, sw) =
-                    (s.emitted, s.steps, s.dflash_steps, s.mtp_steps, s.switches);
-                let per = ms / st as f64;
-                eprintln!(
-                    "{label}: {em} tok in {st} steps ({mean:.2} tok/step, {per:.1} ms/step, {ms:.1} ms, dflash {df}, mtp {mt}, sw {sw})"
-                );
+    let mut step = || -> Result<Option<Asked>, String> {
+        loop {
+            if let Some(tuner) = tuner.filter(|t| t.asked()) {
+                spec.settle().map_err(|e| e.to_string())?;
+                return Ok(tuner.take());
+            }
+            let Some(started) = jobs.pull(false) else {
+                spec.settle().map_err(|e| e.to_string())?;
+                return Ok(None);
+            };
+            if started.is_empty() {
+                spec.settle().map_err(|e| e.to_string())?;
+                continue;
+            }
+            for job in started {
+                let (request, mut sink) = job.into_parts();
+                let t0 = Instant::now();
+                let s = spec
+                    .generate(request, &mut sink)
+                    .map_err(|e| e.to_string())?;
+                if settings.profile.is_some() && s.steps > 0 {
+                    let (ms, mean) = (t0.elapsed().as_secs_f64() * 1e3, s.mean_step());
+                    let (em, st, df, mt, sw) =
+                        (s.emitted, s.steps, s.dflash_steps, s.mtp_steps, s.switches);
+                    let per = ms / st as f64;
+                    eprintln!(
+                        "{label}: {em} tok in {st} steps ({mean:.2} tok/step, {per:.1} ms/step, {ms:.1} ms, dflash {df}, mtp {mt}, sw {sw})"
+                    );
+                }
             }
         }
-    }
+    };
+    Tuner::track(tuner, step())
 }

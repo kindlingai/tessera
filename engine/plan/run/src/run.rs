@@ -512,22 +512,15 @@ pub trait Run {
         if total == 0 {
             return Ok(true);
         }
-        let s_idx = snap as usize;
-        let buf = if s_idx < STATE_SNAPS {
-            self.base()
-                .state_snaps
+        let b = self.base();
+        let buf = if (snap as usize) < STATE_SNAPS {
+            b.state_snaps
                 .get(src_slot as usize)
-                .map(|v| &v[s_idx])
-                .filter(|b| b.len() == total)
-                .cloned()
+                .map(|v| &v[snap as usize])
         } else {
-            self.base()
-                .host_snaps
-                .get(&(src_slot, snap))
-                .filter(|b| b.len() == total)
-                .cloned()
+            b.host_snaps.get(&(src_slot, snap))
         };
-        let Some(buf) = buf else {
+        let Some(buf) = buf.filter(|b| b.len() == total).cloned() else {
             return Ok(false);
         };
         let mut at = 0;
@@ -536,6 +529,17 @@ pub trait Run {
             at += len;
         }
         Ok(true)
+    }
+
+    /// Whether `src`'s `snap` snapshot matches `dst`'s active state.
+    fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
+        let (b, total) = (self.base(), recurrent_slices(self.plan(), dst).1);
+        let buf = if (snap as usize) < STATE_SNAPS {
+            b.state_snaps.get(src as usize).map(|v| &v[snap as usize])
+        } else {
+            b.host_snaps.get(&(src, snap))
+        };
+        snap != u32::MAX && (total == 0 || buf.is_some_and(|v| v.len() == total))
     }
 
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
@@ -870,6 +874,11 @@ pub trait Run {
         Ok(Tensor::f32(vec![slot.len], slot.form.unpack_all(&bytes)))
     }
 
+    /// Reads multiple output slots, batching device transfers when supported.
+    fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
+        slots.iter().map(|&s| self.read(s)).collect()
+    }
+
     fn ids(&self, slot: Slot) -> Result<Vec<u32>, Error> {
         self.check_ready()?;
         Ok(self.held().view(slot).to_u32()?)
@@ -942,6 +951,11 @@ pub trait Run {
     }
 
     fn feed(&mut self, inputs: &[View]) -> Result<(), Error> {
+        self.feed_skip(inputs, &[])
+    }
+
+    /// Feeds entry inputs, skipping unchanged ports where `skip[i]` is true.
+    fn feed_skip(&mut self, inputs: &[View], skip: &[bool]) -> Result<(), Error> {
         self.check_ready()?;
         let slots = self.plan().inputs.clone();
         if inputs.len() != slots.len() {
@@ -951,7 +965,9 @@ pub trait Run {
             if input.len() != slot.len || input.dtype() != slot.form.dtype() {
                 return Err(Error::InputShape(at));
             }
-            self.write(slot, input.clone())?;
+            if !skip.get(at).copied().unwrap_or(false) {
+                self.write(slot, input.clone())?;
+            }
         }
         Ok(())
     }

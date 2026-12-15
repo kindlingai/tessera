@@ -117,6 +117,7 @@ fn split_k_matches() {
         true,
         &[
             (131, G32, &[(2080, 577), (2304, 576)], &[5, 6, 7, 8], &[]),
+            (137, &["mxfp8"], &[(2080, 128), (2048, 67)], &[1, 4], &[]),
             (353, FP8, &[(2176, 577), (2560, 576)], &[5, 6, 7, 8], &[]),
             (389, FP8, &[(512, 577)], &[5, 8], &["splits=3"]),
             (273, INT4, &[(2080, 577)], &[5], &["splits=4"]),
@@ -139,30 +140,19 @@ fn split_k_select() {
         (8, 4096, 2304, 1),
         (8, 6912, 2304, 1),
     ];
+    let dev = metal_dev("apple9", &[]);
     for (m, n, k, want_splits) in cases {
-        let plan = lower(
-            &linear(16, k, n),
-            0,
-            &[(Rows, m)],
-            &metal_dev("apple9", &[]),
-        )
-        .unwrap();
-        let names = names(&plan);
+        let plan = lower(&linear(16, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        let mut want = vec!["block_metal_int4_g32"];
         if want_splits > 1 {
+            want.push("block_metal_reduce");
             assert_eq!(
-                names,
-                ["block_metal_int4_g32", "block_metal_reduce"],
+                first_launch(m, n, k, "apple9", &[]).2,
+                want_splits,
                 "{m}x{n}x{k}"
             );
-            let launch = plan.steps[0].kernel.launches(&plan.steps[0]).remove(0);
-            assert!(
-                matches!(launch.shape, Shape::Grid { down, .. } if down == want_splits),
-                "{m}x{n}x{k}: {:?}",
-                launch.shape
-            );
-        } else {
-            assert_eq!(names, ["block_metal_int4_g32"], "{m}x{n}x{k}");
         }
+        assert_eq!(names(&plan), want, "{m}x{n}x{k}");
     }
 }
 
@@ -232,14 +222,9 @@ fn knobs_scoped_rows_chip() {
     assert_eq!(first_launch(8, 576, 2304, "apple9", specs).2, 3);
     assert_eq!(first_launch(8, 576, 2304, "apple8", specs).2, 8);
     assert_eq!(first_launch(6, 576, 2304, "apple9", specs).2, 8);
-    assert_eq!(
-        first_launch(1, 1024, 256, "apple9", specs).0,
-        "bm_int4_g32_m1"
-    );
-    assert_eq!(
-        first_launch(1, 1024, 256, "apple8", specs).0,
-        "bm_int4_g32_m1_c2"
-    );
+    let m1_entry = |arch| first_launch(1, 1024, 256, arch, specs).0;
+    assert_eq!(m1_entry("apple9"), "bm_int4_g32_m1");
+    assert_eq!(m1_entry("apple8"), "bm_int4_g32_m1_c2");
     let g = tessera_testkit::freeze_local_rows(linear(32, 2304, 576), 8);
     for (spec, want) in [
         ("block_metal:splits=3,rows=16,chip=apple9", 3),
@@ -259,13 +244,8 @@ fn fp8_g128_schedule() {
     let form = named("fp8_g128").unwrap();
     let dev = |specs: &[&str]| metal_dev("apple9", specs).pinned(Pins::all(form));
     assert!(lower(&linear(16, 64, 128), 0, &[(Rows, 4)], &dev(&[])).is_err());
-    let clamp = lower(
-        &linear(16, 128, 576),
-        0,
-        &[(Rows, 8)],
-        &dev(&["block_metal:splits=4"]),
-    )
-    .unwrap();
+    let split4 = dev(&["block_metal:splits=4"]);
+    let clamp = lower(&linear(16, 128, 576), 0, &[(Rows, 8)], &split4).unwrap();
     assert_eq!(names(&clamp), ["block_metal_fp8_g128"]);
     let auto = lower(&linear(16, 2048, 576), 0, &[(Rows, 8)], &dev(&[])).unwrap();
     assert_eq!(names(&auto), ["block_metal_fp8_g128", "block_metal_reduce"]);

@@ -30,7 +30,7 @@ pub(crate) use tessera_linear::trellis_form::{
     arg_bits, dense_pick_cuda, elem, is_k2_form, is_q7x, max_tiles, meta_len, mx8_codes,
 };
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
-use tessera_linear::{Epi, match_cuda_site};
+use tessera_linear::{Epi, match_trellis_site};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 pub use tune::{DtrTune, any_knob_set, plan_target, pre_sk_splits};
 
@@ -216,10 +216,12 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m >= tune.prefill_min_rows() {
         let mm = find_matmul(tree, at, None, 12).unwrap_or(at);
+        let mx8 =
+            tree.compute_at(mm) == Compute::Bf16 && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0);
+        let a8 = tessera_cuda_trellis_a8::dense_mode(tree, mm, d, mx8);
         let cfg = prep_fuse::PrepCfg {
-            mx8: tree.compute_at(mm) == Compute::Bf16
-                && dense_mx8_ok(d.k2, d.book, tune.mx8_f16() != 0),
-            a8: tessera_cuda_trellis_a8::dense_mode(tree, mm, d),
+            mx8: mx8 && a8 == 0,
+            a8,
             rocm: RocmSource(None),
             prep_blk: tune.prep_min_blocks().map(|v| v as u32),
             red_blk: tune.reduce_min_blocks().map(|v| v as u32),
@@ -279,7 +281,7 @@ pub fn trellis_mma_epi_draft(d: &Dense, epi: Epi, mma: TrellisMma) -> Draft {
 
 /// Rotated or plain dense trellis matmul.
 fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let Some((d, epi)) = match_cuda_site(tree, at, dense_pick_cuda) else {
+    let Some((d, epi)) = match_trellis_site(tree, at, dense_pick_cuda) else {
         return Dense::find_cuda(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
     trellis_drafts(tree, at, &d, epi)

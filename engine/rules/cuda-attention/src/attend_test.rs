@@ -1,7 +1,8 @@
 use super::*;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{
-    Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, TensorType,
+    Act, Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, Select,
+    TensorType, View,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
 use tessera_lower::{Device, Pins, Tree, kept};
@@ -136,6 +137,7 @@ fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: boo
         sinks,
         rel_bias: false,
         tree: false,
+        slot_bias: false,
     };
     let out = push(&mut g, Op::Attend(att), args, q_ty);
     set_out(&mut g, out);

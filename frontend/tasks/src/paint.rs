@@ -1,8 +1,8 @@
 //! Prompts to 16x16 sprites by masked diffusion.
 
 use crate::Error;
-use crate::api::{GenerateImage, Image, Sizes, Tokens};
-use crate::worker::Worker;
+use crate::api::{GenerateImage, Image, Sizes};
+use crate::worker::{Words, Worker};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::Overrides;
@@ -241,6 +241,7 @@ impl GenerateImage for Worker<Painter> {
             step: GRID,
             largest: 1024,
             default: 256,
+            rectangular: false,
         }
     }
 
@@ -249,7 +250,7 @@ impl GenerateImage for Worker<Painter> {
         prompt: &str,
         n: usize,
         seed: u32,
-        size: usize,
+        [width, _]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
         self.run(move |p| {
@@ -258,22 +259,15 @@ impl GenerateImage for Worker<Painter> {
                 ..Options::default()
             };
             let sprites = p.paint(&prompt, n, &options)?;
-            let scaled = |t: &Vec<u32>| p.image(t).scaled(size / GRID);
+            let scaled = |t: &Vec<u32>| p.image(t).scaled(width / GRID);
             Ok(sprites.iter().map(scaled).collect())
         })?
     }
 }
 
-impl Tokens for Worker<Painter> {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.run(move |p| p.tokenizer.encode_special(&text))?
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        let decoded = self.run(move |p| p.tokenizer.decode(&ids));
-        decoded.unwrap_or_default()
+impl Words for Painter {
+    fn words(&self) -> &Hf {
+        &self.tokenizer
     }
 }
 

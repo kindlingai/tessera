@@ -3,17 +3,25 @@
 // Linking these registers their lowering rules.
 use tessera_rules as _;
 
+mod bounded;
+mod col_scale;
 mod composite;
 mod golden;
 mod gpu;
+mod live;
+pub mod plain;
 mod resident;
 mod shard;
 mod step;
+pub mod yolo26;
 
+pub use bounded::{bounded_compact_batch, bounded_reuse_prefix, frame};
+pub use col_scale::check_col_scale;
 pub use composite::{fused, fused_mxfp8, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};
 pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
+pub use live::live_sequences;
 pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
 pub use shard::{pair, shards, step_ranks, step_ranks_moe};
 pub use step::steps;

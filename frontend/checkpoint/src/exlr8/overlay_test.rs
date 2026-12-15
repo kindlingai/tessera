@@ -35,54 +35,37 @@ fn check_overlay_dense(dir: &Path) {
     make_overlay_release(dir);
     assert_eq!(Release::open(dir).manifests(), ["bit225", "ov225"]);
     let base = Release::open(dir).manifest("bit225").unwrap();
-    let overridden = Release::open(dir).manifest("ov225").unwrap();
+    let ov = Release::open(dir).manifest("ov225").unwrap();
     let ov_file = dir.join("manifests/exlr8-manifest-ov225.safetensors");
     let l0n = "model.layers.0.norm.weight";
-    assert_eq!(overridden.floats(l0n).unwrap(), [2.0; 4]);
+    assert_eq!(ov.floats(l0n).unwrap(), [2.0; 4]);
+    assert_eq!(Offer::packed(&ov, l0n).unwrap(), bf16_bytes(&[2.0; 4]));
     assert_eq!(
-        Offer::packed(&overridden, l0n).unwrap(),
-        bf16_bytes(&[2.0; 4])
-    );
-    assert_eq!(
-        Offer::packed_rows(&overridden, l0n, (1, 2)).unwrap(),
+        Offer::packed_rows(&ov, l0n, (1, 2)).unwrap(),
         bf16_bytes(&[2.0; 2])
     );
-    let loc = overridden
-        .raw_location("model.norm.weight")
-        .unwrap()
-        .unwrap();
+    let loc = ov.raw_location("model.norm.weight").unwrap().unwrap();
     assert_eq!(loc.path, ov_file);
-    assert_eq!(overridden.floats("model.norm.weight").unwrap(), [3.0; 4]);
-    assert_eq!(overridden.floats("aux.norm.weight").unwrap(), [9.0, 10.0]);
-    assert_eq!(
-        overridden.floats("model.layers.0.tr.suh").unwrap(),
-        [1.0; 128]
-    );
-    assert_eq!(
-        overridden.floats("model.layers.0.tr.svh").unwrap(),
-        [4.0; 128]
-    );
+    assert_eq!(ov.floats("model.norm.weight").unwrap(), [3.0; 4]);
+    assert_eq!(ov.floats("aux.norm.weight").unwrap(), [9.0, 10.0]);
+    assert_eq!(ov.floats("model.layers.0.tr.suh").unwrap(), [1.0; 128]);
+    assert_eq!(ov.floats("model.layers.0.tr.svh").unwrap(), [4.0; 128]);
     let scaled = |name: &str, factor: f32| {
-        let want: Vec<f32> = base
-            .floats(name)
-            .unwrap()
-            .into_iter()
-            .map(|v| v * factor)
-            .collect();
-        let got = overridden.floats(name).unwrap();
+        let want = base.floats(name).unwrap();
+        let got = ov.floats(name).unwrap();
         assert_eq!(got.len(), want.len(), "{name}");
         for (a, b) in got.iter().zip(&want) {
-            assert!((a - b).abs() <= 1e-4, "{name}: {a} != {b}");
+            assert!((a - b * factor).abs() <= 1e-4, "{name}: {a} vs {b}");
         }
         got
     };
     let tr_w = scaled("model.layers.0.tr.weight", 4.0);
     let tr = "model.layers.0.tr.weight";
-    let tr_p = overridden.packed(tr, None).unwrap();
+    let tr_p = ov.packed(tr, None).unwrap();
     assert_eq!(trellis::TRELLIS_K2_ROT.unpack_all(&tr_p), tr_w);
-    assert_eq!(overridden.packed(tr, Some((0, 128))).unwrap(), tr_p);
+    assert_eq!(ov.packed(tr, Some((0, 128))).unwrap(), tr_p);
     let q_w = scaled("model.layers.0.q.weight", 3.0);
-    let q_p = overridden.packed("model.layers.0.q.weight", None).unwrap();
+    let q_p = ov.packed("model.layers.0.q.weight", None).unwrap();
     assert_eq!(trellis::TRELLIS_K3_PMCGX_ROT.unpack_all(&q_p), q_w);
     for (short, form) in [
         ("i4", &INT4_G32 as &dyn Form),
@@ -91,11 +74,8 @@ fn check_overlay_dense(dir: &Path) {
     ] {
         let name = format!("model.layers.0.{short}.weight");
         let want = scaled(&name, 2.0);
-        assert_eq!(
-            form.unpack_all(&overridden.packed(&name, None).unwrap()),
-            want
-        );
-        let row = overridden.packed(&name, Some((1, 1))).unwrap();
+        assert_eq!(form.unpack_all(&ov.packed(&name, None).unwrap()), want);
+        let row = ov.packed(&name, Some((1, 1))).unwrap();
         assert_eq!(form.unpack_all(&row), want[want.len() / 2..]);
     }
     for (name, factor) in [
@@ -105,11 +85,11 @@ fn check_overlay_dense(dir: &Path) {
     ] {
         let want_b = bf16_bytes(&scaled(name, factor));
         let half = &want_b[want_b.len() / 2..];
-        assert_eq!(Offer::packed(&overridden, name).unwrap(), want_b, "{name}");
-        assert_eq!(Offer::packed_rows(&overridden, name, (1, 1)).unwrap(), half);
+        assert_eq!(Offer::packed(&ov, name).unwrap(), want_b, "{name}");
+        assert_eq!(Offer::packed_rows(&ov, name, (1, 1)).unwrap(), half);
     }
     // Switching back to a JSON manifest clears overlay overrides.
-    let reset = overridden.manifest("bit225").unwrap();
+    let reset = ov.manifest("bit225").unwrap();
     assert_eq!(reset.floats("model.norm.weight").unwrap(), [1.0; 4]);
     assert_eq!(reset.floats(l0n).unwrap(), [1.0; 4]);
 }
@@ -393,10 +373,8 @@ fn check_corrupt_base(dir: &Path) {
     let dense_path = d1.join("dense/exlr8-dense-000.safetensors");
     flip_tensor_byte(&dense_path, "tr.trellis");
     flip_tensor_byte(&dense_path, "i4.q4");
-    flip_tensor_byte(
-        &d1.join("dense/exlr8-vocab.safetensors"),
-        "embed_tokens.fp8",
-    );
+    let vocab = d1.join("dense/exlr8-vocab.safetensors");
+    flip_tensor_byte(&vocab, "embed_tokens.fp8");
     // Sparse header-only inspection (manifest + slices) stays valid.
     let overridden = Release::open(&d1).manifest("ov225").unwrap();
     assert!(!overridden.slices().is_empty());
@@ -492,6 +470,7 @@ fn overlay_manifest() {
     check_int8(&dir.join("int8"));
     check_matrices_width(&dir.join("mat-width"));
     check_vocab_override(&dir.join("vocab-ov"));
+    check_vocab_compose(&dir.join("vocab-compose"));
     check_dense_overrides(&dir.join("dense-ov"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -520,21 +499,15 @@ fn check_vocab_override(dir: &Path) {
         bf16t("norm.weight", &[-1.0; 4]),
     ];
     write(&ov_path, &vt);
-    let layered = exlr8::open_manifest_vocab(dir, Some("layer0"), Some(&ov_path)).unwrap();
-    assert_eq!(layered.floats("model.norm.weight").unwrap(), [-1.0; 4]);
-    assert_eq!(layered.floats("lm_head.weight").unwrap(), [-1.0; 4]);
-    assert_eq!(
-        layered.floats("model.layers.0.norm.weight").unwrap(),
-        [2.0; 4]
-    );
-    let err = exlr8::open_manifest_vocab(dir, Some("vnorm"), Some(&ov_path))
+    let lay = exlr8::open_manifest_vocab(dir, Some("layer0"), Some(&ov_path)).unwrap();
+    assert_eq!(lay.floats("model.norm.weight").unwrap(), [-1.0; 4]);
+    assert_eq!(lay.floats("lm_head.weight").unwrap(), [-1.0; 4]);
+    assert_eq!(lay.floats("model.layers.0.norm.weight").unwrap(), [2.0; 4]);
+    let m = exlr8::open_manifest_vocab(dir, Some("vnorm"), Some(&ov_path))
         .err()
-        .unwrap();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("conflict") && msg.contains("norm.weight"),
-        "{msg}"
-    );
+        .unwrap()
+        .to_string();
+    assert!(m.contains("conflict") && m.contains("norm.weight"), "{m}");
     use sha2::Digest as _;
     let raw = std::fs::read(&ov_path).unwrap();
     let got: String = sha2::Sha256::digest(&raw)
@@ -548,6 +521,133 @@ fn check_vocab_override(dir: &Path) {
     assert!(exlr8::verify_sha256(&ov_path, &bad, Some(&sc)).is_err());
     assert!(exlr8::verify_sha256(&ov_path, &bad, None).is_err());
     assert!(exlr8::verify_sha256(&dir.join("missing.safetensors"), &got, None).is_err());
+}
+
+fn check_vocab_compose(dir: &Path) {
+    let (fd, out, inp) = (dir.join("fp8_row"), 16usize, 256usize);
+    let sg: Vec<_> = (0..inp).map(|j| (j * 7 + 3) % 3 == 0).collect();
+    let bn: Vec<_> = (0..inp).map(|j| ((j % 9) as f32 - 4.0) * 0.25).collect();
+    let on: Vec<_> = (0..inp).map(|j| ((j % 11) as f32 - 5.0) * 0.5).collect();
+    let fp = |i| (((i * 19 + 5) % 120) as u8) | if i % 5 == 0 { 0x80 } else { 0 };
+    let (bf, be): (Vec<_>, _) = ((0..out * inp).map(fp).collect(), ramp(out * inp, 13));
+    let bs: Vec<_> = (0..out).map(|r| 0.5 + (r as f32) * 0.125).collect();
+    let os: Vec<_> = (0..out).map(|r| 0.75 + (r as f32) * 0.25).collect();
+    let flip = |src: &[u8], s: &[bool], rows: usize, el: usize| {
+        let mut v = src.to_vec();
+        for (r, j) in (0..rows).flat_map(|r| (0..s.len()).map(move |j| (r, j))) {
+            v[(r * s.len() + j) * el + el - 1] ^= u8::from(s[j]) << 7;
+        }
+        v
+    };
+    let mk = |p: &Path, e: &[u8], h: &[u8], s: &[f32], ck: Option<&[u8]>, n: &[u8]| {
+        let (es, hs, r5) = (floats(&bs), floats(s), record(5, out, inp, 1));
+        let mut ts = vec![
+            ("embed_tokens.record", "I64", vec![8], r5.clone()),
+            ("embed_tokens.checksum", "U64", vec![1], sum_u64(&[e, &es])),
+            ("embed_tokens.fp8", "U8", vec![out, inp], e.to_vec()),
+            ("embed_tokens.scale", "F32", vec![out], es),
+            ("lm_head.record", "I64", vec![8], r5),
+            ("lm_head.fp8", "U8", vec![out, inp], h.to_vec()),
+            ("lm_head.scale", "F32", vec![out], hs),
+            ("norm.weight", "BF16", vec![inp], n.to_vec()),
+        ];
+        ts.extend(ck.map(|c| ("lm_head.checksum", "U64", vec![1], c.to_vec())));
+        write(p, &ts);
+    };
+    let (ff, br, bsb) = (flip(&bf, &sg, out, 1), bf16_bytes(&bn), floats(&bs));
+    let (fnm, d0) = (flip(&br, &sg, 1, 2), [bf16t("norm.weight", &[1.0; 4])]);
+    let dense = |root: &Path, s| root.join(format!("dense/exlr8-{s}.safetensors"));
+    write(&dense(&fd, "dense-000"), &d0);
+    let (vp, bck) = (dense(&fd, "vocab"), sum_u64(&[&bf, &bsb]));
+    mk(&vp, &be, &bf, &bs, Some(&bck), &br);
+    let vn = bf16t("vocab.norm.weight", &on);
+    let ls = f32t("vocab.lm_head.scale", &os);
+    write_overlay(&fd, "both", &EMPTY, &[vn.clone(), ls.clone()]);
+    write_overlay(&fd, "norm_only", &EMPTY, &[vn]);
+    write_overlay(&fd, "scale_only", &EMPTY, &[ls]);
+    let es = f32t("vocab.embed_tokens.scale", &os);
+    write_overlay(&fd, "emb_scale", &EMPTY, &[es]);
+    let (tv_ok, ok_ck) = (dir.join("tv-ok.st"), sum_u64(&[&ff, &bsb]));
+    mk(&tv_ok, &be, &ff, &bs, Some(&ok_ck), &fnm);
+    let (nm, lh) = ("model.norm.weight", "lm_head.weight");
+    let x: Vec<_> = (0..inp).map(|j| ((j % 7) as f32 - 3.0) * 0.125).collect();
+    let mv = |r: &Release, o: usize, k: usize, xv: &[f32]| -> Vec<f32> {
+        let (nw, w) = (r.floats(nm).unwrap(), r.floats(lh).unwrap());
+        let h: Vec<_> = xv.iter().zip(&nw).map(|(a, b)| a * b).collect();
+        let dot = |r: &[f32]| r.iter().zip(&h).map(|(u, v)| u * v).sum();
+        w.chunks_exact(k).take(o).map(dot).collect()
+    };
+    let wb = flip(&bf16_bytes(&on), &sg, 1, 2);
+    let neg = |(&v, &f): (&f32, &bool)| if f { -v } else { v };
+    let wf: Vec<_> = on.iter().zip(&sg).map(neg).collect();
+    let open = |m: &str, p: Option<&Path>| exlr8::open_manifest_vocab(&fd, Some(m), p);
+    for m in ["both", "norm_only", "scale_only"] {
+        let (plain, comp) = (open(m, None).unwrap(), open(m, Some(&tv_ok)).unwrap());
+        assert_eq!(mv(&comp, out, inp, &x), mv(&plain, out, inp, &x), "{m}");
+        let (pk, rb) = (Offer::packed(&comp, lh).unwrap(), (inp / 128) * 132);
+        let ax = Offer::packed_axis(&comp, lh, 0, (4, 8)).unwrap();
+        assert_eq!(ax, pk[4 * rb..12 * rb]);
+        if m != "scale_only" {
+            assert!(comp.raw_location(nm).unwrap().is_none());
+            assert_eq!(comp.floats(nm).unwrap(), wf);
+            assert_eq!(Offer::packed(&comp, nm).unwrap(), wb);
+            assert_eq!(Offer::packed_rows(&comp, nm, (8, 16)).unwrap(), wb[16..48]);
+            assert_eq!(Offer::float_rows(&comp, nm, (8, 16)).unwrap(), wf[8..24]);
+        }
+    }
+    let re = open("both", Some(&tv_ok)).unwrap();
+    assert_eq!(re.with_vocab_override(&vp).unwrap().floats(nm).unwrap(), on);
+    let em = open("emb_scale", Some(&tv_ok)).unwrap();
+    let ew = em.floats("model.embed_tokens.weight").unwrap();
+    assert_eq!(ew.len(), out * inp);
+    let (mut xn, mut xc, mut xs, mut xe) = (on, ff.clone(), bs.clone(), be.clone());
+    (xn[0], xc[inp + 5], xs[0], xe[0]) =
+        (bn[0] + 1.0, xc[inp + 5] ^ 0x80, xs[0] + 0.5, xe[0] ^ 0x80);
+    let xnb = bf16_bytes(&xn);
+    for (tag, ms, e, h, s, n) in [
+        ("mag", &["both"][..], &be[..], &ff[..], &bs[..], &xnb[..]),
+        ("col", &["both"], &be, &xc, &bs, &fnm),
+        ("sc", &["both", "scale_only"], &be, &ff, &xs, &fnm),
+        ("emb", &["emb_scale"], &xe, &ff, &bs, &fnm),
+    ] {
+        let p = dir.join(format!("tv-{tag}.st"));
+        mk(&p, e, h, s, Some(&sum_u64(&[h, &floats(s)])), n);
+        for &m in ms {
+            let msg = open(m, Some(&p)).err().expect(tag).to_string();
+            assert!(msg.contains("conflict"), "{tag}/{m}: {msg}");
+        }
+    }
+    let (mut bck2, tv_ck, tv_nc) = (ok_ck, dir.join("tv-ck.st"), dir.join("tv-nc.st"));
+    bck2[0] ^= 0xFF;
+    mk(&tv_ck, &be, &ff, &bs, Some(&bck2), &fnm);
+    mk(&tv_nc, &be, &ff, &bs, None, &fnm);
+    let pre = exlr8::open_manifest(&fd, Some("both")).unwrap();
+    assert_eq!(pre.floats(lh).unwrap().len(), out * inp);
+    assert!(pre.with_vocab_override(&tv_ck).unwrap().floats(lh).is_err());
+    let nc = open("scale_only", Some(&tv_nc)).unwrap();
+    let msg = nc.floats(lh).unwrap_err().to_string();
+    assert!(msg.contains("missing base checksum"));
+    // BF16 lm_head sign-flip composition parity.
+    let (bd, r6, bx) = (dir.join("bf16"), record(6, 4, 4, 0), [0.5, -1.0, 2.0, 0.25]);
+    let bw: Vec<_> = (0..16).map(|i| (i as f32 - 7.5) * 0.25).collect();
+    let (bn2, bon) = ([1.0, -2.0, 0.5, 3.0], [2.0, 1.5, -1.0, 0.25]);
+    let bsg = [true, false, true, false];
+    let (bw0, bn0) = (bf16_bytes(&bw), bf16_bytes(&bn2));
+    let mkb = |p: &Path, w, n| {
+        let r = ("lm_head.record", "I64", vec![8], r6.clone());
+        let h = ("lm_head.bf16", "BF16", vec![4, 4], w);
+        write(p, &[r, h, ("norm.weight", "BF16", vec![4], n)]);
+    };
+    write(&dense(&bd, "dense-000"), &d0);
+    mkb(&dense(&bd, "vocab"), bw0.clone(), bn0.clone());
+    write_overlay(&bd, "ov", &EMPTY, &[bf16t("vocab.norm.weight", &bon)]);
+    let tv_bf = dir.join("tv-bf16.st");
+    mkb(&tv_bf, flip(&bw0, &bsg, 4, 2), flip(&bn0, &bsg, 1, 2));
+    let bp = exlr8::open_manifest_vocab(&bd, Some("ov"), None).unwrap();
+    let bc = exlr8::open_manifest_vocab(&bd, Some("ov"), Some(&tv_bf)).unwrap();
+    assert!(bc.raw_location(nm).unwrap().is_none());
+    assert_eq!(bc.floats(nm).unwrap(), [-2.0, 1.5, 1.0, 0.25]);
+    assert_eq!(mv(&bc, 4, 4, &bx), mv(&bp, 4, 4, &bx));
 }
 
 /// Tests `matrices` metadata and `int8 gG` dense matrices.
@@ -641,11 +741,7 @@ fn check_int8(dir: &Path) {
     ];
     for (i, (from, to, set, why)) in bads.into_iter().enumerate() {
         let path = dir.join(format!("bad{i}.safetensors"));
-        let meta = if from.is_empty() {
-            descs.to_string()
-        } else {
-            descs.replacen(from, to, 1)
-        };
+        let meta = descs.replacen(from, to, 1);
         build(&path, &meta, &|all| {
             set.iter().for_each(|&(t, b, v)| all[t].3[b] = v)
         });
@@ -671,7 +767,7 @@ fn check_matrices_width(dir: &Path) {
         );
         format::record(View::plain(&File::open(&path).unwrap()), "tr")
     };
-    for (i, (fmt, rec0, raw, want)) in [
+    let cases = [
         ("trellis k1", 1, -104, Ok(4)),
         ("trellis k1", 1, 1, Ok(4)),
         ("trellis k1", 1, 0, Ok(4)),
@@ -681,10 +777,8 @@ fn check_matrices_width(dir: &Path) {
         ("trellis k1", 1, 2, Err("field 3 2, not 1")),
         ("trellis k1", 1, -101, Err("field 3 -101, not 1")),
         ("mxfp8", 3, -104, Err("field 3 -104, not 0")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    for (i, (fmt, rec0, raw, want)) in cases.into_iter().enumerate() {
         let got = open(&format!("w{i}"), fmt, [rec0, 16, 16, raw, 0, 0, 0, 0]);
         match (got, want) {
             (Ok(rec), Ok(k4)) => assert_eq!(rec.k4, k4, "case {i}"),
