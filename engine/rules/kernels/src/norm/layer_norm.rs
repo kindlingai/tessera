@@ -3,7 +3,7 @@
 use crate::WIDE;
 use crate::norm::add_rms_norm::add_operands;
 use crate::norm::lane_norm::{
-    RowCfg, RowSpec, row_base, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
+    RowCfg, RowSpec, row_body, row_launches, row_load, row_needs, row_shape, row_tag,
 };
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, plan_entry, writable};
@@ -119,7 +119,18 @@ fn ln_spec(k: &LayerNorm) -> RowSpec {
         biased: k.biased,
         save_sum: k.save_sum,
         reload_sum,
-        ..row_base!(k, a_form)
+        ..RowSpec::base(
+            k.lanes,
+            k.width,
+            k.block,
+            k.warps,
+            k.cache_trips,
+            k.ahead,
+            k.a_form,
+            k.w_form,
+            k.out_form,
+            k.weighted,
+        )
     }
 }
 

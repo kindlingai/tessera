@@ -609,25 +609,6 @@ pub(crate) struct RowSpec {
     pub strided_in: bool,
 }
 
-/// `RowSpec::base` over the row fields of kernel `$k`.
-macro_rules! row_base {
-    ($k:ident, $a_form:ident) => {
-        $crate::norm::lane_norm::RowSpec::base(
-            $k.lanes,
-            $k.width,
-            $k.block,
-            $k.warps,
-            $k.cache_trips,
-            $k.ahead,
-            $k.$a_form,
-            $k.w_form,
-            $k.out_form,
-            $k.weighted,
-        )
-    };
-}
-pub(crate) use row_base;
-
 impl RowSpec {
     /// Base spec for plain row norm, overridable for fused variants.
     #[allow(clippy::too_many_arguments)]
@@ -913,7 +894,18 @@ fn norm_spec(k: &LaneNorm) -> RowSpec {
         plus_one: k.plus_one,
         w_groups: k.w_groups,
         strided_in: k.strided_in(),
-        ..row_base!(k, x_form)
+        ..RowSpec::base(
+            k.lanes,
+            k.width,
+            k.block,
+            k.warps,
+            k.cache_trips,
+            k.ahead,
+            k.x_form,
+            k.w_form,
+            k.out_form,
+            k.weighted,
+        )
     }
 }
 
