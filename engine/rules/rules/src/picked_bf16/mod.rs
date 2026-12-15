@@ -33,6 +33,8 @@ tessera_registry::knob_table! {
     grp_max_rpe = 6, chip "sm_121";
     grp_warps = 4, knob 1..=8;
     grp_min_blocks = 4, knob 1..=8;
+    grp_rn = 1, knob 1..=8;
+    grp_rn = 4, chip "sm_121";
 }
 
 pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
