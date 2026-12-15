@@ -464,8 +464,8 @@ fn check_dit_groups() {
         put(&root, "exlr8-vocab", profile, &[]);
         let dense = format!("exlr8-dense-{tower}-000");
         put(&root, &dense, profile, &refs(&tr));
-        let extra = refs(&[ship(&shipped, 3.0)]);
-        put(&root, "exlr8-extra-shipped-000", profile, &extra);
+        let extra = [ship(&shipped, 3.0)];
+        put(&root, "exlr8-extra-shipped-000", profile, &refs(&extra));
         let release = Release::open(&dir.join(&root));
         let slices = release.slices();
         let name = format!("{at}attn.to_q.weight");
