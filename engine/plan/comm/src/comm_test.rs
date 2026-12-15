@@ -210,3 +210,91 @@ fn socket_large_put() {
         assert_eq!(rx.read(span).unwrap(), payload);
     }
 }
+
+#[test]
+fn sockets_zero_threads() {
+    let (bar0, bar1) = (std::sync::Barrier::new(3), std::sync::Barrier::new(3));
+    std::thread::scope(|sc| {
+        for (r, p) in connected().into_iter().enumerate() {
+            let (mut sock, b0, b1) = (Sockets::over(r as u32, p).unwrap(), &bar0, &bar1);
+            sc.spawn(move || {
+                b0.wait();
+                #[cfg(target_os = "linux")]
+                let tids = || -> std::collections::BTreeSet<_> {
+                    let rd = std::fs::read_dir("/proc/self/task").unwrap();
+                    rd.flatten().map(|e| e.file_name()).collect()
+                };
+                #[cfg(target_os = "linux")]
+                let (base, mut extra) = ((r == 0).then(tids), std::collections::BTreeSet::new());
+                for k in 0..32u8 {
+                    assert_eq!(sock.exchange(&[k.wrapping_add(r as u8)]).unwrap()[0], [k]);
+                    assert!(sock.exchange(&[]).unwrap().iter().all(Vec::is_empty));
+                    let m = vec![k ^ r as u8; 64];
+                    assert_eq!(sock.exchange(&m).unwrap()[2], vec![k ^ 2; 64]);
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref b) = base {
+                        extra.extend(tids().difference(b).cloned());
+                    }
+                }
+                let big = 128 << 10;
+                let asym = vec![r as u8; if r == 0 { big } else { r - 1 }];
+                let ga = sock.exchange(&asym).unwrap();
+                assert_eq!((ga[0].len(), ga[1].len(), &ga[2]), (big, 0, &vec![2]));
+                let gs = sock.exchange(&vec![r as u8 + 7; big]).unwrap();
+                assert_eq!((gs[0].len(), gs[2][999]), (big, 9));
+                b1.wait();
+                #[cfg(target_os = "linux")]
+                if let Some(ref b) = base {
+                    extra.extend(tids().difference(b).cloned());
+                    assert!(extra.is_empty(), "spawned tids: {extra:?}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn control_inline_spill() {
+    use crate::ControlTransport;
+    use std::{cell::Cell, rc::Rc};
+    struct Counted<T>(T, Rc<Cell<usize>>);
+    impl<T: Transport> Transport for Counted<T> {
+        fn rank(&self) -> u32 {
+            self.0.rank()
+        }
+        fn ranks(&self) -> u32 {
+            self.0.ranks()
+        }
+        fn exchange(&mut self, m: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+            self.1.set(self.1.get() + 1);
+            self.0.exchange(m)
+        }
+    }
+    let w = Duration::from_secs(10);
+    let m2 = Memory::ranks(2, &exchange_regions(2, 64)).pop().unwrap();
+    let m3 = Memory::ranks(3, &exchange_regions(3, 64)).pop().unwrap();
+    let bad = ControlTransport::new(Blocking::new(m2, 64, w), Blocking::new(m3, 64, w), 64);
+    assert!(matches!(bad, Err(Error::Fit(_))));
+    let f = Memory::ranks(3, &exchange_regions(3, 128));
+    let s = Memory::ranks(3, &exchange_regions(3, 4096));
+    std::thread::scope(|sc| {
+        for (r, (fl, sl)) in f.into_iter().zip(s).enumerate() {
+            sc.spawn(move || {
+                let (fc, slc) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+                let cf = Counted(Blocking::new(fl, 128, w), fc.clone());
+                let cs = Counted(Blocking::new(sl, 4096, w), slc.clone());
+                let mut ctl = ControlTransport::new(cf, cs, 64).unwrap();
+                assert_eq!(ctl.exchange(&[]).unwrap(), vec![Vec::<u8>::new(); 3]);
+                assert_eq!(ctl.exchange(&[r as u8]).unwrap()[2], [2]);
+                let m64 = vec![r as u8 + 5; 64];
+                assert_eq!(ctl.exchange(&m64).unwrap()[1], vec![6u8; 64]);
+                assert_eq!((fc.get(), slc.get()), (3, 0));
+                let asym = vec![r as u8; if r == 0 { 1024 } else { r - 1 }];
+                let g = ctl.exchange(&asym).unwrap();
+                assert_eq!((g[0].len(), g[1].is_empty(), &g[2]), (1024, true, &vec![2]));
+                assert_eq!(ctl.exchange(&[99 + r as u8]).unwrap()[2], vec![101]);
+                assert_eq!((fc.get(), slc.get()), (5, 1));
+            });
+        }
+    });
+}
