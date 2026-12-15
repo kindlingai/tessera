@@ -146,6 +146,10 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -171,6 +175,10 @@
         },
         {
           "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
           "takes": true
         },
         {
@@ -564,6 +572,10 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -589,6 +601,10 @@
         },
         {
           "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
           "takes": true
         },
         {
@@ -1046,6 +1062,10 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -1071,6 +1091,10 @@
         },
         {
           "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
           "takes": true
         },
         {
@@ -1486,6 +1510,10 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -1511,6 +1539,10 @@
         },
         {
           "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
           "takes": true
         },
         {
@@ -1772,6 +1804,10 @@
           "takes": true
         },
         {
+          "flag": "--api-key",
+          "takes": true
+        },
+        {
           "flag": "--profile-only",
           "takes": false
         },
@@ -1837,6 +1873,10 @@
         },
         {
           "flag": "--json",
+          "takes": false
+        },
+        {
+          "flag": "--events-jsonl",
           "takes": false
         },
         {
@@ -1960,6 +2000,10 @@
           "takes": true
         },
         {
+          "flag": "--bounded-kv-pool",
+          "takes": true
+        },
+        {
           "flag": "--reuse-prefix",
           "takes": false
         },
@@ -1985,6 +2029,10 @@
         },
         {
           "flag": "--recall-store",
+          "takes": true
+        },
+        {
+          "flag": "--recall-tier",
           "takes": true
         },
         {
@@ -2089,10 +2137,6 @@
         },
         {
           "flag": "--max-connections",
-          "takes": true
-        },
-        {
-          "flag": "--api-key",
           "takes": true
         },
         {
@@ -2259,6 +2303,10 @@
               "takes": true
             },
             {
+              "flag": "--bounded-kv-pool",
+              "takes": true
+            },
+            {
               "flag": "--reuse-prefix",
               "takes": false
             },
@@ -2284,6 +2332,10 @@
             },
             {
               "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-tier",
               "takes": true
             },
             {
@@ -2345,6 +2397,10 @@
               "takes": true
             },
             {
+              "flag": "--bounded-kv-pool",
+              "takes": true
+            },
+            {
               "flag": "--reuse-prefix",
               "takes": false
             },
@@ -2370,6 +2426,10 @@
             },
             {
               "flag": "--recall-store",
+              "takes": true
+            },
+            {
+              "flag": "--recall-tier",
               "takes": true
             },
             {
@@ -2434,6 +2494,10 @@
             },
             {
               "flag": "--image-size",
+              "takes": true
+            },
+            {
+              "flag": "--manifest",
               "takes": true
             },
             {

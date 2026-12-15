@@ -8,8 +8,9 @@ use tessera_engine::minimax_h3::decode::{Cube, Vae};
 use tessera_engine::minimax_h3::plan::{self, Clip, FPS};
 use tessera_engine::minimax_h3::{self as h3, Config, vae};
 use tessera_engine::progress::Progress;
-use tessera_engine::{Graph, Model, Pins, Recipe, Settings, Tensor, Weight};
-use tessera_tasks::api::{GenerateVideo, Image, Tokens, Video, VideoRequest};
+use tessera_engine::{Graph, Model, Pins, Settings, Tensor, Weight};
+use tessera_tasks::api::{GenerateVideo, Image, Refused, Tokens, Video, VideoRequest};
+use tessera_tasks::flow::{self, Lower};
 use tessera_tasks::klein::noise;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
@@ -61,6 +62,8 @@ struct Pipeline {
     dir: PathBuf,
     settings: Settings,
     config: Overrides,
+    lower: Lower,
+    progress: Progress,
     knobs: Knobs,
     tokenizer: Hf,
     vae: Vae,
@@ -79,18 +82,50 @@ fn read<T>(
 
 /// A runner for `graph` with `weights` loaded.
 fn runner(
-    graph: Graph,
-    weights: &[Weight],
-    pins: Pins,
+    (graph, weights, pins): (Graph, &[Weight], Pins),
+    label: &str,
+    lower: &Lower,
     settings: &Settings,
+    progress: &Progress,
 ) -> Result<Model, Error> {
-    let recipe = Recipe {
-        pins,
-        ..Recipe::default()
-    };
+    let recipe = lower.stage(pins);
     let mut model = Model::open(graph, &recipe, settings)?;
+    lower.check(label, &mut model, progress)?;
     model.load(weights)?;
     Ok(model)
+}
+
+/// A clip matching `asked` seconds within `[least, most]`.
+pub(crate) fn clip_for(
+    asked: f64,
+    [least, most]: [f64; 2],
+    [per, keep]: [usize; 2],
+    canvas: [usize; 2],
+    ratio: usize,
+) -> Result<Clip, Refused> {
+    if !(least..=most).contains(&asked) {
+        return Err(Refused(
+            format!("clips run {least} to {most} seconds, not {asked}"),
+            "seconds",
+        ));
+    }
+    let frames = (asked * FPS).ceil() as usize;
+    let mut clip = Clip::new(frames, [per, keep], canvas, ratio);
+    if clip.frames as f64 / FPS > most {
+        // Step back one latent stride so `most` seconds stays valid.
+        let down = clip.frames.saturating_sub(per);
+        if down >= keep && down as f64 / FPS >= least {
+            clip = Clip::new(down, [per, keep], canvas, ratio);
+        }
+    }
+    let seconds = clip.frames as f64 / FPS;
+    if seconds > most {
+        return Err(Refused(
+            format!("{asked} seconds round up to {seconds:.1}, past {most}"),
+            "seconds",
+        ));
+    }
+    Ok(clip)
 }
 
 impl Pipeline {
@@ -98,8 +133,8 @@ impl Pipeline {
     fn open(
         dir: PathBuf,
         settings: Settings,
-        config: Overrides,
-        progress: &Progress,
+        (config, lower): (Overrides, Lower),
+        progress: Progress,
     ) -> Result<Self, Error> {
         let knobs = Knobs::read(&config)?;
         let tokenizer = Hf::open(&dir.join("tokenizer/tokenizer.json"))?;
@@ -109,16 +144,89 @@ impl Pipeline {
             std: k.need(&["latents_std"]),
             rate: k.need(&["sampling_rate"]),
         })?;
-        progress.note("minimax-h3 ready");
-        Ok(Self {
+        let pipeline = Self {
             dir,
             settings,
             config,
+            lower,
+            progress,
             knobs,
             tokenizer,
             vae,
             sound,
-        })
+        };
+        if tessera_engine::sizer::counting() {
+            pipeline.probe_size()?;
+        }
+        pipeline.progress.note("minimax-h3 ready");
+        Ok(pipeline)
+    }
+
+    /// Probes each sequential stage so `tesserax size` counts weights.
+    fn probe_size(&self) -> Result<(), Error> {
+        let patch = self.patch_size()?;
+        let multiple = (self.vae.ratio[0] * patch[2]) as u64;
+        let canvas = plan::canvas(ASPECT, multiple, self.knobs.canvas[0], self.knobs.canvas[1])
+            .map_err(|e| Error::from(Refused(e, "size")))?
+            .map(|v| v as usize);
+        let clip = Clip::new(FRAMES, self.vae.per(), canvas, self.vae.ratio[0]);
+        let dirs = [self.dir.join("text_encoder"), self.dir.join("tokenizer")];
+        let te_cfg = self.config.under("text_encoder");
+        let t = tapped(
+            dirs.each_ref().map(|d| d.as_path()),
+            [1, 1],
+            &[self.knobs.layer],
+            &te_cfg,
+            self.lower.diffusers_manifest(&self.dir, false),
+        )?;
+        drop(Model::open(
+            t.graph,
+            &self.lower.stage(t.pins),
+            &self.settings,
+        )?);
+
+        let rows = clip.video_rows(patch) as u64;
+        let audio_rows = (clip.audio * 2) as u64;
+        let m = self.lower.diffusers_manifest(&self.dir, true);
+        let (tf_graph, _, tf_pins) =
+            minimax_h3::transformer(&self.dir, [1, 1, rows, audio_rows], &self.config, m)?;
+        drop(Model::open(
+            tf_graph,
+            &self.lower.stage(tf_pins),
+            &self.settings,
+        )?);
+
+        let [_, h, w] = clip.latent;
+        let [per, chunk] = [self.vae.ratio[0], self.vae.chunk()];
+        let tile = self.vae.tile[0].map(|side| side / per);
+        let bound = 2 * chunk * tile[0].min(h) * tile[1].min(w);
+        let vae_graph = minimax_h3_vae::graph(&self.dir, [1, bound as u64], &self.config)?;
+        let (_, vae_pins) = minimax_h3_vae::weights(&self.dir, &vae_graph)?;
+        drop(Model::open(
+            vae_graph,
+            &self.lower.stage(vae_pins),
+            &self.settings,
+        )?);
+
+        let audio_graph = minimax_h3_audio::graph(&self.dir, [2, clip.audio as u64], &self.config)?;
+        let (_, audio_pins) = minimax_h3_audio::weights(&self.dir, &audio_graph)?;
+        drop(Model::open(
+            audio_graph,
+            &self.lower.stage(audio_pins),
+            &self.settings,
+        )?);
+        Ok(())
+    }
+
+    fn patch_size(&self) -> Result<[usize; 3], Error> {
+        let patch: Vec<usize> = read(&self.config, &self.dir, "transformer/config.json", |k| {
+            k.need(&["patch_size"])
+        })?;
+        let patch: [usize; 3] = patch.try_into().map_err(|_| "a 3-axis `patch_size`")?;
+        if patch[0] != 1 {
+            return Err("the transformer patches over one latent frame".into());
+        }
+        Ok(patch)
     }
 
     /// Rows of the conditioning layer for `ids`, `[ids.len(), width]`.
@@ -126,23 +234,20 @@ impl Pipeline {
         let n = ids.len();
         let dirs = [self.dir.join("text_encoder"), self.dir.join("tokenizer")];
         let config = self.config.under("text_encoder");
+        let m = self.lower.diffusers_manifest(&self.dir, false);
         let t = tapped(
             dirs.each_ref().map(|d| d.as_path()),
             [1, n as u64],
             &[self.knobs.layer],
             &config,
+            m,
         )?;
-        let recipe = Recipe {
-            pins: t.pins,
-            ..Recipe::default()
-        };
-        let count = t.graph.weights.len() as u32;
-        let mut model = Model::open(t.graph, &recipe, &self.settings)?;
-        t.weights.each_counted(
-            &Progress::default(),
-            count,
-            |_| None,
-            |at, w| model.load_one(at, w),
+        let mut model = flow::load_with(
+            (t.graph, t.weights, t.pins),
+            "text_encoder",
+            &self.lower,
+            &self.settings,
+            &self.progress,
         )?;
         // Each row reads the rows before it, and itself.
         let lists = (0..n).flat_map(|r| (0..n).map(move |j| if j <= r { j } else { n }));
@@ -167,23 +272,19 @@ impl Pipeline {
         let rows = clip.video_rows(patch);
         let audio_rows = clip.audio * 2;
         let sizes = [1, n as u64, rows as u64, audio_rows as u64];
-        let t = minimax_h3::transformer(&self.dir, sizes, &self.config)?;
+        let m = self.lower.diffusers_manifest(&self.dir, true);
+        let built = minimax_h3::transformer(&self.dir, sizes, &self.config, m)?;
         let config = read(&self.config, &self.dir, "transformer/config.json", |k| {
             Config::read(k, 1, n as u64, [rows as u64, audio_rows as u64])
         })?;
         let [width, video_in, audio_in] =
             [config.text_dim, config.patch, config.audio_in].map(|v| v as usize);
-        let recipe = Recipe {
-            pins: t.pins,
-            ..Recipe::default()
-        };
-        let count = t.graph.weights.len() as u32;
-        let mut model = Model::open(t.graph, &recipe, &self.settings)?;
-        t.weights.each_counted(
-            &Progress::default(),
-            count,
-            |_| None,
-            |at, w| model.load_one(at, w),
+        let mut model = flow::load_with(
+            built,
+            "transformer",
+            &self.lower,
+            &self.settings,
+            &self.progress,
         )?;
         let at = plan::positions(n, clip, patch, 2);
         let turned = config.turned() as usize;
@@ -246,7 +347,13 @@ impl Pipeline {
         })?;
         let graph = minimax_h3_vae::graph(&self.dir, [1, bound as u64], &self.config)?;
         let (weights, pins) = minimax_h3_vae::weights(&self.dir, &graph)?;
-        let mut model = runner(graph, &weights, pins, &self.settings)?;
+        let mut model = runner(
+            (graph, &weights, pins),
+            "vae",
+            &self.lower,
+            &self.settings,
+            &self.progress,
+        )?;
         let pixel = [3, self.vae.ratio[1], per];
         let mut decode = |z: &Cube| -> Result<Cube, Error> {
             let [c, f, h, w] = z.dims;
@@ -307,7 +414,13 @@ impl Pipeline {
             .collect();
         let graph = minimax_h3_audio::graph(&self.dir, [2, clip.audio as u64], &self.config)?;
         let (weights, pins) = minimax_h3_audio::weights(&self.dir, &graph)?;
-        let mut model = runner(graph, &weights, pins, &self.settings)?;
+        let mut model = runner(
+            (graph, &weights, pins),
+            "audio_vae",
+            &self.lower,
+            &self.settings,
+            &self.progress,
+        )?;
         let input = Tensor::f32(vec![2, clip.audio, width], latents);
         let out = model.run_refs(&[&input])?;
         let wave = out[0].floats()?;
@@ -316,13 +429,7 @@ impl Pipeline {
 
     /// The clip `request` asks for.
     fn generate(&self, request: &VideoRequest) -> Result<Video, Error> {
-        let patch: Vec<usize> = read(&self.config, &self.dir, "transformer/config.json", |k| {
-            k.need(&["patch_size"])
-        })?;
-        let patch: [usize; 3] = patch.try_into().map_err(|_| "a 3-axis `patch_size`")?;
-        if patch[0] != 1 {
-            return Err("the transformer patches over one latent frame".into());
-        }
+        let patch = self.patch_size()?;
         let [per, keep] = self.vae.per();
         let multiple = (self.vae.ratio[0] * patch[2]) as u64;
         let [height, width] = plan::canvas(
@@ -330,22 +437,20 @@ impl Pipeline {
             multiple,
             self.knobs.canvas[0],
             self.knobs.canvas[1],
-        )?
+        )
+        .map_err(|e| Error::from(Refused(e, "size")))?
         .map(|v| v as usize);
-        let [least, most] = self.knobs.seconds;
         let asked = request.seconds.unwrap_or(FRAMES as f64 / FPS);
-        if !(least..=most).contains(&asked) {
-            return Err(format!("clips run {least} to {most} seconds, not {asked}").into());
-        }
-        let frames = (asked * FPS).ceil() as usize;
-        let clip = Clip::new(frames, [per, keep], [height, width], self.vae.ratio[0]);
-        let seconds = clip.frames as f64 / FPS;
-        if seconds > most {
-            return Err(format!("{asked} seconds round up to {seconds:.1}, past {most}").into());
-        }
+        let clip = clip_for(
+            asked,
+            self.knobs.seconds,
+            [per, keep],
+            [height, width],
+            self.vae.ratio[0],
+        )?;
         let ids = self.tokenizer.encode_special(&request.prompt)?;
         if ids.is_empty() {
-            return Err("the prompt has no tokens".into());
+            return Err(Refused("the prompt has no tokens".into(), "prompt").into());
         }
         let text = self.encode(&ids)?;
         let steps = request.steps.unwrap_or(self.knobs.steps);
@@ -366,10 +471,10 @@ pub struct Clips(Worker<Pipeline>);
 pub fn open(
     dir: PathBuf,
     settings: Settings,
-    config: Overrides,
+    (config, lower): (Overrides, Lower),
     progress: Progress,
 ) -> Result<Clips, Error> {
-    Worker::spawn(move || Pipeline::open(dir, settings, config, &progress)).map(Clips)
+    Worker::spawn(move || Pipeline::open(dir, settings, (config, lower), progress)).map(Clips)
 }
 
 impl GenerateVideo for Clips {

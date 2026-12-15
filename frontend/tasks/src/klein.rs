@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::api::{GenerateImage, Image, Sizes};
 use crate::features::Features;
-use crate::flow::{Flow, Flow3, Hook, Scripted, euler, guide};
+use crate::flow::{Flow, Flow3, Hook, Lower, Scripted, euler, guide};
 use crate::pictures::Pictures;
 use crate::worker::{Words, Worker};
 use std::path::{Path, PathBuf};
@@ -145,12 +145,12 @@ impl Field {
         &mut self,
         x: &[f32],
         text: &[f32],
-        side: usize,
+        grid: [usize; 2],
         at: [f32; 2],
     ) -> Result<Vec<f32>, Error> {
         match self {
-            Field::Two(f) => f.velocity(x, text, side, at[0]),
-            Field::Three(f) => f.velocity(x, text, side, at),
+            Field::Two(f) => f.velocity(x, text, grid, at[0]),
+            Field::Three(f) => f.velocity(x, text, grid, at),
         }
     }
 }
@@ -171,12 +171,13 @@ pub struct Klein {
     dir: PathBuf,
     settings: Settings,
     config: Overrides,
+    lower: Lower,
     loras: Vec<LoraSpec>,
     pipeline: Pipeline,
     tokenizer: Hf,
     features: Option<Features>,
     flow: Option<Field>,
-    pictures: Option<(usize, Pictures)>,
+    pictures: Option<([usize; 2], Pictures)>,
     /// Drop earlier stages between encode, flow, and decode.
     offload: bool,
     /// Latent tokens a side, at most.
@@ -198,7 +199,7 @@ impl Klein {
             &self.settings,
             &self.pipeline.layers,
             [seqs, self.pipeline.rows],
-            &self.config.under("text_encoder"),
+            (&self.config.under("text_encoder"), &self.lower),
             &encoding.progress(),
         )?;
         encoding.finish();
@@ -213,26 +214,15 @@ impl Klein {
     fn open_flow(&self, progress: &Progress) -> Result<Field, Error> {
         let sizes = [1, self.pipeline.rows, self.largest * self.largest];
         let flowing = progress.step("transformer", Unit::Items, None);
-        let (dir, settings, config) = (&self.dir, &self.settings, &self.config);
+        let (dir, settings, pair, prog) = (
+            &self.dir,
+            &self.settings,
+            (&self.config, &self.lower),
+            &flowing.progress(),
+        );
         let flow = match self.pipeline.kind {
-            Kind::Two => {
-                let loras = &self.loras;
-                Field::Two(Flow::open(
-                    dir,
-                    settings,
-                    sizes,
-                    config,
-                    loras,
-                    &flowing.progress(),
-                )?)
-            }
-            Kind::Three => Field::Three(Flow3::open(
-                dir,
-                settings,
-                sizes,
-                config,
-                &flowing.progress(),
-            )?),
+            Kind::Two => Field::Two(Flow::open(dir, settings, sizes, pair, &self.loras, prog)?),
+            Kind::Three => Field::Three(Flow3::open(dir, settings, sizes, pair, prog)?),
         };
         flowing.finish();
         Ok(flow)
@@ -243,14 +233,14 @@ impl Klein {
         dir: PathBuf,
         settings: Settings,
         largest: usize,
-        config: Overrides,
+        (config, lower): (Overrides, Lower),
         loras: Vec<LoraSpec>,
         progress: &Progress,
     ) -> Result<Self, Error> {
         if largest == 0 {
             return Err("--image-size must be positive".into());
         }
-        let patch = vae::config(&dir, [1, 1], &config)?.scale() as usize;
+        let patch = vae::config(&dir, [1, 1], 1, &config)?.scale() as usize;
         let largest = largest / patch;
         if largest == 0 {
             return Err("--image-size is smaller than one latent token".into());
@@ -274,6 +264,7 @@ impl Klein {
             dir,
             settings,
             config,
+            lower,
             loras,
             pipeline,
             tokenizer,
@@ -286,37 +277,40 @@ impl Klein {
             steps,
             hook: None,
         };
+        let pair = (&klein.config, &klein.lower);
         if offload {
             if counting {
                 drop(klein.open_features(progress)?);
                 drop(klein.open_flow(progress)?);
-                drop(Pictures::open(
-                    &klein.dir,
-                    &klein.settings,
-                    [largest, 1],
-                    &klein.config,
-                )?);
             }
         } else {
             klein.features = Some(klein.open_features(progress)?);
             klein.flow = Some(klein.open_flow(progress)?);
-            if counting {
-                let _ = Pictures::open(&klein.dir, &klein.settings, [largest, 1], &klein.config)?;
-            }
+        }
+        if counting {
+            let max = [largest, largest];
+            let _ = Pictures::open(&klein.dir, &klein.settings, max, 1, pair, progress)?;
         }
         Ok(klein)
     }
 
-    /// A picture `patch * side` pixels a side, from `noise` latents.
-    pub fn paint(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
-        let rows = side * side;
-        if side > self.largest || noise.len() != rows * LATENT {
-            return Err(format!("{} noise values for {rows} tokens", noise.len()).into());
+    /// A picture of `grid` (`[height, width]`) latent tokens from `noise`.
+    pub fn paint(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
+        let [h, w] = grid;
+        let rows = h * w;
+        let max_side = self.largest.saturating_mul(2);
+        if h == 0
+            || w == 0
+            || h > max_side
+            || w > max_side
+            || rows > self.largest * self.largest
+            || noise.len() != rows * LATENT
+        {
+            return Err(format!("{} noise values for {h}x{w} tokens", noise.len()).into());
         }
         let quiet = Progress::default();
         if self.offload {
-            self.flow = None;
-            self.pictures = None;
+            (self.flow, self.pictures) = (None, None);
         }
         let guidance = self.pipeline.guidance;
         let encode = |f: &mut Features| -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
@@ -327,17 +321,11 @@ impl Klein {
             }
             Ok((f.encode(&[prompt])?.remove(0), None))
         };
-        let (text, neg) = match &mut self.features {
-            Some(f) => encode(f)?,
-            None => {
-                let mut f = self.open_features(&quiet)?;
-                let pair = encode(&mut f)?;
-                if !self.offload {
-                    self.features = Some(f);
-                }
-                pair
-            }
+        let features = match &mut self.features {
+            Some(f) => f,
+            None => self.features.insert(self.open_features(&quiet)?),
         };
+        let (text, neg) = encode(features)?;
         if self.offload {
             self.features = None;
         }
@@ -352,20 +340,21 @@ impl Klein {
         };
         let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
         let velocity = |x: &[f32], at| {
-            let pos = flow.velocity(x, &text, side, at)?;
+            let pos = flow.velocity(x, &text, grid, at)?;
             match &neg {
-                Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, side, at)?, guidance)),
+                Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, grid, at)?, guidance)),
                 None => Ok(pos),
             }
         };
-        euler(&mut x, &mut times, side, hook, velocity)?;
+        euler(&mut x, &mut times, grid, hook, velocity)?;
         if self.offload {
             self.flow = None;
         }
-        if self.pictures.as_ref().is_none_or(|(s, _)| *s != side) {
+        if self.pictures.as_ref().is_none_or(|(g, _)| *g != grid) {
             self.pictures = None;
-            let p = Pictures::open(&self.dir, &self.settings, [side, 1], &self.config)?;
-            self.pictures = Some((side, p));
+            let pair = (&self.config, &self.lower);
+            let p = Pictures::open(&self.dir, &self.settings, grid, 1, pair, &quiet)?;
+            self.pictures = Some((grid, p));
         }
         let image = self.pictures.as_mut().expect("vae").1.decode(&x)?.remove(0);
         if self.offload {
@@ -381,7 +370,7 @@ impl Worker<Klein> {
         dir: PathBuf,
         settings: Settings,
         largest: usize,
-        config: Overrides,
+        (config, lower): (Overrides, Lower),
         loras: Vec<LoraSpec>,
         script: Option<PathBuf>,
         progress: Progress,
@@ -389,7 +378,7 @@ impl Worker<Klein> {
         Worker::spawn(move || {
             // The script runtime is not `Send`, so it opens here.
             let hook = script.as_deref().map(Scripted::open).transpose()?;
-            let mut klein = Klein::open(dir, settings, largest, config, loras, &progress)?;
+            let mut klein = Klein::open(dir, settings, largest, (config, lower), loras, &progress)?;
             klein.hook = hook.map(|h| Box::new(h) as Box<dyn Hook>);
             progress.note("klein loaded");
             Ok(klein)
@@ -397,7 +386,7 @@ impl Worker<Klein> {
     }
 }
 
-/// A pipeline that paints square pictures from prompts.
+/// A pipeline that paints pictures from prompts.
 pub(crate) trait Paint: Words {
     /// Pixels a token, most tokens a side, default size.
     fn extent(&self) -> [usize; 3];
@@ -405,7 +394,9 @@ pub(crate) trait Paint: Words {
     const STEP: usize;
     /// Values per latent token.
     const WIDTH: usize;
-    fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error>;
+    /// Whether non-square sizes are accepted.
+    const RECTANGULAR: bool;
+    fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error>;
 }
 
 impl Words for Klein {
@@ -417,13 +408,14 @@ impl Words for Klein {
 impl Paint for Klein {
     const STEP: usize = 1;
     const WIDTH: usize = LATENT;
+    const RECTANGULAR: bool = true;
 
     fn extent(&self) -> [usize; 3] {
         [self.patch, self.largest, 512]
     }
 
-    fn picture(&mut self, prompt: &str, side: usize, noise: &[f32]) -> Result<Image, Error> {
-        self.paint(prompt, side, noise)
+    fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
+        self.paint(prompt, grid, noise)
     }
 }
 
@@ -435,6 +427,7 @@ impl<T: Paint> GenerateImage for Worker<T> {
             step: patch * T::STEP,
             largest,
             default: largest.min(size),
+            rectangular: T::RECTANGULAR,
         }
     }
 
@@ -443,13 +436,15 @@ impl<T: Paint> GenerateImage for Worker<T> {
         prompt: &str,
         n: usize,
         seed: u32,
-        size: usize,
+        [width, height]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
         self.run(move |p| {
-            let side = size / p.extent()[0];
-            let one = |i: usize| noise(u64::from(seed) + i as u64, side * side * T::WIDTH);
-            (0..n).map(|i| p.picture(&prompt, side, &one(i))).collect()
+            let patch = p.extent()[0];
+            let grid = [height / patch, width / patch];
+            let rows = grid[0] * grid[1];
+            let one = |i: usize| noise(u64::from(seed) + i as u64, rows * T::WIDTH);
+            (0..n).map(|i| p.picture(&prompt, grid, &one(i))).collect()
         })?
     }
 }

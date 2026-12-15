@@ -33,11 +33,15 @@ fn grid_reaches_rules() {
     assert!(device.samples() > 0 && !device.name.is_empty());
     // The tiny grid does not build these rules' ops.
     let unmatched = [
+        "adaln",
+        "axes_rope",
         "balance_ids",
         "balance_ids_wide",
         "conv_span",
         "dflash_conv",
+        "gated_resid",
         "group_index",
+        "group_norm",
         "kv_norm_scatter",
         "listed_split",
         "permute_join",
@@ -48,6 +52,7 @@ fn grid_reaches_rules() {
         "split_glu",
         "ssm",
         "stacked_fused",
+        "table_rope",
         "tree_causal",
     ];
     // CPU and backend-only rules need matching hardware.

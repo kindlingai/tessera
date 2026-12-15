@@ -9,6 +9,7 @@ use tessera_tasks::qwen_image::QwenImage;
 
 const FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
+    Flag::text("--manifest", "<name>"),
     Flag::text("--script", "<file.js>"),
 ];
 
@@ -32,7 +33,16 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (dir, config, progress) = (o.model.clone(), o.config.clone(), o.progress.clone());
     let script = load.given("--script").map(PathBuf::from);
     let loras = o.overlay_config()?.overlays;
-    let klein = Worker::<Klein>::open(dir, settings, largest, config, loras, script, progress);
+    let lower = super::forward_lower(load);
+    let klein = Worker::<Klein>::open(
+        dir,
+        settings,
+        largest,
+        (config, lower),
+        loras,
+        script,
+        progress,
+    );
     load.picture(klein.map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -40,7 +50,10 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
 super::entry!(Entry {
     task: "image",
     pick: Pick::Class("QwenImage21Pipeline"),
-    flags: &[Flag::count("--image-size", "<px>")],
+    flags: &[
+        Flag::count("--image-size", "<px>"),
+        Flag::text("--manifest", "<name>"),
+    ],
     open: qwen,
 });
 
@@ -48,7 +61,8 @@ fn qwen(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let largest = load.count("--image-size", 1024);
     let (dir, config, progress) = (o.model.clone(), o.config.clone(), o.progress.clone());
-    let qwen = Worker::<QwenImage>::open(dir, settings, largest, config, progress);
+    let lower = super::forward_lower(load);
+    let qwen = Worker::<QwenImage>::open(dir, settings, largest, (config, lower), progress);
     load.picture(qwen.map_err(|e| e.to_string())?);
     Ok(())
 }

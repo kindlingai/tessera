@@ -5,197 +5,131 @@ mod record;
 mod record_test;
 
 use crate::Error;
-use crate::api::{Decide, Decided, Record, Scored};
-use crate::worker::{Words, Worker};
+use crate::api::{Decide, Decided, Record, Scored, Tokens};
 use record::{Encoded, refused};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use tessera_bundle::Overrides;
-use tessera_bundle::family::clef_head::{self, Lexicon, pack_spans};
-use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::{Model, PleStore, Recipe, Row, Settings, Tensor};
+use tessera_bundle::family::clef_head::{
+    ClefLimits, ClefPool, Lexicon, PreparedHead, prepare_head,
+};
+use tessera_engine::progress::Progress;
+use tessera_engine::{Pins, Recipe, Settings};
 use tessera_tokenize::hf::Hf;
 
-/// Scores added to options a field does not own.
-const OFF: f32 = -1e30;
-
-/// The recipe's `[config.pipeline]` bounds on one record.
-#[derive(Clone, Copy)]
-struct Limits {
-    /// Prompt tokens, the state cut to fit.
-    rows: usize,
-    fields: usize,
-    /// Options over all fields.
-    options: usize,
+/// Optional server overrides for opening Clef-2.
+pub struct ClefLoad {
+    pub manifest: Option<String>,
+    pub weight_dtype: Option<String>,
+    pub slots: Option<usize>,
+    pub batch_rows: Option<usize>,
+    pub recipe: Box<dyn FnOnce(Pins) -> Recipe + Send>,
 }
 
-impl Limits {
-    fn read(config: &Overrides) -> Result<Self, Error> {
-        let read = config.read("pipeline", None, |k| Limits {
-            rows: k.or(&["rows"], 16384),
-            fields: k.or(&["fields"], 64),
-            options: k.or(&["options"], 512),
-        });
-        read.map_err(|e| format!("clef [config.pipeline]:\n{e}").into())
-    }
-}
-
-pub struct Clef {
+struct Prep {
     tokenizer: Hf,
-    backbone: Model,
-    ple: Option<PleStore>,
-    head: Model,
     lexicon: Lexicon,
-    limits: Limits,
+    limits: ClefLimits,
 }
 
-impl Clef {
-    /// Loads the backbone and head in `dir` where `settings` say.
-    pub fn open(
-        dir: &Path,
-        settings: &Settings,
-        config: &Overrides,
-        progress: &Progress,
-    ) -> Result<Self, Error> {
-        let limits = Limits::read(config)?;
-        let reading = progress.step("read model", Unit::Items, None);
-        let sizes = [1, limits.rows as u64];
-        let h = tessera_bundle::hidden(dir, sizes, config)?;
-        let tokenizer = Hf::open_dir(dir)?;
-        let lexicon = Lexicon::open(dir)?;
-        let bounds = [limits.rows, limits.fields, limits.options].map(|n| n as u64);
-        let head = clef_head::open(dir, bounds, config)?;
-        reading.finish();
-        let backbone = crate::flow::load((h.graph, h.weights, h.pins), settings, progress)?;
-        let ple = h.ple.map(PleStore::open).transpose()?;
-        let recipe = Recipe {
-            pins: head.pins,
-            ..Recipe::default()
-        };
-        let head = Model::open_loaded(head.graph, &recipe, settings, &head.weights, progress)?;
-        Ok(Self {
-            tokenizer,
-            backbone,
-            ple,
-            head,
-            lexicon,
-            limits,
-        })
-    }
+type Ready = (Vec<u32>, Vec<Vec<String>>, PreparedHead);
 
-    /// The backbone's last hidden state of each prompt row.
-    fn rows(&mut self, ids: &[u32]) -> Result<Tensor, Error> {
-        let n = ids.len();
-        let mut inputs = vec![
-            Tensor::u32(vec![1, n], ids.to_vec()),
-            Tensor::u32(vec![1, n], (0..n as u32).collect()),
-        ];
-        if let Some(ple) = &mut self.ple {
-            let rows: Vec<Row> = ids
-                .iter()
-                .enumerate()
-                .map(|(at, &token)| Row {
-                    slot: 0,
-                    token,
-                    position: at as u32,
-                })
-                .collect();
-            let table = ple.fill(&rows, n)?;
-            let width = table.floats()?.len() / n;
-            inputs.push(table.reshaped(vec![1, n, width]));
-        }
-        let mut got = self.backbone.run(&inputs)?;
-        let hidden = got.remove(0);
-        let width = hidden.floats()?.len() / n;
-        Ok(hidden.reshaped(vec![n, width]))
-    }
-
-    /// Every field's logits for `record`.
-    pub fn decide(&mut self, record: &Record) -> Result<Decided, Error> {
-        let limits = self.limits;
-        if record.fields.len() > limits.fields {
-            return Err(refused(format!("at most {} questions", limits.fields)));
+impl Prep {
+    fn prepare(&self, record: &Record) -> Result<Ready, Error> {
+        let l = self.limits;
+        if record.fields.len() > l.fields {
+            return Err(refused(format!("at most {} questions", l.fields)));
         }
         let tokens = |text: &str| self.tokenizer.encode_special(text);
-        let Encoded { ids, fields } = record::encode(&tokens, record, limits.rows)?;
+        let Encoded { ids, fields } = record::encode(&tokens, record, l.rows)?;
         let options: usize = fields.iter().map(|f| f.options.len()).sum();
-        if options > limits.options {
+        if options > l.options {
             return Err(refused(format!(
                 "at most {} options over all questions",
-                limits.options
+                l.options
             )));
         }
-        let n = ids.len();
-        let rows = self.rows(&ids)?;
-        let width = rows.floats()?.len() / n;
         let questions: Vec<_> = fields.iter().map(|f| f.question).collect();
         let spans: Vec<_> = fields.iter().flat_map(|f| f.options.clone()).collect();
-        let (span_ids, pool_f, pool_o) = pack_spans(&questions, &spans);
-        let mut lexical = Vec::with_capacity(options * width);
-        for &(from, to) in &spans {
-            lexical.extend(self.lexicon.mean(&ids[from..to])?);
-        }
         let owner: Vec<u32> = (fields.iter().enumerate())
             .flat_map(|(i, f)| vec![i as u32; f.options.len()])
             .collect();
-        let mut member = vec![OFF; fields.len() * options];
-        for (o, &f) in owner.iter().enumerate() {
-            member[f as usize * options + o] = 0.0;
-        }
-        let inputs = [
-            rows,
-            span_ids,
-            Tensor::u32(vec![1], vec![(n - 1) as u32]),
-            pool_f,
-            pool_o,
-            Tensor::f32(vec![options, width], lexical),
-            Tensor::u32(vec![options], owner),
-            Tensor::u32(vec![fields.len()], fields.iter().map(|f| f.kind).collect()),
-            Tensor::f32(vec![fields.len(), options], member),
-        ];
-        let got = self.head.run(&inputs)?;
-        let all = got[0].floats()?;
-        let mut at = 0;
-        let mut out = Vec::with_capacity(fields.len());
-        for f in fields {
-            let next = at + f.options.len();
-            out.push(Scored {
-                names: f.names,
-                logits: all[at..next].to_vec(),
-            });
-            at = next;
-        }
-        Ok(Decided {
-            fields: out,
-            tokens: n,
-        })
+        let kinds: Vec<u32> = fields.iter().map(|f| f.kind).collect();
+        let names = fields.into_iter().map(|f| f.names).collect();
+        let head = prepare_head(&self.lexicon, &ids, &questions, &spans, &owner, &kinds)?;
+        Ok((ids, names, head))
     }
 }
 
-impl Worker<Clef> {
-    /// Opens Clef-2 on a new thread.
+fn finish(logits: Vec<f32>, names: Vec<Vec<String>>, tokens: usize) -> Decided {
+    let (mut at, mut out) = (0, Vec::with_capacity(names.len()));
+    for list in names {
+        let next = at + list.len();
+        out.push(Scored {
+            names: list,
+            logits: logits[at..next].to_vec(),
+        });
+        at = next;
+    }
+    Decided {
+        fields: out,
+        tokens,
+    }
+}
+
+/// Clef-2 worker with caller-side prep and ragged GPU micro-batching.
+pub struct ClefWorker {
+    prep: Arc<Prep>,
+    pool: ClefPool,
+}
+
+impl ClefWorker {
+    /// Opens Clef-2 on a dedicated GPU thread.
     pub fn open(
         dir: PathBuf,
         settings: Settings,
         config: Overrides,
+        load: ClefLoad,
         progress: Progress,
     ) -> Result<Self, Error> {
-        Worker::spawn(move || {
-            let clef = Clef::open(&dir, &settings, &config, &progress)?;
-            progress.note("clef loaded");
-            Ok(clef)
-        })
+        let limits = ClefLimits::read(&config, load.slots, load.batch_rows)?;
+        let tokenizer = Hf::open_dir(&dir)?;
+        let lexicon = Lexicon::open_manifest(&dir, load.manifest.as_deref())?;
+        let pool = ClefPool::open(
+            dir,
+            limits,
+            load.manifest,
+            load.weight_dtype,
+            load.recipe,
+            settings,
+            config,
+            progress,
+        )?;
+        let prep = Arc::new(Prep {
+            tokenizer,
+            lexicon,
+            limits,
+        });
+        Ok(Self { prep, pool })
     }
 }
 
-impl Decide for Worker<Clef> {
+impl Decide for ClefWorker {
     fn decide(&self, record: &Record) -> Result<Decided, Error> {
-        let record = record.clone();
-        self.run(move |c| c.decide(&record))?
+        let flight = self.pool.enter();
+        let (ids, names, head) = self.prep.prepare(record)?;
+        let tokens = ids.len();
+        let logits = self.pool.score(ids, head, flight)?;
+        Ok(finish(logits, names, tokens))
     }
 }
 
-impl Words for Clef {
-    fn words(&self) -> &Hf {
-        &self.tokenizer
+impl Tokens for ClefWorker {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.prep.tokenizer.encode_special(text)
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        self.prep.tokenizer.decode(ids)
     }
 }

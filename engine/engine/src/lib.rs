@@ -35,6 +35,9 @@ mod retune;
 #[cfg(test)]
 mod retune_test;
 mod schedule;
+mod scorer;
+#[cfg(test)]
+mod scorer_test;
 mod target;
 #[cfg(test)]
 mod target_test;
@@ -52,7 +55,8 @@ pub use probe::{Launch, Probe};
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
-pub use tessera_engine_forward::{Model, StepInput, StepRunner, diffusers_offload};
+pub use scorer::DenseScorer;
+pub use tessera_engine_forward::{Lower, Model, StepInput, StepRunner, diffusers_offload};
 pub use tessera_engine_hooks::{
     BoundedKvConfig, BoundedKvMode, Error, Event, LiveMark, PhaseState, Place, Read, Reason,
     Request, Row, Sink, ThinkLimit, ThinkPhase, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
@@ -347,6 +351,9 @@ impl Engine {
         if let Some(path) = &settings.lower_report {
             tessera_lower::report_to(path);
         }
+        if bounded_plan.is_some() {
+            bounded::check_recipe(recipe)?;
+        }
         let found = tree::entries(&graph)?;
         let (full, sparse, tree, compact) = (found.full, found.sparse, found.tree, found.compact);
         let Some(full) = full else {
@@ -441,7 +448,7 @@ impl Engine {
         let owned_sync = place.and_then(|_| {
             owned::fallback_pair(own_src, &split, own_rows, used_attn, pending, host_need)
         });
-        Ok(Self {
+        let engine = Self {
             graph,
             owned,
             split,
@@ -494,7 +501,9 @@ impl Engine {
             pool_gen: 0,
             bounded: bounded_plan.map(|p| bounded::BoundedState::new(p, slots)),
             pending_bounded: Vec::new(),
-        })
+        };
+        engine.check_bounded_layout()?;
+        Ok(engine)
     }
 
     /// Whether slots carry state that a kept prefix cannot restore.

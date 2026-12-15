@@ -2,10 +2,10 @@
 
 use super::experts::width_tag;
 use super::overlay::View;
-use super::pack::{e4m3_lut, fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
+use super::pack::{fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
 use crate::RawSpan;
 use crate::file::{Error, File};
-use crate::offer::narrow;
+use crate::offer::{e4m3_lut, narrow};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use tessera_engine::storage::Form;
@@ -26,6 +26,7 @@ pub(crate) const INT2: i64 = 10;
 pub(crate) const INT8: i64 = 11;
 
 /// A matrix's record: format, shape, quarter-bit trellis width, sharded side.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Record {
     pub(crate) format: i64,
     pub(crate) out: usize,
@@ -334,17 +335,24 @@ pub(crate) fn matrix(f: View<'_>, name: &str) -> Result<Vec<f32>, Error> {
     }
 }
 
+fn trellis_record(f: View<'_>, name: &str) -> Result<Record, Error> {
+    let r = record(f, name)?;
+    if r.format != TRELLIS {
+        return Err(Error::DType(format!(
+            "{name} is in exlr8 format {}, not trellis",
+            r.format
+        )));
+    }
+    Ok(r)
+}
+
 /// Packed codes of `name`, or `rows` as `(first, count)`.
 pub(crate) fn codes_packed(
     f: View<'_>,
     name: &str,
     rows: Option<(usize, usize)>,
 ) -> Result<Vec<u8>, Error> {
-    let r = record(f, name)?;
-    if r.format != TRELLIS {
-        let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
-        return Err(Error::DType(what));
-    }
+    let r = trellis_record(f, name)?;
     let Some((first, count)) = rows else {
         return packed(f, name, &r);
     };
@@ -378,11 +386,7 @@ pub(crate) fn turned(
     name: &str,
     rows: Option<(usize, usize)>,
 ) -> Result<Vec<u8>, Error> {
-    let r = record(f, name)?;
-    if r.format != TRELLIS {
-        let what = format!("{name} is in exlr8 format {}, not trellis", r.format);
-        return Err(Error::DType(what));
-    }
+    let r = trellis_record(f, name)?;
     pack_turned(f, name, r.out, r.inp, r.k4, r.side, rows)
 }
 

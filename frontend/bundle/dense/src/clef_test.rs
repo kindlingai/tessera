@@ -232,3 +232,160 @@ fn sharded_table_steps() {
     };
     assert!(eng.step(&[row]).unwrap()[0] < 32);
 }
+
+#[test]
+fn hidden_step_matches_whole() {
+    use tessera_engine::{PleStore, Row, StepRunner, Wants};
+    let c = parse_config(CONFIG, [1, 8]).unwrap();
+    let dir = tessera_testkit::Scratch::new("clef-hstep");
+    write(&dir, &c, true);
+    let ids_v = [3u32, 1, 4, 1, 5, 9, 2, 6];
+    let want = {
+        let mut ov = Overrides::default();
+        ov.device_embed();
+        let h = tessera_bundle_core::hidden(&dir, [1, 8], &ov).unwrap();
+        let mut ple = PleStore::open(h.ple.unwrap()).unwrap();
+        let rows: Vec<Row> = ids_v
+            .iter()
+            .enumerate()
+            .map(|(at, &token)| Row {
+                slot: 0,
+                token,
+                position: at as u32,
+            })
+            .collect();
+        let pt = ple.fill(&rows, 8).unwrap().reshaped(vec![1, 8, 32]);
+        let recipe = Recipe {
+            pins: h.pins,
+            ..Recipe::default()
+        };
+        let s = Settings {
+            backend: Pick::Cpu,
+            ..Settings::default()
+        };
+        let mut m = Model::open(h.graph, &recipe, &s).unwrap();
+        h.weights.each(|at, w| m.load_one(at, w)).unwrap();
+        let ins = [
+            Tensor::u32(vec![1, 8], ids_v.to_vec()),
+            Tensor::u32(vec![1, 8], (0..8).collect()),
+            pt,
+        ];
+        m.run(&ins).unwrap()[0].floats().unwrap().to_vec()
+    };
+    let h = tessera_bundle_core::hidden_step(&dir, [1, 8], &Overrides::default(), None)
+        .unwrap()
+        .unwrap();
+    let mut ple = PleStore::open(h.ple.unwrap()).unwrap();
+    let recipe = Recipe {
+        pins: h.pins,
+        ..Recipe::default()
+    };
+    let s = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut sr = StepRunner::open(h.graph, 8, &recipe, &s).unwrap();
+    h.weights.each(|at, w| sr.load_one(at, w)).unwrap();
+    // Two chunks twice verify pos==0 reset.
+    for _ in 0..2 {
+        let mut got = Vec::new();
+        for (start, end) in [(0usize, 3usize), (3, 8)] {
+            let len = end - start;
+            let rs: Vec<Row> = (start..end)
+                .map(|at| Row {
+                    slot: 0,
+                    token: ids_v[at],
+                    position: at as u32,
+                })
+                .collect();
+            let ins = [
+                Tensor::u32(vec![len], ids_v[start..end].to_vec()),
+                Tensor::u32(vec![len], (start as u32..end as u32).collect()),
+                Tensor::u32(vec![len], vec![0; len]),
+                ple.fill(&rs, len).unwrap(),
+            ];
+            let out = sr.run_step(0, &ins, len, end - 1, 1, Wants::ALL).unwrap();
+            got.extend_from_slice(out[0].floats().unwrap());
+        }
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn ragged_matches_single() {
+    use tessera_engine::{PleStore, Row, StepRunner, Wants};
+    let c = parse_config(CONFIG, [3, 8]).unwrap();
+    let dir = tessera_testkit::Scratch::new("clef-hragged");
+    write(&dir, &c, true);
+    let seqs: [&[u32]; 3] = [&[3, 1, 4], &[1, 5, 9, 2, 6, 5, 3], &[5, 8, 9, 7, 9]];
+    let h = tessera_bundle_core::hidden_step(&dir, [3, 8], &Overrides::default(), None)
+        .unwrap()
+        .unwrap();
+    let mut ple = PleStore::open(h.ple.unwrap()).unwrap();
+    let recipe = Recipe {
+        pins: h.pins,
+        ..Recipe::default()
+    };
+    let s = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let mut sr = StepRunner::open(h.graph, 8, &recipe, &s).unwrap();
+    h.weights.each(|at, w| sr.load_one(at, w)).unwrap();
+    let mut want = Vec::new();
+    for ids in seqs {
+        let n = ids.len();
+        let rs: Vec<Row> = ids
+            .iter()
+            .enumerate()
+            .map(|(at, &token)| Row {
+                slot: 0,
+                token,
+                position: at as u32,
+            })
+            .collect();
+        let ins = [
+            Tensor::u32(vec![n], ids.to_vec()),
+            Tensor::u32(vec![n], (0..n as u32).collect()),
+            Tensor::u32(vec![n], vec![0; n]),
+            ple.fill(&rs, n).unwrap(),
+        ];
+        let out = sr.run_step(0, &ins, n, n - 1, 1, Wants::ALL).unwrap();
+        want.push(out[0].floats().unwrap().to_vec());
+    }
+    let total: usize = seqs.iter().map(|s| s.len()).sum();
+    let (mut toks, mut pos, mut slots, mut rs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (idx, ids) in seqs.iter().enumerate() {
+        toks.extend_from_slice(ids);
+        pos.extend(0..ids.len() as u32);
+        slots.extend(std::iter::repeat_n(idx as u32, ids.len()));
+        rs.extend(ids.iter().enumerate().map(|(at, &token)| Row {
+            slot: idx as u32,
+            token,
+            position: at as u32,
+        }));
+    }
+    let ins = [
+        Tensor::u32(vec![total], toks),
+        Tensor::u32(vec![total], pos),
+        Tensor::u32(vec![total], slots),
+        ple.fill(&rs, total).unwrap(),
+    ];
+    // Run twice to verify multi-slot pos==0 reset.
+    for _ in 0..2 {
+        let out = sr.run_step(0, &ins, total, 6, 3, Wants::ALL).unwrap();
+        let all = out[0].floats().unwrap();
+        let width = all.len() / total;
+        let mut at = 0;
+        for (ids, exp) in seqs.iter().zip(&want) {
+            let next = at + ids.len() * width;
+            for (a, b) in all[at..next].iter().zip(exp) {
+                assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+            }
+            at = next;
+        }
+    }
+}

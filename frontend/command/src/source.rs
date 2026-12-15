@@ -140,6 +140,18 @@ pub(crate) fn kindling_arch<'a>(backend: &str, arch: &'a str) -> &'a str {
     }
 }
 
+/// Memory bytes for picking a `kindling:` recipe.
+pub(crate) fn kindling_bytes(spec: &str, specs: &crate::size::Specs) -> u64 {
+    let host = tessera_recipe::kindling::Spec::parse(spec)
+        .ok()
+        .and_then(|s| s.backend)
+        .is_some_and(|b| b == "host");
+    match host {
+        true => specs.host[1],
+        false => crate::size::room(specs),
+    }
+}
+
 /// The kindlingai/recipes recipe `spec` names for this machine.
 fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
     let specs = crate::size::specs(&tessera_frontend_settings::read());
@@ -147,7 +159,7 @@ fn kindling(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
         backend: &specs.backend,
         arch: kindling_arch(&specs.backend, &specs.arch),
         version: release(),
-        bytes: crate::size::room(&specs),
+        bytes: kindling_bytes(spec, &specs),
     };
     Ok(tessera_recipe::kindling::open(spec, &machine, cache)?)
 }
@@ -445,6 +457,35 @@ impl Source {
         let of = of.unwrap_or_default();
         let none = format!("no built-in model does {of}: give --recipe or --model");
         Err(Stop::Failed(none))
+    }
+
+    /// Attaches an additional progress sink before fetching.
+    pub(crate) fn attach_progress(&mut self, open: Arc<tessera_engine::progress::Open>) {
+        self.progress = self.progress.also(open);
+    }
+
+    /// Parses host, port, auth, and rank flags without fetching weights.
+    pub(crate) fn serve_probe(&self, flags: &[String]) -> Result<Options, Stop> {
+        let end = flags
+            .iter()
+            .position(|f| f == "--also")
+            .unwrap_or(flags.len());
+        let mut options = Options::default();
+        options.progress = self.progress.clone();
+        if let Some(r) = &self.recipe {
+            for (flag, value) in r.flags() {
+                apply(&mut options, &flag, value)?;
+            }
+        }
+        let mut given = flags[..end].iter().cloned();
+        while let Some(flag) = given.next() {
+            if options.switch(&flag) {
+                continue;
+            }
+            let value = given.next().ok_or(Stop::Usage)?;
+            apply(&mut options, &flag, Some(value))?;
+        }
+        Ok(options)
     }
 
     /// Sizes recipes before their fetch, and live models together.
