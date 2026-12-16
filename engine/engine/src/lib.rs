@@ -947,6 +947,7 @@ impl Engine {
         }
         if runner.check_memory_pressure(plans.len() > 1)? {
             plans.clear();
+            plans.set_unified(runner.platform().integrated);
             trim_heap();
         }
         Ok(())

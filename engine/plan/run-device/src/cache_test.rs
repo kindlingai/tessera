@@ -1,7 +1,8 @@
 use crate::cache::{
     GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS,
     MAX_GRAPHS, MAX_PREPARED_STEPS, PRESSURE_FLOOR_MAX, UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS,
-    UNIFIED_PREPARED_STEPS, graph_budget, prepared_budget, store_graph, unified_pressure,
+    UNIFIED_PREPARED_STEPS, graph_budget, prepared_budget, store_graph, unified_budget,
+    unified_excess, unified_pressure,
 };
 use tessera_graph::DimName;
 
@@ -39,6 +40,29 @@ fn graph_budget_memory() {
     assert!(!unified_pressure(128 << 30, Some(PRESSURE_FLOOR_MAX)));
     assert!(unified_pressure(64 << 30, Some((2 << 30) - 1)));
     assert!(!unified_pressure(64 << 30, Some(2 << 30)));
+    // Headroom-scaled unified budget preserves tight floors and caps growth.
+    assert_eq!(unified_excess(0, Some(64 << 30)), 0);
+    assert_eq!(unified_excess(128 << 30, None), 0);
+    assert_eq!(unified_excess(128 << 30, Some(PRESSURE_FLOOR_MAX)), 0);
+    assert_eq!(
+        unified_excess(128 << 30, Some(PRESSURE_FLOOR_MAX + (8 << 30))),
+        8 << 30
+    );
+    assert_eq!(unified_budget(0), (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS));
+    assert_eq!(
+        unified_budget(512 << 20),
+        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
+    );
+    assert_eq!(unified_budget(2 << 30), (256, 262_144));
+    assert_eq!(unified_budget(4 << 30), (LARGE_MAX_GRAPHS, 524_288));
+    assert_eq!(
+        unified_budget(8 << 30),
+        (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
+    );
+    assert_eq!(
+        unified_budget(64 << 30),
+        (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
+    );
 }
 
 #[test]

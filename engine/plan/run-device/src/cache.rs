@@ -48,15 +48,34 @@ pub(crate) fn prepared_budget(unified: bool) -> usize {
     }
 }
 
+/// Host headroom floor triggering unified-memory cache eviction.
+pub(crate) fn pressure_floor(total: u64) -> u64 {
+    (total / 32).min(PRESSURE_FLOOR_MAX)
+}
+
+/// Unified host headroom above the pressure floor.
+pub(crate) fn unified_excess(total: u64, avail: Option<u64>) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    avail.unwrap_or(0).saturating_sub(pressure_floor(total))
+}
+
+/// Unified `(max_graphs, max_steps)` scaled from excess host headroom.
+pub(crate) fn unified_budget(excess: u64) -> (usize, usize) {
+    let steps =
+        ((excess / 4) / 2048).clamp(UNIFIED_GRAPH_STEPS as u64, LARGE_GRAPH_STEPS as u64) as usize;
+    let per_graph = UNIFIED_GRAPH_STEPS / UNIFIED_MAX_GRAPHS;
+    let graphs = (steps / per_graph).clamp(UNIFIED_MAX_GRAPHS, LARGE_MAX_GRAPHS);
+    (graphs, steps)
+}
+
 /// True when unified host headroom is below the pressure floor.
 pub(crate) fn unified_pressure(total: u64, avail: Option<u64>) -> bool {
     let Some(avail) = avail else {
         return false;
     };
-    if total == 0 {
-        return false;
-    }
-    avail < (total / 32).min(PRESSURE_FLOOR_MAX)
+    total > 0 && avail < pressure_floor(total)
 }
 
 /// Plan id and bound dims sharing one graph set.
@@ -189,6 +208,11 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
 
     pub(crate) fn max_weight(&self) -> usize {
         self.max_weight
+    }
+
+    pub(crate) fn set_budget(&mut self, cap: usize, max_weight: usize) {
+        self.cap = cap;
+        self.max_weight = max_weight;
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<&V> {

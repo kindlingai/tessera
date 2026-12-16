@@ -252,6 +252,12 @@ pub trait RankRun: Run {
         let _ = sum;
         self.trim_caches()
     }
+    fn unified_excess(&self) -> Option<u64> {
+        None
+    }
+    fn apply_unified_excess(&mut self, _excess: u64) -> Option<usize> {
+        None
+    }
     fn retain(&mut self);
 }
 

@@ -72,6 +72,9 @@ impl Engine {
         &mut self,
         warms: impl IntoIterator<Item = (usize, bool, usize)>,
     ) -> Result<(), Error> {
+        if let Some(steps) = self.runner.sync_cache_budget()? {
+            self.plans.set_max_steps(steps);
+        }
         let _trim = tessera_run::TrimGuard;
         let mut jobs = Vec::new();
         let (mut entries, mut checks, mut buckets) = (Vec::new(), Vec::new(), Vec::new());

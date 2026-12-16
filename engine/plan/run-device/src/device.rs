@@ -966,6 +966,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn trim_caches(&mut self) -> Result<(), Error> {
         self.trim_caches_with(None)
     }
+    fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
+        Ok(self
+            .unified_excess()
+            .and_then(|e| self.apply_unified_excess(e)))
+    }
     fn check_memory_pressure(&mut self, has_plans: bool) -> Result<bool, Error> {
         if !self.has_cache_pressure(has_plans) {
             return Ok(false);
