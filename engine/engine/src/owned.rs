@@ -342,10 +342,10 @@ pub(crate) fn stage_owned(
         delta,
         sizer::largest_full_weight(base, runner.plan(), &plan, ranks),
     );
-    let (mut high, mut need) = ((0u64, 0u64, 0u64), 0u64);
+    let (mut high, mut need) = ([0u64; 5], 0u64);
     let mut admit = |p: &Plan| {
-        let (_, pk, pc, pp) = sizer::plan_parts(p);
-        high = (high.0.max(pk), high.1.max(pc), high.2.max(pp));
+        let pp = sizer::plan_parts(p);
+        high = std::array::from_fn(|i| high[i].max(pp[i + 1]));
         let Some(n) = sizer::stage_fits(runner, stats, high, reserve) else {
             return false;
         };
