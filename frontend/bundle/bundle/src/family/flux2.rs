@@ -125,18 +125,21 @@ fn kohya_stem(stem: &str) -> Option<String> {
     Some(top.into())
 }
 
-/// Maps one overlay stem to Flux2 or direct checkpoint targets.
-fn flux2_targets(raw: &str) -> Vec<(String, SliceOp)> {
+/// Flux2 targets for one overlay stem, else `None`.
+fn flux2_targets(raw: &str) -> Option<Vec<(String, SliceOp)>> {
     let owned = kohya_stem(raw);
     let stem = owned.as_deref().unwrap_or(raw);
     if let Some(rest) = stem.strip_prefix("sformer_blocks.") {
-        return vec![(format!("transformer_blocks.{rest}.weight"), SliceOp::Full)];
+        return Some(vec![(
+            format!("transformer_blocks.{rest}.weight"),
+            SliceOp::Full,
+        )]);
     }
     if let Some(rest) = stem.strip_prefix("double_blocks.")
         && let Some((idx, field)) = rest.split_once('.')
     {
         let p = format!("transformer_blocks.{idx}");
-        return match field {
+        return Some(match field {
             "img_attn.qkv" => vec![
                 (format!("{p}.attn.to_q.weight"), SliceOp::Third(0)),
                 (format!("{p}.attn.to_k.weight"), SliceOp::Third(1)),
@@ -162,19 +165,19 @@ fn flux2_targets(raw: &str) -> Vec<(String, SliceOp)> {
             "txt_mlp.0" => vec![(format!("{p}.ff_context.linear_in.weight"), SliceOp::Full)],
             "txt_mlp.2" => vec![(format!("{p}.ff_context.linear_out.weight"), SliceOp::Full)],
             _ => vec![(format!("{stem}.weight"), SliceOp::Full)],
-        };
+        });
     }
     if let Some(rest) = stem.strip_prefix("single_blocks.")
         && let Some((idx, field)) = rest.split_once('.')
     {
         let p = format!("single_transformer_blocks.{idx}.attn");
-        return match field {
+        return Some(match field {
             "linear1" => vec![(format!("{p}.to_qkv_mlp_proj.weight"), SliceOp::Full)],
             "linear2" => vec![(format!("{p}.to_out.weight"), SliceOp::Full)],
             "norm.query_norm" => vec![(format!("{p}.norm_q.weight"), SliceOp::Full)],
             "norm.key_norm" => vec![(format!("{p}.norm_k.weight"), SliceOp::Full)],
             _ => vec![(format!("{stem}.weight"), SliceOp::Full)],
-        };
+        });
     }
     let mapped = match stem {
         "img_in" => ("x_embedder.weight", SliceOp::Full),
@@ -196,8 +199,9 @@ fn flux2_targets(raw: &str) -> Vec<(String, SliceOp)> {
         "single_stream_modulation.lin" => ("single_stream_modulation.linear.weight", SliceOp::Full),
         "final_layer.linear" => ("proj_out.weight", SliceOp::Full),
         "final_layer.adaLN_modulation.1" => ("norm_out.linear.weight", SliceOp::SwapHalves),
-        _ if stem.ends_with(".bias") => return vec![(stem.to_string(), SliceOp::Full)],
-        _ => return vec![(format!("{stem}.weight"), SliceOp::Full)],
+        _ if owned.is_none() => return None,
+        _ if stem.ends_with(".bias") => return Some(vec![(stem.to_string(), SliceOp::Full)]),
+        _ => return Some(vec![(format!("{stem}.weight"), SliceOp::Full)]),
     };
-    vec![(mapped.0.into(), mapped.1)]
+    Some(vec![(mapped.0.into(), mapped.1)])
 }

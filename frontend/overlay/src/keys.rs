@@ -4,8 +4,8 @@ use crate::merge::SliceOp;
 use scattered_collect::declarative::gather;
 pub use scattered_collect::declarative::scatter;
 
-/// Maps one overlay stem to checkpoint names and slices.
-pub type KeyMapper = fn(&str) -> Vec<(String, SliceOp)>;
+/// Targets for a stem it owns, else `None`.
+pub type KeyMapper = fn(&str) -> Option<Vec<(String, SliceOp)>>;
 
 gather! {
     /// Every registered key mapper.
@@ -26,11 +26,22 @@ macro_rules! key_mapper {
     };
 }
 
-/// Targets for `stem` from every registered mapper, in registry order.
+/// Targets from owning mappers, else the stem's own name.
 pub fn mapped_targets(stem: &str) -> Vec<(String, SliceOp)> {
     let mut out = Vec::new();
+    let mut owned = false;
     for map in KEY_MAPPERS.iter() {
-        out.extend(map(stem));
+        if let Some(targets) = map(stem) {
+            out.extend(targets);
+            owned = true;
+        }
     }
-    out
+    if owned {
+        return out;
+    }
+    let name = match stem.ends_with(".bias") {
+        true => stem.to_string(),
+        false => format!("{stem}.weight"),
+    };
+    vec![(name, SliceOp::Full)]
 }
