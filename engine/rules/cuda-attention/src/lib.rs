@@ -2,12 +2,15 @@
 
 #[cfg(test)]
 mod attend_test;
+#[cfg(test)]
+mod b8_test;
 mod delta_dec;
 mod flash512;
 mod flash_mma;
 mod flash_mma512;
 mod gqa512;
 mod group_index;
+mod indexer_topk;
 mod split_q;
 mod stage;
 #[cfg(test)]
@@ -28,7 +31,13 @@ use tessera_lower::{
 };
 
 pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
-const KERNEL: &str = concat!(include_str!("mla.cu"), "\n", include_str!("indexer.cu"));
+const KERNEL: &str = concat!(
+    include_str!("mla.cu"),
+    "\n",
+    include_str!("mla32.cu"),
+    "\n",
+    include_str!("indexer.cu")
+);
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
 const MLA_LATENT: usize = 512;
@@ -37,12 +46,7 @@ const MLA64_KV3_SMEM: usize = 94_096;
 const MLA64_MR_SMEM: usize = 100_240;
 const GQA_WIDTH: usize = 128;
 const RING_SHIFT: usize = 32;
-const MLA_I4_32_ENTRY: &str = "tessera_mla_attend_int4_32_v512";
-const MLA_NOPE_I4_32_ENTRY: &str = "tessera_mla_attend_nope_int4_32_v512";
-
-fn is_i4_32(entry: &str) -> bool {
-    matches!(entry, MLA_I4_32_ENTRY | MLA_NOPE_I4_32_ENTRY)
-}
+use split_q::{MLA_32_I4_ENTRY, MLA_I4_32_ENTRY, MLA_NOPE_I4_32_ENTRY, is_32h, is_i4_32};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AttendKind {
@@ -208,7 +212,7 @@ struct SplitAttend {
     kv_form: &'static dyn Stored,
     entry: &'static str,
     stage: Option<(usize, usize)>,
-    q_split: Option<(bool, bool)>,
+    q_split: Option<(bool, bool, usize, usize)>,
 }
 
 impl SplitAttend {
@@ -221,7 +225,7 @@ impl SplitAttend {
     }
 
     fn threads(&self) -> usize {
-        if is_i4_32(self.entry) {
+        if is_32h(self.entry) {
             512
         } else {
             self.kind.threads()
@@ -230,7 +234,7 @@ impl SplitAttend {
 
     fn hgroups(&self) -> usize {
         match self.kind {
-            AttendKind::Mla | AttendKind::MlaNoPe if is_i4_32(self.entry) => self.heads / 32,
+            AttendKind::Mla | AttendKind::MlaNoPe if is_32h(self.entry) => self.heads.div_ceil(32),
             AttendKind::Mla | AttendKind::MlaNoPe => self.heads.div_ceil(16),
             AttendKind::Mla64 | AttendKind::Mla64NoPe => (self.heads / 64).max(1),
             AttendKind::Gqa => self.kv_heads * (self.heads / self.kv_heads).div_ceil(16),
@@ -266,7 +270,13 @@ fn attend_needs(k: &SplitAttend) -> Needs {
     } else {
         k.kind.dynamic_smem()
     };
-    let smem = if k.fp8_db { 47_984 } else { k.kind.smem() };
+    let smem = if k.entry == MLA_32_I4_ENTRY {
+        48_144
+    } else if k.fp8_db {
+        47_984
+    } else {
+        k.kind.smem()
+    };
     Needs {
         dynamic_shared,
         fp16_tile: true,
@@ -537,10 +547,17 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     if fb && !i4_32 {
         return None;
     }
+    let i4_bf16_32 = kind == AttendKind::Mla
+        && kv == "int4"
+        && out_width == MLA_LATENT
+        && !i4_v512
+        && heads > 16;
     let entry = if i4_32 && !fb {
         Some(i4_32_e)
     } else if i4_v512 {
         Some(i4_16_e)
+    } else if i4_bf16_32 {
+        Some(MLA_32_I4_ENTRY)
     } else {
         kind.kv_entry(kv, out_width, fp8_q)
     };
@@ -580,6 +597,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         let (group_heads, exact) = match (kind, entry) {
             (AttendKind::Mla64 | AttendKind::Mla64NoPe, _) => (64, true),
             (_, Some(e)) if is_i4_32(e) => (32, true),
+            (_, Some(MLA_32_I4_ENTRY)) => (32, false),
             _ => (16, false),
         };
         let (ids, picks) = match a.ids_arg() {
@@ -622,7 +640,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         ));
     };
     let entry = entry?;
-    let eff = hgroups << usize::from(is_i4_32(entry));
+    let eff = hgroups << usize::from(is_32h(entry));
     let r_groups = kind.row_groups(rows, heads, kv_heads, kv_form);
     let keys = tree.node(k).extents[1];
     let window = a.mask.window(most);
@@ -669,7 +687,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         kv_form,
         entry,
         stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),
-        q_split: q_split.map(|(_, ns, rs)| (ns, rs)),
+        q_split: q_split.map(|(_, ns, rs, rw, roff)| (ns, rs, rw, roff)),
     };
     let mut drafts = Vec::with_capacity(3);
     let mut attend_reads: Vec<Read> = reads.into_iter().map(Read::Node).collect();
@@ -681,7 +699,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         ));
         attend_reads.push(Read::Draft(0));
     }
-    split_q::push_read(&mut attend_reads, q_split.map(|(r, _, _)| r));
+    split_q::push_read(&mut attend_reads, q_split.map(|(r, _, _, _, _)| r));
     let (lists, at_idx) = (rows * heads, drafts.len());
     if splits == 1 {
         drafts.push(Draft::new(attend, attend_reads, lists * out_width));
@@ -744,44 +762,51 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_indexer",
-    sizes = [self.rows, self.out_keys, self.heads, self.dim],
-    work = self.rows * self.out_keys * self.heads * self.dim,
+    sizes = [self.cache.rows, self.cache.out_keys, self.heads, self.dim],
+    work = self.cache.rows * self.cache.out_keys * self.heads * self.dim,
     accepts = idx_accepts,
-    emits = idx_emits,
+    emits = io_match(self.y_bf16, form),
     needs = idx_needs(self),
     order = Order::PerConfig,
     source = {
-        let mb = if self.qt {
-            self.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize))
+        let mb = if self.opts.qt {
+            self.opts.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize))
         } else {
-            self.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize))
+            self.opts.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize))
         };
-        let defs = mb.into_iter().chain(self.store_cs.then_some(("IDX_STORE_CS", 1)));
+        let defs = mb
+            .into_iter()
+            .chain(self.opts.store_cs.then_some(("IDX_STORE_CS", 1)))
+            .chain(self.opts.swap_grid.then_some(("IDX_SWAP_GRID", 1)))
+            .chain(self.opts.skip_tail.then_some(("IDX_SKIP_TAIL", 1)));
         attend_entry(self.entry, false, io_defs(defs, self.x_bf16, self.y_bf16, self.o_bf16))
     },
     launches = idx_launches,
-    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16, self.store_cs))),
+    load = idx_load, load_key = tessera_lower::load_key(((self.cache.rows, self.cache.out_keys, self.cache.keys, self.cache.context, self.cache.kept.name(), self.heads), (self.dim, self.opts), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16))),
     unproven,
 )]
 struct FastIndexer {
-    rows: usize,
-    out_keys: usize,
-    keys: Extent,
-    context: usize,
-    kept: &'static dyn Layout,
+    cache: indexer_topk::IdxCache,
+    opts: IdxOpts,
     heads: usize,
     dim: usize,
+    x_bf16: bool,
+    y_bf16: bool,
+    o_bf16: bool,
+    k_form: &'static dyn Stored,
+    entry: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Hash)]
+struct IdxOpts {
     masked: bool,
     qt: bool,
     tile_keys: usize,
     min_blocks: Option<u32>,
     qt_min_blocks: Option<u32>,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
     store_cs: bool,
-    k_form: &'static dyn Stored,
-    entry: &'static str,
+    swap_grid: bool,
+    skip_tail: bool,
 }
 
 fn idx_accepts(k: &FastIndexer, input: usize, form: &dyn Stored) -> bool {
@@ -793,35 +818,31 @@ fn idx_accepts(k: &FastIndexer, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn idx_emits(k: &FastIndexer, form: &dyn Stored) -> bool {
-    io_match(k.y_bf16, form)
-}
-
 fn idx_needs(k: &FastIndexer) -> Needs {
     Needs {
         fp16_tile: true,
         ..needs(
             Backend::Cuda,
-            if k.qt { IDX_QT_SMEM } else { IDX_SMEM },
-            if k.qt { 256 } else { 128 },
+            if k.opts.qt { IDX_QT_SMEM } else { IDX_SMEM },
+            if k.opts.qt { 256 } else { 128 },
         )
     }
 }
 
 fn idx_load(k: &FastIndexer, _: usize) -> Option<Load> {
-    let tk = k.tile_keys;
-    let blocks_x = k.out_keys.div_ceil(tk);
-    let blocks_y = if k.qt { k.rows.div_ceil(8) } else { k.rows };
-    let group = if k.qt { 256 } else { 128 };
+    let (c, o) = (k.cache, k.opts);
+    let blocks_x = c.out_keys.div_ceil(o.tile_keys);
+    let blocks_y = if o.qt { c.rows.div_ceil(8) } else { c.rows };
+    let group = if o.qt { 256 } else { 128 };
     let q_elem = if k.x_bf16 { 2 } else { 4 };
     let y_elem = if k.y_bf16 { 2 } else { 4 };
-    let q_bytes = (q_elem * k.rows * k.heads * k.dim) as f64;
-    let k_bytes = k.k_form.bytes(blocks_y * k.out_keys * k.dim) as f64;
-    let out_bytes = (y_elem * k.rows * k.out_keys) as f64;
+    let q_bytes = (q_elem * c.rows * k.heads * k.dim) as f64;
+    let k_bytes = k.k_form.bytes(blocks_y * c.out_keys * k.dim) as f64;
+    let out_bytes = (y_elem * c.rows * c.out_keys) as f64;
     Some(Load {
         threads: blocks_x * blocks_y * group,
         group,
-        trips: tk.div_ceil(if k.qt { 32 } else { 64 }) as f64 * (k.heads / 16) as f64,
+        trips: o.tile_keys.div_ceil(if o.qt { 32 } else { 64 }) as f64 * (k.heads / 16) as f64,
         reads: vec![k_bytes, q_bytes],
         written: out_bytes,
         flight: 1024.0,
@@ -830,32 +851,30 @@ fn idx_load(k: &FastIndexer, _: usize) -> Option<Load> {
 }
 
 fn idx_launches(k: &FastIndexer, step: &Step) -> Vec<Launch> {
-    let tk = k.tile_keys;
-    let shape = Shape::Grid {
-        across: k.out_keys.div_ceil(tk),
-        down: if k.qt { k.rows.div_ceil(8) } else { k.rows },
-        threads: if k.qt { 256 } else { 128 },
+    let (c, o) = (k.cache, k.opts);
+    let key_blocks = c.out_keys.div_ceil(o.tile_keys);
+    let row_blocks = if o.qt { c.rows.div_ceil(8) } else { c.rows };
+    let (across, down) = if o.swap_grid {
+        (row_blocks, key_blocks)
+    } else {
+        (key_blocks, row_blocks)
     };
-    let page_shift = page_shift(k.kept);
-    let table = step.kept_for(k.kept, true).unwrap_or_else(|| step.read(3));
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.out_keys),
-        Arg::size(k.keys),
-        Arg::count(k.context),
-        Arg::count(k.heads),
-        Arg::count(k.dim),
-        Arg::count(usize::from(k.masked)),
-        Arg::count(tk),
-        table,
-        Arg::count(page_shift),
-    ];
+    let shape = Shape::Grid {
+        across,
+        down,
+        threads: if o.qt { 256 } else { 128 },
+    };
+    let args = indexer_topk::idx_launch_args(
+        step,
+        c,
+        false,
+        [
+            Arg::count(k.heads),
+            Arg::count(k.dim),
+            Arg::count(usize::from(o.masked)),
+            Arg::count(o.tile_keys),
+        ],
+    );
     vec![Launch { args, shape }]
 }
 
@@ -936,23 +955,31 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             (false, slots)
         }
     };
+    let swap_grid = if qt { rows.div_ceil(8) } else { rows } >= 4;
+    let skip_tail = indexer_topk::indexer_can_skip_tail(tree, at, out_keys, y_bf16, keys.runtime());
     let kernel = FastIndexer {
-        rows,
-        out_keys,
-        keys,
-        context,
-        kept,
+        cache: indexer_topk::IdxCache {
+            rows,
+            out_keys,
+            keys,
+            context,
+            kept,
+        },
+        opts: IdxOpts {
+            masked,
+            qt,
+            tile_keys,
+            min_blocks: tune.min_blocks().map(|v| v as u32),
+            qt_min_blocks: tune.qt_min_blocks().map(|v| v as u32),
+            store_cs: tune.store_cs() != 0,
+            swap_grid,
+            skip_tail,
+        },
         heads,
         dim,
-        masked,
-        qt,
-        tile_keys,
-        min_blocks: tune.min_blocks().map(|v| v as u32),
-        qt_min_blocks: tune.qt_min_blocks().map(|v| v as u32),
         x_bf16,
         y_bf16,
         o_bf16,
-        store_cs: tune.store_cs() != 0,
         k_form: k_node.form,
         entry,
     };
