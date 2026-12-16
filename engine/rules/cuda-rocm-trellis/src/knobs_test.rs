@@ -1,5 +1,6 @@
 use super::prep_fuse::{resolve_tile, rocm_pre_ks, rocm_pre_tile};
-use super::{DtrTune, cuda_pre_ks, dtr_ks, dtr_tile, moe, plan_target, tune::PickedTune};
+use super::rocm_mma::Tune as RocmTune;
+use super::{cuda_pre_ks, dtr_ks, dtr_tile, moe, plan_target, tune::PickedTune};
 use crate::{prefill_source, trellis_source};
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::form::named;
@@ -300,21 +301,14 @@ fn knob_errors() {
 fn rocm_prefill_knobs() {
     let g = base_graph();
     let tune = |spec: &str| {
-        let t = scoped_tree(&g, 64, "", &[spec]);
-        let tile = rocm_pre_tile(
-            DtrTune::at(&t.knobs, plan_target(&t, 256), "trellis_turned"),
-            256,
-            5120,
-        );
-        let ks = rocm_pre_ks(
-            DtrTune::at(&t.knobs, plan_target(&t, 128), "trellis_turned"),
-            128,
-            1024,
-            4096,
-        );
-        (tile, ks)
+        let t = scoped_tree(&g, 64, "", &[format!("rocm_trellis_mma:{spec}")]);
+        let at = |m| RocmTune::at(&t.knobs, plan_target(&t, m));
+        (
+            rocm_pre_tile(at(256), 256, 5120),
+            rocm_pre_ks(at(128), 128, 1024, 4096),
+        )
     };
-    assert_eq!(tune("trellis_turned:rocm_sk_mid_base=32"), (256, 4));
-    assert_eq!(tune("trellis_turned:rocm_t256_min_groups=41"), (128, 4));
-    assert_eq!(tune("trellis_turned:rocm_full_grid=16"), (256, 1));
+    assert_eq!(tune("pre_sk_mid_base=32"), (256, 4));
+    assert_eq!(tune("pre_t256_min_groups=41"), (128, 4));
+    assert_eq!(tune("pre_full_grid=16"), (256, 1));
 }

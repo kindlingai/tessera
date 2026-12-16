@@ -1,5 +1,6 @@
 //! Fused CUDA/ROCm trellis prep (norm + multi-output) and direct xpre chains.
 
+use super::rocm_mma::Tune as RocmTune;
 use super::{
     DtrTune, TrellisPreMma, TrellisPrep, TrellisRedEpi, cuda_pre_ks, dense_pick, dense_pick_cuda,
     dtr_needs, dtr_pre_tile, elem, is_k2_form, plan_target, prefill_defs,
@@ -465,22 +466,22 @@ fn plain_prep_draft(d: &Dense, cfg: PrepCfg) -> Draft {
 }
 
 /// Rows per ROCm prefill block: 128 only without padding.
-pub(crate) fn rocm_pre_tile(tune: DtrTune<'_>, m: usize, n: usize) -> usize {
-    let tail_ok = m >= 512 || m.is_multiple_of(256) || (m % 256) >= tune.rocm_t256_tail_min();
+pub(crate) fn rocm_pre_tile(tune: RocmTune<'_>, m: usize, n: usize) -> usize {
+    let tail_ok = m >= 512 || m.is_multiple_of(256) || (m % 256) >= tune.pre_t256_tail_min();
     let nblk = n / BLOCK;
-    if m >= 256 && tail_ok && m.div_ceil(256) * nblk >= tune.rocm_t256_min_groups() {
+    if m >= 256 && tail_ok && m.div_ceil(256) * nblk >= tune.pre_t256_min_groups() {
         256
-    } else if m > 64 && m.is_multiple_of(128) && (m / 128) * nblk >= tune.rocm_full_grid() {
+    } else if m > 64 && m.is_multiple_of(128) && (m / 128) * nblk >= tune.pre_full_grid() {
         128
     } else {
         64
     }
 }
 
-pub(crate) fn rocm_pre_ks(tune: DtrTune<'_>, m: usize, n: usize, k: usize) -> usize {
+pub(crate) fn rocm_pre_ks(tune: RocmTune<'_>, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
     let tile = rocm_pre_tile(tune, m, n);
-    let (full, mid) = (tune.rocm_full_grid(), tune.rocm_sk_mid_base());
+    let (full, mid) = (tune.pre_full_grid(), tune.pre_sk_mid_base());
     let base = (n / BLOCK) * m.div_ceil(tile);
     if tile == 256 || ibs < 4 || base >= full || (ibs < 8 && base > mid) {
         return 1;
@@ -538,8 +539,9 @@ fn append_trellis_drafts(
         "trellis_mma"
     };
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
+    let rocm_tune = RocmTune::at(&tree.knobs, plan_target(tree, m));
     let mut tile = if cfg.rocm.is_some() {
-        rocm_pre_tile(tune, m, n)
+        rocm_pre_tile(rocm_tune, m, n)
     } else {
         resolve_tile(tree, rule, m, n)?
     };
@@ -558,7 +560,7 @@ fn append_trellis_drafts(
     let ks = if !cfg.rocm.is_some() {
         cuda_pre_ks(tree, rule, m, n, k, tile)?
     } else if turned && matches!((d.book, d.bits), (1 | 2, 2..=4) | (0, 4) | (3, _)) {
-        rocm_pre_ks(tune, m, n, k)
+        rocm_pre_ks(rocm_tune, m, n, k)
     } else {
         1
     };

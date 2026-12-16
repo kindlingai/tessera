@@ -79,10 +79,6 @@ dtr_knobs! {
     prefill_down_max_ibs = 8, knob 1..=1024;
     prefill_t128_down_groups = 64, knob 0..=1024;
     prefill_t64_down_groups = 32, knob 0..=1024;
-    rocm_t256_min_groups = 40, knob 1..=1024;
-    rocm_t256_tail_min = 192, knob 1..=256;
-    rocm_full_grid = 64, knob 1..=1024;
-    rocm_sk_mid_base = 32, knob 1..=1024;
     @chip
     prefill_min_groups = 1, chip "sm_120";
     prefill_min_groups = 16, chip "sm_121";
