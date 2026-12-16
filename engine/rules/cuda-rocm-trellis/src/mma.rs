@@ -28,29 +28,56 @@ macro_rules! entry_set {
     };
 }
 
-fn dtr_entry(t: &TrellisMma) -> &'static str {
+/// A dense entry, its block define tiling and its only-define.
+#[derive(Clone, Copy)]
+struct DtrPick {
+    entry: &'static str,
+    /// Uses the per-tile block define, not `DTR_GEN_BLK`.
+    tiled: bool,
+    /// Defaults its block count to the resident `dtr_gen1` groups.
+    fit: bool,
+    only: Option<&'static str>,
+}
+
+/// Turned k4 sets for books 0, 1, 2 and 4.
+const DTR_K4: [[&str; 6]; 4] = [
+    entry_set!("dtr_k4_", "t1", "t2", "t4"),
+    entry_set!("dtr_k4_mul1_", "t1", "t2", "t4"),
+    entry_set!("dtr_k4_pmcgx_", "t1", "t2", "t4"),
+    entry_set!("dtr_k4_pmul1x_", "t1", "t2", "t4"),
+];
+
+fn dtr_pick(t: &TrellisMma) -> DtrPick {
     let ti = usize::from(t.tile > 8) + usize::from(t.tile > 16);
-    if is_q7x(t.book) {
-        return ["dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"][ti];
-    }
-    if is_mul1_f16(t.book) {
-        return ["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"][ti];
-    }
-    if t.bits == 9 {
-        return ["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"][ti];
-    }
-    if is_k2_form(t.bits, t.book) {
-        return ["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"][ti];
-    }
     let s = usize::from(t.ks > 1);
-    match (t.bits, t.book, t.turned) {
-        (8, 0, true) => entry_set!("dtr_k4_", "t1", "t2", "t4")[2 * ti + s],
-        (8, 0, false) if t.tile == 8 => ["dtr_k4_p1", "dtr_k4_p1s"][s],
-        (8, 1, true) => entry_set!("dtr_k4_mul1_", "t1", "t2", "t4")[2 * ti + s],
-        (8, 2, true) => entry_set!("dtr_k4_pmcgx_", "t1", "t2", "t4")[2 * ti + s],
-        (8, 4, true) => entry_set!("dtr_k4_pmul1x_", "t1", "t2", "t4")[2 * ti + s],
-        _ => ["dtr_gen1", "dtr_gen2", "dtr_gen4"][ti],
-    }
+    let one = |entry, tiled, only| DtrPick {
+        entry,
+        tiled,
+        fit: false,
+        only,
+    };
+    let k4 = Some("MMA_ONLY_DTR_K4");
+    let (names, tiled) = match (t.bits, t.book, t.turned) {
+        _ if is_q7x(t.book) => (["dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"], true),
+        _ if is_mul1_f16(t.book) => (["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"], true),
+        (9, ..) => (["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"], false),
+        (k2, book, _) if is_k2_form(k2, book) => {
+            let spec = is_k2_spec(k2, book);
+            (["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"], spec)
+        }
+        (8, 0, false) if t.tile == 8 => return one(["dtr_k4_p1", "dtr_k4_p1s"][s], true, k4),
+        (8, 0 | 1, true) => return one(DTR_K4[t.book as usize][2 * ti + s], true, k4),
+        (8, 2, true) => return one(DTR_K4[2][2 * ti + s], true, Some("MMA_ONLY_DTR_PMCGX")),
+        (8, 4, true) => return one(DTR_K4[3][2 * ti + s], true, Some("MMA_ONLY_DTR_PMUL1X")),
+        _ => {
+            let entry = ["dtr_gen1", "dtr_gen2", "dtr_gen4"][ti];
+            return DtrPick {
+                fit: ti == 0,
+                ..one(entry, false, None)
+            };
+        }
+    };
+    one(names[ti], tiled, None)
 }
 
 macro_rules! rocm_dec {
@@ -116,19 +143,15 @@ pub(crate) fn is_k2_spec(bits: u32, book: u32) -> bool {
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {
-    let entry = dtr_entry(t);
+    let p = dtr_pick(t);
     let spec_k2 = is_k2_spec(t.bits, t.book);
-    let def = if entry.starts_with("dtr_k4_")
-        || entry.starts_with("dtr_m1f")
-        || entry.starts_with("dtr_q7x_")
-        || (spec_k2 && entry.starts_with("dtr_k2_gen"))
-    {
+    let def = if p.tiled {
         ["DTR_T1_BLK", "DTR_T2_BLK", "DTR_T4_BLK"]
             [usize::from(t.tile > 8) + usize::from(t.tile > 16)]
     } else {
         "DTR_GEN_BLK"
     };
-    let fit = (entry == "dtr_gen1").then(gen1_groups);
+    let fit = p.fit.then(gen1_groups);
     let mut defs = vec![("MMA_ONLY_KIND", 1)];
     defs.extend(t.min_blocks.map(|v| v as usize).or(fit).map(|v| (def, v)));
     if is_mul1_f16(t.book) || is_q7x(t.book) {
@@ -142,12 +165,8 @@ fn dtr_source(t: &TrellisMma) -> Source {
             (t_def, usize::from(t.turned)),
             (s_def, usize::from(t.ks > 1)),
         ]);
-    } else if entry.starts_with("dtr_k4_pmcgx_") {
-        defs.push(("MMA_ONLY_DTR_PMCGX", 1));
-    } else if entry.starts_with("dtr_k4_pmul1x_") {
-        defs.push(("MMA_ONLY_DTR_PMUL1X", 1));
-    } else if entry.starts_with("dtr_k4_") {
-        defs.push(("MMA_ONLY_DTR_K4", 1));
+    } else if let Some(only) = p.only {
+        defs.push((only, 1));
     } else if is_k2_form(t.bits, t.book) {
         defs.push(("MMA_ONLY_K2_GEN", 1));
         if t.bits == 9 {
@@ -162,7 +181,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
         }
     }
     defs.extend((t.epi != 0).then_some(("DTR_EPI", (t.epi & 15) as usize)));
-    trellis_source_with(entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
+    trellis_source_with(p.entry, io_defs(defs, t.x_bf16, t.y_bf16, t.o_bf16))
 }
 
 /// Kernel name. `pre`: 0 fp16, 1 MXFP8, 2 int8.
