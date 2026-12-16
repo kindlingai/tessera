@@ -1,4 +1,4 @@
-//! Metal test runs, mock Apple platforms, rows and plan runs.
+//! Metal test helpers and mock Apple platforms.
 
 use super::{gpu_runs, opened};
 use tessera_interp::Tensor;
@@ -27,13 +27,6 @@ pub fn apple(arch: &str, name: &str, units: usize, bandwidth: f64) -> Platform {
         bandwidth,
         ..Platform::assumed(Limits::assumed())
     }
-}
-
-/// An M4 Pro with MSL bfloat.
-pub fn m4_pro() -> Platform {
-    let mut plat = apple("apple9", "Apple M4 Pro", 20, 273e9);
-    plat.limits.msl_bfloat = true;
-    plat
 }
 
 /// Slots and positions for runs of (slot, first position, count).
