@@ -199,7 +199,7 @@ fn rope_scaling_kinds() {
         "mscale_all_dim": 1.0, "original_max_position_embeddings": 4096}"#;
     let c = config(&with(&plain, yarn), 1, 8).unwrap();
     let r = c.rope_scale.as_ref().unwrap();
-    assert_eq!(r.score, (0.1 * 40f32.ln() + 1.0).powi(2));
+    assert!((r.score - (0.1 * 40f32.ln() + 1.0).powi(2)).abs() < 1e-6);
     let rules = rules(&c, false);
     let tables = program::<Moe>(&c).weights.into_iter().filter(|w| {
         let first = w.path.first();

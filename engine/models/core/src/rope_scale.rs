@@ -1,4 +1,4 @@
-//! Host rotary scaling, as HF `modeling_rope_utils.py` computes it.
+//! Host rotary scaling. Formulas follow HF `modeling_rope_utils.py`.
 
 use serde::Deserialize;
 use std::f64::consts::TAU;
@@ -6,7 +6,7 @@ use tessera_trace::{DimExpr, DimName, Embed, Model, Pairs, Tensor};
 
 /// Host rotary tables: two when scaled, else none.
 pub const ROPE_TABLES: DimName = DimName::named("RopeTables");
-/// Positions a rotary table holds.
+/// Rows of a rotary table, one per position.
 pub const ROPE_POS: DimName = DimName::named("RopePos");
 /// Rotated pairs per head.
 pub const ROPE_HALF: DimName = DimName::named("RopeHalf");
@@ -160,7 +160,7 @@ fn linear(p: &Params, b: &Base) -> Result<Scaled, String> {
     Ok(plain(b.inv_freq().iter().map(|f| f / factor).collect()))
 }
 
-/// The pretrained context, else `max_position_embeddings`, as HF fills it.
+/// The pretrained context. HF falls back to `max_position_embeddings`.
 fn original(p: &Params, b: &Base) -> Result<f64, String> {
     let original = p.original_max_position_embeddings.or(b.max_positions);
     Ok(original.ok_or("no original_max_position_embeddings")? as f64)
