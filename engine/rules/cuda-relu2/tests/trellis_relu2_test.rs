@@ -307,26 +307,17 @@ fn dec_format_guards() {
     assert_eq!(entry_of(&kp, DN), "r2c_dec_dn2_k2_mul1");
 }
 
-/// K2 plain forms step aside while `picked_trellis_decode` takes rows.
+/// At 8 rows, only sm_120 hands K2 plain forms over.
 #[test]
 fn dec_k2_plain_handoff() {
     let g = ergo_moe_graph(R2Cfg::new(64, 2, 256, 256, true, true, true));
-    let dev = r2_device(
-        &gb10(),
-        ["trellis_k1p5_pmcgx"; 2],
-        true,
-        Compute::Bf16,
-        1,
-        0,
-    );
-    let plan = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
-    let rules: Vec<_> = plan
-        .steps
-        .iter()
-        .map(|s| (s.rule, s.kernel.name()))
-        .collect();
-    let dec = rules.iter().any(|r| r.0 == "picked_trellis_decode");
-    assert!(dec && !rules.iter().any(|r| r.0 == R2_DEC), "{rules:?}");
+    let sm120 = gpu_plat("sm_120", "NVIDIA sm_120", 170, 1792e9, true);
+    for (plat, want) in [(sm120, "picked_trellis_decode"), (gb10(), R2_DEC)] {
+        let dev = r2_device(&plat, ["trellis_k1p5_pmcgx"; 2], true, Compute::Bf16, 1, 0);
+        let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
+        let rules: Vec<_> = plan.steps.iter().map(|s| s.rule).collect();
+        assert!(rules.contains(&want), "{}: {rules:?}", plat.arch);
+    }
 }
 
 #[test]

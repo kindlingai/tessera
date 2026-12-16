@@ -2,7 +2,7 @@
 
 use crate::relu2::{group_draft, match_relu2_chain, whole_experts};
 use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
-use tessera_cuda_trellis_moe::decode_takes;
+use tessera_cuda_trellis_moe::relu2_defers;
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
@@ -612,7 +612,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let k2_plain = (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook)) && m.up.repeat > 1;
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     if !decode_allows(tree, &m, target)
-        || (k2_plain && decode_takes(tree, m.x_rows, m.total_rows, ex))
+        || (k2_plain && relu2_defers(tree, m.x_rows, m.total_rows, ex))
     {
         return None;
     }
