@@ -11,6 +11,7 @@ use tessera_mem::trellis::{self, Codebook};
 pub const HEAD_SHARD_MAX_ROWS: usize = 256;
 pub(super) const DIRECT_MIN_BYTES: u64 = 1 << 30;
 const SCALE_RAM_CAP: u64 = 2_684_354_560;
+const FULL_SCALE_CAP: u64 = 8_589_934_592;
 
 /// Column and row scales for a row-trellis PLE table.
 #[derive(Clone, Debug)]
@@ -429,17 +430,24 @@ impl super::PleStore {
             .map(|t| (t.cfg.heads(), t.row_dim))
             .collect();
         self.can_shard = ok;
-        let tot = ok.then(|| {
+        let sum = |r, w| {
             inner.tables.iter().try_fold(0u64, |a, t| {
                 a.checked_add(RangeCache::strided_bytes(
                     &t.cfg.vocab_sizes,
                     t.scale_bytes,
-                    rank,
-                    world,
+                    r,
+                    w,
                 )?)
             })
-        });
-        if !tot.flatten().is_some_and(|n| n > 0 && n <= SCALE_RAM_CAP) {
+        };
+        let full = ok
+            && sum(0, 1).is_some_and(|n| {
+                n > 0
+                    && n <= FULL_SCALE_CAP
+                    && tessera_kv::mem_available().is_some_and(|m| m / 12 >= n)
+            });
+        let span = if full { (0, 1) } else { (rank, world) };
+        if !ok || (!full && !sum(rank, world).is_some_and(|n| n > 0 && n <= SCALE_RAM_CAP)) {
             return;
         }
         for t in &mut inner.tables {
@@ -453,7 +461,7 @@ impl super::PleStore {
                 .collect();
             let heads = (t.cfg.offsets.as_slice(), t.cfg.vocab_sizes.as_slice());
             t.scale_cache =
-                RangeCache::load_strided(&t.files, &sh, heads, t.scale_bytes, (rank, world)).ok();
+                RangeCache::load_strided(&t.files, &sh, heads, t.scale_bytes, span).ok();
         }
     }
 
