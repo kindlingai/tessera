@@ -2,7 +2,7 @@ use super::prep_fuse::{prep_fuse_cuda, prep_fuse_rocm};
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::named;
+use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, lower};
 use tessera_rule_cases::testing::trellis::sm120;
 use tessera_rule_cases::testing::trellis_graphs::{check_prep_fuse, fuse_test_graph};
@@ -16,7 +16,10 @@ fn prep_fuse_entries() {
 
 /// The kernels of the `g` plan at `m` rows.
 fn plan_kernels(g: &Graph, m: u64, knobs: &[&str]) -> String {
-    let pins = Pins::all(named("trellis_k4_rot").unwrap());
+    let mut pins = Pins::all(named("trellis_k4_rot").unwrap());
+    for vec in ["nw", "nb", "b1", "b2", "rt"] {
+        pins = pins.pin(vec, BF16_FORM);
+    }
     let mut dev = Device::default()
         .on(sm120("NVIDIA sm_120", 48, 273e9))
         .pinned(pins);
