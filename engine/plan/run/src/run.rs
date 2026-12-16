@@ -232,6 +232,17 @@ impl Base {
         Ok(true)
     }
 
+    /// `slot`'s saved recurrent state `snap`, if any.
+    fn snap(&self, slot: u32, snap: u32) -> Option<&Vec<u8>> {
+        match (snap as usize) < STATE_SNAPS {
+            true => self
+                .state_snaps
+                .get(slot as usize)
+                .map(|v| &v[snap as usize]),
+            false => self.host_snaps.get(&(slot, snap)),
+        }
+    }
+
     fn launch_table(&self) -> &[OnceLock<Vec<Launch>>] {
         self.launches.get_or_init(|| {
             (0..self.plan.steps.len())
@@ -276,6 +287,15 @@ impl Base {
         dims.dedup();
         dims
     }
+}
+
+/// The slots of `weight` among `weights`.
+fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
+    weights
+        .iter()
+        .filter(|l| l.weight == weight)
+        .copied()
+        .collect()
 }
 
 /// Groups and threads for a line of `count` threads.
@@ -512,14 +532,7 @@ pub trait Run {
         if total == 0 {
             return Ok(true);
         }
-        let b = self.base();
-        let buf = if (snap as usize) < STATE_SNAPS {
-            b.state_snaps
-                .get(src_slot as usize)
-                .map(|v| &v[snap as usize])
-        } else {
-            b.host_snaps.get(&(src_slot, snap))
-        };
+        let buf = self.base().snap(src_slot, snap);
         let Some(buf) = buf.filter(|b| b.len() == total).cloned() else {
             return Ok(false);
         };
@@ -533,12 +546,10 @@ pub trait Run {
 
     /// Whether `src`'s `snap` snapshot matches `dst`'s active state.
     fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
-        let (b, total) = (self.base(), recurrent_slices(self.plan(), dst).1);
-        let buf = if (snap as usize) < STATE_SNAPS {
-            b.state_snaps.get(src as usize).map(|v| &v[snap as usize])
-        } else {
-            b.host_snaps.get(&(src, snap))
-        };
+        let (buf, total) = (
+            self.base().snap(src, snap),
+            recurrent_slices(self.plan(), dst).1,
+        );
         snap != u32::MAX && (total == 0 || buf.is_some_and(|v| v.len() == total))
     }
 
@@ -741,10 +752,7 @@ pub trait Run {
                 return self.load_weight(weight, &read.expect("a filed weight"));
             }
         };
-        let loaded: Vec<Loaded> = (self.plan().weights.iter())
-            .filter(|l| l.weight == weight)
-            .copied()
-            .collect();
+        let loaded = loaded_of(&self.plan().weights, weight);
         if loaded.iter().any(|l| l.part.is_some()) {
             parts(self, weight, *form, bytes, &loaded)?;
         } else {
@@ -828,10 +836,7 @@ pub trait Run {
     /// Uploads one weight already in its form's bytes.
     fn load_packed(&mut self, weight: u32, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
-        let loaded: Vec<Loaded> = (self.plan().weights.iter())
-            .filter(|l| l.weight == weight)
-            .copied()
-            .collect();
+        let loaded = loaded_of(&self.plan().weights, weight);
         for l in &loaded {
             if !fits_slot(l.slot.form, l.slot, bytes) || bytes.len() > l.bytes() {
                 return Err(Error::WeightSize {
@@ -905,10 +910,7 @@ pub trait Run {
             return Err(Error::WeightParts { weight, form, why });
         }
         let cut = self.share(weight, data.clone())?;
-        let loaded: Vec<Loaded> = (self.plan().weights.iter())
-            .filter(|l| l.weight == weight)
-            .copied()
-            .collect();
+        let loaded = loaded_of(&self.plan().weights, weight);
         for l in loaded {
             if l.slot.len != cut.len() {
                 return Err(Error::WeightLen(weight));
@@ -931,11 +933,7 @@ pub trait Run {
             }
             self.upload_weight(weight, slot, &packed)?;
         }
-        let extra: Vec<Loaded> = (self.base().extra_weights.iter())
-            .filter(|l| l.weight == weight)
-            .copied()
-            .collect();
-        for l in extra {
+        for l in loaded_of(&self.base().extra_weights, weight) {
             if l.part.is_some() {
                 let (form, why) = ("floats", "a split weight takes its file");
                 return Err(Error::WeightParts { weight, form, why });
