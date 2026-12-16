@@ -176,6 +176,135 @@ pub fn gathered_rows<P: AsRef<[u8]>>(parts: &[P]) -> Vec<u8> {
     out
 }
 
+/// Packs `(v, id)` so `u64::max` picks highest value, smallest id.
+pub fn pack_max_key(v: f32, id: u32) -> u64 {
+    let b = v.to_bits();
+    let mag = b & 0x7fff_ffffu32;
+    let valid = mag <= 0x7f80_0000u32 && b != 0xff80_0000u32;
+    if !valid {
+        return 0;
+    }
+    let ord = if mag == 0 {
+        0x8000_0000u32
+    } else if (b & 0x8000_0000u32) != 0 {
+        !b
+    } else {
+        b ^ 0x8000_0000u32
+    };
+    (u64::from(ord) << 32) | u64::from(!id)
+}
+
+/// Unpacks the winning token id from a packed max key.
+pub fn unpack_max_id(key: u64, fallback: u32) -> u32 {
+    if key == 0 { fallback } else { !(key as u32) }
+}
+
+/// Unpacks the winning `f32` value from a packed max key.
+pub fn unpack_max_val(key: u64) -> Option<f32> {
+    if key == 0 {
+        return None;
+    }
+    let ord = (key >> 32) as u32;
+    let bits = if ord == 0x8000_0000u32 {
+        0
+    } else if (ord & 0x8000_0000u32) != 0 {
+        ord ^ 0x8000_0000u32
+    } else {
+        !ord
+    };
+    Some(f32::from_bits(bits))
+}
+
+/// Elementwise associative maximum across all ranks.
+pub fn maxed<'a, T: Copy + Ord + 'a>(parts: impl Iterator<Item = &'a [T]>) -> Vec<T> {
+    let mut iter = parts;
+    let first = iter.next().expect("a rank");
+    let mut out = first.to_vec();
+    for part in iter {
+        debug_assert_eq!(part.len(), out.len());
+        for (dst, &src) in out.iter_mut().zip(part) {
+            *dst = (*dst).max(src);
+        }
+    }
+    out
+}
+
+/// Exchanges 8-byte `u64` keys over `t` and takes `u64::max`.
+pub fn exchange_max_u64<T: Transport + ?Sized>(t: &mut T, mine: &[u64]) -> Result<Vec<u64>, Error> {
+    let mut wire = Vec::with_capacity(mine.len() * 8);
+    for &k in mine {
+        wire.extend_from_slice(&k.to_le_bytes());
+    }
+    let parts = t.exchange(&wire)?;
+    let want = wire.len();
+    if parts.is_empty() || parts.iter().any(|p| p.len() != want) {
+        return Err(Error::Fit("u64 max exchange length mismatch".into()));
+    }
+    let decoded: Vec<Vec<u64>> = parts
+        .iter()
+        .map(|p| {
+            p.as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+                .collect()
+        })
+        .collect();
+    Ok(maxed(decoded.iter().map(Vec::as_slice)))
+}
+
+/// Packs `(v, id)` so `u128::max` picks highest `f64`, smallest id.
+pub fn pack_max_f64(v: f64, id: u32) -> u128 {
+    let b = v.to_bits();
+    let mag = b & 0x7fff_ffff_ffff_ffffu64;
+    let valid = mag <= 0x7ff0_0000_0000_0000u64 && b != 0xfff0_0000_0000_0000u64;
+    if !valid {
+        return 0;
+    }
+    let ord = if mag == 0 {
+        0x8000_0000_0000_0000u64
+    } else if (b & 0x8000_0000_0000_0000u64) != 0 {
+        !b
+    } else {
+        b ^ 0x8000_0000_0000_0000u64
+    };
+    (u128::from(ord) << 32) | u128::from(!id)
+}
+
+/// Unpacks the winning token id from a packed `f64` key.
+pub fn unpack_max_f64(key: u128, fallback: u32) -> u32 {
+    if key == 0 { fallback } else { !(key as u32) }
+}
+
+/// Exchanges 16-byte `u128` keys over `t` and takes `u128::max`.
+pub fn exchange_max_u128<T: Transport + ?Sized>(
+    t: &mut T,
+    mine: &[u128],
+) -> Result<Vec<u128>, Error> {
+    let mut wire = Vec::with_capacity(mine.len() * 16);
+    for &k in mine {
+        wire.extend_from_slice(&k.to_le_bytes());
+    }
+    let parts = t.exchange(&wire)?;
+    let want = wire.len();
+    if parts.is_empty() || parts.iter().any(|p| p.len() != want) {
+        return Err(Error::Fit("u128 max exchange length mismatch".into()));
+    }
+    let decoded: Vec<Vec<u128>> = parts
+        .iter()
+        .map(|p| {
+            p.as_chunks::<16>()
+                .0
+                .iter()
+                .copied()
+                .map(u128::from_le_bytes)
+                .collect()
+        })
+        .collect();
+    Ok(maxed(decoded.iter().map(Vec::as_slice)))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]

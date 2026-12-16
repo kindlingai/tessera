@@ -494,6 +494,18 @@ fn l2_persist_knobs() {
         vec![(4096, 64, 4 * mib)]
     );
 
+    // Smaller scratch need keeps full buffer window.
+    let mut small = lane_plan();
+    small.batch_rows = Some(1);
+    small.buffers = vec![32; 3];
+    r.replan(&small).unwrap();
+    r.ctx.reset(0, false);
+    r.submit(0..1).unwrap();
+    assert_eq!(
+        *r.ctx.0.l2_persist.lock().unwrap(),
+        vec![(4096, 64, 4 * mib)]
+    );
+
     r.replan(&prefill).unwrap();
     r.ctx.reset(0, false);
     r.submit(0..1).unwrap();
@@ -820,4 +832,102 @@ fn stage_upload_download() {
     let mut uni = IoStage::new(ctx);
     assert!(!uni.upload(4096, &data).unwrap());
     assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cached_swap_skips_ready() {
+    use std::sync::atomic::AtomicUsize;
+    use tessera_lower::Resident;
+    use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ResKernel;
+    impl Kernel for ResKernel {
+        fn name(&self) -> &'static str {
+            "res"
+        }
+        fn source(&self) -> Source {
+            Source::Fixed {
+                entry: "res",
+                text: ByBackend::only(Backend::Cuda, "mock"),
+            }
+        }
+        fn launches(&self, _: &Step) -> Vec<Launch> {
+            vec![Launch {
+                args: Vec::new(),
+                shape: Shape::Line(1),
+            }]
+        }
+        fn resident(&self) -> Option<Resident> {
+            Some(Resident {
+                threads: 32,
+                shared: 0,
+                scratch: 0,
+                lanes: Vec::new(),
+            })
+        }
+    }
+    struct CountGrid {
+        opens: Arc<AtomicUsize>,
+        fail_at: Arc<AtomicUsize>,
+    }
+    impl Grid for CountGrid {
+        fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
+            let n = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_at.load(Ordering::SeqCst) == n {
+                return Err(RunError::Gpu(GpuError::Gpu("injected open fail")));
+            }
+            Ok(())
+        }
+        fn launch(
+            &mut self,
+            _: &KernelRef,
+            _: &[Item],
+            _: &[KeptDesc],
+            _: &[u32],
+        ) -> Result<(), RunError> {
+            Ok(())
+        }
+    }
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e0 = lane_plan();
+    e0.steps[0].kernel = KernelRef::new(ResKernel);
+    let mut e2 = lane_plan();
+    e2.steps[0].kernel = KernelRef::new(ResKernel);
+    e2.steps[1].kernel = KernelRef::new(ResKernel);
+    let e1 = lane_plan();
+    let (e0, e1, e2) = (Arc::new(e0), Arc::new(e1), Arc::new(e2));
+    let (opens, fail_at) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut r = Runner::<LaneMock>::new((*e0).clone(), &Settings::default()).unwrap();
+    r.persist(Box::new(CountGrid {
+        opens: Arc::clone(&opens),
+        fail_at: Arc::clone(&fail_at),
+    }))
+    .unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    for _ in 0..4 {
+        r.replan_shared(Arc::clone(&e1)).unwrap();
+        r.replan_shared(Arc::clone(&e0)).unwrap();
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    // Populate cache with 2-step e2, then return to e0.
+    r.replan_shared(Arc::clone(&e2)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 3);
+    r.replan_shared(Arc::clone(&e0)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 4);
+    // Inject failure on 2nd open during cached swap to e2.
+    fail_at.store(6, Ordering::SeqCst);
+    assert!(r.replan_shared(Arc::clone(&e2)).is_err());
+    assert_eq!(opens.load(Ordering::SeqCst), 6);
+    // Immediate retry of e2 must reopen both steps.
+    fail_at.store(0, Ordering::SeqCst);
+    r.replan_shared(Arc::clone(&e2)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 8);
+    // Mid-open failure on e2 invalidates grid_plan for e0 too.
+    r.replan_shared(Arc::clone(&e0)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 9);
+    fail_at.store(11, Ordering::SeqCst);
+    assert!(r.replan_shared(Arc::clone(&e2)).is_err());
+    fail_at.store(0, Ordering::SeqCst);
+    r.replan_shared(Arc::clone(&e0)).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 12);
 }
