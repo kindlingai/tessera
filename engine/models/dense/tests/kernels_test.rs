@@ -412,6 +412,7 @@ fn metal_kernels_compile() {
 fn kernel_files_agree() {
     let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
     let none = Vec::<String>::new();
+    assert_eq!(tessera_registry_core::faults(), none);
     assert_eq!(tessera_lower::module::faults(), none);
     assert_eq!(tessera_lower::knob_faults(), none);
     assert_eq!(tessera_codegen::guards::bare_bounds_in(&rules), none);
