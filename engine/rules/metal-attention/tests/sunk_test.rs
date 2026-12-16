@@ -1,11 +1,10 @@
 //! The tiled and split sink rules against the interpreter.
 
-mod common;
-
-use common::{advance, kernels, m4_pro, metal_bf16, rows, sink_logits};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::metal::{advance, m4_pro, metal_bf16, rows, sink_logits};
+use tessera_rule_cases::testing::names as kernels;
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, Size, TensorType};

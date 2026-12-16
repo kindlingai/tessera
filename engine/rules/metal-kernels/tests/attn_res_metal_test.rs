@@ -2,13 +2,14 @@
 
 use tessera_kernels as _;
 use tessera_metal_kernels as _;
+use tessera_rule_cases::testing::metal::m4_pro;
 
 use tessera_graph::DimName::{Heads, Hidden, Rows};
 use tessera_graph::{DType, Dim, DimExpr, DimName, EntryKind, Role, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::module::module;
-use tessera_lower::{Device, Limits, Pins, Platform, lower};
+use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
@@ -26,19 +27,6 @@ struct Query {
 fn draw(shape: Vec<usize>, noise: &mut Noise) -> Tensor {
     let data = (0..shape.iter().product()).map(|_| noise.draw()).collect();
     Tensor::f32(shape, data)
-}
-
-fn m4_pro() -> Platform {
-    let mut p = Platform {
-        backend: "metal".into(),
-        arch: "apple9".into(),
-        name: "Apple M4 Pro".into(),
-        units: 20,
-        bandwidth: 273e9,
-        ..Platform::assumed(Limits::assumed())
-    };
-    p.limits.msl_bfloat = true;
-    p
 }
 
 fn attn_res_graph(

@@ -1,11 +1,10 @@
 //! Verifies native Metal Gated DeltaNet and causal conv1d kernels.
 
-mod common;
-
-use common::{advance, apple, has, m4_pro, metal};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::has_step as has;
+use tessera_rule_cases::testing::metal::{advance, apple, m4_pro, metal};
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role, Shape};

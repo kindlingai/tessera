@@ -1,11 +1,10 @@
 //! Verifies native Metal grouped-query attention over listed keys.
 
-mod common;
-
-use common::{advance, has, m4_pro, metal, rows};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::has_step as has;
+use tessera_rule_cases::testing::metal::{advance, m4_pro, metal, rows};
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};

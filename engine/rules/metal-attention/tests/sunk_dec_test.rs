@@ -1,11 +1,10 @@
 //! Verifies Metal shared-KV decode (`sunk_dec_metal`) and fused relative bias.
 
-mod common;
-
-use common::{advance, apple, kernels, m4_pro, metal_bf16, rows, sink_logits};
 use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
+use tessera_rule_cases::testing::metal::{advance, apple, m4_pro, metal_bf16, rows, sink_logits};
+use tessera_rule_cases::testing::{names as kernels, tuned};
 
 use tessera_codegen::kept;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
@@ -559,10 +558,7 @@ fn knobs_override_schedule() {
         .pinned(Pins::all(BF16_FORM).kept(BF16_FORM))
         .favoring("flash_sunk_metal");
     let lower_with = |specs: &[&str], pos: u32, ctx: u64| {
-        let mut dev = base_dev.clone();
-        for spec in specs {
-            dev.knobs.parse(spec).unwrap();
-        }
+        let dev = tuned(&base_dev, specs);
         lower(&g, 0, &step_dims(&[(0, pos, 1)], ctx), &dev).unwrap()
     };
 
@@ -593,13 +589,11 @@ fn knobs_scoped_rows_chip() {
     let run_spec = |graph: &Graph, arch: &str, rows: u32, specs: &[&str]| {
         let mut p = m4_pro();
         p.arch = arch.into();
-        let mut dev = Device::guess(&host())
+        let dev = Device::guess(&host())
             .on(p)
             .pinned(Pins::all(BF16_FORM).kept(BF16_FORM))
             .favoring("flash_sunk_metal");
-        for spec in specs {
-            dev.knobs.parse(spec).unwrap();
-        }
+        let dev = tuned(&dev, specs);
         decode_spec(&lower(graph, 0, &step_dims(&[(0, 512, rows)], 512), &dev).unwrap())
     };
     let specs = &[
@@ -645,10 +639,7 @@ fn knobs_tuned_parity() {
 
         // Prefill to 132 keys so min_keys=128 runs at 133.
         let mut step_run = |segs: &[(u32, u32, u32)], ctx: u64, specs: &[&str]| {
-            let mut dev = base_dev.clone();
-            for spec in specs {
-                dev.knobs.parse(spec).unwrap();
-            }
+            let dev = tuned(&base_dev, specs);
             let inputs = make_inputs(c, segs, &mut draws);
             let want = run_kept(&g, &weights, &mut store, 0, &inputs).unwrap();
             let plan = lower(&g, 0, &step_dims(segs, ctx), &dev).unwrap();
