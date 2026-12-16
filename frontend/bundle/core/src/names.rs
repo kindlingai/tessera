@@ -309,6 +309,38 @@ fn chunked(want: Option<&Vec<usize>>, slice: &Slice, cursor: &mut usize) -> Opti
     })
 }
 
+/// What one `resolve` call matched, for coverage reports.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    pub weights: Vec<String>,
+    /// Slices the matched weights use.
+    pub used: Vec<String>,
+    pub missing: Vec<String>,
+    pub misfit: Vec<(String, String)>,
+    pub ambiguous: Vec<(String, Vec<String>)>,
+}
+
+/// One entry per `resolve` call in this process.
+pub static PROBES: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
+
+fn probe(g: &Graph, claims: &[Claim], failed: &Unresolved) {
+    let mut used = Vec::new();
+    for c in claims {
+        match c.parts.is_empty() {
+            true => used.push(c.name.clone()),
+            false => used.extend(c.parts.iter().cloned()),
+        }
+    }
+    let weights = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+    PROBES.lock().expect("no probe panics").push(Probe {
+        weights,
+        used,
+        missing: failed.missing.clone(),
+        misfit: failed.misfit.clone(),
+        ambiguous: failed.ambiguous.clone(),
+    });
+}
+
 /// The slice for every weight, in the graph's order.
 pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Claim>, Unresolved> {
     let roles: BTreeMap<&str, &[&[&str]]> = ROLES.iter().copied().collect();
@@ -415,6 +447,7 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                 .push((name.clone(), format!("{name} used {used} of {total} rows")));
         }
     }
+    probe(g, &out, &failed);
     match failed.is_empty() {
         true => Ok(out),
         false => Err(failed),
