@@ -413,18 +413,21 @@ macro_rules! q7x_names {
     ($sfx:literal; $($nt:literal),*) => { [$([concat!("dtr_pre_gen", $nt, "_k3_b6", $sfx), concat!("dtr_pre_gen", $nt, "_k4_b6", $sfx), concat!("dtr_pre_gen", $nt, "_k5_b6", $sfx)]),*] };
 }
 
-fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
+/// A prefill entry, and true for a hand k4 entry.
+fn dtr_pre_entry(t: &TrellisPreMma) -> (&'static str, bool) {
+    let ni = pre_nt(t.tile).ilog2() as usize - 2;
     if is_q7x(t.book) {
         const Q7X: [[[&str; 3]; 3]; 2] = [q7x_names!(""; 4, 8, 16), q7x_names!("s"; 4, 8, 16)];
         let ki = (t.bits as usize).saturating_sub(3).min(2);
-        return Q7X[usize::from(t.ks > 1)][pre_nt(t.tile).ilog2() as usize - 2][ki];
+        return (Q7X[usize::from(t.ks > 1)][ni][ki], false);
     }
     if is_k2_form(t.bits, t.book) {
-        return match t.tile {
+        let entry = match t.tile {
             128 => pre_k2_entry!(16, t),
             64 => pre_k2_entry!(8, t),
             _ => pre_k2_entry!(4, t),
         };
+        return (entry, false);
     }
     if (t.bits, t.book, t.turned) == (8, 0, true) && matches!(t.tile, 32 | 64 | 128) {
         let names = [
@@ -434,7 +437,7 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
         ];
         let ti = usize::from(t.tile == 64) + 2 * usize::from(t.tile == 128);
         let si = usize::from(t.ks > 1) + 2 * usize::from(t.ks <= 1 && t.rot_out);
-        return names[ti][si];
+        return (names[ti][si], true);
     }
     let (k2, book) = pgen_branch(t);
     let at = PGEN_BOOKS
@@ -442,7 +445,7 @@ fn dtr_pre_entry(t: &TrellisPreMma) -> &'static str {
         .position(|&b| b == book)
         .expect("gen book");
     let si = usize::from(t.ks > 1) + 2 * usize::from(t.ks <= 1 && t.rot_out);
-    PGEN[si][pre_nt(t.tile).ilog2() as usize - 2][k2 as usize / 2 - 2][at]
+    (PGEN[si][ni][k2 as usize / 2 - 2][at], false)
 }
 
 /// Rows of one prefill tile thread group.
@@ -506,9 +509,8 @@ fn rocm_pre_entry(t: &TrellisPreMma) -> &'static str {
 }
 
 fn dtr_pre_source(t: &TrellisPreMma) -> Source {
-    let entry = dtr_pre_entry(t);
+    let (entry, only_k4) = dtr_pre_entry(t);
     let k2 = is_k2_form(t.bits, t.book);
-    let only_k4 = !k2 && !entry.contains("_gen");
     let ti = usize::from(t.tile == 64) + 2 * usize::from(t.tile == 128);
     let def = [
         ["DTR_GEN4_BLK", "DTR_GEN8_BLK", "DTR_GEN16_BLK"],
