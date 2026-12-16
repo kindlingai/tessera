@@ -16,7 +16,7 @@ use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
 use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
-use tessera_mem::{Tensor, View, copy};
+use tessera_mem::{DType, Tensor, View, copy};
 use tessera_profile::Profile;
 
 /// State every runner keeps: a plan, its buffers and sizes.
@@ -296,6 +296,31 @@ fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
         .filter(|l| l.weight == weight)
         .copied()
         .collect()
+}
+
+/// Whether `slot` holds `dtype` values as they are.
+fn plain(slot: Slot, dtype: DType) -> bool {
+    let form = slot.form;
+    form.block() == 1 && dtype == form.dtype() && form.bytes(1) == dtype.bytes()
+}
+
+/// `data` packed into `l`'s slot, failing past its bytes.
+fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> {
+    let (axes, dims) = l.slot.axes();
+    let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
+    match packed.len() > l.bytes() {
+        true => Err(Error::WeightSize {
+            weight,
+            form: l.slot.form.name(),
+        }),
+        false => Ok(packed),
+    }
+}
+
+/// Float data for a weight split into file parts.
+fn split_floats(weight: u32) -> Error {
+    let (form, why) = ("floats", "a split weight takes its file");
+    Error::WeightParts { weight, form, why }
 }
 
 /// Groups and threads for a line of `count` threads.
@@ -859,10 +884,7 @@ pub trait Run {
     /// A plain slot copies. Any other packs through its form.
     fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
         self.check_ready()?;
-        let plain = slot.form.block() == 1
-            && src.dtype() == slot.form.dtype()
-            && slot.form.bytes(1) == src.dtype().bytes();
-        if plain {
+        if plain(slot, src.dtype()) {
             return Ok(copy(src, &mut self.held_mut().view_mut(slot))?);
         }
         let (axes, dims) = slot.axes();
@@ -906,49 +928,28 @@ pub trait Run {
         self.check_ready()?;
         let split = |l: &Loaded| l.weight == weight && l.part.is_some();
         if self.plan().weights.iter().any(split) {
-            let (form, why) = ("floats", "a split weight takes its file");
-            return Err(Error::WeightParts { weight, form, why });
+            return Err(split_floats(weight));
         }
         let cut = self.share(weight, data.clone())?;
-        let loaded = loaded_of(&self.plan().weights, weight);
-        for l in loaded {
+        for l in loaded_of(&self.plan().weights, weight) {
             if l.slot.len != cut.len() {
                 return Err(Error::WeightLen(weight));
             }
-            let slot = l.slot;
-            let plain = slot.form.block() == 1
-                && cut.dtype() == slot.form.dtype()
-                && slot.form.bytes(1) == cut.dtype().bytes();
-            if plain {
-                self.write(slot, cut.clone())?;
+            if plain(l.slot, cut.dtype()) {
+                self.write(l.slot, cut.clone())?;
                 continue;
             }
-            let (axes, dims) = slot.axes();
-            let packed = slot.form.pack_shape(&axes[..dims], &cut.to_f32()?);
-            if packed.len() > l.bytes() {
-                return Err(Error::WeightSize {
-                    weight,
-                    form: slot.form.name(),
-                });
-            }
-            self.upload_weight(weight, slot, &packed)?;
+            let packed = pack_checked(weight, &l, &cut)?;
+            self.upload_weight(weight, l.slot, &packed)?;
         }
         for l in loaded_of(&self.base().extra_weights, weight) {
             if l.part.is_some() {
-                let (form, why) = ("floats", "a split weight takes its file");
-                return Err(Error::WeightParts { weight, form, why });
+                return Err(split_floats(weight));
             }
             if l.slot.len != data.len() {
                 return Err(Error::WeightLen(weight));
             }
-            let (axes, dims) = l.slot.axes();
-            let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
-            if packed.len() > l.bytes() {
-                return Err(Error::WeightSize {
-                    weight,
-                    form: l.slot.form.name(),
-                });
-            }
+            let packed = pack_checked(weight, &l, &data)?;
             self.upload_held_weight(weight, None, l.slot, l.bytes(), &packed)?;
         }
         Ok(())

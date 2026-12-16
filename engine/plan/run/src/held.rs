@@ -880,8 +880,7 @@ fn plan_weight_entries(plan: &Plan) -> Vec<Vec<(WeightKey, usize, usize)>> {
     weight_entries(plan, |l| l.bytes()).0
 }
 
-/// Each buffer's weight entries of `bytes`, and whether only whole
-/// variable-size weights fill it.
+/// Per-buffer weight entries, and whether only var weights fill it.
 pub(crate) fn weight_entries(
     plan: &Plan,
     mut bytes: impl FnMut(&Loaded) -> usize,
@@ -898,7 +897,7 @@ pub(crate) fn weight_entries(
     (weights, var_only)
 }
 
-/// Buffers of `plan` that hold weights, kept rows, the table or counters.
+/// Buffers of `plan` for weights, kept rows, table or counters.
 pub(crate) fn special_buffers(plan: &Plan) -> Vec<bool> {
     let mut special = vec![false; plan.buffers.len()];
     let kept = plan.kept.iter().map(|&(_, s)| s);
@@ -909,7 +908,7 @@ pub(crate) fn special_buffers(plan: &Plan) -> Vec<bool> {
     special
 }
 
-/// Moves step reads and outputs at `(buffer, offset)` keys of `remap`.
+/// Moves step reads and outputs as `remap` says.
 pub(crate) fn remap_reads(plan: &mut Plan, remap: &HashMap<(u32, usize), (u32, usize)>) {
     let reads = plan.steps.iter_mut().flat_map(|s| &mut s.reads);
     for slot in reads.chain(plan.outputs.iter_mut().map(|o| &mut o.slot)) {

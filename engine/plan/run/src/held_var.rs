@@ -259,7 +259,7 @@ impl Held {
         total.saturating_add(self.unseen_scratch(seen_scratch))
     }
 
-    /// Held scratch buffer for buffer `b` of `plan`, counting it seen.
+    /// The held scratch for plan buffer `b`. Counts it seen.
     pub(crate) fn next_scratch(
         &self,
         seen: &mut HashMap<(u32, bool), usize>,

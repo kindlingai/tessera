@@ -189,7 +189,7 @@ impl Loopback {
     }
 }
 
-/// Floats in each part, when all are F32 of one length.
+/// Floats per part, when all are F32 of one length.
 fn f32_len(parts: &[Tensor]) -> Result<usize, Error> {
     let expected = parts[0].bytes().len();
     let same = |p: &Tensor| p.dtype() == DType::F32 && p.bytes().len() == expected;

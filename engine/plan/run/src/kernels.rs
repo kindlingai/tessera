@@ -35,7 +35,7 @@ pub fn group(step: &Step) -> usize {
     }
 }
 
-/// The most `threads` gives over the launches of `step`, else 1.
+/// The most `threads` gives over `step` launches, else 1.
 fn widest<T: Ord + From<u8>>(step: &Step, threads: impl Fn(Shape) -> T) -> T {
     let each = step.launches().into_iter().map(|l| threads(l.shape));
     each.max().unwrap_or(T::from(1))

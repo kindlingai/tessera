@@ -6,7 +6,6 @@ use tessera_codegen::Precision;
 use tessera_engine_settings::Settings;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::AllReduce;
-use tessera_lower::kernels::AllReduce;
 use tessera_lower::{Home, KernelRef, Op, Plan, Slot, Step, Val, Value};
 use tessera_mem::Tensor;
 
@@ -64,16 +63,6 @@ pub fn all_reduce(len: usize) -> KernelRef {
     })
 }
 
-/// An all-reduce of `len` floats over an F32 wire.
-pub fn all_reduce(len: usize) -> KernelRef {
-    let wire = tessera_mem::DType::F32;
-    KernelRef::new(AllReduce {
-        len,
-        wire,
-        bf16: false,
-    })
-}
-
 /// A zone-0 F32 value of `len` floats.
 pub fn value(len: usize, home: Home) -> Value {
     Value {
@@ -88,14 +77,13 @@ pub fn value(len: usize, home: Home) -> Value {
     }
 }
 
-/// Runs `plan` in slices with `other` between them, against one whole run.
-/// Returns the runner, the finished slices and the count of `other` runs.
+/// Checks sliced `plan` runs against one run, with `other` between.
 pub fn slice_parity(
     plan: &Plan,
     other: &Plan,
     (inp, alt): (&Tensor, &Tensor),
     slices: usize,
-) -> (Box<dyn Run>, SlicedPlan, usize) {
+) -> (Box<dyn Run>, Box<SlicedPlan>, usize) {
     let settings = host();
     let mut base = lockstep(plan.clone(), &settings).unwrap();
     base.feed(&[inp.view()]).unwrap();

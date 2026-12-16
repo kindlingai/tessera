@@ -136,7 +136,7 @@ impl Runner {
         Ok(())
     }
 
-    /// Fails when held bytes, the stash and `delta` pass the budget.
+    /// Fails when held, stashed and `delta` bytes pass the budget.
     fn check_growth(&self, delta: u64) -> Result<(), Error> {
         let held = self
             .base
@@ -150,7 +150,7 @@ impl Runner {
         }
     }
 
-    /// Checks both span lists against plan and held sizes. Returns total bytes.
+    /// Checks spans against plan and held sizes. Returns their bytes.
     fn check_spans(&self, spans: &[(u32, usize, usize)]) -> Result<usize, Error> {
         let total = crate::slice::validate_spans(&self.base.plan.buffers, spans)?;
         let caps: Vec<usize> = self.base.held.bound().map(|b| b.bytes()).collect();
