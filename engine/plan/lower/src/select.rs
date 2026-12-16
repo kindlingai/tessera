@@ -254,7 +254,11 @@ pub(crate) fn select_with(
         cover.wanted[t.0 as usize].push(EDGE);
     }
     cover.solve_bottom_up();
-    let knob_reads = explain.then(|| tree.knobs.take_reads()).unwrap_or_default();
+    let knob_reads = if explain {
+        tree.knobs.take_reads()
+    } else {
+        Vec::new()
+    };
     // Roots get buffers. So does whatever a chosen cover reads.
     let mut own: Vec<Option<u32>> = vec![None; tree.len()];
     // A chosen cover computes the roots inside it.
