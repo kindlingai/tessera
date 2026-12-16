@@ -416,7 +416,7 @@ pub fn stage_fits(
         .saturating_add(beside)
         .max(rounded_base)
         .max(runner.base().planned().saturating_add(pending));
-    // Growth allocates a replacement while old buffers stay live.
+    // Non-zoned scratch drops before growing, avoiding overlap spikes.
     let grow = |full: u64, base: u64| {
         if full > base {
             full.saturating_mul(2).saturating_sub(base)
@@ -424,7 +424,13 @@ pub fn stage_fits(
             0
         }
     };
-    let need_extra = [net_extra, grow(fk, bk), grow(fc, bc), grow(fp, bp)]
+    let sgrow: fn(u64, u64) -> u64 = if runner.plan().zoned() {
+        grow
+    } else {
+        u64::saturating_sub
+    };
+    let (gk, gc, gp) = (grow(fk, bk), sgrow(fc, bc), sgrow(fp, bp));
+    let need_extra = [net_extra, gk, gc, gp]
         .into_iter()
         .fold(0u64, u64::saturating_add);
     let reserve = runner.base().reserve.max(knob_reserve);

@@ -416,7 +416,8 @@ extern "C" __global__ __launch_bounds__(MHC_MIX_THREADS) void tessera_mhc_rms_pr
     u32 rows, u32 k, float eps, u32 mask) {
     TESSERA_PDL();
     __shared__ float sm_d[16][8], sm_s[16][8];
-    if (rows >= 16u) mhc_rms_proj_rb<16u>(x, w, scale, base, out, rows, k, eps, mask, sm_d, sm_s);
+    if (rows == 1u) mhc_rms_proj_rb<1u>(x, w, scale, base, out, rows, k, eps, mask, sm_d, sm_s);
+    else if (rows >= 16u) mhc_rms_proj_rb<16u>(x, w, scale, base, out, rows, k, eps, mask, sm_d, sm_s);
     else if (rows >= 8u) mhc_rms_proj_rb<8u>(x, w, scale, base, out, rows, k, eps, mask, sm_d, sm_s);
     else mhc_rms_proj_rb<4u>(x, w, scale, base, out, rows, k, eps, mask, sm_d, sm_s);
 }

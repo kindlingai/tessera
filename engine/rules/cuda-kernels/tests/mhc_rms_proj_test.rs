@@ -175,18 +175,18 @@ fn mhc_rms_proj_lowers() {
     }
     let lk = names(&mhc_graph(256, 64, Some(true), 3, None), &dm);
     assert!(lk.contains(&KW) && !lk.contains(&KPR) && lk.iter().all(|k| !k.starts_with("tiled")));
-    let has = |g: &Graph, want| {
-        let steps = lower(g, 0, &[], &dm).unwrap().steps;
-        steps.iter().any(|s| s.kernel.source().entry() == want)
+    let has = |g: &Graph, d: &Device, w| {
+        let st = lower(g, 0, &[], d).unwrap().steps;
+        st.iter().any(|s| s.kernel.source().entry() == w)
     };
-    assert!(has(
-        &mhc_graph(256, 5120, Some(true), 1, None),
-        "tessera_mhc_prms_sk"
-    ));
-    assert!(has(
-        &mhc_graph(512, 5120, None, 0, None),
-        "tessera_mhc_wide_sk"
-    ));
+    let (g0, g1) = (
+        mhc_graph(256, 5120, Some(true), 1, None),
+        mhc_graph(512, 5120, None, 0, None),
+    );
+    let (g4, mut dk) = (mhc_graph(4, 1024, None, 0, None), dm.clone());
+    dk.knobs.parse("mhc:rms_split_k=1").unwrap();
+    assert!(has(&g0, &dm, "tessera_mhc_prms_sk") && has(&g1, &dm, "tessera_mhc_wide_sk"));
+    assert!(has(&g4, &dm, "tessera_mhc_rms_proj_sk") && has(&g4, &dk, "tessera_mhc_rms_proj"));
 }
 
 #[test]

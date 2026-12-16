@@ -25,6 +25,7 @@ tessera_lower::knob_table! {
     stream = 1, rows 256..=u64::MAX, chip "sm_121";
     wide_min_rows = 5, knob 1..=128;
     wide_min_rows = 17, chip "sm_121";
+    rms_split_k, knob 1..=16, unset;
 }
 
 pub(crate) fn bf16_mask(flags: &[bool]) -> u8 {
@@ -842,10 +843,17 @@ fn try_rms_proj(
         form_bf16(writable(tree.node(at).form))?,
     ]);
     let inputs = [x_id, w_id, scale, base];
-    let ks = match (rows <= 16, depth) {
-        (true, 4096..) => 4,
-        (true, 2048..) => 2,
-        _ => 1,
+    let tune = MhcTune::at(&tree.knobs, plan_target(tree, rows));
+    let ks = if rows <= 16 {
+        tune.rms_split_k()
+            .map(|v| v.clamp(1, (depth / 8).max(1)))
+            .unwrap_or(match depth {
+                4096.. => 4,
+                2048.. => 2,
+                _ => 1,
+            })
+    } else {
+        1
     };
     let mk = |wide: bool, s: usize| {
         let mut d = Draft::new(
@@ -872,7 +880,7 @@ fn try_rms_proj(
         d
     };
     let mut drafts = Vec::with_capacity(2);
-    let wide_min = MhcTune::at(&tree.knobs, plan_target(tree, rows)).wide_min_rows();
+    let wide_min = tune.wide_min_rows();
     let wide_ok = (rows >= wide_min.max(16) || (rows >= wide_min && depth >= 8192))
         && x_bf16
         && depth.is_multiple_of(64);

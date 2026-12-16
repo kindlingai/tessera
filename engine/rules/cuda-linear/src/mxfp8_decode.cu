@@ -46,6 +46,20 @@ struct MxdStream {
         return lu_ld_nc4(ptr);
 #endif
     }
+    TESSERA_FN uint2 load2(const void* ptr) const {
+#if MXD_EVICT == 2
+        uint2 v;
+        asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+        return v;
+#elif MXD_EVICT == 1 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint2 v;
+        asm("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(pol));
+        return v;
+#else
+        return __ldg(reinterpret_cast<const uint2*>(ptr));
+#endif
+    }
 };
 TESSERA_FN uint2 mxd_ld_sm2(const u32* s, u32 w, u32 sh) {
     if (sh == 0u) return make_uint2(s[w], s[w + 1u]);
@@ -98,20 +112,16 @@ TESSERA_FN void mxd_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, con
     }
 }
 #if !defined(MXD_NO_T256)
-// Cold tail for odd 256-elem multiples (k % 512 == 256).
+// Vectorized 256-elem tail for odd multiples (k % 512 == 256).
 template <u32 M>
-TESSERA_FN void mxd_tail256(float acc[M], const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 row, u32 k, u32 lane) {
-    u32 k_base = k & ~256u;
-    const u8* bp = w + u64(row) * (u64(k >> 5) * 33ull) + u64((k_base >> 5) + (lane >> 2)) * 33ull;
-    float sc = lu_e8m0(bp[0]);
-    const u8* qp = bp + 1u + ((lane & 3u) << 3);
-    u64 col0 = u64(k_base) + u64(lane << 3);
-#pragma unroll 1
-    for (u32 i = 0u; i < 8u; i++) {
-        float wv = mma::w8_to_f32(qp[i]) * sc;
-#pragma unroll
-        for (u32 r = 0u; r < M; r++) acc[r] = fmaf(wv, mma::load_e(x, u64(r) * u64(k) + col0 + u64(i)), acc[r]);
-    }
+TESSERA_FN void mxd_tail256(
+    float acc[M], u32* sm_u32, const u32* sm_m_u32, const u8* sm_m_u8,
+    const mma::x_t* __restrict__ x, const u8* p, bool align16, u32 chunks, u32 k,
+    u32 lane, const MxdStream& stream) {
+    if (lane < (align16 ? 16u : 17u)) *reinterpret_cast<uint4*>(sm_u32 + (lane << 2)) = stream.load4(p + (lane << 4));
+    if (align16 && lane == 0u) *reinterpret_cast<uint2*>(sm_u32 + 64u) = stream.load2(p + 256u);
+    __syncwarp();
+    mxd_accum8<M, 1u, 1u>(acc, sm_m_u32, sm_m_u8, x, u64(chunks) << 9, k, lane);
 }
 #endif
 TESSERA_FN float mxd_epi(float v, u32 mode, const mma::o_t* __restrict__ other, u32 r, u32 row, u32 n) {
@@ -167,7 +177,9 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
         }
     }
 #if !defined(MXD_NO_T256)
-    if (do_t256 && (k & 256u) != 0u) mxd_tail256<M>(acc, x, w, row, k, lane);
+    if (do_t256 && (k & 256u) != 0u) {
+        mxd_tail256<M>(acc, sm_u32, sm_m_u32, sm_m_u8, x, w0_a + u64(chunks) * 528ull, align16, chunks, k, lane, stream);
+    }
 #else
     (void)do_t256;
 #endif
