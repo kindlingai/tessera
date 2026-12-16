@@ -23,12 +23,9 @@ pub struct ByName;
 pub struct Detect;
 /// Tried by rank, lowest first.
 pub struct Ordered(pub i32);
-/// Every entry applies.
-pub struct All;
 
 impl Mode for ByName {}
 impl Mode for Detect {}
-impl Mode for All {}
 impl Mode for Ordered {
     fn rank(&self) -> Option<i32> {
         Some(self.0)
