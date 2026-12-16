@@ -408,7 +408,12 @@ impl<'a> Tree<'a> {
             }
         }
         self.kept_appends = kept_appends;
-        let (sparse, rings) = kept_flags(self.g, crate::ring_chunk_cap(&self.knobs));
+        self.index_rings(crate::ring_chunk_cap(&self.knobs));
+    }
+
+    /// Recomputes sparse-kept flags and sliding rings for `cap`.
+    pub(crate) fn index_rings(&mut self, cap: usize) {
+        let (sparse, rings) = kept_flags(self.g, cap);
         self.sparse_kept = sparse;
         self.kept_rings = rings.into_iter().map(|r| r.map(|(ring, _)| ring)).collect();
     }

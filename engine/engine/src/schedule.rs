@@ -358,6 +358,12 @@ impl Engine {
                 push(&solo, &solo_picks, wants, false);
                 push(&solo, &solo_picks, logits_wants, false);
             }
+            let period = usize::from(self.recurrent) * self.zigzag_ratio;
+            if period > 1 && rows == period {
+                let (tail, tail_picks) =
+                    crate::probe::sample_at(rows, true, 1, self.context, context);
+                push(&tail, &tail_picks, wants, false);
+            }
             if self.taps.is_some() {
                 let peek = self.stateful;
                 if peek {

@@ -43,15 +43,21 @@ impl Engine {
             4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
         ];
         let mut out = vec![context];
+        let period = usize::from(self.recurrent) * self.zigzag_ratio;
         let yoco_b = self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail);
         let tail_b = rows == tessera_engine_hooks::EXACT_TAIL_SPLIT;
+        let period_b = !prefill && period > 1 && rows == period;
         let expand = if prefill {
             (rows >= 1024 || yoco_b || tail_b) && context <= rows
         } else {
             context <= 2048
         };
         if expand {
-            let list: &[usize] = match (prefill, rows >= 4096 || yoco_b || tail_b, rows == 1) {
+            let list: &[usize] = match (
+                prefill,
+                rows >= 4096 || yoco_b || tail_b,
+                rows == 1 || period_b,
+            ) {
                 (true, true, _) | (false, _, true) => DEEP,
                 (true, false, _) => &DEEP[..7],
                 (false, _, false) => &[8192, 32768, 65536],

@@ -161,20 +161,26 @@ fn prompt_boundary_adopt() {
 
 #[test]
 fn periodic_rewind() {
-    let mut k = Kept::new(2, 64).with_slack(6).with_rewind_stride(2);
-    let a = k.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8], 7).unwrap();
-    k.finish_exact_snaps(a.slot, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10], vec![], 10);
+    let mut k = Kept::new(2, 128).with_slack(6).with_rewind_stride(2);
+    let short: Vec<u32> = (1..=30).collect();
+    let s0 = k.admit_exact_snap(&short, 29).unwrap();
+    k.finish_exact_snaps(s0.slot, (1..=32).collect(), vec![], 32);
+    // Skips tiny template-only rewinds below EXACT_TAIL_SPLIT.
+    assert_eq!(k.admit_exact_snap(&short, 29).unwrap().skip, 0);
+    let long: Vec<u32> = (1..=70).collect();
+    let a = k.admit_exact_snap(&long, 69).unwrap();
+    k.finish_exact_snaps(a.slot, (1..=72).collect(), vec![], 72);
     // Aligns down to stride 2 within ring slack without snapshots.
-    let h = k.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8], 7).unwrap();
-    assert_eq!((h.slot, h.skip, h.restored), (a.slot, 6, None));
+    let h = k.admit_exact_snap(&long, 69).unwrap();
+    assert_eq!((h.slot, h.skip, h.restored), (a.slot, 68, None));
     // Blocks rewind below the raised YOCO floor.
-    k.finish_exact_snaps(h.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![], 8);
-    k.set_exact_floor(h.slot, 7);
-    let miss = k.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8], 7).unwrap();
+    k.finish_exact_snaps(h.slot, long.clone(), vec![], 70);
+    k.set_exact_floor(h.slot, 69);
+    let miss = k.admit_exact_snap(&long, 69).unwrap();
     assert_eq!((miss.skip, miss.restored), (0, None));
     // Stride 0 never rewinds without a snapshot.
-    let mut off = Kept::new(2, 64).with_slack(6);
-    let o = off.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
-    off.finish_exact_snaps(o.slot, vec![1, 2, 3, 4, 5, 6], vec![], 6);
-    assert_eq!(off.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap().skip, 0);
+    let mut off = Kept::new(2, 128).with_slack(6);
+    let o = off.admit_exact_snap(&long, 69).unwrap();
+    off.finish_exact_snaps(o.slot, (1..=72).collect(), vec![], 72);
+    assert_eq!(off.admit_exact_snap(&long, 69).unwrap().skip, 0);
 }

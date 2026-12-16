@@ -199,6 +199,7 @@ pub(crate) fn select_with(
             .for_plan_traced(tree.size(DimName::Rows), &tree.chip),
         false => device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip),
     };
+    tree.index_rings(crate::ring_chunk_cap(&device.knobs));
     tree.lanes = device.platform.limits.lanes;
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // Devices without matrix tiles fall back to split lanes.

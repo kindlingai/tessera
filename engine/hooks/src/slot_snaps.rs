@@ -40,7 +40,7 @@ pub(crate) fn match_exact(
             .saturating_sub(drop)
             .checked_div(stride)
             .map_or(0, |q| q * stride);
-        if p > 0 && p >= entry.floor && best.is_none_or(|(b, _)| p > b) {
+        if p >= crate::EXACT_TAIL_SPLIT && p >= entry.floor && best.is_none_or(|(b, _)| p > b) {
             best = Some((p, None));
         }
     }

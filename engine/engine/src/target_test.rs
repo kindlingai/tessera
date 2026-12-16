@@ -273,7 +273,7 @@ fn warm_suffix_verify() {
 #[test]
 fn warm_deep_contexts() {
     let (g, _) = crate::testing::toy_decoder(2, 65536, 0);
-    let e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
+    let mut e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
     // Prefills, tail splits, and decodes expand, others stay shallow.
     for (rows, prefill, ctx, want) in [
         (8192, true, 8192, vec![8192, 16384, 32768, 65536]),
@@ -287,4 +287,10 @@ fn warm_deep_contexts() {
     ] {
         assert_eq!(e.warm_contexts(rows, prefill, ctx), want);
     }
+    // Periodic-state replay row count expands to deep contexts.
+    (e.recurrent, e.zigzag_ratio) = (true, 2);
+    assert_eq!(
+        e.warm_contexts(2, false, 1),
+        vec![1, 4096, 8192, 16384, 32768, 65536]
+    );
 }
