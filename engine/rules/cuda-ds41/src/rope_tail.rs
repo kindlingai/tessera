@@ -262,7 +262,7 @@ fn is_heads_to(order: &[u32], rank: usize) -> bool {
         && order[r + 1] as usize == r + 1
 }
 
-fn lead_extent(extents: &[Extent]) -> Option<Extent> {
+pub(crate) fn lead_extent(extents: &[Extent]) -> Option<Extent> {
     if extents.is_empty() {
         return None;
     }
