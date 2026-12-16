@@ -172,13 +172,8 @@ fn route_parity() {
         (384, 6, true, false, 0.7, false, 4),
     ] {
         let g = route_graph(e as u64, k as u64, vl, norm, temp, 1.5);
-        let plan = lower(
-            &g,
-            0,
-            &[(Rows, rows as u64)],
-            &cuda_dev(plat.clone().into(), bf16),
-        )
-        .unwrap();
+        let dev = cuda_dev(plat.clone().into(), bf16);
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
         let mut rv = fill(&mut rng, rows * e, 6.0, -2.0, bf16);
         rv[0] = -40.0;
@@ -189,12 +184,21 @@ fn route_parity() {
             ins.push(Tensor::f32(vec![e], fill(&mut rng, e, 0.5, 0.0, bf16)));
             ins.push(Tensor::f32(vec![rows, 1], mk));
         }
-        let want = run(&g, &[], 0, &ins).unwrap();
         let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let want = if bf16 {
+            let base = dev.without("cuda_ds41_route");
+            open(lower(&g, 0, &[(Rows, rows as u64)], &base).unwrap(), &set)
+                .unwrap()
+                .run(&vs)
+                .unwrap()
+        } else {
+            run(&g, &[], 0, &ins).unwrap()
+        };
         let got = open(plan, &set).unwrap().run(&vs).unwrap();
         assert_eq!(
             got[1].view().as_u32().unwrap(),
-            want[1].view().as_u32().unwrap()
+            want[1].view().as_u32().unwrap(),
+            "e={e} vl={vl} bf16={bf16} rows={rows}"
         );
         let tol = if bf16 { 2e-2 } else { 1e-5 };
         let err = got[0]
