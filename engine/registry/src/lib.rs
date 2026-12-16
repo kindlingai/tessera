@@ -346,6 +346,8 @@ macro_rules! adopt {
 #[macro_export]
 macro_rules! symbol {
     ($name:expr) => {
+        // A unit test binary can link its crate twice.
+        #[cfg(not(test))]
         const _: () = {
             #[used]
             #[unsafe(export_name = concat!("tessera_registry$", $name))]
