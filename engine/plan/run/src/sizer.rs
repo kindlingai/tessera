@@ -837,16 +837,17 @@ pub fn probe_draft_peak(
             probe(rows, 1);
         }
     }
-    // Growth allocates replacements while old kept/scratch arenas stay live.
-    let peak_of = |max: u64, base: u64| {
-        if max > base {
+    // Non-zoned scratch drops before growing, avoiding overlap spikes.
+    let zoned = runner.plan().zoned();
+    let peak_of = |i: usize, max: u64, base: u64| {
+        if max > base && (zoned || i < 4) {
             max.saturating_mul(2)
         } else {
             max
         }
     };
     let high = (1..6)
-        .fold(max[0], |a, i| a.saturating_add(peak_of(max[i], base[i])))
+        .fold(max[0], |a, i| a.saturating_add(peak_of(i, max[i], base[i])))
         .saturating_add(beside);
     peak.max(high)
 }

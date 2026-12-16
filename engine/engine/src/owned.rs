@@ -367,7 +367,7 @@ pub(crate) fn stage_owned(
     while r <= hi {
         let filled = row_bucket_capped(r, bctx.0, bctx.1);
         r = filled.saturating_add(1);
-        let picks: Vec<u32> = (0..filled as u32).collect();
+        let picks: Vec<u32> = (0..filled.min(verify.max(slots).max(1)) as u32).collect();
         let rows = make_rows(filled);
         let peeks = stateful && filled <= row_bucket_capped(verify, bctx.0, bctx.1);
         for peek in [false, true].into_iter().filter(|&p| !p || peeks) {
