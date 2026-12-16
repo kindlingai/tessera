@@ -603,116 +603,72 @@ fn pinned_decoder_matches() {
     }
 }
 
-#[test]
-fn shared_pool_preempts() {
+const PREEMPT_PROMPTS: [&[u32]; 4] = [
+    &[3, 9, 4, 11, 2, 7, 5, 1, 8, 6],
+    &[5, 2, 8, 1, 9, 3, 4, 6, 7, 10],
+    &[12, 1, 6, 7, 10, 2, 3, 8, 5, 4],
+    &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8],
+];
+
+fn paged_mla(seed: u64, s: &Settings) -> (Graph, Vec<Tensor>, Vec<Vec<u32>>, Engine) {
     let mut cfg = mla::Config::glm53_small();
     cfg.stack.max_context = 32;
     let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let w = weights(&g, &mut Noise(11));
-    let prompts: [&[u32]; 4] = [
-        &[3, 9, 4, 11, 2, 7, 5, 1, 8, 6],
-        &[5, 2, 8, 1, 9, 3, 4, 6, 7, 10],
-        &[12, 1, 6, 7, 10, 2, 3, 8, 5, 4],
-        &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8],
-    ];
-    let settings = Settings::default();
-    let want = solo_wants(&g, &w, 32, &settings, &prompts);
+    let w = weights(&g, &mut Noise(seed));
+    let want = solo_wants(&g, &w, 32, s, &PREEMPT_PROMPTS);
     let recipe = Recipe {
         kept: &kept::PAGED16,
         kept_rows: Some(32),
         ..Recipe::default()
     };
-    let mut shared = open_engine(&g, &w, 32, &recipe, &settings);
+    let shared = open_engine(&g, &w, 32, &recipe, s);
+    (g, w, want, shared)
+}
+
+#[test]
+fn shared_pool_preempts() {
+    let (_, _, want, mut shared) = paged_mla(11, &Settings::default());
     let mut batch = Batch::new(&mut shared, Box::new(Fair));
-    assert_eq!(asked(&mut batch, &prompts).0, want);
+    assert_eq!(asked(&mut batch, &PREEMPT_PROMPTS).0, want);
     assert_eq!(batch.totals().unwrap().pool.size, 32);
 }
 
 #[test]
 fn prompt_logprobs_survives_preempt() {
     use tessera_engine_hooks::sample::top_logprobs;
-    let mut cfg = mla::Config::glm53_small();
-    cfg.stack.max_context = 32;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let w = weights(&g, &mut Noise(17));
-    let prompts: [&[u32]; 4] = [
-        &[3, 9, 4, 11, 2, 7, 5, 1, 8, 6],
-        &[5, 2, 8, 1, 9, 3, 4, 6, 7, 10],
-        &[12, 1, 6, 7, 10, 2, 3, 8, 5, 4],
-        &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8],
-    ];
     let s = Settings::default();
-    let want_toks = solo_wants(&g, &w, 32, &s, &prompts);
+    let (g, w, want, mut shared) = paged_mla(17, &s);
     let mut ref_eng = open_engine(&g, &w, 32, &Recipe::default(), &s);
-    let ref_lps = |eng: &mut Engine, p: &[u32]| -> Vec<f32> {
-        let rows: Vec<Row> = p
-            .iter()
-            .enumerate()
-            .map(|(i, &token)| Row {
-                slot: 0,
-                token,
-                position: i as u32,
-            })
-            .collect();
-        let picks: Vec<u32> = (0..p.len() as u32).collect();
-        let (l, v) = eng.logits_for(&rows, &picks).unwrap();
-        (0..p.len() - 1)
-            .map(|i| top_logprobs(&l[i * v..(i + 1) * v], p[i + 1], 1).0)
-            .collect()
-    };
-    let (want_lp0, want_lp3) = (
-        ref_lps(&mut ref_eng, prompts[0]),
-        ref_lps(&mut ref_eng, prompts[3]),
-    );
-    let recipe = Recipe {
-        kept: &kept::PAGED16,
-        kept_rows: Some(32),
-        ..Recipe::default()
-    };
-    let mut shared = open_engine(&g, &w, 32, &recipe, &s);
     let mut batch = Batch::new(&mut shared, Box::new(Fair));
     batch.reuse();
     batch.budget(4);
-    let rxs: Vec<_> = prompts
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let req = Request {
-                tokens: p.to_vec(),
-                max_tokens: if idx == 0 { 0 } else { 3 },
-                prompt_logprobs: (idx == 0 || idx == 3).then_some(1),
-                ..Request::default()
-            };
-            batch.submit(req, Box::new(move |e| tx.send(e).is_ok()));
-            rx
-        })
-        .collect();
+    let mut rxs = Vec::new();
+    for (i, &p) in PREEMPT_PROMPTS.iter().enumerate() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut q = req(p, if i == 0 { 0 } else { 3 });
+        q.prompt_logprobs = (i == 0 || i == 3).then_some(1);
+        batch.submit(q, Box::new(move |e| tx.send(e).is_ok()));
+        rxs.push((i, p, rx));
+    }
     while batch.step().unwrap() {}
-    for (idx, rx) in rxs.into_iter().enumerate() {
-        let (mut toks, mut plps) = (Vec::new(), Vec::new());
-        for ev in rx.try_iter() {
-            match ev {
-                Event::Token(id) => toks.push(id),
-                Event::PromptLogprobs(lps) => plps.extend(lps),
-                _ => {}
+    for (i, p, rx) in rxs {
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(ids(&evs), if i == 0 { &[][..] } else { &want[i][..] });
+        if i == 0 || i == 3 {
+            let rows: Vec<_> = (0..p.len()).map(|j| row(0, p[j], j as u32)).collect();
+            let picks: Vec<u32> = (0..p.len() as u32).collect();
+            let (l, v) = ref_eng.logits_for(&rows, &picks).unwrap();
+            let mut got = Vec::new();
+            for e in evs {
+                if let Event::PromptLogprobs(xs) = e {
+                    got.extend(xs);
+                }
             }
-        }
-        assert_eq!(
-            toks,
-            if idx == 0 {
-                &[][..]
-            } else {
-                &want_toks[idx][..]
+            assert_eq!(got.len(), p.len() - 1);
+            for (j, g) in got.iter().enumerate() {
+                let w = top_logprobs(&l[j * v..(j + 1) * v], p[j + 1], 1).0;
+                assert!((g.logprob - w).abs() < 1e-4);
             }
-        );
-        if let Some(want_lp) = [Some(&want_lp0), None, None, Some(&want_lp3)][idx] {
-            assert_eq!(plps.len(), want_lp.len());
-            assert!(
-                plps.iter()
-                    .zip(want_lp)
-                    .all(|(g, &w)| (g.logprob - w).abs() < 1e-4)
-            );
         }
     }
 }

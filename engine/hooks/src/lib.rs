@@ -840,14 +840,6 @@ pub trait Hooks {
     ) -> Result<(Vec<u32>, Option<TapsBuf>), Error> {
         self.launch_local(r, p, h, f.0, f.1)
     }
-    /// The pick after the last row, and its taps.
-    fn pick_last(
-        &mut self,
-        rows: &[Row],
-        rules: &Rules,
-        taps: bool,
-    ) -> Result<(u32, Option<TapsBuf>), Error>;
-
     /// Whether the device head can apply `rules`.
     fn on_device(&self, rules: &Rules) -> bool {
         match rules.1.is_empty() {
