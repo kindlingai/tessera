@@ -247,7 +247,6 @@ pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bun
         overlays.push(crate::v2::OverlayDoc {
             doc: ov,
             remote: true,
-            source: source.clone(),
         });
     }
     Ok(Some(crate::v2::Bundle {

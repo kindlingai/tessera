@@ -61,7 +61,6 @@ impl Ask {
 pub struct OverlayDoc {
     pub doc: Value,
     pub remote: bool,
-    pub source: String,
 }
 
 /// A loaded v2 model definition and its base overlays.
@@ -174,11 +173,7 @@ pub fn load_overlay(
     if let Value::Object(map) = &mut doc {
         map.insert("_label".into(), Value::String(spec.to_string()));
     }
-    Ok(OverlayDoc {
-        doc,
-        remote,
-        source: spec.to_string(),
-    })
+    Ok(OverlayDoc { doc, remote })
 }
 
 /// Finds `overlays.json` inside a directory or git checkout.
