@@ -133,6 +133,7 @@ pub struct DFlash<'a> {
     overlap: bool,
     chain_cfg: [usize; 3],
     snaps: SlotSnaps,
+    slot_floor: Vec<usize>,
 }
 
 /// Multi-slot continuous-batching DFlash decoder.
@@ -198,6 +199,9 @@ impl<'a> Round<'a, DFlash<'a>> {
         let exact = self.exact_reuse().then_some((snaps, 0, peak));
         self.core
             .retire(slot, if self.reuse { history } else { Vec::new() }, exact);
+        if let Some(kept) = self.core.kept.as_mut() {
+            kept.set_exact_floor(slot, self.draft.slot_floor[slot as usize]);
+        }
     }
 
     fn trim_suffix_drafts(&mut self) -> bool {
@@ -624,11 +628,15 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             overlap: true,
             chain_cfg: [1, 50, 0],
             snaps: SlotSnaps::new(slots),
+            slot_floor: vec![0; slots],
         };
         Ok((core, cfg, draft))
     }
 
     fn tail_split(r: &Round<'a, Self>) -> usize {
+        if r.core.target.state_period() > 0 {
+            return 0;
+        }
         usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
     }
 
@@ -653,6 +661,11 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
                     s.seq.request.tokens.len().saturating_sub(end) >= tail
                 });
             if early {
+                for s in packed {
+                    let floor = s.pos0 + s.len + tail.saturating_sub(1);
+                    let entry = &mut r.draft.slot_floor[s.seq.slot as usize];
+                    *entry = (*entry).max(floor);
+                }
                 r.core.target.fill_early_local(rows)?;
             } else {
                 r.core.target.fill_local(rows)?;
@@ -794,6 +807,11 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             return Err(Error::RowPlace);
         };
         let tokens = &request.tokens;
+        r.draft.slot_floor[slot as usize] = if adopt.skip == 0 {
+            0
+        } else {
+            r.draft.slot_floor[adopt.source_slot as usize]
+        };
         let skip = r.core.restore_store(slot, &tokens[..limit], adopt.skip)?;
         let target = &mut *r.core.target;
         r.draft.snaps.adopt(target, slot, adopt, &tokens[..skip])?;

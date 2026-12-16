@@ -585,6 +585,10 @@ pub trait Hooks {
     fn exact_tail_slack(&self) -> usize {
         usize::MAX
     }
+    /// Periodic recurrent state reset stride, or `0`.
+    fn state_period(&self) -> usize {
+        0
+    }
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
     fn copy_state(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
         Ok(false)

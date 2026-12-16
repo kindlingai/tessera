@@ -367,8 +367,14 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
         let yoco = self.core.target.yoco_tail();
+        let period = self.core.target.state_period();
+        let yoco_pad = if yoco > 0 && period > 1 {
+            yoco + period - 1
+        } else {
+            yoco
+        };
         let chunk = self.core.prefill_cap(!self.active.is_empty());
-        let split_cfg = (chunk, yoco, tail);
+        let split_cfg = (chunk, yoco_pad, tail);
         let (rows, packed) = pack_prefill(
             &mut self.prefilling,
             chunk,

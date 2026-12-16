@@ -158,3 +158,23 @@ fn prompt_boundary_adopt() {
     let p1 = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
     assert_eq!((p1.slot, p1.skip, p1.restored), (p0.slot, 5, Some(0)));
 }
+
+#[test]
+fn periodic_rewind() {
+    let mut k = Kept::new(2, 64).with_slack(6).with_rewind_stride(2);
+    let a = k.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8], 7).unwrap();
+    k.finish_exact_snaps(a.slot, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10], vec![], 10);
+    // Aligns down to stride 2 within ring slack without snapshots.
+    let h = k.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8], 7).unwrap();
+    assert_eq!((h.slot, h.skip, h.restored), (a.slot, 6, None));
+    // Blocks rewind below the raised YOCO floor.
+    k.finish_exact_snaps(h.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![], 8);
+    k.set_exact_floor(h.slot, 7);
+    let miss = k.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7, 8], 7).unwrap();
+    assert_eq!((miss.skip, miss.restored), (0, None));
+    // Stride 0 never rewinds without a snapshot.
+    let mut off = Kept::new(2, 64).with_slack(6);
+    let o = off.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
+    off.finish_exact_snaps(o.slot, vec![1, 2, 3, 4, 5, 6], vec![], 6);
+    assert_eq!(off.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap().skip, 0);
+}

@@ -419,6 +419,10 @@ impl Hooks for Engine {
         self.ring_slack
     }
 
+    fn state_period(&self) -> usize {
+        usize::from(self.recurrent) * self.zigzag_ratio
+    }
+
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.require_synced()?;
         self.state_copy(slot, snap, save, false)

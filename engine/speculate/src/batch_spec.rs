@@ -84,12 +84,14 @@ impl<'a> BatchCore<'a> {
         if paged && let Some(lanes) = target.lanes_mut() {
             lanes.reset();
         }
-        let slack = target.exact_tail_slack();
+        let (slack, stride) = (target.exact_tail_slack(), target.state_period());
         let kept = paged
             .then(|| {
-                target
-                    .lanes()
-                    .map(|l| Kept::paged(slots, max_ctx, l.pages(), l.page).with_slack(slack))
+                target.lanes().map(|l| {
+                    Kept::paged(slots, max_ctx, l.pages(), l.page)
+                        .with_slack(slack)
+                        .with_rewind_stride(stride)
+                })
             })
             .flatten();
         let free = if kept.is_some() {
@@ -135,7 +137,12 @@ impl<'a> BatchCore<'a> {
             return false;
         }
         if self.kept.is_none() {
-            self.kept = Some(Kept::new(slots, self.max_ctx).with_slack(self.slack));
+            let stride = self.target.state_period();
+            self.kept = Some(
+                Kept::new(slots, self.max_ctx)
+                    .with_slack(self.slack)
+                    .with_rewind_stride(stride),
+            );
             self.free.clear();
         }
         true
