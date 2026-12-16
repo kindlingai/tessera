@@ -588,8 +588,7 @@ impl<T: Transport> Rank<T> {
     /// Runs one crossing step over host transport.
     fn host_cross(&mut self, step: &Step) -> Result<(), Error> {
         match step.kernel.name() {
-            AllGather::NAME => self.gather(step),
-            GatherRows::NAME => self.gather_rows(step),
+            AllGather::NAME | GatherRows::NAME => self.gather(step),
             ReduceScatter::NAME => {
                 let start = step.kernel.sizes()[0];
                 let end = start.checked_add(step.write.len).ok_or(Error::RankOrder)?;
@@ -664,45 +663,28 @@ impl<T: Transport> Rank<T> {
         Ok(())
     }
 
-    /// A host gather of each rank's rows.
+    /// A host gather of each rank's rows, or of contiguous owned rows.
     fn gather(&mut self, step: &Step) -> Result<(), Error> {
         let start = Instant::now();
         let part = self.runner.run().read(step.reads[0])?;
         let parts = self.transport.exchange(part.bytes())?;
-        let rows = step.kernel.sizes()[0];
+        let all = step.kernel.name() == AllGather::NAME;
+        let rows = if all { step.kernel.sizes()[0] } else { 1 };
         let elem = part.dtype().bytes();
         let unit = rows.checked_mul(elem).filter(|&u| u > 0);
-        let want = step.write.len.checked_mul(elem);
+        let fits = unit.is_some_and(|u| parts.iter().all(|p| p.len().is_multiple_of(u)));
         let total: usize = parts.iter().map(Vec::len).sum();
-        if let (Some(unit), Some(want)) = (unit, want)
-            && total == want
-            && parts.iter().all(|p| p.len().is_multiple_of(unit))
-        {
-            let whole =
-                Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered(&parts, rows));
-            self.runner.run_mut().write(step.write, whole.view())?;
-            self.lap("all_gather", start);
-            return Ok(());
+        if !fits || step.write.len.checked_mul(elem) != Some(total) {
+            return Err(Error::RankOrder);
         }
-        Err(Error::RankOrder)
-    }
-
-    /// A host gather joining contiguous owned rows.
-    fn gather_rows(&mut self, step: &Step) -> Result<(), Error> {
-        let start = Instant::now();
-        let part = self.runner.run().read(step.reads[0])?;
-        let parts = self.transport.exchange(part.bytes())?;
-        let elem = part.dtype().bytes();
-        let want = step.write.len.checked_mul(elem);
-        let total: usize = parts.iter().map(Vec::len).sum();
-        if elem > 0 && want == Some(total) && parts.iter().all(|p| p.len().is_multiple_of(elem)) {
-            let whole =
-                Tensor::from_bytes(vec![step.write.len], part.dtype(), &gathered_rows(&parts));
-            self.runner.run_mut().write(step.write, whole.view())?;
-            self.lap("gather_rows", start);
-            return Ok(());
-        }
-        Err(Error::RankOrder)
+        let (joined, name) = match all {
+            true => (gathered(&parts, rows), "all_gather"),
+            false => (gathered_rows(&parts), "gather_rows"),
+        };
+        let whole = Tensor::from_bytes(vec![step.write.len], part.dtype(), &joined);
+        self.runner.run_mut().write(step.write, whole.view())?;
+        self.lap(name, start);
+        Ok(())
     }
 
     /// Notes the seconds since `from` as `name`. Returns now.

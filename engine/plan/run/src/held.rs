@@ -16,6 +16,7 @@ pub use crate::held_var::is_var_weight;
 pub(crate) use crate::held_var::{est_var_bytes, is_var_loaded};
 
 type WeightKey = (u32, Option<u8>);
+type WeightEntries = Vec<Vec<(WeightKey, usize, usize)>>;
 
 /// One weight or kept entry's span inside a held buffer.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -876,7 +877,7 @@ impl Held {
 const SCRATCH_STEP_AT: usize = 256 << 20;
 
 /// Groups `plan`'s weight entries by buffer index.
-fn plan_weight_entries(plan: &Plan) -> Vec<Vec<(WeightKey, usize, usize)>> {
+fn plan_weight_entries(plan: &Plan) -> WeightEntries {
     weight_entries(plan, |l| l.bytes()).0
 }
 
@@ -884,7 +885,7 @@ fn plan_weight_entries(plan: &Plan) -> Vec<Vec<(WeightKey, usize, usize)>> {
 pub(crate) fn weight_entries(
     plan: &Plan,
     mut bytes: impl FnMut(&Loaded) -> usize,
-) -> (Vec<Vec<(WeightKey, usize, usize)>>, Vec<bool>) {
+) -> (WeightEntries, Vec<bool>) {
     let count = plan.buffers.len();
     let (mut weights, mut var_only) = (vec![Vec::new(); count], vec![false; count]);
     for l in &plan.weights {

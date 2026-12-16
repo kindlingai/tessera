@@ -11,7 +11,7 @@ use tessera_lower::{
     Recipe, Site, Slot, Source, Step, T, Term, Tree, Wants,
 };
 use tessera_lower::{Home, Value, assign, lower, peak, rules, schedule, select};
-use tessera_run::testing::{all_reduce, host, op as base_op, step, value};
+use tessera_run::testing::{all_reduce, host, op as base_op, step as base_step, value};
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
 use tessera_testkit::{Noise, fill, max_abs_diff, scratch};
@@ -260,7 +260,7 @@ fn mapped(len: usize) -> Step {
     let write = Slot::floats(0, len);
     Step {
         rule: "map",
-        ..step(KernelRef::new(gate()), Vec::new(), write)
+        ..base_step(KernelRef::new(gate()), Vec::new(), write)
     }
 }
 

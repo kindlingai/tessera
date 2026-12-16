@@ -96,8 +96,9 @@ impl Loopback {
             }
             let first = step(0);
             let whole = match first.kernel.name() {
-                AllGather::NAME => {
-                    let rows = first.kernel.sizes()[0];
+                AllGather::NAME | GatherRows::NAME => {
+                    let all = first.kernel.name() == AllGather::NAME;
+                    let rows = if all { first.kernel.sizes()[0] } else { 1 };
                     let dtype = parts[0].dtype();
                     let elem = dtype.bytes();
                     let unit = rows.checked_mul(elem).filter(|&u| u > 0);
@@ -106,7 +107,7 @@ impl Loopback {
                     let total: usize = bytes.iter().map(|b| b.len()).sum();
                     let same_shape = (0..self.ranks.len()).all(|r| {
                         let s = step(r);
-                        s.kernel.sizes()[0] == rows
+                        (!all || s.kernel.sizes()[0] == rows)
                             && s.write.len == first.write.len
                             && parts[r].dtype() == dtype
                     });
@@ -116,25 +117,10 @@ impl Loopback {
                     {
                         return Err(Error::RankOrder);
                     }
-                    let joined = gathered(&bytes, rows);
-                    Tensor::from_bytes(vec![first.write.len], dtype, &joined)
-                }
-                GatherRows::NAME => {
-                    let dtype = parts[0].dtype();
-                    let elem = dtype.bytes();
-                    let want = first.write.len.checked_mul(elem);
-                    let bytes: Vec<&[u8]> = parts.iter().map(Tensor::bytes).collect();
-                    let total: usize = bytes.iter().map(|b| b.len()).sum();
-                    let same_out = (0..self.ranks.len())
-                        .all(|r| step(r).write.len == first.write.len && parts[r].dtype() == dtype);
-                    if !same_out
-                        || elem == 0
-                        || want != Some(total)
-                        || bytes.iter().any(|b| !b.len().is_multiple_of(elem))
-                    {
-                        return Err(Error::RankOrder);
-                    }
-                    let joined = gathered_rows(&bytes);
+                    let joined = match all {
+                        true => gathered(&bytes, rows),
+                        false => gathered_rows(&bytes),
+                    };
                     Tensor::from_bytes(vec![first.write.len], dtype, &joined)
                 }
                 ReduceScatter::NAME => {
