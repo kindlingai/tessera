@@ -1,12 +1,13 @@
 //! Lowering and launch-arg tests for CUDA stacked_fused BF16 matmul.
 mod common;
-use common::{cases, cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
+use common::{cases, cuda_platform, device_run, fixed_meta, packed_weight, parity, same, tuned};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Stage,
     TensorType, View, Weight,
 };
+use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
@@ -362,6 +363,25 @@ fn stacked_fused_parity() {
         }
         check(mk(sw, 256), 1, &[&s1], &[bar], m6, &mut rng);
         check(mk(sw, 256), 33, &[&mhi, &s3], &[bar], m6, &mut rng);
+    }
+    // Gated BF16 value parity against unfused staged plan.
+    let gg = gated_graph(2, 64, DType::Bf16);
+    let gdev = bf16_dev(plat);
+    let udev = gdev.clone().without("stacked_fused");
+    let mut wr = vec![0.0f32; 16_384];
+    [0, 8192].into_iter().for_each(|o| wr[o..o + 128].fill(5.0));
+    let w = tessera_lower::Weight::Packed(BF16_FORM, BF16_FORM.pack(&wr));
+    for rows in [1u64, 8, 64] {
+        let (pf, pu) = (plan_at(&gg, rows, &gdev), plan_at(&gg, rows, &udev));
+        assert!(pf.steps.len() == 1 && pf.steps[0].rule == "stacked_fused");
+        let r = rows as usize;
+        let mut xv = vec![0.0f32; 128 * r];
+        (0..2 * r).for_each(|i| xv[i * 64] = 1.0);
+        let xt = Tensor::f32(vec![2, r, 64], xv);
+        let gt = Tensor::f32(vec![r, 256], vec![-2.0; r * 256]);
+        let run = |p| device_run(&set, p, &[&w], &[&xt, &gt]);
+        let (got, want) = (run(pf), run(pu));
+        assert!(got[0].floats() == want[0].floats() && got[0].floats().unwrap()[0] == 0.59375);
     }
 }
 #[test]
