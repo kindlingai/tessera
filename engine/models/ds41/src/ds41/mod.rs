@@ -614,7 +614,7 @@ impl Pass<'_> {
         &self,
         l: usize,
         w: &DsAttn,
-        ropes: [[&Embed; 2]; 3],
+        ropes: &[Option<[Tensor; 2]>; 3],
         h: &Tensor,
         shared: &mut SharedAttn,
     ) -> Tensor {
@@ -622,9 +622,7 @@ impl Pass<'_> {
         let lead = self.lead([]);
         let feat = lead.len() as u32;
         let ratio = c.compress_ratios[l];
-        let [cos_e, sin_e] = if ratio == 0 { ropes[0] } else { ropes[1] };
-        let cos = m.embed(self.positions, cos_e);
-        let sin = m.embed(self.positions, sin_e);
+        let [cos, sin] = ropes[usize::from(ratio > 0)].as_ref().expect("rope table");
         let qr = h.matmul(&w.wq_a).rms_norm(&w.q_norm, c.eps);
         let step_ids = self.step.as_ref().map(|(sl, _)| [*sl, self.positions]);
         if ratio > 0 {
@@ -651,18 +649,16 @@ impl Pass<'_> {
                     raw_kv.rms_norm(&comp.norm, c.eps)
                 };
                 let [c_cos, c_sin] = if ratio > 1 {
-                    [
-                        m.embed(self.positions, ropes[2][0]),
-                        m.embed(self.positions, ropes[2][1]),
-                    ]
+                    let [cc, cs] = ropes[2].as_ref().expect("r2 rope table");
+                    [cc, cs]
                 } else {
-                    [cos.clone(), sin.clone()]
+                    [cos, sin]
                 };
                 let comp_row = tessera_models_moe::ernie55::rope_tail_at(
                     &pre,
                     feat,
                     NOPE,
-                    [&c_cos, &c_sin],
+                    [c_cos, c_sin],
                     [&lead, &lead],
                     false,
                 );
@@ -708,7 +704,7 @@ impl Pass<'_> {
                     .matmul(&ix.wq_b)
                     .reshape(cat(&lead, [INDEX_HEADS.into(), INDEX_DIM.into()]));
                 let iq =
-                    rope_heads_owned(&iq_raw, INDEX_HEADS, INDEX_NOPE, [&cos, &sin], &lead, false);
+                    rope_heads_owned(&iq_raw, INDEX_HEADS, INDEX_NOPE, [cos, sin], &lead, false);
                 let w_scale = 1.0 / ((c.index.dim * c.index.heads) as f32).sqrt();
                 let iw = h.matmul(&ix.weights_proj).scale(w_scale);
                 let is_cand_src = c.index.candidate_source == Some(l);
@@ -748,7 +744,7 @@ impl Pass<'_> {
             &kv_raw,
             feat,
             NOPE,
-            [&cos, &sin],
+            [cos, sin],
             [&lead, &lead],
             false,
         );
@@ -756,7 +752,7 @@ impl Pass<'_> {
             let q_raw = qr
                 .matmul(&w.wq_b)
                 .reshape(cat(&lead, [Heads.into(), HeadDim.into()]));
-            let q = rope_heads(&q_raw, Heads, NOPE, [&cos, &sin], &lead, false);
+            let q = rope_heads(&q_raw, Heads, NOPE, [cos, sin], &lead, false);
             let win_kv = win_kv_row.reshape(cat(&lead, [1u64.into(), HeadDim.into()]));
             let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
             let swa_all = match &self.step {
@@ -798,7 +794,7 @@ impl Pass<'_> {
                     step_ids,
                 )
             };
-            let o = rope_heads(&out, Heads, NOPE, [&cos, &sin], &lead, true);
+            let o = rope_heads(&out, Heads, NOPE, [cos, sin], &lead, true);
             [self.group_out(&o, &w.wo_a).matmul(&w.wo_b)]
         });
         y
@@ -815,12 +811,23 @@ impl Pass<'_> {
         let (m, c) = (self.m, self.c);
         let lead = self.lead([]);
         let axis = lead.len() as u32;
-        let ropes = [
-            [&w.plain_cos, &w.plain_sin],
-            [&w.yarn_cos, &w.yarn_sin],
-            [&w.yarn_cos_r2, &w.yarn_sin_r2],
-        ];
         let body = || {
+            let need_r2 = w
+                .layers
+                .iter()
+                .enumerate()
+                .any(|(l, ly)| c.compress_ratios[l] > 1 && ly.attn.compressor.is_some());
+            let pair = |on: bool, e: [&Embed; 2]| {
+                on.then(|| [m.embed(self.positions, e[0]), m.embed(self.positions, e[1])])
+            };
+            let ropes = [
+                pair(c.compress_ratios.contains(&0), [&w.plain_cos, &w.plain_sin]),
+                pair(
+                    c.compress_ratios.iter().any(|&r| r > 0),
+                    [&w.yarn_cos, &w.yarn_sin],
+                ),
+                pair(need_r2, [&w.yarn_cos_r2, &w.yarn_sin_r2]),
+            ];
             let base_emb = m.embed(tokens, &w.embed);
             let emb = match visual {
                 Some((embeds, mask)) => base_emb.mul(&mask.expand(axis, Hidden)).add(embeds),
@@ -850,7 +857,7 @@ impl Pass<'_> {
                 }
                 let [attn_pre, attn_post, attn_comb] = self.hc_mixes(&layer.hc_attn, &state);
                 let x_attn = self.hc_contract(&state, pre_prev.as_ref(), &layer.attn_norm);
-                let y_attn = self.attn(l, &layer.attn, ropes, &x_attn, &mut shared);
+                let y_attn = self.attn(l, &layer.attn, &ropes, &x_attn, &mut shared);
                 let mid = self.hc_apply(&state, &y_attn, &attn_post, &attn_comb);
 
                 let [ffn_pre, ffn_post, ffn_comb] = self.hc_mixes(&layer.hc_ffn, &mid);
