@@ -60,7 +60,9 @@ mod linux {
     const IORING_OP_READ: u8 = 22;
     const PROT_RW: c_int = 3;
     const MAP_SHARED: c_int = 1;
-    const RING_DEPTH: u32 = 128;
+    const RING_DEPTH: u32 = 256;
+    const PAR_MIN_SPANS: usize = 2048;
+    const MAX_WORKERS: usize = 8;
     const DIRECT_ALIGN: usize = 4096;
     const MAX_RING_SPAN: usize = 1 << 20;
 
@@ -434,13 +436,7 @@ mod linux {
                     }
                     continue;
                 }
-                if let Some(df) = s.direct {
-                    // SAFETY: Direct file handle outlives batch read.
-                    read_direct_at(unsafe { &*df }, s.at, dst)?;
-                } else {
-                    // SAFETY: Buffered file handle outlives batch read.
-                    unsafe { &*s.file }.read_exact_at(dst, s.at)?;
-                }
+                read_span_fallback(s)?;
             }
             Ok(())
         }
@@ -472,15 +468,72 @@ mod linux {
         static RING: RefCell<Option<Option<DirectRing>>> = const { RefCell::new(None) };
     }
 
+    fn read_span_fallback(s: &SpanIo) -> io::Result<()> {
+        if s.bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: Caller keeps files alive and destination slices disjoint.
+        let dst = unsafe { std::slice::from_raw_parts_mut(s.dst, s.bytes) };
+        if let Some(df) = s.direct {
+            // SAFETY: Direct file handle outlives batch read.
+            read_direct_at(unsafe { &*df }, s.at, dst)
+        } else {
+            // SAFETY: Buffered file handle outlives batch read.
+            unsafe { &*s.file }.read_exact_at(dst, s.at)
+        }
+    }
+
     pub(super) fn try_read_batch(spans: &[SpanIo]) -> io::Result<bool> {
+        let workers = if spans.len() >= PAR_MIN_SPANS {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_WORKERS)
+                .min(spans.len() / 512)
+                .max(1)
+        } else {
+            1
+        };
         RING.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let ring = slot.get_or_insert_with(DirectRing::try_new);
-            let Some(ring) = ring.as_mut() else {
+            let Some(ring) = slot.get_or_insert_with(DirectRing::try_new).as_mut() else {
                 return Ok(false);
             };
-            ring.read_all(spans)?;
-            Ok(true)
+            if workers <= 1 {
+                ring.read_all(spans)?;
+                return Ok(true);
+            }
+            let mut chunks = spans.chunks(spans.len().div_ceil(workers));
+            let first = chunks.next().unwrap_or(&[]);
+            let mut first_err: Option<io::Error> = None;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunks
+                    .map(|part| {
+                        scope.spawn(move || match DirectRing::try_new() {
+                            Some(mut r) => r.read_all(part),
+                            None => part.iter().try_for_each(read_span_fallback),
+                        })
+                    })
+                    .collect();
+                if let Err(e) = ring.read_all(first) {
+                    first_err = Some(e);
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            first_err.get_or_insert(e);
+                        }
+                        Err(_) => {
+                            first_err
+                                .get_or_insert_with(|| io::Error::other("uring worker panicked"));
+                        }
+                    }
+                }
+            });
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(true),
+            }
         })
     }
 }
