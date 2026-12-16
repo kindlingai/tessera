@@ -449,12 +449,20 @@ fn enter_owned_attn(g: &mut Graph, at: usize, owned_attn: &[bool]) -> bool {
 
 /// Sums over rows scatter. Readers of all rows gather.
 pub fn own_rows(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, false)
+    own_rows_with(g, false, false)
 }
 
 /// Row ownership with replicated-cache attention run on owned rows.
 pub fn own_rows_attn(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, true)
+    own_rows_with(g, true, true).or_else(|e| {
+        let o = own_rows_with(g, false, true)?;
+        let hit = o
+            .weights
+            .iter()
+            .zip(&g.weights)
+            .any(|(a, b)| a.ty.placement != b.ty.placement);
+        if hit { Ok(o) } else { Err(e) }
+    })
 }
 
 /// Whether node `at` sits inside a row-owned attention region.
@@ -464,6 +472,70 @@ fn in_owned_attn(g: &Graph, at: usize, owned_attn: &[bool]) -> bool {
         .iter()
         .enumerate()
         .any(|(ri, r)| owned_attn[ri] && r.start.0 <= at && at < r.end.0)
+}
+
+/// Replicates column-sharded PLE matmul weights and drops their gathers.
+fn unshard_ple_matmuls(g: &mut Graph, owned_attn: &mut Vec<bool>) {
+    let mut from_ple = vec![false; g.nodes.len()];
+    let mut readers = vec![Vec::new(); g.nodes.len()];
+    let mut w_nodes = vec![Vec::new(); g.weights.len()];
+    for (i, n) in g.nodes.iter().enumerate() {
+        for &a in &n.args {
+            readers[a.0 as usize].push(i);
+        }
+        if let Some(w) = weight_of(g, NodeId(i as u32)) {
+            w_nodes[w as usize].push(i);
+        }
+        if let Op::Input { entry, port } = n.op {
+            let p = &g.entries[entry as usize].inputs[port as usize];
+            from_ple[i] = p.role == Role::Ple
+                && n.ty.placement == Placement::Replicated
+                && n.ty.dtype.is_float()
+                && n.ty.rank() == 2;
+        } else if matches!(n.op, Op::View(_)) {
+            from_ple[i] = n.args.first().is_some_and(|a| from_ple[a.0 as usize]);
+        }
+    }
+    let join = Op::Row(Row(vec![Stage::AllGather]));
+    let mut is_out = vec![false; g.nodes.len()];
+    for o in g.entries.iter().flat_map(|e| &e.outputs) {
+        is_out[o.node.0 as usize] = true;
+    }
+    let (mut drop, mut dropped) = (vec![false; g.nodes.len()], false);
+    for (w, wns) in w_nodes.iter().enumerate() {
+        if g.weights[w].ty.placement != Placement::split(0) || wns.is_empty() {
+            continue;
+        }
+        let (mut gathers, mut ok) = (Vec::new(), true);
+        'w: for &wn in wns {
+            for &u in &readers[wn] {
+                if weight_of(g, NodeId(u as u32)) == Some(w as u32) {
+                    continue;
+                }
+                let n = &g.nodes[u];
+                let ple_mm = n.op == Op::Matmul
+                    && n.args[1].0 as usize == wn
+                    && from_ple[n.args[0].0 as usize]
+                    && !is_out[u];
+                let rs = &readers[u];
+                if !ple_mm || rs.len() != 1 || g.nodes[rs[0]].op != join {
+                    ok = false;
+                    break 'w;
+                }
+                gathers.push(rs[0]);
+            }
+        }
+        if ok && !gathers.is_empty() {
+            g.weights[w].ty.placement = Placement::Replicated;
+            wns.iter()
+                .for_each(|&wn| g.nodes[wn].ty.placement = Placement::Replicated);
+            gathers.into_iter().for_each(|ag| drop[ag] = true);
+            dropped = true;
+        }
+    }
+    if dropped {
+        compact(g, &drop, owned_attn);
+    }
 }
 
 /// Slices `Role::Ple` inputs after `ReduceScatter` when weights replicate.
@@ -558,7 +630,7 @@ fn own_ple_inputs(g: &mut Graph) {
     }
 }
 
-fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
+fn own_rows_with(g: &Graph, attn: bool, ple: bool) -> Result<Graph, VerifyError> {
     let mut out = g.clone();
     let mut wire = None;
     for n in &out.nodes {
@@ -568,11 +640,14 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             wire = wire.or(n.numerics.and_then(|num| num.wire));
         }
     }
-    let owned_attn = if attn {
+    let mut owned_attn = if attn {
         unshard_attn(&mut out)
     } else {
         vec![false; out.regions.len()]
     };
+    if ple {
+        unshard_ple_matmuls(&mut out, &mut owned_attn);
+    }
     for n in &mut out.nodes {
         if let Op::Row(r) = &mut n.op
             && n.ty.rank() >= 2

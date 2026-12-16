@@ -623,7 +623,9 @@ impl Pass<'_> {
         let feat = lead.len() as u32;
         let ratio = c.compress_ratios[l];
         let [cos, sin] = ropes[usize::from(ratio > 0)].as_ref().expect("rope table");
-        let qr = h.matmul(&w.wq_a).rms_norm(&w.q_norm, c.eps);
+        let wq_raw = h.matmul(&w.wq_a);
+        let wkv_raw = h.matmul(&w.wkv);
+        let qr = wq_raw.rms_norm(&w.q_norm, c.eps);
         let step_ids = self.step.as_ref().map(|(sl, _)| [*sl, self.positions]);
         if ratio > 0 {
             let mut latent_pre = None;
@@ -739,7 +741,7 @@ impl Pass<'_> {
                 });
             }
         }
-        let kv_raw = h.matmul(&w.wkv).rms_norm(&w.kv_norm, c.eps);
+        let kv_raw = wkv_raw.rms_norm(&w.kv_norm, c.eps);
         let win_kv_row = tessera_models_moe::ernie55::rope_tail_at(
             &kv_raw,
             feat,

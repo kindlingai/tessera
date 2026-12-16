@@ -246,7 +246,7 @@ fn is_epi(term: &Term) -> bool {
     matches!(term, Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_)))
 }
 
-fn feeds_epilogue(tree: &Tree, t: T) -> bool {
+pub(crate) fn feeds_epilogue(tree: &Tree, t: T) -> bool {
     if tree.root(t) {
         return false;
     }
@@ -257,7 +257,12 @@ fn feeds_epilogue(tree: &Tree, t: T) -> bool {
     users.iter().all(|&v| v == u) && is_epi(&tree.node(u).term)
 }
 
-fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<Vec<(T, T, usize)>> {
+pub(crate) fn find_multi_group(
+    tree: &Tree,
+    at: T,
+    head: &MatmulSite,
+    w: usize,
+) -> Option<Vec<(T, T, usize)>> {
     let cmp = tree.compute_at(at);
     let is_sib = |t: T| {
         let n = tree.node(t);
@@ -265,7 +270,7 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
             return None;
         }
         let s = match_matmul_with(tree, t, mx8_weight, 256)?;
-        (s.m == 1
+        (s.m == head.m
             && s.n > 0
             && s.n.is_multiple_of(w)
             && s.form.name() == head.form.name()
@@ -333,7 +338,7 @@ fn find_multi_group(tree: &Tree, at: T, head: &MatmulSite, w: usize) -> Option<V
             let ok = tot.is_some_and(|m| {
                 m >= MIN_MULTI_N
                     && m / w <= i32::MAX as usize
-                    && check_bounds(1, m, head.k).is_some()
+                    && check_bounds(head.m, m, head.k).is_some()
             });
             if t == at {
                 let mut g = vec![(t, wt, n)];

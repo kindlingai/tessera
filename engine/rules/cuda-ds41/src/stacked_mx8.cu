@@ -40,6 +40,33 @@ static __device__ __forceinline__ uint4 smx8_ld_v4(const void* p) {
 #endif
 }
 
+static __device__ __forceinline__ uint4 smx8_ld_cs4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 d0, d1, d2, d3;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "l"(p));
+    return make_uint4(d0, d1, d2, d3);
+#else
+    return smx8_ld_v4(p);
+#endif
+}
+
+static __device__ __forceinline__ uint4 smx8_ld_cs4_safe(const u8* p, u64 off, u64 end) {
+    if (off + 16ull <= end) return smx8_ld_cs4(p + off);
+    u32 nb = (off < end) ? static_cast<u32>(end - off) : 0u;
+    u32 v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+#pragma unroll 1
+    for (u32 b = 0u; b < nb; b++) {
+        u32 s = u32(__ldg(p + off + u64(b))) << ((b & 3u) << 3u), wi = b >> 2u;
+        if (wi == 0u) v0 |= s;
+        else if (wi == 1u) v1 |= s;
+        else if (wi == 2u) v2 |= s;
+        else v3 |= s;
+    }
+    return make_uint4(v0, v1, v2, v3);
+}
+
 static __device__ __forceinline__ void smx8_ld8(const u8* p, u32& w0, u32& w1) {
     if ((reinterpret_cast<u64>(p) & 1ull) == 0ull) {
         u32 h0 = __ldg(reinterpret_cast<const u16*>(p));
@@ -67,7 +94,7 @@ template <u32 M_TILE>
 static __device__ __forceinline__ void smx8_lanes_run(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 len, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
-    __shared__ alignas(16) u32 sm_u32[DS41_SMX8_WARPS][72];
+    __shared__ alignas(16) u32 sm_u32[DS41_SMX8_WARPS][136];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 idx = blockIdx.x * DS41_SMX8_WARPS + warp;
     if (idx >= len) return;
@@ -76,7 +103,48 @@ static __device__ __forceinline__ void smx8_lanes_run(
     const u8* wr = w + u64(batch) * block + first + u64(col) * col_step;
     const mma::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
     float acc[M_TILE] = {};
-    if ((k & 255u) == 0u) {
+    if ((k & 511u) == 0u) {
+        u32* buf32 = sm_u32[warp];
+        u8* buf8 = reinterpret_cast<u8*>(buf32);
+        u32 chunks = k >> 9u, blk = lane >> 2u, q = lane & 3u;
+        u32 rem = static_cast<u32>(reinterpret_cast<u64>(wr) & 15ull);
+        u32 tail_lanes = (rem == 0u) ? 1u : 2u;
+        const u8* wa = wr - rem;
+        u64 w_end = u64(rem) + u64(k >> 5u) * 33ull;
+        bool full = (nr == M_TILE);
+        auto fetch512 = [&](u32 ch, uint4& d0, uint4& d1) {
+            u64 base_o = u64(ch) * 528ull;
+            d0 = smx8_ld_cs4(wa + base_o + (u64(lane) << 4u));
+            if (lane < tail_lanes) d1 = smx8_ld_cs4_safe(wa, base_o + 512ull + (u64(lane) << 4u), w_end);
+        };
+        uint4 p0, p1;
+        fetch512(0u, p0, p1);
+        for (u32 ch = 0u; ch < chunks; ch++) {
+            reinterpret_cast<uint4*>(buf32)[lane] = p0;
+            if (lane < tail_lanes) reinterpret_cast<uint4*>(buf32)[32u + lane] = p1;
+            __syncwarp();
+            if (ch + 1u < chunks) fetch512(ch + 1u, p0, p1);
+#pragma unroll
+            for (u32 step = 0u; step < 2u; step++) {
+                u32 bo = rem + step * 264u + blk * 33u;
+                float sc = smx8_e8m0(buf8[bo]);
+                u32 qo = bo + 1u + (q << 3u), wi = qo >> 2u, sh = (qo & 3u) << 3u;
+                u32 v0 = buf32[wi], v1 = buf32[wi + 1u], v2 = sh ? buf32[wi + 2u] : 0u;
+                u32 w0 = sh ? __funnelshift_r(v0, v1, sh) : v0;
+                u32 w1 = sh ? __funnelshift_r(v1, v2, sh) : v1;
+                u32 base = (ch << 9u) + (step << 8u) + (blk << 5u) + (q << 3u);
+#pragma unroll
+                for (u32 r = 0u; r < M_TILE; r++) {
+                    if (full || r < nr) {
+                        const mma::x_t* xp = xb + u64(r) * x_rs + base;
+                        acc[r] = fmaf(sc, smx8_dot8(w0, w1, mma::load_x4(xp), mma::load_x4(xp + 4u)),
+                                      acc[r]);
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    } else if ((k & 255u) == 0u) {
         u32* buf32 = sm_u32[warp];
         u8* buf8 = reinterpret_cast<u8*>(buf32);
         u32 chunks = k >> 8u, blk = lane >> 2u, q = lane & 3u;

@@ -100,7 +100,7 @@ fn smx8_needs(k: &StackedMx8) -> Needs {
             mxfp8_tile: true,
             ..needs(Backend::Cuda, TC16_SMEM, TC32_THREADS)
         },
-        _ => needs(Backend::Cuda, WARPS * 288, THREADS),
+        _ => needs(Backend::Cuda, WARPS * 544, THREADS),
     }
 }
 
