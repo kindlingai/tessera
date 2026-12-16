@@ -2,7 +2,7 @@
 
 use crate::dims::{DimExpr, DimName};
 use crate::infer::TypeError;
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row};
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row, View};
 use crate::numerics::Numerics;
 use crate::shard::{open, retype_node};
 use crate::stages::Stage;
@@ -45,6 +45,11 @@ fn gathered(
     if let Some(found) = found {
         return (NodeId(found as u32), false);
     }
+    let wire = if g.node(from).ty.dtype == DType::U32 {
+        Some(DType::F32)
+    } else {
+        wire
+    };
     let node = Node {
         op,
         args: vec![from],
@@ -92,6 +97,11 @@ fn attn_own(g: &Graph, r: &Region) -> AttnOwn {
             Op::Compact(_) => return AttnOwn::None,
             Op::Append(k) => {
                 if g.kept[*k as usize].placement != Placement::Replicated {
+                    return AttnOwn::None;
+                }
+            }
+            Op::CacheComp(c) => {
+                if g.kept[c.kept as usize].placement != Placement::Replicated {
                     return AttnOwn::None;
                 }
             }
@@ -456,6 +466,98 @@ fn in_owned_attn(g: &Graph, at: usize, owned_attn: &[bool]) -> bool {
         .any(|(ri, r)| owned_attn[ri] && r.start.0 <= at && at < r.end.0)
 }
 
+/// Slices `Role::Ple` inputs after `ReduceScatter` when weights replicate.
+fn own_ple_inputs(g: &mut Graph) {
+    let Some(first_rs) = g
+        .nodes
+        .iter()
+        .position(|n| matches!(&n.op, Op::Row(r) if r.0.contains(&Stage::ReduceScatter)))
+    else {
+        return;
+    };
+    let mut i = 0;
+    while i < g.nodes.len() {
+        let Op::Input { entry, port } = g.nodes[i].op else {
+            i += 1;
+            continue;
+        };
+        let is_ple = g
+            .entries
+            .get(entry as usize)
+            .and_then(|e| e.inputs.get(port as usize))
+            .is_some_and(|p| p.role == Role::Ple);
+        let ty = &g.nodes[i].ty;
+        if !is_ple
+            || ty.placement != Placement::Replicated
+            || !ty.dtype.is_float()
+            || ty.rank() != 2
+            || matches!(
+                ty.shape.0[0],
+                DimExpr::Const(_) | DimExpr::Dim(DimName::Picks)
+            )
+        {
+            i += 1;
+            continue;
+        }
+        let id = NodeId(i as u32);
+        let first_use = g
+            .nodes
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .find(|(_, n)| n.args.contains(&id))
+            .map(|(u, _)| u);
+        if !first_use.is_some_and(|u| u > first_rs) {
+            i += 1;
+            continue;
+        }
+        let mut from_ple = vec![false; g.nodes.len()];
+        from_ple[i] = true;
+        let mut ok = true;
+        for (u, n) in g.nodes.iter().enumerate().skip(i + 1) {
+            if matches!(n.op, Op::View(_)) && from_ple[n.args[0].0 as usize] {
+                from_ple[u] = true;
+            } else if n.op == Op::Matmul
+                && from_ple[n.args[0].0 as usize]
+                && g.node(n.args[1]).ty.placement != Placement::Replicated
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            i += 1;
+            continue;
+        }
+        let node = Node {
+            op: own_op(),
+            args: vec![id],
+            ty: g.nodes[i].ty.clone(),
+            numerics: None,
+        };
+        let new = NodeId((i + 1) as u32);
+        open(g, new, node);
+        for r in &mut g.regions {
+            if r.end.0 == new.0 + 1 && r.start < new {
+                r.end = new;
+            }
+        }
+        for n in &mut g.nodes[i + 2..] {
+            n.args
+                .iter_mut()
+                .filter(|a| **a == id)
+                .for_each(|a| *a = new);
+        }
+        for ri in 0..g.regions.len() {
+            let (start, end) = (g.regions[ri].start, g.regions[ri].end);
+            if end.0 as usize > i + 1 {
+                g.regions[ri].inputs = g.reads(start, end);
+            }
+        }
+        i += 2;
+    }
+}
+
 fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
     let mut out = g.clone();
     let mut wire = None;
@@ -481,6 +583,7 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             }
         }
     }
+    own_ple_inputs(&mut out);
     let mut at = 0;
     while at < out.nodes.len() {
         if enter_regions(&mut out, at, wire, &owned_attn)
@@ -489,11 +592,20 @@ fn own_rows_with(g: &Graph, attn: bool) -> Result<Graph, VerifyError> {
             continue;
         }
         let retyped = retype_node(&mut out, at);
-        let bad_int = retyped.is_ok()
-            && owned(&out, NodeId(at as u32))
-            && !out.nodes[at].ty.dtype.is_float()
-            && !in_owned_attn(&out, at, &owned_attn);
-        if retyped.is_ok() && !bad_int {
+        let owned_u32 = out.nodes[at].ty.dtype == DType::U32
+            && matches!(
+                out.nodes[at].op,
+                Op::SparseIndex(s) if s.ragged
+            )
+            || (out.nodes[at].ty.dtype == DType::U32
+                && matches!(out.nodes[at].op, Op::View(View::Slice { axis, .. }) if axis > 0));
+        let bad_own = retyped.is_ok()
+            && !in_owned_attn(&out, at, &owned_attn)
+            && ((owned(&out, NodeId(at as u32))
+                && !out.nodes[at].ty.dtype.is_float()
+                && !owned_u32)
+                || matches!(out.nodes[at].ty.placement, Placement::Owned { axis } if axis != 0));
+        if retyped.is_ok() && !bad_own {
             at += 1;
             continue;
         }

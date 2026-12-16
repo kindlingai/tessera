@@ -326,13 +326,14 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
             }
         }
         ReduceScatter::NAME | GatherRows::NAME => {
+            let is_rs = step.kernel.name() == ReduceScatter::NAME;
             let bf16 = match (src.form.name(), dst.form.name()) {
                 ("f32", "f32") => false,
+                ("u32", "u32") if !is_rs => false,
                 ("bf16", "bf16") => true,
                 _ => return Ok(false),
             };
             let sizes = step.kernel.sizes();
-            let is_rs = step.kernel.name() == ReduceScatter::NAME;
             let op = SliceOp {
                 from,
                 to,

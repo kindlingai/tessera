@@ -20,5 +20,27 @@ fn positional_round_trip() {
     assert_eq!(got[..50], [7; 50]);
     let err = file.read_exact_at(&mut got[..16], 4090).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    let mut b0 = [0u8; 64];
+    let mut b1 = [0u8; 128];
+    let spans = [
+        crate::uring_pool::SpanIo {
+            file: &file,
+            direct: None,
+            at: 123,
+            bytes: b0.len(),
+            dst: b0.as_mut_ptr(),
+        },
+        crate::uring_pool::SpanIo {
+            file: &file,
+            direct: None,
+            at: 3000,
+            bytes: b1.len(),
+            dst: b1.as_mut_ptr(),
+        },
+    ];
+    if crate::uring_pool::try_read_batch(&spans).unwrap() {
+        assert_eq!(b0[..], data[123..187]);
+        assert_eq!(b1[..], data[3000..3128]);
+    }
     std::fs::remove_file(path).unwrap();
 }

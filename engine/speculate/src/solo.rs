@@ -479,6 +479,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 if need_taps {
                     let taps = target.step_taps_only(&rows)?;
                     drafter.on_chunk(target, pos, &prompt, len, taps)?;
+                } else if target.yoco_tail() > 0 && n.saturating_sub(pos + len) >= target.yoco_tail()
+                {
+                    target.fill_early_local(&rows)?;
                 } else {
                     target.fill_local(&rows)?;
                 }
@@ -580,10 +583,13 @@ pub(crate) fn run_solo<D: SoloDraft>(
         let mut state = drafter.init(target, at)?;
         let mut start = n;
         let mut round = 0usize;
+        let ring_cap = target
+            .knob("kv", "ring_chunk")
+            .unwrap_or(tessera_lower::RING_CHUNK);
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
-            .min(tessera_lower::RING_CHUNK)
+            .min(ring_cap)
             .min(max_ctx)
             .saturating_sub(1)
             .max(1);

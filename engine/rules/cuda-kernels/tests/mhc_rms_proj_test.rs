@@ -35,38 +35,53 @@ fn port(s: Shape) -> Port {
     }
 }
 
-fn mhc_graph(r: u64, h: u64, post_fused: Option<bool>) -> Graph {
-    let d = [(Rows, r), (HC, 4), (Hidden, h), (PROJ, 24), (SCALES, 3)];
-    let m = Model::new(d.map(|(n, v)| Dim::fixed(n, v)).into());
+fn mhc_graph(r: u64, h: u64, post: Option<bool>, fl: u8, sl: Option<(u64, u64)>) -> Graph {
+    let sub = DimName::named("Sub");
+    let out_r = sl.map_or(Rows, |_| sub);
+    let mut d = vec![(Rows, r), (HC, 4), (Hidden, h), (PROJ, 24), (SCALES, 3)];
+    d.extend(sl.map(|(_, take)| (sub, take)));
+    let m = Model::new(d.into_iter().map(|(n, v)| Dim::fixed(n, v)).collect());
     let w: RmsProjW = tessera_trace::declare(&m);
     let rms_proj = |x: &TrTensor| {
         let sc = w.scale.stored().scale(1.0);
         let s = |i, n| sc.slice(0, i, 1u64).expand(0, n);
         let mult = s(0, 4).concat(&s(1, 4)).concat(&s(2, 16));
-        let pr = x.reshape(vec![Rows.into(), HC * Hidden]).rms(1e-6);
+        let pr = x.reshape(vec![out_r.into(), HC * Hidden]).rms(1e-6);
         pr.matmul(&w.fn_w).mul(&mult).add_vector(&w.base)
     };
-    let Some(fused) = post_fused else {
+    let Some(fused) = post else {
         let [hyper] = m.entry(EntryKind::Forward, [port([Rows, HC, Hidden].into())]);
         return m.finish([(Role::Logits, &rms_proj(&hyper.scale(1.0)))]);
     };
-    let (p0, p1) = (port([Rows, HC, Hidden].into()), port([Rows, Hidden].into()));
+    let p0 = port([Rows, HC, Hidden].into());
+    let p1 = port([out_r, Hidden].into());
     let [hyper, y, sc] = m.entry(EntryKind::Forward, [p0, p1, port([Rows, PROJ].into())]);
     let psh = vec![Rows.into(), HC.into(), 1u64.into()];
-    let post = sc.slice(1, 4u64, 4u64).act(Act::Sigmoid).scale(2.0);
-    let post = post.reshape(psh).expand(2, Hidden);
+    let mut pw = sc.slice(1, 4u64, 4u64).act(Act::Sigmoid).scale(2.0);
+    pw = pw.reshape(psh).expand(2, Hidden);
     let csh = vec![Rows.into(), HC.into(), HC.into()];
     let mut comb = sc.slice(1, 8u64, 16u64).reshape(csh).softmax().shift(1e-6);
     for _ in 0..usize::from(fused) * 7 {
-        comb = comb.permute(&[0, 2, 1]).unit_sum();
+        let t = comb.permute(&[0, 2, 1]);
+        comb = if fl & 1 != 0 {
+            let p = t.slice(2, 0u64, 1u64).scale(0.0).shift(1e-6);
+            t.concat(&p).unit_sum().slice(2, 0u64, 4u64)
+        } else {
+            t.unit_sum()
+        };
     }
-    let mixed = comb.matmul_rows(&hyper.scale(1.0).permute(&[0, 2, 1]));
-    let ysh = vec![Rows.into(), 1u64.into(), Hidden.into()];
-    let h_next = mixed.add(&y.scale(1.0).reshape(ysh).expand(1, HC).mul(&post));
-    m.finish([
-        (Role::Logits, &rms_proj(&h_next)),
-        (Role::Logits, &h_next.scale(1.0)),
-    ])
+    let mut mixed = comb.matmul_rows(&hyper.scale(1.0).permute(&[0, 2, 1]));
+    if let Some((off, _)) = sl {
+        (pw, mixed) = (pw.slice(0, off, sub), mixed.slice(0, off, sub));
+    }
+    let ysh = vec![out_r.into(), 1u64.into(), Hidden.into()];
+    let h_next = mixed.add(&y.scale(1.0).reshape(ysh).expand(1, HC).mul(&pw));
+    let (l, o0, o1) = (Role::Logits, rms_proj(&h_next), h_next.scale(1.0));
+    if fl & 2 != 0 {
+        m.finish([(l, &o0), (l, &o1), (l, &mixed)])
+    } else {
+        m.finish([(l, &o0), (l, &o1)])
+    }
 }
 
 fn draw(r: &mut Noise, sh: &[usize], sc: f32) -> Tensor {
@@ -109,68 +124,127 @@ fn run_parity(
 fn mhc_rms_proj_lowers() {
     let mut plat = Platform::preset("cuda", "sm_121").unwrap();
     plat.name = "NVIDIA GB10".into();
-    let df = Device::guess(&Settings::default()).on(plat.clone());
-    let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
-    let db = Device::guess(&Settings::default()).pinned(pins).on(plat);
+    let (df, pf, pb) = (
+        Device::guess(&Settings::default()).on(plat),
+        Pins::all(F32_FORM).activations(BF16_FORM),
+        Pins::all(BF16_FORM).activations(BF16_FORM),
+    );
+    let (dm, db) = (df.clone().pinned(pf), df.clone().pinned(pb));
     let d120 = db.clone().on(Platform::preset("cuda", "sm_120").unwrap());
     let d90 = db.clone().on(Platform::preset("cuda", "sm_90").unwrap());
-    for (r, h, bf, want, other) in [
-        (1, 64, true, KP, KW),
-        (16, 64, true, KP, KW),
-        (512, 4096, true, KW, KP),
-        (2048, 4096, true, KW, KP),
-        (513, 64, true, KW, KP),
-        (2048, 4096, false, KP, KW),
+    let names = |g: &Graph, d: &Device| -> Vec<&'static str> {
+        let p = lower(g, 0, &[], d).unwrap();
+        p.steps.iter().map(|s| s.kernel.name()).collect()
+    };
+    for (r, h, dev, want, other) in [
+        (1, 64, &db, KP, KW),
+        (16, 64, &db, KP, KW),
+        (512, 4096, &db, KW, KP),
+        (2048, 4096, &db, KW, KP),
+        (513, 64, &db, KW, KP),
+        (2048, 4096, &df, KP, KW),
+        (512, 5120, &dm, KW, KP),
     ] {
-        let dev = if bf { &db } else { &df };
-        let plan = lower(&mhc_graph(r, h, None), 0, &[], dev).unwrap();
-        let has = |n| plan.steps.iter().any(|s| s.kernel.name() == n);
-        assert!(has(want) && !has(other), "r={r} h={h}");
+        let ks = names(&mhc_graph(r, h, None, 0, None), dev);
+        assert!(ks.contains(&want) && !ks.contains(&other), "r={r} h={h}");
     }
     for fused in [false, true] {
         let s121 = [(16u64, 64u64), (128, 64), (129, 64), (16384, 4096)];
         let s120 = [(16u64, 64u64), (1024, 64), (1025, 64), (2048, 4096)];
         let s90 = [(16u64, 64u64), (128, 64)];
-        for (dev, cap, cases) in [(&db, 128, &s121[..]), (&d120, 1024, &s120), (&d90, 0, &s90)] {
+        for (dev, cap, pad, cases) in [
+            (&db, 128, false, &s121[..]),
+            (&dm, 128, true, &s121[..]),
+            (&d120, 1024, false, &s120),
+            (&d90, 0, false, &s90),
+        ] {
             for &(r, h) in cases {
-                let plan = lower(&mhc_graph(r, h, Some(fused)), 0, &[], dev).unwrap();
-                let ks: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                let ks = names(&mhc_graph(r, h, Some(fused), u8::from(pad), None), dev);
                 assert_eq!(ks.contains(&KPR), r > cap, "cap={cap} r={r}");
-                assert!(!(r > cap && (ks.contains(&KW) || ks.contains(&"cuda_mhc_post_mix"))));
+                assert!(!ks.contains(&"unit_sum") && !(r > cap && ks.contains(&KW)));
             }
         }
     }
+    for (w, off, tk, want) in [
+        (64, 0, 16, "cuda_mhc_post_mix"),
+        (64, 32, 16, "cuda_mhc_post_mix"),
+        (1024, 256, 256, KPR),
+    ] {
+        let ks = names(&mhc_graph(w, 64, Some(true), 1, Some((off, tk))), &dm);
+        assert!(ks.contains(&want) && !ks.contains(&"cuda_batched") && !ks.contains(&"unit_sum"));
+    }
+    let lk = names(&mhc_graph(256, 64, Some(true), 3, None), &dm);
+    assert!(lk.contains(&KW) && !lk.contains(&KPR) && lk.iter().all(|k| !k.starts_with("tiled")));
+    let has = |g: &Graph, want| {
+        let steps = lower(g, 0, &[], &dm).unwrap().steps;
+        steps.iter().any(|s| s.kernel.source().entry() == want)
+    };
+    assert!(has(
+        &mhc_graph(256, 5120, Some(true), 1, None),
+        "tessera_mhc_prms_sk"
+    ));
+    assert!(has(
+        &mhc_graph(512, 5120, None, 0, None),
+        "tessera_mhc_wide_sk"
+    ));
 }
 
 #[test]
 fn mhc_rms_proj_parity() {
     let Some(s) = cuda_settings() else { return };
-    let mut rng = Noise(0x51A0_0042);
-    for (form, mad, cos) in [(F32_FORM, 2e-4, 0.999999), (BF16_FORM, 3e-2, 0.9998)] {
-        let dev = Device::guess(&s).pinned(Pins::all(form).activations(form));
+    let (mut rng, f32f, bf16) = (Noise(0x51A0_0042), F32_FORM, BF16_FORM);
+    for (wf, af, lim) in [
+        (f32f, f32f, (2e-4, 0.999999)),
+        (bf16, bf16, (3e-2, 0.9998)),
+        (f32f, bf16, (3e-2, 0.9998)),
+    ] {
+        let dev = Device::guess(&s).pinned(Pins::all(wf).activations(af));
         let (mut saw_p, mut saw_w) = (false, false);
         for rows in [1usize, 4, 33, 513, 4096] {
             let (w, xs) = (mhc_w(&mut rng, 64), [draw(&mut rng, &[rows, 4, 64], 0.5)]);
-            let g = mhc_graph(rows as u64, 64, None);
-            let ks = run_parity(&g, &dev, &s, (&w, &xs), (mad, cos));
+            let g = mhc_graph(rows as u64, 64, None, 0, None);
+            let ks = run_parity(&g, &dev, &s, (&w, &xs), lim);
             let (hp, hw) = (ks.contains(&KP), ks.contains(&KW));
-            assert!(hp ^ hw, "rows={rows} {}: {ks:?}", form.name());
+            assert!(hp ^ hw, "rows={rows} {}: {ks:?}", wf.name());
             (saw_p, saw_w) = (saw_p || hp, saw_w || hw);
         }
-        assert!(saw_p && (form.name() != "bf16" || saw_w));
+        assert!(saw_p && (af.name() != "bf16" || saw_w));
     }
-    let mut dev = Device::guess(&s).pinned(Pins::all(BF16_FORM).activations(BF16_FORM));
-    dev.knobs.parse("mhc_post_rms:enable=1").unwrap();
-    for fused in [false, true] {
-        for (r, h) in [(16usize, 64usize), (33, 128), (64, 64)] {
-            let w = mhc_w(&mut rng, h);
-            let (a, b) = (
+    let dev_sk = Device::guess(&s).pinned(Pins::all(f32f).activations(bf16));
+    for rows in [1usize, 6, 12, 16] {
+        let (w, xs) = (
+            mhc_w(&mut rng, 1024),
+            [draw(&mut rng, &[rows, 4, 1024], 0.5)],
+        );
+        let g = mhc_graph(rows as u64, 1024, None, 0, None);
+        let ks = run_parity(&g, &dev_sk, &s, (&w, &xs), (3e-2, 0.9998));
+        assert!(ks.contains(&KP), "sk rows={rows}: {ks:?}");
+    }
+    for (wf, pad) in [(bf16, false), (f32f, true)] {
+        let mut dev = Device::guess(&s).pinned(Pins::all(wf).activations(bf16));
+        dev.knobs.parse("mhc_post_rms:enable=1").unwrap();
+        for (fused, r, h, sl, want) in [
+            (false, 16, 64, None, KPR),
+            (true, 33, 128, None, KPR),
+            (true, 256, 512, None, KPR),
+            (true, 64, 64, Some((16u64, 16u64)), "cuda_mhc_post_mix"),
+            (true, 128, 64, Some((32, 32)), KPR),
+        ] {
+            let mut d = dev.clone();
+            if want != KPR {
+                d.knobs.parse("mhc_post_rms:enable=0").unwrap();
+            }
+            let (yr, w) = (sl.map_or(r, |(_, t)| t as usize), mhc_w(&mut rng, h));
+            let (a, b, c) = (
                 draw(&mut rng, &[r, 4, h], 0.5),
-                draw(&mut rng, &[r, h], 0.5),
+                draw(&mut rng, &[yr, h], 0.5),
+                draw(&mut rng, &[r, 24], 0.5),
             );
-            let xs = [a, b, draw(&mut rng, &[r, 24], 0.5)];
-            let g = mhc_graph(r as u64, h as u64, Some(fused));
-            assert!(run_parity(&g, &dev, &s, (&w, &xs), (3e-2, 0.9998)).contains(&KPR));
+            let g = mhc_graph(r as u64, h as u64, Some(fused), u8::from(pad), sl);
+            assert!(run_parity(&g, &d, &s, (&w, &[a, b, c]), (3e-2, 0.9998)).contains(&want));
         }
     }
+    let (w_sk, x_sk) = (mhc_w(&mut rng, 512), [draw(&mut rng, &[128, 4, 512], 0.5)]);
+    let g_sk = mhc_graph(128, 512, None, 0, None);
+    assert!(run_parity(&g_sk, &dev_sk, &s, (&w_sk, &x_sk), (3e-2, 0.9998)).contains(&KW));
 }

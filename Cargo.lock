@@ -2246,6 +2246,7 @@ dependencies = [
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-testkit",
+ "tessera-tokenize",
 ]
 
 [[package]]
@@ -2337,6 +2338,15 @@ dependencies = [
  "serde",
  "tessera-mem",
  "tessera-registry",
+]
+
+[[package]]
+name = "tessera-codec-ds41"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "tessera-codec",
+ "tessera-mem",
 ]
 
 [[package]]
@@ -2512,6 +2522,25 @@ dependencies = [
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-cuda-ds41"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-attention",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-hca",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -2795,6 +2824,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tessera-codec",
+ "tessera-codec-ds41",
  "tessera-codec-glm53",
  "tessera-codec-hy4",
  "tessera-codec-inkling2",
@@ -3359,6 +3389,7 @@ dependencies = [
  "tessera-models-core",
  "tessera-models-dense",
  "tessera-models-diffusion",
+ "tessera-models-ds41",
  "tessera-models-encoders",
  "tessera-models-moe",
  "tessera-trace",
@@ -3408,6 +3439,22 @@ dependencies = [
  "tessera-graph",
  "tessera-interp",
  "tessera-models-core",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-models-ds41"
+version = "0.1.0"
+dependencies = [
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-models-core",
+ "tessera-models-moe",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3712,6 +3759,7 @@ dependencies = [
  "tessera-cuda-attention",
  "tessera-cuda-delta",
  "tessera-cuda-dflash",
+ "tessera-cuda-ds41",
  "tessera-cuda-gqa256",
  "tessera-cuda-head",
  "tessera-cuda-int8",

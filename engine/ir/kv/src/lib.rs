@@ -4,6 +4,7 @@ mod evict;
 pub mod file_at;
 mod flight;
 mod lanes;
+pub mod ple_io;
 mod pool;
 mod prefix;
 mod reuse;
@@ -12,6 +13,7 @@ mod store;
 mod tier;
 mod tiering;
 pub mod uring;
+pub mod uring_pool;
 
 pub use evict::{Evict, Oldest};
 pub use flight::{Move, pair_runs};

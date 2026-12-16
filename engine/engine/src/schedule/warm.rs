@@ -40,8 +40,9 @@ impl Engine {
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
         let mut out = vec![context];
+        let yoco_b = self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail);
         let expand = if prefill {
-            rows >= 1024 && context <= rows
+            (rows >= 1024 && context <= rows) || yoco_b
         } else {
             context <= 2048
         };

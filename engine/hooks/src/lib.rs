@@ -749,6 +749,14 @@ pub trait Hooks {
     }
     /// Local prefill step appending kept state only.
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error>;
+    /// Full-depth tail tokens required before `Wants::EARLY` is exact.
+    fn yoco_tail(&self) -> usize {
+        0
+    }
+    /// Local early-prefix prefill skipping trailing sliding-window layers.
+    fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
+        self.fill_local(rows)
+    }
     /// Whether this target carries a host PLE store.
     fn has_ple(&self) -> bool {
         false
@@ -780,6 +788,15 @@ pub trait Hooks {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// Runs batched verify, calling `on_taps` once taps are ready.
+    fn verify_rows_on_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+        _on_taps: Option<TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.step_verify_rows(rows, picks)
+    }
     /// As `step_verify_rows`, reading logits when sampling.
     fn step_verify_local(
         &mut self,

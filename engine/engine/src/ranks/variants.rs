@@ -177,12 +177,52 @@ pub(crate) fn order_free(graph: &Graph, entry: usize, wants: Wants) -> bool {
     })
 }
 
+/// Required row alignment for zigzag ordering, or `0` if disallowed.
+pub(crate) fn zigzag_pool_ratio(graph: &Graph) -> usize {
+    let mut ratio = 1usize;
+    for n in &graph.nodes {
+        match n.op {
+            tessera_graph::Op::PoolKv(p) if p.state.is_some() => {
+                ratio = lcm(ratio, p.ratio.max(1) as usize);
+            }
+            ref op if op.recurrent() => return 0,
+            _ => {}
+        }
+    }
+    ratio
+}
+
+/// Whether `owned` shards causal indexer or dual-attention work across ranks.
+pub(crate) fn has_owned_causal(owned: &Variant) -> bool {
+    owned.as_ref().is_some_and(|(g, _)| {
+        g.nodes.iter().any(|n| {
+            matches!(
+                &n.op,
+                tessera_graph::Op::SparseIndex(_) | tessera_graph::Op::DualAttend(_)
+            )
+        })
+    })
+}
+
+/// Checks whether `rows` preserves aligned `ratio`-tuples for `Op::PoolKv`.
+pub(crate) fn pool_aligned(rows: &[crate::Row], ratio: usize) -> bool {
+    ratio <= 1
+        || (rows.len().is_multiple_of(ratio)
+            && rows.chunks_exact(ratio).all(|c| {
+                (c[0].position as usize).is_multiple_of(ratio)
+                    && c[1..].iter().enumerate().all(|(i, r)| {
+                        r.slot == c[0].slot && r.position == c[0].position + i as u32 + 1
+                    })
+            }))
+}
+
 /// Block-zigzag permutation `(perm, inv)` balancing causal lengths across ranks.
 pub(crate) fn zigzag_order(
     filled: usize,
     chunks: usize,
     ranks: usize,
     page: usize,
+    min_block: usize,
 ) -> Option<(Vec<usize>, Vec<u32>)> {
     if ranks <= 1 || chunks == 0 || !filled.is_multiple_of(chunks) {
         return None;
@@ -196,7 +236,11 @@ pub(crate) fn zigzag_order(
         return None;
     }
     let half_per = per / 2;
-    let mut block = 1usize;
+    let base_blk = min_block.max(1);
+    if !half_per.is_multiple_of(base_blk) {
+        return None;
+    }
+    let mut block = base_blk;
     while block * 2 <= page && half_per.is_multiple_of(block * 2) {
         block *= 2;
     }

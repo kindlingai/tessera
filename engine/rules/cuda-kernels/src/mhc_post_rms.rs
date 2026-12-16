@@ -1,11 +1,9 @@
 //! Fused 4-stream mHC post-mix + RMSNorm + 24-col BF16 projection CUDA rule.
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target, strip_reshapes, with_cuda_define};
-use crate::mhc::{
-    MhcPort, MhcPortTune, PostMixMatch, bf16_mask, match_post_mix, match_scale_bias_site,
-};
+use crate::mhc::{MhcPort, MhcPortTune, PostMixMatch, bf16_mask, match_post_mix};
 use tessera_device::{Backend, needs};
-use tessera_graph::{Op, Order, Stage};
+use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
@@ -23,6 +21,17 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=3, unset;
     stream = 0, knob 0..=1;
     stream = 1, rows 256..=u64::MAX, chip "sm_121";
+    split_k, knob 1..=16, unset;
+}
+
+/// Picks split-K factor so row tiles saturate device SMs cleanly.
+pub(crate) fn auto_split_k(rtiles: usize, chunks: usize) -> usize {
+    const GOAL: usize = 96;
+    if rtiles >= GOAL || chunks < 4 {
+        return 1;
+    }
+    let max_ks = (chunks / 4).clamp(1, 48);
+    GOAL.div_ceil(rtiles).clamp(1, max_ks)
 }
 
 /// Fused 4-stream post-mix and RMSNorm 24-col BF16 projection kernel.
@@ -41,21 +50,29 @@ tessera_lower::knob_table! {
     launches = post_rms_launches,
     load = post_rms_load,
     load_key = load_key((
-        self.rows,
-        self.dim,
-        self.fused,
-        self.sh_iters,
-        self.sh_stride,
-        self.sh_off,
-        self.bf16,
-        self.tune,
-        self.min_blocks,
-        self.stream,
+        (
+            self.rows,
+            self.row_off,
+            self.dim,
+            self.fused,
+            self.sh_iters,
+            self.sh_stride,
+            self.sh_off,
+        ),
+        (
+            self.bf16,
+            self.w_bf16,
+            self.tune,
+            self.min_blocks,
+            self.stream,
+            self.split_k,
+        ),
     )),
     pdl,
 )]
 struct MhcPostRms {
     rows: usize,
+    row_off: usize,
     dim: usize,
     scale_post: f32,
     fused: bool,
@@ -66,15 +83,25 @@ struct MhcPostRms {
     rms_eps: f32,
     /// Bitmask: 0=hyper(1), 1=y(1), 2=post, 3=comb, 4=scale, 5=base, 6=out_proj.
     bf16: u8,
+    w_bf16: bool,
     port: &'static MhcPort,
     tune: MhcPortTune,
     min_blocks: Option<usize>,
     stream: bool,
+    split_k: usize,
 }
 
 fn post_rms_source(k: &MhcPostRms) -> Source {
-    let mut src = k.port.source(k.tune, "tessera_mhc_post_rms");
+    let entry = if k.split_k > 1 {
+        "tessera_mhc_prms_sk"
+    } else {
+        "tessera_mhc_post_rms"
+    };
+    let mut src = k.port.source(k.tune, entry);
     src = with_cuda_define(src, "MHC_POST_RMS", 1);
+    if !k.w_bf16 {
+        src = with_cuda_define(src, "MHC_W_F32", 1);
+    }
     if k.stream {
         src = with_cuda_define(src, "MHC_STREAM", 1);
     }
@@ -86,9 +113,10 @@ fn post_rms_source(k: &MhcPostRms) -> Source {
 
 fn post_rms_accepts(k: &MhcPostRms, input: usize, form: &dyn Stored) -> bool {
     let want = match input {
-        0 | 1 | 4 => true,
+        0 | 1 => true,
         2 => flag_bf16(k.bf16, 2),
         3 => flag_bf16(k.bf16, 3),
+        4 => k.w_bf16,
         5 => flag_bf16(k.bf16, 4),
         6 => flag_bf16(k.bf16, 5),
         _ => return false,
@@ -108,15 +136,79 @@ fn post_rms_emits_at(k: &MhcPostRms, output: usize, form: &dyn Stored) -> bool {
     }
 }
 
+/// Peels a leading-axis row slice inserted by row-owned sharding.
+pub(crate) fn peel_row_slice(
+    tree: &Tree,
+    t: T,
+    rows: usize,
+    rank: usize,
+) -> Option<(T, usize, usize)> {
+    if tree.root(t) || rank < 3 {
+        return None;
+    }
+    let n = tree.node(t);
+    let Term::Op(Op::View(View::Slice {
+        axis: 0, ref start, ..
+    })) = n.term
+    else {
+        return None;
+    };
+    let off = usize::try_from(tree.eval(start)?).ok()?;
+    let inner = n.args[0];
+    let in_sh = &tree.node(inner).shape;
+    if in_sh.len() != rank || in_sh[1..] != n.shape[1..] {
+        return None;
+    }
+    let lead_rest: usize = n.shape[1..rank - 2].iter().product();
+    let whole0 = in_sh[0];
+    (n.shape[0] * lead_rest == rows && whole0 > n.shape[0] && off + n.shape[0] <= whole0)
+        .then_some((inner, off * lead_rest, whole0 * lead_rest))
+}
+
+/// Builds offset read args for a row-sliced post-mix launch.
+pub(crate) fn post_read_args(
+    step: &Step,
+    dim: usize,
+    fused: bool,
+    sh_iters: usize,
+    sh_stride: usize,
+    row_off: usize,
+) -> [Arg; 4] {
+    if row_off == 0 {
+        return [step.read(0), step.read(1), step.read(2), step.read(3)];
+    }
+    let post_st = if fused { 24 } else { 4 };
+    let comb_st = if sh_iters > 0 { sh_stride } else { 16 };
+    [
+        Arg::at(step.reads[0], row_off * 4 * dim),
+        step.read(1),
+        Arg::at(step.reads[2], row_off * post_st),
+        Arg::at(step.reads[3], row_off * comb_st),
+    ]
+}
+
 fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
     let c = Arg::count;
     let v = Arg::value::<f32>;
-    let mut args: Vec<Arg> = (0..7).map(|i| step.read(i)).collect();
+    let mut args = Vec::with_capacity(23);
+    args.extend(post_read_args(
+        step,
+        k.dim,
+        k.fused,
+        k.sh_iters,
+        k.sh_stride,
+        k.row_off,
+    ));
+    args.extend((4..7).map(|i| step.read(i)));
+    args.extend([step.out_at(0), step.out_at(1)]);
+    if k.split_k > 1 {
+        args.extend([step.out_at(2), step.out_at(3)]);
+    }
+    args.extend([c(k.rows), c(k.dim)]);
+    if k.split_k > 1 {
+        args.push(c(k.split_k));
+    }
     args.extend([
-        step.out_at(0),
-        step.out_at(1),
-        c(k.rows),
-        c(k.dim),
         v(&k.scale_post),
         c(usize::from(k.fused)),
         c(k.sh_iters),
@@ -128,12 +220,12 @@ fn post_rms_launches(k: &MhcPostRms, step: &Step) -> Vec<Launch> {
     ]);
     vec![Launch {
         args,
-        shape: Shape::grid((k.rows.div_ceil(32).max(1), 1), THREADS),
+        shape: Shape::grid((k.rows.div_ceil(32).max(1), k.split_k), THREADS),
     }]
 }
 
 fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
-    let (r, dim, depth) = (k.rows, k.dim, k.dim * 4);
+    let (r, dim, depth, ks) = (k.rows, k.dim, k.dim * 4, k.split_k);
     let mut trip = Ops::default();
     (
         trip.loads,
@@ -142,18 +234,100 @@ fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
         trip.float,
         trip.width,
     ) = (4.5, 1.0, 1536.0, 16.0, 8.0);
-    let rd = (2 * r * depth + 2 * r * dim + 2 * 24 * depth) as f64;
+    let wb = if k.w_bf16 { 2 } else { 4 };
+    let rd = (2 * r * depth + 2 * r * dim + wb * 24 * depth) as f64;
     let wr = (2 * r * depth) as f64 + flag_bytes(k.bf16, 6, r * 24);
     Some(Load {
-        threads: r.div_ceil(32).max(1) * THREADS,
+        threads: r.div_ceil(32).max(1) * ks * THREADS,
         group: THREADS,
-        trips: (depth / 64).max(1) as f64,
+        trips: (depth / 64).div_ceil(ks).max(1) as f64,
         trip,
         reads: vec![rd],
         written: wr,
         flight: 24.0,
         group_bytes: SMEM as f64,
     })
+}
+
+/// Peels reshape and expand broadcast views off `t`.
+pub(crate) fn strip_broadcast_views(tree: &Tree, mut t: T) -> T {
+    while !tree.root(t)
+        && matches!(
+            tree.node(t).term,
+            Term::Op(Op::View(View::Reshape(_) | View::Expand { .. }))
+        )
+    {
+        t = tree.node(t).args[0];
+    }
+    t
+}
+
+fn match_scale_slice(tree: &Tree, t: T, want_start: u64, want_len: usize) -> Option<T> {
+    let n = tree.node(t);
+    if !matches!(n.term, Term::Op(Op::View(View::Expand { axis: 0, .. }))) || n.shape != [want_len]
+    {
+        return None;
+    }
+    let sl = tree.node(n.args[0]);
+    let Term::Op(Op::View(View::Slice {
+        axis: 0, ref start, ..
+    })) = sl.term
+    else {
+        return None;
+    };
+    let sc = sl.args[0];
+    if *start != tessera_graph::DimExpr::Const(want_start)
+        || sl.shape != [1]
+        || tree.node(sc).shape != [3]
+    {
+        return None;
+    }
+    let inner = match tree.node(sc).term {
+        Term::Stage(Stage::Scale(v)) if (v - 1.0).abs() < 1e-6 => tree.node(sc).args[0],
+        _ => sc,
+    };
+    (tree.node(inner).shape == [3]).then_some(inner)
+}
+
+fn match_hc_scales(tree: &Tree, t: T) -> Option<T> {
+    let n2 = tree.node(strip_broadcast_views(tree, t));
+    if !matches!(n2.term, Term::Op(Op::View(View::Concat))) || n2.shape != [24] {
+        return None;
+    }
+    let n1 = tree.node(n2.args[0]);
+    if !matches!(n1.term, Term::Op(Op::View(View::Concat))) || n1.shape != [8] {
+        return None;
+    }
+    let (s0, s1, s2) = (
+        match_scale_slice(tree, n1.args[0], 0, 4)?,
+        match_scale_slice(tree, n1.args[1], 1, 4)?,
+        match_scale_slice(tree, n2.args[1], 2, 16)?,
+    );
+    (s0 == s1 && s1 == s2).then_some(s0)
+}
+
+/// Matches a 24-column mHC scale+bias node `at`.
+pub(crate) fn match_scale_bias_site(tree: &Tree, at: T) -> Option<(T, T, T, usize)> {
+    let end = tree.node(at);
+    let rank = end.shape.len();
+    if end.term != Term::Stage(Stage::Add) || rank < 2 || end.shape[rank - 1] != 24 {
+        return None;
+    }
+    let rows: usize = end.shape[..rank - 1].iter().product();
+    let try_pair = |mul_t: T, bias_t: T| -> Option<(T, T, T)> {
+        let (base, mn) = (strip_broadcast_views(tree, bias_t), tree.node(mul_t));
+        if tree.node(base).shape != [24] || mn.term != Term::Stage(Stage::Mul) {
+            return None;
+        }
+        let (ma, mb) = (mn.args[0], mn.args[1]);
+        let (proj, scale) = match_hc_scales(tree, mb)
+            .map(|s| (ma, s))
+            .or_else(|| match_hc_scales(tree, ma).map(|s| (mb, s)))?;
+        (tree.elements(proj) == rows * 24).then_some((proj, scale, base))
+    };
+    let (proj, scale, base) =
+        try_pair(end.args[0], end.args[1]).or_else(|| try_pair(end.args[1], end.args[0]))?;
+    Some((proj, scale, base, rows))
 }
 
 pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Option<Vec<Draft>> {
@@ -168,9 +342,10 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
     let [rms_id, w_id] = mm.args[..] else {
         return None;
     };
-    if !tree.leaf(w_id) || form_bf16(tree.node(w_id).form) != Some(true) || tree.root(rms_id) {
+    if !tree.leaf(w_id) || tree.root(rms_id) {
         return None;
     }
+    let w_bf16 = form_bf16(tree.node(w_id).form)?;
     let [24, depth] = tree.node(w_id).shape[..] else {
         return None;
     };
@@ -206,8 +381,15 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
         form_bf16(tree.node(base).form)?,
         form_bf16(writable(tree.node(at).form))?,
     ]);
+    let rtiles = rows.div_ceil(32).max(1);
+    let chunks = pm.dim / 64;
+    let split_k = match tune_k.split_k() {
+        Some(v) => v.clamp(1, chunks.max(1)),
+        None => auto_split_k(rtiles, chunks),
+    };
     let kernel = MhcPostRms {
         rows,
+        row_off: pm.row_off,
         dim: pm.dim,
         scale_post: pm.scale,
         fused: pm.fused,
@@ -217,13 +399,19 @@ pub(crate) fn propose_post_rms(tree: &Tree, at: T, port: &'static MhcPort) -> Op
         sh_off: pm.sh_off,
         rms_eps,
         bf16,
+        w_bf16,
         port,
         tune: port.tune(&tree.knobs, &tgt),
         min_blocks: tune_k.min_blocks(),
         stream: tune_k.stream() != 0,
+        split_k,
     };
     let reads = [pm.hyper, pm.y, pm.post, pm.comb_in, w_id, scale, base];
-    Some(vec![
-        Draft::new(kernel, reads, rows * 24).also(post_id, rows * depth),
-    ])
+    let mut draft = Draft::new(kernel, reads, rows * 24)
+        .also(post_id, rows * depth)
+        .choice(2);
+    if split_k > 1 {
+        draft = draft.scratch(rtiles * split_k * 896).counters(rtiles);
+    }
+    Some(vec![draft])
 }

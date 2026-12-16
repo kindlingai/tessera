@@ -966,11 +966,12 @@ pub trait Run {
         let n_ok = inputs.len() == slots.len();
         n_ok.then_some(()).ok_or(Error::InputCount)?;
         for (at, (slot, input)) in slots.into_iter().zip(inputs).enumerate() {
+            if skip.get(at).copied().unwrap_or(false) {
+                continue;
+            }
             let ok = input.len() == slot.len && input.dtype() == slot.form.dtype();
             ok.then_some(()).ok_or(Error::InputShape(at))?;
-            if !skip.get(at).copied().unwrap_or(false) {
-                self.write(slot, input.clone())?;
-            }
+            self.write(slot, input.clone())?;
         }
         Ok(())
     }

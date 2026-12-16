@@ -334,7 +334,14 @@ pub(super) fn warm_drafter(
     phase(&o.progress, "warm drafter", |_| {
         drafter
             .warm(engine.chunk(o.max_batch_rows))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if o.knobs().get("spec", "draft_chain").unwrap_or(1) > 1 {
+            let refill = o.knobs().get("spec", "chain_refill").unwrap_or(0) != 0;
+            drafter
+                .warm_chain(o.slots, refill)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     })
 }
 
@@ -584,16 +591,24 @@ pub(super) fn draft_path<'a>(
 
 /// Loads a target and DFlash drafter, then answers requests.
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
+    let draft_dir = draft_path(load.given("--draft"), &load.options.model);
+    open_dflash(load, settings, draft_dir, None)
+}
+
+/// Loads a target and DFlash or built-in DS4.1 DSpark drafter.
+pub(super) fn open_dflash(
+    load: &Load,
+    settings: Settings,
+    draft_dir: &std::path::Path,
+    mtp_cap: Option<usize>,
+) -> Result<(), String> {
     let o = load.options;
-    let draft_dir = draft_path(load.given("--draft"), &o.model);
     let tree_budget = if o.slots == 1 {
         o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64)
     } else {
         0
     };
-    let dual_arx = o.slots == 1
-        && tree_budget <= 1
-        && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
+    let dual_arx = tree_budget <= 1 && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
     let b = begin(load, &settings, (false, dual_arx))?;
     let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
     let (target_links, draft_links) = split_links(b.links);
@@ -607,19 +622,38 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (mut drafter, draft_recipe, draft_kept, target, block, draft_k, spec_defaults) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read model", |_| {
-            tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
-                .map_err(|e| e.to_string())
+            let builtin = tessera_bundle::ds41_dspark::is_dspark(draft_dir, &config, manifest)
+                .map_err(|e| e.to_string())?;
+            if builtin {
+                tessera_bundle::ds41_dspark::load(p, (at, b.steps), &rules, &config, manifest)
+            } else {
+                tessera_bundle::dflash::load(p, (at, b.steps), &rules, &config, manifest)
+            }
+            .map_err(|e| e.to_string())
         })?;
         let (bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
         let d_recipe = initial_draft_recipe(o, bundle.pins.clone());
         let mut d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
         d.set_dedicated_sum(dedicated_sum);
-        let (blk, max_k) = (bundle.block, d.max_draft_k(o.slots > 1));
+        let chain = if d.has_cached() {
+            o.knobs()
+                .get("spec", "draft_chain")
+                .unwrap_or(1)
+                .clamp(1, 3)
+        } else {
+            1
+        };
+        let (blk, max_k) = (
+            bundle.block,
+            d.max_draft_k(o.slots > 1)
+                .max((d.draft_k() * chain).min(15)),
+        );
         let kept = tuned_solo.then_some(bundle);
         (d, d_recipe, kept, target, blk, max_k, spec_defaults)
     };
     tessera_engine::trim_heap();
-    let v = (o.slots * (load.count("--spec-len", draft_k).min(draft_k) + 1)).max(tree_budget);
+    let max_k = mtp_cap.map_or(draft_k, |k| k.min(draft_k));
+    let v = (o.slots * (load.count("--spec-len", max_k).min(max_k) + 1)).max(tree_budget);
     let res = (v, drafter.held_bytes(), |p| drafter.peak_bytes(p));
     let (mut engine, mut target, recipe) =
         open_target(load, target_links, target, &settings, &spec_defaults, res)?;
@@ -632,7 +666,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     );
     let kv_on = kv_ready(o, &settings, &mut engine, &o.progress)?;
     let own = own_rows(&recipe, &settings);
-    let max_rows = warm_spec_cap(o, &engine, draft_k, own).max(tree_budget.min(own));
+    let max_rows = warm_spec_cap(o, &engine, max_k, own).max(tree_budget.min(own));
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1, &settings);
@@ -647,16 +681,19 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         s,
         (batched, Some(ReloadMode::Retune)),
     )?;
-    let (exp, cost) = (load.given("--spec-len").is_some(), CostModel::dual_dflash());
+    let (exp, cost) = (
+        load.given("--spec-len").is_some() || mtp_cap.is_some(),
+        CostModel::dual_dflash(),
+    );
     let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
-    let sl = fine_conf(spec_len(load, draft_k, cost, false, auto));
+    let sl = fine_conf(spec_len(load, max_k, cost, false, auto));
     let reuse = load.on("--reuse-prefix") || kv_on;
     serve_dflash(
         (load, s),
         (&mut engine, drafter),
         (served, tuner.as_deref()),
         (recipe, draft_recipe, draft_kept, dedicated_sum),
-        (sl, reuse, (draft_k, tree_budget)),
+        (sl, reuse, (max_k, tree_budget)),
     )?;
     let _ = engine.dismiss();
     Ok(())

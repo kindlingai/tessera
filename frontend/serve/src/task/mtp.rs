@@ -49,10 +49,12 @@ super::entry!(Entry {
 /// A drafter shipped inside the target checkpoint.
 struct BuiltIn {
     name: &'static str,
+    /// Whether `--mtp auto` is supported without an explicit depth.
+    auto_ok: bool,
     /// Whether the target checkpoint holds this drafter.
     found: fn(&Options) -> Result<bool, String>,
     /// Serves the target with this drafter at the `--mtp` depth.
-    open: fn(&Load, Settings, usize) -> Result<(), String>,
+    open: fn(&Load, Settings, Option<usize>) -> Result<(), String>,
 }
 
 crate::adopt! {
@@ -64,11 +66,25 @@ crate::scatter! {
     #[scatter(BUILT_IN)]
     static HY4_DFLY: BuiltIn = BuiltIn {
         name: "DFly",
+        auto_ok: false,
         found: |o| {
             tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
                 .map_err(|e| e.to_string())
         },
-        open: open_hy4_dfly,
+        open: |load, settings, depth| open_hy4_dfly(load, settings, depth.unwrap_or(1)),
+    };
+}
+
+crate::scatter! {
+    #[scatter(BUILT_IN)]
+    static DS41_DSPARK: BuiltIn = BuiltIn {
+        name: "DSpark",
+        auto_ok: true,
+        found: |o| {
+            tessera_bundle::ds41_dspark::is_dspark(&o.model, &o.config, o.manifest())
+                .map_err(|e| e.to_string())
+        },
+        open: |load, settings, cap| super::draft::open_dflash(load, settings, &load.options.model, cap),
     };
 }
 
@@ -566,13 +582,14 @@ fn mtp_depth(load: &Load) -> usize {
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
     if let Some(b) = built_in(o)? {
-        if mtp_auto(load) {
+        if mtp_auto(load) && !b.auto_ok {
             return Err(format!(
                 "--mtp auto needs a native MTP layer. Give a depth for {}.",
                 b.name
             ));
         }
-        return (b.open)(load, settings, depth);
+        let cap = (!mtp_auto(load)).then_some(depth);
+        return (b.open)(load, settings, cap);
     }
     let b = begin(load, &settings, (false, false))?;
     let (target_links, draft_links) = split_links(b.links);

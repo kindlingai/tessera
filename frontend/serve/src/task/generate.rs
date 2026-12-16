@@ -208,7 +208,9 @@ pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
         return Vec::new();
     }
     let mut rows = vec![chunk];
-    for r in [1024, 512, 256, 128, 64, 48, 32] {
+    for r in [
+        12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256, 128, 64, 48, 32,
+    ] {
         if r < chunk && !rows.contains(&r) {
             rows.push(r);
         }
@@ -350,7 +352,8 @@ pub(crate) fn spec_warm_rows(
     suffix_max: usize,
     suffix_cap: usize,
 ) -> usize {
-    let base = slots.saturating_mul(draft_k.saturating_add(1)).min(own);
+    let k1 = draft_k.saturating_add(1);
+    let base = slots.saturating_mul(k1).min(own.max(suffix_cap));
     let high = if suffix_max > 0 {
         suffix_max.saturating_add(1).min(suffix_cap)
     } else {

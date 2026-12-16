@@ -10,6 +10,7 @@ fn multi_spans(file: &File, buf: &mut [u8], count: usize, width: usize) -> Vec<M
     (0..count)
         .map(|i| MultiSpan {
             file,
+            direct: None,
             at: (i * width) as u64,
             bytes: width,
             // SAFETY: Each span covers a disjoint `width`-byte slice of `buf`.
@@ -254,4 +255,60 @@ fn clock_scan_resistant() {
     let out = store.fill(&hot, 2).unwrap();
     assert_eq!(out.floats().unwrap(), &[2.0, 3.0]);
     assert_eq!(store.table_stats(0).1, 0);
+}
+
+#[test]
+fn fill_owned_matches_full() {
+    let dir = Scratch::new("ple-owned-slice");
+    let (_, mut cfg) = super::ple_table_in(&dir);
+    (cfg.stop_at_eos, cfg.cache_rows) = (false, 256);
+    let r = |slot, token, position| crate::Row {
+        slot,
+        token,
+        position,
+    };
+    let mut full = crate::PleStore::open(cfg.clone()).unwrap();
+    let mut ranks: Vec<_> = (0..4)
+        .map(|_| crate::PleStore::open(cfg.clone()).unwrap())
+        .collect();
+    // Covers full, straddling, pure-tail, and repeat rows.
+    let launches = [
+        (
+            vec![
+                r(0, 1, 0),
+                r(0, 2, 1),
+                r(0, 3, 2),
+                r(0, 3, 2),
+                r(0, 4, 3),
+                r(1, 5, 0),
+                r(1, 6, 1),
+            ],
+            12,
+        ),
+        (vec![r(0, 7, 4), r(0, 8, 5), r(1, 9, 2)], 16),
+        (
+            (0..8u32).map(|i| r(0, (i * 3 + 1) % 15, 6 + i)).collect(),
+            8,
+        ),
+    ];
+    for (idx, (rows, filled)) in launches.iter().enumerate() {
+        let want = full.fill(rows, *filled).unwrap();
+        let (w, wf, each) = (want.shape[1], want.floats().unwrap(), filled / 4);
+        for (rk, store) in ranks.iter_mut().enumerate() {
+            let (lo, hi) = (rk * each, (rk + 1) * each);
+            if idx == 0 {
+                store.warm_rows_owned(rows, Some((lo, hi)));
+            }
+            let got = store.fill_owned(rows, *filled, Some((lo, hi))).unwrap();
+            assert_eq!(
+                (got.shape.as_slice(), got.floats().unwrap()),
+                (&[hi - lo, w][..], &wf[lo * w..hi * w])
+            );
+            if let Some((nr, nf)) = launches.get(idx + 1) {
+                let ne = nf / 4;
+                store.set_hint(nr.clone());
+                store.start_hint_owned(|_| *nf, |_| Some((rk * ne, (rk + 1) * ne)));
+            }
+        }
+    }
 }
