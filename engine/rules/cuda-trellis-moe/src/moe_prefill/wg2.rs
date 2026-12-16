@@ -165,7 +165,10 @@ const PF_MX8: [PfFast<&str>; 11] = pf_fast![one;
     (5, 6, "k3_mul1f", 1536),
     (5, 8, "k4_mul1f", 2048),
     (5, 10, "k5_mul1f", 2560),
-    (5, 12, "k6_mul1f", 3072)
+    (5, 12, "k6_mul1f", 3072),
+    (6, 3, "k0p75_q7x", 0),
+    (6, 4, "k1_q7x", 0),
+    (6, 5, "k1p25_q7x", 0)
 ];
 
 /// Fallback entries with the one book each runs.
