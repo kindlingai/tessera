@@ -204,19 +204,23 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
                             const u8* host_buf, const FlashKept& kept, u32 slot, u32 hkv,
                             u32 kv_heads, u32 k0, u32 kv_end, u32 tid) {
     u32 kt = (k0 < kv_end) ? ((kv_end - k0 < BK) ? (kv_end - k0) : BK) : 0u;
-#if defined(__GFX12__)
-    if constexpr (D == 256u && THREADS == 128u && (KV_FMT == 1u || KV_FMT == 2u)) {
-        // Four warps stage four D=256 rows per step.
-        u32 warp = tid >> 5u;
-        u32 lane = tid & 31u;
-        u32 kc = lane << 3u;
+#if defined(__GFX11__) || defined(__GFX12__)
+    if constexpr (D >= 8u && (D & 7u) == 0u && (THREADS % (D >> 3u)) == 0u &&
+                  (BK % (THREADS / (D >> 3u))) == 0u && (KV_FMT == 1u || KV_FMT == 2u)) {
+        // Stage 8 elements per thread across rows.
+        u32 stid = tid;
+        asm volatile("" : "+v"(stid));
+        constexpr u32 VECS8 = D >> 3u;
+        constexpr u32 RSTEP = THREADS / VECS8;
+        u32 r_off = stid / VECS8;
+        u32 kc = (stid % VECS8) << 3u;
 #pragma unroll 2
-        for (u32 r0 = 0u; r0 < BK; r0 += 4u) {
-            u32 kr = r0 + warp;
+        for (u32 r0 = 0u; r0 < BK; r0 += RSTEP) {
+            u32 kr = r0 + r_off;
             uint4 p = make_uint4(0u, 0u, 0u, 0u);
             if (kr < kt) {
                 bool is_host = false;
-                u64 off = (kept.row(slot, k0 + kr, is_host) * kv_heads + hkv) * 256ull + kc;
+                u64 off = (kept.row(slot, k0 + kr, is_host) * kv_heads + hkv) * u64(D) + kc;
                 p = flash_load8_f16<KV_FMT>(is_host ? host_buf : buf, off);
             }
             if constexpr (IS_V) {
