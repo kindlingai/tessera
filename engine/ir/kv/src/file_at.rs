@@ -103,7 +103,7 @@ pub fn advise_random(_file: &std::fs::File) {}
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-pub fn try_read_nowait(file: &std::fs::File, at: u64, dst: &mut [u8]) -> bool {
+pub(crate) fn try_read_nowait(file: &std::fs::File, at: u64, dst: &mut [u8]) -> bool {
     use std::ffi::{c_int, c_long, c_ulong, c_void};
     use std::os::fd::AsRawFd;
 
@@ -231,7 +231,7 @@ thread_local! {
 }
 
 /// Reads an arbitrary byte span via 4096-aligned `O_DIRECT` I/O.
-pub fn read_direct_at(file: &std::fs::File, at: u64, dst: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn read_direct_at(file: &std::fs::File, at: u64, dst: &mut [u8]) -> std::io::Result<()> {
     if dst.is_empty() {
         return Ok(());
     }

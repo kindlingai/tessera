@@ -2,7 +2,7 @@
 
 use std::io;
 use tessera_graph::{Bf16, E4M3};
-use tessera_kv::file_at::{FileExt, RangeCache, read_direct_at};
+use tessera_kv::file_at::RangeCache;
 pub use tessera_kv::ple_io::PleShard;
 pub(super) use tessera_kv::ple_io::pad_tail;
 use tessera_mem::ple::{PleRowFormat, decode_fp8_e8m0};
@@ -236,18 +236,6 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig
         stop_at_eos: false,
         row_dim,
         cache_rows: 16,
-    }
-}
-
-/// Reads one span using `O_DIRECT` when attached, else buffered I/O.
-pub(super) fn read_span(m: &super::pool::MultiSpan) -> io::Result<()> {
-    // SAFETY: Caller keeps files alive and buffer slices disjoint.
-    let dst = unsafe { std::slice::from_raw_parts_mut(m.dst, m.bytes) };
-    match m.direct {
-        // SAFETY: Direct file handle outlives `read_multi`.
-        Some(df) => read_direct_at(unsafe { &*df }, m.at, dst),
-        // SAFETY: Buffered file handle outlives `read_multi`.
-        None => unsafe { &*m.file }.read_exact_at(dst, m.at),
     }
 }
 

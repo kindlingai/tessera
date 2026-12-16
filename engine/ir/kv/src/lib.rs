@@ -7,6 +7,7 @@ mod lanes;
 pub mod ple_io;
 mod pool;
 mod prefix;
+pub mod read_pool;
 mod reuse;
 mod spec;
 mod store;
@@ -34,6 +35,8 @@ mod flight_test;
 mod lanes_test;
 #[cfg(test)]
 mod pool_test;
+#[cfg(test)]
+mod read_pool_test;
 #[cfg(test)]
 mod reuse_test;
 #[cfg(test)]

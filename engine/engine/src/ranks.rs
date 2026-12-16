@@ -9,7 +9,7 @@ use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
-mod variants;
+use tessera_engine_forward::variants;
 
 pub use variants::ParkedProfile;
 #[cfg(test)]

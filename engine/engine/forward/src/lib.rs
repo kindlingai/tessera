@@ -12,6 +12,7 @@ mod scorer;
 mod scorer_test;
 #[cfg(test)]
 mod step_graph_test;
+pub mod variants;
 
 pub use lower::Lower;
 pub use model::Model;

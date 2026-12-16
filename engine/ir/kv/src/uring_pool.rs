@@ -23,7 +23,7 @@ unsafe impl Sync for SpanIo {}
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-pub fn try_read_batch(spans: &[SpanIo]) -> io::Result<bool> {
+pub(crate) fn try_read_batch(spans: &[SpanIo]) -> io::Result<bool> {
     linux::try_read_batch(spans)
 }
 
@@ -32,7 +32,7 @@ pub fn try_read_batch(spans: &[SpanIo]) -> io::Result<bool> {
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 )))]
-pub fn try_read_batch(_spans: &[SpanIo]) -> io::Result<bool> {
+pub(crate) fn try_read_batch(_spans: &[SpanIo]) -> io::Result<bool> {
     Ok(false)
 }
 

@@ -2,6 +2,39 @@
 
 use crate::kept::{FIRST_BUCKET, Kept, PROMPT_END};
 use crate::{Error, ExactAdopt, Hooks, SnapTrack};
+use tessera_kv::RunId;
+
+/// Retained exact-tail run with optional boundary checkpoints.
+pub(crate) struct ExactSlot {
+    pub(crate) run: RunId,
+    pub(crate) tail: Vec<u128>,
+    pub(crate) snaps: Vec<(usize, u32)>,
+    pub(crate) kept_at: u64,
+}
+
+/// Longest prefix within `limit` plus `drop` tokens. Tail wins ties.
+pub(crate) fn match_exact(
+    entry: &ExactSlot,
+    prompt: &[u128],
+    limit: usize,
+    drop: usize,
+) -> Option<(usize, Option<u32>)> {
+    let mut best: Option<(usize, Option<u32>)> = None;
+    let len = entry.tail.len().saturating_sub(drop);
+    if len > 0 && len <= limit && prompt.starts_with(&entry.tail) {
+        best = Some((len, None));
+    }
+    for &(p, id) in &entry.snaps {
+        if p <= limit
+            && p + drop <= entry.tail.len()
+            && prompt.starts_with(&entry.tail[..p + drop])
+            && best.is_none_or(|(b, bs)| (p, false) > (b, bs.is_none()))
+        {
+            best = Some((p, Some(id)));
+        }
+    }
+    best
+}
 
 impl ExactAdopt {
     /// Host snapshot IDs of `slot` the adopted answer still reads.
