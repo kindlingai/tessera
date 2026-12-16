@@ -208,12 +208,11 @@ static __device__ __forceinline__ void gi_qt_reduce_store(
     }
 }
 
-static __device__ __forceinline__ void gi_score_tc_body(
-    gi_qt_smem& sm, const void* q, const void* hw, const void* grp,
-    const u32* slots, const u32* positions, float* scores,
-    const u32* page_table, u32 m0, u32 nm, u32 max_groups,
-    u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
-    u32 q_bf16, u32 hw_bf16, u32 g_bf16) {
+template <typename SM, typename LoadQ, typename LoadK, typename ScoreTile>
+static __device__ __forceinline__ void gi_qt_run(
+    SM& sm, const u32* slots, const u32* positions, float* scores, u32 m0, u32 nm, u32 max_groups,
+    u32 ratio, u32 group_topk, u32 tile_groups, LoadQ&& load_q, LoadK&& load_k,
+    ScoreTile&& score_tile) {
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
@@ -222,104 +221,27 @@ static __device__ __forceinline__ void gi_score_tc_body(
             sm, slots, positions, m0, nm, max_groups, ratio, group_topk, tile_groups, tid, r0))
         return;
     u32 lm = r0 + warp;
-
     u32 rg = lane >> 2u;
     u32 t = lane & 3u;
-    u32 col = t << 1u;
-    u32 qr[8][4];
-    float w0 = 0.0f, w8 = 0.0f;
     u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
     if (my_comp >= group_topk && sm.j_begin < my_comp) {
-        u32 m = m0 + lm;
-        u64 qbase = u64(m) * u64(heads) * 128ull;
-        u64 qr0 = qbase + u64(rg) * 128ull;
-        u64 qr8 = qbase + u64(rg + 8u) * 128ull;
-#pragma unroll
-        for (u32 ks = 0u; ks < 8u; ks++) {
-            u32 k0 = ks * 16u + col;
-            u32 k8 = k0 + 8u;
-            qr[ks][0] = gi_load_bf16x2(q, qr0 + k0, q_bf16);
-            qr[ks][1] = gi_load_bf16x2(q, qr8 + k0, q_bf16);
-            qr[ks][2] = gi_load_bf16x2(q, qr0 + k8, q_bf16);
-            qr[ks][3] = gi_load_bf16x2(q, qr8 + k8, q_bf16);
-        }
-        w0 = gi_load_f(hw, u64(m) * u64(heads) + rg, hw_bf16);
-        w8 = gi_load_f(hw, u64(m) * u64(heads) + rg + 8u, hw_bf16);
+        load_q(m0 + lm, rg, t, lane);
     }
-
     u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
-    u32 kcol = ((lane >> 3u) & 1u) * 8u;
     u32 passes = sm.same_slot ? 1u : sm.nr;
     for (u32 pass = 0u; pass < passes; pass++) {
         gi_qt_pass_begin(sm, slots, m0, pass, tid);
         u32 st = 0u;
         u32 j0 = sm.j_begin;
-        if (j0 < sm.j_lim) {
-            gi_qt_load_k(
-                grp, sm.k[0], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0, sm.lim,
-                tid, g_bf16);
-        }
+        if (j0 < sm.j_lim) load_k(0u, j0, tid);
         prim::block_sync();
         for (; j0 < sm.j_lim; j0 += 32u) {
             u32 nst = st ^ 1u;
             bool has_next = (j0 + 32u < sm.j_lim);
-            if (has_next) {
-                gi_qt_load_k(
-                    grp, sm.k[nst], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 32u,
-                    sm.lim, tid, g_bf16);
-            }
+            if (has_next) load_k(nst, j0 + 32u, tid);
             if (gi_qt_active(sm, warp, pass, my_comp, group_topk, j0)) {
-                float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {};
-#pragma unroll
-                for (u32 ks = 0u; ks < 8u; ks++) {
-                    u32 b[4];
-                    attn_ldm_x4(b, &sm.k[st][krow0][ks * 16u + kcol]);
-                    attn_mma<true>(s0, qr[ks], b);
-                    attn_mma<true>(s1, qr[ks], b + 2u);
-                    attn_ldm_x4(b, &sm.k[st][krow0 + 16u][ks * 16u + kcol]);
-                    attn_mma<true>(s2, qr[ks], b);
-                    attn_mma<true>(s3, qr[ks], b + 2u);
-                }
                 float acc[8];
-                gi_relu_pair(acc + 0u, s0, w0, w8);
-                gi_relu_pair(acc + 2u, s1, w0, w8);
-                gi_relu_pair(acc + 4u, s2, w0, w8);
-                gi_relu_pair(acc + 6u, s3, w0, w8);
-                if (heads > 16u) {
-                    u32 m = m0 + lm;
-                    for (u32 h0 = 16u; h0 < heads; h0 += 16u) {
-                        u64 qb = u64(m) * u64(heads) * 128ull + u64(h0) * 128ull;
-                        u64 hr0 = qb + u64(rg) * 128ull;
-                        u64 hr8 = qb + u64(rg + 8u) * 128ull;
-                        float t0[4] = {}, t1[4] = {}, t2[4] = {}, t3[4] = {};
-#pragma unroll
-                        for (u32 ks = 0u; ks < 8u; ks++) {
-                            u32 k0 = ks * 16u + col;
-                            u32 k8 = k0 + 8u;
-                            u32 qh[4];
-                            qh[0] = gi_load_bf16x2(q, hr0 + k0, q_bf16);
-                            qh[1] = gi_load_bf16x2(q, hr8 + k0, q_bf16);
-                            qh[2] = gi_load_bf16x2(q, hr0 + k8, q_bf16);
-                            qh[3] = gi_load_bf16x2(q, hr8 + k8, q_bf16);
-                            u32 b[4];
-                            attn_ldm_x4(b, &sm.k[st][krow0][ks * 16u + kcol]);
-                            attn_mma<true>(t0, qh, b);
-                            attn_mma<true>(t1, qh, b + 2u);
-                            attn_ldm_x4(b, &sm.k[st][krow0 + 16u][ks * 16u + kcol]);
-                            attn_mma<true>(t2, qh, b);
-                            attn_mma<true>(t3, qh, b + 2u);
-                        }
-                        float hw0 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg, hw_bf16);
-                        float hw8 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg + 8u, hw_bf16);
-                        float part[8];
-                        gi_relu_pair(part + 0u, t0, hw0, hw8);
-                        gi_relu_pair(part + 2u, t1, hw0, hw8);
-                        gi_relu_pair(part + 4u, t2, hw0, hw8);
-                        gi_relu_pair(part + 6u, t3, hw0, hw8);
-#pragma unroll
-                        for (u32 u = 0u; u < 8u; u++) acc[u] += part[u];
-                    }
-                }
+                score_tile(st, m0 + lm, rg, t, lane, krow0, acc);
                 gi_qt_reduce_store(
                     acc, scores, u64(lm) * u64(max_groups), j0, sm.j_end, my_comp, rg, t);
             }
@@ -328,6 +250,93 @@ static __device__ __forceinline__ void gi_score_tc_body(
         }
         if (pass + 1u < passes) prim::block_sync();
     }
+}
+
+static __device__ __forceinline__ void gi_score_tc_body(
+    gi_qt_smem& sm, const void* q, const void* hw, const void* grp,
+    const u32* slots, const u32* positions, float* scores,
+    const u32* page_table, u32 m0, u32 nm, u32 max_groups,
+    u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
+    u32 q_bf16, u32 hw_bf16, u32 g_bf16) {
+    u32 qr[8][4];
+    float w0 = 0.0f, w8 = 0.0f;
+    gi_qt_run(
+        sm, slots, positions, scores, m0, nm, max_groups, ratio, group_topk, tile_groups,
+        [&](u32 m, u32 rg, u32 t, u32) {
+            u32 col = t << 1u;
+            u64 qbase = u64(m) * u64(heads) * 128ull;
+            u64 qr0 = qbase + u64(rg) * 128ull;
+            u64 qr8 = qbase + u64(rg + 8u) * 128ull;
+#pragma unroll
+            for (u32 ks = 0u; ks < 8u; ks++) {
+                u32 k0 = ks * 16u + col;
+                u32 k8 = k0 + 8u;
+                qr[ks][0] = gi_load_bf16x2(q, qr0 + k0, q_bf16);
+                qr[ks][1] = gi_load_bf16x2(q, qr8 + k0, q_bf16);
+                qr[ks][2] = gi_load_bf16x2(q, qr0 + k8, q_bf16);
+                qr[ks][3] = gi_load_bf16x2(q, qr8 + k8, q_bf16);
+            }
+            w0 = gi_load_f(hw, u64(m) * u64(heads) + rg, hw_bf16);
+            w8 = gi_load_f(hw, u64(m) * u64(heads) + rg + 8u, hw_bf16);
+        },
+        [&](u32 st, u32 j, u32 tid) {
+            gi_qt_load_k(
+                grp, sm.k[st], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j, sm.lim,
+                tid, g_bf16);
+        },
+        [&](u32 st, u32 m, u32 rg, u32 t, u32 lane, u32 krow0, float acc[8]) {
+            u32 kcol = ((lane >> 3u) & 1u) * 8u;
+            u32 col = t << 1u;
+            float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {};
+#pragma unroll
+            for (u32 ks = 0u; ks < 8u; ks++) {
+                u32 b[4];
+                attn_ldm_x4(b, &sm.k[st][krow0][ks * 16u + kcol]);
+                attn_mma<true>(s0, qr[ks], b);
+                attn_mma<true>(s1, qr[ks], b + 2u);
+                attn_ldm_x4(b, &sm.k[st][krow0 + 16u][ks * 16u + kcol]);
+                attn_mma<true>(s2, qr[ks], b);
+                attn_mma<true>(s3, qr[ks], b + 2u);
+            }
+            gi_relu_pair(acc + 0u, s0, w0, w8);
+            gi_relu_pair(acc + 2u, s1, w0, w8);
+            gi_relu_pair(acc + 4u, s2, w0, w8);
+            gi_relu_pair(acc + 6u, s3, w0, w8);
+            if (heads > 16u) {
+                for (u32 h0 = 16u; h0 < heads; h0 += 16u) {
+                    u64 qb = u64(m) * u64(heads) * 128ull + u64(h0) * 128ull;
+                    u64 hr0 = qb + u64(rg) * 128ull;
+                    u64 hr8 = qb + u64(rg + 8u) * 128ull;
+                    float t0[4] = {}, t1[4] = {}, t2[4] = {}, t3[4] = {};
+#pragma unroll
+                    for (u32 ks = 0u; ks < 8u; ks++) {
+                        u32 k0 = ks * 16u + col;
+                        u32 k8 = k0 + 8u;
+                        u32 qh[4];
+                        qh[0] = gi_load_bf16x2(q, hr0 + k0, q_bf16);
+                        qh[1] = gi_load_bf16x2(q, hr8 + k0, q_bf16);
+                        qh[2] = gi_load_bf16x2(q, hr0 + k8, q_bf16);
+                        qh[3] = gi_load_bf16x2(q, hr8 + k8, q_bf16);
+                        u32 b[4];
+                        attn_ldm_x4(b, &sm.k[st][krow0][ks * 16u + kcol]);
+                        attn_mma<true>(t0, qh, b);
+                        attn_mma<true>(t1, qh, b + 2u);
+                        attn_ldm_x4(b, &sm.k[st][krow0 + 16u][ks * 16u + kcol]);
+                        attn_mma<true>(t2, qh, b);
+                        attn_mma<true>(t3, qh, b + 2u);
+                    }
+                    float hw0 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg, hw_bf16);
+                    float hw8 = gi_load_f(hw, u64(m) * u64(heads) + h0 + rg + 8u, hw_bf16);
+                    float part[8];
+                    gi_relu_pair(part + 0u, t0, hw0, hw8);
+                    gi_relu_pair(part + 2u, t1, hw0, hw8);
+                    gi_relu_pair(part + 4u, t2, hw0, hw8);
+                    gi_relu_pair(part + 6u, t3, hw0, hw8);
+#pragma unroll
+                    for (u32 u = 0u; u < 8u; u++) acc[u] += part[u];
+                }
+            }
+        });
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -387,78 +396,45 @@ static __device__ __forceinline__ void gi_score_mx8_body(
     const u32* page_table, u32 m0, u32 nm, u32 max_groups,
     u32 ratio, u32 heads, u32 group_topk, u32 tile_groups, u32 ctx_param, u32 page_shift,
     u32 q_bf16, u32 hw_bf16) {
-    u32 tid = threadIdx.x;
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-    u32 r0 = 0u;
-    if (!gi_qt_init(
-            sm, slots, positions, m0, nm, max_groups, ratio, group_topk, tile_groups, tid, r0))
-        return;
-    u32 lm = r0 + warp;
-    u32 rg = lane >> 2u;
-    u32 t = lane & 3u;
     u32 qr[2][4][4];
     u32 qsc[2][4];
     float w0[2] = {}, w8[2] = {};
-    u32 my_comp = (warp < sm.nr) ? sm.my_comp[warp] : 0u;
-    if (my_comp >= group_topk && sm.j_begin < my_comp) {
-        u32 m = m0 + lm;
-        gi_load_q_mx8(
-            q, hw, m, heads, 0u, rg, t, lane, q_bf16, hw_bf16, qr[0], qsc[0], w0[0], w8[0]);
-        if (heads >= 32u) {
+    gi_qt_run(
+        sm, slots, positions, scores, m0, nm, max_groups, ratio, group_topk, tile_groups,
+        [&](u32 m, u32 rg, u32 t, u32 lane) {
             gi_load_q_mx8(
-                q, hw, m, heads, 16u, rg, t, lane, q_bf16, hw_bf16, qr[1], qsc[1], w0[1], w8[1]);
-        }
-    }
-    u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u);
-    u32 k_ch_bit = (lane >> 3u) & 1u;
-    u32 l_row7 = lane & 7u;
-    u32 passes = sm.same_slot ? 1u : sm.nr;
-    for (u32 pass = 0u; pass < passes; pass++) {
-        gi_qt_pass_begin(sm, slots, m0, pass, tid);
-        u32 st = 0u;
-        u32 j0 = sm.j_begin;
-        if (j0 < sm.j_lim) {
+                q, hw, m, heads, 0u, rg, t, lane, q_bf16, hw_bf16, qr[0], qsc[0], w0[0], w8[0]);
+            if (heads >= 32u) {
+                gi_load_q_mx8(
+                    q, hw, m, heads, 16u, rg, t, lane, q_bf16, hw_bf16, qr[1], qsc[1], w0[1],
+                    w8[1]);
+            }
+        },
+        [&](u32 st, u32 j, u32 tid) {
             gi_qt_load_k_fp8(
-                grp, sm.k[0], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0, sm.lim,
+                grp, sm.k[st], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j, sm.lim,
                 tid);
-        }
-        prim::block_sync();
-        for (; j0 < sm.j_lim; j0 += 32u) {
-            u32 nst = st ^ 1u;
-            bool has_next = (j0 + 32u < sm.j_lim);
-            if (has_next) {
-                gi_qt_load_k_fp8(
-                    grp, sm.k[nst], sm.cur_slot, ratio, ctx_param, page_shift, page_table, j0 + 32u,
-                    sm.lim, tid);
-            }
-            if (gi_qt_active(sm, warp, pass, my_comp, group_topk, j0)) {
-                float acc[8];
+        },
+        [&](u32 st, u32 m, u32 rg, u32 t, u32 lane, u32 krow0, float acc[8]) {
+            u32 k_ch_bit = (lane >> 3u) & 1u;
+            u32 l_row7 = lane & 7u;
+            gi_mma_mx8_16h(
+                sm.k[st], qr[0], qsc[0], w0[0], w8[0], krow0, k_ch_bit, l_row7, acc, true);
+            if (heads >= 32u) {
                 gi_mma_mx8_16h(
-                    sm.k[st], qr[0], qsc[0], w0[0], w8[0], krow0, k_ch_bit, l_row7, acc, true);
-                if (heads >= 32u) {
-                    gi_mma_mx8_16h(
-                        sm.k[st], qr[1], qsc[1], w0[1], w8[1], krow0, k_ch_bit, l_row7, acc, false);
-                }
-                if (heads > 32u) {
-                    u32 m = m0 + lm;
-                    for (u32 h0 = 32u; h0 < heads; h0 += 16u) {
-                        u32 qh[4][4], hsc[4];
-                        float hw0, hw8;
-                        gi_load_q_mx8(
-                            q, hw, m, heads, h0, rg, t, lane, q_bf16, hw_bf16, qh, hsc, hw0, hw8);
-                        gi_mma_mx8_16h(
-                            sm.k[st], qh, hsc, hw0, hw8, krow0, k_ch_bit, l_row7, acc, false);
-                    }
-                }
-                gi_qt_reduce_store(
-                    acc, scores, u64(lm) * u64(max_groups), j0, sm.j_end, my_comp, rg, t);
+                    sm.k[st], qr[1], qsc[1], w0[1], w8[1], krow0, k_ch_bit, l_row7, acc, false);
             }
-            if (has_next) prim::block_sync();
-            st = nst;
-        }
-        if (pass + 1u < passes) prim::block_sync();
-    }
+            if (heads > 32u) {
+                for (u32 h0 = 32u; h0 < heads; h0 += 16u) {
+                    u32 qh[4][4], hsc[4];
+                    float hw0, hw8;
+                    gi_load_q_mx8(
+                        q, hw, m, heads, h0, rg, t, lane, q_bf16, hw_bf16, qh, hsc, hw0, hw8);
+                    gi_mma_mx8_16h(
+                        sm.k[st], qh, hsc, hw0, hw8, krow0, k_ch_bit, l_row7, acc, false);
+                }
+            }
+        });
 }
 #endif
 
