@@ -797,12 +797,16 @@ pub(crate) fn kv_accepts(a: &Attn, input: usize, form: &dyn Stored) -> bool {
 
 /// The kernel name of a way.
 pub(crate) fn way_name(bk: u32, held: bool) -> &'static str {
-    match (bk, held) {
-        (16, false) => "flash",
-        (16, true) => "flash_held",
-        (_, false) => "flash_k32",
-        (_, true) => "flash_k32_held",
-    }
+    way_pick(
+        bk,
+        held,
+        ["flash", "flash_held", "flash_k32", "flash_k32_held"],
+    )
+}
+
+/// Names are ordered k16, k16 held, k32, k32 held.
+pub(crate) fn way_pick(bk: u32, held: bool, names: [&'static str; 4]) -> &'static str {
+    names[2 * usize::from(bk != 16) + usize::from(held)]
 }
 
 impl Flash {

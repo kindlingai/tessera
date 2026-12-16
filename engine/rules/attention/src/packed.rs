@@ -3,6 +3,7 @@
 use crate::flash::{
     BQ, CW, THREADS, WAYS, check_width, chunk, flash_body, flash_body_inline, flash_needs,
     form_suffix, head_at, head_at_inline, kv_accepts, padded, stream, stream_inline, way_name,
+    way_pick,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -83,7 +84,11 @@ fn flash_packed<const CAUSAL: bool>(
 /// Tiled attention over packed variable-length rows.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = packed_name(self.1, self.2),
+    name = way_pick(
+        self.1,
+        self.2,
+        ["flash_packed", "flash_packed_held", "flash_packed_k32", "flash_packed_k32_held"],
+    ),
     order = Order::PerConfig,
     sizes = self.0.sizes(),
     work = self.0.heads * self.0.queries * self.0.seen() * self.0.width,
@@ -95,15 +100,6 @@ fn flash_packed<const CAUSAL: bool>(
     load = packed_load,
 )]
 pub(crate) struct FlashPacked(pub Attn, pub u32, pub bool);
-
-fn packed_name(bk: u32, held: bool) -> &'static str {
-    match (bk, held) {
-        (16, false) => "flash_packed",
-        (16, true) => "flash_packed_held",
-        (_, false) => "flash_packed_k32",
-        (_, true) => "flash_packed_k32_held",
-    }
-}
 
 impl FlashPacked {
     fn tree(&self) -> Body {
