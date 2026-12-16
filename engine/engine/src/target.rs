@@ -730,7 +730,7 @@ impl Hooks for Engine {
         };
         if let Some(pages) = kept.pages(slot) {
             let pairs = d.spill_pairs(pages, history);
-            let _ = self.disk_exec(DiskMsg::Save(pairs), lead);
+            let _ = self.disk_exec(tessera_kv::DiskMsg::Save(pairs), lead);
         }
     }
 
