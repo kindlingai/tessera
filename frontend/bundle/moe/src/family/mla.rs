@@ -185,7 +185,7 @@ impl Hf {
         self.rope_theta.or(nested)
     }
 
-    /// Refuses rotary scaling, which the graph does not apply.
+    /// Refuses rope scaling the graph cannot apply.
     fn check_rope(&self) -> Result<(), serde_json::Error> {
         let nested = self.rope_parameters.as_ref();
         let mut kinds = vec![nested.and_then(|r| r.rope_type.as_deref())];
