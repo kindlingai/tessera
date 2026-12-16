@@ -43,6 +43,55 @@ super::entry!(Entry {
     open,
 });
 
+/// A drafter shipped inside the target checkpoint.
+struct BuiltIn {
+    name: &'static str,
+    /// Whether the target checkpoint holds this drafter.
+    found: fn(&Options) -> Result<bool, String>,
+    /// Serves the target with this drafter at the `--mtp` depth.
+    open: fn(&Load, Settings, usize) -> Result<(), String>,
+}
+
+crate::gather! {
+    /// Every built-in drafter linked into this server.
+    #[gather]
+    static BUILT_IN: scattered_collect::ScatteredSlice<BuiltIn>;
+}
+
+crate::scatter! {
+    #[scatter(BUILT_IN)]
+    static HY4_DFLY: BuiltIn = BuiltIn {
+        name: "hy4 dfly",
+        found: |o| {
+            tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
+                .map_err(|e| e.to_string())
+        },
+        open: open_hy4_dfly,
+    };
+}
+
+/// The target's built-in drafter. None means native MTP.
+fn built_in(o: &Options) -> Result<Option<&'static BuiltIn>, String> {
+    let mut found: Vec<&'static BuiltIn> = Vec::new();
+    for b in BUILT_IN.iter() {
+        if (b.found)(o)? {
+            found.push(b);
+        }
+    }
+    match found.as_slice() {
+        [] => Ok(None),
+        [b] => Ok(Some(*b)),
+        many => {
+            let names: Vec<&str> = many.iter().map(|b| b.name).collect();
+            Err(format!(
+                "{} holds several built-in drafters: {}",
+                o.model.display(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
 pub(super) fn draft_recipe(
     (o, s): (&Options, &Settings),
     pins: Pins,
@@ -150,6 +199,9 @@ impl_spec_run!(DflySpeculate<'_>, MtpSpeculate<'_>, DualSpeculate<'_>);
 impl_spec_batch!(BatchMtp<'_>, BatchDfly<'_>);
 
 fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), String> {
+    if mtp_auto(load) {
+        return Err("--mtp auto needs a native MTP layer. Give a depth for DFly.".into());
+    }
     let o = load.options;
     let b = begin(load, &settings, (o.slots > 1, false))?;
     let (target_links, draft_links) = split_links(b.links);
@@ -482,13 +534,8 @@ fn mtp_depth(load: &Load) -> usize {
 
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
-    if tessera_bundle::hy4_dfly::is_dfly(&o.model, &o.config, o.manifest())
-        .map_err(|e| e.to_string())?
-    {
-        if mtp_auto(load) {
-            return Err("--mtp auto needs a native MTP layer. Give a depth for DFly.".into());
-        }
-        return open_hy4_dfly(load, settings, depth);
+    if let Some(b) = built_in(o)? {
+        return (b.open)(load, settings, depth);
     }
     let b = begin(load, &settings, (false, false))?;
     let (target_links, draft_links) = split_links(b.links);
