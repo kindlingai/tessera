@@ -1,5 +1,8 @@
 //! Kept-row layouts: where a slot's row at a position lives.
 
+#[doc(hidden)]
+pub use tessera_registry_core::scatter;
+
 use crate::inline;
 use crate::ir::{BinOp, Body, Expr, Intrinsic, Param, Ty};
 use std::fmt;
@@ -51,7 +54,7 @@ tessera_registry_core::gather! {
 macro_rules! layout {
     ($layout:expr) => {
         const _: () = {
-            tessera_registry_core::scatter! {
+            $crate::kept::scatter! {
                 #[scatter($crate::kept::LAYOUTS)]
                 static LAYOUT: &'static dyn $crate::kept::Layout = &$layout;
             }
