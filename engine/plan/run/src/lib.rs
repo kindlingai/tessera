@@ -280,7 +280,7 @@ tessera_lower::rule::scatter! {
 
 struct Pin<D: GpuDevice>(&'static D);
 
-/// A pinned `(host, device)` pair as comm holds it.
+/// Converts a pinned `(host, device)` address pair for comm.
 fn pinned(
     got: Result<(u64, u64), tessera_gpukit::Error>,
 ) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {

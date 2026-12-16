@@ -163,7 +163,7 @@ fn host_buf(zone: u32, bytes: usize, _: Holds) -> Result<Buffer, Error> {
     Ok(Buffer::new(zone, Host::new(bytes)))
 }
 
-/// Host buffers inside `base`'s budget, past the bytes it holds.
+/// Host buffers inside the budget left after `base`'s held bytes.
 fn budgeted(base: &Base) -> impl FnMut(u32, usize, Holds) -> Result<Buffer, Error> + use<> {
     let budget = base.budget();
     let mut used = base

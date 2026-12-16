@@ -382,12 +382,19 @@ impl Held {
         if self.all[at].bytes() != need {
             return Ok(false);
         }
-        self.debug_unshared(weight, at);
         self.all[at].backing_mut().upload(0, bytes)?;
-        let slot_bytes = self.var_slot_bytes(weight, at, slot);
-        self.kept_spans.insert((at, 0), need);
-        self.var_weights.insert((weight, None, slot_bytes), need);
+        self.note_var(weight, slot, need);
         Ok(true)
+    }
+
+    /// Records `weight`'s dedicated buffer for `slot` at `alloc` bytes.
+    fn note_var(&mut self, weight: u32, slot: Slot, alloc: usize) -> usize {
+        let at = self.bound[slot.buffer as usize];
+        self.debug_unshared(weight, at);
+        let slot_bytes = self.var_slot_bytes(weight, at, slot);
+        self.kept_spans.insert((at, 0), alloc);
+        self.var_weights.insert((weight, None, slot_bytes), alloc);
+        at
     }
 
     /// Replaces a dedicated variable-size weight buffer with exact `bytes`.
@@ -399,13 +406,8 @@ impl Held {
         bytes: &[u8],
     ) -> Result<Buffer, Error> {
         buf.backing_mut().upload(0, bytes)?;
-        let at = self.bound[slot.buffer as usize];
-        self.debug_unshared(weight, at);
-        let slot_bytes = self.var_slot_bytes(weight, at, slot);
-        let alloc = buf.bytes();
+        let at = self.note_var(weight, slot, buf.bytes());
         let old = std::mem::replace(&mut self.all[at], buf);
-        self.kept_spans.insert((at, 0), alloc);
-        self.var_weights.insert((weight, None, slot_bytes), alloc);
         self.generation = self.generation.wrapping_add(1);
         Ok(old)
     }
