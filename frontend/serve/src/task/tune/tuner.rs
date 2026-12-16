@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -356,6 +356,7 @@ struct DraftTune {
     layers: Value,
     recipe: Mutex<Recipe>,
     block: usize,
+    draft_k: AtomicUsize,
     /// False while the drafter inherits the target's spec.
     custom: AtomicBool,
     /// Set by MTP: the drafter can inherit the target.
@@ -389,6 +390,8 @@ pub(crate) struct Tuner {
     world_size: usize,
     /// Answers the engine runs at once.
     slots: usize,
+    /// Cross-rank sum transport flag (`--sums`), if given.
+    sums: Option<String>,
     /// Reload mode for `/tune/apply`.
     mode: ReloadMode,
     /// Recent explains, oldest first. A matching apply skips lowering.
@@ -430,6 +433,7 @@ impl Tuner {
             ranked: false,
             world_size: 1,
             slots: 1,
+            sums: None,
             mode: ReloadMode::Full,
             explained: Mutex::new(VecDeque::new()),
         }
@@ -444,6 +448,7 @@ impl Tuner {
             layers,
             recipe: Mutex::new(recipe.clone()),
             block,
+            draft_k: AtomicUsize::new(block),
             custom: AtomicBool::new(true),
             inherits: AtomicBool::new(false),
         });
@@ -455,6 +460,13 @@ impl Tuner {
         if let Some(d) = &self.draft {
             d.custom.store(custom, Ordering::Relaxed);
             d.inherits.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets effective draft token cap for `/tune/schema`.
+    pub(crate) fn set_draft_k(&self, k: usize) {
+        if let Some(d) = &self.draft {
+            d.draft_k.store(k, Ordering::Relaxed);
         }
     }
 
@@ -485,6 +497,12 @@ impl Tuner {
     /// The same tuner, measuring up to `slots` answers at once.
     pub(crate) fn slots(mut self, slots: usize) -> Self {
         self.slots = slots;
+        self
+    }
+
+    /// Records the `--sums` transport flag for `/tune/schema`.
+    pub(crate) fn sums(mut self, sums: Option<&str>) -> Self {
+        self.sums = sums.map(str::to_string);
         self
     }
 
@@ -696,6 +714,9 @@ impl Tune for Tuner {
         out["explain_spots"] = json!(true);
         out["explain_phase"] = json!(true);
         out["apply_force"] = json!(true);
+        if let Some(sums) = &self.sums {
+            out["sums"] = json!(sums);
+        }
         out["reload_mode"] = json!(match self.mode {
             ReloadMode::Full => "full",
             ReloadMode::SpecFull => "spec_full",
@@ -709,6 +730,7 @@ impl Tune for Tuner {
                 "weights": schema_weights(dp.graph(), &dpins),
                 "layers": d.layers,
                 "block": d.block,
+                "draft_k": d.draft_k.load(Ordering::Relaxed),
             });
         }
         out
