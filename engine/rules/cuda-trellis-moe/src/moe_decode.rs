@@ -674,6 +674,16 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
         pre_min,
     })
 }
+/// True when `picked_trellis_decode` takes `rows` with `total_rows` routed.
+pub fn decode_takes(tree: &Tree, rows: usize, total_rows: usize, experts: usize) -> bool {
+    let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    let max_rpe = tune.max_rows_per_expert();
+    let rpe_cap = (rows > 8 && max_rpe > 0).then(|| experts.saturating_mul(max_rpe));
+    rows > 0
+        && rows <= tune.max_rows()
+        && total_rows < prefill_min_rows(tree, rows, experts)
+        && !rpe_cap.is_some_and(|cap| total_rows >= cap)
+}
 /// Fuses decode rotated trellis MoE stages through Mix.
 fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let Some(m) = match_moe_chain(tree, at) else {
@@ -682,12 +692,7 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tgt = crate::plan_target(tree, m.rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
-    let max_rpe = tune.max_rows_per_expert();
-    let rpe_cap = (m.rows > 8 && max_rpe > 0).then(|| ex.saturating_mul(max_rpe));
-    if m.rows > tune.max_rows()
-        || m.total_rows >= m.pre_min
-        || rpe_cap.is_some_and(|cap| m.total_rows >= cap)
-    {
+    if !decode_takes(tree, m.rows, m.total_rows, ex) {
         return None;
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
