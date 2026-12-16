@@ -20,7 +20,6 @@ mod marks;
 #[cfg(test)]
 mod marks_test;
 mod runtime;
-mod score;
 mod warm;
 
 pub use live::LiveId;

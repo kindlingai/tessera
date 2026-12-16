@@ -488,7 +488,7 @@ pub(crate) trait PromptLpHost<'a, D: SlotDraft<'a>> {
         r: &mut Round<'a, D>,
         seq: Prefill<D::Pre>,
         at: (usize, usize),
-        last_logits: &mut [f32],
+        logits: &mut [f32],
         taps: Option<TapsBuf>,
     ) -> Res<()>;
 }
@@ -533,11 +533,12 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
     let need_taps = H::need_taps(&seq.request);
     let picks = plan.picks();
     let (mut logits, taps) = if picks.is_empty() {
-        let taps = if need_taps {
-            Some(r.core.target.step_taps_only(&rows)?)
-        } else {
-            r.core.target.fill_local(&rows)?;
-            None
+        let taps = match need_taps {
+            true => Some(r.core.target.step_taps_only(&rows)?),
+            false => {
+                r.core.target.fill_local(&rows)?;
+                None
+            }
         };
         (Vec::new(), taps)
     } else {
@@ -566,8 +567,11 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
         seq.sink = None;
     }
     if (!ok && r.core.target.rank().is_none()) || (plan.is_last && !plan.need_gen) {
-        let reason = if ok { Reason::Length } else { Reason::Stop };
-        send_done(Some(reason), !ok, &mut seq.sink);
+        send_done(
+            Some(if ok { Reason::Length } else { Reason::Stop }),
+            !ok,
+            &mut seq.sink,
+        );
         H::retire(r, seq, pos0 + len);
         return Ok(len);
     }
@@ -622,11 +626,11 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         r: &mut Round<'a, D>,
         seq: Prefill<D::Pre>,
         (pos0, len): (usize, usize),
-        last_logits: &mut [f32],
+        logits: &mut [f32],
         taps: Option<TapsBuf>,
     ) -> Res<()> {
         let mut sampler = D::sampler(r, &seq.request);
-        let (anchor, lp) = sampler.draw_lp(last_logits, None, &[], seq.request.logprobs);
+        let (anchor, lp) = sampler.draw_lp(logits, None, &[], seq.request.logprobs);
         let mut host = None;
         if let Some((act, pre)) = r.accept(seq, sampler, (anchor, lp)) {
             let taps = taps.expect("taps requested");
