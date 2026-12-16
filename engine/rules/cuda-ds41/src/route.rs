@@ -31,16 +31,17 @@ const F_VLM_BF16: u32 = 1 << 13;
 
 tessera_device::device_module!(ds41_route_mod = Cuda("ds41_route.cu", ROUTE_SRC));
 
-fn rt_source(width: usize) -> Source {
+fn rt_source(width: usize, wide: bool) -> Source {
     let text = ds41_route_mod();
-    let entry = if width <= 128 {
-        "tessera_ds41_route_128"
-    } else if width <= 256 {
-        "tessera_ds41_route_256"
-    } else if width <= 384 {
-        "tessera_ds41_route_384"
-    } else {
-        "tessera_ds41_route_512"
+    let entry = match (wide, width) {
+        (true, ..=128) => "tessera_ds41_route_w128",
+        (true, 129..=256) => "tessera_ds41_route_w256",
+        (true, 257..=384) => "tessera_ds41_route_w384",
+        (true, _) => "tessera_ds41_route_w512",
+        (false, ..=128) => "tessera_ds41_route_128",
+        (false, 129..=256) => "tessera_ds41_route_256",
+        (false, 257..=384) => "tessera_ds41_route_384",
+        (false, _) => "tessera_ds41_route_512",
     };
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
@@ -64,9 +65,9 @@ fn is_bf16(tree: &Tree, t: T) -> Option<bool> {
     work = self.rows.most() * self.width * self.k,
     accepts = rt_accepts,
     emits = rt_emits,
-    needs = needs(Backend::Cuda, 0, self.threads()),
+    needs = needs(Backend::Cuda, self.smem(), self.threads()),
     order = Order::PerConfig,
-    source = rt_source(self.width),
+    source = rt_source(self.width, self.wide()),
     launches = rt_launches,
     load = rt_load,
     load_key = load_key((self.rows, self.width, self.k, self.flags)),
@@ -84,12 +85,37 @@ struct Ds41Route {
 }
 
 impl Ds41Route {
+    fn wide(&self) -> bool {
+        self.rows.most() <= 32 && self.width > 32
+    }
+
     fn rows_per_cta(&self) -> usize {
         if self.rows.most() <= 32 { 1 } else { 4 }
     }
 
+    fn warps(&self) -> usize {
+        if self.wide() {
+            match self.width {
+                ..=128 => 4,
+                129..=256 => 8,
+                257..=384 => 12,
+                _ => 16,
+            }
+        } else {
+            self.rows_per_cta()
+        }
+    }
+
+    fn smem(&self) -> usize {
+        if self.wide() {
+            self.warps() * 32 * 12
+        } else {
+            0
+        }
+    }
+
     fn threads(&self) -> usize {
-        self.rows_per_cta() * 32
+        self.warps() * 32
     }
 
     fn has(&self, mask: u32) -> bool {
@@ -154,13 +180,24 @@ fn rt_load(k: &Ds41Route, _: usize) -> Option<Load> {
         reads.push((rows * b(F_MK_BF16)) as f64);
     }
     let id_b = if k.has(F_WRITE_IDS) { 4 } else { 0 };
+    let threads = if k.wide() {
+        rows * k.threads()
+    } else {
+        rows * 32
+    };
+    let trips = if k.wide() {
+        (k.k + 1) as f64
+    } else {
+        (k.width.div_ceil(32) + k.k) as f64
+    };
     Some(Load {
-        threads: rows * 32,
+        threads,
         group: k.threads(),
-        trips: (k.width.div_ceil(32) + k.k) as f64,
+        trips,
         reads,
         written: (rows * k.k * (b(F_OUT_BF16) + id_b)) as f64,
         flight: 256.0,
+        group_bytes: k.smem() as f64,
         ..Load::default()
     })
 }

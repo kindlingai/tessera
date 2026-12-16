@@ -286,8 +286,12 @@ pub fn largest_full_weight(
     };
     let full_w = |l: &tessera_lower::Loaded| -> u64 {
         let slot = l.bytes() as u64;
-        if l.part.is_some_and(|p| p > 0) {
+        if l.part.is_some() {
             return slot.saturating_mul(ranks as u64);
+        }
+        if l.slot.form.block() > 1 || l.slot.form.narrow() {
+            // Packed and narrow weights stream without F32 decode.
+            return slot;
         }
         let Some(w) = graph.weights.get(l.weight as usize) else {
             return peak(l.slot.len as u64, slot);
@@ -446,9 +450,13 @@ pub fn stage_fits(
                 .saturating_sub(unheld_reserve);
             cap = cap.min(live);
         }
-        let projected = base_bytes
-            .saturating_add(need_extra)
-            .saturating_add(largest);
+        let load_pk = base_bytes.saturating_add(net_extra).saturating_add(largest);
+        let run_pk = base_bytes.saturating_add(need_extra);
+        let projected = if runner.held().weights_loaded() {
+            run_pk
+        } else {
+            load_pk.max(run_pk)
+        };
         return (projected <= cap).then_some(if live_check {
             projected.saturating_add(unheld_reserve)
         } else {

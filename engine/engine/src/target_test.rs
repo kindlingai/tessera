@@ -274,12 +274,15 @@ fn warm_suffix_verify() {
 fn warm_deep_contexts() {
     let (g, _) = crate::testing::toy_decoder(2, 65536, 0);
     let e = Engine::open(g, 65536, &Recipe::default(), &tessera_run::testing::host()).unwrap();
-    // Prefills and decodes expand. Small tails and deep contexts stay.
+    // Prefills, tail splits, and decodes expand, others stay shallow.
     for (rows, prefill, ctx, want) in [
         (8192, true, 8192, vec![8192, 16384, 32768, 65536]),
-        (1024, true, 1024, vec![1024, 8192, 32768, 65536]),
+        (1024, true, 1024, vec![1024, 4096, 8192, 16384, 32768, 65536]),
+        (64, true, 64, vec![64, 4096, 8192, 16384, 32768, 65536]),
+        (64, true, 8192, vec![8192]),
         (512, true, 512, vec![512]),
-        (1, false, 1, vec![1, 8192, 32768, 65536]),
+        (1, false, 1, vec![1, 4096, 8192, 16384, 32768, 65536]),
+        (4, false, 1, vec![1, 8192, 32768, 65536]),
         (1, false, 8192, vec![8192]),
     ] {
         assert_eq!(e.warm_contexts(rows, prefill, ctx), want);

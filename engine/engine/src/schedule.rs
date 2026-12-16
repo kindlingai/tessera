@@ -358,7 +358,7 @@ impl Engine {
                 push(&solo, &solo_picks, wants, false);
                 push(&solo, &solo_picks, logits_wants, false);
             }
-            if self.taps.is_some() && rows > 1 {
+            if self.taps.is_some() {
                 let peek = self.stateful;
                 if peek {
                     push(&sample, &picks, wants, true);
@@ -366,8 +366,8 @@ impl Engine {
                 }
                 let per_slot = self.warm_per_slot();
                 let mut segs = 1usize;
-                while segs < self.slots {
-                    if rows > segs && rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
+                while rows > segs && segs < self.slots {
+                    if rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
                         let (seg_rows, seg_picks) =
                             crate::probe::sample_at(rows, false, segs, self.context, context);
                         push(&seg_rows, &seg_picks, wants, peek);

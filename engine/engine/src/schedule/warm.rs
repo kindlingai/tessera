@@ -39,21 +39,27 @@ impl Engine {
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
+        const DEEP: &[usize] = &[
+            4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
+        ];
         let mut out = vec![context];
         let yoco_b = self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail);
+        let tail_b = rows == tessera_engine_hooks::EXACT_TAIL_SPLIT;
         let expand = if prefill {
-            (rows >= 1024 && context <= rows) || yoco_b
+            (rows >= 1024 || yoco_b || tail_b) && context <= rows
         } else {
             context <= 2048
         };
         if expand {
-            let first = if prefill {
-                rows.saturating_mul(2).max(8192)
-            } else {
-                8192
+            let list: &[usize] = match (prefill, rows >= 4096 || yoco_b || tail_b, rows == 1) {
+                (true, true, _) | (false, _, true) => DEEP,
+                (true, false, _) => &DEEP[..7],
+                (false, _, false) => &[8192, 32768, 65536],
             };
-            for deep in [first, 32768, 65536] {
-                if deep <= self.context && deep > context && !out.contains(&deep) {
+            let cur =
+                context.max(tessera_engine_hooks::context_bucket(context, self.context) as usize);
+            for &deep in list {
+                if deep <= self.context && deep > cur && !out.contains(&deep) {
                     out.push(deep);
                 }
             }

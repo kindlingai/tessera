@@ -78,15 +78,19 @@ fn warm_rows_buckets() {
     );
     assert_eq!(warm_prefill_rows(1), Vec::<usize>::new());
     assert_eq!(warm_prefill_rows(4), vec![4]);
-    assert_eq!(warm_prefill_rows(64), vec![64, 48, 32]);
+    assert_eq!(warm_prefill_rows(64), vec![64, 56, 48, 40, 32, 24, 16]);
     assert_eq!(
         warm_prefill_rows(2048),
-        vec![2048, 1536, 1024, 768, 512, 256, 128, 64, 48, 32]
+        vec![
+            2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224, 192, 160, 128, 96, 64, 56, 48, 40,
+            32, 24, 16,
+        ]
     );
     assert_eq!(
         warm_prefill_rows(16384),
         vec![
-            16384, 12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256, 128, 64, 48, 32
+            16384, 12288, 8192, 6144, 4096, 3072, 2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224,
+            192, 160, 128, 96, 64, 56, 48, 40, 32, 24, 16,
         ]
     );
     assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);

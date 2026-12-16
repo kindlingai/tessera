@@ -209,7 +209,8 @@ pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
     }
     let mut rows = vec![chunk];
     for r in [
-        12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256, 128, 64, 48, 32,
+        12288, 8192, 6144, 4096, 3072, 2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224, 192, 160,
+        128, 96, 64, 56, 48, 40, 32, 24, 16,
     ] {
         if r < chunk && !rows.contains(&r) {
             rows.push(r);
@@ -217,7 +218,6 @@ pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
     }
     rows
 }
-
 /// Distinct decode row buckets to warm at boot.
 #[cfg(test)]
 pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {

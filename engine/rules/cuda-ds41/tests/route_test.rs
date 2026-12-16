@@ -165,9 +165,12 @@ fn route_parity() {
     .platform();
     let mut rng = Noise(0x524F_5554);
     for (e, k, vl, norm, temp, bf16, rows) in [
-        (384usize, 6usize, true, true, 1.0f32, false, 3usize),
+        (384usize, 6usize, true, true, 1.0f32, false, 1usize),
+        (384, 6, true, true, 1.0, false, 3),
         (384, 6, true, true, 1.0, true, 3),
+        (384, 6, true, true, 1.0, false, 32),
         (384, 6, true, true, 1.0, false, 40),
+        (300, 6, true, true, 1.0, false, 4),
         (128, 3, false, true, 1.0, false, 5),
         (384, 6, true, false, 0.7, false, 4),
     ] {
@@ -177,7 +180,15 @@ fn route_parity() {
         assert_eq!(plan.steps.len(), 1);
         let mut rv = fill(&mut rng, rows * e, 6.0, -2.0, bf16);
         rv[0] = -40.0;
-        let bt = Tensor::f32(vec![e], fill(&mut rng, e, 0.5, 0.0, bf16));
+        let bt_v = if rows == 32 {
+            vec![0.25; e]
+        } else {
+            fill(&mut rng, e, 0.5, 0.0, bf16)
+        };
+        if rows == 32 {
+            rv[..e].fill(1.0);
+        }
+        let bt = Tensor::f32(vec![e], bt_v);
         let mut ins = vec![Tensor::f32(vec![rows, e], rv), bt];
         if vl {
             let mk: Vec<f32> = (0..rows).map(|r| (1 - (r & 1)) as f32).collect();
