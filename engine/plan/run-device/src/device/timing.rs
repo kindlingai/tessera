@@ -487,10 +487,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.ctx.platform().integrated {
             return None;
         }
-        let (graphs, steps) = crate::cache::unified_budget(excess);
-        self.plans.set_budget(usize::MAX, steps);
-        self.graphs.set_budget(graphs, steps);
-        Some(steps)
+        let (graphs, graph_steps, plan_steps) = crate::cache::unified_budget(excess);
+        self.plans.set_budget(usize::MAX, plan_steps);
+        self.graphs.set_budget(graphs, graph_steps);
+        Some(plan_steps)
     }
 
     /// True when unified headroom is low with reclaimable caches.

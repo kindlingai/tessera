@@ -25,6 +25,8 @@ pub(crate) const LARGE_MEM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub(crate) const MAX_PREPARED_STEPS: usize = (512 * 1024 * 1024) / 2048;
 /// Tighter prepared-plan budget on unified-memory devices (~256 MiB).
 pub(crate) const UNIFIED_PREPARED_STEPS: usize = (256 * 1024 * 1024) / 2048;
+/// Upper unified-memory plan step budget when headroom permits.
+pub(crate) const MAX_UNIFIED_PLAN_STEPS: usize = 4 * 1024 * 1024;
 /// Max host headroom floor triggering unified-memory cache eviction (4 GiB).
 pub(crate) const PRESSURE_FLOOR_MAX: u64 = 4 << 30;
 
@@ -61,13 +63,16 @@ pub(crate) fn unified_excess(total: u64, avail: Option<u64>) -> u64 {
     avail.unwrap_or(0).saturating_sub(pressure_floor(total))
 }
 
-/// Unified `(max_graphs, max_steps)` scaled from excess host headroom.
-pub(crate) fn unified_budget(excess: u64) -> (usize, usize) {
-    let steps =
-        ((excess / 4) / 2048).clamp(UNIFIED_GRAPH_STEPS as u64, LARGE_GRAPH_STEPS as u64) as usize;
+/// Unified `(max_graphs, graph_steps, plan_steps)` scaled from headroom.
+pub(crate) fn unified_budget(excess: u64) -> (usize, usize, usize) {
+    let plan_steps = ((excess / 4).saturating_mul(3) / 2048)
+        .clamp(UNIFIED_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64)
+        as usize;
+    let graph_steps =
+        ((excess / 8) / 2048).clamp(UNIFIED_GRAPH_STEPS as u64, MAX_GRAPH_STEPS as u64) as usize;
     let per_graph = UNIFIED_GRAPH_STEPS / UNIFIED_MAX_GRAPHS;
-    let graphs = (steps / per_graph).clamp(UNIFIED_MAX_GRAPHS, LARGE_MAX_GRAPHS);
-    (graphs, steps)
+    let graphs = (graph_steps / per_graph).clamp(UNIFIED_MAX_GRAPHS, MAX_GRAPHS);
+    (graphs, graph_steps, plan_steps)
 }
 
 /// True when unified host headroom is below the pressure floor.
