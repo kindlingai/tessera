@@ -2,7 +2,7 @@
 
 use tessera_attention as _;
 use tessera_kernels as _;
-use tessera_metal_attention as _;
+use tessera_metal_delta as _;
 use tessera_rule_cases::testing::has_step as has;
 use tessera_rule_cases::testing::metal::{advance, apple, m4_pro, metal};
 
