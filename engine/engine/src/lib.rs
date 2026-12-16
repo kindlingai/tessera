@@ -36,9 +36,6 @@ mod retune;
 #[cfg(test)]
 mod retune_test;
 mod schedule;
-mod scorer;
-#[cfg(test)]
-mod scorer_test;
 mod target;
 #[cfg(test)]
 mod target_test;
@@ -56,8 +53,9 @@ pub use probe::{Launch, Probe};
 pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
-pub use scorer::DenseScorer;
-pub use tessera_engine_forward::{Lower, Model, StepInput, StepRunner, diffusers_offload};
+pub use tessera_engine_forward::{
+    DenseScorer, Lower, Model, StepInput, StepRunner, diffusers_offload,
+};
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
     BoundedKvConfig, BoundedKvMode, Cancel, Error, Event, LiveMark, PhaseState, Place, Read,
@@ -888,19 +886,7 @@ impl Engine {
         if masks.is_some() || edits.is_some() {
             return Err(Error::Mask);
         }
-        let ple_own = (self.device.ranks() > 1
-            && !ple_feeds.is_empty()
-            && ple_feeds
-                .iter()
-                .all(|&p| ple::ple_is_owned(graph, entry, p)))
-        .then(|| {
-            let (first, count) = self
-                .device
-                .division()
-                .rows(filled, self.device.rank as usize);
-            (first, first + count)
-        })
-        .filter(|&(lo, hi)| lo > 0 || hi < filled);
+        let ple_own = ple::owned_slice(&self.device, graph, entry, &ple_feeds, filled);
         let inv = order.as_ref().map(|(_, i)| i.as_slice());
         if !ple_feeds.is_empty()
             && (rows.len() > 1 || self.plans.len() == 0)

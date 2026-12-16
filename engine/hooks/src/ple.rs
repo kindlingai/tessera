@@ -15,11 +15,10 @@ mod pool;
 #[cfg(test)]
 mod pool_test;
 use format::{DIRECT_MIN_BYTES, check_shards, hash_all_tables};
-pub use format::{
-    HEAD_SHARD_MAX_ROWS, PleRowFormat, PleShard, TrellisScales, engram_tables, ple_table_in,
-};
+pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
 use pool::{BgWorker, MultiSpan, ReadPool, Span, StoreState, open_shard_files, read_multi};
 use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
+pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
 use tessera_mem::trellis::{self, Codebook};
 
 /// Configuration for one on-disk n-gram embedding table.

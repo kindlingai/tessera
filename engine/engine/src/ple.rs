@@ -74,6 +74,24 @@ pub(crate) fn ple_is_owned(graph: &Graph, entry: usize, port: usize) -> bool {
     seen
 }
 
+/// Returns this rank's row range when `ple_feeds` are all owned.
+pub(crate) fn owned_slice(
+    dev: &tessera_lower::Device,
+    graph: &Graph,
+    entry: usize,
+    ple_feeds: &[usize],
+    filled: usize,
+) -> Option<(usize, usize)> {
+    (dev.ranks() > 1
+        && !ple_feeds.is_empty()
+        && ple_feeds.iter().all(|&p| ple_is_owned(graph, entry, p)))
+    .then(|| {
+        let (first, count) = dev.division().rows(filled, dev.rank as usize);
+        (first, first + count)
+    })
+    .filter(|&(lo, hi)| lo > 0 || hi < filled)
+}
+
 impl crate::Engine {
     /// Attaches a host PLE store for `Role::Ple` graphs.
     pub fn set_ple(&mut self, mut store: PleStore) {

@@ -1,6 +1,6 @@
-use super::format::NF4_LUT;
 use crate::{PleConfig, PleRowFormat, PleShard, PleStore};
 use tessera_graph::Bf16;
+use tessera_mem::ple::{NF4_LUT, decode_fp8_e8m0};
 use tessera_testkit::Scratch;
 
 #[test]
@@ -64,7 +64,7 @@ fn nf4_row_scale() {
 fn fp8_e8m0_exact() {
     let (codes, mut got) = ((0u8..=255).collect::<Vec<_>>(), vec![0.0f32; 256]);
     for sb in 0u8..=255 {
-        super::format::decode_fp8_e8m0(&codes, &[sb; 8], &mut got);
+        decode_fp8_e8m0(&codes, &[sb; 8], &mut got);
         let sc = match sb {
             255 => f32::NAN,
             0 => f32::from_bits(0x0040_0000),
@@ -111,7 +111,7 @@ fn fp8_e8m0_par_parity() {
     let mut want = vec![0.0f32; dim];
     for &(idx, r) in &[(0, rows - 1), (1024, rows - 1025), (rows - 1, 0)] {
         let so = rows * dim + r * (dim / 32);
-        super::format::decode_fp8_e8m0(
+        decode_fp8_e8m0(
             &raw[r * dim..(r + 1) * dim],
             &raw[so..so + dim / 32],
             &mut want,

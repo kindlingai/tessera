@@ -7,12 +7,16 @@ mod model;
 mod offload;
 #[cfg(test)]
 mod offload_test;
+mod scorer;
+#[cfg(test)]
+mod scorer_test;
 #[cfg(test)]
 mod step_graph_test;
 
 pub use lower::Lower;
 pub use model::Model;
 pub use offload::diffusers_offload;
+pub use scorer::DenseScorer;
 use tessera_engine_hooks::{
     Error, context_bucket, lanes, resolve_engine, row_bucket, stored_device,
 };
