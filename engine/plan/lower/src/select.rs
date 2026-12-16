@@ -230,15 +230,8 @@ pub(crate) fn select_with(
     } else {
         1
     };
-    let gpu_backend = tessera_engine_settings::Backend::named(&device.platform.backend);
-    let gpu_rules: Vec<&'static Rule> = match gpu_backend {
-        Some(b) => rules
-            .iter()
-            .copied()
-            .filter(|r| !r.propose.lacks().contains(&b))
-            .collect(),
-        None => rules.clone(),
-    };
+    let has = |r: &&'static Rule| backend.is_none_or(|b| !r.propose.lacks().contains(&b));
+    let gpu_rules: Vec<&'static Rule> = rules.iter().copied().filter(has).collect();
     let mut cover = Cover {
         tree: &tree,
         device,
@@ -261,11 +254,7 @@ pub(crate) fn select_with(
         cover.wanted[t.0 as usize].push(EDGE);
     }
     cover.solve_bottom_up();
-    let knob_reads = if explain {
-        tree.knobs.take_reads()
-    } else {
-        Vec::new()
-    };
+    let knob_reads = explain.then(|| tree.knobs.take_reads()).unwrap_or_default();
     // Roots get buffers. So does whatever a chosen cover reads.
     let mut own: Vec<Option<u32>> = vec![None; tree.len()];
     // A chosen cover computes the roots inside it.
