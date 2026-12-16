@@ -232,14 +232,16 @@ fn rope_tail_lowers() {
         (Some(32), false, true, Some(3), "fast_ds41_rope_tail_copy"),
     ] {
         let g = rope_graph(heads, 448, 64, inv, shared, sl);
-        let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-        assert_eq!(find_rope(&plan), want);
-        assert!(
-            plan.steps
-                .iter()
-                .all(|s| !s.kernel.name().starts_with("strided")),
-            "unexpected strided copy for heads={heads:?} sl={sl:?}"
-        );
+        for rows in [1, 8] {
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            assert_eq!(find_rope(&plan), want, "rows={rows} heads={heads:?}");
+            assert!(
+                plan.steps
+                    .iter()
+                    .all(|s| !s.kernel.name().starts_with("strided")),
+                "unexpected strided copy for rows={rows} heads={heads:?} sl={sl:?}"
+            );
+        }
     }
     let mix = Device::default()
         .on(p)

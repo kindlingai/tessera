@@ -364,6 +364,13 @@ fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     let nope = *nope_n.shape.last()?;
     let x_in = nope_n.args[0];
+    let has_heads = has_heads
+        || (rank >= 3
+            && end.shape[1..rank - 1].iter().all(|&d| d == 1)
+            && matches!(
+                &tree.node(x_in).term,
+                Term::Op(Op::View(View::Permute(order))) if is_heads_to(order, rank)
+            ));
 
     let rot_n = tree.node(rot_flat);
     if !matches!(rot_n.term, Term::Op(Op::View(View::Reshape(_)))) {
@@ -515,6 +522,9 @@ fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let is_out = |t: T| tree.outputs.iter().any(|&(o, _)| o == t);
     let mut base = x_t;
     let mut base_unshared = !is_out(base) && tree.readers_of(base).len() == internal_x_readers;
+    if has_heads {
+        base_unshared &= !is_out(x_in) && tree.readers_of(x_in).len() == 2;
+    }
     while matches!(tree.node(base).term, Term::Op(Op::View(View::Reshape(_)))) {
         let next = tree.node(base).args[0];
         base_unshared &= !is_out(next) && tree.readers_of(next).len() == 1;
