@@ -216,7 +216,8 @@ fn mxfp8_decode_cuda_parity() {
         1025, 768, 0, 0, 1, 1024, 1536, 0, 0, 1, 7168, 3584, 0, 0, 2, 7168, 3584, 0, 1, 2, 1024,
         1280, 0, 0, 4, 1024, 1280, 0, 0, 3, 1024, 2048, 0, 0, 4, 1024, 2048, 0, 0, 2, 256, 2304, 1,
         0, 3, 256, 2048, 1, 0, 4, 256, 2048, 1, 0, 2, 256, 4096, 2, 0, 3, 256, 4096, 2, 0, 4, 256,
-        4352, 2, 0, 2, 1024, 1536, 0, 1,
+        4352, 2, 0, 2, 1024, 1536, 0, 1, 1, 1025, 576, 0, 0, 2, 1025, 608, 0, 0, 4, 1025, 896, 0,
+        1,
     ];
     for bf16 in [false, true] {
         let act = if bf16 { BF16_FORM } else { F32_FORM };
@@ -485,4 +486,35 @@ fn mxfp8_decode_scale_finite() {
     let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&wr));
     let run = |b| cuda_run_case((&s, b), (2, n, k, 0), &w_t, &xr, Some(&rr), ("mxfp8", &[]))[0];
     assert_eq!((run(true), run(false)), (0.0, eps));
+}
+
+#[test]
+fn decode_k32_tail_lowering() {
+    let gb10 = cuda_gb10("sm_121a");
+    for name in ["mxfp8", "mxint8"] {
+        let form = named(name).unwrap();
+        let pins = Pins::default()
+            .pin("w", form)
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM);
+        let dev = Device::default().on(gb10.clone()).pinned(pins);
+        for (m, n, k) in [(1u64, 7168u64, 576u64), (2, 7168, 608), (4, 7168, 896)] {
+            let p = run_plan(
+                &dev.clone().favoring("cuda_mxfp8_decode"),
+                m,
+                n,
+                k,
+                true,
+                Epi::Plain,
+            );
+            assert_eq!(p.steps.len(), 1);
+            assert_eq!(p.steps[0].kernel.name(), "cuda_mxfp8_decode");
+            assert_eq!(step_entry(&p.steps[0]), format!("cuda_mxfp8_dec_wide_m{m}"));
+            assert!(!step_text(&p.steps[0]).contains("#define MXD_NO_T256"));
+            assert_eq!(
+                step_text(&p.steps[0]).contains("#define W_I8 1"),
+                name == "mxint8"
+            );
+        }
+    }
 }
