@@ -88,8 +88,8 @@ fn flash_packed<const CAUSAL: bool>(
     sizes = self.0.sizes(),
     work = self.0.heads * self.0.queries * self.0.seen() * self.0.width,
     needs = flash_needs(&self.0, self.1, self.2),
-    accepts = packed_accepts,
-    emits = packed_emits,
+    accepts = kv_accepts(&self.0, input, form),
+    emits = form.name() == self.0.out_form.name(),
     source = packed_source,
     launches = packed_launches,
     load = packed_load,
@@ -103,14 +103,6 @@ fn packed_name(bk: u32, held: bool) -> &'static str {
         (_, false) => "flash_packed_k32",
         (_, true) => "flash_packed_k32_held",
     }
-}
-
-fn packed_accepts(k: &FlashPacked, input: usize, form: &dyn Stored) -> bool {
-    kv_accepts(&k.0, input, form)
-}
-
-fn packed_emits(k: &FlashPacked, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
 }
 
 impl FlashPacked {

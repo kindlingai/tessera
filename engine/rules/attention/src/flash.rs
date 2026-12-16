@@ -777,8 +777,8 @@ pub(crate) fn flash_rows(
     sizes = self.0.sizes(),
     work = self.0.seqs * self.0.heads * self.0.queries * self.0.seen() * self.0.width,
     needs = flash_needs(&self.0, self.1, self.2),
-    accepts = flash_accepts,
-    emits = flash_emits,
+    accepts = kv_accepts(&self.0, input, form),
+    emits = form.name() == self.0.out_form.name(),
     source = flash_source,
     launches = flash_launches,
     load = flash_load,
@@ -793,14 +793,6 @@ pub(crate) fn kv_accepts(a: &Attn, input: usize, form: &dyn Stored) -> bool {
         2 => form.name() == a.v_form.name(),
         _ => !form.narrow(),
     }
-}
-
-fn flash_accepts(k: &Flash, input: usize, form: &dyn Stored) -> bool {
-    kv_accepts(&k.0, input, form)
-}
-
-fn flash_emits(k: &Flash, form: &dyn Stored) -> bool {
-    form.name() == k.0.out_form.name()
 }
 
 /// The kernel name of a way.
