@@ -1,0 +1,4119 @@
+{
+  "schema": "2.0.0",
+  "description": "Conformance vectors for resolve.js: all 19 Qwen4-35B-A3B hardware configurations plus resolver edge cases.",
+  "models": {
+    "qwen4-35b-a3b": {
+      "schema": "2.0.0",
+      "kind": "model",
+      "model": {
+        "id": "qwen4-35b-a3b",
+        "title": "Qwen4 35B-A3B",
+        "owner": 3,
+        "summary": "35B-A3B mixture-of-experts model for coding, reasoning, vision, and long context.",
+        "params": "35B-A3B",
+        "workload": "llm",
+        "default_model_name": "qwen4-35b-a3b",
+        "gated": false,
+        "available": true,
+        "sort": 10,
+        "native_max_model_len": 1048576,
+        "min_context": 131072,
+        "target_context": 262144,
+        "max_slots": 16
+      },
+      "base": {
+        "serve": {
+          "task": "generate",
+          "served_model_name": "qwen4-35b-a3b",
+          "reuse_prefix": true,
+          "guided": true,
+          "sampling_defaults": "model"
+        },
+        "config": {
+          "generation_config.json": {
+            "temperature": 0.8,
+            "think_temperature": 1,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.05
+          }
+        }
+      },
+      "kv": {
+        "ladder": [
+          "bf16",
+          "fp8"
+        ],
+        "opt_in": [
+          "int4"
+        ],
+        "bytes_per_token": {
+          "bf16": 23692,
+          "fp8": 12172,
+          "int4": 7692
+        }
+      },
+      "components": [
+        {
+          "name": "ple",
+          "note": "Host-side PLE table shared by the EXLR8 variants.",
+          "for": {
+            "variant": [
+              "k4",
+              "k3",
+              "bit275",
+              "bit250",
+              "k2"
+            ]
+          },
+          "required": true,
+          "ladder": [
+            {
+              "name": "bf16",
+              "note": "Full 40.96 GB BF16 host PLE table.",
+              "weights": {
+                "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f"
+              },
+              "size": {
+                "host_bytes": 40960000000,
+                "disk_bytes": 40960919593
+              }
+            },
+            {
+              "name": "nf4_row",
+              "note": "Compact 10.56 GB nf4_row host PLE table with weaker tool calling; last resort for lower-RAM hosts.",
+              "weights": {
+                "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@d3642c1435a1e1c5e685a44bdb01bc6bf125c853"
+              },
+              "size": {
+                "host_bytes": 10560000000,
+                "disk_bytes": 10560238657
+              }
+            }
+          ]
+        },
+        {
+          "name": "speculate",
+          "note": "Speculative decoding served automatically when memory allows while preserving the context bar.",
+          "ladder": [
+            {
+              "name": "dflash2",
+              "note": "DFlash2 adaptive speculative drafter.",
+              "weights": {
+                "extra": {
+                  "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+                }
+              },
+              "serve": {
+                "spec_adaptive": true
+              },
+              "size": {
+                "device_bytes": 1348698624,
+                "disk_bytes": 405397218
+              }
+            },
+            {
+              "name": "mtp3",
+              "note": "Native MTP-3 adaptive speculative decoding with no separate drafter weights.",
+              "serve": {
+                "mtp": 3,
+                "spec_adaptive": true
+              },
+              "size": {
+                "device_bytes": 2386068992
+              }
+            }
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "name": "bf16",
+          "label": "Official BF16 weights",
+          "status": "stable",
+          "min_tesserax": ">=0.7.7",
+          "min_kv": "fp8",
+          "weights": {
+            "hf": "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8"
+          },
+          "size": {
+            "device_bytes": 72241841664,
+            "disk_bytes": 113665029743
+          }
+        },
+        {
+          "name": "fp8",
+          "label": "Official FP8 weights",
+          "status": "stable",
+          "min_tesserax": ">=0.8.0",
+          "min_kv": "fp8",
+          "weights": {
+            "hf": "Qwen/Qwen4-35B-A3B-FP8@96ea0a8503cae69ab63ba4710bce595e50d2998e"
+          },
+          "size": {
+            "device_bytes": 72241841664,
+            "disk_bytes": 60191088665
+          }
+        },
+        {
+          "name": "k4",
+          "label": "EXLR8 k4, 4.00 bpw",
+          "default": true,
+          "status": "stable",
+          "min_tesserax": ">=0.7.4",
+          "min_kv": "fp8",
+          "serve": {
+            "manifest": "k4"
+          },
+          "size": {
+            "device_bytes": 21735407104,
+            "disk_bytes": 21585032001
+          }
+        },
+        {
+          "name": "k3",
+          "label": "EXLR8 k3, 3.00 bpw",
+          "status": "stable",
+          "min_tesserax": ">=0.7.4",
+          "min_kv": "fp8",
+          "serve": {
+            "manifest": "k3"
+          },
+          "size": {
+            "device_bytes": 17708875264,
+            "disk_bytes": 17558725433
+          }
+        },
+        {
+          "name": "bit275",
+          "label": "EXLR8 bit275, 2.75 bpw",
+          "status": "stable",
+          "min_tesserax": ">=0.7.7",
+          "min_kv": "fp8",
+          "serve": {
+            "manifest": "bit275"
+          },
+          "size": {
+            "device_bytes": 16702242304,
+            "disk_bytes": 19572421409
+          }
+        },
+        {
+          "name": "bit250",
+          "label": "EXLR8 bit250, 2.50 bpw",
+          "status": "experimental",
+          "min_tesserax": ">=0.7.4",
+          "min_kv": "fp8",
+          "serve": {
+            "manifest": "bit250"
+          },
+          "size": {
+            "device_bytes": 15695609344,
+            "disk_bytes": 23600489361
+          }
+        },
+        {
+          "name": "k2",
+          "label": "EXLR8 k2, 2.00 bpw",
+          "status": "stable",
+          "min_tesserax": ">=0.7.4",
+          "min_kv": "fp8",
+          "serve": {
+            "manifest": "k2"
+          },
+          "size": {
+            "device_bytes": 13682343424,
+            "disk_bytes": 25614410553
+          }
+        }
+      ]
+    },
+    "yolo26-s": {
+      "schema": "2.0.0",
+      "kind": "model",
+      "model": {
+        "id": "yolo26-s",
+        "title": "YOLO26-S",
+        "owner": 1,
+        "workload": "detect",
+        "default_model_name": "yolo26-s"
+      },
+      "base": {
+        "serve": {
+          "task": "detect",
+          "served_model_name": "yolo26-s",
+          "slots": 4
+        }
+      },
+      "variants": [
+        {
+          "name": "fp16",
+          "label": "FP16 weights",
+          "default": true,
+          "weights": {
+            "hf": "kindlingai/yolo26-s@0123456789abcdef0123456789abcdef01234567"
+          },
+          "size": {
+            "device_bytes": 512000000,
+            "disk_bytes": 120000000
+          }
+        }
+      ]
+    }
+  },
+  "overlays": {
+    "qwen4-35b-a3b": {
+      "schema": "2.0.0",
+      "kind": "overlays",
+      "model_id": "qwen4-35b-a3b",
+      "note": "Hardware overlays for Qwen4 35B-A3B with device sizes measured via tesserax size (v0.8.2).",
+      "overlays": {
+        "cuda": {
+          "note": "Backend root keeps only flags every CUDA architecture supports; bf16 compute is applied on Ampere and newer.",
+          "overlays": {
+            "sm_12*": {
+              "note": "Blackwell family: bf16 compute and opt-in NVFP4 KV cache.",
+              "min_tesserax": ">=0.7.4",
+              "lower": {
+                "compute": "bf16"
+              },
+              "kv": {
+                "opt_in": [
+                  "int4",
+                  "nvfp4"
+                ],
+                "bytes_per_token": {
+                  "nvfp4": 7692
+                }
+              },
+              "overlays": {
+                "sm_120": {
+                  "status": "stable",
+                  "source": "hand",
+                  "note": "Discrete Blackwell (RTX 5090 / RTX PRO 6000): MXFP8 repacking for BF16/FP8 weights and measured discrete device sizes.",
+                  "scoped": [
+                    {
+                      "for": {
+                        "variant": [
+                          "bf16",
+                          "fp8"
+                        ]
+                      },
+                      "note": "Official BF16 and FP8 weights repack to MXFP8 on Blackwell.",
+                      "serve": {
+                        "weight_dtype": "mxfp8",
+                        "head_dtype": "mxfp8"
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "bf16"
+                      },
+                      "note": "Measured on RTX PRO 6000 Blackwell (sm_120) with MXFP8 repacking.",
+                      "lower": {
+                        "shape": [
+                          [
+                            "spec:suffix_max",
+                            128
+                          ],
+                          [
+                            "flash_sunk_cuda:fp8_min_blocks,chip=sm_120",
+                            2
+                          ],
+                          [
+                            "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                            5
+                          ],
+                          [
+                            "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                            16384
+                          ],
+                          [
+                            "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                            4
+                          ],
+                          [
+                            "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                            766
+                          ],
+                          [
+                            "cuda_picked_bf16:evict,rows=1..1,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "cuda_picked_bf16:warps,rows=1..1,chip=sm_120",
+                            6
+                          ],
+                          [
+                            "cuda_picked_bf16:max_rows,rows=2..256,chip=sm_120",
+                            512
+                          ],
+                          [
+                            "cuda_picked_bf16:evict,rows=2..256,chip=sm_120",
+                            0
+                          ],
+                          [
+                            "cuda_picked_bf16:rn,rows=2..256,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "cuda_picked_bf16:warps,rows=2..256,chip=sm_120",
+                            4
+                          ],
+                          [
+                            "cuda_picked_bf16:min_blocks,rows=2..256,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "cuda_picked_bf16:mix_min_blocks,rows=2..256,chip=sm_120",
+                            4
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 37799306856
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "fp8"
+                      },
+                      "note": "Measured identically on RTX 5090 and RTX PRO 6000 Blackwell (sm_120) with MXFP8 repacking.",
+                      "lower": {
+                        "shape": [
+                          [
+                            "spec:suffix_max",
+                            128
+                          ],
+                          [
+                            "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                            5
+                          ],
+                          [
+                            "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                            16384
+                          ],
+                          [
+                            "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                            4
+                          ],
+                          [
+                            "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                            766
+                          ],
+                          [
+                            "cuda_picked_bf16:evict,rows=1..1,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "cuda_picked_bf16:warps,rows=1..1,chip=sm_120",
+                            6
+                          ],
+                          [
+                            "cuda_picked_bf16:max_rows,rows=2..256,chip=sm_120",
+                            512
+                          ],
+                          [
+                            "cuda_picked_bf16:evict,rows=2..256,chip=sm_120",
+                            0
+                          ],
+                          [
+                            "cuda_picked_bf16:rn,rows=2..256,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "cuda_picked_bf16:warps,rows=2..256,chip=sm_120",
+                            4
+                          ],
+                          [
+                            "cuda_picked_bf16:min_blocks,rows=2..256,chip=sm_120",
+                            5
+                          ],
+                          [
+                            "cuda_picked_bf16:mix_min_blocks,rows=2..256,chip=sm_120",
+                            6
+                          ],
+                          [
+                            "cuda_bf16_multi:warps,rows=1..1,chip=sm_120",
+                            2
+                          ],
+                          [
+                            "cuda_bf16_multi:min_blocks,rows=1..1,chip=sm_120",
+                            4
+                          ],
+                          [
+                            "cuda_bf16_multi:narrow_max_n,rows=1..16,chip=sm_120",
+                            32768
+                          ],
+                          [
+                            "cuda_bf16_multi:swiglu_narrow_max_n,rows=1..16,chip=sm_120",
+                            262144
+                          ],
+                          [
+                            "cuda_bf16_multi:narrow_warps,rows=1..1,chip=sm_120",
+                            12
+                          ],
+                          [
+                            "cuda_bf16_multi:narrow_min_k,rows=1..1,chip=sm_120",
+                            4096
+                          ],
+                          [
+                            "cuda_bf16_multi:narrow_min_trips,rows=1..1,chip=sm_120",
+                            3
+                          ],
+                          [
+                            "cuda_bf16_multi:narrow_warps,rows=2..16,chip=sm_120",
+                            6
+                          ],
+                          [
+                            "cuda_bf16_multi:unroll_max_rows,rows=2..16,chip=sm_120",
+                            5
+                          ],
+                          [
+                            "cuda_gdn_ab:warps,rows=1..16,chip=sm_120",
+                            8
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 38989563392
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k4"
+                      },
+                      "note": "Measured identically on RTX 5090 and RTX PRO 6000 (sm_120).",
+                      "lower": {
+                        "shape": [
+                          [
+                            "spec:suffix_max",
+                            128
+                          ],
+                          [
+                            "flash_sunk_cuda:fp8_min_blocks,chip=sm_120",
+                            2
+                          ],
+                          [
+                            "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                            1
+                          ],
+                          [
+                            "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                            5
+                          ],
+                          [
+                            "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                            16384
+                          ],
+                          [
+                            "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                            4
+                          ],
+                          [
+                            "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                            766
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 21195066880
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k3"
+                      },
+                      "size": {
+                        "device_bytes": 16631664128
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "bit275"
+                      },
+                      "size": {
+                        "device_bytes": 15625031168
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "bit250"
+                      },
+                      "size": {
+                        "device_bytes": 14618398208
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k2"
+                      },
+                      "size": {
+                        "device_bytes": 12605132288
+                      }
+                    }
+                  ]
+                },
+                "sm_121": {
+                  "status": "stable",
+                  "source": "hand",
+                  "note": "DGX Spark (GB10 unified memory): 1x and 2x measured per-rank sizes and kernel tuning.",
+                  "scoped": [
+                    {
+                      "for": {
+                        "variant": [
+                          "bf16",
+                          "fp8"
+                        ]
+                      },
+                      "note": "Official BF16 and FP8 weights repack to MXFP8 on GB10; EXLR8 variants stay native Q8 dense.",
+                      "serve": {
+                        "weight_dtype": "mxfp8",
+                        "head_dtype": "mxfp8"
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "bf16",
+                        "nodes": 1
+                      },
+                      "lower": {
+                        "shape": [
+                          [
+                            "spec:suffix_max",
+                            128
+                          ],
+                          [
+                            "cuda_picked_bf16:grp_min_rows,rows=1..256,chip=sm_121",
+                            8
+                          ],
+                          [
+                            "cuda_mxfp8_verify:m16_min_blocks,rows=1..256,chip=sm_121",
+                            2
+                          ],
+                          [
+                            "cuda_mxfp8_verify:min_groups,rows=1..256,chip=sm_121",
+                            48
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 37786887808
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "fp8",
+                        "nodes": 1
+                      },
+                      "lower": {
+                        "shape": [
+                          [
+                            "cuda_picked_bf16:grp_min_rows,rows=1..256,chip=sm_121",
+                            8
+                          ],
+                          [
+                            "cuda_mxfp8_verify:m16_min_blocks,rows=1..256,chip=sm_121",
+                            2
+                          ],
+                          [
+                            "cuda_mxfp8_verify:min_groups,rows=1..256,chip=sm_121",
+                            48
+                          ],
+                          [
+                            "conv_span_cuda:rtile,rows=9..64,chip=sm_121",
+                            4
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 39514015232
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k4",
+                        "nodes": 1
+                      },
+                      "lower": {
+                        "pins": {
+                          "activations": "bf16"
+                        },
+                        "shape": [
+                          [
+                            "cuda_int8_g:pipe_min_rows,rows=16..256,chip=sm_121",
+                            16
+                          ],
+                          [
+                            "picked_trellis_decode:fc1_split_k,rows=1..64,chip=sm_121",
+                            1
+                          ],
+                          [
+                            "picked_trellis_decode:fc1_split_k_wide,rows=1..64,chip=sm_121",
+                            2
+                          ],
+                          [
+                            "picked_trellis_moe_prefill:down_acc,rows=65..4096,chip=sm_121",
+                            2
+                          ],
+                          [
+                            "conv_span_cuda:rtile,rows=9..64,chip=sm_121",
+                            4
+                          ],
+                          [
+                            "spec:suffix_max",
+                            128
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 21198540288
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k3",
+                        "nodes": 1
+                      },
+                      "size": {
+                        "device_bytes": 17172008448
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "bit275",
+                        "nodes": 1
+                      },
+                      "size": {
+                        "device_bytes": 16165375488
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "bit250",
+                        "nodes": 1
+                      },
+                      "size": {
+                        "device_bytes": 15158742528
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k2",
+                        "nodes": 1
+                      },
+                      "size": {
+                        "device_bytes": 13145476608
+                      }
+                    },
+                    {
+                      "for": {
+                        "nodes": 2
+                      },
+                      "note": "Two-rank TP=2 on DGX Spark: sharded FP8 KV slope measured at 7052 B/tok per rank.",
+                      "serve": {
+                        "moe": "tp",
+                        "sums": "arx",
+                        "sum_wire": "fp8"
+                      },
+                      "kv": {
+                        "ladder": [
+                          "fp8"
+                        ],
+                        "opt_in": [],
+                        "bytes_per_token": {
+                          "fp8": 7052
+                        }
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "bf16",
+                        "nodes": 2
+                      },
+                      "note": "Per-rank measured size on 2x DGX Spark (TP=2, MXFP8).",
+                      "size": {
+                        "device_bytes": 20104820240
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "fp8",
+                        "nodes": 2
+                      },
+                      "note": "Per-rank measured size on 2x DGX Spark (TP=2, MXFP8).",
+                      "size": {
+                        "device_bytes": 21139293696
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k4",
+                        "nodes": 2
+                      },
+                      "note": "Per-rank measured size and TP=2 tuning on 2x DGX Spark.",
+                      "lower": {
+                        "pins": {
+                          "activations": "bf16"
+                        },
+                        "shape": [
+                          [
+                            "cuda_int8_g:rn,chip=sm_121",
+                            2
+                          ],
+                          [
+                            "cuda_int8_g:pipe_min_rows,chip=sm_121",
+                            9
+                          ],
+                          [
+                            "lanes:max_rows,chip=sm_121",
+                            64
+                          ],
+                          [
+                            "cuda_delta_dec_fast:v4_groups,chip=sm_121",
+                            6
+                          ],
+                          [
+                            "picked_trellis_moe_prefill:down_acc,chip=sm_121",
+                            2
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 11958224384
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "sm_8*": {
+              "status": "experimental",
+              "source": "hand",
+              "note": "Ampere and Ada discrete GPUs (RTX 3090 / 4080 / 4090): bf16 compute and discrete CUDA sizes with zero load_copy.",
+              "lower": {
+                "compute": "bf16"
+              },
+              "scoped": [
+                {
+                  "for": {
+                    "variant": [
+                      "bf16",
+                      "fp8"
+                    ]
+                  },
+                  "note": "Measured identically on RTX 3090 (sm_86) and RTX 4090 (sm_89).",
+                  "size": {
+                    "device_bytes": 70687852032
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "k4"
+                  },
+                  "size": {
+                    "device_bytes": 21195066880
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "k3"
+                  },
+                  "size": {
+                    "device_bytes": 16631664128
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "bit275"
+                  },
+                  "size": {
+                    "device_bytes": 15625031168
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "bit250"
+                  },
+                  "size": {
+                    "device_bytes": 14618398208
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "k2"
+                  },
+                  "size": {
+                    "device_bytes": 12605132288
+                  }
+                }
+              ]
+            },
+            "sm_70": {
+              "status": "experimental",
+              "source": "hand",
+              "note": "Volta GPUs omit bf16 compute lowering; multi-node 4x V100 requires per-rank sizing before enabling."
+            }
+          }
+        },
+        "rocm": {
+          "note": "ROCm backend root.",
+          "overlays": {
+            "gfx1151": {
+              "status": "experimental",
+              "source": "hand",
+              "note": "AMD Radeon 8060S (Strix Halo unified memory): bf16 compute and measured device sizes.",
+              "lower": {
+                "compute": "bf16"
+              },
+              "scoped": [
+                {
+                  "for": {
+                    "variant": [
+                      "bf16",
+                      "fp8"
+                    ]
+                  },
+                  "size": {
+                    "device_bytes": 71704839684
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "k4"
+                  },
+                  "size": {
+                    "device_bytes": 21198405248
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "k3"
+                  },
+                  "size": {
+                    "device_bytes": 17171873408
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "bit275"
+                  },
+                  "size": {
+                    "device_bytes": 16165240448
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "bit250"
+                  },
+                  "size": {
+                    "device_bytes": 15158607488
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "k2"
+                  },
+                  "size": {
+                    "device_bytes": 13145341568
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "metal": {
+          "note": "Metal backend root keeps only settings every Apple GPU can run; bf16 compute is enabled on M4 and newer.",
+          "overlays": {
+            "applegpu_g14*": {
+              "status": "stable",
+              "source": "hand",
+              "note": "Apple M2 family keeps default lowering; device sizes match the unified baseline measured on M2 Max."
+            },
+            "applegpu_g16*": {
+              "status": "stable",
+              "source": "hand",
+              "note": "Apple M4 family enables bf16 compute lowering.",
+              "lower": {
+                "compute": "bf16"
+              }
+            },
+            "applegpu_g17*": {
+              "status": "stable",
+              "source": "hand",
+              "note": "Apple M5 family enables bf16 compute lowering and lower BF16/FP8 scratch measured on M5 Pro.",
+              "lower": {
+                "compute": "bf16"
+              },
+              "scoped": [
+                {
+                  "for": {
+                    "variant": [
+                      "bf16",
+                      "fp8"
+                    ]
+                  },
+                  "size": {
+                    "device_bytes": 71704970752
+                  }
+                }
+              ],
+              "overlays": {
+                "applegpu_g17d": {
+                  "status": "stable",
+                  "source": "hand",
+                  "note": "Mac Studio desktop Apple M5 tuning: no_host_embed and Metal replay/lanes shape knobs.",
+                  "serve": {
+                    "no_host_embed": true
+                  },
+                  "scoped": [
+                    {
+                      "for": {
+                        "variant": "bf16"
+                      },
+                      "serve": {
+                        "head_dtype": "mxfp8"
+                      },
+                      "lower": {
+                        "barred": [
+                          "lanes_bf16"
+                        ],
+                        "shape": [
+                          [
+                            "lanes_metal:wide_single,rows=1,chip=applegpu_g17d",
+                            1
+                          ],
+                          [
+                            "lanes_metal:wide_simds,rows=1,chip=applegpu_g17d",
+                            4
+                          ],
+                          [
+                            "metal_replay:first_chunk,chip=applegpu_g17d",
+                            16
+                          ],
+                          [
+                            "metal_replay:next_chunk,chip=applegpu_g17d",
+                            128
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 72229422592
+                      }
+                    },
+                    {
+                      "for": {
+                        "variant": "k4"
+                      },
+                      "lower": {
+                        "shape": [
+                          [
+                            "lanes_metal:wide_single,rows=1,chip=applegpu_g17d",
+                            1
+                          ],
+                          [
+                            "lanes_metal:wide_simds,rows=1,chip=applegpu_g17d",
+                            4
+                          ],
+                          [
+                            "picked_trellis_metal:group_min_rows,chip=applegpu_g17d",
+                            128
+                          ],
+                          [
+                            "picked_trellis_metal:dec_splits,rows=1,chip=applegpu_g17d",
+                            8
+                          ],
+                          [
+                            "picked_trellis_metal:dec_splits,rows=2..16,chip=applegpu_g17d",
+                            2
+                          ],
+                          [
+                            "metal_replay:first_chunk,rows=1..64,chip=applegpu_g17d",
+                            8
+                          ],
+                          [
+                            "metal_replay:next_chunk,rows=1..64,chip=applegpu_g17d",
+                            64
+                          ]
+                        ]
+                      },
+                      "size": {
+                        "device_bytes": 23229300224
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "qwen4-custom-pack": {
+      "schema": "2.0.0",
+      "kind": "overlays",
+      "model_id": "qwen4-35b-a3b",
+      "note": "Plugged-in external pack overriding sm_120 shape and referencing a retired/unknown variant.",
+      "overlays": {
+        "cuda": {
+          "overlays": {
+            "sm_120": {
+              "source": "pack:git+https://example.com/qwen4-pack.git#0123456789abcdef0123456789abcdef01234567",
+              "scoped": [
+                {
+                  "for": {
+                    "variant": "k4"
+                  },
+                  "lower": {
+                    "shape": [
+                      [
+                        "spec:suffix_max",
+                        64
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "for": {
+                    "variant": "k5_removed"
+                  },
+                  "serve": {
+                    "extra_flag": true
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "vectors": [
+    {
+      "id": "qwen4-dgx-spark-1x-bf16",
+      "v1_folder": "qwen4-35b-a3b/dgx-spark/1x/bf16-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "device": "NVIDIA GB10",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 134217728000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "variant": "bf16"
+      },
+      "differences": [
+        {
+          "field": "serve.kv_cache_tokens",
+          "reason": "Resolver sizes the KV pool dynamically from room_bytes (7,811,520 tokens) instead of a fixed 3,145,728; tesserax size preflight enforces final fit."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        },
+        {
+          "field": "serve.spec_adaptive",
+          "reason": "Unified on the dflash2 component rung so adaptive speculation is enabled wherever DFlash2 is attached."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, min_p=0.05) instead of per-folder sampling drift (v1 had 0.7 / 0.15)."
+        }
+      ],
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "bf16",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 7811520,
+          "max_model_len": 1048576,
+          "need_bytes": 134217407872,
+          "host_bytes": 0,
+          "headroom_bytes": 320128,
+          "components": {
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "spec_adaptive": true,
+              "weight_dtype": "mxfp8",
+              "head_dtype": "mxfp8",
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 7811520,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "cuda_picked_bf16:grp_min_rows,rows=1..256,chip=sm_121",
+                  8
+                ],
+                [
+                  "cuda_mxfp8_verify:m16_min_blocks,rows=1..256,chip=sm_121",
+                  2
+                ],
+                [
+                  "cuda_mxfp8_verify:min_groups,rows=1..256,chip=sm_121",
+                  48
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 15,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-dgx-spark-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/dgx-spark/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "device": "NVIDIA GB10",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 134217728000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "serve.kv_cache_tokens",
+          "reason": "Resolver sizes the KV pool dynamically from room_bytes after reserving full 40.96 GB BF16 PLE (5,809,216 tokens vs fixed 4,194,304)."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        },
+        {
+          "field": "config.generation_config.json.min_p",
+          "reason": "Unified in model.json base (0.05 vs v1 0.15)."
+        }
+      ],
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 5809216,
+          "max_model_len": 1048576,
+          "need_bytes": 134217016064,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 711936,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 5809216,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "pins": {
+                "activations": "bf16"
+              },
+              "shape": [
+                [
+                  "cuda_int8_g:pipe_min_rows,rows=16..256,chip=sm_121",
+                  16
+                ],
+                [
+                  "picked_trellis_decode:fc1_split_k,rows=1..64,chip=sm_121",
+                  1
+                ],
+                [
+                  "picked_trellis_decode:fc1_split_k_wide,rows=1..64,chip=sm_121",
+                  2
+                ],
+                [
+                  "picked_trellis_moe_prefill:down_acc,rows=65..4096,chip=sm_121",
+                  2
+                ],
+                [
+                  "conv_span_cuda:rtile,rows=9..64,chip=sm_121",
+                  4
+                ],
+                [
+                  "spec:suffix_max",
+                  128
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 15,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-dgx-spark-1x-fp8",
+      "v1_folder": "qwen4-35b-a3b/dgx-spark/1x/fp8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "device": "NVIDIA GB10",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 134217728000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "variant": "fp8"
+      },
+      "differences": [
+        {
+          "field": "serve.kv_cache_tokens",
+          "reason": "Resolver sizes the KV pool dynamically from room_bytes (7,669,632 tokens vs fixed 4,194,304)."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        },
+        {
+          "field": "serve.spec_adaptive",
+          "reason": "Unified on the dflash2 component rung."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, min_p=0.05 vs v1 0.7 / 0.15)."
+        }
+      ],
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "fp8",
+          "role": null,
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 7669632,
+          "max_model_len": 1048576,
+          "need_bytes": 134217474560,
+          "host_bytes": 0,
+          "headroom_bytes": 253440,
+          "components": {
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "spec_adaptive": true,
+              "weight_dtype": "mxfp8",
+              "head_dtype": "mxfp8",
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 7669632,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "Qwen/Qwen4-35B-A3B-FP8@96ea0a8503cae69ab63ba4710bce595e50d2998e",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "cuda_picked_bf16:grp_min_rows,rows=1..256,chip=sm_121",
+                  8
+                ],
+                [
+                  "cuda_mxfp8_verify:m16_min_blocks,rows=1..256,chip=sm_121",
+                  2
+                ],
+                [
+                  "cuda_mxfp8_verify:min_groups,rows=1..256,chip=sm_121",
+                  48
+                ],
+                [
+                  "conv_span_cuda:rtile,rows=9..64,chip=sm_121",
+                  4
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 15,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-dgx-spark-2x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/dgx-spark/2x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "device": "NVIDIA GB10",
+        "nodes": 2,
+        "fabric": "ring",
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 134217728000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "serve.kv_cache_tokens",
+          "reason": "Resolver sizes the per-rank sharded FP8 KV pool dynamically using the measured 7052 B/tok 2x slope (11,337,280 tokens vs fixed 6,291,456)."
+        },
+        {
+          "field": "serve.guided",
+          "reason": "Enabled uniformly in model.json base (v1 omitted guided on 2x)."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        }
+      ],
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.2x.ring",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 11337280,
+          "max_model_len": 1048576,
+          "need_bytes": 134217421568,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 306432,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "moe": "tp",
+              "sums": "arx",
+              "sum_wire": "fp8",
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 11337280,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "pins": {
+                "activations": "bf16"
+              },
+              "shape": [
+                [
+                  "cuda_int8_g:rn,chip=sm_121",
+                  2
+                ],
+                [
+                  "cuda_int8_g:pipe_min_rows,chip=sm_121",
+                  9
+                ],
+                [
+                  "lanes:max_rows,chip=sm_121",
+                  64
+                ],
+                [
+                  "cuda_delta_dec_fast:v4_groups,chip=sm_121",
+                  6
+                ],
+                [
+                  "picked_trellis_moe_prefill:down_acc,chip=sm_121",
+                  2
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 5,
+          "has_opt_in_kv": false
+        }
+      }
+    },
+    {
+      "id": "qwen4-mac-16gb-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/mac-16gb/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g16g",
+        "device": "Apple M4",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 17179869184,
+        "host_memory_bytes": 17179869184,
+        "room_bytes": 12294343885,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "chosen",
+          "reason": "Unfit by design: (1) v1 offered 64K FP8 KV, which is below the 128K official context floor and stops being offered without a signed context_exception; (2) on unified memory without a streamed-rung marker, the 10.56 GB nf4_row PLE host table is deducted from the 11.45 GiB Metal working set."
+        }
+      ],
+      "expect": {
+        "ram_step": 16,
+        "class": "metal.applegpu_g16g.16g.1x",
+        "options": [],
+        "chosen": null
+      }
+    },
+    {
+      "id": "qwen4-mac-mini-m4-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/mac-mini-m4/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g16g",
+        "device": "Apple M4",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 25769803776,
+        "host_memory_bytes": 25769803776,
+        "room_bytes": 19327352832,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "chosen",
+          "reason": "Unfit until a streamed-rung marker is added to schema 2.x: on unified memory the resolver deducts ple.nf4_row host_bytes (10.56 GB) from room_bytes (18 GiB), leaving 7.44 GiB; v1 ran bit275 by streaming PLE from NVMe."
+        }
+      ],
+      "expect": {
+        "ram_step": 24,
+        "class": "metal.applegpu_g16g.24g.1x",
+        "options": [],
+        "chosen": null
+      }
+    },
+    {
+      "id": "qwen4-mac-mini-m4-pro-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/mac-mini-m4-pro/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g16s",
+        "device": "Apple M4 Pro",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 51539607552,
+        "host_memory_bytes": 51539607552,
+        "room_bytes": 38654705664,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "variant",
+          "reason": "Upgrades from v1 experimental k3 + q4_0 head (tesserax >=0.6.6) to default k4 with Q8_0 dense weights, nf4_row PLE, and DFlash2 while exceeding the 256K target (411,648 FP8 KV tokens)."
+        },
+        {
+          "field": "lower.compute",
+          "reason": "applegpu_g16* overlay enables bf16 compute on M4 family."
+        },
+        {
+          "field": "serve",
+          "reason": "Adds guided, sampling_defaults, spec_adaptive, and drops legacy head_dtype=q4_0 and fixed max_batch_rows=512; slots=1 meets the 256K bar."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Adds unified sampling defaults from model.json base (v1 had no config table)."
+        }
+      ],
+      "expect": {
+        "ram_step": 48,
+        "class": "metal.applegpu_g16s.48g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 411648,
+          "max_model_len": 411648,
+          "need_bytes": 38654685184,
+          "host_bytes": 10560000000,
+          "headroom_bytes": 20480,
+          "components": {
+            "ple": "nf4_row",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 1,
+              "kv_cache_tokens": 411648,
+              "max_model_len": 411648
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@d3642c1435a1e1c5e685a44bdb01bc6bf125c853",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16"
+            }
+          },
+          "envelope_min_len": 5,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-mac-studio-1x-bf16",
+      "v1_folder": "qwen4-35b-a3b/mac-studio/1x/bf16-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g17d",
+        "device": "Apple M5 Ultra",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 115964116992,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "variant": "bf16"
+      },
+      "differences": [
+        {
+          "field": "serve.kv_dtype",
+          "reason": "At 108 GiB working set and 8 slots, BF16 KV yields 223K/slot (<256K target), so the slider steps down to FP8 KV (8 slots x 435K, 3,482,240 pool); 4 slots stays at BF16 KV on the envelope."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, min_p=0.05 vs v1 0.7 / 0.1)."
+        }
+      ],
+      "expect": {
+        "ram_step": 128,
+        "class": "metal.applegpu_g17d.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "bf16",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 8,
+          "kv_cache_tokens": 3482240,
+          "max_model_len": 1048576,
+          "need_bytes": 115963946496,
+          "host_bytes": 0,
+          "headroom_bytes": 170496,
+          "components": {
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "spec_adaptive": true,
+              "no_host_embed": true,
+              "head_dtype": "mxfp8",
+              "kv_dtype": "fp8",
+              "slots": 8,
+              "kv_cache_tokens": 3482240,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "barred": [
+                "lanes_bf16"
+              ],
+              "shape": [
+                [
+                  "lanes_metal:wide_single,rows=1,chip=applegpu_g17d",
+                  1
+                ],
+                [
+                  "lanes_metal:wide_simds,rows=1,chip=applegpu_g17d",
+                  4
+                ],
+                [
+                  "metal_replay:first_chunk,chip=applegpu_g17d",
+                  16
+                ],
+                [
+                  "metal_replay:next_chunk,chip=applegpu_g17d",
+                  128
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 10,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-mac-studio-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/mac-studio/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g17d",
+        "device": "Apple M5 Ultra",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 115964116992,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "serve.kv_cache_tokens",
+          "reason": "Matches v1 profile.full (k4 + full BF16 PLE + DFlash2 + BF16 KV + 8 slots + 1M max_model_len); dynamic pool sizes to 2,128,384 BF16 tokens vs fixed 1,048,576."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, min_p=0.05 vs v1 0.7 / 0.1)."
+        }
+      ],
+      "expect": {
+        "ram_step": 128,
+        "class": "metal.applegpu_g17d.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "below_target": false,
+          "kv_dtype": "bf16",
+          "slots": 8,
+          "kv_cache_tokens": 2128384,
+          "max_model_len": 1048576,
+          "need_bytes": 115963672576,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 444416,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "no_host_embed": true,
+              "kv_dtype": "bf16",
+              "slots": 8,
+              "kv_cache_tokens": 2128384,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "lanes_metal:wide_single,rows=1,chip=applegpu_g17d",
+                  1
+                ],
+                [
+                  "lanes_metal:wide_simds,rows=1,chip=applegpu_g17d",
+                  4
+                ],
+                [
+                  "picked_trellis_metal:group_min_rows,chip=applegpu_g17d",
+                  128
+                ],
+                [
+                  "picked_trellis_metal:dec_splits,rows=1,chip=applegpu_g17d",
+                  8
+                ],
+                [
+                  "picked_trellis_metal:dec_splits,rows=2..16,chip=applegpu_g17d",
+                  2
+                ],
+                [
+                  "metal_replay:first_chunk,rows=1..64,chip=applegpu_g17d",
+                  8
+                ],
+                [
+                  "metal_replay:next_chunk,rows=1..64,chip=applegpu_g17d",
+                  64
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 10,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-rtx-3090-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/rtx-3090/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_86",
+        "device": "NVIDIA GeForce RTX 3090",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 25769803776,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 24910810317,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "variant",
+          "reason": "Q8_0 dense weights (21.20 GB) fit default k4 with 305,216 FP8 KV tokens (>=256K target) by leaving optional speculate off; v1 experimental (>=0.6.6) used larger BF16-dense weights requiring bit250 + head_dtype=int4_g32 + mtp=2. Fast option offers k3 + DFlash2."
+        },
+        {
+          "field": "serve",
+          "reason": "Enables guided, drops legacy head_dtype=int4_g32 / mtp=2 / fixed max_batch_rows=1024; full BF16 PLE is auto-selected in 64 GB host RAM."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, think_temperature=1.0, min_p=0.05 vs v1 1.0 / 0.0)."
+        }
+      ],
+      "expect": {
+        "ram_step": 24,
+        "class": "cuda.sm_86.24g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 305216,
+          "max_model_len": 305216,
+          "need_bytes": 24910156032,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 654285,
+          "components": {
+            "ple": "bf16",
+            "speculate": null
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "kv_dtype": "fp8",
+              "slots": 1,
+              "kv_cache_tokens": 305216,
+              "max_model_len": 305216
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f"
+            },
+            "lower": {
+              "compute": "bf16"
+            }
+          },
+          "envelope_min_len": 4,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-rtx-3090-2x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/rtx-3090/2x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_86",
+        "device": "NVIDIA GeForce RTX 3090",
+        "nodes": 2,
+        "fabric": "mesh",
+        "shares_host_memory": false,
+        "device_memory_bytes": 25769803776,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 24910810317,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "chosen",
+          "reason": "Unfit by design: (1) v1 experimental 2x 3090 offered 8K context, removed by the 128K floor; (2) no measured 2x sm_86 per-rank size exists and the resolver never extrapolates multi-node sizes from 1x."
+        }
+      ],
+      "expect": {
+        "ram_step": 24,
+        "class": "cuda.sm_86.24g.2x.mesh",
+        "options": [],
+        "chosen": null,
+        "note_kinds": [
+          "missing_multinode_size"
+        ]
+      }
+    },
+    {
+      "id": "qwen4-rtx-4080-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/rtx-4080/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_89",
+        "device": "NVIDIA GeForce RTX 4080",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 17179869184,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 16535624090,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "variant",
+          "reason": "Q8_0 dense weights fit bit250 (157,504 FP8 KV tokens, below 256K target) as quality and k2 (320K+ FP8 KV) as fast; v1 experimental (>=0.6.6) used larger BF16-dense weights forcing k2 + head_dtype=int4_g32."
+        },
+        {
+          "field": "serve",
+          "reason": "Enables guided, drops legacy head_dtype=int4_g32 and fixed max_batch_rows=512; full BF16 PLE is auto-selected in 64 GB host RAM."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, think_temperature=1.0, min_p=0.05 vs v1 1.0 / 0.0)."
+        }
+      ],
+      "expect": {
+        "ram_step": 16,
+        "class": "cuda.sm_89.16g.1x",
+        "options": [
+          {
+            "variant": "bit250",
+            "role": "quality",
+            "below_target": true,
+            "label": "EXLR8 bit250, 2.50 bpw"
+          },
+          {
+            "variant": "k2",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k2, 2.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "bit250",
+          "role": "quality",
+          "below_target": true,
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 157504,
+          "max_model_len": 157504,
+          "need_bytes": 16535536896,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 87194,
+          "components": {
+            "ple": "bf16",
+            "speculate": null
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "bit250",
+              "kv_dtype": "fp8",
+              "slots": 1,
+              "kv_cache_tokens": 157504,
+              "max_model_len": 157504
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f"
+            },
+            "lower": {
+              "compute": "bf16"
+            }
+          },
+          "envelope_min_len": 2,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-rtx-5090-1x-exlr8-small",
+      "v1_folder": "qwen4-35b-a3b/rtx-5090/1x/exlr8-small-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "device": "NVIDIA GeForce RTX 5090",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 34359738368,
+        "host_memory_bytes": 34359738368,
+        "room_bytes": 33136836608,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "weights.hf",
+          "reason": "Uses unified Q8_0 dense + nf4_row PLE commit (@d3642c14) automatically selected for 32 GB host RAM instead of a separate exlr8-small folder with BF16-dense + MXFP8 repacking."
+        },
+        {
+          "field": "lower.shape",
+          "reason": "Inherits sm_120 k4 kernel tuning shared across RTX 5090 and RTX PRO 6000 (no product-level split in overlay tree)."
+        },
+        {
+          "field": "serve",
+          "reason": "Dynamic KV pool sizes to 870,272 FP8 tokens across 2 slots (vs fixed 163,840 across 4 slots); enables spec_adaptive via dflash2 rung and drops weight_dtype/head_dtype=mxfp8 for native Q8_0 dense."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, think_temperature=1.0, min_p=0.05 vs v1 1.0 / 0.0)."
+        }
+      ],
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 870272,
+          "max_model_len": 870272,
+          "need_bytes": 33136716288,
+          "host_bytes": 10560000000,
+          "headroom_bytes": 120320,
+          "components": {
+            "ple": "nf4_row",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 2,
+              "kv_cache_tokens": 870272,
+              "max_model_len": 870272
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@d3642c1435a1e1c5e685a44bdb01bc6bf125c853",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "flash_sunk_cuda:fp8_min_blocks,chip=sm_120",
+                  2
+                ],
+                [
+                  "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                  5
+                ],
+                [
+                  "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                  16384
+                ],
+                [
+                  "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                  4
+                ],
+                [
+                  "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                  766
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 11,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-rtx-5090-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/rtx-5090/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "device": "NVIDIA GeForce RTX 5090",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 34359738368,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 33136836608,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "weights.hf",
+          "reason": "Uses unified Q8_0 dense + full BF16 PLE commit (@73fae1d0) automatically selected for 64 GB host RAM instead of BF16-dense (@161790ba) + MXFP8 repacking."
+        },
+        {
+          "field": "lower.shape",
+          "reason": "Inherits sm_120 k4 kernel tuning shared across RTX 5090 and RTX PRO 6000."
+        },
+        {
+          "field": "serve",
+          "reason": "Dynamic KV pool sizes to 870,272 FP8 tokens across 2 slots (vs fixed 163,840 across 4 slots); enables spec_adaptive via dflash2 rung and drops weight_dtype/head_dtype=mxfp8 for native Q8_0 dense."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, think_temperature=1.0, min_p=0.05 vs v1 1.0 / 0.0)."
+        }
+      ],
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 870272,
+          "max_model_len": 870272,
+          "need_bytes": 33136716288,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 120320,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 2,
+              "kv_cache_tokens": 870272,
+              "max_model_len": 870272
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "flash_sunk_cuda:fp8_min_blocks,chip=sm_120",
+                  2
+                ],
+                [
+                  "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                  5
+                ],
+                [
+                  "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                  16384
+                ],
+                [
+                  "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                  4
+                ],
+                [
+                  "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                  766
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 11,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-rtx-pro-6000-1x-bf16",
+      "v1_folder": "qwen4-35b-a3b/rtx-pro-6000/1x/bf16-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "device": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 103079215104,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 100400000000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "variant": "bf16"
+      },
+      "differences": [
+        {
+          "field": "weights.hf",
+          "reason": "Uses the current official BF16 commit (@c93e56b8, matching Spark and Mac Studio) instead of v1 older pin (@c06f0c19)."
+        },
+        {
+          "field": "serve.kv_cache_tokens",
+          "reason": "Resolver sizes FP8 KV pool dynamically from room_bytes (5,032,192 tokens vs fixed 4,194,304)."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        },
+        {
+          "field": "serve.spec_adaptive",
+          "reason": "Unified on the dflash2 component rung."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, min_p=0.05 vs v1 0.7 / 0.15)."
+        }
+      ],
+      "expect": {
+        "ram_step": 96,
+        "class": "cuda.sm_120.96g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "bf16",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 5032192,
+          "max_model_len": 1048576,
+          "need_bytes": 100399846504,
+          "host_bytes": 0,
+          "headroom_bytes": 153496,
+          "components": {
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "spec_adaptive": true,
+              "weight_dtype": "mxfp8",
+              "head_dtype": "mxfp8",
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 5032192,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "flash_sunk_cuda:fp8_min_blocks,chip=sm_120",
+                  2
+                ],
+                [
+                  "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                  5
+                ],
+                [
+                  "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                  16384
+                ],
+                [
+                  "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                  4
+                ],
+                [
+                  "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                  766
+                ],
+                [
+                  "cuda_picked_bf16:evict,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "cuda_picked_bf16:warps,rows=1..1,chip=sm_120",
+                  6
+                ],
+                [
+                  "cuda_picked_bf16:max_rows,rows=2..256,chip=sm_120",
+                  512
+                ],
+                [
+                  "cuda_picked_bf16:evict,rows=2..256,chip=sm_120",
+                  0
+                ],
+                [
+                  "cuda_picked_bf16:rn,rows=2..256,chip=sm_120",
+                  1
+                ],
+                [
+                  "cuda_picked_bf16:warps,rows=2..256,chip=sm_120",
+                  4
+                ],
+                [
+                  "cuda_picked_bf16:min_blocks,rows=2..256,chip=sm_120",
+                  1
+                ],
+                [
+                  "cuda_picked_bf16:mix_min_blocks,rows=2..256,chip=sm_120",
+                  4
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 15,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-rtx-pro-6000-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/rtx-pro-6000/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "device": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 103079215104,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 100400000000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "weights.hf",
+          "reason": "Uses native Q8_0 dense + full BF16 PLE (@73fae1d0, matching v1 profile.q8) uniformly across all EXLR8 variants rather than MXFP8-repacked BF16 dense."
+        },
+        {
+          "field": "serve",
+          "reason": "Dynamic FP8 KV pool sizes to 6,396,288 tokens across 16 slots (vs fixed 5,505,024); enables spec_adaptive via dflash2 rung and drops weight_dtype/head_dtype=mxfp8 and fixed max_batch_rows=4096."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, min_p=0.05 vs v1 0.7 / 0.1)."
+        }
+      ],
+      "expect": {
+        "ram_step": 96,
+        "class": "cuda.sm_120.96g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 6396288,
+          "max_model_len": 1048576,
+          "need_bytes": 100399383040,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 616960,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 6396288,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "flash_sunk_cuda:fp8_min_blocks,chip=sm_120",
+                  2
+                ],
+                [
+                  "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                  5
+                ],
+                [
+                  "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                  16384
+                ],
+                [
+                  "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                  4
+                ],
+                [
+                  "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                  766
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 15,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-rtx-pro-6000-1x-fp8",
+      "v1_folder": "qwen4-35b-a3b/rtx-pro-6000/1x/fp8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "device": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 103079215104,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 100400000000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "variant": "fp8"
+      },
+      "differences": [
+        {
+          "field": "serve.kv_cache_tokens",
+          "reason": "Resolver sizes FP8 KV pool dynamically from room_bytes (4,934,400 tokens vs fixed 4,194,304)."
+        },
+        {
+          "field": "serve.max_batch_rows",
+          "reason": "Omitted from base so tesserax uses the default batch-row budget matching measured tesserax size scratch."
+        },
+        {
+          "field": "serve.spec_adaptive",
+          "reason": "Unified on the dflash2 component rung."
+        },
+        {
+          "field": "config.generation_config.json",
+          "reason": "Unified in model.json base (temperature=0.8, min_p=0.05 vs v1 0.7 / 0.15)."
+        }
+      ],
+      "expect": {
+        "ram_step": 96,
+        "class": "cuda.sm_120.96g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "fp8",
+          "role": null,
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 4934400,
+          "max_model_len": 1048576,
+          "need_bytes": 100399778816,
+          "host_bytes": 0,
+          "headroom_bytes": 221184,
+          "components": {
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "spec_adaptive": true,
+              "weight_dtype": "mxfp8",
+              "head_dtype": "mxfp8",
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 4934400,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "Qwen/Qwen4-35B-A3B-FP8@96ea0a8503cae69ab63ba4710bce595e50d2998e",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                  5
+                ],
+                [
+                  "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                  16384
+                ],
+                [
+                  "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                  4
+                ],
+                [
+                  "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                  766
+                ],
+                [
+                  "cuda_picked_bf16:evict,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "cuda_picked_bf16:warps,rows=1..1,chip=sm_120",
+                  6
+                ],
+                [
+                  "cuda_picked_bf16:max_rows,rows=2..256,chip=sm_120",
+                  512
+                ],
+                [
+                  "cuda_picked_bf16:evict,rows=2..256,chip=sm_120",
+                  0
+                ],
+                [
+                  "cuda_picked_bf16:rn,rows=2..256,chip=sm_120",
+                  1
+                ],
+                [
+                  "cuda_picked_bf16:warps,rows=2..256,chip=sm_120",
+                  4
+                ],
+                [
+                  "cuda_picked_bf16:min_blocks,rows=2..256,chip=sm_120",
+                  5
+                ],
+                [
+                  "cuda_picked_bf16:mix_min_blocks,rows=2..256,chip=sm_120",
+                  6
+                ],
+                [
+                  "cuda_bf16_multi:warps,rows=1..1,chip=sm_120",
+                  2
+                ],
+                [
+                  "cuda_bf16_multi:min_blocks,rows=1..1,chip=sm_120",
+                  4
+                ],
+                [
+                  "cuda_bf16_multi:narrow_max_n,rows=1..16,chip=sm_120",
+                  32768
+                ],
+                [
+                  "cuda_bf16_multi:swiglu_narrow_max_n,rows=1..16,chip=sm_120",
+                  262144
+                ],
+                [
+                  "cuda_bf16_multi:narrow_warps,rows=1..1,chip=sm_120",
+                  12
+                ],
+                [
+                  "cuda_bf16_multi:narrow_min_k,rows=1..1,chip=sm_120",
+                  4096
+                ],
+                [
+                  "cuda_bf16_multi:narrow_min_trips,rows=1..1,chip=sm_120",
+                  3
+                ],
+                [
+                  "cuda_bf16_multi:narrow_warps,rows=2..16,chip=sm_120",
+                  6
+                ],
+                [
+                  "cuda_bf16_multi:unroll_max_rows,rows=2..16,chip=sm_120",
+                  5
+                ],
+                [
+                  "cuda_gdn_ab:warps,rows=1..16,chip=sm_120",
+                  8
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 15,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-strix-halo-1x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/strix-halo/1x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "rocm",
+        "device_arch": "gfx1151",
+        "device": "Radeon 8060S Graphics",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 128849018880,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "weights.hf",
+          "reason": "Upgrades from v1 experimental BF16-dense (@161790ba) + head_dtype=int4_g32 to unified Q8_0 dense + full BF16 PLE (@73fae1d0)."
+        },
+        {
+          "field": "serve",
+          "reason": "Dynamic FP8 KV pool sizes to 5,368,192 tokens across 16 slots (vs fixed 2,097,152 across 8 slots); drops head_dtype=int4_g32 and fixed max_batch_rows=1024, enables spec_adaptive via dflash2 rung."
+        },
+        {
+          "field": "config.generation_config.json.temperature",
+          "reason": "Unified in model.json base (0.8 vs v1 0.7)."
+        }
+      ],
+      "expect": {
+        "ram_step": 128,
+        "class": "rocm.gfx1151.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 16,
+          "kv_cache_tokens": 5368192,
+          "max_model_len": 1048576,
+          "need_bytes": 128848736896,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 281984,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 16,
+              "kv_cache_tokens": 5368192,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16"
+            }
+          },
+          "envelope_min_len": 10,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "qwen4-v100-4x-exlr8",
+      "v1_folder": "qwen4-35b-a3b/v100/4x/exlr8-tessera",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_70",
+        "device": "Tesla V100-SXM2-16GB",
+        "nodes": 4,
+        "fabric": "mesh",
+        "shares_host_memory": false,
+        "device_memory_bytes": 17179869184,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 16320875725,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "differences": [
+        {
+          "field": "chosen",
+          "reason": "Unfit by design: (1) v1 experimental 4x V100 offered 8K context, removed by the 128K floor; (2) no measured 4x sm_70 per-rank size exists and the resolver never extrapolates multi-node sizes from 1x."
+        }
+      ],
+      "expect": {
+        "ram_step": 16,
+        "class": "cuda.sm_70.16g.4x.mesh",
+        "options": [],
+        "chosen": null,
+        "note_kinds": [
+          "missing_multinode_size"
+        ]
+      }
+    },
+    {
+      "id": "edge-unknown-chip-m6-mini",
+      "note": "Unknown future Apple chip (applegpu_g18g) stops at the metal backend node and still resolves using model.json.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g18g",
+        "device": "Apple M6",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 68719476736,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 51539607552,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 64,
+        "class": "metal.applegpu_g18g.64g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 4,
+          "kv_cache_tokens": 1470208,
+          "max_model_len": 1048576,
+          "need_bytes": 51539477504,
+          "host_bytes": 10560000000,
+          "headroom_bytes": 130048,
+          "components": {
+            "ple": "nf4_row",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 4,
+              "kv_cache_tokens": 1470208,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@d3642c1435a1e1c5e685a44bdb01bc6bf125c853",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            }
+          },
+          "envelope_min_len": 9,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "edge-tesserax-version-gate-skip",
+      "note": "Old tesserax 0.7.3 skips sm_12* overlay and >=0.7.4 variants with upgrade_tesserax notes.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "device": "NVIDIA GB10",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 134217728000,
+        "tesserax": "0.7.3"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [],
+        "chosen": null,
+        "note_kinds": [
+          "overlay_skipped_tesserax",
+          "upgrade_tesserax"
+        ]
+      }
+    },
+    {
+      "id": "edge-opt-in-nvfp4-kv",
+      "note": "Explicit opt-in NVFP4 KV ask on DGX Spark uses 7692 B/tok and never auto-selects without ask.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_121",
+        "device": "NVIDIA GB10",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 134217728000,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "variant": "bf16",
+        "kv_dtype": "nvfp4",
+        "slots": 16
+      },
+      "expect": {
+        "ram_step": 128,
+        "class": "cuda.sm_121.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "bf16",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "nvfp4",
+          "slots": 16,
+          "kv_cache_tokens": 12361152,
+          "max_model_len": 1048576,
+          "need_bytes": 134217567616,
+          "host_bytes": 0,
+          "headroom_bytes": 160384,
+          "components": {
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "spec_adaptive": true,
+              "weight_dtype": "mxfp8",
+              "head_dtype": "mxfp8",
+              "kv_dtype": "nvfp4",
+              "slots": 16,
+              "kv_cache_tokens": 12361152,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "cuda_picked_bf16:grp_min_rows,rows=1..256,chip=sm_121",
+                  8
+                ],
+                [
+                  "cuda_mxfp8_verify:m16_min_blocks,rows=1..256,chip=sm_121",
+                  2
+                ],
+                [
+                  "cuda_mxfp8_verify:min_groups,rows=1..256,chip=sm_121",
+                  48
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 15,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "edge-opt-in-int4-kv-metal",
+      "note": "Explicit opt-in INT4 KV ask on M5 Pro 64 GB uses 7692 B/tok.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g17s",
+        "device": "Apple M5 Pro",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 68719476736,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 51539607552,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "kv_dtype": "int4",
+        "slots": 4
+      },
+      "expect": {
+        "ram_step": 64,
+        "class": "metal.applegpu_g17s.64g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "int4",
+          "slots": 4,
+          "kv_cache_tokens": 2326464,
+          "max_model_len": 1048576,
+          "need_bytes": 51539266816,
+          "host_bytes": 10560000000,
+          "headroom_bytes": 340736,
+          "components": {
+            "ple": "nf4_row",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "int4",
+              "slots": 4,
+              "kv_cache_tokens": 2326464,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@d3642c1435a1e1c5e685a44bdb01bc6bf125c853",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16"
+            }
+          },
+          "envelope_min_len": 9,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "edge-ask-components-mtp3",
+      "note": "Explicit ask.components.speculate = mtp3 switches from DFlash2 to native MTP-3 without drafter weights.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "metal",
+        "device_arch": "applegpu_g17d",
+        "device": "Apple M5 Ultra",
+        "nodes": 1,
+        "shares_host_memory": true,
+        "device_memory_bytes": 137438953472,
+        "host_memory_bytes": 137438953472,
+        "room_bytes": 115964116992,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "components": {
+          "speculate": "mtp3"
+        }
+      },
+      "expect": {
+        "ram_step": 128,
+        "class": "metal.applegpu_g17d.128g.1x",
+        "options": [
+          {
+            "variant": "bf16",
+            "role": "quality",
+            "below_target": false,
+            "label": "Official BF16 weights"
+          },
+          {
+            "variant": "k4",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "fast",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 8,
+          "kv_cache_tokens": 4057536,
+          "max_model_len": 1048576,
+          "need_bytes": 115963697408,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 419584,
+          "components": {
+            "ple": "bf16",
+            "speculate": "mtp3"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "mtp": 3,
+              "spec_adaptive": true,
+              "no_host_embed": true,
+              "kv_dtype": "fp8",
+              "slots": 8,
+              "kv_cache_tokens": 4057536,
+              "max_model_len": 1048576
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f"
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "lanes_metal:wide_single,rows=1,chip=applegpu_g17d",
+                  1
+                ],
+                [
+                  "lanes_metal:wide_simds,rows=1,chip=applegpu_g17d",
+                  4
+                ],
+                [
+                  "picked_trellis_metal:group_min_rows,chip=applegpu_g17d",
+                  128
+                ],
+                [
+                  "picked_trellis_metal:dec_splits,rows=1,chip=applegpu_g17d",
+                  8
+                ],
+                [
+                  "picked_trellis_metal:dec_splits,rows=2..16,chip=applegpu_g17d",
+                  2
+                ],
+                [
+                  "metal_replay:first_chunk,rows=1..64,chip=applegpu_g17d",
+                  8
+                ],
+                [
+                  "metal_replay:next_chunk,rows=1..64,chip=applegpu_g17d",
+                  64
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 10,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "edge-ask-components-none-and-required",
+      "note": "Asking speculate=none disables speculation while asking ple=none on required ple emits required_component_cannot_be_none.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "device": "NVIDIA GeForce RTX 5090",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 34359738368,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 33136836608,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "components": {
+          "speculate": "none",
+          "ple": "none"
+        }
+      },
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 981056,
+          "max_model_len": 981056,
+          "need_bytes": 33136480512,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 356096,
+          "components": {
+            "ple": "bf16",
+            "speculate": null
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "kv_dtype": "fp8",
+              "slots": 2,
+              "kv_cache_tokens": 981056,
+              "max_model_len": 981056
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f"
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  128
+                ],
+                [
+                  "flash_sunk_cuda:fp8_min_blocks,chip=sm_120",
+                  2
+                ],
+                [
+                  "cuda_decode_sunk:max_rows,rows=1..1,chip=sm_120",
+                  1
+                ],
+                [
+                  "fast_gemv_mxfp8:narrow_warps,rows=1..1,chip=sm_120",
+                  5
+                ],
+                [
+                  "argmax:chunk_min_width,rows=4..4,chip=sm_120",
+                  16384
+                ],
+                [
+                  "fast_mm_mxfp8_sk:min_blocks,rows=4..4,chip=sm_120",
+                  4
+                ],
+                [
+                  "fast_mm_mxfp8:tall_min_groups,rows=8..8,chip=sm_120",
+                  766
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 11,
+          "has_opt_in_kv": true
+        },
+        "note_kinds": [
+          "required_component_cannot_be_none"
+        ]
+      }
+    },
+    {
+      "id": "edge-plugged-in-overlay-and-unknown-variant",
+      "note": "Later plugged-in overlay document overrides official lower.shape and skips unknown variant names with a warning.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b",
+        "qwen4-custom-pack"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "device": "NVIDIA GeForce RTX 5090",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 34359738368,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 33136836608,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 32,
+        "class": "cuda.sm_120.32g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 870272,
+          "max_model_len": 870272,
+          "need_bytes": 33136716288,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 120320,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 2,
+              "kv_cache_tokens": 870272,
+              "max_model_len": 870272
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16",
+              "shape": [
+                [
+                  "spec:suffix_max",
+                  64
+                ]
+              ]
+            }
+          },
+          "envelope_min_len": 11,
+          "has_opt_in_kv": true
+        },
+        "note_kinds": [
+          "unknown_variant_in_overlay"
+        ]
+      }
+    },
+    {
+      "id": "edge-single-fitting-variant-no-role",
+      "note": "Tight 14.5 GiB discrete CUDA GPU fits only k2, yielding one option with role=null and below_target=true.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [
+        "qwen4-35b-a3b"
+      ],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_89",
+        "device": "NVIDIA GeForce RTX 4070 Ti Super",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 17179869184,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 15569256448,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 16,
+        "class": "cuda.sm_89.16g.1x",
+        "options": [
+          {
+            "variant": "k2",
+            "role": null,
+            "below_target": true,
+            "label": "EXLR8 k2, 2.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k2",
+          "role": null,
+          "below_target": true,
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 132672,
+          "max_model_len": 132672,
+          "need_bytes": 15568714496,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 541952,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k2",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 1,
+              "kv_cache_tokens": 132672,
+              "max_model_len": 132672
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            },
+            "lower": {
+              "compute": "bf16"
+            }
+          },
+          "envelope_min_len": 2,
+          "has_opt_in_kv": true
+        }
+      }
+    },
+    {
+      "id": "edge-non-kv-model-detect",
+      "note": "Non-KV detection model passes through serve.slots without context envelope or KV sizing.",
+      "model_ref": "yolo26-s",
+      "overlay_refs": [],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_89",
+        "device": "NVIDIA GeForce RTX 4090",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 25769803776,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 24696061952,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 24,
+        "class": "cuda.sm_89.24g.1x",
+        "options": [
+          {
+            "variant": "fp16",
+            "role": null,
+            "below_target": false,
+            "label": "FP16 weights"
+          }
+        ],
+        "chosen": {
+          "variant": "fp16",
+          "role": null,
+          "below_target": false,
+          "kv_dtype": null,
+          "slots": 4,
+          "kv_cache_tokens": null,
+          "max_model_len": null,
+          "need_bytes": 512000000,
+          "host_bytes": 0,
+          "headroom_bytes": 24184061952,
+          "components": {},
+          "recipe": {
+            "name": "yolo26-s",
+            "serve": {
+              "task": "detect",
+              "served_model_name": "yolo26-s",
+              "slots": 4
+            },
+            "weights": {
+              "hf": "kindlingai/yolo26-s@0123456789abcdef0123456789abcdef01234567"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "edge-no-overlays-definition-only",
+      "note": "Machine with no matching overlays resolves cleanly from model.json alone.",
+      "model_ref": "qwen4-35b-a3b",
+      "overlay_refs": [],
+      "machine": {
+        "backend": "intel",
+        "device_arch": "xe2",
+        "device": "Intel Arc B580",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 34359738368,
+        "host_memory_bytes": 68719476736,
+        "room_bytes": 32212254720,
+        "tesserax": "0.8.2"
+      },
+      "ask": {},
+      "expect": {
+        "ram_step": 32,
+        "class": "intel.xe2.32g.1x",
+        "options": [
+          {
+            "variant": "k4",
+            "role": "quality",
+            "below_target": false,
+            "label": "EXLR8 k4, 4.00 bpw"
+          },
+          {
+            "variant": "k3",
+            "role": "fast",
+            "below_target": false,
+            "label": "EXLR8 k3, 3.00 bpw"
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": "quality",
+          "below_target": false,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 749888,
+          "max_model_len": 749888,
+          "need_bytes": 32211742464,
+          "host_bytes": 40960000000,
+          "headroom_bytes": 512256,
+          "components": {
+            "ple": "bf16",
+            "speculate": "dflash2"
+          },
+          "recipe": {
+            "name": "qwen4-35b-a3b",
+            "serve": {
+              "task": "generate",
+              "served_model_name": "qwen4-35b-a3b",
+              "reuse_prefix": true,
+              "guided": true,
+              "sampling_defaults": "model",
+              "manifest": "k4",
+              "spec_adaptive": true,
+              "kv_dtype": "fp8",
+              "slots": 2,
+              "kv_cache_tokens": 749888,
+              "max_model_len": 749888
+            },
+            "config": {
+              "generation_config.json": {
+                "temperature": 0.8,
+                "think_temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20,
+                "min_p": 0.05
+              }
+            },
+            "weights": {
+              "hf": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4@73fae1d0c5861237fa3f8b046edf25f8b27bdb4f",
+              "extra": {
+                "draft": "kindlingai/Qwen4-35B-A3B-DFlash2-exlr8-k4@ec4c13c2345b646b92a2dcff0f6715f6da517fb8"
+              }
+            }
+          },
+          "envelope_min_len": 7,
+          "has_opt_in_kv": true
+        }
+      }
+    }
+  ]
+}
