@@ -26,6 +26,16 @@ pub(crate) struct Place {
     pub(crate) bytes: usize,
 }
 
+impl Place {
+    fn new(buffer: usize, offset: usize, bytes: usize) -> Self {
+        Self {
+            buffer,
+            offset,
+            bytes,
+        }
+    }
+}
+
 /// Copies `len` bytes from `src` at `src_at` into `dst`.
 fn copy_span(
     src: &Buffer,
@@ -698,11 +708,7 @@ impl Held {
                 return None;
             }
             let matches = entries.iter().all(|&(key, offset, bytes)| {
-                let want = Place {
-                    buffer: p.buffer,
-                    offset,
-                    bytes,
-                };
+                let want = Place::new(p.buffer, offset, bytes);
                 self.weights
                     .get(&key)
                     .is_some_and(|list| list.contains(&want))
@@ -742,16 +748,28 @@ impl Held {
         self.generation = self.generation.wrapping_add(1);
         for &(key, offset, bytes) in entries {
             let list = self.weights.entry(key).or_default();
-            let place = Place {
-                buffer: at,
-                offset,
-                bytes,
-            };
+            let place = Place::new(at, offset, bytes);
             if !list.contains(&place) {
                 list.push(place);
             }
         }
         Ok(at)
+    }
+
+    /// Held kept arena in `zone` with `need` bytes and `entries`.
+    pub(crate) fn match_kept_buf(
+        &self,
+        zone: u32,
+        need: usize,
+        entries: &[(u32, usize, usize)],
+    ) -> Option<usize> {
+        let first = self.kept.get(&entries[0].0)?;
+        let buf = &self.all[first.buffer];
+        let same = |&(index, offset, bytes): &(u32, usize, usize)| {
+            self.kept.get(&index) == Some(&Place::new(first.buffer, offset, bytes))
+        };
+        let fits = buf.zone == zone && buf.bytes() >= need && entries.iter().all(same);
+        fits.then_some(first.buffer)
     }
 
     /// Reuses a matching kept arena, else copies live bytes.
@@ -764,21 +782,8 @@ impl Held {
         replaced: &mut bool,
     ) -> Result<usize, Error> {
         let need = plan_bytes.max(LEAST);
-        if let Some(first) = self.kept.get(&entries[0].0).copied() {
-            let buf = &self.all[first.buffer];
-            if buf.zone == zone && buf.bytes() >= need {
-                let matches = entries.iter().all(|&(index, offset, bytes)| {
-                    let want = Place {
-                        buffer: first.buffer,
-                        offset,
-                        bytes,
-                    };
-                    self.kept.get(&index) == Some(&want)
-                });
-                if matches {
-                    return Ok(first.buffer);
-                }
-            }
+        if let Some(at) = self.match_kept_buf(zone, need, entries) {
+            return Ok(at);
         }
         let mut buf = alloc(zone, need, Holds::Kept)?;
         for &(index, offset, bytes) in entries {
@@ -812,14 +817,7 @@ impl Held {
         };
         self.generation = self.generation.wrapping_add(1);
         for &(index, offset, bytes) in entries {
-            self.kept.insert(
-                index,
-                Place {
-                    buffer: at,
-                    offset,
-                    bytes,
-                },
-            );
+            self.kept.insert(index, Place::new(at, offset, bytes));
         }
         Ok(at)
     }

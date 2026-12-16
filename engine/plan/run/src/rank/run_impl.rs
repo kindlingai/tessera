@@ -165,11 +165,7 @@ impl<T: Transport> Run for Rank<T> {
                         slot,
                         min_bytes: bytes,
                     })?;
-                    if hit != TapStageOut::Done
-                        && let Some(grid) = &mut self.grid
-                    {
-                        grid.pause()?;
-                    }
+                    self.pause_if(hit != TapStageOut::Done)?;
                     self.runner.run_mut().tap_stage(op)
                 })();
                 if self.transport.ranks() <= 1 {
@@ -207,9 +203,7 @@ impl<T: Transport> Run for Rank<T> {
                 if has != TapStageOut::Done {
                     return Ok(TapStageOut::Done);
                 }
-                if let Some(grid) = &mut self.grid {
-                    grid.pause()?;
-                }
+                self.pause_if(true)?;
             }
             _ => {}
         }

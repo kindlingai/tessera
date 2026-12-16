@@ -287,10 +287,7 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
     let (src, dst) = (step.reads[0], step.write);
     match step.kernel.name() {
         AllReduce::NAME => match (src.form.name(), dst.form.name()) {
-            ("f32", "f32") => {
-                grid.sum(from, to, dst.len, wire(step))?;
-                Ok(true)
-            }
+            ("f32", "f32") => grid.sum(from, to, dst.len, wire(step)).map(|()| true),
             ("bf16", "bf16") => grid.sum_bf16(from, to, dst.len, wire(step)),
             _ => Ok(false),
         },
@@ -663,7 +660,7 @@ impl<T: Transport> Rank<T> {
         Ok(())
     }
 
-    /// A host gather of each rank's rows, or of contiguous owned rows.
+    /// Host gather of rank rows, or of contiguous owned rows.
     fn gather(&mut self, step: &Step) -> Result<(), Error> {
         let start = Instant::now();
         let part = self.runner.run().read(step.reads[0])?;

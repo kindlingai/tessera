@@ -216,10 +216,8 @@ pub fn pressure(settings: &Settings) -> tessera_gpukit::pressure::Snapshot {
 /// Pinned memory on the GPU `settings` picks, if any.
 pub fn pinning(settings: &Settings) -> Option<Arc<dyn Pinning>> {
     configure(settings);
-    if let Ok(pins) = tessera_gpukit::backend::dispatch(settings.gpu().filter(|b| b.pins()), Pins) {
-        return pins;
-    }
-    None
+    let gpu = settings.gpu().filter(|b| b.pins());
+    tessera_gpukit::backend::dispatch(gpu, Pins).ok().flatten()
 }
 
 /// Unit structs whose `OnGpu` work is one expression over `D`.

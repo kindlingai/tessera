@@ -166,22 +166,9 @@ impl Held {
             } else if !kept[b].is_empty() {
                 let entries = crate::held::kept_spans(&mut kept[b], bytes);
                 let need = bytes.max(LEAST);
-                let hit = self.kept.get(&entries[0].0).copied().filter(|first| {
-                    let buf = &self.all[first.buffer];
-                    buf.zone == zone
-                        && buf.bytes() >= need
-                        && entries.iter().all(|&(index, offset, len)| {
-                            self.kept.get(&index)
-                                == Some(&crate::held::Place {
-                                    buffer: first.buffer,
-                                    offset,
-                                    bytes: len,
-                                })
-                        })
-                });
-                if let Some(first) = hit {
-                    if reused_k.insert(first.buffer) {
-                        total = total.saturating_add(self.all[first.buffer].bytes() as u64);
+                if let Some(at) = self.match_kept_buf(zone, need, &entries) {
+                    if reused_k.insert(at) {
+                        total = total.saturating_add(self.all[at].bytes() as u64);
                     }
                 } else {
                     for &(index, _, _) in &entries {
