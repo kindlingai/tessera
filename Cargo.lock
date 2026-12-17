@@ -2598,6 +2598,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-composites",
  "tessera-cuda-rocm-trellis",
+ "tessera-cuda-trellis-a8",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
@@ -2654,6 +2655,7 @@ dependencies = [
  "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-rocm-kernels",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
