@@ -183,7 +183,8 @@ static inline bool qs_next_slot(
     local uint *sm_lead,
     local ulong *sm_base,
     uint *done,
-    uint *cur_out) {
+    uint *cur_out,
+    uint *cur_max_out) {
     if (tid == 0u) {
         uint pick = QS_NONE;
         for (uint i = 0u; i < nr; i++) {
@@ -216,6 +217,7 @@ static inline bool qs_next_slot(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     *cur_out = cur;
+    *cur_max_out = cur_max;
     return true;
 }
 
@@ -299,9 +301,10 @@ kernel void qs_score_t(
     uint rb = sg >> 2u;
     uint cb = sg & 3u;
     uint cur = 0u;
+    uint cur_max = 0u;
     while (qs_next_slot(tid, nr, b0, block_topk, flags, blocks, dim, compress, kept_param,
                         page_shift, page_mask, page_table, sm_slot, sm_comp, &sm_lead, sm_base,
-                        &done, &cur)) {
+                        &done, &cur, &cur_max)) {
 
         // True when a subgroup row is active for `cur`.
         uint sg_active = 0u;
@@ -447,9 +450,10 @@ kernel void qs_score_t(
     uint my_slot = sm_slot[ty];
     uint my_comp = sm_comp[ty];
     uint cur = 0u;
+    uint cur_max = 0u;
     while (qs_next_slot(tid, nr, b0, block_topk, flags, blocks, dim, compress, kept_param,
                         page_shift, page_mask, page_table, sm_slot, sm_comp, &sm_lead, sm_base,
-                        &done, &cur)) {
+                        &done, &cur, &cur_max)) {
         uint active = (ty < nr && my_comp > block_topk && my_slot == cur) ? 1u : 0u;
         float tot[QS_COLS];
 #pragma unroll
