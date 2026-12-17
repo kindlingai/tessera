@@ -685,9 +685,9 @@ jobs:
         if: matrix.arch == 'amd64'
         run: |
           docker run --rm tessera-dev:check bash -euo pipefail -c '
-            hipcc --version
+            hipcc --version | grep -q "HIP version: 7\."
             rocprofv3 --help > /dev/null
-            which rocminfo rocm-smi amd-smi
+            for t in rocminfo rocm-smi amd-smi; do [ "$(command -v "$t")" = "/opt/rocm/bin/$t" ]; done
           '
       - if: env.PUBLISH == 'true'
         id: push

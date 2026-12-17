@@ -97,15 +97,22 @@ COPY --from=bin /tesserax /usr/local/bin/tesserax
 # The dev-<arch> stages add the GPU SDKs for that architecture.
 FROM runtime-arm64 AS dev-arm64
 
-# runtime-amd64 holds the ROCm apt source. libdw1t64 provides libdw.so.1
-# for rocprofv3.
+# runtime-amd64 holds the ROCm apt source. The pin stops apt from taking
+# the older Ubuntu hipcc and rocminfo, whose version strings sort higher.
+# libdw1t64 provides libdw.so.1 for rocprofv3. HIP_PLATFORM stops hipcc
+# from selecting nvcc.
 FROM runtime-amd64 AS dev-amd64
 
+COPY <<'EOF' /etc/apt/preferences.d/rocm-pin-600
+Package: *
+Pin: release o=repo.radeon.com
+Pin-Priority: 600
+EOF
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         hip-dev hipcc rocm-llvm rocm-device-libs rocminfo rocprofiler-sdk libdw1t64 rocm-smi-lib amd-smi-lib \
     && rm -rf /var/lib/apt/lists/*
-ENV PATH=/opt/rocm/bin:$PATH
+ENV PATH=/opt/rocm/bin:$PATH HIP_PLATFORM=amd
 
 FROM dev-${TARGETARCH} AS dev
 ARG CUDA_PKG
