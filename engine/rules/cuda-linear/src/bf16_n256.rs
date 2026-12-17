@@ -10,9 +10,7 @@ use tessera_linear::io::{epi_accepts, mx8_code, push_epi_reads, weight_x_accepts
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::{
-    Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, load_key,
-};
+use tessera_lower::{Compute, Draft, Kernel, Load, Needs, Read, Shape, T, Tree, load_key};
 
 pub(crate) const SRC: &str = include_str!("bf16_n256.cu");
 const SMEM_BYTES: usize = 73_728;
