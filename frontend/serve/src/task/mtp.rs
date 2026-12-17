@@ -12,6 +12,7 @@ use super::generate::{
 };
 use super::tune::{ReloadMode, Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
+use crate::lower::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use tessera_engine::{
     DualSpeculate, Engine, Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Probe,
     Recipe, Settings, SpecLen,
 };
-use tessera_tasks::tune::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 
 super::entry!(Entry {
     task: "generate",
@@ -232,8 +232,15 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let res = (o.slots * (pair.draft_k + 1), drafter.held_bytes(), |p| {
         drafter.peak_bytes(p)
     });
-    let (mut engine, target, recipe) =
-        open_target(load, target_links, pair.target, s, &Knobs::default(), res)?;
+    let (mut engine, target, recipe) = open_target(
+        load,
+        target_links,
+        pair.target,
+        s,
+        &Knobs::default(),
+        res,
+        None,
+    )?;
     let (secs, dev, dk, slots) = (
         b.start.elapsed().as_secs_f64(),
         engine.device(),
@@ -437,7 +444,7 @@ fn serve_mtp(
             let fb = fallback;
             fallback = true;
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
-            let mut engine = open_engine(o, None, parts, r, settings)?;
+            let mut engine = open_engine(o, None, parts, r, settings, None)?;
             let dr = if fb {
                 kept.draft_recipe.clone()
             } else if let Some(dr) = explicit_draft {
@@ -588,7 +595,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (v, held) = (o.slots.saturating_mul(depth + 1), drafter.held_bytes());
     let res = (v, held, |pre| drafter.peak_bytes(depth, pre));
     let (mut engine, mut target, recipe) =
-        open_target(load, target_links, target, s, &Knobs::default(), res)?;
+        open_target(load, target_links, target, s, &Knobs::default(), res, None)?;
     let mtp_kv = ready_mtp_kv(o, &settings, &mut engine, &mut drafter, &o.progress)?;
     let secs = b.start.elapsed().as_secs_f64();
     let (dev, lyr, slots) = (engine.device(), layer.layer, o.slots);
@@ -706,6 +713,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         &spec_defaults,
         (v, held, peak),
+        None,
     )?;
     let _ = ready_mtp_kv(o, &settings, &mut engine, &mut mtp, &o.progress)?;
     let seconds = b.start.elapsed().as_secs_f64();
