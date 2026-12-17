@@ -1,7 +1,8 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
 mod common;
 use common::{
-    cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity, tuned,
+    cases, cuda_plat, cuda_platform as live_cuda, device_run, fixed_meta, packed_weight, parity,
+    tuned,
 };
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;

@@ -1,8 +1,8 @@
 //! Lowering and CUDA parity tests for small-batch MXFP8 matmul.
 mod common;
 use common::{
-    cuda_bf16, cuda_plat, cuda_platform, device_run, draw, find_multi, fixed_meta, floats_weight,
-    multi_graph, parity, same, tuned, with_rms_x,
+    cases, cuda_bf16, cuda_plat, cuda_platform, device_run, draw, find_multi, fixed_meta,
+    floats_weight, multi_graph, parity, same, tuned, with_rms_x,
 };
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;

@@ -1,7 +1,7 @@
 //! CUDA sigmoid/tanh, gated epilogue, and 128x128 BF16 matmul tests.
 mod common;
 use common::{
-    cuda_plat, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same,
+    cases, cuda_plat, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same,
 };
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;

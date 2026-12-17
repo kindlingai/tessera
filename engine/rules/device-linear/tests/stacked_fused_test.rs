@@ -1,6 +1,6 @@
 //! Lowering and launch-arg tests for CUDA stacked_fused BF16 matmul.
 mod common;
-use common::{cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
+use common::{cases, cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{

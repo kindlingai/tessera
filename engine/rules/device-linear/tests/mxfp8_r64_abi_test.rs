@@ -1,6 +1,6 @@
 //! Admission, occupancy, and override ABI tests for MXFP8 r64.
 mod common;
-use common::{cuda_plat, find_multi, multi_graph};
+use common::{cases, cuda_plat, find_multi, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;

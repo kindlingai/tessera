@@ -1,6 +1,6 @@
 //! Selection and parity tests for narrow F32 and BF16 GEMV/MM.
 mod common;
-use common::{cuda_plat, cuda_platform, floats_weight, parity, same, with_rms_x};
+use common::{cases, cuda_plat, cuda_platform, floats_weight, parity, same, with_rms_x};
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph};
