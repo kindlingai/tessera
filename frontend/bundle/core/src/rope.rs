@@ -64,7 +64,11 @@ impl Offer for Floats {
     fn slices(&self) -> Vec<Slice> {
         let mut out = Vec::new();
         for (name, (shape, _)) in &self.0 {
-            out.push(Slice::new(name.clone(), shape.clone(), Stored::F32));
+            out.push(Slice {
+                name: name.clone(),
+                shape: shape.clone(),
+                stored: Stored::F32,
+            });
         }
         out
     }
