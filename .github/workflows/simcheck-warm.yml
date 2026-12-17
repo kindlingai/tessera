@@ -17,11 +17,12 @@ permissions:
 jobs:
   warm:
     if: github.repository == 'kindlingai/tessera' && github.ref == 'refs/heads/main'
-    # The self-hosted CUDA pool. Tesserax embeds there on the GPU.
-    runs-on: [gpu-cuda, arm64]
+    # Any pooled GPU runner, CUDA or ROCm. Stickler embeds on its GPU.
+    runs-on:
+      group: gpu-pool
     # The main-only environment that holds the R2 write key.
     environment: sccache-ci
-    # Every window takes about 12 minutes on one DGX Spark.
+    # Every window takes about 11 minutes on one DGX Spark.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
