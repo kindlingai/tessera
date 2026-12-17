@@ -279,7 +279,7 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     name = "cuda_picked_mxfp4_group",
     sizes = [self.rows, self.count, GRP_BM],
     work = self.rows + self.count,
-    accepts = input == 0 && form.name() == "u32",
+    accepts = grp_meta_accepts,
     emits = u32_only,
     needs = needs(Backend::Cuda, SORT_SMEM, SORT_THREADS),
     order = Order::PerConfig,
@@ -295,6 +295,10 @@ struct CudaPickedMxfp4Group {
     rows: usize,
     count: usize,
     first: usize,
+}
+
+fn grp_meta_accepts(_: &CudaPickedMxfp4Group, input: usize, form: &dyn Stored) -> bool {
+    input == 0 && form.name() == "u32"
 }
 
 fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
