@@ -544,7 +544,8 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
         k,
         flags,
         mode,
-        blackwell: tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120),
+        blackwell: up_node.form.name() == "mxfp8"
+            && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120),
         form: up_node.form,
         tune: port.tune(&tree.knobs, &target),
     };
@@ -571,7 +572,8 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: site.k,
         flags,
         mode,
-        blackwell: tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120),
+        blackwell: site.form.name() == "mxfp8"
+            && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120),
         form: site.form,
         tune: PORT.tune(&tree.knobs, &target),
     };
