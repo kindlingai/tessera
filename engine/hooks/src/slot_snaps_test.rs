@@ -115,19 +115,19 @@ fn snap_cap_order() {
 fn exact_tail_adopt() {
     let mut paged = Kept::paged(2, 64, 8, 16);
     let mut lanes = Lanes::new(16, 8, 2, 8);
-    let (s0, _) = paged.admit_exact(&[1, 2, 3, 4], 3).unwrap();
-    let (s1, _) = paged.admit_exact(&[9, 8, 7], 2).unwrap();
+    let s0 = paged.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap().slot;
+    let s1 = paged.admit_exact_snap(&[9, 8, 7], 2).unwrap().slot;
     let r0: Vec<Row> = (0..4).map(|p| row(s0, p)).collect();
     let r1: Vec<Row> = (0..3).map(|p| row(s1, p)).collect();
     paged.grow_rows(&r0, &mut lanes).unwrap();
     paged.grow_rows(&r1, &mut lanes).unwrap();
-    paged.finish_exact(s0, vec![1, 2, 3, 4]);
-    paged.finish_exact(s1, vec![9, 8, 7]);
+    paged.finish_exact_snaps(s0, vec![1, 2, 3, 4], vec![], 0);
+    paged.finish_exact_snaps(s1, vec![9, 8, 7], vec![], 0);
     // Out-of-order continuations adopt their own physical slots.
-    let (a0, k0) = paged.admit_exact(&[1, 2, 3, 4, 5], 4).unwrap();
-    assert_eq!((a0, k0), (s0, 4));
-    let (a1, k1) = paged.admit_exact(&[9, 8, 7, 6], 3).unwrap();
-    assert_eq!((a1, k1), (s1, 3));
+    let a0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
+    assert_eq!((a0.slot, a0.skip), (s0, 4));
+    let a1 = paged.admit_exact_snap(&[9, 8, 7, 6], 3).unwrap();
+    assert_eq!((a1.slot, a1.skip), (s1, 3));
     assert_eq!(paged.totals().hits, 2);
 }
 
@@ -136,16 +136,16 @@ fn prompt_boundary_adopt() {
     let mut dense = Kept::new(2, 32).with_slack(4);
     let a = dense.admit_exact_snap(&[1, 2, 3, 4], 3).unwrap();
     assert_eq!((a.skip, a.restored), (0, None));
-    dense.finish_exact_prompt(a.slot, vec![1, 2, 3, 4, 5, 6], Some(4), 6);
+    dense.finish_exact_snaps(a.slot, vec![1, 2, 3, 4, 5, 6], vec![(4, 0)], 6);
     // Exact tail wins without snapshot restore.
     let a0 = dense.admit_exact_snap(&[1, 2, 3, 4, 5, 6, 7], 6).unwrap();
     assert_eq!((a0.slot, a0.skip, a0.restored), (a.slot, 6, None));
-    dense.finish_exact_prompt(a0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(4), 8);
+    dense.finish_exact_snaps(a0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(4, 0)], 8);
     // Diverging reply rewinds to prompt boundary within ring slack.
     let a1 = dense.admit_exact_snap(&[1, 2, 3, 4, 9, 10], 5).unwrap();
     assert_eq!((a1.slot, a1.skip, a1.restored), (a.slot, 4, Some(0)));
     // Overrunning ring slack disables prompt-boundary fallback.
-    dense.finish_exact_prompt(a1.slot, vec![1, 2, 3, 4, 9, 10], Some(4), 9);
+    dense.finish_exact_snaps(a1.slot, vec![1, 2, 3, 4, 9, 10], vec![(4, 0)], 9);
     let miss = dense.admit_exact_snap(&[1, 2, 3, 4, 11], 4).unwrap();
     assert_eq!((miss.skip, miss.restored), (0, None));
 
@@ -154,7 +154,7 @@ fn prompt_boundary_adopt() {
     let p0 = paged.admit_exact_snap(&[1, 2, 3, 4, 5], 4).unwrap();
     let rows: Vec<Row> = (0..8).map(|p| row(p0.slot, p)).collect();
     paged.grow_rows(&rows, &mut lanes).unwrap();
-    paged.finish_exact_prompt(p0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], Some(5), 8);
+    paged.finish_exact_snaps(p0.slot, vec![1, 2, 3, 4, 5, 6, 7, 8], vec![(5, 0)], 8);
     let p1 = paged.admit_exact_snap(&[1, 2, 3, 4, 5, 9], 5).unwrap();
     assert_eq!((p1.slot, p1.skip, p1.restored), (p0.slot, 5, Some(0)));
 }

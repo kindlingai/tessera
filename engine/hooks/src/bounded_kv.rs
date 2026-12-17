@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tessera_graph::{
-    DType, Dim, DimExpr, DimName, EntryKind, ErrorKind, Graph, Mask, Node, NodeId, Op, Pairs,
-    Placement, Port, Role, Shape, Stage, TensorType, TypeError, VerifyError, View, infer, verify,
+    DType, Dim, DimExpr, DimName, EntryKind, ErrorKind, Graph, Mask, Node, NodeId, Op, Pairs, Port,
+    Role, Shape, Stage, TensorType, TypeError, VerifyError, View, infer, verify,
 };
 
 /// Bounded-frame context dimension name for global KV caches.
@@ -263,7 +263,6 @@ fn node_owners(g: &Graph) -> Vec<Option<u32>> {
 struct FoundRope {
     node: NodeId,
     spec: RopeSpec,
-    is_mrope: bool,
 }
 
 /// Walks back from `start` to locate rotary stage and offset.
@@ -285,51 +284,31 @@ fn walk_rope(
     match &node.op {
         Op::Row(row) => {
             for stage in &row.0 {
-                match *stage {
+                let (theta, pairs, turned, mrope) = match *stage {
                     Stage::Rope {
                         theta,
                         pairs,
                         turned,
-                    } => {
-                        let width = fixed_dim(g, node.ty.shape.0.last()?).ok()?;
-                        let half = width / 2;
-                        let spec = RopeSpec {
-                            offset,
-                            width,
-                            turned: turned.map_or(half, |t| (t as usize).min(half)),
-                            theta,
-                            pairs,
-                            mrope: None,
-                        };
-                        return Some(FoundRope {
-                            node: id,
-                            spec,
-                            is_mrope: false,
-                        });
-                    }
+                    } => (theta, pairs, turned, None),
                     Stage::Mrope {
                         theta,
                         sections,
                         interleaved,
                         pairs,
-                    } => {
-                        let width = fixed_dim(g, node.ty.shape.0.last()?).ok()?;
-                        let spec = RopeSpec {
-                            offset,
-                            width,
-                            turned: width / 2,
-                            theta,
-                            pairs,
-                            mrope: Some((sections, interleaved)),
-                        };
-                        return Some(FoundRope {
-                            node: id,
-                            spec,
-                            is_mrope: true,
-                        });
-                    }
-                    _ => {}
-                }
+                    } => (theta, pairs, None, Some((sections, interleaved))),
+                    _ => continue,
+                };
+                let width = fixed_dim(g, node.ty.shape.0.last()?).ok()?;
+                let half = width / 2;
+                let spec = RopeSpec {
+                    offset,
+                    width,
+                    turned: turned.map_or(half, |t| (t as usize).min(half)),
+                    theta,
+                    pairs,
+                    mrope,
+                };
+                return Some(FoundRope { node: id, spec });
             }
             node.args
                 .first()
@@ -373,41 +352,19 @@ fn global_reader(graph: &Graph, node: &Node, owner: Option<u32>) -> Option<(u32,
     Some((entry, kept(node.args[1])?, kept(node.args[2])?))
 }
 
-fn remap_kept_op(op: &mut Op, map: &[Option<u32>]) {
-    let mv = |k: &mut u32| *k = map[*k as usize].expect("live kept");
+/// Kept indices an op reads or writes.
+fn kept_refs(op: &mut Op) -> Vec<&mut u32> {
     match op {
-        Op::Append(k) | Op::Compact(k) => mv(k),
-        Op::Delta(d) => d.state.iter_mut().for_each(mv),
-        Op::Ssm(s) => s.state.iter_mut().for_each(mv),
-        Op::Conv(c) => c.state.iter_mut().for_each(mv),
-        Op::Qsa(q) => q.block_cache.iter_mut().for_each(mv),
-        Op::GroupIndex(gi) => {
-            gi.raw_state.iter_mut().for_each(mv);
-            gi.group_cache.iter_mut().for_each(mv);
-        }
-        Op::Hca(h) => h.state.iter_mut().for_each(mv),
-        Op::PoolKv(p) => p.state.iter_mut().for_each(mv),
-        Op::CacheComp(c) => mv(&mut c.kept),
-        _ => {}
-    }
-}
-
-fn mark_kept_used(op: &Op, used: &mut [bool]) {
-    let mut mark = |k: u32| used[k as usize] = true;
-    match op {
-        Op::Append(k) | Op::Compact(k) => mark(*k),
-        Op::CacheComp(c) => mark(c.kept),
-        Op::Delta(d) => d.state.into_iter().for_each(&mut mark),
-        Op::Ssm(s) => s.state.into_iter().for_each(&mut mark),
-        Op::Conv(c) => c.state.into_iter().for_each(&mut mark),
-        Op::Qsa(q) => q.block_cache.into_iter().for_each(&mut mark),
-        Op::GroupIndex(gi) => {
-            gi.raw_state.into_iter().for_each(&mut mark);
-            gi.group_cache.into_iter().for_each(&mut mark);
-        }
-        Op::Hca(h) => h.state.into_iter().for_each(&mut mark),
-        Op::PoolKv(p) => p.state.into_iter().for_each(&mut mark),
-        _ => {}
+        Op::Append(k) | Op::Compact(k) => vec![k],
+        Op::Delta(d) => d.state.iter_mut().collect(),
+        Op::Ssm(s) => s.state.iter_mut().collect(),
+        Op::Conv(c) => c.state.iter_mut().collect(),
+        Op::Qsa(q) => q.block_cache.iter_mut().collect(),
+        Op::GroupIndex(gi) => gi.raw_state.iter_mut().chain(&mut gi.group_cache).collect(),
+        Op::Hca(h) => h.state.iter_mut().collect(),
+        Op::PoolKv(p) => p.state.iter_mut().collect(),
+        Op::CacheComp(c) => vec![&mut c.kept],
+        _ => Vec::new(),
     }
 }
 
@@ -485,8 +442,10 @@ fn prune_qsa(g: &mut Graph, dropped_qsa: &HashSet<NodeId>) {
         new_nodes.push(node);
     }
     let mut used_kept = vec![false; g.kept.len()];
-    for n in &new_nodes {
-        mark_kept_used(&n.op, &mut used_kept);
+    for n in &mut new_nodes {
+        for k in kept_refs(&mut n.op) {
+            used_kept[*k as usize] = true;
+        }
     }
     let mut kept_map: Vec<Option<u32>> = vec![None; g.kept.len()];
     let mut new_kept = Vec::with_capacity(g.kept.len());
@@ -497,7 +456,9 @@ fn prune_qsa(g: &mut Graph, dropped_qsa: &HashSet<NodeId>) {
         }
     }
     for n in &mut new_nodes {
-        remap_kept_op(&mut n.op, &kept_map);
+        for k in kept_refs(&mut n.op) {
+            *k = kept_map[*k as usize].expect("live kept");
+        }
     }
     for e in &mut g.entries {
         for o in &mut e.outputs {
@@ -526,6 +487,16 @@ fn prune_qsa(g: &mut Graph, dropped_qsa: &HashSet<NodeId>) {
             g.regions.push(r);
         }
     }
+}
+
+/// Per-slot bias type over `heads` heads.
+fn bias_ty(heads: usize) -> TensorType {
+    let dims = [
+        DimName::Seqs.into(),
+        FRAME_CONTEXT.into(),
+        DimExpr::Const(heads as u64),
+    ];
+    TensorType::new(Shape(dims.to_vec()), DType::F32)
 }
 
 /// Rewrites `graph` in place for bounded global KV caching.
@@ -578,16 +549,9 @@ pub fn apply_bounded_kv(
         }
         global_appends.insert(k_append);
         global_appends.insert(v_append);
-        if let Some(hit) = find_rope(graph, n.args[0]) {
-            if hit.is_mrope {
-                uses_mrope = true;
-            } else {
-                rope_nodes.insert(hit.node);
-            }
-        }
         let k_rope = find_rope(graph, graph.node(k_append).args[0]);
-        if let Some(hit) = k_rope {
-            if hit.is_mrope {
+        for hit in [find_rope(graph, n.args[0]), k_rope].into_iter().flatten() {
+            if hit.spec.mrope.is_some() {
                 uses_mrope = true;
             } else {
                 rope_nodes.insert(hit.node);
@@ -644,48 +608,25 @@ pub fn apply_bounded_kv(
 
     for &entry in &entries_with_global {
         let e = &mut graph.entries[entry as usize];
-        let fp_port = e.inputs.len() as u32;
-        let fp_ty = TensorType::new([DimName::Rows], DType::U32);
-        e.inputs.push(Port {
-            role: Role::FramePositions,
-            ty: fp_ty.clone(),
-        });
-        let fp_id = NodeId(prefix.len() as u32);
-        prefix.push(Node {
-            op: Op::Input {
-                entry,
-                port: fp_port,
-            },
-            args: Vec::new(),
-            ty: fp_ty,
-            numerics: None,
-        });
-        frame_pos_by_entry.insert(entry, fp_id);
-
-        let sb_port = e.inputs.len() as u32;
-        let sb_ty = TensorType {
-            shape: Shape(vec![
-                DimName::Seqs.into(),
-                FRAME_CONTEXT.into(),
-                DimExpr::Const(total_bias_heads as u64),
-            ]),
-            dtype: DType::F32,
-            placement: Placement::Replicated,
+        let mut input = |role, ty: TensorType| {
+            let port = e.inputs.len() as u32;
+            e.inputs.push(Port {
+                role,
+                ty: ty.clone(),
+            });
+            let id = NodeId(prefix.len() as u32);
+            let op = Op::Input { entry, port };
+            prefix.push(Node {
+                op,
+                args: Vec::new(),
+                ty,
+                numerics: None,
+            });
+            id
         };
-        e.inputs.push(Port {
-            role: Role::SlotBias,
-            ty: sb_ty.clone(),
-        });
-        let sb_id = NodeId(prefix.len() as u32);
-        prefix.push(Node {
-            op: Op::Input {
-                entry,
-                port: sb_port,
-            },
-            args: Vec::new(),
-            ty: sb_ty,
-            numerics: None,
-        });
+        let fp_ty = TensorType::new([DimName::Rows], DType::U32);
+        frame_pos_by_entry.insert(entry, input(Role::FramePositions, fp_ty));
+        let sb_id = input(Role::SlotBias, bias_ty(total_bias_heads));
 
         let mut slices = Vec::with_capacity(layers.len());
         if layers.len() == 1 {
@@ -693,15 +634,6 @@ pub fn apply_bounded_kv(
         } else {
             for layer in &layers {
                 let slice_id = NodeId(prefix.len() as u32);
-                let slice_ty = TensorType {
-                    shape: Shape(vec![
-                        DimName::Seqs.into(),
-                        FRAME_CONTEXT.into(),
-                        DimExpr::Const(layer.kv_heads as u64),
-                    ]),
-                    dtype: DType::F32,
-                    placement: Placement::Replicated,
-                };
                 prefix.push(Node {
                     op: Op::View(View::Slice {
                         axis: 2,
@@ -709,7 +641,7 @@ pub fn apply_bounded_kv(
                         len: DimExpr::Const(layer.kv_heads as u64),
                     }),
                     args: vec![sb_id],
-                    ty: slice_ty,
+                    ty: bias_ty(layer.kv_heads),
                     numerics: None,
                 });
                 slices.push(slice_id);

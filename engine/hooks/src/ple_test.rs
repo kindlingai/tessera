@@ -4,7 +4,7 @@ use std::path::Path;
 use tessera_graph::{Bf16, E4M3};
 use tessera_testkit::Scratch;
 
-fn row(slot: u32, token: u32, position: u32) -> Row {
+pub(crate) fn row(slot: u32, token: u32, position: u32) -> Row {
     Row {
         slot,
         token,
@@ -26,11 +26,14 @@ fn fill_t(s: &mut PleStore, tok: &[u32], n: usize) -> Vec<f32> {
     s.fill_tokens(tok, n).unwrap().floats().unwrap().to_vec()
 }
 
-fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32, u32) -> f32 + Copy) {
-    let raw: Vec<u8> = (0..rows)
-        .flat_map(|r| (0..dim).flat_map(move |d| val(r, d).to_le_bytes()))
-        .collect();
-    std::fs::write(path, raw).unwrap();
+pub(crate) fn write_f32_table(path: &Path, rows: u32, dim: u32, val: impl Fn(u32, u32) -> f32) {
+    let mut raw = Vec::with_capacity((rows as usize) * (dim as usize) * 4);
+    for r in 0..rows {
+        for d in 0..dim {
+            raw.extend_from_slice(&val(r, d).to_le_bytes());
+        }
+    }
+    std::fs::write(path, &raw).unwrap();
 }
 
 #[test]

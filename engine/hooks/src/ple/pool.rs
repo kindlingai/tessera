@@ -52,13 +52,7 @@ impl PrefetchDone {
     }
 }
 
-fn rows_match(a: &[crate::Row], b: &[crate::Row]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.slot == y.slot && x.position == y.position && x.token == y.token)
-}
-
+#[derive(Default)]
 struct BgShared {
     job: Option<BgJob>,
     done: Option<BgDone>,
@@ -125,12 +119,7 @@ pub(super) struct BgWorker {
 impl BgWorker {
     fn spawn() -> io::Result<Self> {
         let state = Arc::new(BgState {
-            shared: Mutex::new(BgShared {
-                job: None,
-                done: None,
-                closed: false,
-                panicked: false,
-            }),
+            shared: Mutex::new(BgShared::default()),
             wake: Condvar::new(),
             finished: Condvar::new(),
         });
@@ -173,18 +162,11 @@ impl BgWorker {
     }
 
     fn take(&self) -> BgDone {
-        let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
-        while s.done.is_none() && !s.panicked {
-            s = self
-                .state
-                .finished
-                .wait(s)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-        s.done.take().expect("ple background worker panicked")
+        self.wait().expect("ple background worker panicked")
     }
 
-    fn drain(&self) {
+    /// Waits for the running job and takes its result.
+    fn wait(&self) -> Option<BgDone> {
         let mut s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
         while s.done.is_none() && !s.panicked {
             s = self
@@ -193,7 +175,7 @@ impl BgWorker {
                 .wait(s)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        let _ = s.done.take();
+        s.done.take()
     }
 }
 
@@ -227,13 +209,9 @@ impl StoreState {
         match std::mem::replace(self, Self::Empty) {
             Self::Idle(inner) => inner,
             Self::ReadyPrefetch(done) => done.rollback(),
-            Self::Prefetch => match bg.expect("ple bg worker").take() {
+            Self::Prefetch | Self::Warm => match bg.expect("ple bg worker").take() {
                 BgDone::Prefetch(done) => done.rollback(),
                 BgDone::Warm(inner) => inner,
-            },
-            Self::Warm => match bg.expect("ple bg worker").take() {
-                BgDone::Warm(inner) => inner,
-                BgDone::Prefetch(done) => done.rollback(),
             },
             Self::Empty => unreachable!("ple state empty"),
         }
@@ -275,7 +253,7 @@ impl StoreState {
         if done.filled == filled
             && done.own == own
             && done.inv.as_deref() == inv
-            && rows_match(&done.rows, rows)
+            && done.rows == rows
         {
             let (width, out_rows) = (done.inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
             *self = Self::Idle(done.inner);
@@ -292,7 +270,7 @@ impl StoreState {
         match std::mem::replace(self, Self::Empty) {
             Self::Prefetch | Self::Warm => {
                 if let Some(bg) = bg {
-                    bg.drain();
+                    let _ = bg.wait();
                 }
             }
             Self::Idle(_) | Self::ReadyPrefetch(_) | Self::Empty => {}
@@ -566,7 +544,7 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) {
-        if rows.is_empty() || rows_match(&self.last_warm, rows) {
+        if rows.is_empty() || self.last_warm == rows {
             return;
         }
         self.last_warm.clear();
