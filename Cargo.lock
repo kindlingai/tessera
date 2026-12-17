@@ -3036,7 +3036,6 @@ dependencies = [
  "serde_json",
  "tessera-bundle",
  "tessera-checkpoint",
- "tessera-device-linear",
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
