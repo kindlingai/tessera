@@ -6,7 +6,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Weight, lower};
-use tessera_metal_linear as _;
+use tessera_metal_trellis as _;
 use tessera_rule_cases::testing::trellis::entries;
 use tessera_rule_cases::testing::{
     any_gpu, assert_cos, codes, logits, m4_pro, m5_max, mock_platform, run_on, tuned,
