@@ -201,7 +201,13 @@ fn radix_plan_and_split() {
     let input = Tensor::f32(vec![2, 256], data);
     let mut runner = open(plan, &s).unwrap();
     let got = runner.run(&[input.view()]).unwrap().remove(0);
-    let out = got.indices().unwrap();
+    let out: Vec<u32> = got
+        .bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
     assert_eq!(out[0], 128 + 79);
     assert_eq!(out[63], 128 + 16);
     assert_eq!(out[64], 128 + 19);
