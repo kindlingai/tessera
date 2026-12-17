@@ -11,6 +11,9 @@
 #ifndef HCM_FAST_SIG
 #define HCM_FAST_SIG 1
 #endif
+#ifndef HCM_PREFETCH_X
+#define HCM_PREFETCH_X 0
+#endif
 
 using namespace tessera;
 
@@ -220,8 +223,7 @@ TESSERA_FN void rocm_up_mix_q8_pf(
         q8_fetch_x<DOWN_BF16, 64u, 256u>(down_p, r0, m, k, kb, tid, full_m, rx, rxb);
     };
 
-    auto store_tiles = [&]() {
-        q8_store_x<DOWN_BF16, 64u, 256u>(rx, rxb, s_x, tid);
+    auto store_w = [&]() {
 #pragma unroll
         for (u32 s = 0u; s < 2u; s++) {
             uint4 v = rw[s];
@@ -251,6 +253,8 @@ TESSERA_FN void rocm_up_mix_q8_pf(
         }
     };
 
+    auto store_x = [&]() { q8_store_x<DOWN_BF16, 64u, 256u>(rx, rxb, s_x, tid); };
+
     auto wmma_step = [&]() {
 #pragma clang loop unroll(disable)
         for (u32 kk = 0u; kk < 64u; kk += 16u) {
@@ -264,8 +268,7 @@ TESSERA_FN void rocm_up_mix_q8_pf(
     };
 
     if (aligned_pair) {
-        auto fetch_fast = [&](u32 gb) {
-            fetch_x(gb << 5u);
+        auto fetch_w = [&](u32 gb) {
 #pragma unroll
             for (u32 s = 0u; s < 2u; s++) {
                 u64 wr = u64(hh0) * hidden + u64(c0 + (s << 4u) + col_in);
@@ -274,12 +277,20 @@ TESSERA_FN void rocm_up_mix_q8_pf(
                 rtail[s] = (q4 == 3u) ? wp[16] : 0u;
             }
         };
-        if (ng > 0u) fetch_fast(0u);
+        if (ng > 0u) {
+            if constexpr (HCM_PREFETCH_X != 0) fetch_x(0u);
+            fetch_w(0u);
+        }
         for (u32 gb = 0u; gb < ng; gb += 2u) {
-            store_tiles();
+            if constexpr (HCM_PREFETCH_X == 0) fetch_x(gb << 5u);
+            store_w();
+            store_x();
             prim::lds_barrier();
             bool has_nxt = gb + 2u < ng;
-            if (has_nxt) fetch_fast(gb + 2u);
+            if (has_nxt) {
+                if constexpr (HCM_PREFETCH_X != 0) fetch_x((gb + 2u) << 5u);
+                fetch_w(gb + 2u);
+            }
             wmma_step();
             if (has_nxt) prim::lds_barrier();
         }
@@ -303,7 +314,8 @@ TESSERA_FN void rocm_up_mix_q8_pf(
                     rw[s] = make_uint4(u32(t2), 0u, 0u, 0u);
                 }
             }
-            store_tiles();
+            store_w();
+            store_x();
             prim::lds_barrier();
             wmma_step();
             if (gb + 2u < ng) prim::lds_barrier();

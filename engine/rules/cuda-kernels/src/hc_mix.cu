@@ -493,7 +493,7 @@ TESSERA_FN void rocm_up_mix(
     bool full_m = (r0 + 64u <= m);
     bool full_n = (c0 + 32u <= hidden);
 
-    auto fetch = [&](u32 kb) {
+    auto fetch_x = [&](u32 kb) {
         bool full_k = (kb + 64u <= k);
         if constexpr (DOWN_BF16) {
             const u16* xb = static_cast<const u16*>(down_p);
@@ -530,6 +530,10 @@ TESSERA_FN void rocm_up_mix(
                 }
             }
         }
+    };
+
+    auto fetch_w = [&](u32 kb) {
+        bool full_k = (kb + 64u <= k);
         if (full_n && full_k) {
 #pragma unroll
             for (u32 s = 0u; s < 4u; s++) {
@@ -553,8 +557,17 @@ TESSERA_FN void rocm_up_mix(
         }
     };
 
-    if (k > 0u) fetch(0u);
+    if (k > 0u) {
+        if constexpr (HCM_PREFETCH_X != 0) fetch_x(0u);
+        fetch_w(0u);
+    }
     for (u32 kb = 0u; kb < k; kb += 64u) {
+        if constexpr (HCM_PREFETCH_X == 0) fetch_x(kb);
+#pragma unroll
+        for (u32 s = 0u; s < 4u; s++) {
+            u32 cl = s * 32u + w_tr;
+            *reinterpret_cast<uint4*>(&s_w[cl][w_tc ^ ((cl & 7u) << 3u)]) = rw[s];
+        }
         if constexpr (DOWN_BF16) {
 #pragma unroll
             for (u32 s = 0u; s < 2u; s++) {
@@ -569,14 +582,12 @@ TESSERA_FN void rocm_up_mix(
                     rocm_pack2(rx[s].x, rx[s].y), rocm_pack2(rx[s].z, rx[s].w));
             }
         }
-#pragma unroll
-        for (u32 s = 0u; s < 4u; s++) {
-            u32 cl = s * 32u + w_tr;
-            *reinterpret_cast<uint4*>(&s_w[cl][w_tc ^ ((cl & 7u) << 3u)]) = rw[s];
-        }
         prim::lds_barrier();
         bool has_nxt = kb + 64u < k;
-        if (has_nxt) fetch(kb + 64u);
+        if (has_nxt) {
+            if constexpr (HCM_PREFETCH_X != 0) fetch_x(kb + 64u);
+            fetch_w(kb + 64u);
+        }
 #pragma clang loop unroll(disable)
         for (u32 kk = 0u; kk < 64u; kk += 16u) {
             prim::wmma_bf16 xh = rocm_bf16_frag(s_x[xr], lsw, kk, lane);

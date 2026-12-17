@@ -26,16 +26,19 @@ tessera_lower::knob_table! {
     pf_waves = 8, chip "gfx1151";
     nt_hn = 1, knob 0..=1;
     fast_sig = 1, knob 0..=1;
+    prefetch_x = 0, knob 0..=1;
 }
 
 const DEF_NT_HN: usize = 1;
 const DEF_FAST_SIG: usize = 1;
+const DEF_PREFETCH_X: usize = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct RocmPfTune {
     nt_hn: usize,
     fast_sig: usize,
     pf_waves: usize,
+    prefetch_x: usize,
 }
 
 impl Default for RocmPfTune {
@@ -44,6 +47,7 @@ impl Default for RocmPfTune {
             nt_hn: DEF_NT_HN,
             fast_sig: DEF_FAST_SIG,
             pf_waves: 0,
+            prefetch_x: DEF_PREFETCH_X,
         }
     }
 }
@@ -156,6 +160,9 @@ fn rocm_source(k: &HcUpMix, sym: &'static str) -> Source {
     }
     if k.rocm_pf.pf_waves > 0 {
         defs.push(("HCM_PF_WAVES", k.rocm_pf.pf_waves));
+    }
+    if k.rocm_pf.prefetch_x != DEF_PREFETCH_X {
+        defs.push(("HCM_PREFETCH_X", k.rocm_pf.prefetch_x));
     }
     Source::rocm(cuda_prefixed(rocm_text(), defs), sym)
 }
@@ -352,6 +359,11 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
             nt_hn: if prefill { rt.nt_hn() } else { DEF_NT_HN },
             fast_sig: rt.fast_sig(),
             pf_waves: if prefill { rt.pf_waves() } else { 0 },
+            prefetch_x: if prefill {
+                rt.prefetch_x()
+            } else {
+                DEF_PREFETCH_X
+            },
         };
         (None, rt.waves_per_eu(), r16, pf)
     } else {
