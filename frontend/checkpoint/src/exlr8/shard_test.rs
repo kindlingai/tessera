@@ -1,55 +1,24 @@
-//! Tests `exlr8::Release` slice list caching and invalidation.
-
+use crate::Offer;
+use crate::exlr8::Release;
+use crate::exlr8_fixture::{f32t, i64s, record, write_meta};
 use std::path::Path;
-use tessera_checkpoint::Offer;
-use tessera_checkpoint::exlr8::Release;
 
-fn write_st(path: &Path, meta: &str, items: &[(&str, &str, &str, &[u8])]) {
-    let (mut hdr, mut data) = (Vec::new(), Vec::new());
-    if !meta.is_empty() {
-        hdr.push(format!(r#""__metadata__":{{{meta}}}"#));
-    }
-    for &(name, dt, sh, bytes) in items {
-        let lo = data.len();
-        data.extend_from_slice(bytes);
-        let hi = data.len();
-        hdr.push(format!(
-            r#""{name}":{{"dtype":"{dt}","shape":[{sh}],"data_offsets":[{lo},{hi}]}}"#
-        ));
-    }
-    let header = format!("{{{}}}", hdr.join(","));
-    let mut raw = (header.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(header.as_bytes());
-    raw.extend_from_slice(&data);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, raw).unwrap();
-}
-
-fn le_i64(vs: &[i64]) -> Vec<u8> {
-    vs.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn le_f32(vs: &[f32]) -> Vec<u8> {
-    vs.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-fn wf(dir: &Path, stem: &str, meta: &str, name: &str, vs: &[f32]) {
-    let p = dir.join(format!("{stem}.safetensors"));
-    write_st(
-        &p,
+fn wf(dir: &Path, stem: &str, meta: &[(&str, &str)], name: &str, vs: &[f32]) {
+    write_meta(
+        &dir.join(format!("{stem}.safetensors")),
         meta,
-        &[(name, "F32", &vs.len().to_string(), &le_f32(vs))],
+        &[f32t(name, vs)],
     );
 }
 
 #[test]
 fn slices_cache_invalidates() {
     let d = tessera_testkit::Scratch::new("exlr8-cache");
-    wf(&d, "dense/exlr8-vocab", "", "norm.weight", &[1.0, 2.0]);
-    wf(&d, "dense/exlr8-dense-000", "", "a.weight", &[1.0, 2.0]);
+    wf(&d, "dense/exlr8-vocab", &[], "norm.weight", &[1.0, 2.0]);
+    wf(&d, "dense/exlr8-dense-000", &[], "a.weight", &[1.0, 2.0]);
     let r = Release::open(&d);
     let first = r.slices();
-    wf(&d, "dense/exlr8-dense-001", "", "b.weight", &[3.0, 4.0]);
+    wf(&d, "dense/exlr8-dense-001", &[], "b.weight", &[3.0, 4.0]);
     let second = r.slices();
     let b1 = "model.layers.1.b.weight";
     assert_eq!(first.len(), second.len());
@@ -60,16 +29,14 @@ fn slices_cache_invalidates() {
 #[test]
 fn dense_vocab_prefix() {
     let d = tessera_testkit::Scratch::new("exlr8-vocab-pfx");
-    let rec = le_i64(&[3, 1, 32, 0, 0, 0, 0, 0]);
-    let norm = le_f32(&[0.5, 1.5]);
-    write_st(
+    write_meta(
         &d.join("dense/exlr8-vocab.safetensors"),
-        r#""format":"exlr8-v2","hf_names":"{}""#,
+        &[("format", "exlr8-v2"), ("hf_names", "{}")],
         &[
-            ("fc.record", "I64", "8", &rec),
-            ("fc.fp8", "U8", "1,32", &[0x38u8; 32]),
-            ("fc.e8m0", "U8", "1,1", &[127u8]),
-            ("norm.weight", "F32", "2", &norm),
+            ("fc.record", "I64", vec![8], record(3, 1, 32, 0)),
+            ("fc.fp8", "U8", vec![1, 32], vec![0x38u8; 32]),
+            ("fc.e8m0", "U8", vec![1, 1], vec![127u8]),
+            f32t("norm.weight", &[0.5, 1.5]),
         ],
     );
     let r = Release::open(&d);
@@ -85,33 +52,32 @@ fn dense_vocab_prefix() {
 fn exlr8_raw_span_inode() {
     use tessera_engine::kv::file_at::FileExt;
     let d = tessera_testkit::Scratch::new("exlr8-raw-span");
-    let (r_bf16, bad, r_fp8) = (
-        le_i64(&[6, 2, 4, 0, 0, 0, 0, 0]),
-        le_i64(&[99, 2]),
-        le_i64(&[5, 2, 4, 0, 0, 0, 0, 0]),
-    );
     let a: Vec<u8> = (0..16u8).map(|b| b.wrapping_add(1)).collect();
     let b: Vec<u8> = (0..16u8).map(|b| b.wrapping_add(33)).collect();
-    let (sc, csum) = (le_f32(&[1.0, 1.0]), 999u64.to_le_bytes());
     let path = d.join("dense/exlr8-vocab.safetensors");
-    write_st(
+    write_meta(
         &path,
-        r#""format":"exlr8-v4","hf_names":"{}""#,
+        &[("format", "exlr8-v4"), ("hf_names", "{}")],
         &[
-            ("a.record", "I64", "8", &r_bf16),
-            ("a.bf16", "BF16", "2,4", &a),
-            ("b.record", "I64", "2", &bad),
-            ("b.weight", "BF16", "2,4", &b),
-            ("c.record", "I64", "8", &r_fp8),
-            ("c.checksum", "U64", "1", &csum),
-            ("c.fp8", "U8", "2,4", &[0x38u8; 8]),
-            ("c.scale", "F32", "2", &sc),
-            ("c.weight", "BF16", "2,4", &b),
+            ("a.record", "I64", vec![8], record(6, 2, 4, 0)),
+            ("a.bf16", "BF16", vec![2, 4], a.clone()),
+            ("b.record", "I64", vec![2], i64s(&[99, 2])),
+            ("b.weight", "BF16", vec![2, 4], b.clone()),
+            ("c.record", "I64", vec![8], record(5, 2, 4, 0)),
+            ("c.checksum", "U64", vec![1], 999u64.to_le_bytes().to_vec()),
+            ("c.fp8", "U8", vec![2, 4], vec![0x38u8; 8]),
+            f32t("c.scale", &[1.0, 1.0]),
+            ("c.weight", "BF16", vec![2, 4], b.clone()),
         ],
     );
-    let qm = r#""format":"exlr8-v4-manifest","manifest":"{}""#;
-    let q = "manifests/exlr8-manifest-q";
-    wf(&d, q, qm, "vocab.c.scale", &[1.0, 1.0]);
+    let qm = [("format", "exlr8-v4-manifest"), ("manifest", "{}")];
+    wf(
+        &d,
+        "manifests/exlr8-manifest-q",
+        &qm,
+        "vocab.c.scale",
+        &[1.0, 1.0],
+    );
     let r = Release::open(&d).manifest("q").unwrap();
     let exp = ("BF16", vec![2, 4], 16);
     // Record-backed BF16 resolves through .bf16.
@@ -136,19 +102,19 @@ fn exlr8_raw_span_inode() {
 #[test]
 fn dense_layer_full_names() {
     let d = tessera_testkit::Scratch::new("exlr8-dense-full-names");
-    let m = r#""tensor_prefix":"model.layers.""#;
+    let m = [("tensor_prefix", "model.layers.")];
     let (l0, l1) = ("model.layers.0.norm.weight", "model.layers.1.norm.weight");
     let b0 = "model.layers.0.mlp.fc1.bias";
-    wf(&d, "dense/exlr8-vocab", m, "model.norm.weight", &[1.0, 2.0]);
-    write_st(
-        &d.join("dense/exlr8-dense-000.safetensors"),
-        m,
-        &[
-            (l0, "F32", "2", &le_f32(&[3.0, 4.0])),
-            (b0, "F32", "2", &le_f32(&[9.0, 10.0])),
-        ],
+    wf(
+        &d,
+        "dense/exlr8-vocab",
+        &m,
+        "model.norm.weight",
+        &[1.0, 2.0],
     );
-    wf(&d, "dense/exlr8-dense-001", m, l1, &[5.0, 6.0]);
+    let dense0 = [f32t(l0, &[3.0, 4.0]), f32t(b0, &[9.0, 10.0])];
+    write_meta(&d.join("dense/exlr8-dense-000.safetensors"), &m, &dense0);
+    wf(&d, "dense/exlr8-dense-001", &m, l1, &[5.0, 6.0]);
     let r = Release::open(&d);
     let ns: Vec<String> = r.slices().into_iter().map(|s| s.name).collect();
     for w in ["model.norm.weight", l0, l1] {
@@ -159,10 +125,12 @@ fn dense_layer_full_names() {
     assert_eq!(r.floats(l1).unwrap(), [5.0, 6.0]);
     assert!(r.raw_span(l0).unwrap().is_some());
     // Override targets full name and keeps `.bias` un-suffixed.
-    let qm = r#""format":"exlr8-v4-manifest","manifest":"{\"dense\":{\"0\":{\"mlp.fc1\":4}}}""#;
-    let ov = "manifests/exlr8-manifest-ov";
+    let qm = [
+        ("format", "exlr8-v4-manifest"),
+        ("manifest", r#"{"dense":{"0":{"mlp.fc1":4}}}"#),
+    ];
     let ovn = "dense.L000.model.layers.0.norm.weight";
-    wf(&d, ov, qm, ovn, &[7.0, 8.0]);
+    wf(&d, "manifests/exlr8-manifest-ov", &qm, ovn, &[7.0, 8.0]);
     let h = Release::open(&d).manifest("ov").unwrap();
     assert_eq!(h.floats(l0).unwrap(), [7.0, 8.0]);
     assert_eq!(h.floats(l1).unwrap(), [5.0, 6.0]);
