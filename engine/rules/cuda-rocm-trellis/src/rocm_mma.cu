@@ -558,6 +558,32 @@ TESSERA_FN void init_pre_ptrs(const u16* pre, const dtr_cta& c, u32 m, u32 mode,
     }
 }
 
+TESSERA_FN void load_pre_x4(const _Float16* p, wmma_frag (&x)[4]) {
+#pragma unroll
+    for (u32 s = 0u; s < 4u; s++) x[s] = *reinterpret_cast<const wmma_frag*>(p + s * 256u);
+}
+
+template <u32 K2, u32 BOOK, u32 NT, bool LOAD_TAIL>
+TESSERA_FN void pre_pipe_step(const u32* tw, const trellis::word_map& wm, u32 lane, u32* w_buf,
+                              const _Float16* const (&pre_p)[NT / 4u], u32 u_off, wmma_frag (&x)[4],
+                              v8f (&acc)[NT]) {
+    wmma_frag wf = decode_frag_swiz8<K2, BOOK>(tw, wm, lane, w_buf);
+#pragma unroll
+    for (u32 h = 0u; h < NT / 4u; h++) {
+        const _Float16* next_p =
+            (h + 1u < NT / 4u) ? (pre_p[h + 1u] + u_off) : (pre_p[0] + u_off + 1024u);
+#pragma unroll
+        for (u32 s = 0u; s < 4u; s++) {
+            acc[h * 4u + s] = trellis::wmma_f16(acc[h * 4u + s], x[s], wf);
+            if constexpr (LOAD_TAIL) {
+                x[s] = *reinterpret_cast<const wmma_frag*>(next_p + s * 256u);
+            } else if (h + 1u < NT / 4u) {
+                x[s] = *reinterpret_cast<const wmma_frag*>(next_p + s * 256u);
+            }
+        }
+    }
+}
+
 // Prefill WMMA reading pre-rotated f16 directly with ping-pong wtiles.
 template <u32 K2, u32 BOOK, bool TURNED, bool SPLIT, u32 NT, bool ROT_OUT = false>
 TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, const float* svh,
@@ -585,60 +611,25 @@ TESSERA_FN void rocm_dtr_pre_run(pre_smem& sm, const u16* pre, const u8* w, cons
 
         if constexpr (NT <= 8u) {
             wmma_frag x[4];
-#pragma unroll
-            for (u32 s = 0u; s < 4u; s++) {
-                x[s] = *reinterpret_cast<const wmma_frag*>(pre_p[0] + s * 256u);
-            }
+            load_pre_x4(pre_p[0], x);
 #pragma clang loop unroll(disable)
             for (u32 u = 0u; u < 7u; u++) {
-                u32 u_off = u * 1024u, nxt_off = (u + 1u) * 1024u;
-                const u32* tw = sm.k.wtiles[cur] + (u * 8u + c.j) * TW;
-                wmma_frag wf = decode_frag_swiz8<K2, BOOK>(tw, wm, c.lane, w_buf);
-#pragma unroll
-                for (u32 h = 0u; h < NT / 4u; h++) {
-                    const _Float16* next_p = (h + 1u < NT / 4u)
-                                                 ? (pre_p[h + 1u] + u_off)
-                                                 : (pre_p[0] + nxt_off);
-#pragma unroll
-                    for (u32 s = 0u; s < 4u; s++) {
-                        acc[h * 4u + s] = trellis::wmma_f16(acc[h * 4u + s], x[s], wf);
-                        x[s] = *reinterpret_cast<const wmma_frag*>(next_p + s * 256u);
-                    }
-                }
+                pre_pipe_step<K2, BOOK, NT, true>(sm.k.wtiles[cur] + (u * 8u + c.j) * TW, wm,
+                                                  c.lane, w_buf, pre_p, u * 1024u, x, acc);
             }
-            const u32* tw7 = sm.k.wtiles[cur] + (7u * 8u + c.j) * TW;
-            wmma_frag wf7 = decode_frag_swiz8<K2, BOOK>(tw7, wm, c.lane, w_buf);
-#pragma unroll
-            for (u32 h = 0u; h < NT / 4u; h++) {
-#pragma unroll
-                for (u32 s = 0u; s < 4u; s++) {
-                    acc[h * 4u + s] = trellis::wmma_f16(acc[h * 4u + s], x[s], wf7);
-                    if (h + 1u < NT / 4u) {
-                        x[s] = *reinterpret_cast<const wmma_frag*>(pre_p[h + 1u] + 7u * 1024u +
-                                                                   s * 256u);
-                    }
-                }
-            }
+            pre_pipe_step<K2, BOOK, NT, false>(sm.k.wtiles[cur] + (7u * 8u + c.j) * TW, wm, c.lane,
+                                               w_buf, pre_p, 7u * 1024u, x, acc);
         } else {
 #pragma clang loop unroll(disable)
             for (u32 u = 0u; u < 8u; u++) {
                 u32 u_off = u * 1024u;
-                const u32* tw = sm.k.wtiles[cur] + (u * 8u + c.j) * TW;
                 wmma_frag x[4], nx[4];
-#pragma unroll
-                for (u32 s = 0u; s < 4u; s++) {
-                    x[s] = *reinterpret_cast<const wmma_frag*>(pre_p[0] + u_off + s * 256u);
-                }
-                wmma_frag wf = decode_frag_swiz8<K2, BOOK>(tw, wm, c.lane, w_buf);
+                load_pre_x4(pre_p[0] + u_off, x);
+                wmma_frag wf = decode_frag_swiz8<K2, BOOK>(
+                    sm.k.wtiles[cur] + (u * 8u + c.j) * TW, wm, c.lane, w_buf);
 #pragma unroll
                 for (u32 h = 0u; h < NT / 4u; h++) {
-                    if (h + 1u < NT / 4u) {
-#pragma unroll
-                        for (u32 s = 0u; s < 4u; s++) {
-                            nx[s] = *reinterpret_cast<const wmma_frag*>(pre_p[h + 1u] + u_off +
-                                                                        s * 256u);
-                        }
-                    }
+                    if (h + 1u < NT / 4u) load_pre_x4(pre_p[h + 1u] + u_off, nx);
 #pragma unroll
                     for (u32 s = 0u; s < 4u; s++) {
                         acc[h * 4u + s] = trellis::wmma_f16(acc[h * 4u + s], x[s], wf);
