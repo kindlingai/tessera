@@ -2695,6 +2695,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
+ "tessera-cuda-delta",
  "tessera-cuda-gqa256",
  "tessera-cuda-rocm-qsa",
  "tessera-device",
