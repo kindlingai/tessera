@@ -94,7 +94,7 @@ pub(super) fn flash_mma_load(
     group_bytes: f64,
     y_bf16: bool,
     len: usize,
-) -> Option<Load> {
+) -> Load {
     let threads = 32 * warps;
     let groups = a.queries.div_ceil(bq);
     let blocks = groups * a.heads * a.seqs;
@@ -103,7 +103,7 @@ pub(super) fn flash_mma_load(
     let bytes = 2.0 * 2.0 * keys * side * (groups * a.seqs) as f64;
     let per_t = |v: f64| v / threads as f64;
     let (rows, width, bk) = (bq as f64, a.width as f64, block_keys as f64);
-    Some(Load {
+    Load {
         threads: blocks * threads,
         group: threads,
         group_bytes,
@@ -118,7 +118,7 @@ pub(super) fn flash_mma_load(
         reads: vec![2.0 * len as f64, bytes / 2.0, bytes / 2.0],
         written: (if y_bf16 { 2 } else { 4 } * len) as f64,
         flight: 16.0,
-    })
+    }
 }
 
 fn flash_needs(k: &FlashMma) -> Needs {
@@ -140,7 +140,7 @@ fn flash_groups(k: &FlashMma) -> usize {
 }
 
 fn flash_load(k: &FlashMma, len: usize) -> Option<Load> {
-    flash_mma_load(
+    Some(flash_mma_load(
         &k.a,
         k.warps,
         block_rows(k.warps),
@@ -148,7 +148,7 @@ fn flash_load(k: &FlashMma, len: usize) -> Option<Load> {
         0.0,
         k.y_bf16,
         len,
-    )
+    ))
 }
 
 fn flash_launches(k: &FlashMma, step: &Step) -> Vec<Launch> {
@@ -193,17 +193,14 @@ pub(super) fn bf16_qkv(site: &sites::Attend) -> Result<(), String> {
     Ok(())
 }
 
-/// Whole 16-bit sequences as tensor-core tiles.
-fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+/// Validates a whole-sequence bf16 attention site.
+pub(super) fn whole_bf16_site(tree: &Tree, at: T) -> Option<Result<sites::Attend, String>> {
     let site = tree
         .site::<sites::Attend>(at)
         .filter(|s| s.packed.is_none() && s.rows.is_none())?;
     let a = site.sizes;
     if let Err(e) = bf16_qkv(&site) {
         return Some(Err(e));
-    }
-    if !matches!(a.width, 64 | 128) {
-        return Some(Err(format!("head width {} (requires 64 or 128)", a.width)));
     }
     if a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
         return Some(Err(format!(
@@ -213,6 +210,19 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     }
     if a.keys.runtime() && a.seqs > 1 {
         return None;
+    }
+    Some(Ok(site))
+}
+
+/// Whole 16-bit sequences as tensor-core tiles.
+fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let site = match whole_bf16_site(tree, at)? {
+        Ok(site) => site,
+        Err(e) => return Some(Err(e)),
+    };
+    let a = site.sizes;
+    if !matches!(a.width, 64 | 128) {
+        return Some(Err(format!("head width {} (requires 64 or 128)", a.width)));
     }
     let tune = FlashTune::at(
         &tree.knobs,

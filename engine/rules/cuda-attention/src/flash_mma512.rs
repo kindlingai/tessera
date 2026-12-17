@@ -1,10 +1,12 @@
 //! Split-D tensor-core whole-sequence attention for D=256 and D=512.
 
-use super::flash_mma::{bf16_qkv, flash_mma_load, flash_mma_needs, flash_mma_source, whole_launch};
+use super::flash_mma::{
+    flash_mma_load, flash_mma_needs, flash_mma_source, whole_bf16_site, whole_launch,
+};
 use super::{LOCAL, io_match};
 use tessera_device::cuda_rule;
 use tessera_graph::Order;
-use tessera_lower::{Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, sites};
+use tessera_lower::{Attn, Draft, Kernel, Read, Source, T, Tree};
 
 const ENTRY_256: &str = "tessera_flash_mma256";
 const ENTRY_512: &str = "tessera_flash_mma512";
@@ -45,11 +47,25 @@ fn smem_bytes(width: usize, warps: usize, bk: usize) -> usize {
     work = self.a.seqs * self.a.heads * self.a.queries * self.a.seen() * self.a.width,
     accepts = input > 2 || form.name() == "bf16",
     emits = io_match(self.y_bf16, form),
-    needs = fm_needs(self),
+    needs = flash_mma_needs(smem_bytes(self.a.width, self.warps, self.block_keys), self.warps),
     order = Order::PerConfig,
     source = fm_source(self),
-    launches = fm_launches,
-    load = fm_load,
+    launches = whole_launch(
+        &self.a,
+        &self.scale,
+        step,
+        self.a.queries.div_ceil(block_rows(self.a.width, self.warps)),
+        32 * self.warps,
+    ),
+    load = Some(flash_mma_load(
+        &self.a,
+        self.warps,
+        block_rows(self.a.width, self.warps),
+        self.block_keys,
+        smem_bytes(self.a.width, self.warps, self.block_keys) as f64,
+        self.y_bf16,
+        len,
+    )),
     load_key = tessera_lower::load_key((
         self.a.load_key(), self.scale.to_bits(), (self.warps, self.block_keys), self.min_blocks, self.y_bf16
     )),
@@ -62,10 +78,6 @@ struct FlashMmaSplit {
     block_keys: usize,
     min_blocks: Option<u32>,
     y_bf16: bool,
-}
-
-fn fm_needs(k: &FlashMmaSplit) -> Needs {
-    flash_mma_needs(smem_bytes(k.a.width, k.warps, k.block_keys), k.warps)
 }
 
 fn fm_source(k: &FlashMmaSplit) -> Source {
@@ -83,45 +95,14 @@ fn fm_source(k: &FlashMmaSplit) -> Source {
     flash_mma_source(flash512_text(), entry, defs, k.y_bf16)
 }
 
-fn fm_groups(k: &FlashMmaSplit) -> usize {
-    k.a.queries.div_ceil(block_rows(k.a.width, k.warps))
-}
-
-fn fm_load(k: &FlashMmaSplit, len: usize) -> Option<Load> {
-    flash_mma_load(
-        &k.a,
-        k.warps,
-        block_rows(k.a.width, k.warps),
-        k.block_keys,
-        smem_bytes(k.a.width, k.warps, k.block_keys) as f64,
-        k.y_bf16,
-        len,
-    )
-}
-
-fn fm_launches(k: &FlashMmaSplit, step: &Step) -> Vec<Launch> {
-    whole_launch(&k.a, &k.scale, step, fm_groups(k), 32 * k.warps)
-}
-
 /// Whole 16-bit D=256 or D=512 sequences on tensor cores.
 fn check_width(tree: &Tree, at: T, width: usize) -> Option<Result<Vec<Draft>, String>> {
-    let site = tree
-        .site::<sites::Attend>(at)
-        .filter(|s| s.packed.is_none() && s.rows.is_none())?;
+    let site = match whole_bf16_site(tree, at)? {
+        Ok(site) => site,
+        Err(e) => return Some(Err(e)),
+    };
     let a = site.sizes;
     if a.width != width {
-        return None;
-    }
-    if let Err(e) = bf16_qkv(&site) {
-        return Some(Err(e));
-    }
-    if a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
-        return Some(Err(format!(
-            "{} heads over {} key heads",
-            a.heads, a.kv_heads
-        )));
-    }
-    if a.keys.runtime() && a.seqs > 1 {
         return None;
     }
     let target = tessera_lower::plan_target(tree, a.seqs * a.queries);
