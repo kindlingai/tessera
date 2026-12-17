@@ -12,11 +12,13 @@ use tessera_lower::{
 };
 
 const SRC: &str = include_str!("q8_pf.cu");
+const IU8_SRC: &str = include_str!("q8_iu8.cu");
 const BN: usize = 256;
 const BK: usize = 32;
 pub(super) const THREADS: usize = 256;
 
 tessera_device::device_module!(pub(super) rocm_text = Rocm("q8_pf.kernel", SRC, &[]));
+tessera_device::device_module!(pub(super) rocm_iu8_text = Rocm("q8_iu8.kernel", IU8_SRC, &[]));
 
 tessera_lower::knob_table! {
     kernel "rocm_q8_pf" as Q8PfTune;
@@ -25,6 +27,7 @@ tessera_lower::knob_table! {
     min_k = 2048, knob 256..=131072;
     m32_min_m = 641, knob 16..=8192;
     m64_min_m = 3073, knob 16..=16384;
+    q8_iu8 = 0, knob 0..=1;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -43,25 +46,30 @@ tessera_lower::knob_table! {
     launches = q8pf_launches,
     shape = q8pf_shape(self),
     load = q8pf_load,
-    load_key = load_key((self.m, self.n, self.k, self.bm, self.mode, self.waves)),
+    load_key = load_key((self.m, self.n, self.k, self.bm, self.iu8, self.mode, self.waves)),
 )]
 struct Q8Pf {
     m: usize,
     n: usize,
     k: usize,
     bm: usize,
+    iu8: bool,
     mode: u32,
     a: f32,
     b: f32,
     waves: Option<usize>,
 }
 
-fn q8pf_smem(bm: usize) -> usize {
-    (bm + BN) * BK * 2
+fn q8pf_smem(bm: usize, iu8: bool) -> usize {
+    if iu8 {
+        (bm + BN) * (64 + 8)
+    } else {
+        (bm + BN) * BK * 2
+    }
 }
 
 fn q8pf_needs(k: &Q8Pf) -> Needs {
-    needs(Backend::Rocm, q8pf_smem(k.bm), THREADS)
+    needs(Backend::Rocm, q8pf_smem(k.bm, k.iu8), THREADS)
 }
 
 fn q8pf_shape(k: &Q8Pf) -> Shape {
@@ -69,12 +77,16 @@ fn q8pf_shape(k: &Q8Pf) -> Shape {
 }
 
 fn q8pf_source(k: &Q8Pf) -> Source {
-    let entry = match k.bm {
-        16 => "rocm_q8_pf_bn256_m16",
-        32 => "rocm_q8_pf_bn256_m32",
-        _ => "rocm_q8_pf_bn256_m64",
+    let entry = match (k.iu8, k.bm) {
+        (true, 16) => "rocm_q8pf_iu8_bn256_m16",
+        (true, 32) => "rocm_q8pf_iu8_bn256_m32",
+        (true, _) => "rocm_q8pf_iu8_bn256_m64",
+        (false, 16) => "rocm_q8_pf_bn256_m16",
+        (false, 32) => "rocm_q8_pf_bn256_m32",
+        (false, _) => "rocm_q8_pf_bn256_m64",
     };
-    let text = cuda_prefixed(rocm_text(), k.waves.map(|v| ("Q8PF_WAVES", v)));
+    let base = if k.iu8 { rocm_iu8_text() } else { rocm_text() };
+    let text = cuda_prefixed(base, k.waves.map(|v| ("Q8PF_WAVES", v)));
     Source::rocm(text, entry)
 }
 
@@ -113,14 +125,15 @@ fn q8pf_load(k: &Q8Pf, _: usize) -> Option<Load> {
     let gy = k.m.div_ceil(k.bm);
     let x_bytes = (gx * k.m * k.k * 4) as f64;
     let w_bytes = (k.n * (k.k / 32) * 34) as f64;
+    let bk = if k.iu8 { 64 } else { BK };
     Some(Load {
         threads: gx * gy * THREADS,
         group: THREADS,
-        trips: (k.k / BK) as f64,
+        trips: (k.k / bk) as f64,
         reads: vec![x_bytes, w_bytes],
         written: (k.m * k.n * 4) as f64,
         flight: 512.0,
-        group_bytes: q8pf_smem(k.bm) as f64,
+        group_bytes: q8pf_smem(k.bm, k.iu8) as f64,
         trip: Ops {
             fresh: 1.0,
             ..Ops::default()
@@ -144,11 +157,13 @@ fn propose_q8_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         16
     };
+    let iu8 = tune.q8_iu8() != 0 && s.k.is_multiple_of(64);
     let kernel = Q8Pf {
         m: s.rows,
         n: s.n,
         k: s.k,
         bm,
+        iu8,
         mode: s.mode,
         a: s.a,
         b: s.b,

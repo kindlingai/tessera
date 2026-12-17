@@ -1,6 +1,6 @@
 //! Multi-output ROCm Q8_0 prefill WMMA GEMM sharing one activation matrix.
 
-use super::{THREADS, rocm_text};
+use super::{THREADS, rocm_iu8_text, rocm_text};
 use crate::bf16_multi::{MultiGroup, find_group_for, multi_draft};
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::Order;
@@ -13,6 +13,7 @@ const BK: usize = 64;
 const TILE_R64X128: u8 = 0;
 const TILE_R16X64: u8 = 1;
 const TILE_R16X32: u8 = 2;
+const TILE_R128X128: u8 = 3;
 
 tessera_lower::knob_table! {
     kernel "rocm_q8_multi_pf" as Q8MultiPfTune;
@@ -23,6 +24,8 @@ tessera_lower::knob_table! {
     min_total_n = 512, knob 128..=32768;
     group_m = 4, knob 1..=16;
     nt_min_mib = 16, knob 0..=1024;
+    q8_iu8 = 0, knob 0..=1;
+    iu8_r128_min_m = 512, knob 0..=8192;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -43,14 +46,17 @@ tessera_lower::knob_table! {
     emits = form.name() == F32_FORM.name(),
     emits_at = output < self.g.count() && form.name() == F32_FORM.name(),
     source = Source::rocm(
-        cuda_prefixed(rocm_text(), self.waves.map(|v| ("Q8PF_WAVES", v))),
+        cuda_prefixed(
+            if self.iu8 { rocm_iu8_text() } else { rocm_text() },
+            self.waves.map(|v| ("Q8PF_WAVES", v)),
+        ),
         self.entry(),
     ),
     launches = mpf_launches,
     shape = Shape::grid((self.g.total_tiles(self.bn()), self.rows.div_ceil(self.bm())), self.threads()),
     load = mpf_load,
     load_key = load_key((
-        (self.rows, self.g.count, self.g.ns, self.k),
+        (self.rows, self.g.count, self.g.ns, self.k, self.iu8),
         (self.g.modes, self.tile, self.group_m, self.use_nt, self.waves),
     )),
 )]
@@ -58,6 +64,7 @@ struct Q8MultiPf {
     rows: usize,
     g: MultiGroup,
     tile: u8,
+    iu8: bool,
     k: usize,
     group_m: usize,
     use_nt: bool,
@@ -66,12 +73,16 @@ struct Q8MultiPf {
 
 impl Q8MultiPf {
     fn bm(self) -> usize {
-        if self.tile == TILE_R64X128 { 64 } else { 16 }
+        match self.tile {
+            TILE_R128X128 => 128,
+            TILE_R64X128 => 64,
+            _ => 16,
+        }
     }
 
     fn bn(self) -> usize {
         match self.tile {
-            TILE_R64X128 => 128,
+            TILE_R128X128 | TILE_R64X128 => 128,
             TILE_R16X64 => 64,
             _ => 32,
         }
@@ -79,21 +90,34 @@ impl Q8MultiPf {
 
     fn threads(self) -> usize {
         match self.tile {
-            TILE_R64X128 => THREADS,
+            TILE_R128X128 | TILE_R64X128 => THREADS,
             TILE_R16X64 => 128,
             _ => 64,
         }
     }
 
     fn smem(self) -> usize {
-        (self.bm() + self.bn()) * BK * 2
+        if self.iu8 {
+            let one = (self.bm() + self.bn()) * (BK + 8);
+            if matches!(self.tile, TILE_R128X128 | TILE_R64X128) {
+                one
+            } else {
+                one * 2
+            }
+        } else {
+            (self.bm() + self.bn()) * BK * 2
+        }
     }
 
     fn entry(self) -> &'static str {
-        match self.tile {
-            TILE_R64X128 => "rocm_q8mpf_r64x128",
-            TILE_R16X64 => "rocm_q8mpf_r16x64",
-            _ => "rocm_q8mpf_r16x32",
+        match (self.iu8, self.tile) {
+            (true, TILE_R128X128) => "rocm_q8mpf_iu8_r128x128",
+            (true, TILE_R64X128) => "rocm_q8mpf_iu8_r64x128",
+            (true, TILE_R16X64) => "rocm_q8mpf_iu8_r16x64",
+            (true, _) => "rocm_q8mpf_iu8_r16x32",
+            (false, TILE_R64X128) => "rocm_q8mpf_r64x128",
+            (false, TILE_R16X64) => "rocm_q8mpf_r16x64",
+            (false, _) => "rocm_q8mpf_r16x32",
         }
     }
 }
@@ -135,8 +159,15 @@ fn propose_q8_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if (!is_small && rows < tune.min_m()) || total_n < tune.min_total_n() {
         return None;
     }
+    let iu8 = tune.q8_iu8() != 0;
+    let r128_min = tune.iu8_r128_min_m();
     let tile = if !is_small {
-        TILE_R64X128
+        let r128_tiles: usize = group.iter().map(|s| s.n.div_ceil(128)).sum();
+        if iu8 && r128_min > 0 && rows >= r128_min && r128_tiles * rows.div_ceil(128) >= 32 {
+            TILE_R128X128
+        } else {
+            TILE_R64X128
+        }
     } else if total_n <= tune.narrow_max_n() {
         TILE_R16X32
     } else {
@@ -150,6 +181,7 @@ fn propose_q8_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows,
         g,
         tile,
+        iu8,
         k: group[0].k,
         group_m,
         use_nt,
