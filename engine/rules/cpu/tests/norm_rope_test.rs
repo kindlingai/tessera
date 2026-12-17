@@ -1,6 +1,6 @@
 //! Parity tests for native SIMD `cpu_rms_norm`, `cpu_add_rms_norm`, and `cpu_rope`.
 
-extern crate tessera_cpu as _;
+use tessera_cpu as _;
 
 use tessera_graph::{
     Dim,
