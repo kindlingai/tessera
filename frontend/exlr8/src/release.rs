@@ -12,6 +12,7 @@ use crate::shard::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tessera_checkpoint::{EXLR8_VOCAB as VOCAB, EXLR8_WHOLE as WHOLE};
 use tessera_checkpoint::{Error, File, Offer, RawSpan, Slice};
 use tessera_engine::trellis::Codebook;
 use tessera_engine::{F16, Reads, trellis};
@@ -39,23 +40,9 @@ pub struct Release {
     overlay: Option<Overlay>,
 }
 
-/// The `dense/` layout's vocabulary file. Its presence marks the layout.
-const VOCAB: &str = "dense/exlr8-vocab";
-
-/// Every tensor outside the routed experts, by HF name.
-const WHOLE: &str = "model-nonexperts";
 enum Where {
     Dir(PathBuf),
     Url(String),
-}
-
-/// Whether `dir` holds an exlr8 release directory.
-pub fn is_release(dir: &Path) -> bool {
-    let file = |stem: &str| dir.join(format!("{stem}.safetensors")).is_file();
-    file(VOCAB)
-        || shard::has_override_vocab(dir)
-        || file("exlr8-vocab")
-        || (file(WHOLE) && file(&experts::index_file(0)))
 }
 
 /// Opens an exlr8 release, picking `name` or its sole manifest.
@@ -83,7 +70,7 @@ fn pick_manifest(
 /// Active `ple/<OPTION>/` subdirectories named by the selected manifest.
 pub fn manifest_ple(dir: &Path, name: Option<&str>) -> Result<Vec<String>, Error> {
     let all = overlay::list_manifests(dir);
-    let Some(picked) = pick_manifest(name, &all, is_release(dir))? else {
+    let Some(picked) = pick_manifest(name, &all, crate::is_release(dir))? else {
         return Ok(Vec::new());
     };
     let opened = overlay::open_dir(dir, &picked, Reads::Cached)?;

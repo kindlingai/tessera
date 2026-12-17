@@ -3,6 +3,7 @@
 use crate::format::{Xxh64, coded, read_checksums};
 use crate::overlay::View;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub(crate) use tessera_checkpoint::exlr8_index_file as index_file;
 use tessera_checkpoint::{Error, File};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::storage::Form;
@@ -336,11 +337,6 @@ fn collect_width(val: &serde_json::Value, seen: &mut Option<u32>) -> Result<(), 
         collect_width(item, seen)?;
     }
     Ok(())
-}
-
-/// A layer's index file: side data for every width.
-pub(crate) fn index_file(layer: usize) -> String {
-    format!("experts/exlr8-layer-{layer:03}.index")
 }
 
 /// The layer of an index or codes file stem.

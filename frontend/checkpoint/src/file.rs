@@ -622,7 +622,15 @@ fn open_shards(
     _: Option<&str>,
     reads: Reads,
 ) -> Option<Result<Box<dyn Offer>, Error>> {
-    (!path.is_file()).then(|| crate::quant::wrap(path, Shards::open_with(path, reads)?))
+    (!path.is_file()).then(|| {
+        if crate::is_exlr8_release(path) {
+            return Err(Error::Format(format!(
+                "{}: exlr8 release: link tessera-exlr8",
+                path.display()
+            )));
+        }
+        crate::quant::wrap(path, Shards::open_with(path, reads)?)
+    })
 }
 
 crate::loader!(crate::SPECIFIC, open_file);

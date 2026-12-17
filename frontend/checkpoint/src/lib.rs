@@ -10,6 +10,7 @@ mod gguf_write;
 pub mod hessian;
 #[cfg(test)]
 mod hessian_test;
+mod marker;
 mod offer;
 #[cfg(test)]
 mod offer_test;
@@ -28,6 +29,7 @@ mod zip;
 pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
+pub use marker::{EXLR8_VOCAB, EXLR8_WHOLE, exlr8_index_file, is_exlr8_release};
 pub use offer::{
     Offer, OfferOverlay, RawSpan, Slice, Stored, e4m3_lut, for_row_strips, narrow, words,
 };

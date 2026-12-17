@@ -216,15 +216,6 @@ pub(crate) fn check_local_dense_overrides(
     Ok(())
 }
 
-/// Whether any `dense/<opt>/exlr8-vocab.safetensors` exists locally.
-pub(crate) fn has_override_vocab(dir: &Path) -> bool {
-    std::fs::read_dir(dir.join("dense"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| e.path().join("exlr8-vocab.safetensors").is_file())
-}
-
 /// Layer `layer`'s stored name for `local`, at its picked width.
 fn stored_width(widths: &HashMap<(usize, String), u32>, layer: usize, local: &str) -> String {
     let Some((matrix, part)) = local.rsplit_once('.') else {
