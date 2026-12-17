@@ -59,6 +59,38 @@ static inline void pm_stage_kv(
     }
 }
 
+// Rescales output tiles and accumulates one V block.
+template <uint DTILES, uint STRIDE>
+static inline void pm_rescale_accum(
+    thread simdgroup_float8x8 *o,
+    float alpha,
+    threadgroup const float *my_diag,
+    threadgroup const half *ps_row,
+    threadgroup const half *vs) {
+    if (simd_any(alpha != 1.0f)) {
+        simdgroup_float8x8 da;
+        simdgroup_load(da, my_diag, 8u);
+        #pragma unroll
+        for (uint j = 0u; j < DTILES; j++) {
+            simdgroup_multiply(o[j], da, o[j]);
+        }
+    }
+    simdgroup_half8x8 pa[4];
+    #pragma unroll
+    for (uint k8 = 0u; k8 < 4u; k8++) {
+        simdgroup_load(pa[k8], ps_row + k8 * 8u, PM_PS_STRIDE);
+    }
+    #pragma unroll
+    for (uint j = 0u; j < DTILES; j++) {
+        #pragma unroll
+        for (uint k8 = 0u; k8 < 4u; k8++) {
+            simdgroup_half8x8 vb;
+            simdgroup_load(vb, vs + (k8 * 8u) * STRIDE + j * 8u, STRIDE);
+            simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
+        }
+    }
+}
+
 // Half-MMA FlashAttention-2 over packed variable-length sequences.
 template <uint D, uint FMT, bool CAUSAL>
 static inline void pm_body(
@@ -238,30 +270,7 @@ static inline void pm_body(
         *(threadgroup half2 *)(prow + 24u) = half2(p30, p31);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Diagonal matrix rescale keeps O tiles in matrix registers.
-        if (simd_any(alpha != 1.0f)) {
-            simdgroup_float8x8 da;
-            simdgroup_load(da, my_diag, 8u);
-            #pragma unroll
-            for (uint j = 0u; j < DTILES; j++) {
-                simdgroup_multiply(o[j], da, o[j]);
-            }
-        }
-
-        simdgroup_half8x8 pa[4];
-        #pragma unroll
-        for (uint k8 = 0u; k8 < 4u; k8++) {
-            simdgroup_load(pa[k8], ps + (simd * 8u) * PM_PS_STRIDE + k8 * 8u, PM_PS_STRIDE);
-        }
-        #pragma unroll
-        for (uint j = 0u; j < DTILES; j++) {
-            #pragma unroll
-            for (uint k8 = 0u; k8 < 4u; k8++) {
-                simdgroup_half8x8 vb;
-                simdgroup_load(vb, vs + (k8 * 8u) * STRIDE + j * 8u, STRIDE);
-                simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
-            }
-        }
+        pm_rescale_accum<DTILES, STRIDE>(o, alpha, my_diag, ps + (simd * 8u) * PM_PS_STRIDE, vs);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
