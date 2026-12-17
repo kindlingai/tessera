@@ -1,5 +1,6 @@
 //! x86_64 AVX2+FMA kernels for RMSNorm, add+RMSNorm, and RoPE.
 
+use crate::attend::hsum256;
 use crate::norm_rope::{
     COS_C1, COS_C2, COS_C3, COS_C4, FRAC_2_PI, PI2_HI, PI2_LO, PI2_MID, SIN_C1, SIN_C2, SIN_C3,
 };
@@ -9,18 +10,6 @@ use std::sync::OnceLock;
 pub(crate) fn has_avx2() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
-}
-
-#[inline(always)]
-unsafe fn hsum256(v: __m256) -> f32 {
-    // SAFETY: caller enables AVX2.
-    unsafe {
-        let lo = _mm256_castps256_ps128(v);
-        let hi = _mm256_extractf128_ps::<1>(v);
-        let s = _mm_add_ps(lo, hi);
-        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
-    }
 }
 
 #[target_feature(enable = "avx2,fma")]
