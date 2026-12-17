@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kindlingai/tessera-stickler@df792113b234a38569939768f093f240f43cb1f7 # v0.4.31
+      - uses: kindlingai/tessera-stickler@7fcab86ac58a8b23c72b18130b65def8901ecfad # v0.4.32
         with:
           include: simcheck
           artifact-name: checks-simcheck
