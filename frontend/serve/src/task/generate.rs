@@ -354,11 +354,7 @@ pub(crate) fn spec_warm_rows(
 ) -> usize {
     let k1 = draft_k.saturating_add(1);
     let base = slots.saturating_mul(k1).min(own.max(suffix_cap));
-    let high = if suffix_max > 0 {
-        suffix_max.saturating_add(1).min(suffix_cap)
-    } else {
-        0
-    };
+    let high = usize::from(suffix_max > 0) * suffix_max.saturating_add(1).min(suffix_cap);
     base.max(high)
 }
 

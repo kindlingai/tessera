@@ -1,6 +1,6 @@
 //! Fused 4-stream mHC RMSNorm and post-mix projection tests.
 
-use tessera_cuda_kernels as _;
+use tessera_cuda_mhc as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, Shape, TensorType};
 use tessera_interp::{Tensor, run};

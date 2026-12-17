@@ -1,9 +1,10 @@
 //! Fused 4-stream mHC CUDA lowering rules.
 
-use crate::kit::{
-    flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes, with_cuda_define,
-};
 use crate::mhc_post_rms::{auto_split_k, match_scale_bias_site, strip_broadcast_views};
+use crate::{
+    bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes,
+    with_cuda_define,
+};
 use base::Tune;
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
@@ -26,13 +27,6 @@ tessera_lower::knob_table! {
     wide_min_rows = 5, knob 1..=128;
     wide_min_rows = 17, chip "sm_121";
     rms_split_k, knob 1..=16, unset;
-}
-
-pub(crate) fn bf16_mask(flags: &[bool]) -> u8 {
-    flags
-        .iter()
-        .enumerate()
-        .fold(0u8, |m, (i, &b)| m | (u8::from(b) << i))
 }
 
 fn is_swap_last2(order: &[u32], rank: usize) -> bool {

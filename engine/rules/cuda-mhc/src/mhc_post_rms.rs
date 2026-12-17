@@ -1,7 +1,9 @@
 //! Fused 4-stream mHC post-mix + RMSNorm + 24-col BF16 projection CUDA rule.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target, strip_reshapes, with_cuda_define};
-use crate::mhc::{MhcPort, MhcPortTune, PostMixMatch, bf16_mask, match_post_mix};
+use crate::mhc::{MhcPort, MhcPortTune, PostMixMatch, match_post_mix};
+use crate::{
+    bf16_mask, flag_bf16, flag_bytes, form_bf16, plan_target, strip_reshapes, with_cuda_define,
+};
 use tessera_device::{Backend, needs};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};

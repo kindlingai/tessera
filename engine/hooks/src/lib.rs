@@ -64,74 +64,7 @@ pub use slot_snaps::{
     encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
 };
 pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
-pub use visual::match_key;
-
-/// One image placeholder span inside a prompt token sequence.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct VisualSpan {
-    /// Start token offset of this image in `Request::tokens`.
-    pub pos: u32,
-    /// Placeholder tokens covered by this image.
-    pub len: u32,
-    /// Starting row in `VisualPrompt::embeddings`.
-    pub embed_off: u32,
-    /// Merged spatial rows (`vit_h / 2`).
-    pub grid_h: u32,
-    /// Merged spatial columns (`vit_w / 2`).
-    pub grid_w: u32,
-    /// Tokens per row (`grid_w + 1` with newline, else `grid_w`).
-    pub row_stride: u32,
-}
-
-/// Pre-encoded visual embeddings and 3D M-RoPE geometry for one request.
-#[derive(Clone, Debug, Default)]
-pub struct VisualPrompt {
-    /// Flattened `[total_vis_tokens, hidden]` F32 visual embeddings.
-    pub embeddings: Vec<f32>,
-    pub hidden: usize,
-    pub spans: Vec<VisualSpan>,
-}
-
-impl VisualPrompt {
-    /// Token offset of the first visual span, or `0`.
-    pub fn first_span_pos(&self) -> usize {
-        self.spans.iter().map(|s| s.pos as usize).min().unwrap_or(0)
-    }
-
-    /// Visual embedding slice when `pos` lies in a span.
-    pub fn embed_at(&self, pos: u32) -> Option<&[f32]> {
-        for sp in &self.spans {
-            if pos >= sp.pos && pos < sp.pos + sp.len {
-                let row = (sp.embed_off + (pos - sp.pos)) as usize;
-                let off = row * self.hidden;
-                return self.embeddings.get(off..off + self.hidden);
-            }
-        }
-        None
-    }
-
-    /// 3D M-RoPE `(t, h, w)` coordinates for position `pos`.
-    pub fn mrope_at(&self, pos: u32) -> [u32; 3] {
-        let mut delta: i64 = 0;
-        for sp in &self.spans {
-            let end = sp.pos + sp.len;
-            if pos >= end {
-                let advance = i64::from(sp.grid_h.max(sp.row_stride));
-                delta += advance - i64::from(sp.len);
-            } else if pos >= sp.pos {
-                let k = pos - sp.pos;
-                let r = k / sp.row_stride.max(1);
-                let c = k % sp.row_stride.max(1);
-                let start = (i64::from(sp.pos) + delta).max(0) as u32;
-                return [start, start + r, start + c];
-            } else {
-                break;
-            }
-        }
-        let rpos = (i64::from(pos) + delta).max(0) as u32;
-        [rpos, rpos, rpos]
-    }
-}
+pub use visual::{VisualPrompt, VisualSpan, match_key};
 
 /// Shared flag set when the caller cancels an answer.
 #[derive(Clone, Debug, Default)]

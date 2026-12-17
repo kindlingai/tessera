@@ -105,24 +105,13 @@ fn forced_call_syntax() {
     let dsb = "\tfree\tfalse\tnull\t{\"x\":\"<｜tool▁call▁end｜>\"}\n<｜tool▁call▁end｜>\t{\"x\":1}\n<｜tool▁call▁e\t{\"x\":1}\u{00a0}";
     f("deepseek", s, ds, dsb);
     let d41 = "</｜DSML｜ invoke>\n</｜DSML｜ calls>\t<｜DSML｜ parameter name=\"p\" string=\"true\">8443</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"o\" string=\"false\">{\"s\":\"</｜DSML｜ parameter>\"}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-    f(
-        "deepseek_v41",
-        s,
-        d41,
-        "\tfree\tfree</｜DSML｜ invoke>\n</｜DSML｜ calls>",
-    );
-    f(
-        "deepseek_v41",
-        None,
-        " name=\"go\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
-        " name=\"go\">\nfree</｜DSML｜ invoke>",
-    );
-    f(
-        "gemma4",
-        s,
-        "{x:<|\"|>1<|\"|>}<tool_call|>\t{x:<|\"|>a <tool_call|> b<|\"|>}<tool_call|>\t{x:\"text <tool_call|> text\"}<tool_call|>\t{x:\"a \\\"<tool_call|>\\\" b\"}<tool_call|>",
-        "\nfree text\tfalse",
-    );
+    let d41b = "\tfree\tfree</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    f("deepseek_v41", s, d41, d41b);
+    let d41n = " name=\"go\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let d41c = " name=\"go\">\nfree</｜DSML｜ invoke>";
+    f("deepseek_v41", None, d41n, d41c);
+    let g4 = "{x:<|\"|>1<|\"|>}<tool_call|>\t{x:<|\"|>a <tool_call|> b<|\"|>}<tool_call|>\t{x:\"text <tool_call|> text\"}<tool_call|>\t{x:\"a \\\"<tool_call|>\\\" b\"}<tool_call|>";
+    f("gemma4", s, g4, "\nfree text\tfalse");
     f("gemma4", None, "go{}<tool_call|>", "go\nfree text");
     let im = "{\"x\":\"<|im_end|>\"}}</tool_call>";
     let cl = "{\"x\":\"</tool_call>\"}}</tool_call>";
