@@ -8,10 +8,7 @@ static inline void tm_pf_accum(
     constexpr uint tw = 4u * K2;
     uint wr1 = wr0 + WS_S, wr8 = wr0 + 8u * WS_S, wr9 = wr8 + WS_S;
 
-    for (uint tm = 0u; tm < TM; tm++) {
-        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
+    tm_zero_acc<TM>(acc);
 
     device const uchar *gb = walk.at;
     for (uint b = 0u; b < walk.blocks; b++) {
@@ -424,7 +421,11 @@ static inline void tm_pickmix_pf_body(
     uint sh = (K2 == 8u) ? 20u : wm.sh;
     uint rsh = 32u - sh, rsh3 = 26u - sh;
     uint i0 = wm.i0, i1 = wm.i1, i2 = wm.i2;
-    TM_PF_MMA_SETUP(TM_PF_WST_STRIDE)
+    simdgroup_float8x8 acc[TM][2];
+    tm_zero_acc<TM>(acc);
+    uint wt0 = cc * TM_PF_WST_STRIDE + (rr << 1u);
+    uint wt1 = (cc + 8u) * TM_PF_WST_STRIDE + (rr << 1u);
+    threadgroup half *wown = ws[simd];
     device const uchar *gb = walk.at;
     device const half *xt = xh + ulong(t) * bm * k;
     for (uint b = 0u; b < walk.blocks; b++) {
@@ -756,3 +757,85 @@ TM_PICKMIX_PF_BOOK(pmul1x, TM_BOOK_PMUL1X)
 TM_PICKMIX_PF_BOOK(pmul1xf16, TM_BOOK_PMUL1X_F16)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf16_gen, 2u)
 TM_PICK_PF_GEN_KERNEL(tm_pick_pf32_gen, 4u)
+
+// Fused GeGLU-tanh and half4 input transform for prefill.
+kernel void tm_turn_in_geglu(
+    device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+    device const float *suh [[buffer(2)]], device half4 *out [[buffer(3)]],
+    constant uint &m [[buffer(4)]], constant uint &k [[buffer(5)]],
+    constant uint &flags [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint simd = tid >> 5u, lane = tid & 31u, row = tg.y * 8u + simd, blk = tg.x;
+    if (blk >= (k >> 7u)) return;
+    uint col = (blk << 7u) + (lane << 2u);
+    if (row >= m) {
+        if (flags & 2u) out[(ulong(row) * k + col) >> 2u] = half4(0.0h);
+        return;
+    }
+    ulong off = ulong(row) * k + col;
+    float4 gv = tm_load_x4(gate, off, (flags & 4u) != 0u);
+    float4 uv = tm_load_x4(up, off, (flags & 8u) != 0u);
+    float4 xv = tm_epi_act4(gv, 4u) * uv;
+    if (flags & 1u) xv = tm_turn_in(xv, *(device const float4 *)(suh + col), lane);
+    out[off >> 2u] = half4(xv);
+}
+
+// Sums split-K partials in order and applies output rotation.
+kernel void tm_reduce(
+    device const float *part [[buffer(0)]], device const float *svh [[buffer(1)]],
+    device float *out [[buffer(2)]], constant uint &m [[buffer(3)]],
+    constant uint &n [[buffer(4)]], constant uint &ks [[buffer(5)]],
+    constant uint &turned [[buffer(6)]], device const float *bias [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint nwarps [[simdgroups_per_threadgroup]]) {
+    uint ob = tg.x;
+    if (ob >= (n >> 7u)) return;
+    uint simd = tid >> 5u, lane = tid & 31u, base = (ob << 7u) + (lane << 2u);
+    bool turn_out = (turned & 1u) != 0u, scale_out = (turned & 2u) != 0u;
+    bool y_bf16 = (turned & 32u) != 0u, bias_bf16 = (turned & 64u) != 0u;
+    uint epi = (turned >> 2u) & 7u, rpt = (turned >> 8u) ? (turned >> 8u) : 64u;
+    float4 sc = scale_out ? *(device const float4 *)(svh + base) : float4(1.0f);
+    float4 b4 = (epi & 1u) ? tm_load_x4(bias, base, bias_bf16) : float4(0.0f);
+    uint r0 = tg.y * rpt, r1 = min(m, r0 + rpt);
+    for (uint r = r0 + simd; r < r1; r += nwarps) {
+        device const float *pb = part + ulong(ob) * ks * m * 128u + ulong(r) * 128u + (lane << 2u);
+        float4 sum = float4(0.0f);
+        for (uint p = 0u; p < ks; p++) sum += *(device const float4 *)(pb + ulong(p) * m * 128u);
+        if (turn_out) sum = tm_turn_out(sum, sc, lane);
+        tm_store_y4(out, ulong(r) * n + base, tm_epi_act4(sum + b4, epi), y_bf16);
+    }
+}
+
+#define TM_CALL_DM(K2, BOOK, M) \
+    tm_decM_swiz_body<K2, BOOK, M>((device const half4 *)x, w, svh, bias, out, n, k, ks, turned, tg.x, tid, os)
+#define TM_DISPATCH_K_DM(BOOK, M) TM_DISPATCH_K2(BOOK, bits, TM_CALL_DM, M)
+#define TM_GEN_DM(M) \
+    kernel void tm_gen_any_d##M(TM_ARGS) { \
+        (void)m; (void)suh; threadgroup float os[(M##u) < 4u ? (M##u) : 4u][128]; \
+        TM_BOOK_SWITCH(TM_DISPATCH_K_DM, M##u) \
+    }
+TM_GEN_DM(1) TM_GEN_DM(2) TM_GEN_DM(3) TM_GEN_DM(4)
+TM_GEN_DM(5) TM_GEN_DM(6) TM_GEN_DM(7) TM_GEN_DM(8)
+
+#define TM_CALL_PF(K2, BOOK, TM, HI) TM_PF_RUN(K2, BOOK, TM, HI, 0u)
+#define TM_DISPATCH_PF(BOOK, TM, HI) TM_DISPATCH_K2(BOOK, bits, TM_CALL_PF, TM, HI)
+#define TM_GEN_PF(NAME, TM, HI) \
+    kernel void NAME(TM_ARGS) { \
+        TM_PF_SH(TM, HI) TM_BOOK_SWITCH(TM_DISPATCH_PF, TM, HI) \
+    }
+TM_GEN_PF(tm_gen_any_pf16, 2u, false) TM_GEN_PF(tm_gen_any_pf32, 4u, true) TM_GEN_PF(tm_gen_any_pf64, 8u, true)
+TM_PF_MODE(tm_pmul1xf16_k4_pf64_geglu, 8u, TM_BOOK_PMUL1X_F16, 8u, true, 2u)
+
+#define TM_M1F_DM(M) \
+    kernel void tm_m1f_any_d##M(TM_ARGS) { \
+        (void)m; (void)suh; (void)book; threadgroup float os[(M##u) < 4u ? (M##u) : 4u][128]; \
+        TM_DISPATCH_K_DM(TM_BOOK_MUL1_F16, M##u) \
+    }
+TM_M1F_DM(1) TM_M1F_DM(2) TM_M1F_DM(3) TM_M1F_DM(4)
+TM_M1F_DM(5) TM_M1F_DM(6) TM_M1F_DM(7) TM_M1F_DM(8)
+
+#define TM_M1F_PF(NAME, TM, HI) \
+    kernel void NAME(TM_ARGS) { \
+        (void)book; TM_PF_SH(TM, HI) TM_DISPATCH_PF(TM_BOOK_MUL1_F16, TM, HI) \
+    }
+TM_M1F_PF(tm_m1f_any_pf16, 2u, false) TM_M1F_PF(tm_m1f_any_pf32, 4u, true) TM_M1F_PF(tm_m1f_any_pf64, 8u, true)

@@ -1,24 +1,21 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
 use crate::trellis_picked_sk::{
-    MetalReduce, MetalTurnIn, PickedTrellisMetal, bf16_flag, find_unscaled, io, split_k_picked,
-    split_way, why_picked,
+    MetalReduce, MetalTurnIn, PickedTrellisMetal, find_geglu, find_site, io, split_k_picked,
+    split_way, turn_in_reads, why_picked,
 };
 use crate::trellis_tensor::{
     TX_THREADS, dense_source, dense_tx_bm, mma_flops, pick_turn_draft, tensor_way, tx_in_bytes,
     tx_rows, tx_smem,
 };
-use tessera_graph::{Act, Order, Stage};
+use tessera_graph::Order;
 use tessera_kernel_registry::names;
-use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::{elem, max_tiles};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch, group_load};
-use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
-};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
 
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
@@ -38,8 +35,9 @@ const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 2 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
 pub(crate) const EPI_BIAS: u32 = 1;
-const EPI_GELU: u32 = 2;
-const EPI_GELU_TANH: u32 = 4;
+pub(crate) const EPI_GELU: u32 = 2;
+pub(crate) const EPI_GELU_TANH: u32 = 4;
+const EPI_MUL: u32 = 8;
 tessera_kernel_registry::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
@@ -55,6 +53,8 @@ tessera_kernel_registry::knob_table! {
     tx_tile_goal = 64, knob 1..=512;
     a8 = 0, knob 0..=1;
     a8_scale = 0, knob 0..=1;
+    geglu = 1, knob 0..=1;
+    geglu_chain_tgs = 1024, knob 1..=8192;
 }
 
 tessera_kernel_registry::knob_table! {
@@ -155,6 +155,17 @@ fn entry(t: &TrellisMetal) -> &'static str {
     if t.book == MUL1_F16_BOOK {
         return DENSE_M1F[tier];
     }
+    if tier == 10 && (t.epi != 0 || t.rot_out) {
+        if t.book == 3
+            && t.bits == 8
+            && t.rot_out
+            && t.splits == 1
+            && t.epi == (EPI_GELU_TANH | EPI_MUL)
+        {
+            return "tm_pmul1xf16_k4_pf64_geglu";
+        }
+        return DENSE_GEN[tier];
+    }
     let set = DENSE
         .iter()
         .find(|&&(book, k2, _)| book == t.book && k2 == t.bits);
@@ -173,7 +184,7 @@ fn smem_bytes(
         m.min(4) * 128 * 4 + usize::from(book == 1 && m == 8) * 2048
     } else {
         let bm = tile_rows(m, n, mid_rows, pf32_max_rows, tile_goal);
-        let xs_stride = if bm == 64 { 68 } else { 132 };
+        let xs_stride = if bm == 64 { 72 } else { 132 };
         (bm * xs_stride + 8 * 16 * 18) * 2
     }
 }
@@ -253,7 +264,7 @@ struct TrellisMetal {
 fn dense_accepts(t: &TrellisMetal, input: usize, form: &dyn Stored) -> bool {
     let one = t.splits == 1;
     let bias_at = 2 + usize::from(t.turned_in || t.rot_out) + usize::from(t.scale_out && one);
-    let bias = one && (t.epi & EPI_BIAS) != 0 && input == bias_at;
+    let bias = one && (t.epi & (EPI_BIAS | EPI_MUL)) != 0 && input == bias_at;
     match input {
         1 => form.name() == t.form.name(),
         _ => form.name() == io((input == 0 && t.x_bf16) || (bias && t.bias_bf16)),
@@ -308,8 +319,9 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     if t.scale_out && t.splits == 1 {
         reads.push((4 * n) as f64);
     }
-    if t.splits == 1 && (t.epi & EPI_BIAS) != 0 {
-        reads.push((elem(t.bias_bf16) * n) as f64);
+    if t.splits == 1 && (t.epi & (EPI_BIAS | EPI_MUL)) != 0 {
+        let count = if (t.epi & EPI_MUL) != 0 { m * n } else { n };
+        reads.push((elem(t.bias_bf16) * count) as f64);
     }
     let out_elem = if t.rot_out || t.y_bf16 { 2 } else { 4 };
     let mut load = Load {
@@ -350,16 +362,17 @@ fn launches(t: &TrellisMetal, step: &Step) -> Vec<Launch> {
     };
     let suh = take(t.turned_in || t.rot_out);
     let svh = take(t.scale_out && t.splits == 1);
-    let bias = take(t.splits == 1 && (t.epi & EPI_BIAS) != 0);
+    let bias = take(t.splits == 1 && (t.epi & (EPI_BIAS | EPI_MUL)) != 0);
     let turned_mask = usize::from(t.turned_in)
         | (usize::from(t.turned_out && t.splits == 1) << 1)
         | (usize::from(t.scale_out && t.splits == 1) << 2)
         | (usize::from(t.half_in) << 3)
-        | ((usize::from(t.splits == 1) * (t.epi as usize)) << 4)
+        | ((usize::from(t.splits == 1) * ((t.epi & 7) as usize)) << 4)
         | (usize::from(t.rot_out) << 7)
         | (usize::from(t.x_bf16) << 8)
         | (usize::from(t.y_bf16 && t.splits == 1) << 9)
-        | (usize::from(t.bias_bf16 && t.splits == 1) << 10);
+        | (usize::from(t.bias_bf16 && t.splits == 1) << 10)
+        | (usize::from(t.splits == 1 && (t.epi & EPI_MUL) != 0) << 11);
     let mut args = vec![step.read(0), step.read(1), suh, svh, step.out()];
     args.extend([m, n, k, t.splits].map(Arg::count));
     args.extend([Arg::value(&t.bits), Arg::value(&t.book)]);
@@ -420,13 +433,14 @@ impl TrellisMetal {
         }
     }
 
-    fn turn_in(&self, swiz: bool, pad: usize) -> MetalTurnIn {
+    fn turn_in(&self, swiz: bool, pad: usize, geglu: Option<[bool; 2]>) -> MetalTurnIn {
         MetalTurnIn {
             shape: [self.shape[0], self.shape[2]],
             turned: self.turned_in,
             swiz,
             pad,
-            x_bf16: self.x_bf16,
+            x_bf16: geglu.map_or(self.x_bf16, |g| g[0]),
+            up_bf16: geglu.map(|g| g[1]),
         }
     }
 
@@ -450,14 +464,11 @@ fn build_drafts(
     [x, w]: [T; 2],
     [suh, svh]: [Option<T>; 2],
     bias: Option<T>,
+    geglu: Option<([T; 2], [bool; 2])>,
 ) -> Vec<Draft> {
     let [m, n, k] = t.shape;
     let splits = t.splits;
-    let in_reads: Vec<Read> = [Some(x), suh]
-        .into_iter()
-        .flatten()
-        .map(Read::Node)
-        .collect();
+    let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, geglu.filter(|_| m > t.mid_rows));
     let tail: Vec<Read> = [svh, bias].into_iter().flatten().map(Read::Node).collect();
     let m_reads: Vec<Read> = [Read::Draft(0), Read::Node(w)]
         .into_iter()
@@ -465,7 +476,7 @@ fn build_drafts(
         .collect();
     let mut out = if m <= 8 || m > t.mid_rows {
         let swiz = m <= 8;
-        let d0 = Draft::new(t.turn_in(swiz, 0), in_reads.clone(), (m * k) / 2);
+        let d0 = Draft::new(t.turn_in(swiz, 0, g_flags), in_reads.clone(), (m * k) / 2);
         if splits > 1 {
             let r_reads = std::iter::once(Read::Draft(1)).chain(tail);
             vec![
@@ -503,7 +514,12 @@ fn build_drafts(
             splits: 1,
             ..t.after_turn(true)
         };
-        out.push(tx_rows(t.turn_in(false, tx_bm), in_reads, t.a8));
+        let (tx_in, tx_fl) = if t.a8 != 0 {
+            (plain_reads, None)
+        } else {
+            (in_reads, g_flags)
+        };
+        out.push(tx_rows(t.turn_in(false, tx_bm, tx_fl), tx_in, t.a8));
         out.push(Draft::new(tx_mm, m_reads, m * n).choice(1));
     }
     out
@@ -524,7 +540,10 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
         a8,
         ..TrellisMetal::new(&s, tune, split_k(tune, m, n, k))
     };
-    build_drafts(kernel, tx_bm, s.xw, s.turn, s.bias)
+    let geglu = (tune.geglu() != 0)
+        .then(|| find_geglu(tree, s.xw[0]))
+        .flatten();
+    build_drafts(kernel, tx_bm, s.xw, s.turn, s.bias, geglu)
 }
 
 #[derive(Clone, Copy)]
@@ -550,26 +569,55 @@ fn try_chain_metal(tree: &Tree, d: MetalSite) -> Option<Vec<Draft>> {
     if m <= tune.mid_rows() || tree.root(x) {
         return None;
     }
-    let p = find_site(tree, x)?.ok()?;
+    let (p_node, mul) = if tune.geglu() != 0
+        && let Some(([gate, up], [_, up_bf16])) = find_geglu(tree, x)
+    {
+        (gate, Some((up, up_bf16)))
+    } else {
+        (x, None)
+    };
+    if tree.root(p_node) || tree.compute_at(p_node) != tree.compute_at(x) {
+        return None;
+    }
+    let p = find_site(tree, p_node)?.ok()?;
     if p.shape[0] != m || p.shape[1] != k || p.shape[0] <= tune.mid_rows() {
         return None;
+    }
+    if let Some((up, _)) = mul {
+        let p_tgs = (p.shape[1] / BLOCK) * p.shape[0].div_ceil(64);
+        let sibling = find_site(tree, up)
+            .and_then(Result::ok)
+            .is_some_and(|u| u.xw[0] == p.xw[0]);
+        if p.epi != 0
+            || p.bias.is_some()
+            || split_k(tune, p.shape[0], p.shape[1], p.shape[2]) > 1
+            || (sibling && p_tgs < tune.geglu_chain_tgs())
+        {
+            return None;
+        }
     }
     let splits = split_k(tune, m, n, k);
     let [p_suh, p_svh] = p.turn;
     let first = TrellisMetal::new(&p, tune, 1);
     let d0 = Draft::new(
-        first.turn_in(false, 0),
+        first.turn_in(false, 0, None),
         [Some(p.xw[0]), p_suh].into_iter().flatten().map(Read::Node),
         (p.shape[0] * p.shape[2]) / 2,
     );
+    let (extra, extra_epi, extra_bf16) = match mul {
+        Some((up, up_bf16)) => (Some(up), EPI_GELU_TANH | EPI_MUL, up_bf16),
+        None => (p.bias, p.epi, p.bias_bf16),
+    };
     let k1 = TrellisMetal {
         rot_out: true,
         y_bf16: false,
+        epi: extra_epi,
+        bias_bf16: extra_bf16,
         ..first.after_turn(true)
     };
     let r1: Vec<Read> = [Read::Draft(0), Read::Node(p.xw[1]), Read::Node(d_suh)]
         .into_iter()
-        .chain([p_svh, p.bias].into_iter().flatten().map(Read::Node))
+        .chain([p_svh, extra].into_iter().flatten().map(Read::Node))
         .collect();
     let d1 = Draft::new(k1, r1, (m * k) / 2);
     let tail = [d.turn[1], d.bias].into_iter().flatten().map(Read::Node);
@@ -593,88 +641,6 @@ fn try_chain_metal(tree: &Tree, d: MetalSite) -> Option<Vec<Draft>> {
         .chain(tail)
         .collect();
     Some(vec![d0, d1, Draft::new(second.after_turn(true), r2, m * n)])
-}
-
-fn find_base(
-    tree: &Tree,
-    at: T,
-    epi: u32,
-    bias: Option<(T, bool)>,
-    out_bf16: Option<bool>,
-) -> Option<Result<MetalSite, String>> {
-    if let Some(res) = Dense::find_half(tree, at, BLOCK, true) {
-        return Some(res.map(|d| {
-            let (bias_t, bias_bf16) = bias.map_or((None, false), |(t, b)| (Some(t), b));
-            MetalSite {
-                shape: [d.m, d.n, d.k],
-                bits: d.k2,
-                book: d.book,
-                form: d.form,
-                xw: [d.x, d.w],
-                turn: d.turn.map_or([None, None], |[u, v]| [Some(u), Some(v)]),
-                x_bf16: d.x_bf16,
-                y_bf16: out_bf16.unwrap_or(d.y_bf16),
-                bias_bf16,
-                epi,
-                bias: bias_t,
-            }
-        }));
-    }
-    find_unscaled(tree, at, epi, bias, out_bf16)
-}
-
-fn find_add(tree: &Tree, add: T, act: u32, out_bf16: bool) -> Option<MetalSite> {
-    let node = tree.node(add);
-    if node.term != Term::Stage(Stage::Add) || bf16_flag(node.form.name()).is_none() {
-        return None;
-    }
-    let (&a, &b) = (node.args.first()?, node.args.get(1)?);
-    let n = *node.shape.last()?;
-    for (mm, bias) in [(a, b), (b, a)] {
-        let bn = tree.node(bias);
-        let Some(b_bf16) = bf16_flag(bn.form.name()) else {
-            continue;
-        };
-        let ok = mm != bias
-            && !tree.root(mm)
-            && tree.node(mm).shape == node.shape
-            && bn.shape != node.shape
-            && tree.elements(bias) == n
-            && bn.shape.last() == Some(&n);
-        if ok
-            && let Some(Ok(s)) = find_base(
-                tree,
-                mm,
-                act | EPI_BIAS,
-                Some((bias, b_bf16)),
-                Some(out_bf16),
-            )
-        {
-            return Some(s);
-        }
-    }
-    None
-}
-
-fn find_epi(tree: &Tree, at: T) -> Option<MetalSite> {
-    let node = tree.node(at);
-    let out_bf16 = bf16_flag(node.form.name())?;
-    let bits = match node.term {
-        Term::Stage(Stage::Act(Act::Gelu)) => EPI_GELU,
-        Term::Stage(Stage::Act(Act::GeluTanh)) => EPI_GELU_TANH,
-        Term::Stage(Stage::Add) => return find_add(tree, at, 0, out_bf16),
-        _ => return None,
-    };
-    let inner = *node.args.first()?;
-    if tree.root(inner) {
-        return None;
-    }
-    find_add(tree, inner, bits, out_bf16)
-        .or_else(|| find_base(tree, inner, bits, None, Some(out_bf16))?.ok())
-}
-
-fn find_site(tree: &Tree, at: T) -> Option<Result<MetalSite, String>> {
-    find_base(tree, at, 0, None, None).or_else(|| find_epi(tree, at).map(Ok))
 }
 
 fn eval_metal(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {

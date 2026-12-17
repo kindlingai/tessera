@@ -1,7 +1,3 @@
-#include <metal_stdlib>
-
-using namespace metal;
-
 constant uint KDA_CHUNK = 16u;
 
 static inline ushort kda_f32_to_bf16(float x) {
@@ -99,29 +95,6 @@ struct KdaSmem {
     uint next;
 };
 
-static inline uint kda_collect_chunk(
-    device const uint *slots,
-    device const uint *positions,
-    uint s,
-    uint cursor,
-    uint rows,
-    threadgroup uint *r_out,
-    threadgroup uint *pos_out,
-    threadgroup uint &next_out) {
-    uint cnt = 0u;
-    uint r = cursor;
-    while (r < rows && cnt < KDA_CHUNK) {
-        if (slots[r] == s) {
-            r_out[cnt] = r;
-            pos_out[cnt] = positions[r];
-            cnt++;
-        }
-        r++;
-    }
-    next_out = r;
-    return cnt;
-}
-
 template <uint DK>
 static inline void kda_stage_chunk(
     device const uchar *q,
@@ -156,26 +129,6 @@ static inline void kda_stage_chunk(
     }
 }
 
-template <uint I_PER>
-static inline void kda_load_state(
-    device const float *state,
-    ulong base,
-    uint i_base,
-    uint width,
-    uint j_col,
-    bool zero_init,
-    thread float4 S[I_PER]) {
-    if (zero_init) {
-        #pragma unroll
-        for (uint u = 0u; u < I_PER; u++) S[u] = float4(0.0f);
-    } else {
-        #pragma unroll
-        for (uint u = 0u; u < I_PER; u++) {
-            S[u] = *(device const float4 *)(state + base + ulong(i_base + u) * ulong(width) + ulong(j_col));
-        }
-    }
-}
-
 template <uint DK>
 static inline void kda_rows_body(
     device const uchar *q,
@@ -201,96 +154,25 @@ static inline void kda_rows_body(
     uint threads,
     threadgroup KdaSmem<DK> &sm) {
     constexpr uint I_PER = DK / 16u;
-
     uint sgs = threads >> 5u;
-    uint v_tile_w = sgs * 8u;
-    uint j_tiles = (width + v_tile_w - 1u) / v_tile_w;
-    uint j_tile = tg_x % j_tiles;
-    uint sh = tg_x / j_tiles;
-    uint s = sh / heads;
-    uint h = sh % heads;
-    if (s >= seqs || rows == 0u) return;
+    SlotTile t;
+    if (!slot_begin_tile(
+            slots, seqs, heads, kv_heads, width, rows, DK, I_PER, 1u, 4u, sgs * 8u,
+            tg_x, tid, threads, sm.first_sg, t)) return;
+    uint v_bf16 = (bf16_mask >> 2u) & 1u, o_bf16 = (bf16_mask >> 5u) & 1u;
 
-    uint sg = tid >> 5u;
-    uint lane = tid & 31u;
-
-    if (tid < 8u) sm.first_sg[tid] = rows;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint my_first = rows;
-    for (uint r = tid; r < rows; r += threads) {
-        if (slots[r] == s) {
-            my_first = r;
-            break;
-        }
-    }
-    uint sg_first = simd_min(my_first);
-    if (lane == 0u) sm.first_sg[sg] = sg_first;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint c0 = min(min(sm.first_sg[0], sm.first_sg[1]), min(sm.first_sg[2], sm.first_sg[3]));
-    uint c1 = min(min(sm.first_sg[4], sm.first_sg[5]), min(sm.first_sg[6], sm.first_sg[7]));
-    uint cursor = min(c0, c1);
-    if (cursor >= rows) return;
-
-    uint v_bf16 = (bf16_mask >> 2u) & 1u;
-    uint o_bf16 = (bf16_mask >> 5u) & 1u;
-    uint kh = h / (heads / kv_heads);
-    uint j_sub = lane & 1u;
-    uint i_part = lane >> 1u;
-    uint i_base = i_part * I_PER;
-    uint j_col = j_tile * v_tile_w + sg * 8u + j_sub * 4u;
-    bool active_j = (j_col < width);
-    ulong state_base = ulong(sh) * ulong(DK) * ulong(width);
-
-    float4 S[I_PER];
-    bool loaded = false;
-    uint prev = 0xFFFFFFFFu;
-    float4 last4 = float4(0.0f);
-
-    while (cursor < rows) {
-        if (tid == 0u) {
-            sm.cnt = kda_collect_chunk(slots, positions, s, cursor, rows, sm.r, sm.pos, sm.next);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint cnt = sm.cnt;
-        cursor = sm.next;
-        if (cnt == 0u) break;
-
-        kda_stage_chunk<DK>(
-            q, k, decay, rate, cnt, heads, kv_heads, h, kh, bf16_mask, tid, sg, lane, sgs, sm);
-        if (!loaded) {
-            loaded = true;
-            if (active_j) kda_load_state<I_PER>(state, state_base, i_base, width, j_col, sm.pos[0] == 0u, S);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (active_j) {
-            for (uint c = 0u; c < cnt; c++) {
-                uint r = sm.r[c], pos = sm.pos[c];
-                if ((c > 0u || prev != 0xFFFFFFFFu) && pos == 0u && prev != 0u) {
-                    kda_load_state<I_PER>(state, state_base, i_base, width, j_col, true, S);
-                }
-                ulong vo = ulong(r * heads + h) * ulong(width) + ulong(j_col);
-                if (pos != prev) {
-                    float4 v4 = kda_load4(v, vo, v_bf16);
-                    last4 = kda_step<I_PER>(
-                        S, &sm.k[c][i_base], &sm.q[c][i_base], &sm.g[c][i_base],
-                        v4, sm.rate[c], scale);
-                    prev = pos;
-                }
-                if (i_part == 0u) kda_store4(out, vo, last4, o_bf16);
-            }
-        }
-        if (cursor < rows) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (write_keep && loaded && active_j) {
-        #pragma unroll
-        for (uint u = 0u; u < I_PER; u++) {
-            *(device float4 *)(keep + state_base + ulong(i_base + u) * ulong(width) + ulong(j_col)) = S[u];
-        }
-    }
+    SLOT_SCAN_LOOP(
+        float4,
+        I_PER,
+        KDA_CHUNK,
+        t,
+        (kda_stage_chunk<DK>(
+            q, k, decay, rate, cnt, heads, kv_heads, t.h, t.kh, bf16_mask, tid, t.sg, t.lane,
+            sgs, sm)),
+        (kda_step<I_PER>(
+            S, &sm.k[c][t.i_base], &sm.q[c][t.i_base], &sm.g[c][t.i_base],
+            kda_load4(v, vo, v_bf16), sm.rate[c], scale)),
+        kda_store4(out, vo, last_v, o_bf16));
 }
 
 #define KDA_ROWS_ENTRY(NAME, DK)                                                   \
