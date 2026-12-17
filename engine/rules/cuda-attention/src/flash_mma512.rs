@@ -1,12 +1,10 @@
 //! Split-D tensor-core whole-sequence attention for D=256 and D=512.
 
-use super::flash_mma::{bf16_qkv, whole_launch};
+use super::flash_mma::{bf16_qkv, flash_mma_load, flash_mma_needs, flash_mma_source, whole_launch};
 use super::{LOCAL, io_match};
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
+use tessera_device::cuda_rule;
 use tessera_graph::Order;
-use tessera_lower::{
-    Attn, ByBackend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Source, Step, T, Tree, sites,
-};
+use tessera_lower::{Attn, Draft, Kernel, Launch, Load, Needs, Read, Source, Step, T, Tree, sites};
 
 const ENTRY_256: &str = "tessera_flash_mma256";
 const ENTRY_512: &str = "tessera_flash_mma512";
@@ -67,11 +65,7 @@ struct FlashMmaSplit {
 }
 
 fn fm_needs(k: &FlashMmaSplit) -> Needs {
-    Needs {
-        dynamic_shared: smem_bytes(k.a.width, k.warps, k.block_keys),
-        bf16_tile: true,
-        ..needs(Backend::Cuda, 0, 32 * k.warps)
-    }
+    flash_mma_needs(smem_bytes(k.a.width, k.warps, k.block_keys), k.warps)
 }
 
 fn fm_source(k: &FlashMmaSplit) -> Source {
@@ -81,15 +75,12 @@ fn fm_source(k: &FlashMmaSplit) -> Source {
         ("FM_BK", k.block_keys),
     ];
     defs.extend(k.min_blocks.map(|v| ("FLASH512_MIN_BLOCKS", v as usize)));
-    let text = cuda_prefixed(flash512_text(), io_defs(defs, false, k.y_bf16, false));
-    Source::Fixed {
-        text: ByBackend::from_fn(|_| text),
-        entry: if k.a.width == 256 {
-            ENTRY_256
-        } else {
-            ENTRY_512
-        },
-    }
+    let entry = if k.a.width == 256 {
+        ENTRY_256
+    } else {
+        ENTRY_512
+    };
+    flash_mma_source(flash512_text(), entry, defs, k.y_bf16)
 }
 
 fn fm_groups(k: &FlashMmaSplit) -> usize {
@@ -97,31 +88,15 @@ fn fm_groups(k: &FlashMmaSplit) -> usize {
 }
 
 fn fm_load(k: &FlashMmaSplit, len: usize) -> Option<Load> {
-    let a = &k.a;
-    let threads = 32 * k.warps;
-    let bq = block_rows(a.width, k.warps);
-    let blocks = fm_groups(k) * a.heads * a.seqs;
-    let keys = a.seen() as f64;
-    let side = (a.kv_heads * a.width) as f64;
-    let sweeps = fm_groups(k) as f64;
-    let bytes = 2.0 * 2.0 * keys * side * sweeps * a.seqs as f64;
-    let per_t = |v: f64| v / threads as f64;
-    Some(Load {
-        threads: blocks * threads,
-        group: threads,
-        group_bytes: smem_bytes(a.width, k.warps, k.block_keys) as f64,
-        trips: (keys / k.block_keys as f64).ceil().max(1.0),
-        trip: Ops {
-            bf16_flops: per_t((4 * bq * k.block_keys * a.width) as f64),
-            special: per_t((bq * k.block_keys) as f64),
-            float: per_t((3 * bq * k.block_keys) as f64),
-            loads: 8.0,
-            ..Ops::default()
-        },
-        reads: vec![2.0 * len as f64, bytes / 2.0, bytes / 2.0],
-        written: (if k.y_bf16 { 2 } else { 4 } * len) as f64,
-        flight: 16.0,
-    })
+    flash_mma_load(
+        &k.a,
+        k.warps,
+        block_rows(k.a.width, k.warps),
+        k.block_keys,
+        smem_bytes(k.a.width, k.warps, k.block_keys) as f64,
+        k.y_bf16,
+        len,
+    )
 }
 
 fn fm_launches(k: &FlashMmaSplit, step: &Step) -> Vec<Launch> {
