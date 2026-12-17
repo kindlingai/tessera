@@ -59,7 +59,6 @@ pub mod form {
         NVFP4_G16_FORM, U32_FORM, named,
     };
     pub use tessera_kernel_registry::form::*;
-    pub use tessera_kernel_registry::module::{E4M3_TABLE, METAL_HEAD};
 }
 
 /// Sliding-ring chunk cap from `kv:ring_chunk`, defaulting to `RING_CHUNK`.
