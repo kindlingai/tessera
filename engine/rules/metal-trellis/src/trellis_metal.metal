@@ -20,6 +20,13 @@ constant float TM_INV_SQRT128 = 0.08838834764831844f;
 constant uint TM_XS_STRIDE = 132u;
 constant uint TM_WS_STRIDE = 20u;
 constant uint TM_PF_WS_STRIDE = 18u;
+// Zeroed MMA tiles, weight offsets and the simdgroup weight tile.
+#define TM_PF_MMA_SETUP(WS_STRIDE) simdgroup_float8x8 acc[TM][2];                                        \
+    _Pragma("unroll") for (uint tm = 0u; tm < TM; tm++) {                                                \
+        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);                                    \
+        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);                                    \
+    } uint wt0 = cc * WS_STRIDE + (rr << 1u), wt1 = (cc + 8u) * WS_STRIDE + (rr << 1u);                  \
+    threadgroup half *wown = ws[simd];
 constant uint TM_MAX_GROUP_EXPERTS = 1024u;
 
 enum TmBook : uint {
@@ -797,14 +804,7 @@ static inline void tm_pf_dense_body(
     device const uchar *gb = walk.at;
     TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint rsh = 32u - wm.sh, lswap = lane ^ 1u, pswap = ((lane + 31u) & 31u) ^ 1u;
-    simdgroup_float8x8 acc[TM][2];
-    #pragma unroll
-    for (uint tm = 0u; tm < TM; tm++) {
-        acc[tm][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        acc[tm][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-    uint wt0 = cc * TM_PF_WS_STRIDE + (rr << 1u), wt1 = (cc + 8u) * TM_PF_WS_STRIDE + (rr << 1u);
-    threadgroup half *wown = ws[simd];
+    TM_PF_MMA_SETUP(TM_PF_WS_STRIDE)
 
     for (uint b = 0u; b < walk.blocks; b++) {
         uint kb = walk.first + b;
