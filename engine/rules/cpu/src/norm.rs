@@ -59,20 +59,8 @@ fn row_strip(rows: usize, width: usize, par_elems: usize, groups: usize) -> usiz
     }
 }
 
-/// Rows scaled by their root mean square and optional gains.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    crate = tessera_lower,
-    name = "cpu_rms_norm",
-    sizes = [self.rows, self.width],
-    work = self.rows * self.width,
-    guess = GUESS / 8.0,
-    runs_on = ZoneKind::Cpu,
-    accepts = form.name() == "f32",
-    source = Source::named(cpu_rms_norm_ir(), "cpu_rms_norm"),
-    launches = norm_launches,
-)]
-struct RmsNorm {
+#[derive(Clone, Copy, Debug)]
+struct NormCfg {
     rows: usize,
     width: usize,
     strip: usize,
@@ -80,29 +68,64 @@ struct RmsNorm {
     weighted: bool,
 }
 
+impl NormCfg {
+    fn from_site(tree: &Tree, site: &sites::Stage, eps: f32, weighted: bool) -> Self {
+        let rows = site.len / site.width;
+        let target = tessera_lower::module::Target {
+            rows: rows as u64,
+            chip: &tree.chip,
+        };
+        let tune = NormTune::at(&tree.knobs, target);
+        Self {
+            rows,
+            width: site.width,
+            strip: row_strip(rows, site.width, tune.par_elems(), tune.groups()),
+            eps,
+            weighted,
+        }
+    }
+
+    fn launch(self, flags: usize, bufs: &[Arg]) -> Vec<Launch> {
+        let strip = self.strip.max(1);
+        let shape = Shape::Grid {
+            across: self.rows.div_ceil(strip),
+            down: 1,
+            threads: 1,
+        };
+        let mut args = bufs.to_vec();
+        args.extend([
+            Arg::count(self.rows),
+            Arg::count(self.width),
+            Arg::count(strip),
+            Arg::value(&self.eps),
+            Arg::count(flags),
+        ]);
+        vec![Launch { args, shape }]
+    }
+}
+
+/// Rows scaled by their root mean square and optional gains.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    crate = tessera_lower,
+    name = "cpu_rms_norm",
+    sizes = [self.0.rows, self.0.width],
+    work = self.0.rows * self.0.width,
+    guess = GUESS / 8.0,
+    runs_on = ZoneKind::Cpu,
+    accepts = form.name() == "f32",
+    source = Source::named(cpu_rms_norm_ir(), "cpu_rms_norm"),
+    launches = norm_launches,
+)]
+struct RmsNorm(NormCfg);
+
 fn norm_launches(k: &RmsNorm, step: &Step) -> Vec<Launch> {
-    let strip = k.strip.max(1);
-    let shape = Shape::Grid {
-        across: k.rows.div_ceil(strip),
-        down: 1,
-        threads: 1,
-    };
-    let w = if k.weighted {
+    let w = if k.0.weighted {
         step.read(1)
     } else {
         step.read(0)
     };
-    let args = vec![
-        step.read(0),
-        w,
-        step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.width),
-        Arg::count(strip),
-        Arg::value(&k.eps),
-        Arg::count(usize::from(k.weighted)),
-    ];
-    vec![Launch { args, shape }]
+    k.0.launch(usize::from(k.0.weighted), &[step.read(0), w, step.out()])
 }
 
 /// Fused elementwise add and RMSNorm with optional saved sum.
@@ -110,8 +133,8 @@ fn norm_launches(k: &RmsNorm, step: &Step) -> Vec<Launch> {
 #[launch(
     crate = tessera_lower,
     name = "cpu_add_rms_norm",
-    sizes = [self.rows, self.width],
-    work = self.rows * self.width * 2,
+    sizes = [self.cfg.rows, self.cfg.width],
+    work = self.cfg.rows * self.cfg.width * 2,
     guess = GUESS / 8.0,
     runs_on = ZoneKind::Cpu,
     accepts = form.name() == "f32",
@@ -119,22 +142,12 @@ fn norm_launches(k: &RmsNorm, step: &Step) -> Vec<Launch> {
     launches = add_norm_launches,
 )]
 struct AddRmsNorm {
-    rows: usize,
-    width: usize,
-    strip: usize,
-    eps: f32,
-    weighted: bool,
+    cfg: NormCfg,
     save_sum: bool,
 }
 
 fn add_norm_launches(k: &AddRmsNorm, step: &Step) -> Vec<Launch> {
-    let strip = k.strip.max(1);
-    let shape = Shape::Grid {
-        across: k.rows.div_ceil(strip),
-        down: 1,
-        threads: 1,
-    };
-    let w = if k.weighted {
+    let w = if k.cfg.weighted {
         step.read(2)
     } else {
         step.read(0)
@@ -144,20 +157,9 @@ fn add_norm_launches(k: &AddRmsNorm, step: &Step) -> Vec<Launch> {
     } else {
         step.out()
     };
-    let flags = usize::from(k.weighted) | (usize::from(k.save_sum) << 2);
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        w,
-        step.out(),
-        sum_out,
-        Arg::count(k.rows),
-        Arg::count(k.width),
-        Arg::count(strip),
-        Arg::value(&k.eps),
-        Arg::count(flags),
-    ];
-    vec![Launch { args, shape }]
+    let flags = usize::from(k.cfg.weighted) | (usize::from(k.save_sum) << 2);
+    k.cfg
+        .launch(flags, &[step.read(0), step.read(1), w, step.out(), sum_out])
 }
 
 fn propose_rms(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -166,19 +168,7 @@ fn propose_rms(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.node(at).form.name() != "f32" {
         return None;
     }
-    let rows = site.len / site.width;
-    let target = tessera_lower::module::Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = NormTune::at(&tree.knobs, target);
-    let kernel = RmsNorm {
-        rows,
-        width: site.width,
-        strip: row_strip(rows, site.width, tune.par_elems(), tune.groups()),
-        eps,
-        weighted,
-    };
+    let kernel = RmsNorm(NormCfg::from_site(tree, &site, eps, weighted));
     let mut reads = vec![site.x];
     if let Some((w, _)) = site.operand {
         reads.push(w);
@@ -218,18 +208,8 @@ fn propose_add_rms(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         reads.push(w);
     }
-    let rows = site.len / site.width;
-    let target = tessera_lower::module::Target {
-        rows: rows as u64,
-        chip: &tree.chip,
-    };
-    let tune = NormTune::at(&tree.knobs, target);
     let kernel = AddRmsNorm {
-        rows,
-        width: site.width,
-        strip: row_strip(rows, site.width, tune.par_elems(), tune.groups()),
-        eps,
-        weighted,
+        cfg: NormCfg::from_site(tree, &site, eps, weighted),
         save_sum,
     };
     let mut draft = Draft::new(kernel, reads, site.len);

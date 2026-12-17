@@ -76,82 +76,16 @@ pub(crate) unsafe fn add_and_sum_sq(a: &[f32], b: &[f32], dst: &mut [f32]) -> f3
     s
 }
 
-/// Fused scale and optional weight multiply via NEON.
-#[target_feature(enable = "neon")]
-pub(crate) unsafe fn scale_row(
-    src: &[f32],
-    w: Option<&[f32]>,
-    dst: &mut [f32],
-    inv: f32,
-    plus_one: bool,
-) {
-    let n = src.len();
-    let whole8 = n & !7;
-    let whole4 = n & !3;
-    let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
-    // SAFETY: `src`, `dst`, and optional `w` hold `n` floats.
-    unsafe {
-        let iv = vdupq_n_f32(inv);
-        let one = vdupq_n_f32(1.0);
-        match w {
-            Some(wt) => {
-                let wp = wt.as_ptr();
-                let mut i = 0;
-                while i < whole8 {
-                    let mut w0 = vld1q_f32(wp.add(i));
-                    let mut w1 = vld1q_f32(wp.add(i + 4));
-                    if plus_one {
-                        w0 = vaddq_f32(w0, one);
-                        w1 = vaddq_f32(w1, one);
-                    }
-                    vst1q_f32(
-                        dp.add(i),
-                        vmulq_f32(vmulq_f32(vld1q_f32(sp.add(i)), iv), w0),
-                    );
-                    vst1q_f32(
-                        dp.add(i + 4),
-                        vmulq_f32(vmulq_f32(vld1q_f32(sp.add(i + 4)), iv), w1),
-                    );
-                    i += 8;
-                }
-                if i < whole4 {
-                    let mut w0 = vld1q_f32(wp.add(i));
-                    if plus_one {
-                        w0 = vaddq_f32(w0, one);
-                    }
-                    vst1q_f32(
-                        dp.add(i),
-                        vmulq_f32(vmulq_f32(vld1q_f32(sp.add(i)), iv), w0),
-                    );
-                }
-            }
-            None => {
-                let mut i = 0;
-                while i < whole8 {
-                    vst1q_f32(dp.add(i), vmulq_f32(vld1q_f32(sp.add(i)), iv));
-                    vst1q_f32(dp.add(i + 4), vmulq_f32(vld1q_f32(sp.add(i + 4)), iv));
-                    i += 8;
-                }
-                if i < whole4 {
-                    vst1q_f32(dp.add(i), vmulq_f32(vld1q_f32(sp.add(i)), iv));
-                }
-            }
-        }
-    }
-    let bias = if plus_one { 1.0 } else { 0.0 };
-    match w {
-        Some(wt) => {
-            for i in whole4..n {
-                dst[i] = src[i] * inv * (wt[i] + bias);
-            }
-        }
-        None => {
-            for i in whole4..n {
-                dst[i] = src[i] * inv;
-            }
-        }
-    }
-}
+crate::norm_rope::impl_scale_row!(
+    scale_row,
+    "neon",
+    4,
+    vdupq_n_f32,
+    vld1q_f32,
+    vst1q_f32,
+    vaddq_f32,
+    vmulq_f32
+);
 
 /// Computes `cos` and `sin` for `pos * inv_freq` via NEON.
 #[target_feature(enable = "neon")]

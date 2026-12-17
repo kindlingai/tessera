@@ -19,6 +19,85 @@ pub(crate) const COS_C2: f32 = 4.166_664_6e-2;
 pub(crate) const COS_C3: f32 = -1.388_731_6e-3;
 pub(crate) const COS_C4: f32 = 2.443_315_7e-5;
 
+/// Generates a SIMD `scale_row` helper for NEON or AVX2.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+macro_rules! impl_scale_row {
+    ($name:ident, $feat:literal, $lanes:literal, $splat:ident, $load:ident, $store:ident, $add:ident, $mul:ident) => {
+        #[target_feature(enable = $feat)]
+        pub(crate) unsafe fn $name(
+            src: &[f32],
+            w: Option<&[f32]>,
+            dst: &mut [f32],
+            inv: f32,
+            plus_one: bool,
+        ) {
+            let n = src.len();
+            let step2 = $lanes * 2;
+            let whole2 = n - (n % step2);
+            let whole1 = n - (n % $lanes);
+            let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
+            // SAFETY: caller checked SIMD feature and slice lengths.
+            unsafe {
+                let iv = $splat(inv);
+                let one = $splat(1.0);
+                match w {
+                    Some(wt) => {
+                        let wp = wt.as_ptr();
+                        let mut i = 0;
+                        while i < whole2 {
+                            let mut w0 = $load(wp.add(i));
+                            let mut w1 = $load(wp.add(i + $lanes));
+                            if plus_one {
+                                w0 = $add(w0, one);
+                                w1 = $add(w1, one);
+                            }
+                            $store(dp.add(i), $mul($mul($load(sp.add(i)), iv), w0));
+                            $store(
+                                dp.add(i + $lanes),
+                                $mul($mul($load(sp.add(i + $lanes)), iv), w1),
+                            );
+                            i += step2;
+                        }
+                        if i < whole1 {
+                            let mut w0 = $load(wp.add(i));
+                            if plus_one {
+                                w0 = $add(w0, one);
+                            }
+                            $store(dp.add(i), $mul($mul($load(sp.add(i)), iv), w0));
+                        }
+                    }
+                    None => {
+                        let mut i = 0;
+                        while i < whole2 {
+                            $store(dp.add(i), $mul($load(sp.add(i)), iv));
+                            $store(dp.add(i + $lanes), $mul($load(sp.add(i + $lanes)), iv));
+                            i += step2;
+                        }
+                        if i < whole1 {
+                            $store(dp.add(i), $mul($load(sp.add(i)), iv));
+                        }
+                    }
+                }
+            }
+            let bias = if plus_one { 1.0 } else { 0.0 };
+            match w {
+                Some(wt) => {
+                    for i in whole1..n {
+                        dst[i] = src[i] * inv * (wt[i] + bias);
+                    }
+                }
+                None => {
+                    for i in whole1..n {
+                        dst[i] = src[i] * inv;
+                    }
+                }
+            }
+        }
+    };
+}
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) use impl_scale_row;
+
 type FreqKey = (usize, usize, u32);
 type FreqPair = (Vec<f32>, Vec<f64>);
 

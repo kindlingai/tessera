@@ -5,21 +5,22 @@ use tessera_host::norm_rope::{
     AddRmsArgs, RmsArgs, RopeArgs, add_rms_norm_rows, rms_norm_rows, rope_positions,
 };
 
-/// Native host entry for `cpu_rms_norm`.
-pub(crate) unsafe extern "C" fn cpu_rms_norm(ctx: *const Ctx, lo: usize, hi: usize) {
+unsafe fn run_norm(ctx: *const Ctx, lo: usize, hi: usize, fused_add: bool) {
     if lo >= hi {
         return;
     }
     // SAFETY: `ctx` holds buffers and launch args for this call.
     let (bufs, args) = unsafe { ((*ctx).bufs, (*ctx).args) };
-    // SAFETY: `cpu_rms_norm` always passes 8 args.
-    let a = unsafe { std::slice::from_raw_parts(args, 8) };
-    let (rows, width, strip, eps, weighted) = (
-        a[3].bits as usize,
-        a[4].bits as usize,
-        (a[5].bits as usize).max(1),
-        f32::from_bits(a[6].bits),
-        a[7].bits != 0,
+    let argc = if fused_add { 10 } else { 8 };
+    // SAFETY: planner passes `argc` arguments for this kernel.
+    let a = unsafe { std::slice::from_raw_parts(args, argc) };
+    let base = if fused_add { 5 } else { 3 };
+    let (rows, width, strip, eps, flags) = (
+        a[base].bits as usize,
+        a[base + 1].bits as usize,
+        (a[base + 2].bits as usize).max(1),
+        f32::from_bits(a[base + 3].bits),
+        a[base + 4].bits,
     );
     let row0 = lo.saturating_mul(strip);
     if row0 >= rows || width == 0 {
@@ -27,24 +28,27 @@ pub(crate) unsafe extern "C" fn cpu_rms_norm(ctx: *const Ctx, lo: usize, hi: usi
     }
     let row1 = hi.saturating_mul(strip).min(rows);
     let take = row1 - row0;
+    let weighted = (flags & 1) != 0;
+    let w_idx = if fused_add { 2 } else { 1 };
+    let o_idx = if fused_add { 3 } else { 2 };
     // SAFETY: launch planner validates buffer indices.
-    let (xb, wb, ob) = unsafe {
+    let (ab, wb, ob) = unsafe {
         (
             &*bufs.add(a[0].buf),
-            &*bufs.add(a[1].buf),
-            &*bufs.add(a[2].buf),
+            &*bufs.add(a[w_idx].buf),
+            &*bufs.add(a[o_idx].buf),
         )
     };
-    let o_off = (a[2].skip + row0 * width) * 4;
-    let o_bytes = take * width * 4;
-    let (Some(x), Some(_)) = (
-        unsafe { within(xb.ptr, xb.len, (a[0].skip + row1 * width) * 4) },
-        unsafe { within(ob.ptr, ob.len, o_off + o_bytes) },
+    let o_off = (a[o_idx].skip + row0 * width) * 4;
+    let bytes = take * width * 4;
+    let (Some(a_buf), Some(_)) = (
+        unsafe { within(ab.ptr, ab.len, (a[0].skip + row1 * width) * 4) },
+        unsafe { within(ob.ptr, ob.len, o_off + bytes) },
     ) else {
         return;
     };
-    let w: &[u8] = if weighted {
-        let Some(ws) = (unsafe { within(wb.ptr, wb.len, (a[1].skip + width) * 4) }) else {
+    let w_buf: &[u8] = if weighted {
+        let Some(ws) = (unsafe { within(wb.ptr, wb.len, (a[w_idx].skip + width) * 4) }) else {
             return;
         };
         ws
@@ -52,80 +56,33 @@ pub(crate) unsafe extern "C" fn cpu_rms_norm(ctx: *const Ctx, lo: usize, hi: usi
         &[]
     };
     // SAFETY: disjoint row slice within bounds-checked `ob`.
-    let out_dst = unsafe { std::slice::from_raw_parts_mut(ob.ptr.add(o_off), o_bytes) };
-    let cfg = RmsArgs {
-        x_skip: a[0].skip,
-        w_skip: a[1].skip,
-        width,
-        row0,
-        take,
-        eps,
-        weighted,
-    };
-    rms_norm_rows(out_dst, x, w, &cfg);
-}
-
-/// Native host entry for `cpu_add_rms_norm`.
-pub(crate) unsafe extern "C" fn cpu_add_rms_norm(ctx: *const Ctx, lo: usize, hi: usize) {
-    if lo >= hi {
-        return;
-    }
-    // SAFETY: `ctx` holds buffers and launch args for this call.
-    let (bufs, args) = unsafe { ((*ctx).bufs, (*ctx).args) };
-    // SAFETY: `cpu_add_rms_norm` always passes 10 args.
-    let a = unsafe { std::slice::from_raw_parts(args, 10) };
-    let (rows, width, strip, eps, flags) = (
-        a[5].bits as usize,
-        a[6].bits as usize,
-        (a[7].bits as usize).max(1),
-        f32::from_bits(a[8].bits),
-        a[9].bits,
-    );
-    let row0 = lo.saturating_mul(strip);
-    if row0 >= rows || width == 0 {
-        return;
-    }
-    let row1 = hi.saturating_mul(strip).min(rows);
-    let take = row1 - row0;
-    let (weighted, plus_one, save_sum) = ((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
-    // SAFETY: launch planner validates buffer indices.
-    let (ab, bb, wb, ob, sb) = unsafe {
-        (
-            &*bufs.add(a[0].buf),
-            &*bufs.add(a[1].buf),
-            &*bufs.add(a[2].buf),
-            &*bufs.add(a[3].buf),
-            &*bufs.add(a[4].buf),
-        )
-    };
-    let o_off = (a[3].skip + row0 * width) * 4;
-    let s_off = (a[4].skip + row0 * width) * 4;
-    let bytes = take * width * 4;
-    let (Some(a_buf), Some(b_buf), Some(_)) = (
-        unsafe { within(ab.ptr, ab.len, (a[0].skip + row1 * width) * 4) },
-        unsafe { within(bb.ptr, bb.len, (a[1].skip + row1 * width) * 4) },
-        unsafe { within(ob.ptr, ob.len, o_off + bytes) },
-    ) else {
-        return;
-    };
-    let w_buf: &[u8] = if weighted {
-        let Some(ws) = (unsafe { within(wb.ptr, wb.len, (a[2].skip + width) * 4) }) else {
-            return;
+    let out_dst = unsafe { std::slice::from_raw_parts_mut(ob.ptr.add(o_off), bytes) };
+    if !fused_add {
+        let cfg = RmsArgs {
+            x_skip: a[0].skip,
+            w_skip: a[1].skip,
+            width,
+            row0,
+            take,
+            eps,
+            weighted,
         };
-        ws
-    } else {
-        &[]
+        rms_norm_rows(out_dst, a_buf, w_buf, &cfg);
+        return;
+    }
+    let (plus_one, save_sum) = ((flags & 2) != 0, (flags & 4) != 0);
+    // SAFETY: launch planner validates buffer indices.
+    let (bb, sb) = unsafe { (&*bufs.add(a[1].buf), &*bufs.add(a[4].buf)) };
+    let s_off = (a[4].skip + row0 * width) * 4;
+    let Some(b_buf) = (unsafe { within(bb.ptr, bb.len, (a[1].skip + row1 * width) * 4) }) else {
+        return;
     };
     if save_sum && unsafe { within(sb.ptr, sb.len, s_off + bytes) }.is_none() {
         return;
     }
-    // SAFETY: disjoint row slices within bounds-checked `ob` and `sb`.
-    let (out_dst, sum_dst) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(ob.ptr.add(o_off), bytes),
-            save_sum.then(|| std::slice::from_raw_parts_mut(sb.ptr.add(s_off), bytes)),
-        )
-    };
+    // SAFETY: disjoint row slice within bounds-checked `sb`.
+    let sum_dst =
+        save_sum.then(|| unsafe { std::slice::from_raw_parts_mut(sb.ptr.add(s_off), bytes) });
     let cfg = AddRmsArgs {
         a_skip: a[0].skip,
         b_skip: a[1].skip,
@@ -138,6 +95,18 @@ pub(crate) unsafe extern "C" fn cpu_add_rms_norm(ctx: *const Ctx, lo: usize, hi:
         plus_one,
     };
     add_rms_norm_rows(out_dst, sum_dst, a_buf, b_buf, w_buf, &cfg);
+}
+
+/// Native host entry for `cpu_rms_norm`.
+pub(crate) unsafe extern "C" fn cpu_rms_norm(ctx: *const Ctx, lo: usize, hi: usize) {
+    // SAFETY: caller upholds `ctx` invariants for `cpu_rms_norm`.
+    unsafe { run_norm(ctx, lo, hi, false) };
+}
+
+/// Native host entry for `cpu_add_rms_norm`.
+pub(crate) unsafe extern "C" fn cpu_add_rms_norm(ctx: *const Ctx, lo: usize, hi: usize) {
+    // SAFETY: caller upholds `ctx` invariants for `cpu_add_rms_norm`.
+    unsafe { run_norm(ctx, lo, hi, true) };
 }
 
 /// Native host entry for `cpu_rope`.

@@ -78,84 +78,16 @@ pub(crate) unsafe fn add_sum_sq_avx2(a: &[f32], b: &[f32], dst: &mut [f32]) -> f
     s
 }
 
-#[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn scale_row_avx2(
-    src: &[f32],
-    w: Option<&[f32]>,
-    dst: &mut [f32],
-    inv: f32,
-    plus_one: bool,
-) {
-    let n = src.len();
-    let whole16 = n & !15;
-    let whole8 = n & !7;
-    let (sp, dp) = (src.as_ptr(), dst.as_mut_ptr());
-    // SAFETY: AVX2+FMA enabled and slices hold `n` floats.
-    unsafe {
-        let iv = _mm256_set1_ps(inv);
-        let one = _mm256_set1_ps(1.0);
-        match w {
-            Some(wt) => {
-                let wp = wt.as_ptr();
-                let mut i = 0;
-                while i < whole16 {
-                    let mut w0 = _mm256_loadu_ps(wp.add(i));
-                    let mut w1 = _mm256_loadu_ps(wp.add(i + 8));
-                    if plus_one {
-                        w0 = _mm256_add_ps(w0, one);
-                        w1 = _mm256_add_ps(w1, one);
-                    }
-                    _mm256_storeu_ps(
-                        dp.add(i),
-                        _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), iv), w0),
-                    );
-                    _mm256_storeu_ps(
-                        dp.add(i + 8),
-                        _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(sp.add(i + 8)), iv), w1),
-                    );
-                    i += 16;
-                }
-                if i < whole8 {
-                    let mut w0 = _mm256_loadu_ps(wp.add(i));
-                    if plus_one {
-                        w0 = _mm256_add_ps(w0, one);
-                    }
-                    _mm256_storeu_ps(
-                        dp.add(i),
-                        _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), iv), w0),
-                    );
-                }
-            }
-            None => {
-                let mut i = 0;
-                while i < whole16 {
-                    _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), iv));
-                    _mm256_storeu_ps(
-                        dp.add(i + 8),
-                        _mm256_mul_ps(_mm256_loadu_ps(sp.add(i + 8)), iv),
-                    );
-                    i += 16;
-                }
-                if i < whole8 {
-                    _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(_mm256_loadu_ps(sp.add(i)), iv));
-                }
-            }
-        }
-    }
-    let bias = if plus_one { 1.0 } else { 0.0 };
-    match w {
-        Some(wt) => {
-            for i in whole8..n {
-                dst[i] = src[i] * inv * (wt[i] + bias);
-            }
-        }
-        None => {
-            for i in whole8..n {
-                dst[i] = src[i] * inv;
-            }
-        }
-    }
-}
+crate::norm_rope::impl_scale_row!(
+    scale_row_avx2,
+    "avx2,fma",
+    8,
+    _mm256_set1_ps,
+    _mm256_loadu_ps,
+    _mm256_storeu_ps,
+    _mm256_add_ps,
+    _mm256_mul_ps
+);
 
 #[target_feature(enable = "avx2,fma")]
 pub(crate) unsafe fn fill_sincos_avx2(pos: u32, inv_f32: &[f32], cos: &mut [f32], sin: &mut [f32]) {
