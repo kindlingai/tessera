@@ -1,12 +1,15 @@
 //! Picked trellis decode and split-K, then dense trellis items.
 
-use crate::trellis_metal::{DEC_SMEM, EPI_BIAS, GUESS, MetalSite, PickedTune, fixed, lut_smem};
-use tessera_graph::Order;
+use crate::trellis_metal::{
+    DEC_SMEM, EPI_BIAS, EPI_GELU, EPI_GELU_TANH, GUESS, MetalSite, PickedTune, fixed, lut_smem,
+};
+use tessera_graph::{Act, Order, Stage};
+use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::elem;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, Unscaled};
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree};
 use tessera_mem::trellis::{parse_form_half, parse_mix_half};
 
 const REDUCE_THREADS: usize = 32;
@@ -270,23 +273,31 @@ pub(crate) fn split_way(
     guess = GUESS,
     accepts = reduce_accepts,
     emits = form.name() == io(self.y_bf16),
-    needs = Needs::metal(THREADS, 0),
+    needs = Needs::metal(reduce_tile(self.shape[0], self.shape[1], self.goal).1, 0),
     order = Order::PerConfig,
     source = fixed("tm_reduce"),
     launches = reduce_launches,
     load = reduce_load,
     load_key = tessera_lower::load_key((
-        self.shape, self.splits, self.turned, self.scaled, self.epi, self.y_bf16, self.bias_bf16,
+        self.shape, self.splits, self.goal, self.turned, self.scaled, self.epi, self.y_bf16,
+        self.bias_bf16,
     )),
 )]
 pub(crate) struct MetalReduce {
     pub(crate) shape: [usize; 2],
     pub(crate) splits: usize,
+    pub(crate) goal: usize,
     pub(crate) turned: bool,
     pub(crate) scaled: bool,
     pub(crate) epi: u32,
     pub(crate) y_bf16: bool,
     pub(crate) bias_bf16: bool,
+}
+
+fn reduce_tile(m: usize, n: usize, goal: usize) -> (usize, usize) {
+    let down_want = goal.div_ceil((n / BLOCK).max(1)).max(1);
+    let rpt = (m / down_want).clamp(1, 64);
+    (rpt, rpt.min(8) * 32)
 }
 
 fn reduce_accepts(r: &MetalReduce, input: usize, form: &dyn Stored) -> bool {
@@ -296,6 +307,7 @@ fn reduce_accepts(r: &MetalReduce, input: usize, form: &dyn Stored) -> bool {
 
 fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
     let [m, n] = r.shape;
+    let (rpt, th) = reduce_tile(m, n, r.goal);
     let mut reads = vec![(4 * r.splits * m * n) as f64];
     if r.scaled {
         reads.push((4 * n) as f64);
@@ -304,8 +316,8 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
         reads.push((elem(r.bias_bf16) * n) as f64);
     }
     Some(Load {
-        threads: (n / BLOCK) * m.div_ceil(64) * THREADS,
-        group: THREADS,
+        threads: (n / BLOCK) * m.div_ceil(rpt) * th,
+        group: th,
         trips: r.splits as f64,
         reads,
         written: (elem(r.y_bf16) * m * n) as f64,
@@ -316,6 +328,7 @@ fn reduce_load(r: &MetalReduce, _: usize) -> Option<Load> {
 
 fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     let [m, n] = r.shape;
+    let (rpt, threads) = reduce_tile(m, n, r.goal);
     let svh = if r.scaled { step.read(1) } else { step.read(0) };
     let bias = if (r.epi & EPI_BIAS) != 0 {
         step.read(1 + usize::from(r.scaled))
@@ -326,29 +339,37 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
         | (usize::from(r.scaled) << 1)
         | ((r.epi as usize) << 2)
         | (usize::from(r.y_bf16) << 5)
-        | (usize::from(r.bias_bf16) << 6);
+        | (usize::from(r.bias_bf16) << 6)
+        | (rpt << 8);
     let mut args = vec![step.read(0), svh, step.out()];
     args.extend([m, n, r.splits, mask].map(Arg::count));
     args.push(bias);
-    let shape = Shape::grid((n / BLOCK, m.div_ceil(64)), THREADS);
+    let shape = Shape::grid((n / BLOCK, m.div_ceil(rpt)), threads);
     vec![Launch { args, shape }]
 }
 
 /// Hoisted half4 input transform for decode and prefill.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.swiz { "trellis_turn_in_swiz" } else { "trellis_turn_in" },
+    name = turn_in_label(self).0,
     sizes = [self.shape[0], self.shape[1]],
     work = self.shape[0] * self.shape[1],
     guess = GUESS,
-    accepts = form.name() == io(input == 0 && self.x_bf16),
+    accepts = turn_in_accepts(self, input, form),
     emits = crate::f32_only,
     needs = Needs::metal(turn_in_threads(self.shape[0], self.swiz), 0),
     order = Order::PerConfig,
-    source = fixed(if self.swiz { "tm_turn_in_swiz" } else { "tm_turn_in_pf" }),
+    source = fixed(turn_in_label(self).1),
     launches = turn_in_launches,
     load = turn_in_load,
-    load_key = tessera_lower::load_key((self.shape, self.turned, self.swiz, self.pad, self.x_bf16)),
+    load_key = tessera_lower::load_key((
+        self.shape,
+        self.turned,
+        self.swiz,
+        self.pad,
+        self.x_bf16,
+        self.up_bf16,
+    )),
 )]
 pub(crate) struct MetalTurnIn {
     pub(crate) shape: [usize; 2],
@@ -356,6 +377,26 @@ pub(crate) struct MetalTurnIn {
     pub(crate) swiz: bool,
     pub(crate) pad: usize,
     pub(crate) x_bf16: bool,
+    pub(crate) up_bf16: Option<bool>,
+}
+
+fn turn_in_label(t: &MetalTurnIn) -> (&'static str, &'static str) {
+    if t.up_bf16.is_some() {
+        ("trellis_turn_in_geglu", "tm_turn_in_geglu")
+    } else if t.swiz {
+        ("trellis_turn_in_swiz", "tm_turn_in_swiz")
+    } else {
+        ("trellis_turn_in", "tm_turn_in_pf")
+    }
+}
+
+fn turn_in_accepts(t: &MetalTurnIn, input: usize, form: &dyn Stored) -> bool {
+    let bf16 = match (input, t.up_bf16) {
+        (0, _) => t.x_bf16,
+        (1, Some(u)) => u,
+        _ => false,
+    };
+    form.name() == io(bf16)
 }
 
 fn turn_in_threads(m: usize, swiz: bool) -> usize {
@@ -375,6 +416,9 @@ fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
     let m_out = turn_in_rows(t);
     let th = turn_in_threads(m, t.swiz);
     let mut reads = vec![(elem(t.x_bf16) * m * k) as f64];
+    if let Some(u_bf16) = t.up_bf16 {
+        reads.push((elem(u_bf16) * m * k) as f64);
+    }
     if t.turned {
         reads.push((4 * k) as f64);
     }
@@ -391,14 +435,69 @@ fn turn_in_load(t: &MetalTurnIn, _: usize) -> Option<Load> {
 
 fn turn_in_launches(t: &MetalTurnIn, step: &Step) -> Vec<Launch> {
     let [m, k] = t.shape;
+    let th = turn_in_threads(m, t.swiz);
+    let shape = Shape::grid((k / BLOCK, turn_in_rows(t).div_ceil(8)), th);
+    if let Some(u_bf16) = t.up_bf16 {
+        let suh = if t.turned { step.read(2) } else { step.read(0) };
+        let flags = usize::from(t.turned)
+            | (usize::from(t.pad > 0) << 1)
+            | (usize::from(t.x_bf16) << 2)
+            | (usize::from(u_bf16) << 3);
+        let mut args = vec![step.read(0), step.read(1), suh, step.out()];
+        args.extend([m, k, flags].map(Arg::count));
+        return vec![Launch { args, shape }];
+    }
     let suh = if t.turned { step.read(1) } else { step.read(0) };
     let flags =
         usize::from(t.turned) | (usize::from(t.pad > 0) << 1) | (usize::from(t.x_bf16) << 2);
     let mut args = vec![step.read(0), suh, step.out()];
     args.extend([m, k, flags].map(Arg::count));
-    let th = turn_in_threads(m, t.swiz);
-    let shape = Shape::grid((k / BLOCK, turn_in_rows(t).div_ceil(8)), th);
     vec![Launch { args, shape }]
+}
+
+/// Matches an unshared `Mul(Act::GeluTanh(gate), up)` feeding `x`.
+pub(crate) fn find_geglu(tree: &Tree, x: T) -> Option<([T; 2], [bool; 2])> {
+    let &[a, b] = tree.inner(x, &Term::Stage(Stage::Mul))? else {
+        return None;
+    };
+    let shape = &tree.node(x).shape;
+    let act = Term::Stage(Stage::Act(Act::GeluTanh));
+    for (g_node, up) in [(a, b), (b, a)] {
+        let Some(&[gate]) = tree.inner(g_node, &act) else {
+            continue;
+        };
+        if &tree.node(gate).shape != shape || &tree.node(up).shape != shape {
+            continue;
+        }
+        let g_bf16 = bf16_flag(tree.node(gate).form.name())?;
+        let u_bf16 = bf16_flag(tree.node(up).form.name())?;
+        return Some(([gate, up], [g_bf16, u_bf16]));
+    }
+    None
+}
+
+/// Input read lists for plain or GeGLU turn-in.
+pub(crate) fn turn_in_reads(
+    x: T,
+    suh: Option<T>,
+    geglu: Option<([T; 2], [bool; 2])>,
+) -> (Vec<Read>, Vec<Read>, Option<[bool; 2]>) {
+    let plain: Vec<Read> = [Some(x), suh]
+        .into_iter()
+        .flatten()
+        .map(Read::Node)
+        .collect();
+    match geglu {
+        Some(([g, u], fl)) => {
+            let fused = [Some(g), Some(u), suh]
+                .into_iter()
+                .flatten()
+                .map(Read::Node)
+                .collect();
+            (plain, fused, Some(fl))
+        }
+        None => (plain.clone(), plain, None),
+    }
 }
 
 /// The f32 or bf16 form name.
@@ -462,4 +561,86 @@ pub(crate) fn find_unscaled(
         epi,
         bias: bias_t,
     }))
+}
+
+fn find_base(
+    tree: &Tree,
+    at: T,
+    epi: u32,
+    bias: Option<(T, bool)>,
+    out_bf16: Option<bool>,
+) -> Option<Result<MetalSite, String>> {
+    if let Some(res) = Dense::find_half(tree, at, BLOCK, true) {
+        return Some(res.map(|d| {
+            let (bias_t, bias_bf16) = bias.map_or((None, false), |(t, b)| (Some(t), b));
+            MetalSite {
+                shape: [d.m, d.n, d.k],
+                bits: d.k2,
+                book: d.book,
+                form: d.form,
+                xw: [d.x, d.w],
+                turn: d.turn.map_or([None, None], |[u, v]| [Some(u), Some(v)]),
+                x_bf16: d.x_bf16,
+                y_bf16: out_bf16.unwrap_or(d.y_bf16),
+                bias_bf16,
+                epi,
+                bias: bias_t,
+            }
+        }));
+    }
+    find_unscaled(tree, at, epi, bias, out_bf16)
+}
+
+fn find_add(tree: &Tree, add: T, act: u32, out_bf16: bool) -> Option<MetalSite> {
+    let node = tree.node(add);
+    if node.term != Term::Stage(Stage::Add) || bf16_flag(node.form.name()).is_none() {
+        return None;
+    }
+    let (&a, &b) = (node.args.first()?, node.args.get(1)?);
+    let n = *node.shape.last()?;
+    for (mm, bias) in [(a, b), (b, a)] {
+        let bn = tree.node(bias);
+        let Some(b_bf16) = bf16_flag(bn.form.name()) else {
+            continue;
+        };
+        let ok = mm != bias
+            && !tree.root(mm)
+            && tree.node(mm).shape == node.shape
+            && bn.shape != node.shape
+            && tree.elements(bias) == n
+            && bn.shape.last() == Some(&n);
+        if ok
+            && let Some(Ok(s)) = find_base(
+                tree,
+                mm,
+                act | EPI_BIAS,
+                Some((bias, b_bf16)),
+                Some(out_bf16),
+            )
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn find_epi(tree: &Tree, at: T) -> Option<MetalSite> {
+    let node = tree.node(at);
+    let out_bf16 = bf16_flag(node.form.name())?;
+    let bits = match node.term {
+        Term::Stage(Stage::Act(Act::Gelu)) => EPI_GELU,
+        Term::Stage(Stage::Act(Act::GeluTanh)) => EPI_GELU_TANH,
+        Term::Stage(Stage::Add) => return find_add(tree, at, 0, out_bf16),
+        _ => return None,
+    };
+    let inner = *node.args.first()?;
+    if tree.root(inner) {
+        return None;
+    }
+    find_add(tree, inner, bits, out_bf16)
+        .or_else(|| find_base(tree, inner, bits, None, Some(out_bf16))?.ok())
+}
+
+pub(crate) fn find_site(tree: &Tree, at: T) -> Option<Result<MetalSite, String>> {
+    find_base(tree, at, 0, None, None).or_else(|| find_epi(tree, at).map(Ok))
 }

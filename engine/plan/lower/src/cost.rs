@@ -376,8 +376,13 @@ impl Device {
             return self.pins.clone();
         }
         let mut wide = self.pins.clone();
+        // Keep `pmul1x-f16` trellis native for fused CPU A8 GEMM.
+        let native_cpu = |f: &dyn Load| {
+            let base = f.name().strip_suffix("_rot").unwrap_or(f.name());
+            tessera_mem::trellis::parse_form_half(base).is_some_and(|(_, book)| book == 3)
+        };
         let widen = |f: &mut &'static dyn Load| {
-            if f.heavy() {
+            if f.heavy() && !native_cpu(*f) {
                 *f = BF16_FORM;
             }
         };
@@ -520,6 +525,11 @@ impl Device {
     /// Linked and made rules, by name.
     pub fn rules(&self) -> Vec<&'static Rule> {
         rules_with(&self.made)
+    }
+
+    /// Whether `rule` is a linked built-in rule.
+    pub(crate) fn is_builtin_rule(&self, rule: &Rule) -> bool {
+        self.made.is_empty() || crate::rule::RULES.iter().any(|r| std::ptr::eq(r, rule))
     }
 
     /// The spot precision for nodes labelled `label`.

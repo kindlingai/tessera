@@ -33,12 +33,19 @@ static __device__ __forceinline__ u32 pack4(int v0, int v1, int v2, int v3) {
 template <u32 K2>
 static __device__ __forceinline__ void tile(const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
     u32 a = tw[wm.i0], b = tw[wm.i1];
-    u32 hi = trellis::shf_l(b, a, wm.sh), lo = b << wm.sh;
+    u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : wm.sh), lo = (K2 == 8u) ? 0u : (b << wm.sh);
+    auto st = [&](u32 n) {
+        if constexpr (K2 == 8u) {
+            return (n == 0u) ? (hi >> 12u) : (n == 8u) ? ((hi >> 4u) & 0xFFFFFu)
+                 : (n == 16u) ? ((b >> 8u) & 0xFFFFFu) : (b & 0xFFFFFu);
+        }
+        return trellis::word_at<12u>(hi, lo, n);
+    };
     int q[8];
-    pair(trellis::word_at<12u>(hi, lo, 0u), q[0], q[1]);
-    pair(trellis::word_at<12u>(hi, lo, K2), q[2], q[3]);
-    pair(trellis::word_at<12u>(hi, lo, 2u * K2), q[4], q[5]);
-    pair(trellis::word_at<12u>(hi, lo, 3u * K2), q[6], q[7]);
+    pair(st(0u), q[0], q[1]);
+    pair(st(K2), q[2], q[3]);
+    pair(st(2u * K2), q[4], q[5]);
+    pair(st(3u * K2), q[6], q[7]);
     lo8 = pack4(q[0], q[1], q[2], q[3]);
     hi8 = pack4(q[4], q[5], q[6], q[7]);
 }
@@ -50,7 +57,7 @@ static __device__ __forceinline__ void mma(int d[4], const u32 a[4], uint2 b) {
 }
 
 // One block's int8 sums, decoding ahead by one k32 slice.
-template <u32 K2, u32 NT>
+template <u32 K2, u32 NT, bool CHECK = true>
 static __device__ __forceinline__ void stream(const u32* wt, const u32* xb, u32 j, u32 active_ti,
                                               const trellis::word_map& wm, int ia[NT][4]) {
     constexpr u32 TW = 4u * K2;
@@ -61,7 +68,7 @@ static __device__ __forceinline__ void stream(const u32* wt, const u32* xb, u32 
     for (u32 kk = 0u; kk < 4u; kk++) {
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
-            if (ti < active_ti) mma(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
+            if (!CHECK || ti < active_ti) mma(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
             if (kk < 3u && ti == 0u) tile<K2>(wt + (((kk + 1u) << 4u) + j) * TW, wm, fn[0], fn[1]);
             if (kk < 3u && ti == NT / 2u) tile<K2>(wt + (((kk + 1u) << 4u) + 8u + j) * TW, wm, fn[2], fn[3]);
         }
@@ -80,25 +87,25 @@ static __device__ __forceinline__ void decode(const u32* wtiles, u32 j, const tr
 }
 
 // Adds scaled int8 sums, `CHUNK` tiles at a time.
-template <u32 NT, u32 CHUNK = 4u>
+template <u32 NT, u32 CHUNK = 4u, bool CHECK = true>
 static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32* btab, const float* sx, u32 lane,
                                                   u32 active_ti, float acc[NT][4]) {
     const u32* xb = btab + (lane << 1u);
     constexpr u32 CH = NT < CHUNK ? NT : CHUNK;
 #pragma unroll
     for (u32 t0 = 0u; t0 < NT; t0 += CH) {
-        if (t0 >= active_ti) break;
+        if (CHECK && t0 >= active_ti) break;
         int t[CH][4] = {};
 #pragma unroll
         for (u32 kk = 0u; kk < 4u; kk++) {
 #pragma unroll
             for (u32 c = 0u; c < CH; c++) {
-                if (t0 + c < active_ti) mma(t[c], fa[kk], *reinterpret_cast<const uint2*>(xb + (t0 + c) * TILE + (kk << 6u)));
+                if (!CHECK || t0 + c < active_ti) mma(t[c], fa[kk], *reinterpret_cast<const uint2*>(xb + (t0 + c) * TILE + (kk << 6u)));
             }
         }
 #pragma unroll
         for (u32 c = 0u; c < CH; c++) {
-            if (t0 + c >= active_ti) break;
+            if (CHECK && t0 + c >= active_ti) break;
             float2 s = *reinterpret_cast<const float2*>(sx + ((t0 + c) << 3u) + ((lane & 3u) << 1u));
             acc[t0 + c][0] += float(t[c][0]) * s.x; acc[t0 + c][1] += float(t[c][1]) * s.y;
             acc[t0 + c][2] += float(t[c][2]) * s.x; acc[t0 + c][3] += float(t[c][3]) * s.y;
@@ -107,16 +114,16 @@ static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32*
 }
 
 // One staged block. `STREAM` holds NT more int sums.
-template <u32 K2, u32 NT, bool STREAM = (NT <= 8u), u32 CHUNK = 4u>
+template <u32 K2, u32 NT, bool STREAM = (NT <= 8u), u32 CHUNK = 4u, bool CHECK = true>
 static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
                                              const trellis::word_map& wm, float acc[NT][4]) {
     const float* sx = reinterpret_cast<const float*>(btab + NT * TILE);
     if constexpr (STREAM) {
         int t[NT][4] = {};
-        stream<K2, NT>(wtiles, btab + (lane << 1u), j, active_ti, wm, t);
+        stream<K2, NT, CHECK>(wtiles, btab + (lane << 1u), j, active_ti, wm, t);
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
-            if (ti >= active_ti) break;
+            if (CHECK && ti >= active_ti) break;
             float2 s = *reinterpret_cast<const float2*>(sx + (ti << 3u) + ((lane & 3u) << 1u));
             acc[ti][0] += float(t[ti][0]) * s.x; acc[ti][1] += float(t[ti][1]) * s.y;
             acc[ti][2] += float(t[ti][2]) * s.x; acc[ti][3] += float(t[ti][3]) * s.y;
@@ -124,7 +131,7 @@ static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab,
     } else {
         u32 fa[4][4];
         decode<K2>(wtiles, j, wm, fa);
-        mma_scaled<NT, CHUNK>(fa, btab, sx, lane, active_ti, acc);
+        mma_scaled<NT, CHUNK, CHECK>(fa, btab, sx, lane, active_ti, acc);
     }
 }
 
@@ -150,8 +157,45 @@ static __device__ __forceinline__ float store_row(u32* tile, u32 row, u32 lane, 
     return amax / 127.0f;
 }
 
+static __device__ __forceinline__ float abs_max4(const float v[4]) {
+    return fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+}
+
 static __device__ __forceinline__ float row_max(const float v[4]) {
-    return warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    return warp_max(abs_max4(v));
+}
+
+static __device__ __forceinline__ void store_v4(uint4* dst, uint4 val) {
+#if defined(A8_PREP_STREAM) && A8_PREP_STREAM
+    trellis::store_cs_v4(dst, val);
+#else
+    *dst = val;
+#endif
+}
+
+// Quantizes and writes NB token-scaled tiles through G shared slots.
+template <u32 NB, u32 G>
+static __device__ __forceinline__ void flush_token(
+    u32 tile[G][TILE], float sxs[8], u32* dst_s, float* sx_s, u32 tid, u32 j, u32 lane, u32 rt,
+    u32 sub, u32 r0, const float v[NB][4], float amax, bool sync_before) {
+    amax = warp_max(amax);
+    if (sync_before) prim::block_sync();
+    if (lane == 0u) sxs[j] = amax / 127.0f;
+#pragma unroll
+    for (u32 cb = 0u; cb < NB; cb += G) {
+        if (cb > 0u) prim::block_sync();
+#pragma unroll
+        for (u32 b = 0u; b < G; b++) store_row(tile[b], j, lane, v[cb + b], amax);
+        prim::block_sync();
+        u32 b = tid >> 6u, idx = tid & 63u;
+        if (b < G) {
+            uint4* dst = reinterpret_cast<uint4*>(dst_s + (u64(rt) * NB + cb + b) * 2048u + (sub << 8u));
+            store_v4(dst + idx, reinterpret_cast<const uint4*>(tile[b])[idx]);
+        }
+        if (cb == 0u && tid < 2u) {
+            reinterpret_cast<uint4*>(sx_s + r0)[tid] = reinterpret_cast<const uint4*>(sxs)[tid];
+        }
+    }
 }
 
 template <u32 NT, u32 K2, bool TOKEN>
@@ -159,7 +203,7 @@ union alignas(16) smem {
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
     static constexpr u32 WS = (TOKEN && (2u * SLOT + 2u * W) * 4u <= 49152u) ? 2u : 1u;
     static constexpr u32 K_BYTES = (2u * SLOT + WS * W) * 4u;
-    static constexpr u32 EP_STEP = (NT >= 8u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
+    static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
     static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
     struct { u32 btab[2][SLOT]; u32 wtiles[WS][W]; } k;
     float ep[EP_STEP * 8u][EP_STRIDE];
@@ -200,8 +244,12 @@ static __device__ __forceinline__ void dense(
         }
     };
     auto compute = [&](const u32* wt, u32 b) {
-        if constexpr (TOKEN) stream<K2, NT>(wt, sm.k.btab[b] + (lane << 1u), j, active_ti, wm, ia);
-        else block<K2, NT>(wt, sm.k.btab[b], j, lane, active_ti, wm, acc);
+        if constexpr (TOKEN) {
+            if (active_ti == NT) stream<K2, NT, false>(wt, sm.k.btab[b] + (lane << 1u), j, NT, wm, ia);
+            else stream<K2, NT, true>(wt, sm.k.btab[b] + (lane << 1u), j, active_ti, wm, ia);
+        } else {
+            block<K2, NT>(wt, sm.k.btab[b], j, lane, active_ti, wm, acc);
+        }
     };
     if constexpr (S::WS == 2u) {
         load_w(sm.k.wtiles[0], gb);

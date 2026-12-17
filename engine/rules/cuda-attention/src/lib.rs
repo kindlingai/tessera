@@ -9,14 +9,15 @@ mod flash_mma512;
 mod gqa512;
 mod group_index;
 mod group_tree;
+mod norm_rope;
 mod split_q;
 mod stage;
 #[cfg(test)]
 mod stage_test;
 mod tune;
 
-pub use stage::{KeptSpan, io_forms, page_shift, parse_span};
-use stage::{StageHost, kept_context, kept_stride};
+pub use stage::{KeptSpan, io_forms, kept_stride, page_shift, parse_span};
+use stage::{StageHost, kept_context};
 pub use tune::wave_splits;
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};

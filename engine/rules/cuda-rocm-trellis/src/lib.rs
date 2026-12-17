@@ -114,12 +114,25 @@ pub(crate) fn dtr_pre_tile(tree: &Tree, rule: &str, m: usize, n: usize) -> usize
     let wide_cols = tune.prefill_wide_cols();
     let large = tune.prefill_large_rows();
     let groups = tune.prefill_min_groups();
-    let g128 = m.div_ceil(128) * (n / BLOCK);
-    let g64 = m.div_ceil(64) * (n / BLOCK);
+    let nblk = n / BLOCK;
+    let (g128, g96, g64) = (
+        m.div_ceil(128) * nblk,
+        m.div_ceil(96) * nblk,
+        m.div_ceil(64) * nblk,
+    );
     let tail_lo = tune.prefill_t128_tail_min();
+    let t96_max = tune.prefill_t96_wave_max();
+    let t96_fits = tail_lo > 0
+        && t96_max > 0
+        && g128 > tail_lo
+        && g96 > g128
+        && g96 <= t96_max
+        && g64 > t96_max;
     let t64_fits = tail_lo > 0 && g128 > tail_lo && g64 <= tune.prefill_t64_wave_max();
     if m <= tile32_max {
         32
+    } else if t96_fits {
+        96
     } else if !t64_fits && ((m > wide_rows && n >= wide_cols) || (m >= large && g128 >= groups)) {
         128
     } else {
@@ -165,11 +178,19 @@ pub(crate) fn cuda_pre_ks(
 }
 
 pub fn dtr_tile(tree: &Tree, rule: &str, m: usize) -> usize {
+    dtr_tile_for(tree, rule, m, usize::MAX)
+}
+
+pub(crate) fn dtr_tile_for(tree: &Tree, rule: &str, m: usize, groups: usize) -> usize {
     let tune = DtrTune::at(&tree.knobs, plan_target(tree, m), rule);
     if m <= tune.tile8_max_rows() {
         8
     } else if m <= tune.tile16_max_rows() {
-        16
+        if groups <= tune.tile8_min_groups() {
+            8
+        } else {
+            16
+        }
     } else {
         32
     }
@@ -260,7 +281,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         Some(16) => 16,
         Some(32) => 32,
         Some(v) => return Some(Err(format!("tile_rows={v} (requires 8, 16, or 32)"))),
-        None => dtr_tile(tree, rule, m),
+        None => dtr_tile_for(tree, rule, m, (n / BLOCK) * ks),
     };
     let mma = TrellisMma {
         m,

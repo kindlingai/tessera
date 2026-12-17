@@ -48,9 +48,18 @@ fn dense_graph_shape(mode: u8, inp: usize, out: usize) -> Graph {
         let y = if mode == 4 { mm.add_vector(&w.sv) } else { mm };
         return m.finish([(Role::Logits, &y)]);
     }
-    let turned = x.mul_vector(&w.su).hadamard(128).matmul(&w.w).hadamard(128);
+    let src = if mode == 8 {
+        x.act(Act::GeluTanh).mul(&x)
+    } else {
+        x.clone()
+    };
+    let turned = src
+        .mul_vector(&w.su)
+        .hadamard(128)
+        .matmul(&w.w)
+        .hadamard(128);
     let y = match mode {
-        1 => turned.mul_vector(&w.sv),
+        1 | 8 => turned.mul_vector(&w.sv),
         3 => turned.add_vector(&w.sv),
         5 => turned.mul_vector(&w.sv).add_vector(&w.sv).act(Act::Gelu),
         6 => turned.mul_vector(&w.sv).act(Act::GeluTanh),
@@ -208,11 +217,12 @@ fn dense_takes_tensor_ops() {
             .favoring(RULE)
             .pinned(Pins::default().pin("w", named(form).unwrap()));
         let p = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
-        assert_eq!(
-            entries(&p, |r| r == RULE),
-            ["tm_turn_in_pf", want],
-            "{form}"
-        );
+        let want_entries: Vec<&str> = if tx {
+            vec!["tm_turn_in_pf", want]
+        } else {
+            vec!["tm_turn_in_pf", want, "tm_reduce"]
+        };
+        assert_eq!(entries(&p, |r| r == RULE), want_entries, "{form}");
         assert_eq!(p.steps.iter().any(|s| s.kernel.needs().tensor_ops), tx);
     }
     let g4k = dense_graph_shape(1, 4096, 4096);
@@ -224,7 +234,11 @@ fn dense_takes_tensor_ops() {
         (32, "", &[pf, t16]),
         (48, "", &[pf, t32]),
         (32, "trellis_metal:tx_tile_goal=1", &[pf, t32]),
-        (12, "trellis_metal:tx_min_rows=64", &["tm_m1f_any_pf16"]),
+        (
+            12,
+            "trellis_metal:tx_min_rows=64",
+            &["tm_m1f_any_pf16", "tm_reduce"],
+        ),
     ];
     for &(rows, spec, want) in tx_cases {
         let mut d = Device::guess(&host()).on(m5_max()).favoring(RULE);
@@ -397,10 +411,64 @@ fn knobs_tuned_parity() {
     check(p3, 1, 1, 2048, &sk, &[sw, "tm_pmcgx_k3_d1", red]);
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);
+    check(p3, 1, 16, 512, &[], &["tm_pmcgx_k3_pf16", red]);
+    check(
+        p3,
+        8,
+        40,
+        INP,
+        &k64,
+        &["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"],
+    );
     // Native bf16 inputs and outputs across decode and prefill.
     let f4 = "trellis_k4_mul1";
-    for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64)] {
+    for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64), (8, 64)] {
         check(f4, mode, rows, INP, &[], &[]);
     }
     check(f4, 1, 1, 512, &["splits=2"], &[]);
+    // Fused GeGLU ROT_OUT chain parity on pf64.
+    #[derive(Weights)]
+    struct SquareW {
+        #[shape(Hidden, Hidden)]
+        w: Linear,
+        #[shape(Hidden)]
+        s: Vector,
+    }
+    let mc = Model::new(vec![
+        Dim::bounded(Rows, 128),
+        Dim::fixed(Hidden, OUT as u64),
+    ]);
+    let cw: SquareW = tessera_trace::declare(&mc);
+    let ty = logits(TensorType::new([Rows, Hidden], DType::F32));
+    let [cx, cup] = mc.entry(EntryKind::Forward, [ty.clone(), ty]);
+    let r = |t: tessera_trace::Tensor| {
+        t.mul_vector(&cw.s)
+            .hadamard(128)
+            .matmul(&cw.w)
+            .hadamard(128)
+            .mul_vector(&cw.s)
+    };
+    let (cg, p4) = (
+        mc.finish([(Role::Logits, &r(r(cx).act(Act::GeluTanh).mul(&cup)))]),
+        named("trellis_k4_pmul1x_f16").unwrap(),
+    );
+    let (gw, cs) = (pack_codes(OUT, 8, &mut draws), draws.tensor(vec![OUT]));
+    let ins = [draws.tensor(vec![64, OUT]), draws.tensor(vec![64, OUT])];
+    let cdev = Device::guess(&settings)
+        .favoring(RULE)
+        .pinned(Pins::default().pin("w", p4));
+    let kn =
+        ["pf_tile_goal=1", "pf_split_goal=1", "tx_min_rows=4096"].map(|k| format!("{RULE}:{k}"));
+    let cplan = lower(&cg, 0, &[(Rows, 64)], &tuned(&cdev, &kn)).unwrap();
+    assert!(entries(&cplan, |r| r == RULE).contains(&"tm_pmul1xf16_k4_pf64_geglu"));
+    let wc = [Tensor::f32(vec![OUT, OUT], p4.unpack_all(&gw)), cs.clone()];
+    let wg = [Weight::Packed(p4, gw), Weight::Floats(cs)];
+    let want = run(&cg, &wc, 0, &ins).unwrap().remove(0);
+    let got = run_on(cplan, &settings, &wg, &ins);
+    assert_cos(
+        got.floats().unwrap(),
+        want.floats().unwrap(),
+        0.999,
+        "geglu chain pf64",
+    );
 }

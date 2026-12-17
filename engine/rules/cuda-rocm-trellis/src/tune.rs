@@ -56,6 +56,7 @@ dtr_knobs! {
     no_split_mid_max_ibs = 0, knob 0..=64;
     tile_rows, knob 8..=32, unset;
     tile8_max_rows = 8, knob 1..=32;
+    tile8_min_groups = 0, knob 0..=1024;
     tile16_max_rows = 16, knob 1..=64;
     prefill_min_rows = 17, knob 1..=1024;
     prefill_tile, knob 32..=128, unset;
@@ -65,6 +66,7 @@ dtr_knobs! {
     prefill_large_rows = 128, knob 64..=2048;
     prefill_min_groups = 48, knob 1..=1024;
     prefill_t128_tail_min = 0, knob 0..=1024;
+    prefill_t96_wave_max = 0, knob 0..=1024;
     prefill_t64_wave_max = 0, knob 0..=1024;
     prefill_swizzle = 16, knob 1..=64;
     min_blocks, knob 1..=16, unset;
@@ -72,6 +74,7 @@ dtr_knobs! {
     t16_min_blocks, knob 1..=16, unset;
     prep_min_blocks, knob 1..=16, unset;
     prep_stream_mb = 0, knob 0..=256;
+    out_stream_mb = 8, knob 0..=256;
     reduce_min_blocks, knob 1..=16, unset;
     mx8_f16 = 0, knob 0..=1;
     prep_norm_min_rows = 384, knob 1..=65536;
@@ -83,6 +86,7 @@ dtr_knobs! {
     prefill_min_groups = 1, chip "sm_120";
     prefill_min_groups = 16, chip "sm_121";
     prefill_t128_tail_min = 48, chip "sm_121";
+    prefill_t96_wave_max = 96, chip "sm_121";
     prefill_t64_wave_max = 144, chip "sm_121";
     target_small = 96, chip "sm_121";
     target_mid = 96, chip "sm_121";
@@ -91,6 +95,8 @@ dtr_knobs! {
     no_split_mid_max_ibs = 16, chip "sm_121";
     prefill_swizzle = 8, chip "sm_121";
     prep_stream_mb = 20, chip "sm_121";
+    tile8_min_groups = 64, chip "sm_121";
+    out_stream_mb = 20, chip "sm_121";
 }
 
 tessera_kernel_registry::knob_table! {

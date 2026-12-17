@@ -16,6 +16,9 @@
 #ifndef FLASH_MIN_BLOCKS
 #define FLASH_MIN_BLOCKS 1
 #endif
+#ifndef FLASH_LISTED
+#define FLASH_LISTED 0
+#endif
 
 #define FLASH_THREADS (FLASH_WARPS * 32)
 #define FLASH_BQ (FLASH_WARPS * 16)
@@ -52,7 +55,11 @@ static __device__ __forceinline__ u32 flash_pack(float lo, float hi) { return pr
 // Whole-sequence attention on tensor cores, BQ queries per block.
 extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void tessera_flash_mma(
     const u16* q, const u16* k, const u16* v, mma::y_t* out, float scale, u32 queries, u32 keys,
-    u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead) {
+    u32 past, u32 heads, u32 kv_heads, u32 back, u32 ahead
+#if FLASH_LISTED
+    , const u32* lists, u32 picks
+#endif
+) {
     extern __shared__ __align__(16) unsigned char flash_smem[];
     const u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, g = lane >> 2u, t = lane & 3u;
     const u32 head = blockIdx.y % heads, seq = blockIdx.y / heads;
@@ -63,10 +70,34 @@ extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void te
     const u16* kh = k + u64(seq) * keys * kv_stride + u64(kvh) * FLASH_D;
     const u16* vh = v + u64(seq) * keys * kv_stride + u64(kvh) * FLASH_D;
     const u32 smem = u32(__cvta_generic_to_shared(flash_smem));
+#if FLASH_LISTED
+    u32 own = 0u;
+    if (!attn_listed_prefix(
+            reinterpret_cast<u32*>(flash_smem), lists, seq, queries, keys, picks, q0, FLASH_BQ,
+            tid, FLASH_THREADS, own)) {
+        attn_listed_slow<FLASH_D, FLASH_BQ, FLASH_WARPS>(
+            q, k, v, out, lists, scale, queries, keys, past, heads, kv_heads, back, ahead, picks,
+            seq, head, kvh, q0, tid);
+        return;
+    }
+    if (own == 0u) {
+        for (u32 i = tid; i < min(FLASH_BQ, queries - q0) * (FLASH_D >> 2u); i += FLASH_THREADS) {
+            u32 row = i / (FLASH_D >> 2u), c4 = (i % (FLASH_D >> 2u)) << 2u;
+            mma::store_y4(
+                out + (u64(seq) * queries + q0 + row) * q_stride + u64(head) * FLASH_D + c4,
+                make_float4(0.f, 0.f, 0.f, 0.f));
+        }
+        return;
+    }
+    keys = own;
+#endif
 
     // Keys each query sees: [from, to). Both grow with rows.
     auto lo_of = [&](u32 row) -> u32 { u32 p = past + row; return p > back ? p - back : 0u; };
-    auto hi_of = [&](u32 row) -> u32 { u32 p = past + row; return (keys - 1u - min(p, keys - 1u) > ahead) ? p + ahead + 1u : keys; };
+    auto hi_of = [&](u32 row) -> u32 {
+        u32 p = past + row;
+        return (keys - 1u - min(p, keys - 1u) > ahead) ? p + ahead + 1u : keys;
+    };
     const u32 last_row = min(q0 + FLASH_BQ, queries) - 1u;
     const u32 cta_lo = lo_of(q0), cta_hi = hi_of(last_row);
     const u32 solid_lo = lo_of(last_row), solid_hi = hi_of(q0);
@@ -183,33 +214,11 @@ extern "C" __global__ __launch_bounds__(FLASH_THREADS, FLASH_MIN_BLOCKS) void te
             pa[nt >> 1u][(nt & 1u) * 2u + 1u] = flash_pack(p2, p3);
         }
 
-#pragma unroll
-        for (u32 kk = 0u; kk < FLASH_BK / 16u; kk++) {
-#pragma unroll
-            for (u32 dp = 0u; dp < FLASH_DT / 2u; dp++) {
-                u32 b[4];
-                u32 mi = lane >> 3u;
-                u32 row = kk * 16u + (mi & 1u) * 8u + (lane & 7u);
-                u32 chunk = dp * 2u + (mi >> 1u);
-                attn_ldm_x4_ts(b, vtile + flash_at(row, chunk));
-                mma::mma_bf16_m16n8k16(o[dp * 2u], pa[kk], b);
-                mma::mma_bf16_m16n8k16(o[dp * 2u + 1u], pa[kk], b + 2);
-            }
-        }
+        attn_flash_pv<FLASH_BK, FLASH_DT>(o, pa, vtile, 0u, lane, flash_at);
     }
 
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 1);
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 2);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
-    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
     mma::y_t* oh = out + u64(seq) * queries * q_stride + u64(head) * FLASH_D;
-#pragma unroll
-    for (u32 i = 0u; i < FLASH_DT; i++) {
-        u32 c = i * 8u + (t << 1u);
-        if (r0 < queries) mma::store_y2(oh + u64(r0) * q_stride + c, o[i][0] * i0, o[i][1] * i0);
-        if (r1 < queries) mma::store_y2(oh + u64(r1) * q_stride + c, o[i][2] * i1, o[i][3] * i1);
-    }
+    attn_flash_store<FLASH_DT>(oh, o, l0, l1, r0, r1, queries, q_stride, t);
 }
 
 #endif
