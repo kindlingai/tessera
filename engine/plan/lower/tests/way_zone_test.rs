@@ -10,7 +10,7 @@ use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::{
     ByBackend, Cluster, Device, Draft, Error, Kernel, Limits, Link, Load, Needs, Pins, Platform,
-    Rule, Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
+    Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
 };
 use tessera_sim::Tag;
 use tessera_testkit::graphs::push_node;
