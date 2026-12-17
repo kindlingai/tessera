@@ -8,9 +8,7 @@ use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{
-    Arg, Backend, Device, Limits, PEEK, Pins, Platform, Shape, Source, lower,
-};
+use tessera_lower::{Arg, Backend, Device, Limits, PEEK, Pins, Platform, Shape, Source, lower};
 use tessera_rule_cases::testing::gpu_runs;
 use tessera_run::open;
 use tessera_run_device::testing::host;
