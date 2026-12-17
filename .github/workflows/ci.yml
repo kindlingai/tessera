@@ -101,9 +101,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.reuse != 'true'
     # The org's build-pool runners for this org's branches (medium tier: stickler
-    # occasionally exceeds the sm pod memory limit and gets OOM-killed). A fork's
-    # code runs on a hosted runner instead.
-    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-lint'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
+    # occasionally exceeds the sm pod memory limit and gets OOM-killed). The tier
+    # is set here, not in RUNNERS_X64, so it changes with the stickler version.
+    # A fork's code runs on a hosted runner instead.
+    runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && fromJSON('["cpu","x64","md"]') || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: write
