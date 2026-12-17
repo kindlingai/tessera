@@ -204,7 +204,9 @@ jobs:
           set -euo pipefail
           mkdir -p bin
           install -m 755 "$RUNNER_TEMP/tgt/$TARGET/release/tesserax" bin/tesserax
-          ./bin/tesserax --help 2>&1 | grep -q usage
+          # --help exits 2, so read it outside the pipeline.
+          help=$(./bin/tesserax --help 2>&1 || true)
+          grep -q usage <<< "$help"
           version=$(./bin/tesserax --version)
           grep -q "commit=$TESSERA_COMMIT" <<< "$version"
           if [ -n "$FEATURES" ]; then
