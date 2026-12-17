@@ -1,14 +1,14 @@
 //! How an exlr8 file's names become HF names.
 
-use super::experts;
-use super::format::{self, ROWS, coded, dense_stored, record};
-use super::overlay::View;
-use crate::file::{Error, File};
-use crate::offer::{Offer, Slice, Stored};
-use crate::st_write::{StTensor, write_to};
+use crate::experts;
+use crate::format::{self, ROWS, coded, dense_stored, record};
+use crate::overlay::View;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
+use tessera_checkpoint::{Error, File};
+use tessera_checkpoint::{Offer, Slice, Stored};
+use tessera_checkpoint::{StTensor, write_to};
 use tessera_engine::trellis;
 
 /// `name` past `stem`, where `stem` is a whole first part.

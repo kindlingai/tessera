@@ -1,4 +1,4 @@
-use crate::exlr8_fixture::floats;
+use crate::testing::floats;
 use crate::{Error, File, Offer, Stored};
 use std::path::PathBuf;
 use tessera_engine::Reads;

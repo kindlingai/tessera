@@ -1,10 +1,10 @@
 //! Routed and shared exlr8 expert storage and manifest widths.
 
-use super::format::{Xxh64, coded, read_checksums};
-use super::overlay::View;
-use crate::file::{Error, File};
-use crate::offer::{Offer, Slice, Stored};
+use crate::format::{Xxh64, coded, read_checksums};
+use crate::overlay::View;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use tessera_checkpoint::{Error, File};
+use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
 
@@ -74,8 +74,8 @@ impl Manifest {
 
     /// Reads the `dense`, `ple` and `layers` entries.
     pub(crate) fn read(m: &serde_json::Value) -> Result<Self, String> {
-        let (dense_overrides, dense) = super::shard::parse_dense_field(&m["dense"])?;
-        let ple_overrides = super::shard::parse_ple_field(&m["ple"])?;
+        let (dense_overrides, dense) = crate::shard::parse_dense_field(&m["dense"])?;
+        let ple_overrides = crate::shard::parse_ple_field(&m["ple"])?;
         let mut experts = Widths::default();
         experts.parse(&m["layers"])?;
         Ok(Self {
