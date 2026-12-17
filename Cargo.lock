@@ -3250,6 +3250,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-loopguard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tessera-lower"
 version = "0.1.0"
 dependencies = [
@@ -3699,6 +3707,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-registry",
  "tessera-http",
+ "tessera-loopguard",
  "tessera-realtime",
  "tessera-speech",
  "tessera-tasks",
@@ -3844,6 +3853,7 @@ dependencies = [
  "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
+ "tessera-loopguard",
  "tessera-models",
  "tessera-realtime",
  "tessera-recipe",
@@ -4016,6 +4026,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-grammar",
  "tessera-http",
+ "tessera-loopguard",
  "tessera-recipe",
  "tessera-script",
  "tessera-task-derive",
