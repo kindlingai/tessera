@@ -288,7 +288,7 @@ impl Engine {
         Ok((ids, taps))
     }
 
-    /// Runs target verify for mixed picks on device.
+    /// Picks an anchor token and taps for prefill.
     pub(crate) fn prefill_pick_with(
         &mut self,
         rows: &[Row],
@@ -312,6 +312,7 @@ impl Engine {
         Ok((anchor, taps.expect("taps were asked for")))
     }
 
+    /// Runs target verify for mixed picks on device.
     pub(crate) fn verify_picks(
         &mut self,
         rows: &[Row],

@@ -277,7 +277,12 @@ fn warm_deep_contexts() {
     // Prefills, tail splits, and decodes expand, others stay shallow.
     for (rows, prefill, ctx, want) in [
         (8192, true, 8192, vec![8192, 16384, 32768, 65536]),
-        (1024, true, 1024, vec![1024, 4096, 8192, 16384, 32768, 65536]),
+        (
+            1024,
+            true,
+            1024,
+            vec![1024, 4096, 8192, 16384, 32768, 65536],
+        ),
         (64, true, 64, vec![64, 4096, 8192, 16384, 32768, 65536]),
         (64, true, 8192, vec![8192]),
         (512, true, 512, vec![512]),

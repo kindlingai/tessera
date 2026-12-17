@@ -107,9 +107,7 @@ fn ds41_vision_check() {
         .unwrap()
         .unwrap();
     assert!(
-        tessera_bundle_core::VISION_LOADERS
-            .iter()
-            .any(|l| l.kind == "ds41")
+        tessera_engine::registries::find(&tessera_bundle_core::VISION_LOADERS, "ds41").is_some()
     );
     assert_eq!(vcfg, VisionConfig::ds41_flash(1024));
     let g_rel = vision_program::<Linear>(&vcfg);
