@@ -374,47 +374,18 @@ static inline void qs_select_v2(
     }
 }
 
-#define QS_SELECT(NAME, CAP, HSIZE, WIDE)                                                     \
-    __attribute__((intel_reqd_sub_group_size(16)))                                            \
-    kernel void NAME(                                                                         \
-        global const float *scores,                                                           \
-        global const uint *slots,                                                             \
-        global const uint *positions,                                                         \
-        global uint *out,                                                                     \
-        uint rows,                                                                            \
-        uint queries,                                                                         \
-        uint blocks,                                                                          \
-        uint picks,                                                                           \
-        uint block_topk,                                                                      \
-        uint compress,                                                                        \
-        uint ragged) {                                                                        \
+#define QS_SELECT_BODY(CAP, HSIZE, WIDE)                                                      \
         local uint hist[HSIZE];                                                               \
-        local uint scan[QS_WARPS];                                                            \
-        local uint keys[CAP];                                                                 \
-        local uint idxs[CAP];                                                                 \
-        local uint prefix;                                                                    \
-        local uint rem;                                                                       \
-        local uint total;                                                                     \
         local uint win_sg;                                                                    \
         local uint win_rem;                                                                   \
         if (get_local_id(0) == 0u) {                                                          \
-            prefix = 0u;                                                                      \
-            rem = block_topk;                                                                 \
-            total = 0u;                                                                       \
             win_sg = 0u;                                                                      \
             win_rem = 0u;                                                                     \
         }                                                                                     \
         barrier(CLK_LOCAL_MEM_FENCE);                                                         \
         qs_select_v2(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
                      compress, ragged, CAP, WIDE, hist, scan, keys, idxs, &prefix, &rem,      \
-                     &total, &win_sg, &win_rem);                                              \
-    }
-
-QS_SELECT(qs_select_256, 256u, 2048u, 1u)
-QS_SELECT(qs_select_512, 512u, 2048u, 1u)
-QS_SELECT(qs_select_1024, 1024u, 2048u, 1u)
-QS_SELECT(qs_select_2048, 2048u, 2048u, 1u)
-QS_SELECT(qs_select_4096, 4096u, 256u, 0u)
+                     &total, &win_sg, &win_rem);
 
 #else
 
@@ -567,7 +538,15 @@ static inline void qs_select(
     }
 }
 
-#define QS_SELECT(NAME, CAP)                                                              \
+#define QS_SELECT_BODY(CAP, HSIZE, WIDE)                                                  \
+        local uint hist[256];                                                             \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                     \
+        qs_select(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
+                  compress, ragged, CAP, hist, scan, keys, idxs, &prefix, &rem, &total);
+
+#endif // QS_V2
+
+#define QS_SELECT(NAME, CAP, HSIZE, WIDE)                                                 \
     __attribute__((intel_reqd_sub_group_size(16)))                                        \
     kernel void NAME(                                                                     \
         global const float *scores,                                                       \
@@ -581,7 +560,6 @@ static inline void qs_select(
         uint block_topk,                                                                  \
         uint compress,                                                                    \
         uint ragged) {                                                                    \
-        local uint hist[256];                                                             \
         local uint scan[QS_WARPS];                                                        \
         local uint keys[CAP];                                                             \
         local uint idxs[CAP];                                                             \
@@ -593,15 +571,11 @@ static inline void qs_select(
             rem = block_topk;                                                             \
             total = 0u;                                                                   \
         }                                                                                 \
-        barrier(CLK_LOCAL_MEM_FENCE);                                                     \
-        qs_select(scores, slots, positions, out, rows, queries, blocks, picks, block_topk, \
-                  compress, ragged, CAP, hist, scan, keys, idxs, &prefix, &rem, &total);   \
+        QS_SELECT_BODY(CAP, HSIZE, WIDE)                                                  \
     }
 
-QS_SELECT(qs_select_256, 256u)
-QS_SELECT(qs_select_512, 512u)
-QS_SELECT(qs_select_1024, 1024u)
-QS_SELECT(qs_select_2048, 2048u)
-QS_SELECT(qs_select_4096, 4096u)
-
-#endif // QS_V2
+QS_SELECT(qs_select_256, 256u, 2048u, 1u)
+QS_SELECT(qs_select_512, 512u, 2048u, 1u)
+QS_SELECT(qs_select_1024, 1024u, 2048u, 1u)
+QS_SELECT(qs_select_2048, 2048u, 2048u, 1u)
+QS_SELECT(qs_select_4096, 4096u, 256u, 0u)
