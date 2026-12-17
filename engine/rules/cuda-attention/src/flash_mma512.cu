@@ -245,18 +245,8 @@ FM_ENTRY(
         }
     }
 
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 1);
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 2);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
-    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
     mma::y_t* oh = out + u64(seq) * queries * q_stride + u64(head) * FM_D + u64(dw) * FM_DW;
-#pragma unroll
-    for (u32 i = 0u; i < FM_DT; i++) {
-        u32 c = (i << 3u) + (t << 1u);
-        if (r0 < queries) mma::store_y2(oh + u64(r0) * q_stride + c, o[i][0] * i0, o[i][1] * i0);
-        if (r1 < queries) mma::store_y2(oh + u64(r1) * q_stride + c, o[i][2] * i1, o[i][3] * i1);
-    }
+    attn_flash_store<FM_DT>(oh, o, l0, l1, r0, r1, queries, q_stride, t);
 }
 
 #endif

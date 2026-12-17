@@ -684,4 +684,21 @@ static __device__ __forceinline__ void mla_mx8_store_o(
 }
 #endif
 
+template <u32 DT>
+static __device__ __forceinline__ void attn_flash_store(
+    mma::y_t* oh, const float o[DT][4], float l0, float l1, u32 r0, u32 r1, u32 queries,
+    u64 q_stride, u32 t) {
+    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 1);
+    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 2);
+    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 1);
+    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 2);
+    const float i0 = l0 > 0.f ? 1.f / l0 : 0.f, i1 = l1 > 0.f ? 1.f / l1 : 0.f;
+#pragma unroll
+    for (u32 i = 0u; i < DT; i++) {
+        u32 c = (i << 3u) + (t << 1u);
+        if (r0 < queries) mma::store_y2(oh + u64(r0) * q_stride + c, o[i][0] * i0, o[i][1] * i0);
+        if (r1 < queries) mma::store_y2(oh + u64(r1) * q_stride + c, o[i][2] * i1, o[i][3] * i1);
+    }
+}
+
 #endif
