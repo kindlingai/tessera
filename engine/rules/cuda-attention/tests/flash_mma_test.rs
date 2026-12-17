@@ -148,6 +148,7 @@ fn flash_mma256_parity() {
     let mut rng = Noise(256256);
     for c in [
         (1, [4, 2, 256], [512, 512], Mask::Within(512), true),
+        (4, [4, 1, 256], [192, 192], Mask::Within(512), true),
         (2, [4, 2, 256], [137, 137], Mask::Within(40), false),
         (1, [4, 2, 256], [192, 192], Mask::Bidirectional, true),
         (1, [4, 1, 256], [77, 77], Mask::Causal, true),
