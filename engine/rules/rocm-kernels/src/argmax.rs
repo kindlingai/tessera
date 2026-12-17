@@ -82,7 +82,10 @@ struct RocmRopeAngles {
 
 fn angles_source() -> Source {
     Source::rocm(
-        cuda_prefixed(norm_rope_text(), [("NR_ANGLES", 1usize)]),
+        cuda_prefixed(
+            norm_rope_text(),
+            [("NR_ANGLES", 1usize), ("NR_ANG_THREADS", 256usize)],
+        ),
         "rocm_rope_angles_k",
     )
 }

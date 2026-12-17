@@ -37,11 +37,13 @@ TESSERA_FN void nr_sincos_pair(u32 pos, u32 pair, u32 turned, float freq_step, f
 
 #ifdef NR_ANGLES
 
+#define NR_ANG_BOUNDS __launch_bounds__(NR_ANG_THREADS)
+
 // Shared cosine/sine table per position and pair as float2.
-extern "C" __global__ __launch_bounds__(256u) void rocm_rope_angles_k(
+extern "C" __global__ NR_ANG_BOUNDS void rocm_rope_angles_k(
     const u32* __restrict__ pos, float2* __restrict__ out, u32 positions, u32 pairs, u32 turned,
     float freq_step) {
-    u64 gid = u64(blockIdx.x) * 256u + threadIdx.x;
+    u64 gid = u64(blockIdx.x) * NR_ANG_THREADS + threadIdx.x;
     u64 total = u64(positions) * pairs;
     if (gid >= total) return;
     u32 s = u32(gid / pairs);
