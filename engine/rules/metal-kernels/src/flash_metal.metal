@@ -82,6 +82,36 @@ static inline void fm_stage_rows(
     }
 }
 
+template <uint DTILES, typename E, typename Ptr>
+static inline void fm_qk_row(
+    Ptr k_src,
+    uint row_stride,
+    uint d_base,
+    thread simdgroup_matrix<E, 8, 8> (&q_reg)[DTILES],
+    thread simdgroup_float8x8 &s_tile) {
+    #pragma unroll
+    for (uint d = 0u; d < DTILES; d++) {
+        simdgroup_matrix<E, 8, 8> kt;
+        simdgroup_load(kt, k_src + d_base + d * 8u, row_stride, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s_tile, q_reg[d], kt, s_tile);
+    }
+}
+
+template <uint DTILES, typename E, typename Ptr>
+static inline void fm_pv_row(
+    Ptr v_src,
+    uint row_stride,
+    uint d_base,
+    simdgroup_matrix<E, 8, 8> pa_tile,
+    thread simdgroup_float8x8 (&o)[DTILES]) {
+    #pragma unroll
+    for (uint j = 0u; j < DTILES; j++) {
+        simdgroup_matrix<E, 8, 8> vb;
+        simdgroup_load(vb, v_src + d_base + j * 8u, row_stride);
+        simdgroup_multiply_accumulate(o[j], pa_tile, vb, o[j]);
+    }
+}
+
 // Whole-sequence MMA FlashAttention-2 with window and rectangular KV.
 template <uint D, uint BQ, uint BK, uint D_WARPS, uint KV_ROWS, bool DOUBLE_KV, typename E, uint QFMT, uint KVFMT, uint OFMT>
 static inline void fm_body(
@@ -238,26 +268,11 @@ static inline void fm_body(
             for (uint k8 = 0u; k8 < KTILES; k8++) {
                 uint kr0 = k0 + k8 * 8u;
                 if (kr0 + 8u <= blk_to) {
-                    #pragma unroll
-                    for (uint d = 0u; d < DTILES; d++) {
-                        simdgroup_matrix<E, 8, 8> kt;
-                        simdgroup_load(
-                            kt,
-                            kd + ulong(kr0) * k_stride + d_base + d * 8u,
-                            k_stride,
-                            ulong2(0, 0),
-                            true);
-                        simdgroup_multiply_accumulate(s[k8], q_reg[d], kt, s[k8]);
-                    }
+                    fm_qk_row<DTILES>(kd + ulong(kr0) * k_stride, k_stride, d_base, q_reg, s[k8]);
                 } else if (kr0 < blk_to) {
                     fm_stage_rows<E, KVFMT, D, STRIDE>(k_ptr, kr0, 8u, blk_to, k_stride, tid, ks);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    #pragma unroll
-                    for (uint d = 0u; d < DTILES; d++) {
-                        simdgroup_matrix<E, 8, 8> kt;
-                        simdgroup_load(kt, ks + d_base + d * 8u, STRIDE, ulong2(0, 0), true);
-                        simdgroup_multiply_accumulate(s[k8], q_reg[d], kt, s[k8]);
-                    }
+                    fm_qk_row<DTILES>(ks, STRIDE, d_base, q_reg, s[k8]);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
@@ -282,13 +297,8 @@ static inline void fm_body(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             #pragma unroll
-            for (uint d = 0u; d < DTILES; d++) {
-                #pragma unroll
-                for (uint k8 = 0u; k8 < KTILES; k8++) {
-                    simdgroup_matrix<E, 8, 8> kt;
-                    simdgroup_load(kt, ks + (k8 * 8u) * STRIDE + d_base + d * 8u, STRIDE, ulong2(0, 0), true);
-                    simdgroup_multiply_accumulate(s[k8], q_reg[d], kt, s[k8]);
-                }
+            for (uint k8 = 0u; k8 < KTILES; k8++) {
+                fm_qk_row<DTILES>(ks + (k8 * 8u) * STRIDE, STRIDE, d_base, q_reg, s[k8]);
             }
         } else {
             for (uint ko = 0u; ko < BK && k0 + ko < blk_to; ko += KV_ROWS) {
@@ -296,13 +306,8 @@ static inline void fm_body(
                 fm_stage_rows<E, KVFMT, D, STRIDE>(k_ptr, k0 + ko, rows, blk_to, k_stride, tid, ks);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 uint k8_end = rows >> 3u;
-                #pragma unroll
-                for (uint d = 0u; d < DTILES; d++) {
-                    for (uint sub = 0u; sub < k8_end; sub++) {
-                        simdgroup_matrix<E, 8, 8> kt;
-                        simdgroup_load(kt, ks + (sub * 8u) * STRIDE + d_base + d * 8u, STRIDE, ulong2(0, 0), true);
-                        simdgroup_multiply_accumulate(s[(ko >> 3u) + sub], q_reg[d], kt, s[(ko >> 3u) + sub]);
-                    }
+                for (uint sub = 0u; sub < k8_end; sub++) {
+                    fm_qk_row<DTILES>(ks + (sub * 8u) * STRIDE, STRIDE, d_base, q_reg, s[(ko >> 3u) + sub]);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -403,33 +408,18 @@ static inline void fm_body(
             for (uint k8 = 0u; k8 < KTILES; k8++) {
                 uint kr0 = k0 + k8 * 8u;
                 if (kr0 + 8u <= blk_to) {
-                    #pragma unroll
-                    for (uint j = 0u; j < DTILES; j++) {
-                        simdgroup_matrix<E, 8, 8> vb;
-                        simdgroup_load(vb, vd + ulong(kr0) * v_stride + d_base + j * 8u, v_stride);
-                        simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
-                    }
+                    fm_pv_row<DTILES>(vd + ulong(kr0) * v_stride, v_stride, d_base, pa[k8], o);
                 } else if (kr0 < blk_to) {
                     fm_stage_rows<E, KVFMT, D, STRIDE>(v_ptr, kr0, 8u, blk_to, v_stride, tid, vs);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    #pragma unroll
-                    for (uint j = 0u; j < DTILES; j++) {
-                        simdgroup_matrix<E, 8, 8> vb;
-                        simdgroup_load(vb, vs + d_base + j * 8u, STRIDE);
-                        simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
-                    }
+                    fm_pv_row<DTILES>(vs, STRIDE, d_base, pa[k8], o);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
         } else if constexpr (DOUBLE_KV) {
             #pragma unroll
-            for (uint j = 0u; j < DTILES; j++) {
-                #pragma unroll
-                for (uint k8 = 0u; k8 < KTILES; k8++) {
-                    simdgroup_matrix<E, 8, 8> vb;
-                    simdgroup_load(vb, vs + (k8 * 8u) * STRIDE + d_base + j * 8u, STRIDE);
-                    simdgroup_multiply_accumulate(o[j], pa[k8], vb, o[j]);
-                }
+            for (uint k8 = 0u; k8 < KTILES; k8++) {
+                fm_pv_row<DTILES>(vs + (k8 * 8u) * STRIDE, STRIDE, d_base, pa[k8], o);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
@@ -438,13 +428,8 @@ static inline void fm_body(
                 fm_stage_rows<E, KVFMT, D, STRIDE>(v_ptr, k0 + ko, rows, blk_to, v_stride, tid, vs);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 uint k8_end = rows >> 3u;
-                #pragma unroll
-                for (uint j = 0u; j < DTILES; j++) {
-                    for (uint sub = 0u; sub < k8_end; sub++) {
-                        simdgroup_matrix<E, 8, 8> vb;
-                        simdgroup_load(vb, vs + (sub * 8u) * STRIDE + d_base + j * 8u, STRIDE);
-                        simdgroup_multiply_accumulate(o[j], pa[(ko >> 3u) + sub], vb, o[j]);
-                    }
+                for (uint sub = 0u; sub < k8_end; sub++) {
+                    fm_pv_row<DTILES>(vs + (sub * 8u) * STRIDE, STRIDE, d_base, pa[(ko >> 3u) + sub], o);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
