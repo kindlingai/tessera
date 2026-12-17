@@ -444,4 +444,53 @@ static inline uint tword(uint q, uint w0, uint w1) {
 
 #define TRELLIS_WORD(Q, W0, W1) tword((Q), (W0), (W1))
 
+// Decodes one weight of row `R` from the cached tile.
+#define TRELLIS_DEC(R, ODD, W0, W1, WC, STSH, BOOK, C, K2, OUT)              \
+    do {                                                                     \
+        uint s_ = tstart(tslot((R), (C)), (K2), (BOOK));                     \
+        uint q_ = s_ >> 5u, sh_ = s_ & 31u;                                  \
+        uint qn_ = (q_ + 1u == (WC)) ? 0u : q_ + 1u;                         \
+        uint wa_ = TRELLIS_WORD(q_, (W0), (W1));                             \
+        uint wb_ = TRELLIS_WORD(qn_, (W0), (W1));                            \
+        uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));   \
+        (OUT) = tweight(win_ >> (STSH), (ODD), (BOOK));                      \
+    } while (0)
+
+// Sums `kstripes` partials for one row block and writes output.
+static inline void trellis_reduce_row(
+    global const float *part,
+    global const float *svh,
+    global float *out,
+    ulong part_base,
+    ulong out_base,
+    uint n,
+    uint col_blk,
+    uint lane,
+    uint kstripes,
+    bool turned,
+    bool y_bf) {
+    float v[8];
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] = 0.0f;
+    }
+    for (uint s = 0u; s < kstripes; s++) {
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] += part[(part_base + s) * n + col_blk + 16u * i + lane];
+        }
+    }
+    if (turned) {
+        mix_wht128_reg(v);
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) {
+            v[i] *= svh[col_blk + 16u * i + lane];
+        }
+    }
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) {
+        tstoref(out, out_base + col_blk + 16u * i + lane, v[i], y_bf);
+    }
+}
+
 #endif

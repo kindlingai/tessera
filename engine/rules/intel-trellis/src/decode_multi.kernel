@@ -212,47 +212,14 @@ kernel void INTEL_TRELLIS_ENTRY_RED(
     uint col_blk = get_group_id(0) << 7u;
     uint r_step = (uint)get_num_groups(1) << 3u;
     for (uint r = ((uint)get_group_id(1) << 3u) + sg; r < m; r += r_step) {
-        float v[8];
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            v[i] = 0.0f;
-        }
-#pragma unroll
-        for (uint s = 0u; s < TRELLIS_KSTRIPES; s++) {
-#pragma unroll
-            for (uint i = 0u; i < 8u; i++) {
-                v[i] += part[((ulong)r * TRELLIS_KSTRIPES + s) * n + col_blk +
-                             16u * i + lane];
-            }
-        }
-        if (turned) {
-            mix_wht128_reg(v);
-#pragma unroll
-            for (uint i = 0u; i < 8u; i++) {
-                v[i] *= svh[col_blk + 16u * i + lane];
-            }
-        }
-#pragma unroll
-        for (uint i = 0u; i < 8u; i++) {
-            tstoref(out, (ulong)r * n + col_blk + 16u * i + lane, v[i], y_bf);
-        }
+        trellis_reduce_row(
+            part, svh, out, (ulong)r * TRELLIS_KSTRIPES, (ulong)r * n, n, col_blk, lane,
+            TRELLIS_KSTRIPES, turned, y_bf);
     }
 }
 #endif
 
 #if !TRELLIS_SPLIT
-// Decodes one weight of row `R` from the cached tile.
-#define TRELLIS_M_DEC(R, ODD, W0, W1, WC, STSH, BOOK, C, K2, OUT)                 \
-    do {                                                                           \
-        uint s_ = tstart(tslot((R), (C)), (K2), (BOOK));                           \
-        uint q_ = s_ >> 5u, sh_ = s_ & 31u;                                        \
-        uint qn_ = (q_ + 1u == (WC)) ? 0u : q_ + 1u;                               \
-        uint wa_ = TRELLIS_WORD(q_, (W0), (W1));                                 \
-        uint wb_ = TRELLIS_WORD(qn_, (W0), (W1));                                \
-        uint win_ = sh_ == 0u ? wa_ : (wa_ << sh_) | (wb_ >> (32u - sh_));         \
-        (OUT) = tweight(win_ >> (STSH), (ODD), (BOOK));                            \
-    } while (0)
-
 // Multi-row single-pass kernel, matching the one-row accumulation.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void INTEL_TRELLIS_ENTRY(
@@ -302,10 +269,10 @@ kernel void INTEL_TRELLIS_ENTRY(
 #pragma unroll
                 for (uint r = 0u; r < 16u; r += 4u) {
                     float v0, v1, v2, v3;
-                    TRELLIS_M_DEC(r + 0u, 0u, w0, w1, wc, st_sh, book, c, k2, v0);
-                    TRELLIS_M_DEC(r + 1u, 1u, w0, w1, wc, st_sh, book, c, k2, v1);
-                    TRELLIS_M_DEC(r + 2u, 0u, w0, w1, wc, st_sh, book, c, k2, v2);
-                    TRELLIS_M_DEC(r + 3u, 1u, w0, w1, wc, st_sh, book, c, k2, v3);
+                    TRELLIS_DEC(r + 0u, 0u, w0, w1, wc, st_sh, book, c, k2, v0);
+                    TRELLIS_DEC(r + 1u, 1u, w0, w1, wc, st_sh, book, c, k2, v1);
+                    TRELLIS_DEC(r + 2u, 0u, w0, w1, wc, st_sh, book, c, k2, v2);
+                    TRELLIS_DEC(r + 3u, 1u, w0, w1, wc, st_sh, book, c, k2, v3);
                     a0 = fma(v0, sa[(t << 4u) + r + 0u], a0);
                     a1 = fma(v1, sa[(t << 4u) + r + 1u], a1);
                     a2 = fma(v2, sa[(t << 4u) + r + 2u], a2);
