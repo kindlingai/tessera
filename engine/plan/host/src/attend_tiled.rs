@@ -1,5 +1,6 @@
 //! GEMM-tiled FlashAttention kernel for CPU using SIMD matrix panels.
 
+use crate::attend::{Query, Rows, attend_f32};
 use crate::exec::ArgVal;
 use crate::simd::{Level, WIDE, pack_panel_cols, panel_packed_cols};
 use std::cell::RefCell;
@@ -31,6 +32,7 @@ pub struct AttendTiledArgs {
     pub q_skip: usize,
     pub k_skip: usize,
     pub v_skip: usize,
+    pub ids_skip: usize,
     pub seqs: usize,
     pub queries: usize,
     pub keys: usize,
@@ -42,6 +44,7 @@ pub struct AttendTiledArgs {
     pub scale: f32,
     pub q_tile: usize,
     pub k_tile: usize,
+    pub picks: usize,
     pub t0: usize,
     pub take: usize,
 }
@@ -106,6 +109,34 @@ fn pv_base(probs: &[&[f32]], v_packed: &[f32], acc: &mut [[f32; WIDE]], d_cols: 
     }
 }
 
+fn listed_range(
+    ids: &[u8],
+    list_at: usize,
+    picks: usize,
+    from: usize,
+    to: usize,
+) -> Option<(usize, usize)> {
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    let mut count = 0usize;
+    for i in 0..picks {
+        let at = (list_at + i) * 4;
+        let j = u32::from_le_bytes([ids[at], ids[at + 1], ids[at + 2], ids[at + 3]]) as usize;
+        if (from..to).contains(&j) {
+            if count == 0 {
+                lo = j;
+                hi = j + 1;
+            } else if j == hi {
+                hi += 1;
+            } else {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    Some(if count == 0 { (0, 0) } else { (lo, hi) })
+}
+
 /// # Safety
 /// Caller bounds-checks `out_ptr` and assigns disjoint tiles.
 pub unsafe fn attend_tiled_raw(
@@ -114,6 +145,7 @@ pub unsafe fn attend_tiled_raw(
     q_buf: &[u8],
     k_buf: &[u8],
     v_buf: &[u8],
+    ids_buf: &[u8],
     a: &AttendTiledArgs,
 ) {
     if a.take == 0 || a.seqs == 0 || a.queries == 0 || a.heads == 0 || a.width == 0 {
@@ -160,6 +192,7 @@ pub unsafe fn attend_tiled_raw(
             q_win.clear();
             let mut min_from = a.keys;
             let mut max_to = 0usize;
+            let mut contiguous = true;
             for r in 0..bq {
                 let qi = q0 + r;
                 let t = qi / gqa;
@@ -169,11 +202,61 @@ pub unsafe fn attend_tiled_raw(
                 let pos = a.keys - a.queries + t;
                 let from = pos.saturating_sub(a.before);
                 let to = (pos + 1 + a.after).min(a.keys);
-                q_win.push((from, to));
-                if from < to {
-                    min_from = min_from.min(from);
-                    max_to = max_to.max(to);
+                let win = if a.picks == 0 {
+                    (from, to)
+                } else {
+                    let list_at = a.ids_skip + (seq * a.queries + t) * a.picks;
+                    match listed_range(ids_buf, list_at, a.picks, from, to) {
+                        Some(w) => w,
+                        None => {
+                            contiguous = false;
+                            break;
+                        }
+                    }
+                };
+                q_win.push(win);
+                if win.0 < win.1 {
+                    min_from = min_from.min(win.0);
+                    max_to = max_to.max(win.1);
                 }
+            }
+
+            if !contiguous {
+                let kv_first = (seq * a.keys * a.kv_heads + kh) * a.width;
+                for r in 0..bq {
+                    let qi = q0 + r;
+                    let t = qi / gqa;
+                    let h = kh * gqa + (qi % gqa);
+                    let pos = a.keys - a.queries + t;
+                    let from = pos.saturating_sub(a.before);
+                    let to = (pos + 1 + a.after).min(a.keys);
+                    let qo = ((seq * a.queries + t) * a.heads + h) * a.width;
+                    // SAFETY: disjoint output row within bounds-checked `out_ptr`.
+                    let out_row =
+                        unsafe { std::slice::from_raw_parts_mut(out_ptr.add(qo * 4), a.width * 4) };
+                    let rows = Rows {
+                        out: out_row,
+                        q: q_buf,
+                        k: k_buf,
+                        v: v_buf,
+                        ids: ids_buf,
+                    };
+                    let query = Query {
+                        out_at: 0,
+                        q_at: a.q_skip + qo,
+                        k_at: a.k_skip + kv_first,
+                        v_at: a.v_skip + kv_first,
+                        stride: a.kv_heads * a.width,
+                        from,
+                        to,
+                        width: a.width,
+                        scale: a.scale,
+                        list_at: a.ids_skip + (seq * a.queries + t) * a.picks,
+                        picks: a.picks,
+                    };
+                    attend_f32(rows, &query);
+                }
+                continue;
             }
 
             sc.out_acc.resize(d_strips * bq, [0.0; WIDE]);
@@ -325,30 +408,33 @@ fn u32_arg(arg: &ArgVal) -> usize {
 
 /// Lockstep host dispatch for `cpu_attend_tiled`.
 pub(crate) fn exec_attend_tiled(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
-    assert_eq!(args.len(), 15);
+    assert_eq!(args.len(), 17);
     let (q_at, q_skip) = buf_arg(&args[0]);
     let (k_at, k_skip) = buf_arg(&args[1]);
     let (v_at, v_skip) = buf_arg(&args[2]);
-    let (o_at, o_skip) = buf_arg(&args[3]);
-    let scale = match args[4] {
+    let (i_at, ids_skip) = buf_arg(&args[3]);
+    let (o_at, o_skip) = buf_arg(&args[4]);
+    let scale = match args[5] {
         ArgVal::F32(v) => v,
         _ => panic!("expected f32 scale"),
     };
-    let seqs = u32_arg(&args[5]);
-    let queries = u32_arg(&args[6]);
-    let keys = u32_arg(&args[7]);
-    let heads = u32_arg(&args[8]);
-    let kv_heads = u32_arg(&args[9]);
-    let width = u32_arg(&args[10]);
-    let before = u32_arg(&args[11]);
-    let after = u32_arg(&args[12]);
-    let q_tile = u32_arg(&args[13]).max(1);
-    let k_tile = u32_arg(&args[14]).max(WIDE);
+    let seqs = u32_arg(&args[6]);
+    let queries = u32_arg(&args[7]);
+    let keys = u32_arg(&args[8]);
+    let heads = u32_arg(&args[9]);
+    let kv_heads = u32_arg(&args[10]);
+    let width = u32_arg(&args[11]);
+    let before = u32_arg(&args[12]);
+    let after = u32_arg(&args[13]);
+    let q_tile = u32_arg(&args[14]).max(1);
+    let k_tile = u32_arg(&args[15]).max(WIDE);
+    let picks = u32_arg(&args[16]);
     let q_blks = (queries * (heads / kv_heads)).div_ceil(q_tile);
     let total_tiles = seqs * kv_heads * q_blks;
     let (qp, ql) = (buffers[q_at].as_ptr(), buffers[q_at].len());
     let (kp, kl) = (buffers[k_at].as_ptr(), buffers[k_at].len());
     let (vp, vl) = (buffers[v_at].as_ptr(), buffers[v_at].len());
+    let (ip, il) = (buffers[i_at].as_ptr(), buffers[i_at].len());
     let out_bytes = seqs * queries * heads * width * 4;
     let o_off = o_skip * 4;
     assert!(o_off + out_bytes <= buffers[o_at].len());
@@ -357,10 +443,12 @@ pub(crate) fn exec_attend_tiled(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
         let q_buf = std::slice::from_raw_parts(qp, ql);
         let k_buf = std::slice::from_raw_parts(kp, kl);
         let v_buf = std::slice::from_raw_parts(vp, vl);
+        let ids_buf = std::slice::from_raw_parts(ip, il);
         let cfg = AttendTiledArgs {
             q_skip,
             k_skip,
             v_skip,
+            ids_skip,
             seqs,
             queries,
             keys,
@@ -372,6 +460,7 @@ pub(crate) fn exec_attend_tiled(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
             scale,
             q_tile,
             k_tile,
+            picks,
             t0: 0,
             take: total_tiles,
         };
@@ -381,6 +470,7 @@ pub(crate) fn exec_attend_tiled(args: &[ArgVal], buffers: &mut [&mut [u8]]) {
             q_buf,
             k_buf,
             v_buf,
+            ids_buf,
             &cfg,
         );
     }

@@ -2,6 +2,8 @@
 
 pub mod attend;
 pub mod attend_tiled;
+#[cfg(test)]
+mod attend_tiled_test;
 pub mod conv;
 pub mod exec;
 pub mod hadamard;
