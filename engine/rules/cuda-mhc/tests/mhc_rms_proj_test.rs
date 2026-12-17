@@ -233,6 +233,8 @@ fn mhc_rms_proj_parity() {
             let mut d = dev.clone();
             if want != KPR {
                 d.knobs.parse("mhc_post_rms:enable=0").unwrap();
+            } else {
+                d = d.without(KP).without(KW);
             }
             let (yr, w) = (sl.map_or(r, |(_, t)| t as usize), mhc_w(&mut rng, h));
             let (a, b, c) = (
@@ -246,5 +248,6 @@ fn mhc_rms_proj_parity() {
     }
     let (w_sk, x_sk) = (mhc_w(&mut rng, 512), [draw(&mut rng, &[128, 4, 512], 0.5)]);
     let g_sk = mhc_graph(128, 512, None, 0, None);
-    assert!(run_parity(&g_sk, &dev_sk, &s, (&w_sk, &x_sk), (3e-2, 0.9998)).contains(&KW));
+    let dev_w = dev_sk.without(KP);
+    assert!(run_parity(&g_sk, &dev_w, &s, (&w_sk, &x_sk), (3e-2, 0.9998)).contains(&KW));
 }

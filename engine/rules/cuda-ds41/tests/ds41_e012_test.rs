@@ -420,6 +420,7 @@ fn moe_tc_res_parity() {
         d.knobs.parse("cuda_ds41_pmx4:dmix_max_rpe=6").unwrap();
         d.knobs.parse("cuda_grouped_mx4:min_rpe=6").unwrap();
         d.knobs.parse("cuda_grouped_mx4:dmix_res=1").unwrap();
+        d.knobs.parse("cuda_grouped_mx4:bm128_rpe=49").unwrap();
         d.knobs.parse("cuda_grouped_mx4:bm256_rpe=112").unwrap();
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
         assert!(
