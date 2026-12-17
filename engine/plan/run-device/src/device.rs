@@ -32,7 +32,7 @@ use tessera_steps::hazard::Waves;
 mod build;
 #[cfg(test)]
 mod build_test;
-mod fuse_ar;
+pub(crate) mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
 mod io_stage;
@@ -41,7 +41,7 @@ mod replan;
 #[cfg(test)]
 mod replay_test;
 mod sample;
-mod split_ar;
+pub(crate) mod split_ar;
 mod tally;
 mod timing;
 
