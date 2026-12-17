@@ -476,19 +476,24 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 }
                 let mut rows = Vec::with_capacity(len);
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
+                let tail = target.yoco_tail();
+                let mut early = false;
                 if need_taps {
                     let taps = target.step_taps_only(&rows)?;
                     drafter.on_chunk(target, pos, &prompt, len, taps)?;
-                } else if target.yoco_tail() > 0
-                    && n.saturating_sub(pos + len) >= target.yoco_tail()
-                {
+                } else if tail > 0 && n.saturating_sub(pos + len) >= tail {
                     target.fill_early_local(&rows)?;
+                    early = true;
                 } else {
                     target.fill_local(&rows)?;
                 }
                 pos += len;
                 if let Some(k) = drafter.kept() {
-                    k.save(target, pos, n)?;
+                    if early {
+                        k.raise_floor(pos + tail.saturating_sub(1));
+                    } else {
+                        k.save(target, pos, n)?;
+                    }
                 }
                 if st.cancelled_at(
                     target,
