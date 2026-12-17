@@ -440,7 +440,7 @@ jobs:
           include: simcheck
           artifact-name: checks-simcheck
           # Public read-only R2 endpoint (hardcoded so fork PRs work when vars.* are withheld).
-          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/simck003
+          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/eg2-k4
 
   platforms:
     # The platform table and planned kernels against nvcc, cuobjdump, and
