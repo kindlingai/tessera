@@ -1,6 +1,6 @@
 //! Parity tests for fused CPU `pmul1x-f16` trellis A8 GEMM.
 
-extern crate tessera_cpu as _;
+use tessera_cpu as _;
 
 use tessera_codegen::form::named;
 use tessera_graph::{Dim, DimName::Rows, F16};
