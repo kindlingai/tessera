@@ -117,21 +117,32 @@ fn push_body(out: &mut String, msg: &Message, marks: Option<&Marks>) -> Result<(
     Ok(())
 }
 
-fn push_args(out: &mut String, args: &Value) {
+fn push_json(out: &mut String, value: &Value, marks: Option<&Marks>) -> Result<(), Error> {
+    let Some(m) = marks else {
+        out.push_str(&spaced(value));
+        return Ok(());
+    };
+    let mut copy = value.clone();
+    m.json(&mut copy)?;
+    out.push_str(&spaced(&copy));
+    Ok(())
+}
+
+fn push_args(out: &mut String, args: &Value, marks: Option<&Marks>) -> Result<(), Error> {
     match args {
         Value::String(s) => match serde_json::from_str::<Value>(s) {
-            Ok(parsed) => out.push_str(&spaced(&parsed)),
-            Err(_) => out.push_str(s),
+            Ok(parsed) => push_json(out, &parsed, marks),
+            Err(_) => push_marked(out, s, marks),
         },
-        other => out.push_str(&spaced(other)),
+        other => push_json(out, other, marks),
     }
 }
 
-fn push_call(out: &mut String, call: &ToolCall) {
+fn push_call(out: &mut String, call: &ToolCall, marks: Option<&Marks>) -> Result<(), Error> {
     out.push_str(CALL_OPEN);
-    out.push_str(&call.function.name);
+    push_marked(out, &call.function.name, marks)?;
     out.push_str(ARGS_OPEN);
-    push_args(out, &call.function.arguments);
+    push_args(out, &call.function.arguments, marks)
 }
 
 fn is_system(role: &str) -> bool {
@@ -165,7 +176,7 @@ fn render_v15(
 
     if !options.tools.is_empty() {
         out.push_str(TOOLS_OPEN);
-        out.push_str(&spaced(&Value::Array(options.tools.to_vec())));
+        push_json(&mut out, &Value::Array(options.tools.to_vec()), marks)?;
         out.push_str(TOOLS_CLOSE);
     }
 
@@ -190,7 +201,7 @@ fn render_v15(
                 }
                 push_body(&mut out, msg, marks)?;
                 for call in msg.tool_calls.iter().flatten() {
-                    push_call(&mut out, call);
+                    push_call(&mut out, call, marks)?;
                 }
                 out.push_str(EOS);
             }
