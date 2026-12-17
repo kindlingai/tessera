@@ -6,7 +6,7 @@ use tessera_codegen::Precision;
 use tessera_engine_settings::Settings;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::AllReduce;
-use tessera_lower::{Home, KernelRef, Op, Plan, Slot, Step, Val, Value};
+use tessera_lower::{Home, KernelRef, Loaded, Op, Plan, Slot, Step, Val, Value};
 use tessera_mem::Tensor;
 
 /// A host runner that runs every tree in lockstep.
@@ -53,7 +53,19 @@ pub fn op(kernel: KernelRef, reads: Vec<Val>, write: Val) -> Op {
     }
 }
 
+/// Weight `weight` loaded whole into `slot`.
+pub fn loaded(weight: u32, slot: Slot) -> Loaded {
+    Loaded {
+        weight,
+        slot,
+        share: None,
+        part: None,
+        bytes: None,
+    }
+}
+
 /// An all-reduce of `len` floats over an F32 wire.
+
 pub fn all_reduce(len: usize) -> KernelRef {
     let wire = tessera_mem::DType::F32;
     KernelRef::new(AllReduce {
