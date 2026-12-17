@@ -16,31 +16,8 @@
 #endif
 
 // Both weights of one codebook state.
-#if TRELLIS_BOOK == BOOK_MCG
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1) TRELLIS_TWO_MCG(V0, V1, ST0, ST1)
-#elif TRELLIS_BOOK == BOOK_PMCGX
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1) TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1)
-#elif TRELLIS_BOOK == BOOK_MUL1
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                           \
-        (V0) = tmul1_fast(ST0);                                                    \
-        (V1) = tmul1_fast(ST1);                                                    \
-    } while (0)
-#elif TRELLIS_BOOK == BOOK_PMUL1X_F16
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                           \
-        (V0) = tpmul1x_f16_fast((ST0), 0u);                                        \
-        (V1) = tpmul1x_f16_fast((ST0), 1u);                                        \
-        (void)(ST1);                                                               \
-    } while (0)
-#else
-#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1)                                   \
-    do {                                                                           \
-        (V0) = tpmul1x_fast((ST0), 0u);                                            \
-        (V1) = tpmul1x_fast((ST0), 1u);                                            \
-        (void)(ST1);                                                               \
-    } while (0)
-#endif
+#define TRELLIS_M_TWO_WEIGHTS(V0, V1, ST0, ST1) \
+    TRELLIS_TWO_BY_BOOK(TRELLIS_BOOK, V0, V1, ST0, ST1)
 
 #if TRELLIS_SPLIT
 // One 128-channel block staged by one sub-group.

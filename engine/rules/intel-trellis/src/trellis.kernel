@@ -444,6 +444,27 @@ static inline uint tword(uint q, uint w0, uint w1) {
 
 #define TRELLIS_WORD(Q, W0, W1) tword((Q), (W0), (W1))
 
+// Narrowed weights of two states, dispatched by compile-time `BOOK`.
+#define TRELLIS_TWO_BY_BOOK(BOOK, V0, V1, ST0, ST1)            \
+    do {                                                       \
+        if ((BOOK) == BOOK_MCG) {                              \
+            TRELLIS_TWO_MCG(V0, V1, ST0, ST1);                 \
+        } else if ((BOOK) == BOOK_PMCGX) {                     \
+            TRELLIS_TWO_PMCGX(V0, V1, ST0, ST1);               \
+        } else if ((BOOK) == BOOK_MUL1) {                      \
+            (V0) = tmul1_fast(ST0);                            \
+            (V1) = tmul1_fast(ST1);                            \
+        } else if ((BOOK) == BOOK_PMUL1X_F16) {                \
+            (V0) = tpmul1x_f16_fast((ST0), 0u);                \
+            (V1) = tpmul1x_f16_fast((ST0), 1u);                \
+            (void)(ST1);                                       \
+        } else {                                               \
+            (V0) = tpmul1x_fast((ST0), 0u);                    \
+            (V1) = tpmul1x_fast((ST0), 1u);                    \
+            (void)(ST1);                                       \
+        }                                                      \
+    } while (0)
+
 // Decodes one weight of row `R` from the cached tile.
 #define TRELLIS_DEC(R, ODD, W0, W1, WC, STSH, BOOK, C, K2, OUT)              \
     do {                                                                     \
