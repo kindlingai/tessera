@@ -132,38 +132,6 @@ pub(crate) unsafe fn prep_block_neon(
     }
 }
 
-/// Fused NEON output WHT128 and `svh` scaling into `dst`.
-#[target_feature(enable = "neon")]
-pub(crate) unsafe fn store_block_neon(acc: &[f32; BLOCK], svh: Option<&[f32]>, dst: &mut [f32]) {
-    let Some(sv) = svh else {
-        dst[..BLOCK].copy_from_slice(acc);
-        return;
-    };
-    // SAFETY: `acc`, `sv`, and `dst` hold 128 floats.
-    unsafe {
-        let ap = acc.as_ptr();
-        let sp = sv.as_ptr();
-        let dp = dst.as_mut_ptr();
-        let mut lo = [vdupq_n_f32(0.0); 16];
-        let mut hi = [vdupq_n_f32(0.0); 16];
-        for i in 0..16 {
-            let a = vld1q_f32(ap.add(i * 4));
-            let b = vld1q_f32(ap.add((i + 16) * 4));
-            lo[i] = vaddq_f32(a, b);
-            hi[i] = vsubq_f32(a, b);
-        }
-        wht64_pair(&mut lo, &mut hi);
-        let scale = vdupq_n_f32(INV_SQRT_128);
-        for (half, base) in [(&lo, 0usize), (&hi, 16usize)] {
-            for (i, &val) in half.iter().enumerate() {
-                let off = (base + i) * 4;
-                let s = vmulq_f32(vld1q_f32(sp.add(off)), scale);
-                vst1q_f32(dp.add(off), vmulq_f32(val, s));
-            }
-        }
-    }
-}
-
 /// Decodes 4 packed 20-bit states into `i8x2` pairs.
 #[inline(always)]
 unsafe fn decode_k4_vec(
@@ -451,6 +419,29 @@ unsafe fn run_smmla(
         }
     }
     let wp = panel.as_ptr();
+    let mut p = 0usize;
+    // SAFETY: `i8mm` enabled and `panel` / `acc` bounds validated above.
+    unsafe {
+        while p + 4 <= pairs {
+            smmla_pairs::<4>(wp, xp, scales, (kb, kb_cnt, row0, rows, p), acc);
+            p += 4;
+        }
+        while p < pairs {
+            smmla_pairs::<1>(wp, xp, scales, (kb, kb_cnt, row0, rows, p), acc);
+            p += 1;
+        }
+    }
+}
+
+/// Const-unrolled SMMLA microkernel over `P` row pairs (`2*P` rows).
+#[target_feature(enable = "neon,i8mm")]
+unsafe fn smmla_pairs<const P: usize>(
+    wp: *const i8,
+    xp: *const i8,
+    scales: &[f32],
+    (kb, kb_cnt, row0, rows, p): (usize, usize, usize, usize, usize),
+    acc: &mut [[f32; BLOCK]],
+) {
     let sc = |r: usize| -> float32x4_t {
         if r < rows {
             vdupq_n_f32(scales[(row0 + r) * kb_cnt + kb])
@@ -458,110 +449,37 @@ unsafe fn run_smmla(
             vdupq_n_f32(0.0)
         }
     };
-    let mut p = 0usize;
-    while p + 4 <= pairs {
-        let a0p = xp.wrapping_add(p * 256);
-        let a1p = xp.wrapping_add((p + 1) * 256);
-        let a2p = xp.wrapping_add((p + 2) * 256);
-        let a3p = xp.wrapping_add((p + 3) * 256);
-        let r0 = p * 2;
-        let (s0, s1, s2, s3) = (sc(r0), sc(r0 + 1), sc(r0 + 2), sc(r0 + 3));
-        let (s4, s5, s6, s7) = (sc(r0 + 4), sc(r0 + 5), sc(r0 + 6), sc(r0 + 7));
-        for cg in 0..16usize {
-            let col = cg * 8;
-            // SAFETY: `panel` holds 16*1024 bytes and `acc` holds `rows` rows.
-            unsafe {
-                let z = vdupq_n_s32(0);
-                let (mut c00, mut c01, mut c02, mut c03) = (z, z, z, z);
-                let (mut c10, mut c11, mut c12, mut c13) = (z, z, z, z);
-                let (mut c20, mut c21, mut c22, mut c23) = (z, z, z, z);
-                let (mut c30, mut c31, mut c32, mut c33) = (z, z, z, z);
-                let mut bp = wp.add(cg * 1024);
-                for k8 in 0..16usize {
-                    let a0 = vld1q_s8(a0p.add(k8 * 16));
-                    let a1 = vld1q_s8(a1p.add(k8 * 16));
-                    let a2 = vld1q_s8(a2p.add(k8 * 16));
-                    let a3 = vld1q_s8(a3p.add(k8 * 16));
-                    let b0 = vld1q_s8(bp);
-                    let b1 = vld1q_s8(bp.add(16));
-                    let b2 = vld1q_s8(bp.add(32));
-                    let b3 = vld1q_s8(bp.add(48));
-                    c00 = smmla(c00, a0, b0);
-                    c01 = smmla(c01, a0, b1);
-                    c02 = smmla(c02, a0, b2);
-                    c03 = smmla(c03, a0, b3);
-                    c10 = smmla(c10, a1, b0);
-                    c11 = smmla(c11, a1, b1);
-                    c12 = smmla(c12, a1, b2);
-                    c13 = smmla(c13, a1, b3);
-                    c20 = smmla(c20, a2, b0);
-                    c21 = smmla(c21, a2, b1);
-                    c22 = smmla(c22, a2, b2);
-                    c23 = smmla(c23, a2, b3);
-                    c30 = smmla(c30, a3, b0);
-                    c31 = smmla(c31, a3, b1);
-                    c32 = smmla(c32, a3, b2);
-                    c33 = smmla(c33, a3, b3);
-                    bp = bp.add(64);
+    let ap: [*const i8; P] = std::array::from_fn(|i| xp.wrapping_add((p + i) * 256));
+    let sp: [(float32x4_t, float32x4_t); P] = std::array::from_fn(|i| {
+        let r = (p + i) * 2;
+        (sc(r), sc(r + 1))
+    });
+    for cg in 0..16usize {
+        let col = cg * 8;
+        // SAFETY: `wp` holds 16*1024 bytes and `acc` holds `rows` rows.
+        unsafe {
+            let mut c = [[vdupq_n_s32(0); 4]; P];
+            let mut bp = wp.add(cg * 1024);
+            for k8 in 0..16usize {
+                let b0 = vld1q_s8(bp);
+                let b1 = vld1q_s8(bp.add(16));
+                let b2 = vld1q_s8(bp.add(32));
+                let b3 = vld1q_s8(bp.add(48));
+                for i in 0..P {
+                    let a = vld1q_s8(ap[i].add(k8 * 16));
+                    c[i][0] = smmla(c[i][0], a, b0);
+                    c[i][1] = smmla(c[i][1], a, b1);
+                    c[i][2] = smmla(c[i][2], a, b2);
+                    c[i][3] = smmla(c[i][3], a, b3);
                 }
-                flush_pair8(
-                    [c00, c01, c02, c03],
-                    (s0, s1),
-                    acc[r0].as_mut_ptr().add(col),
-                    Some(acc[r0 + 1].as_mut_ptr().add(col)),
-                );
-                flush_pair8(
-                    [c10, c11, c12, c13],
-                    (s2, s3),
-                    acc[r0 + 2].as_mut_ptr().add(col),
-                    Some(acc[r0 + 3].as_mut_ptr().add(col)),
-                );
-                flush_pair8(
-                    [c20, c21, c22, c23],
-                    (s4, s5),
-                    acc[r0 + 4].as_mut_ptr().add(col),
-                    Some(acc[r0 + 5].as_mut_ptr().add(col)),
-                );
-                let d7 = (r0 + 7 < rows).then(|| acc[r0 + 7].as_mut_ptr().add(col));
-                flush_pair8(
-                    [c30, c31, c32, c33],
-                    (s6, s7),
-                    acc[r0 + 6].as_mut_ptr().add(col),
-                    d7,
-                );
+                bp = bp.add(64);
+            }
+            for i in 0..P {
+                let r = (p + i) * 2;
+                let d1 = (r + 1 < rows).then(|| acc[r + 1].as_mut_ptr().add(col));
+                flush_pair8(c[i], sp[i], acc[r].as_mut_ptr().add(col), d1);
             }
         }
-        p += 4;
-    }
-    while p < pairs {
-        let a0p = xp.wrapping_add(p * 256);
-        let r0 = p * 2;
-        let (s0, s1) = (sc(r0), sc(r0 + 1));
-        for cg in 0..16usize {
-            let col = cg * 8;
-            // SAFETY: `panel` holds 16*1024 bytes and `acc` holds `rows` rows.
-            unsafe {
-                let z = vdupq_n_s32(0);
-                let (mut c0, mut c1, mut c2, mut c3) = (z, z, z, z);
-                let mut bp = wp.add(cg * 1024);
-                for k8 in 0..16usize {
-                    let a0 = vld1q_s8(a0p.add(k8 * 16));
-                    c0 = smmla(c0, a0, vld1q_s8(bp));
-                    c1 = smmla(c1, a0, vld1q_s8(bp.add(16)));
-                    c2 = smmla(c2, a0, vld1q_s8(bp.add(32)));
-                    c3 = smmla(c3, a0, vld1q_s8(bp.add(48)));
-                    bp = bp.add(64);
-                }
-                let d1 = (r0 + 1 < rows).then(|| acc[r0 + 1].as_mut_ptr().add(col));
-                flush_pair8(
-                    [c0, c1, c2, c3],
-                    (s0, s1),
-                    acc[r0].as_mut_ptr().add(col),
-                    d1,
-                );
-            }
-        }
-        p += 1;
     }
 }
 

@@ -69,19 +69,6 @@ fn prep_scalar(src: &[f32], suh: Option<&[f32]>, dst_q: &mut [i8; BLOCK]) -> f32
     (amax / 127.0) * A8_STEP
 }
 
-/// Scalar output rotation and `svh` scaling into `dst`.
-fn store_scalar(acc: &[f32; BLOCK], svh: Option<&[f32]>, dst: &mut [f32]) {
-    if let Some(s) = svh {
-        let mut v = *acc;
-        wht128_scalar(&mut v);
-        for i in 0..BLOCK {
-            dst[i] = v[i] * s[i];
-        }
-    } else {
-        dst[..BLOCK].copy_from_slice(acc);
-    }
-}
-
 /// Decodes one `pmul1x-f16` state pair into two int8 codes.
 #[inline(always)]
 pub(crate) fn decode_pair(state: u32) -> [i8; 2] {
@@ -225,20 +212,11 @@ fn prep_block(src: &[f32], suh: Option<&[f32]>, dst_q: &mut [i8; BLOCK]) -> f32 
 
 #[inline]
 fn store_block(acc: &[f32; BLOCK], svh: Option<&[f32]>, dst: &mut [f32]) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: aarch64 always supports NEON.
-        return unsafe { crate::trellis_neon::store_block_neon(acc, svh, dst) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2+FMA checked above.
-            return unsafe { crate::trellis_x86::store_block_avx2(acc, svh, dst) };
-        }
-    }
-    #[allow(unreachable_code)]
-    store_scalar(acc, svh, dst);
+    let Some(sv) = svh else {
+        dst[..BLOCK].copy_from_slice(acc);
+        return;
+    };
+    crate::hadamard::wht128_at(crate::simd::Level::best(), acc, sv, dst, 2);
 }
 
 /// Geometry for one `(row_strip, n_block)` GEMM task.

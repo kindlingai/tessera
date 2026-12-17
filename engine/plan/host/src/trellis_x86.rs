@@ -152,38 +152,6 @@ pub(crate) unsafe fn prep_block_avx2(
     }
 }
 
-/// Fused AVX2 output WHT128 and `svh` scaling into `dst`.
-#[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn store_block_avx2(acc: &[f32; BLOCK], svh: Option<&[f32]>, dst: &mut [f32]) {
-    let Some(sv) = svh else {
-        dst[..BLOCK].copy_from_slice(acc);
-        return;
-    };
-    // SAFETY: `acc`, `sv`, and `dst` hold 128 floats.
-    unsafe {
-        let ap = acc.as_ptr();
-        let sp = sv.as_ptr();
-        let dp = dst.as_mut_ptr();
-        let mut lo = [_mm256_setzero_ps(); 8];
-        let mut hi = [_mm256_setzero_ps(); 8];
-        for i in 0..8 {
-            let a = _mm256_loadu_ps(ap.add(i * 8));
-            let b = _mm256_loadu_ps(ap.add((i + 8) * 8));
-            lo[i] = _mm256_add_ps(a, b);
-            hi[i] = _mm256_sub_ps(a, b);
-        }
-        wht64_avx2(&mut lo, &mut hi);
-        let scale = _mm256_set1_ps(INV_SQRT_128);
-        for (half, base) in [(&lo, 0usize), (&hi, 8usize)] {
-            for (i, &val) in half.iter().enumerate() {
-                let off = (base + i) * 8;
-                let s = _mm256_mul_ps(_mm256_loadu_ps(sp.add(off)), scale);
-                _mm256_storeu_ps(dp.add(off), _mm256_mul_ps(val, s));
-            }
-        }
-    }
-}
-
 /// Decodes one K4 `pmul1x-f16` 16x16 tile via AVX2.
 #[target_feature(enable = "avx2")]
 unsafe fn decode_k4_avx2(tile: &[u8], out: &mut [[i8; 16]; 16]) {
@@ -378,6 +346,52 @@ unsafe fn avx512_vnni_rows<const R: usize>(
     }
 }
 
+macro_rules! dispatch_rows {
+    ($rows:expr, [$($step:literal),+], |$r:ident, $c:ident| $call:expr) => {{
+        let mut $r = 0usize;
+        $(
+            {
+                const $c: usize = $step;
+                while $rows - $r >= $c {
+                    $call;
+                    $r += $c;
+                }
+            }
+        )+
+    }};
+}
+
+macro_rules! avx2_pair_tile {
+    ($panel:expr, $scales:expr, $acc:expr, ($kb:expr, $kb_cnt:expr, $row0:expr, $r:expr), $R:expr,
+     $word_at:expr, $accum:expr, $bias:expr) => {{
+        let wp = $panel.as_ptr();
+        for cg in (0..16usize).step_by(2) {
+            let mut s0 = [_mm256_setzero_si256(); $R];
+            let mut s1 = [_mm256_setzero_si256(); $R];
+            let bp0 = wp.add(cg * 1024);
+            let bp1 = wp.add((cg + 1) * 1024);
+            for k4i in 0..32usize {
+                let w0 = _mm256_loadu_si256(bp0.add(k4i * 32).cast());
+                let w1 = _mm256_loadu_si256(bp1.add(k4i * 32).cast());
+                for i in 0..$R {
+                    let xv = _mm256_set1_epi32($word_at(i, k4i));
+                    $accum(&mut s0[i], &mut s1[i], xv, w0, w1);
+                }
+            }
+            let (b0, b1) = $bias(cg);
+            for i in 0..$R {
+                let sv = _mm256_set1_ps($scales[($row0 + $r + i) * $kb_cnt + $kb]);
+                let f0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(s0[i], b0));
+                let f1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(s1[i], b1));
+                let d0 = $acc[$r + i].as_mut_ptr().add(cg * 8);
+                let d1 = $acc[$r + i].as_mut_ptr().add((cg + 1) * 8);
+                _mm256_storeu_ps(d0, _mm256_fmadd_ps(f0, sv, _mm256_loadu_ps(d0)));
+                _mm256_storeu_ps(d1, _mm256_fmadd_ps(f1, sv, _mm256_loadu_ps(d1)));
+            }
+        }
+    }};
+}
+
 /// Runs AVX-512 VNNI over one superblock (16 cols per ZMM).
 #[target_feature(enable = "avx512f,avx512vnni,avx2")]
 unsafe fn run_avx512_vnni(
@@ -388,21 +402,11 @@ unsafe fn run_avx512_vnni(
     (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
-    let mut r = 0usize;
     // SAFETY: AVX-512 VNNI + AVX2 enabled by target_feature.
     unsafe {
-        while r + 8 <= rows {
-            avx512_vnni_rows::<8>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-            r += 8;
-        }
-        while r + 4 <= rows {
-            avx512_vnni_rows::<4>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-            r += 4;
-        }
-        while r < rows {
-            avx512_vnni_rows::<1>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-            r += 1;
-        }
+        dispatch_rows!(rows, [8, 4, 1], |r, N| {
+            avx512_vnni_rows::<N>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
+        });
     }
 }
 
@@ -422,37 +426,25 @@ unsafe fn avx_vnni_rows<const R: usize>(
         // SAFETY: `src` holds 128 bytes.
         unsafe { shift_x_u8(src, dst.as_mut_ptr()) };
     }
-    let wp = panel.as_ptr();
     let wsp = w_sum.as_ptr();
-    for cg in (0..16usize).step_by(2) {
-        // SAFETY: AVX2+FMA+AVX-VNNI enabled with valid panel and acc bounds.
-        unsafe {
-            let mut s0 = [_mm256_setzero_si256(); R];
-            let mut s1 = [_mm256_setzero_si256(); R];
-            let bp0 = wp.add(cg * 1024);
-            let bp1 = wp.add((cg + 1) * 1024);
-            for k4i in 0..32usize {
-                let w0 = _mm256_loadu_si256(bp0.add(k4i * 32).cast());
-                let w1 = _mm256_loadu_si256(bp1.add(k4i * 32).cast());
-                for i in 0..R {
-                    let word = x_u8[i].as_ptr().add(k4i * 4).cast::<i32>().read_unaligned();
-                    let xv = _mm256_set1_epi32(word);
-                    s0[i] = _mm256_dpbusd_avx_epi32(s0[i], xv, w0);
-                    s1[i] = _mm256_dpbusd_avx_epi32(s1[i], xv, w1);
-                }
-            }
-            let b0 = _mm256_slli_epi32::<7>(_mm256_loadu_si256(wsp.add(cg * 8).cast()));
-            let b1 = _mm256_slli_epi32::<7>(_mm256_loadu_si256(wsp.add((cg + 1) * 8).cast()));
-            for i in 0..R {
-                let sv = _mm256_set1_ps(scales[(row0 + r + i) * kb_cnt + kb]);
-                let f0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(s0[i], b0));
-                let f1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(s1[i], b1));
-                let d0 = acc[r + i].as_mut_ptr().add(cg * 8);
-                let d1 = acc[r + i].as_mut_ptr().add((cg + 1) * 8);
-                _mm256_storeu_ps(d0, _mm256_fmadd_ps(f0, sv, _mm256_loadu_ps(d0)));
-                _mm256_storeu_ps(d1, _mm256_fmadd_ps(f1, sv, _mm256_loadu_ps(d1)));
-            }
-        }
+    // SAFETY: AVX2+FMA+AVX-VNNI enabled with valid panel and acc bounds.
+    unsafe {
+        avx2_pair_tile!(
+            panel,
+            scales,
+            acc,
+            (kb, kb_cnt, row0, r),
+            R,
+            |i: usize, k4i: usize| x_u8[i].as_ptr().add(k4i * 4).cast::<i32>().read_unaligned(),
+            |s0: &mut __m256i, s1: &mut __m256i, xv, w0, w1| {
+                *s0 = _mm256_dpbusd_avx_epi32(*s0, xv, w0);
+                *s1 = _mm256_dpbusd_avx_epi32(*s1, xv, w1);
+            },
+            |cg: usize| (
+                _mm256_slli_epi32::<7>(_mm256_loadu_si256(wsp.add(cg * 8).cast())),
+                _mm256_slli_epi32::<7>(_mm256_loadu_si256(wsp.add((cg + 1) * 8).cast())),
+            )
+        );
     }
 }
 
@@ -466,20 +458,11 @@ unsafe fn run_avx_vnni(
     (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
-    let mut r = 0usize;
     // SAFETY: AVX2+FMA+AVX-VNNI enabled by target_feature.
     unsafe {
-        while r + 4 <= rows {
-            avx_vnni_rows::<4>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-            r += 4;
-        }
-        while r + 2 <= rows {
-            avx_vnni_rows::<2>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-            r += 2;
-        }
-        if r < rows {
-            avx_vnni_rows::<1>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-        }
+        dispatch_rows!(rows, [4, 2, 1], |r, N| {
+            avx_vnni_rows::<N>(panel, w_sum, xq, scales, (k, kb, kb_cnt, row0, r), acc);
+        });
     }
 }
 
@@ -492,44 +475,28 @@ unsafe fn avx2_rows<const R: usize>(
     (k, kb, kb_cnt, row0, r): (usize, usize, usize, usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
-    let wp = panel.as_ptr();
     let ones16 = _mm256_set1_epi16(1);
+    let zero = _mm256_setzero_si256();
     let xps: [*const i8; R] =
         std::array::from_fn(|i| xq.as_ptr().wrapping_add((row0 + r + i) * k + kb * BLOCK));
-    for cg in (0..16usize).step_by(2) {
-        // SAFETY: AVX2+FMA enabled with valid panel and acc bounds.
-        unsafe {
-            let mut s0 = [_mm256_setzero_si256(); R];
-            let mut s1 = [_mm256_setzero_si256(); R];
-            let bp0 = wp.add(cg * 1024);
-            let bp1 = wp.add((cg + 1) * 1024);
-            for k4i in 0..32usize {
-                let w0 = _mm256_loadu_si256(bp0.add(k4i * 32).cast());
-                let w1 = _mm256_loadu_si256(bp1.add(k4i * 32).cast());
-                for i in 0..R {
-                    let word = xps[i].add(k4i * 4).cast::<i32>().read_unaligned();
-                    let xv = _mm256_set1_epi32(word);
-                    let ax = _mm256_abs_epi8(xv);
-                    let p0 = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(w0, xv));
-                    let p1 = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(w1, xv));
-                    s0[i] = _mm256_add_epi32(s0[i], _mm256_madd_epi16(p0, ones16));
-                    s1[i] = _mm256_add_epi32(s1[i], _mm256_madd_epi16(p1, ones16));
-                }
-            }
-            for i in 0..R {
-                let sv = _mm256_set1_ps(scales[(row0 + r + i) * kb_cnt + kb]);
-                let d0 = acc[r + i].as_mut_ptr().add(cg * 8);
-                let d1 = acc[r + i].as_mut_ptr().add((cg + 1) * 8);
-                _mm256_storeu_ps(
-                    d0,
-                    _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0[i]), sv, _mm256_loadu_ps(d0)),
-                );
-                _mm256_storeu_ps(
-                    d1,
-                    _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1[i]), sv, _mm256_loadu_ps(d1)),
-                );
-            }
-        }
+    // SAFETY: AVX2+FMA enabled with valid panel and acc bounds.
+    unsafe {
+        avx2_pair_tile!(
+            panel,
+            scales,
+            acc,
+            (kb, kb_cnt, row0, r),
+            R,
+            |i: usize, k4i: usize| xps[i].add(k4i * 4).cast::<i32>().read_unaligned(),
+            |s0: &mut __m256i, s1: &mut __m256i, xv, w0, w1| {
+                let ax = _mm256_abs_epi8(xv);
+                let p0 = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(w0, xv));
+                let p1 = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(w1, xv));
+                *s0 = _mm256_add_epi32(*s0, _mm256_madd_epi16(p0, ones16));
+                *s1 = _mm256_add_epi32(*s1, _mm256_madd_epi16(p1, ones16));
+            },
+            |_cg: usize| (zero, zero)
+        );
     }
 }
 
@@ -542,20 +509,11 @@ unsafe fn run_avx2(
     (k, kb, kb_cnt, row0, rows): (usize, usize, usize, usize, usize),
     acc: &mut [[f32; BLOCK]],
 ) {
-    let mut r = 0usize;
     // SAFETY: AVX2+FMA enabled by target_feature.
     unsafe {
-        while r + 4 <= rows {
-            avx2_rows::<4>(panel, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-            r += 4;
-        }
-        while r + 2 <= rows {
-            avx2_rows::<2>(panel, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-            r += 2;
-        }
-        if r < rows {
-            avx2_rows::<1>(panel, xq, scales, (k, kb, kb_cnt, row0, r), acc);
-        }
+        dispatch_rows!(rows, [4, 2, 1], |r, N| {
+            avx2_rows::<N>(panel, xq, scales, (k, kb, kb_cnt, row0, r), acc);
+        });
     }
 }
 
