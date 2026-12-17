@@ -47,9 +47,9 @@ fn tile_cfg(width: usize, exact: bool) -> (usize, usize, usize, usize, bool) {
     } else if dw == 1 {
         (bq, 32, 1, 32, true)
     } else if dw == 2 {
-        (bq, 32, 2, 32, false)
+        (bq, 32, 2, 16, false)
     } else {
-        (bq, 16, 4, 16, false)
+        (bq, 16, 4, 8, false)
     }
 }
 
