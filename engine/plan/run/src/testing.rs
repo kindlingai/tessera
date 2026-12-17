@@ -65,7 +65,6 @@ pub fn loaded(weight: u32, slot: Slot) -> Loaded {
 }
 
 /// An all-reduce of `len` floats over an F32 wire.
-
 pub fn all_reduce(len: usize) -> KernelRef {
     let wire = tessera_mem::DType::F32;
     KernelRef::new(AllReduce {
