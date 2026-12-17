@@ -18,7 +18,8 @@ const GU_TC_THREADS: usize = 64;
 const SORT_THREADS: usize = 256;
 const SORT_SMEM: usize = 2064 * 4;
 const GU_SMEM: usize = WARPS * 216 * 4;
-const DMIX_SMEM: usize = WARPS * 88 * 4;
+const DMIX_COLS: usize = WARPS * 2;
+const DMIX_SMEM: usize = WARPS * 164 * 4;
 const GRP_BM: usize = 4;
 const TC_BM: usize = 16;
 const GRP_SMEM: usize = (WARPS * 216 + 4 * 16 + 16) * 4;
@@ -336,7 +337,7 @@ fn dmix_launches(k: &Pmx4DownMix, step: &Step) -> Vec<Launch> {
         k.first,
         usize::from(k.g_bf16),
     ];
-    let grid = Shape::grid((k.n.div_ceil(WARPS), k.x_rows), THREADS);
+    let grid = Shape::grid((k.n.div_ceil(DMIX_COLS), k.x_rows), THREADS);
     vec![Launch::plain(step, &counts, grid)]
 }
 
@@ -346,7 +347,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     let rows = k.x_rows * k.top_k;
     let w_row = (k.k / 32) * 17;
     Some(Load {
-        threads: k.n.div_ceil(WARPS) * k.x_rows * THREADS,
+        threads: k.n.div_ceil(DMIX_COLS) * k.x_rows * THREADS,
         group: THREADS,
         trips: (k.top_k as f64) * (k.k as f64 / 1024.0).max(0.5),
         trip: mx4_ops(20.0),
