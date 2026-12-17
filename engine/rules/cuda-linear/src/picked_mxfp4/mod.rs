@@ -179,7 +179,7 @@ fn common_defs(
     name = if self.kind == PickKind::Grp { "cuda_picked_mxfp4_grp" } else { "cuda_picked_mxfp4" },
     sizes = [self.rows, self.n, self.k],
     work = self.rows * self.n * self.k,
-    accepts = picked_accepts,
+    accepts = match input { 0 => plain_bf16(form) == Some(self.x_bf16), 1 => form.name() == self.form.name(), 2 => form.name() == "u32", _ => false },
     emits = x_accepts(self.y_bf16, form),
     needs = needs(Backend::Cuda, self.kind.smem(), self.kind.threads()),
     order = Order::PerConfig,
@@ -213,15 +213,6 @@ struct CudaPickedMxfp4 {
     evict: u32,
     min_blocks: Option<u32>,
     form: &'static dyn Stored,
-}
-
-fn picked_accepts(k: &CudaPickedMxfp4, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == k.form.name(),
-        2 => form.name() == "u32",
-        _ => false,
-    }
 }
 
 fn picked_source(k: &CudaPickedMxfp4) -> Source {
@@ -288,7 +279,7 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     name = "cuda_picked_mxfp4_group",
     sizes = [self.rows, self.count, GRP_BM],
     work = self.rows + self.count,
-    accepts = grp_meta_accepts,
+    accepts = input == 0 && form.name() == "u32",
     emits = u32_only,
     needs = needs(Backend::Cuda, SORT_SMEM, SORT_THREADS),
     order = Order::PerConfig,
@@ -304,10 +295,6 @@ struct CudaPickedMxfp4Group {
     rows: usize,
     count: usize,
     first: usize,
-}
-
-fn grp_meta_accepts(_: &CudaPickedMxfp4Group, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && form.name() == "u32"
 }
 
 fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
