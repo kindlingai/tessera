@@ -24,9 +24,9 @@ static __device__ __forceinline__ float pmx4_e8m0(u32 eb) {
 static __device__ __forceinline__ uint4 pmx4_ld4(const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
     u32 d0, d1, d2, d3;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-                 : "l"(p));
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "l"(p));
     return make_uint4(d0, d1, d2, d3);
 #else
     return __ldg(reinterpret_cast<const uint4*>(p));
