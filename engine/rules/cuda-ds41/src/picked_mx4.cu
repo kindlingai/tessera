@@ -420,6 +420,7 @@ static __device__ __forceinline__ void pmx4_emit_tiles(
 // Single-CTA expert grouper for BM=4 tiles.
 extern "C" __global__ __launch_bounds__(PMX4_SORT_THREADS, PMX4_SORT_BLK) void ds41_pmx4_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
+    TESSERA_PDL();
     __shared__ u32 sh[2048];
     __shared__ u32 wc_tot[8], wt_tot[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -460,6 +461,7 @@ extern "C" __global__ __launch_bounds__(PMX4_SORT_THREADS, PMX4_SORT_BLK) void d
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_gu(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* ids, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 repeat, u32 first, float lim) {
+    TESSERA_PDL();
     __shared__ __align__(16) u32 sm_g[PMX4_WARPS][108];
     __shared__ __align__(16) u32 sm_u[PMX4_WARPS][108];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
@@ -485,6 +487,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_grp(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 repeat, u32 max_tiles, float lim) {
+    TESSERA_PDL();
     __shared__ __align__(16) u32 sm_g[PMX4_WARPS][108];
     __shared__ __align__(16) u32 sm_u[PMX4_WARPS][108];
     __shared__ __align__(16) float sm_out[4][16];
@@ -554,6 +557,7 @@ static __device__ __forceinline__ float pmx4_ld_gate(const void* gates, u32 p_id
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_dmix(
     const mma::x_t* x, const u8* w, const u32* ids, const void* gates, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 first, u32 g_bf16) {
+    TESSERA_PDL();
     __shared__ __align__(16) u32 sm_w[PMX4_WARPS][164];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 col0 = (blockIdx.x << 3u) + (warp << 1u);
@@ -672,6 +676,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_dgrp(
     const mma::x_t* x, const u8* w, const void* gates, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 max_tiles, u32 g_bf16) {
+    TESSERA_PDL();
     if (top_k == 0u) {
         u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
 #if defined(Y_BF16)

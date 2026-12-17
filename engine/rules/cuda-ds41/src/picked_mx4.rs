@@ -110,6 +110,7 @@ fn mx4_ops(float: f64) -> Ops {
     load = grp_meta_load,
     load_key = load_key((self.rows, self.count, self.first, self.bm)),
     shared,
+    pdl,
     unproven,
 )]
 struct Pmx4Group {
@@ -158,6 +159,7 @@ fn grp_meta_load(g: &Pmx4Group, _: usize) -> Option<Load> {
         (self.grouped, self.tc, self.rows, self.n, self.k, self.count, self.stride, self.offset),
         (self.repeat, self.first, self.max_tiles, self.x_bf16, self.y_bf16, self.lim, self.mb, self.evict),
     )),
+    pdl,
     unproven,
 )]
 struct Pmx4Gu {
@@ -298,6 +300,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
         (self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.first, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
+    pdl,
     unproven,
 )]
 struct Pmx4DownMix {
@@ -385,6 +388,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
         (self.tc, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.max_tiles, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
+    pdl,
     unproven,
 )]
 struct Pmx4DownGrp {
