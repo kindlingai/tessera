@@ -99,7 +99,6 @@ static __device__ __forceinline__ void geglu_eval_rot(
 }  // namespace
 
 #if GEGLU_FMT == 0
-
 #if GEGLU_MX8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 constexpr bool GEGLU_USE_MX8 = true;
 constexpr u32 GEGLU_TILE = trellis::MX8_TILE;
@@ -108,15 +107,18 @@ constexpr bool GEGLU_USE_MX8 = false;
 constexpr u32 GEGLU_TILE = 512u;
 #endif
 constexpr u32 GEGLU_STRIDE = 8u * GEGLU_TILE;
+#endif
 
-// Fused GeGLU prep writing FP16 or MXFP8 prefill tiles.
+// Fused GeGLU activation and trellis prefill activation prep.
 extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_geglu(
     const u8* gate, const u8* up, const float* suh, float* out, u32 m, u32 k, u32 phase) {
+    const u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
+    const u32 c0 = blockIdx.x, nblk = k >> 7u;
+#if GEGLU_FMT == 0
     (void)phase;
-    u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u;
+    u32 rt = blockIdx.y, r0 = rt << 6u;
     if (r0 >= m) return;
     u32 nr = min(64u, m - r0), active_ti = (nr + 7u) >> 3u;
-    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     __shared__ alignas(16) u32 btab[GEGLU_STRIDE];
     u32 col = (c0 << 7u) + (lane << 2u);
     float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -142,24 +144,21 @@ extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_
         trellis::store_frag<GEGLU_USE_MX8>(btab + ti * GEGLU_TILE, j, lane, r < nr, v);
     }
     prim::block_sync();
-    u32 nblk = k >> 7u, n_v4 = active_ti * (GEGLU_TILE >> 2u);
+    u32 n_v4 = active_ti * (GEGLU_TILE >> 2u);
     uint4* dst = reinterpret_cast<uint4*>(reinterpret_cast<u32*>(out) + (u64(rt) * nblk + c0) * GEGLU_STRIDE);
     const uint4* src = reinterpret_cast<const uint4*>(btab);
     for (u32 i = tid; i < n_v4; i += GEGLU_THREADS) geglu_st4(dst + i, src[i]);
-}
-
-#elif GEGLU_FMT == 1 && GEGLU_SINGLE_NBLK > 0
-
-// Single-pass fused GeGLU prep for token-scale int8 activations.
-extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_geglu(
-    const u8* gate, const u8* up, const float* suh, float* out, u32 m, u32 k, u32 phase) {
+#else
+    const u32 mpad = ((m + 63u) >> 6u) << 6u;
+    float* scales = out + u64(mpad >> 6u) * nblk * 8u * a8::TILE;
+#if GEGLU_FMT == 1 && GEGLU_SINGLE_NBLK > 0
     (void)phase;
+    (void)c0;
     constexpr u32 NB = GEGLU_SINGLE_NBLK;
     constexpr u32 G = (NB % 4u == 0u) ? 4u : ((NB % 2u == 0u) ? 2u : 1u);
     u32 row8 = blockIdx.y, r0 = row8 << 3u;
     if (r0 >= m) return;
-    u32 rt = row8 >> 3u, ti = row8 & 7u, tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
-    u32 r = r0 + j, mpad = ((m + 63u) >> 6u) << 6u;
+    u32 rt = row8 >> 3u, ti = row8 & 7u, r = r0 + j;
     bool live = r < m;
     u64 row_off = u64(r) * k;
     float v[NB][4];
@@ -177,7 +176,6 @@ extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_
     amax = a8::warp_max(amax);
     __shared__ alignas(16) u32 tile[G][a8::TILE];
     u32* base = reinterpret_cast<u32*>(out) + u64(rt) * NB * 8u * a8::TILE + u64(ti) * a8::TILE;
-    float* scales = out + u64(mpad >> 6u) * NB * 8u * a8::TILE;
     if (live && lane == 0u) scales[r] = amax / 127.0f;
     for (u32 cb = 0u; cb < NB; cb += G) {
 #pragma unroll
@@ -190,43 +188,24 @@ extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_
         }
         if (cb + G < NB) prim::block_sync();
     }
-}
-
 #elif GEGLU_FMT == 2
-
-// Fused GeGLU prep for block-scale int8 activations.
-extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_geglu(
-    const u8* gate, const u8* up, const float* suh, float* out, u32 m, u32 k, u32 phase) {
     (void)phase;
-    u32 c0 = blockIdx.x, row8 = blockIdx.y, r0 = row8 << 3u;
+    u32 row8 = blockIdx.y, r0 = row8 << 3u;
     if (r0 >= m) return;
-    u32 rt = row8 >> 3u, ti = row8 & 7u, nblk = k >> 7u;
-    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
-    u32 r = r0 + j, mpad = ((m + 63u) >> 6u) << 6u;
+    u32 rt = row8 >> 3u, ti = row8 & 7u, r = r0 + j;
     __shared__ alignas(16) u32 tile[a8::TILE];
     float v[4] = {};
     if (r < m) geglu_eval_rot(gate, up, suh, u64(r) * k, (c0 << 7u) + (lane << 2u), v);
     float s = a8::store_row(tile, j, lane, v, a8::row_max(v));
-    float* scales = out + u64(mpad >> 6u) * nblk * 8u * a8::TILE;
     if (r < m && lane == 0u) scales[u64(c0) * mpad + r] = s;
     prim::block_sync();
     uint4* dst = reinterpret_cast<uint4*>(
         reinterpret_cast<u32*>(out) + ((u64(rt) * nblk + c0) * 8u + ti) * a8::TILE);
     if (tid < 64u) geglu_st4(dst + tid, reinterpret_cast<const uint4*>(tile)[tid]);
-}
-
 #else
-
-// Two-pass fused GeGLU prep for wide token-scale int8 activations.
-extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_geglu(
-    const u8* gate, const u8* up, const float* suh, float* out, u32 m, u32 k, u32 phase) {
-    u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u;
+    u32 rt = blockIdx.y, r0 = rt << 6u;
     if (r0 >= m) return;
-    u32 nblk = k >> 7u, mpad = ((m + 63u) >> 6u) << 6u;
-    u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     __shared__ alignas(16) u32 tile[8u * a8::TILE];
-    u64 data = u64(mpad >> 6u) * nblk * 8u * a8::TILE;
-    float* scales = out + data;
     float* part = scales + mpad;
     u32 col = (c0 << 7u) + (lane << 2u);
     for (u32 ti = 0u; ti < 8u; ti++) {
@@ -254,8 +233,8 @@ extern "C" __global__ __launch_bounds__(GEGLU_THREADS, GEGLU_BLK) void dtr_prep_
     for (u32 i = tid; i < 512u; i += GEGLU_THREADS) {
         geglu_st4(dst + i, reinterpret_cast<const uint4*>(tile)[i]);
     }
-}
-
 #endif
+#endif
+}
 
 #endif
