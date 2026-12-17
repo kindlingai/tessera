@@ -979,17 +979,18 @@ kernel void tm_reduce(
     device float *out [[buffer(2)]], constant uint &m [[buffer(3)]],
     constant uint &n [[buffer(4)]], constant uint &ks [[buffer(5)]],
     constant uint &turned [[buffer(6)]], device const float *bias [[buffer(7)]],
-    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint nwarps [[simdgroups_per_threadgroup]]) {
     uint ob = tg.x;
     if (ob >= (n >> 7u)) return;
     uint simd = tid >> 5u, lane = tid & 31u, base = (ob << 7u) + (lane << 2u);
     bool turn_out = (turned & 1u) != 0u, scale_out = (turned & 2u) != 0u;
     bool y_bf16 = (turned & 32u) != 0u, bias_bf16 = (turned & 64u) != 0u;
-    uint epi = (turned >> 2u) & 7u;
+    uint epi = (turned >> 2u) & 7u, rpt = (turned >> 8u) ? (turned >> 8u) : 64u;
     float4 sc = scale_out ? *(device const float4 *)(svh + base) : float4(1.0f);
     float4 b4 = (epi & 1u) ? tm_load_x4(bias, base, bias_bf16) : float4(0.0f);
-    uint r0 = tg.y * 64u, r1 = min(m, r0 + 64u);
-    for (uint r = r0 + simd; r < r1; r += 8u) {
+    uint r0 = tg.y * rpt, r1 = min(m, r0 + rpt);
+    for (uint r = r0 + simd; r < r1; r += nwarps) {
         device const float *pb = part + ulong(ob) * ks * m * 128u + ulong(r) * 128u + (lane << 2u);
         float4 sum = float4(0.0f);
         for (uint p = 0u; p < ks; p++) sum += *(device const float4 *)(pb + ulong(p) * m * 128u);

@@ -232,6 +232,7 @@ struct TrellisMetal {
     mid_rows: usize,
     pf32_max_rows: usize,
     pf_tile_goal: usize,
+    pf_split_goal: usize,
     bits: u32,
     book: u32,
     turned_in: bool,
@@ -374,6 +375,7 @@ impl TrellisMetal {
             mid_rows: tune.mid_rows(),
             pf32_max_rows: tune.pf32_max_rows(),
             pf_tile_goal: tune.pf_tile_goal(),
+            pf_split_goal: tune.pf_split_goal(),
             bits: s.bits,
             book: s.book,
             turned_in: s.turn[0].is_some(),
@@ -432,6 +434,7 @@ impl TrellisMetal {
         MetalReduce {
             shape: [self.shape[0], self.shape[1]],
             splits: self.splits,
+            goal: self.pf_split_goal,
             turned: self.turned_out,
             scaled: self.scale_out,
             epi: self.epi,
