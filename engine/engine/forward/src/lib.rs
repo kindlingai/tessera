@@ -15,7 +15,7 @@ mod step_graph_test;
 pub mod variants;
 
 pub use lower::Lower;
-pub use model::Model;
+pub use model::{Model, ModelInput};
 pub use offload::diffusers_offload;
 pub use scorer::DenseScorer;
 use tessera_engine_hooks::{
@@ -78,7 +78,7 @@ fn pad_host(tensor: &Tensor, rows: usize, filled: usize, at: usize) -> Result<Te
     Ok(Tensor::from_bytes(shape, tensor.dtype(), &out))
 }
 
-fn plain_f32(slot: Slot) -> bool {
+pub(crate) fn plain_f32(slot: Slot) -> bool {
     slot.form.dtype() == DType::F32 && slot.form.block() == 1 && slot.form.bytes(1) == 4
 }
 
@@ -109,7 +109,7 @@ fn pad_d2d_tail(
     Ok(())
 }
 
-fn fill_d2d(
+pub(crate) fn fill_d2d(
     runner: &mut dyn Run,
     slot: Slot,
     addr: u64,

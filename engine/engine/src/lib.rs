@@ -54,7 +54,7 @@ pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use tessera_engine_forward::{
-    DenseScorer, Lower, Model, StepInput, StepRunner, diffusers_offload,
+    DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
@@ -110,7 +110,7 @@ pub use tessera_lower::{
     Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form, kept_row_widths,
     knobs, labels, rules,
 };
-pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, trellis};
+pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, rocmfpx, trellis};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;

@@ -15,6 +15,9 @@ mod layout;
 pub mod mxfp8;
 pub mod ops;
 pub mod ple;
+pub mod rocmfpx;
+#[cfg(test)]
+mod rocmfpx_test;
 pub mod screen;
 #[cfg(test)]
 mod screen_test;
