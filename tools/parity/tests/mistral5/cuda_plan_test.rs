@@ -7,6 +7,7 @@ use tessera_models::mistral5::{Config, Moe, stepper};
 
 fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize) {
     let g = stepper::<Moe>(cfg);
+    let _ = tessera_graph::trim(&g, 0).expect("trim mistral5 stepper");
     let platform = Platform::preset("cuda", "sm_121").expect("sm_121 preset");
     let recipe = Recipe {
         pins: Pins::all(BF16_FORM),

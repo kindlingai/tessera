@@ -404,8 +404,11 @@ impl Pass<'_> {
             let mut streams = wide_init(&x, &lead);
             for (l, blk) in w.blocks.iter().enumerate() {
                 streams = self.run_block(l, blk, &streams);
-                let snap = w.readout.read(&streams, &lead);
-                tap((l + 1) as u64, &snap);
+                let at = (l + 1) as u64;
+                if layers.contains(&at) {
+                    let snap = w.readout.read(&streams, &lead);
+                    tap(at, &snap);
+                }
             }
             let out = w.readout.read(&streams, &lead).rms_norm(&w.norm, c.eps);
             tap(c.stack.layers + 1, &out);
