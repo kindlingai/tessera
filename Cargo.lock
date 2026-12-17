@@ -2628,6 +2628,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-composites",
  "tessera-cuda-rocm-trellis",
+ "tessera-cuda-trellis-a8",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
@@ -2700,6 +2701,7 @@ dependencies = [
  "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-rocm-kernels",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -3133,6 +3135,24 @@ dependencies = [
  "tessera-platform",
  "tessera-rules",
  "tessera-sim",
+]
+
+[[package]]
+name = "tessera-intel-attention"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-codegen",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-intel-attention",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-run",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3795,6 +3815,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-hca",
+ "tessera-intel-attention",
  "tessera-intel-linear",
  "tessera-intel-trellis",
  "tessera-interp",

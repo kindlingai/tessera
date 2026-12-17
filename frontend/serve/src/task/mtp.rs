@@ -2,9 +2,8 @@
 
 use super::draft::{
     ADAPTIVE, DraftLinks, SPEC_LEN, auto_batch_adaptive, auto_dflash_adaptive, begin, drive_batch,
-    drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, mode_tokens,
-    open_drafter, open_engine, open_target, own_rows, serve, serve_tuned, serving, spec_len,
-    split_links,
+    drive_tuned, fine_conf, front, impl_spec_batch, impl_spec_run, load_weights, open_drafter,
+    open_engine, open_target, own_rows, serve, serve_tuned, serving, spec_len, split_links,
 };
 use super::generate::{
     VISION_PATH, agree_verdict, check_lowering, config_with_vision, kv_ready_with, ready_ranks,
@@ -12,6 +11,7 @@ use super::generate::{
 };
 use super::tune::{ReloadMode, Served, Tuner, reopen};
 use super::{Entry, Flag, Load, Pick, phase};
+use crate::lower::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::sync::Arc;
@@ -23,10 +23,10 @@ use tessera_engine::note;
 use tessera_engine::progress::Progress;
 use tessera_engine::{
     BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
-    DualSpeculate, Engine, Graph, Knobs, MtpDrafter, MtpSpeculate, Pins, Place, PleConfig, Probe,
-    Recipe, Settings, SpecLen,
+    DualSpeculate, Engine, Graph, Knobs, ModeTokens, MtpDrafter, MtpSpeculate, Pins, Place,
+    PleConfig, Probe, Recipe, Settings, SpecLen,
 };
-use tessera_tasks::tune::{ReloadPlan, only_live_spec, reload_plan, without_spec};
+use tessera_tasks::Generate;
 
 super::entry!(Entry {
     task: "generate",
@@ -86,6 +86,31 @@ crate::scatter! {
         },
         open: |load, settings, cap| super::draft::open_dflash(load, settings, &load.options.model, cap),
     };
+}
+
+/// Collects backtick and tool-call marker tokens for adaptive mode tracking.
+pub(super) fn mode_tokens(generate: &Generate) -> ModeTokens {
+    let tok = &generate.tokenizer;
+    let backticks = tok
+        .matching(|t| t.contains('`'))
+        .into_iter()
+        .map(|id| (id, tok.decode(&[id])))
+        .collect();
+    let ids = |list: &[&str]| {
+        let mut v: Vec<_> = list.iter().filter_map(|s| tok.id(s.trim())).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let (tool_open, tool_close) = match &generate.response {
+        Some(r) => (ids(&r.markers().call_open), ids(&r.markers().call_close)),
+        None => (Vec::new(), Vec::new()),
+    };
+    ModeTokens {
+        backticks,
+        tool_open,
+        tool_close,
+    }
 }
 
 /// The target's built-in drafter. None means native MTP.
@@ -248,8 +273,15 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     let res = (o.slots * (pair.draft_k + 1), drafter.held_bytes(), |p| {
         drafter.peak_bytes(p)
     });
-    let (mut engine, target, recipe) =
-        open_target(load, target_links, pair.target, s, &Knobs::default(), res)?;
+    let (mut engine, target, recipe) = open_target(
+        load,
+        target_links,
+        pair.target,
+        s,
+        &Knobs::default(),
+        res,
+        None,
+    )?;
     let (secs, dev, dk, slots) = (
         b.start.elapsed().as_secs_f64(),
         engine.device(),
@@ -453,7 +485,7 @@ fn serve_mtp(
             let fb = fallback;
             fallback = true;
             let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
-            let mut engine = open_engine(o, None, parts, r, settings)?;
+            let mut engine = open_engine(o, None, parts, r, settings, None)?;
             let dr = if fb {
                 kept.draft_recipe.clone()
             } else if let Some(dr) = explicit_draft {
@@ -605,7 +637,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (v, held) = (o.slots.saturating_mul(depth + 1), drafter.held_bytes());
     let res = (v, held, |pre| drafter.peak_bytes(depth, pre));
     let (mut engine, mut target, recipe) =
-        open_target(load, target_links, target, s, &Knobs::default(), res)?;
+        open_target(load, target_links, target, s, &Knobs::default(), res, None)?;
     let mtp_kv = ready_mtp_kv(o, &settings, &mut engine, &mut drafter, &o.progress)?;
     let secs = b.start.elapsed().as_secs_f64();
     let (dev, lyr, slots) = (engine.device(), layer.layer, o.slots);
@@ -723,6 +755,7 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         &settings,
         &spec_defaults,
         (v, held, peak),
+        None,
     )?;
     let _ = ready_mtp_kv(o, &settings, &mut engine, &mut mtp, &o.progress)?;
     let seconds = b.start.elapsed().as_secs_f64();
