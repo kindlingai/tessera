@@ -286,6 +286,23 @@ impl Model {
         push(&self.g, op, &[q, k, v, bounds])
     }
 
+    fn delta_op(
+        &self,
+        scale: f32,
+        householder: u32,
+        state: Option<&Kept>,
+        tree: bool,
+        args: &[&Tensor],
+    ) -> Tensor {
+        let op = Op::Delta(Delta {
+            scale,
+            state: state.map(|s| s.0),
+            tree,
+            householder,
+        });
+        push(&self.g, op, args)
+    }
+
     /// The gated delta rule, with log decays and write rates.
     pub fn delta(
         &self,
@@ -304,13 +321,7 @@ impl Model {
         [q, k, v]: [&Tensor; 3],
         [decay, rate]: [&Tensor; 2],
     ) -> Tensor {
-        let op = Op::Delta(Delta {
-            scale,
-            state: None,
-            tree: false,
-            householder,
-        });
-        push(&self.g, op, &[q, k, v, decay, rate])
+        self.delta_op(scale, householder, None, false, &[q, k, v, decay, rate])
     }
 
     /// Ragged gated delta rule updating kept state per slot.
@@ -322,7 +333,14 @@ impl Model {
         [decay, rate]: [&Tensor; 2],
         [slots, positions]: [&Tensor; 2],
     ) -> Tensor {
-        self.delta_householder_rows(scale, 1, state, [q, k, v], [decay, rate], [slots, positions])
+        self.delta_householder_rows(
+            scale,
+            1,
+            state,
+            [q, k, v],
+            [decay, rate],
+            [slots, positions],
+        )
     }
 
     /// Ragged multi-Householder gated delta rule updating kept state.
@@ -335,13 +353,13 @@ impl Model {
         [decay, rate]: [&Tensor; 2],
         [slots, positions]: [&Tensor; 2],
     ) -> Tensor {
-        let op = Op::Delta(Delta {
+        self.delta_op(
             scale,
-            state: Some(state.0),
-            tree: false,
             householder,
-        });
-        push(&self.g, op, &[q, k, v, decay, rate, slots, positions])
+            Some(state),
+            false,
+            &[q, k, v, decay, rate, slots, positions],
+        )
     }
 
     /// Tree-topology gated delta rule reading parent row states.
@@ -353,15 +371,11 @@ impl Model {
         [decay, rate]: [&Tensor; 2],
         [slots, positions, parents]: [&Tensor; 3],
     ) -> Tensor {
-        let op = Op::Delta(Delta {
+        self.delta_op(
             scale,
-            state: Some(state.0),
-            tree: true,
-            householder: 1,
-        });
-        push(
-            &self.g,
-            op,
+            1,
+            Some(state),
+            true,
             &[q, k, v, decay, rate, slots, positions, parents],
         )
     }

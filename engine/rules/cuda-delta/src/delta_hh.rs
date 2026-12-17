@@ -1,6 +1,8 @@
 //! Native CUDA multi-Householder Gated DeltaProduct rules.
 
-use crate::kit::{Backend, delta_args, flag_bf16, form_bf16, kernel_file, needs, plan_target};
+use crate::kit::{
+    Backend, accepts_io, delta_args, emits_io, form_bf16, kernel_file, needs, plan_target,
+};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
@@ -9,14 +11,6 @@ use tessera_lower::{
 
 const DEC_MAX_ROWS: usize = 16;
 const HH_SMEM: usize = 256;
-
-tessera_kernel_registry::knob_table! {
-    kernel "cuda_delta_hh";
-    dec_max_rows = DEC_MAX_ROWS, knob 0..=16;
-    one_row = 1, knob 0..=1;
-    wide_rows = 1, knob 0..=65536;
-    wide_peek_rows = 4, knob 0..=65536;
-}
 
 kernel_file! {
     kernel = "delta_hh",
@@ -109,15 +103,11 @@ fn hh_load_key(k: &CudaDeltaHh) -> u64 {
 }
 
 fn hh_accepts(k: &CudaDeltaHh, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0..=4 => form_bf16(form) == Some(flag_bf16(k.io_flags, input as u8)),
-        5 | 6 => !form.narrow(),
-        _ => form.name() == "f32",
-    }
+    accepts_io(k.io_flags, input, form)
 }
 
 fn hh_emits(k: &CudaDeltaHh, form: &dyn Stored) -> bool {
-    form_bf16(form) == Some(flag_bf16(k.io_flags, 5))
+    emits_io(k.io_flags, form)
 }
 
 fn hh_launches(k: &CudaDeltaHh, step: &Step) -> Vec<Launch> {
@@ -151,11 +141,7 @@ fn pick_mode(site: &sites::Delta, dec_max: usize, one_row: usize) -> Option<HhMo
     }
 }
 
-fn propose(
-    tree: &Tree,
-    at: T,
-    port: &'static base::Port,
-) -> Option<Result<Vec<Draft>, String>> {
+fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let site: sites::Delta = tree.site(at)?;
     if site.householder <= 1
         || site.vector_decay
@@ -174,14 +160,11 @@ fn propose(
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
     reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
     let plan = plan_target(tree, site.rows.most());
-    let t = Tune::at(&tree.knobs, plan);
-    let slot_rows = match tree.keeping() {
-        Keeping::Stores => t.wide_rows(),
-        _ => t.wide_peek_rows(),
-    };
     let rows = site.rows.most();
-    let wide = rows > DEC_MAX_ROWS && rows <= site.seqs * slot_rows && site.width.is_multiple_of(16);
-    let mode = match pick_mode(&site, t.dec_max_rows(), t.one_row())? {
+    let [dec_max, one_row, slot_rows] = crate::delta::row_knobs(tree, rows);
+    let wide =
+        rows > DEC_MAX_ROWS && rows <= site.seqs * slot_rows && site.width.is_multiple_of(16);
+    let mode = match pick_mode(&site, dec_max, one_row)? {
         HhMode::Chunk128 if wide => HhMode::Wide128,
         mode => mode,
     };
