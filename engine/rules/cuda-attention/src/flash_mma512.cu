@@ -225,19 +225,7 @@ FM_ENTRY(
             attn_cp_commit();
         }
 
-        const u32 mi = lane >> 3u;
-#pragma unroll
-        for (u32 kk = 0u; kk < FM_BK / 16u; kk++) {
-            const u32 vr = (kk << 4u) + ((mi & 1u) << 3u) + (lane & 7u);
-#pragma unroll
-            for (u32 dp = 0u; dp < FM_DT / 2u; dp++) {
-                u32 vb[4];
-                u32 ch = (dw << 4u) + (dp << 1u) + (mi >> 1u);
-                attn_ldm_x4_ts(vb, vtile + fm_swz(vr, ch));
-                mma::mma_bf16_m16n8k16(o[dp * 2u], pa[kk], vb);
-                mma::mma_bf16_m16n8k16(o[dp * 2u + 1u], pa[kk], vb + 2u);
-            }
-        }
+        attn_flash_pv<FM_BK, FM_DT>(o, pa, vtile, dw << 4u, lane, fm_swz);
 
         if (has_next) {
             attn_cp_wait0();

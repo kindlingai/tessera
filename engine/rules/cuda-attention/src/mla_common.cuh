@@ -684,6 +684,24 @@ static __device__ __forceinline__ void mla_mx8_store_o(
 }
 #endif
 
+template <u32 BK, u32 DT, typename Swz>
+static __device__ __forceinline__ void attn_flash_pv(
+    float o[DT][4], const u32 pa[BK / 16u][4], u32 vtile, u32 ch_base, u32 lane, Swz swz) {
+    const u32 mi = lane >> 3u;
+#pragma unroll
+    for (u32 kk = 0u; kk < BK / 16u; kk++) {
+        const u32 vr = (kk << 4u) + ((mi & 1u) << 3u) + (lane & 7u);
+#pragma unroll
+        for (u32 dp = 0u; dp < DT / 2u; dp++) {
+            u32 vb[4];
+            u32 ch = ch_base + (dp << 1u) + (mi >> 1u);
+            attn_ldm_x4_ts(vb, vtile + swz(vr, ch));
+            mma::mma_bf16_m16n8k16(o[dp * 2u], pa[kk], vb);
+            mma::mma_bf16_m16n8k16(o[dp * 2u + 1u], pa[kk], vb + 2u);
+        }
+    }
+}
+
 template <u32 DT>
 static __device__ __forceinline__ void attn_flash_store(
     mma::y_t* oh, const float o[DT][4], float l0, float l1, u32 r0, u32 r1, u32 queries,
