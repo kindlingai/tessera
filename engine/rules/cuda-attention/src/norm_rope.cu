@@ -97,6 +97,37 @@ static __device__ __forceinline__ void nr_sincos(u32 pos, u32 pair, u32 turned, 
 }
 
 // Vectorized RMS norm and half-split RoPE, multi-head per warp.
+template <bool XB>
+static __device__ __forceinline__ float nr_load_sq4(
+    const nr_x_t* x, u64 base, u32 pairs, u32 p0, float (&x0)[4], float (&x1)[4]) {
+    nr_load4<XB>(x, base + p0, x0);
+    nr_load4<XB>(x, base + pairs + p0, x1);
+    float sq = 0.0f;
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) sq += x0[i] * x0[i] + x1[i] * x1[i];
+    return sq;
+}
+
+template <bool YB>
+static __device__ __forceinline__ void nr_emit4(
+    nr_y_t* out, u64 base, u32 pairs, u32 p0, float inv, const float (&x0)[4], const float (&x1)[4],
+    const float (&w0)[4], const float (&w1)[4], const float (&cs)[4], const float (&sn)[4]) {
+    float o0[4], o1[4];
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        float y0 = x0[i] * inv;
+        float y1 = x1[i] * inv;
+        if constexpr (NR_WEIGHTED != 0) {
+            y0 *= w0[i];
+            y1 *= w1[i];
+        }
+        o0[i] = y0 * cs[i] - y1 * sn[i];
+        o1[i] = y0 * sn[i] + y1 * cs[i];
+    }
+    nr_store4<YB>(out, base + p0, o0);
+    nr_store4<YB>(out, base + pairs + p0, o1);
+}
+
 extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_rope_cuda(
     const nr_x_t* x, const u32* positions, const nr_w_t* weight, nr_y_t* out, u32 npos, u32 heads,
     u32 width, u32 turned, u32 h_per_warp, float eps, float log2_step) {
@@ -135,32 +166,13 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
         float sq = 0.0f;
 #pragma unroll
         for (u32 c = 0u; c < NR_CHUNKS; c++) {
-            u32 p0 = (c << 7u) + (lane << 2u);
-            nr_load4<XB>(x, base + p0, x0[c]);
-            nr_load4<XB>(x, base + pairs + p0, x1[c]);
-#pragma unroll
-            for (u32 i = 0u; i < 4u; i++) {
-                sq += x0[c][i] * x0[c][i] + x1[c][i] * x1[c][i];
-            }
+            sq += nr_load_sq4<XB>(x, base, pairs, (c << 7u) + (lane << 2u), x0[c], x1[c]);
         }
         float inv = rsqrtf(nr_warp_sum(sq) * inv_w + eps);
 #pragma unroll
         for (u32 c = 0u; c < NR_CHUNKS; c++) {
             u32 p0 = (c << 7u) + (lane << 2u);
-            float o0[4], o1[4];
-#pragma unroll
-            for (u32 i = 0u; i < 4u; i++) {
-                float y0 = x0[c][i] * inv;
-                float y1 = x1[c][i] * inv;
-                if constexpr (NR_WEIGHTED != 0) {
-                    y0 *= w0[c][i];
-                    y1 *= w1[c][i];
-                }
-                o0[i] = y0 * cs[c][i] - y1 * sn[c][i];
-                o1[i] = y0 * sn[c][i] + y1 * cs[c][i];
-            }
-            nr_store4<YB>(out, base + p0, o0);
-            nr_store4<YB>(out, base + pairs + p0, o1);
+            nr_emit4<YB>(out, base, pairs, p0, inv, x0[c], x1[c], w0[c], w1[c], cs[c], sn[c]);
         }
     }
 #else
@@ -169,14 +181,11 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
         float sq = 0.0f;
         for (u32 p0 = lane << 2u; p0 < pairs; p0 += 128u) {
             float x0[4], x1[4];
-            nr_load4<XB>(x, base + p0, x0);
-            nr_load4<XB>(x, base + pairs + p0, x1);
-#pragma unroll
-            for (u32 i = 0u; i < 4u; i++) sq += x0[i] * x0[i] + x1[i] * x1[i];
+            sq += nr_load_sq4<XB>(x, base, pairs, p0, x0, x1);
         }
         float inv = rsqrtf(nr_warp_sum(sq) * inv_w + eps);
         for (u32 p0 = lane << 2u; p0 < pairs; p0 += 128u) {
-            float x0[4], x1[4], w0[4], w1[4], o0[4], o1[4];
+            float x0[4], x1[4], w0[4], w1[4], cs[4], sn[4];
             nr_load4<XB>(x, base + p0, x0);
             nr_load4<XB>(x, base + pairs + p0, x1);
             if constexpr (NR_WEIGHTED != 0) {
@@ -185,19 +194,9 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
             }
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
-                float y0 = x0[i] * inv;
-                float y1 = x1[i] * inv;
-                if constexpr (NR_WEIGHTED != 0) {
-                    y0 *= w0[i];
-                    y1 *= w1[i];
-                }
-                float cs, sn;
-                nr_sincos(pos, p0 + i, turned, log2_step, cs, sn);
-                o0[i] = y0 * cs - y1 * sn;
-                o1[i] = y0 * sn + y1 * cs;
+                nr_sincos(pos, p0 + i, turned, log2_step, cs[i], sn[i]);
             }
-            nr_store4<YB>(out, base + p0, o0);
-            nr_store4<YB>(out, base + pairs + p0, o1);
+            nr_emit4<YB>(out, base, pairs, p0, inv, x0, x1, w0, w1, cs, sn);
         }
     }
 #endif
