@@ -892,11 +892,6 @@ impl PleStore {
         self.start_hint_owned(bucket, |_| None);
     }
 
-    /// Prefetches the next prefill chunk on the background worker.
-    pub fn prefetch_next(&mut self, rows: Vec<Row>, filled: usize) {
-        self.prefetch_next_inv(rows, filled, None, None);
-    }
-
     /// Whether any table depends on prior token history (n-gram multipliers).
     pub fn is_stateful(&self) -> bool {
         self.stateful

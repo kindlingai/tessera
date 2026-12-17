@@ -181,9 +181,7 @@ impl crate::Engine {
             });
         let own_min = self.owned.as_ref().map_or(usize::MAX, |&(_, m)| m);
         let allow_split = entry == self.full && !peek;
-        let can_zz = (self.used_attn || ranks::has_owned_causal(&self.owned))
-            && self.zigzag_ratio > 0
-            && !peek;
+        let can_zz = self.can_zigzag() && !peek;
         let zz_ratio = self.zigzag_ratio;
         let page = self.lanes.as_ref().map_or(8, |l| l.page);
         let (base, owned, split, split_owned) =

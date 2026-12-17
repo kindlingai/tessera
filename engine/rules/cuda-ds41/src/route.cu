@@ -238,43 +238,48 @@ TESSERA_FN void ds41_route_wide(
     raw, bias_t, bias_v, mask, out_gates, out_ids, inv_temp, sqrt_up,        \
         sqrt_dn, route_scale, rows, width, k, flags
 
+#define DS41_ROUTE_THREADS 128
+#define DS41_ROUTE_W256_THREADS 256
+#define DS41_ROUTE_W384_THREADS 384
+#define DS41_ROUTE_W512_THREADS 512
+
 // Fused DS4.1 router for width up to 128.
-extern "C" __global__ __launch_bounds__(128) void tessera_ds41_route_128(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_128(DS41_ROUTE_PARAMS) {
     ds41_route_body<4u>(DS41_ROUTE_ARGS);
 }
 
 // Fused DS4.1 router for width up to 256.
-extern "C" __global__ __launch_bounds__(128) void tessera_ds41_route_256(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_256(DS41_ROUTE_PARAMS) {
     ds41_route_body<8u>(DS41_ROUTE_ARGS);
 }
 
 // Fused DS4.1 router for width up to 384.
-extern "C" __global__ __launch_bounds__(128) void tessera_ds41_route_384(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_384(DS41_ROUTE_PARAMS) {
     ds41_route_body<12u>(DS41_ROUTE_ARGS);
 }
 
 // Fused DS4.1 router for width up to 512.
-extern "C" __global__ __launch_bounds__(128) void tessera_ds41_route_512(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_512(DS41_ROUTE_PARAMS) {
     ds41_route_body<16u>(DS41_ROUTE_ARGS);
 }
 
 // Wide single-row DS4.1 router for width up to 128.
-extern "C" __global__ __launch_bounds__(128) void tessera_ds41_route_w128(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_THREADS) void tessera_ds41_route_w128(DS41_ROUTE_PARAMS) {
     ds41_route_wide<4u>(DS41_ROUTE_ARGS);
 }
 
 // Wide single-row DS4.1 router for width up to 256.
-extern "C" __global__ __launch_bounds__(256) void tessera_ds41_route_w256(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_W256_THREADS) void tessera_ds41_route_w256(DS41_ROUTE_PARAMS) {
     ds41_route_wide<8u>(DS41_ROUTE_ARGS);
 }
 
 // Wide single-row DS4.1 router for width up to 384.
-extern "C" __global__ __launch_bounds__(384) void tessera_ds41_route_w384(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_W384_THREADS) void tessera_ds41_route_w384(DS41_ROUTE_PARAMS) {
     ds41_route_wide<12u>(DS41_ROUTE_ARGS);
 }
 
 // Wide single-row DS4.1 router for width up to 512.
-extern "C" __global__ __launch_bounds__(512) void tessera_ds41_route_w512(DS41_ROUTE_PARAMS) {
+extern "C" __global__ __launch_bounds__(DS41_ROUTE_W512_THREADS) void tessera_ds41_route_w512(DS41_ROUTE_PARAMS) {
     ds41_route_wide<16u>(DS41_ROUTE_ARGS);
 }
 

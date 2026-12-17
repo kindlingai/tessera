@@ -60,6 +60,8 @@ mod linux {
     const IORING_OP_READ: u8 = 22;
     const PROT_RW: c_int = 3;
     const MAP_SHARED: c_int = 1;
+    const EINTR: i32 = 4;
+    const EAGAIN: i32 = 11;
     const RING_DEPTH: u32 = 256;
     const PAR_MIN_SPANS: usize = 2048;
     const MAX_WORKERS: usize = 8;
@@ -168,6 +170,7 @@ mod linux {
         sqes_len: usize,
         single_mmap: bool,
         sq_entries: usize,
+        sq_head_off: usize,
         sq_tail_off: usize,
         sq_mask: u32,
         sq_array_off: usize,
@@ -175,9 +178,26 @@ mod linux {
         cq_tail_off: usize,
         cq_mask: u32,
         cq_cqes_off: usize,
+        sq_head_seen: u32,
+        sq_tail: u32,
+        pending: u32,
+        accepted: u32,
         slab: Slab,
         plans: Vec<Plan>,
         results: Vec<i32>,
+    }
+
+    struct DrainGuard<'a>(&'a mut DirectRing);
+
+    impl Drop for DrainGuard<'_> {
+        fn drop(&mut self) {
+            if self.0.pending > 0 {
+                self.0.discard_pending();
+            }
+            if self.0.accepted > 0 {
+                self.0.drain_accepted();
+            }
+        }
     }
 
     impl DirectRing {
@@ -203,8 +223,14 @@ mod linux {
             let fd = fd as c_int;
             let sq_entries = params[0] as usize;
             let cq_entries = params[1] as usize;
+            if !sq_entries.is_power_of_two() || !cq_entries.is_power_of_two() {
+                // SAFETY: Closing freshly created descriptor on invalid ring.
+                unsafe { close(fd) };
+                return None;
+            }
             let single = (params[5] & IORING_FEAT_SINGLE_MMAP) != 0;
-            let (sq_tail_off, sq_mask_off, sq_array_off) = (
+            let (sq_head_off, sq_tail_off, sq_mask_off, sq_array_off) = (
+                params[10] as usize,
                 params[11] as usize,
                 params[12] as usize,
                 params[16] as usize,
@@ -264,6 +290,7 @@ mod linux {
                 sqes_len,
                 single_mmap: single,
                 sq_entries,
+                sq_head_off,
                 sq_tail_off,
                 sq_mask,
                 sq_array_off,
@@ -271,10 +298,116 @@ mod linux {
                 cq_tail_off,
                 cq_mask,
                 cq_cqes_off,
+                sq_head_seen: 0,
+                sq_tail: 0,
+                pending: 0,
+                accepted: 0,
                 slab: Slab::new(),
                 plans: Vec::with_capacity(RING_DEPTH as usize),
                 results: Vec::with_capacity(RING_DEPTH as usize),
             })
+        }
+
+        fn sq_head(&self) -> u32 {
+            // SAFETY: Mapped SQ head stays live while `self` exists.
+            unsafe {
+                (*self.sq_ptr.add(self.sq_head_off).cast::<AtomicU32>()).load(Ordering::Acquire)
+            }
+        }
+
+        fn set_sq_tail(&self, tail: u32) {
+            // SAFETY: Mapped SQ tail stays live while `self` exists.
+            unsafe {
+                (*self.sq_ptr.add(self.sq_tail_off).cast::<AtomicU32>())
+                    .store(tail, Ordering::Release);
+            }
+        }
+
+        fn enter(&self, to_submit: u32, min_complete: u32) -> io::Result<u32> {
+            let flags = if min_complete > 0 {
+                IORING_ENTER_GETEVENTS
+            } else {
+                0
+            };
+            // SAFETY: Valid `io_uring` fd and null sigmask pointer.
+            let ret = unsafe {
+                syscall(
+                    SYS_IO_URING_ENTER,
+                    self.fd as c_uint,
+                    to_submit as c_uint,
+                    min_complete as c_uint,
+                    flags as c_uint,
+                    ptr::null::<c_void>(),
+                    0usize,
+                )
+            };
+            if ret < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(ret as u32)
+            }
+        }
+
+        fn sync_ring(&mut self, reap: Option<bool>) -> (u32, u32) {
+            let head = self.sq_head();
+            let consumed = head.wrapping_sub(self.sq_head_seen);
+            self.sq_head_seen = head;
+            self.accepted += consumed;
+            self.pending = self.pending.saturating_sub(consumed);
+            (consumed, reap.map_or(0, |record| self.reap_cqes(record)))
+        }
+
+        fn reap_cqes(&mut self, record: bool) -> u32 {
+            // SAFETY: CQ ring pointers stay valid while `self` exists.
+            let (cq_head, cq_tail, cqes) = unsafe {
+                (
+                    &*self.cq_ptr.add(self.cq_head_off).cast::<AtomicU32>(),
+                    &*self.cq_ptr.add(self.cq_tail_off).cast::<AtomicU32>(),
+                    self.cq_ptr.add(self.cq_cqes_off).cast::<Cqe>(),
+                )
+            };
+            let mut head = cq_head.load(Ordering::Relaxed);
+            let ct = cq_tail.load(Ordering::Acquire);
+            let mut reaped = 0u32;
+            while head != ct {
+                let ci = (head & self.cq_mask) as usize;
+                // SAFETY: `ci` is masked within `cq_entries`.
+                let cqe = unsafe { *cqes.add(ci) };
+                if record {
+                    let idx = cqe.user_data as usize;
+                    if idx < self.results.len() {
+                        self.results[idx] = cqe.res;
+                    }
+                }
+                head = head.wrapping_add(1);
+                self.accepted = self.accepted.saturating_sub(1);
+                reaped += 1;
+            }
+            if reaped > 0 {
+                cq_head.store(head, Ordering::Release);
+            }
+            reaped
+        }
+
+        fn discard_pending(&mut self) {
+            let _ = self.sync_ring(None);
+            self.sq_tail = self.sq_head_seen;
+            self.set_sq_tail(self.sq_head_seen);
+            self.pending = 0;
+        }
+
+        fn drain_accepted(&mut self) {
+            while self.accepted > 0 {
+                self.reap_cqes(false);
+                if self.accepted == 0 {
+                    break;
+                }
+                if let Err(e) = self.enter(0, self.accepted)
+                    && e.raw_os_error() != Some(EINTR)
+                {
+                    std::thread::yield_now();
+                }
+            }
         }
 
         fn read_chunk(&mut self, chunk: &[SpanIo]) -> io::Result<()> {
@@ -325,22 +458,17 @@ mod linux {
                 ptr::null_mut()
             };
             if queued > 0 {
-                // SAFETY: Kernel-mapped `io_uring` ring pointers are valid.
-                let (sq_tail, cq_head, cq_tail, sq_arr, cqes) = unsafe {
-                    (
-                        &*self.sq_ptr.add(self.sq_tail_off).cast::<AtomicU32>(),
-                        &*self.cq_ptr.add(self.cq_head_off).cast::<AtomicU32>(),
-                        &*self.cq_ptr.add(self.cq_tail_off).cast::<AtomicU32>(),
-                        self.sq_ptr.add(self.sq_array_off).cast::<u32>(),
-                        self.cq_ptr.add(self.cq_cqes_off).cast::<Cqe>(),
-                    )
-                };
-                let mut tail = sq_tail.load(Ordering::Relaxed);
-                for (i, (s, pl)) in chunk.iter().zip(&self.plans).enumerate() {
+                let g = DrainGuard(self);
+                g.0.sq_head_seen = g.0.sq_head();
+                let mut tail = g.0.sq_head_seen;
+                // SAFETY: Mapped SQ array stays live while `self` exists.
+                let sq_arr = unsafe { g.0.sq_ptr.add(g.0.sq_array_off).cast::<u32>() };
+                let (sq_mask, sqes_ptr) = (g.0.sq_mask, g.0.sqes_ptr);
+                for (i, (s, pl)) in chunk.iter().zip(&g.0.plans).enumerate() {
                     if !pl.in_ring {
                         continue;
                     }
-                    let idx = tail & self.sq_mask;
+                    let idx = tail & sq_mask;
                     let (fd, off, addr, len) = if let Some(df) = s.direct {
                         let base = s.at & !(align - 1);
                         let alen = pl.need.next_multiple_of(DIRECT_ALIGN);
@@ -374,50 +502,62 @@ mod linux {
                     };
                     // SAFETY: `idx` is masked to `0..sq_entries`.
                     unsafe {
-                        *self.sqes_ptr.add(idx as usize) = sqe;
+                        *sqes_ptr.add(idx as usize) = sqe;
                         *sq_arr.add(idx as usize) = idx;
                     }
                     tail = tail.wrapping_add(1);
                 }
-                sq_tail.store(tail, Ordering::Release);
-                let mut to_sub = queued as u32;
-                let mut done = 0usize;
-                let mut head = cq_head.load(Ordering::Relaxed);
-                while done < queued {
-                    let need_c = (queued - done) as u32;
-                    // SAFETY: Valid `io_uring` fd and kernel enter arguments.
-                    let ret = unsafe {
-                        syscall(
-                            SYS_IO_URING_ENTER,
-                            self.fd,
-                            to_sub as c_uint,
-                            need_c as c_uint,
-                            IORING_ENTER_GETEVENTS,
-                            ptr::null::<c_void>(),
-                            0usize,
-                        )
-                    };
-                    if ret < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
+                g.0.sq_tail = tail;
+                g.0.pending = queued as u32;
+                let mut eagain_spins = 0u32;
+                let mut first_err: Option<io::Error> = None;
+                while g.0.pending > 0 || g.0.accepted > 0 {
+                    if let Some(err) = first_err {
+                        g.0.discard_pending();
+                        g.0.drain_accepted();
                         return Err(err);
                     }
-                    to_sub = to_sub.saturating_sub(ret as u32);
-                    let ct = cq_tail.load(Ordering::Acquire);
-                    while head != ct {
-                        let ci = (head & self.cq_mask) as usize;
-                        // SAFETY: `ci` is masked within `cq_entries`.
-                        let cqe = unsafe { *cqes.add(ci) };
-                        let idx = cqe.user_data as usize;
-                        if idx < self.results.len() {
-                            self.results[idx] = cqe.res;
-                        }
-                        head = head.wrapping_add(1);
-                        done += 1;
+                    let to_sub = g.0.pending;
+                    if to_sub > 0 {
+                        g.0.set_sq_tail(g.0.sq_tail);
                     }
-                    cq_head.store(head, Ordering::Release);
+                    let need_c = g.0.pending + g.0.accepted;
+                    let res = g.0.enter(to_sub, need_c);
+                    let (consumed, reaped) = g.0.sync_ring(Some(true));
+                    match res {
+                        Ok(submitted) => {
+                            eagain_spins = 0;
+                            if consumed == 0
+                                && submitted == 0
+                                && reaped == 0
+                                && g.0.pending > 0
+                                && g.0.accepted == 0
+                            {
+                                first_err = Some(io::Error::other("io_uring stalled"));
+                            }
+                        }
+                        Err(e) if e.raw_os_error() == Some(EINTR) => {}
+                        Err(e) if e.raw_os_error() == Some(EAGAIN) => {
+                            if g.0.accepted > 0 {
+                                eagain_spins = 0;
+                                if reaped == 0 {
+                                    let _ = g.0.enter(0, 1);
+                                    let _ = g.0.reap_cqes(true);
+                                }
+                            } else if consumed > 0 || reaped > 0 {
+                                eagain_spins = 0;
+                            } else if eagain_spins < 64 {
+                                eagain_spins += 1;
+                                std::thread::yield_now();
+                            } else {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(e) => first_err = Some(e),
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
                 }
             }
             for (i, (s, pl)) in chunk.iter().zip(&self.plans).enumerate() {

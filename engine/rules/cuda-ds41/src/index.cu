@@ -430,13 +430,13 @@ TESSERA_FN void dsi_radix_topk(
             if (lane >= o) wsum += v;
         }
         if (lane == 31u) s_scan[warp] = wsum;
+        u32 rem = s_rem;
         prim::block_sync();
         u32 wb = 0u;
 #pragma unroll
         for (u32 w = 0u; w < 8u; w++) if (w < warp) wb += s_scan[w];
         u32 incl = wb + wsum;
         u32 excl = incl - c;
-        u32 rem = s_rem;
         if (rem == 0u ? (tid == 0u) : (excl < rem && rem <= incl)) {
             s_prefix = pref | ((255u - tid) << shift);
             s_rem = (rem == 0u) ? 0u : (rem - excl);

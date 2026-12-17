@@ -5,8 +5,8 @@ use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::{Op, Order, Select};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree, load_key,
-    plan_target,
+    Arg, Compute, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    load_key, plan_target,
 };
 
 const KERNEL: &str = include_str!("picked_mx4.cu");
@@ -488,6 +488,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     }
     let mb = tune.gu_min_blocks().map(|v| v as u32);
     let tc = tune.gu_tc() != 0
+        && tree.compute_at(at) == Compute::Bf16
         && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
         && gs.n.is_multiple_of(16)
         && gs.k.is_multiple_of(512);
@@ -639,6 +640,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let mb = tune.dmix_min_blocks().map(|v| v as u32);
     let bf16_red_ok = !y_bf16 || tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 90);
     let tc = tune.tc() != 0
+        && tree.compute_at(down) == Compute::Bf16
         && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
         && n.is_multiple_of(64)
         && site.k <= 576;

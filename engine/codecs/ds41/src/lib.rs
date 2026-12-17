@@ -15,7 +15,6 @@ const PATCH_DIM: usize = 3 * PATCH * PATCH;
 const DEFAULT_MAX_TOKENS: usize = 1024;
 const DEFAULT_MIN_PIXELS: usize = 295_936;
 const PAD_GREY: u8 = 127;
-const IMAGE_MARK: &str = "<\u{ff5c}deepseek_image\u{ff5c}>";
 
 /// Planned pixel canvas and aligner token grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,7 +288,8 @@ impl VisionCodec for Ds41 {
     }
 
     fn image_marks(&self) -> Option<(&'static str, &'static str)> {
-        Some((IMAGE_MARK, IMAGE_MARK))
+        let mark = "<\u{ff5c}deepseek_image\u{ff5c}>";
+        Some((mark, mark))
     }
 
     fn prepend_visual(&self) -> bool {

@@ -330,6 +330,7 @@ TESSERA_FN void dsi_score_mx8(
     u32 l_row7 = lane & 7u;
     u32 passes = sm.same_slot ? 1u : nr;
     for (u32 pass = 0u; pass < passes; pass++) {
+        if (pass > 0u) prim::block_sync();
         if (tid == 0u) {
             u32 s_use = sm.my_slot[pass];
             if (sm.same_slot) {
@@ -397,7 +398,6 @@ TESSERA_FN void dsi_score_mx8(
             if (has_next) prim::block_sync();
             st = nst;
         }
-        if (pass + 1u < passes) prim::block_sync();
     }
 }
 

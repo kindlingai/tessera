@@ -516,6 +516,12 @@ impl Engine {
         self.yoco_tail
     }
 
+    /// Whether causal block-zigzag row reordering is allowed.
+    pub(crate) fn can_zigzag(&self) -> bool {
+        let attn = self.used_attn || ranks::has_owned_causal(&self.owned);
+        (!self.stateful && self.used_attn) || (self.zigzag_ratio > 1 && attn)
+    }
+
     /// Runs resident steps through `grid` from now on.
     pub fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {
         Ok(self.runner.persist(grid)?)
@@ -768,9 +774,7 @@ impl Engine {
             &mut sizes,
         );
         let is = |v: &ranks::Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(graph, g));
-        let can_zz =
-            (self.used_attn || ranks::has_owned_causal(&self.owned)) && self.zigzag_ratio > 0;
-        let chunks = match (!can_zz || peek, is(&self.split_owned)) {
+        let chunks = match (!self.can_zigzag() || peek, is(&self.split_owned)) {
             (true, _) => 0,
             (false, true) => 2,
             (false, false) => usize::from(is(&self.owned)),

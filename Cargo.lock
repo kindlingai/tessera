@@ -2653,7 +2653,6 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
- "tessera-kernel-registry",
  "tessera-kernels",
  "tessera-lower",
  "tessera-rule-cases",
