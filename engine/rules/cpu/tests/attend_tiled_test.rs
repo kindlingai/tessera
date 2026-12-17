@@ -1,6 +1,6 @@
 //! Parity tests for GEMM-tiled CPU FlashAttention.
 
-extern crate tessera_cpu as _;
+use tessera_cpu as _;
 
 use tessera_graph::{
     Dim,
