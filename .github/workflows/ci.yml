@@ -422,7 +422,7 @@ jobs:
 
   similarity:
     # Near-copies of code (stickler simcheck) on PRs with code, lint.toml, or
-    # allow.toml changes. Cache warming on main runs in simcheck-warm.yml.
+    # allow.toml changes. simcheck-warm.yml fills the embedding cache in R2.
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.similarity == 'true'
     # The org's build-pool runners for this org's branches (medium tier: peaks at
@@ -438,6 +438,8 @@ jobs:
         with:
           include: simcheck
           artifact-name: checks-simcheck
+          # Public read-only R2 endpoint (hardcoded so fork PRs work when vars.* are withheld).
+          simcheck-cache-url: https://sccache-ci.kindlingai.dev/tessera-sccache-ci/simcheck/simck003
 
   platforms:
     # The platform table and planned kernels against nvcc, cuobjdump, and
