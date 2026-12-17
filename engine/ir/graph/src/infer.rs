@@ -1,7 +1,6 @@
 //! Per-op typing rules: shapes, dtypes and placements.
 
 mod attend;
-mod delta;
 mod rows;
 
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
@@ -11,7 +10,6 @@ use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use attend::{
     attend, cache_comp, dual_attend, hca, heads_fit, pool_kv, sparse_index, ssm, ssm_rows,
 };
-use delta::{delta, delta_rows};
 pub(crate) use rows::keeps_zero;
 use rows::{max_axis, mean, mix, row, shift};
 
@@ -164,19 +162,16 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             need(d.householder >= 1, ErrorKind::Value, || {
                 format!("delta householder is {}", d.householder)
             })?;
-            need(!d.tree || d.state.is_some(), ErrorKind::Value, || {
-                "tree delta requires kept state".into()
-            })?;
-            need(!d.tree || d.householder == 1, ErrorKind::Value, || {
-                "tree delta requires householder 1".into()
-            })?;
-            match d.state {
-                Some(i) => {
-                    let kept = g.kept.get(i as usize).ok_or_else(missing)?;
-                    delta_rows(&g.dims, kept, d.tree, d.householder, args)
-                }
-                None => delta(&g.dims, d.householder, args),
-            }
+            need(
+                !d.tree || (d.state.is_some() && d.householder == 1),
+                ErrorKind::Value,
+                || "tree delta requires kept state and householder 1".into(),
+            )?;
+            let kept = match d.state {
+                Some(i) => Some(g.kept.get(i as usize).ok_or_else(missing)?),
+                None => None,
+            };
+            delta(&g.dims, kept, d.tree, d.householder, args)
         }
         Op::Ssm(s) => match s.state {
             Some(i) => {
@@ -899,4 +894,82 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         dtype: DType::U32,
         placement: Placement::Replicated,
     })
+}
+
+/// Delta rule typing for both full-sequence and ragged kept-state forms.
+fn delta(
+    dims: &[Dim],
+    kept: Option<&TensorType>,
+    tree: bool,
+    hh: u32,
+    a: &[&TensorType],
+) -> Result<TensorType, TypeError> {
+    let (q, k, v, ex) = (a[0], a[1], a[2], usize::from(hh > 1));
+    let lead = if kept.is_some() { 2 } else { 3 };
+    let (qs, ks, vs) = (&q.shape.0, &k.shape.0, &v.shape.0);
+    let h = DimExpr::Const(hh as u64);
+    let fits = q.rank() == lead + 1
+        && k.rank() == lead + 1 + ex
+        && v.rank() == lead + 1 + ex
+        && same_shape(dims, &front(&q.shape, lead), &front(&k.shape, lead))?
+        && same(dims, &ks[lead + ex], &qs[lead])?
+        && same_shape(dims, &front(&q.shape, lead - 1), &front(&v.shape, lead - 1))?
+        && (hh == 1 || (same(dims, &ks[lead], &h)? && same(dims, &vs[lead], &h)?));
+    need(fits, ErrorKind::Shape, || {
+        format!("delta(hh={hh}): {}, {}, {}", q.shape, k.shape, v.shape)
+    })?;
+    let mut out = v.clone();
+    out.shape.0.truncate(lead);
+    out.shape.0.push(vs[lead + ex].clone());
+    if let Some(st) = kept {
+        let ss = &st.shape.0;
+        let ok = st.rank() == 4
+            && same(dims, &ss[1], &out.shape.0[1])?
+            && same(dims, &ss[2], &qs[2])?
+            && same(dims, &ss[3], &out.shape.0[2])?;
+        need(ok, ErrorKind::Shape, || format!("delta state {}", st.shape))?;
+        groups(dims, &out.shape.0[1], &qs[1], "value", "key")?;
+        let dt_ok = q.dtype.is_float()
+            && q.dtype == k.dtype
+            && k.dtype == v.dtype
+            && st.dtype == DType::F32;
+        need(dt_ok, ErrorKind::DType, || {
+            "ragged delta float/f32 state".into()
+        })?;
+        let p = [v.placement, q.placement, k.placement, st.placement];
+        let sp = matches!(v.placement, Placement::Split { axis: 1, groups } if p == [Placement::Split { axis: 1, groups }; 4]);
+        let pl_ok = p == [Placement::Replicated; 4] || sp;
+        need(pl_ok, ErrorKind::Placement, || {
+            format!("delta placement {p:?}")
+        })?;
+        row_ids(dims, &out.shape, a[5], a[6])?;
+        if tree {
+            let t_ok = matches!(q.dtype, DType::F32 | DType::Bf16);
+            need(t_ok, ErrorKind::DType, || {
+                format!("tree delta {:?}", q.dtype)
+            })?;
+            tree_ids(dims, &out.shape, "delta", [a[5], a[6], a[7]])?;
+            let k_ok = dim_max(dims, &qs[2]).is_some_and(|n| n <= 128);
+            need(k_ok, ErrorKind::Value, || format!("tree key dim {}", qs[2]))?;
+        }
+    } else {
+        heads_fit(dims, [v, q, k], 2, 2, false)?;
+    }
+    let (base, decay, rate) = (front(&v.shape, lead), a[3], a[4]);
+    let mut vec_decay = base.0.clone();
+    vec_decay.push(qs[lead].clone());
+    let d_ok = same_shape(dims, &decay.shape, &base)?
+        || (hh == 1 && same_shape(dims, &decay.shape, &Shape(vec_decay))?);
+    need(d_ok, ErrorKind::Shape, || {
+        format!("decay {} vs {}", decay.shape, v.shape)
+    })?;
+    side("gates", decay, v.dtype, v.placement)?;
+    let want = front(&v.shape, lead + ex);
+    need(
+        same_shape(dims, &rate.shape, &want)?,
+        ErrorKind::Shape,
+        || format!("gates {} vs {}", rate.shape, v.shape),
+    )?;
+    side("gates", rate, v.dtype, v.placement)?;
+    Ok(out)
 }
