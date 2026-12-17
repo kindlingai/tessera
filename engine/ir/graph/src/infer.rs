@@ -1,6 +1,7 @@
 //! Per-op typing rules: shapes, dtypes and placements.
 
 mod attend;
+mod delta;
 mod rows;
 
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
@@ -10,6 +11,7 @@ use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use attend::{
     attend, cache_comp, dual_attend, hca, heads_fit, pool_kv, sparse_index, ssm, ssm_rows,
 };
+use delta::{delta, delta_rows};
 pub(crate) use rows::keeps_zero;
 use rows::{max_axis, mean, mix, row, shift};
 
@@ -159,15 +161,21 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
         }
         Op::Delta(d) => {
             finite(d.scale, "delta rule scale")?;
+            need(d.householder >= 1, ErrorKind::Value, || {
+                format!("delta householder is {}", d.householder)
+            })?;
             need(!d.tree || d.state.is_some(), ErrorKind::Value, || {
                 "tree delta requires kept state".into()
+            })?;
+            need(!d.tree || d.householder == 1, ErrorKind::Value, || {
+                "tree delta requires householder 1".into()
             })?;
             match d.state {
                 Some(i) => {
                     let kept = g.kept.get(i as usize).ok_or_else(missing)?;
-                    delta_rows(&g.dims, kept, d.tree, args)
+                    delta_rows(&g.dims, kept, d.tree, d.householder, args)
                 }
-                None => delta(&g.dims, args),
+                None => delta(&g.dims, d.householder, args),
             }
         }
         Op::Ssm(s) => match s.state {
@@ -512,78 +520,6 @@ fn conv_types(x: &TensorType, w: &TensorType) -> Result<(), TypeError> {
     })
 }
 
-/// Value heads group over the query and key heads.
-fn delta(dims: &[Dim], a: &[&TensorType]) -> Result<TensorType, TypeError> {
-    let (q, k, v) = (a[0], a[1], a[2]);
-    let fits = [q, k, v].iter().all(|t| t.rank() == 4)
-        && same_shape(dims, &q.shape, &k.shape)?
-        && same_shape(dims, &front(&q.shape, 2), &front(&v.shape, 2))?;
-    need(fits, ErrorKind::Shape, || {
-        format!(
-            "the delta rule takes [Seqs, Context, Heads, HeadDim] rows, got {}, {} and {}",
-            q.shape, k.shape, v.shape
-        )
-    })?;
-    heads_fit(dims, [v, q, k], 2, 2, false)?;
-    delta_gates(dims, q, v, &a[3..5], 3)?;
-    Ok(v.clone())
-}
-
-/// Ragged delta rule with kept per-slot state.
-fn delta_rows(
-    dims: &[Dim],
-    kept: &TensorType,
-    tree: bool,
-    a: &[&TensorType],
-) -> Result<TensorType, TypeError> {
-    let (q, k, v) = (a[0], a[1], a[2]);
-    let fits = [q, k, v].iter().all(|t| t.rank() == 3)
-        && kept.rank() == 4
-        && same_shape(dims, &q.shape, &k.shape)?
-        && same(dims, &q.shape.0[0], &v.shape.0[0])?
-        && same(dims, &kept.shape.0[1], &v.shape.0[1])?
-        && same(dims, &kept.shape.0[2], &q.shape.0[2])?
-        && same(dims, &kept.shape.0[3], &v.shape.0[2])?;
-    need(fits, ErrorKind::Shape, || {
-        format!(
-            "ragged delta takes [Rows, Heads, Dim] and state [Seqs, Heads, Dk, Dv], got {}, {}, {}, {}",
-            q.shape, k.shape, v.shape, kept.shape
-        )
-    })?;
-    groups(dims, &v.shape.0[1], &q.shape.0[1], "value", "key")?;
-    need(
-        q.dtype.is_float() && q.dtype == k.dtype && k.dtype == v.dtype && kept.dtype == DType::F32,
-        ErrorKind::DType,
-        || "ragged delta needs matching floats and f32 state".into(),
-    )?;
-    let p = [v.placement, q.placement, k.placement, kept.placement];
-    let split = matches!(
-        v.placement,
-        Placement::Split { axis: 1, groups } if p == [Placement::Split { axis: 1, groups }; 4]
-    );
-    need(
-        p == [Placement::Replicated; 4] || split,
-        ErrorKind::Placement,
-        || format!("ragged delta needs whole or head-split tensors, got {p:?}"),
-    )?;
-    delta_gates(dims, q, v, &a[3..5], 2)?;
-    row_ids(dims, &v.shape, a[5], a[6])?;
-    if tree {
-        need(
-            matches!(q.dtype, DType::F32 | DType::Bf16),
-            ErrorKind::DType,
-            || format!("tree delta requires f32 or bf16, got {:?}", q.dtype),
-        )?;
-        tree_ids(dims, &v.shape, "delta", [a[5], a[6], a[7]])?;
-        need(
-            dim_max(dims, &q.shape.0[2]).is_some_and(|n| n <= 128),
-            ErrorKind::Value,
-            || format!("tree delta key dim {} exceeds 128", q.shape.0[2]),
-        )?;
-    }
-    Ok(v.clone())
-}
-
 /// Block-compressed sparse attention indexer.
 fn qsa(g: &Graph, op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeError> {
     let dims = &g.dims;
@@ -729,34 +665,6 @@ fn qsa(g: &Graph, op: &Qsa, a: &[&TensorType]) -> Result<TensorType, TypeError> 
         dtype: DType::U32,
         placement: Placement::Replicated,
     })
-}
-
-fn delta_gates(
-    dims: &[Dim],
-    q: &TensorType,
-    v: &TensorType,
-    gates: &[&TensorType],
-    lead: usize,
-) -> Result<(), TypeError> {
-    let base = front(&v.shape, lead);
-    let (decay, rate) = (gates[0], gates[1]);
-    let mut vec_decay = base.0.clone();
-    vec_decay.push(q.shape.0[lead].clone());
-    let decay_fits = same_shape(dims, &decay.shape, &base)?
-        || same_shape(dims, &decay.shape, &Shape(vec_decay))?;
-    need(decay_fits, ErrorKind::Shape, || {
-        format!(
-            "decay {} does not match values {} or key dim {}",
-            decay.shape, v.shape, q.shape.0[lead]
-        )
-    })?;
-    side("gates", decay, v.dtype, v.placement)?;
-    let rate_fits = same_shape(dims, &rate.shape, &base)?;
-    need(rate_fits, ErrorKind::Shape, || {
-        format!("gates {} do not match values {}", rate.shape, v.shape)
-    })?;
-    side("gates", rate, v.dtype, v.placement)?;
-    Ok(())
 }
 
 /// One integer key list per query, over `lead` axes.

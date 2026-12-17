@@ -228,7 +228,12 @@ fn check_site(
     site: sites::Delta,
     allow_bf16: bool,
 ) -> Option<(sites::Delta, Vec<Read>, u8)> {
-    if site.vector_decay || site.width == 0 || !site.width.is_multiple_of(8) || site.kv_heads == 0 {
+    if site.householder != 1
+        || site.vector_decay
+        || site.width == 0
+        || !site.width.is_multiple_of(8)
+        || site.kv_heads == 0
+    {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;

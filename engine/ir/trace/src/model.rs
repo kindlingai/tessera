@@ -293,10 +293,22 @@ impl Model {
         [q, k, v]: [&Tensor; 3],
         [decay, rate]: [&Tensor; 2],
     ) -> Tensor {
+        self.delta_householder(scale, 1, [q, k, v], [decay, rate])
+    }
+
+    /// Multi-Householder gated delta rule over full sequences.
+    pub fn delta_householder(
+        &self,
+        scale: f32,
+        householder: u32,
+        [q, k, v]: [&Tensor; 3],
+        [decay, rate]: [&Tensor; 2],
+    ) -> Tensor {
         let op = Op::Delta(Delta {
             scale,
             state: None,
             tree: false,
+            householder,
         });
         push(&self.g, op, &[q, k, v, decay, rate])
     }
@@ -310,10 +322,24 @@ impl Model {
         [decay, rate]: [&Tensor; 2],
         [slots, positions]: [&Tensor; 2],
     ) -> Tensor {
+        self.delta_householder_rows(scale, 1, state, [q, k, v], [decay, rate], [slots, positions])
+    }
+
+    /// Ragged multi-Householder gated delta rule updating kept state.
+    pub fn delta_householder_rows(
+        &self,
+        scale: f32,
+        householder: u32,
+        state: &Kept,
+        [q, k, v]: [&Tensor; 3],
+        [decay, rate]: [&Tensor; 2],
+        [slots, positions]: [&Tensor; 2],
+    ) -> Tensor {
         let op = Op::Delta(Delta {
             scale,
             state: Some(state.0),
             tree: false,
+            householder,
         });
         push(&self.g, op, &[q, k, v, decay, rate, slots, positions])
     }
@@ -331,6 +357,7 @@ impl Model {
             scale,
             state: Some(state.0),
             tree: true,
+            householder: 1,
         });
         push(
             &self.g,

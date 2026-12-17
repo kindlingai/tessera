@@ -19,6 +19,7 @@ pub(crate) fn ssm_to_delta(s: sites::Ssm) -> sites::Delta {
         key_width: s.state_dim,
         width: s.head_dim,
         vector_decay: false,
+        householder: 1,
     }
 }
 
