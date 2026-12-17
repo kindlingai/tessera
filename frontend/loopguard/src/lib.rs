@@ -396,12 +396,8 @@ impl Detector {
     }
 
     /// Thinking tokens seen so far.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.toks.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.toks.is_empty()
     }
 
     /// Whether the prompt's windows were hashed.
