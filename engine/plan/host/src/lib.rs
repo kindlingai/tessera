@@ -1,6 +1,7 @@
 //! Runs kernel bodies on the host, each group in lockstep.
 
 pub mod attend;
+pub mod attend_tiled;
 pub mod conv;
 pub mod exec;
 pub mod hadamard;
