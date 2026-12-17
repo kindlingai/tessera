@@ -11,7 +11,7 @@ use super::generate::{
     resolve_kv, warm_spec_cap,
 };
 use super::tune::{ReloadMode, Served, Tuner, reopen};
-use super::{Entry, Flag, Load, Pick, phase};
+use super::{Flag, Load, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::sync::Arc;
@@ -28,9 +28,7 @@ use tessera_engine::{
 };
 use tessera_tasks::tune::{ReloadPlan, only_live_spec, reload_plan, without_spec};
 
-super::entry!(Entry {
-    task: "generate",
-    pick: Pick::Given(&["--mtp"]),
+super::serve_entry!("generate" given ["--mtp"] {
     flags: &[
         Flag {
             name: "--mtp",
@@ -627,9 +625,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     serve_mtp(load, s, (engine, drafter), served, (depth, max_mtp), kept)
 }
 
-super::entry!(Entry {
-    task: "generate",
-    pick: Pick::Given(&["--draft", "--mtp"]),
+super::serve_entry!("generate" given ["--draft", "--mtp"] {
     flags: &[],
     open: open_dual,
 });
