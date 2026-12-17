@@ -312,6 +312,27 @@ struct RfSplitSmem<D, BK, DW_CNT, true> {
     TESSERA_FN float (&scores())[2u][DW_CNT][BK / 16u][16u][16u] { return kv.sc; }
 };
 
+template <u32 BQ, u32 BK, u32 D, u32 NT_K, u32 KS_CNT, bool NO_UNROLL>
+TESSERA_FN void rf_qk_mma(rf_f32x8 (&acc)[NT_K], const u16 (&s_q)[BQ][D], const u16 (&s_k)[BK][D],
+                          u32 q_local, u32 col16, u32 ks0, u32 lane) {
+    rf_zero<NT_K>(acc);
+    auto step = [&](u32 ks) {
+        u32 k_slice = ks0 + ks;
+        rf_bf16 qf = rf_frag<BQ, D>(s_q, q_local, k_slice, lane);
+#pragma unroll
+        for (u32 nt = 0u; nt < NT_K; nt++) {
+            rf_bf16 kf = rf_frag<BK, D>(s_k, nt * 16u + col16, k_slice, lane);
+            acc[nt] = prim::mma_bf16(acc[nt], kf, qf);
+        }
+    };
+    if constexpr (NO_UNROLL) {
+#pragma clang loop unroll(disable)
+        for (u32 ks = 0u; ks < KS_CNT; ks++) step(ks);
+    } else {
+        for (u32 ks = 0u; ks < KS_CNT; ks++) step(ks);
+    }
+}
+
 }  // namespace
 
 #if RFLASH_D == 512
@@ -346,15 +367,8 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
         prim::lds_barrier();
 
         rf_f32x8 sc[NT_K];
-        rf_zero<NT_K>(sc);
-        for (u32 ks = 0u; ks < D / 16u; ks++) {
-            rf_bf16 qf = rf_frag<BQ, D>(sm.s_q, st.q_local, ks, lane);
-#pragma unroll
-            for (u32 nt = 0u; nt < NT_K; nt++) {
-                rf_bf16 kf = rf_frag<BK, D>(sm.s_k, nt * 16u + col16, ks, lane);
-                sc[nt] = prim::mma_bf16(sc[nt], kf, qf);
-            }
-        }
+        rf_qk_mma<BQ, BK, D, NT_K, D / 16u, false>(sc, sm.s_q, sm.s_k, st.q_local, col16, 0u,
+                                                   lane);
         const bool masked = (k0 < ctx.solid_lo) || (k0 + BK > ctx.solid_hi) || !st.active;
         float rm = RF_FLOOR;
 #pragma unroll
@@ -406,17 +420,8 @@ extern "C" __global__ RFLASH_BOUNDS(RFLASH_THREADS) void tessera_rocm_flash_mma(
         prim::lds_barrier();
 
         rf_f32x8 part[NT_K];
-        rf_zero<NT_K>(part);
-#pragma clang loop unroll(disable)
-        for (u32 ks = 0u; ks < 8u; ks++) {
-            u32 k_slice = dw * 8u + ks;
-            rf_bf16 qf = rf_frag<BQ, D>(sm.s_q, st.q_local, k_slice, lane);
-#pragma unroll
-            for (u32 nt = 0u; nt < NT_K; nt++) {
-                rf_bf16 kf = rf_frag<BK, D>(sm.kv.s_k, nt * 16u + col16, k_slice, lane);
-                part[nt] = prim::mma_bf16(part[nt], kf, qf);
-            }
-        }
+        rf_qk_mma<BQ, BK, D, NT_K, 8u, true>(part, sm.s_q, sm.kv.s_k, st.q_local, col16, dw * 8u,
+                                             lane);
         if constexpr (UNION_SC) prim::lds_barrier();
 #pragma unroll
         for (u32 nt = 0u; nt < NT_K; nt++) {
