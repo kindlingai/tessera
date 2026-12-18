@@ -239,7 +239,9 @@ impl Rtc {
         }
         let opts: Vec<*const c_char> = c_opts.iter().map(|o| o.as_ptr()).collect();
         let code = {
-            let _one = self.serial.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let _one = self
+                .serial
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             unsafe { (lib.compile)(program, opts.len() as c_int, opts.as_ptr()) }
         };
         if code != SUCCESS {
