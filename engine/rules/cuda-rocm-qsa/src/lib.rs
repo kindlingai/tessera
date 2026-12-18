@@ -1,5 +1,4 @@
-//! QSA block key, tiled score and top-k rules, and ROCm Gated
-//! DeltaNet scan rules.
+//! QSA top-k rules and ROCm Gated DeltaNet scan rules.
 
 mod conv;
 mod delta;
