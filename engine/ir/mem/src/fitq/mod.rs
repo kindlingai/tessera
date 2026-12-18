@@ -611,10 +611,24 @@ impl Form for FitqMix {
             ));
         }
         if outer == meta.experts && whole == meta.n && inner == meta.k {
-            return slice_mix_axis(meta, bytes, MixMeta { n: count, ..meta }, first, count, true);
+            return slice_mix_axis(
+                meta,
+                bytes,
+                MixMeta { n: count, ..meta },
+                first,
+                count,
+                true,
+            );
         }
         if outer == meta.experts * meta.n && whole == meta.k && inner == 1 {
-            return slice_mix_axis(meta, bytes, MixMeta { k: count, ..meta }, first, count, false);
+            return slice_mix_axis(
+                meta,
+                bytes,
+                MixMeta { k: count, ..meta },
+                first,
+                count,
+                false,
+            );
         }
         None
     }
