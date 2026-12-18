@@ -11,13 +11,10 @@ tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernel-registry = { workspace = true }
-tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
-tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
-tessera-rule-cases = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }
