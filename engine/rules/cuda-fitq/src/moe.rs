@@ -1,18 +1,19 @@
 //! MoE picked CUDA FITQ 1.0 matmul lowering rule for `fitq_mix`.
 
-use crate::{DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, pick_ob, plain_bf16, prep_f32_len, prep_smem};
+use crate::{
+    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, PREP_THREADS, gemm_load_est, pick_ob,
+    plain_bf16, prep_f32_len, prep_load_est, prep_smem,
+};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Tree, load_key,
 };
 
 const SRC: &str = include_str!("fitq_moe.cu");
-const PREP_THREADS: usize = 256;
-const GEMM_THREADS: usize = 128;
 
 tessera_device::device_module!(
     moe_text,
@@ -64,16 +65,7 @@ fn moe_prep_launches(k: &FitqMoePrep, step: &Step) -> Vec<Launch> {
 }
 
 fn moe_prep_load(k: &FitqMoePrep, _: usize) -> Option<Load> {
-    let x_w = if (k.flags & FLAG_X_BF16) != 0 { 2 } else { 4 };
-    Some(Load {
-        threads: k.rows * PREP_THREADS,
-        group: PREP_THREADS,
-        trips: k.k.div_ceil(PREP_THREADS).max(1) as f64,
-        reads: vec![(k.rows * k.k * x_w) as f64],
-        written: (prep_f32_len(k.rows, k.k) * 4) as f64,
-        group_bytes: prep_smem(k.k) as f64,
-        ..Load::default()
-    })
+    prep_load_est(k.rows, k.k, k.flags)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -123,23 +115,14 @@ fn moe_gemm_launches(k: &FitqMoeGemm, step: &Step) -> Vec<Launch> {
 
 fn moe_gemm_load(k: &FitqMoeGemm, _: usize) -> Option<Load> {
     let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
-    let blocks = (k.n / k.ob) * k.rows;
-    Some(Load {
-        threads: blocks * GEMM_THREADS,
-        group: GEMM_THREADS,
-        trips: (k.k / 16) as f64,
-        trip: Ops {
-            int: 4.0,
-            loads: 2.0,
-            width: 16.0,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        reads: vec![(k.rows * k.n * k.k / 2) as f64, (k.rows * k.k) as f64],
-        written: (k.rows * k.n * y_w) as f64,
-        group_bytes: (k.ob * 4) as f64,
-        ..Load::default()
-    })
+    gemm_load_est(
+        (k.n / k.ob) * k.rows,
+        k.k,
+        1,
+        vec![(k.rows * k.n * k.k / 2) as f64, (k.rows * k.k) as f64],
+        (k.rows * k.n * y_w) as f64,
+        (k.ob * 4) as f64,
+    )
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

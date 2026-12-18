@@ -33,8 +33,6 @@ pub struct Names {
 pub struct Record {
     pub name: String,
     pub kind: String,
-    pub role: String,
-    pub layer: i64,
     pub shape: Vec<usize>,
     pub parts: BTreeMap<String, Part>,
     pub code: Option<FitqCode>,
@@ -95,10 +93,6 @@ fn hex_digest(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-fn hex_sha256(bytes: &[u8]) -> String {
-    hex_digest(&Sha256::digest(bytes))
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -278,8 +272,8 @@ fn parse_record(path: &Path, name: &str, v: &serde_json::Value) -> Result<Record
             .ok_or_else(|| bad(path, format!("{name}: missing string {k}")))
     };
     let kind = str_key("kind")?;
-    let role = str_key("role")?;
-    let layer = obj
+    let _ = str_key("role")?;
+    let _ = obj
         .get("layer")
         .and_then(|x| x.as_i64())
         .ok_or_else(|| bad(path, format!("{name}: missing int layer")))?;
@@ -387,8 +381,6 @@ fn parse_record(path: &Path, name: &str, v: &serde_json::Value) -> Result<Record
     Ok(Record {
         name: name.to_string(),
         kind,
-        role,
-        layer,
         shape,
         parts,
         code,
@@ -615,20 +607,5 @@ impl FitqFile {
             return Err(bad(&self.path, format!("signs {sign_name} size mismatch")));
         }
         Ok(bits)
-    }
-
-    /// SHA-256 of concatenated parts for `name`.
-    pub fn tensor_hash(&self, name: &str) -> Result<String, Error> {
-        let rec = self
-            .records
-            .get(name)
-            .ok_or_else(|| Error::Missing(name.to_string()))?;
-        let mut all = Vec::new();
-        for part in rec.parts.values() {
-            let start = all.len();
-            all.resize(start + part.nbytes as usize, 0);
-            self.read_payload(part.offset, &mut all[start..])?;
-        }
-        Ok(hex_sha256(&all))
     }
 }

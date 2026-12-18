@@ -1,18 +1,19 @@
 //! Dense CUDA FITQ 1.0 matmul lowering rule.
 
-use crate::{DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, pick_ob, plain_bf16, prep_f32_len, prep_smem};
+use crate::{
+    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, PREP_THREADS, gemm_load_est, pick_ob,
+    plain_bf16, prep_f32_len, prep_load_est, prep_smem,
+};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Term, Tree, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree, load_key,
 };
 use tessera_mem::fitq::parse_form;
 
 const SRC: &str = include_str!("fitq_dense.cu");
-const PREP_THREADS: usize = 256;
-const GEMM_THREADS: usize = 128;
 
 tessera_device::device_module!(
     dense_text,
@@ -49,16 +50,7 @@ fn prep_launches(k: &FitqDensePrep, step: &Step) -> Vec<Launch> {
 }
 
 fn prep_load(k: &FitqDensePrep, _: usize) -> Option<Load> {
-    let x_w = if (k.flags & FLAG_X_BF16) != 0 { 2 } else { 4 };
-    Some(Load {
-        threads: k.m * PREP_THREADS,
-        group: PREP_THREADS,
-        trips: k.k.div_ceil(PREP_THREADS).max(1) as f64,
-        reads: vec![(k.m * k.k * x_w) as f64],
-        written: (prep_f32_len(k.m, k.k) * 4) as f64,
-        group_bytes: prep_smem(k.k) as f64,
-        ..Load::default()
-    })
+    prep_load_est(k.m, k.k, k.flags)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -104,22 +96,14 @@ fn gemm_launches(k: &FitqDenseGemm, step: &Step) -> Vec<Launch> {
 fn gemm_load(k: &FitqDenseGemm, _: usize) -> Option<Load> {
     let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
     let blocks = (k.n / k.ob) * k.m.div_ceil(k.bm);
-    Some(Load {
-        threads: blocks * GEMM_THREADS,
-        group: GEMM_THREADS,
-        trips: (k.k / 16) as f64,
-        trip: Ops {
-            int: (k.bm * 4) as f64,
-            loads: 2.0,
-            width: 16.0,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        reads: vec![k.form.bytes(k.n * k.k) as f64, (k.m * k.k) as f64],
-        written: (k.m * k.n * y_w) as f64,
-        group_bytes: (k.bm * k.ob * 4) as f64,
-        ..Load::default()
-    })
+    gemm_load_est(
+        blocks,
+        k.k,
+        k.bm,
+        vec![k.form.bytes(k.n * k.k) as f64, (k.m * k.k) as f64],
+        (k.m * k.n * y_w) as f64,
+        (k.bm * k.ob * 4) as f64,
+    )
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

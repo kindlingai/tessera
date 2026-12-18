@@ -241,42 +241,74 @@ __device__ __forceinline__ int32_t fitq_block_sum(int32_t v, float* red, uint32_
     return ired[0];
 }
 
-// Rotates one X row and quantizes to int8.
-__device__ __forceinline__ void fitq_prep_row(
+TESSERA_FN void fitq_load_had_block(
     const void* x_row,
     uint32_t x_bf16,
-    uint32_t k,
+    uint32_t base,
     uint32_t rot_in,
     const uint32_t* sign_in,
-    int8_t* a_out,
-    float* amax_out,
-    int32_t* suma_out,
     float* smem,
     uint32_t tid,
     uint32_t nt
 ) {
+    for (uint32_t i = tid; i < rot_in; i += nt) {
+        float v = fitq_load_x(x_row, base + i, x_bf16);
+        if (rot_in > 1u) v *= fitq_sign(sign_in, base + i);
+        smem[i] = v;
+    }
+    fitq_hadamard(smem, rot_in, tid, nt);
+}
+
+TESSERA_FN int32_t fitq_quant_block(
+    const float* smem,
+    uint32_t len,
+    float scale,
+    int8_t* a_out,
+    uint32_t tid,
+    uint32_t nt
+) {
+    int32_t local_sum = 0;
+    for (uint32_t i = tid; i < len; i += nt) {
+        int32_t q = (int32_t)rintf(smem[i] * scale);
+        if (q < -127) q = -127;
+        if (q > 127) q = 127;
+        a_out[i] = (int8_t)q;
+        local_sum += q;
+    }
+    return local_sum;
+}
+
+// Rotates one X row and quantizes to int8.
+__device__ __forceinline__ void fitq_prep_row(
+    const void* x,
+    uint32_t x_row_idx,
+    uint32_t x_bf16,
+    uint32_t k,
+    uint32_t rot_in,
+    const uint32_t* sign_in,
+    uint8_t* prep,
+    uint32_t total_rows,
+    uint32_t dst_row,
+    float* smem,
+    uint32_t tid,
+    uint32_t nt
+) {
+    const uint8_t* x_row = reinterpret_cast<const uint8_t*>(x)
+        + (uint64_t)x_row_idx * (uint64_t)k * (x_bf16 ? 2u : 4u);
+    uint64_t meta_off = ((uint64_t)total_rows * (uint64_t)k + 15ull) & ~15ull;
+    int8_t* a_out = reinterpret_cast<int8_t*>(prep + (uint64_t)dst_row * (uint64_t)k);
+    float* amax_out = reinterpret_cast<float*>(prep + meta_off + (uint64_t)dst_row * 8ull);
+    int32_t* suma_out = reinterpret_cast<int32_t*>(prep + meta_off + (uint64_t)dst_row * 8ull + 4ull);
+
     float* red = smem + rot_in;
     float local_max = 0.0f;
     if (rot_in == k) {
-        for (uint32_t i = tid; i < k; i += nt) {
-            float v = fitq_load_x(x_row, i, x_bf16);
-            if (rot_in > 1u) v *= fitq_sign(sign_in, i);
-            smem[i] = v;
-        }
-        fitq_hadamard(smem, rot_in, tid, nt);
+        fitq_load_had_block(x_row, x_bf16, 0u, rot_in, sign_in, smem, tid, nt);
         for (uint32_t i = tid; i < k; i += nt) {
             local_max = fmaxf(local_max, fabsf(smem[i]));
         }
         float amax = fmaxf(fitq_block_max(local_max, red, tid, nt), 1e-8f);
-        float scale = 127.0f / amax;
-        int32_t local_sum = 0;
-        for (uint32_t i = tid; i < k; i += nt) {
-            int32_t q = (int32_t)rintf(smem[i] * scale);
-            if (q < -127) q = -127;
-            if (q > 127) q = 127;
-            a_out[i] = (int8_t)q;
-            local_sum += q;
-        }
+        int32_t local_sum = fitq_quant_block(smem, k, 127.0f / amax, a_out, tid, nt);
         int32_t sum_a = fitq_block_sum(local_sum, red, tid, nt);
         if (tid == 0u) {
             *amax_out = amax;
@@ -285,14 +317,8 @@ __device__ __forceinline__ void fitq_prep_row(
         return;
     }
 
-    // Two-pass path when rot_in < k.
     for (uint32_t base = 0u; base < k; base += rot_in) {
-        for (uint32_t i = tid; i < rot_in; i += nt) {
-            float v = fitq_load_x(x_row, base + i, x_bf16);
-            if (rot_in > 1u) v *= fitq_sign(sign_in, base + i);
-            smem[i] = v;
-        }
-        fitq_hadamard(smem, rot_in, tid, nt);
+        fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt);
         for (uint32_t i = tid; i < rot_in; i += nt) {
             local_max = fmaxf(local_max, fabsf(smem[i]));
         }
@@ -302,19 +328,8 @@ __device__ __forceinline__ void fitq_prep_row(
     float scale = 127.0f / amax;
     int32_t local_sum = 0;
     for (uint32_t base = 0u; base < k; base += rot_in) {
-        for (uint32_t i = tid; i < rot_in; i += nt) {
-            float v = fitq_load_x(x_row, base + i, x_bf16);
-            if (rot_in > 1u) v *= fitq_sign(sign_in, base + i);
-            smem[i] = v;
-        }
-        fitq_hadamard(smem, rot_in, tid, nt);
-        for (uint32_t i = tid; i < rot_in; i += nt) {
-            int32_t q = (int32_t)rintf(smem[i] * scale);
-            if (q < -127) q = -127;
-            if (q > 127) q = 127;
-            a_out[base + i] = (int8_t)q;
-            local_sum += q;
-        }
+        fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt);
+        local_sum += fitq_quant_block(smem, rot_in, scale, a_out + base, tid, nt);
         __syncthreads();
     }
     int32_t sum_a = fitq_block_sum(local_sum, red, tid, nt);
@@ -322,4 +337,20 @@ __device__ __forceinline__ void fitq_prep_row(
         *amax_out = amax;
         *suma_out = sum_a;
     }
+}
+
+TESSERA_FN float fitq_epilogue(
+    int32_t acc,
+    int32_t suma,
+    float amax,
+    uint32_t code_id,
+    int32_t c256,
+    float unit,
+    float sr
+) {
+    if (code_id == 7u) {
+        return ((float)acc - 128.0f * (float)suma) * (amax / 127.0f) * sr;
+    }
+    return (256.0f * (float)acc - (float)c256 * (float)suma)
+        * (amax / 127.0f) * unit * sr * (1.0f / 256.0f);
 }

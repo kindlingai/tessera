@@ -25,25 +25,16 @@ extern "C" __global__ void fitq_dense_prep(
     uint32_t stream_len = fitq_stream_bytes(code_id, n, k);
     const uint32_t* sign_in = reinterpret_cast<const uint32_t*>(w + 32u + stream_len + n * 2u);
 
-    uint32_t x_bf16 = flags & FITQ_FLAG_X_BF16;
-    const uint8_t* x_row = reinterpret_cast<const uint8_t*>(x)
-        + (uint64_t)row * (uint64_t)k * (x_bf16 ? 2u : 4u);
-
-    uint64_t a_bytes = (uint64_t)m * (uint64_t)k;
-    uint64_t meta_off = (a_bytes + 15ull) & ~15ull;
-    int8_t* a_out = reinterpret_cast<int8_t*>(prep + (uint64_t)row * (uint64_t)k);
-    float* amax_out = reinterpret_cast<float*>(prep + meta_off + (uint64_t)row * 8ull);
-    int32_t* suma_out = reinterpret_cast<int32_t*>(prep + meta_off + (uint64_t)row * 8ull + 4ull);
-
     fitq_prep_row(
-        x_row,
-        x_bf16,
+        x,
+        row,
+        flags & FITQ_FLAG_X_BF16,
         k,
         rot_in,
         sign_in,
-        a_out,
-        amax_out,
-        suma_out,
+        prep,
+        m,
+        row,
         smem,
         threadIdx.x,
         blockDim.x
@@ -150,13 +141,7 @@ extern "C" __global__ void fitq_dense_gemm(
             v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
             v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
             if (lane4 == 0u) {
-                float y_tilde;
-                if (code_id == 7u) {
-                    y_tilde = ((float)v - 128.0f * (float)suma[b]) * (amax[b] / 127.0f) * sr;
-                } else {
-                    y_tilde = (256.0f * (float)v - (float)c256 * (float)suma[b])
-                        * (amax[b] / 127.0f) * unit * sr * (1.0f / 256.0f);
-                }
+                float y_tilde = fitq_epilogue(v, suma[b], amax[b], code_id, c256, unit, sr);
                 if (rot_out > 1u) {
                     smem[b * ob + lr] = y_tilde;
                 } else if (b < m_cnt) {

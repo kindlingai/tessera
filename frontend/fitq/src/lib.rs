@@ -6,6 +6,6 @@ mod fitq_test;
 mod offer;
 mod ple;
 
-pub use container::{FitqFile, Names, Part, Record, is_release};
-pub use offer::{FitqOffer, open};
+pub use container::{FitqFile, is_release};
+pub use offer::open;
 pub use ple::{host_embed, ple_tables};

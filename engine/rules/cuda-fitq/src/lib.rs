@@ -6,13 +6,14 @@ mod fitq_test;
 mod moe;
 
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-
-tessera_kernel_registry::kernel_header!("cuda-fitq", "fitq_decode.cuh");
+use tessera_lower::{Load, Ops};
 
 pub(crate) const DECODE_HDR: &[(&str, &str)] =
     &[("fitq_decode.cuh", include_str!("fitq_decode.cuh"))];
 pub(crate) const FLAG_X_BF16: u32 = 1 << 0;
 pub(crate) const FLAG_Y_BF16: u32 = 1 << 1;
+pub(crate) const PREP_THREADS: usize = 256;
+pub(crate) const GEMM_THREADS: usize = 128;
 
 pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
@@ -42,4 +43,43 @@ pub(crate) fn prep_f32_len(rows: usize, k: usize) -> usize {
 /// Shared memory bytes for `fitq_prep_row` on width `k`.
 pub(crate) fn prep_smem(k: usize) -> usize {
     (k.min(8192) + 32) * 4
+}
+
+pub(crate) fn prep_load_est(rows: usize, k: usize, flags: u32) -> Option<Load> {
+    let x_w = if (flags & FLAG_X_BF16) != 0 { 2 } else { 4 };
+    Some(Load {
+        threads: rows * PREP_THREADS,
+        group: PREP_THREADS,
+        trips: k.div_ceil(PREP_THREADS).max(1) as f64,
+        reads: vec![(rows * k * x_w) as f64],
+        written: (prep_f32_len(rows, k) * 4) as f64,
+        group_bytes: prep_smem(k) as f64,
+        ..Load::default()
+    })
+}
+
+pub(crate) fn gemm_load_est(
+    blocks: usize,
+    k: usize,
+    bm: usize,
+    reads: Vec<f64>,
+    written: f64,
+    group_bytes: f64,
+) -> Option<Load> {
+    Some(Load {
+        threads: blocks * GEMM_THREADS,
+        group: GEMM_THREADS,
+        trips: (k / 16) as f64,
+        trip: Ops {
+            int: (bm * 4) as f64,
+            loads: 2.0,
+            width: 16.0,
+            fresh: 1.0,
+            ..Ops::default()
+        },
+        reads,
+        written,
+        group_bytes,
+        ..Load::default()
+    })
 }

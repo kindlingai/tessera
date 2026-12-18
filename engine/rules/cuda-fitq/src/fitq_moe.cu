@@ -36,26 +36,16 @@ extern "C" __global__ void fitq_moe_prep(
     uint32_t stream_len = fitq_stream_bytes(code_id, n, k);
     const uint32_t* sign_in = reinterpret_cast<const uint32_t*>(w + off + stream_len + n * 2u);
 
-    uint32_t x_row_idx = slot / repeat;
-    uint32_t x_bf16 = flags & FITQ_FLAG_X_BF16;
-    const uint8_t* x_row = reinterpret_cast<const uint8_t*>(x)
-        + (uint64_t)x_row_idx * (uint64_t)k * (x_bf16 ? 2u : 4u);
-
-    uint64_t a_bytes = (uint64_t)rows * (uint64_t)k;
-    uint64_t meta_off = (a_bytes + 15ull) & ~15ull;
-    int8_t* a_out = reinterpret_cast<int8_t*>(prep + (uint64_t)slot * (uint64_t)k);
-    float* amax_out = reinterpret_cast<float*>(prep + meta_off + (uint64_t)slot * 8ull);
-    int32_t* suma_out = reinterpret_cast<int32_t*>(prep + meta_off + (uint64_t)slot * 8ull + 4ull);
-
     fitq_prep_row(
-        x_row,
-        x_bf16,
+        x,
+        slot / repeat,
+        flags & FITQ_FLAG_X_BF16,
         k,
         rot_in,
         sign_in,
-        a_out,
-        amax_out,
-        suma_out,
+        prep,
+        rows,
+        slot,
         smem,
         threadIdx.x,
         blockDim.x
@@ -146,14 +136,7 @@ extern "C" __global__ void fitq_moe_gemm(
         acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
         acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
         if (lane4 == 0u) {
-            float sr = fitq_f16(s_row[r]);
-            float y_tilde;
-            if (code_id == 7u) {
-                y_tilde = ((float)acc - 128.0f * (float)suma) * (amax / 127.0f) * sr;
-            } else {
-                y_tilde = (256.0f * (float)acc - (float)c256 * (float)suma)
-                    * (amax / 127.0f) * unit * sr * (1.0f / 256.0f);
-            }
+            float y_tilde = fitq_epilogue(acc, suma, amax, code_id, c256, unit, fitq_f16(s_row[r]));
             if (rot_out > 1u) {
                 smem[lr] = y_tilde;
             } else {

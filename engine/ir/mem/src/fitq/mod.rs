@@ -203,6 +203,19 @@ pub fn slice_sign_bits(src: &[u8], first: usize, count: usize, dst: &mut [u8]) {
     }
 }
 
+fn split_payload(m: MatrixMeta, payload: &[u8]) -> (&[u8], &[u8], &[u8], &[u8]) {
+    let stream_len = m.code.stream_bytes(m.n, m.k);
+    let srow_end = stream_len + m.n * 2;
+    let sin_end = srow_end + sign_bytes(m.k, m.rot_in);
+    let sout_end = sin_end + sign_bytes(m.n, m.rot_out);
+    (
+        &payload[..stream_len],
+        &payload[stream_len..srow_end],
+        &payload[srow_end..sin_end],
+        &payload[sin_end..sout_end],
+    )
+}
+
 /// Slices rows `first..first + count` of a FITQ payload.
 pub(crate) fn slice_payload_rows(
     m: MatrixMeta,
@@ -218,27 +231,17 @@ pub(crate) fn slice_payload_rows(
     {
         return None;
     }
-    let stream_len = m.code.stream_bytes(m.n, m.k);
-    let srow_len = m.n * 2;
-    let sin_len = sign_bytes(m.k, m.rot_in);
-    let sout_len = sign_bytes(m.n, m.rot_out);
-    let streams = &payload[..stream_len];
-    let srow = &payload[stream_len..stream_len + srow_len];
-    let sin = &payload[stream_len + srow_len..stream_len + srow_len + sin_len];
-    let sout =
-        &payload[stream_len + srow_len + sin_len..stream_len + srow_len + sin_len + sout_len];
-
-    let new_stream = m.code.stream_bytes(count, m.k);
-    let new_srow = count * 2;
+    let (streams, srow, sin, sout) = split_payload(m, payload);
+    let (new_stream, new_srow) = (m.code.stream_bytes(count, m.k), count * 2);
     let new_sout = sign_bytes(count, m.rot_out);
-    let mut out = vec![0u8; new_stream + new_srow + sin_len + new_sout];
+    let mut out = vec![0u8; new_stream + new_srow + sin.len() + new_sout];
     let src_off = m.code.stream_bytes(first, m.k);
     out[..new_stream].copy_from_slice(&streams[src_off..src_off + new_stream]);
     out[new_stream..new_stream + new_srow].copy_from_slice(&srow[first * 2..(first + count) * 2]);
     let sin_at = new_stream + new_srow;
-    out[sin_at..sin_at + sin_len].copy_from_slice(sin);
+    out[sin_at..sin_at + sin.len()].copy_from_slice(sin);
     if new_sout > 0 {
-        slice_sign_bits(sout, first, count, &mut out[sin_at + sin_len..]);
+        slice_sign_bits(sout, first, count, &mut out[sin_at + sin.len()..]);
     }
     Some(out)
 }
@@ -258,36 +261,25 @@ pub fn slice_payload_cols(
     {
         return None;
     }
-    let stream_len = m.code.stream_bytes(m.n, m.k);
-    let srow_len = m.n * 2;
-    let sin_len = sign_bytes(m.k, m.rot_in);
-    let sout_len = sign_bytes(m.n, m.rot_out);
-    let streams = &payload[..stream_len];
-    let srow = &payload[stream_len..stream_len + srow_len];
-    let sin = &payload[stream_len + srow_len..stream_len + srow_len + sin_len];
-    let sout =
-        &payload[stream_len + srow_len + sin_len..stream_len + srow_len + sin_len + sout_len];
-
+    let (streams, srow, sin, sout) = split_payload(m, payload);
     let new_stream = m.code.stream_bytes(m.n, count);
     let new_sin = sign_bytes(count, m.rot_in);
-    let mut out = vec![0u8; new_stream + srow_len + new_sin + sout_len];
+    let mut out = vec![0u8; new_stream + srow.len() + new_sin + sout.len()];
     if matches!(m.code, FitqCode::Plain8) {
         for r in 0..m.n {
-            let s0 = r * m.k + first;
-            let d0 = r * count;
-            out[d0..d0 + count].copy_from_slice(&streams[s0..s0 + count]);
+            out[r * count..(r + 1) * count]
+                .copy_from_slice(&streams[r * m.k + first..r * m.k + first + count]);
         }
     } else {
         let tb = m.code.tile_words() * 4;
         let (kt, new_kt, first_t) = (m.k / 16, count / 16, first / 16);
         for ti in 0..(m.n / 16) {
-            let s0 = (ti * kt + first_t) * tb;
-            let d0 = ti * new_kt * tb;
+            let (s0, d0) = ((ti * kt + first_t) * tb, ti * new_kt * tb);
             out[d0..d0 + new_kt * tb].copy_from_slice(&streams[s0..s0 + new_kt * tb]);
         }
     }
-    out[new_stream..new_stream + srow_len].copy_from_slice(srow);
-    let sin_at = new_stream + srow_len;
+    out[new_stream..new_stream + srow.len()].copy_from_slice(srow);
+    let sin_at = new_stream + srow.len();
     if new_sin > 0 {
         slice_sign_bits(sin, first, count, &mut out[sin_at..sin_at + new_sin]);
     }
