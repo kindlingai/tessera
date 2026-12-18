@@ -4226,7 +4226,6 @@ dependencies = [
 name = "tessera-weightmap"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "tessera-bundle",
  "tessera-bundle-core",

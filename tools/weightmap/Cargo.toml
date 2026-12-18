@@ -10,6 +10,5 @@ description = "Measures weight name rules over a header-only checkpoint corpus"
 tessera-bundle = { workspace = true }
 tessera-bundle-core = { workspace = true }
 tessera-http = { workspace = true }
-serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 ureq = { version = "2", default-features = false, features = ["gzip"] }

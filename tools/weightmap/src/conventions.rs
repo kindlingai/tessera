@@ -164,7 +164,7 @@ pub(crate) fn layer_rows(field: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The conventions a release shows, by name.
-pub(crate) fn detected(config: &Value, names: &[String]) -> Vec<&'static str> {
+pub(crate) fn detected(config: &Value, names: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for c in CONVENTIONS {
         let hit = match &c.detect {
@@ -182,7 +182,10 @@ pub(crate) fn detected(config: &Value, names: &[String]) -> Vec<&'static str> {
             Detect::Declared => false,
         };
         if hit {
-            out.push(c.name);
+            match &c.effect {
+                Effect::Value(how) => out.push(format!("{}: {how}", c.name)),
+                _ => out.push(c.name.to_string()),
+            }
         }
     }
     out
