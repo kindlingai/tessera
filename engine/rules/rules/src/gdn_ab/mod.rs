@@ -5,8 +5,8 @@ use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::io::{mx8_code, mx8_weight};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
-    load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree, load_key,
 };
 
 const SRC: &str = include_str!("gdn_ab.cu");
@@ -441,6 +441,9 @@ fn make_draft(tree: &Tree, rate: T, wb: T, decay: DecayMatch, rocm: bool) -> Opt
     let (warps, min_blocks, rocm_waves) = if rocm {
         let rt = RocmGdnAbTune::at(&tree.knobs, target);
         let warps = if use_wmma(rows, n, rate_width) {
+            if !x_bf16 && tree.compute_at(decay.mat) != Compute::Bf16 {
+                return None;
+            }
             rt.mm_warps()
         } else {
             rt.warps()

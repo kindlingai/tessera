@@ -3,7 +3,7 @@
 use tessera_gpukit::{backend::Backend, platform::Platform};
 use tessera_graph::{DimName::Rows, Graph};
 use tessera_lower::{
-    Device, Pins,
+    Compute, Device, Pins,
     form::{BF16_FORM, F32_FORM},
     lower,
 };
@@ -61,16 +61,22 @@ fn graph(n: u64, r: u64) -> Graph {
 #[test]
 fn gdn_selection() {
     let g = graph(24, 3);
-    for (arch, want) in [("gfx1151", true), ("gfx942", false)] {
+    for (arch, compute, prefill) in [
+        ("gfx1151", Compute::Exact, false),
+        ("gfx1151", Compute::Bf16, true),
+        ("gfx942", Compute::Bf16, false),
+    ] {
         let dev = Device::default()
             .on(Platform::preset("rocm", arch).unwrap())
-            .pinned(Pins::all(BF16_FORM));
-        for m in [1, 16, 128] {
+            .with_compute(compute)
+            .pinned(Pins::all(BF16_FORM).activations(F32_FORM));
+        for m in [1, 15, 16, 128] {
+            let want = if m < 16 { arch == "gfx1151" } else { prefill };
             let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
             assert_eq!(
                 p.steps.iter().any(|s| s.rule == "rocm_gdn_ab"),
                 want,
-                "{arch} {m} {:?}",
+                "{arch} {compute:?} {m} {:?}",
                 p.steps.iter().map(|s| s.rule).collect::<Vec<_>>()
             );
         }
@@ -98,6 +104,11 @@ fn gdn_parity() {
                 let d = dev
                     .clone()
                     .pinned(Pins::all(BF16_FORM).activations(form).outputs(form));
+                let d = if r > 1 && m >= 16 && form.name() == F32_FORM.name() {
+                    d.with_compute(Compute::Bf16)
+                } else {
+                    d
+                };
                 let eval = |device: &Device, fused| {
                     let p = lower(&g, 0, &dims, device).unwrap();
                     assert_eq!(
