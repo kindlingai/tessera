@@ -875,6 +875,13 @@ fn check_exlr8_mtp_3d() {
     );
     let off = tessera_checkpoint::open(&dir, None).unwrap();
     let names: Vec<String> = off.slices().into_iter().map(|s| s.name).collect();
+    let tv = dir.join("tv.safetensors");
+    std::fs::copy(dir.join("dense/exlr8-vocab.safetensors"), &tv).unwrap();
+    let vocab = exlr8::open_with_vocab(&dir, None, Some(&tv)).unwrap();
+    for other in [vocab, exlr8::open_width(&dir, None, 3, None).unwrap()] {
+        let got: Vec<String> = other.slices().into_iter().map(|s| s.name).collect();
+        assert_eq!(got, names);
+    }
     let has = |n: &str| names.iter().any(|k| k == n);
     for p in ["gate_proj", "up_proj", "down_proj"] {
         assert!(has(&format!("{ex}{p}.weight")), "{p}");
