@@ -8,13 +8,16 @@ use tessera_run::Ranks;
 
 /// Builds the two-microbatch overlap graph and its row threshold.
 pub fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
-    tessera_graph::split_batch(graph, entry)
-        .ok()
-        .map(|g| (g, min))
+    crate::split_batch(graph, entry).ok().map(|g| (g, min))
 }
 
 /// Builds the row-owned graph and its minimum row threshold.
-pub fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usize)> {
+pub fn build_owned(
+    graph: &Graph,
+    min: usize,
+    attn: bool,
+    max_unshard: usize,
+) -> Option<(Graph, usize)> {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(
             &n.op,
@@ -25,7 +28,7 @@ pub fn build_owned(graph: &Graph, min: usize, attn: bool) -> Option<(Graph, usiz
         return None;
     }
     let out = if attn {
-        tessera_graph::own_rows_attn(graph)
+        tessera_graph::own_rows_attn_with(graph, max_unshard)
     } else {
         tessera_graph::own_rows(graph)
     };
@@ -140,7 +143,7 @@ pub fn pick_graph<'a>(
         && filled.is_multiple_of(2)
     {
         let half = filled / 2;
-        sizes.push((tessera_graph::HALF_ROWS, half as u64));
+        sizes.push((crate::HALF_ROWS, half as u64));
         if let Some((sg, _)) = split_owned
             && owned.as_ref().is_some_and(|(_, om)| *om > 0 && half >= *om)
             && even_rows(device, half)

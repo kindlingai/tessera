@@ -17,6 +17,15 @@ pub(crate) fn has_avx512() -> bool {
     *OK.get_or_init(|| is_x86_feature_detected!("avx512f"))
 }
 
+pub(crate) fn has_avx512_rope() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("fma")
+    })
+}
+
 #[target_feature(enable = "avx512f")]
 #[inline]
 fn hsum512(v: __m512) -> f32 {
@@ -141,114 +150,197 @@ crate::norm_rope::impl_scale_row!(
 );
 
 #[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn fill_sincos_avx2(pos: u32, inv_f32: &[f32], cos: &mut [f32], sin: &mut [f32]) {
-    let n = inv_f32.len();
-    let whole = n & !7;
-    let (fp, cp, sp) = (inv_f32.as_ptr(), cos.as_mut_ptr(), sin.as_mut_ptr());
-    // SAFETY: AVX2+FMA enabled and slices hold `n` floats.
-    unsafe {
-        let pv = _mm256_set1_ps(pos as f32);
-        let k2pi = _mm256_set1_ps(FRAC_2_PI);
-        let p_hi = _mm256_set1_ps(PI2_HI);
-        let p_mid = _mm256_set1_ps(PI2_MID);
-        let p_lo = _mm256_set1_ps(PI2_LO);
-        let one = _mm256_set1_ps(1.0);
-        let m1 = _mm256_set1_epi32(1);
-        let m2 = _mm256_set1_epi32(2);
-        let z = _mm256_setzero_si256();
-        let sign_bit = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
-        let mut i = 0;
-        while i < whole {
-            let x = _mm256_mul_ps(pv, _mm256_loadu_ps(fp.add(i)));
-            let q = _mm256_round_ps::<0x08>(_mm256_mul_ps(x, k2pi));
-            let qi = _mm256_cvtps_epi32(q);
-            let r = _mm256_fnmadd_ps(
-                q,
-                p_lo,
-                _mm256_fnmadd_ps(q, p_mid, _mm256_fnmadd_ps(q, p_hi, x)),
-            );
-            let r2 = _mm256_mul_ps(r, r);
-            let spoly = _mm256_fmadd_ps(r2, _mm256_set1_ps(SIN_C3), _mm256_set1_ps(SIN_C2));
-            let spoly = _mm256_fmadd_ps(r2, spoly, _mm256_set1_ps(SIN_C1));
-            let sv = _mm256_fmadd_ps(_mm256_mul_ps(r, r2), spoly, r);
-            let cpoly = _mm256_fmadd_ps(r2, _mm256_set1_ps(COS_C4), _mm256_set1_ps(COS_C3));
-            let cpoly = _mm256_fmadd_ps(r2, cpoly, _mm256_set1_ps(COS_C2));
-            let cpoly = _mm256_fmadd_ps(r2, cpoly, _mm256_set1_ps(COS_C1));
-            let cv = _mm256_fmadd_ps(r2, cpoly, one);
-            let swap = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(qi, m1), m1));
-            let s_sel = _mm256_blendv_ps(sv, cv, swap);
-            let c_sel = _mm256_blendv_ps(cv, sv, swap);
-            let s_neg = _mm256_and_ps(
-                _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_and_si256(qi, m2), z)),
-                sign_bit,
-            );
-            let c_neg = _mm256_and_ps(
-                _mm256_castsi256_ps(_mm256_cmpgt_epi32(
-                    _mm256_and_si256(_mm256_add_epi32(qi, m1), m2),
-                    z,
-                )),
-                sign_bit,
-            );
-            _mm256_storeu_ps(cp.add(i), _mm256_xor_ps(c_sel, c_neg));
-            _mm256_storeu_ps(sp.add(i), _mm256_xor_ps(s_sel, s_neg));
-            i += 8;
-        }
-    }
-    for i in whole..n {
-        let (sn, cs) = (pos as f32 * inv_f32[i]).sin_cos();
-        cos[i] = cs;
-        sin[i] = sn;
-    }
+#[inline]
+unsafe fn quadrant_avx2(qi: __m256i, sv: __m256, cv: __m256) -> (__m256, __m256) {
+    let (m1, m2, z) = (
+        _mm256_set1_epi32(1),
+        _mm256_set1_epi32(2),
+        _mm256_setzero_si256(),
+    );
+    let sign_bit = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+    let swap = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(qi, m1), m1));
+    let s_sel = _mm256_blendv_ps(sv, cv, swap);
+    let c_sel = _mm256_blendv_ps(cv, sv, swap);
+    let s_neg = _mm256_and_ps(
+        _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_and_si256(qi, m2), z)),
+        sign_bit,
+    );
+    let c_neg = _mm256_and_ps(
+        _mm256_castsi256_ps(_mm256_cmpgt_epi32(
+            _mm256_and_si256(_mm256_add_epi32(qi, m1), m2),
+            z,
+        )),
+        sign_bit,
+    );
+    (_mm256_xor_ps(c_sel, c_neg), _mm256_xor_ps(s_sel, s_neg))
 }
 
-#[target_feature(enable = "avx2,fma")]
-pub(crate) unsafe fn rotate_halves_avx2(row: &mut [f32], cos: &[f32], sin: &[f32], half: usize) {
-    let n = cos.len();
-    let whole16 = n & !15;
-    let whole8 = n & !7;
-    let (op, cp, sp) = (row.as_mut_ptr(), cos.as_ptr(), sin.as_ptr());
-    // SAFETY: AVX2+FMA enabled and `row` holds `half + n` floats.
-    unsafe {
-        let mut i = 0;
-        while i < whole16 {
-            let x0a = _mm256_loadu_ps(op.add(i));
-            let x1a = _mm256_loadu_ps(op.add(half + i));
-            let ca = _mm256_loadu_ps(cp.add(i));
-            let sa = _mm256_loadu_ps(sp.add(i));
-            let x0b = _mm256_loadu_ps(op.add(i + 8));
-            let x1b = _mm256_loadu_ps(op.add(half + i + 8));
-            let cb = _mm256_loadu_ps(cp.add(i + 8));
-            let sb = _mm256_loadu_ps(sp.add(i + 8));
-            _mm256_storeu_ps(op.add(i), _mm256_fnmadd_ps(x1a, sa, _mm256_mul_ps(x0a, ca)));
-            _mm256_storeu_ps(
-                op.add(half + i),
-                _mm256_fmadd_ps(x1a, ca, _mm256_mul_ps(x0a, sa)),
-            );
-            _mm256_storeu_ps(
-                op.add(i + 8),
-                _mm256_fnmadd_ps(x1b, sb, _mm256_mul_ps(x0b, cb)),
-            );
-            _mm256_storeu_ps(
-                op.add(half + i + 8),
-                _mm256_fmadd_ps(x1b, cb, _mm256_mul_ps(x0b, sb)),
-            );
-            i += 16;
-        }
-        if i < whole8 {
-            let x0 = _mm256_loadu_ps(op.add(i));
-            let x1 = _mm256_loadu_ps(op.add(half + i));
-            let c = _mm256_loadu_ps(cp.add(i));
-            let s = _mm256_loadu_ps(sp.add(i));
-            _mm256_storeu_ps(op.add(i), _mm256_fnmadd_ps(x1, s, _mm256_mul_ps(x0, c)));
-            _mm256_storeu_ps(
-                op.add(half + i),
-                _mm256_fmadd_ps(x1, c, _mm256_mul_ps(x0, s)),
-            );
-        }
-    }
-    for i in whole8..n {
-        let (x0, x1, c, s) = (row[i], row[half + i], cos[i], sin[i]);
-        row[i] = x0 * c - x1 * s;
-        row[half + i] = x0 * s + x1 * c;
-    }
+#[target_feature(enable = "avx512f,avx512dq,fma")]
+#[inline]
+unsafe fn quadrant_avx512(qi: __m512i, sv: __m512, cv: __m512) -> (__m512, __m512) {
+    let (m1, m2, z) = (
+        _mm512_set1_epi32(1),
+        _mm512_set1_epi32(2),
+        _mm512_setzero_si512(),
+    );
+    let sign_bit = _mm512_set1_epi32(i32::MIN);
+    let swap = _mm512_cmpeq_epi32_mask(_mm512_and_si512(qi, m1), m1);
+    let s_sel = _mm512_mask_blend_ps(swap, sv, cv);
+    let c_sel = _mm512_mask_blend_ps(swap, cv, sv);
+    let s_neg = _mm512_cmpgt_epi32_mask(_mm512_and_si512(qi, m2), z);
+    let c_neg = _mm512_cmpgt_epi32_mask(_mm512_and_si512(_mm512_add_epi32(qi, m1), m2), z);
+    let c_out = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+        _mm512_castps_si512(c_sel),
+        c_neg,
+        _mm512_castps_si512(c_sel),
+        sign_bit,
+    ));
+    let s_out = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
+        _mm512_castps_si512(s_sel),
+        s_neg,
+        _mm512_castps_si512(s_sel),
+        sign_bit,
+    ));
+    (c_out, s_out)
 }
+
+macro_rules! impl_sincos_x86 {
+    (
+        $name:ident, $feat:literal, $lanes:literal,
+        $set1:ident, $load:ident, $store:ident, $mul:ident, $fma:ident, $fnma:ident,
+        $round:ident, $cvt:ident, $quad:ident
+    ) => {
+        #[target_feature(enable = $feat)]
+        pub(crate) unsafe fn $name(pos: u32, inv_f32: &[f32], cos: &mut [f32], sin: &mut [f32]) {
+            let n = inv_f32.len();
+            let whole = n & !($lanes - 1);
+            let (fp, cp, sp) = (inv_f32.as_ptr(), cos.as_mut_ptr(), sin.as_mut_ptr());
+            // SAFETY: SIMD feature enabled and slices hold `n` floats.
+            unsafe {
+                let (pv, k2pi, one) = ($set1(pos as f32), $set1(FRAC_2_PI), $set1(1.0));
+                let (p_hi, p_mid, p_lo) = ($set1(PI2_HI), $set1(PI2_MID), $set1(PI2_LO));
+                let mut i = 0;
+                while i < whole {
+                    let x = $mul(pv, $load(fp.add(i)));
+                    let q = $round::<0x08>($mul(x, k2pi));
+                    let qi = $cvt(q);
+                    let r = $fnma(q, p_lo, $fnma(q, p_mid, $fnma(q, p_hi, x)));
+                    let r2 = $mul(r, r);
+                    let spoly = $fma(r2, $set1(SIN_C3), $set1(SIN_C2));
+                    let spoly = $fma(r2, spoly, $set1(SIN_C1));
+                    let sv = $fma($mul(r, r2), spoly, r);
+                    let cpoly = $fma(r2, $set1(COS_C4), $set1(COS_C3));
+                    let cpoly = $fma(r2, cpoly, $set1(COS_C2));
+                    let cpoly = $fma(r2, cpoly, $set1(COS_C1));
+                    let cv = $fma(r2, cpoly, one);
+                    let (c_out, s_out) = $quad(qi, sv, cv);
+                    $store(cp.add(i), c_out);
+                    $store(sp.add(i), s_out);
+                    i += $lanes;
+                }
+            }
+            for i in whole..n {
+                let (sn, cs) = (pos as f32 * inv_f32[i]).sin_cos();
+                cos[i] = cs;
+                sin[i] = sn;
+            }
+        }
+    };
+}
+
+impl_sincos_x86!(
+    fill_sincos_avx2,
+    "avx2,fma",
+    8,
+    _mm256_set1_ps,
+    _mm256_loadu_ps,
+    _mm256_storeu_ps,
+    _mm256_mul_ps,
+    _mm256_fmadd_ps,
+    _mm256_fnmadd_ps,
+    _mm256_round_ps,
+    _mm256_cvtps_epi32,
+    quadrant_avx2
+);
+
+impl_sincos_x86!(
+    fill_sincos_avx512,
+    "avx512f,avx512dq,fma",
+    16,
+    _mm512_set1_ps,
+    _mm512_loadu_ps,
+    _mm512_storeu_ps,
+    _mm512_mul_ps,
+    _mm512_fmadd_ps,
+    _mm512_fnmadd_ps,
+    _mm512_roundscale_ps,
+    _mm512_cvtps_epi32,
+    quadrant_avx512
+);
+
+macro_rules! impl_rotate_halves_x86 {
+    ($name:ident, $feat:literal, $lanes:literal, $load:ident, $store:ident, $mul:ident, $fma:ident, $fnma:ident) => {
+        #[target_feature(enable = $feat)]
+        pub(crate) unsafe fn $name(row: &mut [f32], cos: &[f32], sin: &[f32], half: usize) {
+            let n = cos.len();
+            let step2 = $lanes * 2;
+            let whole2 = n - (n % step2);
+            let whole1 = n - (n % $lanes);
+            let (op, cp, sp) = (row.as_mut_ptr(), cos.as_ptr(), sin.as_ptr());
+            // SAFETY: SIMD feature enabled and `row` holds `half + n` floats.
+            unsafe {
+                let mut i = 0;
+                while i < whole2 {
+                    let x0a = $load(op.add(i));
+                    let x1a = $load(op.add(half + i));
+                    let ca = $load(cp.add(i));
+                    let sa = $load(sp.add(i));
+                    let x0b = $load(op.add(i + $lanes));
+                    let x1b = $load(op.add(half + i + $lanes));
+                    let cb = $load(cp.add(i + $lanes));
+                    let sb = $load(sp.add(i + $lanes));
+                    $store(op.add(i), $fnma(x1a, sa, $mul(x0a, ca)));
+                    $store(op.add(half + i), $fma(x1a, ca, $mul(x0a, sa)));
+                    $store(op.add(i + $lanes), $fnma(x1b, sb, $mul(x0b, cb)));
+                    $store(op.add(half + i + $lanes), $fma(x1b, cb, $mul(x0b, sb)));
+                    i += step2;
+                }
+                if i < whole1 {
+                    let x0 = $load(op.add(i));
+                    let x1 = $load(op.add(half + i));
+                    let c = $load(cp.add(i));
+                    let s = $load(sp.add(i));
+                    $store(op.add(i), $fnma(x1, s, $mul(x0, c)));
+                    $store(op.add(half + i), $fma(x1, c, $mul(x0, s)));
+                }
+            }
+            for i in whole1..n {
+                let (x0, x1, c, s) = (row[i], row[half + i], cos[i], sin[i]);
+                row[i] = x0 * c - x1 * s;
+                row[half + i] = x0 * s + x1 * c;
+            }
+        }
+    };
+}
+
+impl_rotate_halves_x86!(
+    rotate_halves_avx2,
+    "avx2,fma",
+    8,
+    _mm256_loadu_ps,
+    _mm256_storeu_ps,
+    _mm256_mul_ps,
+    _mm256_fmadd_ps,
+    _mm256_fnmadd_ps
+);
+
+impl_rotate_halves_x86!(
+    rotate_halves_avx512,
+    "avx512f,fma",
+    16,
+    _mm512_loadu_ps,
+    _mm512_storeu_ps,
+    _mm512_mul_ps,
+    _mm512_fmadd_ps,
+    _mm512_fnmadd_ps
+);

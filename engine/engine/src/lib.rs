@@ -54,7 +54,7 @@ pub use ranks::ParkedProfile;
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use tessera_engine_forward::{
-    DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload,
+    DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload, split_batch,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
@@ -97,9 +97,10 @@ macro_rules! metric {
         $crate::settings::declare_metric!($($tt)*);
     };
 }
+pub use tessera_graph as graph;
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, GraphOverlay, MoeShard, Op, Outer,
-    Parts, PathSeg, Placement, Role, Shape, apply_overlays, layers, same_text, shard_mode,
+    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, MoeShard, Op, Outer, Parts, PathSeg,
+    Placement, Role, Shape, layers, same_text, shard_mode,
 };
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
@@ -211,6 +212,7 @@ pub struct Engine {
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
     ple: Option<PleStore>,
+    ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
     disk: Option<tessera_kv::DiskKv>,
@@ -440,12 +442,20 @@ impl Engine {
             )?,
             None => (None, false, None, 0),
         };
+        let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
         let split_owned = split
             .as_ref()
             .zip(owned.as_ref())
-            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn));
+            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn, max_unshard));
         let owned_sync = place.and_then(|_| {
-            owned::fallback_pair(own_src, &split, own_rows, used_attn, pending, host_need)
+            owned::fallback_pair(
+                own_src,
+                &split,
+                (own_rows, max_unshard),
+                used_attn,
+                pending,
+                host_need,
+            )
         });
         let engine = Self {
             graph,
@@ -484,6 +494,7 @@ impl Engine {
             carry: ranks::ProfileCarry::default(),
             ranks: None,
             ple: None,
+            ple_guard: None,
             slot_visual: vec![None; slots],
             disk: None,
             pending_copies: Vec::new(),
