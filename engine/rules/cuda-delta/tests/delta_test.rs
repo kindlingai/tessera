@@ -1,18 +1,15 @@
 //! CUDA Gated DeltaNet and Mamba-2 SSM parity checks.
-
 use tessera_attention as _;
 use tessera_cuda_delta as _;
-use tessera_kernels as _;
-
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{Bf16 as Bf, F32, U32};
 use tessera_graph::DimName::{self, Rows};
 use tessera_graph::{Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernel_registry::module::bare_bounds;
+use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Arg, Backend, COMMIT, Compute, Device, PEEK, Pins, Settings, Source};
-use tessera_lower::{knob_faults, lower};
+use tessera_lower::*;
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, rows_times, to_f32, tuned};
 use tessera_run::{Run, open};
@@ -21,7 +18,6 @@ use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 const WY128_SMEM: usize = 99_872;
-
 fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2]) -> [Tensor; 7] {
     let ([r, h, kh, dk, dv], [q, k, v], [g, b], [s, p]) = (d, qkv, gb, sp);
     [
@@ -81,7 +77,6 @@ fn check_wy(env: WyEnv<'_>, io: WyIo<'_>, (max_err, label): (f32, &str)) {
         chk(runner.as_mut(), dec, &want_dec, &format!("{label} decode"));
     }
 }
-
 fn cuda_plat(arch: &str, dyn_kb: usize) -> Platform {
     let mut p = Platform::preset("cuda", arch).unwrap();
     p.limits.dynamic_group_bytes = dyn_kb * 1024;
@@ -131,7 +126,6 @@ fn cuda_delta_launch_knobs() {
         assert_eq!(got != "cuda_delta_wy128", hit);
     }
 }
-
 /// Live CUDA WY parity on crafted rows.
 #[test]
 fn cuda_delta_parity() {
@@ -225,7 +219,6 @@ fn cuda_delta_parity() {
     (g_d2[1], q[63 * 128]) = (-1.0 / 16.0, 1.0);
     wy1(64, [q, k, v], [g_d2, b_d2], Some(&in_tb_dec), 1e-4, "dec");
 }
-
 fn ssm_nem(seqs: u64, rows: u64) -> Graph {
     let [context, heads, groups, state_dim, head_dim] = [0, 64, 8, 128, 64];
     let max_rows = Some(rows);
@@ -239,7 +232,6 @@ fn ssm_nem(seqs: u64, rows: u64) -> Graph {
         head_dim,
     })
 }
-
 /// One-row delta and SSM entries match dec128 bit-for-bit.
 #[test]
 fn cuda_delta_one_exact() {

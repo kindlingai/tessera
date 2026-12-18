@@ -1,11 +1,9 @@
 //! Native CUDA and ROCm multi-Householder Gated DeltaProduct rules.
 
-use crate::kit::{
-    Backend, accepts_io, delta_args, emits_io, form_bf16, kernel_file, needs, plan_target,
-};
+use crate::kit::{Backend, accepts_io, delta_args, emits_io, kernel_file, needs, plan_target};
 use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
-use tessera_lower::form::{Load as Stored, writable};
+use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Read, Shape, Source, Step, T, Tree, load_key,
     sites,
@@ -164,23 +162,8 @@ fn build_launches(
 
 fn match_site(tree: &Tree, at: T) -> Option<(sites::Delta, u8, Vec<Read>)> {
     let site: sites::Delta = tree.site(at)?;
-    if site.householder <= 1
-        || site.householder > (u32::MAX >> 8) as usize
-        || site.vector_decay
-        || site.width == 0
-        || !site.width.is_multiple_of(8)
-        || site.kv_heads == 0
-    {
-        return None;
-    }
-    let (idx, [slots, positions]) = site.state?;
-    let out_bf = form_bf16(writable(tree.node(at).form))?;
-    let mut io_flags = u8::from(out_bf) << 5;
-    for (i, r) in site.reads.into_iter().enumerate() {
-        io_flags |= u8::from(form_bf16(tree.node(r).form)?) << i;
-    }
-    let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
-    reads.extend([Read::Node(slots), Read::Node(positions), Read::Kept(idx)]);
+    let hh_ok = site.householder > 1 && site.householder <= (u32::MAX >> 8) as usize;
+    let (site, reads, io_flags) = crate::delta::check_site(tree, at, site, true, hh_ok)?;
     Some((site, io_flags, reads))
 }
 

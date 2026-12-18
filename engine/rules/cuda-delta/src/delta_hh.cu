@@ -277,49 +277,42 @@ TESSERA_FN void cdh_run(
 }  // namespace
 
 #if defined(TESSERA_CUDA)
+#define DH_ENTER() TESSERA_PDL()
+#elif defined(TESSERA_HIP)
+#define DH_ENTER() ((void)0)
+#endif
 
-#define CDH_KERNEL(SYM, MG, DK, CH, VL, DEC, ONE, BF)                                             \
-    extern "C" __global__ __launch_bounds__(CDH_THREADS, MG) void SYM(                            \
+#define DH_KERNEL(SYM, BOUNDS, DK, CH, VL, DEC, ONE, BF)                                          \
+    extern "C" __global__ BOUNDS void SYM(                                                        \
         const float* q, const float* k, const float* v, const float* g, const float* b,           \
         const u32* sl, const u32* pos, const float* st, float* y, float* keep,                    \
         float sc, u32 nseq, u32 nh, u32 nkv, u32 dv, u32 nr, u32 flags) {                         \
-        TESSERA_PDL();                                                                            \
+        DH_ENTER();                                                                               \
         cdh_run<DK, CH, VL, DEC, ONE, BF>(q, k, v, g, b, sl, pos, st, y, keep, sc, nseq, nh, nkv, \
                                           dv, nr, flags);                                         \
     }
 
-#define CDH_PAIR(BASE, MG, DK, CH, VL, DEC, ONE)                                                  \
-    CDH_KERNEL(BASE, MG, DK, CH, VL, DEC, ONE, false)                                             \
-    CDH_KERNEL(BASE##_bf16, MG, DK, CH, VL, DEC, ONE, true)
+#define DH_PAIR(BASE, BOUNDS, DK, CH, VL, DEC, ONE)                                               \
+    DH_KERNEL(BASE, BOUNDS, DK, CH, VL, DEC, ONE, false)                                          \
+    DH_KERNEL(BASE##_bf16, BOUNDS, DK, CH, VL, DEC, ONE, true)
 
-CDH_PAIR(cuda_delta_hh_one128, CDH_DEC_GROUPS, 128u, 16u, 4u, true, true)
-CDH_PAIR(cuda_delta_hh_dec128, CDH_DEC_GROUPS, 128u, 16u, 4u, true, false)
-CDH_PAIR(cuda_delta_hh_wide128, CDH_DEC_GROUPS, 128u, 16u, 4u, false, false)
-CDH_PAIR(cuda_delta_hh_128, CDH_C128_GROUPS, 128u, 8u, 2u, false, false)
-CDH_PAIR(cuda_delta_hh_64, CDH_C64_GROUPS, 64u, 8u, 2u, false, false)
+#if defined(TESSERA_CUDA)
+
+DH_PAIR(cuda_delta_hh_one128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, true)
+DH_PAIR(cuda_delta_hh_dec128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, false)
+DH_PAIR(cuda_delta_hh_wide128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, false, false)
+DH_PAIR(cuda_delta_hh_128, __launch_bounds__(CDH_THREADS, CDH_C128_GROUPS), 128u, 8u, 2u, false, false)
+DH_PAIR(cuda_delta_hh_64, __launch_bounds__(CDH_THREADS, CDH_C64_GROUPS), 64u, 8u, 2u, false, false)
 
 #elif defined(TESSERA_HIP)
 
-#define RDH_KERNEL(SYM, DK, CH, VL, DEC, ONE, BF)                                                 \
-    extern "C" __global__ ROCM_CDH_BOUNDS void SYM(                                               \
-        const float* q, const float* k, const float* v, const float* g, const float* b,           \
-        const u32* sl, const u32* pos, const float* st, float* y, float* keep,                    \
-        float sc, u32 nseq, u32 nh, u32 nkv, u32 dv, u32 nr, u32 flags) {                         \
-        cdh_run<DK, CH, VL, DEC, ONE, BF>(q, k, v, g, b, sl, pos, st, y, keep, sc, nseq, nh, nkv, \
-                                          dv, nr, flags);                                         \
-    }
-
-#define RDH_PAIR(BASE, DK, CH, VL, DEC, ONE)                                                      \
-    RDH_KERNEL(BASE, DK, CH, VL, DEC, ONE, false)                                                 \
-    RDH_KERNEL(BASE##_bf16, DK, CH, VL, DEC, ONE, true)
-
-RDH_PAIR(rocm_delta_hh_one128_v2, 128u, 16u, 2u, true, true)
-RDH_PAIR(rocm_delta_hh_one128_v4, 128u, 16u, 4u, true, true)
-RDH_PAIR(rocm_delta_hh_dec128_v2, 128u, 16u, 2u, true, false)
-RDH_PAIR(rocm_delta_hh_dec128_v4, 128u, 16u, 4u, true, false)
-RDH_PAIR(rocm_delta_hh_128_v2, 128u, 16u, 2u, false, false)
-RDH_PAIR(rocm_delta_hh_128_v4, 128u, 16u, 4u, false, false)
-RDH_PAIR(rocm_delta_hh_64, 64u, 8u, 2u, false, false)
+DH_PAIR(rocm_delta_hh_one128_v2, ROCM_CDH_BOUNDS, 128u, 16u, 2u, true, true)
+DH_PAIR(rocm_delta_hh_one128_v4, ROCM_CDH_BOUNDS, 128u, 16u, 4u, true, true)
+DH_PAIR(rocm_delta_hh_dec128_v2, ROCM_CDH_BOUNDS, 128u, 16u, 2u, true, false)
+DH_PAIR(rocm_delta_hh_dec128_v4, ROCM_CDH_BOUNDS, 128u, 16u, 4u, true, false)
+DH_PAIR(rocm_delta_hh_128_v2, ROCM_CDH_BOUNDS, 128u, 16u, 2u, false, false)
+DH_PAIR(rocm_delta_hh_128_v4, ROCM_CDH_BOUNDS, 128u, 16u, 4u, false, false)
+DH_PAIR(rocm_delta_hh_64, ROCM_CDH_BOUNDS, 64u, 8u, 2u, false, false)
 
 #endif
 
