@@ -81,9 +81,15 @@ pub fn one(dir: &Path) -> Result<(), Failure> {
     let probes = names::PROBES.lock().expect("no probe panics").clone();
     let mut graphs = Vec::new();
     for p in &probes {
+        let mut pairs = Vec::new();
+        if p.claims.len() == p.weights.len() {
+            for ((w, shape), c) in p.weights.iter().zip(&p.shapes).zip(&p.claims) {
+                pairs.push(json!([w, shape, c.name, c.rows, c.parts]));
+            }
+        }
         graphs.push(json!({
             "weights": p.weights.len(), "used": p.used, "missing": p.missing,
-            "misfit": p.misfit, "ambiguous": p.ambiguous,
+            "misfit": p.misfit, "ambiguous": p.ambiguous, "pairs": pairs,
         }));
     }
     let mut used: BTreeSet<&str> = BTreeSet::new();
@@ -227,6 +233,7 @@ fn repo(from: &Path, work: &Path) -> Result<Value, Failure> {
     let tensors = patterns::read(from)?;
     sparse(&dir.join("model.safetensors"), &tensors)?;
     let mut out = child(&dir)?;
+    std::fs::write(from.join("truth.json"), serde_json::to_vec(&out["graphs"])?)?;
     if out["graphs"].as_array().is_none_or(Vec::is_empty) {
         out["as"] = json!(aliases(from, &dir)?);
     }
@@ -234,6 +241,7 @@ fn repo(from: &Path, work: &Path) -> Result<Value, Failure> {
     if let Some(graphs) = out["graphs"].as_array_mut() {
         for g in graphs {
             g["used"] = json!(g["used"].as_array().map_or(0, Vec::len));
+            g.as_object_mut().map(|g| g.remove("pairs"));
         }
     }
     let config: Value = serde_json::from_slice(&std::fs::read(from.join("config.json"))?)?;
@@ -250,8 +258,16 @@ fn repo(from: &Path, work: &Path) -> Result<Value, Failure> {
 
 pub fn run(work: &Path) -> Result<(), Failure> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let only = match std::env::var("WEIGHTMAP_ONLY") {
+        Ok(file) => Some(std::fs::read_to_string(file)?),
+        Err(_) => None,
+    };
     for e in std::fs::read_dir(corpus())? {
         let path = e?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if only.as_ref().is_some_and(|o| !o.contains(name)) {
+            continue;
+        }
         if path.join("meta.json").exists() {
             dirs.push(path);
         }

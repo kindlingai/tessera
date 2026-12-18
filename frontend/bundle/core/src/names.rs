@@ -313,6 +313,10 @@ fn chunked(want: Option<&Vec<usize>>, slice: &Slice, cursor: &mut usize) -> Opti
 #[derive(Clone, Debug)]
 pub struct Probe {
     pub weights: Vec<String>,
+    /// Each weight's shape, where every axis is a constant.
+    pub shapes: Vec<Option<Vec<usize>>>,
+    /// Each weight's claim, when every weight resolved.
+    pub claims: Vec<Claim>,
     /// Slices the matched weights use.
     pub used: Vec<String>,
     pub missing: Vec<String>,
@@ -332,8 +336,11 @@ fn probe(g: &Graph, claims: &[Claim], failed: &Unresolved) {
         }
     }
     let weights = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+    let shapes = g.weights.iter().map(|w| wanted(g, &w.ty.shape)).collect();
     PROBES.lock().expect("no probe panics").push(Probe {
         weights,
+        shapes,
+        claims: claims.to_vec(),
         used,
         missing: failed.missing.clone(),
         misfit: failed.misfit.clone(),
