@@ -61,7 +61,11 @@ impl Transport for Pair {
         self.send.send(part.to_vec()).map_err(|_| err())?;
         let peer = self.recv.recv().map_err(|_| err())?;
         let (a, b) = (part.to_vec(), peer);
-        Ok(if self.rank == 0 { vec![a, b] } else { vec![b, a] })
+        Ok(if self.rank == 0 {
+            vec![a, b]
+        } else {
+            vec![b, a]
+        })
     }
 }
 

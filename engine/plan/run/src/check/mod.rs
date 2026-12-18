@@ -12,12 +12,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tessera_profile::check::{Collected, check_source, file_failed, verify};
-pub use tessera_profile::check::{CheckConfig, CheckReport, KernelResult};
 use tessera_engine_settings::{Backend, Settings};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_gpukit::{Error as GpuError, Limits};
 use tessera_lower::{Plan, Source, Step};
+pub use tessera_profile::check::{CheckConfig, CheckReport, KernelResult};
+use tessera_profile::check::{Collected, check_source, file_failed, verify};
 
 /// Applies disk-cache and NVRTC flag settings before offline checks.
 pub fn configure(settings: &Settings) {

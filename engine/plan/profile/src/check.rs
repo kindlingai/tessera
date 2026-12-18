@@ -480,7 +480,10 @@ fn resolve_ptxas(cfg: &CheckConfig) -> Result<Option<PathBuf>, Error> {
     }
     if let Some(path) = &cfg.ptxas {
         if !path.is_file() {
-            return Err(Error::Cuda(format!("ptxas not found at {}", path.display())));
+            return Err(Error::Cuda(format!(
+                "ptxas not found at {}",
+                path.display()
+            )));
         }
         return Ok(Some(path.clone()));
     }
