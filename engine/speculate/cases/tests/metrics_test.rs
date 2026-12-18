@@ -12,7 +12,7 @@ use tessera_trace::Norm;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// Serializes these tests. A panicked holder still releases it.
+/// Serializes these tests, also after a test panics.
 fn metrics_lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
