@@ -52,7 +52,7 @@ static __device__ __forceinline__ bool topk_block_or(u32 p, u32 tid, u32* flag) 
     if (tid == 0u) *flag = 0u;
     prim::block_sync();
     bool w = topk_any(p != 0u);
-    if ((tid & 31u) == 0u && w) *flag = 1u;
+    if ((tid & 31u) == 0u && w) topk_add_smem(flag, 1u);
     prim::block_sync();
     bool r = (*flag != 0u);
     prim::block_sync();
