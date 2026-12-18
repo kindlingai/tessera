@@ -4,9 +4,9 @@ use tessera_cuda_mhc as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, Shape, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{Backend, Device, Pins, Settings, Source, knob_faults, lower};
+use tessera_lower::{Arg, Backend, Device, Pins, Settings, Source, knob_faults, lower};
 use tessera_rule_cases::testing::cuda::cuda_settings;
 use tessera_rule_cases::testing::{gpu_runs, tuned};
 use tessera_run::open;
@@ -15,14 +15,18 @@ use tessera_trace::{Model, Norm, Port, Tensor as TrTensor, Vector, Weights};
 
 use DimName::{Hidden, Rows};
 const STREAMS: DimName = DimName::named("Streams");
-const K_READ: &str = "cuda_wide_read";
-const K_READ_NORM: &str = "cuda_wide_read_norm";
-const K_WRITE: &str = "cuda_wide_write";
-const K_FUSED: &str = "cuda_wide_write_read_norm";
-const R_READ: &str = "rocm_wide_read";
-const R_READ_NORM: &str = "rocm_wide_read_norm";
-const R_WRITE: &str = "rocm_wide_write";
-const R_FUSED: &str = "rocm_wide_write_read_norm";
+const CUDA_KS: [&str; 4] = [
+    "cuda_wide_read",
+    "cuda_wide_read_norm",
+    "cuda_wide_write",
+    "cuda_wide_write_read_norm",
+];
+const ROCM_KS: [&str; 4] = [
+    "rocm_wide_read",
+    "rocm_wide_read_norm",
+    "rocm_wide_write",
+    "rocm_wide_write_read_norm",
+];
 
 #[derive(Weights)]
 struct WideW {
@@ -36,13 +40,6 @@ struct WideW {
     gain: Norm,
 }
 
-fn port(s: Shape) -> Port {
-    Port {
-        role: Role::Logits,
-        ty: TensorType::new(s, DType::F32),
-    }
-}
-
 fn wide_read(streams: &TrTensor, logit: &Vector) -> TrTensor {
     let w = logit
         .stored()
@@ -52,33 +49,23 @@ fn wide_read(streams: &TrTensor, logit: &Vector) -> TrTensor {
     streams.mix(1, &w)
 }
 
-fn wide_write(
-    streams: &TrTensor,
-    upd: &TrTensor,
-    w_logit: &Vector,
-    r_logit: &Vector,
-    max_forget: f32,
-) -> TrTensor {
-    let w = w_logit
-        .stored()
-        .act(Act::Sigmoid)
-        .scale(2.0)
-        .reshape(vec![1u64.into(), STREAMS.into(), 1u64.into()])
-        .expand(0, Rows)
-        .expand(2, Hidden);
-    let ret = r_logit
+fn wide_write(s: &TrTensor, u: &TrTensor, wl: &Vector, rl: &Vector, mf: f32) -> TrTensor {
+    let b = |x: TrTensor| {
+        x.reshape(vec![1u64.into(), STREAMS.into(), 1u64.into()])
+            .expand(0, Rows)
+            .expand(2, Hidden)
+    };
+    let w = b(wl.stored().act(Act::Sigmoid).scale(2.0));
+    let ret = b(rl
         .stored()
         .scale(-1.0)
         .act(Act::Sigmoid)
-        .scale(-max_forget)
-        .shift(1.0)
-        .reshape(vec![1u64.into(), STREAMS.into(), 1u64.into()])
-        .expand(0, Rows)
-        .expand(2, Hidden);
-    let u = upd
+        .scale(-mf)
+        .shift(1.0));
+    let u = u
         .reshape(vec![Rows.into(), 1u64.into(), Hidden.into()])
         .expand(1, STREAMS);
-    streams.mul(&ret).add(&u.mul(&w))
+    s.mul(&ret).add(&u.mul(&w))
 }
 
 #[derive(Clone, Copy)]
@@ -93,71 +80,44 @@ enum Mode {
 
 fn wide_graph(rows: u64, streams: u64, dim: u64, mode: Mode) -> Graph {
     let dims = [(Rows, rows), (STREAMS, streams), (Hidden, dim)]
-        .into_iter()
         .map(|(n, v)| Dim::fixed(n, v))
-        .collect();
+        .into();
     let m = Model::new(dims);
     let w: WideW = tessera_trace::declare(&m);
-    let p_s = port([Rows, STREAMS, Hidden].into());
-    let p_u = port([Rows, Hidden].into());
+    let port = |s: Shape| Port {
+        role: Role::Logits,
+        ty: TensorType::new(s, DType::F32),
+    };
+    let (p_s, p_u) = (
+        port([Rows, STREAMS, Hidden].into()),
+        port([Rows, Hidden].into()),
+    );
+    let rn = |s: &TrTensor, l: &Vector| wide_read(s, l).rms_norm(&w.gain, 1e-5);
+    let wr = |s: &TrTensor, u: &TrTensor| wide_write(s, u, &w.write_logit, &w.retention_logit, 0.1);
+    if matches!(mode, Mode::Read | Mode::ReadNorm) {
+        let [s] = m.entry(EntryKind::Forward, [p_s]);
+        let y = match mode {
+            Mode::Read => wide_read(&s.scale(1.0), &w.read_logit),
+            _ => rn(&s.scale(1.0), &w.read_logit),
+        };
+        return m.finish([(Role::Logits, &y)]);
+    }
+    let [s, u] = m.entry(EntryKind::Forward, [p_s, p_u]);
+    let pre = s.scale(1.0);
+    let next = wr(&pre, &u.scale(1.0));
     match mode {
-        Mode::Read => {
-            let [s] = m.entry(EntryKind::Forward, [p_s]);
-            let y = wide_read(&s.scale(1.0), &w.read_logit);
-            m.finish([(Role::Logits, &y)])
-        }
-        Mode::ReadNorm => {
-            let [s] = m.entry(EntryKind::Forward, [p_s]);
-            let y = wide_read(&s.scale(1.0), &w.read_logit).rms_norm(&w.gain, 1e-5);
-            m.finish([(Role::Logits, &y)])
-        }
-        Mode::Write => {
-            let [s, u] = m.entry(EntryKind::Forward, [p_s, p_u]);
-            let next = wide_write(
-                &s.scale(1.0),
-                &u.scale(1.0),
-                &w.write_logit,
-                &w.retention_logit,
-                0.1,
-            );
-            m.finish([(Role::Logits, &next)])
-        }
-        Mode::FusedSingle => {
-            let [s, u] = m.entry(EntryKind::Forward, [p_s, p_u]);
-            let next = wide_write(
-                &s.scale(1.0),
-                &u.scale(1.0),
-                &w.write_logit,
-                &w.retention_logit,
-                0.1,
-            );
-            let y = wide_read(&next, &w.read_logit).rms_norm(&w.gain, 1e-5);
-            m.finish([(Role::Logits, &y)])
-        }
-        Mode::FusedMulti => {
-            let [s, u] = m.entry(EntryKind::Forward, [p_s, p_u]);
-            let next = wide_write(
-                &s.scale(1.0),
-                &u.scale(1.0),
-                &w.write_logit,
-                &w.retention_logit,
-                0.1,
-            );
-            let y = wide_read(&next, &w.read_logit).rms_norm(&w.gain, 1e-5);
-            m.finish([(Role::Logits, &y), (Role::Logits, &next.scale(1.0))])
-        }
-        Mode::FusedFanOut => {
-            let [s, u] = m.entry(EntryKind::Forward, [p_s, p_u]);
-            let pre = s.scale(1.0);
-            let short = wide_read(&pre, &w.retention_logit).rms_norm(&w.gain, 1e-5);
-            let next = wide_write(&pre, &u.scale(1.0), &w.write_logit, &w.retention_logit, 0.1);
-            let post = wide_read(&next, &w.read_logit).rms_norm(&w.gain, 1e-5);
-            m.finish([
-                (Role::Logits, &short),
-                (Role::Logits, &post),
-                (Role::Logits, &next.scale(1.0)),
-            ])
-        }
+        Mode::Write => m.finish([(Role::Logits, &next)]),
+        Mode::FusedSingle => m.finish([(Role::Logits, &rn(&next, &w.read_logit))]),
+        Mode::FusedMulti => m.finish([
+            (Role::Logits, &rn(&next, &w.read_logit)),
+            (Role::Logits, &next.scale(1.0)),
+        ]),
+        Mode::FusedFanOut => m.finish([
+            (Role::Logits, &rn(&pre, &w.retention_logit)),
+            (Role::Logits, &rn(&next, &w.read_logit)),
+            (Role::Logits, &next.scale(1.0)),
+        ]),
+        _ => unreachable!(),
     }
 }
 
@@ -200,37 +160,24 @@ fn wide_residual_plans() {
     let dev = Device::guess(&Settings::default())
         .on(Platform::preset("cuda", "sm_121").expect("sm_121"))
         .pinned(Pins::all(BF16_FORM));
-    check_plans(&dev, [K_READ, K_READ_NORM, K_WRITE, K_FUSED]);
+    check_plans(&dev, CUDA_KS);
 }
 
-fn check_gpu(
+fn eval_gpu(
     g: &Graph,
     dev: &Device,
     s: &Settings,
-    weights: &[Tensor],
-    inputs: &[Tensor],
-    (max_diff, min_cos): (f32, f32),
-) -> Vec<&'static str> {
+    w: &[Tensor],
+    xs: &[Tensor],
+) -> (Vec<&'static str>, Vec<Tensor>) {
     let plan = lower(g, 0, &[], dev).expect("lower");
     let names = plan.steps.iter().map(|st| st.kernel.name()).collect();
     let mut sess = open(plan, s).expect("open");
-    for (idx, wt) in weights.iter().enumerate() {
+    for (idx, wt) in w.iter().enumerate() {
         sess.load(idx as u32, wt.view()).expect("load weight");
     }
-    let refs: Vec<_> = inputs.iter().map(Tensor::view).collect();
-    let actual = sess.run(&refs).expect("run gpu");
-    let expected = run(g, weights, 0, inputs).expect("run interp");
-    assert_eq!(actual.len(), expected.len());
-    for (got, want) in actual.iter().zip(expected) {
-        let gv = got.view().to_f32().expect("gpu f32");
-        let wv = want.floats().expect("ref f32");
-        let (diff, cos) = (max_abs_diff(&gv, wv), cosine_f32(&gv, wv));
-        assert!(
-            gv.iter().all(|v| v.is_finite()) && diff <= max_diff && cos >= min_cos,
-            "diff={diff} cos={cos}"
-        );
-    }
-    names
+    let refs: Vec<_> = xs.iter().map(Tensor::view).collect();
+    (names, sess.run(&refs).expect("run gpu"))
 }
 
 fn run_case(
@@ -238,7 +185,7 @@ fn run_case(
     s: &Settings,
     dev: &Device,
     (mode, rows, dim, want): (Mode, usize, usize, &str),
-    tol: (f32, f32),
+    (max_diff, min_cos): (f32, f32),
 ) {
     let w = wide_weights(rng, 3, dim);
     let s_in = draw(rng, &[rows, 3, dim], 0.5);
@@ -247,8 +194,30 @@ fn run_case(
         _ => vec![s_in, draw(rng, &[rows, dim], 0.5)],
     };
     let g = wide_graph(rows as u64, 3, dim as u64, mode);
-    let ks = check_gpu(&g, dev, s, &w, &xs, tol);
+    let (ks, actual) = eval_gpu(&g, dev, s, &w, &xs);
     assert!(ks.contains(&want), "dim={dim} want={want} got={ks:?}");
+    let expected = run(&g, &w, 0, &xs).expect("run interp");
+    assert_eq!(actual.len(), expected.len());
+    for (got, want) in actual.iter().zip(expected) {
+        let (gv, wv) = (got.view().to_f32().unwrap(), want.floats().unwrap());
+        let (diff, cos) = (max_abs_diff(&gv, wv), cosine_f32(&gv, wv));
+        assert!(
+            gv.iter().all(|v| v.is_finite()) && diff <= max_diff && cos >= min_cos,
+            "diff={diff} cos={cos}"
+        );
+    }
+}
+
+fn full_pins(f: &'static dyn Load) -> Pins {
+    Pins::all(f).activations(f).outputs(f)
+}
+
+fn tune_wr(dev: &Device, w: u8, cs: u8) -> Device {
+    let (a, b) = (
+        format!("rocm_wide_residual:waves64={w}"),
+        format!("rocm_wide_residual:cache_slots={cs}"),
+    );
+    tuned(dev, &[&a, &b])
 }
 
 #[test]
@@ -258,13 +227,13 @@ fn wide_residual_parity() {
     for (form, tol) in [(F32_FORM, (5e-5, 0.999999)), (BF16_FORM, (3e-2, 0.9998))] {
         let dev = Device::guess(&s).pinned(Pins::all(form));
         for case in [
-            (Mode::Read, 1usize, 128usize, K_READ),
-            (Mode::ReadNorm, 4, 3072, K_READ_NORM),
-            (Mode::Write, 4, 3072, K_WRITE),
-            (Mode::FusedSingle, 1, 3072, K_FUSED),
-            (Mode::FusedMulti, 4, 3072, K_FUSED),
-            (Mode::FusedMulti, 2, 5632, K_FUSED),
-            (Mode::FusedMulti, 2, 8192, K_FUSED),
+            (Mode::Read, 1usize, 128usize, CUDA_KS[0]),
+            (Mode::ReadNorm, 4, 3072, CUDA_KS[1]),
+            (Mode::Write, 4, 3072, CUDA_KS[2]),
+            (Mode::FusedSingle, 1, 3072, CUDA_KS[3]),
+            (Mode::FusedMulti, 4, 3072, CUDA_KS[3]),
+            (Mode::FusedMulti, 2, 5632, CUDA_KS[3]),
+            (Mode::FusedMulti, 2, 8192, CUDA_KS[3]),
         ] {
             run_case(&mut rng, &s, &dev, case, tol);
         }
@@ -275,28 +244,40 @@ fn wide_residual_parity() {
 fn rocm_wide_residual_plans() {
     let cu = include_str!("../src/wide_residual.cu");
     assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Rocm) == 0);
-    let dev = Device::guess(&Settings::default())
-        .on(Platform::preset("rocm", "gfx1151").expect("gfx1151"))
-        .pinned(Pins::all(BF16_FORM));
-    check_plans(&dev, [R_READ, R_READ_NORM, R_WRITE, R_FUSED]);
+    let rocm = |arch| {
+        Device::guess(&Settings::default())
+            .on(Platform::preset("rocm", arch).expect(arch))
+            .pinned(full_pins(BF16_FORM))
+    };
+    let dev = rocm("gfx1151");
+    check_plans(&dev, ROCM_KS);
     let fan = planned_kernels(&wide_graph(2048, 3, 3072, Mode::FusedFanOut), &dev);
-    assert!(
-        fan.contains(&R_READ_NORM) && fan.contains(&R_FUSED) && !fan.contains(&R_WRITE),
-        "fan={fan:?}"
-    );
+    assert!(fan.contains(&ROCM_KS[1]) && fan.contains(&ROCM_KS[3]) && !fan.contains(&ROCM_KS[2]));
     let g = wide_graph(1, 3, 3072, Mode::FusedMulti);
-    let d1 = tuned(
-        &dev,
-        &[
-            "rocm_wide_residual:waves64=8",
-            "rocm_wide_residual:cache_slots=2",
-            "rocm_wide_residual:waves_per_eu=4",
-        ],
-    );
+    let no_wr = |gr: &Graph, d: &Device| {
+        planned_kernels(gr, d)
+            .iter()
+            .all(|k| !k.starts_with("rocm_wide"))
+    };
+    assert!(no_wr(&g, &rocm("gfx942")));
+    assert!(no_wr(
+        &wide_graph(1, 3, 3072, Mode::Read),
+        &tune_wr(&dev, 16, 8)
+    ));
+    let d1 = tuned(&tune_wr(&dev, 8, 2), &["rocm_wide_residual:waves_per_eu=4"]);
     let [p0, p1] = [&dev, &d1].map(|d| lower(&g, 0, &[], d).expect("lower"));
-    let [s0, s1] = [&p0, &p1].map(|p| p.steps.iter().find(|s| s.kernel.name() == R_FUSED).unwrap());
+    let [s0, s1] = [&p0, &p1].map(|p| {
+        p.steps
+            .iter()
+            .find(|s| s.kernel.name() == ROCM_KS[3])
+            .unwrap()
+    });
+    assert!(matches!(
+        s0.kernel.launches(s0)[0].args.last(),
+        Some(Arg::Value(b)) if b.as_slice() == 255u32.to_ne_bytes()
+    ));
     let Source::Fixed { text, .. } = s1.kernel.source() else {
-        panic!("expected fixed source");
+        panic!("fixed source")
     };
     let src = text[Backend::Rocm];
     assert!(
@@ -313,29 +294,46 @@ fn rocm_wide_residual_parity() {
         return;
     };
     let (mut rng, base) = (Noise(0x51A0_0777), Device::guess(&s));
+    if base.platform.limits.lanes != 32 {
+        return;
+    }
     for (form, tol) in [(F32_FORM, (5e-5, 0.999999)), (BF16_FORM, (3e-2, 0.9998))] {
-        let dev = base.clone().pinned(Pins::all(form));
-        let d_alt = tuned(
-            &dev,
-            &[
-                "rocm_wide_residual:waves64=8",
-                "rocm_wide_residual:cache_slots=2",
-            ],
-        );
-        for (mode, rows, dim, alt, want) in [
-            (Mode::Read, 1usize, 128usize, false, R_READ),
-            (Mode::ReadNorm, 4, 3072, false, R_READ_NORM),
-            (Mode::ReadNorm, 2, 5632, false, R_READ_NORM),
-            (Mode::Write, 4, 3072, false, R_WRITE),
-            (Mode::FusedSingle, 1, 3072, false, R_FUSED),
-            (Mode::FusedMulti, 132, 3072, false, R_FUSED),
-            (Mode::FusedMulti, 2, 5632, false, R_FUSED),
-            (Mode::FusedMulti, 2, 8192, false, R_FUSED),
-            (Mode::FusedFanOut, 4, 3072, false, R_FUSED),
-            (Mode::FusedMulti, 4, 3072, true, R_FUSED),
+        let dev = base.clone().pinned(full_pins(form));
+        let alt = tune_wr(&dev, 8, 2);
+        for (mode, rows, dim, use_alt, want) in [
+            (Mode::Read, 1usize, 128usize, false, ROCM_KS[0]),
+            (Mode::ReadNorm, 4, 3072, false, ROCM_KS[1]),
+            (Mode::ReadNorm, 2, 5632, false, ROCM_KS[1]),
+            (Mode::Write, 4, 3072, false, ROCM_KS[2]),
+            (Mode::FusedSingle, 1, 3072, false, ROCM_KS[3]),
+            (Mode::FusedMulti, 132, 3072, false, ROCM_KS[3]),
+            (Mode::FusedMulti, 2, 5632, false, ROCM_KS[3]),
+            (Mode::FusedMulti, 2, 8192, false, ROCM_KS[3]),
+            (Mode::FusedFanOut, 4, 3072, false, ROCM_KS[3]),
+            (Mode::FusedMulti, 4, 3072, true, ROCM_KS[3]),
         ] {
-            let d = if alt { &d_alt } else { &dev };
+            let d = if use_alt { &alt } else { &dev };
             run_case(&mut rng, &s, d, (mode, rows, dim, want), tol);
         }
+    }
+    let bf = base.pinned(full_pins(BF16_FORM));
+    let (g, dim) = (wide_graph(1, 2, 3072, Mode::FusedMulti), 3072usize);
+    let wt = [
+        Tensor::f32(vec![2], vec![0.0; 2]),
+        Tensor::f32(vec![2], vec![0.0; 2]),
+        Tensor::f32(vec![2], vec![100.0; 2]),
+        Tensor::f32(vec![dim], vec![1.0; dim]),
+    ];
+    let mut sv = vec![1.0f32; dim];
+    sv.extend(vec![-1.0f32; dim]);
+    let ins = [
+        Tensor::f32(vec![1, 2, dim], sv),
+        Tensor::f32(vec![1, dim], vec![1.0 / 256.0; dim]),
+    ];
+    let [(_, a), (_, b)] = [&bf, &tune_wr(&bf, 2, 1)].map(|d| eval_gpu(&g, d, &s, &wt, &ins));
+    let f32v = |t: &Tensor| t.view().to_f32().unwrap();
+    assert!((f32v(&a[0])[0] - 0.5254).abs() < 1e-2);
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(max_abs_diff(&f32v(x), &f32v(y)), 0.0);
     }
 }

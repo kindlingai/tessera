@@ -78,14 +78,16 @@ impl WideSpec {
         }
     }
 
+    fn tu_smem(&self) -> usize {
+        (self.threads / 32 + MAX_STREAMS * 3 + self.cache_slots * 4 * self.threads) * 4
+    }
+
     fn smem(&self) -> usize {
         match self.kind {
             WideKind::Read => MAX_STREAMS * 4,
             WideKind::ReadNorm(_) => (self.threads / 32 + MAX_STREAMS) * 4,
             WideKind::Write { .. } => MAX_STREAMS * 2 * 4,
-            WideKind::WriteReadNorm { .. } => {
-                (self.threads / 32 + MAX_STREAMS * 3 + self.cache_slots * 4 * self.threads) * 4
-            }
+            WideKind::WriteReadNorm { .. } => self.tu_smem(),
         }
     }
 
@@ -370,7 +372,7 @@ impl WideResidual {
     accepts = spec_accepts,
     emits = spec_emits,
     emits_at = spec_emits_at,
-    needs = needs(Backend::Rocm, self.spec.smem(), self.spec.threads),
+    needs = needs(Backend::Rocm, self.spec.tu_smem(), self.spec.threads),
     source = self.source(),
     launches = spec_launches,
     load = spec_load,

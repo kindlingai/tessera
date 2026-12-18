@@ -24,17 +24,20 @@ TESSERA_FN float wr_scalar(const void* p, u32 idx, bool bf16) {
                 : static_cast<const float*>(p)[idx];
 }
 
-TESSERA_FN float4 wr_load4(const void* p, u64 off, bool bf16) {
-    if (!bf16) {
-        return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
-    }
-    uint2 v = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off);
+TESSERA_FN float4 wr_unpack_bf16x4(uint2 v) {
     return make_float4(
         __uint_as_float(v.x << 16u),
         __uint_as_float(v.x & 0xFFFF0000u),
         __uint_as_float(v.y << 16u),
         __uint_as_float(v.y & 0xFFFF0000u)
     );
+}
+
+TESSERA_FN float4 wr_load4(const void* p, u64 off, bool bf16) {
+    if (!bf16) {
+        return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+    }
+    return wr_unpack_bf16x4(*reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
 }
 
 TESSERA_FN void wr_store4(void* p, u64 off, float4 v, bool bf16) {
@@ -113,7 +116,13 @@ TESSERA_FN float4 wr_step_write(
             fmaf(st.w, rs, u.w * ws)
         );
         if (emit_out) {
-            wr_store4(streams_out, so, ns, sob);
+            if (sob) {
+                uint2 pk = make_uint2(prim::to_bf16x2(ns.x, ns.y), prim::to_bf16x2(ns.z, ns.w));
+                *reinterpret_cast<uint2*>(static_cast<u16*>(streams_out) + so) = pk;
+                ns = wr_unpack_bf16x4(pk);
+            } else {
+                *reinterpret_cast<float4*>(static_cast<float*>(streams_out) + so) = ns;
+            }
         }
         if (rw != nullptr) {
             acc = wr_fma4(ns, rw[s], acc);
