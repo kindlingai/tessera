@@ -4198,7 +4198,6 @@ dependencies = [
  "tessera-grammar",
  "tessera-http",
  "tessera-loopguard",
- "tessera-script",
  "tessera-task-derive",
  "tessera-testkit",
  "tessera-tokenize",
