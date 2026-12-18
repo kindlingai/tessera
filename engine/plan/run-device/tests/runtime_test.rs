@@ -704,7 +704,7 @@ fn kv_runner(flags: [(bool, bool); 2]) -> Box<dyn Run> {
     device::<TinyDevice>(plan, &settings(None)).unwrap()
 }
 
-/// Demotes page 0 to host page 1, then promotes page 1.
+/// Demotes page 0 to host page 1, then promotes it.
 fn kv_round_trip(r: &mut dyn Run) {
     assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
     assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
