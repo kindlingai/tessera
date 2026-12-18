@@ -1,11 +1,12 @@
 //! Lowers an engine's graph under another recipe, without its runner.
 
+use crate::add_frame_dim;
 use crate::recipe::ring_chunk;
 use crate::variants::{
     Variant, Variants, bucket_ranks, graph_row_cap, pick_graph, row_bucket_capped,
 };
 use serde::Deserialize;
-use tessera_engine_hooks::{Error, Row, add_frame_dim, context_bucket, resolve_engine};
+use tessera_engine_hooks::{Error, Row, context_bucket, resolve_engine};
 use tessera_graph::DimName::{self, Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Device, Plan, Recipe, Report, Wants};
