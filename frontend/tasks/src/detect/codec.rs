@@ -452,7 +452,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.order.push_back(key.clone());
     }
 
-    /// The value for `key`, which becomes the most recent.
+    /// The value for `key`. The key becomes the newest.
     pub(crate) fn get(&mut self, key: &K) -> Option<&mut V> {
         if self.map.contains_key(key) {
             self.touch(key);
