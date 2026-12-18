@@ -55,13 +55,13 @@ pub use tessera_engine_forward::recipe::{
     layer_knobs, lower_recipe,
 };
 pub use tessera_engine_forward::{
-    DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner, diffusers_offload, split_batch,
+    BoundedKvConfig, BoundedKvMode, DenseScorer, LiveMark, Lower, Model, ModelInput, StepInput,
+    StepRunner, diffusers_offload, split_batch,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
-    BoundedKvConfig, BoundedKvMode, Cancel, Error, Event, LiveMark, PhaseState, Place, Read,
-    Reason, Request, Row, Sink, ThinkLimit, ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt,
-    VisualSpan, row_bucket,
+    Cancel, Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
+    ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
 };
 pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
@@ -112,7 +112,7 @@ pub use tessera_lower::{
     Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form, kept_row_widths,
     knobs, labels, rules,
 };
-pub use tessera_mem::{block, ec_mxfp8, form as storage, mxfp8, rocmfpx, trellis};
+pub use tessera_mem::{block, ec_mxfp8, fitq, form as storage, mxfp8, rocmfpx, trellis};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
@@ -292,7 +292,7 @@ impl Engine {
         recipe: &Recipe,
         settings: &Settings,
         place: Option<&Place>,
-        bounded_plan: Option<tessera_engine_hooks::BoundedKvPlan>,
+        bounded_plan: Option<tessera_engine_forward::BoundedKvPlan>,
         run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn Run>, Error>,
     ) -> Result<Self, Error> {
         tessera_run::configure(settings);
