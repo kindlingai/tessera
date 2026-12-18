@@ -237,13 +237,13 @@ TESSERA_FN void rg_sigmoid_row(
         if (!(best > neg_inf)) break;
 
         // The first winning lane owns the lowest tied ID.
-        u32 winner = __ffsll(__ballot(best == local)) - 1;
+        u32 winner = __builtin_ctz(__builtin_amdgcn_ballot_w32(best == local));
         u32 slot = SLOTS;
 #pragma unroll
         for (u32 j = SLOTS; j-- > 0;) {
             if (keys[j] == best) slot = j;
         }
-        u32 idx = winner * SLOTS + __shfl(slot, winner);
+        u32 idx = winner * SLOTS + __builtin_amdgcn_ds_bpermute(winner << 2u, slot);
         float cand = 0.0f;
 #pragma unroll
         for (u32 j = 0; j < SLOTS; j++) {

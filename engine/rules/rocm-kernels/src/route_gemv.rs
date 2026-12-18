@@ -593,6 +593,14 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
     };
     let tune = port.tune(&tree.knobs, &target);
     let max_groups = RouteTune::at(&tree.knobs, target).swiglu_groups();
+    // Reserve two strides for the next paired dot comparison.
+    let pair_stride = 2 * tune.warps() * 32 * 8;
+    if (!sigmoid || has_scale || swi_n > 0) && k_dim - 8 > u32::MAX as usize - pair_stride {
+        return None;
+    }
+    if swi_n > 0 && swi_n - 1 > u32::MAX as usize - swi_n.min(max_groups) {
+        return None;
+    }
     let kernel = RocmRouteGemv {
         rows,
         width,

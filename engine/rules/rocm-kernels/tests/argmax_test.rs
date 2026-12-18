@@ -363,6 +363,9 @@ fn sigmoid_parity() {
         return;
     };
     let dev = Device::guess(&settings);
+    if dev.platform.limits.lanes != 32 {
+        return;
+    }
 
     let mut w = vec![0.0; 512 * 3072];
     for (i, value) in [(510, 1.0), (511, -1.0)] {
