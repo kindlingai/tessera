@@ -220,7 +220,12 @@ impl Klein {
     }
 
     fn open_flow(&self, progress: &Progress) -> Result<Field, Error> {
-        let sizes = [1, self.pipeline.rows, self.largest * self.largest];
+        let seqs = if self.pipeline.kind == Kind::Two && self.pipeline.guidance > 1.0 {
+            2
+        } else {
+            1
+        };
+        let sizes = [seqs, self.pipeline.rows, self.largest * self.largest];
         let flowing = progress.step("transformer", Unit::Items, None);
         let (dir, settings, pair, prog) = (
             &self.dir,
@@ -347,7 +352,23 @@ impl Klein {
             None => self.flow.insert(self.open_flow(&quiet)?),
         };
         let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
+        let batch_cfg = self.pipeline.kind == Kind::Two && neg.is_some();
+        let both_text = batch_cfg.then(|| {
+            let n = neg.as_ref().expect("neg");
+            let mut v = Vec::with_capacity(text.len() + n.len());
+            v.extend_from_slice(&text);
+            v.extend_from_slice(n);
+            v
+        });
         let velocity = |x: &[f32], at| {
+            if let Some(bt) = &both_text {
+                let mut bx = Vec::with_capacity(x.len() * 2);
+                bx.extend_from_slice(x);
+                bx.extend_from_slice(x);
+                let out = flow.velocity(&bx, bt, grid, at)?;
+                let (pos, neg_v) = out.split_at(x.len());
+                return Ok(guide(pos, neg_v.to_vec(), guidance));
+            }
             let pos = flow.velocity(x, &text, grid, at)?;
             match &neg {
                 Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, grid, at)?, guidance)),
