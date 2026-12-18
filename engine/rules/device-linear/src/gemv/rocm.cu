@@ -119,17 +119,23 @@ TESSERA_FN void gemv_coop_run(const X* __restrict__ x, const W* __restrict__ w,
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = warp / NW, w_in = warp % NW;
     __shared__ float sm[NW > 1u ? G : 1u][NW > 1u ? NW : 1u];
-    for (u32 base = blockIdx.x * G; base < n; base += gridDim.x * G) {
+    if (u64(blockIdx.x) * G >= n) return;
+    for (u32 base = blockIdx.x * G;; base += gridDim.x * G) {
         u32 row = base + g;
         if (row < n) {
             const W* wr = w + u64(row) * k;
             float s[U] = {};
-            u32 kk = (w_in * 32u + lane) * (16u / sizeof(W));
-            for (; kk + (U - 1u) * STEP < k; kk += U * STEP) {
+            const u32 offset = (w_in * 32u + lane) * (16u / sizeof(W));
+            const u32 count = offset < k ? (k - 1u - offset) / STEP + 1u : 0u;
+            u32 i = 0u;
+            for (; i + U <= count; i += U) {
 #pragma unroll
-                for (u32 u = 0u; u < U; u++) s[u] += dot16(wr, x, kk + u * STEP);
+                for (u32 u = 0u; u < U; u++) s[u] += dot16(wr, x, offset + (i + u) * STEP);
             }
-            for (; kk < k; kk += STEP) s[0] += dot16(wr, x, kk);
+#pragma unroll
+            for (u32 u = 0u; u < U - 1u; u++) {
+                if (u < count - i) s[0] += dot16(wr, x, offset + (i + u) * STEP);
+            }
             float v = 0.0f;
 #pragma unroll
             for (u32 u = 0u; u < U; u++) v += s[u];
@@ -156,8 +162,9 @@ TESSERA_FN void gemv_coop_run(const X* __restrict__ x, const W* __restrict__ w,
                     y[row] = dl_gemv_act(tot, mode, a, b, other, row);
                 }
             }
-            if (base + gridDim.x * G < n) prim::block_sync();
         }
+        if (gridDim.x > (n - 1u - base) / G) break;
+        if constexpr (NW > 1u) prim::block_sync();
     }
 }
 
