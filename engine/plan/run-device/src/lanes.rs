@@ -1,6 +1,7 @@
 //! Lanes beside compute: their sync events and staged copies.
 
 use crate::paged::bound;
+use tessera_gpukit::Error as GpuError;
 use tessera_gpukit::device::COPY_LANE;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_lower::kernels::{Batches, Ring};
@@ -15,16 +16,14 @@ const _: () = assert!(tessera_steps::hazard::COPY_LANE == tessera_gpukit::device
 
 /// Device calls that keep a [`LaneSync`]'s events.
 pub(crate) trait LaneEvents {
-    fn begin<D: Device>(&self, ctx: &D) -> Result<(), tessera_gpukit::Error>;
-    fn before<D: Device>(&self, ctx: &D, rel: usize, lane: u8)
-        -> Result<(), tessera_gpukit::Error>;
-    fn after<D: Device>(&self, ctx: &D, rel: usize, lane: u8)
-        -> Result<(), tessera_gpukit::Error>;
-    fn finish<D: Device>(&self, ctx: &D) -> Result<(), tessera_gpukit::Error>;
+    fn begin<D: Device>(&self, ctx: &D) -> Result<(), GpuError>;
+    fn before<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError>;
+    fn after<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError>;
+    fn finish<D: Device>(&self, ctx: &D) -> Result<(), GpuError>;
 }
 
 impl LaneEvents for LaneSync {
-    fn begin<D: Device>(&self, ctx: &D) -> Result<(), tessera_gpukit::Error> {
+    fn begin<D: Device>(&self, ctx: &D) -> Result<(), GpuError> {
         if !self.active {
             return Ok(());
         }
@@ -35,12 +34,7 @@ impl LaneEvents for LaneSync {
         Ok(())
     }
 
-    fn before<D: Device>(
-        &self,
-        ctx: &D,
-        rel: usize,
-        lane: u8,
-    ) -> Result<(), tessera_gpukit::Error> {
+    fn before<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError> {
         if !self.active {
             return Ok(());
         }
@@ -51,12 +45,7 @@ impl LaneEvents for LaneSync {
         Ok(())
     }
 
-    fn after<D: Device>(
-        &self,
-        ctx: &D,
-        rel: usize,
-        lane: u8,
-    ) -> Result<(), tessera_gpukit::Error> {
+    fn after<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError> {
         if self.active
             && let Some(ev) = self.records[rel]
         {
@@ -65,7 +54,7 @@ impl LaneEvents for LaneSync {
         Ok(())
     }
 
-    fn finish<D: Device>(&self, ctx: &D) -> Result<(), tessera_gpukit::Error> {
+    fn finish<D: Device>(&self, ctx: &D) -> Result<(), GpuError> {
         if !self.active {
             return Ok(());
         }

@@ -251,4 +251,3 @@ fn step_hazards(
             .zip(wait_of[i])
             .is_some_and(|(sj, si)| hazards(steps[sj], steps[si], turns))
 }
-
