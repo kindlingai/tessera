@@ -78,6 +78,31 @@ impl WideSpec {
         }
     }
 
+    fn base(kind: WideKind, rows: usize, streams: usize, dim: usize, bf16: u8) -> Self {
+        Self {
+            kind,
+            rows,
+            streams,
+            dim,
+            bf16,
+            threads: THREADS,
+            cache_slots: CACHE_SLOTS,
+        }
+    }
+
+    fn base_key(&self) -> (u8, usize, usize, usize, u8, bool, usize, usize) {
+        (
+            self.kind_idx() as u8,
+            self.rows,
+            self.streams,
+            self.dim,
+            self.bf16,
+            self.emit_streams(),
+            self.threads,
+            self.cache_slots,
+        )
+    }
+
     fn tu_smem(&self) -> usize {
         (self.threads / 32 + MAX_STREAMS * 3 + self.cache_slots * 4 * self.threads) * 4
     }
@@ -323,41 +348,7 @@ impl WideResidual {
     ];
 
     fn key(&self) -> u64 {
-        let s = self.spec;
-        load_key((
-            s.kind_idx() as u8,
-            s.rows,
-            s.streams,
-            s.dim,
-            s.bf16,
-            s.emit_streams(),
-            self.tune,
-        ))
-    }
-
-    fn tuned(
-        tree: &Tree,
-        kind: WideKind,
-        rows: usize,
-        streams: usize,
-        dim: usize,
-        bf16: u8,
-        port: &'static base::Port,
-    ) -> Self {
-        let tune = port.tune(&tree.knobs, &plan_target(tree, rows));
-        Self {
-            spec: WideSpec {
-                kind,
-                rows,
-                streams,
-                dim,
-                bf16,
-                threads: THREADS,
-                cache_slots: CACHE_SLOTS,
-            },
-            port,
-            tune,
-        }
+        load_key((self.spec.base_key(), self.tune))
     }
 }
 
@@ -398,19 +389,7 @@ impl RocmWideResidual {
     ];
 
     fn key(&self) -> u64 {
-        let s = self.spec;
-        load_key((
-            "rocm",
-            s.kind_idx() as u8,
-            s.rows,
-            s.streams,
-            s.dim,
-            s.bf16,
-            s.emit_streams(),
-            s.threads,
-            s.cache_slots,
-            self.waves_per_eu,
-        ))
+        load_key(("rocm", self.spec.base_key(), self.waves_per_eu))
     }
 
     fn source(&self) -> Source {
@@ -428,30 +407,6 @@ impl RocmWideResidual {
             cuda_prefixed(rocm_wr_source(), defs),
             Self::META[self.spec.kind_idx()].1,
         )
-    }
-
-    fn tuned(
-        tree: &Tree,
-        kind: WideKind,
-        rows: usize,
-        streams: usize,
-        dim: usize,
-        bf16: u8,
-    ) -> Self {
-        let target = plan_target(tree, rows);
-        let tune = RocmTune::at(&tree.knobs, target);
-        Self {
-            spec: WideSpec {
-                kind,
-                rows,
-                streams,
-                dim,
-                bf16,
-                threads: tune.waves64() * 64,
-                cache_slots: tune.cache_slots(),
-            },
-            waves_per_eu: tune.waves_per_eu(),
-        }
     }
 }
 
@@ -649,7 +604,7 @@ fn match_wide_write(tree: &Tree, at: T) -> Option<WideWriteMatch> {
 fn propose_wide_write<K: Kernel + 'static>(
     tree: &Tree,
     at: T,
-    mk: &impl Fn(WideKind, usize, usize, usize, u8) -> K,
+    mk: &impl Fn(WideSpec) -> K,
 ) -> Option<Vec<Draft>> {
     let wm = match_wide_write(tree, at)?;
     let mask = bf16_mask(&[
@@ -659,16 +614,11 @@ fn propose_wide_write<K: Kernel + 'static>(
         form_bf16(tree.node(wm.retention_logit).form)?,
         form_bf16(writable(tree.node(at).form))?,
     ]);
-    let k = mk(
-        WideKind::Write {
-            w_scale: wm.w_scale,
-            max_forget: wm.max_forget,
-        },
-        wm.rows,
-        wm.streams,
-        wm.dim,
-        mask,
-    );
+    let kind = WideKind::Write {
+        w_scale: wm.w_scale,
+        max_forget: wm.max_forget,
+    };
+    let k = mk(WideSpec::base(kind, wm.rows, wm.streams, wm.dim, mask));
     let reads = [wm.streams_in, wm.update, wm.write_logit, wm.retention_logit];
     Some(vec![Draft::new(k, reads, wm.rows * wm.streams * wm.dim)])
 }
@@ -679,7 +629,7 @@ fn propose_fused_norm<K: Kernel + 'static>(
     rm: &WideReadMatch,
     gain: T,
     eps: f32,
-    mk: &impl Fn(WideKind, usize, usize, usize, u8) -> K,
+    mk: &impl Fn(WideSpec) -> K,
 ) -> Option<Draft> {
     let write_id = rm.streams_in;
     let wm = match_wide_write(tree, write_id)?;
@@ -702,18 +652,13 @@ fn propose_fused_norm<K: Kernel + 'static>(
         form_bf16(writable(tree.node(at).form))?,
         s_out_bf16,
     ]);
-    let k = mk(
-        WideKind::WriteReadNorm {
-            w_scale: wm.w_scale,
-            max_forget: wm.max_forget,
-            eps,
-            emit_streams,
-        },
-        rm.rows,
-        rm.streams,
-        rm.dim,
-        mask,
-    );
+    let kind = WideKind::WriteReadNorm {
+        w_scale: wm.w_scale,
+        max_forget: wm.max_forget,
+        eps,
+        emit_streams,
+    };
+    let k = mk(WideSpec::base(kind, rm.rows, rm.streams, rm.dim, mask));
     let reads = [
         wm.streams_in,
         wm.update,
@@ -732,7 +677,7 @@ fn propose_fused_norm<K: Kernel + 'static>(
 fn propose_wide_read<K: Kernel + 'static>(
     tree: &Tree,
     at: T,
-    mk: &impl Fn(WideKind, usize, usize, usize, u8) -> K,
+    mk: &impl Fn(WideSpec) -> K,
 ) -> Option<Vec<Draft>> {
     let end = tree.node(at);
     let (mix_t, norm) = match end.term {
@@ -762,7 +707,13 @@ fn propose_wide_read<K: Kernel + 'static>(
             form_bf16(tree.node(gain).form)?,
             form_bf16(writable(end.form))?,
         ]);
-        let k = mk(WideKind::ReadNorm(eps), rm.rows, rm.streams, rm.dim, mask);
+        let k = mk(WideSpec::base(
+            WideKind::ReadNorm(eps),
+            rm.rows,
+            rm.streams,
+            rm.dim,
+            mask,
+        ));
         drafts.push(Draft::new(
             k,
             [rm.streams_in, rm.read_logit, gain],
@@ -774,7 +725,13 @@ fn propose_wide_read<K: Kernel + 'static>(
             form_bf16(tree.node(rm.read_logit).form)?,
             form_bf16(writable(end.form))?,
         ]);
-        let k = mk(WideKind::Read, rm.rows, rm.streams, rm.dim, mask);
+        let k = mk(WideSpec::base(
+            WideKind::Read,
+            rm.rows,
+            rm.streams,
+            rm.dim,
+            mask,
+        ));
         drafts.push(Draft::new(
             k,
             [rm.streams_in, rm.read_logit],
@@ -787,21 +744,29 @@ fn propose_wide_read<K: Kernel + 'static>(
 fn propose_with<K: Kernel + 'static>(
     tree: &Tree,
     at: T,
-    mk: impl Fn(WideKind, usize, usize, usize, u8) -> K,
+    mk: impl Fn(WideSpec) -> K,
 ) -> Option<Vec<Draft>> {
     propose_wide_read(tree, at, &mk).or_else(|| propose_wide_write(tree, at, &mk))
 }
 
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
-    propose_with(tree, at, |kind, rows, streams, dim, bf16| {
-        WideResidual::tuned(tree, kind, rows, streams, dim, bf16, port)
+    propose_with(tree, at, |spec| WideResidual {
+        spec,
+        port,
+        tune: port.tune(&tree.knobs, &plan_target(tree, spec.rows)),
     })
     .map(Ok)
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_with(tree, at, |kind, rows, streams, dim, bf16| {
-        RocmWideResidual::tuned(tree, kind, rows, streams, dim, bf16)
+    propose_with(tree, at, |mut spec| {
+        let tune = RocmTune::at(&tree.knobs, plan_target(tree, spec.rows));
+        spec.threads = tune.waves64() * 64;
+        spec.cache_slots = tune.cache_slots();
+        RocmWideResidual {
+            spec,
+            waves_per_eu: tune.waves_per_eu(),
+        }
     })
 }
 
