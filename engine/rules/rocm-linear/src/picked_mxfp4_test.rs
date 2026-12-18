@@ -264,10 +264,13 @@ fn check_mx4_edges(env: &GpuEnv) {
 
 fn check_mx4_lowers() {
     assert_eq!(bare_bounds(rocm_mx4_source(), Backend::Rocm), 0);
-    assert_bad_knobs(&Device::default(), &[
-        "rocm_picked_mxfp4:waves_per_eu=0",
-        "rocm_picked_mxfp4:tile_mode=4",
-    ]);
+    assert_bad_knobs(
+        &Device::default(),
+        &[
+            "rocm_picked_mxfp4:waves_per_eu=0",
+            "rocm_picked_mxfp4:tile_mode=4",
+        ],
+    );
     let rdna = rdna3_platform();
     let src = |p: &tessera_lower::Plan| fixed_rocm(p.steps[0].kernel.source());
     for bf16 in [false, true] {

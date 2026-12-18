@@ -5,13 +5,6 @@ use crate::{
     softcap_test::{inkling_moe_graph, moe_pins},
 };
 use tessera_cuda_rocm_attention as _;
-pub(crate) use tessera_rule_cases::cases;
-pub(crate) use tessera_rule_cases::testing::rocm::{
-    dev_on, draw_f32, draw_vec, fixed_rocm, guess_on, load_all, rdna3_platform, rdna4_platform,
-    rocm_gpu_setup, run_close,
-};
-pub(crate) use tessera_rule_cases::testing::trellis::low;
-pub(crate) use tessera_rule_cases::testing::{assert_bad_knobs, tuned};
 use tessera_cuda_rocm_trellis::rocm_trellis_source;
 use tessera_device_linear::rocm_gemv_source;
 use tessera_gpukit::backend::Backend;
@@ -27,9 +20,16 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Source, Weight, explain, lower};
 use tessera_mem::trellis;
+pub(crate) use tessera_rule_cases::cases;
+pub(crate) use tessera_rule_cases::testing::rocm::{
+    dev_on, draw_f32, draw_vec, fixed_rocm, guess_on, load_all, rdna3_platform, rdna4_platform,
+    rocm_gpu_setup, run_close,
+};
+pub(crate) use tessera_rule_cases::testing::trellis::low;
+pub(crate) use tessera_rule_cases::testing::{assert_bad_knobs, tuned};
 use tessera_run::open;
-use tessera_testkit::graphs::{linear, push_node, turned, with_epi};
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::{linear, push_node, turned, with_epi};
 
 /// Bias GELU variants and residual add, with residual flags.
 fn epi_graphs(base: &Graph, with_bias: bool, with_swiglu: bool) -> Vec<(Graph, bool)> {

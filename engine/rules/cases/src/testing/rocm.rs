@@ -68,7 +68,11 @@ pub fn draw_f32(shape: Vec<usize>, scale: f32, bias: f32, rng: &mut Noise) -> Te
 }
 
 /// The unpacked reference and upload of `vals` packed in `form`.
-pub fn packed_ref(form: &'static dyn Load, shape: Vec<usize>, vals: &[f32]) -> (Tensor, Option<Weight>) {
+pub fn packed_ref(
+    form: &'static dyn Load,
+    shape: Vec<usize>,
+    vals: &[f32],
+) -> (Tensor, Option<Weight>) {
     let bytes = form.pack(vals);
     let ref_t = Tensor::f32(shape, form.unpack_all(&bytes));
     (ref_t, Some(Weight::Packed(form, bytes)))
