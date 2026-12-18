@@ -33,6 +33,7 @@ fn cuda_sm121(kept: &'static dyn Load) -> Device {
         driver: String::new(),
         limits: Limits {
             group_bytes: 48 * 1024,
+            dynamic_group_bytes: 99 * 1024,
             ..Limits::assumed()
         },
         units: 48,
@@ -767,7 +768,7 @@ fn ds41_pmx4_parity() {
     );
     assert!(has_e(&p64, "ds41_mx4_gu_q_bm64") && has_e(&p64, "ds41_mx4_dmres_sq_bf16"));
     let p640 = lower(&g_lo, 0, &[(Rows, 640)], &dev).unwrap();
-    assert!(has_e(&p640, "ds41_mx4_gu_q") && has_e(&p640, "ds41_mx4_dmres_sq_bf16"));
+    assert!(has_e(&p640, "ds41_mx4_guq_bn96") && has_e(&p640, "ds41_mx4_dmres_sq_bf16"));
     let p_add = lower(&with_bias_out(g_lo.clone(), 512), 0, &[(Rows, 64)], &dev).unwrap();
     assert_eq!(p_add.steps.last().unwrap().kernel.name(), "ds41_mx4_dmix");
     assert_eq!(p_add.steps.len(), p64.steps.len());
@@ -800,15 +801,12 @@ fn ds41_pmx4_parity() {
     .unwrap();
     let plat = open(p0, &s).unwrap().platform();
     let mut rng = Noise(0x504D_5834);
-    for (rows, ex, tk, hid, ffn, lim, bf16) in [
-        (1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true),
-        (5, 16, 6, 512, 576, 10.0, true),
-        (5, 16, 6, 1024, 576, 0.0, false),
-        (64, 16, 6, 512, 576, 10.0, true),
-        (64, 16, 6, 512, 576, 10.0, false),
-        (192, 16, 6, 512, 576, 10.0, true),
-        (192, 16, 6, 512, 576, 10.0, false),
-    ] {
+    #[rustfmt::skip]
+    let cases = [(1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true), (1, 16, 6, 1024, 576, 10.0, false),
+        (5, 16, 6, 512, 576, 10.0, true), (5, 8, 6, 1024, 576, 0.0, false),
+        (64, 16, 6, 512, 576, 10.0, true), (64, 16, 6, 512, 576, 10.0, false),
+        (192, 16, 6, 512, 576, 10.0, true), (192, 16, 6, 512, 576, 10.0, false)];
+    for (rows, ex, tk, hid, ffn, lim, bf16) in cases {
         let add_b = rows >= 64;
         let g = {
             let base = moe_down_graph(256, [ex, tk, hid, ffn], lim);
