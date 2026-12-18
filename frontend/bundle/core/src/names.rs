@@ -309,7 +309,7 @@ fn chunked(want: Option<&Vec<usize>>, slice: &Slice, cursor: &mut usize) -> Opti
     })
 }
 
-/// What one `resolve` call matched, for coverage reports.
+/// The matches of one `resolve` call, for coverage reports.
 #[derive(Clone, Debug)]
 pub struct Probe {
     pub weights: Vec<String>,

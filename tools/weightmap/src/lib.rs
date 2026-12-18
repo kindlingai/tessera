@@ -20,7 +20,7 @@ pub struct Opts {
     pub workers: usize,
     /// Requests in flight while fetching.
     pub fetches: usize,
-    /// Seconds one repo build may take.
+    /// The time limit for one repo build, in seconds.
     pub limit: u64,
     /// A file that lists the repo folders to build.
     pub only: Option<PathBuf>,

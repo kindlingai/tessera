@@ -8,11 +8,11 @@ pub enum Detect {
     Config(fn(&Value) -> bool),
     /// A tensor name segment that only this convention uses.
     Segment(&'static [&'static str]),
-    /// Nothing in the release shows it. The architecture names it.
+    /// Only the architecture declares it.
     Declared,
 }
 
-/// What a convention does to the stored values.
+/// The change a convention makes to stored values.
 pub enum Effect {
     /// One tensor holds several graph weights, in this row order.
     Split(&'static [&'static str]),

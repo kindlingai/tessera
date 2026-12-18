@@ -83,7 +83,7 @@ const VOCAB: &[(&str, &[&str])] = &[
     ("o_norm", &["o_norm"]),
 ];
 
-/// Endings of quantization companions. The loader pairs them.
+/// Endings of quantization companions, paired by the loader.
 const COMPANIONS: &[&str] = &[
     "weight_scale_inv",
     "weight_scale",
