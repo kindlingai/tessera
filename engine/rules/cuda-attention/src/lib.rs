@@ -18,7 +18,7 @@ mod tune;
 
 #[cfg(test)]
 use indexer::check_indexer;
-pub use indexer::{IndexerSite, indexer_args, indexer_site};
+pub use indexer::{indexer_args, indexer_site};
 pub use stage::{KeptSpan, io_forms, kept_stride, page_shift, parse_span};
 use stage::{StageHost, kept_context};
 pub use tune::wave_splits;
