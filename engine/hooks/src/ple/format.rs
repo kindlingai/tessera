@@ -1,21 +1,50 @@
 //! Parallel decoders, fixtures and rank-sharding for host PLE tables.
 
 use std::io;
-use tessera_graph::{Bf16, E4M3};
+use tessera_graph::{Bf16, E4M3, F16};
 use tessera_kv::file_at::RangeCache;
 pub use tessera_kv::ple_io::PleShard;
 pub(super) use tessera_kv::ple_io::pad_tail;
+use tessera_mem::fitq;
 use tessera_mem::ple::{PleRowFormat, decode_fp8_e8m0};
 
 /// Maximum launch rows eligible for decode head-sharding.
 pub const HEAD_SHARD_MAX_ROWS: usize = 256;
-pub(super) const DIRECT_MIN_BYTES: u64 = 1 << 30;
+const DIRECT_MIN_BYTES: u64 = 1 << 30;
 /// Cap on per-rank resident sharded scale tables (4 GiB).
 const SCALE_RAM_CAP: u64 = 4 << 30;
 /// Host RAM reserve kept above resident scales and cache.
 const SCALE_RESERVE: u64 = 6 << 30;
 /// Small scale tables load regardless of host reserve.
 const SCALE_TINY_BYTES: u64 = 64 << 20;
+
+/// Total on-disk data and scale bytes across PLE tables.
+pub(super) fn ple_disk_bytes(cfg: &super::PleConfig) -> u64 {
+    let mut total = 0u64;
+    for t in &cfg.tables {
+        let dim = t.row_dim.unwrap_or(cfg.row_dim);
+        let row =
+            (t.format.disk_bytes(dim) as u64).saturating_add(t.format.scale_bytes(dim) as u64);
+        for s in &t.shards {
+            total = total.saturating_add(s.rows.saturating_mul(row));
+        }
+    }
+    total
+}
+
+/// Returns whether PLE tables exceed host page-cache headroom.
+pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
+    if table_bytes < DIRECT_MIN_BYTES {
+        return false;
+    }
+    let Some(avail) = mem_avail else {
+        return true;
+    };
+    let need = table_bytes
+        .saturating_mul(2)
+        .max(table_bytes.saturating_add(SCALE_RESERVE));
+    avail < need
+}
 
 /// Minimum decoded floats before fanning out across worker threads.
 pub(super) const PAR_DECODE_ELEMS: usize = 524_288;
@@ -86,7 +115,10 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
     let (dim, rb, sb) = (t.row_dim, t.disk_bytes as u64, t.scale_bytes as u64);
     let nt = decode_threads(t.misses.len(), dim);
     let one = |s: &super::ShardSpan, id: u64, rel: usize, dr: u64, sc: f32, dst: &mut [f32]| {
-        if matches!(t.cfg.format, PleRowFormat::Fp8E8m0Group32) {
+        if matches!(
+            t.cfg.format,
+            PleRowFormat::Fp8E8m0Group32 | PleRowFormat::FitqInt8Row
+        ) {
             let sp = if s.scale_bytes > 0 {
                 let o = s.scale_buf_off + (dr * sb) as usize;
                 &t.scale_buf[o..o + t.scale_bytes]
@@ -96,7 +128,12 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
                     .and_then(|c| c.get(id, t.scale_bytes))
                     .expect("PLE scale")
             };
-            decode_fp8_e8m0(&t.read_buf[rel..rel + t.disk_bytes], sp, dst);
+            if matches!(t.cfg.format, PleRowFormat::FitqInt8Row) {
+                let scale = F16(u16::from_le_bytes([sp[0], sp[1]]));
+                fitq::decode_int8_row(&t.read_buf[rel..rel + t.disk_bytes], scale, dst);
+            } else {
+                decode_fp8_e8m0(&t.read_buf[rel..rel + t.disk_bytes], sp, dst);
+            }
         } else {
             t.decode(id, &t.read_buf[rel..rel + t.cache_bytes], sc, dst);
         }

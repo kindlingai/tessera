@@ -2203,6 +2203,8 @@ dependencies = [
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
+ "tessera-fitq",
  "tessera-frontend-registry",
  "tessera-overlay",
  "tessera-testkit",
@@ -2220,6 +2222,8 @@ dependencies = [
  "tessera-chat-formats",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
+ "tessera-fitq",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2234,6 +2238,7 @@ dependencies = [
  "tessera-bundle-moe",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-testkit",
 ]
 
@@ -2246,6 +2251,7 @@ dependencies = [
  "tessera-bundle-core",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2325,7 +2331,6 @@ dependencies = [
  "tessera-pagecache",
  "tessera-testkit",
  "thiserror",
- "ureq",
 ]
 
 [[package]]
@@ -2547,6 +2552,22 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-cuda-fitq"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -2897,11 +2918,14 @@ dependencies = [
 name = "tessera-engine-forward"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-host",
  "tessera-interp",
  "tessera-lower",
+ "tessera-mem",
  "tessera-models",
  "tessera-rules",
  "tessera-run",
@@ -2919,7 +2943,6 @@ dependencies = [
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",
- "tessera-host",
  "tessera-interp",
  "tessera-kernel-registry",
  "tessera-kv",
@@ -2928,7 +2951,6 @@ dependencies = [
  "tessera-models",
  "tessera-run",
  "tessera-testkit",
- "tessera-trace",
  "thiserror",
 ]
 
@@ -2955,6 +2977,34 @@ dependencies = [
  "tessera-recipe",
  "tessera-tasks",
  "tessera-tokenize",
+]
+
+[[package]]
+name = "tessera-exlr8"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-frontend-settings",
+ "tessera-http",
+ "tessera-pagecache",
+ "tessera-testkit",
+ "ureq",
+]
+
+[[package]]
+name = "tessera-fitq"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3396,6 +3446,25 @@ name = "tessera-metal-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernel-registry",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-metal-trellis",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-metal-trellis"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
@@ -3406,7 +3475,6 @@ dependencies = [
  "tessera-mem",
  "tessera-metal-trellis-a8",
  "tessera-rule-cases",
- "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -3577,6 +3645,7 @@ dependencies = [
  "tessera-device-grid",
  "tessera-engine",
  "tessera-engine-settings",
+ "tessera-exlr8",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
@@ -3683,8 +3752,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-script",
@@ -3810,6 +3879,7 @@ dependencies = [
  "tessera-cuda-delta",
  "tessera-cuda-dflash",
  "tessera-cuda-ds41",
+ "tessera-cuda-fitq",
  "tessera-cuda-gqa256",
  "tessera-cuda-head",
  "tessera-cuda-int8",
@@ -3839,6 +3909,7 @@ dependencies = [
  "tessera-metal-delta",
  "tessera-metal-kernels",
  "tessera-metal-linear",
+ "tessera-metal-trellis",
  "tessera-rocm-kernels",
  "tessera-rocm-linear",
  "tessera-rule-cases",
@@ -4224,6 +4295,17 @@ dependencies = [
  "thiserror",
  "wasmi",
  "wat",
+]
+
+[[package]]
+name = "tessera-weightmap"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-bundle-core",
+ "tessera-http",
+ "ureq",
 ]
 
 [[package]]
