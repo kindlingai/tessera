@@ -2818,8 +2818,8 @@ dependencies = [
  "tessera-kernel-registry",
  "tessera-lower",
  "tessera-mem",
+ "tessera-profile",
  "tessera-run",
- "tessera-run-device",
 ]
 
 [[package]]
