@@ -306,7 +306,7 @@ pub(crate) fn resolve_target_vocab(
         )
         .into());
     };
-    // Header-only snapshots hold no tensor data to hash.
+    // Header-only snapshots skip content hashes.
     if !tessera_exlr8::is_headers(target_dir) {
         let sidecar = target_dir.join("hashes").join(format!("{rel}.sha256"));
         tessera_exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))

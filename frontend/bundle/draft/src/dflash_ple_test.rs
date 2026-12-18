@@ -37,10 +37,9 @@ fn target_vocab_resolution() {
         let msg = resolve(&tgt, &drf, &drf, &tv).unwrap_err().to_string();
         assert!(msg.contains(w), "{msg}");
     }
-    let (ht, hd) = (d.join("hf-headers/tgt"), d.join("hf-headers/drf"));
-    put(ht.join("dense/exlr8-vocab.safetensors"), b"header-only");
-    let hover = put(hd.join(f), b"header-only");
-    assert_eq!(resolve(&ht, &hd, &hd, &mk(f, &z, &z)).unwrap(), hover);
+    let (h, n) = (d.join("hf-headers"), "exlr8-vocab.safetensors");
+    let v = put(h.join(n), b"header-only");
+    assert_eq!(resolve(&h, &h, &h, &mk(n, &z, &z)).unwrap(), v);
 }
 
 #[test]
