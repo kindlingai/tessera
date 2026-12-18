@@ -3724,10 +3724,14 @@ dependencies = [
 name = "tessera-profile"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "serde",
+ "tessera-codegen",
  "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-lower",
  "tessera-testkit",
+ "toml",
 ]
 
 [[package]]
@@ -3979,8 +3983,6 @@ dependencies = [
 name = "tessera-run"
 version = "0.1.0"
 dependencies = [
- "libc",
- "serde",
  "serde_json",
  "tessera-codegen",
  "tessera-engine-comm",
@@ -3999,7 +4001,6 @@ dependencies = [
  "tessera-testkit",
  "tessera-trace",
  "thiserror",
- "toml",
 ]
 
 [[package]]
