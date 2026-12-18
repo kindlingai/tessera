@@ -212,6 +212,7 @@ pub struct Engine {
     ranks: Option<tessera_run::Ranks>,
     /// Host n-gram embedding table for models with a PLE port.
     ple: Option<PleStore>,
+    ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
     disk: Option<tessera_kv::DiskKv>,
@@ -441,12 +442,20 @@ impl Engine {
             )?,
             None => (None, false, None, 0),
         };
+        let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
         let split_owned = split
             .as_ref()
             .zip(owned.as_ref())
-            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn));
+            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn, max_unshard));
         let owned_sync = place.and_then(|_| {
-            owned::fallback_pair(own_src, &split, own_rows, used_attn, pending, host_need)
+            owned::fallback_pair(
+                own_src,
+                &split,
+                (own_rows, max_unshard),
+                used_attn,
+                pending,
+                host_need,
+            )
         });
         let engine = Self {
             graph,
@@ -485,6 +494,7 @@ impl Engine {
             carry: ranks::ProfileCarry::default(),
             ranks: None,
             ple: None,
+            ple_guard: None,
             slot_visual: vec![None; slots],
             disk: None,
             pending_copies: Vec::new(),
