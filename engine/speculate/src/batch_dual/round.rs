@@ -606,9 +606,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             let df_k = item.seq.suffix.draft_k(k);
             let (observe, lp) = D::observe(&item.d, &item.spec);
             let ctx = (self.core.max_ctx, &mut self.core.hash);
-            let v = item
-                .seq
-                .verified((off, k), &mut out, ctx, rule);
+            let v = item.seq.verified((off, k), &mut out, ctx, rule);
             v.mark(&mut keep);
             let trackers = (&mut item.seq, &mut item.rates, &mut item.spec);
             let adaptive = &mut self.cfg.adaptive;
