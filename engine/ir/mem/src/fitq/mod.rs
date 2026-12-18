@@ -611,65 +611,59 @@ impl Form for FitqMix {
             ));
         }
         if outer == meta.experts && whole == meta.n && inner == meta.k {
-            let mut bufs = Vec::with_capacity(meta.experts);
-            let mut metas = Vec::with_capacity(meta.experts);
-            for e in 0..meta.experts {
-                let (off, code, unit) = read_mix_entry(bytes, e)?;
-                let len = payload_bytes(code, meta.n, meta.k, meta.rot_in, meta.rot_out);
-                let mm = MatrixMeta {
-                    n: meta.n,
-                    k: meta.k,
-                    rot_in: meta.rot_in,
-                    rot_out: meta.rot_out,
-                    unit,
-                    code,
-                };
-                bufs.push(slice_payload_rows(
-                    mm,
-                    &bytes[off..off + len],
-                    first,
-                    count,
-                )?);
-                metas.push((code, unit));
-            }
-            let items: Vec<_> = metas
-                .iter()
-                .zip(&bufs)
-                .map(|(&(c, u), b)| (c, u, b.as_slice()))
-                .collect();
-            return Some(pack_mix(MixMeta { n: count, ..meta }, &items));
+            return slice_mix_axis(
+                meta,
+                bytes,
+                MixMeta { n: count, ..meta },
+                first,
+                count,
+                slice_payload_rows,
+            );
         }
         if outer == meta.experts * meta.n && whole == meta.k && inner == 1 {
-            let mut bufs = Vec::with_capacity(meta.experts);
-            let mut metas = Vec::with_capacity(meta.experts);
-            for e in 0..meta.experts {
-                let (off, code, unit) = read_mix_entry(bytes, e)?;
-                let len = payload_bytes(code, meta.n, meta.k, meta.rot_in, meta.rot_out);
-                let mm = MatrixMeta {
-                    n: meta.n,
-                    k: meta.k,
-                    rot_in: meta.rot_in,
-                    rot_out: meta.rot_out,
-                    unit,
-                    code,
-                };
-                bufs.push(slice_payload_cols(
-                    mm,
-                    &bytes[off..off + len],
-                    first,
-                    count,
-                )?);
-                metas.push((code, unit));
-            }
-            let items: Vec<_> = metas
-                .iter()
-                .zip(&bufs)
-                .map(|(&(c, u), b)| (c, u, b.as_slice()))
-                .collect();
-            return Some(pack_mix(MixMeta { k: count, ..meta }, &items));
+            return slice_mix_axis(
+                meta,
+                bytes,
+                MixMeta { k: count, ..meta },
+                first,
+                count,
+                slice_payload_cols,
+            );
         }
         None
     }
+}
+
+fn slice_mix_axis(
+    meta: MixMeta,
+    bytes: &[u8],
+    out_meta: MixMeta,
+    first: usize,
+    count: usize,
+    slice_fn: fn(MatrixMeta, &[u8], usize, usize) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let mut bufs = Vec::with_capacity(meta.experts);
+    let mut metas = Vec::with_capacity(meta.experts);
+    for e in 0..meta.experts {
+        let (off, code, unit) = read_mix_entry(bytes, e)?;
+        let len = payload_bytes(code, meta.n, meta.k, meta.rot_in, meta.rot_out);
+        let mm = MatrixMeta {
+            n: meta.n,
+            k: meta.k,
+            rot_in: meta.rot_in,
+            rot_out: meta.rot_out,
+            unit,
+            code,
+        };
+        bufs.push(slice_fn(mm, &bytes[off..off + len], first, count)?);
+        metas.push((code, unit));
+    }
+    let items: Vec<_> = metas
+        .iter()
+        .zip(&bufs)
+        .map(|(&(c, u), b)| (c, u, b.as_slice()))
+        .collect();
+    Some(pack_mix(out_meta, &items))
 }
 
 pub static FITQ_T2: Fitq = Fitq(FitqCode::T2);

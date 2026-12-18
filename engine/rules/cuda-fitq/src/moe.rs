@@ -28,7 +28,12 @@ tessera_device::device_module!(
     guess = GUESS * 0.05,
     order = Order::PerConfig,
     needs = needs(Backend::Cuda, prep_smem(self.k), PREP_THREADS),
-    accepts = moe_prep_accepts(self, input, form),
+    accepts = moe_accepts(
+        input,
+        form,
+        self.form,
+        plain_bf16(form) == Some((self.flags & FLAG_X_BF16) != 0),
+    ),
     emits = form.name() == "f32",
     source = moe_source_with("fitq_moe_prep", [("FITQ_SMEM", self.k.min(8192) + 32)]),
     launches = moe_prep_launches,
@@ -45,23 +50,28 @@ struct FitqMoePrep {
     form: &'static dyn Stored,
 }
 
-fn moe_prep_accepts(k: &FitqMoePrep, input: usize, form: &dyn Stored) -> bool {
+fn moe_accepts(input: usize, form: &dyn Stored, w_form: &dyn Stored, x_ok: bool) -> bool {
     match input {
-        0 => plain_bf16(form) == Some((k.flags & FLAG_X_BF16) != 0),
-        1 => form.name() == k.form.name(),
+        0 => x_ok,
+        1 => form.name() == w_form.name(),
         2 => form.name() == "u32",
         _ => false,
     }
 }
 
+fn moe_launch(step: &Step, dims: &[usize], shape: Shape, flags: u32) -> Vec<Launch> {
+    let mut launch = Launch::plain(step, dims, shape);
+    launch.args.push(Arg::value(&flags));
+    vec![launch]
+}
+
 fn moe_prep_launches(k: &FitqMoePrep, step: &Step) -> Vec<Launch> {
-    let mut launch = Launch::plain(
+    moe_launch(
         step,
         &[k.rows, k.k, k.repeat, k.first],
         k.shape().expect("grid"),
-    );
-    launch.args.push(Arg::value(&k.flags));
-    vec![launch]
+        k.flags,
+    )
 }
 
 fn moe_prep_load(k: &FitqMoePrep, _: usize) -> Option<Load> {
@@ -76,7 +86,7 @@ fn moe_prep_load(k: &FitqMoePrep, _: usize) -> Option<Load> {
     guess = GUESS * 0.1,
     order = Order::PerConfig,
     needs = needs(Backend::Cuda, self.ob * 4, GEMM_THREADS),
-    accepts = moe_gemm_accepts(self, input, form),
+    accepts = moe_accepts(input, form, self.form, form.name() == "f32"),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = moe_source_with("fitq_moe_gemm", []),
     launches = moe_gemm_launches,
@@ -94,23 +104,13 @@ struct FitqMoeGemm {
     form: &'static dyn Stored,
 }
 
-fn moe_gemm_accepts(k: &FitqMoeGemm, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == "f32",
-        1 => form.name() == k.form.name(),
-        2 => form.name() == "u32",
-        _ => false,
-    }
-}
-
 fn moe_gemm_launches(k: &FitqMoeGemm, step: &Step) -> Vec<Launch> {
-    let mut launch = Launch::plain(
+    moe_launch(
         step,
         &[k.rows, k.n, k.k, k.ob, k.first],
         k.shape().expect("grid"),
-    );
-    launch.args.push(Arg::value(&k.flags));
-    vec![launch]
+        k.flags,
+    )
 }
 
 fn moe_gemm_load(k: &FitqMoeGemm, _: usize) -> Option<Load> {
