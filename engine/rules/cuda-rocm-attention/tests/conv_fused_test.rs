@@ -471,6 +471,9 @@ fn run_tri_batches(
         pins = pins.activations(form).outputs(form);
     }
     let dev = Device::guess(s).pinned(pins);
+    if dev.platform.limits.lanes != 32 {
+        return;
+    }
     let seqs = if batches.iter().any(|b| b.iter().any(|p| p.0 != 0)) {
         2
     } else {

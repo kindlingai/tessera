@@ -198,7 +198,7 @@ TESSERA_FN u32 dense_rows(const u32* slots, const u32* positions, u32 rows) {
     for (u64 b = 0; b < rows; b += WARP_SZ) {
         u64 r = b + threadIdx.x;
         u64 pos = r < count ? start + r : last;
-        if (__ballot(r < rows && (slots[r] != 0u || positions[r] != pos))) return 0;
+        if (__builtin_amdgcn_ballot_w32(r < rows && (slots[r] != 0u || positions[r] != pos))) return 0;
     }
     return count;
 }
@@ -259,17 +259,25 @@ TESSERA_FN void rows_fused_impl(
     u32 lane = threadIdx.x, c = (cta_x * WARP_SZ + lane) << 2u, prev = 0u;
     bool on = c < width, seen = false;
     u64 base = (u64(s) * 3ull) * width + c;
+#if defined(TESSERA_HIP)
+    Tap4<W_BF16> taps4{};
+#else
     Tap4<W_BF16> taps4;
+#endif
     float4 h0 = zero4(), h1 = zero4(), h2 = zero4(), y = zero4(), bv = zero4();
     for (u64 b = 0ull; b < rows; b += WARP_SZ) {
         bool hit = (b + lane < rows) && (slots[b + lane] == s);
 #if defined(TESSERA_CUDA)
         u32 mask = __ballot_sync(0xFFFFFFFFu, hit);
 #else
-        u32 mask = u32(__ballot(hit));
+        u32 mask = __builtin_amdgcn_ballot_w32(hit);
 #endif
         while (mask != 0u) {
+#if defined(TESSERA_HIP)
+            u64 r = b + u64(__builtin_ctz(mask)), off = r * width + c;
+#else
             u64 r = b + u64(__ffs(mask) - 1), off = r * width + c;
+#endif
             mask &= mask - 1u;
             u32 pos = positions[r];
             if (seen && pos == prev) {
