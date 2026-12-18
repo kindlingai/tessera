@@ -10,6 +10,7 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_graph::DType;
 use tessera_lower::Slot;
+use tessera_run::run::Run;
 use tessera_run::{DeviceSampler, Drawn, Error, SampleRow, VerifyRow};
 
 const SCREEN_AB_KERNEL: &str = "cuda_dh_screen_ab";
