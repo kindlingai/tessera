@@ -5,15 +5,18 @@ use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
 use crate::suffix::{DFlashSuffix, MtpPolicy};
 use std::time::Instant;
-use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, Request, TapsBuf};
+use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Slot;
 pub(crate) use tessera_speculate_core::follow::ttt_observe_solo;
 pub(crate) use tessera_speculate_core::follow::{FNV_SEED, fnv_u32, span};
 use tessera_speculate_core::follow::{
-    SoloKept, agree_taps_runner, agree_target_prep, solo_max_ctx, solo_target_unmanaged,
+    SoloKept, agree_taps_runner, agree_target_prep, check_solo_pair, solo_max_ctx,
+    solo_target_unmanaged,
 };
 use tessera_speculate_draft::{Drafter, SoloPool, warm_solo_ple};
-use tessera_speculate_tree::{LogitsDraft, MarkovStep, TreeConfig, build_logits_at, build_markov_at};
+use tessera_speculate_tree::{
+    LogitsDraft, MarkovStep, TreeConfig, build_logits_at, build_markov_at,
+};
 
 macro_rules! spec_entry {
     (
@@ -630,7 +633,7 @@ pub(crate) fn run_dflash_req(
 ) -> Result<SpecStats, Error> {
     let (lim, bad) = (solo_max_ctx(target), solo_target_unmanaged(target));
     let mapped = drafter.agree_solo_cfg(target, lim, bad)?;
-    tessera_speculate_core::follow::check_solo_pair(target, drafter.tap_width(), None, None, false)?;
+    check_solo_pair(target, drafter.tap_width(), None, None, false)?;
     pol.suffix = pol.suffix.when(!req.guided && req.request.min_tokens == 0);
     drop_all_stages(drafter);
     let _ = drafter.drain_overlap();

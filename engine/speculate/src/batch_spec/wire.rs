@@ -7,8 +7,8 @@ use crate::spec_len::SpecLen;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Event, Reason, Request, Sink, queue_request};
 use tessera_models::dflash_ttt::TttState;
-pub(super) use tessera_speculate_core::follow::{bad_markers, clamp_ranked_req};
 use tessera_speculate_core::follow::decode_told;
+pub(super) use tessera_speculate_core::follow::{bad_markers, clamp_ranked_req};
 pub(crate) use tessera_speculate_core::follow::{
     check_grow_agree, check_step_agree, encode_grow, visual_delta,
 };

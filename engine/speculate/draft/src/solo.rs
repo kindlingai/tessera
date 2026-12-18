@@ -1,8 +1,8 @@
 //! Solo SPMD speculative loop and its request wire.
 
-use crate::spec_len::SpecStats;
 use crate::SoloPool;
 use crate::solo_pool::map_solo_lanes;
+use crate::spec_len::SpecStats;
 use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::lanes::Lanes;
