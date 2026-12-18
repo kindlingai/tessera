@@ -286,7 +286,7 @@ impl Recipe {
         }
         let dir = match (&self.weights.path, &self.weights.hf, &self.weights.magnet) {
             (Some(path), None, None) => self.dir.join(path),
-            (None, Some(hf), magnet) => {
+            (None, hf, magnet) if hf.is_some() || magnet.is_some() => {
                 let loaded;
                 let active = match settings {
                     Some(s) => s,
@@ -298,34 +298,8 @@ impl Recipe {
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
                 magnet::snapshot_remote(
                     &self.name,
-                    Some(hf.as_str()),
+                    hf.as_deref(),
                     magnet.as_deref(),
-                    self.weights.revision.as_deref(),
-                    cache,
-                    token,
-                    progress,
-                    self.weights.width,
-                    manifest,
-                    self.weights.file.as_deref(),
-                    self.drafts(),
-                    files,
-                    active,
-                )?
-            }
-            (None, None, Some(magnet)) => {
-                let loaded;
-                let active = match settings {
-                    Some(s) => s,
-                    None => {
-                        loaded = tessera_frontend_settings::read();
-                        &loaded
-                    }
-                };
-                let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
-                magnet::snapshot_remote(
-                    &self.name,
-                    None,
-                    Some(magnet.as_str()),
                     self.weights.revision.as_deref(),
                     cache,
                     token,

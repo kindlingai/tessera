@@ -24,23 +24,16 @@ fn p2p_catalog() {
     ]))
     .unwrap();
     let hit = |r, m| find_entry(&entries, (r, commit), m).unwrap();
+    let mhit = |m, r, f| find_entry_by_magnet(&entries, m, r, f);
+    let p = |a: &str, b: Option<&str>| (a.to_string(), b.map(str::to_string));
+    assert_eq!(hit("org/untyped", None), p("no-type", Some("main")));
+    assert_eq!(hit("org/dual", None), p("dual", Some("main")));
     assert_eq!(
-        hit("org/untyped", None),
-        ("no-type".into(), Some("main".into()))
+        mhit(&m_a, Some("v1"), None).unwrap(),
+        p("p2p-only", Some("v1"))
     );
-    assert_eq!(hit("org/dual", None), ("dual".into(), Some("main".into())));
-    assert_eq!(
-        find_entry_by_magnet(&entries, &m_a, Some("v1"), None).unwrap(),
-        ("p2p-only".into(), Some("v1".into()))
-    );
-    assert_eq!(
-        find_entry_by_magnet(&entries, &m_b32, None, None).unwrap(),
-        ("p2p-v1".into(), None)
-    );
+    assert_eq!(mhit(&m_b32, None, None).unwrap(), p("p2p-v1", None));
     let miss = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    assert_eq!(
-        find_entry_by_magnet(&entries, miss, None, Some("p2p-v1")).unwrap(),
-        ("p2p-v1".into(), None)
-    );
-    assert!(find_entry_by_magnet(&entries, &m_a, Some("v99"), None).is_err());
+    assert_eq!(mhit(miss, None, Some("p2p-v1")).unwrap(), p("p2p-v1", None));
+    assert!(mhit(&m_a, Some("v99"), None).is_err());
 }
