@@ -312,14 +312,17 @@ fn rg_load(k: &RocmRouteGemv, _: usize) -> Option<Load> {
             0
         }) as f64;
     let r = k.rows as f64;
+    // Count streaming weight vectors as in cooperative GEMV.
+    let sigmoid = matches!(k.route_mode, SIGMOID_SCORE | SIGMOID_LOGIT) && k.swi_n == 0;
+    let elements = 16 / w_width;
     Some(Load {
         threads: groups * threads,
         group: threads,
-        trips: k.k_dim.div_ceil(warps * 512 / w_width) as f64,
+        trips: k.k_dim.div_ceil(threads * elements) as f64,
         trip: Ops {
-            float: 4.0 * r,
+            float: if sigmoid { elements as f64 } else { 4.0 * r },
             int: 4.0 + r,
-            loads: 2.0 + 0.25 * r,
+            loads: if sigmoid { 1.0 } else { 2.0 + 0.25 * r },
             width: 16.0,
             fresh: 1.0,
             ..Ops::default()
