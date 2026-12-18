@@ -1,18 +1,21 @@
-// Fused multi-stream wide-residual CUDA kernels.
+// Fused multi-stream wide-residual CUDA and ROCm kernels.
 
 #include <tessera/1/core>
 #include <tessera/1/whole>
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 #if !defined(WR_THREADS)
 #define WR_THREADS 256u
 #endif
 
+#if !defined(WR_CACHE_SLOTS)
+#define WR_CACHE_SLOTS 3u
+#endif
+
 constexpr u32 WR_MAX_STREAMS = 8u;
-constexpr u32 WR_CACHE_SLOTS = 3u;
 
 namespace {
 
@@ -239,14 +242,10 @@ TESSERA_FN void wr_norm_body(
     }
 }
 
-}  // namespace
-
-// Weighted sum across wide-residual streams.
-extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_read(
+TESSERA_FN void wr_read_body(
     const void* streams, const void* read_logit, void* out,
     u32 rows, u32 s_cnt, u32 dim, u32 mask
 ) {
-    TESSERA_PDL();
     u32 row = blockIdx.y, j = blockIdx.x * WR_THREADS + threadIdx.x;
     u32 d4 = dim >> 2u;
     if (row >= rows) return;
@@ -260,24 +259,10 @@ extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_read(
     wr_store4(out, row_u + off, v, ((mask >> 2u) & 1u) != 0u);
 }
 
-// Fused wide-residual stream read and RMSNorm.
-extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_read_norm(
-    const void* streams, const void* read_logit, const void* gain, void* out,
-    u32 rows, u32 s_cnt, u32 dim, float eps, u32 mask
-) {
-    TESSERA_PDL();
-    wr_norm_body<false>(
-        streams, nullptr, nullptr, nullptr, read_logit, gain, out, nullptr, nullptr,
-        rows, s_cnt, dim, 0.0f, 0.0f, eps, 0u, mask
-    );
-}
-
-// Gated wide-residual stream retention and update write.
-extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_write(
+TESSERA_FN void wr_write_body(
     const void* streams, const void* upd, const void* w_logit, const void* r_logit, void* out,
     u32 rows, u32 s_cnt, u32 dim, float w_scale, float max_forget, u32 mask
 ) {
-    TESSERA_PDL();
     u32 row = blockIdx.y, j = blockIdx.x * WR_THREADS + threadIdx.x;
     u32 d4 = dim >> 2u;
     if (row >= rows) return;
@@ -298,14 +283,66 @@ extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_write(
     );
 }
 
+}  // namespace
+
+#if defined(TESSERA_CUDA)
+#define WR_BOUNDS __launch_bounds__(WR_THREADS)
+#define WR_ENTER() TESSERA_PDL()
+#define WR_READ_SYM tessera_wide_read
+#define WR_READ_NORM_SYM tessera_wide_read_norm
+#define WR_WRITE_SYM tessera_wide_write
+#define WR_WR_NORM_SYM tessera_wide_write_read_norm
+#elif defined(TESSERA_HIP)
+#if defined(ROCM_WR_WAVES)
+#define WR_BOUNDS __launch_bounds__(WR_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_WR_WAVES, 16)))
+#else
+#define WR_BOUNDS __launch_bounds__(WR_THREADS)
+#endif
+#define WR_ENTER() ((void)0)
+#define WR_READ_SYM rocm_wide_read
+#define WR_READ_NORM_SYM rocm_wide_read_norm
+#define WR_WRITE_SYM rocm_wide_write
+#define WR_WR_NORM_SYM rocm_wide_wr_norm
+#endif
+
+// Weighted sum across wide-residual streams.
+extern "C" __global__ WR_BOUNDS void WR_READ_SYM(
+    const void* streams, const void* read_logit, void* out,
+    u32 rows, u32 s_cnt, u32 dim, u32 mask
+) {
+    WR_ENTER();
+    wr_read_body(streams, read_logit, out, rows, s_cnt, dim, mask);
+}
+
+// Fused wide-residual stream read and RMSNorm.
+extern "C" __global__ WR_BOUNDS void WR_READ_NORM_SYM(
+    const void* streams, const void* read_logit, const void* gain, void* out,
+    u32 rows, u32 s_cnt, u32 dim, float eps, u32 mask
+) {
+    WR_ENTER();
+    wr_norm_body<false>(
+        streams, nullptr, nullptr, nullptr, read_logit, gain, out, nullptr, nullptr,
+        rows, s_cnt, dim, 0.0f, 0.0f, eps, 0u, mask
+    );
+}
+
+// Gated wide-residual stream retention and update write.
+extern "C" __global__ WR_BOUNDS void WR_WRITE_SYM(
+    const void* streams, const void* upd, const void* w_logit, const void* r_logit, void* out,
+    u32 rows, u32 s_cnt, u32 dim, float w_scale, float max_forget, u32 mask
+) {
+    WR_ENTER();
+    wr_write_body(streams, upd, w_logit, r_logit, out, rows, s_cnt, dim, w_scale, max_forget, mask);
+}
+
 // Fused wide-residual write, next-sublayer read, and RMSNorm.
-extern "C" __global__ __launch_bounds__(WR_THREADS) void tessera_wide_write_read_norm(
+extern "C" __global__ WR_BOUNDS void WR_WR_NORM_SYM(
     const void* streams, const void* upd, const void* w_logit, const void* r_logit,
     const void* read_logit, const void* gain, void* out_norm, void* streams_out,
     u32 rows, u32 s_cnt, u32 dim, float w_scale, float max_forget, float eps,
     u32 emit_out, u32 mask
 ) {
-    TESSERA_PDL();
+    WR_ENTER();
     __shared__ float sm_c[WR_CACHE_SLOTS * 4u * WR_THREADS];
     wr_norm_body<true>(
         streams, upd, w_logit, r_logit, read_logit, gain, out_norm, streams_out, sm_c,
