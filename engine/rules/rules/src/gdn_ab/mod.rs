@@ -29,6 +29,7 @@ tessera_kernel_registry::knob_table! {
 tessera_lower::knob_table! {
     kernel "rocm_gdn_ab" as RocmGdnAbTune;
     warps = 4, knob 1..=16;
+    mm_warps = 8, knob 1..=16;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -70,9 +71,13 @@ struct GdnAb {
     rocm_waves: Option<usize>,
 }
 
+fn use_wmma(rows: usize, n: usize, rate: usize) -> bool {
+    rate != n && rows >= 16
+}
+
 impl GdnAb {
     fn tiled(&self) -> bool {
-        self.rate != self.n && self.rows >= 16
+        use_wmma(self.rows, self.n, self.rate)
     }
 
     fn shared(&self) -> usize {
@@ -431,10 +436,16 @@ fn make_draft(tree: &Tree, rate: T, wb: T, decay: DecayMatch, rocm: bool) -> Opt
     if decay.alog_bf16 {
         flags |= FLAG_ALOG_BF16;
     }
+    let rate_width = tree.node(wb).shape[0];
     let target = crate::plan_target(tree, rows);
     let (warps, min_blocks, rocm_waves) = if rocm {
         let rt = RocmGdnAbTune::at(&tree.knobs, target);
-        (rt.warps(), 0, rt.waves_per_eu())
+        let warps = if use_wmma(rows, n, rate_width) {
+            rt.mm_warps()
+        } else {
+            rt.warps()
+        };
+        (warps, 0, rt.waves_per_eu())
     } else {
         let tune = GdnAbTune::at(&tree.knobs, target);
         (tune.warps(), tune.min_blocks(), None)
@@ -442,7 +453,7 @@ fn make_draft(tree: &Tree, rate: T, wb: T, decay: DecayMatch, rocm: bool) -> Opt
     let kernel = GdnAb {
         rows,
         n,
-        rate: tree.node(wb).shape[0],
+        rate: rate_width,
         k,
         x_bf16,
         w_form,

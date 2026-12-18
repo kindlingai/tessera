@@ -239,15 +239,25 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
 template <bool BF16>
 TESSERA_FN prim::wmma_bf16 gab_frag(const u8* x, u64 off, u32 lane) {
     using Frag = prim::wmma_bf16;
+    off += (lane >> 4u) * 8u;
+    uint4 a;
     if constexpr (BF16) {
-        return prim::wmma_frag_ld<Frag>(reinterpret_cast<const u16*>(x) + off, 0u, 0u, lane);
+        a = *reinterpret_cast<const uint4*>(x + off * 2u);
     } else {
-        Frag f;
-        const float* p = reinterpret_cast<const float*>(x) + off + prim::wmma_koff(lane);
-#pragma unroll
-        for (u32 i = 0; i < sizeof(Frag) / sizeof(short); ++i) f[i] = prim::to_bf16(p[i]);
-        return f;
+        const float4* p = reinterpret_cast<const float4*>(x + off * 4u);
+        float4 lo = p[0], hi = p[1];
+        a = make_uint4(prim::pack_bf16x2_rne(lo.x, lo.y), prim::pack_bf16x2_rne(lo.z, lo.w),
+                       prim::pack_bf16x2_rne(hi.x, hi.y), prim::pack_bf16x2_rne(hi.z, hi.w));
     }
+#if defined(__GFX12__)
+    return __builtin_bit_cast(Frag, a);
+#else
+    // RDNA 3 duplicates each fragment across both half-waves.
+    uint4 b = make_uint4(__shfl_xor(a.x, 16), __shfl_xor(a.y, 16),
+                         __shfl_xor(a.z, 16), __shfl_xor(a.w, 16));
+    uint4 v[2] = {lane < 16u ? a : b, lane < 16u ? b : a};
+    return __builtin_bit_cast(Frag, v);
+#endif
 }
 
 template <bool BF16>
@@ -266,8 +276,8 @@ TESSERA_FN void gab_mm(const u8* x, const u8* wa, const u8* wb, const u8* bias, 
     u32 row = first + (lane & 15u);
     u64 xoff = u64(row < m ? row : 0u) * k;
     Acc acc = {};
-#pragma unroll 4
-    for (u64 i = (threadIdx.x >> 5u) * 16u; i < k; i += GAB_WARPS * 16u) {
+    for (u32 tile = threadIdx.x >> 5u; tile < k / 16u; tile += GAB_WARPS) {
+        u32 i = tile * 16u;
         auto xf = gab_frag<BF16>(x, xoff + i, lane);
         auto wf = gab_frag<true>(beta ? wb : wa, woff + i, lane);
         acc = prim::mma_bf16(acc, xf, wf);
