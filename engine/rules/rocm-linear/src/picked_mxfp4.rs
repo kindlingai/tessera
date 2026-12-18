@@ -18,9 +18,10 @@ tessera_device::device_module!(pub(crate) rocm_mx4_source = Rocm("rocm_picked_mx
 
 tessera_kernel_registry::knob_table! {
     kernel "rocm_picked_mxfp4" as Mx4Tune;
-    cols_per_wave = 0, knob 0..=4;
+    tile_mode = 0, knob 0..=3;
     narrow_max_n = 128, knob 0..=1024;
-    mix_max_rows = 256, knob 0..=4096;
+    narrow_max_rows = 16, knob 0..=65535;
+    mix_max_rows = 256, knob 0..=65535;
     nt = 0, knob 0..=1;
     nt = 1, chip "gfx1151";
     waves_per_eu, knob 1..=16, unset;
@@ -36,11 +37,11 @@ enum Mx4Kind {
 }
 
 impl Mx4Kind {
-    fn pick_cols(cols: usize, n: usize, k: usize) -> Self {
-        match cols {
+    fn pick_cols(mode: usize, n: usize, k: usize) -> Self {
+        match mode {
             1 => Self::R1,
-            2 | 3 => Self::R2,
-            4 => Self::R4,
+            2 => Self::R2,
+            3 => Self::R4,
             _ if k < 1024 && n >= 2048 => Self::R4,
             _ if k >= 2048 && n <= 1024 => Self::R1,
             _ => Self::R2,
@@ -127,37 +128,30 @@ fn mx4_accepts(k: &RocmPickedMx4, input: usize, form: &dyn Stored) -> bool {
 fn mx4_source(k: &RocmPickedMx4) -> Source {
     let (_, _, _, entry, kind_id) = k.kind.meta(k.k_top > 0);
     let mut defs = io_defs([("MX4_ONLY_KIND", kind_id)], k.io[0], k.io[1], k.io[2]);
-    if k.nt {
-        defs.push(("MX4_NT", 1));
-    }
+    let mut push = |c: bool, name, val| {
+        if c {
+            defs.push((name, val));
+        }
+    };
+    push(k.nt, "MX4_NT", 1);
     if let Some(w) = k.waves {
-        defs.push(("ROCM_MX4_WAVES", w));
+        push(true, "ROCM_MX4_WAVES", w);
     }
-    if k.relu2 {
-        defs.push(("MX4_RELU2", 1));
-        if k.clamp_bits != 0 {
-            defs.push(("MX4_CLAMP_BITS", k.clamp_bits as usize));
-        }
-    }
-    if k.io[3] {
-        defs.push(("MID_BF16", 1));
-    }
+    push(k.relu2, "MX4_RELU2", 1);
+    push(
+        k.relu2 && k.clamp_bits != 0,
+        "MX4_CLAMP_BITS",
+        k.clamp_bits as usize,
+    );
+    push(k.io[3], "MID_BF16", 1);
     let depth = k.dims[2];
-    if depth < 1024 {
-        defs.push(("MX4_NO_MAIN", 1));
-    }
-    if depth.is_multiple_of(512) {
-        defs.push(("MX4_K512", 1));
-    }
+    push(depth < 1024, "MX4_NO_MAIN", 1);
+    push(depth.is_multiple_of(512), "MX4_K512", 1);
     if depth.is_multiple_of(1024) {
-        defs.push(("MX4_K1024", 1));
+        push(true, "MX4_K1024", 1);
     } else {
-        if (depth & 1023) <= 928 {
-            defs.push(("MX4_SMALL_TAIL", 1));
-        }
-        if depth.is_multiple_of(256) {
-            defs.push(("MX4_K256", 1));
-        }
+        push((depth & 1023) <= 928, "MX4_SMALL_TAIL", 1);
+        push(depth.is_multiple_of(256), "MX4_K256", 1);
     }
     Source::rocm(cuda_prefixed(rocm_mx4_source(), defs), entry)
 }
@@ -306,17 +300,17 @@ fn propose_mx4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     let (kind, k_top) = match mix {
         Some((toks, kt, od, _)) if s.m == toks * kt && s.n == od && s.m <= tune.mix_max_rows() => {
-            (Mx4Kind::pick_cols(tune.cols_per_wave(), s.n, s.k), kt)
+            (Mx4Kind::pick_cols(tune.tile_mode(), s.n, s.k), kt)
         }
         Some(_) => return None,
         None => {
             if tree.elements(at) != s.m.checked_mul(s.n)? {
                 return None;
             }
-            let k = if s.n <= tune.narrow_max_n() && s.k >= 2048 && s.m <= 16 {
+            let k = if s.n <= tune.narrow_max_n() && s.k >= 2048 && s.m <= tune.narrow_max_rows() {
                 Mx4Kind::Nar4
             } else {
-                Mx4Kind::pick_cols(tune.cols_per_wave(), s.n, s.k)
+                Mx4Kind::pick_cols(tune.tile_mode(), s.n, s.k)
             };
             (k, 0)
         }
@@ -338,7 +332,7 @@ fn propose_mx4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let draft = match mix {
         Some((toks, _, _, w_t)) => Draft::new(k, [s.x, s.w, ids, w_t], toks * s.n)
             .scratch(s.m * s.n)
-            .counters(toks * across),
+            .counters(toks.checked_mul(across)?),
         None => Draft::new(k, [s.x, s.w, ids], s.m * s.n),
     };
     Some(vec![draft])

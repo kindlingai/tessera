@@ -14,7 +14,7 @@ use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Pins, Weight};
 use tessera_run::open;
-use tessera_testkit::graphs::{push_node, push_picked_entry};
+use tessera_testkit::graphs::{push_node as pn, push_picked_entry};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn mx4_pins(bf16: bool) -> Pins {
@@ -23,29 +23,15 @@ fn mx4_pins(bf16: bool) -> Pins {
     Pins::default().pin("w", mx4).activations(f).outputs(f)
 }
 
-fn port(role: Role, ty: TensorType) -> Port {
-    Port { role, ty }
-}
-
-fn input_node(g: &mut Graph, port_id: u32, ty: TensorType) -> tessera_graph::NodeId {
-    push_node(
-        g,
-        Op::Input {
-            entry: 0,
-            port: port_id,
-        },
-        vec![],
-        ty,
-    )
-}
-
 fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
     let ([ex, tk, n, k, stride, off], (rep, bf16, ep, clamp, mix)) = (d, f);
     let dt = if bf16 { DType::Bf16 } else { DType::F32 };
     let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
     let (r, t) = (DimExpr::from(Rows), DimExpr::Const(tk));
-    let (nd, kd) = (DimExpr::Const(n), DimExpr::Const(k));
+    let (nd, kd, exd) = (DimExpr::Const(n), DimExpr::Const(k), DimExpr::Const(ex));
     let ty = |s| TensorType::new(s, dt);
+    let inp = |port| Op::Input { entry: 0, port };
+    let port = |role, ty| Port { role, ty };
     let x_sh = if rep {
         vec![r.clone(), kd.clone()]
     } else {
@@ -55,12 +41,9 @@ fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
         ty(x_sh),
         TensorType::new(vec![r.clone(), t.clone()], DType::U32),
     );
-    let (x, ids) = (
-        input_node(&mut g, 0, x_ty.clone()),
-        input_node(&mut g, 1, id_ty.clone()),
-    );
-    let ex_d = DimExpr::Const(ex);
-    let mut w_ty = ty(vec![ex_d.clone(), DimExpr::Const(stride), kd.clone()]);
+    let x = pn(&mut g, inp(0), vec![], x_ty.clone());
+    let ids = pn(&mut g, inp(1), vec![], id_ty.clone());
+    let mut w_ty = ty(vec![exd.clone(), DimExpr::Const(stride), kd.clone()]);
     if ep {
         w_ty.placement = Placement::Split { axis: 0, groups: 0 };
     }
@@ -69,24 +52,24 @@ fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
         path,
         ty: w_ty.clone(),
     });
-    let mut w = push_node(&mut g, Op::Weight(0), vec![], w_ty);
+    let mut w = pn(&mut g, Op::Weight(0), vec![], w_ty);
     if stride != n || off != 0 {
         let sl = View::Slice {
             axis: 1,
             start: DimExpr::Const(off),
             len: nd.clone(),
         };
-        w = push_node(
+        w = pn(
             &mut g,
             Op::View(sl),
             vec![w],
-            ty(vec![ex_d, nd.clone(), kd.clone()]),
+            ty(vec![exd, nd.clone(), kd.clone()]),
         );
     }
-    let pk_ty = ty(vec![r.clone(), t.clone(), nd.clone(), kd]);
-    let wp = push_node(&mut g, Op::Select(Select::Gather), vec![w, ids], pk_ty);
+    let pty = ty(vec![r.clone(), t.clone(), nd.clone(), kd]);
+    let wp = pn(&mut g, Op::Select(Select::Gather), vec![w, ids], pty);
     let o_ty = ty(vec![r.clone(), t.clone(), nd.clone()]);
-    let mut out = push_node(&mut g, Op::Matmul, vec![x, wp], o_ty.clone());
+    let mut out = pn(&mut g, Op::Matmul, vec![x, wp], o_ty.clone());
     if clamp >= 0.0 {
         if clamp > 0.0 {
             let s1 = row_stage(&mut g, Stage::Scale(clamp.recip()), vec![out], o_ty.clone());
@@ -99,8 +82,8 @@ fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
     let (xp, ip) = (port(Role::Logits, x_ty), port(Role::Tokens, id_ty));
     if mix {
         let g_ty = ty(vec![r.clone(), t]);
-        let gw = input_node(&mut g, 2, g_ty.clone());
-        out = push_node(&mut g, Op::Mix(1), vec![out, gw], ty(vec![r, nd]));
+        let gw = pn(&mut g, inp(2), vec![], g_ty.clone());
+        out = pn(&mut g, Op::Mix(1), vec![out, gw], ty(vec![r, nd]));
         push_picked_entry(&mut g, xp, ip, out);
         g.entries[0].inputs.push(port(Role::Logits, g_ty));
     } else {
@@ -109,9 +92,40 @@ fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
     g
 }
 
-fn as_bf16(t: &Tensor) -> Tensor {
-    let bytes = BF16_FORM.pack(&t.view().to_f32().unwrap());
-    Tensor::from_bytes(t.shape.clone(), DType::Bf16, &bytes)
+fn to_bf16(t: &Tensor) -> Tensor {
+    let b = BF16_FORM.pack(&t.view().to_f32().unwrap());
+    Tensor::from_bytes(t.shape.clone(), DType::Bf16, &b)
+}
+
+fn run_gpu(
+    env: &GpuEnv,
+    g: &Graph,
+    dev: &tessera_lower::Device,
+    bytes: Vec<u8>,
+    ins: &[Tensor],
+    bf16: bool,
+    want_step: Option<&str>,
+) -> Vec<f32> {
+    let plan = low(g, ins[1].shape[0] as u64, dev);
+    if let Some(w) = want_step {
+        assert_eq!(step_names(&plan), [w]);
+    }
+    let mut rt = open(plan, &env.settings).unwrap();
+    rt.load_weight(0, &Weight::Packed(named("mxfp4").unwrap(), bytes))
+        .unwrap();
+    let gs: Vec<_> = ins
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if bf16 && i != 1 {
+                to_bf16(t)
+            } else {
+                t.clone()
+            }
+        })
+        .collect();
+    let vs: Vec<_> = gs.iter().map(Tensor::view).collect();
+    rt.run(&vs).unwrap().remove(0).view().to_f32().unwrap()
 }
 
 fn check_mx4_case(
@@ -158,28 +172,20 @@ fn check_mx4_case(
     if let Some((ranks, rk)) = ep {
         dev = dev.ranked(vec![0; ranks]).as_rank(rk as u32);
     }
-    let plan = low(&mx4_graph(dims, flags), toks as u64, &dev);
     let want_n = if mix {
         "rocm_picked_mxfp4_mix"
     } else {
         "rocm_picked_mxfp4"
     };
-    assert_eq!(step_names(&plan), [want_n], "case {ci}");
-    let mut rt = open(plan, &env.settings).unwrap();
-    rt.load_weight(0, &Weight::Packed(mx4, bytes)).unwrap();
-    let gpu_ins: Vec<Tensor> = ins
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            if bf16 && i != 1 {
-                as_bf16(t)
-            } else {
-                t.clone()
-            }
-        })
-        .collect();
-    let views: Vec<_> = gpu_ins.iter().map(Tensor::view).collect();
-    let got = rt.run(&views).unwrap().remove(0).view().to_f32().unwrap();
+    let got = run_gpu(
+        env,
+        &mx4_graph(dims, flags),
+        &dev,
+        bytes,
+        &ins,
+        bf16,
+        Some(want_n),
+    );
     if oob == 2 {
         assert!(got.iter().all(|&v| v == 0.0), "case {ci} OOB!=0");
         return;
@@ -193,6 +199,7 @@ fn check_mx4_case(
         .to_f32()
         .unwrap();
     let (cos, diff) = (cosine_f32(&got, &want), max_abs_diff(&got, &want));
+    println!("mx4 case {ci}: cos={cos:.6} max_abs={diff:.3e}");
     let tol = if bf16 { 1.5 } else { 5e-2 };
     assert!(
         cos > 0.9999 && diff < tol,
@@ -207,7 +214,7 @@ fn check_mx4_edges(env: &GpuEnv) {
     ];
     let mut w_raw = vec![0.0f32; 2 * 8 * 128];
     w_raw[..16].copy_from_slice(&e2m1);
-    w_raw[128 + 32] = 2.0f32.powi(-96);
+    w_raw[128 + 32..128 + 40].fill(6.0 * 2.0f32.powi(-96));
     let mut bytes = mx4.pack(&w_raw);
     let blk = |eb: u8, nb: u8| {
         let mut b = [nb; 17];
@@ -218,39 +225,51 @@ fn check_mx4_edges(env: &GpuEnv) {
     bytes[2 * rb + 17..2 * rb + 34].copy_from_slice(&blk(0x00, 0x66));
     bytes[3 * rb + 34..3 * rb + 51].copy_from_slice(&blk(0xFF, 0x66));
     bytes[4 * rb + 34..4 * rb + 51].copy_from_slice(&blk(0xFF, 0x00));
+    let mut b_mix = blk(0xFF, 0x66);
+    b_mix[1] = 0x60;
+    bytes[5 * rb + 34..5 * rb + 51].copy_from_slice(&b_mix);
     let mut x_v = vec![0.0f32; 128];
     (0..16).for_each(|i| x_v[i] = (i + 1) as f32);
-    x_v[32] = 2.0f32.powi(125);
+    x_v[32..40].fill(2.0f32.powi(125));
     x_v[64..96].fill(1.0);
     let g = mx4_graph([2, 2, 8, 128, 8, 0], (true, false, false, -1.0, false));
+    let ins = [
+        Tensor::f32(vec![1, 128], x_v),
+        Tensor::u32(vec![1, 2], vec![0, 0]),
+    ];
     let dev = dev_on(&env.platform, mx4_pins(false));
-    let mut rt = open(low(&g, 1, &dev), &env.settings).unwrap();
-    rt.load_weight(0, &Weight::Packed(mx4, bytes)).unwrap();
-    let x_t = Tensor::f32(vec![1, 128], x_v);
-    let id_t = Tensor::u32(vec![1, 2], vec![0, 0]);
-    let got = rt
-        .run(&[x_t.view(), id_t.view()])
-        .unwrap()
-        .remove(0)
-        .view()
-        .to_f32()
-        .unwrap();
+    let got = run_gpu(env, &g, &dev, bytes, &ins, false, None);
     let want0: f32 = e2m1
         .iter()
         .enumerate()
         .map(|(i, &v)| v * (i + 1) as f32)
         .sum();
-    assert_eq!((got[0], got[1], got[2]), (want0, 2.0f32.powi(29), 0.0));
-    assert!(got[3].is_infinite() && got[3] > 0.0 && got[4].is_nan());
+    assert_eq!(
+        (got[0], got[1], got[2]),
+        (want0, 48.0 * 2.0f32.powi(29), 0.0)
+    );
+    assert!(got[3].is_infinite() && got[3] > 0.0 && got[4].is_nan() && got[5].is_nan());
+    // BF16 mid-rounding sensitive clamped ReLU^2 check.
+    let g_bf = mx4_graph([2, 2, 4, 32, 4, 0], (true, true, false, 16.0, false));
+    let (mut w_bf, mut x_bf) = (vec![0.0f32; 2 * 4 * 32], vec![0.0f32; 32]);
+    w_bf[..32].fill(1.0);
+    (x_bf[0], x_bf[1]) = (8.0, 0.03125);
+    let bf_ins = [Tensor::f32(vec![1, 32], x_bf), ins[1].clone()];
+    let dev_bf = dev_on(&env.platform, mx4_pins(true));
+    let got_bf = run_gpu(env, &g_bf, &dev_bf, mx4.pack(&w_bf), &bf_ins, true, None);
+    let mid = BF16_FORM.roundtrip(&[8.03125f32])[0];
+    let r = (16.0 * (mid / 16.0).tanh()).max(0.0);
+    assert_eq!(got_bf[0], BF16_FORM.roundtrip(&[r * r])[0]);
 }
 
 fn check_mx4_lowers() {
     assert_eq!(bare_bounds(rocm_mx4_source(), Backend::Rocm), 0);
     assert_bad_knobs(&[
         "rocm_picked_mxfp4:waves_per_eu=0",
-        "rocm_picked_mxfp4:cols_per_wave=5",
+        "rocm_picked_mxfp4:tile_mode=4",
     ]);
     let rdna = rdna3_platform();
+    let src = |p: &tessera_lower::Plan| fixed_rocm(p.steps[0].kernel.source());
     for bf16 in [false, true] {
         let dev = dev_on(&rdna, mx4_pins(bf16));
         let g_up = mx4_graph(
@@ -258,7 +277,7 @@ fn check_mx4_lowers() {
             (true, bf16, false, 16.0, false),
         );
         let p_up = low(&g_up, 1, &dev);
-        let (e_up, t_up) = fixed_rocm(p_up.steps[0].kernel.source());
+        let (e_up, t_up) = src(&p_up);
         assert!(step_names(&p_up) == ["rocm_picked_mxfp4"] && e_up == "rocm_mx4_r4");
         assert!(t_up.contains("#define MX4_NT 1") && t_up.contains("#define ROCM_MX4_WAVES 8"));
         let g_dn = mx4_graph(
@@ -266,23 +285,17 @@ fn check_mx4_lowers() {
             (false, bf16, false, -1.0, true),
         );
         let p_dn = low(&g_dn, 1, &dev);
-        let e_dn = fixed_rocm(p_dn.steps[0].kernel.source()).0;
-        assert!(step_names(&p_dn) == ["rocm_picked_mxfp4_mix"] && e_dn == "rocm_mx4_mix_r1");
-        let g_nar = mx4_graph([32, 4, 64, 2048, 64, 0], (true, bf16, false, -1.0, false));
-        assert_eq!(
-            fixed_rocm(low(&g_nar, 1, &dev).steps[0].kernel.source()).0,
-            "rocm_mx4_nar4"
+        assert!(
+            step_names(&p_dn) == ["rocm_picked_mxfp4_mix"] && src(&p_dn).0 == "rocm_mx4_mix_r1"
         );
-        let specs = [
-            "rocm_picked_mxfp4:cols_per_wave=2",
+        let g_nar = mx4_graph([32, 4, 64, 2048, 64, 0], (true, bf16, false, -1.0, false));
+        assert_eq!(src(&low(&g_nar, 1, &dev)).0, "rocm_mx4_nar4");
+        let sp = [
+            "rocm_picked_mxfp4:tile_mode=2",
             "rocm_picked_mxfp4:waves_per_eu=6",
             "rocm_picked_mxfp4:nt=0",
         ];
-        let (e2, t2) = fixed_rocm(
-            low(&g_up, 1, &knobbed(dev, &specs)).steps[0]
-                .kernel
-                .source(),
-        );
+        let (e2, t2) = src(&low(&g_up, 1, &knobbed(dev, &sp)));
         assert!(
             e2 == "rocm_mx4_r2"
                 && t2.contains("#define ROCM_MX4_WAVES 6")
@@ -305,15 +318,22 @@ fn rocm_mx4_lowers() {
 #[test]
 fn rocm_mx4_parity() {
     let Some(env) = gpu_env(91) else { return };
+    if !env.platform.arch.starts_with("gfx11") && !env.platform.arch.starts_with("gfx12") {
+        let g = mx4_graph([8, 2, 64, 128, 64, 0], (true, false, false, -1.0, false));
+        let dev = dev_on(&env.platform, mx4_pins(false));
+        assert!(!step_names(&low(&g, 1, &dev)).contains(&"rocm_picked_mxfp4"));
+        return;
+    }
     let list = cases![
         ([8, 4, 67, 32, 80, 7], (true, false, false, -1.0, false), 2usize, None, 0u8);
-        ([8, 10, 131, 768, 140, 5], (true, false, false, 16.0, false), 1, None, 0);
-        ([8, 10, 131, 768, 131, 0], (true, true, false, 16.0, false), 2, None, 0);
+        ([4, 2, 2052, 768, 2052, 0], (true, false, false, 16.0, false), 1, None, 0);
+        ([8, 4, 131, 768, 131, 0], (true, true, false, 16.0, false), 4, None, 0);
         ([8, 4, 65, 992, 65, 0], (true, false, false, 0.0, false), 1, None, 0);
         ([8, 4, 65, 1056, 65, 0], (false, true, false, 0.0, false), 2, None, 0);
         ([16, 4, 64, 2080, 72, 4], (true, false, true, 16.0, false), 1, Some((4, 2)), 1);
         ([16, 10, 768, 4096, 768, 0], (false, false, false, -1.0, true), 1, None, 0);
         ([16, 4, 131, 1056, 140, 3], (false, true, true, -1.0, true), 2, Some((4, 1)), 1);
+        ([8, 4, 67, 576, 67, 0], (true, false, false, -1.0, true), 1, None, 0);
         ([16, 4, 67, 576, 67, 0], (true, false, true, -1.0, true), 1, Some((4, 2)), 2);
     ];
     for (ci, &(d, f, t, ep, oob)) in list.iter().enumerate() {
