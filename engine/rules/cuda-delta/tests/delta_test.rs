@@ -5,16 +5,20 @@ use tessera_cuda_delta as _;
 use tessera_kernels as _;
 
 use tessera_gpukit::platform::Platform;
-use tessera_graph::{DType::Bf16 as Bf, DimName::Rows, Graph};
+use tessera_graph::DType::{Bf16 as Bf, F32, U32};
+use tessera_graph::DimName::{self, Rows};
+use tessera_graph::{Dim, DimExpr, Graph, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernel_registry::module::bare_bounds;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Arg, Backend, Compute, Device, PEEK, Pins, Settings, knob_faults, lower};
+use tessera_lower::{Arg, Backend, COMMIT, Compute, Device, PEEK, Pins, Settings, Source};
+use tessera_lower::{knob_faults, lower};
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
-use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, rows_times, tuned};
+use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, rows_times, to_f32, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
+use tessera_trace::{EntryKind, Model, Port, Role};
 
 const WY128_SMEM: usize = 99_872;
 
@@ -30,20 +34,25 @@ fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2])
         Tensor::u32(vec![r], p),
     ]
 }
-fn make_inputs([h, kh, dk, dv]: [usize; 4], sl: Vec<u32>, pos: Vec<u32>, seed: u64) -> [Tensor; 7] {
-    let (r, mut rng) = (sl.len(), Noise(seed));
-    let mut v = |n: usize, f: fn(f32) -> f32| (0..n).map(|_| f(rng.draw())).collect();
-    let (rk, rh) = (r * kh * dk, r * h);
-    let qkv = [
-        v(rk, |x| x * 0.1),
-        v(rk, |x| x * 0.1),
-        v(rh * dv, |x| x * 0.2),
-    ];
-    let gb = [
-        v(rh, |x| -0.05 - 0.15 * x.abs()),
-        v(rh, |x| 0.05 + 0.10 * x.abs()),
-    ];
-    pack([r, h, kh, dk, dv], qkv, gb, [sl, pos])
+fn delta_io(d: [usize; 5], sp: [&[u32]; 2], bf: bool, sd: u64) -> ([Tensor; 7], [Tensor; 7]) {
+    let ([h, kh, dk, dv, hh], n, mut rng, f) = (d, sp[0].len(), Noise(sd), BF16_FORM);
+    let mut mk = |sh: Vec<usize>, g: fn(f32) -> f32| {
+        let xs: Vec<f32> = (0..sh.iter().product()).map(|_| g(rng.draw())).collect();
+        let pk = bf.then(|| f.pack(&xs));
+        let rt = Tensor::f32(sh.clone(), pk.as_ref().map_or(xs, |p| f.unpack_all(p)));
+        let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, Bf, &p));
+        (dt, rt)
+    };
+    let s3 = |a, b| [vec![n, a, b], vec![n, a, hh, b]][usize::from(hh > 1)].clone();
+    let sb = [vec![n, h], vec![n, h, hh]][usize::from(hh > 1)].clone();
+    let (q, qr) = mk(vec![n, kh, dk], |x| x * 0.1);
+    let (k, kr) = mk(s3(kh, dk), |x| x * 0.1);
+    let (v, vr) = mk(s3(h, dv), |x| x * 0.2);
+    let (g, gr) = mk(vec![n, h], |x| -0.05 - 0.15 * x.abs());
+    let (b, br) = mk(sb, |x| 0.05 + 0.1 * x.abs());
+    let [ts, tp] = sp.map(|x| Tensor::u32(vec![n], x.into()));
+    let di = [q, k, v, g, b, ts.clone(), tp.clone()];
+    (di, [qr, kr, vr, gr, br, ts, tp])
 }
 type WyEnv<'a> = (&'a Graph, &'a Device, &'a Settings);
 type WyIo<'a> = ([Tensor; 7], Option<&'a [Tensor; 7]>);
@@ -139,7 +148,7 @@ fn cuda_delta_parity() {
         check_wy((g, &dev_bf16, &settings), (inp, dec), (tol, name))
     };
     let dpos = vec![200, 200, 201, 201];
-    let in_dec = make_inputs([4, 2, 128, 128], vec![0, 1, 0, 1], dpos, 99);
+    let in_dec = delta_io([4, 2, 128, 128, 1], [&[0, 1, 0, 1], &dpos], false, 99).0;
     let (un_rows, z, f) = (64usize, |n| vec![0.0f32; n], |n, v| vec![v; n]);
     let sp64 = || [vec![0; 64], (0..64).collect()];
     let s4 = [64, 4, 2, 128, 128];
@@ -247,7 +256,8 @@ fn cuda_delta_one_exact() {
         let mut runners = plans.map(|p| open(p, &settings).unwrap());
         let seq = [(0, 0), (0, 1), (2, 0), (0, 2), (2, 1), (0, 0)];
         for (i, &(slot, pos)) in seq.iter().enumerate() {
-            let mut ins = make_inputs(dims, vec![slot], vec![pos], 300 + i as u64);
+            let [h, kh, dk, dv] = dims;
+            let mut ins = delta_io([h, kh, dk, dv, 1], [&[slot], &[pos]], false, 300 + i as u64).0;
             if ssm {
                 ins.swap(0, 2);
             }
@@ -266,4 +276,95 @@ fn cuda_delta_one_exact() {
     let st = |i: usize| pk.steps[i].kernel.launches(&pk.steps[i])[0].args[16].clone();
     assert!(matches!(st(0), Arg::Value(b) if b.as_slice() == 126u32.to_ne_bytes()));
     assert!(matches!(st(pk.commit().start), Arg::Value(b) if b.as_slice() == 127u32.to_ne_bytes()));
+}
+fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
+    use DimName::{HeadDim as Dk, Heads as H, Hidden as Dv, KvHeads as Kh, Seqs as S};
+    let mut ds = vec![Dim::bounded(Rows, 256), Dim::fixed(S, s)];
+    for (n, v) in [H, Kh, Dk, Dv].into_iter().zip(d) {
+        ds.push(Dim::fixed(n, v));
+    }
+    let (m, hd) = (Model::new(ds), DimExpr::from(u64::from(hh)));
+    let [r, he, ke, de, ve] = [Rows, H, Kh, Dk, Dv].map(DimExpr::from);
+    let pt = |role, ty| Port { role, ty };
+    let tk = |sh| pt(Role::Tokens, TensorType::new(sh, F32));
+    let u = |role| pt(role, TensorType::new([Rows], U32));
+    let p0 = tk(vec![r.clone(), ke.clone(), de.clone()]);
+    let p1 = tk(vec![r.clone(), ke, hd.clone(), de]);
+    let p2 = tk(vec![r.clone(), he.clone(), hd.clone(), ve]);
+    let (p3, p4) = (tk(vec![r.clone(), he.clone()]), tk(vec![r, he, hd]));
+    let ps = [p0, p1, p2, p3, p4, u(Role::Slots), u(Role::Positions)];
+    let [q, k, v, g, b, sl, po] = m.entry(EntryKind::Step, ps);
+    let st = m.kept(TensorType::new([S, H, Dk, Dv], F32));
+    let sc = (d[2] as f32).sqrt().recip();
+    let out = m.delta_householder_rows(sc, hh, &st, [&q, &k, &v], [&g, &b], [&sl, &po]);
+    m.finish([(Role::Logits, &out)])
+}
+#[test]
+fn rocm_hh_parity() {
+    let cu = include_str!("../src/delta_hh.cu");
+    assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Rocm) == 0);
+    let rd = Device::guess(&Settings::default()).on(Platform::preset("rocm", "gfx1151").unwrap());
+    let (g0, f) = (hh_graph(2, [24, 8, 128, 64], 3), BF16_FORM);
+    let altk = ["rocm_delta_hh:dec_v4=0", "rocm_delta_hh:chunk_v4=1"];
+    let (da, bf_p) = (tuned(&rd, &altk), Pins::all(f).activations(f).outputs(f));
+    let (gbf, dbf) = (retyped(g0.clone(), Bf, Bf), rd.clone().pinned(bf_p.clone()));
+    let e = |g, r, d, w| assert_eq!(row_entry(g, r, d), format!("rocm_delta_hh_{w}"));
+    let _ = [(1, "one128_v4"), (16, "dec128_v4"), (132, "128_v2")].map(|(r, w)| e(&g0, r, &rd, w));
+    let _ = [(1, "one128_v2"), (16, "dec128_v2"), (132, "128_v4")].map(|(r, w)| e(&g0, r, &da, w));
+    e(&gbf, 1, &dbf, "one128_v4_bf16");
+    e(&hh_graph(2, [4, 2, 64, 32], 2), 8, &rd, "64");
+    let lw = |g: &Graph, d: &Device| lower(g, 0, &[(Rows, 1)], d).unwrap();
+    let p1 = lw(&g0, &tuned(&rd, &["rocm_delta_hh:waves_per_eu=4"]));
+    let ok = matches!(p1.steps[0].kernel.source(), Source::Fixed { text, .. } if text[Backend::Rocm].starts_with("#define ROCM_CDH_WAVES 4\n"));
+    assert!(ok && lw(&g0, &rd).steps[0].kernel.load_key() != p1.steps[0].kernel.load_key());
+    assert!(lw(&ragged_delta(2, [4, 2, 128, 64], 64), &rd).steps[0].rule != "rocm_delta_hh");
+    let Some(s) = gpu_runs(Backend::Rocm) else {
+        return;
+    };
+    let base = Device::guess(&s);
+    let s16 = [0, 1, 0, 1, 0, 0, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1];
+    let p16 = [2, 0, 2, 1, 0, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4];
+    let (s64, p64): (Vec<_>, Vec<_>) = (0..64).map(|i| (i % 3, 5 + i / 3)).unzip();
+    let p132: Vec<u32> = (0..132).collect();
+    let c0 = [(3, 128, 0u8), (3, 128, 1), (3, 128, 2)];
+    for (hh, dk, m) in c0.into_iter().chain([(2, 128, 3), (2, 64, 0)]) {
+        let (bf, alt, gr) = (m & 1 != 0, m & 2 != 0, hh_graph(3, [6, 2, dk, dk / 2], hh));
+        let g = [gr.clone(), retyped(gr.clone(), Bf, Bf)][usize::from(bf)].clone();
+        let d0 = [base.clone(), base.clone().pinned(bf_p.clone())][usize::from(bf)].clone();
+        let dev = [d0.clone(), tuned(&d0, &altk)][usize::from(alt)].clone();
+        let (mut st, tol) = (Store::default(), [1e-4, 3e-2][usize::from(bf)]);
+        let dm = [6, 2, dk as usize, (dk / 2) as usize, hh as usize];
+        let mut run = open(lower(&g, 0, &[(Rows, 132)], &dev).unwrap(), &s).unwrap();
+        let chk = |r: &mut dyn Run, st: &mut Store, sp: [&[u32]; 2], sd: u64| {
+            let p = lower(&g, 0, &[(Rows, sp[0].len() as u64)], &dev).unwrap();
+            assert_eq!(p.steps[0].rule, "rocm_delta_hh");
+            r.replan(&p).unwrap();
+            let (di, ri) = delta_io(dm, sp, bf, sd);
+            let got = r.run(&di.each_ref().map(Tensor::view)).unwrap().remove(0);
+            let want = run_kept(&gr, &[], st, 0, &ri).unwrap().remove(0);
+            assert!(diff_cos(&to_f32(&got), want.floats().unwrap()).0 < tol);
+        };
+        let _ = [0u32, 1].map(|p| chk(run.as_mut(), &mut st, [&[0], &[p]], 700 + p as u64));
+        chk(run.as_mut(), &mut st, [&s16, &p16], 702);
+        chk(run.as_mut(), &mut st, [&s64, &p64], 703);
+        chk(run.as_mut(), &mut st, [&[0; 132], &p132], 704);
+        let pk = lower(&g, 0, &[(Rows, 4), (PEEK, 1)], &dev).unwrap();
+        assert_eq!((pk.steps[0].rule, pk.promotes), ("rocm_delta_hh", 0));
+        run.replan(&pk).unwrap();
+        let (di, hd) = delta_io(dm, [&[0; 4], &[132, 133, 134, 135]], bf, 900);
+        for c in [0u32, 2] {
+            run.bind(COMMIT, c);
+            run.run(&di.each_ref().map(Tensor::view)).unwrap();
+        }
+        let hd = hd.map(|mut t| {
+            t.shape[0] = 2;
+            Tensor::from_bytes(
+                t.shape.clone(),
+                t.dtype(),
+                &t.bytes()[..t.bytes().len() / 2],
+            )
+        });
+        run_kept(&gr, &[], &mut st, 0, &hd).unwrap();
+        chk(run.as_mut(), &mut st, [&[0], &[134]], 901);
+    }
 }
