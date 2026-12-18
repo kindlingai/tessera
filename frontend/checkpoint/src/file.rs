@@ -115,7 +115,7 @@ impl File {
     }
 
     /// Parses an in-memory safetensors buffer.
-    pub(crate) fn from_memory(bytes: Vec<u8>) -> Result<Self, Error> {
+    pub fn from_memory(bytes: Vec<u8>) -> Result<Self, Error> {
         let size = bytes.len() as u64;
         if size < 8 {
             return Err(format(format_args!("a {size}-byte header")));
@@ -135,14 +135,8 @@ impl File {
         self.reads
     }
 
-    /// A file served over http, one tensor per request.
-    pub fn remote(url: &str) -> Result<Self, Error> {
-        let chunk = fetch(url, 0, HEADER_PAD, false)?;
-        Self::from_remote(url, chunk)
-    }
-
     /// A remote file, or `None` when the server returns 404.
-    pub(crate) fn remote_opt(url: &str) -> Result<Option<Self>, Error> {
+    pub fn remote_opt(url: &str) -> Result<Option<Self>, Error> {
         let Some(chunk) = get_range(url, 0, HEADER_PAD, false)? else {
             return Ok(None);
         };
@@ -247,7 +241,7 @@ impl File {
     }
 
     /// Every tensor name in this file, in sorted order.
-    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
     }
 
@@ -270,7 +264,7 @@ impl File {
     }
 
     /// File byte range `[start, end)` of `name`.
-    pub(crate) fn data_range(&self, name: &str) -> Option<(u64, u64)> {
+    pub fn data_range(&self, name: &str) -> Option<(u64, u64)> {
         let e = self.entries.get(name)?;
         let [start, end] = e.data_offsets;
         Some((self.data + start, self.data + end))
@@ -309,12 +303,12 @@ impl File {
     }
 
     /// Reads `dst.len()` bytes of `name` on the calling thread.
-    pub(crate) fn read_into_one(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
+    pub fn read_into_one(&self, name: &str, from: u64, dst: &mut [u8]) -> Result<(), Error> {
         self.read_slice(name, from, dst, true)
     }
 
     /// Maximum parallel reader threads for this file.
-    pub(crate) fn max_readers(&self) -> usize {
+    pub fn max_readers(&self) -> usize {
         match &self.backing {
             Backing::Disk(disk) => disk.max_readers(),
             Backing::Web(_) | Backing::Memory(_) => 1,
@@ -527,7 +521,7 @@ impl Shards {
         found.ok_or_else(|| Error::Missing(name.into()))
     }
 
-    pub(crate) fn from_files(files: Vec<File>) -> Self {
+    pub fn from_files(files: Vec<File>) -> Self {
         Self(files)
     }
 
@@ -612,6 +606,23 @@ impl Offer for Shards {
     }
 }
 
+/// True if `path` is a FITQ file or folder.
+pub fn is_fitq_release(path: &Path) -> bool {
+    if path.is_file() {
+        return path.extension().and_then(|e| e.to_str()) == Some("fitq");
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("fitq") {
+            return true;
+        }
+    }
+    false
+}
+
 fn open_file(path: &Path, _: Option<&str>, reads: Reads) -> Option<Result<Box<dyn Offer>, Error>> {
     let is_st = path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("safetensors");
     is_st.then(|| crate::quant::wrap_file(path, File::open_with(path, reads)?))
@@ -622,7 +633,21 @@ fn open_shards(
     _: Option<&str>,
     reads: Reads,
 ) -> Option<Result<Box<dyn Offer>, Error>> {
-    (!path.is_file()).then(|| crate::quant::wrap(path, Shards::open_with(path, reads)?))
+    (!path.is_file()).then(|| {
+        if crate::is_exlr8_release(path) {
+            return Err(Error::Format(format!(
+                "{}: exlr8 release: link tessera-exlr8",
+                path.display()
+            )));
+        }
+        if crate::is_fitq_release(path) {
+            return Err(Error::Format(format!(
+                "{}: fitq release: link tessera-fitq",
+                path.display()
+            )));
+        }
+        crate::quant::wrap(path, Shards::open_with(path, reads)?)
+    })
 }
 
 crate::loader!(crate::SPECIFIC, open_file);

@@ -53,7 +53,7 @@ tessera_lower::knob_table! {
     tc = 0, knob 0..=1;
     tc = 1, rows 16..=4096, chip "sm_121";
     gu_tc = 0, knob 0..=1;
-    evict, knob 0..=1, unset;
+    evict, knob 0..=3, unset;
     gu_min_blocks, knob 1..=6, unset;
     dmix_min_blocks, knob 1..=6, unset;
 }
@@ -178,7 +178,7 @@ struct Pmx4Gu {
     y_bf16: bool,
     lim: u32,
     mb: Option<u32>,
-    evict: bool,
+    evict: u8,
 }
 
 fn gu_accepts(k: &Pmx4Gu, input: usize, form: &dyn Stored) -> bool {
@@ -205,7 +205,7 @@ fn pmx4_align16(count: usize, stride: usize, offset: usize, n: usize, k: usize) 
 fn pmx4_source(
     entry: &'static str,
     kind: usize,
-    evict: bool,
+    evict: u8,
     mb: Option<u32>,
     x_bf16: bool,
     y_bf16: bool,
@@ -233,6 +233,10 @@ fn gu_source(k: &Pmx4Gu) -> Source {
         ("ds41_pmx4_gu", 2usize)
     };
     let k32 = !k.tc && (k.k / 32).is_multiple_of(32) && k.offset.saturating_add(k.n) <= k.stride;
+    let aln = k.tc
+        && k.n.is_multiple_of(16)
+        && k.k.is_multiple_of(512)
+        && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
     pmx4_source(
         entry,
         kind,
@@ -240,8 +244,40 @@ fn gu_source(k: &Pmx4Gu) -> Source {
         k.mb,
         k.x_bf16,
         k.y_bf16,
-        if k32 { F_K32 } else { 0 },
+        if k32 { F_K32 } else { 0 } | if aln { F_ALIGN16 } else { 0 },
     )
+}
+
+fn down_flags(k18: bool, aln: bool) -> u8 {
+    (if k18 { F_K18 } else { 0 }) | if aln { F_ALIGN16 } else { 0 }
+}
+
+fn dmix_source(k: &Pmx4DownMix) -> Source {
+    let k18 = (k.k / 32) <= 18 && k.n.is_multiple_of(2);
+    let aln = pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
+    let flags = down_flags(k18, aln);
+    pmx4_source(
+        "ds41_pmx4_dmix",
+        4,
+        k.evict,
+        k.mb,
+        k.x_bf16,
+        k.y_bf16,
+        flags,
+    )
+}
+
+fn dgrp_source(k: &Pmx4DownGrp) -> Source {
+    let (entry, kind) = if k.tc {
+        ("ds41_pmx4_dgrp_tc", 7)
+    } else {
+        ("ds41_pmx4_dgrp", 5)
+    };
+    let k18 = !k.tc && (k.k / 32) <= 18;
+    let aln =
+        (!k.tc || k.n.is_multiple_of(64)) && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
+    let flags = down_flags(k18, aln);
+    pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16, flags)
 }
 
 fn gu_launches(k: &Pmx4Gu, step: &Step) -> Vec<Launch> {
@@ -321,20 +357,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     emits = form_bf16(form) == Some(self.y_bf16),
     needs = needs(Backend::Cuda, DMIX_SMEM, THREADS),
     order = Order::PerConfig,
-    source = pmx4_source(
-        "ds41_pmx4_dmix",
-        4,
-        self.evict,
-        self.mb,
-        self.x_bf16,
-        self.y_bf16,
-        if (self.k / 32) <= 18 && self.n.is_multiple_of(2) { F_K18 } else { 0 }
-            | if pmx4_align16(self.count, self.stride, self.offset, self.n, self.k) {
-                F_ALIGN16
-            } else {
-                0
-            },
-    ),
+    source = dmix_source(self),
     launches = dmix_launches,
     load = dmix_load,
     load_key = load_key((
@@ -357,7 +380,7 @@ struct Pmx4DownMix {
     g_bf16: bool,
     y_bf16: bool,
     mb: Option<u32>,
-    evict: bool,
+    evict: u8,
 }
 
 fn dmix_accepts(k: &Pmx4DownMix, input: usize, form: &dyn Stored) -> bool {
@@ -415,20 +438,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     emits = form_bf16(form) == Some(self.y_bf16),
     needs = needs(Backend::Cuda, dgrp_smem(self.x_bf16, self.tc), THREADS),
     order = Order::PerConfig,
-    source = pmx4_source(
-        if self.tc { "ds41_pmx4_dgrp_tc" } else { "ds41_pmx4_dgrp" },
-        if self.tc { 7 } else { 5 },
-        self.evict,
-        self.mb,
-        self.x_bf16,
-        self.y_bf16,
-        if !self.tc && (self.k / 32) <= 18 { F_K18 } else { 0 }
-            | if !self.tc && pmx4_align16(self.count, self.stride, self.offset, self.n, self.k) {
-                F_ALIGN16
-            } else {
-                0
-            },
-    ),
+    source = dgrp_source(self),
     launches = dgrp_launches,
     load = dgrp_load,
     load_key = load_key((
@@ -452,7 +462,7 @@ struct Pmx4DownGrp {
     g_bf16: bool,
     y_bf16: bool,
     mb: Option<u32>,
-    evict: bool,
+    evict: u8,
 }
 
 fn dgrp_accepts(k: &Pmx4DownGrp, input: usize, form: &dyn Stored) -> bool {
@@ -573,7 +583,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
             y_bf16,
             lim: lim.to_bits(),
             mb,
-            evict: tune.evict() != Some(0),
+            evict: tune.evict().unwrap_or(1) as u8,
         };
         return Some(vec![
             Draft::new(group, [Read::Node(gs.ids)], mlen),
@@ -606,7 +616,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         y_bf16,
         lim: lim.to_bits(),
         mb,
-        evict: tune.evict() != Some(0),
+        evict: tune.evict().unwrap_or(1) as u8,
     };
     Some(vec![Draft::new(
         kern,
@@ -672,7 +682,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
             g_bf16: m.g_bf16,
             y_bf16,
             mb,
-            evict: tune.evict() != Some(0),
+            evict: tune.evict().unwrap_or(1) as u8,
         };
         return Some(vec![
             Draft::new(group, [Read::Node(site.ids)], mlen),
@@ -704,7 +714,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         g_bf16: m.g_bf16,
         y_bf16,
         mb,
-        evict: tune.evict() != Some(0),
+        evict: tune.evict().unwrap_or(1) as u8,
     };
     Some(vec![Draft::new(
         kern,

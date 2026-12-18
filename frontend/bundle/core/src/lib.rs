@@ -289,6 +289,7 @@ pub struct Overrides {
     vision_path: Option<PathBuf>,
     target_vocab: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
+    draft_head: Option<String>,
 }
 
 impl Overrides {
@@ -341,6 +342,16 @@ impl Overrides {
     /// Explicit target vocabulary shard override path, when set.
     pub fn target_vocab(&self) -> Option<&Path> {
         self.target_vocab.as_deref()
+    }
+
+    /// Sets an explicit draft output head form override.
+    pub fn set_draft_head(&mut self, form: String) {
+        self.draft_head = Some(form);
+    }
+
+    /// Explicit draft output head form override, when set.
+    pub fn draft_head(&self) -> Option<&str> {
+        self.draft_head.as_deref()
     }
 
     pub fn trusts_template(&self) -> bool {
@@ -742,7 +753,7 @@ pub fn offer_for(
     manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
-    Ok(tessera_checkpoint::open_with_vocab(
+    Ok(tessera_exlr8::open_with_vocab(
         dir,
         manifest,
         overrides.target_vocab(),
