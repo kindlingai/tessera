@@ -611,24 +611,10 @@ impl Form for FitqMix {
             ));
         }
         if outer == meta.experts && whole == meta.n && inner == meta.k {
-            return slice_mix_axis(
-                meta,
-                bytes,
-                MixMeta { n: count, ..meta },
-                first,
-                count,
-                slice_payload_rows,
-            );
+            return slice_mix_axis(meta, bytes, MixMeta { n: count, ..meta }, first, count, true);
         }
         if outer == meta.experts * meta.n && whole == meta.k && inner == 1 {
-            return slice_mix_axis(
-                meta,
-                bytes,
-                MixMeta { k: count, ..meta },
-                first,
-                count,
-                slice_payload_cols,
-            );
+            return slice_mix_axis(meta, bytes, MixMeta { k: count, ..meta }, first, count, false);
         }
         None
     }
@@ -640,7 +626,7 @@ fn slice_mix_axis(
     out_meta: MixMeta,
     first: usize,
     count: usize,
-    slice_fn: fn(MatrixMeta, &[u8], usize, usize) -> Option<Vec<u8>>,
+    rows: bool,
 ) -> Option<Vec<u8>> {
     let mut bufs = Vec::with_capacity(meta.experts);
     let mut metas = Vec::with_capacity(meta.experts);
@@ -655,7 +641,12 @@ fn slice_mix_axis(
             unit,
             code,
         };
-        bufs.push(slice_fn(mm, &bytes[off..off + len], first, count)?);
+        let sliced = if rows {
+            slice_payload_rows(mm, &bytes[off..off + len], first, count)?
+        } else {
+            slice_payload_cols(mm, &bytes[off..off + len], first, count)?
+        };
+        bufs.push(sliced);
         metas.push((code, unit));
     }
     let items: Vec<_> = metas
