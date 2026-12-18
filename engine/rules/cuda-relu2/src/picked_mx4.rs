@@ -240,10 +240,6 @@ fn gu_source(k: &Pmx4Gu) -> Source {
     } else {
         ("ds41_pmx4_gu", 2usize)
     };
-    let k32 = !k.planar
-        && !k.tc
-        && (k.k / 32).is_multiple_of(32)
-        && k.offset.saturating_add(k.n) <= k.stride;
     let aln = if k.planar {
         k.offset.saturating_add(k.n) <= k.stride && (k.stride * (k.k / 32)).is_multiple_of(16)
     } else {
@@ -251,6 +247,10 @@ fn gu_source(k: &Pmx4Gu) -> Source {
             && k.k.is_multiple_of(512)
             && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k)
     };
+    let k32 = !k.tc
+        && (k.k / 32).is_multiple_of(32)
+        && k.offset.saturating_add(k.n) <= k.stride
+        && (!k.planar || aln);
     let flags = if k32 { F_K32 } else { 0 }
         | if aln { F_ALIGN16 } else { 0 }
         | if k.planar { F_PLANAR } else { 0 };

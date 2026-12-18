@@ -22,96 +22,178 @@ static __device__ __forceinline__ uint4 pmx4_planar_ld_q(const u8* q_row, u32 b)
 #endif
 }
 
-template <u32 NR>
-static __device__ __forceinline__ void pmx4_planar_acc_blk(
-    float acc_g[NR], float acc_u[NR], const mma::x_t* x, const u64 x_off[NR], uint4 qg, uint4 qu,
-    u8 sc_g, u8 sc_u, u32 b) {
-    u64 col0 = u64(b) << 5u;
-    u32 gq[4] = {qg.x, qg.y, qg.z, qg.w};
-    u32 uq[4] = {qu.x, qu.y, qu.z, qu.w};
-    float dg[NR], du[NR];
-#pragma unroll
-    for (u32 r = 0u; r < NR; r++) {
-        dg[r] = 0.0f;
-        du[r] = 0.0f;
+struct Pmx4PlanarPf {
+    uint4 pg, pu;
+#if defined(PMX4_K32) && PMX4_K32 == 1
+    u32 pt;
+#else
+    u8 sg, su;
+#endif
+};
+
+static __device__ __forceinline__ void pmx4_planar_prefetch(
+    const u8* qg, const u8* qu, const u8* sg, const u8* su, u32 b0, u32 k_blks, u32 lane,
+    Pmx4PlanarPf& pf) {
+#if defined(PMX4_K32) && PMX4_K32 == 1
+    (void)k_blks;
+    pf.pg = pmx4_ld4(qg + (u64(b0 + lane) << 4u));
+    pf.pu = pmx4_ld4(qu + (u64(b0 + lane) << 4u));
+    pf.pt = 0u;
+    if (lane < 16u) {
+        const u8* sp = (lane < 8u) ? sg : su;
+        pf.pt = pmx4_ld1(sp + u64(b0) + (u64(lane & 7u) << 2u));
     }
-#pragma unroll
-    for (u32 s = 0u; s < 4u; s++) {
-        float4 wg0, wg1, wu0, wu1;
-        pmx4_decode8_raw(gq[s], wg0, wg1);
-        pmx4_decode8_raw(uq[s], wu0, wu1);
-        u64 c = col0 + u64(s << 3u);
-#pragma unroll
-        for (u32 r = 0u; r < NR; r++) {
-            float4 xa, xb;
-            pmx4_ldg_x8(x + x_off[r] + c, xa, xb);
-            dg[r] += pmx4_dot8(wg0, wg1, xa, xb);
-            du[r] += pmx4_dot8(wu0, wu1, xa, xb);
+#else
+    u32 b = b0 + lane;
+    if (b < k_blks) {
+        pf.pg = pmx4_planar_ld_q(qg, b);
+        pf.pu = pmx4_planar_ld_q(qu, b);
+        pf.sg = __ldg(sg + b);
+        pf.su = __ldg(su + b);
+    } else {
+        pf.pg = make_uint4(0u, 0u, 0u, 0u);
+        pf.pu = make_uint4(0u, 0u, 0u, 0u);
+        pf.sg = 0x7Fu;
+        pf.su = 0x7Fu;
+    }
+#endif
+}
+
+static __device__ __forceinline__ void pmx4_planar_stage(
+    u32* sm_g, u32* sm_u, u32 lane, const Pmx4PlanarPf& pf) {
+    *reinterpret_cast<uint4*>(sm_g + (lane << 2u)) = pf.pg;
+    *reinterpret_cast<uint4*>(sm_u + (lane << 2u)) = pf.pu;
+#if defined(PMX4_K32) && PMX4_K32 == 1
+    if (lane < 8u) sm_g[128u + lane] = pf.pt;
+    else if (lane < 16u) sm_u[120u + lane] = pf.pt;
+#else
+    reinterpret_cast<u8*>(sm_g + 128u)[lane] = pf.sg;
+    reinterpret_cast<u8*>(sm_u + 128u)[lane] = pf.su;
+#endif
+}
+
+template <u32 NR, bool ALIGNED, bool UNROLL>
+static __device__ __forceinline__ void pmx4_planar_steps(
+    float acc_g[NR], float acc_u[NR], const u32* sm_g, const u32* sm_u, const mma::x_t* x,
+    const u64* x_off, u32 b0, u32 nb, u32 lane) {
+    const u8* s8_g = reinterpret_cast<const u8*>(sm_g + 128u);
+    const u8* s8_u = reinterpret_cast<const u8*>(sm_u + 128u);
+    u32 lb = lane >> 2u;
+    if constexpr (ALIGNED) (void)nb;
+    auto run_step = [&](u32 step) {
+        u32 bi = (step << 3u) + lb;
+        if constexpr (!ALIGNED) {
+            if (bi >= nb) return;
         }
-    }
-    float fg = pmx4_e8m0(u32(sc_g)), fu = pmx4_e8m0(u32(sc_u));
+        float sc_g = pmx4_e8m0(s8_g[bi]), sc_u = pmx4_e8m0(s8_u[bi]);
+        u32 q0 = sm_g[(step << 5u) + lane], q1 = sm_u[(step << 5u) + lane];
+        u32 col = ((b0 + (step << 3u)) << 5u) + (lane << 3u);
+        float4 w0, w1;
+        if constexpr (NR == 1u) {
+            float4 xa, xb;
+            pmx4_ldg_x8(x + x_off[0] + col, xa, xb);
+            pmx4_decode8_raw(q0, w0, w1);
+            acc_g[0] = fmaf(sc_g, pmx4_dot8(w0, w1, xa, xb), acc_g[0]);
+            pmx4_decode8_raw(q1, w0, w1);
+            acc_u[0] = fmaf(sc_u, pmx4_dot8(w0, w1, xa, xb), acc_u[0]);
+        } else {
+            pmx4_decode8_raw(q0, w0, w1);
 #pragma unroll
-    for (u32 r = 0u; r < NR; r++) {
-        acc_g[r] = fmaf(fg, dg[r], acc_g[r]);
-        acc_u[r] = fmaf(fu, du[r], acc_u[r]);
+            for (u32 r = 0u; r < NR; r++) {
+                float4 xa, xb;
+                pmx4_ldg_x8(x + x_off[r] + col, xa, xb);
+                acc_g[r] = fmaf(sc_g, pmx4_dot8(w0, w1, xa, xb), acc_g[r]);
+            }
+            pmx4_decode8_raw(q1, w0, w1);
+#pragma unroll
+            for (u32 r = 0u; r < NR; r++) {
+                float4 xa, xb;
+                pmx4_ldg_x8(x + x_off[r] + col, xa, xb);
+                acc_u[r] = fmaf(sc_u, pmx4_dot8(w0, w1, xa, xb), acc_u[r]);
+            }
+        }
+    };
+    if constexpr (UNROLL) {
+#pragma unroll
+        for (u32 step = 0u; step < 4u; step++) run_step(step);
+    } else {
+#pragma unroll 1
+        for (u32 step = 0u; step < 4u; step++) run_step(step);
     }
 }
 
-template <u32 NR>
-static __device__ __forceinline__ void pmx4_gu_accum_planar(
-    float acc_g[NR], float acc_u[NR], const mma::x_t* x, const u64 x_off[NR], const u8* wg,
-    const u8* wu, u64 w_row, u32 stride, u32 k, u32 lane) {
+template <u32 NR, bool GROUPED>
+static __device__ __forceinline__ void pmx4_planar_row(
+    float acc_g[NR], float acc_u[NR], u32* sm_g, u32* sm_u, const mma::x_t* x, const u64* x_off,
+    const u8* qg, const u8* qu, const u8* sg, const u8* su, u64 q_rb, u64 s_rb, bool has_next,
+    u32 k_blks, u32 lane, Pmx4PlanarPf& pf) {
 #pragma unroll
     for (u32 r = 0u; r < NR; r++) {
         acc_g[r] = 0.0f;
         acc_u[r] = 0.0f;
     }
-    u32 k_blks = k >> 5u;
-    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
-    u64 q_exp = u64(stride) * q_rb;
-    u64 e = w_row / u64(stride), row = w_row - e * u64(stride);
-    u64 exp_off = e * u64(stride) * (q_rb + s_rb);
-    const u8* qg_row = wg + exp_off + row * q_rb;
-    const u8* sg_row = wg + exp_off + q_exp + row * s_rb;
-    const u8* qu_row = wu + exp_off + row * q_rb;
-    const u8* su_row = wu + exp_off + q_exp + row * s_rb;
-    uint4 pg = make_uint4(0u, 0u, 0u, 0u), pu = make_uint4(0u, 0u, 0u, 0u);
-    u8 psg = 0x7Fu, psu = 0x7Fu;
-    if (lane < k_blks) {
-        pg = pmx4_planar_ld_q(qg_row, lane);
-        pu = pmx4_planar_ld_q(qu_row, lane);
-        psg = __ldg(sg_row + lane);
-        psu = __ldg(su_row + lane);
-    }
+#if defined(PMX4_K32) && PMX4_K32 == 1
+    constexpr bool ALIGNED = true;
+#else
+    constexpr bool ALIGNED = false;
+#endif
 #pragma unroll 1
     for (u32 b0 = 0u; b0 < k_blks; b0 += 32u) {
-        uint4 cg = pg, cu = pu;
-        u8 csg = psg, csu = psu;
-        u32 nb = b0 + 32u + lane;
-        if (nb < k_blks) {
-            pg = pmx4_planar_ld_q(qg_row, nb);
-            pu = pmx4_planar_ld_q(qu_row, nb);
-            psg = __ldg(sg_row + nb);
-            psu = __ldg(su_row + nb);
+        pmx4_planar_stage(sm_g, sm_u, lane, pf);
+        __syncwarp();
+        if (b0 + 32u < k_blks) {
+            pmx4_planar_prefetch(qg, qu, sg, su, b0 + 32u, k_blks, lane, pf);
+        } else if (has_next) {
+            pmx4_planar_prefetch(qg + q_rb, qu + q_rb, sg + s_rb, su + s_rb, 0u, k_blks, lane, pf);
         }
-        u32 b = b0 + lane;
-        if (b < k_blks) {
-            pmx4_planar_acc_blk<NR>(acc_g, acc_u, x, x_off, cg, cu, csg, csu, b);
-        }
+        u32 nb = ALIGNED ? 32u : min(32u, k_blks - b0);
+        pmx4_planar_steps<NR, ALIGNED, (!GROUPED || NR == 1u)>(
+            acc_g, acc_u, sm_g, sm_u, x, x_off, b0, nb, lane);
+        __syncwarp();
     }
 }
 
 template <u32 NR>
+static __device__ __forceinline__ void pmx4_gu_accum_planar(
+    float acc_g[NR], float acc_u[NR], u32* sm_g, u32* sm_u, const mma::x_t* x, const u64 x_off[NR],
+    const u8* wg, const u8* wu, u32 e, u32 row, u32 stride, u32 k, u32 lane) {
+    u32 k_blks = k >> 5u;
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
+    u64 q_exp = u64(stride) * q_rb;
+    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+    const u8* qg = wg + exp_off + u64(row) * q_rb;
+    const u8* sg = wg + exp_off + q_exp + u64(row) * s_rb;
+    const u8* qu = wu + exp_off + u64(row) * q_rb;
+    const u8* su = wu + exp_off + q_exp + u64(row) * s_rb;
+    Pmx4PlanarPf pf{};
+    pmx4_planar_prefetch(qg, qu, sg, su, 0u, k_blks, lane, pf);
+    pmx4_planar_row<NR, false>(acc_g, acc_u, sm_g, sm_u, x, x_off, qg, qu, sg, su, q_rb, s_rb,
+                               false, k_blks, lane, pf);
+}
+
+template <u32 NR>
 static __device__ __forceinline__ void pmx4_grp_finish_planar(
-    float (*sm_out)[16], const u64* sm_xoff, const mma::x_t* x, const u8* wg, const u8* wu, u32 k,
-    u64 w_row0, u32 stride, float lim, u32 nc, u32 warp, u32 lane) {
-    u64 x_off[NR];
-#pragma unroll
-    for (u32 r = 0u; r < NR; r++) x_off[r] = sm_xoff[r];
+    u32* sm_g, u32* sm_u, float (*sm_out)[16], const u64* sm_xoff, const mma::x_t* x, const u8* wg,
+    const u8* wu, u32 k, u32 e, u32 row0, u32 stride, float lim, u32 nc, u32 warp, u32 lane) {
+    u32 k_blks = k >> 5u;
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
+    u64 q_exp = u64(stride) * q_rb;
+    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+    const u8* qg = wg + exp_off + u64(row0) * q_rb;
+    const u8* sg = wg + exp_off + q_exp + u64(row0) * s_rb;
+    const u8* qu = wu + exp_off + u64(row0) * q_rb;
+    const u8* su = wu + exp_off + q_exp + u64(row0) * s_rb;
+    Pmx4PlanarPf pf{};
+    pmx4_planar_prefetch(qg, qu, sg, su, 0u, k_blks, lane, pf);
 #pragma unroll 1
     for (u32 c = 0u; c < nc; c++) {
         float acc_g[NR], acc_u[NR];
-        pmx4_gu_accum_planar<NR>(acc_g, acc_u, x, x_off, wg, wu, w_row0 + u64(c), stride, k, lane);
+        pmx4_planar_row<NR, true>(acc_g, acc_u, sm_g, sm_u, x, sm_xoff, qg, qu, sg, su, q_rb, s_rb,
+                                  c + 1u < nc, k_blks, lane, pf);
+        qg += q_rb;
+        qu += q_rb;
+        sg += s_rb;
+        su += s_rb;
         u32 oc = (warp << 2u) + c;
 #pragma unroll
         for (u32 r = 0u; r < NR; r++) {
