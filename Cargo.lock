@@ -2561,6 +2561,7 @@ dependencies = [
  "tessera-device",
  "tessera-graph",
  "tessera-interp",
+ "tessera-kernel-registry",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
