@@ -1,7 +1,7 @@
 //! Rows a live sequence holds, and its rewind marks.
 
-use crate::{Error, Hooks, Kept};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use tessera_engine_hooks::{Error, Hooks, Kept};
 
 /// Mark snapshots take host ids above every landmark id.
 const MARK_SNAPS: u32 = 1 << 16;

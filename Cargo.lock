@@ -2891,11 +2891,14 @@ dependencies = [
 name = "tessera-engine-forward"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-host",
  "tessera-interp",
  "tessera-lower",
+ "tessera-mem",
  "tessera-models",
  "tessera-rules",
  "tessera-run",
@@ -2913,7 +2916,6 @@ dependencies = [
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",
- "tessera-host",
  "tessera-interp",
  "tessera-kernel-registry",
  "tessera-kv",
@@ -2922,7 +2924,6 @@ dependencies = [
  "tessera-models",
  "tessera-run",
  "tessera-testkit",
- "tessera-trace",
  "thiserror",
 ]
 
