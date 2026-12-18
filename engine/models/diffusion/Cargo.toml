@@ -15,4 +15,7 @@ serde_json = "1"
 [dev-dependencies]
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-lower = { workspace = true }
+tessera-rules = { workspace = true }
+tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

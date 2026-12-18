@@ -1,9 +1,15 @@
 //! Pictures for `/v1/images/generations`.
-use tessera_tasks::Error;
 use tessera_tasks::api::{GenerateImage, Image, Sizes};
+use tessera_tasks::{Error, Worker};
 /// Red is the seed, blue the index.
-pub(super) struct MockImage;
+pub(crate) struct MockImage(pub Option<Worker<()>>);
 impl GenerateImage for MockImage {
+    fn available(&self) -> bool {
+        self.0.as_ref().is_none_or(Worker::alive)
+    }
+    fn takes_requests(&self) -> bool {
+        self.0.is_some()
+    }
     fn sizes(&self) -> Sizes {
         Sizes {
             step: 2,
@@ -16,9 +22,12 @@ impl GenerateImage for MockImage {
         &self,
         _: &str,
         n: usize,
-        seed: u32,
+        seed: u64,
         [width, height]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
+        if let Some(worker) = &self.0 {
+            return worker.run_while(|| Ok(()), |_| panic!("failed image worker"));
+        }
         let one = |i: usize| Image {
             width,
             height,

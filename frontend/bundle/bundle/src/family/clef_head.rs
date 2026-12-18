@@ -14,7 +14,7 @@ use tessera_engine::clef_head::{Config, program};
 use tessera_engine::metrics::{Histogram, QueuedGuard, enter_request};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{
-    Filed, Graph, Model, ModelInput, Pins, PleStore, Recipe, Row, Settings, StepInput, StepRunner,
+    Filed, Graph, Input, Model, Pins, PleStore, Recipe, Row, Settings, StepInput, StepRunner,
     Tensor, Wants, Weight,
 };
 
@@ -920,7 +920,7 @@ impl ClefRunner {
         let (tail, keep) = head.tail_inputs(self.bounds);
         let host_rows;
         let first = match slice {
-            RowSlice::Device { addr, rows, width } => ModelInput::DeviceRows {
+            RowSlice::Device { addr, rows, width } => Input::DeviceRows {
                 addr,
                 rows,
                 filled: bucket_rows(rows, ROWS_FLOOR, self.bounds[0]),
@@ -929,12 +929,12 @@ impl ClefRunner {
             RowSlice::Host(tensor) => {
                 let actual = *tensor.shape.first().ok_or("head rows must be rank 2")?;
                 host_rows = pad_rows(tensor, bucket_rows(actual, ROWS_FLOOR, self.bounds[0]))?;
-                ModelInput::Host(&host_rows)
+                Input::Host(&host_rows)
             }
         };
         let mut ins = Vec::with_capacity(14);
         ins.push(first);
-        ins.extend(tail.iter().map(ModelInput::Host));
+        ins.extend(tail.iter().map(Input::Host));
         let got = self.head.run_inputs(&ins)?;
         Ok(got[0].floats()?[..keep].to_vec())
     }

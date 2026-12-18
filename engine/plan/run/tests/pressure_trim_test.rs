@@ -259,6 +259,7 @@ fn rank_drop_shared_reclaim() {
 #[test]
 fn unified_budget_full() {
     use tessera_engine_settings::Memory::{Bytes, Device, Off};
+    use tessera_engine_settings::{Pick, Settings};
     let mem = 16u64 << 30;
     let mut p = Platform {
         memory: mem,
@@ -271,6 +272,15 @@ fn unified_budget_full() {
         (b(Device, &p), b(Off, &p), b(Bytes(1), &p)),
         (Some(mem), None, Some(1))
     );
+    // The host backends plan all host RAM as unified memory.
+    for backend in [Pick::Host, Pick::Cpu] {
+        let host = tessera_run::sizer::platform(&Settings {
+            backend,
+            ..Settings::default()
+        });
+        assert!(host.integrated && host.memory > 0, "{backend:?}");
+        assert_eq!(b(Device, &host), Some(host.memory));
+    }
 }
 
 #[test]

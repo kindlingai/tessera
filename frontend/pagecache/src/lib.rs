@@ -6,7 +6,9 @@ mod disk_test;
 #[cfg(test)]
 mod pagecache_test;
 
-pub use disk::{Disk, Span, dir_max_readers, is_local, trim_read_buffers};
+pub use disk::{
+    Disk, KeepCacheGuard, Span, dir_max_readers, is_local, keep_page_cache, trim_read_buffers,
+};
 
 use std::fs;
 use std::io;
@@ -164,7 +166,13 @@ impl Map {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    pub fn copy_out(&self, _: &fs::File, _: u64, _: &mut [u8], _: Option<&Step>) -> io::Result<()> {
+    pub fn copy_out(
+        &self,
+        _: (&fs::File, bool),
+        _: u64,
+        _: &mut [u8],
+        _: Option<&Step>,
+    ) -> io::Result<()> {
         unreachable!("`Map::new` never succeeds off Unix")
     }
 }
@@ -248,10 +256,10 @@ impl Map {
         }
     }
 
-    /// Prefaults, copies and evicts complete interior pages per window.
+    /// Prefaults, copies and, unless `keep`, evicts interior pages per window.
     pub fn copy_out(
         &self,
-        cached: &fs::File,
+        (cached, keep): (&fs::File, bool),
         at: u64,
         into: &mut [u8],
         track: Option<&Step>,
@@ -282,7 +290,7 @@ impl Map {
                 step.add(take as u64);
             }
             let (evict_a, evict_b) = evict_bounds(cur, limit, self.len, page);
-            if evict_b > evict_a {
+            if !keep && evict_b > evict_a {
                 let evict_n = evict_b - evict_a;
                 self.dontneed(evict_a, evict_n);
                 let fadv_len = if evict_b == self.len {

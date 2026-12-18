@@ -6,8 +6,8 @@ use tessera_bundle::Overrides;
 use tessera_bundle::family::vae::decoder;
 use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::Progress;
-use tessera_engine::vae::{TAPS, TOKEN};
-use tessera_engine::{Graph, Model, PathSeg, Pins, Settings, Tensor, Weight};
+use tessera_engine::vae::{TAPS, TOKEN, upsample_ids};
+use tessera_engine::{Graph, Input, Model, PathSeg, Pins, Resident, Settings, Tensor, Weight};
 use tessera_tasks::Error;
 use tessera_tasks::api::Image;
 
@@ -17,8 +17,8 @@ pub struct Pictures {
     model: Model,
     /// Transformer tokens `[height, width]`.
     grid: [usize; 2],
-    /// Precomputed 3x3 neighbour index tensors for each level.
-    neighbours: Vec<Tensor>,
+    /// Index tables per level, then per upsample, fed once.
+    neighbours: Vec<Resident>,
     /// Final decoded `[height, width]` in pixels.
     out_size: Option<[usize; 2]>,
 }
@@ -103,19 +103,23 @@ impl Pictures {
     ) -> Result<Self, Error> {
         let d = decoder(dir, grid.map(|g| g as u64), seqs as u64, config)?;
         let model = open_bf16_vae(d.graph, d.weights, lower, settings, progress)?;
-        let neighbours = d
-            .sides
-            .iter()
-            .map(|&s| {
-                let s = s.map(|v| v as usize);
-                Tensor::u32(vec![s[0] * s[1], TAPS as usize], neighbours(s))
-            })
-            .collect();
-        let out_size = d.sides.last().map(|s| s.map(|v| v as usize));
+        let sides: Vec<[usize; 2]> = d.sides.iter().map(|s| s.map(|v| v as usize)).collect();
+        let mut tables = Vec::with_capacity(2 * sides.len());
+        for &[h, w] in &sides {
+            let ids = Tensor::u32(vec![h * w, TAPS as usize], neighbours([h, w]));
+            tables.push(Resident::new(ids));
+        }
+        if let Some((_, ups)) = sides.split_last() {
+            for &[h, w] in ups {
+                let ids = Tensor::u32(vec![4 * h * w, TAPS as usize], upsample_ids([h, w]));
+                tables.push(Resident::new(ids));
+            }
+        }
+        let out_size = sides.last().copied();
         Ok(Self {
             model,
             grid,
-            neighbours,
+            neighbours: tables,
             out_size,
         })
     }
@@ -124,10 +128,11 @@ impl Pictures {
     pub fn decode(&mut self, tokens: &[f32]) -> Result<Vec<Image>, Error> {
         let rows = self.grid[0] * self.grid[1];
         let n = tokens.len() / (rows * TOKEN as usize);
+        let latents = Tensor::f32(vec![n, rows, TOKEN as usize], tokens.to_vec());
         let mut inputs = Vec::with_capacity(1 + self.neighbours.len());
-        inputs.push(Tensor::f32(vec![n, rows, TOKEN as usize], tokens.to_vec()));
-        inputs.extend(self.neighbours.iter().cloned());
-        let rgb = self.model.run(&inputs)?[0].floats()?.to_vec();
+        inputs.push(Input::Host(&latents));
+        inputs.extend(self.neighbours.iter().map(Input::Resident));
+        let rgb = self.model.run_inputs(&inputs)?[0].floats()?.to_vec();
         let [height, width] = self.out_size.ok_or("a decoder with no levels")?;
         let picture = |px: &[f32]| Image {
             width,

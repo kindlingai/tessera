@@ -149,6 +149,13 @@ fn decoding(seqs: &[Seq]) -> usize {
 }
 
 impl Batch<'_> {
+    /// Publishes current active and waiting request gauges.
+    pub(super) fn publish_load(&mut self) {
+        let w = self.waiting.len() + self.paused.len();
+        self.load
+            .set((self.active.len() + self.reading.len(), w), 0);
+    }
+
     /// Retires queued, paused, or active answers whose caller disconnected.
     pub(super) fn drop_cancelled(&mut self) -> Result<(), Error> {
         self.waiting.retain(|(req, _)| !req.is_cancelled());

@@ -1,4 +1,4 @@
-use super::{Model, ModelInput, StepInput, StepRunner};
+use super::{Input, Model, StepInput, StepRunner};
 use tessera_graph::{Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
@@ -161,14 +161,14 @@ fn device_rows_handoff() {
     let mg = m.finish([(Role::Logits, &x.scale(2.0))]);
     let mut model = Model::open(mg, &Recipe::default(), &Settings::default()).unwrap();
     let host_t = Tensor::f32(vec![10, h], want_f.to_vec());
-    let host_out = model.run_inputs(&[ModelInput::Host(&host_t)]).unwrap();
+    let host_out = model.run_inputs(&[Input::Host(&host_t)]).unwrap();
     let host_f = host_out[0].floats().unwrap();
     for (g, w) in host_f.iter().zip(want_f) {
         assert!((g - w * 2.0).abs() < 1e-5);
     }
     if let Some(addr) = runner.output_addr(slots[0]) {
         let dev_out = model
-            .run_inputs(&[ModelInput::DeviceRows {
+            .run_inputs(&[Input::DeviceRows {
                 addr,
                 rows: 10,
                 filled: 16,

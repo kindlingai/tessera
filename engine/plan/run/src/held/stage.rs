@@ -1,7 +1,11 @@
-//! Weight-arena staging and fallback cleanup for `Held`.
+//! Weight-arena staging, zero fill, scratch growth and cleanup for `Held`.
 
-use super::{Held, Holds, Place, WeightKey, copy_span, plan_weight_entries};
+use super::{
+    Held, Holds, LEAST, Place, WeightKey, copy_span, is_control, plan_weight_entries,
+    special_buffers,
+};
 use crate::Error;
+use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan};
 use tessera_mem::Buffer;
 
@@ -253,6 +257,7 @@ impl Held {
         let mut replacements = Vec::new();
         if self.weights_loaded {
             for (ob, plan_packs) in pack_jobs {
+                self.settle(ob)?;
                 for (zone, compact_bytes, packed) in plan_packs {
                     let mut fresh = alloc(zone, compact_bytes, Holds::Weights)?;
                     for &(key, dst_off, bytes) in &packed {
@@ -303,6 +308,11 @@ impl Held {
                 let new_id = self.all.len();
                 self.all.push(fresh);
                 self.generation += 1;
+                let spans = packed
+                    .iter()
+                    .map(|&(_, off, len)| (off, off + len))
+                    .collect();
+                self.track_fill(new_id, spans);
                 for (key, dst_off, bytes) in packed {
                     if let Some(list) = self.weights.get_mut(&key) {
                         for p in list.iter_mut() {
@@ -332,5 +342,158 @@ impl Held {
         self.bound.clear();
         self.compact(retired);
         Ok(())
+    }
+}
+
+impl Held {
+    /// When `on`, new weight arenas stay unzeroed until `zero_gaps`.
+    pub fn zero_lazily(&mut self, on: bool) {
+        self.lazy_zero = on;
+    }
+
+    /// Tracks writes into the new weight arena at `at`.
+    pub(super) fn track_fill(&mut self, at: usize, written: Vec<(usize, usize)>) {
+        if self.lazy_zero {
+            self.filling.insert(at, written);
+        }
+    }
+
+    /// Notes `len` bytes written at `start` of buffer `at`.
+    pub(super) fn wrote(&mut self, at: usize, start: usize, len: usize) {
+        if let Some(spans) = self.filling.get_mut(&at) {
+            spans.push((start, start + len));
+        }
+    }
+
+    /// Zeroes unwritten bytes of every new weight arena, once.
+    pub fn zero_gaps(&mut self) -> Result<(), Error> {
+        let arenas: Vec<usize> = self.filling.keys().copied().collect();
+        for at in arenas {
+            self.settle(at)?;
+        }
+        Ok(())
+    }
+
+    /// Zeroes unwritten bytes of arena `at` and stops tracking it.
+    pub(super) fn settle(&mut self, at: usize) -> Result<(), Error> {
+        let Some(spans) = self.filling.remove(&at) else {
+            return Ok(());
+        };
+        for (start, end) in gaps(spans, self.all[at].bytes()) {
+            self.all[at].backing_mut().zero(start, end - start)?;
+        }
+        Ok(())
+    }
+}
+
+/// The gaps between `[start, end)` spans in `[0, total)`.
+pub(crate) fn gaps(mut spans: Vec<(usize, usize)>, total: usize) -> Vec<(usize, usize)> {
+    spans.sort_unstable();
+    let (mut holes, mut cursor) = (Vec::new(), 0);
+    for (start, end) in spans {
+        if start > cursor {
+            holes.push((cursor, start.min(total)));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < total {
+        holes.push((cursor, total));
+    }
+    holes.retain(|&(start, end)| start < end);
+    holes
+}
+
+impl Held {
+    /// Whether `plan` grows a large scratch slot past 256 MiB.
+    pub fn grows_large_scratch(&self, plan: &Plan) -> bool {
+        let grows = |(key, idx, bytes)| {
+            bytes > SCRATCH_STEP_AT && self.scratch_held(key, idx).is_some_and(|h| h < bytes)
+        };
+        scratch_needs(plan).into_iter().any(grows)
+    }
+
+    /// Bytes of scratch slot `idx` under `key`, if held.
+    pub(crate) fn scratch_held(&self, key: (u32, bool), idx: usize) -> Option<usize> {
+        let at = *self.scratch.get(&key)?.get(idx)?;
+        Some(self.all[at].bytes())
+    }
+
+    /// Retires held scratch buffers before allocating larger replacements.
+    pub fn drop_scratch(&mut self, retired: &mut Vec<Buffer>) {
+        if self.scratch.is_empty() {
+            return;
+        }
+        self.scratch.clear();
+        self.bound.clear();
+        self.compact(retired);
+    }
+
+    /// Reuses a scratch or control buffer, growing in place.
+    pub(super) fn bind_scratch(
+        &mut self,
+        (zone, control): (u32, bool),
+        slot: usize,
+        bytes: usize,
+        alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
+        retired: &mut Vec<Buffer>,
+    ) -> Result<usize, Error> {
+        let holds = if control {
+            Holds::Control
+        } else {
+            Holds::Other
+        };
+        let slots = self.scratch.entry((zone, control)).or_default();
+        if let Some(&at) = slots.get(slot) {
+            if self.all[at].bytes() >= bytes {
+                return Ok(at);
+            }
+            // Scratch grows in steps, so a growing context reuses it.
+            let want = scratch_size(bytes);
+            let fresh = alloc(zone, want, holds)?;
+            retired.push(std::mem::replace(&mut self.all[at], fresh));
+            self.generation = self.generation.wrapping_add(1);
+            return Ok(at);
+        }
+        let want = scratch_size(bytes);
+        let at = self.all.len();
+        self.all.push(alloc(zone, want, holds)?);
+        self.generation = self.generation.wrapping_add(1);
+        slots.push(at);
+        Ok(at)
+    }
+}
+
+const SCRATCH_STEP_AT: usize = 256 << 20;
+const SCRATCH_STEP: usize = 64 << 20;
+/// The most `scratch_size` adds to one arena.
+pub const SCRATCH_ROUNDING: usize = if SCRATCH_STEP > SCRATCH_STEP_AT / 2 {
+    SCRATCH_STEP
+} else {
+    SCRATCH_STEP_AT / 2
+};
+
+/// Each scratch buffer of `plan`: slot key, index, bytes.
+pub(crate) fn scratch_needs(plan: &Plan) -> Vec<((u32, bool), usize, usize)> {
+    let special = special_buffers(plan);
+    let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
+    let mut needs = Vec::new();
+    for (b, &bytes) in plan.buffers.iter().enumerate() {
+        if !special[b] {
+            let key = (plan.zone(b as u32), is_control(plan, b));
+            let idx = seen.entry(key).or_insert(0);
+            needs.push((key, *idx, bytes));
+            *idx += 1;
+        }
+    }
+    needs
+}
+
+/// Rounds scratch bytes past 256 MiB in 64 MiB steps.
+pub(crate) fn scratch_size(bytes: usize) -> usize {
+    let need = bytes.max(LEAST);
+    if need <= SCRATCH_STEP_AT {
+        need.next_power_of_two()
+    } else {
+        need.next_multiple_of(SCRATCH_STEP)
     }
 }

@@ -25,6 +25,9 @@ mod manifest;
 pub mod profile;
 #[cfg(test)]
 mod profile_test;
+mod pull;
+#[cfg(test)]
+mod pull_test;
 #[cfg(test)]
 mod resolve_test;
 mod source;
@@ -35,8 +38,11 @@ mod tuned;
 mod tuned_test;
 pub mod v2;
 
-pub use catalog::{Catalog, Miss, Pick};
-pub use hub::{Files, check_hf, fetch as fetch_hf, fetch_as, safe_path, search_hf};
+pub use catalog::{Builtin, Catalog, Miss, Pick};
+pub use hub::{
+    Files, check_hf, fetch as fetch_hf, fetch_as, fetch_selected, safe_path, search_hf,
+    snapshot_spec,
+};
 pub use loader::release_requests;
 pub use profile::{Filter, Host, Profile, Resolved, Selection};
 
@@ -64,6 +70,9 @@ pub enum Error {
     Command(String, String),
     #[error("{0}: {1}")]
     Http(String, String),
+    /// A refusal that more tries cannot fix.
+    #[error("{0}: {1}")]
+    Refused(String, String),
     #[error("model catalog: {0}")]
     Catalog(String),
     #[error("kindling recipes: {0}")]
@@ -255,6 +264,17 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<PathBuf, Error> {
+        self.weights_for((files, true), cache, token, progress)
+    }
+
+    /// Fetches weights for the final serve flags.
+    pub fn weights_for(
+        &self,
+        selection: (Files, bool),
+        cache: Option<&Path>,
+        token: Option<&str>,
+        progress: &Progress,
+    ) -> Result<PathBuf, Error> {
         if let Some(file) = &self.weights.file
             && (file.is_empty() || !safe_path(file))
         {
@@ -264,17 +284,11 @@ impl Recipe {
             (Some(path), None) => self.dir.join(path),
             (None, Some(hf)) => {
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
-                hub::snapshot(
-                    hf,
-                    cache.ok_or(Error::NoCache)?,
-                    token,
-                    progress,
-                    self.weights.width,
-                    manifest,
-                    self.weights.file.as_deref(),
-                    self.drafts(),
-                    files,
-                )?
+                let cache = cache.ok_or(Error::NoCache)?;
+                let pick = (self.weights.width, manifest, self.weights.file.as_deref());
+                let (files, adapters) = selection;
+                let selection = (files, self.drafts(), adapters);
+                hub::snapshot(hf, cache, token, progress, pick, selection)?
             }
             _ => return Err(Error::Weights),
         };
@@ -308,11 +322,9 @@ impl Recipe {
                 continue;
             }
             let cache = cache.ok_or(Error::NoCache)?;
-            // Extras are fetched whole, drafter included.
-            let manifest = self.companion_manifest(name);
-            let dir = hub::snapshot(
-                spec, cache, token, progress, None, manifest, None, true, files,
-            )?;
+            // Extras are fetched with their drafter and without adapter weights.
+            let pick = (None, self.companion_manifest(name), None);
+            let dir = hub::snapshot(spec, cache, token, progress, pick, (files, true, false))?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
         Ok(flags)
@@ -405,6 +417,7 @@ pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Resul
 /// Safe `[serve]` flags allowed unconditionally in remote recipes.
 pub const REMOTE_ALLOW: &[&str] = &[
     "allow_weight_streaming",
+    "alpha",
     "attic",
     "bounded_kv",
     "bounded_kv_bias_scale",
@@ -412,27 +425,51 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "classes",
     "default_reasoning_effort",
     "default_thinking_budget",
+    "device_euler",
     "diarizer_manifest",
     "draft_head_dtype",
     "draft_shape",
     "dtype",
     "explain_lowering",
+    "fp8_attention",
+    "fp8_attention_steps",
+    "guidance",
     "guided",
     "head_dtype",
+    "image_lora_cache_mib",
+    "image_lora_defaults",
+    "image_lora_disk_mib",
+    "image_lora_dtype",
+    "image_output_pixels",
+    "image_ref_cache_mib",
     "image_size",
+    "image_text_cache_mib",
+    "image_upload_mib",
+    "image_wait",
     "kv_cache_tokens",
     "kv_dtype",
     "kv_keep",
     "kv_system_after",
     "layers",
     "loop_guard",
+    "magic_prompt_cross_batch",
+    "magic_prompt_dtype",
+    "magic_prompt_head_dtype",
+    "magic_prompt_lookahead",
+    "magic_prompt_prefix_cache",
+    "magic_prompt_slots",
     "manifest",
     "max_batch_rows",
     "max_connections",
     "max_model_len",
     "moe",
     "mtp",
+    "mu",
     "no_host_embed",
+    "no_magic_prompt_grammar",
+    "no_snapback",
+    "no_strip_bboxes",
+    "no_verify_caption",
     "parts",
     "prefix_marks",
     "priority",
@@ -449,10 +486,14 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "spec_adaptive",
     "spec_len",
     "stage_weights",
+    "std",
+    "steps",
     "sum_wire",
     "sums",
     "swap_quantum",
     "task",
+    "text_encoder_dtype",
+    "transformer_dtype",
     "voc_strides",
     "weight_dtype",
 ];

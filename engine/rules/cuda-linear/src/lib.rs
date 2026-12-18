@@ -23,12 +23,12 @@ tessera_kernel_registry::kernel_header!("cuda-linear", "mxfp8_k32_tc.cuh");
 tessera_kernel_registry::kernel_header!("cuda-linear", "linear_util.cuh");
 
 /// Included texts for `device_module!` files that use the shared helpers.
-pub(crate) const LINEAR_UTIL: &[(&str, &str)] =
-    &[("linear_util.cuh", include_str!("linear_util.cuh"))];
-/// Included texts for the prefill matmul files.
-pub(crate) const PREFILL_UTIL: &[(&str, &str)] = &[
+pub const LINEAR_UTIL: &[(&str, &str)] = &[("linear_util.cuh", include_str!("linear_util.cuh"))];
+/// Included texts for the prefill matmul files and tile helpers.
+pub const PREFILL_UTIL: &[(&str, &str)] = &[
     LINEAR_UTIL[0],
     ("prefill_util.cuh", include_str!("prefill_util.cuh")),
+    ("mxfp8_tile.cuh", include_str!("mxfp8_tile.cuh")),
 ];
 
 pub struct MatmulSite {
@@ -50,7 +50,7 @@ pub fn match_matmul(tree: &Tree, at: T, form_name: &str, k_mult: usize) -> Optio
     match_matmul_with(tree, at, |f| f.name() == form_name, k_mult)
 }
 
-pub(crate) fn match_matmul_with(
+pub fn match_matmul_with(
     tree: &Tree,
     at: T,
     weight: impl Fn(&dyn Stored) -> bool,

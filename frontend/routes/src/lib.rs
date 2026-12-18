@@ -71,6 +71,14 @@ struct Named {
     model: Option<String>,
 }
 
+/// The `model` part of a multipart form body.
+fn form_model(request: &Request) -> Option<String> {
+    let body = &request.body;
+    let parts = tessera_http::form::multipart_parts(request.header("content-type")?, body);
+    let part = parts.ok()?.into_iter().find(|p| p.name == "model")?;
+    Some(std::str::from_utf8(part.data).ok()?.trim().to_string())
+}
+
 impl Models {
     /// The slot named by query or body, else the first.
     fn pick(&self, request: &Request) -> &Slot {
@@ -82,6 +90,7 @@ impl Models {
             serde_json::from_slice::<Named>(&request.body)
                 .ok()
                 .and_then(|n| n.model)
+                .or_else(|| form_model(request))
         });
         let found = asked.and_then(|m| self.named.iter().find(|(name, _)| *name == m));
         found.map_or(first, |(_, slot)| slot)
@@ -89,19 +98,17 @@ impl Models {
 
     /// Answers one request. Health lists `open`'s load steps.
     pub fn route(&self, open: Option<&Open>, request: &Request) -> Response {
-        let mut slots = self.named.iter().map(|(_, slot)| slot);
+        let slots = self.named.iter().map(|(_, slot)| slot);
         let fault = self.fault.get().map(String::as_str);
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", path) if HEALTH.contains(&path) => {
-                health(slots.all(|s| s.get().is_some()), fault, open)
-            }
+            ("GET", path) if HEALTH.contains(&path) => health(loaded(slots), fault, open),
             ("GET", "/version" | "/metrics") => {
                 route_with(self.pick(request), &self.responses, request)
             }
             ("POST", "/v1/messages") if fault.is_some() => {
                 messages::failed(fault.unwrap_or_default())
             }
-            _ if fault.is_some() => refuse(500, fault.unwrap_or_default(), None).into(),
+            (_, path) if fault.is_some() => refuse(500, fault.unwrap_or_default(), None).on(path),
             ("GET", "/v1/models") => cards(slots, Some(&self.turns)),
             ("GET", path) if path.starts_with("/v1/models/") => {
                 model_card(slots, &path["/v1/models/".len()..], Some(&self.turns))
@@ -270,18 +277,40 @@ pub(crate) fn full(content_type: &'static str, bytes: Vec<u8>) -> Response {
         content_type,
         bytes,
     };
-    Response { status: 200, body }
+    Response::new(200, body)
 }
 
 /// Paths that answer `health`.
 pub const HEALTH: [&str; 4] = ["/health", "/v1/health", "/v1/health/ready", "/ping"];
+/// Routes that answer errors in OpenAI's own words.
+pub const IMAGES: &str = "/v1/images/";
+
+/// Whether every slot holds its model. A stopped painter refuses.
+fn loaded<'a>(slots: impl Iterator<Item = &'a Slot>) -> Result<bool, Response> {
+    let mut ready = true;
+    for slot in slots {
+        let Some(model) = slot.get() else {
+            ready = false;
+            continue;
+        };
+        if model.image.as_ref().is_some_and(|p| !p.available()) {
+            let message = format!("image worker for {} stopped", model.info.name);
+            return Err(refuse(503, message, None).into());
+        }
+    }
+    Ok(ready)
+}
 
 /// Ready, loading, or failed, with open load steps.
-fn health(ready: bool, fault: Option<&str>, open: Option<&Open>) -> Response {
+fn health(ready: Result<bool, Response>, fault: Option<&str>, open: Option<&Open>) -> Response {
     if let Some(message) = fault {
         let error = json!({"code": 500, "message": message, "type": "server_error"});
         return Response::json(500, &json!({"error": error}));
     }
+    let ready = match ready {
+        Ok(ready) => ready,
+        Err(stopped) => return stopped,
+    };
     if ready {
         return Response::json(200, &json!({"status": "ok"}));
     }
@@ -841,7 +870,7 @@ pub(crate) fn route_with(
             }
         }
     }
-    refuse(404, "no such route", None).into()
+    refuse(404, "no such route", None).on(path)
 }
 
 /// Token counts and optional speculative totals for one answer.
@@ -898,17 +927,19 @@ impl Fed {
 /// Answers one request before `Models` exists.
 pub fn loading_route(open: Option<&Open>, fault: Option<&str>, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", path) if HEALTH.contains(&path) => health(false, fault, open),
+        ("GET", path) if HEALTH.contains(&path) => health(Ok(false), fault, open),
         ("GET", "/metrics") => metrics::metrics(),
         ("GET", "/v1/models") => Response::json(200, &json!({"object": "list", "data": []})),
-        _ => health(false, fault, None),
+        _ => health(Ok(false), fault, None),
     }
 }
 
 /// Answers one request.
 pub fn route(slot: &Slot, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", path) if HEALTH.contains(&path) => health(slot.get().is_some(), None, None),
+        ("GET", path) if HEALTH.contains(&path) => {
+            health(loaded(std::iter::once(slot)), None, None)
+        }
         ("GET", "/v1/models") => cards(std::iter::once(slot), None),
         ("GET", path) if path.starts_with("/v1/models/") => {
             model_card(std::iter::once(slot), &path["/v1/models/".len()..], None)

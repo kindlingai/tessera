@@ -321,16 +321,17 @@ fn verify_group(
     }
     let flags: Vec<&str> = first.flags.iter().map(String::as_str).collect();
     let unit = nvrtc_compile(&cfg.arch, &first.entry, &first.source, &flags);
-    let (ptx_bytes, found, assembled, nvrtc_err) = match unit {
+    let (ptx_bytes, found, assembled, nvrtc_err, pooled) = match unit {
         Ok(ptx) => {
-            let found = ptx_entries(&String::from_utf8_lossy(&ptx));
+            let text = String::from_utf8_lossy(&ptx);
+            let found = ptx_entries(&text);
             let asm = tools
                 .ptxas
                 .as_deref()
                 .map(|bin| run_ptxas(bin, &tools.sm, &ptx, cfg.temp.as_deref()));
-            (ptx.len(), found, asm, None)
+            (ptx.len(), found, asm, None, pooled_entries(&text))
         }
-        Err(e) => (0, Vec::new(), None, Some(e)),
+        Err(e) => (0, Vec::new(), None, Some(e), Vec::new()),
     };
     indices
         .iter()
@@ -340,18 +341,33 @@ fn verify_group(
                 Some(e) => (None, Some(e.clone())),
                 None => {
                     let missing = !found.iter().any(|e| e == &item.entry);
-                    eval_entry(
+                    let (stats, error) = eval_entry(
                         &item.entry,
                         missing,
                         &found,
                         assembled.as_ref(),
                         cfg.max_spills,
-                    )
+                    );
+                    let pooled = pooled.contains(&item.entry);
+                    let regs = stats.and_then(|s| s.regs).filter(|_| pooled);
+                    let pool = regs.and_then(|r| pool_error(&item.entry, item.threads, r));
+                    (stats, error.or(pool))
                 }
             };
             (idx, item_result(item, ptx_bytes, stats, error))
         })
         .collect()
+}
+
+/// 32-bit registers of one block on each chip with `setmaxnreg`.
+const BLOCK_REGISTERS: u32 = 65536;
+/// `setmaxnreg` moves registers in steps of 8.
+const REGISTER_STEP: u32 = 8;
+
+/// `setmaxnreg.inc` waits forever unless launch holds the whole pool.
+fn pool_error(entry: &str, threads: usize, regs: u32) -> Option<String> {
+    let pool = BLOCK_REGISTERS / threads.max(1) as u32 / REGISTER_STEP * REGISTER_STEP;
+    (regs != pool).then(|| format!("`{entry}` uses setmaxnreg on {regs} registers, not {pool}"))
 }
 
 fn eval_entry(
@@ -449,24 +465,45 @@ fn nvrtc_compile(arch: &str, name: &str, source: &str, flags: &[&str]) -> Result
 /// Extracts `.entry <name>` symbols from compiled PTX text.
 fn ptx_entries(ptx: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in ptx.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed
-            .strip_prefix(".visible .entry ")
-            .or_else(|| trimmed.strip_prefix(".entry "))
-        else {
-            continue;
-        };
-        let name: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-            .collect();
-        if !name.is_empty() && !out.contains(&name) {
+    for name in ptx.lines().filter_map(entry_name) {
+        if !out.contains(&name) {
             out.push(name);
         }
     }
     out
+}
+
+/// The kernel a PTX `.entry` line opens.
+fn entry_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix(".visible .entry ")
+        .or_else(|| trimmed.strip_prefix(".entry "))?;
+    let name: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Entries that run `setmaxnreg`. A `.func` with it marks all.
+fn pooled_entries(ptx: &str) -> Vec<String> {
+    let (mut out, mut at, mut every) = (Vec::new(), None, false);
+    for line in ptx.lines() {
+        if let Some(name) = entry_name(line) {
+            at = Some(name);
+        } else if line.contains(".func ") {
+            at = None;
+        } else if line.contains("setmaxnreg") {
+            match &at {
+                Some(name) if !out.contains(name) => out.push(name.clone()),
+                Some(_) => {}
+                None => every = true,
+            }
+        }
+    }
+    if every { ptx_entries(ptx) } else { out }
 }
 
 fn resolve_ptxas(cfg: &CheckConfig) -> Result<Option<PathBuf>, Error> {

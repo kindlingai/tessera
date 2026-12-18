@@ -174,8 +174,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         ctx.bind_numa();
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
         let mut base = Base::new(settings.memory, &ctx.platform());
-        base.streams = settings.weight_streaming;
-        base.stages = settings.weight_staging;
+        base.held.zero_lazily(ctx.unified());
+        (base.streams, base.stages) = (settings.weight_streaming, settings.weight_staging);
         if settings.memory == Memory::Device {
             base.extend_budget(tessera_gpukit::attic::available(settings));
         }
@@ -552,19 +552,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok((secs, None))
     }
 
-    /// Rereads changed files before a launch, pausing `sum` if needed.
-    pub(crate) fn reread_with(
-        &mut self,
-        sum: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), Error> {
-        let found = self.reload_with(sum)?;
-        for reload in &found {
-            kernels::log_reload(reload, &self.entries, &self.attrs);
-        }
-        self.missed.extend(found);
-        Ok(())
-    }
-
     /// Every launch of `steps`, in order.
     fn launch_all(
         &self,
@@ -749,8 +736,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn knobs(&mut self, knobs: &Knobs, chip: &str) {
         if self.knobs != *knobs || self.chip != chip {
-            self.knobs = knobs.clone();
-            self.chip = chip.to_owned();
+            (self.knobs, self.chip) = (knobs.clone(), chip.to_owned());
             self.drop_graphs();
         }
     }
@@ -802,7 +788,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
         self.invalidate_mx4_kn(Some((at, bytes)))?;
-        self.base.held.mark_slot_written(dst);
+        self.base.held.mark_slot_written(dst, dst_byte_off, bytes);
         self.ctx.copy_d2d(at, src_addr, bytes)?;
         if bytes > 0 && at != src_addr {
             self.fence.mark(self.ctx, self.ctx.note_queued());
@@ -949,6 +935,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
     fn clear_stash(&mut self) {
         self.stash.clear();
+    }
+    fn drop_scratch(&mut self) -> Result<(), Error> {
+        self.free_scratch()
     }
     fn trim_caches(&mut self) -> Result<(), Error> {
         self.trim_caches_with(None, CacheTrim::Full)

@@ -18,6 +18,7 @@ use tessera_graph::Role;
 use tessera_lower::{PEEK, Report, Wants};
 
 mod live;
+mod lookup;
 mod marks;
 #[cfg(test)]
 mod marks_test;
@@ -253,6 +254,7 @@ pub struct Parked {
 
 /// Many answers over one engine, a step at a time.
 pub struct Batch<'a> {
+    lookup: lookup::Lookup,
     engine: &'a mut Engine,
     policy: Box<dyn Policy>,
     waiting: VecDeque<(Request, (Sink, Instant))>,
@@ -417,6 +419,7 @@ impl<'a> Batch<'a> {
         ));
         let mut batch = Self {
             engine,
+            lookup: Default::default(),
             policy,
             waiting: VecDeque::new(),
             paused: VecDeque::new(),
@@ -761,6 +764,7 @@ impl<'a> Batch<'a> {
     }
 
     fn finish(&mut self, i: usize) -> Result<(), Error> {
+        self.lookup.reset();
         let seq = self.active.swap_remove(i);
         self.retire(seq)
     }
@@ -813,13 +817,6 @@ impl<'a> Batch<'a> {
         self.maybe_shrink_kv_pool()
     }
 
-    /// Publishes current active and waiting request gauges.
-    fn publish_load(&mut self) {
-        let w = self.waiting.len() + self.paused.len();
-        self.load
-            .set((self.active.len() + self.reading.len(), w), 0);
-    }
-
     /// Starts or flushes dynamic profiling on the engine.
     pub fn settle(&mut self) -> Result<(), Error> {
         self.engine.settle()
@@ -846,6 +843,9 @@ impl<'a> Batch<'a> {
             self.admit()?;
             read |= self.read()?;
         }
+        if self.lookup.depth > 0 && self.lookup_turn()? {
+            return Ok(true);
+        }
         let scored = self.score_prompt()?;
         let (budget, mixed) = self.rows();
         let rows = loop {
@@ -863,7 +863,9 @@ impl<'a> Batch<'a> {
         };
         let ends = ends(&rows);
         let owners = self.owners(&rows, &ends);
-        let sampling = self.active.iter().any(|s| !s.request.sampling.greedy());
+        let sampling = owners
+            .iter()
+            .any(|&(at, keep)| keep && !self.active[at].request.sampling.greedy());
         let edited = owners
             .iter()
             .any(|&(at, keep)| keep && !self.active[at].edits.is_empty());
@@ -885,9 +887,6 @@ impl<'a> Batch<'a> {
             self.launched(&owners, rows.len());
             for &(at, _) in &owners {
                 let seq = &mut self.active[at];
-                if sampling {
-                    seq.sampler.unit();
-                }
                 let n = rows.iter().filter(|r| r.slot == seq.slot).count();
                 seq.advance(n, Target::Ids(&[]), None);
             }
@@ -899,17 +898,19 @@ impl<'a> Batch<'a> {
         let need_lp = owners
             .iter()
             .any(|&(at, keep)| keep && self.active[at].request.logprobs.is_some());
-        let mut picked = match (
-            sampling || need_lp || (edited && !fits),
-            edited,
-            self.allowed(&owners),
-        ) {
-            (true, false, None) if !need_lp && self.engine.can_sample_rows() => {
+        let draw = sampling || need_lp || (edited && !fits);
+        let device = !need_lp && self.engine.can_sample_rows();
+        let mut picked = match (draw, edited, self.allowed(&owners)) {
+            (true, false, allowed)
+                if device && (allowed.is_none() || self.engine.device_masks()) =>
+            {
                 let mut params = Vec::with_capacity(owners.len());
                 for &(at, _) in &owners {
-                    params.push(self.active[at].sampler.device_row());
+                    let s = &self.active[at].sampler;
+                    params.push(s.ahead_row_temp(0, s.active_temp()));
                 }
-                Picked::Ids(self.engine.last_sampled(&rows, &params)?)
+                let masks = allowed.as_deref();
+                Picked::Ids(self.engine.last_sampled(&rows, &params, masks)?)
             }
             (true, _, allowed) => {
                 let (mut logits, vocab) = self.engine.last_logits(&rows)?;
@@ -917,12 +918,12 @@ impl<'a> Batch<'a> {
                 let mut units = Vec::with_capacity(ends.len());
                 let mut lps = Vec::with_capacity(ends.len());
                 for (k, &(at, keep)) in owners.iter().enumerate() {
-                    let seq = &mut self.active[at];
+                    let seq = &self.active[at];
                     let row = &mut logits[k * vocab..(k + 1) * vocab];
                     let edits: &[Edit] = if keep { &seq.edits } else { &[] };
                     let mask = allowed.as_ref().map(|a| &a[k]);
                     let w = seq.sampler.weights(row, mask, edits);
-                    let u = seq.sampler.unit();
+                    let u = seq.sampler.unit_at(0);
                     let lp = (seq.request.logprobs)
                         .filter(|_| keep)
                         .map(|top_n| TokenLogprob::drawn(&w, u, row, top_n));
@@ -953,6 +954,10 @@ impl<'a> Batch<'a> {
                 continue;
             };
             let at_prefill = seq.fed + n <= seq.prompt_len;
+            // Only a completed prefix takes a draw.
+            if owners[k].1 && !seq.request.sampling.greedy() {
+                seq.sampler.unit();
+            }
             let lp = picked.take_lp(k);
             if let Some(reason) = seq.advance(n, picked.target(k), lp) {
                 (seq.sink)(Event::Done(reason));

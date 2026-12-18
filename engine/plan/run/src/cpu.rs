@@ -382,6 +382,7 @@ impl Run for Runner {
     }
 
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
+        self.base.held.zero_gaps()?;
         for i in steps {
             let start = Instant::now();
             for launch in self.base.launches(i)? {

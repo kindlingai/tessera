@@ -21,7 +21,7 @@ use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{Context, EditWords, Segments, Seqs, VocabWords};
 use tessera_lower::{Cache, Device};
 use tessera_run::{CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, Run, open};
-use tessera_run_device as _;
+pub use tessera_run_device::is_alloc_oom;
 
 mod bounded;
 mod owned;
@@ -55,8 +55,8 @@ pub use tessera_engine_forward::recipe::{
     layer_knobs, lower_recipe,
 };
 pub use tessera_engine_forward::{
-    BoundedKvConfig, BoundedKvMode, DenseScorer, LiveMark, Lower, Model, ModelInput, StepInput,
-    StepRunner, diffusers_offload, split_batch,
+    BoundedKvConfig, BoundedKvMode, DenseScorer, Handoff, Input, LiveMark, Lower, Model, Resident,
+    StepInput, StepRunner, diffusers_offload, split_batch,
 };
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
@@ -108,19 +108,20 @@ pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
-    Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form, kept_row_widths,
-    knobs, labels, rules,
+    Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Platform,
+    Recipe, Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form,
+    kept_row_widths, knobs, labels, rules,
 };
+pub use tessera_mem::mxfp8_tile;
 pub use tessera_mem::{block, ec_mxfp8, fitq, form as storage, mxfp8, rocmfpx, trellis};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, close_gpu,
-    compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select, sizer,
-    trim_heap, unbuilt,
+    CompactOptions, Error as RunError, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built,
+    close_gpu, compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select,
+    sizer, trim_heap, unbuilt, widen_carveout,
 };
 
 /// Offline CUDA kernel checks.
@@ -168,6 +169,8 @@ pub struct Engine {
     pending_state_ops: Option<Vec<tessera_engine_hooks::StateOp>>,
     /// Mask words per pick, if the graph takes masks.
     words: Option<usize>,
+    /// Whether the full step's logits come out masked.
+    device_masks: bool,
     /// The most edits per pick, if the graph takes edits.
     edit_cap: Option<usize>,
     /// The step entry that reads every vocabulary row.
@@ -414,6 +417,7 @@ impl Engine {
             )
         });
         let engine = Self {
+            device_masks: words.is_some() && pick::masks_logits(&graph, full),
             graph,
             owned,
             split,

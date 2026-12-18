@@ -121,7 +121,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             KvBulkOp::Upload(s) => {
                 let ok = io.borrow_mut().upload_spans(held, s)?;
                 if ok {
-                    s.iter().for_each(|&(sl, _, _)| held.mark_slot_written(sl));
+                    s.iter()
+                        .for_each(|&(sl, at, d)| held.mark_slot_written(sl, at, d.len()));
                     self.fence.mark(self.ctx, self.ctx.note_queued());
                 }
                 Ok(ok)
@@ -142,7 +143,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 };
                 let ok = sh.run(self.ctx, held, ops)?;
                 if ok {
-                    ops.iter().for_each(|o| held.mark_slot_written(o.0));
+                    ops.iter()
+                        .for_each(|o| held.mark_slot_written(o.0, 0, o.0.bytes()));
                     self.fence.mark(self.ctx, self.ctx.note_queued());
                 }
                 Ok(ok)

@@ -6,13 +6,31 @@ use super::vision::{decode_image, decode_uri};
 use tessera_http::base64;
 
 #[test]
+fn tower_disconnect() {
+    use super::vision::tower::{ModelJobs, vision_reply};
+    use super::worker::Stopped;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let jobs = ModelJobs::new(tx);
+    let ask = || vision_reply(&jobs, Box::new(Vec::new)).unwrap_err();
+    let worker = std::thread::spawn(move || {
+        let (_, reply) = rx.recv().unwrap();
+        reply.send(Err("invalid input".into())).unwrap();
+        drop(rx.recv().unwrap());
+    });
+    assert!(!ask().is::<Stopped>());
+    assert!(ask().is::<Stopped>());
+    worker.join().unwrap();
+    assert!(ask().is::<Stopped>());
+}
+
+#[test]
 fn decode_and_format() {
     let rgba = Image {
         width: 32,
         height: 32,
         rgba: vec![128u8; 32 * 32 * 4],
     };
-    let png_bytes = png::encode(&rgba);
+    let png_bytes = png::encode(&rgba).unwrap();
     let raw = decode_uri(&format!("data:image/png;base64,{}", base64(&png_bytes))).unwrap();
     assert_eq!(raw, png_bytes);
     let rgb = decode_image(&raw).unwrap();

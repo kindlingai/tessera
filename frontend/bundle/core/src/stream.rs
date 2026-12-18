@@ -9,7 +9,7 @@ use tessera_checkpoint::Offer;
 use tessera_engine::Graph;
 use tessera_engine::form::{F32_FORM, Load};
 use tessera_engine::progress::{self, Progress, Step, Unit};
-use tessera_engine::{Batch, Engine, Filed, Reads, Tensor, Weight, WeightShare};
+use tessera_engine::{Batch, E4M3, Engine, Filed, Reads, Tensor, Weight, WeightShare};
 
 /// Host RAM budget for prefetched weights in parallel streaming.
 const PREFETCH_BYTES: usize = 256 << 20;
@@ -408,6 +408,22 @@ impl<'a> Pager<'a> {
 impl Drop for Pager<'_> {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// Decodes `dst.len()` contiguous elements starting at `first` from `fp8_g128` bytes.
+pub(crate) fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mut [f32]) {
+    while !dst.is_empty() {
+        let blk = first / 128;
+        let off = first % 128;
+        let take = (128 - off).min(dst.len());
+        let raw = &bytes[blk * 132..blk * 132 + 132];
+        let scale = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        for (o, &code) in dst[..take].iter_mut().zip(&raw[4 + off..4 + off + take]) {
+            *o = E4M3(code).to_f32() * scale;
+        }
+        first += take;
+        dst = &mut dst[take..];
     }
 }
 

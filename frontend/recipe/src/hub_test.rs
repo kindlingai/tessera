@@ -1,10 +1,11 @@
 use crate::hub::{
-    Files, Get, choose, components, exlr8_files, has_weights, header_only, part_of, read_manifest,
-    refused, safe_path, small_spans, sole_manifest, wanted, wanted_file,
+    Files, Get, choose, components, exlr8_files, has_weights, header_only, read_manifest, refused,
+    safe_path, small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
 };
+use crate::pull::part_of;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::thread::JoinHandle;
@@ -19,6 +20,10 @@ fn owned(list: &[&str]) -> Vec<String> {
 fn diffusers_folders() {
     let keep = [
         "model_index.json",
+        "magic_prompt_lora/adapter_config.json",
+        "magic_prompt_lora/lm_head.safetensors",
+        "magic_prompt_lora/adapter_model.safetensors",
+        "magic_prompt_lora/system_prompts.json",
         "text_encoder/model-00001-of-00002.safetensors",
         "tokenizer/merges.txt",
         "transformer/config.json",
@@ -30,10 +35,14 @@ fn diffusers_folders() {
         "vae/x.bin",
         "assets/a.png",
         "extra/a.json",
+        "magic_prompt_lora/README.md",
     ];
     names.extend(owned(&drop));
     let folders = owned(&["text_encoder", "tokenizer", "transformer", "vae"]);
-    assert_eq!(wanted(&names, Some(&folders)), keep);
+    assert_eq!(wanted(&names, Some(&folders), true), keep);
+    // Without a local adapter, its weights stay remote.
+    let light = wanted(&names, Some(&folders), false);
+    assert_eq!(light, [&keep[..2], &keep[4..]].concat());
 
     let manifests = owned(&[
         "model_index.json",
@@ -47,7 +56,7 @@ fn diffusers_folders() {
         None,
         Some("k4"),
         &Manifest::default(),
-        (Some(&folders), false),
+        (Some(&folders), false, true),
     );
     assert_eq!(
         picked,
@@ -58,6 +67,17 @@ fn diffusers_folders() {
             "vae/diffusion_pytorch_model.safetensors",
         ]
     );
+}
+
+#[test]
+fn adapter_cache_coverage() {
+    let dir = tessera_testkit::scratch(&format!("{}-magic-cache", std::process::id()));
+    let complete = |local| crate::hub::complete_snapshot(&dir, ".complete", ".light", local);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".light"), []).unwrap();
+    assert!(complete(false) && !complete(true));
+    std::fs::write(dir.join(".complete"), []).unwrap();
+    assert!(complete(true));
 }
 
 #[test]
@@ -73,7 +93,7 @@ fn plain_repo() {
         "onnx/config.json",
     ]);
     assert_eq!(
-        wanted(&names, None),
+        wanted(&names, None, true),
         [
             "config.json",
             "model.safetensors",
@@ -82,7 +102,7 @@ fn plain_repo() {
         ]
     );
     let pt_only = owned(&["config.json", "model.pt", "README.md"]);
-    assert_eq!(wanted(&pt_only, None), ["config.json", "model.pt"]);
+    assert_eq!(wanted(&pt_only, None, true), ["config.json", "model.pt"]);
     let multi_pt = owned(&["config.json", "yolo26n.pt", "yolo26m.pt", "sub/other.json"]);
     assert_eq!(
         wanted_file(&multi_pt, "yolo26n.pt").unwrap(),
@@ -138,7 +158,8 @@ fn exlr8_one_width() {
                 engram/exlr8-engram-L001.json ple/exlr8-ple-L001.bin ple/exlr8-ple-L001.json \
                 drafter/dflash.q4_0.pack drafter/config.json drafter/dflash2-melded.safetensors";
     let experts = "experts/exlr8-layer-001";
-    let kept = choose(&names, None, None, &Manifest::default(), (None, false));
+    let m = Manifest::default();
+    let kept = choose(&names, None, None, &m, (None, false, true));
     assert!(kept.contains(&"config.json") && !kept.iter().any(|n| n.starts_with("drafter/")));
     assert_eq!(
         at(4),
@@ -460,28 +481,17 @@ fn serve_range(data: Vec<u8>, size: u64, fault: RangeFault) -> (String, JoinHand
 
 fn check_sparse_ranges() {
     let size: u64 = 16 << 20;
-    assert!(header_only(
-        Files::Headers,
-        "dense/exlr8-dense-000.safetensors",
-        size
-    ));
-    assert!(header_only(Files::Headers, "ple/exlr8-ple-L001.bin", size));
-    assert!(!header_only(
-        Files::Headers,
-        "ple/exlr8-ple-L001.json",
-        size
-    ));
-    assert!(header_only(
-        Files::Headers,
-        "drafter/dflash.q4_0.pack",
-        size
-    ));
-    assert!(!header_only(
-        Files::Whole,
-        "dense/exlr8-dense-000.safetensors",
-        size
-    ));
-    assert!(!header_only(Files::Whole, "drafter/dflash.q4_0.pack", size));
+    let cases = [
+        (Files::Headers, "dense/exlr8-dense-000.safetensors", true),
+        (Files::Headers, "ple/exlr8-ple-L001.bin", true),
+        (Files::Headers, "ple/exlr8-ple-L001.json", false),
+        (Files::Headers, "drafter/dflash.q4_0.pack", true),
+        (Files::Whole, "dense/exlr8-dense-000.safetensors", false),
+        (Files::Whole, "drafter/dflash.q4_0.pack", false),
+    ];
+    for (files, name, want) in cases {
+        assert_eq!(header_only(files, name, size), want, "{name}");
+    }
     let scale_bytes: Vec<u8> = [1.5f32, 2.5, 3.5, 4.5]
         .iter()
         .flat_map(|v| v.to_le_bytes())
@@ -642,7 +652,8 @@ fn dense_only_overlay_repo() {
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     assert!(has_weights(&refs));
     assert!(crate::hub::is_exlr8(&names));
-    let got = choose(&names, None, None, &Manifest::default(), (None, true));
+    let m = Manifest::default();
+    let got = choose(&names, None, None, &m, (None, true, false));
     assert_eq!(
         got,
         [
@@ -653,13 +664,7 @@ fn dense_only_overlay_repo() {
     let mut with_man = names.clone();
     with_man.push("manifests/exlr8-manifest-k4.json".into());
     assert!(crate::hub::is_exlr8(&with_man));
-    let got = choose(
-        &with_man,
-        None,
-        Some("k4"),
-        &Manifest::default(),
-        (None, true),
-    );
+    let got = choose(&with_man, None, Some("k4"), &m, (None, true, false));
     assert_eq!(
         got,
         [

@@ -4,6 +4,7 @@ use crate::{Map, evict_cache, evict_range, page_size};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::progress::{self, Step};
@@ -49,6 +50,58 @@ pub fn dir_max_readers(dir: &Path) -> usize {
 
 /// Maximum direct-read staging buffers retained across all open files.
 pub(crate) const MAX_POOLED_STAGES: usize = READERS * 2;
+
+/// A kept directory and the files opened under it.
+pub(crate) struct Kept {
+    dir: PathBuf,
+    active: AtomicBool,
+    files: Mutex<Vec<PathBuf>>,
+}
+
+static KEPT: Mutex<Vec<Arc<Kept>>> = Mutex::new(Vec::new());
+
+/// Guard that suspends page-cache eviction for one directory.
+pub struct KeepCacheGuard(Arc<Kept>);
+
+impl Drop for KeepCacheGuard {
+    fn drop(&mut self) {
+        self.0.active.store(false, Ordering::Release);
+        KEPT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| !Arc::ptr_eq(k, &self.0));
+        let files = std::mem::take(&mut *self.0.files.lock().unwrap_or_else(|e| e.into_inner()));
+        for path in files {
+            if let Ok(file) = fs::File::open(&path) {
+                evict_cache(&file);
+            }
+        }
+    }
+}
+
+/// Keeps page cache under `dir` until the guard drops.
+pub fn keep_page_cache(dir: &Path) -> KeepCacheGuard {
+    let kept = Arc::new(Kept {
+        dir: fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+        active: AtomicBool::new(true),
+        files: Mutex::new(Vec::new()),
+    });
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::clone(&kept));
+    KeepCacheGuard(kept)
+}
+
+/// The live keep covering `path`. It records the file.
+fn kept_for(path: &Path) -> Option<Arc<Kept>> {
+    let full = fs::canonicalize(path).ok()?;
+    let all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = all.iter().find(|k| full.starts_with(&k.dir))?;
+    kept.files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(full);
+    Some(Arc::clone(kept))
+}
 
 static GLOBAL_STAGES: Mutex<Weak<StagePool>> = Mutex::new(Weak::new());
 
@@ -173,13 +226,19 @@ pub struct Disk {
     mapped: OnceLock<Result<Map, (io::ErrorKind, String)>>,
     /// Shared pool of direct-read staging buffers.
     stages: OnceLock<Arc<StagePool>>,
+    /// The keep guard live when this file opened.
+    kept: Option<Arc<Kept>>,
 }
 
 impl Disk {
     pub fn new(path: &Path, cached: fs::File) -> Self {
         let local = is_local(&cached);
-        evict_cache(&cached);
+        let kept = kept_for(path);
+        if kept.is_none() {
+            evict_cache(&cached);
+        }
         Self {
+            kept,
             path: path.to_path_buf(),
             cached,
             local,
@@ -191,6 +250,11 @@ impl Disk {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether a live guard keeps this file's page cache.
+    pub(crate) fn keeping(&self) -> bool {
+        (self.kept.as_ref()).is_some_and(|k| k.active.load(Ordering::Acquire))
     }
 
     /// Opens an independent descriptor pinned to `self.cached`'s inode.
@@ -286,7 +350,7 @@ impl Disk {
                 done.map(|()| buffered)
             })?
         };
-        if buffered {
+        if buffered && !self.keeping() {
             evict_range(&self.cached, at, total_len);
         }
         Ok(())
@@ -322,7 +386,7 @@ impl Disk {
                 return Ok(true);
             }
             Backing::Mapped(map) => {
-                map.copy_out(&self.cached, at, into, track)?;
+                map.copy_out((&self.cached, self.keeping()), at, into, track)?;
                 return Ok(false);
             }
             Backing::Uncached(file) => file,
@@ -348,7 +412,9 @@ impl Drop for Disk {
     fn drop(&mut self) {
         // Unmap before eviction so Linux drops mapped boundary pages.
         let _ = self.mapped.take();
-        evict_cache(&self.cached);
+        if !self.keeping() {
+            evict_cache(&self.cached);
+        }
     }
 }
 

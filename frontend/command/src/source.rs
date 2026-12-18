@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
+use tessera_image::ideogram::pipeline::MagicMode;
 use tessera_recipe::kindling::Machine;
 use tessera_recipe::v2::{self, Ask, Bundle, OverlayDoc};
 use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
@@ -121,6 +122,14 @@ pub(crate) fn builtins() -> Vec<(&'static str, &'static str)> {
     out
 }
 
+/// The TOML text of built-in recipe `name`, for catalog picks.
+pub(crate) fn builtin_text(name: &str) -> Option<&'static str> {
+    builtins()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, text)| text)
+}
+
 /// The `--recipe` prefix that names a model catalog family.
 pub(crate) const CATALOG_PREFIX: &str = "catalog:";
 
@@ -129,7 +138,7 @@ pub(crate) const KINDLING_PREFIX: &str = "kindling:";
 
 /// Catalog recipe `name`.
 pub fn builtin(name: &str) -> Option<Result<Recipe, Stop>> {
-    let (_, text) = builtins().into_iter().find(|(n, _)| *n == name)?;
+    let text = builtin_text(name)?;
     let path = PathBuf::from(format!("builtin/{name}.toml"));
     Some(Recipe::parse(text, &path).map_err(Stop::from))
 }
@@ -144,9 +153,9 @@ fn family_named(name: &str) -> bool {
 pub fn choose(name: &str) -> Result<(&'static Pick, Recipe), Stop> {
     let none = || Stop::Failed(format!("{name:?} is not in the model catalog"));
     let family = Catalog::current().find(name).ok_or_else(none)?;
-    let available = crate::size::available();
-    let version = release();
-    family.pick(version, available).map_err(|miss| match miss {
+    let (available, host) = crate::size::available();
+    let picked = family.pick(release(), available, builtin_text, Some(&host));
+    picked.map_err(|miss| match miss {
         Miss::Memory(least) => Stop::Failed(format!(
             "{} needs {:.1} GB for its weights and this machine has {:.1} GB: \
              pick a smaller model",
@@ -637,8 +646,7 @@ pub struct Source {
     v2: Option<V2State>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
-    /// The snapshot directory, for a Hugging Face origin.
-    pub fetched: Option<PathBuf>,
+    manifest: Option<String>,
     dump_sites: Option<PathBuf>,
     /// Where downloads and the model load report.
     pub progress: Progress,
@@ -652,7 +660,7 @@ impl Source {
         Self::open_as(origin, progress, (Files::Whole, None))
     }
 
-    /// As `open`, fetching `files` of remote weights for `manifest`.
+    /// As `open`, selecting `files` of remote weights for `manifest`.
     pub fn open_as(
         origin: Option<Origin>,
         progress: Progress,
@@ -662,11 +670,6 @@ impl Source {
         let settings = tessera_frontend_settings::read();
         let (cache, token, dump_sites) = (settings.recipes, settings.hf_token, settings.dump_sites);
         let side = recipe_side(&origin);
-        let model_side = match &origin {
-            Origin::Paired(_, m) => Some(m.as_ref()),
-            Origin::Model(_) | Origin::Hub(_) => Some(&origin),
-            _ => None,
-        };
         let (recipe, profile, v2_state) = match open_side(side, cache.as_deref())? {
             Some(OpenedRecipe::V1 { recipe, profile }) => {
                 let resolved = match profile.as_deref() {
@@ -689,19 +692,7 @@ impl Source {
                 .and_then(|r| r.serve.get("manifest"))
                 .and_then(|v| v.as_str())
         });
-        let fetched = match model_side {
-            Some(Origin::Hub(spec)) => {
-                let dir = cache.as_deref().ok_or(tessera_recipe::Error::NoCache)?;
-                Some(tessera_recipe::fetch_hf(
-                    spec,
-                    dir,
-                    token.as_deref(),
-                    &progress,
-                    (files, manifest),
-                )?)
-            }
-            _ => None,
-        };
+        let manifest = manifest.map(str::to_owned);
         Ok(Source {
             origin,
             recipe,
@@ -709,7 +700,7 @@ impl Source {
             v2: v2_state,
             cache,
             token,
-            fetched,
+            manifest,
             dump_sites,
             progress,
             files,
@@ -799,6 +790,16 @@ impl Source {
             let value = given.next().ok_or(Stop::Usage)?;
             apply(&mut options, &flag, Some(value))?;
         }
+        // The `--also` models, read the same way.
+        let Some(rest) = flags.get(end + 1..) else {
+            return Ok(options);
+        };
+        let (origin, part) = split(rest)?;
+        let more = Source::open_as(origin, self.progress.clone(), (self.files, None))?;
+        let mut more = more.serve_probe(&part)?;
+        let further = std::mem::take(&mut more.also);
+        options.also.push(more);
+        options.also.extend(further);
         Ok(options)
     }
 
@@ -833,7 +834,7 @@ impl Source {
         };
         let mut options = self.one(&rest[..at])?;
         let (origin, flags) = split(&rest[at + 1..])?;
-        let more = Source::open(origin, self.progress.clone())?;
+        let more = Source::open_as(origin, self.progress.clone(), (self.files, None))?;
         let mut more = more.options(&flags)?;
         let further = std::mem::take(&mut more.also);
         options.also.push(more);
@@ -841,18 +842,43 @@ impl Source {
         Ok(options)
     }
 
-    /// Explicit weights directory from `--model`, if given.
-    pub fn override_weights(&self) -> Option<PathBuf> {
-        if let Some(dir) = &self.fetched {
-            return Some(dir.clone());
-        }
-        match &self.origin {
-            Origin::Model(dir) => Some(PathBuf::from(dir)),
-            Origin::Paired(_, m) => match m.as_ref() {
-                Origin::Model(dir) => Some(PathBuf::from(dir)),
-                _ => None,
-            },
-            _ => None,
+    /// Resolves the model after the profile and command flags.
+    pub fn weights(
+        &self,
+        recipe: Option<&Recipe>,
+        opts: Option<&Options>,
+    ) -> Result<PathBuf, Stop> {
+        let origin = match &self.origin {
+            Origin::Paired(_, model) => model.as_ref(),
+            other => other,
+        };
+        let adapters = match opts {
+            Some(options) => needs_adapter(options),
+            None => recipe.is_none_or(recipe_adapter),
+        };
+        let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
+        match origin {
+            Origin::Model(dir) if opts.is_some() || recipe.is_some() => Ok(PathBuf::from(dir)),
+            Origin::Hub(spec) => {
+                let manifest = opts
+                    .and_then(Options::manifest)
+                    .or(self.manifest.as_deref());
+                let dir = cache.ok_or(tessera_recipe::Error::NoCache)?;
+                Ok(tessera_recipe::fetch_selected(
+                    spec,
+                    dir,
+                    token,
+                    &self.progress,
+                    (self.files, manifest),
+                    adapters,
+                )?)
+            }
+            _ => Ok(recipe.ok_or(Stop::Usage)?.weights_for(
+                (self.files, adapters),
+                cache,
+                token,
+                &self.progress,
+            )?),
         }
     }
 
@@ -861,7 +887,6 @@ impl Source {
         let mut options = Options::default();
         options.progress = self.progress.clone();
         options.build = crate::version::build();
-        let custom = self.override_weights();
         let resolved = if let Some(r) = self.resolve_v2(rest)? {
             Some(r)
         } else {
@@ -895,9 +920,6 @@ impl Source {
         });
         if let Some(r) = &resolved {
             let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
-            if custom.is_none() {
-                options.model = r.weights_as(self.files, cache, token, &self.progress)?;
-            }
             options.name = Some(r.name.clone());
             options.lower = r.lower.clone();
             options.draft_lower = r.draft.as_ref().and_then(|d| d.lower.clone());
@@ -933,9 +955,7 @@ impl Source {
             let value = given.next().ok_or(Stop::Usage)?;
             apply(&mut options, &flag, Some(value))?;
         }
-        if let Some(dir) = custom {
-            options.model = dir;
-        }
+        options.model = self.weights(resolved.as_ref(), Some(&options))?;
         Ok(options)
     }
 }
@@ -944,7 +964,34 @@ impl Source {
 fn apply(options: &mut Options, flag: &str, value: Option<String>) -> Result<(), Stop> {
     match value {
         None if options.switch(flag) => Ok(()),
-        Some(value) => options.flag(flag, value).ok_or(Stop::Usage),
+        Some(value) => match options.flag(flag, value.clone()) {
+            Some(()) => Ok(()),
+            // A task flag whose value fails its check.
+            None if tessera_serve::task::owned(flag).is_some() => {
+                Err(Stop::Failed(format!("invalid value `{value}` for {flag}")))
+            }
+            None => Err(Stop::Usage),
+        },
         None => Err(Stop::Usage),
     }
+}
+
+pub(crate) fn needs_adapter(options: &Options) -> bool {
+    MagicMode::needs_adapter(
+        options.given("--magic-prompt"),
+        options.given("--magic-prompt-url").is_some(),
+    )
+}
+
+/// Whether serving `recipe` loads adapter weights.
+fn recipe_adapter(recipe: &Recipe) -> bool {
+    let flags = recipe.flags();
+    let given = |name| {
+        flags
+            .iter()
+            .find(|(f, _)| f == name)
+            .map(|(_, v)| v.as_deref())
+    };
+    let mode = given("--magic-prompt").flatten();
+    MagicMode::needs_adapter(mode, given("--magic-prompt-url").is_some())
 }

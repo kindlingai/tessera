@@ -363,10 +363,11 @@ impl File {
             _ => return Err(unknown()),
         };
         let [start, end] = e.data_offsets;
-        let total = e.shape.iter().product::<usize>();
-        if end - start != total as u64 * width {
+        let total = e.shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        let fits = |n: &usize| (*n as u64).checked_mul(width) == Some(end - start);
+        let Some(total) = total.filter(fits) else {
             return Err(format(format_args!("{name} has the wrong byte count")));
-        }
+        };
         let (off, count) = match rows {
             None => (start, total),
             Some((first, want)) => {
@@ -564,12 +565,7 @@ impl Shards {
         self.holding(name).ok().and_then(|(f, l)| f.location(l))
     }
 
-    pub(crate) fn bytes_at(
-        &self,
-        name: &str,
-        from: u64,
-        len: Option<u64>,
-    ) -> Result<Vec<u8>, Error> {
+    pub fn bytes_at(&self, name: &str, from: u64, len: Option<u64>) -> Result<Vec<u8>, Error> {
         let (f, local) = self.holding(name)?;
         f.bytes_at(local, from, len)
     }

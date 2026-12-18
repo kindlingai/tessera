@@ -140,6 +140,9 @@ pub trait Device: Clone + Send + Sync + 'static {
     /// Lets this thread's launches overlap the one before.
     fn programmatic(&self, _on: bool) {}
 
+    /// Later kernels past `wide` static shared bytes widen the carveout.
+    fn set_wide_carveout(&self, _wide: Option<u32>) {}
+
     /// Runs `f` with a persisting L2 window, when supported.
     fn with_l2_persist<T, E: From<Error>>(
         &self,
@@ -786,6 +789,22 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
         self.ctx
             .download(ptr, out)
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))
+    }
+
+    fn zero(&mut self, at: usize, len: usize) -> Result<(), tessera_mem::Error> {
+        self.assert_fits(at + len);
+        let device = |e: Error| tessera_mem::Error::Device(e.to_string());
+        if let Some(host) = self.host
+            && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
+        {
+            self.sync_host().map_err(device)?;
+            // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), self.size) };
+            dst[at..at + len].fill(0);
+            return Ok(());
+        }
+        self.check_sync().map_err(device)?;
+        self.ctx.zero(self.ptr + at as u64, len).map_err(device)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

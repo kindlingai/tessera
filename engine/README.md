@@ -64,6 +64,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-attention">cuda-attention/</a></td><td>tessera-cuda-attention</td><td>CUDA MLA, GQA, and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-dit">cuda-dit/</a></td><td>tessera-cuda-dit</td><td>CUDA kernels for diffusion transformers and their VAE decoders</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-ds41">cuda-ds41/</a></td><td>tessera-cuda-ds41</td><td>CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-fitq">cuda-fitq/</a></td><td>tessera-cuda-fitq</td><td>CUDA FITQ 1.0 dense and MoE kernels and lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA listed GQA-256 attention kernels, registered as lowering rules</td></tr>
@@ -71,12 +72,15 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA decode and Tensor-Core matmul for int8 group weights</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-lora">cuda-lora/</a></td><td>tessera-cuda-lora</td><td>CUDA projections for dynamic low-rank adapters</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-mhc">cuda-mhc/</a></td><td>tessera-cuda-mhc</td><td>CUDA 4-stream mHC kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-nvfp4">cuda-nvfp4/</a></td><td>tessera-cuda-nvfp4</td><td>CUDA NVFP4 activation quantizers and block-scaled FP4 matmuls</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis and grouped MXFP4</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-bf16">cuda-rocm-bf16/</a></td><td>tessera-cuda-rocm-bf16</td><td>CUDA and ROCm BF16 decode projection kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA, Lightning Indexer and Gated DeltaNet lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-rocm-trellis">cuda-rocm-trellis/</a></td><td>tessera-cuda-rocm-trellis</td><td>CUDA and ROCm trellis matmul kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-sage">cuda-sage/</a></td><td>tessera-cuda-sage</td><td>CUDA packed attention with INT8 QK and FP8 or BF16 PV</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-trellis-moe">cuda-trellis-moe/</a></td><td>tessera-cuda-trellis-moe</td><td>CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>

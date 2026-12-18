@@ -8,7 +8,7 @@ use tessera_lower::form::Load;
 use tessera_run::Error;
 use tessera_run::held::{Held, Holds};
 
-/// Allocates and zeroes a device buffer for `holds`.
+/// Allocates a device buffer, zeroed unless unified weights.
 pub(crate) fn alloc_buf<D: Device>(
     ctx: &D,
     unified: bool,
@@ -22,7 +22,10 @@ pub(crate) fn alloc_buf<D: Device>(
         _ => DeviceBuffer::alloc(ctx, bytes)?,
     }
     .with_fence(Arc::clone(fence));
-    buffer.zero()?;
+    // On unified memory `Held::zero_gaps` zeroes only unwritten bytes.
+    if holds != Holds::Weights || !unified {
+        buffer.zero()?;
+    }
     Ok(buffer)
 }
 

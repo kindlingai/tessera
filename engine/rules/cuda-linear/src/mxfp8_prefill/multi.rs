@@ -6,12 +6,18 @@ use super::{
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::find_mxfp8_siblings;
+use tessera_linear::find_mxfp8_siblings_with;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
 };
+
+// Off by default: group siblings whose BF16 outputs feed fusions.
+tessera_kernel_registry::knob_table! {
+    kernel "cuda_mm_mxfp8_128_multi" as MultiTune;
+    fused_readers = 0, knob 0..=1;
+}
 
 /// Sibling MXFP8 prefill projections on one 128x128 grid.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -24,7 +30,7 @@ use tessera_lower::{
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, smem_128(self.k), 256) },
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.k, false, self.y_bf16, false, self.min_blocks, None),
+    source = mm128_source(self.entry(), self.k, self.form, [false, self.y_bf16, false], self.min_blocks, None),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,
@@ -219,7 +225,8 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, 32)?;
+    let fused = MultiTune::of(&tree.knobs).fused_readers() == 1;
+    let (first, group, y_bf16) = find_mxfp8_siblings_with(tree, at, 16, 32, fused)?;
     let tune = prefill_knobs(tree, first.m);
     if first.form.name() != "mxfp8" || first.m < tune.min_rows_128 {
         return None;

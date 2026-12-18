@@ -6,12 +6,25 @@ pub mod client;
 mod client_test;
 pub mod form;
 #[cfg(test)]
+mod form_test;
+#[cfg(test)]
 mod lib_test;
 mod peer;
+#[cfg(test)]
+mod peer_test;
+mod refuse;
+mod wait;
+mod write;
+#[cfg(test)]
+mod write_test;
 
 pub use base64::{base64_decode_any, decode as base64_decode, encode as base64};
 pub use peer::Peer;
-use peer::{DISCONNECT_POLL, peer_closed};
+use peer::ROUTING;
+pub use refuse::openai_error;
+use refuse::{refusal, refused};
+use wait::{Wait, fill, read_into};
+use write::{answer, head, preflight, write_upgrade};
 
 /// Decodes `%XX` escapes in a URL path segment.
 pub fn decode_pct(raw: &str) -> String {
@@ -43,8 +56,24 @@ pub fn pct_bytes(raw: &str, plus: bool) -> Vec<u8> {
     out
 }
 
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+/// Client-sent names for a log line: escaped, cut and counted.
+pub fn log_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let (mut shown, mut count) = (Vec::new(), 0usize);
+    for name in names {
+        count += 1;
+        if shown.len() < 4 {
+            shown.push(format!("{:?}", name.chars().take(40).collect::<String>()));
+        }
+    }
+    let more = count - shown.len();
+    match more {
+        0 => shown.join(", "),
+        _ => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+use std::io::{self, ErrorKind};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -53,8 +82,8 @@ use std::time::{Duration, Instant};
 tessera_engine::metric_registry!(HTTP = "http");
 tessera_engine::metric!(OPEN in HTTP = Gauge "tessera:http_connections_open", "Connections open now.");
 tessera_engine::metric!(REFUSED in HTTP = Counter "tessera:http_refused_total", "Connections refused past the limit.");
-tessera_engine::metric!(REQUESTS in HTTP = Counter "tessera:http_requests_total", "Requests read and routed.");
-tessera_engine::metric!(MALFORMED in HTTP = Counter "tessera:http_malformed_total", "Requests refused before routing.");
+tessera_engine::metric!(REQUESTS in HTTP = Counter "tessera:http_requests_total", "Requests routed, or answered from the head.");
+tessera_engine::metric!(MALFORMED in HTTP = Counter "tessera:http_malformed_total", "Requests refused for framing, size or time.");
 tessera_engine::metric!(CLIENT in HTTP = Counter "tessera:http_client_errors_total", "Responses with a 4xx status.");
 tessera_engine::metric!(SERVER in HTTP = Counter "tessera:http_server_errors_total", "Responses with a 5xx status.");
 tessera_engine::metric!(ABORTED in HTTP = Counter "tessera:http_aborted_total", "Responses aborted during write or stream.");
@@ -183,19 +212,28 @@ pub enum Body {
 pub struct Response {
     pub status: u16,
     pub body: Body,
+    /// Headers past those the server writes, such as `Retry-After`.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 impl Response {
+    pub fn new(status: u16, body: Body) -> Response {
+        let headers = Vec::new();
+        Response {
+            status,
+            body,
+            headers,
+        }
+    }
+
     pub fn json(status: u16, value: &serde_json::Value) -> Response {
         let bytes = value.to_string().into_bytes();
         let content_type = "application/json";
-        Response {
-            status,
-            body: Body::Full {
-                content_type,
-                bytes,
-            },
-        }
+        let body = Body::Full {
+            content_type,
+            bytes,
+        };
+        Response::new(status, body)
     }
 }
 
@@ -206,6 +244,9 @@ pub trait Gate: Send + Sync {
     /// A served connection from `peer` ended.
     fn leave(&self, peer: Option<SocketAddr>);
 }
+
+/// Sees a request head. An answer refuses the request.
+pub type HeadCheck = dyn Fn(&Request) -> Option<Response> + Send + Sync;
 
 /// Serves at most `max` connections at once.
 pub struct Capped {
@@ -293,6 +334,11 @@ impl Drain {
         !self.closed.swap(true, Ordering::SeqCst)
     }
 
+    /// Whether requests are refused.
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     /// Whether no request is being answered.
     pub fn idle(&self) -> bool {
         self.busy.load(Ordering::SeqCst) == 0
@@ -346,45 +392,112 @@ impl Drop for Busy {
     }
 }
 
+/// The body cap of paths other than uploads.
+pub const MAX_BODY: usize = 32 << 20;
+
 pub struct Limits {
     /// Chooses the connections to serve.
     pub gate: Arc<dyn Gate>,
+    /// Connections past `gate` that may ask for `exempt` paths.
+    pub spare: Arc<dyn Gate>,
+    /// `GET` paths answered past `gate`, such as health checks.
+    pub exempt: &'static [&'static str],
     /// Stops requests for a shutdown.
     pub drain: Arc<Drain>,
+    /// Refuses a request from its head, before any body byte.
+    pub refuse: Arc<HeadCheck>,
     pub max_body: usize,
+    /// Paths whose bodies may reach `max_upload` bytes instead.
+    pub uploads: &'static [&'static str],
+    /// The cap of `uploads`, read at each head. `None`: `max_body`.
+    pub max_upload: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
     pub max_head: usize,
     /// Time to read one request head, or to wait idle.
     pub head_timeout: Duration,
+    /// Time to read a request head past `gate`.
+    pub spare_timeout: Duration,
+    /// Longest pause in a request body.
     pub body_timeout: Duration,
+    /// Time for any body, plus 1 s per `body_rate` bytes.
+    pub body_grace: Duration,
+    /// Least mean body rate, in bytes per second. 0: off.
+    pub body_rate: usize,
     pub write_timeout: Duration,
     /// Time between `: keep-alive` lines in a quiet stream.
     pub keep_alive: Duration,
     /// Optional `Access-Control-Allow-Origin` header value.
     pub cors: Option<String>,
+    /// Path prefixes whose refusals take OpenAI's error words.
+    pub openai: &'static [&'static str],
 }
 
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
             gate: Arc::new(Capped::new(64)),
+            // Health checkers probe one at a time each.
+            spare: Arc::new(Capped::new(8)),
+            exempt: &[],
             drain: Arc::default(),
-            max_body: 32 << 20,
+            refuse: Arc::new(|_: &Request| None),
+            max_body: MAX_BODY,
+            uploads: &[],
+            max_upload: Arc::new(|| None),
             max_head: 64 << 10,
             head_timeout: Duration::from_secs(60),
+            // Health probes send their head at once.
+            spare_timeout: Duration::from_secs(5),
             body_timeout: Duration::from_secs(60),
+            // A minute, as `head_timeout`, for small bodies on slow links.
+            body_grace: Duration::from_secs(60),
+            // 0.5 Mbit/s: slow uplinks pass, 64 slots cost 4 MiB/s.
+            body_rate: 64 << 10,
             write_timeout: Duration::from_secs(60),
             keep_alive: Duration::from_secs(5),
             cors: None,
+            openai: &[],
         }
     }
 }
 
-/// A transport failure that ends the connection.
+impl Limits {
+    /// The most body bytes a request to `path` may send.
+    fn body_cap(&self, path: &str) -> usize {
+        match self.uploads.contains(&path) {
+            true => (self.max_upload)().unwrap_or(self.max_body),
+            false => self.max_body,
+        }
+    }
+
+    /// The CORS origin, if `request` is a preflight to answer.
+    fn preflight_origin(&self, request: &Request) -> Option<&str> {
+        self.cors.as_deref().filter(|_| request.method == "OPTIONS")
+    }
+}
+
+/// A read that ends the connection.
 enum Fail {
     /// Answer with this status, then close.
     Status(u16),
+    /// Answer 413 above this cap, then drain this many bytes.
+    Large(usize, usize),
+    /// Answer with this refusal, then drain this many body bytes.
+    Refused(Response, usize),
     /// Close without an answer.
     Gone,
+}
+
+/// The answer to a failed read, unless the client left.
+fn failed(fail: Fail, limits: &Limits, target: &str) -> Option<Response> {
+    match fail {
+        Fail::Status(status) => Some(refusal(status, limits, target)),
+        Fail::Large(cap, _) => {
+            let message = format!("the request body is above {cap} bytes");
+            Some(refused(413, message, limits, target))
+        }
+        Fail::Refused(response, _) => Some(response),
+        Fail::Gone => None,
+    }
 }
 
 impl From<io::Error> for Fail {
@@ -409,10 +522,12 @@ fn reason(status: u16) -> &'static str {
         408 => "Request Timeout",
         413 => "Content Too Large",
         426 => "Upgrade Required",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "",
     }
 }
@@ -445,53 +560,90 @@ where
             }
         };
         let peer = stream.peer_addr().ok();
-        if !limits.gate.enter(peer) {
+        let gate = limits.gate.enter(peer);
+        let spare = !gate && limits.spare.enter(peer);
+        if !gate && !spare {
             REFUSED.add(1);
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
-            let _ = head(
-                &mut stream,
-                503,
-                "text/plain",
-                Some(0),
-                true,
-                limits.cors.as_deref(),
-            );
+            let _ = answer(&mut stream, refusal(503, &limits, ""), true, &limits, None);
             continue;
         }
-        let held = Held(limits.gate.clone(), peer);
+        let held = Held(
+            if gate { &limits.gate } else { &limits.spare }.clone(),
+            peer,
+        );
         OPEN.add(1);
         let (limits, route) = (limits.clone(), route.clone());
         std::thread::spawn(move || {
             let _held = held;
-            connection(stream, &limits, &*route);
+            match gate {
+                true => connection(stream, &limits, &*route),
+                false => exempt(stream, &limits, &*route),
+            }
         });
     }
+}
+
+/// Answers a spare connection from its head: health, else 503.
+fn exempt(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
+    let _ = stream.set_write_timeout(Some(limits.write_timeout));
+    let deadline = Instant::now() + limits.spare_timeout;
+    let mut target = String::new();
+    let response = match read_head(&mut stream, &mut Vec::new(), limits, deadline, &mut target) {
+        Ok(Some(head)) => {
+            let path = head.request.path.as_str();
+            let health = head.request.method == "GET" && limits.exempt.contains(&path);
+            match health && head.length == 0 && !head.chunked && !limits.drain.closed() {
+                true => (limits.refuse)(&head.request).unwrap_or_else(|| route(&head.request)),
+                false => {
+                    REFUSED.add(1);
+                    refusal(503, limits, path)
+                }
+            }
+        }
+        Ok(None) => return,
+        Err(fail) => match failed(fail, limits, &target) {
+            Some(response) => response,
+            None => return,
+        },
+    };
+    let _ = answer(&mut stream, response, true, limits, None);
 }
 
 fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -> Response) {
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
     let _ = stream.set_nodelay(true);
-    let mut buffer = Vec::new();
+    let (mut buffer, mut target) = (Vec::new(), String::new());
     loop {
-        let (mut request, close) = match read(&mut stream, &mut buffer, limits) {
+        let (mut request, close) = match read(&mut stream, &mut buffer, limits, &mut target) {
             Ok(Some(read)) => read,
-            Ok(None) | Err(Fail::Gone) => return,
-            Err(Fail::Status(status)) => {
-                MALFORMED.add(1);
-                let _ = head(
-                    &mut stream,
-                    status,
-                    "text/plain",
-                    Some(0),
-                    true,
-                    limits.cors.as_deref(),
-                );
+            Ok(None) => return,
+            Err(Fail::Refused(response, left)) => {
+                count(response.status);
+                if answer(&mut stream, response, true, limits, None).is_ok() {
+                    // Unread bytes at close reset the connection.
+                    let _ = stream.shutdown(Shutdown::Write);
+                    wait::discard(&mut stream, left, &mut Wait::body(limits));
+                }
+                return;
+            }
+            Err(fail) => {
+                // A body above the cap is still arriving.
+                let left = match fail {
+                    Fail::Large(_, left) => left,
+                    Fail::Status(_) | Fail::Refused(..) | Fail::Gone => 0,
+                };
+                if let Some(response) = failed(fail, limits, &target) {
+                    MALFORMED.add(1);
+                    if answer(&mut stream, response, true, limits, None).is_ok() && left > 0 {
+                        let _ = stream.shutdown(Shutdown::Write);
+                        wait::discard(&mut stream, left, &mut Wait::body(limits));
+                    }
+                }
                 return;
             }
         };
-        if request.method == "OPTIONS"
-            && let Some(origin) = limits.cors.as_deref()
-        {
+        if let Some(origin) = limits.preflight_origin(&request) {
             REQUESTS.add(1);
             if preflight(&mut stream, origin, close).is_err() || close {
                 return;
@@ -501,31 +653,22 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
         let Some(_busy) = limits.drain.enter() else {
             REQUESTS.add(1);
             SERVER.add(1);
-            let _ = head(
-                &mut stream,
-                503,
-                "text/plain",
-                Some(0),
-                true,
-                limits.cors.as_deref(),
-            );
+            let stopping = refusal(503, limits, &request.path);
+            let _ = answer(&mut stream, stopping, true, limits, None);
             return;
         };
         let started = (!is_probe(&request)).then(Instant::now);
-        request.peer.stream = stream.try_clone().ok();
+        request.peer = Peer::new(stream.try_clone().ok(), close);
         let cancel = request.peer.cancel();
+        ROUTING.with(|r| *r.borrow_mut() = Some(request.peer.clone()));
         let response = route(&request);
+        ROUTING.with(|r| r.borrow_mut().take());
         drop(request);
         if cancel.is_set() {
             ABORTED.add(1);
             return;
         }
-        REQUESTS.add(1);
-        match response.status {
-            400..=499 => CLIENT.add(1),
-            500..=599 => SERVER.add(1),
-            _ => {}
-        }
+        count(response.status);
         if let Body::Upgrade { headers, run } = response.body {
             if write_upgrade(&mut stream, &headers).is_ok() {
                 let _ = stream.set_read_timeout(None);
@@ -547,21 +690,14 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
     }
 }
 
-/// Reads `dst` completely from `stream` before `deadline`.
-fn read_into(stream: &mut TcpStream, mut dst: &mut [u8], deadline: Instant) -> Result<(), Fail> {
-    while !dst.is_empty() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::from(ErrorKind::TimedOut).into());
-        }
-        stream.set_read_timeout(Some(left))?;
-        let n = stream.read(dst)?;
-        if n == 0 {
-            return Err(Fail::Gone);
-        }
-        dst = &mut dst[n..];
+/// Counts the answer to a routed or refused request.
+fn count(status: u16) {
+    REQUESTS.add(1);
+    match status {
+        400..=499 => CLIENT.add(1),
+        500..=599 => SERVER.add(1),
+        _ => {}
     }
-    Ok(())
 }
 
 /// Reads `length` body bytes from `buffer` and `stream` directly.
@@ -569,7 +705,7 @@ fn read_body(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     length: usize,
-    deadline: Instant,
+    wait: &mut Wait,
 ) -> Result<Vec<u8>, Fail> {
     if length == 0 {
         return Ok(Vec::new());
@@ -584,21 +720,19 @@ fn read_body(
     let have = buffer.len();
     body[..have].copy_from_slice(buffer);
     buffer.clear();
-    read_into(stream, &mut body[have..], deadline)?;
+    read_into(stream, &mut body[have..], wait)?;
     Ok(body)
 }
 
-/// Reads until `deadline`. `Ok(0)`: the peer closed.
-fn fill(stream: &mut TcpStream, buffer: &mut Vec<u8>, deadline: Instant) -> io::Result<usize> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(ErrorKind::TimedOut.into());
-    }
-    stream.set_read_timeout(Some(left))?;
-    let mut chunk = [0u8; 8192];
-    let n = stream.read(&mut chunk)?;
-    buffer.extend_from_slice(&chunk[..n]);
-    Ok(n)
+/// A request without its body, and the body framing.
+struct Head {
+    request: Request,
+    length: usize,
+    /// The body byte limit of its path.
+    cap: usize,
+    chunked: bool,
+    expect: bool,
+    close: bool,
 }
 
 /// The next request, and whether to close after it.
@@ -606,19 +740,53 @@ fn read(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     limits: &Limits,
+    target: &mut String,
 ) -> Result<Option<(Request, bool)>, Fail> {
     let deadline = Instant::now() + limits.head_timeout;
+    let Some(mut got) = read_head(stream, buffer, limits, deadline, target)? else {
+        return Ok(None);
+    };
+    // Browsers strip keys from preflights.
+    if limits.preflight_origin(&got.request).is_none()
+        && let Some(denied) = (limits.refuse)(&got.request)
+    {
+        let most = if got.chunked { got.cap } else { got.length };
+        return Err(Fail::Refused(denied, most.saturating_sub(buffer.len())));
+    }
+    if got.expect && (got.chunked || got.length > buffer.len()) {
+        head(stream, 100, "", None, false, "")?;
+    }
+    let wait = &mut Wait::body(limits);
+    got.request.body = match got.chunked {
+        true => read_chunked(stream, buffer, (limits.max_head, got.cap), wait)?,
+        false => read_body(stream, buffer, got.length, wait)?,
+    };
+    Ok(Some((got.request, got.close)))
+}
+
+/// The next request head, read before `deadline`.
+fn read_head(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+    limits: &Limits,
+    deadline: Instant,
+    target: &mut String,
+) -> Result<Option<Head>, Fail> {
+    let wait = &mut Wait::until(deadline);
     loop {
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut parsed = httparse::Request::new(&mut headers);
-        let used = match parsed.parse(buffer) {
+        let parse = parsed.parse(buffer);
+        // Failures from here answer in the words of `target`.
+        parsed.path.unwrap_or("").clone_into(target);
+        let used = match parse {
             Ok(httparse::Status::Complete(used)) => used,
             Ok(httparse::Status::Partial) if buffer.len() >= limits.max_head => {
                 return Err(Fail::Status(431));
             }
             Ok(httparse::Status::Partial) => {
                 let idle = buffer.is_empty();
-                match fill(stream, buffer, deadline) {
+                match fill(stream, buffer, wait) {
                     Ok(0) if idle => return Ok(None),
                     Ok(0) => return Err(Fail::Gone),
                     Ok(_) => continue,
@@ -664,12 +832,14 @@ fn read(
             return Err(Fail::Status(400));
         }
         let length = length.unwrap_or(0);
-        if length > limits.max_body {
-            return Err(Fail::Status(413));
-        }
         let target = parsed.path.unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let mut request = Request {
+        let cap = limits.body_cap(path);
+        if length > cap {
+            let left = length.saturating_sub(buffer.len() - used);
+            return Err(Fail::Large(cap, left));
+        }
+        let request = Request {
             method: parsed.method.unwrap_or("").to_string(),
             path: path.to_string(),
             query: query.to_string(),
@@ -678,15 +848,14 @@ fn read(
             peer: Peer::default(),
         };
         buffer.drain(..used);
-        if expect && (chunked || length > buffer.len()) {
-            head(stream, 100, "", None, false, None)?;
-        }
-        let deadline = Instant::now() + limits.body_timeout;
-        request.body = match chunked {
-            true => read_chunked(stream, buffer, limits, deadline)?,
-            false => read_body(stream, buffer, length, deadline)?,
-        };
-        return Ok(Some((request, close)));
+        return Ok(Some(Head {
+            request,
+            length,
+            cap,
+            chunked,
+            expect,
+            close,
+        }));
     }
 }
 
@@ -695,7 +864,7 @@ fn read_line(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
     max: usize,
-    deadline: Instant,
+    wait: &mut Wait,
 ) -> Result<Vec<u8>, Fail> {
     loop {
         if let Some(at) = buffer.windows(2).position(|w| w == b"\r\n") {
@@ -706,41 +875,42 @@ fn read_line(
         if buffer.len() >= max {
             return Err(Fail::Status(400));
         }
-        if fill(stream, buffer, deadline)? == 0 {
+        if fill(stream, buffer, wait)? == 0 {
             return Err(Fail::Gone);
         }
     }
 }
 
-/// Decodes an HTTP/1.1 chunked body up to `limits.max_body`.
+/// Decodes an HTTP/1.1 chunked body of at most `cap` bytes.
 fn read_chunked(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
-    limits: &Limits,
-    deadline: Instant,
+    (max_head, cap): (usize, usize),
+    wait: &mut Wait,
 ) -> Result<Vec<u8>, Fail> {
     let mut body = Vec::new();
     loop {
-        let line = read_line(stream, buffer, limits.max_head, deadline)?;
+        let line = read_line(stream, buffer, max_head, wait)?;
         let line = std::str::from_utf8(&line).map_err(|_| Fail::Status(400))?;
         let hex = line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16).map_err(|_| Fail::Status(400))?;
         if size == 0 {
             let mut trailer_bytes = 0usize;
             loop {
-                let line = read_line(stream, buffer, limits.max_head, deadline)?;
+                let line = read_line(stream, buffer, max_head, wait)?;
                 if line.is_empty() {
                     return Ok(body);
                 }
                 trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
-                if trailer_bytes > limits.max_head {
+                if trailer_bytes > max_head {
                     return Err(Fail::Status(431));
                 }
             }
         }
-        let next = body.len().checked_add(size).ok_or(Fail::Status(413))?;
-        if next > limits.max_body {
-            return Err(Fail::Status(413));
+        // The length is unknown: drain up to the cap.
+        let next = body.len().checked_add(size).ok_or(Fail::Large(cap, cap))?;
+        if next > cap {
+            return Err(Fail::Large(cap, cap));
         }
         let start = body.len();
         body.resize(next, 0);
@@ -748,10 +918,10 @@ fn read_chunked(
         body[start..start + take].copy_from_slice(&buffer[..take]);
         buffer.drain(..take);
         if take < size {
-            read_into(stream, &mut body[start + take..], deadline)?;
+            read_into(stream, &mut body[start + take..], wait)?;
         }
         while buffer.len() < 2 {
-            if fill(stream, buffer, deadline)? == 0 {
+            if fill(stream, buffer, wait)? == 0 {
                 return Err(Fail::Gone);
             }
         }
@@ -759,175 +929,5 @@ fn read_chunked(
             return Err(Fail::Status(400));
         }
         buffer.drain(..2);
-    }
-}
-
-/// Writes HTTP 101 Switching Protocols and upgrade headers.
-fn write_upgrade(stream: &mut TcpStream, headers: &[(String, String)]) -> io::Result<()> {
-    let mut out = String::from("HTTP/1.1 101 Switching Protocols\r\n");
-    for (name, value) in headers {
-        out += &format!("{name}: {value}\r\n");
-    }
-    out += "\r\n";
-    stream.write_all(out.as_bytes())?;
-    stream.flush()
-}
-
-/// Appends CORS origin headers for `origin`.
-fn write_cors(out: &mut String, origin: &str) {
-    *out += &format!("Access-Control-Allow-Origin: {origin}\r\n");
-    if origin != "*" {
-        *out += "Vary: Origin\r\n";
-    }
-}
-
-/// Answers a CORS preflight request with 204 No Content.
-fn preflight(stream: &mut TcpStream, origin: &str, close: bool) -> io::Result<()> {
-    let mut out = format!("HTTP/1.1 204 {}\r\n", reason(204));
-    write_cors(&mut out, origin);
-    out += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
-    out += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n";
-    out += "Access-Control-Max-Age: 86400\r\nContent-Length: 0\r\n";
-    if close {
-        out += "Connection: close\r\n";
-    }
-    out += "\r\n";
-    stream.write_all(out.as_bytes())
-}
-
-/// Writes a status line and headers. No length: chunked.
-fn head(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    length: Option<usize>,
-    close: bool,
-    cors: Option<&str>,
-) -> io::Result<()> {
-    let mut out = format!("HTTP/1.1 {status} {}\r\n", reason(status));
-    if status == 100 {
-        out += "\r\n";
-        return stream.write_all(out.as_bytes());
-    }
-    out += &format!("Content-Type: {content_type}\r\n");
-    if let Some(origin) = cors {
-        write_cors(&mut out, origin);
-    }
-    match length {
-        Some(n) => out += &format!("Content-Length: {n}\r\n"),
-        None => out += "Cache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n",
-    }
-    if close {
-        out += "Connection: close\r\n";
-    }
-    out += "\r\n";
-    stream.write_all(out.as_bytes())
-}
-
-fn chunk(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    let mut out = format!("{:x}\r\n", data.len()).into_bytes();
-    out.extend_from_slice(data);
-    out.extend_from_slice(b"\r\n");
-    stream.write_all(&out)
-}
-
-/// Writes the response. A failed write drops the event receiver.
-fn answer(
-    stream: &mut TcpStream,
-    response: Response,
-    close: bool,
-    limits: &Limits,
-    started: Option<Instant>,
-) -> io::Result<()> {
-    let events = match response.body {
-        Body::Full {
-            content_type,
-            bytes,
-        } => {
-            head(
-                stream,
-                response.status,
-                content_type,
-                Some(bytes.len()),
-                close,
-                limits.cors.as_deref(),
-            )?;
-            stream.write_all(&bytes)?;
-            if let Some(t) = started {
-                observe_us(&TTFB, t.elapsed());
-            }
-            return Ok(());
-        }
-        Body::Events(events) => events,
-        Body::Stream {
-            content_type,
-            chunks,
-        } => {
-            head(
-                stream,
-                response.status,
-                content_type,
-                None,
-                close,
-                limits.cors.as_deref(),
-            )?;
-            let mut ttfb = started;
-            loop {
-                match chunks.recv_timeout(DISCONNECT_POLL) {
-                    Ok(bytes) => {
-                        if !bytes.is_empty() {
-                            chunk(stream, &bytes)?;
-                            if let Some(t) = ttfb.take() {
-                                observe_us(&TTFB, t.elapsed());
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) if peer_closed(stream) => {
-                        return Err(ErrorKind::BrokenPipe.into());
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return stream.write_all(b"0\r\n\r\n"),
-                }
-            }
-        }
-        Body::Upgrade { .. } => return Ok(()),
-    };
-    head(
-        stream,
-        response.status,
-        "text/event-stream",
-        None,
-        close,
-        limits.cors.as_deref(),
-    )?;
-    let mut ttfb = started;
-    let mut next_keep = Instant::now() + limits.keep_alive;
-    loop {
-        let wait = next_keep
-            .saturating_duration_since(Instant::now())
-            .min(DISCONNECT_POLL);
-        match events.recv_timeout(wait) {
-            Ok(data) => {
-                let frame = match data.starts_with("event: ") {
-                    true => format!("{data}\n\n"),
-                    false => format!("data: {data}\n\n"),
-                };
-                chunk(stream, frame.as_bytes())?;
-                if let Some(t) = ttfb.take() {
-                    observe_us(&TTFB, t.elapsed());
-                }
-                next_keep = Instant::now() + limits.keep_alive;
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if peer_closed(stream) {
-                    return Err(ErrorKind::BrokenPipe.into());
-                }
-                if Instant::now() >= next_keep {
-                    chunk(stream, b": keep-alive\n\n")?;
-                    next_keep = Instant::now() + limits.keep_alive;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => return stream.write_all(b"0\r\n\r\n"),
-        }
     }
 }

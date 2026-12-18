@@ -189,6 +189,10 @@ pub trait Api: Sync + Sized + 'static {
     fn destroy(&self, kind: Kind, handle: Handle);
     fn load(&self, image: &[u8]) -> Result<Handle, Error>;
     fn function(&self, module: Handle, name: &CStr) -> Result<Handle, Error>;
+    /// Widens the carveout past `wide` static shared bytes.
+    fn on_function(&self, _kernel: Handle, _wide: Option<u32>) -> Result<(), Error> {
+        Ok(())
+    }
     fn launch(&self, call: &Call) -> Result<(), Error>;
     /// Launches `kernel` with mutable argument inspection hook.
     fn launch_with(
@@ -271,7 +275,7 @@ pub trait Api: Sync + Sized + 'static {
     fn ipc_close(&self, ptr: u64);
     fn occupancy(&self, kernel: Handle, threads: u32, shared: u32) -> Result<u32, Error>;
     /// Raises the dynamic shared memory limit on `kernel`.
-    fn allow_shared(&self, _kernel: Handle, _shared: u32) -> Result<(), Error> {
+    fn allow_shared(&self, _kernel: Handle, _shared: u32, _wide: bool) -> Result<(), Error> {
         Ok(())
     }
     /// Static register and memory counts for `kernel`.
@@ -366,6 +370,8 @@ struct Inner<A: Api> {
     device: c_int,
     name: String,
     numa_node: Option<u32>,
+    /// Static shared bytes past which kernels take the widest carveout.
+    wide: Mutex<Option<u32>>,
     modules: Mutex<HashMap<u64, Arc<Module<A>>>>,
     /// Held through a capture, and by every other device call.
     exclusive: Mutex<()>,
@@ -429,6 +435,7 @@ impl<A: Api> Context<A> {
             device,
             name,
             numa_node,
+            wide: Mutex::new(None),
             modules: Mutex::new(HashMap::new()),
             exclusive: Mutex::new(()),
             stamps: Mutex::new(Vec::new()),
@@ -720,6 +727,7 @@ impl<A: Api> Context<A> {
         let module = Arc::new(Module {
             api: self.0.api,
             raw: self.0.api.load(image)?,
+            wide: *self.0.wide.lock().unwrap(),
         });
         self.0
             .modules
@@ -805,7 +813,7 @@ impl<A: Api> Context<A> {
         if shared <= kernel.shared.load(Ordering::Relaxed) {
             return Ok(());
         }
-        api.allow_shared(kernel.raw, shared)?;
+        api.allow_shared(kernel.raw, shared, kernel._module.wide.is_some())?;
         kernel.shared.store(shared, Ordering::Relaxed);
         Ok(())
     }
@@ -910,6 +918,8 @@ impl<A: Api> Launch for Context<A> {
 pub struct Module<A: Api> {
     api: &'static A,
     raw: Handle,
+    /// Static shared bytes past which its kernels widen the carveout.
+    wide: Option<u32>,
 }
 
 impl<A: Api> Module<A> {
@@ -923,6 +933,7 @@ impl<A: Api> Module<A> {
             Error::Rocm(msg) => A::error(format!("{msg} for entry {name:?}")),
             other => other,
         })?;
+        self.api.on_function(raw, self.wide)?;
         Ok(Kernel {
             _module: Arc::clone(self),
             raw,
@@ -983,18 +994,4 @@ unsafe impl<A: Api> Sync for Kernel<A> {}
 
 mod shared;
 pub use shared::Graph;
-pub(crate) use shared::shared_api;
-
-/// Bytes a second from clock in kHz and bus bits.
-pub(crate) fn bandwidth(clock_khz: i32, bus_bits: i32) -> f64 {
-    // Memory moves on both clock edges.
-    2.0 * clock_khz as f64 * 1e3 * bus_bits as f64 / 8.0
-}
-
-/// A device's memory. Integrated devices may use all host memory.
-pub(crate) fn device_memory(total: u64, integrated: bool) -> u64 {
-    match integrated {
-        true => total.max(crate::platform::host_memory()),
-        false => total,
-    }
-}
+pub(crate) use shared::{bandwidth, device_memory, shared_api};

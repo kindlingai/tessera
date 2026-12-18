@@ -1,9 +1,9 @@
 //! Shared vision tower worker thread for multimodal chat models.
 
 use crate::Error;
-use crate::worker::spawn_ready;
+use crate::worker::{Stopped, spawn_ready};
 use std::sync::{Mutex, mpsc};
-use tessera_bundle::DecoderVision;
+use tessera_bundle::{DecoderVision, LoadedVision};
 pub(crate) use tessera_engine::codec::MakeInputs;
 use tessera_engine::codec::{Params, RawSpan, Tower, VisionCodec};
 use tessera_engine::progress::Progress;
@@ -13,6 +13,22 @@ use tessera_engine::{VisualSpan, Weight};
 pub(crate) type ModelReply = mpsc::Sender<Result<Vec<f32>, String>>;
 pub(crate) type ModelJob<I> = (I, ModelReply);
 pub(crate) type ModelJobs<I> = Mutex<mpsc::Sender<ModelJob<I>>>;
+
+/// Keeps channel failures distinct from model errors.
+pub(crate) fn vision_reply(
+    jobs: &ModelJobs<MakeInputs>,
+    make: MakeInputs,
+) -> Result<Vec<f32>, Error> {
+    let (tx, rx) = mpsc::channel();
+    jobs.lock()
+        .map_err(|_| Stopped("vision worker poisoned"))?
+        .send((make, tx))
+        .map_err(|_| Stopped("vision worker stopped"))?;
+    rx.recv()
+        .map_err(|_| Stopped("vision worker dropped reply"))?
+        .map_err(Error::from)
+}
+
 pub(crate) type LoadedParts<M> = (Graph, Vec<Weight>, Pins, M);
 
 /// Spawns a worker hosting one `Model`. Sizing plans `largest` too.
@@ -86,6 +102,18 @@ pub struct VisionTower {
 impl VisionTower {
     /// Loads the vision tower on a dedicated worker thread.
     pub fn open(vis: DecoderVision, settings: Settings) -> Result<Self, Error> {
+        let desc = vis.clone();
+        Self::open_with(vis, settings, move || {
+            tessera_bundle::load_vision(&desc).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Loads the vision tower with a custom weight loader.
+    pub fn open_with(
+        vis: DecoderVision,
+        settings: Settings,
+        load: impl FnOnce() -> Result<LoadedVision, String> + Send + 'static,
+    ) -> Result<Self, Error> {
         let codec = tessera_engine::codec::find(vis.kind)
             .ok_or_else(|| format!("unknown vision kind `{}`", vis.kind))?;
         let max_hw = vis.max_hw;
@@ -98,7 +126,7 @@ impl VisionTower {
             "tessera-vision",
             settings,
             move || {
-                let l = tessera_bundle::load_vision(&vis).map_err(|e| e.to_string())?;
+                let l = load()?;
                 Ok((l.graph, l.weights, l.pins, (l.newline, l.pos_embed)))
             },
             |f: MakeInputs| f(),
@@ -172,15 +200,7 @@ impl VisionTower {
 
 impl Tower for VisionTower {
     fn run(&self, inputs: MakeInputs) -> Result<Vec<f32>, Error> {
-        let (tx, rx) = mpsc::channel();
-        self.jobs
-            .lock()
-            .map_err(|_| "vision worker poisoned")?
-            .send((inputs, tx))
-            .map_err(|_| "vision worker stopped")?;
-        rx.recv()
-            .map_err(|_| "vision worker dropped reply")?
-            .map_err(Error::from)
+        vision_reply(&self.jobs, inputs)
     }
 
     fn params(&self) -> &Params {

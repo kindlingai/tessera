@@ -130,9 +130,10 @@ pub fn host(specs: &Specs, ranks: Option<u32>) -> tessera_recipe::Host {
     }
 }
 
-/// Bytes of memory that weights can fill on this machine.
-pub fn available() -> u64 {
-    room(&specs(&tessera_frontend_settings::read()))
+/// Bytes weights can fill on this machine, and the machine.
+pub fn available() -> (u64, tessera_recipe::Host) {
+    let specs = specs(&tessera_frontend_settings::read());
+    (room(&specs), host(&specs, None))
 }
 
 /// Bytes of memory that weights can fill on `specs`.
@@ -297,8 +298,9 @@ fn first_step(model: &Model) -> Value {
             height: 64,
             rgba: vec![114u8; 64 * 64 * 4],
         };
-        let req = tessera_tasks::api::DetectRequest::new(tessera_tasks::png::encode(&img));
-        detect.detect(&req).map(|_| "detect")
+        let png = tessera_tasks::png::encode(&img);
+        let req = png.map(tessera_tasks::api::DetectRequest::new);
+        req.and_then(|req| detect.detect(&req)).map(|_| "detect")
     } else if let Some(decide) = &model.decide {
         let field = tessera_tasks::api::Field {
             id: "ok".into(),

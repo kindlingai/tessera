@@ -633,6 +633,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
     }
 
+    /// Frees scratch where it can. The next replan binds afresh.
+    pub(crate) fn free_scratch(&mut self) -> Result<(), Error> {
+        if self.pager.is_some() {
+            self.clear_graphs()?;
+            if let Some(pager) = &mut self.pager {
+                pager.unlend(self.ctx, None)?;
+            }
+        }
+        self.base.held.drop_scratch(&mut self.retired);
+        self.dirty = true;
+        self.retire(None, false)
+    }
+
     /// Moves graphs referencing any address in `dead` into `evicted`.
     fn evict_dead(&mut self, dead: &HashSet<u64>) {
         for set in self
@@ -768,6 +781,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
     }
 
+    /// Rereads changed files before a launch, pausing `sum` if needed.
+    pub(crate) fn reread_with(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        self.base.held.zero_gaps()?;
+        let found = self.reload_with(sum)?;
+        for reload in &found {
+            kernels::log_reload(reload, &self.entries, &self.attrs);
+        }
+        self.missed.extend(found);
+        Ok(())
+    }
+
     /// Recompiles changed override files after pausing any running grid.
     pub(super) fn reload_with(
         &mut self,
@@ -890,6 +917,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Times `TS_MARK()` gaps for `step` on CUDA devices.
     pub(super) fn marks_impl(&mut self, step: usize) -> Result<Option<Marks>, Error> {
         self.check_ready()?;
+        self.base.held.zero_gaps()?;
         if Dialect::of(D::BACKEND) != Dialect::Cuda {
             return Ok(None);
         }

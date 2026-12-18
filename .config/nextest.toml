@@ -25,6 +25,16 @@ filter = 'binary_id(tessera-tasks) & test(/^detect_test::(pose|yoloe)_e2e$/)'
 test-group = 'checkpoint'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Live GPU parity runs. Cold kernel compiles make them slow on GB10.
+[[profile.default.overrides]]
+filter = '''
+(binary_id(tessera-device-linear::mxfp8_mm_test) & test(=cuda_mxfp8_mm_parity))
+| (binary_id(tessera-engine::sampling_test) & test(=device_draws_match_host))
+| (binary_id(tessera-rules::cases_test) & test(/cases_match$/))
+| (binary_id(tessera-cuda-relu2::moe_relu2_prefill_test) & test(=cuda_pf_parity))
+'''
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Four interpreter runs at 4k–8k context on the host CPU. Takes 9–15 s on
 # the x64 CI runner and over 60 s when the runner is busy.
 [[profile.default.overrides]]

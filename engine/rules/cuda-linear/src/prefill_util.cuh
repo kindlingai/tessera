@@ -15,6 +15,28 @@ using namespace tessera;
 
 namespace {
 
+#if defined(MX_RS)
+#if MX_RS == 2
+#define MX_RS_HEAD CWS_TILE_HEAD
+#define MX_RS_W(w) (w)
+#else
+#define MX_RS_HEAD 256u
+#define MX_RS_W(w) ((w) + MX_RS_HEAD)
+#endif
+TESSERA_FN const float* mx_rs_scales(const u8* w, u32 n, u32 k) {
+    u64 body = (u64(n) * ((k >> 5u) * 33u) + 15ull) & ~15ull;
+    return reinterpret_cast<const float*>(w + MX_RS_HEAD + body);
+}
+#define MX_RS_CS(w, n, k) , mx_rs_scales(w, n, k)
+#define MX_RS_FWD(cs) , (cs)
+#define MX_RS_PARAM , const float* __restrict__ cs
+#else
+#define MX_RS_W(w) (w)
+#define MX_RS_CS(w, n, k)
+#define MX_RS_FWD(cs)
+#define MX_RS_PARAM
+#endif
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 TESSERA_FN void prefill_cp4(void* smem, const void* gmem, bool pred) {
 #if __CUDA_ARCH__ >= 800
@@ -67,7 +89,14 @@ TESSERA_FN void prefill_epi_st4(
     prefill_st_cs4(out + off, make_float4(vals[0], vals[1], vals[2], vals[3]));
 }
 
-template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT, u32 PASSES = 2u>
+// `BAR` threads sync on barrier 1, else the whole block.
+template <u32 BAR>
+TESSERA_FN void prefill_sync() {
+    if constexpr (BAR == 0u) prim::block_sync();
+    else asm volatile("bar.sync 1, %0;" :: "n"(BAR) : "memory");
+}
+
+template <u32 NI, u32 MI, u32 STRIDE, u32 PASS_ROWS, u32 DR_STEP, u32 OUT_MODE, bool SPLIT, u32 PASSES = 2u, u32 BAR = 0u>
 TESSERA_FN void prefill_store_2pass(
     float (*out_sm)[STRIDE],
     const float acc[NI][MI][4],
@@ -85,9 +114,13 @@ TESSERA_FN void prefill_store_2pass(
     u32 t,
     u32 sr,
     u32 sc4,
-    u32 mode) {
+    u32 mode MX_RS_PARAM) {
     u32 col = n0 + sc4;
     float b[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(MX_RS)
+    float4 cs4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (col < n) cs4 = *reinterpret_cast<const float4*>(cs + col);
+#endif
     if constexpr (OUT_MODE == 2u && !SPLIT) {
         if (col < n && mode != 0u) {
             u32 code = epi::code(mode);
@@ -97,7 +130,7 @@ TESSERA_FN void prefill_store_2pass(
     }
 #pragma unroll 1
     for (u32 pass = 0u; pass < PASSES; pass++) {
-        prim::block_sync();
+        prefill_sync<BAR>();
         bool mine = (PASSES == 2u) ? ((wm >> 1u) == pass) : (wm == pass);
         if (mine) {
             u32 ro = (PASSES == 2u) ? ((wm & 1u) * (MI << 3u)) : 0u;
@@ -114,12 +147,15 @@ TESSERA_FN void prefill_store_2pass(
                 }
             }
         }
-        prim::block_sync();
+        prefill_sync<BAR>();
 #pragma unroll 1
         for (u32 dr = 0u; dr < PASS_ROWS; dr += DR_STEP) {
             u32 row = r0 + pass * PASS_ROWS + sr + dr;
             if (row < m && col < n) {
                 float4 v = *reinterpret_cast<const float4*>(&out_sm[sr + dr][sc4]);
+#if defined(MX_RS)
+                v = make_float4(v.x * cs4.x, v.y * cs4.y, v.z * cs4.z, v.w * cs4.w);
+#endif
                 u64 off = u64(SPLIT ? (p * m + row) : row) * n + col;
                 if constexpr (SPLIT) {
                     prefill_st_l2_4(out + off, v);

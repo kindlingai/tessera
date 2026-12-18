@@ -300,12 +300,15 @@ impl Options {
         self.task == "live"
     }
 
+    /// Last value of a task flag.
+    pub fn given(&self, flag: &str) -> Option<&str> {
+        let values = self.given.get(flag)?;
+        values.last().map(String::as_str)
+    }
+
     /// Optional `--manifest` value from recipe or flags.
     pub fn manifest(&self) -> Option<&str> {
-        self.given
-            .get("--manifest")
-            .and_then(|v| v.last())
-            .map(String::as_str)
+        self.given("--manifest")
     }
 
     /// Takes a flag with no value. `false` if unknown.
@@ -636,6 +639,8 @@ pub fn run(mut options: Options) -> Result<(), String> {
         api_key: options.api_key.take(),
         ranks: std::mem::take(&mut options.ranks),
         progress: options.progress.clone(),
+        task: options.task,
+        given: options.given.clone(),
         ..Options::default()
     };
     probe.also = options
@@ -643,6 +648,8 @@ pub fn run(mut options: Options) -> Result<(), String> {
         .iter_mut()
         .map(|o| Options {
             ranks: std::mem::take(&mut o.ranks),
+            task: o.task,
+            given: o.given.clone(),
             ..Options::default()
         })
         .collect();
@@ -707,19 +714,26 @@ where
 
     let (host, port) = (probe.host.clone(), probe.port);
     let port_file = probe.port_file.take();
+    let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
+    let upload = task::klein::upload_cap(&probe)?;
+    let ready = ready_models.clone();
+    let key = probe.api_key.take();
     let limits = tessera_http::Limits {
         gate: Arc::new(tessera_http::Capped::new(probe.max_connections)),
+        exempt: &tessera_routes::HEALTH,
+        refuse: Arc::new(move |request: &_| check_auth(key.as_deref()?, request)),
+        uploads: tessera_image::http::UPLOADS,
+        max_upload: Arc::new(move || upload.filter(|_| task::klein::edits(ready.get()))),
         cors: probe.cors_origin.clone(),
+        openai: &[tessera_routes::IMAGES],
         ..Default::default()
     };
-    let key = probe.api_key.take();
     let progress = probe.progress.clone();
     let max_connections = probe.max_connections;
     let drain = limits.drain.clone();
 
     tessera_http::Drain::catch_stop();
     let open = Arc::new(Open::default());
-    let ready_models: Arc<OnceLock<Models>> = Arc::new(OnceLock::new());
     let prep_fault: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
 
     let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| e.to_string())?;
@@ -736,20 +750,13 @@ where
         std::thread::Builder::new()
             .name("serve-http".into())
             .spawn(move || {
-                tessera_http::run(listener, limits, move |request| {
-                    if let Some(expected) = key.as_deref()
-                        && let Some(denied) = check_auth(expected, request)
-                    {
-                        return denied;
-                    }
-                    match ready_models.get() {
-                        Some(models) => models.route(Some(&open), request),
-                        None => tessera_routes::loading_route(
-                            Some(&open),
-                            prep_fault.get().map(String::as_str),
-                            request,
-                        ),
-                    }
+                tessera_http::run(listener, limits, move |request| match ready_models.get() {
+                    Some(models) => models.route(Some(&open), request),
+                    None => tessera_routes::loading_route(
+                        Some(&open),
+                        prep_fault.get().map(String::as_str),
+                        request,
+                    ),
                 })
             })
             .map_err(|e| format!("spawn serve-http: {e}"))?
@@ -924,6 +931,10 @@ pub(crate) fn check_auth(
     let provided = bearer.or_else(|| request.header("x-api-key")).or(ws_key);
     if provided.is_some_and(|got| ct_eq(got.as_bytes(), expected.as_bytes())) {
         return None;
+    }
+    if request.path.starts_with(tessera_routes::IMAGES) {
+        let (message, code) = ("invalid api key", Some("invalid_api_key"));
+        return Some(tessera_http::openai_error(401, message, None, code));
     }
     let body = if request.path == "/v1/messages" {
         serde_json::json!({

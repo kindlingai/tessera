@@ -90,10 +90,11 @@ fn near_smem(k: &FastMmNear) -> usize {
     if k.tile64 { SMEM_64 } else { SMEM_128 }
 }
 
+/// Row tiles across, column tiles down.
 fn near_shape(k: &FastMmNear) -> Shape {
     let tile = if k.tile64 { 64 } else { 128 };
     Shape::grid(
-        (k.dims[1].div_ceil(tile), k.dims[0].div_ceil(tile)),
+        (k.dims[0].div_ceil(tile), k.dims[1].div_ceil(tile)),
         THREADS,
     )
 }
@@ -238,13 +239,20 @@ fn near_site(tree: &Tree, mat: T) -> Option<NearSite> {
     if (!w_f16 && y_fmt == 2) || (w_f16 && y_fmt == 1) {
         return None;
     }
-    if (!w_f16 && m < 2) || m > MAX_MN || n > MAX_MN || k > MAX_K {
+    // Tile counts at the 64 tile must fit 32 bits.
+    if (!w_f16 && m < 2)
+        || m > MAX_MN
+        || n > MAX_MN
+        || m.div_ceil(64) * n.div_ceil(64) > u32::MAX as usize
+        || k > MAX_K
+    {
         return None;
     }
     let near: Near = tree.site(x)?;
     let x_fmt = fmt_code(tree.node(near.src).form.name())?;
     let x_ok = matches!((w_f16, x_fmt), (true, 0 | 2) | (false, 0 | 1));
-    let ok_dims = [near.pixels, near.in_pixels, near.cin, near.taps]
+    let ids = near.pixels * near.taps;
+    let ok_dims = [near.pixels, near.in_pixels, near.cin, near.taps, ids]
         .into_iter()
         .all(|v| v > 0 && u32::try_from(v).is_ok());
     if !ok_dims

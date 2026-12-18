@@ -6,7 +6,8 @@ use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::Launch;
 use tessera_run::{Error, Run, Sum, TapStageOp, TapStageOut};
 
-pub(crate) fn is_alloc_oom(err: &dyn std::fmt::Display) -> bool {
+/// Whether `err` reports a failed allocation, on any backend.
+pub fn is_alloc_oom(err: &dyn std::fmt::Display) -> bool {
     tessera_gpukit::is_oom_message(&err.to_string())
 }
 

@@ -879,8 +879,5 @@ pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     let (out, events) = mpsc::channel();
     let guard = CancelGuard(started.cancel.clone());
     std::thread::spawn(move || started.forward(&out));
-    Response {
-        status: 200,
-        body: Body::Events(Events::guarded(events, guard)),
-    }
+    Response::new(200, Body::Events(Events::guarded(events, guard)))
 }

@@ -235,6 +235,10 @@ pub fn env_vars() -> Vec<String> {
         "HF_HOME",
         "HF_HUB_CACHE",
         "HF_TOKEN",
+        "HIVE_TEXT_MODERATION_KEY",
+        "HIVE_VISUAL_MODERATION_KEY",
+        "MAGIC_PROMPT_API_KEY",
+        "MAGIC_PROMPT_URL_KEY",
         "MODEL_LOADER",
         "MODEL_LOADER_LOCAL_OWNER",
         "MODEL_LOADER_LOCAL_TOKEN",
@@ -635,6 +639,12 @@ pub fn voices_dir() -> PathBuf {
         Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
         _ => std::env::temp_dir().join("tessera-voices"),
     }
+}
+
+/// Optional non-empty environment secret such as an API key.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
+pub fn env_secret(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
 /// Optional check directory, honoring `TESSERA_CHECK`.

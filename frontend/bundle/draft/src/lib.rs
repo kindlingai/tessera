@@ -32,7 +32,7 @@ pub(crate) fn head_pins(
 ) -> Result<Pins, Box<dyn Error + Send + Sync>> {
     let want = match head {
         None | Some("native") => None,
-        Some(form) => Some(repack::head_repack(form)?),
+        Some(form) => Some(repack::head_repack(form, "--draft-head-dtype")?),
     };
     let out = repack::pins(graph, offer, layers, rules, |path, dims| {
         if repack::is_head(path) && head.is_some() {

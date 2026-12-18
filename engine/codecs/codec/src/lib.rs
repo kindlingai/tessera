@@ -3,11 +3,13 @@
 pub mod audio;
 #[cfg(test)]
 mod codec_test;
+mod decode;
 mod raster;
 
+pub use decode::{decode_image, image_size, load_image};
 pub use raster::{
-    RgbImage, decode_image, parallel_chunks, resize_bicubic, resize_bilinear, resize_lanczos,
-    synthetic_rgb, workers,
+    RgbImage, parallel_chunks, resize_bicubic, resize_bilinear, resize_lanczos, synthetic_rgb,
+    workers,
 };
 use tessera_mem::Tensor;
 #[doc(hidden)]

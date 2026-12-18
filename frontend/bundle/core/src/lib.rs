@@ -2,6 +2,7 @@
 
 pub mod arch;
 pub mod family;
+pub mod hooks;
 pub mod names;
 #[cfg(test)]
 mod names_test;
@@ -26,6 +27,7 @@ use stream::RawData;
 pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
+use hooks::hooked;
 use names::Rule;
 use serde::Deserialize;
 use std::error::Error;
@@ -755,7 +757,7 @@ pub fn offer(
     dir: &Path,
     manifest: Option<&str>,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
-    Ok(tessera_checkpoint::open(dir, manifest)?)
+    hooked(dir, tessera_checkpoint::open(dir, manifest)?)
 }
 
 /// As `offer`, honoring `overrides.target_vocab()` and `overrides.dense_overlay()`.
@@ -765,10 +767,11 @@ pub fn offer_for(
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
     let base = tessera_exlr8::open_with_vocab(dir, manifest, overrides.target_vocab())?;
-    match overrides.dense_overlay() {
-        Some(overlay) => Ok(tessera_exlr8::overlay_dense(base, overlay, manifest)?),
-        None => Ok(base),
-    }
+    let offer = match overrides.dense_overlay() {
+        Some(overlay) => tessera_exlr8::overlay_dense(base, overlay, manifest)?,
+        None => base,
+    };
+    hooked(dir, offer)
 }
 
 /// Reads a model directory: `slots` sequences of `context` rows.
@@ -940,7 +943,7 @@ fn generation_stops(dir: &Path, overrides: &Overrides) -> Result<Vec<u32>, Failu
 }
 
 /// The graph and weights with `dir`'s tokenizer, template, stops.
-fn dressed(
+pub fn dressed(
     dir: &Path,
     (graph, weights, pins): arch::Built,
     config: Option<String>,

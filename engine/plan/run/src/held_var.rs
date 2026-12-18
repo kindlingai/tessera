@@ -272,6 +272,40 @@ impl Held {
         total
     }
 
+    /// Bytes once `plans` bind in turn, then most old scratch.
+    pub fn bind_bytes(&self, plans: &[&Plan]) -> [u64; 2] {
+        let mut slots: HashMap<(u32, bool), Vec<usize>> = HashMap::new();
+        for (&key, held) in &self.scratch {
+            slots.insert(key, held.iter().map(|&at| self.all[at].bytes()).collect());
+        }
+        let (mut fixed, mut most) = (0u64, 0);
+        for plan in plans {
+            let split = self.split_var_weights(plan, false);
+            let plan = self.reuse_weights(&split, |_, _| None);
+            let (mut grown, mut freed) = (0, 0);
+            for (key, idx, bytes) in crate::held::scratch_needs(&plan) {
+                let held = self.scratch_held(key, idx).unwrap_or(0);
+                if held < bytes {
+                    grown += crate::held::scratch_size(bytes) - held;
+                }
+                let slot = slots.entry(key).or_default();
+                if slot.len() <= idx {
+                    slot.resize(idx + 1, 0);
+                }
+                if slot[idx] < bytes {
+                    freed += slot[idx];
+                    slot[idx] = crate::held::scratch_size(bytes);
+                }
+            }
+            // `plan_bytes` less every scratch slot: weights and kept rows.
+            let bytes = self.plan_bytes(&plan, |_, _| None);
+            fixed = fixed.max(bytes.saturating_sub(self.scratch_bytes() + grown as u64));
+            most = most.max(freed);
+        }
+        let scratch: usize = slots.values().flatten().sum();
+        [fixed + scratch as u64, most as u64]
+    }
+
     /// Total bytes currently held by scratch buffers.
     pub fn scratch_bytes(&self) -> u64 {
         self.scratch
@@ -383,6 +417,7 @@ impl Held {
             return Ok(false);
         }
         self.all[at].backing_mut().upload(0, bytes)?;
+        self.filling.remove(&at);
         self.note_var(weight, slot, need);
         Ok(true)
     }
@@ -408,6 +443,7 @@ impl Held {
         buf.backing_mut().upload(0, bytes)?;
         let at = self.note_var(weight, slot, buf.bytes());
         let old = std::mem::replace(&mut self.all[at], buf);
+        self.filling.remove(&at);
         self.generation = self.generation.wrapping_add(1);
         Ok(old)
     }
@@ -437,6 +473,7 @@ impl Held {
         }
         for at in inplace {
             self.all[at].backing_mut().upload(0, bytes)?;
+            self.filling.remove(&at);
             self.kept_spans.insert((at, 0), need);
             self.var_weights.insert((weight, None, slot_bytes), need);
         }
@@ -444,6 +481,7 @@ impl Held {
         for (at, buf) in ready {
             let len = buf.bytes();
             retired.push(std::mem::replace(&mut self.all[at], buf));
+            self.filling.remove(&at);
             self.kept_spans.insert((at, 0), len);
             self.var_weights.insert((weight, None, slot_bytes), len);
             self.generation = self.generation.wrapping_add(1);

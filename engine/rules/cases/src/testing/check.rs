@@ -300,7 +300,8 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
         let form = pins.form(&w.path);
         // Codes that cannot pack floats are drawn as bytes.
         let raw = match form.packs() {
-            true => form.pack(floats(&t)?),
+            // Some forms store rows and columns: pack by shape.
+            true => form.pack_shape(&t.shape, floats(&t)?),
             false => form.draw(&t.shape, &mut || noise.word()).ok_or_else(|| {
                 format!(
                     "form {} cannot pack floats or draw {:?}",

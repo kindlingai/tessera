@@ -4,7 +4,7 @@ use crate::KernelRef;
 use crate::Knobs;
 use crate::kernels::Map;
 use crate::module::Target;
-use crate::select::{Home, Selected, Val};
+use crate::select::{Home, Selected, Val, Value};
 use crate::{KeptInfo, Loaded, Output, Plan, Share, Slot, Step, pack_shape};
 use std::collections::{BTreeMap, HashMap};
 use tessera_graph::DType;
@@ -577,8 +577,33 @@ impl Buffers<'_> {
         self.plan.layer_live.push((step_idx, merged));
     }
 
+    /// The dying first input's slot, if `op` may write there.
+    fn in_place(&self, i: usize, reads: &[Slot], dying: &[bool]) -> Option<Slot> {
+        let op = &self.s.ops[i];
+        if !op.kernel.in_place() || !*dying.first()? {
+            return None;
+        }
+        let (from, to) = (op.reads[0], op.write);
+        let (a, b) = (self.s.values[from.0 as usize], self.s.values[to.0 as usize]);
+        let plain = |v: &Value| v.home == Home::Temp && v.bytes.is_none();
+        let fits = a.zone == b.zone
+            && a.form.name() == b.form.name()
+            && a.form.bytes(a.len) == b.form.bytes(b.len);
+        let alone = !op.reads[1..].iter().any(|&r| self.s.base_val(r) == from)
+            && !self.deferred.iter().any(|d| d.contains(&from));
+        let fresh = self.slots[to.0 as usize].is_none() && self.s.base_val(to) == to;
+        let ok = plain(&a) && plain(&b) && fits && alone && fresh && self.s.base_val(from) == from;
+        ok.then(|| b.slot(reads[0].buffer, reads[0].offset))
+    }
+
     /// True when `op` cannot share the active wave.
-    fn breaks_wave(&self, at: usize, i: usize, reads: &[Slot], dying: &[bool]) -> bool {
+    fn breaks_wave(
+        &self,
+        at: usize,
+        i: usize,
+        (reads, dying): (&[Slot], &[bool]),
+        overwrites: bool,
+    ) -> bool {
         if !self.waves || self.plan.steps.len() <= self.wave_start {
             return false;
         }
@@ -603,7 +628,7 @@ impl Buffers<'_> {
             return true;
         }
         // Overwriting a slot read in this wave creates WAR.
-        if op.kernel.overwrites() && dying[0] && read(reads[0]) {
+        if overwrites && dying[0] && read(reads[0]) {
             return true;
         }
         // Pre-assigned kept writes must serialize against overlapping wave steps.
@@ -621,11 +646,18 @@ impl Buffers<'_> {
             .iter()
             .map(|v| self.last[self.s.base_val(*v).0 as usize] == at)
             .collect();
-        if self.breaks_wave(at, i, &reads, &dying) {
+        let in_place = self.in_place(i, &reads, &dying);
+        let overwrites = op.kernel.overwrites() || in_place.is_some();
+        if self.breaks_wave(at, i, (&reads, &dying), overwrites) {
             self.flush_wave();
         }
         let mut kept = None;
-        let write = if op.kernel.overwrites() {
+        let write = if let Some(slot) = in_place {
+            // The output lies where its dying input was.
+            kept = Some(self.s.base_val(op.reads[0]));
+            self.slots[op.write.0 as usize] = Some(slot);
+            slot
+        } else if op.kernel.overwrites() {
             let first = self.s.base_val(op.reads[0]);
             if dying[0] {
                 // Nothing else reads it, so rotate where it lies.

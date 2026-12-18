@@ -8,7 +8,7 @@ use tessera_bundle::sprite::{denoiser, text_tower};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Model, Recipe, Settings, Tensor};
 use tessera_tasks::Error;
-use tessera_tasks::api::{GenerateImage, Image, Sizes};
+use tessera_tasks::api::{GenerateImage, Image, Refused, Sizes};
 use tessera_tasks::worker::{Words, Worker};
 use tessera_tokenize::hf::Hf;
 
@@ -251,9 +251,11 @@ impl GenerateImage for Painting<Painter> {
         &self,
         prompt: &str,
         n: usize,
-        seed: u32,
+        seed: u64,
         [width, _]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
+        let wide = |_| Refused("this model takes seeds up to 4294967295".into(), "seed");
+        let seed = u32::try_from(seed).map_err(wide)?;
         let prompt = prompt.to_string();
         self.0.run(move |p| {
             let options = Options {

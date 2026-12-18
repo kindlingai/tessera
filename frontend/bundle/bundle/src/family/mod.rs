@@ -54,6 +54,9 @@ pub mod clef_head;
 pub mod encoder;
 pub mod flux2;
 pub mod flux3;
+pub mod ideogram46;
+#[cfg(test)]
+mod ideogram46_test;
 pub mod minimax_h3;
 pub mod minimax_h3_audio;
 pub mod minimax_h3_vae;
@@ -65,7 +68,7 @@ pub mod nemotron_asr_stream;
 pub mod nemotron_diar;
 pub mod nemotron_parse;
 pub mod qwen3_tts_codec;
-pub(crate) mod qwen3_vl;
+pub mod qwen3_vl;
 pub mod qwen_image;
 pub mod qwen_image_vae;
 pub mod silero_vad;

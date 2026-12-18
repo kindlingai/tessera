@@ -42,6 +42,14 @@ impl Refusal {
             "code": self.status,
         }})
     }
+
+    /// The answer on `path`: OpenAI's error words on image routes.
+    pub(crate) fn on(self, path: &str) -> Response {
+        if !path.starts_with(crate::IMAGES) {
+            return self.into();
+        }
+        crate::http::openai_error(self.status, self.message, self.param.as_deref(), None)
+    }
 }
 
 impl From<Refusal> for Response {
@@ -163,7 +171,8 @@ pub(crate) fn check_bag(model: &Model, top: &Bag, nested: Vec<String>) -> Result
         (None, _) => Ok(()),
         (Some(first), true) => Err(bad(format!("`{first}` is not supported"), first)),
         (Some(_), false) => {
-            eprintln!("tessera-serve: ignored fields: {}", unknown.join(", "));
+            let names = crate::http::log_names(unknown.iter().map(String::as_str));
+            eprintln!("tessera-serve: ignored fields: {names}");
             Ok(())
         }
     }
@@ -715,24 +724,6 @@ macro_rules! single {
             }
         }
     };
-}
-
-/// The `/v1/images/generations` body. `seed` is ours.
-#[derive(Deserialize)]
-pub(crate) struct Images {
-    pub(crate) prompt: String,
-    pub(crate) n: Option<usize>,
-    pub(crate) size: Option<String>,
-    pub(crate) response_format: Option<String>,
-    pub(crate) seed: Option<u32>,
-    #[serde(flatten)]
-    extra: Bag,
-}
-
-impl Bagged for Images {
-    fn bags(&self) -> (&Bag, Vec<String>) {
-        (&self.extra, Vec::new())
-    }
 }
 
 single!(Detokenize, tokens: Vec<u32>);

@@ -683,7 +683,7 @@ fn model_honors_reads() {
 
 #[test]
 fn codecs_registered() {
-    for k in "ds41 glm53 hy4 inkling2 nemotron_parse qwen35".split_whitespace() {
+    for k in "ds41 glm53 hy4 inkling2 nemotron_parse qwen35 qwen3_vl".split_whitespace() {
         assert!(tessera_engine::codec::find(k).is_some(), "{k}");
     }
     for codec in tessera_engine::codec::CODECS.iter() {

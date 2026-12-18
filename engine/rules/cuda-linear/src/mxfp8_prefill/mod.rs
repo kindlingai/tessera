@@ -13,7 +13,7 @@ use tessera_device::epilogue::{
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
-use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
+use tessera_linear::io::{epi_accepts, mxfp8_weight, push_epi_reads, rs_def, x_accepts};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -68,7 +68,7 @@ fn pick_sk(m: usize, n: usize, k: usize, min_groups: usize, target: usize) -> us
     pick_split_k(base, min_groups, target, k / 128, 4, 8, m, n)
 }
 
-pub(crate) fn mm_prefill_launches(
+pub fn mm_prefill_launches(
     step: &Step,
     shape: Shape,
     m: usize,
@@ -175,7 +175,7 @@ fn split_red_load(r: &CudaSplitReduce, _: usize) -> Option<Load> {
     })
 }
 
-pub fn split_red_draft(
+pub(crate) fn split_red_draft(
     mxfp8: bool,
     m: usize,
     n: usize,
@@ -213,7 +213,7 @@ const MIN_GROUPS_256: usize = 48;
 const MIN_GROUPS_128: usize = 48;
 const TARGET_SK_GROUPS: usize = 96;
 
-pub(crate) const fn is_k32(k: usize) -> bool {
+pub const fn is_k32(k: usize) -> bool {
     !k.is_multiple_of(256)
 }
 
@@ -287,7 +287,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
     }
 }
 
-pub(crate) fn pre_len(m: usize, k: usize) -> usize {
+pub fn pre_len(m: usize, k: usize) -> usize {
     m.div_ceil(128) * (k.div_ceil(128) * 128) * 33
 }
 
@@ -345,6 +345,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
     slice_rows = Some((tessera_lower::KernelRef::new(Self { m: rows, evict: if rows <= 512 { self.evict.or(Some(0)) } else { self.evict }, ..*self }), vec![pre_len(rows, self.k)])),
     unproven,
+    pdl,
 )]
 struct CudaMxfp8Prep {
     m: usize,
@@ -397,7 +398,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     emits = x_accepts(self.y_bf16, form),
     needs = Needs { mxfp8_tile: true, dynamic_shared: if self.big { smem_256(self.k) } else { 0 }, ..needs(Backend::Cuda, if self.big { 0 } else { smem_128(self.k) }, if self.big { 512 } else { 256 }) },
     order = Order::PerConfig,
-    source = mm128_source(mm_entry(self), self.k, self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
+    source = mm128_source(mm_entry(self), self.k, self.form, [self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16], self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
     launches = mm_prefill_launches(step, self.shape().expect("a grid"), self.m, self.n, self.k, self.ks, self.mode),
     shape = Shape::grid((self.n.div_ceil(128) * self.ks, self.m.div_ceil(if self.big { 256 } else { 128 })), if self.big { 512 } else { 256 }),
     load = mm_load,
@@ -427,9 +428,8 @@ pub struct CudaMxfp8Mm {
 pub(crate) fn mm128_source(
     entry: &'static str,
     k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
+    form: &dyn Stored,
+    [x_bf16, y_bf16, o_bf16]: [bool; 3],
     min_blocks: Option<u32>,
     evict: Option<u32>,
 ) -> Source {
@@ -437,6 +437,7 @@ pub(crate) fn mm128_source(
         min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize)),
         is_k32(k).then_some(("CMX_K32", 1)),
         evict.map(|v| ("CMX_EVICT", v as usize)),
+        rs_def(form),
     ];
     mxfp8_prefill_source_with(
         entry,
@@ -457,7 +458,7 @@ fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
     }
 }
 
-pub(crate) fn prefill_base_load(
+pub fn prefill_base_load(
     groups: usize,
     group: usize,
     reads: Vec<f64>,
@@ -529,7 +530,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "mxfp8" || b.n < if big { 256 } else { 16 } {
+    if b.x_mx8 || !mxfp8_weight(b.form) || b.n < if big { 256 } else { 16 } {
         return None;
     }
     let tune = PrefillTune::at(
@@ -570,7 +571,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
                 .node(u)
                 .args
                 .get(1)
-                .is_some_and(|&w| tree.node(w).form.name() == "mxfp8")
+                .is_some_and(|&w| mxfp8_weight(tree.node(w).form))
     });
     let inline_x =
         !big && !is_k32(b.k) && b.k >= 512 && b.n <= tune.inline_max_n() && !has_siblings;
@@ -724,6 +725,95 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         });
     }
     Some(direct_draft(tree, &s, &epi, false))
+}
+
+/// The weight read of an MXFP8 prefill matmul.
+pub struct MmWeight {
+    pub read: Read,
+    pub f32: bool,
+    pub form: &'static dyn Stored,
+}
+
+/// Split-K count of a 128-row MXFP8 prefill matmul.
+pub fn split_k(b: &MatmulBase, knobs: &PrefillKnobs) -> usize {
+    let base = b.m.div_ceil(128) * b.n.div_ceil(128);
+    pick_split_k(
+        base,
+        knobs.min_groups_128,
+        knobs.target_sk_groups,
+        b.k / 128,
+        4,
+        8,
+        b.m,
+        b.n,
+    )
+}
+
+/// Pushes the matmul of the last draft's tiles.
+pub fn push_prefill_mm(
+    drafts: &mut Vec<Draft>,
+    b: &MatmulBase,
+    epi: &Epi,
+    [ks, min_rows]: [usize; 2],
+    big: bool,
+    knobs: &PrefillKnobs,
+    w: MmWeight,
+) {
+    let x = drafts.len() - 1;
+    let strip = [min_rows.max(256), (b.k / 512).min(8).max(ks)];
+    let fused = if ks == 1 { *epi } else { Epi::default() };
+    let kernel = CudaMxfp8Mm {
+        big,
+        m: b.m,
+        n: b.n,
+        k: b.k,
+        ks,
+        strip,
+        mode: fused.mode,
+        y_bf16: fused.y_bf16,
+        o_bf16: fused.o_bf16,
+        w_f32: w.f32,
+        inline_x: false,
+        x_bf16: false,
+        evict: None,
+        form: w.form,
+        min_blocks: (!big).then_some(knobs.mm_blk).flatten(),
+    };
+    drafts.push(Draft::new(
+        kernel,
+        mm_reads(x, w.read, &fused),
+        ks * b.m * b.n,
+    ));
+    if ks > 1 {
+        let red = split_red_draft(true, b.m, b.n, [ks, strip[1]], epi, x + 1, knobs.red_blk);
+        drafts.push(red);
+    }
+}
+
+/// Tile draft `x`, the weight, then the epilogue operands.
+pub fn mm_reads(x: usize, w: Read, epi: &Epi) -> impl Iterator<Item = Read> {
+    [Read::Draft(x), w]
+        .into_iter()
+        .chain(epi.other.map(Read::Node))
+        .chain(epi.bias2.map(Read::Node))
+}
+
+/// Matmul drafts after `drafts` when `b` fills the tiles.
+pub fn staged_mm(
+    mut drafts: Vec<Draft>,
+    b: &MatmulBase,
+    epi: &Epi,
+    (big, min_rows): (bool, usize),
+    knobs: &PrefillKnobs,
+    w: MmWeight,
+) -> Option<Vec<Draft>> {
+    if b.m < min_rows || (big && b.m.div_ceil(256) * b.n.div_ceil(128) < knobs.min_groups_128) {
+        return None;
+    }
+    let ks = if big { 1 } else { split_k(b, knobs) };
+    check_bounds(b.m, b.n, b.k, ks)?;
+    push_prefill_mm(&mut drafts, b, epi, [ks, min_rows], big, knobs, w);
+    Some(drafts)
 }
 
 cuda_rule!("cuda_mm_mxfp8_256x128", propose_256);

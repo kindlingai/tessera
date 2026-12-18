@@ -13,7 +13,7 @@ use detect::MockDetect;
 use embed::MockEmbed;
 pub use generator::MockGenerator;
 pub use generator::{done, token};
-use image::MockImage;
+pub(crate) use image::MockImage;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
@@ -51,7 +51,7 @@ fn model(generator: &Arc<MockGenerator>, strict: bool, response: Option<Response
     m.info.context = 16;
     m.detect = Some(Arc::new(MockDetect));
     m.embed = Some(Arc::new(MockEmbed));
-    m.image = Some(Arc::new(MockImage));
+    m.image = Some(Arc::new(MockImage(None)));
     m.score = Some(generator.clone());
     m.strict = strict;
     m

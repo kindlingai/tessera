@@ -1,6 +1,5 @@
-//! Image decoding, resampling and parallel chunk helpers.
+//! Image resampling and parallel chunk helpers.
 
-use crate::Error;
 use std::borrow::Cow;
 use std::sync::Mutex;
 
@@ -45,22 +44,6 @@ pub fn parallel_chunks<T: Send>(
             });
         }
     });
-}
-
-/// Decodes PNG, JPEG, WebP, or GIF bytes into packed RGB.
-pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, Error> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("failed to decode image: {e}"))?
-        .into_rgb8();
-    let (width, height) = (img.width() as usize, img.height() as usize);
-    if width == 0 || height == 0 {
-        return Err("image has zero dimension".into());
-    }
-    Ok(RgbImage {
-        width,
-        height,
-        pixels: img.into_raw(),
-    })
 }
 
 /// Deterministic synthetic RGB image for benchmarks and tests.

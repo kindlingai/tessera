@@ -1,5 +1,6 @@
 use crate::source::{
-    Origin, Source, kindling_arch, kindling_bytes, peers_count, router_origin, split,
+    Origin, Source, Stop, kindling_arch, kindling_bytes, needs_adapter, peers_count, router_origin,
+    split,
 };
 use tessera_engine::progress::Progress;
 
@@ -50,6 +51,8 @@ fn options_carry_rules() {
     assert_eq!(names, ["glm53_moe"]);
     assert_eq!(lower.favor.as_deref(), Some("glm53_moe"));
     assert!(options.module.is_some());
+    let bad = source.options(&words(&["--steps", "off"])).err();
+    assert!(matches!(bad, Some(Stop::Failed(m)) if m.contains("--steps")));
 }
 
 /// The built-in recipe reads, with its weights and a manifest.
@@ -83,15 +86,8 @@ fn pairs_model_override() {
     assert_eq!(options.model, std::path::Path::new("local/weights"));
     assert_eq!(options.lower.unwrap().favor.as_deref(), Some("glm53_moe"));
     assert!(options.module.is_some());
-    assert!(
-        split(&words(&[
-            "--recipe",
-            "gemma-4-e4b",
-            "--recipe",
-            "qwen3-0.6b"
-        ]))
-        .is_err()
-    );
+    let repeated = words(&["--recipe", "gemma-4-e4b", "--recipe", "qwen3-0.6b"]);
+    assert!(split(&repeated).is_err());
     assert!(split(&words(&["--model", "a", "--model", "b"])).is_err());
 }
 
@@ -128,6 +124,19 @@ fn parses_router_origin() {
     (specs.free, specs.host) = (Some(20 << 30), [128 << 30, 100 << 30]);
     assert_eq!(kindling_bytes("m:host", &specs), 100 << 30);
     assert_eq!(kindling_bytes("m:cuda", &specs), 20 << 30);
+}
+
+#[test]
+fn magic_weight_flags() {
+    let args = words(&["--recipe", "ideogram-4.6-dev", "--model", "local"]);
+    let source = Source::open(split(&args).unwrap().0, Progress::default()).unwrap();
+    let local = |args: &[&str]| needs_adapter(&source.options(&words(args)).unwrap());
+    assert!(local(&[]) && !local(&["--magic-prompt", "off"]));
+    assert!(!local(&["--magic-prompt-url", "http://localhost/v1"]));
+    let cap = words(&["--image-upload-mib", "8"]);
+    let also = [words(&["--also"]), args, cap].concat();
+    let probe = source.serve_probe(&also).unwrap();
+    assert_eq!(probe.also[0].given("--image-upload-mib"), Some("8"));
 }
 
 #[test]

@@ -428,6 +428,11 @@ fn kernel_files_agree() {
     // Kernel texts go in backend crates.
     let family = ["kernels", "linear", "attention"];
     assert_eq!(tessera_lower::module::orphans(&rules, &family), none);
+    // Bodies built below sm_120 trap, so a wrong pick fails.
+    for krate in ["cuda-dit", "cuda-nvfp4", "cuda-sage"] {
+        let silent = tessera_codegen::guards::silent_entries_in(&rules.join(krate));
+        assert_eq!(silent, none, "{krate}");
+    }
 }
 
 fn make_job(target: &str, text: &str) -> CompileJob {

@@ -1,6 +1,7 @@
 use super::{
     CheckConfig, Collected, PtxStats, TempDir, check_source, compile_groups, eval_entry,
-    find_ptxas, parse_ptxas, parse_release, ptx_entries, sm_target, verify,
+    find_ptxas, parse_ptxas, parse_release, pool_error, pooled_entries, ptx_entries, sm_target,
+    verify,
 };
 use std::collections::HashMap;
 
@@ -214,4 +215,10 @@ extern \"C\" __global__ void beta(float* y) { y[0] = 2.0f; }
         "{err}"
     );
     assert!(!report.ok());
+}
+
+#[test]
+fn setmaxnreg_pool() {
+    assert!(pool_error("k", 384, 168).is_none() && pool_error("k", 384, 160).is_some());
+    assert_eq!(pooled_entries(".entry a(\nsetmaxnreg\n.entry b("), ["a"]);
 }

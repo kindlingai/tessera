@@ -194,16 +194,16 @@ fn serve(behavior: Behavior, reply_at: usize) -> (String, Arc<AtomicUsize>) {
             }
             let headers = accept(req, &["realtime"]).unwrap();
             let counter = counter.clone();
-            Response {
-                status: 101,
-                body: Body::Upgrade {
+            Response::new(
+                101,
+                Body::Upgrade {
                     headers,
                     run: Box::new(move |stream, buf| {
                         let ws = WebSocket::server(stream, buf, 1 << 20).unwrap();
                         converse(ws, behavior, lookahead, reply_at, &counter);
                     }),
                 },
-            }
+            )
         })
     });
     (addr, heard)

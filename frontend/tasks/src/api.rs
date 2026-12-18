@@ -513,44 +513,11 @@ pub fn fresh() -> u32 {
     since.map_or(0, |d| d.subsec_nanos())
 }
 
-/// Prompts to pictures. Calls can block.
-pub trait GenerateImage: Send + Sync {
-    fn sizes(&self) -> Sizes;
-    /// `n` pictures of `[width, height]` pixels, from `seed`.
-    fn generate(
-        &self,
-        prompt: &str,
-        n: usize,
-        seed: u32,
-        size: [usize; 2],
-    ) -> Result<Vec<Image>, Error>;
-}
+mod images;
+pub use images::{GenerateImage, ImageRequest, Painted, ReservedImages, Shown, Started};
 
-/// A clip request.
-#[derive(Clone)]
-pub struct VideoRequest {
-    pub prompt: String,
-    pub seed: u32,
-    /// Seconds to make, else the model's own length.
-    pub seconds: Option<f64>,
-    /// Width and height of the picture's shape.
-    pub aspect: Option<[f64; 2]>,
-    /// Denoising steps, else the model's own.
-    pub steps: Option<usize>,
-}
-
-/// A clip: frames at `fps`, samples at `rate`.
-pub struct Video {
-    pub frames: Vec<Image>,
-    pub fps: u32,
-    pub audio: Vec<Vec<f32>>,
-    pub rate: u32,
-}
-
-/// Prompts to clips with sound. Calls can block.
-pub trait GenerateVideo: Send + Sync {
-    fn generate(&self, request: &VideoRequest) -> Result<Video, Error>;
-}
+mod video;
+pub use video::{GenerateVideo, Video, VideoRequest};
 
 mod audio;
 pub use audio::{

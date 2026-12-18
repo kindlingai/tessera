@@ -2,11 +2,24 @@
 
 use crate::Error;
 use crate::api::Tokens;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use tessera_engine::metrics::{QueuedGuard, enter_request};
 use tessera_tokenize::hf::Hf;
 
 type Work<T> = Box<dyn FnOnce(&mut T) + Send>;
+
+/// A lost worker channel, distinct from a failed request.
+#[derive(Debug)]
+pub struct Stopped(pub &'static str);
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// `f`, run in this thread's check and sizing scopes.
 pub(crate) fn scoped<R>(f: impl FnOnce() -> R + Send) -> impl FnOnce() -> R + Send {
@@ -38,6 +51,7 @@ pub(crate) fn spawn_ready<S, M: Send + 'static, E: Into<Error> + Send + 'static>
 /// Runs calls on `T` one at a time.
 pub struct Worker<T> {
     work: Mutex<mpsc::Sender<Work<T>>>,
+    stopped: AtomicBool,
 }
 
 impl<T: 'static> Worker<T> {
@@ -50,7 +64,18 @@ impl<T: 'static> Worker<T> {
         })?;
         Ok(Self {
             work: Mutex::new(work),
+            stopped: AtomicBool::new(false),
         })
+    }
+
+    /// False after a lost request or reply channel.
+    pub fn alive(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    fn stopped(&self) -> Stopped {
+        self.stopped.store(true, Ordering::Release);
+        Stopped("the model worker stopped")
     }
 
     /// Runs `f` on the thread and waits for it.
@@ -58,11 +83,55 @@ impl<T: 'static> Worker<T> {
         &self,
         f: impl FnOnce(&mut T) -> R + Send + 'static,
     ) -> Result<R, Error> {
+        let (task, response) = Self::task(f);
+        self.send(task)?;
+        Ok(response.recv().map_err(|_| self.stopped())?)
+    }
+
+    /// Waits for the worker before handing over the input.
+    pub fn run_while<R: Send + 'static>(
+        &self,
+        check: impl Fn() -> Result<(), Error>,
+        f: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> Result<R, Error> {
+        check()?;
+        let (invite, receive) = mpsc::sync_channel(0);
+        let queued = QueuedGuard::enter();
+        self.send(Box::new(move |model| {
+            drop(queued);
+            let (send, input) = mpsc::channel::<Work<T>>();
+            if invite.send(send).is_ok()
+                && let Ok(work) = input.recv()
+            {
+                work(model);
+            }
+        }))?;
+        let poll = std::time::Duration::from_millis(50);
+        let send = loop {
+            match receive.recv_timeout(poll) {
+                Ok(send) => break send,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.stopped().into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => check()?,
+            }
+        };
+        check()?;
+        let (task, response) = Self::task(f);
+        send.send(task).map_err(|_| self.stopped())?;
+        Ok(response.recv().map_err(|_| self.stopped())?)
+    }
+
+    fn send(&self, task: Work<T>) -> Result<(), Error> {
+        let worker = self.work.lock().map_err(|_| self.stopped())?;
+        Ok(worker.send(task).map_err(|_| self.stopped())?)
+    }
+
+    fn task<R: Send + 'static>(
+        f: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> (Work<T>, mpsc::Receiver<R>) {
         let (answer, answered) = mpsc::channel();
         let scope = tessera_engine::check::current_scope();
-        let work = self.work.lock().map_err(|_| "the model stopped")?;
         let queued = QueuedGuard::enter();
-        work.send(Box::new(move |m| {
+        let task: Work<T> = Box::new(move |m| {
             drop(queued);
             let _running = enter_request(0, true);
             let out = match scope {
@@ -71,10 +140,8 @@ impl<T: 'static> Worker<T> {
             };
             drop(_running);
             drop(answer.send(out));
-        }))
-        .map_err(|_| "the model stopped")?;
-        drop(work);
-        Ok(answered.recv().map_err(|_| "the model stopped")?)
+        });
+        (task, answered)
     }
 }
 

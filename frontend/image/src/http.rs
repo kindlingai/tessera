@@ -1,0 +1,741 @@
+//! HTTP helpers for `/v1/images/generations` (rectangular) and `/v1/images/edits`.
+
+use crate::fields::{
+    Prompts, Unread, file_format, reply, seed, seed_text, sized, streamed, unread, wrong_level,
+    wrong_partials,
+};
+use crate::ideogram::pipeline::Ideogram46Worker;
+use crate::ideogram::request::prompts;
+use crate::ideogram::safety::Moderated;
+use crate::ideogram::schedule::MAX_IMAGE_PIXELS;
+use crate::ideogram::{Extras, MaskMode, Revision};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::time::Duration;
+use tessera_http::form::multipart_parts;
+use tessera_http::{Request, Response, base64, openai_error};
+use tessera_overlay::adapters::{Choice, Command, Policy};
+use tessera_tasks::Error;
+use tessera_tasks::api::{self, GenerateImage, ImageRequest, Painted, Sizes};
+use tessera_tasks::png::{self, Format};
+use tessera_tasks::vision::decode_uri;
+
+/// The largest PNG of `pixels` at `channels`: stored deflate blocks.
+const fn png_bound(pixels: usize, channels: usize) -> usize {
+    let side = pixels.isqrt();
+    // One filter byte a row.
+    let raw = side * (1 + side * channels);
+    // 5 bytes per stored block of 65,535, zlib header, checksum.
+    let zlib = raw + raw.div_ceil(65_535) * 5 + 6;
+    // Per-8 KiB IDAT overhead, as libpng, plus header chunks.
+    zlib + zlib.div_ceil(8192) * 12 + 45
+}
+
+/// Images one request makes: OpenAI's most for `n`.
+pub const MOST_IMAGES: usize = 10;
+
+/// Default upload bytes: a 4096^2 RGBA image and mask, base64.
+const EDIT_BODY: usize = 2 * png_bound(MAX_IMAGE_PIXELS, 4).div_ceil(3) * 4
+    // The other fields, as any other body.
+    + tessera_http::MAX_BODY;
+
+/// The routes that take upload bytes: images to edit.
+pub const UPLOADS: &[&str] = &["/v1/images/edits"];
+
+/// Upload bytes for `--image-upload-mib`, else `EDIT_BODY`.
+pub fn upload_bytes(mib: Option<&str>) -> Result<usize, String> {
+    let Some(mib) = mib else {
+        return Ok(EDIT_BODY);
+    };
+    let bytes = (mib.parse::<usize>().ok()).and_then(|m| m.checked_mul(1 << 20));
+    bytes.ok_or_else(|| format!("--image-upload-mib {mib} is not a size in MiB"))
+}
+
+/// A refusal with its HTTP status and OpenAI error `code`.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+    /// The expected wait, sent as `Retry-After`.
+    pub retry: Option<Duration>,
+}
+
+impl Refused {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self {
+            status,
+            code,
+            message,
+            retry: None,
+        }
+    }
+
+    /// This refusal, with `wait` as `Retry-After` unless zero.
+    pub fn after(self, wait: Duration) -> Self {
+        let retry = (!wait.is_zero()).then_some(wait);
+        Self { retry, ..self }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn fail(status: u16, message: impl Into<String>, param: Option<&str>) -> Response {
+    openai_error(status, message, param, None)
+}
+
+/// The OpenAI error answer for a failed image request.
+pub fn failure(e: &Error) -> Response {
+    let message = e.to_string();
+    if e.is::<tessera_tasks::worker::Stopped>() {
+        return openai_error(503, message, None, Some("service_unavailable"));
+    }
+    if let Some(tessera_tasks::api::Refused(_, param)) = e.downcast_ref() {
+        return bad(message, param);
+    }
+    if let Some(r) = e.downcast_ref::<Refused>() {
+        let mut refused = openai_error(r.status, message, None, Some(r.code));
+        // Whole seconds, rounded up, however long.
+        let seconds = r.retry.map(|w| (w.as_secs_f64().ceil() as u64).to_string());
+        refused.headers.extend(seconds.map(|s| ("Retry-After", s)));
+        return refused;
+    }
+    if let Some(m) = e.downcast_ref::<Moderated>() {
+        let categories: Vec<&str> = m.flags.iter().map(|(c, _)| c.as_str()).collect();
+        let details = json!({"moderation_stage": m.stage, "categories": categories});
+        let error = json!({"message": message, "type": "image_generation_user_error",
+            "param": null, "code": "moderation_blocked", "moderation_details": details});
+        return Response::json(400, &json!({ "error": error }));
+    }
+    openai_error(500, message, None, None)
+}
+
+pub(crate) fn bad(message: impl Into<String>, param: &str) -> Response {
+    fail(400, message, Some(param))
+}
+
+/// Parses `"WxH"` size strings, allowing rectangular dimensions when supported.
+pub fn parse_size(
+    size: Option<&str>,
+    s: Sizes,
+    allow_none: bool,
+) -> Result<Option<(usize, usize)>, Response> {
+    let allow_rect = s.rectangular;
+    let Some(size) = size.filter(|v| *v != "auto") else {
+        return Ok((!allow_none).then_some((s.default, s.default)));
+    };
+    let wrong = || {
+        let shape = if allow_rect { "WxH" } else { "square WxH" };
+        bad(
+            format!(
+                "`size` must be {shape}, multiples of {} up to {}",
+                s.step, s.largest
+            ),
+            "size",
+        )
+    };
+    let (w, h) = size.split_once('x').ok_or_else(wrong)?;
+    let (w, h): (usize, usize) = (
+        w.parse().map_err(|_| wrong())?,
+        h.parse().map_err(|_| wrong())?,
+    );
+    if !allow_rect {
+        if w != h {
+            return Err(wrong());
+        }
+        s.square(w).map_err(|_| wrong())?;
+    } else if w == 0 || h == 0 || !w.is_multiple_of(s.step) || !h.is_multiple_of(s.step) {
+        return Err(wrong());
+    }
+    Ok(Some((w, h)))
+}
+
+fn parse_bool_field(s: &str, name: &str) -> Result<bool, Response> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(bad(format!("invalid boolean for `{name}`"), name)),
+    }
+}
+
+/// The served model name and its field policy, for edits.
+pub struct Served<'a> {
+    pub name: &'a str,
+    /// Unknown fields refuse the request. Else they warn.
+    pub strict: bool,
+    pub created: u64,
+}
+
+/// An edit body: the request, `model`, and other fields.
+type Edit = (ImageRequest, Option<String>, Map<String, Value>);
+
+/// Refuses another model's name and fields this server cannot honour.
+fn check_fields(
+    model: Option<&str>,
+    extra: Map<String, Value>,
+    served: &Served,
+) -> Result<(), Response> {
+    if let Some(model) = model.filter(|m| *m != served.name) {
+        let message = format!("The model `{model}` does not exist.");
+        let code = Some("model_not_found");
+        return Err(openai_error(404, message, Some("model"), code));
+    }
+    let mut dropped = Vec::new();
+    for (key, value) in &extra {
+        let strict = served.strict;
+        match unread(key, value) {
+            Unread::Neutral => {}
+            Unread::Refused(message) => return Err(bad(message, key)),
+            Unread::Unhonoured if strict => {
+                return Err(bad(format!("{key} is not available on this model"), key));
+            }
+            Unread::Unknown if strict => return Err(bad(format!("`{key}` is not supported"), key)),
+            Unread::Harmless | Unread::Unhonoured | Unread::Unknown => dropped.push(key.as_str()),
+        }
+    }
+    if !dropped.is_empty() {
+        let names = tessera_http::log_names(dropped);
+        eprintln!("tessera-serve: ignored fields: {names}");
+    }
+    Ok(())
+}
+
+/// The JSON `/v1/images/generations` body for rectangle painters.
+#[derive(Deserialize)]
+struct JsonGeneration {
+    prompt: Prompts,
+    n: Option<usize>,
+    size: Option<String>,
+    aspect_ratio: Option<String>,
+    seed: Option<Value>,
+    response_format: Option<String>,
+    output_format: Option<Value>,
+    output_compression: Option<Value>,
+    stream: Option<bool>,
+    partial_images: Option<Value>,
+    #[serde(flatten)]
+    knobs: Knobs,
+    #[serde(flatten)]
+    ideogram: Extras,
+    model: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+/// Handles `POST /v1/images/generations` for rectangle painters.
+pub fn generations(paint: &dyn GenerateImage, body: &[u8], served: &Served) -> Response {
+    let parsed = parse_generation(body, paint.sizes());
+    match parsed {
+        Ok(edit) => respond(paint, edit, served),
+        Err(resp) => resp,
+    }
+}
+
+fn parse_generation(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
+    let r: JsonGeneration =
+        serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
+    let n = count(r.n, r.response_format.as_deref())?;
+    let (stream, partials) = streamed(r.stream, r.partial_images.as_ref())?;
+    let mut prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?.into_iter();
+    let prompt = prompts.next().expect("a prompt list is not empty");
+    let req = ImageRequest {
+        prompt,
+        batch: prompts.map(|p| (p, Vec::new())).collect(),
+        n,
+        seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
+        format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
+            .map_err(|(e, key)| bad(e, key))?,
+        stream,
+        partials,
+        size: sized((r.size.as_deref(), r.aspect_ratio.as_deref()), sizes, false)?,
+        ..ImageRequest::default()
+    };
+    Ok((r.knobs.apply(req, r.ideogram, None)?, r.model, r.extra))
+}
+
+/// `n`, checked, and only base64 answers.
+fn count(n: Option<usize>, format: Option<&str>) -> Result<usize, Response> {
+    let n = n.unwrap_or(1);
+    if n == 0 || n > MOST_IMAGES {
+        return Err(bad(format!("`n` must be 1 to {MOST_IMAGES}"), "n"));
+    }
+    if format.is_some_and(|f| f != "b64_json") {
+        return Err(bad("`b64_json` is the supported format", "response_format"));
+    }
+    Ok(n)
+}
+
+/// Sampler fields past OpenAI's that any painter may read.
+#[derive(Deserialize)]
+struct Knobs {
+    steps: Option<usize>,
+    /// On Ideogram, norms overflow from about 1e14: frames fade grey.
+    #[serde(alias = "guidance_scale")]
+    guidance: Option<f32>,
+    negative_prompt: Option<String>,
+}
+
+impl Knobs {
+    /// `req` with these fields and `x`, with `change` for Snapback.
+    fn apply(
+        self,
+        req: ImageRequest,
+        x: Extras,
+        change: Option<&[u8]>,
+    ) -> Result<ImageRequest, Response> {
+        let guidance = self.guidance.map(f64::from);
+        let floats = [
+            ("mu", x.mu),
+            ("std", x.std),
+            ("alpha", x.alpha),
+            ("guidance", guidance),
+        ];
+        let mut infinite = floats
+            .iter()
+            .filter(|(_, v)| v.is_some_and(|v| !v.is_finite()));
+        if let Some((name, _)) = infinite.next() {
+            return Err(bad(format!("`{name}` must be a finite number"), name));
+        }
+        let extras = x.into_extras(change).map_err(|e| failure(&e))?;
+        Ok(ImageRequest {
+            steps: self.steps,
+            guidance: self.guidance,
+            negative_prompt: self.negative_prompt,
+            extras,
+            ..req
+        })
+    }
+}
+
+/// The Ideogram worker behind `paint`, if it is one.
+fn ideogram(paint: &dyn GenerateImage) -> Option<&Ideogram46Worker> {
+    paint.any()?.downcast_ref()
+}
+
+/// The Magic Prompt rewrites of `req`'s prompts, without pictures.
+pub fn expand(paint: &dyn GenerateImage, req: &ImageRequest) -> Result<Vec<Revision>, Error> {
+    let refused = || api::Refused("this model cannot expand prompts".into(), "expand_only");
+    ideogram(paint).ok_or_else(refused)?.expand(req)
+}
+
+fn respond(
+    paint: &dyn GenerateImage,
+    (mut req, model, mut extra): Edit,
+    served: &Served,
+) -> Response {
+    let only = match extra.shift_remove("expand_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => v,
+        _ => return bad("expected a boolean", "expand_only"),
+    };
+    req.opaque = extra.get("background").is_some_and(|v| v == "opaque");
+    let checked = check_fields(model.as_deref(), extra, served);
+    if let Err(resp) = checked.and_then(|()| openai_limits(&req)) {
+        return resp;
+    }
+    match (only, req.stream) {
+        (false, true) => return crate::stream::stream(paint, &req, served.created),
+        (false, false) => return answer(paint, &req, served),
+        (true, true) => return bad("expand_only answers in one JSON body", "stream"),
+        (true, false) => {}
+    }
+    let off = req.extras.get("magic_prompt") == Some(&Value::Bool(false));
+    if off || req.n != 1 {
+        return bad("expand_only requires Magic Prompt and n=1", "expand_only");
+    }
+    req.extras.insert("magic_prompt".into(), Value::Bool(true));
+    match expand(paint, &req) {
+        Ok(data) => Response::json(200, &json!({"created":served.created,"data":data})),
+        Err(e) => failure(&e),
+    }
+}
+
+/// Refuses requests for more images than OpenAI's API makes.
+fn openai_limits(req: &ImageRequest) -> Result<(), Response> {
+    let (n, count) = (req.n, prompts(req).len());
+    let made = n.saturating_mul(count);
+    if made > MOST_IMAGES {
+        let message = format!("{count} prompts at `n` {n} make {made} images, above {MOST_IMAGES}");
+        return Err(bad(message, "n"));
+    }
+    Ok(())
+}
+
+/// Paints `req`: the images JSON, or an OpenAI error.
+fn answer(paint: &dyn GenerateImage, req: &ImageRequest, served: &Served) -> Response {
+    match paint.reserved_images(req) {
+        Ok((painted, _guard)) => {
+            let mut body = reply(served.created, Vec::new(), &painted, req.format);
+            match crate::stream::usage(&painted) {
+                Ok(Value::Null) => {}
+                Ok(usage) => body["usage"] = usage,
+                Err(e) => return failure(&e),
+            }
+            let mut data = Vec::with_capacity(painted.len());
+            let peer = tessera_http::Peer::current();
+            // Each picture frees once encoded.
+            for item in painted {
+                let wanted = crate::ideogram::wanted(peer.as_ref());
+                match wanted.and_then(|()| picture(&item, req.format)) {
+                    Ok(item) => data.push(item),
+                    Err(e) => return failure(&e),
+                }
+            }
+            body["data"] = Value::Array(data);
+            Response::json(200, &body)
+        }
+        Err(e) => failure(&e),
+    }
+}
+
+/// Handles `POST /v1/images/edits` (multipart/form-data or JSON body).
+pub fn edits(paint: &dyn GenerateImage, req: &Request, served: &Served) -> Response {
+    if !paint.supports_edits() {
+        return fail(
+            404,
+            "the loaded image model does not support /v1/images/edits",
+            None,
+        );
+    }
+    let content_type = req.header("content-type").unwrap_or("");
+    let parsed = if content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        parse_multipart_edit(content_type, &req.body, paint.sizes())
+    } else {
+        parse_json_edit(&req.body, paint.sizes())
+    };
+    match parsed {
+        Ok(edit) => respond(paint, edit, served),
+        Err(resp) => resp,
+    }
+}
+
+/// One images response entry, with what its painter reports.
+pub fn picture(painted: &Painted, format: Format) -> Result<Value, Error> {
+    let mut item = Map::new();
+    let file = base64(&png::encode_as(&painted.image, format)?);
+    item.insert("b64_json".into(), file.into());
+    item.extend(painted.info.clone());
+    Ok(Value::Object(item))
+}
+
+fn parse_multipart_edit(content_type: &str, body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
+    let parts = multipart_parts(content_type, body).map_err(|e| bad(e, "image"))?;
+    let mut model = None;
+    let mut extra = Map::new();
+    let mut prompt: Option<String> = None;
+    let mut n = 1usize;
+    let mut seed_given = None;
+    let mut output = [None, None];
+    let (mut stream, mut partials) = (None, None);
+    let mut size_str: Option<String> = None;
+    let mut aspect_ratio: Option<String> = None;
+    let mut references = Vec::new();
+    let mut mask = None;
+    let mut change_reference = None;
+    let (mut steps, mut guidance, mut negative_prompt) = (None, None, None);
+    let mut x = Extras::default();
+    let mut seen = std::collections::HashSet::new();
+
+    for part in parts {
+        let raw = || {
+            std::str::from_utf8(part.data)
+                .map_err(|_| bad(format!("non-UTF-8 field `{}`", part.name), part.name))
+        };
+        let text = || raw().map(str::trim);
+        let file = || match part.data.is_empty() {
+            true => Err(bad(format!("`{}` is empty", part.name), part.name)),
+            false => Ok(part.data.to_vec()),
+        };
+        let field = match part.name {
+            "guidance_scale" => "guidance",
+            name => name,
+        };
+        if !matches!(field, "image" | "image[]" | "images") && !seen.insert(field) {
+            return Err(bad(format!("duplicate `{field}`"), part.name));
+        }
+        match part.name {
+            "image" | "image[]" | "images" => {
+                if !part.data.is_empty() {
+                    references.push(part.data.to_vec());
+                }
+            }
+            name if indexed(name) => {
+                let hint = format!("send each image as `image[]` or `image`, not `{name}`");
+                return Err(bad(hint, name));
+            }
+            "mask" => mask = Some(file()?),
+            "change_reference" => change_reference = Some(file()?),
+            "loras" => {
+                x.loras = serde_json::from_str::<Vec<Choice>>(text()?)
+                    .map_err(|e| bad(e.to_string(), "loras"))?;
+            }
+            "lora_mode" => {
+                x.lora_mode = serde_json::from_value::<Policy>(Value::from(text()?))
+                    .map_err(|e| bad(e.to_string(), "lora_mode"))?;
+            }
+            "times" => {
+                x.times = Some(
+                    serde_json::from_str(text()?)
+                        .map_err(|_| bad("expected a list of times", "times"))?,
+                )
+            }
+            "mask_mode" => {
+                let mode = serde_json::from_value::<MaskMode>(Value::from(text()?));
+                x.mask_mode =
+                    Some(mode.map_err(|_| bad("expected auto, luma or strict", "mask_mode"))?)
+            }
+            "exact_grid" => x.exact_grid = Some(parse_bool_field(text()?, "exact_grid")?),
+            "expand_only" => {
+                extra.insert(
+                    part.name.into(),
+                    Value::Bool(parse_bool_field(text()?, "expand_only")?),
+                );
+            }
+            "prompt" => prompt = Some(raw()?.to_string()),
+            "output_format" => output[0] = Some(Value::from(text()?)),
+            "stream" => stream = Some(parse_bool_field(text()?, "stream")?),
+            "partial_images" => {
+                partials = Some(serde_json::from_str(text()?).map_err(|_| wrong_partials())?);
+            }
+            "output_compression" => {
+                let level = serde_json::from_str(text()?).map_err(|_| wrong_level());
+                output[1] = Some(level.map_err(|(e, k)| bad(e, k))?);
+            }
+            "size" => size_str = Some(text()?.to_string()),
+            "aspect_ratio" => aspect_ratio = Some(text()?.to_string()),
+            "n" => {
+                n = text()?.parse().map_err(|_| bad("invalid `n`", "n"))?;
+            }
+            "seed" => seed_given = Some(seed_text(text()?).map_err(|e| bad(e, "seed"))?),
+            "response_format" => {
+                let fmt = text()?;
+                if fmt != "b64_json" {
+                    return Err(bad("`b64_json` is the supported format", "response_format"));
+                }
+            }
+            "magic_prompt" => x.magic_prompt = Some(parse_bool_field(text()?, "magic_prompt")?),
+            "snapback" => x.snapback = Some(parse_bool_field(text()?, "snapback")?),
+            "verify_caption" => {
+                x.verify_caption = Some(parse_bool_field(text()?, "verify_caption")?)
+            }
+            "steps" => {
+                steps = Some(
+                    text()?
+                        .parse()
+                        .map_err(|_| bad("invalid `steps`", "steps"))?,
+                )
+            }
+            "mu" => x.mu = Some(finite(text()?, "mu")?),
+            "std" => x.std = Some(finite(text()?, "std")?),
+            "alpha" => x.alpha = Some(finite(text()?, "alpha")?),
+            "negative_prompt" => negative_prompt = Some(raw()?.to_owned()),
+            "guidance" | "guidance_scale" => guidance = Some(finite::<f32>(text()?, part.name)?),
+            "model" => model = Some(text()?.to_string()),
+            name => {
+                // Form values read as JSON where they parse, as `false`.
+                let value = text().map_or(Value::Null, |t| {
+                    serde_json::from_str(t).unwrap_or_else(|_| Value::from(t))
+                });
+                extra.insert(name.to_string(), value);
+            }
+        }
+    }
+    let prompt = prompt.ok_or_else(|| bad("missing `prompt`", "prompt"))?;
+    if references.is_empty() {
+        return Err(bad("at least one `image` is required", "image"));
+    }
+    count(Some(n), None)?;
+    let (stream, partials) = streamed(stream, partials.as_ref())?;
+    let size = sized((size_str.as_deref(), aspect_ratio.as_deref()), sizes, true)?;
+    let req = ImageRequest {
+        prompt,
+        n,
+        seed: seed_given
+            .map_or_else(|| seed(None), Ok)
+            .map_err(|e| bad(e, "seed"))?,
+        format: file_format(output[0].as_ref(), output[1].as_ref()).map_err(|(e, k)| bad(e, k))?,
+        stream,
+        partials,
+        size,
+        references,
+        mask,
+        steps,
+        guidance,
+        negative_prompt,
+        batch: Vec::new(),
+        opaque: false,
+        extras: (x.into_extras(change_reference.as_deref())).map_err(|e| failure(&e))?,
+    };
+    Ok((req, model, extra))
+}
+
+/// Whether `name` is an indexed image part, as `image[0]`.
+fn indexed(name: &str) -> bool {
+    match name.strip_prefix("image[").map(str::as_bytes) {
+        Some([digits @ .., b']']) => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+/// A finite float form field.
+fn finite<T: std::str::FromStr + Into<f64> + Copy>(text: &str, name: &str) -> Result<T, Response> {
+    match text.parse::<T>() {
+        Ok(v) if v.into().is_finite() => Ok(v),
+        _ => Err(bad(format!("`{name}` must be a finite number"), name)),
+    }
+}
+
+/// A data URI, base64 string, or `image_url` or `file_id` object.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonImage {
+    Uri(String),
+    Ref {
+        image_url: Option<String>,
+        file_id: Option<String>,
+    },
+}
+
+impl JsonImage {
+    fn bytes(&self, name: &str) -> Result<Vec<u8>, Response> {
+        let uri = match self {
+            Self::Uri(s) => s,
+            Self::Ref {
+                image_url: Some(s),
+                file_id: None,
+            } => s,
+            Self::Ref {
+                image_url: None,
+                file_id: Some(_),
+            } => {
+                let msg = "`file_id` needs the Files API, which this server does not have; send `image_url`";
+                return Err(bad(msg, name));
+            }
+            Self::Ref { .. } => {
+                let msg = "an image object takes exactly one of `image_url` or `file_id`";
+                return Err(bad(msg, name));
+            }
+        };
+        decode_uri(uri).map_err(|e| bad(e.to_string(), name))
+    }
+}
+
+/// One image, a list, or one list per batch prompt.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JsonImages {
+    One(JsonImage),
+    Many(Vec<JsonImage>),
+    Each(Vec<Vec<JsonImage>>),
+}
+
+impl JsonImages {
+    /// One list of reference bytes per prompt, for `prompts` prompts.
+    fn lists(&self, prompts: usize) -> Result<Vec<Vec<Vec<u8>>>, Response> {
+        let decode = |list: &[JsonImage]| -> Result<Vec<Vec<u8>>, Response> {
+            list.iter().map(|i| i.bytes("image")).collect()
+        };
+        let lists = match self {
+            Self::One(one) if prompts == 1 => vec![vec![one.bytes("image")?]],
+            Self::Many(many) if prompts == 1 => vec![decode(many)?],
+            Self::Each(each) if each.len() == prompts => {
+                each.iter().map(|l| decode(l)).collect::<Result<_, _>>()?
+            }
+            _ => {
+                return Err(bad(
+                    "a `prompt` list takes one image list per prompt",
+                    "image",
+                ));
+            }
+        };
+        if lists.iter().all(Vec::is_empty) {
+            return Err(bad("at least one `image` is required", "image"));
+        }
+        Ok(lists)
+    }
+}
+
+/// The JSON `/v1/images/edits` body.
+#[derive(Deserialize)]
+struct JsonEdit {
+    prompt: Prompts,
+    #[serde(alias = "images")]
+    image: JsonImages,
+    /// Snapback only: transparent (OpenAI), else bright, pixels mark changes.
+    mask: Option<JsonImage>,
+    change_reference: Option<JsonImage>,
+    n: Option<usize>,
+    size: Option<String>,
+    aspect_ratio: Option<String>,
+    seed: Option<Value>,
+    response_format: Option<String>,
+    output_format: Option<Value>,
+    output_compression: Option<Value>,
+    stream: Option<bool>,
+    partial_images: Option<Value>,
+    #[serde(flatten)]
+    knobs: Knobs,
+    #[serde(flatten)]
+    ideogram: Extras,
+    model: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+pub(crate) fn parse_json_edit(body: &[u8], sizes: Sizes) -> Result<Edit, Response> {
+    let r: JsonEdit = serde_json::from_slice(body).map_err(|e| fail(400, e.to_string(), None))?;
+    let n = count(r.n, r.response_format.as_deref())?;
+    let (stream, partials) = streamed(r.stream, r.partial_images.as_ref())?;
+    let prompts = r.prompt.list().map_err(|e| bad(e, "prompt"))?;
+    let lists = r.image.lists(prompts.len())?;
+    let mut batch = prompts.into_iter().zip(lists);
+    let (prompt, references) = batch.next().expect("a prompt list is not empty");
+    let req = ImageRequest {
+        prompt,
+        n,
+        seed: seed(r.seed.as_ref()).map_err(|e| bad(e, "seed"))?,
+        format: file_format(r.output_format.as_ref(), r.output_compression.as_ref())
+            .map_err(|(e, key)| bad(e, key))?,
+        stream,
+        partials,
+        size: sized((r.size.as_deref(), r.aspect_ratio.as_deref()), sizes, true)?,
+        references,
+        batch: batch.collect(),
+        mask: r.mask.as_ref().map(|m| m.bytes("mask")).transpose()?,
+        ..ImageRequest::default()
+    };
+    let change = (r.change_reference.as_ref())
+        .map(|m| m.bytes("change_reference"))
+        .transpose()?;
+    let req = r.knobs.apply(req, r.ideogram, change.as_deref())?;
+    Ok((req, r.model, r.extra))
+}
+
+/// Catalog discovery and model-cache management.
+pub fn adapters(paint: &dyn GenerateImage, body: Option<&[u8]>) -> Response {
+    let cmd = match body {
+        None => Command::List,
+        Some(body) => match serde_json::from_slice(body) {
+            Ok(cmd) => cmd,
+            Err(e) => return fail(400, e.to_string(), None),
+        },
+    };
+    let Some(worker) = ideogram(paint) else {
+        let why = "this model does not support adapter selection";
+        return failure(&api::Refused(why.into(), "loras").into());
+    };
+    match worker.command(cmd) {
+        Ok(value) => Response::json(200, &value),
+        Err(e) => failure(&e),
+    }
+}

@@ -1,7 +1,9 @@
 //! The model catalog: vetted picks for each model family.
 
-use crate::{Error, Recipe};
+use crate::{Error, Host, Recipe};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -11,8 +13,14 @@ const URL: &str = "https://tessera.kindlingai.dev/catalog.json";
 /// The catalog at build time, for when `URL` fails.
 const EMBEDDED: &str = include_str!("../catalog.json");
 
+/// Families missing from the published catalog. `embed-catalog.sh` keeps this list.
+const LOCAL: &str = include_str!("../catalog-local.json");
+
 /// Words dropped before a family match.
 const FILLER: [&str; 8] = ["a", "an", "the", "model", "models", "start", "run", "me"];
+
+/// The TOML text of the built-in recipe a pick names.
+pub type Builtin = fn(&str) -> Option<&'static str>;
 
 /// The whole catalog.
 #[derive(Debug, Deserialize)]
@@ -42,6 +50,9 @@ pub struct Pick {
 pub struct Needs {
     /// Weight bytes in memory.
     pub bytes: u64,
+    /// Weight bytes of recipe profiles that differ from `bytes`.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, u64>,
     /// `>=major.minor.patch`: the first tesserax that runs the pick.
     pub tesserax: String,
 }
@@ -58,7 +69,17 @@ pub enum Miss {
 impl Catalog {
     /// The catalog built into this binary.
     pub fn embedded() -> Result<Self, Error> {
-        Self::parse(EMBEDDED)
+        Self::parse(EMBEDDED).and_then(Self::with_local)
+    }
+
+    /// Adds the local families this catalog lacks.
+    pub fn with_local(mut self) -> Result<Self, Error> {
+        for family in Self::parse(LOCAL)?.families {
+            if !self.families.iter().any(|f| f.family == family.family) {
+                self.families.push(family);
+            }
+        }
+        Ok(self)
     }
 
     /// Reads catalog `text`.
@@ -71,7 +92,7 @@ impl Catalog {
         static CURRENT: OnceLock<Catalog> = OnceLock::new();
         CURRENT.get_or_init(|| {
             let fetched = fetch(URL).and_then(|text| Self::parse(&text));
-            fetched.unwrap_or_else(|e| {
+            fetched.and_then(Self::with_local).unwrap_or_else(|e| {
                 eprintln!("tesserax: {e}: using the catalog built into this binary");
                 Self::embedded().expect("the embedded catalog reads")
             })
@@ -93,26 +114,40 @@ impl Catalog {
 }
 
 impl Pick {
-    /// The recipe, read on demand.
-    pub fn recipe(&self) -> Result<Recipe, Error> {
+    /// The recipe, read on demand from `builtin` when named.
+    pub fn recipe(&self, builtin: Builtin) -> Result<Recipe, Error> {
+        if let Some(name) = self.recipe.as_str() {
+            let path = PathBuf::from(format!("{name}.toml"));
+            let text = builtin(name)
+                .ok_or_else(|| Error::Catalog(format!("unknown built-in recipe {name}")))?;
+            return Recipe::parse(text, &PathBuf::from("builtin").join(path));
+        }
         Recipe::deserialize(&self.recipe).map_err(|e| Error::Catalog(e.to_string()))
     }
 }
 
 impl Family {
-    /// The first readable pick that fits. `None` ignores gates.
-    pub fn pick(&self, version: Option<&str>, bytes: u64) -> Result<(&Pick, Recipe), Miss> {
+    /// The first readable pick that fits `host`. `None` ignores gates.
+    pub fn pick(
+        &self,
+        version: Option<&str>,
+        bytes: u64,
+        builtin: Builtin,
+        host: Option<&Host>,
+    ) -> Result<(&Pick, Recipe), Miss> {
         let mut least: Option<u64> = None;
         for pick in &self.picks {
-            if pick.needs.bytes > bytes {
-                least = Some(least.map_or(pick.needs.bytes, |l| l.min(pick.needs.bytes)));
+            let recipe = pick.recipe(builtin);
+            let need = pick.needs.on(recipe.as_ref().ok(), host);
+            if need > bytes {
+                least = Some(least.map_or(need, |l| l.min(need)));
                 continue;
             }
             // An old build asks to upgrade, never falls back.
             if !version.is_none_or(|v| pick.needs.runs_on(v)) {
                 return Err(Miss::Version);
             }
-            if let Ok(recipe) = pick.recipe() {
+            if let Ok(recipe) = recipe {
                 return Ok((pick, recipe));
             }
         }
@@ -121,6 +156,17 @@ impl Family {
 }
 
 impl Needs {
+    /// Weight bytes of `recipe` with the profile `host` resolves.
+    pub fn on(&self, recipe: Option<&Recipe>, host: Option<&Host>) -> u64 {
+        let resolved = recipe
+            .zip(host)
+            .and_then(|(r, h)| r.resolve_profile(None, Some(h)).ok());
+        let profile = resolved.and_then(|r| r.profile);
+        profile
+            .and_then(|p| self.profiles.get(&p).copied())
+            .unwrap_or(self.bytes)
+    }
+
     /// Whether tesserax `version` meets the `tesserax` gate.
     pub fn runs_on(&self, version: &str) -> bool {
         let gate = self.tesserax.trim().trim_start_matches(">=");

@@ -1,7 +1,9 @@
 //! Adaptive suffix-match drafting for speculative decoding.
 
+mod lookup;
 #[cfg(test)]
 mod suffix_test;
+pub use lookup::PromptLookup;
 
 use crate::spec_len::{BatchSkip, DFlashState, DFlashTiming, SkipEvent, SpecLen, SpecStats};
 use std::collections::HashMap;
@@ -690,6 +692,17 @@ impl SuffixState {
         self.set_direct(drafts.len());
         skip.state.step(SkipEvent::Hold);
         Ok(Some(drafts))
+    }
+
+    /// Finds a continuation after the accepted pending rows.
+    pub fn after(&mut self, history: &[u32], tail: &[u32], limit: usize) -> Option<Vec<u32>> {
+        self.sync(history);
+        let max_out = limit.min(self.cfg.max_k);
+        if max_out == 0 {
+            return None;
+        }
+        let (_, best_pos) = self.find_pos(history, tail, self.cfg.min_len)?;
+        Some(Self::take_cont(history, tail, best_pos, max_out))
     }
 
     /// Proposes direct suffix drafts without mutating round counters.

@@ -273,7 +273,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     .borrow_mut()
                     .upload_spans(&self.base.held, &[(slot, 0, &raw)])?
                 {
-                    self.base.held.mark_slot_written(slot);
+                    self.base.held.mark_slot_written(slot, 0, raw.len());
                     return Ok(());
                 }
             }

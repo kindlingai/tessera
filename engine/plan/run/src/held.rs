@@ -7,7 +7,10 @@ use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
 
 mod stage;
-pub use stage::check_repack_alloc;
+#[cfg(test)]
+mod stage_test;
+pub use stage::{SCRATCH_ROUNDING, check_repack_alloc};
+pub(crate) use stage::{scratch_needs, scratch_size};
 
 /// Bytes a buffer holds at least, as zero-byte allocations fail.
 const LEAST: usize = 4;
@@ -108,6 +111,10 @@ pub struct Held {
     pub(crate) bound: Vec<usize>,
     /// Bumped whenever `all` allocates, replaces, or compacts a buffer.
     pub(crate) generation: u64,
+    /// Spans written in new weight arenas, by `all` index.
+    pub(crate) filling: HashMap<usize, Vec<(usize, usize)>>,
+    /// New weight arenas come unzeroed, so `zero_gaps` fills holes.
+    pub(crate) lazy_zero: bool,
     /// True once any weight bytes have been uploaded into `all`.
     weights_loaded: bool,
 }
@@ -183,9 +190,11 @@ impl Held {
             .unwrap_or_else(|| slot.bytes())
     }
 
-    /// Marks weights loaded when `slot` targets a weight buffer.
-    pub fn mark_slot_written(&mut self, slot: Slot) {
-        self.mark_if_weight(self.bound[slot.buffer as usize]);
+    /// Notes `len` bytes written `offset` bytes into `slot`.
+    pub fn mark_slot_written(&mut self, slot: Slot, offset: usize, len: usize) {
+        let at = self.bound[slot.buffer as usize];
+        self.mark_if_weight(at);
+        self.wrote(at, slot.start() + offset, len);
     }
 
     /// Marks weights loaded when `at` belongs to a weight buffer.
@@ -201,6 +210,7 @@ impl Held {
         for (i, &(buf, start, len)) in slices.iter().enumerate() {
             let at = self.bound[buf as usize];
             self.mark_if_weight(at);
+            self.wrote(at, start, len);
             by_buf[at].push((i, start, start + len));
         }
         let mut out: Vec<Option<&mut [u8]>> = (0..slices.len()).map(|_| None).collect();
@@ -279,6 +289,7 @@ impl Held {
         assert!(ok, "upload_at past slot");
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
+        self.wrote(at, slot.start() + offset, bytes.len());
         let back = self.all[at].backing_mut();
         Ok(back.upload(slot.start() + offset, bytes)?)
     }
@@ -376,10 +387,11 @@ impl Held {
         Ok(true)
     }
 
-    /// The slot's bytes in place, when the host addresses them.
+    /// The slot's bytes in place. The caller writes every byte.
     pub fn mapped_slot(&mut self, slot: Slot) -> Option<&mut [u8]> {
         let (at, span) = (self.bound[slot.buffer as usize], self.span(slot));
         self.mark_if_weight(at);
+        self.wrote(at, slot.start(), span);
         self.all[at]
             .backing_mut()
             .mapped_mut()?
@@ -389,6 +401,7 @@ impl Held {
     pub fn view_mut(&mut self, slot: Slot) -> ViewMut<'_> {
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
+        self.wrote(at, slot.start(), slot.len * slot.form.dtype().bytes());
         self.all[at].view_mut(slot.start(), slot.form.dtype(), vec![slot.len])
     }
 
@@ -482,6 +495,7 @@ impl Held {
                 "upload_held past buffer"
             );
             self.all[p.buffer].backing_mut().upload(p.offset, bytes)?;
+            self.wrote(p.buffer, p.offset, bytes.len());
         }
         Ok(())
     }
@@ -570,68 +584,6 @@ impl Held {
         var_only && entries.len() == 1 && !self.var_weights.contains_key(&(weight, part, bytes))
     }
 
-    /// Whether `plan` grows a large scratch slot past 256 MiB.
-    pub fn grows_large_scratch(&self, plan: &Plan) -> bool {
-        let special = special_buffers(plan);
-        let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
-        for (b, &bytes) in plan.buffers.iter().enumerate() {
-            if special[b] {
-                continue;
-            }
-            if let Some(at) = self.next_scratch(&mut seen, plan, b)
-                && bytes > SCRATCH_STEP_AT
-                && self.all[at].bytes() < bytes
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Retires held scratch buffers before allocating larger replacements.
-    pub fn drop_scratch(&mut self, retired: &mut Vec<Buffer>) {
-        if self.scratch.is_empty() {
-            return;
-        }
-        self.scratch.clear();
-        self.bound.clear();
-        self.compact(retired);
-    }
-
-    /// Reuses a scratch or control buffer, growing in place.
-    fn bind_scratch(
-        &mut self,
-        (zone, control): (u32, bool),
-        slot: usize,
-        bytes: usize,
-        alloc: &mut impl FnMut(u32, usize, Holds) -> Result<Buffer, Error>,
-        retired: &mut Vec<Buffer>,
-    ) -> Result<usize, Error> {
-        let holds = if control {
-            Holds::Control
-        } else {
-            Holds::Other
-        };
-        let slots = self.scratch.entry((zone, control)).or_default();
-        if let Some(&at) = slots.get(slot) {
-            if self.all[at].bytes() >= bytes {
-                return Ok(at);
-            }
-            // Scratch grows in steps, so a growing context reuses it.
-            let want = scratch_size(bytes);
-            let fresh = alloc(zone, want, holds)?;
-            retired.push(std::mem::replace(&mut self.all[at], fresh));
-            self.generation = self.generation.wrapping_add(1);
-            return Ok(at);
-        }
-        let want = scratch_size(bytes);
-        let at = self.all.len();
-        self.all.push(alloc(zone, want, holds)?);
-        self.generation = self.generation.wrapping_add(1);
-        slots.push(at);
-        Ok(at)
-    }
-
     /// Moves unreferenced buffers in `all` into `retired`.
     pub fn compact(&mut self, retired: &mut Vec<Buffer>) {
         let mut keep = vec![false; self.all.len()];
@@ -693,6 +645,11 @@ impl Held {
         for at in &mut self.bound {
             *at = remap[*at];
         }
+        for (at, spans) in std::mem::take(&mut self.filling) {
+            if keep[at] {
+                self.filling.insert(remap[at], spans);
+            }
+        }
     }
 
     /// Held weight arena matching `zone`, `need`, and `entries`.
@@ -731,6 +688,7 @@ impl Held {
             return Ok(at);
         }
         let mut buf = alloc(zone, need, Holds::Weights)?;
+        let mut copied = Vec::new();
         for &(key, offset, bytes) in entries {
             let found = self
                 .weights
@@ -738,13 +696,16 @@ impl Held {
                 .and_then(|list| list.iter().find(|p| p.bytes == bytes))
                 .copied();
             if let Some(src) = found {
+                self.settle(src.buffer)?;
                 let avail = self.all[src.buffer].bytes().saturating_sub(src.offset);
                 let len = bytes.min(avail).min(buf.bytes().saturating_sub(offset));
                 copy_span(&self.all[src.buffer], src.offset, &mut buf, offset, len)?;
+                copied.push((offset, offset + len));
             }
         }
         let at = self.all.len();
         self.all.push(buf);
+        self.track_fill(at, copied);
         self.generation = self.generation.wrapping_add(1);
         for &(key, offset, bytes) in entries {
             let list = self.weights.entry(key).or_default();
@@ -901,8 +862,6 @@ impl Held {
     }
 }
 
-const SCRATCH_STEP_AT: usize = 256 << 20;
-
 /// Groups `plan`'s weight entries by buffer index.
 fn plan_weight_entries(plan: &Plan) -> WeightEntries {
     weight_entries(plan, |l| l.bytes()).0
@@ -949,17 +908,6 @@ pub(crate) fn remap_reads(plan: &mut Plan, remap: &HashMap<(u32, usize), (u32, u
 /// Whether plan buffer `b` holds host inputs.
 pub(crate) fn is_control(plan: &Plan, b: usize) -> bool {
     plan.inputs.iter().any(|s| s.buffer as usize == b)
-}
-
-/// Rounds scratch bytes past 256 MiB in 64 MiB steps.
-pub(crate) fn scratch_size(bytes: usize) -> usize {
-    const STEP: usize = 64 << 20;
-    let need = bytes.max(LEAST);
-    if need <= SCRATCH_STEP_AT {
-        need.next_power_of_two()
-    } else {
-        need.next_multiple_of(STEP)
-    }
 }
 
 /// Computes each kept entry's byte span within its arena.

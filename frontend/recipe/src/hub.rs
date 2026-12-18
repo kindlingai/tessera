@@ -2,17 +2,17 @@
 
 use crate::dense;
 use crate::manifest::{self, Pick};
+use crate::pull::{held, http, part_of, pull, terms};
 use crate::{Error, io, pinned};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Step, Unit};
 use tessera_exlr8::Manifest;
@@ -60,12 +60,6 @@ pub(crate) const TRIES: u32 = 8;
 /// How long a read waits before the download resumes.
 const STALL: Duration = Duration::from_secs(60);
 
-/// How often a download checks its speed.
-const WINDOW: Duration = Duration::from_secs(20);
-
-/// Bytes a connection must bring in each `WINDOW`.
-const FLOOR: u64 = 8 << 20;
-
 /// Files fetched at once.
 const LANES: usize = 4;
 
@@ -77,6 +71,18 @@ pub fn fetch(
     progress: &Progress,
     (files, manifest): (Files, Option<&str>),
 ) -> Result<PathBuf, Error> {
+    fetch_selected(spec, cache, token, progress, (files, manifest), true)
+}
+
+/// Fetches a Hub origin with optional PEFT weights.
+pub fn fetch_selected(
+    spec: &str,
+    cache: &Path,
+    token: Option<&str>,
+    progress: &Progress,
+    (files, manifest): (Files, Option<&str>),
+    adapters: bool,
+) -> Result<PathBuf, Error> {
     let (repo, revision) = spec.split_once('@').unwrap_or((spec, "main"));
     let loader = tessera_frontend_settings::read().model_loader;
     if let Some(loader) = loader
@@ -85,10 +91,8 @@ pub fn fetch(
         return crate::loader::snapshot(
             &loader,
             (repo, revision),
-            None,
-            manifest,
-            None,
-            (files, true),
+            (None, manifest, None),
+            (files, true, adapters),
             progress,
         );
     }
@@ -101,7 +105,12 @@ pub fn fetch(
         }
     };
     snapshot(
-        &pinned, cache, token, progress, None, manifest, None, true, files,
+        &pinned,
+        cache,
+        token,
+        progress,
+        (None, manifest, None),
+        (files, true, adapters),
     )
 }
 
@@ -161,6 +170,10 @@ fn lookup(repo: &str, revision: &str, token: Option<&str>) -> Result<Info, Error
             let why = "not found, or gated: set HF_TOKEN";
             Error::Http(repo.into(), why.into())
         }
+        ureq::Error::Status(403, _) => {
+            let page = format!("https://{HUB}/{repo}");
+            Error::Refused(repo.into(), format!("access denied: {}", terms(&page)))
+        }
         ureq::Error::Transport(_) if refused(&e) => Error::Http(repo.into(), e.to_string()),
         ureq::Error::Transport(_) => Error::Http(repo.into(), "no network".into()),
         other => http(&api)(other),
@@ -187,7 +200,11 @@ fn get(url: &str, token: Option<&str>) -> Result<ureq::Response, Box<ureq::Error
 }
 
 /// `url` from byte `from` on. A stalled read times out.
-fn get_from(url: &str, token: Option<&str>, from: u64) -> Result<ureq::Response, Box<ureq::Error>> {
+pub(crate) fn get_from(
+    url: &str,
+    token: Option<&str>,
+    from: u64,
+) -> Result<ureq::Response, Box<ureq::Error>> {
     let range = (from > 0).then(|| format!("bytes={from}-"));
     get_range(url, token, range.as_deref())
 }
@@ -379,12 +396,12 @@ pub(crate) fn choose<'a>(
     width: Option<u32>,
     picked: Option<&str>,
     read: &Manifest,
-    (folders, draft): (Option<&[String]>, bool),
+    (folders, draft, adapters): (Option<&[String]>, bool, bool),
 ) -> Vec<&'a str> {
     let mut want = match is_exlr8(names) {
         true => exlr8_files(names, width.unwrap_or(WIDTH), picked, read),
         false => {
-            let mut files = wanted(names, folders);
+            let mut files = wanted(names, folders, adapters);
             if folders.is_some()
                 && let Some(m) = picked
             {
@@ -410,7 +427,12 @@ pub(crate) fn select_files<'a>(
     repo: &str,
     names: &'a [String],
     dir: &Path,
-    (width, manifest, file, draft): (Option<u32>, Option<&str>, Option<&str>, bool),
+    (width, manifest, file, [draft, adapters]): (
+        Option<u32>,
+        Option<&str>,
+        Option<&str>,
+        [bool; 2],
+    ),
     fetch_index: impl FnOnce(&str) -> Result<(), Error>,
     load_manifest: impl FnOnce(&str) -> Result<Manifest, Error>,
 ) -> Result<(Manifest, Vec<&'a str>), Error> {
@@ -445,7 +467,7 @@ pub(crate) fn select_files<'a>(
         width,
         picked.or(manifest),
         &read,
-        (folders.as_deref(), draft),
+        (folders.as_deref(), draft, adapters),
     );
     Ok((read, want))
 }
@@ -483,17 +505,13 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<Option<std::fs::File>, Error> {
 }
 
 /// `owner/name@commit`, downloaded into `cache` per width, manifest, or file.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot(
     spec: &str,
     cache: &Path,
     token: Option<&str>,
     progress: &Progress,
-    width: Option<u32>,
-    manifest: Option<&str>,
-    file: Option<&str>,
-    draft: bool,
-    files: Files,
+    (width, manifest, file): (Option<u32>, Option<&str>, Option<&str>),
+    (files, draft, adapters): (Files, bool, bool),
 ) -> Result<PathBuf, Error> {
     let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
     let (repo, commit) = spec.split_once('@').ok_or_else(refuse)?;
@@ -515,10 +533,8 @@ pub(crate) fn snapshot(
         return crate::loader::snapshot(
             &loader,
             (repo, commit),
-            width,
-            manifest,
-            file,
-            (files, draft),
+            (width, manifest, file),
+            (files, draft, adapters),
             progress,
         );
     }
@@ -528,10 +544,14 @@ pub(crate) fn snapshot(
         (None, None, Some(k)) => format!(".complete.k{k}"),
         (None, None, None) => ".complete".into(),
     };
-    // A full snapshot serves a draftless request too.
+    // A full snapshot also serves one without drafter or adapters.
     let skips = !draft && file.is_none();
-    let partial = format!("{marker}.nodraft");
-    let have = |dir: &Path| dir.join(&marker).is_file() || (skips && dir.join(&partial).is_file());
+    let light = format!(".no-adapters{marker}");
+    let partial = |m: &str| format!("{m}.nodraft");
+    let have = |dir: &Path| {
+        complete_snapshot(dir, &marker, &light, adapters)
+            || (skips && complete_snapshot(dir, &partial(&marker), &partial(&light), adapters))
+    };
     let dir = cache.join("hf").join(repo).join(commit);
     if have(&dir) {
         return Ok(dir);
@@ -541,7 +561,8 @@ pub(crate) fn snapshot(
         Files::Whole => dir,
         Files::Headers => cache.join("hf-headers").join(repo).join(commit),
     };
-    let done = dir.join(if skips { &partial } else { &marker });
+    let base = if adapters { &marker } else { &light };
+    let done = dir.join(if skips { partial(base) } else { base.clone() });
     if have(&dir) {
         return Ok(dir);
     }
@@ -565,7 +586,7 @@ pub(crate) fn snapshot(
         repo,
         &names,
         &dir,
-        (width, manifest, file, draft),
+        (width, manifest, file, [draft, adapters]),
         |idx| fetch_file(repo, commit, idx, &dir, get, None),
         |name| read_manifest((repo, commit, name), (&names, &sizes), (&dir, files), get),
     )?;
@@ -610,6 +631,22 @@ pub(crate) fn snapshot(
     whole.finish();
     std::fs::write(&done, b"").map_err(io(&done))?;
     Ok(dir)
+}
+
+/// A smaller snapshot cannot satisfy a later local load.
+pub(crate) fn complete_snapshot(dir: &Path, marker: &str, light: &str, adapters: bool) -> bool {
+    // Only fetches of every adapter file `wanted` picks write `marker`.
+    dir.join(marker).is_file() || (!adapters && dir.join(light).is_file())
+}
+
+/// The repository and commit of a `snapshot` directory under `cache`.
+pub fn snapshot_spec(cache: &Path, dir: &Path) -> Option<(String, String)> {
+    let rest = dir.strip_prefix(cache.join("hf")).ok()?;
+    let parts: Option<Vec<&str>> = rest.iter().map(|p| p.to_str()).collect();
+    match parts?[..] {
+        [owner, name, commit] if pinned(commit) => Some((format!("{owner}/{name}"), commit.into())),
+        _ => None,
+    }
 }
 
 /// Each of `names` into `dir`, `LANES` at a time.
@@ -716,10 +753,21 @@ fn file_marker(target: &str) -> String {
     out
 }
 
-/// Files to fetch. With `folders`, root weights stay remote.
-pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec<&'a str> {
+/// Files to fetch, minus diffusers root or unused adapter weights.
+pub(crate) fn wanted<'a>(
+    names: &'a [String],
+    folders: Option<&[String]>,
+    adapters: bool,
+) -> Vec<&'a str> {
     let ends = |name: &str, kinds: &[&str]| kinds.iter().any(|k| name.ends_with(k));
     let safe = names.iter().any(|n| n.ends_with(".safetensors"));
+    // PEFT adapter folders, such as `magic_prompt_lora`.
+    let mut peft = Vec::new();
+    for name in names {
+        if let Some((top, "adapter_config.json")) = name.split_once('/') {
+            peft.push(top);
+        }
+    }
     let mut out = Vec::new();
     for name in names {
         if !(ends(name, &KEEP) || (!safe && ends(name, &PICKLED))) {
@@ -728,6 +776,9 @@ pub(crate) fn wanted<'a>(names: &'a [String], folders: Option<&[String]>) -> Vec
         let keep = match (name.split_once('/'), folders) {
             (None, None) => true,
             (None, Some(_)) => ends(name, &[".json"]),
+            (Some((top, _)), Some(_)) if peft.contains(&top) => {
+                adapters || !ends(name, &[".safetensors"])
+            }
             (Some((top, _)), Some(folders)) => folders.iter().any(|f| f == top),
             (Some(("tokenizer-compat", "tokenizer.json" | "chat_template.jinja")), None) => true,
             (Some(_), None) => false,
@@ -890,13 +941,7 @@ pub fn fetch_as(
     download(repo, revision, name, path, get, None)
 }
 
-pub(crate) fn part_of(path: &Path) -> PathBuf {
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    PathBuf::from(part)
-}
-
-/// Streams `name` to `path` through a `.part` file.
+/// `name` from `repo` at `revision`, saved as `path`.
 fn download(
     repo: &str,
     revision: &str,
@@ -905,75 +950,10 @@ fn download(
     get: Get,
     size: Option<u64>,
 ) -> Result<(), Error> {
-    let url = resolve(repo, revision, name);
-    let part = part_of(path);
     let file = get
         .progress
         .step(format!("{repo}/{name}"), Unit::Bytes, size);
-    file.set(held(&part));
-    // Tries since the file last grew.
-    let mut tries = 1;
-    loop {
-        let before = held(&part);
-        let Err(e) = resume(&url, &part, get, &file) else {
-            break;
-        };
-        if held(&part) > before {
-            tries = 0;
-        } else if tries == TRIES {
-            return Err(e);
-        }
-        note!(get.progress, "tesserax: {e}: resuming");
-        std::thread::sleep(Duration::from_secs(tries.into()));
-        tries += 1;
-    }
-    std::fs::rename(&part, path).map_err(io(path))?;
+    pull(&resolve(repo, revision, name), path, get, &file)?;
     file.finish();
     Ok(())
-}
-
-fn held(part: &Path) -> u64 {
-    std::fs::metadata(part).map_or(0, |m| m.len())
-}
-
-/// Adds the rest of `url` to `part`, counting into `file`.
-fn resume(url: &str, part: &Path, get: Get, file: &Step) -> Result<(), Error> {
-    let have = held(part);
-    let response = match get_from(url, get.token, have) {
-        Err(e) if matches!(*e, ureq::Error::Status(416, _)) => return Ok(()),
-        other => other.map_err(|e| http(url)(*e))?,
-    };
-    let mut out = match response.status() {
-        206 => std::fs::OpenOptions::new().append(true).open(part),
-        _ => std::fs::File::create(part),
-    }
-    .map_err(io(part))?;
-    if response.status() != 206 {
-        file.set(0);
-    }
-    let mut reader = response.into_reader();
-    let mut buf = vec![0; 1 << 16];
-    let (mut since, mut brought) = (Instant::now(), 0);
-    loop {
-        let n = reader.read(&mut buf).map_err(io(part))?;
-        if n == 0 {
-            return Ok(());
-        }
-        out.write_all(&buf[..n]).map_err(io(part))?;
-        file.add(n as u64);
-        if let Some(whole) = get.whole {
-            whole.add(n as u64);
-        }
-        brought += n as u64;
-        if since.elapsed() >= WINDOW {
-            if brought < FLOOR {
-                return Err(Error::Http(url.into(), "slow connection".into()));
-            }
-            (since, brought) = (Instant::now(), 0);
-        }
-    }
-}
-
-pub(crate) fn http(url: &str) -> impl FnOnce(ureq::Error) -> Error + '_ {
-    move |e| Error::Http(url.into(), e.to_string())
 }

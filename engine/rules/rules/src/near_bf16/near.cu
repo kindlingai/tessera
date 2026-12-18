@@ -33,6 +33,12 @@ union alignas(16) near64_smem {
 #ifndef MM_NEAR_SWIZZLE
 #define MM_NEAR_SWIZZLE 8u
 #endif
+// Below sm_100 a cache of the next tap's ids spills.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+#define NEAR_ID_CACHE 0
+#else
+#define NEAR_ID_CACHE 1
+#endif
 
 static __device__ __forceinline__ uint4 near_w_u4(uint4 v) {
 #if defined(W_F16) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
@@ -88,9 +94,11 @@ static __device__ __forceinline__ const mma::x_t* near_x_ptr(
 
 static __device__ __forceinline__ bool near_tile_origin(u32 m, u32 n, u32 shift, u32& n0, u32& r0) {
     u32 mask = (1u << shift) - 1u, nb = (n + mask) >> shift, mb = (m + mask) >> shift;
-    if (blockIdx.x >= nb || blockIdx.y >= mb) return false;
-    u32 bx = blockIdx.x, by = blockIdx.y;
-    matmul::swizzle(nb, mb, blockIdx.x, blockIdx.y, bx, by, u32(MM_NEAR_SWIZZLE));
+    // The linear block id keeps the swizzle launch order.
+    u64 lin = u64(blockIdx.y) * u64(gridDim.x) + u64(blockIdx.x);
+    if (lin >= u64(nb) * u64(mb)) return false;
+    u32 bx = 0u, by = 0u;
+    matmul::swizzle(nb, mb, u32(lin % nb), u32(lin / nb), bx, by, u32(MM_NEAR_SWIZZLE));
     n0 = bx << shift; r0 = by << shift;
     return true;
 }
@@ -110,6 +118,23 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
     u32 batch0 = row0 / pixels, batch1 = row1 / pixels, body = NEAR_BODY(in_pixels);
     u32 b0 = batch0 * body, b1 = batch1 * body, id0_off = p0 * taps, id1_off = p1 * taps;
     const u16* wp0 = w + u64(n0 + tr) * k + (tc << 3u);
+    u32 cur_tap = 0u, cur_cs = 0u;
+    u32 cur_id0 = (NEAR_ID_CACHE && steps > 0u && (okm & 4u)) ? ids[id0_off] : in_pixels;
+    u32 cur_id1 = (NEAR_ID_CACHE && steps > 0u && (okm & 8u)) ? ids[id1_off] : in_pixels;
+    auto next_tap = [&](u32& coff, u32& id0, u32& id1) {
+        coff = (cur_cs << 5u) + (tc << 3u);
+        id0 = NEAR_ID_CACHE ? cur_id0 : ((okm & 4u) ? ids[id0_off + cur_tap] : in_pixels);
+        id1 = NEAR_ID_CACHE ? cur_id1 : ((okm & 8u) ? ids[id1_off + cur_tap] : in_pixels);
+        cur_cs++;
+        if (cur_cs == c_steps) {
+            cur_cs = 0u;
+            cur_tap++;
+            if (NEAR_ID_CACHE && cur_tap < taps) {
+                cur_id0 = (okm & 4u) ? ids[id0_off + cur_tap] : in_pixels;
+                cur_id1 = (okm & 8u) ? ids[id1_off + cur_tap] : in_pixels;
+            }
+        }
+    };
     float acc[4][4][4] = {};
     auto issue = [&](u32 st, u32 si) {
         u32 off = si << 5u; bool kok = off + (tc << 3u) < k;
@@ -118,8 +143,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
         near_cp16_w(&sm.k.sw[st][tr][tsw], wpi, (okm & 1u) && kok, wp);
         near_cp16_w(&sm.k.sw[st][tr + 64u][tsw], wpi + (u64(k) << 6u), (okm & 2u) && kok, wp);
 #if defined(NEAR_X_HALF)
-        u32 tap = si / c_steps, coff = ((si - tap * c_steps) << 5u) + (tc << 3u);
-        u32 id0 = (okm & 4u) ? ids[id0_off + tap] : in_pixels, id1 = (okm & 8u) ? ids[id1_off + tap] : in_pixels;
+        u32 coff, id0, id1;
+        next_tap(coff, id0, id1);
         near_cp16_x(&sm.k.sx[st][tr][tsw], (id0 < in_pixels) ? NEAR_X_PTR(batch0, b0, id0, coff) : x, id0 < in_pixels);
         near_cp16_x(&sm.k.sx[st][tr + 64u][tsw], (id1 < in_pixels) ? NEAR_X_PTR(batch1, b1, id1, coff) : x, id1 < in_pixels);
 #endif
@@ -139,8 +164,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
         if (p < steps) {
             issue(p, p);
 #if !defined(NEAR_X_HALF)
-            u32 tap = p / c_steps, coff = ((p - tap * c_steps) << 5u) + (tc << 3u);
-            u32 id0 = (okm & 4u) ? ids[id0_off + tap] : in_pixels, id1 = (okm & 8u) ? ids[id1_off + tap] : in_pixels;
+            u32 coff, id0, id1;
+            next_tap(coff, id0, id1);
             float4 a0 = make_float4(0, 0, 0, 0), c0 = a0, a1 = a0, c1 = a0;
             ld8(batch0, b0, id0, coff, a0, c0); ld8(batch1, b1, id1, coff, a1, c1);
             st_sx(p, a0, c0, a1, c1);
@@ -154,8 +179,8 @@ extern "C" __global__ __launch_bounds__(MM_NEAR_THREADS, MM_NEAR_BLK) void tesse
 #if !defined(NEAR_X_HALF)
         float4 a0 = make_float4(0, 0, 0, 0), c0 = a0, a1 = a0, c1 = a0;
         if (hn) {
-            u32 tap = nxt / c_steps, coff = ((nxt - tap * c_steps) << 5u) + (tc << 3u);
-            u32 id0 = (okm & 4u) ? ids[id0_off + tap] : in_pixels, id1 = (okm & 8u) ? ids[id1_off + tap] : in_pixels;
+            u32 coff, id0, id1;
+            next_tap(coff, id0, id1);
             ld8(batch0, b0, id0, coff, a0, c0); ld8(batch1, b1, id1, coff, a1, c1);
         }
         matmul::mma_stage<2u, 4u, 16u>(sm.k.sx[st], sm.k.sw[st], m_base, n_base, lane, acc);

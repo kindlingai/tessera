@@ -1,12 +1,13 @@
 //! Generic Pins-driven load-time weight repacking for streamed bundles.
 
 use crate::names::Rule;
+use crate::stream::unpack_fp8_g128_slice;
 use crate::{Bundle, Failure, Stream, apply_overlays, numbered};
 use tessera_checkpoint::Offer;
 use tessera_engine::form::{Load, named};
 use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
 use tessera_engine::{
-    DimExpr, E4M3, EpPart, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
+    DimExpr, EpPart, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
     shard_mode,
 };
 
@@ -232,7 +233,8 @@ pub fn is_head(path: &[PathSeg]) -> bool {
     matches!(path, [PathSeg::Field(f)] if f == "head")
 }
 
-fn weight_repack(form: &str) -> Result<Repack, Failure> {
+/// The body repack for `form`. Errors name `flag`.
+fn weight_repack(form: &str, flag: &str) -> Result<Repack, Failure> {
     match form {
         "mxfp8" | "mxint8" | "q8_0" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2" => {
             Repack::body(form).ok_or(format!("{form} form unavailable").into())
@@ -240,14 +242,14 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, q8_0, ec_mxfp8, int4_g32, rocmfp4, rocmfp4_fast, or rocmfp2)"
+            "unsupported {flag} `{other}` (use mxfp8, mxint8, q8_0, ec_mxfp8, int4_g32, rocmfp4, rocmfp4_fast, or rocmfp2)"
         )
         .into()),
     }
 }
 
-/// Head repack policy for a named weight form.
-pub fn head_repack(form: &str) -> Result<Repack, Failure> {
+/// The `head` repack for `form`. Errors name `flag`.
+pub fn head_repack(form: &str, flag: &str) -> Result<Repack, Failure> {
     match form {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         "mxfp8" => Repack::body("mxfp8").ok_or("mxfp8 weight form unavailable".into()),
@@ -255,8 +257,23 @@ pub fn head_repack(form: &str) -> Result<Repack, Failure> {
         other => named(other)
             .filter(|f| f.packs() && f.name() != "int4")
             .and_then(|f| Repack::named(other, [1, f.align().max(1)], 0))
-            .ok_or_else(|| format!("unsupported head dtype `{other}`").into()),
+            .ok_or_else(|| format!("unsupported {flag} `{other}`").into()),
     }
+}
+
+/// Refuses forms `repack_weights` cannot use. Errors name `flags`.
+pub fn check_forms(
+    weight: Option<&str>,
+    head: Option<&str>,
+    [weight_flag, head_flag]: [&str; 2],
+) -> Result<(), Failure> {
+    if let Some(form) = weight {
+        weight_repack(form, weight_flag)?;
+    }
+    if let Some(form) = head.filter(|&h| h != "native") {
+        head_repack(form, head_flag)?;
+    }
+    Ok(())
 }
 
 /// Checks one sharded axis of `dims` against `target`.
@@ -594,13 +611,15 @@ fn repack_graph(
     moe: MoeShard,
 ) -> Result<(crate::Weights, Pins), Failure> {
     let keep_head = head == Some("native");
-    let weight = weight.map(weight_repack).transpose()?;
+    let weight = weight
+        .map(|w| weight_repack(w, "--weight-dtype"))
+        .transpose()?;
     let fallback = weight
         .filter(|w| w.form.name() == "ec_mxfp8")
         .and_then(|_| Repack::body("mxfp8"));
     let head = match head {
         None | Some("native") => None,
-        Some(form) => Some(head_repack(form)?),
+        Some(form) => Some(head_repack(form, "--head-dtype")?),
     };
     let matmuls = weight.map(|_| graph.matmul_weights());
     let decoded = weights
@@ -698,22 +717,6 @@ enum Source<'a> {
     Fp8G128(&'a [u8]),
     Floats(&'a [f32]),
     Form(&'static dyn Load, &'a [u8]),
-}
-
-/// Decodes `dst.len()` contiguous elements starting at `first` from `fp8_g128` bytes.
-fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mut [f32]) {
-    while !dst.is_empty() {
-        let blk = first / 128;
-        let off = first % 128;
-        let take = (128 - off).min(dst.len());
-        let raw = &bytes[blk * 132..blk * 132 + 132];
-        let scale = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        for (o, &code) in dst[..take].iter_mut().zip(&raw[4 + off..4 + off + take]) {
-            *o = E4M3(code).to_f32() * scale;
-        }
-        first += take;
-        dst = &mut dst[take..];
-    }
 }
 
 impl Source<'_> {
@@ -910,12 +913,25 @@ fn repack_2d(
     if target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK) {
         return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt]);
     }
+    if target.name() == tessera_engine::mxfp8_tile::NAME && c_cnt.is_multiple_of(64) {
+        return tessera_engine::mxfp8_tile::assemble(r_cnt, c_cnt, |r, blocks| {
+            src.pack_mxfp8_row(r0 + r, c0, stride, c_cnt, blocks.as_flattened_mut());
+        });
+    }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
+        // Rows widen on all cores, then pack whole.
         let mut all = vec![0.0f32; r_cnt * c_cnt];
-        for r in 0..r_cnt {
-            src.row(r0 + r, c0, stride, &mut all[r * c_cnt..(r + 1) * c_cnt]);
-        }
-        return target.pack(&all);
+        let rows = r_cnt.div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get()));
+        std::thread::scope(|s| {
+            for (i, part) in all.chunks_mut(rows * c_cnt).enumerate() {
+                s.spawn(move || {
+                    for (j, row) in part.chunks_mut(c_cnt).enumerate() {
+                        src.row(r0 + i * rows + j, c0, stride, row);
+                    }
+                });
+            }
+        });
+        return target.pack_shape(&[r_cnt, c_cnt], &all);
     }
     let row_out = target.bytes(c_cnt);
     let mut out = vec![0u8; r_cnt * row_out];
@@ -947,7 +963,7 @@ fn repack_2d(
                 for (dr, dst) in floats.chunks_exact_mut(c_cnt).enumerate() {
                     src.row(start_r + bi * batch + dr, c0, stride, dst);
                 }
-                out_blk.copy_from_slice(&target.pack(floats));
+                target.pack_into(floats, out_blk);
             }
         },
     );

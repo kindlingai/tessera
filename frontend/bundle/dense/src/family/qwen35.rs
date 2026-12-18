@@ -28,8 +28,9 @@ const EMBED_STEMS: &[&str] = &[
 
 const DEFAULT_MIN_PIXELS: usize = 65_536;
 const DEFAULT_MAX_PIXELS: usize = 16_777_216;
-const VISION_PATCH: &str = "model.visual.patch_embed.proj.weight";
-const VISION_SIDECARS: [&str; 2] = [
+/// The Qwen3.5 vision tower's first weight, and its sidecar files.
+pub const VISION_PATCH: &str = "model.visual.patch_embed.proj.weight";
+pub const VISION_SIDECARS: [&str; 2] = [
     "dense/exlr8-extra-vision.safetensors",
     "exlr8-extra-vision.safetensors",
 ];

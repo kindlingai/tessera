@@ -36,6 +36,25 @@ pub fn rocm_needs(group_bytes: usize, group_threads: usize, tile: bool) -> Needs
     }
 }
 
+/// An MXFP8 weight form, plain or scaled per row.
+pub fn mxfp8_weight(form: &dyn Stored) -> bool {
+    matches!(form.name(), "mxfp8" | "mxfp8_rs")
+}
+
+/// MXFP8 weights in load-time tiles, for bulk-copy GEMMs.
+pub fn tile_weight(form: &dyn Stored) -> bool {
+    matches!(form.name(), "mxfp8_tile" | "mxfp8_tile_rs")
+}
+
+/// The define that scales outputs by an `mxfp8_rs` weight.
+pub fn rs_def(form: &dyn Stored) -> Option<(&'static str, usize)> {
+    match form.name() {
+        "mxfp8_rs" => Some(("MX_RS", 1)),
+        "mxfp8_tile_rs" => Some(("MX_RS", 2)),
+        _ => None,
+    }
+}
+
 /// An 8-bit MX weight form: `mxfp8` or `mxint8`.
 pub fn mx8_weight(form: &dyn Stored) -> bool {
     matches!(form.name(), "mxfp8" | "mxint8")

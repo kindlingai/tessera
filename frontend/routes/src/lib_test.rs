@@ -2,7 +2,7 @@ use crate::mocks::{
     MockChat, MockGenerator, call, json, loaded, models_call, on_chat, served, stream,
 };
 use crate::{Fault, Model, Slot};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_tasks::Error;
@@ -30,13 +30,31 @@ fn health_waits() {
     let (status, loading) = json(&empty, "/v1/health", None);
     assert_eq!(status, 503);
     assert_eq!(loading["error"]["type"], "unavailable_error");
-    let (status, _) = call(&empty, "/v1/completions", Some(json!({"prompt": "a"})));
-    assert_eq!(status, 503);
+    let (status, upstream) = json(&empty, "/v1/completions", Some(json!({"prompt": "a"})));
+    assert_eq!((status, &upstream["error"]["code"]), (503, &json!(503)));
+    let (status, openai) = json(&empty, "/v1/images/edits", Some(json!({})));
+    assert_eq!((status, &openai["error"]["code"]), (503, &Value::Null));
     assert_eq!(call(&empty, "/v1/diarize", Some(json!({}))).0, 503);
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     assert_eq!(json(&slot, "/ping", None).1, json!({"status": "ok"}));
     let (_, version) = json(&slot, "/version", None);
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
+}
+#[test]
+fn stopped_painter() {
+    let worker = tessera_tasks::Worker::spawn(|| Ok(())).unwrap();
+    let slot = crate::mocks::loaded_as(&Arc::new(MockGenerator::default()), |m| {
+        m.image = Some(Arc::new(crate::mocks::MockImage(Some(worker))));
+    });
+    let ready = || json(&slot, "/v1/health/ready", None).0;
+    assert_eq!(ready(), 200);
+    for _ in 0..2 {
+        let body = json!({"prompt": "bird"});
+        let (status, reply) = json(&slot, "/v1/images/generations", Some(body));
+        assert_eq!(status, 503);
+        assert_eq!(reply["error"]["code"], "service_unavailable");
+        assert_eq!(ready(), 503);
+    }
 }
 #[test]
 fn small_routes() {
@@ -266,6 +284,8 @@ fn models_fault_routes() {
     let (status, body) = models_call(&models, None, "/v1/messages", Some(json!({})));
     let kind = body["error"]["type"].as_str();
     assert_eq!((status, kind), (500, Some("api_error")));
+    let (status, body) = models_call(&models, None, "/v1/images/edits", Some(json!({})));
+    assert_eq!((status, &body["error"]["code"]), (500, &Value::Null));
     assert_eq!(models_call(&models, None, "/version", None).0, 200);
     // Post-load crash flips `/health` from 200 to 500.
     let crashed = Fault::default();

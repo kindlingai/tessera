@@ -1,4 +1,4 @@
-//! FLUX.2's VAE decoder from a diffusers directory.
+//! FLUX.2's VAE encoder and decoder from a diffusers directory.
 
 use std::error::Error;
 use std::path::Path;
@@ -7,7 +7,7 @@ use tessera_bundle_core::arch::{Arch, Spot};
 use tessera_bundle_core::parts::{Cut, Part};
 use tessera_checkpoint::File;
 use tessera_engine::DimName::{Rows, Seqs};
-use tessera_engine::vae::{Config, program};
+use tessera_engine::vae::{Config, PatchOrder, encode_program, program};
 use tessera_engine::{Graph, PathSeg, Pins, Tensor, Weight, bind};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -23,17 +23,26 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let c = config(&root, [side, side], cut.at(Seqs, 1), &Overrides::default())?;
     let eps = c.bn_eps;
     Ok(Part::new(program(&c), move |g| {
-        Ok((weights(&root, eps, g)?, Pins::default()))
+        Ok((weights(&root, eps, None, g)?, Pins::default()))
     }))
 }
 
 tessera_bundle_core::arch!("vae", [Spot::Class("AutoencoderKLFlux2")], part: part);
 
 pub struct Decoder {
+    pub config: Config,
     pub graph: Graph,
     pub weights: Vec<Weight>,
     /// `[height, width]` pixels at each level, the latent first.
     pub sides: Vec<[u64; 2]>,
+}
+
+pub struct Encoder {
+    pub config: Config,
+    pub graph: Graph,
+    pub weights: Vec<Weight>,
+    /// `[h, w]` at each level, RGB image first.
+    pub sizes: Vec<[u64; 2]>,
 }
 
 /// `[out, in, k, k]` kernels as `[out, k, k, in]`.
@@ -54,29 +63,79 @@ pub(crate) fn taps(v: &[f32], shape: &[usize]) -> Vec<f32> {
 
 /// `dir/vae`, `[height, width]` tokens, `seqs` per launch.
 pub fn decoder(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Decoder> {
-    let config = config(dir, grid, seqs, overrides)?;
+    decoder_with(dir, grid, seqs, PatchOrder::ChannelFirst, None, overrides)
+}
+
+/// `dir/vae`, tokens packed in `order`, maybe with own latent norms.
+pub fn decoder_with(
+    dir: &Path,
+    grid: [u64; 2],
+    seqs: u64,
+    order: PatchOrder,
+    norm: Option<(&[f32], &[f32])>,
+    overrides: &Overrides,
+) -> Result<Decoder> {
+    let config = config_with(dir, grid, seqs, order, overrides)?;
     let graph = program(&config);
-    let weights = weights(dir, config.bn_eps, &graph)?;
+    let weights = weights(dir, config.bn_eps, norm, &graph)?;
     let sides = config.sides();
     Ok(Decoder {
+        config,
         graph,
         weights,
         sides,
     })
 }
 
-/// The decoder `dir/vae/config.json` describes.
-pub fn config(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Config> {
+/// Rectangular `dir/vae` encoder for `[lat_h, lat_w]` latent pixels.
+pub fn encoder(dir: &Path, latent: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Encoder> {
     const FILE: &str = "vae/config.json";
-    overrides.read(FILE, Some(&dir.join(FILE)), |k| Config::read(k, grid, seqs))
+    let config = overrides.read(FILE, Some(&dir.join(FILE)), |k| {
+        Config::read_encode(k, latent, seqs)
+    })?;
+    let graph = encode_program(&config);
+    let weights = weights(dir, config.bn_eps, None, &graph)?;
+    let sizes = config.enc_sizes();
+    Ok(Encoder {
+        config,
+        graph,
+        weights,
+        sizes,
+    })
 }
 
-/// The weights `graph` reads from `dir/vae`. `bn_eps` is the config's.
-pub fn weights(dir: &Path, bn_eps: f32, graph: &Graph) -> Result<Vec<Weight>> {
+/// The decoder `dir/vae/config.json` describes.
+pub fn config(dir: &Path, grid: [u64; 2], seqs: u64, overrides: &Overrides) -> Result<Config> {
+    config_with(dir, grid, seqs, PatchOrder::ChannelFirst, overrides)
+}
+
+/// The decoder `dir/vae/config.json` describes, tokens packed in `order`.
+fn config_with(
+    dir: &Path,
+    grid: [u64; 2],
+    seqs: u64,
+    order: PatchOrder,
+    overrides: &Overrides,
+) -> Result<Config> {
+    const FILE: &str = "vae/config.json";
+    overrides.read(FILE, Some(&dir.join(FILE)), |k| {
+        Config::read_with(k, grid, order, seqs)
+    })
+}
+
+/// Weights `graph` reads from `dir/vae`, with optional `(mean, std)` override.
+pub fn weights(
+    dir: &Path,
+    bn_eps: f32,
+    norm: Option<(&[f32], &[f32])>,
+    graph: &Graph,
+) -> Result<Vec<Weight>> {
     let file = File::open(&dir.join("vae/diffusion_pytorch_model.safetensors"))?;
     let find = |p: &[PathSeg]| {
         let name = PathSeg::dotted(p);
         let v = match name.as_str() {
+            "bn.running_mean" if norm.is_some() => norm?.0.to_vec(),
+            "bn.std" if norm.is_some() => norm?.1.to_vec(),
             "bn.std" => (file.floats("bn.running_var").ok()?.iter())
                 .map(|v| (v + bn_eps).sqrt())
                 .collect(),

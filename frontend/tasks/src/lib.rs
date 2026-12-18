@@ -17,6 +17,8 @@ pub mod generate;
 mod generate_test;
 pub mod guided;
 pub mod png;
+#[cfg(test)]
+mod png_test;
 pub mod scopes;
 #[cfg(test)]
 mod scopes_test;

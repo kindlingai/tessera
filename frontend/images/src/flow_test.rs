@@ -42,6 +42,16 @@ fn hold() -> crate::flow::Hold {
 
 #[test]
 fn hold_reaches_known() {
+    let mut rising = [1.; 12];
+    crate::flow::euler(
+        &mut rising,
+        &mut [0., 0.4, 1.],
+        [2, 2],
+        Some(&mut hold()),
+        |_, _| Ok(vec![0.; 12]),
+    )
+    .unwrap();
+    assert!((rising[0] - 0.25).abs() < 1e-6 && rising[3] == 1.);
     let (free, held) = (mock(None), mock(Some(&mut hold())));
     for (i, (f, h)) in free.iter().zip(&held).enumerate() {
         let want = if !(3..9).contains(&i) { 0.25 } else { *f };
@@ -51,8 +61,12 @@ fn hold_reaches_known() {
 
 #[test]
 fn script_holds() {
-    let source = "let start, runs = 0;
+    let source = "let start, runs = 0, completed=0;
+export function integrated(s) {
+  if (s.index!==completed++ || s.width!==2 || s.height!==2) throw new Error('step order');
+}
 export function step(s) {
+  if (s.index!==completed) throw new Error('missing integration');
   if (s.index == 0 && s.phase == 'before' && ++runs > 1) throw new Error('state kept');
   if (s.phase == 'before') { if (s.index == 0) start = s.latents.slice(); return; }
   for (const i of [0, 1, 2, 9, 10, 11]) s.velocity[i] = start[i] - 0.25;

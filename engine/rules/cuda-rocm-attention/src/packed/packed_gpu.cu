@@ -2,6 +2,7 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "rocm_flash.cuh"
+#include "attn_xpre.cuh"
 using namespace tessera;
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
@@ -10,6 +11,7 @@ namespace {
 constexpr float FA2_NEG_INF = -1e30f;
 constexpr float FA2_MASK_CUT = -1e20f;
 constexpr float FA2_LOG2E = 1.4426950408889634f;
+constexpr float FA2_RESCALE = 8.0f;
 
 TESSERA_FN float fmax_fast(float a, float b) {
 #if defined(TESSERA_CUDA)
@@ -74,17 +76,6 @@ TESSERA_FN void mma_packed(float d[4], const u32 a[4], const u32 b[2]) {
     mma::mma_staged_m16n8k16(d, a, b);
 #else
     mma::mma_m16n8k16(d, a, b);
-#endif
-}
-
-TESSERA_FN void fa2_cp_async16(void* dst, const void* src, u32 bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 a = u32(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes)
-                 : "memory");
-#else
-    *reinterpret_cast<uint4*>(dst) =
-        bytes ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
 
@@ -264,11 +255,11 @@ TESSERA_FN Fa2Tile fa2_start(const u32* bounds, u32 s_from[WARPS * QPW * 16u],
 
 #if defined(TESSERA_CUDA)
 
-template <u32 HPAD, u32 NT>
-TESSERA_FN void fa2_stage_tile(u16 (&dst)[64][HPAD], const Fa2In* src, u32 k0, u32 kv_end,
+template <u32 HPAD, u32 NT, u32 BK>
+TESSERA_FN void fa2_stage_tile(u16 (&dst)[BK][HPAD], const Fa2In* src, u32 k0, u32 kv_end,
                                u32 kv_stride, u32 kv_off, u32 hkv, u32 hd, u32 tid) {
-    constexpr u32 CHUNKS = HPAD / 8u, TOTAL = 64u * CHUNKS, ITERS = (TOTAL + NT - 1u) / NT;
-    u32 kt = umin_u32(64u, kv_end - k0);
+    constexpr u32 CHUNKS = HPAD / 8u, TOTAL = BK * CHUNKS, ITERS = (TOTAL + NT - 1u) / NT;
+    u32 kt = umin_u32(BK, kv_end - k0);
     const Fa2In* base = src + u64(kv_off) + u64(hkv) * hd;
 #pragma unroll
     for (u32 it = 0u; it < ITERS; it++) {
@@ -277,7 +268,7 @@ TESSERA_FN void fa2_stage_tile(u16 (&dst)[64][HPAD], const Fa2In* src, u32 k0, u
             u32 kr = idx / CHUNKS, kc = (idx - kr * CHUNKS) * 8u, sc = fa2_swiz<HPAD>(kr, kc);
 #ifdef FA2_X_BF16
             u32 bytes = (kr < kt && kc < hd) ? 16u : 0u;
-            fa2_cp_async16(&dst[kr][sc], bytes ? (base + u64(k0 + kr) * kv_stride + kc) : src, bytes);
+            attn_cp16(&dst[kr][sc], bytes ? (base + u64(k0 + kr) * kv_stride + kc) : src, bytes);
 #else
             if (kr < kt && kc < hd) {
                 const float* p = base + u64(k0 + kr) * kv_stride + kc;
@@ -293,29 +284,29 @@ TESSERA_FN void fa2_stage_tile(u16 (&dst)[64][HPAD], const Fa2In* src, u32 k0, u
     }
 }
 
-template <u32 HPAD, u32 NT>
-TESSERA_FN void fa2_stage_kv(u16 (&dk)[64][HPAD], u16 (&dv)[64][HPAD], const Fa2In* k, const Fa2In* v,
+template <u32 HPAD, u32 NT, u32 BK>
+TESSERA_FN void fa2_stage_kv(u16 (&dk)[BK][HPAD], u16 (&dv)[BK][HPAD], const Fa2In* k, const Fa2In* v,
                              u32 k0, u32 kv_end, u32 k_stride, u32 k_off, u32 v_stride, u32 v_off,
-                             u32 hkv, u32 hd, u32 tid) {
+                             u32 hkv, u32 hd, u32 tid, bool all = false) {
 #ifdef FA2_X_BF16
-    constexpr u32 CHUNKS = HPAD / 8u, TOTAL = 64u * CHUNKS, ITERS = (TOTAL + NT - 1u) / NT;
-    u32 kt = umin_u32(64u, kv_end - k0);
+    constexpr u32 CHUNKS = HPAD / 8u, TOTAL = BK * CHUNKS, ITERS = (TOTAL + NT - 1u) / NT;
+    u32 kt = umin_u32(BK, kv_end - k0);
     const u16* kb = k + u64(k_off) + u64(hkv) * hd + u64(k0) * k_stride;
     const u16* vb = v + u64(v_off) + u64(hkv) * hd + u64(k0) * v_stride;
-    bool full = (kt == 64u && hd == HPAD && k_stride == v_stride);
+    bool full = (kt == BK && hd == HPAD && k_stride == v_stride);
 #pragma unroll
     for (u32 it = 0u; it < ITERS; it++) {
         u32 idx = tid + it * NT;
         if (idx < TOTAL) {
             u32 kr = idx / CHUNKS, kc = (idx - kr * CHUNKS) * 8u, sc = fa2_swiz<HPAD>(kr, kc);
-            if (full) {
+            if (all || full) {
                 u64 off = u64(kr) * k_stride + kc;
-                fa2_cp_async16(&dk[kr][sc], kb + off, 16u);
-                fa2_cp_async16(&dv[kr][sc], vb + off, 16u);
+                attn_cp16(&dk[kr][sc], kb + off, 16u);
+                attn_cp16(&dv[kr][sc], vb + (all ? u64(kr) * v_stride + kc : off), 16u);
             } else {
                 u32 bytes = (kr < kt && kc < hd) ? 16u : 0u;
-                fa2_cp_async16(&dk[kr][sc], bytes ? (kb + u64(kr) * k_stride + kc) : k, bytes);
-                fa2_cp_async16(&dv[kr][sc], bytes ? (vb + u64(kr) * v_stride + kc) : v, bytes);
+                attn_cp16(&dk[kr][sc], bytes ? (kb + u64(kr) * k_stride + kc) : k, bytes);
+                attn_cp16(&dv[kr][sc], bytes ? (vb + u64(kr) * v_stride + kc) : v, bytes);
             }
         }
     }
@@ -324,18 +315,44 @@ TESSERA_FN void fa2_stage_kv(u16 (&dk)[64][HPAD], u16 (&dv)[64][HPAD], const Fa2
 #endif
 }
 
-template <u32 HPAD, u32 WARPS>
+// One tile array: dynamic smem at byte OFF, else static.
+template <class T, bool DYN, u32 OFF>
+TESSERA_FN T& fa2_tile() {
+    if constexpr (DYN) {
+        extern __shared__ __align__(16) uint4 fa2_dyn[];
+        return *reinterpret_cast<T*>(reinterpret_cast<u8*>(fa2_dyn) + OFF);
+    } else {
+        __shared__ __align__(16) T st;
+        return st;
+    }
+}
+
+#ifndef FA2_WIDE_Q
+#define FA2_WIDE_Q 6
+#endif
+
+template <u32 HPAD, u32 WARPS, u32 BK = 64u>
 TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds,
                              Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
                              u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
                              u32 v_stride, u32 v_off) {
     constexpr u32 BQ = WARPS * 16u, NT = WARPS * 32u, KS = HPAD / 16u, DT = HPAD / 8u;
+    constexpr u32 NP = BK / 16u, NTILES = BK / 8u;
+    constexpr u32 Q_SK = (HPAD >= 256u) ? (WARPS >= 8u ? FA2_WIDE_Q : 7u) : 0u, Q_RK = KS - Q_SK;
 #ifdef FA2_X_BF16
-    constexpr bool DBUF = (HPAD <= 80u);
+    constexpr bool DBUF = (HPAD <= 80u) || (HPAD >= 256u && WARPS >= 8u);
 #else
     constexpr bool DBUF = false;
 #endif
-    __shared__ __align__(16) u16 s_k[DBUF ? 2u : 1u][64][HPAD], s_v[DBUF ? 2u : 1u][64][HPAD];
+    // The 8-warp tile keeps its tiles in dynamic smem.
+    constexpr bool DYN = (HPAD >= 256u && WARPS >= 8u);
+    constexpr bool QS = Q_SK > 0u;
+    using Kv = u16[DBUF ? 2u : 1u][BK][HPAD];
+    using Qs = u32[QS ? WARPS : 1u][QS ? Q_SK : 1u][QS ? 32u : 1u][QS ? 4u : 1u];
+    // Separate arrays: one struct makes the d80 tile spill.
+    Kv& s_k = fa2_tile<Kv, DYN, 0u>();
+    Kv& s_v = fa2_tile<Kv, DYN, sizeof(Kv)>();
+    Qs& s_q = fa2_tile<Qs, DYN, 2u * sizeof(Kv)>();
     __shared__ u32 s_from[BQ], s_to[BQ], s_wmin[WARPS], s_wmax[WARPS], s_wtr[WARPS][4], s_meta[4];
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -350,9 +367,13 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
         s_meta[0] = tile.hq; s_meta[1] = tile.q0; s_meta[2] = tile.hkv; s_meta[3] = tile.kv_end;
     }
     u32 kv_start = tile.kv_start, kv_end = tile.kv_end;
+#ifdef FA2_FULL_TILES
+    bool uniform = __syncthreads_and(tr[0].w_max_from == kv_start && tr[0].w_min_to == kv_end);
+#else
     prim::block_sync();
+#endif
 
-    u32 q_frag[KS][4];
+    u32 q_frag[Q_RK][4];
     {
         u32 r = lane >> 2u, c = (lane & 3u) << 1u;
         u32 q_row0 = tile.q0 + warp * 16u + r, q_row1 = q_row0 + 8u;
@@ -361,10 +382,19 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #pragma unroll
         for (u32 ks = 0u; ks < KS; ks++) {
             u32 col0 = ks * 16u + c, col1 = col0 + 8u;
-            q_frag[ks][0] = (qp0 != nullptr && col0 < hd) ? load_q_mma(qp0 + col0, tile.sc_l2) : 0u;
-            q_frag[ks][1] = (qp1 != nullptr && col0 < hd) ? load_q_mma(qp1 + col0, tile.sc_l2) : 0u;
-            q_frag[ks][2] = (qp0 != nullptr && col1 < hd) ? load_q_mma(qp0 + col1, tile.sc_l2) : 0u;
-            q_frag[ks][3] = (qp1 != nullptr && col1 < hd) ? load_q_mma(qp1 + col1, tile.sc_l2) : 0u;
+            u32 q0v = (qp0 != nullptr && col0 < hd) ? load_q_mma(qp0 + col0, tile.sc_l2) : 0u;
+            u32 q1v = (qp1 != nullptr && col0 < hd) ? load_q_mma(qp1 + col0, tile.sc_l2) : 0u;
+            u32 q2v = (qp0 != nullptr && col1 < hd) ? load_q_mma(qp0 + col1, tile.sc_l2) : 0u;
+            u32 q3v = (qp1 != nullptr && col1 < hd) ? load_q_mma(qp1 + col1, tile.sc_l2) : 0u;
+            if constexpr (Q_SK > 0u) {
+                if (ks < Q_RK) {
+                    q_frag[ks][0] = q0v; q_frag[ks][1] = q1v; q_frag[ks][2] = q2v; q_frag[ks][3] = q3v;
+                } else {
+                    *reinterpret_cast<uint4*>(s_q[warp][ks - Q_RK][lane]) = make_uint4(q0v, q1v, q2v, q3v);
+                }
+            } else {
+                q_frag[ks][0] = q0v; q_frag[ks][1] = q1v; q_frag[ks][2] = q2v; q_frag[ks][3] = q3v;
+            }
         }
     }
 
@@ -372,46 +402,55 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
     float m_max0 = FA2_NEG_INF, m_max1 = FA2_NEG_INF, l_sum0 = 0.0f, l_sum1 = 0.0f;
     if (kv_start < kv_end) {
         if constexpr (DBUF) {
-            fa2_stage_kv<HPAD, NT>(s_k[0], s_v[0], k, v, kv_start, kv_end, k_stride, k_off,
-                                   v_stride, v_off, s_meta[2], hd, tid);
+            fa2_stage_kv<HPAD, NT, BK>(s_k[0], s_v[0], k, v, kv_start, kv_end, k_stride, k_off,
+                                       v_stride, v_off, s_meta[2], hd, tid);
         } else {
-            fa2_stage_tile<HPAD, NT>(s_k[0], k, kv_start, kv_end, k_stride, k_off, s_meta[2], hd, tid);
+            fa2_stage_tile<HPAD, NT, BK>(s_k[0], k, kv_start, kv_end, k_stride, k_off, s_meta[2], hd, tid);
         }
         fa2_cp_commit();
     }
 
     u32 buf = 0u;
-    for (u32 k0 = kv_start; k0 < kv_end; k0 += 64u) {
-        u32 next_k0 = k0 + 64u, hkv = s_meta[2], bi = DBUF ? buf : 0u;
+#ifdef FA2_FULL_TILES
+    auto step = [&](u32 k0, bool all) {
+#else
+    // One loop: small tiles do not spill at 128 registers.
+    for (u32 k0 = kv_start; k0 < kv_end; k0 += BK) {
+        constexpr bool all = false;
+#endif
+        u32 next_k0 = k0 + BK, hkv = s_meta[2], bi = DBUF ? buf : 0u;
         fa2_cp_wait0();
         prim::block_sync();
         if constexpr (DBUF) {
-            if (next_k0 < kv_end) {
-                fa2_stage_kv<HPAD, NT>(s_k[buf ^ 1u], s_v[buf ^ 1u], k, v, next_k0, kv_end,
-                                       k_stride, k_off, v_stride, v_off, hkv, hd, tid);
+            if (all || next_k0 < kv_end) {
+                fa2_stage_kv<HPAD, NT, BK>(s_k[buf ^ 1u], s_v[buf ^ 1u], k, v, next_k0, kv_end,
+                                           k_stride, k_off, v_stride, v_off, hkv, hd, tid, all);
                 fa2_cp_commit();
             }
         } else {
-            fa2_stage_tile<HPAD, NT>(s_v[0], v, k0, kv_end, v_stride, v_off, hkv, hd, tid);
+            fa2_stage_tile<HPAD, NT, BK>(s_v[0], v, k0, kv_end, v_stride, v_off, hkv, hd, tid);
             fa2_cp_commit();
         }
 
-        u32 w_min_f = s_wtr[warp][0], w_max_t = s_wtr[warp][3];
-        bool warp_on = (w_min_f < w_max_t) && (next_k0 > w_min_f) && (k0 < w_max_t);
-        float sc[8][4] = {};
+        bool warp_on = true;
+        if (!all) {
+            u32 lo = s_wtr[warp][0], hi = s_wtr[warp][3];
+            warp_on = lo < hi && next_k0 > lo && k0 < hi;
+        }
+        float sc[NTILES][4] = {};
         if (warp_on) {
             u32 krow_l = (lane & 7u) + ((lane >> 4u) << 3u), kcol_off = ((lane >> 3u) & 1u) << 3u;
-            if constexpr (DBUF) {
+            if constexpr (DBUF && Q_SK == 0u) {
                 u32 b0[4], b1[4];
                 mma::ldmatrix_x4(b0, &s_k[bi][krow_l][fa2_swiz<HPAD>(krow_l, kcol_off)]);
 #pragma unroll
                 for (u32 ks = 0u; ks < KS; ks++) {
 #pragma unroll
-                    for (u32 np = 0u; np < 4u; np++) {
-                        u32 step = ks * 4u + np;
-                        if (step + 1u < KS * 4u) {
-                            u32 krn = ((np == 3u) ? 0u : (np + 1u)) * 16u + krow_l;
-                            u32 kcn = ((np == 3u) ? (ks + 1u) : ks) * 16u + kcol_off;
+                    for (u32 np = 0u; np < NP; np++) {
+                        u32 step = ks * NP + np;
+                        if (step + 1u < KS * NP) {
+                            u32 krn = ((np == NP - 1u) ? 0u : (np + 1u)) * 16u + krow_l;
+                            u32 kcn = ((np == NP - 1u) ? (ks + 1u) : ks) * 16u + kcol_off;
                             mma::ldmatrix_x4((step & 1u) ? b0 : b1, &s_k[bi][krn][fa2_swiz<HPAD>(krn, kcn)]);
                         }
                         u32* bc = (step & 1u) ? b1 : b0;
@@ -423,12 +462,23 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #pragma unroll
                 for (u32 ks = 0u; ks < KS; ks++) {
                     u32 kcol = ks * 16u + kcol_off;
+                    u32 qt[4];
+                    if constexpr (Q_SK > 0u) {
+                        if (ks < Q_RK) {
+                            qt[0] = q_frag[ks][0]; qt[1] = q_frag[ks][1]; qt[2] = q_frag[ks][2]; qt[3] = q_frag[ks][3];
+                        } else {
+                            uint4 v = *reinterpret_cast<const uint4*>(s_q[warp][ks - Q_RK][lane]);
+                            qt[0] = v.x; qt[1] = v.y; qt[2] = v.z; qt[3] = v.w;
+                        }
+                    } else {
+                        qt[0] = q_frag[ks][0]; qt[1] = q_frag[ks][1]; qt[2] = q_frag[ks][2]; qt[3] = q_frag[ks][3];
+                    }
 #pragma unroll
-                    for (u32 np = 0u; np < 4u; np++) {
+                    for (u32 np = 0u; np < NP; np++) {
                         u32 kr = np * 16u + krow_l, b[4];
-                        mma::ldmatrix_x4(b, &s_k[0][kr][fa2_swiz<HPAD>(kr, kcol)]);
-                        mma_packed(sc[np * 2u], q_frag[ks], b);
-                        mma_packed(sc[np * 2u + 1u], q_frag[ks], b + 2);
+                        mma::ldmatrix_x4(b, &s_k[bi][kr][fa2_swiz<HPAD>(kr, kcol)]);
+                        mma_packed(sc[np * 2u], qt, b);
+                        mma_packed(sc[np * 2u + 1u], qt, b + 2);
                     }
                 }
             }
@@ -437,16 +487,16 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             fa2_cp_wait0();
             prim::block_sync();
             if (next_k0 < kv_end) {
-                fa2_stage_tile<HPAD, NT>(s_k[0], k, next_k0, kv_end, k_stride, k_off, hkv, hd, tid);
+                fa2_stage_tile<HPAD, NT, BK>(s_k[0], k, next_k0, kv_end, k_stride, k_off, hkv, hd, tid);
                 fa2_cp_commit();
             }
         }
         if (warp_on) {
-            bool all_in = (k0 >= s_wtr[warp][1]) && (next_k0 <= s_wtr[warp][2]);
+            bool all_in = all || (k0 >= s_wtr[warp][1] && next_k0 <= s_wtr[warp][2]);
             float rmax0 = FA2_NEG_INF, rmax1 = FA2_NEG_INF;
             if (all_in) {
 #pragma unroll
-                for (u32 nt = 0u; nt < 8u; nt++) {
+                for (u32 nt = 0u; nt < NTILES; nt++) {
                     rmax0 = fmax_fast(rmax0, fmax_fast(sc[nt][0], sc[nt][1]));
                     rmax1 = fmax_fast(rmax1, fmax_fast(sc[nt][2], sc[nt][3]));
                 }
@@ -454,7 +504,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
                 u32 row_base = warp * 16u + (lane >> 2u), c = (lane & 3u) << 1u;
                 u32 wf0 = s_from[row_base], wt0 = s_to[row_base], wf1 = s_from[row_base + 8u], wt1 = s_to[row_base + 8u];
 #pragma unroll
-                for (u32 nt = 0u; nt < 8u; nt++) {
+                for (u32 nt = 0u; nt < NTILES; nt++) {
                     u32 kp0 = k0 + nt * 8u + c, kp1 = kp0 + 1u;
                     if (kp0 < wf0 || kp0 >= wt0) sc[nt][0] = FA2_NEG_INF;
                     if (kp1 < wf0 || kp1 >= wt0) sc[nt][1] = FA2_NEG_INF;
@@ -467,6 +517,11 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 1)); rmax0 = fmax_fast(rmax0, __shfl_xor_sync(0xffffffffu, rmax0, 2));
             rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 1)); rmax1 = fmax_fast(rmax1, __shfl_xor_sync(0xffffffffu, rmax1, 2));
             float m_new0 = fmax_fast(m_max0, rmax0), m_new1 = fmax_fast(m_max1, rmax1);
+            if constexpr (HPAD >= 256u && WARPS >= 8u) {
+                // Keep a stale max until scores pass it by 2^8.
+                m_new0 = (m_new0 > m_max0 + FA2_RESCALE) ? m_new0 : m_max0;
+                m_new1 = (m_new1 > m_max1 + FA2_RESCALE) ? m_new1 : m_max1;
+            }
             if (__any_sync(0xffffffffu, m_new0 > m_max0)) {
                 float a0 = (m_max0 > FA2_MASK_CUT) ? exp2_fast(m_max0 - m_new0) : 0.0f;
 #pragma unroll
@@ -483,7 +538,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             float rsum0 = 0.0f, rsum1 = 0.0f;
             u32 vrow_off = lane & 15u, vcol_off = (lane >> 4u) << 3u;
 #pragma unroll
-            for (u32 ks = 0u; ks < 4u; ks++) {
+            for (u32 ks = 0u; ks < NP; ks++) {
                 u32 pf[4], n0 = ks * 2u, n1 = n0 + 1u;
                 float p00 = exp2_fast(sc[n0][0] - mm0), p01 = exp2_fast(sc[n0][1] - mm0);
                 float p02 = exp2_fast(sc[n0][2] - mm1), p03 = exp2_fast(sc[n0][3] - mm1);
@@ -505,11 +560,32 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
             l_sum0 += rsum0; l_sum1 += rsum1; m_max0 = m_new0; m_max1 = m_new1;
         }
         if constexpr (DBUF) buf ^= 1u;
+#ifdef FA2_FULL_TILES
+    };
+
+    u32 k0 = kv_start;
+    if constexpr (DYN && DBUF) {
+        // Keep the original K origin, including unaligned starts.
+        if (uniform && hd == HPAD && kv_start < kv_end) {
+            // Each iteration prefetches another complete tile.
+            for (; kv_end - k0 >= 2u * BK; k0 += BK) step(k0, true);
+        }
     }
+    for (; k0 < kv_end; k0 += BK) step(k0, false);
+#else
+    }
+#endif
 
     u32 r = lane >> 2u, c = (lane & 3u) << 1u;
     u32 q_row0 = s_meta[1] + warp * 16u + r, q_row1 = q_row0 + 8u, hq = s_meta[0];
     float inv0 = (l_sum0 > 0.0f) ? (1.0f / l_sum0) : 0.0f, inv1 = (l_sum1 > 0.0f) ? (1.0f / l_sum1) : 0.0f;
+#ifdef FA2_XPRE
+    if constexpr (DYN) {
+        attn_xpre(o_acc, inv0, inv1, q_row0 < m, q_row1 < m, reinterpret_cast<u8*>(o),
+                  m, s_meta[1] / BQ, hq, heads);
+        return;
+    }
+#endif
     Fa2Out* op0 = (q_row0 < m) ? (o + (u64(q_row0) * heads + hq) * hd) : nullptr;
     Fa2Out* op1 = (q_row1 < m) ? (o + (u64(q_row1) * heads + hq) * hd) : nullptr;
 #pragma unroll
@@ -786,14 +862,16 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #else
 #define FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD) ((CW) == 4u ? 2 : ((HPAD) <= 80u ? 2 : 1))
 #endif
-#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB, RDW)                                     \
+#define FA2_PACKED_CUDA_DEF(NAME, HPAD, CW, CBK)                                                  \
     extern "C" __global__ __launch_bounds__(CW * 32, FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD)) void   \
         NAME(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds, Fa2Out* o,        \
              float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride,       \
              u32 q_off, u32 k_stride, u32 k_off, u32 v_stride, u32 v_off) {                       \
-        fa2_cuda_run<HPAD, CW>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd, causal,         \
-                               q_stride, q_off, k_stride, k_off, v_stride, v_off);                \
+        fa2_cuda_run<HPAD, CW, CBK>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd, causal,    \
+                                    q_stride, q_off, k_stride, k_off, v_stride, v_off);           \
     }
+#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB, RDW)                                     \
+    FA2_PACKED_CUDA_DEF(NAME, HPAD, CW, 64u)
 #else
 #ifdef FA2_PACKED_WAVES
 #define FA2_ROCM_BOUNDS(RW, DW) \
@@ -817,6 +895,10 @@ FA2_PACKED_DEF(fa2_packed_d16, 16u, 4u, 1u, 4u, 64u, false, 4)
 FA2_PACKED_DEF(fa2_packed_d64, 64u, 8u, 2u, 16u, 64u, true, 8)
 FA2_PACKED_DEF(fa2_packed_d80, 80u, 8u, 2u, 16u, 32u, true, 8)
 FA2_PACKED_DEF(fa2_packed_d128, 128u, 8u, 1u, 16u, 32u, true, 8)
+#if defined(TESSERA_CUDA)
+FA2_PACKED_CUDA_DEF(fa2_packed_d256, 256u, 4u, 32u)
+FA2_PACKED_CUDA_DEF(fa2_packed_d256_w8, 256u, 8u, 32u)
+#endif
 
 #undef FA2_PACKED_DEF
 #ifdef FA2_PACKED_CUDA_MIN_BLOCKS

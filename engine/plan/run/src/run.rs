@@ -261,11 +261,8 @@ impl Base {
 }
 /// The slots of `weight` among `weights`.
 fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
-    weights
-        .iter()
-        .filter(|l| l.weight == weight)
-        .copied()
-        .collect()
+    let slots = weights.iter().filter(|l| l.weight == weight);
+    slots.copied().collect()
 }
 /// Whether `slot` holds `dtype` values as they are.
 fn plain(slot: Slot, dtype: DType) -> bool {
@@ -276,11 +273,9 @@ fn plain(slot: Slot, dtype: DType) -> bool {
 fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> {
     let (axes, dims) = l.slot.axes();
     let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
+    let form = l.slot.form.name();
     match packed.len() > l.bytes() {
-        true => Err(Error::WeightSize {
-            weight,
-            form: l.slot.form.name(),
-        }),
+        true => Err(Error::WeightSize { weight, form }),
         false => Ok(packed),
     }
 }
@@ -540,6 +535,10 @@ pub trait Run {
     }
     /// Invalidates any suspended slice frame held by this runner.
     fn clear_stash(&mut self) {}
+    /// Frees scratch where it can. The next replan binds afresh.
+    fn drop_scratch(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     /// Drops cached plans and graphs, trimming host heap.
     fn trim_caches(&mut self) -> Result<(), Error> {
         Ok(())

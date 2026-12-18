@@ -1,0 +1,56 @@
+{
+ "version": 1,
+ "families": [
+  {
+   "family": "ideogram-4.6-dev",
+   "aliases": [
+    "ideogram",
+    "ideogram 4.6",
+    "ideogram 4.6 dev",
+    "ideogram-ai/Ideogram-4.6-dev"
+   ],
+   "license": "other",
+   "gated": true,
+   "picks": [
+    {
+     "recipe": "ideogram-4.6-dev",
+     "needs": {
+      "bytes": 34000000000,
+      "profiles": {
+       "blackwell": 25200000000,
+       "gb10": 35400000000
+      },
+      "arch": "ideogram46",
+      "tesserax": ">=0.4.8"
+     },
+     "tested": []
+    }
+   ]
+  },
+  {
+   "family": "ideogram-4.6-dev-fp8",
+   "aliases": [
+    "ideogram fp8",
+    "ideogram 4.6 fp8",
+    "ideogram-ai/Ideogram-4.6-dev-fp8"
+   ],
+   "license": "other",
+   "gated": true,
+   "picks": [
+    {
+     "recipe": "ideogram-4.6-dev-fp8",
+     "needs": {
+      "bytes": 34000000000,
+      "profiles": {
+       "blackwell": 25500000000,
+       "gb10": 36200000000
+      },
+      "arch": "ideogram46",
+      "tesserax": ">=0.4.8"
+     },
+     "tested": []
+    }
+   ]
+  }
+ ]
+}

@@ -122,16 +122,18 @@ pub(crate) fn answer(name: &str, make: Option<&dyn GenerateVideo>, req: &Request
     let info = json!({"fps": video.fps, "frames": video.frames.len(), "sample_rate": video.rate});
     let mut files = vec![("clip.json".to_string(), info.to_string().into_bytes())];
     for (i, frame) in video.frames.iter().enumerate() {
-        files.push((format!("frame_{i:05}.png"), png::encode(frame)));
+        let png = match png::encode(frame) {
+            Ok(png) => png,
+            Err(e) => return fail(500, e.to_string(), None),
+        };
+        files.push((format!("frame_{i:05}.png"), png));
     }
     files.push(("audio.wav".into(), wav(&video.audio, video.rate)));
     let bytes = tar(&files);
     VIDEO_SECONDS.observe(started.elapsed().as_micros() as u64);
-    Response {
-        status: 200,
-        body: Body::Full {
-            content_type: "application/x-tar",
-            bytes,
-        },
-    }
+    let body = Body::Full {
+        content_type: "application/x-tar",
+        bytes,
+    };
+    Response::new(200, body)
 }

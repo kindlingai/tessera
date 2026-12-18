@@ -132,6 +132,16 @@ fn packed_gpu_selection() {
             check_single(&packed_graph(h, hk, d, c), 128, &dev, want);
         }
     }
+    assert!(packed_cuda_source().contains("fa2_packed_d256"));
+    let cu_dev = Device::default().on(mock_gpu("cuda", "sm_120"));
+    let d256 = packed_graph(18, 18, 256, false);
+    check_single(&d256, 128, &cu_dev, "flash_packed_cuda");
+    check_single(
+        &packed_graph(4, 4, 192, false),
+        128,
+        &cu_dev,
+        "flash_packed_cuda",
+    );
     for (be, arch, want, backend) in [
         ("cuda", "sm_120", "flash_packed_cuda", Backend::Cuda),
         ("rocm", "gfx1151", "flash_packed_rocm", Backend::Rocm),
@@ -165,7 +175,9 @@ fn packed_gpu_parity() {
         ([16, 16, 64], &[256, 73], false),
         ([16, 16, 72], &[196, 68], false),
         ([4, 2, 16], &[13, 21], true),
+        ([18, 6, 256], &[31, 257], false),
     ];
+    let cases = cases.iter().filter(|c| c.0[2] < 256 || be == Backend::Cuda);
     for &([h, hk, d], lens, causal) in cases {
         let m: usize = lens.iter().sum();
         let g = packed_graph(h as u64, hk as u64, d as u64, causal);
@@ -176,24 +188,45 @@ fn packed_gpu_parity() {
         let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         assert!(cos >= 0.99999, "{want_name} h={h} d={d} cos={cos}");
     }
-    for (h, d, lens, c) in [
+    let mut strided: Vec<(usize, usize, &[usize], bool)> = vec![
         (4usize, 16usize, &[13usize, 21][..], true),
         (16, 64, &[129, 73], false),
         (16, 72, &[196, 68], false),
         (16, 80, &[196, 68], false),
         (16, 128, &[64, 19, 45], true),
-    ] {
+    ];
+    if be == Backend::Cuda {
+        strided.push((18, 256, &[31, 257], false));
+        strided.push((18, 256, &[45, 37], true));
+        strided.push((4, 192, &[45, 37], false));
+    }
+    for (h, d, lens, c) in strided {
         let m: usize = lens.iter().sum();
         let bounds = row_bounds(lens);
         let qkv = rng.scaled(&[m, 3 * h * d], false, 0.5);
         let g_ref = fused_qkv_graph(h as u64, d as u64, c, DType::F32);
         let want = run(&g_ref, &[], 0, &[qkv.clone(), bounds.clone()]).unwrap();
-        for (dt, pins, min_cos) in [
-            (DType::F32, Pins::default(), 0.99999),
-            (DType::Bf16, bf16_pins(), 0.9999),
-        ] {
+        // Width 256 also runs the 8-warp tile here.
+        let wide = common::with_knobs(
+            &dev,
+            &[
+                "flash_packed_cuda:wide_rows=1",
+                "flash_packed_cuda:full_tiles=1",
+            ],
+        );
+        let devs = if d == 256 {
+            vec![&dev, &wide]
+        } else {
+            vec![&dev]
+        };
+        for (dt, pins, min_cos, at) in devs.into_iter().flat_map(|dv| {
+            [
+                (DType::F32, Pins::default(), 0.99999, dv),
+                (DType::Bf16, bf16_pins(), 0.9999, dv),
+            ]
+        }) {
             let g = fused_qkv_graph(h as u64, d as u64, c, dt);
-            let plan = check_single(&g, m as u64, &dev.clone().pinned(pins), want_name);
+            let plan = check_single(&g, m as u64, &at.clone().pinned(pins), want_name);
             let x = if dt == DType::Bf16 {
                 to_bf16(&qkv)
             } else {

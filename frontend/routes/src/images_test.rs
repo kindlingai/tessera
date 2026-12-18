@@ -13,13 +13,23 @@ impl GenerateImage for Refusing {
             rectangular: false,
         }
     }
-    fn generate(&self, _: &str, _: usize, _: u32, _: [usize; 2]) -> Result<Vec<Image>, Error> {
+    fn generate(&self, _: &str, _: usize, _: u64, _: [usize; 2]) -> Result<Vec<Image>, Error> {
         Err(Box::new(Refused("too long".into(), "prompt")))
     }
 }
 #[test]
 fn pictures() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
+    // A strict server refuses `quality`, a lenient one drops it.
+    let body = json!({"prompt": "a duck", "n": 2, "size": "4x4", "seed": 7, "quality": "hd"});
+    let (status, got) = json(&slot, "/v1/images/generations", Some(body.clone()));
+    assert_eq!((status, got["data"].as_array().unwrap().len()), (200, 2));
+    let strict = loaded(&Arc::new(MockGenerator::default()), true);
+    refused(&strict, "/v1/images/generations", body, "quality");
+    let (status, missing) = json(&slot, "/v1/images/variations", Some(json!({})));
+    assert!(status == 404 && missing["error"]["code"].is_null());
+    let wide = json!({"prompt": "a", "aspect_ratio": "2:1"});
+    assert_eq!(json(&slot, "/v1/images/generations", Some(wide)).0, 200);
     for size in ["4x4", "8x4", "4x8", "16x4"] {
         let body = json!({"prompt": "a duck", "n": 2, "size": size, "seed": 7});
         let (status, got) = json(&slot, "/v1/images/generations", Some(body));
@@ -35,6 +45,9 @@ fn pictures() {
         ("size", json!("wide")),
         ("n", json!(11)),
         ("response_format", json!("url")),
+        ("prompt", json!(["a simple painter", "takes one prompt"])),
+        ("stream", json!(true)),
+        ("background", json!("transparent")),
     ] {
         refused(
             &slot,
@@ -53,6 +66,8 @@ fn pictures() {
         json!({"prompt": "x", "size": "4x2"}),
         "size",
     );
+    let wide = json!({"prompt": "x", "aspect_ratio": "2:1"});
+    refused(&bad, "/v1/images/generations", wide, "aspect_ratio");
     refused(
         &bad,
         "/v1/images/generations",

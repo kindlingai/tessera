@@ -2,11 +2,17 @@
 
 use crate::merge::{SliceOp, merge_floats, merge_packed};
 use crate::spec::glob_match;
-use crate::{Apply, Failure, OverlayFile, OverlaySpec, Term, fit_term, load_terms};
+use crate::{
+    Apply, EntryKind, Failure, Modules, OverlayFile, OverlaySpec, Term, finite_factor, fit_term,
+    load_terms,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::Filed;
+
+/// Stems an unresolved-entry error names.
+const UNRESOLVED_SHOWN: usize = 8;
 
 fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<(String, SliceOp)> {
     let direct = if stem.ends_with(".bias") {
@@ -24,7 +30,16 @@ fn resolve_target(stem: &str, base_shapes: &HashMap<String, Vec<usize>>) -> Vec<
     if base_shapes.contains_key(&with_model) {
         return vec![(with_model, SliceOp::Full)];
     }
+    if let Some(bare) = direct.strip_prefix("model.")
+        && base_shapes.contains_key(bare)
+    {
+        return vec![(bare.to_string(), SliceOp::Full)];
+    }
     crate::mapped_targets(stem)
+}
+
+fn merge_error(e: Failure) -> CpError {
+    CpError::Format(e.to_string())
 }
 
 /// Checkpoint wrapper that merges overlays on float weight reads.
@@ -41,6 +56,15 @@ pub type LoraOffer = OverlayOffer;
 impl OverlayOffer {
     /// Wraps `base` with one or more weight overlays.
     pub fn open(base: Box<dyn Offer>, specs: &[OverlaySpec]) -> Result<Self, Failure> {
+        Self::named(base, specs, None)
+    }
+
+    /// `open`, with stems renamed to the names of `modules`.
+    pub fn named(
+        base: Box<dyn Offer>,
+        specs: &[OverlaySpec],
+        modules: Option<&Modules>,
+    ) -> Result<Self, Failure> {
         let base_slices = base.slices();
         let mut base_shapes = HashMap::with_capacity(base_slices.len());
         let mut slices = HashMap::with_capacity(base_slices.len());
@@ -54,9 +78,10 @@ impl OverlayOffer {
             if spec.apply == Apply::Graph {
                 return Err("apply=graph is unsupported on direct checkpoint offers".into());
             }
-            let file = OverlayFile::open(spec)?;
+            let file = OverlayFile::named(spec, modules)?;
             let idx = files.len();
             let mut added = 0usize;
+            let mut unresolved = Vec::new();
             let single_explicit = file.entries().len() == 1
                 && spec.tensor.as_deref().is_some_and(|t| !t.contains('*'));
             for entry in file.entries() {
@@ -72,14 +97,33 @@ impl OverlayOffer {
                         continue;
                     }
                 }
+                if targets.is_empty() || targets.iter().any(|(t, _)| !base_shapes.contains_key(t)) {
+                    if let Some(module) = entry.stem.strip_suffix(".bias")
+                        && resolve_target(module, &base_shapes)
+                            .iter()
+                            .any(|(t, _)| base_shapes.contains_key(t))
+                    {
+                        return Err(format!("`{module}` has no bias for a bias delta").into());
+                    }
+                    unresolved.push(entry.stem.as_str());
+                    continue;
+                }
                 for (target, op) in targets {
-                    let base_shape = base_shapes.get(&target).ok_or_else(|| {
-                        format!("overlay `{}` targets missing `{target}`", entry.stem)
-                    })?;
-                    let term = fit_term(idx, entry, &target, base_shape, op, spec.side)?;
-                    terms.entry(target).or_default().push(term);
+                    let term = fit_term(idx, entry, &target, &base_shapes[&target], op, spec.side)?;
+                    if entry.kind.scale() != Some(0.0) {
+                        terms.entry(target).or_default().push(term);
+                    }
                     added += 1;
                 }
+            }
+            if !unresolved.is_empty() {
+                let shown = unresolved[..unresolved.len().min(UNRESOLVED_SHOWN)].join(", ");
+                return Err(format!(
+                    "{}: base weights missing for {} overlay entries: {shown}",
+                    spec.path.display(),
+                    unresolved.len()
+                )
+                .into());
             }
             if added == 0 {
                 return Err("no matching base weights in overlay file".into());
@@ -92,6 +136,29 @@ impl OverlayOffer {
             terms,
             slices,
         })
+    }
+
+    /// Base weights that an overlay with a nonzero scale changes.
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        self.terms.keys().map(String::as_str)
+    }
+
+    /// Fails on NaN or Inf in any adapter tensor.
+    pub fn check_factors(&self) -> Result<(), Failure> {
+        for file in &self.files {
+            for entry in file.entries() {
+                let names = match &entry.kind {
+                    EntryKind::LowRank { a, b, .. } => vec![a.as_str(), b],
+                    EntryKind::Diff { name, .. } => vec![name.as_str()],
+                    EntryKind::Adapter(adapter) => adapter.tensors(),
+                    EntryKind::Spectral { .. } | EntryKind::Replace { .. } => Vec::new(),
+                };
+                for name in names {
+                    finite_factor(file.floats(name)?)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -111,8 +178,8 @@ impl Offer for OverlayOffer {
     fn floats(&self, name: &str) -> Result<Vec<f32>, CpError> {
         let mut w = self.base.floats(name)?;
         if let Some(terms) = self.terms.get(name) {
-            let loaded = load_terms(&self.files, terms)?;
-            merge_floats(&mut w, &self.slices[name].shape, &loaded);
+            let mut loaded = load_terms(&self.files, terms)?;
+            merge_floats(&mut w, &self.slices[name].shape, &mut loaded).map_err(merge_error)?;
         }
         Ok(w)
     }
@@ -140,8 +207,8 @@ impl Offer for OverlayOffer {
                     )));
                 }
             };
-            let loaded = load_terms(&self.files, terms)?;
-            merge_packed(&mut raw, &slice.shape, &loaded, bf16);
+            let mut loaded = load_terms(&self.files, terms)?;
+            merge_packed(&mut raw, &slice.shape, &mut loaded, bf16).map_err(merge_error)?;
         }
         Ok(raw)
     }
@@ -174,7 +241,7 @@ impl Offer for OverlayOffer {
         if !self.terms.contains_key(name) {
             return self.base.packed_share(name, rows);
         }
-        self.packed(name)
+        self.packed_rows(name, rows)
     }
 
     fn packed_axis(
@@ -186,7 +253,11 @@ impl Offer for OverlayOffer {
         if !self.terms.contains_key(name) {
             return self.base.packed_axis(name, axis, range);
         }
-        self.packed(name)
+        match axis {
+            0 => self.packed_rows(name, range),
+            // The whole tensor: the loader cuts the rank's share.
+            _ => self.packed(name),
+        }
     }
 
     fn packed_axes(

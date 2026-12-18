@@ -183,6 +183,7 @@ pub struct Step {
     pub index: usize,
     pub steps: usize,
     pub sigma: f32,
+    pub end: f32,
     /// The time this step moves to, which `after` may change.
     pub next: f32,
     /// Latent `[height, width]` tokens.
@@ -191,8 +192,24 @@ pub struct Step {
     pub channels: usize,
 }
 
+impl Step {
+    /// Time returned by the hook, checked before Euler integration.
+    pub fn checked_next(&self) -> Result<f32, Error> {
+        if self.next.is_finite() {
+            Ok(self.next)
+        } else {
+            Err(format!("step {}: the hook set time {}", self.index, self.next).into())
+        }
+    }
+}
+
 /// Code that runs around each velocity call.
 pub trait Hook {
+    /// Receives integrated latents after a step.
+    fn integrated(&mut self, _: &Step, _: &mut [f32]) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn before(&mut self, step: &Step, latents: &mut [f32]) -> Result<(), Error>;
     fn after(
         &mut self,
@@ -226,6 +243,7 @@ pub(crate) fn euler(
             index,
             steps,
             sigma,
+            end: sigmas[steps],
             next,
             grid,
             channels,
@@ -236,14 +254,14 @@ pub(crate) fn euler(
         let mut v = velocity(x, [sigma, next])?;
         if let Some(hook) = hook.as_deref_mut() {
             hook.after(&mut step, x, &mut v)?;
-            if !step.next.is_finite() {
-                return Err(format!("step {index}: the hook set time {}", step.next).into());
-            }
-            sigmas[index + 1] = step.next;
+            sigmas[index + 1] = step.checked_next()?;
         }
         x.iter_mut()
             .zip(&v)
             .for_each(|(x, v)| *x += (sigmas[index + 1] - sigma) * v);
+        if let Some(hook) = hook.as_deref_mut() {
+            hook.integrated(&step, x)?;
+        }
     }
     Ok(())
 }
@@ -268,16 +286,24 @@ impl Hold {
 impl Hook for Hold {
     fn before(&mut self, step: &Step, latents: &mut [f32]) -> Result<(), Error> {
         if step.index == 0 {
-            self.start = (step.sigma, latents.to_vec());
+            let span = step.end - step.sigma;
+            if !span.is_finite()
+                || span == 0.0
+                || self.known.len() != latents.len()
+                || self.mask.len().checked_mul(step.channels) != Some(latents.len())
+            {
+                return Err("invalid hold interval or latent shape".into());
+            }
+            self.start = (span, latents.to_vec());
         }
         Ok(())
     }
 
     fn after(&mut self, step: &mut Step, _: &mut [f32], v: &mut [f32]) -> Result<(), Error> {
-        let (sigma, start) = (self.start.0, &self.start.1);
+        let (span, start) = (self.start.0, &self.start.1);
         for (token, _) in self.mask.iter().enumerate().filter(|m| *m.1) {
             for i in token * step.channels..(token + 1) * step.channels {
-                v[i] = (start[i] - self.known[i]) / sigma;
+                v[i] = (self.known[i] - start[i]) / span;
             }
         }
         Ok(())
@@ -310,17 +336,30 @@ impl Scripted {
             "index": step.index,
             "steps": step.steps,
             "sigma": step.sigma,
+            "end":step.end,
             "next": step.next,
             "height": step.grid[0],
             "width": step.grid[1],
             "side": step.grid[1],
             "channels": step.channels,
         });
-        Ok(self.0.call("step", &context, arrays)?)
+        let export = if phase == "integrated" {
+            "integrated"
+        } else {
+            "step"
+        };
+        Ok(self.0.call(export, &context, arrays)?)
     }
 }
 
 impl Hook for Scripted {
+    fn integrated(&mut self, step: &Step, x: &mut [f32]) -> Result<(), Error> {
+        if self.0.has("integrated") {
+            self.call("integrated", step, &mut [("latents", x)])?;
+        }
+        Ok(())
+    }
+
     fn before(&mut self, step: &Step, latents: &mut [f32]) -> Result<(), Error> {
         // Each picture starts with fresh script state.
         if step.index == 0 {

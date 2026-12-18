@@ -30,6 +30,6 @@ fn main() -> Result<(), tessera_tasks::Error> {
         picture.height,
         started.elapsed()
     );
-    std::fs::write(out, png::encode(&picture))?;
+    std::fs::write(out, png::encode(&picture)?)?;
     Ok(())
 }

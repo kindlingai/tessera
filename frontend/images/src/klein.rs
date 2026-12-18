@@ -45,18 +45,75 @@ pub(crate) fn sigmas(tokens: usize, steps: usize) -> Vec<f32> {
 
 /// Standard normal values from a seed, by Box-Muller.
 pub fn noise(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let start = splitmix64(seed) | 1;
+    let mut out = vec![0.0f32; n];
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+    let per = n.div_ceil(threads).max(NOISE_CHUNK);
+    std::thread::scope(|s| {
+        for (k, chunk) in out.chunks_mut(per).enumerate() {
+            // Two uniforms per value, so skip twice the values before.
+            let state = xorshift_skip(start, 2 * (k * per) as u64);
+            s.spawn(move || normals(state, chunk));
+        }
+    });
+    out
+}
+
+/// Values one noise thread draws at least.
+const NOISE_CHUNK: usize = 1 << 15;
+
+/// Mixes `seed` over all bits. Sparse xorshift states draw outliers.
+pub(crate) fn splitmix64(seed: u64) -> u64 {
+    let z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Fills `out` with Box-Muller values from xorshift state `s`.
+pub(crate) fn normals(mut s: u64, out: &mut [f32]) {
     let mut uniform = || {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
         ((s >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     };
-    let one = |u: &mut dyn FnMut() -> f64| {
-        let (r, a) = ((-2.0 * u().ln()).sqrt(), std::f64::consts::TAU * u());
-        (r * a.cos()) as f32
+    for o in out {
+        let (r, a) = (
+            (-2.0 * uniform().ln()).sqrt(),
+            std::f64::consts::TAU * uniform(),
+        );
+        *o = (r * a.cos()) as f32;
+    }
+}
+
+/// The xorshift state `steps` draws after `s`.
+pub(crate) fn xorshift_skip(s: u64, steps: u64) -> u64 {
+    // The step is linear over bits: square its matrix.
+    let apply = |m: &[u64; 64], v: u64| {
+        let mut out = 0;
+        for (j, col) in m.iter().enumerate() {
+            out ^= col & 0u64.wrapping_sub((v >> j) & 1);
+        }
+        out
     };
-    (0..n).map(|_| one(&mut uniform)).collect()
+    let mut step = [0u64; 64];
+    for (j, col) in step.iter_mut().enumerate() {
+        let mut v = 1u64 << j;
+        v ^= v << 13;
+        v ^= v >> 7;
+        v ^= v << 17;
+        *col = v;
+    }
+    let (mut v, mut k) = (s, steps);
+    while k > 0 {
+        if k & 1 == 1 {
+            v = apply(&step, v);
+        }
+        step = step.map(|col| apply(&step, col));
+        k >>= 1;
+    }
+    v
 }
 
 /// Which FLUX generation the transformer is.
@@ -457,7 +514,7 @@ impl<T: Paint> GenerateImage for Painting<T> {
         &self,
         prompt: &str,
         n: usize,
-        seed: u32,
+        seed: u64,
         [width, height]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
@@ -465,7 +522,7 @@ impl<T: Paint> GenerateImage for Painting<T> {
             let patch = p.extent()[0];
             let grid = [height / patch, width / patch];
             let rows = grid[0] * grid[1];
-            let one = |i: usize| noise(u64::from(seed) + i as u64, rows * T::WIDTH);
+            let one = |i: usize| noise(seed.wrapping_add(i as u64), rows * T::WIDTH);
             (0..n).map(|i| p.picture(&prompt, grid, &one(i))).collect()
         })?
     }

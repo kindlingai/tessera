@@ -1,7 +1,9 @@
 //! Rectangular FLUX.2 / FLUX.3 VAE transpose-equivariance and neighbour tests.
 
 use tessera_interp::{Tensor, run};
-use tessera_models_diffusion::vae::{Config, TAPS, TOKEN, neighbours, program};
+use tessera_models_diffusion::vae::{
+    Config, PatchOrder, TAPS, TOKEN, neighbours, program, upsample_ids,
+};
 use tessera_testkit::{Noise, max_abs_diff, weights_with};
 
 fn flip_patch(src: &[f32], dst: &mut [f32]) {
@@ -61,8 +63,10 @@ fn rectangular_transpose_equivariance() {
     let mk = |g| Config {
         grid: g,
         widths: vec![32; 4],
+        layers: 0,
         depth: 1,
         bn_eps: 1e-4,
+        order: PatchOrder::ChannelFirst,
         max_seqs: 1,
     };
     let (c1, c2) = (mk([h as u64, w as u64]), mk([w as u64, h as u64]));
@@ -88,9 +92,14 @@ fn rectangular_transpose_equivariance() {
     let eval = |c: &Config, g: &tessera_trace::Graph, ws: &[Tensor], x: Vec<f32>| {
         let [gh, gw] = c.grid.map(|v| v as usize);
         let mut ins = vec![Tensor::f32(vec![1, gh * gw, TOKEN as usize], x)];
-        ins.extend(c.sides().into_iter().map(|s| {
-            let [sh, sw] = s.map(|v| v as usize);
-            Tensor::u32(vec![sh * sw, TAPS as usize], neighbours([sh, sw]))
+        let sides: Vec<[usize; 2]> = c.sides().iter().map(|s| s.map(|v| v as usize)).collect();
+        ins.extend(
+            sides
+                .iter()
+                .map(|&[sh, sw]| Tensor::u32(vec![sh * sw, TAPS as usize], neighbours([sh, sw]))),
+        );
+        ins.extend(sides[..sides.len() - 1].iter().map(|&[sh, sw]| {
+            Tensor::u32(vec![4 * sh * sw, TAPS as usize], upsample_ids([sh, sw]))
         }));
         run(g, ws, 0, &ins)
             .unwrap()

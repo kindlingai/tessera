@@ -307,10 +307,8 @@ pub(crate) fn find_entry(
 /// A request name per catalog model and weight selection.
 pub(crate) fn request_name(
     model: &str,
-    width: Option<u32>,
-    manifest: Option<&str>,
-    file: Option<&str>,
-    (files, draft): (Files, bool),
+    (width, manifest, file): (Option<u32>, Option<&str>, Option<&str>),
+    (files, draft, adapters): (Files, bool, bool),
 ) -> String {
     let mut pick = match (file, manifest) {
         (Some(target), _) => format!("file-{target}"),
@@ -319,6 +317,9 @@ pub(crate) fn request_name(
     };
     if !draft && file.is_none() {
         pick.push_str("-nodraft");
+    }
+    if !adapters && file.is_none() {
+        pick.push_str("-noadapters");
     }
     // Sizing must not replace a running model's weight request.
     let mut name = String::from(match files {
@@ -712,10 +713,8 @@ impl Job<'_> {
 pub(crate) fn snapshot(
     loader: &ModelLoader,
     (repo, revision): (&str, &str),
-    width: Option<u32>,
-    manifest: Option<&str>,
-    file: Option<&str>,
-    (files, draft): (Files, bool),
+    (width, manifest, file): (Option<u32>, Option<&str>, Option<&str>),
+    (files, draft, adapters): (Files, bool, bool),
     progress: &Progress,
 ) -> Result<PathBuf, Error> {
     let client = Client::new(loader)?;
@@ -727,7 +726,11 @@ pub(crate) fn snapshot(
     let mut job = Job {
         client,
         progress,
-        name: scoped_name(&request_name(&model, width, manifest, file, (files, draft))),
+        name: scoped_name(&request_name(
+            &model,
+            (width, manifest, file),
+            (files, draft, adapters),
+        )),
         model: model.clone(),
         revision: ask_rev,
         include: FIRST.iter().map(|s| s.to_string()).collect(),
@@ -760,7 +763,7 @@ pub(crate) fn snapshot(
         repo,
         &names,
         &dir,
-        (width, manifest, file, draft),
+        (width, manifest, file, [draft, adapters]),
         |_| Ok(()),
         |name| read_manifest(&mut job, (repo, name), (&names, &sizes), &dir),
     )?;

@@ -18,7 +18,7 @@ pub const IMAGE_TOKEN: u32 = 151_655;
 const MAX_RATIO: f64 = 200.0;
 
 /// Resize rules for these pixel limits.
-fn fit(min_pixels: usize, max_pixels: usize) -> Fit {
+pub fn fit(min_pixels: usize, max_pixels: usize) -> Fit {
     Fit {
         factor: FACTOR,
         max_ratio: MAX_RATIO,
@@ -355,16 +355,16 @@ pub fn expand_images(
     Ok((out, spans))
 }
 
-/// The Qwen3-VL vision codec.
-struct Qwen35;
+/// The Qwen3-VL vision codec under one `DecoderVision` kind.
+struct Qwen35(&'static str);
 
 impl VisionCodec for Qwen35 {
     fn kind(&self) -> &'static str {
-        "qwen35"
+        self.0
     }
 
     fn model_name(&self) -> &'static str {
-        "qwen35"
+        self.0
     }
 
     fn image_marks(&self) -> Option<(&'static str, &'static str)> {
@@ -409,4 +409,5 @@ impl VisionCodec for Qwen35 {
     }
 }
 
-tessera_codec::codec!("qwen35" => Qwen35);
+tessera_codec::codec!("qwen35" => Qwen35("qwen35"));
+tessera_codec::codec!("qwen3_vl" => Qwen35("qwen3_vl"));

@@ -16,6 +16,12 @@ mod fitq_test;
 pub mod form;
 mod layout;
 pub mod mxfp8;
+pub mod mxfp8_tile;
+#[cfg(test)]
+mod mxfp8_tile_test;
+pub mod nvfp4;
+#[cfg(test)]
+mod nvfp4_test;
 pub mod ops;
 pub mod ple;
 pub mod rocmfpx;

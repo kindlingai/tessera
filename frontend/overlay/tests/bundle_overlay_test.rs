@@ -1,5 +1,6 @@
 use std::path::Path;
 use tessera_bundle::{Bundle, Weights, apply_overlays};
+use tessera_bundle_core::testing::St;
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{F32_FORM, named};
 use tessera_engine::shared::Swiglu;
@@ -27,22 +28,11 @@ fn toy(graph: Graph, held: Vec<Weight>, pins: Pins) -> Bundle {
 }
 
 fn write_st(path: &Path, items: &[(&str, &[usize], &[f32])]) {
-    let (mut data, mut hdr) = (Vec::new(), serde_json::Map::new());
+    let mut st = St::default();
     for (name, shape, vals) in items {
-        let start = data.len();
-        for &v in *vals {
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        hdr.insert(
-            (*name).into(),
-            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
-        );
+        st.f32(name, shape, vals);
     }
-    let hb = serde_json::to_vec(&hdr).unwrap();
-    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(&hb);
-    raw.extend_from_slice(&data);
-    std::fs::write(path, raw).unwrap();
+    st.write(path);
 }
 
 #[test]
@@ -108,14 +98,10 @@ fn merges_and_rewrites() {
     let forced_merge = parse(&format!("path={},apply=merge", ov.display()));
     assert!(apply_overlays(mk(make_q(), q_pins.clone()), &[forced_merge]).is_err());
     let rep = tessera_testkit::scratch("bundle_overlay_rep.safetensors");
-    write_st(
-        &rep,
-        &[(
-            "layers.1.self_attn.o_proj.weight",
-            &[d, d],
-            &vec![0.1f32; d * d],
-        )],
-    );
+    let o_proj = "layers.1.self_attn.o_proj.weight";
+    St::default()
+        .f32(o_proj, &[d, d], &vec![0.1f32; d * d])
+        .write(&rep);
     let cleared = apply_overlays(
         mk(make_q(), q_pins.clone()),
         &[specs[0].clone(), OverlaySpec::new(&rep, 1.0)],
@@ -174,4 +160,128 @@ fn host_embed_overlay() {
         let s = OverlaySpec::parse(&format!("path={},mode=replace{extra}", ov.display())).unwrap();
         assert!(apply_overlays(b, &[s]).is_err());
     }
+}
+
+#[test]
+fn swap_factors() {
+    use std::fs::File;
+    use std::time::{Duration, UNIX_EPOCH};
+    use tessera_engine::{Model, Tensor, ideogram46};
+    use tessera_overlay::adapters::{Archive, Dynamic};
+    use tessera_overlay::merge::SliceOp;
+    let dir = tessera_testkit::Scratch::new("cached-adapter");
+    let g = ideogram46::step_program(&ideogram46::Config::small());
+    let pins = Pins::all(F32_FORM);
+    let at = |stem: &str| {
+        g.weights
+            .iter()
+            .position(|w| PathSeg::dotted(&w.path) == stem)
+            .map(|n| (n, SliceOp::Full))
+            .into_iter()
+            .collect()
+    };
+    let adapter = |name: &str, rows, cols| {
+        let path = dir.join(format!("{name}.safetensors"));
+        let mut a = vec![0.; cols];
+        a[0] = 1.;
+        let mut b = vec![0.; rows];
+        b[0] = 1.;
+        let [down, up] = ["A", "B"].map(|ab| format!("{name}.lora_{ab}.weight"));
+        St::default()
+            .f32(&down, &[1, cols], &a)
+            .f32(&up, &[rows, 1], &b)
+            .write(&path);
+        OverlaySpec::new(path, 1.)
+    };
+    let mut specs = [
+        adapter("input_proj", 128, 32),
+        adapter("final_linear", 32, 128),
+    ];
+    let plan = |s: &[OverlaySpec]| Dynamic::new(&g, pins.clone(), s, at).unwrap();
+    let d = plan(&specs);
+    let (graph, layout) = d.graph(&g).unwrap();
+    let settings = Settings {
+        backend: Pick::Cpu,
+        ..Default::default()
+    };
+    let mut m = Model::open(
+        graph,
+        &Recipe {
+            pins: layout,
+            ..Default::default()
+        },
+        &settings,
+    )
+    .unwrap();
+    let root = dir.join("packed");
+    let archive = |key, limit| Archive::new(&root, limit, &dir, key, &g, &pins).unwrap();
+    let save = |a: &Archive| {
+        let mut writer = a.writer().unwrap().unwrap();
+        for (i, mut t) in weights(&g, &mut Noise(7)).into_iter().enumerate() {
+            t.bytes_mut().fill(0);
+            writer.push(i as u32, &Weight::Floats(t)).unwrap();
+        }
+        writer.finish().unwrap();
+    };
+    let arch = archive("ink", u64::MAX);
+    save(&arch);
+    assert!(arch.restore(&mut m).unwrap());
+    let args = [
+        Tensor::f32(vec![1, 128], vec![0.; 128]),
+        Tensor::f32(vec![1, 32], vec![1.; 32]),
+        Tensor::f32(vec![128], vec![0.; 128]),
+        Tensor::f32(vec![9 * 128], vec![0.; 9 * 128]),
+        Tensor::u32(vec![2, 3], vec![0; 6]),
+        Tensor::u32(vec![2, 2], vec![0, 2, 0, 2]),
+    ];
+    let mut run = |multiplier| {
+        specs[1].scale = multiplier;
+        let mut next = plan(&specs);
+        assert!(next.compatible(&d));
+        if multiplier < 0. {
+            next.prepare().unwrap();
+            assert_eq!(next.prepared_bytes(), next.bytes());
+        }
+        next.load(&mut m).unwrap();
+        m.run(&args).unwrap()[0].floats().unwrap()[0]
+    };
+    let first = run(1.);
+    assert!(first > 10.);
+    assert_eq!(run(-0.5), -0.5 * first);
+    assert_eq!(run(1.), first);
+    let mut half = plan(&specs).bf16();
+    half.prepare().unwrap();
+    assert_eq!(half.prepared_bytes() * 2, d.bytes());
+    assert!(!half.compatible(&d));
+    let path = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|s| s == "tessera-weights-v1"))
+        .unwrap();
+    let mut data = std::fs::read(&path).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &data).unwrap();
+    assert!(!arch.restore(&mut m).unwrap());
+    std::fs::write(&path, &data[1..]).unwrap();
+    assert!(!arch.restore(&mut m).unwrap());
+    // Held locks skip the write. Stale temp files are replaced.
+    let lock = File::open(root.join(".tessera-weights.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(arch.writer().unwrap().is_none());
+    drop(lock);
+    std::fs::write(root.join(".tessera-weights.pending"), b"stale").unwrap();
+    save(&arch);
+    // Room for two: restoring `ink` makes `a` the oldest.
+    let [a, b] = ["a", "b"].map(|key| archive(key, 2 * data.len() as u64));
+    save(&a);
+    for entry in std::fs::read_dir(&root).unwrap().flatten() {
+        let age = UNIX_EPOCH + Duration::from_secs(1 + u64::from(entry.path() != path));
+        let file = File::options().write(true).open(entry.path()).unwrap();
+        file.set_modified(age).unwrap();
+    }
+    assert!(arch.restore(&mut m).unwrap());
+    save(&b);
+    let kept = [&arch, &a, &b].map(|x| x.restore(&mut m).unwrap());
+    assert_eq!(kept, [true, false, true]);
 }

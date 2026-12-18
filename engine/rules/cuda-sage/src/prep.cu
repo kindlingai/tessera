@@ -1,0 +1,239 @@
+// INT8 Q and K packs with V.
+
+#include <tessera/1/core>
+#include <tessera/1/mma>
+#include "sage.cuh"
+#include "attn_xpre.cuh"
+
+using namespace tessera;
+#if defined(TESSERA_CUDA)
+
+namespace {
+
+constexpr u32 SP_WQ_BF16 = 1u << 0u;
+constexpr u32 SP_WK_BF16 = 1u << 1u;
+constexpr u32 SP_INTERLEAVED = 1u << 2u;
+
+// MRoPE frequencies and axes.
+struct SageRope {
+    float invf[SG_D / 2u];
+    u32 axis[SG_D / 2u];
+};
+
+// The prep block's shared storage: two blocks fit an SM.
+struct alignas(16) SagePrepSmem {
+    u32 q[4][8][32][4];
+    SageRope rope;
+#ifndef SAGE_PV_BF16
+    u16 v[SG_BK][SG_D];
+#endif
+};
+
+// 2 pi in three parts, the first exact times turns.
+constexpr float SP_PI2_A = 6.28125f;
+constexpr float SP_PI2_B = 1.93530717e-3f;
+constexpr float SP_PI2_C = 1.02531317e-11f;
+
+TESSERA_FN float sage_inv(float amax) {
+    return amax > 0.0f ? 127.0f / amax : 0.0f;
+}
+
+// Eight norm weights of the lane, as floats.
+TESSERA_FN void sage_weights(const void* w, bool bf16, u32 lane, float out[8]) {
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        out[j] = bf16 ? __uint_as_float(u32(static_cast<const u16*>(w)[lane * 8u + j]) << 16u)
+                      : static_cast<const float*>(w)[lane * 8u + j];
+    }
+}
+
+// Cosines and sines of the lane's eight pairs.
+TESSERA_FN void sage_angles(const SagePrepSmem& sm, const QkRope& rp, u32 row, bool live,
+                            u32 lane, float cs[8], float sn[8]) {
+    float c4[4], s4[4];
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 p = lane * 4u + j, axis = sm.rope.axis[p];
+        float pos = (live && axis < rp.axes) ? float(rp.coords[u64(row) * rp.axes + axis]) : 0.0f;
+        // Cody-Waite reduction in f32 of the f32 angle.
+        float angle = pos * sm.rope.invf[p], turns = rintf(angle * 0.159154943f);
+        float red = fmaf(-turns, SP_PI2_A, angle);
+        red = fmaf(-turns, SP_PI2_C, fmaf(-turns, SP_PI2_B, red));
+        __sincosf(red, &s4[j], &c4[j]);
+    }
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 src = ((2u * lane) & 31u) + (j >> 2u);
+        cs[j] = __shfl_sync(0xffffffffu, c4[j & 3u], src);
+        sn[j] = __shfl_sync(0xffffffffu, s4[j & 3u], src);
+    }
+}
+
+// RMSNorm, then rotation of channel pairs `c` and `c + 128`.
+TESSERA_FN void sage_rotate(float x[8], const float w[8], const float cs[8], const float sn[8],
+                            float eps, u32 lane) {
+    float ss = 0.0f;
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) ss = fmaf(x[j], x[j], ss);
+#pragma unroll
+    for (u32 sh = 16u; sh > 0u; sh >>= 1u) ss += __shfl_xor_sync(0xffffffffu, ss, sh);
+    float inv = rsqrtf(ss / float(SG_D) + eps);
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        x[j] *= inv * w[j];
+        float p = __shfl_xor_sync(0xffffffffu, x[j], 16u);
+        x[j] = (lane < 16u) ? (x[j] * cs[j] - p * sn[j]) : (p * sn[j] + x[j] * cs[j]);
+    }
+}
+
+// Row maximum and the eight INT8 codes of a lane.
+TESSERA_FN uint2 sage_codes(const float x[8], float& amax) {
+    u32 bad = 0u;
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) bad |= u32((__float_as_uint(x[j]) & 0x7f800000u) == 0x7f800000u);
+    amax = sage_wmax(sage_amax8(x));
+    // A NaN scale keeps Inf and NaN rows visible.
+    amax = __any_sync(0xffffffffu, bad != 0u) ? __uint_as_float(0x7fffffffu) : amax;
+    float inv = sage_inv(amax);
+    return make_uint2(sage_i8x4(&x[0], inv), sage_i8x4(&x[4], inv));
+}
+
+}  // namespace
+
+#if SAGE_ON
+// Packs one tile of 64 rows of a head.
+template <bool ROPE>
+TESSERA_FN void sage_tile(const SageIn* q, const SageIn* k, const SageIn* v, u8* out, float scale,
+                          u32 m, u32 heads, u32 kv_heads, const u32 io[6], const QkRope& rp) {
+    extern __shared__ __align__(16) uint4 sage_dyn[];
+    SagePrepSmem& sm = *reinterpret_cast<SagePrepSmem*>(sage_dyn);
+    u32 tile = blockIdx.x, hq = blockIdx.y, tid = threadIdx.x;
+    u32 warp = tid >> 5u, lane = tid & 31u;
+    u32 group = heads / kv_heads, hkv = hq / group, k0 = tile * SG_BK;
+    bool kv = hq == hkv * group;
+    SagePack pk = sage_pack(m, heads, kv_heads);
+    if (ROPE && tid < SG_D / 2u) {
+        bool interleaved = (rp.flags & SP_INTERLEAVED) != 0u;
+        sm.rope.invf[tid] = qk_rope_freq(rp, tid, SG_D, interleaved, sm.rope.axis[tid]);
+    }
+    prim::block_sync();
+    float wq[8] = {}, wk[8] = {}, cs[8] = {}, sn[8] = {};
+    if (ROPE) {
+        sage_weights(rp.wq, (rp.flags & SP_WQ_BF16) != 0u, lane, wq);
+        sage_weights(rp.wk, (rp.flags & SP_WK_BF16) != 0u, lane, wk);
+    }
+    // The two words of a lane share one k-step.
+    u32 ks = lane >> 2u, half = (lane & 3u) >> 1u, t0 = (lane & 1u) << 1u;
+    float* qs = reinterpret_cast<float*>(out + pk.qs) + u64(hq) * pk.rows + k0;
+    float* kss = reinterpret_cast<float*>(out + pk.ks) + u64(hkv) * pk.rows + k0;
+    u8* k_dst = out + pk.k + (u64(hkv) * pk.rows + k0) * SG_D + lane * 8u;
+    u64 vt = u64(hkv) * pk.tiles + tile;
+#pragma unroll 1
+    for (u32 i = 0u; i < 8u; i++) {
+        u32 r = warp * 8u + i, row = k0 + r, sr = r & 15u;
+        bool live = row < m;
+        if (ROPE) sage_angles(sm, rp, row, live, lane, cs, sn);
+        float x[8] = {}, amax;
+        if (live) sage_ld8(q + u64(io[1]) + u64(hq) * SG_D + u64(row) * io[0] + lane * 8u, x);
+        if (ROPE) sage_rotate(x, wq, cs, sn, rp.eps_q, lane);
+        uint2 c = sage_codes(x, amax);
+        u32 reg = (half << 1u) | (sr >> 3u), base = (sr & 7u) << 2u;
+        sm.q[r >> 4u][ks][base + t0][reg] = c.x;
+        sm.q[r >> 4u][ks][base + t0 + 1u][reg] = c.y;
+        if (lane == 0u) qs[r] = amax * (scale * SG_LOG2E / 127.0f);
+        if (!kv) continue;
+#pragma unroll
+        for (u32 j = 0u; j < 8u; j++) x[j] = 0.0f;
+        if (live) sage_ld8(k + u64(io[3]) + u64(hkv) * SG_D + u64(row) * io[2] + lane * 8u, x);
+        if (ROPE) sage_rotate(x, wk, cs, sn, rp.eps_k, lane);
+        *reinterpret_cast<uint2*>(k_dst + r * SG_D) = sage_codes(x, amax);
+        if (lane == 0u) kss[r] = amax / 127.0f;
+#pragma unroll
+        for (u32 j = 0u; j < 8u; j++) x[j] = 0.0f;
+        if (live) sage_ld8(v + u64(io[5]) + u64(hkv) * SG_D + u64(row) * io[4] + lane * 8u, x);
+        uint4 w = make_uint4(mma::f32x2_to_bf16x2(x[0], x[1]), mma::f32x2_to_bf16x2(x[2], x[3]),
+                             mma::f32x2_to_bf16x2(x[4], x[5]), mma::f32x2_to_bf16x2(x[6], x[7]));
+#ifdef SAGE_PV_BF16
+        *reinterpret_cast<uint4*>(out + pk.v + (vt * SG_BK + r) * SG_D * 2ull + lane * 16u) = w;
+#else
+        *reinterpret_cast<uint4*>(&sm.v[r][lane * 8u]) = w;
+#endif
+    }
+    prim::block_sync();
+    const uint4* q_src = reinterpret_cast<const uint4*>(&sm.q[0][0][0][0]);
+    uint4* q_dst = reinterpret_cast<uint4*>(out + pk.q + (u64(hq) * pk.rows + k0) * SG_D);
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) q_dst[tid + i * SG_THREADS] = q_src[tid + i * SG_THREADS];
+#ifndef SAGE_PV_BF16
+    if (!kv) return;
+    // A channel per thread: MX scale per 32 keys.
+    u32 ch = tid, sc = 0u, words[16];
+#pragma unroll
+    for (u32 blk = 0u; blk < 2u; blk++) {
+        float f[32], amax = 0.0f;
+#pragma unroll
+        for (u32 u = 0u; u < 32u; u++) {
+            f[u] = __uint_as_float(u32(sm.v[blk * 32u + u][ch]) << 16u);
+            amax = fmaxf(amax, fabsf(f[u]));
+        }
+        float inv = 1.0f;
+        sc |= mma::mx_scale(amax, inv) << (blk << 3u);
+#pragma unroll
+        for (u32 w = 0u; w < 8u; w++) {
+            u32 b = ((w >> 2u) << 4u) + ((w & 3u) << 1u);
+            words[blk * 8u + w] = u32(mma::f2_e4m3x2(f[b] * inv, f[b + 1u] * inv))
+                                  | (u32(mma::f2_e4m3x2(f[b + 8u] * inv, f[b + 9u] * inv)) << 16u);
+        }
+    }
+    uint4* v_dst = reinterpret_cast<uint4*>(out + pk.v + vt * (SG_BK * SG_D) + ch * SG_BK);
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        v_dst[i] = make_uint4(words[4u * i], words[4u * i + 1u], words[4u * i + 2u], words[4u * i + 3u]);
+    }
+    reinterpret_cast<u16*>(out + pk.vs)[vt * SG_D + ch] = u16(sc);
+#endif
+}
+#endif  // SAGE_ON
+
+// Packs a tile from separate Q, K and V.
+extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_prep(
+    const SageIn* __restrict__ q,
+    const SageIn* __restrict__ k,
+    const SageIn* __restrict__ v,
+    u8* __restrict__ out,
+    float scale,
+    u32 m,
+    u32 heads,
+    u32 kv_heads,
+    u32 q_stride,
+    u32 q_off,
+    u32 k_stride,
+    u32 k_off,
+    u32 v_stride,
+    u32 v_off) {
+#if SAGE_ON
+    TESSERA_PDL();
+    const u32 io[6] = {q_stride, q_off, k_stride, k_off, v_stride, v_off};
+    sage_tile<false>(q, k, v, out, scale, m, heads, kv_heads, io, QkRope{});
+#else
+    (void)q; (void)k; (void)v; (void)out; (void)scale; (void)m; (void)heads; (void)kv_heads;
+    (void)q_stride; (void)q_off; (void)k_stride; (void)k_off; (void)v_stride; (void)v_off;
+    __trap();
+#endif
+}
+
+// Packs a tile from QKV rows with RMSNorm and MRoPE.
+extern "C" __global__ __launch_bounds__(SG_THREADS, SG_PREP_BLOCKS) void sage_prep_rope(
+    QK_PREP_PARAMS(SageIn)) {
+#if SAGE_ON
+    TESSERA_PDL();
+    const u32 io[6] = {stride, q_off, stride, k_off, stride, v_off};
+    sage_tile<true>(qkv, qkv, qkv, out, scale, m, heads, kv_heads, io, QK_ROPE(wq, wk, coords));
+#else
+    (void)qkv; (void)out; (void)scale; (void)m; (void)heads; (void)kv_heads; (void)stride;
+    (void)q_off; (void)k_off; (void)v_off; (void)QK_ROPE(wq, wk, coords);
+    __trap();
+#endif
+}
+
+#endif  // defined(TESSERA_CUDA)

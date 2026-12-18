@@ -10,11 +10,14 @@ pub mod bounded_kv;
 #[cfg(test)]
 mod bounded_kv_test;
 mod bounded_pool;
+mod input;
 mod live;
 mod lower;
 #[cfg(test)]
 mod lower_test;
 mod model;
+#[cfg(test)]
+mod model_test;
 mod offload;
 #[cfg(test)]
 mod offload_test;
@@ -32,9 +35,10 @@ pub mod variants;
 pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
 pub use bounded_io::{chunk_picks, global_kept_bytes};
 pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
+pub use input::{Input, Resident};
 pub use live::{Live, LiveMark};
 pub use lower::Lower;
-pub use model::{Model, ModelInput};
+pub use model::{Handoff, Model};
 pub use offload::diffusers_offload;
 pub use scorer::DenseScorer;
 pub use split::{HALF_ROWS, split_batch};

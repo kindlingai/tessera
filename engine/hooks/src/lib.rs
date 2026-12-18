@@ -404,6 +404,8 @@ pub enum Error {
     Stateful,
     #[error("guides need a single-rank speculative loop")]
     Guided,
+    #[error("plan variant {0} places weights unlike the loaded plan")]
+    VariantWeights(usize),
     #[error("a rank message does not decode")]
     Wire,
     #[error("live sequence: {0}")]

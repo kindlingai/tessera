@@ -1,3 +1,4 @@
+use crate::adapters::{Catalog, Policy};
 use crate::{
     Apply, EntryKind, LoraOffer, LoraSpec, Mode, OverlayConfig, OverlayFile, OverlayOffer,
     OverlaySpec, Side,
@@ -6,28 +7,19 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tessera_bundle as _;
+use tessera_bundle_core::testing::St;
 use tessera_checkpoint::{File, Offer, Torch};
 use tessera_engine::Bf16;
 
 fn save_st(path: &Path, meta: BTreeMap<String, String>, items: &[(&str, &str, &[usize], &[u8])]) {
-    let mut data = Vec::new();
-    let mut hdr = serde_json::Map::new();
+    let mut st = St::default();
     if !meta.is_empty() {
-        hdr.insert("__metadata__".into(), json!(meta));
+        st.meta(json!(meta));
     }
     for (name, dtype, shape, bytes) in items {
-        let start = data.len();
-        data.extend_from_slice(bytes);
-        hdr.insert(
-            (*name).into(),
-            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, data.len()]}),
-        );
+        st.raw(name, dtype, shape, bytes);
     }
-    let hb = serde_json::to_vec(&hdr).unwrap();
-    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(&hb);
-    raw.extend_from_slice(&data);
-    std::fs::write(path, raw).unwrap();
+    st.write(path);
 }
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -40,14 +32,19 @@ fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn save_f32(path: &Path, meta: BTreeMap<String, String>, items: &[(&str, &[usize], &[f32])]) {
-    let raw: Vec<_> = items.iter().map(|(_, _, d)| f32_bytes(d)).collect();
-    let st: Vec<_> = items
-        .iter()
-        .zip(&raw)
-        .map(|((n, s, _), b)| (*n, "F32", *s, b.as_slice()))
-        .collect();
-    save_st(path, meta, &st);
+pub(crate) fn save_f32(
+    path: &Path,
+    meta: BTreeMap<String, String>,
+    items: &[(&str, &[usize], &[f32])],
+) {
+    let mut st = St::default();
+    if !meta.is_empty() {
+        st.meta(json!(meta));
+    }
+    for (name, shape, vals) in items {
+        st.f32(name, shape, vals);
+    }
+    st.write(path);
 }
 
 fn base_file() -> Box<dyn Offer> {
@@ -216,28 +213,41 @@ fn merges_flux2_loras() {
     );
     let specs = [LoraSpec::new(p1, 1.0), LoraSpec::new(p2, 0.5)];
     let merged = LoraOffer::open(base_file(), &specs).unwrap();
-    let fl = |n| merged.floats(n).unwrap();
+    let fl = |n: &str| merged.floats(&format!("{n}.weight")).unwrap();
+    assert_eq!(fl("transformer_blocks.0.attn.to_q"), [2.5, 3.0, 3.0, 5.5]);
+    assert_eq!(fl("transformer_blocks.0.attn.to_k"), [4.0, 7.0, 5.0, 9.0]);
+    assert_eq!(fl("transformer_blocks.0.attn.norm_q"), [1.5, 1.5]);
+    let norm_out = [30.0, 30.0, 40.0, 40.0, 10.0, 10.0, 20.0, 20.0];
+    assert_eq!(fl("norm_out.linear"), norm_out);
     let to_out = "single_transformer_blocks.0.attn.to_out.weight";
-    assert_eq!(
-        fl("transformer_blocks.0.attn.to_q.weight"),
-        [2.5, 3.0, 3.0, 5.5]
-    );
-    assert_eq!(
-        fl("transformer_blocks.0.attn.to_k.weight"),
-        [4.0, 7.0, 5.0, 9.0]
-    );
-    assert_eq!(fl("transformer_blocks.0.attn.norm_q.weight"), [1.5, 1.5]);
-    assert_eq!(
-        fl("norm_out.linear.weight"),
-        [30.0, 30.0, 40.0, 40.0, 10.0, 10.0, 20.0, 20.0]
-    );
     assert!(merged.filed(to_out).is_none() && merged.filed("proj_out.weight").is_some());
-    assert_eq!(merged.packed(to_out).unwrap(), bf16_bytes(&[1.5; 10]));
+    let whole = bf16_bytes(&[1.5; 10]);
+    assert_eq!(merged.packed(to_out).unwrap(), whole);
+    // Rank shares: rows on axis 0, else the whole tensor.
+    let share = |axis, rows| merged.packed_axis(to_out, axis, rows).unwrap();
+    assert_eq!(share(0, (1, 2)), whole[4..12]);
+    assert_eq!(share(1, (0, 1)), whole);
+    let both = merged.packed_axes(to_out, (0, 5), (1, 0, 1)).unwrap();
+    assert_eq!(both, whole);
 
-    let bad = tessera_testkit::scratch("overlay_lora_bad.safetensors");
-    let dora = "transformer.transformer_blocks.0.attn.to_q.dora_scale";
-    save_f32(&bad, BTreeMap::new(), &[(dora, &[2], &[1.0, 1.0])]);
-    assert!(LoraOffer::open(base_file(), &[LoraSpec::new(bad, 1.0)]).is_err());
+    let stray = tessera_testkit::scratch("overlay_lora_stray.safetensors");
+    let mut st = St::default();
+    for (stem, rows) in [
+        ("transformer_blocks.0.attn.to_q", 2),
+        ("visual.blocks.0.qkv", 6),
+        ("visual.merger.fc1", 2),
+    ] {
+        let [a, b] = ["A", "B"].map(|x| format!("{stem}.lora_{x}.weight"));
+        st.f32(&a, &[1, 2], &[1.0; 2]);
+        st.f32(&b, &[rows, 1], &vec![1.0; rows]);
+    }
+    st.write(&stray);
+    let err = LoraOffer::open(base_file(), &[LoraSpec::new(stray, 1.0)]).err();
+    let (err, want) = (
+        err.unwrap().to_string(),
+        "visual.blocks.0.qkv, visual.merger.fc1",
+    );
+    assert!(err.contains(want), "{err}");
 }
 
 #[test]
@@ -332,21 +342,6 @@ fn parses_overlay_specs() {
     assert_eq!(left.floats(wo).unwrap(), [3.0, 6.0, 3.0, 4.0]);
     assert_eq!(right.floats(wo).unwrap(), [3.0, 2.0, 9.0, 4.0]);
 
-    // PEFT multi-adapter key and mixed replace+adapter rejection.
-    let peft = tessera_testkit::scratch("overlay_peft.safetensors");
-    let (pa, pb) = (
-        "layers.0.attention.wo.lora_A.default.weight",
-        "layers.0.attention.wo.lora_B.default.weight",
-    );
-    save_f32(
-        &peft,
-        BTreeMap::new(),
-        &[(pa, &[1, 2], &[1.0, 0.0]), (pb, &[2, 1], &[2.0, 0.0])],
-    );
-    let f =
-        OverlayFile::open(&OverlaySpec::parse_lora(&peft.display().to_string()).unwrap()).unwrap();
-    assert!(matches!(f.entries(), [e] if matches!(e.kind, EntryKind::LowRank { rank: 1, .. })));
-
     let mixed = tessera_testkit::scratch("overlay_mixed_bad.safetensors");
     let wd = "layers.0.attention.wo.diff";
     save_f32(
@@ -355,6 +350,131 @@ fn parses_overlay_specs() {
         &[(wo, &[2, 2], &[1.0; 4]), (wd, &[2, 2], &[0.5; 4])],
     );
     assert!(OverlayFile::open(&OverlaySpec::new(&mixed, 1.0)).is_err());
+}
+
+#[test]
+fn peft_pairs() {
+    let path = tessera_testkit::scratch("overlay_peft.safetensors");
+    let spec = OverlaySpec::parse_lora(&path.display().to_string()).unwrap();
+    let stem = "layers.0.attention.to_q";
+    let a = format!("{stem}.lora_A.red.weight");
+    let alias = format!("transformer.{a}");
+    let load = |up: &str, duplicate: bool| {
+        let b = format!("{stem}.lora_B{up}.weight");
+        let mut keys: Vec<(&str, &[usize], &[f32])> =
+            vec![(&a, &[8, 1], &[1.; 8]), (&b, &[1, 8], &[1.; 8])];
+        if duplicate {
+            keys.push((&alias, &[8, 1], &[1.; 8]));
+        }
+        let pats = json!({"alpha_pattern":{"to_q":16}});
+        let meta = BTreeMap::from([("lora_adapter_metadata".into(), pats.to_string())]);
+        save_f32(&path, meta, &keys);
+        OverlayFile::open(&spec)
+    };
+    assert!(load(".blue", false).is_err());
+    assert!(load("", false).is_err());
+    assert!(load(".red", true).is_err());
+    let f = load(".red", false).unwrap();
+    assert!(matches!(
+        f.entries()[0].kind,
+        EntryKind::LowRank {
+            rank: 8,
+            scale: 2.,
+            ..
+        }
+    ));
+}
+
+/// Opens `spec` and returns its first LoRA scale.
+fn lora_scale(spec: &OverlaySpec) -> Result<f32, String> {
+    let file = OverlayFile::open(spec).map_err(|e| e.to_string())?;
+    match file.entries()[0].kind {
+        EntryKind::LowRank { scale, .. } => Ok(scale),
+        _ => Err("expected a LoRA".into()),
+    }
+}
+
+#[test]
+fn alpha_metadata() {
+    let root = tessera_testkit::Scratch::new("overlay-alpha");
+    let lora = |path: &Path, key: &str, value: &str| {
+        let stem = "transformer.layers.0.adaln_modulation";
+        let [a, b] = ["A", "B"].map(|x| format!("{stem}.lora_{x}.weight"));
+        let (meta, ones) = (BTreeMap::from([(key.into(), value.into())]), &[1.; 8]);
+        save_f32(path, meta, &[(&a, &[8, 1], ones), (&b, &[1, 8], ones)]);
+        lora_scale(&OverlaySpec::new(path, 1.))
+    };
+    let (flat, peft) = (root.join("flat.safetensors"), "lora_adapter_metadata");
+    let err = lora(&flat, peft, "{").unwrap_err();
+    assert!(err.contains(&format!("flat.safetensors: {peft}")), "{err}");
+    assert!(lora(&flat, peft, r#"{"transformer.lora_alpha":"128"}"#).is_err());
+    let err = lora(&flat, "ss_network_alpha", "None").unwrap_err();
+    assert!(err.contains("flat.safetensors: ss_network_alpha"), "{err}");
+    let regex = concat!(
+        r#"{"transformer.alpha_pattern":"#,
+        r#"{"layers\\.\\d+\\.adaln_modulation":4,"adaln_modulation":16}}"#
+    );
+    assert_eq!(lora(&flat, peft, regex), Ok(0.5));
+    let first = concat!(
+        r#"{"alpha_pattern":"#,
+        r#"{"adaln_modulation":16,"layers\\.\\d+\\.adaln_modulation":4}}"#
+    );
+    assert_eq!(lora(&flat, peft, first), Ok(2.));
+    // The root config applies to folders, never to flat files.
+    let folder = root.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    lora(&folder.join("adapter_model.safetensors"), peft, "{}").unwrap();
+    lora(&flat, peft, "{}").unwrap();
+    for dir in [&*root, folder.as_path()] {
+        std::fs::write(dir.join("adapter_config.json"), r#"{"lora_alpha":4}"#).unwrap();
+    }
+    let catalog = Catalog::open(&root).unwrap();
+    let scale = |name: &str| {
+        let pick = serde_json::from_value(json!({ "name": name })).unwrap();
+        lora_scale(&catalog.select(&[pick], Policy::Merged).unwrap().specs[0])
+    };
+    assert_eq!([scale("flat"), scale("folder")], [Ok(1.), Ok(0.5)]);
+}
+
+#[test]
+fn merges_alike_under_load() {
+    use crate::merge::{LoadedTerm, LowRankData, MergeSlot, SliceOp, merge_floats};
+    let (rows, cols, rank) = (150, 40, 7);
+    let wave = |n: usize, k: usize| (0..n).map(|i| (i * k % 97) as f32 / 9.0 - 5.0).collect();
+    let low = |b: Vec<f32>| {
+        let (a, scale, op) = (wave(rank * cols, 31), 0.3, SliceOp::Full);
+        LoadedTerm::LowRank(LowRankData {
+            a,
+            b,
+            rank,
+            scale,
+            op,
+        })
+    };
+    let (q, alpha, side) = (wave(rows * rank, 13), 0.01, Side::Left);
+    let spectral = LoadedTerm::Spectral {
+        q,
+        rank,
+        alpha,
+        side,
+    };
+    let merged = |terms: &mut [LoadedTerm], rows: usize, mut w: Vec<f32>| {
+        merge_floats(&mut w, &[rows, cols], terms).unwrap();
+        w
+    };
+    let mut terms = [low(wave(rows * rank, 17)), spectral];
+    let alone = merged(&mut terms, rows, wave(rows * cols, 7));
+    // Merges in flight take threads, never the row split.
+    let _busy: Vec<_> = (0..3).map(|_| MergeSlot::enter()).collect();
+    assert_eq!(merged(&mut terms, rows, wave(rows * cols, 7)), alone);
+    // A row sums alike alone and inside a 4-row tile.
+    let (w, b): (Vec<f32>, Vec<f32>) = (wave(rows * cols, 7), wave(rows * rank, 17));
+    let tiled = merged(&mut [low(b.clone())], rows, w.clone());
+    for r in [0, 77, rows - 1] {
+        let one = low(b[r * rank..(r + 1) * rank].to_vec());
+        let row = merged(&mut [one], 1, w[r * cols..(r + 1) * cols].to_vec());
+        assert_eq!(row, tiled[r * cols..(r + 1) * cols], "row {r}");
+    }
 }
 
 #[test]
