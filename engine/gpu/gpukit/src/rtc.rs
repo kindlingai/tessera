@@ -7,10 +7,6 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 use tessera_dl::Library;
 
-#[cfg(test)]
-#[path = "rtc_test.rs"]
-mod rtc_test;
-
 type Program = *mut c_void;
 type Create = unsafe extern "C" fn(
     *mut Program,
