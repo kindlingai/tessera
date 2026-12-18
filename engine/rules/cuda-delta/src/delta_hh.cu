@@ -234,8 +234,8 @@ TESSERA_FN void cdh_run(
         if (commit) cdh_store<I_PER>(st, keep + st_off, width);
         return;
     } else {
-        bool ready = false;
-        u32 prev_pos = 0xFFFFFFFFu;
+        bool ready = false, has_prev = false;
+        u32 prev_pos = 0u;
         while (cursor < rows) {
             u32 n = cdh_collect<CHUNK, SINGLE_PASS, HAS_BF16>(
                 sm, slots, positions, decay, seq, head, heads, rows, cursor, tid, bf_dec);
@@ -251,8 +251,8 @@ TESSERA_FN void cdh_run(
             if (in_bounds) {
                 for (u32 c = 0u; c < n; c++) {
                     u32 pos = sm.pos[c], row = sm.r[c];
-                    if (pos == 0u && prev_pos != 0xFFFFFFFFu && prev_pos != 0u) cdh_zero<I_PER>(st);
-                    if (pos != prev_pos) {
+                    if (pos == 0u && has_prev && prev_pos != 0u) cdh_zero<I_PER>(st);
+                    if (!has_prev || pos != prev_pos) {
                         u64 q_off = u64(row * kv_heads + kv_head) * u64(DK) + u64(i_base);
                         u64 k_base = u64(row * kv_heads + kv_head) * u64(hh);
                         u64 h_base = u64(row * heads + head) * u64(hh);
@@ -260,6 +260,7 @@ TESSERA_FN void cdh_run(
                             st, q, k, v, rate, k_base, q_off, h_base,
                             width, i_base, j_col, hh, sm.fade[c], scale, io);
                         prev_pos = pos;
+                        has_prev = true;
                     }
                     if (i_slice == 0u) {
                         u64 o_off = u64(row * heads + head) * u64(width) + u64(j_col);

@@ -45,9 +45,9 @@ fn delta_io(d: [usize; 5], sp: [&[u32]; 2], bf: bool, sd: u64) -> ([Tensor; 7], 
     };
     let s3 = |a, b| [vec![n, a, b], vec![n, a, hh, b]][usize::from(hh > 1)].clone();
     let sb = [vec![n, h], vec![n, h, hh]][usize::from(hh > 1)].clone();
-    let (q, qr) = mk(vec![n, kh, dk], |x| x * 0.1);
+    let (q, qr) = mk(vec![n, kh, dk], if hh > 1 { |x| x } else { |x| x * 0.1 });
     let (k, kr) = mk(s3(kh, dk), |x| x * 0.1);
-    let (v, vr) = mk(s3(h, dv), |x| x * 0.2);
+    let (v, vr) = mk(s3(h, dv), if hh > 1 { |x| x } else { |x| x * 0.2 });
     let (g, gr) = mk(vec![n, h], |x| -0.05 - 0.15 * x.abs());
     let (b, br) = mk(sb, |x| 0.05 + 0.1 * x.abs());
     let [ts, tp] = sp.map(|x| Tensor::u32(vec![n], x.into()));
@@ -279,7 +279,7 @@ fn cuda_delta_one_exact() {
 }
 fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
     use DimName::{HeadDim as Dk, Heads as H, Hidden as Dv, KvHeads as Kh, Seqs as S};
-    let mut ds = vec![Dim::bounded(Rows, 256), Dim::fixed(S, s)];
+    let mut ds = vec![Dim::bounded(Rows, 4096), Dim::fixed(S, s)];
     for (n, v) in [H, Kh, Dk, Dv].into_iter().zip(d) {
         ds.push(Dim::fixed(n, v));
     }
@@ -306,65 +306,66 @@ fn rocm_hh_parity() {
     let rd = Device::guess(&Settings::default()).on(Platform::preset("rocm", "gfx1151").unwrap());
     let (g0, f) = (hh_graph(2, [24, 8, 128, 64], 3), BF16_FORM);
     let altk = ["rocm_delta_hh:dec_v4=0", "rocm_delta_hh:chunk_v4=1"];
-    let (da, bf_p) = (tuned(&rd, &altk), Pins::all(f).activations(f).outputs(f));
-    let (gbf, dbf) = (retyped(g0.clone(), Bf, Bf), rd.clone().pinned(bf_p.clone()));
+    let (da, bp) = (tuned(&rd, &altk), Pins::all(f).activations(f).outputs(f));
     let e = |g, r, d, w| assert_eq!(row_entry(g, r, d), format!("rocm_delta_hh_{w}"));
-    let _ = [(1, "one128_v4"), (16, "dec128_v4"), (132, "128_v2")].map(|(r, w)| e(&g0, r, &rd, w));
+    let _ = [(1, "one128_v4"), (16, "dec128_v4"), (2048, "128_v2")].map(|(r, w)| e(&g0, r, &rd, w));
     let _ = [(1, "one128_v2"), (16, "dec128_v2"), (132, "128_v4")].map(|(r, w)| e(&g0, r, &da, w));
-    e(&gbf, 1, &dbf, "one128_v4_bf16");
+    let (gb, db) = (retyped(g0.clone(), Bf, Bf), rd.clone().pinned(bp.clone()));
+    e(&gb, 1, &db, "one128_v4_bf16");
     e(&hh_graph(2, [4, 2, 64, 32], 2), 8, &rd, "64");
     let lw = |g: &Graph, d: &Device| lower(g, 0, &[(Rows, 1)], d).unwrap();
     let p1 = lw(&g0, &tuned(&rd, &["rocm_delta_hh:waves_per_eu=4"]));
     let ok = matches!(p1.steps[0].kernel.source(), Source::Fixed { text, .. } if text[Backend::Rocm].starts_with("#define ROCM_CDH_WAVES 4\n"));
     assert!(ok && lw(&g0, &rd).steps[0].kernel.load_key() != p1.steps[0].kernel.load_key());
     assert!(lw(&ragged_delta(2, [4, 2, 128, 64], 64), &rd).steps[0].rule != "rocm_delta_hh");
-    let Some(s) = gpu_runs(Backend::Rocm) else {
-        return;
-    };
-    let base = Device::guess(&s);
-    let s16 = [0, 1, 0, 1, 0, 0, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1];
-    let p16 = [2, 0, 2, 1, 0, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4];
-    let (s64, p64): (Vec<_>, Vec<_>) = (0..64).map(|i| (i % 3, 5 + i / 3)).unzip();
-    let p132: Vec<u32> = (0..132).collect();
-    let c0 = [(3, 128, 0u8), (3, 128, 1), (3, 128, 2)];
-    for (hh, dk, m) in c0.into_iter().chain([(2, 128, 3), (2, 64, 0)]) {
-        let (bf, alt, gr) = (m & 1 != 0, m & 2 != 0, hh_graph(3, [6, 2, dk, dk / 2], hh));
-        let g = [gr.clone(), retyped(gr.clone(), Bf, Bf)][usize::from(bf)].clone();
-        let d0 = [base.clone(), base.clone().pinned(bf_p.clone())][usize::from(bf)].clone();
-        let dev = [d0.clone(), tuned(&d0, &altk)][usize::from(alt)].clone();
-        let (mut st, tol) = (Store::default(), [1e-4, 3e-2][usize::from(bf)]);
-        let dm = [6, 2, dk as usize, (dk / 2) as usize, hh as usize];
-        let mut run = open(lower(&g, 0, &[(Rows, 132)], &dev).unwrap(), &s).unwrap();
-        let chk = |r: &mut dyn Run, st: &mut Store, sp: [&[u32]; 2], sd: u64| {
-            let p = lower(&g, 0, &[(Rows, sp[0].len() as u64)], &dev).unwrap();
-            assert_eq!(p.steps[0].rule, "rocm_delta_hh");
-            r.replan(&p).unwrap();
-            let (di, ri) = delta_io(dm, sp, bf, sd);
-            let got = r.run(&di.each_ref().map(Tensor::view)).unwrap().remove(0);
-            let want = run_kept(&gr, &[], st, 0, &ri).unwrap().remove(0);
-            assert!(diff_cos(&to_f32(&got), want.floats().unwrap()).0 < tol);
-        };
-        let _ = [0u32, 1].map(|p| chk(run.as_mut(), &mut st, [&[0], &[p]], 700 + p as u64));
-        chk(run.as_mut(), &mut st, [&s16, &p16], 702);
-        chk(run.as_mut(), &mut st, [&s64, &p64], 703);
-        chk(run.as_mut(), &mut st, [&[0; 132], &p132], 704);
-        let pk = lower(&g, 0, &[(Rows, 4), (PEEK, 1)], &dev).unwrap();
-        assert_eq!((pk.steps[0].rule, pk.promotes), ("rocm_delta_hh", 0));
-        run.replan(&pk).unwrap();
-        let (di, hd) = delta_io(dm, [&[0; 4], &[132, 133, 134, 135]], bf, 900);
-        for c in [0u32, 2] {
-            run.bind(COMMIT, c);
-            run.run(&di.each_ref().map(Tensor::view)).unwrap();
+    assert!(lw(&hh_graph(2, [4, 2, 128, 64], 1 << 24), &rd).steps[0].rule != "rocm_delta_hh");
+    if let Some(s) = gpu_runs(Backend::Rocm) {
+        let (base, p132) = (Device::guess(&s), Vec::from_iter(0..132u32));
+        let s16 = [0, 0, 0, 1, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1];
+        let p16 = [u32::MAX, u32::MAX, 0, 0, 1, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4];
+        let (s64, p64): (Vec<_>, Vec<_>) = (0..64).map(|i| (i % 3, 5 + i / 3)).unzip();
+        let c0 = [(3, 128, 0u8), (3, 128, 1), (3, 128, 2)];
+        for (hh, dk, m) in c0.into_iter().chain([(2, 128, 3), (2, 64, 0), (2, 64, 1)]) {
+            let (b, gr) = ((m & 1) as usize, hh_graph(3, [6, 2, dk, dk / 2], hh));
+            let g = [gr.clone(), retyped(gr.clone(), Bf, Bf)][b].clone();
+            let d0 = [base.clone(), base.clone().pinned(bp.clone())][b].clone();
+            let dev = [d0.clone(), tuned(&d0, &altk)][(m >> 1) as usize].clone();
+            let (mut st, tol, mc) = (Store::default(), [1e-4, 5e-3][b], [0.999999, 0.999][b]);
+            let dm = [6, 2, dk as usize, (dk / 2) as usize, hh as usize];
+            let mut run = open(lower(&g, 0, &[(Rows, 132)], &dev).unwrap(), &s).unwrap();
+            let eq = |g: &Tensor, w: &Tensor| {
+                let (d, c) = diff_cos(&to_f32(g), w.floats().unwrap());
+                assert!(d < tol && c >= mc, "{hh} {dk} {b}: {d:.3e} {c:.6}");
+            };
+            let chk = |r: &mut dyn Run, st: &mut Store, sp: [&[u32]; 2], sd: u64| {
+                let p = lower(&g, 0, &[(Rows, sp[0].len() as u64)], &dev).unwrap();
+                assert_eq!(p.steps[0].rule, "rocm_delta_hh");
+                r.replan(&p).unwrap();
+                let (di, ri) = delta_io(dm, sp, b != 0, sd);
+                let got = r.run(&di.each_ref().map(Tensor::view)).unwrap().remove(0);
+                eq(&got, &run_kept(&gr, &[], st, 0, &ri).unwrap().remove(0));
+            };
+            let _ = [0u32, 1].map(|p| chk(run.as_mut(), &mut st, [&[0], &[p]], 700 + p as u64));
+            chk(run.as_mut(), &mut st, [&s16, &p16], 702);
+            chk(run.as_mut(), &mut st, [&s64, &p64], 703);
+            chk(run.as_mut(), &mut st, [&[0; 132], &p132], 704);
+            let pk = lower(&g, 0, &[(Rows, 4), (PEEK, 1)], &dev).unwrap();
+            assert_eq!((pk.steps[0].rule, pk.promotes), ("rocm_delta_hh", 0));
+            run.replan(&pk).unwrap();
+            let (di, hd) = delta_io(dm, [&[0; 4], &[132, 133, 134, 135]], b != 0, 900);
+            let pw = run_kept(&gr, &[], &mut st.clone(), 0, &hd).unwrap();
+            let vs = di.each_ref().map(Tensor::view);
+            for c in [0u32, 2] {
+                run.bind(COMMIT, c);
+                eq(&run.run(&vs).unwrap()[0], &pw[0]);
+            }
+            let hd = hd.map(|t| {
+                let mut sh = t.shape.clone();
+                sh[0] = 2;
+                Tensor::from_bytes(sh, t.dtype(), &t.bytes()[..t.bytes().len() / 2])
+            });
+            run_kept(&gr, &[], &mut st, 0, &hd).unwrap();
+            chk(run.as_mut(), &mut st, [&[0], &[134]], 901);
         }
-        let hd = hd.map(|mut t| {
-            t.shape[0] = 2;
-            Tensor::from_bytes(
-                t.shape.clone(),
-                t.dtype(),
-                &t.bytes()[..t.bytes().len() / 2],
-            )
-        });
-        run_kept(&gr, &[], &mut st, 0, &hd).unwrap();
-        chk(run.as_mut(), &mut st, [&[0], &[134]], 901);
     }
 }

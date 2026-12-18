@@ -165,6 +165,7 @@ fn build_launches(
 fn match_site(tree: &Tree, at: T) -> Option<(sites::Delta, u8, Vec<Read>)> {
     let site: sites::Delta = tree.site(at)?;
     if site.householder <= 1
+        || site.householder > (u32::MAX >> 8) as usize
         || site.vector_decay
         || site.width == 0
         || !site.width.is_multiple_of(8)
