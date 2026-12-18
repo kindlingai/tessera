@@ -171,46 +171,16 @@ __device__ __forceinline__ FitqStep fitq_make_step(uint32_t step) {
     return s;
 }
 
-template <int CODE>
+template <int CODE, bool HI = false>
 __device__ __forceinline__ uint32_t fitq_step_decode(const uint32_t* tile, const FitqStep& s) {
-    uint32_t x = __funnelshift_l(__ldg(tile + s.wn), __ldg(tile + s.wi), s.sh);
-    if (CODE <= 2) {
-        uint32_t r1 = x * s.k0;
-        return (r1 & 0x87878787u) * 0x11u + r1;
-    }
-    if (CODE == 3) {
-        x >>= 8;
-        uint32_t a = x * s.k0;
-        uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
-        uint32_t fv = (__ldg(tile + s.wf0) >> s.fsh0) & 0x03030303u;
-        return cv + 4u * fv;
-    }
-    uint32_t a = x * s.k0;
-    uint32_t b = x * s.k1;
-    uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
-    if (CODE == 4) {
-        uint32_t fv = (__ldg(tile + s.wf0) >> s.fsh0) & 0x03030303u;
-        return cv + 4u * fv;
-    }
-    if (CODE == 5) {
-        uint32_t fv = ((__ldg(tile + s.wf0) >> s.fsh0) & s.fm0)
-                    | ((__ldg(tile + s.wf1) >> s.fsh1) & s.fm1);
-        return 4u * cv + 7u * fv;
-    }
-    uint32_t fv = (__ldg(tile + s.wf0) >> s.fsh0) & 0x0F0F0F0Fu;
-    return 4u * cv + 3u * fv;
-}
-
-template <int CODE>
-__device__ __forceinline__ uint32_t fitq_step_decode_hi(const uint32_t* tile, const FitqStep& s) {
     constexpr uint32_t NW = (CODE == 0) ? 16u
                           : (CODE == 1) ? 20u
                           : (CODE == 2) ? 24u
                           : (CODE == 3) ? 12u
                                         : 16u;
     constexpr uint32_t HALF = NW >> 1;
-    uint32_t wi = (s.wi >= HALF) ? (s.wi - HALF) : (s.wi + HALF);
-    uint32_t wn = (s.wn >= HALF) ? (s.wn - HALF) : (s.wn + HALF);
+    uint32_t wi = HI ? ((s.wi >= HALF) ? (s.wi - HALF) : (s.wi + HALF)) : s.wi;
+    uint32_t wn = HI ? ((s.wn >= HALF) ? (s.wn - HALF) : (s.wn + HALF)) : s.wn;
     uint32_t x = __funnelshift_l(__ldg(tile + wn), __ldg(tile + wi), s.sh);
     if (CODE <= 2) {
         uint32_t r1 = x * s.k0;
@@ -220,22 +190,23 @@ __device__ __forceinline__ uint32_t fitq_step_decode_hi(const uint32_t* tile, co
         x >>= 8;
         uint32_t a = x * s.k0;
         uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
-        uint32_t fv = (__ldg(tile + s.wf0 + 8u) >> s.fsh0) & 0x03030303u;
+        uint32_t fv = (__ldg(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
         return cv + 4u * fv;
     }
     uint32_t a = x * s.k0;
     uint32_t b = x * s.k1;
     uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
     if (CODE == 4) {
-        uint32_t fv = (__ldg(tile + s.wf0 + 8u) >> s.fsh0) & 0x03030303u;
+        uint32_t fv = (__ldg(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
         return cv + 4u * fv;
     }
     if (CODE == 5) {
-        uint32_t fv = ((__ldg(tile + s.wf0 + 12u) >> s.fsh0) & s.fm0)
-                    | ((__ldg(tile + s.wf1 + 12u) >> s.fsh1) & s.fm1);
+        uint32_t d = HI ? 12u : 0u;
+        uint32_t fv = ((__ldg(tile + s.wf0 + d) >> s.fsh0) & s.fm0)
+                    | ((__ldg(tile + s.wf1 + d) >> s.fsh1) & s.fm1);
         return 4u * cv + 7u * fv;
     }
-    uint32_t fv = (__ldg(tile + s.wf0 + 16u) >> s.fsh0) & 0x0F0F0F0Fu;
+    uint32_t fv = (__ldg(tile + s.wf0 + (HI ? 16u : 0u)) >> s.fsh0) & 0x0F0F0F0Fu;
     return 4u * cv + 3u * fv;
 }
 
@@ -744,10 +715,10 @@ __device__ __forceinline__ void fitq_packed_block(
                 uint32_t av = __ldg(a0_ptr + ((tj << 2) | lane4));
                 const uint32_t* t0 = row0 + (uint64_t)tj * (uint64_t)TW;
                 a0_lo = fitq_dp4a_su(av, fitq_step_decode<CODE>(t0, st_lo), a0_lo);
-                a0_hi = fitq_dp4a_su(av, fitq_step_decode_hi<CODE>(t0, st_lo), a0_hi);
+                a0_hi = fitq_dp4a_su(av, fitq_step_decode<CODE, true>(t0, st_lo), a0_hi);
                 const uint32_t* t1 = row1 + (uint64_t)tj * (uint64_t)TW;
                 a1_lo = fitq_dp4a_su(av, fitq_step_decode<CODE>(t1, st_lo), a1_lo);
-                a1_hi = fitq_dp4a_su(av, fitq_step_decode_hi<CODE>(t1, st_lo), a1_hi);
+                a1_hi = fitq_dp4a_su(av, fitq_step_decode<CODE, true>(t1, st_lo), a1_hi);
             }
 
             a0_lo += __shfl_xor_sync(0xFFFFFFFFu, a0_lo, 1);
@@ -804,7 +775,7 @@ __device__ __forceinline__ void fitq_packed_block(
         for (uint32_t tj = tj_s + warp; tj < tj_e; tj += 8u) {
             const uint32_t* tptr = tile_row + (uint64_t)tj * (uint64_t)TW;
             uint32_t q_lo = fitq_step_decode<CODE>(tptr, st_lo);
-            uint32_t q_hi = fitq_step_decode_hi<CODE>(tptr, st_lo);
+            uint32_t q_hi = fitq_step_decode<CODE, true>(tptr, st_lo);
             uint32_t col4 = (tj << 2) | lane4;
             #pragma unroll
             for (int b = 0; b < BM; b++) {
