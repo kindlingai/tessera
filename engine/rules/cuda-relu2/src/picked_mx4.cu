@@ -3,6 +3,7 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "picked_mx4_tc.cuh"
+#include "picked_mx4_planar.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -310,6 +311,9 @@ static __device__ __forceinline__ void pmx4_gu_accum(
     float acc_g[NR], float acc_u[NR], u32* sm_g, u32* sm_u, const mma::x_t* x,
     const u64 x_off[NR], const u8* wg, const u8* wu, u64 w_row, u32 count, u32 stride, u32 k,
     u32 lane) {
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+    pmx4_gu_accum_planar<NR>(acc_g, acc_u, x, x_off, wg, wu, w_row, stride, k, lane);
+#else
     u32 k_blks = k >> 5u;
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 row_off = w_row * row_bytes;
@@ -318,6 +322,7 @@ static __device__ __forceinline__ void pmx4_gu_accum(
     pmx4_gu_prefetch(wg, wu, row_off, w_total, k_blks, lane, pf);
     pmx4_gu_row<NR, false>(acc_g, acc_u, sm_g, sm_u, x, x_off, wg, wu, row_off, 0ull, false,
                            w_total, k_blks, lane, pf);
+#endif
 }
 
 template <u32 NR>
@@ -326,6 +331,9 @@ static __device__ __forceinline__ void pmx4_grp_finish(
     const u8* wg, const u8* wu, u32 k, u64 w_row0, u32 count, u32 stride, float lim, u32 nc,
     u32 warp, u32 lane) {
     if (nc == 0u) return;
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+    pmx4_grp_finish_planar<NR>(sm_out, sm_xoff, x, wg, wu, k, w_row0, stride, lim, nc, warp, lane);
+#else
     u32 k_blks = k >> 5u;
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 w_total = u64(count) * u64(stride) * row_bytes;
@@ -345,6 +353,7 @@ static __device__ __forceinline__ void pmx4_grp_finish(
             if (lane == 0u) sm_out[r][oc] = pmx4_swiglu(g, u, lim);
         }
     }
+#endif
 }
 
 template <u32 NR>
