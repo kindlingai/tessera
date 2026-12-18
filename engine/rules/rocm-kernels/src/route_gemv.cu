@@ -57,11 +57,11 @@ TESSERA_FN float rg_sigmoid(float v, u32 flags) {
     return (flags & 32768u) ? prim::round_bf16(score) : score;
 }
 
-template <u32 SLOTS, bool SIGMOID = false>
+template <u32 SLOTS>
 TESSERA_FN void rg_route_row(
     const float* scores, const u8* bias, void* out_gates, u32* out_ids, float route_scale,
     u32 r, u32 width, u32 top_k, u32 flags, u32 lane) {
-    u32 mode = SIGMOID ? 1u : flags & 7u;
+    u32 mode = flags & 7u;
     bool write_ids = (flags & 8u) != 0u;
     bool has_bias = (flags & 16u) != 0u;
     bool bias_bf16 = (flags & 32u) != 0u;
@@ -141,7 +141,6 @@ TESSERA_FN void rg_route_row(
         }
     }
 
-    float ordered_sum = 0.0f;
     float my_sc = 0.0f, max_sc = neg_inf;
     u32 my_idx = width;
     bool my_valid = false;
@@ -178,10 +177,6 @@ TESSERA_FN void rg_route_row(
             }
         }
         float win_sc = valid ? rg_lane_f32(cand, win_lane) : 0.0f;
-        if constexpr (SIGMOID) {
-            if ((flags & 7u) == RG_SIGMOID_LOGIT && valid) win_sc = rg_sigmoid(win_sc, flags);
-            ordered_sum += win_sc;
-        }
         if ((valid || mode == 2u) && win_sc > max_sc) max_sc = win_sc;
         if (lane == p) {
             my_valid = valid;
@@ -193,11 +188,81 @@ TESSERA_FN void rg_route_row(
     if (write_ids && lane < top_k) out_ids[out_base + lane] = my_idx;
     bool active = (lane < top_k) && (my_valid || mode == 2u);
     float w = active ? ((mode == 2u) ? expf(my_sc - max_sc) : my_sc) : 0.0f;
-    float sum = SIGMOID ? ordered_sum : prim::wave_sum_f32(w);
+    float sum = prim::wave_sum_f32(w);
     if (lane < top_k) {
         float g = (sum == 0.0f) ? 0.0f : (w / sum);
         if (unit_bf16) g = prim::round_bf16(g);
         rg_store_f(out_gates, out_base + lane, g * route_scale, out_bf16);
+    }
+}
+
+template <u32 SLOTS>
+TESSERA_FN void rg_sigmoid_row(
+    const float* scores, const u8* bias, void* out_gates, u32* out_ids, float route_scale,
+    u32 width, u32 top_k, u32 flags, u32 lane) {
+    bool has_bias = (flags & 16u) != 0u;
+    bool bias_bf16 = (flags & 32u) != 0u;
+    bool add_bf16 = (flags & 64u) != 0u;
+    float neg_inf = __uint_as_float(0xff800000u);
+    float keys[SLOTS], values[SLOTS];
+    u32 base = lane * SLOTS;
+    if (width == SLOTS * 32u && has_bias && !bias_bf16 && !add_bf16) {
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) {
+            values[j] = scores[base + j];
+            keys[j] = values[j] + reinterpret_cast<const float*>(bias)[base + j];
+        }
+    } else {
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) {
+            u32 idx = base + j;
+            float sc = idx < width ? scores[idx] : neg_inf;
+            values[j] = sc;
+            if (idx < width && has_bias) {
+                sc += bias_bf16 ? prim::from_bf16(reinterpret_cast<const u16*>(bias)[idx])
+                                : reinterpret_cast<const float*>(bias)[idx];
+                if (add_bf16) sc = prim::round_bf16(sc);
+            }
+            keys[j] = sc;
+        }
+    }
+
+    float sum = 0.0f, weight = 0.0f;
+    u32 id = width;
+    for (u32 p = 0; p < top_k; p++) {
+        float local = neg_inf;
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) local = fmaxf(local, keys[j]);
+        float best = prim::wave_max_f32(local);
+        if (!(best > neg_inf)) break;
+
+        // The first winning lane owns the lowest tied ID.
+        u32 winner = __ffsll(__ballot(best == local)) - 1;
+        u32 slot = SLOTS;
+#pragma unroll
+        for (u32 j = SLOTS; j-- > 0;) {
+            if (keys[j] == best) slot = j;
+        }
+        u32 idx = winner * SLOTS + __shfl(slot, winner);
+        float cand = 0.0f;
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) {
+            if (slot == j) cand = values[j];
+            if (slot == j && lane == winner) keys[j] = neg_inf;
+        }
+        float sc = rg_lane_f32(cand, winner);
+        if ((flags & 7u) == RG_SIGMOID_LOGIT) sc = rg_sigmoid(sc, flags);
+        sum += sc;
+        if (lane == p) {
+            id = idx;
+            weight = sc;
+        }
+    }
+    if (lane < top_k) {
+        if (flags & 8u) out_ids[lane] = id;
+        float g = (sum == 0.0f) ? 0.0f : (weight / sum);
+        if (flags & 128u) g = prim::round_bf16(g);
+        rg_store_f(out_gates, lane, g * route_scale, (flags & 256u) != 0u);
     }
 }
 
@@ -323,24 +388,29 @@ template <bool X_BF16, bool W_BF16>
 TESSERA_FN float rg_router_dot(const void* x, const void* w, u32 row, u32 k, u32 tid) {
     constexpr u32 VEC = W_BF16 ? 8u : 4u;
     u32 vectors = k / VEC;
-    float sums[2] = {};
-    for (u32 i = tid; i < vectors; i += 2u * RG_THREADS) {
-#pragma unroll
-        for (u32 j = 0; j < 2u; j++) {
-            u32 slot = i + j * RG_THREADS;
-            if (slot >= vectors) break;
-            u32 at = slot * VEC;
-            u64 offset = u64(row) * k + at;
-            if constexpr (W_BF16) {
-                uint4 h = *reinterpret_cast<const uint4*>(static_cast<const u16*>(w) + offset);
-                sums[j] += rg_dot8_one(0.0f, h, x, at, X_BF16);
-            } else {
-                float4 a = rg_load_x4(x, at, X_BF16);
-                float4 b = *reinterpret_cast<const float4*>(static_cast<const float*>(w) + offset);
-                sums[j] += fmaf(b.w, a.w, fmaf(b.z, a.z, fmaf(b.y, a.y, b.x * a.x)));
-            }
+    auto dot = [&](u32 slot) {
+        u32 at = slot * VEC;
+        u64 offset = u64(row) * k + at;
+        if constexpr (W_BF16) {
+            uint4 h = *reinterpret_cast<const uint4*>(static_cast<const u16*>(w) + offset);
+            return rg_dot8_one(0.0f, h, x, at, X_BF16);
+        } else {
+            float4 a = rg_load_x4(x, at, X_BF16);
+            float4 b = *reinterpret_cast<const float4*>(static_cast<const float*>(w) + offset);
+            return fmaf(b.w, a.w, fmaf(b.z, a.z, fmaf(b.y, a.y, b.x * a.x)));
         }
+    };
+    // Issue the pair and its tail together.
+    if (vectors == 3u * RG_THREADS) {
+        return (dot(tid) + dot(tid + 2u * RG_THREADS)) + dot(tid + RG_THREADS);
     }
+    float sums[2] = {};
+    u32 i = tid;
+    for (; i + RG_THREADS < vectors; i += 2u * RG_THREADS) {
+        sums[0] += dot(i);
+        sums[1] += dot(i + RG_THREADS);
+    }
+    if (i < vectors) sums[0] += dot(i);
     return sums[0] + sums[1];
 }
 
@@ -441,9 +511,12 @@ TESSERA_FN void rg_body(
     if (sm_last == 0u) return;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (u32 r = warp; r < n_rows; r += RG_WARPS) {
-        if constexpr (SLOTS > 0u) {
-            rg_route_row<SLOTS, SIGMOID>(scratch, bias, out_gates, out_ids, route_scale, r,
-                                         width, top_k, flags, lane);
+        if constexpr (SIGMOID) {
+            rg_sigmoid_row<SLOTS>(scratch, bias, out_gates, out_ids, route_scale, width, top_k,
+                                  flags, lane);
+        } else if constexpr (SLOTS > 0u) {
+            rg_route_row<SLOTS>(scratch, bias, out_gates, out_ids, route_scale, r,
+                                width, top_k, flags, lane);
         } else {
             rg_route_dispatch(scratch, bias, out_gates, out_ids, route_scale, r, width, top_k,
                               flags, lane);
