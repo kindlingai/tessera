@@ -3,18 +3,19 @@
 #include <tessera/1/mma>
 #if defined(TESSERA_HIP) && (defined(__GFX11__) || defined(__GFX12__))
 using namespace tessera;
+#define IDX_THREADS 128u
 #if defined(ROCM_IDX_WAVES)
-#define ROCM_IDX_BOUNDS __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(ROCM_IDX_WAVES, 16)))
+#define ROCM_IDX_BOUNDS __launch_bounds__(IDX_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_IDX_WAVES, 16)))
 #else
-#define ROCM_IDX_BOUNDS __launch_bounds__(128)
+#define ROCM_IDX_BOUNDS __launch_bounds__(IDX_THREADS)
 #endif
 #if defined(ROCM_IDX_QT_WAVES)
-#define ROCM_IDX_QT_BOUNDS __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(ROCM_IDX_QT_WAVES, 16)))
+#define ROCM_IDX_QT_BOUNDS __launch_bounds__(IDX_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_IDX_QT_WAVES, 16)))
 #else
-#define ROCM_IDX_QT_BOUNDS __launch_bounds__(128)
+#define ROCM_IDX_QT_BOUNDS __launch_bounds__(IDX_THREADS)
 #endif
 namespace {
-constexpr u32 IDX_THREADS = 128u, IDX_SMALL_U16 = 11008u, IDX_WIDE_U16 = 32256u, IDX_QT_BK = 32u, IDX_QT_STRIDE = 136u;
+constexpr u32 IDX_SMALL_U16 = 11008u, IDX_WIDE_U16 = 32256u, IDX_QT_BK = 32u, IDX_QT_STRIDE = 136u;
 TESSERA_FN float idx_neg_inf() { return __uint_as_float(0xFF800000u); }
 TESSERA_FN float idx_xor16(float x) { u32 b = __float_as_uint(x); return __uint_as_float(__builtin_amdgcn_permlanex16(b, b, 0x76543210u, 0xfedcba98u, false, false)); }
 TESSERA_FN u32 idx_e4m3_bf16(float lo, float hi) { return (__float_as_uint(lo) >> 16u) | (__float_as_uint(hi) & 0xFFFF0000u); }
