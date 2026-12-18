@@ -682,7 +682,7 @@ impl crate::BoundedState {
     }
 
     /// Advances cursors for each row where `keep[i]` is true.
-    pub fn commit_masked(&mut self, chunk: &[crate::Row], keep: &[bool]) {
+    pub fn commit_masked(&mut self, chunk: &[Row], keep: &[bool]) {
         for (i, r) in chunk.iter().enumerate() {
             if keep.get(i).copied().unwrap_or(false) {
                 let st = &mut self.slots[r.slot as usize];
