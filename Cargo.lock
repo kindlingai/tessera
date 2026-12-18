@@ -2157,6 +2157,7 @@ name = "tessera-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
+ "tessera-cuda-delta",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2294,7 +2295,11 @@ dependencies = [
 name = "tessera-chat-formats"
 version = "0.1.0"
 dependencies = [
+ "minijinja",
+ "serde",
+ "serde_json",
  "tessera-chat",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -2630,7 +2635,6 @@ dependencies = [
  "tessera-composites",
  "tessera-cuda-kernels",
  "tessera-cuda-rocm-trellis",
- "tessera-cuda-trellis-a8",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
@@ -2694,6 +2698,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
+ "tessera-cuda-delta",
  "tessera-cuda-gqa256",
  "tessera-cuda-rocm-qsa",
  "tessera-device",
@@ -2747,6 +2752,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
