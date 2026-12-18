@@ -1,4 +1,8 @@
-//! CUDA QSA block key, tiled score, and top-k rule.
+//! QSA block key, tiled score and top-k rules, and ROCm Gated
+//! DeltaNet scan rules.
+
+mod conv;
+mod delta;
 
 use tessera_cuda_attention::{
     KeptSpan, MLA_COMMON_CUH, io_match, page_shift, parse_span, plain_io,
