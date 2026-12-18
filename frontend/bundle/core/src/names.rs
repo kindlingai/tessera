@@ -315,7 +315,7 @@ pub struct Probe {
     pub weights: Vec<String>,
     /// Each weight's shape, where every axis is a constant.
     pub shapes: Vec<Option<Vec<usize>>>,
-    /// Each weight's claim, when every weight resolved.
+    /// Each weight's claim, or none when it did not resolve.
     pub claims: Vec<Option<Claim>>,
     /// Slices the matched weights use.
     pub used: Vec<String>,
@@ -324,10 +324,16 @@ pub struct Probe {
     pub ambiguous: Vec<(String, Vec<String>)>,
 }
 
-/// One entry per `resolve` call in this process.
+/// One entry per `resolve` call while `PROBING` is set.
 pub static PROBES: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
 
+/// Turns on recording into `PROBES`.
+pub static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn probe(g: &Graph, claims: &[Claim], marks: &[usize], failed: &Unresolved) {
+    if !PROBING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut used = Vec::new();
     for c in claims {
         match c.parts.is_empty() {

@@ -1,19 +1,6 @@
-//! The fetch step alone, small enough to copy to another machine.
+//! The fetch step alone, to copy to another machine.
 
-#[path = "../fetch.rs"]
-mod fetch;
-#[path = "../patterns.rs"]
-#[allow(dead_code)]
-mod patterns;
-
-pub type Failure = Box<dyn std::error::Error + Send + Sync>;
-
-/// The corpus folder.
-pub fn corpus() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").expect("HOME is set");
-    std::path::Path::new(&home).join(".cache/tessera/weightmap-corpus")
-}
-
-fn main() -> Result<(), Failure> {
-    fetch::run()
+fn main() -> Result<(), tessera_weightmap::Failure> {
+    tessera_weightmap::parse(std::env::args().skip(1).collect())?;
+    tessera_weightmap::fetch::run()
 }

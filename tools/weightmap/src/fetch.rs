@@ -6,18 +6,16 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 const FIRST: u64 = 32 << 10;
-const WORKERS: usize = 8;
 const TRIES: u32 = 5;
 
 /// Keeps one idle connection per worker.
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     tessera_http::client::builder()
-        .max_idle_connections_per_host(WORKERS)
+        .max_idle_connections_per_host(crate::opts().fetches)
         .build()
 });
 
@@ -66,7 +64,7 @@ fn get(url: &str, range: Option<(u64, u64)>) -> Result<Got, String> {
     unreachable!("the last attempt returns")
 }
 
-/// The length prefix and JSON header of a safetensors file, with its size.
+/// A safetensors header and the file size.
 fn header(url: &str) -> Result<Got, String> {
     let mut got = get(url, Some((0, FIRST - 1)))?;
     let total = got.total.ok_or("no total size")?;
@@ -98,7 +96,11 @@ fn listed(header: &[u8]) -> Result<Vec<Tensor>, String> {
         }
         let dtype = v["dtype"].as_str().ok_or("no dtype")?.to_string();
         let shape = v["shape"].as_array().ok_or("no shape")?;
-        let shape = shape.iter().filter_map(Value::as_u64).collect();
+        let mut dims = Vec::new();
+        for d in shape {
+            dims.push(d.as_u64().ok_or("a dimension is not a count")?);
+        }
+        let shape = dims;
         out.push(Tensor { name, dtype, shape });
     }
     Ok(out)
@@ -192,21 +194,18 @@ pub fn run() -> Result<(), Failure> {
         let list: Vec<Value> = serde_json::from_slice(&list)?;
         jobs.extend(list.into_iter().map(|e| (kind, e)));
     }
-    let (next, skips) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS {
-            scope.spawn(|| {
-                while let Some((kind, entry)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Err(why) = repo(entry, kind) {
-                        println!("skip {} {}: {why}", kind, entry["id"]);
-                        let skip = json!({"id": entry["id"], "kind": kind, "why": why});
-                        skips.lock().expect("no worker panics").push(skip);
-                    }
-                }
-            });
-        }
-    });
-    let skips = skips.into_inner()?;
+    let workers = crate::opts().fetches;
+    let mut skips = Vec::new();
+    for skip in crate::pool(&jobs, workers, |(kind, entry)| {
+        let why = repo(entry, kind).err()?;
+        println!("skip {} {}: {why}", kind, entry["id"]);
+        Some(json!({"id": entry["id"], "kind": kind, "why": why}))
+    })
+    .into_iter()
+    .flatten()
+    {
+        skips.push(skip);
+    }
     println!("{} listed, {} skipped", jobs.len(), skips.len());
     std::fs::write(
         corpus().join("skips.json"),

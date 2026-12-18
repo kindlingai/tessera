@@ -1,4 +1,4 @@
-//! Runs each architecture's own graph build and name match, without weights.
+//! Builds each graph and matches names, without weights.
 
 use crate::patterns::{self, Tensor};
 use crate::{Failure, corpus};
@@ -7,15 +7,10 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tessera_bundle::load;
 use tessera_bundle_core::arch::{self, Ask};
 use tessera_bundle_core::{Overrides, names};
-
-const WORKERS: usize = 4;
-const LIMIT: Duration = Duration::from_secs(180);
 
 fn bits(dtype: &str) -> Result<u64, Failure> {
     let digits: String = dtype.chars().filter(char::is_ascii_digit).collect();
@@ -26,7 +21,7 @@ fn bits(dtype: &str) -> Result<u64, Failure> {
     })
 }
 
-/// A safetensors file of the right size with holes for data.
+/// A safetensors file with holes in place of data.
 fn sparse(path: &Path, tensors: &[Tensor]) -> Result<(), Failure> {
     let mut header = serde_json::Map::new();
     let mut at = 0;
@@ -54,6 +49,7 @@ fn text(panic: Box<dyn std::any::Any + Send>) -> String {
 /// Prints the match of one model folder as JSON.
 pub fn one(dir: &Path) -> Result<(), Failure> {
     let _ = load;
+    names::PROBING.store(true, std::sync::atomic::Ordering::Relaxed);
     let overrides = Overrides::default();
     let (json, found) = match arch::read(dir, &overrides) {
         Ok(hit) => hit,
@@ -124,7 +120,7 @@ pub fn one(dir: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Runs `one` in a child, so a hang or abort is contained.
+/// Runs `one` in a child to contain hangs and aborts.
 fn child(dir: &Path) -> Result<Value, Failure> {
     let log = dir.join("cover.json");
     let mut run = std::process::Command::new(std::env::current_exe()?)
@@ -142,7 +138,7 @@ fn child(dir: &Path) -> Result<Value, Failure> {
                 false => Ok(json!({"arch": "?", "error": format!("child ended: {status}")})),
             };
         }
-        if start.elapsed() > LIMIT {
+        if start.elapsed() > Duration::from_secs(crate::opts().limit) {
             run.kill()?;
             run.wait()?;
             return Ok(json!({"arch": "?", "error": "timed out"}));
@@ -152,13 +148,13 @@ fn child(dir: &Path) -> Result<Value, Failure> {
 }
 
 /// `config` without the fields that change arithmetic and not weights.
-fn relaxed(config: &Value) -> Value {
+fn relaxed(config: &Value) -> Result<Value, Failure> {
     let mut out = match config["text_config"].is_object() {
         true => config["text_config"].clone(),
         false => config.clone(),
     };
     let Some(map) = out.as_object_mut() else {
-        return out;
+        return Ok(out);
     };
     for key in [
         "rope_scaling",
@@ -182,17 +178,17 @@ fn relaxed(config: &Value) -> Value {
         let heads = map
             .get("num_attention_heads")
             .cloned()
-            .unwrap_or(Value::Null);
+            .ok_or("no num_attention_heads")?;
         map.insert("num_key_value_heads".into(), heads);
     }
     if map.get("intermediate_size").is_none_or(Value::is_null) {
         let wide = map
             .get("moe_intermediate_size")
             .cloned()
-            .unwrap_or(Value::Null);
+            .ok_or("no intermediate size")?;
         map.insert("intermediate_size".into(), wide);
     }
-    out
+    Ok(out)
 }
 
 /// Decoder families whose graph `dir` fits with a relaxed config.
@@ -200,13 +196,16 @@ fn aliases(from: &Path, dir: &Path) -> Result<Vec<Value>, Failure> {
     let config: Value = serde_json::from_slice(&std::fs::read(from.join("config.json"))?)?;
     let mut out = Vec::new();
     for family in ["llama", "qwen2", "qwen3", "qwen3_moe", "granitemoe"] {
-        let mut config = relaxed(&config);
+        let mut config = relaxed(&config)?;
         config["model_type"] = json!(family);
         config["architectures"] = json!([]);
         std::fs::write(dir.join("config.json"), config.to_string())?;
         let hit = child(dir)?;
         if hit["graphs"].as_array().is_some_and(|g| !g.is_empty()) {
-            std::fs::write(from.join(format!("truth-{family}.json")), serde_json::to_vec(&hit["graphs"])?)?;
+            std::fs::write(
+                from.join(format!("truth-{family}.json")),
+                serde_json::to_vec(&hit["graphs"])?,
+            )?;
         }
         let Some(graphs) = hit["graphs"].as_array().filter(|g| !g.is_empty()) else {
             out.push(json!({"family": family, "error": hit["errors"]["step"]}));
@@ -262,13 +261,21 @@ fn repo(from: &Path, work: &Path) -> Result<Value, Failure> {
 
 pub fn run(work: &Path) -> Result<(), Failure> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let only = match std::env::var("WEIGHTMAP_ONLY") {
-        Ok(file) => Some(std::fs::read_to_string(file)?),
-        Err(_) => None,
+    let only = match &crate::opts().only {
+        Some(file) => Some(
+            std::fs::read_to_string(file)?
+                .lines()
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>(),
+        ),
+        None => None,
     };
     for e in std::fs::read_dir(corpus())? {
         let path = e?.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("a folder name is not text")?;
         if only.as_ref().is_some_and(|o| !o.contains(name)) {
             continue;
         }
@@ -277,20 +284,17 @@ pub fn run(work: &Path) -> Result<(), Failure> {
         }
     }
     dirs.sort();
-    let (next, out) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..WORKERS {
-            scope.spawn(|| {
-                while let Some(dir) = dirs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match repo(dir, work) {
-                        Ok(v) => out.lock().expect("no worker panics").push(v),
-                        Err(e) => eprintln!("{}: {e}", dir.display()),
-                    }
-                }
-            });
+    let workers = crate::opts().workers;
+    let mut out = Vec::new();
+    for (dir, got) in dirs
+        .iter()
+        .zip(crate::pool(&dirs, workers, |dir| repo(dir, work)))
+    {
+        match got {
+            Ok(v) => out.push(v),
+            Err(e) => eprintln!("{}: {e}", dir.display()),
         }
-    });
-    let mut out = out.into_inner()?;
+    }
     out.sort_by_key(|v| std::cmp::Reverse(v["meta"]["downloads"].as_u64()));
     println!("{} of {} repos measured", out.len(), dirs.len());
     std::fs::write(work.join("report.json"), serde_json::to_vec_pretty(&out)?)?;

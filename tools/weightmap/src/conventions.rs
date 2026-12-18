@@ -1,4 +1,4 @@
-//! Checkpoint conventions: what each means, and how a release shows it.
+//! Checkpoint conventions and how a release shows each.
 
 use serde_json::Value;
 
@@ -8,7 +8,7 @@ pub enum Detect {
     Config(fn(&Value) -> bool),
     /// A tensor name segment that only this convention uses.
     Segment(&'static [&'static str]),
-    /// Nothing in the release shows it; an architecture must name it.
+    /// Nothing in the release shows it. The architecture names it.
     Declared,
 }
 
@@ -18,7 +18,7 @@ pub enum Effect {
     Split(&'static [&'static str]),
     /// One tensor per expert, stacked on a new first axis.
     StackExperts,
-    /// Rows of an unindexed tensor, one block per layer, for these graph fields.
+    /// Per-layer row blocks of one tensor, for these fields.
     LayerRows(&'static [&'static str]),
     /// The head reads the embedding.
     TiedHead,
@@ -36,15 +36,20 @@ pub struct Convention {
     pub effect: Effect,
 }
 
-/// A split of `tensor` (segment words) into graph fields, in row order.
+/// Graph fields in the rows of `tensor`, in order.
 pub struct Split {
     pub tensor: &'static [&'static str],
     pub fields: &'static [&'static str],
 }
 
+/// A missing key means tied, as in Hugging Face.
 fn tied(c: &Value) -> bool {
-    let inner = [c, &c["text_config"]];
-    inner.iter().any(|c| c["tie_word_embeddings"] == Value::Bool(true))
+    let key = "tie_word_embeddings";
+    let inner = match c["text_config"].is_object() {
+        true => &c["text_config"],
+        false => c,
+    };
+    inner[key] != Value::Bool(false) && c[key] != Value::Bool(false)
 }
 
 fn quantized(c: &Value) -> bool {
@@ -57,15 +62,22 @@ fn zero_centered(c: &Value) -> bool {
     inner.iter().any(|c| c[key] == Value::Bool(true))
 }
 
+/// Gemma 3n and 4 store the plain scale.
 fn gemma(c: &Value) -> bool {
-    let kind = c["model_type"].as_str().unwrap_or("");
-    kind.starts_with("gemma")
+    let kinds = ["gemma", "gemma2", "gemma3", "gemma3_text"];
+    c["model_type"].as_str().is_some_and(|k| kinds.contains(&k))
 }
 
 pub static CONVENTIONS: &[Convention] = &[
     Convention {
         name: "fused qkv",
-        detect: Detect::Segment(&["in_proj_qkv", "qkv_proj", "query_key_value", "c_attn", "wqkv"]),
+        detect: Detect::Segment(&[
+            "in_proj_qkv",
+            "qkv_proj",
+            "query_key_value",
+            "c_attn",
+            "wqkv",
+        ]),
         effect: Effect::Split(&["q", "k", "v"]),
     },
     Convention {
@@ -130,14 +142,17 @@ pub fn splits() -> Vec<Split> {
     let mut out = Vec::new();
     for c in CONVENTIONS {
         if let (Detect::Segment(segs), Effect::Split(fields)) = (&c.detect, &c.effect) {
-            out.push(Split { tensor: segs, fields });
+            out.push(Split {
+                tensor: segs,
+                fields,
+            });
         }
     }
     out
 }
 
 /// The tensor segments that hold `field` as per-layer rows.
-pub fn layer_rows(field: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn layer_rows(field: &str) -> Option<&'static [&'static str]> {
     for c in CONVENTIONS {
         if let (Detect::Segment(segs), Effect::LayerRows(fields)) = (&c.detect, &c.effect)
             && fields.contains(&field)
@@ -149,7 +164,7 @@ pub fn layer_rows(field: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The conventions a release shows, by name.
-pub fn detected(config: &Value, names: &[String]) -> Vec<&'static str> {
+pub(crate) fn detected(config: &Value, names: &[String]) -> Vec<&'static str> {
     let mut out = Vec::new();
     for c in CONVENTIONS {
         let hit = match &c.detect {

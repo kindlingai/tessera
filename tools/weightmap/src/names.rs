@@ -1,4 +1,4 @@
-//! Name patterns over the corpus, and what a small vocabulary reads.
+//! Name patterns, and what a small vocabulary reads.
 
 use crate::patterns::{self, Tensor, split};
 use crate::{Failure, corpus};
@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Segments that wrap the graph and say nothing about a role.
+/// Wrapper segments that say nothing about a role.
 const WRAP: &[&str] = &[
     "model",
     "transformer",
@@ -153,7 +153,7 @@ const ANY: &[(&str, &str)] = &[
 ];
 /// Endings of the tensor itself.
 const WHOLE: &[&str] = &["weight", "bias"];
-/// Endings a quantized release adds beside or in place of `weight`.
+/// Endings a quantized release adds or puts for `weight`.
 const QUANT: &[&str] = &[
     "scales",
     "biases",

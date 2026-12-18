@@ -6,8 +6,9 @@ use crate::{Failure, corpus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use tessera_bundle_core::names::Claim;
 
-/// Segment spellings and the tokens they stand for. An empty list drops the segment.
+/// Segment spellings and their tokens. Empty drops the segment.
 const VOCAB: &[(&str, &[&str])] = &[
     ("model", &[]),
     ("language_model", &[]),
@@ -82,14 +83,26 @@ const VOCAB: &[(&str, &[&str])] = &[
     ("o_norm", &["o_norm"]),
 ];
 
-/// Endings of quantization companions; the loader pairs them.
+/// Endings of quantization companions. The loader pairs them.
 const COMPANIONS: &[&str] = &[
-    "weight_scale_inv", "weight_scale", "input_scale", "weight_scale_2", "scales", "biases",
-    "qweight", "qzeros", "g_idx", "weight_shape", "weight_zero_point",
-    "weight_global_scale", "input_global_scale", "k_scale", "v_scale",
+    "weight_scale_inv",
+    "weight_scale",
+    "input_scale",
+    "weight_scale_2",
+    "scales",
+    "biases",
+    "qweight",
+    "qzeros",
+    "g_idx",
+    "weight_shape",
+    "weight_zero_point",
+    "weight_global_scale",
+    "input_global_scale",
+    "k_scale",
+    "v_scale",
 ];
 
-/// The token sets of one name segment: one set per word, each set the word's spellings.
+/// One set of spellings per word of a segment.
 fn sets(seg: &str) -> Vec<BTreeSet<String>> {
     if let Some((_, t)) = VOCAB.iter().find(|(s, _)| *s == seg) {
         return match t.is_empty() {
@@ -111,7 +124,11 @@ fn sets(seg: &str) -> Vec<BTreeSet<String>> {
 fn tokens(seg: &str) -> Vec<String> {
     let mut out = Vec::new();
     for set in sets(seg) {
-        let first = VOCAB.iter().find_map(|(_, t)| t.iter().find(|t| set.contains(**t)).filter(|_| set.len() > 1));
+        let first = VOCAB.iter().find_map(|(_, t)| {
+            t.iter()
+                .find(|t| set.contains(**t))
+                .filter(|_| set.len() > 1)
+        });
         match first {
             Some(t) => out.push(t.to_string()),
             None => out.extend(set),
@@ -120,16 +137,23 @@ fn tokens(seg: &str) -> Vec<String> {
     out
 }
 
-/// Graph fields whose names differ from the shared words, as `group.field`.
+/// Graph fields with other names, as `group.field`.
 const GRAPH_RENAMES: &[(&str, &str)] = &[("attn.norm", "ln1")];
 
 /// Segments of other towers, outside the text graph.
 const TOWERS: &[&str] = &[
-    "visual", "vision_tower", "vision_model", "audio_tower", "embed_vision", "embed_audio",
-    "vision_embedder", "multi_modal_projector", "mtp",
+    "visual",
+    "vision_tower",
+    "vision_model",
+    "audio_tower",
+    "embed_vision",
+    "embed_audio",
+    "vision_embedder",
+    "multi_modal_projector",
+    "mtp",
 ];
 
-/// A name as layer index, expert index, and token sets per segment.
+/// A name as layer, expert and token sets.
 struct Words {
     layer: Option<usize>,
     expert: Option<usize>,
@@ -149,10 +173,14 @@ fn words(name: &str) -> Words {
         }
         segs.extend(sets(seg));
     }
-    Words { layer, expert, segs }
+    Words {
+        layer,
+        expert,
+        segs,
+    }
 }
 
-/// Graph tokens found in the tensor, and tensor segments the graph does not name.
+/// Graph tokens found, and tensor segments not named.
 fn score(graph: &BTreeSet<String>, t: &Words) -> (usize, usize) {
     let all: BTreeSet<&String> = t.segs.iter().flatten().collect();
     let hit = graph.iter().filter(|g| all.contains(g)).count();
@@ -187,15 +215,19 @@ struct Weight {
     index: Option<usize>,
     field: String,
     tokens: BTreeSet<String>,
-    /// Tokens of the last segment; a tensor must have them all.
+    /// Tokens of the last segment. A match has all.
     role: BTreeSet<String>,
 }
 
-fn weight(path: &str, shape: Option<Vec<usize>>) -> Weight {
+fn weight(path: &str, shape: Option<Vec<usize>>) -> Option<Weight> {
     let segs: Vec<&str> = path.split('.').collect();
     let at = segs.iter().position(|s| s.parse::<usize>().is_ok());
     let (group, index, field) = match at {
-        Some(i) => (segs[..i].join("."), segs[i].parse().ok(), segs[i + 1..].join(".")),
+        Some(i) => (
+            segs[..i].join("."),
+            segs[i].parse().ok(),
+            segs[i + 1..].join("."),
+        ),
         None => (String::new(), None, path.to_string()),
     };
     let mut tokens = BTreeSet::new();
@@ -204,24 +236,31 @@ fn weight(path: &str, shape: Option<Vec<usize>>) -> Weight {
             tokens.extend(self::tokens(seg));
         }
     }
-    let renamed = GRAPH_RENAMES.iter().find(|(from, _)| *from == format!("{group}.{field}"));
+    let renamed = GRAPH_RENAMES
+        .iter()
+        .find(|(from, _)| *from == format!("{group}.{field}"));
     if let Some((_, to)) = renamed {
         tokens.retain(|t| !field.split('.').any(|f| self::tokens(f).contains(t)));
         tokens.insert(to.to_string());
     }
     let last = match renamed {
         Some((_, to)) => to,
-        None => segs.iter().rev().find(|s| s.parse::<usize>().is_err()).copied().unwrap_or(""),
+        None => segs
+            .iter()
+            .rev()
+            .find(|s| s.parse::<usize>().is_err())
+            .copied()?,
     };
     let role = self::tokens(last).into_iter().collect();
-    Weight { path: path.into(), shape, group, index, field, tokens, role }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Claim {
-    name: String,
-    rows: Option<(usize, usize)>,
-    parts: Vec<String>,
+    Some(Weight {
+        path: path.into(),
+        shape,
+        group,
+        index,
+        field,
+        tokens,
+        role,
+    })
 }
 
 /// A checkpoint tensor's name and shape.
@@ -237,7 +276,12 @@ struct Release {
 
 impl Release {
     /// The best tensor among `pick`, or why none.
-    fn best(&self, w: &Weight, pick: impl Fn(usize) -> bool, shape: Option<&Vec<usize>>) -> Result<usize, String> {
+    fn best(
+        &self,
+        w: &Weight,
+        pick: impl Fn(usize) -> bool,
+        shape: Option<&Vec<usize>>,
+    ) -> Result<usize, String> {
         let mut best: Vec<usize> = Vec::new();
         let mut top = (0, usize::MAX);
         for (i, t) in self.tensors.iter().enumerate() {
@@ -261,14 +305,18 @@ impl Release {
             [one] => Ok(*one),
             [] => Err("none".into()),
             many => {
-                let names: Vec<&str> = many.iter().take(3).map(|i| self.tensors[*i].name.as_str()).collect();
+                let names: Vec<&str> = many
+                    .iter()
+                    .take(3)
+                    .map(|i| self.tensors[*i].name.as_str())
+                    .collect();
                 Err(format!("ambiguous: {}", names.join(", ")))
             }
         }
     }
 }
 
-/// Maps each graph group's indices onto checkpoint layers: the layer set most weights agree on.
+/// Maps group indices to the layers most weights agree on.
 fn align(weights: &[Weight], r: &Release) -> BTreeMap<String, BTreeMap<usize, usize>> {
     let mut votes: BTreeMap<String, BTreeMap<Vec<usize>, usize>> = BTreeMap::new();
     let mut indices: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
@@ -285,34 +333,40 @@ fn align(weights: &[Weight], r: &Release) -> BTreeMap<String, BTreeMap<usize, us
             let Some(l) = words.layer else {
                 continue;
             };
-            let shape = match words.expert {
-                Some(_) => w.shape.as_ref().map(|s| s[1..].to_vec()),
-                None => w.shape.clone(),
-            };
-            if has_role(w, words) && (words.expert.is_some() || fits(shape.as_ref(), &t.shape)) {
+            if has_role(w, words) && (words.expert.is_some() || fits(w.shape.as_ref(), &t.shape)) {
                 found.insert(l);
             }
         }
         if !found.is_empty() {
-            *votes.entry(w.group.clone()).or_default().entry(found.into_iter().collect()).or_default() += 1;
+            *votes
+                .entry(w.group.clone())
+                .or_default()
+                .entry(found.into_iter().collect())
+                .or_default() += 1;
         }
     }
-    let debug = std::env::var_os("WEIGHTMAP_DEBUG").is_some();
+    let debug = crate::opts().debug;
     let mut out = BTreeMap::new();
     for (group, idx) in indices {
-        let mut best: Option<(&Vec<usize>, usize)> = None;
+        let mut best: Option<(&Vec<usize>, (bool, usize))> = None;
         if let Some(v) = votes.get(&group) {
             for (set, n) in v {
-                if set.len() >= idx.len() && best.is_none_or(|(_, b)| *n > b) {
-                    best = Some((set, *n));
+                let rank = (set.len() == idx.len(), *n);
+                if set.len() >= idx.len() && best.is_none_or(|(_, b)| rank > b) {
+                    best = Some((set, rank));
                 }
             }
         }
         if debug {
-            eprintln!("{group}: {} indices, votes {:?}", idx.len(), votes.get(&group).map(|v| v.values().collect::<Vec<_>>()));
+            eprintln!(
+                "{group}: {} indices, votes {:?}",
+                idx.len(),
+                votes.get(&group).map(|v| v.values().collect::<Vec<_>>())
+            );
         }
         let map: BTreeMap<usize, usize> = match best {
             Some((set, _)) => idx.iter().copied().zip(set.iter().copied()).collect(),
+            None if votes.contains_key(&group) => BTreeMap::new(),
             None => idx.iter().map(|i| (*i, *i)).collect(),
         };
         out.insert(group, map);
@@ -326,7 +380,10 @@ fn split_of<'a>(w: &Weight, all: &'a [Split]) -> Vec<(&'a Split, usize, bool)> {
         Some(f) => (f, true),
         None => (w.field.as_str(), false),
     };
-    let last = field.rsplit('.').next().unwrap_or(field);
+    let last = match field.rsplit_once('.') {
+        Some((_, last)) => last,
+        None => field,
+    };
     let mut out = Vec::new();
     for s in all {
         for (at, alts) in s.fields.iter().enumerate() {
@@ -339,7 +396,11 @@ fn split_of<'a>(w: &Weight, all: &'a [Split]) -> Vec<(&'a Split, usize, bool)> {
 }
 
 fn claim(name: &str) -> Claim {
-    Claim { name: name.into(), rows: None, parts: Vec::new() }
+    Claim {
+        name: name.into(),
+        rows: None,
+        parts: Vec::new(),
+    }
 }
 
 /// The match for every weight.
@@ -349,7 +410,16 @@ fn run(weights: &[Weight], r: &Release) -> Vec<Result<Claim, String>> {
     let by_path: BTreeMap<&str, &Weight> = weights.iter().map(|w| (w.path.as_str(), w)).collect();
     let mut out = Vec::new();
     for w in weights {
-        let layer = w.index.map(|i| layer_of[&w.group][&i]);
+        let layer = match w.index {
+            Some(i) => match layer_of.get(&w.group).and_then(|m| m.get(&i)) {
+                Some(l) => Some(*l),
+                None => {
+                    out.push(Err("no layer for this index".into()));
+                    continue;
+                }
+            },
+            None => None,
+        };
         let at = |i: usize| r.words[i].layer == layer && r.words[i].expert.is_none();
         let direct = r.best(w, at, w.shape.as_ref());
         if let Ok(i) = direct {
@@ -361,13 +431,16 @@ fn run(weights: &[Weight], r: &Release) -> Vec<Result<Claim, String>> {
             continue;
         }
         let count = layer_of.get(&w.group).map_or(0, BTreeMap::len);
-        if count > 1 && let Some(c) = layer_rows(w, r, count) {
+        if count > 1
+            && let Some(c) = layer_rows(w, r, count)
+        {
             out.push(Ok(c));
             continue;
         }
-        match split(w, r, layer, &all, &by_path) {
-            Some(c) => out.push(Ok(c)),
-            None => out.push(Err(direct.err().unwrap_or_default())),
+        match (split(w, r, layer, &all, &by_path), direct) {
+            (Some(c), _) => out.push(Ok(c)),
+            (None, Err(why)) => out.push(Err(why)),
+            (None, Ok(_)) => unreachable!("a direct match returns first"),
         }
     }
     out
@@ -376,14 +449,24 @@ fn run(weights: &[Weight], r: &Release) -> Vec<Result<Claim, String>> {
 /// One tensor per expert, stacked.
 fn experts(w: &Weight, r: &Release, layer: Option<usize>) -> Option<Claim> {
     let (count, one) = w.shape.as_ref()?.split_first()?;
+    if *count == 0 {
+        return None;
+    }
     let one = one.to_vec();
-    let first = r.best(w, |i| r.words[i].layer == layer && r.words[i].expert == Some(0), Some(&one)).ok()?;
+    let first = r
+        .best(
+            w,
+            |i| r.words[i].layer == layer && r.words[i].expert == Some(0),
+            Some(&one),
+        )
+        .ok()?;
     let stem = &r.tensors[first].name;
     let mut parts = Vec::new();
     for e in 0..*count {
         let mut segs: Vec<String> = stem.split('.').map(str::to_string).collect();
-        let numbers: Vec<usize> = (0..segs.len()).filter(|i| segs[*i].parse::<usize>().is_ok()).collect();
-        let at = *numbers.get(usize::from(layer.is_some()))?;
+        let at = (0..segs.len())
+            .rev()
+            .find(|i| segs[*i].parse::<usize>().is_ok())?;
         segs[at] = e.to_string();
         let name = segs.join(".");
         let idx = r.tensors.iter().position(|t| t.name == name)?;
@@ -392,7 +475,11 @@ fn experts(w: &Weight, r: &Release, layer: Option<usize>) -> Option<Claim> {
         }
         parts.push(name);
     }
-    Some(Claim { name: parts[0].clone(), rows: None, parts })
+    Some(Claim {
+        name: parts[0].clone(),
+        rows: None,
+        parts,
+    })
 }
 
 /// Rows of an unindexed tensor, one block per graph index.
@@ -402,18 +489,31 @@ fn layer_rows(w: &Weight, r: &Release, count: usize) -> Option<Claim> {
     let segs = crate::conventions::layer_rows(&w.field)?;
     let pick = |i: usize| {
         let t = &r.tensors[i];
-        t.name.split('.').any(|s| segs.contains(&s)) && r.words[i].layer.is_none() && t.shape.first() == Some(&(count * first)) && wide(&t.shape[1..]) == wide(rest)
+        t.name.split('.').any(|s| segs.contains(&s))
+            && r.words[i].layer.is_none()
+            && t.shape.first() == Some(&(count * first))
+            && wide(&t.shape[1..]) == wide(rest)
     };
     let found: Vec<usize> = (0..r.tensors.len()).filter(|i| pick(*i)).collect();
     let [i] = found.as_slice() else {
         return None;
     };
     let i = *i;
-    Some(Claim { name: r.tensors[i].name.clone(), rows: Some((index * first, *first)), parts: Vec::new() })
+    Some(Claim {
+        name: r.tensors[i].name.clone(),
+        rows: Some((index * first, *first)),
+        parts: Vec::new(),
+    })
 }
 
 /// Rows of a fused tensor, in the registry's order.
-fn split(w: &Weight, r: &Release, layer: Option<usize>, all: &[Split], by_path: &BTreeMap<&str, &Weight>) -> Option<Claim> {
+fn split(
+    w: &Weight,
+    r: &Release,
+    layer: Option<usize>,
+    all: &[Split],
+    by_path: &BTreeMap<&str, &Weight>,
+) -> Option<Claim> {
     for (s, at, bias) in split_of(w, all) {
         if let Some(c) = split_one(w, r, layer, s, at, bias, by_path) {
             return Some(c);
@@ -422,39 +522,69 @@ fn split(w: &Weight, r: &Release, layer: Option<usize>, all: &[Split], by_path: 
     None
 }
 
-fn split_one(w: &Weight, r: &Release, layer: Option<usize>, s: &Split, at: usize, bias: bool, by_path: &BTreeMap<&str, &Weight>) -> Option<Claim> {
+fn split_one(
+    w: &Weight,
+    r: &Release,
+    layer: Option<usize>,
+    s: &Split,
+    at: usize,
+    bias: bool,
+    by_path: &BTreeMap<&str, &Weight>,
+) -> Option<Claim> {
     let ending = if bias { "bias" } else { "weight" };
     let prefix = w.path.rsplit_once('.').map_or("", |(p, _)| p);
     let mut offset = 0;
     for alts in &s.fields[..at] {
         let sib = alts.split('|').find_map(|a| {
-            let field = if bias { format!("{a}_bias") } else { a.to_string() };
+            let field = if bias {
+                format!("{a}_bias")
+            } else {
+                a.to_string()
+            };
             by_path.get(format!("{prefix}.{field}").as_str())
         })?;
         offset += sib.shape.as_ref()?.first()?;
     }
-    let rows = *w.shape.as_ref()?.first()?;
+    let (rows, rest) = w.shape.as_ref()?.split_first()?;
+    let mut found = Vec::new();
     for (t, words) in r.tensors.iter().zip(&r.words) {
         if words.layer != layer || !t.name.ends_with(ending) {
             continue;
         }
-        let segs: Vec<&str> = t.name.split('.').collect();
-        let named = segs.iter().any(|seg| s.tensor.contains(seg));
-        if named && t.shape.first().is_some_and(|n| offset + rows <= *n) {
-            return Some(Claim { name: t.name.clone(), rows: Some((offset, rows)), parts: Vec::new() });
+        let named = t.name.split('.').any(|seg| s.tensor.contains(&seg));
+        let Some((have, width)) = t.shape.split_first() else {
+            continue;
+        };
+        if named && offset + rows <= *have && wide(width) == wide(rest) {
+            found.push(&t.name);
         }
     }
-    None
+    let [name] = found.as_slice() else {
+        return None;
+    };
+    Some(Claim {
+        name: name.to_string(),
+        rows: Some((offset, *rows)),
+        parts: Vec::new(),
+    })
 }
 
-/// Compares the matcher with today's claims over every repo with a `truth.json`.
+/// Compares the matcher with each saved `truth` file.
 pub fn compare(out: &Path) -> Result<(), Failure> {
     let mut report = Vec::new();
     let mut files = Vec::new();
     for e in std::fs::read_dir(corpus())? {
         let dir = e?.path();
-        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        if std::env::var("WEIGHTMAP_REPO").is_ok_and(|want| want != name) {
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("a folder name is not text")?
+            .to_string();
+        if crate::opts()
+            .repo
+            .as_ref()
+            .is_some_and(|want| *want != name)
+        {
             continue;
         }
         let Ok(inner) = std::fs::read_dir(&dir) else {
@@ -470,22 +600,21 @@ pub fn compare(out: &Path) -> Result<(), Failure> {
     for (dir, file) in files {
         let truth = std::fs::read(dir.join(&file))?;
         let graphs: Value = serde_json::from_slice(&truth)?;
-        let Some(graph) = graphs.as_array().and_then(|g| g.first()) else {
-            continue;
-        };
-        let pairs = graph["pairs"].as_array().ok_or("no pairs")?;
-        if pairs.is_empty() {
-            continue;
-        }
         let config: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
         let mut tensors = Vec::new();
         for t in read(&dir)? {
             let tower = t.name.split('.').any(|s| TOWERS.contains(&s));
-            if tower || COMPANIONS.iter().any(|c| t.name.ends_with(&format!(".{c}"))) {
+            if tower
+                || COMPANIONS
+                    .iter()
+                    .any(|c| t.name.ends_with(&format!(".{c}")))
+            {
                 continue;
             }
             let mut shape: Vec<usize> = t.shape.iter().map(|n| *n as usize).collect();
-            if t.dtype == "U8" && let Some(last) = shape.last_mut() {
+            if t.dtype == "U8"
+                && let Some(last) = shape.last_mut()
+            {
                 *last *= 2;
             }
             let name = match t.name.strip_suffix(".weight_packed") {
@@ -497,46 +626,79 @@ pub fn compare(out: &Path) -> Result<(), Failure> {
         let names: Vec<String> = tensors.iter().map(|t| t.name.clone()).collect();
         let words = tensors.iter().map(|t| words(&t.name)).collect();
         let release = Release { tensors, words };
-        let mut weights = Vec::new();
-        let mut want = Vec::new();
-        for p in pairs {
-            let path = p[0].as_str().ok_or("no path")?;
-            if path.starts_with("rope_tables") {
+        let Some(graphs) = graphs.as_array() else {
+            continue;
+        };
+        for (at, graph) in graphs.iter().enumerate() {
+            let pairs = graph["pairs"].as_array().ok_or("no pairs")?;
+            if pairs.is_empty() {
                 continue;
             }
-            let shape: Option<Vec<usize>> = serde_json::from_value(p[1].clone())?;
-            weights.push(weight(path, shape));
-            let rows: Option<(usize, usize)> = serde_json::from_value(p[3].clone())?;
-            let parts: Vec<String> = serde_json::from_value(p[4].clone())?;
-            want.push(p[2].as_str().map(|name| Claim { name: name.into(), rows, parts }));
-        }
-        let got = run(&weights, &release);
-        let (mut wrong, mut only_rules, mut only_match, mut neither) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut claimed: BTreeMap<String, usize> = BTreeMap::new();
-        for ((w, want), got) in weights.iter().zip(&want).zip(&got) {
-            if let Ok(c) = got {
-                let names = if c.parts.is_empty() { vec![c.name.clone()] } else { c.parts.clone() };
-                for n in names {
-                    *claimed.entry(n).or_default() += usize::from(c.rows.is_none());
+            let mut weights = Vec::new();
+            let mut want = Vec::new();
+            for p in pairs {
+                let path = p[0].as_str().ok_or("no path")?;
+                if path.starts_with("rope_tables") {
+                    continue;
+                }
+                let shape: Option<Vec<usize>> = serde_json::from_value(p[1].clone())?;
+                weights.push(weight(path, shape).ok_or("a weight path has no name")?);
+                let rows: Option<(usize, usize)> = serde_json::from_value(p[3].clone())?;
+                let parts: Vec<String> = serde_json::from_value(p[4].clone())?;
+                want.push(p[2].as_str().map(|name| Claim {
+                    name: name.into(),
+                    rows,
+                    parts,
+                }));
+            }
+            let got = run(&weights, &release);
+            let (mut wrong, mut only_rules, mut only_match, mut neither) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut claimed: BTreeMap<String, usize> = BTreeMap::new();
+            for ((w, want), got) in weights.iter().zip(&want).zip(&got) {
+                if let Ok(c) = got {
+                    let names = if c.parts.is_empty() {
+                        vec![c.name.clone()]
+                    } else {
+                        c.parts.clone()
+                    };
+                    for n in names {
+                        *claimed.entry(n).or_default() += usize::from(c.rows.is_none());
+                    }
+                }
+                match (got, want) {
+                    (Ok(c), Some(want)) if c == want => {}
+                    (Ok(c), Some(want)) => wrong.push(json!([
+                        w.path, "wrong", c.name, c.rows, want.name, want.rows
+                    ])),
+                    (Err(why), Some(want)) => {
+                        only_rules.push(json!([w.path, why, want.name, want.rows]))
+                    }
+                    (Ok(c), None) => {
+                        only_match.push(json!([w.path, w.shape, c.name, c.rows, c.parts.len()]))
+                    }
+                    (Err(why), None) => neither.push(json!([w.path, w.shape, why])),
                 }
             }
-            match (got, want) {
-                (Ok(c), Some(want)) if c == want => {}
-                (Ok(c), Some(want)) => wrong.push(json!([w.path, "wrong", c.name, c.rows, want.name, want.rows])),
-                (Err(why), Some(want)) => only_rules.push(json!([w.path, why, want.name, want.rows])),
-                (Ok(c), None) => only_match.push(json!([w.path, w.shape, c.name, c.rows, c.parts.len()])),
-                (Err(why), None) => neither.push(json!([w.path, w.shape, why])),
-            }
+            let shared: Vec<&String> = claimed
+                .iter()
+                .filter(|(_, n)| **n > 1)
+                .map(|(k, _)| k)
+                .collect();
+            let unclaimed: Vec<&String> = release
+                .tensors
+                .iter()
+                .map(|t| &t.name)
+                .filter(|n| !claimed.contains_key(*n))
+                .collect();
+            report.push(json!({
+                "repo": dir.file_name().and_then(|n| n.to_str()), "file": file, "graph": at,
+                "only_rules": only_rules, "only_match": only_match, "neither": neither,
+                "shared": shared, "unclaimed": unclaimed,
+                "weights": weights.len(), "wrong": wrong,
+                "detected": crate::conventions::detected(&config, &names),
+            }));
         }
-        let shared: Vec<&String> = claimed.iter().filter(|(_, n)| **n > 1).map(|(k, _)| k).collect();
-        let unclaimed: Vec<&String> = release.tensors.iter().map(|t| &t.name).filter(|n| !claimed.contains_key(*n)).collect();
-        report.push(json!({
-            "repo": dir.file_name().and_then(|n| n.to_str()), "file": file,
-            "only_rules": only_rules, "only_match": only_match, "neither": neither,
-            "shared": shared, "unclaimed": unclaimed,
-            "weights": weights.len(), "wrong": wrong,
-            "detected": crate::conventions::detected(&config, &names),
-        }));
     }
     std::fs::write(out, serde_json::to_vec_pretty(&report)?)?;
     Ok(())

@@ -1,4 +1,4 @@
-//! Tensor lists as one line per name pattern, shape and dtype.
+//! Tensor lists as one line per pattern.
 
 use crate::Failure;
 use std::collections::{BTreeMap, BTreeSet};
