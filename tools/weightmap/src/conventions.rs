@@ -8,7 +8,7 @@ pub enum Detect {
     Config(fn(&Value) -> bool),
     /// A tensor name segment that only this convention uses.
     Segment(&'static [&'static str]),
-    /// The architecture declares it.
+    /// Named in the architecture entry, with no detection.
     Declared,
 }
 
