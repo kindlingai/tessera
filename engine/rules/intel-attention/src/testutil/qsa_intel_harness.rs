@@ -205,6 +205,7 @@ fn generic_picks(c: &Case, scores: &[f32], pos: &[u32]) -> Vec<u32> {
 
 const HOST_C: &str = r#"
 #define _GNU_SOURCE
+#define _XOPEN_SOURCE 700
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
