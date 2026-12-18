@@ -292,24 +292,28 @@ fn check_site(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Strin
         None => (false, s.slots),
     };
     let (kf, rows, out_keys, heads, dim) = (k_node.form.name(), s.rows, s.out_keys, s.heads, s.dim);
+    if rows.max(out_keys).max(context) > u32::MAX as usize {
+        return Some(Err("indexer dimensions exceed u32".into()));
+    }
     let (qt, small, tile_keys, min_blocks, qt_min_blocks, store_cs, entry) = if rocm {
+        let tune = tune::rocm_indexer(tree, rows);
         let need_u16 = (heads.max(16) + 64) * (dim + 8);
-        if need_u16 > ROCM_WIDE_U16 {
-            return Some(Err(format!(
-                "heads={heads}, dim={dim} exceed ROCm LDS limit"
-            )));
+        if rows < tune.min_rows() {
+            return Some(Err(format!("rows={rows} < min_rows {}", tune.min_rows())));
         }
-        let (small, tune) = (need_u16 <= ROCM_SMALL_U16, tune::rocm_indexer(tree, rows));
+        if need_u16 > ROCM_WIDE_U16 {
+            return Some(Err(format!("heads={heads}, dim={dim} exceed LDS")));
+        }
+        let small = need_u16 <= ROCM_SMALL_U16;
         let qt = dim == 128 && matches!(heads, 4 | 8 | 16 | 32) && rows >= tune.qt_min_rows();
-        let tk = tune.tile_keys().unwrap_or_else(|| {
-            if qt {
-                tune.qt_tile_keys(|| tune::rocm_qt_tile(rows, out_keys, rocm_qt_bq(heads), tune))
-            } else if rows <= tune.small_rows() {
-                tune.small_tile_keys()
-            } else {
-                tune.large_tile_keys()
-            }
-        });
+        let tk = tune
+            .tile_keys()
+            .unwrap_or_else(|| match (qt, rows <= tune.small_rows()) {
+                (true, _) => tune
+                    .qt_tile_keys(|| tune::rocm_qt_tile(rows, out_keys, rocm_qt_bq(heads), tune)),
+                (false, true) => tune.small_tile_keys(),
+                (false, false) => tune.large_tile_keys(),
+            });
         let (w, qw) = (
             tune.waves_per_eu().map(|v| v as u32),
             tune.qt_waves_per_eu().map(|v| v as u32),
@@ -337,15 +341,13 @@ fn check_site(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Strin
             tune.qt_min_rows()
         };
         let qt = rows >= min_qt && heads == 32 && dim == 128;
-        let tk = tune.tile_keys().unwrap_or_else(|| {
-            if qt {
-                tune.qt_tile_keys(|| tune::indexer_qt_tile(rows, out_keys, tune))
-            } else if rows <= tune.small_rows() {
-                tune.small_tile_keys()
-            } else {
-                tune.large_tile_keys()
-            }
-        });
+        let tk = tune
+            .tile_keys()
+            .unwrap_or_else(|| match (qt, rows <= tune.small_rows()) {
+                (true, _) => tune.qt_tile_keys(|| tune::indexer_qt_tile(rows, out_keys, tune)),
+                (false, true) => tune.small_tile_keys(),
+                (false, false) => tune.large_tile_keys(),
+            });
         let (mb, qmb) = (
             tune.min_blocks().map(|v| v as u32),
             tune.qt_min_blocks().map(|v| v as u32),

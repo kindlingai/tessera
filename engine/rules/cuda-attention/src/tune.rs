@@ -97,6 +97,7 @@ tessera_kernel_registry::knob_table! {
 
 tessera_kernel_registry::knob_table! {
     kernel "rocm_indexer" as RocmIndexerTune;
+    min_rows = 2, knob 1..=65_536;
     tile_keys, knob 16..=4096, unset;
     small_rows = 4, knob 1..=4096;
     small_tile_keys = 64, knob 16..=4096;

@@ -15,7 +15,7 @@ using namespace tessera;
 #endif
 namespace {
 constexpr u32 IDX_THREADS = 128u, IDX_SMALL_U16 = 11008u, IDX_WIDE_U16 = 32256u, IDX_QT_BK = 32u, IDX_QT_STRIDE = 136u;
-TESSERA_FN float idx_neg_inf() { return __int_as_float(0xFF800000u); }
+TESSERA_FN float idx_neg_inf() { return __uint_as_float(0xFF800000u); }
 TESSERA_FN float idx_xor16(float x) { u32 b = __float_as_uint(x); return __uint_as_float(__builtin_amdgcn_permlanex16(b, b, 0x76543210u, 0xfedcba98u, false, false)); }
 TESSERA_FN u32 idx_e4m3_bf16(float lo, float hi) { return (__float_as_uint(lo) >> 16u) | (__float_as_uint(hi) & 0xFFFF0000u); }
 TESSERA_FN u64 idx_kv_row(const u32* pt, u32 slot, u32 pos, u32 ctx, u32 sh) {
@@ -43,23 +43,24 @@ template <u32 KV_FMT> TESSERA_FN uint4 idx_load8_k(const void* kp, u64 off) {
         return prim::pack_bf16x8(*reinterpret_cast<const float4*>(fp), *reinterpret_cast<const float4*>(fp + 4u));
     }
 }
-TESSERA_FN void idx_fill_neg(mma::y_t* out, u64 out_off, u32 j_begin, u32 j_end, u32 lane, u32 step) {
+TESSERA_FN void idx_fill_neg(mma::y_t* out, u64 out_off, u64 j_begin, u64 j_end, u32 lane, u32 step) {
     float neg = idx_neg_inf();
-    u32 j = j_begin;
+    u64 j = j_begin;
     if (((out_off + j) & 3ull) == 0ull) {
-        u32 j4_end = j_begin + ((j_end - j_begin) & ~3u);
+        u64 j4_end = j_begin + ((j_end - j_begin) & ~3ull);
         float4 nv = make_float4(neg, neg, neg, neg);
-        for (u32 p = j_begin + (lane << 2u); p < j4_end; p += step << 2u) mma::store_y4(out + out_off + p, nv);
+        for (u64 p = j_begin + (u64(lane) << 2u); p < j4_end; p += u64(step) << 2u) mma::store_y4(out + out_off + p, nv);
         j = j4_end;
     }
-    for (u32 p = j + lane; p < j_end; p += step) mma::store_y(out, out_off + p, neg);
+    for (u64 p = j + lane; p < j_end; p += step) mma::store_y(out, out_off + p, neg);
 }
-template <u32 KV_FMT> TESSERA_FN void idx_load_keys(const void* kp, u16* sk, u32 slot, u32 ctx, u32 dim, u32 stride, u32 j0, u32 lim, u32 nkeys, const u32* pt, u32 sh, u32 tid, u32 nth) {
+template <u32 KV_FMT> TESSERA_FN void idx_load_keys(const void* kp, u16* sk, u32 slot, u32 ctx, u32 dim, u32 stride, u64 j0, u64 lim, u32 nkeys, const u32* pt, u32 sh, u32 tid, u32 nth) {
     u32 v8 = dim >> 3u, tot = nkeys * v8;
     for (u32 idx = tid; idx < tot; idx += nth) {
-        u32 kr = idx / v8, c = idx % v8, j = j0 + kr;
+        u32 kr = idx / v8, c = idx % v8;
+        u64 j = j0 + kr;
         *reinterpret_cast<uint4*>(sk + kr * stride + (c << 3u)) =
-            (j < lim) ? idx_load8_k<KV_FMT>(kp, idx_kv_row(pt, slot, j, ctx, sh) * dim + (u64(c) << 3u)) : make_uint4(0u, 0u, 0u, 0u);
+            (j < lim) ? idx_load8_k<KV_FMT>(kp, idx_kv_row(pt, slot, u32(j), ctx, sh) * dim + (u64(c) << 3u)) : make_uint4(0u, 0u, 0u, 0u);
     }
 }
 TESSERA_FN prim::wmma_f32 idx_wmma_dot(const u16* sq_row, const u16* sk_row, u32 dim, u32 koff) {
@@ -74,14 +75,16 @@ TESSERA_FN float idx_relu_sum(prim::wmma_f32 acc, const float* w, u32 half, floa
     return s;
 }
 template <u32 BUF_U16> struct alignas(16) idx_row_smem { u16 buf[BUF_U16]; float w[128]; };
-struct alignas(16) idx_qt_hdr { u32 max_to, n_groups, j_begin, j_end, nr, grp_slot[16], grp_mask[16], grp_lim[16], row_to[16]; };
+struct alignas(16) idx_qt_hdr { u64 j_begin, j_end; u32 max_to, n_groups, nr, grp_slot[16], grp_mask[16], grp_lim[16], row_to[16]; };
 template <u32 Q_ROWS> struct alignas(16) idx_qt_smem { u16 q[Q_ROWS][IDX_QT_STRIDE], k[IDX_QT_BK][IDX_QT_STRIDE]; float w[Q_ROWS]; idx_qt_hdr h; };
 template <u32 KV_FMT, u32 BUF_U16> TESSERA_FN void idx_row_body(
     const mma::x_t* q, const void* k_ptr, const mma::o_t* weights, const u32* slots, const u32* positions, mma::y_t* out,
     u32 rows, u32 out_keys, u32 live_keys, u32 context, u32 heads, u32 dim, u32 masked, u32 tile_keys, const u32* page_table, u32 page_shift, idx_row_smem<BUF_U16>& sm) {
-    u32 row = blockIdx.y, j_begin = blockIdx.x * tile_keys, j_end = min(j_begin + tile_keys, out_keys);
+    u32 row = blockIdx.y;
+    u64 j_begin = u64(blockIdx.x) * tile_keys, j_end = min(j_begin + tile_keys, u64(out_keys));
     if (row >= rows || j_begin >= j_end) return;
-    u32 tid = threadIdx.x, slot = slots[row], to = (masked == 1u && positions[row] < live_keys) ? (positions[row] + 1u) : live_keys;
+    u32 tid = threadIdx.x, slot = slots[row];
+    u64 to = (masked == 1u && positions[row] < live_keys) ? (u64(positions[row]) + 1ull) : u64(live_keys);
     u64 out_off = u64(row) * out_keys;
     float neg = idx_neg_inf();
     if (j_begin >= to) { idx_fill_neg(out, out_off, j_begin, j_end, tid, IDX_THREADS); return; }
@@ -96,7 +99,7 @@ template <u32 KV_FMT, u32 BUF_U16> TESSERA_FN void idx_row_body(
     prim::lds_barrier();
     u32 warp = tid >> 5u, lane = tid & 31u, col16 = lane & 15u, half = lane >> 4u, koff = prim::wmma_koff(lane);
     u16* sk = sk_base + warp * 16u * stride;
-    for (u32 j0 = j_begin + (warp << 4u); j0 < j_end; j0 += 64u) {
+    for (u64 j0 = j_begin + (u64(warp) << 4u); j0 < j_end; j0 += 64ull) {
         if (j0 >= to) { if (lane < 16u && j0 + lane < j_end) mma::store_y(out, out_off + j0 + lane, neg); continue; }
         idx_load_keys<KV_FMT>(k_ptr, sk, slot, context, dim, stride, j0, to, 16u, page_table, page_shift, lane, 32u);
         prim::lds_wait();
@@ -108,13 +111,13 @@ template <u32 KV_FMT, u32 BUF_U16> TESSERA_FN void idx_row_body(
     }
 }
 template <u32 BQ> TESSERA_FN bool idx_qt_init(idx_qt_hdr& h, const u32* slots, const u32* positions, mma::y_t* out, u32 rows, u32 out_keys, u32 live_keys, u32 masked, u32 tile_keys, u32 tid) {
-    u32 r0 = blockIdx.y * BQ, j_begin = blockIdx.x * tile_keys, j_end = min(j_begin + tile_keys, out_keys);
+    u64 r0 = u64(blockIdx.y) * BQ, j_begin = u64(blockIdx.x) * tile_keys, j_end = min(j_begin + tile_keys, u64(out_keys));
     if (r0 >= rows || j_begin >= j_end) return false;
-    u32 nr = min(rows - r0, BQ);
+    u32 nr = u32(min(u64(rows) - r0, u64(BQ)));
     if (tid == 0u) {
         u32 max_to = 0u, ng = 0u;
         for (u32 i = 0u; i < nr; i++) {
-            u32 r = r0 + i, s = slots[r], to = (masked == 1u && positions[r] < live_keys) ? (positions[r] + 1u) : live_keys, g = 0u;
+            u32 r = u32(r0) + i, s = slots[r], to = (masked == 1u && positions[r] < live_keys) ? (positions[r] + 1u) : live_keys, g = 0u;
             h.row_to[i] = to;
             if (to > max_to) max_to = to;
             for (; g < ng && h.grp_slot[g] != s; g++) {}
@@ -124,10 +127,10 @@ template <u32 BQ> TESSERA_FN bool idx_qt_init(idx_qt_hdr& h, const u32* slots, c
         h.max_to = max_to; h.n_groups = ng; h.j_begin = j_begin; h.j_end = j_end; h.nr = nr;
     }
     prim::lds_barrier();
-    if (h.j_begin >= h.max_to) { for (u32 i = 0u; i < nr; i++) idx_fill_neg(out, u64(r0 + i) * out_keys, h.j_begin, h.j_end, tid, IDX_THREADS); return false; }
+    if (h.j_begin >= u64(h.max_to)) { for (u32 i = 0u; i < nr; i++) idx_fill_neg(out, (r0 + i) * out_keys, h.j_begin, h.j_end, tid, IDX_THREADS); return false; }
     return true;
 }
-template <u32 HEADS, u32 R_PER_WARP> TESSERA_FN void idx_qt_emit_small(prim::wmma_f32 acc, const float* w_base, const u32* row_to, mma::y_t* out, u32 out_keys, u32 r0, u32 ri0, u32 warp_mask, u32 jk, u32 j_end, u32 half) {
+template <u32 HEADS, u32 R_PER_WARP> TESSERA_FN void idx_qt_emit_small(prim::wmma_f32 acc, const float* w_base, const u32* row_to, mma::y_t* out, u32 out_keys, u32 r0, u32 ri0, u32 warp_mask, u64 jk, u64 j_end, u32 half) {
     float neg = idx_neg_inf();
 #if defined(__GFX12__)
     constexpr u32 R_HALF = R_PER_WARP / 2u;
@@ -137,7 +140,7 @@ template <u32 HEADS, u32 R_PER_WARP> TESSERA_FN void idx_qt_emit_small(prim::wmm
         float s = 0.0f;
 #pragma unroll
         for (u32 i = 0u; i < HEADS; i++) s = fmaf(fmaxf(acc[sr * HEADS + i], 0.0f), w_base[prim::wmma_row(half, sr * HEADS + i)], s);
-        if (((warp_mask >> lr) & 1u) && jk < j_end) mma::store_y(out, u64(r0 + ri0 + lr) * out_keys + jk, (jk < row_to[ri0 + lr]) ? s : neg);
+        if (((warp_mask >> lr) & 1u) && jk < j_end) mma::store_y(out, u64(r0 + ri0 + lr) * out_keys + jk, (jk < u64(row_to[ri0 + lr])) ? s : neg);
     }
 #else
     constexpr u32 E_R = HEADS / 2u;
@@ -147,7 +150,7 @@ template <u32 HEADS, u32 R_PER_WARP> TESSERA_FN void idx_qt_emit_small(prim::wmm
 #pragma unroll
         for (u32 i = 0u; i < E_R; i++) s = fmaf(fmaxf(acc[lr * E_R + i], 0.0f), w_base[prim::wmma_row(half, lr * E_R + i)], s);
         s += idx_xor16(s);
-        if (half == 0u && ((warp_mask >> lr) & 1u) && jk < j_end) mma::store_y(out, u64(r0 + ri0 + lr) * out_keys + jk, (jk < row_to[ri0 + lr]) ? s : neg);
+        if (half == 0u && ((warp_mask >> lr) & 1u) && jk < j_end) mma::store_y(out, u64(r0 + ri0 + lr) * out_keys + jk, (jk < u64(row_to[ri0 + lr])) ? s : neg);
     }
 #endif
 }
@@ -168,14 +171,15 @@ template <u32 KV_FMT, u32 HEADS> TESSERA_FN void idx_qt_body(
     u32 warp = tid >> 5u, lane = tid & 31u, col16 = lane & 15u, half = lane >> 4u, koff = prim::wmma_koff(lane), ri0 = warp * R_PER_WARP, w_base = warp * (16u * H_CHUNKS), rmask_all = (1u << R_PER_WARP) - 1u;
     float neg = idx_neg_inf();
     for (u32 pass = 0u; pass < sm.h.n_groups; pass++) {
-        u32 cur_slot = sm.h.grp_slot[pass], warp_mask = (sm.h.grp_mask[pass] >> ri0) & rmask_all, lim = sm.h.grp_lim[pass], j_end = sm.h.j_end, j_lim = min(lim, j_end), j0 = sm.h.j_begin;
+        u32 cur_slot = sm.h.grp_slot[pass], warp_mask = (sm.h.grp_mask[pass] >> ri0) & rmask_all;
+        u64 lim = sm.h.grp_lim[pass], j_end = sm.h.j_end, j_lim = min(lim, j_end), j0 = sm.h.j_begin;
         for (; j0 < j_lim; j0 += IDX_QT_BK) {
             idx_load_keys<KV_FMT>(k_ptr, &sm.k[0][0], cur_slot, context, 128u, IDX_QT_STRIDE, j0, lim, IDX_QT_BK, page_table, page_shift, tid, IDX_THREADS);
             prim::lds_barrier();
             if (warp_mask != 0u) {
                 if constexpr (HEADS < 16u) {
                     idx_qt_emit_small<HEADS, R_PER_WARP>(idx_wmma_dot(&sm.q[w_base + col16][0], &sm.k[col16][0], 128u, koff), sm.w + w_base, sm.h.row_to, out, out_keys, r0, ri0, warp_mask, j0 + col16, j_end, half);
-                    idx_qt_emit_small<HEADS, R_PER_WARP>(idx_wmma_dot(&sm.q[w_base + col16][0], &sm.k[16u + col16][0], 128u, koff), sm.w + w_base, sm.h.row_to, out, out_keys, r0, ri0, warp_mask, j0 + 16u + col16, j_end, half);
+                    idx_qt_emit_small<HEADS, R_PER_WARP>(idx_wmma_dot(&sm.q[w_base + col16][0], &sm.k[16u + col16][0], 128u, koff), sm.w + w_base, sm.h.row_to, out, out_keys, r0, ri0, warp_mask, j0 + 16ull + col16, j_end, half);
                 } else {
                     float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
@@ -186,8 +190,7 @@ template <u32 KV_FMT, u32 HEADS> TESSERA_FN void idx_qt_body(
                     }
                     s0 += idx_xor16(s0); s1 += idx_xor16(s1);
                     if (half == 0u) {
-                        u32 rto = sm.h.row_to[ri0], jk0 = j0 + col16, jk1 = jk0 + 16u;
-                        u64 ro = u64(r0 + ri0) * out_keys;
+                        u64 rto = sm.h.row_to[ri0], jk0 = j0 + col16, jk1 = jk0 + 16ull, ro = u64(r0 + ri0) * out_keys;
                         if (jk0 < j_end) mma::store_y(out, ro + jk0, (jk0 < rto) ? s0 : neg);
                         if (jk1 < j_end) mma::store_y(out, ro + jk1, (jk1 < rto) ? s1 : neg);
                     }

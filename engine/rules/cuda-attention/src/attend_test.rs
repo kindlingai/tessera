@@ -736,7 +736,7 @@ fn mla_wht128_fused() {
 type IdxCase<'a> = (&'a str, &'a [u32], &'a [u32], &'a str, f32);
 
 fn run_idx_parity(
-    target: (Backend, &str, &str),
+    target: (Backend, &str, &[&str]),
     shape: (u64, u64),
     pins: Pins,
     warmup: &[u32],
@@ -746,7 +746,7 @@ fn run_idx_parity(
     use tessera_gpukit::backend::picked;
     use tessera_interp::{Store, Tensor, run_kept};
     use tessera_run::open;
-    let ((backend, rule, knob), (heads, ctx)) = (target, shape);
+    let ((backend, rule, knobs), (heads, ctx)) = (target, shape);
     let s = tessera_run_device::testing::runs()
         .into_iter()
         .find(|s| s.gpu() == Some(backend))
@@ -769,7 +769,7 @@ fn run_idx_parity(
     {
         return;
     }
-    let dev = with_knob(d0.pinned(pins), knob);
+    let dev = knobs.iter().fold(d0.pinned(pins), |d, k| with_knob(d, k));
     let (mut rng, mut store) = (tessera_testkit::Noise(4242 + heads), Store::default());
     let mk = |n, sl: Vec<u32>, pos: Vec<u32>, r: &mut tessera_testkit::Noise| {
         let mut f = |sh: &[usize], sc: f32| {
@@ -851,7 +851,7 @@ fn indexer_slot_group_parity() {
             (
                 Backend::Cuda,
                 "fast_indexer",
-                "fast_indexer:qt_tile_keys=64",
+                &["fast_indexer:qt_tile_keys=64"],
             ),
             (32, 512),
             pins,
@@ -877,6 +877,10 @@ fn rocm_indexer_plan() {
     };
     let (p1151, p942) = (mk("gfx1151", 32), mk("gfx942", 64));
     let (bf, fp, f3) = (BF16_FORM, FP8_FORM, F32_FORM);
+    let g4 = indexer_graph_for(4, 128);
+    let d1151 = kept_dev(bf).on(p1151.clone());
+    let t1 = ring_tree(&g4, &d1151, 1);
+    assert!(check_rocm_indexer(&t1, t1.outputs[0].0).unwrap().is_err());
     for (h, r, kv, w) in [
         (4u64, 1u64, bf, "row_bf16"),
         (4, 16, bf, "qt4_bf16"),
@@ -886,18 +890,17 @@ fn rocm_indexer_plan() {
     ] {
         let mut g = indexer_graph_for(h, 128);
         g.dims[1] = Dim::bounded(Rows, r.max(8));
-        let dev = kept_dev(kv).on(p1151.clone());
+        let dev = with_knob(kept_dev(kv).on(p1151.clone()), "rocm_indexer:min_rows=1");
         let d = draft_out(&ring_tree(&g, &dev, r), check_rocm_indexer);
         assert_eq!(d[0].kernel.source().entry(), format!("rocm_idx_{w}"));
         assert!(d[0].kernel.needs().fits(&p1151) && !d[0].kernel.needs().fits(&p942));
     }
-    let g4 = indexer_graph_for(4, 128);
     let dev942 = kept_dev(bf).on(p942);
     let plan = tessera_lower::lower(&g4, 0, &[(Rows, 4), (Seqs, 2), (Context, 512)], &dev942);
     let steps = &plan.unwrap().steps;
     assert!(steps.iter().all(|s| s.rule != "rocm_indexer"));
     assert!(steps.iter().any(|s| s.rule == "indexer"));
-    let kdev = with_knob(kept_dev(bf).on(p1151), "rocm_indexer:qt_waves_per_eu=4");
+    let kdev = with_knob(d1151, "rocm_indexer:qt_waves_per_eu=4");
     let dk = draft_out(&ring_tree(&g4, &kdev, 8), check_rocm_indexer);
     let Source::Fixed { text, .. } = dk[0].kernel.source() else {
         panic!()
@@ -915,7 +918,7 @@ fn rocm_indexer_parity() {
     let tgt = (
         Backend::Rocm,
         "rocm_indexer",
-        "rocm_indexer:qt_tile_keys=64",
+        &["rocm_indexer:min_rows=1", "rocm_indexer:qt_tile_keys=64"][..],
     );
     for (h, io, kv, wd, wq, tol) in [
         (4u64, bf, bf, "row_bf16", "qt4_bf16", 0.08f32),
