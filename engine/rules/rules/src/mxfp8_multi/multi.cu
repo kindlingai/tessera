@@ -50,6 +50,7 @@ TESSERA_FN float dot(const u32* tile, const u8* w, u32 lane, const float4 (&x)[8
     u32 pos = (start + 1) / 4;
     u32 prev = Tail ? 0 : tile[pos];
     u32 exp = Tail ? w[0] : (tile[start / 4] >> (8 * (start % 4))) & 255;
+    float scale = __uint_as_float(exp == 0 ? 0x00400000u : exp == 255 ? 0x7fc00000u : exp << 23);
     float part = 0;
 #pragma unroll
     for (u32 q = 0; q < 8; ++q) {
@@ -61,13 +62,13 @@ TESSERA_FN float dot(const u32* tile, const u8* w, u32 lane, const float4 (&x)[8
             packed = __builtin_amdgcn_alignbyte(next, prev, (start + 1) % 4);
             prev = next;
         }
-        float4 v = prim::from_e4m3x4(packed);
+        float4 v = prim::scale4(prim::from_e4m3x4(packed), scale);
         part = fmaf(v.x, x[q].x, part);
         part = fmaf(v.y, x[q].y, part);
         part = fmaf(v.z, x[q].z, part);
         part = fmaf(v.w, x[q].w, part);
     }
-    return __uint_as_float(exp << 23) * part;
+    return part;
 }
 
 template <bool BF, bool Split, u32 Cols>

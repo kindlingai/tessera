@@ -47,9 +47,9 @@ fn siblings(k: usize, ns: &[usize], conv: bool) -> Graph {
         }
         ys.push(y);
     }
-    let doubled: Vec<_> = ys.iter().map(|y| y.add(y)).collect();
+    let outputs: Vec<_> = ys.iter().map(|y| y.add(y).scale(0.5)).collect();
     m.finish_many(
-        &doubled
+        &outputs
             .iter()
             .map(|y| (Role::Logits, y))
             .collect::<Vec<_>>(),
@@ -80,30 +80,31 @@ fn wave32_decode() {
     }
 }
 
+#[test]
+fn grid_limit() {
+    let dev = Device::default()
+        .on(rdna3_platform())
+        .pinned(pins(false))
+        .favoring(RULE);
+    let n = 1 << 26;
+    for (width, fused) in [(n - 4, true), (n, false)] {
+        let graph = siblings(32, &[n, width], false);
+        let plan = lower(&graph, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(has_step(&plan, RULE), fused);
+    }
+}
+
 fn weights(n: usize, k: usize, noise: &mut Noise) -> Weight {
     let stride = k / 32 * 33;
     let mut bytes = vec![0; n * stride];
     for block in bytes.as_chunks_mut::<33>().0 {
         block[0] = 120 + (noise.word() % 8) as u8;
         for code in &mut block[1..] {
-            *code = noise.word() as u8 & 0xbf;
+            *code = noise.word() as u8;
+            while *code & 0x7f == 0x7f {
+                *code = noise.word() as u8;
+            }
         }
-    }
-    for (i, (scale, code)) in [
-        (0, 1),
-        (1, 0x81),
-        (254, 1),
-        (255, 0),
-        (127, 0x7f),
-        (127, 0xff),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let row = &mut bytes[i * stride..(i + 1) * stride];
-        row.fill(0);
-        row[stride - 33] = scale;
-        row[stride - 32] = code;
     }
     Weight::Packed(named("mxfp8").unwrap(), bytes)
 }
@@ -127,6 +128,57 @@ fn run(plan: Plan, settings: &Settings, ws: &[Weight], x: &Tensor) -> Vec<f32> {
         }
     }
     values
+}
+
+#[test]
+fn scale_edges() {
+    let Some((settings, platform)) = rocm_gpu_setup() else {
+        return;
+    };
+    if !platform.arch.starts_with("gfx11") && !platform.arch.starts_with("gfx12") {
+        return;
+    }
+    let dev = Device::default().on(platform);
+    let tiny = -f32::from_bits(1 << 13); // -2^-136 rounds to -0 in BF16.
+    let cases = [
+        (23, 0x78, 536_870_912.0),
+        (255, 0x38, f32::NAN),
+        (255, 0, f32::NAN),
+        (0, 0x38, f32::from_bits(0x0040_0000)),
+        (0, 0x81, tiny),
+        (127, 0x80, 0.0),
+        (254, 1, 2f32.powi(118)),
+        (127, 0x7f, f32::NAN),
+        (127, 0xff, f32::NAN),
+    ];
+    for k in [1056, 2048] {
+        let graph = siblings(k, &[cases.len(); 2], false);
+        let stride = k / 32 * 33;
+        let mut bytes = vec![0; stride * cases.len()];
+        for (i, &(scale, code, _)) in cases.iter().enumerate() {
+            let block = (i + 1) * stride - 33;
+            bytes[block] = scale;
+            bytes[block + 1 + i] = code;
+        }
+        let ws = [(); 2].map(|_| Weight::Packed(named("mxfp8").unwrap(), bytes.clone()));
+        let mut x = vec![1.0; k];
+        x[k - 32] = 2f32.powi(125);
+        let x = Tensor::f32(vec![1, k], x);
+        for bf in [false, true] {
+            let plan = lower(&graph, 0, &[(Rows, 1)], &dev.clone().pinned(pins(bf))).unwrap();
+            assert!(has_step(&plan, RULE));
+            let got = run(plan, &settings, &ws, &x);
+            assert_eq!(got.len(), 2 * cases.len());
+            for (i, &v) in got.iter().enumerate() {
+                let (_, _, w) = cases[i % cases.len()];
+                let w = if bf && w == tiny { -0.0 } else { w };
+                assert!(
+                    v.to_bits() == w.to_bits() || (v.is_nan() && w.is_nan()),
+                    "{k} {bf} {i}: {v} vs {w}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -171,7 +223,7 @@ fn gpu_siblings() {
                 for (i, (&v, &w)) in got.iter().zip(&want).enumerate() {
                     let w = if bf { Bf16::from(w).to_f32() } else { w };
                     assert!(
-                        v == w || (v.is_nan() && w.is_nan()),
+                        v.to_bits() == w.to_bits() || (v.is_nan() && w.is_nan()),
                         "{ns:?} {bf} {compute:?} {i}: {v} vs {w}"
                     );
                 }

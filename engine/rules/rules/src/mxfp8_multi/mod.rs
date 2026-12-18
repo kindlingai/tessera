@@ -176,7 +176,7 @@ fn projection(tree: &Tree, sites: &[Site]) -> Option<(Mxfp8Multi, Vec<Read>)> {
         cols: tune.cols_per_wave(),
         waves: tune.waves_per_eu(),
     };
-    u32::try_from(kernel.groups()).ok()?;
+    u32::try_from(kernel.groups().checked_mul(THREADS)?).ok()?;
     Some((kernel, reads))
 }
 
