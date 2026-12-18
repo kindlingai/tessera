@@ -316,7 +316,7 @@ pub struct Probe {
     /// Each weight's shape, where every axis is a constant.
     pub shapes: Vec<Option<Vec<usize>>>,
     /// Each weight's claim, when every weight resolved.
-    pub claims: Vec<Claim>,
+    pub claims: Vec<Option<Claim>>,
     /// Slices the matched weights use.
     pub used: Vec<String>,
     pub missing: Vec<String>,
@@ -327,7 +327,7 @@ pub struct Probe {
 /// One entry per `resolve` call in this process.
 pub static PROBES: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
 
-fn probe(g: &Graph, claims: &[Claim], failed: &Unresolved) {
+fn probe(g: &Graph, claims: &[Claim], marks: &[usize], failed: &Unresolved) {
     let mut used = Vec::new();
     for c in claims {
         match c.parts.is_empty() {
@@ -340,7 +340,12 @@ fn probe(g: &Graph, claims: &[Claim], failed: &Unresolved) {
     PROBES.lock().expect("no probe panics").push(Probe {
         weights,
         shapes,
-        claims: claims.to_vec(),
+        claims: (0..marks.len())
+            .map(|i| {
+                let end = marks.get(i + 1).copied().unwrap_or(claims.len());
+                (end > marks[i]).then(|| claims[marks[i]].clone())
+            })
+            .collect(),
         used,
         missing: failed.missing.clone(),
         misfit: failed.misfit.clone(),
@@ -355,7 +360,9 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
     let mut out = Vec::with_capacity(g.weights.len());
     let mut failed = Unresolved::new("slice");
     let mut cursors: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut marks = Vec::with_capacity(g.weights.len());
     for w in &g.weights {
+        marks.push(out.len());
         let r = role(&w.path);
         let want = wanted(g, &w.ty.shape);
         // The last rule naming the path decides.
@@ -454,7 +461,7 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                 .push((name.clone(), format!("{name} used {used} of {total} rows")));
         }
     }
-    probe(g, &out, &failed);
+    probe(g, &out, &marks, &failed);
     match failed.is_empty() {
         true => Ok(out),
         false => Err(failed),

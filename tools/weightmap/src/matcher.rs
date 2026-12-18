@@ -450,15 +450,25 @@ fn split_one(w: &Weight, r: &Release, layer: Option<usize>, s: &Split, at: usize
 /// Compares the matcher with today's claims over every repo with a `truth.json`.
 pub fn compare(out: &Path) -> Result<(), Failure> {
     let mut report = Vec::new();
+    let mut files = Vec::new();
     for e in std::fs::read_dir(corpus())? {
         let dir = e?.path();
-        let Ok(truth) = std::fs::read(dir.join("truth.json")) else {
-            continue;
-        };
-        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
         if std::env::var("WEIGHTMAP_REPO").is_ok_and(|want| want != name) {
             continue;
         }
+        let Ok(inner) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for f in inner {
+            let f = f?.file_name().to_string_lossy().to_string();
+            if f.starts_with("truth") && f.ends_with(".json") {
+                files.push((dir.clone(), f));
+            }
+        }
+    }
+    for (dir, file) in files {
+        let truth = std::fs::read(dir.join(&file))?;
         let graphs: Value = serde_json::from_slice(&truth)?;
         let Some(graph) = graphs.as_array().and_then(|g| g.first()) else {
             continue;
@@ -498,19 +508,32 @@ pub fn compare(out: &Path) -> Result<(), Failure> {
             weights.push(weight(path, shape));
             let rows: Option<(usize, usize)> = serde_json::from_value(p[3].clone())?;
             let parts: Vec<String> = serde_json::from_value(p[4].clone())?;
-            want.push(Claim { name: p[2].as_str().ok_or("no name")?.into(), rows, parts });
+            want.push(p[2].as_str().map(|name| Claim { name: name.into(), rows, parts }));
         }
         let got = run(&weights, &release);
-        let mut wrong = Vec::new();
+        let (mut wrong, mut only_rules, mut only_match, mut neither) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut claimed: BTreeMap<String, usize> = BTreeMap::new();
         for ((w, want), got) in weights.iter().zip(&want).zip(&got) {
-            match got {
-                Ok(c) if c == want => {}
-                Ok(c) => wrong.push(json!([w.path, "wrong", c.name, c.rows, want.name, want.rows])),
-                Err(why) => wrong.push(json!([w.path, why, want.name, want.rows])),
+            if let Ok(c) = got {
+                let names = if c.parts.is_empty() { vec![c.name.clone()] } else { c.parts.clone() };
+                for n in names {
+                    *claimed.entry(n).or_default() += usize::from(c.rows.is_none());
+                }
+            }
+            match (got, want) {
+                (Ok(c), Some(want)) if c == want => {}
+                (Ok(c), Some(want)) => wrong.push(json!([w.path, "wrong", c.name, c.rows, want.name, want.rows])),
+                (Err(why), Some(want)) => only_rules.push(json!([w.path, why, want.name, want.rows])),
+                (Ok(c), None) => only_match.push(json!([w.path, w.shape, c.name, c.rows, c.parts.len()])),
+                (Err(why), None) => neither.push(json!([w.path, w.shape, why])),
             }
         }
+        let shared: Vec<&String> = claimed.iter().filter(|(_, n)| **n > 1).map(|(k, _)| k).collect();
+        let unclaimed: Vec<&String> = release.tensors.iter().map(|t| &t.name).filter(|n| !claimed.contains_key(*n)).collect();
         report.push(json!({
-            "repo": dir.file_name().and_then(|n| n.to_str()),
+            "repo": dir.file_name().and_then(|n| n.to_str()), "file": file,
+            "only_rules": only_rules, "only_match": only_match, "neither": neither,
+            "shared": shared, "unclaimed": unclaimed,
             "weights": weights.len(), "wrong": wrong,
             "detected": crate::conventions::detected(&config, &names),
         }));

@@ -82,9 +82,10 @@ pub fn one(dir: &Path) -> Result<(), Failure> {
     let mut graphs = Vec::new();
     for p in &probes {
         let mut pairs = Vec::new();
-        if p.claims.len() == p.weights.len() {
-            for ((w, shape), c) in p.weights.iter().zip(&p.shapes).zip(&p.claims) {
-                pairs.push(json!([w, shape, c.name, c.rows, c.parts]));
+        for ((w, shape), c) in p.weights.iter().zip(&p.shapes).zip(&p.claims) {
+            match c {
+                Some(c) => pairs.push(json!([w, shape, c.name, c.rows, c.parts])),
+                None => pairs.push(json!([w, shape, null, null, []])),
             }
         }
         graphs.push(json!({
@@ -204,6 +205,9 @@ fn aliases(from: &Path, dir: &Path) -> Result<Vec<Value>, Failure> {
         config["architectures"] = json!([]);
         std::fs::write(dir.join("config.json"), config.to_string())?;
         let hit = child(dir)?;
+        if hit["graphs"].as_array().is_some_and(|g| !g.is_empty()) {
+            std::fs::write(from.join(format!("truth-{family}.json")), serde_json::to_vec(&hit["graphs"])?)?;
+        }
         let Some(graphs) = hit["graphs"].as_array().filter(|g| !g.is_empty()) else {
             out.push(json!({"family": family, "error": hit["errors"]["step"]}));
             continue;
