@@ -866,7 +866,10 @@ fn rocm_top_k_parity() {
             &[
                 (1, 2048, 2048, &[], ""),
                 (4, 4097, 2048, &[], "rocm_top_k_row"),
+                (2, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
+                (2, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
                 (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
+                (1, 65_536, 2048, &[], "rocm_top_k"),
             ]
         } else {
             &[
@@ -876,6 +879,7 @@ fn rocm_top_k_parity() {
                 (4, 4097, 2048, &[], "rocm_top_k_row"),
                 (1, 16_384, 2048, &[], "rocm_top_k"),
                 (1, 32_768, 2048, &[], "rocm_top_k"),
+                (1, 65_536, 2048, &[], "rocm_top_k"),
                 (4, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
                 (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
                 (4, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),

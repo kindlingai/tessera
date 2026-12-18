@@ -261,7 +261,7 @@ impl Text {
         let (bins, threads, warps) = (self.bins(), self.threads(which), self.warps(which));
         match which {
             HIST => bins,
-            FILTER => threads + 2 * warps + 8,
+            FILTER => threads + 2 * warps + 9,
             FINISH => 2 * self.max_k() + bins + warps + 14,
             _ => (2 * self.row_buf()).max(4096) + 2 * warps + 18,
         }
