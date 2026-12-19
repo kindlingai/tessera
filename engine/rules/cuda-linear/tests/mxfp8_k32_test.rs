@@ -3,7 +3,7 @@
 mod common;
 
 use common::with_knobs;
-use common::{assert_close, cuda_asked, gpu_out, rand_tensor};
+use common::{assert_close, gpu_out, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
@@ -12,7 +12,7 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Settings, explain, lower};
 use tessera_rule_cases::testing::{
-    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+    cuda::cuda_asked, cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
 };
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};
