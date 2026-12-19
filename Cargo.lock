@@ -2557,6 +2557,7 @@ dependencies = [
  "tessera-device",
  "tessera-graph",
  "tessera-interp",
+ "tessera-linear",
  "tessera-lower",
  "tessera-mem",
  "tessera-rule-cases",
