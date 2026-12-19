@@ -404,7 +404,7 @@ fn bf16_store_forms() {
         Tensor::u32(vec![4], vec![2, 0, 0, 0]),
         Tensor::u32(vec![4], vec![2, 3, 4, 5]),
         Tensor::u32(vec![4], vec![0; 4]),
-        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::u32(vec![4, 3], [0, 63, 0].repeat(4)),
         Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
         Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
         Tensor::u32(vec![6], vec![0; 6]),
