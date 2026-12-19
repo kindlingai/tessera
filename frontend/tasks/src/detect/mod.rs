@@ -594,7 +594,7 @@ impl Detector {
     ) -> Result<Self, String> {
         check_imgsz(image_size as u64).map_err(|why| format!("--image-size: {why}"))?;
         let max_batch = if settings.gpu().is_some() {
-            tessera_engine::yolo26::gpu_max_batch(&recipe.shape)
+            tessera_engine::yolo_batch(&recipe.shape)
         } else {
             1
         };

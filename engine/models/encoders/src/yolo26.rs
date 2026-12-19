@@ -157,16 +157,6 @@ impl Config {
     }
 }
 
-tessera_kernel_registry::knob_table! {
-    kernel "yolo26" as Yolo26Knobs;
-    gpu_max_batch = 4, knob 1..=(u32::MAX as u64);
-}
-
-/// Images one GPU launch takes, from `yolo26:gpu_max_batch`.
-pub fn gpu_max_batch(knobs: &tessera_kernel_registry::Knobs) -> usize {
-    Yolo26Knobs::of(knobs).gpu_max_batch()
-}
-
 /// Precomputed spatial index tables required by a YOLO26 launch.
 pub struct SpatialIds {
     pub tables: Vec<(Vec<usize>, Vec<u32>)>,

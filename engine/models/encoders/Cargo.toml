@@ -10,7 +10,6 @@ description = "Embedding, document and tagging model descriptions"
 tessera-models-core = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-trace = { workspace = true }
-tessera-kernel-registry = { workspace = true }
 serde_json = "1"
 
 [dev-dependencies]
