@@ -4088,7 +4088,6 @@ dependencies = [
  "tessera-interp",
  "tessera-kv",
  "tessera-lower",
- "tessera-models",
  "tessera-run",
 ]
 
