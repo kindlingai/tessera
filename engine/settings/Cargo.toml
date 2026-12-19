@@ -8,7 +8,6 @@ description = "Knobs the front end sets once and the engine reads"
 
 [dependencies]
 scattered-collect = "0.22"
-serde = { version = "1", features = ["derive"] }
 tessera-mem = { workspace = true }
 
 [features]
