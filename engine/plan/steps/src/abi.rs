@@ -41,7 +41,7 @@ impl Arg {
         }
     }
 
-    /// The count past `u32::MAX` this argument holds.
+    /// Its count, when the count is past `u32::MAX`.
     pub fn too_wide(&self) -> Option<usize> {
         match *self {
             Arg::Size(Extent::Fixed(n)) if u32::try_from(n).is_err() => Some(n),
