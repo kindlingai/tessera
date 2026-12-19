@@ -4099,7 +4099,6 @@ version = "0.1.0"
 dependencies = [
  "tessera-engine",
  "tessera-engine-comm",
- "tessera-engine-forward",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",
