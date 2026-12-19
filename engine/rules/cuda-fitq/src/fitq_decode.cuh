@@ -301,6 +301,10 @@ __device__ __forceinline__ void fitq_prep_row(
     int32_t* suma_out = reinterpret_cast<int32_t*>(prep + meta_off + (uint64_t)dst_row * 8ull + 4ull);
 
     float inv = (rot_in > 1u) ? rsqrtf((float)rot_in) : 1.0f;
+    float* red = smem + rot_in;
+    float amax = 1e-8f;
+    int32_t local_sum = 0;
+
     if (rot_in <= 128u && (k <= (nt << 2u) || k <= 8192u)) {
         uint32_t k4 = k >> 2u;
         uint32_t lane = tid & 31u;
@@ -312,71 +316,46 @@ __device__ __forceinline__ void fitq_prep_row(
             if (tid < k4) {
                 local_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             }
-            float raw_amax = fitq_block_max(local_max, smem, tid, nt);
-            float amax = fmaxf(raw_amax * inv, 1e-8f);
-            float scale = (127.0f * inv) / amax;
-            int32_t local_sum = 0;
+            red = smem;
+            amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
             if (tid < k4) {
                 u32 packed;
-                local_sum = trellis::pack_i8x4(v0, v1, v2, v3, scale, packed);
+                local_sum = trellis::pack_i8x4(v0, v1, v2, v3, (127.0f * inv) / amax, packed);
                 reinterpret_cast<uint32_t*>(a_out)[tid] = packed;
             }
-            int32_t sum_a = fitq_block_sum(local_sum, smem, tid, nt);
-            if (tid == 0u) {
-                *amax_out = amax;
-                *suma_out = sum_a;
+        } else {
+            for (uint32_t j = tid; j < k4; j += nt) {
+                float v0, v1, v2, v3;
+                fitq_load_x4(x_row, x_bf16, rot_in, sign_in, j, v0, v1, v2, v3);
+                trellis::warp_had4(v0, v1, v2, v3, rot_in, lane);
+                reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
+                local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
             }
-            return;
+            red = smem + k;
+            amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
+            local_sum = fitq_quant_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
         }
-        for (uint32_t j = tid; j < k4; j += nt) {
-            float v0, v1, v2, v3;
-            fitq_load_x4(x_row, x_bf16, rot_in, sign_in, j, v0, v1, v2, v3);
-            trellis::warp_had4(v0, v1, v2, v3, rot_in, lane);
-            reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
-            local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+    } else if (rot_in == k) {
+        float local_max = fitq_load_had_block(x_row, x_bf16, 0u, rot_in, sign_in, smem, tid, nt);
+        amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
+        local_sum = fitq_quant_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
+    } else {
+        float local_max = 0.0f;
+        for (uint32_t base = 0u; base < k; base += rot_in) {
+            local_max = fmaxf(
+                local_max,
+                fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt)
+            );
         }
-        float* red = smem + k;
-        float raw_amax = fitq_block_max(local_max, red, tid, nt);
-        float amax = fmaxf(raw_amax * inv, 1e-8f);
-        int32_t local_sum = fitq_quant_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
-        int32_t sum_a = fitq_block_sum(local_sum, red, tid, nt);
-        if (tid == 0u) {
-            *amax_out = amax;
-            *suma_out = sum_a;
+        amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
+        float scale = (127.0f * inv) / amax;
+        for (uint32_t base = 0u; base < k; base += rot_in) {
+            fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt);
+            local_sum += fitq_quant_block(smem, rot_in, scale, a_out + base, tid, nt);
+            __syncthreads();
         }
-        return;
     }
 
-    float* red = smem + rot_in;
-    float local_max = 0.0f;
-    if (rot_in == k) {
-        local_max = fitq_load_had_block(x_row, x_bf16, 0u, rot_in, sign_in, smem, tid, nt);
-        float raw_amax = fitq_block_max(local_max, red, tid, nt);
-        float amax = fmaxf(raw_amax * inv, 1e-8f);
-        int32_t local_sum = fitq_quant_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
-        int32_t sum_a = fitq_block_sum(local_sum, red, tid, nt);
-        if (tid == 0u) {
-            *amax_out = amax;
-            *suma_out = sum_a;
-        }
-        return;
-    }
-
-    for (uint32_t base = 0u; base < k; base += rot_in) {
-        local_max = fmaxf(
-            local_max,
-            fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt)
-        );
-    }
-    float raw_amax = fitq_block_max(local_max, red, tid, nt);
-    float amax = fmaxf(raw_amax * inv, 1e-8f);
-    float scale = (127.0f * inv) / amax;
-    int32_t local_sum = 0;
-    for (uint32_t base = 0u; base < k; base += rot_in) {
-        fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt);
-        local_sum += fitq_quant_block(smem, rot_in, scale, a_out + base, tid, nt);
-        __syncthreads();
-    }
     int32_t sum_a = fitq_block_sum(local_sum, red, tid, nt);
     if (tid == 0u) {
         *amax_out = amax;
