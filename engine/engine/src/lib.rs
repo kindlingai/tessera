@@ -218,7 +218,7 @@ pub struct Engine {
     /// Pending verify awaiting commit, if any.
     verified: Option<target::Verified>,
     /// Cached headless-vs-head preference keyed without Context.
-    head_pref: HashMap<(usize, usize, Wants, Wants, u64), bool>,
+    head_pref: HashMap<(usize, usize, usize, Wants, Wants, u64), bool>,
     /// Last plan carrying kept buffers before headless unembed.
     pub(crate) kept_plan: Option<Plan>,
     /// Takes each finished profile in place of printing it.
@@ -276,6 +276,16 @@ fn flatten_override(
 /// Registers the `<tessera/...>` flattener for kernel override files.
 pub fn flatten_overrides() {
     tessera_run::set_flattener(flatten_override);
+}
+
+tessera_lower::knob_table! {
+    kernel "yolo26" as Yolo26Knobs;
+    gpu_max_batch = 4, knob 1..=(u32::MAX as u64);
+}
+
+/// Images one YOLO26 GPU launch takes, from `yolo26:gpu_max_batch`.
+pub fn yolo_batch(knobs: &Knobs) -> usize {
+    Yolo26Knobs::of(knobs).gpu_max_batch()
 }
 
 mod kv_pool;
@@ -351,7 +361,7 @@ impl Engine {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
         };
-        let (mut sizes, _) = launch_of(&FIRST, &[0], slots, context, ((1, 0), usize::MAX));
+        let (mut sizes, _) = launch_of(&FIRST, &[0], slots, context, ranks::Buckets::PLAIN);
         bounded::add_frame_dim(&graph, &mut sizes);
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
