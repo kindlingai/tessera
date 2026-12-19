@@ -1,9 +1,4 @@
-//! Lowering and CUDA parity tests for grouped MXFP4 MoE.
-
-use tessera_cuda_int8 as _;
-use tessera_cuda_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
+//! Grouped MXFP4 MoE tests: dmix, resident down, shared prep.
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::rows as platform_rows;
@@ -21,6 +16,11 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::{Noise, cosine_f32};
+
+use tessera_cuda_int8 as _;
+use tessera_cuda_linear as _;
+use tessera_kernels as _;
+use tessera_linear as _;
 
 fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
     let mut p = LowerPlatform::host(Limits::assumed());
