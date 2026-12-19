@@ -125,17 +125,13 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS) void fitq_moe_gemm(
     }
     uint32_t e = raw_id - first;
     const uint8_t* ent = w + 32u + (uint64_t)e * 16ull;
-    uint64_t off = *reinterpret_cast<const uint64_t*>(ent);
+    const uint8_t* streams = w + *reinterpret_cast<const uint64_t*>(ent);
     uint32_t code_id = *reinterpret_cast<const uint32_t*>(ent + 8);
     float unit = __uint_as_float(*reinterpret_cast<const uint32_t*>(ent + 12));
 
-    uint32_t stream_len = trellis::fitq::stream_bytes(code_id, n, k);
-    const uint8_t* streams = w + off;
-    const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
-    uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5) * 4u) : 0u;
-    const uint32_t* out_signs = reinterpret_cast<const uint32_t*>(
-        streams + stream_len + n * 2u + sin_len
-    );
+    const uint16_t* s_row;
+    const uint32_t* out_signs;
+    fitq_weight_ptrs(streams, code_id, n, k, rot_in, s_row, out_signs);
 
     uint64_t a_bytes = (uint64_t)rows * (uint64_t)k;
     uint64_t meta_off = (a_bytes + 15ull) & ~15ull;
@@ -208,56 +204,23 @@ extern "C" __global__ void fitq_moe_reduce(
     uint32_t out_base = blockIdx.x * ob;
     uint32_t slot = blockIdx.y;
     if (out_base >= n || slot >= rows) return;
-    uint32_t tid = threadIdx.x;
     uint32_t y_bf16 = flags & FITQ_FLAG_Y_BF16;
 
     const uint32_t* hdr = reinterpret_cast<const uint32_t*>(w);
-    uint32_t experts = hdr[0];
     uint32_t raw_id = ids[slot];
-    if (raw_id < first || raw_id >= first + experts) {
-        if (tid < ob) fitq_store_y(y, slot * n + out_base + tid, 0.0f, y_bf16);
+    if (raw_id < first || raw_id >= first + hdr[0]) {
+        if (threadIdx.x < ob) fitq_store_y(y, slot * n + out_base + threadIdx.x, 0.0f, y_bf16);
         return;
     }
-    uint32_t e = raw_id - first;
-    uint32_t rot_in = hdr[3];
-    uint32_t rot_out = hdr[4];
-
-    const uint8_t* ent = w + 32u + (uint64_t)e * 16ull;
-    uint64_t off = *reinterpret_cast<const uint64_t*>(ent);
+    const uint8_t* ent = w + 32u + (uint64_t)(raw_id - first) * 16ull;
+    const uint8_t* streams = w + *reinterpret_cast<const uint64_t*>(ent);
     uint32_t code_id = *reinterpret_cast<const uint32_t*>(ent + 8u);
     float unit = __uint_as_float(*reinterpret_cast<const uint32_t*>(ent + 12u));
-
-    uint32_t stream_len = trellis::fitq::stream_bytes(code_id, n, k);
-    const uint8_t* streams = w + off;
-    const uint16_t* s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
-    uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5u) * 4u) : 0u;
-    const uint32_t* out_signs = reinterpret_cast<const uint32_t*>(
-        streams + stream_len + n * 2u + sin_len
+    const int32_t* part_slot = part + (uint64_t)(slot * splits) * (uint64_t)n;
+    fitq_reduce_block(
+        prep, streams, part_slot, y, y_smem, rows, slot, code_id, unit,
+        hdr[3], hdr[4], n, k, out_base, ob, splits, y_bf16
     );
-
-    uint64_t meta_off = ((uint64_t)rows * (uint64_t)k + 15ull) & ~15ull;
-    float amax = *reinterpret_cast<const float*>(prep + meta_off + (uint64_t)slot * 8ull);
-    int32_t suma = *reinterpret_cast<const int32_t*>(prep + meta_off + (uint64_t)slot * 8ull + 4ull);
-    int32_t c256 = trellis::fitq::centre256(code_id);
-
-    if (tid < ob) {
-        uint32_t r = out_base + tid;
-        int32_t sum = 0;
-        const int32_t* pbase = part + (uint64_t)(slot * splits) * (uint64_t)n + r;
-        for (uint32_t sp = 0u; sp < splits; sp++) {
-            sum += pbase[(uint64_t)sp * (uint64_t)n];
-        }
-        float y_tilde = trellis::fitq::epilogue(sum, suma, amax, code_id, c256, unit, fitq_f16(s_row[r]));
-        if (rot_out > 1u) {
-            y_smem[tid] = y_tilde;
-        } else {
-            fitq_store_y(y, slot * n + r, y_tilde, y_bf16);
-        }
-    }
-
-    if (rot_out > 1u) {
-        fitq_rot_out_store(y_smem, out_signs, y, slot, 1u, n, out_base, ob, rot_out, y_bf16);
-    }
 }
 
 extern "C" __global__ void fitq_moe_bin(
