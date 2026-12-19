@@ -4,6 +4,8 @@ use crate::form;
 use std::marker::PhantomData;
 use std::ops::{Add, Index, IndexMut};
 
+#[doc(hidden)]
+pub use crate as tessera_codegen;
 pub use tessera_kernel_macro::{Group, helper, kernel};
 pub use tessera_mem::ops::Bits;
 
