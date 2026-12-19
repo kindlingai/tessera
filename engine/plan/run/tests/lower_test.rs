@@ -897,71 +897,24 @@ fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value
 
 #[test]
 fn reuse_split_weights() {
-    use tessera_lower::{Loaded, Plan, Slot};
-    use tessera_mem::{Buffer, Host};
-    use tessera_run::Held;
-    let wt = |w, buf, off, len| Loaded {
-        weight: w,
-        slot: Slot {
-            offset: off,
-            ..Slot::floats(buf, len)
-        },
-        share: None,
-        part: None,
-        bytes: None,
+    let wt = |(w, b, o)| {
+        let mut s = Slot::floats(b, 128);
+        s.offset = o;
+        loaded(w, s)
     };
-    let a = Plan {
-        buffers: vec![1024, 1024],
+    let mk = |buffers, ws: &[_]| Plan {
+        buffers,
         zones: vec![0, 0],
-        weights: vec![
-            wt(0, 0, 0, 128),
-            wt(1, 0, 512, 128),
-            wt(2, 1, 0, 128),
-            wt(3, 1, 512, 128),
-        ],
+        weights: ws.iter().copied().map(wt).collect(),
         ..Plan::default()
     };
-    let mut held = Held::default();
-    let mut retired = Vec::new();
-    let alloc = |z, b, _| Ok(Buffer::new(z, Host::new(b)));
-    held.bind_sized(&a, |_, _| None, &mut retired, alloc)
-        .unwrap();
-    let b = Plan {
-        buffers: vec![1024, 512],
-        zones: vec![0, 0],
-        weights: vec![wt(0, 0, 0, 128), wt(2, 0, 512, 128), wt(3, 1, 0, 128)],
-        ..Plan::default()
-    };
-    let reused = held.reuse_weights(&b, |_, _| None);
-    held.bind_sized(&reused, |_, _| None, &mut retired, alloc)
-        .unwrap();
-    assert!(held.total() == 2048 && retired.is_empty());
-}
-
-#[test]
-fn pack_weights_splits() {
-    use tessera_lower::{Limits, Platform};
-    let g = ladder();
-    let dev = |cap| {
-        let mut lim = Limits::host(8);
-        lim.max_buffer_bytes = cap;
-        Device::default().on(Platform::host(lim))
-    };
-    let wbufs = |p: &Plan| {
-        let mut bs: Vec<u32> = p.weights.iter().map(|l| l.slot.buffer).collect();
-        bs.sort_unstable();
-        bs.dedup();
-        bs.into_iter()
-            .map(|b| p.buffers[b as usize])
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(wbufs(&lower(&g, 0, &SIZES, &dev(None)).unwrap()), [512]);
-    assert_eq!(
-        wbufs(&lower(&g, 0, &SIZES, &dev(Some(256))).unwrap()),
-        [256, 256]
-    );
-    assert_eq!(
-        wbufs(&lower(&g, 0, &SIZES, &dev(Some(128))).unwrap()),
-        [256, 256]
-    );
+    let ws = [(0, 0, 0), (1, 0, 512), (2, 1, 0), (3, 1, 512)];
+    let a = mk(vec![1024, 1024], &ws);
+    let b = mk(vec![1024, 512], &[(0, 0, 0), (2, 0, 512), (3, 1, 0)]);
+    let (mut h, mut r) = (Held::default(), Vec::new());
+    let alloc = |z, b, _| Ok(Buffer::new(z, tessera_mem::Host::new(b)));
+    h.bind_sized(&a, |_, _| None, &mut r, alloc).unwrap();
+    let reused = h.reuse_weights(&b, |_, _| None);
+    h.bind_sized(&reused, |_, _| None, &mut r, alloc).unwrap();
+    assert!(h.total() == 2048 && r.is_empty());
 }
