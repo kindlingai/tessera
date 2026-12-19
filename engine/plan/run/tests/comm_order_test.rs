@@ -125,7 +125,7 @@ fn rs(start: usize, total: usize) -> KernelRef {
     })
 }
 
-/// Whether slots `a` and `b` share no bytes.
+/// Whether slots `a` and `b` are disjoint.
 fn apart(a: Slot, b: Slot) -> bool {
     a.buffer != b.buffer || a.offset >= b.offset + b.bytes() || b.offset >= a.offset + a.bytes()
 }
