@@ -10,7 +10,7 @@ namespace {
 constexpr u32 NV4_THREADS = NV4_WARPS * 32u;
 
 TESSERA_FN float2 nv4_pair(u8 code, float scale) {
-#if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH__ >= 1000
     u32 pair;
     asm("{.reg .b8 p; cvt.u8.u16 p,%1; cvt.rn.f16x2.e2m1x2 %0,p;}"
         : "=r"(pair) : "h"(u16(code)));
