@@ -336,4 +336,29 @@ fn d2t_selector_runs() {
     let empty = tessera_graph::Graph::new(Vec::new());
     let mut dm = crate::launch::D2tMap::new(&empty);
     assert!(matches!(dm.set(vec![0], &empty), Err(Error::Rows)));
+    let mut mix = tessera_models::dflash::Config::toy(&spec(16, 16, 2, true), 4, 0, 1, 32);
+    (mix.stack.layers, mix.sliding_window) = (2, Some(8));
+    let d_all = loaded(
+        &tessera_models::dflash::stepper::<()>(&mix),
+        32,
+        4,
+        15,
+        &Settings::default(),
+    );
+    assert_eq!(d_all.sliding_window(), Some(8));
+    mix.full_attention_layers = vec![1];
+    mix.no_rope_layers = vec![1];
+    let mut d_mix = loaded(
+        &tessera_models::dflash::stepper::<()>(&mix),
+        32,
+        4,
+        15,
+        &Settings::default(),
+    );
+    assert_eq!(d_mix.sliding_window(), None);
+    let mtaps = vec![0.1f32; 4 * d_mix.tap_width()];
+    let mo = d_mix
+        .run_taps(0, 1, 4, 0, TapsIn::Host(&mtaps), d_mix.draft_wants())
+        .unwrap();
+    assert_eq!(d_mix.read_draft(&mo).unwrap().0.len(), 3);
 }

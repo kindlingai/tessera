@@ -614,4 +614,23 @@ fn check_host_embed() {
 #[test]
 fn host_embed_resolution() {
     check_host_embed();
+    let dir = tessera_testkit::Scratch::new("dflash-m5-spec");
+    let pat = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    let params = format!(
+        r#"{{"dim":3072,"vocab_size":262144,"n_layers":72,"tied_embeddings":false,"hybrid_layer_pattern":"{pat}"}}"#
+    );
+    std::fs::write(dir.join("params.json"), params).unwrap();
+    let sp =
+        crate::dflash_ple::target_spec(&dir, &tessera_bundle_core::Overrides::default()).unwrap();
+    assert_eq!(
+        (sp.vocab, sp.hidden, sp.layers, sp.tied),
+        (262_144, 3072, 40, false)
+    );
+    let mm = [
+        sl("mm_embeddings.tok_embeddings.weight", &[262_144, 3072]),
+        sl("output.weight", &[262_144, 3072]),
+    ];
+    let rules = shared_rules(&mm);
+    assert!(rules.contains(&("embed".into(), "mm_embeddings.tok_embeddings".into())));
+    assert!(rules.contains(&("head".into(), "output".into())));
 }

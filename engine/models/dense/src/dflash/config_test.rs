@@ -124,7 +124,15 @@ fn speculators_dspark() {
                 "\"is_causal\":true,\"use_sliding_window\":true",
             ),
         KIMI_DSPARK.replace("\"sliding_window\":2048", "\"sliding_window\":1"),
-        KIMI_DSPARK.replacen("\"sliding_attention\"", "\"full_attention\"", 1),
+        KIMI_DSPARK.replacen("\"sliding_attention\"", "\"linear_attention\"", 1),
+        KIMI_DSPARK.replace(
+            "\"sliding_attention\",\"sliding_attention\"]",
+            "\"sliding_attention\"]",
+        ),
+        KIMI_DSPARK.replace(
+            "\"sliding_window\":2048",
+            "\"sliding_window\":2048,\"no_rope_layers\":[5]",
+        ),
         KIMI_DSPARK.replace("\"target_hidden_size\":null", "\"target_hidden_size\":4096"),
     ] {
         assert!(parse(&bad, &kimi).is_err(), "{bad}");

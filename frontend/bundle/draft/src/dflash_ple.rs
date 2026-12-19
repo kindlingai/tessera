@@ -455,7 +455,9 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
             head = true;
         } else if !embed
             && is_embed(&s.name)
-            && (stem.ends_with(".embed") || stem == "tok_embeddings")
+            && (stem.ends_with(".embed")
+                || stem == "tok_embeddings"
+                || stem.ends_with(".tok_embeddings"))
         {
             rules.push(("embed".into(), stem.into()));
             embed = true;
@@ -467,20 +469,45 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
     rules
 }
 
-/// Reads the target's shared dimensions from `dir/config.json`.
+/// Reads the target's shared dimensions from `config.json` or `params.json`.
 pub(crate) fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpec> {
     let at = At::top_or_text();
-    overrides.config(dir, |k| TargetSpec {
-        vocab: k.read(&at, VOCAB),
-        hidden: k.read(&at, HIDDEN),
-        layers: k.read(&at, LAYERS),
-        tied: k.read_or(&at, TIED, false),
+    overrides.config(dir, |k| {
+        let mut hidden_paths = at.paths(HIDDEN.name);
+        hidden_paths.push("dim".into());
+        let layers = match k.or::<Option<String>>(&["hybrid_layer_pattern"], None) {
+            Some(pat) => match tessera_engine::mistral5::parse_pattern(&pat, None) {
+                Ok(blocks) => blocks.len() as u64,
+                Err(err) => {
+                    k.misfit("hybrid_layer_pattern", err);
+                    0
+                }
+            },
+            None => {
+                let mut paths = at.paths(LAYERS.name);
+                paths.push("n_layers".into());
+                k.need(&paths)
+            }
+        };
+        let mut tied_paths = at.paths(TIED.name);
+        tied_paths.push("tied_embeddings".into());
+        TargetSpec {
+            vocab: k.read(&at, VOCAB),
+            hidden: k.need(&hidden_paths),
+            layers,
+            tied: k.or(&tied_paths, false),
+        }
     })
 }
 
 /// Whether the target exports next-layer mix taps, as Qwen4 does.
 pub(crate) fn target_mixes(dir: &Path, overrides: &Overrides) -> Result<bool> {
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
+    let (key, path) = if dir.join("config.json").is_file() || !dir.join("params.json").is_file() {
+        ("config.json", dir.join("config.json"))
+    } else {
+        ("params.json", dir.join("params.json"))
+    };
+    let json = overrides.merged(key, &path)?;
     Ok(matches!(spot(&json).map(|a| a.name), Ok("qwen4_exp")))
 }
 

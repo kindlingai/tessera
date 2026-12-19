@@ -208,4 +208,68 @@ fn d2t_stepper_runs() {
         .collect();
     assert_eq!(cands.len(), 12);
     assert!(cands.iter().all(|&id| id < 16));
+    let mut mix = Config::toy(&spec, 4, 63, 1, 32);
+    (mix.stack.layers, mix.sliding_window) = (2, Some(4));
+    mix.full_attention_layers = vec![1];
+    let g_rope = stepper::<Norm>(&mix);
+    mix.no_rope_layers = vec![1];
+    let g_nope = stepper::<Norm>(&mix);
+    assert!(tessera_graph::verify(&g_rope).is_ok() && tessera_graph::verify(&g_nope).is_ok());
+    let wm = tessera_testkit::weights(&g_rope, &mut tessera_testkit::Noise(11));
+    let mut mf = feeds.clone();
+    mf[3] = Tensor::u32(vec![4, 3], [0, 0xFF, 0].repeat(4));
+    let o_rope = run_kept(&g_rope, &wm, &mut Store::default(), 0, &mf).unwrap();
+    let o_nope = run_kept(&g_nope, &wm, &mut Store::default(), 0, &mf).unwrap();
+    assert!(o_nope[1].floats().unwrap().iter().all(|v| v.is_finite()));
+    assert_ne!(o_rope[1].bytes(), o_nope[1].bytes());
+    let m5 = TargetSpec {
+        vocab: 262_144,
+        hidden: 3072,
+        layers: 40,
+        tied: false,
+    };
+    let df2 = r#"{"block_size":16,"hidden_size":3072,"intermediate_size":12288,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"num_hidden_layers":5,"num_target_layers":40,"rms_norm_eps":1e-6,"rope_theta":10000.0,"is_causal":false,"use_sliding_window":true,"sliding_window":4096,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],"no_rope_layers":[4],"vocab_size":262144,"draft_vocab_size":262144,"tie_word_embeddings":false,"dflash_config":{"block_size":16,"conv_group_size":16,"conv_kernel_size":4,"mask_token_id":999,"selector_rank":256,"selector_top_k":32,"target_layer_ids":[0,10,19,29,39]}}"#;
+    let off = tessera_models_core::keys::Offered::parse("config.json", df2).unwrap();
+    let mut keys = tessera_models_core::keys::Keys::new(std::slice::from_ref(&off));
+    let mc = Config::read(&mut keys, &m5, 1, 65_536);
+    keys.finish().unwrap();
+    assert!(!mc.causal && mc.has_sliding() && mc.kv_window().is_none());
+    assert_eq!(
+        (
+            mc.layer_window(0),
+            mc.layer_window(4),
+            mc.no_rope(0),
+            mc.no_rope(4)
+        ),
+        (Some(4096), None, false, true)
+    );
+    let mg = stepper::<Norm>(&mc);
+    assert!(tessera_graph::verify(&mg).is_ok());
+    let (mut swa, mut full, mut ropes) = (0, 0, 0);
+    for n in &mg.nodes {
+        match &n.op {
+            tessera_graph::Op::Attend(a) if a.tree && a.mask == tessera_graph::Mask::Back(4095) => {
+                swa += 1;
+            }
+            tessera_graph::Op::Attend(a) if a.tree && a.mask == tessera_graph::Mask::Causal => {
+                full += 1;
+            }
+            tessera_graph::Op::Row(r)
+                if r.0
+                    .iter()
+                    .any(|s| matches!(s, tessera_graph::Stage::Rope { .. })) =>
+            {
+                ropes += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((swa, full, ropes), (4, 1, 8));
+    let sh = tessera_models_core::dflash_shard::shard(
+        &mg,
+        &tessera_graph::Parts::even(2),
+        &|_, _, _, c| c.is_multiple_of(32),
+    )
+    .unwrap();
+    assert!(sh.whole.is_empty());
 }
