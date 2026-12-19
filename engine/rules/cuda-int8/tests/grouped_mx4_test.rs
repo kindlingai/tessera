@@ -1,9 +1,7 @@
 //! Lowering and CUDA parity tests for grouped MXFP4 MoE.
 
-use tessera_cuda_ds41 as _;
 use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
-use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
@@ -14,7 +12,7 @@ use tessera_graph::{Act, DType, NodeId, Op, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
 use tessera_lower::{Compute, Device, Limits, LowerPlatform, Plan, Weight, lower};
-use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
+use tessera_rule_cases::testing::cuda::pack_wt;
 use tessera_rule_cases::testing::mx4::{
     MoeParity, check_moe_parity, clamped_ffn, count_entry, has_entry, io_pins, moe_down_graph,
     mx4_dev, with_bias_out, with_cuda, with_knobs,
@@ -34,48 +32,6 @@ fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
         .on(p)
         .pinned(Pins::all(form).activations(BF16_FORM).outputs(out))
         .with_compute(Compute::Bf16)
-}
-
-#[test]
-fn ds41_mx4_lowering() {
-    let mx4 = named("mxfp4").unwrap();
-    let plain = picked_ffn(256, [8, 4, 576, 576], false, false);
-    let clamped = clamped_ffn(256, [8, 4, 576, 576], 10.0);
-    let g1 = mx_dev("sm_121", mx4, Compute::Bf16);
-    for (g, rows, want) in [
-        (&plain, 16u64, "ds41_mx4_gemm_bm64_bf16"),
-        (&plain, 128, "ds41_mx4_gemm_bf16"),
-        (&clamped, 16, "ds41_mx4_gu_bm64_bf16"),
-        (&clamped, 128, "ds41_mx4_gu_bf16"),
-    ] {
-        let plan = lower(g, 0, &[(Rows, rows)], &g1).unwrap();
-        assert!(
-            plan.steps
-                .iter()
-                .any(|s| s.kernel.name() == "ds41_mx4_quant")
-        );
-        let last = plan.steps.last().unwrap();
-        assert_eq!(last.rule, "cuda_grouped_mx4", "rows={rows}");
-        assert_eq!(last.kernel.source().entry(), want, "rows={rows}");
-    }
-    let p_lo = lower(&clamped, 0, &[(Rows, 4)], &g1).unwrap();
-    assert!(!p_lo.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
-    let p_ex = lower(
-        &clamped,
-        0,
-        &[(Rows, 16)],
-        &mx_dev("sm_121", mx4, Compute::Exact),
-    )
-    .unwrap();
-    assert!(!p_ex.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
-    let p_90 = lower(
-        &clamped,
-        0,
-        &[(Rows, 16)],
-        &mx_dev("sm_90", mx4, Compute::Bf16),
-    )
-    .unwrap();
-    assert!(!p_90.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
 }
 
 #[test]

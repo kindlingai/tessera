@@ -2605,13 +2605,11 @@ dependencies = [
 name = "tessera-cuda-int8"
 version = "0.1.0"
 dependencies = [
- "tessera-cuda-ds41",
  "tessera-cuda-linear",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
- "tessera-hca",
  "tessera-interp",
  "tessera-kernels",
  "tessera-linear",

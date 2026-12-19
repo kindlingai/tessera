@@ -15,8 +15,8 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
 use tessera_lower::{Compute, Device, lower};
 use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
 use tessera_rule_cases::testing::mx4::{
-    MoeParity, attach_down_mix, check_mix, check_moe_parity, has_entry, io_pins, moe_down_graph,
-    mx4_dev, with_bias_out, with_cuda,
+    MoeParity, attach_down_mix, check_mix, check_moe_parity, clamped_ffn, has_entry, io_pins,
+    moe_down_graph, mx4_dev, with_bias_out, with_cuda,
 };
 use tessera_rule_cases::testing::trellis::{scope_node, scoped_recipe};
 use tessera_rule_cases::testing::{gpu_runs, run_on};
@@ -24,6 +24,48 @@ use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::{picked_ffn, push_node};
+
+#[test]
+fn ds41_mx4_lowering() {
+    let mx4 = named("mxfp4").unwrap();
+    let plain = picked_ffn(256, [8, 4, 576, 576], false, false);
+    let clamped = clamped_ffn(256, [8, 4, 576, 576], 10.0);
+    let g1 = mx_dev("sm_121", mx4, Compute::Bf16);
+    for (g, rows, want) in [
+        (&plain, 16u64, "ds41_mx4_gemm_bm64_bf16"),
+        (&plain, 128, "ds41_mx4_gemm_bf16"),
+        (&clamped, 16, "ds41_mx4_gu_bm64_bf16"),
+        (&clamped, 128, "ds41_mx4_gu_bf16"),
+    ] {
+        let plan = lower(g, 0, &[(Rows, rows)], &g1).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.kernel.name() == "ds41_mx4_quant")
+        );
+        let last = plan.steps.last().unwrap();
+        assert_eq!(last.rule, "cuda_grouped_mx4", "rows={rows}");
+        assert_eq!(last.kernel.source().entry(), want, "rows={rows}");
+    }
+    let p_lo = lower(&clamped, 0, &[(Rows, 4)], &g1).unwrap();
+    assert!(!p_lo.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    let p_ex = lower(
+        &clamped,
+        0,
+        &[(Rows, 16)],
+        &mx_dev("sm_121", mx4, Compute::Exact),
+    )
+    .unwrap();
+    assert!(!p_ex.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    let p_90 = lower(
+        &clamped,
+        0,
+        &[(Rows, 16)],
+        &mx_dev("sm_90", mx4, Compute::Bf16),
+    )
+    .unwrap();
+    assert!(!p_90.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+}
 
 #[test]
 fn ds41_pmx4_parity() {
