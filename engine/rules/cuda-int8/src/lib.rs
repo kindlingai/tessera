@@ -1,4 +1,4 @@
-//! CUDA decode and matmul for int8 and fp8 group weights, and grouped MXFP4 MoE.
+//! CUDA int8 and fp8 group matmuls, and grouped MXFP4 MoE.
 
 mod fp8_g128;
 mod grouped_mx4;

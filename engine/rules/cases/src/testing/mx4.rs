@@ -243,7 +243,7 @@ pub fn with_knobs(mut d: Device, ks: &[&str]) -> Device {
     d
 }
 
-/// A bf16-compute device on `p` with `pins` and knobs `ks`.
+/// A bf16 device on `p` with `pins` and knobs `ks`.
 pub fn mx4_dev(p: &LowerPlatform, pins: Pins, ks: &[&str]) -> Device {
     let d = Device::default()
         .on(p.clone())
