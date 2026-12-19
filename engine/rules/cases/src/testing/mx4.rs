@@ -1,12 +1,12 @@
 //! Shared MXFP4 MoE graph builders and parity helpers.
 
+use super::cuda::pack_wt;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Graph, NodeId, Op, PathSeg, Port, Role, Row, Select, Stage, TensorType,
     Weight as GWeight,
 };
-use super::cuda::pack_wt;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins};
 use tessera_lower::{Compute, Device, LowerPlatform, Plan, lower};

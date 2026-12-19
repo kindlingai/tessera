@@ -22,8 +22,8 @@ use tessera_rule_cases::testing::trellis::{scope_node, scoped_recipe};
 use tessera_rule_cases::testing::{gpu_runs, run_on};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::{picked_ffn, push_node};
 
 #[test]
 fn ds41_pmx4_parity() {
