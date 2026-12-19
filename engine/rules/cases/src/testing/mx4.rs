@@ -268,7 +268,7 @@ pub fn count_entry(p: &Plan, e: &str) -> usize {
         .count()
 }
 
-/// Runs `f` on the CUDA platform when it has MXFP8 tiles.
+/// Runs `f` on a CUDA platform with MXFP8 tiles.
 pub fn with_cuda(f: impl FnOnce(LowerPlatform, &dyn Fn(Plan) -> Box<dyn Run>)) {
     if picked() != Some(Backend::Cuda) {
         return;
