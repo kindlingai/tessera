@@ -21,7 +21,7 @@ use std::time::Instant;
 use tessera_bundle::family::yolo26::{LoadedYolo26, Yolo26Variant, load_rect_batched};
 use tessera_engine::form::F32_FORM;
 use tessera_engine::progress::Progress;
-use tessera_engine::yolo26::{Config, STRIDES, spatial_ids};
+use tessera_engine::yolo26::{Config, MAX_PIXELS, STRIDES, spatial_ids};
 use tessera_engine::{DimName, Model, Profile, Recipe, Settings, Tensor};
 
 thread_local! {
@@ -145,7 +145,7 @@ impl YoloRunner {
         let mut model = Model::open_loaded(graph, &eff, settings, &weights, progress)
             .map_err(|e| e.to_string())?;
         let device = model.device();
-        let ids: Vec<Tensor> = spatial_ids(config.img_h, config.img_w)
+        let ids: Vec<Tensor> = spatial_ids(config.img_h, config.img_w)?
             .tables
             .into_iter()
             .map(|(sh, data)| Tensor::u32(sh, data))
@@ -164,7 +164,7 @@ impl YoloRunner {
             }
             Vec::new()
         };
-        let input = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
+        let input = Tensor::f32(vec![1, px, 3], zeros(1, px)?);
         Ok(Self {
             model,
             config,
@@ -441,10 +441,10 @@ fn warm_batch_plans(
         let refs: Vec<&Tensor> = ids.iter().chain([img]).chain(&extra).collect();
         model.plan_for_refs(&refs).map_err(|e| e.to_string())
     };
-    let big = Tensor::f32(vec![max_batch, px, 3], vec![0.0f32; max_batch * px * 3]);
+    let big = Tensor::f32(vec![max_batch, px, 3], zeros(max_batch, px)?);
     plan_one(&big)?;
     if max_batch > 1 {
-        let one = Tensor::f32(vec![1, px, 3], vec![0.0f32; px * 3]);
+        let one = Tensor::f32(vec![1, px, 3], zeros(1, px)?);
         plan_one(&one)?;
     }
     Ok(big.into_f32().unwrap_or_default())
@@ -520,7 +520,7 @@ const STRIDE: u64 = STRIDES[STRIDES.len() - 1];
 
 /// The largest side with pixel ids below the `u32::MAX` pad.
 pub(crate) const MAX_IMGSZ: u64 = {
-    let side = (u32::MAX as u64).isqrt();
+    let side = MAX_PIXELS.isqrt();
     side - side % STRIDE
 };
 
@@ -535,14 +535,29 @@ pub fn check_imgsz(n: u64) -> Result<u64, Refused> {
 
 pub(crate) type PixelPool = Arc<Mutex<HashMap<u64, Vec<Vec<f32>>>>>;
 
-pub(crate) fn take_pixels(pool: &PixelPool, sz: u64) -> Vec<f32> {
+/// Zeroed RGB pixels for `batch` images of `px` pixels each.
+fn zeros(batch: usize, px: usize) -> Result<Vec<f32>, String> {
+    let too_big = || format!("{batch}x{px} RGB pixels do not fit host memory");
+    let len = batch.checked_mul(px).and_then(|n| n.checked_mul(3));
+    let len = len.ok_or_else(too_big)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| too_big())?;
+    buf.resize(len, 0.0);
+    Ok(buf)
+}
+
+pub(crate) fn take_pixels(pool: &PixelPool, sz: u64) -> Result<Vec<f32>, String> {
     if let Ok(mut map) = pool.lock()
         && let Some(list) = map.get_mut(&sz)
         && let Some(buf) = list.pop()
     {
-        return buf;
+        return Ok(buf);
     }
-    vec![0.0f32; (sz * sz * 3) as usize]
+    let side = usize::try_from(sz).map_err(|_| format!("side {sz} exceeds usize"))?;
+    let px = side
+        .checked_mul(side)
+        .ok_or(format!("side {sz} squared exceeds usize"))?;
+    zeros(1, px)
 }
 
 /// Keeps `buf` while fewer than `batch` wait at `sz`.
@@ -788,7 +803,7 @@ impl Detect for Detector {
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
 
         let t_pre = Instant::now();
-        let mut pixels = take_pixels(&self.pool, sz);
+        let mut pixels = take_pixels(&self.pool, sz)?;
         let meta = HTTP_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             letterbox_rgb_into(
