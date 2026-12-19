@@ -28,6 +28,60 @@ fn visible(g: &Graph, id: NodeId, use_at: u32) -> bool {
         .any(|r| r.start <= id && id < r.end && use_at >= r.end.0 && !r.outputs.contains(&id))
 }
 
+/// Whether gathered rows require exact f32 or u32 wire precision.
+fn exact_wire(g: &Graph, mut id: NodeId) -> bool {
+    let ty = &g.node(id).ty;
+    if ty.dtype == DType::U32 || ty.shape.0.last() == Some(&DimExpr::Dim(DimName::TopK)) {
+        return true;
+    }
+    loop {
+        match &g.node(id).op {
+            Op::Select(Select::Take) => return true,
+            Op::Row(_) | Op::View(_) if !g.node(id).args.is_empty() => id = g.node(id).args[0],
+            _ => return false,
+        }
+    }
+}
+
+/// Inserts a row op at `at`, before ending regions.
+fn open_row(g: &mut Graph, op: Op, from: NodeId, at: usize, numerics: Option<Numerics>) -> NodeId {
+    let node = Node {
+        op,
+        args: vec![from],
+        ty: g.node(from).ty.clone(),
+        numerics,
+    };
+    let new = NodeId(at as u32);
+    open(g, new, node);
+    // A node at a region's old end lies past it.
+    for r in &mut g.regions {
+        if r.end.0 == new.0 + 1 && r.start < new {
+            r.end = new;
+        }
+    }
+    new
+}
+
+/// Reuses a visible `op(from)` before `before`, else inserts at `at`.
+fn row_node(
+    g: &mut Graph,
+    op: Op,
+    from: NodeId,
+    at: usize,
+    before: usize,
+    use_at: u32,
+    numerics: Option<Numerics>,
+) -> (NodeId, bool) {
+    let found = g.nodes[..before]
+        .iter()
+        .enumerate()
+        .position(|(i, n)| n.op == op && n.args == [from] && visible(g, NodeId(i as u32), use_at));
+    if let Some(found) = found {
+        return (NodeId(found as u32), false);
+    }
+    (open_row(g, op, from, at, numerics), true)
+}
+
 /// Reuses a visible gather of `from`, else inserts one.
 fn gathered(
     g: &mut Graph,
@@ -37,37 +91,16 @@ fn gathered(
     use_at: u32,
     wire: Option<DType>,
 ) -> (NodeId, bool) {
-    let op = gather_op();
-    let found = g.nodes[..before]
-        .iter()
-        .enumerate()
-        .position(|(i, n)| n.op == op && n.args == [from] && visible(g, NodeId(i as u32), use_at));
-    if let Some(found) = found {
-        return (NodeId(found as u32), false);
-    }
-    let wire = if g.node(from).ty.dtype == DType::U32 {
+    let wire = if exact_wire(g, from) {
         Some(DType::F32)
     } else {
         wire
     };
-    let node = Node {
-        op,
-        args: vec![from],
-        ty: g.node(from).ty.clone(),
-        numerics: Some(Numerics {
-            wire,
-            ..Numerics::default()
-        }),
-    };
-    let new = NodeId(at as u32);
-    open(g, new, node);
-    // A gather at a region's old end lies past it.
-    for r in &mut g.regions {
-        if r.end.0 == new.0 + 1 && r.start < new {
-            r.end = new;
-        }
-    }
-    (new, true)
+    let num = Some(Numerics {
+        wire,
+        ..Numerics::default()
+    });
+    row_node(g, gather_op(), from, at, before, use_at, num)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,19 +391,139 @@ fn splits(ri: usize, r: &Region, owned_attn: &[bool]) -> bool {
         || (r.kind == Composite::Attention && !owned_attn[ri])
 }
 
+/// Router cone feeding `Select::TopK` when all router matmuls are replicated.
+fn moe_router_cone(g: &Graph, r: &Region) -> Option<Vec<bool>> {
+    if r.kind != Composite::Moe {
+        return None;
+    }
+    let (start, end) = (r.start.0 as usize, r.end.0 as usize);
+    let mut cone = vec![false; end - start];
+    for i in (start..end).rev() {
+        let is_top = matches!(g.nodes[i].op, Op::Select(Select::TopK { .. }));
+        if !is_top && !cone[i - start] {
+            continue;
+        }
+        cone[i - start] = true;
+        for &a in &g.nodes[i].args {
+            let ai = a.0 as usize;
+            if ai >= start && ai < end {
+                cone[ai - start] = true;
+            }
+        }
+    }
+    let mut has_own_mm = false;
+    for i in start..end {
+        if !cone[i - start] || g.nodes[i].op != Op::Matmul {
+            continue;
+        }
+        if g.node(g.nodes[i].args[1]).ty.placement != Placement::Replicated {
+            return None;
+        }
+        has_own_mm |= owned(g, g.nodes[i].args[0]);
+    }
+    has_own_mm.then_some(cone)
+}
+
+/// Slices replicated `[Rows, 1]` masks for `cone`.
+fn own_router_masks(g: &mut Graph, at: usize, ri: usize, row_dim: &DimExpr, cone: &[bool]) -> bool {
+    let (start, end) = (g.regions[ri].start.0 as usize, g.regions[ri].end.0 as usize);
+    let mut is_own = vec![false; end - start];
+    for i in start..end {
+        is_own[i - start] = g.nodes[i].op == own_op()
+            || g.nodes[i].args.iter().any(|&a| {
+                let ai = a.0 as usize;
+                if ai < start {
+                    owned(g, a) || g.node(a).op == own_op()
+                } else {
+                    ai < end && is_own[ai - start]
+                }
+            });
+    }
+    let is_mask = |g: &Graph, id: NodeId| {
+        let n = g.node(id);
+        let ty = &n.ty;
+        n.op != own_op()
+            && ty.placement == Placement::Replicated
+            && ty.dtype.is_float()
+            && ty.rank() >= 2
+            && &ty.shape.0[0] == row_dim
+            && ty.shape.0.last() == Some(&DimExpr::Const(1))
+            && weight_of(g, id).is_none()
+    };
+    for i in start..end {
+        if !cone[i - start] || g.nodes[i].op == own_op() {
+            continue;
+        }
+        for &a in &g.nodes[i].args {
+            let ai = a.0 as usize;
+            if !is_mask(g, a) || (ai >= start && ai < end && is_own[ai - start]) {
+                continue;
+            }
+            let (ins, before) = if ai < start {
+                (at, at)
+            } else {
+                (ai + 1, ai + 1)
+            };
+            let (sliced, new) = row_node(g, own_op(), a, ins, before, at as u32, None);
+            let off = usize::from(new && ins <= start);
+            let (ns, ne) = (start + off, end + usize::from(new));
+            for (k, &in_cone) in cone.iter().enumerate() {
+                let pos = if new && ins > start && start + k >= ins {
+                    ns + k + 1
+                } else {
+                    ns + k
+                };
+                if in_cone && pos < ne && pos != sliced.0 as usize {
+                    for arg in &mut g.nodes[pos].args {
+                        if *arg == a {
+                            *arg = sliced;
+                        }
+                    }
+                }
+            }
+            g.regions[ri].inputs = g.reads(NodeId(ns as u32), NodeId(ne as u32));
+            return new || sliced != a;
+        }
+    }
+    false
+}
+
 /// Gathers owned inputs of split regions starting at `at`.
 fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bool]) -> bool {
     let mut found = None;
+    let mut router_ri = None;
     for (ri, r) in g.regions.iter().enumerate() {
-        if r.start.0 as usize == at
-            && splits(ri, r, owned_attn)
-            && let Some(&i) = r.inputs.iter().find(|i| owned(g, **i))
-        {
-            found = Some(i);
+        if r.start.0 as usize != at || !splits(ri, r, owned_attn) {
+            continue;
+        }
+        let (start, end) = (r.start.0 as usize, r.end.0 as usize);
+        let cone = moe_router_cone(g, r);
+        for &i in &r.inputs {
+            if !owned(g, i) {
+                continue;
+            }
+            if let Some(c) = cone.as_ref() {
+                let has_other = (start..end).any(|u| !c[u - start] && g.nodes[u].args.contains(&i));
+                if has_other {
+                    found = Some((i, Some(c.clone())));
+                    break;
+                }
+                if router_ri.is_none() {
+                    router_ri = Some((ri, g.node(i).ty.shape.0[0].clone(), c.clone()));
+                }
+                continue;
+            }
+            found = Some((i, None));
+            break;
+        }
+        if found.is_some() {
             break;
         }
     }
-    let Some(from) = found else {
+    let Some((from, cone)) = found else {
+        if let Some((ri, row_dim, cone)) = router_ri {
+            return own_router_masks(g, at, ri, &row_dim, &cone);
+        }
         return false;
     };
     let (whole, new) = gathered(g, from, at, at, at as u32, wire);
@@ -380,7 +533,13 @@ fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bo
             continue;
         }
         let end = g.regions[ri].end.0 as usize;
-        for n in &mut g.nodes[first..end] {
+        let skip = (g.regions[ri].kind == Composite::Moe)
+            .then_some(cone.as_deref())
+            .flatten();
+        for (k, n) in g.nodes[first..end].iter_mut().enumerate() {
+            if skip.is_some_and(|c| c[k]) {
+                continue;
+            }
             n.args
                 .iter_mut()
                 .filter(|a| **a == from)
@@ -393,19 +552,7 @@ fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bo
 
 /// Inserts `Stage::OwnRows` at `at` and rewrites later reads.
 fn insert_own(g: &mut Graph, at: usize, from: NodeId) {
-    let node = Node {
-        op: own_op(),
-        args: vec![from],
-        ty: g.node(from).ty.clone(),
-        numerics: None,
-    };
-    let new = NodeId(at as u32);
-    open(g, new, node);
-    for r in &mut g.regions {
-        if r.end.0 == new.0 + 1 && r.start < new {
-            r.end = new;
-        }
-    }
+    let new = open_row(g, own_op(), from, at, None);
     for n in &mut g.nodes[at + 1..] {
         n.args
             .iter_mut()
@@ -765,12 +912,9 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool, cap: usize) -> Result<Graph, 
         }
         let retyped = retype_node(&mut out, at);
         let owned_u32 = out.nodes[at].ty.dtype == DType::U32
-            && matches!(
-                out.nodes[at].op,
-                Op::SparseIndex(s) if s.ragged
-            )
-            || (out.nodes[at].ty.dtype == DType::U32
-                && matches!(out.nodes[at].op, Op::View(View::Slice { axis, .. }) if axis > 0));
+            && (matches!(out.nodes[at].op, Op::SparseIndex(s) if s.ragged)
+                || matches!(out.nodes[at].op, Op::Select(Select::TopK { .. }))
+                || matches!(out.nodes[at].op, Op::View(View::Slice { axis, .. }) if axis > 0));
         let bad_own = retyped.is_ok()
             && !in_owned_attn(&out, at, &owned_attn)
             && ((owned(&out, NodeId(at as u32))
