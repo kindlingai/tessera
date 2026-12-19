@@ -67,11 +67,12 @@ fn letterbox_pads() {
     let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
     (0..6).for_each(|_| {
         let b = take_pixels(&pool, 32);
-        return_pixels(&pool, 32, b);
+        return_pixels(&pool, 32, b, 8);
     });
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(1));
     let bufs: Vec<_> = (0..10).map(|_| take_pixels(&pool, 32)).collect();
-    bufs.into_iter().for_each(|b| return_pixels(&pool, 32, b));
+    bufs.into_iter()
+        .for_each(|b| return_pixels(&pool, 32, b, 8));
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(8));
     evict_pixels(&pool, 32);
     assert!(!pool.lock().unwrap().contains_key(&32));
