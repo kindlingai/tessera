@@ -112,6 +112,9 @@ function assertSchemaVersion(doc, label) {
   }
 }
 
+// Device architectures with no separate device memory.
+const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
+
 /** Builds a machine from a backend and a memory size in GiB. */
 export function syntheticMachine(spec) {
   if (!isObj(spec) || typeof spec.backend !== "string" || !spec.backend) {
@@ -125,7 +128,7 @@ export function syntheticMachine(spec) {
   const shares =
     typeof spec.shares_host_memory === "boolean"
       ? spec.shares_host_memory
-      : backend === "metal" || backend === "host";
+      : backend === "metal" || backend === "host" || UNIFIED_ARCHES.includes(spec.device_arch);
   const bytes = Math.round(gib * GIB);
   const room = shares && backend === "metal" ? Math.floor(bytes / 4) * 3 : bytes;
   return {

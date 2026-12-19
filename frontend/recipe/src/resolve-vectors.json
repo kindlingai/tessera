@@ -644,6 +644,21 @@
       "id": "cuda-128-shared",
       "input": {"backend":"cuda","memory_gib":128,"shares_host_memory":true},
       "expect": {"backend":"cuda","device_arch":"","device":"","nodes":1,"fabric":null,"shares_host_memory":true,"device_memory_bytes":137438953472,"host_memory_bytes":137438953472,"room_bytes":137438953472,"host_room_bytes":137438953472,"tesserax":null}
+    },
+    {
+      "id": "cuda-sm121",
+      "input": {"backend":"cuda","device_arch":"sm_121","memory_gib":128},
+      "expect": {"backend":"cuda","device_arch":"sm_121","device":"","nodes":1,"fabric":null,"shares_host_memory":true,"device_memory_bytes":137438953472,"host_memory_bytes":137438953472,"room_bytes":137438953472,"host_room_bytes":137438953472,"tesserax":null}
+    },
+    {
+      "id": "rocm-gfx1151",
+      "input": {"backend":"rocm","device_arch":"gfx1151","memory_gib":96},
+      "expect": {"backend":"rocm","device_arch":"gfx1151","device":"","nodes":1,"fabric":null,"shares_host_memory":true,"device_memory_bytes":103079215104,"host_memory_bytes":103079215104,"room_bytes":103079215104,"host_room_bytes":103079215104,"tesserax":null}
+    },
+    {
+      "id": "cuda-sm121-discrete",
+      "input": {"backend":"cuda","device_arch":"sm_121","memory_gib":128,"shares_host_memory":false},
+      "expect": {"backend":"cuda","device_arch":"sm_121","device":"","nodes":1,"fabric":null,"shares_host_memory":false,"device_memory_bytes":137438953472,"host_memory_bytes":137438953472,"room_bytes":137438953472,"host_room_bytes":137438953472,"tesserax":null}
     }
   ]
 }

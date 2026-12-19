@@ -93,13 +93,16 @@ pub(crate) fn machine_from(
     bundle: &Bundle,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
     let mut m = v2_machine(specs, None, None, Some(bundle))?;
-    if let Some(b) = &args.backend
-        && *b != m.backend
-    {
-        m.backend = b.clone();
-        m.device_arch = String::new();
-        m.device = String::new();
-        let s = synthetic(b, None, m.host_memory_bytes)?;
+    let switch = args.backend.as_ref().filter(|b| **b != m.backend);
+    if switch.is_some() || m.backend != specs.backend {
+        if let Some(b) = switch {
+            m.backend = b.clone();
+            m.device_arch = String::new();
+            m.device = String::new();
+        }
+        // With `--integrated`, the backend alone sets the default.
+        let arch = args.arch.as_deref().filter(|_| args.integrated.is_none());
+        let s = synthetic(&m.backend, arch.unwrap_or(""), None, m.host_memory_bytes)?;
         m.shares_host_memory = s.shares_host_memory;
         if args.vram_gib.is_none() && args.host_gib.is_none() && m.shares_host_memory {
             m.device_memory_bytes = s.device_memory_bytes;
@@ -126,7 +129,7 @@ pub(crate) fn machine_from(
         m.host_memory_bytes = bytes;
         m.host_room_bytes = bytes;
         if m.shares_host_memory && args.vram_gib.is_none() {
-            let s = synthetic(&m.backend, Some(true), bytes)?;
+            let s = synthetic(&m.backend, &m.device_arch, Some(true), bytes)?;
             m.device_memory_bytes = s.device_memory_bytes;
             m.room_bytes = s.room_bytes;
         }

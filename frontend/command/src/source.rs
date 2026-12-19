@@ -182,7 +182,7 @@ pub(crate) fn v2_machine(
     let switched = want_backend.is_some_and(|b| b != specs.backend);
     let backend = want_backend.unwrap_or(&specs.backend).to_string();
     let synth = match switched {
-        true => Some(synthetic(&backend, None, specs.host[0])?),
+        true => Some(synthetic(&backend, "", None, specs.host[0])?),
         false => None,
     };
     let shares = match &synth {
@@ -223,14 +223,15 @@ pub(crate) fn v2_machine(
 /// A machine for `backend` with `bytes` of memory, from `resolve.js`.
 pub(crate) fn synthetic(
     backend: &str,
+    arch: &str,
     shares: Option<bool>,
     bytes: u64,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
     let spec = v2::Synthetic {
         backend: backend.into(),
+        device_arch: arch.into(),
         memory_gib: bytes as f64 / (1u64 << 30) as f64,
         shares_host_memory: shares,
-        ..v2::Synthetic::default()
     };
     v2::synthetic_machine(&spec)
 }
