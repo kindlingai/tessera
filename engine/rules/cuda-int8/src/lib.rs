@@ -147,10 +147,10 @@ impl Int8G {
     /// Padded bytes of one weight row stage.
     fn stage_row(&self) -> usize {
         let cb = STAGE + 2 * STAGE / self.group;
-        if cb.is_multiple_of(8) {
+        if cb.is_multiple_of(8) && self.k.is_multiple_of(STAGE) {
             cb
         } else {
-            (cb + 4).next_multiple_of(8)
+            (cb + 11) / 8 * 8
         }
     }
 }
@@ -203,7 +203,12 @@ fn kernel_source(k: &Int8G) -> Source {
         defs.push(("I8G_SM_WARPS", k.warps));
         defs.push(("I8G_SM_BLK", k.small_blk));
     }
-    if k.mode == Mode::Mv && !k.k.is_multiple_of(8 * k.group) {
+    let tail_align = if k.mode == Mode::Mv {
+        8 * k.group
+    } else {
+        STAGE
+    };
+    if !k.k.is_multiple_of(tail_align) {
         defs.push(("I8G_TAIL", 1));
     }
     for (flag, name) in k.io.into_iter().zip(["X_BF16", "Y_BF16"]) {
@@ -318,7 +323,7 @@ fn stage_aligned(group: usize) -> bool {
 
 /// Picks split-K count for small-M tiles to fill GPU waves.
 fn pick_small_splits(n: usize, k: usize, warps: usize, tune: Tune) -> usize {
-    let chunks = k / STAGE;
+    let chunks = k.div_ceil(STAGE);
     if chunks <= 1 {
         return 1;
     }
@@ -345,7 +350,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let tune = Tune::at(&tree.knobs, target);
         let mm_fits =
-            site.k.is_multiple_of(STAGE) && site.n.is_multiple_of(4) && stage_aligned(group);
+            site.k.is_multiple_of(group) && site.n.is_multiple_of(4) && stage_aligned(group);
         let mode = if site.m >= tune.min_rows() && mm_fits {
             if site.m <= tune.small_max_rows() {
                 Mode::Small
