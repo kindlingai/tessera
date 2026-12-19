@@ -249,23 +249,8 @@ fn pick_moe_nt(want: usize) -> usize {
     8
 }
 
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "cuda_fitq_moe_split",
-    sizes = [self.rows, self.n, self.k, self.splits],
-    work = self.rows * self.n * self.k,
-    guess = GUESS * 0.09,
-    order = Order::PerConfig,
-    needs = needs(Backend::Cuda, TILE_SMEM, GEMM_THREADS),
-    accepts = moe_accepts(input, form, self.form, form.name() == "f32"),
-    emits = form.name() == "f32",
-    source = moe_source_with("fitq_moe_split", []),
-    launches = moe_split_launches,
-    shape = Shape::grid((self.n / self.ob, self.rows * self.splits), GEMM_THREADS),
-    load = moe_split_load,
-    load_key = load_key((self.rows, self.n, self.k, self.ob, self.splits, self.first)),
-)]
-struct FitqMoeSplit {
+#[derive(Clone, Copy, Debug)]
+struct MoeSplit {
     rows: usize,
     n: usize,
     k: usize,
@@ -275,21 +260,44 @@ struct FitqMoeSplit {
     form: &'static dyn Stored,
 }
 
+impl MoeSplit {
+    fn dims(self) -> [usize; 6] {
+        [self.rows, self.n, self.k, self.ob, self.splits, self.first]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_moe_split",
+    sizes = [self.s.rows, self.s.n, self.s.k, self.s.splits],
+    work = self.s.rows * self.s.n * self.s.k,
+    guess = GUESS * 0.09,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, TILE_SMEM, GEMM_THREADS),
+    accepts = moe_accepts(input, form, self.s.form, form.name() == "f32"),
+    emits = form.name() == "f32",
+    source = moe_source_with("fitq_moe_split", []),
+    launches = moe_split_launches,
+    shape = Shape::grid((self.s.n / self.s.ob, self.s.rows * self.s.splits), GEMM_THREADS),
+    load = moe_split_load,
+    load_key = load_key(self.s.dims()),
+)]
+struct FitqMoeSplit {
+    s: MoeSplit,
+}
+
 fn moe_split_launches(k: &FitqMoeSplit, step: &Step) -> Vec<Launch> {
-    vec![Launch::plain(
-        step,
-        &[k.rows, k.n, k.k, k.ob, k.splits, k.first],
-        k.shape().expect("grid"),
-    )]
+    vec![Launch::plain(step, &k.s.dims(), k.shape().expect("grid"))]
 }
 
 fn moe_split_load(k: &FitqMoeSplit, _: usize) -> Option<Load> {
+    let s = k.s;
     gemm_load_est(
-        (k.n / k.ob) * k.rows * k.splits,
-        k.k / k.splits,
+        (s.n / s.ob) * s.rows * s.splits,
+        s.k / s.splits,
         1,
-        vec![(k.rows * k.n * k.k / 2) as f64, (k.rows * k.k) as f64],
-        (k.rows * k.splits * k.n * 4) as f64,
+        vec![(s.rows * s.n * s.k / 2) as f64, (s.rows * s.k) as f64],
+        (s.rows * s.splits * s.n * 4) as f64,
         TILE_SMEM as f64,
     )
 }
@@ -297,28 +305,22 @@ fn moe_split_load(k: &FitqMoeSplit, _: usize) -> Option<Load> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_fitq_moe_reduce",
-    sizes = [self.rows, self.n, self.splits],
-    work = self.rows * self.n * self.splits,
+    sizes = [self.s.rows, self.s.n, self.s.splits],
+    work = self.s.rows * self.s.n * self.s.splits,
     guess = GUESS * 0.01,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, self.ob * 4, REDUCE_THREADS),
-    accepts = moe_reduce_accepts(input, form, self.form),
+    needs = needs(Backend::Cuda, self.s.ob * 4, REDUCE_THREADS),
+    accepts = moe_reduce_accepts(input, form, self.s.form),
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = moe_source_with("fitq_moe_reduce", []),
     launches = moe_reduce_launches,
-    shape = Shape::grid((self.n / self.ob, self.rows), REDUCE_THREADS),
+    shape = Shape::grid((self.s.n / self.s.ob, self.s.rows), REDUCE_THREADS),
     load = moe_reduce_load,
-    load_key = load_key((self.rows, self.n, self.k, self.ob, self.splits, self.first, self.flags)),
+    load_key = load_key((self.s.dims(), self.flags)),
 )]
 struct FitqMoeReduce {
-    rows: usize,
-    n: usize,
-    k: usize,
-    ob: usize,
-    splits: usize,
-    first: usize,
+    s: MoeSplit,
     flags: u32,
-    form: &'static dyn Stored,
 }
 
 fn moe_reduce_accepts(input: usize, form: &dyn Stored, w_form: &dyn Stored) -> bool {
@@ -331,16 +333,12 @@ fn moe_reduce_accepts(input: usize, form: &dyn Stored, w_form: &dyn Stored) -> b
 }
 
 fn moe_reduce_launches(k: &FitqMoeReduce, step: &Step) -> Vec<Launch> {
-    moe_launch(
-        step,
-        &[k.rows, k.n, k.k, k.ob, k.splits, k.first],
-        k.shape().expect("grid"),
-        k.flags,
-    )
+    moe_launch(step, &k.s.dims(), k.shape().expect("grid"), k.flags)
 }
 
 fn moe_reduce_load(k: &FitqMoeReduce, _: usize) -> Option<Load> {
-    reduce_load_est(k.rows, k.n, k.ob, k.splits, k.flags)
+    let s = k.s;
+    reduce_load_est(s.rows, s.n, s.ob, s.splits, k.flags)
 }
 
 fn pick_moe_splits(rows: usize, n: usize, k: usize, ob: usize, tune: &FitqMoeTune) -> usize {
@@ -437,7 +435,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let splits = pick_moe_splits(site.m, site.n, site.k, ob, &tune);
     if splits > 1 {
-        let split = FitqMoeSplit {
+        let s = MoeSplit {
             rows: site.m,
             n: site.n,
             k: site.k,
@@ -446,16 +444,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             first,
             form: site.form,
         };
-        let reduce = FitqMoeReduce {
-            rows: site.m,
-            n: site.n,
-            k: site.k,
-            ob,
-            splits,
-            first,
-            flags,
-            form: site.form,
-        };
+        let split = FitqMoeSplit { s };
+        let reduce = FitqMoeReduce { s, flags };
         return Some(vec![
             Draft::new(
                 prep,
