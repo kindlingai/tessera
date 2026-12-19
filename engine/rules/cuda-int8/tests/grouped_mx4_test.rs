@@ -5,46 +5,30 @@ use tessera_cuda_linear as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::rows as platform_rows;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, NodeId, Op, Row, Stage, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
-use tessera_lower::{Compute, Device, Limits, LowerPlatform, Plan, Weight, lower};
-use tessera_rule_cases::testing::cuda::pack_wt;
+use tessera_lower::{Backend, Compute, Device, Plan, Weight, lower};
+use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
 use tessera_rule_cases::testing::mx4::{
-    MoeParity, check_moe_parity, clamped_ffn, count_entry, has_entry, io_pins, moe_down_graph,
-    mx4_dev, with_bias_out, with_cuda, with_knobs,
+    MoeParity, check_moe_parity, clamped_ffn, count_entry, cuda_env, has_entry, io_pins,
+    moe_down_graph, mx4_dev, with_bias_out, with_cuda, with_knobs,
 };
 use tessera_run::open;
-use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::{Noise, cosine_f32};
 
 fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
-    let mut p = LowerPlatform::host(Limits::assumed());
-    (p.backend, p.arch, p.units, p.bandwidth) = ("cuda".into(), "sm_121".into(), 48, 273e9);
-    (p.limits.lanes, p.limits.group_bytes, p.limits.compiler) = (32, 48 * 1024, true);
-    p.limits.dynamic_group_bytes = 99 * 1024;
-    p.row = platform_rows().into_iter().find(|r| r.mxfp8_tile.is_some());
-    Device::default()
-        .on(p)
+    mx_dev("sm_121", form, Compute::Bf16)
         .pinned(Pins::all(form).activations(BF16_FORM).outputs(out))
-        .with_compute(Compute::Bf16)
 }
 
 #[test]
 fn ds41_mx4_cuda_parity() {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((plat, settings)) = cuda_env() else {
         return;
     };
-    let g0 = picked_ffn(80, [8, 4, 576, 576], false, false);
-    let probe = lower(&g0, 0, &[(Rows, 16)], &Device::guess(&settings)).unwrap();
-    let plat = open(probe, &settings).unwrap().platform();
     if plat.mxfp8_tile().is_none() {
         return;
     }

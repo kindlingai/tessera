@@ -9,11 +9,28 @@ use tessera_graph::{
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins};
-use tessera_lower::{Compute, Device, LowerPlatform, Plan, lower};
+use tessera_lower::{Compute, Device, LowerPlatform, Plan, Platform, Settings, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::{Noise, cosine_f32};
+
+pub fn has_entry(p: &Plan, e: &str) -> bool {
+    p.steps.iter().any(|s| s.kernel.source().entry() == e)
+}
+
+pub fn cuda_env() -> Option<(Platform, Settings)> {
+    if picked() != Some(Backend::Cuda) {
+        return None;
+    }
+    let s = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Cuda))?;
+    let g = moe_down_graph(16, [8, 4, 128, 128], 10.0);
+    let p0 = lower(&g, 0, &[(Rows, 2)], &Device::guess(&s)).unwrap();
+    let plat = open(p0, &s).unwrap().platform();
+    Some((plat, s))
+}
 
 pub fn clamped_ffn(max_rows: u64, dims: [u64; 4], lim: f32) -> Graph {
     let mut g = picked_ffn(max_rows, dims, true, false);
@@ -257,10 +274,6 @@ pub fn io_pins(mx4: &'static dyn Load, bf16: bool) -> Pins {
     Pins::all(mx4).activations(io).outputs(io)
 }
 
-pub fn has_entry(p: &Plan, e: &str) -> bool {
-    p.steps.iter().any(|s| s.kernel.source().entry() == e)
-}
-
 pub fn count_entry(p: &Plan, e: &str) -> usize {
     p.steps
         .iter()
@@ -270,16 +283,9 @@ pub fn count_entry(p: &Plan, e: &str) -> usize {
 
 /// Runs `f` on a CUDA platform with MXFP8 tiles.
 pub fn with_cuda(f: impl FnOnce(LowerPlatform, &dyn Fn(Plan) -> Box<dyn Run>)) {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
-        return;
-    };
-    let g = moe_down_graph(16, [8, 4, 128, 128], 10.0);
-    let p0 = lower(&g, 0, &[(Rows, 2)], &Device::guess(&s)).unwrap();
-    let cplat = open(p0, &s).unwrap().platform();
-    if cplat.mxfp8_tile().is_some() {
+    if let Some((cplat, s)) = cuda_env()
+        && cplat.mxfp8_tile().is_some()
+    {
         f(cplat.into(), &|p| open(p, &s).unwrap());
     }
 }

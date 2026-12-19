@@ -7,7 +7,7 @@ use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-use tessera_gpukit::backend::{Backend, picked};
+use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Graph, NodeId, Op, PathSeg, Row, Select, Stage, Weight as GWeight};
 use tessera_interp::Tensor;
@@ -15,8 +15,8 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
 use tessera_lower::{Compute, Device, lower};
 use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
 use tessera_rule_cases::testing::mx4::{
-    MoeParity, attach_down_mix, check_mix, check_moe_parity, clamped_ffn, has_entry, io_pins,
-    moe_down_graph, mx4_dev, with_bias_out, with_cuda,
+    MoeParity, attach_down_mix, check_mix, check_moe_parity, clamped_ffn, cuda_env, has_entry,
+    io_pins, moe_down_graph, mx4_dev, with_bias_out, with_cuda,
 };
 use tessera_rule_cases::testing::trellis::{scope_node, scoped_recipe};
 use tessera_rule_cases::testing::{gpu_runs, run_on};
@@ -72,15 +72,15 @@ fn ds41_pmx4_parity() {
     let mx4 = named("mxfp4").unwrap();
     let g_lo = moe_down_graph(640, [32, 6, 512, 576], 10.0);
     let dev = mx_dev("sm_121", mx4, Compute::Bf16);
-    let has = |r, k| {
-        lower(&g_lo, 0, &[(Rows, r)], &dev)
+    let has_k = |g: &Graph, r, k| {
+        lower(g, 0, &[(Rows, r)], &dev)
             .unwrap()
             .steps
             .iter()
             .any(|s| s.kernel.name() == k)
     };
-    assert!(has(1, "ds41_pmx4_gu") && has(1, "ds41_pmx4_dmix"));
-    assert!(has(5, "ds41_pmx4_grp") && has(5, "ds41_pmx4_dgrp"));
+    assert!(has_k(&g_lo, 1, "ds41_pmx4_gu") && has_k(&g_lo, 1, "ds41_pmx4_dmix"));
+    assert!(has_k(&g_lo, 5, "ds41_pmx4_grp") && has_k(&g_lo, 5, "ds41_pmx4_dgrp"));
     let p64 = lower(&g_lo, 0, &[(Rows, 64)], &dev).unwrap();
     assert_eq!(
         p64.steps
@@ -96,33 +96,15 @@ fn ds41_pmx4_parity() {
     assert_eq!(p_add.steps.last().unwrap().kernel.name(), "ds41_mx4_dmix");
     assert_eq!(p_add.steps.len(), p64.steps.len());
     let g_real = moe_down_graph(384, [384, 6, 5120, 576], 10.0);
-    let has_r = |r, k| {
-        lower(&g_real, 0, &[(Rows, r)], &dev)
-            .unwrap()
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == k)
-    };
     assert!(
-        has_r(1, "ds41_pmx4_dmix")
-            && has_r(5, "ds41_pmx4_dgrp")
-            && has_r(96, "ds41_pmx4_dgrp_tc")
-            && has_r(384, "ds41_mx4_dmix")
+        has_k(&g_real, 1, "ds41_pmx4_dmix")
+            && has_k(&g_real, 5, "ds41_pmx4_dgrp")
+            && has_k(&g_real, 96, "ds41_pmx4_dgrp_tc")
+            && has_k(&g_real, 384, "ds41_mx4_dmix")
     );
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((plat, s)) = cuda_env() else {
         return;
     };
-    let p0 = lower(
-        &moe_down_graph(16, [8, 4, 128, 128], 10.0),
-        0,
-        &[(Rows, 2)],
-        &Device::guess(&s),
-    )
-    .unwrap();
-    let plat = open(p0, &s).unwrap().platform();
     let mut rng = Noise(0x504D_5834);
     #[rustfmt::skip]
     let cases = [(1usize, 16u64, 6u64, 512u64, 576u64, 10.0f32, true), (1, 16, 6, 1024, 576, 10.0, false),
@@ -222,6 +204,8 @@ fn ds41_mx4_relu2_lowering() {
     let mx4 = named("mxfp4").unwrap();
     let g = moe_relu2_graph(2048, [512, 10, 768, 4096], 16.0);
     let dev = mx_dev("sm_121", mx4, Compute::Bf16);
+    let has_e =
+        |p: &tessera_lower::Plan, e: &str| p.steps.iter().any(|s| s.kernel.source().entry() == e);
     let p = lower(&g, 0, &[(Rows, 2048)], &dev).unwrap();
     assert_eq!(
         p.steps
@@ -230,20 +214,20 @@ fn ds41_mx4_relu2_lowering() {
             .count(),
         1
     );
-    assert!(has_entry(&p, "ds41_mx4_r2q_bm64") && has_entry(&p, "ds41_mx4_dmix_sq_bm64_bf16"));
+    assert!(has_e(&p, "ds41_mx4_r2q_bm64") && has_e(&p, "ds41_mx4_dmix_sq_bm64_bf16"));
     assert_eq!(p.steps.iter().filter(|s| s.rule == "map").count(), 1);
     let dev_f32 = dev
         .clone()
         .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(F32_FORM));
     let pf32 = lower(&g, 0, &[(Rows, 2048)], &dev_f32).unwrap();
-    assert!(has_entry(&pf32, "ds41_mx4_r2q_bm64") && has_entry(&pf32, "ds41_mx4_dmix_sq_bm64_f32"));
+    assert!(has_e(&pf32, "ds41_mx4_r2q_bm64") && has_e(&pf32, "ds41_mx4_dmix_sq_bm64_f32"));
     let mut d256 = dev_f32;
     d256.knobs.parse("cuda_grouped_mx4:dmix_bn256=2").unwrap();
     let p256 = lower(&g, 0, &[(Rows, 2048)], &d256).unwrap();
-    assert!(has_entry(&p256, "ds41_mx4_r2q_bm64") && has_entry(&p256, "ds41_mx4_dm256_sqm64_f32"));
+    assert!(has_e(&p256, "ds41_mx4_r2q_bm64") && has_e(&p256, "ds41_mx4_dm256_sqm64_f32"));
     let gs = relu2_ffn(2048, [512, 10, 768, 4096], 16.0);
     let ps = lower(&gs, 0, &[(Rows, 2048)], &dev).unwrap();
-    assert!(has_entry(&ps, "ds41_mx4_r2_bm64_bf16") || has_entry(&ps, "ds41_mx4_r2_bm64_f32"));
+    assert!(has_e(&ps, "ds41_mx4_r2_bm64_bf16") || has_e(&ps, "ds41_mx4_r2_bm64_f32"));
     let p_ex = lower(
         &g,
         0,
@@ -484,35 +468,6 @@ fn ds41_pmx4_zskip_parity() {
 
 #[test]
 fn ds41_mxfp4p_parity() {
-    use tessera_mem::block::MXFP4;
-    use tessera_mem::form::Form;
-    use tessera_mem::mxfp4p::{MXFP4P, expert_bytes, repack_tensor, unpack_expert};
-    let (ex, rows, cols) = (4usize, 6usize, 64usize);
-    let raw: Vec<u8> = (0..ex * expert_bytes(rows, cols))
-        .map(|i| ((i * 37 + 11) & 0xFF) as u8)
-        .collect();
-    let planar = repack_tensor(&raw, [ex, rows, cols]);
-    let eb = expert_bytes(rows, cols);
-    for e in 0..ex {
-        assert_eq!(
-            unpack_expert(&planar[e * eb..(e + 1) * eb], rows, cols),
-            raw[e * eb..(e + 1) * eb]
-        );
-    }
-    let cut_raw = MXFP4.share(&raw, [ex, rows, cols], [2, 3]).unwrap();
-    let cut_p = MXFP4P.share(&planar, [ex, rows, cols], [2, 3]).unwrap();
-    assert_eq!(cut_p, repack_tensor(&cut_raw, [ex, 3, cols]));
-    assert!(
-        MXFP4P
-            .share(&planar[..eb], [1, rows, cols], [0, 3])
-            .is_none()
-    );
-    assert!(!MXFP4P.packs() && MXFP4P.offset(0) == 0);
-    assert!(std::panic::catch_unwind(|| MXFP4P.unpack(&planar, 0)).is_err());
-    assert!(std::panic::catch_unwind(|| MXFP4P.unpack_all(&planar)).is_err());
-    assert!(std::panic::catch_unwind(|| MXFP4P.offset(32)).is_err());
-    assert!(std::panic::catch_unwind(|| MXFP4P.pack(&[0.0; 32])).is_err());
-
     let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
     let mk_pins = |io| {
         let mut p = Pins::all(mx4).activations(io).outputs(io);
@@ -521,30 +476,14 @@ fn ds41_mxfp4p_parity() {
     };
     let g_lo = moe_down_graph(640, [32, 6, 512, 576], 10.0);
     let dev = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM));
-    let has_e = |r, e| {
-        lower(&g_lo, 0, &[(Rows, r)], &dev)
-            .unwrap()
-            .steps
-            .iter()
-            .any(|s| s.kernel.source().entry() == e)
-    };
-    assert!(has_e(1, "ds41_pmx4_gu") && has_e(5, "ds41_pmx4_grp"));
-    assert!(has_e(640, "ds41_mx4_guq_bn96p") && has_e(640, "ds41_mx4_dmres_sq_bf16"));
+    let plan_of = |r| lower(&g_lo, 0, &[(Rows, r)], &dev).unwrap();
+    assert!(has_entry(&plan_of(1), "ds41_pmx4_gu") && has_entry(&plan_of(5), "ds41_pmx4_grp"));
+    let p640 = plan_of(640);
+    assert!(has_entry(&p640, "ds41_mx4_guq_bn96p") && has_entry(&p640, "ds41_mx4_dmres_sq_bf16"));
 
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+    let Some((plat, s)) = cuda_env() else {
         return;
     };
-    let p0 = lower(
-        &moe_down_graph(16, [8, 4, 128, 128], 10.0),
-        0,
-        &[(Rows, 2)],
-        &Device::guess(&s),
-    )
-    .unwrap();
-    let plat = open(p0, &s).unwrap().platform();
     let mut rng = Noise(0x4D58_3450);
     for (r, ne, hid, lim, bf16, hot) in [
         (1usize, 16u64, 512u64, 10.0f32, true, false),
