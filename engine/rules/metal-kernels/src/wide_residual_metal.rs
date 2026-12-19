@@ -14,7 +14,7 @@ const DECODE_MAX_ROWS: usize = 8;
 
 crate::metal_module! {
     kernel = "wide_residual_metal",
-    file = "wide_residual/wide_residual.metal",
+    file = "wide_residual_metal/wide_residual_metal.metal",
     rule = "metal_wide_residual",
     check = propose,
     define = threads: MWR_THREADS = 256,
