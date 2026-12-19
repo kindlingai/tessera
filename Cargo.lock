@@ -2658,7 +2658,6 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
- "tessera-mem",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
