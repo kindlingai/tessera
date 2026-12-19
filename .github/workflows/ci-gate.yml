@@ -36,7 +36,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNNERS_SMALL)['ci-gate-gate'] || fromJSON(vars.RUNNERS_SMALL).default }}
     timeout-minutes: 15
     steps:
-      - uses: kindlingai/tessera-stickler/gate@bfcbb3a9de4090050689928423385a9a4c2a8900 # main after v0.4.33, with the gate jq fix
+      - uses: kindlingai/tessera-stickler/gate@24e80c583103f1d9e1df988c1bbdd56d1c2ed454 # v0.4.34
         with:
           plan-job: changes
           pr-checks: tools/scripts/pr-checks.sh
