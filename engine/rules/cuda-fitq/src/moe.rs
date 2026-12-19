@@ -1,8 +1,8 @@
 //! MoE picked CUDA FITQ 1.0 matmul lowering rule for `fitq_mix`.
 
 use crate::{
-    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, TILE_SMEM, gemm_load_est, pick_ob,
-    plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads,
+    DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, REDUCE_THREADS, TILE_SMEM, gemm_load_est,
+    pick_ob, plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads,
 };
 use tessera_device::{Backend, cuda_rule, needs, sm_arch};
 use tessera_graph::Order;
@@ -25,6 +25,8 @@ tessera_lower::knob_table! {
     kernel "cuda_fitq_moe_mma" as FitqMoeTune;
     moe_mma_min_rows = 32, knob 8..=1024;
     moe_mma_nt = 4, knob 1..=8;
+    moe_split_target = 96, knob 16..=256;
+    moe_max_splits = 8, knob 1..=32;
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -247,6 +249,122 @@ fn pick_moe_nt(want: usize) -> usize {
     8
 }
 
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_moe_split",
+    sizes = [self.rows, self.n, self.k, self.splits],
+    work = self.rows * self.n * self.k,
+    guess = GUESS * 0.09,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, TILE_SMEM, GEMM_THREADS),
+    accepts = moe_accepts(input, form, self.form, form.name() == "f32"),
+    emits = form.name() == "f32",
+    source = moe_source_with("fitq_moe_split", []),
+    launches = moe_split_launches,
+    shape = Shape::grid((self.n / self.ob, self.rows * self.splits), GEMM_THREADS),
+    load = moe_split_load,
+    load_key = load_key((self.rows, self.n, self.k, self.ob, self.splits, self.first)),
+)]
+struct FitqMoeSplit {
+    rows: usize,
+    n: usize,
+    k: usize,
+    ob: usize,
+    splits: usize,
+    first: usize,
+    form: &'static dyn Stored,
+}
+
+fn moe_split_launches(k: &FitqMoeSplit, step: &Step) -> Vec<Launch> {
+    vec![Launch::plain(
+        step,
+        &[k.rows, k.n, k.k, k.ob, k.splits, k.first],
+        k.shape().expect("grid"),
+    )]
+}
+
+fn moe_split_load(k: &FitqMoeSplit, _: usize) -> Option<Load> {
+    gemm_load_est(
+        (k.n / k.ob) * k.rows * k.splits,
+        k.k / k.splits,
+        1,
+        vec![(k.rows * k.n * k.k / 2) as f64, (k.rows * k.k) as f64],
+        (k.rows * k.splits * k.n * 4) as f64,
+        TILE_SMEM as f64,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_fitq_moe_reduce",
+    sizes = [self.rows, self.n, self.splits],
+    work = self.rows * self.n * self.splits,
+    guess = GUESS * 0.01,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, self.ob * 4, REDUCE_THREADS),
+    accepts = moe_reduce_accepts(input, form, self.form),
+    emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
+    source = moe_source_with("fitq_moe_reduce", []),
+    launches = moe_reduce_launches,
+    shape = Shape::grid((self.n / self.ob, self.rows), REDUCE_THREADS),
+    load = moe_reduce_load,
+    load_key = load_key((self.rows, self.n, self.k, self.ob, self.splits, self.first, self.flags)),
+)]
+struct FitqMoeReduce {
+    rows: usize,
+    n: usize,
+    k: usize,
+    ob: usize,
+    splits: usize,
+    first: usize,
+    flags: u32,
+    form: &'static dyn Stored,
+}
+
+fn moe_reduce_accepts(input: usize, form: &dyn Stored, w_form: &dyn Stored) -> bool {
+    match input {
+        0 | 3 => form.name() == "f32",
+        1 => form.name() == w_form.name(),
+        2 => form.name() == "u32",
+        _ => false,
+    }
+}
+
+fn moe_reduce_launches(k: &FitqMoeReduce, step: &Step) -> Vec<Launch> {
+    moe_launch(
+        step,
+        &[k.rows, k.n, k.k, k.ob, k.splits, k.first],
+        k.shape().expect("grid"),
+        k.flags,
+    )
+}
+
+fn moe_reduce_load(k: &FitqMoeReduce, _: usize) -> Option<Load> {
+    let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
+    Some(Load {
+        threads: (k.n / k.ob) * k.rows * REDUCE_THREADS,
+        group: REDUCE_THREADS,
+        trips: k.splits as f64,
+        reads: vec![(k.rows * k.splits * k.n * 4) as f64],
+        written: (k.rows * k.n * y_w) as f64,
+        group_bytes: (k.ob * 4) as f64,
+        ..Load::default()
+    })
+}
+
+fn pick_moe_splits(rows: usize, n: usize, k: usize, ob: usize, tune: &FitqMoeTune) -> usize {
+    if k < 512 {
+        return 1;
+    }
+    let blocks = (n / ob) * rows;
+    if blocks == 0 || blocks >= tune.moe_split_target() || (blocks >= 24 && k < 3072) {
+        return 1;
+    }
+    (tune.moe_split_target() / blocks)
+        .clamp(1, tune.moe_max_splits())
+        .min((k / 128).max(1))
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let site: sites::Matmul = tree.site(at)?;
@@ -322,6 +440,50 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Draft::new(
                 mma,
                 [Read::Draft(0), Read::Node(site.w), Read::Draft(1)],
+                site.m * site.n,
+            ),
+        ]);
+    }
+    let splits = pick_moe_splits(site.m, site.n, site.k, ob, &tune);
+    if splits > 1 {
+        let split = FitqMoeSplit {
+            rows: site.m,
+            n: site.n,
+            k: site.k,
+            ob,
+            splits,
+            first,
+            form: site.form,
+        };
+        let reduce = FitqMoeReduce {
+            rows: site.m,
+            n: site.n,
+            k: site.k,
+            ob,
+            splits,
+            first,
+            flags,
+            form: site.form,
+        };
+        return Some(vec![
+            Draft::new(
+                prep,
+                [Read::Node(site.x), Read::Node(site.w), Read::Node(pick.ids)],
+                prep_f32_len(site.m, site.k),
+            ),
+            Draft::new(
+                split,
+                [Read::Draft(0), Read::Node(site.w), Read::Node(pick.ids)],
+                site.m * splits * site.n,
+            ),
+            Draft::new(
+                reduce,
+                [
+                    Read::Draft(0),
+                    Read::Node(site.w),
+                    Read::Node(pick.ids),
+                    Read::Draft(1),
+                ],
                 site.m * site.n,
             ),
         ]);
