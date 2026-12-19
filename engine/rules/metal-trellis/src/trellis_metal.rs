@@ -10,11 +10,11 @@ use crate::trellis_tensor::{
 };
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
-use tessera_linear::trellis_form::{elem, max_tiles};
+use tessera_linear::trellis_form::{PickGroup, PickGroupBackend, elem, max_tiles, meta_len};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::names;
-use tessera_lower::sites::{Coded, group_launch, group_load};
+use tessera_lower::sites::{Coded, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
 
@@ -29,8 +29,9 @@ pub(crate) const LUT_SMEM: usize = 1024 * 2;
 pub(crate) fn lut_smem(book: u32) -> usize {
     if matches!(book, 1 | 4) { LUT_SMEM } else { 0 }
 }
-const MAX_GROUP_EXPERTS: usize = 1024;
-const GROUP_SMEM: usize = (2 * (MAX_GROUP_EXPERTS + 1) + 18) * 4;
+/// Expert buckets that fit in threadgroup memory, as `TM_GROUP_BUCKETS`.
+const GROUP_BUCKETS: usize = 1025;
+const GROUP_SMEM: usize = (2 * GROUP_BUCKETS + 18) * 4;
 const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 2 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
@@ -657,46 +658,33 @@ fn why(tree: &Tree, at: T) -> Option<String> {
 
 tessera_lower::rule!("trellis_metal", propose, why = why, lacks = LACKS);
 
-/// Groups routed row indices by expert into work tiles.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "picked_metal_group",
-    sizes = [self.rows, self.count, self.bm],
-    work = self.rows + self.count,
-    guess = GUESS,
-    accepts = form.name() == "u32",
-    emits = tessera_linear::f32_only,
-    needs = Needs::metal(THREADS, GROUP_SMEM),
-    order = Order::PerConfig,
-    source = fixed("tm_pick_group"),
-    launches = pick_group_launches,
-    load = pick_group_load,
-)]
-pub(crate) struct MetalPickGroup {
-    pub(crate) rows: usize,
-    pub(crate) count: usize,
-    pub(crate) first: usize,
-    pub(crate) bm: usize,
-}
+#[derive(Clone, Copy, Debug)]
+struct MetalGroupBackend;
 
-fn pick_group_load(g: &MetalPickGroup, _: usize) -> Option<Load> {
-    let tiles = max_tiles(g.rows, g.count, g.bm);
-    Some(group_load(g.rows, tiles, THREADS, GROUP_SMEM))
-}
+impl PickGroupBackend for MetalGroupBackend {
+    const NAME: &'static str = "picked_metal_group";
+    const THREADS: usize = THREADS;
+    const EMITS: &'static str = "f32";
+    const GUESS: f64 = GUESS;
 
-fn pick_group_launches(g: &MetalPickGroup, step: &Step) -> Vec<Launch> {
-    group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS)
+    fn needs() -> Needs {
+        Needs::metal(THREADS, GROUP_SMEM)
+    }
+
+    fn source() -> Source {
+        fixed("tm_pick_group")
+    }
+
+    fn load(rows: usize, count: usize, bm: usize) -> Option<Load> {
+        let tiles = max_tiles(rows, count, bm);
+        Some(group_load(rows, tiles, THREADS, GROUP_SMEM))
+    }
 }
 
 /// Grouping draft over the routed ids at `ids`.
 pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
-    let group = MetalPickGroup {
-        rows,
-        count,
-        first,
-        bm,
-    };
-    Draft::new(group, [ids], 1 + 3 * max_tiles(rows, count, bm) + rows)
+    let group = PickGroup::<MetalGroupBackend>::new(rows, count, first, bm);
+    Draft::new(group, [ids], meta_len(rows, count, bm))
 }
 
 /// Grouped decode (`bm = 4`) and MMA prefill on Metal.
@@ -886,7 +874,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     let per = |n: usize| site.count.saturating_mul(n);
     let prefill = site.rows >= tune.pf_min_rows() && site.rows >= per(tune.pf_density());
-    let grouped = site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows();
+    let grouped = site.rows >= tune.group_min_rows();
     // Capped decode posts go to split-K below.
     if grouped && (prefill || !capped) {
         let fast_pf = prefill && site.turned;

@@ -11,7 +11,9 @@ pub use crate::hc_post::{HcInject, HcPost, hc_post};
 pub use crate::hyper::{
     Hyper, hc_pre_cases, hc_pre_norm, hc_pre_padded, hyper, mhc_block, mhc_cases, mhc_pre,
 };
-pub use crate::matmul::{Matmul, Near, Routed, matmul, near, routed_spec};
+pub use crate::matmul::{
+    Dense, Matmul, Near, Routed, Stacked, dense, dense_spec, matmul, near, routed_spec, stacked,
+};
 pub use crate::matvec::{GdnAb, Multi, Swiglu, gdn_ab, multi, swiglu};
 pub use crate::mix::{RmsMix, rms_mix};
 pub use crate::mixers::{
@@ -33,7 +35,7 @@ use tessera_graph::{
     Role, Row, Stage, TensorType,
 };
 use tessera_trace::{
-    Act, Embed, EntryKind, Linear, Linears, Mask, Model, Norm, Pairs, Taps, Vector, Weights,
+    Act, Embed, EntryKind, Linear, Linears, Mask, Model, Norm, Pairs, Rotated, Taps, Weights,
     declare, each,
 };
 
@@ -53,17 +55,6 @@ struct Layer {
 struct Back {
     #[shape(Ffn, Hidden)]
     w: Linear,
-}
-
-/// A matrix between two scaled rotations.
-#[derive(Weights)]
-struct Turned {
-    #[shape(Hidden)]
-    suh: Vector,
-    #[shape(Hidden, Ffn)]
-    w: Linear,
-    #[shape(Ffn)]
-    svh: Vector,
 }
 
 /// Per head: key rows, then value rows.
@@ -395,7 +386,7 @@ pub fn rotation(bounded: &[Dim]) -> Graph {
 /// Rows of 512 through a rotated matrix to 128.
 pub fn turned(bounded: &[Dim]) -> Graph {
     let m = model(bounded, &[(Hidden, 512), (Ffn, 128)]);
-    let w: Turned = declare(&m);
+    let w = Rotated::declare_turned(&m, Hidden, Ffn);
     let [x] = m.entry(EntryKind::Forward, [rows_of(bounded, Hidden, DType::F32)]);
     let product = x.mul_vector(&w.suh).hadamard(128).matmul(&w.w);
     m.finish([(Role::Logits, &product.hadamard(128).mul_vector(&w.svh))])

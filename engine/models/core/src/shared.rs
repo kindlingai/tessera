@@ -2,12 +2,13 @@
 
 use crate::keys::{At, Keys};
 use std::cell::RefCell;
+use std::ops::Deref;
 use tessera_trace::DimName::*;
 use tessera_trace::hf::{FFN, HEAD_DIM, HEADS, HIDDEN, LAYERS, VOCAB};
 use tessera_trace::{
-    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, FEW, Graph, Linear,
-    Linears, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector, Weights,
-    mask_port,
+    Act, CalibTap, Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, FEW, Gated, Graph,
+    Linear, Linears, Model, Norm, Pairs, PathSeg, Port, Role, Shape, Tensor, TensorType, Vector,
+    Weights, mask_port,
 };
 
 /// A head's width outside its rotary part.
@@ -63,22 +64,7 @@ pub fn norm_gate(m: &Model, by: &NormGate, x: &Tensor, z: &Tensor, shape: Vec<Di
 /// exlr8 rotates in blocks of this many channels.
 pub const ROTATION: u32 = 128;
 
-/// A matrix between two rotations.
-pub struct Rotated {
-    pub w: Linear,
-    pub suh: Vector,
-    pub svh: Vector,
-}
-
-impl Weights for Rotated {
-    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
-        Self {
-            w: part(m, path, "w", shape),
-            suh: part(m, path, "suh", &shape[..1]),
-            svh: part(m, path, "svh", &shape[1..]),
-        }
-    }
-}
+pub use tessera_trace::{HyperWeights, Rotated};
 
 /// Concatenates `lead` axes with `tail`.
 pub fn cat<const N: usize>(lead: &[DimExpr], tail: [DimExpr; N]) -> Vec<DimExpr> {
@@ -113,13 +99,7 @@ pub fn declare_parts<T: Weights>(
     each_part(path, name, n, |p| T::declare(m, p, shape))
 }
 
-/// Field `name` under `path`, declared with `shape`.
-pub fn part<T: Weights>(m: &Model, path: &mut Vec<PathSeg>, name: &str, shape: &[DimExpr]) -> T {
-    path.push(PathSeg::Field(name.into()));
-    let value = T::declare(m, path, shape);
-    path.pop();
-    value
-}
+pub use tessera_trace::part;
 
 impl Dense for Rotated {
     fn apply(&self, x: &Tensor) -> Tensor {
@@ -478,26 +458,18 @@ pub fn rows<const N: usize>(rest: [DimExpr; N]) -> Vec<DimExpr> {
 }
 
 /// A SwiGLU MLP with gate, up, and down projections.
-pub struct Swiglu<D: Dense = Linear> {
-    pub gate: D,
-    pub up: D,
-    pub down: D,
+pub struct Swiglu<D: Dense = Linear>(pub Gated<D>);
+
+impl<D: Dense> Deref for Swiglu<D> {
+    type Target = Gated<D>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl<D: Dense> Weights for Swiglu<D> {
     fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
-        let [inp, inner]: [DimExpr; 2] = match shape {
-            [] => [Hidden.into(), Ffn.into()],
-            [inp, inner] => [inp.clone(), inner.clone()],
-            _ => panic!("{path:?}: Swiglu expects empty shape or [in, inner]"),
-        };
-        let wide = [inp.clone(), inner.clone()];
-        let narrow = [inner, inp];
-        Self {
-            gate: part(m, path, "gate", &wide),
-            up: part(m, path, "up", &wide),
-            down: part(m, path, "down", &narrow),
-        }
+        Self(Gated::declare(m, path, shape))
     }
 }
 
@@ -605,21 +577,25 @@ fn expert_dim(path: &[PathSeg], shape: &[DimExpr]) -> DimExpr {
 }
 
 /// Experts as plain matrices.
-pub struct PlainExperts {
-    pub gate: Linears,
-    pub up: Linears,
-    pub down: Linears,
+pub struct PlainExperts(pub Gated<Linears>);
+
+impl Deref for PlainExperts {
+    type Target = Gated<Linears>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Weights for PlainExperts {
     fn declare(m: &Model, p: &mut Vec<PathSeg>, s: &[DimExpr]) -> Self {
         let d = expert_dim(p, s);
         let wide = [Experts.into(), d.clone(), Ffn.into()];
-        Self {
-            gate: part(m, p, "gate", &wide),
-            up: part(m, p, "up", &wide),
-            down: part(m, p, "down", &[Experts.into(), Ffn.into(), d]),
-        }
+        Self(Gated::declare_parts(
+            m,
+            p,
+            &wide,
+            &[Experts.into(), Ffn.into(), d],
+        ))
     }
 }
 
@@ -841,23 +817,6 @@ impl Weights for Indexer {
             k_norm: part(m, p, "k_norm", std::slice::from_ref(&d)),
             k_bias: part(m, p, "k_bias", &[d]),
             weights: part(m, p, "weights", &[Hidden.into(), h]),
-        }
-    }
-}
-
-/// Shared hyper-connection projection parameterized by `[in_dim, out_dim, scale_dim]`.
-pub struct HyperWeights {
-    pub fn_w: Linear,
-    pub base: Vector,
-    pub scale: Vector,
-}
-
-impl Weights for HyperWeights {
-    fn declare(m: &Model, p: &mut Vec<PathSeg>, s: &[DimExpr]) -> Self {
-        Self {
-            fn_w: part(m, p, "fn_w", &[s[0].clone(), s[1].clone()]),
-            base: part(m, p, "base", &[s[1].clone()]),
-            scale: part(m, p, "scale", &[s[2].clone()]),
         }
     }
 }
