@@ -2,6 +2,7 @@
 
 mod balance;
 mod dwconv;
+mod group;
 mod lanes;
 mod picked;
 mod product;
@@ -14,6 +15,7 @@ mod tiled;
 mod turned;
 
 pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};
+pub use group::{MatmulSite, Projections, match_matmul, match_matmul_with};
 pub use product::{Product, Variant};
 pub use site::{
     BatchedSite, Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_f16, check_mm_base_with,

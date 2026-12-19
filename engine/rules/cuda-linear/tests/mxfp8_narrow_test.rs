@@ -2,13 +2,10 @@
 
 mod common;
 
-use common::{act_in, assert_close, gpu_out, rand_tensor};
+use common::{act_in, assert_close, gpu_out, pin_projs, proj_graph, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
-};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Weight, lower};
@@ -17,65 +14,6 @@ use tessera_rule_cases::testing::{
     names,
 };
 use tessera_testkit::Noise;
-use tessera_trace::{EntryKind, Linear, Model, Port, Role};
-
-fn proj_graph(ns: &[u64], k: u64, epi: u8) -> Graph {
-    let (m, ty) = (
-        Model::new(vec![Dim::bounded(Rows, 64)]),
-        TensorType::new(vec![DimExpr::from(Rows), k.into()], DType::F32),
-    );
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
-    let mk = |(i, &n): (usize, &u64)| {
-        let nm = if ns.len() == 1 {
-            "proj".into()
-        } else {
-            format!("proj_{i}")
-        };
-        let wt = TensorType::new(vec![n.into(), k.into()], DType::F32);
-        x.matmul(&Linear::of(m.weight(&[PathSeg::Field(nm)], wt)))
-    };
-    let outs: Vec<_> = ns.iter().enumerate().map(mk).collect();
-    let out = outs.into_iter().reduce(|a, b| a.concat(&b)).unwrap();
-    let mut g = m.finish([(Role::Logits, &out)]);
-    let st: &[Stage] = match epi {
-        1 => &[Stage::Scale(0.5), Stage::Act(Act::Silu)],
-        2 => &[
-            Stage::Scale(0.25),
-            Stage::Act(Act::Sigmoid),
-            Stage::Scale(2.0),
-        ],
-        3 => &[Stage::Scale(1.2), Stage::Act(Act::Silu)],
-        _ => &[],
-    };
-    for stage in st.iter().cloned() {
-        let prev = g.entries[0].outputs[0].node;
-        let (ty, id) = (
-            g.nodes[prev.0 as usize].ty.clone(),
-            NodeId(g.nodes.len() as u32),
-        );
-        g.nodes.push(Node {
-            op: Op::Row(Row(vec![stage])),
-            args: vec![prev],
-            ty,
-            numerics: None,
-        });
-        g.entries[0].outputs[0].node = id;
-    }
-    g
-}
-
-fn pin_projs(count: usize, act: &'static dyn Stored, mx8: &'static dyn Stored) -> Pins {
-    if count == 1 {
-        return Pins::all(act).pin("proj", mx8);
-    }
-    (0..count).fold(Pins::all(act), |p, i| p.pin(&format!("proj_{i}"), mx8))
-}
 
 type Plat = (&'static str, &'static str, usize, f64);
 
