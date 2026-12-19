@@ -5,6 +5,7 @@ mod attn_res;
 mod bounds_test;
 mod gate_down;
 mod gate_mm;
+mod gdp_gates;
 mod hc_mix;
 mod hc_post;
 mod hc_pre;
