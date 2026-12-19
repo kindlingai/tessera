@@ -2851,7 +2851,6 @@ dependencies = [
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",
- "tessera-profile",
  "tessera-run",
 ]
 
@@ -3980,7 +3979,6 @@ dependencies = [
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
- "tessera-profile",
  "tessera-run",
  "tessera-steps",
  "tessera-testkit",
