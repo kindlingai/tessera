@@ -33,8 +33,12 @@ impl Arg {
         Arg::Value(unsafe { std::slice::from_raw_parts(at, size_of::<T>()) }.to_vec())
     }
 
+    /// A `u32` count. Panics when `n` does not fit.
     pub fn count(n: usize) -> Arg {
-        Arg::value(&(n as u32))
+        let Ok(n) = u32::try_from(n) else {
+            panic!("kernel count {n} does not fit the u32 argument");
+        };
+        Arg::value(&n)
     }
 
     /// A count, plain when it is already known.
@@ -234,11 +238,10 @@ impl Launch {
 
     /// The same launch with every runtime size filled in.
     pub fn bound(self, size: &dyn Fn(DimName) -> Option<u32>) -> Option<Launch> {
-        let count = |e: &Extent| Some(e.value(size)? as u32);
         let mut args = Vec::with_capacity(self.args.len());
         for arg in self.args {
             args.push(match arg {
-                Arg::Size(e) => Arg::count(count(&e)? as usize),
+                Arg::Size(e) => Arg::count(e.value(size)?),
                 Arg::Buffer(slot, e) => Arg::at(slot, e.value(size)?),
                 fixed => fixed,
             });
