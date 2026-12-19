@@ -82,6 +82,25 @@ fn logit_post(r: &Row) -> bool {
             .all(|s| matches!(s, Stage::Scale(_) | Stage::Act(Act::Tanh)))
 }
 
+/// `logit_post` chain on `Matmul` feeding `TopK`.
+fn head_post(g: &Graph, id: usize) -> bool {
+    let topk = g.nodes.iter().any(|n| {
+        matches!(n.op, Op::Select(Select::TopK { .. }))
+            && n.args.first().is_some_and(|a| a.0 as usize == id)
+    });
+    if !topk {
+        return false;
+    }
+    let (mut cur, mut any) = (id, false);
+    while let Op::Row(r) = &g.nodes[cur].op
+        && logit_post(r)
+    {
+        any = true;
+        cur = g.nodes[cur].args[0].0 as usize;
+    }
+    any && g.nodes[cur].op == Op::Matmul
+}
+
 /// Scoped pins for graph node `id`, cached by label.
 pub(super) fn pins_for<'s, 'l>(
     id: usize,
@@ -103,13 +122,14 @@ pub(super) fn output_roles<'l>(
     base: &Pins,
     labels: Option<&'l [String]>,
     spotted: &mut HashMap<&'l str, Pins>,
-) -> (Vec<Option<Role>>, Vec<bool>) {
-    let (mut roles, mut clash) = (vec![None; g.nodes.len()], vec![false; g.nodes.len()]);
+) -> (Vec<Option<Role>>, Vec<bool>, Vec<bool>) {
+    let n = g.nodes.len();
+    let (mut roles, mut clash, mut post_f32) = (vec![None; n], vec![false; n], vec![false; n]);
     for o in &g.entries[entry].outputs {
         if matches!(o.role, Role::Calib(_)) {
             continue;
         }
-        let mut id = o.node.0 as usize;
+        let (mut id, mut in_post) = (o.node.0 as usize, false);
         loop {
             let p = pins_for(id, base, labels, spotted);
             if roles[id].is_some_and(|r| role_form(r, p).name() != role_form(o.role, p).name()) {
@@ -122,8 +142,14 @@ pub(super) fn output_roles<'l>(
                     let ap = pins_for(g.nodes[id].args[0].0 as usize, base, labels, spotted);
                     matches!(role_form(o.role, ap).name(), "f32" | "bf16")
                 }
-                Op::Row(r) if o.role == Role::Logits && role_form(o.role, p).name() == "f32" => {
-                    logit_post(r)
+                Op::Row(r)
+                    if o.role == Role::Logits
+                        && role_form(o.role, p).name() == "f32"
+                        && logit_post(r)
+                        && (in_post || head_post(g, id)) =>
+                {
+                    (in_post, post_f32[id]) = (true, true);
+                    true
                 }
                 _ => false,
             };
@@ -133,7 +159,7 @@ pub(super) fn output_roles<'l>(
             id = g.nodes[id].args[0].0 as usize;
         }
     }
-    (roles, clash)
+    (roles, clash, post_f32)
 }
 
 /// Copy-only row stage that preserves exact element values.
@@ -615,10 +641,7 @@ pub(super) fn lower_row(
         );
         let stage_args = [cur].into_iter().chain(op_t).collect();
         let is_last = Some(idx) == last_emit;
-        let logit_row = role == Some(Role::Logits)
-            && role_form(Role::Logits, pins).name() == "f32"
-            && logit_post(r);
-        let stage_role = (is_last || logit_row).then_some(role).flatten();
+        let stage_role = is_last.then_some(role).flatten();
         let masked = keep_from.is_some_and(|k| orig_idx >= k);
         let keep_f32 = masked || (is_last && role_clash);
         let moe_stage = in_moe
