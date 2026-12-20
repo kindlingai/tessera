@@ -372,6 +372,148 @@ struct RouteStreamSmem {
     u32 i[WARPS], nan[WARPS], pick[ROUTE_MAX_K];
 };
 
+#if defined(TESSERA_CUDA)
+TESSERA_FN u64 route_shfl_xor_u64(u64 val, int mask) {
+    u32 lo = __shfl_xor_sync(0xffffffffu, u32(val), mask);
+    u32 hi = __shfl_xor_sync(0xffffffffu, u32(val >> 32u), mask);
+    return (u64(hi) << 32u) | u64(lo);
+}
+
+TESSERA_FN u64 route_shfl_idx_u64(u64 val, u32 src) {
+    u32 lo = __shfl_sync(0xffffffffu, u32(val), src);
+    u32 hi = __shfl_sync(0xffffffffu, u32(val >> 32u), src);
+    return (u64(hi) << 32u) | u64(lo);
+}
+
+TESSERA_FN void route_bitonic_merge32_desc(u64& val, u32 lane) {
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        u64 o = route_shfl_xor_u64(val, stride);
+        val = ((lane & u32(stride)) == 0u) ? ((o > val) ? o : val) : ((o < val) ? o : val);
+    }
+}
+
+TESSERA_FN void route_bitonic_sort32_desc(u64& val, u32 lane) {
+#pragma unroll
+    for (u32 size = 2u; size <= 32u; size <<= 1u) {
+        bool asc = (lane & size) != 0u;
+#pragma unroll
+        for (u32 stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            u64 o = route_shfl_xor_u64(val, int(stride));
+            val = (((lane & stride) == 0u) ^ asc) ? ((o > val) ? o : val) : ((o < val) ? o : val);
+        }
+    }
+}
+
+TESSERA_FN void route_bitonic_sort16_asc(u64& val, u32 lane) {
+#pragma unroll
+    for (u32 size = 2u; size <= 16u; size <<= 1u) {
+        bool desc = ((lane & 15u) & size) != 0u;
+#pragma unroll
+        for (u32 stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            u64 o = route_shfl_xor_u64(val, int(stride));
+            val = (((lane & stride) == 0u) ^ desc) ? ((o < val) ? o : val) : ((o > val) ? o : val);
+        }
+    }
+}
+
+template <u32 WARPS, bool EXT_BF16>
+TESSERA_FN void route_bitonic_emit(
+    RouteBlockSmem<WARPS>& sm, const float* scores, float* out_gates, u32* out_ids,
+    float route_scale, u32 width, u32 k, u32 first, u32 whole, u32 route_mode, u32 write_ids,
+    u32 scores_bf16, u32 out_bf16, u32 unit_bf16, u64 base, u64 out_base, u32 lane) {
+    if (route_mode == 3u && route_warp_any((lane < WARPS) && (sm.nan[lane] != 0u)))
+        return route_emit_poison(out_gates, out_ids, out_base, lane, k, whole, write_ids, EXT_BF16 ? out_bf16 : 0u);
+    u64 my_k = (lane < k) ? sm.k[lane][0] : 0ull;
+    bool my_valid = (my_k != 0ull);
+    u32 bi = my_valid ? (0xffffffffu - u32(my_k)) : 0xffffffffu;
+    if (lane < k && write_ids != 0u) out_ids[out_base + lane] = (bi < width) ? (first + bi) : whole;
+    if (route_mode == 0u) return;
+    float my_sc = (my_valid && bi < width)
+        ? (EXT_BF16 ? route_score_at(scores, base + bi, scores_bf16) : scores[base + bi])
+        : 0.0f;
+    if (route_mode == 1u) {
+        float ordered_sum = 0.0f;
+        for (u32 p = 0u; p < k; p++) ordered_sum += route_lane(my_valid ? my_sc : 0.0f, p);
+        if (lane < k)
+            route_store_norm_gate(
+                out_gates, out_base + lane, my_valid ? my_sc : 0.0f, ordered_sum, route_scale,
+                EXT_BF16 ? unit_bf16 : 0u, EXT_BF16 ? out_bf16 : 0u);
+        return;
+    }
+    float max_sc = (lane < k && (my_valid || route_mode == 2u)) ? my_sc : route_neg_inf();
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        float o = __shfl_xor_sync(0xffffffffu, max_sc, mask);
+        if (o > max_sc) max_sc = o;
+    }
+    route_store_wave_gates(
+        out_gates, out_base, lane, k, my_sc, my_valid, max_sc, route_scale, route_mode,
+        EXT_BF16 ? unit_bf16 : 0u, EXT_BF16 ? out_bf16 : 0u);
+}
+
+// Warp-bitonic top-16 selection and tree merge for k in 6..=16.
+template <u32 WARPS, bool EXT_BF16>
+TESSERA_FN void route_block_topk_bitonic(
+    RouteBlockSmem<WARPS>& sm, const float* scores, const u8* bias, float* out_gates, u32* out_ids,
+    float route_scale, u32 width, u32 k, u32 first, u32 whole, u32 has_bias,
+    u32 bias_bf16, u32 route_mode, u32 write_ids, u32 scores_bf16, u32 out_bf16,
+    u32 add_bf16, u32 unit_bf16, u32 row) {
+    constexpr u32 THREADS = WARPS * 32u;
+    constexpr u32 POW2 = (WARPS <= 1u) ? 1u : (WARPS <= 2u) ? 2u : (WARPS <= 4u) ? 4u : (WARPS <= 8u) ? 8u : (WARPS <= 16u) ? 16u : 32u;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    float neg_inf = route_neg_inf();
+    u64 base = u64(row) * width, rk[4];
+    bool lane_bad = false;
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 idx = tid + j * THREADS;
+        if (idx < width) {
+            float sc = EXT_BF16 ? route_score_at(scores, base + idx, scores_bf16) : scores[base + idx];
+            if (!(sc < route_pos_inf())) lane_bad = true;
+            float v = (has_bias != 0u)
+                ? (EXT_BF16 ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : (sc + route_bias_at(bias, idx, bias_bf16)))
+                : sc;
+            rk[j] = route_pack_key(v, idx, neg_inf);
+        } else rk[j] = 0ull;
+    }
+    if (lane == 0u) sm.nan[warp] = route_warp_any(lane_bad) ? 1u : 0u;
+#define ROUTE_SWAP_K(a, b) if (rk[b] > rk[a]) { u64 tk = rk[a]; rk[a] = rk[b]; rk[b] = tk; }
+    ROUTE_SWAP_K(0, 1); ROUTE_SWAP_K(2, 3); ROUTE_SWAP_K(0, 2); ROUTE_SWAP_K(1, 3); ROUTE_SWAP_K(1, 2);
+#undef ROUTE_SWAP_K
+    u64 top = rk[0];
+    route_bitonic_sort32_desc(top, lane);
+    u32 src = (top != 0ull) ? ((0xffffffffu - u32(top)) & 31u) : 32u;
+    u32 partner = __shfl_sync(0xffffffffu, src, 31u - lane);
+#pragma unroll
+    for (u32 j = 1u; j < 4u; j++) {
+        if (width > j * THREADS) {
+            u64 cand = route_shfl_idx_u64(rk[j], partner & 31u);
+            if (partner >= 32u) cand = 0ull;
+            route_bitonic_sort16_asc(cand, lane);
+            u64 val = (lane < 16u) ? top : cand;
+            route_bitonic_merge32_desc(val, lane);
+            top = val;
+        }
+    }
+    if (lane < 16u) sm.k[lane][warp] = top;
+    prim::block_sync();
+#pragma unroll
+    for (u32 step = POW2 >> 1u; step > 0u; step >>= 1u) {
+        if (warp < step && (warp + step) < WARPS) {
+            u64 a = (lane < 16u) ? sm.k[lane][warp] : sm.k[31u - lane][warp + step];
+            route_bitonic_merge32_desc(a, lane);
+            if (lane < 16u) sm.k[lane][warp] = a;
+        }
+        prim::block_sync();
+    }
+    if (warp == 0u)
+        route_bitonic_emit<WARPS, EXT_BF16>(
+            sm, scores, out_gates, out_ids, route_scale, width, k, first, whole, route_mode,
+            write_ids, scores_bf16, out_bf16, unit_bf16, base, u64(row) * k, lane);
+}
+#endif
+
 // Register-resident multi-warp single-row top-k for width <= WARPS * 128.
 template <u32 WARPS, bool EXT_BF16>
 TESSERA_FN void route_block_topk(
@@ -379,6 +521,16 @@ TESSERA_FN void route_block_topk(
     float route_scale, u32 width, u32 k, u32 first, u32 whole, u32 has_bias,
     u32 bias_bf16, u32 route_mode, u32 write_ids, u32 scores_bf16, u32 out_bf16,
     u32 add_bf16, u32 unit_bf16, u32 row) {
+#if defined(TESSERA_CUDA)
+    if constexpr (WARPS > 4u) {
+        if (k >= 6u && k <= 16u) {
+            route_block_topk_bitonic<WARPS, EXT_BF16>(
+                sm, scores, bias, out_gates, out_ids, route_scale, width, k, first, whole, has_bias,
+                bias_bf16, route_mode, write_ids, scores_bf16, out_bf16, add_bf16, unit_bf16, row);
+            return;
+        }
+    }
+#endif
     constexpr u32 THREADS = WARPS * 32u;
     constexpr int MERGE_MASK = (WARPS <= 1u) ? 0 : (WARPS <= 2u) ? 1 : (WARPS <= 4u) ? 2 : (WARPS <= 8u) ? 4 : (WARPS <= 16u) ? 8 : 16;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
