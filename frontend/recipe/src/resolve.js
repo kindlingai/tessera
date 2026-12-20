@@ -359,17 +359,13 @@ function contextFor(pool, slots, nativeMax) {
   return cap > 0 ? Math.min(nativeMax, Math.floor(cap / slots)) : 0;
 }
 
-function bestSlot(pool, slotList, nativeMax) {
-  let slots = slotList[0] ?? 1;
-  let context = 0;
+function bestContext(pool, slotList, nativeMax) {
+  let best = 0;
   for (const s of slotList) {
     const c = contextFor(pool, s, nativeMax);
-    if (c > context) {
-      context = c;
-      slots = s;
-    }
+    if (c > best) best = c;
   }
-  return { slots, context };
+  return best;
 }
 
 function makePoint(slots, pool, dtype, nativeMax, lossy) {
@@ -695,17 +691,21 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     selection.set(comp.name, comp.required ? comp.ladder[comp.ladder.length - 1] : null);
   }
   const smallest = totalsFor(selection);
-  const baseCtx = bestSlot(poolFor(smallest.budget, kv, lowestAllowedKv), checkSlots, nativeMax).context;
-  const askedCtx = askedKv ? bestSlot(poolFor(smallest.budget, kv, askedKv), checkSlots, nativeMax).context : 0;
+  const baseCtx = bestContext(poolFor(smallest.budget, kv, lowestAllowedKv), checkSlots, nativeMax);
+  const askedCtx = askedKv ? bestContext(poolFor(smallest.budget, kv, askedKv), checkSlots, nativeMax) : 0;
   const smallestCtx = Math.max(baseCtx, askedCtx);
   if (!smallest.hostOk || !(smallestCtx > 0) || smallestCtx < floor) return null;
 
   // Step 4: bar and promotion targets.
   const bar = smallestCtx >= target ? Math.max(target, floor) : floor;
   const promoKv = askedKv ?? lowestAllowedKv;
-  const promoSlots =
-    askedSlots ?? bestSlot(poolFor(smallest.budget, kv, promoKv), slotCandidates, nativeMax).slots;
-  const smallestPromoCtx = contextFor(poolFor(smallest.budget, kv, promoKv), promoSlots, nativeMax);
+  const promoCtxFor = (budget) => {
+    const p = poolFor(budget, kv, promoKv);
+    return askedSlots !== null
+      ? contextFor(p, askedSlots, nativeMax)
+      : bestContext(p, slotCandidates, nativeMax);
+  };
+  const smallestPromoCtx = promoCtxFor(smallest.budget);
   const promoBar = smallestPromoCtx >= bar ? bar : floor;
 
   // Step 5: lock explicit ask.components, then promote remaining.
@@ -730,7 +730,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     const prev = selection.get(comp.name);
     selection.set(comp.name, rung);
     const t = totalsFor(selection);
-    if (t.hostOk && contextFor(poolFor(t.budget, kv, promoKv), promoSlots, nativeMax) >= floor) {
+    if (t.hostOk && promoCtxFor(t.budget) >= floor) {
       locked.add(comp.name);
     } else {
       selection.set(comp.name, prev);
@@ -746,7 +746,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
       if (rung === current) break;
       selection.set(comp.name, rung);
       const t = totalsFor(selection);
-      if (t.hostOk && contextFor(poolFor(t.budget, kv, promoKv), promoSlots, nativeMax) >= promoBar) {
+      if (t.hostOk && promoCtxFor(t.budget) >= promoBar) {
         chosen = rung;
         break;
       }

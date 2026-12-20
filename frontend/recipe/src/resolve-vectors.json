@@ -334,6 +334,58 @@
         }
       ]
     },
+    "demo-small-ctx-100-comp": {
+      "schema": "2.0.0",
+      "kind": "model",
+      "model": {
+        "id": "demo-small-ctx-100-comp",
+        "title": "Small Ctx 100 Comp",
+        "owner": 1,
+        "workload": "llm",
+        "default_model_name": "demo-small-ctx-100-comp",
+        "native_max_model_len": 100,
+        "min_context": 64,
+        "target_context": 100,
+        "max_slots": 2
+      },
+      "kv": {
+        "ladder": [
+          "fp8"
+        ],
+        "bytes_per_token": {
+          "fp8": 1048576
+        }
+      },
+      "components": [
+        {
+          "name": "spec",
+          "ladder": [
+            {
+              "name": "mtp",
+              "serve": {
+                "mtp": 2
+              },
+              "size": {
+                "device_bytes": 134217728
+              }
+            }
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "name": "k4",
+          "label": "K4",
+          "default": true,
+          "weights": {
+            "hf": "acme/small-100@1111111111111111111111111111111111111111"
+          },
+          "size": {
+            "device_bytes": 1946157056
+          }
+        }
+      ]
+    },
     "demo-small-ctx-32": {
       "schema": "2.0.0",
       "kind": "model",
@@ -3337,6 +3389,75 @@
               "slots": 2,
               "kv_cache_tokens": 192,
               "max_model_len": 100
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "page-rounded-component-recomputes-slot",
+      "model_ref": "demo-small-ctx-100-comp",
+      "overlay_refs": [],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 2147483648,
+        "host_memory_bytes": 34359738368,
+        "room_bytes": 2147483648,
+        "reserve_bytes": 0,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "components": {
+          "spec": "mtp"
+        }
+      },
+      "expect": {
+        "ram_step": 8,
+        "class": "cuda.sm_120.8g.1x",
+        "reserve_bytes": 0,
+        "host_room_bytes": 32641751450,
+        "options": [
+          {
+            "variant": "k4",
+            "role": null,
+            "below_target": true,
+            "label": "K4"
+          }
+        ],
+        "all_options": [
+          {
+            "variant": "k4",
+            "role": null
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": null,
+          "below_target": true,
+          "kv_dtype": "fp8",
+          "slots": 1,
+          "kv_cache_tokens": 64,
+          "max_model_len": 64,
+          "need_bytes": 2147483648,
+          "host_bytes": 0,
+          "headroom_bytes": 0,
+          "components": {
+            "spec": "mtp"
+          },
+          "recipe": {
+            "name": "demo-small-ctx-100-comp",
+            "weights": {
+              "hf": "acme/small-100@1111111111111111111111111111111111111111"
+            },
+            "serve": {
+              "mtp": 2,
+              "kv_dtype": "fp8",
+              "slots": 1,
+              "kv_cache_tokens": 64,
+              "max_model_len": 64
             }
           }
         }
