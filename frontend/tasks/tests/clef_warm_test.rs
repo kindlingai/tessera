@@ -2,7 +2,8 @@
 
 use serde_json::{Map, Value, json};
 use std::path::Path;
-use tessera_bundle::{Overrides, family::clef_head::open as open_head, names::repo};
+use tessera_bundle::family::clef_head::{ClefLimits, open as open_head, warm_backbone_shapes};
+use tessera_bundle::{Overrides, names::repo};
 use tessera_engine::clef_head::{Config as HeadCfg, program as head_program};
 use tessera_engine::keys::{Keys, Offered};
 use tessera_engine::qwen4_exp::{Config as BbCfg, DenseMlp, hidden_stepper};
@@ -25,15 +26,11 @@ fn write_st(path: &Path, g: &Graph, extra: &[(&str, Vec<usize>)], map: impl Fn(&
         hdr.insert(name, v);
         off += len;
     };
-    for (n, s) in extra {
-        add((*n).into(), s.clone());
-    }
+    extra.iter().for_each(|(n, s)| add((*n).into(), s.clone()));
     for w in &g.weights {
         let d = |e: &tessera_engine::DimExpr| e.value(&g.dims, &|_| None).unwrap() as usize;
-        add(
-            map(&PathSeg::dotted(&w.path)),
-            w.ty.shape.0.iter().map(d).collect(),
-        );
+        let s = w.ty.shape.0.iter().map(d).collect();
+        add(map(&PathSeg::dotted(&w.path)), s);
     }
     let meta = serde_json::to_vec(&Value::Object(hdr)).unwrap();
     let mut out = [meta.len().to_le_bytes().as_slice(), &meta].concat();
@@ -45,11 +42,10 @@ fn write_clef(dir: &Path, bounds: [u64; 3]) {
     let bo = [Offered::parse("config.json", BB_CFG).unwrap()];
     let bg = hidden_stepper::<DenseMlp>(&BbCfg::read(&mut Keys::new(&bo), 1, bounds[0]));
     let bb_map = |p: &str| {
-        let mut s = p.to_owned();
-        for pair in BB_MAP.split_whitespace() {
-            let (a, b) = pair.split_once('=').unwrap();
-            s = s.replace(a, b);
-        }
+        let s = BB_MAP.split_whitespace().fold(p.to_owned(), |s, kv| {
+            let (a, b) = kv.split_once('=').unwrap();
+            s.replace(a, b)
+        });
         format!("model.{s}.weight")
     };
     let lm = [("lm_head.weight", vec![32, 32])];
@@ -69,62 +65,63 @@ fn write_clef(dir: &Path, bounds: [u64; 3]) {
     write_st(&dir.join("joint_head.safetensors"), &hg, &[], h_map);
 }
 
-fn rec(pins: Pins) -> Recipe {
-    Recipe {
-        pins,
-        ..Default::default()
-    }
-}
-
 #[test]
 fn clef_warm_budget() {
     let dir = tessera_testkit::Scratch::new("clef-warm-budget");
     let bounds = [64u64, 8, 16];
     write_clef(&dir, bounds);
+    let rec = |pins: Pins| Recipe {
+        pins,
+        ..Default::default()
+    };
     let set = |memory| Settings {
         backend: Pick::Cpu,
         memory,
         ..Default::default()
     };
     let head = open_head(&dir, bounds, &Overrides::default()).unwrap();
-    let hrec = rec(head.pins);
-    let (hi, hw) = {
-        let g = sizer::sizing();
-        let mut m = Model::open(head.graph.clone(), &hrec, &set(Memory::Device)).unwrap();
-        let hi = g.sized();
-        m.warm_bounds().unwrap();
-        (hi, g.sized())
-    };
+    let (hrec, g) = (rec(head.pins), sizer::sizing());
+    let mut m = Model::open(head.graph.clone(), &hrec, &set(Memory::Device)).unwrap();
+    let (hi, _) = (g.sized(), m.warm_bounds().unwrap());
+    let hw = g.sized();
+    drop((m, g));
     let hmid = Memory::Bytes(hi.weights + hi.scratch + (hw.scratch - hi.scratch) / 2);
     let mut m = Model::open(head.graph, &hrec, &set(hmid)).unwrap();
     assert!(hw.scratch > hi.scratch && m.warm_bounds().is_err());
     let pipe = |r, s, c, b| json!({"rows": r, "fields": 8, "options": 16, "slots": s, "chunk_rows": c, "batch_rows": b});
-    let open = |p: Value, mem| {
-        let cfg = Overrides::new(Map::from_iter([("pipeline".into(), p)]));
-        let load = ClefLoad {
+    let cfg = |p| Overrides::new(Map::from_iter([("pipeline".into(), p)]));
+    let open = |p, mem| {
+        let l = ClefLoad {
             manifest: None,
             weight_dtype: None,
             slots: None,
             batch_rows: None,
             recipe: Box::new(rec),
         };
-        ClefWorker::open(dir.to_path_buf(), set(mem), cfg, load, Progress::default())
+        ClefWorker::open(dir.to_path_buf(), set(mem), cfg(p), l, Progress::default())
     };
-    let sized = |p: Value| {
+    let sized = |p| {
         let g = sizer::sizing();
         let _w = open(p, Memory::Device).unwrap();
         g.sized()
     };
     let (warmed, tiny) = (sized(pipe(64, 2, 32, 64)), sized(pipe(64, 2, 1, 1)));
     assert!(warmed.scratch > tiny.scratch && warmed.scratch > hw.scratch);
-    let bb_tot = (warmed.weights - hw.weights) + warmed.kept + (warmed.scratch - hw.scratch);
-    let hd_tot = hw.weights + hw.scratch;
-    let (peak, combined) = (bb_tot.max(hd_tot), bb_tot + hd_tot);
+    let bb = (warmed.weights - hw.weights) + warmed.kept + (warmed.scratch - hw.scratch);
+    let (hd, combined) = (hw.weights + hw.scratch, bb + hw.weights + hw.scratch);
+    let peak = bb.max(hd);
     let mid = Memory::Bytes(peak + (combined - peak) / 2);
     let err = open(pipe(64, 2, 32, 64), mid).err().unwrap().to_string();
     assert!(peak < combined && err.contains("TESSERA_MEMORY"), "{err}");
     let (s_hi, s_eq) = (sized(pipe(64, 2, 16, 64)), sized(pipe(64, 2, 16, 32)));
     assert!(s_hi == s_eq && s_hi.scratch < warmed.scratch);
-    let ok = open(pipe(50, 1, 32, 50), Memory::Device).is_ok();
-    assert!(ok && open(pipe(64, 2, 32, 64), Memory::Bytes(combined)).is_ok());
+    let sh = |r, s, c, b| {
+        let l = ClefLimits::read(&cfg(pipe(r, s, c, b)), None, None).unwrap();
+        warm_backbone_shapes(r, l)
+    };
+    assert_eq!(sh(260, 1, 256, 260), [(256, 255, 1), (4, 259, 1)]);
+    let r3 = [(257, 256, 1), (1, 257, 1), (258, 255, 3), (258, 256, 2)];
+    assert_eq!(sh(258, 3, 257, 258), r3);
+    assert!(sized(pipe(260, 1, 256, 260)).scratch < sized(pipe(512, 1, 256, 512)).scratch);
+    assert!(open(pipe(64, 2, 32, 64), Memory::Bytes(combined)).is_ok());
 }

@@ -705,27 +705,30 @@ enum RowSlice {
     Host(Tensor),
 }
 
-/// Warms reachable worst-case solo and ragged backbone plans.
-fn warm_backbone(backbone: &mut StepRunner, max_rows: usize, l: ClefLimits) -> Result<u64> {
-    let mut peak = backbone.resident_bytes();
-    let mut warm = |rows, pos, segs| -> Result<()> {
-        backbone.warm_step_at(0, rows, pos, segs, Wants::ALL)?;
-        peak = peak.max(backbone.resident_bytes());
-        Ok(())
-    };
+/// Reachable worst-case `(rows, furthest_pos, segments)` backbone warm shapes.
+pub fn warm_backbone_shapes(max_rows: usize, l: ClefLimits) -> Vec<(usize, usize, usize)> {
     let (max_rows, chunk) = (max_rows.max(1), l.chunk_rows.max(1));
-    let (full_end, tail) = ((max_rows / chunk) * chunk, max_rows % chunk);
-    if full_end > 0 {
-        warm(chunk, full_end - 1, 1)?;
-    }
-    if tail > 0 {
-        warm(tail, max_rows - 1, 1)?;
-    }
+    let (full_end, tail, mut out) = ((max_rows / chunk) * chunk, max_rows % chunk, Vec::new());
+    out.extend((full_end > 0).then(|| (chunk, full_end - 1, 1)));
+    out.extend((tail > 0).then(|| (tail, max_rows - 1, 1)));
     let cap = chunk.min(max_rows);
     let ragged = l.batch_rows.min(max_rows).min(l.slots.saturating_mul(cap));
     if l.slots > 1 && ragged >= 2 {
-        let pos = cap.min(ragged - 1).saturating_sub(1);
-        warm(ragged, pos, l.slots.min(ragged))?;
+        let segs = l.slots.min(ragged);
+        let at_segs = cap.min(ragged + 1 - segs).saturating_sub(1);
+        out.push((ragged, at_segs, segs));
+        let at_two = cap.min(ragged - 1).saturating_sub(1);
+        out.extend((segs > 2 && at_two > at_segs).then_some((ragged, at_two, 2)));
+    }
+    out
+}
+
+/// Warms reachable worst-case solo and ragged backbone plans.
+fn warm_backbone(backbone: &mut StepRunner, max_rows: usize, l: ClefLimits) -> Result<u64> {
+    let mut peak = backbone.resident_bytes();
+    for (rows, pos, segs) in warm_backbone_shapes(max_rows, l) {
+        backbone.warm_step_at(0, rows, pos, segs, Wants::ALL)?;
+        peak = peak.max(backbone.resident_bytes());
     }
     Ok(peak)
 }
@@ -774,14 +777,14 @@ impl ClefRunner {
             Some(total) => e.with_used_budget(used, total),
             None => e,
         };
-        let head_rec = Recipe {
+        let hrec = Recipe {
             pins: head.pins,
             require_favored: false,
             ..bb_rec
         };
-        let (hg, hw) = (head.graph, head.weights);
         let mut head =
-            Model::open_loaded(hg, &head_rec, &head_settings, &hw, progress).map_err(remap)?;
+            Model::open_loaded(head.graph, &hrec, &head_settings, &head.weights, progress)
+                .map_err(remap)?;
         let warming = progress.step("warm head", Unit::Items, None);
         head.warm_bounds().map_err(remap)?;
         warming.finish();
