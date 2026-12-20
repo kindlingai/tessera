@@ -1,7 +1,7 @@
 use super::draft::{
     auto_batch_adaptive as ab, auto_dflash_adaptive as ad, auto_sparse_adaptive as asp,
 };
-use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering};
+use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering, warm_bucket};
 use super::tune::reopen;
 use super::{Pick, pick};
 use crate::ranks::Ranks;
@@ -13,7 +13,7 @@ use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
 use tessera_engine::testing::{float_weights, host_settings};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
-use tessera_engine::{Norm, Settings, Site, mla};
+use tessera_engine::{Error, Memory, Norm, Settings, Site, mla};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 
@@ -328,5 +328,38 @@ fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
         ranks,
         kv_stores,
         ..Options::default()
+    }
+}
+#[test]
+fn warm_oom_policy() {
+    let g = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
+    let (r, at) = (Recipe::default(), |memory| Settings {
+        memory,
+        ..host_settings()
+    });
+    let open = |m| Engine::open(g.clone(), 128, &r, &at(m));
+    let oom = || open(Memory::Bytes(1)).err().unwrap();
+    let wb = |c, m, k, e| warm_bucket((c, false, m), ("decode", k, 1), Err(e));
+    let d1 = wb(false, true, 1, oom()).unwrap_err();
+    let off = wb(true, false, 8, Error::Stateful).unwrap_err();
+    assert!(d1.contains("startup") && off.contains("offline"));
+    assert!(wb(false, false, 8, oom()).is_ok() && wb(false, true, 1, Error::Stateful).is_ok());
+    let cap = Memory::Bytes(open(Memory::Off).unwrap().bytes());
+    let mut o = ranked(Ranks::default(), Vec::new());
+    o.max_batch_rows = Some(128);
+    let e = check_lowering(&o, &mut open(cap).unwrap(), None).unwrap_err();
+    assert!(e.contains("startup") && e.contains("phase=prefill, rows=128"));
+    o.max_batch_rows = Some(4);
+    check_lowering(&o, &mut open(cap).unwrap(), Some(32)).unwrap();
+    let ([lead, other], g1) = (pair(), g.clone());
+    let run = move |ranks, m, g| {
+        let (s, mut o, r) = (at(m), ranked(ranks, Vec::new()), Recipe::default());
+        o.max_batch_rows = Some(128);
+        let l = o.ranks.rejoin(&s, &r).unwrap();
+        check_lowering(&o, &mut o.ranks.open(l, g, 128, (&r, &s)).unwrap(), None)
+    };
+    let t = std::thread::spawn(move || run(other, cap, g1));
+    for res in [run(lead, Memory::Off, g), t.join().unwrap()] {
+        assert!(res.unwrap_err().contains("rank 1: startup"));
     }
 }

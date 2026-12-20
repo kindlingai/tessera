@@ -250,27 +250,26 @@ fn warm_rows_with(slots: usize, extra: Option<usize>, f: impl Fn(usize) -> usize
     rows
 }
 
-/// Propagates warm errors during offline checks, else warns.
-fn warm_bucket(
-    (checking, show): (bool, bool),
+/// Fails offline checks and mandatory OOM buckets, else warns.
+pub(super) fn warm_bucket(
+    (checking, show, mandatory): (bool, bool, bool),
     (phase, rows, context): (&str, usize, usize),
     res: Result<(), tessera_engine::Error>,
 ) -> Result<(), String> {
-    let Err(e) = res else {
-        return Ok(());
-    };
-    if checking {
-        return Err(format!(
-            "offline warm failed (phase={phase}, rows={rows}, context={context}): {e}"
-        ));
-    }
-    if show {
-        match phase {
-            "prefill" => eprintln!("warning: prefill warm failed: {e}"),
-            _ => eprintln!("warning: decode warm ({rows}) failed: {e}"),
+    let (tag, e) = match res {
+        Ok(()) => return Ok(()),
+        Err(e) if checking => ("offline", e),
+        Err(e) if mandatory && e.is_oom() => ("startup", e),
+        Err(e) => {
+            if show {
+                eprintln!("warning: {phase} warm ({rows}) failed: {e}");
+            }
+            return Ok(());
         }
-    }
-    Ok(())
+    };
+    Err(format!(
+        "{tag} warm failed (phase={phase}, rows={rows}, context={context}): {e}"
+    ))
 }
 
 /// Waits for every rank to finish loading, if ranked.
@@ -361,16 +360,12 @@ pub(crate) fn spec_warm_rows(
 /// Speculative decode warm cap accounting for `spec.suffix_max`.
 pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
     let knob = engine.knob_reader();
-    let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
-        knob("spec", "suffix_max").unwrap_or(15)
-    } else {
-        0
-    };
-    let suffix_cap = engine
+    let suf = usize::from(knob("spec", "suffix_min").unwrap_or(4) > 0)
+        * knob("spec", "suffix_max").unwrap_or(15);
+    let cap = engine
         .chunk(o.max_batch_rows)
-        .min(engine.context())
-        .min(256);
-    spec_warm_rows(o.slots, draft_k, own, suf_max, suffix_cap)
+        .min(engine.context().min(256));
+    spec_warm_rows(o.slots, draft_k, own, suf, cap)
 }
 
 /// Reports lowering on rank 0 and warms plans.
@@ -446,12 +441,18 @@ pub(super) fn check_lowering(
         _ => {}
     }
     for (kind, rows, prefill, context) in buckets {
-        let label = format!("warm {kind} {rows}");
-        phase(&inner, label, |at| {
+        let req = (prefill && rows == chunk) || (!prefill && rows == 1);
+        let r = phase(&inner, format!("warm {kind} {rows}"), |at| {
             engine.building(at.clone());
-            let res = engine.warm_at(rows, prefill, context);
-            warm_bucket((checking, show), (kind, rows, context), res)
-        })?;
+            let w = engine.warm_at(rows, prefill, context);
+            warm_bucket((checking, show, req), (kind, rows, context), w)
+        });
+        if (checking || req)
+            && let Err(e) = agree_verdict(engine, &r)
+        {
+            engine.building(o.progress.root());
+            return Err(e);
+        }
         warming.advance(1);
     }
     warming.finish();
