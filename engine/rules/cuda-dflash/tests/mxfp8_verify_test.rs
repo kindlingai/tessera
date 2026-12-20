@@ -79,15 +79,18 @@ fn verify_wins() {
         Source::Fixed { entry, text, .. } => (entry, text[Backend::Cuda]),
         _ => panic!("fixed"),
     };
-    let sh = [(3584, 7168, 0, 1), (7168, 576, 0, 0)];
+    let sh = [(3584u64, 7168u64, 0, 1), (7168, 576, 0, 0)];
     let sk = [(1535, 7168, 1, 1), (1536, 6144, 1, 1)];
+    let p256 = [(3072, 1280, 0, 0), (512, 256, 0, 0), (256, 2304, 1, 0)];
     for wf in ["mxfp8", "mxfp8p"] {
+        let align = named(wf).unwrap().align() as u64;
         let ew = ["m16", "m16_sk", "m8", "m8_sk"].map(|s| format!("cuda_{wf}_verify_{s}"));
         for (arch, u, bw) in [("sm_121a", 48, 273e9), ("sm_120a", 170, 1792e9)] {
             for b in [true, false] {
                 let d = dev_f(arch, u, bw, true, b, Compute::Bf16, wf);
-                for (n, k, sk, k5) in [sh, sk].concat() {
-                    if wf == "mxfp8p" && k5 == 0 {
+                let extra = if wf == "mxfp8p" && b { &p256[..] } else { &[] };
+                for &(n, k, sk, k5) in sh.iter().chain(&sk).chain(extra) {
+                    if wf == "mxfp8p" && !k.is_multiple_of(align.max(256)) {
                         continue;
                     }
                     for m in [5, 7, 8, 12, 16] {
@@ -99,6 +102,7 @@ fn verify_wins() {
                                 && t.contains("MV_PLAIN 1")
                                 && t.contains("MV_K512 1") == (k5 == 1)
                                 && t.contains("MV_PLANAR 1") == ok
+                                && (!ok || !t.contains("MV_SHORT_K 1"))
                                 && t.contains("MV_EARLY 1")
                         );
                     }
@@ -186,6 +190,10 @@ fn verify_parity() {
         (6, 7168, 576, 0, 0),
         (16, 1535, 7168, 2, 0),
         (5, 128, 6144, 0, 0),
+        (6, 1535, 1280, 0, 0),
+        (16, 1536, 1280, 2, 0),
+        (5, 128, 256, 0, 0),
+        (7, 256, 2304, 0, 0),
         (6, 5120, 576, 2, 1),
         (12, 5120, 576, 0, 1),
         (6, 65, 576, 0, 1),
@@ -193,6 +201,7 @@ fn verify_parity() {
     ];
     for wf in ["mxfp8", "mxfp8p"] {
         let (mx8, pfx) = (named(wf).unwrap(), format!("cuda_{wf}_"));
+        let align = (mx8.align() as u64).max(256);
         let p = Pins::default().pin("w", mx8).activations(BF16_FORM);
         let dev = d0
             .clone()
@@ -200,7 +209,7 @@ fn verify_parity() {
             .with_compute(Compute::Bf16);
         for (m, n, k, e, sk) in cases
             .into_iter()
-            .filter(|c| wf == "mxfp8" || c.2 % 512 == 0)
+            .filter(|c| wf == "mxfp8" || (c.2 % align == 0 && c.4 == 0))
         {
             let mut t = |r: u64, c: u64, f: &dyn Load| {
                 let v: Vec<f32> = (0..(r * c) as usize).map(|_| rng.draw() * 0.5).collect();
@@ -220,7 +229,7 @@ fn verify_parity() {
                 _ => &[None],
             };
             for &ev in evs {
-                let mut d = if sk == 1 {
+                let mut d = if sk == 1 || (wf == "mxfp8" && k % 512 == 256) {
                     dev.clone().favoring(rule)
                 } else {
                     dev.clone()
@@ -308,13 +317,15 @@ fn swiglu_verify_parity() {
         (16u64, 512u64, 2048u64, true, false, 0.0f32),
         (8, 512, 2048, false, true, 0.0),
         (5, 64, 576, true, true, 0.0),
+        (6, 512, 1280, true, false, 0.0),
         (7, 576, 5120, true, false, 10.0),
         (6, 576, 5120, true, true, 1.5),
     ];
     for wf in ["mxfp8", "mxfp8p"] {
         let (mx8, pfx) = (named(wf).unwrap(), format!("cuda_{wf}_"));
+        let align = (mx8.align() as u64).max(256);
         for (m, n, k, bf16_io, swap, lim) in cases {
-            if wf == "mxfp8p" && !k.is_multiple_of(512) {
+            if wf == "mxfp8p" && !k.is_multiple_of(align) {
                 continue;
             }
             let mk_g = |dt| {
@@ -374,12 +385,17 @@ fn hc_down_inject_parity() {
     let (mut rng, rule) = (Noise(0x4843_5638), "cuda_hc_down_inject_mxfp8_verify");
     for wf in ["mxfp8", "mxfp8p"] {
         let (mx8, pfx) = (named(wf).unwrap(), format!("cuda_hc_down_inject_{wf}_"));
+        let align = (mx8.align() as u64).max(256);
         for (m, if1, bf16_io, hidden, rank, inject) in [
             (8u64, false, false, 128u64, 64u64, 4u64),
             (16, true, false, 512, 64, 4),
             (16, false, true, 512, 256, 4),
+            (6, false, true, 320, 64, 4),
             (5, false, true, 128, 32, 4),
         ] {
+            if wf == "mxfp8p" && !(4 * hidden).is_multiple_of(align) {
+                continue;
+            }
             let mk_g = |b| named_down_inject([hidden, rank, inject], if1, b, 16);
             let (g, ref_g) = (mk_g(bf16_io), mk_g(false));
             let act = if bf16_io { BF16_FORM } else { F32_FORM };

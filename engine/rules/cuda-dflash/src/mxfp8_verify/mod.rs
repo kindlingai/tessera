@@ -61,7 +61,7 @@ tessera_lower::knob_table! {
 pub(super) fn is_mx8_form(form: &dyn Stored, k: usize) -> bool {
     match form.name() {
         "mxfp8" => true,
-        "mxfp8p" => k.is_multiple_of(512),
+        "mxfp8p" => k.is_multiple_of(256),
         _ => false,
     }
 }
@@ -78,8 +78,8 @@ pub(super) fn one_chunk(k: usize, ks: usize) -> bool {
     ks > 1 && k.is_multiple_of(512) && ks == k / 512
 }
 
-pub(super) fn short_k_ok(k: usize, ks: usize) -> bool {
-    ks == 1 && !k.is_multiple_of(512) && k <= 576
+pub(super) fn short_k_ok(k: usize, ks: usize, planar: bool) -> bool {
+    !planar && ks == 1 && !k.is_multiple_of(512) && k <= 576
 }
 
 pub(super) fn smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
@@ -192,7 +192,7 @@ struct CudaMxfp8Verify {
 fn ver_smem(k: &CudaMxfp8Verify) -> usize {
     let planar = k.form.name() == "mxfp8p";
     if k.short_k {
-        16 * 156 * 4 + if planar { 0 } else { 16 }
+        16 * 156 * 4 + 16
     } else {
         smem_bytes(k.dims[2], k.ks, planar)
     }
@@ -499,7 +499,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
         early: tree.weighed(site.w_t),
-        short_k: tune.short_k() != 0 && short_k_ok(site.k, ks),
+        short_k: tune.short_k() != 0 && short_k_ok(site.k, ks, site.form.name() == "mxfp8p"),
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);
