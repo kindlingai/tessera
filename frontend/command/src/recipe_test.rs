@@ -79,11 +79,8 @@ fn v2_render() {
     let empty = RecipeCmd::parse(&["--backend".into(), String::new()], &|_| None).unwrap();
     let err = machine_from(&probe("d"), &empty, &state.bundle, Memory::Device).unwrap_err();
     assert!(err.to_string().contains("backend is required"), "{err}");
-    for spec in [
-        "--backend cuda --arch sm_121 --vram-gib 128",
-        "--backend cuda --arch sm_86 --vram-gib 24",
-        "--backend metal --vram-gib 64",
-    ] {
+    let specs = "--backend cuda|--backend metal|--backend host|--arch sm_121|--arch gfx1100|--backend cuda --arch sm_121 --vram-gib 128|--backend cuda --arch sm_86 --vram-gib 24|--backend metal --vram-gib 64|--backend metal --vram-gib 16 --host-gib 24";
+    for spec in specs.split('|') {
         let m = |p| machine_from(&probe(p), &flags(spec), &state.bundle, Memory::Device).unwrap();
         assert!(m("d") == m("m") && m("m") == m("r"), "{spec}");
     }

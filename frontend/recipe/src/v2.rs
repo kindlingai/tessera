@@ -5,7 +5,7 @@ use crate::{Error, Recipe, Source, io};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tessera_script::{Limits, Script};
 
@@ -155,6 +155,17 @@ pub fn classify(machine: &Machine) -> Result<Classified, Error> {
 /// Builds a [`Machine`] from a backend and memory size.
 pub fn synthetic_machine(spec: &Synthetic) -> Result<Machine, Error> {
     call_js("syntheticMachine", spec)
+}
+
+/// Whether `path` is a JSON file declaring `"kind": "model"`.
+pub fn is_model_file(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("kind")?.as_str().map(|k| k == "model"))
+        .unwrap_or(false)
 }
 
 /// Opens a local `model.json` file or directory if present.
@@ -307,12 +318,94 @@ pub fn resolve(
             let r = recipe_from_json(val, &bundle.dir, bundle.remote)?;
             if !has_local {
                 crate::kindling::check_standalone(&r, &bundle.source)?;
+            } else if bundle.remote {
+                check_remote_resolved(bundle, extra, machine, ask, &raw)?;
             }
             Some(r)
         }
         _ => None,
     };
     Ok(Output { raw, recipe })
+}
+
+fn check_remote_resolved(
+    bundle: &Bundle,
+    extra: &[OverlayDoc],
+    machine: &Machine,
+    ask: &Ask,
+    raw: &Value,
+) -> Result<(), Error> {
+    let remote_overlays: Vec<Value> = bundle
+        .overlays
+        .iter()
+        .chain(extra.iter())
+        .filter(|ov| ov.remote)
+        .map(|ov| ov.doc.clone())
+        .collect();
+    let chosen = &raw["chosen"];
+    let mut remote_ask = ask.clone();
+    if let Some(v) = chosen["variant"].as_str() {
+        remote_ask.variant = Some(v.to_string());
+    }
+    if let Some(comps) = chosen["components"].as_object() {
+        for (k, v) in comps {
+            let rung = v["rung"].as_str().unwrap_or("none");
+            remote_ask.components.insert(k.clone(), rung.to_string());
+        }
+    }
+    let run = |model: &Value, m: &Machine, a: &Ask| -> Result<Option<Value>, Error> {
+        let inp = json!({
+            "model": model,
+            "overlays": &remote_overlays,
+            "machine": m,
+            "ask": a,
+        });
+        let out: Value = call_js("resolve", &inp)?;
+        Ok(out.get("chosen").and_then(|c| c.get("recipe")).cloned())
+    };
+    let mut remote_val = run(&bundle.model, machine, &remote_ask)?;
+    if remote_val.as_ref().is_none_or(|v| !v.is_object()) {
+        let mut big = machine.clone();
+        let huge = 1u64 << 50;
+        big.device_memory_bytes = huge;
+        big.host_memory_bytes = huge;
+        big.room_bytes = huge;
+        big.host_room_bytes = huge;
+        big.reserve_bytes = Some(0);
+        let mut relaxed = remote_ask.clone();
+        relaxed.slots = None;
+        relaxed.kv_dtype = None;
+        relaxed.min_context = None;
+        relaxed.allow_below_floor = Some(true);
+        let mut model = bundle.model.clone();
+        if let Some(var) = relaxed.variant.as_deref()
+            && let Some(vars) = model.get_mut("variants").and_then(Value::as_array_mut)
+        {
+            for item in vars {
+                if item.get("name").and_then(Value::as_str) == Some(var)
+                    && item
+                        .get("size")
+                        .and_then(|s| s.get("device_bytes"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+                {
+                    item["size"] = json!({"device_bytes": 1});
+                }
+            }
+        }
+        remote_val = run(&model, &big, &relaxed)?;
+    }
+    if let Some(mut val) = remote_val.filter(Value::is_object) {
+        if val.get("weights").is_none()
+            && let Some(map) = val.as_object_mut()
+        {
+            map.insert("weights".into(), json!({}));
+        }
+        let r = recipe_from_json(&val, &bundle.dir, true)?;
+        crate::kindling::check_standalone(&r, &bundle.source)?;
+    }
+    Ok(())
 }
 
 /// Converts a flat v2 recipe JSON object into [`Recipe`].
@@ -422,8 +515,29 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
     Error::Kindling(format!("{model} does not fit {class} ({room:.1} GB room)"))
 }
 
+fn check_keys(val: &Value, source: &str) -> Result<(), Error> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(k.as_str(), "__proto__" | "constructor" | "prototype") {
+                    return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+                }
+                check_keys(v, source)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_keys(item, source)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Validates a remote v2 model document against standalone safety rules.
 pub(crate) fn check_model(doc: &Value, source: &str) -> Result<(), Error> {
+    check_keys(doc, source)?;
     let fail = || Error::Source(source.into(), UNSAFE_OVERLAY);
     if let Some(base) = doc.get("base")
         && !base.is_null()
@@ -453,6 +567,7 @@ pub(crate) fn check_model(doc: &Value, source: &str) -> Result<(), Error> {
 
 /// Validates a remote overlay document against standalone safety rules.
 pub(crate) fn check_overlay(doc: &Value, source: &str) -> Result<(), Error> {
+    check_keys(doc, source)?;
     let Some(backends) = doc.get("overlays").and_then(Value::as_object) else {
         return Ok(());
     };
@@ -500,6 +615,9 @@ fn check_draft(val: &Value, source: &str) -> Result<(), Error> {
     if let Some(lower) = draft.get("lower")
         && !lower.is_null()
     {
+        if !lower.is_object() {
+            return Err(fail());
+        }
         let tv = json_to_toml(lower).ok_or_else(fail)?;
         let parsed: tessera_engine::Recipe = tv.try_into().map_err(|_| fail())?;
         crate::check_draft_lower(Some(&parsed)).map_err(|_| fail())?;
@@ -554,9 +672,13 @@ fn check_weights(val: &Value, source: &str) -> Result<(), Error> {
         }
         let map = raw.as_object().ok_or_else(fail)?;
         let mut parsed = BTreeMap::new();
+        let mut seen = BTreeSet::new();
         for (k, v) in map {
             if v.is_null() {
                 continue;
+            }
+            if !seen.insert(k.replace('-', "_")) {
+                return Err(fail());
             }
             let s = v.as_str().ok_or_else(fail)?;
             parsed.insert(k.clone(), s.to_string());
@@ -581,9 +703,13 @@ fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
     if let Some(serve) = map.get("serve")
         && !serve.is_null()
     {
+        let mut seen = BTreeSet::new();
         for (k, v) in serve.as_object().ok_or_else(fail)? {
             if v.is_null() {
                 continue;
+            }
+            if !seen.insert(k.replace('-', "_")) {
+                return Err(fail());
             }
             let tv = json_to_toml(v).ok_or_else(fail)?;
             if !crate::safe_serve_entry(k, &tv) {

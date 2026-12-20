@@ -216,51 +216,80 @@ pub(crate) fn check_standalone(recipe: &Recipe, source: &str) -> Result<(), Erro
     crate::check_remote(recipe, source)
 }
 
+fn parse_v2_entry(
+    text: &str,
+    source: &str,
+    file: &str,
+    field: &str,
+    model: &str,
+) -> Result<Option<serde_json::Value>, Error> {
+    let doc: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| Error::V2(format!("{source}: {file}: {e}")))?;
+    let map = doc
+        .get(field)
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| Error::V2(format!("{source}: {file}: {field} is not object")))?;
+    let Some(entry) = map.get(model) else {
+        return Ok(None);
+    };
+    if !entry.is_object() {
+        return Err(Error::V2(format!("{source}: {file}: entry is not object")));
+    }
+    Ok(Some(entry.clone()))
+}
+
 /// Loads a v2 model bundle from `index.v2.json` when present.
 pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bundle>, Error> {
     let spec = Spec::parse(text)?;
     let cache = cache.ok_or(Error::NoCache)?;
-    let Ok(Some(index_text)) = file_optional(&spec.reference, "index.v2.json", cache) else {
-        return Ok(None);
-    };
-    let index: serde_json::Value = match serde_json::from_str(&index_text) {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-    let Some(model) = index
-        .get("models")
-        .and_then(|m| m.get(&spec.model))
-        .filter(|v| v.is_object())
-        .cloned()
+    let source = format!("kindling:{text}");
+    let Some(Some(model)) = fetch_cached(
+        &spec.reference,
+        "index.v2.json",
+        cache,
+        CACHE_TTL,
+        fetch_optional,
+        |t| {
+            let entry = parse_v2_entry(t, &source, "index.v2.json", "models", &spec.model)?;
+            if let Some(m) = &entry {
+                crate::v2::check_model(m, &source)?;
+            }
+            Ok(entry)
+        },
+    )?
     else {
         return Ok(None);
     };
-    let source = format!("kindling:{text}");
-    crate::v2::check_model(&model, &source)?;
     let mut overlays = Vec::new();
-    if let Some(ov_text) = file_optional(&spec.reference, "overlays.v2.json", cache)? {
-        let ov_index: serde_json::Value = serde_json::from_str(&ov_text)
-            .map_err(|e| Error::V2(format!("{source}: overlays.v2.json: {e}")))?;
-        if let Some(raw_map) = ov_index.get("overlays") {
-            let map = raw_map.as_object().ok_or_else(|| {
-                Error::V2(format!(
-                    "{source}: overlays.v2.json: overlays is not object"
-                ))
-            })?;
-            if let Some(mut ov) = map.get(&spec.model).filter(|v| v.is_object()).cloned() {
-                crate::v2::check_overlay(&ov, &source)?;
-                if let serde_json::Value::Object(m) = &mut ov {
-                    m.insert(
-                        "_label".into(),
-                        serde_json::Value::String("official".into()),
-                    );
+    if let Some(Some(mut ov)) = fetch_cached(
+        &spec.reference,
+        "overlays.v2.json",
+        cache,
+        CACHE_TTL,
+        fetch_optional,
+        |t| {
+            let entry = parse_v2_entry(t, &source, "overlays.v2.json", "overlays", &spec.model)?;
+            if let Some(ov) = &entry {
+                if ov.get("kind").and_then(serde_json::Value::as_str) != Some("overlays") {
+                    return Err(Error::V2(format!(
+                        "{source}: overlays.v2.json: expected kind \"overlays\""
+                    )));
                 }
-                overlays.push(crate::v2::OverlayDoc {
-                    doc: ov,
-                    remote: true,
-                });
+                crate::v2::check_overlay(ov, &source)?;
             }
+            Ok(entry)
+        },
+    )? {
+        if let serde_json::Value::Object(m) = &mut ov {
+            m.insert(
+                "_label".into(),
+                serde_json::Value::String("official".into()),
+            );
         }
+        overlays.push(crate::v2::OverlayDoc {
+            doc: ov,
+            remote: true,
+        });
     }
     Ok(Some(crate::v2::Bundle {
         model,
@@ -277,14 +306,14 @@ pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bun
 pub fn open_v1(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
     let spec = Spec::parse(text)?;
     let cache = cache.ok_or(Error::NoCache)?;
-    let index = Index::parse(&file(&spec.reference, "index.json", cache)?)?;
+    let index = file(&spec.reference, "index.json", cache, Index::parse)?;
     let entry = index.pick(&spec, machine)?;
     if !crate::safe_path(&entry.path) {
         return Err(Error::Kindling(format!("{}: unsafe path", entry.path)));
     }
     let name = format!("{}/recipe.toml", entry.path);
-    let text_at = file(&spec.reference, &name, cache)?;
-    let mut recipe = Recipe::parse(&text_at, &kept(&spec.reference, &name, cache))?;
+    let path = kept(&spec.reference, &name, cache);
+    let mut recipe = file(&spec.reference, &name, cache, |t| Recipe::parse(t, &path))?;
     recipe.remote = true;
     check_standalone(&recipe, &format!("kindling:{text}"))?;
     Ok(recipe)
@@ -369,6 +398,7 @@ fn fresh_cached(kept: &Path, reference: &str, ttl: Duration) -> Option<String> {
 
 /// Writes `text` atomically into `kept`, tolerating read-only caches.
 fn write_cache(kept: &Path, text: &str) {
+    use std::io::Write as _;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(dir) = kept.parent() else {
         return;
@@ -378,59 +408,80 @@ fn write_cache(kept: &Path, text: &str) {
         return;
     }
     let name = kept.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, text) {
-        eprintln!("tesserax: cannot cache {}: {e}", kept.display());
-        return;
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                eprintln!("tesserax: cannot cache {}: {e}", kept.display());
+                return;
+            }
+        }
     }
-    if let Err(e) = std::fs::rename(&tmp, kept) {
+    let Some((tmp, mut file)) = created else {
+        eprintln!(
+            "tesserax: cannot cache {}: temp file collision",
+            kept.display()
+        );
+        return;
+    };
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, kept)) {
         let _ = std::fs::remove_file(&tmp);
         eprintln!("tesserax: cannot cache {}: {e}", kept.display());
     }
 }
 
-/// Reads `path` from cache or `get`, updating cache atomically.
-pub(crate) fn fetch_cached(
+/// Reads `path` from cache or `get`, validating before caching.
+pub(crate) fn fetch_cached<T>(
     reference: &str,
     path: &str,
     cache: &Path,
     ttl: Duration,
     get: impl FnOnce(&str) -> Result<Option<String>, Error>,
-) -> Result<Option<String>, Error> {
+    parse: impl FnOnce(&str) -> Result<T, Error>,
+) -> Result<Option<T>, Error> {
     let kept = kept(reference, path, cache);
     if let Some(text) = fresh_cached(&kept, reference, ttl) {
-        return Ok(Some(text));
+        return parse(&text).map(Some);
     }
-    match get(&format!("{RAW}/{reference}/{path}")) {
-        Ok(Some(text)) => {
+    match get(&format!("{RAW}/{reference}/{path}"))? {
+        Some(text) => {
+            let parsed = parse(&text)?;
             write_cache(&kept, &text);
-            Ok(Some(text))
+            Ok(Some(parsed))
         }
-        Ok(None) => Ok(None),
-        Err(e) => match std::fs::read_to_string(&kept) {
-            Ok(text) => {
-                eprintln!("tesserax: {e}: using the kept copy");
-                Ok(Some(text))
-            }
-            Err(_) => Err(e),
-        },
+        None => Ok(None),
     }
 }
 
-/// File `path` at `reference`, else its kept copy.
-fn file(reference: &str, path: &str, cache: &Path) -> Result<String, Error> {
+/// Reads and parses `path` at `reference`, caching valid responses.
+fn file<T>(
+    reference: &str,
+    path: &str,
+    cache: &Path,
+    parse: impl FnOnce(&str) -> Result<T, Error>,
+) -> Result<T, Error> {
     let url_get = |url: &str| fetch(url).map(Some);
-    match fetch_cached(reference, path, cache, CACHE_TTL, url_get)? {
-        Some(text) => Ok(text),
+    match fetch_cached(reference, path, cache, CACHE_TTL, url_get, parse)? {
+        Some(parsed) => Ok(parsed),
         None => Err(Error::Http(
             format!("{RAW}/{reference}/{path}"),
             "404".into(),
         )),
     }
-}
-
-/// File `path` at `reference`, or `None` on HTTP 404.
-fn file_optional(reference: &str, path: &str, cache: &Path) -> Result<Option<String>, Error> {
-    fetch_cached(reference, path, cache, CACHE_TTL, fetch_optional)
 }

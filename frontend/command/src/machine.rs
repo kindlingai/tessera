@@ -1,8 +1,9 @@
 //! `machine`: the device and memory of this machine.
 
 use crate::size::specs;
+use crate::source::Stop;
 use serde_json::json;
-use tessera_recipe::v2::{self, Bundle};
+use tessera_recipe::v2::{self, Ask, Bundle};
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Sink, Task};
 
@@ -14,6 +15,83 @@ pub struct Machine {}
 /// Bytes as GiB, to one decimal place.
 fn gb(bytes: u64) -> f64 {
     (bytes as f64 * 10.0 / (1u64 << 30) as f64).round() / 10.0
+}
+
+/// Reads a single `--flag <value>` pair from `flags`.
+pub(crate) fn flag_value(flags: &[String], name: &str) -> Option<String> {
+    let idx = flags.iter().rposition(|f| f == name)?;
+    flags.get(idx + 1).cloned()
+}
+
+/// Reads cluster interconnect fabric from serve flags, if given.
+pub(crate) fn fabric_flag(flags: &[String]) -> Option<String> {
+    if let Some(shape) = flag_value(flags, "--mentat-shape") {
+        return Some(shape);
+    }
+    if flags.iter().any(|f| f == "--ring") {
+        return Some("ring".into());
+    }
+    if flags.iter().any(|f| f == "--verbs") {
+        return Some("mesh".into());
+    }
+    None
+}
+
+/// Counts ranks given by `--peers`, `--ranks`, or mentat env.
+pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
+    if let Some(val) = flag_value(flags, "--peers") {
+        let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
+        return (n > 0).then_some(n as u32);
+    }
+    if let Some(val) = flag_value(flags, "--ranks") {
+        return val.parse::<u32>().ok().filter(|&n| n > 0);
+    }
+    let env = tessera_frontend_settings::mentat();
+    let active = env.addr.is_some() || flags.iter().any(|f| f == "--mentat");
+    active.then(|| env.ranks.filter(|&n| n > 0)).flatten()
+}
+
+/// Builds a v2 `Ask` with CLI serve overrides.
+pub(crate) fn v2_ask(base: &Ask, rest: &[String]) -> Result<Ask, Stop> {
+    let mut ask = base.clone();
+    let (mut max_len, mut kv_toks) = (None, None);
+    let mut i = 0;
+    while i < rest.len() {
+        let next = || rest.get(i + 1).ok_or(Stop::Usage);
+        match rest[i].as_str() {
+            "--slots" => {
+                let n = next()?.parse::<u32>().ok().filter(|&n| n > 0);
+                ask.slots = Some(n.ok_or(Stop::Usage)?);
+                i += 2;
+            }
+            "--kv-dtype" => {
+                let v = rest.get(i + 1).filter(|s| !s.is_empty());
+                ask.kv_dtype = Some(v.ok_or(Stop::Usage)?.clone());
+                i += 2;
+            }
+            "--max-model-len" => {
+                let n = next()?.parse::<u64>().ok().filter(|&n| n > 0);
+                max_len = Some(n.ok_or(Stop::Usage)?);
+                i += 2;
+            }
+            "--kv-cache-tokens" => {
+                let n = next()?.parse::<u64>().ok().filter(|&n| n > 0);
+                kv_toks = Some(n.ok_or(Stop::Usage)?);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let kv_ctx = kv_toks.map(|k| (k / u64::from(ask.slots.unwrap_or(1))).max(1));
+    if let Some(req) = match (max_len, kv_ctx) {
+        (Some(m), Some(k)) => Some(m.min(k)),
+        (Some(m), None) | (None, Some(m)) => Some(m),
+        (None, None) => None,
+    } {
+        ask.min_context = Some(req);
+        ask.allow_below_floor = None;
+    }
+    Ok(ask)
 }
 
 /// Free device bytes, aligned with `size::room`.

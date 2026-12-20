@@ -1,5 +1,6 @@
 //! Where the model comes from, and the options it gives.
 
+use crate::machine::{fabric_flag, flag_value, peers_count, v2_ask};
 use include_dir::{Dir, include_dir};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -284,9 +285,9 @@ pub(crate) fn router_origin(value: &str) -> Result<Origin, Stop> {
                 .is_some_and(|e| e.eq_ignore_ascii_case(want))
     };
     let is_recipe = path.join("recipe.toml").is_file()
-        || path.join("model.json").is_file()
+        || (path.is_dir() && v2::is_model_file(&path.join("model.json")))
         || ext("toml")
-        || (ext("json") && v2::open_local(path).ok().flatten().is_some());
+        || (ext("json") && v2::is_model_file(path));
     if matches!(origin, Origin::Recipe(_)) && !value.starts_with("git+") && !is_recipe {
         return Ok(Origin::Model(value.to_string()));
     }
@@ -452,44 +453,6 @@ pub(crate) fn unwrap_profile(origin: &Origin) -> (&Origin, Option<&str>) {
     (inner, profile)
 }
 
-/// Reads a single `--flag <value>` pair from `flags`.
-fn flag_value(flags: &[String], name: &str) -> Option<String> {
-    let idx = flags.iter().position(|f| f == name)?;
-    flags.get(idx + 1).cloned()
-}
-
-/// Reads cluster interconnect fabric from serve flags, if given.
-pub(crate) fn fabric_flag(flags: &[String]) -> Option<String> {
-    if let Some(shape) = flag_value(flags, "--mentat-shape") {
-        return Some(shape);
-    }
-    if flags.iter().any(|f| f == "--ring") {
-        return Some("ring".into());
-    }
-    if flags.iter().any(|f| f == "--verbs") {
-        return Some("mesh".into());
-    }
-    None
-}
-
-/// Counts ranks given by `--peers`, `--ranks`, or mentat env.
-pub(crate) fn peers_count(flags: &[String]) -> Option<u32> {
-    if let Some(idx) = flags.iter().position(|f| f == "--peers")
-        && let Some(val) = flags.get(idx + 1)
-    {
-        let n = val.split(',').filter(|s| !s.trim().is_empty()).count();
-        return (n > 0).then_some(n as u32);
-    }
-    if let Some(idx) = flags.iter().position(|f| f == "--ranks")
-        && let Some(val) = flags.get(idx + 1)
-    {
-        return val.parse::<u32>().ok().filter(|&n| n > 0);
-    }
-    let env = tessera_frontend_settings::mentat();
-    let active = env.addr.is_some() || flags.iter().any(|f| f == "--mentat");
-    active.then(|| env.ranks.filter(|&n| n > 0)).flatten()
-}
-
 /// Opened v1 or v2 recipe state.
 pub(crate) enum OpenedRecipe {
     V1 {
@@ -608,43 +571,18 @@ pub(crate) fn open_side(
     }
 }
 
-/// Builds a v2 `Ask` with CLI serve overrides.
-pub(crate) fn v2_ask(base: &Ask, rest: &[String]) -> (Ask, bool) {
-    let mut ask = base.clone();
-    if let Some(s) = flag_value(rest, "--slots").and_then(|s| s.parse::<u32>().ok()) {
-        ask.slots = Some(s);
-    }
-    if let Some(k) = flag_value(rest, "--kv-dtype") {
-        ask.kv_dtype = Some(k);
-    }
-    let max_len = flag_value(rest, "--max-model-len").and_then(|s| s.parse::<u64>().ok());
-    let kv_toks = flag_value(rest, "--kv-cache-tokens").and_then(|s| s.parse::<u64>().ok());
-    let manual_ctx = rest
-        .iter()
-        .any(|f| f == "--max-model-len" || f == "--kv-cache-tokens");
-    if manual_ctx {
-        let req = match (max_len, kv_toks) {
-            (Some(m), Some(k)) => m.min(k).max(1),
-            (Some(m), None) | (None, Some(m)) => m.max(1),
-            (None, None) => 1,
-        };
-        ask.allow_below_floor = Some(true);
-        ask.min_context = Some(req);
-    }
-    (ask, manual_ctx)
-}
-
 /// An opened origin.
 pub struct Source {
     origin: Origin,
     pub recipe: Option<Recipe>,
     pub profile: Option<String>,
     v2: Option<V2State>,
-    v2_cache: Mutex<Option<(Vec<String>, Recipe)>>,
+    v2_cache: Mutex<Option<(v2::Machine, Ask, Recipe)>>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
     /// The snapshot directory, for a Hugging Face origin.
     pub fetched: Option<PathBuf>,
+    manifest: Option<String>,
     dump_sites: Option<PathBuf>,
     /// Where downloads and the model load report.
     pub progress: Progress,
@@ -696,19 +634,18 @@ impl Source {
             cache,
             token,
             fetched: None,
+            manifest: manifest.map(String::from),
             dump_sites,
             progress,
             files,
         };
-        if let Some(spec) = hub_spec {
-            let v2_r = if manifest.is_none() && source.recipe.is_none() {
-                source.resolve_v2(&[]).ok().flatten()
-            } else {
-                None
-            };
+        if let Some(spec) = hub_spec
+            && source.v2.is_none()
+        {
             let picked = manifest.or_else(|| {
-                v2_r.as_ref()
-                    .or(source.recipe.as_ref())
+                source
+                    .recipe
+                    .as_ref()
                     .and_then(|r| r.serve.get("manifest"))
                     .and_then(|v| v.as_str())
             });
@@ -732,11 +669,6 @@ impl Source {
         let Some(state) = &self.v2 else {
             return Ok(None);
         };
-        if let Some((cached, recipe)) = self.v2_cache.lock().expect("v2 cache").as_ref()
-            && cached == rest
-        {
-            return Ok(Some(recipe.clone()));
-        }
         let settings = tessera_frontend_settings::read();
         let specs = crate::size::specs(&settings);
         let machine = crate::machine::v2_machine(
@@ -746,21 +678,28 @@ impl Source {
             Some(&state.bundle),
             settings.memory,
         )?;
-        let (mut ask, manual_ctx) = v2_ask(&state.ask, rest);
-        let mut out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
-        if out.recipe.is_none()
-            && manual_ctx
-            && (ask.slots != state.ask.slots || ask.kv_dtype != state.ask.kv_dtype)
+        self.resolve_v2_on(rest, machine)
+    }
+
+    pub(crate) fn resolve_v2_on(
+        &self,
+        rest: &[String],
+        machine: v2::Machine,
+    ) -> Result<Option<Recipe>, Stop> {
+        let Some(state) = &self.v2 else {
+            return Ok(None);
+        };
+        let ask = v2_ask(&state.ask, rest)?;
+        if let Some((cm, ca, recipe)) = self.v2_cache.lock().expect("v2 cache").as_ref()
+            && *cm == machine
+            && *ca == ask
         {
-            let mut fallback = state.ask.clone();
-            (fallback.allow_below_floor, fallback.min_context) =
-                (ask.allow_below_floor, ask.min_context);
-            out = v2::resolve(&state.bundle, &state.extra, &machine, &fallback)?;
-            ask = fallback;
+            return Ok(Some(recipe.clone()));
         }
+        let out = v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
         let id = state.bundle.model_id().unwrap_or(&state.bundle.source);
         let recipe = v2::require_recipe(&out, id, &ask)?;
-        *self.v2_cache.lock().expect("v2 cache") = Some((rest.to_vec(), recipe.clone()));
+        *self.v2_cache.lock().expect("v2 cache") = Some((machine, ask, recipe.clone()));
         Ok(Some(recipe))
     }
 
@@ -882,12 +821,52 @@ impl Source {
         }
     }
 
+    /// Manifest for a paired Hub fetch from flags or recipe.
+    pub(crate) fn hub_manifest(&self, recipe: Option<&Recipe>, rest: &[String]) -> Option<String> {
+        flag_value(rest, "--manifest")
+            .or_else(|| self.manifest.clone())
+            .or_else(|| {
+                recipe
+                    .and_then(|r| r.serve.get("manifest"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+    }
+
+    /// Resolves `--model` weights, fetching deferred paired Hub weights.
+    pub(crate) fn resolve_weights(
+        &self,
+        recipe: Option<&Recipe>,
+        rest: &[String],
+    ) -> Result<Option<PathBuf>, Stop> {
+        if let Some(dir) = self.override_weights() {
+            return Ok(Some(dir));
+        }
+        let Origin::Paired(_, m) = &self.origin else {
+            return Ok(None);
+        };
+        let Origin::Hub(spec) = m.as_ref() else {
+            return Ok(None);
+        };
+        let picked = self.hub_manifest(recipe, rest);
+        let dir = self
+            .cache
+            .as_deref()
+            .ok_or(tessera_recipe::Error::NoCache)?;
+        Ok(Some(tessera_recipe::fetch_hf(
+            spec,
+            dir,
+            self.token.as_deref(),
+            &self.progress,
+            (self.files, picked.as_deref()),
+        )?))
+    }
+
     /// Serve options for this model alone.
     fn one(&self, rest: &[String]) -> Result<Options, Stop> {
         let mut options = Options::default();
         options.progress = self.progress.clone();
         options.build = crate::version::build();
-        let custom = self.override_weights();
         let resolved = if let Some(r) = self.resolve_v2(rest)? {
             Some(r)
         } else {
@@ -919,6 +898,7 @@ impl Source {
             }
             r
         });
+        let custom = self.resolve_weights(resolved.as_ref(), rest)?;
         if let Some(r) = &resolved {
             let (cache, token) = (self.cache.as_deref(), self.token.as_deref());
             if custom.is_none() {
