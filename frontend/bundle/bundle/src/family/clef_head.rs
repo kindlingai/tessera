@@ -558,26 +558,16 @@ fn collect(
     let deadline = Instant::now() + COALESCE;
     while batch.len() < l.slots && rows < l.batch_rows {
         let next = match queue.try_recv() {
-            Ok((job, f)) => {
-                drop(f);
-                Some(job)
+            Ok((job, _)) => Some(job),
+            Err(mpsc::TryRecvError::Empty)
+                if pending.is_empty() && flight.load(Ordering::Acquire) > 0 =>
+            {
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|r| !r.is_zero())
+                    .and_then(|rem| queue.recv_timeout(rem).ok().map(|(j, _)| j))
             }
-            Err(mpsc::TryRecvError::Empty) => {
-                if !pending.is_empty() || flight.load(Ordering::Acquire) == 0 {
-                    None
-                } else {
-                    match deadline.checked_duration_since(Instant::now()) {
-                        Some(rem) if !rem.is_zero() => {
-                            queue.recv_timeout(rem).ok().map(|(j, f)| {
-                                drop(f);
-                                j
-                            })
-                        }
-                        _ => None,
-                    }
-                }
-            }
-            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(_) => None,
         };
         let Some(next) = next else {
             break;
@@ -599,14 +589,14 @@ fn run_batch(runner: &mut ClefRunner, mut batch: Vec<Job>, chunk_rows: usize) {
     let count = batch.len();
     let solo_chunked = count == 1 && batch[0].ids.len() > chunk_rows;
     let scope = (count == 1).then(|| batch[0].scope.take()).flatten();
-    let mut fields = 0u64;
-    let mut options = 0u64;
-    let mut inputs = Vec::with_capacity(count);
-    let mut replies = Vec::with_capacity(count);
-    let mut running = Vec::with_capacity(count);
+    let (mut fields, mut options) = (0u64, 0u64);
+    let (mut inputs, mut replies, mut running) = (
+        Vec::with_capacity(count),
+        Vec::with_capacity(count),
+        Vec::with_capacity(count),
+    );
     for job in batch {
-        let wait_us = started.saturating_duration_since(job.enqueued).as_micros() as u64;
-        QUEUE_WAIT.observe(wait_us);
+        QUEUE_WAIT.observe(started.saturating_duration_since(job.enqueued).as_micros() as u64);
         running.push(enter_request(job.ids.len(), true));
         fields += job.head.fields as u64;
         options += job.head.options as u64;
@@ -624,8 +614,7 @@ fn run_batch(runner: &mut ClefRunner, mut batch: Vec<Job>, chunk_rows: usize) {
         Some(s) => s.run(|| runner.score_batch(inputs)),
         None => runner.score_batch(inputs),
     };
-    drop(_batch);
-    drop(running);
+    drop((_batch, running));
     for (reply, res) in replies.into_iter().zip(out) {
         let _ = reply.send(res);
     }
@@ -657,12 +646,9 @@ impl ClefPool {
         let scopes = tessera_engine::sizer::Scopes::current();
         std::thread::spawn(move || {
             scopes.run(move || {
-                let bounds = [l.rows, l.fields, l.options];
                 let mut runner = match ClefRunner::open(
                     &dir,
-                    bounds,
-                    l.slots,
-                    l.chunk_rows,
+                    l,
                     manifest.as_deref(),
                     weight_dtype.as_deref(),
                     recipe,
@@ -750,9 +736,7 @@ impl ClefRunner {
     #[allow(clippy::too_many_arguments)]
     fn open(
         dir: &Path,
-        bounds: [usize; 3],
-        slots: usize,
-        chunk_rows: usize,
+        l: ClefLimits,
         manifest: Option<&str>,
         weight_dtype: Option<&str>,
         recipe: impl FnOnce(Pins) -> Recipe,
@@ -760,10 +744,11 @@ impl ClefRunner {
         config: &Overrides,
         progress: &Progress,
     ) -> Result<Self> {
+        let bounds = [l.rows, l.fields, l.options];
         let reading = progress.step("read model", Unit::Items, None);
         let h = tessera_bundle_core::hidden_step(
             dir,
-            [slots as u64, bounds[0] as u64],
+            [l.slots as u64, bounds[0] as u64],
             config,
             manifest,
         )?
@@ -783,13 +768,24 @@ impl ClefRunner {
             require_favored: false,
             ..bb_rec
         };
-        let head = Model::open_loaded(head.graph, &head_rec, settings, &head.weights, progress)?;
+        let mut head =
+            Model::open_loaded(head.graph, &head_rec, settings, &head.weights, progress)?;
+        let warming = progress.step("warm plans", Unit::Items, None);
+        let solo = l.chunk_rows.min(bounds[0]).max(1);
+        backbone.warm_step_at(0, solo, bounds[0].saturating_sub(1), 1, Wants::ALL)?;
+        if l.slots > 1 {
+            let ragged = l.batch_rows.min(bounds[0]).max(1);
+            let pos = solo.min(ragged).saturating_sub(1);
+            backbone.warm_step_at(0, ragged, pos, l.slots, Wants::ALL)?;
+        }
+        head.warm_bounds()?;
+        warming.finish();
         Ok(Self {
             backbone,
             ple,
             head,
             bounds,
-            chunk_rows,
+            chunk_rows: l.chunk_rows,
         })
     }
 

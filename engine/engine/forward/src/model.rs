@@ -194,6 +194,28 @@ fn floats(g: &Graph, at: usize, w: &Weight) -> Tensor {
     }
 }
 
+/// Maximum size of every bounded dimension in `g`.
+fn max_bounds(g: &Graph) -> Vec<(DimName, u64)> {
+    g.dims
+        .iter()
+        .filter_map(|d| match d.size {
+            Size::Bounded(max) => Some((d.name, max)),
+            Size::Fixed(_) => None,
+        })
+        .collect()
+}
+
+/// Minimum launch size of every bounded dimension in `g`.
+fn min_bounds(g: &Graph) -> Vec<(DimName, u64)> {
+    g.dims
+        .iter()
+        .filter_map(|d| match d.size {
+            Size::Bounded(max) => Some((d.name, if ported(g, 0, d.name) { 1 } else { max })),
+            Size::Fixed(_) => None,
+        })
+        .collect()
+}
+
 impl Model {
     /// A runner for `graph`, else the interpreter.
     pub fn open(graph: Graph, recipe: &Recipe, settings: &Settings) -> Result<Self, Error> {
@@ -202,24 +224,8 @@ impl Model {
             .filter(|d| matches!(d.size, Size::Bounded(_)))
             .map(|d| d.name)
             .collect();
-        let least: Vec<(DimName, u64)> = graph
-            .dims
-            .iter()
-            .filter_map(|d| match d.size {
-                Size::Bounded(max) => {
-                    Some((d.name, if ported(&graph, 0, d.name) { 1 } else { max }))
-                }
-                Size::Fixed(_) => None,
-            })
-            .collect();
-        let probe: Vec<(DimName, u64)> = graph
-            .dims
-            .iter()
-            .filter_map(|d| match d.size {
-                Size::Bounded(max) => Some((d.name, max)),
-                Size::Fixed(_) => None,
-            })
-            .collect();
+        let least = min_bounds(&graph);
+        let probe = max_bounds(&graph);
         let mut plans = Cache::default();
         let planned = match resolve_activations(&device, &graph, 0, &probe) {
             Ok(dev) => plans.lower(&graph, 0, &least, &dev).map_err(Error::from),
@@ -333,6 +339,25 @@ impl Model {
     /// Whether the underlying runner supports side-lane overlap.
     pub fn supports_overlap(&self) -> bool {
         matches!(&self.executor, Executor::Planned(p) if p.runner.supports_overlap())
+    }
+
+    /// Lowers and replans the graph at maximum bounded dimensions.
+    pub fn warm_bounds(&mut self) -> Result<(), Error> {
+        if self.pending.is_some() {
+            let _ = self.finish_overlap()?;
+        }
+        let Executor::Planned(p) = &mut self.executor else {
+            return Ok(());
+        };
+        let probe = max_bounds(&self.graph);
+        if probe.is_empty() || probe == min_bounds(&self.graph) {
+            return Ok(());
+        }
+        let (plan, _) = p
+            .plans
+            .upto_shared(&self.graph, 0, &probe, &self.buckets, &p.device)?;
+        p.runner.replan_shared(plan)?;
+        Ok(())
     }
 
     /// Plans a launch on `inputs` without running it.
@@ -608,15 +633,7 @@ impl Model {
 
     /// Returns lowering diagnostics at maximum bounded graph sizes.
     pub fn explain_max(&mut self) -> Result<Option<(tessera_lower::Report, Arc<Plan>)>, Error> {
-        let probe: Vec<(DimName, u64)> = self
-            .graph
-            .dims
-            .iter()
-            .filter_map(|d| match d.size {
-                Size::Bounded(max) => Some((d.name, max)),
-                Size::Fixed(_) => None,
-            })
-            .collect();
+        let probe = max_bounds(&self.graph);
         self.explain_launch(&probe)
     }
 
