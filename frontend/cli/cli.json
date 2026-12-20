@@ -977,6 +977,10 @@
           "takes": true
         },
         {
+          "flag": "--room-gib",
+          "takes": true
+        },
+        {
           "flag": "--integrated",
           "takes": true
         },

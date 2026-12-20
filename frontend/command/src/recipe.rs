@@ -37,6 +37,9 @@ pub(crate) struct RecipeCmd {
     /// Override detected host memory in GiB.
     #[arg(value = "<gb>")]
     pub host_gib: Option<f64>,
+    /// Override available device memory room in GiB.
+    #[arg(value = "<gb>")]
+    pub room_gib: Option<f64>,
     /// Override whether device shares host memory.
     #[arg(value = "<bool>")]
     pub integrated: Option<bool>,
@@ -138,6 +141,9 @@ pub(crate) fn machine_from(
         let bytes = (v.max(0.0) * GIB).round() as u64;
         m.device_memory_bytes = bytes;
         m.room_bytes = bytes;
+    }
+    if let Some(r) = args.room_gib {
+        m.room_bytes = (r.max(0.0) * GIB).round() as u64;
     }
     Ok(m)
 }

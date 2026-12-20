@@ -72,24 +72,32 @@ fn v2_render() {
         let r = [m.room_bytes, m.host_room_bytes].map(|x| x >> 30);
         let (b, a, d, s) = (&m.backend, &m.device_arch, &m.device, m.shares_host_memory);
         let (n, fab) = (m.nodes, m.fabric.as_deref().unwrap_or("-"));
-        assert_eq!(
-            format!("{b} {a} {d} {n} {fab} {s} {g:?} {r:?}"),
-            want,
-            "{row}"
-        );
+        let got = format!("{b} {a} {d} {n} {fab} {s} {g:?} {r:?}");
+        assert_eq!(got, want, "{row}");
     }
     let empty = RecipeCmd::parse(&["--backend".into(), String::new()], &|_| None).unwrap();
     let err = machine_from(&probe("d"), &empty, &state.bundle).unwrap_err();
     assert!(err.to_string().contains("backend is required"), "{err}");
-    let m = machine_from(&probe("d"), &flags(""), &state.bundle).unwrap();
-    let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
-    let json = render_v2(&state.bundle, &out, &state.ask, false, true).unwrap();
-    let js: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert!(js["class"] == "cuda.sm_120.32g.1x" && js["ram_step"] == 32);
-    let full = |k: &str| !js[k].as_array().unwrap().is_empty();
-    assert!(full("options") && full("envelope") && full("layers"));
-    let toml = render_v2(&state.bundle, &out, &state.ask, false, false).unwrap();
-    assert!(toml.contains("# class: cuda.sm_120.32g.1x"));
+    let disc = "--backend cuda --arch sm_89 --vram-gib 24 --room-gib 14";
+    for (f, d, r, cls) in [
+        ("", 32u64, 30u64, "cuda.sm_120.32g.1x"),
+        (disc, 24, 14, "cuda.sm_89.24g.1x"),
+        ("--room-gib 14", 32, 14, "cuda.sm_120.32g.1x"),
+    ] {
+        let m = machine_from(&probe("d"), &flags(f), &state.bundle).unwrap();
+        let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
+        let json = render_v2(&state.bundle, &out, &state.ask, false, true).unwrap();
+        let js: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let (db, rb, jm) = (d << 30, r << 30, &js["machine"]);
+        assert!(m.device_memory_bytes == db && m.room_bytes == rb && js["ram_step"] == d);
+        assert!(js["class"] == cls && jm["device_memory_bytes"] == db && jm["room_bytes"] == rb);
+        if f.is_empty() {
+            let full = |k: &str| !js[k].as_array().unwrap().is_empty();
+            assert!(full("options") && full("envelope") && full("layers"));
+            let toml = render_v2(&state.bundle, &out, &state.ask, false, false).unwrap();
+            assert!(toml.contains("# class: cuda.sm_120.32g.1x"));
+        }
+    }
 }
 
 #[test]
