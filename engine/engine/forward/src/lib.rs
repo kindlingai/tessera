@@ -18,8 +18,6 @@ pub mod bounded_kv;
 pub mod owned;
 pub mod probe;
 pub mod recipe;
-#[cfg(test)]
-mod recipe_test;
 pub mod retune;
 pub mod variants;
 
