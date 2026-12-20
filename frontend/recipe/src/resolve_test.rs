@@ -139,13 +139,13 @@ fn v2_runtime() {
     let ok = json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"scoped": [{"for": {"variant": "k4"}, "components": {"spec": {"draft": {"serve": {"mtp": 2}, "weights": {"hf": "acme/d@0123456789abcdef0123456789abcdef01234567"}}}}}]}}});
     assert!(check_overlay(&ok, "git+x").is_ok());
 
-    // Pinned kindling ref resolves v2 and falls back to v1.
+    // Pinned kindling ref resolves v2 and lists unknown models.
     let (cache, pin) = (
         tessera_testkit::scratch("v2-cache"),
         "0123456789abcdef0123456789abcdef01234567",
     );
     let root = cache.join("kindling").join(pin);
-    fs::create_dir_all(root.join("old/cuda/1x")).unwrap();
+    fs::create_dir_all(&root).unwrap();
     wf(
         root.join("index.v2.json"),
         json!({"schema": "2.0.0", "models": {"demo-llm": model}}).to_string(),
@@ -153,11 +153,6 @@ fn v2_runtime() {
     wf(
         root.join("overlays.v2.json"),
         json!({"schema": "2.0.0", "overlays": {"demo-llm": base_ov}}).to_string(),
-    );
-    wf(root.join("index.json"), json!({"recipes": [{"path": "old/cuda/1x", "model": "old", "count": 1, "status": "stable", "kindling": {"tessera": {"backend": "cuda", "bytes": 1000, "tesserax": ">=0.1.0"}}}]}).to_string());
-    wf(
-        root.join("old/cuda/1x/recipe.toml"),
-        format!("name = \"old\"\n[weights]\nhf = \"a/b@{pin}\"\n"),
     );
     let km = crate::kindling::Machine {
         backend: "cuda",
@@ -167,15 +162,12 @@ fn v2_runtime() {
         host_bytes: None,
         host_free_bytes: None,
     };
-    let open = |id| {
-        crate::kindling::open(&format!("{id}@{pin}"), &km, Some(&cache))
-            .unwrap()
-            .name
-    };
-    assert_eq!(
-        (open("demo-llm"), open("old")),
-        ("demo-llm".into(), "old".into())
-    );
+    let got = crate::kindling::open(&format!("demo-llm@{pin}"), &km, Some(&cache)).unwrap();
+    assert_eq!(got.name, "demo-llm");
+    let miss = crate::kindling::open(&format!("missing@{pin}"), &km, Some(&cache))
+        .unwrap_err()
+        .to_string();
+    assert!(miss.contains("models are demo-llm"), "{miss}");
 
     // v2 weights propagate magnet, revision, and extra_magnets.
     let mag =
@@ -310,4 +302,66 @@ fn v2_runtime() {
     assert!(resolve(&bs, &[], &m1, &def).is_err() && classify(&m1).unwrap().ram_step == 128);
     (pb.model, pb.overlays) = (model.clone(), vec![]);
     assert!(resolve(&pb, &[], &m1, &def).unwrap().recipe.is_some());
+
+    // Remote invalid live setting fails with local multi-node overlay.
+    pb.model = model.clone();
+    pb.model["base"]["serve"] = json!({"asr_batch": 4});
+    let mn_loc = [ov_doc(
+        json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 10000000}}]}}}),
+        false,
+    )];
+    assert!(resolve(&pb, &mn_loc, &m, &def).is_err());
+
+    // Surface upgrade_tesserax and overlay_skipped_tesserax before fallback errors.
+    (pb.remote, pb.model, pb.overlays) = (false, model.clone(), vec![]);
+    pb.model["variants"][1]["min_tesserax"] = json!(">=9.0.0");
+    let va: Ask = serde_json::from_value(json!({"variant": "k4"})).unwrap();
+    let upg = crate::v2::require_recipe(&resolve(&pb, &[], &m1, &va).unwrap(), "demo-llm", &va)
+        .unwrap_err()
+        .to_string();
+    assert!(upg.contains("upgrade tesserax"), "{upg}");
+
+    pb.model = model.clone();
+    pb.overlays = vec![ov_doc(
+        json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"min_tesserax": ">=9.0.0", "scoped": [{"for": {"nodes": 2}, "size": {"device_bytes": 10000000}}]}}}),
+        false,
+    )];
+    let ov_upg = crate::v2::require_recipe(&resolve(&pb, &[], &m, &def).unwrap(), "demo-llm", &def)
+        .unwrap_err()
+        .to_string();
+    assert!(ov_upg.contains("upgrade tesserax"), "{ov_upg}");
+
+    // require_recipe surfaces explicit --component failures.
+    (pb.model, pb.overlays) = (model.clone(), vec![]);
+    for (k, v, want) in [
+        ("nope", "x", "unknown component"),
+        ("spec", "nope", "has no rung"),
+        ("table", "none", "is required"),
+    ] {
+        let mut ca = Ask::default();
+        ca.components.insert(k.into(), v.into());
+        let err = crate::v2::require_recipe(&resolve(&pb, &[], &m1, &ca).unwrap(), "demo-llm", &ca)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(want), "{k}={v}: {err}");
+    }
+
+    // Non-KV models honor ask.slots and emit component ask notes.
+    let nkv = json!({"schema": "2.0.0", "kind": "model", "model": {"id": "emb", "max_slots": 8}, "components": [{"name": "aux", "required": true, "ladder": [{"name": "hi", "serve": {"mtp": 2}, "size": {"device_bytes": 1u64 << 40}}, {"name": "lo", "serve": {"mtp": 1}, "size": {"device_bytes": 1000}}]}], "variants": [{"name": "fp16", "default": true, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
+    (pb.model, pb.overlays) = (nkv, vec![]);
+    let sa: Ask = serde_json::from_value(json!({"slots": 4})).unwrap();
+    let out = resolve(&pb, &[], &m1, &sa).unwrap();
+    assert_eq!(out.raw["chosen"]["slots"], 4);
+    assert_eq!(
+        out.recipe.as_ref().unwrap().serve.get("slots"),
+        Some(&toml::Value::Integer(4))
+    );
+    let bad_s: Ask = serde_json::from_value(json!({"slots": 16})).unwrap();
+    assert!(resolve(&pb, &[], &m1, &bad_s).unwrap().recipe.is_none());
+    let mut c_nkv = Ask::default();
+    c_nkv.components.insert("aux".into(), "hi".into());
+    let cerr = crate::v2::require_recipe(&resolve(&pb, &[], &m1, &c_nkv).unwrap(), "emb", &c_nkv)
+        .unwrap_err()
+        .to_string();
+    assert!(cerr.contains("does not fit"), "{cerr}");
 }
