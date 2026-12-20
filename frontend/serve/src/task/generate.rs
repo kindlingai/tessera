@@ -395,10 +395,19 @@ pub(super) fn check_lowering(
         Ok(())
     };
     agree_verdict(engine, &lowered)?;
-    let prefill_rows = warm_prefill_rows(chunk);
-    let min_prefill = prefill_rows.last().copied();
+    if !checking {
+        let mut minimal = vec![("decode", 1, false, 1)];
+        if chunk >= 2 {
+            minimal.push(("prefill", 2, true, 2));
+        }
+        for (kind, rows, prefill, context) in minimal {
+            let w = engine.warm_minimal(rows, prefill);
+            let r = warm_bucket((false, show, true), (kind, rows, context), w);
+            agree_verdict(engine, &r)?;
+        }
+    }
     let decode = warm_rows_with(o.slots, extra_rows, |r| engine.launch_bucket(r));
-    let mut buckets: Vec<_> = prefill_rows
+    let mut buckets: Vec<_> = warm_prefill_rows(chunk)
         .into_iter()
         .map(|r| ("prefill", r, true, r))
         .chain(decode.iter().map(|&r| ("decode", r, false, 1)))
@@ -428,21 +437,12 @@ pub(super) fn check_lowering(
         return Err(e);
     }
     for (kind, rows, prefill, context) in buckets {
-        let req = !checking && ((prefill && Some(rows) == min_prefill) || (!prefill && rows == 1));
         let r = phase(&inner, format!("warm {kind} {rows}"), |at| {
             engine.building(at.clone());
-            if req {
-                let min = engine.warm_minimal(rows, prefill);
-                if min.is_err() {
-                    return warm_bucket((false, show, true), (kind, rows, context), min);
-                }
-            }
             let w = engine.warm_at(rows, prefill, context);
             warm_bucket((checking, show, false), (kind, rows, context), w)
         });
-        if (checking || req)
-            && let Err(e) = agree_verdict(engine, &r)
-        {
+        if checking && let Err(e) = agree_verdict(engine, &r) {
             engine.building(o.progress.root());
             return Err(e);
         }
