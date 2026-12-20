@@ -440,21 +440,6 @@ pub enum Error {
     Live(&'static str),
 }
 
-impl Error {
-    /// Shifts an `OverBudget` error by `used` bytes against `total`.
-    pub fn with_used_budget(self, used: u64, total: u64) -> Self {
-        match self {
-            Self::Run(tessera_run::Error::OverBudget { planned, .. }) => {
-                Self::Run(tessera_run::Error::OverBudget {
-                    planned: planned.saturating_add(used),
-                    budget: total,
-                })
-            }
-            other => other,
-        }
-    }
-}
-
 /// A token at a position, in a slot's sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {

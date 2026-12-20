@@ -14,8 +14,8 @@ use tessera_engine::clef_head::{Config, program};
 use tessera_engine::metrics::{Histogram, QueuedGuard, enter_request};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{
-    Filed, Graph, Memory, Model, ModelInput, Pins, PleStore, Recipe, Row, Settings, StepInput,
-    StepRunner, Tensor, Wants, Weight,
+    Filed, Graph, Model, ModelInput, Pins, PleStore, Recipe, Row, Settings, StepInput, StepRunner,
+    Tensor, Wants, Weight,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -724,13 +724,11 @@ pub fn warm_backbone_shapes(max_rows: usize, l: ClefLimits) -> Vec<(usize, usize
 }
 
 /// Warms reachable worst-case solo and ragged backbone plans.
-fn warm_backbone(backbone: &mut StepRunner, max_rows: usize, l: ClefLimits) -> Result<u64> {
-    let mut peak = backbone.resident_bytes();
+fn warm_backbone(backbone: &mut StepRunner, max_rows: usize, l: ClefLimits) -> Result<()> {
     for (rows, pos, segs) in warm_backbone_shapes(max_rows, l) {
         backbone.warm_step_at(0, rows, pos, segs, Wants::ALL)?;
-        peak = peak.max(backbone.resident_bytes());
     }
-    Ok(peak)
+    Ok(())
 }
 
 impl ClefRunner {
@@ -764,30 +762,14 @@ impl ClefRunner {
             .each_counted(progress, count, |_| None, |at, w| backbone.load_one(at, w))?;
         let ple = h.ple.map(PleStore::open).transpose()?;
         let warming = progress.step("warm plans", Unit::Items, None);
-        let used = warm_backbone(&mut backbone, bounds[0], l)?;
+        warm_backbone(&mut backbone, bounds[0], l)?;
         warming.finish();
-        let budget = (!tessera_engine::sizer::counting())
-            .then(|| backbone.budget())
-            .flatten();
-        let mut head_settings = settings.clone();
-        if let Some(total) = budget {
-            head_settings.memory = Memory::Bytes(total.saturating_sub(used));
-        }
-        let remap = |e: tessera_engine::Error| match budget {
-            Some(total) => e.with_used_budget(used, total),
-            None => e,
-        };
         let hrec = Recipe {
             pins: head.pins,
             require_favored: false,
             ..bb_rec
         };
-        let mut head =
-            Model::open_loaded(head.graph, &hrec, &head_settings, &head.weights, progress)
-                .map_err(remap)?;
-        let warming = progress.step("warm head", Unit::Items, None);
-        head.warm_bounds().map_err(remap)?;
-        warming.finish();
+        let head = Model::open_loaded(head.graph, &hrec, settings, &head.weights, progress)?;
         Ok(Self {
             backbone,
             ple,

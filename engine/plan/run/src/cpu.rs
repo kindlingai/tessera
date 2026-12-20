@@ -175,11 +175,10 @@ impl Runner {
             .held
             .total()
             .saturating_add(self.stash.len() as u64);
-        let planned = held.saturating_add(delta);
-        match self.base.budget {
-            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
-            _ => Ok(()),
+        if let Some(err) = self.base.over_budget(held.saturating_add(delta)) {
+            return Err(err);
         }
+        Ok(())
     }
 
     /// Checks spans against plan and held sizes. Returns their bytes.
@@ -202,7 +201,8 @@ fn budgeted(base: &Base) -> impl FnMut(u32, usize, Holds) -> Result<Buffer, Erro
         .held
         .total()
         .saturating_add(base.beside)
-        .saturating_add(base.stage);
+        .saturating_add(base.stage)
+        .saturating_add(base.other_bytes());
     move |zone, bytes, h| {
         let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
         let buf = host_buf(zone, bytes, h)?;
@@ -227,7 +227,7 @@ impl Run for Runner {
         let plan_bytes = self.base.held.plan_bytes(plan, |_, _| None);
         if self
             .base
-            .budget
+            .avail_budget()
             .is_some_and(|l| plan_bytes + self.stash.len() as u64 > l)
         {
             self.clear_stash();
@@ -238,7 +238,7 @@ impl Run for Runner {
             && (plan.id == 0 || plan.id != self.base.plan.id)
             && self
                 .base
-                .budget
+                .avail_budget()
                 .is_some_and(|l| plan_bytes > l && plan_bytes - drop_saves <= l)
         {
             let mut retired = Vec::new();
@@ -256,7 +256,7 @@ impl Run for Runner {
         if !self.stash.is_empty()
             && self
                 .base
-                .budget()
+                .avail_budget()
                 .is_some_and(|l| self.base.held.total() + self.stash.len() as u64 > l)
         {
             self.clear_stash();
@@ -279,6 +279,7 @@ impl Run for Runner {
             })
             .collect();
         self.base.adopt(plan);
+        self.base.sync_ledger(self.stash.len() as u64);
         Ok(())
     }
 
@@ -439,7 +440,7 @@ impl Run for Runner {
         let used = plan_bytes.max(self.base.held.total());
         if self
             .base
-            .budget
+            .avail_budget()
             .is_some_and(|l| used.saturating_add(total as u64) > l)
         {
             self.clear_stash();
@@ -455,6 +456,7 @@ impl Run for Runner {
         let tok = crate::slice::next_stash_token();
         self.stash = next;
         self.stash_token = Some(tok);
+        self.base.sync_ledger(self.stash.len() as u64);
         Ok(Some(tok))
     }
 
@@ -480,6 +482,7 @@ impl Run for Runner {
     fn clear_stash(&mut self) {
         self.stash_token = None;
         self.stash = Vec::new();
+        self.base.sync_ledger(0);
     }
 }
 

@@ -278,21 +278,6 @@ impl StepRunner {
         &self.graph
     }
 
-    /// Memory budget enforced by the runner, if bounded.
-    pub fn budget(&self) -> Option<u64> {
-        self.runner.base().budget()
-    }
-
-    /// Resident device bytes held or planned by this runner.
-    pub fn resident_bytes(&self) -> u64 {
-        let (h, b) = (self.runner.held(), self.runner.base());
-        h.total()
-            .saturating_add(h.pending_var_bytes())
-            .saturating_add(b.beside)
-            .saturating_add(b.stage)
-            .max(b.planned())
-    }
-
     /// Bucketed launch row count for `rows`.
     pub fn bucket_rows(&self, rows: usize) -> usize {
         row_bucket(rows).min(self.max_rows).max(rows)

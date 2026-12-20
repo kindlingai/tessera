@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 use tessera_engine_hooks::{Error, resolve_activations, stored_device};
-use tessera_engine_settings::Reads;
 use tessera_engine_settings::progress::{Progress, Unit};
+use tessera_engine_settings::{Memory, Reads};
 use tessera_graph::{DimExpr, DimName, Graph, Shape, Size};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Plan, Recipe, Settings, Weight};
@@ -219,6 +219,24 @@ fn min_bounds(g: &Graph) -> Vec<(DimName, u64)> {
 impl Model {
     /// A runner for `graph`, else the interpreter.
     pub fn open(graph: Graph, recipe: &Recipe, settings: &Settings) -> Result<Self, Error> {
+        Self::open_with(graph, recipe, settings, true)
+    }
+
+    /// As `open`, without warming maximum bounds (for sparse-growth graphs).
+    pub(crate) fn open_lazy(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+    ) -> Result<Self, Error> {
+        Self::open_with(graph, recipe, settings, false)
+    }
+
+    fn open_with(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+        warm: bool,
+    ) -> Result<Self, Error> {
         let device = Device::guess(settings).with(recipe);
         let bounded: Vec<DimName> = (graph.dims.iter())
             .filter(|d| matches!(d.size, Size::Bounded(_)))
@@ -244,10 +262,15 @@ impl Model {
                     plans = Cache::default();
                     let plan = plans.lower(&graph, 0, &least, &device)?;
                     runner.replan(&plan)?;
-                    if tessera_run::check::active() && probe != least {
-                        let full = plans.lower(&graph, 0, &probe, &device)?;
-                        runner.replan(&full)?;
-                    }
+                }
+                if warm
+                    && probe != least
+                    && (tessera_run::sizer::counting()
+                        || tessera_run::check::active()
+                        || matches!(settings.memory, Memory::Bytes(_)))
+                {
+                    let (full, _) = plans.upto_shared(&graph, 0, &probe, &[], &device)?;
+                    runner.replan_shared(full)?;
                 }
                 Executor::Planned(Box::new(Planned {
                     runner,

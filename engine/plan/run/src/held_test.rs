@@ -144,6 +144,7 @@ fn release_subset_weights() {
     runner.drop_extra_weights(&base).unwrap();
     assert_eq!(runner.held().bytes(Slot::floats(0, 1024)).unwrap(), raw);
     assert_eq!(runner.held().total(), 4096 + 8192);
+    drop(runner);
 
     let tight = tessera_lower::Settings {
         memory: tessera_engine_settings::Memory::Bytes(12288),
@@ -260,4 +261,31 @@ fn sizer_tracks_ple() {
     drop((g0, g1));
     let _g2 = crate::sizer::track_ple(1536);
     assert_eq!(guard.sized().ple, 3072);
+}
+
+#[test]
+fn shared_budget_ledger() {
+    use tessera_engine_settings::{Memory, Pick, Settings};
+    let (a, b) = (scratch_plan(8192), scratch_plan(8192));
+    let cfg = Settings {
+        backend: Pick::Cpu,
+        memory: Memory::Bytes(12288),
+        ..Settings::default()
+    };
+    let r1 = crate::open(a.clone(), &cfg).expect("first fits");
+    // Passive sizer must not consume live runner budget.
+    {
+        let _g = crate::sizer::sizing();
+        let _p = crate::open(scratch_plan(32768), &cfg).expect("sizer ignores cap");
+    }
+    let err = crate::open(b.clone(), &cfg).err().expect("combined over");
+    assert!(matches!(
+        err,
+        crate::Error::OverBudget {
+            planned: 16384,
+            budget: 12288
+        }
+    ));
+    drop(r1);
+    let _r2 = crate::open(b, &cfg).expect("slot released on drop");
 }

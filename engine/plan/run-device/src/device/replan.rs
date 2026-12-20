@@ -114,7 +114,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     pub(crate) fn check_var_budget(&mut self, delta: u64) -> Result<(), Error> {
-        let Some(budget) = self.base.budget else {
+        let Some(budget) = self.base.avail_budget() else {
             return Ok(());
         };
         let sum_non_pager = |this: &Self| {
@@ -143,12 +143,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .pager
             .as_ref()
             .map_or(self.base.beside, |p| p.fixed_vram_bytes());
-        let min_planned = non_pager.saturating_add(pager_min);
-        if min_planned > budget {
-            return Err(Error::OverBudget {
-                planned: min_planned,
-                budget,
-            });
+        if let Some(err) = self.base.over_budget(non_pager.saturating_add(pager_min)) {
+            return Err(err);
         }
         if non_pager.saturating_add(pager_cur) > budget && self.pager.is_some() {
             self.clear_graphs()?;
@@ -164,9 +160,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .pager
             .as_ref()
             .map_or(self.base.beside, |p| p.vram_bytes());
-        let planned = non_pager.saturating_add(pager_now);
-        if planned > budget {
-            return Err(Error::OverBudget { planned, budget });
+        if let Some(err) = self.base.over_budget(non_pager.saturating_add(pager_now)) {
+            return Err(err);
         }
         Ok(())
     }
@@ -308,7 +303,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if plan.zoned() {
             return Err(Error::Zones);
         }
-        let Some(budget) = self.base.budget else {
+        let Some(budget) = self.base.avail_budget() else {
             return Ok(());
         };
         let min_plan = self.base.held.split_var_weights(plan, false);
@@ -457,24 +452,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         } else {
             plan_bytes
         };
-        if self
-            .base
-            .budget
-            .is_some_and(|l| trigger_bytes + reserve(self) > l)
-        {
+        let avail = self.base.avail_budget();
+        if avail.is_some_and(|l| trigger_bytes + reserve(self) > l) {
             reclaim(self, sum.as_deref_mut())?;
             self.stash.drop_idle();
             self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
         }
         let fixed = stage(self) + self.tap_stage.alloc_bytes();
 
-        let page_reserve = if self.base.budget.is_some_and(|l| trigger_bytes + fixed > l) {
+        let page_reserve = if avail.is_some_and(|l| trigger_bytes + fixed > l) {
             reserve(self)
         } else {
             fixed
         };
         if self.pager.is_none()
-            && self.base.budget.is_some_and(|l| trigger_bytes + fixed > l)
+            && avail.is_some_and(|l| trigger_bytes + fixed > l)
             && let Some(g) = sum.as_deref_mut()
         {
             g.pause()?;
@@ -520,20 +512,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         };
         let mut pre = pre_of(self, expanded);
-        if self
-            .base
-            .budget
-            .is_some_and(|l| pre + pager_min + reserve(self) > l)
+        if avail.is_some_and(|l| pre + pager_min + reserve(self) > l)
             && let Err(e) = reclaim(self, sum.as_deref_mut())
         {
             drop_new_pager(self);
             return Err(e);
         }
         if (self.stash.alloc_bytes() > 0 || self.tap_stage.alloc_bytes() > 0)
-            && self
-                .base
-                .budget
-                .is_some_and(|l| pre + pager_bytes + reserve(self) > l)
+            && avail.is_some_and(|l| pre + pager_bytes + reserve(self) > l)
         {
             self.stash.drop_idle();
             if let Err(e) = self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut()) {
@@ -556,7 +542,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let fixed_now = stage(self) + self.tap_stage.alloc_bytes();
         if self.stash.alloc_bytes() > 0
             && !plan.zoned()
-            && self.base.budget.is_some_and(|l| {
+            && avail.is_some_and(|l| {
                 pre_after + pager_min + reserve(self) > l && pre_after + pager_min + fixed_now <= l
             })
         {
@@ -565,7 +551,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if (drop_saves > 0 || pre_after < pre)
             && !plan.zoned()
             && (pending || plan.id == 0 || plan.id != self.base.plan.id)
-            && self.base.budget.is_some_and(|l| {
+            && avail.is_some_and(|l| {
                 pre + pager_bytes + reserve(self) > l && pre_after + pager_min + reserve(self) <= l
             })
         {
@@ -601,7 +587,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             drop_new_pager(self);
             return Err(e);
         }
-        let budget = self.base.budget.map(|l| l.saturating_sub(reserve(self)));
+        let budget = avail.map(|l| l.saturating_sub(reserve(self)));
         let extra = match paged::fit(&mut self.pager, self.ctx, pre, budget) {
             Ok(v) => v,
             Err(e) => {
@@ -612,7 +598,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         self.base.beside = extra;
         if self.tap_stage.alloc_bytes() > 0
-            && let Some(l) = self.base.budget
+            && let Some(l) = avail
         {
             let used = self.base.held.total().max(expanded) + extra + stage(self);
             if used + self.tap_stage.alloc_bytes() > l {
@@ -620,10 +606,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     drop_new_pager(self);
                     return Err(e);
                 }
-                let planned = used + self.tap_stage.alloc_bytes();
-                if self.tap_stage.alloc_bytes() > 0 && planned > l {
+                if self.tap_stage.alloc_bytes() > 0
+                    && let Some(err) = self.base.over_budget(used + self.tap_stage.alloc_bytes())
+                {
                     drop_new_pager(self);
-                    return Err(Error::OverBudget { planned, budget: l });
+                    return Err(err);
                 }
             }
         }
@@ -730,7 +717,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.retired.is_empty() || !self.evicted.is_empty() {
             self.retire(sum.as_deref_mut(), false)?;
         }
-        if let Some(limit) = self.base.budget {
+        if let Some(limit) = avail {
             let over = |r: &Self| r.base.held.total() + extra + reserve(r) > limit;
             if !self.mx4_kn.entries.is_empty() && over(self) {
                 reclaim(self, sum.as_deref_mut())?;
@@ -744,7 +731,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             tessera_gpukit::heap::trim_heap();
         }
         if self.tap_stage.alloc_bytes() > 0
-            && let Some(l) = self.base.budget
+            && let Some(l) = avail
         {
             let planned =
                 self.base.held.total() + extra + stage(self) + self.tap_stage.alloc_bytes();
@@ -752,8 +739,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
                 let planned =
                     self.base.held.total() + extra + stage(self) + self.tap_stage.alloc_bytes();
-                if self.tap_stage.alloc_bytes() > 0 && planned > l {
-                    return Err(Error::OverBudget { planned, budget: l });
+                if self.tap_stage.alloc_bytes() > 0
+                    && let Some(err) = self.base.over_budget(planned)
+                {
+                    return Err(err);
                 }
             }
         }
@@ -847,6 +836,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             Some(arc) => self.base.adopt_shared(arc),
             None => self.base.adopt(plan),
         }
+        self.sync_ledger();
         self.dirty = false;
         tessera_run::Run::note_cold_event(self);
         if let Some(t0) = compile_start {
@@ -966,7 +956,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .total()
                 .saturating_add(self.base.beside)
                 .saturating_add(self.base.stage)
-                .saturating_add(self.mx4_kn.bytes()),
+                .saturating_add(self.mx4_kn.bytes())
+                .saturating_add(self.base.other_bytes()),
         );
         self.base
             .held

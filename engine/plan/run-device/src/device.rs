@@ -953,6 +953,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
     fn clear_stash(&mut self) {
         self.stash.clear();
+        self.sync_ledger();
     }
     fn trim_caches(&mut self) -> Result<(), Error> {
         self.trim_caches_with(None, CacheTrim::Full)

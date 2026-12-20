@@ -113,11 +113,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             + base.beside
             + base.stage
             + self.tap_stage.alloc_bytes();
-        let headroom = base.budget.map(|l| l.saturating_sub(used) as usize);
+        let headroom = base.avail_budget().map(|l| l.saturating_sub(used) as usize);
         let Some(dst) = self.stash.ensure(self.ctx, total, headroom) else {
             self.stash.invalidate();
+            self.sync_ledger();
             return Ok(None);
         };
+        self.sync_ledger();
         let mut cursor = 0usize;
         for &(buf, off, len) in spans {
             if len == 0 {
@@ -172,5 +174,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.stash.invalidate();
         Ok(())
+    }
+
+    pub(crate) fn sync_ledger(&self) {
+        self.base.sync_ledger(
+            self.mx4_kn.bytes() + self.tap_stage.alloc_bytes() + self.stash.alloc_bytes(),
+        );
     }
 }

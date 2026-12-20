@@ -82,12 +82,12 @@ fn clef_warm_budget() {
     let head = open_head(&dir, bounds, &Overrides::default()).unwrap();
     let (hrec, g) = (rec(head.pins), sizer::sizing());
     let mut m = Model::open(head.graph.clone(), &hrec, &set(Memory::Device)).unwrap();
-    let (hi, _) = (g.sized(), m.warm_bounds().unwrap());
     let hw = g.sized();
+    m.warm_bounds().unwrap();
+    assert_eq!(g.sized(), hw);
     drop((m, g));
-    let hmid = Memory::Bytes(hi.weights + hi.scratch + (hw.scratch - hi.scratch) / 2);
-    let mut m = Model::open(head.graph, &hrec, &set(hmid)).unwrap();
-    assert!(hw.scratch > hi.scratch && m.warm_bounds().is_err());
+    let hmid = Memory::Bytes(hw.weights + hw.scratch / 2);
+    assert!(Model::open(head.graph, &hrec, &set(hmid)).is_err());
     let pipe = |r, s, c, b| json!({"rows": r, "fields": 8, "options": 16, "slots": s, "chunk_rows": c, "batch_rows": b});
     let cfg = |p| Overrides::new(Map::from_iter([("pipeline".into(), p)]));
     let open = |p, mem| {

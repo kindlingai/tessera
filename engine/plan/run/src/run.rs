@@ -52,6 +52,8 @@ pub struct Base {
     pub host_snaps: HashMap<(u32, u32), Vec<u8>>,
     /// Count of cold lower, alloc, compile, and capture events.
     pub cold_events: u64,
+    /// Process-wide live reservation slot, absent on passive sizers.
+    lease: Option<crate::ledger::Lease>,
 }
 /// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
 pub const STATE_SNAPS: usize = 4;
@@ -77,6 +79,12 @@ pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, u
 impl Base {
     /// Empty, with the plan budget `memory` gives on `platform`.
     pub fn new(memory: Memory, platform: &Platform) -> Self {
+        let mut base = Self::passive(memory, platform);
+        base.lease = Some(crate::ledger::Lease::claim(&platform.backend));
+        base
+    }
+    /// Passive runner state without a live reservation slot.
+    pub(crate) fn passive(memory: Memory, platform: &Platform) -> Self {
         // Discrete GPUs keep a tenth spare.
         let budget = match memory {
             Memory::Off => None,
@@ -88,6 +96,33 @@ impl Base {
         Self {
             budget,
             ..Self::default()
+        }
+    }
+    /// Bytes reserved by other live runners on the same backend.
+    pub fn other_bytes(&self) -> u64 {
+        self.lease.as_ref().map_or(0, |l| l.others())
+    }
+    /// Remaining budget after other live runners on the same backend.
+    pub fn avail_budget(&self) -> Option<u64> {
+        self.budget.map(|l| l.saturating_sub(self.other_bytes()))
+    }
+    /// Over-budget error when `local` plus peers exceeds `self.budget`.
+    pub fn over_budget(&self, local: u64) -> Option<Error> {
+        let budget = self.budget?;
+        let planned = local.saturating_add(self.other_bytes());
+        (planned > budget).then_some(Error::OverBudget { planned, budget })
+    }
+    /// Updates this runner's reservation in the shared backend ledger.
+    pub fn sync_ledger(&self, extra: u64) {
+        if let Some(lease) = &self.lease {
+            let held = self
+                .held
+                .total()
+                .saturating_add(self.held.pending_var_bytes())
+                .saturating_add(self.beside)
+                .saturating_add(self.stage)
+                .saturating_add(extra);
+            lease.set(held.max(self.planned().saturating_add(extra)));
         }
     }
     /// Extends a device-derived budget with external carveout bytes.
@@ -127,6 +162,7 @@ impl Base {
     pub fn adopt_shared(&mut self, plan: Arc<Plan>) {
         self.plan = plan;
         self.launches = OnceLock::new();
+        self.sync_ledger(0);
     }
     /// Releases cached unbound launch tables.
     pub fn clear_launches(&mut self) {
@@ -136,6 +172,7 @@ impl Base {
     pub fn swap(&mut self, plan: &mut Arc<Plan>) {
         std::mem::swap(&mut self.plan, plan);
         self.launches = OnceLock::new();
+        self.sync_ledger(0);
     }
     /// Whether `plan` is new here. Plans over several zones fail.
     pub fn fresh(&self, plan: &Plan) -> Result<bool, Error> {
@@ -156,10 +193,10 @@ impl Base {
         if plan.zoned() {
             return Err(Error::Zones);
         }
-        match self.budget {
-            Some(budget) if planned > budget => Err(Error::OverBudget { planned, budget }),
-            _ => Ok(()),
+        if let Some(err) = self.over_budget(planned) {
+            return Err(err);
         }
+        Ok(())
     }
     /// Checks `plan`'s zone and memory budget with `extra` bytes.
     pub fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
@@ -174,6 +211,7 @@ impl Base {
         if self.plan.buffers.get(b).is_some_and(|&cur| cur != need) {
             Arc::make_mut(&mut self.plan).buffers[b] = need;
         }
+        self.sync_ledger(0);
     }
     /// Syncs active plan buffer sizes for matching variable weight slots.
     pub fn sync_var_plan(&mut self, weight: u32, slot_bytes: usize, need: usize) {
@@ -200,6 +238,7 @@ impl Base {
                 }
             }
         }
+        self.sync_ledger(0);
     }
     /// As `fresh`, counting `extra` bytes held beside `plan`'s buffers.
     pub fn fresh_with(&self, plan: &Plan, extra: u64) -> Result<bool, Error> {

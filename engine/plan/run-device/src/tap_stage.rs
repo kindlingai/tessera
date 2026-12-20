@@ -107,6 +107,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 if self.tap_stage.slots.contains_key(&slot) {
                     self.ctx.finish()?;
                     self.tap_stage.slots.remove(&slot);
+                    self.sync_ledger();
                 }
                 Ok(TapStageOut::Done)
             }
@@ -146,7 +147,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             + self.stash.alloc_bytes()
             + self.tap_stage.alloc_bytes().saturating_sub(old);
         if base
-            .budget
+            .avail_budget()
             .is_some_and(|l| (cap as u64) > l.saturating_sub(used))
         {
             return Ok(TapStageOut::Unsupported);
@@ -154,6 +155,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if old > 0 {
             self.ctx.finish()?;
             self.tap_stage.slots.remove(&slot);
+            self.sync_ledger();
         }
         let buf = match DeviceBuffer::alloc(self.ctx, cap) {
             Ok(buf) => buf,
@@ -171,6 +173,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 live: false,
             },
         );
+        self.sync_ledger();
         Ok(TapStageOut::Addr { ptr, epoch })
     }
 
