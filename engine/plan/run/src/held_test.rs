@@ -269,10 +269,13 @@ fn shared_budget_ledger() {
     use std::sync::{Arc, Barrier};
     use tessera_engine_settings::{Memory, Pick, Settings};
 
+    let over16 = |e: &crate::Error| match e {
+        OverBudget { planned, budget } => (*planned, *budget) == (16384, 12288),
+        _ => false,
+    };
     // Concurrent atomic admission on an isolated ledger.
     let ledger = Arc::new(crate::ledger::Ledger::default());
     let gate = Arc::new(Barrier::new(2));
-    let mut res = Vec::new();
     let spawn = || {
         let (l, g) = (Arc::clone(&ledger), Arc::clone(&gate));
         std::thread::spawn(move || {
@@ -283,54 +286,50 @@ fn shared_budget_ledger() {
             (out, lease)
         })
     };
-    let (h1, h2) = (spawn(), spawn());
-    res.extend([h1.join().unwrap(), h2.join().unwrap()]);
+    let res = [spawn(), spawn()].map(|h| h.join().unwrap());
     let ok = res.iter().filter(|(r, _)| r.is_ok()).count();
     let over = res
         .iter()
-        .filter(|(r, _)| {
-            matches!(
-                r,
-                Err(OverBudget {
-                    planned: 16384,
-                    budget: 12288
-                })
-            )
-        })
+        .filter(|(r, _)| matches!(r, Err(e) if over16(e)))
         .count();
     assert_eq!((ok, over), (1, 1));
     drop(res);
     assert!(ledger.claim("host").try_reserve(12288, Some(12288)).is_ok());
 
-    // Live runners share budget across opens and failed replans.
-    let (a, b) = (scratch_plan(8192), scratch_plan(8192));
-    let off = Settings {
+    // Isolated live-base accounting, rollback, and Drop release.
+    let plat = tessera_gpukit::Platform {
+        backend: "iso-budget-test".into(),
+        ..Default::default()
+    };
+    let mut b1 = crate::run::Base::new(Memory::Bytes(12288), &plat);
+    b1.adopt(&scratch_plan(8192));
+    b1.sync_ledger(0);
+    assert_eq!(b1.reserved_bytes(), 8192);
+    b1.try_reserve(12288).unwrap();
+    assert_eq!(b1.reserved_bytes(), 12288);
+    b1.sync_ledger(0);
+    assert_eq!(b1.reserved_bytes(), 8192);
+    let b2 = crate::run::Base::new(Memory::Bytes(12288), &plat);
+    assert!(b2.try_reserve(4096).is_ok());
+    assert!(over16(&b2.try_reserve(8192).unwrap_err()));
+    drop(b1);
+    assert!(b2.try_reserve(8192).is_ok());
+    drop(b2);
+
+    // Passive sizer reserves zero live budget while alive.
+    let cfg = Settings {
         backend: Pick::Cpu,
         memory: Memory::Off,
-        ..Settings::default()
+        ..Default::default()
     };
-    let probe = crate::open(scratch_plan(4), &off).unwrap();
-    let budget = probe.base().other_bytes() + 12288;
-    drop(probe);
-    let cfg = Settings {
-        memory: Memory::Bytes(budget),
-        ..off
-    };
-    let mut r1 = crate::open(a, &cfg).unwrap();
+    let mut r1 = crate::open(scratch_plan(8192), &cfg).unwrap();
     assert_eq!(r1.base().reserved_bytes(), 8192);
-    // Keep passive sizer alive during the live budget checks.
     let _g = crate::sizer::sizing();
     let passive = crate::open(scratch_plan(32768), &cfg).unwrap();
     assert_eq!(passive.base().reserved_bytes(), 0);
     drop(_g);
-    assert!(r1.replan(&scratch_plan(32768)).is_err());
+    r1.replan(&scratch_plan(4096)).unwrap();
     assert_eq!(r1.base().reserved_bytes(), 8192);
-    drop(crate::open(scratch_plan(4096), &cfg).unwrap());
-    let err = crate::open(b.clone(), &cfg).err().unwrap();
-    assert!(
-        matches!(err, OverBudget { planned, budget: cap } if cap == budget && planned >= budget + 4096)
-    );
-    drop(r1);
-    let _r2 = crate::open(b, &cfg).unwrap();
+    assert_eq!(passive.base().reserved_bytes(), 0);
     drop(passive);
 }

@@ -159,6 +159,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.clear_graphs()?;
                 if let Some(pager) = self.pager.as_mut() {
                     if let Err(e) = pager.fit_need(self.ctx, non_pager, budget) {
+                        self.base.beside = pager.vram_bytes();
                         self.dirty = true;
                         return Err(e);
                     }
@@ -605,6 +606,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             Ok(v) => v,
             Err(e) => {
                 drop_new_pager(self);
+                self.base.beside = self.pager.as_ref().map_or(0, |p| p.vram_bytes());
                 self.dirty = true;
                 return Err(e);
             }

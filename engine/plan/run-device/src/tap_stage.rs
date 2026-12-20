@@ -155,7 +155,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(TapStageOut::Unsupported);
         }
         if old > 0 {
-            self.ctx.finish()?;
+            if let Err(e) = self.ctx.finish() {
+                self.sync_ledger();
+                return Err(e.into());
+            }
             self.tap_stage.slots.remove(&slot);
         }
         let buf = match DeviceBuffer::alloc(self.ctx, cap) {
