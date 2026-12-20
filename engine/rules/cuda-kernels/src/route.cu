@@ -372,6 +372,33 @@ struct RouteStreamSmem {
     u32 i[WARPS], nan[WARPS], pick[ROUTE_MAX_K];
 };
 
+template <u32 THREADS, bool EXT_BF16, bool KEEP_SC>
+TESSERA_FN bool route_block_load4(
+    const float* scores, const u8* bias, u64 base, u32 tid, u32 width, u32 has_bias,
+    u32 bias_bf16, u32 scores_bf16, u32 add_bf16, float neg_inf, u64 (&rk)[4], float (&rs)[4]) {
+    bool lane_bad = false;
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) {
+        u32 idx = tid + j * THREADS;
+        if (idx < width) {
+            float sc = EXT_BF16 ? route_score_at(scores, base + idx, scores_bf16) : scores[base + idx];
+            if (!(sc < route_pos_inf())) lane_bad = true;
+            float v = (has_bias != 0u)
+                ? (EXT_BF16 ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : (sc + route_bias_at(bias, idx, bias_bf16)))
+                : sc;
+            rk[j] = route_pack_key(v, idx, neg_inf);
+            if constexpr (KEEP_SC) rs[j] = sc;
+        } else {
+            rk[j] = 0ull;
+            if constexpr (KEEP_SC) rs[j] = 0.0f;
+        }
+    }
+#define ROUTE_SWAP4(a, b) if (rk[b] > rk[a]) { u64 tk = rk[a]; rk[a] = rk[b]; rk[b] = tk; if constexpr (KEEP_SC) { float ts = rs[a]; rs[a] = rs[b]; rs[b] = ts; } }
+    ROUTE_SWAP4(0, 1); ROUTE_SWAP4(2, 3); ROUTE_SWAP4(0, 2); ROUTE_SWAP4(1, 3); ROUTE_SWAP4(1, 2);
+#undef ROUTE_SWAP4
+    return route_warp_any(lane_bad);
+}
+
 #if defined(TESSERA_CUDA)
 TESSERA_FN u64 route_shfl_xor_u64(u64 val, int mask) {
     u32 lo = __shfl_xor_sync(0xffffffffu, u32(val), mask);
@@ -464,23 +491,11 @@ TESSERA_FN void route_block_topk_bitonic(
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     float neg_inf = route_neg_inf();
     u64 base = u64(row) * width, rk[4];
-    bool lane_bad = false;
-#pragma unroll
-    for (u32 j = 0u; j < 4u; j++) {
-        u32 idx = tid + j * THREADS;
-        if (idx < width) {
-            float sc = EXT_BF16 ? route_score_at(scores, base + idx, scores_bf16) : scores[base + idx];
-            if (!(sc < route_pos_inf())) lane_bad = true;
-            float v = (has_bias != 0u)
-                ? (EXT_BF16 ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : (sc + route_bias_at(bias, idx, bias_bf16)))
-                : sc;
-            rk[j] = route_pack_key(v, idx, neg_inf);
-        } else rk[j] = 0ull;
-    }
-    if (lane == 0u) sm.nan[warp] = route_warp_any(lane_bad) ? 1u : 0u;
-#define ROUTE_SWAP_K(a, b) if (rk[b] > rk[a]) { u64 tk = rk[a]; rk[a] = rk[b]; rk[b] = tk; }
-    ROUTE_SWAP_K(0, 1); ROUTE_SWAP_K(2, 3); ROUTE_SWAP_K(0, 2); ROUTE_SWAP_K(1, 3); ROUTE_SWAP_K(1, 2);
-#undef ROUTE_SWAP_K
+    float rs_unused[4];
+    bool w_bad = route_block_load4<THREADS, EXT_BF16, false>(
+        scores, bias, base, tid, width, has_bias, bias_bf16, scores_bf16, add_bf16, neg_inf,
+        rk, rs_unused);
+    if (lane == 0u) sm.nan[warp] = w_bad ? 1u : 0u;
     u64 top = rk[0];
     route_bitonic_sort32_desc(top, lane);
     u32 src = (top != 0ull) ? ((0xffffffffu - u32(top)) & 31u) : 32u;
@@ -538,24 +553,10 @@ TESSERA_FN void route_block_topk(
     u64 base = u64(row) * width;
     u64 rk[4];
     float rs[4];
-    bool lane_bad = false;
-#pragma unroll
-    for (u32 j = 0u; j < 4u; j++) {
-        u32 idx = tid + j * THREADS;
-        if (idx < width) {
-            float sc = EXT_BF16 ? route_score_at(scores, base + idx, scores_bf16) : scores[base + idx];
-            if (!(sc < route_pos_inf())) lane_bad = true;
-            float v = (has_bias != 0u)
-                ? (EXT_BF16 ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : (sc + route_bias_at(bias, idx, bias_bf16)))
-                : sc;
-            rk[j] = route_pack_key(v, idx, neg_inf); rs[j] = sc;
-        } else { rk[j] = 0ull; rs[j] = 0.0f; }
-    }
-    bool w_bad = route_warp_any(lane_bad);
+    bool w_bad = route_block_load4<THREADS, EXT_BF16, true>(
+        scores, bias, base, tid, width, has_bias, bias_bf16, scores_bf16, add_bf16, neg_inf,
+        rk, rs);
     if (lane == 0u) sm.nan[warp] = w_bad ? 1u : 0u;
-#define ROUTE_SWAP(a, b) if (rk[b] > rk[a]) { u64 tk = rk[a]; rk[a] = rk[b]; rk[b] = tk; float ts = rs[a]; rs[a] = rs[b]; rs[b] = ts; }
-    ROUTE_SWAP(0, 1); ROUTE_SWAP(2, 3); ROUTE_SWAP(0, 2); ROUTE_SWAP(1, 3); ROUTE_SWAP(1, 2);
-#undef ROUTE_SWAP
     u32 head = 0u;
     for (u32 p = 0u; p < k; p++) {
         u64 bk = (head == 0u) ? rk[0] : (head == 1u) ? rk[1] : (head == 2u) ? rk[2] : (head == 3u) ? rk[3] : 0ull, mk = bk;
