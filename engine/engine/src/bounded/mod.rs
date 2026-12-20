@@ -3,7 +3,9 @@
 use crate::ranks::BOUNDED_OPS;
 use crate::{Engine, Error, Head, Row, ends};
 use tessera_engine_comm::{Reader, Writer};
-pub(crate) use tessera_engine_forward::bounded_kv::{check_recipe, localize, rewrite};
+pub(crate) use tessera_engine_forward::bounded_kv::{
+    check_float_kept, check_recipe, localize, placement, rewrite,
+};
 use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvPlan, BoundedStats, chunk_picks, global_kept_bytes,
 };

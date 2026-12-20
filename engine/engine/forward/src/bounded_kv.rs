@@ -803,7 +803,7 @@ pub fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&Place>) 
 }
 
 /// A placement error with `message`.
-fn placement(message: String) -> Error {
+pub fn placement(message: String) -> Error {
     let error = TypeError {
         kind: ErrorKind::Placement,
         message,
@@ -812,7 +812,7 @@ fn placement(message: String) -> Error {
 }
 
 /// Fails when `form` is not a float dtype.
-fn check_float_kept(form: &str) -> Result<(), Error> {
+pub fn check_float_kept(form: &str) -> Result<(), Error> {
     if tessera_graph::DType::float_named(form).is_some() {
         return Ok(());
     }
