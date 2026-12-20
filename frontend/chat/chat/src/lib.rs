@@ -1,8 +1,9 @@
 //! Chat templates, and parsers for the replies a model writes.
 
-tessera_automod::dir!("src", private, skip = ["dialect", "native"]);
+tessera_automod::dir!("src", private, skip = ["dialect", "native", "response"]);
 mod dialect;
 mod native;
+mod response;
 
 pub use config::ChatSettings;
 pub use dialect::{DIALECTS, Dialect};

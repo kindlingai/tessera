@@ -7,7 +7,6 @@ use std::path::Path;
 
 /// Arguments parsed from `dir!(...)`.
 struct Args {
-    path: String,
     private: bool,
     skip: BTreeSet<String>,
 }
@@ -21,16 +20,15 @@ pub fn dir(input: TokenStream) -> TokenStream {
     }
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "proc-macro reads Cargo manifest dir"
-)]
 fn expand(input: TokenStream) -> Result<TokenStream, String> {
     let args = parse_args(input)?;
-    let root = std::env::var("CARGO_MANIFEST_DIR")
-        .map_err(|_| "CARGO_MANIFEST_DIR is not set".to_string())?;
-    let dir = Path::new(&root).join(&args.path);
-    let mods = scan_dir(&dir, &args.skip)?;
+    let file = Span::call_site()
+        .local_file()
+        .ok_or_else(|| "cannot determine calling source file".to_string())?;
+    let dir = file
+        .parent()
+        .ok_or_else(|| format!("calling file `{}` has no parent", file.display()))?;
+    let mods = scan_dir(dir, &args.skip)?;
 
     let mut out = String::new();
     for name in mods {
@@ -91,9 +89,8 @@ fn parse_args(input: TokenStream) -> Result<Args, String> {
     if tokens.is_empty() {
         return Err("expected directory path string literal".to_string());
     }
-    let path = parse_string(&tokens[0])?;
+    let _path = parse_string(&tokens[0])?;
     let mut args = Args {
-        path,
         private: false,
         skip: BTreeSet::new(),
     };
