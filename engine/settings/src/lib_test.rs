@@ -25,7 +25,7 @@ fn ledger_atomic_admission() {
     let (l, g) = (Ledger::default(), Arc::new(Barrier::new(2)));
     let (l2, g2) = (l.clone(), g.clone());
     let run = |l: Ledger, g: Arc<Barrier>| {
-        let s = l.claim("host", None);
+        let s = l.claim("host");
         ((g.wait(), s.try_reserve(8192, Some(12288)), g.wait()).1, s)
     };
     let t = std::thread::spawn(move || run(l2, g2));
@@ -33,6 +33,5 @@ fn ledger_atomic_admission() {
     let pair = if a.0.is_ok() { (a.0, b.0) } else { (b.0, a.0) };
     assert_eq!(pair, (Ok(0), Err((16384, 12288))));
     drop((a, b));
-    let s = l.claim("host", None);
-    assert!(s.try_reserve(12288, Some(12288)).is_ok());
+    assert!(l.claim("host").try_reserve(12288, Some(12288)).is_ok());
 }

@@ -95,7 +95,7 @@ impl Base {
     /// Empty, sharing `settings.ledger` on `platform`.
     pub fn for_settings(settings: &Settings, platform: &Platform) -> Self {
         let mut base = Self::new(settings.memory, platform);
-        base.lease = Some(settings.ledger.claim(&platform.backend, settings.device));
+        base.lease = Some(settings.ledger.claim(&platform.backend));
         base
     }
     /// Bytes reserved by other live runners on the same backend.

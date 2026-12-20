@@ -300,7 +300,7 @@ fn shared_budget_ledger() {
     assert!(
         crate::run::Base::for_settings(&dev1, &plat)
             .try_reserve(8192)
-            .is_ok()
+            .is_err()
     );
     assert!(
         crate::run::Base::for_settings(&fresh, &plat)

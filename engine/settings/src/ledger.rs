@@ -3,12 +3,10 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-type Key = (&'static str, usize);
-
 #[derive(Default)]
 struct Entries {
-    /// Live `(key, bytes)` by slot, `None` when released.
-    slots: Vec<Option<(Key, u64)>>,
+    /// Live `(backend, bytes)` by slot, `None` when released.
+    slots: Vec<Option<(&'static str, u64)>>,
     /// Free slot indices for reuse.
     free: Vec<usize>,
 }
@@ -42,12 +40,12 @@ fn intern(backend: &str) -> &'static str {
     }
 }
 
-fn sum_others(g: &Entries, id: usize, key: Key) -> u64 {
+fn sum_others(g: &Entries, id: usize, backend: &'static str) -> u64 {
     let mut sum = 0u64;
     for (i, slot) in g.slots.iter().enumerate() {
         if i != id
-            && let Some((k, bytes)) = *slot
-            && k == key
+            && let Some((be, bytes)) = *slot
+            && be == backend
         {
             sum = sum.saturating_add(bytes);
         }
@@ -56,24 +54,24 @@ fn sum_others(g: &Entries, id: usize, key: Key) -> u64 {
 }
 
 impl Ledger {
-    /// Claims a slot on `(backend, device)` in this ledger.
-    pub fn claim(&self, backend: &str, device: Option<usize>) -> Lease {
-        let key = (intern(backend), device.unwrap_or(0));
+    /// Claims a slot on `backend` in this ledger.
+    pub fn claim(&self, backend: &str) -> Lease {
+        let backend = intern(backend);
         let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let id = match g.free.pop() {
             Some(at) => {
-                g.slots[at] = Some((key, 0));
+                g.slots[at] = Some((backend, 0));
                 at
             }
             None => {
-                g.slots.push(Some((key, 0)));
+                g.slots.push(Some((backend, 0)));
                 g.slots.len() - 1
             }
         };
         Lease {
             ledger: Arc::clone(&self.0),
             id,
-            key,
+            backend,
         }
     }
 }
@@ -82,7 +80,7 @@ impl Ledger {
 pub struct Lease {
     ledger: Arc<Mutex<Entries>>,
     id: usize,
-    key: Key,
+    backend: &'static str,
 }
 
 impl Lease {
@@ -90,7 +88,7 @@ impl Lease {
     pub fn set(&self, bytes: u64) {
         let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = g.slots.get_mut(self.id) {
-            *slot = Some((self.key, bytes));
+            *slot = Some((self.backend, bytes));
         }
     }
 
@@ -106,7 +104,7 @@ impl Lease {
     /// Atomically checks `budget` and raises this slot to `bytes`.
     pub fn try_reserve(&self, bytes: u64, budget: Option<u64>) -> Result<u64, (u64, u64)> {
         let mut g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        let others = sum_others(&g, self.id, self.key);
+        let others = sum_others(&g, self.id, self.backend);
         if let Some(limit) = budget {
             let planned = bytes.saturating_add(others);
             if planned > limit {
@@ -115,14 +113,14 @@ impl Lease {
         }
         let slot = &mut g.slots[self.id];
         let prev = slot.map_or(0, |(_, b)| b);
-        *slot = Some((self.key, prev.max(bytes)));
+        *slot = Some((self.backend, prev.max(bytes)));
         Ok(prev)
     }
 
-    /// Bytes reserved by other live runners on this device.
+    /// Bytes reserved by other live runners on this backend.
     pub fn others(&self) -> u64 {
         let g = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        sum_others(&g, self.id, self.key)
+        sum_others(&g, self.id, self.backend)
     }
 }
 
