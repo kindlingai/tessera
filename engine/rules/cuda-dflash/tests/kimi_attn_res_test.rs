@@ -124,9 +124,7 @@ fn kar_lower_parity() {
             mk(&[wu], w_bf, 1.0, sp, &mut rng),
             mk(&[1, wu], w_bf, (wu as f32).sqrt().recip(), sp, &mut rng),
         ];
-        if norm {
-            ws.push(mk(&[wu], w_bf, 1.0, false, &mut rng));
-        }
+        ws.extend(norm.then(|| mk(&[wu], w_bf, 1.0, false, &mut rng)));
         let ins = [
             mk(&[r, pr * wu], bf, 0.5, false, &mut rng),
             mk(&[r, wu], bf, 0.5, false, &mut rng),
