@@ -6,7 +6,7 @@ use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
-use tessera_engine_settings::Memory;
+use tessera_engine_settings::Settings;
 use tessera_gpukit::{Limits, Platform};
 use tessera_jit::batch::run_groups;
 use tessera_jit::exec::{self, ArgVal, Grid};
@@ -99,13 +99,13 @@ pub(crate) fn decode_launch(
 impl Runner {
     pub fn new(
         plan: Plan,
-        lanes: usize,
+        settings: &Settings,
         precision: Precision,
-        memory: Memory,
         compiles: bool,
     ) -> Result<Self, Error> {
+        let lanes = settings.host_lanes;
         let mut runner = Self {
-            base: Base::new(memory, &Platform::host(Limits::host(lanes))),
+            base: Base::for_settings(settings, &Platform::host(Limits::host(lanes))),
             bodies: Vec::new(),
             compiled: Vec::new(),
             known: HashMap::new(),

@@ -724,7 +724,7 @@ impl Sizer {
             (guard.live.len() - 1, other)
         };
         let plat = platform(settings);
-        let mut base = Base::passive(settings.memory, &plat);
+        let mut base = Base::new(settings.memory, &plat);
         if settings.memory == Memory::Device {
             base.extend_budget(attic(settings));
             base.reserve = other_live;

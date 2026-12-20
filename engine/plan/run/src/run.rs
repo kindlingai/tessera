@@ -7,7 +7,7 @@ use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::{ops::Range, path::PathBuf};
-use tessera_engine_settings::{Memory, Reads, progress::Progress};
+use tessera_engine_settings::{Lease, Memory, Reads, Settings, progress::Progress};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
@@ -52,8 +52,8 @@ pub struct Base {
     pub host_snaps: HashMap<(u32, u32), Vec<u8>>,
     /// Count of cold lower, alloc, compile, and capture events.
     pub cold_events: u64,
-    /// Process-wide live reservation slot, absent on passive sizers.
-    lease: Option<crate::ledger::Lease>,
+    /// Shared live reservation slot, absent on passive sizers.
+    lease: Option<Lease>,
 }
 /// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
 pub const STATE_SNAPS: usize = 4;
@@ -79,12 +79,6 @@ pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, u
 impl Base {
     /// Empty, with the plan budget `memory` gives on `platform`.
     pub fn new(memory: Memory, platform: &Platform) -> Self {
-        let mut base = Self::passive(memory, platform);
-        base.lease = Some(crate::ledger::Lease::claim(&platform.backend));
-        base
-    }
-    /// Passive runner state without a live reservation slot.
-    pub(crate) fn passive(memory: Memory, platform: &Platform) -> Self {
         // Discrete GPUs keep a tenth spare.
         let budget = match memory {
             Memory::Off => None,
@@ -97,6 +91,12 @@ impl Base {
             budget,
             ..Self::default()
         }
+    }
+    /// Empty, sharing `settings.ledger` on `platform`.
+    pub fn for_settings(settings: &Settings, platform: &Platform) -> Self {
+        let mut base = Self::new(settings.memory, platform);
+        base.lease = Some(settings.ledger.claim(&platform.backend, settings.device));
+        base
     }
     /// Bytes reserved by other live runners on the same backend.
     pub fn other_bytes(&self) -> u64 {
@@ -118,7 +118,10 @@ impl Base {
     /// Atomically checks `self.budget` and reserves `local` bytes.
     pub fn try_reserve(&self, local: u64) -> Result<(), Error> {
         match &self.lease {
-            Some(l) => l.try_reserve(local, self.budget).map(|_| ()),
+            Some(l) => l
+                .try_reserve(local, self.budget)
+                .map(|_| ())
+                .map_err(|(planned, budget)| Error::OverBudget { planned, budget }),
             None => self.over_budget(local).map_or(Ok(()), Err),
         }
     }
