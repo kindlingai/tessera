@@ -332,34 +332,45 @@ fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
 }
 #[test]
 fn warm_oom_policy() {
-    let g = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
-    let (r, at) = (Recipe::default(), |memory| Settings {
-        memory,
-        ..host_settings()
-    });
-    let open = |m| Engine::open(g.clone(), 128, &r, &at(m));
+    let mut mc = mla::Config::glm53_small();
+    (mc.stack.max_seqs, mc.stack.max_context) = (1, 4096);
+    let (g, r) = (mla::stepper::<mla::RotatedMoe>(&mc), Recipe::default());
+    let open = |m| {
+        let mut s = host_settings();
+        s.memory = m;
+        Engine::open(g.clone(), 4096, &r, &s)
+    };
     let oom = || open(Memory::Bytes(1)).err().unwrap();
     let wb = |c, m, k, e| warm_bucket((c, false, m), ("decode", k, 1), Err(e));
     let d1 = wb(false, true, 1, oom()).unwrap_err();
     let off = wb(true, false, 8, Error::Stateful).unwrap_err();
     assert!(d1.contains("startup") && off.contains("offline"));
     assert!(wb(false, false, 8, oom()).is_ok() && wb(false, true, 1, Error::Stateful).is_ok());
-    let cap = Memory::Bytes(open(Memory::Off).unwrap().bytes());
+    let mut p = open(Memory::Off).unwrap();
+    p.warm_minimal(1, false).unwrap();
+    let min_d1 = p.bytes();
+    p.warm_at(1, false, 1).unwrap();
+    let deep_d1 = p.bytes();
+    p.warm_minimal(16, true).unwrap();
+    let min16 = p.bytes();
+    p.warm_at(128, true, 128).unwrap();
+    assert!(min_d1 < deep_d1 && deep_d1 < min16 && min16 < p.bytes());
     let mut o = ranked(Ranks::default(), Vec::new());
+    o.max_batch_rows = Some(1);
+    check_lowering(&o, &mut open(Memory::Bytes(min_d1)).unwrap(), None).unwrap();
     o.max_batch_rows = Some(128);
-    let e = check_lowering(&o, &mut open(cap).unwrap(), None).unwrap_err();
-    assert!(e.contains("startup") && e.contains("phase=prefill, rows=128"));
-    o.max_batch_rows = Some(4);
-    check_lowering(&o, &mut open(cap).unwrap(), Some(32)).unwrap();
+    let e = check_lowering(&o, &mut open(Memory::Bytes(deep_d1)).unwrap(), None).unwrap_err();
+    assert!(e.contains("startup") && e.contains("phase=prefill, rows=16"));
+    check_lowering(&o, &mut open(Memory::Bytes(min16)).unwrap(), None).unwrap();
     let ([lead, other], g1) = (pair(), g.clone());
-    let run = move |ranks, m, g| {
-        let (s, mut o, r) = (at(m), ranked(ranks, Vec::new()), Recipe::default());
-        o.max_batch_rows = Some(128);
-        let l = o.ranks.rejoin(&s, &r).unwrap();
-        check_lowering(&o, &mut o.ranks.open(l, g, 128, (&r, &s)).unwrap(), None)
+    let run = move |ranks, g| {
+        let (s, mut o) = (host_settings(), ranked(ranks, Vec::new()));
+        let mut rf = Recipe::default();
+        (rf.favor, o.max_batch_rows, o.require_fast_path) = (Some("nope".into()), Some(1), true);
+        let l = o.ranks.rejoin(&s, &rf).unwrap();
+        check_lowering(&o, &mut o.ranks.open(l, g, 4096, (&rf, &s)).unwrap(), None)
     };
-    let t = std::thread::spawn(move || run(other, cap, g1));
-    for res in [run(lead, Memory::Off, g), t.join().unwrap()] {
-        assert!(res.unwrap_err().contains("rank 1: startup"));
-    }
+    let t = std::thread::spawn(move || run(other, g1));
+    let (r0, r1) = (run(lead, g).unwrap_err(), t.join().unwrap().unwrap_err());
+    assert!(r0.contains("rank 0:") && r1.contains("rank 0:"));
 }
