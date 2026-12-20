@@ -105,23 +105,40 @@ fn kar_lower_parity() {
             .collect()
     };
     let cases = [
-        (4, 8, 7168, true, false, 0, 1e-5),
-        (8, 3, 7168, false, false, 0, 1e-5),
-        (16, 4, 12288, true, false, 0, 1e-5),
-        (4, 8, 7168, true, false, 1, 2e-2),
-        (4, 8, 7168, true, false, 2, 2e-2),
-        (1024, 8, 7168, true, true, 0, 2e-2),
+        (4, 8, 7168, true, false, 0, 1e-5, false),
+        (8, 3, 7168, false, false, 0, 1e-5, false),
+        (16, 4, 12288, true, false, 0, 1e-5, false),
+        (4, 8, 7168, true, false, 1, 2e-2, false),
+        (4, 8, 7168, true, false, 2, 2e-2, false),
+        (1024, 8, 7168, true, true, 0, 2e-2, false),
+        (12, 7, 7168, true, true, 0, 2e-2, true),
     ];
-    for (rows, prev, w, norm, bf, mix, tol) in cases {
+    for (rows, prev, w, norm, bf, mix, tol, sparse) in cases {
         let (dt, w_bf) = (if bf { DType::Bf16 } else { DType::F32 }, bf || mix > 0);
         let g = kar_graph(prev, w, norm, dt, mix);
         let d = Device::guess(&set).pinned(pin(if w_bf { BF16_FORM } else { F32_FORM }));
         let p = lower(&g, 0, &[(Rows, rows)], &d).unwrap();
         assert!(p.steps.iter().any(|s| s.rule == RULE));
         let (r, pr, wu) = (rows as usize, prev as usize, w as usize);
+        let mk_w = |sh: &[usize], sc: f32, r: &mut Noise| {
+            let v: Vec<f32> = (0..wu)
+                .map(|i| {
+                    if sparse && i % 7 != 0 {
+                        1e-40
+                    } else {
+                        r.draw() * sc
+                    }
+                })
+                .collect();
+            if w_bf {
+                Tensor::from_bytes(sh.to_vec(), DType::Bf16, &BF16_FORM.pack(&v))
+            } else {
+                Tensor::f32(sh.to_vec(), v)
+            }
+        };
         let mut ws = vec![
-            mk(&[wu], w_bf, 1.0, &mut rng),
-            mk(&[1, wu], w_bf, (wu as f32).sqrt().recip(), &mut rng),
+            mk_w(&[wu], 1.0, &mut rng),
+            mk_w(&[1, wu], (wu as f32).sqrt().recip(), &mut rng),
         ];
         if norm {
             ws.push(mk(&[wu], w_bf, 1.0, &mut rng));
