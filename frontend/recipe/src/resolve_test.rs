@@ -62,8 +62,13 @@ fn resolve_vectors() {
         ("2.0.0+build", "invalid schema"),
     ] {
         let bad = json!({"model": {"schema": ver, "kind": "model", "model": {"id": "x"}, "variants": []}, "overlays": [], "machine": {"backend": "cuda"}, "ask": {}});
-        let msg = s.call("resolve", &bad, &mut []).unwrap_err().to_string();
-        assert!(msg.contains(want), "{ver}: {msg}");
+        assert!(
+            s.call("resolve", &bad, &mut [])
+                .unwrap_err()
+                .to_string()
+                .contains(want),
+            "{ver}"
+        );
     }
     for (b, a) in [
         ("metal", ""),
@@ -74,8 +79,9 @@ fn resolve_vectors() {
         let mut prev = 0u64;
         for g in [1, 4, 7, 8, 9, 12, 16, 24, 32, 48, 64, 96, 128, 256, 512] {
             let inp = json!({"backend": b, "device_arch": a, "memory_gib": g});
-            let out = s.call("syntheticMachine", &inp, &mut []).unwrap();
-            let r = out["room_bytes"].as_u64().unwrap();
+            let r = s.call("syntheticMachine", &inp, &mut []).unwrap()["room_bytes"]
+                .as_u64()
+                .unwrap();
             assert!(r >= prev, "{b}.{a}@{g}G: {prev}->{r}");
             prev = r;
         }
@@ -86,20 +92,7 @@ fn resolve_vectors() {
 fn v2_runtime() {
     use crate::v2::{Ask, Machine, check_overlay, classify, load_overlay, open_local, resolve};
     let doc: Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
-    let m = Machine {
-        backend: "cuda".into(),
-        device_arch: "sm_121".into(),
-        device: "GB10".into(),
-        nodes: 2,
-        fabric: Some("ring".into()),
-        shares_host_memory: true,
-        device_memory_bytes: 128u64 << 30,
-        host_memory_bytes: 128u64 << 30,
-        room_bytes: 120u64 << 30,
-        host_room_bytes: 120u64 << 30,
-        reserve_bytes: None,
-        tesserax: Some("0.8.2".into()),
-    };
+    let m: Machine = serde_json::from_value(json!({"backend": "cuda", "device_arch": "sm_121", "device": "GB10", "nodes": 2, "fabric": "ring", "shares_host_memory": true, "device_memory_bytes": 128u64 << 30, "host_memory_bytes": 128u64 << 30, "room_bytes": 120u64 << 30, "host_room_bytes": 120u64 << 30, "tesserax": "0.8.2"})).unwrap();
     let c = classify(&m).unwrap();
     assert_eq!(
         (c.ram_step, c.class.as_str()),
@@ -147,8 +140,10 @@ fn v2_runtime() {
     assert!(check_overlay(&ok, "git+x").is_ok());
 
     // Pinned kindling ref resolves v2 and falls back to v1.
-    let cache = tessera_testkit::scratch("v2-cache");
-    let pin = "0123456789abcdef0123456789abcdef01234567";
+    let (cache, pin) = (
+        tessera_testkit::scratch("v2-cache"),
+        "0123456789abcdef0123456789abcdef01234567",
+    );
     let root = cache.join("kindling").join(pin);
     fs::create_dir_all(root.join("old/cuda/1x")).unwrap();
     wf(
@@ -189,7 +184,7 @@ fn v2_runtime() {
     let p2p_ov = json!({"schema": "2.0.0", "kind": "overlays", "model_id": "p2p", "overlays": {"cuda": {"weights": {"revision": "v2", "extra_magnets": {"clip": null}}}}});
     let bad_ov = json!({"schema": "2.0.0", "kind": "overlays", "model_id": "p2p", "overlays": {"cuda": {"weights": {"magnet": "http://bad"}}}});
     assert!(check_overlay(&p2p_ov, "git+x").is_ok() && check_overlay(&bad_ov, "git+x").is_err());
-    let pb = crate::v2::Bundle {
+    let mut pb = crate::v2::Bundle {
         model: p2p_model,
         overlays: vec![crate::v2::OverlayDoc {
             doc: p2p_ov,
@@ -212,5 +207,20 @@ fn v2_runtime() {
     assert!(
         !pr.weights.extra_magnets.contains_key("clip")
             && pr.weights.extra_magnets["draft"] == draft
+    );
+
+    // Explicit ask.variant filters unrelated variant notes in require_recipe.
+    (pb.model, pb.overlays) = (model.clone(), vec![]);
+    pb.model["variants"][0]["min_kv"] = json!("bf16");
+    let mut small = m1;
+    (small.device_memory_bytes, small.room_bytes) = (18 << 30, 18 << 30);
+    let ask: Ask = serde_json::from_value(json!({"variant": "k4", "kv_dtype": "fp8"})).unwrap();
+    let msg =
+        crate::v2::require_recipe(&resolve(&pb, &[], &small, &ask).unwrap(), "demo-llm", &ask)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        msg.contains("does not fit") && !msg.contains("min_kv"),
+        "{msg}"
     );
 }

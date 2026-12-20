@@ -359,6 +359,19 @@ function contextFor(pool, slots, nativeMax) {
   return cap > 0 ? Math.min(nativeMax, Math.floor(cap / slots)) : 0;
 }
 
+function bestSlot(pool, slotList, nativeMax) {
+  let slots = slotList[0] ?? 1;
+  let context = 0;
+  for (const s of slotList) {
+    const c = contextFor(pool, s, nativeMax);
+    if (c > context) {
+      context = c;
+      slots = s;
+    }
+  }
+  return { slots, context };
+}
+
 function makePoint(slots, pool, dtype, nativeMax, lossy) {
   const kv_cache_tokens = allocatedPool(pool, slots, nativeMax);
   const context = kv_cache_tokens > 0 ? Math.min(nativeMax, Math.floor(kv_cache_tokens / slots)) : 0;
@@ -380,7 +393,7 @@ function globSpecificity(pattern) {
   return literal;
 }
 
-// Step 1: walk each overlay document from backend down matching device_arch.
+// Step 1: walk each overlay document matching device_arch.
 function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
   const paths = [];
   for (let i = 0; i < overlayDocs.length; i++) {
@@ -672,20 +685,26 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   if (invalidAsk) return null;
 
   // Step 3: smallest build (required last rungs, optional out).
+  const slotCandidates = sliderSlotList(maxSlots);
+  const checkSlots =
+    askedSlots !== null && !slotCandidates.includes(askedSlots)
+      ? [askedSlots, ...slotCandidates]
+      : slotCandidates;
   const selection = new Map();
   for (const comp of applicableComponents) {
     selection.set(comp.name, comp.required ? comp.ladder[comp.ladder.length - 1] : null);
   }
   const smallest = totalsFor(selection);
-  const baseCtx = contextFor(poolFor(smallest.budget, kv, lowestAllowedKv), 1, nativeMax);
-  const askedCtx = askedKv ? contextFor(poolFor(smallest.budget, kv, askedKv), 1, nativeMax) : 0;
+  const baseCtx = bestSlot(poolFor(smallest.budget, kv, lowestAllowedKv), checkSlots, nativeMax).context;
+  const askedCtx = askedKv ? bestSlot(poolFor(smallest.budget, kv, askedKv), checkSlots, nativeMax).context : 0;
   const smallestCtx = Math.max(baseCtx, askedCtx);
   if (!smallest.hostOk || !(smallestCtx > 0) || smallestCtx < floor) return null;
 
   // Step 4: bar and promotion targets.
   const bar = smallestCtx >= target ? Math.max(target, floor) : floor;
   const promoKv = askedKv ?? lowestAllowedKv;
-  const promoSlots = askedSlots ?? 1;
+  const promoSlots =
+    askedSlots ?? bestSlot(poolFor(smallest.budget, kv, promoKv), slotCandidates, nativeMax).slots;
   const smallestPromoCtx = contextFor(poolFor(smallest.budget, kv, promoKv), promoSlots, nativeMax);
   const promoBar = smallestPromoCtx >= bar ? bar : floor;
 
@@ -738,7 +757,6 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   const finalMem = totalsFor(selection);
 
   // Step 6: safe slider envelope.
-  const slotCandidates = sliderSlotList(maxSlots);
   const envelope = [];
   for (const slots of slotCandidates) {
     let pickedDtype = lowestAllowedKv;
@@ -762,7 +780,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     }
   }
 
-  if (envelope.length === 0 && !askedKv) return null;
+  if (envelope.length === 0 && askedKv === null && askedSlots === null) return null;
 
   const activePoint = pickActivePoint({
     envelope, askedSlots, askedKv, allowedLadder, lowestAllowedKv,

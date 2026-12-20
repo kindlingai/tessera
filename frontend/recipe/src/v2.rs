@@ -294,8 +294,16 @@ pub fn require_recipe(out: &Output, model: &str, ask: &Ask) -> Result<Recipe, Er
 fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
     let class = raw["machine"]["class"].as_str().unwrap_or("unknown");
     let notes = raw["notes"].as_array();
+    let matches_ask = |note: &Value| {
+        ask.variant
+            .as_deref()
+            .is_none_or(|wanted| note["variant"].as_str().is_none_or(|v| v == wanted))
+    };
     if let Some(notes) = notes {
         for note in notes {
+            if !matches_ask(note) {
+                continue;
+            }
             match note["kind"].as_str() {
                 Some("asked_variant_unavailable") => {
                     let v = note["variant"]
@@ -333,6 +341,9 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
             }
         }
         for note in notes {
+            if !matches_ask(note) {
+                continue;
+            }
             if note["kind"].as_str() == Some("upgrade_tesserax") {
                 let gate = note["min_tesserax"].as_str().unwrap_or("newer");
                 let have = note["have"].as_str().unwrap_or("unknown");
@@ -342,6 +353,9 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
             }
         }
         for note in notes {
+            if !matches_ask(note) {
+                continue;
+            }
             if note["kind"].as_str() == Some("missing_multinode_size") {
                 let nodes = note["nodes"].as_u64().unwrap_or(0);
                 return Error::Kindling(format!(

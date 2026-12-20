@@ -298,6 +298,42 @@
         }
       ]
     },
+    "demo-small-ctx-100-multi": {
+      "schema": "2.0.0",
+      "kind": "model",
+      "model": {
+        "id": "demo-small-ctx-100-multi",
+        "title": "Small Ctx 100 Multi",
+        "owner": 1,
+        "workload": "llm",
+        "default_model_name": "demo-small-ctx-100-multi",
+        "native_max_model_len": 100,
+        "min_context": 96,
+        "target_context": 100,
+        "max_slots": 2
+      },
+      "kv": {
+        "ladder": [
+          "fp8"
+        ],
+        "bytes_per_token": {
+          "fp8": 12000
+        }
+      },
+      "variants": [
+        {
+          "name": "k4",
+          "label": "K4",
+          "default": true,
+          "weights": {
+            "hf": "acme/small-100@1111111111111111111111111111111111111111"
+          },
+          "size": {
+            "device_bytes": 1073741824
+          }
+        }
+      ]
+    },
     "demo-small-ctx-32": {
       "schema": "2.0.0",
       "kind": "model",
@@ -3241,6 +3277,69 @@
           "unknown_kv_dtype_in_ask",
           "invalid_slots_in_ask"
         ]
+      }
+    },
+    {
+      "id": "page-rounded-multi-slot-fits",
+      "model_ref": "demo-small-ctx-100-multi",
+      "overlay_refs": [],
+      "machine": {
+        "backend": "cuda",
+        "device_arch": "sm_120",
+        "nodes": 1,
+        "shares_host_memory": false,
+        "device_memory_bytes": 8589934592,
+        "host_memory_bytes": 34359738368,
+        "room_bytes": 8589934592,
+        "tesserax": "0.8.2"
+      },
+      "ask": {
+        "slots": 2
+      },
+      "expect": {
+        "ram_step": 8,
+        "class": "cuda.sm_120.8g.1x",
+        "reserve_bytes": 429496729,
+        "host_room_bytes": 32641751450,
+        "options": [
+          {
+            "variant": "k4",
+            "role": null,
+            "below_target": true,
+            "label": "K4"
+          }
+        ],
+        "all_options": [
+          {
+            "variant": "k4",
+            "role": null
+          }
+        ],
+        "chosen": {
+          "variant": "k4",
+          "role": null,
+          "below_target": true,
+          "kv_dtype": "fp8",
+          "slots": 2,
+          "kv_cache_tokens": 192,
+          "max_model_len": 100,
+          "need_bytes": 1076045824,
+          "host_bytes": 0,
+          "headroom_bytes": 7513888768,
+          "components": {},
+          "recipe": {
+            "name": "demo-small-ctx-100-multi",
+            "weights": {
+              "hf": "acme/small-100@1111111111111111111111111111111111111111"
+            },
+            "serve": {
+              "kv_dtype": "fp8",
+              "slots": 2,
+              "kv_cache_tokens": 192,
+              "max_model_len": 100
+            }
+          }
+        }
       }
     }
   ],
