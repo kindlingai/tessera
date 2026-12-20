@@ -2896,6 +2896,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-speculate",
+ "tessera-speculate-tree",
  "tessera-testkit",
  "tessera-trace",
  "tessera-turns",
@@ -3583,6 +3584,7 @@ name = "tessera-models-encoders"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-engine-hooks",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
@@ -3650,6 +3652,7 @@ dependencies = [
  "tessera-engine",
  "tessera-engine-settings",
  "tessera-exlr8",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
