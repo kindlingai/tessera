@@ -310,6 +310,13 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
                     let kv = note["kv_dtype"].as_str().unwrap_or("?");
                     return Error::Kindling(format!("{model}: unknown kv_dtype `{kv}`"));
                 }
+                Some("asked_kv_below_min_kv") => {
+                    let kv = note["kv_dtype"].as_str().unwrap_or("?");
+                    let min = note["min_kv"].as_str().unwrap_or("?");
+                    return Error::Kindling(format!(
+                        "{model}: kv_dtype `{kv}` is below min_kv `{min}`"
+                    ));
+                }
                 Some("invalid_slots_in_ask") => {
                     let s = &note["slots"];
                     let max = &note["max_slots"];
@@ -386,6 +393,20 @@ fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
         if weights.get("path").is_some_and(|v| !v.is_null()) {
             return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
         }
+        if let Some(hf) = weights.get("hf")
+            && !hf.is_null()
+            && !hf.as_str().is_some_and(crate::live::pin)
+        {
+            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+        }
+        if let Some(file) = weights.get("file")
+            && !file.is_null()
+            && !file
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && crate::safe_path(s))
+        {
+            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+        }
         if let Some(magnet) = weights.get("magnet")
             && !magnet.is_null()
             && !magnet.as_str().is_some_and(|s| s.starts_with("magnet:?"))
@@ -439,6 +460,13 @@ fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
             };
             if !crate::safe_serve_entry(k, &tv) {
                 return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+            }
+        }
+    }
+    if let Some(comps) = map.get("components").and_then(Value::as_object) {
+        for rungs in comps.values().filter_map(Value::as_object) {
+            for rung in rungs.values().filter_map(Value::as_object) {
+                check_patch(rung, source)?;
             }
         }
     }

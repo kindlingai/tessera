@@ -16,6 +16,7 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const PATCH_KEYS = ["weights", "lower", "draft", "serve", "config"];
 const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
+const SCHEMA_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
@@ -115,9 +116,9 @@ export function satisfiesGate(version, gate) {
 
 function assertSchemaVersion(doc, label) {
   if (!isObj(doc)) throw new Error(`${label}: expected an object`);
-  const parsed = parseSemver(doc.schema);
-  if (!parsed) throw new Error(`${label}: invalid schema version ${JSON.stringify(doc.schema)}`);
-  if (parsed[0] !== SCHEMA_MAJOR || parsed[1] > SCHEMA_MINOR) {
+  const m = typeof doc.schema === "string" ? SCHEMA_RE.exec(doc.schema) : null;
+  if (!m) throw new Error(`${label}: invalid schema version ${JSON.stringify(doc.schema)}`);
+  if (Number(m[1]) !== SCHEMA_MAJOR || Number(m[2]) > SCHEMA_MINOR) {
     throw new Error(
       `${label}: schema ${doc.schema} requires a newer resolver (supports ${SCHEMA_MAJOR}.${SCHEMA_MINOR}.x)`,
     );
@@ -171,15 +172,19 @@ export function syntheticMachine(spec) {
   const bytes = Math.round(gib * GIB);
   let room = bytes;
   if (shares && backend === "metal") {
-    room =
-      bytes >= 8 * GIB
-        ? Math.max(0, bytes - Math.min(20 * GIB, Math.max(Math.round(4.5 * GIB), Math.round(bytes * 0.28))))
-        : Math.floor(bytes * 0.7);
+    room = Math.max(
+      0,
+      bytes -
+        Math.min(
+          20 * GIB,
+          Math.max(Math.round(bytes * 0.28), Math.min(Math.round(4.5 * GIB), Math.round(bytes * 0.35))),
+        ),
+    );
   } else if (shares) {
-    room =
-      bytes >= 8 * GIB
-        ? Math.max(0, bytes - Math.min(8 * GIB, Math.max(2 * GIB, Math.round(bytes * 0.05))))
-        : Math.floor(bytes * 0.9);
+    room = Math.max(
+      0,
+      bytes - Math.min(8 * GIB, Math.max(Math.min(2 * GIB, Math.round(bytes * 0.1)), Math.round(bytes * 0.05))),
+    );
   }
   const hostBytes = shares
     ? bytes
@@ -345,12 +350,23 @@ function poolFor(budgetBytes, kv, dtype) {
   return roundDownPage(budgetBytes / bpt);
 }
 
+function allocatedPool(pool, slots, nativeMax) {
+  return roundDownPage(Math.min(pool, slots * nativeMax));
+}
+
+function contextFor(pool, slots, nativeMax) {
+  const cap = allocatedPool(pool, slots, nativeMax);
+  return cap > 0 ? Math.min(nativeMax, Math.floor(cap / slots)) : 0;
+}
+
 function makePoint(slots, pool, dtype, nativeMax, lossy) {
+  const kv_cache_tokens = allocatedPool(pool, slots, nativeMax);
+  const context = kv_cache_tokens > 0 ? Math.min(nativeMax, Math.floor(kv_cache_tokens / slots)) : 0;
   return {
     slots,
-    context: Math.min(nativeMax, Math.floor(pool / slots)),
+    context,
     kv_dtype: dtype,
-    kv_cache_tokens: roundDownPage(Math.min(pool, slots * nativeMax)),
+    kv_cache_tokens,
     lossy,
     opt_in: lossy,
   };
@@ -634,16 +650,26 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
   const askedSlots = ask.slots !== undefined && ask.slots !== null ? Number(ask.slots) : null;
   const askedKv = ask.kv_dtype !== undefined && ask.kv_dtype !== null ? String(ask.kv_dtype) : null;
-  const validAskedKv =
-    askedKv !== null &&
-    (ladder.includes(askedKv) || optIn.includes(askedKv)) &&
-    kv.bytes_per_token?.[askedKv] > 0
-      ? askedKv
-      : null;
-  const validAskedSlots =
-    askedSlots !== null && Number.isInteger(askedSlots) && askedSlots >= 1 && askedSlots <= maxSlots
-      ? askedSlots
-      : null;
+  let invalidAsk = false;
+  if (askedKv !== null) {
+    const inAllowed = allowedLadder.includes(askedKv) || optIn.includes(askedKv);
+    if (!inAllowed) {
+      notes.push(
+        ladder.includes(askedKv)
+          ? { kind: "asked_kv_below_min_kv", variant: vName, kv_dtype: askedKv, min_kv: variant.min_kv }
+          : { kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv },
+      );
+      invalidAsk = true;
+    } else if (!(kv.bytes_per_token?.[askedKv] > 0)) {
+      notes.push({ kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv });
+      invalidAsk = true;
+    }
+  }
+  if (askedSlots !== null && (!Number.isInteger(askedSlots) || askedSlots < 1 || askedSlots > maxSlots)) {
+    notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots });
+    invalidAsk = true;
+  }
+  if (invalidAsk) return null;
 
   // Step 3: smallest build (required last rungs, optional out).
   const selection = new Map();
@@ -651,17 +677,16 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     selection.set(comp.name, comp.required ? comp.ladder[comp.ladder.length - 1] : null);
   }
   const smallest = totalsFor(selection);
-  const basePool = poolFor(smallest.budget, kv, lowestAllowedKv);
-  const askedPool = validAskedKv ? poolFor(smallest.budget, kv, validAskedKv) : 0;
-  const smallestPool = Math.max(basePool, askedPool);
-  if (!smallest.hostOk || smallestPool < floor) return null;
+  const baseCtx = contextFor(poolFor(smallest.budget, kv, lowestAllowedKv), 1, nativeMax);
+  const askedCtx = askedKv ? contextFor(poolFor(smallest.budget, kv, askedKv), 1, nativeMax) : 0;
+  const smallestCtx = Math.max(baseCtx, askedCtx);
+  if (!smallest.hostOk || !(smallestCtx > 0) || smallestCtx < floor) return null;
 
   // Step 4: bar and promotion targets.
-  const bar = smallestPool >= target ? Math.max(target, floor) : floor;
-  const belowTarget = smallestPool < target;
-  const promoKv = validAskedKv ?? lowestAllowedKv;
-  const promoSlots = validAskedSlots ?? 1;
-  const smallestPromoCtx = Math.min(nativeMax, Math.floor(poolFor(smallest.budget, kv, promoKv) / promoSlots));
+  const bar = smallestCtx >= target ? Math.max(target, floor) : floor;
+  const promoKv = askedKv ?? lowestAllowedKv;
+  const promoSlots = askedSlots ?? 1;
+  const smallestPromoCtx = contextFor(poolFor(smallest.budget, kv, promoKv), promoSlots, nativeMax);
   const promoBar = smallestPromoCtx >= bar ? bar : floor;
 
   // Step 5: lock explicit ask.components, then promote remaining.
@@ -686,7 +711,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     const prev = selection.get(comp.name);
     selection.set(comp.name, rung);
     const t = totalsFor(selection);
-    if (t.hostOk && poolFor(t.budget, kv, promoKv) >= floor) {
+    if (t.hostOk && contextFor(poolFor(t.budget, kv, promoKv), promoSlots, nativeMax) >= floor) {
       locked.add(comp.name);
     } else {
       selection.set(comp.name, prev);
@@ -702,8 +727,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
       if (rung === current) break;
       selection.set(comp.name, rung);
       const t = totalsFor(selection);
-      const ctx = Math.min(nativeMax, Math.floor(poolFor(t.budget, kv, promoKv) / promoSlots));
-      if (t.hostOk && ctx >= promoBar) {
+      if (t.hostOk && contextFor(poolFor(t.budget, kv, promoKv), promoSlots, nativeMax) >= promoBar) {
         chosen = rung;
         break;
       }
@@ -719,35 +743,37 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   for (const slots of slotCandidates) {
     let pickedDtype = lowestAllowedKv;
     for (const dtype of allowedLadder) {
-      if (Math.min(nativeMax, Math.floor(poolFor(finalMem.budget, kv, dtype) / slots)) >= bar) {
+      if (contextFor(poolFor(finalMem.budget, kv, dtype), slots, nativeMax) >= bar) {
         pickedDtype = dtype;
         break;
       }
     }
     const pt = makePoint(slots, poolFor(finalMem.budget, kv, pickedDtype), pickedDtype, nativeMax, false);
-    if (pt.context >= floor) envelope.push(pt);
+    if (pt.kv_cache_tokens > 0 && pt.context >= floor) envelope.push(pt);
   }
 
   // Step 7: opt-in lossy points past safe envelope.
   for (const dtype of optIn) {
     const p = poolFor(finalMem.budget, kv, dtype);
-    if (p < floor) continue;
+    if (p <= 0) continue;
     for (const slots of slotCandidates) {
       const pt = makePoint(slots, p, dtype, nativeMax, true);
-      if (pt.context >= floor) envelope.push(pt);
+      if (pt.kv_cache_tokens > 0 && pt.context >= floor) envelope.push(pt);
     }
   }
 
-  if (envelope.length === 0 && !validAskedKv) return null;
+  if (envelope.length === 0 && !askedKv) return null;
 
   const activePoint = pickActivePoint({
-    envelope, askedSlots, askedKv, validAskedKv, allowedLadder, lowestAllowedKv,
+    envelope, askedSlots, askedKv, allowedLadder, lowestAllowedKv,
     optIn, kv, budget: finalMem.budget, bar, floor, nativeMax, maxSlots, vName, notes,
   });
   if (!activePoint) return null;
 
   const { kv_dtype: kvDtype, slots, kv_cache_tokens: kvCacheTokens } = activePoint;
   const maxModelLen = Math.min(nativeMax, kvCacheTokens);
+  if (!(maxModelLen > 0) || maxModelLen < floor) return null;
+  const belowTarget = activePoint.context < target;
   const needBytes = finalMem.fixedOnDevice + Math.ceil(kvCacheTokens * kv.bytes_per_token[kvDtype]);
 
   // Step 9: emit flat recipe and provenance.
@@ -783,25 +809,17 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
 function pickActivePoint(ctx) {
   const {
-    envelope, askedSlots, askedKv, validAskedKv, allowedLadder, lowestAllowedKv,
+    envelope, askedSlots, askedKv, allowedLadder, lowestAllowedKv,
     optIn, kv, budget, bar, floor, nativeMax, maxSlots, vName, notes,
   } = ctx;
   const safePoints = envelope.filter((pt) => !pt.opt_in);
 
   if (askedKv !== null) {
-    if (!validAskedKv) {
-      notes.push({ kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv });
-      return null;
-    }
     const p = poolFor(budget, kv, askedKv);
     const lossy = optIn.includes(askedKv);
     if (askedSlots !== null) {
-      if (!Number.isInteger(askedSlots) || askedSlots < 1 || askedSlots > maxSlots) {
-        notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots });
-        return null;
-      }
       const pt = makePoint(askedSlots, p, askedKv, nativeMax, lossy);
-      if (pt.context < floor) {
+      if (!(pt.kv_cache_tokens > 0) || pt.context < floor) {
         notes.push({ kind: "asked_point_below_floor", variant: vName, slots: askedSlots, kv_dtype: askedKv, context: pt.context, floor });
         return null;
       }
@@ -809,7 +827,7 @@ function pickActivePoint(ctx) {
     }
     const candidates = sliderSlotList(maxSlots)
       .map((s) => makePoint(s, p, askedKv, nativeMax, lossy))
-      .filter((pt) => pt.context >= floor);
+      .filter((pt) => pt.kv_cache_tokens > 0 && pt.context >= floor);
     if (candidates.length === 0) {
       notes.push({ kind: "asked_kv_below_floor", variant: vName, kv_dtype: askedKv });
       return null;
@@ -820,21 +838,17 @@ function pickActivePoint(ctx) {
   }
 
   if (askedSlots !== null) {
-    if (!Number.isInteger(askedSlots) || askedSlots < 1 || askedSlots > maxSlots) {
-      notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots });
-      return null;
-    }
     const existing = safePoints.find((pt) => pt.slots === askedSlots);
     if (existing) return existing;
     let pickedDtype = lowestAllowedKv;
     for (const dtype of allowedLadder) {
-      if (Math.min(nativeMax, Math.floor(poolFor(budget, kv, dtype) / askedSlots)) >= bar) {
+      if (contextFor(poolFor(budget, kv, dtype), askedSlots, nativeMax) >= bar) {
         pickedDtype = dtype;
         break;
       }
     }
     const pt = makePoint(askedSlots, poolFor(budget, kv, pickedDtype), pickedDtype, nativeMax, false);
-    if (pt.context < floor) {
+    if (!(pt.kv_cache_tokens > 0) || pt.context < floor) {
       notes.push({ kind: "asked_slots_below_floor", variant: vName, slots: askedSlots, context: pt.context, floor });
       return null;
     }
