@@ -2,7 +2,6 @@
 
 use super::Runner;
 use super::tally::Tally;
-use crate::cache::Prepared;
 use crate::tap_stage::is_alloc_oom;
 use std::borrow::Cow;
 use std::collections::HashSet;
