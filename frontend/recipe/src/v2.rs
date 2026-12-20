@@ -23,6 +23,8 @@ pub struct Machine {
     pub host_memory_bytes: u64,
     pub room_bytes: u64,
     pub host_room_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_bytes: Option<u64>,
     pub tesserax: Option<String>,
 }
 
@@ -40,19 +42,33 @@ pub struct Synthetic {
     pub backend: String,
     pub device_arch: String,
     pub memory_gib: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares_host_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tesserax: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_bytes: Option<u64>,
 }
 
 /// Optional user overrides fed to the v2 resolver.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ask {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_below_floor: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, String>,
 }
@@ -63,6 +79,8 @@ impl Ask {
         self.variant.is_none()
             && self.slots.is_none()
             && self.kv_dtype.is_none()
+            && self.min_context.is_none()
+            && self.allow_below_floor.is_none()
             && self.components.is_empty()
     }
 }

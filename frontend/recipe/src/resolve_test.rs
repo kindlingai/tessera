@@ -6,11 +6,11 @@ fn resolve_vectors() {
     let doc: Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
     let mut s = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default()).unwrap();
     let eq = |id: &str, a: &Value, b: &Value, ks: &str| {
-        for k in ks.split(',') {
-            assert_eq!(a[k], b[k], "{id}: {k}");
-        }
+        ks.split(',')
+            .for_each(|k| assert_eq!(a[k], b[k], "{id}: {k}"));
     };
     let (ov, ok) = (&doc["overlays"], "variant,role,below_target,label");
+    let mk = "ram_step,class,reserve_bytes,host_room_bytes";
     let ck = "variant,role,below_target,kv_dtype,slots,kv_cache_tokens,max_model_len,need_bytes,host_bytes,headroom_bytes,recipe";
     for v in doc["vectors"].as_array().unwrap() {
         let id = v["id"].as_str().unwrap();
@@ -19,11 +19,21 @@ fn resolve_vectors() {
         let ovs: Vec<_> = rs.iter().map(|r| &ov[r.as_str().unwrap()]).collect();
         let inp = json!({"model": m, "overlays": ovs, "machine": v["machine"], "ask": v["ask"]});
         let (got, exp) = (s.call("resolve", &inp, &mut []).unwrap(), &v["expect"]);
-        eq(id, &got["machine"], exp, "ram_step,class");
-        let go = got["options"].as_array().unwrap();
-        let eo = exp["options"].as_array().unwrap();
+        eq(id, &got["machine"], exp, mk);
+        let (go, eo) = (
+            got["options"].as_array().unwrap(),
+            exp["options"].as_array().unwrap(),
+        );
         assert_eq!(go.len(), eo.len(), "{id}: opts");
         go.iter().zip(eo).for_each(|(g, w)| eq(id, g, w, ok));
+        let (ga, ea) = (
+            got["all_options"].as_array().unwrap(),
+            exp["all_options"].as_array().unwrap(),
+        );
+        assert_eq!(ga.len(), ea.len(), "{id}: all_options");
+        ga.iter()
+            .zip(ea)
+            .for_each(|(g, w)| eq(id, g, w, "variant,role"));
         let (gc, wc) = (&got["chosen"], &exp["chosen"]);
         assert_eq!(gc.is_null(), wc.is_null(), "{id}: chosen null");
         if !wc.is_null() {
@@ -40,8 +50,19 @@ fn resolve_vectors() {
     for v in doc["synthetic_machines"].as_array().unwrap() {
         let spec: crate::v2::Synthetic = serde_json::from_value(v["input"].clone()).unwrap();
         let want: crate::v2::Machine = serde_json::from_value(v["expect"].clone()).unwrap();
-        let got = crate::v2::synthetic_machine(&spec).unwrap();
-        assert_eq!(got, want, "{}", v["id"]);
+        assert_eq!(
+            crate::v2::synthetic_machine(&spec).unwrap(),
+            want,
+            "{}",
+            v["id"]
+        );
+    }
+    for bad_ver in ["0.8.2-", "0.8.2+", "0.8.2+???", "0.8.2-01"] {
+        let inp = json!({"model": doc["models"]["demo-llm"], "overlays": [], "machine": {"backend": "cuda", "device_arch": "sm_121", "shares_host_memory": true, "device_memory_bytes": 137438953472u64, "host_memory_bytes": 137438953472u64, "room_bytes": 133143986176u64, "tesserax": bad_ver}, "ask": {}});
+        assert!(
+            s.call("resolve", &inp, &mut []).unwrap()["chosen"].is_null(),
+            "{bad_ver}"
+        );
     }
     let bad = json!({"model": {"schema": "2.1.0", "kind": "model", "model": {"id": "x"}, "variants": []}, "overlays": [], "machine": {"backend": "cuda"}, "ask": {}});
     let err = s.call("resolve", &bad, &mut []).unwrap_err().to_string();
@@ -63,6 +84,7 @@ fn v2_runtime() {
         host_memory_bytes: 128u64 << 30,
         room_bytes: 120u64 << 30,
         host_room_bytes: 120u64 << 30,
+        reserve_bytes: None,
         tesserax: Some("0.8.2".into()),
     };
     let c = classify(&m).unwrap();
@@ -73,32 +95,22 @@ fn v2_runtime() {
 
     let dir = tessera_testkit::scratch("v2-local");
     std::fs::create_dir_all(&dir).unwrap();
-    let model = &doc["models"]["demo-llm"];
-    let base_ov = &doc["overlays"]["demo-llm"];
+    let (model, base_ov) = (&doc["models"]["demo-llm"], &doc["overlays"]["demo-llm"]);
     std::fs::write(dir.join("model.json"), model.to_string()).unwrap();
     std::fs::write(dir.join("overlays.json"), base_ov.to_string()).unwrap();
     let extra_path = dir.join("extra.json");
-    let extra_ov = json!({
-        "schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm",
-        "overlays": {"cuda": {"serve": {"reuse_prefix": false}}}
-    });
+    let extra_ov = json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"serve": {"reuse_prefix": false}}}});
     std::fs::write(&extra_path, extra_ov.to_string()).unwrap();
 
     let bundle = open_local(&dir).unwrap().unwrap();
     let ov = load_overlay(&extra_path.display().to_string(), Some("demo-llm"), None).unwrap();
     let mut m1 = m.clone();
     (m1.nodes, m1.fabric) = (1, None);
-    let out = resolve(
-        &bundle,
-        &[ov],
-        &m1,
-        &Ask {
-            slots: Some(2),
-            ..Ask::default()
-        },
-    )
-    .unwrap();
-    let r = out.recipe.as_ref().unwrap();
+    let ask = Ask {
+        slots: Some(2),
+        ..Ask::default()
+    };
+    let r = resolve(&bundle, &[ov], &m1, &ask).unwrap().recipe.unwrap();
     assert_eq!(
         r.serve.get("reuse_prefix"),
         Some(&toml::Value::Boolean(false))
@@ -172,7 +184,7 @@ fn v2_runtime() {
             doc: p2p_ov,
             remote: true,
         }],
-        dir: dir.clone(),
+        dir,
         remote: true,
         source: "kindling:p2p".into(),
         spec_backend: None,
