@@ -12,6 +12,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_prefixed, cached_sourc
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
+use tessera_run::cache::Prepared;
 use tessera_run::kernels::{self, Pending};
 use tessera_run::overrides;
 use tessera_run::rank::Sum;

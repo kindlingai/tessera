@@ -243,7 +243,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.entries.get(key).map(|(v, _)| v)
     }
 
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         if self.entries.contains_key(key) {
             self.touch(key);
         }
