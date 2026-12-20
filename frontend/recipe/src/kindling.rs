@@ -1,13 +1,17 @@
 //! Recipes from the kindlingai/recipes repository.
 
-use crate::catalog::{Needs, fetch};
-use crate::{Error, Recipe, io};
+use crate::catalog::{Needs, fetch, fetch_optional};
+use crate::{Error, Recipe};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Where the repository's files are served.
 const RAW: &str = "https://raw.githubusercontent.com/kindlingai/recipes";
+const GIB: u64 = 1 << 30;
+const CACHE_TTL: Duration = Duration::from_secs(300);
 
 const NO_MODEL: &str = "name a model: kindling:<model>[:<backend>][:<N>x][@<ref>]";
 const SELECTORS: &str = "give at most one backend and one <N>x count";
@@ -32,6 +36,10 @@ pub struct Machine<'a> {
     pub version: Option<&'a str>,
     /// Bytes that weights can fill.
     pub bytes: u64,
+    /// Installed host RAM in bytes, if known.
+    pub host_bytes: Option<u64>,
+    /// Available host RAM in bytes, if known.
+    pub host_free_bytes: Option<u64>,
 }
 
 /// The repository's `index.json`.
@@ -212,7 +220,7 @@ pub(crate) fn check_standalone(recipe: &Recipe, source: &str) -> Result<(), Erro
 pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bundle>, Error> {
     let spec = Spec::parse(text)?;
     let cache = cache.ok_or(Error::NoCache)?;
-    let Ok(index_text) = file(&spec.reference, "index.v2.json", cache) else {
+    let Ok(Some(index_text)) = file_optional(&spec.reference, "index.v2.json", cache) else {
         return Ok(None);
     };
     let index: serde_json::Value = match serde_json::from_str(&index_text) {
@@ -228,26 +236,31 @@ pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bun
         return Ok(None);
     };
     let source = format!("kindling:{text}");
+    crate::v2::check_model(&model, &source)?;
     let mut overlays = Vec::new();
-    if let Ok(ov_text) = file(&spec.reference, "overlays.v2.json", cache)
-        && let Ok(ov_index) = serde_json::from_str::<serde_json::Value>(&ov_text)
-        && let Some(mut ov) = ov_index
-            .get("overlays")
-            .and_then(|o| o.get(&spec.model))
-            .filter(|v| v.is_object())
-            .cloned()
-    {
-        crate::v2::check_overlay(&ov, &source)?;
-        if let serde_json::Value::Object(map) = &mut ov {
-            map.insert(
-                "_label".into(),
-                serde_json::Value::String("official".into()),
-            );
+    if let Some(ov_text) = file_optional(&spec.reference, "overlays.v2.json", cache)? {
+        let ov_index: serde_json::Value = serde_json::from_str(&ov_text)
+            .map_err(|e| Error::V2(format!("{source}: overlays.v2.json: {e}")))?;
+        if let Some(raw_map) = ov_index.get("overlays") {
+            let map = raw_map.as_object().ok_or_else(|| {
+                Error::V2(format!(
+                    "{source}: overlays.v2.json: overlays is not object"
+                ))
+            })?;
+            if let Some(mut ov) = map.get(&spec.model).filter(|v| v.is_object()).cloned() {
+                crate::v2::check_overlay(&ov, &source)?;
+                if let serde_json::Value::Object(m) = &mut ov {
+                    m.insert(
+                        "_label".into(),
+                        serde_json::Value::String("official".into()),
+                    );
+                }
+                overlays.push(crate::v2::OverlayDoc {
+                    doc: ov,
+                    remote: true,
+                });
+            }
         }
-        overlays.push(crate::v2::OverlayDoc {
-            doc: ov,
-            remote: true,
-        });
     }
     Ok(Some(crate::v2::Bundle {
         model,
@@ -277,30 +290,55 @@ pub fn open_v1(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Re
     Ok(recipe)
 }
 
+/// Builds a v2 machine from `machine` and optional bundle selectors.
+pub(crate) fn v2_machine(machine: &Machine, bundle: &crate::v2::Bundle) -> crate::v2::Machine {
+    let switched = bundle
+        .spec_backend
+        .as_deref()
+        .is_some_and(|b| b != machine.backend);
+    let backend = bundle
+        .spec_backend
+        .as_deref()
+        .unwrap_or(machine.backend)
+        .to_string();
+    let device_arch = if switched { "" } else { machine.arch };
+    let nodes = bundle.spec_count.unwrap_or(1) as u32;
+    let shares =
+        matches!(backend.as_str(), "metal" | "host") || matches!(device_arch, "sm_121" | "gfx1151");
+    let (host_memory_bytes, host_room_bytes) = if shares {
+        (
+            machine.host_bytes.unwrap_or(machine.bytes),
+            machine.host_free_bytes.unwrap_or(machine.bytes),
+        )
+    } else {
+        let total = machine
+            .host_bytes
+            .unwrap_or_else(|| (64 * GIB).max(machine.bytes.saturating_mul(2)));
+        let room = machine
+            .host_free_bytes
+            .unwrap_or_else(|| total.saturating_sub((2 * GIB).min(total / 20)));
+        (total, room)
+    };
+    crate::v2::Machine {
+        backend,
+        device_arch: device_arch.to_string(),
+        device: String::new(),
+        nodes,
+        fabric: None,
+        shares_host_memory: shares,
+        device_memory_bytes: machine.bytes,
+        host_memory_bytes,
+        room_bytes: machine.bytes,
+        host_room_bytes,
+        reserve_bytes: None,
+        tesserax: machine.version.map(String::from),
+    }
+}
+
 /// The recipe `text` names for `machine`, kept in `cache`.
 pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
     if let Some(bundle) = load_v2(text, cache)? {
-        let backend = bundle
-            .spec_backend
-            .as_deref()
-            .unwrap_or(machine.backend)
-            .to_string();
-        let nodes = bundle.spec_count.unwrap_or(1) as u32;
-        let shares = matches!(backend.as_str(), "metal" | "host");
-        let v2_machine = crate::v2::Machine {
-            backend,
-            device_arch: machine.arch.to_string(),
-            device: String::new(),
-            nodes,
-            fabric: None,
-            shares_host_memory: shares,
-            device_memory_bytes: machine.bytes,
-            host_memory_bytes: machine.bytes,
-            room_bytes: machine.bytes,
-            host_room_bytes: machine.bytes,
-            reserve_bytes: None,
-            tesserax: machine.version.map(String::from),
-        };
+        let v2_machine = v2_machine(machine, &bundle);
         let ask = crate::v2::Ask::default();
         let out = crate::v2::resolve(&bundle, &[], &v2_machine, &ask)?;
         let id = bundle.model_id().unwrap_or(text);
@@ -314,29 +352,85 @@ fn kept(reference: &str, path: &str, cache: &Path) -> PathBuf {
     cache.join("kindling").join(reference).join(path)
 }
 
-/// File `path` at `reference`, else its kept copy.
-fn file(reference: &str, path: &str, cache: &Path) -> Result<String, Error> {
-    let kept = kept(reference, path, cache);
-    // A commit never changes.
-    if crate::pinned(reference)
-        && let Ok(text) = std::fs::read_to_string(&kept)
-    {
-        return Ok(text);
+/// Returns kept text when pinned or within `ttl`.
+fn fresh_cached(kept: &Path, reference: &str, ttl: Duration) -> Option<String> {
+    if crate::pinned(reference) {
+        return std::fs::read_to_string(kept).ok();
     }
-    match fetch(&format!("{RAW}/{reference}/{path}")) {
-        Ok(text) => {
-            if let Some(dir) = kept.parent() {
-                std::fs::create_dir_all(dir).map_err(io(dir))?;
-            }
-            std::fs::write(&kept, &text).map_err(io(&kept))?;
-            Ok(text)
+    if ttl.is_zero() {
+        return None;
+    }
+    let modified = std::fs::metadata(kept).ok()?.modified().ok()?;
+    if modified.elapsed().ok().is_some_and(|age| age < ttl) {
+        return std::fs::read_to_string(kept).ok();
+    }
+    None
+}
+
+/// Writes `text` atomically into `kept`, tolerating read-only caches.
+fn write_cache(kept: &Path, text: &str) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(dir) = kept.parent() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("tesserax: cannot cache {}: {e}", kept.display());
+        return;
+    }
+    let name = kept.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text) {
+        eprintln!("tesserax: cannot cache {}: {e}", kept.display());
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp, kept) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("tesserax: cannot cache {}: {e}", kept.display());
+    }
+}
+
+/// Reads `path` from cache or `get`, updating cache atomically.
+pub(crate) fn fetch_cached(
+    reference: &str,
+    path: &str,
+    cache: &Path,
+    ttl: Duration,
+    get: impl FnOnce(&str) -> Result<Option<String>, Error>,
+) -> Result<Option<String>, Error> {
+    let kept = kept(reference, path, cache);
+    if let Some(text) = fresh_cached(&kept, reference, ttl) {
+        return Ok(Some(text));
+    }
+    match get(&format!("{RAW}/{reference}/{path}")) {
+        Ok(Some(text)) => {
+            write_cache(&kept, &text);
+            Ok(Some(text))
         }
+        Ok(None) => Ok(None),
         Err(e) => match std::fs::read_to_string(&kept) {
             Ok(text) => {
                 eprintln!("tesserax: {e}: using the kept copy");
-                Ok(text)
+                Ok(Some(text))
             }
             Err(_) => Err(e),
         },
     }
+}
+
+/// File `path` at `reference`, else its kept copy.
+fn file(reference: &str, path: &str, cache: &Path) -> Result<String, Error> {
+    let url_get = |url: &str| fetch(url).map(Some);
+    match fetch_cached(reference, path, cache, CACHE_TTL, url_get)? {
+        Some(text) => Ok(text),
+        None => Err(Error::Http(
+            format!("{RAW}/{reference}/{path}"),
+            "404".into(),
+        )),
+    }
+}
+
+/// File `path` at `reference`, or `None` on HTTP 404.
+fn file_optional(reference: &str, path: &str, cache: &Path) -> Result<Option<String>, Error> {
+    fetch_cached(reference, path, cache, CACHE_TTL, fetch_optional)
 }

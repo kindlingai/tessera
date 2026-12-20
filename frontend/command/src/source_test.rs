@@ -1,6 +1,7 @@
+use crate::machine::v2_machine;
 use crate::source::{
     Origin, P2pFlags, Source, kindling_arch, kindling_bytes, peers_count, router_origin, split,
-    split_flags, v2_machine,
+    split_flags,
 };
 use tessera_engine::{Memory::*, progress::Progress};
 
@@ -142,56 +143,63 @@ fn parses_router_origin() {
 
 #[test]
 fn v2_flags_override() {
-    let (origin, rest) = split(&words(&[
-        "--recipe",
-        "kindling:qwen4",
-        "--recipe-overlay",
-        "a.json",
-        "--variant",
-        "k4",
-        "--component",
-        "ple=nf4_row",
-        "--slots",
-        "4",
-        "serve",
-        "--max-model-len",
-        "131072",
-    ]))
-    .unwrap();
-    assert!(matches!(origin, Some(Origin::Selected(_, _))));
-    assert_eq!(rest, ["serve", "--max-model-len", "131072"]);
-    assert!(split(&words(&["--variant", "k4", "serve"])).is_err());
-    assert!(split(&words(&["--recipe", "m", "--component", "bad", "serve"])).is_err());
-
-    let tiny = tessera_testkit::scratch("src-v2-tiny");
-    std::fs::create_dir_all(&tiny).unwrap();
-    let doc = serde_json::json!({
-        "schema": "2.0.0", "kind": "model",
-        "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16},
-        "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}},
-        "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]
-    });
-    std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
-    let (orig, _) = split(&words(&[
-        "--recipe",
-        &tiny.display().to_string(),
-        "--model",
-        "local/w",
-    ]))
-    .unwrap();
-    let src = Source::open(orig, Progress::default()).unwrap();
-    let opts = src
-        .options(&words(&[
-            "--max-model-len",
-            "131072",
-            "--kv-cache-tokens",
-            "262144",
-        ]))
-        .unwrap();
-    assert_eq!(
-        (opts.max_model_len, opts.kv_cache_tokens),
-        (131072, Some(262144))
+    use crate::{machine::free_bytes, source::OpenedRecipe::V2, source::open_side};
+    let sp = |s: &str| split(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    let (o, r) = sp("--recipe kindling:qwen4 --recipe-overlay a.json --variant k4 --component ple=nf4_row --slots 4 serve --max-model-len 131072").unwrap();
+    assert!(
+        matches!(o, Some(Origin::Selected(_, _))) && r == ["serve", "--max-model-len", "131072"]
     );
+    assert!(sp("--variant k4 serve").is_err() && sp("--recipe m --component bad serve").is_err());
+    let tiny = tessera_testkit::scratch("src-v2-tiny");
+    let cache = tessera_testkit::scratch("src-v2-git");
+    let _ = (
+        std::fs::remove_dir_all(&tiny),
+        std::fs::remove_dir_all(&cache),
+    );
+    std::fs::create_dir_all(&tiny).unwrap();
+    let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
+    std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
+    let td = tiny.display().to_string();
+    let orig = sp(&format!("--recipe {td} --model local/w")).unwrap().0;
+    let src = Source::open(orig, Progress::default()).unwrap();
+    let fl = words(&["--max-model-len", "131072", "--kv-cache-tokens", "262144"]);
+    let opts = src.options(&fl).unwrap();
+    assert!(opts.max_model_len == 131072 && opts.kv_cache_tokens == Some(262144));
+    assert!(matches!(router_origin(&td), Ok(Origin::Recipe(_))));
+    let fl8 = words(&["--max-model-len", "8192"]);
+    let (ask, man) = crate::source::v2_ask(&Default::default(), &fl8);
+    assert!(man && ask.allow_below_floor == Some(true) && ask.min_context == Some(8192));
+    let mut ms = crate::size::Specs::default();
+    (ms.backend, ms.integrated, ms.memory) = ("metal".into(), true, 24 << 30);
+    (ms.free, ms.host) = (Some(20 << 30), [32 << 30, 12 << 30]);
+    assert!(free_bytes(&ms) == Some(20 << 30) && crate::size::room(&ms) == 20 << 30);
+    ms.backend = "cuda".into();
+    assert_eq!(free_bytes(&ms), Some(12 << 30));
+    let git = |a: &str| {
+        let mut c = std::process::Command::new("git");
+        let o = c
+            .arg("-C")
+            .arg(&tiny)
+            .args(a.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{a}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    for c in [
+        "init -q",
+        "config user.email t@t",
+        "config user.name t",
+        "add model.json",
+        "commit -q -m i",
+    ] {
+        git(c);
+    }
+    let url = format!("git+file://{}#{}", tiny.display(), git("rev-parse HEAD"));
+    let got = open_side(Some(&Origin::Recipe(url)), Some(&cache)).unwrap();
+    assert!(matches!(got, Some(V2(s)) if s.bundle.remote));
+    let s2 = Source::open(Some(Origin::Recipe(td)), Progress::default()).unwrap();
+    assert!(s2.early_preflight(&[]).unwrap());
 }
 
 #[test]

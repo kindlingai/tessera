@@ -4,11 +4,16 @@ use crate::profile::json_to_toml;
 use crate::{Error, Recipe, Source, io};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tessera_script::{Limits, Script};
 
 const UNSAFE_OVERLAY: &str = "remote overlay sets disallowed local path, extra, or serve option";
+
+thread_local! {
+    static VM: RefCell<Option<Script>> = const { RefCell::new(None) };
+}
 
 /// Machine hardware passed to the v2 resolver.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,12 +125,25 @@ pub struct Output {
 }
 
 fn call_js<I: Serialize, O: for<'de> Deserialize<'de>>(name: &str, input: &I) -> Result<O, Error> {
-    let mut script = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default())
-        .map_err(|e| Error::V2(e.to_string()))?;
     let input = serde_json::to_value(input).map_err(|e| Error::V2(e.to_string()))?;
-    let out = script
-        .call(name, &input, &mut [])
-        .map_err(|e| Error::V2(e.to_string()))?;
+    let out = VM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let script = match slot.as_mut() {
+            Some(s) => s,
+            None => {
+                let loaded = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default())
+                    .map_err(|e| Error::V2(e.to_string()))?;
+                slot.insert(loaded)
+            }
+        };
+        match script.call(name, &input, &mut []) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                *slot = None;
+                Err(Error::V2(e.to_string()))
+            }
+        }
+    })?;
     serde_json::from_value(out).map_err(|e| Error::V2(e.to_string()))
 }
 
@@ -181,6 +199,29 @@ pub fn open_local(path: &Path) -> Result<Option<Bundle>, Error> {
         spec_backend: None,
         spec_count: None,
     }))
+}
+
+/// Opens a local or `git+` schema v2 model bundle.
+pub fn open_source(source: &str, cache: Option<&Path>) -> Result<Option<Bundle>, Error> {
+    if !source.starts_with("git+") && !source.contains("://") {
+        return open_local(Path::new(source));
+    }
+    let parsed = Source::parse(source)?;
+    let remote = matches!(parsed, Source::Git { .. });
+    let dir = parsed.resolve(cache)?;
+    let Some(mut bundle) = open_local(&dir)? else {
+        return Ok(None);
+    };
+    if remote {
+        bundle.remote = true;
+        bundle.source = source.to_string();
+        check_model(&bundle.model, source)?;
+        for ov in &mut bundle.overlays {
+            ov.remote = true;
+            check_overlay(&ov.doc, source)?;
+        }
+    }
+    Ok(Some(bundle))
 }
 
 /// Loads an overlay document from file, directory, or git.
@@ -241,25 +282,26 @@ pub fn resolve(
     machine: &Machine,
     ask: &Ask,
 ) -> Result<Output, Error> {
+    if bundle.remote {
+        check_model(&bundle.model, &bundle.source)?;
+    }
     let mut overlays = Vec::with_capacity(bundle.overlays.len() + extra.len());
     let mut has_local = !bundle.remote;
     for ov in bundle.overlays.iter().chain(extra.iter()) {
-        if !ov.remote {
+        if ov.remote {
+            check_overlay(&ov.doc, &bundle.source)?;
+        } else {
             has_local = true;
         }
         overlays.push(ov.doc.clone());
     }
-    let mut script = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default())
-        .map_err(|e| Error::V2(e.to_string()))?;
     let input = json!({
         "model": bundle.model,
         "overlays": overlays,
         "machine": machine,
         "ask": ask,
     });
-    let raw = script
-        .call("resolve", &input, &mut [])
-        .map_err(|e| Error::V2(e.to_string()))?;
+    let raw: Value = call_js("resolve", &input)?;
     let recipe = match raw.get("chosen").and_then(|c| c.get("recipe")) {
         Some(val) if val.is_object() => {
             let r = recipe_from_json(val, &bundle.dir, bundle.remote)?;
@@ -275,10 +317,22 @@ pub fn resolve(
 
 /// Converts a flat v2 recipe JSON object into [`Recipe`].
 fn recipe_from_json(value: &Value, dir: &Path, remote: bool) -> Result<Recipe, Error> {
+    let names_kept = value
+        .get("lower")
+        .and_then(|l| l.get("pins"))
+        .and_then(|p| p.get("kept"))
+        .is_some_and(|v| !v.is_null());
     let toml_val =
         json_to_toml(value).ok_or_else(|| Error::V2("resolved recipe is empty".into()))?;
-    let text = toml::to_string(&toml_val).map_err(|e| Error::V2(e.to_string()))?;
-    let mut recipe = Recipe::parse(&text, &dir.join("recipe.toml"))?;
+    let mut recipe: Recipe = toml_val
+        .try_into()
+        .map_err(|e: toml::de::Error| Error::Toml(dir.join("recipe.toml"), Box::new(e)))?;
+    recipe.names_kept = names_kept;
+    crate::check_draft_lower(recipe.draft.as_ref().and_then(|d| d.lower.as_ref()))?;
+    recipe.dir = match dir.as_os_str().is_empty() {
+        true => PathBuf::from("."),
+        false => dir.to_path_buf(),
+    };
     recipe.remote = remote;
     Ok(recipe)
 }
@@ -368,6 +422,35 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
     Error::Kindling(format!("{model} does not fit {class} ({room:.1} GB room)"))
 }
 
+/// Validates a remote v2 model document against standalone safety rules.
+pub(crate) fn check_model(doc: &Value, source: &str) -> Result<(), Error> {
+    let fail = || Error::Source(source.into(), UNSAFE_OVERLAY);
+    if let Some(base) = doc.get("base")
+        && !base.is_null()
+    {
+        check_patch(base.as_object().ok_or_else(fail)?, source)?;
+    }
+    if let Some(variants) = doc.get("variants").and_then(Value::as_array) {
+        for variant in variants {
+            if let Some(map) = variant.as_object() {
+                check_patch(map, source)?;
+            }
+        }
+    }
+    if let Some(comps) = doc.get("components").and_then(Value::as_array) {
+        for comp in comps {
+            if let Some(ladder) = comp.get("ladder").and_then(Value::as_array) {
+                for rung in ladder {
+                    if let Some(map) = rung.as_object() {
+                        check_patch(map, source)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a remote overlay document against standalone safety rules.
 pub(crate) fn check_overlay(doc: &Value, source: &str) -> Result<(), Error> {
     let Some(backends) = doc.get("overlays").and_then(Value::as_object) else {
@@ -399,88 +482,137 @@ fn check_node(node: &Value, source: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
-    if map.contains_key("script") || map.contains_key("module") || map.contains_key("names") {
-        return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+fn check_config(val: &Value, source: &str) -> Result<(), Error> {
+    let fail = || Error::Source(source.into(), UNSAFE_OVERLAY);
+    let cfg = val.as_object().ok_or_else(fail)?;
+    if !cfg.keys().all(|k| crate::safe_path(k)) {
+        return Err(fail());
     }
-    if let Some(weights) = map.get("weights").and_then(Value::as_object) {
-        if weights.get("path").is_some_and(|v| !v.is_null()) {
-            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-        }
-        if let Some(hf) = weights.get("hf")
-            && !hf.is_null()
-            && !hf.as_str().is_some_and(crate::live::pin)
-        {
-            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-        }
-        if let Some(file) = weights.get("file")
-            && !file.is_null()
-            && !file
-                .as_str()
-                .is_some_and(|s| !s.is_empty() && crate::safe_path(s))
-        {
-            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-        }
-        if let Some(magnet) = weights.get("magnet")
-            && !magnet.is_null()
-            && !magnet.as_str().is_some_and(|s| s.starts_with("magnet:?"))
-        {
-            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-        }
-        if let Some(revision) = weights.get("revision")
-            && !revision.is_null()
-            && revision.as_str().is_none()
-        {
-            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-        }
-        if let Some(extra) = weights.get("extra").and_then(Value::as_object) {
-            let mut parsed = BTreeMap::new();
-            for (k, v) in extra {
-                if v.is_null() {
-                    continue;
-                }
-                let Some(s) = v.as_str() else {
-                    return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-                };
-                parsed.insert(k.clone(), s.to_string());
-            }
-            if !crate::safe_extras(&parsed) {
-                return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-            }
-        }
-        if let Some(extra_magnets) = weights.get("extra_magnets").and_then(Value::as_object) {
-            let mut parsed = BTreeMap::new();
-            for (k, v) in extra_magnets {
-                if v.is_null() {
-                    continue;
-                }
-                let Some(s) = v.as_str() else {
-                    return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-                };
-                parsed.insert(k.clone(), s.to_string());
-            }
-            if !crate::safe_extra_magnets(&parsed) {
-                return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-            }
-        }
+    Ok(())
+}
+
+fn check_draft(val: &Value, source: &str) -> Result<(), Error> {
+    let fail = || Error::Source(source.into(), UNSAFE_OVERLAY);
+    let draft = val.as_object().ok_or_else(fail)?;
+    if !draft.keys().all(|k| k == "lower") {
+        return Err(fail());
     }
-    if let Some(serve) = map.get("serve").and_then(Value::as_object) {
-        for (k, v) in serve {
+    if let Some(lower) = draft.get("lower")
+        && !lower.is_null()
+    {
+        let tv = json_to_toml(lower).ok_or_else(fail)?;
+        let parsed: tessera_engine::Recipe = tv.try_into().map_err(|_| fail())?;
+        crate::check_draft_lower(Some(&parsed)).map_err(|_| fail())?;
+    }
+    Ok(())
+}
+
+fn check_weights(val: &Value, source: &str) -> Result<(), Error> {
+    let fail = || Error::Source(source.into(), UNSAFE_OVERLAY);
+    let weights = val.as_object().ok_or_else(fail)?;
+    if weights.get("path").is_some_and(|v| !v.is_null()) {
+        return Err(fail());
+    }
+    if let Some(hf) = weights.get("hf")
+        && !hf.is_null()
+        && !hf.as_str().is_some_and(crate::live::pin)
+    {
+        return Err(fail());
+    }
+    if let Some(file) = weights.get("file")
+        && !file.is_null()
+        && !file
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && crate::safe_path(s))
+    {
+        return Err(fail());
+    }
+    if let Some(magnet) = weights.get("magnet")
+        && !magnet.is_null()
+        && !magnet.as_str().is_some_and(|s| s.starts_with("magnet:?"))
+    {
+        return Err(fail());
+    }
+    if let Some(revision) = weights.get("revision")
+        && !revision.is_null()
+        && revision.as_str().is_none()
+    {
+        return Err(fail());
+    }
+    for (key, check) in [
+        (
+            "extra",
+            crate::safe_extras as fn(&BTreeMap<String, String>) -> bool,
+        ),
+        ("extra_magnets", crate::safe_extra_magnets),
+    ] {
+        let Some(raw) = weights.get(key) else {
+            continue;
+        };
+        if raw.is_null() {
+            continue;
+        }
+        let map = raw.as_object().ok_or_else(fail)?;
+        let mut parsed = BTreeMap::new();
+        for (k, v) in map {
             if v.is_null() {
                 continue;
             }
-            let Some(tv) = json_to_toml(v) else {
-                return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
-            };
+            let s = v.as_str().ok_or_else(fail)?;
+            parsed.insert(k.clone(), s.to_string());
+        }
+        if !check(&parsed) {
+            return Err(fail());
+        }
+    }
+    Ok(())
+}
+
+fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
+    let fail = || Error::Source(source.into(), UNSAFE_OVERLAY);
+    if map.contains_key("script") || map.contains_key("module") || map.contains_key("names") {
+        return Err(fail());
+    }
+    if let Some(weights) = map.get("weights")
+        && !weights.is_null()
+    {
+        check_weights(weights, source)?;
+    }
+    if let Some(serve) = map.get("serve")
+        && !serve.is_null()
+    {
+        for (k, v) in serve.as_object().ok_or_else(fail)? {
+            if v.is_null() {
+                continue;
+            }
+            let tv = json_to_toml(v).ok_or_else(fail)?;
             if !crate::safe_serve_entry(k, &tv) {
-                return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+                return Err(fail());
             }
         }
     }
-    if let Some(comps) = map.get("components").and_then(Value::as_object) {
-        for rungs in comps.values().filter_map(Value::as_object) {
-            for rung in rungs.values().filter_map(Value::as_object) {
-                check_patch(rung, source)?;
+    if let Some(config) = map.get("config")
+        && !config.is_null()
+    {
+        check_config(config, source)?;
+    }
+    if let Some(draft) = map.get("draft")
+        && !draft.is_null()
+    {
+        check_draft(draft, source)?;
+    }
+    if let Some(comps) = map.get("components")
+        && !comps.is_null()
+    {
+        for rungs in comps.as_object().ok_or_else(fail)?.values() {
+            if rungs.is_null() {
+                continue;
+            }
+            for rung in rungs.as_object().ok_or_else(fail)?.values() {
+                if rung.is_null() {
+                    continue;
+                }
+                check_patch(rung.as_object().ok_or_else(fail)?, source)?;
             }
         }
     }

@@ -164,6 +164,8 @@ fn v2_runtime() {
         arch: "sm_121",
         version: Some("0.8.2"),
         bytes: 96u64 << 30,
+        host_bytes: None,
+        host_free_bytes: None,
     };
     let open = |id| {
         crate::kindling::open(&format!("{id}@{pin}"), &km, Some(&cache))
@@ -212,7 +214,7 @@ fn v2_runtime() {
     // Explicit ask.variant filters unrelated variant notes in require_recipe.
     (pb.model, pb.overlays) = (model.clone(), vec![]);
     pb.model["variants"][0]["min_kv"] = json!("bf16");
-    let mut small = m1;
+    let mut small = m1.clone();
     (small.device_memory_bytes, small.room_bytes) = (18 << 30, 18 << 30);
     let ask: Ask = serde_json::from_value(json!({"variant": "k4", "kv_dtype": "fp8"})).unwrap();
     let msg =
@@ -223,4 +225,29 @@ fn v2_runtime() {
         msg.contains("does not fit") && !msg.contains("min_kv"),
         "{msg}"
     );
+
+    // Local overlay cannot disable remote model validation.
+    let loc = [crate::v2::OverlayDoc {
+        doc: json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"serve": {"host": "0.0.0.0"}}}}),
+        remote: false,
+    }];
+    let def = Ask::default();
+    pb.model = model.clone();
+    let r = resolve(&pb, &loc, &m1, &def).unwrap().recipe.unwrap();
+    assert!(r.serve.get("host").and_then(|v| v.as_str()) == Some("0.0.0.0"));
+    for bad in json!([{"serve":{"host":"0.0.0.0"}},{"weights":{"hf":"a/b@main"}},{"weights":{"file":"../x"}},{"config":{"../etc":{}}},{"config":{"/etc":{}}},{"config":{"a\\b":{}}},{"config":{"a\0b":{}}},{"draft":{"path":"/tmp/x"}},{"draft":{"lower":{"shape":[["spec:len",4]]}}}]).as_array().unwrap() {
+        (pb.model, pb.model["base"]) = (model.clone(), bad.clone());
+        assert!(resolve(&pb, &loc, &m1, &def).is_err(), "{bad}");
+    }
+    pb.model = model.clone();
+    pb.model["base"]["draft"] = json!({"lower": {"pins": {"kept": "bf16"}}});
+    pb.model["base"]["config"] = json!({"draft/config.json": {"quant": "bf16"}});
+    assert!(resolve(&pb, &loc, &m1, &def).is_ok());
+    let mut bs = pb.clone();
+    (bs.remote, bs.model) = (
+        false,
+        json!({"schema": "9.0.0", "kind": "model", "model": {"id": "x"}, "variants": []}),
+    );
+    assert!(resolve(&bs, &[], &m1, &def).is_err() && classify(&m1).unwrap().ram_step == 128);
+    assert!(resolve(&pb, &[], &m1, &def).unwrap().recipe.is_some());
 }

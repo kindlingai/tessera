@@ -67,6 +67,8 @@ fn picks_recipes() {
             arch: a,
             version,
             bytes: gb * g,
+            host_bytes: None,
+            host_free_bytes: None,
         };
         let res = index.pick(&Spec::parse(spec).unwrap(), &m);
         let got = res.map_or_else(|e| e.to_string(), |e| e.path.clone());
@@ -76,9 +78,70 @@ fn picks_recipes() {
     let w = "[weights]\nhf=\"a/b@0123456789abcdef0123456789abcdef01234567\"\n";
     let ok = crate::Recipe::parse(&format!("name=\"k\"\n{w}"), p).unwrap();
     assert!(crate::kindling::check_standalone(&ok, "k").is_ok());
-    for pair in "script=\"r.js\"^|module=\"m.wasm\"^|^[profile.p]\nscript=\"r.js\"|^[profile.p.weights]\npath=\"w\"|^[serve]\nhost=\"0.0.0.0\"|^[profile.p.serve]\ntune=true".split('|') {
+    for pair in "script=\"r.js\"^|module=\"m.wasm\"^|^[profile.p]\nscript=\"r.js\"|^[profile.p.weights]\npath=\"w\"|^[serve]\nhost=\"0.0.0.0\"|^[profile.p.serve]\ntune=true|^[config.\"../x\"]\na=1".split('|') {
         let (top, tail) = pair.split_once('^').unwrap();
         let r = crate::Recipe::parse(&format!("name=\"k\"\n{top}\n{w}{tail}\n"), p).unwrap();
         assert!(crate::kindling::check_standalone(&r, "k").is_err(), "{pair}");
+    }
+}
+
+#[test]
+fn v2_host_and_cache() {
+    use crate::kindling::{fetch_cached as fc, load_v2, v2_machine};
+    use std::{cell::Cell, fs, time::Duration};
+    let (g, pin) = (1u64 << 30, "0123456789abcdef0123456789abcdef01234567");
+    let cache = tessera_testkit::scratch("kc");
+    let root = cache.join("kindling").join(pin);
+    let _ = fs::remove_dir_all(&cache);
+    fs::create_dir_all(&root).unwrap();
+    let v: serde_json::Value = serde_json::from_str(include_str!("resolve-vectors.json")).unwrap();
+    let idx = serde_json::json!({"schema": "2.0.0", "models": {"m": v["models"]["demo-llm"]}});
+    fs::write(root.join("index.v2.json"), idx.to_string()).unwrap();
+    fs::write(root.join("overlays.v2.json"), "{bad").unwrap();
+    assert!(load_v2(&format!("m@{pin}"), Some(&cache)).is_err());
+    fs::write(root.join("overlays.v2.json"), r#"{"overlays":{}}"#).unwrap();
+    let b = load_v2(&format!("m@{pin}"), Some(&cache)).unwrap().unwrap();
+    let mk = |backend, arch, bytes, host_bytes, host_free_bytes| {
+        let m = Machine {
+            backend,
+            arch,
+            version: Some("0.8.2"),
+            bytes,
+            host_bytes,
+            host_free_bytes,
+        };
+        v2_machine(&m, &b)
+    };
+    assert!(
+        mk("cuda", "sm_121", 128 * g, None, None).shares_host_memory
+            && mk("rocm", "gfx1151", 128 * g, None, None).shares_host_memory
+    );
+    let d = mk("cuda", "sm_120", 32 * g, None, None);
+    assert!(!d.shares_host_memory && d.host_memory_bytes >= 64 * g);
+    let d2 = mk("cuda", "sm_120", 32 * g, Some(128 * g), Some(100 * g));
+    assert!(d2.host_memory_bytes == 128 * g && d2.host_room_bytes == 100 * g);
+    let (n, ttl) = (Cell::new(0usize), Duration::from_secs(300));
+    let g1 = |s: &str, t| {
+        fc("main", "a", &cache, t, |_| {
+            n.set(n.get() + 1);
+            Ok(Some(s.into()))
+        })
+        .unwrap()
+    };
+    assert!(g1("v1", ttl).as_deref() == Some("v1") && g1("v2", ttl).as_deref() == Some("v1"));
+    assert!(n.get() == 1 && g1("v2", Duration::ZERO).as_deref() == Some("v2") && n.get() == 2);
+    let miss = fc("main", "m", &cache, ttl, |_| Ok(None)).unwrap();
+    let err = |_: &str| Err(crate::Error::Http("u".into(), "e".into()));
+    assert!(miss.is_none() && fc("main", "e", &cache, ttl, err).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = cache.join("ro");
+        fs::create_dir_all(&ro).unwrap();
+        let chmod = |m| fs::set_permissions(&ro, fs::Permissions::from_mode(m)).unwrap();
+        chmod(0o555);
+        let ok = fc("main", "x", &ro, ttl, |_| Ok(Some("ok".into()))).unwrap();
+        chmod(0o755);
+        assert_eq!(ok.as_deref(), Some("ok"));
     }
 }
