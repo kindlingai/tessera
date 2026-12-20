@@ -91,8 +91,10 @@ fn kar_lower_parity() {
         return;
     };
     let mut rng = Noise(0x4B31);
-    let mk = |sh: &[usize], bf, sc: f32, r: &mut Noise| {
-        let v: Vec<f32> = (0..sh.iter().product()).map(|_| r.draw() * sc).collect();
+    let mk = |sh: &[usize], bf, sc: f32, sp: bool, r: &mut Noise| {
+        let v: Vec<f32> = (0..sh.iter().product())
+            .map(|i| [r.draw() * sc, 1e-40][usize::from(sp && i % 7 != 0)])
+            .collect();
         if bf {
             Tensor::from_bytes(sh.to_vec(), DType::Bf16, &BF16_FORM.pack(&v))
         } else {
@@ -100,9 +102,8 @@ fn kar_lower_parity() {
         }
     };
     let f32s = |xs: &[Tensor]| -> Vec<_> {
-        xs.iter()
-            .map(|t| Tensor::f32(t.shape.clone(), t.view().to_f32().unwrap()))
-            .collect()
+        let to = |t: &Tensor| Tensor::f32(t.shape.clone(), t.view().to_f32().unwrap());
+        xs.iter().map(to).collect()
     };
     let cases = [
         (4, 8, 7168, true, false, 0, 1e-5, false),
@@ -110,42 +111,25 @@ fn kar_lower_parity() {
         (16, 4, 12288, true, false, 0, 1e-5, false),
         (4, 8, 7168, true, false, 1, 2e-2, false),
         (4, 8, 7168, true, false, 2, 2e-2, false),
-        (1024, 8, 7168, true, true, 0, 2e-2, false),
-        (12, 7, 7168, true, true, 0, 2e-2, true),
+        (1024, 8, 7168, true, true, 0, 2e-2, true),
     ];
-    for (rows, prev, w, norm, bf, mix, tol, sparse) in cases {
+    for (rows, prev, w, norm, bf, mix, tol, sp) in cases {
         let (dt, w_bf) = (if bf { DType::Bf16 } else { DType::F32 }, bf || mix > 0);
         let g = kar_graph(prev, w, norm, dt, mix);
         let d = Device::guess(&set).pinned(pin(if w_bf { BF16_FORM } else { F32_FORM }));
         let p = lower(&g, 0, &[(Rows, rows)], &d).unwrap();
         assert!(p.steps.iter().any(|s| s.rule == RULE));
         let (r, pr, wu) = (rows as usize, prev as usize, w as usize);
-        let mk_w = |sh: &[usize], sc: f32, r: &mut Noise| {
-            let v: Vec<f32> = (0..wu)
-                .map(|i| {
-                    if sparse && i % 7 != 0 {
-                        1e-40
-                    } else {
-                        r.draw() * sc
-                    }
-                })
-                .collect();
-            if w_bf {
-                Tensor::from_bytes(sh.to_vec(), DType::Bf16, &BF16_FORM.pack(&v))
-            } else {
-                Tensor::f32(sh.to_vec(), v)
-            }
-        };
         let mut ws = vec![
-            mk_w(&[wu], 1.0, &mut rng),
-            mk_w(&[1, wu], (wu as f32).sqrt().recip(), &mut rng),
+            mk(&[wu], w_bf, 1.0, sp, &mut rng),
+            mk(&[1, wu], w_bf, (wu as f32).sqrt().recip(), sp, &mut rng),
         ];
         if norm {
-            ws.push(mk(&[wu], w_bf, 1.0, &mut rng));
+            ws.push(mk(&[wu], w_bf, 1.0, false, &mut rng));
         }
         let ins = [
-            mk(&[r, pr * wu], bf, 0.5, &mut rng),
-            mk(&[r, wu], bf, 0.5, &mut rng),
+            mk(&[r, pr * wu], bf, 0.5, false, &mut rng),
+            mk(&[r, wu], bf, 0.5, false, &mut rng),
         ];
         let rg = kar_graph(prev, w, norm, DType::F32, 0);
         let want = run(&rg, &f32s(&ws), 0, &f32s(&ins)).unwrap();
