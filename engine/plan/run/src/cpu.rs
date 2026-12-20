@@ -175,9 +175,75 @@ impl Runner {
             .held
             .total()
             .saturating_add(self.stash.len() as u64);
-        if let Some(err) = self.base.over_budget(held.saturating_add(delta)) {
-            return Err(err);
+        self.base.try_reserve(held.saturating_add(delta))
+    }
+
+    fn sync_ledger(&self) {
+        self.base.sync_ledger(self.stash.len() as u64);
+    }
+
+    fn replan_inner(&mut self, plan: &Plan) -> Result<(), Error> {
+        let split = self.base.held.split_var_weights(plan, false);
+        let plan = self.base.held.reuse_weights(split.as_ref(), |_, _| None);
+        let plan = plan.as_ref();
+        let plan_bytes = self.base.held.plan_bytes(plan, |_, _| None);
+        if self
+            .base
+            .avail_budget()
+            .is_some_and(|l| plan_bytes + self.stash.len() as u64 > l)
+        {
+            self.clear_stash();
         }
+        let drop_saves = self.base.held.scratch_reclaimable(plan);
+        if drop_saves > 0
+            && !plan.zoned()
+            && (plan.id == 0 || plan.id != self.base.plan.id)
+            && self
+                .base
+                .avail_budget()
+                .is_some_and(|l| plan_bytes > l && plan_bytes - drop_saves <= l)
+        {
+            let mut retired = Vec::new();
+            self.base.held.drop_scratch(&mut retired);
+        }
+        let fresh = if self.stash.is_empty() {
+            self.base.fresh(plan)?
+        } else {
+            self.base.fresh_with(plan, self.stash.len() as u64)?
+        };
+        if !fresh {
+            return Ok(());
+        }
+        let need = self.base.held.plan_bytes(plan, |_, _| None);
+        self.base
+            .try_reserve(need.saturating_add(self.stash.len() as u64))?;
+        self.base.held.bind(plan, host_buf)?;
+        if !self.stash.is_empty()
+            && self
+                .base
+                .avail_budget()
+                .is_some_and(|l| self.base.held.total() + self.stash.len() as u64 > l)
+        {
+            self.clear_stash();
+        }
+        self.bodies = plan
+            .steps
+            .iter()
+            .map(|step| match step.kernel.source() {
+                Source::Made(body) => Some(body),
+                Source::Fixed { .. } => None,
+            })
+            .collect();
+        // A tree that does not compile runs in lockstep instead.
+        self.compiled = self
+            .bodies
+            .iter()
+            .map(|b| {
+                b.as_ref()
+                    .and_then(|body| Self::compile_known(self.compiles, &mut self.known, body))
+            })
+            .collect();
+        self.base.adopt(plan);
         Ok(())
     }
 
@@ -221,66 +287,9 @@ impl Run for Runner {
     }
 
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        let split = self.base.held.split_var_weights(plan, false);
-        let plan = self.base.held.reuse_weights(split.as_ref(), |_, _| None);
-        let plan = plan.as_ref();
-        let plan_bytes = self.base.held.plan_bytes(plan, |_, _| None);
-        if self
-            .base
-            .avail_budget()
-            .is_some_and(|l| plan_bytes + self.stash.len() as u64 > l)
-        {
-            self.clear_stash();
-        }
-        let drop_saves = self.base.held.scratch_reclaimable(plan);
-        if drop_saves > 0
-            && !plan.zoned()
-            && (plan.id == 0 || plan.id != self.base.plan.id)
-            && self
-                .base
-                .avail_budget()
-                .is_some_and(|l| plan_bytes > l && plan_bytes - drop_saves <= l)
-        {
-            let mut retired = Vec::new();
-            self.base.held.drop_scratch(&mut retired);
-        }
-        let fresh = if self.stash.is_empty() {
-            self.base.fresh(plan)?
-        } else {
-            self.base.fresh_with(plan, self.stash.len() as u64)?
-        };
-        if !fresh {
-            return Ok(());
-        }
-        self.base.held.bind(plan, host_buf)?;
-        if !self.stash.is_empty()
-            && self
-                .base
-                .avail_budget()
-                .is_some_and(|l| self.base.held.total() + self.stash.len() as u64 > l)
-        {
-            self.clear_stash();
-        }
-        self.bodies = plan
-            .steps
-            .iter()
-            .map(|step| match step.kernel.source() {
-                Source::Made(body) => Some(body),
-                Source::Fixed { .. } => None,
-            })
-            .collect();
-        // A tree that does not compile runs in lockstep instead.
-        self.compiled = self
-            .bodies
-            .iter()
-            .map(|b| {
-                b.as_ref()
-                    .and_then(|body| Self::compile_known(self.compiles, &mut self.known, body))
-            })
-            .collect();
-        self.base.adopt(plan);
-        self.base.sync_ledger(self.stash.len() as u64);
-        Ok(())
+        let res = self.replan_inner(plan);
+        self.sync_ledger();
+        res
     }
 
     fn upload_weight(
@@ -295,6 +304,7 @@ impl Run for Runner {
             let need = bytes.len().max(4);
             if self.base.held.upload_var_in_place(weight, slot, bytes)? {
                 self.base.set_plan_buf(slot.buffer, need);
+                self.sync_ledger();
                 return Ok(());
             }
             let cur = self.base.held.get(slot).bytes();
@@ -306,11 +316,16 @@ impl Run for Runner {
             self.check_growth(delta)?;
             let zone = self.base.plan.zone(slot.buffer);
             let buf = Buffer::new(zone, Host::new(need));
-            self.base
+            let res = self
+                .base
                 .held
-                .replace_var_weight(weight, slot, buf, bytes)?;
-            self.base.set_plan_buf(slot.buffer, need);
-            return Ok(());
+                .replace_var_weight(weight, slot, buf, bytes)
+                .map(|_| ());
+            if res.is_ok() {
+                self.base.set_plan_buf(slot.buffer, need);
+            }
+            self.sync_ledger();
+            return res;
         }
         self.base.held.upload(slot, bytes)
     }
@@ -328,19 +343,24 @@ impl Run for Runner {
             let need = bytes.len().max(4);
             let delta = self.base.held.var_delta(weight, slot_bytes, need);
             self.check_growth(delta)?;
-            self.base
+            let res = self
+                .base
                 .held
                 .replace_var_places(weight, slot_bytes, bytes, |zone, len| {
                     Ok(Buffer::new(zone, Host::new(len)))
-                })?;
-            self.base.sync_var_plan(weight, slot_bytes, need);
-            return Ok(());
+                })
+                .map(|_| ());
+            if res.is_ok() {
+                self.base.sync_var_plan(weight, slot_bytes, need);
+            }
+            self.sync_ledger();
+            return res;
         }
         self.base.held.upload_held(weight, part, slot_bytes, bytes)
     }
 
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
-        self.base.validate_stage(plan)?;
+        self.base.reserve_stage(plan, self.stash.len() as u64)?;
         if !self.base.held.weights_loaded() {
             let mut dropped = Vec::new();
             self.base.held.release_subset_weights(plan, &mut dropped);
@@ -440,8 +460,8 @@ impl Run for Runner {
         let used = plan_bytes.max(self.base.held.total());
         if self
             .base
-            .avail_budget()
-            .is_some_and(|l| used.saturating_add(total as u64) > l)
+            .try_reserve(used.saturating_add(total as u64))
+            .is_err()
         {
             self.clear_stash();
             return Ok(None);
@@ -456,7 +476,7 @@ impl Run for Runner {
         let tok = crate::slice::next_stash_token();
         self.stash = next;
         self.stash_token = Some(tok);
-        self.base.sync_ledger(self.stash.len() as u64);
+        self.sync_ledger();
         Ok(Some(tok))
     }
 

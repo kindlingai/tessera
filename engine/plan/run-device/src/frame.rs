@@ -112,9 +112,30 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let used = plan_bytes.max(base.held.total())
             + base.beside
             + base.stage
+            + self.mx4_kn.bytes()
             + self.tap_stage.alloc_bytes();
-        let headroom = base.avail_budget().map(|l| l.saturating_sub(used) as usize);
-        let Some(dst) = self.stash.ensure(self.ctx, total, headroom) else {
+        let cur = self.stash.alloc_bytes();
+        let target = if total == 0 {
+            if cur > 0 && self.base.try_reserve(used.saturating_add(cur)).is_err() {
+                self.stash.clear();
+            }
+            Some(0)
+        } else if cur >= total as u64 && self.base.try_reserve(used.saturating_add(cur)).is_ok() {
+            Some(cur as usize)
+        } else {
+            let align = if total < (1 << 20) { 4096 } else { 1 << 20 };
+            total.checked_next_multiple_of(align).filter(|&cap| {
+                self.base
+                    .try_reserve(used.saturating_add(cap as u64))
+                    .is_ok()
+            })
+        };
+        let Some(headroom) = target else {
+            self.stash.clear();
+            self.sync_ledger();
+            return Ok(None);
+        };
+        let Some(dst) = self.stash.ensure(self.ctx, total, Some(headroom)) else {
             self.stash.invalidate();
             self.sync_ledger();
             return Ok(None);
@@ -176,9 +197,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
+    pub(crate) fn extra_bytes(&self) -> u64 {
+        self.mx4_kn
+            .bytes()
+            .saturating_add(self.tap_stage.alloc_bytes())
+            .saturating_add(self.stash.alloc_bytes())
+    }
+
     pub(crate) fn sync_ledger(&self) {
-        self.base.sync_ledger(
-            self.mx4_kn.bytes() + self.tap_stage.alloc_bytes() + self.stash.alloc_bytes(),
-        );
+        self.base.sync_ledger(self.extra_bytes());
     }
 }
