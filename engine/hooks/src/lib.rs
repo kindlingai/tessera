@@ -23,6 +23,8 @@ pub mod ple;
 #[cfg(test)]
 mod ple_test;
 pub mod recipe_key;
+#[cfg(test)]
+mod recipe_key_test;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;
@@ -33,6 +35,7 @@ mod taps;
 #[cfg(test)]
 mod taps_test;
 pub mod visual;
+mod yoco;
 
 pub use coalesce::{
     CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
@@ -56,6 +59,7 @@ pub use taps::{
     split_taps,
 };
 pub use visual::{VisualPrompt, VisualSpan, match_key};
+pub use yoco::yoco_tail_split;
 
 /// Shared flag set when the caller cancels an answer.
 #[derive(Clone, Debug, Default)]
