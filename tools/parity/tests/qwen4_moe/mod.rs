@@ -2,6 +2,7 @@
 
 mod composite_test;
 mod extra_test;
+mod step_test;
 
 use tessera_models::qwen4_exp::{Config, Moe as Experts, program, stepper};
 use tessera_parity::{DRIFT, Spec, Stepper, suite};
