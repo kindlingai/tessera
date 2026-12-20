@@ -266,6 +266,22 @@ pub fn flatten_overrides() {
 }
 
 tessera_lower::knob_table! {
+    kernel "audio" as AudioKnobs;
+    zero_crossings = 16, knob 1..=(u32::MAX as u64);
+    search_ms = 5000, knob 0..=(u32::MAX as u64);
+}
+
+/// Zero crossings each side of the audio resampler's sinc.
+pub fn audio_crossings(knobs: &Knobs) -> usize {
+    AudioKnobs::of(knobs).zero_crossings()
+}
+
+/// Milliseconds before a chunk end searched for a quiet cut.
+pub fn audio_search_ms(knobs: &Knobs) -> usize {
+    AudioKnobs::of(knobs).search_ms()
+}
+
+tessera_lower::knob_table! {
     kernel "yolo26" as Yolo26Knobs;
     gpu_max_batch = 4, knob 1..=(u32::MAX as u64);
 }
@@ -653,8 +669,7 @@ impl Engine {
             self.fill_wants()
         };
         let (_, plan, runner) = self.planned(&sample, &picks, wants)?;
-        let extra = runner.base().beside + runner.base().stage;
-        runner.base().validate(plan, extra).map_err(Error::Run)
+        runner.validate_plan(plan).map_err(Error::Run)
     }
 
     /// The graph, plan and runner for `rows`, `picks` and `wants`.

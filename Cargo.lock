@@ -2162,6 +2162,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-automod"
+version = "0.1.0"
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
@@ -3299,7 +3303,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tessera-codegen",
  "tessera-graph",
  "tessera-mem",
  "tessera-platform",

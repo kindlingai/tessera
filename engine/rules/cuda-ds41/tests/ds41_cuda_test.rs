@@ -481,48 +481,53 @@ fn stacked_wo_graph(b: u64, n: u64, k: u64, dt: DType) -> Graph {
 
 #[test]
 fn ds41_stacked_mx8_lowering() {
-    let mx8 = named("mxfp8").unwrap();
-    let g = stacked_wo_graph(8, 256, 512, DType::Bf16);
-    let bf16 = mx_dev("sm_121", mx8, Compute::Bf16);
-    let exact = mx_dev("sm_121", mx8, Compute::Exact);
-    for (d, rows, want) in [
-        (&bf16, 1u64, "ds41_stacked_mx8_r1"),
-        (&bf16, 4, "ds41_stacked_mx8_r4"),
-        (&bf16, 5, "ds41_stacked_mx8_tc8"),
-        (&bf16, 16, "ds41_stacked_mx8_tc16"),
-        (&bf16, 64, "ds41_stacked_mx8_tc64"),
-        (&bf16, 128, "ds41_stacked_mx8_tc128"),
-        (&bf16, 2048, "ds41_stacked_mx8_tc128"),
-        (&exact, 64, "ds41_stacked_mx8_r8"),
+    for (fname, pref) in [
+        ("mxfp8", "ds41_stacked_mx8_"),
+        ("mxfp8p", "ds41_stacked_mx8p_"),
     ] {
-        let plan = lower(&g, 0, &[(Rows, rows)], d).unwrap();
-        assert_eq!(
-            plan.steps.len(),
-            1,
-            "rows={rows} steps={}",
-            plan.steps.len()
-        );
-        assert_eq!(plan.steps[0].rule, "cuda_stacked_mx8");
-        assert_eq!(plan.steps[0].kernel.source().entry(), want);
-    }
-    let gk = stacked_wo_graph(2, 64, 4096, DType::Bf16);
-    for (rows, ks, want, one_ch) in [
-        (6u64, 4u32, "ds41_stacked_mx8_sk8", false),
-        (6, 8, "ds41_stacked_mx8_sk8", true),
-        (12, 4, "ds41_stacked_mx8_sk16", false),
-    ] {
-        let mut d = bf16.clone();
-        d.knobs
-            .parse(&format!("cuda_stacked_mx8:tc16_splits={ks}"))
-            .unwrap();
-        let plan = lower(&gk, 0, &[(Rows, rows)], &d).unwrap();
-        assert_eq!(plan.steps[0].rule, "cuda_stacked_mx8");
-        let tessera_lower::Source::Fixed { entry, text, .. } = plan.steps[0].kernel.source() else {
-            panic!("fixed");
-        };
-        let src = text[tessera_device::Backend::Cuda];
-        assert_eq!(entry, want);
-        assert_eq!(src.contains("DS41_SMX8_ONE_CHUNK 1"), one_ch);
+        let form = named(fname).unwrap();
+        let g = stacked_wo_graph(8, 256, 512, DType::Bf16);
+        let bf16 = mx_dev("sm_121", form, Compute::Bf16);
+        let exact = mx_dev("sm_121", form, Compute::Exact);
+        for (d, rows, suf) in [
+            (&bf16, 1u64, "r1"),
+            (&bf16, 4, "r4"),
+            (&bf16, 5, "tc8"),
+            (&bf16, 16, "tc16"),
+            (&bf16, 24, "tc32"),
+            (&bf16, 64, "tc64"),
+            (&bf16, 128, "tc128"),
+            (&bf16, 2048, "tc128"),
+            (&exact, 64, "r8"),
+        ] {
+            let plan = lower(&g, 0, &[(Rows, rows)], d).unwrap();
+            assert_eq!(plan.steps.len(), 1, "{fname} rows={rows}");
+            assert_eq!(plan.steps[0].rule, "cuda_stacked_mx8");
+            assert_eq!(
+                plan.steps[0].kernel.source().entry(),
+                format!("{pref}{suf}")
+            );
+        }
+        let gk = stacked_wo_graph(2, 64, 4096, DType::Bf16);
+        for (rows, ks, suf, one_ch) in [
+            (6u64, 4u32, "sk8", false),
+            (6, 8, "sk8", true),
+            (12, 4, "sk16", false),
+        ] {
+            let mut d = bf16.clone();
+            d.knobs
+                .parse(&format!("cuda_stacked_mx8:tc16_splits={ks}"))
+                .unwrap();
+            let plan = lower(&gk, 0, &[(Rows, rows)], &d).unwrap();
+            assert_eq!(plan.steps[0].rule, "cuda_stacked_mx8");
+            let tessera_lower::Source::Fixed { entry, text, .. } = plan.steps[0].kernel.source()
+            else {
+                panic!("fixed");
+            };
+            let src = text[tessera_device::Backend::Cuda];
+            assert_eq!(entry, format!("{pref}{suf}"));
+            assert_eq!(src.contains("DS41_SMX8_ONE_CHUNK 1"), one_ch);
+        }
     }
 }
 
@@ -537,92 +542,77 @@ fn ds41_stacked_mx8_parity() {
     let g0 = stacked_wo_graph(8, 128, 256, DType::F32);
     let probe = lower(&g0, 0, &[(Rows, 1)], &Device::guess(&settings)).unwrap();
     let plat = open(probe, &settings).unwrap().platform();
-    let mx8 = named("mxfp8").unwrap();
     let mut rng = Noise(0x8841_57AC);
-    for (rows, k, bf16, comp) in [
-        (1u64, 512u64, true, Compute::Bf16),
-        (1, 96, false, Compute::Exact),
-        (4, 512, true, Compute::Bf16),
-        (7, 1024, true, Compute::Bf16),
-        (12, 1024, true, Compute::Bf16),
-        (29, 256, false, Compute::Bf16),
-        (64, 512, true, Compute::Bf16),
-        (64, 512, false, Compute::Bf16),
-        (75, 256, true, Compute::Bf16),
-        (140, 512, true, Compute::Bf16),
-        (140, 256, false, Compute::Bf16),
-    ] {
-        let (b, n) = (8u64, 128u64);
+    let mut check = |form, b, n, rows, k, bf16, comp, ks: Option<u32>, reps| {
         let g = stacked_wo_graph(b, n, k, DType::F32);
         let io = if bf16 { BF16_FORM } else { F32_FORM };
-        let dev = Device::default()
+        let mut dev = Device::default()
             .on(plat.clone())
-            .pinned(Pins::all(mx8).activations(io).outputs(io))
+            .pinned(Pins::all(form).activations(io).outputs(io))
             .with_compute(comp);
+        if let Some(ks) = ks {
+            dev.knobs
+                .parse(&format!("cuda_stacked_mx8:tc16_splits={ks}"))
+                .unwrap();
+        }
         let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        assert!(plan.steps.len() <= 2, "steps={}", plan.steps.len());
-        assert_eq!(plan.steps.last().unwrap().rule, "cuda_stacked_mx8");
-        let (wr, w) = pack_wt(mx8, vec![(b * n) as usize, k as usize], &mut rng);
-        let x_raw: Vec<f32> = (0..(rows * b * k) as usize)
+        assert!(plan.steps.len() <= 2 && plan.steps.last().unwrap().rule == "cuda_stacked_mx8");
+        let (wr, w) = pack_wt(form, vec![(b * n) as usize, k as usize], &mut rng);
+        let raw: Vec<f32> = (0..(rows * b * k) as usize)
             .map(|_| rng.draw() * 0.5)
             .collect();
         let x_t = Tensor::f32(
             vec![rows as usize, b as usize, k as usize],
-            if bf16 {
-                BF16_FORM.roundtrip(&x_raw)
-            } else {
-                x_raw
-            },
+            if bf16 { BF16_FORM.roundtrip(&raw) } else { raw },
         );
         let want = run(&g, &[wr], 0, std::slice::from_ref(&x_t)).unwrap();
         let mut exe = open(plan, &settings).unwrap();
         exe.load_weight(0, &w).unwrap();
-        let got = exe.run(&[x_t.view()]).unwrap().remove(0);
-        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         let tol = if comp == Compute::Bf16 && rows >= 5 && plat.mxfp8_tile().is_some() {
             0.999
         } else {
             0.9999
         };
-        assert!(cos > tol, "mx8 rows={rows} k={k} bf16={bf16}: cos={cos}");
-    }
-    if plat.mxfp8_tile().is_none() {
-        return;
-    }
-    for (rows, k, ks, repeats) in [
-        (6u64, 4096u64, 4u32, 2usize),
-        (6, 4096, 8, 2),
-        (12, 4096, 4, 1),
-        (12, 4096, 8, 1),
-        (6, 1536, 2, 1),
-        (6, 1024, 4, 1),
-    ] {
-        let (b, n) = (2u64, 64u64);
-        let g = stacked_wo_graph(b, n, k, DType::F32);
-        let mut dev = Device::default()
-            .on(plat.clone())
-            .pinned(Pins::all(mx8).activations(BF16_FORM).outputs(BF16_FORM))
-            .with_compute(Compute::Bf16);
-        dev.knobs
-            .parse(&format!("cuda_stacked_mx8:tc16_splits={ks}"))
-            .unwrap();
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        assert_eq!(plan.steps.last().unwrap().rule, "cuda_stacked_mx8");
-        let (wr, w) = pack_wt(mx8, vec![(b * n) as usize, k as usize], &mut rng);
-        let x_raw: Vec<f32> = (0..(rows * b * k) as usize)
-            .map(|_| rng.draw() * 0.5)
-            .collect();
-        let x_t = Tensor::f32(
-            vec![rows as usize, b as usize, k as usize],
-            BF16_FORM.roundtrip(&x_raw),
-        );
-        let want = run(&g, &[wr], 0, std::slice::from_ref(&x_t)).unwrap();
-        let mut exe = open(plan, &settings).unwrap();
-        exe.load_weight(0, &w).unwrap();
-        for _ in 0..repeats {
+        for _ in 0..reps {
             let got = exe.run(&[x_t.view()]).unwrap().remove(0);
             let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(cos > 0.999, "mx8 sk r={rows} k={k} ks={ks}: {cos}");
+            assert!(cos > tol, "{} r={rows} k={k} ks={ks:?}: {cos}", form.name());
+        }
+    };
+    for fname in ["mxfp8", "mxfp8p"] {
+        let form = named(fname).unwrap();
+        for (rows, k, bf16, comp) in [
+            (1u64, 512u64, true, Compute::Bf16),
+            (1, 96, false, Compute::Exact),
+            (1, 256, false, Compute::Exact),
+            (4, 512, true, Compute::Bf16),
+            (7, 1024, true, Compute::Bf16),
+            (12, 1024, true, Compute::Bf16),
+            (29, 256, false, Compute::Bf16),
+            (64, 512, true, Compute::Bf16),
+            (64, 512, false, Compute::Bf16),
+            (75, 256, true, Compute::Bf16),
+            (140, 512, true, Compute::Bf16),
+            (140, 256, false, Compute::Bf16),
+            (140, 768, true, Compute::Bf16),
+        ] {
+            if !(k as usize).is_multiple_of(form.align()) {
+                continue;
+            }
+            check(form, 8, 128, rows, k, bf16, comp, None, 1);
+        }
+        if plat.mxfp8_tile().is_none() {
+            continue;
+        }
+        for (rows, k, ks, reps) in [
+            (6, 4096, 4, 2),
+            (6, 4096, 8, 2),
+            (12, 4096, 4, 1),
+            (12, 4096, 8, 1),
+            (6, 1536, 2, 1),
+            (6, 1024, 4, 1),
+        ] {
+            check(form, 2, 64, rows, k, true, Compute::Bf16, Some(ks), reps);
         }
     }
 }
@@ -646,6 +636,21 @@ fn da_hg64_parity() {
     let n64 = s64.kernel.needs();
     assert_eq!((n64.dynamic_shared, n64.group_threads), (71 * 1024, 256));
     assert_eq!(s64.kernel.source().entry(), "tessera_ds41_da_mx8n64");
+    let p96 = lower(&g64, 0, &sz(96), &d).unwrap();
+    let m96 = find_step(&p96, "fast_ds41_dual_merge").kernel.needs();
+    assert_eq!((m96.group_bytes, m96.group_threads), (512, 128));
+    d.knobs
+        .parse("fast_ds41_dual_attend:hg64_split_wave=48")
+        .unwrap();
+    let p96w = lower(&g64, 0, &sz(96), &d).unwrap();
+    assert!(
+        !p96w
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_ds41_dual_merge")
+    );
+    let p16w = lower(&g16, 0, &sz(96), &d).unwrap();
+    find_step(&p16w, "fast_ds41_dual_merge");
     let rope_n = |p: &Plan| {
         p.steps
             .iter()
@@ -707,7 +712,11 @@ fn da_hg64_parity() {
                     .parse(&format!("fast_ds41_dual_attend:{k}"))
                     .unwrap();
             }
-            let mut exe = launch(lower(&g64r, 0, &sz(96), &dev).unwrap());
+            let plan = lower(&g64r, 0, &sz(96), &dev).unwrap();
+            if sp > 1 {
+                find_step(&plan, "fast_ds41_dual_merge");
+            }
+            let mut exe = launch(plan);
             ins.iter()
                 .map(|x| {
                     exe.run(&x.iter().map(Tensor::view).collect::<Vec<_>>())
@@ -738,6 +747,93 @@ fn da_hg64_parity() {
                 for (i, (w, got)) in unfused.iter().zip(eval(1, 1, 1)).enumerate() {
                     let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
                     assert!(cos >= 0.9999, "rope step={i} cos={cos}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn da_merge_parity() {
+    let g16 = ds41_pipeline_graph(PipeCfg(1, 256, 16, 512, 32, 128, 32, 2, 64, 8));
+    let sz = [(Rows, 4), (Seqs, 1), (Context, 256)];
+    let mk_dev = |base: &Device, act, sp: u32| {
+        let p = Pins::default()
+            .kept(BF16_FORM)
+            .activations(act)
+            .outputs(act);
+        let mut dev = base.clone().pinned(p);
+        for k in ["tc_min_rows=256", &format!("splits={sp}")] {
+            dev.knobs
+                .parse(&format!("fast_ds41_dual_attend:{k}"))
+                .unwrap();
+        }
+        dev
+    };
+    let check_plan = |plan: &Plan, act_name: &str, sp: u32| {
+        let da = find_step(plan, "fast_ds41_dual_attend");
+        assert_eq!(da.kernel.source().entry(), "tessera_ds41_da_dec512");
+        if sp > 1 {
+            let m = find_step(plan, "fast_ds41_dual_merge");
+            let mn = m.kernel.needs();
+            assert_eq!(
+                (mn.group_bytes, mn.group_threads, m.write.form.name()),
+                (512, 128, act_name)
+            );
+        }
+    };
+    for arch in ["sm_120", "sm_121"] {
+        let base = Device::default().on(Platform::preset("cuda", arch).unwrap());
+        for act in [BF16_FORM, F32_FORM] {
+            for sp in [1u32, 2, 48, 64] {
+                let plan = lower(&g16, 0, &sz, &mk_dev(&base, act, sp)).unwrap();
+                check_plan(&plan, act.name(), sp);
+            }
+        }
+    }
+    run_cuda_pipe(&g16, &sz, |_, base_dev, launch| {
+        let mut rng = Noise(0xDA73_4242);
+        let (norm, sinks) = (
+            fill_bf16(vec![512], &mut rng, 0.5),
+            fill_bf16(vec![16], &mut rng, 0.25),
+        );
+        // 160 positions populate 96 live keys across 64 splits.
+        let ins: Vec<_> = (0..40u32)
+            .map(|k| {
+                let b = k * 4;
+                pipe_step(
+                    [16, 512, 32, 128],
+                    (&norm, &sinks),
+                    (vec![0; 4], (b..b + 4).collect()),
+                    &mut rng,
+                )
+            })
+            .collect();
+        let run_sp = |act, sp: u32| {
+            let plan = lower(&g16, 0, &sz, &mk_dev(&base_dev, act, sp)).unwrap();
+            check_plan(&plan, act.name(), sp);
+            let mut exe = launch(plan);
+            ins.iter()
+                .map(|x| {
+                    exe.run(&x.iter().map(Tensor::view).collect::<Vec<_>>())
+                        .unwrap()
+                        .remove(0)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (act, tol) in [(BF16_FORM, 2e-2f32), (F32_FORM, 1e-4f32)] {
+            let base = run_sp(act, 1);
+            for sp in [2u32, 48, 64] {
+                for (i, (w, g)) in base.iter().zip(run_sp(act, sp)).enumerate() {
+                    let (err, cos) = (
+                        max_diff(w, &g),
+                        cosine_f32(g.floats().unwrap(), w.floats().unwrap()),
+                    );
+                    assert!(
+                        err <= tol && cos >= 0.99999,
+                        "merge {} sp={sp} step={i} err={err} cos={cos}",
+                        act.name()
+                    );
                 }
             }
         }

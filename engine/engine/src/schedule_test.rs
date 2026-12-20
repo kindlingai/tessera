@@ -8,9 +8,11 @@ use crate::{
     Steps, VisualPrompt, Weight,
 };
 use std::sync::{Arc, Mutex};
-use tessera_lower::{Knobs, kept as layout};
+use tessera_lower::{Knobs, Plan, kept as layout};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
+use tessera_run::run::Base;
+use tessera_run::{Error as RunError, Run};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
@@ -544,4 +546,60 @@ fn prefill_tail_fold() {
     eng.device.knobs = knobbed(&["batch:tail_fold_pad=0"]);
     let b = Batch::new(&mut eng, Box::new(Fair));
     assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
+}
+
+struct BudgetSpy(Box<dyn Run>);
+
+impl Run for BudgetSpy {
+    fn base(&self) -> &Base {
+        self.0.base()
+    }
+    fn base_mut(&mut self) -> &mut Base {
+        self.0.base_mut()
+    }
+    fn validate_plan(&self, _: &Plan) -> Result<(), RunError> {
+        Err(RunError::OverBudget {
+            planned: 1,
+            budget: 0,
+        })
+    }
+    fn replan(&mut self, p: &Plan) -> Result<(), RunError> {
+        self.0.replan(p)
+    }
+    fn submit(&mut self, s: std::ops::Range<usize>) -> Result<(), RunError> {
+        self.0.submit(s)
+    }
+    fn repeat(&mut self, s: usize, n: usize) -> Result<f64, RunError> {
+        self.0.repeat(s, n)
+    }
+    fn device(&self) -> String {
+        self.0.device()
+    }
+    fn platform(&self) -> tessera_gpukit::Platform {
+        self.0.platform()
+    }
+    fn precision(&self) -> tessera_lower::Precision {
+        self.0.precision()
+    }
+}
+
+#[test]
+fn prompt_budget_delegates() {
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 64));
+    let w = float_weights(&g, 19);
+    let s = Settings {
+        memory: tessera_engine_settings::Memory::Bytes(1 << 30),
+        ..Settings::default()
+    };
+    let run = |p| Ok(Box::new(BudgetSpy(tessera_run::open(p, &s)?)) as Box<dyn Run>);
+    let mut e = Engine::placed_with(g, 64, &Recipe::default(), &s, None, None, run).unwrap();
+    e.load(&w).unwrap();
+    let err = e.check_prompt_budget(4, 4, true).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::Error::Run(RunError::OverBudget {
+            planned: 1,
+            budget: 0
+        })
+    ));
 }
