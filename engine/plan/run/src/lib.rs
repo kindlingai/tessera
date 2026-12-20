@@ -222,13 +222,13 @@ fn fmt_over_budget(planned: u64, budget: u64, streaming: bool) -> String {
     if streaming {
         format!(
             "not enough GPU memory to keep all weights resident: this plan needs {need} \
-             ({over_s} over the {cap} budget).\n\
+             ({over_s} over the {cap} available).\n\
              Pass --allow-weight-streaming to page expert weights from host memory, \
              or lower --max-model-len / --kv-cache-tokens."
         )
     } else {
         format!(
-            "not enough GPU memory: this plan needs {need} ({over_s} over the {cap} budget).\n\
+            "not enough GPU memory: this plan needs {need} ({over_s} over the {cap} available).\n\
              Lower --max-model-len / --kv-cache-tokens, use --kv-dtype int4, \
              or raise the cap with TESSERA_MEMORY=<size> (or `off`)."
         )
