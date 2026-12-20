@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.32"
+stickler.version = "0.4.38"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -179,6 +179,7 @@ style.skip = ["CHANGELOG.md"]
 
 # Task maps: their folder and limits. Ids also use max_name_segments.
 maps_dir = "maps/"
+mod_dir_macros = ["tessera_automod::dir"]
 max_map_id_chars = 24
 max_map_steps = 12
 # Words a task id may begin with.
