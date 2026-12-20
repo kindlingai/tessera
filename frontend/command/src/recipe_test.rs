@@ -2,6 +2,7 @@ use crate::recipe::{RecipeCmd, machine_from, render, render_v2};
 use crate::size::Specs;
 use crate::source::{OpenedRecipe, Origin, open_any, split};
 use std::path::Path;
+use tessera_engine::Memory;
 use tessera_recipe::{Host, REMOTE_ALLOW, REMOTE_CHECKED, REMOTE_EXTRA, Recipe};
 use tessera_tasks::task::Task as _;
 
@@ -67,7 +68,7 @@ fn v2_render() {
         let (f, want) = rest.split_once('|').unwrap();
         let mut bundle = state.bundle.clone();
         bundle.spec_backend = head.get(2..).map(String::from);
-        let m = machine_from(&probe(&head[..1]), &flags(f), &bundle).unwrap();
+        let m = machine_from(&probe(&head[..1]), &flags(f), &bundle, Memory::Device).unwrap();
         let g = [m.device_memory_bytes, m.host_memory_bytes].map(|x| x >> 30);
         let r = [m.room_bytes, m.host_room_bytes].map(|x| x >> 30);
         let (b, a, d, s) = (&m.backend, &m.device_arch, &m.device, m.shares_host_memory);
@@ -76,15 +77,15 @@ fn v2_render() {
         assert_eq!(got, want, "{row}");
     }
     let empty = RecipeCmd::parse(&["--backend".into(), String::new()], &|_| None).unwrap();
-    let err = machine_from(&probe("d"), &empty, &state.bundle).unwrap_err();
+    let err = machine_from(&probe("d"), &empty, &state.bundle, Memory::Device).unwrap_err();
     assert!(err.to_string().contains("backend is required"), "{err}");
-    let disc = "--backend cuda --arch sm_89 --vram-gib 24 --room-gib 14";
-    for (f, d, r, cls) in [
-        ("", 32u64, 30u64, "cuda.sm_120.32g.1x"),
-        (disc, 24, 14, "cuda.sm_89.24g.1x"),
-        ("--room-gib 14", 32, 14, "cuda.sm_120.32g.1x"),
+    let disc = "--backend cuda --arch sm_86 --vram-gib 24";
+    for (f, mem, d, r, cls) in [
+        ("", Memory::Device, 32u64, 30u64, "cuda.sm_120.32g.1x"),
+        (disc, Memory::Bytes(14 << 30), 24, 14, "cuda.sm_86.24g.1x"),
+        (disc, Memory::Bytes(32 << 30), 24, 24, "cuda.sm_86.24g.1x"),
     ] {
-        let m = machine_from(&probe("d"), &flags(f), &state.bundle).unwrap();
+        let m = machine_from(&probe("d"), &flags(f), &state.bundle, mem).unwrap();
         let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
         let json = render_v2(&state.bundle, &out, &state.ask, false, true).unwrap();
         let js: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -112,7 +113,6 @@ fn renders_effective() {
         host_bytes: 256u64 << 30,
         integrated: false,
     };
-
     let toml_out = render(&raw, None, &host_p1, false, false).unwrap();
     for s in "# profile: p1 (auto)|# filter: matched|slots = 4|mtp = 3".split('|') {
         assert!(toml_out.contains(s), "{s}");
