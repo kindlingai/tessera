@@ -18,6 +18,9 @@ crate::metal_module! {
     rule = "metal_wide_residual",
     check = propose,
     define = threads: MWR_THREADS = 256, knob 32..=1024,
+    entries {
+        threads = 768, chip "applegpu_g17d";
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

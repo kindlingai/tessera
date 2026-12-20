@@ -37,7 +37,7 @@ macro_rules! metal_module {
         file = $file:literal,
         rule = $rule:literal,
         check = $check:ident,
-        define = $name:ident : $define:ident = $value:expr $(, knob $range:expr)? $(,)?
+        define = $name:ident : $define:ident = $value:expr $(, knob $range:expr)? $(, entries { $($entries:tt)* })? $(,)?
     ) => {
         mod base {
             use tessera_lower::{Draft, T, Tree};
@@ -47,6 +47,7 @@ macro_rules! metal_module {
                 abstract {}
                 concrete {
                     $name: $define = $value $(, knob $range)?;
+                    $($($entries)*)?
                 }
             }
 
