@@ -1,13 +1,13 @@
 //! Engine parity, reuse, commit and fill on Qwen4 and Inkling2.
 
 use tessera_engine::qwen4_exp::{
-    Config, DenseMlp, Index, Moe, program, stepper, stepper_host_embed,
+    Config, DenseMlp, Index, Moe, RotatedMoe, program, stepper, stepper_host_embed,
 };
 use tessera_engine::testing::{
     answer, batch_events, check_chunked, collect_ids, host_settings, image, kept_k, open_engine,
     open_target, ple_table, push_rows, req, row,
 };
-use tessera_engine::{Batch, Engine, Event, Fair, PleConfig, PleStore, Request, Tensor};
+use tessera_engine::{Batch, Event, Fair, PleConfig, PleStore, Request, Tensor};
 use tessera_rules as _;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff, weights};

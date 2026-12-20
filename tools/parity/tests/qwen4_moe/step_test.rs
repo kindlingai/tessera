@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use tessera_engine::p2p::sum_plan;
 use tessera_engine::testing::{check_chunked, host_settings, open_target, ple_table, push_rows};
 use tessera_engine::{PleConfig, PleStore, Tensor};
 use tessera_gpukit::backend::Backend as Gpu;
