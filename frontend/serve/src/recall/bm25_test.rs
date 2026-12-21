@@ -197,34 +197,24 @@ fn recall_tiers_gpu_scorer() {
     assert!(clauses[1].starts_with("(1) Alpha"));
     assert!(clauses[3].starts_with("(3) Gamma"));
 
-    // Starved rare stem concept under opaque-code spike and multi-entity lift.
     let mut idx = super::bm25::Bm25Index::default();
     let chains = [42u64];
-    let scope = super::bm25::Scope {
-        chains: &chains,
-        exclude_turns: None,
-        max_doc: None,
-    };
+    let scope = super::bm25::Scope { chains: &chains, exclude_turns: None, max_doc: None };
     for d in 0..50 {
-        let text = match d {
+        idx.add(d, 42, 0, match d {
             0..4 => "Ticket Q99124 routine audit entry",
             4..8 => "Ticket Q99125 routine audit entry",
             8 => "Wafer photolithography scanner calibration failed",
             9..19 => "Meridian cluster latency report status nominal",
             19 => "Helios backup policy confirmed",
             _ => "Nominal daily telemetry archive",
-        };
-        idx.add(d, 42, 0, text);
+        });
     }
-    let q_code = idx.score(
-        "Which photolithography issue links Q99124 and Q99125?",
-        scope,
-    );
+    let q_code = idx.score("Which photolithography issue links Q99124 and Q99125?", scope);
     let p_code = q_code.iter().position(|&(d, _)| d == 8).unwrap();
-    assert!(p_code > 0 && p_code < 6 && q_code[p_code].1 < q_code[0].1);
     let q_ent = idx.score("Compare Meridian and Helios latency report status", scope);
     let p_ent = q_ent.iter().position(|&(d, _)| d == 19).unwrap();
-    assert!(p_ent > 0 && p_ent < 6 && q_ent[p_ent].1 < q_ent[0].1);
+    assert!(p_code > 0 && p_code < 6 && q_code[p_code].1 < q_code[0].1 && p_ent > 0 && p_ent < 6 && q_ent[p_ent].1 < q_ent[0].1);
     let mut v = vec![vec![0.0f32; 24]; 24];
     (0..24).for_each(|i| v[i][i] = 1.0);
     (v[11][11], v[11][14]) = (0.9367, 0.35);
@@ -236,4 +226,15 @@ fn recall_tiers_gpu_scorer() {
     assert!(p.contains(&10) && p.contains(&11));
     let (b2, c2): (Vec<_>, Vec<_>) = (0..10).enumerate().map(f).unzip();
     assert_eq!(g(&b2, &c2[..6], &c2, &v, None, 1.0, 0.2, 10).len(), 8);
+
+    assert!(!super::bm25::Bm25Index::default().assess_confidence("zephyr", scope, Some(0.1)).needs_query_expansion);
+    for (q, c, e) in [
+        ("helios backup\n\nunseen tail", Some(0.2), false),
+        ("helios zephyr zephyr ox", Some(0.42), true),
+        ("helios zephyr", Some(0.55), false),
+        ("helios backup zephyr", Some(0.2), false),
+        ("helios zephyr", None, true),
+    ] {
+        assert_eq!(idx.assess_confidence(q, scope, c).needs_query_expansion, e);
+    }
 }
