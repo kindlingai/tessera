@@ -38,7 +38,11 @@ const R2_OUT_BF16: u32 = 1 << 3;
 
 tessera_device::device_module!(
     pub(crate) moe_relu2_source,
-    pub(crate) moe_relu2_source_with = Cuda("moe_relu2.kernel", MOE_RELU2, &[crate::RELU2_COMMON])
+    pub(crate) moe_relu2_source_with = Cuda(
+        "moe_relu2.kernel",
+        MOE_RELU2,
+        &[crate::RELU2_COMMON, ("dispatch.cuh", include_str!("dispatch.cuh"))]
+    )
 );
 
 tessera_lower::knob_table! {
@@ -48,6 +52,7 @@ tessera_lower::knob_table! {
     group_min_rows = 2, knob 2..=257;
     dual_ob_min_rows = 48, knob 1..=257;
     up_split_k = 0, knob 0..=8;
+    dn_split_n_log2 = 0, knob 0..=3;
     dual_up, knob 0..=1, unset;
     evict, knob 0..=1, unset;
     bm, knob 4..=8, unset;
@@ -215,13 +220,13 @@ fn ids_read_bytes(grouped: bool, total_rows: usize, count: usize, bm: usize) -> 
     (4 * words) as f64
 }
 
-fn grid_launch(args: Vec<Arg>, across: usize, down: usize) -> Vec<Launch> {
+fn grid_launch(args: Vec<Arg>, across: usize, down: usize, threads: usize) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
             across,
             down,
-            threads: THREADS,
+            threads,
         },
     }]
 }
@@ -435,6 +440,7 @@ fn dec_up_launches(k: &Relu2DecUp, step: &Step) -> Vec<Launch> {
         ],
         across,
         k.max_slots,
+        THREADS,
     )
 }
 
@@ -484,6 +490,9 @@ fn dec_up_load(k: &Relu2DecUp, _: usize) -> Option<Load> {
 }
 
 fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
+    if k.split_n > 1 {
+        return ("r2c_dec_dn_split_k3", true, 0);
+    }
     let names = if k.dual_ob { &DN2_NAMES } else { &DN1_NAMES };
     let k2_smem = if k.dual_ob {
         DEC_DN2_K2_SMEM
@@ -506,6 +515,9 @@ fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
 fn dec_dn_source(k: &Relu2DecDown) -> Source {
     let (entry, k2_gen, _) = dec_dn_entry(k);
     let mut defs = vec![("R2_ONLY_KIND", if k.dual_ob { 3 } else { 2 })];
+    if k.split_n > 1 {
+        defs.push(("R2_DN_SPLIT_N", k.split_n));
+    }
     if k2_gen {
         defs.push(("R2_ONLY_K2_GEN", 1));
     }
@@ -524,13 +536,13 @@ fn dec_dn_source(k: &Relu2DecDown) -> Source {
     load = dec_dn_load,
     load_key = tessera_lower::load_key((
         (self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.max_slots),
-        (self.active_slots, self.dual_ob, self.flags, self.down_form.name(), self.opts, self.scales),
+        (self.active_slots, self.dual_ob, self.split_n, self.flags, self.down_form.name(), self.opts, self.scales),
     )),
     sizes = [self.rows, self.out_dim, self.ffn],
     work = self.max_slots * self.out_dim * self.ffn,
     accepts = dec_dn_accepts,
     emits = dec_dn_emits,
-    needs = dtr_needs(dec_dn_entry(self).2),
+    needs = tessera_lower::Needs { group_threads: THREADS / self.split_n, ..dtr_needs(dec_dn_entry(self).2) },
     unproven, pdl,
 )]
 struct Relu2DecDown {
@@ -543,6 +555,7 @@ struct Relu2DecDown {
     max_slots: usize,
     active_slots: usize,
     dual_ob: bool,
+    split_n: usize,
     flags: u32,
     opts: DecOpts,
     scales: Scales,
@@ -570,26 +583,27 @@ fn dec_dn_launches(k: &Relu2DecDown, step: &Step) -> Vec<Launch> {
     let has_sg = (k.flags & R2_HAS_SIGNS_OUT) != 0;
     let n_ob = k.out_dim / BLOCK;
     let across = if k.dual_ob { n_ob.div_ceil(2) } else { n_ob };
-    grid_launch(
-        vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            Arg::at(step.reads[3], k.sv_first * k.out_dim),
-            step.read(if has_sg { 4 } else { 0 }),
-            step.out(),
-            Arg::count(k.total_rows),
-            Arg::count(k.out_dim),
-            Arg::count(k.ffn),
-            Arg::count(k.count),
-            Arg::count(k.first),
-            Arg::value(&k.opts.k2),
-            Arg::value(&k.opts.book),
-            Arg::value(&k.flags),
-        ],
-        across,
-        k.max_slots,
-    )
+    let mut args = Vec::new();
+    if k.split_n > 1 {
+        args.extend([step.out_at(1), step.out_at(2)]);
+    }
+    args.extend([
+        step.read(0),
+        step.read(1),
+        step.read(2),
+        Arg::at(step.reads[3], k.sv_first * k.out_dim),
+        step.read(if has_sg { 4 } else { 0 }),
+        step.out(),
+        Arg::count(k.total_rows),
+        Arg::count(k.out_dim),
+        Arg::count(k.ffn),
+        Arg::count(k.count),
+        Arg::count(k.first),
+        Arg::value(&k.opts.k2),
+        Arg::value(&k.opts.book),
+        Arg::value(&k.flags),
+    ]);
+    grid_launch(args, across * k.split_n, k.max_slots, THREADS / k.split_n)
 }
 
 fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
@@ -609,12 +623,19 @@ fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
     if (k.flags & R2_HAS_SIGNS_OUT) != 0 {
         reads.push((elem_bytes((k.flags & R2_SIGNS_OUT_BF16) != 0) * k.out_dim) as f64);
     }
+    let scratch = if k.split_n > 1 {
+        let bytes = (4 * k.total_rows * k.out_dim) as f64;
+        reads.push(bytes);
+        bytes
+    } else {
+        0.0
+    };
     let mut load = Load {
         threads: across * slots * THREADS,
-        group: THREADS,
+        group: THREADS / k.split_n,
         trips: chunks as f64,
         reads,
-        written: (y_elem * k.total_rows * k.out_dim) as f64,
+        written: (y_elem * k.total_rows * k.out_dim) as f64 + scratch,
         flight: 1024.0,
         group_bytes: dec_dn_entry(k).2 as f64,
         ..Load::default()
@@ -696,13 +717,27 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     u32::try_from(counters).ok()?;
     let btab_len = counters.checked_mul(btab_words(grouped, bm))?;
 
+    let mut up_split = tune.up_split_k();
+    if up_split == 0
+        && sm_arch(&tree.chip) == Some(120)
+        && (m.x_rows, m.total_rows, m.down.count) == (1, 10, 512)
+        && (m.up.k, m.up.n, m.uk2, m.ubook) == (768, 4096, 6, 3)
+        && (m.down.n, m.dk2, m.dbook) == (768, 6, 3)
+    {
+        up_split = 1;
+    }
+    let dn_split = if !grouped && !dual_ob && (m.dk2, m.dbook) == (6, 3) {
+        1 << tune.dn_split_n_log2()
+    } else {
+        1
+    };
     let sk_ways = split_k_choices(
         m.up.k,
         chunks,
         active_slots,
         m.total_rows,
         grouped,
-        tune.up_split_k(),
+        up_split,
     );
     let dual_up = match tune.dual_up() {
         Some(v) => v != 0 && grouped && chunks >= 2,
@@ -730,6 +765,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 Read::Node(m.down_reads[2]),
                 tune.group_min_blocks(),
                 tune.group_warps(),
+                &tree.chip,
             );
             if multi {
                 g = g.choice(way);
@@ -813,6 +849,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 max_slots,
                 active_slots,
                 dual_ob,
+                split_n: dn_split,
                 flags: down_flags,
                 opts: DecOpts {
                     k2: m.dk2,
@@ -825,6 +862,9 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             down_reads,
             out_len,
         );
+        if dn_split > 1 {
+            dn_draft = dn_draft.scratch(out_len).counters(out_len / BLOCK);
+        }
         if multi {
             dn_draft = dn_draft.choice(way);
         }

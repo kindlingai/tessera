@@ -69,6 +69,7 @@ pub(crate) fn group_draft(
     ids: Read,
     min_blocks: Option<usize>,
     warps: usize,
+    chip: &str,
 ) -> Draft {
     let [rows, count, first, bm] = dims;
     let d = PfDims {
@@ -80,11 +81,17 @@ pub(crate) fn group_draft(
         first,
         bm,
     };
+    let threads = warps * 32;
+    let sm_threads = match tessera_device::sm_arch(chip) {
+        Some(75) => 1024,
+        Some(86 | 87 | 89 | 120 | 121) => 1536,
+        _ => 2048,
+    };
     Draft::new(
         Relu2PfGroup {
             d,
-            threads: warps * 32,
-            min_blocks,
+            threads,
+            min_blocks: min_blocks.map(|b| b.min(sm_threads / threads)),
         },
         [ids],
         meta_len(rows, count, bm),

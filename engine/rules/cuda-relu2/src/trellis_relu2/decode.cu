@@ -1,11 +1,14 @@
 #include "relu2/common.cuh"
-#include <tessera/1/core>
-#include <tessera/1/trellis>
+#include "dispatch.cuh"
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 
 #ifndef R2_THREADS
 #define R2_THREADS 256
+#endif
+#ifdef R2_DN_SPLIT_N
+static_assert(R2_THREADS == 256 && (R2_DN_SPLIT_N == 2 || R2_DN_SPLIT_N == 4 || R2_DN_SPLIT_N == 8));
+static_assert(R2_ONLY_K2 == 6 && R2_ONLY_BOOK == trellis::BOOK_PMUL1X_F16);
 #endif
 #ifndef R2_DEC_K2_BLK
 #define R2_DEC_K2_BLK 4
@@ -62,15 +65,6 @@ static __device__ __forceinline__ void r2_store4(void* p, u64 off, bool bf16, fl
     else trellis::store_e4(reinterpret_cast<float*>(p) + off, v);
 }
 
-template <u32 K2, u32 BOOK>
-static __device__ __forceinline__ trellis::word_map r2_dec_map(u32 lane) {
-    if constexpr (trellis::e4m3_pair(BOOK) || BOOK == trellis::BOOK_PMUL1X_F16) {
-        return trellis::map_word_pair<K2>(lane);
-    } else {
-        return trellis::map_word<K2 / 2u>(lane);
-    }
-}
-
 template <u32 BOOK>
 static __device__ __forceinline__ void r2_scale_acc(float acc[1][4]) {
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
@@ -78,64 +72,6 @@ static __device__ __forceinline__ void r2_scale_acc(float acc[1][4]) {
         acc[0][0] *= s; acc[0][1] *= s; acc[0][2] *= s; acc[0][3] *= s;
     }
 }
-
-template <template <u32, u32> class Run, class... A>
-static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
-    switch ((book << 4u) | k2) {
-        case (trellis::BOOK_PMCGX << 4u) | 4u: Run<4u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMCGX << 4u) | 6u: Run<6u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMCGX << 4u) | 8u: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 4u: Run<4u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 6u: Run<6u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 8u: Run<8u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MUL1 << 4u) | 4u: Run<4u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MUL1 << 4u) | 6u: Run<6u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MUL1 << 4u) | 8u: Run<8u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MCG << 4u) | 4u: Run<4u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MCG << 4u) | 6u: Run<6u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MCG << 4u) | 8u: Run<8u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
-        default: __trap();
-    }
-}
-
-#if defined(R2_ONLY_K2) && defined(R2_ONLY_BOOK)
-constexpr u32 R2_K2_WT = 256u * R2_ONLY_K2;
-constexpr bool R2_K2_BATCH = (R2_ONLY_K2 <= 6u);
-#define R2_RUN_ATTR __forceinline__
-template <template <u32, u32> class Run, class... A>
-static __device__ __forceinline__ void r2_k2_dispatch(u32, u32, A&&... a) { Run<R2_ONLY_K2, R2_ONLY_BOOK>::run(static_cast<A&&>(a)...); }
-#else
-constexpr u32 R2_K2_WT = 2048u;
-constexpr bool R2_K2_BATCH = false;
-#define R2_RUN_ATTR __noinline__
-template <template <u32, u32> class Run, class... A>
-static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
-    if (book != trellis::BOOK_PMUL1X_F16 && book != trellis::BOOK_MUL1_F16 && !trellis::e4m3_pair(book)) {
-        r2_dispatch<Run>(k2, book, static_cast<A&&>(a)...); return;
-    }
-    switch ((book << 4u) | k2) {
-        case (trellis::BOOK_PMUL1X_F16 << 4u) | 3u: Run<3u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X_F16 << 4u) | 4u: Run<4u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X_F16 << 4u) | 5u: Run<5u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X_F16 << 4u) | 6u: Run<6u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X_F16 << 4u) | 8u: Run<8u, trellis::BOOK_PMUL1X_F16>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMCGX << 4u) | 3u: Run<3u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMCGX << 4u) | 4u: Run<4u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMCGX << 4u) | 5u: Run<5u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMCGX << 4u) | 6u: Run<6u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 3u: Run<3u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 4u: Run<4u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 5u: Run<5u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 6u: Run<6u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMUL1X << 4u) | 8u: Run<8u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_PMCGX << 4u) | 8u: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MUL1_F16 << 4u) | 4u: Run<4u, trellis::BOOK_MUL1_F16>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MUL1_F16 << 4u) | 6u: Run<6u, trellis::BOOK_MUL1_F16>::run(static_cast<A&&>(a)...); break;
-        case (trellis::BOOK_MUL1_F16 << 4u) | 8u: Run<8u, trellis::BOOK_MUL1_F16>::run(static_cast<A&&>(a)...); break;
-        default: __trap();
-    }
-}
-#endif
 
 static __device__ __forceinline__ u32 r2_bm(u32 flags) {
     return ((flags & R2_GROUPED) == 0u) ? 1u : (((flags & R2_BM4) != 0u) ? 4u : 8u);
@@ -721,12 +657,11 @@ static __device__ __forceinline__ void r2_dn_mma(
     }
 }
 
-static __device__ __forceinline__ void r2_dn_epi_row(
-    const float sm_out[8][128], const void* down_sv, const void* signs_out, void* out, u32 out_dim,
-    u32 flags, u32 rid, u32 ob, u32 raw, u32 j, u32 lane) {
+static __device__ __forceinline__ void r2_dn_epi(
+    float v[4], const void* down_sv, const void* signs_out, void* out, u32 out_dim,
+    u32 flags, u32 rid, u32 ob, u32 raw, u32 lane) {
     u32 base = (ob << 7u) + (lane << 2u);
-    float v[4], sv[4];
-    trellis::load4(&sm_out[j][lane << 2u], v);
+    float sv[4];
     trellis::wht128(v, trellis::INV_SQRT128);
     r2_scale4<0>(down_sv, u64(raw) * out_dim + base, sv);
 #pragma unroll
@@ -739,6 +674,14 @@ static __device__ __forceinline__ void r2_dn_epi_row(
     }
     r2_store4(out, u64(rid) * out_dim + base, (flags & R2_OUT_BF16) != 0u,
               make_float4(v[0], v[1], v[2], v[3]));
+}
+
+static __device__ __forceinline__ void r2_dn_epi_row(
+    const float sm_out[8][128], const void* down_sv, const void* signs_out, void* out, u32 out_dim,
+    u32 flags, u32 rid, u32 ob, u32 raw, u32 j, u32 lane) {
+    float v[4];
+    trellis::load4(&sm_out[j][lane << 2u], v);
+    r2_dn_epi(v, down_sv, signs_out, out, out_dim, flags, rid, ob, raw, lane);
 }
 
 static __device__ __forceinline__ u32 r2_dn_rid(
@@ -940,7 +883,93 @@ template <bool DUAL, u32 BTAB_W = 1024u, u32 WT_BUFS = 2u> struct r2_dec_dn_run 
     R2_DEC_DN_DISP(NAME, DUAL, r2_k2_dispatch, ((R2_K2_BATCH && (DUAL)) ? 2048u : 1024u),          \
                    ((R2_K2_BATCH && (DUAL)) ? 4u : 2u), R2_DEC_K2_GEN_BLK)
 
-#if !defined(R2_ONLY_K2_GEN)
+#if defined(R2_DN_SPLIT_N)
+// Each warp reduces 16 columns over all K.
+static __device__ __forceinline__ void r2_dn_prefetch(
+    const u8* gb, u32 lane, u64 pol, u32 words[8]) {
+#pragma unroll
+    for (u32 u = 0; u < 8; ++u) {
+        words[u] = 0;
+        if (lane < 24u) {
+            const u8* p = gb + u * 8u * 96u + lane * 4u;
+#if R2_DEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                         : "=r"(words[u]) : "l"(p), "l"(pol));
+#else
+            (void)pol;
+            words[u] = trellis::ld_nc_u32(p);
+#endif
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(R2_THREADS / R2_DN_SPLIT_N, R2_DEC_K2_GEN_BLK)
+void R2_ENTRY(r2c_dec_dn_split_k3)(float* part, u32* cnt, R2_DEC_DN_ARGS) {
+    TESSERA_PDL();
+    constexpr u32 split = R2_DN_SPLIT_N, book = trellis::BOOK_PMUL1X_F16;
+    u32 slot = blockIdx.y, ob = blockIdx.x / split, tid = threadIdx.x, lane = tid & 31u;
+    u32 j = (blockIdx.x % split) * (8u / split) + (tid >> 5u);
+    u32 raw = meta[slot];
+    if (raw < first || raw - first >= count) {
+        if (j == 0u) r2_dn_zero<false>(out, slot, out_dim, ob, false, lane, flags & R2_OUT_BF16);
+        return;
+    }
+    u32 b = raw - first, ek;
+    if (blockIdx.x == 0u && tid == 0u) trellis::note_hit(down_w, b);
+    const u8* mat = r2_mat(down_w, out_dim, ffn, 6u, b, ek);
+    bool input_side = (trellis::word(down_w, 8u) & trellis::SIDE_MASK) == trellis::INPUT_SIDE;
+    const u8* gb = r2_ob_ptr(mat, ob, ffn, input_side, 96u) + j * 96u;
+    u64 stride = (input_side ? u64(out_dim >> 1u) : 64ull) * 96u;
+    u32 chunks = ffn >> 7u, words[8];
+    const uint2* xb = reinterpret_cast<const uint2*>(down_btab) + u64(slot) * chunks * 32u + lane;
+    auto wm = trellis::map_word_pair<6u>(lane);
+    float acc[1][4] = {};
+    u64 pol = r2_evict_pol();
+    r2_dn_prefetch(gb, lane, pol, words);
+    uint2 x = *xb;
+    for (u32 c = 0; c < chunks; ++c) {
+        u32 cur[8];
+#pragma unroll
+        for (u32 u = 0; u < 8; ++u) cur[u] = words[u];
+        uint2 v = x;
+        if (c + 1u < chunks) {
+            gb += stride;
+            r2_dn_prefetch(gb, lane, pol, words);
+            xb += 32u;
+            x = *xb;
+        }
+#pragma unroll
+        for (u32 u = 0; u < 8; ++u) {
+            u32 fa[4], src = u * 4u + (lane & 3u);
+            u32 fb[2] = {__shfl_sync(0xffffffffu, v.x, src), __shfl_sync(0xffffffffu, v.y, src)};
+            trellis::decode_pair_words<6u, book>(__shfl_sync(0xffffffffu, cur[u], wm.i0),
+                __shfl_sync(0xffffffffu, cur[u], wm.i1), 0u, wm, fa);
+            trellis::mma_m16n8k16(acc[0], fa, fb);
+        }
+    }
+    r2_scale_acc<book>(acc);
+    // The last CTA gathers all columns for WHT128.
+    u64 tile = u64(slot) * (out_dim >> 7u) + ob;
+    float* row = part + tile * 128u;
+    if ((lane & 3u) == 0u) {
+        u32 col = j * 16u + (lane >> 2u);
+        row[col] = acc[0][0];
+        row[col + 8u] = acc[0][2];
+    }
+    prim::block_sync();
+    if (tid >= 32u) return;
+    u32 last = 0;
+    if (lane == 0u) {
+        last = prim::fetch_add_gpu(cnt + tile, 1u) + 1u == split;
+        if (last) prim::store_relaxed_gpu(cnt + tile, 0u);
+    }
+    if (!__shfl_sync(0xffffffffu, last, 0)) return;
+    __syncwarp();
+    float4 t = trellis::ld_cg_f4(row + lane * 4u);
+    float v[4] = {t.x, t.y, t.z, t.w};
+    r2_dn_epi(v, down_sv, signs_out, out, out_dim, flags, slot, ob, b, lane);
+}
+#elif !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 2
 R2_DEC_EMIT_FAST(R2_DEC_DN_FAST, R2_DEC_DN_GEN, false, 1024u, r2c_dec_dn1_k2_mul1,
                  r2c_dec_dn1_k3_mul1, r2c_dec_dn1_k4_mul1, r2c_dec_dn1_k3_pmcgx, r2c_dec_dn1_k4_pmcgx,

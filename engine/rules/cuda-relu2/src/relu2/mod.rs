@@ -67,8 +67,8 @@ tessera_lower::knob_table! {
     group_min_blocks, knob 1..=8, unset;
     group_warps = 8, knob 1..=32;
     up8_k2_min_blocks, knob 1..=4, unset;
-    up_min_blocks, knob 1..=2, unset;
-    dn_min_blocks, knob 1..=2, unset;
+    up_min_blocks, knob 1..=3, unset;
+    dn_min_blocks, knob 1..=3, unset;
     mx8_f16 = 0, knob 0..=1;
     bm128_rows_per_expert = 64, chip "sm_121";
     mx8_dual_ob = 0, chip "sm_121";
@@ -909,6 +909,12 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ..up_dims
     };
     let opt = |v: Option<usize>| v.map(|x| x as u32);
+    let tile_cap = if bm == 32 && sm_arch(&tree.chip).is_some_and(|sm| sm >= 80) {
+        3
+    } else {
+        2
+    };
+    let tile_blocks = |v| opt(v).map(|b| b.min(tile_cap));
     let prep = Relu2PfPrep {
         threads: tune.prep_warps() * 32,
         d: up_dims,
@@ -937,7 +943,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         scales: Scales::of(tree, &[m.up_reads[4], m.down_reads[3]])?,
         clamp_bits: m.clamp_bits,
         pre_cs,
-        min_blocks: opt(tune.up_min_blocks()),
+        min_blocks: tile_blocks(tune.up_min_blocks()),
         k2_min_blocks: k2_blk,
     };
     let down = Relu2PfDown {
@@ -952,7 +958,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         scales: Scales::of(tree, &[m.down_reads[4]])?,
         dk2: m.dk2,
         dbook: m.dbook,
-        min_blocks: opt(tune.dn_min_blocks()),
+        min_blocks: tile_blocks(tune.dn_min_blocks()),
     };
     let up_reads = [
         Read::Draft(1),
@@ -966,6 +972,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Read::Node(m.down_reads[2]),
         tune.group_min_blocks(),
         tune.group_warps(),
+        &tree.chip,
     );
     let mut dn_draft = Draft::new(down, down_reads, m.total_rows * m.down.n);
     if let Some(mix_t) = rgm_mix {
