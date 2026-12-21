@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CUDA matmul for int8 and fp8 group weights, batched matmul and grouped MXFP4 MoE"
+description = "CUDA int8 and fp8 group matmul, batched matmul and grouped MXFP4 MoE"
 
 [dependencies]
 tessera-cuda-linear = { workspace = true }

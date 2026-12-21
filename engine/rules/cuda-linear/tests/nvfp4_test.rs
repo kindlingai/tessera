@@ -17,7 +17,7 @@ fn packed_rows() {
 }
 
 #[test]
-fn calibration_requires_opt_in() {
+fn calibration_opt_in() {
     let mut pins = Pins::default().pin("w", named("nvfp4").unwrap());
     let device = Device::default()
         .favoring("cuda_nvfp4_mm")

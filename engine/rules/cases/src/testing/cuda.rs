@@ -110,14 +110,14 @@ pub fn cuda_settings() -> Option<Settings> {
         .flatten()
 }
 
-/// `cuda_settings`, asserting a CUDA run when CUDA is the picked backend.
+/// `cuda_settings`, asserting a run when CUDA is picked.
 pub fn cuda_settings_strict() -> Option<Settings> {
     let set = cuda_settings();
     assert!(set.is_some() || picked() != Some(Backend::Cuda), "cuda");
     set
 }
 
-/// A GB10 host platform on `arch` with BF16 and MXFP8 tiles.
+/// A GB10 host on `arch` with BF16 and MXFP8 tiles.
 pub fn cuda_gb10(arch: &str) -> Platform {
     cuda_host(arch, "NVIDIA GB10", 99 * 1024, true, Some(true))
 }
@@ -145,7 +145,7 @@ pub fn gpu_out(plan: Plan, set: &Settings, weights: &[&Tensor], ins: &[Tensor]) 
         .expect("to_f32")
 }
 
-/// Asserts finite `got` with cosine at least `cos_min` and diff at most `tol`.
+/// Asserts finite `got` near `want` by cosine and max diff.
 pub fn assert_close(want: &[f32], got: &[f32], cos_min: f32, tol: f32, label: &str) {
     assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite");
     let (cos, diff) = (cosine_f32(want, got), max_abs_diff(want, got));
