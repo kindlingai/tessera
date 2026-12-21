@@ -165,6 +165,11 @@ pub trait SoloDraft {
     /// Draft state for one request.
     type State;
 
+    /// Whether prefill chunk `[pos, pos + len)` needs target taps extracted.
+    fn needs_chunk_taps(&self, _pos: usize, _len: usize, _prompt_len: usize) -> bool {
+        true
+    }
+
     /// Takes one prefill chunk and its taps.
     fn on_chunk(
         &mut self,
@@ -234,8 +239,8 @@ pub trait SoloDraft {
     /// Toggles caller-managed dynamic pool mode on the drafter.
     fn set_managed_pool(&mut self, _managed: bool) {}
 
-    /// Takes the tap address when verify taps are ready.
-    fn on_taps(&mut self, _addr: u64) -> Result<(), Error> {
+    /// Takes `(tap_addr, elem_bytes)` when verify taps are ready.
+    fn on_taps(&mut self, _addr: u64, _elem_bytes: usize) -> Result<(), Error> {
         Ok(())
     }
 
@@ -359,8 +364,10 @@ fn run_solo_inner<D: SoloDraft>(
                     break 'run Some(Reason::Length);
                 }
                 let picks = plan.picks();
+                let chunk_taps =
+                    need_taps && (plan.is_last || drafter.needs_chunk_taps(pos, len, n));
                 let (mut logits, vocab, taps) =
-                    target.logits_local(&rows, &picks, need_taps, false)?;
+                    target.logits_local(&rows, &picks, chunk_taps, false)?;
                 if lead && plan.scored() > 0 && !st.stopped {
                     let targets = &prompt[pos + 1..pos + 1 + plan.score_n];
                     let slice = &logits[..plan.scored() * vocab];
@@ -377,7 +384,7 @@ fn run_solo_inner<D: SoloDraft>(
                     }
                 }
                 if !plan.is_last {
-                    if need_taps {
+                    if chunk_taps {
                         let res = drafter.on_chunk(target, pos, &prompt, len, taps.expect("taps"));
                         agree_target_prep(target, res)?;
                     }
@@ -437,7 +444,7 @@ fn run_solo_inner<D: SoloDraft>(
                 span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
                 let tail = target.yoco_tail();
                 let mut early = false;
-                if need_taps {
+                if need_taps && drafter.needs_chunk_taps(pos, len, n) {
                     let taps = target.step_taps_only(&rows)?;
                     let res = drafter.on_chunk(target, pos, &prompt, len, taps);
                     agree_target_prep(target, res)?;
@@ -745,7 +752,7 @@ fn run_solo_inner<D: SoloDraft>(
                 && target.runner().supports_overlap()
                 && (sampling || has_spec || guided.is_none())
                 && drafter.prep_overlap(target, &state, start, verify.len())?;
-            let mut cb = |addr| drafter.on_taps(addr);
+            let mut cb = |addr, elem| drafter.on_taps(addr, elem);
             let tcb = armed.then_some(&mut cb as tessera_engine_hooks::TapCb<'_>);
             let verify_t0 = Instant::now();
             let (v, pr, nt) = (&verify, &pick_rows, need_taps);

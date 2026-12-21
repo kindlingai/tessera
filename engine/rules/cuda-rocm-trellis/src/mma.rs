@@ -528,6 +528,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let mut defs = prefill_defs(false, t.mx8, only_k4, blk, [false, t.y_bf16, t.o_bf16]);
     defs.extend((t.swizzle != 16).then_some(("DTR_PRE_SWIZZLE", t.swizzle)));
     defs.extend((t.out_stream_mb != 8).then_some(("DTR_OUT_STREAM_MB", t.out_stream_mb)));
+    defs.extend((t.w_keep_l2 != 0).then_some(("DTR_W_KEEP_L2", t.w_keep_l2)));
     defs.extend((t.a8 != 0).then_some(("DTR_A8", t.a8 as usize)));
     if !only_k4 {
         let (bits, book) = if k2 { (t.bits, t.book) } else { pgen_branch(t) };
@@ -576,18 +577,16 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
     let pmcgx_fast = t.mx8 && t.ks == 1 && !t.rot_out && t.bits == 8 && t.book == 2;
     let small_k2 = is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4);
     match (t.tile, t.mx8, small_k2) {
-        (32, true, true) => 20_736,
-        (32, true, false) => 25_088,
+        (32, true, _) => 20_736,
         (64, true, true) => (4352 + 512 * w) * 4,
         (64, true, false) if pmcgx_fast => 17_408,
-        (64, true, false) if t.ks > 1 => 20_736,
+        (64, true, false) => 20_736,
         (96, true, true) => (6528 + 512 * w) * 4,
-        (96, true, false) if t.ks > 1 => 26_128,
-        (96, true, false) => 42_496,
+        (96, true, false) => 26_128,
         (128, true, true) => (8704 + 512 * w) * 4,
         (128, true, false) if pmcgx_fast => 34_816,
         (128, true, false) => 34_832,
-        (_, true, _) => 33_792,
+        (_, true, _) => 20_736,
         (32, false, true) => 24_576,
         (32, false, false) => 32_768,
         (96, false, true) => 24_576 + 2048 * w,
@@ -620,6 +619,7 @@ dtr_mma_kernel! {
             swizzle: usize,
             a8: u32,
             out_stream_mb: usize,
+            w_keep_l2: usize,
         }
     }
 }

@@ -358,7 +358,7 @@ impl<'a> Tree<'a> {
         let base_pins = pins;
         let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
         let mut spotted: HashMap<&str, Pins> = HashMap::new();
-        let (roles, role_clash) =
+        let (roles, role_clash, post_f32) =
             pin::output_roles(g, entry, base_pins, labels.as_deref(), &mut spotted);
         let in_moe = moe_nodes(g);
         let exact = pin::exact_f32(g);
@@ -546,7 +546,7 @@ impl<'a> Tree<'a> {
                         roles[i],
                         role_clash[i],
                         masked_topk[i],
-                        exact[i],
+                        exact[i] || post_f32[i],
                         in_moe[i],
                     ),
                     &mut sliced,
@@ -674,6 +674,16 @@ impl<'a> Tree<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Number of TP ranks in this lowering (`>= 1`).
+    pub fn ranks(&self) -> usize {
+        self.parts.ranks()
+    }
+
+    /// Whether every rank owns an equal share.
+    pub fn even_parts(&self) -> bool {
+        self.parts.0.windows(2).all(|w| w[0] == w[1])
     }
 
     /// This rank's part of a split weight.

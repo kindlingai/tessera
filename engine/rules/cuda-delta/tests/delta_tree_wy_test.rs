@@ -119,7 +119,8 @@ fn twy_cuda_parity() {
     let pin = |f, o| Pins::all(f).activations(f).outputs(o);
     let (p_bf, q4) = (pin(BF16_FORM, BF16_FORM), dg(1, [32, 16, 128, 128], Bf, Bf));
     let d1 = |p| dev("sm_121", 48, Cbf, p);
-    let (s1, mut s0) = (d1(p_bf.clone()), dev("sm_120", 48, Cbf, p_bf.clone()));
+    let (mut s1, mut s0) = (d1(p_bf.clone()), dev("sm_120", 48, Cbf, p_bf.clone()));
+    s1.knobs.parse("fast_delta_rows:scalar_wy=0").unwrap();
     s0.knobs.parse("fast_delta_rows:scalar_wy=0").unwrap();
     let lo = |g: &Graph, sz: &[(_, u64)], d: &Device| lower(g, 0, sz, d);
     let hit = |g: &Graph, r, d: &Device, w| {
@@ -180,15 +181,23 @@ fn twy_cuda_parity() {
     let iv = |i, v: u32| matches!(av(i), Arg::Value(b) if b.as_slice() == v.to_ne_bytes());
     assert!(step_entry(&pk.steps[0]) == TWY && step_entry(&pk.steps[cm]) == TWY_CM);
     assert!(iv(0, 0) && iv(cm, 1));
-    // Default competition for vector-decay trees stays between capable rules.
+    // Vector-decay defers to fast_delta_rows unless vd_prefer=1.
     for dev in [&s1, &tuned(&s1, &all)] {
-        let p = lo(&gvd, &[(Rows, 16)], dev).unwrap();
-        let e = step_entry(&p.steps[0]);
-        assert!(
-            e == TWY_VD || e == "tessera_fast_delta_rows",
-            "unexpected {e}"
-        );
+        for sz in [
+            &[(Rows, 16)][..],
+            &[(Rows, 16), (PEEK, 1)][..],
+            &[(Rows, 48), (PEEK, 1)][..],
+            &[(Rows, 512)][..],
+        ] {
+            let e = step_entry(&lo(&gvd, sz, dev).unwrap().steps[0]);
+            assert_ne!(e, TWY_VD, "unexpected {e} for {sz:?}");
+        }
     }
+    let vd_on = td(&s1, "cuda_delta_tree_wy:vd_prefer=1");
+    assert_eq!(
+        step_entry(&lo(&gvd, &[(Rows, 16), (PEEK, 1)], &vd_on).unwrap().steps[0]),
+        TWY_VD
+    );
     let d_m = td(&s1, "cuda_delta_tree_wy:min_rows=8");
     let cap = "cuda_delta_tree_wy:max_rows=16,chip=sm_121";
     assert!(!hit(&q4, 4, &d_m, TWY) && hit(&q4, 8, &d_m, TWY));

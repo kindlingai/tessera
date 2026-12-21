@@ -27,7 +27,7 @@ mla_knob_table! {
     "fast_mla_attend" as MlaTune;
     fp8_db_max_rows = 32, knob 0..=usize::MAX as u64;
     i4_v512_min_rows = 16, knob 1..=128;
-    i4_wide_min_heads = 32, knob 32..=128;
+    i4_wide_min_heads = 32, knob 17..=128;
     split_wave = 512, chip "sm_120";
     split_min_keys = 128, chip "sm_120";
     split_wave = 96, chip "sm_121";
@@ -37,6 +37,7 @@ mla_knob_table! {
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
     kv_l1 = 1, chip "sm_121";
+    i4_wide_min_heads = 17, chip "sm_121";
 }
 
 mla_knob_table! {
@@ -80,6 +81,8 @@ tessera_lower::knob_table! {
     qt_wave_min_x = 4, knob 1..=64;
     min_blocks, knob 1..=16, unset;
     qt_min_rows = 2, knob 1..=65_536;
+    qt_small_heads = 0, knob 0..=1;
+    qt_small_min_rows = 8, knob 1..=65_536;
     qt_bf16_min_rows, knob 1..=65_536, unset;
     qt_min_blocks, knob 1..=16, unset;
     tile_keys, knob 16..=4096, unset;
@@ -195,8 +198,21 @@ pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
     IndexerTune::at(&tree.knobs, plan_target(tree, rows))
 }
 
-pub(super) fn indexer_qt_tile(rows: usize, out_keys: usize, tune: IndexerTune<'_>) -> usize {
-    let blocks_y = rows.div_ceil(8).max(1);
+pub(super) fn idx_qt_rows(heads: usize) -> usize {
+    match heads {
+        4 => 32,
+        8 => 16,
+        _ => 8,
+    }
+}
+
+pub(super) fn indexer_qt_tile(
+    rows: usize,
+    out_keys: usize,
+    heads: usize,
+    tune: IndexerTune<'_>,
+) -> usize {
+    let blocks_y = rows.div_ceil(idx_qt_rows(heads)).max(1);
     let ceil64 = |n: usize| out_keys.div_ceil(n).div_ceil(64).max(1) * 64;
     if rows <= tune.qt_small_rows() {
         let Some(wave) = tune.qt_wave() else {

@@ -47,6 +47,7 @@ tessera_lower::knob_table! {
     mv_sk_wave_ctas = 1536, rows 1..=1, chip "sm_120";
     mv_sk_wave_ctas = 1024, rows 2..=8, chip "sm_120";
     mv_max_splits = 8, knob 1..=16;
+    mv_stream, knob 0..=1, unset;
     g128_rn, knob 1..=8, unset;
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
@@ -57,8 +58,10 @@ tessera_lower::knob_table! {
     tall_min_ctas = 0, knob 0..=4096;
     tall_min_ctas = 96, chip "sm_120";
     small_warps = 4, knob 1..=4;
+    small_narrow_n, knob 0..=8192, unset;
     small_splits = 0, knob 0..=16;
     small_wave_ctas = 96, knob 0..=2048;
+    small_wave_ctas = 144, rows 17..=48, chip "sm_121";
     small_wave_ctas = 384, chip "sm_120";
     small_wave_ctas = 564, rows 2..=16, chip "sm_120";
     small_max_splits = 4, knob 1..=16;
@@ -67,7 +70,12 @@ tessera_lower::knob_table! {
     small_blk = 3, chip "sm_121";
     small_stream = 0, knob 0..=2;
     small_stream = 2, chip "sm_121";
+    small_mt48 = 0, knob 0..=1;
+    small_mt48 = 1, chip "sm_121";
+    small_half_x = 0, knob 0..=2;
+    small_half_x = 2, rows 49..=64, chip "sm_121";
     swizzle = 8, knob 1..=64;
+    swizzle = 4, rows 65..=4096, chip "sm_121";
     swizzle = 16, chip "sm_120";
     fast_pipe = 1, knob 0..=1;
     pipe_min_rows = 129, knob 1..=4096;
@@ -97,25 +105,29 @@ enum Mode {
 }
 
 /// Row tile size for small-M Tensor-Core kernels.
-fn small_mt(m: usize) -> usize {
+fn small_mt(m: usize, mt48: bool) -> usize {
     if m <= 16 {
         16
     } else if m <= 32 {
         32
+    } else if mt48 && m <= 48 {
+        48
     } else {
         64
     }
 }
 
 /// The entry point for `m` rows, `mode`, and split-K count.
-fn entry_for(m: usize, mode: Mode, ks: usize) -> &'static str {
+fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     match mode {
         Mode::Tall => "tessera_i8g_mm",
-        Mode::Small => match (small_mt(m), ks > 1) {
+        Mode::Small => match (small_mt(m, mt48), ks > 1) {
             (16, false) => "tessera_i8g_sm16",
             (16, true) => "tessera_i8g_sm16_sk",
             (32, false) => "tessera_i8g_sm32",
             (32, true) => "tessera_i8g_sm32_sk",
+            (48, false) => "tessera_i8g_sm48",
+            (48, true) => "tessera_i8g_sm48_sk",
             (_, false) => "tessera_i8g_sm64",
             (_, true) => "tessera_i8g_sm64_sk",
         },
@@ -147,7 +159,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize) -> &'static str {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream))),
 )]
 struct Int8G {
     m: usize,
@@ -165,6 +177,9 @@ struct Int8G {
     ks: usize,
     small_blk: usize,
     sm_cs: usize,
+    sm_mt48: bool,
+    sm_half_x: bool,
+    mv_stream: bool,
     form: &'static dyn Stored,
 }
 
@@ -198,7 +213,7 @@ fn kernel_needs(k: &Int8G) -> Needs {
             }
         }
         Mode::Small => {
-            let mt = small_mt(k.m);
+            let mt = small_mt(k.m, k.sm_mt48);
             let rk_w = if mt == 16 { 2 } else { 1 };
             let sm_n = k.warps * 16;
             let sw_bytes = match k.sm_cs {
@@ -206,7 +221,8 @@ fn kernel_needs(k: &Int8G) -> Needs {
                 1 => sm_n * k.stage_row(),
                 _ => sm_n * 2 * (STAGE + 2 * STAGE / k.group),
             };
-            let stage = sw_bytes + mt * STAGE * 2;
+            let sx_cols = if k.sm_half_x { STAGE / 2 } else { STAGE };
+            let stage = sw_bytes + mt * sx_cols * 2;
             let out = rk_w * mt * (sm_n + 4) * 4;
             needs(Backend::Cuda, stage.max(out), k.warps * 64)
         }
@@ -240,6 +256,11 @@ fn kernel_source(k: &Int8G) -> Source {
         if k.sm_cs > 0 {
             defs.push(("I8G_SM_CS", k.sm_cs));
         }
+        if k.sm_half_x {
+            defs.push(("I8G_SM_HALF_X", 1));
+        }
+    } else if k.mode == Mode::Mv && k.mv_stream {
+        defs.push(("I8G_MV_STREAM", 1));
     }
     let tail_align = if k.mode == Mode::Mv {
         8 * k.group
@@ -254,7 +275,7 @@ fn kernel_source(k: &Int8G) -> Source {
             defs.push((name, 1));
         }
     }
-    cuda_source_with(entry_for(k.m, k.mode, k.ks), defs)
+    cuda_source_with(entry_for(k.m, k.mode, k.ks, k.sm_mt48), defs)
 }
 
 fn kernel_shape(k: &Int8G) -> Shape {
@@ -266,7 +287,7 @@ fn kernel_shape(k: &Int8G) -> Shape {
         },
         Mode::Small => Shape::Grid {
             across: k.n.div_ceil(k.warps * 16) * k.ks,
-            down: k.m.div_ceil(small_mt(k.m)),
+            down: k.m.div_ceil(small_mt(k.m, k.sm_mt48)),
             threads: k.warps * 64,
         },
         Mode::Mv => Shape::Grid {
@@ -309,7 +330,7 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
         Mode::Tall | Mode::Small => {
             let (tm, tn, ks) = match k.mode {
                 Mode::Tall => (TILE[0], TILE[1], 1usize),
-                Mode::Small => (small_mt(k.m), k.warps * 16, k.ks),
+                Mode::Small => (small_mt(k.m, k.sm_mt48), k.warps * 16, k.ks),
                 Mode::Mv => unreachable!(),
             };
             (
@@ -369,6 +390,7 @@ fn pick_small_splits(
     k: usize,
     warps: usize,
     stage: usize,
+    mt: usize,
     tune: Tune,
 ) -> usize {
     let chunks = k.div_ceil(stage);
@@ -383,7 +405,7 @@ fn pick_small_splits(
     if wave == 0 {
         return 1;
     }
-    let base = n.div_ceil(warps * 16) * m.div_ceil(small_mt(m));
+    let base = n.div_ceil(warps * 16) * m.div_ceil(mt);
     (wave / base).clamp(1, tune.small_max_splits().min(chunks))
 }
 
@@ -452,8 +474,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if !fits {
             return None;
         }
+        let sm_cs = pick_small_cs(site.k, group, mode, tune);
+        let sm121 = tree.chip.starts_with("sm_121");
+        let narrow_n =
+            tune.small_narrow_n()
+                .unwrap_or(if sm121 && sm_cs == 2 && (5..=8).contains(&site.m) {
+                    3072
+                } else {
+                    0
+                });
         let warps = match mode {
-            Mode::Small => tune.small_warps(),
+            Mode::Small => {
+                if narrow_n > 0 && site.n <= narrow_n {
+                    2
+                } else {
+                    tune.small_warps()
+                }
+            }
             Mode::Tall | Mode::Mv => tune.warps(),
         };
         let base_rn = if group == 128 {
@@ -466,13 +503,28 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             base_rn
         };
-        let sm_cs = pick_small_cs(site.k, group, mode, tune);
         let sm_stage = if sm_cs == 2 { 2 * STAGE } else { STAGE };
+        let sm_mt48 = mode == Mode::Small && tune.small_mt48() != 0;
+        let mt = small_mt(site.m, sm_mt48);
         let ks = match mode {
-            Mode::Small => pick_small_splits(site.m, site.n, site.k, warps, sm_stage, tune),
+            Mode::Small => pick_small_splits(site.m, site.n, site.k, warps, sm_stage, mt, tune),
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall => 1,
         };
+        let sm_ctas = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt) * ks;
+        let half_mode = tune.small_half_x();
+        let sm_half_x = mode == Mode::Small
+            && mt >= 32
+            && match half_mode {
+                1 => true,
+                2 => {
+                    sm_cs == 2
+                        && mt == 64
+                        && tune.small_wave_ctas() > 0
+                        && sm_ctas > tune.small_wave_ctas()
+                }
+                _ => false,
+            };
         let fast_pipe =
             tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());
         let kernel = Int8G {
@@ -489,11 +541,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ks,
             small_blk: tune.small_blk(),
             sm_cs,
+            sm_mt48,
+            sm_half_x,
+            mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             form: site.form,
         };
         let mut draft = Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n);
         if mode == Mode::Small && ks > 1 {
-            let cnt = site.n.div_ceil(warps * 16) * site.m.div_ceil(small_mt(site.m));
+            let cnt = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt);
             draft = draft.scratch(ks * site.m * site.n).counters(cnt);
         } else if mode == Mode::Mv && ks > 1 {
             let cnt = site.n.div_ceil(warps * rn);

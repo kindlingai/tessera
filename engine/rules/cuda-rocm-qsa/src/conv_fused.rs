@@ -1,6 +1,5 @@
 //! Fused CUDA/ROCm decode conv with SiLU and per-head RMS.
 
-use crate::io_form;
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, form_bf16, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
@@ -8,6 +7,11 @@ use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Source,
     Step, T, Term, Tree, load_key, plan_target,
 };
+
+/// Whether `form` is BF16 when `bf16` is set, else F32.
+fn io_form(bf16: bool, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(bf16)
+}
 
 const KERNEL: &str = include_str!("conv_fused.cu");
 const MAX_HIST: usize = 16;
@@ -23,6 +27,8 @@ tessera_lower::knob_table! {
     walk_rows = WALK_ROWS, knob 2..=WALK_MOST;
     min_blocks, knob 1..=16, unset;
     tri = 1, knob 0..=1;
+    fast_math = 0, knob 0..=1;
+    fast_math = 1, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -36,14 +42,23 @@ tessera_lower::knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
-fn conv_source(rocm: bool, bound: Option<usize>, entry: &'static str) -> Source {
+fn conv_source(
+    rocm: bool,
+    bound: Option<usize>,
+    fast_math: bool,
+    entry: &'static str,
+) -> Source {
     if rocm {
         Source::rocm(
             cuda_prefixed(rocm_conv_source(), bound.map(|v| ("CF_WAVES", v))),
             entry,
         )
     } else {
-        conv_fused_with(entry, bound.map(|mb| ("CF_MIN_BLOCKS", mb)))
+        let defs = bound
+            .map(|mb| ("CF_MIN_BLOCKS", mb))
+            .into_iter()
+            .chain(fast_math.then_some(("CF_FAST_MATH", 1)));
+        conv_fused_with(entry, defs)
     }
 }
 
@@ -172,7 +187,7 @@ fn walk_load(blocks: usize, rows: Extent, seqs: usize, reads: Vec<f64>, written:
         (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
         (self.seqs, self.splits), self.rows, self.width, self.taps,
         self.dilation, self.rms_dim, self.w_form.name(), bias_mode(self.bias_form),
-        self.io_bf16, self.rocm, self.bound,
+        self.io_bf16, self.rocm, (self.bound, self.fast_math),
     )),
     commit = fused_commit,
     no_spare,
@@ -194,6 +209,7 @@ struct ConvFused {
     io_bf16: bool,
     rocm: bool,
     bound: Option<usize>,
+    fast_math: bool,
 }
 
 fn fused_source(k: &ConvFused) -> Source {
@@ -205,7 +221,12 @@ fn fused_source(k: &ConvFused) -> Source {
         k.io_bf16,
         k.bias_form.is_some(),
     );
-    conv_source(k.rocm, k.bound, entry)
+    conv_source(
+        k.rocm,
+        k.bound,
+        k.fast_math && k.keeping != Keeping::Commits,
+        entry,
+    )
 }
 
 fn fused_accepts(k: &ConvFused, input: usize, form: &dyn Stored) -> bool {
@@ -442,7 +463,7 @@ fn match_site(tree: &Tree, at: T) -> Option<FusedSite> {
         (self.keeping == Keeping::Commits, self.keeping == Keeping::Peeks),
         (self.seqs, self.splits), self.rows, self.widths, self.taps, self.dilation,
         self.rms_dims, self.w_form.name(), self.bias_forms.map(bias_mode),
-        self.io_bf16, self.rocm, self.bound,
+        self.io_bf16, self.rocm, (self.bound, self.fast_math),
     )),
     commit = tri_commit,
     no_spare,
@@ -464,6 +485,7 @@ struct ConvTri {
     io_bf16: bool,
     rocm: bool,
     bound: Option<usize>,
+    fast_math: bool,
 }
 
 fn tri_commit(k: &ConvTri) -> Option<KernelRef> {
@@ -515,7 +537,12 @@ fn tri_source(k: &ConvTri) -> Source {
             | usize::from(k.keeping == Keeping::Peeks);
         FWD[idx][usize::from(k.io_bf16)]
     };
-    conv_source(k.rocm, k.bound, entry)
+    conv_source(
+        k.rocm,
+        k.bound,
+        k.fast_math && k.keeping != Keeping::Commits,
+        entry,
+    )
 }
 
 fn tri_accepts(k: &ConvTri, input: usize, form: &dyn Stored) -> bool {
@@ -738,7 +765,13 @@ fn feeds_post(tree: &Tree, t: T) -> bool {
     }
 }
 
-fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> Option<Draft> {
+fn find_tri(
+    tree: &Tree,
+    first: &ConvInfo,
+    rocm: bool,
+    bound: Option<usize>,
+    fast_math: bool,
+) -> Option<Draft> {
     if !matches!(tree.keeping(), Keeping::Stores | Keeping::Peeks) || feeds_post(tree, first.out) {
         return None;
     }
@@ -820,6 +853,7 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
         io_bf16: first.io_bf16,
         rocm,
         bound,
+        fast_math,
     };
     let mut reads = vec![Read::Node(first.slots), Read::Node(first.positions)];
     reads.extend(all.iter().flat_map(|s| [Read::Node(s.x), Read::Node(s.w)]));
@@ -841,13 +875,13 @@ fn find_tri(tree: &Tree, first: &ConvInfo, rocm: bool, bound: Option<usize>) -> 
 fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let info = match_info(tree, at, rocm)?;
     let target = plan_target(tree, info.rows.most());
-    let (bound, try_tri) = if rocm {
-        (RocmTune::at(&tree.knobs, target).waves_per_eu(), true)
+    let (bound, try_tri, fast_math) = if rocm {
+        (RocmTune::at(&tree.knobs, target).waves_per_eu(), true, false)
     } else {
         let tune = WalkTune::at(&tree.knobs, target);
-        (tune.min_blocks(), tune.tri() > 0)
+        (tune.min_blocks(), tune.tri() > 0, tune.fast_math() != 0)
     };
-    if try_tri && let Some(tri) = find_tri(tree, &info, rocm, bound) {
+    if try_tri && let Some(tri) = find_tri(tree, &info, rocm, bound, fast_math) {
         return Some(vec![tri]);
     }
     let kernel = ConvFused {
@@ -866,6 +900,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         io_bf16: info.io_bf16,
         rocm,
         bound,
+        fast_math,
     };
     let mut reads = [info.x, info.w, info.slots, info.positions]
         .map(Read::Node)
