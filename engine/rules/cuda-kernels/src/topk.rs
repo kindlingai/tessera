@@ -4,7 +4,7 @@ use tessera_device::Backend;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
     module::LANES, sites,
 };
 
@@ -444,7 +444,8 @@ fn topk_launches(k: &Topk, step: &Step) -> Vec<Launch> {
         HIST | FILTER => (k.splits, k.rows),
         _ => (k.rows, 1),
     };
-    k.text.launch(k.stage, step, across, down, &k.counts(), k.live)
+    k.text
+        .launch(k.stage, step, across, down, &k.counts(), k.live)
 }
 
 struct PlanParams {

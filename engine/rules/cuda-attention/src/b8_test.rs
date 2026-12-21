@@ -2,7 +2,7 @@ use super::attend_test::*;
 use super::indexer_topk::check_indexer_topk;
 use super::*;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
-use tessera_graph::{Attend, Dim, DimExpr, Graph, Mask, Op, Role, Select, TensorType, View};
+use tessera_graph::{Attend, DType, Dim, DimExpr, Graph, Mask, Op, Role, Select, TensorType, View};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, INT4_FORM};
 use tessera_lower::{Device, Pins, Tree, Wants};
 

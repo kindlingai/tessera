@@ -723,4 +723,3 @@ cuda_rule!("fast_mla_attend", check = check_mla);
 cuda_rule!("fast_mla_attend_fallback", check = check_mla_fallback);
 cuda_rule!("fast_mla_attend_64", check = check_mla64);
 cuda_rule!("fast_gqa_attend", check = check_gqa);
-

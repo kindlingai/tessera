@@ -18,7 +18,7 @@ const IDXTK_MAX_K: usize = 2048;
 
 tessera_device::device_module!(pub(crate) idxtk_source = Cuda("indexer_topk.cu", KERNEL, LOCAL));
 
-tessera_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fast_indexer_topk" as IdxTopkTune;
     min_rows = 32, knob 1..=65_536;
     min_blocks, knob 1..=8, unset;

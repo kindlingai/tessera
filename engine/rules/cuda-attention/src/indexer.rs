@@ -6,7 +6,7 @@ use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Source, Step, T, Term, Tree, load_key, sites,
+    Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
 
 const IDX_SM_WORDS: usize = 4608;
@@ -117,7 +117,11 @@ fn idx_load(k: &FastIndexer, _: usize) -> Option<Load> {
 
 fn idx_launches(k: &FastIndexer, step: &Step) -> Vec<Launch> {
     let shape = match k.idx.grid(k.qt, k.threads()) {
-        Shape::Grid { across, down, threads } if k.swap_grid => Shape::Grid {
+        Shape::Grid {
+            across,
+            down,
+            threads,
+        } if k.swap_grid => Shape::Grid {
             across: down,
             down: across,
             threads,

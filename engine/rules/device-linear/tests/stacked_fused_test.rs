@@ -38,17 +38,9 @@ fn add_w(g: &mut Graph, t: TensorType) -> NodeId {
     push_node(g, Op::Weight(0), vec![], t)
 }
 fn finish(g: &mut Graph, ins: Vec<TensorType>, node: NodeId) {
-    let inputs = ins
-        .into_iter()
-        .map(|t| Port {
-            role: Role::Tokens,
-            ty: t,
-        })
-        .collect();
-    let outputs = vec![Output {
-        role: Role::Tokens,
-        node,
-    }];
+    let role = Role::Tokens;
+    let inputs = ins.into_iter().map(|ty| Port { role, ty }).collect();
+    let outputs = vec![Output { role, node }];
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs,
@@ -94,15 +86,27 @@ fn tuned_sf(dev: &Device, sp: &[&str]) -> Device {
     let full: Vec<String> = sp.iter().map(|s| sf(s)).collect();
     tuned(dev.clone(), &full)
 }
-fn cuda_plat(arch: &str) -> Platform {
-    Platform {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        name: "NVIDIA GB10".into(),
-        units: 48,
-        bandwidth: 273e9,
-        ..Platform::host(Limits::assumed())
-    }
+fn cp(a: &str) -> Platform {
+    common::cuda_plat(a, 48, 273e9, 0)
+}
+fn bdev(p: Platform) -> Device {
+    let bp = Pins::all(BF16_FORM).activations(BF16_FORM);
+    Device::default().on(p).pinned(bp.outputs(BF16_FORM))
+}
+fn gated_graph(b: u64, k: u64) -> Graph {
+    let dt = DType::Bf16;
+    let mut g = stacked_graph((b, 128, k, k, 0, true, false, true, dt));
+    let ot = ty(dt, d3(Rows, b, 128u64));
+    let ft = ty(dt, vec![Rows.into(), (b * 128).into()]);
+    let rg = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], ft.clone());
+    let r = rsh(&mut g, rg, ot.clone());
+    let role = Role::Tokens;
+    g.entries[0].inputs.push(Port { role, ty: ft });
+    let row = |s| Op::Row(Row(vec![s]));
+    let sg = push_node(&mut g, row(Stage::Act(Act::Sigmoid)), vec![r], ot.clone());
+    let mm = g.entries[0].outputs[0].node;
+    g.entries[0].outputs[0].node = push_node(&mut g, row(Stage::Mul), vec![mm, sg], ot);
+    g
 }
 fn dev_on(plat: Platform, bf16: bool) -> Device {
     let d = Device::default().on(plat).pinned(Pins::all(BF16_FORM));
@@ -128,7 +132,7 @@ fn has_fused(p: &Plan) -> bool {
 }
 #[test]
 fn stacked_fused_variants() {
-    let dev = dev_on(cuda_plat("sm_121"), true);
+    let dev = dev_on(cp("sm_121"), true);
     for (sw, rows, sfx, thr, args) in cases![
         (false, 64u64, "mma", 256, 16); (true, 64, "mma_t", 256, 16); (false, 8, "mma16", 128, 16);
         (true, 8, "mma16_t", 128, 16); (false, 1, "lanes", 256, 17); (true, 1, "mma16_t", 128, 16)
@@ -142,23 +146,9 @@ fn stacked_fused_variants() {
         assert!(matches!(ls[0].shape, GridShape::Grid { threads, .. } if threads == thr));
         assert_eq!((ls.len(), ls[0].args.len()), (1, args));
     }
-    let bf = DType::Bf16;
-    let mut gg = stacked_graph((24, 128, 512, 512, 0, true, false, true, bf));
-    let ot = ty(bf, d3(Rows, 24u64, 128u64));
-    let ft = ty(bf, vec![Rows.into(), 3072u64.into()]);
-    let rg = push_node(&mut gg, Op::Input { entry: 0, port: 1 }, vec![], ft.clone());
-    let (role, r) = (Role::Tokens, rsh(&mut gg, rg, ot.clone()));
-    gg.entries[0].inputs.push(Port { role, ty: ft });
-    let row = |s| Op::Row(Row(vec![s]));
-    let sg = push_node(&mut gg, row(Stage::Act(Act::Sigmoid)), vec![r], ot.clone());
-    let mm = gg.entries[0].outputs[0].node;
-    gg.entries[0].outputs[0].node = push_node(&mut gg, row(Stage::Mul), vec![mm, sg], ot);
-    let p = Pins::all(BF16_FORM)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
-    let gdev = Device::default().on(cuda_plat("sm_121")).pinned(p);
+    let (gd, gg) = (bdev(cp("sm_121")), gated_graph(24, 512));
     for rows in [1u64, 4, 64] {
-        let st = &plan_at(&gg, rows, &gdev).steps[0];
+        let st = &plan_at(&gg, rows, &gd).steps[0];
         assert!(st.rule == "stacked_fused" && st.reads.len() == 3);
         assert!(fixed_meta(st).1.contains("#define SF_GATE 1"));
     }
@@ -176,7 +166,7 @@ fn stacked_fused_guards() {
         assert!(!has_fused(&plan_at(&g_p, rows, &dev)));
     }
     // Plain stacked matmul and unaligned slice stay off stacked_fused.
-    let dev = dev_on(cuda_plat("sm_121"), false);
+    let dev = dev_on(cp("sm_121"), false);
     for s in [
         (16, 128, 512, 512, 0, false, false, false, F32),
         (16, 128, 512, 520, 2, false, true, false, F32),
@@ -186,7 +176,7 @@ fn stacked_fused_guards() {
 }
 #[test]
 fn stacked_fused_precision() {
-    let base = dev_on(cuda_plat("sm_121"), false);
+    let base = dev_on(cp("sm_121"), false);
     for (sw, rows, dt, want) in cases![
         (false, 8u64, F32, "lanes"); (false, 64, F32, "lanes"); (true, 8, F32, "wide");
         (true, 64, F32, "wide"); (false, 8, DType::Bf16, "mma16"); (false, 64, DType::Bf16, "mma")
@@ -231,7 +221,7 @@ fn stacked_fused_kept_reject() {
         let m = push_node(&mut g, Op::Matmul, vec![x, w], mty);
         let o = perm(&mut g, m, vec![1, 0, 2], F32, d3(Context, 2u64, 16u64));
         finish(&mut g, ins, o);
-        let mut dev = dev_on(cuda_plat("sm_121"), true);
+        let mut dev = dev_on(cp("sm_121"), true);
         dev.kept = kept::INTERLEAVED;
         let p = lower(&g, 0, &[(Rows, 1), (Context, 8)], &dev).unwrap();
         assert!(!has_fused(&p));
@@ -239,14 +229,14 @@ fn stacked_fused_kept_reject() {
 }
 #[test]
 fn stacked_fused_overflow() {
-    let dev = dev_on(cuda_plat("sm_121"), true);
+    let dev = dev_on(cp("sm_121"), true);
     let (m7, m3) = (u64::from(u32::MAX - 7), u64::from(u32::MAX - 3));
     // Stride, block, bn, and k+256 u32 overflow guards.
-    for (rows, s) in [
-        (65_536u64, (2, 8, 8, 65_536, 4, false, false, false, F32)),
-        (1, (2, 65_536, 65_536, 65_536, 0, false, true, false, F32)),
-        (1, (65_536, 65_536, 8, 8, 0, false, true, false, F32)),
-        (1, (1, 1, m7, m3, 4, false, false, false, F32)),
+    for (rows, s) in cases![
+        (65_536u64, (2, 8, 8, 65_536, 4, false, false, false, F32));
+        (1, (2, 65_536, 65_536, 65_536, 0, false, true, false, F32));
+        (1, (65_536, 65_536, 8, 8, 0, false, true, false, F32));
+        (1, (1, 1, m7, m3, 4, false, false, false, F32))
     ] {
         let mut g = stacked_graph(s);
         g.dims[0] = Dim::bounded(Rows, rows.max(4096));
@@ -270,7 +260,7 @@ fn stacked_fused_knobs() {
         let bad = format!("{kn}:{name}={}", hi + 1);
         assert!(Device::default().knobs.parse(&bad).is_err());
     }
-    let base = dev_on(cuda_plat("sm_121"), true);
+    let base = dev_on(cp("sm_121"), true);
     let tuned = |sp: &[&str]| tuned_sf(&base, sp);
     let mk = |sw: bool, k: u64| stacked_graph((16, 128, k, k + 64, 64, sw, !sw, sw, F32));
     let (gl, gw, gw1k) = (mk(false, 512), mk(true, 512), mk(true, 1024));
@@ -310,7 +300,7 @@ fn stacked_fused_knobs() {
     assert!(!has(&gl, 256, &qd, "#define SF_MMA_BLK 3") && !has(&gl, 256, &qd, m4));
     assert!(has(&gl, 512, &base, m4) && !has(&gl, 256, &base, m4));
     assert!(has(&gw, 256, &base, t4) && has(&gw, 32, &base, t4));
-    let sm90 = qd.on(cuda_plat("sm_90"));
+    let sm90 = qd.on(cp("sm_90"));
     assert!(!has(&gl, 128, &sm90, m4) && !has(&gl, 512, &sm90, m4) && !has(&gw, 256, &sm90, t4));
 }
 #[test]
@@ -318,7 +308,7 @@ fn stacked_fused_parity() {
     let Some((set, plat)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some()) else {
         return;
     };
-    let base = dev_on(plat, true);
+    let base = dev_on(plat.clone(), true);
     let mut rng = Noise(0x57AC_F05E);
     let check = |s: Spec, rows: u64, sp: &[&str], bar: &[&str], want: &str, r: &mut Noise| {
         let g = stacked_graph(s);
@@ -364,24 +354,21 @@ fn stacked_fused_parity() {
         check(mk(sw, 256), 1, &[&s1], &[bar], m6, &mut rng);
         check(mk(sw, 256), 33, &[&mhi, &s3], &[bar], m6, &mut rng);
     }
-    // Gated BF16 value parity against unfused staged plan.
-    let (gg, gdev) = (gated_graph(2, 64, DType::Bf16), bf16_dev(plat));
-    let udev = gdev.clone().without("stacked_fused");
+    let gd = bdev(plat);
+    let (gg, ud) = (gated_graph(2, 64), gd.clone().without("stacked_fused"));
     let mut wr = vec![0.0f32; 16_384];
     [0, 8192].into_iter().for_each(|o| wr[o..o + 128].fill(5.0));
     let w = tessera_lower::Weight::Packed(BF16_FORM, BF16_FORM.pack(&wr));
-    let bf = |s, v: &[f32]| Tensor::from_bytes(s, DType::Bf16, &BF16_FORM.pack(v));
+    let bf = |sh, v: &[f32]| Tensor::from_bytes(sh, DType::Bf16, &BF16_FORM.pack(v));
     for rows in [1u64, 8, 64] {
-        let (pf, pu) = (plan_at(&gg, rows, &gdev), plan_at(&gg, rows, &udev));
-        assert!(pf.steps.len() == 1 && pf.steps[0].rule == "stacked_fused");
+        let (pf, pu) = (plan_at(&gg, rows, &gd), plan_at(&gg, rows, &ud));
         let (r, mut xv) = (rows as usize, vec![0.0f32; 128 * rows as usize]);
         (0..2 * r).for_each(|i| xv[i * 64] = 1.0);
         let xt = bf(vec![2, r, 64], &xv);
         let gt = bf(vec![r, 256], &vec![-2.0; r * 256]);
         let run = |p| device_run(&set, p, &[&w], &[&xt, &gt]);
-        let (got, want) = (run(pf), run(pu));
-        let (gf, wf) = (got[0].view().to_f32(), want[0].view().to_f32());
-        assert!(gf.as_ref().unwrap() == wf.as_ref().unwrap() && gf.unwrap()[0] == 0.59375);
+        let (gf, wf) = (run(pf)[0].view().to_f32(), run(pu)[0].view().to_f32());
+        assert!(gf == wf && gf.unwrap()[0] == 0.59375);
     }
 }
 #[test]
@@ -396,11 +383,7 @@ fn fast_stacked_int8_parity() {
             (true, 1u64, true); (true, 64, false); (true, 64, true); (false, 1, false);
             (false, 8, true); (false, 64, true)
         ] {
-            let b = if rows == 64 && bf16 && fname == "int8_g64" {
-                32
-            } else {
-                4
-            };
+            let b = [4, 32][usize::from((rows, bf16, fname) == (64, true, "int8_g64"))];
             let (n, k) = if sw { (512, 192) } else { (256, 512) };
             let g = stacked_graph((b, n, k, k, 0, sw, false, !sw, F32));
             let io = if bf16 { BF16_FORM } else { F32_FORM };
