@@ -211,20 +211,13 @@ fn count(plan: &Plan, kernel: &str) -> usize {
 
 #[test]
 fn rotations_share_angles() {
-    let plan = lower(&rotations(), 0, &SIZES, &Device::guess(&host())).unwrap();
-    assert_eq!((count(&plan, "angles"), count(&plan, "rope")), (1, 2));
-}
-
-#[test]
-fn favoring_stays_local() {
-    // Rope has no competing rule, so favoring it changes nothing.
     let g = rotations();
     let plain = lower(&g, 0, &SIZES, &Device::guess(&host())).unwrap();
+    assert_eq!((count(&plain, "angles"), count(&plain, "rope")), (1, 2));
+    // Rope has no competing rule, so favoring it changes nothing.
     let favored = Device::guess(&host()).favoring("rope");
-    assert!(
-        plain == lower(&g, 0, &SIZES, &favored).unwrap(),
-        "a favored rule skewed its readers' choice"
-    );
+    let skewed = plain != lower(&g, 0, &SIZES, &favored).unwrap();
+    assert!(!skewed, "a favored rule skewed its readers' choice");
 }
 
 #[test]
@@ -465,6 +458,34 @@ fn tiled_strided_unaligned() {
         let label = format!("start={start} width={width}");
         parity(&g, &[], from_ref(&inp), 0.0, &label, |_| plan.clone());
     }
+}
+
+#[test]
+fn kernel_launch_knobs() {
+    let mut knobs = tessera_lower::Knobs::default();
+    for spec in ["warps=4", "block_rows=64", "ahead=2"] {
+        knobs.parse(&format!("lane_norm:{spec}")).unwrap();
+    }
+    knobs.parse("softmax:threads=64").unwrap();
+    let wide = graphs::rows(&dims(), 600);
+    let lowered = |knobs: &tessera_lower::Knobs, favor: Option<&str>| {
+        let mut dev = Device::default().on(cuda_gpu("sm_90"));
+        if let Some(rule) = favor {
+            dev = dev.favoring(rule);
+        }
+        dev.knobs = knobs.clone();
+        lower(&wide, 0, &SIZES, &dev).unwrap()
+    };
+    let tuned = lowered(&knobs, None);
+    let norm = |p: &Plan| rule_step(p, "lane_norm", None).kernel.identity();
+    assert_ne!(norm(&lowered(&Default::default(), None)), norm(&tuned));
+    let grid = |s: &tessera_lower::Step| match s.launches()[0].shape {
+        tessera_lower::Shape::Grid { threads, .. } => threads,
+        shape => panic!("{shape:?} is not a grid"),
+    };
+    assert_eq!(grid(rule_step(&tuned, "lane_norm", None)), 128);
+    let soft = lowered(&knobs, Some("softmax"));
+    assert_eq!(grid(rule_step(&soft, "softmax", Some("softmax"))), 64);
 }
 
 /// Exact GELU and 2D/3D M-RoPE match the interpreter.
