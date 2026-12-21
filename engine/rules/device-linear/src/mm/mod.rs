@@ -115,12 +115,6 @@ impl MmKind {
         )
     }
 
-    /// BF16 tiles round f32 inputs to 16 bits in one pass.
-    fn rounds_f32_x(self) -> bool {
-        use MmKind::*;
-        matches!(self, Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big)
-    }
-
     pub(super) fn is_int4(self) -> bool {
         use MmKind::*;
         matches!(
@@ -660,11 +654,6 @@ impl MmSite {
     }
 }
 
-/// Whether `kind` keeps `x` exact unless compute allows bf16.
-fn keeps_x(tree: &Tree, at: T, kind: MmKind, x16: bool) -> bool {
-    x16 || !kind.rounds_f32_x() || tree.compute_at(at) == Compute::Bf16
-}
-
 /// Validates a multi-row 2D matmul site or explains its rejection.
 fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, String>> {
     let MatmulBase {
@@ -862,7 +851,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )));
         }
     };
-    if !keeps_x(tree, mat, kind, x_bf16 || x_f16) {
+    if !kind.takes_x(x_bf16 || x_f16, tree.compute_at(mat)) {
         return Some(Err(format!("{kind:?} rounds f32 x under exact compute")));
     }
     let sliced_exact = tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact;
@@ -943,7 +932,8 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 .unwrap_or_else(|| r64_ks(site.m, site.n, s, sk.bf64_narrow_splits()))
         };
         let kind = if ks > 1 { Bf16TallSplit } else { Bf16Tall };
-        keeps_x(tree, at, kind, site.x_bf16 || site.x_f16).then_some(())?;
+        kind.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(at))
+            .then_some(())?;
         site.rebind(tree, kind, ks);
     }
     (!site.is_lossy_on_exact(&tree.chip)).then(|| site.draft(epi))
@@ -964,7 +954,7 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
         || site.m <= 64
         || site.n < min_n
         || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
-        || !keeps_x(tree, mat, MmKind::Bf16Wide, site.x_bf16 || site.x_f16)
+        || !MmKind::Bf16Wide.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(mat))
     {
         return None;
     }
