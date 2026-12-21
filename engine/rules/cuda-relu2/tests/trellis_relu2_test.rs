@@ -12,7 +12,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Arg, Compute, Device, Limits, Plan, Platform, Settings, Weight, lower};
 use tessera_mem::trellis;
-use tessera_rule_cases::testing::cuda::{cuda_runner, find_step, step_text};
+use tessera_rule_cases::testing::cuda::{self, find_step, step_text};
 use tessera_rule_cases::testing::{names, scope};
 use tessera_rules as _;
 use tessera_run::open;
@@ -299,6 +299,14 @@ fn run_pair(
     let (got, want) = (runner.run(&vs).unwrap(), run(g, ref_w, 0, inputs).unwrap());
     let f = |v: Vec<Tensor>| v[0].floats().unwrap().to_vec();
     (f(got), f(want))
+}
+
+fn cuda_runner() -> Option<(Settings, Platform)> {
+    let settings = cuda::cuda_settings()?;
+    if Device::guess(&settings).platform.arch.is_empty() {
+        return None;
+    }
+    cuda::cuda_runner()
 }
 
 fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], cases: &[ParityCase]) {
@@ -664,5 +672,191 @@ fn dec_softcap_noncanon_decline() {
         }
         assert!(names(&low(&canon, rows, &dev)).contains(&step));
         assert!(!names(&low(&non, rows, &dev)).contains(&step));
+    }
+}
+
+const K3_HALF: &str = "trellis_k3_pmul1x_f16";
+const SCALES: [&str; 4] = ["su", "sv", "su.down", "sv.down"];
+const PACKED: [&str; 4] = ["b128_f16", "f16", "f16", "b128_f16"];
+
+fn packed_device(mut dev: Device, forms: [&str; 4]) -> Device {
+    for (name, form) in SCALES.into_iter().zip(forms) {
+        dev.pins = dev.pins.pin(name, named(form).unwrap());
+    }
+    dev
+}
+
+const SMALL_TILE: &[(&str, u64)] = &[("bm", 32), ("prep_warps", 4), ("group_warps", 1)];
+const PF_RULE: &str = "picked_trellis_relu2_prefill";
+const PF_PREP: &str = "picked_trellis_r2_pf_prep";
+const PF_DN: &str = "picked_trellis_r2_pf_down";
+
+fn capped(h: u64, f: u64, experts: u64, top: u64) -> Graph {
+    let mut c = R2Cfg::new(experts, top, h, f, true, true, false);
+    c.softcap = 16.0;
+    ergo_moe_graph(c)
+}
+
+#[test]
+fn k3_packed_scales() {
+    for (h, f) in [(768, 4096), (4096, 768)] {
+        let g = capped(h, f, 512, 10);
+        for pl in [sm120(), gb10(), Platform::preset("cuda", "sm_75").unwrap()] {
+            let dev = packed_device(r2d(&pl, [K3_HALF; 2], true), PACKED);
+            for rows in [1, 2, 4, 8, 96, 512, 2048] {
+                let p = low(&g, rows, &dev);
+                let ns = names(&p);
+                assert!(!ns.contains(&"widen"), "{h}/{rows}: {ns:?}");
+                let check = |step, code: &str| {
+                    assert_eq!(def_val(&prefix_defs(&p, step), "R2_SCALES"), Some(code));
+                    assert!(entry_of(&p, step).starts_with(&format!("r2s{code}_")));
+                };
+                if rows <= 8 {
+                    check(UP, "22");
+                    check(DN, "2");
+                } else {
+                    check(PF_PREP, "2");
+                    check(PF_UP, "5");
+                    check(PF_DN, "2");
+                    assert!(!find_step(&p, PF_UP).kernel.needs().mxfp8_tile);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn k3_scale_knobs() {
+    let g = capped(768, 4096, 512, 10);
+    let mixed = ["f16", "b128_f16", "f32", "f16"];
+    let mut d = packed_device(r2d(&sm120(), [K3_HALF; 2], false), mixed);
+    for (rule, name, max) in [
+        (R2_DEC, "group_warps", 32),
+        (R2_DEC, "k2_gen_min_blocks", 3),
+        (PF_RULE, "group_warps", 32),
+        (PF_RULE, "prep_warps", 8),
+    ] {
+        let key = format!("{rule}:{name}");
+        assert!(d.knobs.set(&key, 0).is_err() && d.knobs.set(&key, max + 1).is_err());
+    }
+    d.knobs = r2_knobs(R2_DEC, &[("group_warps", 17), ("k2_gen_min_blocks", 2)]);
+    let p = low(&g, 4, &d);
+    assert_eq!(entry_of(&p, GRP), "t544_r2_pf_group");
+    assert_eq!(def_val(&prefix_defs(&p, UP), GEN_BLK), Some("2"));
+    assert_eq!(def_val(&prefix_defs(&p, UP), "R2_SCALES"), Some("9"));
+    d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
+    let p = low(&g, 96, &d);
+    for (s, threads, bytes) in [
+        (GRP, 32, 8200),
+        (PF_PREP, 128, 8704),
+        (PF_UP, 256, 28672),
+        (PF_DN, 256, 28672),
+    ] {
+        let step = find_step(&p, s);
+        let needs = step.kernel.needs();
+        assert_eq!((needs.group_threads, needs.group_bytes), (threads, bytes));
+        assert_eq!(step.kernel.load(0).unwrap().group, threads);
+        use tessera_lower::Shape::Grid;
+        assert!(matches!(step.launches()[0].shape, Grid { threads:t, .. } if t==threads));
+    }
+    assert_eq!(entry_of(&p, PF_UP), "r2s2_r2_pf32_up_k2_f16");
+    assert!(!names(&p).contains(&"widen"));
+}
+
+#[test]
+fn k3_exact_matmul_declines() {
+    use tessera_graph::{Composite, NodeId, Region};
+    let dev = packed_device(r2d(&sm120(), [K3_HALF; 2], false), PACKED);
+    let mut g = capped(256, 256, 4, 2);
+    let mut recipe = dev.recipe();
+    recipe.scoped.push(tessera_lower::Scoped {
+        at: "layer.0".into(),
+        compute: Some(Compute::Exact),
+        ..Default::default()
+    });
+    for (i, node) in g.nodes.iter().enumerate() {
+        if node.op != Op::Matmul {
+            continue;
+        }
+        let id = NodeId(i as u32);
+        g.regions = vec![Region {
+            kind: Composite::Layer,
+            start: id,
+            end: NodeId(id.0 + 1),
+            inputs: node.args.clone(),
+            outputs: vec![id],
+            named: None,
+        }];
+        for rows in [4, 96] {
+            let ns = names(&low(&g, rows, &dev.clone().with(&recipe)));
+            assert!(!ns.contains(&UP) && !ns.contains(&PF_UP), "{ns:?}");
+        }
+    }
+}
+
+#[test]
+fn cuda_k3_packed_exact() {
+    let Some((settings, plat)) = cuda_runner() else {
+        return;
+    };
+    let (e, h, f) = (4, 256, 384);
+    let g = capped(h as u64, f as u64, e as u64, 2);
+    let mut rng = Noise(179);
+    let up = pack_trellis(e, h, f, 6, &mut rng);
+    let dn = pack_trellis(e, f, h, 6, &mut rng);
+    let signs = Tensor::f32(vec![h], [1.0, -1.0].repeat(h / 2));
+    let scales = PACKED
+        .into_iter()
+        .zip([h, f, f, h])
+        .map(|(name, w)| {
+            let form = named(name).unwrap();
+            let bytes = (0..form.bytes(e * w) / 2)
+                .flat_map(|_| (0x2600u16 + (rng.word() % 2048) as u16).to_le_bytes())
+                .collect::<Vec<_>>();
+            (
+                Tensor::f32(vec![e, w], form.unpack_all(&bytes)),
+                Weight::Packed(form, bytes),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (rows, bf16) in [(1, false), (4, true), (97, false), (131, true)] {
+        let x = rng.scaled(&[rows, h], false, 0.5);
+        let iv = (0..2 * rows).map(|i| (i % e) as u32).collect();
+        let ids = Tensor::u32(vec![rows, 2], iv);
+        let eval = |packed| {
+            let mut d = r2d(&plat, [K3_HALF; 2], bf16);
+            if packed {
+                d = packed_device(d, PACKED);
+                d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
+            }
+            let p = low(&g, rows as u64, &d);
+            assert!(
+                names(&p).contains(&if rows < 8 { UP } else { PF_UP })
+                    && !names(&p).contains(&"widen")
+            );
+            let mut r = open(p, &settings).unwrap();
+            for i in [0, 7] {
+                r.load(i, signs.view()).unwrap();
+            }
+            for (i, b) in [(1, &up), (4, &dn)] {
+                r.load_weight(i, &Weight::Packed(named(K3_HALF).unwrap(), b.clone()))
+                    .unwrap();
+            }
+            for (i, (v, w)) in [2, 3, 5, 6].into_iter().zip(&scales) {
+                if packed {
+                    r.load_weight(i, w)
+                } else {
+                    r.load(i, v.view())
+                }
+                .unwrap();
+            }
+            let out = r.run(&[x.view(), ids.view()]).unwrap();
+            out[0].floats().unwrap().to_vec()
+        };
+        let (want, got) = (eval(false), eval(true));
+        assert_eq!(want.len(), rows * 2 * h);
+        assert!(l2(&want) > 0.0 && want.iter().all(|v| v.is_finite()));
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits);
+        assert!(bits(got).eq(bits(want)), "rows={rows}");
     }
 }
