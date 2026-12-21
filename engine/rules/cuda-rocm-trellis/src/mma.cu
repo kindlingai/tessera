@@ -2,6 +2,7 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/trellis>
 #include <tessera/1/matmul>
+#include "pmcgx_dec.cuh"
 using namespace tessera;
 #if defined(TRELLIS_K6)
 #define ptr_k2_gen ptr_k6_gen
@@ -33,10 +34,14 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #define DTR_T1_DEF 4
 #endif
 #ifndef DTR_T1_BLK
+#if defined(MMA_ONLY_DTR_PMCGX) && DTR_EPI == 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define DTR_T1_BLK 5
+#else
 #define DTR_T1_BLK DTR_T1_DEF
 #endif
+#endif
 #ifndef DTR_T2_BLK
-#if defined(MMA_ONLY_M1F) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if (defined(MMA_ONLY_M1F) || defined(MMA_ONLY_DTR_PMCGX)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define DTR_T2_BLK 4
 #else
 #define DTR_T2_BLK 2
@@ -207,8 +212,11 @@ static __device__ __forceinline__ void mma_tile(
                 return;
             }
         }
-        u32 nw[trellis::blk_regs_b<K2, BOOK>]; trellis::blk_load_b<K2, BOOK, true>(gb, tid, aligned, nw);
-        u32 buf = 0u;
+        constexpr bool Q7X = (BOOK == trellis::BOOK_Q7X);
+        u32 nw[Q7X ? 1u : trellis::blk_regs_b<K2, BOOK>], buf = 0u, raw[Q7X ? trellis::q7x_reg_count<K2> : 1u];
+        const u8* wg = nullptr; u64 pol = 0ull;
+        if constexpr (Q7X) { wg = trellis::q7x_warp_ptr<K2>(gb, j, lane); pol = trellis::q7x_wpol(false); trellis::q7x_load_blk<K2>(wg, lane, pol, raw); }
+        else trellis::blk_load_b<K2, BOOK, true>(gb, tid, aligned, nw);
         for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
             u32 nb = min(CHUNK, blk_per - c0);
             if (c0 > 0u) prim::block_sync();
@@ -234,13 +242,9 @@ static __device__ __forceinline__ void mma_tile(
                 for (; r < nr; r += wpb)
                     trellis::stage_row<TURNED>(x + u64(row_of(r)) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
             }
-            if constexpr (is_db_smem<S>::value) {
-                trellis::blk_stream_db_b<K2, BOOK, NT, trellis::blk_words_b<K2, BOOK>, true>(
-                    gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
-            } else {
-                (void)buf; trellis::blk_stream_b<K2, BOOK, NT, true>(
-                    gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
-            }
+            if constexpr (Q7X) trellis::blk_stream_q7x<K2, NT>(wg, sG, c0, nb, blk_per, pol, sm.k.btab + (lane << 1u), nb * 512u, lane, wm, raw, dst_acc);
+            else if constexpr (is_db_smem<S>::value) trellis::blk_stream_db_b<K2, BOOK, NT, trellis::blk_words_b<K2, BOOK>, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+            else { (void)buf; trellis::blk_stream_b<K2, BOOK, NT, true>(gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc); }
         }
     });
 }
@@ -258,11 +262,30 @@ static __device__ __forceinline__ void stage_acc(
     prim::block_sync();
 }
 
+template <u32 K, u32 BOOK, u32 NT, bool TURNED>
+struct dtr_def_sm {
+    using type = dtr_smem;
+};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+template <u32 NT>
+struct dtr_def_sm<8u, trellis::BOOK_PMCGX, NT, true> {
+    using type = typename pmcgx_dec::pick_smem<NT, dtr_smem>::type;
+};
+#endif
+
 template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, typename S>
 static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8* w, const float* suh,
                                                 const float* svh, trellis::y_t* out, float* part,
                                                 u32* cnt, const trellis::o_t* other, const u8* bias_p,
                                                 u32 mode, u32 m, u32 n, u32 k, u32 ks, S& sm) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (K == 8u && BOOK == trellis::BOOK_PMCGX && TURNED && (NT == 1u || NT == 2u)
+                  && !is_db_smem<S>::value) {
+        pmcgx_dec::run<NT, SPLIT>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks,
+                                  sm, dtr_apply_epi4, stage_acc<NT>);
+        return;
+    }
+#endif
     u32 nblk = n >> 7u, ob = blockIdx.x % nblk, p = blockIdx.x / nblk, r0 = blockIdx.y * (8u * NT);
     if (ob >= nblk || p >= ks || r0 >= m) return;
     u32 nr = min(8u * NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
@@ -326,7 +349,8 @@ struct dtr_run {
         float* part, u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode)
 #define DTR_DEF(NAME, K, BOOK, NT, TURNED, SPLIT, MIN_BLK)                                    \
     DTR_KERNEL(NAME, MIN_BLK, bits) {                                                         \
-        (void)bits; (void)book; (void)turned; __shared__ dtr_smem sm;                         \
+        (void)bits; (void)book; (void)turned;                                                 \
+        __shared__ typename dtr_def_sm<K, BOOK, NT, TURNED>::type sm;                         \
         dtr_body<K, BOOK, NT, TURNED, SPLIT>(x, w, suh, svh, out, part, cnt, other, bias_p,   \
                                              mode, m, n, k, ks, sm);                          \
     }
@@ -437,7 +461,6 @@ static __device__ __forceinline__ void ptr_accum(
     u64 local = input_side ? (u64(ob) * 64u) : (u64(ob) * (k >> 1u));
     u64 sG = (input_side ? u64(n >> 1u) : 64ull) * u64(TB);
     const u8* gb = mat + local * TB + u64(ib0) * sG; bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-    u32 nw[trellis::blk_regs_b<K2, BOOK>]; trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw);
     trellis::word_map wm = trellis::book_map_b<K2, BOOK>(lane);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     trellis::Sm70Acc acc_q[1]; trellis::sm70_zero<1u>(acc_q); auto& dst_acc = acc_q;
@@ -446,17 +469,21 @@ static __device__ __forceinline__ void ptr_accum(
 #endif
     const trellis::x_t* xr = x + u64(r / repeat) * k;
     const float* sur = TURNED ? (su + u64(raw) * k) : nullptr;
+    constexpr bool Q7X = (BOOK == trellis::BOOK_Q7X);
+    u32 nw[Q7X ? 1u : trellis::blk_regs_b<K2, BOOK>], raw_w[Q7X ? trellis::q7x_reg_count<K2> : 1u];
+    const u8* wg = nullptr; u64 pol = 0ull;
+    if constexpr (Q7X) { (void)aligned; wg = trellis::q7x_warp_ptr<K2>(gb, j, lane); pol = trellis::q7x_wpol(!EVICT); trellis::q7x_load_blk<K2>(wg, lane, pol, raw_w); }
+    else trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw);
     for (u32 c0 = ib0; c0 < ib1; c0 += CHUNK) {
         u32 nb = min(CHUNK, ib1 - c0);
         if (c0 > ib0) prim::block_sync();
         if (j < nb) {
-            u32 col = ((c0 + j) << 7u) + (lane << 2u);
-            float sc[4];
+            u32 col = ((c0 + j) << 7u) + (lane << 2u); float sc[4];
             if constexpr (TURNED) trellis::load4(sur + col, sc);
             trellis::stage_row<TURNED>(xr + col, sc, sm.k.btab + j * 512u, 0u, lane);
         }
-        trellis::blk_stream_b<K2, BOOK, 1u, EVICT>(
-            gb, sG, c0, nb, ib1, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+        if constexpr (Q7X) trellis::blk_stream_q7x<K2, 1u>(wg, sG, c0, nb, ib1, pol, sm.k.btab + (lane << 1u), nb * 512u, lane, wm, raw_w, dst_acc);
+        else trellis::blk_stream_b<K2, BOOK, 1u, EVICT>(gb, sG, c0, nb, ib1, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     trellis::sm70_flush<1u>(acc_q, acc, lane);
