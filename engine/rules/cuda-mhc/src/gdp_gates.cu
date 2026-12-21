@@ -7,14 +7,14 @@
 
 using namespace tessera;
 
-#ifndef GDP_WARPS
-#define GDP_WARPS 4u
+#ifndef GDP_THREADS
+#define GDP_THREADS 128
 #endif
 #ifndef GDP_MIN_BLOCKS
 #define GDP_MIN_BLOCKS 4
 #endif
 
-constexpr u32 GDP_THREADS = GDP_WARPS * 32u;
+constexpr u32 GDP_WARPS = GDP_THREADS / 32u;
 constexpr u32 GDP_STEP_K = GDP_THREADS * 8u;
 
 namespace {
@@ -33,14 +33,28 @@ TESSERA_FN uint4 gdp_ld_nc4(const void* p) {
     return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
-TESSERA_FN float4 gdp_load_x4(const void* xp, u64 off, bool x_bf16) {
-    if (x_bf16) {
-        uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(xp) + off));
-        return make_float4(
-            __uint_as_float(u.x << 16u), __uint_as_float(u.x & 0xFFFF0000u),
-            __uint_as_float(u.y << 16u), __uint_as_float(u.y & 0xFFFF0000u));
+template <bool BF16>
+TESSERA_FN void gdp_inputs(const void* x, u64 off, float4& lo, float4& hi) {
+    if constexpr (BF16) {
+        auto p = static_cast<const u16*>(x) + off;
+        if ((reinterpret_cast<u64>(p) & 15u) == 0u) {
+            prim::unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(p)), lo, hi);
+        } else {
+            lo = make_float4(prim::from_bf16(p[0]), prim::from_bf16(p[1]),
+                             prim::from_bf16(p[2]), prim::from_bf16(p[3]));
+            hi = make_float4(prim::from_bf16(p[4]), prim::from_bf16(p[5]),
+                             prim::from_bf16(p[6]), prim::from_bf16(p[7]));
+        }
+    } else {
+        auto p = static_cast<const float*>(x) + off;
+        if ((reinterpret_cast<u64>(p) & 15u) == 0u) {
+            lo = __ldg(reinterpret_cast<const float4*>(p));
+            hi = __ldg(reinterpret_cast<const float4*>(p + 4));
+        } else {
+            lo = make_float4(p[0], p[1], p[2], p[3]);
+            hi = make_float4(p[4], p[5], p[6], p[7]);
+        }
     }
-    return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(xp) + off));
 }
 
 TESSERA_FN float gdp_dot4(float acc, u32 h0, u32 h1, float4 xv) {
@@ -106,32 +120,41 @@ TESSERA_FN void gdp_decay_beta_run(
     for (u32 r = 0u; r < TILE_M; r++) acc[r] = 0.0f;
 
     u32 tid = threadIdx.x;
+#pragma unroll 1
     for (u32 i = tid << 3u; i < k; i += GDP_STEP_K) {
         uint4 h = gdp_ld_nc4(wr + i);
-#pragma unroll
+#pragma unroll 2
         for (u32 r = 0u; r < TILE_M; r++) {
             if (r < m_rem) {
                 u64 xoff = u64(r0 + r) * u64(k) + u64(i);
-                acc[r] = gdp_dot4(acc[r], h.x, h.y, gdp_load_x4(x, xoff, X_BF16));
-                acc[r] = gdp_dot4(acc[r], h.z, h.w, gdp_load_x4(x, xoff + 4ull, X_BF16));
+                float4 lo, hi;
+                gdp_inputs<X_BF16>(x, xoff, lo, hi);
+                acc[r] = gdp_dot4(acc[r], h.x, h.y, lo);
+                acc[r] = gdp_dot4(acc[r], h.z, h.w, hi);
             }
         }
     }
 
-    __shared__ float sm[GDP_WARPS][TILE_M];
-    u32 warp = tid >> 5u;
-    u32 lane = tid & 31u;
-#pragma unroll
-    for (u32 r = 0u; r < TILE_M; r++) {
-        float ws = gdp_warp_sum(acc[r]);
-        if (lane == 0u) sm[warp][r] = ws;
-    }
-    prim::block_sync();
-
-    if (tid >= m_rem) return;
     float dot = 0.0f;
+    if constexpr (GDP_WARPS == 1) {
 #pragma unroll
-    for (u32 w = 0u; w < GDP_WARPS; w++) dot += sm[w][tid];
+        for (u32 r = 0; r < TILE_M; r++) {
+            float v = __shfl_sync(0xffffffffu, gdp_warp_sum(acc[r]), 0);
+            if (tid == r) dot = v;
+        }
+        if (tid >= m_rem) return;
+    } else {
+        __shared__ float sm[GDP_WARPS][TILE_M];
+#pragma unroll
+        for (u32 r = 0; r < TILE_M; r++) {
+            float v = gdp_warp_sum(acc[r]);
+            if ((tid & 31u) == 0) sm[tid >> 5][r] = v;
+        }
+        prim::block_sync();
+        if (tid >= m_rem) return;
+#pragma unroll
+        for (u32 w = 0; w < GDP_WARPS; w++) dot += sm[w][tid];
+    }
 
     u64 row = u64(r0 + tid);
     if (is_decay) {
@@ -168,10 +191,10 @@ TESSERA_FN void gdp_decay_beta_run(
             rows, n_decay, n_beta, k, decay_lower, flags);                                   \
     }
 
-GDP_ENTRY(tessera_gdp_decay_beta_m1_bf16, 1u, true)
-GDP_ENTRY(tessera_gdp_decay_beta_m1_f32, 1u, false)
-GDP_ENTRY(tessera_gdp_decay_beta_m4_bf16, 4u, true)
-GDP_ENTRY(tessera_gdp_decay_beta_m4_f32, 4u, false)
+GDP_ENTRY(tessera_gdp_decay_beta_m1_bf16_v2, 1u, true)
+GDP_ENTRY(tessera_gdp_decay_beta_m1_f32_v2, 1u, false)
+GDP_ENTRY(tessera_gdp_decay_beta_m4_bf16_v2, 4u, true)
+GDP_ENTRY(tessera_gdp_decay_beta_m4_f32_v2, 4u, false)
 #undef GDP_ENTRY
 
 #endif

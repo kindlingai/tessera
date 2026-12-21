@@ -224,21 +224,10 @@ fn tune_wr(dev: &Device, w: u8, cs: u8) -> Device {
 #[test]
 fn wide_residual_parity() {
     let Some(s) = cuda_settings() else { return };
-    let mut rng = Noise(0x51A0_0777);
-    for (form, tol) in [(F32_FORM, (5e-5, 0.999999)), (BF16_FORM, (3e-2, 0.9998))] {
-        let dev = Device::guess(&s).pinned(Pins::all(form));
-        for case in [
-            (Mode::Read, 1usize, 128usize, CUDA_KS[0]),
-            (Mode::ReadNorm, 4, 3072, CUDA_KS[1]),
-            (Mode::Write, 4, 3072, CUDA_KS[2]),
-            (Mode::FusedSingle, 1, 3072, CUDA_KS[3]),
-            (Mode::FusedMulti, 4, 3072, CUDA_KS[3]),
-            (Mode::FusedMulti, 2, 5632, CUDA_KS[3]),
-            (Mode::FusedMulti, 2, 8192, CUDA_KS[3]),
-        ] {
-            run_case(&mut rng, &s, &dev, case, tol);
-        }
+    if tessera_run::sizer::platform(&s).backend != "cuda" {
+        return;
     }
+    parity(&s, CUDA_KS);
 }
 
 #[test]
@@ -291,30 +280,41 @@ fn rocm_wide_residual_plans() {
 
 #[test]
 fn rocm_wide_residual_parity() {
-    let Some(s) = gpu_runs(Backend::Rocm) else {
-        return;
-    };
-    let (mut rng, base) = (Noise(0x51A0_0777), Device::guess(&s));
+    if let Some(s) = gpu_runs(Backend::Rocm) {
+        parity(&s, ROCM_KS);
+    }
+}
+
+fn parity(s: &Settings, ks: [&str; 4]) {
+    let (mut rng, base) = (Noise(0x51A0_0777), Device::guess(s));
     if base.platform.limits.lanes != 32 {
         return;
     }
+    let tune = |d: &Device, w, slots| {
+        if ks == ROCM_KS {
+            tune_wr(d, w, slots)
+        } else {
+            let cache = format!("wide_residual:cache_slots={slots}");
+            let warps = format!("wide_residual:warps={w}");
+            tuned(d, &[&*warps, &cache, "wide_residual:vectors=2"])
+        }
+    };
     for (form, tol) in [(F32_FORM, (5e-5, 0.999999)), (BF16_FORM, (3e-2, 0.9998))] {
         let dev = base.clone().pinned(full_pins(form));
-        let alt = tune_wr(&dev, 8, 2);
-        for (mode, rows, dim, use_alt, want) in [
-            (Mode::Read, 1usize, 128usize, false, ROCM_KS[0]),
-            (Mode::ReadNorm, 4, 3072, false, ROCM_KS[1]),
-            (Mode::ReadNorm, 2, 5632, false, ROCM_KS[1]),
-            (Mode::Write, 4, 3072, false, ROCM_KS[2]),
-            (Mode::FusedSingle, 1, 3072, false, ROCM_KS[3]),
-            (Mode::FusedMulti, 132, 3072, false, ROCM_KS[3]),
-            (Mode::FusedMulti, 2, 5632, false, ROCM_KS[3]),
-            (Mode::FusedMulti, 2, 8192, false, ROCM_KS[3]),
-            (Mode::FusedFanOut, 4, 3072, false, ROCM_KS[3]),
-            (Mode::FusedMulti, 4, 3072, true, ROCM_KS[3]),
+        let alt = tune(&dev, 8, 2);
+        for (mode, rows, dim, d, want) in [
+            (Mode::Read, 1, 128, &alt, ks[0]),
+            (Mode::ReadNorm, 4, 3072, &dev, ks[1]),
+            (Mode::ReadNorm, 2, 5632, &dev, ks[1]),
+            (Mode::Write, 4, 3072, &alt, ks[2]),
+            (Mode::FusedSingle, 1, 3072, &dev, ks[3]),
+            (Mode::FusedMulti, 132, 3072, &dev, ks[3]),
+            (Mode::FusedMulti, 2, 5632, &dev, ks[3]),
+            (Mode::FusedMulti, 2, 8192, &dev, ks[3]),
+            (Mode::FusedFanOut, 4, 3072, &dev, ks[3]),
+            (Mode::FusedMulti, 4, 3072, &alt, ks[3]),
         ] {
-            let d = if use_alt { &alt } else { &dev };
-            run_case(&mut rng, &s, d, (mode, rows, dim, want), tol);
+            run_case(&mut rng, s, d, (mode, rows, dim, want), tol);
         }
     }
     let bf = base.pinned(full_pins(BF16_FORM));
@@ -331,10 +331,29 @@ fn rocm_wide_residual_parity() {
         Tensor::f32(vec![1, 2, dim], sv),
         Tensor::f32(vec![1, dim], vec![1.0 / 256.0; dim]),
     ];
-    let [(_, a), (_, b)] = [&bf, &tune_wr(&bf, 2, 1)].map(|d| eval_gpu(&g, d, &s, &wt, &ins));
+    let [(_, a), (_, b)] = [&bf, &tune(&bf, 2, 1)].map(|d| eval_gpu(&g, d, s, &wt, &ins));
     let f32v = |t: &Tensor| t.view().to_f32().unwrap();
     assert!((f32v(&a[0])[0] - 0.5254).abs() < 1e-2);
     for (x, y) in a.iter().zip(&b) {
         assert_eq!(max_abs_diff(&f32v(x), &f32v(y)), 0.0);
+    }
+}
+
+#[test]
+fn wide_residual_knobs() {
+    let mut knobs = tessera_lower::Knobs::default();
+    for bad in ["warps=0", "warps=17", "vectors=5", "cache_slots=0"] {
+        assert!(knobs.parse(&format!("wide_residual:{bad}")).is_err());
+    }
+    let dev = Device::default().on(Platform::preset("cuda", "sm_120").unwrap());
+    let g = wide_graph(2048, 3, 3072, Mode::Read);
+    let alt = tuned(&dev, &["wide_residual:warps=4", "wide_residual:vectors=3"]);
+    for (d, blocks, t) in [(&dev, 3, 256), (&alt, 2, 128)] {
+        let p = lower(&g, 0, &[], d).unwrap();
+        let read = p.steps.last().unwrap();
+        assert_eq!(read.kernel.name(), CUDA_KS[0]);
+        let load = read.kernel.load(2048 * 3072).unwrap();
+        assert_eq!((load.group, load.threads), (t, blocks * 2048 * t));
+        assert_eq!(load.trips, if blocks == 3 { 1.0 } else { 3.0 });
     }
 }

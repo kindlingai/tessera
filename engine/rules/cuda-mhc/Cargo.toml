@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 description = "CUDA 4-stream mHC kernels, registered as lowering rules"
 
+[features]
+cuda = ["tessera-run/cuda"]
+
 [dependencies]
 tessera-composites = { workspace = true }
 tessera-device = { workspace = true }

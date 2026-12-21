@@ -4,12 +4,16 @@ use crate::{form_bf16, kernel_file, plan_target};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored, writable};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Step, T, Term, Tree,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Step, T, Term, Tree,
     load_key,
 };
 
-const WARPS: usize = 4;
-const THREADS: usize = WARPS * 32;
+tessera_lower::knob_table! {
+    kernel "gdp_gates";
+    warps = 4, knob 1..=8;
+    threads, knob 32..=256, dynamic;
+}
+
 const MAX_SMALL_N: usize = 256;
 
 fn strip_broadcast(tree: &Tree, mut t: T, n: usize) -> Option<T> {
@@ -52,12 +56,12 @@ fn elem_bytes(bf16: bool) -> f64 {
     accepts = gdp_accepts,
     emits = form_bf16(form) == Some(flag(self.flags, 3)),
     emits_at = gdp_emits_at,
-    needs = PORT.module.needs(WARPS * self.tile_m() * 4, THREADS),
-    source = PORT.source(self.tune, self.entry()),
+    needs = Needs { bf16_tile: true, ..PORT.module.needs(self.smem(), self.threads) },
+    source = PORT.source((self.tune, Some(("GDP_THREADS", self.threads))), self.entry()),
     launches = gdp_launches,
-    shape = Shape::grid((self.n_decay + self.n_beta, self.rows.div_ceil(self.tile_m())), THREADS),
+    shape = Shape::grid((self.n_decay + self.n_beta, self.rows.div_ceil(self.tile_m())), self.threads),
     load = gdp_load,
-    load_key = load_key((self.rows, self.n_decay, self.n_beta, self.k, self.flags, self.tune)),
+    load_key = load_key((self.rows, self.n_decay, self.n_beta, self.k, self.flags, self.threads, self.tune)),
     pdl,
 )]
 struct GdpDecayBeta {
@@ -67,20 +71,28 @@ struct GdpDecayBeta {
     k: usize,
     decay_lower: f32,
     flags: u32,
+    threads: usize,
     tune: base::Tune,
 }
 
 impl GdpDecayBeta {
+    fn smem(self) -> usize {
+        if self.threads == 32 {
+            return 0;
+        }
+        self.threads / 32 * self.tile_m() * 4
+    }
+
     fn tile_m(self) -> usize {
         if self.rows == 1 { 1 } else { 4 }
     }
 
     fn entry(self) -> &'static str {
         match (self.rows == 1, flag(self.flags, 0)) {
-            (true, true) => "tessera_gdp_decay_beta_m1_bf16",
-            (true, false) => "tessera_gdp_decay_beta_m1_f32",
-            (false, true) => "tessera_gdp_decay_beta_m4_bf16",
-            (false, false) => "tessera_gdp_decay_beta_m4_f32",
+            (true, true) => "tessera_gdp_decay_beta_m1_bf16_v2",
+            (true, false) => "tessera_gdp_decay_beta_m1_f32_v2",
+            (false, true) => "tessera_gdp_decay_beta_m4_bf16_v2",
+            (false, false) => "tessera_gdp_decay_beta_m4_f32_v2",
         }
     }
 }
@@ -138,13 +150,13 @@ fn gdp_load(k: &GdpDecayBeta, _: usize) -> Option<Load> {
         (2 * k.n_beta * k.k) as f64,
     ];
     let active = k.rows as f64 / k.rows.div_ceil(tm) as f64;
-    let loads = 1.0 + 2.0 * active;
+    let loads = 1.0 + active * if flag(k.flags, 0) { 1.0 } else { 2.0 };
     let written = (k.rows * k.n_decay) as f64 * elem_bytes(flag(k.flags, 3))
         + (k.rows * k.n_beta) as f64 * elem_bytes(flag(k.flags, 4));
-    let trips = k.k.div_ceil(THREADS * 8) as f64;
+    let trips = k.k.div_ceil(k.threads * 8) as f64;
     Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
+        threads: groups * k.threads,
+        group: k.threads,
         trips,
         trip: Ops {
             float: 8.0 * active,
@@ -157,7 +169,7 @@ fn gdp_load(k: &GdpDecayBeta, _: usize) -> Option<Load> {
         reads,
         written,
         flight: 512.0,
-        group_bytes: (WARPS * tm * 4) as f64,
+        group_bytes: k.smem() as f64,
     })
 }
 
@@ -425,11 +437,15 @@ fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Dra
     let y_dec_bf16 = form_bf16(writable(tree.node(at).form))?;
     let dm = match_decay(tree, at)?;
     let bm = find_sibling_beta(tree, at, &dm)?;
-    let _ = (
-        u32::try_from(dm.rows).ok()?,
-        u32::try_from(dm.n_decay + bm.n_beta).ok()?,
-        u32::try_from(dm.k.checked_add(THREADS * 8 - 1)?).ok()?,
-    );
+    let target = plan_target(tree, dm.rows);
+    let cfg = Tune::at(&tree.knobs, target);
+    let threads = cfg.threads(|| cfg.warps() * 32);
+    if !threads.is_multiple_of(32) {
+        return None;
+    }
+    u32::try_from(dm.k.checked_add(threads * 8 - 1)?).ok()?;
+    dm.k.checked_mul(dm.n_decay + bm.n_beta)?
+        .checked_mul(dm.rows)?;
     let mut flags = dm.clamp_flags;
     for (bit, on) in [
         (0, dm.x_bf16),
@@ -448,7 +464,11 @@ fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Dra
             flags |= 1u32 << bit;
         }
     }
-    let tune = port.tune(&tree.knobs, &plan_target(tree, dm.rows));
+    let tune = port.tune(&tree.knobs, &target);
+    // Reserve 64 registers per lane from the 64K register file.
+    if threads * tune.min_blocks() > 1024 {
+        return None;
+    }
     let kernel = GdpDecayBeta {
         rows: dm.rows,
         n_decay: dm.n_decay,
@@ -456,6 +476,7 @@ fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Dra
         k: dm.k,
         decay_lower: dm.decay_lower.unwrap_or(0.0),
         flags,
+        threads,
         tune,
     };
     let reads = [dm.x, dm.w_decay, dm.dt_bias, dm.a_log, bm.w_beta].map(Read::Node);
@@ -469,7 +490,6 @@ kernel_file! {
     rule = "cuda_gdp_decay_beta",
     check = check,
     concrete {
-        warps: GDP_WARPS = 4;
         min_blocks: GDP_MIN_BLOCKS = 4, knob 1..=8;
     }
 }

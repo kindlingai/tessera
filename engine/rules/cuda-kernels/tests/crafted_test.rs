@@ -709,3 +709,39 @@ fn rocm_top_k_parity() {
         }
     }
 }
+#[test]
+fn cuda_argmax_parity() {
+    let mut knobs = tessera_lower::Knobs::default();
+    for bad in ["warps=0", "warps=33", "target_ctas=0", "target_ctas=4097"] {
+        assert!(knobs.parse(&format!("cuda_argmax:{bad}")).is_err());
+    }
+    let g = scaled_top_k(128, 262144, 1);
+    let live = cuda().filter(|s| tessera_run::sizer::platform(s).backend == "cuda");
+    for (bf, scan) in [(true, "cuda_argmax_bf16_v1"), (false, "cuda_argmax_f32_v1")] {
+        let host = device(&Settings::default(), bf, Compute::Exact).on(gb10_host());
+        for r in [1, 4, 8, 64, 96, 128] {
+            let p = low_top(&g, r, 262144, &host);
+            topk_step(&p, scan);
+            topk_step(&p, "cuda_argmax_merge_v1");
+        }
+        let Some(s) = &live else { continue };
+        let dev = device(s, bf, Compute::Exact);
+        for w in [262144usize, 8195] {
+            let mut x = vec![f32::NEG_INFINITY; 5 * w];
+            x[1] = f32::NAN;
+            x[w + 3] = -0.0;
+            x[2 * w - 1] = 0.0;
+            x[2 * w..3 * w].fill(f32::NAN);
+            x[3 * w + 1025] = f32::INFINITY;
+            x[4 * w - 2] = f32::INFINITY;
+            x[5 * w - 1] = -1.0;
+            let inputs = [Tensor::f32(vec![5, w], x)];
+            for d in [&dev, &tuned(&dev, &["cuda_argmax:target_ctas=1"])] {
+                let plan = low_top(&g, 5, w as u64, d);
+                topk_step(&plan, scan);
+                let got = exec(plan, &[], &inputs, s);
+                assert_eq!(got[0].indices().unwrap(), [w, 3, w, 1025, w - 1]);
+            }
+        }
+    }
+}
