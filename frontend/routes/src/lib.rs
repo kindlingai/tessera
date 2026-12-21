@@ -1,11 +1,16 @@
 //! OpenAI-shaped HTTP routes over the `tasks::api` traits.
 
-tessera_automod::dir!("src", private, skip = ["fixtures", "mocks", "responses"]);
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = ["fixtures", "mocks", "recall", "responses"]
+);
 use tessera_http as http;
 #[cfg(test)]
 mod fixtures;
 #[cfg(any(test, feature = "testing"))]
 pub mod mocks;
+pub mod recall;
 pub mod responses;
 
 use http::{Body, Request, Response};
@@ -496,13 +501,13 @@ fn embeddings(slot: &Slot, body: &[u8]) -> Response {
             .ok_or_else(|| refuse(404, "the model does not embed text", None))?;
         let (inputs, options, as_base64) = wire::parse_embeddings(m, body)?;
         let got = embed.embed_inputs(&inputs, options).map_err(|err| {
-            let msg = err.to_string();
-            let param = if msg.contains("dimensions") {
-                "dimensions"
+            if let Some(why) = err.downcast_ref::<tessera_tasks::api::Refused>() {
+                bad(why.0.clone(), why.1)
+            } else if let Some(oom) = err.downcast_ref::<tessera_tasks::api::OverBudget>() {
+                refuse(503, oom.0.clone(), None)
             } else {
-                "input"
-            };
-            bad(msg, param)
+                refuse(500, err.to_string(), None)
+            }
         })?;
         let mut data = Vec::with_capacity(got.vectors.len());
         for (index, v) in got.vectors.into_iter().enumerate() {
