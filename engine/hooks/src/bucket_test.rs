@@ -1,7 +1,7 @@
 use super::{Error, context_bucket, copy_pad_rows, row_bucket};
 use std::ops::Range;
 use tessera_codegen::Precision;
-use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, U32_FORM};
 use tessera_lower::{Plan, Platform, Slot};
 use tessera_run::{Base, Error as RunError, Run};
 
@@ -28,10 +28,8 @@ fn buckets_round_up() {
 }
 
 fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
-    use tessera_graph::{
-        Act, DType, Dim, DimName, Entry, EntryKind, Graph, MoeShard, Node, NodeId, Numerics, Op,
-        Output, Parts, PathSeg, Port, Role, Row, Stage, TensorType, Weight, shard_with,
-    };
+    use tessera_graph::{Act, DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output, Parts, PathSeg, Port, Role, Row, Stage, TensorType, Weight};
+    use tessera_graph_passes::{MoeShard, shard_with};
     let act = TensorType::new([DimName::Rows, DimName::Hidden], DType::F32);
     let wt = TensorType::new([DimName::Hidden, DimName::Hidden], DType::F32);
     let mut g = Graph::new(vec![
@@ -91,7 +89,8 @@ fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
 
 #[test]
 fn own_unshard_opt_in() {
-    use tessera_graph::{Op, PathSeg, Placement, Row, Stage, own_rows_attn, own_rows_attn_with};
+    use tessera_graph::{Op, PathSeg, Placement, Row, Stage};
+    use tessera_graph_passes::{own_rows_attn, own_rows_attn_with};
     let mut knobs = tessera_lower::Knobs::default();
     assert_eq!(super::own_unshard_elems(&knobs), 0);
     knobs.parse("shard:own_unshard_elems=1048576").unwrap();
@@ -186,7 +185,7 @@ fn copy_pad_bf16() {
         dims: 2,
         shape: [6, 8, 0, 0],
     };
-    for (form, elem) in [(BF16_FORM, 2usize), (F32_FORM, 4usize)] {
+    for (form, elem) in [(BF16_FORM, 2usize), (F32_FORM, 4usize), (U32_FORM, 4usize)] {
         let row_bytes = 8 * elem;
         let src: Vec<u8> = (0..2 * row_bytes)
             .map(|i| (i as u8).wrapping_add(1))
