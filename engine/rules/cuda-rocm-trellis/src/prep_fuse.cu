@@ -92,7 +92,14 @@ static __device__ __forceinline__ void pf_rot(float t[4], const float vn[4], con
     if (!valid) { t[0] = t[1] = t[2] = t[3] = 0.0f; return; }
     float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     if (turned) trellis::load4(suh + col, sc);
-    for (u32 i = 0u; i < 4u; i++) t[i] = vn[i] * sc[i];
+    for (u32 i = 0u; i < 4u; i++) {
+#if defined(DTR_RMS_COUNT)
+        // Round before the first Hadamard addition, as in generic prep.
+        t[i] = __fmul_rn(vn[i], sc[i]);
+#else
+        t[i] = vn[i] * sc[i];
+#endif
+    }
     if (turned) trellis::wht128(t, trellis::INV_SQRT128);
 }
 
@@ -153,7 +160,7 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
     }
     __shared__ alignas(16) u32 sm[4][DTR_TILE];
     u32 rt = blockIdx.y >> 3u, ti = blockIdx.y & 7u, buf = 0u;
-    u64 slot_stride = ((u64(m) + 63u) >> 6u) * nblk * DTR_STRIDE;
+    u64 slot_stride = u64((m + 63u) >> 6u) * nblk * DTR_STRIDE;
     constexpr u32 NV4 = DTR_TILE >> 2u;
     u32 c_start = do_norm ? 0u : blockIdx.x, c_end = do_norm ? nblk : (blockIdx.x + 1u);
     bool rev = do_norm && !center;

@@ -149,9 +149,9 @@ fn rms_launch_knobs() {
     for spec in [
         "prep_rms=2",
         "prep_rms_min_blocks=0",
-        "prep_rms_min_blocks=17",
+        "prep_rms_min_blocks=7",
         "prep_rms_unroll=0",
-        "prep_rms_unroll=5",
+        "prep_rms_unroll=9",
         "m1f_db=2",
     ] {
         assert!(
@@ -160,16 +160,13 @@ fn rms_launch_knobs() {
                 .is_err()
         );
     }
-    Knobs::default()
-        .parse("trellis_turned:prep_rms_min_blocks=16")
-        .unwrap();
     let gpu = sm120("cuda sm_120", 170, 1502e9);
     let g = rms_turned();
     let mut dev = pinned(&gpu, Compute::Bf16, "trellis_k6_mul1_f16");
     for spec in [
         "prep_min_blocks=2",
-        "prep_rms_min_blocks=3,chip=sm_120",
-        "prep_rms_unroll=4,rows=2048..2048",
+        "prep_rms_min_blocks=6,chip=sm_120",
+        "prep_rms_unroll=8,rows=2048..2048",
     ] {
         dev.knobs.parse(&format!("trellis_turned:{spec}")).unwrap();
     }
@@ -181,7 +178,7 @@ fn rms_launch_knobs() {
     dev.knobs.parse("trellis_turned:prep_rms=1").unwrap();
     let entry = "dtr_prep_rms_f16";
     let plan = low(&g, 2048, &dev);
-    for key in ["DTR_PREP_BLK 3", "DTR_RMS_COUNT 1", "DTR_RMS_UNROLL 4"] {
+    for key in ["DTR_PREP_BLK 6", "DTR_RMS_COUNT 1", "DTR_RMS_UNROLL 8"] {
         assert!(has_def(&plan, entry, &format!("#define {key}\n")));
     }
     assert!(has_def(
@@ -202,4 +199,63 @@ fn rms_launch_knobs() {
         "#define DTR_RMS_COUNT 2\n"
     ));
     assert_entries("centered", &plan(1), &["dtr_prep_fused_f16"]);
+}
+
+#[test]
+fn rms_prep_exact() {
+    use tessera_lower::Compute;
+    use tessera_rule_cases::testing::trellis::{entry_of, live_fp16_cuda, low, pinned, set_knobs};
+    use tessera_run::open;
+    use tessera_testkit::Noise;
+
+    let Some((settings, gpu)) = live_fp16_cuda() else {
+        return;
+    };
+    let single = pinned(&gpu, Compute::Bf16, "trellis_k6_mul1_f16");
+    let pins = Pins::all(named("trellis_k4_rot").unwrap()).pin("nw", BF16_FORM);
+    let pair = single.clone().with_compute(Compute::Exact).pinned(pins);
+    for (g, dev, name, entry) in [
+        (rms_turned(), single, "trellis_prep_rms", "dtr_prep_rms_f16"),
+        (
+            fuse_test_graph(0, 512, 512),
+            pair,
+            "trellis_prep_rms2",
+            "dtr_prep_rms2_f16",
+        ),
+    ] {
+        let run = |knob, want| {
+            let mut dev = dev.clone();
+            set_knobs(
+                &mut dev,
+                "trellis_turned",
+                ["prep_norm_min_rows=1", "prep_norm_min_elems=1", knob],
+            );
+            // Use 64 rows to avoid unwritten tile padding.
+            let plan = low(&g, 64, &dev);
+            let i = plan
+                .steps
+                .iter()
+                .position(|s| s.kernel.name() == name)
+                .unwrap();
+            let step = &plan.steps[i];
+            assert_eq!(entry_of(step), want);
+            let (reads, out) = (step.reads.clone(), step.write);
+            let mut runner = open(plan, &settings).unwrap();
+            let mut rng = Noise(0xF05E_2B8B);
+            for slot in reads {
+                let input = rng.tensor(vec![slot.len]);
+                runner.write(slot, input.view()).unwrap();
+            }
+            runner.submit(i..i + 1).unwrap();
+            runner.read(out).unwrap()
+        };
+        let base = run("prep_rms=0", "dtr_prep_fused_f16");
+        let rms = run("prep_rms=1", entry);
+        // Compare packed f16 pairs before the matmul.
+        assert!(base.bytes().iter().any(|&b| b != 0));
+        assert!(
+            base.bytes() == rms.bytes(),
+            "{entry} differs from generic prep"
+        );
+    }
 }

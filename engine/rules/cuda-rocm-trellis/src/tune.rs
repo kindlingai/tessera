@@ -76,8 +76,8 @@ dtr_knobs! {
     m1f_db = 0, knob 0..=1;
     prep_min_blocks, knob 1..=16, unset;
     prep_rms = 0, knob 0..=1;
-    prep_rms_min_blocks, knob 1..=16, unset;
-    prep_rms_unroll = 2, knob 1..=4;
+    prep_rms_min_blocks, knob 1..=6, unset;
+    prep_rms_unroll = 2, knob 1..=8;
     prep_stream_mb = 0, knob 0..=256;
     out_stream_mb = 8, knob 0..=256;
     w_keep_l2 = 0, knob 0..=2;
