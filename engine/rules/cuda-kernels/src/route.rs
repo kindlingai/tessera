@@ -512,6 +512,7 @@ fn propose_noaux_group(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.node(scores).term == Term::Stage(Stage::Act(Act::Sigmoid))
         && let [logits] = tree.node(scores).args.as_slice()
         && let Some(logits_bf16) = form_is_bf16(tree.node(*logits).form.name())
+        && (!logits_bf16 || !matches!(tree.node(*logits).term, Term::Stage(_)))
         && tree.elements(*logits) == rows * width
         && tree.node(*logits).shape.last() == Some(&width)
     {

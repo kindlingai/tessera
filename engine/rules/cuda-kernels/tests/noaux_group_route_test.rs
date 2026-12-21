@@ -53,7 +53,7 @@ fn ref_noaux(x: &[f32], bias: Option<&[f32]>, [w, g, kg, k]: [usize; 4], sig: bo
         let kp: Vec<f32> = pick_k(&gsc, kg).into_iter().map(|o| rd(h(KEPT), -rd(h(KEPT_TAKE), at(&gsc, o)))).collect(); let fl = rd(h(FLOOR), at(&kp, pick_k(&kp, 1)[0]));
         let drop: Vec<f32> = gsc.iter().map(|&s| rd(h(DROP), cl((s + fl) * 1.267_650_6e30) * 1e30)).collect(); let pk = pick_k(&(0..w).map(|i| rd(h(MASK_ADD), bv[i] + drop[i / gs])).collect::<Vec<_>>(), k);
         let vals: Vec<f32> = pk.iter().map(|&o| rd(h(TAKE), at(&sc, o))).collect(); let sum: f32 = if h(PAIRWISE) && k % 4 == 0 && k <= 32 { let mut l = [0.0f32; 32]; for (i, c) in vals.as_chunks::<4>().0.iter().enumerate() { l[i] = (c[0] + c[1]) + (c[2] + c[3]); } for m in [16usize, 8, 4, 2, 1] { l = std::array::from_fn(|i| l[i] + l[i ^ m]); } l[0] } else { vals.iter().sum() };
-        gi.extend(pk.iter().map(|o| o.unwrap_or(w))); gg.extend(vals.iter().map(|&v| rd(h(OUT), rd(h(UNIT), v / sum) * 2.5))); } (gi, gg) }
+        let norm = |v: f32| if sum == 0.0 { 0.0 } else { v / sum }; gi.extend(pk.iter().map(|o| o.unwrap_or(w))); gg.extend(vals.iter().map(|&v| rd(h(OUT), rd(h(UNIT), norm(v)) * 2.5))); } (gi, gg) }
 /// Crafted 8-row matrix: random, ties, poisoned, underflow, all-invalid.
 #[rustfmt::skip]
 fn crafted_rows(w: usize, g: usize, kg: usize, rng: &mut Noise) -> Vec<f32> {
@@ -100,4 +100,10 @@ fn noaux_route_device_parity() {
                 let ws: Vec<Tensor> = b.into_iter().map(|v| typed(vec![w], bias_dt, v.to_vec())).collect(); let got = exec(plan, &ws, &[Tensor::f32(vec![8, w], x.clone())], &settings); let tag = format!("{name} w={w} g={g} mis={mis} sig={sig} b={}", b.is_some());
                 let (wi, wg) = ref_noaux(&x, b, [w, g, kg, k], sig, forms); assert_eq!(got[0].indices().unwrap(), wi, "{tag} ids"); assert_close(&to_f32(&got[1]), &wg, if forms.has(OUT) { 2e-2 } else if sig { 1e-5 } else { 1e-6 }, &tag); } } }
         let gr = noaux(512, 8, 4, 8, true, false, false); let plan = lower(&gr, 0, &[(D::Rows, 8)], &dev).unwrap(); let got = exec(plan, &[], &[Tensor::f32(vec![8, 512], vec![0.0; 8 * 512])], &settings); let ids = got[0].indices().unwrap();
-        for row in 0..8 { assert_eq!(&ids[row * 8..(row + 1) * 8], &[0, 1, 2, 3, 4, 5, 6, 7], "{name} ties"); } } }
+        for row in 0..8 { assert_eq!(&ids[row * 8..(row + 1) * 8], &[0, 1, 2, 3, 4, 5, 6, 7], "{name} ties"); }
+        let (gr, b88, x88) = (noaux(512, 8, 4, 8, true, true, false), (0..512).map(|_| (rng.draw() - 0.5) * 0.4).collect::<Vec<_>>(), (0..88 * 512).map(|_| (rng.draw() - 0.5) * 16.0).collect::<Vec<_>>());
+        let (pf, pb) = (lower(&gr, 0, &[(D::Rows, 88)], &dev).unwrap(), lower(&gr, 0, &[(D::Rows, 88)], &dev.clone().without("cuda_noaux_group_route")).unwrap());
+        let (ws, xt) = (vec![typed(vec![512], bias_dt, b88)], Tensor::f32(vec![88, 512], x88));
+        let (gf, gb) = (exec(pf, &ws, from_ref(&xt), &settings), exec(pb, &ws, from_ref(&xt), &settings));
+        assert_eq!(gf[0].indices().unwrap(), gb[0].indices().unwrap(), "{name} r88 ids");
+        assert!(to_f32(&gf[1]).iter().zip(to_f32(&gb[1])).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} r88 gates"); } }
