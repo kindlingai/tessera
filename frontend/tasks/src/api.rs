@@ -862,7 +862,7 @@ impl Model {
             "nemotron_asr_stream" => "nemotron-3.5-asr-0.6b",
             other => other,
         };
-        (id != self.info.name).then_some(id)
+        (!id.is_empty() && id != self.info.name).then_some(id)
     }
 
     /// TTS companion model id for a live model.
@@ -871,7 +871,7 @@ impl Model {
             return None;
         }
         let id = self.speech.as_deref()?.info().model;
-        (id != self.info.name).then_some(id)
+        (!id.is_empty() && id != self.info.name).then_some(id)
     }
 
     /// Whether `id` names this model or its LLM companion.

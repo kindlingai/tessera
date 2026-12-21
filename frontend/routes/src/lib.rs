@@ -18,6 +18,7 @@ pub use images::base64;
 use responses::{MemoryStore, ResponseStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -54,21 +55,30 @@ struct Named {
 impl Models {
     /// The slot named by query or body, else the first.
     fn pick(&self, request: &Request) -> &Slot {
-        let first = &self.named[0].1;
         if self.named.len() == 1 {
-            return first;
+            return &self.named[0].1;
         }
-        let asked = request.query_param("model").or_else(|| {
-            serde_json::from_slice::<Named>(&request.body)
-                .ok()
-                .and_then(|n| n.model)
-        });
+        let non_empty = |v: Vec<String>| v.into_iter().find(|s| !s.is_empty());
+        let asked = non_empty(request.query_params("model"))
+            .or_else(|| {
+                serde_json::from_slice::<Named>(&request.body)
+                    .ok()?
+                    .model
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| non_empty(audio::multipart_models(request)));
         let found = asked.and_then(|m| {
-            self.named
+            let exact = self
+                .named
                 .iter()
-                .find(|(name, slot)| *name == m || slot.get().is_some_and(|s| s.has_model(&m)))
+                .find(|(n, s)| *n == m || s.get().is_some_and(|x| x.info.name == m));
+            exact.or_else(|| {
+                self.named
+                    .iter()
+                    .find(|(_, s)| s.get().is_some_and(|x| x.has_model(&m)))
+            })
         });
-        found.map_or(first, |(_, slot)| slot)
+        found.map_or(&self.named[0].1, |(_, slot)| slot)
     }
 
     /// Answers one request. Health lists `open`'s load steps.
@@ -295,16 +305,14 @@ pub fn step(event: &Event) -> Value {
 }
 
 fn card_base(id: &str, m: &Model) -> Value {
-    json!({
-        "id": id,
-        "object": "model",
-        "created": m.created,
-        "owned_by": "tessera",
-        "root": m.info.name,
-    })
+    json!({"id": id, "object": "model", "created": m.created, "owned_by": "tessera", "root": m.info.name})
 }
 
 fn fill_llm(out: &mut Value, m: &Model, g: &dyn tessera_tasks::api::Generator) {
+    if m.info.context > 0 {
+        (out["max_model_len"], out["context_length"]) =
+            (m.info.context.into(), m.info.context.into());
+    }
     let response = m.chat.as_ref().and_then(|c| c.response());
     out["chat"] = m.chat.as_deref().is_some_and(|c| c.has_template()).into();
     out["tools"] = response.is_some_and(|p| p.supports_tools()).into();
@@ -326,35 +334,30 @@ fn fill_llm(out: &mut Value, m: &Model, g: &dyn tessera_tasks::api::Generator) {
         out["kv_cache_tokens"] = kv.into();
     }
     if let Some(vm) = g.vision_model() {
-        out["vision"] = true.into();
-        out["vision_model"] = vm.into();
+        (out["vision"], out["vision_model"]) = (true.into(), vm.into());
     }
     if let Some(am) = g.audio_model() {
-        out["audio"] = true.into();
-        out["audio_model"] = am.into();
+        (out["audio"], out["audio_model"]) = (true.into(), am.into());
     }
 }
 
 fn fill_speech(out: &mut Value, s: &dyn tessera_tasks::api::Speech) {
-    let info = s.info();
-    out["speech"] = true.into();
-    out["speech_model"] = info.model.into();
-    out["sample_rate"] = info.sample_rate.into();
-    out["codebooks"] = info.codebooks.into();
+    let i = s.info();
+    (out["speech"], out["speech_model"]) = (true.into(), i.model.into());
+    (out["sample_rate"], out["codebooks"]) = (i.sample_rate.into(), i.codebooks.into());
 }
 
 fn fill_asr(out: &mut Value, a: &dyn tessera_tasks::api::StreamAsr, conversation: bool) {
-    let info = a.info();
-    out["realtime"] = true.into();
-    out["transcribe"] = true.into();
+    let i = a.info();
+    (out["realtime"], out["transcribe"]) = (true.into(), true.into());
     if conversation {
         out["conversation"] = true.into();
     }
-    out["stream_asr_model"] = info.model.into();
-    out["stream_asr_sample_rate"] = info.sample_rate.into();
-    out["stream_asr_frame_ms"] = info.frame_ms.into();
-    out["stream_asr_default_lookahead"] = info.default_lookahead.into();
-    out["stream_asr_lookaheads"] = info.supported_lookaheads.into();
+    out["stream_asr_model"] = i.model.into();
+    out["stream_asr_sample_rate"] = i.sample_rate.into();
+    out["stream_asr_frame_ms"] = i.frame_ms.into();
+    out["stream_asr_default_lookahead"] = i.default_lookahead.into();
+    out["stream_asr_lookaheads"] = i.supported_lookaheads.into();
     if a.open_vad().is_some() {
         out["vad"] = "silero_vad".into();
     }
@@ -363,24 +366,21 @@ fn fill_asr(out: &mut Value, a: &dyn tessera_tasks::api::StreamAsr, conversation
 /// One loaded model's OpenAI card, with its seat's numbers.
 fn card(m: &Model, turns: Option<&Turns>) -> Value {
     let mut out = card_base(&m.info.name, m);
-    let has_context = m.generator.is_some()
-        || m.embed.is_some()
-        || m.decide.is_some()
-        || m.speech.is_some()
-        || m.stream_asr.is_some();
-    if has_context && m.info.context > 0 {
-        out["max_model_len"] = m.info.context.into();
-        out["context_length"] = m.info.context.into();
+    let has_ctx =
+        m.embed.is_some() || m.decide.is_some() || m.speech.is_some() || m.stream_asr.is_some();
+    if has_ctx && m.info.context > 0 {
+        (out["max_model_len"], out["context_length"]) =
+            (m.info.context.into(), m.info.context.into());
     }
     if let Some(g) = m.generator.as_deref() {
         fill_llm(&mut out, m, g);
     }
     if let Some(e) = m.embed.as_deref() {
         out["embed"] = true.into();
-        if let Some(info) = e.info() {
-            out["embedding_dimensions"] = info.dimensions.into();
-            out["max_input_tokens"] = info.max_tokens.into();
-            if info.vision {
+        if let Some(i) = e.info() {
+            (out["embedding_dimensions"], out["max_input_tokens"]) =
+                (i.dimensions.into(), i.max_tokens.into());
+            if i.vision {
                 out["vision"] = true.into();
             }
         }
@@ -399,14 +399,11 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
     }
     if let Some(d) = m.detect.as_deref() {
         let info = d.info();
-        out["detect"] = true.into();
-        out["image_size"] = info.image_size.into();
-        out["detect_task"] = info.task.into();
-        out["classes"] = info.classes.into();
+        (out["detect"], out["image_size"]) = (true.into(), info.image_size.into());
+        (out["detect_task"], out["classes"]) = (info.task.into(), info.classes.into());
     }
     if let Some(img) = m.image.as_deref() {
-        out["image"] = true.into();
-        out["image_sizes"] = json!(img.sizes());
+        (out["image"], out["image_sizes"]) = (true.into(), json!(img.sizes()));
     }
     if m.video.is_some() {
         out["video"] = true.into();
@@ -415,36 +412,31 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         out["decide"] = true.into();
     }
     if let Some(seat) = turns.and_then(|t| t.status(&m.info.name)) {
-        out["resident"] = seat.resident.into();
-        out["bytes"] = seat.bytes.into();
-        out["load_seconds"] = seat.seconds.into();
-        out["loads"] = seat.loads.into();
+        (out["resident"], out["bytes"]) = (seat.resident.into(), seat.bytes.into());
+        (out["load_seconds"], out["loads"]) = (seat.seconds.into(), seat.loads.into());
     }
     out
 }
 
-fn all_cards(m: &Model, turns: Option<&Turns>) -> Vec<Value> {
-    let mut out = vec![card(m, turns)];
-    if let (Some(id), Some(g)) = (m.llm_companion(), m.generator.as_deref()) {
-        let mut c = card_base(&id, m);
-        if m.info.context > 0 {
-            c["max_model_len"] = m.info.context.into();
-            c["context_length"] = m.info.context.into();
-        }
-        fill_llm(&mut c, m, g);
-        out.push(c);
-    }
-    if let (Some(id), Some(a)) = (m.stt_companion(), m.stream_asr.as_deref()) {
-        let mut c = card_base(id, m);
-        fill_asr(&mut c, a, false);
-        out.push(c);
-    }
-    if let (Some(id), Some(s)) = (m.tts_companion(), m.speech.as_deref()) {
-        let mut c = card_base(id, m);
-        fill_speech(&mut c, s);
-        out.push(c);
-    }
-    out
+type Fill = fn(&Model, &mut Value);
+fn companions(m: &Model) -> [(Option<String>, Fill); 3] {
+    [
+        (m.llm_companion(), |m, c| {
+            if let Some(g) = m.generator.as_deref() {
+                fill_llm(c, m, g);
+            }
+        }),
+        (m.stt_companion().map(str::to_string), |m, c| {
+            if let Some(a) = m.stream_asr.as_deref() {
+                fill_asr(c, a, false);
+            }
+        }),
+        (m.tts_companion().map(str::to_string), |m, c| {
+            if let Some(s) = m.speech.as_deref() {
+                fill_speech(c, s);
+            }
+        }),
+    ]
 }
 
 /// Decodes `%XX` escapes in a URL path segment.
@@ -452,14 +444,25 @@ pub(crate) use http::decode_pct as decode_id;
 
 /// A card for each loaded model, with its seat's numbers.
 fn cards<'a>(slots: impl Iterator<Item = &'a Slot>, turns: Option<&Turns>) -> Response {
-    let data: Vec<Value> = slots
-        .filter_map(|slot| slot.get())
-        .flat_map(|m| all_cards(m, turns))
-        .collect();
-    match data.is_empty() {
-        true => refuse(503, "the model is loading", None).into(),
-        false => Response::json(200, &json!({"object": "list", "data": data})),
+    let loaded: Vec<&Model> = slots.filter_map(|slot| slot.get()).collect();
+    if loaded.is_empty() {
+        return refuse(503, "the model is loading", None).into();
     }
+    let mut seen: HashSet<String> = loaded.iter().map(|m| m.info.name.clone()).collect();
+    let mut data = Vec::with_capacity(loaded.len());
+    for m in loaded {
+        data.push(card(m, turns));
+        for (cid, fill) in companions(m) {
+            if let Some(id) = cid
+                && seen.insert(id.clone())
+            {
+                let mut c = card_base(&id, m);
+                fill(m, &mut c);
+                data.push(c);
+            }
+        }
+    }
+    Response::json(200, &json!({"object": "list", "data": data}))
 }
 
 /// One model card by id, or 404 when absent.
@@ -477,17 +480,25 @@ fn model_card<'a>(
         return refuse(404, "no such route", None).into();
     }
     let found = loaded
-        .into_iter()
-        .flat_map(|m| all_cards(m, turns))
-        .find(|c| c["id"] == id);
+        .iter()
+        .find(|m| m.info.name == id)
+        .map(|m| card(m, turns))
+        .or_else(|| {
+            loaded.iter().find_map(|m| {
+                let (_, fill) = companions(m)
+                    .into_iter()
+                    .find(|(c, _)| c.as_deref() == Some(id.as_str()))?;
+                let mut c = card_base(&id, m);
+                fill(m, &mut c);
+                Some(c)
+            })
+        });
     match found {
         Some(found) => Response::json(200, &found),
-        None => refuse(
-            404,
-            format!("The model `{id}` does not exist."),
-            Some("model"),
-        )
-        .into(),
+        None => {
+            let msg = format!("The model `{id}` does not exist.");
+            refuse(404, msg, Some("model")).into()
+        }
     }
 }
 
