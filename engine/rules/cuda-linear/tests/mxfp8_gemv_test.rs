@@ -206,8 +206,7 @@ fn cuda_mxint8_parity() {
     let Some(set) = cuda_settings() else { return };
     let (form, mut rng) = (named("mxint8").expect("mxint8 form"), Noise(0x1A78_0001));
     let dev = Device::guess(&set).pinned(Pins::all(form));
-    let mut tx = dev.clone();
-    tx.knobs.parse("fast_mm_mxfp8:mxint8_bf16_x=0").unwrap();
+    let tx = with_knobs(dev.clone(), "fast_mm_mxfp8", &["mxint8_bf16_x=0"]);
     for (k, n) in [(2048u64, 4096u64), (8192, 256), (4096, 2048), (288, 144)] {
         let g = linear(&[Dim::bounded(Rows, 1024)], k, n);
         let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.5).collect();

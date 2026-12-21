@@ -13,8 +13,9 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_rule_cases::testing::logits;
 use tessera_testkit::Noise;
-use tessera_trace::{EntryKind, Linear, Model, Port, Role, Vector};
+use tessera_trace::{EntryKind, Linear, Model, Role, Vector};
 
 /// `hn = norm(hyper + y * inj) * (1 + gain)`, then `hn @ w`.
 fn hc_graph(hc: u64, hidden: u64, n: u64) -> Graph {
@@ -24,10 +25,7 @@ fn hc_graph(hc: u64, hidden: u64, n: u64) -> Graph {
     let field = |f: &str| [PathSeg::Field(f.into())];
     let gain = Vector::of(m.weight(&field("gain"), ty(vec![(hc * hidden).into()])));
     let w = Linear::of(m.weight(&field("w"), ty(vec![n.into(), (hc * hidden).into()])));
-    let port = |s| Port {
-        role: Role::Logits,
-        ty: ty(s),
-    };
+    let port = |s| logits(ty(s));
     let ports = [
         port(vec![r(), hc.into(), hidden.into()]),
         port(vec![r(), hidden.into()]),

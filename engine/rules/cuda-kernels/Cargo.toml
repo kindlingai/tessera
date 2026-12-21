@@ -14,13 +14,13 @@ tessera-device = { workspace = true }
 tessera-fused = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-attention = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
-tessera-linear = { workspace = true }
 tessera-rocm-kernels = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }

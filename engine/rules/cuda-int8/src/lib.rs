@@ -1,5 +1,6 @@
-//! CUDA int8 and fp8 group matmuls, and grouped MXFP4 MoE.
+//! CUDA int8 and fp8 group matmuls, batched matmul, and grouped MXFP4 MoE.
 
+mod batched;
 mod fp8_g128;
 mod grouped_mx4;
 mod grouped_mx4_prep;

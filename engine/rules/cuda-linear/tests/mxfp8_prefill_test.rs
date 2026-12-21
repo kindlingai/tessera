@@ -10,9 +10,9 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
-use tessera_rule_cases::testing::{cuda::*, names};
+use tessera_rule_cases::testing::{bits, cuda::*, logits, names};
 use tessera_testkit::Noise;
-use tessera_trace::{EntryKind, Linear, Model, Port, Role};
+use tessera_trace::{EntryKind, Linear, Model, Role};
 
 const K128: &str = "cuda_mm_mxfp8_128";
 const K256: &str = "cuda_mm_mxfp8_256x128";
@@ -28,16 +28,12 @@ fn pins_mx8(act: &'static dyn Stored, out: &'static dyn Stored) -> Pins {
     (pins.activations, pins.outputs) = (act, out);
     pins
 }
-fn dev_on(p: Platform, act: &'static dyn Stored, out: &'static dyn Stored, c: Compute) -> Device {
-    let base = Device::guess(&Settings::default()).on(p);
-    base.pinned(pins_mx8(act, out)).with_compute(c)
-}
 fn gb10_dev(act: &'static dyn Stored, out: &'static dyn Stored) -> Device {
-    dev_on(cuda_gb10("sm_121"), act, out, Compute::Bf16)
+    dev_on(cuda_gb10("sm_121"), pins_mx8(act, out), Compute::Bf16)
 }
 fn sm90_bf16() -> Device {
     let p = cuda_platform("sm_90", "NVIDIA H100", 227 * 1024);
-    dev_on(p, BF16_FORM, BF16_FORM, Compute::Bf16)
+    dev_on(p, pins_mx8(BF16_FORM, BF16_FORM), Compute::Bf16)
 }
 fn low(g: &Graph, m: u64, dev: &Device) -> Plan {
     lower(g, 0, &[(Rows, m)], dev).expect("lower")
@@ -69,13 +65,7 @@ fn multi_graph(k: u64, ns: &[(&str, u64)], dtype: DType, reshape: bool) -> Graph
         ws.push(Linear::of(m.weight(&[PathSeg::Field(nm.into())], ty)));
     }
     let ty = TensorType::new(vec![rows.clone(), k.into()], dtype);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
+    let [x] = m.entry(EntryKind::Forward, [logits(ty)]);
     let mut outs: Vec<_> = ws.iter().map(|w| x.matmul(w)).collect();
     if reshape {
         for (y, &(_, n)) in outs.iter_mut().zip(ns) {
@@ -92,10 +82,7 @@ fn multi_graph(k: u64, ns: &[(&str, u64)], dtype: DType, reshape: bool) -> Graph
 fn multi_dev(ws: &[&str], form: &str) -> Device {
     let mx = named(form).expect("weight form");
     let pins = ws.iter().fold(Pins::all(BF16_FORM), |p, n| p.pin(n, mx));
-    Device::guess(&Settings::default())
-        .on(cuda_gb10("sm_121"))
-        .pinned(pins)
-        .with_compute(Compute::Bf16)
+    dev_on(cuda_gb10("sm_121"), pins, Compute::Bf16)
 }
 
 #[test]
@@ -147,7 +134,7 @@ fn arch_and_smem_guards() {
     let mut p_st = cuda_gb10("sm_121");
     p_st.limits.group_bytes = 40 * 1024;
     for (plat, m, kern) in [(p_dyn, 2048, K256), (p_st, 256, K128)] {
-        let dev = dev_on(plat, BF16_FORM, BF16_FORM, Compute::Bf16).favoring(kern);
+        let dev = dev_on(plat, pins_mx8(BF16_FORM, BF16_FORM), Compute::Bf16).favoring(kern);
         for (k, fits) in [(512, true), (608, false)] {
             let ns = names(&low(&mm_graph(2048, k, false, DType::F32), m, &dev));
             assert_eq!(ns.contains(&kern), fits, "{kern} k={k}: {ns:?}");
@@ -164,7 +151,7 @@ fn mxfp8_exact_rejects_prefill() {
     ];
     // Device-level Compute::Exact rejects both prefill rules.
     for (act, dt) in [(F32_FORM, DType::F32), (BF16_FORM, DType::Bf16)] {
-        let base = dev_on(cuda_gb10("sm_121"), act, act, Compute::Exact);
+        let base = dev_on(cuda_gb10("sm_121"), pins_mx8(act, act), Compute::Exact);
         for &(m, n, k, rule) in &cases {
             for add in [false, true] {
                 let g = mm_graph(n, k, add, dt);
@@ -221,10 +208,7 @@ fn mxfp8_bf16_declines_fusion() {
     }
     // F32 matmul -> BF16 sigmoid -> F32 mul declines fusion.
     let mid_pins = pins_mx8(BF16_FORM, F32_FORM).site(Site::Matmul, F32_FORM);
-    let dev_mid = Device::guess(&Settings::default())
-        .on(cuda_gb10("sm_121"))
-        .pinned(mid_pins)
-        .with_compute(Compute::Bf16);
+    let dev_mid = dev_on(cuda_gb10("sm_121"), mid_pins, Compute::Bf16);
     for &(m, n, k, rule, tail, fused) in &cases {
         let p = low(&sigmoid_mul_graph(n, k), m, &dev_mid.clone().favoring(rule));
         assert_unfused(&p, (fused, tail), F32_FORM, "mid-bf16 sigmoid");
@@ -246,11 +230,7 @@ fn mxfp8_bf16_declines_fusion() {
 
 fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &str), kvs: &[&str]) {
     let (bf16, add, m, n, k, rule, tail) = c;
-    let (mx8, act) = (
-        named("mxfp8").unwrap(),
-        if bf16 { BF16_FORM } else { F32_FORM },
-    );
-    let dt = if bf16 { DType::Bf16 } else { DType::F32 };
+    let (mx8, (act, dt)) = (named("mxfp8").unwrap(), act_form(bf16));
     let mk = |planar: bool| {
         let mut pins = pins_mx8(act, act);
         if planar {
@@ -294,7 +274,6 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
             names(&pp)
         );
         let pgot = gpu_out(pp, s, &[&w_t], &ins);
-        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&pgot), bits(&got), "planar {c:?}");
     }
     assert_close(&want, &got, 0.998, 2.0, &format!("{c:?}"));
@@ -367,8 +346,7 @@ fn prefill_knobs() {
     // sm_120 splits narrow 128-group prefill matmuls across 188 SMs.
     let sm120 = dev_on(
         cuda_platform("sm_120", "NVIDIA RTX PRO 6000", 99 * 1024),
-        BF16_FORM,
-        BF16_FORM,
+        pins_mx8(BF16_FORM, BF16_FORM),
         Compute::Bf16,
     );
     let g_nar = mm_graph(256, 2048, false, DType::Bf16);
@@ -472,8 +450,7 @@ fn mxfp8_multi_lowering() {
 
 fn run_multi_cuda_case(s: &Settings, bf16: bool, m: usize, ns: &[usize], k: usize, sk: bool) {
     let mx8 = named("mxfp8").expect("mxfp8 form");
-    let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
-    let dt = if bf16 { DType::Bf16 } else { DType::F32 };
+    let (act, dt) = act_form(bf16);
     let specs: Vec<_> = ["w0", "w1", "w2"]
         .into_iter()
         .zip(ns.iter().map(|&n| n as u64))
@@ -603,10 +580,7 @@ fn swiglu_mm_graph(n: u64, k: u64, lim: Option<f32>, dt: DType) -> Graph {
         &[PathSeg::Field("w".into())],
         TensorType::new(vec![n.into(), k.into()], dt),
     ));
-    let p = Port {
-        role: Role::Logits,
-        ty: TensorType::new(vec![rows, k.into()], dt),
-    };
+    let p = logits(TensorType::new(vec![rows, k.into()], dt));
     let [gate, up] = m.entry(EntryKind::Forward, [p.clone(), p]);
     let act = match lim {
         Some(l) => gate.min(l).act(Act::Silu).mul(&up.min(l).max(-l)),

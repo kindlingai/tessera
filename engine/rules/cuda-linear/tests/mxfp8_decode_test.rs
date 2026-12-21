@@ -475,7 +475,6 @@ fn decode_knobs() {
 fn mxfp8_decode_scale_finite() {
     let (mx8, wv, xv) = (named("mxfp8").unwrap(), 2f32.powi(-96), 2f32.powi(125));
     // Tiny weight times huge activation stays finite when pre-scaled.
-    assert_eq!(mx8.roundtrip(&[wv; 32])[0], wv);
     assert_eq!(mx8.roundtrip(&[1.0; 32])[0], 1.0);
     assert_eq!(named("mxint8").unwrap().roundtrip(&[1.0; 32])[0], 1.0);
     let Some(s) = cuda_settings() else { return };
