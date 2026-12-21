@@ -6,7 +6,6 @@ use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, St
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Device, Plan, Platform, Settings, Weight, lower};
-pub use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node};
