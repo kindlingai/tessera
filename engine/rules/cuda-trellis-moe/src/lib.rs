@@ -51,6 +51,8 @@ impl Pick {
             k2_gen: true,
             ..Pick::new(entry, smem, 0, None)
         }
+    }
+}
 
 /// Packed scale mode: 0 f32, 1 f16, 2 b128_f16.
 pub(crate) fn scale_mode(name: &str) -> u32 {

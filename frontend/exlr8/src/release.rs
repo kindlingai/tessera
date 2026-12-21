@@ -524,9 +524,9 @@ impl Release {
         })?;
         let mix = self.expert_mix(layer, proj).filter(|_| !shared);
         self.check_expert(layer, shared, proj, width, mix)?;
-        if pack::is_routed_scale(local) {
+        if crate::pack::is_routed_scale(local) {
             return self.view(&experts::index_file(layer), |f| {
-                pack::routed_scale(f, local, sizes, width, mix, cut)
+                crate::pack::routed_scale(f, local, sizes, width, mix, cut)
             });
         }
         if let Some(each) = mix {

@@ -8,7 +8,9 @@ use super::moe_decode::{
     DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes,
 };
-use super::{BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode};
+use super::{
+    BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
+};
 use tessera_device::trellis_form::global_experts;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
