@@ -2583,6 +2583,7 @@ dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
  "tessera-device",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kv",
@@ -2590,6 +2591,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3345,7 +3347,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-automod",
+ "tessera-codegen",
  "tessera-graph",
+ "tessera-kernel-macro",
  "tessera-mem",
  "tessera-platform",
  "tessera-registry",
@@ -4090,6 +4094,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tessera-automod",
+ "tessera-graph",
  "tessera-work",
 ]
 
@@ -4221,7 +4226,6 @@ dependencies = [
  "tessera-graph",
  "tessera-mem",
  "tessera-platform",
- "tessera-sim",
  "tessera-work",
 ]
 
