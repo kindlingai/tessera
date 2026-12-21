@@ -2,6 +2,9 @@
 
 #define MLA_THREADS 256
 #define MLA32_THREADS 512
+#ifndef MLA32_MIN_BLOCKS
+#define MLA32_MIN_BLOCKS 1
+#endif
 #define GQA_THREADS 128
 #define IDX_THREADS 128
 #define IDX_QT_THREADS 256
@@ -892,6 +895,41 @@ static __device__ __noinline__ void attn_listed_slow(
             mma::store_y(oh, u64(row) * q_stride + lane + i * 32u, ov[i] * inv);
         }
     }
+}
+
+struct mla_lane_coords { u32 krow, kcol8, vrow, vcol8, cb; };
+
+static __device__ __forceinline__ mla_lane_coords mla_coords(u32 wg, u32 lane) {
+    return {wg * 8u + (lane & 7u), (lane >> 3u) & 1u, lane & 15u, lane >> 4u, wg * 8u};
+}
+
+static __device__ __forceinline__ void mla_sync_ids(
+    const mla_args& a, const mla_stage& st, const mla_window& win, u32 p0, u32 tid,
+    u32* tile_ids, u32* valid_mask) {
+    if (a.from_list != 0u) {
+        mla_load_ids(a.ids, st.ids, win.row, a.picks, win.from, win.to, p0, win.p_end, tid, tile_ids, valid_mask);
+        prim::block_sync();
+    }
+}
+
+static __device__ __forceinline__ u32 mla_tile_vmask(u32 from_list, u32 valid_mask, u32 p0, u32 p_end) {
+    return (from_list != 0u) ? valid_mask
+        : ((p0 + 32u <= p_end) ? 0xFFFFFFFFu : ((1u << (p_end - p0)) - 1u));
+}
+
+static __device__ __forceinline__ float mla_prep_loop(
+    const mla_args& a, const mla_stage& st, const mla_window& win,
+    u32 split, u32 tid, u32 nh, float* m, u32* tile_ids, u32* valid_mask) {
+    constexpr float LOG2E = 1.4426950408889634074f;
+    if (a.has_sinks != 0u && split == 0u && tid < nh && m[tid] > attn_neg_inf()) m[tid] *= LOG2E;
+    mla_sync_ids(a, st, win, win.p_begin, tid, tile_ids, valid_mask);
+    return a.scale * LOG2E;
+}
+
+static __device__ __forceinline__ void mla_finalize_m(const mla_args& a, u32 tid, u32 nh, float* m) {
+    constexpr float LN2 = 0.69314718055994530942f;
+    if (a.splits > 1u && tid < nh && m[tid] > attn_neg_inf()) m[tid] *= LN2;
+    if (a.splits > 1u) prim::block_sync();
 }
 
 #endif
