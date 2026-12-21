@@ -6,7 +6,6 @@ use tessera_graph::{Act, DType, Dim, DimExpr, EntryKind, Graph, PathSeg, Port, R
 use tessera_interp::Tensor;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{COMMIT, Device, PEEK, Plan, Settings, lower};
-pub use tessera_rule_cases::testing::*;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_trace::Model;
