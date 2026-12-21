@@ -1,4 +1,6 @@
 //! Tree KDA and conv parity, commit rollback, and CUDA tests.
+mod common;
+use common::{ACC, DP, PA, ROOT, err_b};
 use tessera_graph::DimName::{
     HeadDim as D, Heads as H, Hidden as V, KvHeads as K, Rows as R, Seqs as S,
 };
@@ -12,10 +14,7 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_trace::Model;
 use tessera_tree_kda::RULES;
-const ROOT: u32 = u32::MAX;
-const PA: [u32; 16] = [ROOT, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
-const DP: [u32; 16] = [0, 1, 2, 3, 1, 2, 2, 3, 1, 2, 3, 2, 3, 4, 3, 4];
-const ACC: [usize; 5] = [0, 8, 11, 12, 13];
+const CPA: [u32; 16] = [ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
 const PATHS: [&[usize]; 6] = [
     &[0, 1, 2, 3],
     &[0, 4, 5],
@@ -35,7 +34,6 @@ fn dims(xs: &[(DimName, u64)]) -> Vec<Dim> {
     ds.extend(xs.iter().map(|&(n, v)| Dim::fixed(n, v)));
     ds
 }
-
 fn kda_g(h: u64, dk: u64, dv: u64, hh: u32) -> Graph {
     let mh = DimName::named("Hh");
     let ds = [(S, 1), (H, h), (K, h), (D, dk), (V, dv), (mh, hh as u64)];
@@ -63,20 +61,12 @@ fn conv_g(seqs: u64, w: u64, dt: DType) -> Graph {
     let o = x.conv_tree_rows_raw(&wt, 1, &st, [&sl, &po, &pa]);
     m.finish([(Logits, &o)])
 }
-fn det(n: usize, mut s: u64) -> Vec<f32> {
-    (0..n)
-        .map(|_| {
-            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (((s >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 0.5
-        })
-        .collect()
+fn det(n: usize, s: u64) -> Vec<f32> {
+    common::det(n, s, -0.25, 0.25)
 }
 fn kins_w(m: usize, h: usize, d: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
-    let mut dec = det(m * h * d, s + 3);
-    dec.iter_mut().for_each(|x| *x = -x.abs() - 0.05);
-    let mut rt = det(m * h, s + 4);
-    rt.iter_mut()
-        .for_each(|x| *x = (*x + 0.5).clamp(0.05, 0.95));
+    let dec = common::det(m * h * d, s + 3, -0.3, -0.05);
+    let rt = common::det(m * h, s + 4, 0.25, 0.75);
     let a = |k| Tensor::f32(vec![m, h, d], det(m * h * d, s + k));
     let (b, c) = (Tensor::f32(vec![m, h, d], dec), Tensor::f32(vec![m, h], rt));
     let u = |v| Tensor::u32(vec![m], v);
@@ -159,13 +149,8 @@ fn tree_kda_and_conv() {
     }
     let kr2 = run_kept(&gk, &[], &mut ks4, 0, &knx).unwrap();
     let cr2 = run_kept(&gc, std::slice::from_ref(&w), &mut cs4, 0, &cnx).unwrap();
-    let ok = |a: &Tensor, b: &Tensor, n: usize| {
-        let (fa, fb) = (a.floats().unwrap(), b.floats().unwrap());
-        fa[..n]
-            .iter()
-            .zip(&fb[..n])
-            .all(|(x, y)| (x - y).abs() < 1e-5)
-    };
+    let fl = |t: &Tensor, n: usize| t.floats().unwrap()[..n].to_vec();
+    let ok = |a: &Tensor, b: &Tensor, n: usize| err_b(&fl(a, n), &fl(b, n)).0 < 1e-5;
     let mut bks = vec![(
         Settings::default(),
         "cpu_tree_kda_rows",
@@ -179,8 +164,7 @@ fn tree_kda_and_conv() {
             _ => {}
         }
     }
-    let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
-    let comb_in = kins(16, vec![1; 16], cpa.clone(), 500);
+    let comb_in = kins(16, vec![1; 16], CPA.to_vec(), 500);
     let comb_ref = run_kept(&gk, &[], &mut Store::default(), 0, &comb_in).unwrap();
     let mut orph = kins(16, vec![1; 16], PA.to_vec(), 600);
     orph[5] = Tensor::u32(vec![16], [ROOT, 0].into_iter().cycle().take(16).collect());
@@ -227,8 +211,7 @@ fn tree_kda_and_conv() {
     }
     if let Some(s) = runs().into_iter().find(|s| s.backend == Pick::Gpu(Cuda)) {
         let gw = kda_g(2, 128, 128, 1);
-        let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
-        for (pa, seed) in [(PA.to_vec(), 700), (cpa, 800)] {
+        for (pa, seed) in [(PA.to_vec(), 700), (CPA.to_vec(), 800)] {
             let ins = kins_w(16, 2, 128, DP.to_vec(), pa, seed);
             let rf = run_kept(&gw, &[], &mut Store::default(), 0, &ins).unwrap();
             let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
@@ -237,18 +220,15 @@ fn tree_kda_and_conv() {
                 if bf {
                     dev = dev.pinned(pins.clone()).with_compute(Bf16);
                 }
-                dev.knobs
-                    .parse(&format!("cuda_tree_kda:v_tile={vt}"))
-                    .unwrap();
-                dev.knobs
-                    .parse(&format!("cuda_tree_kda:cow_slots={cs}"))
-                    .unwrap();
+                for spec in [format!("v_tile={vt}"), format!("cow_slots={cs}")] {
+                    dev.knobs.parse(&format!("cuda_tree_kda:{spec}")).unwrap();
+                }
                 let p = tessera_lower::lower(&gw, 0, &sz[..2], &dev).unwrap();
                 let mut r = open(p, &s).unwrap();
                 let out = r.run(&vs).unwrap();
                 let tol = if bf { 5e-2 } else { 1e-5 };
                 let (fa, fb) = (out[0].floats().unwrap(), rf[0].floats().unwrap());
-                assert!(fa.iter().zip(fb).all(|(x, y)| (x - y).abs() < tol));
+                assert!(err_b(fa, fb).0 < tol);
             }
         }
     }

@@ -1,4 +1,6 @@
 //! Multi-step, multi-slot, and regression tests for lazy KDA and conv.
+mod common;
+use common::{ACC, DP, PA, ROOT, det, err_b};
 use tessera_graph::Bf16;
 use tessera_lower::{Backend, module::bare_bounds};
 use tessera_tree_kda::lazy_commit::{
@@ -6,29 +8,9 @@ use tessera_tree_kda::lazy_commit::{
     LazyConvLaunch, LazyKdaBuf, LazyKdaLaunch, check_conv_launch, check_kda_launch, lazy_conv_step,
     lazy_kda_step, serial_conv_peek_commit, serial_kda_peek_commit,
 };
-const ROOT: u32 = u32::MAX;
 type Case = (usize, Vec<u32>, Vec<u32>, Vec<usize>);
-fn det(n: usize, mut s: u64, lo: f32, hi: f32) -> Vec<f32> {
-    (0..n)
-        .map(|_| {
-            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            lo + (hi - lo) * (((s >> 33) as f32) / ((1u64 << 31) as f32))
-        })
-        .collect()
-}
 fn q_bf(xs: Vec<f32>) -> Vec<f32> {
     xs.into_iter().map(|x| f32::from(Bf16::from(x))).collect()
-}
-/// Returns `(max_abs, max_norm)` where `norm = |a-b|/max(1,|b|)`.
-fn err_b(a: &[f32], b: &[f32]) -> (f32, f32) {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .fold((0.0f32, 0.0f32), |(ma, mn), (&x, &y)| {
-            assert!(x.is_finite() && y.is_finite());
-            let d = (x - y).abs();
-            (ma.max(d), mn.max(d / y.abs().max(1.0)))
-        })
 }
 fn lin(m: usize) -> Vec<u32> {
     (0..m)
@@ -44,16 +26,12 @@ fn steps() -> Vec<Case> {
             base += k as u32;
         }
     }
-    let tpa = vec![ROOT, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
-    let tdp = vec![
-        10, 11, 12, 13, 11, 12, 12, 13, 11, 12, 13, 12, 13, 14, 13, 14,
-    ];
     let trs = vec![5, 6, 7, 8, 0, 1, 1, 2, 6, 7, 8, 7, 8, 9, 8, 9];
     out.extend([
         (8, lin(8), vec![4, 5, 5, 6, 7, 8, 9, 10], (0..6).collect()),
-        (16, tpa.clone(), tdp, vec![0, 8, 11, 12, 13]),
+        (16, PA.to_vec(), DP.map(|d| d + 10).to_vec(), ACC.to_vec()),
         (8, lin(8), vec![15, 16, 0, 1, 2, 2, 3, 4], (0..7).collect()),
-        (16, tpa, trs, vec![0, 4, 6, 7]),
+        (16, PA.to_vec(), trs, vec![0, 4, 6, 7]),
         (32, lin(32), (0..32).collect(), (0..32).collect()),
     ]);
     out

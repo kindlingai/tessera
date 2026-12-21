@@ -1,6 +1,7 @@
 // Fused CUDA/HIP decode causal conv with SiLU and RMS.
 
 #include <tessera/1/core>
+#include <tessera/1/conv>
 
 using namespace tessera;
 
@@ -22,75 +23,11 @@ namespace {
 
 constexpr u32 WARP_SZ = 32u;
 
-TESSERA_FN float4 zero4() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
-TESSERA_FN float4 ld_f4(const float* p) { return *reinterpret_cast<const float4*>(p); }
-TESSERA_FN void st_f4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
-
-template <bool IO_BF16>
-TESSERA_FN float4 ld_io4(const float* p, u64 off) {
-    if constexpr (!IO_BF16) return ld_f4(p + off);
-    uint2 r = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + off);
-    return make_float4(
-        __uint_as_float(r.x << 16u), __uint_as_float(r.x & 0xffff0000u),
-        __uint_as_float(r.y << 16u), __uint_as_float(r.y & 0xffff0000u));
-}
-
-template <bool IO_BF16>
-TESSERA_FN void st_io4(float* p, u64 off, float4 v) {
-    if constexpr (!IO_BF16) { st_f4(p + off, v); return; }
-    *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(p) + off) =
-        make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
-}
-
-TESSERA_FN float dot4_bf16_u2(u32 lo_pair, u32 hi_pair, float h0, float h1, float h2, float cur) {
-    float t0 = __uint_as_float(lo_pair << 16u), t1 = __uint_as_float(lo_pair & 0xffff0000u);
-    float t2 = __uint_as_float(hi_pair << 16u), t3 = __uint_as_float(hi_pair & 0xffff0000u);
-    return fmaf(cur, t3, fmaf(h2, t2, fmaf(h1, t1, h0 * t0)));
-}
-
 template <bool W_BF16>
 TESSERA_FN float load_tap(const u8* w, u64 idx) {
     if constexpr (W_BF16) return prim::from_bf16(reinterpret_cast<const u16*>(w)[idx]);
     return reinterpret_cast<const float*>(w)[idx];
 }
-
-// Four taps of channels c..c+3.
-template <bool W_BF16>
-struct Tap4;
-
-template <>
-struct Tap4<true> {
-    uint4 q0, q1;
-    TESSERA_FN void load(const u8* w, u32 c) {
-        const uint4* wp = reinterpret_cast<const uint4*>(w + (u64(c) << 3u));
-        q0 = wp[0]; q1 = wp[1];
-    }
-    TESSERA_FN float4 sum(float4 h0, float4 h1, float4 h2, float4 cur) const {
-        return make_float4(
-            dot4_bf16_u2(q0.x, q0.y, h0.x, h1.x, h2.x, cur.x),
-            dot4_bf16_u2(q0.z, q0.w, h0.y, h1.y, h2.y, cur.y),
-            dot4_bf16_u2(q1.x, q1.y, h0.z, h1.z, h2.z, cur.z),
-            dot4_bf16_u2(q1.z, q1.w, h0.w, h1.w, h2.w, cur.w));
-    }
-};
-
-template <>
-struct Tap4<false> {
-    float4 t0, t1, t2, t3;
-    TESSERA_FN void load(const u8* w, u32 c) {
-        const float4* wp = reinterpret_cast<const float4*>(w) + c;
-        t0 = wp[0]; t1 = wp[1]; t2 = wp[2]; t3 = wp[3];
-    }
-    TESSERA_FN float4 sum(float4 h0, float4 h1, float4 h2, float4 cur) const {
-        return make_float4(
-            fmaf(cur.x, t0.w, fmaf(h2.x, t0.z, fmaf(h1.x, t0.y, h0.x * t0.x))),
-            fmaf(cur.y, t1.w, fmaf(h2.y, t1.z, fmaf(h1.y, t1.y, h0.y * t1.x))),
-            fmaf(cur.z, t2.w, fmaf(h2.z, t2.z, fmaf(h1.z, t2.y, h0.z * t2.x))),
-            fmaf(cur.w, t3.w, fmaf(h2.w, t3.z, fmaf(h1.w, t3.y, h0.w * t3.x))));
-    }
-};
-
-TESSERA_FN float apply_silu(float v) { return v / (1.0f + expf(-v)); }
 
 TESSERA_FN float4 add_bias4(float4 s, const u8* bias, u32 c, u32 bm) {
     if (bm == 0u) return s;
@@ -100,37 +37,18 @@ TESSERA_FN float4 add_bias4(float4 s, const u8* bias, u32 c, u32 bm) {
         b = make_float4(__uint_as_float(p.x << 16u), __uint_as_float(p.x & 0xffff0000u),
                         __uint_as_float(p.y << 16u), __uint_as_float(p.y & 0xffff0000u));
     } else {
-        b = ld_f4(reinterpret_cast<const float*>(bias) + c);
+        b = conv_ld4(reinterpret_cast<const float*>(bias) + c);
     }
     return make_float4(s.x + b.x, s.y + b.y, s.z + b.z, s.w + b.w);
-}
-
-template <bool POST_RMS>
-TESSERA_FN float4 finish_post(float4 sum, float eps, float scale, u32 rms_dim) {
-    float4 y = make_float4(
-        apply_silu(sum.x), apply_silu(sum.y), apply_silu(sum.z), apply_silu(sum.w));
-    if constexpr (!POST_RMS) return y;
-    float ss = fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w)));
-    for (u32 off = rms_dim >> 3u; off > 0u; off >>= 1u) {
-#if defined(TESSERA_CUDA)
-        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, int(off));
-#else
-        ss += prim::wave_xor_f32(ss, off);
-#endif
-    }
-    float inv = rsqrtf(ss / float(rms_dim) + eps);
-    return make_float4(
-        __fmul_rn(__fmul_rn(y.x, inv), scale), __fmul_rn(__fmul_rn(y.y, inv), scale),
-        __fmul_rn(__fmul_rn(y.z, inv), scale), __fmul_rn(__fmul_rn(y.w, inv), scale));
 }
 
 // Shifts kept conv history for one decoded row.
 TESSERA_FN void shift_history(
     const float* state, float* keep, u64 base, u32 width, u32 hist, u32 pos, float4 cur) {
     for (u32 k = 0u; k + 1u < hist; k++)
-        st_f4(keep + base + u64(k) * width,
-              (pos == 0u) ? zero4() : ld_f4(state + base + u64(k + 1u) * width));
-    st_f4(keep + base + u64(hist - 1u) * width, cur);
+        conv_st4(keep + base + u64(k) * width,
+                 (pos == 0u) ? conv_zero4() : conv_ld4(state + base + u64(k + 1u) * width));
+    conv_st4(keep + base + u64(hist - 1u) * width, cur);
 }
 
 template <bool W_BF16>
@@ -154,21 +72,21 @@ TESSERA_FN void row1_fused_impl(
     if (s >= seqs || c >= width) return;
     u32 pos = positions[0], hist = (taps - 1u) * dilation;
     u64 base = (u64(s) * hist) * width + c;
-    float4 cur = ld_io4<IO_BF16>(x, u64(c)), sum = zero4();
+    float4 cur = conv_ld_io4<IO_BF16>(x, u64(c)), sum = conv_zero4();
     if (taps == 4u) {
-        float4 h0 = zero4(), h1 = zero4(), h2 = zero4();
+        float4 h0 = conv_zero4(), h1 = conv_zero4(), h2 = conv_zero4();
         if (pos != 0u) {
             u64 st = u64(dilation) * width;
-            h0 = ld_f4(state + base); h1 = ld_f4(state + base + st); h2 = ld_f4(state + base + 2ull * st);
+            h0 = conv_ld4(state + base); h1 = conv_ld4(state + base + st); h2 = conv_ld4(state + base + 2ull * st);
         }
-        Tap4<W_BF16> taps4;
+        ConvTap4<W_BF16> taps4;
         taps4.load(w, c);
         sum = taps4.sum(h0, h1, h2, cur);
         if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
-        st_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim));
+        conv_st_io4<IO_BF16>(out, u64(c), conv_post<POST_RMS>(sum, eps, scale, rms_dim));
         if constexpr (!PEEK) {
             if (dilation == 1u) {
-                st_f4(keep + base, h1); st_f4(keep + base + width, h2); st_f4(keep + base + 2ull * width, cur);
+                conv_st4(keep + base, h1); conv_st4(keep + base + width, h2); conv_st4(keep + base + 2ull * width, cur);
             } else {
                 shift_history(state, keep, base, width, hist, pos, cur);
             }
@@ -177,11 +95,11 @@ TESSERA_FN void row1_fused_impl(
     }
     if (pos != 0u) {
         for (u32 j = 0u; j + 1u < taps; j++)
-            sum = fma_tap4<W_BF16>(sum, ld_f4(state + base + u64(j * dilation) * width), w, c, taps, j);
+            sum = fma_tap4<W_BF16>(sum, conv_ld4(state + base + u64(j * dilation) * width), w, c, taps, j);
     }
     sum = fma_tap4<W_BF16>(sum, cur, w, c, taps, taps - 1u);
     if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
-    st_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim));
+    conv_st_io4<IO_BF16>(out, u64(c), conv_post<POST_RMS>(sum, eps, scale, rms_dim));
     if constexpr (!PEEK) {
         shift_history(state, keep, base, width, hist, pos, cur);
     }
@@ -211,28 +129,28 @@ TESSERA_FN void dense_tile(
     u64 first = u64(count) * blockIdx.y / gridDim.y;
     u64 end = u64(count) * (blockIdx.y + 1u) / gridDim.y;
     auto history = [&](u32 j) {
-        if (first) return ld_io4<IO_BF16>(x, (first - 3u + j) * width + c);
-        return pos ? ld_f4(state + u64(j) * width + c) : zero4();
+        if (first) return conv_ld_io4<IO_BF16>(x, (first - 3u + j) * width + c);
+        return pos ? conv_ld4(state + u64(j) * width + c) : conv_zero4();
     };
     float4 h0 = history(0), h1 = history(1), h2 = history(2);
-    Tap4<W_BF16> taps4;
+    ConvTap4<W_BF16> taps4;
     taps4.load(w, c);
-    float4 y = zero4();
+    float4 y = conv_zero4();
     for (u64 r = first; r < end; ++r) {
         u64 off = r * width + c;
-        float4 cur = ld_io4<IO_BF16>(x, off);
+        float4 cur = conv_ld_io4<IO_BF16>(x, off);
         float4 sum = taps4.sum(h0, h1, h2, cur);
-        y = finish_post<POST_RMS>(sum, eps, scale, rms_dim);
-        st_io4<IO_BF16>(out, off, y);
+        y = conv_post<POST_RMS>(sum, eps, scale, rms_dim);
+        conv_st_io4<IO_BF16>(out, off, y);
         h0 = h1; h1 = h2; h2 = cur;
     }
     if (end == count) {
-        for (u64 r = end; r < rows; ++r) st_io4<IO_BF16>(out, r * width + c, y);
+        for (u64 r = end; r < rows; ++r) conv_st_io4<IO_BF16>(out, r * width + c, y);
     }
     // Only the first tile reads and replaces in-place history.
     if (!PEEK && !first) {
         for (u64 j = 0; j < 3u; ++j)
-            st_f4(keep + j * width + c, ld_io4<IO_BF16>(x, (count - 3u + j) * width + c));
+            conv_st4(keep + j * width + c, conv_ld_io4<IO_BF16>(x, (count - 3u + j) * width + c));
     }
 }
 #endif
@@ -278,15 +196,15 @@ TESSERA_FN void commit_fused_impl(
     if (!seen || !on) return;
     u64 base = (u64(s) * 3ull) * width + c;
     auto load_k = [&](u64 k) -> float4 {
-        if (k == K_ZERO) return zero4();
-        if (k == K_ST1) return ld_f4(state + base + width);
-        if (k == K_ST2) return ld_f4(state + base + 2ull * width);
-        return ld_io4<IO_BF16>(x, k * width + c);
+        if (k == K_ZERO) return conv_zero4();
+        if (k == K_ST1) return conv_ld4(state + base + width);
+        if (k == K_ST2) return conv_ld4(state + base + 2ull * width);
+        return conv_ld_io4<IO_BF16>(x, k * width + c);
     };
     float4 h0 = load_k(k0), h1 = load_k(k1), h2 = load_k(k2);
-    st_f4(keep + base, h0);
-    st_f4(keep + base + width, h1);
-    st_f4(keep + base + 2ull * width, h2);
+    conv_st4(keep + base, h0);
+    conv_st4(keep + base + width, h1);
+    conv_st4(keep + base + 2ull * width, h2);
 }
 
 // Walks the rows of slot `s`. Repeats copy prior output.
@@ -312,11 +230,11 @@ TESSERA_FN void rows_fused_impl(
     bool on = c < width, seen = false;
     u64 base = (u64(s) * 3ull) * width + c;
 #if defined(TESSERA_HIP)
-    Tap4<W_BF16> taps4{};
+    ConvTap4<W_BF16> taps4{};
 #else
-    Tap4<W_BF16> taps4;
+    ConvTap4<W_BF16> taps4;
 #endif
-    float4 h0 = zero4(), h1 = zero4(), h2 = zero4(), y = zero4(), bv = zero4();
+    float4 h0 = conv_zero4(), h1 = conv_zero4(), h2 = conv_zero4(), y = conv_zero4(), bv = conv_zero4();
     for (u64 b = 0ull; b < rows; b += WARP_SZ) {
         bool hit = (b + lane < rows) && (slots[b + lane] == s);
 #if defined(TESSERA_CUDA)
@@ -333,35 +251,35 @@ TESSERA_FN void rows_fused_impl(
             mask &= mask - 1u;
             u32 pos = positions[r];
             if (seen && pos == prev) {
-                if (!COMMIT && on) st_io4<IO_BF16>(out, off, y);
+                if (!COMMIT && on) conv_st_io4<IO_BF16>(out, off, y);
                 continue;
             }
             // Idle slots skip the tap loads.
             if constexpr (!COMMIT) {
                 if (!seen && on) {
                     taps4.load(w, c);
-                    if constexpr (HAS_BIAS) bv = add_bias4(zero4(), bias, c, b_mode);
+                    if constexpr (HAS_BIAS) bv = add_bias4(conv_zero4(), bias, c, b_mode);
                 }
             }
             if (!seen && pos != 0u && on) {
-                h0 = ld_f4(state + base); h1 = ld_f4(state + base + width);
-                h2 = ld_f4(state + base + 2ull * width);
+                h0 = conv_ld4(state + base); h1 = conv_ld4(state + base + width);
+                h2 = conv_ld4(state + base + 2ull * width);
             }
-            if (pos == 0u) h0 = h1 = h2 = zero4();
-            float4 cur = on ? ld_io4<IO_BF16>(x, off) : zero4();
+            if (pos == 0u) h0 = h1 = h2 = conv_zero4();
+            float4 cur = on ? conv_ld_io4<IO_BF16>(x, off) : conv_zero4();
             if constexpr (!COMMIT) {
                 float4 sum = taps4.sum(h0, h1, h2, cur);
                 if constexpr (HAS_BIAS)
                     sum = make_float4(sum.x + bv.x, sum.y + bv.y, sum.z + bv.z, sum.w + bv.w);
-                y = finish_post<POST_RMS>(sum, eps, scale, rms_dim);
-                if (on) st_io4<IO_BF16>(out, off, y);
+                y = conv_post<POST_RMS>(sum, eps, scale, rms_dim);
+                if (on) conv_st_io4<IO_BF16>(out, off, y);
             }
             h0 = h1; h1 = h2; h2 = cur; prev = pos; seen = true;
         }
     }
     if constexpr (!PEEK) {
         if (!seen || !on) return;
-        st_f4(keep + base, h0); st_f4(keep + base + width, h1); st_f4(keep + base + 2ull * width, h2);
+        conv_st4(keep + base, h0); conv_st4(keep + base + width, h1); conv_st4(keep + base + 2ull * width, h2);
     }
 }
 
@@ -398,7 +316,7 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
         u32 s = slots[0], c = (blockIdx.x * WARP_SZ + threadIdx.x) << 2u;                          \
         if (s >= seqs || c >= width) return;                                                       \
         shift_history(state, keep, (u64(s) * hist) * width + c, width, hist, positions[0],         \
-                      ld_io4<IO_BF16>(x, u64(c)));                                                 \
+                      conv_ld_io4<IO_BF16>(x, u64(c)));                                                 \
     }                                                                                              \
 }
 #define CF_COMMIT_PAIR(B, R) CF_COMMIT_ENTRY(B, R, false) CF_COMMIT_ENTRY(B##_io, R, true)
@@ -495,7 +413,7 @@ TESSERA_FN void tri_commit_impl(
         u32 s = slots[0], c = (lb * WARP_SZ + threadIdx.x) << 2u;
         if (s >= seqs || c >= wid) return;
         shift_history(st, st, (u64(s) * hist) * wid + c, wid, hist, positions[0],
-                      ld_io4<IO_BF16>(x, u64(c)));
+                      conv_ld_io4<IO_BF16>(x, u64(c)));
     }
 }
 

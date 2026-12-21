@@ -399,6 +399,8 @@ pub enum Import {
     State,
     Llm,
     Image,
+    /// Causal conv row IO, four-tap sums and SiLU.
+    Conv,
     Epilogue,
     /// Element loads, conversions and warp MMA.
     Mma,
@@ -409,7 +411,7 @@ pub enum Import {
 }
 
 impl Import {
-    const ALL: [Import; 15] = [
+    const ALL: [Import; 16] = [
         Import::Core,
         Import::Grid,
         Import::AllReduce,
@@ -420,6 +422,7 @@ impl Import {
         Import::State,
         Import::Llm,
         Import::Image,
+        Import::Conv,
         Import::Epilogue,
         Import::Mma,
         Import::Matmul,
@@ -439,6 +442,7 @@ impl Import {
             Import::State => "state",
             Import::Llm => "llm",
             Import::Image => "image",
+            Import::Conv => "conv",
             Import::Epilogue => "epilogue",
             Import::Mma => "mma",
             Import::Matmul => "matmul",
@@ -506,7 +510,7 @@ fn trellis(imports: &[Import], backend: Backend) -> bool {
 }
 
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 20] = [
+pub(crate) static HEADERS: [Header; 21] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -554,6 +558,9 @@ pub(crate) static HEADERS: [Header; 20] = [
         |i, _| has(i, Import::Image),
         layout::image
     ),
+    header!("conv.h", Some("TESSERA_CAP_CONV"), |i, b| {
+        has(i, Import::Conv) && b != Backend::Metal
+    }),
     header!(
         "epilogue.h",
         Some("TESSERA_CAP_EPILOGUE"),
