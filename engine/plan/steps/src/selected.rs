@@ -57,7 +57,7 @@ pub struct Value {
 
 impl Value {
     /// This value at `offset` in `buffer`.
-    pub fn slot(&self, buffer: u32, offset: usize) -> Slot {
+    pub(crate) fn slot(&self, buffer: u32, offset: usize) -> Slot {
         let (len, form, dims, shape) = (self.len, self.form, self.dims, self.shape);
         Slot {
             buffer,
@@ -127,7 +127,7 @@ pub struct Selected {
 
 impl Selected {
     /// Underlying value of `v`, unwrapping any `Home::Slice`.
-    pub fn base_val(&self, v: Val) -> Val {
+    pub(crate) fn base_val(&self, v: Val) -> Val {
         match self.values[v.0 as usize].home {
             Home::Slice(of, _) => of,
             _ => v,
