@@ -10,7 +10,7 @@ use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{EntryKind, Model, Role, Tensor as Traced};
 
-/// One input of `shape` over `dims`, then `f` of it.
+/// `f` applied to one input of `shape` over `dims`.
 pub fn unary<const N: usize>(
     dims: Vec<Dim>,
     shape: [DimName; N],
