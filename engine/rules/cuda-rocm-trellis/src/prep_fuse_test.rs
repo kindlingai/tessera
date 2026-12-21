@@ -114,3 +114,92 @@ fn cuda_fuse_parity() {
         0.9999,
     );
 }
+
+fn rms_turned() -> Graph {
+    use tessera_graph::{
+        DType,
+        DimName::{Ffn, Hidden},
+        EntryKind, Port, Role, TensorType,
+    };
+    use tessera_trace::{Model, Rotated};
+
+    let model = Model::new(vec![
+        Dim::bounded(Rows, 2048),
+        Dim::fixed(Hidden, 3072),
+        Dim::fixed(Ffn, 4096),
+    ]);
+    let w = Rotated::declare_turned(&model, Hidden, Ffn);
+    let ty = TensorType::new([Rows, Hidden], DType::F32);
+    let [x] = model.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Logits,
+            ty,
+        }],
+    );
+    let y = x.rms(1e-6).mul_vector(&w.suh).hadamard(128).matmul(&w.w);
+    model.finish([(Role::Logits, &y.hadamard(128).mul_vector(&w.svh))])
+}
+
+#[test]
+fn rms_launch_knobs() {
+    use tessera_lower::{Compute, Knobs};
+    use tessera_rule_cases::testing::trellis::{assert_entries, has_def, low, pinned};
+
+    for spec in [
+        "prep_rms=2",
+        "prep_rms_min_blocks=0",
+        "prep_rms_min_blocks=17",
+        "prep_rms_unroll=0",
+        "prep_rms_unroll=5",
+        "m1f_db=2",
+    ] {
+        assert!(
+            Knobs::default()
+                .parse(&format!("trellis_turned:{spec}"))
+                .is_err()
+        );
+    }
+    Knobs::default()
+        .parse("trellis_turned:prep_rms_min_blocks=16")
+        .unwrap();
+    let gpu = sm120("cuda sm_120", 170, 1502e9);
+    let g = rms_turned();
+    let mut dev = pinned(&gpu, Compute::Bf16, "trellis_k6_mul1_f16");
+    for spec in [
+        "prep_min_blocks=2",
+        "prep_rms_min_blocks=3,chip=sm_120",
+        "prep_rms_unroll=4,rows=2048..2048",
+    ] {
+        dev.knobs.parse(&format!("trellis_turned:{spec}")).unwrap();
+    }
+    assert!(has_def(
+        &low(&g, 2048, &dev),
+        "dtr_prep_fused_f16",
+        "#define DTR_PREP_BLK 2\n"
+    ));
+    dev.knobs.parse("trellis_turned:prep_rms=1").unwrap();
+    let entry = "dtr_prep_rms_f16";
+    let plan = low(&g, 2048, &dev);
+    for key in ["DTR_PREP_BLK 3", "DTR_RMS_COUNT 1", "DTR_RMS_UNROLL 4"] {
+        assert!(has_def(&plan, entry, &format!("#define {key}\n")));
+    }
+    assert!(has_def(
+        &low(&g, 2047, &dev),
+        entry,
+        "#define DTR_RMS_UNROLL 2\n"
+    ));
+    let pins = Pins::all(named("trellis_k4_rot").unwrap())
+        .pin("nw", BF16_FORM)
+        .pin("nb", BF16_FORM)
+        .pin("b1", BF16_FORM)
+        .pin("b2", BF16_FORM);
+    let dev = dev.with_compute(Compute::Exact).pinned(pins);
+    let plan = |kind| low(&fuse_test_graph(kind, 3072, 4096), 2048, &dev);
+    assert!(has_def(
+        &plan(0),
+        "dtr_prep_rms2_f16",
+        "#define DTR_RMS_COUNT 2\n"
+    ));
+    assert_entries("centered", &plan(1), &["dtr_prep_fused_f16"]);
+}

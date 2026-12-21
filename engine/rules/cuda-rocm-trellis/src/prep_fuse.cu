@@ -97,7 +97,11 @@ static __device__ __forceinline__ void pf_rot(float t[4], const float vn[4], con
 }
 
 // Fused norm and multi-output trellis input rotation per 8-row tile.
-#if !defined(TESSERA_HIP) && defined(DTR_FORCE_FP16)
+#if defined(DTR_RMS_COUNT) && DTR_RMS_COUNT == 1
+extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_rms_f16(
+#elif defined(DTR_RMS_COUNT)
+extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_rms2_f16(
+#elif !defined(TESSERA_HIP) && defined(DTR_FORCE_FP16)
 extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused_f16(
 #else
 extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
@@ -105,6 +109,10 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
     const trellis::x_t* x, const u8* w_norm, const u8* b_norm, const float* suh0, const float* suh1,
     const float* suh2, const float* suh3, float* out, u32 m, u32 k, float eps, u32 count,
     u32 flags) {
+#if defined(DTR_RMS_COUNT)
+    count = DTR_RMS_COUNT;
+    flags = (flags & 15u) | 32u | 64u;
+#endif
     u32 r0 = blockIdx.y << 3u, nblk = k >> 7u;
     bool do_norm = (flags & 32u) != 0u;
     bool split_silu = (flags & 128u) != 0u;
@@ -127,6 +135,10 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
             mean = pf_warp_sum(s) / float(k);
         }
         float sq = 0.0f;
+#if defined(DTR_RMS_UNROLL)
+        constexpr u32 UNROLL = DTR_RMS_UNROLL;
+#pragma unroll UNROLL
+#endif
         for (u32 ci = 0u; ci < nblk; ci++) {
             u32 c0 = center ? (nblk - 1u - ci) : ci;
             float v[4];
@@ -141,7 +153,7 @@ extern "C" __global__ DTR_PREP_BOUNDS void dtr_prep_fused(
     }
     __shared__ alignas(16) u32 sm[4][DTR_TILE];
     u32 rt = blockIdx.y >> 3u, ti = blockIdx.y & 7u, buf = 0u;
-    u64 slot_stride = u64((m + 63u) >> 6u) * nblk * DTR_STRIDE;
+    u64 slot_stride = ((u64(m) + 63u) >> 6u) * nblk * DTR_STRIDE;
     constexpr u32 NV4 = DTR_TILE >> 2u;
     u32 c_start = do_norm ? 0u : blockIdx.x, c_end = do_norm ? nblk : (blockIdx.x + 1u);
     bool rev = do_norm && !center;
