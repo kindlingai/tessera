@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const fn entry<M>(keys: &'static [&'static str], mode: M, value: u32) -> Entry<M, u32> {
     Entry { keys, mode, value }
@@ -52,4 +53,15 @@ fn adopted_faults() {
     let tied = REGISTRIES.iter().find(|r| r.name == "TIED").unwrap();
     let faults = ["`a` is registered twice", "`a` and `a` share rank 1"];
     assert_eq!((tied.faults)(), faults);
+}
+
+registry! { static COUNTS: ByName<AtomicU64>; }
+macro_rules! count {
+    ($key:literal) => { $crate::register!(pub SEEN in [$crate::lib_test::COUNTS]: ByName<AtomicU64>, $key => AtomicU64::new(0)); };
+}
+count!("a:b");
+#[test]
+fn named_entry() {
+    SEEN.fetch_add(2, Relaxed);
+    assert_eq!(by_name(&COUNTS, "a:b").unwrap().load(Relaxed), 2);
 }
