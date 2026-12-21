@@ -803,12 +803,30 @@ FG_MX_DBUF_SK_DEF(FG_MX_NAME(r64_dbuf_sk), 256, MM_MX_R64_DBUF_SK_BLK)
 #undef FG_MX_M2_SK_DEF
 #undef FG_MX_M3_SK_DEF
 
+// Sums 8 warp partials, applies RMS scale, stores out[row, col].
+static __device__ __forceinline__ void fg_narrow_finish(
+    const float* part, u32 stride, const float* sm_ss, const mma::o_t* other, mma::y_t* out,
+    u32 row, u32 col, u32 n, u32 k, u32 mode) {
+    float s = 0.0f;
+#pragma unroll
+    for (u32 wi = 0u; wi < 8u; wi++) s += part[wi * stride];
+#ifdef RMS_EPS_BITS
+    float ss_sum = 0.0f;
+#pragma unroll
+    for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
+    s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
+#else
+    (void)sm_ss;
+    (void)k;
+#endif
+    u64 idx = u64(row) * n + col;
+    mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, col, mode));
+}
+
 static __device__ __forceinline__ void fg_mm_f32_narrow_body(
     const mma::x_t* x, const float* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
     __shared__ float sm[8][16];
-#ifdef RMS_EPS_BITS
     __shared__ float sm_ss[8];
-#endif
     u32 row = blockIdx.x; if (row >= m) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     const mma::x_t* xr = x + u64(row) * k;
@@ -843,19 +861,7 @@ static __device__ __forceinline__ void fg_mm_f32_narrow_body(
         }
     }
     prim::block_sync();
-    if (tid < n) {
-        float s = 0.0f;
-#pragma unroll
-        for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi][tid];
-#ifdef RMS_EPS_BITS
-        float ss_sum = 0.0f;
-#pragma unroll
-        for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
-        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
-#endif
-        u64 idx = u64(row) * n + tid;
-        mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, tid, mode));
-    }
+    if (tid < n) fg_narrow_finish(&sm[0][tid], 16u, sm_ss, other, out, row, tid, n, k, mode);
 }
 
 // Block-sums `acc` and `ss`, then stores `out[row, col]`.
@@ -863,9 +869,7 @@ static __device__ __forceinline__ void fg_narrow_store(
     float acc, float ss, const mma::o_t* other, mma::y_t* out, u32 row, u32 col, u32 n, u32 k,
     u32 mode) {
     __shared__ float sm[8];
-#ifdef RMS_EPS_BITS
     __shared__ float sm_ss[8];
-#endif
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     float ws = matmul::warp_sum(acc);
     if (lane == 0u) sm[warp] = ws;
@@ -874,22 +878,9 @@ static __device__ __forceinline__ void fg_narrow_store(
     if (lane == 0u) sm_ss[warp] = wss;
 #else
     (void)ss;
-    (void)k;
 #endif
     prim::block_sync();
-    if (tid == 0u) {
-        float s = 0.0f;
-#pragma unroll
-        for (u32 wi = 0u; wi < 8u; wi++) s += sm[wi];
-#ifdef RMS_EPS_BITS
-        float ss_sum = 0.0f;
-#pragma unroll
-        for (u32 wi = 0u; wi < 8u; wi++) ss_sum += sm_ss[wi];
-        s *= rsqrtf(ss_sum / float(k) + __uint_as_float(u32(RMS_EPS_BITS)));
-#endif
-        u64 idx = u64(row) * n + col;
-        mma::store_y(out, idx, matmul::epilogue<false>(s, other, idx, col, mode));
-    }
+    if (tid == 0u) fg_narrow_finish(sm, 1u, sm_ss, other, out, row, col, n, k, mode);
 }
 
 // Small-M 2D path: one 256-thread block per (col=blockIdx.x, row=blockIdx.y).
