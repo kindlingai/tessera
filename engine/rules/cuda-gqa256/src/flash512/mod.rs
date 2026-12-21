@@ -1,7 +1,7 @@
 //! CUDA split-D tensor-core ragged flash prefill for D=512.
 
-use super::gqa512::{WIDTH, attention_args, geometry, page_pool};
 use super::LOCAL;
+use super::gqa512::{WIDTH, attention_args, geometry, page_pool};
 use tessera_cuda_attention::{io_match, plain_io};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
 use tessera_graph::{DimName, Order};
