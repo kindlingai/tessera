@@ -95,9 +95,9 @@ mod imp {
     const PORT_ACTIVE: u32 = 4;
 
     unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn dlerror() -> *const c_char;
+        fn dlerror() -> *mut c_char;
     }
 
     type PostSend = unsafe extern "C" fn(*mut ibv::Qp, *mut SendWr, *mut *mut SendWr) -> c_int;
