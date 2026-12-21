@@ -355,19 +355,9 @@ adopt! {
 /// Lists declined composite bodies. Its closure names rules here.
 pub type Declines = for<'a> fn(&Tree<'a>, &dyn Fn(&str) -> bool) -> Vec<String>;
 
-adopt! {
+tessera_registry::registry! {
     /// Each linked scan for declined composite bodies.
     pub static DECLINES: All<Declines>;
-}
-
-fn none_declined(_: &Tree, _: &dyn Fn(&str) -> bool) -> Vec<String> {
-    Vec::new()
-}
-
-scatter! {
-    // A link section must hold one entry.
-    #[scatter(DECLINES)]
-    static NO_SCAN: Declines = none_declined;
 }
 
 /// Registers a rule. Selection then asks it at every node.
