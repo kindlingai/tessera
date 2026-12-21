@@ -691,7 +691,7 @@ fn start(
     body: &[u8],
     (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
-    let req: Create = wire::parse(model, body)?;
+    let (req, echoed): (Create, _) = wire::parse_llm(model, body)?;
     if req.background == Some(true) {
         return Err(bad("`background` mode is not supported", "background"));
     }
@@ -819,7 +819,7 @@ fn start(
     let meta = Meta {
         id,
         created_at: wire::now(),
-        model: model.info.name.clone(),
+        model: echoed,
         instructions: req.instructions,
         previous_response_id: req.previous_response_id,
         max_output_tokens: req.max_output_tokens,

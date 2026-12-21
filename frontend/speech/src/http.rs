@@ -115,6 +115,17 @@ fn parse_body(bytes: &[u8]) -> Result<Map<String, Value>, Response> {
     serde_json::from_slice::<Map<String, Value>>(bytes).map_err(|e| fail(400, e.to_string(), None))
 }
 
+fn check_model_name(model: &Model, asked: &str) -> Result<(), Response> {
+    if !model.accepts_tts(asked) {
+        return Err(fail(
+            404,
+            format!("The model `{asked}` does not exist."),
+            Some("model"),
+        ));
+    }
+    Ok(())
+}
+
 fn check_model(model: &Model, body: &Map<String, Value>) -> Result<(), Response> {
     if let Some(v) = body.get("model")
         && !v.is_null()
@@ -122,13 +133,7 @@ fn check_model(model: &Model, body: &Map<String, Value>) -> Result<(), Response>
         let asked = v
             .as_str()
             .ok_or_else(|| bad("`model` must be a string", "model"))?;
-        if asked != model.info.name {
-            return Err(fail(
-                404,
-                format!("The model `{asked}` does not exist."),
-                Some("model"),
-            ));
-        }
+        check_model_name(model, asked)?;
     }
     Ok(())
 }
@@ -838,6 +843,7 @@ fn handle_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Response {
 fn voices_create(model: &Model, bytes: &[u8], voices_dir: &Path) -> Response {
     let built = (|| -> Result<Value, Response> {
         let body = parse_body(bytes)?;
+        check_model(model, &body)?;
         let speech = require_speech(model, "/v1/audio/voices")?;
         if body.contains_key("audio_path") || body.contains_key("url") {
             return Err(bad(
@@ -927,6 +933,11 @@ fn voices_delete(model: &Model, raw_name: &str, voices_dir: &Path) -> Response {
 
 /// Dispatches `/v1/audio/speech` and `/v1/audio/voices` with `voices_dir`.
 pub(crate) fn route_with(model: &Model, req: &Request, voices_dir: &Path) -> Response {
+    if let Some(asked) = req.query_param("model").filter(|s| !s.is_empty())
+        && let Err(resp) = check_model_name(model, &asked)
+    {
+        return resp;
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/audio/speech") => handle_speech(model, &req.body, voices_dir),
         ("POST", "/v1/audio/voices") => voices_create(model, &req.body, voices_dir),

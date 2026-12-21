@@ -116,30 +116,37 @@ pub(crate) fn object(body: &[u8]) -> Result<Map<String, Value>, Refusal> {
     serde_json::from_slice(body).map_err(|e| refuse(400, e.to_string(), None))
 }
 
-/// Validates that `got`, if set, names `model`.
-fn check_model(model: &Model, got: Option<&Value>) -> Result<(), Refusal> {
+/// Validates `got` with `accept`, returning the echoed model name.
+fn check_model(
+    model: &Model,
+    got: Option<&Value>,
+    accept: impl FnOnce(&str) -> bool,
+) -> Result<String, Refusal> {
     match got {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::String(m)) if *m == model.info.name => Ok(()),
+        None | Some(Value::Null) => Ok(model.info.name.clone()),
+        Some(Value::String(m)) if accept(m) => Ok(m.clone()),
         Some(m) => {
             let m = m.as_str().map_or_else(|| m.to_string(), str::to_string);
-            Err(refuse(
-                404,
-                format!("The model `{m}` does not exist."),
-                Some("model"),
-            ))
+            Err(refuse(404, format!("The model `{m}` does not exist."), Some("model")))
         }
     }
 }
 
 /// The body, for this model only.
-pub(crate) fn parse<T: DeserializeOwned + Bagged>(
+pub(crate) fn parse<T: DeserializeOwned + Bagged>(model: &Model, body: &[u8]) -> Result<T, Refusal> {
+    let body = object(body)?;
+    check_model(model, body.get("model"), |m| m == model.info.name)?;
+    fields(model, body)
+}
+
+/// The body, accepting this model or its LLM companion.
+pub(crate) fn parse_llm<T: DeserializeOwned + Bagged>(
     model: &Model,
     body: &[u8],
-) -> Result<T, Refusal> {
+) -> Result<(T, String), Refusal> {
     let body = object(body)?;
-    check_model(model, body.get("model"))?;
-    fields(model, body)
+    let name = check_model(model, body.get("model"), |m| model.accepts_llm(m))?;
+    Ok((fields(model, body)?, name))
 }
 
 /// Validates unknown fields in `top` and `nested` against `model.strict`.
@@ -890,7 +897,7 @@ pub(crate) fn parse_embeddings(
 ) -> Result<(Vec<EmbedInput>, EmbedOptions, bool), Refusal> {
     let req: EmbedRequest<'_> =
         serde_json::from_slice(body).map_err(|e| refuse(400, e.to_string(), None))?;
-    check_model(model, req.model.as_ref())?;
+    check_model(model, req.model.as_ref(), |m| m == model.info.name)?;
     let mut nested = Vec::new();
     for (i, msg) in req.messages.iter().flatten().enumerate() {
         nested.extend(msg.extra.iter().map(|k| format!("messages[{i}].{k}")));

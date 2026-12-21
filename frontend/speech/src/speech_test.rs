@@ -17,7 +17,6 @@ use tessera_tasks::api::*;
 
 const CB: usize = 10;
 const SEM0: i32 = 248_099;
-
 struct ByteTokens;
 impl Tokens for ByteTokens {
     fn encode(&self, s: &str) -> Result<Vec<u32>, Error> {
@@ -27,7 +26,25 @@ impl Tokens for ByteTokens {
         ids.iter().map(|&b| b as u8 as char).collect()
     }
 }
-
+impl Generator for ByteTokens {
+    fn generate(&self, _: Vec<u32>, _: Params, _: Sink) -> Result<(), Error> {
+        Ok(())
+    }
+}
+impl StreamAsr for ByteTokens {
+    fn info(&self) -> StreamAsrInfo {
+        StreamAsrInfo {
+            model: "nemotron_asr_stream",
+            sample_rate: 16_000,
+            frame_ms: 80,
+            default_lookahead: 0,
+            supported_lookaheads: vec![0],
+        }
+    }
+    fn open_stream(&self, _: &StreamAsrConfig) -> Result<Box<dyn AsrStream>, Error> {
+        Err("unused".into())
+    }
+}
 struct MockSpeech(Option<(u16, &'static str)>);
 impl Speech for MockSpeech {
     fn info(&self) -> SpeechInfo {
@@ -41,31 +58,15 @@ impl Speech for MockSpeech {
             model: "drama-3",
         }
     }
-    fn synthesize(
-        &self,
-        _: Vec<i32>,
-        _: usize,
-        p: SpeechParams,
-        mut s: SpeechSink,
-    ) -> Result<(), Error> {
+    fn synthesize(&self, _: Vec<i32>, _: usize, p: SpeechParams, mut s: SpeechSink) -> Result<(), Error> {
         if let Some((status, msg)) = self.0 {
-            let _ = s(SpeechStep::Error {
-                status,
-                message: msg.into(),
-            });
+            let _ = s(SpeechStep::Error { status, message: msg.into() });
             return Ok(());
         }
         let codes = if p.emit_codes { vec![7; CB] } else { vec![] };
-        let chunk = SpeechChunk {
-            frames: 1,
-            pcm: vec![1, 0, 2, 0, 3, 0, 4, 0],
-            codes,
-        };
+        let chunk = SpeechChunk { frames: 1, pcm: vec![1, 0, 2, 0, 3, 0, 4, 0], codes };
         if s(SpeechStep::Chunk(chunk)) {
-            let _ = s(SpeechStep::Done {
-                finish: Finish::Stop,
-                frames: 1,
-            });
+            let _ = s(SpeechStep::Done { finish: Finish::Stop, frames: 1 });
         }
         Ok(())
     }
@@ -74,22 +75,16 @@ impl Speech for MockSpeech {
         Ok((0..CB as i32).collect())
     }
 }
-
 fn mock_model(speech: Option<Arc<dyn Speech>>) -> Model {
-    let info = Info {
-        name: "drama-3".into(),
-        context: 4096,
-    };
-    Model {
-        speech,
-        ..Model::new(info, Arc::new(ByteTokens))
-    }
+    let info = Info { name: "drama-3".into(), context: 4096 };
+    Model { speech, ..Model::new(info, Arc::new(ByteTokens)) }
 }
-
 fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8>) {
+    let (path, query) = p.split_once('?').unwrap_or((p, ""));
     let req = Request {
         method: m.into(),
-        path: p.into(),
+        path: path.into(),
+        query: query.into(),
         body: body.as_bytes().to_vec(),
         ..Request::default()
     };
@@ -101,15 +96,12 @@ fn call(model: &Model, dir: &Path, m: &str, p: &str, body: &str) -> (u16, Vec<u8
     };
     (resp.status, bytes)
 }
-
 fn arr(v: &Value) -> &[Value] {
     v.as_array().unwrap()
 }
-
 fn txt<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap()
 }
-
 fn flat(v: &Value) -> Vec<i32> {
     let mut out = Vec::new();
     for r in arr(v) {
@@ -119,16 +111,13 @@ fn flat(v: &Value) -> Vec<i32> {
     }
     out
 }
-
 fn sink_once(tx: mpsc::Sender<SpeechStep>) -> SpeechSink {
     Box::new(move |s| {
         let _ = tx.send(s);
         false
     })
 }
-
 type Drained = (Vec<(usize, usize, usize)>, Option<(Finish, usize)>);
-
 fn drain_steps(rx: mpsc::Receiver<SpeechStep>) -> Drained {
     let (mut chunks, mut fin) = (vec![], None);
     for step in rx {
@@ -143,7 +132,6 @@ fn drain_steps(rx: mpsc::Receiver<SpeechStep>) -> Drained {
     }
     (chunks, fin)
 }
-
 #[test]
 fn golden_cases() {
     let raw = include_str!("../tests/cases/drama3_golden.json");
@@ -271,15 +259,36 @@ fn speech_routes() {
     let fm = mock_model(Some(Arc::new(MockSpeech(Some((503, "busy"))))));
     let r = go(&fm, "POST", p_sp, r#"{"input":"hi","stream":true}"#);
     assert_eq!(r.0, 503);
+    let live_stub = Arc::new(ByteTokens);
+    let mut live = mock_model(Some(Arc::new(MockSpeech(None))));
+    live.info.name = "qwen4-35b-a3b-live".into();
+    live.generator = Some(live_stub.clone());
+    live.stream_asr = Some(live_stub);
+    for (n, want) in [
+        ("qwen4-35b-a3b-live", 200),
+        ("drama-3", 200),
+        ("qwen4-35b-a3b", 404),
+        ("nemotron-3.5-asr-0.6b", 404),
+    ] {
+        let sp_req = format!(r#"{{"model":"{n}","input":"Hi"}}"#);
+        let vc_req = format!(r#"{{"model":"{n}","name":"lv","text":"Hi.","audio":"{b64}"}}"#);
+        let got = (
+            go(&live, "POST", p_sp, &sp_req).0,
+            go(&live, "GET", &format!("{p_vc}?model={n}"), "").0,
+            go(&live, "POST", p_vc, &vc_req).0,
+        );
+        assert_eq!(got, (want, want, want));
+    }
+    let del_bad = format!("{p_vc}/lv?model=nemotron-3.5-asr-0.6b");
+    let del_ok = format!("{p_vc}/lv?model=drama-3");
+    assert_eq!((go(&live, "DELETE", &del_bad, "").0, go(&live, "DELETE", &del_ok, "").0), (404, 200));
 }
-
 #[derive(Default)]
 struct Trace {
     off: Vec<usize>,
     dec: Vec<usize>,
     log: Vec<String>,
 }
-
 struct FakeRunner(Vec<usize>, Arc<Mutex<Trace>>, Option<usize>, usize);
 impl FakeRunner {
     fn load(&mut self, kind: &str, s: usize, r: &[i32]) -> Result<(), String> {
@@ -334,7 +343,6 @@ impl Runner for FakeRunner {
         self.1.lock().unwrap().off.push(s);
     }
 }
-
 struct FakeCodec(Arc<Mutex<Trace>>, Option<Vec<i16>>);
 impl Codec for FakeCodec {
     fn reset_slot(&mut self, _: usize) -> Result<(), String> {
@@ -370,7 +378,6 @@ impl Codec for FakeCodec {
         Ok(vec![pcm.len() as i32; CB])
     }
 }
-
 fn spawn_fake(fail_bb: Option<usize>) -> (Scheduler, Arc<Mutex<Trace>>) {
     let tr = Arc::new(Mutex::new(Trace::default()));
     let mut info = MockSpeech(None).info();
@@ -385,13 +392,11 @@ fn spawn_fake(fail_bb: Option<usize>) -> (Scheduler, Arc<Mutex<Trace>>) {
     let sc = Scheduler::spawn(4, vec![1, 1, 2, 4], Arc::new(ByteTokens), voices, mk).unwrap();
     (sc, tr)
 }
-
 fn say(c: &mut dyn SpeechClauses, text: &str) -> mpsc::Receiver<SpeechStep> {
     let (tx, rx) = mpsc::channel();
     c.say(text, Box::new(move |s| tx.send(s).is_ok())).unwrap();
     rx
 }
-
 fn clause_params(max_frames: usize) -> SpeechParams {
     SpeechParams {
         max_frames,
@@ -404,7 +409,6 @@ fn clause_params(max_frames: usize) -> SpeechParams {
         emit_codes: false,
     }
 }
-
 #[test]
 fn clauses_keep_state() {
     let (sc, tr) = spawn_fake(None);
@@ -418,7 +422,6 @@ fn clauses_keep_state() {
     assert!(log.contains("append:<|im_end|>\n<|im_start|>user\n<|speaker:0|> two<|im_end|>"));
     assert_eq!(log.matches("reset").count(), 1);
 }
-
 #[test]
 fn clauses_free_slots() {
     let (sc, _) = spawn_fake(None);
@@ -439,7 +442,6 @@ fn clauses_free_slots() {
     let end = long.into_iter().last();
     assert!(matches!(end, Some(SpeechStep::Error { message, .. }) if message.contains("full")));
 }
-
 #[test]
 fn sched_flow() {
     assert_eq!(parse_strides(None).unwrap(), vec![1, 1, 2, 4]);
@@ -480,7 +482,6 @@ fn sched_flow() {
     drop(sc2);
     overlapped_slot(&tr2.lock().unwrap().log);
 }
-
 /// Returns the slot whose first launch overlaps one backbone step.
 fn overlapped_slot(log: &[String]) -> usize {
     let at = log.iter().position(|e| e.starts_with("launch:[")).unwrap();
@@ -498,9 +499,7 @@ fn overlapped_slot(log: &[String]) -> usize {
     assert_eq!(&log[at..at + 3], want);
     slot
 }
-
 const Q3_CB: usize = 16;
-
 type Q3Gate = Arc<(Mutex<u8>, std::sync::Condvar)>;
 struct FakeQ3Model(
     Vec<usize>,
@@ -542,7 +541,6 @@ impl Q3Model for FakeQ3Model {
         self.3.1.notify_all();
     }
 }
-
 struct FakeQ3Audio(Arc<Mutex<Vec<(usize, usize, bool)>>>, Option<Vec<i16>>);
 impl Q3Audio for FakeQ3Audio {
     fn reset_slot(&mut self, _: usize) -> Result<(), String> {
@@ -573,7 +571,6 @@ impl Q3Audio for FakeQ3Audio {
         Ok(Some(vec![pcm.len() as f32; 3]))
     }
 }
-
 #[test]
 fn qwen3_tts_flow() {
     let raw_pcm = [8192i16, -8192, 4096, 0].map(i16::to_le_bytes).concat();

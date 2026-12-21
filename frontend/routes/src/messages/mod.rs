@@ -462,11 +462,11 @@ struct Started {
 /// Starts one Anthropic `/v1/messages` generation.
 fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
     let mut input: Input = serde_json::from_slice(body).map_err(|e| Fail::bad(e.to_string()))?;
-    if let Some(name) = &input.model
-        && *name != model.info.name
-    {
-        return Err(Fail::missing(format!("model `{name}` does not exist")));
-    }
+    let echoed = match &input.model {
+        Some(name) if model.accepts_llm(name) => name.clone(),
+        Some(name) => return Err(Fail::missing(format!("model `{name}` does not exist"))),
+        None => model.info.name.clone(),
+    };
     if input.max_tokens == 0 {
         return Err(Fail::bad("max_tokens must be at least 1"));
     }
@@ -593,7 +593,7 @@ fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
     meter.admit();
     Ok(Started {
         id,
-        model: model.info.name.clone(),
+        model: echoed,
         input_tokens,
         stream: input.stream,
         parser,

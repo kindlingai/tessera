@@ -37,10 +37,6 @@ pub fn route(model: &Model, req: &Request) -> Response {
             None,
         );
     };
-    let headers = match tessera_ws::accept(req, &["realtime"]) {
-        Ok(headers) => headers,
-        Err(why) => return error_response(426, "UpgradeRequired", why, None),
-    };
     let intent = match req.query_param("intent").as_deref() {
         None if model.generator.is_some() => SessionIntent::Conversation,
         None | Some("transcription") => SessionIntent::Transcription,
@@ -53,6 +49,28 @@ pub fn route(model: &Model, req: &Request) -> Response {
                 Some("intent"),
             );
         }
+    };
+    let session_model = match req.query_param("model").filter(|s| !s.is_empty()) {
+        Some(asked) if model.is_live() => {
+            let ok = match intent {
+                SessionIntent::Conversation => asked == model.info.name,
+                SessionIntent::Transcription => model.accepts_stt(&asked),
+            };
+            if !ok {
+                return error_response(
+                    404,
+                    "NotFoundError",
+                    &format!("The model `{asked}` does not exist."),
+                    Some("model"),
+                );
+            }
+            asked
+        }
+        _ => model.info.name.clone(),
+    };
+    let headers = match tessera_ws::accept(req, &["realtime"]) {
+        Ok(headers) => headers,
+        Err(why) => return error_response(426, "UpgradeRequired", why, None),
     };
     let lookahead = match req.query_param("lookahead") {
         None => None,
@@ -87,7 +105,7 @@ pub fn route(model: &Model, req: &Request) -> Response {
     };
     let mut sess = match RealtimeSession::open(
         asr.clone(),
-        model.info.name.clone(),
+        session_model,
         intent,
         config,
         speaker_diarization,

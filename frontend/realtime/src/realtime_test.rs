@@ -351,8 +351,8 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     let (tx2, r2) = std::sync::mpsc::channel();
     let mut lm = crate::realtime_test::model(stub.clone());
     lm.chat = Some(Arc::new(crate::prefill_test::Bytes));
-    lm.generator = Some(Arc::new(Answers(tx2, true)));
-    let mut ls = start_ws(stub, Some(lm));
+    lm.generator = Some(Arc::new(Answers(tx2.clone(), true)));
+    let mut ls = start_ws(stub.clone(), Some(lm));
     assert_eq!(read_json(&mut ls)["type"], "session.created");
     let spec = r#"{"type":"session.update","session":{"input_audio_format":"pcm16_16k","turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":0,"create_response":true}}}"#;
     assert_eq!(ask(&mut ls, spec)["type"], "session.updated");
@@ -367,8 +367,26 @@ fn conversation(mut model: Model, stub: Arc<Mock>) {
     let end = until(&mut ls, &["response.done"]);
     assert!(end.iter().all(|e| e["type"] != "error"));
     assert_eq!(end.last().unwrap()["response"]["status"], "completed");
+    let mut cm = crate::realtime_test::model(stub.clone());
+    cm.info.name = "qwen4-35b-a3b-live".into();
+    cm.stream_asr = Some(stub);
+    cm.generator = Some(Arc::new(Answers(tx2, false)));
+    let cm = Arc::new(cm);
+    for (q, ok) in [
+        ("intent=conversation&model=mock_asr", false),
+        ("intent=transcription&model=qwen4-35b-a3b", false),
+        ("intent=transcription&model=mock_asr", true),
+    ] {
+        let m = cm.clone();
+        let (mut s, h) = handshake(q, move |r| route(&m, r));
+        let pre: &[u8] = if ok { b"HTTP/1.1 101 " } else { b"HTTP/1.1 404 " };
+        assert!(h.starts_with(pre));
+        if ok {
+            let ev = read_json(&mut s);
+            assert_eq!(ev["session"]["input_audio_transcription"]["model"], "mock_asr");
+        }
+    }
 }
-
 fn until(s: &mut TcpStream, stop: &[&str]) -> Vec<Value> {
     let mut out = Vec::new();
     loop {
@@ -504,7 +522,6 @@ fn barge_in(stub: Arc<Mock>) {
     sink4(done_step("!"));
     until(&mut s, &["response.done"]);
 }
-
 struct StubDiar(usize);
 impl DiarStream for StubDiar {
     fn push_pcm_16k(&mut self, pcm: &[f32]) -> Result<Vec<DiarFrameChunk>, Error> {
@@ -528,7 +545,6 @@ impl DiarStream for StubDiar {
         Ok(())
     }
 }
-
 #[test]
 fn realtime_live_speaker_tags() {
     let mut s = start_ws(Arc::new(Mock(true)), None);
@@ -545,35 +561,20 @@ fn realtime_live_speaker_tags() {
     assert_eq!(d["words"][0]["speaker"], d["speaker"]);
     send_frame(&mut s, 0x8, &1000u16.to_be_bytes());
     let _ = s.read_to_end(&mut Vec::new());
-
     use crate::nemotron::{allowed_speakers, assemble_diarization, spans_to_diarization};
     use tessera_bundle::family::{nemotron_asr_stream::TimedWord, nemotron_diar::DiarOutput};
     use tessera_engine::nemotron_transcribe::align::DiarSpan;
     let p = [
         0.9, 0.1, 0., 0., 0.9, 0.1, 0., 0., 0.1, 0.9, 0., 0., 0., 0., 0.8, 0.,
     ];
-    let sp = |speaker, start, end| DiarSpan {
-        speaker,
-        start,
-        end,
-    };
-    let tw = |w: &str, start, end| TimedWord {
-        word: w.into(),
-        start,
-        end,
-    };
+    let sp = |speaker, start, end| DiarSpan { speaker, start, end };
+    let tw = |w: &str, start, end| TimedWord { word: w.into(), start, end };
     let spans = [sp(0, 0.0, 0.2), sp(1, 0.2, 0.3), sp(2, 0.3, 0.4)];
     let keep = allowed_speakers(&p, 4, 4, Some(2));
     assert_eq!(keep, [true, true, false, false]);
     let solo = spans_to_diarization(&spans, &keep, 0.4, Some("en".into()));
     assert_eq!((solo.speakers.len(), solo.segments.len()), (2, 2));
-    let diar = DiarOutput {
-        probs: p.to_vec(),
-        frames: 4,
-        num_speakers: 4,
-        frame_sec: 0.1,
-        segments: spans.to_vec(),
-    };
+    let diar = DiarOutput { probs: p.to_vec(), frames: 4, num_speakers: 4, frame_sec: 0.1, segments: spans.to_vec() };
     let mut req = DiarizeRequest {
         pcm_16k: vec![],
         duration: 0.4,
@@ -585,11 +586,7 @@ fn realtime_live_speaker_tags() {
         temperature: 0.0,
         timestamps: false,
     };
-    let ws = vec![
-        tw("hi", 0.0, 0.1),
-        tw("there", 0.1, 0.2),
-        tw("bob", 0.2, 0.3),
-    ];
+    let ws = vec![tw("hi", 0.0, 0.1), tw("there", 0.1, 0.2), tw("bob", 0.2, 0.3)];
     let o = assemble_diarization(&diar, "hi there bob".into(), ws, &req);
     let (s0, s1) = (&o.segments[0], &o.segments[1]);
     let w0 = s0.words.as_ref().unwrap().len();

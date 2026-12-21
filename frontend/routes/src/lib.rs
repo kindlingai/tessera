@@ -63,7 +63,11 @@ impl Models {
                 .ok()
                 .and_then(|n| n.model)
         });
-        let found = asked.and_then(|m| self.named.iter().find(|(name, _)| *name == m));
+        let found = asked.and_then(|m| {
+            self.named
+                .iter()
+                .find(|(name, slot)| *name == m || slot.get().is_some_and(|s| s.has_model(&m)))
+        });
         found.map_or(first, |(_, slot)| slot)
     }
 
@@ -290,15 +294,75 @@ pub fn step(event: &Event) -> Value {
     })
 }
 
-/// One loaded model's OpenAI card, with its seat's numbers.
-fn card(m: &Model, turns: Option<&Turns>) -> Value {
-    let mut out = json!({
-        "id": m.info.name,
+fn card_base(id: &str, m: &Model) -> Value {
+    json!({
+        "id": id,
         "object": "model",
         "created": m.created,
         "owned_by": "tessera",
         "root": m.info.name,
-    });
+    })
+}
+
+fn fill_llm(out: &mut Value, m: &Model, g: &dyn tessera_tasks::api::Generator) {
+    let response = m.chat.as_ref().and_then(|c| c.response());
+    out["chat"] = m.chat.as_deref().is_some_and(|c| c.has_template()).into();
+    out["tools"] = response.is_some_and(|p| p.supports_tools()).into();
+    out["reasoning"] = response.is_some_and(|p| p.supports_thinking()).into();
+    out["guided"] = g.supports_guided_formats().into();
+    if let Some(effort) = &m.default_effort {
+        out["default_reasoning_effort"] = effort.as_str().into();
+    }
+    if let Some(budget) = m.default_thinking_budget {
+        out["default_thinking_budget"] = budget.into();
+    }
+    if !m.default_sampling.is_empty() {
+        out["default_sampling"] = json!(m.default_sampling);
+    }
+    if let Some(slots) = m.slots {
+        out["slots"] = slots.into();
+    }
+    if let Some(kv) = m.kv_cache_tokens {
+        out["kv_cache_tokens"] = kv.into();
+    }
+    if let Some(vm) = g.vision_model() {
+        out["vision"] = true.into();
+        out["vision_model"] = vm.into();
+    }
+    if let Some(am) = g.audio_model() {
+        out["audio"] = true.into();
+        out["audio_model"] = am.into();
+    }
+}
+
+fn fill_speech(out: &mut Value, s: &dyn tessera_tasks::api::Speech) {
+    let info = s.info();
+    out["speech"] = true.into();
+    out["speech_model"] = info.model.into();
+    out["sample_rate"] = info.sample_rate.into();
+    out["codebooks"] = info.codebooks.into();
+}
+
+fn fill_asr(out: &mut Value, a: &dyn tessera_tasks::api::StreamAsr, conversation: bool) {
+    let info = a.info();
+    out["realtime"] = true.into();
+    out["transcribe"] = true.into();
+    if conversation {
+        out["conversation"] = true.into();
+    }
+    out["stream_asr_model"] = info.model.into();
+    out["stream_asr_sample_rate"] = info.sample_rate.into();
+    out["stream_asr_frame_ms"] = info.frame_ms.into();
+    out["stream_asr_default_lookahead"] = info.default_lookahead.into();
+    out["stream_asr_lookaheads"] = info.supported_lookaheads.into();
+    if a.open_vad().is_some() {
+        out["vad"] = "silero_vad".into();
+    }
+}
+
+/// One loaded model's OpenAI card, with its seat's numbers.
+fn card(m: &Model, turns: Option<&Turns>) -> Value {
+    let mut out = card_base(&m.info.name, m);
     let has_context = m.generator.is_some()
         || m.embed.is_some()
         || m.decide.is_some()
@@ -309,34 +373,7 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         out["context_length"] = m.info.context.into();
     }
     if let Some(g) = m.generator.as_deref() {
-        let response = m.chat.as_ref().and_then(|c| c.response());
-        out["chat"] = m.chat.as_deref().is_some_and(|c| c.has_template()).into();
-        out["tools"] = response.is_some_and(|p| p.supports_tools()).into();
-        out["reasoning"] = response.is_some_and(|p| p.supports_thinking()).into();
-        out["guided"] = g.supports_guided_formats().into();
-        if let Some(effort) = &m.default_effort {
-            out["default_reasoning_effort"] = effort.as_str().into();
-        }
-        if let Some(budget) = m.default_thinking_budget {
-            out["default_thinking_budget"] = budget.into();
-        }
-        if !m.default_sampling.is_empty() {
-            out["default_sampling"] = json!(m.default_sampling);
-        }
-        if let Some(slots) = m.slots {
-            out["slots"] = slots.into();
-        }
-        if let Some(kv) = m.kv_cache_tokens {
-            out["kv_cache_tokens"] = kv.into();
-        }
-        if let Some(vm) = g.vision_model() {
-            out["vision"] = true.into();
-            out["vision_model"] = vm.into();
-        }
-        if let Some(am) = g.audio_model() {
-            out["audio"] = true.into();
-            out["audio_model"] = am.into();
-        }
+        fill_llm(&mut out, m, g);
     }
     if let Some(e) = m.embed.as_deref() {
         out["embed"] = true.into();
@@ -355,27 +392,10 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         }
     }
     if let Some(s) = m.speech.as_deref() {
-        let info = s.info();
-        out["speech"] = true.into();
-        out["speech_model"] = info.model.into();
-        out["sample_rate"] = info.sample_rate.into();
-        out["codebooks"] = info.codebooks.into();
+        fill_speech(&mut out, s);
     }
     if let Some(a) = m.stream_asr.as_deref() {
-        let info = a.info();
-        out["realtime"] = true.into();
-        out["transcribe"] = true.into();
-        if m.generator.is_some() {
-            out["conversation"] = true.into();
-        }
-        out["stream_asr_model"] = info.model.into();
-        out["stream_asr_sample_rate"] = info.sample_rate.into();
-        out["stream_asr_frame_ms"] = info.frame_ms.into();
-        out["stream_asr_default_lookahead"] = info.default_lookahead.into();
-        out["stream_asr_lookaheads"] = info.supported_lookaheads.into();
-        if a.open_vad().is_some() {
-            out["vad"] = "silero_vad".into();
-        }
+        fill_asr(&mut out, a, m.generator.is_some());
     }
     if let Some(d) = m.detect.as_deref() {
         let info = d.info();
@@ -403,6 +423,30 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
     out
 }
 
+fn all_cards(m: &Model, turns: Option<&Turns>) -> Vec<Value> {
+    let mut out = vec![card(m, turns)];
+    if let (Some(id), Some(g)) = (m.llm_companion(), m.generator.as_deref()) {
+        let mut c = card_base(&id, m);
+        if m.info.context > 0 {
+            c["max_model_len"] = m.info.context.into();
+            c["context_length"] = m.info.context.into();
+        }
+        fill_llm(&mut c, m, g);
+        out.push(c);
+    }
+    if let (Some(id), Some(a)) = (m.stt_companion(), m.stream_asr.as_deref()) {
+        let mut c = card_base(id, m);
+        fill_asr(&mut c, a, false);
+        out.push(c);
+    }
+    if let (Some(id), Some(s)) = (m.tts_companion(), m.speech.as_deref()) {
+        let mut c = card_base(id, m);
+        fill_speech(&mut c, s);
+        out.push(c);
+    }
+    out
+}
+
 /// Decodes `%XX` escapes in a URL path segment.
 pub(crate) use http::decode_pct as decode_id;
 
@@ -410,7 +454,7 @@ pub(crate) use http::decode_pct as decode_id;
 fn cards<'a>(slots: impl Iterator<Item = &'a Slot>, turns: Option<&Turns>) -> Response {
     let data: Vec<Value> = slots
         .filter_map(|slot| slot.get())
-        .map(|m| card(m, turns))
+        .flat_map(|m| all_cards(m, turns))
         .collect();
     match data.is_empty() {
         true => refuse(503, "the model is loading", None).into(),
@@ -432,8 +476,12 @@ fn model_card<'a>(
     if id.is_empty() {
         return refuse(404, "no such route", None).into();
     }
-    match loaded.into_iter().find(|m| m.info.name == id) {
-        Some(m) => Response::json(200, &card(m, turns)),
+    let found = loaded
+        .into_iter()
+        .flat_map(|m| all_cards(m, turns))
+        .find(|c| c["id"] == id);
+    match found {
+        Some(found) => Response::json(200, &found),
         None => refuse(
             404,
             format!("The model `{id}` does not exist."),
@@ -445,7 +493,7 @@ fn model_card<'a>(
 
 fn tokenize(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {
-        let tokens = match wire::parse(m, body)? {
+        let tokens = match wire::parse_llm(m, body)?.0 {
             Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
             Tokenize::Chat { messages, .. } => {
                 let auto = &ToolChoice::Auto;
@@ -460,7 +508,7 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
 
 fn detokenize(slot: &Slot, body: &[u8]) -> Response {
     reply(slot, |m| {
-        let d: Detokenize = wire::parse(m, body)?;
+        let (d, _): (Detokenize, _) = wire::parse_llm(m, body)?;
         Ok(json!({"prompt": m.tokens.decode(&d.tokens)}))
     })
 }
