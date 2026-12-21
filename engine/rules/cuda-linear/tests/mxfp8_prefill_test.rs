@@ -304,6 +304,21 @@ fn prefill_knobs() {
         "red_min_blocks=8",
     ];
     let p1 = run(512, 256, 1024, K128, ovr);
+    let small = ["tile_128s=1", "min_blocks=1", "prep_warp_quads=1"];
+    for n in [4096, 12288] {
+        let p = run(2048, n, 3072, K256, &small);
+        assert_eq!(names(&p), [KPREP, K128]);
+        assert_eq!(p.steps[0].kernel.shape(), Some(Shape::grid((24, 128), 128)));
+        assert_eq!(p.steps[0].kernel.needs().group_bytes, 64);
+        assert!(pfx(&p.steps[0]).contains("CMX_PREP_WARP_QUADS 1"));
+        assert!(pfx(&p.steps[1]).contains("CMX_128_MIN_BLK 1"));
+        let big = run(2048, n, 3072, K128, &["tile_128s=2"]);
+        assert_eq!(names(&big), [KPREP, K256]);
+        assert_eq!(
+            big.steps[0].kernel.shape(),
+            Some(Shape::grid((24, 64), 256))
+        );
+    }
     assert!(pfx(&p1.steps[0]).contains("#define CMX_EVICT 0"));
     assert!(pfx(&p1.steps[0]).contains("#define CMX_PREP_MIN_BLK 8"));
     assert!(pfx(&p1.steps[1]).contains("#define CMX_128_MIN_BLK 2"));
@@ -424,6 +439,14 @@ fn mxfp8_multi_lowering() {
     let qkv = multi_graph(8192, &ws, DType::F32, false);
     let fused = multi_graph(8192, &ws, DType::Bf16, true);
     let dev = multi_dev(&["w0", "w1", "w2"], "mxfp8");
+    let tuned = with_knobs(
+        dev.clone(),
+        "cuda_mm_mxfp8_prefill",
+        &["prep_warp_quads=1", "min_blocks=1"],
+    );
+    let p = low(&fused, 512, &tuned);
+    assert_eq!(p.steps[0].kernel.shape(), Some(Shape::grid((64, 32), 128)));
+    assert!(step_text(&p.steps[1]).contains("#define CMX_128_MIN_BLK 1"));
     for (g, m, want) in [
         (&qkv, 2048u64, &shared[..]),
         (&qkv, 1536, &shared),
@@ -553,13 +576,13 @@ fn mxfp8_k32_prefill_lowering() {
         pfx(&p576.steps[1]),
         p576.steps[1].kernel.needs().group_bytes,
     );
-    assert!(k64.contains("CMX_K64 1") && gb == 37_936);
+    assert!(k64.contains("CMX_K64 1") && gb == 38_000);
     let p608 = low(&mm_graph(5120, 608, false, DType::Bf16), 256, &bf);
     let (k64, gb) = (
         pfx(&p608.steps[1]),
         p608.steps[1].kernel.needs().group_bytes,
     );
-    assert!(!k64.contains("CMX_K64") && gb == 46_128);
+    assert!(!k64.contains("CMX_K64") && gb == 46_176);
     let p256 = low(
         &mm_graph(5120, 576, false, DType::Bf16),
         2048,

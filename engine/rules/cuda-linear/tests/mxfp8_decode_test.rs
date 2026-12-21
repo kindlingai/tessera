@@ -442,6 +442,20 @@ fn decode_knobs() {
         let p = run_plan(&sm120, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
     }
+    let dev = sm120.clone().favoring("cuda_mxfp8_decode_narrow");
+    for m in 2..=4 {
+        let p = plain(&dev, m, 256, 3072, true);
+        let k = &p.steps[0].kernel;
+        assert_eq!(k.shape(), Some(Shape::grid((256, 1), 192)));
+        assert_eq!(k.needs().group_bytes, 24 * (136 + m as usize));
+        assert!(hdr(&p).contains("MXD_NAR4_WARPS 6"));
+    }
+    for (k, kv, w) in [(3072, "nar4_warps=7", 7), (4096, "nar8_warps=5", 5)] {
+        let d = with_knobs(dev.clone(), "cuda_mxfp8_decode", &[kv]);
+        let p = plain(&d, 2, 256, k, true);
+        let shape = p.steps[0].kernel.shape();
+        assert_eq!(shape, Some(Shape::grid((256, 1), 32 * w)));
+    }
     let sm120_m4 = with_knobs(sm120, "cuda_mxfp8_decode", &["max_rows=4"]);
     assert_eq!(
         step_entry(&run_plan(&sm120_m4, 4, 8192, 2048, true, Epi::Plain).steps[0]),

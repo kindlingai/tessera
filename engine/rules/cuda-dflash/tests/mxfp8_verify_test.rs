@@ -8,7 +8,7 @@ use tessera_gpukit::backend::{Backend as Gpu, picked};
 use tessera_graph::{DType, Dim, DimName::Rows, Graph, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Source, lower};
+use tessera_lower::{Compute, Device, Limits, Pins, Plan, Platform, Shape, Source, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -142,9 +142,27 @@ fn verify_wins() {
         assert!(meta(&c(7, 0, &dk)).1.contains(want));
     }
     let (d120, d121) = (
-        dev_p("sm_120", 188, 1792e9, true, true, Compute::Bf16),
+        dev_p("sm_120", 170, 1502e9, true, true, Compute::Bf16),
         dev_p("sm_121", 48, 273e9, true, true, Compute::Bf16),
     );
+    for m in 5..=8 {
+        for (n, ks) in [(3072, 6), (4096, 3)] {
+            let p = lo(n, 3072, m, true, 0, &d120);
+            let (entry, src) = meta(&p);
+            assert_eq!(entry, es[3]);
+            assert_eq!(src.contains("MV_ONE_CHUNK 1"), ks == 6);
+            assert_eq!(
+                p.steps[0].kernel.shape(),
+                Some(Shape::grid((n as usize / 16 * ks, 1), 128))
+            );
+            assert_eq!(meta(&lo(n, 3072, m, true, 0, &d121)).0, es[2]);
+        }
+    }
+    let mut narrow = d120.clone().favoring(r);
+    ps(&mut narrow, "cuda_mxfp8_verify:splits=12");
+    ps(&mut narrow, "cuda_mxfp8_verify:fixed_splits=1");
+    let (_, half) = meta(&lo(256, 3072, 5, true, 0, &narrow));
+    assert!(half.contains("MV_ONE_HALF 1") && half.contains("MV_SPLITS 12"));
     for m in [8, 16] {
         let base = usize::from(m <= 8) * 2;
         let (e120, t120) = meta(&lo(2048, 4096, m, true, 0, &d120));
