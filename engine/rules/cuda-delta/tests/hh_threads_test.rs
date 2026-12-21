@@ -39,9 +39,10 @@ fn cuda_hh_thread_knobs() {
             assert!(d.knobs.clone().parse(&format!("{name}={v}")).is_err());
         }
     }
-    let split = tuned(&d, &[SPLIT]);
+    let v16 = tuned(&d, &["cuda_delta_hh_wy:rec_v_tile=2"]);
+    let split = tuned(&v16, &[SPLIT]);
     let p = plan(2048, &split);
-    let base = plan(2048, &d);
+    let base = plan(2048, &v16);
     check(
         &p.steps[1],
         "cuda_delta_hh_wy_prep_t384",
@@ -62,7 +63,14 @@ fn cuda_hh_thread_knobs() {
         assert_ne!(s.kernel.load_key(), base.steps[i].kernel.load_key());
         assert!(step_text(s).contains("#define CDH_WY_GROUPS 1\n"));
     }
-    let v8 = plan(2048, &tuned(&split, &["cuda_delta_hh_wy:rec_v_tile=1"]));
+    let v8 = plan(2048, &tuned(&d, &[SPLIT, "cuda_delta_hh_wy:rec_v_tile=1"]));
+    assert_eq!(
+        v8.steps[2].kernel.load_key(),
+        plan(2048, &d).steps[2].kernel.load_key()
+    );
+    for (plan, held) in [(&v8, 99.0), (&base, 104.0), (&p, 122.0)] {
+        assert_eq!(plan.steps[2].kernel.load(0).unwrap().trip.held, held);
+    }
     check(
         &v8.steps[2],
         "cuda_delta_hh_wy_v8",
@@ -84,7 +92,8 @@ fn cuda_hh_thread_knobs() {
             "CDH_THREADS",
         );
     }
-    let small = tuned(&d, &[SMALL]);
+    let wide = tuned(&d, &["cuda_delta_hh_dec:dec_narrow=0"]);
+    let small = tuned(&wide, &[SMALL]);
     for (r, mode, blocks) in [(1, "one128", 96), (8, "dec128", 96), (128, "128", 192)] {
         let p = plan(r, &small);
         check(
@@ -96,7 +105,7 @@ fn cuda_hh_thread_knobs() {
         );
         assert_ne!(
             p.steps[0].kernel.load_key(),
-            plan(r, &d).steps[0].kernel.load_key()
+            plan(r, &wide).steps[0].kernel.load_key()
         );
     }
     let src = step_text(&plan(4, &d).steps[0]);
@@ -108,7 +117,7 @@ fn cuda_hh_thread_knobs() {
     ] {
         assert!(src.contains(&format!("#define {def}\n")), "{def}");
     }
-    let mid = tuned(&d, &["cuda_delta_hh_dec:cdh_threads=49"]);
+    let mid = tuned(&wide, &["cuda_delta_hh_dec:cdh_threads=49"]);
     check(
         &plan(4, &mid).steps[0],
         "cuda_delta_hh_dec128_t64",

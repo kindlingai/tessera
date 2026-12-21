@@ -8,8 +8,8 @@ use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Read, Shape,
-    Source, Step, T, Tree, load_key, sites,
+    Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Platform,
+    Read, Shape, Source, Step, T, Tree, load_key, sites,
 };
 
 const KERNEL: &str = include_str!("delta_hh.cu");
@@ -50,6 +50,7 @@ tessera_lower::knob_table! {
     // First-row reduction needs 1, 2 or 4 warps.
     cdh_threads = 128, knob 32..=128;
     cdh_n16_threads = 64, knob 32..=64;
+    dec_narrow = 1, chip "sm_120";
     dec_narrow = 1, chip "sm_121";
 }
 
@@ -157,7 +158,7 @@ fn site_load_key(
     d: &sites::Delta,
     keeping: Keeping,
     io_flags: u8,
-    extra: Option<usize>,
+    extra: impl std::hash::Hash,
 ) -> u64 {
     load_key((
         mode,
@@ -493,7 +494,7 @@ fn wy_prep_launches(k: &CudaDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
     source = wy_src(self.groups, self.threads, wy_rec_entry(self)),
     launches = wy_rec_launches,
     load = wy_rec_load,
-    load_key = site_load_key(if self.v_tile == 8 { 2 } else { 3 }, &self.site, Keeping::Stores, self.io_flags, Some(self.groups * self.threads)),
+    load_key = site_load_key(if self.v_tile == 8 { 2 } else { 3 }, &self.site, Keeping::Stores, self.io_flags, (self.groups, self.threads)),
     pdl,
 )]
 struct CudaDeltaHhWyRec {
@@ -558,10 +559,10 @@ fn wy_rec_load(k: &CudaDeltaHhWyRec, _: usize) -> Option<Load> {
     let q_steps = (max_toks.min(16) * d.householder).div_ceil(8) + extra_q;
     let bf16_cta = (12.0 * l * dk + 6.0 * t * dk) * v;
     let tf32_cta = 7.0 * ((t_blocks * 2 + q_steps) as f64) * 256.0 * v;
-    let (smem, held) = if k.v_tile == 8 {
-        (WY_REC_SMEM_V8, 91.0)
-    } else {
-        (WY_REC_SMEM_V16, 96.0)
+    let (smem, held) = match (k.v_tile, k.threads) {
+        (8, _) => (WY_REC_SMEM_V8, 99.0),
+        (_, WY_SPLIT_THREADS) => (WY_REC_SMEM_V16, 122.0),
+        _ => (WY_REC_SMEM_V16, 104.0),
     };
     Some(Load {
         threads: active * d.heads * tiles * k.threads,
@@ -621,7 +622,27 @@ fn wy_rec_launches(k: &CudaDeltaHhWyRec, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>, wy: WyTune) -> Option<Vec<Draft>> {
+fn wy_auto_v8(site: &sites::Delta, chip: &str) -> bool {
+    if site.seqs != 1 {
+        return false;
+    }
+    if chip != "sm_120" {
+        return site.heads <= 16;
+    }
+    // Tree carries the chip name, not the live SM count.
+    let tiles = site.width.div_ceil(16);
+    site.width.div_ceil(8) > tiles
+        && Platform::preset("cuda", chip)
+            .is_some_and(|p| site.heads.saturating_mul(tiles) < p.units)
+}
+
+fn wy_drafts(
+    site: sites::Delta,
+    io_flags: u8,
+    reads: Vec<Read>,
+    wy: WyTune,
+    chip: &str,
+) -> Option<Vec<Draft>> {
     let rows = site.rows.most();
     if rows == 0
         || rows > WY_MAX_ROWS
@@ -635,7 +656,7 @@ fn wy_drafts(site: sites::Delta, io_flags: u8, reads: Vec<Read>, wy: WyTune) -> 
         return None;
     }
     let v_tile = match wy.rec_v_tile() {
-        0 if site.seqs == 1 && site.heads <= 16 => 8,
+        0 if wy_auto_v8(&site, chip) => 8,
         1 => 8,
         _ => 16,
     };
@@ -869,7 +890,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
             && site.heads.is_multiple_of(site.kv_heads)
             && tree.compute_at(at) == Compute::Bf16
             && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
-            && let Some(drafts) = wy_drafts(site, io_flags, reads.clone(), wy)
+            && let Some(drafts) = wy_drafts(site, io_flags, reads.clone(), wy, &tree.chip)
         {
             return Some(Ok(drafts));
         }

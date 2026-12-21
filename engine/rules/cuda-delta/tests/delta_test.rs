@@ -461,7 +461,7 @@ fn cuda_hh_wy_prefill() {
         row_entry(&g, 256, &dev.clone().on(cuda_plat("sm_75", 64))),
         old
     );
-    // TP=1 uses v16 and TP=2 single-seq uses v8.
+    // On sm_121, TP=1 uses v16 and TP=2 single-seq uses v8.
     let (g_tp1, g_tp2) = (
         hh_graph(1, [24, 24, 128, 64], 3),
         hh_graph(1, [12, 12, 128, 64], 3),
@@ -486,6 +486,10 @@ fn cuda_hh_wy_prefill() {
         ),
         vec![scan, prep, wy]
     );
+    let sm120 = dev.clone().on(cuda_plat("sm_120", 99));
+    assert_eq!(ents(&g_tp1, 256, &sm120), vec![scan, prep, wy8]);
+    let full = hh_graph(1, [24, 24, 128, 128], 3);
+    assert_eq!(ents(&full, 256, &sm120), vec![scan, prep, wy]);
     let lp256 = |gr: &Graph, dv: &Device| lower(gr, 0, &[(Rows, 256)], dv).unwrap();
     let p_g1 = lp256(&g, &tuned(&dev, &["cuda_delta_hh_wy:groups=1"]));
     assert!(step_text(&p_g1.steps[2]).contains("#define CDH_WY_GROUPS 1\n"));
@@ -758,6 +762,11 @@ fn cuda_hh_wy_prefill() {
     let run_live = |gr: &Graph, shape: [usize; 5], want_rec: &str, cases: &[(Vec<u32>, u64)]| {
         let gbf = retyped(gr.clone(), Bf, Bf);
         let lp = |n, dv: &Device| lower(&gbf, 0, &[(Rows, n)], dv).unwrap();
+        let dbf = if shape[3].is_multiple_of(16) {
+            dbf.clone()
+        } else {
+            tuned(&dbf, &["cuda_delta_hh_wy:rec_v_tile=2"])
+        };
         let p_fast = lp(257, &dbf);
         assert_eq!(step_entry(&p_fast.steps[2]), want_rec);
         let d_ref = tuned(&dbf, &off);
@@ -786,7 +795,12 @@ fn cuda_hh_wy_prefill() {
         (rst_pos, 714),
         (ov_pos, 715),
     ];
-    for (gr, h, want_rec) in [(&g_tp1, 24usize, wy), (&g_tp2, 12usize, wy8)] {
+    let tp1 = if dbf.platform.arch == "sm_120" {
+        wy8
+    } else {
+        wy
+    };
+    for (gr, h, want_rec) in [(&g_tp1, 24usize, tp1), (&g_tp2, 12usize, wy8)] {
         run_live(gr, [h, h, 128, 64, 3], want_rec, &tp_cases);
     }
     // Live checks for HH=2, HH=16, and width-24 v16 tail.
@@ -805,12 +819,13 @@ fn cuda_hh_wy_prefill() {
     }
 }
 
-/// Narrow-tile lowering: sm_121 selects N16 entries.
+/// Narrow-tile lowering on sm_120 and sm_121.
 #[test]
 fn cuda_hh_narrow_lowering() {
     let cu = include_str!("../src/delta_hh.cu");
     assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Rocm) == 0);
-    let sm120 = Device::guess(&Settings::default()).on(cuda_plat("sm_120", 99));
+    let sm90 = Device::guess(&Settings::default()).on(cuda_plat("sm_90", 99));
+    let sm120 = sm90.clone().on(cuda_plat("sm_120", 99));
     let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 99));
     let g = hh_graph(2, [2, 2, 128, 64], 3);
     let wide = ["cuda_delta_rows:wide_rows=16"];
@@ -828,59 +843,30 @@ fn cuda_hh_narrow_lowering() {
             s.kernel.launches(s)[0].shape
         );
     };
-    // Default chips keep 128-thread wide tiles.
-    chk(&g, 1, &sm120, "cuda_delta_hh_one128", 128, 4);
-    chk(&g, 4, &sm120, "cuda_delta_hh_dec128", 128, 4);
-    chk(
-        &g,
-        32,
-        &tuned(&sm120, &wide),
-        "cuda_delta_hh_wide128",
-        128,
-        4,
-    );
-    // sm_121 defaults to narrow 64-thread tiles.
-    chk(&g, 1, &sm121, "cuda_delta_hh_one128_n16", 64, 16);
-    chk(&g, 4, &sm121, "cuda_delta_hh_dec128_n16", 64, 16);
-    chk(
-        &g,
-        32,
-        &tuned(&sm121, &wide),
-        "cuda_delta_hh_wide128_n16",
-        64,
-        16,
-    );
+    let wide90 = tuned(&sm90, &wide);
+    chk(&g, 1, &sm90, "cuda_delta_hh_one128", 128, 4);
+    chk(&g, 4, &sm90, "cuda_delta_hh_dec128", 128, 4);
+    chk(&g, 32, &wide90, "cuda_delta_hh_wide128", 128, 4);
+    for dev in [&sm120, &sm121] {
+        let wide = tuned(dev, &wide);
+        chk(&g, 1, dev, "cuda_delta_hh_one128_n16", 64, 16);
+        chk(&g, 4, dev, "cuda_delta_hh_dec128_n16", 64, 16);
+        chk(&g, 32, &wide, "cuda_delta_hh_wide128_n16", 64, 16);
+    }
     // Explicit knob overrides in both directions.
-    chk(
-        &g,
-        4,
-        &tuned(&sm121, &["cuda_delta_hh_dec:dec_narrow=0"]),
-        "cuda_delta_hh_dec128",
-        128,
-        4,
-    );
-    chk(
-        &g,
-        4,
-        &tuned(&sm120, &narrow),
-        "cuda_delta_hh_dec128_n16",
-        64,
-        16,
-    );
+    let off = ["cuda_delta_hh_dec:dec_narrow=0"];
+    let standard = tuned(&sm121, &off);
+    let narrow = tuned(&sm90, &narrow);
+    chk(&g, 4, &standard, "cuda_delta_hh_dec128", 128, 4);
+    chk(&g, 4, &narrow, "cuda_delta_hh_dec128_n16", 64, 16);
     // BF16 entries follow the same selection.
     let f = BF16_FORM;
     let bp = Pins::all(f).activations(f).outputs(f);
     let gb = retyped(g.clone(), Bf, Bf);
-    let db = sm121.clone().pinned(bp);
+    let db = sm120.pinned(bp);
     chk(&gb, 4, &db, "cuda_delta_hh_dec128_n16_bf16", 64, 16);
-    chk(
-        &gb,
-        4,
-        &tuned(&db, &["cuda_delta_hh_dec:dec_narrow=0"]),
-        "cuda_delta_hh_dec128_bf16",
-        128,
-        4,
-    );
+    let standard = tuned(&db, &off);
+    chk(&gb, 4, &standard, "cuda_delta_hh_dec128_bf16", 128, 4);
 }
 
 /// GPU parity of N16 entries against the reference.

@@ -84,7 +84,7 @@ TESSERA_FN u32 hh_make_k_step(u32 tid, u32 hh) {
 // Transpose rounded planes from V pairs to row pairs.
 TESSERA_FN u32 hh_transpose(u32 x) {
     u32 y;
-    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(y) : "r"(x));
     return y;
 }
 

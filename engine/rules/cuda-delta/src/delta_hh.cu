@@ -362,8 +362,8 @@ TESSERA_FN void cdh_run(
 // Reserve registers for state and temporaries under tight occupancy pins.
 #define CDH_LIMIT(threads, groups, regs) ((groups) < 65536 / (threads) / (regs) ? (groups) : 65536 / (threads) / (regs))
 #define CDH_N16_RESIDENT CDH_LIMIT(CDH_N16_THREADS, CDH_N16_GROUPS, 128)
-#define CDH_C128_RESIDENT CDH_LIMIT(CDH_THREADS, CDH_C128_GROUPS, 160)
-#define CDH_C64_RESIDENT CDH_LIMIT(CDH_THREADS, CDH_C64_GROUPS, 96)
+#define CDH_C128_RESIDENT CDH_LIMIT(CDH_THREADS, CDH_C128_GROUPS, 128)
+#define CDH_C64_RESIDENT CDH_LIMIT(CDH_THREADS, CDH_C64_GROUPS, 72)
 
 #define DH_KERNEL_N16(SYM, DK, CH, VL, DEC, ONE, BF)                                              \
     extern "C" __global__ __launch_bounds__(CDH_N16_THREADS, CDH_N16_RESIDENT) void SYM(            \
