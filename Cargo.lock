@@ -4039,6 +4039,7 @@ dependencies = [
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
+ "tessera-registry",
  "tessera-run",
  "tessera-steps",
  "tessera-testkit",
