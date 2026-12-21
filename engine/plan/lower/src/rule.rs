@@ -360,6 +360,13 @@ tessera_registry::registry! {
     pub static DECLINES: All<Declines>;
 }
 
+fn none_declined(_: &Tree, _: &dyn Fn(&str) -> bool) -> Vec<String> {
+    Vec::new()
+}
+
+// A link section must hold one entry on Linux.
+register!([DECLINES]: All<Declines>, "none" => none_declined);
+
 /// Registers a rule. Selection then asks it at every node.
 #[macro_export]
 macro_rules! rule {
