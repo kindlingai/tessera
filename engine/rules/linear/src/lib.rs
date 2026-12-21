@@ -26,9 +26,6 @@ pub use tessera_device::{Dense, io, launch_args, trellis_form};
 pub use tiled::{BF16, PARTS, SCHEDULES, Schedule, Tiled};
 pub use turned::Turned;
 
-/// Packed f16 dot helpers that trellis and MoE kernels share.
-pub const DOT_CUH: (&str, &str) = ("dot.cuh", include_str!("dot.cuh"));
-
 use tessera_graph::DimName;
 use tessera_lower::Tree;
 use tessera_lower::module::Target;
