@@ -14,11 +14,7 @@ use tessera_testkit::Noise;
 use tessera_testkit::graphs::push_node;
 use tessera_trace::{Act, EntryKind, Linear, Model, Role};
 
-pub use tessera_rule_cases::testing::cuda::{
-    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, with_knobs,
-};
 use tessera_rule_cases::testing::logits;
-pub use tessera_rule_cases::testing::picked::act_in;
 
 /// Epilogue after the matmul in `lin_graph`.
 #[derive(Clone, Copy, Debug)]

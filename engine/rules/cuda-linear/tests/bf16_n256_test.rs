@@ -10,7 +10,7 @@ use tessera_graph::{DType, Graph};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
-use tessera_rule_cases::testing::{cuda::*, names};
+use tessera_rule_cases::testing::{cuda::*, names, picked::act_in};
 use tessera_testkit::Noise;
 
 const N256: &str = "cuda_mm_bf16_n256";

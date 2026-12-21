@@ -2,10 +2,7 @@
 
 mod common;
 
-use common::{
-    act_form, act_in, assert_close, gpu_out, pin_projs, prefix_def, proj_graph, proj_graph_batch,
-    rand_tensor, with_knobs,
-};
+use common::{act_form, pin_projs, prefix_def, proj_graph, proj_graph_batch, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::{DType, DimName::Rows};
@@ -13,8 +10,8 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Weight, lower};
 use tessera_rule_cases::testing::{
-    bits, cuda::cuda_settings, cuda::ref_out, cuda::step_entry, cuda::step_text,
-    cuda::without_prefix, names,
+    bits, cuda::assert_close, cuda::cuda_settings, cuda::gpu_out, cuda::ref_out, cuda::step_entry,
+    cuda::step_text, cuda::with_knobs, cuda::without_prefix, names, picked::act_in,
 };
 use tessera_testkit::Noise;
 

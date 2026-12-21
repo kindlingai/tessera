@@ -1,13 +1,16 @@
 //! Packed NVFP4 group and row tails.
 mod common;
 
-use common::{act_in, assert_close, cuda_gb10, cuda_settings_strict, gpu_out, rand_tensor};
+use common::rand_tensor;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, lower};
-use tessera_rule_cases::testing::cuda::{opt_bf16_x, ref_out};
+use tessera_rule_cases::testing::cuda::{
+    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, opt_bf16_x, ref_out,
+};
+use tessera_rule_cases::testing::picked::act_in;
 use tessera_testkit::{Noise, graphs::linear};
 
 #[test]
