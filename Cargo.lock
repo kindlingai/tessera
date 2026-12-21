@@ -2957,6 +2957,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-automod",
  "tessera-dl",
+ "tessera-kv",
  "tessera-mem",
  "tessera-testkit",
  "thiserror",
