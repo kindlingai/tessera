@@ -703,7 +703,7 @@ fn ds41_mxfp4p_parity() {
             && has_e(&dev_d, &g_lo, 5, "ds41_pmx4_dgrp")
             && has_e(&dev_d, &g_lo, 24, "ds41_pmx4_dgrp")
             && has_e(&dev_d, &g_lo, 640, "ds41_mx4_dmr256p_sq")
-            && has_e(&dev_d, &g_add, 64, "ds41_mx4_dmr256p_sq")
+            && has_e(&dev_d, &g_add, 64, "ds41_mx4_dmhq64p_sq")
             && has_e(&dev_d3, &g_lo, 640, "ds41_mx4_dmr128p_sq")
             && has_e(&dev_d3, &g_add, 64, "ds41_mx4_dmr128p_sq")
     );
@@ -777,7 +777,7 @@ fn ds41_mxfp4p_parity() {
         let plan = lower(&g, 0, &[(Rows, r as u64)], &d).unwrap();
         let entry = match (r, down_p, res) {
             (64.., true, 3) => "ds41_mx4_dmr128p_sq",
-            (64.., true, _) => "ds41_mx4_dmr256p_sq",
+            (64.., true, _) => "ds41_mx4_dmhq64p_sq",
             (64.., false, _) => "ds41_mx4_guq_bn96p",
             (24, true, _) => "ds41_pmx4_dgrp_tc",
             (5.., true, _) => "ds41_pmx4_dgrp",
