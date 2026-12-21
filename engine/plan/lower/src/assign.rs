@@ -5,7 +5,7 @@ use crate::kernels::Map;
 use crate::module::Target;
 use crate::select::Selected;
 use crate::{KernelRef, Knobs, Plan};
-use tessera_steps::assign as packing;
+use tessera_steps::assign::{self as packing, Packing};
 
 fn copy(from: &'static dyn Load, to: &'static dyn Load) -> KernelRef {
     KernelRef::new(Map::copy(from, to))
@@ -13,17 +13,25 @@ fn copy(from: &'static dyn Load, to: &'static dyn Load) -> KernelRef {
 
 /// Buffers and steps for `s`, its ops in `order`.
 pub fn assign(s: &Selected, order: &[usize]) -> Plan {
-    packing::assign(s, order, copy)
+    packing::assign(s, order, Packing::default(), copy)
 }
 
 /// Buffers and steps, the MoE router aside when `side`.
 pub fn assign_side(s: &Selected, order: &[usize], side: bool) -> Plan {
-    packing::assign_side(s, order, side, copy)
+    let how = Packing {
+        side,
+        ..Packing::default()
+    };
+    packing::assign(s, order, how, copy)
 }
 
 /// Buffers and steps, deferring scratch reuse across wave steps.
 pub fn assign_waves(s: &Selected, order: &[usize]) -> Plan {
-    packing::assign_waves(s, order, copy)
+    let how = Packing {
+        waves: true,
+        ..Packing::default()
+    };
+    packing::assign(s, order, how, copy)
 }
 
 /// Buffers and steps, splitting arenas above `max_buf`.
@@ -34,7 +42,12 @@ pub(crate) fn assign_capped(
     side: bool,
     max_buf: Option<u64>,
 ) -> Plan {
-    packing::assign_capped(s, order, waves, side, max_buf, copy)
+    let how = Packing {
+        waves,
+        side,
+        max_buf,
+    };
+    packing::assign(s, order, how, copy)
 }
 
 /// Runs ready ops in concurrent waves with low growth.

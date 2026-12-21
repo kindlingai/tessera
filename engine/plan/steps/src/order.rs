@@ -1,6 +1,6 @@
 //! Orders ops so the fewest temporary elements are live.
 
-use crate::assign::{CopyKernel, assign_waves, scratch_bytes};
+use crate::assign::{CopyKernel, Packing, assign, scratch_bytes};
 use crate::selected::{Home, Op, Selected, Val, Value};
 use crate::pack_shape;
 use crate::schedule::OpMeta;
@@ -135,7 +135,13 @@ fn earliest_allowed(
 
 fn packed_scratch(s: &Selected, order: &[usize], waves: Option<CopyKernel>) -> usize {
     match waves {
-        Some(copy) => assign_waves(s, order, copy).scratch(),
+        Some(copy) => {
+            let how = Packing {
+                waves: true,
+                ..Packing::default()
+            };
+            assign(s, order, how, copy).scratch()
+        }
         None => scratch_bytes(s, order),
     }
 }

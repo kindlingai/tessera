@@ -45,48 +45,40 @@ struct Buffers<'a> {
     copy: CopyKernel,
 }
 
-/// Exact `assign(s, order).scratch()` bytes without building steps.
+/// Packing choices: wave reuse, router lane and arena cap.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Packing {
+    /// Defer scratch reuse across wave steps.
+    pub waves: bool,
+    /// Move the MoE router to its side lane.
+    pub side: bool,
+    /// Split arenas above this many bytes.
+    pub max_buf: Option<u64>,
+}
+
+/// Exact `assign(..).scratch()` bytes without building steps.
 pub fn scratch_bytes(s: &Selected, order: &[usize]) -> usize {
     let copy: CopyKernel = |_, _| unreachable!("scratch-only packing emits no copies");
-    assign_with(s, order, false, false, true, None, copy).scratch()
+    assign_with(s, order, Packing::default(), true, copy).scratch()
 }
 
-/// Buffers and steps for `s`, its ops in `order`.
-pub fn assign(s: &Selected, order: &[usize], copy: CopyKernel) -> Plan {
-    assign_with(s, order, false, false, false, None, copy)
-}
-
-/// Buffers and steps, the MoE router aside when `side`.
-pub fn assign_side(s: &Selected, order: &[usize], side: bool, copy: CopyKernel) -> Plan {
-    assign_with(s, order, false, side, false, None, copy)
-}
-
-/// Buffers and steps, deferring scratch reuse across wave steps.
-pub fn assign_waves(s: &Selected, order: &[usize], copy: CopyKernel) -> Plan {
-    assign_with(s, order, true, false, false, None, copy)
-}
-
-/// Buffers and steps, splitting arenas above `max_buf`.
-pub fn assign_capped(
-    s: &Selected,
-    order: &[usize],
-    waves: bool,
-    side: bool,
-    max_buf: Option<u64>,
-    copy: CopyKernel,
-) -> Plan {
-    assign_with(s, order, waves, side, false, max_buf, copy)
+/// Packs `s` in `order` as `how` says, copying with `copy`.
+pub fn assign(s: &Selected, order: &[usize], how: Packing, copy: CopyKernel) -> Plan {
+    assign_with(s, order, how, false, copy)
 }
 
 fn assign_with(
     s: &Selected,
     order: &[usize],
-    waves: bool,
-    side: bool,
+    how: Packing,
     scratch_only: bool,
-    max_buf: Option<u64>,
     copy: CopyKernel,
 ) -> Plan {
+    let Packing {
+        waves,
+        side,
+        max_buf,
+    } = how;
     let nvals = s.values.len();
     let (mut last, mut last_write) = (vec![0usize; nvals], vec![0usize; nvals]);
     for (at, &i) in order.iter().enumerate() {
