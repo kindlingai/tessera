@@ -4,16 +4,20 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
+use std::slice::from_ref;
 use tessera_graph::DimName::{Context, Rows, Seqs, TopK};
 use tessera_graph::{Dim, Graph, Placement};
-use tessera_interp::{Tensor, run};
+use tessera_interp::Tensor;
 use tessera_lower::{Device, Dialect, Limits, Platform, Source, lower};
-use tessera_rule_cases::testing::{gap, has_step, rule_step};
+use tessera_rule_cases::testing::{has_step, rule_step};
 use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_run_device::testing::host;
 use tessera_testkit::graphs::{self, floats};
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{EntryKind, Model, Role};
+
+mod common;
+use common::{guessed, inputs, parity};
 
 fn top_k_graph(rows: u64, width: u64, k: u64, split: bool) -> Graph {
     let m = Model::new(vec![
@@ -33,16 +37,13 @@ fn check_parity(rows: usize, width: usize, k: usize, data: Vec<f32>, want_kernel
     let g = top_k_graph(rows as u64, width as u64, k as u64, false);
     let sizes = [(Rows, rows as u64), (Context, width as u64)];
     let input = Tensor::f32(vec![rows, width], data);
-    let want = run(&g, &[], 0, std::slice::from_ref(&input)).unwrap();
-    for settings in runs() {
-        let device = Device::guess(&settings);
-        let plan = lower(&g, 0, &sizes, &device).unwrap();
+    let label = format!("rows={rows} width={width} k={k}");
+    parity(&g, &[], from_ref(&input), 0.0, &label, |settings| {
+        let plan = guessed(&g, &sizes, settings);
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kernel.name(), want_kernel);
-        let diff = gap(plan, &settings, &[], std::slice::from_ref(&input), &want);
-        let backend = settings.backend;
-        assert_eq!(diff, 0.0, "rows={rows} width={width} k={k} {backend:?}");
-    }
+        plan
+    });
 }
 
 /// Builds 10 edge-case rows of `width` floats.
@@ -201,13 +202,7 @@ fn radix_plan_and_split() {
     let input = Tensor::f32(vec![2, 256], data);
     let mut runner = open(plan, &s).unwrap();
     let got = runner.run(&[input.view()]).unwrap().remove(0);
-    let out: Vec<u32> = got
-        .bytes()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect();
+    let out = got.indices().unwrap();
     assert_eq!(out[0], 128 + 79);
     assert_eq!(out[63], 128 + 16);
     assert_eq!(out[64], 128 + 19);
@@ -219,19 +214,12 @@ fn radix_indexed_attention() {
     let dims = vec![Dim::bounded(Seqs, 2), Dim::bounded(Context, 256)];
     let g = graphs::indexed(&dims, [2, 16, 64]);
     let sizes = [(Seqs, 1), (Context, 160)];
-    let mut noise = Noise(17);
-    let inputs: Vec<Tensor> = g.entries[0]
-        .inputs
-        .iter()
-        .map(|p| fill(&g, &p.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let want = run(&g, &[], 0, &inputs).unwrap();
-    for settings in runs() {
-        let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
+    let ins = inputs(&g, &sizes, &mut Noise(17));
+    parity(&g, &[], &ins, 1e-4, "indexed", |settings| {
+        let plan = guessed(&g, &sizes, settings);
         assert!(plan.steps.iter().any(|s| s.kernel.name() == "radix_top_k"));
-        let diff = gap(plan, &settings, &[], &inputs, &want);
-        assert!(diff < 1e-4, "off by {diff:e}");
-    }
+        plan
+    });
 }
 
 #[test]
@@ -268,7 +256,6 @@ fn take_narrow_parity() {
             .collect();
         let ids = Tensor::u32(vec![rows, picks], ids_vec);
         let inputs = [x, ids];
-        let want = run(&g, &[], 0, &inputs).unwrap();
         let dev = Device::guess(&host()).pinned(Pins::all(act).activations(act).outputs(out_form));
         let plan = lower(&g, 0, &sizes, &dev).unwrap();
         assert!(!has_step(&plan, "widen") && !has_step(&plan, "narrow"));
@@ -278,15 +265,8 @@ fn take_narrow_parity() {
         };
         let src = rule_step(&plan, "take", Some("take")).kernel.source();
         assert_eq!(src.entry(), want_entry);
-        for settings in runs() {
-            let diff = gap(plan.clone(), &settings, &[], &inputs, &want);
-            assert!(
-                diff < tol,
-                "picks={picks} {}->{} diff={diff:e}",
-                act.name(),
-                out_form.name()
-            );
-        }
+        let label = format!("picks={picks} {}->{}", act.name(), out_form.name());
+        parity(&g, &[], &inputs, tol, &label, |_| plan.clone());
     }
 }
 
@@ -297,9 +277,9 @@ fn peaks_chunk_parity() {
         let g = top_k_graph(rows as u64, width as u64, k as u64, false);
         let sizes = [(Rows, rows as u64), (Context, width as u64)];
         let input = Tensor::f32(vec![rows, width], edge_rows(width, k));
-        let want = run(&g, &[], 0, std::slice::from_ref(&input)).unwrap();
-        for settings in runs() {
-            let plan = lower(&g, 0, &sizes, &Device::guess(&settings)).unwrap();
+        let label = format!("width={width} k={k}");
+        parity(&g, &[], from_ref(&input), 0.0, &label, |settings| {
+            let plan = guessed(&g, &sizes, settings);
             assert_eq!(plan.steps[0].kernel.name(), "peaks_chunk");
             let Source::Made(body) = plan.steps[0].kernel.source() else {
                 panic!("peaks_chunk has no made source");
@@ -307,9 +287,8 @@ fn peaks_chunk_parity() {
             let _ = body.text().render(Dialect::Cuda);
             let _ = body.text().render(Dialect::Metal);
             body.wgsl().expect("peaks_chunk wgsl renders");
-            let diff = gap(plan, &settings, &[], std::slice::from_ref(&input), &want);
-            assert_eq!(diff, 0.0, "width={width} k={k} {:?}", settings.backend);
-        }
+            plan
+        });
     }
 }
 
