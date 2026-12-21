@@ -458,6 +458,80 @@ TESSERA_FN void smlp_situ_groups(
 }
 
 // 4-warp dual-SMEM MXFP8 gate+up+SiTU kernel for k % 512 == 0.
+template <u32 MCAP, bool X_BF16, u32 NW>
+TESSERA_FN void smlp_mx8_chunks(
+    float acc[NW][MCAP],
+    u32* sms[NW],
+    const void* __restrict__ x,
+    const u8* w_rows[NW],
+    u32 m,
+    u32 k,
+    u32 lane) {
+    u32 chunks = k >> 9u;
+    u32 b_off0 = (lane >> 2u) * 33u;
+    u32 q_off0 = b_off0 + 1u + ((lane & 3u) << 3u);
+    u32 w_idx = q_off0 >> 2u;
+    u32 sh = (q_off0 & 3u) << 3u;
+#pragma unroll
+    for (u32 j = 0u; j < NW; j++) {
+#pragma unroll
+        for (u32 r = 0u; r < MCAP; r++) acc[j][r] = 0.0f;
+    }
+    u64 pol = smlp_evict_pol();
+    uint4 c0[NW], c1[NW];
+    auto prefetch = [&](u32 ch) {
+#pragma unroll
+        for (u32 j = 0u; j < NW; j++) {
+            const u8* p = w_rows[j] + u64(ch) * 528ull;
+            c0[j] = smlp_ld_w4(p + (lane << 4u), pol);
+            if (lane == 0u) c1[j] = smlp_ld_w4(p + 512u, pol);
+        }
+    };
+    // Constant weights may load before the wait.
+    if (SMLP_EARLY) prefetch(0u);
+    TESSERA_PDL();
+    if (!SMLP_EARLY) prefetch(0u);
+    for (u32 ch = 0u; ch < chunks; ch++) {
+#pragma unroll
+        for (u32 j = 0u; j < NW; j++) {
+            *reinterpret_cast<uint4*>(sms[j] + (lane << 2u)) = c0[j];
+            if (lane == 0u) *reinterpret_cast<uint4*>(sms[j] + 128u) = c1[j];
+        }
+        __syncwarp();
+        if (ch + 1u < chunks) prefetch(ch + 1u);
+        u32 col0 = (ch << 9u) + (lane << 3u);
+        constexpr u32 STEP_UNROLL = (MCAP <= 4u) ? 2u : 1u;
+#pragma unroll STEP_UNROLL
+        for (u32 step = 0u; step < 2u; step++) {
+            float4 wa[NW], wb[NW];
+#pragma unroll
+            for (u32 j = 0u; j < NW; j++) {
+                const u8* sm_u8 = reinterpret_cast<const u8*>(sms[j]);
+                float sc = smlp_e8m0(sm_u8[b_off0 + step * 264u]);
+                uint2 qw = smlp_ld_sm2_pre(sms[j], w_idx + step * 66u, sh);
+                wa[j] = smlp_scale4(prim::from_w8x4(qw.x), sc);
+                wb[j] = smlp_scale4(prim::from_w8x4(qw.y), sc);
+            }
+            u32 col = col0 + (step << 8u);
+#pragma unroll
+            for (u32 r = 0u; r < MCAP; r++) {
+                u32 rr = (MCAP == 1u || r < m) ? r : 0u;
+                float4 xa = smlp_load_e4_t<X_BF16>(x, u64(rr) * u64(k) + u64(col));
+#pragma unroll
+                for (u32 j = 0u; j < NW; j++) acc[j][r] = smlp_fma4(acc[j][r], wa[j], xa);
+            }
+#pragma unroll
+            for (u32 r = 0u; r < MCAP; r++) {
+                u32 rr = (MCAP == 1u || r < m) ? r : 0u;
+                float4 xb = smlp_load_e4_t<X_BF16>(x, u64(rr) * u64(k) + u64(col) + 4ull);
+#pragma unroll
+                for (u32 j = 0u; j < NW; j++) acc[j][r] = smlp_fma4(acc[j][r], wb[j], xb);
+            }
+        }
+        __syncwarp();
+    }
+}
+
 template <u32 MCAP, bool X_BF16>
 TESSERA_FN void smlp_situ_mxfp8_run(
     const void* __restrict__ x,
@@ -472,85 +546,12 @@ TESSERA_FN void smlp_situ_mxfp8_run(
     u32 row = blockIdx.x * SMLP_WIDE_WARPS + warp;
     if (row >= c.n) return;
 
-    u32 m = c.m;
-    u32 k = c.k;
-    u32 chunks = k >> 9u;
-    u64 row_off = u64(row) * u64(k >> 5u) * 33ull;
-    const u8* wg_a = wg + row_off;
-    const u8* wu_a = wu + row_off;
-    const u8* smg_u8 = reinterpret_cast<const u8*>(sm_g[warp]);
-    const u8* smu_u8 = reinterpret_cast<const u8*>(sm_u[warp]);
-    u32 b_off0 = (lane >> 2u) * 33u;
-    u32 q_off0 = b_off0 + 1u + ((lane & 3u) << 3u);
-    u32 w_idx = q_off0 >> 2u;
-    u32 sh = (q_off0 & 3u) << 3u;
-
-    float ag[MCAP];
-    float au[MCAP];
-#pragma unroll
-    for (u32 r = 0u; r < MCAP; r++) {
-        ag[r] = 0.0f;
-        au[r] = 0.0f;
-    }
-
-    u64 pol = smlp_evict_pol();
-    uint4 cg0, cg1, cu0, cu1;
-    auto prefetch = [&](u32 ch) {
-        const u8* pg = wg_a + u64(ch) * 528ull;
-        const u8* pu = wu_a + u64(ch) * 528ull;
-        cg0 = smlp_ld_w4(pg + (lane << 4u), pol);
-        cu0 = smlp_ld_w4(pu + (lane << 4u), pol);
-        if (lane == 0u) {
-            cg1 = smlp_ld_w4(pg + 512u, pol);
-            cu1 = smlp_ld_w4(pu + 512u, pol);
-        }
-    };
-
-    // Constant weights may load before the wait.
-    if (SMLP_EARLY) prefetch(0u);
-    TESSERA_PDL();
-    if (!SMLP_EARLY) prefetch(0u);
-    for (u32 ch = 0u; ch < chunks; ch++) {
-        *reinterpret_cast<uint4*>(sm_g[warp] + (lane << 2u)) = cg0;
-        *reinterpret_cast<uint4*>(sm_u[warp] + (lane << 2u)) = cu0;
-        if (lane == 0u) {
-            *reinterpret_cast<uint4*>(sm_g[warp] + 128u) = cg1;
-            *reinterpret_cast<uint4*>(sm_u[warp] + 128u) = cu1;
-        }
-        __syncwarp();
-        if (ch + 1u < chunks) prefetch(ch + 1u);
-        u32 col0 = (ch << 9u) + (lane << 3u);
-        constexpr u32 STEP_UNROLL = (MCAP <= 4u) ? 2u : 1u;
-#pragma unroll STEP_UNROLL
-        for (u32 step = 0u; step < 2u; step++) {
-            float scg = smlp_e8m0(smg_u8[b_off0 + step * 264u]);
-            uint2 qg = smlp_ld_sm2_pre(sm_g[warp], w_idx + step * 66u, sh);
-            float scu = smlp_e8m0(smu_u8[b_off0 + step * 264u]);
-            uint2 qu = smlp_ld_sm2_pre(sm_u[warp], w_idx + step * 66u, sh);
-            u32 col = col0 + (step << 8u);
-            float4 ga = smlp_scale4(prim::from_w8x4(qg.x), scg);
-            float4 ua = smlp_scale4(prim::from_w8x4(qu.x), scu);
-#pragma unroll
-            for (u32 r = 0u; r < MCAP; r++) {
-                u32 rr = (MCAP == 1u || r < m) ? r : 0u;
-                float4 xa = smlp_load_e4_t<X_BF16>(x, u64(rr) * u64(k) + u64(col));
-                ag[r] = smlp_fma4(ag[r], ga, xa);
-                au[r] = smlp_fma4(au[r], ua, xa);
-            }
-            float4 gb = smlp_scale4(prim::from_w8x4(qg.y), scg);
-            float4 ub = smlp_scale4(prim::from_w8x4(qu.y), scu);
-#pragma unroll
-            for (u32 r = 0u; r < MCAP; r++) {
-                u32 rr = (MCAP == 1u || r < m) ? r : 0u;
-                float4 xb = smlp_load_e4_t<X_BF16>(x, u64(rr) * u64(k) + u64(col) + 4ull);
-                ag[r] = smlp_fma4(ag[r], gb, xb);
-                au[r] = smlp_fma4(au[r], ub, xb);
-            }
-        }
-        __syncwarp();
-    }
-
-    smlp_situ_finish<MCAP>(ag, au, out, row, lane, c);
+    u64 row_off = u64(row) * u64(c.k >> 5u) * 33ull;
+    const u8* w_rows[2] = {wg + row_off, wu + row_off};
+    u32* sms[2] = {sm_g[warp], sm_u[warp]};
+    float acc[2][MCAP];
+    smlp_mx8_chunks<MCAP, X_BF16, 2u>(acc, sms, x, w_rows, c.m, c.k, lane);
+    smlp_situ_finish<MCAP>(acc[0], acc[1], out, row, lane, c);
 }
 
 // Group-quantized gate+up+SiTU kernel (INT4 or unaligned MXFP8).
@@ -815,56 +816,11 @@ TESSERA_FN void smlp_down_add_mxfp8_run(
     u32 lane = threadIdx.x & 31u;
     u32 row = blockIdx.x * SMLP_WIDE_WARPS + warp;
     if (row >= n) return;
-    u32 chunks = k >> 9u;
-    const u8* wa = w + u64(row) * u64(k >> 5u) * 33ull;
-    const u8* sm_u8 = reinterpret_cast<const u8*>(sm[warp]);
-    float acc[MCAP];
-#pragma unroll
-    for (u32 r = 0u; r < MCAP; r++) acc[r] = 0.0f;
-    u32 b_off0 = (lane >> 2u) * 33u;
-    u32 q_off0 = b_off0 + 1u + ((lane & 3u) << 3u);
-    u32 w_idx = q_off0 >> 2u;
-    u32 sh = (q_off0 & 3u) << 3u;
-    u64 pol = smlp_evict_pol();
-    uint4 cur0, cur1;
-    auto prefetch = [&](u32 ch) {
-        const u8* p = wa + u64(ch) * 528ull;
-        cur0 = smlp_ld_w4(p + (lane << 4u), pol);
-        if (lane == 0u) cur1 = smlp_ld_w4(p + 512u, pol);
-    };
-    // Constant weights may load before the wait.
-    if (SMLP_EARLY) prefetch(0u);
-    TESSERA_PDL();
-    if (!SMLP_EARLY) prefetch(0u);
-    for (u32 ch = 0u; ch < chunks; ch++) {
-        *reinterpret_cast<uint4*>(sm[warp] + (lane << 2u)) = cur0;
-        if (lane == 0u) *reinterpret_cast<uint4*>(sm[warp] + 128u) = cur1;
-        __syncwarp();
-        if (ch + 1u < chunks) prefetch(ch + 1u);
-        u32 col0 = (ch << 9u) + (lane << 3u);
-        constexpr u32 STEP_UNROLL = (MCAP <= 4u) ? 2u : 1u;
-#pragma unroll STEP_UNROLL
-        for (u32 step = 0u; step < 2u; step++) {
-            float sc = smlp_e8m0(sm_u8[b_off0 + step * 264u]);
-            uint2 qw = smlp_ld_sm2_pre(sm[warp], w_idx + step * 66u, sh);
-            u32 col = col0 + (step << 8u);
-            float4 wa = smlp_scale4(prim::from_w8x4(qw.x), sc);
-#pragma unroll
-            for (u32 r = 0u; r < MCAP; r++) {
-                u32 rr = (MCAP == 1u || r < m) ? r : 0u;
-                acc[r] = smlp_fma4(acc[r], wa, smlp_load_e4_t<X_BF16>(x, u64(rr) * u64(k) + u64(col)));
-            }
-            float4 wb = smlp_scale4(prim::from_w8x4(qw.y), sc);
-#pragma unroll
-            for (u32 r = 0u; r < MCAP; r++) {
-                u32 rr = (MCAP == 1u || r < m) ? r : 0u;
-                acc[r] = smlp_fma4(
-                    acc[r], wb, smlp_load_e4_t<X_BF16>(x, u64(rr) * u64(k) + u64(col) + 4ull));
-            }
-        }
-        __syncwarp();
-    }
-    smlp_down_add_finish<MCAP>(acc, residual, out, m, n, row, lane, io_flags);
+    const u8* w_rows[1] = {w + u64(row) * u64(k >> 5u) * 33ull};
+    u32* sms[1] = {sm[warp]};
+    float acc[1][MCAP];
+    smlp_mx8_chunks<MCAP, X_BF16, 1u>(acc, sms, x, w_rows, m, k, lane);
+    smlp_down_add_finish<MCAP>(acc[0], residual, out, m, n, row, lane, io_flags);
 }
 
 template <u32 MCAP>

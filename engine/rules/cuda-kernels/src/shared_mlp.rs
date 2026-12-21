@@ -367,6 +367,48 @@ fn situ_mcap(kind: WeightKind, m: usize, k: usize) -> f64 {
     }
 }
 
+fn mx8_wide_ops(
+    k: usize,
+    m: f64,
+    mcap: f64,
+    dual: bool,
+    held_fast: f64,
+    held_slow: f64,
+) -> (f64, Ops) {
+    let base_f = if dual { 16.0 } else { 4.0 };
+    let n_w = if dual { 2.0 } else { 1.0 };
+    if k.is_multiple_of(512) {
+        (
+            (k as f64 / 512.0).max(1.0),
+            Ops {
+                float: base_f + 16.0 * mcap,
+                int: 16.0,
+                e4m3: 16.0,
+                loads: n_w * 1.03125 + 0.03125 * mcap,
+                width: 16.0,
+                fresh: 1.0,
+                shared: n_w,
+                held: held_fast,
+                ..Ops::default()
+            },
+        )
+    } else {
+        (
+            (k as f64 / STEP_K).max(1.0),
+            Ops {
+                float: base_f + 8.0 * m,
+                int: 12.0,
+                e4m3: 8.0,
+                loads: n_w * 4.0 + 0.03125 * m,
+                width: 8.0,
+                fresh: 1.0,
+                held: held_slow,
+                ..Ops::default()
+            },
+        )
+    }
+}
+
 fn situ_load(k: &SharedSituCuda, _: usize) -> Option<Load> {
     let x_bf16 = (k.io_flags & 1) != 0;
     let y_bf16 = (k.io_flags & 2) != 0;
@@ -377,52 +419,23 @@ fn situ_load(k: &SharedSituCuda, _: usize) -> Option<Load> {
     let groups = k.n.div_ceil(WIDE_WARPS);
     let m = k.m as f64;
     let mcap = situ_mcap(k.kind, k.m, k.k);
-    let (trips, trip) = match (k.kind, k.k.is_multiple_of(512)) {
-        (WeightKind::Mxfp8 | WeightKind::Mxint8, true) => {
-            let held = match (x_bf16, k.m) {
-                (false, 1) => 63.0,
-                (false, 2) => 80.0,
-                (false, 3..=4) => 113.0,
-                (false, _) => 151.0,
-                (true, 1) => 59.0,
-                (true, 2) => 72.0,
-                (true, 3..=4) => 91.0,
-                (true, _) => 112.0,
-            };
-            (
-                (k.k as f64 / 512.0).max(1.0),
-                Ops {
-                    float: 16.0 + 16.0 * mcap,
-                    int: 16.0,
-                    e4m3: 16.0,
-                    loads: 2.0625 + 0.03125 * mcap,
-                    width: 16.0,
-                    fresh: 1.0,
-                    shared: 2.0,
-                    held,
-                    ..Ops::default()
-                },
-            )
-        }
-        (WeightKind::Mxfp8 | WeightKind::Mxint8, false) => (
-            (k.k as f64 / STEP_K).max(1.0),
-            Ops {
-                float: 16.0 + 8.0 * m,
-                int: 12.0,
-                e4m3: 8.0,
-                loads: 8.0 + 0.03125 * m,
-                width: 8.0,
-                fresh: 1.0,
-                held: 64.0,
-                ..Ops::default()
-            },
-        ),
-        _ => {
-            let mut op = k.kind.trip_ops(true);
-            op.float += 4.0 * (m - 1.0);
-            op.loads += 0.25 * (m - 1.0);
-            ((k.k as f64 / STEP_K).max(1.0), op)
-        }
+    let (trips, trip) = if k.kind.is_mx8() {
+        let held = match (x_bf16, k.m) {
+            (false, 1) => 63.0,
+            (false, 2) => 80.0,
+            (false, 3..=4) => 113.0,
+            (false, _) => 151.0,
+            (true, 1) => 59.0,
+            (true, 2) => 72.0,
+            (true, 3..=4) => 91.0,
+            (true, _) => 112.0,
+        };
+        mx8_wide_ops(k.k, m, mcap, true, held, 64.0)
+    } else {
+        let mut op = k.kind.trip_ops(true);
+        op.float += 4.0 * (m - 1.0);
+        op.loads += 0.25 * (m - 1.0);
+        ((k.k as f64 / STEP_K).max(1.0), op)
     };
     Some(Load {
         threads: groups * WIDE_THREADS,
@@ -603,46 +616,17 @@ fn down_add_load(k: &SharedDownAddCuda, _: usize) -> Option<Load> {
     let groups = k.n.div_ceil(WIDE_WARPS);
     let m = k.m as f64;
     let mcap = situ_mcap(WeightKind::Mxfp8, k.m, k.k);
-    let (trips, trip) = if k.k.is_multiple_of(512) {
-        let held = match (x_bf16, k.m) {
-            (true, 1) => 38.0,
-            (true, 2) => 44.0,
-            (true, 3..=4) => 56.0,
-            (true, _) => 72.0,
-            (false, 1) => 43.0,
-            (false, 2) => 50.0,
-            (false, 3..=4) => 64.0,
-            (false, _) => 80.0,
-        };
-        (
-            (k.k as f64 / 512.0).max(1.0),
-            Ops {
-                float: 4.0 + 16.0 * mcap,
-                int: 16.0,
-                e4m3: 16.0,
-                loads: 1.03125 + 0.03125 * mcap,
-                width: 16.0,
-                fresh: 1.0,
-                shared: 1.0,
-                held,
-                ..Ops::default()
-            },
-        )
-    } else {
-        (
-            (k.k as f64 / STEP_K).max(1.0),
-            Ops {
-                float: 4.0 + 8.0 * m,
-                int: 12.0,
-                e4m3: 8.0,
-                loads: 4.0 + 0.03125 * m,
-                width: 8.0,
-                fresh: 1.0,
-                held: 46.0,
-                ..Ops::default()
-            },
-        )
+    let held = match (x_bf16, k.m) {
+        (true, 1) => 38.0,
+        (true, 2) => 44.0,
+        (true, 3..=4) => 56.0,
+        (true, _) => 72.0,
+        (false, 1) => 43.0,
+        (false, 2) => 50.0,
+        (false, 3..=4) => 64.0,
+        (false, _) => 80.0,
     };
+    let (trips, trip) = mx8_wide_ops(k.k, m, mcap, false, held, 46.0);
     Some(Load {
         threads: groups * WIDE_THREADS,
         group: WIDE_THREADS,
