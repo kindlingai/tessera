@@ -1,13 +1,13 @@
 //! RDNA 3/3.5 ROCm picked trellis matmul for MoE experts.
 
 use crate::{plan_target, rocm_source};
-use tessera_cuda_rocm_trellis::{DOT_CUH, match_mix};
 use tessera_device::{f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
 use tessera_linear::trellis_form::{
     PickGroup, PickGroupBackend, PickedReduce, PickedReduceBackend,
 };
+use tessera_linear::{DOT_CUH, match_mix};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_load};
