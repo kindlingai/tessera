@@ -9,8 +9,8 @@ use tessera_lower::form::{BF16_FORM, Load, Pins};
 use tessera_lower::{Compute, Device, Limits, Plan, Settings, Source, Step, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x};
+use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 pub fn cuda_host(
     arch: &str,

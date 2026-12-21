@@ -3,8 +3,8 @@
 mod common;
 
 use common::{
-    act_in, assert_close, gpu_out, pin_projs, prefix_def, proj_graph, proj_graph_batch, rand_tensor,
-    act_form, with_knobs,
+    act_form, act_in, assert_close, gpu_out, pin_projs, prefix_def, proj_graph, proj_graph_batch,
+    rand_tensor, with_knobs,
 };
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;

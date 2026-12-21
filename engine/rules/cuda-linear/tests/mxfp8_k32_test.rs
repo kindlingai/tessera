@@ -2,13 +2,13 @@
 
 mod common;
 
-use common::{act_in, assert_close, dev_on, gpu_out, rand_tensor, with_knobs};
+use common::{act_form, act_in, assert_close, dev_on, gpu_out, rand_tensor, with_knobs};
 use tessera_cuda_linear as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Settings, explain, lower};
 use tessera_rule_cases::testing::{
     cuda::cuda_asked, cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, logits,
@@ -112,10 +112,7 @@ fn check_k32(
     [multi_tol, bf16_tol]: [f32; 2],
     (form, knobs, entry): (&str, &[&str], Option<&str>),
 ) {
-    let (mx8, act): (_, &'static dyn Stored) = (
-        named(form).unwrap(),
-        if act_bf16 { BF16_FORM } else { F32_FORM },
-    );
+    let (mx8, (act, _)) = (named(form).unwrap(), act_form(act_bf16));
     let mut rng = Noise(seed);
     let lead = g.entries[0].inputs[0].ty.shape.0.len() - 1;
     let shape = |w: usize| [vec![m], vec![2; lead - 1], vec![w]].concat();
@@ -247,7 +244,8 @@ fn mxfp8_k32_guards() {
                 let pins = Pins::all(F32_FORM)
                     .pin("up", named(form).unwrap())
                     .pin("w", named(form).unwrap());
-                let dev = with_knobs(dev_on(plat.clone(), pins, Compute::Bf16), "mxfp8_k32", knobs);
+                let dev = dev_on(plat.clone(), pins, Compute::Bf16);
+                let dev = with_knobs(dev, "mxfp8_k32", knobs);
                 lower(g, 0, &[(Rows, m)], &dev)
                     .expect(entry)
                     .steps

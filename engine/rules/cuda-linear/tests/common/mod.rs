@@ -10,15 +10,15 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Recipe, Scoped, Settings};
-use tessera_testkit::graphs::push_node;
 use tessera_testkit::Noise;
+use tessera_testkit::graphs::push_node;
 use tessera_trace::{Act, EntryKind, Linear, Model, Role};
 
 pub use tessera_rule_cases::testing::cuda::{
     assert_close, cuda_gb10, cuda_settings_strict, gpu_out, with_knobs,
 };
-pub use tessera_rule_cases::testing::picked::act_in;
 use tessera_rule_cases::testing::logits;
+pub use tessera_rule_cases::testing::picked::act_in;
 
 /// Epilogue after the matmul in `lin_graph`.
 #[derive(Clone, Copy, Debug)]

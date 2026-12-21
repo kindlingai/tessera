@@ -11,9 +11,9 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
+use tessera_rule_cases::testing::logits;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_rule_cases::testing::logits;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Role, Vector};
 
