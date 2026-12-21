@@ -502,9 +502,9 @@ fn model_card<'a>(
     }
 }
 
-fn tokenize(slot: &Slot, body: &[u8]) -> Response {
+fn tokenize(slot: &Slot, request: &Request) -> Response {
     reply(slot, |m| {
-        let tokens = match wire::parse_llm(m, body)?.0 {
+        let tokens = match wire::parse_llm(m, request)?.0 {
             Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
             Tokenize::Chat { messages, .. } => {
                 let auto = &ToolChoice::Auto;
@@ -517,9 +517,9 @@ fn tokenize(slot: &Slot, body: &[u8]) -> Response {
     })
 }
 
-fn detokenize(slot: &Slot, body: &[u8]) -> Response {
+fn detokenize(slot: &Slot, request: &Request) -> Response {
     reply(slot, |m| {
-        let (d, _): (Detokenize, _) = wire::parse_llm(m, body)?;
+        let (d, _): (Detokenize, _) = wire::parse_llm(m, request)?;
         Ok(json!({"prompt": m.tokens.decode(&d.tokens)}))
     })
 }
@@ -881,8 +881,8 @@ macro_rules! endpoint {
 }
 
 endpoint!("GET", "/version", system => |_| Response::json(200, &json!({"version": env!("CARGO_PKG_VERSION")})));
-endpoint!("POST", "/tokenize", workload = "llm" => |ctx| tokenize(ctx.slot, &ctx.request.body));
-endpoint!("POST", "/detokenize", workload = "llm" => |ctx| detokenize(ctx.slot, &ctx.request.body));
+endpoint!("POST", "/tokenize", workload = "llm" => |ctx| tokenize(ctx.slot, ctx.request));
+endpoint!("POST", "/detokenize", workload = "llm" => |ctx| detokenize(ctx.slot, ctx.request));
 endpoint!("POST", "/v1/completions", workload = "llm", generation, "tessera:completion_requests_total", "Requests to /v1/completions." => |ctx| answer::completions(ctx.slot, ctx.request));
 endpoint!("POST", "/v1/chat/completions", workload = "llm", generation, "tessera:chat_requests_total", "Requests to /v1/chat/completions." => |ctx| answer::chat_completions(ctx.slot, ctx.request));
 endpoint!("POST", "/v1/embeddings", workload = "embed", "tessera:embedding_requests_total", "Requests to /v1/embeddings." => |ctx| embeddings(ctx.slot, &ctx.request.body));

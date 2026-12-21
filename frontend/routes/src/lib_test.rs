@@ -380,6 +380,32 @@ fn check_live_routes(slot: &Slot) {
         ..Default::default()
     };
     assert_eq!(crate::route(slot, &clash).status, 400);
+    for (path, q, body, want) in [
+        ("/v1/chat/completions", "model=drama-3", r#"{"messages":[{"role":"user","content":"hi"}]}"#, 404),
+        ("/v1/chat/completions", "model=qwen4-35b-a3b", r#"{"messages":[{"role":"user","content":"hi"}]}"#, 200),
+        ("/v1/chat/completions", "model=drama-3", r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#, 400),
+        ("/v1/chat/completions", "model=&model=drama-3", r#"{"messages":[{"role":"user","content":"hi"}]}"#, 400),
+        ("/v1/messages", "model=drama-3", r#"{"max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#, 404),
+        ("/v1/messages", "model=drama-3", r#"{"model":"qwen4-35b-a3b","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}"#, 400),
+        ("/tokenize", "model=drama-3", r#"{"prompt":"hi"}"#, 404),
+    ] {
+        let req = crate::http::Request {
+            method: "POST".into(),
+            path: path.into(),
+            query: q.into(),
+            body: body.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        let resp = crate::route(slot, &req);
+        assert_eq!(resp.status, want, "{path}?{q}");
+        if want == 200 {
+            let crate::http::Body::Full { bytes, .. } = resp.body else {
+                panic!("expected full JSON body");
+            };
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["model"], "qwen4-35b-a3b");
+        }
+    }
 }
 fn multi_models(named: Vec<(&str, Slot)>) -> crate::Models {
     let mut m = served(named[0].1.clone(), Fault::default());
@@ -408,6 +434,14 @@ fn check_multi_slot(mock: &Arc<MockGenerator>) {
     let chat = json!({"model": "foo", "messages": [{"role": "user", "content": "hi"}]});
     let (st, cr) = models_call(&models, None, "/v1/chat/completions", Some(chat));
     assert!(st == 200 && cr["choices"][0]["message"]["content"] == "explicit");
+    let qclash = crate::http::Request {
+        method: "POST".into(),
+        path: "/v1/chat/completions".into(),
+        query: "model=foo-live".into(),
+        body: br#"{"model":"foo","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(models.route(None, &qclash).status, 400);
     let mp = multi_models(vec![("m", loaded(mock, false)), ("foo-live", foo_live)]);
     assert_eq!(mp.route(None, &transcribe_req("", Some("foo-live"))).status, 200);
     assert_eq!(mp.route(None, &transcribe_req("", Some("nemotron-3.5-asr-0.6b"))).status, 200);
