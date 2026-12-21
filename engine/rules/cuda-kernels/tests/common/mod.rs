@@ -1,8 +1,6 @@
 //! Helpers the kernel tests share.
 #![allow(dead_code)]
 use std::borrow::Borrow;
-use tessera_cuda_delta as _;
-use tessera_fused as _;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Act, DType, Graph};

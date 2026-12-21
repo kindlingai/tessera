@@ -1,6 +1,6 @@
 //! Norm gate and post-norm checks on crafted inputs.
 
-use tessera_cuda_delta as _;
+use tessera_cuda_mhc as _;
 use tessera_fused as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Bf16};

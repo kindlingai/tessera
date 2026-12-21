@@ -2505,15 +2505,12 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-automod",
- "tessera-composites",
  "tessera-cuda-rocm-qsa",
  "tessera-device",
- "tessera-fused",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
- "tessera-linear",
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
@@ -2644,7 +2641,6 @@ dependencies = [
  "tessera-attention",
  "tessera-automod",
  "tessera-composites",
- "tessera-cuda-delta",
  "tessera-cuda-mhc",
  "tessera-device",
  "tessera-fused",
@@ -2690,7 +2686,6 @@ name = "tessera-cuda-mhc"
 version = "0.1.0"
 dependencies = [
  "tessera-device",
- "tessera-fused",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
