@@ -2,6 +2,7 @@
 use tessera_attention as _;
 use tessera_cuda_delta as _;
 use tessera_cuda_rocm_attention as _;
+use tessera_cuda_rocm_qsa as _;
 mod common;
 use common::as_f32;
 use tessera_gpukit::backend::Backend;
@@ -262,7 +263,7 @@ fn fused_live_parity() {
                     assert!(fused(&plan), "w={} rms={} io={io_bf16}", c.0, c.3);
                     if !io_bf16 && batch.len() > 1 {
                         let k = format!("conv_silu_rms_cuda:walk_rows={}", batch.len());
-                        let walk = common::with_knobs(&dev, &[&k]);
+                        let walk = common::tuned(&dev, &[&k]);
                         let w = lower(&g, 0, &[(Seqs, 6), (Rows, batch.len() as u64)], &walk);
                         assert!(w.map_or(true, |p| !fused(&p)));
                     }
@@ -610,7 +611,7 @@ fn rocm_tri_prefill() {
         let dev = Device::default()
             .on(common::test_platform("rocm", "gfx1151", 64 << 10))
             .pinned(io_pins(true, bf, bf));
-        let tuned = common::with_knobs(&dev, &["conv_silu_rms_rocm:row_splits=7"]);
+        let tuned = common::tuned(&dev, &["conv_silu_rms_rocm:row_splits=7"]);
         let plan = common::tri_plan(&g, 1, 128, false, &tuned);
         let sub = "conv_silu_tri_rocm";
         let step = plan
@@ -665,7 +666,7 @@ fn row1_knobs() {
     kt(&g1, &[(Seqs, 6), (Rows, 1)], None).check_prefix(&mb4, "#define CF_MIN_BLOCKS 4\n", true);
     let sz_pk = [(Seqs, 6), (Rows, 1), (PEEK, 1)];
     let p0 = lower(&g1, 0, &sz_pk, &dev).unwrap();
-    let p1 = lower(&g1, 0, &sz_pk, &common::with_knobs(&dev, &mb4)).unwrap();
+    let p1 = lower(&g1, 0, &sz_pk, &common::tuned(&dev, &mb4)).unwrap();
     let (c0, c1) = (&p0.steps[p0.commit().start], &p1.steps[p1.commit().start]);
     let fsrc = |s: &tessera_lower::Step| common::fixed_src(s.kernel.source(), Backend::Cuda);
     assert_eq!(&*c1.kernel.entry(), "cf_row1_commit");
@@ -681,7 +682,7 @@ fn row1_knobs() {
         "#define CF_MIN_BLOCKS 6\n",
         true,
     );
-    let d_nt = common::with_knobs(&dev, &["conv_silu_rms_cuda:tri=0"]);
+    let d_nt = common::tuned(&dev, &["conv_silu_rms_cuda:tri=0"]);
     let p_nt = lower(&g_tri, 0, &sz_tri, &d_nt).unwrap();
     assert!(!p_nt.steps.iter().any(|s| s.kernel.name().contains("_tri_")));
     assert_eq!(p_nt.steps.iter().filter(|s| s.rule == rule).count(), 3);
@@ -703,7 +704,7 @@ fn row1_knobs() {
         ("rows=2..2,chip=sm_121", true),
         ("rows=4..4,chip=sm_89", true),
     ] {
-        let d = common::with_knobs(&dev, &[&format!("{rule}:walk_rows=2,{tail}")]);
+        let d = common::tuned(&dev, &[&format!("{rule}:walk_rows=2,{tail}")]);
         let fused =
             lower(&g_f2, 0, &sz_fix, &d).is_ok_and(|p| p.steps.iter().any(|s| s.rule == rule));
         assert_eq!(fused, want, "{tail}");
