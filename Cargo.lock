@@ -2268,6 +2268,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-lower",
  "tessera-models",
  "tessera-recipe",
@@ -2529,6 +2530,7 @@ dependencies = [
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-linear",
  "tessera-lower",
@@ -2712,6 +2714,7 @@ dependencies = [
  "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-hca",
  "tessera-interp",
  "tessera-kernels",
@@ -2920,6 +2923,7 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-kv",
  "tessera-lower",
@@ -2956,6 +2960,7 @@ dependencies = [
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-lower",
  "tessera-mem",
@@ -2978,6 +2983,7 @@ dependencies = [
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-kv",
  "tessera-lower",
@@ -3051,6 +3057,7 @@ dependencies = [
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-lower",
  "tessera-mem",
@@ -3152,6 +3159,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-graph-passes"
+version = "0.1.0"
+dependencies = [
+ "tessera-automod",
+ "tessera-graph",
+]
+
+[[package]]
 name = "tessera-guest"
 version = "0.1.0"
 dependencies = [
@@ -3244,6 +3259,7 @@ dependencies = [
  "serde_json",
  "tessera-device",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-lower",
  "tessera-models",
  "tessera-platform",
@@ -3312,6 +3328,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-automod",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-mem",
  "tessera-trace",
  "thiserror",
@@ -3583,6 +3600,7 @@ dependencies = [
  "serde_json",
  "tessera-cuda-head",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-lower",
  "tessera-mem",
  "tessera-registry",
@@ -3603,6 +3621,7 @@ dependencies = [
  "tessera-cuda-dflash",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-lower",
  "tessera-metal-kernels",
@@ -3636,6 +3655,7 @@ name = "tessera-models-ds41"
 version = "0.1.0"
 dependencies = [
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-lower",
  "tessera-models-core",
@@ -3674,6 +3694,7 @@ dependencies = [
  "tessera-automod",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-lower",
  "tessera-models-core",
@@ -3727,6 +3748,7 @@ dependencies = [
  "tessera-exlr8",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
@@ -3806,6 +3828,7 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
@@ -3989,6 +4012,7 @@ dependencies = [
  "tessera-fused",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-hca",
  "tessera-intel-attention",
  "tessera-intel-linear",
@@ -4140,6 +4164,7 @@ dependencies = [
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
  "tessera-kv",
  "tessera-lower",
@@ -4378,6 +4403,7 @@ dependencies = [
  "tessera-automod",
  "tessera-device",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-guest",
  "tessera-interp",
  "tessera-kernels",
