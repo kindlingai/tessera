@@ -1,10 +1,13 @@
 //! CUDA Gated DeltaNet and Mamba-2 SSM parity checks.
+mod hardware;
+mod hh;
+use hh::{cuda_plat, delta_io, hh_graph, hh_graph_bounded};
 use tessera_attention as _;
 use tessera_cuda_delta as _;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DType::{Bf16 as Bf, F32, U32};
-use tessera_graph::DimName::{self, Rows};
-use tessera_graph::{Dim, DimExpr, Graph, TensorType};
+use tessera_graph::DType::Bf16 as Bf;
+use tessera_graph::DimName::Rows;
+use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
@@ -13,9 +16,7 @@ use tessera_lower::*;
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, rows_times, to_f32, tuned};
 use tessera_run::{Run, open};
-use tessera_testkit::Noise;
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
-use tessera_trace::{EntryKind, Model, Port, Role};
 
 const WY128_SMEM: usize = 99_872;
 fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2]) -> [Tensor; 7] {
@@ -29,26 +30,6 @@ fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2])
         Tensor::u32(vec![r], s),
         Tensor::u32(vec![r], p),
     ]
-}
-fn delta_io(d: [usize; 5], sp: [&[u32]; 2], bf: bool, sd: u64) -> ([Tensor; 7], [Tensor; 7]) {
-    let ([h, kh, dk, dv, hh], n, mut rng, f) = (d, sp[0].len(), Noise(sd), BF16_FORM);
-    let mut mk = |sh: Vec<usize>, g: fn(f32) -> f32| {
-        let xs: Vec<f32> = (0..sh.iter().product()).map(|_| g(rng.draw())).collect();
-        let pk = bf.then(|| f.pack(&xs));
-        let rt = Tensor::f32(sh.clone(), pk.as_ref().map_or(xs, |p| f.unpack_all(p)));
-        let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, Bf, &p));
-        (dt, rt)
-    };
-    let s3 = |a, b| [vec![n, a, b], vec![n, a, hh, b]][usize::from(hh > 1)].clone();
-    let sb = [vec![n, h], vec![n, h, hh]][usize::from(hh > 1)].clone();
-    let (q, qr) = mk(vec![n, kh, dk], if hh > 1 { |x| x } else { |x| x * 0.1 });
-    let (k, kr) = mk(s3(kh, dk), |x| x * 0.1);
-    let (v, vr) = mk(s3(h, dv), if hh > 1 { |x| x } else { |x| x * 0.2 });
-    let (g, gr) = mk(vec![n, h], |x| -0.05 - 0.15 * x.abs());
-    let (b, br) = mk(sb, |x| 0.05 + 0.1 * x.abs());
-    let [ts, tp] = sp.map(|x| Tensor::u32(vec![n], x.into()));
-    let di = [q, k, v, g, b, ts.clone(), tp.clone()];
-    (di, [qr, kr, vr, gr, br, ts, tp])
 }
 type WyEnv<'a> = (&'a Graph, &'a Device, &'a Settings);
 type WyIo<'a> = ([Tensor; 7], Option<&'a [Tensor; 7]>);
@@ -76,11 +57,6 @@ fn check_wy(env: WyEnv<'_>, io: WyIo<'_>, (max_err, label): (f32, &str)) {
         runner.replan(&p_dec).unwrap();
         chk(runner.as_mut(), dec, &want_dec, &format!("{label} decode"));
     }
-}
-fn cuda_plat(arch: &str, dyn_kb: usize) -> Platform {
-    let mut p = Platform::preset("cuda", arch).unwrap();
-    p.limits.dynamic_group_bytes = dyn_kb * 1024;
-    p
 }
 fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
     step_entry(&lower(g, 0, &[(Rows, rows)], dev).unwrap().steps[0]).to_string()
@@ -135,7 +111,7 @@ fn cuda_delta_launch_knobs() {
 /// Live CUDA WY parity on crafted rows.
 #[test]
 fn cuda_delta_parity() {
-    let Some(settings) = gpu_runs(Backend::Cuda) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
     let dev_bf16 = Device::guess(&settings).with_compute(Compute::Bf16);
@@ -241,7 +217,7 @@ fn ssm_nem(seqs: u64, rows: u64) -> Graph {
 /// One-row delta and SSM entries match dec128 bit-for-bit.
 #[test]
 fn cuda_delta_one_exact() {
-    let Some(settings) = gpu_runs(Backend::Cuda) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
     let dev = Device::guess(&settings);
@@ -274,31 +250,6 @@ fn cuda_delta_one_exact() {
     let st = |i: usize| pk.steps[i].kernel.launches(&pk.steps[i])[0].args[16].clone();
     assert!(matches!(st(0), Arg::Value(b) if b.as_slice() == 126u32.to_ne_bytes()));
     assert!(matches!(st(pk.commit().start), Arg::Value(b) if b.as_slice() == 127u32.to_ne_bytes()));
-}
-fn hh_graph_bounded(s: u64, d: [u64; 4], hh: u32, max_rows: u64) -> Graph {
-    use DimName::{HeadDim as Dk, Heads as H, Hidden as Dv, KvHeads as Kh, Seqs as S};
-    let mut ds = vec![Dim::bounded(Rows, max_rows), Dim::fixed(S, s)];
-    for (n, v) in [H, Kh, Dk, Dv].into_iter().zip(d) {
-        ds.push(Dim::fixed(n, v));
-    }
-    let (m, hd) = (Model::new(ds), DimExpr::from(u64::from(hh)));
-    let [r, he, ke, de, ve] = [Rows, H, Kh, Dk, Dv].map(DimExpr::from);
-    let pt = |role, ty| Port { role, ty };
-    let tk = |sh| pt(Role::Tokens, TensorType::new(sh, F32));
-    let u = |role| pt(role, TensorType::new([Rows], U32));
-    let p0 = tk(vec![r.clone(), ke.clone(), de.clone()]);
-    let p1 = tk(vec![r.clone(), ke, hd.clone(), de]);
-    let p2 = tk(vec![r.clone(), he.clone(), hd.clone(), ve]);
-    let (p3, p4) = (tk(vec![r.clone(), he.clone()]), tk(vec![r, he, hd]));
-    let ps = [p0, p1, p2, p3, p4, u(Role::Slots), u(Role::Positions)];
-    let [q, k, v, g, b, sl, po] = m.entry(EntryKind::Step, ps);
-    let st = m.kept(TensorType::new([S, H, Dk, Dv], F32));
-    let sc = (d[2] as f32).sqrt().recip();
-    let out = m.delta_householder_rows(sc, hh, &st, [&q, &k, &v], [&g, &b], [&sl, &po]);
-    m.finish([(Role::Logits, &out)])
-}
-fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
-    hh_graph_bounded(s, d, hh, 4096)
 }
 #[test]
 fn rocm_hh_parity() {
@@ -621,7 +572,7 @@ fn cuda_hh_wy_prefill() {
     let dynamic = lower_upto(&g, 0, Wants::ALL, &[(Rows, 256)], &[Rows], &dev).unwrap();
     assert_eq!(step_entry(&dynamic.steps[0]), old);
 
-    let Some(settings) = gpu_runs(Backend::Cuda) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
     let d = Device::guess(&settings).with_compute(Compute::Bf16);
@@ -935,7 +886,7 @@ fn cuda_hh_narrow_lowering() {
 /// GPU parity of N16 entries against the reference.
 #[test]
 fn cuda_hh_n16_parity() {
-    let Some(settings) = gpu_runs(Backend::Cuda) else {
+    let Some(settings) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
     let base = Device::guess(&settings);
