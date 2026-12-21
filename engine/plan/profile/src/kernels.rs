@@ -422,14 +422,13 @@ pub fn ready<D: Device>(ctx: &D, job: Job) -> bool {
 
 /// Builds one kernel. Module loads take the context lock.
 fn one<D: Device>(ctx: &D, job: &Pending) -> Result<D::Kernel, Error> {
-    let kernel = match job {
+    match job {
         Pending::Fixed { text, entry } => match text.contains("TS_MARK") {
             true => cached_prefixed::<D>(crate::marks::OFF, text, entry),
             false => cached_source::<D>(text, entry),
         },
         Pending::Made { text, entry, .. } => ctx.compile(text, entry),
-    };
-    kernel
+    }
 }
 
 /// Builds `jobs` in parallel, showing progress. `ready` steps need none.
