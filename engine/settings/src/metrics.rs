@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-pub use tessera_registry::{ByName, register};
+#[doc(hidden)]
+pub use tessera_registry::register;
 
 tessera_registry::registry! {
     /// Every counter and gauge, keyed by metric name.
