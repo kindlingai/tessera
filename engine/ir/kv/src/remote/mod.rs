@@ -341,7 +341,6 @@ pub struct RemoteStore {
     // Declare `wire` before `ctl` so QPs drop first.
     wire: Wire,
     ctl: TcpStream,
-    lease_bytes: u64,
     span: u64,
     segs: u64,
     slot_bytes: usize,
@@ -415,7 +414,6 @@ impl RemoteStore {
         Ok(Self {
             wire,
             ctl,
-            lease_bytes,
             span,
             segs,
             slot_bytes,
@@ -436,19 +434,6 @@ impl RemoteStore {
         match &self.wire {
             Wire::Tcp => Transport::Tcp,
             Wire::Rdma(_) => Transport::Rdma,
-        }
-    }
-
-    /// Granted remote lease size in bytes.
-    pub fn lease_bytes(&self) -> u64 {
-        self.lease_bytes
-    }
-
-    /// RDMA device name and GID index when active.
-    pub fn rdma_device(&self) -> Option<(&str, u32)> {
-        match &self.wire {
-            Wire::Tcp => None,
-            Wire::Rdma(r) => Some((&r.dev.name, r.dev.gid_index)),
         }
     }
 

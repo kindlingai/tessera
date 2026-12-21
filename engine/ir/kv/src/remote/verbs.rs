@@ -598,7 +598,6 @@ mod imp {
 
     pub(crate) struct Device {
         pub(crate) name: String,
-        pub(crate) gid_index: u32,
         pub(crate) gid: [u8; 16],
         pub(crate) mtu: u32,
         pub(crate) max_init_rd_atom: u32,
