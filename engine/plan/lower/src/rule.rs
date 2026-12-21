@@ -13,7 +13,7 @@ use tessera_engine_settings::Backend;
 use tessera_graph::Mask;
 
 #[doc(hidden)]
-pub use tessera_registry::{adopt, register, scatter};
+pub use tessera_registry::register;
 
 /// The sizes one attention works over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
