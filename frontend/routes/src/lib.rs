@@ -1,6 +1,10 @@
 //! OpenAI-shaped HTTP routes over the `tasks::api` traits.
 
-tessera_automod::dir!("src", private, skip = ["fixtures", "mocks", "recall", "responses"]);
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = ["fixtures", "mocks", "recall", "responses"]
+);
 use tessera_http as http;
 #[cfg(test)]
 mod fixtures;

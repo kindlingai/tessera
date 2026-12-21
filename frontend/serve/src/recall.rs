@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
+use tessera_routes::recall::{DiskRecall, EmbedFn, RecallConfig, RecallTier};
 use tessera_tasks::api::{Embed, Recall};
 use tessera_tasks::embed::Threaded;
-use tessera_routes::recall::{DiskRecall, EmbedFn, RecallConfig, RecallTier};
 
 pub(crate) const TIER: Flag = Flag {
     check: |v| RecallTier::parse(v).is_ok(),
