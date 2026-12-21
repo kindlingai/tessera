@@ -154,7 +154,7 @@ pub(super) const PF_FAST: [PfFast<[&str; 2]>; 14] = pf_fast![two;
 ];
 
 /// MX8-only hand entries for half-bit forms.
-const PF_MX8: [PfFast<&str>; 11] = pf_fast![one;
+const PF_MX8: [PfFast<&str>; 14] = pf_fast![one;
     (3, 3, "k1p5_pmul1xf", 768),
     (3, 4, "k2_pmul1xf", 1024),
     (3, 5, "k2p5_pmul1xf", 1280),

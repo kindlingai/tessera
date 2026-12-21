@@ -180,7 +180,11 @@ pub fn pack_form(
     let word = &mut || rng.word();
     let Some(ws) = widths else {
         let (bits, book) = trellis::parse_form_cuda(fname).unwrap();
-        let k4 = if book == trellis::Q7X_BOOK { bits } else { 2 * bits };
+        let k4 = if book == trellis::Q7X_BOOK {
+            bits
+        } else {
+            2 * bits
+        };
         return trellis::drawn(k4, [experts, out, inp], side, word);
     };
     trellis::drawn_mixed([out, inp], side, ws, word)
