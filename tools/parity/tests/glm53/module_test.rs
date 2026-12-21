@@ -340,11 +340,16 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
         let want = run(&g, &floats, 0, std::slice::from_ref(&x)).unwrap();
         let want = want[0].floats().unwrap();
         for settings in runs().iter().filter(|s| s.gpu() == Some(Backend::Cuda)) {
-            let mut dev = Device::guess(settings).adding(rule()).pinned(pins.clone());
+            // The recipe favors its rule, so the test does too.
+            let mut dev = Device::guess(settings)
+                .adding(rule())
+                .pinned(pins.clone())
+                .favoring(NAME);
+            // MXFP8 activations are lossy, so check the exact path.
+            dev.knobs.parse("glm53_moe:use_mx8=0").unwrap();
             let mut plans = Vec::new();
             if let Some(ref sg) = sharded {
                 dev = dev
-                    .favoring(NAME)
                     .zoned(Cluster::mesh(ranks, tessera_lower::ZoneKind::Gpu))
                     .ranked((0..ranks as u32).collect());
                 for r in 0..ranks as u32 {
@@ -357,7 +362,7 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
                 let p = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
                 assert_eq!(
                     p.steps.iter().map(|s| s.rule).collect::<Vec<_>>(),
-                    [NAME; 4]
+                    [NAME; KERNELS.len()]
                 );
                 plans.push(p);
             }
