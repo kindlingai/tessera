@@ -355,5 +355,6 @@ fn wide_residual_knobs() {
         let load = read.kernel.load(2048 * 3072).unwrap();
         assert_eq!((load.group, load.threads), (t, blocks * 2048 * t));
         assert_eq!(load.trips, if blocks == 3 { 1.0 } else { 3.0 });
+        assert_eq!(load.flight, 3.0 * 4.0 * 4.0);
     }
 }

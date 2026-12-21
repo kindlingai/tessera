@@ -294,7 +294,8 @@ impl WideSpec {
         let loads = streams * (1 + again) + updates + usize::from(norm);
         let stores = usize::from(norm || !write)
             + streams * usize::from(write && (!norm || self.emit_streams()));
-        let mut flight = bytes(0, streams * 4) + bytes(1, usize::from(write) * 4);
+        // Vector trips are sequential.
+        let flight = bytes(0, streams * 4) + bytes(1, usize::from(write) * 4);
         let mut loaded = flight;
         if reread {
             loaded += if self.emit_streams() {
@@ -305,8 +306,6 @@ impl WideSpec {
         }
         if norm {
             loaded += bytes(if write { 5 } else { 2 }, 4);
-        } else {
-            flight *= self.vectors as f64;
         }
         Some(Load {
             threads: blocks * self.threads,

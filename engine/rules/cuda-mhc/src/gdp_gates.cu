@@ -15,7 +15,6 @@ using namespace tessera;
 #endif
 
 constexpr u32 GDP_WARPS = GDP_THREADS / 32u;
-constexpr u32 GDP_STEP_K = GDP_THREADS * 8u;
 
 namespace {
 
@@ -33,11 +32,11 @@ TESSERA_FN uint4 gdp_ld_nc4(const void* p) {
     return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
-template <bool BF16>
+template <bool BF16, bool ALIGNED>
 TESSERA_FN void gdp_inputs(const void* x, u64 off, float4& lo, float4& hi) {
     if constexpr (BF16) {
         auto p = static_cast<const u16*>(x) + off;
-        if ((reinterpret_cast<u64>(p) & 15u) == 0u) {
+        if constexpr (ALIGNED) {
             prim::unpack_bf16x8(__ldg(reinterpret_cast<const uint4*>(p)), lo, hi);
         } else {
             lo = make_float4(prim::from_bf16(p[0]), prim::from_bf16(p[1]),
@@ -47,7 +46,7 @@ TESSERA_FN void gdp_inputs(const void* x, u64 off, float4& lo, float4& hi) {
         }
     } else {
         auto p = static_cast<const float*>(x) + off;
-        if ((reinterpret_cast<u64>(p) & 15u) == 0u) {
+        if constexpr (ALIGNED) {
             lo = __ldg(reinterpret_cast<const float4*>(p));
             hi = __ldg(reinterpret_cast<const float4*>(p + 4));
         } else {
@@ -89,6 +88,25 @@ TESSERA_FN float gdp_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+template <u32 TILE_M, bool X_BF16, bool ALIGNED, u32 UNROLL = 1>
+TESSERA_FN void gdp_project(const void* x, const u16* wr, u32 r0, u32 m_rem, u32 k, float* acc) {
+#pragma unroll UNROLL
+    for (u32 v = threadIdx.x; v < k / 8u; v += GDP_THREADS) {
+        u32 i = v * 8u;
+        uint4 h = gdp_ld_nc4(wr + i);
+#pragma unroll
+        for (u32 r = 0u; r < TILE_M; r++) {
+            if (r < m_rem) {
+                u64 xoff = u64(r0 + r) * u64(k) + u64(i);
+                float4 lo, hi;
+                gdp_inputs<X_BF16, ALIGNED>(x, xoff, lo, hi);
+                acc[r] = gdp_dot4(acc[r], h.x, h.y, lo);
+                acc[r] = gdp_dot4(acc[r], h.z, h.w, hi);
+            }
+        }
+    }
+}
+
 // Bitmask `flags`: bits 0..13 toggle BF16 rounding and lower clamp.
 template <u32 TILE_M, bool X_BF16>
 TESSERA_FN void gdp_decay_beta_run(
@@ -119,22 +137,19 @@ TESSERA_FN void gdp_decay_beta_run(
 #pragma unroll
     for (u32 r = 0u; r < TILE_M; r++) acc[r] = 0.0f;
 
-    u32 tid = threadIdx.x;
-#pragma unroll 1
-    for (u32 i = tid << 3u; i < k; i += GDP_STEP_K) {
-        uint4 h = gdp_ld_nc4(wr + i);
-#pragma unroll 2
-        for (u32 r = 0u; r < TILE_M; r++) {
-            if (r < m_rem) {
-                u64 xoff = u64(r0 + r) * u64(k) + u64(i);
-                float4 lo, hi;
-                gdp_inputs<X_BF16>(x, xoff, lo, hi);
-                acc[r] = gdp_dot4(acc[r], h.x, h.y, lo);
-                acc[r] = gdp_dot4(acc[r], h.z, h.w, hi);
-            }
-        }
+    // K and the per-thread offsets are multiples of eight elements.
+    bool aligned = (reinterpret_cast<u64>(x) & 15u) == 0u;
+    if (aligned && m_rem == TILE_M) {
+        // Two rounds of four F32 rows exceed the 64-register budget.
+        constexpr u32 unroll = X_BF16 || TILE_M == 1 ? 2 : 1;
+        gdp_project<TILE_M, X_BF16, true, unroll>(x, wr, r0, TILE_M, k, acc);
+    } else if (aligned) {
+        gdp_project<TILE_M, X_BF16, true>(x, wr, r0, m_rem, k, acc);
+    } else {
+        gdp_project<TILE_M, X_BF16, false>(x, wr, r0, m_rem, k, acc);
     }
 
+    u32 tid = threadIdx.x;
     float dot = 0.0f;
     if constexpr (GDP_WARPS == 1) {
 #pragma unroll
