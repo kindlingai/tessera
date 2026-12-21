@@ -1,7 +1,7 @@
 //! Verifies 64-bit element offset widening in `Join`.
 
-use tessera_kernel_registry::join::Join;
 use tessera_codegen::Dialect;
+use tessera_kernel_registry::join::Join;
 use tessera_steps::form::F32_FORM;
 use tessera_steps::{Extent, Kernel, Source};
 
