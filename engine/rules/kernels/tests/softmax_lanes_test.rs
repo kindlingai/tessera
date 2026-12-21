@@ -7,10 +7,9 @@ use tessera_graph::DimName::{Hidden, Rows};
 use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
-use tessera_lower::{Device, Pins, Plan, lower};
+use tessera_lower::{Device, Pins, lower};
 use tessera_rule_cases::testing::names;
 use tessera_run_device::testing::host;
-use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Act, EntryKind, Model, Port, Role};
 
