@@ -49,7 +49,7 @@ fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a
     let parts = dev.division();
     let r = [(Rows, rows)];
     let mut tree = Tree::upto(g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
-    tree.knobs = knobs;
+    (tree.knobs, tree.compute) = (knobs, Compute::Bf16);
     tree
 }
 fn mm_tree<'a>(g: &'a Graph, rows: u64, form: &str, knobs: Knobs) -> Tree<'a> {
@@ -180,6 +180,7 @@ fn lowering_report_diagnostics() {
     for want in ["warning: lowering fell off fast path", "--explain-lowering"] {
         assert!(warn.contains(want), "{warn}");
     }
+    let dev = dev.with_compute(Compute::Bf16);
     assert!(!exp(&g_ok, 4096, &dev).has_fallbacks());
     let msg = exp(&g_ok, 1 << 23, &dev).format(9);
     assert!(msg.contains("exceeds 65535"), "{msg}");
@@ -293,11 +294,7 @@ fn mx8_evict_knob() {
         }
     };
     let rows = [Dim::bounded(Rows, 256)];
-    let tree_bf16 = |g, r, k| {
-        let mut t = mm_tree(g, r, "mxfp8", k);
-        t.compute = Compute::Bf16;
-        t
-    };
+    let tree_bf16 = |g, r, k| mm_tree(g, r, "mxfp8", k);
     // 128x128 mx8: non-split and split-K (prep + matmul + reduce).
     let g128 = linear(&rows, 6144, 6144);
     let mxfp8 = named("mxfp8").unwrap();
