@@ -4,6 +4,7 @@
   "gfx1201": {"backend": "rocm", "arch": "gfx1201", "kib": 64},
   "sm_120": {"backend": "cuda", "arch": "sm_120", "kib": 48},
   "sm_120_96k": {"backend": "cuda", "arch": "sm_120", "kib": 96},
+  "sm_121_96k": {"backend": "cuda", "arch": "sm_121", "kib": 96},
   "sm_61": {"backend": "cuda", "arch": "sm_61", "kib": 48},
   "sm_61_96k": {"backend": "cuda", "arch": "sm_61", "kib": 96},
   "sm_70": {"backend": "cuda", "arch": "sm_70", "kib": 48},
