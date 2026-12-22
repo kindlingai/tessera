@@ -289,6 +289,25 @@ fn mxfp8_k32_guards() {
             assert_eq!(p.steps[0].rule, "cuda_hc_up_mix_mxfp8");
         }
     }
+    // Odd H=63 selects short HC, rejects M=5 and MM.
+    let g_odd63 = hc_up_graph(4, 63, 256, false, None);
+    let dev_hc = dev.clone().favoring("cuda_hc_up_mix_mxfp8");
+    for (m, want) in [(1u64, "mk_hc_s1"), (4u64, "mk_hc_s4")] {
+        let p = lower(&g_odd63, 0, &[(Rows, m)], &dev_hc).expect("lower odd h=63");
+        assert_eq!(p.steps[0].rule, "cuda_hc_up_mix_mxfp8");
+        assert_eq!(step_entry(&p.steps[0]), want);
+    }
+    let p_odd5 = lower(&g_odd63, 0, &[(Rows, 5)], &dev_hc).expect("lower odd h=63 m=5");
+    assert!(
+        p_odd5
+            .steps
+            .iter()
+            .all(|s| s.rule != "cuda_hc_up_mix_mxfp8")
+    );
+    let g_mm_odd63 = mm_graph(63, 320, None);
+    let dev_mm = dev.clone().favoring("cuda_mm_mxfp8_k32");
+    let p_mm_odd = lower(&g_mm_odd63, 0, &[(Rows, 1)], &dev_mm).expect("lower odd mm n=63");
+    assert!(p_mm_odd.steps.iter().all(|s| s.rule != "cuda_mm_mxfp8_k32"));
     // Non-weighed Entry inputs never lower to mxfp8 k32 rules.
     let m1 = Model::new(vec![Dim::bounded(Rows, 64)]);
     let [d, hn, up] = m1.entry(

@@ -265,13 +265,19 @@ fn elem_bytes(bf16: bool, elems: usize) -> f64 {
     (if bf16 { 2 } else { 4 } * elems) as f64
 }
 
-pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Option<()> {
+fn check_bounds_align(
+    m: usize,
+    out_cols: usize,
+    k: usize,
+    hc: usize,
+    align16: bool,
+) -> Option<()> {
     let ok = (1..=MAX_M).contains(&m)
         && (1..=MAX_N).contains(&out_cols)
         && (1..=MAX_K).contains(&k)
         && (1..=MAX_HC).contains(&hc)
         && k.is_multiple_of(32)
-        && out_cols.is_multiple_of(16);
+        && (!align16 || out_cols.is_multiple_of(16));
     if !ok {
         return None;
     }
@@ -289,6 +295,10 @@ pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Op
     m.checked_mul(k)?.checked_mul(4)?;
     m.checked_mul(total_w)?.checked_mul(4)?;
     Some(())
+}
+
+pub(crate) fn check_bounds(m: usize, out_cols: usize, k: usize, hc: usize) -> Option<()> {
+    check_bounds_align(m, out_cols, k, hc, true)
 }
 
 pub(crate) fn check_grid(grid: Shape) -> Option<()> {
@@ -583,7 +593,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
     let hn_bf16 = plain_bf16(tree.node(hn_t).form)?;
     let (mm_bf16, sig_bf16) = (plain_bf16(gate.form)?, plain_bf16(mix_w.form)?);
     let (mul_bf16, r_bf16) = (plain_bf16(gated.form)?, plain_bf16(streams.form)?);
-    check_bounds(m, h, k, hc)?;
+    check_bounds_align(m, h, k, hc, false)?;
     let flags = flag(x_bf16, FLAG_X_BF16)
         | flag(hn_bf16, FLAG_HN_BF16)
         | flag(y_bf16, FLAG_Y_BF16)
@@ -596,6 +606,9 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
     let target = plan_target(tree, m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
     let mode = ExecMode::pick([m, h, k], hc, allow_tc, allow_a16, true, dispatch);
+    if !matches!(mode, ExecMode::HcShortM1 | ExecMode::HcShortM4) && !h.is_multiple_of(16) {
+        return None;
+    }
     check_grid(mode.grid(m, h, true))?;
     let kernel = HcUpMixMx8 {
         m,
