@@ -4,6 +4,7 @@ use crate::{
     ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, qsa_unique_ids,
     sunk_args,
 };
+use tessera_device::layout::WARP_LANES;
 use tessera_device::{ROCM_LACKS, cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
@@ -14,7 +15,7 @@ const KERNEL: &str = include_str!("listed.cu");
 const LOCAL: &[(&str, &str)] = &[("rocm_flash.cuh", ROCM_FLASH_CUH)];
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
-const THREADS: usize = WARPS * 32;
+const THREADS: usize = WARPS * WARP_LANES;
 const LISTED_BK: usize = 64;
 const GRP_BK: usize = 16;
 

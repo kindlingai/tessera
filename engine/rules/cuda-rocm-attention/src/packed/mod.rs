@@ -1,5 +1,6 @@
 //! Native packed varlen FlashAttention-2 rules for CUDA and ROCm.
 
+use tessera_device::layout::WARP_LANES;
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{DimName, Mask, Op, Order, View};
 use tessera_lower::form::Load as Stored;
@@ -117,7 +118,7 @@ fn packed_threads(rocm: bool, width: usize) -> usize {
 fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
     let hpad = packed_hpad(width);
     let bq = packed_bq(rocm, width);
-    let warps = packed_threads(rocm, width) / 32;
+    let warps = packed_threads(rocm, width) / WARP_LANES;
     let bounds = (bq * 2 + warps * 2) * 4;
     if rocm {
         let bk = packed_bk(true, width);

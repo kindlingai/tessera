@@ -505,8 +505,14 @@ fn trellis(imports: &[Import], backend: Backend) -> bool {
     has(imports, Import::Trellis) && backend != Backend::Metal
 }
 
+/// Whether a kernel can use the matrix unit.
+fn matrix(i: &[Import], backend: Backend) -> bool {
+    (has(i, Import::Mma) || has(i, Import::Trellis) || has(i, Import::Matmul))
+        && backend != Backend::Metal
+}
+
 /// Every header, in the order a flattened kernel holds them.
-pub(crate) static HEADERS: [Header; 20] = [
+pub(crate) static HEADERS: [Header; 21] = [
     header!("types.h", None, |_, _| true),
     Header {
         name: "tessera/1/abi.h",
@@ -516,6 +522,13 @@ pub(crate) static HEADERS: [Header; 20] = [
         abi: Vec::new,
     },
     header!("core.h", None, |_, _| true, layout::core),
+    Header {
+        name: "tessera/1/chip.h",
+        text: layout::chip,
+        cap: None,
+        needed: matrix,
+        abi: Vec::new,
+    },
     header!("backend.h", None, device),
     header!("status.h", None, device),
     header!(
@@ -560,10 +573,7 @@ pub(crate) static HEADERS: [Header; 20] = [
         |i, b| { (has(i, Import::Epilogue) || has(i, Import::Matmul)) && b != Backend::Metal },
         layout::epilogue
     ),
-    header!("mma.h", Some("TESSERA_CAP_MMA"), |i, b| {
-        (has(i, Import::Mma) || has(i, Import::Trellis) || has(i, Import::Matmul))
-            && b != Backend::Metal
-    }),
+    header!("mma.h", Some("TESSERA_CAP_MMA"), matrix),
     header!("matmul.h", Some("TESSERA_CAP_MATMUL"), |i, b| {
         has(i, Import::Matmul) && b != Backend::Metal
     }),
