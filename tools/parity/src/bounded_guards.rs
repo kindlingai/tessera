@@ -59,7 +59,7 @@ fn insert_node(g: &mut Graph, at: usize, op: Op, args: Vec<NodeId>, ty: TensorTy
     NodeId(at as u32)
 }
 
-/// Makes `id` an output of every region that holds it.
+/// Makes `id` an output of each region around `id`.
 fn export(g: &mut Graph, id: NodeId) {
     for r in &mut g.regions {
         if r.start <= id && id < r.end && !r.outputs.contains(&id) {
