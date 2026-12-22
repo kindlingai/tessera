@@ -180,6 +180,20 @@ static inline uint tm_q7x_pack(uint p, uint q) {
     return as_type<uint>(ushort2(as_type<ushort2>(p).y, as_type<ushort2>(q).y));
 }
 
+// Hash bits from 3 up for two 20-bit windows.
+template <uint K4>
+static inline uint4 tm_q7x_hashes(uint hi) {
+    uint2 e = uint2(hi >> 12u, extract_bits(hi, 12u - K4, 20u));
+    uint2 e8 = uint2(hi >> 15u, extract_bits(hi, 15u - K4, 17u));
+    return uint4(tm_mul_mid<TM_PMUL1X_1>(e, e8), tm_mul_mid<TM_PMUL1X_2>(e, e8)).xzyw;
+}
+
+// Counts of two hashes as subnormal halves, in `2^-24` units.
+static inline half4 tm_q7x_counts(uint2 h) {
+    constexpr uint lo = 0x3Fu << 17u, up = 0x3Fu << 25u;
+    return as_type<half4>(ushort4(popcount(uint4(h.x & lo, h.x & up, h.y & lo, h.y & up))));
+}
+
 // Two q7x quads: hash byte popcounts, minus 3.
 template <uint K4>
 static inline void tm_decode_q7x(uint hi, thread half4 &wa, thread half4 &wb) {

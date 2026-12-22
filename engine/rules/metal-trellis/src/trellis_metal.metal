@@ -248,11 +248,50 @@ static inline void tm_dec_fma(
     }
 }
 
+// Sums one block of counts, then removes the shared offset.
+template <uint K2, uint M, typename Ptr>
+static inline void tm_q7x_block(
+    device const uchar *gb, Ptr xb, uint simd, uint lane, TmWordMap wm, uint rsh,
+    thread float acc0[M], thread float acc1[M]) {
+    constexpr uint words = tm_tile_words<K2, TM_BOOK_Q7X>();
+    float2 h0[M], h1[M];
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) { h0[r] = float2(0.0f); h1[r] = float2(0.0f); }
+    #pragma unroll(4)
+    for (uint u = 0u; u < 8u; u++) {
+        device const uint *tile = (device const uint *)gb + (u * 8u + simd) * words;
+        uint w0 = tile[wm.i0], w1;
+        // Four K1 lanes share each word.
+        if constexpr (K2 == 4u) w1 = simd_shuffle_rotate_down(w0, ushort(4u));
+        else w1 = tile[wm.i1];
+        uint4 h = tm_q7x_hashes<K2>(uint(((ulong(w0) << 32u) | ulong(w1)) >> rsh));
+        half4 wa = tm_q7x_counts(h.xy), wb = tm_q7x_counts(h.zw);
+        #pragma unroll
+        for (uint r = 0u; r < M; r++) {
+            float4 xv = float4(xb[r * 32u + (u << 2u)]);
+            h0[r] = fma(xv.xy, float2(wa.xy), fma(xv.zw, float2(wa.zw), h0[r]));
+            h1[r] = fma(xv.xy, float2(wb.xy), fma(xv.zw, float2(wb.zw), h1[r]));
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) {
+        // Each count is 3 high. Four lanes share the sum.
+        float4 xv = float4(xb[r * 32u + (lane & ~3u)]);
+        float offset = 0.75f * simd_sum(xv.x + xv.y + xv.z + xv.w);
+        acc0[r] += (h0[r].x + h0[r].y) * 0x1p24f - offset;
+        acc1[r] += (h1[r].x + h1[r].y) * 0x1p24f - offset;
+    }
+}
+
 template <uint K2, uint BOOK, uint M, typename Ptr>
 static inline void tm_dec_block(
     device const uchar *gb, Ptr xb, uint simd, uint lane, TmWordMap wm,
     uint rsh, uint lswap, uint pswap, threadgroup ushort *mul1_lut,
     thread float acc0[M], thread float acc1[M]) {
+    if constexpr (BOOK == TM_BOOK_Q7X) {
+        tm_q7x_block<K2, M>(gb, xb, simd, lane, wm, rsh, acc0, acc1);
+        return;
+    }
     constexpr uint tb = 4u * tm_tile_words<K2, BOOK>();
     half2 h0[M], h1[M];
     #pragma unroll
