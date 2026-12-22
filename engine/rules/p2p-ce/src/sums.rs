@@ -665,9 +665,18 @@ where
         let lane = self.ctx.active_lane();
         self.lanes.record(lane);
         let seq = self.hand_seq + 1;
-        let (eb, room) = if wide { (4u64, ROOM) } else { (2u64, ROOM << 1) };
+        let (eb, room) = if wide {
+            (4u64, ROOM)
+        } else {
+            (2u64, ROOM << 1)
+        };
         let opts = (THREADS, false, rows == 0 && n > room);
-        let from = crate::grid::stage_forward_overlap(&self.ctx, &self.move_fwd, opts, (from, to, u64::from(n) * eb))?;
+        let from = crate::grid::stage_forward_overlap(
+            &self.ctx,
+            &self.move_fwd,
+            opts,
+            (from, to, u64::from(n) * eb),
+        )?;
         let res = self.res_mut()?;
         launch_hand(res, lane, from, to, n, (rows, total), wide, limit, seq)?;
         self.hand_seq = seq;
