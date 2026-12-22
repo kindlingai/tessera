@@ -2,6 +2,7 @@
 
 mod flash512;
 mod gqa512;
+mod share;
 mod shared_relu2;
 
 use tessera_cuda_attention::{
@@ -17,7 +18,10 @@ use tessera_lower::{
     T, Term, Tree,
 };
 
-const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", MLA_COMMON_CUH)];
+const LOCAL: &[(&str, &str)] = &[
+    ("mla_common.cuh", MLA_COMMON_CUH),
+    ("gqa256_fp8.cuh", include_str!("gqa256_fp8.cuh")),
+];
 const GQA256_WIDTH: usize = 256;
 const GQA256_STRIDE: usize = GQA256_WIDTH + 4;
 const GQA256_SMEM: usize = 22_016;
@@ -49,6 +53,8 @@ tessera_lower::knob_table! {
     reduce_min_blocks, knob 1..=8, unset;
     fp8_mma = 0, knob 0..=1;
     bf16_kv_l1 = 0, knob 0..=1;
+    share_rows = 1, knob 1..=4;
+    share_max_keys = 65536, knob 0..=(u32::MAX as u64);
     split_wave = 192, chip "sm_121";
     split_cap = 16, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -81,6 +87,8 @@ struct GqaKnobs {
     fp8_mma: bool,
     fp8_predecode: bool,
     bf16_kv_l1: bool,
+    share_rows: usize,
+    share_max_keys: usize,
 }
 
 impl GqaKnobs {
@@ -102,6 +110,8 @@ impl GqaKnobs {
                 fp8_mma: false,
                 fp8_predecode: t.fp8_predecode() != 0,
                 bf16_kv_l1: false,
+                share_rows: 1,
+                share_max_keys: 0,
             }
         } else {
             let t = Bf16Tune::at(&tree.knobs, target);
@@ -119,9 +129,21 @@ impl GqaKnobs {
                 fp8_mma: t.fp8_mma() != 0,
                 fp8_predecode: false,
                 bf16_kv_l1: t.bf16_kv_l1() != 0,
+                share_rows: t.share_rows(),
+                share_max_keys: t.share_max_keys(),
             }
         }
     }
+}
+
+pub(crate) fn io_prefixed(base: &'static str, x_bf16: bool, y_bf16: bool) -> &'static str {
+    let prefix = match (x_bf16, y_bf16) {
+        (false, false) => return base,
+        (true, false) => "bf16x_",
+        (false, true) => "bf16y_",
+        (true, true) => "bf16xy_",
+    };
+    tessera_lower::prefixed(prefix, base)
 }
 
 fn gqa256_entry(exact: bool, kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'static str> {
@@ -135,13 +157,7 @@ fn gqa256_entry(exact: bool, kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'s
         (true, "f32") => "tessera_gqa256_f32_f32",
         _ => return None,
     };
-    let prefix = match (x_bf16, y_bf16) {
-        (false, false) => return Some(base),
-        (true, false) => "bf16x_",
-        (false, true) => "bf16y_",
-        (true, true) => "bf16xy_",
-    };
-    Some(tessera_lower::prefixed(prefix, base))
+    Some(io_prefixed(base, x_bf16, y_bf16))
 }
 
 fn gqa256_splits(groups: usize, picks: usize, tile: usize, tune: GqaKnobs) -> usize {
@@ -574,6 +590,39 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         .or_else(|| is_bf16.then_some(tune.bf16_min_blocks).flatten())
         .or_else(|| is_nvfp4.then_some(tune.nvfp4_min_blocks).flatten())
         .map(|v| v as u32);
+    if !exact
+        && kv_form.name() == "fp8"
+        && !a.sinks
+        && splits == 1
+        && matches!(tune.share_rows, 2 | 4)
+        && span.keys.most() <= tune.share_max_keys
+        && let Some(drafts) = share::plan_share(share::SharePlan {
+            q,
+            k,
+            v,
+            ids,
+            slots: span.slots,
+            positions: span.positions,
+            rows: rows_ext,
+            queries: span.queries,
+            heads: span.heads,
+            kv_heads,
+            keys: span.keys,
+            context: span.context,
+            kept: span.kept,
+            is_index,
+            picks,
+            ragged: a.ragged,
+            scale: a.scale,
+            window,
+            share_rows: tune.share_rows,
+            min_blocks: tune.min_blocks.map(|v| v as u32),
+            x_bf16,
+            y_bf16,
+        })
+    {
+        return Some(Ok(drafts));
+    }
     let attend = FastGqa256 {
         exact,
         rows: rows_ext,
