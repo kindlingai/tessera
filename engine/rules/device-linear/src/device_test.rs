@@ -49,11 +49,15 @@ fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a
     let parts = dev.division();
     let r = [(Rows, rows)];
     let mut tree = Tree::upto(g, 0, Wants::ALL, &r, &[], &dev.pins, dev.kept, &parts, 0).unwrap();
-    (tree.knobs, tree.compute) = (knobs, Compute::Bf16);
+    tree.knobs = knobs;
     tree
 }
 fn mm_tree<'a>(g: &'a Graph, rows: u64, form: &str, knobs: Knobs) -> Tree<'a> {
-    pinned_tree(g, rows, Pins::all(named(form).expect("known form")), knobs)
+    let mut t = pinned_tree(g, rows, Pins::all(named(form).expect("known form")), knobs);
+    if form == "bf16" {
+        t.compute = Compute::Bf16;
+    }
+    t
 }
 type DraftInfo = (&'static str, &'static str, usize, tessera_lower::Load);
 fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option<DraftInfo> {
@@ -294,7 +298,11 @@ fn mx8_evict_knob() {
         }
     };
     let rows = [Dim::bounded(Rows, 256)];
-    let tree_bf16 = |g, r, k| mm_tree(g, r, "mxfp8", k);
+    let tree_bf16 = |g, r, k| {
+        let mut t = mm_tree(g, r, "mxfp8", k);
+        t.compute = Compute::Bf16;
+        t
+    };
     // 128x128 mx8: non-split and split-K (prep + matmul + reduce).
     let g128 = linear(&rows, 6144, 6144);
     let mxfp8 = named("mxfp8").unwrap();
@@ -504,8 +512,9 @@ fn bf16_norm_blk_knobs() {
         let sp = format!("{k}:{f}_min_blocks={v}");
         let want_e = format!("tessera_mm_{tag}");
         let want_d = format!("#define MM_{}_BLK {v}", tag.to_uppercase());
-        let t0 = pinned_tree(g, m, bf16.clone(), Knobs::default());
-        let t1 = pinned_tree(g, m, bf16.clone(), with_knobs(&[&sp]));
+        let mut t0 = pinned_tree(g, m, bf16.clone(), Knobs::default());
+        let mut t1 = pinned_tree(g, m, bf16.clone(), with_knobs(&[&sp]));
+        (t0.compute, t1.compute) = (Compute::Bf16, Compute::Bf16);
         let d0 = &prop(&t0, t0.outputs[0].0).expect(&sp)[0];
         let d1 = &prop(&t1, t1.outputs[0].0).expect(&sp)[0];
         let ((e0, s0), (e1, s1)) = (fixed_src(&*d0.kernel), fixed_src(&*d1.kernel));
@@ -551,7 +560,8 @@ fn bf16_norm_blk_knobs() {
     let g_tall_2r = scale_rows(linear(&rows, 512, 4096));
     for (r, want) in [(64, true), (128, false)] {
         let sp = format!("fast_mm_bf16:bf64_min_blocks=3,rows={r}..{r}");
-        let t = pinned_tree(&g_tall_2r, 64, bf16.clone(), with_knobs(&[&sp]));
+        let mut t = pinned_tree(&g_tall_2r, 64, bf16.clone(), with_knobs(&[&sp]));
+        t.compute = Compute::Bf16;
         let s = fixed_src(&*propose_mm(&t, t.outputs[0].0).unwrap()[0].kernel).1;
         assert_eq!(s.starts_with("#define MM_BF64_BLK 3\n"), want);
     }
