@@ -1,7 +1,5 @@
 //! CUDA MXINT8 weight matmul tests for `fast_mm_mxfp8`.
 
-mod common;
-
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::slice::from_ref;
@@ -10,6 +8,8 @@ use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph};
 use tessera_interp::Tensor;
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, lower};
 use tessera_rule_cases::testing::{
