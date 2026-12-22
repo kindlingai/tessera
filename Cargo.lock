@@ -3005,12 +3005,18 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
+ "tessera-cuda-linear",
+ "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
+ "tessera-graph-passes",
  "tessera-interp",
+ "tessera-kernels",
  "tessera-kv",
+ "tessera-linear",
  "tessera-lower",
+ "tessera-mem",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
@@ -3300,11 +3306,11 @@ dependencies = [
  "tessera-automod",
  "tessera-device",
  "tessera-engine-comm",
- "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",
  "tessera-p2p-ce",
+ "tessera-registry",
  "tessera-run",
 ]
 
@@ -3360,6 +3366,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-models",
+ "tessera-p2p-ce",
  "tessera-registry",
  "tessera-rules",
  "tessera-run",
@@ -4168,8 +4175,11 @@ name = "tessera-p2p-ce"
 version = "0.1.0"
 dependencies = [
  "tessera-device",
+ "tessera-engine-comm",
  "tessera-gpukit",
+ "tessera-lower",
  "tessera-mem",
+ "tessera-run",
 ]
 
 [[package]]
@@ -4236,10 +4246,10 @@ dependencies = [
  "libc",
  "serde",
  "tessera-automod",
- "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-lower",
+ "tessera-registry",
  "tessera-testkit",
  "toml",
 ]
@@ -4289,6 +4299,7 @@ dependencies = [
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
+ "tessera-p2p-ce",
  "tessera-recipe",
  "tessera-rules",
  "tessera-run",
@@ -4618,7 +4629,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tessera-codegen",
  "tessera-engine",
  "tessera-engine-hooks",
  "tessera-engine-settings",
