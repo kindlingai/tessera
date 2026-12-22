@@ -554,9 +554,7 @@ fn bf16_rne_and_sat() {
     let (hyp, g0, p0) = (to_f32(&got[2]), to_f32(&got[0]), to_f32(&gp[0]));
     assert_eq!((hyp[0], hyp[1]), (1.0, 1.015_625));
     assert!(hyp[2].is_infinite() && hyp[2].is_sign_positive());
-    // The saturated row 0 normalizes to NaN.
-    let row = g0.len() / 33;
-    assert!(max_abs_diff(&g0[row..], &p0[row..]) <= 2e-2);
+    assert!(max_abs_diff(&g0[g0.len() / 33..], &p0[p0.len() / 33..]) <= 2e-2);
 }
 fn scaled_top_k(r: u64, w: u64, k: u64) -> Graph {
     use tessera_graph::{Dim, DimName::TopK, EntryKind, Role::Logits, TensorType};
