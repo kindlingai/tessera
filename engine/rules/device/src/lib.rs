@@ -377,7 +377,7 @@ pub fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> tess
     }
 }
 
-/// Gives `text` the device's lane count, which `list` must hold.
+/// Gives `text` the device's lane count.
 pub fn with_lanes(text: &'static str, list: tessera_lower::Lanes, lanes: usize) -> &'static str {
     assert!(
         list.fits(lanes),

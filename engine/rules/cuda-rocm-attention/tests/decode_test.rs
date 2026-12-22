@@ -244,7 +244,7 @@ fn other_lanes_decline() {
     let mut wide = common::test_platform("rocm", "gfx942", 64 << 10);
     wide.limits.lanes = 64;
     let gpu = Device::guess(&Settings::default()).on(wide);
-    // CPU zones try every rule, so none may build its text.
+    // CPU zones try every rule.
     let cpu = gpu.clone().zoned(Cluster::cpu("cpu"));
     for device in [gpu, cpu] {
         let plan = lower(&g, 0, &[(Context, 512), (Rows, 8)], &device).unwrap();
