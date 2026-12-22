@@ -2881,9 +2881,11 @@ dependencies = [
  "tessera-automod",
  "tessera-device",
  "tessera-engine-comm",
+ "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",
+ "tessera-p2p-ce",
  "tessera-run",
 ]
 
@@ -2956,6 +2958,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-automod",
  "tessera-dl",
+ "tessera-kv",
  "tessera-mem",
  "tessera-testkit",
  "thiserror",
@@ -3730,6 +3733,15 @@ dependencies = [
  "tessera-frontend-settings",
  "tessera-testkit",
  "tessera-tokenize",
+]
+
+[[package]]
+name = "tessera-p2p-ce"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-mem",
 ]
 
 [[package]]
