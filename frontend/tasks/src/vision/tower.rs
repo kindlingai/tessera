@@ -82,7 +82,7 @@ pub(crate) fn open_stage(
         recipe.settle();
     }
     // GPU matmuls may round f32 operands to bf16.
-    if settings.gpu().is_some() {
+    if f32_operands && settings.gpu().is_some() {
         recipe.compute = Compute::Bf16;
     }
     let progress = Progress::default();
