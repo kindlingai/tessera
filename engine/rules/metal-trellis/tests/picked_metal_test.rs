@@ -224,6 +224,28 @@ fn grouped_decode_select() {
             (Some(post), Some(CAP.to_bits()))
         );
     }
+    // Grouped split-K activates only on small-N, large-K shapes when tuned.
+    let k3_pins = Pins::default().pin("codes", named("trellis_k3_pmul1x_f16").unwrap());
+    let gsk_dev = tuned(
+        &Device::guess(&host()).on(apple()).pinned(k3_pins),
+        &["picked_trellis_metal:grp_splits=2"],
+    );
+    let down = picked_graph_sized([7168, 1536], 128, true, 0, 10);
+    let p_down = lower(&down, 0, &[(Rows, 16)], &gsk_dev).unwrap();
+    assert_eq!(
+        entries(&p_down),
+        [
+            "tm_pick_group",
+            "tm_pickgrp_sk_pmul1xf16_k3_t",
+            "tm_pick_reduce"
+        ]
+    );
+    let up = picked_graph_sized([1536, 7168], 128, true, 0, 10);
+    let p_up = lower(&up, 0, &[(Rows, 16)], &gsk_dev).unwrap();
+    assert_eq!(
+        entries(&p_up),
+        ["tm_pick_group", "tm_pickgrp_pmul1xf16_k3_t"]
+    );
 }
 
 /// Packs `count` expert matrices, mixed or uniform.
@@ -595,6 +617,16 @@ fn compact_scales() {
         (1, RULE, &["dec_splits=1", "group_min_rows=16"]),
         (1, RULE, &["dec_splits=2", "group_min_rows=16"]),
         (8, RULE, &["group_min_rows=4", "pf_min_rows=64"]),
+        (
+            8,
+            RULE,
+            &[
+                "group_min_rows=4",
+                "pf_min_rows=64",
+                "grp_splits=2",
+                "grp_split_min_k=256",
+            ],
+        ),
         (64, RULE, &["pf_min_rows=16", "pf_density=1"]),
     ];
     for tx in [false, true] {
