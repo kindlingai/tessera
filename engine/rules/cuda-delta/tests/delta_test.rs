@@ -856,16 +856,16 @@ fn cuda_hh_wy_prefill() {
         .filter_map(|c| (sw[34 + c * 28] != u32::MAX).then_some(sw[32 + c * 28]))
         .collect();
     assert_eq!(cnts, vec![21, 21, 21, 17]);
-    let gd = hh_graph(2, [4, 2, 128, 64], 3);
+    let gd = retyped(hh_graph(2, [4, 2, 128, 64], 3), Bf, Bf);
     let din = hh_sparse_input(256, 0, 20, &[(18, 1.0, 0.5)], &[], &[1.0], &[(19, -120.0)]);
-    let pw = step_u32(&gd, 256, &d, 2, &din);
+    let pw = step_u32(&gd, 256, &dbf, 2, &din);
     assert!((0..8usize).all(|i| pw[i * 4228 + 4224] == 0));
     let vs = din.each_ref().map(Tensor::view);
     let run_d = |dev: &Device| {
         let p = lower(&gd, 0, &[(Rows, 256)], dev).unwrap();
         to_f32(&open(p, &settings).unwrap().run(&vs).unwrap().remove(0))
     };
-    assert_eq!(run_d(&d), run_d(&tuned(&d, &off)));
+    assert_eq!(run_d(&dbf), run_d(&tuned(&dbf, &off)));
 }
 
 /// Narrow-tile lowering on sm_120 and sm_121.
