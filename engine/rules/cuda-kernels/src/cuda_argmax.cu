@@ -4,6 +4,11 @@
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 
+#ifndef ROUTE_ARGMAX_WARPS
+#define ROUTE_ARGMAX_WARPS 4u
+#endif
+#define ROUTE_ARGMAX_THREADS (ROUTE_ARGMAX_WARPS * 32u)
+
 namespace {
 struct Peak {
     u32 key = 0, col = ~0u;
