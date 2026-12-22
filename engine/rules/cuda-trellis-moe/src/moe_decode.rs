@@ -763,6 +763,8 @@ fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
         1 => form.name() == "u32",
         2 => form.name() == k.down_form.name(),
         3 => scale_accepts(k.flags, DEC_DSV_SHIFT, form),
+        // Plain decode never reads its mix weights.
+        4 if (k.flags & DEC_NO_MIX) != 0 => true,
         4 => x_accepts((k.flags & DEC_W_BF16) != 0, form),
         5 if has_sg => x_accepts((k.flags & DEC_SIGNS_OUT_BF16) != 0, form),
         _ => false,

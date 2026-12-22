@@ -8,7 +8,7 @@ use tessera_graph::{Act, DType, DimExpr, Graph, NodeId, Op, Row, Select, Stage, 
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, Load, named};
+use tessera_lower::form::{B128_F16_FORM, BF16_FORM, F16_FORM, Load, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Weight};
 use tessera_rule_cases::testing::trellis::{
     entry_of, fill_f32, gpu_platform, live_cuda, low, pack_form, push_weight, sm120, wrap_x,
@@ -96,16 +96,26 @@ fn plain_relu2_decode_selection() {
     let pins = plain_pins(BF16_FORM, "trellis_k2_mul1");
     let ids = ["cuda", "sm_120", "NVIDIA sm_120"];
     let plat = gpu_platform(ids, 188, 1792e9, [48 * 1024, 99 * 1024], false);
-    let dev = Device::default()
-        .on(plat)
-        .with_compute(Compute::Bf16)
-        .pinned(pins);
-    for rows in [1u64, 2, 4, 8] {
-        let names = dec_names(&low(&g, rows, &dev), &format!("rows={rows}"));
-        assert!(
-            !names.iter().any(|nm| nm.starts_with("map")),
-            "rows={rows}: {names:?}"
-        );
+    let packed = pins
+        .clone()
+        .pin("su", B128_F16_FORM)
+        .pin("sv", F16_FORM)
+        .pin("su_d", F16_FORM)
+        .pin("sv_d", B128_F16_FORM);
+    for pins in [pins, packed] {
+        let dev = Device::default()
+            .on(plat.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(pins);
+        for rows in [1u64, 2, 4, 8] {
+            let names = dec_names(&low(&g, rows, &dev), &format!("rows={rows}"));
+            assert!(
+                !names
+                    .iter()
+                    .any(|nm| nm.starts_with("map") || *nm == "widen"),
+                "rows={rows}: {names:?}"
+            );
+        }
     }
 }
 
