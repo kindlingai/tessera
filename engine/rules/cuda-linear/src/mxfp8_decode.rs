@@ -320,9 +320,9 @@ fn dec_target<'a>(tree: &'a Tree, form: &dyn Stored, m: usize) -> Target<'a> {
     }
 }
 
-fn dec_max_rows(tree: &Tree, form: &dyn Stored, tune: &DecodeTune<'_>, short_nar: bool) -> usize {
+fn dec_max_rows(tree: &Tree, form: &dyn Stored, tune: &DecodeTune<'_>) -> usize {
     tune.max_rows(|| {
-        if tree.chip == "sm_120" && form.name() != "mxfp8p" && !short_nar {
+        if tree.chip == "sm_120" && form.name() != "mxfp8p" {
             2
         } else {
             MAX_M
@@ -437,6 +437,8 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (tune, has) = (DecodeTune::at(&tree.knobs, t), |nm| {
         tree.knobs.at("cuda_mxfp8_decode", nm, &t).is_some()
     });
+    let max_rows = dec_max_rows(tree, site.0.form, &tune);
+    (m <= max_rows).then_some(())?;
     let max_n = tune.narrow_max_n();
     let n8 =
         [tune.narrow8_max_n(), max_n][usize::from(has("narrow_max_n") && !has("narrow8_max_n"))];
@@ -452,9 +454,6 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         (!(m == 1 && epi.mode != 0) && nk.is_none()).then_some(DecKind::Wide)?
     };
-    let short_nar = kind == DecKind::Nar4 && n <= SHORT_NAR_MAX_N && k == 6 * 512;
-    let max_rows = dec_max_rows(tree, site.0.form, &tune, short_nar);
-    (m <= max_rows).then_some(())?;
     draft_mm(tree, at, site, epi, kind, &t, tune)
 }
 
@@ -549,7 +548,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let t = dec_target(tree, head.form, head.m);
     let tune = DecodeTune::at(&tree.knobs, t);
     let w = tune.wide_warps();
-    let max_rows = dec_max_rows(tree, head.form, &tune, false);
+    let max_rows = dec_max_rows(tree, head.form, &tune);
     if head.m < 2
         || head.m > max_rows.min(MAX_M)
         || has_blocking_knobs(tree, head.m)

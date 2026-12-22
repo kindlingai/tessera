@@ -442,6 +442,8 @@ fn decode_knobs() {
     }
     let nar = "cuda_mxfp8_decode_narrow";
     let dev = sm120.clone().favoring(nar);
+    let sm120_m4 = with_knobs(sm120, "cuda_mxfp8_decode", &["max_rows=4"]);
+    let dev_m4 = sm120_m4.clone().favoring(nar);
     for (m, n, k, w) in [
         (2, 256, 2560, 5),
         (2, 256, 3072, 6),
@@ -450,15 +452,19 @@ fn decode_knobs() {
         (2, 256, 3584, 7),
         (2, 512, 3072, 4),
     ] {
-        let p = plain(&dev, m, n, k, true);
+        let d = if m > 2 { &dev_m4 } else { &dev };
+        let p = plain(d, m, n, k, true);
         let kernel = &p.steps[0].kernel;
         assert_eq!(kernel.name(), nar);
+        assert_eq!(step_entry(&p.steps[0]), dec_entry(m as usize, 1));
         assert_eq!(kernel.shape(), Some(Shape::grid((n as usize, 1), 32 * w)));
         assert_eq!(kernel.needs().group_bytes, 4 * w * (136 + m as usize));
         assert!(hdr(&p).contains("MXD_EARLY 1"));
     }
     for m in [3, 4] {
-        assert_ne!(kname(&plain(&dev, m, 257, 3072, true)), nar);
+        for n in [256, 257] {
+            assert!(avoids(&plain(&dev, m, n, 3072, true), "cuda_mxfp8_decode"));
+        }
     }
     for (k, kv, w) in [(3072, "nar4_warps=7", 7), (4096, "nar8_warps=5", 5)] {
         let d = with_knobs(dev.clone(), "cuda_mxfp8_decode", &[kv]);
@@ -466,7 +472,6 @@ fn decode_knobs() {
         let shape = p.steps[0].kernel.shape();
         assert_eq!(shape, Some(Shape::grid((512, 1), 32 * w)));
     }
-    let sm120_m4 = with_knobs(sm120, "cuda_mxfp8_decode", &["max_rows=4"]);
     let p = plain(&sm120_m4, 4, 8192, 2048, true);
     assert_eq!(step_entry(&p.steps[0]), "cuda_mxfp8_dec_wide_m4");
     let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true, "mxfp8");
