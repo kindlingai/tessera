@@ -207,6 +207,12 @@ impl Tower for VisionTower {
     }
 }
 
+// Keeps the impl live when no codec is registered.
+const _: () = {
+    let _ = <VisionTower as Tower>::run;
+    let _ = <VisionTower as Tower>::params;
+};
+
 /// Expands single placeholder tokens into full visual spans.
 pub(crate) fn expand_prompt(
     prompt: Vec<u32>,
