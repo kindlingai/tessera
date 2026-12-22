@@ -4,12 +4,13 @@ use std::time::Duration;
 use tessera_device::resident::{Error, backend, persistent};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{ArxLink, ArxMem};
-use tessera_engine_settings::progress::{Progress, Unit};
+use tessera_registry::progress::{Progress, Unit};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
+use tessera_p2p_ce::grid::forward_overlap;
 use tessera_run::{AddNorm, DirectStage, GatherOp, SliceOp, SplitSum, Sum};
 
 mod split;
@@ -173,11 +174,6 @@ fn wire_elems(wire: DType, bytes: usize) -> usize {
 /// Floats that fit one send buffer and `ranks` slots.
 pub(super) fn send_fit(wire: DType, ranks: usize) -> usize {
     wire_elems(wire, ArxLink::SEND_BYTES).min(wire_elems(wire, ArxLink::SLOT_BYTES) * ranks)
-}
-
-/// True when `dst` overlaps ahead of `src`.
-pub(crate) fn forward_overlap(src: u64, dst: u64, len: u64) -> bool {
-    src < dst && dst - src < len
 }
 
 /// Whether `rem` elements prefer two-shot over one-shot.

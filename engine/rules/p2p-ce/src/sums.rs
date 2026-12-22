@@ -1,13 +1,13 @@
 //! A plan's sums through a persistent grid and its proxy.
 
+use crate::grid::{chip_knobs, read_ticks, stage_forward_overlap};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tessera_device::proxy::Op;
-use tessera_device::resident::{Error, LanePlan, Plan, PoolPlan, Resident, persistent};
+use tessera_device::resident::{Error, LanePlan, Link, Plan, PoolPlan, Resident, persistent};
 use tessera_device::{Options, flatten};
-use tessera_engine_comm::Link;
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
@@ -52,7 +52,7 @@ tessera_lower::knob_table! {
 }
 
 /// One two-way pool of every rank, slots of `RELAY` bytes.
-pub(crate) fn pool(ranks: u32) -> PoolPlan {
+pub fn pool(ranks: u32) -> PoolPlan {
     PoolPlan {
         depth: 4,
         one_way: false,
@@ -245,7 +245,6 @@ pub(crate) type Gate = Box<dyn FnOnce() + Send>;
 pub(crate) type StopHooks = (Option<Gate>, Option<Gate>, Option<Gate>);
 
 /// Returns an acceptance deadline `d` from now.
-#[cfg(test)]
 pub(crate) fn deadline_in(d: Duration) -> Instant {
     Instant::now() + d
 }
@@ -665,9 +664,10 @@ where
         let lane = self.ctx.active_lane();
         self.lanes.record(lane);
         let seq = self.hand_seq + 1;
-        let (eb, room) = if wide { (4u64, ROOM) } else { (2u64, ROOM << 1) };
+        let (eb, room) = if wide { (4, ROOM) } else { (2, ROOM << 1) };
         let opts = (THREADS, false, rows == 0 && n > room);
-        let from = crate::stage_forward_overlap(&self.ctx, &self.move_fwd, opts, (from, to, u64::from(n) * eb))?;
+        let span = (from, to, u64::from(n) * eb);
+        let from = stage_forward_overlap(&self.ctx, &self.move_fwd, opts, span)?;
         let res = self.res_mut()?;
         launch_hand(res, lane, from, to, n, (rows, total), wide, limit, seq)?;
         self.hand_seq = seq;
@@ -697,7 +697,7 @@ where
 
     /// Stops a running grid before an entry-anchored acceptance deadline.
     fn stop(&mut self) -> Result<(), Error> {
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = deadline_in(STOP_TIMEOUT);
         self.check_live()?;
         if !std::mem::take(&mut self.running) {
             return self.res_mut()?.resident.status();
@@ -911,7 +911,7 @@ where
             .job
             .device_ptr()
             + TICKS as u64;
-        crate::read_ticks(&self.ctx, at, &mut self.last)
+        read_ticks(&self.ctx, at, &mut self.last)
             .map(Some)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
@@ -924,7 +924,7 @@ where
     L: Link + 'static,
 {
     let options = Options::plain(tessera_device::resident::backend::<D>()?);
-    let scoped = crate::chip_knobs(knobs, &ctx.platform().arch);
+    let scoped = chip_knobs(knobs, &ctx.platform().arch);
     let tune = Tune::of(&scoped);
     let most = tune.threads() as u32;
     let limit = ctx.platform().limits.group_threads as u32;
