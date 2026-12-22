@@ -1,6 +1,7 @@
+// Shared-KV FP8 listed GQA-256 prep and attend kernels.
+
 #include <tessera/1/core>
 #include <tessera/1/mma>
-#include "mla_common.cuh"
 #include "gqa256_fp8.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -353,8 +354,8 @@ static __device__ __forceinline__ void gqa_share_load_v_frags(
 static __device__ __forceinline__ void gqa_share_pv_half(
     float acc_e[4], float acc_o[4], const u32 ap[4], const u32 r[4]) {
     u32 be[2] = {__byte_perm(r[0], r[1], 0x6420u), __byte_perm(r[2], r[3], 0x6420u)};
-    u32 bo[2] = {__byte_perm(r[0], r[1], 0x7531u), __byte_perm(r[2], r[3], 0x7531u)};
     gqa_mma_fp8(acc_e, ap, be);
+    u32 bo[2] = {__byte_perm(r[0], r[1], 0x7531u), __byte_perm(r[2], r[3], 0x7531u)};
     gqa_mma_fp8(acc_o, ap, bo);
 }
 
@@ -410,19 +411,27 @@ static __device__ __forceinline__ void gqa_share_softmax_row(
     }
 }
 
-static __device__ __forceinline__ void gqa_share_qk_tile(
-    const u8 k_u8[32][256], const u32 qf[2][4], float s_out[16][4][32],
+template <bool UNROLL_KS = true, typename LoadQ>
+static __device__ __forceinline__ void gqa_share_qk_tile_with(
+    const u8 k_u8[32][256], LoadQ load_q, float s_out[16][4][32],
     u32 wg, u32 wl, u32 lane, u32 g, u32 t) {
     u32 s_xor_w = (g & 3u) << 2u;
     float s0[2][4] = {};
     u32 kr = (wg << 4u) + ((lane >> 4u) << 3u) + (lane & 7u);
     u32 ksw = kr & 7u, kbit = (lane >> 3u) & 1u;
-#pragma unroll
-    for (u32 ks = 0u; ks < 2u; ks++) {
-        u32 col16 = (wl << 2u) + (ks << 1u) + kbit, kb[4];
+    auto body = [&](u32 ks) {
+        u32 col16 = (wl << 2u) + (ks << 1u) + kbit, kb[4], qa[4];
+        load_q(ks, qa);
         attn_ldm_x4(kb, &k_u8[kr][(col16 ^ ksw) << 4u]);
-        gqa_mma_fp8(s0[0], qf[ks], kb);
-        gqa_mma_fp8(s0[1], qf[ks], kb + 2u);
+        gqa_mma_fp8(s0[0], qa, kb);
+        gqa_mma_fp8(s0[1], qa, kb + 2u);
+    };
+    if constexpr (UNROLL_KS) {
+#pragma unroll
+        for (u32 ks = 0u; ks < 2u; ks++) body(ks);
+    } else {
+#pragma unroll 1
+        for (u32 ks = 0u; ks < 2u; ks++) body(ks);
     }
 #pragma unroll
     for (u32 kt = 0u; kt < 2u; kt++) {
@@ -430,6 +439,20 @@ static __device__ __forceinline__ void gqa_share_qk_tile(
         *reinterpret_cast<float2*>(&s_out[g][wl][sc2 << 1u]) = make_float2(s0[kt][0], s0[kt][1]);
         *reinterpret_cast<float2*>(&s_out[g + 8u][wl][sc2 << 1u]) = make_float2(s0[kt][2], s0[kt][3]);
     }
+}
+
+static __device__ __forceinline__ void gqa_share_qk_tile(
+    const u8 k_u8[32][256], const u32 qf[2][4], float s_out[16][4][32],
+    u32 wg, u32 wl, u32 lane, u32 g, u32 t) {
+    gqa_share_qk_tile_with(
+        k_u8,
+        [&](u32 ks, u32 qa[4]) {
+            qa[0] = qf[ks][0];
+            qa[1] = qf[ks][1];
+            qa[2] = qf[ks][2];
+            qa[3] = qf[ks][3];
+        },
+        s_out, wg, wl, lane, g, t);
 }
 
 static __device__ __forceinline__ void gqa_share_reduce_softmax(
@@ -526,141 +549,72 @@ static __device__ __forceinline__ void gqa_share_load_q_pair(
     gqa_load_q_fp8(qp0, qp1, v0, v1, sc_h, wg, wl, g, t, q_scale, qf);
 }
 
-static __device__ __forceinline__ void gqa256_fp8_share2_body(
-    const mma::x_t* q, const u8* k_ptr, const u8* v_ptr, const u32* prep_buf,
-    const u32* slots, mma::y_t* out, float scale, u32 rows, u32 queries,
-    u32 context, u32 heads, u32 kv_heads, u32 ragged, u32 entries_off, u32 group_cap,
-    const u32* page_table, u32 page_shift, const u8* k_host, const u8* v_host,
-    gqa256_fp8_share2_smem& sm) {
-    constexpr float LOG2E = 1.4426950408889634f;
-    float sc_h = scale * LOG2E;
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 g = lane >> 2u, t = lane & 3u, wg = warp >> 2u, wl = warp & 3u;
-    if (!gqa_share_init_group<2u>(
-            prep_buf, slots, out, rows, queries, heads, kv_heads, ragged, tid, sm)) {
-        return;
+template <u32 R, typename Smem>
+static __device__ __forceinline__ u32 gqa_share_any_mask(const Smem& sm, u32 slot_idx) {
+    u32 m = sm.row_mask[slot_idx][0] | sm.row_mask[slot_idx][1];
+    if constexpr (R == 4u) {
+        m |= sm.row_mask[slot_idx][2] | sm.row_mask[slot_idx][3];
     }
-
-    // Load and E4M3-quantize Q for both rows.
-    u32 qf[2][4];
-    gqa_share_load_q_pair(q, sm.r_base, rows, heads, sm.h0, sm.nh, sc_h, wg, wl, g, t, sm.q_scale, qf);
-    prim::block_sync();
-
-    const uint2* entries =
-        reinterpret_cast<const uint2*>(prep_buf + entries_off) + u64(sm.r_base >> 1u) * u64(group_cap);
-    if (warp < 2u) {
-        gqa_share_resolve4<2u>(entries, page_table, kv_heads, context, page_shift, warp << 2u, lane, warp << 2u, sm);
-    }
-    prim::block_sync();
-
-    u32 t_cur = 0u, resolved_end = (sm.total_tiles < 8u) ? sm.total_tiles : 8u;
-    float acc[4][4] = {};
-    u32 tk = tid >> 4u, l16 = tid & 15u;
-    u32 bi0 = tk >> 2u;
-    u32 sw_k = (l16 ^ (tk & 7u)) << 4u;
-    u32 lane_off = ((tk & 3u) * kv_heads << 8u) + (l16 << 4u);
-    u32 rm0 = sm.row_mask[0][0], rm1 = sm.row_mask[0][1];
-    uint4 vr[2];
-    {
-        u32 any_m = rm0 | rm1, hm = sm.host_mask[0];
-        gqa_share_cp_k(k_ptr, k_host, sm.blk_off[0], any_m, hm, tk, bi0, sw_k, lane_off, sm.k_u8);
-        gqa_share_load_u4(v_ptr, v_host, sm.blk_off[0], any_m, hm, tk, bi0, lane_off, vr);
-        attn_cp_wait0();
-    }
-    prim::block_sync();
-
-    while (true) {
-        // Stage 1: FP8 QK MMA and background 4-tile block resolve.
-        gqa_share_qk_tile(sm.k_u8, qf, sm.sv.s, wg, wl, lane, g, t);
-        if (t_cur + 4u >= resolved_end && resolved_end < sm.total_tiles) {
-            if (warp == 0u) {
-                gqa_share_resolve4<2u>(
-                    entries, page_table, kv_heads, context, page_shift,
-                    resolved_end, lane, resolved_end & 7u, sm);
-            }
-            resolved_end += 4u;
-        }
-        prim::block_sync();
-
-        u32 t_nxt = t_cur + 1u;
-
-        // Stage 2: cp.async K[nxt], per-row masked softmax, and stage V[cur].
-        if (t_nxt < sm.total_tiles) {
-            u32 sn = t_nxt & 7u;
-            u32 any_nxt = sm.row_mask[sn][0] | sm.row_mask[sn][1];
-            gqa_share_cp_k(k_ptr, k_host, sm.blk_off[sn], any_nxt, sm.host_mask[sn], tk, bi0, sw_k, lane_off, sm.k_u8);
-        }
-        gqa_share_reduce_softmax(sm.sv.s, sm.q_scale, rm0, rm1, tk, l16, sm.p8, sm.m, sm.l, sm.corr);
-        __syncwarp();
-        asm volatile("" ::: "memory");
-        gqa_share_stage_v(sm.sv.v_u8, vr, tk, l16);
-        prim::block_sync();
-
-        // Stage 3: prefetch V[nxt] and FP8 PV MMA.
-        if (t_nxt < sm.total_tiles) {
-            u32 sn = t_nxt & 7u;
-            u32 any_nxt = sm.row_mask[sn][0] | sm.row_mask[sn][1];
-            gqa_share_load_u4(v_ptr, v_host, sm.blk_off[sn], any_nxt, sm.host_mask[sn], tk, bi0, lane_off, vr);
-        }
-        mla_rescale<4u>(acc, sm.corr, g);
-        u32 bv[4][2];
-        gqa_share_load_v_frags(sm.sv.v_u8, warp, lane, bv);
-        gqa_share_pv_mma(acc, sm.p8, bv, g, t);
-        if (t_nxt >= sm.total_tiles) break;
-        attn_cp_wait0();
-        prim::block_sync();
-        t_cur = t_nxt;
-        rm0 = sm.row_mask[t_cur & 7u][0];
-        rm1 = sm.row_mask[t_cur & 7u][1];
-    }
-
-    gqa_share_store_out_pair(out, acc, sm.l, sm.r_base, rows, heads, sm.h0, sm.nh, warp, g, t);
+    return m;
 }
 
-static __device__ __forceinline__ void gqa256_fp8_share4_body(
+template <u32 R>
+static __device__ __forceinline__ const uint2* gqa_share_entries(
+    const u32* prep_buf, u32 entries_off, u32 r_base, u32 group_cap) {
+    constexpr u32 SHIFT = (R == 4u) ? 2u : 1u;
+    return reinterpret_cast<const uint2*>(prep_buf + entries_off) +
+           u64(r_base >> SHIFT) * u64(group_cap);
+}
+
+template <u32 R, typename Smem>
+static __device__ __forceinline__ void gqa256_fp8_share_body(
     const mma::x_t* q, const u8* k_ptr, const u8* v_ptr, const u32* prep_buf,
     const u32* slots, mma::y_t* out, float scale, u32 rows, u32 queries,
     u32 context, u32 heads, u32 kv_heads, u32 ragged, u32 entries_off, u32 group_cap,
     const u32* page_table, u32 page_shift, const u8* k_host, const u8* v_host,
-    gqa256_fp8_share4_smem& sm) {
+    Smem& sm) {
     constexpr float LOG2E = 1.4426950408889634f;
     float sc_h = scale * LOG2E;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, t = lane & 3u, wg = warp >> 2u, wl = warp & 3u;
-    if (!gqa_share_init_group<4u>(
+    if (!gqa_share_init_group<R>(
             prep_buf, slots, out, rows, queries, heads, kv_heads, ragged, tid, sm)) {
         return;
     }
 
-    // Load and E4M3-quantize Q for all four rows.
+    // Load and E4M3-quantize Q for all rows in the group.
     u32 qf0[2][4];
-    gqa_share_load_q_pair(q, sm.r_base, rows, heads, sm.h0, sm.nh, sc_h, wg, wl, g, t, sm.q_scale[0], qf0);
-    {
-        u32 qf1[2][4];
-        gqa_share_load_q_pair(q, sm.r_base + 2u, rows, heads, sm.h0, sm.nh, sc_h, wg, wl, g, t, sm.q_scale[1], qf1);
-        if (wg == 0u) {
-            sm.q1[wl][0][lane] = make_uint4(qf1[0][0], qf1[0][1], qf1[0][2], qf1[0][3]);
-            sm.q1[wl][1][lane] = make_uint4(qf1[1][0], qf1[1][1], qf1[1][2], qf1[1][3]);
+    if constexpr (R == 2u) {
+        gqa_share_load_q_pair(q, sm.r_base, rows, heads, sm.h0, sm.nh, sc_h, wg, wl, g, t, sm.q_scale, qf0);
+    } else {
+        {
+            u32 qf1[2][4];
+            gqa_share_load_q_pair(q, sm.r_base + 2u, rows, heads, sm.h0, sm.nh, sc_h, wg, wl, g, t, sm.q_scale[1], qf1);
+            if (wg == 0u) {
+                sm.q1[wl][0][lane] = make_uint4(qf1[0][0], qf1[0][1], qf1[0][2], qf1[0][3]);
+                sm.q1[wl][1][lane] = make_uint4(qf1[1][0], qf1[1][1], qf1[1][2], qf1[1][3]);
+            }
         }
+        asm volatile("" ::: "memory");
+        gqa_share_load_q_pair(q, sm.r_base, rows, heads, sm.h0, sm.nh, sc_h, wg, wl, g, t, sm.q_scale[0], qf0);
     }
     prim::block_sync();
 
     if (warp < 2u) {
-        const uint2* entries =
-            reinterpret_cast<const uint2*>(prep_buf + entries_off) + u64(sm.r_base >> 2u) * u64(group_cap);
-        gqa_share_resolve4<4u>(entries, page_table, kv_heads, context, page_shift, warp << 2u, lane, warp << 2u, sm);
+        const uint2* entries = gqa_share_entries<R>(prep_buf, entries_off, sm.r_base, group_cap);
+        gqa_share_resolve4<R>(entries, page_table, kv_heads, context, page_shift, warp << 2u, lane, warp << 2u, sm);
     }
     prim::block_sync();
 
     u32 t_cur = 0u, resolved_end = (sm.total_tiles < 8u) ? sm.total_tiles : 8u;
-    float acc[2][4][4] = {};
+    float acc[R >> 1u][4][4] = {};
     u32 tk = tid >> 4u, l16 = tid & 15u;
     u32 bi0 = tk >> 2u;
     u32 sw_k = (l16 ^ (tk & 7u)) << 4u;
     u32 lane_off = ((tk & 3u) * kv_heads << 8u) + (l16 << 4u);
     uint4 vr[2];
     {
-        u32 any_m = sm.row_mask[0][0] | sm.row_mask[0][1] | sm.row_mask[0][2] | sm.row_mask[0][3];
+        u32 any_m = gqa_share_any_mask<R>(sm, 0u);
         u32 hm = sm.host_mask[0];
         gqa_share_cp_k(k_ptr, k_host, sm.blk_off[0], any_m, hm, tk, bi0, sw_k, lane_off, sm.k_u8);
         gqa_share_load_u4(v_ptr, v_host, sm.blk_off[0], any_m, hm, tk, bi0, lane_off, vr);
@@ -670,17 +624,26 @@ static __device__ __forceinline__ void gqa256_fp8_share4_body(
 
     while (true) {
         // Stage 1: shared-K FP8 QK MMA and background resolve.
-        gqa_share_qk_tile(sm.k_u8, qf0, sm.sv.s[0], wg, wl, lane, g, t);
-        {
-            uint4 q1a = sm.q1[wl][0][lane], q1b = sm.q1[wl][1][lane];
-            u32 qf1[2][4] = {{q1a.x, q1a.y, q1a.z, q1a.w}, {q1b.x, q1b.y, q1b.z, q1b.w}};
-            gqa_share_qk_tile(sm.k_u8, qf1, sm.sv.s[1], wg, wl, lane, g, t);
+        if constexpr (R == 2u) {
+            gqa_share_qk_tile(sm.k_u8, qf0, sm.sv.s, wg, wl, lane, g, t);
+        } else {
+            gqa_share_qk_tile(sm.k_u8, qf0, sm.sv.s[0], wg, wl, lane, g, t);
+            asm volatile("" ::: "memory");
+            gqa_share_qk_tile_with<false>(
+                sm.k_u8,
+                [&](u32 ks, u32 qa[4]) {
+                    uint4 q1v = sm.q1[wl][ks][lane];
+                    qa[0] = q1v.x;
+                    qa[1] = q1v.y;
+                    qa[2] = q1v.z;
+                    qa[3] = q1v.w;
+                },
+                sm.sv.s[1], wg, wl, lane, g, t);
         }
         if (t_cur + 4u >= resolved_end && resolved_end < sm.total_tiles) {
             if (warp == 0u) {
-                const uint2* entries =
-                    reinterpret_cast<const uint2*>(prep_buf + entries_off) + u64(sm.r_base >> 2u) * u64(group_cap);
-                gqa_share_resolve4<4u>(
+                const uint2* entries = gqa_share_entries<R>(prep_buf, entries_off, sm.r_base, group_cap);
+                gqa_share_resolve4<R>(
                     entries, page_table, kv_heads, context, page_shift,
                     resolved_end, lane, resolved_end & 7u, sm);
             }
@@ -691,18 +654,25 @@ static __device__ __forceinline__ void gqa256_fp8_share4_body(
         u32 t_nxt = t_cur + 1u;
         u32 sc = t_cur & 7u;
 
-        // Stage 2: cp.async K[nxt], 4-row masked softmax, stage V[cur].
+        // Stage 2: cp.async K[nxt], per-row masked softmax, and stage V[cur].
         if (t_nxt < sm.total_tiles) {
             u32 sn = t_nxt & 7u;
-            u32 any_nxt = sm.row_mask[sn][0] | sm.row_mask[sn][1] | sm.row_mask[sn][2] | sm.row_mask[sn][3];
+            u32 any_nxt = gqa_share_any_mask<R>(sm, sn);
             gqa_share_cp_k(k_ptr, k_host, sm.blk_off[sn], any_nxt, sm.host_mask[sn], tk, bi0, sw_k, lane_off, sm.k_u8);
         }
-        gqa_share_reduce_softmax(
-            sm.sv.s[0], sm.q_scale[0], sm.row_mask[sc][0], sm.row_mask[sc][1],
-            tk, l16, sm.p8[0], sm.m, sm.l, sm.corr);
-        gqa_share_reduce_softmax(
-            sm.sv.s[1], sm.q_scale[1], sm.row_mask[sc][2], sm.row_mask[sc][3],
-            tk, l16, sm.p8[1], sm.m + 16u, sm.l + 16u, sm.corr + 16u);
+        if constexpr (R == 2u) {
+            gqa_share_reduce_softmax(
+                sm.sv.s, sm.q_scale, sm.row_mask[sc][0], sm.row_mask[sc][1],
+                tk, l16, sm.p8, sm.m, sm.l, sm.corr);
+        } else {
+            gqa_share_reduce_softmax(
+                sm.sv.s[0], sm.q_scale[0], sm.row_mask[sc][0], sm.row_mask[sc][1],
+                tk, l16, sm.p8[0], sm.m, sm.l, sm.corr);
+            asm volatile("" ::: "memory");
+            gqa_share_reduce_softmax(
+                sm.sv.s[1], sm.q_scale[1], sm.row_mask[sc][2], sm.row_mask[sc][3],
+                tk, l16, sm.p8[1], sm.m + 16u, sm.l + 16u, sm.corr + 16u);
+        }
         __syncwarp();
         asm volatile("" ::: "memory");
         gqa_share_stage_v(sm.sv.v_u8, vr, tk, l16);
@@ -711,21 +681,28 @@ static __device__ __forceinline__ void gqa256_fp8_share4_body(
         // Stage 3: prefetch V[nxt] and shared-V FP8 PV MMA.
         if (t_nxt < sm.total_tiles) {
             u32 sn = t_nxt & 7u;
-            u32 any_nxt = sm.row_mask[sn][0] | sm.row_mask[sn][1] | sm.row_mask[sn][2] | sm.row_mask[sn][3];
+            u32 any_nxt = gqa_share_any_mask<R>(sm, sn);
             gqa_share_load_u4(v_ptr, v_host, sm.blk_off[sn], any_nxt, sm.host_mask[sn], tk, bi0, lane_off, vr);
         }
-        mla_rescale<4u>(acc[0], sm.corr, g);
-        mla_rescale<4u>(acc[1], sm.corr + 16u, g);
-        u32 r[4], ap[4], l15 = lane & 15u, vr_row = (l15 << 1u) | (lane >> 4u);
-        attn_ldm_x4_t(r, &sm.sv.v_u8[vr_row][((warp << 1u) ^ l15) << 4u]);
-        gqa_share_load_ap(sm.p8[0], g, t, ap);
-        gqa_share_pv_half(acc[0][0], acc[0][1], ap, r);
-        gqa_share_load_ap(sm.p8[1], g, t, ap);
-        gqa_share_pv_half(acc[1][0], acc[1][1], ap, r);
-        attn_ldm_x4_t(r, &sm.sv.v_u8[vr_row][(((warp << 1u) | 1u) ^ l15) << 4u]);
-        gqa_share_pv_half(acc[1][2], acc[1][3], ap, r);
-        gqa_share_load_ap(sm.p8[0], g, t, ap);
-        gqa_share_pv_half(acc[0][2], acc[0][3], ap, r);
+        if constexpr (R == 2u) {
+            mla_rescale<4u>(acc[0], sm.corr, g);
+            u32 bv[4][2];
+            gqa_share_load_v_frags(sm.sv.v_u8, warp, lane, bv);
+            gqa_share_pv_mma(acc[0], sm.p8, bv, g, t);
+        } else {
+            mla_rescale<4u>(acc[0], sm.corr, g);
+            mla_rescale<4u>(acc[1], sm.corr + 16u, g);
+            u32 r[4], ap[4], l15 = lane & 15u, vr_row = (l15 << 1u) | (lane >> 4u);
+            attn_ldm_x4_t(r, &sm.sv.v_u8[vr_row][((warp << 1u) ^ l15) << 4u]);
+            gqa_share_load_ap(sm.p8[0], g, t, ap);
+            gqa_share_pv_half(acc[0][0], acc[0][1], ap, r);
+            gqa_share_load_ap(sm.p8[1], g, t, ap);
+            gqa_share_pv_half(acc[1][0], acc[1][1], ap, r);
+            attn_ldm_x4_t(r, &sm.sv.v_u8[vr_row][(((warp << 1u) | 1u) ^ l15) << 4u]);
+            gqa_share_pv_half(acc[1][2], acc[1][3], ap, r);
+            gqa_share_load_ap(sm.p8[0], g, t, ap);
+            gqa_share_pv_half(acc[0][2], acc[0][3], ap, r);
+        }
         if (t_nxt >= sm.total_tiles) break;
         attn_cp_wait0();
         prim::block_sync();
@@ -733,7 +710,9 @@ static __device__ __forceinline__ void gqa256_fp8_share4_body(
     }
 
     gqa_share_store_out_pair(out, acc[0], sm.l, sm.r_base, rows, heads, sm.h0, sm.nh, warp, g, t);
-    gqa_share_store_out_pair(out, acc[1], sm.l + 16u, sm.r_base + 2u, rows, heads, sm.h0, sm.nh, warp, g, t);
+    if constexpr (R == 4u) {
+        gqa_share_store_out_pair(out, acc[1], sm.l + 16u, sm.r_base + 2u, rows, heads, sm.h0, sm.nh, warp, g, t);
+    }
 }
 
 } // namespace
@@ -767,7 +746,7 @@ GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share2)(
     u32 kv_heads, u32 ragged, u32 entries_off, u32 group_cap, const u32* page_table,
     u32 page_shift, const u8* k_host, const u8* v_host) {
     __shared__ gqa256_fp8_share2_smem sm;
-    gqa256_fp8_share2_body(
+    gqa256_fp8_share_body<2u>(
         q, k, v, prep_buf, slots, out, scale, rows, queries, context, heads, kv_heads,
         ragged, entries_off, group_cap, page_table, page_shift, k_host, v_host, sm);
 }
@@ -779,7 +758,7 @@ GQA256_SHARE_NAME(tessera_gqa256_attend_fp8_share4)(
     u32 kv_heads, u32 ragged, u32 entries_off, u32 group_cap, const u32* page_table,
     u32 page_shift, const u8* k_host, const u8* v_host) {
     __shared__ gqa256_fp8_share4_smem sm;
-    gqa256_fp8_share4_body(
+    gqa256_fp8_share_body<4u>(
         q, k, v, prep_buf, slots, out, scale, rows, queries, context, heads, kv_heads,
         ragged, entries_off, group_cap, page_table, page_shift, k_host, v_host, sm);
 }

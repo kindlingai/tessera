@@ -1,5 +1,7 @@
 // Shared FP8 math helpers for listed GQA-256 kernels.
 
+#include "mla_common.cuh"
+
 #if defined(TESSERA_CUDA)
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)

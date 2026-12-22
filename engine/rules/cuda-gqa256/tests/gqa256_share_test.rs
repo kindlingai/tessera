@@ -561,121 +561,163 @@ fn gqa256_share_ptxas_sm121() {
 #[test]
 #[ignore = "GPU benchmark"]
 fn gqa256_share_bench() {
-    let (ctx, rows, picks) = (32768usize, 4096usize, 2051usize);
-    let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
-    let mut g = ragged_gqa256_graph(1, ctx as u64, rows as u64, 16, 2, picks as u64, false);
-    (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (DType::Bf16, DType::Bf16);
-
-    // Realistic 32K overlap (1.44x R=2, 2.00x R=4).
-    let mut ids = vec![SKIP; rows * picks];
-    let n_blks_total = (ctx - rows) / 4; // 7168 blocks
-    for r in 0..rows {
-        let row = &mut ids[r * picks..(r + 1) * picks];
-        let grp4 = r / 4;
-        let sub4 = r % 4;
-        let mut k = 0usize;
-        for b in 0..128 {
-            let blk = (grp4 * 17 + b * 13) % n_blks_total;
-            for s in 0..4 {
-                row[k] = (blk * 4 + s) as u32;
-                k += 1;
-            }
-        }
-        for b in 0..320 {
-            if b % 4 == sub4 {
-                continue;
-            }
-            let blk = (grp4 * 31 + 2000 + b * 11) % n_blks_total;
-            for s in 0..4 {
-                row[k] = (blk * 4 + s) as u32;
-                k += 1;
-            }
-        }
-        for b in 0..144 {
-            let blk = (r * 97 + 4000 + b * 7) % n_blks_total;
-            for s in 0..4 {
-                row[k] = (blk * 4 + s) as u32;
-                k += 1;
-            }
-        }
-        let pos = (ctx - rows + r) as u32;
-        row[2048] = pos.saturating_sub(2);
-        row[2049] = pos.saturating_sub(1);
-        row[2050] = pos;
-    }
-
-    let q_bf16 = x_pair_of(vec![rows, 16, 256], vec![0.125f32; rows * 16 * 256], true).1;
-    let k_t = Tensor::f32(vec![rows, 2, 256], vec![0.25f32; rows * 2 * 256]);
-    let v_t = Tensor::f32(vec![rows, 2, 256], vec![0.5f32; rows * 2 * 256]);
-    let slots = vec![0u32; rows];
-    let positions: Vec<u32> = ((ctx - rows) as u32..ctx as u32).collect();
-    let feeds = pack_feeds([q_bf16, k_t, v_t], ids, slots, positions, picks);
-    let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+    let cases = [
+        ("2K", 2048usize, 2048usize, 2051usize),
+        ("8K", 8192usize, 2048usize, 2051usize),
+        ("32K", 32768usize, 4096usize, 2051usize),
+    ];
+    let configs: [(&str, &[&str]); 4] = [
+        (
+            "base_fp8_mma0",
+            &[
+                "fast_gqa256_attend:splits=1",
+                "fast_gqa256_attend:fp8_mma=0",
+            ],
+        ),
+        (
+            "base_fp8_mma1",
+            &[
+                "fast_gqa256_attend:splits=1",
+                "fast_gqa256_attend:fp8_mma=1",
+            ],
+        ),
+        (
+            "share2",
+            &[
+                "fast_gqa256_attend:splits=1",
+                "fast_gqa256_attend:share_rows=2",
+            ],
+        ),
+        (
+            "share4",
+            &[
+                "fast_gqa256_attend:splits=1",
+                "fast_gqa256_attend:share_rows=4",
+            ],
+        ),
+    ];
 
     for settings in cuda_runs() {
         if !has_fp8_mma(&settings) {
             continue;
         }
         let pins = Pins::default().kept(FP8_FORM).outputs(BF16_FORM);
-        let configs: [(&str, &[&str]); 4] = [
-            (
-                "base_fp8_mma0",
-                &[
-                    "fast_gqa256_attend:splits=1",
-                    "fast_gqa256_attend:fp8_mma=0",
-                ],
-            ),
-            (
-                "base_fp8_mma1",
-                &[
-                    "fast_gqa256_attend:splits=1",
-                    "fast_gqa256_attend:fp8_mma=1",
-                ],
-            ),
-            (
-                "share2",
-                &[
-                    "fast_gqa256_attend:splits=1",
-                    "fast_gqa256_attend:share_rows=2",
-                ],
-            ),
-            (
-                "share4",
-                &[
-                    "fast_gqa256_attend:splits=1",
-                    "fast_gqa256_attend:share_rows=4",
-                ],
-            ),
-        ];
-        for (label, knobs) in configs {
-            let mut dev = Device::guess(&settings)
-                .pinned(pins.clone())
-                .with_compute(Compute::Bf16);
-            dev.kept = &kept::PAGED16;
-            for k in knobs {
-                dev.knobs.parse(k).unwrap();
-            }
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            let mut runner = open(plan, &settings).unwrap();
-            for _ in 0..3 {
-                runner.run(&views).unwrap();
-            }
-            runner.profiling(true);
-            let iters = 10usize;
-            for _ in 0..iters {
-                runner.run(&views).unwrap();
-            }
-            let prof = runner.take_profile().unwrap();
-            let mut total_ms = 0.0;
-            println!("=== BENCH {label} (4096 rows, 32K ctx, 2051 picks, {iters} iters) ===");
-            for (name, sp) in &prof.spent {
-                if name.contains("gqa256") {
-                    let ms = sp.seconds * 1000.0 / (sp.count.max(1) as f64);
-                    total_ms += ms;
-                    println!("  {name}: {ms:.3} ms/launch (count={})", sp.count);
+        for (tag, ctx, rows, picks) in cases {
+            let sizes = [(Seqs, 1), (Context, ctx as u64), (Rows, rows as u64)];
+            let mut g = ragged_gqa256_graph(1, ctx as u64, rows as u64, 16, 2, picks as u64, false);
+            (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (DType::Bf16, DType::Bf16);
+
+            let mut ids = vec![SKIP; rows * picks];
+            let past = ctx - rows;
+            if past == 0 {
+                for r in 0..rows {
+                    let row = &mut ids[r * picks..(r + 1) * picks];
+                    for (k, dst) in row.iter_mut().enumerate().take((r + 1).min(picks)) {
+                        *dst = k as u32;
+                    }
+                }
+            } else {
+                let n_blks_total = past / 4;
+                for r in 0..rows {
+                    let row = &mut ids[r * picks..(r + 1) * picks];
+                    let (grp4, sub4) = (r / 4, r % 4);
+                    let mut k = 0usize;
+                    for b in 0..128 {
+                        let blk = (grp4 * 17 + b * 13) % n_blks_total;
+                        for s in 0..4 {
+                            row[k] = (blk * 4 + s) as u32;
+                            k += 1;
+                        }
+                    }
+                    for b in 0..320 {
+                        if b % 4 == sub4 {
+                            continue;
+                        }
+                        let blk = (grp4 * 31 + 2000 + b * 11) % n_blks_total;
+                        for s in 0..4 {
+                            row[k] = (blk * 4 + s) as u32;
+                            k += 1;
+                        }
+                    }
+                    for b in 0..144 {
+                        let blk = (r * 97 + 4000 + b * 7) % n_blks_total;
+                        for s in 0..4 {
+                            row[k] = (blk * 4 + s) as u32;
+                            k += 1;
+                        }
+                    }
+                    let pos = (past + r) as u32;
+                    row[2048] = pos.saturating_sub(2);
+                    row[2049] = pos.saturating_sub(1);
+                    row[2050] = pos;
                 }
             }
-            println!("  TOTAL (prep+attend): {total_ms:.3} ms/launch");
+
+            let q_bf16 = x_pair_of(vec![rows, 16, 256], vec![0.125f32; rows * 16 * 256], true).1;
+            let k_t = Tensor::f32(vec![rows, 2, 256], vec![0.25f32; rows * 2 * 256]);
+            let v_t = Tensor::f32(vec![rows, 2, 256], vec![0.5f32; rows * 2 * 256]);
+            let slots = vec![0u32; rows];
+            let positions: Vec<u32> = (past as u32..ctx as u32).collect();
+            let feeds = pack_feeds([q_bf16, k_t, v_t], ids, slots, positions, picks);
+            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+
+            // Build all four runners once, then time in ABBA order.
+            let mut runners: Vec<(&str, Box<dyn tessera_run::Run>, usize)> = Vec::new();
+            for (label, knobs) in configs {
+                let mut dev = Device::guess(&settings)
+                    .pinned(pins.clone())
+                    .with_compute(Compute::Bf16);
+                dev.kept = &kept::PAGED16;
+                for k in knobs {
+                    dev.knobs.parse(k).unwrap();
+                }
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                let fallbacks = plan
+                    .steps
+                    .iter()
+                    .filter(|s| s.kernel.name().contains("fallback"))
+                    .count();
+                runners.push((label, open(plan, &settings).unwrap(), fallbacks));
+            }
+            for (_, r, _) in &mut runners {
+                for _ in 0..3 {
+                    r.run(&views).unwrap();
+                }
+            }
+            let order = [0usize, 1, 2, 3, 3, 2, 1, 0];
+            let mut totals = [0.0f64; 4];
+            let mut prep_ms = [0.0f64; 4];
+            let mut attn_ms = [0.0f64; 4];
+            let iters = 10usize;
+            for &idx in &order {
+                let (_, r, _) = &mut runners[idx];
+                r.profiling(true);
+                for _ in 0..iters {
+                    r.run(&views).unwrap();
+                }
+                let prof = r.take_profile().unwrap();
+                for (name, sp) in &prof.spent {
+                    let ms = sp.seconds * 1000.0 / (sp.count.max(1) as f64);
+                    if name.contains("share_prep") {
+                        prep_ms[idx] += ms;
+                        totals[idx] += ms;
+                    } else if name.contains("gqa256") {
+                        attn_ms[idx] += ms;
+                        totals[idx] += ms;
+                    }
+                }
+            }
+            println!(
+                "=== ABBA BENCH {tag} (rows={rows}, ctx={ctx}, picks={picks}, 2x{iters} iters) ==="
+            );
+            for (idx, (label, _, fallbacks)) in runners.iter().enumerate() {
+                let tot = totals[idx] / 2.0;
+                let pr = prep_ms[idx] / 2.0;
+                let at = attn_ms[idx] / 2.0;
+                println!(
+                    "  {label:14}: total={tot:.3} ms (prep={pr:.3}, attend={at:.3}, fallbacks={fallbacks})"
+                );
+            }
         }
     }
 }
