@@ -268,19 +268,32 @@ macro_rules! device_module {
     (@local $local:expr) => {
         $local
     };
-    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)? $(; lanes = $lanes:expr)?)) => {
+    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)?)) => {
         $(#[$meta])*
         $vis fn $src() -> &'static str {
             static TEXT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
             TEXT.get_or_init(|| {
                 let local = $crate::device_module!(@local $($local)?);
-                let text = $crate::flatten_local($crate::Backend::$backend, $name, $text, local);
-                $(let text = $crate::cuda_prefixed(
-                    text,
-                    [($crate::__lower::module::LANES_DEFINE, $lanes)],
-                );)?
-                text
+                $crate::flatten_local($crate::Backend::$backend, $name, $text, local)
             })
+        }
+    };
+    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)?; lanes = $lanes:expr)) => {
+        $(#[$meta])*
+        $vis fn $src(lanes: usize) -> &'static str {
+            $crate::device_module!(text = $backend($name, $text $(, $local)?));
+            $crate::with_lanes(text(), $lanes, lanes)
+        }
+    };
+    ($vis:vis $src:ident, $with_vis:vis $with:ident = Cuda($name:literal, $text:expr $(, $local:expr)?; lanes = $lanes:expr)) => {
+        $crate::device_module!($vis $src = Cuda($name, $text $(, $local)?; lanes = $lanes));
+
+        $with_vis fn $with<'a>(
+            lanes: usize,
+            entry: &'static str,
+            defs: impl IntoIterator<Item = (&'a str, usize)>,
+        ) -> $crate::__lower::Source {
+            $crate::cuda_source_with($src(lanes), entry, defs)
         }
     };
     ($vis:vis $src:ident, $with_vis:vis $with:ident = Cuda($($args:tt)*)) => {
@@ -362,6 +375,15 @@ pub fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> tess
         lacks,
         ..tessera_lower::Needs::default()
     }
+}
+
+/// Gives `text` the device's lane count, which `list` must hold.
+pub fn with_lanes(text: &'static str, list: tessera_lower::Lanes, lanes: usize) -> &'static str {
+    assert!(
+        list.fits(lanes),
+        "kernel supports {list} lanes, not {lanes}"
+    );
+    cuda_prefixed(text, [(tessera_lower::module::LANES_DEFINE, lanes)])
 }
 
 /// Prefixes CUDA text with `#define` overrides when non-empty.

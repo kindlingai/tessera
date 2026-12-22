@@ -130,9 +130,9 @@ tessera_lower::knob_table! {
 
 tessera_device::device_module!(
     pub cuda_decode_source,
-    cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL; lanes = LANES)
+    cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS)
 );
-tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL; lanes = LANES));
+tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS));
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     if verify {
@@ -214,6 +214,7 @@ pub(crate) struct RaggedMeta {
     pub picks: usize,
     pub is_index: bool,
     pub rdna4: bool,
+    pub lanes: usize,
 }
 
 impl RaggedMeta {
@@ -447,6 +448,7 @@ pub(crate) fn parse_ragged_all(
         picks,
         is_index,
         rdna4: tree.chip.starts_with("gfx12"),
+        lanes: tree.lanes,
     };
     Some(Ok((
         meta,
@@ -531,7 +533,7 @@ impl DecodeSpec {
                 (self.path == Path::VerifyTc && self.tc_kv_l1).then_some(("DEC_TC_KV_L1", 1)),
                 (!self.fast_exp2).then_some(("DEC_FAST_EXP2", 0)),
             ];
-            cuda_decode_source_with(self.entry, defs.into_iter().flatten())
+            cuda_decode_source_with(self.m.lanes, self.entry, defs.into_iter().flatten())
         } else {
             let defs = [
                 self.bound.map(|v| ("DEC_ROCM_WAVES", v)),
@@ -542,7 +544,7 @@ impl DecodeSpec {
                     .then_some(("ROCM_SLOT_BIAS", 1)),
             ];
             Source::rocm(
-                cuda_prefixed(rocm_decode_source(), defs.into_iter().flatten()),
+                cuda_prefixed(rocm_decode_source(self.m.lanes), defs.into_iter().flatten()),
                 self.entry,
             )
         }
@@ -550,9 +552,9 @@ impl DecodeSpec {
 
     fn merge_source(&self) -> Source {
         if self.cuda {
-            Source::cuda(cuda_decode_source(), "rocm_dec_merge")
+            Source::cuda(cuda_decode_source(self.m.lanes), "rocm_dec_merge")
         } else {
-            Source::rocm(rocm_decode_source(), "rocm_dec_merge")
+            Source::rocm(rocm_decode_source(self.m.lanes), "rocm_dec_merge")
         }
     }
 

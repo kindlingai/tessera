@@ -39,9 +39,9 @@ tessera_lower::knob_table! {
 
 tessera_device::device_module!(
     pub cuda_sunk_source,
-    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL, crate::LOCAL; lanes = LANES)
+    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS)
 );
-tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL; lanes = LANES));
+tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL; lanes = crate::LANE_COUNTS));
 
 fn fp8_min_blocks_cap(chip: &str) -> usize {
     if matches!(crate::sm_number(chip), Some(89) | Some(120..)) {
@@ -186,7 +186,7 @@ impl SunkSpec {
                 self.min_blocks.map(|mb| (name, mb)),
                 (self.m.rel_win == 0).then_some(("CS_NO_REL", 1)),
             ];
-            cuda_sunk_source_with(self.entry, defs.into_iter().flatten())
+            cuda_sunk_source_with(self.m.lanes, self.entry, defs.into_iter().flatten())
         } else {
             let bias_def = self
                 .m
@@ -200,7 +200,7 @@ impl SunkSpec {
                 bk_def,
             ];
             Source::rocm(
-                cuda_prefixed(rocm_sunk_source(), defs.into_iter().flatten()),
+                cuda_prefixed(rocm_sunk_source(self.m.lanes), defs.into_iter().flatten()),
                 self.entry,
             )
         }

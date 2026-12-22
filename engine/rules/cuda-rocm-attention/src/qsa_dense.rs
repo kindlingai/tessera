@@ -18,7 +18,7 @@ const QSA_DENSE_THREADS: usize = 8 * crate::LANES;
 const QSA_DENSE_SMEM: usize = 67_744;
 const QSA_DENSE_MX8_SMEM: usize = 34_976;
 
-tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu"); lanes = crate::LANES));
+tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu"); lanes = crate::LANE_COUNTS));
 
 tessera_lower::knob_table! {
     kernel "fast_qsa_dense_attend";
@@ -85,6 +85,7 @@ fn pick_g_pack(g: usize, rows: usize, override_pack: Option<usize>) -> usize {
     )),
 )]
 struct FastQsaDense {
+    lanes: usize,
     rows: Extent,
     queries: usize,
     keys: Extent,
@@ -154,7 +155,7 @@ fn qsa_dense_needs(k: &FastQsaDense) -> Needs {
 fn qsa_dense_source(k: &FastQsaDense) -> Source {
     let mut defs = io_defs(None, k.x_bf16, k.y_bf16, false);
     defs.push(("QSA_DENSE_MX8", usize::from(k.mx8)));
-    let text = tessera_device::cuda_prefixed(cuda_qsa_dense_source(), defs);
+    let text = tessera_device::cuda_prefixed(cuda_qsa_dense_source(k.lanes), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
         entry: k.entry,
@@ -434,6 +435,7 @@ fn check_qsa_dense(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         QSA_DENSE_SMEM
     };
     let kernel = FastQsaDense {
+        lanes: tree.lanes,
         rows: rows_ext,
         queries,
         keys: keys_ext,

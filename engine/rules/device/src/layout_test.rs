@@ -245,3 +245,18 @@ fn matches_platform_rows() {
     }
     assert!(chips > 0);
 }
+
+crate::device_module!(two = Cuda("two.cu", "#include <tessera/1/core>\nint body;\n"; lanes = tessera_lower::Lanes::OneOf(&[32, 64])));
+
+#[test]
+fn text_takes_device_lanes() {
+    for lanes in [32, 64] {
+        assert!(two(lanes).starts_with(&format!("#define TESSERA_LANES {lanes}\n")));
+    }
+}
+
+#[test]
+#[should_panic(expected = "kernel supports one of [32, 64] lanes, not 16")]
+fn text_rejects_unlisted_lanes() {
+    two(16);
+}

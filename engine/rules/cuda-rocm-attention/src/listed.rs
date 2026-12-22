@@ -26,7 +26,7 @@ tessera_lower::knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
-tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL; lanes = LANES));
+tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL; lanes = crate::LANE_COUNTS));
 
 fn listed_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static str> {
     if grouped {
@@ -56,7 +56,7 @@ fn listed_smem(width: usize, grouped: bool) -> usize {
     needs = listed_needs(self.m.width, self.grouped),
     order = Order::PerConfig,
     source = Source::rocm(
-        cuda_prefixed(rocm_listed_source(), self.waves.map(|v| ("ROCM_LISTED_WAVES", v))),
+        cuda_prefixed(rocm_listed_source(self.m.lanes), self.waves.map(|v| ("ROCM_LISTED_WAVES", v))),
         self.entry,
     ),
     launches = listed_launches,

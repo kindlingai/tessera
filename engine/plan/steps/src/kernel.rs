@@ -405,9 +405,9 @@ pub struct Crossing {
 pub enum Lanes {
     #[default]
     Any,
-    /// Generated text, built for this count.
+    /// Text built for this count.
     Exactly(usize),
-    /// Hand-written text for each listed count.
+    /// Text that supports each listed count.
     OneOf(&'static [usize]),
 }
 
