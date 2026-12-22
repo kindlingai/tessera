@@ -47,10 +47,7 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     min_groups, knob 1..=2048, dynamic;
     fixed_splits = 0, knob 0..=1;
-    target_groups = 192, knob 1..=2048;
-    target_groups = 512, chip "sm_120";
-    target_groups = 1024, rows 5..=8, chip "sm_120";
-    target_groups = 512, chip "sm_121";
+    target_groups, knob 1..=2048, dynamic;
     min_chunks = 1, knob 1..=4;
     m8_min_blocks, knob 1..=6, unset;
     m8_min_blocks = 4, chip "sm_120";
@@ -118,6 +115,7 @@ pub(super) fn smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
 }
 
 pub(super) fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
+    // Fused rules skip the packed single-matmul split policies.
     pick_ks_for(0, n, k, false, tune)
 }
 
@@ -141,17 +139,20 @@ pub(super) fn pick_ks_for(
         return s.min(hi).max(1);
     }
     let nb = n.div_ceil(BN);
-    let min_groups = tune.min_groups(|| {
-        if tune.target.is_none_or(|t| t.chip != "sm_120") {
-            return 128;
+    let (min_groups, target_groups) = match tune.target {
+        Some(t) if t.chip == "sm_120" && (5..=8).contains(&t.rows) => {
+            // One 512-element chunk per split through 256 output groups.
+            if m != 0 && !planar && k == 6 * 512 {
+                (257, 256 * 6)
+            } else {
+                (192, 1024)
+            }
         }
-        // Split six chunks through 256 output groups.
-        if (5..=8).contains(&m) && k == 6 * 512 && !planar {
-            257
-        } else {
-            192
-        }
-    });
+        Some(t) if t.chip == "sm_120" => (192, 512),
+        Some(t) if t.chip == "sm_121" => (128, 512),
+        _ => (128, 192),
+    };
+    let min_groups = tune.min_groups(|| min_groups);
     if nb == 0 || nb >= min_groups || nchunks < 4 {
         return 1;
     }
@@ -165,7 +166,10 @@ pub(super) fn pick_ks_for(
         return k / 256;
     }
     let cap = (nchunks / tune.min_chunks()).clamp(1, 16);
-    let want = tune.target_groups().div_ceil(nb).clamp(1, cap);
+    let want = tune
+        .target_groups(|| target_groups)
+        .div_ceil(nb)
+        .clamp(1, cap);
     let max_chunks = nchunks.div_ceil(want);
     nchunks.div_ceil(max_chunks)
 }

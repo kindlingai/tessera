@@ -22,6 +22,7 @@ use tessera_lower::{
 
 pub(crate) const SRC: &str = include_str!("mxfp8_decode.cu");
 const WIDE_WARPS: usize = 4;
+const SHORT_NAR_MAX_N: usize = 256;
 const SMEM_U32_PER_WARP: usize = 136;
 
 pub(crate) const MAX_M: usize = 4;
@@ -398,12 +399,9 @@ fn draft_mm(
     };
     let warps = match kind {
         DecKind::Wide => tune.wide_warps(),
-        DecKind::Nar4 => tune.nar4_warps(|| {
-            if tree.chip == "sm_120" && base.k.is_multiple_of(512) && base.k <= 8 * 512 {
-                base.k / 512
-            } else {
-                4
-            }
+        DecKind::Nar4 => tune.nar4_warps(|| match (tree.chip.as_str(), base.n, base.k) {
+            ("sm_120", ..=SHORT_NAR_MAX_N, 2560 | 3072 | 3584) => base.k / 512,
+            _ => 4,
         }),
         DecKind::Nar8 => tune.nar8_warps(),
     };
@@ -454,7 +452,7 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         (!(m == 1 && epi.mode != 0) && nk.is_none()).then_some(DecKind::Wide)?
     };
-    let short_nar = kind == DecKind::Nar4 && k == 6 * 512;
+    let short_nar = kind == DecKind::Nar4 && n <= SHORT_NAR_MAX_N && k == 6 * 512;
     let max_rows = dec_max_rows(tree, site.0.form, &tune, short_nar);
     (m <= max_rows).then_some(())?;
     draft_mm(tree, at, site, epi, kind, &t, tune)

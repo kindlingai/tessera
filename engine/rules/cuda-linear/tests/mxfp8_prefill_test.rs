@@ -246,14 +246,14 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
         with_knobs(dev, "cuda_mm_mxfp8_prefill", kvs)
     };
     let p = low(&mm_graph(n as u64, k as u64, add, dt), m as u64, &mk(false));
-    let n0 = p.steps[0].kernel.name();
-    assert!(
-        n0 == KPREP || n0.starts_with(K128),
-        "unexpected first step {:?}",
-        names(&p)
-    );
-    if kvs.iter().any(|s| s.starts_with("inline_max_n=")) {
-        assert!(p.steps[0].kernel.source().entry().contains("_128_in_"));
+    let first = &p.steps[0];
+    let n0 = first.kernel.name();
+    assert!(n0 == KPREP || n0.starts_with(K128), "{:?}", names(&p));
+    if kvs.contains(&"prep_warp_quads=1") {
+        assert_eq!(n0, KPREP);
+        assert!(step_text(first).contains("#define CMX_PREP_WARP_QUADS 1"));
+    } else if kvs.iter().any(|s| s.starts_with("inline_max_n=")) {
+        assert!(step_entry(first).contains("_128_in_"));
     }
     assert_eq!(p.steps.last().unwrap().kernel.name(), tail);
     let mut rng = Noise(0x5EED_0000 + (m as u64) * 31 + (n as u64) * 7 + k as u64);
@@ -407,6 +407,8 @@ fn mxfp8_prefill_cuda_parity() {
         let tail = [rule, KRED][v[6]];
         run_prefill_case(&s, (bf16, add, m, n, k, rule, tail), &[]);
     }
+    let prep = &["prep_warp_quads=1", "inline_max_n=0"];
+    run_prefill_case(&s, (true, false, 130, 144, 512, K128, K128), prep);
     // Inline-X tail-N (FULL=false) sync regression for split-K and plain paths.
     let in_k = &["inline_max_n=1024", "wide_min_rows_128=128"];
     let in_p = &[

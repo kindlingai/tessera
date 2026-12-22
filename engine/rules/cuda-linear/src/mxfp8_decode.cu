@@ -22,7 +22,8 @@
 #ifndef MXD_NAR4_WARPS
 #define MXD_NAR4_WARPS 4
 #endif
-#define MXD_NAR4_THREADS (MXD_NAR4_WARPS * 32)
+// Budget 32 resident warps for the 7-warp launch, not 28.
+#define MXD_NAR4_THREADS ((MXD_NAR4_WARPS == 7 ? 8 : MXD_NAR4_WARPS) * 32)
 #ifndef MXD_NAR4_BLK
 #define MXD_NAR4_BLK ((32 / MXD_NAR4_WARPS) < 8 ? (32 / MXD_NAR4_WARPS) : 8)
 #endif
@@ -259,6 +260,9 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
     const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
 #if defined(X_BF16)
     constexpr u32 UNR = (M >= 3u && PREFETCH) ? 1u : 2u;
+#elif !defined(MXD_NO_T256) && !defined(MXD_PLAIN)
+    // Avoid spills in F32 narrow tails with epilogues.
+    constexpr u32 UNR = (M == 4u && STRIDE >= 4u && PREFETCH) ? 2u : 1u;
 #else
     constexpr u32 UNR = 1u;
 #endif
@@ -319,11 +323,12 @@ TESSERA_FN void mxd_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict
 #endif
     __shared__ float part[M][W_WARPS];
     u32 row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u; if (row >= n) return;
+    constexpr bool PREFETCH = W_WARPS >= 4u && W_WARPS <= 7u;
     float acc[M];
 #if defined(MXD_PLANAR)
-    mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, nullptr, x, w, row, k, warp, lane, warp == 0u);
+    mxd_row_accum<M, W_WARPS, PREFETCH>(acc, nullptr, x, w, row, k, warp, lane, warp == 0u);
 #else
-    mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, sm_buf[warp], x, w, row, k, warp, lane, warp == 0u);
+    mxd_row_accum<M, W_WARPS, PREFETCH>(acc, sm_buf[warp], x, w, row, k, warp, lane, warp == 0u);
 #endif
 #pragma unroll
     for (u32 r = 0u; r < M; r++) { float ws = lu_warp_sum(acc[r]); if (lane == 0u) part[r][warp] = ws; }
