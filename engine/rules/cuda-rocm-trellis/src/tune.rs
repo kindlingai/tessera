@@ -89,6 +89,7 @@ dtr_knobs! {
     prefill_t128_down_groups = 64, knob 0..=1024;
     prefill_t64_down_groups = 32, knob 0..=1024;
     @chip
+    prep_rms = 1, chip "sm_120";
     prefill_min_groups = 1, chip "sm_120";
     prefill_min_groups = 16, chip "sm_121";
     prefill_t128_tail_min = 48, chip "sm_121";

@@ -144,7 +144,7 @@ fn rms_turned() -> Graph {
 #[test]
 fn rms_launch_knobs() {
     use tessera_lower::{Compute, Knobs};
-    use tessera_rule_cases::testing::trellis::{assert_entries, has_def, low, pinned};
+    use tessera_rule_cases::testing::trellis::{assert_entries, gb10, has_def, low, pinned};
 
     for spec in [
         "prep_rms=2",
@@ -163,6 +163,11 @@ fn rms_launch_knobs() {
     let gpu = sm120("cuda sm_120", 170, 1502e9);
     let g = rms_turned();
     let mut dev = pinned(&gpu, Compute::Bf16, "trellis_k6_mul1_f16");
+    assert_entries(
+        "sm_121",
+        &low(&g, 2048, &dev.clone().on(gb10())),
+        &["dtr_prep_fused_f16"],
+    );
     for spec in [
         "prep_min_blocks=2",
         "prep_rms_min_blocks=6,chip=sm_120",
@@ -170,12 +175,13 @@ fn rms_launch_knobs() {
     ] {
         dev.knobs.parse(&format!("trellis_turned:{spec}")).unwrap();
     }
+    let mut off = dev.clone();
+    off.knobs.parse("trellis_turned:prep_rms=0").unwrap();
     assert!(has_def(
-        &low(&g, 2048, &dev),
+        &low(&g, 2048, &off),
         "dtr_prep_fused_f16",
         "#define DTR_PREP_BLK 2\n"
     ));
-    dev.knobs.parse("trellis_turned:prep_rms=1").unwrap();
     let entry = "dtr_prep_rms_f16";
     let plan = low(&g, 2048, &dev);
     for key in ["DTR_PREP_BLK 6", "DTR_RMS_COUNT 1", "DTR_RMS_UNROLL 8"] {
