@@ -42,20 +42,13 @@ fn evicts_cache() {
     use std::io::ErrorKind;
     use tessera_engine::Reads;
     let payload = vec![0x3cu8; 256 << 10];
-    for (reads, name) in [
-        (Reads::Cached, "evict_cached.bin"),
-        (Reads::Direct, "evict_direct.bin"),
-        (Reads::Mmap, "evict_mmap.bin"),
-    ] {
-        let path = tessera_testkit::stage(name, &payload);
+    for reads in [Reads::Cached, Reads::Direct, Reads::Mmap] {
+        let path = tessera_testkit::stage(&format!("evict_{reads:?}.bin"), &payload);
         let raw = std::fs::File::open(&path).unwrap();
         raw.sync_all().unwrap();
         match probe_cached(&raw, 0) {
             Ok(true) => {}
-            Err(ErrorKind::Unsupported) => {
-                std::fs::remove_file(path).unwrap();
-                return;
-            }
+            Err(ErrorKind::Unsupported) => return std::fs::remove_file(path).unwrap(),
             other => panic!("unexpected pre-eviction probe: {other:?}"),
         }
         // A direct read does not evict pages.
@@ -65,8 +58,8 @@ fn evicts_cache() {
         disk.read(0, &mut got, reads).unwrap();
         assert_eq!(got, payload);
         let probe = std::fs::File::open(&path).unwrap();
-        assert_eq!(probe_cached(&probe, 0), Ok(false), "{name}");
-        assert_eq!(probe_cached(&probe, 128 << 10), Ok(false), "{name}");
+        assert_eq!(probe_cached(&probe, 0), Ok(false), "{reads:?}");
+        assert_eq!(probe_cached(&probe, 128 << 10), Ok(false), "{reads:?}");
         std::fs::remove_file(path).unwrap();
     }
 }
