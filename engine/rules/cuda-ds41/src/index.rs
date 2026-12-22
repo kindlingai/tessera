@@ -794,8 +794,13 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(d) = inp.dep {
         reads.push(d);
     }
-    let fused_row_u64 =
-        (topk + 1) + FUSED_FCAP + if ctopk > 0 { (ctopk + 1) + FUSED_CCAP } else { 0 };
+    let fused_row_u64 = (topk + 1)
+        + FUSED_FCAP
+        + if ctopk > 0 {
+            (ctopk + 1) + FUSED_CCAP
+        } else {
+            0
+        };
     let sc_len = if fused {
         (fused_ctas * 8 * fused_row_u64 * 2).max(1)
     } else if stream_cols > 0 {
