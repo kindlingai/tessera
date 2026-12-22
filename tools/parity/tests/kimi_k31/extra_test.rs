@@ -119,8 +119,18 @@ fn release_ep_rows(all_rows: &[u64]) {
 }
 
 #[test]
-fn release_ep() {
-    release_ep_rows(&[1, 8, 32]);
+fn release_ep_m1() {
+    release_ep_rows(&[1]);
+}
+
+#[test]
+fn release_ep_m8() {
+    release_ep_rows(&[8]);
+}
+
+#[test]
+fn release_ep_m32() {
+    release_ep_rows(&[32]);
 }
 
 /// Wide `attn_res` picks 16x2/16x4 defines and clears sm_100 n3 bounds.
