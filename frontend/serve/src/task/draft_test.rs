@@ -212,8 +212,7 @@ fn spec_kv_startup() {
     let own_ram = |rank| ram.clone().filter(|_| rank == 0);
     let says = |errs: &[String; 2], want| errs.iter().all(|e| e.contains(want));
     // Default RAM mismatch across ranks attaches none without hanging.
-    let ran = both(pair(), |r| {
-        let rank = r.rank();
+    let ran = both(pair(), |rank, r| {
         let ((mut e, mut d), o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, vec![]));
         let cfg = kvw((&o, &p), Ok(own_ram(rank)), &mut e).unwrap();
         let mtp = mpr(&o, &mut e, &mut d, cfg, &p).unwrap();
@@ -223,8 +222,7 @@ fn spec_kv_startup() {
     });
     assert_eq!(ran, [(None, false), (None, false)]);
     // Target-only DFlash path matches default mismatch and explicit error.
-    let errs = both(pair(), |r| {
-        let rank = r.rank();
+    let errs = both(pair(), |rank, r| {
         let ((mut e, _), mut o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, vec![]));
         let cfg = kvw((&o, &p), Ok(own_ram(rank)), &mut e).unwrap();
         assert!(cfg.is_none());
@@ -243,23 +241,23 @@ fn spec_kv_startup() {
     let mkv = |o: &_, e: &mut Engine, d: &mut MtpDrafter| ready_mtp_kv(o, &s, e, d, &p);
     let (kvs, dirs) = ssd("mtpf");
     std::fs::write(dirs[1].join("mtp"), b"x").unwrap();
-    let errs = both(pair(), |r| {
-        let kv = kvs[r.rank() as usize].clone();
+    let errs = both(pair(), |rank, r| {
+        let kv = kvs[rank].clone();
         let ((mut e, mut d), o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, kv));
         mkv(&o, &mut e, &mut d).unwrap_err()
     });
     assert!(says(&errs, "rank 1: mtp kv store:"));
     // SSD attaches, slot skew fails, and parse errors agree.
     let (kvs, _dirs) = ssd("mtpok");
-    let [(s0, b0), (s1, b1)] = both(pair(), |r| {
-        let (rank, kv) = (r.rank(), kvs[r.rank() as usize].clone());
+    let [(s0, b0), (s1, b1)] = both(pair(), |rank, r| {
+        let kv = kvs[rank].clone();
         let ((mut e, mut d), mut o) = (open_spec_pair(&r, &paged), spec_opts(r, 2, kv));
         assert!(mkv(&o, &mut e, &mut d).unwrap().is_some());
-        o.slots = [1, 2][rank as usize];
+        o.slots = [1, 2][rank];
         let skew = mkv(&o, &mut e, &mut d).unwrap_err();
         o.slots = 1;
         assert!(mkv(&o, &mut e, &mut d).unwrap().is_none());
-        o.kv_stores = [vec![], vec!["bogus".into()]][rank as usize].clone();
+        o.kv_stores = [vec![], vec!["bogus".into()]][rank].clone();
         let bad = mkv(&o, &mut e, &mut d).unwrap_err();
         finish(&mut e, rank);
         assert!(rank != 0 || e.kv_store_stats().is_some());

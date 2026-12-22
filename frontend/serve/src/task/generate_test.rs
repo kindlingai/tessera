@@ -255,8 +255,7 @@ fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
 fn kv_rolls_back() {
     let paged = paged();
     // KV stores need paged rows, so every rank rolls back.
-    let ran = both(pair(), |ranks| {
-        let rank = ranks.rank();
+    let ran = both(pair(), |rank, ranks| {
         let dir = tessera_testkit::scratch(&format!("{}-kvrb{rank}", std::process::id()));
         let o = spec_opts(ranks, 4, vec![format!("ssd:{},size=1M", dir.display())]);
         let ((mut eng, kv_on), now, failed) = reloaded(&o, &paged);
@@ -298,7 +297,7 @@ fn warm_oom_policy() {
     let e = check_lowering(&o, &mut open(Memory::Bytes(min_d1)), None).unwrap_err();
     assert!(e.contains("startup") && e.contains("phase=prefill, rows=2"));
     check_lowering(&o, &mut open(Memory::Bytes(min_p2)), None).unwrap();
-    let errs = both(pair(), |ranks| {
+    let errs = both(pair(), |_, ranks| {
         let (s, mut o) = (host_settings(), spec_opts(ranks, 4, Vec::new()));
         let mut rf = Recipe::default();
         (rf.favor, o.max_batch_rows, o.require_fast_path) = (Some("nope".into()), Some(1), true);

@@ -26,9 +26,10 @@ fn joined(ranks: &Ranks, settings: &Settings) -> Option<Links> {
     joined.unwrap()
 }
 /// Rejoins the peers, then opens the faux engine.
-fn reopened(ranks: &Ranks, settings: &Settings) -> Result<Engine, String> {
-    let links = ranks.rejoin(settings, &Default::default()).unwrap();
-    opened(ranks, links, settings)
+fn reopened(ranks: &Ranks) -> Result<Engine, String> {
+    let settings = host_settings();
+    let links = ranks.rejoin(&settings, &Default::default()).unwrap();
+    opened(ranks, links, &settings)
 }
 /// Opens and loads the faux engine, then syncs ranks.
 fn opened(ranks: &Ranks, links: Option<Links>, settings: &Settings) -> Result<Engine, String> {
@@ -65,15 +66,15 @@ pub(crate) fn pair() -> [Ranks; 2] {
     [at("0", mine), at("1", theirs)]
 }
 /// Runs `work` as both ranks at once, a thread each.
-pub(crate) fn both<T: Send>(ranks: [Ranks; 2], work: impl Fn(Ranks) -> T + Sync) -> [T; 2] {
+pub(crate) fn both<T: Send>(ranks: [Ranks; 2], work: impl Fn(usize, Ranks) -> T + Sync) -> [T; 2] {
     let work = &work;
     std::thread::scope(|s| {
-        let threads = ranks.map(|r| s.spawn(move || work(r)));
+        let threads = ranks.map(|r| s.spawn(move || work(r.rank() as usize, r)));
         threads.map(|t| t.join().unwrap())
     })
 }
 /// Rank 0 dismisses its peers. Other ranks follow until then.
-pub(crate) fn finish(engine: &mut Engine, rank: u32) {
+pub(crate) fn finish(engine: &mut Engine, rank: usize) {
     let ended = match rank {
         0 => engine.dismiss(),
         _ => engine.follow(),
@@ -162,27 +163,25 @@ fn sizes_ranks_offline() {
 #[test]
 fn ranks_reload_together() {
     let [lead, other] = pair();
-    let settings = host_settings();
-    let theirs = settings.clone();
     let follower = std::thread::spawn(move || {
-        let mut eng = reopened(&other, &theirs).unwrap();
+        let mut eng = reopened(&other).unwrap();
         let ask = eng.heed().unwrap();
         eng.agree(Ok(())).unwrap().unwrap();
         drop(eng);
         // This rank fails its reload: its links drop unopened.
-        drop(other.rejoin(&theirs, &Default::default()).unwrap());
-        let mut eng = reopened(&other, &theirs).unwrap();
+        drop(other.rejoin(&host_settings(), &Default::default()).unwrap());
+        let mut eng = reopened(&other).unwrap();
         eng.follow().unwrap();
         ask
     });
-    let mut eng = reopened(&lead, &settings).unwrap();
+    let mut eng = reopened(&lead).unwrap();
     eng.tune_ranks(b"{}").unwrap();
     assert_eq!(eng.agree(Ok(())).unwrap(), Ok(()));
     drop(eng);
     // One rank's failure fails the others, so all roll back.
-    assert!(reopened(&lead, &settings).is_err());
-    let mut eng = reopened(&lead, &settings).unwrap();
-    let mut alone = opened(&Ranks::default(), None, &settings).unwrap();
+    assert!(reopened(&lead).is_err());
+    let mut eng = reopened(&lead).unwrap();
+    let mut alone = engine(&Ranks::default(), None);
     let rows = [row(0, 5, 0)];
     assert_eq!(eng.step(&rows).unwrap(), alone.step(&rows).unwrap());
     eng.dismiss().unwrap();
@@ -256,12 +255,9 @@ fn control_kept_with_arx() {
     std::thread::scope(|sc| {
         for (r, (fl, sl)) in f.into_iter().zip(s).enumerate() {
             sc.spawn(move || {
-                let ctl = ControlTransport::new(
-                    Blocking::new(fl, CONTROL_CAPACITY, w),
-                    Blocking::new(sl, CONTROL_CAPACITY * 2, w),
-                    CONTROL_MAX_INLINE,
-                )
-                .unwrap();
+                let fast = Blocking::new(fl, CONTROL_CAPACITY, w);
+                let slow = Blocking::new(sl, CONTROL_CAPACITY * 2, w);
+                let ctl = ControlTransport::new(fast, slow, CONTROL_MAX_INLINE).unwrap();
                 let sh: Rc<RefCell<Box<dyn Transport>>> = Rc::new(RefCell::new(Box::new(ctl)));
                 let [mut a, mut b] = [SharedControl(sh.clone()), SharedControl(sh)];
                 assert_eq!(a.exchange(&[r as u8]).unwrap(), vec![vec![0], vec![1]]);
@@ -296,11 +292,10 @@ fn syncs_memory_checks_config() {
         ..Options::default()
     };
     let run_sync = |ranks: [Ranks; 2]| {
-        let agreed = both(ranks, |mut r| {
-            let own = [b0, b1][r.rank() as usize];
-            let got = r.sync_memory("demo", &s, &Default::default(), own).unwrap();
+        let agreed = both(ranks, |i, mut r| {
+            let got = r.sync_memory("demo", &s, &Default::default(), [b0, b1][i]);
             check_config(&mut joined(&r, &s), &base()).unwrap();
-            got
+            got.unwrap()
         });
         assert_eq!(agreed, [want, want]);
     };
@@ -312,10 +307,8 @@ fn syncs_memory_checks_config() {
     run_sync(unbound);
     // Any manual flag mismatch fails fast, naming the differing field.
     let run_pair = |o0: Options, o1: Options| {
-        let [e0, e1] = both(pair(), |r| {
-            let own = [&o0, &o1][r.rank() as usize];
-            check_config(&mut joined(&r, &host_settings()), own)
-        });
+        let own = [o0, o1];
+        let [e0, e1] = both(pair(), |i, r| check_config(&mut joined(&r, &s), &own[i]));
         (e0, e1)
     };
     assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
@@ -376,9 +369,8 @@ fn syncs_memory_checks_config() {
         let mut o1 = base();
         mutate(&mut o1);
         let (e0, e1) = run_pair(base(), o1);
-        assert!(
-            e0.unwrap_err().contains(field) && e1.unwrap_err().contains(field),
-            "{field}"
-        );
+        for err in [e0, e1] {
+            assert!(err.unwrap_err().contains(field), "{field}");
+        }
     }
 }
