@@ -244,12 +244,6 @@ pub(crate) struct StopResult {
 pub(crate) type Gate = Box<dyn FnOnce() + Send>;
 pub(crate) type StopHooks = (Option<Gate>, Option<Gate>, Option<Gate>);
 
-/// Returns an acceptance deadline `d` from now.
-#[cfg(test)]
-pub(crate) fn deadline_in(d: Duration) -> Instant {
-    Instant::now() + d
-}
-
 /// Owns all stream resources during off-thread stop and retirement.
 pub(crate) trait StopTarget: Send + 'static {
     type Abort: AbortHandle;
@@ -665,11 +659,7 @@ where
         let lane = self.ctx.active_lane();
         self.lanes.record(lane);
         let seq = self.hand_seq + 1;
-        let (eb, room) = if wide {
-            (4u64, ROOM)
-        } else {
-            (2u64, ROOM << 1)
-        };
+        let (eb, room) = if wide { (4, ROOM) } else { (2, ROOM << 1) };
         let opts = (THREADS, false, rows == 0 && n > room);
         let from = crate::grid::stage_forward_overlap(
             &self.ctx,

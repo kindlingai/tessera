@@ -2,7 +2,7 @@ use crate::grid::chip_knobs;
 use crate::sums::*;
 use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering::*, mpsc, mpsc::Receiver};
 use std::thread::{sleep, spawn};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tessera_device::layout::{BF16, F32};
 use tessera_device::proxy::Op;
 use tessera_device::{Backend, Options, flatten, resident::Error};
@@ -103,7 +103,7 @@ impl StopTarget for Mock {
     }
 }
 fn go(m: Mock, fl: &[u8], sl: &[u8], lim: Duration, lag: u64) -> Receiver<(StopResult, bool)> {
-    let deadline = deadline_in(lim);
+    let deadline = Instant::now() + lim;
     sleep(Duration::from_millis(lag));
     let cfg = StopCfg {
         target: 1,
