@@ -465,8 +465,10 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
         if (dup_r != 0xFFFFFFFFu) {
             u32 td = threadIdx.x;
             asm("" : "+r"(td));
-            hh_dup_row<HH_V8_TILE>(out, dup_r, prev_row, heads, head, width,
-                                   blockIdx.x * HH_V8_TILE, (store & 64u) != 0u, td);
+            for (u32 di = 0u; di < cnt; di++) {
+                hh_dup_row<HH_V8_TILE>(out, descs[cid].row_idx[di], prev_row, heads, head, width,
+                                       blockIdx.x * HH_V8_TILE, (store & 64u) != 0u, td);
+            }
             fl &= ~6u;
             cid = next_cid;
             continue;

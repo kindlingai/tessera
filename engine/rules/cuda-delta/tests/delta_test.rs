@@ -693,13 +693,26 @@ fn cuda_hh_wy_prefill() {
             ];
             let mut go: Vec<_> = (21..=39).map(|r| (r, -64.0_f32)).collect();
             go.push((40, -1.0 / 16384.0));
-            let decays: Vec<_> = [(2048.0_f32, -0.5_f32), (1984.0, -0.5), (512.0, -7.0 / 64.0)]
+            let mut go_deep: Vec<_> = (21..=39).map(|r| (r, -120.0_f32)).collect();
+            go_deep.push((40, -1.0 / 16384.0));
+            let mut decays: Vec<_> = [(2048.0_f32, -0.5_f32), (1984.0, -0.5), (512.0, -7.0 / 64.0)]
                 .into_iter()
                 .map(|(a, v41)| {
                     let ws = [(39, -a, 1.0), (40, a, 0.5), (41, v41, 0.0625)];
                     sp(40, &ws, &[], &[1.0], &go)
                 })
                 .collect();
+            decays.push(sp(
+                40,
+                &[
+                    (39, -512.0, 1.0),
+                    (40, 512.0, 0.5),
+                    (41, -7.0 / 64.0, 0.0625),
+                ],
+                &[],
+                &[1.0],
+                &go_deep,
+            ));
             let resumed = sp(42, &rws, &[], &[1.0], &[]);
             let dec_zero = hh_range_input(1, 256);
             let drift_pf = hh_drift_input(256, 0, 4, 2, false);
@@ -787,11 +800,16 @@ fn cuda_hh_wy_prefill() {
             );
         }
     };
+    let pad_dup_pos: Vec<u32> = (0..160u32)
+        .chain(std::iter::repeat_n(159u32, 80))
+        .chain(160..176u32)
+        .collect();
     let tp_cases = [
         ((0..257).collect::<Vec<_>>(), 710u64),
         ((257..514).collect::<Vec<_>>(), 711),
         (vec![514], 712),
         (dup_pos, 713),
+        (pad_dup_pos, 716),
         (rst_pos, 714),
         (ov_pos, 715),
     ];

@@ -411,8 +411,8 @@ TESSERA_FN bool prep_scan_decay_rate(
         if (lane < cnt) {
             u64 rh = u64(sm.row_idx[lane]) * u64(heads) + u64(h);
             float raw_g = hh_ld1(decay, rh, bf_d);
-            if (!(raw_g <= 0.0f && raw_g >= -88.0f)) bad = true;
-            gv = fmaxf(fminf(raw_g, 0.0f), -88.0f);
+            if (!(raw_g <= 0.0f && isfinite(raw_g))) bad = true;
+            gv = fmaxf(fminf(raw_g, 0.0f), -104.0f);
         }
         double sc = double(gv);
 #pragma unroll
@@ -781,8 +781,14 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void
                         if (slots[cur] != seq) { cur++; continue; }
                         u32 po = positions[cur];
                         if (ld == 0u) { ld = 1u; act = (po == 0u) ? 2u : 1u; }
-                        else if (po == pv) { if (c > 0u) break; dr = cur; cur++; break; }
+                        else if (po == pv) {
+                            if (c > 0u && dr == 0xFFFFFFFFu) break;
+                            if (dr == 0xFFFFFFFFu) dr = cur;
+                            sm_rows[warp][c++] = cur++;
+                            continue;
+                        }
                         else if (po == 0u) { if (c > 0u) break; act = 2u; }
+                        if (dr != 0xFFFFFFFFu) break;
                         sm_rows[warp][c++] = cur++;
                         pv = po;
                     }
