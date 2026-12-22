@@ -168,15 +168,34 @@ static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort
     return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
 }
 
+// Bits 3..35 of `e * C`. `e8` is `e >> 3`.
+template <uint C>
+static inline uint2 tm_mul_mid(uint2 e, uint2 e8) {
+    static_assert((C & 7u) == 1u, "the low term is `e >> 3`");
+    return e * (C >> 3u) + e8;
+}
+
+// The two hashes of one window, packed low then high.
+static inline uint tm_q7x_pack(uint p, uint q) {
+    return as_type<uint>(ushort2(as_type<ushort2>(p).y, as_type<ushort2>(q).y));
+}
+
 // Two q7x quads: hash byte popcounts, minus 3.
 template <uint K4>
 static inline void tm_decode_q7x(uint hi, thread half4 &wa, thread half4 &wb) {
-    uint2 x = uint2(hi, hi << K4) & 0xFFFFF000u;
-    uint2 r = (mulhi(x, uint2(TM_PMUL1X_1)) & 0xFFFFu) | (mulhi(x, uint2(TM_PMUL1X_2)) << 16u);
-    uint2 s = (r & 0x09090909u) + ((r >> 1u) & 0x09090909u) + ((r >> 2u) & 0x09090909u);
-    uint2 c = (s + (s >> 3u)) & 0x07070707u;
-    wa = half4(as_type<uchar4>(c.x)) - half4(3.0h);
-    wb = half4(as_type<uchar4>(c.y)) - half4(3.0h);
+    uint2 e = uint2(hi >> 12u, extract_bits(hi, 12u - K4, 20u));
+    uint2 e8 = uint2(hi >> 15u, extract_bits(hi, 15u - K4, 17u));
+    uint2 p = tm_mul_mid<TM_PMUL1X_1>(e, e8), q = tm_mul_mid<TM_PMUL1X_2>(e, e8);
+    uint2 r = uint2(tm_q7x_pack(p.x, q.x), tm_q7x_pack(p.y, q.y));
+    // Adds align the bits. Shifts cost more.
+    uint2 r2 = r + r, r4 = r2 + r2;
+    uint2 s = (r & 0x48484848u) + (r2 & 0x48484848u) + (r4 & 0x48484848u);
+    uint2 c = s + (s >> 3u);
+    // Each half holds `128 + count`, the count at bit 3.
+    uint2 lo = (c & 0x00380038u) | 0x58005800u;
+    uint2 up = ((c >> 8u) & 0x00380038u) | 0x58005800u;
+    wa = half4(as_type<half2>(lo.x), as_type<half2>(up.x)).xzyw - 131.0h;
+    wb = half4(as_type<half2>(lo.y), as_type<half2>(up.y)).xzyw - 131.0h;
 }
 
 template <uint BOOK>
