@@ -257,7 +257,7 @@ static inline void tm_q7x_block(
     float2 h0[M], h1[M];
     #pragma unroll
     for (uint r = 0u; r < M; r++) { h0[r] = float2(0.0f); h1[r] = float2(0.0f); }
-    #pragma unroll(4)
+    #pragma unroll
     for (uint u = 0u; u < 8u; u++) {
         device const uint *tile = (device const uint *)gb + (u * 8u + simd) * words;
         uint w0 = tile[wm.i0], w1;
