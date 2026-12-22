@@ -717,17 +717,25 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     u32::try_from(counters).ok()?;
     let btab_len = counters.checked_mul(btab_words(grouped, bm))?;
 
-    let mut up_split = tune.up_split_k();
-    if up_split == 0
-        && sm_arch(&tree.chip) == Some(120)
+    let sm120_k3_nano_m1 = sm_arch(&tree.chip) == Some(120)
         && (m.x_rows, m.total_rows, m.down.count) == (1, 10, 512)
         && (m.up.k, m.up.n, m.uk2, m.ubook) == (768, 4096, 6, 3)
-        && (m.down.n, m.dk2, m.dbook) == (768, 6, 3)
-    {
+        && (m.down.n, m.dk2, m.dbook) == (768, 6, 3);
+    let mut up_split = tune.up_split_k();
+    if sm120_k3_nano_m1 && up_split == 0 {
         up_split = 1;
     }
     let dn_split = if !grouped && !dual_ob && (m.dk2, m.dbook) == (6, 3) {
-        1 << tune.dn_split_n_log2()
+        let mut dn_split_log2 = tune.dn_split_n_log2();
+        if sm120_k3_nano_m1
+            && tree
+                .knobs
+                .lookup_at("picked_trellis_relu2_decode", "dn_split_n_log2", &target)
+                .is_none()
+        {
+            dn_split_log2 = 3;
+        }
+        1 << dn_split_log2
     } else {
         1
     };

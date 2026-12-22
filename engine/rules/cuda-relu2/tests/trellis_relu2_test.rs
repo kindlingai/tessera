@@ -691,14 +691,6 @@ const K3_HALF: &str = "trellis_k3_pmul1x_f16";
 const SCALES: [&str; 4] = ["su", "sv", "su.down", "sv.down"];
 const MIXED: [&str; 4] = ["f16", "b128_f16", "f32", "f16"];
 const PACKED: [&str; 4] = ["b128_f16", "f16", "f16", "b128_f16"];
-
-fn packed_device(mut dev: Device, forms: [&str; 4]) -> Device {
-    for (name, form) in SCALES.into_iter().zip(forms) {
-        dev.pins = dev.pins.pin(name, named(form).unwrap());
-    }
-    dev
-}
-
 const SMALL_TILE: &[(&str, u64)] = &[
     ("bm", 32),
     ("prep_warps", 4),
@@ -710,6 +702,14 @@ const PF_RULE: &str = "picked_trellis_relu2_prefill";
 const PF_PREP: &str = "picked_trellis_r2_pf_prep";
 const PF_DN: &str = "picked_trellis_r2_pf_down";
 
+fn packed_dev(pl: &Platform, bf16: bool, forms: [&str; 4]) -> Device {
+    let mut d = r2d(pl, [K3_HALF; 2], bf16);
+    for (n, f) in SCALES.into_iter().zip(forms) {
+        d.pins = d.pins.pin(n, named(f).unwrap());
+    }
+    d
+}
+
 fn capped(h: u64, f: u64, experts: u64, top: u64) -> Graph {
     let mut c = R2Cfg::new(experts, top, h, f, true, true, false);
     c.softcap = 16.0;
@@ -718,127 +718,137 @@ fn capped(h: u64, f: u64, experts: u64, top: u64) -> Graph {
 
 #[test]
 fn k3_packed_scales() {
+    let sm75 = Platform::preset("cuda", "sm_75").unwrap();
     for (h, f) in [(768, 4096), (4096, 768)] {
         let g = capped(h, f, 512, 10);
-        for pl in [sm120(), gb10(), Platform::preset("cuda", "sm_75").unwrap()] {
-            let dev = packed_device(r2d(&pl, [K3_HALF; 2], true), PACKED);
+        for pl in [sm120(), gb10(), sm75.clone()] {
+            let dev = packed_dev(&pl, true, PACKED);
             for rows in [1, 2, 4, 8, 96, 512, 2048] {
                 let p = low(&g, rows, &dev);
-                let ns = names(&p);
-                assert!(!ns.contains(&"widen"), "{h}/{rows}: {ns:?}");
-                let check = |step, code: &str| {
-                    assert_eq!(def_val(&prefix_defs(&p, step), "R2_SCALES"), Some(code));
-                    assert!(entry_of(&p, step).starts_with(&format!("r2s{code}_")));
-                };
-                if rows <= 8 {
-                    check(UP, "22");
-                    check(DN, "2");
+                assert!(!names(&p).contains(&"widen"), "{h}/{rows}");
+                let pairs: &[(&str, &str)] = if rows <= 8 {
+                    &[(UP, "22"), (DN, "2")]
                 } else {
-                    check(PF_PREP, "2");
-                    check(PF_UP, "5");
-                    check(PF_DN, "2");
-                    assert!(!find_step(&p, PF_UP).kernel.needs().mxfp8_tile);
+                    &[(PF_PREP, "2"), (PF_UP, "5"), (PF_DN, "2")]
+                };
+                for &(s, code) in pairs {
+                    assert_eq!(def_val(&prefix_defs(&p, s), "R2_SCALES"), Some(code));
+                    assert!(entry_of(&p, s).starts_with(&format!("r2s{code}_")));
                 }
+                assert!(rows <= 8 || !find_step(&p, PF_UP).kernel.needs().mxfp8_tile);
             }
         }
     }
 }
 
 #[test]
-fn k3_scale_knobs() {
+fn k3_decode_split_defaults() {
     let g = capped(768, 4096, 512, 10);
-    let mut d = packed_device(r2d(&sm120(), [K3_HALF; 2], false), MIXED);
-    for (rule, name, max) in [
+    for (pl, rows, sp) in [(sm120(), 1, 8), (gb10(), 1, 1), (sm120(), 4, 1)] {
+        let p = low(&g, rows, &packed_dev(&pl, false, MIXED));
+        let tag = format!("{}/r={rows}", pl.arch);
+        assert_dec_picked(&p, Some(rows == 4), &tag);
+        assert!(sp != 8 || find_step(&p, UP).kernel.sizes()[3] == 1, "{tag}");
+        let dn = find_step(&p, DN);
+        assert_eq!(dn.kernel.needs().group_threads, 256 / sp, "{tag}");
+        assert_eq!(entry_of(&p, DN).ends_with("dn_split_k3"), sp > 1, "{tag}");
+    }
+}
+
+#[test]
+fn k3_scale_knobs() {
+    use tessera_lower::Shape;
+    let g = capped(768, 4096, 512, 10);
+    let mut d = packed_dev(&sm120(), false, MIXED);
+    for (r, n, max) in [
         (R2_DEC, "group_warps", 32),
         (R2_DEC, "k2_gen_min_blocks", 3),
         (PF_RULE, "group_warps", 32),
         (PF_RULE, "prep_warps", 8),
     ] {
-        let key = format!("{rule}:{name}");
-        assert!(d.knobs.set(&key, 0).is_err() && d.knobs.set(&key, max + 1).is_err());
+        let k = format!("{r}:{n}");
+        assert!(d.knobs.set(&k, 0).is_err() && d.knobs.set(&k, max + 1).is_err());
     }
     for log in 0..=3 {
         d.knobs = r2_knobs(R2_DEC, &[("dn_split_n_log2", log)]);
         let p = low(&g, 1, &d);
-        let dn = find_step(&p, DN);
+        let (dn, th) = (find_step(&p, DN), 256 >> log);
         assert_eq!(find_step(&p, UP).kernel.sizes()[3], 1);
-        let threads = 256 >> log;
-        let shape = tessera_lower::Shape::grid((6 << log, 10), threads);
-        assert_eq!(dn.launches()[0].shape, shape);
-        assert_eq!(dn.kernel.needs().group_threads, threads);
-        assert_eq!(dn.kernel.load(0).unwrap().group, threads);
+        assert_eq!(dn.launches()[0].shape, Shape::grid((6 << log, 10), th));
+        assert_eq!(dn.kernel.needs().group_threads, th);
+        assert_eq!(dn.kernel.load(0).unwrap().group, th);
         let lens: Vec<_> = dn.also.iter().map(|a| a.len).collect();
         assert_eq!(lens, if log == 0 { vec![] } else { vec![7680, 60] });
         assert_eq!(entry_of(&p, DN).ends_with("dn_split_k3"), log != 0);
     }
     d.knobs = r2_knobs(R2_DEC, &[("up_split_k", 2)]);
     assert_eq!(find_step(&low(&g, 1, &d), UP).kernel.sizes()[3], 2);
-    d.knobs = r2_knobs(
-        R2_DEC,
-        &[
-            ("group_warps", 17),
-            ("group_min_blocks", 8),
-            ("k2_gen_min_blocks", 2),
-            ("dn_split_n_log2", 2),
-        ],
-    );
+    let dk = [
+        ("group_warps", 17),
+        ("group_min_blocks", 8),
+        ("k2_gen_min_blocks", 2),
+        ("dn_split_n_log2", 2),
+    ];
+    d.knobs = r2_knobs(R2_DEC, &dk);
     let p = low(&g, 4, &d);
+    let dv =
+        |pl: &tessera_lower::Plan, s, k, w| assert_eq!(def_val(&prefix_defs(pl, s), k), Some(w));
     assert_eq!(entry_of(&p, GRP), "t544_r2_pf_group");
-    assert_eq!(def_val(&prefix_defs(&p, GRP), "R2_PF_GROUP_BLK"), Some("2"));
+    dv(&p, GRP, "R2_PF_GROUP_BLK", "2");
     assert!(entry_of(&p, DN).ends_with("dn1_k2_gen"));
-    assert_eq!(def_val(&prefix_defs(&p, UP), GEN_BLK), Some("2"));
-    assert_eq!(def_val(&prefix_defs(&p, UP), "R2_SCALES"), Some("9"));
+    dv(&p, UP, GEN_BLK, "2");
+    dv(&p, UP, "R2_SCALES", "9");
     d.knobs = r2_knobs(PF_RULE, &[("up_min_blocks", 3), ("dn_min_blocks", 3)]);
     let big = low(&g, 96, &d);
     d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
     let p = low(&g, 96, &d);
-    for (name, key) in [(PF_UP, "R2_PF_UP_BLK"), (PF_DN, "R2_PF_DN_BLK")] {
-        assert_eq!(def_val(&prefix_defs(&p, name), key), Some("3"));
-        assert_eq!(def_val(&prefix_defs(&big, name), key), Some("2"));
+    for (s, k) in [(PF_UP, "R2_PF_UP_BLK"), (PF_DN, "R2_PF_DN_BLK")] {
+        dv(&p, s, k, "3");
+        dv(&big, s, k, "2");
     }
-    for (s, threads, bytes) in [
+    for (s, th, bytes) in [
         (GRP, 32, 8200),
         (PF_PREP, 128, 8704),
         (PF_UP, 256, 28672),
         (PF_DN, 256, 28672),
     ] {
-        let step = find_step(&p, s);
-        let needs = step.kernel.needs();
-        assert_eq!((needs.group_threads, needs.group_bytes), (threads, bytes));
-        assert_eq!(step.kernel.load(0).unwrap().group, threads);
-        use tessera_lower::Shape::Grid;
-        assert!(matches!(step.launches()[0].shape, Grid { threads:t, .. } if t==threads));
+        let st = find_step(&p, s);
+        let nd = st.kernel.needs();
+        assert_eq!((nd.group_threads, nd.group_bytes), (th, bytes));
+        assert_eq!(st.kernel.load(0).unwrap().group, th);
+        assert!(matches!(st.launches()[0].shape, Shape::Grid { threads, .. } if threads == th));
     }
-    assert_eq!(entry_of(&p, PF_UP), "r2s2_r2_pf32_up_k2_f16");
-    assert!(!names(&p).contains(&"widen"));
+    assert!(entry_of(&p, PF_UP) == "r2s2_r2_pf32_up_k2_f16" && !names(&p).contains(&"widen"));
 }
 
 #[test]
 fn k3_exact_matmul_declines() {
     use tessera_graph::{Composite, NodeId, Region};
-    let dev = packed_device(r2d(&sm120(), [K3_HALF; 2], false), PACKED);
-    let mut g = capped(256, 256, 4, 2);
-    let mut recipe = dev.recipe();
-    recipe.scoped.push(tessera_lower::Scoped {
+    let dev = packed_dev(&sm120(), false, PACKED);
+    let (mut g, mut rec) = (capped(256, 256, 4, 2), dev.recipe());
+    let sc = tessera_lower::Scoped {
         at: "layer.0".into(),
         compute: Some(Compute::Exact),
         ..Default::default()
-    });
-    for (i, node) in g.nodes.iter().enumerate() {
-        if node.op != Op::Matmul {
+    };
+    rec.scoped.push(sc);
+    let exact = dev.with(&rec);
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.op != Op::Matmul {
             continue;
         }
         let id = NodeId(i as u32);
-        g.regions = vec![Region {
+        let r = Region {
             kind: Composite::Layer,
             start: id,
             end: NodeId(id.0 + 1),
-            inputs: node.args.clone(),
+            inputs: n.args.clone(),
             outputs: vec![id],
             named: None,
-        }];
+        };
+        g.regions = vec![r];
         for rows in [4, 96] {
-            let ns = names(&low(&g, rows, &dev.clone().with(&recipe)));
+            let ns = names(&low(&g, rows, &exact));
             assert!(!ns.contains(&UP) && !ns.contains(&PF_UP), "{ns:?}");
         }
     }
@@ -849,77 +859,69 @@ fn cuda_k3_packed_exact() {
     let Some((settings, plat)) = cuda_runner() else {
         return;
     };
-    let (e, h, f) = (4, 256, 384);
+    let (e, h, f, mut rng) = (4, 256, 384, Noise(179));
     let g = capped(h as u64, f as u64, e as u64, 2);
-    let mut rng = Noise(179);
     let up = pack_trellis(e, h, f, 6, &mut rng);
     let dn = pack_trellis(e, f, h, 6, &mut rng);
     let signs = Tensor::f32(vec![h], [1.0, -1.0].repeat(h / 2));
-    for layout in [PACKED, MIXED] {
-        let scales = layout
-            .into_iter()
-            .zip([h, f, f, h])
-            .map(|(name, w)| {
-                let form = named(name).unwrap();
-                let values: Vec<_> = (0..e * w).map(|_| 0.04 + rng.draw() * 0.01).collect();
-                let bytes = form.pack(&values);
-                (
-                    Tensor::f32(vec![e, w], form.unpack_all(&bytes)),
-                    Weight::Packed(form, bytes),
-                )
-            })
-            .collect::<Vec<_>>();
+    let k3f = named(K3_HALF).unwrap();
+    for lay in [PACKED, MIXED] {
+        let mut sc = Vec::new();
+        for (nm, w) in lay.into_iter().zip([h, f, f, h]) {
+            let fm = named(nm).unwrap();
+            let vals: Vec<_> = (0..e * w).map(|_| 0.04 + rng.draw() * 0.01).collect();
+            let bs = fm.pack(&vals);
+            let t = Tensor::f32(vec![e, w], fm.unpack_all(&bs));
+            sc.push((t, Weight::Packed(fm, bs)));
+        }
         for (rows, bf16) in [(1, false), (1, true), (4, true), (97, false), (131, true)] {
             let x = rng.scaled(&[rows, h], false, 0.5);
-            let iv = (0..2 * rows).map(|i| (i % e) as u32).collect();
+            let iv: Vec<_> = (0..2 * rows).map(|i| (i % e) as u32).collect();
             let ids = Tensor::u32(vec![rows, 2], iv);
-            let eval = |packed, split| {
+            let eval = |packed, sp| {
                 let mut d = r2d(&plat, [K3_HALF; 2], bf16);
                 if packed {
-                    d = packed_device(d, layout);
+                    d = packed_dev(&plat, bf16, lay);
                     d.knobs = r2_knobs(PF_RULE, SMALL_TILE);
                 }
                 if rows == 1 {
-                    d.knobs = r2_knobs(R2_DEC, &[("up_split_k", 1), ("dn_split_n_log2", split)]);
+                    d.knobs = r2_knobs(R2_DEC, &[("up_split_k", 1), ("dn_split_n_log2", sp)]);
                 }
                 let p = low(&g, rows as u64, &d);
-                assert!(split == 0 || entry_of(&p, DN).ends_with("dn_split_k3"));
-                assert!(
-                    names(&p).contains(&if rows < 8 { UP } else { PF_UP })
-                        && !names(&p).contains(&"widen")
-                );
+                assert!(sp == 0 || entry_of(&p, DN).ends_with("dn_split_k3"));
+                let hit = if rows < 8 { UP } else { PF_UP };
+                assert!(names(&p).contains(&hit) && !names(&p).contains(&"widen"));
                 let mut r = open(p, &settings).unwrap();
                 for i in [0, 7] {
                     r.load(i, signs.view()).unwrap();
                 }
                 for (i, b) in [(1, &up), (4, &dn)] {
-                    r.load_weight(i, &Weight::Packed(named(K3_HALF).unwrap(), b.clone()))
-                        .unwrap();
+                    r.load_weight(i, &Weight::Packed(k3f, b.clone())).unwrap();
                 }
-                for (i, (v, w)) in [2, 3, 5, 6].into_iter().zip(&scales) {
-                    if packed {
+                for (i, (v, w)) in [2, 3, 5, 6].into_iter().zip(&sc) {
+                    let res = if packed {
                         r.load_weight(i, w)
                     } else {
                         r.load(i, v.view())
-                    }
-                    .unwrap();
+                    };
+                    res.unwrap();
                 }
-                if split > 0 {
-                    r.run(&[x.view(), ids.view()]).unwrap();
+                let ins = [x.view(), ids.view()];
+                if sp > 0 {
+                    r.run(&ins).unwrap();
                 }
-                let out = r.run(&[x.view(), ids.view()]).unwrap();
-                out[0].floats().unwrap().to_vec()
+                r.run(&ins).unwrap()[0].floats().unwrap().to_vec()
             };
             let want = eval(false, 0);
-            assert_eq!(want.len(), rows * 2 * h);
-            assert!(l2(&want) > 0.0 && want.iter().all(|v| v.is_finite()));
-            for split in 0..=if rows == 1 { 3 } else { 0 } {
-                let got = eval(true, split);
-                let bits = |v: &f32| v.to_bits();
-                assert!(
-                    got.iter().map(bits).eq(want.iter().map(bits)),
-                    "{layout:?}/{rows}/{bf16}/{split}"
-                );
+            assert!(want.len() == rows * 2 * h && l2(&want) > 0.0);
+            assert!(want.iter().all(|v| v.is_finite()));
+            for sp in 0..=if rows == 1 { 3 } else { 0 } {
+                let got = eval(true, sp);
+                let ok = got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(ok, "{lay:?}/{rows}/{bf16}/{sp}");
             }
         }
     }
