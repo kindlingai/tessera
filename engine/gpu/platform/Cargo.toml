@@ -13,3 +13,6 @@ include_dir = "0.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tessera-platform-facts = { git = "https://github.com/kindlingai/tessera-platform-facts", tag = "v0.4.0" }
