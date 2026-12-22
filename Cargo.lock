@@ -3855,6 +3855,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ling32-moonshots"
+version = "0.1.0"
+dependencies = [
+ "tessera-models-moe",
+]
+
+[[package]]
 name = "tessera-load"
 version = "0.1.0"
 dependencies = [
