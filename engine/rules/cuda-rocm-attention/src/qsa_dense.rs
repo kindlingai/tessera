@@ -14,7 +14,7 @@ use tessera_lower::{
 const QSA_DENSE_WIDTH: usize = 256;
 const QSA_DENSE_QBLK: usize = 128;
 const QSA_DENSE_BK: usize = 32;
-const QSA_DENSE_THREADS: usize = 256;
+const QSA_DENSE_THREADS: usize = 8 * crate::LANES;
 const QSA_DENSE_SMEM: usize = 67_744;
 const QSA_DENSE_MX8_SMEM: usize = 34_976;
 

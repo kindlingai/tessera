@@ -4,7 +4,7 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Lanes, Needs, Shape, Source, Step, T, Term, Tree, sites,
+    Arg, Draft, Kernel, Lanes, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, sites,
 };
 
 const THREADS: usize = 256;

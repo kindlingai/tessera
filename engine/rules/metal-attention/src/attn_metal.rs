@@ -5,7 +5,8 @@ use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Load, Lanes, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
 tessera_lower::knob_table! {

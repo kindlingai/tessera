@@ -636,7 +636,10 @@ impl Display for Feature {
         match self.sm {
             Sm::From(n) => write!(f, "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= {n}")?,
             Sm::Only(n) => write!(f, "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == {n}")?,
-            Sm::Never => write!(f, "#if {gfx12}")?,
+            Sm::Never => {
+                assert!(self.gfx12, "{name} is on for no chip");
+                write!(f, "#if {gfx12}")?;
+            }
         }
         if self.gfx12 && !matches!(self.sm, Sm::Never) {
             write!(f, " || {gfx12}")?;

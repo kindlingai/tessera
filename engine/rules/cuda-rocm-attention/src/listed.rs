@@ -1,10 +1,10 @@
 //! Native ROCm listed GQA and grouped QSA prefill attention rules.
 
+use crate::LANES;
 use crate::{
     ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, qsa_unique_ids,
     sunk_args,
 };
-use crate::LANES;
 use tessera_device::{ROCM_LACKS, cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{

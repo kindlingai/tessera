@@ -6,8 +6,8 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Home, Kernel, Launch, Load, Lanes, Needs, Ops, Read, Shape, Step, T, Term,
-    Tree, load_key,
+    Arg, Draft, Extent, GUESS, Home, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Step, T,
+    Term, Tree, load_key,
 };
 
 const KEY_THREADS: usize = 128;

@@ -5,8 +5,8 @@ use tessera_device::{ROCM_LACKS, cuda_prefixed, f32_only, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Lanes, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, plan_target, sites,
+    Arg, Draft, GUESS, Keeping, Kernel, KernelRef, Lanes, Launch, Needs, Read, Shape, Source, Step,
+    T, Term, Tree, plan_target, sites,
 };
 
 const KERNEL: &str = include_str!("delta.cu");

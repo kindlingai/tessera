@@ -7,8 +7,8 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Mask, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, Draft, Kernel, Launch, Load, Lanes, Needs, Read, Source, Step, T, Tree, module::LANES,
-    sites,
+    Arg, Attn, Draft, Kernel, Lanes, Launch, Load, Needs, Read, Source, Step, T, Tree,
+    module::LANES, sites,
 };
 
 pub mod sunk;

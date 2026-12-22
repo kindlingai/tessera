@@ -1,13 +1,13 @@
 //! Metal shared-KV split-K multi-row decode attention with sinks.
 
 use crate::sunk_metal::{peel_rel, sunk_kept_params, sunk_kv_fmt};
-use tessera_attention::listed::sunk::{GUESS, sited};
 use tessera_attention::listed::Sizes;
+use tessera_attention::listed::sunk::{GUESS, sited};
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Lanes, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+    Arg, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
 };
 
 tessera_lower::knob_table! {

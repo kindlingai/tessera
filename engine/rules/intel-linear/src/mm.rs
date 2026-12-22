@@ -6,7 +6,8 @@ use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accept
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_f16, match_cuda_site, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Backend, Compute, Draft, Kernel, Launch, Load, Lanes, Needs, Read, Shape, Source, Step, T, Tree,
+    Arg, Backend, Compute, Draft, Kernel, Lanes, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");

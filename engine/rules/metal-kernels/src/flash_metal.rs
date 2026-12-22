@@ -4,7 +4,7 @@ use tessera_graph::{Op, Order, View};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Attn, Compute, Draft, Kernel, Launch, Load, Lanes, Needs, Shape, Step, T, Term, Tree,
+    Arg, Attn, Compute, Draft, Kernel, Lanes, Launch, Load, Needs, Shape, Step, T, Term, Tree,
     plan_target, sites,
 };
 

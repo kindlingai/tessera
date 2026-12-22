@@ -3,7 +3,8 @@
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::{MatmulBase, check_mm_base_with};
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Lanes, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    Arg, Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");

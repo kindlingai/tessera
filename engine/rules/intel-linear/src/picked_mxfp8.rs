@@ -7,8 +7,8 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Matmul;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Lanes, Needs, Ops, Read, Shape, Source, Step, T, Tree,
-    load_key,
+    Arg, Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Tree, load_key,
 };
 
 use crate::gemv::{GemvForm, Sched, SchedChoice, V2_SOURCE, scaled_choice, scaled_dims};

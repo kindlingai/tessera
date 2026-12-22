@@ -82,7 +82,7 @@ TESSERA_FN void listed_stage(
     constexpr u32 VECS = DC / 4u;
     constexpr u32 TOT = 16u * VECS;
     #pragma nounroll
-    for (u32 idx = ll; idx < TOT; idx += 32u) {
+    for (u32 idx = ll; idx < TOT; idx += TESSERA_LANES) {
         u32 kr = idx / VECS;
         u32 kc = (idx % VECS) * 4u;
         u64 row_id = w_rows[kr];

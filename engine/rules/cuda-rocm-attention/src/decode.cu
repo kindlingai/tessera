@@ -567,8 +567,8 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
             float v[DEC_WARPS][D];
         } f;
         struct {
-            u32 k[(KV_FMT == 2u && D == 128u) ? 16u : 1u][32u];
-            u32 v[(KV_FMT == 2u && D == 128u) ? 16u : 1u][32u];
+            u32 k[(KV_FMT == 2u && D == 128u) ? 16u : 1u][TESSERA_LANES];
+            u32 v[(KV_FMT == 2u && D == 128u) ? 16u : 1u][TESSERA_LANES];
         } p8;
     } sm;
     __shared__ u32 sm_slot[DEC_WARPS];

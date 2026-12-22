@@ -6,7 +6,7 @@
 
 using namespace tessera;
 
-#define QSA_DENSE_THREADS 256
+#define QSA_DENSE_THREADS (8 * TESSERA_LANES)
 #define QSA_DENSE_MIN_BLOCKS 1
 #ifndef QSA_DENSE_MX8
 #define QSA_DENSE_MX8 1
@@ -26,7 +26,7 @@ using namespace tessera;
 namespace {
 
 constexpr u32 QD_DIM = 256u, QD_QBLK = 128u, QD_BK = 32u, QD_MX8_BK = 64u;
-constexpr u32 QD_THREADS = 256u, QD_WARPS = 8u, QD_KS = QD_DIM >> 4u;
+constexpr u32 QD_WARPS = 8u, QD_THREADS = QD_WARPS * TESSERA_LANES, QD_KS = QD_DIM >> 4u;
 constexpr u32 QD_Q_SK = 12u, QD_Q_RK = QD_KS - QD_Q_SK;
 constexpr u32 QD_NT = QD_DIM >> 3u, QD_ROW_V4 = QD_DIM >> 3u;
 constexpr float QD_LOG2E = 1.4426950408889634f;

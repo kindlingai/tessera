@@ -1,9 +1,9 @@
 //! Fused Ergo residual gate kernel and lowering rule.
 
 use tessera_codegen::prelude::*;
-use tessera_lower::sites::match_pair;
 use tessera_graph::{DType, Stage};
 use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::sites::match_pair;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, ToArg, Tree, sites,
 };

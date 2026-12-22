@@ -407,7 +407,7 @@ pub enum Lanes {
     Any,
     /// Generated text, built for this count.
     Exactly(usize),
-    /// Hand-written text, which supports each count.
+    /// Hand-written text for each listed count.
     OneOf(&'static [usize]),
 }
 

@@ -5,8 +5,8 @@ use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::{Dense, Layout, RowMap};
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, Kernel, Launch, Load, Lanes, Needs, Read, Shape, Source, Step, T, Term,
-    Tree,
+    Arg, Backend, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Read, Shape, Source, Step, T,
+    Term, Tree,
 };
 
 const COMMON: &str = include_str!("common.kernel");
