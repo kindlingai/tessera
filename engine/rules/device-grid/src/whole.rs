@@ -14,7 +14,7 @@ use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelStats, cached_context, cached_source};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::{Collective, KernelRef, Source};
-use tessera_p2p_ce::sums::pool;
+use tessera_p2p_ce::sums::{pool, regions};
 use tessera_run::{Grid, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout, Marks, marks};
 
 /// Ranks may still load when the first launch starts.
