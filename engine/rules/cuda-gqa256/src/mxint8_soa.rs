@@ -1,9 +1,9 @@
 //! Zero-smem 128B-aligned Planar-SoA MXINT8 thin-decode (M = 1..4) CUDA rules.
 
+use tessera_cuda_linear::{LINEAR_UTIL, dec_mid_bf16, decode_launches};
 use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD, has_bias2,
 };
-use tessera_cuda_linear::{LINEAR_UTIL, dec_mid_bf16, decode_launches};
 use tessera_device::{Backend, MatmulSite, cuda_rule, io_defs, match_matmul, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};

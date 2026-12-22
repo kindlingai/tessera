@@ -1,8 +1,8 @@
 //! CUDA GQA-256, D=512 GQA, shared ReLU^2 and small matmul rules.
 
+mod bf16_n256;
 #[cfg(test)]
 mod bounds_test;
-mod bf16_n256;
 mod flash512;
 mod gqa512;
 mod mxfp8_gemv;

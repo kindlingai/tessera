@@ -352,12 +352,7 @@ fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
 }
 
 /// `(mid_bf16, act_bf16)` for the epilogue at `at`.
-pub fn dec_mid_bf16(
-    tree: &Tree,
-    at: T,
-    skip: [Option<T>; 3],
-    c: u32,
-) -> Option<(bool, bool)> {
+pub fn dec_mid_bf16(tree: &Tree, at: T, skip: [Option<T>; 3], c: u32) -> Option<(bool, bool)> {
     if c == EPI_SILU_MUL {
         let act = tree
             .node(at)
