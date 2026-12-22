@@ -560,7 +560,7 @@ fn mxfp8_decode_scale_finite() {
             &w_t4,
             &xr4,
             None,
-            ("mxfp8", &["narrow8_max_n=0"]),
+            ("mxfp8", &[]),
         );
         assert_eq!(got[0], a, "nar4_m4 cancel bf16={bf16}");
     }
