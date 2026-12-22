@@ -45,6 +45,9 @@ struct alignas(16) gqa256_share_prep_smem {
     u32 from[4];
     u32 to[4];
     u32 n_lslots;
+    u32 occ_lo;
+    u32 occ_hi;
+    u32 max_blk;
 };
 
 static_assert(sizeof(gqa256_share_prep_smem) <= 16528u, "prep smem exceeds budget");
@@ -117,6 +120,7 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
     u32 entries_off, u32 group_cap, gqa256_share_prep_smem& sm) {
     constexpr u32 BLKS_PER_WORD = (R <= 2u) ? 4u : 2u;
     constexpr u32 WIN_BLKS = GQA_PREP_WORDS * BLKS_PER_WORD;
+    constexpr u32 WIN_SHIFT = (R <= 2u) ? 14u : 13u;
     u32 group = blockIdx.x;
     u32 n_groups = (rows + R - 1u) / R;
     if (group >= n_groups) return;
@@ -159,12 +163,41 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
         }
         if (win_lo >= win_hi) continue;
 
+        bool multi_win = (win_hi - win_lo) > WIN_BLKS;
+        if (multi_win) {
+            if (ls > 0u) prim::block_sync();
+            if (tid == 0u) {
+                sm.occ_lo = 0u;
+                sm.occ_hi = 0u;
+                sm.max_blk = win_lo;
+            }
+        }
+        u32 win_hi_eff = win_hi;
         u32 slot_tag = ls << 30u;
-        for (u32 w0 = win_lo; w0 < win_hi; w0 += WIN_BLKS) {
-            u32 w_blks = (win_hi - w0 < WIN_BLKS) ? (win_hi - w0) : WIN_BLKS;
+        for (u32 w0 = win_lo; w0 < win_hi_eff; w0 += WIN_BLKS) {
+            bool first_win = (w0 == win_lo);
+            if (multi_win && !first_win) {
+                u32 win_idx = (w0 - win_lo) >> WIN_SHIFT;
+                if (win_idx < 32u && ((sm.occ_lo >> win_idx) & 1u) == 0u) continue;
+                if (win_idx >= 32u && win_idx < 64u && ((sm.occ_hi >> (win_idx - 32u)) & 1u) == 0u) continue;
+            }
+            u32 w_blks = (win_hi_eff - w0 < WIN_BLKS) ? (win_hi_eff - w0) : WIN_BLKS;
             u32 w_words = (w_blks + BLKS_PER_WORD - 1u) / BLKS_PER_WORD;
             for (u32 i = tid; i < w_words; i += GQA_SHARE_THREADS) sm.masks[i] = 0u;
             prim::block_sync();
+
+            u32 t_occ_lo = 0u, t_occ_hi = 0u, t_max_blk = win_lo;
+            auto record_occ = [&](u32 b) {
+                if (!multi_win || !first_win) return;
+                u32 end_b = b + 1u;
+                if (end_b > t_max_blk) t_max_blk = end_b;
+                u32 win_idx = (b - win_lo) >> WIN_SHIFT;
+                if (win_idx < 32u) {
+                    t_occ_lo |= (1u << win_idx);
+                } else if (win_idx < 64u) {
+                    t_occ_hi |= (1u << (win_idx - 32u));
+                }
+            };
 
 #pragma unroll
             for (u32 ri = 0u; ri < R; ri++) {
@@ -185,6 +218,7 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
                     u32 b0 = c0 >> 2u;
                     if (ok0 && ok1 && ok2 && ok3 &&
                         (c1 >> 2u) == b0 && (c2 >> 2u) == b0 && (c3 >> 2u) == b0) {
+                        record_occ(b0);
                         if (b0 >= w0 && b0 < w0 + w_blks) {
                             u32 sub = (1u << (c0 & 3u)) | (1u << (c1 & 3u)) |
                                       (1u << (c2 & 3u)) | (1u << (c3 & 3u));
@@ -194,6 +228,7 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
                         auto emit1 = [&](u32 c, bool ok) {
                             if (!ok) return;
                             u32 b = c >> 2u;
+                            record_occ(b);
                             if (b >= w0 && b < w0 + w_blks) {
                                 share_or_mask<R>(sm.masks, b - w0, 1u << (r_shift | (c & 3u)));
                             }
@@ -208,13 +243,32 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
                     u32 c = __ldg(rp + p_vec + tid);
                     if (c >= fr && c < t_end) {
                         u32 b = c >> 2u;
+                        record_occ(b);
                         if (b >= w0 && b < w0 + w_blks) {
                             share_or_mask<R>(sm.masks, b - w0, 1u << (r_shift | (c & 3u)));
                         }
                     }
                 }
             }
+            if (multi_win && first_win) {
+                for (u32 off = 16u; off > 0u; off >>= 1u) {
+                    t_occ_lo |= __shfl_down_sync(0xFFFFFFFFu, t_occ_lo, off);
+                    t_occ_hi |= __shfl_down_sync(0xFFFFFFFFu, t_occ_hi, off);
+                    u32 other_max = __shfl_down_sync(0xFFFFFFFFu, t_max_blk, off);
+                    if (other_max > t_max_blk) t_max_blk = other_max;
+                }
+                if (lane == 0u) {
+                    if (t_occ_lo != 0u) atomicOr(&sm.occ_lo, t_occ_lo);
+                    if (t_occ_hi != 0u) atomicOr(&sm.occ_hi, t_occ_hi);
+                    if (t_max_blk > win_lo) atomicMax(&sm.max_blk, t_max_blk);
+                }
+            }
             prim::block_sync();
+
+            if (multi_win && first_win) {
+                if (sm.max_blk < win_hi_eff) win_hi_eff = sm.max_blk;
+                if ((sm.occ_lo & 1u) == 0u) continue;
+            }
 
             u32 buf_idx = 0u;
             for (u32 b = 0u; b < w_blks; b += GQA_SHARE_THREADS) {
@@ -595,6 +649,7 @@ static __device__ __forceinline__ void gqa256_fp8_share_body(
                 sm.q1[wl][1][lane] = make_uint4(qf1[1][0], qf1[1][1], qf1[1][2], qf1[1][3]);
             }
         }
+        // Keep qf1 and qf0 disjoint to avoid spills.
         asm volatile("" ::: "memory");
         gqa_share_load_q_pair(q, sm.r_base, rows, heads, sm.h0, sm.nh, sc_h, wg, wl, g, t, sm.q_scale[0], qf0);
     }
@@ -628,6 +683,7 @@ static __device__ __forceinline__ void gqa256_fp8_share_body(
             gqa_share_qk_tile(sm.k_u8, qf0, sm.sv.s, wg, wl, lane, g, t);
         } else {
             gqa_share_qk_tile(sm.k_u8, qf0, sm.sv.s[0], wg, wl, lane, g, t);
+            // Serialize R=4 QK halves to keep registers disjoint.
             asm volatile("" ::: "memory");
             gqa_share_qk_tile_with<false>(
                 sm.k_u8,
@@ -668,12 +724,14 @@ static __device__ __forceinline__ void gqa256_fp8_share_body(
             gqa_share_reduce_softmax(
                 sm.sv.s[0], sm.q_scale[0], sm.row_mask[sc][0], sm.row_mask[sc][1],
                 tk, l16, sm.p8[0], sm.m, sm.l, sm.corr);
+            // Serialize R=4 softmax halves to avoid register spills.
             asm volatile("" ::: "memory");
             gqa_share_reduce_softmax(
                 sm.sv.s[1], sm.q_scale[1], sm.row_mask[sc][2], sm.row_mask[sc][3],
                 tk, l16, sm.p8[1], sm.m + 16u, sm.l + 16u, sm.corr + 16u);
         }
         __syncwarp();
+        // Keep sm.sv.v_u8 writes after sm.sv.s union reads.
         asm volatile("" ::: "memory");
         gqa_share_stage_v(sm.sv.v_u8, vr, tk, l16);
         prim::block_sync();

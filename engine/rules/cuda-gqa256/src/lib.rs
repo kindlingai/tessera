@@ -13,6 +13,7 @@ use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
+use tessera_lower::sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step,
     T, Term, Tree,
@@ -53,7 +54,8 @@ tessera_lower::knob_table! {
     reduce_min_blocks, knob 1..=8, unset;
     fp8_mma = 0, knob 0..=1;
     bf16_kv_l1 = 0, knob 0..=1;
-    share_rows = 1, knob 1..=4;
+    // Shared-KV mode: 0=off, 1=2 rows, 2=4 rows.
+    share_mode = 0, knob 0..=2;
     split_wave = 192, chip "sm_121";
     split_cap = 16, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -126,7 +128,11 @@ impl GqaKnobs {
                 fp8_mma: t.fp8_mma() != 0,
                 fp8_predecode: false,
                 bf16_kv_l1: t.bf16_kv_l1() != 0,
-                share_rows: t.share_rows(),
+                share_rows: match t.share_mode() {
+                    1 => 2,
+                    2 => 4,
+                    _ => 1,
+                },
             }
         }
     }
@@ -590,6 +596,8 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         && kv_form.name() == "fp8"
         && !a.sinks
         && splits == 1
+        && a.ragged
+        && qsa_unique_ids(tree, ids, span.slots, span.positions)
         && matches!(tune.share_rows, 2 | 4)
         && let Some(drafts) = share::plan_share(share::SharePlan {
             q,

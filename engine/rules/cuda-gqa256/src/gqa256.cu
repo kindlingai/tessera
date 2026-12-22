@@ -1,6 +1,5 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
-#include "mla_common.cuh"
 #include "gqa256_fp8.cuh"
 
 #if defined(TESSERA_CUDA)
