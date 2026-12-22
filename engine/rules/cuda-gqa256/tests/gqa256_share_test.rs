@@ -18,12 +18,7 @@ use tessera_rule_cases::testing::reverse_pages;
 use tessera_run::{Backed, HostPool, open};
 use tessera_testkit::{Noise, fill, x_pair_of};
 
-fn share_dev(
-    settings: &Settings,
-    pins: Pins,
-    share_rows: usize,
-    max_keys: Option<usize>,
-) -> Device {
+fn share_dev(settings: &Settings, pins: Pins, share_rows: usize) -> Device {
     let mut dev = Device::guess(settings)
         .pinned(pins)
         .with_compute(Compute::Bf16);
@@ -31,11 +26,6 @@ fn share_dev(
     dev.knobs
         .parse(&format!("fast_gqa256_attend:share_rows={share_rows}"))
         .unwrap();
-    if let Some(mk) = max_keys {
-        dev.knobs
-            .parse(&format!("fast_gqa256_attend:share_max_keys={mk}"))
-            .unwrap();
-    }
     dev
 }
 
@@ -99,17 +89,41 @@ fn gqa256_share_lowering_gates() {
                 .mxfp8_tile
         );
 
-        // Above share_max_keys falls back to today's path.
-        let mut dev_cap = dev_sr.clone();
-        dev_cap
-            .knobs
-            .parse("fast_gqa256_attend:share_max_keys=64")
-            .unwrap();
-        let p_cap = lower(&g, 0, &sizes, &dev_cap).unwrap();
-        assert_eq!(
-            find_entry(&p_cap, "fast_gqa256_attend").0,
-            "bf16xy_tessera_gqa256_attend_fp8"
-        );
+        // 1M and u32::MAX contexts lower on the shared path.
+        for ctx in [1_048_576u64, u32::MAX as u64] {
+            let mut g_big = ragged_gqa256_graph(1, ctx, 16, 16, 2, 64, false);
+            (g_big.entries[0].inputs[0].ty.dtype, g_big.nodes[0].ty.dtype) =
+                (DType::Bf16, DType::Bf16);
+            let p_big =
+                lower(&g_big, 0, &[(Seqs, 1), (Context, ctx), (Rows, 16)], &dev_sr).unwrap();
+            assert_eq!(
+                find_entry(&p_big, "fast_gqa256_share_prep").0,
+                format!("tessera_gqa256_share{r}_prep")
+            );
+            assert_eq!(
+                find_entry(&p_big, "fast_gqa256_attend").0,
+                format!("bf16xy_tessera_gqa256_attend_fp8_share{r}")
+            );
+        }
+
+        // Context past u32::MAX hits the u32 launch bound.
+        let over = u32::MAX as u64 + 1;
+        let mut g_over = ragged_gqa256_graph(1, over, 16, 16, 2, 64, false);
+        (
+            g_over.entries[0].inputs[0].ty.dtype,
+            g_over.nodes[0].ty.dtype,
+        ) = (DType::Bf16, DType::Bf16);
+        let p_over = lower(
+            &g_over,
+            0,
+            &[(Seqs, 1), (Context, over), (Rows, 16)],
+            &dev_sr,
+        )
+        .unwrap();
+        assert!(!p_over.steps.iter().any(|s| matches!(
+            s.kernel.name(),
+            "fast_gqa256_attend" | "fast_gqa256_share_prep"
+        )));
 
         // splits > 1 stays on today's path.
         let mut dev_sp = dev_sr.clone();
@@ -311,7 +325,7 @@ fn gqa256_share_cases() {
         for sr in [2usize, 4] {
             for (label, layout) in [("dense", kept::DENSE), ("paged16", &kept::PAGED16)] {
                 let pins = Pins::default().kept(FP8_FORM).outputs(BF16_FORM);
-                let mut dev = share_dev(&settings, pins, sr, None);
+                let mut dev = share_dev(&settings, pins, sr);
                 dev.kept = layout;
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
                 assert_eq!(
@@ -391,7 +405,7 @@ fn gqa256_share_variants() {
                 let mut g = g_ref.clone();
                 (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
                 let pins = Pins::default().kept(FP8_FORM).outputs(y_form);
-                let mut dev = share_dev(&settings, pins, sr, None);
+                let mut dev = share_dev(&settings, pins, sr);
                 if prefix == "bf16xy_" {
                     dev.kept = kept::RING;
                 }
@@ -415,7 +429,7 @@ fn gqa256_share_variants() {
             // Mixed TIER_HOST page 0 and VRAM page 1.
             let g_host = ragged_gqa256_graph(1, 32, 4, 16, 2, 32, false);
             let h_sizes = [(Seqs, 1), (Context, 32), (Rows, 4)];
-            let mut dev = share_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), sr, None);
+            let mut dev = share_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), sr);
             dev.kept = &kept::PAGED16;
             let plan = lower(&g_host, 0, &h_sizes, &dev).unwrap();
             let mut runner = open(plan.clone(), &settings).unwrap();

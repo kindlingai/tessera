@@ -151,7 +151,7 @@ static __device__ __forceinline__ void gqa256_share_prep_body(
         for (u32 ri = 0u; ri < R; ri++) {
             if (sm.lslot[ri] == ls && sm.from[ri] < sm.to[ri]) {
                 u32 blo = sm.from[ri] >> 2u;
-                u32 bhi = (sm.to[ri] + 3u) >> 2u;
+                u32 bhi = ((sm.to[ri] - 1u) >> 2u) + 1u;
                 if (blo < win_lo) win_lo = blo;
                 if (bhi > win_hi) win_hi = bhi;
             }

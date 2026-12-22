@@ -54,7 +54,6 @@ tessera_lower::knob_table! {
     fp8_mma = 0, knob 0..=1;
     bf16_kv_l1 = 0, knob 0..=1;
     share_rows = 1, knob 1..=4;
-    share_max_keys = 262144, knob 0..=(u32::MAX as u64);
     split_wave = 192, chip "sm_121";
     split_cap = 16, chip "sm_121";
     split_min_keys = 128, chip "sm_121";
@@ -88,7 +87,6 @@ struct GqaKnobs {
     fp8_predecode: bool,
     bf16_kv_l1: bool,
     share_rows: usize,
-    share_max_keys: usize,
 }
 
 impl GqaKnobs {
@@ -111,7 +109,6 @@ impl GqaKnobs {
                 fp8_predecode: t.fp8_predecode() != 0,
                 bf16_kv_l1: false,
                 share_rows: 1,
-                share_max_keys: 0,
             }
         } else {
             let t = Bf16Tune::at(&tree.knobs, target);
@@ -130,7 +127,6 @@ impl GqaKnobs {
                 fp8_predecode: false,
                 bf16_kv_l1: t.bf16_kv_l1() != 0,
                 share_rows: t.share_rows(),
-                share_max_keys: t.share_max_keys(),
             }
         }
     }
@@ -595,7 +591,6 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         && !a.sinks
         && splits == 1
         && matches!(tune.share_rows, 2 | 4)
-        && span.keys.most() <= tune.share_max_keys
         && let Some(drafts) = share::plan_share(share::SharePlan {
             q,
             k,
