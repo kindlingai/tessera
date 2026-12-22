@@ -3,8 +3,9 @@
 use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
 use tessera_models::{dflash, gemma4, glm53f, hy4, inkling2, kimi_k31, mistral5, qwen4_exp};
 use tessera_parity::{
-    assert_bit_exact, check_bf16_mxfp8, check_dflash_lower, check_dfly_lower, check_kda_multi,
-    check_mistral5_lower, check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
+    assert_bit_exact, check_bf16_mxfp8, check_dflash_entry1, check_dflash_lower, check_dflash_tp2,
+    check_dfly_lower, check_entry1_parity, check_kda_multi, check_mistral5_lower,
+    check_rocm_narrow, check_rocm_pairs, check_trellis_geglu,
 };
 use tessera_trace::{Linear, Norm, Rotated};
 
@@ -258,4 +259,121 @@ fn hoist_bit_exact() {
             0x2590_5615_958e_4a72,
         ),
     ]);
+}
+
+#[test]
+fn dflash_entry1_scatter() {
+    use tessera_graph::{DType, Parts};
+
+    let spec = dflash::TargetSpec {
+        hidden: 512,
+        vocab: 1024,
+        layers: 4,
+        tied: false,
+    };
+    let mk_cfg = |causal: bool, swa: Option<u64>, head_dim: u64, no_rope: Vec<u64>| {
+        let mut c = dflash::Config::toy(&spec, 4, 0, 4, 64);
+        (c.stack.layers, c.stack.heads, c.stack.head_dim) = (2, 512 / head_dim, head_dim);
+        (c.kv_heads, c.stack.ffn, c.causal) = (2, 1024, causal);
+        (c.sliding_window, c.no_rope_layers) = (swa, no_rope);
+        c
+    };
+    let sz1 = [(Seqs, 2), (Rows, 4), (Context, 64), (Picks, 1)];
+    let sz2 = [(Seqs, 2), (Rows, 4), (Context, 64), (Picks, 2)];
+
+    let causal = dflash::stepper::<Norm>(&mk_cfg(true, None, 128, vec![]));
+    check_dflash_entry1(&causal, &sz1, 2, 0, true);
+    check_dflash_entry1(&causal, &sz2, 2, 0, false);
+    check_dflash_entry1(
+        &dflash::stepper_host_embed::<Norm>(&mk_cfg(true, None, 128, vec![])),
+        &sz1,
+        2,
+        0,
+        false,
+    );
+    check_dflash_entry1(
+        &dflash::stepper::<Norm>(&mk_cfg(true, None, 64, vec![])),
+        &sz1,
+        2,
+        0,
+        false,
+    );
+    let swa = dflash::stepper::<Norm>(&mk_cfg(false, Some(16), 128, vec![]));
+    check_dflash_entry1(&swa, &sz1, 2, 0, false);
+    check_dflash_entry1(&swa, &sz2, 2, 0, false);
+    check_dflash_entry1(
+        &dflash::stepper::<Norm>(&mk_cfg(true, None, 128, vec![1])),
+        &sz1,
+        1,
+        1,
+        false,
+    );
+    let tp2 = tessera_models::dflash_shard::shard(&causal, &Parts::even(2), &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(DType::Bf16);
+    check_dflash_tp2(&tp2, &sz1, 2);
+
+    let small_spec = dflash::TargetSpec {
+        hidden: 16,
+        vocab: 32,
+        layers: 2,
+        tied: false,
+    };
+    let mk_small = |causal: bool, swa: Option<u64>, no_rope: Vec<u64>, slots: u64| {
+        let mut c = dflash::Config::toy(&small_spec, 4, 31, slots, 32);
+        (c.stack.layers, c.causal, c.sliding_window, c.no_rope_layers) = (2, causal, swa, no_rope);
+        c
+    };
+    let cases = [
+        (
+            mk_small(true, None, vec![], 1),
+            1usize,
+            false,
+            (0xb3d6_c457_1bb0_8939, 0x5b0e_bb45_72a8_771c),
+        ),
+        (
+            mk_small(true, None, vec![], 2),
+            2,
+            false,
+            (0x34e7_90e6_cfff_fd8d, 0x1b6e_b591_55a0_7a23),
+        ),
+        (
+            mk_small(false, Some(8), vec![], 1),
+            1,
+            false,
+            (0xa0f5_e5cc_c7f9_c2e4, 0x6f64_f93f_2eb1_5831),
+        ),
+        (
+            mk_small(true, None, vec![1], 1),
+            1,
+            false,
+            (0xd7d2_efcf_f834_a912, 0xfd73_e274_0874_ff93),
+        ),
+        (
+            mk_small(true, None, vec![], 1),
+            1,
+            true,
+            (0x47f4_f7ff_0913_8d4f, 0x7c45_db9c_d2ee_055d),
+        ),
+    ];
+    for (c, picks, host_embed, want) in cases {
+        let g = if host_embed {
+            dflash::stepper_host_embed::<Norm>(&c)
+        } else {
+            dflash::stepper::<Norm>(&c)
+        };
+        let noncausal = !c.causal && c.sliding_window.is_some();
+        check_entry1_parity(
+            &g,
+            (
+                c.block_size as usize,
+                c.tap_width() as usize,
+                picks,
+                noncausal,
+                host_embed,
+            ),
+            want,
+        );
+    }
 }
