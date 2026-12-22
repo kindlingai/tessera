@@ -8,6 +8,7 @@ use tessera_codec_inkling2 as _;
 use tessera_codec_nemotron_parse as _;
 use tessera_codec_nemotron_transcribe as _;
 use tessera_codec_qwen3_asr as _;
+use tessera_codec_qwen35 as _;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
@@ -60,14 +61,14 @@ pub use tessera_speculate::{
 
 // The front end reaches the engine crates only through these.
 pub use tessera_codec as codec;
-pub use tessera_codec_qwen35 as qwen35_codec;
-pub use tessera_device_grid::{arx, p2p, sums, whole};
+pub use tessera_device_grid::{arx, p2p, whole};
 pub use tessera_engine_comm as comm;
 #[doc(hidden)]
 pub use tessera_engine_settings as settings;
 pub use tessera_engine_settings::{
     Ask, Asks, Attic, Backend, Memory, ModelLoader, Reads, metrics, note, progress,
 };
+pub use tessera_p2p_ce::sums;
 
 /// Declares a registry: `metric_registry!(NAME = "name")`.
 #[macro_export]
@@ -193,7 +194,7 @@ pub struct Engine {
     ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
-    disk: Option<tessera_kv::DiskKv>,
+    kv_store: Option<tessera_kv::KvStore>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
@@ -429,7 +430,7 @@ impl Engine {
             ple: None,
             ple_guard: None,
             slot_visual: vec![None; slots],
-            disk: None,
+            kv_store: None,
             pending_copies: Vec::new(),
             pending_state_ops: Some(Vec::new()),
             stateful,
@@ -520,6 +521,42 @@ impl Engine {
     /// The resolved KV cache storage form name.
     pub fn kept(&self) -> &'static str {
         self.device.pins.kept.name()
+    }
+
+    /// Whether `full` logits are exact F32.
+    pub(crate) fn f32_logits(&self) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        f32(p.site_form(Site::Logits).unwrap_or(p.outputs))
+            && p.spots
+                .iter()
+                .all(|s| s.sites.get(&Site::Logits).is_none_or(|&f| f32(f)))
+            && self.graph.entries[self.full]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
+    }
+
+    /// Whether `full` emits non-F32 logits.
+    pub(crate) fn narrow_logits(&self) -> bool {
+        self.vocab.is_some() && !self.f32_logits()
+    }
+
+    /// Whether `sparse_entry` matches `full` F32 head precision.
+    pub(crate) fn f32_sparse(&self, sparse_entry: usize) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        self.f32_logits()
+            && f32(p.site_form(Site::Matmul).unwrap_or(p.activations))
+            && p.spots.iter().all(|s| {
+                s.activations.is_none_or(f32) && s.sites.get(&Site::Matmul).is_none_or(|&f| f32(f))
+            })
+            && self.graph.entries[sparse_entry]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
     }
 
     /// How often the plan in place launches each kernel.
@@ -817,6 +854,7 @@ impl Engine {
             plan.outputs.iter().map(|o| o.slot).collect::<Vec<_>>(),
             (plan.table, plan.index_table),
         );
+        let prev_plan_id = self.runner.plan().id;
         let prep = (|| -> Result<_, Error> {
             self.runner.replan_shared(plan)?;
             let planned = Instant::now();
@@ -830,11 +868,25 @@ impl Engine {
             }
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let ple_dt =
-                self.feed_with_ple(&s.ple_feeds, rows, filled, ple_own, inv, &mut s.feeds)?;
+            let ple_dt = self.feed_with_ple(
+                &s.ple_feeds,
+                &s.bias_feeds,
+                prev_plan_id,
+                rows,
+                filled,
+                ple_own,
+                inv,
+                &mut s.feeds,
+            )?;
             Ok((planned, ple_dt, Instant::now()))
         })();
-        let (planned, ple_dt, fed) = self.agree_prep(prep)?;
+        let (planned, ple_dt, fed) = match self.agree_prep(prep) {
+            Ok(v) => v,
+            Err(e) => {
+                self.invalidate_bias_upload();
+                return Err(e);
+            }
+        };
         self.start_ple_hint(s.entry, &s.ple_feeds, wants, peek);
         let ran = match on_taps {
             Some((idx, cb)) => {
@@ -844,7 +896,13 @@ impl Engine {
             None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)
                 .map_err(Error::from),
         };
-        let out = self.agree_prep(ran)?;
+        let out = match self.agree_prep(ran) {
+            Ok(v) => v,
+            Err(e) => {
+                self.invalidate_bias_upload();
+                return Err(e);
+            }
+        };
         let ran = Instant::now();
         for (name, dt) in [
             ("engine: plan", planned - start),

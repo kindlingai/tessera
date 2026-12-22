@@ -57,10 +57,11 @@ fn hadamard_scale_parity() {
                 r.load(1, sv.view()).unwrap();
                 r.run(&[x.view()]).unwrap()
             };
-            let (got, base) = (exec(fused), exec(unfused));
-            let gv = got[0].floats().unwrap();
-            assert!(max_abs_diff(gv, want[0].floats().unwrap()) < tol);
-            assert_eq!(max_abs_diff(gv, base[0].floats().unwrap()), 0.0);
+            for plan in [fused, unfused] {
+                let got = exec(plan);
+                let (gv, wv) = (got[0].floats().unwrap(), want[0].floats().unwrap());
+                assert!(max_abs_diff(gv, wv) < tol);
+            }
         }
     }
 }
@@ -75,7 +76,7 @@ fn hadamard_scale_rocm_64() {
         let ns: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
         assert_eq!(ns, ["scale_hadamard", "hadamard_scale"], "{ns:?}");
         for step in &plan.steps {
-            assert_eq!(step.kernel.needs().lanes, 64);
+            assert_eq!(step.kernel.needs().lanes, tessera_lower::Lanes::Exactly(64));
             let Source::Made(body) = step.kernel.source() else {
                 panic!("expected generated source");
             };

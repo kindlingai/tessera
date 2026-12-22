@@ -266,7 +266,9 @@ impl Sampler {
         edits: &[Edit],
     ) -> Weights {
         edit(logits, edits);
-        if let Some(Allowed::One(id)) = allowed {
+        if let Some(Allowed::One(id)) = allowed
+            && logits.get(*id as usize).is_some_and(|v| v.is_finite())
+        {
             return Weights::one(*id);
         }
         if temp <= 0.0 {
@@ -366,12 +368,8 @@ impl Sampler {
 
     /// The uniform `ahead` draws after the next, without drawing.
     pub fn unit_at(&self, ahead: usize) -> f32 {
-        let mut z = self
-            .state
-            .wrapping_add(GOLDEN.wrapping_mul(ahead as u64 + 1));
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
+        let mut state = self.state.wrapping_add(GOLDEN.wrapping_mul(ahead as u64));
+        let z = splitmix64(&mut state);
         ((z >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
     }
 
@@ -403,6 +401,15 @@ pub fn host_draws(logits: &mut [f32], vocab: usize, params: &[SampleRow]) -> Vec
 
 /// The step of the uniform stream's state.
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Steps a SplitMix64 `state` and returns the next word.
+pub fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(GOLDEN);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 
 /// The fixed-point weight at `unit` of `total`, rounded down.
 fn goal(unit: f32, total: u64) -> u64 {
@@ -661,7 +668,7 @@ fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32
             }
         }
         Some(Allowed::Bits(bits)) => {
-            for (w, &word) in bits.iter().enumerate() {
+            for (w, &word) in bits.iter().take(logits.len().div_ceil(32)).enumerate() {
                 let mut left = word;
                 while left != 0 {
                     let b = left.trailing_zeros() as usize;
@@ -672,6 +679,12 @@ fn each_allowed(logits: &[f32], allowed: Option<&Allowed>, mut f: impl FnMut(u32
                         f(idx as u32, v);
                     }
                     left &= left - 1;
+                }
+            }
+            let tail = bits.len().saturating_mul(32);
+            for (i, &v) in logits.get(tail..).into_iter().flatten().enumerate() {
+                if v.is_finite() {
+                    f((tail + i) as u32, v);
                 }
             }
         }

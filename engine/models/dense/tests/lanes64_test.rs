@@ -9,7 +9,7 @@ use tessera_lower::{
     ByBackend, Device, Draft, Kernel, Launch, Limits, Needs, Platform, Rule, Settings, Source,
     Step, T, Tree, lower,
 };
-use tessera_models_core::preset;
+use tessera_models_core::shared::preset;
 // Links the presets this test names.
 use tessera_models_dense as _;
 use tessera_models_encoders as _;
@@ -236,7 +236,7 @@ fn wide_run(name: &str) -> Vec<&'static str> {
                 }
             }
             for step in &plan.steps {
-                if step.kernel.needs().lanes == 64 {
+                if step.kernel.needs().lanes == tessera_lower::Lanes::Exactly(64) {
                     ran.insert(step.kernel.name());
                 }
             }

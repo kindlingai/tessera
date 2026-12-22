@@ -47,6 +47,8 @@ pub struct Base {
     pub live: u64,
     /// Bytes of the device stage for state snapshots.
     pub stage: u64,
+    /// Resident host-pool bytes counted on unified memory.
+    pub host_pool: u64,
     /// Whether weights past the budget may page from the host.
     pub streams: bool,
     /// Cold experts copy to VRAM ahead of their reader.
@@ -302,6 +304,10 @@ pub trait Run {
     fn kept_page_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> {
         Held::kept_page_meta(self.plan(), page)
     }
+    /// Recurrent kept-slot metadata when all kept slots are copyable.
+    fn kept_state_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> {
+        Held::kept_state_meta(self.plan(), page)
+    }
     /// Downloads `p` physical KV pages packed into `dst`.
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
@@ -495,6 +501,46 @@ pub trait Run {
         let snaps = &mut self.base_mut().host_snaps;
         snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
+    /// Copies `slot`'s recurrent state (`snap` or live GPU) into `dst`.
+    fn download_state(
+        &mut self,
+        slot: u32,
+        snap: Option<u32>,
+        dst: &mut [u8],
+    ) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = recurrent_slices(self.plan(), slot);
+        if total == 0 || dst.len() != total {
+            return Ok(false);
+        }
+        if let Some(id) = snap {
+            let Some(buf) = self.base().snap(slot, id).filter(|b| b.len() == total) else {
+                return Ok(false);
+            };
+            dst.copy_from_slice(buf);
+            return Ok(true);
+        }
+        let mut at = 0;
+        for (s, off, len) in slices {
+            self.held().download(s, off, &mut dst[at..at + len])?;
+            at += len;
+        }
+        Ok(true)
+    }
+    /// Uploads recurrent state `src` into `slot`'s kept buffers.
+    fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (slices, total) = recurrent_slices(self.plan(), slot);
+        if total == 0 || src.len() != total {
+            return Ok(false);
+        }
+        let mut at = 0;
+        for (s, off, len) in slices {
+            self.held_mut().upload_at(s, off, &src[at..at + len])?;
+            at += len;
+        }
+        Ok(true)
+    }
     /// Copies transient `(buffer, offset, bytes)` spans into a stash.
     fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         Ok(None)
@@ -515,6 +561,17 @@ pub trait Run {
     /// Trims caches across ranks when unified memory is tight.
     fn check_memory_pressure(&mut self, _p: usize, _s: usize) -> Result<CacheTrim, Error> {
         Ok(CacheTrim::None)
+    }
+    /// Charges host-pool bytes against the budget on unified memory.
+    fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
+        let p = self.platform();
+        let charge = if p.integrated || p.backend == "host" {
+            bytes
+        } else {
+            0
+        };
+        let attic = self.attic_bytes();
+        self.base_mut().set_host_pool_net(charge, attic)
     }
     /// Takes up another plan. Weights and kept rows stay loaded.
     fn replan(&mut self, plan: &Plan) -> Result<(), Error>;

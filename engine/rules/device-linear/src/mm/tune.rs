@@ -1,8 +1,8 @@
 use super::MmKind;
 use crate::epi::SplitK;
 use tessera_linear::io::pick_divisor;
-use tessera_lower::Knobs;
 use tessera_lower::module::Target;
+use tessera_lower::{Compute, Knobs};
 
 macro_rules! sk_knobs {
     ($kernel:literal as $name:ident $(, $extra:ident)*) => {
@@ -25,6 +25,9 @@ tessera_lower::knob_table! {
     bf16_split_groups = 36, rows 17..=32, chip "sm_121";
     split_max_rows = 16, knob 1..=64;
     split_max_rows = 48, chip "sm_121";
+    odd_max_n = u32::MAX as usize, knob 0..=(u32::MAX as u64);
+    odd_max_n = 2064, rows 17..=32, chip "sm_121";
+    odd_max_n = 256, rows 33..=64, chip "sm_121";
     target_groups = 320, knob 1..=2048;
     target_groups = 96, chip "sm_121";
     min_blocks, knob 1..=16, unset;
@@ -154,6 +157,13 @@ impl MmKind {
             Int4TallSplit => Int4SkTune::at(knobs, target).tall_min_blocks(),
         }
         .map(|v| v as u32)
+    }
+
+    /// The bf16 tiles round f32 `x` in one pass.
+    pub(super) fn takes_x(self, x16: bool, compute: Compute) -> bool {
+        use MmKind::*;
+        let rounds = matches!(self, Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big);
+        x16 || !rounds || compute == Compute::Bf16
     }
 
     pub(super) fn evict(self, knobs: &Knobs, target: Target) -> Option<u32> {

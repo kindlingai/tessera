@@ -107,28 +107,44 @@ fn loading_flags() {
     assert!(o.flag("--read-threads", "0".into()).is_none());
     assert!(o.flag("--loop-guard", "min=16".into()).is_some());
     assert!(o.flag("--loop-guard", "min=8".into()).is_none() && o.loop_guards == ["min=16"]);
+    let def = crate::start::http_limits(&o);
+    assert_eq!(def.body_limit("/v1/chat/completions"), 32 << 20);
+    assert_eq!(def.body_limit("/v1/diarize"), 256 << 20);
+    assert_eq!(def.body_limit("/v1/audio/transcriptions"), 256 << 20);
+    for (raw, want) in [("256M", 256 << 20), ("1G", 1 << 30), ("1024", 1024)] {
+        assert!(o.flag("--max-body", raw.into()).is_some() && o.max_body == Some(want));
+    }
+    assert!(o.flag("--max-body", "0".into()).is_none());
+    assert!(o.flag("--max-body", "bogus".into()).is_none());
+    let custom = crate::start::http_limits(&o);
+    assert_eq!(custom.body_limit("/v1/chat/completions"), 1024);
+    assert_eq!(custom.body_limit("/v1/diarize"), 1024);
     let h = crate::start::help();
     assert!(h.contains("/v1/chat/completions") && h.contains("/v1/audio/transcriptions"));
+    assert!(h.contains("/v1/diarize") && !crate::task::names().contains(&"diarize"));
+    assert!(o.flag("--task", "diarize".into()).is_some() && o.task == "transcribe");
+    let dir = tessera_testkit::Scratch::new("diar-detect");
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"nemotron3_diarization"}"#).unwrap();
+    o.model = dir.to_path_buf();
+    assert!(crate::task::transcribe::is_diarizer(&o).unwrap());
 }
 
 #[test]
 fn health_progress_during_prepare() {
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::sync::Barrier;
 
     let dir = tessera_testkit::Scratch::new("early-health");
     let port_file = dir.join("port");
 
-    let started = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
+    let (ready, started) = mpsc::channel();
+    let (release, held) = mpsc::channel();
     let probe = Options {
         host: "127.0.0.1".into(),
         port: 0,
         port_file: Some(port_file.clone()),
         ..Options::default()
     };
-    let (s2, r2) = (started.clone(), release.clone());
     let handle = std::thread::spawn(move || {
         crate::start::run_preparing(probe, move |open| {
             let open = open.expect("standalone run passes Open");
@@ -138,14 +154,17 @@ fn health_progress_during_prepare() {
                 Some(1000),
             );
             step.advance(420);
-            s2.wait();
-            r2.wait();
+            ready.send(()).unwrap();
+            held.recv().unwrap();
             step.finish();
             Err("stop after prepare test".into())
         })
     });
 
-    started.wait();
+    // The sender drops when the server fails before `prepare`.
+    if started.recv().is_err() {
+        panic!("no prepare: {:?}", handle.join());
+    }
     let port: u16 = std::fs::read_to_string(&port_file)
         .expect("port file written before prepare finishes")
         .trim()
@@ -156,7 +175,7 @@ fn health_progress_during_prepare() {
         .unwrap();
     let mut raw = String::new();
     conn.read_to_string(&mut raw).unwrap();
-    release.wait();
+    release.send(()).unwrap();
 
     let err = handle.join().unwrap().unwrap_err();
     assert_eq!(err, "stop after prepare test");

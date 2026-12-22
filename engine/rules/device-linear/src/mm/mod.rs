@@ -703,7 +703,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             if m <= bf16_tune.split_max_rows()
                 && (n.is_multiple_of(16) || (n.is_multiple_of(8) && k.is_multiple_of(256)))
                 && k.is_multiple_of(128)
-                && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
+                && ((!n.is_multiple_of(32) && n <= bf16_tune.odd_max_n())
+                    || (n / 32) * m.div_ceil(16) < split_groups) =>
         {
             let chunks = k / if n.is_multiple_of(16) { 128 } else { 256 };
             let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), chunks)
@@ -824,7 +825,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             mx8::int4_pick(
                 f,
                 (m, n, k),
-                x_bf16,
+                x_bf16 || tree.compute_at(mat) == Compute::Bf16,
                 &tree.chip,
                 (i4.wide_rows(), i4.tall_rows()),
                 set,
@@ -851,6 +852,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )));
         }
     };
+    if !kind.takes_x(x_bf16 || x_f16, tree.compute_at(mat)) {
+        return Some(Err(format!("{kind:?} rounds f32 x under exact compute")));
+    }
     let sliced_exact = tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact;
     Some(Ok(MmSite {
         x,
@@ -928,7 +932,10 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fit_splits(sk.splits(), s)
                 .unwrap_or_else(|| r64_ks(site.m, site.n, s, sk.bf64_narrow_splits()))
         };
-        site.rebind(tree, if ks > 1 { Bf16TallSplit } else { Bf16Tall }, ks);
+        let kind = if ks > 1 { Bf16TallSplit } else { Bf16Tall };
+        kind.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(at))
+            .then_some(())?;
+        site.rebind(tree, kind, ks);
     }
     (!site.is_lossy_on_exact(&tree.chip)).then(|| site.draft(epi))
 }
@@ -948,6 +955,7 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
         || site.m <= 64
         || site.n < min_n
         || site.m.div_ceil(64) * site.n.div_ceil(128) < 32
+        || !MmKind::Bf16Wide.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(mat))
     {
         return None;
     }

@@ -53,7 +53,11 @@ fn pinned_tree<'a>(g: &'a Graph, rows: u64, pins: Pins, knobs: Knobs) -> Tree<'a
     tree
 }
 fn mm_tree<'a>(g: &'a Graph, rows: u64, form: &str, knobs: Knobs) -> Tree<'a> {
-    pinned_tree(g, rows, Pins::all(named(form).expect("known form")), knobs)
+    let mut t = pinned_tree(g, rows, Pins::all(named(form).expect("known form")), knobs);
+    if form == "bf16" {
+        t.compute = Compute::Bf16;
+    }
+    t
 }
 type DraftInfo = (&'static str, &'static str, usize, tessera_lower::Load);
 fn mm_draft(g: &Graph, rows: u64, form: &str, knobs: Knobs, mx8: bool) -> Option<DraftInfo> {
@@ -180,6 +184,7 @@ fn lowering_report_diagnostics() {
     for want in ["warning: lowering fell off fast path", "--explain-lowering"] {
         assert!(warn.contains(want), "{warn}");
     }
+    let dev = dev.with_compute(Compute::Bf16);
     assert!(!exp(&g_ok, 4096, &dev).has_fallbacks());
     let msg = exp(&g_ok, 1 << 23, &dev).format(9);
     assert!(msg.contains("exceeds 65535"), "{msg}");
@@ -507,8 +512,9 @@ fn bf16_norm_blk_knobs() {
         let sp = format!("{k}:{f}_min_blocks={v}");
         let want_e = format!("tessera_mm_{tag}");
         let want_d = format!("#define MM_{}_BLK {v}", tag.to_uppercase());
-        let t0 = pinned_tree(g, m, bf16.clone(), Knobs::default());
-        let t1 = pinned_tree(g, m, bf16.clone(), with_knobs(&[&sp]));
+        let mut t0 = pinned_tree(g, m, bf16.clone(), Knobs::default());
+        let mut t1 = pinned_tree(g, m, bf16.clone(), with_knobs(&[&sp]));
+        (t0.compute, t1.compute) = (Compute::Bf16, Compute::Bf16);
         let d0 = &prop(&t0, t0.outputs[0].0).expect(&sp)[0];
         let d1 = &prop(&t1, t1.outputs[0].0).expect(&sp)[0];
         let ((e0, s0), (e1, s1)) = (fixed_src(&*d0.kernel), fixed_src(&*d1.kernel));
@@ -554,7 +560,8 @@ fn bf16_norm_blk_knobs() {
     let g_tall_2r = scale_rows(linear(&rows, 512, 4096));
     for (r, want) in [(64, true), (128, false)] {
         let sp = format!("fast_mm_bf16:bf64_min_blocks=3,rows={r}..{r}");
-        let t = pinned_tree(&g_tall_2r, 64, bf16.clone(), with_knobs(&[&sp]));
+        let mut t = pinned_tree(&g_tall_2r, 64, bf16.clone(), with_knobs(&[&sp]));
+        t.compute = Compute::Bf16;
         let s = fixed_src(&*propose_mm(&t, t.outputs[0].0).unwrap()[0].kernel).1;
         assert_eq!(s.starts_with("#define MM_BF64_BLK 3\n"), want);
     }
@@ -699,6 +706,33 @@ fn int4_knobs() {
         (&p75, (3072, 512, 16, true, 4), (g8s, (128, 2), 256)); (&p121, (3072, 2_097_152, 12, true, 0), (g16, (131_072, 1), 256))
     ] {
         chk(plat, q, cfg, false, want);
+    }
+    // F32-X int4_g32 M=9..16 lowers to g32_r16 under Compute::Bf16.
+    for (plat, n, m, ks, we, gr) in cases![
+        (&p121, 77_440u64, 16u64, 0u32, g16, (4840, 1)); (&p121, 154_880, 16, 0, g16, (9680, 1));
+        (&p121, 512, 12, 4, g16s, (128, 1)); (&p75, 2048, 12, 0, g8, (128, 2))
+    ] {
+        let mut d = Device::default()
+            .on(plat.clone())
+            .pinned(Pins::all(named(q).unwrap()))
+            .with_compute(Compute::Bf16);
+        if ks > 0 {
+            d.set_knobs(&with_knobs(&[&format!("{sk}:splits={ks}")]));
+        }
+        let st = &lower(&linear(&rs, 4096, n), 0, &[(Rows, m)], &d)
+            .unwrap()
+            .steps;
+        let ln = st[0]
+            .kernel
+            .launches(&st[0])
+            .remove(0)
+            .bound(&|_| None)
+            .unwrap();
+        let (e0, s0) = fixed_src(&*st[0].kernel);
+        assert_eq!(
+            (e0, ln.shape, s0.contains("#define X_BF16 1")),
+            (we, Shape::grid(gr, 256), false)
+        );
     }
     // Reject dims above u32::MAX, keep N*K > u32::MAX valid.
     let big = u32::MAX as u64 + 1;

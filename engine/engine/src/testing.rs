@@ -151,6 +151,27 @@ pub fn open_on(
     eng
 }
 
+pub fn open_ready(
+    g: Graph,
+    [sums, ctrl]: [Sockets; 2],
+    (ctx, recipe, settings): (usize, &Recipe, &Settings),
+    (seed, moe_tp): (u64, bool),
+) -> Engine {
+    let stored = float_weights(&g, seed);
+    let mut eng = Engine::open_ranked(
+        g,
+        ctx,
+        (recipe, settings),
+        two_place(moe_tp),
+        sums,
+        Box::new(ctrl),
+    )
+    .unwrap();
+    eng.ready().unwrap();
+    eng.load(&stored).unwrap();
+    eng
+}
+
 pub fn open_ranked_target<C: Transport + 'static>(
     g: Graph,
     ctx: usize,
@@ -290,4 +311,51 @@ pub fn small_band() -> crate::BoundedKvConfig {
 /// Lowers `engine`'s memory budget after open for OOM tests.
 pub fn set_budget(engine: &mut Engine, bytes: u64) {
     engine.runner.base_mut().budget = Some(bytes);
+}
+
+/// Opens a bounded-KV engine with a custom runner factory.
+pub fn open_bounded_with(
+    mut graph: Graph,
+    context: usize,
+    recipe: &Recipe,
+    settings: &Settings,
+    bounded: crate::BoundedKvConfig,
+    run: impl FnOnce(tessera_lower::Plan) -> Result<Box<dyn tessera_run::Run>, crate::Error>,
+) -> Result<Engine, crate::Error> {
+    let plan = crate::bounded::rewrite(&mut graph, Some(&bounded))?;
+    Engine::placed_with(graph, context, recipe, settings, None, plan, run)
+}
+
+/// Forwards `Hooks::copy_from` for parity tests.
+pub fn copy_from_hook(
+    engine: &mut Engine,
+    dst: tessera_lower::Slot,
+    offset: usize,
+    src: u64,
+    bytes: usize,
+) -> Result<(), crate::Error> {
+    crate::Hooks::copy_from(engine, dst, offset, src, bytes)
+}
+
+pub use tessera_mem::{Backing, Buffer, Error as MemError, View};
+
+pub fn with_ready_ranks(
+    graph: fn() -> Graph,
+    recipe: &Recipe,
+    settings: &Settings,
+    (ctx, seed, moe_tp): (usize, u64, bool),
+    body: impl FnOnce(&mut Engine, &mut Engine),
+) -> Engine {
+    let ([[s0, s1], [c0, c1]], r1, cfg1) = (loopback_links(), recipe.clone(), settings.clone());
+    let peer = std::thread::spawn(move || {
+        open_ready(graph(), [s1, c1], (ctx, &r1, &cfg1), (seed, moe_tp))
+            .follow()
+            .unwrap();
+    });
+    let mut lead = open_ready(graph(), [s0, c0], (ctx, recipe, settings), (seed, moe_tp));
+    let mut alone = open_on(graph(), None, (ctx, recipe, settings), (seed, false));
+    body(&mut lead, &mut alone);
+    lead.dismiss().unwrap();
+    peer.join().unwrap();
+    lead
 }
