@@ -101,6 +101,8 @@ enum ExecMode {
     M4,
     ShortM1,
     ShortM4,
+    HcShortM1,
+    HcShortM4,
     M8,
     M16,
     Tc,
@@ -127,6 +129,10 @@ impl ExecMode {
             Self::ShortM1
         } else if !hc_mix && k <= 512 && m <= 4 {
             Self::ShortM4
+        } else if hc_mix && k <= 256 && hc <= 4 && m == 1 {
+            Self::HcShortM1
+        } else if hc_mix && k <= 256 && hc <= 4 && m <= 4 {
+            Self::HcShortM4
         } else if m == 1 {
             Self::M1
         } else if m <= 4 {
@@ -182,7 +188,7 @@ impl ExecMode {
             Self::Tc if !hc_mix => MM_TC_THREADS,
             Self::Tc | Self::Hc4M16Tc | Self::Hc4M32Tc | Self::Hc4M64Tc => TC_THREADS,
             Self::M16 => M16_THREADS,
-            Self::ShortM1 | Self::ShortM4 => SHORT_THREADS,
+            Self::ShortM1 | Self::ShortM4 | Self::HcShortM1 | Self::HcShortM4 => SHORT_THREADS,
             Self::M1 | Self::M4 | Self::M8 => STR_THREADS,
         }
     }
@@ -192,6 +198,7 @@ impl ExecMode {
             (Self::M1, false) => 4_864,
             (Self::M1, true) | (Self::M4 | Self::M8, _) => 2_176,
             (Self::ShortM1 | Self::ShortM4, _) => 4_320,
+            (Self::HcShortM1 | Self::HcShortM4, _) => 1_120,
             (Self::M16, true) => [6_048, 11_232][usize::from(bw)],
             (Self::M16, false) => [6_048, 8_032][usize::from(bw)],
             (Self::Hc4M16Tc, _) => [14_720, 13_984][usize::from(bw)],
@@ -208,6 +215,8 @@ impl ExecMode {
         match (self, hc_mix) {
             (Self::M1, true) => "mk_hc_m1",
             (Self::M4, true) => "mk_hc_m4",
+            (Self::HcShortM1, _) => "mk_hc_s1",
+            (Self::HcShortM4, _) => "mk_hc_s4",
             (Self::M8, true) => "mk_hc_m8",
             (Self::M16, true) => "mk_hc_m16",
             (Self::Hc4M16Tc, _) => "mk_hc4_m16_tc",
@@ -235,6 +244,8 @@ impl ExecMode {
             Self::M4 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(4)), STR_THREADS),
             Self::ShortM1 => Shape::grid((out_cols.div_ceil(8), m), SHORT_THREADS),
             Self::ShortM4 => Shape::grid((out_cols.div_ceil(8), m.div_ceil(4)), SHORT_THREADS),
+            Self::HcShortM1 => Shape::grid((out_cols.div_ceil(4), m), SHORT_THREADS),
+            Self::HcShortM4 => Shape::grid((out_cols.div_ceil(4), m.div_ceil(4)), SHORT_THREADS),
             Self::M8 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(8)), STR_THREADS),
             Self::M16 => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), M16_THREADS),
             Self::Hc4M16Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), TC_THREADS),

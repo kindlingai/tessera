@@ -399,6 +399,27 @@ fn hc_up_mxfp8_parity() {
             ("mxint8", knobs, Some(entry)),
         );
     }
+    // Short-K (<=256) 2-col-per-warp fast path, including odd out_cols alignment.
+    let g_odd = hc_up_graph(4, 63, 256, false, None);
+    for (m, entry, bf16) in [
+        (1, "mk_hc_s1", false),
+        (1, "mk_hc_s1", true),
+        (4, "mk_hc_s4", false),
+        (4, "mk_hc_s4", true),
+    ] {
+        for form in ["mxfp8", "mxint8"] {
+            let c = (Compute::Bf16, bf16, 400 + m as u64 + u64::from(bf16));
+            check_k32(
+                &s,
+                &g_odd,
+                rule,
+                (m, 252, &[256, 252]),
+                c,
+                tol,
+                (form, &[], Some(entry)),
+            );
+        }
+    }
     let paired = hc_up_graph(4, 64, 320, false, Some(2));
     check_k32(
         &s,
