@@ -13,6 +13,7 @@ use tessera_lower::{
 
 const SHARE_PREP_SMEM: usize = 16_528;
 const SHARE2_ATTEND_SMEM: usize = 18_432;
+const SHARE4_ATTEND_SMEM: usize = 31_488;
 
 tessera_device::device_module!(
     gqa256_share_source = Cuda("gqa256_share.cu", include_str!("gqa256_share.cu"), LOCAL)
@@ -21,6 +22,7 @@ tessera_device::device_module!(
 fn share_attend_entry(share_rows: usize, x_bf16: bool, y_bf16: bool) -> Option<&'static str> {
     let base = match share_rows {
         2 => "tessera_gqa256_attend_fp8_share2",
+        4 => "tessera_gqa256_attend_fp8_share4",
         _ => return None,
     };
     Some(super::io_prefixed(base, x_bf16, y_bf16))
@@ -29,6 +31,7 @@ fn share_attend_entry(share_rows: usize, x_bf16: bool, y_bf16: bool) -> Option<&
 fn share_prep_entry(share_rows: usize) -> Option<&'static str> {
     match share_rows {
         2 => Some("tessera_gqa256_share2_prep"),
+        4 => Some("tessera_gqa256_share4_prep"),
         _ => None,
     }
 }
@@ -171,7 +174,11 @@ impl FastGqa256ShareAttend {
     }
 
     fn smem(&self) -> usize {
-        SHARE2_ATTEND_SMEM
+        if self.share_rows == 4 {
+            SHARE4_ATTEND_SMEM
+        } else {
+            SHARE2_ATTEND_SMEM
+        }
     }
 }
 
@@ -198,9 +205,12 @@ fn attend_needs(k: &FastGqa256ShareAttend) -> Needs {
 }
 
 fn attend_source(k: &FastGqa256ShareAttend) -> Source {
-    let def = k
-        .min_blocks
-        .map(|v| ("GQA256_FP8_SHARE2_MIN_BLOCKS", v as usize));
+    let def_name = if k.share_rows == 4 {
+        "GQA256_FP8_SHARE4_MIN_BLOCKS"
+    } else {
+        "GQA256_FP8_SHARE2_MIN_BLOCKS"
+    };
+    let def = k.min_blocks.map(|v| (def_name, v as usize));
     let text = cuda_prefixed(
         gqa256_share_source(),
         io_defs(def, k.x_bf16, k.y_bf16, false),

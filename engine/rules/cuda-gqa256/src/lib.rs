@@ -54,7 +54,7 @@ tessera_lower::knob_table! {
     fp8_mma = 0, knob 0..=1;
     bf16_kv_l1 = 0, knob 0..=1;
     share_rows = 1, knob 1..=4;
-    share_max_keys = 65536, knob 0..=(u32::MAX as u64);
+    share_max_keys = 262144, knob 0..=(u32::MAX as u64);
     split_wave = 192, chip "sm_121";
     split_cap = 16, chip "sm_121";
     split_min_keys = 128, chip "sm_121";

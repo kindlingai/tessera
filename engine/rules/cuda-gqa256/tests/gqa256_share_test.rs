@@ -75,92 +75,96 @@ fn gqa256_share_lowering_gates() {
             .any(|s| s.kernel.name() == "fast_gqa256_share_prep")
     );
 
-    // share_rows=2 activates prep + share2 attend with mxfp8_tile need.
-    let mut dev_s2 = cuda_dev("sm_121", Compute::Bf16).pinned(pins);
-    dev_s2.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
-    dev_s2
-        .knobs
-        .parse("fast_gqa256_attend:share_rows=2")
-        .unwrap();
-    let p_s2 = lower(&g, 0, &sizes, &dev_s2).unwrap();
-    assert_eq!(
-        find_entry(&p_s2, "fast_gqa256_share_prep").0,
-        "tessera_gqa256_share2_prep"
-    );
-    assert_eq!(
-        find_entry(&p_s2, "fast_gqa256_attend").0,
-        "bf16xy_tessera_gqa256_attend_fp8_share2"
-    );
-    assert!(
-        find_step(&p_s2, "fast_gqa256_attend")
-            .kernel
-            .needs()
-            .mxfp8_tile
-    );
+    // share_rows=2 and share_rows=4 activate prep + attend.
+    for r in [2usize, 4] {
+        let mut dev_sr = cuda_dev("sm_121", Compute::Bf16).pinned(pins.clone());
+        dev_sr.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
+        dev_sr
+            .knobs
+            .parse(&format!("fast_gqa256_attend:share_rows={r}"))
+            .unwrap();
+        let p_sr = lower(&g, 0, &sizes, &dev_sr).unwrap();
+        assert_eq!(
+            find_entry(&p_sr, "fast_gqa256_share_prep").0,
+            format!("tessera_gqa256_share{r}_prep")
+        );
+        assert_eq!(
+            find_entry(&p_sr, "fast_gqa256_attend").0,
+            format!("bf16xy_tessera_gqa256_attend_fp8_share{r}")
+        );
+        assert!(
+            find_step(&p_sr, "fast_gqa256_attend")
+                .kernel
+                .needs()
+                .mxfp8_tile
+        );
 
-    // Above share_max_keys falls back to today's path.
-    let mut dev_cap = dev_s2.clone();
-    dev_cap
-        .knobs
-        .parse("fast_gqa256_attend:share_max_keys=64")
-        .unwrap();
-    let p_cap = lower(&g, 0, &sizes, &dev_cap).unwrap();
-    assert_eq!(
-        find_entry(&p_cap, "fast_gqa256_attend").0,
-        "bf16xy_tessera_gqa256_attend_fp8"
-    );
+        // Above share_max_keys falls back to today's path.
+        let mut dev_cap = dev_sr.clone();
+        dev_cap
+            .knobs
+            .parse("fast_gqa256_attend:share_max_keys=64")
+            .unwrap();
+        let p_cap = lower(&g, 0, &sizes, &dev_cap).unwrap();
+        assert_eq!(
+            find_entry(&p_cap, "fast_gqa256_attend").0,
+            "bf16xy_tessera_gqa256_attend_fp8"
+        );
 
-    // splits > 1 stays on today's path.
-    let mut dev_sp = dev_s2.clone();
-    dev_sp.knobs.parse("fast_gqa256_attend:splits=2").unwrap();
-    let p_sp = lower(&g, 0, &sizes, &dev_sp).unwrap();
-    assert_eq!(
-        find_entry(&p_sp, "fast_gqa256_attend").0,
-        "bf16x_tessera_gqa256_attend_fp8"
-    );
+        // splits > 1 stays on today's path.
+        let mut dev_sp = dev_sr.clone();
+        dev_sp.knobs.parse("fast_gqa256_attend:splits=2").unwrap();
+        let p_sp = lower(&g, 0, &sizes, &dev_sp).unwrap();
+        assert_eq!(
+            find_entry(&p_sp, "fast_gqa256_attend").0,
+            "bf16x_tessera_gqa256_attend_fp8"
+        );
 
-    // Sinks stays on today's path.
-    let mut g_sink = ragged_gqa256_graph(1, 128, 16, 16, 2, 64, true);
-    (
-        g_sink.entries[0].inputs[0].ty.dtype,
-        g_sink.nodes[0].ty.dtype,
-    ) = (DType::Bf16, DType::Bf16);
-    let p_sink = lower(&g_sink, 0, &sizes, &dev_s2).unwrap();
-    assert_eq!(
-        find_entry(&p_sink, "fast_gqa256_attend").0,
-        "bf16xy_tessera_gqa256_attend_fp8"
-    );
+        // Sinks stays on today's path.
+        let mut g_sink = ragged_gqa256_graph(1, 128, 16, 16, 2, 64, true);
+        (
+            g_sink.entries[0].inputs[0].ty.dtype,
+            g_sink.nodes[0].ty.dtype,
+        ) = (DType::Bf16, DType::Bf16);
+        let p_sink = lower(&g_sink, 0, &sizes, &dev_sr).unwrap();
+        assert_eq!(
+            find_entry(&p_sink, "fast_gqa256_attend").0,
+            "bf16xy_tessera_gqa256_attend_fp8"
+        );
 
-    // All 4 I/O variants get distinct entries and load keys.
-    let mut entries = Vec::new();
-    let mut keys = Vec::new();
-    for (q_dt, y_form, prefix) in [
-        (DType::F32, F32_FORM, ""),
-        (DType::Bf16, F32_FORM, "bf16x_"),
-        (DType::F32, BF16_FORM, "bf16y_"),
-        (DType::Bf16, BF16_FORM, "bf16xy_"),
-    ] {
-        let mut g_io = g.clone();
-        (g_io.entries[0].inputs[0].ty.dtype, g_io.nodes[0].ty.dtype) = (q_dt, q_dt);
-        let mut d = cuda_dev("sm_121", Compute::Bf16)
-            .pinned(Pins::default().kept(FP8_FORM).outputs(y_form));
-        d.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
-        d.knobs.parse("fast_gqa256_attend:share_rows=2").unwrap();
-        let p = lower(&g_io, 0, &sizes, &d).unwrap();
-        let (e, k) = find_entry(&p, "fast_gqa256_attend");
-        assert_eq!(e, format!("{prefix}tessera_gqa256_attend_fp8_share2"));
-        entries.push(e);
-        keys.push(k.unwrap());
+        // All 4 I/O variants get distinct entries and keys.
+        let mut entries = Vec::new();
+        let mut keys = Vec::new();
+        for (q_dt, y_form, prefix) in [
+            (DType::F32, F32_FORM, ""),
+            (DType::Bf16, F32_FORM, "bf16x_"),
+            (DType::F32, BF16_FORM, "bf16y_"),
+            (DType::Bf16, BF16_FORM, "bf16xy_"),
+        ] {
+            let mut g_io = g.clone();
+            (g_io.entries[0].inputs[0].ty.dtype, g_io.nodes[0].ty.dtype) = (q_dt, q_dt);
+            let mut d = cuda_dev("sm_121", Compute::Bf16)
+                .pinned(Pins::default().kept(FP8_FORM).outputs(y_form));
+            d.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
+            d.knobs
+                .parse(&format!("fast_gqa256_attend:share_rows={r}"))
+                .unwrap();
+            let p = lower(&g_io, 0, &sizes, &d).unwrap();
+            let (e, k) = find_entry(&p, "fast_gqa256_attend");
+            assert_eq!(e, format!("{prefix}tessera_gqa256_attend_fp8_share{r}"));
+            entries.push(e);
+            keys.push(k.unwrap());
+        }
+        entries.sort_unstable();
+        entries.dedup();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!((entries.len(), keys.len()), (4, 4));
     }
-    entries.sort_unstable();
-    entries.dedup();
-    keys.sort_unstable();
-    keys.dedup();
-    assert_eq!((entries.len(), keys.len()), (4, 4));
 }
 
 #[test]
-fn gqa256_share2_cases() {
+fn gqa256_share_cases() {
     // Disjoint, identical, causal tail, empty, remainder, and mixed-slot cases.
     let (seqs, ctx, rows, picks) = (2usize, 130usize, 129usize, 71usize);
     let sizes = [
@@ -217,8 +221,8 @@ fn gqa256_share2_cases() {
         }
     }
 
-    // Group [64, 65]: identical picks plus causal tail.
-    for r in 64..=65 {
+    // Group [64..68]: 4 rows sharing identical picks plus tail.
+    for r in 64..68 {
         let row = &mut ids[r * picks..(r + 1) * picks];
         row.fill(SKIP);
         for b in 0..16 {
@@ -226,8 +230,23 @@ fn gqa256_share2_cases() {
                 row[b * 4 + sub] = (b * 4 + sub) as u32;
             }
         }
-        row[64] = 65; // Filtered for row 64, kept for row 65.
-        row[65] = 66; // future for both
+        row[64] = 65; // Filtered for row 64, kept for rows 65..67.
+        row[65] = 67; // Kept only for row 67.
+        row[66] = 68; // Future for all four.
+    }
+
+    // Group [76..80]: 4 completely disjoint unsorted rows plus tails.
+    for off in 0..4 {
+        let r = 76 + off;
+        let row = &mut ids[r * picks..(r + 1) * picks];
+        row.fill(SKIP);
+        for i in 0..4 {
+            let blk = (3 - i) * 4 + off;
+            for sub in 0..4 {
+                row[i * 4 + sub] = (blk * 4 + sub) as u32;
+            }
+        }
+        row[16] = r as u32;
     }
 
     // Group [80, 81]: disjoint unsorted blocks plus unaligned tails.
@@ -260,8 +279,8 @@ fn gqa256_share2_cases() {
         row[70] = 83;
     }
 
-    // Group [84, 85]: both rows empty.
-    ids[84 * picks..86 * picks].fill(SKIP);
+    // Group [84..88]: all four rows empty.
+    ids[84 * picks..88 * picks].fill(SKIP);
 
     // Group [100, 101]: partial overlap plus causal tail keys.
     for r in 100..=101 {
@@ -289,27 +308,29 @@ fn gqa256_share2_cases() {
         if !has_fp8_mma(&settings) {
             continue;
         }
-        for (label, layout) in [("dense", kept::DENSE), ("paged16", &kept::PAGED16)] {
-            let pins = Pins::default().kept(FP8_FORM).outputs(BF16_FORM);
-            let mut dev = share_dev(&settings, pins, 2, None);
-            dev.kept = layout;
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert_eq!(
-                find_entry(&plan, "fast_gqa256_attend").0,
-                "bf16y_tessera_gqa256_attend_fp8_share2"
-            );
-            let mut runner = open(plan, &settings).unwrap();
-            if label == "paged16" {
-                reverse_pages(runner.as_mut()).unwrap();
+        for sr in [2usize, 4] {
+            for (label, layout) in [("dense", kept::DENSE), ("paged16", &kept::PAGED16)] {
+                let pins = Pins::default().kept(FP8_FORM).outputs(BF16_FORM);
+                let mut dev = share_dev(&settings, pins, sr, None);
+                dev.kept = layout;
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                assert_eq!(
+                    find_entry(&plan, "fast_gqa256_attend").0,
+                    format!("bf16y_tessera_gqa256_attend_fp8_share{sr}")
+                );
+                let mut runner = open(plan, &settings).unwrap();
+                if label == "paged16" {
+                    reverse_pages(runner.as_mut()).unwrap();
+                }
+                let got = runner.run(&views).unwrap();
+                assert_out(&format!("share{sr} {label}"), &got, &want, 3.0e-2);
             }
-            let got = runner.run(&views).unwrap();
-            assert_out(&format!("share2 {label}"), &got, &want, 3.0e-2);
         }
     }
 }
 
 #[test]
-fn gqa256_share2_variants() {
+fn gqa256_share_variants() {
     // gqa=12 (per_kv=2) + all 4 I/O variants + RING layout + mixed TIER_HOST.
     let (ctx, rows, heads, kv, picks) = (128usize, 64usize, 24usize, 2usize, 67usize);
     let g_ref = ragged_gqa256_graph(
@@ -360,81 +381,92 @@ fn gqa256_share2_variants() {
         if !has_fp8_mma(&settings) {
             continue;
         }
-        for (q_dt, y_form, prefix) in [
-            (DType::F32, F32_FORM, ""),
-            (DType::Bf16, F32_FORM, "bf16x_"),
-            (DType::F32, BF16_FORM, "bf16y_"),
-            (DType::Bf16, BF16_FORM, "bf16xy_"),
-        ] {
-            let mut g = g_ref.clone();
-            (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
-            let pins = Pins::default().kept(FP8_FORM).outputs(y_form);
-            let mut dev = share_dev(&settings, pins, 2, None);
-            if prefix == "bf16xy_" {
-                dev.kept = kept::RING;
+        for sr in [2usize, 4] {
+            for (q_dt, y_form, prefix) in [
+                (DType::F32, F32_FORM, ""),
+                (DType::Bf16, F32_FORM, "bf16x_"),
+                (DType::F32, BF16_FORM, "bf16y_"),
+                (DType::Bf16, BF16_FORM, "bf16xy_"),
+            ] {
+                let mut g = g_ref.clone();
+                (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
+                let pins = Pins::default().kept(FP8_FORM).outputs(y_form);
+                let mut dev = share_dev(&settings, pins, sr, None);
+                if prefix == "bf16xy_" {
+                    dev.kept = kept::RING;
+                }
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                assert_eq!(
+                    find_entry(&plan, "fast_gqa256_attend").0,
+                    format!("{prefix}tessera_gqa256_attend_fp8_share{sr}")
+                );
+                let views = if q_dt == DType::Bf16 {
+                    &views_bf16
+                } else {
+                    &views_f32
+                };
+                let got = open(plan, &settings).unwrap().run(views).unwrap()[0]
+                    .view()
+                    .to_f32()
+                    .unwrap();
+                assert_close(&format!("share{sr} io {prefix}"), &got, expected, 4.0e-2);
             }
-            let plan = lower(&g, 0, &sizes, &dev).unwrap();
-            assert_eq!(
-                find_entry(&plan, "fast_gqa256_attend").0,
-                format!("{prefix}tessera_gqa256_attend_fp8_share2")
-            );
-            let views = if q_dt == DType::Bf16 {
-                &views_bf16
-            } else {
-                &views_f32
+
+            // Mixed TIER_HOST page 0 and VRAM page 1.
+            let g_host = ragged_gqa256_graph(1, 32, 4, 16, 2, 32, false);
+            let h_sizes = [(Seqs, 1), (Context, 32), (Rows, 4)];
+            let mut dev = share_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), sr, None);
+            dev.kept = &kept::PAGED16;
+            let plan = lower(&g_host, 0, &h_sizes, &dev).unwrap();
+            let mut runner = open(plan.clone(), &settings).unwrap();
+            if runner.open_host_kv(2, 16, Backed::Lead).unwrap() == HostPool::None {
+                continue;
+            }
+            let upload_pages = |r: &mut dyn tessera_run::Run, pages: &[u32]| {
+                let bytes: Vec<u8> = pages.iter().copied().flat_map(u32::to_le_bytes).collect();
+                for slot in [plan.table, plan.index_table].into_iter().flatten() {
+                    r.held_mut().upload(slot, &bytes).unwrap();
+                }
             };
-            let got = open(plan, &settings).unwrap().run(views).unwrap()[0]
-                .view()
-                .to_f32()
-                .unwrap();
-            assert_close(&format!("share2 io {prefix}"), &got, expected, 4.0e-2);
-        }
-
-        // Mixed TIER_HOST page 0 and VRAM page 1.
-        let g_host = ragged_gqa256_graph(1, 32, 2, 16, 2, 32, false);
-        let h_sizes = [(Seqs, 1), (Context, 32), (Rows, 2)];
-        let mut dev = share_dev(&settings, Pins::all(F32_FORM).kept(FP8_FORM), 2, None);
-        dev.kept = &kept::PAGED16;
-        let plan = lower(&g_host, 0, &h_sizes, &dev).unwrap();
-        let mut runner = open(plan.clone(), &settings).unwrap();
-        if runner.open_host_kv(2, 16, Backed::Lead).unwrap() == HostPool::None {
-            continue;
-        }
-        let upload_pages = |r: &mut dyn tessera_run::Run, pages: &[u32]| {
-            let bytes: Vec<u8> = pages.iter().copied().flat_map(u32::to_le_bytes).collect();
-            for slot in [plan.table, plan.index_table].into_iter().flatten() {
-                r.held_mut().upload(slot, &bytes).unwrap();
+            let z4 = |h, val| Tensor::f32(vec![4, h, 256], vec![val; 4 * h * 256]);
+            upload_pages(runner.as_mut(), &[0, 1]);
+            let mut ids_p = vec![SKIP; 4 * 32];
+            for r in 0..4 {
+                ids_p[r * 32] = r as u32;
             }
-        };
-        let z2 = |h, val| Tensor::f32(vec![2, h, 256], vec![val; 2 * h * 256]);
-        upload_pages(runner.as_mut(), &[0, 1]);
-        let mut ids_p = vec![SKIP; 64];
-        (ids_p[0], ids_p[32]) = (0, 1);
-        let f_p = pack_feeds(
-            [z2(16, 1.0), z2(2, 4.0), z2(2, 8.0)],
-            ids_p,
-            vec![0, 0],
-            vec![0, 1],
-            32,
-        );
-        let v_p: Vec<_> = f_p.iter().map(Tensor::view).collect();
-        runner.run(&v_p).unwrap();
+            let f_p = pack_feeds(
+                [z4(16, 1.0), z4(2, 4.0), z4(2, 8.0)],
+                ids_p,
+                vec![0; 4],
+                vec![0, 1, 2, 3],
+                32,
+            );
+            let v_p: Vec<_> = f_p.iter().map(Tensor::view).collect();
+            runner.run(&v_p).unwrap();
 
-        upload_pages(runner.as_mut(), &[HOST_BIT, 1]);
-        let mut ids_m = vec![SKIP; 64];
-        (ids_m[0], ids_m[1]) = (0, 16);
-        (ids_m[32], ids_m[33]) = (0, 17);
-        let f_m = pack_feeds(
-            [z2(16, 1.0), z2(2, 0.0), z2(2, 2.0)],
-            ids_m,
-            vec![0, 0],
-            vec![16, 17],
-            32,
-        );
-        let v_m: Vec<_> = f_m.iter().map(Tensor::view).collect();
-        let got = runner.run(&v_m).unwrap();
-        let out = got[0].floats().unwrap();
-        assert_close("share2 tier_host", out, &vec![1.0f32; out.len()], 1.0e-2);
+            upload_pages(runner.as_mut(), &[HOST_BIT, 1]);
+            let mut ids_m = vec![SKIP; 4 * 32];
+            for r in 0..4 {
+                ids_m[r * 32] = r as u32;
+                ids_m[r * 32 + 1] = (16 + r) as u32;
+            }
+            let f_m = pack_feeds(
+                [z4(16, 1.0), z4(2, 0.0), z4(2, 2.0)],
+                ids_m,
+                vec![0; 4],
+                vec![16, 17, 18, 19],
+                32,
+            );
+            let v_m: Vec<_> = f_m.iter().map(Tensor::view).collect();
+            let got = runner.run(&v_m).unwrap();
+            let out = got[0].floats().unwrap();
+            assert_close(
+                &format!("share{sr} tier_host"),
+                out,
+                &vec![1.0f32; out.len()],
+                1.0e-2,
+            );
+        }
     }
 }
 
@@ -449,59 +481,63 @@ fn gqa256_share_ptxas_sm121() {
     let tmp = std::path::Path::new("/tmp/tessera_gqa256_share_ptx");
     std::fs::create_dir_all(tmp).unwrap();
 
-    for (tag, q_dt, y_form) in [
-        ("f32", DType::F32, F32_FORM),
-        ("bf16x", DType::Bf16, F32_FORM),
-        ("bf16y", DType::F32, BF16_FORM),
-        ("bf16xy", DType::Bf16, BF16_FORM),
-    ] {
-        (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
-        let pins = Pins::default().kept(FP8_FORM).outputs(y_form);
-        let mut dev = cuda_dev("sm_121", Compute::Bf16).pinned(pins);
-        dev.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
-        dev.knobs.parse("fast_gqa256_attend:share_rows=2").unwrap();
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        for kname in ["fast_gqa256_share_prep", "fast_gqa256_attend"] {
-            if kname == "fast_gqa256_share_prep" && tag != "bf16xy" {
-                continue;
-            }
-            let step = find_step(&plan, kname);
-            let Source::Fixed { text: _, entry } = step.kernel.source() else {
-                panic!("expected fixed source for {kname}");
-            };
-            let cu_path = tmp.join(format!("{tag}_{kname}.cu"));
-            let cubin_path = tmp.join(format!("{tag}_{kname}.cubin"));
-            std::fs::write(&cu_path, step_text(step)).unwrap();
-            let out = Command::new("nvcc")
-                .args([
-                    "-arch=sm_121a",
-                    "--std=c++17",
-                    "-cubin",
-                    "--ptxas-options=-v",
-                    "-o",
-                ])
-                .arg(&cubin_path)
-                .arg(&cu_path)
-                .output()
-                .expect("run nvcc");
-            let log = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                out.status.success(),
-                "nvcc failed for {tag}/{entry}:\n{log}"
-            );
-            println!("=== sm_121a ptxas [{tag}] {entry} ===\n{log}");
-            for line in log.lines() {
-                if line.contains("bytes stack frame") {
-                    assert!(
-                        line.contains(
-                            "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
-                        ),
-                        "spills in {tag}/{entry}: {line}"
-                    );
+    for sr in [2usize, 4] {
+        for (tag, q_dt, y_form) in [
+            ("f32", DType::F32, F32_FORM),
+            ("bf16x", DType::Bf16, F32_FORM),
+            ("bf16y", DType::F32, BF16_FORM),
+            ("bf16xy", DType::Bf16, BF16_FORM),
+        ] {
+            (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (q_dt, q_dt);
+            let pins = Pins::default().kept(FP8_FORM).outputs(y_form);
+            let mut dev = cuda_dev("sm_121", Compute::Bf16).pinned(pins);
+            dev.knobs.parse("fast_gqa256_attend:splits=1").unwrap();
+            dev.knobs
+                .parse(&format!("fast_gqa256_attend:share_rows={sr}"))
+                .unwrap();
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            for kname in ["fast_gqa256_share_prep", "fast_gqa256_attend"] {
+                if kname == "fast_gqa256_share_prep" && tag != "bf16xy" {
+                    continue;
+                }
+                let step = find_step(&plan, kname);
+                let Source::Fixed { text: _, entry } = step.kernel.source() else {
+                    panic!("expected fixed source for {kname}");
+                };
+                let cu_path = tmp.join(format!("r{sr}_{tag}_{kname}.cu"));
+                let cubin_path = tmp.join(format!("r{sr}_{tag}_{kname}.cubin"));
+                std::fs::write(&cu_path, step_text(step)).unwrap();
+                let out = Command::new("nvcc")
+                    .args([
+                        "-arch=sm_121a",
+                        "--std=c++17",
+                        "-cubin",
+                        "--ptxas-options=-v",
+                        "-o",
+                    ])
+                    .arg(&cubin_path)
+                    .arg(&cu_path)
+                    .output()
+                    .expect("run nvcc");
+                let log = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    out.status.success(),
+                    "nvcc failed for r{sr}/{tag}/{entry}:\n{log}"
+                );
+                println!("=== sm_121a ptxas [r{sr} {tag}] {entry} ===\n{log}");
+                for line in log.lines() {
+                    if line.contains("bytes stack frame") {
+                        assert!(
+                            line.contains(
+                                "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+                            ),
+                            "spills in r{sr}/{tag}/{entry}: {line}"
+                        );
+                    }
                 }
             }
         }
@@ -516,23 +552,36 @@ fn gqa256_share_bench() {
     let mut g = ragged_gqa256_graph(1, ctx as u64, rows as u64, 16, 2, picks as u64, false);
     (g.entries[0].inputs[0].ty.dtype, g.nodes[0].ty.dtype) = (DType::Bf16, DType::Bf16);
 
-    // Realistic 32K overlap (~1.5x R=2, ~2.0x R=4).
+    // Realistic 32K overlap (1.44x R=2, 2.00x R=4).
     let mut ids = vec![SKIP; rows * picks];
     let n_blks_total = (ctx - rows) / 4; // 7168 blocks
     for r in 0..rows {
         let row = &mut ids[r * picks..(r + 1) * picks];
         let grp4 = r / 4;
         let sub4 = r % 4;
-        for b in 0..512 {
-            let blk = if b < 256 {
-                (grp4 * 17 + b * 13) % n_blks_total
-            } else if b < 384 {
-                (grp4 * 31 + (sub4 / 2) * 503 + b * 19) % n_blks_total
-            } else {
-                (r * 97 + b * 23) % n_blks_total
-            };
+        let mut k = 0usize;
+        for b in 0..128 {
+            let blk = (grp4 * 17 + b * 13) % n_blks_total;
             for s in 0..4 {
-                row[b * 4 + s] = (blk * 4 + s) as u32;
+                row[k] = (blk * 4 + s) as u32;
+                k += 1;
+            }
+        }
+        for b in 0..320 {
+            if b % 4 == sub4 {
+                continue;
+            }
+            let blk = (grp4 * 31 + 2000 + b * 11) % n_blks_total;
+            for s in 0..4 {
+                row[k] = (blk * 4 + s) as u32;
+                k += 1;
+            }
+        }
+        for b in 0..144 {
+            let blk = (r * 97 + 4000 + b * 7) % n_blks_total;
+            for s in 0..4 {
+                row[k] = (blk * 4 + s) as u32;
+                k += 1;
             }
         }
         let pos = (ctx - rows + r) as u32;
@@ -554,7 +603,7 @@ fn gqa256_share_bench() {
             continue;
         }
         let pins = Pins::default().kept(FP8_FORM).outputs(BF16_FORM);
-        let configs: [(&str, &[&str]); 3] = [
+        let configs: [(&str, &[&str]); 4] = [
             (
                 "base_fp8_mma0",
                 &[
@@ -574,6 +623,13 @@ fn gqa256_share_bench() {
                 &[
                     "fast_gqa256_attend:splits=1",
                     "fast_gqa256_attend:share_rows=2",
+                ],
+            ),
+            (
+                "share4",
+                &[
+                    "fast_gqa256_attend:splits=1",
+                    "fast_gqa256_attend:share_rows=4",
                 ],
             ),
         ];
