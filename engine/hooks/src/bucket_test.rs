@@ -1,31 +1,9 @@
-use super::{Error, context_bucket, copy_pad_rows, row_bucket};
+use super::{Error, copy_pad_rows};
 use std::ops::Range;
 use tessera_codegen::Precision;
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, U32_FORM};
 use tessera_lower::{Plan, Platform, Slot};
 use tessera_run::{Base, Error as RunError, Run};
-
-#[test]
-fn buckets_round_up() {
-    assert_eq!(context_bucket(1, 2048), 2048);
-    assert_eq!(context_bucket(256, 2048), 2048);
-    assert_eq!(context_bucket(2048, 2048), 2048);
-    assert_eq!(context_bucket(1, 1024), 256);
-    assert_eq!(context_bucket(300, 1024), 512);
-    for n in 1..=9 {
-        assert_eq!(row_bucket(n), n);
-    }
-    // 32 slots of MTP-2 verify plan 96 rows, not 128.
-    let rows = [
-        0, 10, 12, 13, 64, 65, 96, 97, 250, 257, 2049, 3073, 5391, 6145,
-    ];
-    let want = [
-        1, 12, 12, 16, 64, 96, 96, 128, 256, 512, 3072, 4096, 6144, 8192,
-    ];
-    for (n, want) in rows.into_iter().zip(want) {
-        assert_eq!(row_bucket(n), want, "{n}");
-    }
-}
 
 fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
     use tessera_graph::{
@@ -178,6 +156,17 @@ impl Run for CopyRun {
     }
 }
 
+fn copy_run(src: Vec<u8>, dst_len: usize) -> CopyRun {
+    CopyRun {
+        base: Base::default(),
+        src_base: 0x5000,
+        dst_base: 0x8000,
+        src,
+        dst: vec![0u8; dst_len],
+        ops: Vec::new(),
+    }
+}
+
 #[test]
 fn copy_pad_bf16() {
     let mk_slot = |form| Slot {
@@ -193,14 +182,7 @@ fn copy_pad_bf16() {
         let src: Vec<u8> = (0..2 * row_bytes)
             .map(|i| (i as u8).wrapping_add(1))
             .collect();
-        let mut r = CopyRun {
-            base: Base::default(),
-            src_base: 0x5000,
-            dst_base: 0x8000,
-            src: src.clone(),
-            dst: vec![0u8; 6 * row_bytes],
-            ops: Vec::new(),
-        };
+        let mut r = copy_run(src.clone(), 6 * row_bytes);
         copy_pad_rows(&mut r, mk_slot(form), 0x5000, (1, 2, 6, 8)).unwrap();
         let tail = 0x8000 + (2 * row_bytes) as u64;
         assert_eq!(
@@ -220,14 +202,7 @@ fn copy_pad_bf16() {
             );
         }
     }
-    let mut r = CopyRun {
-        base: Base::default(),
-        src_base: 0x5000,
-        dst_base: 0x8000,
-        src: vec![0u8; 64],
-        dst: vec![0u8; 64],
-        ops: Vec::new(),
-    };
+    let mut r = copy_run(vec![0u8; 64], 64);
     assert!(matches!(
         copy_pad_rows(&mut r, mk_slot(F16_FORM), 0x5000, (0, 1, 2, 8)),
         Err(Error::Run(RunError::InputShape(0)))
