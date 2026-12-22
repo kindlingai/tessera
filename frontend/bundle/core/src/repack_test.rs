@@ -275,6 +275,10 @@ fn repacks_head_and_body() {
     for wf in ["q8_0", "rocmfp4", "rocmfp4_fast", "rocmfp2"] {
         let r = repack_weights(toy(), Some(wf), Some("native"), &p1, ep).unwrap();
         assert_eq!(forms(&r, [&head, &q, &dn]), ["bf16", wf, wf]);
+        if wf == "q8_0" {
+            let r = repack_weights(r, Some("int4_g32"), None, &p1, ep).unwrap();
+            assert_eq!(forms(&r, [&head, &q, &dn]), ["bf16", "int4_g32", "int4_g32"]);
+        }
     }
     let g = toy().graph;
     let tags = g.weights.iter().map(|w| w.path == dn).collect();

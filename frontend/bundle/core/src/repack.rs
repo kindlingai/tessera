@@ -107,6 +107,7 @@ fn is_repackable_into(name: &str, target: &str) -> bool {
     matches!(name, "bf16" | "f32" | "f16" | "fp8_g128")
         || (name == "mxfp8" && matches!(target, "ec_mxfp8" | "mxfp8p"))
         || (name == "mxint8" && target == "mxint8_soa")
+        || (name == "q8_0" && target == "int4_g32")
 }
 
 /// Resolves checkpoint pins, upgrading selected float weights.
@@ -615,10 +616,15 @@ fn repack_graph(
         .stream_ref()
         .map(Stream::decoded_float)
         .unwrap_or_default();
-    if let Some(p) = pins.as_ref().filter(|_| want_p8) {
+    let packed = match dense.map(|w| w.form.name()) {
+        Some("mxfp8p") => Some("mxfp8"),
+        Some("int4_g32") => Some("q8_0"),
+        _ => None,
+    };
+    if let Some((p, packed)) = pins.as_ref().zip(packed) {
         quant.resize(graph.weights.len(), false);
         for (q, w) in quant.iter_mut().zip(&graph.weights) {
-            *q |= p.form(&w.path).name() == "mxfp8";
+            *q |= p.form(&w.path).name() == packed;
         }
     }
     let only_quant = quant.iter().any(|&q| q);
