@@ -245,9 +245,48 @@ fn fine_rows_one_rank() {
     let mut eng = toy_knobs(2, &[]);
     eng.device.platform.arch = "sm_121".into();
     let b = eng.row_bucket_ctx();
+    assert!(eng.fine_prompt_rows());
     assert_eq!([257, 769, 2049].map(|n| b.fill(n, 1)), [384, 896, 3072]);
     eng.device = eng.device.clone().ranked(vec![0; 2]);
-    assert_eq!((b.fill(769, 769), eng.row_bucket_ctx().fine), (1024, false));
+    assert_eq!((b.fill(769, 769), eng.fine_prompt_rows()), (1024, false));
+}
+
+#[test]
+fn chunk_aligns_rank_bucket() {
+    let mut eng = open_toy(2, 4096, 19, true, &Recipe::default());
+    eng.device = eng.device.clone().ranked(vec![1; 4]);
+    assert_eq!(eng.chunk(None), 2048);
+    eng.device = eng.device.clone().ranked(vec![1; 5]);
+    assert_eq!(eng.chunk(None), 2080);
+    assert_eq!(eng.chunk(Some(2048)), 2048);
+    let mut overridden = open_toy(
+        2,
+        4096,
+        19,
+        true,
+        &Recipe {
+            shape: knobbed(&["batch:rows=2048"]),
+            ..Recipe::default()
+        },
+    );
+    overridden.device = overridden.device.clone().ranked(vec![1; 5]);
+    assert_eq!(overridden.chunk(None), 2048);
+}
+
+#[test]
+fn warm_multi_prefill_floor() {
+    let eng = open_toy(16, 512, 19, false, &Recipe::default());
+    assert_eq!(eng.multi_prefill_dims(24, 24), vec![]);
+    assert_eq!(eng.multi_prefill_dims(32, 32), vec![(32, 2, 4)]);
+    assert_eq!(eng.multi_prefill_dims(64, 64), vec![(64, 2, 4), (64, 4, 4)]);
+    assert_eq!(
+        eng.multi_prefill_dims(224, 224),
+        vec![(224, 2, 4), (224, 4, 4), (224, 8, 8)]
+    );
+    assert_eq!(
+        eng.multi_prefill_dims(256, 256),
+        vec![(256, 2, 4), (256, 4, 4), (256, 8, 8), (256, 16, 16)]
+    );
 }
 
 /// Steps until a prompt ends that joins one decoding answer.

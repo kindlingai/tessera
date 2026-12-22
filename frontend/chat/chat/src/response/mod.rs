@@ -11,7 +11,7 @@ use spec::{BlockSpec, Body, ConfigFile, Opener};
 use std::error::Error;
 use std::sync::Arc;
 
-pub use formats::{FORMATS, Format, Markers, escape_attr, pick};
+pub use formats::{FORMATS, Format, Markers, ToolBody, ToolGrammar, escape_attr, pick};
 pub use json::repair_tool_args;
 pub use reply::ResponseStream;
 
@@ -93,6 +93,11 @@ impl ResponseParser {
     /// Whether this parser defines a tool-call block.
     pub fn supports_tools(&self) -> bool {
         self.tool_calls.is_some()
+    }
+
+    /// Whether this parser defines a thinking block.
+    pub fn supports_thinking(&self) -> bool {
+        self.thinking.is_some()
     }
 
     /// Prompt end that skips thinking, and a thinking budget.

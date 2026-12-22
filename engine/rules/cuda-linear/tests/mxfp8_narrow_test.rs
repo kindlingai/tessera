@@ -2,88 +2,18 @@
 
 mod common;
 
-use common::{act_in, assert_close, gpu_out, prefix_def, rand_tensor};
+use common::{act_form, pin_projs, prefix_def, proj_graph, proj_graph_batch, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
-use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
-};
+use tessera_graph::{DType, DimName::Rows};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Weight, lower};
 use tessera_rule_cases::testing::{
-    cuda::cuda_settings, cuda::ref_out, cuda::step_entry, cuda::step_text, cuda::without_prefix,
-    names,
+    bits, cuda::assert_close, cuda::cuda_settings, cuda::gpu_out, cuda::ref_out, cuda::step_entry,
+    cuda::step_text, cuda::with_knobs, cuda::without_prefix, names, picked::act_in,
 };
 use tessera_testkit::Noise;
-use tessera_trace::{EntryKind, Linear, Model, Port, Role};
-
-fn proj_graph(ns: &[u64], k: u64, epi: u8) -> Graph {
-    proj_graph_batch(ns, k, None, epi, DType::F32)
-}
-
-fn proj_graph_batch(ns: &[u64], k: u64, batch: Option<u64>, epi: u8, dt: DType) -> Graph {
-    let mut dims = vec![DimExpr::from(Rows)];
-    dims.extend(batch.map(DimExpr::from));
-    dims.push(k.into());
-    let (m, ty) = (
-        Model::new(vec![Dim::bounded(Rows, 64)]),
-        TensorType::new(dims, dt),
-    );
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
-    let mk = |(i, &n): (usize, &u64)| {
-        let nm = if ns.len() == 1 {
-            "proj".into()
-        } else {
-            format!("proj_{i}")
-        };
-        let wt = TensorType::new(vec![n.into(), k.into()], dt);
-        x.matmul(&Linear::of(m.weight(&[PathSeg::Field(nm)], wt)))
-    };
-    let outs: Vec<_> = ns.iter().enumerate().map(mk).collect();
-    let out = outs.into_iter().reduce(|a, b| a.concat(&b)).unwrap();
-    let mut g = m.finish([(Role::Logits, &out)]);
-    let st: &[Stage] = match epi {
-        1 => &[Stage::Scale(0.5), Stage::Act(Act::Silu)],
-        2 => &[
-            Stage::Scale(0.25),
-            Stage::Act(Act::Sigmoid),
-            Stage::Scale(2.0),
-        ],
-        3 => &[Stage::Scale(1.2), Stage::Act(Act::Silu)],
-        _ => &[],
-    };
-    for stage in st.iter().cloned() {
-        let prev = g.entries[0].outputs[0].node;
-        let (ty, id) = (
-            g.nodes[prev.0 as usize].ty.clone(),
-            NodeId(g.nodes.len() as u32),
-        );
-        let op = Op::Row(Row(vec![stage]));
-        g.nodes.push(Node {
-            op,
-            args: vec![prev],
-            ty,
-            numerics: None,
-        });
-        g.entries[0].outputs[0].node = id;
-    }
-    g
-}
-
-fn pin_projs(count: usize, act: &'static dyn Stored, mx8: &'static dyn Stored) -> Pins {
-    if count == 1 {
-        return Pins::all(act).pin("proj", mx8);
-    }
-    (0..count).fold(Pins::all(act), |p, i| p.pin(&format!("proj_{i}"), mx8))
-}
 
 type Plat = (&'static str, &'static str, usize, f64);
 
@@ -220,7 +150,6 @@ fn check_parity(
             .any(|st| step_entry(st).starts_with("tessera_mxfp8p_"));
         assert!(ok, "planar entry missing for {label}: {:?}", names(&pplan));
         let pgot = gpu_out(pplan, s, &wrefs, std::slice::from_ref(&x_t));
-        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&pgot), bits(&got), "{label} planar");
     }
     assert_close(&exp, &got, 0.9999, if yb { 0.15 } else { 1e-3 }, &label);
@@ -436,15 +365,12 @@ fn planar_multi_sm120_lower() {
     let dev_for = |ns: &[u64], bf16: bool, rule: &str, kvs: &[&str]| {
         let act: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
         let cm = [Compute::Exact, Compute::Bf16][usize::from(bf16)];
-        let mut dev = Device::guess(&Settings::default())
+        let dev = Device::guess(&Settings::default())
             .on(narrow_plat(sm120.0, Some(sm120.1), sm120.2, sm120.3))
             .pinned(pin_projs(ns.len(), act, named("mxfp8p").unwrap()))
             .with_compute(cm)
             .favoring(rule);
-        for kv in kvs {
-            dev.knobs.parse(&format!("cuda_mxfp8_decode:{kv}")).unwrap();
-        }
-        dev
+        with_knobs(dev, "cuda_mxfp8_decode", kvs)
     };
     let (mul, sng, nar) = (
         "cuda_mxfp8_decode_multi",
@@ -476,7 +402,6 @@ fn planar_multi_sm120_lower() {
     assert!(find(&plan_for(3, &[576, 576], 5120, true, &["max_rows=2"]), mul).is_none());
     let p_ev1 = plan_for(2, &[576, 576], 5120, true, &["evict=1"]);
     assert_eq!(def(&p_ev1, mul, "MXD_EVICT").as_deref(), Some("1"));
-    assert!(find(&lower_plan(sm120, 3, &[576, 576], 5120, true, 0), mul).is_none());
     // Divergent Rows=1, M=3 checks plan-scoped single, narrow, multi knobs.
     for (ns, rule) in [(&[8192u64][..], sng), (&[576, 576], mul)] {
         let g = proj_graph_batch(ns, 2048, Some(3), 0, DType::F32);
@@ -522,11 +447,10 @@ fn planar_multi_sm120_lower() {
 
 fn planar_multi_parity_slice(s: &Settings, bf16: bool, evict: u64) {
     let (mx8, ev_s) = (named("mxfp8p").unwrap(), evict.to_string());
-    let af: &'static dyn Stored = if bf16 { BF16_FORM } else { F32_FORM };
-    let dt = if bf16 { DType::Bf16 } else { DType::F32 };
+    let (af, dt) = act_form(bf16);
     let cm = [Compute::Exact, Compute::Bf16][usize::from(bf16)];
     let (mul, want_bf) = ("cuda_mxfp8_decode_multi", bf16.then_some("1"));
-    let ek = format!("cuda_mxfp8_decode:evict={evict}");
+    let ek = format!("evict={evict}");
     for m in [2usize, 3, 4] {
         for c in [2usize, 3] {
             let ns = vec![512usize; c];
@@ -535,9 +459,8 @@ fn planar_multi_parity_slice(s: &Settings, bf16: bool, evict: u64) {
                 let g = proj_graph_batch(&ns64, k as u64, None, 0, dt);
                 let g_ref = proj_graph(&ns64, k as u64, 0);
                 let pins = pin_projs(c, af, mx8).activations(af).outputs(af);
-                let mut dev = Device::guess(s).pinned(pins).with_compute(cm).favoring(mul);
-                dev.knobs.parse("cuda_mxfp8_decode:max_rows=4").unwrap();
-                dev.knobs.parse(&ek).unwrap();
+                let dev = Device::guess(s).pinned(pins).with_compute(cm).favoring(mul);
+                let dev = with_knobs(dev, "cuda_mxfp8_decode", &["max_rows=4", ek.as_str()]);
                 let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
                 let label = format!("pm m={m} c={c} k={k} bf16={bf16} ev={evict}");
                 let st = plan.steps.iter().find(|st| st.kernel.name() == mul);

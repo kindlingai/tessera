@@ -60,7 +60,8 @@ crate_test_limits = [
     { path = "engine/gpu/gpukit/", max = 16, reason = "Measured 16 after automod removed mod lines. Target 15." },
     { path = "engine/gpu/platform/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/hooks/", max = 21, reason = "Measured 21 after moving PLE store and tests from engine/engine. Target 15." },
-    { path = "engine/ir/graph/", max = 23, reason = "Measured 23. Target 15." },
+    { path = "engine/ir/graph/", max = 20, reason = "Measured 20 after sharding passes moved out. Target 15." },
+    { path = "engine/ir/graph-passes/", max = 23, reason = "Measured 23 with tests moved from engine/ir/graph. Target 15." },
     { path = "engine/ir/interp/", max = 35, reason = "Measured 35 after automod removed mod lines. Target 15." },
     { path = "engine/ir/kv/", max = 20, reason = "Measured 20. Target 15." },
     { path = "engine/ir/mem/", max = 23, reason = "Measured 23. Target 15." },
@@ -99,7 +100,7 @@ crate_test_limits = [
     { path = "engine/rules/fused/", max = 20, reason = "Measured 20. Target 10." },
     { path = "engine/rules/guest/", max = 12, reason = "Measured 12. Target 10." },
     { path = "engine/rules/intel-linear/", max = 5, reason = "Frozen at measured 5. Target 10." },
-    { path = "engine/rules/kernels/", max = 20, reason = "Measured 20. Target 10." },
+    { path = "engine/rules/kernels/", max = 19, reason = "Measured 19. Target 10." },
     { path = "engine/rules/linear/", max = 25, reason = "Measured 25. Target 10." },
     { path = "engine/rules/metal-attention/", max = 26, reason = "Measured 26. Target 10." },
     { path = "engine/rules/metal-delta/", max = 21, reason = "Measured 21. Target 10." },
@@ -225,7 +226,7 @@ warn_rules = ["thin-edge", "placement"]
 
 # Types with the same members in two crates that are not one concept.
 allowed_type_copies = [
-    ["engine/settings/src/lib.rs::Pick", "engine/plan/sim/src/zone.rs::ZoneKind"],
+    ["engine/settings/src/lib.rs::Pick", "engine/ir/graph/src/types.rs::ZoneKind"],
     ["engine/plan/steps/src/kernel.rs::Resident", "engine/rules/guest/src/site.rs::Resident"],
 ]
 

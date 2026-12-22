@@ -32,6 +32,7 @@ tessera_lower::knob_table! {
     min_rows = MIN_ROWS_DEF, knob 2..=64;
     min_slot_rows = MIN_SLOT_ROWS_DEF, knob 0..=64;
     max_rows = 0, knob 0..=65536;
+    vd_prefer = 0, knob 0..=1;
 }
 
 tessera_lower::knob_table! {
@@ -98,7 +99,7 @@ pub(crate) fn check_twy_bounds(
     name = if self.erase { "cuda_delta_tree_wy" } else { "cuda_ssm_tree_wy" },
     sizes = [self.site.seqs, self.site.rows.most(), self.site.heads, self.site.width],
     work = self.site.out() * self.site.key_width * if self.erase { 4 } else { 3 },
-    guess = if self.preferred { GUESS * 0.125 } else { GUESS * 0.25 },
+    guess = twy_guess(self),
     accepts = twy_accepts,
     emits = twy_emits,
     needs = Needs {
@@ -119,8 +120,19 @@ struct CudaDeltaTreeWy {
     io_mask: u32,
     blocks: usize,
     preferred: bool,
+    vd_prefer: bool,
     tune: base::Tune,
     erase: bool,
+}
+
+fn twy_guess(k: &CudaDeltaTreeWy) -> f64 {
+    if k.erase && k.site.vector_decay && !k.vd_prefer {
+        GUESS * 0.5
+    } else if k.preferred {
+        GUESS * 0.125
+    } else {
+        GUESS * 0.25
+    }
 }
 
 fn twy_smem(k: &CudaDeltaTreeWy) -> usize {
@@ -144,7 +156,7 @@ fn twy_entry(k: &CudaDeltaTreeWy) -> &'static str {
 
 fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
     let d = &k.site;
-    let shape = (k.erase, d.vector_decay, d.seqs, d.rows);
+    let shape = (k.erase, d.vector_decay, k.vd_prefer, d.seqs, d.rows);
     let tail = (d.heads, d.kv_heads, d.width);
     let io = (k.keeping as u8, k.io_mask, k.tune);
     load_key((shape, tail, io))
@@ -194,17 +206,35 @@ fn twy_load(k: &CudaDeltaTreeWy, _: usize) -> Option<Load> {
     } else {
         (rows * d.heads * d.width * b(5)) as f64
     };
+    let (trips, trip) = if k.vd_prefer {
+        (
+            rows.div_ceil(active.max(1)).div_ceil(16) as f64,
+            Ops {
+                bf16_flops: (vtile * 128 + 512) as f64,
+                float: 64.0,
+                special: 16.0,
+                held: 128.0,
+                ..Ops::default()
+            },
+        )
+    } else {
+        // Price serial seq_replay fallback so chip-modeled lowering defers.
+        let serial = (d.key_width * TWY_THREADS_DEF) as f64;
+        (
+            rows as f64,
+            Ops {
+                float: serial * vtile as f64,
+                special: serial,
+                held: 128.0,
+                ..Ops::default()
+            },
+        )
+    };
     Some(Load {
         threads: active * d.heads * d.width.div_ceil(vtile) * TWY_THREADS_DEF,
         group: TWY_THREADS_DEF,
-        trips: (rows.div_ceil(active.max(1)).div_ceil(16)) as f64,
-        trip: Ops {
-            bf16_flops: (vtile * 128 + 512) as f64,
-            float: 64.0,
-            special: 16.0,
-            held: 128.0,
-            ..Ops::default()
-        },
+        trips,
+        trip,
         reads: vec![state + (rows * (qk + vdb)) as f64],
         written: if store { state } else { 0.0 } + out,
         flight: 64.0,
@@ -264,12 +294,17 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     }
 
     let (rows, plan) = (site.rows.most(), plan_target(tree, site.rows.most()));
-    let (min_rows, min_slot_rows, max_rows) = if erase {
+    let (min_rows, min_slot_rows, max_rows, vd_prefer) = if erase {
         let c = Tune::at(&tree.knobs, plan);
-        (c.min_rows(), c.min_slot_rows(), c.max_rows())
+        (
+            c.min_rows(),
+            c.min_slot_rows(),
+            c.max_rows(),
+            c.vd_prefer() != 0,
+        )
     } else {
         let c = SsmWyTune::at(&tree.knobs, plan);
-        (c.min_rows(), c.min_slot_rows(), c.max_rows())
+        (c.min_rows(), c.min_slot_rows(), c.max_rows(), false)
     };
     let tune = port.tune(&tree.knobs, &plan);
     check_twy_bounds(
@@ -299,6 +334,7 @@ fn propose_site(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
         io_mask,
         blocks,
         preferred,
+        vd_prefer,
         tune,
         erase,
     };

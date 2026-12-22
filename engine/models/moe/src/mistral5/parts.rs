@@ -326,13 +326,19 @@ impl Gdp {
             }
             .act(Act::Silu)
         };
-        let q = conv(h.matmul(&self.wq), &self.q_conv1d, 0)
-            .reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
+        let [wq_raw, wk_raw, wv_raw, wo_gate_raw] =
+            [&self.wq, &self.wk, &self.wv, &self.wo_gate].map(|w| h.matmul(w));
+        let q =
+            conv(wq_raw, &self.q_conv1d, 0).reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
         let (k_raw, v_raw) = (
-            conv(h.matmul(&self.wk), &self.k_conv1d, 1),
-            conv(h.matmul(&self.wv), &self.v_conv1d, 2),
+            conv(wk_raw, &self.k_conv1d, 1),
+            conv(wv_raw, &self.v_conv1d, 2),
         );
+        // Consume gate before beta/decay so gdp_decay_beta stays intact.
+        let gate_in = wo_gate_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
         let r = c.gdp.householder;
+        let b_raw = h.matmul(&self.w_beta).act(Act::Sigmoid);
+        let decay_raw = h.matmul(&self.w_decay);
         let (k, v, rate) = if r > 1 {
             let k = k_raw.reshape(cat(
                 lead,
@@ -342,25 +348,19 @@ impl Gdp {
                 lead,
                 [GDP_HEADS.into(), HOUSEHOLDER.into(), GDP_DV.into()],
             ));
-            let b = h
-                .matmul(&self.w_beta)
-                .act(Act::Sigmoid)
-                .reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]));
+            let b = b_raw.reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]));
             (k, v, b)
         } else {
             let k = k_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
             let v = v_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
-            let b = h.matmul(&self.w_beta).act(Act::Sigmoid);
+            let b = b_raw;
             (k, v, b)
         };
         let dk = c.gdp.qk_dim as f32;
         let q = q.rms(L2_EPS / dk);
         let k = k.rms(L2_EPS / dk).scale(dk.sqrt().recip());
         let a_neg = Vector::of(self.a_log.stored().act(Act::Exp).scale(-1.0));
-        let soft = h
-            .matmul(&self.w_decay)
-            .add_vector(&self.dt_bias)
-            .act(Act::Softplus);
+        let soft = decay_raw.add_vector(&self.dt_bias).act(Act::Softplus);
         let decay = soft.mul_vector(&a_neg);
         let decay = match c.gdp.decay_lower {
             Some(lb) => decay.shift(-lb).act(Act::Relu).shift(lb),
@@ -385,10 +385,7 @@ impl Gdp {
             }
             None => m.delta_householder(dk.recip(), r, [&q, &k, &v], [&decay, &rate]),
         };
-        let gate = h
-            .matmul(&self.wo_gate)
-            .reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]))
-            .act(Act::Silu);
+        let gate = gate_in.act(Act::Silu);
         out.mul(&gate)
             .rms(c.eps)
             .reshape(cat(lead, [GDP_HEADS * GDP_DV]))
@@ -420,16 +417,16 @@ impl MistralIndexer {
     pub(super) fn pick(
         &self,
         c: &Config,
-        h: &Tensor,
+        [h, positions]: [&Tensor; 2],
+        [idx_k, idx_w]: [Tensor; 2],
         lead: &[DimExpr],
-        positions: &Tensor,
         step: Option<(&Tensor, &Kept)>,
         tree_meta: Option<&Tensor>,
     ) -> Tensor {
+        let scale = ((c.index.dim * c.index.raw_heads) as f32).sqrt().recip();
+        let mut w_raw = idx_w.scale(scale);
         let q_in = layer_norm(h, &self.q_input_norm, &self.q_input_bias, c.index.eps);
         let mut q_flat = q_in.matmul(&self.wq);
-        let scale = ((c.index.dim * c.index.raw_heads) as f32).sqrt().recip();
-        let mut w_raw = h.matmul(&self.weights).scale(scale);
         let feat = lead.len() as u32;
         if c.index.heads > c.index.raw_heads {
             let pad = c.index.heads - c.index.raw_heads;
@@ -444,7 +441,7 @@ impl MistralIndexer {
             w_raw = w_raw.concat(&w_pad);
         }
         let q = q_flat.reshape(cat(lead, [INDEX_HEADS.into(), INDEX_DIM.into()]));
-        let mut k = layer_norm(&h.matmul(&self.wk), &self.k_norm, &self.k_bias, c.index.eps);
+        let mut k = layer_norm(&idx_k, &self.k_norm, &self.k_bias, c.index.eps);
         if let Some((slots, kept)) = step {
             k = k.append(kept, [slots, positions]).gather(slots);
         }
@@ -484,7 +481,9 @@ impl SparseMqa {
         lead: &[DimExpr],
         step: Option<MqaStep<'_>>,
     ) -> Tensor {
-        let picks = ix.map(|idx| {
+        let [pq, pk, pv] = [&self.wq, &self.wk, &self.wv].map(|w| h.matmul(w));
+        let idx_proj = ix.map(|idx| [h.matmul(&idx.wk), h.matmul(&idx.weights)]);
+        let picks = ix.zip(idx_proj).map(|(idx, proj)| {
             let (ix_step, meta) = match &step {
                 Some(s) => (
                     Some((s.slots, s.index.expect("indexer cache"))),
@@ -492,11 +491,11 @@ impl SparseMqa {
                 ),
                 None => (None, None),
             };
-            idx.pick(c, h, lead, positions, ix_step, meta)
+            idx.pick(c, [h, positions], proj, lead, ix_step, meta)
         });
         let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
         let heads = Attend::new(&self.wo, lead.to_vec(), shape);
-        let [q, k, v] = heads.heads([&self.wq, &self.wk, &self.wv], h, |t, _| t);
+        let [q, k, v] = heads.heads_from([pq, pk, pv], |t, _| t);
         let scale = (c.stack.head_dim as f32).sqrt().recip();
         let out = match step {
             Some(MqaStep {

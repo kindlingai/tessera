@@ -13,18 +13,7 @@ use crate::{KeptInfo, pack_shape};
 use crate::{Kernel, KernelRef};
 use std::collections::HashMap;
 use tessera_graph::NodeId;
-
-pub const QSA_SCREEN_TAG: u32 = 0x4000_0000;
-
-/// Companion screen kept index for QSA `block_cache` slot `bk`.
-pub fn qsa_screen_kept(bk: u32) -> u32 {
-    debug_assert!(bk & QSA_SCREEN_TAG == 0);
-    bk | QSA_SCREEN_TAG
-}
-
-pub(crate) fn qsa_kept_order(i: u32) -> (u32, u8) {
-    (i & !QSA_SCREEN_TAG, u8::from(i & QSA_SCREEN_TAG != 0))
-}
+use tessera_steps::QSA_SCREEN_TAG;
 
 /// Extra output `(len, form, packed_shape, target)` for `Emit::op`.
 pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<Val>);
@@ -34,12 +23,14 @@ pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<V
 pub(crate) struct Emit<'a> {
     pub(crate) out: Selected,
     pub(crate) labels: Option<&'a [String]>,
-    /// Results that later equal launches may reuse.
+    /// Native results that later equal launches may reuse.
     shared: HashMap<(String, Vec<Val>), Val>,
     /// Each value's copy in another zone, once made.
     moved: HashMap<(Val, u32), Val>,
     /// Each narrow value as floats, once made.
     widened: HashMap<Val, Val>,
+    /// Each f32 value narrowed to a form, once made.
+    narrowed: HashMap<(Val, &'static str), Val>,
     /// Each kept index's rows, once made.
     kept: HashMap<u32, Val>,
 }
@@ -137,16 +128,26 @@ impl<'a> Emit<'a> {
         write
     }
 
-    /// `v` narrowed from f32 into `form`.
+    /// `v` narrowed from f32 into `form`, cached once.
     fn narrow(&mut self, v: Val, form: &'static dyn Load) -> Val {
-        let Value { len, zone, .. } = self.out.values[v.0 as usize];
-        self.unary(
+        let Value {
+            len, home, zone, ..
+        } = self.out.values[v.0 as usize];
+        let cache = !matches!(home, Home::Kept { .. });
+        if cache && let Some(narrow) = self.narrowed.get(&(v, form.name())) {
+            return *narrow;
+        }
+        let write = self.unary(
             v,
             zone,
             form,
             KernelRef::new(Narrow { len, form }),
             "narrow",
-        )
+        );
+        if cache {
+            self.narrowed.insert((v, form.name()), write);
+        }
+        write
     }
 
     /// `v` converted to `want` if its form differs.
@@ -190,11 +191,15 @@ impl<'a> Emit<'a> {
             (write, true, None)
         } else {
             // Printing kernels is slow, so shared ones alone are keyed.
-            let key =
-                (d.kernel.shared() && also_specs.is_empty() && d.scratch == 0 && d.counters == 0)
-                    .then(|| (format!("{:?}", d.kernel), reads.clone()));
-            if let Some(same) = key.as_ref().and_then(|k| self.shared.get(k)) {
-                return (*same, Vec::new());
+            let key = (d.kernel.shared()
+                && !d.kernel.overwrites()
+                && also_specs.is_empty()
+                && d.scratch == 0
+                && d.counters == 0)
+                .then(|| (format!("{:?}", d.kernel), reads.clone()));
+            if let Some(&same) = key.as_ref().and_then(|k| self.shared.get(k)) {
+                let same = self.bring(same, zone);
+                return (self.as_form(same, form), Vec::new());
             }
             let same_in = !d.kernel.overwrites()
                 || reads
@@ -245,7 +250,7 @@ impl<'a> Emit<'a> {
             })
             .collect();
         if let Some(key) = key {
-            self.shared.insert(key, result);
+            self.shared.insert(key, write);
         }
         (result, extras)
     }

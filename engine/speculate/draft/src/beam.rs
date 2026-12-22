@@ -158,12 +158,9 @@ impl Drafter {
             t(pos),
             t(slots),
         ]);
-        if let Some(pl) = ple {
-            feeds.push(Some(pl));
-        }
-        if let Some(a) = anchors {
-            feeds.push(Some(a));
-        }
+        let zeros = (gumbels.len() != picks).then(|| vec![None; picks]);
+        let keys = zeros.as_deref().unwrap_or(gumbels);
+        self.push_tail_feeds(&mut feeds, ple, anchors, (1, wants), keys);
         let ctx = context_bucket(max_end, self.core.context);
         let sizes = cached_sizes(self.core.slots, ctx, picks);
         let out = self
@@ -318,7 +315,7 @@ impl Drafter {
                 .anchors(inp.toks.chunks_exact(self.block).map(|c| c[0]))?;
             let t = |v| Some(Tensor::u32(vec![total], v));
             let (p, s) = (inp.pos, inp.slots);
-            let mut feeds = Vec::with_capacity(8);
+            let mut feeds = Vec::with_capacity(9);
             feeds.extend([
                 t(inp.toks),
                 t(p.clone()),
@@ -332,6 +329,9 @@ impl Drafter {
             }
             if let Some(a) = anchors {
                 feeds.push(Some(a));
+            }
+            if self.gumbel_port {
+                feeds.push(Some(Tensor::u32(vec![picks, 8], vec![0u32; picks * 8])));
             }
             let sizes = cached_sizes(dims.2, context_bucket(inp.max_end, dims.3), picks);
             Ok((feeds, sizes))

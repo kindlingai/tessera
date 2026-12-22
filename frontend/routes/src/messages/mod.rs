@@ -14,7 +14,7 @@ use tessera_chat::{
     FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
 };
 use tessera_engine::Cancel;
-use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice};
+use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice, ToolSpec};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -141,15 +141,44 @@ struct ToolDef {
     name: String,
     description: Option<String>,
     input_schema: Option<Value>,
+    strict: Option<bool>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Choice {
-    Auto,
-    Any,
+    Auto {
+        #[serde(default)]
+        disable_parallel_tool_use: bool,
+    },
+    Any {
+        #[serde(default)]
+        disable_parallel_tool_use: bool,
+    },
     None,
-    Tool { name: String },
+    Tool {
+        name: String,
+        #[serde(default)]
+        disable_parallel_tool_use: bool,
+    },
+}
+
+impl Choice {
+    fn parallel(&self) -> bool {
+        match self {
+            Choice::Auto {
+                disable_parallel_tool_use,
+            }
+            | Choice::Any {
+                disable_parallel_tool_use,
+            }
+            | Choice::Tool {
+                disable_parallel_tool_use,
+                ..
+            } => !*disable_parallel_tool_use,
+            Choice::None => true,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -324,20 +353,29 @@ fn push_blocks(
     Ok(())
 }
 
-/// Builds OpenAI-shaped tool schemas, allowed names, and engine `tool_choice`.
-fn tool_schemas(
-    tools: Option<Vec<ToolDef>>,
-    choice: Option<&Choice>,
-) -> Result<(Vec<Value>, Vec<String>, ToolChoice), Fail> {
+struct ToolSet {
+    schemas: Vec<Value>,
+    names: Vec<String>,
+    specs: Vec<ToolSpec>,
+    choice: ToolChoice,
+}
+
+/// Builds OpenAI-shaped tool schemas, specs, allowed names, and `tool_choice`.
+fn tool_schemas(tools: Option<Vec<ToolDef>>, choice: Option<&Choice>) -> Result<ToolSet, Fail> {
     if matches!(choice, Some(Choice::None)) {
-        return Ok((Vec::new(), Vec::new(), ToolChoice::Auto));
+        return Ok(ToolSet {
+            schemas: Vec::new(),
+            names: Vec::new(),
+            specs: Vec::new(),
+            choice: ToolChoice::Auto,
+        });
     }
     let given = tools.unwrap_or_default();
     let pick = match choice {
-        Some(Choice::Tool { name }) => Some(name.as_str()),
+        Some(Choice::Tool { name, .. }) => Some(name.as_str()),
         _ => None,
     };
-    let (mut out, mut names) = (Vec::new(), Vec::new());
+    let (mut schemas, mut names, mut specs) = (Vec::new(), Vec::new(), Vec::new());
     for t in given {
         if t.name.trim().is_empty() {
             return Err(Fail::bad("tool name is empty"));
@@ -347,27 +385,37 @@ fn tool_schemas(
         }
         names.push(t.name.clone());
         let mut func = Map::new();
-        func.insert("name".into(), Value::String(t.name));
+        func.insert("name".into(), Value::String(t.name.clone()));
         if let Some(desc) = t.description {
             func.insert("description".into(), Value::String(desc));
         }
-        if let Some(schema) = t.input_schema {
-            func.insert("parameters".into(), schema);
+        if let Some(schema) = &t.input_schema {
+            func.insert("parameters".into(), schema.clone());
         }
-        out.push(json!({"type": "function", "function": Value::Object(func)}));
+        specs.push(ToolSpec {
+            name: t.name,
+            parameters: t.input_schema,
+            strict: t.strict.unwrap_or(false),
+        });
+        schemas.push(json!({"type": "function", "function": Value::Object(func)}));
     }
-    let tc = match choice {
-        None | Some(Choice::Auto | Choice::None) => ToolChoice::Auto,
-        Some(Choice::Any) if out.is_empty() => {
+    let choice = match choice {
+        None | Some(Choice::Auto { .. } | Choice::None) => ToolChoice::Auto,
+        Some(Choice::Any { .. }) if schemas.is_empty() => {
             return Err(Fail::bad("tool_choice \"any\" needs at least one tool"));
         }
-        Some(Choice::Any) => ToolChoice::Required,
-        Some(Choice::Tool { name }) if out.is_empty() => {
+        Some(Choice::Any { .. }) => ToolChoice::Required,
+        Some(Choice::Tool { name, .. }) if schemas.is_empty() => {
             return Err(Fail::bad(format!("tool `{name}` is not in tools")));
         }
-        Some(Choice::Tool { name }) => ToolChoice::Function(name.clone()),
+        Some(Choice::Tool { name, .. }) => ToolChoice::Function(name.clone()),
     };
-    Ok((out, names, tc))
+    Ok(ToolSet {
+        schemas,
+        names,
+        specs,
+        choice,
+    })
 }
 
 /// Maps engine finish state to Anthropic `stop_reason`.
@@ -412,13 +460,22 @@ struct Started {
 }
 
 /// Starts one Anthropic `/v1/messages` generation.
-fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
-    let mut input: Input = serde_json::from_slice(body).map_err(|e| Fail::bad(e.to_string()))?;
-    if let Some(name) = &input.model
-        && *name != model.info.name
+fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fail> {
+    let mut input: Input =
+        serde_json::from_slice(&request.body).map_err(|e| Fail::bad(e.to_string()))?;
+    let query = request
+        .unique_query_param("model")
+        .map_err(|_| Fail::bad("conflicting `model` query parameters"))?;
+    if let (Some(q), Some(b)) = (&query, &input.model)
+        && q != b
     {
-        return Err(Fail::missing(format!("model `{name}` does not exist")));
+        return Err(Fail::bad("query and body `model` parameters disagree"));
     }
+    let echoed = match input.model.as_deref().or(query.as_deref()) {
+        Some(name) if model.accepts_llm(name) => name.to_string(),
+        Some(name) => return Err(Fail::missing(format!("model `{name}` does not exist"))),
+        None => model.info.name.clone(),
+    };
     if input.max_tokens == 0 {
         return Err(Fail::bad("max_tokens must be at least 1"));
     }
@@ -434,8 +491,8 @@ fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
         .as_ref()
         .ok_or_else(|| Fail::missing("model does not generate text"))?;
     let parser = chat.response().cloned();
-    let (tools, allowed_tools, tool_choice) =
-        tool_schemas(input.tools.take(), input.tool_choice.as_ref())?;
+    let tool_set = tool_schemas(input.tools.take(), input.tool_choice.as_ref())?;
+    let (tools, allowed_tools, tool_choice) = (tool_set.schemas, tool_set.names, tool_set.choice);
     if !tools.is_empty() && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(Fail::bad("model does not support tool calling"));
     }
@@ -501,14 +558,8 @@ fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
         .tokens
         .encode_chat(&rendered)
         .map_err(|e| Fail::bad(e.to_string()))?;
-    let (prompt, visual) = if images.is_empty() {
-        (prompt, None)
-    } else {
-        let (expanded, vis) = generator
-            .prepare_visual(prompt, &images)
-            .map_err(|e| Fail::bad(e.to_string()))?;
-        (expanded, Some(vis))
-    };
+    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
+        .map_err(|e| Fail::bad(e.to_string()))?;
     let (len, max, ctx) = (prompt.len(), input.max_tokens, model.info.context);
     if max > ctx.saturating_sub(len) {
         return Err(Fail::bad(format!(
@@ -523,6 +574,8 @@ fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
         starts_thinking: thinking,
         starts_content: content,
         tool_choice: guide_choice,
+        tools: tool_set.specs,
+        parallel_tool_calls: input.tool_choice.as_ref().is_none_or(Choice::parallel),
         thinking_budget,
         cancel: Some(cancel.clone()),
         ..Params::default()
@@ -543,7 +596,7 @@ fn start(model: &Model, body: &[u8], cancel: Cancel) -> Result<Started, Fail> {
     meter.admit();
     Ok(Started {
         id,
-        model: model.info.name.clone(),
+        model: echoed,
         input_tokens,
         stream: input.stream,
         parser,
@@ -894,7 +947,7 @@ pub(crate) fn messages(slot: &Slot, request: &Request) -> Response {
     let Some(model) = slot.get() else {
         return Fail::busy("the model is loading").response();
     };
-    let started = match start(model, &request.body, request.peer.cancel()) {
+    let started = match start(model, request, request.peer.cancel()) {
         Ok(s) => s,
         Err(fail) => return fail.response(),
     };

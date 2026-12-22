@@ -376,6 +376,7 @@ impl Device for TinyDevice {
         let mut buf = vec![0u8; size.max(1)];
         let ptr = buf.as_mut_ptr() as u64;
         let mut s = self.state();
+        assert!(!s.grid_running, "pin while grid ran");
         s.mem.insert(ptr, buf);
         s.pinned.insert(ptr);
         s.pins += 1;
@@ -384,6 +385,7 @@ impl Device for TinyDevice {
     }
     fn unpin(&self, ptr: u64) {
         let mut s = self.state();
+        assert!(!s.grid_running, "unpin while grid ran");
         if s.pinned.remove(&ptr) {
             s.mem.remove(&ptr);
             s.unpins += 1;
@@ -714,6 +716,11 @@ pub fn settings(kernels: Option<PathBuf>) -> Settings {
     let mut s = host();
     (s.memory, s.kernels) = (Memory::Off, kernels);
     s
+}
+pub fn held(r: &dyn Run, slot: Slot, at: usize) -> Vec<u8> {
+    let mut out = vec![0u8; 256];
+    r.held().download(slot, at, &mut out).unwrap();
+    out
 }
 pub fn graphed(graphs: bool) -> Launching {
     Launching { graphs, pdl: false }

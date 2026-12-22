@@ -18,20 +18,6 @@ use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Reload, Run};
 use tessera_run::{CacheTrim, Error, Marks};
 
-/// Unified-memory cache trim level from current host headroom.
-pub(super) fn unified_pressure_level(total: u64, avail: Option<u64>) -> CacheTrim {
-    let Some(avail) = avail else {
-        return CacheTrim::None;
-    };
-    if total == 0 || avail >= cache::pressure_floor(total) {
-        CacheTrim::None
-    } else if avail < cache::critical_floor(total) {
-        CacheTrim::Full
-    } else {
-        CacheTrim::Partial
-    }
-}
-
 /// Compile flags of a launch override, if any.
 fn launch_flags(over: Option<&overrides::LaunchOverride>) -> Vec<&str> {
     over.map_or_else(Vec::new, overrides::LaunchOverride::flags)
@@ -103,6 +89,11 @@ impl<D: Device> Runner<D> {
         std::mem::forget(std::mem::take(&mut self.snaps));
         std::mem::forget(std::mem::take(&mut self.tap_stage));
         std::mem::forget(self.grid.get_mut().take());
+        std::mem::forget(std::mem::replace(
+            self.io_stage.get_mut(),
+            super::io_stage::IoStage::new(self.ctx),
+        ));
+        std::mem::forget(self.kv_shift.take());
     }
 }
 
@@ -127,7 +118,9 @@ impl<D: Device> Drop for Runner<D> {
             || self.snaps.has_device_bufs()
             || self.tap_stage.alloc_bytes() > 0
             || self.kv.host.is_some()
-            || self.grid.get_mut().is_some();
+            || self.grid.get_mut().is_some()
+            || self.io_stage.get_mut().has_pin()
+            || self.kv_shift.as_ref().is_some_and(Option::is_some);
         if !live {
             return;
         }
@@ -540,7 +533,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.ctx.platform().integrated {
             return CacheTrim::None;
         }
-        let level = unified_pressure_level(
+        let level = CacheTrim::unified(
             tessera_gpukit::platform::host_memory(),
             tessera_gpukit::platform::host_headroom_opt(),
         );
@@ -635,11 +628,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     grid.pause()?;
                 }
                 self.clear_graphs()?;
-                if let Some(grid) = sum {
+                if let Some(grid) = sum.as_deref_mut() {
                     grid.reclaim_scratch()?;
                 }
                 self.clear_plans();
-                self.trim_mx4_kn()?;
+                self.trim_mx4_kn(&mut sum)?;
                 self.sync_ledger();
                 self.apply_unified_excess(0);
                 tessera_gpukit::heap::trim_heap();
@@ -757,7 +750,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     if let Some(grid) = sums.as_deref_mut() {
                         grid.reclaim_scratch().map_err(Capture::Err)?;
                     }
-                    self.trim_mx4_kn().map_err(Capture::Err)?;
+                    self.trim_mx4_kn(&mut sums).map_err(Capture::Err)?;
                     self.clear_plans();
                     tessera_gpukit::heap::trim_heap();
                     freed = true;

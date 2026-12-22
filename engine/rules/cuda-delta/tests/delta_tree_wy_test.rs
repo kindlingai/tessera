@@ -1,4 +1,5 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
+mod hardware;
 
 use tessera_cuda_delta::tree_wy_vd::{
     TREE_ROOT, VD_BF16_COND_TOL, VD_BF16_COS_MIN, vd_bf16_close, verify_vd_bf16, verify_vd_special,
@@ -13,7 +14,7 @@ use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings};
 use tessera_lower::{knob_faults, lower, module::bare_bounds};
-use tessera_rule_cases::testing::cuda::{step_entry, step_text};
+use tessera_rule_cases::testing::cuda::{cuda_plat, step_entry, step_text};
 use tessera_rule_cases::testing::{close, gpu_runs, retyped, to_f32, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, graphs::ragged_delta};
@@ -119,7 +120,8 @@ fn twy_cuda_parity() {
     let pin = |f, o| Pins::all(f).activations(f).outputs(o);
     let (p_bf, q4) = (pin(BF16_FORM, BF16_FORM), dg(1, [32, 16, 128, 128], Bf, Bf));
     let d1 = |p| dev("sm_121", 48, Cbf, p);
-    let (s1, mut s0) = (d1(p_bf.clone()), dev("sm_120", 48, Cbf, p_bf.clone()));
+    let (mut s1, mut s0) = (d1(p_bf.clone()), dev("sm_120", 48, Cbf, p_bf.clone()));
+    s1.knobs.parse("fast_delta_rows:scalar_wy=0").unwrap();
     s0.knobs.parse("fast_delta_rows:scalar_wy=0").unwrap();
     let lo = |g: &Graph, sz: &[(_, u64)], d: &Device| lower(g, 0, sz, d);
     let hit = |g: &Graph, r, d: &Device, w| {
@@ -180,13 +182,58 @@ fn twy_cuda_parity() {
     let iv = |i, v: u32| matches!(av(i), Arg::Value(b) if b.as_slice() == v.to_ne_bytes());
     assert!(step_entry(&pk.steps[0]) == TWY && step_entry(&pk.steps[cm]) == TWY_CM);
     assert!(iv(0, 0) && iv(cm, 1));
-    // Default competition for vector-decay trees stays between capable rules.
+    // Vector-decay defers to fast_delta_rows unless vd_prefer=1.
     for dev in [&s1, &tuned(&s1, &all)] {
-        let p = lo(&gvd, &[(Rows, 16)], dev).unwrap();
-        let e = step_entry(&p.steps[0]);
-        assert!(
-            e == TWY_VD || e == "tessera_fast_delta_rows",
-            "unexpected {e}"
+        for sz in [
+            &[(Rows, 16)][..],
+            &[(Rows, 16), (PEEK, 1)][..],
+            &[(Rows, 48), (PEEK, 1)][..],
+            &[(Rows, 512)][..],
+        ] {
+            let e = step_entry(&lo(&gvd, sz, dev).unwrap().steps[0]);
+            assert_ne!(e, TWY_VD, "unexpected {e} for {sz:?}");
+        }
+    }
+    let vd_on = td(&s1, "cuda_delta_tree_wy:vd_prefer=1");
+    assert_eq!(
+        step_entry(&lo(&gvd, &[(Rows, 16), (PEEK, 1)], &vd_on).unwrap().steps[0]),
+        TWY_VD
+    );
+    // Chip-modeled devices must also defer vector-decay sites by default.
+    let gvd_big = vd_g(dg(8, [64, 32, 128, 128], Bf, Bf), None);
+    for plat in [
+        cuda_plat("sm_121", 48, 273e9, 99 * 1024),
+        cuda_plat("sm_120", 170, 1792e9, 99 * 1024),
+    ] {
+        let chip_dev = Device::default()
+            .on(plat)
+            .with_compute(Cbf)
+            .pinned(p_bf.clone());
+        for g in [&gvd, &gvd_big] {
+            for sz in [
+                &[(Rows, 4)][..],
+                &[(Rows, 8)][..],
+                &[(Rows, 16)][..],
+                &[(Rows, 16), (PEEK, 1)][..],
+                &[(Rows, 40)][..],
+                &[(Rows, 48), (PEEK, 1)][..],
+                &[(Rows, 63)][..],
+                &[(Rows, 64)][..],
+                &[(Rows, 512)][..],
+            ] {
+                let e = step_entry(&lo(g, sz, &chip_dev).unwrap().steps[0]);
+                assert_ne!(e, TWY_VD, "chip-modeled unexpected {e} for {sz:?}");
+            }
+        }
+        let chip_vd = tuned(&chip_dev, &["cuda_delta_tree_wy:vd_prefer=1"]);
+        assert_eq!(
+            step_entry(&lo(&gvd, &[(Rows, 16), (PEEK, 1)], &chip_vd).unwrap().steps[0]),
+            TWY_VD
+        );
+        let chip_only = chip_dev.without("fast_delta_rows");
+        assert_eq!(
+            step_entry(&lo(&gvd, &[(Rows, 16)], &chip_only).unwrap().steps[0]),
+            TWY_VD
         );
     }
     let d_m = td(&s1, "cuda_delta_tree_wy:min_rows=8");
@@ -211,10 +258,12 @@ fn twy_cuda_parity() {
         assert!(step_entry(&p.steps[0]) == TWY_VD && step_entry(&p.steps[cm]) == TWY_VD_CM);
         assert!(step_text(&p.steps[cm]).contains(&format!("TWY_WIDE {w}\n")));
     }
-    let Some(set) = gpu_runs(Backend::Cuda) else {
+    let Some(set) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
         return;
     };
-    let base = tuned(&Device::guess(&set).with_compute(Cbf), &all).without("fast_delta_rows");
+    let base = tuned(&Device::guess(&set).with_compute(Cbf), &all)
+        .without("fast_delta_rows")
+        .without("fast_delta_prep");
     let (d_bf, d_f16) = (base.clone().pinned(p_bf), base.clone().pinned(pf16));
     let d_mx = base.clone().pinned(pin(BF16_FORM, F32_FORM));
     let d_fb = base.pinned(pin(F32_FORM, BF16_FORM));

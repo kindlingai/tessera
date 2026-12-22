@@ -2,7 +2,7 @@
 
 use super::{
     AddNorm, COLLECT_GRID_BYTES, DType, Device, Error, HcPostSum, KernelArgs, Launch, MAX_BYTES,
-    P2p, SCHED_IO_BF16, SLOT_BYTES, Schedule, pick, resolve_knobs, resolved_grids, wire_bytes,
+    P2p, SCHED_IO_BF16, SLOT_BYTES, Schedule, pick, resolved_grids, wire_bytes,
 };
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
@@ -12,29 +12,219 @@ const OPS: &str = include_str!("ops.kernel");
 const OPS_U4: &str = include_str!("ops_u4.kernel");
 const SCATTER: &str = include_str!("scatter.kernel");
 const COLLECT: &str = include_str!("collect.kernel");
+const GATHER: &str = include_str!("gather.kernel");
 const INTEL: &str = include_str!("intel.kernel");
 const ONESHOT: &str = include_str!("oneshot.kernel");
 const NORM: &str = include_str!("norm.kernel");
 
 /// Full P2P kernel source combining sum and collective kernels.
 pub(crate) fn source() -> String {
-    format!("{KERNEL}\n{OPS}\n{SCATTER}\n{COLLECT}")
+    format!("{KERNEL}\n{OPS}\n{SCATTER}\n{COLLECT}\n{GATHER}")
 }
 
 /// Full Intel OpenCL P2P kernel source.
 pub(crate) fn intel_source() -> String {
-    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{NORM}")
+    format!("{INTEL}\n{OPS_U4}\n{OPS}\n{ONESHOT}\n{SCATTER}\n{COLLECT}\n{GATHER}\n{NORM}")
 }
 
 pub(crate) const SUM_NORM_ENTRY: &str = "tessera_p2p_sum_norm";
 pub(crate) const SUM_NORM_BF16_ENTRY: &str = "tessera_p2p_sum_norm_bf16";
 pub(crate) const HC_POST_ENTRY: &str = "tessera_p2p_hc_post";
 pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
+pub(crate) const GATHER_BF16_ENTRY: &str = "tessera_p2p_gather_bf16";
+pub(crate) const GATHER_FP8_ENTRY: &str = "tessera_p2p_gather_fp8";
+
+/// Selects effective wire dtype for uneven `gather_parts`.
+pub(crate) fn pick_gather_wire(
+    mode: u8,
+    req: tessera_mem::DType,
+    bf16: bool,
+    widths: &[usize],
+    has_bf16: bool,
+    has_fp8: bool,
+) -> tessera_mem::DType {
+    use tessera_mem::DType;
+    if mode >= 2 && req == DType::Fp8 && has_fp8 && widths.iter().all(|&w| w.is_multiple_of(16)) {
+        DType::Fp8
+    } else if bf16
+        || (mode >= 1
+            && matches!(req, DType::Bf16 | DType::Fp8)
+            && has_bf16
+            && widths.iter().all(|&w| w.is_multiple_of(4)))
+    {
+        DType::Bf16
+    } else {
+        DType::F32
+    }
+}
+
+/// Launches column-wise gather with the chosen wire dtype.
+pub(crate) fn launch_gather<D>(
+    p: &mut P2p<D>,
+    from: u64,
+    to: u64,
+    shape: (u32, u32, u32, u32),
+    wire: DType,
+    bf16: bool,
+) -> Result<(), Error>
+where
+    D: Device + Launch<Kernel = <D as Device>::Kernel>, {
+    let (part, total, rows, my_off) = shape;
+    let part_bytes = wire_bytes(part as usize, wire);
+    let total_bytes = wire_bytes(total as usize, wire);
+    let grid_hint = if total_bytes >= COLLECT_GRID_BYTES {
+        p.collect_grid
+    } else {
+        p.large_grid
+    };
+    let (sched, grid, mut args) = p.prepare(part_bytes, part_bytes, from, to, Some(grid_hint))?;
+    let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
+    args.u32(part).u32(total).u32(rows).u32(my_off);
+    let kernel = match wire {
+        DType::Fp8 => p.gather_fp8_kernel.as_ref().unwrap_or(&p.gather_kernel),
+        DType::Bf16 if !bf16 => p.gather_bf16_kernel.as_ref().unwrap_or(&p.gather_kernel),
+        _ => &p.gather_kernel,
+    };
+    p.finish_launch(kernel, sched, grid, args)
+}
+
+/// Rank-local launch knobs and group-wide schedule thresholds.
+pub(crate) struct P2pKnobs {
+    pub threads: u32,
+    pub grid: Option<usize>,
+    pub collect_grid: Option<usize>,
+    pub min_blocks: Option<usize>,
+    pub cross: [usize; 2],
+    pub intel_spins: usize,
+    pub one_shot_max: usize,
+    pub resident: bool,
+    pub sum_add_norm: bool,
+    pub hc_post_sum: bool,
+    pub fused_max_width: usize,
+    pub lean_sum: bool,
+    pub p2p_fast: bool,
+    pub p2p_fast_sync: bool,
+    pub ce: (bool, usize, bool, bool, Option<usize>),
+    pub gather_wire: u8,
+}
+
+/// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
+pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
+    let scoped = crate::chip_knobs(knobs, arch);
+    let local = super::Tune::of(&scoped);
+    let group = super::Tune::of(knobs);
+    P2pKnobs {
+        threads: local.threads() as u32,
+        grid: local.grid(),
+        collect_grid: local.collect_grid(),
+        min_blocks: local.min_blocks(),
+        cross: [group.crossover(), group.scatter_crossover()],
+        intel_spins: local.intel_spins(),
+        one_shot_max: local.one_shot_max_bytes(),
+        resident: local.resident() != 0,
+        // Fusion changes the wire protocol, so it stays group-wide.
+        sum_add_norm: group.sum_add_norm() != 0,
+        hc_post_sum: group.hc_post_sum() != 0,
+        fused_max_width: group.fused_max_width(),
+        lean_sum: local.intel_lean_sum() != 0,
+        p2p_fast: local.intel_p2p_fast() != 0,
+        p2p_fast_sync: local.intel_p2p_fast_sync() != 0,
+        ce: (
+            group.p2p_ce() != 0,
+            group.p2p_ce_bytes(),
+            group.p2p_ce_i8() != 0,
+            group.p2p_ce_ring() != 0,
+            local.p2p_ce_grid(),
+        ),
+        gather_wire: group.gather_wire() as u8,
+    }
+}
 
 /// Payload bytes where Intel Auto picks a one-shot push sum.
 pub(crate) const ONE_SHOT_MAX: usize = 16 << 10;
 /// 16 rows of 6144 f32 columns.
 pub(crate) const VERIFY_ONE_SHOT_MAX: usize = 16 * 6144 * 4;
+
+/// Bit flag in `sched` selecting the lean one-shot diet.
+pub(crate) const SCHED_LEAN_SUM: u32 = 32;
+
+/// Bit flag in `sched` selecting the fast one-shot path.
+pub(crate) const SCHED_FAST_OS: u32 = 64;
+
+/// Bit flag in `sched` selecting fast one-shot sync.
+pub(crate) const SCHED_FAST_SYNC: u32 = 128;
+
+/// Env kill switch for the lean one-shot fence diet.
+pub(crate) const DISABLE_LEAN_SUM_ENV: &str = "TESSERA_DISABLE_P2P_LEAN_FENCE";
+
+/// Env kill switch for the fast one-shot kernel path.
+pub(crate) const DISABLE_P2P_FAST_ENV: &str = "TESSERA_DISABLE_P2P_FAST";
+
+/// Env kill switch for fast one-shot sync.
+pub(crate) const DISABLE_P2P_FAST_SYNC_ENV: &str = "TESSERA_DISABLE_P2P_FAST_SYNC";
+
+/// Whether the kill switch leaves the lean one-shot diet on.
+pub(crate) fn lean_sum_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Reads the lean one-shot kill switch at P2P context startup.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the lean one-shot A/B"
+)]
+pub(crate) fn lean_sum_on() -> bool {
+    lean_sum_from(std::env::var(DISABLE_LEAN_SUM_ENV).ok().as_deref())
+}
+
+/// Reads the fast one-shot kill switch at P2P context startup.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for fast one-shot A/B"
+)]
+pub(crate) fn p2p_fast_on() -> bool {
+    lean_sum_from(std::env::var(DISABLE_P2P_FAST_ENV).ok().as_deref())
+}
+
+/// Reads the fast-sync kill switch at P2P context startup.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for fast-sync A/B"
+)]
+pub(crate) fn p2p_fast_sync_on() -> bool {
+    lean_sum_from(std::env::var(DISABLE_P2P_FAST_SYNC_ENV).ok().as_deref())
+}
+
+/// Adds the lean bit to a single-CTA one-shot `sched` word.
+pub(crate) const fn lean_sched(sched: u32, grid: u32, on: bool) -> u32 {
+    if on && grid == 1 && sched & 7 == 4 {
+        sched | SCHED_LEAN_SUM
+    } else {
+        sched
+    }
+}
+
+/// Adds the fast bit to a four-rank one-shot `sched`.
+pub(crate) const fn fast_sched(sched: u32, grid: u32, ranks: u32, on: bool) -> u32 {
+    if on && grid == 1 && ranks == 4 && sched & 7 == 4 {
+        sched | SCHED_FAST_OS
+    } else {
+        sched
+    }
+}
+
+/// Adds the fast-sync bit when fast and lean both hold.
+pub(crate) const fn fast_sync_sched(sched: u32, grid: u32, ranks: u32, on: bool) -> u32 {
+    let both = SCHED_FAST_OS | SCHED_LEAN_SUM;
+    if on && grid == 1 && ranks == 4 && sched & both == both {
+        sched | SCHED_FAST_SYNC
+    } else {
+        sched
+    }
+}
 
 /// Widest row the fused-norm path serves.
 pub(crate) const FUSED_MAX_WIDTH: usize = 3072;
@@ -54,6 +244,109 @@ pub(crate) const fn area_bytes(ranks: u32) -> usize {
 /// Ack array offset in one rank's IPC area.
 pub(crate) const fn ack_offset(ranks: u32) -> usize {
     2 * ranks as usize * SLOT_BYTES
+}
+
+/// Opens `P2pCe` when enabled by knobs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    ctx: &D,
+    resolved: &P2pKnobs,
+    table: [u64; super::MAX_RANKS],
+    (areas, p2p_seq): (u64, u64),
+    (rank, ranks, collect_grid): (u32, u32, u32),
+) -> Result<Option<tessera_p2p_ce::P2pCe<D>>, Error> {
+    let (ce_on, min_bytes, prefer_i8, ring_mode, ce_grid) = resolved.ce;
+    if !ce_on {
+        return Ok(None);
+    }
+    tessera_p2p_ce::P2pCe::open(
+        ctx,
+        tessera_p2p_ce::CeConfig {
+            table,
+            areas,
+            p2p_seq,
+            base_seq: super::BASE,
+            max_bytes: MAX_BYTES,
+            slot_bytes: SLOT_BYTES,
+            ack_off: ack_offset(ranks) as u64,
+            rank,
+            ranks,
+            grid: ce_grid.map_or(collect_grid, |g| g as u32),
+            min_bytes,
+            prefer_i8,
+            ring_mode,
+        },
+    )
+}
+
+/// Drains pending `p2p_ce` WAR acks before SM-store reuse.
+pub(crate) fn drain_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+) -> Result<(), Error> {
+    if p2p.ce_dirty {
+        if let Some(ce) = &p2p.p2p_ce {
+            ce.drain_war(&p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?;
+        }
+        p2p.ce_dirty = false;
+    }
+    Ok(())
+}
+
+/// Runs a `p2p_ce` op under `Schedule::Auto` and marks dirty.
+fn try_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    run: impl FnOnce(&tessera_p2p_ce::P2pCe<D>, &D, u64, u64) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    let hit = match (&p2p.p2p_ce, p2p.schedule) {
+        (Some(ce), Schedule::Auto) => {
+            run(ce, &p2p.ctx, p2p.fault.device_ptr(), p2p.timeout_ticks)?
+        }
+        _ => false,
+    };
+    p2p.ce_dirty |= hit;
+    Ok(hit)
+}
+
+/// Dispatches `all_reduce` to `p2p_ce` when enabled.
+pub(crate) fn ce_sum<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    (from, to): (u64, u64),
+    elems: usize,
+    wire: DType,
+    bf16: bool,
+) -> Result<bool, Error> {
+    try_ce(p2p, |ce, c, f, t| {
+        ce.try_all_reduce(c, from, to, elems, wire, bf16, f, t)
+    })
+}
+
+/// Dispatches `reduce_scatter` to `p2p_ce` when enabled.
+pub(crate) fn ce_rs<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    (from, to): (u64, u64),
+    (start, len, total): (u32, u32, u32),
+    wire: DType,
+    bf16: bool,
+) -> Result<bool, Error> {
+    let s = (start as usize, len as usize, total as usize);
+    try_ce(p2p, |ce, c, f, t| {
+        ce.try_reduce_scatter(c, from, to, s, wire, bf16, f, t)
+    })
+}
+
+/// Dispatches `gather_rows` to `p2p_ce` when enabled.
+pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    p2p: &mut P2p<D>,
+    (from, to): (u64, u64),
+    (start, part, limit): (u32, u32, u32),
+    wire: DType,
+    bf16: bool,
+) -> Result<bool, Error> {
+    let s = (start as usize, part as usize, part as usize * p2p.ranks as usize);
+    Ok(limit == part
+        && try_ce(p2p, |ce, c, f, t| {
+            ce.try_gather_rows(c, from, to, s, wire, bf16, f, t)
+        })?)
 }
 
 // Both parities cover each slot a peer writes.
@@ -209,6 +502,7 @@ fn wire_name(wire: DType) -> &'static str {
 
 /// Marks report code `code`, true when new to this rank.
 fn seen_once(seen: &mut u64, code: u64) -> bool {
+    debug_assert!(code < 64, "report code {code} overflows seen_paths");
     let bit = 1u64 << code;
     if *seen & bit != 0 {
         return false;
@@ -226,10 +520,14 @@ pub(super) fn report_path(
     wire: DType,
     grid: u32,
     n: u32,
-) {
-    let code = u64::from(sched & 7) | (u64::from(bf16) << 3) | ((wire_code(wire) as u64) << 4);
+) -> bool {
+    let kind = match sched & 7 {
+        1..=4 => u64::from(sched & 7),
+        _ => 0,
+    };
+    let code = (kind << 3) | (u64::from(bf16) << 2) | (wire_code(wire) as u64);
     if !seen_once(seen, code) {
-        return;
+        return false;
     }
     let io = if bf16 { "bf16" } else { "f32" };
     eprintln!(
@@ -241,6 +539,7 @@ pub(super) fn report_path(
         grid,
         n
     );
+    true
 }
 
 /// Reports each fused consumer path once per rank.
@@ -251,10 +550,11 @@ pub(super) fn report_fused(
     io_bf16: bool,
     wire: DType,
     n: u32,
-) {
-    let code = 4 | (u64::from(io_bf16) << 3) | ((wire_code(wire) as u64) << 4) | (fused << 7);
+) -> bool {
+    let kind = if fused == FUSED_HC_POST { 6 } else { 5 };
+    let code = (kind << 3) | (u64::from(io_bf16) << 2) | (wire_code(wire) as u64);
     if !seen_once(seen, code) {
-        return;
+        return false;
     }
     let io = if io_bf16 { "bf16" } else { "f32" };
     let name = if fused == FUSED_HC_POST {
@@ -268,6 +568,7 @@ pub(super) fn report_fused(
         io,
         wire_name(wire)
     );
+    true
 }
 
 // The wire form picks the entry.
@@ -382,6 +683,7 @@ where
 {
     if !p.fused_norm
         || p.broken
+        || a.weight == 0
         || a.ar_round_bf16
         || a.resid_bf16 != a.io_bf16
         || a.out_bf16 != a.io_bf16

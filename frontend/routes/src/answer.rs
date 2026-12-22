@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
-use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice};
+use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, ToolSpec};
 
 /// Validates a body's raw sampling knobs. `model` fills unset ones.
 macro_rules! sampling {
@@ -47,6 +47,7 @@ struct Parsing {
     content: bool,
     tool_choice: ToolChoice,
     guide_choice: ToolChoice,
+    tool_specs: Vec<ToolSpec>,
     allowed_tools: Vec<String>,
     forced_prefix: String,
     thinking_budget: Option<u32>,
@@ -190,11 +191,11 @@ pub(crate) fn sender(
 /// Starts the answer to `prompt` on the model's generator.
 fn start(
     model: &Model,
-    kind: Kind,
+    (kind, echoed): (Kind, String),
     (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
     common: Common,
     echo: Option<EchoPrompt>,
-    parsing: Parsing,
+    mut parsing: Parsing,
     (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
     let generator = model
@@ -208,14 +209,8 @@ fn start(
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
-    let (prompt, visual) = if images.is_empty() {
-        (prompt, None)
-    } else {
-        let (expanded, vis) = generator
-            .prepare_visual(prompt, &images)
-            .map_err(|e| bad(e.to_string(), "messages"))?;
-        (expanded, Some(vis))
-    };
+    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
+        .map_err(|e| bad(e.to_string(), "messages"))?;
     let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
     let echo = echo.map(|mut e| {
         if e.text.is_some() {
@@ -249,6 +244,8 @@ fn start(
         logprobs,
         prompt_logprobs,
         tool_choice: parsing.guide_choice.clone(),
+        tools: std::mem::take(&mut parsing.tool_specs),
+        parallel_tool_calls: parsing.parallel_tools,
         thinking_budget: parsing.thinking_budget,
         cancel: Some(cancel.clone()),
     };
@@ -267,7 +264,7 @@ fn start(
     Ok(Started {
         kind,
         id,
-        model: model.info.name.clone(),
+        model: echoed,
         prompt_tokens,
         stream: common.stream,
         usage: common.stream_options.is_some_and(|o| o.include_usage),
@@ -280,11 +277,14 @@ fn start(
     })
 }
 
-fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
-    let c: Completion = wire::parse(model, body)?;
+fn complete(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
+    let (c, echoed): (Completion, _) = wire::parse_llm(model, request)?;
     let echo_on = c.echo.unwrap_or(false);
     let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;
-    let mut parsing = Parsing::default();
+    let mut parsing = Parsing {
+        parallel_tools: true,
+        ..Parsing::default()
+    };
     let (prompt, prompt_text) = match c.prompt {
         Prompt::Ids(ids) => {
             let text = echo_on.then(|| model.tokens.decode(&ids));
@@ -316,7 +316,7 @@ fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<St
     });
     start(
         model,
-        Kind::Text,
+        (Kind::Text, echoed),
         (prompt, vec![]),
         c.common,
         echo,
@@ -325,8 +325,8 @@ fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<St
     )
 }
 
-fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
-    let mut c: Chat = wire::parse(model, body)?;
+fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<Started, Refusal> {
+    let (mut c, echoed): (Chat, _) = wire::parse_llm(model, request)?;
     let given_tools = c.messages.tools.as_deref().unwrap_or(&[]);
     let allowed_tools: Vec<String> = given_tools
         .iter()
@@ -335,6 +335,18 @@ fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Starte
     let (allow_tools, tool_choice) = match &c.tool_choice {
         Some(choice) => choice.resolve(given_tools)?,
         None => (true, ToolChoice::Auto),
+    };
+    let tool_specs = if allow_tools {
+        given_tools
+            .iter()
+            .map(|t| ToolSpec {
+                name: t.function.name.clone(),
+                parameters: t.function.parameters.clone(),
+                strict: t.function.strict.unwrap_or(false),
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
     if tool_choice != ToolChoice::Auto && c.common.response_format.is_some() {
         return Err(bad(
@@ -371,13 +383,14 @@ fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Starte
         content,
         tool_choice,
         guide_choice,
+        tool_specs,
         allowed_tools,
         forced_prefix,
         thinking_budget,
     };
     start(
         model,
-        Kind::Chat,
+        (Kind::Chat, echoed),
         (prompt, images),
         c.common,
         None,
@@ -899,9 +912,7 @@ pub(crate) fn ask(model: &Model, request: &Request) -> Result<Option<Ask>, Refus
 
 pub(crate) fn completions(slot: &Slot, request: &Request) -> Response {
     let cancel = request.peer.cancel();
-    match with_model(slot, |m| {
-        complete(m, &request.body, (ask(m, request)?, cancel))
-    }) {
+    match with_model(slot, |m| complete(m, request, (ask(m, request)?, cancel))) {
         Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }
@@ -909,7 +920,7 @@ pub(crate) fn completions(slot: &Slot, request: &Request) -> Response {
 
 pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     let cancel = request.peer.cancel();
-    match with_model(slot, |m| chat(m, &request.body, (ask(m, request)?, cancel))) {
+    match with_model(slot, |m| chat(m, request, (ask(m, request)?, cancel))) {
         Ok(started) => started.respond(&request.peer),
         Err(refused) => refused.into(),
     }

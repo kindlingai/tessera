@@ -22,11 +22,14 @@ pub use coalesce::{
 };
 pub use guide::{Allowed, Edit, Guide, Rules};
 pub use gumbel::GumbelKey;
-pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
-pub use lanes::Lanes;
+pub use kept::{
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, KeptGrowSnapshot, SnapTrack,
+};
+pub use lanes::{Lanes, LanesSnapshot};
 pub use marks::{Marks, mark_len};
 pub use place::{
-    Place, open_rank, own_unshard_elems, resolve_activations, resolve_engine, stored_device,
+    Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,
+    stored_device,
 };
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
@@ -489,7 +492,7 @@ pub fn mtp_buckets(cap: usize) -> Vec<usize> {
 }
 
 /// Callback fired with the device tap address once taps finish.
-pub type TapCb<'a> = &'a mut dyn FnMut(u64) -> Result<(), Error>;
+pub type TapCb<'a> = &'a mut dyn FnMut(u64, usize) -> Result<(), Error>;
 
 /// The engine calls that speculative decoders make.
 pub trait Hooks {

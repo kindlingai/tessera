@@ -8,6 +8,7 @@ use tessera_codec_inkling2 as _;
 use tessera_codec_nemotron_parse as _;
 use tessera_codec_nemotron_transcribe as _;
 use tessera_codec_qwen3_asr as _;
+use tessera_codec_qwen35 as _;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +33,7 @@ pub use guide::{
 };
 pub use owned::parse_spec_defaults;
 pub use ranks::ParkedProfile;
+pub use reserve::{DraftAllowance, check_draft_peak, open_target_with_reserve};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
@@ -59,7 +61,6 @@ pub use tessera_speculate::{
 
 // The front end reaches the engine crates only through these.
 pub use tessera_codec as codec;
-pub use tessera_codec_qwen35 as qwen35_codec;
 pub use tessera_device_grid::{arx, p2p, sums, whole};
 pub use tessera_engine_comm as comm;
 #[doc(hidden)]
@@ -85,9 +86,11 @@ macro_rules! metric {
 }
 pub use tessera_graph as graph;
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, MoeShard, Op, Outer, Parts, PathSeg,
-    Placement, Role, Shape, layers, same_text, shard_mode,
+    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, Op, Outer, Parts, PathSeg, Placement,
+    Role, Shape, layers, same_text,
 };
+pub use tessera_graph_passes as graph_passes;
+pub use tessera_graph_passes::{MoeShard, shard_mode};
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
@@ -97,7 +100,9 @@ pub use tessera_lower::{
     Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form, kept_row_widths,
     knobs, labels, rules,
 };
-pub use tessera_mem::{block, ec_mxfp8, fitq, form as storage, mxfp8, rocmfpx, trellis};
+pub use tessera_mem::{
+    block, ec_mxfp8, fitq, form as storage, mxfp8, mxint8_soa, rocmfpx, trellis,
+};
 pub use tessera_registry as registries;
 // The front end's name for `mtp`.
 pub use tessera_models::mtp as mtp_model;
@@ -321,7 +326,7 @@ impl Engine {
         let uncoalesced = if let Some(place) = place {
             let split_g = place.split(&graph, (&recipe.pins, &recipe.sums, &device.knobs))?;
             device = place.device(device);
-            graph = tessera_graph::coalesce_moe_sums(&split_g, place.parts.ranks());
+            graph = tessera_graph_passes::coalesce_moe_sums(&split_g, place.parts.ranks());
             Some(split_g)
         } else {
             None
@@ -495,6 +500,18 @@ impl Engine {
         self.runner.device()
     }
 
+    /// Bytes reserved from the runner budget for a co-resident drafter.
+    #[cfg(test)]
+    pub(crate) fn memory_reserve(&self) -> u64 {
+        self.runner.base().reserve
+    }
+
+    /// Remaining memory budget in bytes, if bounded.
+    #[cfg(test)]
+    pub(crate) fn memory_budget(&self) -> Option<u64> {
+        self.runner.base().avail_budget()
+    }
+
     /// The resolved activation storage form name.
     pub fn activations(&self) -> &'static str {
         self.device.pins.activations.name()
@@ -503,6 +520,42 @@ impl Engine {
     /// The resolved KV cache storage form name.
     pub fn kept(&self) -> &'static str {
         self.device.pins.kept.name()
+    }
+
+    /// Whether `full` logits are exact F32.
+    pub(crate) fn f32_logits(&self) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        f32(p.site_form(Site::Logits).unwrap_or(p.outputs))
+            && p.spots
+                .iter()
+                .all(|s| s.sites.get(&Site::Logits).is_none_or(|&f| f32(f)))
+            && self.graph.entries[self.full]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
+    }
+
+    /// Whether `full` emits non-F32 logits.
+    pub(crate) fn narrow_logits(&self) -> bool {
+        self.vocab.is_some() && !self.f32_logits()
+    }
+
+    /// Whether `sparse_entry` matches `full` F32 head precision.
+    pub(crate) fn f32_sparse(&self, sparse_entry: usize) -> bool {
+        let p = &self.device.pins;
+        let f32 = |f: &'static dyn form::Load| f.name() == form::F32_FORM.name();
+        self.f32_logits()
+            && f32(p.site_form(Site::Matmul).unwrap_or(p.activations))
+            && p.spots.iter().all(|s| {
+                s.activations.is_none_or(f32) && s.sites.get(&Site::Matmul).is_none_or(|&f| f32(f))
+            })
+            && self.graph.entries[sparse_entry]
+                .outputs
+                .iter()
+                .filter(|o| o.role == Role::Logits)
+                .all(|o| self.graph.node(o.node).ty.dtype == DType::F32)
     }
 
     /// How often the plan in place launches each kernel.

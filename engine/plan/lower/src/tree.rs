@@ -125,6 +125,8 @@ pub struct Tree<'a> {
     pub index_rows: Option<(usize, usize)>,
     /// Operand precision for matrix-unit kernels.
     pub compute: Compute,
+    /// Quantized matmul activation preferences (`dense` and `moe`).
+    pub act_dtypes: tessera_kernel_registry::form::ActDtypes,
     /// Spot precision per graph node, when any spot sets one.
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
@@ -358,7 +360,7 @@ impl<'a> Tree<'a> {
         let base_pins = pins;
         let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
         let mut spotted: HashMap<&str, Pins> = HashMap::new();
-        let (roles, role_clash) =
+        let (roles, role_clash, post_f32) =
             pin::output_roles(g, entry, base_pins, labels.as_deref(), &mut spotted);
         let in_moe = moe_nodes(g);
         let exact = pin::exact_f32(g);
@@ -390,6 +392,7 @@ impl<'a> Tree<'a> {
             sizes: sizes.to_vec(),
             kept,
             kept_form: pins.kept,
+            act_dtypes: pins.act_dtypes,
             kept_forms,
             kept_rows: None,
             kept_alloc_rows: None,
@@ -468,15 +471,11 @@ impl<'a> Tree<'a> {
                 {
                     F32_FORM
                 }
-                Op::View(View::Concat) if n.ty.placement == Placement::Partial => {
-                    let f = tree.node(args[0]).form;
-                    let same = |&a| tree.node(a).form.name() == f.name();
-                    if args.iter().all(same) { f } else { F32_FORM }
+                op if let Some(f) =
+                    pin::gather_view_form(&tree, op, n.ty.placement, &args, roles[i]) =>
+                {
+                    f
                 }
-                Op::View(View::Slice { .. }) if roles[i].is_none() => match tree.node(args[0]) {
-                    s if s.term == Term::Stage(Stage::AllReduce) => s.form,
-                    _ => pin::pinned_form(pins, &n.op, None, None, in_moe[i]),
-                },
                 op => pin::pinned_form(pins, op, None, roles[i], in_moe[i]),
             };
             // Kernels read whole blocks, so a row holds whole ones.
@@ -546,7 +545,7 @@ impl<'a> Tree<'a> {
                         roles[i],
                         role_clash[i],
                         masked_topk[i],
-                        exact[i],
+                        exact[i] || post_f32[i],
                         in_moe[i],
                     ),
                     &mut sliced,
@@ -676,14 +675,29 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Number of TP ranks in this lowering (`>= 1`).
+    pub fn ranks(&self) -> usize {
+        self.parts.ranks()
+    }
+
+    /// Whether every rank owns an equal share.
+    pub fn even_parts(&self) -> bool {
+        self.parts.0.windows(2).all(|w| w[0] == w[1])
+    }
+
     /// This rank's part of a split weight.
     pub fn share(&self, t: T) -> Option<Share> {
         self.shares[t.0 as usize]
     }
 
     /// `(ranks, rank, count)` for an overlapping expert window.
-    pub fn overlap_info(&self, whole: usize, extra: u32) -> Option<(usize, usize, usize)> {
+    pub fn overlap_info(&self, whole: usize, extra: u32, tp: u32) -> Option<(usize, usize, usize)> {
         let rank = self.rank as usize;
+        if tp > 1 {
+            let (ep, _, ep_rank) = self.parts.group(tp, rank)?;
+            let (_, count) = Parts::even(ep).overlap_part(whole, extra, ep_rank)?;
+            return Some((ep, ep_rank, count));
+        }
         let (_, count) = self.parts.overlap_part(whole, extra, rank)?;
         Some((self.parts.ranks(), rank, count))
     }

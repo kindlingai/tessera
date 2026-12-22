@@ -2,7 +2,8 @@
 
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{
-    collect_ids, float_weights, host_settings, loopback_links, open_on, req, row, two_place,
+    collect_ids, float_weights, host_settings, loopback_links, open_on, open_ready, req, row,
+    two_place, with_ready_ranks,
 };
 use tessera_engine::{Batch, Engine, Fair, PleConfig, PleRowFormat, PleStore};
 use tessera_graph::Graph;
@@ -273,6 +274,38 @@ fn own_rows_matches_one() {
     agree_mode(q4, false, false);
     agree_mode(ergo, true, false);
     agree_mode(ds41, true, false);
+    let sums = |on: bool, tp: bool| {
+        let mut r = Recipe::default();
+        for (k, v) in [("ranks:own_rows", 4), ("batch:rows", 4)] {
+            r.shape.set(k, v).unwrap();
+        }
+        if on {
+            r.shape.set("shard:own_shared", 1).unwrap();
+        }
+        let cfg = Settings {
+            profile: Some(1),
+            ..host_settings()
+        };
+        let lead = with_ready_ranks(ergo, &r, &cfg, (16, 3, tp), |lead, alone| {
+            let a = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
+            let b = [row(1, 3, 0), row(1, 8, 1), row(0, 4, 4), row(0, 6, 5)];
+            for rs in [&a, &b] {
+                assert_eq!(
+                    (lead.step(rs).unwrap(), lead.last(rs).unwrap()),
+                    (alone.step(rs).unwrap(), alone.last(rs).unwrap())
+                );
+            }
+            assert!(lead.kernels().contains_key("gather_rows"));
+        });
+        let sp = &lead.ranks().unwrap().profiles[0].as_ref().unwrap().spent;
+        sp.get("reduce_scatter").map_or(0, |s| s.count)
+            + sp.get("all_reduce").map_or(0, |s| s.count)
+    };
+    assert!(
+        [true, false]
+            .into_iter()
+            .all(|tp| sums(true, tp) < sums(false, tp))
+    );
 }
 
 #[test]
@@ -281,14 +314,17 @@ fn tapped_own_rows() {
         let mut c = mla::Config::glm53_small();
         (c.stack.taps, c.multimodal) = (vec![1, 2], multimodal);
         let g0 = tessera_graph::trim(&mla::stepper::<mla::RotatedMoe>(&c), 0).unwrap();
-        let (parts, mode) = (tessera_graph::Parts::even(4), tessera_graph::MoeShard::Tp);
-        let sh = tessera_graph::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
+        let (parts, mode) = (
+            tessera_graph::Parts::even(4),
+            tessera_graph_passes::MoeShard::Tp,
+        );
+        let sh = tessera_graph_passes::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
         for g in [
             sh.graph.clone(),
             tessera_engine::split_batch(&sh.graph, 0).unwrap(),
         ] {
-            tessera_graph::verify(&tessera_graph::own_rows(&g).unwrap()).unwrap();
-            tessera_graph::verify(&tessera_graph::own_rows_attn(&g).unwrap()).unwrap();
+            tessera_graph::verify(&tessera_graph_passes::own_rows(&g).unwrap()).unwrap();
+            tessera_graph::verify(&tessera_graph_passes::own_rows_attn(&g).unwrap()).unwrap();
         }
     }
     let graph = || {
@@ -586,20 +622,23 @@ fn stage_owned_budget() {
     let tight = lo;
     assert_eq!(open(16, Memory::Bytes(tight)).0, skipped);
     let [[s0, s1], [c0, c1]] = loopback_links();
-    let (stored, g1, r1) = (float_weights(&g, 5), g.clone(), r.clone());
+    let (g1, r1) = (g.clone(), r.clone());
     let peer = std::thread::spawn(move || {
-        let cfg = mem_cfg(Memory::Bytes(tight));
-        let (w1, p) = (float_weights(&g1, 5), two_place(false));
-        let mut e1 = Engine::open_ranked(g1, 16, (&r1, &cfg), p, s1, Box::new(c1)).unwrap();
-        e1.ready().unwrap();
-        e1.load(&w1).unwrap();
-        e1.follow().unwrap();
+        open_ready(
+            g1,
+            [s1, c1],
+            (16, &r1, &mem_cfg(Memory::Bytes(tight))),
+            (5, false),
+        )
+        .follow()
+        .unwrap();
     });
-    let cfg0 = mem_cfg(Memory::Off);
-    let mut e0 =
-        Engine::open_ranked(g, 16, (&r, &cfg0), two_place(false), s0, Box::new(c0)).unwrap();
-    e0.ready().unwrap();
-    e0.load(&stored).unwrap();
+    let mut e0 = open_ready(
+        g.clone(),
+        [s0, c0],
+        (16, &r, &mem_cfg(Memory::Off)),
+        (5, false),
+    );
     let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
     assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
     finish_rank(e0, peer);
@@ -664,7 +703,8 @@ fn bounded_taps_err() {
 #[test]
 fn ready_rejects_guard_mismatch() {
     use tessera_engine::ds41::{Config, Moe, NonBosGuard, stepper};
-    use tessera_graph::{MoeShard, Parts, shard_with};
+    use tessera_graph::Parts;
+    use tessera_graph_passes::{MoeShard, shard_with};
 
     let base = Config::ds41_small();
     let guarded = |expert| Config {

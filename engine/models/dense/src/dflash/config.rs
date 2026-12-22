@@ -237,6 +237,20 @@ pub enum DraftQuant {
     Int4All,
 }
 
+impl DraftQuant {
+    /// Parses a named draft quantization policy.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "mxfp8" => Some(Self::MxFp8),
+            "bf16" => Some(Self::Bf16),
+            "mxfp8_all" => Some(Self::MxFp8All),
+            "int4" => Some(Self::Int4),
+            "int4_all" => Some(Self::Int4All),
+            _ => None,
+        }
+    }
+}
+
 /// DFlash drafter sizes and conditioning settings.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -301,7 +315,7 @@ pub struct Config {
 
 /// Evenly spaced 0-based target layer indices for `draft_layers`.
 pub fn default_layers(target_layers: u64, draft_layers: u64) -> Vec<u64> {
-    if draft_layers == 0 || target_layers == 0 {
+    if draft_layers == 0 || target_layers == 0 || draft_layers > target_layers {
         return Vec::new();
     }
     if draft_layers == 1 {
@@ -311,7 +325,13 @@ pub fn default_layers(target_layers: u64, draft_layers: u64) -> Vec<u64> {
     let end = target_layers.saturating_sub(3).max(start);
     let span = (end - start) as f64;
     let denom = (draft_layers - 1) as f64;
-    let mut out = Vec::with_capacity(draft_layers as usize);
+    let Ok(cap) = usize::try_from(draft_layers) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(cap).is_err() {
+        return Vec::new();
+    }
     for i in 0..draft_layers {
         let pos = start + ((i as f64 * span) / denom).round() as u64;
         out.push(pos);
@@ -615,18 +635,17 @@ impl Config {
         let target_vocab = TargetVocab::read(k);
         let knobs: Vec<String> = k.or(&["dflash_config.knobs"], Vec::new());
         let quant = match k
-            .or::<Option<String>>(&["dflash_config.quant"], None)
+            .prefer::<Option<String>>(&["draft_quant", "dflash_config.quant"], None)
             .as_deref()
         {
-            None | Some("mxfp8") => DraftQuant::MxFp8,
-            Some("bf16") => DraftQuant::Bf16,
-            Some("mxfp8_all") => DraftQuant::MxFp8All,
-            Some("int4") => DraftQuant::Int4,
-            Some("int4_all") => DraftQuant::Int4All,
-            Some(other) => {
-                k.misfit("quant", format!("unknown draft quant `{other}`"));
-                DraftQuant::MxFp8
-            }
+            None => DraftQuant::MxFp8,
+            Some(name) => match DraftQuant::parse(name) {
+                Some(q) => q,
+                None => {
+                    k.misfit("quant", format!("unknown draft quant `{name}`"));
+                    DraftQuant::MxFp8
+                }
+            },
         };
         let sizes = [vocab, hidden, layers, heads, head_dim, ffn];
         Self {

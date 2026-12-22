@@ -6,7 +6,8 @@ use tessera_engine::Engine;
 use tessera_engine::wasm::Module;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs};
-use tessera_graph::{Composite, F16, MoeShard, Parts};
+use tessera_graph::{Composite, F16, Parts};
+use tessera_graph_passes::MoeShard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Rule, Weight, lower};
@@ -180,13 +181,14 @@ fn module_takes_shards() {
         (256, 2usize, MoeShard::Ep),
         (512, 2, MoeShard::Tp),
         (512, 4, MoeShard::Grid(2)),
+        (512, 4, MoeShard::GridBal(2, 4)),
     ] {
         let mut c = small();
         c.stack.heads = ranks as u64;
         c.stack.ffn = ffn;
         let step = stepper::<RotatedMoe>(&c);
         let sharded =
-            tessera_graph::shard_mode(&step, &Parts::even(ranks), &|_, _, _, _| true, moe)
+            tessera_graph_passes::shard_mode(&step, &Parts::even(ranks), &|_, _, _, _| true, moe)
                 .unwrap()
                 .graph
                 .wired(tessera_graph::DType::F32);
@@ -210,10 +212,14 @@ fn module_takes_shards() {
                     MoeShard::Tp => [0, 32],
                     MoeShard::Ep => [16 * rank, 16],
                     MoeShard::Grid(tp) => [16 * (rank / tp), 16],
-                    MoeShard::EpBal(extra) => {
-                        let (first, count) = Parts::even(ranks)
-                            .overlap_part(32, extra, rank as usize)
-                            .unwrap();
+                    MoeShard::EpBal(extra) | MoeShard::GridBal(_, extra) => {
+                        let (first, count) = match moe {
+                            MoeShard::GridBal(tp, _) => {
+                                Parts::even(ranks).group_overlap(32, tp, extra, rank as usize)
+                            }
+                            _ => Parts::even(ranks).overlap_part(32, extra, rank as usize),
+                        }
+                        .unwrap();
                         [first as u32, count as u32]
                     }
                 };
@@ -221,11 +227,7 @@ fn module_takes_shards() {
                 taken += 1;
             }
             assert_eq!(taken, routed);
-            let sums = plan
-                .steps
-                .iter()
-                .filter(|s| s.kernel.name() == "all_reduce");
-            assert!(sums.count() >= routed);
+            assert!(plan.steps.iter().filter(|s| s.kernel.name() == "all_reduce").count() >= routed);
         }
     }
 }
@@ -321,7 +323,7 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
     let floats: Vec<Tensor> = stored.iter().map(|(t, _)| t.clone()).collect();
     let hidden = c.stack.hidden as usize;
     let sharded = split.then(|| {
-        tessera_graph::shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, moe)
+        tessera_graph_passes::shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, moe)
             .unwrap()
             .graph
             .wired(tessera_graph::DType::F32)

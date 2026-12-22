@@ -29,21 +29,18 @@ use tessera_run::{
 use tessera_steps::hazard::Waves;
 
 mod build;
-#[cfg(test)]
-mod build_test;
-mod fuse_ar;
+pub(crate) mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
-mod io_stage;
+pub(crate) mod io_stage;
 mod kv_shift;
 mod l2;
 mod pager;
 mod replan;
 #[cfg(test)]
-mod replay_test;
+pub(crate) mod replay_test;
 mod sample;
-mod split_ar;
-mod tally;
+pub(crate) mod split_ar;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;
@@ -97,6 +94,8 @@ pub(crate) struct Runner<D: Device> {
     gated: Cell<usize>,
     /// Runs resident steps, once given.
     grid: RefCell<Option<Box<dyn Grid>>>,
+    /// Last resident `(plan_id, swaps, profiling)` opened on `grid`.
+    grid_plan: Option<(u64, u64, bool)>,
     /// Which steps a persistent grid runs.
     resident: Vec<bool>,
     /// Which planned steps carry `TS_MARK()` on this backend.
@@ -173,11 +172,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         ctx.bind_numa();
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
         let mut base = Base::for_settings(settings, &ctx.platform());
-        base.streams = settings.weight_streaming;
-        base.stages = settings.weight_staging;
-        if settings.memory == Memory::Device {
-            base.extend_budget(tessera_gpukit::attic::available(settings));
-        }
+        (base.streams, base.stages) = (settings.weight_streaming, settings.weight_staging);
+        let avail =
+            (settings.memory == Memory::Device).then(|| tessera_gpukit::attic::available(settings));
+        base.set_device_reserve(settings, avail.unwrap_or(0));
         let integrated = ctx.platform().integrated;
         let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory, integrated);
         let mut runner = Self {
@@ -208,6 +206,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             waits: Vec::new(),
             gated: Cell::new(0),
             grid: RefCell::new(None),
+            grid_plan: None,
             resident: Vec::new(),
             planned_marked: Vec::new(),
             step_marked: Vec::new(),
@@ -324,19 +323,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut grid = self.grid.borrow_mut();
         let grid = grid.as_mut().ok_or(Error::Gridless(step))?;
         grid.launch(&plan.steps[step].kernel, &items, &kept, &values)
-    }
-
-    /// Opens the grid for each resident step of `plan`.
-    fn ready(&mut self, plan: &Plan) -> Result<(), Error> {
-        let Some(grid) = self.grid.get_mut().as_mut() else {
-            return Ok(());
-        };
-        for (i, step) in plan.steps.iter().enumerate() {
-            if self.resident[i] {
-                grid.open(&step.kernel, grid::step_layout(plan, step))?;
-            }
-        }
-        Ok(())
     }
 
     /// Holds the device queue for the next launches, if able.
@@ -668,6 +654,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn base_mut(&mut self) -> &mut Base {
         &mut self.base
     }
+    fn attic_bytes(&self) -> u64 {
+        let f = |b: &Buffer| device_buf::<D>(b).attic_bytes();
+        self.base.held.buffers().map(f).sum()
+    }
 
     fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
         self.validate_plan_impl(plan)
@@ -683,7 +673,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
         let ctx = self.ctx;
-        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
+        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j)));
     }
 
     fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {
@@ -711,15 +701,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
-        self.write_staged(slot, src)
+        self.write_staged(slot, src, None)
     }
 
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
-        self.read_staged(slot)
+        self.read_staged(slot, None)
     }
 
     fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
-        self.read_many_staged(slots)
+        self.read_many_staged(slots, None)
     }
 
     fn step_attrs(&self, step: usize) -> Option<KernelAttrs> {
@@ -746,6 +736,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {
         self.check_ready()?;
         *self.grid.get_mut() = Some(grid);
+        self.grid_plan = None;
         self.sync_grid();
         let plan = self.base.plan.clone();
         self.ready(&plan)
@@ -782,20 +773,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         src_addr: u64,
         bytes: usize,
     ) -> Result<(), Error> {
-        self.check_ready()?;
-        let span = self.base.held.span(dst);
-        assert!(
-            dst_byte_off.checked_add(bytes).is_some_and(|e| e <= span),
-            "copy_from past slot"
-        );
-        let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        self.invalidate_mx4_kn(Some((at, bytes)))?;
-        self.base.held.mark_slot_written(dst);
-        self.ctx.copy_d2d(at, src_addr, bytes)?;
-        if bytes > 0 && at != src_addr {
-            self.fence.mark(self.ctx, self.ctx.note_queued());
-        }
-        Ok(())
+        self.copy_from_impl(dst, dst_byte_off, src_addr, bytes, None)
     }
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
@@ -871,7 +849,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
-        self.upload_weight_impl(weight, slot, bytes)
+        self.upload_weight_impl(weight, slot, bytes, None)
     }
 
     fn upload_held_weight(
@@ -882,7 +860,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         slot_bytes: usize,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes)
+        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes, None)
     }
 
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
@@ -932,7 +910,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.run_tap_stage(op)
     }
     fn kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, Error> {
-        self.run_kv_bulk(op)
+        self.run_kv_bulk(op, None)
     }
     fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         self.stash_frame(spans)

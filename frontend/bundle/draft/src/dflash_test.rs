@@ -170,6 +170,7 @@ fn config_and_names() {
     let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
     assert_eq!(claims4.len(), g4.weights.len());
     assert_eq!(claims4[0].name, "tok_embeddings.weight");
+    assert_eq!(shared_rules(&[sl("model.word_embeddings.weight", &[256, 64])]), vec![("embed".into(), "model.word_embeddings".into())]);
     let dp4 = |h| draft_pins(&g4, &ov4, 2, &[&rules4], DraftQuant::MxFp8, h);
     let (pins4, q4_p) = (dp4(None).unwrap(), dp4(Some("q4_0")).unwrap());
     assert!(dp4(Some("int4_g32")).is_err() && pin_form(&g4, &q4_p, "head") == Some("q4_0"));
@@ -247,7 +248,8 @@ fn check_mxfp8_quant() {
     ] {
         let got = h(&ov, q, None).unwrap();
         let pf = |n| pin_form(&g, &got, n);
-        assert_eq!((pf("fc"), pf("layers.0.q")), (Some(fc), Some(l0)));
+        let got5 = [pf("fc"), pf("candidate_selector.hidden_projection"), pf("layers.0.q"), pf("layers.0.attention_conv.kernel_projection"), pf("candidate_selector.predecessor_codebook")];
+        assert_eq!(got5, [Some(fc), Some(fc), Some(l0), Some(l0), Some("bf16")]);
     }
     use DraftQuant::{Bf16, MxFp8};
     let (d2, mut t2) = mxfp8_slices();
@@ -417,7 +419,6 @@ fn melded_offer_and_rules() {
         st.f32(name, shape, &vals);
     }
     st.write(&path);
-
     let f_direct = open_melded(&path).unwrap().expect("direct");
     let f_dir = open_melded(&dir).unwrap().expect("dir");
     let target = target(256, 64);
@@ -431,7 +432,6 @@ fn melded_offer_and_rules() {
     assert_eq!(&f2[0..36], &fc_full[18..54]);
     assert!(melded.raw_span("fc.weight").unwrap().is_none());
     assert_eq!(melded.raw_span("norm.weight").unwrap().unwrap().shape, [64]);
-
     let tgt = Mock(vec![
         sl("model.llm.embed.weight", &[256, 64]),
         sl("model.llm.embed_norm.weight", &[64]),
@@ -443,7 +443,6 @@ fn melded_offer_and_rules() {
     let ovs = ov.slices();
     let no_v = |s: &Slice| s.name == "model.llm.norm.weight" || s.name.contains("visual");
     assert!(!ovs.iter().any(no_v));
-
     let offered = Offered::value("melded", json);
     let mut keys = Keys::new(std::slice::from_ref(&offered));
     let cfg = Config::read(&mut keys, &target, 1, 64);
@@ -590,10 +589,22 @@ fn check_host_embed() {
     // Atomic rename keeps pinned inode reading own_v.
     std::fs::write(&tmp, vec![0xFFu8; 512]).unwrap();
     std::fs::rename(&tmp, &mp).unwrap();
-    assert_eq!(
-        own_s.fill_tokens(&[1], 1).unwrap().floats().unwrap(),
-        &own_v[8..16]
-    );
+    assert_eq!(own_s.fill_tokens(&[1], 1).unwrap().floats().unwrap(), &own_v[8..16]);
+    let mut bv = St::default();
+    bv.meta(serde_json::json!({"format": "exlr8-v4"}))
+        .raw("model.word_embeddings.weight", "BF16", &[4, 8], &bf)
+        .zeros("lm_head.weight", "F32", &[4, 8])
+        .write(&dir.join("dense/exlr8-vocab.safetensors"));
+    let b_off = offer(&dir, None).unwrap();
+    let bo = Overlay::new(&d_off, b_off.as_ref());
+    let br = shared_rules(&bo.slices());
+    let mut sb = PleStore::open(he(&cfg, &ov, &[], &bo, &br).unwrap().unwrap()).unwrap();
+    assert_eq!(sb.fill_tokens(&[2], 1).unwrap().floats().unwrap(), &vals[16..24]);
+    let bj = r#"{"block_size":16,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":2,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"mask_token_id":99,"target_layer_ids":[1,5]}}"#;
+    let (ma, mb) = (Mock(draft_slices(2)), Mock(vec![sl("model.word_embeddings.weight", &[256, 64]), sl("lm_head.weight", &[256, 64])]));
+    let (g, sls) = (stepper::<Norm>(&read_cfg(bj, &target(256, 64))), Overlay::new(&ma, &mb).slices());
+    let c = names::resolve(&g, &sls, &[&shared_rules(&sls)]).unwrap();
+    assert_eq!((c.len(), c[0].name.as_str()), (g.weights.len(), "model.word_embeddings.weight"));
 }
 
 #[test]

@@ -71,6 +71,10 @@
           "takes": true
         },
         {
+          "flag": "--max-body",
+          "takes": true
+        },
+        {
           "flag": "--api-key",
           "takes": true
         },
@@ -180,6 +184,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -304,6 +312,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -509,6 +521,10 @@
           "takes": true
         },
         {
+          "flag": "--max-body",
+          "takes": true
+        },
+        {
           "flag": "--api-key",
           "takes": true
         },
@@ -618,6 +634,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -742,6 +762,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -996,6 +1020,16 @@
       "words": false,
       "commands": {}
     },
+    "registries": {
+      "flags": [
+        {
+          "flag": "--json",
+          "takes": false
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
     "size": {
       "flags": [
         {
@@ -1020,6 +1054,10 @@
         },
         {
           "flag": "--max-connections",
+          "takes": true
+        },
+        {
+          "flag": "--max-body",
           "takes": true
         },
         {
@@ -1132,6 +1170,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -1256,6 +1298,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -1543,6 +1589,10 @@
           "takes": true
         },
         {
+          "flag": "--max-body",
+          "takes": true
+        },
+        {
           "flag": "--api-key-file",
           "takes": true
         },
@@ -1648,6 +1698,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -1772,6 +1826,10 @@
         },
         {
           "flag": "--draft",
+          "takes": true
+        },
+        {
+          "flag": "--draft-quant",
           "takes": true
         },
         {
@@ -2010,6 +2068,10 @@
               "takes": true
             },
             {
+              "flag": "--draft-quant",
+              "takes": true
+            },
+            {
               "flag": "--spec-adaptive",
               "takes": false
             },
@@ -2104,6 +2166,10 @@
               "takes": true
             },
             {
+              "flag": "--draft-quant",
+              "takes": true
+            },
+            {
               "flag": "--spec-adaptive",
               "takes": false
             },
@@ -2183,6 +2249,10 @@
               "takes": false
             },
             {
+              "flag": "--jsonl",
+              "takes": false
+            },
+            {
               "flag": "--language",
               "takes": true
             },
@@ -2224,6 +2294,10 @@
             },
             {
               "flag": "--max-connections",
+              "takes": true
+            },
+            {
+              "flag": "--max-body",
               "takes": true
             },
             {
@@ -2336,6 +2410,10 @@
             },
             {
               "flag": "--kv-dtype",
+              "takes": true
+            },
+            {
+              "flag": "--act-dtype",
               "takes": true
             },
             {
@@ -2460,6 +2538,10 @@
             },
             {
               "flag": "--draft",
+              "takes": true
+            },
+            {
+              "flag": "--draft-quant",
               "takes": true
             },
             {
@@ -2762,6 +2844,18 @@
     },
     {
       "method": "POST",
+      "path": "/v1/live/sessions",
+      "workload": "live",
+      "generation": false
+    },
+    {
+      "method": null,
+      "path": "/v1/live/sessions/",
+      "workload": "live",
+      "generation": false
+    },
+    {
+      "method": "POST",
       "path": "/v1/messages",
       "workload": "llm",
       "generation": true
@@ -2812,6 +2906,7 @@
   ],
   "recipe": {
     "remote_allow": [
+      "act_dtype",
       "allow_weight_streaming",
       "attic",
       "bounded_kv",
@@ -2822,6 +2917,7 @@
       "default_thinking_budget",
       "diarizer_manifest",
       "draft_head_dtype",
+      "draft_quant",
       "draft_shape",
       "dtype",
       "explain_lowering",

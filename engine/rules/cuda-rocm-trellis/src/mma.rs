@@ -59,16 +59,17 @@ fn dtr_pick(t: &TrellisMma) -> DtrPick {
     let k4 = Some("MMA_ONLY_DTR_K4");
     let (names, tiled) = match (t.bits, t.book, t.turned) {
         _ if is_q7x(t.book) => (["dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"], true),
+        _ if t.m1f_db => return one(["dtr_m1f1_db", "dtr_m1f2_db"][ti], true, None),
         _ if is_mul1_f16(t.book) => (["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"], true),
         (9, ..) => (["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"], false),
-        (k2, book, _) if is_k2_form(k2, book) => {
-            let spec = is_k2_spec(k2, book);
-            (["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"], spec)
-        }
         (8, 0, false) if t.tile == 8 => return one(["dtr_k4_p1", "dtr_k4_p1s"][s], true, k4),
         (8, 0 | 1, true) => return one(DTR_K4[t.book as usize][2 * ti + s], true, k4),
         (8, 2, true) => return one(DTR_K4[2][2 * ti + s], true, Some("MMA_ONLY_DTR_PMCGX")),
         (8, 4, true) => return one(DTR_K4[3][2 * ti + s], true, Some("MMA_ONLY_DTR_PMUL1X")),
+        (k2, book, _) if is_k2_form(k2, book) || is_dtr_spec(k2, book) => (
+            ["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"],
+            is_dtr_spec(k2, book),
+        ),
         _ => {
             let entry = ["dtr_gen1", "dtr_gen2", "dtr_gen4"][ti];
             return DtrPick {
@@ -138,13 +139,17 @@ fn gen1_groups() -> usize {
         .min(SM_SHARED / DTR_SMEM)
 }
 
+fn is_dtr_spec(bits: u32, book: u32) -> bool {
+    !is_mul1_f16(book) && !is_q7x(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
+}
+
 pub(crate) fn is_k2_spec(bits: u32, book: u32) -> bool {
-    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
+    is_k2_form(bits, book) && is_dtr_spec(bits, book)
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {
     let p = dtr_pick(t);
-    let spec_k2 = is_k2_spec(t.bits, t.book);
+    let spec_k2 = p.only.is_none() && is_dtr_spec(t.bits, t.book);
     let def = if p.tiled {
         ["DTR_T1_BLK", "DTR_T2_BLK", "DTR_T4_BLK"]
             [usize::from(t.tile > 8) + usize::from(t.tile > 16)]
@@ -154,6 +159,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
     let fit = p.fit.then(gen1_groups);
     let mut defs = vec![("MMA_ONLY_KIND", 1)];
     defs.extend(t.min_blocks.map(|v| v as usize).or(fit).map(|v| (def, v)));
+    defs.extend(t.m1f_db.then_some(("MMA_M1F_DB", 1)));
     if is_mul1_f16(t.book) || is_q7x(t.book) {
         let [k_def, t_def, s_def] = if is_mul1_f16(t.book) {
             ["MMA_ONLY_M1F", "MMA_M1F_TURNED", "MMA_M1F_SPLIT"]
@@ -167,7 +173,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
         ]);
     } else if let Some(only) = p.only {
         defs.push((only, 1));
-    } else if is_k2_form(t.bits, t.book) {
+    } else if is_k2_form(t.bits, t.book) || spec_k2 {
         defs.push(("MMA_ONLY_K2_GEN", 1));
         if t.bits == 9 {
             defs.push(("TRELLIS_K4P5", 1));
@@ -272,13 +278,17 @@ dtr_mma_kernel! {
         emits: mma_emits,
         rocm_needs: |t: &TrellisMma| rocm_small_needs(t.tile),
         cuda_smem: |t: &TrellisMma| {
+            if t.m1f_db {
+                // The split counter reuses btab[0].
+                return (2048 + 2 * 256 * t.bits as usize) * 4;
+            }
             let base = if is_mul1_f16(t.book) {
                 DTR_WIDE_SMEM
             } else if is_q7x(t.book) && t.tile < 32 {
                 (2048 + 2 * 128 * t.bits as usize) * 4
             } else if t.bits == 9 {
                 DTR_SMEM + 1024
-            } else if is_k2_spec(t.bits, t.book) && t.tile < 32 {
+            } else if dtr_pick(t).only.is_none() && is_dtr_spec(t.bits, t.book) && t.tile < 32 {
                 (2048 + 2 * 256 * t.bits as usize) * 4
             } else {
                 DTR_SMEM
@@ -292,6 +302,7 @@ dtr_mma_kernel! {
         load: mma_load,
         extra: {
             x_bf16: bool,
+            m1f_db: bool,
             epi: u32,
             o_bf16: bool,
         }
@@ -528,6 +539,7 @@ fn dtr_pre_source(t: &TrellisPreMma) -> Source {
     let mut defs = prefill_defs(false, t.mx8, only_k4, blk, [false, t.y_bf16, t.o_bf16]);
     defs.extend((t.swizzle != 16).then_some(("DTR_PRE_SWIZZLE", t.swizzle)));
     defs.extend((t.out_stream_mb != 8).then_some(("DTR_OUT_STREAM_MB", t.out_stream_mb)));
+    defs.extend((t.w_keep_l2 != 0).then_some(("DTR_W_KEEP_L2", t.w_keep_l2)));
     defs.extend((t.a8 != 0).then_some(("DTR_A8", t.a8 as usize)));
     if !only_k4 {
         let (bits, book) = if k2 { (t.bits, t.book) } else { pgen_branch(t) };
@@ -576,18 +588,16 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
     let pmcgx_fast = t.mx8 && t.ks == 1 && !t.rot_out && t.bits == 8 && t.book == 2;
     let small_k2 = is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4);
     match (t.tile, t.mx8, small_k2) {
-        (32, true, true) => 20_736,
-        (32, true, false) => 25_088,
+        (32, true, _) => 20_736,
         (64, true, true) => (4352 + 512 * w) * 4,
         (64, true, false) if pmcgx_fast => 17_408,
-        (64, true, false) if t.ks > 1 => 20_736,
+        (64, true, false) => 20_736,
         (96, true, true) => (6528 + 512 * w) * 4,
-        (96, true, false) if t.ks > 1 => 26_128,
-        (96, true, false) => 42_496,
+        (96, true, false) => 26_128,
         (128, true, true) => (8704 + 512 * w) * 4,
         (128, true, false) if pmcgx_fast => 34_816,
         (128, true, false) => 34_832,
-        (_, true, _) => 33_792,
+        (_, true, _) => 20_736,
         (32, false, true) => 24_576,
         (32, false, false) => 32_768,
         (96, false, true) => 24_576 + 2048 * w,
@@ -620,6 +630,7 @@ dtr_mma_kernel! {
             swizzle: usize,
             a8: u32,
             out_stream_mb: usize,
+            w_keep_l2: usize,
         }
     }
 }

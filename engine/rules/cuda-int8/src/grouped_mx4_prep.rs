@@ -13,11 +13,13 @@ const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
 const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
 const WIDE_CUH: &str = include_str!("grouped_mx4_wide.cuh");
 const PLANAR_CUH: &str = include_str!("grouped_mx4_planar.cuh");
+const T3_RES_CUH: &str = include_str!("grouped_mx4_t3_res.cuh");
 const MX4_LOCAL: &[(&str, &str)] = &[
     ("grouped_mx4_res.cuh", RES_CUH),
     ("grouped_mx4_dm256.cuh", DM256_CUH),
     ("grouped_mx4_planar.cuh", PLANAR_CUH),
     ("grouped_mx4_wide.cuh", WIDE_CUH),
+    ("grouped_mx4_t3_res.cuh", T3_RES_CUH),
 ];
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const THREADS: usize = 256;
@@ -25,9 +27,60 @@ pub(crate) const THREADS_RES256: usize = 512;
 pub(crate) const BN_WIDE: usize = 256;
 pub(crate) const SMEM_RES256: usize = 97_024;
 pub(crate) const SMEM_RES128: usize = 49_408;
+pub(crate) const SMEM_HQ64: usize = 48_128;
 pub(crate) const DMR_MAX_M: usize = 1024;
 pub(crate) const RES_MAX_K: usize = 576;
 pub(crate) const BN_WIDE384: usize = 384;
+pub(crate) const DMIX_GN_AUTO: u32 = 5;
+pub(crate) fn planar_dmix_ok(
+    s: &PickSite,
+    out: &dyn Stored,
+    req: usize,
+    hq: usize,
+    hq_max_rpe: usize,
+) -> bool {
+    let (res, stripe) = planar_dmix_cfg(s, req, hq, hq_max_rpe);
+    let align = if res == 2 { stripe } else { TILE };
+    out.name() == "bf16"
+        && s.n().is_multiple_of(align)
+        && s.k().is_multiple_of(64)
+        && s.k() <= RES_MAX_K
+}
+pub(crate) fn planar_dmix_cfg(
+    s: &PickSite,
+    req: usize,
+    hq: usize,
+    hq_max_rpe: usize,
+) -> (u8, usize) {
+    if req == 3 {
+        return (3, TILE);
+    }
+    if hq != 0
+        && req != 2
+        && s.rows <= s.count().saturating_mul(hq_max_rpe)
+        && s.n().is_multiple_of(TILE)
+    {
+        let stripe = hq.max(TILE);
+        return (4, stripe.next_multiple_of(TILE).min(s.n()));
+    }
+    (2, BN_WIDE)
+}
+pub(crate) fn dmix_gn_eff(
+    req: usize,
+    planar: bool,
+    res: u8,
+    rows: usize,
+    count: usize,
+    max_rpe: usize,
+) -> u32 {
+    if req > 0 {
+        req as u32
+    } else if planar && res == 2 && max_rpe != 0 && rows <= count.saturating_mul(max_rpe) {
+        DMIX_GN_AUTO
+    } else {
+        0
+    }
+}
 pub(crate) fn use_dmix_res_raw(req: usize, out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {
     if req == 0 || k > RES_MAX_K || !n.is_multiple_of(TILE) {
         return 0;
@@ -55,14 +108,27 @@ pub(crate) const BM_SMALL: usize = 64;
 pub(crate) const BM_LARGE: usize = 256;
 pub(crate) const BK: usize = 32;
 const SMEM_BN256: usize = 41_792;
+const SMEM_R2Q_BM64: usize = 44_368;
+const SMEM_DM256_SQM64: usize = 47_184;
 const SMEM_RES: usize = 47_520;
 const SMEM_GU256: usize = 46_144;
 
-pub(crate) const fn mx4_smem(tile_m: usize, gu_q: bool, dmix_bn256: bool, dmix_res: bool) -> usize {
+pub(crate) const fn mx4_smem(
+    tile_m: usize,
+    gu_q: bool,
+    relu2: bool,
+    dmix_bn256: bool,
+    sq_f32: bool,
+    dmix_res: bool,
+) -> usize {
     if dmix_res {
         SMEM_RES
     } else if gu_q && tile_m == BM_LARGE {
         SMEM_GU256
+    } else if gu_q && relu2 && tile_m == BM_SMALL {
+        SMEM_R2Q_BM64
+    } else if dmix_bn256 && sq_f32 && tile_m == BM_SMALL {
+        SMEM_DM256_SQM64
     } else if dmix_bn256 {
         SMEM_BN256
     } else {
@@ -101,6 +167,8 @@ pub(crate) fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static 
 
 pub(crate) fn dmres_entry(mode: u8, sorted: bool, planar: bool, out_f32: bool) -> &'static str {
     match (mode, sorted, planar, out_f32) {
+        (4, false, true, _) => "ds41_mx4_dmhq64p_bf16",
+        (4, true, true, _) => "ds41_mx4_dmhq64p_sq",
         (3, false, true, _) => "ds41_mx4_dmr128p_bf16",
         (3, true, true, _) => "ds41_mx4_dmr128p_sq",
         (3, false, false, _) => "ds41_mx4_dmr128_bf16",
@@ -623,6 +691,13 @@ impl PickSite {
     pub fn shared(&self) -> bool {
         self.share.is_some()
     }
+    pub(crate) fn grid_fits_u32(&self) -> bool {
+        let max_y = self
+            .count()
+            .saturating_add(self.rows.div_ceil(BM_SMALL))
+            .saturating_mul(2);
+        self.n().div_ceil(32).saturating_mul(max_y) <= u32::MAX as usize
+    }
 }
 
 pub struct MixMatch {
@@ -828,6 +903,49 @@ pub(crate) fn peel_up_clamp(tree: &Tree, node: T, lim: f32) -> Option<T> {
         }
         _ => None,
     }
+}
+
+pub fn match_swiglu_pair(tree: &Tree, at: T) -> Option<(PickSite, T, f32)> {
+    let node = tree.node(at);
+    if node.term != Term::Stage(Stage::Mul) {
+        return None;
+    }
+    let (a, b) = (node.args[0], *node.args.get(1)?);
+    let silu = Term::Stage(Stage::Act(Act::Silu));
+    for (cand, other) in [(a, b), (b, a)] {
+        let cnode = tree.node(cand);
+        if cand == other || tree.root(cand) || tree.root(other) || cnode.term != silu {
+            continue;
+        }
+        let g_in = cnode.args[0];
+        if tree.root(g_in) {
+            continue;
+        }
+        let (gate_mat, up_mat, lim) = match tree.node(g_in).term {
+            Term::Stage(Stage::Min(hi)) if hi > 0.0 => {
+                let gmat = tree.node(g_in).args[0];
+                let Some(umat) = peel_up_clamp(tree, other, hi) else {
+                    continue;
+                };
+                if tree.root(gmat) || tree.root(umat) {
+                    continue;
+                }
+                (gmat, umat, hi)
+            }
+            _ => (g_in, other, 0.0f32),
+        };
+        let (Some(gs), Some(us)) = (
+            match_mx4_pick_any(tree, gate_mat, 1, Some(MAX_EXPERTS)),
+            match_mx4_pick_any(tree, up_mat, 1, Some(MAX_EXPERTS)),
+        ) else {
+            continue;
+        };
+        let key = |s: &PickSite| (s.x, s.ids, s.dims, s.share, s.planar);
+        if key(&gs) == key(&us) {
+            return Some((gs, us.w, lim));
+        }
+    }
+    None
 }
 
 pub(crate) fn use_dmr_bm64(

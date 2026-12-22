@@ -316,23 +316,36 @@ pub(crate) fn resolve_target_vocab(
         tessera_exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
             .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
     }
+    let root_path = (raw_draft_dir != draft_dir && raw_draft_dir != target_dir)
+        .then(|| raw_draft_dir.join(&tv.file));
     let override_path = draft_dir.join(&tv.file);
-    if tessera_exlr8::is_headers(draft_dir) && override_path.is_file() {
-        return Ok(override_path);
+    if tessera_exlr8::is_headers(draft_dir) {
+        if let Some(root) = root_path.filter(|p| p.is_file()) {
+            return Ok(root);
+        }
+        if override_path.is_file() {
+            return Ok(override_path);
+        }
+        return Err(format!(
+            "target_vocab override check failed: {}: file not found ({hint})",
+            override_path.display()
+        )
+        .into());
     }
-    let first = tessera_exlr8::verify_sha256(&override_path, &tv.sha256, None);
-    if first.is_ok() {
-        return Ok(override_path);
-    }
-    if raw_draft_dir != draft_dir && raw_draft_dir != target_dir {
-        let root_path = raw_draft_dir.join(&tv.file);
-        if root_path.is_file() && tessera_exlr8::verify_sha256(&root_path, &tv.sha256, None).is_ok()
-        {
-            return Ok(root_path);
+    let mut root_err = None;
+    if let Some(root) = root_path.filter(|p| p.is_file()) {
+        match tessera_exlr8::verify_sha256(&root, &tv.sha256, None) {
+            Ok(()) => return Ok(root),
+            Err(e) => root_err = Some(e),
         }
     }
-    first.map_err(|e| format!("target_vocab override check failed: {e} ({hint})"))?;
-    Ok(override_path)
+    match tessera_exlr8::verify_sha256(&override_path, &tv.sha256, None) {
+        Ok(()) => Ok(override_path),
+        Err(e) => {
+            let e = root_err.unwrap_or(e);
+            Err(format!("target_vocab override check failed: {e} ({hint})").into())
+        }
+    }
 }
 
 const D2T_NAMES: [&str; 4] = ["d2t", "model.d2t", "d2t.weight", "model.d2t.weight"];
@@ -461,7 +474,9 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
             && is_embed(&s.name)
             && (stem.ends_with(".embed")
                 || stem == "tok_embeddings"
-                || stem.ends_with(".tok_embeddings"))
+                || stem.ends_with(".tok_embeddings")
+                || stem == "word_embeddings"
+                || stem.ends_with(".word_embeddings"))
         {
             rules.push(("embed".into(), stem.into()));
             embed = true;
@@ -518,4 +533,30 @@ pub(crate) fn resolve_baked_dir<'a>(target: &Path, draft: &'a Path) -> Cow<'a, P
         true => Cow::Owned(b),
         false => Cow::Borrowed(draft),
     }
+}
+
+/// Drops stale `markov_rank` if markov tensors are absent.
+pub(crate) fn strip_stale_markov(
+    over: &mut tessera_bundle_core::Overrides,
+    plain: Option<&dyn Offer>,
+) {
+    if let Some(o) = plain
+        && !o.slices().iter().any(|s| s.name.contains("markov_head."))
+    {
+        over.set("config.json", "markov_rank", 0.into());
+    }
+}
+
+/// Applies explicit `draft_quant` overrides from config overrides.
+pub(crate) fn apply_quant_override(
+    over: &tessera_bundle_core::Overrides,
+    quant: &mut tessera_engine::dflash::DraftQuant,
+) -> Result<()> {
+    if let Ok(Some(q)) = over.read("config.json", None, |k| {
+        k.prefer::<Option<String>>(&["draft_quant", "dflash_config.quant"], None)
+    }) {
+        *quant = tessera_engine::dflash::DraftQuant::parse(&q)
+            .ok_or_else(|| format!("unknown draft quant `{q}`"))?;
+    }
+    Ok(())
 }

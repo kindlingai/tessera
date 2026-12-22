@@ -8,7 +8,6 @@ description = "Links every lowering rule crate"
 
 [dependencies]
 tessera-automod = { workspace = true }
-tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
@@ -51,6 +50,7 @@ tessera-tree-kda = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }

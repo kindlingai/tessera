@@ -338,9 +338,16 @@ impl<'a> Cover<'a> {
                     let cols = n.shape.last().copied().unwrap_or(1).max(1);
                     let rows = len / cols;
                     let widths = self.tree.gather_widths(src, t, cols);
+                    let wire = match n.form.name() {
+                        "f32" => self.tree.wire(t).unwrap_or(tessera_graph::DType::F32),
+                        "bf16" => self.tree.wire(t).unwrap_or(tessera_graph::DType::Bf16),
+                        "f16" => tessera_graph::DType::Bf16,
+                        _ => tessera_graph::DType::F32,
+                    };
                     let gather = AllGather {
                         len,
                         rows,
+                        wire,
                         bf16,
                         widths,
                     };
@@ -935,6 +942,10 @@ fn stand_in(d: &Draft) -> Step {
 
 /// Whether a kernel is a tree, asked once per name.
 fn made(d: &Draft) -> bool {
+    // Hand-written text may not support this lane count.
+    if d.kernel.needs().compiler {
+        return false;
+    }
     // Building a body costs more than the cover.
     static MADE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
     let name = d.kernel.name();

@@ -11,7 +11,7 @@ use tessera_tasks::api::{GenerateImage, Info, SamplingDefaults, Speech, StreamAs
 
 mod bounded;
 pub(crate) mod clef;
-pub(crate) mod diarize;
+pub(crate) mod detect;
 pub(crate) mod draft;
 pub(crate) mod embed;
 pub(crate) mod generate;
@@ -34,6 +34,8 @@ pub(crate) mod intake;
 mod intake_test;
 #[cfg(test)]
 mod priority_test;
+#[cfg(test)]
+mod reserve_test;
 
 tessera_frontend_registry::registry! {
     /// Every serve task entry, by task and pick.
@@ -342,6 +344,8 @@ impl<'a> Load<'a> {
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
             default_sampling: self.sampling,
+            slots: Some(self.options.slots),
+            kv_cache_tokens: self.options.kv_cache_tokens,
             speech: beside.speech,
             stream_asr: beside.asr,
             strict: self.options.strict,
@@ -395,6 +399,16 @@ pub fn names() -> Vec<&'static str> {
     unique(sorted().into_iter().map(|e| e.task), |t| t)
 }
 
+/// Resolves a `--task` name, aliasing `diarize` to `transcribe`.
+pub fn resolve(name: &str) -> Option<&'static str> {
+    let name = if name == "diarize" {
+        "transcribe"
+    } else {
+        name
+    };
+    names().into_iter().find(|t| *t == name)
+}
+
 /// The flag `name` that some entry owns.
 pub fn owned(name: &str) -> Option<&'static Flag> {
     sorted()
@@ -424,15 +438,14 @@ pub(crate) fn usage() -> String {
 
 /// Registered `/v1/` routes for `task`.
 fn endpoints_of(task: &str) -> Vec<&'static str> {
-    let workload = match task {
-        "generate" => "llm",
-        other => other,
+    let matches = |w: Option<&str>| match task {
+        "generate" => w == Some("llm"),
+        "transcribe" => matches!(w, Some("transcribe" | "diarize")),
+        other => w == Some(other),
     };
     let mut paths: Vec<&'static str> = tessera_routes::ROUTES
         .iter()
-        .filter(|r| {
-            r.workload == Some(workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/')
-        })
+        .filter(|r| matches(r.workload) && r.path.starts_with("/v1/") && !r.path.ends_with('/'))
         .map(|r| r.path)
         .collect();
     paths.sort_unstable();
@@ -697,4 +710,153 @@ pub(crate) fn enrich_memory_error(options: &Options, err: String) -> String {
         ));
     }
     out
+}
+
+/// Result of attempting a draft-only swap before full pair reload.
+pub(super) enum DraftSwap<D> {
+    Kept(D, Box<tessera_engine::Recipe>, Option<String>),
+    Rebudget(Option<String>),
+}
+
+/// Reopened target/drafter pair and its installed reserve allowance.
+pub(super) struct RebuiltPair<E, D, K> {
+    pub(super) engine: E,
+    pub(super) drafter: D,
+    pub(super) extra: K,
+    pub(super) recipe: tessera_engine::Recipe,
+    pub(super) draft_recipe: tessera_engine::Recipe,
+    pub(super) reserved: tessera_engine::DraftAllowance,
+    pub(super) err: Option<String>,
+}
+
+/// Reopens a replacement drafter, checking budget before warming it.
+pub(super) fn reopen_draft_checked<D>(
+    (current, next): (&tessera_engine::Recipe, tessera_engine::Recipe),
+    (settings, max_rows, allowance): (&Settings, Option<usize>, tessera_engine::DraftAllowance),
+    mut open: impl FnMut(&tessera_engine::Recipe) -> Result<D, String>,
+    (attic, peak): (impl Fn(&D) -> u64, impl Fn(&D, Option<usize>) -> u64),
+    mut warm: impl FnMut(&mut D) -> Result<(), String>,
+) -> Result<(D, tessera_engine::Recipe, Option<String>), String> {
+    tune::reopen(current, next, |r| {
+        let mut d = open(r)?;
+        tessera_engine::check_draft_peak(settings, max_rows, allowance, attic(&d), |p| {
+            peak(&d, p)
+        })?;
+        warm(&mut d)?;
+        Ok(d)
+    })
+}
+
+/// Swaps a DFlash drafter, rejecting before drop if credited.
+pub(super) fn swap_dflash_draft<D>(
+    drafter: D,
+    (current, next): (&tessera_engine::Recipe, tessera_engine::Recipe),
+    (settings, max_rows, allowance): (&Settings, Option<usize>, tessera_engine::DraftAllowance),
+    open: impl FnMut(&tessera_engine::Recipe) -> Result<D, String>,
+    measure: (impl Fn(&D) -> u64, impl Fn(&D, Option<usize>) -> u64),
+    warm: impl FnMut(&mut D) -> Result<(), String>,
+) -> Result<(D, tessera_engine::Recipe, bool, Option<String>), String> {
+    if settings.memory == tessera_engine::Memory::Device && allowance.charge < allowance.peak {
+        let msg = "drafter reload requires full restart when target relies on draft attic credit";
+        return Ok((drafter, current.clone(), false, Some(msg.into())));
+    }
+    drop(drafter);
+    let (d, now, err) = reopen_draft_checked(
+        (current, next),
+        (settings, max_rows, allowance),
+        open,
+        measure,
+        warm,
+    )?;
+    Ok((d, now, true, err))
+}
+
+/// Tries a draft-only swap, signaling rebudget if backing is lost.
+pub(super) fn try_draft_swap<D>(
+    (current, next): (&tessera_engine::Recipe, &tessera_engine::Recipe),
+    (settings, max_rows, allowance): (&Settings, Option<usize>, tessera_engine::DraftAllowance),
+    mut open: impl FnMut(&tessera_engine::Recipe) -> Result<D, String>,
+    (attic, peak): (impl Fn(&D) -> u64, impl Fn(&D, Option<usize>) -> u64),
+    mut finish: impl FnMut(&mut D) -> Result<(), String>,
+) -> Result<DraftSwap<D>, String> {
+    enum TryErr {
+        Reserve,
+        Other(String),
+    }
+    let mut attempt = |r: &tessera_engine::Recipe| -> Result<D, TryErr> {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut d = open(r).map_err(TryErr::Other)?;
+            tessera_engine::check_draft_peak(settings, max_rows, allowance, attic(&d), |p| {
+                peak(&d, p)
+            })
+            .map_err(|_| TryErr::Reserve)?;
+            finish(&mut d).map_err(TryErr::Other)?;
+            Ok(d)
+        }));
+        match res {
+            Ok(inner) => inner,
+            Err(p) => Err(TryErr::Other(
+                p.downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic".into()),
+            )),
+        }
+    };
+    match attempt(next) {
+        Ok(d) => Ok(DraftSwap::Kept(d, Box::new(next.clone()), None)),
+        Err(TryErr::Reserve) => Ok(DraftSwap::Rebudget(None)),
+        Err(TryErr::Other(why)) => match attempt(current) {
+            Ok(d) => Ok(DraftSwap::Kept(d, Box::new(current.clone()), Some(why))),
+            Err(TryErr::Reserve) => Ok(DraftSwap::Rebudget(Some(why))),
+            Err(TryErr::Other(rb)) => Err(rb),
+        },
+    }
+}
+
+/// Reopens a target/drafter pair, falling back on error.
+pub(super) fn rebudget_pair<E, D, K>(
+    (current, next): (&tessera_engine::Recipe, tessera_engine::Recipe),
+    (draft_cur, explicit, custom): (
+        &tessera_engine::Recipe,
+        Option<&tessera_engine::Recipe>,
+        bool,
+    ),
+    rollback_err: Option<String>,
+    mut open_pair: impl FnMut(
+        &tessera_engine::Recipe,
+        &tessera_engine::Recipe,
+    ) -> Result<(E, D, K, tessera_engine::DraftAllowance), String>,
+) -> Result<RebuiltPair<E, D, K>, String> {
+    let mut fallback = rollback_err.is_some();
+    let mut open = |r: &tessera_engine::Recipe| {
+        let dr = if std::mem::replace(&mut fallback, true) {
+            draft_cur.clone()
+        } else if let Some(dr) = explicit {
+            dr.clone()
+        } else if !custom {
+            let mut inherited = draft_cur.clone();
+            inherited.shape = crate::lower::without_spec(&r.shape);
+            inherited
+        } else {
+            draft_cur.clone()
+        };
+        let (e, d, k, reserved) = open_pair(r, &dr)?;
+        Ok((e, d, dr, k, reserved))
+    };
+    let ((engine, drafter, draft_recipe, extra, reserved), recipe, err) =
+        if let Some(orig) = rollback_err {
+            (open(current)?, current.clone(), Some(orig))
+        } else {
+            tune::reopen(current, next, open)?
+        };
+    Ok(RebuiltPair {
+        engine,
+        drafter,
+        extra,
+        recipe,
+        draft_recipe,
+        reserved,
+        err,
+    })
 }

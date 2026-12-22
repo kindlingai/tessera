@@ -5,13 +5,12 @@ using namespace tessera;
 
 // The rule defines each TOPK_ name this text reads.
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
-
 #ifndef TOPK_BF16
 #define TOPK_BF16 0
 #endif
 #if defined(TESSERA_CUDA)
 #define TOPK_BOUNDS(NT, MG) __launch_bounds__(NT, MG)
-#define TOPK_SYM(N) tessera_topk_##N
+#define TOPK_SYM(N) TOPK_CUDA_SYM(N)
 #elif defined(ROCM_TOPK_WAVES) && ROCM_TOPK_WAVES > 0
 #define TOPK_BOUNDS(NT, MG) __launch_bounds__(NT) __attribute__((amdgpu_waves_per_eu(ROCM_TOPK_WAVES, 16)))
 #define TOPK_SYM(N) rocm_topk_##N
@@ -20,8 +19,10 @@ using namespace tessera;
 #define TOPK_SYM(N) rocm_topk_##N
 #endif
 #if TOPK_BF16
+#define TOPK_CUDA_SYM(N) tessera_topk_bf16_##N
 using TopkIn = u16;
 #else
+#define TOPK_CUDA_SYM(N) tessera_topk_##N
 using TopkIn = float;
 #endif
 constexpr u32 TOPK_WARPS = TOPK_THREADS / 32u, TOPK_HDR = 4u + 2u * TOPK_MAX_SPLITS, TOPK_ROW_EQ_MAX = TOPK_ROW_BUF / 2u;
@@ -97,6 +98,7 @@ static __device__ __forceinline__ void topk_hist_emit4(u32* sm_hist, float4 v, u
 template <u32 SHIFT = 21u, u32 BINS = TOPK_BINS, u32 TH = TOPK_THREADS>
 static __device__ __forceinline__ void topk_hist_span(
     const TopkIn* xr, u32 lo, u32 hi, u32* sm_hist, u32 tid) {
+    if (lo >= hi) return;
     u32 run_b = BINS, run_c = 0u;
     if (topk_aligned(xr)) {
         u32 lo4 = lo >> 2u, hi4 = hi >> 2u, q = lo4 + tid;
@@ -289,7 +291,7 @@ static __device__ __forceinline__ u32 topk_block_scan_packed(u32 val, u32 tid, u
 // Stage 1: per-split 11-bit top histogram via vectorized loads.
 extern "C" __global__ TOPK_BOUNDS(TOPK_THREADS, TOPK_HIST_GROUPS) void TOPK_SYM(hist)(
     const TopkIn* x, u32* hist_out, u32 rows, u32 width, u32 splits, u32 live_width) {
-    u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    TESSERA_PDL(); u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ u32 sm_hist[TOPK_BINS];
 #pragma unroll
@@ -313,7 +315,7 @@ struct TopkFilterSmem {
 // Stage 2: reduce histograms and filter candidates per split.
 extern "C" __global__ TOPK_BOUNDS(TOPK_THREADS, TOPK_FILTER_GROUPS) void TOPK_SYM(filter)(
     const TopkIn* x, const u32* hist_in, u32* cand_out, u32 rows, u32 width, u32 k, u32 splits, u32 live_width) {
-    u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    TESSERA_PDL(); u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ TopkFilterSmem sm;
     u32 b_base = tid << 3u, tot[8] = {}, pre[8] = {};
@@ -699,7 +701,7 @@ static __device__ __forceinline__ void topk_emit_ordered4(
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
 extern "C" __global__ TOPK_BOUNDS(TOPK_THREADS, TOPK_FINISH_GROUPS) void TOPK_SYM(finish)(
     const TopkIn* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first, u32 whole, u32 live_width) {
-    u32 row = blockIdx.x, tid = threadIdx.x;
+    TESSERA_PDL(); u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     u32 scan_w = min(live_width, width);
     __shared__ TopkFinishSmem sm;
@@ -876,7 +878,7 @@ static __device__ __forceinline__ u32 topk_emit4(
 template <u32 TH>
 static __device__ __forceinline__ void topk_row_body(
     const TopkIn* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole, u32 live_width) {
-    u32 row = blockIdx.x, tid = threadIdx.x;
+    TESSERA_PDL(); u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     u32 scan_w = min(live_width, width);
     constexpr u32 WARPS = TH / 32u;
@@ -992,6 +994,6 @@ TOPK_ROW_ENTRY(row_wide, TOPK_WIDE_THREADS, TOPK_WIDE_GROUPS)
 TOPK_ROW_ENTRY(row_full, TOPK_FULL_THREADS, TOPK_FULL_GROUPS)
 #undef TOPK_ROW_ENTRY
 #undef TOPK_BOUNDS
+#undef TOPK_CUDA_SYM
 #undef TOPK_SYM
-
 #endif

@@ -2,10 +2,14 @@
 
 use tessera_cuda_dflash as _;
 use tessera_gpukit::backend::{Backend as Gpu, picked};
-use tessera_graph::{DType, Dim, DimExpr, DimName::Rows, EntryKind, Graph, PathSeg, TensorType};
+use tessera_graph::{
+    DType, Dim, DimExpr, DimName::Rows, EntryKind, Graph, Numerics, Op, PathSeg, Placement, Row,
+    Stage, TensorType,
+};
+use tessera_graph_passes::own_rows;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Limits, Pins, Platform, Source, lower};
+use tessera_lower::{Cluster, Device, Pins, Platform, Source, ZoneKind, lower};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -14,18 +18,37 @@ use tessera_trace::{Linear, Model, Norm, Port, Role};
 
 const RULE: &str = "kimi_attn_res_cuda";
 
-fn kar_graph(prev: u64, width: u64, norm: bool, dt: DType, mix: u8) -> Graph {
+fn kar_graph(prev: u64, width: u64, norm: bool, dt: DType, mix: u8, dyn_w: bool) -> Graph {
     let (m, c) = (Model::new(vec![Dim::bounded(Rows, 4096)]), DimExpr::Const);
     let w1 = TensorType::new(vec![c(width)], dt);
+    let wp = TensorType::new(vec![c(1), c(width)], dt);
     let wt = |n: &str, ty| m.weight(&[PathSeg::Field(n.into())], ty);
-    let rn = Norm::of(wt("res_norm", w1.clone()));
-    let rp = Linear::of(wt("res_proj", TensorType::new(vec![c(1), c(width)], dt)));
-    let on = norm.then(|| Norm::of(wt("out_norm", w1)));
-    let pt = |k| Port {
+    let pt = |ty| Port {
         role: Role::Logits,
-        ty: TensorType::new(vec![Rows.into(), c(k)], dt),
+        ty,
     };
-    let [mut j, mut l] = m.entry(EntryKind::Forward, [pt(prev * width), pt(width)]);
+    let rty = |k| TensorType::new(vec![Rows.into(), c(k)], dt);
+    let (mut j, mut l, rn, rp) = if dyn_w {
+        let [j, l, ri, pi] = m.entry(
+            EntryKind::Forward,
+            [
+                pt(rty(prev * width)),
+                pt(rty(width)),
+                pt(w1.clone()),
+                pt(wp),
+            ],
+        );
+        (j, l, Norm::of(ri), Linear::of(pi))
+    } else {
+        let [j, l] = m.entry(EntryKind::Forward, [pt(rty(prev * width)), pt(rty(width))]);
+        (
+            j,
+            l,
+            Norm::of(wt("res_norm", w1.clone())),
+            Linear::of(wt("res_proj", wp)),
+        )
+    };
+    let on = norm.then(|| Norm::of(wt("out_norm", w1)));
     if mix == 1 {
         j = j.scale(1.0);
     } else if mix == 2 {
@@ -45,29 +68,91 @@ fn kar_graph(prev: u64, width: u64, norm: bool, dt: DType, mix: u8) -> Graph {
 
 #[test]
 fn kar_lower_parity() {
-    let mut lim = Limits::assumed();
-    (lim.lanes, lim.group_bytes, lim.dynamic_group_bytes) = (32, 48 << 10, 99 << 10);
-    let mut plat = Platform::host(lim);
-    (plat.backend, plat.arch, plat.name) = ("cuda".into(), "sm_121a".into(), "GB10".into());
     let pin = |f| Pins::all(f).activations(f).outputs(f);
-    let mut dev = Device::default().on(plat).pinned(pin(BF16_FORM));
+    let sm121 = Platform::preset("cuda", "sm_121").unwrap();
+    let mut dev = Device::default().on(sm121).pinned(pin(BF16_FORM));
+    let mut gg = kar_graph(8, 7168, true, DType::Bf16, 2, false);
+    let ai = gg
+        .nodes
+        .iter()
+        .position(|n| n.op == Op::Row(Row(vec![Stage::Scale(1.0)])))
+        .unwrap();
+    let src = gg.nodes[ai].args[0].0 as usize;
+    gg.nodes[src].ty.placement = Placement::Partial;
+    gg.entries[0].inputs[1].ty.placement = Placement::Partial;
+    gg.nodes[ai].op = Op::Row(Row(vec![Stage::AllReduce]));
+    gg.nodes[ai].numerics = Some(Numerics {
+        wire: Some(DType::Bf16),
+        ..Default::default()
+    });
+    let gg = own_rows(&gg).unwrap();
+    let mut gd = dev
+        .clone()
+        .zoned(Cluster::mesh(4, ZoneKind::Gpu))
+        .ranked(vec![0, 1, 2, 3]);
+    let cnt = |d: &Device| {
+        let s = lower(&gg, 0, &[(Rows, 512)], d).unwrap().steps;
+        (
+            s.iter().any(|x| x.rule == RULE),
+            s.iter()
+                .filter(|x| x.kernel.name() == "gather_rows")
+                .count(),
+        )
+    };
+    assert_eq!(cnt(&gd), (true, 1));
+    gd.knobs.parse("kimi_attn_res_v8:gather_last=0").unwrap();
+    assert_eq!(cnt(&gd), (false, 2));
     for (n, want, dt, mix) in [
         (true, "kimi_attn_res_norm_cuda", DType::Bf16, 0),
         (false, RULE, DType::Bf16, 0),
         (true, "kimi_attn_res_norm_cuda", DType::F32, 1),
         (true, "kimi_attn_res_norm_cuda", DType::F32, 2),
     ] {
-        let p = lower(&kar_graph(8, 7168, n, dt, mix), 0, &[(Rows, 1024)], &dev).unwrap();
+        let p = lower(
+            &kar_graph(8, 7168, n, dt, mix, false),
+            0,
+            &[(Rows, 1024)],
+            &dev,
+        )
+        .unwrap();
         let s = p.steps.iter().find(|s| s.rule == RULE).unwrap();
-        let Source::Fixed { entry, .. } = s.kernel.source() else {
+        let Source::Fixed { text, entry } = s.kernel.source() else {
             panic!("fixed")
         };
         assert_eq!((s.kernel.name(), entry), (want, "kar_mix_v8"));
+        assert!(format!("{text:?}").contains("KAR_V8_STREAM_LD 1u"));
+    }
+    let mut ov = dev.clone();
+    ov.knobs.parse("kimi_attn_res_v8:stream_ld=0").unwrap();
+    let op = lower(
+        &kar_graph(4, 7168, true, DType::Bf16, 0, false),
+        0,
+        &[(Rows, 512)],
+        &ov,
+    )
+    .unwrap();
+    assert!(matches!(
+        op.steps[0].kernel.source(),
+        Source::Fixed { text, .. } if format!("{text:?}").contains("KAR_V8_STREAM_LD 0u")
+    ));
+    let flag_of = |s: &tessera_lower::Step| {
+        s.kernel.launches(s)[0]
+            .args
+            .iter()
+            .filter_map(|a| a.u32())
+            .next_back()
+            .unwrap()
+    };
+    let g_dyn = kar_graph(4, 7168, false, DType::Bf16, 0, true);
+    for (rows, want) in [(1u64, "kimi_attn_res_split_score_cuda"), (16, RULE)] {
+        let p = lower(&g_dyn, 0, &[(Rows, rows)], &dev).unwrap();
+        let kar = p.steps.iter().find(|s| s.kernel.name() == want).unwrap();
+        assert_eq!(flag_of(kar) & 0x80, 0);
     }
     for k in ["warps=8", "trips=7", "min_groups=3"] {
         dev.knobs.parse(&format!("kimi_attn_res:{k}")).unwrap();
     }
-    let g = kar_graph(4, 7168, true, DType::Bf16, 0);
+    let g = kar_graph(4, 7168, true, DType::Bf16, 0, false);
     let mtl = Device::default()
         .on(Platform::preset("metal", "applegpu_g15s").unwrap())
         .pinned(pin(BF16_FORM));
@@ -104,17 +189,16 @@ fn kar_lower_parity() {
             .map(|t| Tensor::f32(t.shape.clone(), t.view().to_f32().unwrap()))
             .collect()
     };
-    let cases = [
+    for (rows, prev, w, norm, bf, mix, tol) in [
         (4, 8, 7168, true, false, 0, 1e-5),
         (8, 3, 7168, false, false, 0, 1e-5),
         (16, 4, 12288, true, false, 0, 1e-5),
         (4, 8, 7168, true, false, 1, 2e-2),
         (4, 8, 7168, true, false, 2, 2e-2),
         (1024, 8, 7168, true, true, 0, 2e-2),
-    ];
-    for (rows, prev, w, norm, bf, mix, tol) in cases {
+    ] {
         let (dt, w_bf) = (if bf { DType::Bf16 } else { DType::F32 }, bf || mix > 0);
-        let g = kar_graph(prev, w, norm, dt, mix);
+        let g = kar_graph(prev, w, norm, dt, mix, false);
         let d = Device::guess(&set).pinned(pin(if w_bf { BF16_FORM } else { F32_FORM }));
         let p = lower(&g, 0, &[(Rows, rows)], &d).unwrap();
         assert!(p.steps.iter().any(|s| s.rule == RULE));
@@ -130,14 +214,16 @@ fn kar_lower_parity() {
             mk(&[r, pr * wu], bf, 0.5, &mut rng),
             mk(&[r, wu], bf, 0.5, &mut rng),
         ];
-        let rg = kar_graph(prev, w, norm, DType::F32, 0);
+        let rg = kar_graph(prev, w, norm, DType::F32, 0, false);
         let want = run(&rg, &f32s(&ws), 0, &f32s(&ins)).unwrap();
         let mut rt = open(p, &set).unwrap();
         for (i, w) in ws.iter().enumerate() {
             rt.load(i as u32, w.view()).unwrap();
         }
-        let vs = [ins[0].view(), ins[1].view()];
-        let got = rt.run(&vs).unwrap()[0].view().to_f32().unwrap();
+        let got = rt.run(&[ins[0].view(), ins[1].view()]).unwrap()[0]
+            .view()
+            .to_f32()
+            .unwrap();
         let diff = max_abs_diff(&got, want[0].floats().unwrap());
         assert!(got.iter().all(|v| v.is_finite()) && diff <= tol);
     }

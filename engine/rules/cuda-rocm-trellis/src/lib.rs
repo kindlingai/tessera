@@ -78,10 +78,10 @@ pub fn dtr_ks(m: usize, n: usize, k: usize, tree: &Tree, rule: &str) -> Result<u
     let ob = n / BLOCK;
     let no_split_ob = tune.no_split_min_ob();
     let mid_rows = tune.mid_rows();
-    if no_split_ob > 0
-        && ob >= no_split_ob
-        && (m <= tune.no_split_max_rows() || (m <= mid_rows && ibs <= tune.no_split_mid_max_ibs()))
-    {
+    let mid_no_split = m <= mid_rows
+        && ibs <= tune.no_split_mid_max_ibs()
+        && (tune.no_split_mid_aligned() == 0 || ob.is_multiple_of(no_split_ob));
+    if no_split_ob > 0 && ob >= no_split_ob && (m <= tune.no_split_max_rows() || mid_no_split) {
         return Ok(1);
     }
     let small_rows = tune.small_rows();
@@ -290,6 +290,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         ks,
         tile,
         min_blocks: tune.min_blocks().map(|v| v as u32),
+        m1f_db: is_mul1_f16(d.book) && d.k2 == 12 && tile < 32 && tune.m1f_db() != 0,
         bits: d.k2,
         book: d.book,
         turned,
