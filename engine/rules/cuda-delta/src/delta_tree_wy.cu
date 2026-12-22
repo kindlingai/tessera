@@ -395,15 +395,16 @@ template <bool CHECK_CAN = false> TESSERA_FN bool twy_invert_32x32(float (&L)[TW
         }
         __syncthreads(); if (cnt <= 8u) return false;
         u32 p = tid >> 6u, loc = tid & 63u, lr = loc >> 3u, lc = loc & 7u, rb = (p == 0u) ? 8u : 24u, cb = (p == 0u) ? 0u : 16u;
+        float tv = 0.0f;
         if (p == 0u || cnt > 16u) {
-            float z = 0.0f, tv = 0.0f; u32 base8 = lane & ~7u;
+            float z = 0.0f; u32 base8 = lane & ~7u;
 #pragma unroll
             for (u32 kk = 0u; kk < 8u; kk++) if (kk <= lr) z = fmaf(L[rb + lr][twy_sw32(rb + lr, rb + kk)], L[rb + kk][twy_sw32(rb + kk, cb + lc)], z);
             z = -z;
 #pragma unroll
             for (u32 kk = 0u; kk < 8u; kk++) { float zk = __shfl_sync(0xFFFFFFFFu, z, base8 + kk); if (kk >= lc) tv = fmaf(zk, L[cb + kk][twy_sw32(cb + kk, cb + lc)], tv); }
-            L[rb + lr][twy_sw32(rb + lr, cb + lc)] = tv;
         }
+        __syncthreads(); if (p == 0u || cnt > 16u) L[rb + lr][twy_sw32(rb + lr, cb + lc)] = tv;
         __syncthreads(); if (cnt <= 16u) return false;
         u32 h = lane >> 4u, c3 = lane & 15u, r0 = (warp << 2u) + (h << 1u), r1 = r0 + 1u, base16 = lane & ~15u;
         float z0 = 0.0f, z1 = 0.0f, t0 = 0.0f, t1 = 0.0f;
@@ -412,7 +413,7 @@ template <bool CHECK_CAN = false> TESSERA_FN bool twy_invert_32x32(float (&L)[TW
         z0 = -z0; z1 = -z1;
 #pragma unroll
         for (u32 kk = 0u; kk < 16u; kk++) { float z0k = __shfl_sync(0xFFFFFFFFu, z0, base16 + kk), z1k = __shfl_sync(0xFFFFFFFFu, z1, base16 + kk); if (kk >= c3) { float b = L[kk][twy_sw32(kk, c3)]; t0 = fmaf(z0k, b, t0); t1 = fmaf(z1k, b, t1); } }
-        L[16u + r0][twy_sw32(16u + r0, c3)] = t0; L[16u + r1][twy_sw32(16u + r1, c3)] = t1; __syncthreads(); return false;
+        __syncthreads(); L[16u + r0][twy_sw32(16u + r0, c3)] = t0; L[16u + r1][twy_sw32(16u + r1, c3)] = t1; __syncthreads(); return false;
     }
     bool can = false;
     if (lane < 8u && (warp << 3u) < cnt) {
