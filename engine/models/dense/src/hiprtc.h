@@ -41,7 +41,8 @@ TS_GROUPS(z)
 
 static __device__ inline void __syncthreads() { __builtin_amdgcn_s_barrier(); }
 static __device__ inline unsigned long long __ballot(bool p) {
-    return __builtin_amdgcn_ballot_w64(p);
+    constexpr int not_equal = 33;
+    return __builtin_amdgcn_uicmp(uint(p), 0u, not_equal);
 }
 static __device__ inline uint __popc(uint x) { return __builtin_popcount(x); }
 static __device__ inline uint atomicOr(uint* at, uint bits) {
