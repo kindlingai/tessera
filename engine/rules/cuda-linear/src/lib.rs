@@ -1,14 +1,11 @@
 //! CUDA MXFP8 and linear lowering rules.
 
-mod bf16_n256;
 #[cfg(test)]
 mod bounds_test;
-mod gemv_mxfp8;
 mod mxfp8_decode;
 mod mxfp8_k32;
 mod mxfp8_narrow;
 pub mod mxfp8_prefill;
-mod mxint8_soa;
 mod nvfp4;
 
 pub use mxfp8_decode::{dec_mid_bf16, decode_launches};
