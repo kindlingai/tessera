@@ -811,6 +811,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
     }
 
+    /// Rereads changed files before a launch, pausing `sum` if needed.
+    pub(crate) fn reread_with(
+        &mut self,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        let found = self.reload_with(sum)?;
+        for reload in &found {
+            kernels::log_reload(reload, &self.entries, &self.attrs);
+        }
+        self.missed.extend(found);
+        Ok(())
+    }
+
     /// Recompiles changed override files after pausing any running grid.
     pub(super) fn reload_with(
         &mut self,
