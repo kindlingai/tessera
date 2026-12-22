@@ -568,6 +568,87 @@ TESSERA_FN bool recv_peers_meta(u64 mine, u64 seq, u32 me, u32 nr, u64 deadline,
 }
 
 template <Wire W>
+TESSERA_FN bool rs_push_uneven(const u64* areas, u32* counters, u64* seq_ptr, u64 mine, u64 seq,
+                               u32 me, u32 nr, bool pow2, u64 from_ptr, u64 to_ptr, u32 start,
+                               u32 len, u32 blocks, u32 chunk, bool io_bf16, u64 deadline,
+                               u32* fault, int* stop, prim::Timing* tm) {
+    __shared__ u32 p_start[MAX_RANKS];
+    __shared__ u32 p_len[MAX_RANKS];
+    u32* c0 = counters + u32(seq & (RING - 1u)) * CNT_STRIDE;
+    if (!spin_all_peers<false>(mine, seq, me, nr, seq - 2ull, deadline, fault, stop)) return false;
+    u64 my_meta = u64(len) | (u64(start) << 32);
+    signal_peers_meta(areas, c0, seq, me, nr, pow2, my_meta);
+    if (threadIdx.x == 0u) {
+        p_start[me] = start;
+        p_len[me] = len;
+    }
+    if (!recv_peers_meta(mine, seq, me, nr, deadline, fault, stop, tm,
+                         [&](u32 r, u32 rlen, u32 rstart) {
+                             if (threadIdx.x == 0u) {
+                                 p_start[r] = rstart;
+                                 p_len[r] = rlen;
+                             }
+                         }))
+        return false;
+    __syncthreads();
+    u32 max_len = 0u;
+    for (u32 r = 0u; r < nr; r++) max_len = max(max_len, p_len[r]);
+    finish_chunk(areas, c0, seq_ptr, seq, me, nr, max_len == 0u);
+    if (max_len == 0u) return true;
+    seq++;
+    for (u32 off = 0u; off < max_len; seq++) {
+        u32 rem = max_len - off;
+        u32* c1 = counters + u32(seq & (RING - 1u)) * CNT_STRIDE;
+        if (!spin_all_peers<false>(mine, seq, me, nr, seq - 2ull, deadline, fault, stop))
+            return false;
+        for (u32 k = nr - 1u; k >= 1u; k--) {
+            u32 dst_r = peer_of(me, k, nr, pow2);
+            if (off < p_len[dst_r]) {
+                u32 pn = min(chunk, p_len[dst_r] - off);
+                u32 pv, plo4, phi4;
+                chunk_slice<W>(pn, blocks, &pv, &plo4, &phi4);
+                u64 ps = io_off(from_ptr, p_start[dst_r] + off, io_bf16);
+                write_slice<W>(areas[dst_r], seq, me, nr, ps, pn, plo4, phi4,
+                               io_aligned(ps, io_bf16), io_bf16);
+            }
+            if (k > 1u) local_grid_barrier(c1 + 2u + k, barrier_gen(counters, seq, k), seq);
+        }
+        if (last_cta<true>(c1 + 0) && prim::leader_thread()) {
+            for (u32 k = nr - 1u; k >= 1u; k--) {
+                u32 dst_r = peer_of(me, k, nr, pow2);
+                prim::store_release_sys(tail_of(areas[dst_r], seq, me, nr), seq);
+            }
+        }
+        u32 my_n = (off < len) ? min(chunk, len - off) : 0u;
+        u32 mv, mlo4, mhi4;
+        chunk_slice<W>(my_n, blocks, &mv, &mlo4, &mhi4);
+        u64 my_src = io_off(from_ptr, start + off, io_bf16);
+        u64 my_dst = io_off(to_ptr, off, io_bf16);
+        u32 done = 1u << me;
+        u32 full = (1u << nr) - 1u;
+        bool init = true;
+        while (done != full) {
+            u32 mask = 0u;
+            if (!wait_any_peers(mine, seq, nr, done, true, deadline, fault, stop, mask))
+                return false;
+            if (init && prim::leader()) prim::timing_mark(tm);
+            done |= mask;
+            if (my_n > 0u) {
+                sum_mask_cpp<W>(mine, seq, me, nr, mask, init, false, my_src, my_dst, my_n, mlo4,
+                                mhi4, io_aligned(my_src, io_bf16), io_aligned(my_dst, io_bf16),
+                                io_bf16);
+            }
+            init = false;
+        }
+        bool last = rem <= chunk;
+        finish_chunk(areas, c1, seq_ptr, seq, me, nr, last);
+        if (last) break;
+        off += chunk;
+    }
+    return true;
+}
+
+template <Wire W>
 TESSERA_FN bool gr_push_chunk(const u64* areas, u32* counters, u32* ci, u64 mine, u64 seq, u32 me,
                               u32 nr, bool pow2, u64 src_chunk, u64 to_ptr, u32 n,
                               u32 my_off, u32 blocks, bool al_src, bool io_bf16, u64 deadline,
@@ -652,6 +733,11 @@ P2P_FN void rs_body(
     u64 eb = io_bf16 ? 2ull : 4ull;
     bool alias = to_ptr + u64(len) * eb > from_ptr && from_ptr + u64(total) * eb > to_ptr;
     bool pipe = even && !alias && sched != 0u && nr >= 2u;
+    if (!even && !alias && sched != 0u && nr >= 2u) {
+        rs_push_uneven<W>(areas, counters, seq_ptr, mine, seq, me, nr, pow2, from_ptr, to_ptr,
+                          start, len, blocks, chunk, io_bf16, deadline, fault, stop, tm);
+        return;
+    }
 #endif
     uint span = even ? len : total;
     for (uint off = 0u; off < span; seq++) {

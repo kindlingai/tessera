@@ -196,11 +196,18 @@ pub fn buckets(device: &Device, cap: usize) -> Buckets {
     }
 }
 
-fn even_rows(device: &Device, rows: usize) -> bool {
+fn can_own_rows(device: &Device, rows: usize) -> bool {
     let parts = device.division();
     let ranks = parts.ranks();
-    let each = parts.rows(rows, 0).1;
-    ranks > 1 && each > 0 && (1..ranks).all(|r| parts.rows(rows, r).1 == each)
+    if ranks <= 1 {
+        return false;
+    }
+    if parts.is_even() {
+        let each = parts.rows(rows, 0).1;
+        each > 0 && (1..ranks).all(|r| parts.rows(rows, r).1 == each)
+    } else {
+        (0..ranks).all(|r| parts.rows(rows, r).1 > 0)
+    }
 }
 
 /// Picks split-owned, split, owned, or base graph for `filled` rows.
@@ -221,7 +228,7 @@ pub fn pick_graph<'a>(
         sizes.push((crate::HALF_ROWS, half as u64));
         if let Some((sg, _)) = split_owned
             && owned.as_ref().is_some_and(|(_, om)| *om > 0 && half >= *om)
-            && even_rows(device, half)
+            && can_own_rows(device, half)
         {
             return sg;
         }
@@ -230,7 +237,7 @@ pub fn pick_graph<'a>(
     if let Some((g, min)) = owned
         && *min > 0
         && filled >= *min
-        && even_rows(device, filled)
+        && can_own_rows(device, filled)
     {
         return g;
     }

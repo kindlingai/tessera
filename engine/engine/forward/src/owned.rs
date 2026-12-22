@@ -84,12 +84,19 @@ fn stage_owned(
     let fb = || Ok((build_owned(base, min, false, (0, false)), false, None, 0));
     let p = device.division();
     let ranks = p.ranks();
-    let is_even = |r: usize| {
-        let e = if ranks > 1 { p.rows(r, 0).1 } else { 0 };
-        e > 0 && (1..ranks).all(|k| p.rows(r, k).1 == e)
+    let can_own = |r: usize| {
+        if ranks <= 1 {
+            return false;
+        }
+        if p.is_even() {
+            let e = p.rows(r, 0).1;
+            e > 0 && (1..ranks).all(|k| p.rows(r, k).1 == e)
+        } else {
+            (0..ranks).all(|k| p.rows(r, k).1 > 0)
+        }
     };
     let r0 = min.max(ranks).next_multiple_of(ranks.max(1));
-    if min == 0 || !is_even(r0) {
+    if min == 0 || !can_own(r0) {
         return fb();
     }
     let Some((g, min)) = build_owned(base, min, true, max_unshard) else {
