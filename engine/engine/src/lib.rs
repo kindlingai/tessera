@@ -61,8 +61,9 @@ pub use tessera_speculate::{
 
 // The front end reaches the engine crates only through these.
 pub use tessera_codec as codec;
-pub use tessera_device_grid::{arx, p2p, sums, whole};
+pub use tessera_device_grid::{arx, p2p, whole};
 pub use tessera_engine_comm as comm;
+pub use tessera_p2p_ce::sums;
 #[doc(hidden)]
 pub use tessera_engine_settings as settings;
 pub use tessera_engine_settings::{

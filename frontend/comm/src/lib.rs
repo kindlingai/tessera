@@ -173,7 +173,7 @@ pub fn resident(
         met,
         fabric,
         settings,
-        (whole::regions, whole::RELAY),
+        (sums::regions, sums::RELAY),
         "steps",
     )?;
     Ok(whole::open(settings.gpu(), link, 1)?)

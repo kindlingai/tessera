@@ -240,7 +240,7 @@ fn sums_stop_bounded() {
 }
 
 #[test]
-fn grid_sum_plan_and_chip_scoping() {
+fn grid_sum_scoping() {
     let sums = plan(4);
     let lanes: Vec<(Op, u32)> = sums.lanes.iter().map(|l| (l.op, l.elem)).collect();
     assert_eq!(lanes, [(Op::Sum, BF16), (Op::Gather, F32), (Op::Sum, F32)]);
