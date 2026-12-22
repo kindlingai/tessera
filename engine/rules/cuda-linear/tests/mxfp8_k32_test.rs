@@ -420,14 +420,10 @@ fn hc_up_mxfp8_parity() {
     }
     // Short-K (<=256) 2-col-per-warp fast path, including odd out_cols alignment.
     let g_odd = hc_up_graph(4, 63, 256, false, None);
-    for (m, entry, bf16) in [
-        (1, "mk_hc_s1", false),
-        (1, "mk_hc_s1", true),
-        (4, "mk_hc_s4", false),
-        (4, "mk_hc_s4", true),
-    ] {
+    let g_odd_bf = hc_up_graph_batch(4, 63, 256, false, None, DType::Bf16);
+    for (m, entry) in [(1usize, "mk_hc_s1"), (4, "mk_hc_s4")] {
         for form in ["mxfp8", "mxint8"] {
-            let c = (Compute::Bf16, bf16, 400 + m as u64 + u64::from(bf16));
+            let c = (Compute::Bf16, false, 400 + m as u64);
             check_k32(
                 &s,
                 &g_odd,
@@ -436,6 +432,51 @@ fn hc_up_mxfp8_parity() {
                 c,
                 tol,
                 (form, &[], Some(entry)),
+            );
+            let (mx, mut rng) = (named(form).unwrap(), Noise(420 + m as u64));
+            let mut f32s = |n, sc: f32| -> Vec<f32> { (0..n).map(|_| rng.draw() * sc).collect() };
+            let (xr, hnr, wr) = (
+                f32s(m * 256, 0.5),
+                f32s(m * 252, 0.5),
+                f32s(252 * 256, 0.25),
+            );
+            let w_t = Tensor::f32(vec![252, 256], mx.roundtrip(&wr));
+            let ins_f = [
+                Tensor::f32(vec![m, 256], BF16_FORM.roundtrip(&xr)),
+                Tensor::f32(vec![m, 252], BF16_FORM.roundtrip(&hnr)),
+            ];
+            let ins_b = [
+                act_in(vec![m, 256], &xr, true),
+                act_in(vec![m, 252], &hnr, true),
+            ];
+            let pins = Pins::default()
+                .activations(BF16_FORM)
+                .outputs(BF16_FORM)
+                .pin("up", mx);
+            let dev = Device::guess(&s)
+                .pinned(pins)
+                .with_compute(Compute::Bf16)
+                .favoring(rule.1);
+            let plan = lower(&g_odd_bf, 0, &[(Rows, m as u64)], &dev).expect("lower odd bf16");
+            let st = &plan.steps[0];
+            assert_eq!(
+                (plan.steps.len(), st.rule, step_entry(st)),
+                (1, rule.1, entry)
+            );
+            let fl = st.kernel.launches(st)[0]
+                .args
+                .last()
+                .and_then(|a| a.u32())
+                .unwrap();
+            assert_eq!(fl & 7, 7, "odd bf16 flags {form} m={m}");
+            let want = ref_out(&g_odd, std::slice::from_ref(&w_t), &ins_f);
+            let got = gpu_out(plan, &s, &[&w_t], &ins_b);
+            assert_close(
+                &want,
+                &got,
+                0.995,
+                tol[0],
+                &format!("odd bf16 {form} m={m}"),
             );
         }
     }
