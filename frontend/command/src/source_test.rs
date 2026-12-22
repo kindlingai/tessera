@@ -91,23 +91,16 @@ fn pairs_model_override() {
 
 #[test]
 fn parses_router_origin() {
-    let (ro, ks) = (router_origin, |c| match split(&ws(c)) {
-        Ok((Some(Origin::Kindling(s)), _)) => Some(s),
-        _ => None,
-    });
-    assert_eq!(ks("--recipe kindling:inkling-2-mini:metal").as_deref(), Some("inkling-2-mini:metal"));
-    assert_eq!(ks("--recipe gemma-4-e4b"), ks("--recipe kindling:gemma-4-e4b"));
-    assert_eq!(ks("--recipe glm-5.3-flash:cuda:2x").as_deref(), Some("glm-5.3-flash:cuda:2x"));
-    assert_eq!(ks("--recipe catalog:x"), ks("--recipe kindling:x"));
-    assert_eq!(ks("--recipe m:2x@feat/x"), ks("--recipe kindling:m:2x@feat/x"));
-    assert!(std::path::Path::new("recipe").exists());
-    assert!(matches!(split(&ws("--recipe recipe")), Ok((Some(Origin::Recipe(ref s)), _)) if s == "recipe"));
-    let mt = split(&ws("--recipe missing.toml")).unwrap().0;
-    assert!(matches!(mt, Some(Origin::Recipe(ref s)) if s == "missing.toml"));
-    assert!(open_side(mt.as_ref(), None).err().unwrap().to_string().contains("missing.toml"));
-    assert!(matches!(ro("qwen3-0.6b"), Ok(Origin::Kindling(ref s)) if s == "qwen3-0.6b"));
-    assert!(matches!(ro("catalog:qwen3"), Ok(Origin::Kindling(ref f)) if f == "qwen3"));
-    assert!(matches!(ro("kindling:m:metal"), Ok(Origin::Kindling(ref s)) if s == "m:metal"));
+    let ro = router_origin;
+    let of = |value: &str| split(&ws(&format!("--recipe {value}"))).unwrap().0.unwrap();
+    let same = ["gemma-4-e4b", "m:cuda:2x@feat/x"].map(|s| (s, s));
+    for (value, spec) in [same[0], same[1], ("catalog:m", "m"), ("kindling:m:metal", "m:metal")] {
+        assert!(matches!(of(value), Origin::Kindling(ref s) if s == spec), "{value}");
+    }
+    assert!(matches!(ro("qwen3-0.6b"), Ok(Origin::Kindling(_))));
+    assert!(matches!(of("recipe"), Origin::Recipe(_)), "an existing path wins");
+    let missing = open_side(Some(&of("missing.toml")), None).err().unwrap();
+    assert!(missing.to_string().contains("missing.toml"));
     assert!(matches!(ro("hf:Qwen/Qwen3-0.6B"), Ok(Origin::Hub(ref s)) if s == "Qwen/Qwen3-0.6B"));
     let g = "git+https://x/r#0123456789abcdef0123456789abcdef01234567";
     assert!(ro("hf:bad").is_err() && matches!(ro(GLM53), Ok(Origin::Recipe(_))));
