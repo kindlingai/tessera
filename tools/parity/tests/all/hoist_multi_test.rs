@@ -9,15 +9,16 @@ use tessera_parity::{
 };
 use tessera_trace::{Linear, Norm, Rotated};
 
+const SPEC: dflash::TargetSpec = dflash::TargetSpec {
+    hidden: 512,
+    vocab: 1024,
+    layers: 4,
+    tied: false,
+};
+
 #[test]
 fn hoist_dense_lower() {
-    let spec = dflash::TargetSpec {
-        hidden: 512,
-        vocab: 1024,
-        layers: 4,
-        tied: false,
-    };
-    let mut dc = dflash::Config::toy(&spec, 4, 0, 2, 64);
+    let mut dc = dflash::Config::toy(&SPEC, 4, 0, 2, 64);
     (dc.stack.heads, dc.stack.head_dim, dc.kv_heads, dc.stack.ffn) = (4, 128, 2, 1024);
     let dsz = [(Seqs, 1), (Rows, 4), (Context, 64), (Picks, 1)];
     check_dflash_lower(
@@ -264,15 +265,8 @@ fn hoist_bit_exact() {
 #[test]
 fn dflash_entry1_scatter() {
     use tessera_graph::{DType, Parts};
-
-    let spec = dflash::TargetSpec {
-        hidden: 512,
-        vocab: 1024,
-        layers: 4,
-        tied: false,
-    };
     let mk_cfg = |causal: bool, swa: Option<u64>, head_dim: u64, no_rope: Vec<u64>| {
-        let mut c = dflash::Config::toy(&spec, 4, 0, 4, 64);
+        let mut c = dflash::Config::toy(&SPEC, 4, 0, 4, 64);
         (c.stack.layers, c.stack.heads, c.stack.head_dim) = (2, 512 / head_dim, head_dim);
         (c.kv_heads, c.stack.ffn, c.causal) = (2, 1024, causal);
         (c.sliding_window, c.no_rope_layers) = (swa, no_rope);
@@ -280,100 +274,62 @@ fn dflash_entry1_scatter() {
     };
     let sz1 = [(Seqs, 2), (Rows, 4), (Context, 64), (Picks, 1)];
     let sz2 = [(Seqs, 2), (Rows, 4), (Context, 64), (Picks, 2)];
-
-    let causal = dflash::stepper::<Norm>(&mk_cfg(true, None, 128, vec![]));
-    check_dflash_entry1(&causal, &sz1, 2, 0, true);
-    check_dflash_entry1(&causal, &sz2, 2, 0, false);
-    check_dflash_entry1(
-        &dflash::stepper_host_embed::<Norm>(&mk_cfg(true, None, 128, vec![])),
-        &sz1,
-        2,
-        0,
-        false,
-    );
-    check_dflash_entry1(
-        &dflash::stepper::<Norm>(&mk_cfg(true, None, 64, vec![])),
-        &sz1,
-        2,
-        0,
-        false,
-    );
-    let swa = dflash::stepper::<Norm>(&mk_cfg(false, Some(16), 128, vec![]));
-    check_dflash_entry1(&swa, &sz1, 2, 0, false);
-    check_dflash_entry1(&swa, &sz2, 2, 0, false);
-    check_dflash_entry1(
-        &dflash::stepper::<Norm>(&mk_cfg(true, None, 128, vec![1])),
-        &sz1,
-        1,
-        1,
-        false,
-    );
+    let stepper = |causal, swa, head_dim, no_rope| {
+        dflash::stepper::<Norm>(&mk_cfg(causal, swa, head_dim, no_rope))
+    };
+    let causal = stepper(true, None, 128, vec![]);
+    let swa = stepper(false, Some(16), 128, vec![]);
+    let host = dflash::stepper_host_embed::<Norm>(&mk_cfg(true, None, 128, vec![]));
+    let narrow = stepper(true, None, 64, vec![]);
+    let no_rope = stepper(true, None, 128, vec![1]);
+    let lowers = [
+        (&causal, &sz1, 2, 0, true),
+        (&causal, &sz2, 2, 0, false),
+        (&host, &sz1, 2, 0, false),
+        (&narrow, &sz1, 2, 0, false),
+        (&swa, &sz1, 2, 0, false),
+        (&swa, &sz2, 2, 0, false),
+        (&no_rope, &sz1, 1, 1, false),
+    ];
+    for (g, sz, rope, plain, entries) in lowers {
+        check_dflash_entry1(g, sz, rope, plain, entries);
+    }
     let tp2 = tessera_models::dflash_shard::shard(&causal, &Parts::even(2), &|_, _, _, _| true)
         .unwrap()
         .graph
         .wired(DType::Bf16);
     check_dflash_tp2(&tp2, &sz1, 2);
-
     let small_spec = dflash::TargetSpec {
         hidden: 16,
         vocab: 32,
         layers: 2,
         tied: false,
     };
-    let mk_small = |causal: bool, swa: Option<u64>, no_rope: Vec<u64>, slots: u64| {
+    // Each case picks as many blocks as it has slots.
+    let cases = [
+        (true, None, vec![], 1, false),
+        (true, None, vec![], 2, false),
+        (false, Some(8), vec![], 1, false),
+        (true, None, vec![1], 1, false),
+        (true, None, vec![], 1, true),
+    ];
+    let wants = [
+        (0xb3d6_c457_1bb0_8939, 0x5b0e_bb45_72a8_771c),
+        (0x34e7_90e6_cfff_fd8d, 0x1b6e_b591_55a0_7a23),
+        (0xa0f5_e5cc_c7f9_c2e4, 0x6f64_f93f_2eb1_5831),
+        (0xd7d2_efcf_f834_a912, 0xfd73_e274_0874_ff93),
+        (0x47f4_f7ff_0913_8d4f, 0x7c45_db9c_d2ee_055d),
+    ];
+    for ((causal, swa, no_rope, slots, host), want) in cases.into_iter().zip(wants) {
         let mut c = dflash::Config::toy(&small_spec, 4, 31, slots, 32);
         (c.stack.layers, c.causal, c.sliding_window, c.no_rope_layers) = (2, causal, swa, no_rope);
-        c
-    };
-    let cases = [
-        (
-            mk_small(true, None, vec![], 1),
-            1usize,
-            false,
-            (0xb3d6_c457_1bb0_8939, 0x5b0e_bb45_72a8_771c),
-        ),
-        (
-            mk_small(true, None, vec![], 2),
-            2,
-            false,
-            (0x34e7_90e6_cfff_fd8d, 0x1b6e_b591_55a0_7a23),
-        ),
-        (
-            mk_small(false, Some(8), vec![], 1),
-            1,
-            false,
-            (0xa0f5_e5cc_c7f9_c2e4, 0x6f64_f93f_2eb1_5831),
-        ),
-        (
-            mk_small(true, None, vec![1], 1),
-            1,
-            false,
-            (0xd7d2_efcf_f834_a912, 0xfd73_e274_0874_ff93),
-        ),
-        (
-            mk_small(true, None, vec![], 1),
-            1,
-            true,
-            (0x47f4_f7ff_0913_8d4f, 0x7c45_db9c_d2ee_055d),
-        ),
-    ];
-    for (c, picks, host_embed, want) in cases {
-        let g = if host_embed {
+        let g = if host {
             dflash::stepper_host_embed::<Norm>(&c)
         } else {
             dflash::stepper::<Norm>(&c)
         };
-        let noncausal = !c.causal && c.sliding_window.is_some();
-        check_entry1_parity(
-            &g,
-            (
-                c.block_size as usize,
-                c.tap_width() as usize,
-                picks,
-                noncausal,
-                host_embed,
-            ),
-            want,
-        );
+        let (block, tw) = (c.block_size as usize, c.tap_width() as usize);
+        let noncausal = !causal && swa.is_some();
+        check_entry1_parity(&g, (block, tw, slots as usize, noncausal, host), want);
     }
 }
