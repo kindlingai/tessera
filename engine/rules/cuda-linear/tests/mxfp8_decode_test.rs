@@ -478,14 +478,19 @@ fn decode_knobs() {
     for (m, n, k, want) in [
         (3, 4096, 2048, "cuda_mxfp8_dec_wide_m3"),
         (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3"),
-        (3, 4096, 6144, "cuda_mxfp8_dec_nar8_m3"),
+        (3, 4096, 6144, "cuda_mxfp8_dec_nar4_m3"),
         (4, 4096, 5120, "cuda_mxfp8_dec_nar4_m4"),
-        (4, 4096, 6144, "cuda_mxfp8_dec_nar8_m4"),
+        (4, 4096, 6144, "cuda_mxfp8_dec_nar4_m4"),
     ] {
         let p = run_plan(&sm121, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
-        assert!(hdr(&p).contains("#define MXD_EVICT 1"));
+        assert!(hdr(&p).contains("#define MXD_EVICT 2"));
     }
+    let sm121_n8 = with_knobs(sm121.clone(), "cuda_mxfp8_decode", &["narrow8_max_n=4096"]);
+    assert_eq!(
+        step_entry(&run_plan(&sm121_n8, 4, 4096, 6144, true, Epi::Plain).steps[0]),
+        "cuda_mxfp8_dec_nar8_m4"
+    );
     let mxi8 = mxfp8_dev(&cuda_gb10("sm_121"), true, "mxint8");
     let p_sg = run_plan(&mxi8, 3, 2560, 4096, true, Epi::SiluMul);
     assert!(p_sg.steps.len() == 1 && step_entry(&p_sg.steps[0]) == "cuda_mxfp8_dec_nar4_m3");
