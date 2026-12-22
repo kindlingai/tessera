@@ -389,7 +389,7 @@ TESSERA_FN void hh_state_upd_v8(
 }  // namespace
 
 // Narrow 8-column recurrence for single-stream small-head shapes.
-extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda_delta_hh_wy_v8(
+extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda_delta_hh_wy_v8_v2(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ decay, const float* __restrict__ rate,
     const u32* __restrict__ slots, const u32* __restrict__ positions,

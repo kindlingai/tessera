@@ -12,10 +12,10 @@ using namespace tessera;
 #define CDH_WY_THREADS 256
 #if WY_THREADS == 384
 #define HH_PREP_ENTRY cuda_delta_hh_wy_prep_t384
-#define HH_V16_ENTRY cuda_delta_hh_wy_v16_t384
+#define HH_V16_ENTRY cuda_delta_hh_wy_v16_t384_v2
 #else
 #define HH_PREP_ENTRY cuda_delta_hh_wy_prep
-#define HH_V16_ENTRY cuda_delta_hh_wy_v16
+#define HH_V16_ENTRY cuda_delta_hh_wy_v16_v2
 #endif
 static_assert(WY_THREADS == 256 || WY_THREADS == 384);
 #if !defined(CDH_WY_GROUPS)
@@ -718,7 +718,7 @@ TESSERA_FN void prep_write_cq(
 }  // namespace
 
 // Single-CTA chunk scan emitting descriptors and overflow flag.
-extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void cuda_delta_hh_wy_scan(
+extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_SCAN_GROUPS) void cuda_delta_hh_wy_scan_v2(
     const u32* __restrict__ slots, const u32* __restrict__ positions,
     u32* __restrict__ scan_buf,
     u32 seqs, u32 rows, u32 max_toks, u32 max_chunks) {
