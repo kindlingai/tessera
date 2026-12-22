@@ -107,6 +107,7 @@ tessera_lower::knob_table! {
     p2p_ce_ring = 1, knob 0..=1;
     p2p_ce_grid, knob 1..=128, unset;
     gather_wire = 2, knob 0..=2;
+    wire_fp4 = 0, knob 0..=2;
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
     let units = units.max(1);
@@ -263,6 +264,7 @@ pub struct P2p<D: Device> {
     p2p_ce: Option<P2pCe<D>>,
     ce_dirty: bool,
     gather_wire: u8,
+    wire_fp4: u8,
 }
 
 /// How long drop waits for peers' final acks.
@@ -326,16 +328,11 @@ where
             (intel_source(), &["-cl-std=CL2.0"])
         } else {
             let options = Options::plain(backend::<D>()?);
-            let min_blocks = resolved.min_blocks;
-            let source = source();
-            let flat = flatten("p2p.kernel", &source, &|_| None, &options)?.text;
-            let text = match min_blocks {
-                Some(mb) => {
-                    format!("#define P2P_THREADS {threads}\n#define P2P_MIN_BLOCKS {mb}\n{flat}")
-                }
-                None => format!("#define P2P_THREADS {threads}\n{flat}"),
-            };
-            (text, &[])
+            let flat = flatten("p2p.kernel", &source(), &|_| None, &options)?.text;
+            (
+                fused::format_source(threads, resolved.min_blocks, resolved.wire_fp4, &flat),
+                &[],
+            )
         };
         let compile = |entry| {
             if flags.is_empty() {
@@ -532,6 +529,7 @@ where
             p2p_ce,
             ce_dirty: false,
             gather_wire: resolved.gather_wire,
+            wire_fp4: resolved.wire_fp4,
         })
     }
 
@@ -623,6 +621,7 @@ where
         bf16: bool,
     ) -> Result<(), Error> {
         let elems = n as usize;
+        let wire = if self.wire_fp4 > 0 && wire == DType::Fp8 && elems < 65536 { DType::Bf16 } else { wire };
         if fused::ce_sum(self, (from, to), elems, wire, bf16)? {
             return Ok(());
         }
