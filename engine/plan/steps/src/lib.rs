@@ -6,11 +6,27 @@
 )]
 
 mod abi;
+pub mod assign;
 mod body;
 mod extent;
-tessera_automod::dir!("src", skip = ["abi", "body", "extent", "kernel", "plan"]);
+pub mod hazard;
 mod kernel;
+#[cfg(test)]
+mod kernel_test;
+pub mod mx4_kn;
+pub mod order;
+pub mod paging;
+#[cfg(test)]
+mod paging_test;
+pub mod phase;
 mod plan;
+#[cfg(test)]
+mod plan_test;
+pub mod schedule;
+pub mod selected;
+pub mod strip;
+#[cfg(test)]
+mod strip_test;
 
 pub use abi::{Arg, Launch, Shape, Source, ToArg, define_prefix, prefixed};
 pub use body::{GUESS, small, source};
@@ -19,7 +35,7 @@ pub use kernel::{
     COMMIT, Collective, Crossing, Keeping, Kernel, KernelRef, KeyPart, Lanes, Needs, PEEK,
     Resident, Ring, RowPlan, SourceKey, kernel_identity, load_key, source_key,
 };
-pub use order::{peak, schedule, schedule_waves, strip_l2};
+pub use order::{peak, schedule, schedule_phased, schedule_waves, strip_l2};
 pub use plan::{
     KeptInfo, Loaded, Output, Plan, Scratch, Share, Slot, Step, WeightShare, pack_shape, slot_span,
 };

@@ -1,4 +1,5 @@
-use super::cover::{Cover, EDGE, Variants, fits, grid_mismatch, reads, site_label, writes};
+use super::cover::{Cover, EDGE, Variants, reads, site_label, writes};
+use super::fit::{fits, grid_mismatch};
 use super::{Home, Selected, Value};
 use crate::KnobRead;
 use crate::cost::Device;
@@ -609,7 +610,9 @@ pub(crate) fn finish_report(
         unused_favor,
         weight_widens,
         findings,
-        declined: scans.flat_map(|scan| (scan.value)(cover.tree, &runs)).collect(),
+        declined: scans
+            .flat_map(|scan| (scan.value)(cover.tree, &runs))
+            .collect(),
         offered: scan.offered,
         variants: scan.variants,
         knobs,

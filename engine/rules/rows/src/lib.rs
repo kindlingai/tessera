@@ -1,7 +1,12 @@
 //! Row norm and reduction rules. Linking this crate registers them.
 
-tessera_automod::dir!("src", private, skip = ["mean"]);
+mod by_sum;
+mod l2_clip;
+mod log_scale;
 pub mod mean;
+mod norm;
+mod softmax;
+mod softmax_lanes;
 
 pub use norm::RowCfg;
 pub use norm::rms_norm::RmsNorm;
