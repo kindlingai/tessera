@@ -3,8 +3,8 @@
 use crate::decode::{
     RaggedMeta, decode_row_cap, decode_target, parse_ragged_all, rocm_bk, sunk_args,
 };
-use tessera_device::layout::WARP_LANES;
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
+use crate::{LANES, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -16,7 +16,7 @@ const CUDA_KERNEL: &str = include_str!("sunk_cuda.cu");
 const ROCM_KERNEL: &str = include_str!("sunk_rocm.cu");
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
-const THREADS: usize = WARPS * WARP_LANES;
+const THREADS: usize = WARPS * LANES;
 const LISTED_MIN_ROWS: usize = 16;
 
 fn cuda_bk(width: usize, fp8_mma: bool) -> usize {
@@ -39,9 +39,9 @@ tessera_lower::knob_table! {
 
 tessera_device::device_module!(
     pub cuda_sunk_source,
-    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL, crate::LOCAL)
+    cuda_sunk_source_with = Cuda("sunk_cuda.kernel", CUDA_KERNEL, crate::LOCAL; lanes = LANES)
 );
-tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub rocm_sunk_source = Rocm("sunk_rocm.kernel", ROCM_KERNEL, crate::LOCAL; lanes = LANES));
 
 fn fp8_min_blocks_cap(chip: &str) -> usize {
     if matches!(crate::sm_number(chip), Some(89) | Some(120..)) {
@@ -124,7 +124,7 @@ impl SunkSpec {
             let has_rel = self.m.rel_win > 0;
             let bf16_bk = cuda_bk(self.m.width, false);
             let q_bf16 = if self.m.width >= 256 {
-                WARPS * 12 * WARP_LANES * 16
+                WARPS * 12 * LANES * 16
             } else {
                 0
             };
@@ -137,12 +137,12 @@ impl SunkSpec {
                 self.m.width / 32
             };
             let rel_fp8 = if has_rel {
-                WARPS * WARP_LANES * 16 + (BQ + fp8_bk) * 16 * 2
+                WARPS * LANES * 16 + (BQ + fp8_bk) * 16 * 2
             } else {
                 0
             };
             let fp8_total = 2 * fp8_bk * self.m.width
-                + WARPS * fp8_q_sk * WARP_LANES * 16
+                + WARPS * fp8_q_sk * LANES * 16
                 + BQ * 4
                 + rel_fp8
                 + fp8_bk * 13;

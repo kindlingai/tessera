@@ -254,7 +254,10 @@ fn limits_bar_kernels() {
     let wide = guess.on(Platform::assumed(wide));
     let plan = lower(&g, 0, &SIZES, &wide).unwrap();
     let norm = plan.steps.iter().find(|s| s.kernel.name() == "lane_norm");
-    assert_eq!(norm.unwrap().kernel.needs().lanes, 64);
+    assert_eq!(
+        norm.unwrap().kernel.needs().lanes,
+        tessera_lower::Lanes::Exactly(64)
+    );
     // An uncalibrated GPU picks lane_norm on wide rows.
     let wide_rows = graphs::rows(&dims(), 600);
     let plan = lower(&wide_rows, 0, &SIZES, &Device::default().on(cuda_gpu(""))).unwrap();

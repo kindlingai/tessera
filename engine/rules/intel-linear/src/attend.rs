@@ -5,7 +5,7 @@ use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::{Dense, Layout, RowMap};
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
+    Arg, Backend, Draft, Extent, Kernel, Launch, Load, Lanes, Needs, Read, Shape, Source, Step, T, Term,
     Tree,
 };
 
@@ -183,7 +183,7 @@ fn attn_accepts(k: &IntelAttn, input: usize, form: &dyn Stored) -> bool {
 
 fn attn_needs(s: &AttnSpec) -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: smem_bytes(s.prefill, s.width),
         group_threads: THREADS,
         compiler: true,

@@ -1,7 +1,7 @@
 //! The structs, codes and limits the host and kernels share.
 
 pub use crate::abi::Layout;
-use crate::abi::{self, Body, Decl, Entry, Member, Named, Struct};
+use crate::abi::{Body, Decl, Entry, Member, Named, Struct};
 use std::fmt::{self, Display, Formatter};
 use std::sync::LazyLock;
 use tessera_mem::form::Form as Storage;
@@ -580,13 +580,6 @@ layout!(ImageStep = "image_step" {
     seed: Ref,
 });
 
-numbers!(
-    /// Lanes in a CUDA warp or a ROCm wave32 wave.
-    LANES {
-        WARP_LANES: usize = 32,
-    }
-);
-
 /// CUDA chips, by `__CUDA_ARCH__`: sm_89 is 890.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Sm {
@@ -659,9 +652,6 @@ pub(crate) fn chip() -> &'static str {
         for feature in FEATURES {
             out.push_str(&feature.to_string());
         }
-        out.push_str("\nnamespace tessera {\n");
-        abi::print(&mut out, &LANES);
-        out.push_str("}  // namespace tessera\n");
         out
     });
     &TEXT

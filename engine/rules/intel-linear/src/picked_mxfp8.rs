@@ -7,7 +7,7 @@ use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Matmul;
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+    Arg, Backend, Draft, Kernel, Launch, Load, Lanes, Needs, Ops, Read, Shape, Source, Step, T, Tree,
     load_key,
 };
 
@@ -264,7 +264,7 @@ fn picked_emits(k: &IntelPickedMxfp8, form: &dyn Stored) -> bool {
 
 fn picked_needs(k: &IntelPickedMxfp8) -> Needs {
     Needs {
-        lanes: 0,
+        lanes: Lanes::Any,
         group_bytes: k.smem,
         group_threads: k.threads,
         compiler: true,

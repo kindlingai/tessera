@@ -214,8 +214,8 @@ TESSERA_FN void flash_stage(_Float16 (&s_k)[BK][D + 8u], _Float16 (&s_vt)[D][BK]
 #if defined(__GFX12__)
     if constexpr (D == 256u && THREADS == 128u && (KV_FMT == 1u || KV_FMT == 2u)) {
         // Four warps stage four D=256 rows per step.
-        u32 warp = tid / WARP_LANES;
-        u32 lane = tid % WARP_LANES;
+        u32 warp = tid / TESSERA_LANES;
+        u32 lane = tid % TESSERA_LANES;
         u32 kc = lane << 3u;
 #pragma unroll 2
         for (u32 r0 = 0u; r0 < BK; r0 += 4u) {
@@ -554,7 +554,7 @@ TESSERA_FN void rocm_flash_pv(const flash_f32x8 sc[NT_K], flash_f32x8 o_acc[DT],
 
 constexpr u32 SUNK_WARPS = 4u;
 constexpr u32 SUNK_BQ = SUNK_WARPS * 16u;
-constexpr u32 SUNK_THREADS = SUNK_WARPS * WARP_LANES;
+constexpr u32 SUNK_THREADS = SUNK_WARPS * TESSERA_LANES;
 constexpr u32 SUNK_NONE = 0xffffffffu;
 
 template <u32 D>

@@ -4,7 +4,7 @@
 using namespace tessera;
 #if defined(TESSERA_CUDA)
 namespace {
-constexpr u32 CS_WARPS = 4u, CS_BQ = CS_WARPS * 16u, CS_THREADS = CS_WARPS * WARP_LANES;
+constexpr u32 CS_WARPS = 4u, CS_BQ = CS_WARPS * 16u, CS_THREADS = CS_WARPS * TESSERA_LANES;
 #ifdef CS_NO_REL
 constexpr bool CS_HAS_REL = false;
 #else

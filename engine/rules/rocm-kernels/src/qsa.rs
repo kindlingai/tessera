@@ -6,7 +6,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Home, Kernel, Launch, Load, Needs, Ops, Read, Shape, Step, T, Term,
+    Arg, Draft, Extent, GUESS, Home, Kernel, Launch, Load, Lanes, Needs, Ops, Read, Shape, Step, T, Term,
     Tree, load_key,
 };
 
@@ -101,7 +101,7 @@ fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 
 fn rocm_needs(smem: usize, threads: usize) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: Lanes::OneOf(&[32]),
         group_bytes: smem,
         group_threads: threads,
         compiler: true,

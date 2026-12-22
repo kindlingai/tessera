@@ -457,7 +457,7 @@ TESSERA_FN void dec_sunk_body(const DecArgs& a) {
     u32 sp = blockIdx.x % a.splits, rk = blockIdx.x / a.splits;
     u32 kvh = rk % a.kv_heads, row = rk / a.kv_heads;
     if (row >= a.rows) return;
-    u32 tid = threadIdx.x, warp = tid / WARP_LANES, lane = tid % WARP_LANES;
+    u32 tid = threadIdx.x, warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES;
     u32 gqa = a.heads / a.kv_heads, slot = a.slots[row], pos = a.positions[row];
     u32 from, to;
     dec_window(a, pos, from, to);
@@ -580,8 +580,8 @@ TESSERA_FN void dec_verify_body(const DecArgs& a) {
     u32 row_base = (rk / a.kv_heads) * DEC_WARPS;
     if (row_base >= a.rows) return;
 
-    u32 warp = threadIdx.x / WARP_LANES;
-    u32 lane = threadIdx.x % WARP_LANES;
+    u32 warp = threadIdx.x / TESSERA_LANES;
+    u32 lane = threadIdx.x % TESSERA_LANES;
     u32 row = row_base + warp;
     u32 rn = (a.rows - row_base < DEC_WARPS) ? (a.rows - row_base) : DEC_WARPS;
     bool live = (warp < rn);

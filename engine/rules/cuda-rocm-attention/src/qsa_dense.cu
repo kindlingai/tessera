@@ -48,7 +48,7 @@ struct alignas(16) qd_meta_smem {
 
 struct alignas(16) qd_smem {
     u16 kv[QD_BK][QD_DIM];
-    alignas(16) u32 q_s[QD_WARPS][QD_Q_SK][WARP_LANES][4u];
+    alignas(16) u32 q_s[QD_WARPS][QD_Q_SK][TESSERA_LANES][4u];
     qd_meta_smem m;
 };
 static_assert(sizeof(qd_smem) == 67744u, "qd_smem size must match QSA_DENSE_SMEM");
@@ -407,7 +407,7 @@ template <typename Smem, bool INTERLEAVED, typename LoadQ, typename RunPass>
 TESSERA_FN void qd_run_cta(const qd_args& a, LoadQ load_q, RunPass run_pass) {
     extern __shared__ u8 sm_raw[];
     Smem& sm = *reinterpret_cast<Smem*>(sm_raw);
-    u32 tid = threadIdx.x, warp = tid / WARP_LANES, lane = tid % WARP_LANES, g = lane >> 2u, t = lane & 3u;
+    u32 tid = threadIdx.x, warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES, g = lane >> 2u, t = lane & 3u;
     u32 g_ratio, g_groups, t_blk, tok0, kvh;
     if (!qd_init_cta(a, sm.m, tid, g_ratio, g_groups, t_blk, tok0, kvh)) return;
     bool valid0, valid1;

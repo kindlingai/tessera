@@ -31,3 +31,10 @@ fn entry_caches_source() {
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn lanes_fit_each_listed_count() {
+    let list = crate::Lanes::OneOf(&[32, 64]);
+    assert_eq!([16, 32, 64].map(|n| list.fits(n)), [false, true, true]);
+    assert_eq!([0, 64].map(|n| crate::Lanes::from(n).fits(32)), [true, false]);
+}

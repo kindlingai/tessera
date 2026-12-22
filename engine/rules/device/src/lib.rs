@@ -268,13 +268,18 @@ macro_rules! device_module {
     (@local $local:expr) => {
         $local
     };
-    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)?)) => {
+    ($(#[$meta:meta])* $vis:vis $src:ident = $backend:ident($name:literal, $text:expr $(, $local:expr)? $(; lanes = $lanes:expr)?)) => {
         $(#[$meta])*
         $vis fn $src() -> &'static str {
             static TEXT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
             TEXT.get_or_init(|| {
                 let local = $crate::device_module!(@local $($local)?);
-                $crate::flatten_local($crate::Backend::$backend, $name, $text, local)
+                let text = $crate::flatten_local($crate::Backend::$backend, $name, $text, local);
+                $(let text = $crate::cuda_prefixed(
+                    text,
+                    [($crate::__lower::module::LANES_DEFINE, $lanes)],
+                );)?
+                text
             })
         }
     };
@@ -350,7 +355,7 @@ pub fn needs(backend: Backend, group_bytes: usize, group_threads: usize) -> tess
         CUDA_LACKS
     };
     tessera_lower::Needs {
-        lanes: 32,
+        lanes: tessera_lower::Lanes::OneOf(&[32]),
         group_bytes,
         group_threads,
         compiler: true,

@@ -1,8 +1,8 @@
 //! GQA-shared split-K decode attention with sinks and bias.
 
 use crate::{GateSpec, peel_gate_arm, unwrap_gated};
-use tessera_device::layout::WARP_LANES;
-use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, needs, rocm_rule};
+use crate::{LANES, needs};
+use tessera_device::{Backend, cuda_prefixed, cuda_rule, f32_only, rocm_rule};
 use tessera_graph::{DimName, Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{Dense, Layout};
@@ -13,7 +13,7 @@ use tessera_lower::{
 
 const KERNEL: &str = include_str!("decode.cu");
 const WARPS: usize = 4;
-const THREADS: usize = WARPS * WARP_LANES;
+const THREADS: usize = WARPS * LANES;
 const REL_DIM: usize = 16;
 const GRP_THREADS: usize = 128;
 const GRP_BQ: usize = 64;
@@ -130,9 +130,9 @@ tessera_lower::knob_table! {
 
 tessera_device::device_module!(
     pub cuda_decode_source,
-    cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL)
+    cuda_decode_source_with = Cuda("decode.kernel", KERNEL, crate::LOCAL; lanes = LANES)
 );
-tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL));
+tessera_device::device_module!(pub rocm_decode_source = Rocm("decode.kernel", KERNEL, crate::LOCAL; lanes = LANES));
 
 fn decode_entry(width: usize, kv_form: &str, verify: bool) -> Option<&'static str> {
     if verify {

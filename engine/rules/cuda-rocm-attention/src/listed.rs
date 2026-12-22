@@ -4,7 +4,7 @@ use crate::{
     ROCM_FLASH_CUH, RaggedMeta, decode_target, parse_ragged_with, qsa_dense_ok, qsa_unique_ids,
     sunk_args,
 };
-use tessera_device::layout::WARP_LANES;
+use crate::LANES;
 use tessera_device::{ROCM_LACKS, cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::{
@@ -15,7 +15,7 @@ const KERNEL: &str = include_str!("listed.cu");
 const LOCAL: &[(&str, &str)] = &[("rocm_flash.cuh", ROCM_FLASH_CUH)];
 const WARPS: usize = 4;
 const BQ: usize = WARPS * 16;
-const THREADS: usize = WARPS * WARP_LANES;
+const THREADS: usize = WARPS * LANES;
 const LISTED_BK: usize = 64;
 const GRP_BK: usize = 16;
 
@@ -26,7 +26,7 @@ tessera_lower::knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
-tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL));
+tessera_device::device_module!(rocm_listed_source = Rocm("listed_rocm.kernel", KERNEL, LOCAL; lanes = LANES));
 
 fn listed_entry(width: usize, kv_form: &str, grouped: bool) -> Option<&'static str> {
     if grouped {
@@ -83,7 +83,7 @@ struct ListedRocm {
 
 fn listed_needs(width: usize, grouped: bool) -> Needs {
     Needs {
-        lanes: 32,
+        lanes: crate::LANE_COUNTS,
         group_bytes: listed_smem(width, grouped),
         group_threads: THREADS,
         tile: true,

@@ -123,8 +123,8 @@ TESSERA_FN void listed_body(const ListedArgs& a) {
     u32 nh = (gqa - h0 < 16u) ? (gqa - h0) : 16u;
 
     u32 tid = threadIdx.x;
-    u32 warp = tid / WARP_LANES;
-    u32 lane = tid % WARP_LANES;
+    u32 warp = tid / TESSERA_LANES;
+    u32 lane = tid % TESSERA_LANES;
     u32 col16 = lane & 15u;
     u32 half = lane >> 4u;
     u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;
@@ -440,8 +440,8 @@ TESSERA_FN void listed_grp_body(const ListedArgs& a) {
     if (live_r == 0u) return;
 
     u32 tid = threadIdx.x;
-    u32 warp = tid / WARP_LANES;
-    u32 lane = tid % WARP_LANES;
+    u32 warp = tid / TESSERA_LANES;
+    u32 lane = tid % TESSERA_LANES;
     u32 col16 = lane & 15u;
     u32 half = lane >> 4u;
     u32 sel0 = (half == 0u) ? 0x05040100u : 0x01000504u;

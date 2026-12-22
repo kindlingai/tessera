@@ -380,7 +380,7 @@ fn nrg_emits_at(k: &NormResidGate, output: usize, form: &dyn Stored) -> bool {
 fn nrg_needs(k: &NormResidGate) -> Needs {
     let red_bytes = if k.has_next { 8 } else { 4 };
     Needs {
-        lanes: k.lanes,
+        lanes: k.lanes.into(),
         group_bytes: if k.warps > 1 {
             red_bytes * k.warps as usize
         } else {

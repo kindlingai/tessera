@@ -67,7 +67,7 @@ TESSERA_FN void dec_tc_stage_tile(
     DecTcSmem& sm, u32 buf, const DecArgs& a, u32 slot, u32 kvh, u32 t_base, u32 k_end, u32 tid) {
     u32 col16 = tid & 7u;
     u32 base_r = tid >> 3u;
-    u32 leader = (tid % WARP_LANES) & ~7u;
+    u32 leader = (tid % TESSERA_LANES) & ~7u;
     #pragma unroll
     for (u32 st = 0u; st < 2u; st++) {
         u32 kr = base_r + st * 16u;
@@ -192,8 +192,8 @@ TESSERA_FN void dec_verify_tc_body(const DecArgs& a) {
         sm.to[tid] = live_r ? rt : 0u;
     }
     prim::block_sync();
-    u32 warp = tid / WARP_LANES;
-    u32 lane = tid % WARP_LANES;
+    u32 warp = tid / TESSERA_LANES;
+    u32 lane = tid % TESSERA_LANES;
     u32 w_m = warp >> 1u;
     u32 w_d = warp & 1u;
     u32 g = lane >> 2u;

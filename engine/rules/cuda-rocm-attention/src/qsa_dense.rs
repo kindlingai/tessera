@@ -1,7 +1,7 @@
 //! Dense causal D=256 FlashAttention for QSA `ctx <= picks`.
 
 use crate::decode::{kept_mode, kv_kept_layout};
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use tessera_device::{Backend, cuda_rule, io_defs};
 use tessera_graph::{DimName, Mask, Op, Order};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::{self, Layout};
@@ -18,7 +18,7 @@ const QSA_DENSE_THREADS: usize = 256;
 const QSA_DENSE_SMEM: usize = 67_744;
 const QSA_DENSE_MX8_SMEM: usize = 34_976;
 
-tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu")));
+tessera_device::device_module!(pub cuda_qsa_dense_source = Cuda("qsa_dense.cu", include_str!("qsa_dense.cu"); lanes = crate::LANES));
 
 tessera_lower::knob_table! {
     kernel "fast_qsa_dense_attend";
@@ -147,7 +147,7 @@ fn qsa_dense_needs(k: &FastQsaDense) -> Needs {
     Needs {
         dynamic_shared: k.dyn_smem,
         fp16_tile: true,
-        ..needs(Backend::Cuda, 0, QSA_DENSE_THREADS)
+        ..crate::needs(Backend::Cuda, 0, QSA_DENSE_THREADS)
     }
 }
 

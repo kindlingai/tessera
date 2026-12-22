@@ -173,7 +173,7 @@ TESSERA_FN void load_bounds(const u32* bounds, u32 seq_len, u32 s_from[WARPS * Q
                             u32 q0, u32 m, u32 causal, u32 tid, u32 warp, u32 lane,
                             TileRange tr[QPW], u32& kv_start, u32& kv_end) {
     constexpr u32 BQ = WARPS * QPW * 16u;
-    constexpr u32 NT = WARPS * WARP_LANES;
+    constexpr u32 NT = WARPS * TESSERA_LANES;
     for (u32 i = tid; i < BQ; i += NT) {
         u32 r = q0 + i;
         u32 f = 0u;
@@ -336,7 +336,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
                              u32 seq_len, Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads,
                              u32 hd, u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
                              u32 v_stride, u32 v_off) {
-    constexpr u32 BQ = WARPS * 16u, NT = WARPS * WARP_LANES, KS = HPAD / 16u, DT = HPAD / 8u;
+    constexpr u32 BQ = WARPS * 16u, NT = WARPS * TESSERA_LANES, KS = HPAD / 16u, DT = HPAD / 8u;
 #ifdef FA2_X_BF16
     constexpr bool DBUF = (HPAD <= 80u);
 #else
@@ -345,7 +345,7 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
     __shared__ __align__(16) u16 s_k[DBUF ? 2u : 1u][64][HPAD], s_v[DBUF ? 2u : 1u][64][HPAD];
     __shared__ u32 s_from[BQ], s_to[BQ], s_wmin[WARPS], s_wmax[WARPS], s_wtr[WARPS][4], s_meta[4];
 
-    u32 tid = threadIdx.x, warp = tid / WARP_LANES, lane = tid % WARP_LANES;
+    u32 tid = threadIdx.x, warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES;
     TileRange tr[1];
     Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, seq_len, s_from, s_to, s_wmin, s_wmax, m, heads,
                                         kv_heads, scale, causal, tid, warp, lane, tr);
@@ -536,7 +536,7 @@ template <u32 HPAD, u32 WARPS, u32 BK, u32 LP>
 TESSERA_FN void rocm_fetch_kv(const Fa2In* k, const Fa2In* v, u32 k0, u32 kv_end, u32 k_stride,
                               u32 k_off, u32 v_stride, u32 v_off, u32 hkv, u32 hd, u32 tid,
                               Fa2Vec rk[LP], Fa2Vec rv[LP]) {
-    constexpr u32 NT = WARPS * WARP_LANES, VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
+    constexpr u32 NT = WARPS * TESSERA_LANES, VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
     constexpr u32 VECS = HPAD >> VEC_SHIFT, TOT = BK * VECS;
     u32 kt = (k0 < kv_end) ? umin_u32(BK, kv_end - k0) : 0u;
     const Fa2In* kb = k + u64(k_off) + u64(hkv) * hd;
@@ -562,7 +562,7 @@ TESSERA_FN void rocm_fetch_kv(const Fa2In* k, const Fa2In* v, u32 k0, u32 kv_end
 template <u32 HPAD, u32 WARPS, u32 BK, u32 LP>
 TESSERA_FN void rocm_store_kv(rocm_kv_buf<HPAD, BK>& dst, u32 tid, const Fa2Vec rk[LP],
                               const Fa2Vec rv[LP]) {
-    constexpr u32 NT = WARPS * WARP_LANES, VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
+    constexpr u32 NT = WARPS * TESSERA_LANES, VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
     constexpr u32 VECS = HPAD >> VEC_SHIFT, TOT = BK * VECS;
 #pragma unroll
     for (u32 p = 0u; p < LP; p++) {
@@ -684,11 +684,11 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
                              u32 seq_len, Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads,
                              u32 hd, u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
                              u32 v_stride, u32 v_off) {
-    constexpr u32 NT = WARPS * WARP_LANES, KS = HPAD / 16u, DT = HPAD / 16u;
+    constexpr u32 NT = WARPS * TESSERA_LANES, KS = HPAD / 16u, DT = HPAD / 16u;
     constexpr u32 VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
     constexpr u32 LP = (BK * (HPAD >> VEC_SHIFT) + NT - 1u) / NT;
     __shared__ alignas(16) rocm_smem<HPAD, WARPS, BK, DBUF> sm;
-    u32 tid = threadIdx.x, warp = tid / WARP_LANES, lane = tid % WARP_LANES, col16 = lane & 15u, half = lane >> 4u;
+    u32 tid = threadIdx.x, warp = tid / TESSERA_LANES, lane = tid % TESSERA_LANES, col16 = lane & 15u, half = lane >> 4u;
     TileRange tr[1];
     Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, seq_len, sm.bnd.s_from, sm.bnd.s_to, sm.bnd.s_wmin,
                                         sm.bnd.s_wmax, m, heads, kv_heads, scale, causal, tid, warp,
@@ -794,15 +794,15 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #define FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD) ((CW) == 4u ? 2 : ((HPAD) <= 80u ? 2 : 1))
 #endif
 #define FA2_ENTRY_BOUNDS(HPAD, CW, RW, RDW) \
-    __launch_bounds__(CW * WARP_LANES, FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD))
+    __launch_bounds__(CW * TESSERA_LANES, FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD))
 #define FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB) fa2_cuda_run<HPAD, CW>
 #else
 #ifdef FA2_PACKED_WAVES
 #define FA2_ROCM_BOUNDS(RW, DW) \
-    __launch_bounds__(RW * WARP_LANES) __attribute__((amdgpu_waves_per_eu(FA2_PACKED_WAVES, 16)))
+    __launch_bounds__(RW * TESSERA_LANES) __attribute__((amdgpu_waves_per_eu(FA2_PACKED_WAVES, 16)))
 #else
 #define FA2_ROCM_BOUNDS(RW, DW) \
-    __launch_bounds__(RW * WARP_LANES) __attribute__((amdgpu_waves_per_eu(DW, 16)))
+    __launch_bounds__(RW * TESSERA_LANES) __attribute__((amdgpu_waves_per_eu(DW, 16)))
 #endif
 #define FA2_ENTRY_BOUNDS(HPAD, CW, RW, RDW) FA2_ROCM_BOUNDS(RW, RDW)
 #define FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB) fa2_rocm_run<HPAD, RW, RBK, RDB>
