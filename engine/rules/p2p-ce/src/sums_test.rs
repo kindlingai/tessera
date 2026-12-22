@@ -1,3 +1,4 @@
+use crate::grid::chip_knobs;
 use crate::sums::*;
 use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering::*, mpsc, mpsc::Receiver};
 use std::thread::{sleep, spawn};
@@ -248,8 +249,8 @@ fn grid_sum_scoping() {
     let mut knobs = tessera_lower::Knobs::default();
     knobs.parse("grid_sum:threads=256,chip=sm_121").unwrap();
     knobs.parse("grid_sum:share=4,chip=sm_121").unwrap();
-    let hit = Tune::of(&crate::grid::chip_knobs(&knobs, "sm_121"));
-    let miss = Tune::of(&crate::grid::chip_knobs(&knobs, "sm_120"));
+    let (hit_k, miss_k) = (chip_knobs(&knobs, "sm_121"), chip_knobs(&knobs, "sm_120"));
+    let (hit, miss) = (Tune::of(&hit_k), Tune::of(&miss_k));
     assert_eq!((hit.threads(), hit.share()), (256, 4));
     assert_eq!((miss.threads(), miss.share()), (512, 64));
 }
