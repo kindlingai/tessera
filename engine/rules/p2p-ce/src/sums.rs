@@ -52,7 +52,7 @@ tessera_lower::knob_table! {
 }
 
 /// One two-way pool of every rank, slots of `RELAY` bytes.
-pub(crate) fn pool(ranks: u32) -> PoolPlan {
+pub fn pool(ranks: u32) -> PoolPlan {
     PoolPlan {
         depth: 4,
         one_way: false,
@@ -667,7 +667,7 @@ where
         let seq = self.hand_seq + 1;
         let (eb, room) = if wide { (4u64, ROOM) } else { (2u64, ROOM << 1) };
         let opts = (THREADS, false, rows == 0 && n > room);
-        let from = crate::stage_forward_overlap(&self.ctx, &self.move_fwd, opts, (from, to, u64::from(n) * eb))?;
+        let from = crate::grid::stage_forward_overlap(&self.ctx, &self.move_fwd, opts, (from, to, u64::from(n) * eb))?;
         let res = self.res_mut()?;
         launch_hand(res, lane, from, to, n, (rows, total), wide, limit, seq)?;
         self.hand_seq = seq;
@@ -911,7 +911,7 @@ where
             .job
             .device_ptr()
             + TICKS as u64;
-        crate::read_ticks(&self.ctx, at, &mut self.last)
+        crate::grid::read_ticks(&self.ctx, at, &mut self.last)
             .map(Some)
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
@@ -924,7 +924,7 @@ where
     L: Link + 'static,
 {
     let options = Options::plain(tessera_device::resident::backend::<D>()?);
-    let scoped = crate::chip_knobs(knobs, &ctx.platform().arch);
+    let scoped = crate::grid::chip_knobs(knobs, &ctx.platform().arch);
     let tune = Tune::of(&scoped);
     let most = tune.threads() as u32;
     let limit = ctx.platform().limits.group_threads as u32;
