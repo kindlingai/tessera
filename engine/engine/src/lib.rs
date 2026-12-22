@@ -194,7 +194,7 @@ pub struct Engine {
     ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
-    disk: Option<tessera_kv::DiskKv>,
+    kv_store: Option<tessera_kv::KvStore>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
@@ -430,7 +430,7 @@ impl Engine {
             ple: None,
             ple_guard: None,
             slot_visual: vec![None; slots],
-            disk: None,
+            kv_store: None,
             pending_copies: Vec::new(),
             pending_state_ops: Some(Vec::new()),
             stateful,
@@ -854,6 +854,7 @@ impl Engine {
             plan.outputs.iter().map(|o| o.slot).collect::<Vec<_>>(),
             (plan.table, plan.index_table),
         );
+        let prev_plan_id = self.runner.plan().id;
         let prep = (|| -> Result<_, Error> {
             self.runner.replan_shared(plan)?;
             let planned = Instant::now();
@@ -867,11 +868,25 @@ impl Engine {
             }
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let ple_dt =
-                self.feed_with_ple(&s.ple_feeds, rows, filled, ple_own, inv, &mut s.feeds)?;
+            let ple_dt = self.feed_with_ple(
+                &s.ple_feeds,
+                &s.bias_feeds,
+                prev_plan_id,
+                rows,
+                filled,
+                ple_own,
+                inv,
+                &mut s.feeds,
+            )?;
             Ok((planned, ple_dt, Instant::now()))
         })();
-        let (planned, ple_dt, fed) = self.agree_prep(prep)?;
+        let (planned, ple_dt, fed) = match self.agree_prep(prep) {
+            Ok(v) => v,
+            Err(e) => {
+                self.invalidate_bias_upload();
+                return Err(e);
+            }
+        };
         self.start_ple_hint(s.entry, &s.ple_feeds, wants, peek);
         let ran = match on_taps {
             Some((idx, cb)) => {
@@ -881,7 +896,13 @@ impl Engine {
             None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)
                 .map_err(Error::from),
         };
-        let out = self.agree_prep(ran)?;
+        let out = match self.agree_prep(ran) {
+            Ok(v) => v,
+            Err(e) => {
+                self.invalidate_bias_upload();
+                return Err(e);
+            }
+        };
         let ran = Instant::now();
         for (name, dt) in [
             ("engine: plan", planned - start),
