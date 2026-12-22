@@ -74,7 +74,10 @@ fn capture_oom_retries() {
     assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
     runner.replan(&scratch_plan(&[65_536, 65_536])).unwrap();
     let (f0, mut next) = (ctx.counts().1, make_plan(vec![256, 512], vec![]));
-    (next.kept, next.kept_info) = (vec![(0, Slot::floats(1, 128))], vec![kept_info(1, 16, 128, 0)]);
+    (next.kept, next.kept_info) = (
+        vec![(0, Slot::floats(1, 128))],
+        vec![kept_info(1, 16, 128, 0)],
+    );
     ctx.state().fail_alloc = true;
     assert!(runner.replan(&next).is_ok() && ctx.counts().1 >= f0 + 2);
 }
@@ -537,7 +540,10 @@ fn rank_io_kv_pause() {
     fail.lock().unwrap().push_back(true);
     assert!(rank.upload_weight(0, w, &raw).is_err());
     fail.lock().unwrap().push_back(true);
-    assert!(rank.upload_held_weight(0, None, w, w.bytes(), &raw).is_err());
+    assert!(
+        rank.upload_held_weight(0, None, w, w.bytes(), &raw)
+            .is_err()
+    );
     assert_eq!(
         (rank.held().weights_loaded(), rank.held().stage_delta(&grow)),
         before
@@ -573,4 +579,28 @@ fn rank_io_kv_pause() {
     let events = ctx.state().events.clone();
     let at = |p: &str| events.iter().position(|e| e.starts_with(p)).unwrap();
     assert!(at("pause_ok") < at("free:"));
+}
+
+#[test]
+fn eager_rows_skip_graph() {
+    let plan = Plan {
+        batch_rows: Some(4096),
+        ..ranked_plan(256)
+    };
+    let (_guard, mut rank, ctx, _, (_, job)) = open_rank(plan.clone(), true, true);
+    let mut knobs = Knobs::default();
+    knobs.parse("ranks:eager_rows=4096").unwrap();
+    rank.knobs(&knobs, "sm_121");
+    let input = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
+    for pass in 1..=2 {
+        rank.write(plan.steps[0].write, input.view()).unwrap();
+        rank.submit(0..plan.steps.len()).unwrap();
+        // Nothing is captured or replayed.
+        assert_eq!((ctx.counts().3, ctx.counts().4), (0, 0));
+        assert_eq!(rd(ctx, job), pass * 3);
+    }
+    assert_eq!(
+        rank.read(plan.steps[5].write).unwrap().floats().unwrap(),
+        [4.0, 8.0, 12.0, 16.0, 4.0, 8.0, 12.0, 16.0]
+    );
 }

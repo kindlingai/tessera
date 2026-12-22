@@ -5,16 +5,18 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
-tessera_automod::dir!(
-    "src",
-    private,
-    skip = ["cache_test", "kernels", "rule", "sites"]
-);
+mod assign;
+mod cache;
 #[cfg(any(test, feature = "testing"))]
 pub mod cache_test;
+mod cost;
+mod error;
 pub mod kernels;
+mod recipe;
 pub mod rule;
+mod select;
 pub mod sites;
+mod tree;
 
 pub use assign::{assign, assign_side, assign_waves, router_side, schedule_waves};
 pub use cache::{Cache, CacheKey};
@@ -171,7 +173,15 @@ fn pack(
             &device.platform.arch,
             batch_rows.unwrap_or(0),
         );
-        assign::assign_capped(picked, &schedule(picked), false, side, max_buf)
+        let heavy = device.knobs.phase_heavy();
+        let order = tessera_steps::schedule_phased(picked, heavy);
+        assign::assign_phased(
+            picked,
+            &order,
+            side,
+            max_buf,
+            (heavy, device.knobs.phase_lane()),
+        )
     };
     plan.batch_rows = batch_rows;
     plan

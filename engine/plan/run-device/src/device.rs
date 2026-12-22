@@ -415,6 +415,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
             });
         let l2 = self.resolve_l2_persist(rows);
+        if cross && !profiled && self.eager(rows, &steps) {
+            return self.run_eager(l2, steps, timed, maintain, sums);
+        }
         if !self.can_record(&steps) {
             if profiled {
                 self.flush_stamps()?;
@@ -914,15 +917,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     ) -> Result<bool, Error> {
         self.check_ready()?;
         let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
-        crate::kv::download_dev_state(
-            self.ctx,
-            &self.base.plan,
-            slot,
-            snap,
-            dst,
-            &self.snaps,
-            ptr,
-        )
+        crate::kv::download_dev_state(self.ctx, &self.base.plan, slot, snap, dst, &self.snaps, ptr)
     }
     fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
