@@ -7,4 +7,5 @@ publish.workspace = true
 description = "Exact Ling-3.2-Flash moonshot prototypes and randomized verification harnesses"
 
 [dependencies]
+tessera-engine-hooks = { workspace = true }
 tessera-models-moe = { workspace = true }

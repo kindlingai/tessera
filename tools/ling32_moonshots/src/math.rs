@@ -1,5 +1,7 @@
 //! PRNG, outward IEEE-754 rounding, BF16, FWHT-64, and linear algebra.
 
+use tessera_engine_hooks::sample::splitmix64;
+
 /// Deterministic SplitMix64 generator for reproducible randomized verification.
 #[derive(Clone, Debug)]
 pub struct Rng {
@@ -14,11 +16,7 @@ impl Rng {
 
     /// Next 64-bit pseudorandom word.
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        splitmix64(&mut self.state)
     }
 
     /// Strict open-interval uniform in `(0, 1)` using exact 52-bit midpoints.
