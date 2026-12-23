@@ -470,6 +470,22 @@ compiler_tests! {
     trellis_sm121a_zero_spill: "sm_121a",
 }
 
+fn parity_metrics(actual: &[f32], reference: &[f32]) -> (f64, f64) {
+    assert_eq!(actual.len(), reference.len());
+    let (mut dot, mut aa, mut bb, mut error) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in actual.iter().zip(reference) {
+        let (a, b) = (f64::from(a), f64::from(b));
+        dot += a * b;
+        aa += a * a;
+        bb += b * b;
+        error += (a - b) * (a - b);
+    }
+    assert!(aa > 0.0 && bb > 0.0);
+    let metrics = (dot / (aa * bb).sqrt(), (error / bb).sqrt());
+    assert!(metrics.0.is_finite() && metrics.1.is_finite());
+    metrics
+}
+
 #[test]
 fn stacked_trellis_cuda_parity() {
     if picked() != Some(Backend::Cuda) {
@@ -667,35 +683,40 @@ fn stacked_trellis_cuda_parity() {
         let mut exe = open(plan, &settings).unwrap();
         exe.load_weight(0, &w).unwrap();
         let got = exe.run(&[x_t.view()]).unwrap().remove(0);
-        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
         let actual = got.floats().unwrap();
         let reference = want[0].floats().unwrap();
         let width = slice.map_or(br, |(_, len)| len) as usize;
-        let mut row_min = 1.0f32;
-        let mut block_min = 1.0f32;
+        let cos = parity_metrics(actual, reference).0;
+        assert_eq!(actual.len() % width, 0);
+        assert_eq!(width % 128, 0);
+        let mut row_min = 1.0f64;
+        let mut block_min = 1.0f64;
+        let mut block_error_max = 0.0f64;
         for (a, b) in actual
             .chunks_exact(width)
             .zip(reference.chunks_exact(width))
         {
-            let row_cos = cosine_f32(a, b);
+            let row_cos = parity_metrics(a, b).0;
             assert!(row_cos.is_finite());
             row_min = row_min.min(row_cos);
             for (a, b) in a.as_chunks::<128>().0.iter().zip(b.as_chunks::<128>().0) {
-                let block_cos = cosine_f32(a, b);
+                let (block_cos, relative_error) = parity_metrics(a, b);
+                block_error_max = block_error_max.max(relative_error);
                 assert!(block_cos.is_finite());
                 block_min = block_min.min(block_cos);
             }
         }
         eprintln!(
-            "TRELLIS_COS_MIN form={form_name} rows={rows} off={off} row={row_min:.9} block128={block_min:.9}"
+            "TRELLIS_COS_MIN form={form_name} rows={rows} off={off} row={row_min:.9} block128={block_min:.9} whole={cos:.9} rel128_max={block_error_max:.9}"
         );
-        assert!(row_min > 0.999 && block_min > 0.999);
+        assert!(row_min >= 0.99999 && block_min >= 0.99999);
+        assert!(block_error_max <= 0.005);
 
         eprintln!(
-            "[rtx5090 trellis] {form_name} side={side} slice={slice:?} perm={perm} rows={rows} bf16={bf16} cos={cos:.7}"
+            "[trellis] {form_name} side={side} slice={slice:?} perm={perm} rows={rows} bf16={bf16} cos={cos:.7}"
         );
         assert!(
-            cos > 0.999,
+            cos >= 0.99999,
             "trellis {form_name} side={side} slice={slice:?} perm={perm} rows={rows} bf16={bf16}: cos={cos}"
         );
     }
