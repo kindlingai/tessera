@@ -17,7 +17,7 @@ use tessera_graph::{
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
 use tessera_lower::{Compute, Device, Limits, Source, Weight, lower};
-use tessera_mem::trellis::{self, INPUT_SIDE, alloc_packed, parse_form_cuda};
+use tessera_mem::trellis::{self, INPUT_SIDE, alloc_packed, parse_form_any};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32};
@@ -148,7 +148,7 @@ fn pack_trellis_weight(
     let form = named(form_name).unwrap();
     let rotated = form_name.ends_with("_rot");
     let base_name = form_name.strip_suffix("_rot").unwrap_or(form_name);
-    let (k2, book) = parse_form_cuda(base_name).unwrap();
+    let (k2, book) = parse_form_any(base_name).unwrap();
     let code_bytes = if book == trellis::Q7X_BOOK {
         out_rows * inp * k2 as usize / 32
     } else {

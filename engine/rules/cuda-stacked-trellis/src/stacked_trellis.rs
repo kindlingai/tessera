@@ -10,7 +10,7 @@ use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
     load_key, plan_target,
 };
-use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK, parse_form_cuda};
+use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK, parse_form_any};
 
 const KERNEL: &str = include_str!("stacked_trellis.cu");
 
@@ -350,7 +350,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let form = tree.node(leaf).form;
-    let (k2, book) = parse_form_cuda(form.name())?;
+    let (k2, book) = parse_form_any(form.name())?;
     if tree.compute_at(mat_t) == Compute::Exact && (is_k2_form(k2, book) || is_q7x(book)) {
         return None;
     }
