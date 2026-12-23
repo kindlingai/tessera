@@ -22,7 +22,7 @@ fn parse(rest: &[String]) -> Result<Args, Stop> {
         .into_args()
 }
 #[derive(Default)]
-struct Mock {
+pub(super) struct Mock {
     shape: RefCell<Vec<Value>>,
     favor: RefCell<Option<String>>,
     applies: RefCell<usize>,
@@ -50,7 +50,7 @@ const KNOBS: [&str; 4] = [
     r#"[{"kernel":"k_attn","name":"w","least":1,"most":5,"default":1},{"kernel":"k_moe","name":"w","least":1,"most":5,"default":1},{"kernel":"k_proj","name":"w","least":1,"most":5,"default":1},{"kernel":"k_q","name":"fp8_q","least":0,"most":1,"default":0},{"kernel":"k_proj","name":"a4","least":0,"most":1,"default":0},{"kernel":"k_attn","name":"fast_exp2","least":0,"most":1,"default":0},{"kernel":"k_moe","name":"gqa_mx8","least":0,"most":1,"default":0},{"kernel":"k_c","name":"m","least":0,"most":1,"default":0,"lossy":true}]"#,
 ];
 impl Mock {
-    fn of(mode: u8) -> Rc<Self> {
+    pub(super) fn of(mode: u8) -> Rc<Self> {
         Rc::new(Self {
             mode,
             ..Self::default()
@@ -276,7 +276,7 @@ fn run_src(mock: Rc<Mock>, args: Args, src: &str) -> Result<(Value, Collect), St
     let j = JournalPaths::of(&args.extra, args.output.as_deref())?;
     let s = Save {
         output: args.output.clone(),
-        base: None,
+        ..Save::default()
     };
     let out = drive(g, "t.js", src, &c, mock, &s, &j, sink, cb, fl)?;
     Ok((out, buf.take()))
