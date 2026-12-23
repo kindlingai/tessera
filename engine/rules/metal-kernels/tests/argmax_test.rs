@@ -192,6 +192,7 @@ fn metal_route_parity() {
         (2, 576, 8, 3, 2.5, "metal_route_wide_bf16"),
         (3, 896, 16, 12, 1.0, "metal_route_wide"),
         (2, 896, 32, 10, 1.0, "metal_route_wide"),
+        (2, 896, 16, 3, 1.0, "metal_route_wide_bf16"),
     ];
     for &(rows, width, top_k, flags, scale, want_entry) in cases {
         let bf16 = (flags & 1) != 0;
@@ -253,7 +254,11 @@ fn metal_route_parity() {
         let mut ins = vec![scores];
         let mut f32_ins = vec![wide_s];
         if !matches!(bias, Bias::None) {
-            let b_vals: Vec<f32> = (0..w).map(|i| (i % 5) as f32 / 8.0).collect();
+            let tied = (flags & 8) != 0;
+            let mut b_vals: Vec<f32> = (0..w).map(|_| rng.draw() * 0.5).collect();
+            if tied {
+                b_vals = (0..w).map(|i| (i % 5) as f32 / 8.0).collect();
+            }
             let b = route_tensor(bf16, vec![w], b_vals);
             let wide_b = Tensor::f32(b.shape.to_vec(), as_f32(&b));
             ins.push(b);
