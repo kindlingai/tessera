@@ -492,7 +492,7 @@ fn repack_matching(
             let cands = pick(idx, &w.path);
             let eligible = |t: Repack| {
                 let (from, into) = (src.name(), t.form.name());
-                // Only an explicit dtype may lose this precision.
+                // Loses precision, so the caller must name the dtype.
                 let narrows = from == "q8_0" && into == "int4_g32";
                 if from == into || !(narrows || is_repackable_into(from, into)) {
                     return false;
