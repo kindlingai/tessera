@@ -1,11 +1,14 @@
 //! Expert slots filled from weight files on shared-memory devices.
 
 use crate::Error;
+use crate::run::Base;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, DeviceBuffer};
-use tessera_lower::{Filed, Plan, Slot, Step};
+use tessera_lower::{Filed, Loaded, Plan, Slot, Step};
 use tessera_mem::{Backing, Reads};
 use tessera_steps::paging::{HEAD, Layout, TABLE};
 
@@ -85,12 +88,31 @@ pub struct Shelf<D: Device> {
     books: Vec<Book>,
     owner: Vec<Option<(usize, usize)>>,
     recent: Recent,
-    /// The gate that last used each slot.
-    used: Vec<u64>,
-    clock: u64,
     gates: HashMap<u64, Vec<Gate>>,
     reads: Reads,
     readers: usize,
+}
+
+/// Opens `shelf` if needed, returning the rewritten plan.
+pub fn prepare<'a, D: Device>(
+    shelf: &mut Option<Shelf<D>>,
+    ctx: &D,
+    plan: Cow<'a, Plan>,
+    base: &Base,
+    reserve: u64,
+) -> Result<Cow<'a, Plan>, Error> {
+    if shelf.is_none()
+        && D::BACKEND == Backend::Metal
+        && !base.held.weights_loaded()
+        && base.streams
+        && let Some(limit) = base.avail_budget()
+    {
+        *shelf = Shelf::open(ctx, &plan, limit.saturating_sub(reserve), base.reads)?;
+    }
+    match shelf {
+        Some(s) => Ok(Cow::Owned(s.rewrite(&plan)?)),
+        None => Ok(plan),
+    }
 }
 
 fn planned(plan: &Plan) -> u64 {
@@ -99,18 +121,18 @@ fn planned(plan: &Plan) -> u64 {
 
 impl<D: Device> Shelf<D> {
     /// Opens slots when `plan` passes the limit.
-    pub fn open(
-        ctx: &D,
-        plan: &Plan,
-        limit: u64,
-        reads: Reads,
-    ) -> Result<Option<Self>, Error> {
+    pub fn open(ctx: &D, plan: &Plan, limit: u64, reads: Reads) -> Result<Option<Self>, Error> {
         if planned(plan) <= limit {
             return Ok(None);
         }
         let Some(layout) = Layout::build(plan) else {
             return Ok(None);
         };
+        // A file holds whole experts, not one rank's share.
+        let split = |l: &Loaded| l.share.is_some() && layout.by_weight.contains_key(&l.weight);
+        if plan.weights.iter().any(split) {
+            return Ok(None);
+        }
         let Some(stride) = layout.specs.iter().map(|s| s.stride).max() else {
             return Ok(None);
         };
@@ -150,8 +172,6 @@ impl<D: Device> Shelf<D> {
             books,
             owner: vec![None; slots],
             recent: Recent::new(slots),
-            used: vec![0; slots],
-            clock: 0,
             gates: HashMap::new(),
             reads,
             readers: std::thread::available_parallelism().map_or(1, usize::from),
@@ -203,7 +223,6 @@ impl<D: Device> Shelf<D> {
         for (weight, expert) in self.owner.drain(slots..).flatten() {
             self.books[weight].slot_of[expert] = NONE;
         }
-        self.used.truncate(slots);
         self.recent = Recent::new(slots);
         Ok(true)
     }
@@ -250,7 +269,6 @@ impl<D: Device> Shelf<D> {
         let books = self.books.len();
         let first = self.owner.len() * idx / books;
         let share = self.owner.len() * (idx + 1) / books - first;
-        self.clock += 1;
         let mut jobs = Vec::new();
         for expert in 0..share.min(experts) {
             let slot = first + expert;
@@ -270,14 +288,19 @@ impl<D: Device> Shelf<D> {
             self.books[w].slot_of[e] = NONE;
         }
         self.books[weight].slot_of[expert] = slot as u32;
-        self.used[slot] = self.clock;
     }
 
     /// Loads the experts that `gate` picked. The device is idle.
     pub fn fill(&mut self, ctx: &D, gate: &Gate, mut ids: Vec<u32>) -> Result<(), Error> {
         ids.sort_unstable();
         ids.dedup();
-        self.clock += 1;
+        let need = ids.len() * gate.weights.len();
+        if need > self.owner.len() {
+            return Err(Error::Streaming {
+                planned: (need * self.stride) as u64,
+                budget: self.bytes(),
+            });
+        }
         let mut missing = Vec::new();
         for &weight in &gate.weights {
             for &id in &ids {
@@ -286,22 +309,13 @@ impl<D: Device> Shelf<D> {
                 assert!(expert < slots.len(), "picked expert past its weight");
                 match slots[expert] {
                     NONE => missing.push((weight, expert)),
-                    slot => {
-                        self.used[slot as usize] = self.clock;
-                        self.recent.touch(slot as usize);
-                    }
+                    slot => self.recent.touch(slot as usize),
                 }
             }
         }
         let mut jobs = Vec::with_capacity(missing.len());
         for (weight, expert) in missing {
             let slot = self.recent.oldest();
-            if self.used[slot] == self.clock {
-                return Err(Error::Streaming {
-                    planned: (ids.len() * gate.weights.len() * self.stride) as u64,
-                    budget: self.bytes(),
-                });
-            }
             self.assign(weight, expert, slot);
             self.recent.touch(slot);
             jobs.push(Fetch {
@@ -378,7 +392,10 @@ impl<D: Device> Shelf<D> {
             let helpers: Vec<_> = (1..readers).map(|_| s.spawn(read)).collect();
             let mine = read();
             let join = |h: std::thread::ScopedJoinHandle<'_, _>| h.join().expect("a file reader");
-            helpers.into_iter().map(join).fold(mine, |all, r| all.and(r))
+            helpers
+                .into_iter()
+                .map(join)
+                .fold(mine, |all, r| all.and(r))
         })
     }
 }
@@ -391,7 +408,10 @@ fn maker(plan: &Plan, at: usize, slot: &Slot) -> Option<usize> {
 
 /// The picks that step `at` reads, and their maker.
 fn picks_of(plan: &Plan, at: usize) -> Option<(usize, Slot)> {
-    let ids = plan.steps[at].reads.iter().find(|s| s.form.name() == "u32")?;
+    let ids = plan.steps[at]
+        .reads
+        .iter()
+        .find(|s| s.form.name() == "u32")?;
     Some((maker(plan, at, ids)?, *ids))
 }
 
@@ -404,6 +424,7 @@ fn find_gates(plan: &Plan, layout: &Layout) -> Result<Vec<Gate>, Error> {
         }
     }
     let mut gates: Vec<Gate> = Vec::new();
+    let mut current = 0;
     for (at, step) in plan.steps.iter().enumerate() {
         let paged = |s: &Slot| tables.get(&(s.buffer, s.offset)).copied();
         let weights: Vec<usize> = step.reads.iter().filter_map(paged).collect();
@@ -418,6 +439,11 @@ fn find_gates(plan: &Plan, layout: &Layout) -> Result<Vec<Gate>, Error> {
         };
         let source = direct.or_else(grouped);
         let (from, ids) = source.ok_or(Error::Inconsistent)?;
+        // A later gate can replace an earlier gate's experts.
+        if from < current {
+            return Err(Error::Inconsistent);
+        }
+        current = from;
         match gates.iter_mut().find(|g| g.step == from) {
             Some(gate) => {
                 for w in weights {
@@ -433,6 +459,5 @@ fn find_gates(plan: &Plan, layout: &Layout) -> Result<Vec<Gate>, Error> {
             }),
         }
     }
-    gates.sort_unstable_by_key(|g| g.step);
     Ok(gates)
 }

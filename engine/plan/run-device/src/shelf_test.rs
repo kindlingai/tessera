@@ -38,7 +38,9 @@ fn slots_follow_picks() {
     // The table takes 256 bytes. Four slots fit.
     let need = plan.buffers.iter().sum::<usize>() as u64;
     let limit = need - 1040 + 256 + 4 * 128;
-    let mut shelf = Shelf::open(&d, &plan, limit, Reads::Cached).unwrap().unwrap();
+    let mut shelf = Shelf::open(&d, &plan, limit, Reads::Cached)
+        .unwrap()
+        .unwrap();
     let paged = shelf.rewrite(&plan).unwrap();
     let gates = shelf.gates(paged.id, &(0..3));
     assert_eq!(gates.iter().map(|g| g.step).collect::<Vec<_>>(), [0]);
@@ -48,7 +50,8 @@ fn slots_follow_picks() {
     assert!(shelf.adopt(&d, 0, desc, &file).unwrap());
     let held = |m: usize| {
         let mut b = [0; 128];
-        d.download(desc.wrapping_add(dl(&d, desc, m)), &mut b).unwrap();
+        d.download(desc.wrapping_add(dl(&d, desc, m)), &mut b)
+            .unwrap();
         b == [m as u8; 128]
     };
     // Experts 2 and 3 are the oldest.
@@ -57,4 +60,6 @@ fn slots_follow_picks() {
     assert!([0, 1, 5, 7].into_iter().all(held));
     let many = shelf.fill(&d, &gates[0], (0..5).collect());
     assert!(matches!(many, Err(Error::Streaming { .. })));
+    shelf.fill(&d, &gates[0], (1..5).collect()).unwrap();
+    assert!((1..5).all(held));
 }

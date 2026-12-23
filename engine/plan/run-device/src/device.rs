@@ -36,11 +36,11 @@ pub(crate) mod io_stage;
 mod kv_shift;
 mod l2;
 mod pager;
-mod shelf;
 mod replan;
 #[cfg(test)]
 pub(crate) mod replay_test;
 mod sample;
+mod shelf;
 pub(crate) mod split_ar;
 mod timing;
 

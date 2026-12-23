@@ -1,39 +1,14 @@
 //! Runs plans whose expert weights load from files.
 
 use super::Runner;
-use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
-use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
-use tessera_lower::{Filed, Plan};
+use tessera_lower::Filed;
 use tessera_run::Error;
 use tessera_run::rank::Sum;
-use tessera_run::run::Base;
 use tessera_run::shelf::Shelf;
-
-/// Opens `shelf` if needed, returning the rewritten plan.
-pub(super) fn prepare<'a, D: Device>(
-    shelf: &mut Option<Shelf<D>>,
-    ctx: &D,
-    plan: Cow<'a, Plan>,
-    base: &Base,
-    reserve: u64,
-) -> Result<Cow<'a, Plan>, Error> {
-    if shelf.is_none()
-        && D::BACKEND == Backend::Metal
-        && !base.held.weights_loaded()
-        && base.streams
-        && let Some(limit) = base.avail_budget()
-    {
-        *shelf = Shelf::open(ctx, &plan, limit.saturating_sub(reserve), base.reads)?;
-    }
-    match shelf {
-        Some(s) => Ok(Cow::Owned(s.rewrite(&plan)?)),
-        None => Ok(plan),
-    }
-}
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Launches `steps`, stopping to load picked experts.
@@ -55,15 +30,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if split.is_some() {
                 return Ok((secs, split));
             }
-            total = add(total, secs);
+            total = plus(total, secs);
             let shelf = self.shelf.as_mut().expect("a shelf with gates");
             let ids = self.base.held.read_u32s(gate.ids, gate.ids.len)?;
             shelf.fill(self.ctx, &gate, ids)?;
             at = end;
         }
-        let (secs, split) =
-            self.run_span(at..steps.end, timed, (wait, maintain), cross, sums)?;
-        Ok((add(total, secs), split))
+        let (secs, split) = self.run_span(at..steps.end, timed, (wait, maintain), cross, sums)?;
+        Ok((plus(total, secs), split))
     }
 
     /// Points `weight`'s table at its file.
@@ -116,9 +90,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 }
 
-fn add(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a + b),
-        (a, b) => a.or(b),
-    }
+fn plus(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    a.zip(b).map(|(a, b)| a + b).or(a).or(b)
 }

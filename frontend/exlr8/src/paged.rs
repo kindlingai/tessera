@@ -51,7 +51,9 @@ impl Filed for Codes {
 }
 
 fn codes(file: &File, proj: Proj, s: Sizes, k4: u32) -> Option<Arc<dyn Filed>> {
-    let name = coded(View::plain(file), &format!("trellis.{}", proj.name())).ok()?.0;
+    let name = coded(View::plain(file), &format!("trellis.{}", proj.name()))
+        .ok()?
+        .0;
     let body = file.filed(&name)?;
     let each = s.hidden * s.ffn * k4 as usize / 32;
     if each < 16 || body.bytes() != each * s.experts {
@@ -85,6 +87,7 @@ impl Release {
         });
         let sizes = sizes.ok()?;
         let file = experts::codes_file(layer, width);
-        self.with(&file, |f| Ok(codes(f, proj, sizes, width))).ok()?
+        self.with(&file, |f| Ok(codes(f, proj, sizes, width)))
+            .ok()?
     }
 }

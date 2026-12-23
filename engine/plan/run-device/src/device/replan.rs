@@ -44,6 +44,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 return Ok(());
             }
         }
+        let shelf = self.shelf.as_ref();
+        if shelf.is_some_and(|s| s.slot_bytes(weight, None).is_some()) {
+            let form = "packed bytes for a paged expert file";
+            return Err(Error::WeightSize { weight, form });
+        }
         if is_var_weight(slot.form.name()) && slot.start() == 0 {
             let res = (|| -> Result<(), Error> {
                 let need = bytes.len().max(4);
@@ -452,8 +457,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let staged =
             super::pager::prepare(&mut self.pager, self.ctx, plan, &self.base, page_reserve)?;
         let had_shelf = self.shelf.is_some();
-        let staged =
-            super::shelf::prepare(&mut self.shelf, self.ctx, staged, &self.base, page_reserve)?;
+        let staged = tessera_run::shelf::prepare(
+            &mut self.shelf,
+            self.ctx,
+            staged,
+            &self.base,
+            page_reserve,
+        )?;
         if let Some(p) = &self.pager {
             self.base.beside = p.vram_bytes();
         }
