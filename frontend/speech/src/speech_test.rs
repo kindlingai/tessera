@@ -561,7 +561,7 @@ impl Q3Audio for FakeQ3Audio {
     fn decode_frames(&mut self, sl: &[usize], c: &[i32], st: usize) -> Result<Vec<i16>, String> {
         assert!(self.1.is_none() && c.len() == sl.len() * st * Q3_CB);
         self.0.lock().unwrap().push((sl.len(), st, false));
-        Ok(vec![7i16; sl.len() * st * 4])
+        Ok(vec![700i16; sl.len() * st * 4])
     }
     fn can_overlap(&self) -> bool {
         true
@@ -723,20 +723,17 @@ fn qwen3_tts_flow() {
             && sc.has_voice("icl")
             && !sc.has_voice("none")
     );
-    let mut cl = sc.open_clauses(None, clause_params(4)).unwrap();
-    let (r_a, r_b) = (say(&mut *cl, "3"), say(&mut *cl, "2"));
-    assert_eq!(drain(r_a).1, Some((Finish::Stop, 3)));
+    let mut cl = sc.open_clauses(None, clause_params(16)).unwrap();
+    let (r_s, r_a, r_b) = (say(&mut *cl, "3"), say(&mut *cl, "15"), say(&mut *cl, "2"));
+    assert_eq!(drain(r_s).1, Some((Finish::Stop, 3)));
+    assert_eq!(drain(r_a).1, Some((Finish::Stop, 15)));
     assert_eq!(drain(r_b).1, Some((Finish::Stop, 2)));
     assert!(hits.load(std::sync::atomic::Ordering::Relaxed) > 0);
-    assert_eq!(
-        seen.lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .speaker_embed
-            .as_deref(),
-        Some(&[12.0; 3][..])
-    );
+    let log_seen = seen.lock().unwrap();
+    let last = log_seen.last().unwrap();
+    assert!(last.non_streaming_mode && last.speaker_embed.as_deref() == Some(&[60.0; 3][..]));
+    assert!(log_seen[log_seen.len() - 2].speaker_embed.is_none());
+    drop(log_seen);
     let mut cl_v = sc.open_clauses(Some("icl"), clause_params(4)).unwrap();
     assert_eq!(drain(say(&mut *cl_v, "2")).1, Some((Finish::Stop, 2)));
     assert_eq!(

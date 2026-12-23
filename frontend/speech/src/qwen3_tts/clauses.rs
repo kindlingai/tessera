@@ -12,6 +12,10 @@ use tessera_tasks::api::{
 
 /// Maximum seconds of first-clause audio kept for default voice locking.
 const LOCK_SECONDS: usize = 6;
+/// Minimum voiced frames before locking a default speaker embedding.
+const LOCK_MIN_FRAMES: usize = 15;
+/// Minimum RMS level to accept a default lock clip.
+const LOCK_MIN_RMS: f32 = 0.005;
 
 /// Speaker and ICL conditioning carried across a reply's clauses.
 #[derive(Clone, Default)]
@@ -112,7 +116,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             speaker_embed: stream.voice.speaker.clone(),
             ref_text: stream.voice.ref_text.clone(),
             ref_codes: stream.voice.ref_codes.clone(),
-            non_streaming_mode: false,
+            non_streaming_mode: true,
             params: stream.params,
         };
         Some((req, sink, true))
@@ -138,7 +142,11 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
 
     /// Locks the default stream voice from its first voiced clause.
     pub(super) fn lock_voice(&mut self, s: usize) {
-        let min_samples = self.info.frame_samples.saturating_mul(3).max(1);
+        let min_samples = self
+            .info
+            .frame_samples
+            .saturating_mul(LOCK_MIN_FRAMES)
+            .max(1);
         let pcm = {
             let Some(stream) = self.streams[s].as_mut() else {
                 return;
@@ -149,6 +157,10 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             }
             std::mem::take(&mut stream.seed_pcm)
         };
+        let energy: f32 = pcm.iter().map(|&x| x * x).sum();
+        if (energy / pcm.len() as f32).sqrt() < LOCK_MIN_RMS {
+            return;
+        }
         if let Ok(Some(embed)) = self.audio.extract_speaker(&pcm)
             && let Some(stream) = self.streams[s].as_mut()
         {
