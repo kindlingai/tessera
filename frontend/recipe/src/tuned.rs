@@ -42,6 +42,8 @@ pub struct TunedScope<'a> {
     /// The recipe name. Its slug is the model id.
     pub model: &'a str,
     pub backend: &'a str,
+    /// Ranks the tune ran on.
+    pub nodes: u32,
     pub arch: &'a str,
     /// Absent when the recipe has no variants.
     pub variant: Option<&'a str>,
@@ -73,7 +75,7 @@ pub fn tuned_overlay(
     let Value::Object(parts) = patch else {
         return Err(Error::Tuned("the patch must be a table".into()));
     };
-    let mut scope = json!({"nodes": 1});
+    let mut scope = json!({"nodes": at.nodes});
     if let Some(variant) = at.variant {
         scope["variant"] = json!(variant);
     }

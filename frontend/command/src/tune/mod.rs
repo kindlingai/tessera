@@ -480,7 +480,7 @@ impl Run<Option<Origin>> for Tune {
             None => {
                 let progress = sink.progress();
                 let src = Source::open_or_kind(origin, Some("generate"), progress)?;
-                (save.variant, save.stated) = overlay_target(&src, &args.serve)?;
+                overlay_target(&mut save, &src, &args.serve)?;
                 let mut options = src.options(&args.serve)?;
                 enable_tune(&mut options, required_streams(&args))?;
                 Rc::new(LocalBackend(crate::task::load(options)?))

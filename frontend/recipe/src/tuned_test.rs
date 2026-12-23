@@ -41,6 +41,7 @@ fn at<'a>(variant: Option<&'a str>, stated: &'a Map<String, Value>) -> TunedScop
     TunedScope {
         model: "Demo_LLM",
         backend: "cuda",
+        nodes: 1,
         arch: "sm_120a",
         variant,
         stated,
@@ -50,7 +51,7 @@ fn at<'a>(variant: Option<&'a str>, stated: &'a Map<String, Value>) -> TunedScop
 fn favor(overlay: &str, arch: &str) -> Option<String> {
     let dir = tessera_testkit::scratch(&format!("tuned-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let variants = json!([{"name": "k4", "default": true, "weights": {"hf": "a/b"}}]);
+    let variants = json!([{"name": "k4", "default": true, "weights": {"hf": "a/b"}, "serve": {"served_model_name": "Served"}}]);
     let model = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "demo-llm"}, "variants": variants});
     std::fs::write(dir.join("model.json"), model.to_string()).unwrap();
     std::fs::write(dir.join("o.json"), overlay).unwrap();

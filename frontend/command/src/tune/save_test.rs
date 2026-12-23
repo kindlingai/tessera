@@ -18,6 +18,14 @@ fn save_overlay_or_toml() {
     assert!(doc["model_id"] == "toy" && entry["for"] == json!({"nodes": 1, "variant": "k4"}));
     assert_eq!(entry["lower"]["shape"], json!([["argmax:parts", 4]]));
 
+    // The recipe id beats the served name.
+    let (second, mut named) = (tmp("n.json"), save.clone());
+    (named.output, named.model) = (Some(second.clone()), Some("demo-llm".into()));
+    save_recipe(&body, &named, &*Mock::of(5)).unwrap();
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&second).unwrap()).unwrap();
+    let scoped = &doc["overlays"]["cuda"]["overlays"]["sm_120a"]["scoped"];
+    assert!(doc["model_id"] == "demo-llm" && scoped[0]["for"]["nodes"] == 2);
+
     // `.toml` stays a recipe, and needs nothing from the server.
     save.output = Some(toml.clone());
     save.base = Some("name = \"t\"\n\n[weights]\nhf = \"a/b\"\n".into());

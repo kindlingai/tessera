@@ -89,11 +89,14 @@ const ENG: [(&str, u64); 6] = [
 impl Backend for Mock {
     fn schema(&self) -> Result<Value, String> {
         let (m, k) = (self.mode, self.knobs());
-        let s = if m == 8 {
+        let mut s = if m == 8 {
             json!({"model":"toy","device":"mock-gpu","slots":4,"prefill_rows":256,"ranked":false,"knobs":k})
         } else {
             json!({"model":"toy","device":"mock-gpu","backend":"cuda","chip":"sm_120a","vram_bytes":34359738368u64,"tesserax_version":"0.4.9","slots":4,"prefill_rows":256,"ranked":matches!(m,3|6),"knobs":k,"explain_spots":matches!(m,2|7),"can_reload":m!=7,"explain_phase":m>=10,"apply_force":m>=10})
         };
+        if m == 5 {
+            s["world_size"] = json!(2);
+        }
         Ok(s)
     }
     fn recipe(&self) -> Result<Value, String> {

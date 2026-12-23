@@ -10,17 +10,16 @@ use std::path::PathBuf;
 pub(crate) struct Save {
     pub output: Option<PathBuf>,
     pub base: Option<String>,
+    /// The recipe's model id. Unset: the server's name.
+    pub model: Option<String>,
     /// The v2 variant the overlay entry is for.
     pub variant: Option<String>,
     /// Serve fields the recipe states itself.
     pub stated: Map<String, Value>,
 }
 
-/// The v2 variant served, and the serve fields stated.
-pub(crate) fn overlay_target(
-    src: &Source,
-    flags: &[String],
-) -> Result<(Option<String>, Map<String, Value>), Stop> {
+/// Sets the model id, variant and stated serve fields.
+pub(crate) fn overlay_target(save: &mut Save, src: &Source, flags: &[String]) -> Result<(), Stop> {
     let failed = |e: serde_json::Error| Stop::Failed(e.to_string());
     let Some(state) = &src.v2 else {
         let serve = src.recipe.as_ref().map(|r| serde_json::to_value(&r.serve));
@@ -28,7 +27,9 @@ pub(crate) fn overlay_target(
             Some(Value::Object(map)) => map,
             _ => Map::new(),
         };
-        return Ok((None, stated));
+        save.model = src.recipe.as_ref().map(|r| r.name.clone());
+        save.stated = stated;
+        return Ok(());
     };
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let machine = crate::machine::v2_machine(&specs, None, None, Some(&state.bundle))?;
@@ -51,7 +52,10 @@ pub(crate) fn overlay_target(
             stated.extend(serve.clone());
         }
     }
-    Ok((Some(name.into()), stated))
+    save.model = state.bundle.model_id().map(String::from);
+    save.variant = Some(name.into());
+    save.stated = stated;
+    Ok(())
 }
 
 /// Writes an overlay entry, or a TOML recipe for `.toml`.
@@ -84,8 +88,17 @@ pub(crate) fn save_recipe(
             found.ok_or(format!("`{key}` is missing from the server schema"))
         };
         let (kind, chip) = (field("backend")?, field("chip")?);
+        let model = match &save.model {
+            Some(model) => model,
+            None => field("model")?,
+        };
+        let nodes = schema
+            .get("world_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
         let at = tessera_recipe::TunedScope {
-            model: field("model")?,
+            model,
+            nodes: nodes.max(1) as u32,
             backend: kind,
             arch: crate::source::kindling_arch(kind, chip),
             variant: save.variant.as_deref(),
