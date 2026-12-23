@@ -390,7 +390,7 @@ fn rs_map_norm_checks() {
         res_b,
     );
     assert_eq!(sc(&[&rs_b, &add, &grp, &gr(res_b)], Some(sum)), 0);
-    // Non-F32 RS declines aliasing `src`. F32 RS allows it.
+    // A BF16 or FP8 wire keeps `src` apart from outputs.
     let ck = |wire, bf16, dst, next| add_norm(rs_of(wire, bf16, dst), next, &VALS, addr).is_some();
     let n1 = nm("block_norm1", &[rs_f32, w], src_f);
     let mut ns = nm("block_add_norm1_save", &[rs_f32, resid, w], out);
