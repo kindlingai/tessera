@@ -152,6 +152,7 @@ fn pair_accepts(k: &PairRmsConcat, input: usize, form: &dyn Stored) -> bool {
 fn pair_spec(k: &PairRmsConcat) -> RowSpec {
     RowSpec {
         b_form: k.b_form,
+        strided_in: k.strided(),
         pair: true,
         ..RowSpec::base(
             k.lanes,
