@@ -107,7 +107,6 @@ fn is_repackable_into(name: &str, target: &str) -> bool {
     matches!(name, "bf16" | "f32" | "f16" | "fp8_g128")
         || (name == "mxfp8" && matches!(target, "ec_mxfp8" | "mxfp8p"))
         || (name == "mxint8" && target == "mxint8_soa")
-        || (name == "q8_0" && target == "int4_g32")
 }
 
 /// Resolves checkpoint pins, upgrading selected float weights.
@@ -492,7 +491,10 @@ fn repack_matching(
         let picked = dims.and_then(|dims| {
             let cands = pick(idx, &w.path);
             let eligible = |t: Repack| {
-                if !is_repackable_into(src.name(), t.form.name()) || src.name() == t.form.name() {
+                let (from, into) = (src.name(), t.form.name());
+                // Only an explicit dtype may lose this precision.
+                let narrows = from == "q8_0" && into == "int4_g32";
+                if from == into || !(narrows || is_repackable_into(from, into)) {
                     return false;
                 }
                 match (parts.ranks() > 1, placement) {
@@ -623,8 +625,9 @@ fn repack_graph(
     };
     if let Some((p, packed)) = pins.as_ref().zip(packed) {
         quant.resize(graph.weights.len(), false);
-        for (q, w) in quant.iter_mut().zip(&graph.weights) {
-            *q |= p.form(&w.path).name() == packed;
+        for (at, (q, w)) in quant.iter_mut().zip(&graph.weights).enumerate() {
+            let used = want_p8 || matmuls.as_ref().is_some_and(|m| m[at]);
+            *q |= used && p.form(&w.path).name() == packed;
         }
     }
     let only_quant = quant.iter().any(|&q| q);
