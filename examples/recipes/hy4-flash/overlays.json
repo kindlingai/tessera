@@ -9,11 +9,14 @@
           "note": "RTX PRO 6000 (96 GB).",
           "scoped": [
             {
+              "for": { "nodes": 1, "variant": "bit350-v3" },
+              "serve": { "max_batch_rows": 1024 }
+            },
+            {
               "for": { "nodes": 1, "variant": "bit350-v3", "memory_gb": 96 },
               "note": "3M pooled INT4 KV tokens and DFly2.",
               "serve": {
                 "slots": 4,
-                "max_batch_rows": 1024,
                 "kv_cache_tokens": 3145728
               }
             }
