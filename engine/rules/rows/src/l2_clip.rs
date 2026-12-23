@@ -5,9 +5,7 @@ use tessera_codegen::ir::Body;
 use tessera_codegen::prelude::*;
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain};
-use tessera_lower::{
-    Draft, Kernel, Load, Needs, Shape, T, Term, Tree, sites, stage_rule,
-};
+use tessera_lower::{Draft, Kernel, Load, Needs, Shape, T, Term, Tree, sites, stage_rule};
 
 tessera_lower::knob_table! {
     kernel "l2_clip";
