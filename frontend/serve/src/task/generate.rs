@@ -492,7 +492,7 @@ pub(super) fn seated(
     tune: Option<Arc<dyn Tune>>,
     recall: Option<Arc<dyn Recall>>,
 ) -> Feed<Job> {
-    let live = serves_live(load.options) && matches!(waker, Waker::Seat(_));
+    let live = serves_live(load.options);
     let generate = Arc::new(generate);
     let (queue, jobs) = mpsc::channel::<Job>();
     let (sent, feed) = match waker {
@@ -682,28 +682,7 @@ pub(super) fn step_serve(
     if pager.is_none() && !ready.is_empty() {
         batch.settle().map_err(|e| e.to_string())?;
     }
-    let mut deferred = Vec::new();
-    for mut job in ready {
-        if !job.live_compute
-            && let Some(run) = job.live.take()
-        {
-            run(batch);
-            continue;
-        }
-        deferred.push(job);
-    }
-    for mut job in deferred {
-        if let Some(run) = job.live.take() {
-            if let Some(gates) = gates {
-                gates.output.yield_to();
-                gates.input.yield_to();
-            }
-            run(batch);
-            continue;
-        }
-        let (request, sink) = job.into_parts();
-        batch.submit(request, sink);
-    }
+    super::priority::drain_jobs(batch, ready, gates);
     if Pager::advance(pager, batch, ranked).map_err(|e| e.to_string())? {
         return Ok(true);
     }
