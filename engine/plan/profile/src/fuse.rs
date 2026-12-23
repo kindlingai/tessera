@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 use tessera_lower::kernels::{GatherRows, Map, MapStage, ReduceScatter};
-use tessera_lower::{Arg, DType, Plan, Slot, Step};
+use tessera_lower::{Arg, DType, Kernel, Plan, Slot, Step};
 
 /// Parameters for a fused all-reduce, residual add, and RMS norm.
 #[derive(Clone, Copy, Debug)]
