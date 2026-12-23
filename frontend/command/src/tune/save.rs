@@ -1,6 +1,7 @@
 //! The `save` host call.
 
 use super::{Backend, store::write_atomic};
+use crate::machine::{fabric_flag, peers_count, v2_ask, v2_machine};
 use crate::source::{Source, Stop};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -32,8 +33,13 @@ pub(crate) fn overlay_target(save: &mut Save, src: &Source, flags: &[String]) ->
         return Ok(());
     };
     let specs = crate::size::specs(&tessera_frontend_settings::read());
-    let machine = crate::machine::v2_machine(&specs, None, None, Some(&state.bundle))?;
-    let ask = crate::machine::v2_ask(&state.ask, flags)?;
+    let machine = v2_machine(
+        &specs,
+        peers_count(flags),
+        fabric_flag(flags),
+        Some(&state.bundle),
+    )?;
+    let ask = v2_ask(&state.ask, flags)?;
     let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &machine, &ask)?;
     let name = out.raw["chosen"]["variant"]
         .as_str()
