@@ -301,8 +301,8 @@ fn rms_norm_lanes<const WIDE: u32>(
     if pair {
         in_at = (row >> 1) as u64 * width as u64;
         if strided_in {
-            let side_stride = if (row & 1) == 0 { in_stride } else { b_stride };
-            let side_off = if (row & 1) == 0 { in_off } else { b_off };
+            let side_stride = if row % 2 == 0 { in_stride } else { b_stride };
+            let side_off = if row % 2 == 0 { in_off } else { b_off };
             in_at = (row >> 1) as u64 * side_stride as u64 + side_off as u64;
         }
     }
@@ -445,7 +445,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     };
     let mut inv = rsqrt(tot / width as f32 + eps);
     if pair {
-        inv = rsqrt(tot / width as f32 + if (row & 1) == 0 { eps } else { eps_b });
+        inv = rsqrt(tot / width as f32 + if row % 2 == 0 { eps } else { eps_b });
     }
     if use_cache {
         for t in (0..cached).unroll(cache_cap) {
