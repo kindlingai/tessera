@@ -99,6 +99,7 @@ fn load_sum4(
     #[form(in_bias_form)] in_bias: Buf<Dyn>,
     off: u64,
     col: u64,
+    unit: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] c_form: &'static dyn Stored,
@@ -106,6 +107,7 @@ fn load_sum4(
     #[build] add2: bool,
     #[build] add3: bool,
     #[build] add_bias: bool,
+    #[build] pair: bool,
 ) -> F32x4 {
     // A packed load decodes per lane and cannot take `+=`.
     let va = a.load4(off);
@@ -131,6 +133,14 @@ fn load_sum4(
         s.z += vd.z;
         s.w += vd.w;
     }
+    // A pair unit reads one side. The compiler drops `va`.
+    if pair {
+        s = if (unit & 1) == 0 {
+            a.load4(off)
+        } else {
+            b.load4(off)
+        };
+    }
     s
 }
 
@@ -145,6 +155,7 @@ fn reload_or_sum4(
     #[form(sum_form)] sum_out: BufMut<Dyn>,
     off: u64,
     col: u64,
+    unit: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] c_form: &'static dyn Stored,
@@ -153,6 +164,7 @@ fn reload_or_sum4(
     #[build] add2: bool,
     #[build] add3: bool,
     #[build] add_bias: bool,
+    #[build] pair: bool,
     #[build] reload_sum: bool,
 ) -> F32x4 {
     if reload_sum {
@@ -165,6 +177,7 @@ fn reload_or_sum4(
             in_bias,
             off,
             col,
+            unit,
             a_form,
             b_form,
             c_form,
@@ -172,6 +185,7 @@ fn reload_or_sum4(
             add2,
             add3,
             add_bias,
+            pair,
         )
     }
 }
@@ -246,8 +260,11 @@ fn rms_norm_lanes<const WIDE: u32>(
     rows: u32,
     width: u32,
     eps: f32,
+    eps_b: f32,
     in_stride: u32,
     in_off: u32,
+    b_stride: u32,
+    b_off: u32,
     #[build] lanes: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
@@ -268,6 +285,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     #[build] save_sum: bool,
     #[build] reload_sum: bool,
     #[build] strided_in: bool,
+    #[build] pair: bool,
     #[build] block: bool,
     #[build] warps: u32,
     #[build] shared_cap: u32,
@@ -293,6 +311,15 @@ fn rms_norm_lanes<const WIDE: u32>(
     if strided_in {
         in_at = row as u64 * in_stride as u64 + in_off as u64;
     }
+    // Pair unit `2r + s` norms row `r` of side `s`.
+    if pair {
+        in_at = (row >> 1) as u64 * width as u64;
+        if strided_in {
+            let side_stride = if (row & 1) == 0 { in_stride } else { b_stride };
+            let side_off = if (row & 1) == 0 { in_off } else { b_off };
+            in_at = (row >> 1) as u64 * side_stride as u64 + side_off as u64;
+        }
+    }
     let first = if block { lid() } else { lane() };
     let mut vals = local::<f32>(cache_slots);
     let mut acc = 0.0f32;
@@ -309,6 +336,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                     in_bias,
                     in_at + i as u64,
                     i as u64,
+                    row,
                     a_form,
                     b_form,
                     c_form,
@@ -316,6 +344,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                     add2,
                     add3,
                     add_bias,
+                    pair,
                 );
                 if save_sum {
                     sum_out.store4(off, s);
@@ -342,6 +371,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                 in_bias,
                 in_at + i as u64,
                 i as u64,
+                row,
                 a_form,
                 b_form,
                 c_form,
@@ -349,6 +379,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                 add2,
                 add3,
                 add_bias,
+                pair,
             );
             if save_sum {
                 sum_out.store4(off, s);
@@ -397,6 +428,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                     sum_out,
                     load_off,
                     i as u64,
+                    row,
                     a_form,
                     b_form,
                     c_form,
@@ -405,6 +437,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                     add2,
                     add3,
                     add_bias,
+                    pair,
                     reload_sum,
                 );
                 let dx = s.x - mean;
@@ -421,7 +454,10 @@ fn rms_norm_lanes<const WIDE: u32>(
     } else {
         acc
     };
-    let inv = rsqrt(tot / width as f32 + eps);
+    let mut inv = rsqrt(tot / width as f32 + eps);
+    if pair {
+        inv = rsqrt(tot / width as f32 + if (row & 1) == 0 { eps } else { eps_b });
+    }
     if use_cache {
         for t in (0..cached).unroll(cache_cap) {
             let i = first * WIDE + t * (group_w * WIDE);
@@ -459,6 +495,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                 sum_out,
                 load_off,
                 i as u64,
+                row,
                 a_form,
                 b_form,
                 c_form,
@@ -467,6 +504,7 @@ fn rms_norm_lanes<const WIDE: u32>(
                 add2,
                 add3,
                 add_bias,
+                pair,
                 reload_sum,
             );
             if center {
@@ -593,6 +631,8 @@ pub(crate) struct RowSpec {
     pub save_sum: bool,
     pub reload_sum: bool,
     pub strided_in: bool,
+    /// Two sides per row, `a` then `b`.
+    pub pair: bool,
 }
 
 impl RowSpec {
@@ -637,6 +677,7 @@ impl RowSpec {
             save_sum: false,
             reload_sum: false,
             strided_in: false,
+            pair: false,
         }
     }
 
@@ -689,6 +730,7 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         s.save_sum,
         s.reload_sum,
         s.strided_in,
+        s.pair,
         s.block,
         s.warps,
         shared_cap,
@@ -700,13 +742,15 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         exact,
     );
     body.params.retain(|p| match p.name() {
-        "b" => s.add2,
+        "b" => s.add2 || s.pair,
         "c" => s.add3,
         "in_bias" => s.add_bias,
         "w" => s.keep_w,
         "bias" => s.biased,
         "sum_out" => s.save_sum,
         "in_stride" | "in_off" => s.strided_in,
+        "eps_b" => s.pair,
+        "b_stride" | "b_off" => s.pair && s.strided_in,
         _ => true,
     });
     body
@@ -718,15 +762,18 @@ pub(crate) fn row_launches<K: Kernel + 'static>(
     spec: RowSpec,
     step: &Step,
     rows: usize,
-    eps: f32,
-    (in_stride, in_off): (usize, usize),
+    eps: [f32; 2],
+    strides: [(usize, usize); 2],
 ) -> Vec<Launch> {
     let scalar = |name: &str| match name {
         "rows" => rows.arg(),
         "width" => spec.width.arg(),
-        "eps" => eps.arg(),
-        "in_stride" => in_stride.arg(),
-        "in_off" => in_off.arg(),
+        "eps" => eps[0].arg(),
+        "eps_b" => eps[1].arg(),
+        "in_stride" => strides[0].0.arg(),
+        "in_off" => strides[0].1.arg(),
+        "b_stride" => strides[1].0.arg(),
+        "b_off" => strides[1].1.arg(),
         other => panic!("row norm has no field `{other}`"),
     };
     let shape = row_shape(rows, spec.block, spec.warps, spec.lanes);
@@ -748,8 +795,8 @@ fn norm_launches(k: &LaneNorm, step: &Step) -> Vec<Launch> {
         norm_spec(k),
         step,
         k.base.rows,
-        k.base.eps,
-        (k.in_stride, k.in_off),
+        [k.base.eps; 2],
+        [(k.in_stride, k.in_off); 2],
     )
 }
 
@@ -773,13 +820,15 @@ fn norm_source(k: &LaneNorm) -> Source {
 pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Option<Load> {
     let body = row_body(*s);
     let elems = rows * s.width;
+    // A pair reads half its output from each side.
+    let read = if s.pair { elems / 2 } else { elems };
     let cached = cache_trips(s.width, s.block, s.warps, s.cache_trips, s.lanes) > 0;
     let passes = if cached { 1 } else { uncached_passes };
     let mut reads = Vec::new();
     for _ in 0..passes {
-        reads.push(s.a_form.bytes(elems) as f64);
-        if s.add2 {
-            reads.push(s.b_form.bytes(elems) as f64);
+        reads.push(s.a_form.bytes(read) as f64);
+        if s.add2 || s.pair {
+            reads.push(s.b_form.bytes(read) as f64);
         }
         if s.add3 {
             reads.push(s.c_form.bytes(elems) as f64);
@@ -802,6 +851,9 @@ pub(crate) fn row_load(s: &RowSpec, rows: usize, uncached_passes: usize) -> Opti
     let mut flight = s.a_form.bytes(span) as f64;
     if s.add2 {
         flight += s.b_form.bytes(span) as f64;
+    }
+    if s.pair {
+        flight = flight.max(s.b_form.bytes(span) as f64);
     }
     if s.add3 {
         flight += s.c_form.bytes(span) as f64;
