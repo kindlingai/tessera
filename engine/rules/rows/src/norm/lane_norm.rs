@@ -299,12 +299,7 @@ fn rms_norm_lanes<const WIDE: u32>(
     }
     // Pair unit `2r + s` norms row `r` of side `s`.
     if pair {
-        in_at = (row >> 1) as u64 * width as u64;
-        if strided_in {
-            let side_stride = if row % 2 == 0 { in_stride } else { b_stride };
-            let side_off = if row % 2 == 0 { in_off } else { b_off };
-            in_at = (row >> 1) as u64 * side_stride as u64 + side_off as u64;
-        }
+        in_at = (row >> 1) as u64 * in_stride as u64 + in_off as u64;
     }
     let first = if block { lid() } else { lane() };
     let mut vals = local::<f32>(cache_slots);
@@ -330,10 +325,10 @@ fn rms_norm_lanes<const WIDE: u32>(
                     add3,
                     add_bias,
                 );
-                // Pair units load one side. The load above is dead.
+                // Odd pair units read `b` in place of `a`.
                 if pair {
-                    let o = in_at + i as u64;
-                    s = if row % 2 == 0 { a.load4(o) } else { b.load4(o) };
+                    let o = (row >> 1) as u64 * b_stride as u64 + b_off as u64 + i as u64;
+                    s = if row % 2 == 0 { s } else { b.load4(o) };
                 }
                 if save_sum {
                     sum_out.store4(off, s);
@@ -372,8 +367,8 @@ fn rms_norm_lanes<const WIDE: u32>(
                 sum_out.store4(off, s);
             }
             if pair {
-                let o = in_at + i as u64;
-                s = if row % 2 == 0 { a.load4(o) } else { b.load4(o) };
+                let o = (row >> 1) as u64 * b_stride as u64 + b_off as u64 + i as u64;
+                s = if row % 2 == 0 { s } else { b.load4(o) };
             }
             if center {
                 acc += (s.x + s.y) + (s.z + s.w);
@@ -495,11 +490,8 @@ fn rms_norm_lanes<const WIDE: u32>(
                 reload_sum,
             );
             if pair {
-                s = if row % 2 == 0 {
-                    a.load4(load_off)
-                } else {
-                    b.load4(load_off)
-                };
+                let o = (row >> 1) as u64 * b_stride as u64 + b_off as u64 + i as u64;
+                s = if row % 2 == 0 { s } else { b.load4(o) };
             }
             if center {
                 s.x -= mean;
@@ -742,9 +734,8 @@ pub(crate) fn row_body(s: RowSpec) -> tessera_codegen::ir::Body {
         "w" => s.keep_w,
         "bias" => s.biased,
         "sum_out" => s.save_sum,
-        "in_stride" | "in_off" => s.strided_in,
-        "eps_b" => s.pair,
-        "b_stride" | "b_off" => s.pair && s.strided_in,
+        "in_stride" | "in_off" => s.strided_in || s.pair,
+        "eps_b" | "b_stride" | "b_off" => s.pair,
         _ => true,
     });
     body
