@@ -167,6 +167,8 @@ pub fn open(
             max_stride,
             max_slots,
             max_model_len,
+            tokens.clone(),
+            voices::default_dir(),
             settings,
         )?
     } else {
