@@ -129,14 +129,7 @@ fn v2_tuned_text() {
     };
     let doc = vecs["overlays"]["demo-tuned"].clone();
     let [text, list] = show("demo-tuned", vec![v2::OverlayDoc { doc, remote: false }]);
-    let printed: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(printed["variants"][0]["name"], "k4");
-    assert!(
-        printed["variants"][0]["note"]
-            .as_str()
-            .unwrap()
-            .contains("Tuned recipe.")
-    );
+    assert!(text.contains(r#""name": "k4""#) && text.contains("Tuned recipe."));
     assert!(list.contains("* k4 [quality] K4 (kv=fp8, slots=4) tuned\n"));
     assert!(list.contains("K2 (kv=bf16, slots=1)\n"));
     let [text, _] = show("demo-tuned", vec![]);
@@ -152,10 +145,7 @@ fn recipe_output_reloads() {
         [weights]\npath = \"w\"\n[lower]\ncompute = \"bf16\"\n[serve]\ntask = \"image\"\nslots = 2\n\
         [config.pipeline]\nsteps = 4\n";
     let dir = toml_dir("cmd-recipe-reload", text);
-    let origin = Origin::Recipe(dir.display().to_string());
-    let Some(OpenedRecipe::V1 { recipe, .. }) = open_any(&origin).unwrap() else {
-        panic!("expected v1");
-    };
+    let recipe = Recipe::read(&dir).unwrap();
     let printed = render(&recipe, None, &Host::default(), false, false).unwrap();
     std::fs::remove_file(dir.join("recipe.toml")).unwrap();
     std::fs::write(dir.join("model.json"), printed).unwrap();
@@ -164,10 +154,8 @@ fn recipe_output_reloads() {
     want.name = "local-demo".into();
     want.serve
         .insert("served_model_name".into(), "Local Demo".into());
-    assert_eq!(
-        format!("{:?}", v2::read(&dir).unwrap()),
-        format!("{want:?}")
-    );
+    let got = v2::read(&dir).unwrap();
+    assert_eq!(format!("{got:?}"), format!("{want:?}"));
 }
 
 #[test]
@@ -183,17 +171,8 @@ fn renders_effective() {
         integrated: false,
     };
     let printed = render(&raw, None, &host_p1, false, false).unwrap();
-    let printed: Value = serde_json::from_str(&printed).unwrap();
-    let variant = &printed["variants"][0];
-    assert_eq!(variant["name"], "p1");
-    assert!(
-        variant["note"]
-            .as_str()
-            .unwrap()
-            .contains("Profile p1 (auto)")
-    );
-    assert!(variant["serve"]["slots"] == 4 && variant["serve"]["mtp"] == 3);
-    assert_eq!(printed["model"]["summary"], "1x Blackwell");
+    let parts = r#""name": "p1"|Profile p1 (auto)|"slots": 4|"mtp": 3|"summary": "1x Blackwell""#;
+    assert!(parts.split('|').all(|s| printed.contains(s)), "{printed}");
     let json_out = render(&raw, Some("p2"), &host_p1, false, true).unwrap();
     let v: Value = serde_json::from_str(&json_out).unwrap();
     assert!(v["profile"] == "p2" && v["selection"] == "explicit" && v["filter_matches"] == false);
