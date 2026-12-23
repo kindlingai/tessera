@@ -6,7 +6,7 @@ use clauses::{Clauses, Stream, Voice, compatible};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use tessera_bundle::family::qwen3_tts_codec::{Qwen3TtsCodec, Qwen3TtsSpeaker};
 use tessera_bundle::qwen3_tts::{Q3Sampling, Qwen3TtsRunner, VoicePrompt};
 use tessera_engine::Settings;
@@ -780,28 +780,14 @@ impl Qwen3TtsScheduler {
         A: Q3Audio,
         F: FnOnce() -> Result<(M, A, SpeechInfo), String> + Send + 'static,
     {
-        if max_slots == 0 {
-            return Err("speech scheduler requires at least 1 slot".into());
-        }
         let (tx, rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<SpeechInfo, String>>(1);
         let before_step: StepHook = Arc::new(OnceLock::new());
         let hook = before_step.clone();
-        let scopes = tessera_engine::sizer::Scopes::current();
-        let handle = thread::Builder::new()
-            .name("qwen3-tts-engine".into())
-            .stack_size(8 << 20)
-            .spawn(move || {
-                let (model, audio, info) = match scopes.run(init) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                if ready_tx.send(Ok(info)).is_err() {
-                    return;
-                }
+        let (info, handle) = crate::runtime::spawn_worker(
+            "qwen3-tts-engine",
+            max_slots,
+            init,
+            move |model, audio, info| {
                 let worker = Worker {
                     model,
                     audio,
@@ -819,19 +805,8 @@ impl Qwen3TtsScheduler {
                     stopping: false,
                 };
                 worker.run(rx);
-            })
-            .map_err(|e| format!("spawn qwen3-tts-engine: {e}"))?;
-        let info = match ready_rx.recv() {
-            Ok(Ok(info)) => info,
-            Ok(Err(e)) => {
-                let _ = handle.join();
-                return Err(e);
-            }
-            Err(_) => {
-                let _ = handle.join();
-                return Err("qwen3-tts engine exited during startup".into());
-            }
-        };
+            },
+        )?;
         Ok(Self {
             info,
             before_step,
