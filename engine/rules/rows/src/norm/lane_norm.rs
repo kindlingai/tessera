@@ -99,7 +99,6 @@ fn load_sum4(
     #[form(in_bias_form)] in_bias: Buf<Dyn>,
     off: u64,
     col: u64,
-    unit: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] c_form: &'static dyn Stored,
@@ -107,7 +106,6 @@ fn load_sum4(
     #[build] add2: bool,
     #[build] add3: bool,
     #[build] add_bias: bool,
-    #[build] pair: bool,
 ) -> F32x4 {
     // A packed load decodes per lane and cannot take `+=`.
     let va = a.load4(off);
@@ -133,14 +131,6 @@ fn load_sum4(
         s.z += vd.z;
         s.w += vd.w;
     }
-    // A pair unit reads one side. The compiler drops `va`.
-    if pair {
-        s = if (unit & 1) == 0 {
-            a.load4(off)
-        } else {
-            b.load4(off)
-        };
-    }
     s
 }
 
@@ -155,7 +145,6 @@ fn reload_or_sum4(
     #[form(sum_form)] sum_out: BufMut<Dyn>,
     off: u64,
     col: u64,
-    unit: u32,
     #[build] a_form: &'static dyn Stored,
     #[build] b_form: &'static dyn Stored,
     #[build] c_form: &'static dyn Stored,
@@ -164,7 +153,6 @@ fn reload_or_sum4(
     #[build] add2: bool,
     #[build] add3: bool,
     #[build] add_bias: bool,
-    #[build] pair: bool,
     #[build] reload_sum: bool,
 ) -> F32x4 {
     if reload_sum {
@@ -177,7 +165,6 @@ fn reload_or_sum4(
             in_bias,
             off,
             col,
-            unit,
             a_form,
             b_form,
             c_form,
@@ -185,7 +172,6 @@ fn reload_or_sum4(
             add2,
             add3,
             add_bias,
-            pair,
         )
     }
 }
@@ -329,14 +315,13 @@ fn rms_norm_lanes<const WIDE: u32>(
             let i = first * WIDE + t * (group_w * WIDE);
             if exact || i < width {
                 let off = at + i as u64;
-                let s = load_sum4(
+                let mut s = load_sum4(
                     a,
                     b,
                     c,
                     in_bias,
                     in_at + i as u64,
                     i as u64,
-                    row,
                     a_form,
                     b_form,
                     c_form,
@@ -344,8 +329,12 @@ fn rms_norm_lanes<const WIDE: u32>(
                     add2,
                     add3,
                     add_bias,
-                    pair,
                 );
+                // Pair units load one side. The load above is dead.
+                if pair {
+                    let o = in_at + i as u64;
+                    s = if row % 2 == 0 { a.load4(o) } else { b.load4(o) };
+                }
                 if save_sum {
                     sum_out.store4(off, s);
                 }
@@ -364,14 +353,13 @@ fn rms_norm_lanes<const WIDE: u32>(
     } else {
         for i in (first * WIDE..width).by(group_w * WIDE).unroll(ahead) {
             let off = at + i as u64;
-            let s = load_sum4(
+            let mut s = load_sum4(
                 a,
                 b,
                 c,
                 in_bias,
                 in_at + i as u64,
                 i as u64,
-                row,
                 a_form,
                 b_form,
                 c_form,
@@ -379,10 +367,13 @@ fn rms_norm_lanes<const WIDE: u32>(
                 add2,
                 add3,
                 add_bias,
-                pair,
             );
             if save_sum {
                 sum_out.store4(off, s);
+            }
+            if pair {
+                let o = in_at + i as u64;
+                s = if row % 2 == 0 { a.load4(o) } else { b.load4(o) };
             }
             if center {
                 acc += (s.x + s.y) + (s.z + s.w);
@@ -428,7 +419,6 @@ fn rms_norm_lanes<const WIDE: u32>(
                     sum_out,
                     load_off,
                     i as u64,
-                    row,
                     a_form,
                     b_form,
                     c_form,
@@ -437,7 +427,6 @@ fn rms_norm_lanes<const WIDE: u32>(
                     add2,
                     add3,
                     add_bias,
-                    pair,
                     reload_sum,
                 );
                 let dx = s.x - mean;
@@ -495,7 +484,6 @@ fn rms_norm_lanes<const WIDE: u32>(
                 sum_out,
                 load_off,
                 i as u64,
-                row,
                 a_form,
                 b_form,
                 c_form,
@@ -504,9 +492,15 @@ fn rms_norm_lanes<const WIDE: u32>(
                 add2,
                 add3,
                 add_bias,
-                pair,
                 reload_sum,
             );
+            if pair {
+                s = if row % 2 == 0 {
+                    a.load4(load_off)
+                } else {
+                    b.load4(load_off)
+                };
+            }
             if center {
                 s.x -= mean;
                 s.y -= mean;
