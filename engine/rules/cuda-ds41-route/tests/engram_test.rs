@@ -1,6 +1,6 @@
 //! Lowering and CUDA parity tests for DeepSeek-V4.1 Engram gating.
 
-use tessera_cuda_ds41 as _;
+use tessera_cuda_ds41_route as _;
 use tessera_hca as _;
 use tessera_kernels as _;
 
