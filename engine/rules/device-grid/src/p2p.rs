@@ -148,30 +148,32 @@ pub(crate) fn spin_limit(intel: bool, ticks: f64, spins: u64) -> u64 {
     }
 }
 
+type Kernel<D> = <D as Device>::Kernel;
+
 /// GPU all-reduce over IPC or mapped host memory.
-pub struct P2p<D: Device> {
+pub struct P2p<D: Device + Launch<Kernel = Kernel<D>>> {
     ctx: D,
-    kernel: D::Kernel,
-    move_fwd: D::Kernel,
-    gather_kernel: D::Kernel,
-    gather_bf16_kernel: Option<D::Kernel>,
-    gather_fp8_kernel: Option<D::Kernel>,
-    gather_rows_kernel: D::Kernel,
-    gather_rows_bf16_kernel: D::Kernel,
-    gather_rows_fp16_kernel: D::Kernel,
-    gather_rows_fp8_kernel: D::Kernel,
-    bf16_kernel: D::Kernel,
-    fp16_kernel: D::Kernel,
-    fp8_kernel: D::Kernel,
-    rs_kernel: D::Kernel,
-    rs_bf16_kernel: D::Kernel,
-    rs_fp16_kernel: D::Kernel,
-    rs_fp8_kernel: D::Kernel,
+    kernel: Kernel<D>,
+    move_fwd: Kernel<D>,
+    gather_kernel: Kernel<D>,
+    gather_bf16_kernel: Option<Kernel<D>>,
+    gather_fp8_kernel: Option<Kernel<D>>,
+    gather_rows_kernel: Kernel<D>,
+    gather_rows_bf16_kernel: Kernel<D>,
+    gather_rows_fp16_kernel: Kernel<D>,
+    gather_rows_fp8_kernel: Kernel<D>,
+    bf16_kernel: Kernel<D>,
+    fp16_kernel: Kernel<D>,
+    fp8_kernel: Kernel<D>,
+    rs_kernel: Kernel<D>,
+    rs_bf16_kernel: Kernel<D>,
+    rs_fp16_kernel: Kernel<D>,
+    rs_fp8_kernel: Kernel<D>,
     /// Fused all-reduce consumers, absent when the backend lacks one.
-    sum_norm_kernel: Option<D::Kernel>,
-    sum_norm_bf16_kernel: Option<D::Kernel>,
-    hc_post_kernel: Option<D::Kernel>,
-    hc_post_bf16_kernel: Option<D::Kernel>,
+    sum_norm_kernel: Option<Kernel<D>>,
+    sum_norm_bf16_kernel: Option<Kernel<D>>,
+    hc_post_kernel: Option<Kernel<D>>,
+    hc_post_bf16_kernel: Option<Kernel<D>>,
     area: Area<D>,
     areas: DeviceBuffer<D>,
     counters: DeviceBuffer<D>,
@@ -209,8 +211,11 @@ pub struct P2p<D: Device> {
 /// How long drop waits for peers' final acks.
 const DRAIN: Duration = Duration::from_secs(2);
 
-impl<D: Device> Drop for P2p<D> {
+impl<D: Device + Launch<Kernel = Kernel<D>>> Drop for P2p<D> {
     fn drop(&mut self) {
+        if self.ce_dirty {
+            let _ = fused::drain_ce(self);
+        }
         let _ = self.ctx.finish();
         if self.broken {
             return;
@@ -277,14 +282,11 @@ where
         ctx: &D,
         rank: u32,
         ranks: u32,
-        mut resolved: P2pKnobs,
+        resolved: P2pKnobs,
         area: Area<D>,
         table: [u64; MAX_RANKS],
     ) -> Result<Self, Error> {
         let shm = !matches!(area, Area::Ipc { .. });
-        if shm {
-            resolved.ce.0 = false;
-        }
         let limit = ctx.platform().limits.group_threads as u32;
         let threads = (limit.min(resolved.threads) & !31).max(32);
         let (large_grid, collect_grid) = resolved_grids(&resolved, ctx.platform().units as u32);
@@ -382,6 +384,7 @@ where
             table,
             (areas.device_ptr(), seq.device_ptr()),
             (rank, ranks, collect_grid),
+            shm,
         )?;
 
         Ok(P2p {
