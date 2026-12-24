@@ -136,17 +136,11 @@ TESSERA_FN void rm_block_max(float& v, u32& i, float* sv, u32* si) {
         }
         prim::lds_barrier();
         if (wave == 0u) {
-            float wv = (lane < RDM_WAVES) ? sv[lane] : rm_neg_inf();
-            u32 wi = (lane < RDM_WAVES) ? si[lane] : 0xffffffffu;
-            rm_wave_max(wv, wi);
-            if (lane == 0u) {
-                sv[0] = wv;
-                si[0] = wi;
-            }
+            v = (lane < RDM_WAVES) ? sv[lane] : rm_neg_inf();
+            i = (lane < RDM_WAVES) ? si[lane] : 0xffffffffu;
+            rm_wave_max(v, i);
         }
         prim::lds_barrier();
-        v = sv[0];
-        i = si[0];
     }
 }
 
@@ -499,6 +493,7 @@ TESSERA_FN void rm_step_tc(const RmStep& a, short* sm_x) {
                     acc = prim::mma_bf16(acc, wf, xf);
                 }
             }
+            prim::lds_wait();
         }
         if (pick_ok) {
 #pragma unroll
@@ -654,7 +649,7 @@ extern "C" __global__ RDM_BOUNDS void rocm_dspark_peaks(
     }
 }
 
-// Stage-2 reduction from raw `(val_bits, idx)` peaks to `u32`.
+// Stage-2 reduction from raw peaks to `u32`.
 extern "C" __global__ RDM_BOUNDS void rocm_dspark_reduce(
     const u32* __restrict__ peaks,
     u32* __restrict__ out,
@@ -733,7 +728,7 @@ extern "C" __global__ RDM_BOUNDS void rocm_dspark_winner(
     out[p] = tok;
 }
 
-// Packs up to 16 per-step token vectors into `[picks * steps]`.
+// Packs per-step token vectors into `[picks * steps]`.
 extern "C" __global__ RDM_BOUNDS void rocm_dspark_pack(
     const u32* __restrict__ p0,
     const u32* __restrict__ p1,

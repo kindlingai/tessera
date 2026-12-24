@@ -45,8 +45,8 @@ tessera_device::device_module!(
 
 tessera_lower::knob_table! {
     kernel "rocm_dspark_markov" as MarkovTune;
-    single_max = 4096, knob 1..=1_048_576;
-    peaks_parts = 128, knob 1..=1024;
+    single_max = 16384, knob 1..=1_048_576;
+    peaks_parts = 48, knob 1..=1024;
     step_parts = 256, knob 1..=1024;
     step_p_tile = 16, knob 1..=16;
     waves = 4, knob 1..=8;
@@ -424,7 +424,7 @@ fn rdm_load(k: &RocmMarkov, _: usize) -> Option<Load> {
             let w = (d0 * d3 * 8) as f64;
             let tr = if k.tc {
                 let v_tiles = d1.div_ceil(d3.max(1)).div_ceil(64).max(1);
-                (v_tiles * d2.div_ceil(64)) as f64
+                (v_tiles * d2.div_ceil(16)) as f64
             } else {
                 let grp = (d2 / 8).next_power_of_two().clamp(1, k.lanes);
                 let rows_cta = k.eff_waves() * (k.lanes / grp);
@@ -434,17 +434,32 @@ fn rdm_load(k: &RocmMarkov, _: usize) -> Option<Load> {
             (r, w, tr)
         }
     };
-    let mut trip = Ops::default();
-    if k.kind == Kind::StepPeaks {
-        trip.fresh = 1.0;
-        if !k.tc {
-            trip.float = 1.0;
+    let trip = if k.kind == Kind::StepPeaks {
+        if k.tc {
+            Ops {
+                bf16_flops: 256.0,
+                loads: 1.0,
+                fresh: 1.0,
+                width: 16.0,
+                ..Ops::default()
+            }
+        } else {
+            Ops {
+                float: 16.0,
+                loads: 1.0,
+                fresh: 1.0,
+                width: 16.0,
+                ..Ops::default()
+            }
         }
-    }
-    let flight = if k.kind == Kind::StepPeaks {
-        if k.tc { 1024.0 } else { (th * 4) as f64 }
     } else {
-        th as f64
+        Ops::default()
+    };
+    let flight = match k.kind {
+        Kind::StepPeaks if k.tc => 1024.0,
+        Kind::StepPeaks => (th * 4) as f64,
+        Kind::Argmax | Kind::ArgmaxPair | Kind::Peaks => (th * 4) as f64,
+        _ => th as f64,
     };
     Some(Load {
         threads: k.grid_x() * th,
@@ -564,7 +579,7 @@ fn build_argmax(m: ArgmaxMatch, ctx: &PlanCtx) -> Option<Vec<Draft>> {
     if !(m.pair || flag_bf16(m.flags, 0)) {
         return None;
     }
-    if m.width <= ctx.single_max {
+    if m.width <= ctx.single_max || (m.rows >= 32 && !m.pair) {
         let kind = if m.pair {
             Kind::ArgmaxPair
         } else {
@@ -578,7 +593,8 @@ fn build_argmax(m: ArgmaxMatch, ctx: &PlanCtx) -> Option<Vec<Draft>> {
             .then(|| vec![Draft::new(k, [m.x], m.out_len)]);
     }
     let unit = scan_elems(m.flags, m.width);
-    let max_parts = (m.width / unit).max(1);
+    let cta_elems = ctx.eff_waves() * ctx.lanes * unit;
+    let max_parts = m.width.div_ceil(cta_elems).max(1);
     let parts = ctx.peaks_parts.min(max_parts).max(1);
     let scratch_len = m.rows.checked_mul(parts)?.checked_mul(2)?;
     let mut pk = ctx.kernel(Kind::Peaks, [m.rows, m.width, parts, 0], false);
