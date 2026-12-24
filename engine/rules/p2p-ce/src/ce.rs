@@ -151,6 +151,13 @@ where
         }))
     }
 
+    /// Resolved codec for a successful collective.
+    pub fn wire_name(&self, wire: DType) -> &'static str {
+        WireCodec::from_dtype(wire, self.cfg.prefer_i8)
+            .expect("eligible CE wire")
+            .suffix()
+    }
+
     fn my_area(&self) -> u64 {
         self.cfg.table[self.cfg.rank as usize]
     }
@@ -663,7 +670,18 @@ where
             self.launch_pack(ctx, codec, from, off as u32, m as u32, bf16)?;
             let my_dst = (self.cfg.rank as usize * slice + off) * elem_bytes;
             let my_src = off * elem_bytes;
-            if to + my_dst as u64 != from + my_src as u64 {
+            if matches!(codec, WireCodec::Fp8 | WireCodec::I8)
+                || (!bf16 && matches!(codec, WireCodec::Bf16 | WireCodec::F16))
+            {
+                self.unpack_peer(
+                    ctx,
+                    codec,
+                    (self.send_buf.device_ptr(), to + my_dst as u64),
+                    0,
+                    m,
+                    bf16,
+                )?;
+            } else if to + my_dst as u64 != from + my_src as u64 {
                 ctx.copy_d2d(to + my_dst as u64, from + my_src as u64, m * elem_bytes)?;
             }
             if self.cfg.ring_mode {

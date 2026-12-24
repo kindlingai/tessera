@@ -51,3 +51,99 @@ fn p2p_ce_flatten() {
         }
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device with two execution lanes"]
+fn lossy_rank_parity() {
+    use crate::{CeConfig, P2pCe};
+    use tessera_gpukit::cuda::Context;
+    use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
+
+    let ctx = cached_context::<Context>().unwrap();
+    let alloc = |bytes| {
+        let buf = DeviceBuffer::alloc(ctx, bytes).unwrap();
+        buf.zero().unwrap();
+        buf
+    };
+    let seq = alloc(8);
+    seq.write_bytes(&1u64.to_ne_bytes()).unwrap();
+    let fault = alloc(4);
+    let src = [0, 1].map(|r| {
+        let buf = alloc(1024);
+        let data: Vec<_> = (1..=256)
+            .flat_map(|i| ((i + r * 41) as f32 / 37.0).to_ne_bytes())
+            .collect();
+        buf.write_bytes(&data).unwrap();
+        buf
+    });
+    let timeout = (5.0 * ctx.ticks()) as u64;
+    for prefer_i8 in [false, true] {
+        let inbox = [alloc(6144), alloc(6144)];
+        let mut table = [0; 8];
+        table[..2].copy_from_slice(&[inbox[0].device_ptr(), inbox[1].device_ptr()]);
+        let areas = alloc(64);
+        areas
+            .write_bytes(&table.map(u64::to_ne_bytes).concat())
+            .unwrap();
+        let ce = [0, 1].map(|rank| {
+            P2pCe::open(
+                ctx,
+                CeConfig {
+                    table,
+                    areas: areas.device_ptr(),
+                    p2p_seq: seq.device_ptr(),
+                    base_seq: 0,
+                    max_bytes: 1024,
+                    slot_bytes: 1024,
+                    ack_off: 4096,
+                    rank,
+                    ranks: 2,
+                    grid: 1,
+                    min_bytes: 0,
+                    prefer_i8,
+                    ring_mode: false,
+                    shm: true,
+                },
+            )
+            .unwrap()
+            .unwrap()
+        });
+        for gather in [false, true] {
+            let dst = [alloc(1024), alloc(1024)];
+            ctx.finish().unwrap();
+            for r in 0..2 {
+                ctx.set_lane(1 + r as u8);
+                let (from, to, f) = (src[r].device_ptr(), dst[r].device_ptr(), fault.device_ptr());
+                let hit = if gather {
+                    ce[r].try_gather_rows(
+                        ctx,
+                        from,
+                        to,
+                        (128 * r, 128, 256),
+                        DType::Fp8,
+                        false,
+                        f,
+                        timeout,
+                    )
+                } else {
+                    ce[r].try_all_reduce(ctx, from, to, 256, DType::Fp8, false, f, timeout)
+                };
+                assert!(hit.unwrap());
+                ce[r].drain_war(ctx, f, timeout).unwrap();
+            }
+            ctx.set_lane(0);
+            ctx.synchronize().unwrap();
+            let mut status = [0; 4];
+            fault.read_bytes(&mut status).unwrap();
+            assert_eq!(status, [0; 4]);
+            let [a, b] = dst.map(|buf| {
+                let mut bytes = [0; 1024];
+                buf.read_bytes(&mut bytes).unwrap();
+                bytes
+            });
+            assert_ne!(a, [0; 1024]);
+            assert_eq!(a, b, "gather={gather}, prefer_i8={prefer_i8}");
+        }
+    }
+}
