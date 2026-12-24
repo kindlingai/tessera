@@ -562,7 +562,7 @@ TESSERA_FN bool dsi_nvf4_need_full(
                    max_cols, ratio, topk, ctopk, has_cand, cand_stride, cand_off, bs, ragged, done);\
     }
 
-constexpr u32 DSI_MIN_BLK = 2u;
+constexpr u32 DSI_MIN_BLK = 2u, DSI_FUSED_MIN_BLK = 1u;
 
 #define DSI_TILED_DEF(NAME, SCORE_CALL, GEN_BRANCH)                                                \
     extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void NAME(            \
@@ -698,7 +698,7 @@ extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void te
 #endif
 
 #if !defined(DSI_ONLY) || defined(DSI_ONLY_FUSED_NVF4)
-extern "C" __global__ __launch_bounds__(512, 1) void tessera_dsi_fused_nvf4(DSI_BATCH_ARGS) {
+extern "C" __global__ __launch_bounds__(DSI_FUSED_THREADS, DSI_FUSED_MIN_BLK) void tessera_dsi_fused_nvf4(DSI_BATCH_ARGS) {
     (void)cand; (void)m0; (void)ih; (void)id; (void)has_cand;
     (void)cand_stride; (void)cand_off; (void)cand_len; (void)bs; (void)k_fmt;
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
@@ -721,7 +721,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void tessera_dsi_fused_nvf4(DSI_
 #endif
 
 #if !defined(DSI_ONLY) || defined(DSI_ONLY_FUSED_CAND_NVF4)
-extern "C" __global__ __launch_bounds__(256, 2) void tessera_dsi_fused_cand_nvf4(DSI_BATCH_ARGS) {
+extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void tessera_dsi_fused_cand_nvf4(DSI_BATCH_ARGS) {
     (void)scores; (void)mode; (void)m0; (void)max_cols; (void)tile_cols;
     (void)ih; (void)id; (void)ctopk; (void)has_cand; (void)bs; (void)k_fmt;
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)

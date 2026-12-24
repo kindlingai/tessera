@@ -3,9 +3,9 @@
 
 namespace {
 
-#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
-
 constexpr u32 DSI_FUSED_THREADS = 512u;
+
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
 constexpr u32 DSI_FUSED_ROWS = 16u;
 constexpr u32 DSI_FUSED_FFLUSH = 2368u;
 constexpr u32 DSI_FUSED_FCAP = 2624u;
