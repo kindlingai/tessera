@@ -674,7 +674,7 @@ extern "C" __global__ RDB_BOUNDS void rocm_dflash_dot(
     }
 }
 
-// Wave-reduced BF16/F32/INT4/FP8 batched dot with table gather.
+// Wave-reduced quantized batched dot with table gather.
 extern "C" __global__ RDB_BOUNDS void rocm_dflash_gather_dot(
     const u8* __restrict__ x,
     const u8* __restrict__ table,

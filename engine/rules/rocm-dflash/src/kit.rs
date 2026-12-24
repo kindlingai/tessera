@@ -5,7 +5,7 @@ use tessera_composites::dflash_bridge::{
 };
 use tessera_lower::{Launch, Load, Shape, Step};
 
-/// LDS bytes reserved by the double-buffered 16x16x128 RDNA WMMA kernel.
+/// LDS bytes for double-buffered 16x16x128 RDNA WMMA.
 pub(crate) const TC_SMEM: usize = 16_384;
 
 /// Kernel names exposed by the ROCm DFlash bridge lowering rule.
@@ -149,11 +149,20 @@ pub(crate) fn rocm_load(
     load.threads = gx * th;
     load.group = th;
     load.group_bytes = eff_smem(core, lanes, warps, rn_warps) as f64;
-    load.flight = th as f64;
-    if matches!(core.kind, Kind::Dot | Kind::GatherDot) {
-        let stride = if core.tc { 128 } else { lanes * 4 };
-        load.trips = core.dims[3].div_ceil(stride) as f64;
+    load.flight = if core.tc { 512.0 } else { th as f64 };
+    if core.tc {
+        load.trip.fresh = 1.0;
     }
+    load.trips = match core.kind {
+        Kind::Codes => core.dims[2].div_ceil(th * 4) as f64,
+        Kind::Rms => core.dims[1].div_ceil(th * 4) as f64,
+        Kind::RefineNorm => 2.0 * (core.dims[3].div_ceil(th * 4) as f64),
+        Kind::Dot | Kind::GatherDot => {
+            let stride = if core.tc { 128 } else { lanes * 4 };
+            core.dims[3].div_ceil(stride) as f64
+        }
+        _ => 1.0,
+    };
     Some(load)
 }
 
