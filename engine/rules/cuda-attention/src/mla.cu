@@ -478,47 +478,8 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
         }
         if (mask != 0u) {
             float s0[4] = {}, s1[4] = {};
-            u32 qtid = tid & 127u, cur = (BUF == 2u) ? (bi & 1u) : 0u, kb[4], kbn[4];
-            auto ldm_k = [&](u32 d[4], u32 st) {
-                u32 kk = (st < 4u) ? ((wl * 4u + st) << 5u) : (512u + (wl << 5u));
-                const u8* kp = (st < 4u) ? mla_nope_at(sm, cur, krow, kk + kcol) : &sm.rope[cur][krow][kk - 512u + kcol];
-                attn_ldm_x4(d, kp);
-            };
-            ldm_k(kb, 0u);
-#pragma unroll
-            for (u32 s = 0u; s < Q_STEPS; s++) {
-                if constexpr (K_DIM > 512u) if (s == 4u && wl >= 2u) continue;
-                u32 k0 = (s < 4u) ? ((wl * 4u + s) << 5u) : (512u + (wl << 5u));
-                if (s + 1u < Q_STEPS && !(K_DIM > 512u && s + 1u == 4u && wl >= 2u)) ldm_k(kbn, s + 1u);
-                u32 b0[2] = {kb[0], kb[1]}, b1[2] = {kb[2], kb[3]}, sa = 0u, sb0 = 127u, sb1 = 127u;
-                u16 bid_a = 0u;
-                if constexpr (KV_FMT == 0u) {
-                    if (s < 4u) { sa = q_sa[0]; bid_a = u16(s); }
-                    else if constexpr (Q_SMEM) { sa = u32(sm.q_sc_r[(wl << 5u) | lane]); }
-                    else { sa = q_sa[4]; }
-                } else {
-                    sa = q_sa[s];
-                    if (s < 4u) sb0 = sb1 = u32(sm.nope_sc[k0 >> 5u]);
-                    else { u32 rg = (k0 - 512u) >> 5u; sb0 = u32(sm.rope_sc[b_sc_r0][rg]); sb1 = u32(sm.rope_sc[b_sc_r1][rg]); }
-                }
-                u32 qr[4]; const u32* qv;
-                if constexpr (Q_SMEM) {
-                    if (s < 3u) { qv = qa[s]; }
-                    else if (s == 3u) {
-                        uint2 q3 = sm.vq.q3[qtid];
-                        qr[0] = q3.x; qr[1] = q3.y;
-                        qr[2] = (K_DIM == 512u) ? sm.q_hi[2][qtid] : qa[3][0];
-                        qr[3] = (K_DIM == 512u) ? sm.q_hi[3][qtid] : qa[3][1];
-                        qv = qr;
-                    } else {
-                        uint4 q4 = sm.vq.q4[(wl << 5u) | lane];
-                        qr[0] = q4.x; qr[1] = q4.y; qr[2] = q4.z; qr[3] = q4.w; qv = qr;
-                    }
-                } else { qv = qa[s]; }
-                mma::mma_mx8(s0, qv, b0, sa, sb0, bid_a);
-                mma::mma_mx8(s1, qv, b1, sa, sb1, bid_a);
-                if (s + 1u < Q_STEPS) { kb[0] = kbn[0]; kb[1] = kbn[1]; kb[2] = kbn[2]; kb[3] = kbn[3]; }
-            }
+            u32 qtid = tid & 127u, cur = (BUF == 2u) ? (bi & 1u) : 0u;
+            MLA_MX8_QK_LOOP(KV_FMT, K_DIM, Q_SMEM, sm, cur, krow, kcol, wl, lane, qtid, qa, q_sa, b_sc_r0, b_sc_r1, s0, s1);
 #if !MLA_FP8_DB
             if constexpr (KV_FMT == 0u) {
                 if (next && nbi == 0u)

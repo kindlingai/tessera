@@ -198,6 +198,62 @@ static __device__ __forceinline__ void mla64_mx8_wht_store_o(
     }
 }
 
+#define MLA_MX8_QK_LOAD_SCALE(KV_FMT, Q_SMEM, SM, S, K0, WL, LANE, Q_SA, B_SC_R0, B_SC_R1, SA, SB0, SB1, BID_A) \
+    do { \
+        if constexpr ((KV_FMT) == 0u) { \
+            if ((S) < 4u) { (SA) = (Q_SA)[0]; (BID_A) = u16(S); } \
+            else if constexpr (Q_SMEM) { (SA) = u32((SM).q_sc_r[((WL) << 5u) | (LANE)]); } \
+            else { (SA) = (Q_SA)[4]; } \
+        } else { \
+            (SA) = (Q_SA)[(S)]; \
+            if ((S) < 4u) (SB0) = (SB1) = u32((SM).nope_sc[(K0) >> 5u]); \
+            else { \
+                u32 rg_ = ((K0) - 512u) >> 5u; \
+                (SB0) = u32((SM).rope_sc[(B_SC_R0)][rg_]); \
+                (SB1) = u32((SM).rope_sc[(B_SC_R1)][rg_]); \
+            } \
+        } \
+    } while (0)
+
+#define MLA_MX8_QK_LOOP(KV_FMT, K_DIM, Q_SMEM, SM, CUR, KROW, KCOL, WL, LANE, QTID, QA, Q_SA, B_SC_R0, B_SC_R1, S0, S1) \
+    do { \
+        constexpr u32 QS_ = (K_DIM) > 512u ? 5u : 4u; \
+        u32 kb_[4], kbn_[4]; \
+        auto ldm_k_ = [&](u32 d_[4], u32 st_) { \
+            u32 kk_ = (st_ < 4u) ? (((WL) * 4u + st_) << 5u) : (512u + ((WL) << 5u)); \
+            const u8* kp_ = (st_ < 4u) ? mla_nope_at((SM), (CUR), (KROW), kk_ + (KCOL)) \
+                                       : &(SM).rope[(CUR)][(KROW)][kk_ - 512u + (KCOL)]; \
+            attn_ldm_x4(d_, kp_); \
+        }; \
+        ldm_k_(kb_, 0u); \
+        _Pragma("unroll") \
+        for (u32 s_ = 0u; s_ < QS_; s_++) { \
+            if constexpr ((K_DIM) > 512u) if (s_ == 4u && (WL) >= 2u) continue; \
+            u32 k0_ = (s_ < 4u) ? (((WL) * 4u + s_) << 5u) : (512u + ((WL) << 5u)); \
+            if (s_ + 1u < QS_ && !((K_DIM) > 512u && s_ + 1u == 4u && (WL) >= 2u)) ldm_k_(kbn_, s_ + 1u); \
+            u32 b0_[2] = {kb_[0], kb_[1]}, b1_[2] = {kb_[2], kb_[3]}, sa_ = 0u, sb0_ = 127u, sb1_ = 127u; \
+            u16 bid_a_ = 0u; \
+            MLA_MX8_QK_LOAD_SCALE(KV_FMT, Q_SMEM, SM, s_, k0_, WL, LANE, Q_SA, B_SC_R0, B_SC_R1, sa_, sb0_, sb1_, bid_a_); \
+            u32 qr_[4]; const u32* qv_; \
+            if constexpr (Q_SMEM) { \
+                if (s_ < 3u) { qv_ = (QA)[s_]; } \
+                else if (s_ == 3u) { \
+                    uint2 q3_ = (SM).vq.q3[(QTID)]; \
+                    qr_[0] = q3_.x; qr_[1] = q3_.y; \
+                    qr_[2] = ((K_DIM) == 512u) ? (SM).q_hi[2][(QTID)] : (QA)[3][0]; \
+                    qr_[3] = ((K_DIM) == 512u) ? (SM).q_hi[3][(QTID)] : (QA)[3][1]; \
+                    qv_ = qr_; \
+                } else { \
+                    uint4 q4_ = (SM).vq.q4[((WL) << 5u) | (LANE)]; \
+                    qr_[0] = q4_.x; qr_[1] = q4_.y; qr_[2] = q4_.z; qr_[3] = q4_.w; qv_ = qr_; \
+                } \
+            } else { qv_ = (QA)[s_]; } \
+            mma::mma_mx8((S0), qv_, b0_, sa_, sb0_, bid_a_); \
+            mma::mma_mx8((S1), qv_, b1_, sa_, sb1_, bid_a_); \
+            if (s_ + 1u < QS_) { kb_[0] = kbn_[0]; kb_[1] = kbn_[1]; kb_[2] = kbn_[2]; kb_[3] = kbn_[3]; } \
+        } \
+    } while (0)
+
 template <typename SM>
 static __device__ __forceinline__ void mla_mx8_store_red(
     SM& sm, u32 hg, u32 wl, u32 wg, u32 g, u32 t, const float s0[4], const float s1[4]) {

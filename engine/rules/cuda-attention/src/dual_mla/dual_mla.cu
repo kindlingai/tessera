@@ -354,32 +354,8 @@ static __device__ __forceinline__ void dual_mla_mx8_body(
         }
         if (mask != 0u) {
             float s0[4] = {}, s1[4] = {};
-            u32 cur = (BUF == 2u) ? (bi & 1u) : 0u, kb[4], kbn[4];
-            auto ldm_k = [&](u32 d[4], u32 st) {
-                u32 kk = (st < 4u) ? ((wl * 4u + st) << 5u) : (512u + (wl << 5u));
-                const u8* kp = (st < 4u) ? mla_nope_at(sm, cur, krow, kk + kcol) : &sm.rope[cur][krow][kk - 512u + kcol];
-                attn_ldm_x4(d, kp);
-            };
-            ldm_k(kb, 0u);
-#pragma unroll
-            for (u32 s = 0u; s < 5u; s++) {
-                if (s == 4u && wl >= 2u) continue;
-                u32 k0 = (s < 4u) ? ((wl * 4u + s) << 5u) : (512u + (wl << 5u));
-                if (s + 1u < 5u && !(s + 1u == 4u && wl >= 2u)) ldm_k(kbn, s + 1u);
-                u32 b0[2] = {kb[0], kb[1]}, b1[2] = {kb[2], kb[3]}, sa = 0u, sb0 = 127u, sb1 = 127u;
-                u16 bid_a = 0u;
-                if constexpr (KV_FMT == 0u) {
-                    if (s < 4u) { sa = q_sa[0]; bid_a = u16(s); }
-                    else { sa = q_sa[4]; }
-                } else {
-                    sa = q_sa[s];
-                    if (s < 4u) sb0 = sb1 = u32(sm.nope_sc[k0 >> 5u]);
-                    else { u32 rg = (k0 - 512u) >> 5u; sb0 = u32(sm.rope_sc[b_sc_r0][rg]); sb1 = u32(sm.rope_sc[b_sc_r1][rg]); }
-                }
-                mma::mma_mx8(s0, qa[s], b0, sa, sb0, bid_a);
-                mma::mma_mx8(s1, qa[s], b1, sa, sb1, bid_a);
-                if (s + 1u < 5u) { kb[0] = kbn[0]; kb[1] = kbn[1]; kb[2] = kbn[2]; kb[3] = kbn[3]; }
-            }
+            u32 cur = (BUF == 2u) ? (bi & 1u) : 0u;
+            MLA_MX8_QK_LOOP(KV_FMT, 576u, false, sm, cur, krow, kcol, wl, lane, 0u, qa, q_sa, b_sc_r0, b_sc_r1, s0, s1);
             if constexpr (KV_FMT == 0u && BUF == 1u) {
                 if (next && nbi == 0u) dual_load_fp8_ptrs(a, win, p0 + 32u, tid, sm.row_ptrs, sm.valid_masks);
             }
