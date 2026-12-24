@@ -284,3 +284,104 @@ pub fn ref_out(g: &Graph, weights: &[Tensor], ins: &[Tensor]) -> Vec<f32> {
         .to_f32()
         .expect("to_f32")
 }
+
+fn parse_bytes_before(line: &str, label: &str) -> Option<u64> {
+    let prefix = line.split(label).next()?.trim_end();
+    prefix
+        .rsplit(|c: char| c.is_whitespace() || c == ',' || c == ':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Compiles CUDA source and checks zero spills and SASS.
+pub fn compile_zero_spill(arch: &str, tag: &str, cu_src: &str) -> Result<String, String> {
+    let legacy = matches!(arch, "sm_70" | "sm_75");
+    let nvcc = if legacy { "nvcc-12.8" } else { "nvcc" };
+    let ptxas = if legacy { "ptxas-12.8" } else { "ptxas" };
+    let dir = std::path::Path::new("/tmp").join(format!("tessera_{arch}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let safe: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let (cu, ptx, cubin) = (
+        dir.join(format!("{safe}.cu")),
+        dir.join(format!("{safe}.ptx")),
+        dir.join(format!("{safe}.cubin")),
+    );
+    std::fs::write(&cu, cu_src).unwrap();
+    let out = std::process::Command::new(nvcc)
+        .args(["-ptx", &format!("-arch={arch}"), "-DTESSERA_CUDA", "-o"])
+        .arg(&ptx)
+        .arg(&cu)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&cu);
+        return Err(format!(
+            "{tag}: nvcc failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let pout = std::process::Command::new(ptxas)
+        .args(["--gpu-name", arch, "-v", "-o"])
+        .arg(&cubin)
+        .arg(&ptx)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&pout.stderr).to_string();
+    let sass_err = if arch == "sm_121a" && pout.status.success() {
+        let sout = std::process::Command::new("cuobjdump")
+            .args(["--dump-sass"])
+            .arg(&cubin)
+            .output()
+            .unwrap();
+        let sass = String::from_utf8_lossy(&sout.stdout);
+        let odd_ur = sass.lines().find(|l| {
+            [
+                "desc[UR1]",
+                "desc[UR3]",
+                "desc[UR5]",
+                "desc[UR7]",
+                "desc[UR9]",
+            ]
+            .iter()
+            .any(|p| l.contains(p))
+        });
+        odd_ur.map(|l| format!("{tag}: odd uniform-register descriptor in sm_121a SASS: {l}"))
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&cu);
+    let _ = std::fs::remove_file(&ptx);
+    let _ = std::fs::remove_file(&cubin);
+    if !pout.status.success() {
+        return Err(format!("{tag}: ptxas failed:\n{stderr}"));
+    }
+    if let Some(e) = sass_err {
+        return Err(e);
+    }
+    let mut saw_props = false;
+    for line in stderr.lines() {
+        for label in [
+            "bytes lmem",
+            "bytes stack frame",
+            "bytes spill stores",
+            "bytes spill loads",
+        ] {
+            if line.contains(label) {
+                saw_props = true;
+                if parse_bytes_before(line, label) != Some(0) {
+                    return Err(format!("{tag}: non-zero {label} on {arch}:\n{stderr}"));
+                }
+            }
+        }
+    }
+    if !saw_props {
+        return Err(format!(
+            "{tag}: missing ptxas spill summary on {arch}:\n{stderr}"
+        ));
+    }
+    Ok(stderr)
+}

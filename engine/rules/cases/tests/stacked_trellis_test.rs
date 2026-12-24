@@ -6,7 +6,6 @@ use tessera_kernels as _;
 use tessera_linear as _;
 
 use std::collections::BTreeSet;
-use std::process::Command;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
@@ -18,6 +17,7 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
 use tessera_lower::{Compute, Device, Limits, Source, Weight, lower};
 use tessera_mem::trellis::{self, INPUT_SIDE, alloc_packed, parse_form_any};
+use tessera_rule_cases::testing::cuda::compile_zero_spill;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32};
@@ -281,84 +281,6 @@ fn trellis_tp2_lowering() {
         &gb10_dev(f, BF16_FORM, Compute::Bf16),
     );
     assert!(err.is_err(), "expected unaligned rotated reshape to error");
-}
-
-fn compile_zero_spill(arch: &str, tag: &str, cu_src: &str) -> Result<String, String> {
-    let legacy = matches!(arch, "sm_70" | "sm_75");
-    let nvcc = if legacy { "nvcc-12.8" } else { "nvcc" };
-    let ptxas = if legacy { "ptxas-12.8" } else { "ptxas" };
-    let dir = std::path::Path::new("/tmp").join(format!("tessera_{arch}_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let safe: String = tag
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let cu = dir.join(format!("{safe}.cu"));
-    let ptx = dir.join(format!("{safe}.ptx"));
-    let cubin = dir.join(format!("{safe}.cubin"));
-    std::fs::write(&cu, cu_src).unwrap();
-    let out = Command::new(nvcc)
-        .args(["-ptx", &format!("-arch={arch}"), "-DTESSERA_CUDA", "-o"])
-        .arg(&ptx)
-        .arg(&cu)
-        .output()
-        .unwrap();
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&cu);
-        return Err(format!(
-            "{tag}: nvcc failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let pout = Command::new(ptxas)
-        .args(["--gpu-name", arch, "-v", "-o"])
-        .arg(&cubin)
-        .arg(&ptx)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&pout.stderr).to_string();
-    let sass_err = if arch == "sm_121a" && pout.status.success() {
-        let sout = Command::new("cuobjdump")
-            .args(["--dump-sass"])
-            .arg(&cubin)
-            .output()
-            .unwrap();
-        let sass = String::from_utf8_lossy(&sout.stdout);
-        let odd_ur = sass.lines().find(|l| {
-            [
-                "desc[UR1]",
-                "desc[UR3]",
-                "desc[UR5]",
-                "desc[UR7]",
-                "desc[UR9]",
-            ]
-            .iter()
-            .any(|p| l.contains(p))
-        });
-        odd_ur.map(|l| format!("{tag}: odd uniform-register descriptor in sm_121a SASS: {l}"))
-    } else {
-        None
-    };
-    let _ = std::fs::remove_file(&cu);
-    let _ = std::fs::remove_file(&ptx);
-    let _ = std::fs::remove_file(&cubin);
-    if !pout.status.success() {
-        return Err(format!("{tag}: ptxas failed:\n{stderr}"));
-    }
-    if let Some(e) = sass_err {
-        return Err(e);
-    }
-    for line in stderr.lines() {
-        if line.contains("bytes lmem") && !line.contains("0 bytes lmem") {
-            return Err(format!("{tag}: non-zero lmem on {arch}:\n{stderr}"));
-        }
-        if line.contains("spill stores")
-            && !line.contains("0 bytes spill stores, 0 bytes spill loads")
-        {
-            return Err(format!("{tag}: SPILL detected on {arch}:\n{stderr}"));
-        }
-    }
-    Ok(stderr)
 }
 
 fn summarize_ptxas(arch: &str, tag: &str, stderr: &str) -> usize {
