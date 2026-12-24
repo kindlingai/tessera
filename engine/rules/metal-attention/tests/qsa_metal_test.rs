@@ -4,7 +4,7 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal, rows};
-use tessera_rule_cases::testing::names as kernels;
+use tessera_rule_cases::testing::{names as kernels, rule_step};
 
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, PathSeg, Port, Qsa, Role, TensorType};
@@ -228,11 +228,7 @@ fn qsa_plan_rows_scope() {
         let mut dev = base.clone();
         dev.knobs.parse(spec).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 2), (Rows, 16), (Context, 128)], &dev).unwrap();
-        let s = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "qsa_metal_score")
-            .unwrap();
+        let s = rule_step(&plan, "qsa_metal", Some("qsa_metal_score"));
         assert_eq!(s.kernel.source().entry(), want, "{spec}");
     }
 }

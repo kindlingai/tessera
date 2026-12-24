@@ -4,7 +4,7 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_attention as _;
 use tessera_rule_cases::testing::metal::{advance, metal, rows};
-use tessera_rule_cases::testing::{has_step as has, m4_pro};
+use tessera_rule_cases::testing::{has_step as has, m4_pro, rule_step};
 
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Picks, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
@@ -195,11 +195,7 @@ fn listed_plan_tx() {
             .pinned(pins)
             .favoring("listed_metal");
         let plan = lower(gr, 0, &[(Seqs, 1), (Rows, rows_n), (Context, 2048)], &dev).unwrap();
-        let step = plan
-            .steps
-            .iter()
-            .find(|s| s.kernel.name() == "listed_metal")
-            .expect("listed_metal selected");
+        let step = rule_step(&plan, "listed_metal", Some("listed_metal"));
         assert_eq!(step.kernel.source().entry(), want_entry, "rows={rows_n}");
         assert_eq!(has(&plan, "mla_metal_reduce"), want_reduce, "rows={rows_n}");
         assert_eq!(has(&plan, "mla_metal_cast_q"), want_cast, "rows={rows_n}");
@@ -217,11 +213,7 @@ fn listed_plan_tx() {
         &dev_flash,
     )
     .unwrap();
-    let step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "listed_metal")
-        .expect("listed_metal selected for flash");
+    let step = rule_step(&plan, "listed_metal", Some("listed_metal"));
     assert_eq!(step.kernel.source().entry(), "lm_tx_256_bf16");
 
     // Also check 80-core M5 Ultra across decode and prefill rows.
@@ -237,11 +229,7 @@ fn listed_plan_tx() {
             .favoring("listed_metal");
         for &r in &[1u64, 4, 8, 64, 512, 2048] {
             let p = lower(&gm, 0, &[(Seqs, 1), (Rows, r), (Context, 4096)], &dm).unwrap();
-            let st = p
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "listed_metal")
-                .expect("listed_metal on M5");
+            let st = rule_step(&p, "listed_metal", Some("listed_metal"));
             assert_eq!(
                 st.kernel.source().entry(),
                 "lm_tx_256_bf16",
@@ -262,11 +250,7 @@ fn listed_plan_tx() {
         &dev_old,
     )
     .unwrap();
-    let step_old = plan_old
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "listed_metal")
-        .expect("legacy listed_metal selected");
+    let step_old = rule_step(&plan_old, "listed_metal", Some("listed_metal"));
     assert_eq!(step_old.kernel.source().entry(), "lm_256_bf16");
 }
 
@@ -306,11 +290,7 @@ fn listed_tx_bf16() {
                 let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
                 let sizes = [(Seqs, 3), (Rows, n as u64), (Context, u64::from(ctx))];
                 let plan = lower(&g, 0, &sizes, &dev).unwrap();
-                let step = plan
-                    .steps
-                    .iter()
-                    .find(|s| s.kernel.name() == "listed_metal")
-                    .expect("listed_metal selected");
+                let step = rule_step(&plan, "listed_metal", Some("listed_metal"));
                 if dev.platform.limits.tensor_ops && (n >= 8 || splits == 1) {
                     assert_eq!(step.kernel.source().entry(), want_entry);
                 }
