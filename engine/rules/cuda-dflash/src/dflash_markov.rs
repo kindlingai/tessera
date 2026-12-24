@@ -19,6 +19,7 @@ const ANCHOR_THREADS: usize = DM_THREADS;
 const PACK_THREADS: usize = DM_THREADS;
 const WINNER_THREADS: usize = DM_THREADS;
 const MAX_STEPS: usize = 16;
+const MAX_STEP_RANK: usize = 1024;
 const MAX_WIDTH: usize = (u32::MAX as usize) - DM_THREADS * 4;
 
 pub const MARKOV_ENTRIES: [&str; 10] = [
@@ -462,6 +463,7 @@ fn build_argmax(m: ArgmaxMatch, cfg: MarkovCfg, tune: base::Tune) -> Option<Vec<
     };
     if cfg.step_fuse
         && let Some(sa) = m.step_add
+        && sa.rank <= MAX_STEP_RANK
     {
         let parts = m
             .width

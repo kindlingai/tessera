@@ -28,7 +28,7 @@ fn case_graph(idx: usize) -> Graph {
             let [bt] = m.entry(ef, [pt(&[p * b], u)]);
             rs(&wt(&m, "w1", &[v, r]).gather(&bt), &[p, b, r]).slice(1, 0u64, 1u64)
         }
-        1 => m.entry(ef, [pt(&[p, 4201], f)])[0].scale(1.0).top_k(1u64),
+        1 => m.entry(ef, [pt(&[p, 4200], f)])[0].scale(1.0).top_k(1u64),
         2 => {
             let x = m.entry(ef, [pt(&[p, 4201], f)])[0].scale(1.0);
             let li = x.top_k(1u64);
@@ -82,9 +82,12 @@ fn case_data() -> [(Vec<IT>, Vec<IT>); 8] {
     let (mut r, p, b, rk, h, v, nr) = (Noise(27182), 2, 4, 16, 32, 64, 6);
     let mut f = |s: &[usize]| fv(s, 0.5, &mut r);
     let bt = IT::u32(vec![p * b], vec![3, 7, 9, 1, 99, 2, 4, 5]);
-    let mut x5 = vec![-2.0f32; p * 4201];
-    (x5[5], x5[11]) = (3.5, 3.5);
-    x5[4201..].fill(f32::NEG_INFINITY);
+    let mk_x = |w: usize| {
+        let mut x = vec![-2.0f32; p * w];
+        (x[5], x[11]) = (3.5, 3.5);
+        x[w..].fill(f32::NEG_INFINITY);
+        IT::f32(vec![p, w], x)
+    };
     let mut vp = vec![1.0, 3.0, 3.0, 2.0, -1.0, 0.5];
     vp.resize(p * nr, f32::NEG_INFINITY);
     let gi = vec![10, 20, 30, 40, 50, 60, 7, 8, 9, 11, 12, 13];
@@ -98,16 +101,12 @@ fn case_data() -> [(Vec<IT>, Vec<IT>); 8] {
         f(&[p, 1, rk]),
         f(&[p, 1, rk]),
     ];
-    let t5 = IT::f32(vec![p, 4201], x5);
-    let tb = IT::f32(vec![p, 3, 512], b3);
+    let (tb, g3) = (IT::f32(vec![p, 3, 512], b3), IT::u32(vec![p, 1, nr], gi));
     [
         (vec![f(&[v, rk])], vec![bt]),
-        (vec![], vec![t5.clone()]),
-        (vec![], vec![t5]),
-        (
-            vec![],
-            vec![IT::f32(vec![p, 1, nr], vp), IT::u32(vec![p, 1, nr], gi)],
-        ),
+        (vec![], vec![mk_x(4200)]),
+        (vec![], vec![mk_x(4201)]),
+        (vec![], vec![IT::f32(vec![p, 1, nr], vp), g3]),
         (vec![], vec![ti(5, 12), ti(9, 44), ti(100, 7), ti(0, 63)]),
         (vec![f(&[1, h + rk]), f(&[1])], e5.to_vec()),
         (vec![f(&[1, h]), f(&[1])], vec![f(&[p * 3, h])]),
@@ -159,6 +158,23 @@ fn dflash_markov_suite() {
                     check_gpu((&g, &d, &ALL), (&wts, &ins, &want[0]), (cfg, tol, true));
                 }
             }
+        }
+    }
+    for cfg in &cudas {
+        let p = pins_all(BF16_FORM, F32_FORM);
+        let d = Device::guess(cfg).pinned(p).with_compute(Compute::Bf16);
+        for (np, rk) in [(1usize, 64usize), (10, 64), (4, 8)] {
+            let (pu, ru, ef, f) = (np as u64, rk as u64, EntryKind::Forward, DType::F32);
+            let m = Model::new(vec![Dim::fixed(Vocab, 600)]);
+            let [emb, b3] = m.entry(ef, [pt(&[pu, ru], f), pt(&[pu, 3, 600], f)]);
+            let w2 = Linear::of(wt(&m, "w2", &[600, ru]));
+            let cur = rs(&b3.slice(1, 1u64, 1u64), &[pu, 600]).add(&emb.scale(1.0).matmul(&w2));
+            let g = m.finish([(Role::Tokens, &cur.top_k(1u64))]);
+            let (mut rng, mut bv) = (Noise(13579 + pu + ru), vec![-2.0f32; np * 1800]);
+            (0..np).for_each(|i| bv[(i * 3 + 1) * 600 + (i * 37 + 19) % 600] = 6.0);
+            let ws = [fv(&[600, rk], 0.2, &mut rng)];
+            let xs = [fv(&[np, rk], 0.2, &mut rng), IT::f32(vec![np, 3, 600], bv)];
+            check_gpu((&g, &d, &ALL), (&ws, &xs, &ws[0]), (cfg, None, false));
         }
     }
     let d121 = cdev("sm_121", pins_all(BF16_FORM, F32_FORM));

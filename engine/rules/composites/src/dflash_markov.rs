@@ -1,8 +1,6 @@
 //! Shared DSpark Markov and confidence head graph matchers.
 
-use crate::dflash_bridge::{
-    all_fixed, form_bf16, match_join1, match_u32_leaves, pack_flags, peel_reshapes,
-};
+use crate::dflash_bridge::{all_fixed, form_bf16, match_join1, pack_flags, peel_reshapes};
 use tessera_graph::{Act, DType, Op, Select, Stage, View};
 use tessera_lower::form::{plain, writable};
 use tessera_lower::{Compute, T, Term, Tree, sites};
@@ -262,11 +260,7 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
             continue;
         }
         let rank = tree.node(w2).shape[1];
-        if rank == 0
-            || rank > 1024
-            || !rank.is_multiple_of(8)
-            || tree.node(emb).shape != [picks, rank]
-        {
+        if rank == 0 || !rank.is_multiple_of(8) || tree.node(emb).shape != [picks, rank] {
             continue;
         }
         let Some(emb_bf16) = form_bf16(tree.node(emb).form) else {
@@ -699,16 +693,29 @@ fn collect_u32_leaves(
 
 /// Matches `Cast(U32)(Concat(...Cast(F32, tok_i)...))` packing.
 fn match_pack(tree: &Tree, at: T, max_steps: usize) -> Option<PackMatch> {
-    let (picks, out_len, leaves) = match_u32_leaves(
-        tree,
-        at,
-        2,
-        max_steps,
-        true,
-        peel_reshapes,
-        |tr, cur, p, out| collect_u32_leaves(tr, cur, p, max_steps, out),
-    )?;
+    let n = tree.node(at);
+    if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
+        return None;
+    }
+    let inner = peel_reshapes(tree, n.args[0]);
+    if tree.root(inner) || tree.node(inner).term != Term::Op(Op::View(View::Concat)) {
+        return None;
+    }
+    let picks = match tree.node(inner).shape.as_slice() {
+        [p, _] => *p,
+        [_] => 1,
+        _ => return None,
+    };
+    if picks == 0 {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    collect_u32_leaves(tree, inner, picks, max_steps, &mut leaves)?;
     let steps = leaves.len();
+    let out_len = picks.checked_mul(steps)?;
+    if !(2..=max_steps).contains(&steps) || tree.elements(at) != out_len {
+        return None;
+    }
     Some(PackMatch {
         leaves,
         picks,

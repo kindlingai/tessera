@@ -4,7 +4,7 @@ mod matcher;
 
 pub use self::matcher::match_bridge;
 pub(crate) use self::matcher::match_join1;
-use tessera_graph::{DType, Op, View};
+use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Extent, Launch, Load, Shape, Step, T, Term, Tree, load_key};
 
@@ -119,44 +119,6 @@ pub(crate) fn peel_reshapes(tree: &Tree, mut t: T) -> T {
         t = tree.node(t).args[0];
     }
     t
-}
-
-/// Matches `Cast(U32)` over a 1D or 2D fixed tree.
-pub(crate) fn match_u32_leaves(
-    tree: &Tree,
-    at: T,
-    min_steps: usize,
-    max_steps: usize,
-    require_concat: bool,
-    peel: fn(&Tree, T) -> T,
-    mut collect: impl FnMut(&Tree, T, usize, &mut Vec<T>) -> Option<()>,
-) -> Option<(usize, usize, Vec<T>)> {
-    let n = tree.node(at);
-    if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
-        return None;
-    }
-    let inner = peel(tree, n.args[0]);
-    if require_concat
-        && (tree.root(inner) || tree.node(inner).term != Term::Op(Op::View(View::Concat)))
-    {
-        return None;
-    }
-    let picks = match tree.node(inner).shape.as_slice() {
-        [p, _] => *p,
-        [_] => 1,
-        _ => return None,
-    };
-    if picks == 0 {
-        return None;
-    }
-    let mut leaves = Vec::new();
-    collect(tree, inner, picks, &mut leaves)?;
-    let steps = leaves.len();
-    let out_len = picks.checked_mul(steps)?;
-    if !(min_steps..=max_steps).contains(&steps) || tree.elements(at) != out_len {
-        return None;
-    }
-    Some((picks, out_len, leaves))
 }
 
 /// Graph match output for a DFlash bridge operation.

@@ -25,11 +25,8 @@ fn iv(s: &[usize], m: usize) -> IT {
 fn case_graph(idx: usize) -> Graph {
     let (ef, u, f) = (EntryKind::Forward, DType::U32, DType::F32);
     if matches!(idx, 0 | 4) {
-        let (p, b, st, k, r, v) = if idx == 0 {
-            (1, 7, 7, 64, 64, 512)
-        } else {
-            (2, 4, 4, 64, 32, 512)
-        };
+        let (p, b, st, k, r, v) =
+            [(2, 4, 4, 64, 32, 512), (1, 7, 7, 64, 64, 512)][usize::from(idx == 0)];
         let m = Model::new(vec![Dim::fixed(Vocab, v)]);
         let w1 = wt(&m, "w1", &[v, r]);
         let (pb, pf, pu) = (pt(&[p * b], u), pt(&[p * st, k], f), pt(&[p * st, k], u));
@@ -74,10 +71,8 @@ fn case_graph(idx: usize) -> Graph {
         let m = Model::new(vec![Dim::fixed(Vocab, 128), Dim::fixed(Hidden, 64)]);
         let [dr, bt, ids] = m.entry(ef, [pt(&[8, 64], f), pt(&[8], u), pt(&[8], u)]);
         let w1 = wt(&m, "w1", &[128, 32]);
-        let (pr, bi) = (
-            Linear::of(wt(&m, "proj", &[1, 96])),
-            Vector::of(wt(&m, "bias", &[1])),
-        );
+        let pr = Linear::of(wt(&m, "proj", &[1, 96]));
+        let bi = Vector::of(wt(&m, "bias", &[1]));
         let anc = rs(&bt.cast(f), &[2, 4]).slice(1, 0u64, 1u64);
         let tail = rs(&ids.cast(f), &[2, 4]).slice(1, 0u64, 3u64);
         let prev = rs(&anc.concat(&tail), &[8]).cast(u);
@@ -94,10 +89,8 @@ fn case_graph(idx: usize) -> Graph {
     } else {
         (bi, w2i)
     };
-    let mut y = base.add(&rs(
-        &rs(&w1.gather(&par), &[b, 1, r]).matmul_rows(&w2),
-        &[b, k],
-    ));
+    let mm = rs(&w1.gather(&par), &[b, 1, r]).matmul_rows(&w2);
+    let mut y = base.add(&rs(&mm, &[b, k]));
     if !sh {
         y = y.scale(0.85).scale(1.0 / 12.0).act(Act::Tanh).scale(12.0);
     }
@@ -112,12 +105,8 @@ fn dflash_shortlist_suite() {
     let (mut n, mut cudas) = (Noise(73), runs());
     cudas.retain(|s| s.gpu() == Some(Backend::Cuda));
     let mut f = |s: &[usize]| fv(s, 0.4, &mut n);
-    let mut b1: Vec<f32> = f(&[7, 64])
-        .floats()
-        .unwrap()
-        .iter()
-        .map(|v| v - 5.0)
-        .collect();
+    let raw = f(&[7, 64]);
+    let mut b1: Vec<f32> = raw.floats().unwrap().iter().map(|v| v - 5.0).collect();
     let mut c1: Vec<u32> = (0..448).map(|i| ((i * 7 + 3) % 512) as u32).collect();
     (b1[0], c1[1], b1[1]) = (f32::NAN, 512, 9.0);
     b1[64..128].fill(f32::NEG_INFINITY);
@@ -164,7 +153,7 @@ fn dflash_shortlist_suite() {
     }
     let (w1, w2, bt, bi) = (f(&[512, 32]), f(&[512, 32]), iv(&[8], 512), f(&[8, 64]));
     let cv: Vec<u32> = (0..512)
-        .map(|i| 100 + (((i / 64) * 17 + (i % 64) * 5) % 400) as u32)
+        .map(|i| 100 + ((i / 64 * 17 + i % 64 * 5) % 400) as u32)
         .collect();
     let (k0, k1) = (0x9abc_def0, 0x1234_5678);
     let r = |p, t: f32, tk, tp: f32, mp: f32| {
@@ -173,21 +162,14 @@ fn dflash_shortlist_suite() {
     let mut gp = r(42, 0.6, 0, 1.0, f32::NEG_INFINITY).to_vec();
     gp.extend(r(99, 0.8, 12, 0.75, 0.05f32.ln()));
     let ws = vec![w1.clone(), w2.clone()];
-    let c_it = IT::u32(vec![8, 64], cv.clone());
-    let mut xg = vec![
-        bt.clone(),
-        bi.clone(),
-        c_it,
-        IT::u32(vec![2, 8], vec![0; 16]),
-    ];
-    let bti = bt.indices().unwrap();
-    let (f1, f2, fb) = (
-        w1.floats().unwrap(),
-        w2.floats().unwrap(),
-        bi.floats().unwrap(),
+    let z = IT::u32(vec![2, 8], vec![0; 16]);
+    let mut xg = vec![bt.clone(), bi.clone(), IT::u32(vec![8, 64], cv.clone()), z];
+    let (bti, fs) = (
+        bt.indices().unwrap(),
+        [&w1, &w2, &bi].map(|t| t.floats().unwrap()),
     );
-    let mut wm = ref_gumbel(0, &bti, [f1, f2, fb], &cv, &gp[..8]);
-    wm.extend(ref_gumbel(1, &bti, [f1, f2, fb], &cv, &gp[8..]));
+    let mut wm = ref_gumbel(0, &bti, fs, &cv, &gp[..8]);
+    wm.extend(ref_gumbel(1, &bti, fs, &cv, &gp[8..]));
     assert!(wm.iter().all(|&id| id > 64));
     if cudas.is_empty() {
         return;
@@ -242,19 +224,16 @@ fn ref_gumbel(p: usize, bt: &[usize], w: [&[f32]; 3], cs: &[u32], gp: &[u32]) ->
                 kept.truncate(tk);
             }
             if tp < 1.0 && kept.len() > 1 {
-                let (sc0, mut acc) = (fsc(n0), 0u64);
-                let qs: Vec<u64> = kept
-                    .iter()
-                    .map(|&(_, v)| (wt(v, mv) * sc0) as u64)
-                    .collect();
+                let (sc0, mut acc, mut k) = (fsc(n0), 0u64, 0usize);
+                let mut qs = Vec::with_capacity(kept.len());
+                for &(_, v) in &kept {
+                    qs.push((wt(v, mv) * sc0) as u64);
+                }
                 let lim = (f64::from(tp) * qs.iter().sum::<u64>() as f64).ceil() as u64;
-                let k = qs
-                    .iter()
-                    .position(|&q| {
-                        acc += q;
-                        acc >= lim
-                    })
-                    .map_or(kept.len(), |i| i + 1);
+                while k < qs.len() && acc < lim {
+                    acc += qs[k];
+                    k += 1;
+                }
                 kept.truncate(k.max(1));
             }
         }
@@ -268,10 +247,8 @@ fn ref_gumbel(p: usize, bt: &[usize], w: [&[f32]; 3], cs: &[u32], gp: &[u32]) ->
                 let p1 = u64::from(0xCD9E_8D57u32) * u64::from(c[2]);
                 let (h0, h1) = ((p0 >> 32) as u32, (p1 >> 32) as u32);
                 c = [h1 ^ c[1] ^ k[0], p1 as u32, h0 ^ c[3] ^ k[1], p0 as u32];
-                k = [
-                    k[0].wrapping_add(0x9E37_79B9),
-                    k[1].wrapping_add(0xBB67_AE85),
-                ];
+                k[0] = k[0].wrapping_add(0x9E37_79B9);
+                k[1] = k[1].wrapping_add(0xBB67_AE85);
             }
             let bits = ((u64::from(c[0]) << 20) ^ (u64::from(c[1]) >> 12)) & ((1u64 << 52) - 1);
             let g = (q as f64).ln() - (-((bits as f64 + 0.5) / ((1u64 << 52) as f64)).ln()).ln();

@@ -185,19 +185,16 @@ fn dflash_bridge_suite() {
     assert!(r.map_or_else(|e| format!("{e:?}").contains(RULE), |p| no_r(&p, RULE)));
     assert!(has(&lo(&g6, &kdev(&dlim, 8, 0)), ALL[6]));
     check_other_backends(&case_graph(1, f3), RULE);
-    let (ge, i4, g8, w8) = (
-        ALL[8],
-        named("int4_g32").unwrap(),
-        case_graph(8, bf),
-        &data[8].0[0],
-    );
+    let (ge, i4, w8) = (ALL[8], named("int4_g32").unwrap(), &data[8].0[0]);
     let rt_w = IT::f32(w8.shape.to_vec(), i4.roundtrip(w8.floats().unwrap()));
     let want8 = run(&case_graph(8, f3), &[rt_w], 0, &data[8].1).unwrap();
-    let p_i4 = pins_all(BF, BF).pin("head", i4);
-    let pl = lo(&g8, &cdev("sm_121", p_i4.clone()));
-    assert_eq!((pl.steps.len(), pl.steps[0].kernel.name()), (1, ge));
     let wf8 = want8[0].floats().unwrap();
-    gpu(&g8, &data[8], wf8, &p_i4, (ge, bf, 8e-2, 4e-2));
+    for (dt, act, rt, ut) in [(f3, F3, 1e-4, 1e-5), (bf, BF, 8e-2, 4e-2)] {
+        let (g8, p_i4) = (case_graph(8, dt), pins_all(act, act).pin("head", i4));
+        let pl = lo(&g8, &cdev("sm_121", p_i4.clone()));
+        assert_eq!((pl.steps.len(), pl.steps[0].kernel.name()), (1, ge));
+        gpu(&g8, &data[8], wf8, &p_i4, (ge, dt, rt, ut));
+    }
     let rp = |a, r, o| Pins {
         sites: [(Site::Residual, r)].into(),
         ..pins_all(a, o)
