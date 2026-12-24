@@ -424,7 +424,7 @@ fn rdm_load(k: &RocmMarkov, _: usize) -> Option<Load> {
             let w = (d0 * d3 * 8) as f64;
             let tr = if k.tc {
                 let v_tiles = d1.div_ceil(d3.max(1)).div_ceil(64).max(1);
-                (v_tiles * d2.div_ceil(16)) as f64
+                (v_tiles * d2.div_ceil(64)) as f64
             } else {
                 let grp = (d2 / 8).next_power_of_two().clamp(1, k.lanes);
                 let rows_cta = k.eff_waves() * (k.lanes / grp);
@@ -437,8 +437,8 @@ fn rdm_load(k: &RocmMarkov, _: usize) -> Option<Load> {
     let trip = if k.kind == Kind::StepPeaks {
         if k.tc {
             Ops {
-                bf16_flops: 256.0,
-                loads: 1.0,
+                bf16_flops: (16 * d2.min(64)) as f64,
+                loads: 4.0,
                 fresh: 1.0,
                 width: 16.0,
                 ..Ops::default()
