@@ -32,11 +32,6 @@ impl LoopConfig {
     pub fn extra_caches(self) -> u64 {
         self.cycles.saturating_sub(1) * self.layers
     }
-
-    /// Total executed layer passes per token.
-    pub fn effective_layers(self) -> u64 {
-        self.prelude + self.cycles * self.layers + self.coda
-    }
 }
 
 impl Config {
