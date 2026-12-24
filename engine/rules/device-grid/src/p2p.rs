@@ -16,6 +16,8 @@ mod fused;
 #[cfg(test)]
 mod fused_test;
 mod schedule;
+#[cfg(target_os = "linux")]
+mod shm;
 
 pub use fused::sum_plan;
 use fused::{FUSED_MAX_WIDTH, P2pKnobs, Peers};
@@ -142,7 +144,115 @@ pub(crate) fn spin_limit(intel: bool, ticks: f64, spins: u64) -> u64 {
     }
 }
 
-/// Direct P2P all-reduce over CUDA or HIP IPC.
+enum Area<D: Device> {
+    Ipc {
+        _peers: Peers<D>,
+        buffer: DeviceBuffer<D>,
+    },
+    #[cfg(target_os = "linux")]
+    Shm(shm::ShmArea<D>),
+}
+
+impl<D: Device> Area<D> {
+    fn open(
+        ctx: &D,
+        boot: &mut dyn Transport,
+        resolved: &P2pKnobs,
+        table: &mut [u64; MAX_RANKS],
+    ) -> Result<Self, Error> {
+        let (rank, ranks) = (boot.rank(), boot.ranks());
+        let resident = resolved.resident && D::BACKEND == Gpu::Intel;
+        let page = ctx.resident_page(area_bytes(ranks));
+        let payload = resident_payload(resolved.one_shot_max);
+        // Page padding keeps every residency range aligned in bounds.
+        let area = DeviceBuffer::alloc(ctx, area_bytes(ranks).next_multiple_of(page))?;
+        area.zero()?;
+        let ack_stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
+        let acks = vec![BASE - 1; ranks as usize * ack_stride];
+        ctx.upload(
+            area.device_ptr() + ack_offset(ranks) as u64,
+            bytes_of(&acks),
+        )?;
+        ctx.finish()?;
+
+        let exported = ctx.ipc_export(area.device_ptr());
+        let mine: &[u8] = match &exported {
+            Ok(h) => &h.0,
+            Err(_) => &[],
+        };
+        let raw_handles = boot.exchange(mine)?;
+        exported?;
+        if raw_handles.len() != ranks as usize {
+            return Err(Error::Comm(CommError::Fit("handle count mismatch".into())));
+        }
+        if let Some(p) = raw_handles.iter().position(|raw| raw.len() != 64) {
+            return Err(Error::Comm(CommError::Fit(format!("rank {p} handle size"))));
+        }
+        table[rank as usize] = area.device_ptr();
+        let mut peers = Peers {
+            ctx: ctx.clone(),
+            opened: Vec::with_capacity(ranks as usize - 1),
+            resident: Vec::new(),
+        };
+        let mut open_err: Option<Error> = None;
+        let mut residency_err: Option<Error> = None;
+        for (p, raw) in raw_handles.iter().enumerate() {
+            if p == rank as usize {
+                continue;
+            }
+            let bytes: [u8; 64] = raw.as_slice().try_into().expect("64-byte handle");
+            match ctx.ipc_open(IpcHandle(bytes)) {
+                Ok(ptr) => {
+                    peers.opened.push(ptr);
+                    table[p] = ptr;
+                    // Best effort: residency must never fail the transport.
+                    if resident && residency_err.is_none() {
+                        for (off, len) in resident_ranges(ranks, payload, page) {
+                            match ctx.make_resident(ptr + off as u64, len) {
+                                Ok(()) => peers.resident.push((ptr + off as u64, len)),
+                                Err(e) => {
+                                    residency_err = Some(Error::Gpu(e));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    open_err = Some(e.into());
+                    break;
+                }
+            }
+        }
+        // Every rank reports open status so auto fallback stays synced.
+        let verdicts = boot.exchange(&[u8::from(open_err.is_none())])?;
+        if open_err.is_some()
+            || verdicts.len() != ranks as usize
+            || verdicts.iter().any(|v| v.as_slice() != [1])
+        {
+            let err =
+                open_err.unwrap_or_else(|| CommError::Fit("peer IPC open failed".into()).into());
+            #[cfg(target_os = "linux")]
+            if D::BACKEND == Gpu::Cuda {
+                drop(peers);
+                // Close every import before freeing exported memory.
+                boot.exchange(&[])?;
+                drop(area);
+                return shm::open(ctx, boot, table, err).map(Self::Shm);
+            }
+            return Err(err);
+        }
+        if let Some(e) = residency_err {
+            eprintln!("rank {rank}: peer residency unavailable, first-touch faults stay: {e}");
+        }
+        Ok(Self::Ipc {
+            _peers: peers,
+            buffer: area,
+        })
+    }
+}
+
+/// GPU all-reduce over IPC or mapped host memory.
 pub struct P2p<D: Device> {
     ctx: D,
     kernel: D::Kernel,
@@ -166,8 +276,7 @@ pub struct P2p<D: Device> {
     sum_norm_bf16_kernel: Option<D::Kernel>,
     hc_post_kernel: Option<D::Kernel>,
     hc_post_bf16_kernel: Option<D::Kernel>,
-    _peers: Peers<D>,
-    _area: DeviceBuffer<D>,
+    area: Area<D>,
     areas: DeviceBuffer<D>,
     counters: DeviceBuffer<D>,
     fault: DeviceBuffer<D>,
@@ -220,12 +329,19 @@ impl<D: Device> Drop for P2p<D> {
         }
         let want = seq - 1;
         let stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
-        let ptr = self._area.device_ptr() + ack_offset(self.ranks) as u64;
+        let offset = ack_offset(self.ranks);
         let mut raw = vec![0u8; self.ranks as usize * stride * 8];
         let start = Instant::now();
         while start.elapsed() < DRAIN {
-            if self.ctx.download(ptr, &mut raw).is_err() {
-                break;
+            match &self.area {
+                Area::Ipc { buffer, .. } => {
+                    let ptr = buffer.device_ptr() + offset as u64;
+                    if self.ctx.download(ptr, &mut raw).is_err() {
+                        break;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Area::Shm(area) => area.read_acks(&mut raw),
             }
             let (chunks, _) = raw.as_chunks::<8>();
             let done = (0..self.ranks as usize)
@@ -253,7 +369,13 @@ where
             let what = format!("p2p rank {rank} of {ranks} (supports 2..={MAX_RANKS})");
             return Err(Error::Comm(CommError::Fit(what)));
         }
-        let resolved = resolve_knobs(knobs, &ctx.platform().arch);
+        let mut resolved = resolve_knobs(knobs, &ctx.platform().arch);
+        let mut table = [0u64; MAX_RANKS];
+        let area = Area::open(ctx, boot, &resolved, &mut table)?;
+        let shm = !matches!(area, Area::Ipc { .. });
+        if shm {
+            resolved.ce.0 = false;
+        }
         let limit = ctx.platform().limits.group_threads as u32;
         let threads = (limit.min(resolved.threads) & !31).max(32);
         let (large_grid, collect_grid) = resolved_grids(&resolved, ctx.platform().units as u32);
@@ -263,7 +385,10 @@ where
             (intel_source(), None, &["-cl-std=CL2.0"])
         } else {
             let options = Options::plain(backend::<D>()?);
-            let flat = flatten("p2p.kernel", &source(), &|_| None, &options)?.text;
+            let mut flat = flatten("p2p.kernel", &source(), &|_| None, &options)?.text;
+            if shm {
+                flat.insert_str(0, "#define P2P_SHM true\n");
+            }
             let base = fused::format_source(threads, resolved.min_blocks, 0, &flat);
             let fp4 = (resolved.wire_fp4 > 0).then(|| {
                 fused::format_source(threads, resolved.min_blocks, resolved.wire_fp4, &flat)
@@ -305,7 +430,6 @@ where
         let rs_fp8_kernel = compile_wide(RS_FP8_ENTRY)?;
         // Fused consumers are Intel-only and best effort.
 
-        // A compile failure leaves the unfused path in place.
         let (sum_norm_kernel, sum_norm_bf16_kernel, hc_post_kernel, hc_post_bf16_kernel) =
             if D::BACKEND == Gpu::Intel {
                 let best = |entry: &'static str| match compile(entry) {
@@ -325,82 +449,6 @@ where
                 (None, None, None, None)
             };
 
-        // Residency is Intel-only, like the fused consumers above.
-        let resident = resolved.resident && D::BACKEND == Gpu::Intel;
-        let page = ctx.resident_page(area_bytes(ranks));
-        let payload = resident_payload(resolved.one_shot_max);
-        // Page padding keeps every residency range aligned in bounds.
-        let area = DeviceBuffer::alloc(ctx, area_bytes(ranks).next_multiple_of(page))?;
-        area.zero()?;
-        let ack_stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
-        let acks = vec![BASE - 1; ranks as usize * ack_stride];
-        ctx.upload(
-            area.device_ptr() + ack_offset(ranks) as u64,
-            bytes_of(&acks),
-        )?;
-        ctx.finish()?;
-
-        let exported = ctx.ipc_export(area.device_ptr());
-        let mine: &[u8] = match &exported {
-            Ok(h) => &h.0,
-            Err(_) => &[],
-        };
-        let raw_handles = boot.exchange(mine)?;
-        exported?;
-        if raw_handles.len() != ranks as usize {
-            return Err(Error::Comm(CommError::Fit("handle count mismatch".into())));
-        }
-        if let Some(p) = raw_handles.iter().position(|raw| raw.len() != 64) {
-            return Err(Error::Comm(CommError::Fit(format!("rank {p} handle size"))));
-        }
-        let mut table = [0u64; MAX_RANKS];
-        table[rank as usize] = area.device_ptr();
-        let mut peers = Peers {
-            ctx: ctx.clone(),
-            opened: Vec::with_capacity(ranks as usize - 1),
-            resident: Vec::new(),
-        };
-        let mut open_err: Option<Error> = None;
-        let mut residency_err: Option<Error> = None;
-        for (p, raw) in raw_handles.iter().enumerate() {
-            if p == rank as usize {
-                continue;
-            }
-            let bytes: [u8; 64] = raw.as_slice().try_into().expect("64-byte handle");
-            match ctx.ipc_open(IpcHandle(bytes)) {
-                Ok(ptr) => {
-                    peers.opened.push(ptr);
-                    table[p] = ptr;
-                    // Best effort: residency must never fail the transport.
-                    if resident && residency_err.is_none() {
-                        for (off, len) in resident_ranges(ranks, payload, page) {
-                            match ctx.make_resident(ptr + off as u64, len) {
-                                Ok(()) => peers.resident.push((ptr + off as u64, len)),
-                                Err(e) => {
-                                    residency_err = Some(Error::Gpu(e));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    open_err = Some(e.into());
-                    break;
-                }
-            }
-        }
-        // Every rank reports open status so auto fallback stays synced.
-        let verdicts = boot.exchange(&[u8::from(open_err.is_none())])?;
-        if let Some(err) = open_err {
-            return Err(err);
-        }
-        if verdicts.iter().any(|v| v.first().copied() != Some(1)) {
-            return Err(Error::Comm(CommError::Fit("peer IPC open failed".into())));
-        }
-        if let Some(e) = residency_err {
-            eprintln!("rank {rank}: peer residency unavailable, first-touch faults stay: {e}");
-        }
         let areas = DeviceBuffer::alloc(ctx, size_of_val(&table))?;
         areas.write_bytes(bytes_of(&table))?;
         let counters_bytes =
@@ -448,8 +496,7 @@ where
             sum_norm_bf16_kernel,
             hc_post_kernel,
             hc_post_bf16_kernel,
-            _peers: peers,
-            _area: area,
+            area,
             areas,
             counters,
             fault,
@@ -472,9 +519,9 @@ where
             last: [0; 2],
             seen_paths: 0,
             broken: false,
-            lean_sum: resolved.lean_sum && lean_sum_on(),
-            p2p_fast: resolved.p2p_fast && p2p_fast_on(),
-            p2p_fast_sync: resolved.p2p_fast_sync && p2p_fast_sync_on(),
+            lean_sum: !shm && resolved.lean_sum && lean_sum_on(),
+            p2p_fast: !shm && resolved.p2p_fast && p2p_fast_on(),
+            p2p_fast_sync: !shm && resolved.p2p_fast_sync && p2p_fast_sync_on(),
             p2p_ce,
             ce_dirty: false,
             gather_wire: resolved.gather_wire,
