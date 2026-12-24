@@ -525,36 +525,14 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
                     mla_load_fp8_ptrs<K_DIM, 8u>(a, st, row, slot, from, to, p0 + 32u, p_end, tid, sm.row_ptrs, sm.valid_masks);
             }
 #endif
-            u32 cb = wg << 4u, rsw_g = mla_red_swz(g), rc0 = (cb + t * 2u) ^ rsw_g, rc1 = (cb + 8u + t * 2u) ^ rsw_g;
-            *reinterpret_cast<float2*>(&sm.red[hg][wl][g][rc0]) = make_float2(s0[0], s0[1]);
-            *reinterpret_cast<float2*>(&sm.red[hg][wl][g + 8u][rc0]) = make_float2(s0[2], s0[3]);
-            *reinterpret_cast<float2*>(&sm.red[hg][wl][g][rc1]) = make_float2(s1[0], s1[1]);
-            *reinterpret_cast<float2*>(&sm.red[hg][wl][g + 8u][rc1]) = make_float2(s1[2], s1[3]);
+            mla_mx8_store_red(sm, hg, wl, wg, g, t, s0, s1);
             prim::block_sync();
 #if !MLA_FP8_DB
             if constexpr (KV_FMT == 0u) if (next) stage_rope(nbi << 5u);
 #endif
             mla_mx8_softmax(sm, hg, h_off, lwarp, lane, mask, scale2);
             prim::block_sync();
-            mla_rescale<8u>(o, sm.corr + h_off, g);
-            u32 pa[4] = {*reinterpret_cast<const u32*>(&sm.p8[hg][g][t << 1u]),
-                         *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][t << 1u]),
-                         *reinterpret_cast<const u32*>(&sm.p8[hg][g][8u + (t << 1u)]),
-                         *reinterpret_cast<const u32*>(&sm.p8[hg][g + 8u][8u + (t << 1u)])};
-            u32 sa = sm.p_sc[hg][g + ((lane & 1u) << 3u)], vsb0 = 127u, vsb1 = 127u;
-            if constexpr (KV_FMT == 3u) { vsb0 = u32(sm.nope_sc[d_base >> 5u]); vsb1 = u32(sm.nope_sc[(d_base >> 5u) + 1u]); }
-            u32 raw[4], raw_n[4];
-            attn_ldm_x4_t(raw, mla_nope_at(sm, cur, vrow, d_base));
-#pragma unroll
-            for (u32 nt = 0u; nt < 8u; nt += 2u) {
-                if (nt + 2u < 8u) attn_ldm_x4_t(raw_n, mla_nope_at(sm, cur, vrow, d_base + (nt + 2u) * 8u));
-                u32 even[2] = {mla_prmt(raw[0], raw[1], 0x6420u), mla_prmt(raw[2], raw[3], 0x6420u)};
-                u32 odd[2] = {mla_prmt(raw[0], raw[1], 0x7531u), mla_prmt(raw[2], raw[3], 0x7531u)};
-                u32 vsb = (nt < 4u) ? vsb0 : vsb1;
-                mma::mma_mx8(o[nt], pa, even, sa, vsb);
-                mma::mma_mx8(o[nt + 1u], pa, odd, sa, vsb);
-                if (nt + 2u < 8u) { raw[0] = raw_n[0]; raw[1] = raw_n[1]; raw[2] = raw_n[2]; raw[3] = raw_n[3]; }
-            }
+            MLA_MX8_PV_STEP(KV_FMT, sm, cur, hg, h_off, vrow, d_base, g, t, lane, o);
         }
 #if !MLA_FP8_DB
         if (next) {

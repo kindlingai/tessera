@@ -151,6 +151,21 @@ fn dual_load(k: &DualMlaStep, _: usize) -> Option<Load> {
     })
 }
 
+fn kept_arg(
+    step: &Step,
+    kept: &'static dyn Layout,
+    sparse: bool,
+    stride: usize,
+    paged: bool,
+) -> (Arg, usize, usize) {
+    if !paged {
+        return (step.read(3), stride, 0);
+    }
+    let pt = step.kept_for(kept, !sparse).unwrap_or_else(|| step.read(3));
+    let param = kept_stride(kept, stride).map_or(stride, |(s, _)| s);
+    (pt, param, page_shift(kept))
+}
+
 fn dual_launches(k: &DualMlaStep, step: &Step) -> Vec<Launch> {
     let hgroups = k.heads.div_ceil(16);
     let shape = Shape::Grid {
@@ -158,27 +173,15 @@ fn dual_launches(k: &DualMlaStep, step: &Step) -> Vec<Launch> {
         down: k.rows * hgroups,
         threads: DUAL_THREADS,
     };
-    let swa_pt = if k.swa_mode == 2 {
-        step.kept_for(k.swa_kept, !k.swa_sparse)
-            .unwrap_or_else(|| step.read(3))
-    } else {
-        step.read(3)
-    };
-    let comp_pt = step
-        .kept_for(k.comp_kept, !k.comp_sparse)
-        .unwrap_or_else(|| step.read(3));
-    let swa_sh = if k.swa_mode == 2 {
-        page_shift(k.swa_kept)
-    } else {
-        0
-    };
-    let swa_param = if k.swa_mode == 2 {
-        kept_stride(k.swa_kept, k.swa_stride).map_or(k.swa_stride, |(s, _)| s)
-    } else {
-        k.swa_stride
-    };
-    let comp_sh = page_shift(k.comp_kept);
-    let comp_param = kept_stride(k.comp_kept, k.comp_ctx).map_or(k.comp_ctx, |(s, _)| s);
+    let (swa_pt, swa_param, swa_sh) = kept_arg(
+        step,
+        k.swa_kept,
+        k.swa_sparse,
+        k.swa_stride,
+        k.swa_mode == 2,
+    );
+    let (comp_pt, comp_param, comp_sh) =
+        kept_arg(step, k.comp_kept, k.comp_sparse, k.comp_ctx, true);
     let mut args = vec![
         step.read(0),
         step.read(1),

@@ -197,6 +197,43 @@ static __device__ __forceinline__ void mla64_mx8_wht_store_o(
         }
     }
 }
+
+template <typename SM>
+static __device__ __forceinline__ void mla_mx8_store_red(
+    SM& sm, u32 hg, u32 wl, u32 wg, u32 g, u32 t, const float s0[4], const float s1[4]) {
+    u32 cb = wg << 4u, rsw_g = mla_red_swz(g);
+    u32 rc0 = (cb + t * 2u) ^ rsw_g, rc1 = (cb + 8u + t * 2u) ^ rsw_g;
+    *reinterpret_cast<float2*>(&sm.red[hg][wl][g][rc0]) = make_float2(s0[0], s0[1]);
+    *reinterpret_cast<float2*>(&sm.red[hg][wl][g + 8u][rc0]) = make_float2(s0[2], s0[3]);
+    *reinterpret_cast<float2*>(&sm.red[hg][wl][g][rc1]) = make_float2(s1[0], s1[1]);
+    *reinterpret_cast<float2*>(&sm.red[hg][wl][g + 8u][rc1]) = make_float2(s1[2], s1[3]);
+}
+
+#define MLA_MX8_PV_STEP(KV_FMT, SM, CUR, HG, H_OFF, VROW, D_BASE, G, T, LANE, O) \
+    do { \
+        mla_rescale<8u>((O), (SM).corr + (H_OFF), (G)); \
+        u32 pa_[4] = {*reinterpret_cast<const u32*>(&(SM).p8[HG][(G)][(T) << 1u]), \
+                      *reinterpret_cast<const u32*>(&(SM).p8[HG][(G) + 8u][(T) << 1u]), \
+                      *reinterpret_cast<const u32*>(&(SM).p8[HG][(G)][8u + ((T) << 1u)]), \
+                      *reinterpret_cast<const u32*>(&(SM).p8[HG][(G) + 8u][8u + ((T) << 1u)])}; \
+        u32 sa_ = (SM).p_sc[HG][(G) + (((LANE) & 1u) << 3u)], vsb0_ = 127u, vsb1_ = 127u; \
+        if constexpr ((KV_FMT) == 3u) { \
+            vsb0_ = u32((SM).nope_sc[(D_BASE) >> 5u]); \
+            vsb1_ = u32((SM).nope_sc[((D_BASE) >> 5u) + 1u]); \
+        } \
+        u32 raw_[4], raw_n_[4]; \
+        attn_ldm_x4_t(raw_, mla_nope_at((SM), (CUR), (VROW), (D_BASE))); \
+        _Pragma("unroll") \
+        for (u32 nt_ = 0u; nt_ < 8u; nt_ += 2u) { \
+            if (nt_ + 2u < 8u) attn_ldm_x4_t(raw_n_, mla_nope_at((SM), (CUR), (VROW), (D_BASE) + (nt_ + 2u) * 8u)); \
+            u32 even_[2] = {mla_prmt(raw_[0], raw_[1], 0x6420u), mla_prmt(raw_[2], raw_[3], 0x6420u)}; \
+            u32 odd_[2] = {mla_prmt(raw_[0], raw_[1], 0x7531u), mla_prmt(raw_[2], raw_[3], 0x7531u)}; \
+            u32 vsb_ = (nt_ < 4u) ? vsb0_ : vsb1_; \
+            mma::mma_mx8((O)[nt_], pa_, even_, sa_, vsb_); \
+            mma::mma_mx8((O)[nt_ + 1u], pa_, odd_, sa_, vsb_); \
+            if (nt_ + 2u < 8u) { raw_[0] = raw_n_[0]; raw_[1] = raw_n_[1]; raw_[2] = raw_n_[2]; raw_[3] = raw_n_[3]; } \
+        } \
+    } while (0)
 #endif
 
 #endif
