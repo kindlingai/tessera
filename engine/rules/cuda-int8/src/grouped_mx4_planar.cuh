@@ -323,6 +323,26 @@ static __device__ __forceinline__ void mx4_guq_bn96p64_body(
     mx4_gu96_epi64(sm.ep, acc, &sm.epi, m_mask);
 }
 
+static __device__ __forceinline__ u64 mx4_evict_last_pol() {
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+static __device__ __forceinline__ void mx4_pl_cp16_hint(void* dst, const void* src, u64 pol) {
+    u32 smem_addr = static_cast<u32>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                 :: "r"(smem_addr), "l"(src), "l"(pol)
+                 : "memory");
+}
+
+static __device__ __forceinline__ void mx4_pl_cp16_hint256(void* dst, const void* src, u64 pol) {
+    u32 smem_addr = static_cast<u32>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global.L2::256B.L2::cache_hint [%0], [%1], 16, %2;"
+                 :: "r"(smem_addr), "l"(src), "l"(pol)
+                 : "memory");
+}
+
 // 3-stage BM=128 BN=96 planar gate+up+SwiGLU with PRMT unpack.
 static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     const u8* x_q, u32 k, const Mx4GuTile& tile, Mx4PlInit& p, mx4_smem_pl<3u, 128u>& sm) {
@@ -339,13 +359,15 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
     const u8* ap[3] = {};
     u32 a_off[3] = {};
     mx4_pl_init_a<3u, 128u, 384u, 3u>(tid, k, x_q, sm.rows, sm.a_q, ap, a_off);
+    u64 w_pol = (tile.n_tok <= 128u) ? mx4_evict_pol() : mx4_norm_pol();
+    u64 a_pol = mx4_evict_last_pol();
     auto issue = [&](u32 st, u32 ks) {
         u32 qoff = ks << 6u, aoff = ks << 7u, *aq_st = &sm.a_q[st][0][0][0];
-        matmul::cp16(&sm.w_q[st][wr0][wsw], wp0 + qoff, true);
-        matmul::cp16(&sm.w_q[st][wr1][wsw], wp1 + qoff, true);
+        mx4_pl_cp16_hint256(&sm.w_q[st][wr0][wsw], wp0 + qoff, w_pol);
+        mx4_pl_cp16_hint256(&sm.w_q[st][wr1][wsw], wp1 + qoff, w_pol);
 #pragma unroll
         for (u32 j = 0u; j < 3u; j++) {
-            if (ap[j]) matmul::cp16(aq_st + a_off[j], ap[j] + aoff, true);
+            if (ap[j]) mx4_pl_cp16_hint(aq_st + a_off[j], ap[j] + aoff, a_pol);
         }
         matmul::cp_commit();
         mx4_pl_scwr(tid, ks, p.k_steps, p.sp, p.s_cur, p.s_nxt, sm.w_s[st], sm.a_s[st]);
