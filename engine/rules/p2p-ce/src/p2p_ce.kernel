@@ -88,10 +88,8 @@ TESSERA_FN float4 store_i8_group(u64 dst_buf, u32 m, u32 wid, u32 lane, float4 v
     u16 scale = prim::to_fp16(amax * (1.0f / 127.0f));
     float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     u32 packed = pack_i8x4(v, inv);
-    if (dst_buf != 0ull) {
-        if (lane == 0u) reinterpret_cast<u16*>(dst_buf + m)[wid] = scale;
-        reinterpret_cast<u32*>(dst_buf)[(wid << 5u) | lane] = packed;
-    }
+    if (lane == 0u) reinterpret_cast<u16*>(dst_buf + m)[wid] = scale;
+    reinterpret_cast<u32*>(dst_buf)[(wid << 5u) | lane] = packed;
     return unpack_i8x4(packed, prim::from_fp16(scale));
 }
 
@@ -179,13 +177,13 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
                 s2 = prim::add4(s2, a2);
                 s3 = prim::add4(s3, a3);
             }
-            prim::Fp8Blk out_blk = prim::pack_fp8_blk(s0, s1, s2, s3);
             if (write_send != 0u) {
+                prim::Fp8Blk out_blk = prim::pack_fp8_blk(s0, s1, s2, s3);
                 reinterpret_cast<uint4*>(send_buf)[b] = out_blk.q;
                 reinterpret_cast<u16*>(send_buf + m)[b] = out_blk.s;
+                if (write_dst != 0u) prim::unpack_fp8_blk(out_blk, s0, s1, s2, s3);
             }
             if (write_dst != 0u) {
-                prim::unpack_fp8_blk(out_blk, s0, s1, s2, s3);
                 store_io4(dst, dst_off + idx, s0, io_bf16);
                 store_io4(dst, dst_off + idx + 4u, s1, io_bf16);
                 store_io4(dst, dst_off + idx + 8u, s2, io_bf16);
@@ -209,12 +207,12 @@ TESSERA_FN void reduce_body(u64 src, u64 recv_base, u64 slot_bytes, u64 send_buf
                 }
             }
             if constexpr (W == Wire::I8) {
-                acc = store_i8_group(write_send ? send_buf : 0ull, m, i >> 5u, i & 31u, acc);
+                if (write_send != 0u) acc = store_i8_group(send_buf, m, i >> 5u, i & 31u, acc);
             } else if (write_send != 0u) {
                 store_wire4(W, send_buf, idx, acc);
             }
             if (write_dst != 0u) {
-                if (!io_bf16 && (W == Wire::Bf16 || W == Wire::F16)) {
+                if (write_send != 0u && (W == Wire::F16 || (W == Wire::Bf16 && !io_bf16))) {
                     auto round = [](float x) {
                         return W == Wire::Bf16 ? prim::round_bf16(x) : prim::round_fp16(x);
                     };

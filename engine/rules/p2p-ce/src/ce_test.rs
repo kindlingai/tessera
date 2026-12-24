@@ -69,11 +69,10 @@ fn lossy_rank_parity() {
     let seq = alloc(8);
     seq.write_bytes(&1u64.to_ne_bytes()).unwrap();
     let fault = alloc(4);
+    let input = |r: usize, i: usize| (i + 1 + r * 41) as f32 / 37.0;
     let src = [0, 1].map(|r| {
         let buf = alloc(1024);
-        let data: Vec<_> = (1..=256)
-            .flat_map(|i| ((i + r * 41) as f32 / 37.0).to_ne_bytes())
-            .collect();
+        let data: Vec<_> = (0..256).flat_map(|i| input(r, i).to_ne_bytes()).collect();
         buf.write_bytes(&data).unwrap();
         buf
     });
@@ -109,16 +108,29 @@ fn lossy_rank_parity() {
             .unwrap()
             .unwrap()
         });
-        for gather in [false, true] {
+        let mut decoded = [0; 1024];
+        for (gather, scatter) in [(false, false), (true, false), (false, true)] {
             let dst = [alloc(1024), alloc(1024)];
             ctx.finish().unwrap();
             for r in 0..2 {
                 ctx.set_lane(1 + r as u8);
                 let (from, to, f) = (src[r].device_ptr(), dst[r].device_ptr(), fault.device_ptr());
-                let hit = if gather {
-                    ce[r].try_gather_rows(
+                let hit = if scatter {
+                    ce[r].try_reduce_scatter(
                         ctx,
                         from,
+                        to,
+                        (128 * r, 128, 256),
+                        DType::Fp8,
+                        false,
+                        f,
+                        timeout,
+                    )
+                } else if gather {
+                    // Gather the slices each rank sends during reduce-scatter.
+                    ce[r].try_gather_rows(
+                        ctx,
+                        from + (1 - r as u64) * 512,
                         to,
                         (128 * r, 128, 256),
                         DType::Fp8,
@@ -143,7 +155,21 @@ fn lossy_rank_parity() {
                 bytes
             });
             assert_ne!(a, [0; 1024]);
-            assert_eq!(a, b, "gather={gather}, prefer_i8={prefer_i8}");
+            if scatter {
+                for (r, out) in [a, b].iter().enumerate() {
+                    for i in 0..128 {
+                        let j = (1 - r) * 512 + i * 4;
+                        let peer = f32::from_ne_bytes(decoded[j..j + 4].try_into().unwrap());
+                        let sum = input(r, r * 128 + i) + peer;
+                        assert_eq!(out[i * 4..i * 4 + 4], sum.to_ne_bytes());
+                    }
+                }
+            } else {
+                assert_eq!(a, b, "gather={gather}, prefer_i8={prefer_i8}");
+                if gather {
+                    decoded = a;
+                }
+            }
         }
     }
 }

@@ -670,8 +670,8 @@ where
             self.launch_pack(ctx, codec, from, off as u32, m as u32, bf16)?;
             let my_dst = (self.cfg.rank as usize * slice + off) * elem_bytes;
             let my_src = off * elem_bytes;
-            if matches!(codec, WireCodec::Fp8 | WireCodec::I8)
-                || (!bf16 && matches!(codec, WireCodec::Bf16 | WireCodec::F16))
+            if matches!(codec, WireCodec::Fp8 | WireCodec::I8 | WireCodec::F16)
+                || (!bf16 && codec == WireCodec::Bf16)
             {
                 self.unpack_peer(
                     ctx,
