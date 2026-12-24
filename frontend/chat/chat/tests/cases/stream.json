@@ -407,6 +407,528 @@
     },
     {
       "kind": "parse",
+      "name": "stream_atomic_lookahead_split_close",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>(?>[a-z]+))(?=\\{\\}END!)",
+              "close_pattern": "END",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}END",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "!",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_atomic_lookahead_unquoted",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>(?>[a-z]+))(?=\\{\\}ENDSTOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDSTOPX",
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOP",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_bare_end_before_angle_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<END>(?P<tag>[^<]+)>",
+              "close_pattern": "END|(?=FIN)|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<END",
+        ">ok>hiENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "hi"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_bare_end_before_prefix_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "END<(?P<tag>[^<]+)>",
+              "close_pattern": "END|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END",
+        "<ok>hiENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "hi"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_bare_end_before_short_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "t|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t",
+        ">ok>hitSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "hi"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_bare_end_holds_tool_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<c>(?P<t>[^<]+)>",
+              "close_pattern": "<tool>X|$",
+              "content": "text"
+            },
+            "tool_calls": {
+              "open": "<tool>",
+              "close": "</tool>",
+              "content": "json"
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<tool>",
+        "X{\"name\":\"go\",\"arguments\":{}}</tool>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "{\"name\":\"go\",\"arguments\":{}}</tool>"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_brace_closer_prefix",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "\\[CALL\\](?P<name>[^\\[]+)\\[ARGS\\]",
+              "close_pattern": "(?=\\{END\\}|$)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[CALL]a[ARGS]{",
+        "END}[CALL]b[ARGS]{",
+        "\"k\":",
+        "1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[CALL]a[ARGS]{END}",
+        "started_at": 2,
+        "early_args": {
+          "by_chunk": 2,
+          "min": 1
+        },
+        "events": [
+          [
+            "content",
+            "[CALL]a[ARGS]"
+          ],
+          [
+            "content",
+            "{END}"
+          ],
+          [
+            "tool_call_start",
+            "b"
+          ],
+          [
+            "tool_call_args",
+            "{\"k\":"
+          ],
+          [
+            "tool_call_args",
+            "1}"
+          ],
+          [
+            "tool_call_end",
+            ""
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {
+              "k": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_consuming_after_lookahead_bare",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "END|(?=FIN)|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "END|(?=F[I]N)|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?s)END|(?=FIN)|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      ],
+      "chunks": [
+        "FIN",
+        "xENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "FINx"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_consuming_after_lookahead_block",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "END|(?=FIN)|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "END|(?=F[I]N)|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?s)END|(?=FIN)|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      ],
+      "chunks": [
+        "<t>ok>helloFIN",
+        "xENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "helloFINx"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_content_consume_eof_bad_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "END|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>badENDxENDySTOP",
+        "<t>ok>hiEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>badENDxy"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_content_peek_eof_bad_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>badENDSTOP",
+        "<t>ok>hiEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>badEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_content_peek_eof_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>SEND",
+        ">helloEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "helloEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_deepseek_partial_opener",
+      "parser": {
+        "format": "deepseek"
+      },
+      "chunks": [
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>go",
+        "\n{\"q\":",
+        "1}",
+        "<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "started_at": 1,
+        "early_args": {
+          "by_chunk": 2,
+          "min": 2
+        },
+        "events": [
+          [
+            "tool_call_start",
+            "go"
+          ],
+          [
+            "tool_call_args",
+            "{\"q\":"
+          ],
+          [
+            "tool_call_args",
+            "1}"
+          ],
+          [
+            "tool_call_end",
+            ""
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "q": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_deepseek_partial_opener_stop",
+      "parser": {
+        "format_patch": {
+          "format": "deepseek",
+          "set": {
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      },
+      "chunks": [
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>gSTOP",
+        "o\n{\"x\":1}<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "gSTOPo",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "stream_gemma4_split_tokens",
       "parser": {
         "ref": "gemma4_custom"
@@ -503,6 +1025,149 @@
     },
     {
       "kind": "parse",
+      "name": "stream_greedy_tool_opener_end_before_gt",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[^<]+)>",
+              "close_pattern": "END|$",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go>{\"x\":1}END",
+        "\">\"}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go>{\"x\":1}END\">\"}"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_greedy_tool_opener_eof_close",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[^<]+)>",
+              "close_pattern": "END|$",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>[^<]+)>",
+                "close_pattern": "(?=END|$)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>[^<]+)>",
+                "close_pattern": "(?=\\[TOOL_CALLS\\]|</s>|$)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go>{\"",
+        "x\":\">\"}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go>{\"x\":\">\"}"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_greedy_tool_opener_eof_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[^<]+)>",
+              "close_pattern": "END|$",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go>{\"",
+        "x\":\">\"}ENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go>{\"x\":\">\"}END"
+      }
+    },
+    {
+      "kind": "parse",
       "name": "stream_long_decimal_and_leading_zero",
       "parser": {
         "ref": "think_regex"
@@ -519,6 +1184,2533 @@
               "x": 1e-66,
               "id": "007"
             }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_group_closer_unsettled_name",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+              "close_pattern": "(?=(?:END|FIN))",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>renew{}",
+        " ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDzzz",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_literal_name_minimal_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{\\}END!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDX",
+            "ND"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}END",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "E",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_literal_name_stop_overlap",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{\\}ENDSTOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDSTOPX",
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOP",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_masked_closer_after_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{x:\"END\"\\}STOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{x:\"END\"}",
+        "STOP!END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{x:\"END\"}",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_masked_closer_alt",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{x:\"END\"\\}STOP!)",
+              "close_pattern": "(?=END)|X",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{x:\"END\"}",
+        "STOP!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{x:\"END\"}",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_masked_closer_delim",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{\"x\":<<END>>\\}STOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{\"x\":<<END>>}",
+        "STOP!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{\"x\":<<END>>}",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_masked_closer_live_before_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{x:\"END\"\\})",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{x:\"END\"}",
+        "STOP!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": "END"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_masked_closer_quoted",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{x:\"END\"\\}STOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{x:\"END\"}",
+        "STOP!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{x:\"END\"}",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_masked_closer_with_actual",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]+)(?=\\{x:\"END\"\\}ENDSTOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDSTOPX",
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{x:\"END\"}ENDSTOP",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": "END"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_ordinary_name_alt_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]+)(?=\\{\\}END!)",
+              "close_pattern": "(?=END)|X",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDX",
+            "ND"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}END",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "E",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_ordinary_name_minimal_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]+)(?=\\{\\}END!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDX",
+            "ND"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}END",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "E",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_ordinary_name_stop_overlap",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]+)(?=\\{\\}ENDSTOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDSTOPX",
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOP",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookahead_ordinary_name_string_delims",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]+)(?=\\{\\}END!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDX",
+            "ND"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}END",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "E",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookbehind_delim_match",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?:<h>)?<t>(?:(?=.*\\n)re|)(?P<name>new|renew)",
+              "close_pattern": "(?<=w\\{\\})\\n|$",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "(?:<h>)?<t>(?:(?=.*\\n)re|)(?P<name>new|renew)",
+                "close_pattern": "(?<=w\\{\\})\\n|$",
+                "content": "json",
+                "transform": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "x<t>",
+        "renew{}",
+        "\n"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "x",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookbehind_delim_neg",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?:<h>)?<t>(?P<name>renew)(?!.*\\n)",
+              "close_pattern": "(?<=w\\{\\})\\n|$",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "(?:<h>)?<t>(?P<name>renew)(?!.*\\n)",
+                "close_pattern": "(?<=w\\{\\})\\n|$",
+                "content": "json",
+                "transform": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "x<t>",
+        "renew{}",
+        "\n"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "x",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_lookbehind_delim_pos_reject",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?:<h>)?<t>(?P<name>renew)(?=.*\\n)",
+              "close_pattern": "(?<=w\\{\\})\\n|$",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "(?:<h>)?<t>(?P<name>renew)(?=.*\\n)",
+                "close_pattern": "(?<=w\\{\\})\\n|$",
+                "content": "json",
+                "transform": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "x<t>",
+        "renew{}",
+        "\n"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "x<t>renew{}\n"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_malformed_opener_consume_eof",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "END|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>badEND<t>ok>h",
+        "i>okSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>badENDok"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_malformed_opener_lookahead_eof",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "END|(?=FIN)|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>badEND<t>ok>h",
+        "i>okSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>badENDok"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_malformed_opener_stop_cuts_second",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "END|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>badEND<t>ok>h",
+        "STOP>x"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>badENDh"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_bogus_plain",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]",
+        "not_a_call"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]not_a_call"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_bogus_recovery",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]not_a_call[TOOL_",
+        "CALLS]a[ARGS]{\"x\":1}</",
+        "s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]not_a_call",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]not_a_call"
+          ],
+          [
+            "tool_call_start",
+            "a"
+          ],
+          [
+            "tool_call_args",
+            "{\"x\":1}"
+          ],
+          [
+            "tool_call_end",
+            ""
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_brace_junk_recovery",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{oo",
+        "ps}[TOOL_CALLS]b[ARGS]{}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{oops}",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_closer_in_name_consuming",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "END|$"
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]SEND",
+        "[ARGS]{\"x\":1}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "SEND",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_closer_in_name_lookahead",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "(?=END|$)"
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]SEND",
+        "[ARGS]{\"x\":1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "SEND",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_custom_stop_in_name",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]gSTOP",
+        "o[ARGS]{\"x\":1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "gSTOPo",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_empty_body_recovery",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS][TOOL_",
+        "CALLS]b[ARGS]{}</",
+        "s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_empty_obj_junk_recovery",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{} ",
+        "junk[TOOL_CALLS]b[ARGS]{\"x\":1}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{} junk",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_end_stop_in_name",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "END|$",
+            "stop": [
+              "END"
+            ]
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]SEND",
+        "[ARGS]{\"x\":1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "SEND",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_eof_no_close",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[THINK]plan[/THINK]",
+        "[TOOL_CALLS]a[ARGS]",
+        "{\"x\":1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "plan",
+        "events": [
+          [
+            "reasoning",
+            "plan"
+          ],
+          [
+            "tool_call_start",
+            "a"
+          ],
+          [
+            "tool_call_args",
+            "{\"x\":1}"
+          ],
+          [
+            "tool_call_end",
+            ""
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_free_body_recovery",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]fr",
+        "ee[TOOL_CALLS]b[ARGS]{}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]free",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_json",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]search_records[ARGS]",
+        "{\"query\":\"hello",
+        " world\",\"limit\":5}",
+        "</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "started_at": 1,
+        "early_args": {
+          "by_chunk": 2,
+          "min": 2
+        },
+        "events": [
+          [
+            "tool_call_start",
+            "search_records"
+          ],
+          [
+            "tool_call_args",
+            "{\"query\":\"hello"
+          ],
+          [
+            "tool_call_args",
+            " world\",\"limit\":5}"
+          ],
+          [
+            "tool_call_end",
+            ""
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "search_records",
+            "arguments": {
+              "query": "hello world",
+              "limit": 5
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_lone_brace_eof",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]",
+        "{"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_not_call_body_recovery",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]not_",
+        "a_call[TOOL_CALLS]b[ARGS]{}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]not_a_call",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_null_body_parity",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]nu",
+        "ll[TOOL_CALLS]b[ARGS]{}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "events": [
+          [
+            "tool_call",
+            "a"
+          ],
+          [
+            "tool_call",
+            "b"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          },
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_parallel",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":1}[TOOL_",
+        "CALLS]b[ARGS]{\"y\":2}</",
+        "s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "started_at": 0,
+        "early_args": {
+          "by_chunk": 1,
+          "min": 2
+        },
+        "events": [
+          [
+            "tool_call_start",
+            "a"
+          ],
+          [
+            "tool_call_args",
+            "{\"x\":1}"
+          ],
+          [
+            "tool_call_end",
+            ""
+          ],
+          [
+            "tool_call_start",
+            "b"
+          ],
+          [
+            "tool_call_args",
+            "{\"y\":2}"
+          ],
+          [
+            "tool_call_end",
+            ""
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": 1
+            }
+          },
+          {
+            "name": "b",
+            "arguments": {
+              "y": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_bare_key_delim_next_call",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~",
+                  "~"
+                ]
+              ],
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{a~b:1}",
+        "[TOOL_CALLS]b[ARGS]{}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "a~b": 1
+            }
+          },
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_bare_key_delim_stop",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~",
+                  "~"
+                ]
+              ],
+              "unquoted_keys": true
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{a~b",
+        "STOP}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{a~b",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]a[ARGS]{a~b"
+          ]
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_bare_key_delim_val_closer",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~",
+                  "~"
+                ]
+              ],
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{a~b:~[TOOL_CALLS]~}",
+        "[TOOL_CALLS]b[ARGS]{}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "a~b": "[TOOL_CALLS]"
+            }
+          },
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_bare_key_multi_delim",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~",
+                  "~"
+                ],
+                [
+                  "<<",
+                  ">>"
+                ],
+                [
+                  "'",
+                  "'"
+                ]
+              ],
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{a<<b:1,c'd:2}",
+        "[TOOL_CALLS]b[ARGS]{}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "a<<b": 1,
+              "c'd": 2
+            }
+          },
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_bare_key_quote_next_call",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~",
+                  "~"
+                ]
+              ],
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{a\"b:1}",
+        "[TOOL_CALLS]b[ARGS]{}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "a\"b": 1
+            }
+          },
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_bare_key_quote_stop",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "unquoted_keys": true
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{a\"b",
+        "STOP}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{a\"b",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]a[ARGS]{a\"b"
+          ]
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_delim_closer_prefix",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "(?=~END|$)",
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~",
+                  "~"
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":~a",
+        "~}~END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "~END",
+        "events": [
+          [
+            "tool_call",
+            "a"
+          ],
+          [
+            "content",
+            "~END"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": "a"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_delim_junk_recovery",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~",
+                  "~"
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{} ",
+        "junk[TOOL_CALLS]b[ARGS]{~k~:1}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{} junk",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]a[ARGS]{} junk"
+          ],
+          [
+            "tool_call",
+            "b"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {
+              "k": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_empty_delim",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "",
+                  ""
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":",
+        "1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "[TOOL_CALLS]a[ARGS]{\"x\":1}",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]a[ARGS]{\"x\":1}"
+          ]
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_malformed_recovery",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{oops}",
+        "[TOOL_CALLS]b[ARGS]{\"x\":1}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{oops}",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]a[ARGS]{oops}"
+          ],
+          [
+            "tool_call",
+            "b"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_nbsp_buffered",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{ ",
+        "\"x\":1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "events": [
+          [
+            "tool_call",
+            "a"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_null_closer",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "(?=ll|$)",
+            "fields.tool_calls.content_args": {
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{x:nu",
+        "ll}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{x:null}",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]a[ARGS]{x:nu"
+          ],
+          [
+            "content",
+            "ll}"
+          ]
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_overlap_delim",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~~",
+                  "~~"
+                ],
+                [
+                  "~",
+                  "~"
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":~~a~",
+        "b~~}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "events": [
+          [
+            "tool_call",
+            "a"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": "a~b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_overlap_delim_end",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "(?=END|$)",
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~~END~~",
+                  "~~END~~"
+                ],
+                [
+                  "~",
+                  "~"
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":~~END",
+        "~~hi~~END~~}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": "hi"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_overlap_delim_quote",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "(?=END|$)",
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~\"\"END~",
+                  "!!"
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":~\"\"END",
+        "~hi!!}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": "hi"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_overlap_delim_tool_calls",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "string_delims": [
+                [
+                  "~~[TOOL_CALLS]~~",
+                  "~~[TOOL_CALLS]~~"
+                ],
+                [
+                  "~",
+                  "~"
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":~~[TOOL_CALLS]",
+        "~~hi~~[TOOL_CALLS]~~}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": "hi"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_relaxed_prim_closer",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.close_pattern": "(?=END|$)",
+            "fields.tool_calls.content_args": {
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{x:1",
+        "END}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{x:1END}",
+        "events": [
+          [
+            "content",
+            "[TOOL_CALLS]a[ARGS]{x:1"
+          ],
+          [
+            "content",
+            "END}"
+          ]
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_space_body_recovery",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS] ",
+        "[TOOL_CALLS]b[ARGS]{}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS] ",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_stop_in_name",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]g</s>",
+        "o[ARGS]{\"x\":1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "g</s>o",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_stop_non_object",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "stop": [
+              "STOP"
+            ],
+            "fields.tool_calls.close_pattern": "(?=\\[TOOL_CALLS\\]|$)"
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]free",
+        "STOPtrailing"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]free"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_unicode_ws_eof",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":1}",
+        " "
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_unicode_ws_parallel",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"s\":\"a  ",
+        " b\"} [TOOL_CALLS]b[ARGS]{} </s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "s": "a   b"
+            }
+          },
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mistral5_unicode_ws_stop",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"x\":1} </",
+        "s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mixed_zero_width_content_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "(?=END)|<c>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "[<]c>",
+                "close_pattern": "(?=END|$)",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      ],
+      "chunks": [
+        "END<",
+        "c>hiEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDhiEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mixed_zero_width_thinking_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "thinking": {
+              "open_pattern": "(?=END)|<c>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<",
+        "c>hiEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "hi",
+        "content": "ENDEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mixed_zero_width_tool_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?=END)|<c>",
+              "close_pattern": "(?=END|$)",
+              "content": "json"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<",
+        "c>{\"name\":\"go\",\"arguments\":{}}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDEND",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_mixed_zero_width_utf8_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "(?=α)|<c>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "α<",
+        "c>hiEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "αhiEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_overlap_opener_content",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "(?=END)|<c><d>X|<d>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<c><d>",
+        "XhiEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDhiEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_overlap_opener_longer_alt",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "(?=END)|<c>hi|<c>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<c>h",
+        "iEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_overlap_opener_peek_wins",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "(?=<c>hi)|<c>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<c>h",
+        "iEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "END<c>hiEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_overlap_opener_thinking",
+      "parser": {
+        "inline": {
+          "fields": {
+            "thinking": {
+              "open_pattern": "(?=END)|<c><d>X|<d>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<c><d>",
+        "XhiEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "hi",
+        "content": "ENDEND"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_overlap_opener_tool_call",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?=END)|<c><d>X|<d>",
+              "close_pattern": "(?=END|$)",
+              "content": "json"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<c><d>",
+        "X{\"name\":\"go\",\"arguments\":{}}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDEND",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_overlap_opener_tool_none",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?=END)|<c><d>\\{|<d>",
+              "close_pattern": "(?=END|$)",
+              "content": "json"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "END<c><d>",
+        "{\"name\":\"go\",\"arguments\":{}}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "END<c><d>{\"name\":\"go\",\"arguments\":{}}END"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_positive_class_tool_opener",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.open_pattern": "\\[TOOL_CALLS\\](?P<name>[a-z]+)\\[ARGS\\]"
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "format_patch": {
+            "format": "mistral5",
+            "set": {
+              "fields.tool_calls.open_pattern": "\\[TOOL_CALLS\\](?P<name>\\w+)\\[ARGS\\]"
+            }
+          }
+        },
+        {
+          "format_patch": {
+            "format": "mistral5",
+            "set": {
+              "fields.tool_calls.open_pattern": "\\[TOOL_CALLS\\](?P<name>go)\\[ARGS\\]"
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "[TOOL_CALLS]go[ARGS]{\"x\":",
+        "1}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_possessive_lookahead_minimal_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]++)(?=\\{\\}END!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDX",
+            "ND"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}END",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "E",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_possessive_lookahead_split_close",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]++)(?=\\{\\}END!)",
+              "close_pattern": "END",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}END",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "!",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_possessive_lookahead_string_delims",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]++)(?=\\{\\}ENDSTOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDSTOPX",
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOP",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_possessive_lookahead_unquoted",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>[a-z]++)(?=\\{\\}ENDSTOP!)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDSTOPX",
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOP",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "END",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
           }
         ]
       }
@@ -549,6 +3741,116 @@
             "arguments": {
               "body": "line one\nline two",
               "count": 4
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_qwen3_eof_close_in_id",
+      "parser": {
+        "format_patch": {
+          "format": "qwen3",
+          "set": {
+            "fields.tool_calls.close": null,
+            "fields.tool_calls.close_pattern": "END|$"
+          }
+        }
+      },
+      "chunks": [
+        "<tool_call>\n{\"id\":\"aEND",
+        "b\",\"name\":\"go\",\"arguments\":{}}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<tool_call>\n{\"id\":\"aENDb\",\"name\":\"go\",\"arguments\":{}}END"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_qwen3_eof_close_in_name",
+      "parser": {
+        "format_patch": {
+          "format": "qwen3",
+          "set": {
+            "fields.tool_calls.close": null,
+            "fields.tool_calls.close_pattern": "END|$"
+          }
+        }
+      },
+      "chunks": [
+        "<tool_call>\n{\"name\":\"goEND",
+        "foo\",\"arguments\":{\"x\":1}}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<tool_call>\n{\"name\":\"goENDfoo\",\"arguments\":{\"x\":1}}END"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_qwen3_eof_trailing_id",
+      "parser": {
+        "format_patch": {
+          "format": "qwen3",
+          "set": {
+            "fields.tool_calls.close": null,
+            "fields.tool_calls.close_pattern": "</tool_call>|$"
+          }
+        }
+      },
+      "chunks": [
+        "<tool_call>\n{\"name\":\"go\",\"arguments\":{\"x\":1}",
+        ",\"id\":\"abc\"}</tool_call>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "events": [
+          [
+            "tool_call",
+            "go"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_qwen3_eof_trailing_type",
+      "parser": {
+        "format_patch": {
+          "format": "qwen3",
+          "set": {
+            "fields.tool_calls.close": null,
+            "fields.tool_calls.close_pattern": "</tool_call>|$"
+          }
+        }
+      },
+      "chunks": [
+        "<tool_call>\n{\"name\":\"go\",\"arguments\":{\"x\":1}",
+        ",\"type\":\"custom\"}</tool_call>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "events": [
+          [
+            "tool_call",
+            "go"
+          ]
+        ],
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "x": 1
             }
           }
         ]
@@ -602,6 +3904,1279 @@
     },
     {
       "kind": "parse",
+      "name": "stream_qwen3_peek_eof_close_in_name",
+      "parser": {
+        "format_patch": {
+          "format": "qwen3",
+          "set": {
+            "fields.tool_calls.close": null,
+            "fields.tool_calls.close_pattern": "(?=END|$)"
+          }
+        }
+      },
+      "chunks": [
+        "<tool_call>\n{\"name\":\"goEND",
+        "foo\",\"arguments\":{\"x\":1}}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<tool_call>\n{\"name\":\"goENDfoo\",\"arguments\":{\"x\":1}}END"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r24_brace_comment_close_relaxed",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!X{1(?#}),2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{\"a\":\"ENDfo",
+        "o\"}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r24_brace_comment_close_renew",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+              "close_pattern": "END(?!X{1(?#}),2})",
+              "content": "json",
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>renew{}",
+        " ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r24_decimal_u_repeat",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}",
+        "ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r24_nested_peek_extended",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+              "close_pattern": "(?=END|(?=(?:FIN)))",
+              "content": "json",
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}",
+        "ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDzzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r50_relaxed_delim_lookahead_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{\"a\":<<ENDfo",
+        "o>>}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r50_relaxed_delim_peek_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "(?=END|(?=(?:FINISH)))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "(?=END|(?=(?:FIN|STOP)))",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{\"a\":<<END",
+        ">>}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDzzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "END"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r50_relaxed_quoted_lookahead_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!\\U{43}{1(?#c),2})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!\\U{43})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{\"a\":\"ENDfo",
+        "o\"}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r50_relaxed_quoted_peek_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "(?=END|(?=(?:FIN|STOP)))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "(?=END|(?=(?:FINISH)))",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{\"a\":\"END",
+        "\"}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ENDzzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "END"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r51_relaxed_delim_stop_mask",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{1(?#c),2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDzzz"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{\"a\":<<ENDfoo",
+        ">>}ENDzzz<t>go{}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r51_relaxed_quoted_nonoverlap_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{1(?#c),2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{\"a\":\"ENDfoo",
+        "\"}STOPmore"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r51_relaxed_quoted_stop_mask",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{1(?#c),2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDzzz"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{\"a\":\"ENDfoo",
+        "\"}ENDzzz<t>go{}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r51_relaxed_stop_after_real_close",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{\"a\":\"ENDfoo",
+        "\"}ENDzzzSTOPmore"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r51_relaxed_unquoted_keys_stop_mask",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDzzz"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{a:\"ENDfoo",
+        "\"}ENDzzz<t>go{}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r52_relaxed_bare_key_closer_nonoverlap_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{aENDb:\"x",
+        "\"}STOPmore"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "aENDb": "x"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r52_relaxed_bare_key_closer_stop_mask",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ENDzzz"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{aENDb:\"ENDfoo",
+        "\"}ENDzzz<t>go{}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "aENDb": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r53_mistral5_unquoted_truncated_quoted_key_recovery",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"oops",
+        "[TOOL_CALLS]b[ARGS]{}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{\"oops",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r53_mistral5_unquoted_truncated_quoted_key_stop_recovery",
+      "parser": {
+        "format_patch": {
+          "format": "mistral5",
+          "set": {
+            "fields.tool_calls.content_args": {
+              "unquoted_keys": true
+            }
+          }
+        }
+      },
+      "chunks": [
+        "[TOOL_CALLS]a[ARGS]{\"oops",
+        "[TOOL_CALLS]b[ARGS]{\"x\":1}</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]a[ARGS]{\"oops",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r53_relaxed_bare_key_truncated_recovery",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a|b)",
+              "close_pattern": "END|$",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>a{oopsEND",
+        "<t>b{}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{oopsEND",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r53_relaxed_bare_key_truncated_stop_recovery",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a|b)",
+              "close_pattern": "END|$",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{oopsEND",
+        "<t>b{\"x\":1}ENDSTOPdiscard<t>b{}END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{oopsEND",
+        "tool_calls": [
+          {
+            "name": "b",
+            "arguments": {
+              "x": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r54_relaxed_bare_key_overlap_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END|$",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "NDzzz"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{aENNDENDzzz",
+        "more<t>go{}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{aENNDE",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r55_lookahead_overlap_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "(?=ENDY)|$",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ND"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>go{",
+        "}ENDYmore"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "E",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r56_buffer_trailing_stop_prefix",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a(?=.*\\}$)|b)",
+              "close_pattern": "END\\b",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "ND"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{k:\"END<t>b{}END\",xEND}N",
+        "D"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{k:\"E",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r56_eof_complete_quoted_marker",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a|b)(?=\\{.*\\}$)",
+              "close_pattern": "(?=END)",
+              "content": "json",
+              "content_args": {
+                "unquoted_keys": true
+              },
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{k:\"END<t>b{}END\"}",
+        "STOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {
+              "k": "END<t>b{}END"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r58_unstable_opener_post_stop_defer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=.*OK$)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOPOK",
+        "x"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>a{}END",
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r59_fixed_prefix_lookahead_live",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?=\\{\\}ENDSTOP|!)",
+              "close_pattern": "END(?!\\U{43})",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOP",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "started_at": 0,
+        "tool_calls": [
+          {
+            "name": "a",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r59_glm54_lookahead_live",
+      "parser": {
+        "ref": "glm54_custom"
+      },
+      "chunks": [
+        "<tool_call>go<arg_key>k</arg_key><arg_value>v</arg_value>",
+        "</tool_call>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "started_at": 0,
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "k": "v"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r59_moving_lookahead_dotstar_u43",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a).*(?=\\{\\}ENDSTOPOK|!)",
+              "close_pattern": "END(?!\\U{43})",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOPOK",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "<t>a{}END",
+        "events": [
+          [
+            "content",
+            "<t>a{}END"
+          ]
+        ],
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r59_moving_lookahead_dotstar_u43_2",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a).*(?=\\{\\}ENDSTOPOK|!)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOPOK",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "<t>a{}END",
+        "events": [
+          [
+            "content",
+            "<t>a{}END"
+          ]
+        ],
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r59_moving_lookahead_optional_prefix",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a)(?:\\{\\}ENDSTOPOK)?(?=\\{\\}ENDSTOPOK|!)",
+              "close_pattern": "END(?!\\U{43}{2})",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOPOK",
+        "!"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "<t>a{}END",
+        "events": [
+          [
+            "content",
+            "<t>a{}END"
+          ]
+        ],
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_r59_moving_lookahead_single_lit",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>a).*(?=\\{\\}ENDSTOP)",
+              "close_pattern": "END(?!\\U{43})",
+              "content": "json",
+              "content_args": {},
+              "transform": {
+                "name": "{name}",
+                "arguments": "{content}"
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "chunks": [
+        "<t>a{}ENDSTOP",
+        "{}ENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "before_finish_empty": true,
+        "content": "<t>a{}END",
+        "events": [
+          [
+            "content",
+            "<t>a{}END"
+          ]
+        ],
+        "tool_calls": []
+      }
+    },
+    {
+      "kind": "parse",
       "name": "stream_regex_end_turn_close",
       "parser": {
         "ref": "end_regex"
@@ -639,6 +5214,230 @@
     },
     {
       "kind": "parse",
+      "name": "stream_same_offset_peek_consuming_bare",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "(?=END)|END|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?=E[N]D)|END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?s)(?=END)|END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?=END)|(?s)END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "((?=END)|END)|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?=END)|(?i)end|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?x)(?=END)|END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      ],
+      "chunks": [
+        "FIN",
+        "xENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "FINx"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_same_offset_peek_consuming_block",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "(?=END)|END|$",
+              "content": "text"
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?=E[N]D)|END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?s)(?=END)|END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?=END)|(?s)END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "((?=END)|END)|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?=END)|(?i)end|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "content": {
+                "open_pattern": "<t>(?P<tag>[^<]+)>",
+                "close_pattern": "(?x)(?=END)|END|$",
+                "content": "text"
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      ],
+      "chunks": [
+        "<t>ok>hi",
+        "ENDSTOP"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "hi"
+      }
+    },
+    {
+      "kind": "parse",
       "name": "stream_split_closers_by_char",
       "parser": {
         "ref": "split_closers"
@@ -662,6 +5461,1971 @@
             "arguments": {
               "x": 1
             }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_thinking_closer_in_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "thinking": {
+              "open_pattern": "<t>(?P<tag>[^<]+)>",
+              "close_pattern": "(?=END|$)",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>SEND",
+        ">helloEND"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "reasoning": "hello",
+        "content": "END"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_unframed_close_before_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "close_pattern": "END|$",
+              "content": "text"
+            },
+            "tool_calls": {
+              "open": "<END>",
+              "close": "</END>",
+              "content": "json"
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<END",
+        ">{\"name\":\"go\",\"arguments\":{}}</END>END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_bare_la_leak_fwd_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!(?x)ZZ)(?!(?<=D( ?=XYZ)))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}ENDXY",
+        "ZENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXYZENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_bare_lb_leak_fwd_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?<=(?x)D)(?!(?<=D( ?=XYZ)))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}ENDX",
+        "YZENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXYZENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_bare_neg_la_comment_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!(?x)X # )\nYYYYYY)",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}ENDXY",
+        "YYYYYENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXYYYYYYENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_brace_comment_content",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "close_pattern": "END(?!(?x:XY{ # previous {1,1}\n6}))",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "chunks": [
+        "abcENDXYYY",
+        "YYYENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "abcENDXYYYYYY"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_brace_comment_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!(?x:XY{ # previous {1,1}\n6}))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}ENDXYYY",
+        "YYYENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXYYYYYYENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_brace_double_closer",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!(?x:XY{ 2 }{1}))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!XY{2}+{1})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!XY{2}?+{1})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!XY{2}{1})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{}ENDXYY",
+        "{1}ENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXYY{1}ENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_brace_double_closer_opt",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!XY?+{1})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!XY?{1})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{}ENDXY",
+        "{1}ENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXY{1}ENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_brace_double_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?ix)<t>(?P<name>go)(?!\\{\\}{ 1 }{1})",
+              "close_pattern": "\\{1\\}|$",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "(?ix)<t>(?P<name>go)(?!\\{\\}{ 1 }\\{1\\})",
+                "close_pattern": "\\{1\\}|$",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{}",
+        "{1}"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_brace_inline_comment_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!(?x:XY{(?#previous {1,1})6}))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}ENDXYYY",
+        "YYYENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXYYYYYYENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_brace_malformed_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!(?x:XY{abc,1}))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}ENDXY",
+        "{abc,1}ENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXY{abc,1}ENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_fwd_assert_content",
+      "parser": {
+        "inline": {
+          "fields": {
+            "content": {
+              "close_pattern": "END(?!(?x:(?<=D( ?=XYZ))))",
+              "content": "text"
+            }
+          }
+        }
+      },
+      "chunks": [
+        "abcENDX",
+        "YZENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "abcENDXYZ"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_fwd_assert_opener",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "(?ix)<t>(?P<name>go)(?!\\{\\}(?<=\\}( ?=END)))",
+              "close_pattern": "E|$",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}",
+        "END"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "ND",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_fwd_assert_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!(?x:(?<=D( ?=XYZ))))",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}ENDX",
+        "YZENDz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{}ENDXYZENDz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_delim_string",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!X{2}+)",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!X{(?#a)2})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!X{2}?+)",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!X??+Z)",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{\"a\":<<ENDq>",
+        ">}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDq"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_delim_string_u_nested",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!\\U{1F601})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "EN[[:upper:]+]",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{\"a\":<<ENDfo",
+        "o>>}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_empty_body",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "next(?!X{2}?+)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "next{(?#a)1}(?!X)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "nexD{,0}",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "next(?!\\U{1F601})",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go",
+        "nextzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>gonextzzz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_empty_body_nested_class",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "nex[[:upper:]+]",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go",
+        "nexTzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>gonexTzzz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_incomplete_body",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!X{2}?+)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>gofree",
+        "ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>gofreeENDzzz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_incomplete_string",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!X{2}?+)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END{(?#a)1}(?!X)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!\\U{1F601})",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "EN[[:upper:]+]",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{\"a\":\"ENDfo",
+        "o\"}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{\"a\":\"ENDfoo\"}ENDzzz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_quoted_string",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)",
+              "close_pattern": "END(?!X{2}+)",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!X{(?#a)2})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!X{2}?+)",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!X??+Z)",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "END(?!\\U{1F601})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)",
+                "close_pattern": "EN[[:upper:]+]",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{\"a\":\"ENDfo",
+        "o\"}ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {
+              "a": "ENDfoo"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_relaxed_opener_la",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+              "close_pattern": "END(?!X{2})",
+              "content": "json",
+              "content_args": {
+                "string_delims": [
+                  [
+                    "<<",
+                    ">>"
+                  ]
+                ]
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+                "close_pattern": "END(?!X{2})",
+                "content": "json",
+                "content_args": {
+                  "unquoted_keys": true
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+                "close_pattern": "END(?!X{1(?#c),2})",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+                "close_pattern": "END(?!X{1(?#c),2})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+                "close_pattern": "END(?!X{1(?#c),2})",
+                "content": "json",
+                "content_args": {
+                  "unquoted_keys": true
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+                "close_pattern": "END(?!X{(?#c)1,2})",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+                "close_pattern": "END(?!X{(?#c)1,2})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?P<name>go)(?=\\{\\}END)",
+                "close_pattern": "END(?!X{(?#c)1,2})",
+                "content": "json",
+                "content_args": {
+                  "unquoted_keys": true
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>go{}",
+        "ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "go",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_unsettled_eof_la",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?P<name>go)(?=\\{\\}$)",
+              "close_pattern": "END(?!X{2}?+)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>go{}",
+        " ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "<t>go{} ENDzzz"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_unsettled_name_brace_comment",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+              "close_pattern": "END{(?#a)2}(?!X)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "chunks": [
+        "<t>renew{}",
+        " ENDDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_unsettled_name_brace_zero",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+              "close_pattern": "END{,0}",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END{,0}(?!X)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>renew{}",
+        " ENzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_unsettled_name_nospace",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+              "close_pattern": "END(?!X{2}?+)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!X??+Z)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!X{2}+)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>renew{}",
+        "ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "new",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_unsettled_name_space",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+              "close_pattern": "END(?!X{2}?+)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!X??+Z)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!X{2}+)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!\\U{1F601})",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!\\U{1F601})",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "EN[[:upper:]+]",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "EN[[:upper:]+]",
+                "content": "json",
+                "content_args": {
+                  "string_delims": [
+                    [
+                      "<<",
+                      ">>"
+                    ]
+                  ]
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?![]a|b])",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "(?:EN[[:upper:])a])",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!X{1(?#x),2})",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "EN[[:upper:]^]",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "<t>renew{}",
+        " ENDzzz"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "stream_x_regex_closer_unsettled_name_stop",
+      "parser": {
+        "inline": {
+          "fields": {
+            "tool_calls": {
+              "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+              "close_pattern": "END(?!X{2}?+)",
+              "content": "json",
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          },
+          "stop": [
+            "STOP"
+          ]
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "tool_calls": {
+                "open_pattern": "<t>(?:re(?=new\\{\\}$)|)(?P<name>new|renew)",
+                "close_pattern": "END(?!X??+Z)",
+                "content": "json",
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            },
+            "stop": [
+              "STOP"
+            ]
+          }
+        }
+      ],
+      "chunks": [
+        "<t>renew{}",
+        "\nENDzzzSTOPrest"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "content": "zzz",
+        "tool_calls": [
+          {
+            "name": "renew",
+            "arguments": {}
           }
         ]
       }
@@ -1309,6 +8073,495 @@
             "arguments": {
               "x": 1
             }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ws_opener_glm54_bare_close_mid_text",
+      "parser": {
+        "ref": "glm54_custom"
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "^</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "(?i)<think>|(?=</think>)",
+                "close_pattern": "^</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "hello</thi",
+        "nk>\nanswer"
+      ],
+      "splits": "chars",
+      "want": {
+        "content": "helloanswer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ws_opener_glm54_bare_close_only",
+      "parser": {
+        "ref": "glm54_custom"
+      },
+      "chunks": [
+        "</thi",
+        "nk>"
+      ],
+      "splits": "chars",
+      "want": {}
+    },
+    {
+      "kind": "parse",
+      "name": "ws_opener_glm54_bare_close_text",
+      "parser": {
+        "ref": "glm54_custom"
+      },
+      "chunks": [
+        "</thi",
+        "nk>\nanswer"
+      ],
+      "splits": "chars",
+      "want": {
+        "content": "answer"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ws_opener_glm54_bare_close_to_tool",
+      "parser": {
+        "ref": "glm54_custom"
+      },
+      "chunks": [
+        "</thi",
+        "nk>\n  <tool_call>ping</tool_call>"
+      ],
+      "splits": "chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ws_opener_glm54_bare_close_variants_text",
+      "parser": {
+        "inline": {
+          "fields": {
+            "reasoning_content": {
+              "open_pattern": "<think>|(?=</think>)",
+              "close_pattern": "(?s)</think>|(?=<tool_call>)",
+              "content": "text"
+            },
+            "tool_calls": {
+              "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+              "close": "</tool_call>",
+              "content": "xml-inline",
+              "content_args": {
+                "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "(</think>)|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "</think>\\s*|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "</think>X|</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "(?i)<think>|(?=</think>)",
+                "close_pattern": "</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "(?i)<think>|(?=</think>)",
+                "close_pattern": "(?i)</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "^</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "(?i)<think>|(?=</think>)",
+                "close_pattern": "^</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "</thi",
+        "nk>\nanswer"
+      ],
+      "splits": "chars",
+      "want": {
+        "content": "answer",
+        "reasoning_tokens": 2
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "ws_opener_glm54_bare_close_variants_tool",
+      "parser": {
+        "inline": {
+          "fields": {
+            "reasoning_content": {
+              "open_pattern": "<think>|(?=</think>)",
+              "close_pattern": "(?s)</think>|(?=<tool_call>)",
+              "content": "text"
+            },
+            "tool_calls": {
+              "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+              "close": "</tool_call>",
+              "content": "xml-inline",
+              "content_args": {
+                "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+              },
+              "transform": {
+                "type": "function",
+                "function": {
+                  "name": "{name}",
+                  "arguments": "{content}"
+                }
+              }
+            }
+          }
+        }
+      },
+      "also_parsers": [
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "(</think>)|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "</think>\\s*|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "<think>|(?=</think>)",
+                "close_pattern": "</think>X|</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "inline": {
+            "fields": {
+              "reasoning_content": {
+                "open_pattern": "(?i)<think>|(?=</think>)",
+                "close_pattern": "</think>|(?=<tool_call>)",
+                "content": "text"
+              },
+              "tool_calls": {
+                "open_pattern": "\\s*<tool_call>\\s*(?P<name>[^<]*?)\\s*(?=<arg_key>|</tool_call>)",
+                "close": "</tool_call>",
+                "content": "xml-inline",
+                "content_args": {
+                  "tag_pattern": "<arg_key>\\s*(?P<key>.*?)\\s*</arg_key>\\s*<arg_value>(?P<value>.*?)</arg_value>"
+                },
+                "transform": {
+                  "type": "function",
+                  "function": {
+                    "name": "{name}",
+                    "arguments": "{content}"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "chunks": [
+        "</thi",
+        "nk>\n  <tool_call>ping</tool_call>"
+      ],
+      "splits": "chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "ping",
+            "arguments": {}
           }
         ]
       }

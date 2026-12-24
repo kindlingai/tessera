@@ -1,15 +1,14 @@
 //! The incremental parser for one assistant reply.
-
 pub(super) mod atem;
-
 use super::ResponseEvent;
 use super::ResponseParser;
-use super::call::parse_tool_in;
-use super::closer::tail_hold;
+use super::call::{MatchedOpen, parse_tool_in};
+use super::closer::{close_from, tail_hold};
+use super::eof_scan::find_tool_start;
 use super::formats::CallCheck;
-use super::spec::{BlockSpec, Opener};
+use super::opener::{head_hold, head_start, hit_ready, object_start, pending_hits};
+use super::spec::{BlockSpec, Body, Opener};
 use super::tool_stream::{StepOutcome, ToolState};
-
 /// Where a reply stands.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
@@ -22,7 +21,6 @@ pub(super) enum Mode {
     Calls,
     Closed,
 }
-
 /// A marker the stream found, or a block end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Hit {
@@ -34,19 +32,16 @@ pub(super) enum Hit {
     Stop,
     End,
 }
-
 /// Picks the next mode after each hit.
 pub(super) trait Turns: Send {
     fn next(&mut self, mode: Mode, hit: Hit) -> Mode;
 }
-
 /// Thinking, calls and `outer` runs as the template declares.
 #[derive(Default)]
 pub(super) struct Blocks {
     /// A call ends back inside an `outer` run.
     calls: bool,
 }
-
 impl Turns for Blocks {
     fn next(&mut self, mode: Mode, hit: Hit) -> Mode {
         match (mode, hit) {
@@ -66,7 +61,6 @@ impl Turns for Blocks {
         }
     }
 }
-
 #[derive(Clone, Copy)]
 struct TokenSpan {
     token: usize,
@@ -74,7 +68,6 @@ struct TokenSpan {
     end: usize,
     counted: bool,
 }
-
 /// Incremental state machine for one assistant reply.
 pub struct ResponseStream<'a> {
     parser: &'a ResponseParser,
@@ -107,24 +100,20 @@ pub struct ResponseStream<'a> {
     /// Flags any malformed or unemitted tool-call block during single-shot checks.
     pub(super) bad_call: Option<CallCheck>,
 }
-
 impl<'a> ResponseStream<'a> {
     /// Number of pushed chunks that contributed to thinking blocks.
     pub fn reasoning_tokens(&self) -> usize {
         self.reasoning_tokens
     }
-
     /// Whether prompt-opened thinking stayed open until stream end.
     pub fn unclosed_initial_thinking(&self) -> bool {
         self.initial_thinking
     }
-
     /// Feeds raw decoded text and appends completed events.
     pub fn push(&mut self, piece: &str, out: &mut Vec<ResponseEvent>) {
         self.next_token += 1;
         self.push_for(self.next_token, piece, out);
     }
-
     /// Feeds decoded text tagged with its monotonic `token` id.
     pub fn push_for(&mut self, token: usize, piece: &str, out: &mut Vec<ResponseEvent>) {
         if self.mode == Mode::Closed {
@@ -132,34 +121,28 @@ impl<'a> ResponseStream<'a> {
         }
         let start = self.buf.len();
         self.buf.push_str(piece);
-        if token == self.last_token {
-            if let Some(last) = self.spans.last_mut()
-                && last.token == token
-            {
-                last.end = self.buf.len();
-            } else {
-                self.spans.push(TokenSpan {
-                    token,
-                    start,
-                    end: self.buf.len(),
-                    counted: self.last_counted,
-                });
-            }
+        let end = self.buf.len();
+        if token == self.last_token
+            && let Some(last) = self.spans.last_mut()
+            && last.token == token
+        {
+            last.end = end;
         } else {
-            self.last_token = token;
-            self.last_counted = false;
+            if token != self.last_token {
+                (self.last_token, self.last_counted) = (token, false);
+            }
+            let counted = self.last_counted;
             self.spans.push(TokenSpan {
                 token,
                 start,
-                end: self.buf.len(),
-                counted: false,
+                end,
+                counted,
             });
         }
         if !piece.is_empty() {
             self.drain(out, false);
         }
     }
-
     /// Flushes remaining buffered text when generation ends.
     pub fn finish(&mut self, out: &mut Vec<ResponseEvent>) {
         if self.mode != Mode::Closed {
@@ -227,12 +210,9 @@ impl<'a> ResponseStream<'a> {
                     out.push(ResponseEvent::Content(clean.to_string()));
                 }
             }
-            Mode::Calls | Mode::Closed => {
-                self.spans.clear();
-            }
+            Mode::Calls | Mode::Closed => self.spans.clear(),
         }
     }
-
     fn trim_partial<'s>(&self, text: &'s str, reasoning: bool) -> &'s str {
         if !self
             .parser
@@ -247,12 +227,7 @@ impl<'a> ResponseStream<'a> {
             .content_close
             .tail_hold(text)
             .max(self.parser.stops.tail_hold(text));
-        let block = if reasoning {
-            &self.parser.thinking
-        } else {
-            &self.parser.content
-        };
-        if let Some(spec) = block {
+        if let Some(spec) = self.block(reasoning) {
             hold = hold.max(spec.close.tail_hold(text));
         }
         if hold >= 2 && text[text.len() - hold..].starts_with("<|") {
@@ -261,7 +236,6 @@ impl<'a> ResponseStream<'a> {
             text
         }
     }
-
     fn drain_buf(&mut self, cut: usize, reasoning: bool) {
         if cut == 0 {
             return;
@@ -269,7 +243,6 @@ impl<'a> ResponseStream<'a> {
         self.buf.drain(..cut);
         self.shift_spans(cut, reasoning);
     }
-
     fn shift_spans(&mut self, cut: usize, reasoning: bool) {
         if cut == 0 {
             return;
@@ -293,7 +266,6 @@ impl<'a> ResponseStream<'a> {
         }
         self.spans.truncate(kept);
     }
-
     fn count_all_spans(&mut self) {
         for span in &self.spans {
             if !span.counted {
@@ -305,7 +277,6 @@ impl<'a> ResponseStream<'a> {
         }
         self.spans.clear();
     }
-
     fn drain(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) {
         if self.parser.atem {
             return self.drain_atem(out, eof);
@@ -324,7 +295,6 @@ impl<'a> ResponseStream<'a> {
             }
         }
     }
-
     fn step_text(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) -> bool {
         if self.lead {
             let kept = self.buf.trim_start_matches('\n').len();
@@ -334,25 +304,17 @@ impl<'a> ResponseStream<'a> {
             }
             self.lead = false;
         }
-        let cc_hold = if eof {
-            0
-        } else {
-            self.parser.content_close.tail_hold(&self.buf)
-        };
-        let stop_hold = if eof {
-            0
-        } else {
-            self.parser.stops.tail_hold(&self.buf)
-        };
-        let mut other_hold = cc_hold;
+        let (mut other_hold, mut stop_hold) = (0, 0);
         if !eof {
+            other_hold = self.parser.content_close.tail_hold(&self.buf);
+            stop_hold = self.parser.stops.tail_hold(&self.buf);
             if let Some(t) = &self.parser.thinking {
                 other_hold = other_hold.max(t.open.hold(&self.buf));
             }
             if let Some(c) = &self.parser.content {
                 other_hold = other_hold
                     .max(c.open.hold(&self.buf))
-                    .max(c.close.tail_hold(&self.buf));
+                    .max(c.close.consuming_tail_hold(&self.buf));
             }
             if self.parse_tools
                 && let Some(t) = &self.parser.tool_calls
@@ -363,36 +325,39 @@ impl<'a> ResponseStream<'a> {
                 }
             }
         }
-        let safe_end = self.buf.len() - cc_hold.max(stop_hold);
-        let stop_safe = self.buf.len() - stop_hold;
         let other_safe = self.buf.len() - other_hold;
-        let found = self.find_hit(eof);
-        let ready = match found {
-            Some((at, _, Hit::Stop)) => eof || at <= other_safe,
-            Some((at, _, Hit::Close)) => eof || at <= stop_safe,
-            Some((at, _, _)) => eof || at < safe_end,
-            None => false,
+        let pending = if eof {
+            [(Hit::Stop, None); 7]
+        } else {
+            pending_hits(self.parser, self.parse_tools, &self.buf)
         };
-        if ready && let Some((at, skip, hit)) = found {
+        let found = self.find_hit(eof);
+        let ready = hit_ready(
+            found.as_ref().map(|&(at, skip, hit, _)| (at, skip, hit)),
+            &pending,
+            other_safe,
+            eof,
+        );
+        if ready && let Some((at, skip, hit, matched)) = found {
             if at > 0 {
                 out.push(ResponseEvent::Content(self.buf[..at].to_string()));
                 self.drain_buf(at, false);
             }
+            let is_pat = matches!(hit, Hit::Thinking | Hit::Content)
+                && self
+                    .block(hit == Hit::Thinking)
+                    .is_some_and(|s| matches!(s.open, Opener::Pattern { .. }));
+            if skip > 0 && is_pat {
+                self.drain_buf(skip, hit == Hit::Thinking);
+                self.lead = hit == Hit::Thinking;
+                return true;
+            }
             if hit == Hit::Content {
                 self.text_calls = self.hosts(&self.buf[..skip]);
             }
-            self.drain_buf(skip, matches!(hit, Hit::Thinking));
+            self.drain_buf(skip, hit == Hit::Thinking);
             match hit {
-                Hit::Thinking => {
-                    let thinking = self.parser.thinking.as_ref();
-                    self.opening =
-                        thinking.is_some_and(|t| matches!(t.open, Opener::Pattern { .. }));
-                }
-                Hit::Content => {
-                    let content = self.parser.content.as_ref();
-                    self.opening =
-                        content.is_some_and(|c| matches!(c.open, Opener::Pattern { .. }));
-                }
+                Hit::Thinking | Hit::Content => self.opening = is_pat,
                 Hit::Close | Hit::Stop => {
                     self.buf.clear();
                     self.spans.clear();
@@ -401,7 +366,7 @@ impl<'a> ResponseStream<'a> {
             }
             self.mode = self.turns.next(self.mode, hit);
             if self.mode == Mode::ToolCall {
-                self.enter_tool(out.len());
+                self.enter_tool(out.len(), matched);
             }
             return self.mode != Mode::Closed;
         }
@@ -409,8 +374,11 @@ impl<'a> ResponseStream<'a> {
             return false;
         }
         let mut keep = other_hold.max(stop_hold);
-        if let Some((at, _, _)) = found {
+        if let Some((at, _, _, _)) = found {
             keep = keep.max(self.buf.len() - at);
+        }
+        for p in pending.iter().filter_map(|&(_, p)| p) {
+            keep = keep.max(self.buf.len().saturating_sub(p));
         }
         let emit = self.buf.len() - keep;
         if emit > 0 {
@@ -419,19 +387,20 @@ impl<'a> ResponseStream<'a> {
         }
         false
     }
-
+    fn block(&self, reasoning: bool) -> Option<&'a BlockSpec> {
+        if reasoning {
+            self.parser.thinking.as_ref()
+        } else {
+            self.parser.content.as_ref()
+        }
+    }
     fn step_text_block(
         &mut self,
         reasoning: bool,
         out: &mut Vec<ResponseEvent>,
         eof: bool,
     ) -> bool {
-        let block = if reasoning {
-            &self.parser.thinking
-        } else {
-            &self.parser.content
-        };
-        let Some(spec) = block else {
+        let Some(spec) = self.block(reasoning) else {
             if reasoning {
                 self.initial_thinking = false;
             }
@@ -439,25 +408,32 @@ impl<'a> ResponseStream<'a> {
             return true;
         };
         if self.opening {
-            let from = spec.open.min_close_offset(&self.buf);
-            let close = spec.close.find_from_for(&self.buf, from, eof);
-            let close_safe = if eof {
-                self.buf.len()
-            } else {
-                self.buf.len() - spec.close.tail_hold(&self.buf)
+            let stop_safe =
+                self.buf.len() - usize::from(!eof) * self.parser.stops.tail_hold(&self.buf);
+            let raw_stop = self.parser.stops.find_for(&self.buf, eof);
+            let stop_ready = raw_stop.filter(|&(s_at, _)| {
+                eof || spec
+                    .close
+                    .pending_start(&self.buf)
+                    .is_none_or(|p| p >= s_at)
+            });
+            let open = match (raw_stop, self.opener_len(&self.buf, reasoning)) {
+                (Some((s_at, _)), Some(cut)) if cut > s_at => {
+                    self.opener_len(&self.buf[..s_at], reasoning)
+                }
+                (_, open) => open,
             };
-            let stop_safe = if eof {
-                self.buf.len()
-            } else {
-                self.buf.len() - self.parser.stops.tail_hold(&self.buf)
+            let close = match (raw_stop, open) {
+                (Some((s_at, _)), None) => {
+                    let head = &self.buf[..s_at];
+                    close_from(&spec.open, &spec.close, head, true)
+                        .and_then(|from| spec.close.find_from_for(head, from, true))
+                        .filter(|&(at, _)| at < s_at)
+                }
+                _ => close_from(&spec.open, &spec.close, &self.buf, eof)
+                    .and_then(|from| spec.close.find_from_for(&self.buf, from, eof)),
             };
-            let stop = self
-                .parser
-                .stops
-                .find_for(&self.buf, eof)
-                .filter(|&(s_at, _)| eof || s_at <= close_safe);
-            let open = self.opener_len(&self.buf, reasoning);
-            if let Some((s_at, _)) = stop
+            if let Some((s_at, _)) = stop_ready
                 && open.is_none_or(|cut| s_at < cut)
                 && close.is_none_or(|(at, len)| s_at < at + len)
             {
@@ -472,12 +448,18 @@ impl<'a> ResponseStream<'a> {
             }
             match (open, close) {
                 // Text after the match shows that the opener is complete.
-                (Some(cut), _) if (cut < self.buf.len() && cut <= stop_safe) || eof => {
+                (Some(cut), _)
+                    if raw_stop.is_none_or(|(s_at, _)| cut <= s_at)
+                        && ((cut < self.buf.len() && cut <= stop_safe) || eof) =>
+                {
                     self.text_calls = !reasoning && self.hosts(&self.buf[..cut]);
                     self.drain_buf(cut, reasoning);
                     self.opening = false;
                 }
-                (None, Some((at, len))) if eof || at + len <= stop_safe => {
+                (None, Some((at, len)))
+                    if raw_stop.is_none_or(|(s_at, _)| at + len <= s_at)
+                        && (eof || at + len <= stop_safe) =>
+                {
                     out.push(ResponseEvent::Content(self.buf[..at + len].to_string()));
                     self.drain_buf(at + len, false);
                     self.opening = false;
@@ -487,31 +469,24 @@ impl<'a> ResponseStream<'a> {
                 _ => return false,
             }
         }
-        let event = |s: String| {
-            if reasoning {
-                ResponseEvent::Reasoning(s)
-            } else {
-                ResponseEvent::Content(s)
-            }
-        };
+        let event = [ResponseEvent::Content, ResponseEvent::Reasoning][usize::from(reasoning)];
         let close = spec.close.find_for(&self.buf, eof);
-        let close_safe = if eof {
-            self.buf.len()
+        let raw_stop = self.parser.stops.find_for(&self.buf, eof);
+        let stop_wins =
+            raw_stop.is_some_and(|(s_at, _)| close.is_none_or(|(c_at, _)| s_at <= c_at));
+        let stop = raw_stop.filter(|&(s_at, _)| {
+            eof || spec
+                .close
+                .pending_start(&self.buf)
+                .is_none_or(|p| p >= s_at)
+        });
+        let stop_first = stop_wins && stop.is_some();
+        let stop_safe = self.buf.len() - usize::from(!eof) * self.parser.stops.tail_hold(&self.buf);
+        let safe_close = if stop_wins {
+            None
         } else {
-            self.buf.len() - spec.close.tail_hold(&self.buf)
+            close.filter(|&(c_at, _)| eof || c_at < stop_safe)
         };
-        let stop = self
-            .parser
-            .stops
-            .find_for(&self.buf, eof)
-            .filter(|&(s_at, _)| eof || s_at <= close_safe);
-        let stop_first = stop.is_some_and(|(s_at, _)| close.is_none_or(|(c_at, _)| s_at <= c_at));
-        let stop_safe = if eof {
-            self.buf.len()
-        } else {
-            self.buf.len() - self.parser.stops.tail_hold(&self.buf)
-        };
-        let safe_close = close.filter(|&(c_at, _)| eof || c_at < stop_safe);
         let bound = if stop_first { stop } else { safe_close };
         if !reasoning && let Some(moved) = self.text_call(bound, out, eof) {
             if stop_first && moved {
@@ -551,6 +526,9 @@ impl<'a> ResponseStream<'a> {
             .close
             .tail_hold(&self.buf)
             .max(self.parser.stops.tail_hold(&self.buf));
+        if let Some((s_at, _)) = raw_stop {
+            keep = keep.max(self.buf.len() - s_at);
+        }
         if let Some((c_at, _)) = close {
             keep = keep.max(self.buf.len() - c_at);
         }
@@ -564,20 +542,20 @@ impl<'a> ResponseStream<'a> {
         }
         false
     }
-
     /// The tool block and text openers that may hold it.
     fn in_text(&self) -> Option<(&'a BlockSpec, &'a [String])> {
-        let parser: &'a ResponseParser = self.parser;
-        let calls = parser.tool_calls.as_ref().filter(|_| self.parse_tools)?;
+        let calls = self
+            .parser
+            .tool_calls
+            .as_ref()
+            .filter(|_| self.parse_tools)?;
         Some((calls, calls.in_text.as_deref()?))
     }
-
     /// Whether a block opened by `opener` may hold a call.
     fn hosts(&self, opener: &str) -> bool {
         self.in_text()
             .is_some_and(|(_, ends)| ends.iter().any(|end| opener.ends_with(end.as_str())))
     }
-
     /// A call inside the open text block, before its `close`.
     fn text_call(
         &mut self,
@@ -586,8 +564,7 @@ impl<'a> ResponseStream<'a> {
         eof: bool,
     ) -> Option<bool> {
         let (spec, _) = self.in_text().filter(|_| self.text_calls)?;
-        let parser: &'a ResponseParser = self.parser;
-        let text = parser.content.as_ref()?;
+        let text = self.parser.content.as_ref()?;
         let trigger = spec.open.triggers().into_iter().next()?;
         // Bytes past `safe` may still start a closer or stop.
         let hold = text
@@ -649,41 +626,57 @@ impl<'a> ResponseStream<'a> {
         }
         None
     }
-
-    fn enter_tool(&mut self, out_len: usize) {
+    fn enter_tool(&mut self, out_len: usize, matched: Option<MatchedOpen>) {
         if let Some(c) = &mut self.bad_call {
-            c.enter(self.parser, &self.buf, out_len);
+            c.enter(self.parser, &self.buf, matched.as_ref(), out_len);
         }
+        self.tool = ToolState::with_open(matched);
     }
-
     fn exit_tool(&mut self, out: &[ResponseEvent]) {
         if let Some(c) = &mut self.bad_call {
             c.exit(out);
         }
     }
-
     fn step_tool(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) -> bool {
         let Some(spec) = &self.parser.tool_calls else {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
+        if !eof && !self.tool.started() && spec.open.is_unstable_right() {
+            return false;
+        }
         let (args, bounded) = (&self.parser.arg_types, self.bad_call.is_some());
-        let close_safe = if eof {
-            self.buf.len()
-        } else {
-            self.buf.len() - spec.close.tail_hold(&self.buf)
-        };
-        let raw_stop = self
-            .tool
-            .find_closer(spec, &self.parser.stops, 0, &self.buf, eof);
-        let raw_close = self.tool.find_closer(spec, &spec.close, 1, &self.buf, eof);
+        let (stop_c, close_c, n) = (&self.parser.stops, &spec.close, self.buf.len());
+        let (mut close_safe, mut hold) = (n, 0);
+        if !eof {
+            close_safe -= close_c.tail_hold(&self.buf);
+            hold = stop_c.tail_hold(&self.buf);
+        }
+        let raw_stop = self.tool.find_closer(spec, stop_c, 0, (&self.buf, n), eof);
+        let mut raw_close = self.tool.find_closer(spec, close_c, 1, (&self.buf, n), eof);
+        if !eof
+            && matches!(&spec.body, Body::Json(a) if a.unquoted_keys || !a.string_delims.is_empty())
+            && let (Some((s, sl)), Some((c, cl))) = (raw_stop, raw_close)
+            && c < s
+            && s <= close_safe
+        {
+            let mut lim = (s + sl).max(c + cl);
+            while lim < n && lim - close_c.tail_hold(&self.buf[..lim]) < s {
+                lim = self.buf.ceil_char_boundary(lim + 1);
+            }
+            if lim < n {
+                raw_close = self
+                    .tool
+                    .find_closer(spec, close_c, 1, (&self.buf, lim), false);
+            }
+        }
         let stop_earlier = |s_at: usize| raw_close.is_none_or(|(c_at, _)| s_at <= c_at);
         if let Some((s_at, _)) = raw_stop
             && (eof || s_at <= close_safe)
             && !self.tool.header_before(spec, &self.buf, s_at)
             && stop_earlier(s_at)
         {
-            let mut rest = self.buf.split_off(s_at);
+            let rest = self.buf.split_off(s_at);
             let mut head = std::mem::take(&mut self.buf);
             let mut done = false;
             while !head.is_empty() {
@@ -700,12 +693,10 @@ impl<'a> ResponseStream<'a> {
             if done && !head.is_empty() {
                 self.exit_tool(out);
                 head.push_str(&rest);
-                self.buf = head;
+                (self.buf, self.mode) = (head, self.turns.next(self.mode, Hit::End));
                 self.spans.clear();
-                self.mode = self.turns.next(self.mode, Hit::End);
                 return true;
             }
-            rest.clear();
             self.spans.clear();
             if !done && (self.tool.started() || !head.is_empty()) {
                 self.tool.finish(spec, args, &head, out, bounded);
@@ -714,41 +705,37 @@ impl<'a> ResponseStream<'a> {
             self.mode = Mode::Closed;
             return false;
         }
-        let mut hold = if eof {
-            0
-        } else {
-            self.parser.stops.tail_hold(&self.buf)
-        };
         if !eof
             && let Some((s_at, _)) = raw_stop
             && stop_earlier(s_at)
             && !self.tool.header_before(spec, &self.buf, s_at)
         {
-            hold = hold.max(self.buf.len() - s_at);
+            hold = hold.max(n - s_at);
         }
         if !eof
             && let Some((c_at, c_len)) = raw_close
-            && self.buf.len() - hold > c_at
+            && n - hold > c_at
         {
-            hold = hold.min(self.buf.len() - (c_at + c_len));
+            hold = hold.min(n - (c_at + c_len));
         }
-        let tail = if hold > 0 {
-            self.buf.split_off(self.buf.len() - hold)
-        } else {
-            String::new()
-        };
+        if !eof
+            && self.tool.is_buffer()
+            && (raw_close.is_none_or(|(c, l)| c + l > n - hold)
+                || raw_stop.is_some_and(|(s, _)| stop_earlier(s)))
+        {
+            return false;
+        }
+        let tail = self.buf.split_off(n - hold);
         let before = self.buf.len();
         let outcome = self.tool.step(spec, args, &mut self.buf, out, eof, bounded);
-        let grew = self.buf.len() > before;
-        let drained = before.saturating_sub(self.buf.len());
+        let drained = before.checked_sub(self.buf.len());
         self.buf.push_str(&tail);
-        if grew {
-            self.spans.clear();
-        } else {
-            self.shift_spans(drained, false);
+        match drained {
+            Some(d) => self.shift_spans(d, false),
+            None => self.spans.clear(),
         }
         match outcome {
-            StepOutcome::Wait => false,
+            StepOutcome::Wait => drained.is_some_and(|d| d > 0) && !tail.is_empty(),
             StepOutcome::Continue => true,
             StepOutcome::Done => {
                 self.exit_tool(out);
@@ -758,114 +745,113 @@ impl<'a> ResponseStream<'a> {
             }
         }
     }
-
     fn step_calls(&mut self, out_len: usize, eof: bool) -> bool {
         let Some(spec) = &self.parser.tool_calls else {
             self.mode = self.turns.next(self.mode, Hit::End);
             return true;
         };
-        let open = spec.open.find_for(&self.buf, eof).map(|(at, _)| at);
+        let stop = self.parser.stops.find_for(&self.buf, eof).map(|(at, _)| at);
         let close = spec
             .outer
             .as_ref()
             .and_then(|[_, c]| Some((self.buf.find(c.as_str())?, c.len())));
-        let other_hold = if eof {
-            0
+        let outer_close = spec.outer.as_ref().map(|[_, c]| c.as_str());
+        let open = find_tool_start(spec, &self.parser.stops, outer_close, &self.buf, eof);
+        let open_at = open.as_ref().map(|&(at, _)| at);
+        let (stop_pending, close_pending, open_pending) = if eof {
+            (None, None, None)
         } else {
-            let mut h = spec.open.hold(&self.buf);
-            if let Some([_, c]) = &spec.outer {
-                h = h.max(tail_hold(&self.buf, &[c.as_str()]));
-            }
-            h
+            let cp = spec
+                .outer
+                .as_ref()
+                .filter(|_| close.is_none())
+                .and_then(|[_, c]| {
+                    let h = tail_hold(&self.buf, &[c.as_str()]);
+                    (h > 0).then_some(self.buf.len() - h)
+                });
+            (
+                self.parser.stops.pending_start(&self.buf),
+                cp,
+                spec.open.pending_start(&self.buf),
+            )
         };
-        let other_safe = self.buf.len() - other_hold;
-        let stop = self
-            .parser
-            .stops
-            .find_for(&self.buf, eof)
-            .map(|(at, _)| at)
-            .filter(|&s_at| eof || s_at <= other_safe);
         if let Some(s_at) = stop
-            && open.is_none_or(|at| s_at <= at)
-            && close.is_none_or(|(at, _)| s_at <= at)
+            && close.is_none_or(|(c_at, _)| s_at <= c_at)
+            && open_at.is_none_or(|o_at| s_at <= o_at)
         {
+            if open_pending.is_some_and(|p| p < s_at) || close_pending.is_some_and(|p| p < s_at) {
+                return false;
+            }
             self.buf.clear();
             self.spans.clear();
             self.mode = Mode::Closed;
             return false;
         }
-        let stop_safe = if eof {
-            self.buf.len()
-        } else {
-            self.buf.len() - self.parser.stops.tail_hold(&self.buf)
-        };
-        match (open, close) {
-            (Some(at), c) if c.is_none_or(|(end, _)| at < end) => {
-                if !eof && at >= stop_safe {
-                    return false;
-                }
-                self.drain_buf(at, false);
-                self.mode = self.turns.next(self.mode, Hit::ToolCall);
-                if self.mode == Mode::ToolCall {
-                    self.enter_tool(out_len);
-                }
+        if let Some((c_at, c_len)) = close
+            && open_at.is_none_or(|o_at| c_at <= o_at)
+        {
+            if stop_pending.is_some_and(|p| p <= c_at) || open_pending.is_some_and(|p| p < c_at) {
+                return false;
             }
-            (_, Some((at, len))) => {
-                if !eof && at >= stop_safe {
-                    return false;
-                }
-                self.drain_buf(at + len, false);
-                self.mode = self.turns.next(self.mode, Hit::End);
-            }
-            _ => return false,
+            self.drain_buf(c_at + c_len, false);
+            self.mode = self.turns.next(self.mode, Hit::End);
+            return true;
         }
-        true
+        if let Some((o_at, matched)) = open {
+            if stop_pending.is_some_and(|p| p <= o_at)
+                || close_pending.is_some_and(|p| p <= o_at)
+                || open_pending.is_some_and(|p| p <= o_at)
+            {
+                return false;
+            }
+            self.drain_buf(o_at, false);
+            self.mode = self.turns.next(self.mode, Hit::ToolCall);
+            if self.mode == Mode::ToolCall {
+                self.enter_tool(out_len, matched);
+            }
+            return true;
+        }
+        false
     }
-
     /// Byte length of the block opener that starts `text`.
     fn opener_len(&self, text: &str, reasoning: bool) -> Option<usize> {
-        let block = if reasoning {
-            &self.parser.thinking
-        } else {
-            &self.parser.content
-        };
-        let spec = block.as_ref()?;
+        let spec = self.block(reasoning)?;
         let (_, rest) = spec.open.strip(text)?;
         Some(text.len() - rest.len())
     }
-
-    fn find_hit(&self, eof: bool) -> Option<(usize, usize, Hit)> {
-        let mut best: Option<(usize, usize, Hit)> = None;
-        let mut pick = |at: usize, skip: usize, hit: Hit| {
-            if best.is_none_or(|(b, _, _)| at < b) {
-                best = Some((at, skip, hit));
+    fn find_hit(&self, eof: bool) -> Option<(usize, usize, Hit, Option<MatchedOpen>)> {
+        let mut best: Option<(usize, usize, Hit, Option<MatchedOpen>)> = None;
+        let mut pick = |at: usize, skip: usize, hit: Hit, matched: Option<MatchedOpen>| {
+            if best.as_ref().is_none_or(|(b, _, _, _)| at < *b) {
+                best = Some((at, skip, hit, matched));
             }
         };
         if let Some((at, len)) = self.parser.stops.find_for(&self.buf, eof) {
-            pick(at, len, Hit::Stop);
+            pick(at, len, Hit::Stop, None);
         }
         if let Some(t) = &self.parser.thinking
-            && let Some((at, skip)) = t.open.find_for(&self.buf, eof)
+            && let Some((at, skip)) = t.open.find_for_close(&self.buf, Some(&t.close), eof)
         {
-            pick(at, skip, Hit::Thinking);
+            pick(at, skip, Hit::Thinking, None);
         }
         if let Some(c) = &self.parser.content
-            && let Some((at, skip)) = c.open.find_for(&self.buf, eof)
+            && let Some((at, skip)) = c.open.find_for_close(&self.buf, Some(&c.close), eof)
         {
-            pick(at, skip, Hit::Content);
+            pick(at, skip, Hit::Content, None);
         }
         // A framed content closer also ends bare text.
         if let Some(c) = &self.parser.content
-            && let Some((at, len)) = c.close.find_for(&self.buf, eof)
+            && let Some((at, len)) = c.close.find_consuming_for(&self.buf, eof)
         {
-            pick(at, len, Hit::End);
+            pick(at, len, Hit::End, None);
         }
         if self.parse_tools
             && let Some(t) = &self.parser.tool_calls
-            && let Some((at, _)) = t.open.find_for(&self.buf, eof)
+            && let Some((at, matched)) =
+                find_tool_start(t, &self.parser.stops, None, &self.buf, eof)
         {
             // Keep opener bytes for matching when the block closes.
-            pick(at, 0, Hit::ToolCall);
+            pick(at, 0, Hit::ToolCall, matched);
         }
         if self.parse_tools
             && let Some([open, _]) = self
@@ -875,89 +861,19 @@ impl<'a> ResponseStream<'a> {
                 .and_then(|t| t.outer.as_ref())
             && let Some(at) = self.buf.find(open.as_str())
         {
-            pick(at, open.len(), Hit::Calls);
+            pick(at, open.len(), Hit::Calls, None);
         }
         if let Some((at, len)) = self.parser.content_close.find_for(&self.buf, eof) {
-            pick(at, len, Hit::Close);
+            pick(at, len, Hit::Close, None);
         }
         best
     }
 }
-
-/// Whether `body` may still grow into a JSON object.
-fn object_start(body: &str) -> bool {
-    let body = body.trim_start();
-    if body.is_empty() {
-        return true;
-    }
-    let open = |text: &str| {
-        let parsed = serde_json::from_str::<serde::de::IgnoredAny>(text);
-        parsed.err().is_none_or(|e| e.is_eof())
-    };
-    let whole = || serde_json::from_str::<serde::de::IgnoredAny>(body.trim_end()).is_ok();
-    // A cut number or escape needs one more byte.
-    let cut = body.ends_with(['-', '+', '.', 'e', 'E', '\\']);
-    body.starts_with('{')
-        && (open(body)
-            || whole()
-            || cut && ["0", "n"].iter().any(|more| open(&format!("{body}{more}"))))
-}
-
-/// Start of a call header before the opener at `at`.
-fn head_start(spec: &BlockSpec, buf: &str, at: usize) -> usize {
-    let Opener::Pattern {
-        opt_prefix: Some(head),
-        prefix,
-        ..
-    } = &spec.open
-    else {
-        return at;
-    };
-    // Header text excludes `<`, so the last one starts it.
-    let Some(h) = buf[..at]
-        .rfind('<')
-        .filter(|&h| buf[h..].starts_with(head.as_str()))
-    else {
-        return at;
-    };
-    let whole = spec.open.strip(&buf[h..at + prefix.len()]);
-    if whole.is_some_and(|(_, rest)| rest.is_empty()) {
-        h
-    } else {
-        at
-    }
-}
-
-/// Trailing bytes that may still grow into a call opener.
-fn head_hold(spec: &BlockSpec, buf: &str) -> usize {
-    let mut needles = spec.open.triggers();
-    let head = match &spec.open {
-        Opener::Pattern {
-            opt_prefix: Some(head),
-            ..
-        } => head.as_str(),
-        _ => "",
-    };
-    if !head.is_empty() {
-        needles.push(head);
-    }
-    let keep = tail_hold(buf, &needles);
-    let Some(h) = buf.rfind(head).filter(|_| !head.is_empty()) else {
-        return keep;
-    };
-    let rest = &buf[h + head.len()..];
-    let name = &rest[..rest.find('<').unwrap_or(rest.len())];
-    let tail = &rest[name.len()..];
-    let open = needles.iter().any(|n| n.starts_with(tail));
-    if open { keep.max(buf.len() - h) } else { keep }
-}
-
 impl ResponseParser {
     /// Starts an incremental parser for one assistant reply.
     pub fn stream(&self, parse_tools: bool, in_thinking: bool) -> ResponseStream<'_> {
         self.stream_with(parse_tools, in_thinking, false)
     }
-
     /// Starts an incremental parser with optional prompt-opened content framing.
     pub fn stream_with(
         &self,

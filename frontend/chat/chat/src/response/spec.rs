@@ -1,8 +1,6 @@
 //! The `response_template` schema and its compiled blocks.
-
 use super::ResponseParser;
-use super::call::json_wrapper_keys;
-use super::call::parse_json_bounded;
+use super::call::{json_wrapper_keys, parse_json_bounded};
 use super::closer::{CloserCursor, Closers, tail_hold};
 use super::json::{ObjScan, parse_json};
 pub(super) use super::opener::Opener;
@@ -14,14 +12,13 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
-
+use std::sync::Arc;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub(super) enum Strings {
     One(String),
     Many(Vec<String>),
 }
-
 impl Strings {
     pub(super) fn list(self) -> Vec<String> {
         match self {
@@ -30,7 +27,6 @@ impl Strings {
         }
     }
 }
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct ContentArgs {
     #[serde(default)]
@@ -47,7 +43,6 @@ pub(super) struct ContentArgs {
     #[serde(default)]
     pub(super) json_tag: Option<[String; 2]>,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 struct FieldSpec {
     open: Option<Strings>,
@@ -65,7 +60,6 @@ struct FieldSpec {
     /// Ends of text-block openers whose blocks may hold a call.
     in_text: Option<Vec<String>>,
 }
-
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ResponseTemplate {
     start_anchor: Option<Value>,
@@ -80,12 +74,10 @@ pub(super) struct ResponseTemplate {
     /// Message terminators that end parsing even with framed content.
     stop: Option<Strings>,
 }
-
 #[derive(Deserialize)]
 pub(super) struct ConfigFile {
     pub(super) response_template: Option<ResponseTemplate>,
 }
-
 /// Declared value type on a typed-tag argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TagType {
@@ -98,7 +90,6 @@ pub(super) enum TagType {
     Object,
     Array,
 }
-
 impl TagType {
     pub(super) fn parse(s: Option<&str>) -> Self {
         match s {
@@ -112,15 +103,12 @@ impl TagType {
             _ => Self::Any,
         }
     }
-
     pub(super) fn is_structured(self) -> bool {
         matches!(self, Self::Json | Self::Object | Self::Array)
     }
-
     pub(super) fn bool_ci(self, hint: Option<ArgType>) -> bool {
         self == Self::Boolean || (self == Self::Any && hint == Some(ArgType::Boolean))
     }
-
     pub(super) fn decode(self, raw: &str, hint: Option<ArgType>, strict: bool) -> Option<Value> {
         if hint == Some(ArgType::String) || self == Self::String {
             return Some(Value::String(raw.to_string()));
@@ -143,7 +131,6 @@ impl TagType {
             _ => Some(Value::String(raw.to_string())),
         }
     }
-
     pub(super) fn encode(self, raw: &str, hint: Option<ArgType>) -> String {
         if hint == Some(ArgType::String) || self == Self::String {
             return super::json::json_str(raw);
@@ -162,7 +149,6 @@ impl TagType {
             _ => super::json::json_str(raw),
         }
     }
-
     fn matches(self, v: &Value) -> bool {
         match self {
             Self::Any | Self::Json => true,
@@ -175,7 +161,6 @@ impl TagType {
         }
     }
 }
-
 /// How a block's body becomes a value.
 #[derive(Clone)]
 pub(super) enum Body {
@@ -189,7 +174,6 @@ pub(super) enum Body {
         json_tag: Option<[String; 2]>,
     },
 }
-
 impl Body {
     pub(super) fn compile(
         kind: Option<&str>,
@@ -220,7 +204,6 @@ impl Body {
             _ => Body::Text,
         })
     }
-
     pub(super) fn parse(
         &self,
         full: &str,
@@ -258,12 +241,9 @@ impl Body {
                             .filter(Value::is_object);
                     }
                     let lead_end = lead.trim_end();
-                    let hold = if strict {
-                        block_close.literal_tail_hold(lead_end)
-                    } else {
-                        block_close.tail_hold(lead_end)
-                    };
-                    let clean = if *xtml_attrs && full.len() == body_len {
+                    let hold = close_hold(block_close, lead_end, strict);
+                    let xtml_end = *xtml_attrs && full.len() == body_len;
+                    let clean = if xtml_end {
                         trim_xtml_tail(lead_end, hold, true).trim_end()
                     } else {
                         lead_end
@@ -272,8 +252,7 @@ impl Body {
                         return None;
                     }
                 }
-                let mut map = Map::new();
-                let mut pos = 0;
+                let (mut map, mut pos) = (Map::new(), 0);
                 while pos < body_len {
                     let from_full = if full.len() > body_len {
                         next_tag(regex, full, pos, body_len)?
@@ -311,8 +290,7 @@ impl Body {
                         }
                         end = val_start + at + len;
                     }
-                    let val = tag_type.decode(raw, hint, strict)?;
-                    map.insert(key.into_owned(), val);
+                    map.insert(key.into_owned(), tag_type.decode(raw, hint, strict)?);
                     pos = end.max(pos + body[pos..].chars().next().map_or(1, char::len_utf8));
                 }
                 Some(Value::Object(map))
@@ -320,7 +298,6 @@ impl Body {
         }
     }
 }
-
 #[derive(Clone)]
 pub(super) struct BlockSpec {
     pub(super) open: Opener,
@@ -331,7 +308,6 @@ pub(super) struct BlockSpec {
     pub(super) call_prefix: Option<String>,
     pub(super) in_text: Option<Vec<String>>,
 }
-
 impl BlockSpec {
     pub(super) fn xtml_attrs(&self) -> bool {
         matches!(
@@ -343,18 +319,14 @@ impl BlockSpec {
         )
     }
 }
-
 /// Decodes XTML entities in opener captures when `spec` enables them.
 pub(super) fn unescape_caps(spec: &BlockSpec, caps: &mut BTreeMap<String, String>) {
     if spec.xtml_attrs() {
-        for val in caps.values_mut() {
-            if val.contains('&') {
-                *val = unescape_attr(val).into_owned();
-            }
-        }
+        caps.values_mut()
+            .filter(|v| v.contains('&'))
+            .for_each(|v| *v = unescape_attr(v).into_owned());
     }
 }
-
 impl ResponseParser {
     pub(super) fn compile(
         template: ResponseTemplate,
@@ -377,7 +349,7 @@ impl ResponseParser {
                 return Err(format!("{name}: in_text belongs to tool_calls").into());
             }
             if name == "content" {
-                match Opener::compile(spec.open, spec.open_pattern)? {
+                match Opener::compile(spec.open, spec.open_pattern, false, !close.is_empty())? {
                     Some(open) => {
                         content = Some(BlockSpec {
                             open,
@@ -393,7 +365,10 @@ impl ResponseParser {
                 }
                 continue;
             }
-            let Some(open) = Opener::compile(spec.open, spec.open_pattern)? else {
+            let is_tool = name == "tool_calls";
+            let has_close = !is_tool && !close.is_empty();
+            let Some(open) = Opener::compile(spec.open, spec.open_pattern, is_tool, has_close)?
+            else {
                 if spec.in_text.is_some_and(|ends| !ends.is_empty()) {
                     return Err(format!("{name}: in_text needs an opener").into());
                 }
@@ -426,7 +401,7 @@ impl ResponseParser {
             tool_calls,
             content_close,
             stops,
-            arg_types: std::sync::Arc::default(),
+            arg_types: Arc::default(),
             tool_prompt: template.tool_prompt,
             thinking_off: template.thinking_off,
             thinking_off_budget: template.thinking_off_budget,
@@ -441,7 +416,6 @@ impl ResponseParser {
         }
         Ok(parser)
     }
-
     /// Whether text blocks here can hold calls, for `in_text`.
     pub(super) fn hosts_fit(&self) -> bool {
         let (Some(text), Some(calls)) = (&self.content, &self.tool_calls) else {
@@ -470,7 +444,6 @@ impl ResponseParser {
             && distinct
     }
 }
-
 /// Whether `open` is one literal or `(?:HEAD[^<]*)?TRIGGER`.
 fn plain_opener(open: &Opener) -> bool {
     match open {
@@ -491,7 +464,6 @@ fn plain_opener(open: &Opener) -> bool {
         Opener::Pattern { .. } => false,
     }
 }
-
 /// `text` with regex metacharacters escaped.
 fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -503,7 +475,13 @@ fn escaped(text: &str) -> String {
     }
     out
 }
-
+fn close_hold(c: &Closers, s: &str, strict: bool) -> usize {
+    if strict {
+        c.literal_tail_hold(s)
+    } else {
+        c.tail_hold(s)
+    }
+}
 /// Extracts the JSON payload inside a `json_tag` wrapper.
 pub(super) fn json_tag_inner<'a>(
     full: &'a str,
@@ -535,12 +513,8 @@ pub(super) fn json_tag_inner<'a>(
         }
         None if xtml_attrs && full.len() == body_len => {
             let after_end = after.trim_end();
-            let close_hold = if strict {
-                block_close.literal_tail_hold(after_end)
-            } else {
-                block_close.tail_hold(after_end)
-            };
-            let hold = tail_hold(after_end, &[close]).max(close_hold);
+            let hold =
+                tail_hold(after_end, &[close]).max(close_hold(block_close, after_end, strict));
             let done = hold == 1 && after_end.ends_with('<') && {
                 let mut scan = ObjScan::default();
                 scan.feed(&after_end[..after_end.len() - 1]);
@@ -551,34 +525,14 @@ pub(super) fn json_tag_inner<'a>(
         None => after,
     })
 }
-
 /// Unescapes `&quot;` and `&amp;` in XTML attribute values.
 pub(super) fn unescape_attr(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
         return Cow::Borrowed(s);
     }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(after) = rest.strip_prefix("&quot;") {
-            out.push('"');
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("&amp;") {
-            out.push('&');
-            rest = after;
-        } else {
-            out.push('&');
-            rest = &rest[1..];
-        }
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
+    Cow::Owned(s.replace("&quot;", "\"").replace("&amp;", "&"))
 }
-
 type TagMatch<'a> = (usize, usize, &'a str, Option<&'a str>, usize, &'a str);
-
 /// Next tag capture bounded inside `body_len`.
 pub(super) fn next_tag<'a>(
     regex: &Regex,
@@ -601,16 +555,9 @@ pub(super) fn next_tag<'a>(
         .name("type")
         .filter(|m| m.end() <= body_len)
         .map(|m| m.as_str());
-    Some(Some((
-        whole.start(),
-        whole.end(),
-        key.as_str(),
-        kind,
-        value.start(),
-        value.as_str(),
-    )))
+    let (s, e, k, v) = (whole.start(), whole.end(), key.as_str(), value.as_str());
+    Some(Some((s, e, k, kind, value.start(), v)))
 }
-
 pub(super) fn trim_xtml_tail(text: &str, hold: usize, allow_lt: bool) -> &str {
     let strip = hold > 0
         && (text[text.len() - hold..].starts_with("<|")
@@ -621,7 +568,6 @@ pub(super) fn trim_xtml_tail(text: &str, hold: usize, allow_lt: bool) -> &str {
         text
     }
 }
-
 pub(super) fn trim_partial_tag<'a>(
     text: &'a str,
     delims: &TagDelims,
@@ -634,13 +580,11 @@ pub(super) fn trim_partial_tag<'a>(
     let hold = tail_hold(text, &delims.val_needles()).max(spec.close.tail_hold(text));
     trim_xtml_tail(text, hold, allow_lt)
 }
-
 pub(super) enum KeyScan {
     Found(usize, usize, TagType),
     Wait,
     Reject(usize),
 }
-
 pub(super) fn scan_typed_key(tail: &str, delims: &TagDelims, scanned: &mut [usize; 2]) -> KeyScan {
     let (Some(kf), Some(tf)) = (delims.key_forbid, delims.type_forbid) else {
         return KeyScan::Wait;
@@ -686,7 +630,6 @@ pub(super) fn scan_typed_key(tail: &str, delims: &TagDelims, scanned: &mut [usiz
         KeyScan::Reject(after_kc + t)
     }
 }
-
 pub(super) fn find_key_end(tail: &str, delims: &TagDelims) -> Option<(usize, usize)> {
     if delims.val_open.is_empty() {
         let k = tail.find(delims.key_close.as_str())?;
@@ -695,26 +638,20 @@ pub(super) fn find_key_end(tail: &str, delims: &TagDelims) -> Option<(usize, usi
     let mut pos = 0;
     while let Some(rel) = tail[pos..].find(delims.key_close.as_str()) {
         let k = pos + rel;
-        let after_kc = k + delims.key_close.len();
-        let ws_end = after_kc
-            + tail[after_kc..]
-                .find(|c: char| !c.is_whitespace())
-                .unwrap_or(tail.len() - after_kc);
-        if tail[ws_end..].starts_with(delims.val_open.as_str()) {
-            return Some((k, ws_end + delims.val_open.len()));
+        let ws = tail[k + delims.key_close.len()..].trim_start();
+        if ws.starts_with(delims.val_open.as_str()) {
+            return Some((k, tail.len() - ws.len() + delims.val_open.len()));
         }
         pos = k + tail[k..].chars().next().map_or(1, char::len_utf8);
     }
     None
 }
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct AttrScan {
     scanned: usize,
     odd_quotes: bool,
     first_unclosed: Option<(usize, usize)>,
 }
-
 pub(super) fn find_attr_closer(
     state: &mut AttrScan,
     closers: &Closers,
@@ -726,20 +663,14 @@ pub(super) fn find_attr_closer(
     }
     let tail = &buf[state.scanned..];
     let mut cursor = closers.slice().map(|s| CloserCursor::new(s, tail, eof));
-    let mut pos = 0;
-    let mut counted = 0;
-    let mut quotes = usize::from(state.odd_quotes);
+    let (mut pos, mut counted, mut quotes) = (0, 0, usize::from(state.odd_quotes));
     loop {
         let found = match &mut cursor {
             Some(c) => c.next_from(pos),
             None => closers.find_from_for(tail, pos, eof),
         };
         let Some((at, len)) = found else {
-            let safe = if eof {
-                tail.len()
-            } else {
-                tail.len() - closers.tail_hold(tail)
-            };
+            let safe = tail.len() - if eof { 0 } else { closers.tail_hold(tail) };
             if safe > counted {
                 quotes += tail[counted..safe].bytes().filter(|&b| b == b'"').count();
                 state.scanned += safe;
@@ -765,11 +696,7 @@ pub(super) fn find_attr_closer(
             state
                 .first_unclosed
                 .get_or_insert((state.scanned + at, len));
-            let safe = if eof {
-                tail.len()
-            } else {
-                tail.len() - closers.tail_hold(tail)
-            };
+            let safe = tail.len() - if eof { 0 } else { closers.tail_hold(tail) };
             if safe > at {
                 quotes += tail[at..safe].bytes().filter(|&b| b == b'"').count();
                 state.scanned += safe;
@@ -783,7 +710,6 @@ pub(super) fn find_attr_closer(
         pos = counted;
     }
 }
-
 pub(super) fn find_tags_close(
     spec: &BlockSpec,
     closers: &Closers,
@@ -791,22 +717,31 @@ pub(super) fn find_tags_close(
     from: usize,
     eof: bool,
 ) -> Option<(usize, usize)> {
-    let Body::Tags {
-        delims, json_tag, ..
-    } = &spec.body
-    else {
-        return closers.find_from_for(buf, from, eof);
+    let (delims, json_tag) = match &spec.body {
+        Body::Json(a) if !a.string_delims.is_empty() || a.unquoted_keys => {
+            return super::formats::find_delim_closer(
+                buf,
+                (from, &[], false),
+                &a.string_delims,
+                a.unquoted_keys,
+                closers,
+                eof,
+            );
+        }
+        Body::Tags {
+            delims, json_tag, ..
+        } => (delims, json_tag),
+        _ => return closers.find_from_for(buf, from, eof),
     };
-    let tail = &buf[from..];
-    let trimmed = tail.trim_start();
     if let Some([j_open, _]) = json_tag
-        && let Some(after) = trimmed.strip_prefix(j_open.as_str())
+        && let Some(after) = buf[from..].trim_start().strip_prefix(j_open.as_str())
     {
         let start = buf.len() - after.len();
-        let hit = ObjScan::default()
-            .find_closer(closers, after, eof)
-            .or_else(|| eof.then(|| closers.find_from_for(after, 0, true)).flatten());
-        return hit.map(|(at, len)| (start + at, len));
+        let hit = ObjScan::default().find_closer_from(closers, buf, start, eof);
+        return hit.or_else(|| {
+            eof.then(|| closers.find_from_for(buf, start, true))
+                .flatten()
+        });
     }
     let Some(d) = delims.as_ref().filter(|d| d.type_forbid.is_some()) else {
         return closers.find_from_for(buf, from, eof);
@@ -824,16 +759,14 @@ pub(super) fn find_tags_close(
             KeyScan::Found(_, end, tag_type) => {
                 let val_start = after_ko + end;
                 if tag_type.is_structured() {
-                    let c_hit = ObjScan::default().find_closer(closers, &buf[val_start..], eof);
-                    let v_hit =
-                        ObjScan::default().find_closers(&d.val_close, &buf[val_start..], eof);
-                    if let Some((c_at, c_len)) = c_hit
-                        && v_hit.is_none_or(|(v_at, _)| c_at <= v_at)
-                    {
-                        return Some((val_start + c_at, c_len));
+                    let c = ObjScan::default().find_closer_from(closers, buf, val_start, eof);
+                    let v = ObjScan::default().find_closers(&d.val_close, &buf[val_start..], eof);
+                    let v = v.map(|(at, len)| (val_start + at, len));
+                    if c.is_some_and(|(ca, _)| v.is_none_or(|(va, _)| ca <= va)) {
+                        return c;
                     }
-                    let (v_at, v_len) = v_hit?;
-                    pos = val_start + v_at + v_len;
+                    let (v_at, v_len) = v?;
+                    pos = v_at + v_len;
                 } else {
                     pos = val_start;
                 }
@@ -843,9 +776,7 @@ pub(super) fn find_tags_close(
                 return find_attr_closer(&mut scan, closers, &buf[k_at..], eof)
                     .map(|(at, len)| (k_at + at, len));
             }
-            KeyScan::Wait | KeyScan::Reject(_) => {
-                pos = after_ko;
-            }
+            KeyScan::Wait | KeyScan::Reject(_) => pos = after_ko,
         }
     }
     None

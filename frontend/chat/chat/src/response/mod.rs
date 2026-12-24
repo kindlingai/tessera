@@ -1,10 +1,18 @@
 //! Generic response parser driven by `tokenizer_config.json`.
-
 mod call;
+mod class;
+#[cfg(test)]
+mod class_test;
 mod closer;
+mod eof_scan;
 mod formats;
 mod json;
 mod opener;
+#[cfg(test)]
+mod opener_test;
+mod opt_lit;
+#[cfg(test)]
+mod opt_lit_test;
 mod pattern;
 #[cfg(test)]
 mod pattern_test;
@@ -14,19 +22,16 @@ mod reply_test;
 mod schema;
 mod spec;
 mod tool_stream;
-
 use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
 use closer::Closers;
+pub use formats::{FORMATS, Format, Markers, ToolBody, ToolGrammar, escape_attr, pick};
+pub use json::repair_tool_args;
+pub use reply::ResponseStream;
 use schema::ArgTypes;
 use serde_json::{Map, Value, json};
 use spec::{BlockSpec, Body, ConfigFile, Opener};
 use std::error::Error;
 use std::sync::Arc;
-
-pub use formats::{FORMATS, Format, Markers, ToolBody, ToolGrammar, escape_attr, pick};
-pub use json::repair_tool_args;
-pub use reply::ResponseStream;
-
 /// One parsed piece from a model response.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResponseEvent {
@@ -42,7 +47,6 @@ pub enum ResponseEvent {
     ToolCallArgs(String),
     ToolCallEnd,
 }
-
 /// A full parsed assistant response.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedResponse {
@@ -51,7 +55,6 @@ pub struct ParsedResponse {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
 }
-
 impl ParsedResponse {
     /// Whether every tool call's arguments stay below `max` JSON levels.
     pub fn calls_within_depth(&self, max: usize) -> bool {
@@ -60,7 +63,6 @@ impl ParsedResponse {
             .all(|tc| call::within_depth(&tc.function.arguments, max))
     }
 }
-
 /// Compiled `response_template` from `tokenizer_config.json`.
 #[derive(Clone)]
 pub struct ResponseParser {
@@ -75,7 +77,6 @@ pub struct ResponseParser {
     thinking_off_budget: Option<u32>,
     arg_types: Arc<ArgTypes>,
 }
-
 impl ResponseParser {
     /// Parses `response_template` from `tokenizer_config.json` text.
     pub fn from_config(text: &str) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
@@ -85,33 +86,27 @@ impl ResponseParser {
         };
         Self::compile(template).map(Some)
     }
-
     /// The first built-in format whose markers `chat` writes.
     pub fn builtin(chat: &Template) -> Result<Option<Self>, Box<dyn Error + Send + Sync>> {
         Ok(formats::pick(chat)?.map(|(_, parser)| parser))
     }
-
     /// Jinja that lists `tools` in the system prompt, if any.
     pub fn tool_prompt(&self) -> Option<&str> {
         self.tool_prompt.as_deref()
     }
-
     /// Constrains tag arguments by parameter `"type"` in `tools`.
     pub fn with_tools(mut self, tools: &[Value]) -> Self {
         self.arg_types = Arc::new(schema::arg_types(tools));
         self
     }
-
     /// Whether this parser defines a tool-call block.
     pub fn supports_tools(&self) -> bool {
         self.tool_calls.is_some()
     }
-
     /// Whether this parser defines a thinking block.
     pub fn supports_thinking(&self) -> bool {
         self.thinking.is_some()
     }
-
     /// Prompt end that skips thinking, and a thinking budget.
     pub fn thinking_off(&self, tools: bool) -> Option<(&str, Option<u32>)> {
         let [plain, tooled] = self.thinking_off.as_ref()?;
@@ -120,7 +115,6 @@ impl ResponseParser {
             false => (plain.as_str(), None),
         })
     }
-
     /// `messages` with tool calls written into `content` as model text.
     pub fn inline_calls(&self, messages: &[Message]) -> Vec<Message> {
         let mut out = messages.to_vec();
@@ -139,26 +133,21 @@ impl ResponseParser {
             let Some(calls) = m.tool_calls.take() else {
                 continue;
             };
-            let mut plain = Vec::with_capacity(calls.len());
-            for call in &calls {
-                plain.push(
-                    json!({"name": call.function.name, "arguments": call.function.arguments}),
-                );
-            }
-            let mut suffix = String::new();
-            match close.consuming().into_iter().next() {
-                Some(close) => {
-                    for call in plain {
-                        suffix += &format!("{open}{}{close}", spaced(&call));
-                    }
-                }
-                None => suffix += &format!("{open}{}", spaced(&Value::Array(plain))),
-            }
+            let plain: Vec<_> = calls
+                .iter()
+                .map(|c| json!({"name": c.function.name, "arguments": c.function.arguments}))
+                .collect();
+            let suffix = match close.consuming().into_iter().next() {
+                Some(cl) => plain
+                    .iter()
+                    .map(|c| format!("{open}{}{cl}", spaced(c)))
+                    .collect(),
+                None => format!("{open}{}", spaced(&Value::Array(plain))),
+            };
             m.push_text(&suffix);
         }
         out
     }
-
     /// Whether `prompt` already opened the thinking block.
     pub fn starts_thinking(&self, prompt: &str) -> bool {
         self.thinking.as_ref().is_some_and(|t| {
@@ -167,7 +156,6 @@ impl ResponseParser {
             })
         })
     }
-
     /// Whether `prompt` already opened a single-opener literal content block.
     pub fn starts_content(&self, prompt: &str) -> bool {
         matches!(
@@ -178,7 +166,6 @@ impl ResponseParser {
                         || prompt.trim_end_matches('\n').ends_with(opens[0].as_str()))
         )
     }
-
     /// Whether this parser wraps content in literal open/close tags.
     pub fn has_framed_content(&self) -> bool {
         matches!(
@@ -187,7 +174,6 @@ impl ResponseParser {
                 if opens.len() == 1 && !close.consuming().is_empty()
         )
     }
-
     pub(super) fn content_calls(&self) -> bool {
         matches!(
             (&self.content, &self.tool_calls),
@@ -197,12 +183,10 @@ impl ResponseParser {
             ) if opens.len() == 1 && ends.iter().any(|e| opens[0].ends_with(e.as_str()))
         )
     }
-
     /// Parses a complete raw reply at once.
     pub fn parse(&self, text: &str, parse_tools: bool, in_thinking: bool) -> ParsedResponse {
         self.parse_finished(text, parse_tools, in_thinking, false)
     }
-
     /// Parses a reply, re-parsing unclosed prompt-opened thinking on clean stop.
     pub fn parse_finished(
         &self,
@@ -213,7 +197,6 @@ impl ResponseParser {
     ) -> ParsedResponse {
         self.parse_in(text, parse_tools, in_thinking, false, stopped)
     }
-
     /// Parses a reply with optional prompt-opened content framing.
     pub fn parse_in(
         &self,
@@ -233,7 +216,6 @@ impl ResponseParser {
         collect_events(events)
     }
 }
-
 pub(super) fn collect_events(events: Vec<ResponseEvent>) -> ParsedResponse {
     let mut out = ParsedResponse::default();
     let mut open: Option<(Option<String>, String, String, String)> = None;
@@ -247,9 +229,7 @@ pub(super) fn collect_events(events: Vec<ResponseEvent>) -> ParsedResponse {
                 open = Some((id, kind, name, String::new()));
             }
             ResponseEvent::ToolCallArgs(frag) => {
-                if let Some((_, _, _, args)) = &mut open {
-                    args.push_str(&frag);
-                }
+                let _ = open.as_mut().map(|o| o.3.push_str(&frag));
             }
             ResponseEvent::ToolCallEnd => {
                 if let Some((id, kind, name, raw)) = open.take() {

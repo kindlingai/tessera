@@ -1,81 +1,52 @@
 //! JSON scanning: relaxed values, streamed bodies and call headers.
-
 use super::ResponseEvent;
 use super::closer::{Closer, CloserCursor, Closers, safe_value_emit};
+use super::formats::{find_delim_closer, skip_json_str};
 use super::spec::{BlockSpec, Body, ContentArgs};
 use super::tool_stream::StepOutcome;
 use serde_json::{Map, Value, json};
-
 /// Parses JSON with optional custom string delimiters and bare keys.
 pub(super) fn parse_json(input: &str, args: &ContentArgs) -> Option<Value> {
     if args.string_delims.is_empty() && !args.unquoted_keys {
         return serde_json::from_str(input).ok();
     }
-    let mut cursor = Cursor {
-        src: input,
-        pos: 0,
-        args,
-    };
+    let mut cursor = Cursor::new(input, args);
     let value = cursor.value()?;
     cursor.skip_ws();
     cursor.rest().is_empty().then_some(value)
 }
-
 pub(super) struct Cursor<'a> {
     src: &'a str,
     pos: usize,
     args: &'a ContentArgs,
 }
-
 impl<'a> Cursor<'a> {
     pub(super) fn new(src: &'a str, args: &'a ContentArgs) -> Self {
         Self { src, pos: 0, args }
     }
-
     pub(super) fn rest(&self) -> &'a str {
         &self.src[self.pos..]
     }
-
     pub(super) fn skip_ws(&mut self) {
         let trimmed = self.rest().trim_start();
         self.pos = self.src.len() - trimmed.len();
     }
-
     pub(super) fn eat(&mut self, ch: u8) -> bool {
-        if self.rest().as_bytes().first() == Some(&ch) {
-            self.pos += 1;
-            return true;
-        }
-        false
+        let ok = self.rest().as_bytes().first() == Some(&ch);
+        self.pos += usize::from(ok);
+        ok
     }
-
     fn value(&mut self) -> Option<Value> {
         self.skip_ws();
         if let Some(s) = self.delim_string() {
             return Some(Value::String(s));
         }
-        let &first = self.rest().as_bytes().first()?;
-        match first {
+        match *self.rest().as_bytes().first()? {
             b'{' => self.object(),
             b'[' => self.array(),
-            b'"' => self.quoted().map(Value::String),
-            b't' if self.rest().starts_with("true") => {
-                self.pos += 4;
-                Some(Value::Bool(true))
-            }
-            b'f' if self.rest().starts_with("false") => {
-                self.pos += 5;
-                Some(Value::Bool(false))
-            }
-            b'n' if self.rest().starts_with("null") => {
-                self.pos += 4;
-                Some(Value::Null)
-            }
-            b'-' | b'0'..=b'9' => self.number(),
-            _ => None,
+            _ => self.scalar(),
         }
     }
-
     pub(super) fn delim_string(&mut self) -> Option<String> {
         for [open, close] in &self.args.string_delims {
             if let Some(after) = self.rest().strip_prefix(open.as_str()) {
@@ -87,7 +58,6 @@ impl<'a> Cursor<'a> {
         }
         None
     }
-
     pub(super) fn quoted(&mut self) -> Option<String> {
         let QuotedScan::Done(text, end) = scan_quoted(self.src, self.pos) else {
             return None;
@@ -95,7 +65,6 @@ impl<'a> Cursor<'a> {
         self.pos = end;
         Some(text)
     }
-
     pub(super) fn key(&mut self) -> Option<String> {
         self.skip_ws();
         if let Some(s) = self.delim_string() {
@@ -124,65 +93,39 @@ impl<'a> Cursor<'a> {
         self.pos += end;
         Some(out)
     }
-
     fn object(&mut self) -> Option<Value> {
-        if !self.eat(b'{') {
-            return None;
-        }
+        self.eat(b'{').then_some(())?;
         let mut map = Map::new();
-        self.skip_ws();
-        if self.eat(b'}') {
-            return Some(Value::Object(map));
-        }
         loop {
-            let k = self.key()?;
             self.skip_ws();
-            if !self.eat(b':') {
-                return None;
-            }
-            let v = self.value()?;
-            map.insert(k, v);
-            self.skip_ws();
-            if self.eat(b',') {
-                self.skip_ws();
-                if self.eat(b'}') {
-                    return Some(Value::Object(map));
-                }
-                continue;
-            }
             if self.eat(b'}') {
                 return Some(Value::Object(map));
             }
-            return None;
+            let k = self.key()?;
+            self.skip_ws();
+            self.eat(b':').then_some(())?;
+            map.insert(k, self.value()?);
+            self.skip_ws();
+            if !self.eat(b',') {
+                return self.eat(b'}').then_some(Value::Object(map));
+            }
         }
     }
-
     fn array(&mut self) -> Option<Value> {
-        if !self.eat(b'[') {
-            return None;
-        }
+        self.eat(b'[').then_some(())?;
         let mut items = Vec::new();
-        self.skip_ws();
-        if self.eat(b']') {
-            return Some(Value::Array(items));
-        }
         loop {
-            items.push(self.value()?);
             self.skip_ws();
-            if self.eat(b',') {
-                self.skip_ws();
-                if self.eat(b']') {
-                    return Some(Value::Array(items));
-                }
-                continue;
-            }
             if self.eat(b']') {
                 return Some(Value::Array(items));
             }
-            return None;
+            items.push(self.value()?);
+            self.skip_ws();
+            if !self.eat(b',') {
+                return self.eat(b']').then_some(Value::Array(items));
+            }
         }
     }
-
     pub(super) fn scalar(&mut self) -> Option<Value> {
         match *self.rest().as_bytes().first()? {
             b'"' => self.quoted().map(Value::String),
@@ -202,7 +145,6 @@ impl<'a> Cursor<'a> {
             _ => None,
         }
     }
-
     fn number(&mut self) -> Option<Value> {
         let bytes = self.rest().as_bytes();
         let mut end = 0;
@@ -216,7 +158,6 @@ impl<'a> Cursor<'a> {
         Some(Value::Number(num))
     }
 }
-
 /// Incremental normalizer state for delimited or bare-key JSON.
 #[derive(Default)]
 pub(super) struct RelaxedState {
@@ -225,17 +166,36 @@ pub(super) struct RelaxedState {
     pending_comma: bool,
     mode: RelaxedMode,
 }
-
 #[derive(Default)]
 enum RelaxedMode {
     #[default]
     Normal,
     InDelim(usize),
-    InQuoted {
-        escaped: bool,
-    },
+    InQuoted(bool),
 }
-
+impl RelaxedState {
+    pub(super) fn find_closer(
+        &self,
+        args: &ContentArgs,
+        closers: &Closers,
+        buf: &str,
+        eof: bool,
+    ) -> Option<(usize, usize)> {
+        let Some(from) = (match self.mode {
+            RelaxedMode::Normal => Some(0),
+            RelaxedMode::InDelim(i) => {
+                let cl = args.string_delims[i][1].as_str();
+                buf.find(cl).map(|at| at + cl.len())
+            }
+            RelaxedMode::InQuoted(esc) => skip_json_str(buf, 0, esc),
+        }) else {
+            return eof.then(|| closers.find_for(buf, true)).flatten();
+        };
+        let ek = matches!(self.mode, RelaxedMode::Normal) && self.expect_key && args.unquoted_keys;
+        let (d, u) = (&args.string_delims, args.unquoted_keys);
+        find_delim_closer(buf, (from, &self.stack, ek), d, u, closers, eof)
+    }
+}
 /// Flushes a truncated relaxed-JSON call on EOF.
 pub(super) fn finish_relaxed(state: &RelaxedState, rest: &str, out: &mut Vec<ResponseEvent>) {
     if let RelaxedMode::InDelim(_) = state.mode
@@ -245,7 +205,6 @@ pub(super) fn finish_relaxed(state: &RelaxedState, rest: &str, out: &mut Vec<Res
     }
     out.push(ResponseEvent::ToolCallEnd);
 }
-
 /// Normalizes relaxed JSON bytes from `buf` into standard JSON chunks.
 pub(super) fn step_relaxed(
     spec: &BlockSpec,
@@ -269,56 +228,43 @@ pub(super) fn step_relaxed(
                     state.mode = RelaxedMode::Normal;
                     continue;
                 }
-                if let Some((at, len)) = spec.close.find_for(buf, eof) {
+                let blk = spec.close.find_for(buf, eof);
+                if eof && let Some((at, len)) = blk {
                     emitted.push_str(&json_escape_inner(&buf[..at]));
                     emitted.push('"');
                     buf.drain(..at + len);
                     break true;
                 }
-                let emit = safe_value_emit(buf, &[close_delim.as_str()], &spec.close, false);
+                let emit = safe_value_emit(buf, &[close_delim.as_str()], &spec.close, false)
+                    .min(blk.map_or(buf.len(), |(at, _)| at));
                 if emit > 0 {
                     emitted.push_str(&json_escape_inner(&buf[..emit]));
                     buf.drain(..emit);
                 }
                 break false;
             }
-            RelaxedMode::InQuoted { mut escaped } => {
-                let bytes = buf.as_bytes();
-                let mut closed = None;
-                for (i, &b) in bytes.iter().enumerate() {
-                    if escaped {
-                        escaped = false;
-                    } else if b == b'\\' {
-                        escaped = true;
-                    } else if b == b'"' {
-                        closed = Some(i + 1);
-                        break;
-                    }
-                }
-                if let Some(cut) = closed {
+            RelaxedMode::InQuoted(escaped) => {
+                if let Some(cut) = skip_json_str(buf, 0, escaped) {
                     emitted.push_str(&buf[..cut]);
                     buf.drain(..cut);
                     state.mode = RelaxedMode::Normal;
                     continue;
                 }
-                if let Some((at, len)) = spec.close.find_for(buf, eof) {
+                let blk = spec.close.find_for(buf, eof);
+                if eof && let Some((at, len)) = blk {
                     emitted.push_str(&buf[..at]);
                     buf.drain(..at + len);
                     break true;
                 }
-                let emit = buf.len() - spec.close.tail_hold(buf);
+                let emit = (buf.len() - spec.close.tail_hold(buf))
+                    .min(blk.map_or(buf.len(), |(at, _)| at));
                 if emit > 0 {
-                    let mut esc = matches!(state.mode, RelaxedMode::InQuoted { escaped: true });
-                    for &b in &buf.as_bytes()[..emit] {
-                        if esc {
-                            esc = false;
-                        } else if b == b'\\' {
-                            esc = true;
-                        }
-                    }
+                    let esc = buf.as_bytes()[..emit]
+                        .iter()
+                        .fold(escaped, |e, &b| !e && b == b'\\');
                     emitted.push_str(&buf[..emit]);
                     buf.drain(..emit);
-                    state.mode = RelaxedMode::InQuoted { escaped: esc };
+                    state.mode = RelaxedMode::InQuoted(esc);
                 }
                 break false;
             }
@@ -346,32 +292,18 @@ pub(super) fn step_relaxed(
                 }
                 let first = buf.as_bytes()[0];
                 match first {
-                    b'{' => {
+                    b'{' | b'[' => {
                         flush_comma(state, &mut emitted);
-                        emitted.push('{');
+                        emitted.push(first as char);
                         buf.drain(..1);
-                        state.stack.push(true);
-                        state.expect_key = true;
+                        state.stack.push(first == b'{');
+                        state.expect_key = first == b'{';
                     }
-                    b'[' => {
-                        flush_comma(state, &mut emitted);
-                        emitted.push('[');
-                        buf.drain(..1);
-                        state.stack.push(false);
-                        state.expect_key = false;
-                    }
-                    b'}' => {
+                    b'}' | b']' => {
                         state.pending_comma = false;
                         state.expect_key = false;
                         state.stack.pop();
-                        emitted.push('}');
-                        buf.drain(..1);
-                    }
-                    b']' => {
-                        state.pending_comma = false;
-                        state.expect_key = false;
-                        state.stack.pop();
-                        emitted.push(']');
+                        emitted.push(first as char);
                         buf.drain(..1);
                     }
                     b',' => {
@@ -388,17 +320,33 @@ pub(super) fn step_relaxed(
                         flush_comma(state, &mut emitted);
                         emitted.push('"');
                         buf.drain(..1);
-                        state.mode = RelaxedMode::InQuoted { escaped: false };
+                        state.mode = RelaxedMode::InQuoted(false);
                     }
                     _ if state.expect_key && args.unquoted_keys => {
-                        let Some(colon) = buf.find(':') else {
+                        let Some(d) = buf.bytes().position(|b| b":{}[],".contains(&b)) else {
                             break false;
                         };
-                        let key = buf[..colon].trim();
+                        if buf.as_bytes()[d] != b':' {
+                            let hit = spec.close.find_for(buf, eof).filter(|&(a, _)| a <= d);
+                            if hit.is_none() && !eof && buf.len() - spec.close.tail_hold(buf) < d {
+                                break false;
+                            }
+                            flush_comma(state, &mut emitted);
+                            if let Some((at, clen)) = hit {
+                                emitted.push_str(&buf[..at]);
+                                buf.drain(..at + clen);
+                                break true;
+                            }
+                            emitted.push_str(&buf[..d]);
+                            buf.drain(..d);
+                            state.expect_key = false;
+                            continue;
+                        }
+                        let key = buf[..d].trim();
                         flush_comma(state, &mut emitted);
                         emitted.push_str(&json_str(key));
                         emitted.push(':');
-                        buf.drain(..colon + 1);
+                        buf.drain(..d + 1);
                         state.expect_key = false;
                     }
                     _ => {
@@ -428,20 +376,17 @@ pub(super) fn step_relaxed(
         StepOutcome::Wait
     }
 }
-
 fn flush_comma(state: &mut RelaxedState, out: &mut String) {
     if state.pending_comma {
         out.push(',');
         state.pending_comma = false;
     }
 }
-
 fn match_delim_open(buf: &str, args: &ContentArgs) -> Option<usize> {
     args.string_delims
         .iter()
         .position(|[open, _]| buf.starts_with(open.as_str()))
 }
-
 fn prefix_of_any(buf: &str, args: &ContentArgs, closes: &Closers) -> bool {
     let any_delim = args
         .string_delims
@@ -450,28 +395,23 @@ fn prefix_of_any(buf: &str, args: &ContentArgs, closes: &Closers) -> bool {
     let any_close = !buf.is_empty() && closes.tail_hold(buf) == buf.len();
     any_delim || any_close
 }
-
 fn is_prim_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.')
 }
-
 /// Incremental JSON value-prefix check for streamed tag arguments.
 #[derive(Clone, Copy, Default)]
 pub(super) struct PrefixScan {
     state: u8,
 }
-
 impl PrefixScan {
     pub(super) fn feed_with(&mut self, text: &str, bool_ci: bool) {
         for &b in text.as_bytes() {
             self.step(b, bool_ci);
         }
     }
-
     pub(super) fn ok(self) -> bool {
         self.state != 21
     }
-
     fn step(&mut self, b: u8, bool_ci: bool) {
         let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r');
         let b_bool = if bool_ci { b.to_ascii_lowercase() } else { b };
@@ -535,13 +475,11 @@ impl PrefixScan {
         };
     }
 }
-
 pub(super) enum QuotedScan {
     Done(String, usize),
     Wait,
     Invalid,
 }
-
 pub(super) fn scan_quoted(src: &str, start: usize) -> QuotedScan {
     let bytes = src.as_bytes();
     if bytes.get(start) != Some(&b'"') {
@@ -562,30 +500,19 @@ pub(super) fn scan_quoted(src: &str, start: usize) -> QuotedScan {
     }
     QuotedScan::Wait
 }
-
 pub(super) fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
         pos += 1;
     }
     pos
 }
-
-pub(super) fn is_json_start(b: u8) -> bool {
-    matches!(
-        b,
-        b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
-    )
-}
-
 pub(super) fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
-
 pub(super) fn json_escape_inner(s: &str) -> String {
     let quoted = json_str(s);
     quoted[1..quoted.len() - 1].to_string()
 }
-
 pub(super) enum HeaderScan {
     Wait,
     Fallback,
@@ -596,7 +523,6 @@ pub(super) enum HeaderScan {
         args_offset: usize,
     },
 }
-
 /// Scans a JSON wrapper object up to `"<args_key>": {`.
 pub(super) fn scan_json_header(src: &str, name_key: &str, args_key: &str) -> HeaderScan {
     let bytes = src.as_bytes();
@@ -673,7 +599,6 @@ pub(super) fn scan_json_header(src: &str, name_key: &str, args_key: &str) -> Hea
         }
     }
 }
-
 /// Repairs malformed tool arguments, keeping unrecoverable input under `_raw`.
 pub fn repair_tool_args(s: &str) -> Value {
     let mut out = String::with_capacity(s.len() + 16);
@@ -685,10 +610,9 @@ pub fn repair_tool_args(s: &str) -> Value {
         if in_str {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
+            } else {
+                escaped = ch == '\\';
+                in_str = ch != '"';
             }
         } else {
             match ch {
@@ -708,12 +632,8 @@ pub fn repair_tool_args(s: &str) -> Value {
         out.push('"');
     }
     let close = |mut buf: String| -> Option<Value> {
-        while let Some(c) = buf.chars().last() {
-            if c.is_whitespace() || c == ',' {
-                buf.pop();
-            } else {
-                break;
-            }
+        while buf.ends_with(|c: char| c.is_whitespace() || c == ',') {
+            buf.pop();
         }
         if buf.ends_with(':') {
             buf.push_str("null");
@@ -721,19 +641,14 @@ pub fn repair_tool_args(s: &str) -> Value {
         for &open in stack.iter().rev() {
             buf.push(if open == '{' { '}' } else { ']' });
         }
-        match serde_json::from_str::<Value>(&buf) {
-            Ok(Value::Object(map)) => Some(Value::Object(map)),
-            _ => None,
-        }
+        serde_json::from_str::<Value>(&buf)
+            .ok()
+            .filter(Value::is_object)
     };
-    if let Some(obj) = close(out.clone()) {
-        return obj;
-    }
-    let mut with_val = out;
-    with_val.push_str(":null");
-    close(with_val).unwrap_or_else(|| json!({"_raw": s}))
+    close(out.clone())
+        .or_else(|| close(format!("{out}:null")))
+        .unwrap_or_else(|| json!({"_raw": s}))
 }
-
 /// Tracks nested JSON object/array balance and string state.
 #[derive(Clone, Default)]
 pub(super) struct ObjScan {
@@ -744,22 +659,18 @@ pub(super) struct ObjScan {
     done: bool,
     invalid: bool,
 }
-
 impl ObjScan {
     pub(super) fn feed(&mut self, text: &str) {
         for &b in text.as_bytes() {
             self.step(b);
         }
     }
-
     pub(super) fn done(&self) -> bool {
         self.done && !self.invalid
     }
-
     pub(super) fn in_str(&self) -> bool {
         self.in_str && !self.invalid
     }
-
     /// Byte offset right after the first balanced JSON value.
     pub(super) fn value_end(text: &str) -> Option<usize> {
         let mut scan = Self::default();
@@ -774,7 +685,6 @@ impl ObjScan {
         }
         None
     }
-
     fn skip_string(&mut self, text: &str, pos: &mut usize) -> bool {
         let bytes = text.as_bytes();
         while *pos < bytes.len() && self.in_str && !self.invalid {
@@ -789,9 +699,8 @@ impl ObjScan {
                 return false;
             }
         }
-        true
+        !self.in_str || self.invalid
     }
-
     /// First occurrence of `needle` outside a valid JSON string.
     pub(super) fn find_unquoted(&self, text: &str, needle: &str) -> Option<usize> {
         let mut rel = text.find(needle)?;
@@ -810,20 +719,26 @@ impl ObjScan {
             rel = text[pos..].find(needle)?;
         }
     }
-
     /// First match of `closers` outside a valid JSON string.
-    pub(super) fn find_closer(
+    pub(super) fn find_closer(&self, c: &Closers, text: &str, eof: bool) -> Option<(usize, usize)> {
+        self.find_closer_from(c, text, 0, eof)
+    }
+    /// First `closers` match from `from` outside JSON strings.
+    pub(super) fn find_closer_from(
         &self,
         closers: &Closers,
         text: &str,
+        from: usize,
         eof: bool,
     ) -> Option<(usize, usize)> {
+        let tail = text.get(from..)?;
         if let Some(list) = closers.slice() {
-            return self.find_closers(list, text, eof);
+            return self
+                .find_closers(list, tail, eof)
+                .map(|(a, l)| (from + a, l));
         }
-        let (mut at, mut len) = closers.find_from_for(text, 0, eof)?;
-        let mut probe = self.clone();
-        let mut pos = 0;
+        let (mut at, mut len) = closers.find_from_for(text, from, eof)?;
+        let (mut probe, mut pos) = (self.clone(), from);
         loop {
             probe.feed(&text[pos..at]);
             if probe.invalid || !probe.in_str {
@@ -836,7 +751,6 @@ impl ObjScan {
             (at, len) = closers.find_from_for(text, pos, eof)?;
         }
     }
-
     /// First match of literal `closers` outside a valid JSON string.
     pub(super) fn find_closers(
         &self,
@@ -860,7 +774,6 @@ impl ObjScan {
             (at, len) = cursor.next_from(pos)?;
         }
     }
-
     fn step(&mut self, b: u8) {
         if self.invalid {
             return;
@@ -877,18 +790,11 @@ impl ObjScan {
                 return;
             }
             match b {
-                b'{' => {
+                b'{' | b'[' => {
                     self.started = true;
-                    self.stack.push(b'}');
+                    self.stack.push(if b == b'{' { b'}' } else { b']' });
                 }
-                b'[' => {
-                    self.started = true;
-                    self.stack.push(b']');
-                }
-                b'"' => {
-                    self.started = true;
-                    self.in_str = true;
-                }
+                b'"' => (self.started, self.in_str) = (true, true),
                 _ => self.invalid = true,
             }
             return;
@@ -896,13 +802,11 @@ impl ObjScan {
         if self.in_str {
             if self.escaped {
                 self.escaped = false;
-            } else if b == b'\\' {
-                self.escaped = true;
             } else if b == b'"' {
                 self.in_str = false;
-                if self.stack.is_empty() {
-                    self.done = true;
-                }
+                self.done = self.stack.is_empty();
+            } else {
+                self.escaped = b == b'\\';
             }
             return;
         }

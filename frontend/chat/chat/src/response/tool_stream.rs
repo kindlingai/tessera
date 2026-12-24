@@ -1,13 +1,16 @@
 //! Streams a tool-call block as call events, chunk by chunk.
-
 use super::ResponseEvent;
-use super::call::{json_wrapper_keys, parse_tool_in, transform_meta};
+use super::call::{
+    BufJson, MatchedOpen, close_from_matched, json_wrapper_keys, parse_tool_matched, step_buffer,
+    step_buffer_json, strip_open, transform_meta,
+};
 use super::closer::{
-    Closers, cap_tag_emit, find_closers, find_closers_for, pick_tag_hit, safe_value_emit, tail_hold,
+    Closers, JsonStart, cap_tag_emit, check_json_start, find_closers, find_closers_for,
+    pick_tag_hit, safe_value_emit, tail_hold,
 };
 use super::json::{
-    HeaderScan, ObjScan, PrefixScan, RelaxedState, finish_relaxed, is_json_start,
-    json_escape_inner, json_str, scan_json_header, step_relaxed,
+    HeaderScan, ObjScan, PrefixScan, RelaxedState, finish_relaxed, json_escape_inner, json_str,
+    scan_json_header, step_relaxed,
 };
 use super::pattern::TagDelims;
 use super::schema::{ArgType, ArgTypes};
@@ -16,9 +19,13 @@ use super::spec::{
     find_tags_close, scan_typed_key, trim_partial_tag, trim_xtml_tail, unescape_attr,
     unescape_caps,
 };
-
 /// Incremental parser state while inside `Mode::ToolCall`.
-pub(super) enum ToolState {
+#[derive(Default)]
+pub(super) struct ToolState {
+    phase: ToolPhase,
+    matched: Option<MatchedOpen>,
+}
+enum ToolPhase {
     Start([AttrScan; 2]),
     /// Falls back to whole-block parsing on close.
     Buffer,
@@ -40,30 +47,20 @@ pub(super) enum ToolState {
     /// Consumes trailing wrapper bytes up to the block close tag.
     DrainClose,
 }
-
-impl Default for ToolState {
+impl Default for ToolPhase {
     fn default() -> Self {
         Self::Start([AttrScan::default(); 2])
     }
 }
-
-pub(super) struct BufJson {
-    open_end: usize,
-    scanned: usize,
-    scan: ObjScan,
-}
-
 pub(super) struct TagState {
     tool: String,
     phase: TagPhase,
 }
-
 pub(super) struct TagVal {
     first: bool,
     key: String,
     tag_type: TagType,
 }
-
 pub(super) enum TagPhase {
     SeekKey {
         first: bool,
@@ -82,79 +79,110 @@ pub(super) enum TagPhase {
     },
     StreamString,
 }
-
 /// Progress result of one tool-call streaming step.
 pub(super) enum StepOutcome {
     Wait,
     Continue,
     Done,
 }
-
 impl ToolState {
+    pub(super) fn with_open(matched: Option<MatchedOpen>) -> Self {
+        Self {
+            phase: ToolPhase::default(),
+            matched,
+        }
+    }
+    pub(super) fn is_buffer(&self) -> bool {
+        matches!(self.phase, ToolPhase::Buffer)
+    }
+    pub(super) fn is_json_args(&self) -> bool {
+        matches!(self.phase, ToolPhase::JsonArgs { .. })
+    }
     /// Whether `ToolCallStart` has already been emitted for this block.
     pub(super) fn started(&self) -> bool {
-        !matches!(self, Self::Start(_) | Self::Buffer | Self::BufferJson(_))
+        !matches!(
+            self.phase,
+            ToolPhase::Start(_) | ToolPhase::Buffer | ToolPhase::BufferJson(_)
+        )
     }
-
     /// Finds `closers` while respecting JSON strings and XTML attributes.
     pub(super) fn find_closer(
         &mut self,
         spec: &BlockSpec,
         closers: &Closers,
         slot: usize,
-        buf: &str,
+        (buf, lim): (&str, usize),
         eof: bool,
     ) -> Option<(usize, usize)> {
-        match self {
-            Self::Start(scans) if spec.xtml_attrs() => {
-                find_attr_closer(&mut scans[slot], closers, buf, eof)
+        let (m, head) = (self.matched.as_ref(), &buf[..lim]);
+        match &mut self.phase {
+            ToolPhase::Start(scans) if spec.xtml_attrs() => {
+                find_attr_closer(&mut scans[slot], closers, head, eof)
             }
-            Self::Buffer => {
-                let from = match spec.open.strip(buf) {
-                    Some((_, rest)) => buf.len() - rest.len(),
-                    None => spec.open.min_close_offset(buf),
-                };
-                find_tags_close(spec, closers, buf, from, eof)
+            p @ (ToolPhase::Buffer | ToolPhase::Start(_))
+                if matches!(p, ToolPhase::Buffer) || slot == 1 || spec.close.is_extended() =>
+            {
+                close_from_matched(m, &spec.open, &spec.close, buf, eof)
+                    .filter(|&from| from <= lim)
+                    .and_then(|from| match (&*p, &spec.body, slot) {
+                        (ToolPhase::Buffer, Body::Tags { .. }, _) | (_, Body::Json(_), 1) => {
+                            find_tags_close(spec, closers, head, from, eof)
+                        }
+                        _ => closers.find_from_for(head, from, eof),
+                    })
             }
-            Self::BufferJson(state) => state
-                .scan
-                .find_closer(closers, buf.get(state.scanned..).unwrap_or(""), eof)
-                .map(|(at, len)| (state.scanned + at, len)),
-            Self::Tags(TagState {
+            ToolPhase::BufferJson(s) => s.scan.find_closer_from(closers, head, s.scanned, eof),
+            ToolPhase::RelaxedJson(s) if slot == 1 => match &spec.body {
+                Body::Json(args) => s.find_closer(args, closers, head, eof),
+                _ => unreachable!(),
+            },
+            ToolPhase::Tags(TagState {
                 phase: TagPhase::ReadKey { scans, .. },
                 ..
-            }) if spec.xtml_attrs() => find_attr_closer(&mut scans[slot], closers, buf, eof),
-            Self::Tags(TagState {
+            }) if spec.xtml_attrs() => find_attr_closer(&mut scans[slot], closers, head, eof),
+            ToolPhase::Tags(TagState {
                 phase: TagPhase::DetectVal { meta, scan, .. },
                 ..
-            }) if meta.tag_type.is_structured() => scan.find_closer(closers, buf, eof),
-            _ => closers.find_for(buf, eof),
+            }) if meta.tag_type.is_structured() => scan.find_closer(closers, head, eof),
+            _ => closers.find_for(head, eof),
         }
     }
-
     /// Whether a header step finishes strictly before `limit`.
     pub(super) fn header_before(&self, spec: &BlockSpec, buf: &str, limit: usize) -> bool {
         let head = &buf[..limit];
-        if matches!(self, Self::Start(_)) {
-            let Some((_, rest)) = spec.open.strip(head) else {
+        if matches!(self.phase, ToolPhase::Start(_)) {
+            let Some((_, rest)) = strip_open(self.matched.as_ref(), spec, head) else {
                 return false;
             };
-            if let Body::Tags {
-                json_tag: Some([open, _]),
-                ..
-            } = &spec.body
-            {
-                let t = rest.trim_start();
-                return !t.is_empty() && (t.starts_with(open.as_str()) || !open.starts_with(t));
-            }
-            return !rest.is_empty();
+            return match &spec.body {
+                Body::Tags {
+                    json_tag: Some([open, _]),
+                    ..
+                } => {
+                    let t = rest.trim_start();
+                    !t.is_empty() && (t.starts_with(open.as_str()) || !open.starts_with(t))
+                }
+                Body::Json(args) if spec.close.is_extended() => {
+                    if !spec.open.is_self_delimiting()
+                        || json_wrapper_keys(spec.transform.as_ref()).is_some()
+                    {
+                        return false;
+                    }
+                    let c = head.len() - rest.len();
+                    matches!(
+                        check_json_start(&spec.close, args, head, c, false),
+                        JsonStart::Ready
+                    )
+                }
+                _ => !rest.is_empty(),
+            };
         }
         let (
-            Self::Tags(tags),
+            ToolPhase::Tags(tags),
             Body::Tags {
                 delims: Some(d), ..
             },
-        ) = (self, &spec.body)
+        ) = (&self.phase, &spec.body)
         else {
             return false;
         };
@@ -172,7 +200,6 @@ impl ToolState {
             _ => false,
         }
     }
-
     /// Advances the active tool-call block using `buf`.
     pub(super) fn step(
         &mut self,
@@ -183,18 +210,20 @@ impl ToolState {
         eof: bool,
         bounded: bool,
     ) -> StepOutcome {
-        match self {
-            Self::Start(_) => self.step_start(spec, buf, out, eof),
-            Self::Buffer => step_buffer(spec, args, buf, out, eof, bounded),
-            Self::BufferJson(state) => step_buffer_json(spec, args, state, buf, out, eof, bounded),
-            Self::RawJson => step_raw_json(spec, buf, out, eof),
-            Self::RelaxedJson(state) => step_relaxed(spec, state, buf, out, eof),
-            Self::Tags(_) => self.step_tags(spec, args, buf, out, eof),
-            Self::JsonArgs { .. } => self.step_json_args(spec, buf, out, eof),
-            Self::DrainClose => step_drain_close(spec, buf, eof),
+        let m = self.matched.as_ref();
+        match &mut self.phase {
+            ToolPhase::Start(_) => self.step_start(spec, buf, out, eof),
+            ToolPhase::Buffer => step_buffer(spec, m, args, buf, out, eof, bounded),
+            ToolPhase::BufferJson(s) => {
+                step_buffer_json(spec, m, args, s, buf, out, (eof, bounded))
+            }
+            ToolPhase::RawJson => step_raw_json(spec, buf, out, eof),
+            ToolPhase::RelaxedJson(state) => step_relaxed(spec, state, buf, out, eof),
+            ToolPhase::Tags(_) => self.step_tags(spec, args, buf, out, eof),
+            ToolPhase::JsonArgs { .. } => self.step_json_args(spec, buf, out, eof),
+            ToolPhase::DrainClose => step_drain_close(spec, buf, eof),
         }
     }
-
     /// Flushes a truncated tool call when generation finishes.
     pub(super) fn finish(
         &mut self,
@@ -204,37 +233,47 @@ impl ToolState {
         out: &mut Vec<ResponseEvent>,
         bounded: bool,
     ) {
-        match self {
-            Self::Start(_) | Self::Buffer | Self::BufferJson(_) => {
-                if let Some(calls) = parse_tool_in(spec, rest, rest.len(), arg_types, bounded) {
+        match &mut self.phase {
+            ToolPhase::Start(_) | ToolPhase::Buffer | ToolPhase::BufferJson(_) => {
+                if let Some(calls) = parse_tool_matched(
+                    spec,
+                    self.matched.as_ref(),
+                    rest,
+                    rest.len(),
+                    arg_types,
+                    bounded,
+                ) {
                     out.extend(calls.into_iter().map(ResponseEvent::ToolCall));
                 } else {
                     out.push(ResponseEvent::Content(rest.to_string()));
                 }
             }
-            Self::RawJson => {
+            ToolPhase::RawJson => {
                 let tail = rest.trim_end();
                 if !tail.is_empty() {
                     out.push(ResponseEvent::ToolCallArgs(tail.to_string()));
                 }
                 out.push(ResponseEvent::ToolCallEnd);
             }
-            Self::RelaxedJson(state) => finish_relaxed(state, rest, out),
-            Self::Tags(tags) => {
+            ToolPhase::RelaxedJson(state) => finish_relaxed(state, rest, out),
+            ToolPhase::Tags(tags) => {
                 finish_tags(tags, spec, arg_types, rest, out);
                 out.push(ResponseEvent::ToolCallEnd);
             }
-            Self::JsonArgs { .. } => {
+            ToolPhase::JsonArgs { .. } => {
                 if !rest.is_empty() {
                     out.push(ResponseEvent::ToolCallArgs(rest.to_string()));
                 }
                 out.push(ResponseEvent::ToolCallEnd);
             }
-            Self::DrainClose => {}
+            ToolPhase::DrainClose => {}
         }
         *self = Self::default();
     }
-
+    fn buffer(&mut self) -> StepOutcome {
+        self.phase = ToolPhase::Buffer;
+        StepOutcome::Continue
+    }
     fn step_start(
         &mut self,
         spec: &BlockSpec,
@@ -243,71 +282,61 @@ impl ToolState {
         eof: bool,
     ) -> StepOutcome {
         if spec.close.needs_buffer() {
-            *self = Self::Buffer;
-            return StepOutcome::Continue;
+            return self.buffer();
         }
+        let ext = spec.close.is_extended();
         match (&spec.open, &spec.body) {
+            (Opener::Pattern { .. }, Body::Json(args))
+                if !ext
+                    || (args.string_delims.is_empty()
+                        && !args.unquoted_keys
+                        && spec.open.is_self_delimiting()
+                        && json_wrapper_keys(spec.transform.as_ref()).is_none()) =>
+            {
+                self.start_pattern(spec, buf, out, eof)
+            }
             (
                 Opener::Pattern { .. },
                 Body::Tags {
                     delims: Some(_), ..
                 },
-            ) => self.start_pattern(spec, buf, out, false, eof),
-            (Opener::Pattern { .. }, Body::Json(_)) => {
-                self.start_pattern(spec, buf, out, true, eof)
-            }
+            ) if !ext => self.start_pattern(spec, buf, out, eof),
             (Opener::Literal(_), Body::Json(args))
-                if args.string_delims.is_empty() && !args.unquoted_keys =>
+                if !ext && args.string_delims.is_empty() && !args.unquoted_keys =>
             {
                 match json_wrapper_keys(spec.transform.as_ref()) {
                     Some((nk, ak)) => self.start_json_wrapper(spec, buf, out, nk, ak, eof),
-                    None => {
-                        *self = Self::Buffer;
-                        StepOutcome::Continue
-                    }
+                    None => self.buffer(),
                 }
             }
-            _ => {
-                *self = Self::Buffer;
-                StepOutcome::Continue
-            }
+            _ => self.buffer(),
         }
     }
-
     fn start_pattern(
         &mut self,
         spec: &BlockSpec,
         buf: &mut String,
         out: &mut Vec<ResponseEvent>,
-        expect_json: bool,
         eof: bool,
     ) -> StepOutcome {
-        let Some((mut caps, rest)) = spec.open.strip(buf) else {
-            let from = spec.open.min_close_offset(buf);
-            return match spec.close.find_from_for(buf, from, eof) {
-                Some(_) => {
-                    *self = Self::Buffer;
-                    StepOutcome::Continue
-                }
-                None => StepOutcome::Wait,
-            };
+        let Some((mut caps, rest)) = strip_open(self.matched.as_ref(), spec, buf) else {
+            if close_from_matched(self.matched.as_ref(), &spec.open, &spec.close, buf, eof)
+                .and_then(|from| spec.close.find_from_for(buf, from, eof))
+                .is_some()
+            {
+                return self.buffer();
+            }
+            return StepOutcome::Wait;
         };
         if rest.is_empty() {
             return StepOutcome::Wait;
         }
         let cut = buf.len() - rest.len();
-        if expect_json {
-            let trimmed = rest.trim_start();
-            let valid_start = trimmed
-                .as_bytes()
-                .first()
-                .is_some_and(|b| is_json_start(*b));
-            if !valid_start {
-                if spec.close.find_from_for(buf, cut, eof).is_some() {
-                    *self = Self::Buffer;
-                    return StepOutcome::Continue;
-                }
-                return StepOutcome::Wait;
+        if let Body::Json(args) = &spec.body {
+            match check_json_start(&spec.close, args, buf, cut, eof) {
+                JsonStart::Ready => {}
+                JsonStart::Wait => return StepOutcome::Wait,
+                JsonStart::Buffer => return self.buffer(),
             }
         }
         if let Body::Tags {
@@ -334,7 +363,7 @@ impl ToolState {
             let trimmed = trimmed_start.trim_end();
             if trimmed.starts_with(j_open.as_str()) {
                 let open_end = cut + ws + j_open.len();
-                *self = Self::BufferJson(BufJson {
+                self.phase = ToolPhase::BufferJson(BufJson {
                     open_end,
                     scanned: open_end,
                     scan: ObjScan::default(),
@@ -343,8 +372,7 @@ impl ToolState {
             }
             if !trimmed.is_empty() && j_open.starts_with(trimmed) {
                 if eof || close_at.is_some() {
-                    *self = Self::Buffer;
-                    return StepOutcome::Continue;
+                    return self.buffer();
                 }
                 return StepOutcome::Wait;
             }
@@ -353,8 +381,7 @@ impl ToolState {
             }
         }
         let Some(tmpl) = &spec.transform else {
-            *self = Self::Buffer;
-            return StepOutcome::Continue;
+            return self.buffer();
         };
         unescape_caps(spec, &mut caps);
         let Some((id, kind, name)) = transform_meta(tmpl, &caps) else {
@@ -365,9 +392,9 @@ impl ToolState {
             {
                 return self.start_json_wrapper(spec, buf, out, nk, ak, eof);
             }
-            *self = Self::Buffer;
-            return StepOutcome::Continue;
+            return self.buffer();
         };
+        self.matched = None;
         buf.drain(..cut);
         out.push(ResponseEvent::ToolCallStart {
             id,
@@ -377,7 +404,7 @@ impl ToolState {
         match &spec.body {
             Body::Tags { .. } => {
                 out.push(ResponseEvent::ToolCallArgs("{".into()));
-                *self = Self::Tags(TagState {
+                self.phase = ToolPhase::Tags(TagState {
                     tool: name,
                     phase: TagPhase::SeekKey { first: true },
                 });
@@ -385,16 +412,15 @@ impl ToolState {
             Body::Json(args) if args.string_delims.is_empty() && !args.unquoted_keys => {
                 let trim = buf.len() - buf.trim_start().len();
                 buf.drain(..trim);
-                *self = Self::RawJson;
+                self.phase = ToolPhase::RawJson;
             }
             Body::Json(_) => {
-                *self = Self::RelaxedJson(RelaxedState::default());
+                self.phase = ToolPhase::RelaxedJson(RelaxedState::default());
             }
             Body::Text => unreachable!(),
         }
         StepOutcome::Continue
     }
-
     fn start_json_wrapper(
         &mut self,
         spec: &BlockSpec,
@@ -404,32 +430,26 @@ impl ToolState {
         args_key: &str,
         eof: bool,
     ) -> StepOutcome {
-        let Some((_, rest)) = spec.open.strip(buf) else {
-            *self = Self::Buffer;
-            return StepOutcome::Continue;
+        let Some((_, rest)) = strip_open(self.matched.as_ref(), spec, buf) else {
+            return self.buffer();
         };
         let open_len = buf.len() - rest.len();
         match scan_json_header(rest, name_key, args_key) {
             HeaderScan::Wait => match spec.close.find_from_for(buf, open_len, eof) {
-                Some(_) => {
-                    *self = Self::Buffer;
-                    StepOutcome::Continue
-                }
+                Some(_) => self.buffer(),
                 None => StepOutcome::Wait,
             },
-            HeaderScan::Fallback => {
-                *self = Self::Buffer;
-                StepOutcome::Continue
-            }
+            HeaderScan::Fallback => self.buffer(),
             HeaderScan::Ready {
                 id,
                 kind,
                 name,
                 args_offset,
             } => {
+                self.matched = None;
                 buf.drain(..open_len + args_offset);
                 out.push(ResponseEvent::ToolCallStart { id, kind, name });
-                *self = Self::JsonArgs {
+                self.phase = ToolPhase::JsonArgs {
                     depth: 0,
                     in_str: false,
                     escaped: false,
@@ -439,7 +459,6 @@ impl ToolState {
             }
         }
     }
-
     fn step_tags(
         &mut self,
         spec: &BlockSpec,
@@ -456,7 +475,7 @@ impl ToolState {
         else {
             unreachable!()
         };
-        let Self::Tags(TagState { tool, phase }) = self else {
+        let ToolPhase::Tags(TagState { tool, phase }) = &mut self.phase else {
             unreachable!()
         };
         let safe_end = if eof {
@@ -706,7 +725,6 @@ impl ToolState {
             }
         }
     }
-
     fn step_json_args(
         &mut self,
         spec: &BlockSpec,
@@ -714,12 +732,12 @@ impl ToolState {
         out: &mut Vec<ResponseEvent>,
         eof: bool,
     ) -> StepOutcome {
-        let Self::JsonArgs {
+        let ToolPhase::JsonArgs {
             depth,
             in_str,
             escaped,
             started,
-        } = self
+        } = &mut self.phase
         else {
             unreachable!()
         };
@@ -761,7 +779,7 @@ impl ToolState {
             out.push(ResponseEvent::ToolCallArgs(buf[..cut].to_string()));
             out.push(ResponseEvent::ToolCallEnd);
             buf.drain(..cut);
-            *self = Self::DrainClose;
+            self.phase = ToolPhase::DrainClose;
             return StepOutcome::Continue;
         }
         if limit > 0 {
@@ -776,98 +794,6 @@ impl ToolState {
         StepOutcome::Wait
     }
 }
-
-fn step_buffer(
-    spec: &BlockSpec,
-    arg_types: &ArgTypes,
-    buf: &mut String,
-    out: &mut Vec<ResponseEvent>,
-    eof: bool,
-    bounded: bool,
-) -> StepOutcome {
-    let from = match spec.open.strip(buf) {
-        Some((_, rest)) => buf.len() - rest.len(),
-        None => spec.open.min_close_offset(buf),
-    };
-    let Some((at, len)) = find_tags_close(spec, &spec.close, buf, from, eof) else {
-        return StepOutcome::Wait;
-    };
-    let json_fallback = matches!(
-        &spec.body,
-        Body::Tags {
-            json_tag: Some([open, _]),
-            ..
-        } if buf[from..].trim_start().starts_with(open.as_str())
-    );
-    let is_tags = matches!(spec.body, Body::Tags { .. }) && !json_fallback;
-    if !eof && is_tags {
-        return StepOutcome::Wait;
-    }
-    let raw_end = at + len;
-    let context_end = if is_tags { buf.len() } else { raw_end };
-    match parse_tool_in(spec, &buf[..context_end], at, arg_types, bounded) {
-        Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
-        None => out.push(ResponseEvent::Content(buf[..raw_end].to_string())),
-    }
-    buf.drain(..raw_end);
-    StepOutcome::Done
-}
-
-fn step_buffer_json(
-    spec: &BlockSpec,
-    arg_types: &ArgTypes,
-    state: &mut BufJson,
-    buf: &mut String,
-    out: &mut Vec<ResponseEvent>,
-    eof: bool,
-    bounded: bool,
-) -> StepOutcome {
-    let Some(tail) = buf.get(state.scanned..) else {
-        return StepOutcome::Wait;
-    };
-    let hit = state
-        .scan
-        .find_closer(&spec.close, tail, eof)
-        .map(|(at, len)| (state.scanned + at, len))
-        .or_else(|| {
-            if !eof {
-                return None;
-            }
-            let mut probe = state.scan.clone();
-            probe.feed(tail);
-            probe
-                .in_str()
-                .then(|| spec.close.find_from_for(buf, state.open_end, true))
-                .flatten()
-        });
-    if let Some((at, len)) = hit {
-        let mut raw_end = at + len;
-        match parse_tool_in(spec, &buf[..raw_end], at, arg_types, bounded) {
-            Some(calls) => out.extend(calls.into_iter().map(ResponseEvent::ToolCall)),
-            None => {
-                if let Some((first_at, first_len)) =
-                    spec.close.find_from_for(buf, state.open_end, true)
-                    && first_at < at
-                {
-                    raw_end = first_at + first_len;
-                }
-                out.push(ResponseEvent::Content(buf[..raw_end].to_string()));
-            }
-        }
-        buf.drain(..raw_end);
-        return StepOutcome::Done;
-    }
-    if !eof {
-        let keep = spec.close.tail_hold(tail);
-        let emit = tail.len() - keep;
-        if emit > 0 {
-            state.scan.feed(&tail[..emit]);
-            state.scanned += emit;
-        }
-    }
-    StepOutcome::Wait
-}
-
 fn step_raw_json(
     spec: &BlockSpec,
     buf: &mut String,
@@ -883,15 +809,18 @@ fn step_raw_json(
         out.push(ResponseEvent::ToolCallEnd);
         return StepOutcome::Done;
     }
-    let keep = spec.close.tail_hold(buf);
-    let emit = buf.len() - keep;
+    let safe = &buf[..buf.len() - spec.close.tail_hold(buf)];
+    let emit = if spec.close.is_extended() {
+        safe.trim_end().len()
+    } else {
+        safe.len()
+    };
     if emit > 0 {
         out.push(ResponseEvent::ToolCallArgs(buf[..emit].to_string()));
         buf.drain(..emit);
     }
     StepOutcome::Wait
 }
-
 fn step_drain_close(spec: &BlockSpec, buf: &mut String, eof: bool) -> StepOutcome {
     if let Some((at, len)) = spec.close.find_for(buf, eof) {
         buf.drain(..at + len);
@@ -901,11 +830,9 @@ fn step_drain_close(spec: &BlockSpec, buf: &mut String, eof: bool) -> StepOutcom
     buf.drain(..buf.len() - keep);
     StepOutcome::Wait
 }
-
 fn arg_type(arg_types: &ArgTypes, tool: &str, key: &str) -> Option<ArgType> {
     arg_types.get(tool).and_then(|keys| keys.get(key).copied())
 }
-
 fn finish_tags(
     tags: &mut TagState,
     spec: &BlockSpec,
@@ -959,7 +886,6 @@ fn finish_tags(
         _ => out.push(ResponseEvent::ToolCallArgs("}".into())),
     }
 }
-
 fn next_after_val_open(
     delims: &TagDelims,
     first: bool,
@@ -982,14 +908,12 @@ fn next_after_val_open(
         }
     }
 }
-
 fn close_tags(buf: &mut String, out: &mut Vec<ResponseEvent>, drain: usize) -> StepOutcome {
     buf.drain(..drain);
     out.push(ResponseEvent::ToolCallArgs("}".into()));
     out.push(ResponseEvent::ToolCallEnd);
     StepOutcome::Done
 }
-
 fn reject_key(buf: &mut String, phase: &mut TagPhase, first: bool) -> StepOutcome {
     buf.drain(..buf.chars().next().map_or(1, char::len_utf8));
     *phase = TagPhase::SeekKey { first };
