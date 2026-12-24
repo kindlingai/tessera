@@ -7,7 +7,7 @@ use tessera_cuda_dflash::{MARKOV_ENTRIES as ALL, MARKOV_RULE as RULE};
 use tessera_gpukit::{backend::Backend, platform::Platform};
 use tessera_graph::{Act, DType, Dim, DimName::*, Graph};
 use tessera_interp::{Tensor as IT, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, named};
 use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Settings, lower};
 use tessera_rules as _;
 use tessera_run::open;
@@ -266,7 +266,13 @@ fn dflash_markov_suite() {
     assert!(has(&lo(&case_graph(3), &d121), ALL[1]) && has(&lo(&case_graph(9), &d121), ALL[9]));
     assert!(has(&lo(&case_graph(9), &d90), ALL[9]));
     for cfg in &cudas {
-        for (np, rk) in [(1usize, 64usize), (10, 64), (4, 8)] {
+        for (np, rk, w2_form) in [
+            (1usize, 64usize, "bf16"),
+            (10, 64, "bf16"),
+            (4, 8, "bf16"),
+            (1, 64, "int4_g32"),
+            (10, 64, "int4_g32"),
+        ] {
             let (pu, ru) = (np as u64, rk as u64);
             let m = Model::new(vec![Dim::fixed(Vocab, 600)]);
             let [emb, b3] = m.entry(ef, [pt(&[pu, ru], f), pt(&[pu, 3, 600], f)]);
@@ -274,8 +280,9 @@ fn dflash_markov_suite() {
             let cur = rs(&b3.slice(1, 1u64, 1u64), &[pu, 600]).add(&emb.scale(1.0).matmul(&w2));
             let g = m.finish([(Role::Tokens, &cur.top_k(1u64))]);
             let d = Device::guess(cfg)
-                .pinned(pins(BF16_FORM))
+                .pinned(pins(BF16_FORM).pin("w2", named(w2_form).unwrap()))
                 .with_compute(Compute::Bf16);
+            assert!(w2_form == "bf16" || has(&lo(&g, &d), ALL[9]));
             let mut du = d.clone();
             du.knobs = knobs(&["dspark_markov:step_fuse=0"]);
             let mut rng = Noise(13579 + pu + ru);
