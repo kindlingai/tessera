@@ -144,7 +144,7 @@ TESSERA_FN u32 ds_shfl_u32(u32 v, u32 off) {
 }
 
 TESSERA_FN float ds_warp_sum0(float v) {
-#if defined(TESSERA_HIP) && (defined(__gfx1200__) || defined(__gfx1201__)) && TESSERA_LANES == 32
+#if defined(TESSERA_HIP) && defined(__GFX12__) && TESSERA_LANES == 32
     return prim::wave_sum_f32(v);
 #else
 #pragma unroll
@@ -155,19 +155,20 @@ TESSERA_FN float ds_warp_sum0(float v) {
 #endif
 }
 
-TESSERA_FN float ds_tanh(float scaled) {
-#if DS_FAST_MATH
-#if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+TESSERA_FN float ds_tanh(float x) {
+#if defined(TESSERA_CUDA)
+    const float s = fminf(fmaxf(x, -8.0f), 8.0f);
+#if DS_FAST_MATH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     float t;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(scaled));
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(s));
     return t;
-#elif defined(TESSERA_HIP)
-    return prim::fast_tanh(scaled);
 #else
-    return tanhf(scaled);
+    return tanhf(s);
 #endif
+#elif defined(TESSERA_HIP) && DS_FAST_MATH
+    return prim::fast_tanh(x);
 #else
-    return tanhf(scaled);
+    return tanhf(x);
 #endif
 }
 
@@ -300,8 +301,7 @@ TESSERA_FN float ds_post(float base, float dot, u32 flags, float mult, float cap
         v *= mult;
     }
     if (cap > 0.0f) {
-        const float scaled = fminf(fmaxf(v * (1.0f / cap), -8.0f), 8.0f);
-        v = ds_tanh(scaled) * cap;
+        v = ds_tanh(v * (1.0f / cap)) * cap;
     }
     return ds_round(v, out_bf16);
 }
