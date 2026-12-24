@@ -38,7 +38,7 @@ tessera_lower::knob_table! {
     walk_waves = 8, knob 1..=32;
     conf_waves = 8, knob 1..=32;
     branch_waves = 8, knob 1..=32;
-    branch_k_tile = 0, knob 0..=4096;
+    branch_k_tile = 32, knob 0..=4096;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -196,67 +196,41 @@ fn rds_emits(k: &RocmShortlist, f: &dyn Stored) -> bool {
 
 fn rds_launches(k: &RocmShortlist, step: &Step) -> Vec<Launch> {
     let [d0, d1, d2, d3, d4, d5] = k.dims;
-    let fl = usize::from(k.flags);
-    let args = match k.kind {
-        Kind::Walk => {
-            let gumbel = if flag_u16(k.flags, 10) {
-                step.read(5)
-            } else {
-                step.read(0)
-            };
-            vec![
-                step.read(0),
-                step.read(1),
-                step.read(2),
-                step.read(3),
-                step.read(4),
-                gumbel,
-                step.out(),
-                Arg::count(d0),
-                Arg::count(d1),
-                Arg::count(d2),
-                Arg::count(d3),
-                Arg::count(d4),
-                Arg::count(d5),
-                Arg::count(fl),
-                Arg::count(k.mult_bits as usize),
-                Arg::count(k.cap_bits as usize),
-            ]
-        }
-        Kind::Conf => vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.read(4),
-            step.read(5),
-            step.out(),
-            Arg::count(d0),
-            Arg::count(d1),
-            Arg::count(d2),
-            Arg::count(d3),
-            Arg::count(d4),
-            Arg::count(d5),
-            Arg::count(fl),
-        ],
-        Kind::Branch => vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            step.out(),
-            Arg::count(d0),
-            Arg::count(d1),
-            Arg::count(d2),
-            Arg::count(d3),
-            Arg::count(k.strides[0]),
-            Arg::count(k.strides[1]),
-            Arg::count(k.k_tile),
-            Arg::count(fl),
-            Arg::count(k.mult_bits as usize),
-            Arg::count(k.cap_bits as usize),
-        ],
+    let (fl, m, c) = (
+        usize::from(k.flags),
+        k.mult_bits as usize,
+        k.cap_bits as usize,
+    );
+    let (n_in, tail): (usize, &[usize]) = match k.kind {
+        Kind::Walk => (5, &[d0, d1, d2, d3, d4, d5, fl, m, c]),
+        Kind::Conf => (6, &[d0, d1, d2, d3, d4, d5, fl]),
+        Kind::Branch => (
+            4,
+            &[
+                d0,
+                d1,
+                d2,
+                d3,
+                k.strides[0],
+                k.strides[1],
+                k.k_tile,
+                fl,
+                m,
+                c,
+            ],
+        ),
     };
+    let mut args = Vec::with_capacity(n_in + tail.len() + 2);
+    for i in 0..n_in {
+        args.push(step.read(i));
+    }
+    if k.kind == Kind::Walk {
+        args.push(step.read(if flag_u16(k.flags, 10) { 5 } else { 0 }));
+    }
+    args.push(step.out());
+    for &v in tail {
+        args.push(Arg::count(v));
+    }
     vec![Launch {
         args,
         shape: Shape::grid(k.grid(), k.threads()),
