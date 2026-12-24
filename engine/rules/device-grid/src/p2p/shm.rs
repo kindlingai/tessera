@@ -101,7 +101,7 @@ fn fill(table: &mut [u64], base: u64, stride: usize) {
     }
 }
 
-pub(super) fn open<D: Device>(
+pub(super) fn register<D: Device>(
     ctx: &D,
     boot: &mut dyn Transport,
     table: &mut [u64; MAX_RANKS],
@@ -110,18 +110,7 @@ pub(super) fn open<D: Device>(
     let (rank, ranks) = (boot.rank(), boot.ranks());
     let stride = area_bytes(ranks).next_multiple_of(4096);
     let total = ranks as usize * stride;
-    let owner = (rank == 0).then(|| create(ranks, stride, ack_offset(ranks)));
-    let path = match &owner {
-        Some(Ok((name, _))) => name.0.as_bytes(),
-        _ => &[],
-    };
-    let paths = boot.exchange(path)?;
-    let (name, map) = match owner {
-        Some(Ok((name, map))) => (Some(name), Ok(map)),
-        Some(Err(e)) => (None, Err(e)),
-        None => (None, join(paths.first().map_or(&[], Vec::as_slice), total)),
-    };
-    let local = map.map_err(Error::from).and_then(|map| {
+    let area = open(boot, stride, ack_offset(ranks), |map| {
         let base = ctx.register(map.base(), total)?;
         fill(&mut table[..ranks as usize], base, stride);
         Ok(ShmArea {
@@ -129,13 +118,7 @@ pub(super) fn open<D: Device>(
             map,
             acks: rank as usize * stride + ack_offset(ranks),
         })
-    });
-    let verdicts = boot.exchange(&[u8::from(local.is_ok())])?;
-    drop(name);
-    let area = local?;
-    if verdicts.len() != ranks as usize || verdicts.iter().any(|v| v.as_slice() != [1]) {
-        return Err(CommError::Fit("peer p2p shm registration failed".into()).into());
-    }
+    })?;
     if rank == 0 {
         eprintln!(
             "rank 0: p2p IPC unavailable ({reason}), using zero-copy host-mapped P2P (shm, {} MiB)",
@@ -143,6 +126,29 @@ pub(super) fn open<D: Device>(
         );
     }
     Ok(area)
+}
+
+pub(super) fn open<T>(
+    boot: &mut dyn Transport,
+    stride: usize,
+    offset: usize,
+    register: impl FnOnce(Mapped) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let (rank, ranks) = (boot.rank(), boot.ranks());
+    let total = ranks as usize * stride;
+    let owner = (rank == 0).then(|| create(ranks, stride, offset));
+    let path = match &owner {
+        Some(Ok((name, _))) => name.0.as_bytes(),
+        _ => &[],
+    };
+    let paths = boot.exchange(path)?;
+    let (_name, map) = match owner {
+        Some(Ok((name, map))) => (Some(name), Ok(map)),
+        Some(Err(e)) => (None, Err(e)),
+        None => (None, join(paths.first().map_or(&[], Vec::as_slice), total)),
+    };
+    let local = map.map_err(Error::from).and_then(register);
+    super::area::agree(boot, local, "peer p2p shm registration failed")
 }
 
 #[cfg(test)]

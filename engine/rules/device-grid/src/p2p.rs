@@ -5,13 +5,16 @@ use tessera_device::resident::{Error, Status, backend};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu, dispatch};
-use tessera_gpukit::device::{Device, DeviceBuffer, IpcHandle, cached_context};
+use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_p2p_ce::{DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe};
 use tessera_run::{AddNorm, HcPostSum, Sum};
 
+mod area;
+#[cfg(all(test, target_os = "linux"))]
+mod area_test;
 mod fused;
 #[cfg(test)]
 mod fused_test;
@@ -19,8 +22,9 @@ mod schedule;
 #[cfg(target_os = "linux")]
 mod shm;
 
+use area::Area;
 pub use fused::sum_plan;
-use fused::{FUSED_MAX_WIDTH, P2pKnobs, Peers};
+use fused::{FUSED_MAX_WIDTH, P2pKnobs};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
     VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched, intel_sched,
@@ -144,114 +148,6 @@ pub(crate) fn spin_limit(intel: bool, ticks: f64, spins: u64) -> u64 {
     }
 }
 
-enum Area<D: Device> {
-    Ipc {
-        _peers: Peers<D>,
-        buffer: DeviceBuffer<D>,
-    },
-    #[cfg(target_os = "linux")]
-    Shm(shm::ShmArea<D>),
-}
-
-impl<D: Device> Area<D> {
-    fn open(
-        ctx: &D,
-        boot: &mut dyn Transport,
-        resolved: &P2pKnobs,
-        table: &mut [u64; MAX_RANKS],
-    ) -> Result<Self, Error> {
-        let (rank, ranks) = (boot.rank(), boot.ranks());
-        let resident = resolved.resident && D::BACKEND == Gpu::Intel;
-        let page = ctx.resident_page(area_bytes(ranks));
-        let payload = resident_payload(resolved.one_shot_max);
-        // Page padding keeps every residency range aligned in bounds.
-        let area = DeviceBuffer::alloc(ctx, area_bytes(ranks).next_multiple_of(page))?;
-        area.zero()?;
-        let ack_stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
-        let acks = vec![BASE - 1; ranks as usize * ack_stride];
-        ctx.upload(
-            area.device_ptr() + ack_offset(ranks) as u64,
-            bytes_of(&acks),
-        )?;
-        ctx.finish()?;
-
-        let exported = ctx.ipc_export(area.device_ptr());
-        let mine: &[u8] = match &exported {
-            Ok(h) => &h.0,
-            Err(_) => &[],
-        };
-        let raw_handles = boot.exchange(mine)?;
-        exported?;
-        if raw_handles.len() != ranks as usize {
-            return Err(Error::Comm(CommError::Fit("handle count mismatch".into())));
-        }
-        if let Some(p) = raw_handles.iter().position(|raw| raw.len() != 64) {
-            return Err(Error::Comm(CommError::Fit(format!("rank {p} handle size"))));
-        }
-        table[rank as usize] = area.device_ptr();
-        let mut peers = Peers {
-            ctx: ctx.clone(),
-            opened: Vec::with_capacity(ranks as usize - 1),
-            resident: Vec::new(),
-        };
-        let mut open_err: Option<Error> = None;
-        let mut residency_err: Option<Error> = None;
-        for (p, raw) in raw_handles.iter().enumerate() {
-            if p == rank as usize {
-                continue;
-            }
-            let bytes: [u8; 64] = raw.as_slice().try_into().expect("64-byte handle");
-            match ctx.ipc_open(IpcHandle(bytes)) {
-                Ok(ptr) => {
-                    peers.opened.push(ptr);
-                    table[p] = ptr;
-                    // Best effort: residency must never fail the transport.
-                    if resident && residency_err.is_none() {
-                        for (off, len) in resident_ranges(ranks, payload, page) {
-                            match ctx.make_resident(ptr + off as u64, len) {
-                                Ok(()) => peers.resident.push((ptr + off as u64, len)),
-                                Err(e) => {
-                                    residency_err = Some(Error::Gpu(e));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    open_err = Some(e.into());
-                    break;
-                }
-            }
-        }
-        // Every rank reports open status so auto fallback stays synced.
-        let verdicts = boot.exchange(&[u8::from(open_err.is_none())])?;
-        if open_err.is_some()
-            || verdicts.len() != ranks as usize
-            || verdicts.iter().any(|v| v.as_slice() != [1])
-        {
-            let err =
-                open_err.unwrap_or_else(|| CommError::Fit("peer IPC open failed".into()).into());
-            #[cfg(target_os = "linux")]
-            if D::BACKEND == Gpu::Cuda {
-                drop(peers);
-                // Close every import before freeing exported memory.
-                boot.exchange(&[])?;
-                drop(area);
-                return shm::open(ctx, boot, table, err).map(Self::Shm);
-            }
-            return Err(err);
-        }
-        if let Some(e) = residency_err {
-            eprintln!("rank {rank}: peer residency unavailable, first-touch faults stay: {e}");
-        }
-        Ok(Self::Ipc {
-            _peers: peers,
-            buffer: area,
-        })
-    }
-}
-
 /// GPU all-reduce over IPC or mapped host memory.
 pub struct P2p<D: Device> {
     ctx: D,
@@ -369,9 +265,22 @@ where
             let what = format!("p2p rank {rank} of {ranks} (supports 2..={MAX_RANKS})");
             return Err(Error::Comm(CommError::Fit(what)));
         }
-        let mut resolved = resolve_knobs(knobs, &ctx.platform().arch);
+        let resolved = resolve_knobs(knobs, &ctx.platform().arch);
         let mut table = [0u64; MAX_RANKS];
         let area = Area::open(ctx, boot, &resolved, &mut table)?;
+        // All ranks must choose the same transport.
+        let local = Self::build(ctx, rank, ranks, resolved, area, table);
+        area::agree(boot, local, "peer p2p setup failed")
+    }
+
+    fn build(
+        ctx: &D,
+        rank: u32,
+        ranks: u32,
+        mut resolved: P2pKnobs,
+        area: Area<D>,
+        table: [u64; MAX_RANKS],
+    ) -> Result<Self, Error> {
         let shm = !matches!(area, Area::Ipc { .. });
         if shm {
             resolved.ce.0 = false;
@@ -430,6 +339,7 @@ where
         let rs_fp8_kernel = compile_wide(RS_FP8_ENTRY)?;
         // Fused consumers are Intel-only and best effort.
 
+        // A compile failure leaves the unfused path in place.
         let (sum_norm_kernel, sum_norm_bf16_kernel, hc_post_kernel, hc_post_bf16_kernel) =
             if D::BACKEND == Gpu::Intel {
                 let best = |entry: &'static str| match compile(entry) {
@@ -806,12 +716,12 @@ where
 
     fn sum(
         &mut self,
-        from: u64,
-        to: u64,
-        len: usize,
+        src: u64,
+        dst: u64,
+        elems: usize,
         wire: DType,
     ) -> Result<(), tessera_run::Error> {
-        self.sum_typed(from, to, len, wire, false)
+        self.sum_typed(src, dst, elems, wire, false)
     }
 
     fn wire(&self) -> DType {
