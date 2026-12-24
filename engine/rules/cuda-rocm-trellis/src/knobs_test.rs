@@ -486,6 +486,8 @@ fn rocm_small_m_schedule() {
         assert_entries(form, &plan, &[entry]);
         assert_eq!(grid(&plan, name).1, blocks);
         assert!(has_def(&plan, entry, sx), "m={m} missing DTR_SINGLE_X");
+        let step = plan.steps.iter().find(|s| s.kernel.name() == name).unwrap();
+        assert_eq!(step.kernel.needs().group_bytes, 12 * 1024);
     }
     dev.knobs.parse("rocm_trellis_mma:bf16_single_x=0").unwrap();
     assert!(!has_def(&low(&graph, 16, &dev), "rocm_dtr_pmul_k8_t1s", sx));
