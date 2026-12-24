@@ -202,14 +202,14 @@ fn rocm_live_parity(gs: &[Graph]) {
                 (0..ws.len()).for_each(|i| rt.load(i as u32, ws[i].view()).unwrap());
                 rt.run(&vs).unwrap().pop().unwrap()
             };
-            let off = ALL.iter().fold(d.clone(), |acc, &e| acc.without(e));
-            let (g0, b0) = (go(&d), go(&off));
+            let g0 = go(&d);
+            let base = || go(&ALL.iter().fold(d.clone(), |acc, &e| acc.without(e)));
             if tol > 0.0 {
-                let (x, y) = (g0.view().to_f32().unwrap(), b0.view().to_f32().unwrap());
+                let (x, y) = (g0.view().to_f32().unwrap(), base().view().to_f32().unwrap());
                 assert!(tessera_testkit::max_abs_diff(&x, &y) <= tol);
             } else {
-                let (x, y) = (g0.indices().unwrap(), b0.indices().unwrap());
-                assert!(x == y && w.is_none_or(|r| x == r.indices().unwrap()));
+                let y = w.map_or_else(|| base().indices().unwrap(), |r| r.indices().unwrap());
+                assert_eq!(g0.indices().unwrap(), y);
             }
         };
         for (bf, act) in [(true, BF), (false, F3)] {
