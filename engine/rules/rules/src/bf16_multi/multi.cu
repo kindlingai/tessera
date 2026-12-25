@@ -2,6 +2,7 @@
 
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "act.cuh"
 
 #if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
@@ -119,19 +120,6 @@ TESSERA_FN void bm_dot8_pair_split(
     acc1 = bm_dot4(acc1, h1.z, h1.w, x11);
 }
 
-TESSERA_FN float bm_act(float s, u32 mode, float a, float b) {
-    u32 op = mode & 3u;
-    if (op == 0u) return s;
-    if ((mode & 4u) != 0u) s = prim::round_bf16(s);
-    float x = s * a;
-    if ((mode & 8u) != 0u) x = prim::round_bf16(x);
-    if (op == 1u) return x / (1.0f + expf(-x));
-    if (op == 2u) {
-        if ((mode & 16u) != 0u) return b * prim::round_bf16(1.0f / (1.0f + expf(-x)));
-        return b / (1.0f + expf(-x));
-    }
-    return s;
-}
 
 TESSERA_FN void bm_store(void* yp, u64 idx, float v, bool y_bf16) {
     if (y_bf16) {

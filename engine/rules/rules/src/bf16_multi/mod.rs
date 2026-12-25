@@ -1,5 +1,6 @@
 //! Multi-output CUDA/ROCm BF16 decode GEMV sharing one activation row.
 
+mod cuda_prefill;
 mod prefill;
 mod site;
 
@@ -22,11 +23,13 @@ const MAX_NARROW_ROWS: usize = 16;
 const MAX_K: usize = (u32::MAX as usize) - 8192;
 const MAX_N: usize = (u32::MAX as usize) - 131_072;
 
+pub(super) const ACT_LOCAL: &[(&str, &str)] = &[("act.cuh", include_str!("act.cuh"))];
+
 tessera_device::device_module!(
     cuda_text,
-    cuda_source_with = Cuda("bf16_multi.kernel", SRC, &[])
+    cuda_source_with = Cuda("bf16_multi.kernel", SRC, ACT_LOCAL)
 );
-tessera_device::device_module!(rocm_text = Rocm("bf16_multi.kernel", SRC, &[]));
+tessera_device::device_module!(rocm_text = Rocm("bf16_multi.kernel", SRC, ACT_LOCAL));
 
 tessera_lower::knob_table! {
     kernel "cuda_bf16_multi" as MultiTune;

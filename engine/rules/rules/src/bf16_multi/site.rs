@@ -367,6 +367,7 @@ pub(crate) fn find_group_for(
 }
 
 pub(crate) struct SwigluSite {
+    pub(crate) g_mat: T,
     pub(crate) x: T,
     pub(crate) wg: T,
     pub(crate) wu: T,
@@ -466,6 +467,7 @@ pub(crate) fn match_swiglu_site(
             | (u32::from(u_bf16) << 2)
             | (u32::from(s_bf16) << 3);
         return Some(SwigluSite {
+            g_mat,
             x: gx,
             wg,
             wu,
