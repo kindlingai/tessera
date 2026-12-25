@@ -103,58 +103,72 @@ MHCM_UP_KERNEL(mhcm_up_q8_m2, 2u, true)
 MHCM_UP_KERNEL(mhcm_up_q8_m4, 4u, true)
 MHCM_UP_KERNEL(mhcm_up_q8_gen, 0u, true)
 
-// Fused HyperConn down and inject GEMV tiled by 4 rows.
-template <uint M>
+// Fused HyperConn down and inject GEMV.
+template <uint C, uint M>
 static inline void mhcm_down_inj_body(
     device const float *hn, device const uchar *w_dn, device const uchar *w_inj,
     device float *out_inj, device float *out_dn, uint rows, uint k, uint n_dn, uint n_inj,
     float s1_dn, float s1_inj, float s2_inj, uint q8_mask, uint2 tg, uint tid, threadgroup float *ws) {
-    uint r0 = tg.y * MHCM_RM;
-    if (tg.x >= n_dn + n_inj || r0 >= rows) return;
-    bool is_inj = tg.x >= n_dn, use_q8 = is_inj ? ((q8_mask & 2u) != 0u) : ((q8_mask & 1u) != 0u);
-    uint col = is_inj ? (tg.x - n_dn) : tg.x, sg = tid >> 5u, lane = tid & 31u;
-    device const uchar *w = is_inj ? w_inj : w_dn;
+    uint r0 = tg.y * MHCM_RM, c0 = tg.x * C;
+    if (c0 >= n_dn + n_inj || r0 >= rows) return;
+    uint sg = tid >> 5u, lane = tid & 31u;
     constexpr uint CAP = (M == 0u) ? MHCM_RM : M;
     uint mr = (M == 0u) ? min(MHCM_RM, rows - r0) : M;
-    float acc[CAP];
+    bool dn_q8 = (q8_mask & 1u) != 0u, inj_q8 = (q8_mask & 2u) != 0u;
+    float acc[C][CAP];
     #pragma unroll
-    for (uint r = 0u; r < CAP; r++) acc[r] = 0.0f;
+    for (uint c = 0u; c < C; c++) for (uint r = 0u; r < CAP; r++) acc[c][r] = 0.0f;
     for (uint i = tid * 8u; i < k; i += MHCM_DI_THREADS * 8u) {
-        float4 w0, w1;
-        if (use_q8) mhcm_w8<true>(w, ulong(col), k, i, w0, w1); else mhcm_w8<false>(w, ulong(col), k, i, w0, w1);
+        float4 w0[C], w1[C];
+        #pragma unroll
+        for (uint c = 0u; c < C; c++) {
+            uint gc = c0 + c;
+            if (gc < n_dn + n_inj) {
+                bool inj = gc >= n_dn, q8 = inj ? inj_q8 : dn_q8;
+                device const uchar *w = inj ? w_inj : w_dn;
+                ulong col = inj ? ulong(gc - n_dn) : ulong(gc);
+                if (q8) mhcm_w8<true>(w, col, k, i, w0[c], w1[c]); else mhcm_w8<false>(w, col, k, i, w0[c], w1[c]);
+            } else { w0[c] = float4(0.0f); w1[c] = float4(0.0f); }
+        }
         #pragma unroll
         for (uint r = 0u; r < CAP; r++) if (M != 0u || r < mr) {
             device const float *xp = hn + ulong(r0 + r) * k + i;
-            acc[r] += dot(*(device const float4 *)xp, w0) + dot(*(device const float4 *)(xp + 4u), w1);
+            float4 x0 = *(device const float4 *)xp, x1 = *(device const float4 *)(xp + 4u);
+            #pragma unroll
+            for (uint c = 0u; c < C; c++) acc[c][r] += dot(x0, w0[c]) + dot(x1, w1[c]);
         }
     }
     #pragma unroll
-    for (uint r = 0u; r < CAP; r++) if (M != 0u || r < mr) {
-        float v = simd_sum(acc[r]); if (lane == 0u) ws[r * MHCM_DI_SIMDS + sg] = v;
+    for (uint c = 0u; c < C; c++) for (uint r = 0u; r < CAP; r++) if (M != 0u || r < mr) {
+        float v = simd_sum(acc[c][r]); if (lane == 0u) ws[(c * CAP + r) * MHCM_DI_SIMDS + sg] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < mr) {
-        uint b = tid * MHCM_DI_SIMDS;
-        float sum = ws[b] + ws[b + 1u] + ws[b + 2u] + ws[b + 3u] + ws[b + 4u] + ws[b + 5u] + ws[b + 6u] + ws[b + 7u];
-        ulong row = ulong(r0 + tid);
-        if (is_inj) out_inj[row * n_inj + col] = (1.0f / (1.0f + exp(-(sum * s1_inj)))) * s2_inj;
-        else { float t = sum * s1_dn; out_dn[row * n_dn + col] = t / (1.0f + exp(-t)); }
+    if (tid < C * CAP) {
+        uint ci = tid / CAP, rr = tid - ci * CAP, gc = c0 + ci;
+        if ((M != 0u || rr < mr) && gc < n_dn + n_inj) {
+            uint b = tid * MHCM_DI_SIMDS;
+            float sum = ws[b] + ws[b + 1u] + ws[b + 2u] + ws[b + 3u] + ws[b + 4u] + ws[b + 5u] + ws[b + 6u] + ws[b + 7u];
+            ulong row = ulong(r0 + rr);
+            if (gc >= n_dn) out_inj[row * n_inj + (gc - n_dn)] = (1.0f / (1.0f + exp(-(sum * s1_inj)))) * s2_inj;
+            else { float t = sum * s1_dn; out_dn[row * n_dn + gc] = t / (1.0f + exp(-t)); }
+        }
     }
 }
 
-#define MHCM_DI_KERNEL(NAME, M) kernel void NAME(device const float *hn [[buffer(0)]], \
+#define MHCM_DI_KERNEL(NAME, C, M) kernel void NAME(device const float *hn [[buffer(0)]], \
     device const uchar *wd [[buffer(1)]], device const uchar *wi [[buffer(2)]], device float *oi [[buffer(3)]], \
     device float *od [[buffer(4)]], constant uint &r [[buffer(5)]], constant uint &k [[buffer(6)]], \
     constant uint &nd [[buffer(7)]], constant uint &ni [[buffer(8)]], constant float &sd [[buffer(9)]], \
     constant float &si [[buffer(10)]], constant float &s2 [[buffer(11)]], constant uint &qm [[buffer(12)]], \
     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup float ws[(M == 0u ? MHCM_RM : M) * MHCM_DI_SIMDS]; \
-    mhcm_down_inj_body<M>(hn, wd, wi, oi, od, r, k, nd, ni, sd, si, s2, qm, tg, tid, ws); }
+    threadgroup float ws[C * (M == 0u ? MHCM_RM : M) * MHCM_DI_SIMDS]; \
+    mhcm_down_inj_body<C, M>(hn, wd, wi, oi, od, r, k, nd, ni, sd, si, s2, qm, tg, tid, ws); }
 
-MHCM_DI_KERNEL(mhcm_down_inj_m1, 1u)
-MHCM_DI_KERNEL(mhcm_down_inj_m2, 2u)
-MHCM_DI_KERNEL(mhcm_down_inj_m4, 4u)
-MHCM_DI_KERNEL(mhcm_down_inj_gen, 0u)
+MHCM_DI_KERNEL(mhcm_down_inj_m1, 1u, 1u)
+MHCM_DI_KERNEL(mhcm_down_inj_m2, 1u, 2u)
+MHCM_DI_KERNEL(mhcm_down_inj_m4, 1u, 4u)
+MHCM_DI_KERNEL(mhcm_down_inj_gen, 1u, 0u)
+MHCM_DI_KERNEL(mhcm_down_inj_2c4, 2u, 0u)
 
 static inline void mhc_store1(device uchar *p, ulong off, float v, uint bf16) {
     if (bf16 != 0u) ((device ushort *)p)[off] = to_bf16(v); else ((device float *)p)[off] = v;
@@ -318,8 +332,8 @@ kernel void mhcm_cast_bf16(
 kernel void mhcm_deq_q8_bf16(
     device const uchar *w [[buffer(0)]], device bfloat4 *out [[buffer(1)]], constant uint &blocks [[buffer(2)]],
     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    for (uint p = 0u; p < 4u; ++p) {
-        ulong gid = ulong(tg) * 1024ul + ulong(p) * 256ul + tid, blk = gid >> 3u;
+    for (uint p = 0u; p < 16u; ++p) {
+        ulong gid = ulong(tg) * 4096ul + ulong(p) * 256ul + tid, blk = gid >> 3u;
         if (blk >= blocks) return;
         device const uchar *b = w + blk * 34ull;
         float sc = float(*(device const half *)b);
@@ -358,38 +372,39 @@ static inline void mhcm_nax_tile(
     tot.store(tc);
 }
 
-template <uint BM, uint BN, uint NSG>
+template <typename XType, uint BM, uint BN, uint NSG, uint BAND>
 static inline void mhcm_up_nax_body(
-    device const bfloat *down, device const bfloat *w, device const float *hn,
+    device const XType *down, device const bfloat *w, device const float *hn,
     device float *out, uint rows, uint hidden, uint k, uint tg) {
-    uint gm = (rows + BM - 1u) / BM, gn = (hidden + BN - 1u) / BN, band = min(8u, gm);
+    uint gm = (rows + BM - 1u) / BM, gn = (hidden + BN - 1u) / BN, band = min(BAND, gm);
     uint bs = band * gn, bid = tg / bs, rem = tg - bid * bs, rb = min(band, gm - bid * band), ct = rem / rb;
     uint row0 = (bid * band + rem - ct * rb) * BM, col0 = ct * BN;
     constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_length_v<int>, false, true, true, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
     if (row0 + BM <= rows && col0 + BN <= hidden) {
-        using Ta = tensor<device bfloat, extents<int32_t, dynamic_extent, int(BM)>, tensor_inline>;
+        using Ta = tensor<device XType, extents<int32_t, dynamic_extent, int(BM)>, tensor_inline>;
         using Tb = tensor<device bfloat, extents<int32_t, dynamic_extent, int(BN)>, tensor_inline>;
         using Tc = tensor<device float, extents<int32_t, int(BN), int(BM)>, tensor_inline>;
         mhcm_nax_tile<BM, BN, true, Ta, Tb, Tc>(op,
-            Ta((device bfloat *)(down + ulong(row0) * k), extents<int32_t, dynamic_extent, int(BM)>(int(k)), array<int32_t, 2>({1, int(k)})),
+            Ta((device XType *)(down + ulong(row0) * k), extents<int32_t, dynamic_extent, int(BM)>(int(k)), array<int32_t, 2>({1, int(k)})),
             w, hn, Tc(out + ulong(row0) * hidden + col0, extents<int32_t, int(BN), int(BM)>(), array<int32_t, 2>({1, int(hidden)})),
             row0, col0, BM, BN, hidden, k);
         return;
     }
     uint rem_m = min(BM, rows - row0), rem_n = min(BN, hidden - col0);
-    using Da = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
+    using Da = tensor<device XType, dextents<int32_t, 2>, tensor_inline>;
+    using Db = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
     using Dc = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
-    mhcm_nax_tile<BM, BN, false, Da, Da, Dc>(op,
-        Da((device bfloat *)(down + ulong(row0) * k), dextents<int32_t, 2>(int(k), int(rem_m)), array<int32_t, 2>({1, int(k)})),
+    mhcm_nax_tile<BM, BN, false, Da, Db, Dc>(op,
+        Da((device XType *)(down + ulong(row0) * k), dextents<int32_t, 2>(int(k), int(rem_m)), array<int32_t, 2>({1, int(k)})),
         w, hn, Dc(out + ulong(row0) * hidden + col0, dextents<int32_t, 2>(int(rem_n), int(rem_m)), array<int32_t, 2>({1, int(hidden)})),
         row0, col0, rem_m, rem_n, hidden, k);
 }
 
-#define MHCM_NAX_KERNEL(NAME, BM, BN, NSG) kernel void NAME(device const bfloat *d [[buffer(0)]], \
+#define MHCM_NAX_KERNEL(NAME, XT, BM, BN, NSG, BAND) kernel void NAME(device const XT *d [[buffer(0)]], \
     device const bfloat *w [[buffer(1)]], device const float *h [[buffer(2)]], device float *o [[buffer(3)]], \
     constant uint &r [[buffer(4)]], constant uint &hd [[buffer(5)]], constant uint &k [[buffer(6)]], \
-    uint tg [[threadgroup_position_in_grid]]) { mhcm_up_nax_body<BM, BN, NSG>(d, w, h, o, r, hd, k, tg); }
-MHCM_NAX_KERNEL(mhcm_up_nax_32x64, 32u, 64u, 4u)
-MHCM_NAX_KERNEL(mhcm_up_nax_64x64, 64u, 64u, 8u)
+    uint tg [[threadgroup_position_in_grid]]) { mhcm_up_nax_body<XT, BM, BN, NSG, BAND>(d, w, h, o, r, hd, k, tg); }
+MHCM_NAX_KERNEL(mhcm_up_nax_16x64, float, 16u, 64u, 2u, 1u)
+MHCM_NAX_KERNEL(mhcm_up_nax_64x64, bfloat, 64u, 64u, 8u, 8u)
 #endif

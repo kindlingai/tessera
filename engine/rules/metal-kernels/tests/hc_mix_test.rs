@@ -249,19 +249,25 @@ fn hc_mix_parity() {
     }
     if Device::guess(&s).platform.arch.starts_with("applegpu_g17") {
         let dn = dev_q8.clone().with_compute(Compute::Bf16);
-        for &(r, h, k, w) in &[
-            (33, 130, 64, "mhcm_up_nax_32x64"),
-            (64, 2048, 256, "mhcm_up_nax_32x64"),
-            (640, 2048, 256, "mhcm_up_nax_64x64"),
+        let db = dev.clone().with_compute(Compute::Bf16);
+        let e16 = &["mhcm_deq_q8_bf16", "mhcm_up_nax_16x64"];
+        let e64 = &["mhcm_cast_bf16", "mhcm_deq_q8_bf16", "mhcm_up_nax_64x64"];
+        for &(r, h, k) in &[
+            (24, 2048, 256),
+            (33, 130, 64),
+            (64, 2048, 256),
+            (512, 2048, 256),
         ] {
-            check_up(
-                (&s, &dn, q8),
-                (r, h, k, None),
-                &["mhcm_cast_bf16", "mhcm_deq_q8_bf16", w],
-                2e-2,
-                &mut rng,
-            );
+            check_up((&s, &dn, q8), (r, h, k, None), e16, 2e-2, &mut rng);
         }
+        check_up(
+            (&s, &db, BF16_FORM),
+            (24, 2048, 256, None),
+            &["mhcm_up_nax_16x64"],
+            2e-2,
+            &mut rng,
+        );
+        check_up((&s, &dn, q8), (640, 2048, 256, None), e64, 2e-2, &mut rng);
     }
     let mut rng = Noise(0x5566_7788);
     for &(r, h, k, inf, w) in &[
@@ -269,14 +275,17 @@ fn hc_mix_parity() {
         (1, 2048, 256, false, "mhcm_down_inj_m1"),
         (4, 2048, 256, true, "mhcm_down_inj_m4"),
         (3, 128, 32, false, "mhcm_down_inj_gen"),
+        (17, 128, 33, true, "mhcm_down_inj_2c4"),
     ] {
         check_di((&s, &dev, BF16_FORM), (r, h, k, inf), w, 5e-4, &mut rng);
     }
     let dev_di = Device::guess(&s).pinned(Pins::all(BF16_FORM).pin("down", q8));
     for &(r, w) in &[
         (1, "mhcm_down_inj_m1"),
-        (16, "mhcm_down_inj_m4"),
         (13, "mhcm_down_inj_gen"),
+        (16, "mhcm_down_inj_2c4"),
+        (24, "mhcm_down_inj_2c4"),
+        (32, "mhcm_down_inj_2c4"),
     ] {
         check_di((&s, &dev_di, q8), (r, 2048, 256, true), w, 1e-3, &mut rng);
     }
