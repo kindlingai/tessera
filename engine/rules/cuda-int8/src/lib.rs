@@ -91,6 +91,7 @@ tessera_lower::knob_table! {
     a8_min_n, knob 0..=8192, unset;
     a8_min_k = 257, knob 0..=8192;
     a8_max_aspect = 4, knob 0..=64;
+    a8_ahead = 1, knob 0..=1;
 }
 
 /// Each int8 group form and its group size.
@@ -106,6 +107,9 @@ const TILE: [usize; 2] = [128, 128];
 
 /// Inputs one matmul stage reads.
 const STAGE: usize = 128;
+
+/// Two stages of operands plus one of raw weights.
+const AHEAD_SHARED: usize = 2 * (2 * TILE[1] * STAGE + 3072) + TILE[1] * (STAGE + 16);
 
 /// Kernel execution path for one matmul shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,7 +174,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream, self.a8))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream, self.a8, self.ahead))),
     row_plan = int8g_row_plan(self),
     slice_rows = int8g_slice_rows(self, rows),
 )]
@@ -194,6 +198,8 @@ struct Int8G {
     sm_half_x: bool,
     mv_stream: bool,
     a8: bool,
+    /// Whether the tall tile loads two slots ahead.
+    ahead: bool,
     units: usize,
     form: &'static dyn Stored,
 }
@@ -217,6 +223,10 @@ impl Int8G {
 
 fn kernel_needs(k: &Int8G) -> Needs {
     match k.mode {
+        Mode::Tall if k.ahead => Needs {
+            dynamic_shared: AHEAD_SHARED,
+            ..needs(Backend::Cuda, 0, 256)
+        },
         Mode::Tall => {
             let row = k.stage_row();
             let stages = if k.fast_pipe { 2 } else { 1 };
@@ -296,6 +306,9 @@ fn kernel_source(k: &Int8G) -> Source {
     if k.a8 {
         defs.push(("I8G_A8", 1));
     }
+    if k.ahead {
+        defs.push(("I8G_AHEAD", 1));
+    }
     if !k.k.is_multiple_of(tail_align) {
         defs.push(("I8G_TAIL", 1));
     }
@@ -305,7 +318,11 @@ fn kernel_source(k: &Int8G) -> Source {
     if k.io[1] {
         defs.push(("Y_BF16", 1));
     }
-    cuda_source_with(entry_for(k.m, k.mode, k.ks, k.sm_mt48), defs)
+    let entry = match k.ahead {
+        true => "tessera_i8g_ahead",
+        false => entry_for(k.m, k.mode, k.ks, k.sm_mt48),
+    };
+    cuda_source_with(entry, defs)
 }
 
 fn kernel_shape(k: &Int8G) -> Shape {
@@ -757,6 +774,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             };
         let fast_pipe =
             tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());
+        let ahead = a8
+            && mode == Mode::Tall
+            && fast_pipe
+            && group == 32
+            && site.k.is_multiple_of(2 * STAGE)
+            && tree.chip.starts_with("sm_12")
+            && tune.a8_ahead() != 0;
         let kernel = Int8G {
             m: site.m,
             n: site.n,
@@ -775,6 +799,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             sm_half_x,
             mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             a8,
+            ahead,
             units: tree.units,
             form: site.form,
         };

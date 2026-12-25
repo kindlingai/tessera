@@ -11,6 +11,9 @@
 #ifndef I8G_TAIL
 #define I8G_TAIL 0
 #endif
+#ifndef I8G_AHEAD
+#define I8G_AHEAD 0
+#endif
 #ifndef I8G_A8_PREP_THREADS
 #define I8G_A8_PREP_THREADS 256u
 #endif
@@ -231,6 +234,272 @@ TESSERA_FN void i8g_a8_stage_mm(const u8 (*sw)[SW_S], u32 sw_off, const u32 (*sx
         }
     }
 }
+
+#if I8G_AHEAD
+
+// Byte offsets: scales, stage bias, x, x ratios, raw weights.
+constexpr u32 AH_WS = 32768u, AH_C = 36864u, AH_X = 37888u, AH_R = 70656u, AH_RAW = 71680u;
+// Seeded sums read as the float AH_BIAS plus sum.
+constexpr u32 AH_SEED = 0x4B080000u;
+constexpr float AH_BIAS = 8912896.0f;
+
+TESSERA_FN void i8g_mma_seed(int (&d)[4], const u32 (&a)[4], u32 b0, u32 b1, const u32 (&c)[4]) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(c[0]), "r"(c[1]),
+          "r"(c[2]), "r"(c[3]));
+}
+
+TESSERA_FN void i8g_ld_f4(float* v, u32 at) {
+    asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]) : "r"(at));
+}
+
+TESSERA_FN void i8g_ld_w4(u32* v, u32 at) {
+    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(at));
+}
+
+TESSERA_FN void i8g_st_w4(u32 at, const u32* v) {
+    asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};"
+                 :: "r"(at), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]));
+}
+
+TESSERA_FN void i8g_st_f1(u32 at, float v, bool ok) {
+    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %2, 0;\n\t@p st.shared.f32 [%0], %1;\n\t}"
+                 :: "r"(at), "f"(v), "r"(u32(ok)));
+}
+
+// Leaves `v` as it is unless `ok`.
+TESSERA_FN void i8g_ld_g1(float& v, const float* at, bool ok) {
+    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %2, 0;\n\t@p ld.global.nc.f32 %0, [%1];\n\t}"
+                 : "+f"(v) : "l"(at), "r"(u32(ok)));
+}
+
+TESSERA_FN void i8g_cp16(u32 dst, const u8* src, bool ok) {
+    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %2, 0;\n\t"
+                 "@p cp.async.cg.shared.global [%0], [%1], 16;\n\t}"
+                 :: "r"(dst), "l"(src), "r"(u32(ok)));
+}
+
+// Volatile, so the compiler keeps it in its slot.
+TESSERA_FN float i8g_max(float a, float b) {
+    float r;
+    asm volatile("max.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+// Tall tile: 16 slots of four MMAs, loads run ahead.
+TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k, u32 sw,
+                          u8* raw_smem) {
+    u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, wn = warp & 3u, wm = warp >> 2u;
+    u32 chunks = k >> 7u, sb = static_cast<u32>(__cvta_generic_to_shared(raw_smem)), bx, by;
+    matmul::swizzle((n + 127u) >> 7u, (m + 127u) >> 7u, blockIdx.x, blockIdx.y, bx, by, sw);
+    u32 n0 = bx << 7u, r0 = by << 7u;
+    const u8* xq = reinterpret_cast<const u8*>(x);
+
+    // A warp copies 16 raw rows, nine pieces each.
+    u32 row_bytes = chunks * A8_CB, wd = sb + AH_RAW + 2304u * warp + 16u * lane, wo[5];
+    const u8* wt = w + u64(n0 + 16u * warp) * row_bytes;
+    int wl = 9 * (int(n - n0) - int(16u * warp)) - int(lane);
+#pragma unroll
+    for (u32 j = 0u; j < 5u; j++) {
+        u32 at = 32u * j + lane;
+        wo[j] = at / 9u * row_bytes + at % 9u * 16u;
+    }
+    auto copy_w = [&](u32 ch, u32 j, bool ok) {
+        bool mine = int(32u * j) < wl && (j < 4u || lane < 16u);
+        i8g_cp16(wd + 512u * j, wt + ((ch * A8_CB) & ~15u) + u64(wo[j]), ok && mine);
+    };
+    u32 lr = tid >> 3u, lc = (tid & 7u) << 4u;
+    u32 xd = sb + AH_X + lr * 128u + (lc ^ ((lr & 7u) << 4u));
+    const u8* xt = xq + u64(r0 + lr) * k + lc;
+    int xl = int(m - r0) - int(lr);
+    auto copy_x = [&](u32 ch, u32 b, u32 j, bool ok) {
+        i8g_cp16(xd + b * 16384u + 4096u * j, xt + u64(32u * j) * k + (ch << 7u),
+                 ok && int(32u * j) < xl);
+    };
+
+    // Two threads realign a weight row, two groups each.
+    u32 wr = tid >> 1u, wh = tid & 1u, col = (wr & 7u) * 16u + ((wr >> 3u) & 3u) * 4u, raw[20];
+    u32 rs = sb + AH_RAW + wr * 144u + wh * 64u, pd = sb + wr * 128u;
+    u32 sd = sb + AH_WS + (wr >> 5u) * 512u + wh * 256u + col, cd = sb + AH_C + (wr >> 5u) * 128u + col;
+    float ws_sum = 0.0f;
+    auto take_w = [&](u32 i) { i8g_ld_w4(raw + 4u * i, rs + 16u * i); };
+    auto put_w = [&](u32 b, u32 half) {
+        u32 u[10], q[9], v[8];
+#pragma unroll
+        for (u32 i = 0u; i < 10u; i++) u[i] = raw[8u * half + i + (b != 0u ? 2u : 0u)];
+#pragma unroll
+        for (u32 i = 0u; i < 9u; i++) q[i] = wh != 0u ? u[i + 1u] : u[i];
+#pragma unroll
+        for (u32 i = 0u; i < 8u; i++) v[i] = half == 0u ? __byte_perm(q[i], q[i + 1u], 0x5432u) : q[i + 1u];
+#pragma unroll
+        for (u32 c = 0u; c < 2u; c++) {
+            u32 piece = (4u * wh + 2u * half + c) ^ (wr & 7u);
+            i8g_st_w4(pd + b * 16384u + piece * 16u, v + 4u * c);
+        }
+        float s = mma::f16_to_f32(static_cast<u16>(half == 0u ? q[0] : q[0] >> 16u));
+        i8g_st_f1(sd + b * 2048u + half * 128u, s, true);
+        ws_sum = half == 0u ? s : ws_sum + s;
+    };
+    // The seed bias of a whole stage, per output.
+    auto put_c = [&](u32 b) {
+        float all = ws_sum + __shfl_xor_sync(0xFFFFFFFFu, ws_sum, 1u);
+        i8g_st_f1(cd + b * 512u, all * -AH_BIAS, wh == 0u);
+    };
+
+    // Running x scale: never 2^-24 below the row's largest.
+    bool mine = tid < 128u && r0 + tid < m;
+    const float* xs = reinterpret_cast<const float*>(xq + u64(m) * k) + r0 + tid;
+    float run = 0.0f, top = 7.8886e-31f, nxt = 0.0f;
+    u32 rd = sb + AH_R + (tid >> 6u) * 256u + ((tid >> 1u) & 3u) * 64u + ((tid >> 3u) & 7u) * 8u + (tid & 1u) * 4u;
+    auto ratio = [&](u32 ch, u32 b) {
+        top = i8g_max(top, nxt);
+        float now = i8g_max(nxt, top * 5.9604645e-8f);
+        i8g_st_f1(rd + b * 512u, ch < chunks ? run * i8g_a8_rcp(now) : run, tid < 128u);
+        run = now;
+        i8g_ld_g1(nxt, xs + u64(ch + 1u) * m, mine && ch + 1u < chunks);
+    };
+
+    // Loads for slot `s` of the stage in buffer `b`.
+    u32 wa[4], xa[4], wz = ((lane >> 4u) ^ (lane & 7u)) << 4u, xz = (((lane >> 3u) & 1u) ^ (lane & 7u)) << 4u;
+#pragma unroll
+    for (u32 g = 0u; g < 4u; g++) {
+        wa[g] = sb + ((wn << 5u) + (lane & 15u)) * 128u + ((g << 5u) ^ wz);
+        xa[g] = sb + AH_X + ((wm << 6u) + ((lane >> 4u) << 3u) + (lane & 7u)) * 128u + ((g << 5u) ^ xz);
+    }
+    u32 sa = sb + AH_WS + wn * 512u + (lane >> 2u) * 16u, ca = sb + AH_C + wn * 128u + (lane >> 2u) * 16u;
+    u32 ra = sb + AH_R + wm * 256u + (lane & 3u) * 64u;
+    u32 a[2][2][4], f[4][4];
+    float ws[2][4], c[4], r[4][4];
+    auto ahead = [&](u32 b, u32 s) {
+        u32 g = s >> 2u, h = s & 3u;
+        prefill_ldm4_off(f[h], xa[g] + b * 16384u + h * 2048u);
+        if (h == 0u) {
+            prefill_ldm4_off(a[g & 1u][0], wa[g] + b * 16384u);
+            prefill_ldm4_off(a[g & 1u][1], wa[g] + b * 16384u + 2048u);
+        }
+        if (h == 1u) i8g_ld_f4(ws[g & 1u], sa + b * 2048u + g * 128u);
+        if (s == 0u) i8g_ld_f4(c, ca + b * 512u);
+        if (g == 0u) i8g_ld_f4(r[h], ra + b * 512u + h * 16u);
+    };
+
+    // Opaque constants stop the compiler from peeling stage 0.
+    u32 seed[4], ticks = 0u;
+    int d[4][4];
+    float acc[2][8][4], zero;
+    asm volatile("mov.f32 %0, 0f00000000;" : "=f"(zero));
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        asm volatile("mov.u32 %0, %1;" : "=r"(seed[i]) : "n"(AH_SEED));
+        ws[1][i] = zero;
+    }
+#pragma unroll
+    for (u32 i = 0u; i < 16u; i++) d[i >> 2u][i & 3u] = 0;
+#pragma unroll
+    for (u32 i = 0u; i < 64u; i++) acc[i >> 5u][(i >> 2u) & 7u][i & 3u] = zero;
+    // Live clock reads keep each slot in order.
+    auto fence = [&]() {
+        u32 now;
+        asm volatile("mov.u32 %0, %%clock;" : "=r"(now));
+        ticks ^= now;
+    };
+    auto add = [&](u32 q, u32 g, u32 h) {
+        u32 ni = q >> 1u;
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            float& v = acc[ni][2u * h + (q & 1u)][i];
+            v = fmaf(__int_as_float(d[q][i]), ws[g & 1u][2u * ni + (i >> 1u)], v);
+        }
+    };
+    auto slot = [&](u32 ch, u32 b, u32 s) {
+        u32 g = s >> 2u, h = s & 3u, o = b ^ 1u, gp = ((s + 15u) >> 2u) & 3u, hp = (h + 3u) & 3u;
+        bool more = b == 0u || ch + 1u < chunks, more2 = ch + 2u < chunks;
+        fence();
+        if (s == 13u) ratio(ch + 1u, o);
+        if (s == 14u) {
+            matmul::cp_wait<1u>();
+            prim::block_sync();
+        }
+        ahead(s < 14u ? b : o, (s + 2u) & 15u);
+        switch (s) {
+            case 0u: copy_x(ch + 1u, o, 0u, more); copy_x(ch + 1u, o, 1u, more); break;
+            case 1u: copy_x(ch + 1u, o, 2u, more); copy_x(ch + 1u, o, 3u, more); matmul::cp_commit(); break;
+            case 4u: matmul::cp_wait<1u>(); __syncwarp(); take_w(0u); take_w(1u); break;
+            case 5u: take_w(2u); break;
+            case 6u: put_w(o, 0u); break;
+            case 7u: take_w(3u); take_w(4u); break;
+            case 8u: put_w(o, 1u); break;
+            case 9u: copy_w(ch + 2u, 0u, more2); copy_w(ch + 2u, 1u, more2); break;
+            case 10u: copy_w(ch + 2u, 2u, more2); copy_w(ch + 2u, 3u, more2); break;
+            case 11u: copy_w(ch + 2u, 4u, more2); matmul::cp_commit(); break;
+            case 12u: put_c(o); break;
+            default: break;
+        }
+        if (g == 0u) {
+#pragma unroll
+            for (u32 i = 0u; i < 16u; i++) {
+                float& v = acc[i >> 3u][2u * h + ((i >> 2u) & 1u)][i & 3u];
+                v = fmaf(v, r[h][2u * ((i >> 2u) & 1u) + (i & 1u)], c[2u * (i >> 3u) + ((i >> 1u) & 1u)]);
+            }
+        }
+        i8g_mma_seed(d[0], a[g & 1u][0], f[h][0], f[h][1], seed);
+        add(2u, gp, hp);
+        i8g_mma_seed(d[1], a[g & 1u][0], f[h][2], f[h][3], seed);
+        add(3u, gp, hp);
+        i8g_mma_seed(d[2], a[g & 1u][1], f[h][0], f[h][1], seed);
+        add(0u, g, h);
+        i8g_mma_seed(d[3], a[g & 1u][1], f[h][2], f[h][3], seed);
+        add(1u, g, h);
+    };
+
+    // From here on commits alternate: x, then w.
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) copy_x(0u, 0u, j, true);
+#pragma unroll
+    for (u32 j = 0u; j < 5u; j++) copy_w(0u, j, true);
+    matmul::cp_commit();
+    i8g_ld_g1(nxt, xs, mine);
+    matmul::cp_wait0();
+    __syncwarp();
+#pragma unroll
+    for (u32 i = 0u; i < 5u; i++) take_w(i);
+    __syncwarp();
+#pragma unroll
+    for (u32 j = 0u; j < 5u; j++) copy_w(1u, j, true);
+    matmul::cp_commit();
+    put_w(0u, 0u);
+    put_w(0u, 1u);
+    put_c(0u);
+    ratio(0u, 0u);
+    prim::block_sync();
+    ahead(0u, 0u);
+    ahead(0u, 1u);
+#pragma unroll 1
+    for (u32 ch = 0u; ch < chunks; ch += 2u) {
+#pragma unroll
+        for (u32 s = 0u; s < 32u; s++) slot(ch + (s >> 4u), s >> 4u, s & 15u);
+    }
+    add(2u, 3u, 3u);
+    add(3u, 3u, 3u);
+    i8g_st_f1(sb, __uint_as_float(ticks), true);
+    // The last ratio is the running scale itself.
+#pragma unroll
+    for (u32 h = 0u; h < 4u; h++) {
+        if (h >= 2u) i8g_ld_f4(r[h], ra + h * 16u);
+#pragma unroll
+        for (u32 i = 0u; i < 16u; i++) {
+            acc[i >> 3u][2u * h + ((i >> 2u) & 1u)][i & 3u] *= r[h][2u * ((i >> 2u) & 1u) + (i & 1u)];
+        }
+    }
+    prefill_store_2pass<2u, 8u, 132u, 64u, 8u, 0u, false>(
+        reinterpret_cast<float (*)[132]>(raw_smem), acc, nullptr, nullptr, y, m, n, r0, n0, 0u, wm << 1u,
+        wn << 5u, lane >> 2u, lane & 3u, warp, lane << 2u, 0u);
+}
+
+#endif
 
 // Small-M W8A8 stage: 16 outputs x (MI*8) rows, zero spill.
 template <u32 K0, u32 NK, u32 MI, u32 SW_S>

@@ -922,4 +922,12 @@ extern "C" __global__ __launch_bounds__(I8G_MM_THREADS, I8G_MM_BLK) void tessera
 #endif
 }
 
+#if I8G_AHEAD
+extern "C" __global__ __launch_bounds__(256, 1) void tessera_i8g_ahead(
+    const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k) {
+    extern __shared__ __align__(16) u8 raw_smem[];
+    i8g_ahead(x, w, y, m, n, k, I8G_SW, raw_smem);
+}
+#endif
+
 #endif

@@ -42,6 +42,7 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
             (64, true),
             (130, true),
             (140, false),
+            (256, false),
         ]
     } else {
         &[
@@ -57,7 +58,11 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         ]
     };
     for &(r, bf16) in cases {
-        let xr: Vec<f32> = (0..r * k).map(|_| rng.draw()).collect();
+        // At 256 rows, blocks of x jump in scale.
+        let step = |i: usize| [1.0, 1e-9, 0.0, 1e-3][i % k / 128 % 4];
+        let xr: Vec<f32> = (0..r * k)
+            .map(|i| rng.draw() * if r == 256 { step(i) } else { 1.0 })
+            .collect();
         let x = Tensor::f32(vec![r, k], BF16_FORM.roundtrip(&xr));
         let want = run(&graph(k, n, false), from_ref(&w), 0, from_ref(&x)).unwrap();
         let mut pins = Pins::default().pin("w", form);
@@ -199,6 +204,7 @@ fn int8_g_parity() {
         ("q8_0", 32, 2048, 3072),
         ("q8_0", 32, 736, 704),
         ("q8_0", 32, 2432, 7168),
+        ("q8_0", 32, 512, 7172),
         ("int8_g64", 64, 2048, 3072),
         ("int8_g64", 64, 1152, 132),
     ] {
@@ -231,12 +237,13 @@ fn check_a8_lower(plat: &Platform) {
         ("q8_0", [24, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm32_sk", 3),
         ("q8_0", [24, 2048, 736], [1, 1, 0, 0], [1, 1], "sm32_sk", 2),
         ("q8_0", [48, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm64_sk", 2),
-        ("q8_0", [512, 512, 2048], [1, 1, 0, 0], [1, 1], "", 0),
+        ("q8_0", [512, 512, 2048], [1, 1, 0, 0], [1, 1], "ahead", 0),
+        ("q8_0", [512, 512, 2176], [1, 1, 0, 0], [1, 1], "mm", 0),
         ("int8_g64", [64, 512, 2048], [1, 1, 0, 0], [1, 1], "", 0),
         ("int8_g16", [512, 512, 2048], [1, 1, 0, 0], [1, 0], "", 0),
         ("int8_g128", [512, 512, 2048], [1, 1, 0, 0], [0, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [1, 1, 0, 0], [1, 0], "", 0),
-        ("q8_0", [1024, 256, 8192], [1, 1, 0, 1], [1, 1], "", 0),
+        ("q8_0", [1024, 256, 8192], [1, 1, 0, 1], [1, 1], "ahead", 0),
         ("q8_0", [1024, 8192, 256], [1, 1, 0, 0], [1, 0], "", 0),
         ("q8_0", [512, 512, 2048], [1, 0, 0, 0], [1, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [0, 0, 1, 0], [0, 0], "", 0),
@@ -269,8 +276,9 @@ fn check_a8_lower(plat: &Platform) {
             };
             let src = text.0[Backend::Cuda as usize];
             assert!(src.contains("#define I8G_A8 1"));
+            assert!(entry.ends_with(es), "{name} {m}x{n}x{k}: {entry}");
             if blk != 0 {
-                assert!(entry.ends_with(es) && src.contains(&format!("#define I8G_SM_BLK {blk}")));
+                assert!(src.contains(&format!("#define I8G_SM_BLK {blk}")));
             }
         }
     }
