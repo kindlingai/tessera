@@ -79,12 +79,9 @@ impl WyCfg {
 
     fn prep_words(self, width: usize) -> Option<usize> {
         let dv_pad = width.checked_add(31)? & !31;
-        let bfloats = self
-            .chunk
-            .checked_mul(self.dk)?
-            .checked_mul(3)?
-            .checked_add(self.chunk.checked_mul(self.chunk)?)?
-            .checked_add(self.chunk.checked_mul(dv_pad)?)?
+        let rows = self.dk.checked_add(self.chunk)?;
+        let bfloats = rows
+            .checked_mul(self.dk.checked_add(dv_pad)?)?
             .checked_add(8)?;
         Some(bfloats / 2)
     }
@@ -100,9 +97,9 @@ impl WyCfg {
 
     fn prep_smem(self) -> usize {
         match (self.chunk, self.dk) {
-            (64, 128) => 26_624,
+            (64, 128) => 25_856,
             (32, 128) => 17_408,
-            (64, _) => 18_432,
+            (64, _) => 17_664,
             _ => 9_216,
         }
     }
@@ -123,12 +120,10 @@ impl WyCfg {
     }
 
     fn rec_smem(self) -> usize {
-        match (self.chunk, self.dk, self.vtile) {
-            (64, 128, 32) => 13_312,
-            (32, 128, 32) => 11_264,
-            (64, 64, 32) => 9_216,
-            (64, 128, 16) | (32, 64, 32) => 7_168,
-            _ => 6_144,
+        if self.dk == 128 && self.vtile == 32 {
+            9_216
+        } else {
+            5_120
         }
     }
 }
