@@ -10,7 +10,7 @@ use tessera_linear as _;
 use tessera_lower::form::{B128_F16_FORM, F16_FORM};
 use tessera_lower::{Compute, Device, Platform, Weight};
 use tessera_rule_cases::testing::trellis::{
-    MoeFix, MoeSpec, assert_entries, assert_parity, entries, fill_f32, gb10, grid, has_def,
+    MoeFix, MoeSpec, assert_entries, assert_parity, entries, fill_f32, gb10, has_def,
     live_fp16_cuda, low, moe_dev, moe_graph, set_knobs as apply_knobs, sm120,
 };
 use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
@@ -57,34 +57,35 @@ fn pf_s8_tok_select() {
                 "pf_fc1_k1p5_pmul1xf_s8",
             ),
         ] {
-            // Compact b128_f16 su scales pick token-level prep for bm=16/32/64.
-            for bm in ["bm=16", "bm=32", "bm=64"] {
+            // Compact b128_f16 su scales pick token-level prep for bm=16/32/64/128.
+            for (bm, rows) in [
+                ("bm=16", 256),
+                ("bm=32", 256),
+                ("bm=64", 256),
+                ("bm=128", 512),
+            ] {
                 let d = compact_dev(plat, fname, true, &["int8_f16=1", bm]);
-                let p = low(&g, 256, &d);
+                let p = low(&g, rows, &d);
                 assert_entries("tok_prep", &p, &["pf_prept_s8", fc1t]);
                 assert!(has_def(&p, "pf_prept_s8", "#define PF_TOK_PREP 1"));
                 assert!(has_def(&p, fc1t, "#define PF_TOK_PREP 1"));
                 assert!(!has_def(&p, fc1t, "#define PF_FUSE_PREP 1"));
-                assert_eq!(grid(&p, "picked_trellis_pf_fc1").0, 23);
                 assert!(p.steps.iter().all(|s| s.kernel.name() != "widen"));
             }
-            // Expanded F32 su scales stay on pf_prep2_s8 + pf_fc1_*_s8.
-            let mut d_f32 = moe_dev(plat, Compute::Bf16, fname, true);
-            apply_knobs(&mut d_f32, MOE_PF, ["int8_f16=1", "bm=64"]);
-            let p_f32 = low(&g, 256, &d_f32);
-            assert_entries("f32_scales", &p_f32, &["pf_prep2_s8", fc1]);
-            assert!(!has_def(&p_f32, fc1, "#define PF_TOK_PREP 1"));
+            // Expanded F32 su scales stay on pf_prep2_s8 + pf_fc1_*_s8 (including bm=128).
+            for (bm, rows) in [("bm=64", 256), ("bm=128", 512)] {
+                let mut d_f32 = moe_dev(plat, Compute::Bf16, fname, true);
+                apply_knobs(&mut d_f32, MOE_PF, ["int8_f16=1", bm]);
+                let p_f32 = low(&g, rows, &d_f32);
+                assert_entries("f32_scales", &p_f32, &["pf_prep2_s8", fc1]);
+                assert!(!has_def(&p_f32, fc1, "#define PF_TOK_PREP 1"));
+            }
             // Explicit fuse_prep=1 overrides token-level prep.
             let d_fp1 = compact_dev(plat, fname, true, &["int8_f16=1", "bm=32", "fuse_prep=1"]);
             let p_fp1 = low(&g, 256, &d_fp1);
             let f1_ent = fc1.replace("pf_fc1_", "pf_fc1f1_");
             assert_entries("explicit_fuse1", &p_fp1, &[&f1_ent]);
             assert!(!entries(&p_fp1, |_| true).contains(&"pf_prept_s8"));
-            // WG2 bm=128 stays on pf_prep2_s8 + pf_fc1_*_s8.
-            let d_wg2 = compact_dev(plat, fname, true, &["int8_f16=1", "bm=128"]);
-            let p_wg2 = low(&g, 512, &d_wg2);
-            assert_entries("wg2", &p_wg2, &["pf_prep2_s8", fc1]);
-            assert!(!has_def(&p_wg2, fc1, "#define PF_TOK_PREP 1"));
         }
     }
     // Versioned entry names isolate override files between pf_fc1_*_s8 and pf_fc1t_*_s8.
@@ -126,6 +127,8 @@ fn pf_s8_tok_parity() {
         "trellis_k6_mul1_f16",
     ] {
         let cases: &[(_, _, &[&str])] = &[
+            (263, MOE_PF, &["int8_f16=1", "bm=128", "ordered=1"]),
+            (263, MOE_PF, &["int8_f16=1", "bm=128", "ordered=0"]),
             (131, MOE_PF, &["int8_f16=1", "bm=64", "ordered=1"]),
             (131, MOE_PF, &["int8_f16=1", "bm=32", "ordered=1"]),
             (73, MOE_PF, &["int8_f16=1", "bm=16", "ordered=1"]),

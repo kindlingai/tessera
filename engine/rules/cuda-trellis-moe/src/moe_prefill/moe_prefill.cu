@@ -590,7 +590,7 @@ template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, 
 #define PF_FC1_ARGS const void* xpre_f, const u32* meta, const u8* gate_w, const void* gate_sv, const u8* up_w, const void* up_sv, const void* down_su, float* down_pre, u32 rows, u32 hidden, u32 ffn, u32 count, u32 first, u32 gk2, u32 gbook, u32 uk2, u32 ubook, u32 flags, float up_cap, float gate_cap PF_FP_G
 #if PF_WG2
 #define PF_FC1_SMEM(WW) extern __shared__ uint4 pf_dyn_smem[]; auto& sm = *reinterpret_cast<pf_fc1_wg2_smem<WW>*>(pf_dyn_smem);
-#define PF_FC1_FAST_CALL(K2, BOOK, WW) pf_fc1_wg2_fast<K2, BOOK, WW>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm);
+#define PF_FC1_FAST_CALL(K2, BOOK, WW) pf_fc1_wg2_fast<K2, BOOK, WW>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm PF_FP_A);
 #define PF_FC1_BOOK_CALL(BOOK) pf_fc1_wg2_same_book<BOOK>(gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm);
 #else
 #define PF_FC1_SMEM(WW) __shared__ pf_fc1_smem<WW> sm;
@@ -604,8 +604,8 @@ template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, 
 #if defined(PF_FUSE_PREP) && (defined(PF_ONLY_K2_GEN) ? (!PF_MX8 && !(defined(PF_K2_BOOK) && defined(PF_K2_BITS))) : (!defined(PF_ONLY_BOOK) || (!defined(PF_ONLY_K2) && (PF_ONLY_BOOK == 0 || PF_ONLY_BOOK == 1 || PF_ONLY_BOOK == 2 || PF_ONLY_BOOK == 6))))
 #error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
 #endif
-#if defined(PF_TOK_PREP) && (!PF_S8 || PF_WG2 || !defined(PF_PMUL_BK))
-#error "PF_TOK_PREP requires a non-WG2 INT8 PF_PMUL_BK entry"
+#if defined(PF_TOK_PREP) && (!PF_S8 || !defined(PF_PMUL_BK))
+#error "PF_TOK_PREP requires an INT8 PF_PMUL_BK entry"
 #endif
 #if defined(PF_TOK_PREP)
 PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_K_TAG, PF_PMUL_SFX)), PF_ONLY_K2, PF_PMUL_BK, PF_PMUL_WW(PF_ONLY_K2))

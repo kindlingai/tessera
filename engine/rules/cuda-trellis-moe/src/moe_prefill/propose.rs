@@ -260,7 +260,6 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let gsu_mode = scale_mode(tree.node(m.gate_reads[3]).form.name());
     let usu_mode = scale_mode(tree.node(m.up_reads[3]).form.name());
     let tok_prep_ok = int8
-        && !wg2
         && gsu_mode == 2
         && usu_mode == 2
         && m.gate.repeat >= 1

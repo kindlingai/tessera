@@ -37,7 +37,9 @@ const WG2_DOWN_EP_WORDS: usize = 2 * 64 * 132 + 2 * PF_WG2_BM;
 pub(super) fn wg2_dyn_smem(slot: usize, int8: bool, ww: usize) -> usize {
     let tile = if int8 { S8_TILE_WORDS } else { MX8_TILE_WORDS };
     let stride = (PF_WG2_BM / 8) * tile;
-    let words = if slot < 3 {
+    let words = if slot == 5 {
+        (2 * (PF_WG2_BM / 8) * 256 + 5 * PF_WG2_BM).max(stride + 2 * 16 * 132)
+    } else if slot < 3 {
         (2 * 2 * stride + 2 * ww).max(stride + 2 * 16 * 132)
     } else {
         (2 * stride + 4 * ww).max(WG2_DOWN_EP_WORDS)
@@ -74,7 +76,7 @@ pub(super) fn pf_smem(slot: usize, mx8: bool, int8: bool, bm: usize, ww: usize) 
     let wt_db = mx8 || nt <= 4 || (2 * nt * tile + 2 * ww) * 4 + 1024 <= 40960;
     let db = !(slot == 3 && mx8 && (2 * nt * tile + 2 * ww) * 4 > 32768) && wt_db;
     let k_bytes = (2 * nt * tile + (1 + usize::from(db)) * ww) * 4;
-    if slot < 3 {
+    if slot < 3 || slot == 5 {
         k_bytes.max(nt * tile * 4 + 2 * (8 * (1 + usize::from(nt > 2))) * 132 * 4) + 64
     } else {
         k_bytes.max(bm.min(32) * 132 * 4 + 2 * bm * 4) + 96 + 2 * bm * 4
@@ -246,7 +248,7 @@ pub(crate) fn pf_pick_for(
         if slot == 5
             && let Some((_, entry)) = PF_S8_TOK.iter().find(|f| f.0 == (book, k2))
         {
-            return Pick::new(entry, pf_smem(0, true, true, bm, 0), book, Some(k2));
+            return Pick::new(entry, pf_smem(5, true, true, bm, 0), book, Some(k2));
         }
         if slot < 5
             && let Some((_, entry, ww)) = PF_S8.iter().find(|f| f.0 == (book, k2))
