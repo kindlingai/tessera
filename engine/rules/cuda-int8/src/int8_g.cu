@@ -812,57 +812,28 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
         sm.out[lr + 1u][c1] = acc[mi][3];
     }
     prim::block_sync();
-    constexpr u32 COLS4 = SM_N >> 2u;
-    if constexpr (!SPLIT) {
-        for (u32 i = tid; i < MT * COLS4; i += THREADS) {
-            u32 lr = i / COLS4, sc4 = (i % COLS4) << 2u;
-            u32 row = r0 + lr, col = n0 + sc4;
-            if (row < m && col < n) {
-                float4 v = *reinterpret_cast<const float4*>(&sm.out[lr][sc4]);
-                if constexpr (RK_W == 2u) {
-                    float4 v1 = *reinterpret_cast<const float4*>(&sm.out[MT + lr][sc4]);
-                    v.x += v1.x; v.y += v1.y; v.z += v1.z; v.w += v1.w;
-                }
-                prefill_st_cs4(y + u64(row) * n + col, v);
-            }
+    constexpr u32 COLS4 = SM_N >> 2u, P = MT * COLS4 / THREADS;
+    float v[P][4];
+    bool ok[P];
+#pragma unroll
+    for (u32 p = 0u; p < P; p++) {
+        u32 i = tid + p * THREADS, lr = i / COLS4, sc4 = (i % COLS4) << 2u;
+        ok[p] = r0 + lr < m && n0 + sc4 < n;
+        float4 a = *reinterpret_cast<const float4*>(&sm.out[lr][sc4]);
+        if constexpr (RK_W == 2u) {
+            float4 b = *reinterpret_cast<const float4*>(&sm.out[MT + lr][sc4]);
+            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
         }
-        return;
+        v[p][0] = a.x; v[p][1] = a.y; v[p][2] = a.z; v[p][3] = a.w;
     }
-    u64 p_stride = u64(m) * n;
-    for (u32 i = tid; i < MT * COLS4; i += THREADS) {
-        u32 lr = i / COLS4, sc4 = (i % COLS4) << 2u;
-        u32 row = r0 + lr, col = n0 + sc4;
-        if (row < m && col < n) {
-            float4 v = *reinterpret_cast<const float4*>(&sm.out[lr][sc4]);
-            if constexpr (RK_W == 2u) {
-                float4 v1 = *reinterpret_cast<const float4*>(&sm.out[MT + lr][sc4]);
-                v.x += v1.x; v.y += v1.y; v.z += v1.z; v.w += v1.w;
-            }
-            i8g_st_cg4(part + u64(sp) * p_stride + u64(row) * n + col, v);
-        }
+    if constexpr (SPLIT) {
+        u32 tile = by * nblk + bx;
+        if (!i8g_gather(v, ok, part + u64(tile * ks) * (MT * SM_N), cnt + tile, sp, ks, reinterpret_cast<u32*>(&sm))) return;
     }
-    __threadfence();
-    prim::block_sync();
-    u32 cidx = by * nblk + bx;
-    if (tid == 0u) {
-        u32 last = (prim::fetch_add_gpu(cnt + cidx, 1u) + 1u == ks) ? 1u : 0u;
-        if (last) prim::store_relaxed_gpu(cnt + cidx, 0u);
-        reinterpret_cast<u32*>(&sm.out[0][0])[0] = last;
-    }
-    prim::block_sync();
-    if (!reinterpret_cast<u32*>(&sm.out[0][0])[0]) return;
-    for (u32 i = tid; i < MT * COLS4; i += THREADS) {
-        u32 lr = i / COLS4, sc4 = (i % COLS4) << 2u;
-        u32 row = r0 + lr, col = n0 + sc4;
-        if (row < m && col < n) {
-            u64 off = u64(row) * n + col;
-            float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (u32 s = 0u; s < ks; s++) {
-                float4 pw = i8g_ld_cg4(part + u64(s) * p_stride + off);
-                sum.x += pw.x; sum.y += pw.y; sum.z += pw.z; sum.w += pw.w;
-            }
-            prefill_st_cs4(y + off, sum);
-        }
+#pragma unroll
+    for (u32 p = 0u; p < P; p++) {
+        u32 i = tid + p * THREADS, row = r0 + i / COLS4, col = n0 + ((i % COLS4) << 2u);
+        if (ok[p]) prefill_st_cs4(y + u64(row) * n + col, make_float4(v[p][0], v[p][1], v[p][2], v[p][3]));
     }
 }
 

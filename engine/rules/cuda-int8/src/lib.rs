@@ -834,10 +834,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 Mode::Tall => (TILE[0], TILE[1]),
             };
             let tiles = site.m.div_ceil(tm) * site.n.div_ceil(tn);
-            // The look-ahead tile keeps its parts in whole tiles.
+            // Matmul tiles keep their parts in whole tiles.
             let part = match mode {
-                Mode::Tall => tiles * tm * tn,
-                Mode::Small | Mode::Mv => site.m * site.n,
+                Mode::Small | Mode::Tall => tiles * tm * tn,
+                Mode::Mv => site.m * site.n,
             };
             draft = draft.scratch(ks * part).counters(tiles);
         }
