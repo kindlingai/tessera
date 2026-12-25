@@ -125,18 +125,6 @@ pub(super) fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
         .ks(chunks, base)
 }
 
-/// Split-K count for 64x64 BF16 tiles.
-pub(super) fn bf64_ks(m: usize, n: usize, chunks: usize, cap: usize, target: usize) -> usize {
-    if target == 96 {
-        return crate::epi::r64_ks(m, n, chunks, cap);
-    }
-    let base = n.div_ceil(64) * m.div_ceil(64);
-    let hi = if base <= 2 { cap } else { 8 };
-    SplitK::new(96, 32, [4, hi], target)
-        .halved(true)
-        .ks(chunks, base)
-}
-
 /// Split-K count that fills the device with MXINT8 tiles.
 pub(super) fn mxi8_ks(m: usize, n: usize, steps: usize) -> usize {
     let base = n.div_ceil(128) * m.div_ceil(64);

@@ -23,7 +23,8 @@ tessera_device::device_module!(
 
 tessera_lower::knob_table! {
     kernel "cuda_bf16_swiglu_pf" as SwigluPfTune;
-    min_m = 65, knob 17..=4096;
+    min_m = 1024, knob 17..=4096;
+    min_m = 65, chip "sm_121";
     bm128_min_ctas = 192, knob 1..=8192;
     bm128_min_ctas = 96, chip "sm_121";
     min_blocks, knob 1..=4, unset;
@@ -31,7 +32,8 @@ tessera_lower::knob_table! {
 
 tessera_lower::knob_table! {
     kernel "cuda_bf16_multi_pf" as MultiPfCudaTune;
-    min_m = 65, knob 17..=4096;
+    min_m = 1024, knob 17..=4096;
+    min_m = 65, chip "sm_121";
     max_total_n = 512, knob 0..=65536;
     bm32_max_n = 64, knob 0..=4096;
     bn128_min_n = 192, knob 64..=4096;

@@ -1,6 +1,6 @@
 //! Streaming BF16 and MXFP8 Tensor-Core small-batch matmul rule.
 
-use crate::epi::{SplitK, has_bias2, has_other};
+use crate::epi::{SplitK, has_bias2, has_other, r64_ks};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_device::epilogue::{
     self, EPI_BIAS_ADD, EPI_BIAS_SILU, EPI_GELU, EPI_GELU_TANH, EPI_ROW_SCALE_ADD,
@@ -20,8 +20,8 @@ mod site;
 mod tune;
 
 use tune::{
-    Bf16SkTune, Bf16Tune, Int4SkTune, Int4Tune, Mxfp8SkTune, Mxfp8Tune, bf16_ks, bf64_ks,
-    fit_splits, mxi8_ks,
+    Bf16SkTune, Bf16Tune, Int4SkTune, Int4Tune, Mxfp8SkTune, Mxfp8Tune, bf16_ks, fit_splits,
+    mxi8_ks,
 };
 
 #[cfg(test)]
@@ -604,7 +604,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "bf16" if k.is_multiple_of(16) => {
             let (sk, s) = (Bf16SkTune::at(&tree.knobs, target), k.div_ceil(32));
             let ks = fit_splits(sk.splits(), s)
-                .unwrap_or_else(|| bf64_ks(m, n, s, sk.bf64_narrow_splits(), sk.bf64_sk_target()));
+                .unwrap_or_else(|| r64_ks(m, n, s, sk.bf64_narrow_splits(), sk.bf64_sk_target()));
             let big = x_bf16
                 && n.is_multiple_of(16)
                 && m >= 256
@@ -808,7 +808,7 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let sk = Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m));
             let s = site.k.div_ceil(32);
             fit_splits(sk.splits(), s).unwrap_or_else(|| {
-                bf64_ks(
+                r64_ks(
                     site.m,
                     site.n,
                     s,
