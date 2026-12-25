@@ -22,6 +22,10 @@ fn arx_kernel_flattens() {
         split_text.contains("tessera_arx_one_send_bf16io_bf16")
             && split_text.contains("tessera_arx_one_wait_bf16io_bf16")
             && split_text.contains("tessera_arx_one_wait_norm_bf16io_bf16")
+            && split_text.contains("tessera_arx_gr_send_##SUF")
+            && split_text.contains("tessera_arx_gr_wait_##SUF")
+            && split_text.contains("ARX_GR_SPLIT(f32, F32, false)")
+            && split_text.contains("ARX_GR_SPLIT(bf16io_fp8, Fp8, true)")
             && split_text.contains(d)
             && split_text.contains(f)
             && text.matches(d).count() == 3

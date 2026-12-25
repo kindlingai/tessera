@@ -1,8 +1,8 @@
 //! Split-phase async one-shot ARX send and wait-reduce launchers.
 
 use super::{
-    Arx, LANES_SINGLE_BIT, THREADS, pipe_step, prefers_two_shot, send_fit, slot, sum_chunk,
-    use_single_cta, use_single_lane, wire_bytes, wire_elems,
+    Arx, LANES_SINGLE_BIT, THREADS, fp4_elems, pipe_align, pipe_step, prefers_two_shot, send_fit,
+    slot, sum_chunk, use_pipe_gather, use_single_cta, use_single_lane, wire_bytes, wire_elems,
 };
 use tessera_device::resident::Error;
 use tessera_engine_comm::ArxLink;
@@ -10,7 +10,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
 use tessera_registry::progress::Step;
-use tessera_run::{AddNorm, SplitSum, Sum};
+use tessera_run::{AddNorm, SliceOp, SplitSum, Sum};
 
 const TWO_NORM_MAX_WIDTH: usize = 8192;
 const ONE_PIECE_SLICE: usize = 256 << 10;
@@ -18,32 +18,42 @@ const TWO_NORM_PIECES: usize = 16;
 
 /// Total ARX kernels compiled by `Arx::on`.
 pub(crate) const fn kernel_count(split_phase: bool, fp4_ops: Option<u8>) -> u64 {
-    let base = if split_phase { 71 } else { 53 };
+    let base = if split_phase { 83 } else { 53 };
     match fp4_ops {
-        Some(ops) => base + 2 * (ops as u64 + 1),
+        Some(ops) => base + 2 * (ops as u64 + 1) + if split_phase { 4 } else { 0 },
         None => base,
     }
 }
 
-/// Compiled pipelined FP4/RFP4 ARX kernels (`gr`, optional `rs` and `two`).
+/// Compiled pipelined FP4/RFP4 ARX kernels (`gr`, optional `rs`, `two`, and split `gr`).
 pub(super) struct Fp4Kernels<D: Device> {
     pub gr: [D::Kernel; 2],
     pub rs: Option<[D::Kernel; 2]>,
     pub two: Option<[D::Kernel; 2]>,
+    pub gr_send: Option<[D::Kernel; 2]>,
+    pub gr_wait: Option<[D::Kernel; 2]>,
 }
 
 impl<D: Device> Fp4Kernels<D> {
-    pub(super) fn compile(ctx: &D, text: &str, ops: u8, step: &Step) -> Result<Self, Error> {
-        let pair = |b: &str| -> Result<[D::Kernel; 2], Error> {
+    pub(super) fn compile(
+        ctx: &D,
+        text: &str,
+        split_text: Option<&str>,
+        ops: u8,
+        step: &Step,
+    ) -> Result<Self, Error> {
+        let pair = |src: &str, b: &str| -> Result<[D::Kernel; 2], Error> {
             Ok([
-                compile_one(ctx, text, &format!("tessera_arx_{b}_fp8"), step)?,
-                compile_one(ctx, text, &format!("tessera_arx_{b}_bf16io_fp8"), step)?,
+                compile_one(ctx, src, &format!("tessera_arx_{b}_fp8"), step)?,
+                compile_one(ctx, src, &format!("tessera_arx_{b}_bf16io_fp8"), step)?,
             ])
         };
         Ok(Self {
-            gr: pair("gr")?,
-            rs: (ops >= 1).then(|| pair("rs")).transpose()?,
-            two: (ops >= 2).then(|| pair("two")).transpose()?,
+            gr: pair(text, "gr")?,
+            rs: (ops >= 1).then(|| pair(text, "rs")).transpose()?,
+            two: (ops >= 2).then(|| pair(text, "two")).transpose()?,
+            gr_send: split_text.map(|s| pair(s, "gr_send")).transpose()?,
+            gr_wait: split_text.map(|s| pair(s, "gr_wait")).transpose()?,
         })
     }
 }
@@ -171,7 +181,7 @@ pub(crate) fn can_rs_norm(rows: usize, width: usize, wire: DType, ranks: usize) 
         && (wire != DType::Fp8 || (piece_rows * width).is_multiple_of(1024))
 }
 
-/// Compiled split-phase one-shot ARX send and wait-reduce kernels.
+/// Compiled split-phase ARX send and wait kernels.
 pub(super) struct SplitKernels<D: Device> {
     pub one_send: [D::Kernel; 3],
     pub one_send_bf16: [D::Kernel; 3],
@@ -179,6 +189,10 @@ pub(super) struct SplitKernels<D: Device> {
     pub one_wait_bf16: [D::Kernel; 3],
     pub one_wait_norm: [D::Kernel; 3],
     pub one_wait_norm_bf16: [D::Kernel; 3],
+    pub gr_send: [D::Kernel; 3],
+    pub gr_send_bf16: [D::Kernel; 3],
+    pub gr_wait: [D::Kernel; 3],
+    pub gr_wait_bf16: [D::Kernel; 3],
 }
 
 impl<D: Device> SplitKernels<D> {
@@ -190,6 +204,10 @@ impl<D: Device> SplitKernels<D> {
             one_wait_bf16: compile_wired(ctx, text, "one_wait_bf16io", step)?,
             one_wait_norm: compile_wired(ctx, text, "one_wait_norm", step)?,
             one_wait_norm_bf16: compile_wired(ctx, text, "one_wait_norm_bf16io", step)?,
+            gr_send: compile_wired(ctx, text, "gr_send", step)?,
+            gr_send_bf16: compile_wired(ctx, text, "gr_send_bf16io", step)?,
+            gr_wait: compile_wired(ctx, text, "gr_wait", step)?,
+            gr_wait_bf16: compile_wired(ctx, text, "gr_wait_bf16io", step)?,
         })
     }
 }
@@ -229,6 +247,53 @@ pub(crate) fn can_split_sum(
     let two_shot = mesh || ranks == 4;
     let (first, use_two) = sum_chunk(len, wire, ranks, two_shot, two_shot_bytes);
     !use_two && first == len && u32::try_from(len).is_ok()
+}
+
+/// Returns `max_part` for split `gather_rows` (`0` = one-shot).
+pub(crate) fn split_gr_max_part(
+    enabled: bool,
+    mesh: bool,
+    (rank, ranks): (usize, usize),
+    pipe_gather_bytes: usize,
+    fp4: bool,
+    op: SliceOp,
+) -> Option<u32> {
+    if !enabled
+        || op.len == 0
+        || op.start != rank.checked_mul(op.len)?
+        || op.len.checked_mul(ranks) != Some(op.total)
+        || !matches!(op.wire, DType::F32 | DType::Bf16 | DType::Fp8)
+    {
+        return None;
+    }
+    u32::try_from(op.len).ok()?;
+    let part_align = pipe_align(op.wire);
+    let aligned = (op.from & 15) == 0 && (op.to & 15) == 0;
+    let pipelined = (mesh || ranks == 4)
+        && aligned
+        && op.len.is_multiple_of(part_align)
+        && use_pipe_gather(op.wire, op.total, pipe_gather_bytes);
+    if pipelined {
+        let slot_elems = if fp4 && op.wire == DType::Fp8 {
+            fp4_elems(ArxLink::SLOT_BYTES)
+        } else {
+            wire_elems(op.wire, ArxLink::SLOT_BYTES)
+        };
+        let cap = (slot_elems / part_align) * part_align;
+        if cap == 0 {
+            return None;
+        }
+        let step = op.len.min(balanced_part(op.len, cap, part_align));
+        if step == 0 || step > cap || !step.is_multiple_of(part_align) {
+            return None;
+        }
+        return u32::try_from(step).ok();
+    }
+    let one_max = match op.wire {
+        DType::Fp8 => wire_elems(op.wire, ArxLink::SLOT_BYTES - 4096),
+        _ => wire_elems(op.wire, ArxLink::SLOT_BYTES),
+    };
+    (op.len <= one_max).then_some(0)
 }
 
 impl<D> Arx<D>
@@ -459,5 +524,112 @@ where
             return Ok(false);
         }
         self.launch_add_norm_inner(a, true)
+    }
+
+    fn gr_max_part(&self, op: SliceOp) -> Option<u32> {
+        split_gr_max_part(
+            self.split_phase && !self.broken && self.split.is_some(),
+            self.mem.mesh,
+            (self.mem.rank as usize, self.mem.ranks as usize),
+            self.pipe_gather_bytes,
+            self.fp4.as_ref().is_some_and(|k| k.gr_send.is_some()),
+            op,
+        )
+    }
+
+    fn gr_launch_cfg(&self, op: SliceOp, max_part: u32) -> (u32, u32) {
+        let ranks = self.mem.ranks as usize;
+        let units = (self.ctx.platform().units as u32).max(1);
+        if max_part == 0 {
+            let wbytes = wire_bytes(op.wire, op.len);
+            let single = use_single_lane(wbytes, self.single_lane_bytes);
+            let lanes = if single {
+                self.mem.lanes | LANES_SINGLE_BIT
+            } else {
+                self.mem.lanes
+            };
+            let grid = if use_single_cta(wbytes, self.single_cta_bytes) {
+                1
+            } else {
+                let elems = (op.len * ranks) as u32;
+                self.grid(
+                    elems.div_ceil(pipe_step(op.wire)),
+                    self.gather_max_grid.min(units),
+                )
+            };
+            return (lanes, grid);
+        }
+        let elems = (op.len.min(max_part as usize) * ranks) as u32;
+        let grid = self.grid(
+            elems.div_ceil(pipe_step(op.wire)),
+            self.max_grid_cap.min(units),
+        );
+        (self.mem.lanes, grid)
+    }
+
+    pub(super) fn supports_split_gr(&self, op: SliceOp) -> bool {
+        self.gr_max_part(op).is_some()
+    }
+
+    pub(super) fn launch_gr_send(&mut self, op: SliceOp) -> Result<bool, Error> {
+        let Some(max_part) = self.gr_max_part(op) else {
+            return Ok(false);
+        };
+        let Some(sp) = self.split.as_ref() else {
+            return Ok(false);
+        };
+        let n = u32::try_from(op.len).map_err(|_| Error::Plan("arx split gr too long".into()))?;
+        let (lanes, grid) = self.gr_launch_cfg(op, max_part);
+        let mut args = KernelArgs::new();
+        args.u64(self.mem.send)
+            .u64(self.mem.ctl)
+            .device_ptr(self.state.device_ptr())
+            .device_ptr(self.blocks.device_ptr())
+            .u64(op.from)
+            .u32(n)
+            .u32(max_part)
+            .u32(lanes);
+        let kernel = if max_part > 0
+            && op.wire == DType::Fp8
+            && let Some(fp4) = self.fp4.as_ref().and_then(|k| k.gr_send.as_ref())
+        {
+            &fp4[usize::from(op.bf16)]
+        } else if op.bf16 {
+            &sp.gr_send_bf16[slot(op.wire)]
+        } else {
+            &sp.gr_send[slot(op.wire)]
+        };
+        self.ctx.programmatic(self.pdl);
+        self.ctx
+            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        Ok(true)
+    }
+
+    pub(super) fn launch_gr_wait(&mut self, op: SliceOp) -> Result<bool, Error> {
+        let Some(max_part) = self.gr_max_part(op) else {
+            return Ok(false);
+        };
+        let Some(sp) = self.split.as_ref() else {
+            return Ok(false);
+        };
+        let n = u32::try_from(op.len).map_err(|_| Error::Plan("arx split gr too long".into()))?;
+        let (lanes, grid) = self.gr_launch_cfg(op, max_part);
+        let mut args = self.base_args();
+        args.u64(op.from).u64(op.to).u32(n).u32(n).u32(max_part);
+        self.finish_args_with(&mut args, lanes);
+        let kernel = if max_part > 0
+            && op.wire == DType::Fp8
+            && let Some(fp4) = self.fp4.as_ref().and_then(|k| k.gr_wait.as_ref())
+        {
+            &fp4[usize::from(op.bf16)]
+        } else if op.bf16 {
+            &sp.gr_wait_bf16[slot(op.wire)]
+        } else {
+            &sp.gr_wait[slot(op.wire)]
+        };
+        self.ctx.programmatic(self.pdl);
+        self.ctx
+            .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, &mut args)?;
+        Ok(true)
     }
 }

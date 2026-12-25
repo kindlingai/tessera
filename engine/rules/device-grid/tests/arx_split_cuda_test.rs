@@ -247,3 +247,85 @@ fn arx_split_parity() {
         (0..tw_n).all(|i| got_tw[i] == f32_to_bf16(bf16_to_f32(ref_ar[i]) + bf16_to_f32(tr[i])))
     );
 }
+
+#[test]
+fn arx_split_gr_parity() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(ctx) = cached_context::<Context>() else {
+        return;
+    };
+    let sp_t = flatten_arx("arx_split.cu", arx::split_source());
+    let mn_t = flatten_arx("arx.cu", arx::source().0);
+    let g = open_loopback2(ctx);
+    let (to, sl) = ((5.0 * ctx.ticks()) as u64, 1 | LANES_SINGLE_BIT);
+    let k = |t: &str, pfx, suf| ctx.compile(t, &format!("tessera_arx_{pfx}_{suf}")).unwrap();
+    let n2 = 131_072usize;
+    let v0: Vec<f32> = (0..n2).map(|i| ((i % 97) as f32 - 48.0) * 0.0625).collect();
+    let v1: Vec<f32> = (0..n2)
+        .map(|i| ((i % 89) as f32 - 44.0) * 0.03125)
+        .collect();
+    let b = |v: &[f32]| upload_bf16(ctx, &v.iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>());
+    let (fi, bi) = (
+        [upload_f32(ctx, &v0), upload_f32(ctx, &v1)],
+        [b(&v0), b(&v1)],
+    );
+    let (fs, fm) = (alloc_n::<2>(ctx, n2 * 8), alloc_n::<2>(ctx, n2 * 8));
+    let (bs, bm) = (alloc_n::<2>(ctx, n2 * 4), alloc_n::<2>(ctx, n2 * 4));
+    // One-shot and 1..4-chunk pipelined gather_rows parity across F32/BF16/FP8.
+    let modes = [
+        (2048usize, "gr1", 2u32, &[0u32][..], &[sl, 1][..]),
+        (
+            n2,
+            "gr",
+            4,
+            &[131_072, 65_536, 49_152, 32_768][..],
+            &[1][..],
+        ),
+    ];
+    for (bf, suf) in [
+        (false, "f32"),
+        (true, "bf16io_f32"),
+        (true, "bf16io_bf16"),
+        (true, "bf16io_fp8"),
+    ] {
+        let (ks, kw) = (k(&sp_t, "gr_send", suf), k(&sp_t, "gr_wait", suf));
+        let (inp, sp, mn, eb) = if bf {
+            (&bi, &bs, &bm, 2)
+        } else {
+            (&fi, &fs, &fm, 4)
+        };
+        for (n, mpfx, gr, mps, lns) in modes {
+            let km = k(&mn_t, mpfx, suf);
+            let go =
+                |kn, gr, a: &mut KernelArgs| ctx.launch(kn, (gr, 1, 1), (256, 1, 1), 0, a).unwrap();
+            for &mp in mps {
+                for &ln in lns {
+                    sp.iter().chain(mn).for_each(|x| x.zero().unwrap());
+                    run_ranks(ctx, 2, &|r| {
+                        let (fp, sp_p, mn_p) =
+                            (inp[r].device_ptr(), sp[r].device_ptr(), mn[r].device_ptr());
+                        let mut sa = g.arenas[r].send_args(fp, n);
+                        go(&ks, gr, sa.u32(mp).u32(ln));
+                        let mut wa = g.arenas[r].base_args();
+                        wa.u64(fp).u64(sp_p).u32(n as u32).u32(n as u32).u32(mp);
+                        go(&kw, gr, wa.u32(r as u32).u32(2).u32(ln).u64(to));
+                        let step = if mp == 0 { n } else { mp as usize };
+                        for off in (0..n).step_by(step) {
+                            let (cn, ob) = ((n - off).min(step) as u32, (off * eb) as u64);
+                            let mut ma = g.arenas[r].base_args();
+                            ma.u64(fp + ob).u64(mn_p + ob).u32(n as u32).u32(cn);
+                            go(&km, gr, ma.u32(r as u32).u32(2).u32(ln).u64(to));
+                        }
+                    });
+                    for r in 0..2 {
+                        if bf {
+                            assert_eq!(download_bf16(&sp[r], n * 2), download_bf16(&mn[r], n * 2));
+                        } else {
+                            assert_eq!(download_f32(&sp[r], n * 2), download_f32(&mn[r], n * 2));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

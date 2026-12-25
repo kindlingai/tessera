@@ -57,6 +57,7 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
     sync: &LaneSync,
+    split: &SplitPlan,
     direct: &mut DirectPlan,
     at: usize,
     grid: &mut dyn Sum,
@@ -100,7 +101,7 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         }
     }
     if let Some((skip, next_rel, args, redirect)) =
-        match_rs_add_norm(runner, order, sync, direct, at, grid)?
+        match_rs_add_norm(runner, order, sync, split, direct, at, grid)?
         && grid.reduce_scatter_add_norm(args)?
     {
         if let Some((gr_at, tmp)) = redirect {
@@ -383,6 +384,7 @@ fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
     sync: &LaneSync,
+    split: &SplitPlan,
     direct: &DirectPlan,
     at: usize,
     grid: &dyn Sum,
@@ -412,7 +414,7 @@ fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     };
     let redirect = |skip: usize, out_slot: Slot| -> Option<(usize, u64)> {
         let gr_at = at + skip + 1;
-        if sync.has_wait(gr_at) || direct.ar_from(gr_at).is_some() {
+        if (!split.is_send(gr_at) && sync.has_wait(gr_at)) || direct.ar_from(gr_at).is_some() {
             return None;
         }
         let &(_, Some(gr_i), gr) = order.get(gr_at)? else {

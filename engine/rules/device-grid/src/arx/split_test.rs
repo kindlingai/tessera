@@ -1,11 +1,13 @@
 use super::split::{
     balanced_part, can_rs_norm, can_split_sum, can_two_norm, kernel_count, norm_flags,
-    one_norm_grid,
+    one_norm_grid, split_gr_max_part,
 };
-use crate::arx::{SINGLE_CTA_BYTES, TWO_SHOT_BYTES, default_two_shot, resolve_knobs};
+use crate::arx::{
+    PIPE_GATHER_BYTES, SINGLE_CTA_BYTES, TWO_SHOT_BYTES, default_two_shot, resolve_knobs,
+};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::AddNorm;
+use tessera_run::{AddNorm, SliceOp};
 
 #[test]
 fn split_phase_eligibility() {
@@ -70,10 +72,36 @@ fn split_phase_eligibility() {
     assert_eq!(one_norm_grid(8 * 4096 * 2, SINGLE_CTA_BYTES, 8, 48), 8);
     assert_eq!(
         (kernel_count(false, None), kernel_count(true, Some(2))),
-        (53, 77)
+        (53, 93)
     );
-    assert_eq!(kernel_count(true, None), 71);
+    assert_eq!(
+        (kernel_count(true, None), kernel_count(false, Some(2))),
+        (83, 59)
+    );
     assert_eq!(balanced_part(31_457_280, 14_909_440, 1024), 10_485_760);
     assert_eq!(balanced_part(8_110_080, 4_194_304, 16), 4_055_040);
     assert_eq!(balanced_part(1_048_576, 4_194_304, 16), 4_194_304);
+    for (en, len, wire, bf16, from, want) in [
+        (true, 36_864, DType::F32, false, 0x1000, Some(0)),
+        (true, 3_145_728, DType::Fp8, true, 0x1000, Some(3_145_728)),
+        (true, 8_110_080, DType::F32, false, 0x1000, Some(4_055_040)),
+        (true, 9_000_000, DType::F32, false, 0x1000, Some(3_000_000)),
+        (false, 3_145_728, DType::Fp8, true, 0x1000, None),
+        (true, 3_000_000, DType::F32, false, 0x1004, Some(0)),
+        (true, 8_110_080, DType::F32, false, 0x1004, None),
+    ] {
+        let op = SliceOp {
+            from,
+            to: 0x1000_0000,
+            start: len,
+            len,
+            total: len * 4,
+            wire,
+            bf16,
+        };
+        assert_eq!(
+            split_gr_max_part(en, true, (1, 4), PIPE_GATHER_BYTES, false, op),
+            want
+        );
+    }
 }

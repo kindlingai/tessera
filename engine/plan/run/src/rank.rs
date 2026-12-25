@@ -87,6 +87,18 @@ pub trait Sum {
     fn sum_wait_add_norm(&mut self, _args: AddNorm) -> Result<bool, Error> {
         Ok(false)
     }
+    /// Whether split-phase async row gather is supported for `op`.
+    fn supports_split_gather_rows(&self, _op: SliceOp) -> bool {
+        false
+    }
+    /// Queues split-phase row-gather send without waiting.
+    fn gather_rows_send(&mut self, _op: SliceOp) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Finishes same-lane `gather_rows_send` and advances sequence state.
+    fn gather_rows_wait(&mut self, _op: SliceOp) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// Direct-stage RDMA send slots when supported for `(bytes, wire, bf16)`.
     fn direct_stage(&self, _bytes: usize, _wire: DType, _bf16: bool) -> Option<DirectStage> {
         None
@@ -935,6 +947,9 @@ impl Sum for SharedSum {
     fwd_sum!(inner; pdl sum_send(op: SplitSum) -> Result<bool, Error>);
     fwd_sum!(inner; pdl sum_wait(op: SplitSum) -> Result<bool, Error>);
     fwd_sum!(inner; pdl sum_wait_add_norm(args: AddNorm) -> Result<bool, Error>);
+    fwd_sum!(inner; ref supports_split_gather_rows(op: SliceOp) -> bool);
+    fwd_sum!(inner; pdl gather_rows_send(op: SliceOp) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl gather_rows_wait(op: SliceOp) -> Result<bool, Error>);
     fwd_sum!(inner; ref direct_stage(b: usize, w: DType, bf16: bool) -> Option<DirectStage>);
     fwd_sum!(inner; ref wire() -> DType);
     fwd_sum!(inner; ref carries(wire: DType) -> bool);

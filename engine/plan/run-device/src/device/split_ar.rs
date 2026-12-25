@@ -1,4 +1,4 @@
-//! Split-phase async `AllReduce` scheduling and launch on lane 0.
+//! Split-phase async `AllReduce` and `GatherRows` on lane 0.
 
 use super::Runner;
 use super::fuse_ar::{DirectPlan, fusable_next, match_add_norm_pair};
@@ -6,20 +6,27 @@ use crate::lanes::LaneSync;
 use std::collections::HashMap;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
-use tessera_lower::kernels::AllReduce;
+use tessera_lower::kernels::{AllReduce, GatherRows};
 use tessera_lower::{Slot, Step};
 use tessera_run::fuse::{
     check_narrow_step, check_plain_add_with, io_bf16, rs_aligned, slot_overlaps, slot_same, wire,
 };
 use tessera_run::marks::{self, Stamps};
-use tessera_run::rank::{Capture, Sum};
+use tessera_run::rank::{Capture, SliceOp, Sum};
 use tessera_run::{AddNorm, Error, SplitSum};
 use tessera_steps::hazard::COMM_LANE;
 
-/// Split-phase `AllReduce` send positions paired with their lane-0 wait sites.
+/// Split-phase send kind recorded at each rewritten `COMM_LANE` step.
+#[derive(Clone, Copy)]
+enum SplitSend {
+    Sum,
+    GatherRows,
+}
+
+/// Split-phase collective send positions paired with their lane-0 wait sites.
 #[derive(Default)]
 pub(super) struct SplitPlan {
-    sends: HashMap<usize, bool>,
+    sends: HashMap<usize, SplitSend>,
     waits: HashMap<usize, usize>,
 }
 
@@ -37,7 +44,98 @@ impl SplitPlan {
     }
 }
 
-/// Finds overlappable `COMM_LANE` `AllReduce` windows to split on lane 0.
+fn gather_rows_op<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    step: &Step,
+    from: Option<u64>,
+) -> Option<SliceOp> {
+    if step.kernel.name() != GatherRows::NAME || step.reads.len() != 1 || !step.also.is_empty() {
+        return None;
+    }
+    let (src, dst) = (step.reads[0], step.write);
+    if from.is_none() && slot_overlaps(src, dst) {
+        return None;
+    }
+    let bf16 = match (src.form.name(), dst.form.name()) {
+        ("f32", "f32") | ("u32", "u32") => false,
+        ("bf16", "bf16") => true,
+        _ => return None,
+    };
+    let start = *step.kernel.sizes().first()?;
+    Some(SliceOp {
+        from: from.unwrap_or_else(|| runner.slot_ptr(src)),
+        to: runner.slot_ptr(dst),
+        start,
+        len: src.len,
+        total: dst.len,
+        wire: wire(step),
+        bf16,
+    })
+}
+
+fn step_blocks_split(step: &Step, comm: &Step) -> bool {
+    let touches_out = step.reads.iter().any(|&r| slot_overlaps(r, comm.write))
+        || slot_overlaps(step.write, comm.write)
+        || step.also.iter().any(|&w| slot_overlaps(w, comm.write));
+    let clobbers_in = slot_overlaps(step.write, comm.reads[0])
+        || step.also.iter().any(|&w| slot_overlaps(w, comm.reads[0]));
+    touches_out || clobbers_in
+}
+
+fn scan_join<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    order: &[(usize, Option<usize>, &Step)],
+    start: usize,
+    comm: &Step,
+) -> usize {
+    let mut join = start;
+    while join < order.len() {
+        let (_, Some(ki), s) = order[join] else {
+            break;
+        };
+        if s.lane != 0
+            || s.kernel.crosses()
+            || s.kernel.staged().is_some()
+            || runner.resident[ki]
+            || runner.step_marked[ki]
+            || step_blocks_split(s, comm)
+        {
+            break;
+        }
+        join += 1;
+    }
+    join
+}
+
+fn split_kind<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    comm: &Step,
+    grid: &dyn Sum,
+) -> Option<SplitSend> {
+    if let Some(op) = gather_rows_op(runner, comm, None) {
+        return grid
+            .supports_split_gather_rows(op)
+            .then_some(SplitSend::GatherRows);
+    }
+    if comm.kernel.name() != AllReduce::NAME
+        || comm.reads.len() != 1
+        || !comm.also.is_empty()
+        || (slot_overlaps(comm.reads[0], comm.write) && !slot_same(comm.reads[0], comm.write))
+    {
+        return None;
+    }
+    let io_bf16 = io_bf16(comm.reads[0], comm.write)?;
+    let (from_p, to_p) = (runner.slot_ptr(comm.reads[0]), runner.slot_ptr(comm.write));
+    let bytes = comm.write.bytes() as u64;
+    if (from_p < to_p && to_p - from_p < bytes)
+        || !grid.supports_split_sum(comm.write.len, wire(comm), io_bf16)
+    {
+        return None;
+    }
+    Some(SplitSend::Sum)
+}
+
+/// Finds overlappable `AllReduce` and `GatherRows` windows on lane 0.
 pub(super) fn plan_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
@@ -53,66 +151,46 @@ pub(super) fn plan_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     let mut plan = SplitPlan::default();
     let mut at = 0usize;
     while at < order.len() {
-        let (_, Some(ar_i), ar) = order[at] else {
+        let (_, Some(ci), comm) = order[at] else {
             at += 1;
             continue;
         };
-        if ar.lane != COMM_LANE
-            || ar.kernel.name() != AllReduce::NAME
-            || ar.reads.len() != 1
-            || !ar.also.is_empty()
-            || runner.resident[ar_i]
-            || runner.step_marked[ar_i]
-            || (slot_overlaps(ar.reads[0], ar.write) && !slot_same(ar.reads[0], ar.write))
-        {
+        if comm.lane != COMM_LANE || runner.resident[ci] || runner.step_marked[ci] {
             at += 1;
             continue;
         }
-        let Some(io_bf16) = io_bf16(ar.reads[0], ar.write) else {
+        let Some(kind) = split_kind(runner, comm, grid) else {
             at += 1;
             continue;
         };
-        let addr = |s: Slot| runner.slot_ptr(s);
-        let (from_p, to_p) = (addr(ar.reads[0]), addr(ar.write));
-        let bytes = ar.write.bytes() as u64;
-        if (from_p < to_p && to_p - from_p < bytes)
-            || !grid.supports_split_sum(ar.write.len, wire(ar), io_bf16)
-        {
-            at += 1;
-            continue;
-        }
-        let mut join = at + 1;
-        while join < order.len() {
-            let (_, Some(ki), s) = order[join] else {
-                break;
-            };
-            let touches_out = s.reads.iter().any(|&r| slot_overlaps(r, ar.write))
-                || slot_overlaps(s.write, ar.write)
-                || s.also.iter().any(|&w| slot_overlaps(w, ar.write));
-            let clobbers_in = slot_overlaps(s.write, ar.reads[0])
-                || s.also.iter().any(|&w| slot_overlaps(w, ar.reads[0]));
-            if s.lane != 0
-                || s.kernel.crosses()
-                || s.kernel.staged().is_some()
-                || runner.resident[ki]
-                || runner.step_marked[ki]
-                || touches_out
-                || clobbers_in
-            {
-                break;
-            }
-            join += 1;
-        }
-        let valid_join = join > at + 1
+        let join = scan_join(runner, order, at + 1, comm);
+        let valid = join > at + 1
             && join < order.len()
-            && matches!(order[join], (_, Some(_), js) if js.lane == 0)
+            && matches!(order[join], (_, Some(_), js) if js.lane == 0 || js.lane == COMM_LANE)
             && !plan.waits.contains_key(&join);
-        if valid_join {
-            plan.sends.insert(at, io_bf16);
+        if valid {
+            plan.sends.insert(at, kind);
             plan.waits.insert(join, at);
             at = join;
         } else {
             at += 1;
+        }
+    }
+    // Drop any split whose join remained off lane 0.
+    loop {
+        let bad: Vec<usize> = plan
+            .waits
+            .keys()
+            .copied()
+            .filter(|&j| plan.lane_of(j, order[j].2) != 0)
+            .collect();
+        if bad.is_empty() {
+            break;
+        }
+        for j in bad {
+            if let Some(s) = plan.waits.remove(&j) {
+                plan.sends.remove(&s);
+            }
         }
     }
     plan
@@ -142,15 +220,34 @@ fn split_op<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
 fn run_send<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
+    split: &SplitPlan,
     direct: &DirectPlan,
     at: usize,
     grid: &mut dyn Sum,
 ) -> Result<(), Capture> {
-    let (_, op) = split_op(runner, order, direct, at);
-    if !grid.sum_send(op)? {
-        return Err(Capture::Err(Error::Grid(
-            "split all-reduce send declined".into(),
-        )));
+    match split.sends.get(&at).copied() {
+        Some(SplitSend::Sum) => {
+            let (_, op) = split_op(runner, order, direct, at);
+            if !grid.sum_send(op)? {
+                return Err(Capture::Err(Error::Grid(
+                    "split all-reduce send declined".into(),
+                )));
+            }
+        }
+        Some(SplitSend::GatherRows) => {
+            let (_, Some(_), step) = order[at] else {
+                unreachable!("split send position always names a GatherRows step");
+            };
+            let op = gather_rows_op(runner, step, direct.ar_from(at)).ok_or_else(|| {
+                Capture::Err(Error::Grid("split gather-rows send missing op".into()))
+            })?;
+            if !grid.gather_rows_send(op)? {
+                return Err(Capture::Err(Error::Grid(
+                    "split gather-rows send declined".into(),
+                )));
+            }
+        }
+        None => {}
     }
     Ok(())
 }
@@ -159,27 +256,45 @@ fn run_wait<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     runner: &Runner<D>,
     order: &[(usize, Option<usize>, &Step)],
     sync: &LaneSync,
+    split: &SplitPlan,
     direct: &DirectPlan,
-    send_at: usize,
-    at: usize,
+    (send_at, at): (usize, usize),
     grid: &mut dyn Sum,
 ) -> Result<bool, Capture> {
-    if !sync.has_wait(at)
-        && direct.write_subst(at).is_none()
-        && let Some((_, mut args)) = match_add_norm_pair(runner, order, send_at, at, true)?
-    {
-        if let Some(p) = direct.ar_from(send_at) {
-            args.from = p;
+    match split.sends.get(&send_at).copied() {
+        Some(SplitSend::Sum) => {
+            if !sync.has_wait(at)
+                && direct.write_subst(at).is_none()
+                && let Some((_, mut args)) = match_add_norm_pair(runner, order, send_at, at, true)?
+            {
+                if let Some(p) = direct.ar_from(send_at) {
+                    args.from = p;
+                }
+                if grid.sum_wait_add_norm(args)? {
+                    return Ok(true);
+                }
+            }
+            let (_, op) = split_op(runner, order, direct, send_at);
+            if !grid.sum_wait(op)? {
+                return Err(Capture::Err(Error::Grid(
+                    "split all-reduce wait declined".into(),
+                )));
+            }
         }
-        if grid.sum_wait_add_norm(args)? {
-            return Ok(true);
+        Some(SplitSend::GatherRows) => {
+            let (_, Some(_), step) = order[send_at] else {
+                unreachable!("split wait position always names a GatherRows step");
+            };
+            let op = gather_rows_op(runner, step, direct.ar_from(send_at)).ok_or_else(|| {
+                Capture::Err(Error::Grid("split gather-rows wait missing op".into()))
+            })?;
+            if !grid.gather_rows_wait(op)? {
+                return Err(Capture::Err(Error::Grid(
+                    "split gather-rows wait declined".into(),
+                )));
+            }
         }
-    }
-    let (_, op) = split_op(runner, order, direct, send_at);
-    if !grid.sum_wait(op)? {
-        return Err(Capture::Err(Error::Grid(
-            "split all-reduce wait declined".into(),
-        )));
+        None => {}
     }
     Ok(false)
 }
@@ -219,7 +334,7 @@ pub(super) fn run_step<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             st.emit(runner.ctx, send_rel, marks::LANE_BEGIN)?;
         }
         grid.set_pdl(runner.launching.pdl && runner.overlaps);
-        wait_fused = run_wait(runner, order, sync, direct, send_at, at, grid)?;
+        wait_fused = run_wait(runner, order, sync, split, direct, (send_at, at), grid)?;
         if let Some(st) = stamps {
             let mode = if sync.active {
                 marks::LANE_END
@@ -242,12 +357,12 @@ pub(super) fn run_step<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         && let Some(grid) = sums.as_deref_mut()
     {
         grid.set_pdl(runner.launching.pdl && runner.overlaps);
-        run_send(runner, order, direct, at, grid)?;
+        run_send(runner, order, split, direct, at, grid)?;
     } else if step.kernel.crosses()
         && let Some(grid) = sums
     {
         grid.set_pdl(runner.launching.pdl && runner.overlaps);
-        fused_next = super::fuse_ar::run_cross(runner, order, sync, direct, at, grid)?;
+        fused_next = super::fuse_ar::run_cross(runner, order, sync, split, direct, at, grid)?;
     } else {
         let subst = direct.write_subst(at);
         for (k, launch) in runner.base.launches(i)?.iter().enumerate() {

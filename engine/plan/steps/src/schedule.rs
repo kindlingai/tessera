@@ -145,6 +145,19 @@ impl OpMeta {
                 }
                 g
             };
+            let mut open_seq = 0u32;
+            for &i in &ready {
+                if is_comm[i] {
+                    continue;
+                }
+                let mut m = 0u32;
+                for &vi in self.reads_of(i) {
+                    m = m.max(comm_seq[vi as usize]);
+                }
+                if m > 0 && (open_seq == 0 || m < open_seq) {
+                    open_seq = m;
+                }
+            }
             let (mut best_at, mut best_op) = (0usize, usize::MAX);
             let mut best_prefix = (u8::MAX, u32::MAX, u8::MAX, u8::MAX, u8::MAX);
             let mut best_growth: Option<isize> = None;
@@ -152,7 +165,7 @@ impl OpMeta {
                 let stick = u8::from(stick_target != i);
                 let mut g_cache = None;
                 let tier = if is_comm[i] {
-                    0
+                    if open_seq > 0 { 2 } else { 0 }
                 } else if weight_only[i] && !after[i].iter().any(|&c| act_waiting[c] == 0) {
                     let g = growth(i, &readers, &alloc);
                     g_cache = Some(g);
@@ -163,14 +176,14 @@ impl OpMeta {
                         for &vi in self.reads_of(i) {
                             m = m.max(comm_seq[vi as usize]);
                         }
-                        1 + m
+                        if m == 0 { 1 } else { 2 + m }
                     }
                 } else {
                     let mut m = 0u32;
                     for &vi in self.reads_of(i) {
                         m = m.max(comm_seq[vi as usize]);
                     }
-                    1 + m
+                    if m == 0 { 1 } else { 2 + m }
                 };
                 let wave = if waves {
                     u8::from(min_wave[i] == 0 || min_wave[i] > cur_wave)

@@ -232,20 +232,25 @@ where
             allgather_uneven_bf16,
             move_fwd,
         ] = compile_tail(ctx, &text, &step)?;
-        let split = if resolved.split_phase {
+        let (split, split_text) = if resolved.split_phase {
             let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &include, &options)?.text;
             if !prefix.is_empty() {
                 split_text = format!("{prefix}{split_text}");
             }
-            Some(SplitKernels::compile(ctx, &split_text, &step)?)
+            let compiled = SplitKernels::compile(ctx, &split_text, &step)?;
+            (Some(compiled), Some(split_text))
         } else {
-            None
+            (None, None)
         };
         let fp4 = if resolved.wire_fp4 > 0 {
             let fp4_text = format!("#define ARX_FP4_WIRE {}\n{text}", resolved.wire_fp4);
+            let fp4_split = split_text
+                .as_deref()
+                .map(|s| format!("#define ARX_FP4_WIRE {}\n{s}", resolved.wire_fp4));
             Some(Fp4Kernels::compile(
                 ctx,
                 &fp4_text,
+                fp4_split.as_deref(),
                 resolved.wire_fp4_ops,
                 &step,
             )?)
@@ -653,8 +658,14 @@ where
             && use_pipe_gather(wire, total, self.pipe_gather_bytes);
         let fp4 = wire == DType::Fp8 && pipelined && self.fp4.is_some();
         let max_part = match (pipelined, fp4, wire) {
-            (true, true, _) => (fp4_elems(ArxLink::SLOT_BYTES) / part_align) * part_align,
-            (true, false, _) => (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align,
+            (true, true, _) => {
+                let cap = (fp4_elems(ArxLink::SLOT_BYTES) / part_align) * part_align;
+                balanced_part(part, cap, part_align)
+            }
+            (true, false, _) => {
+                let cap = (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align;
+                balanced_part(part, cap, part_align)
+            }
             (false, _, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
             (false, _, _) => wire_elems(wire, ArxLink::SLOT_BYTES),
         };
@@ -872,6 +883,20 @@ where
     fn sum_wait_add_norm(&mut self, args: AddNorm) -> Result<bool, tessera_run::Error> {
         self.check_wire(args.wire)?;
         arx_err(self.launch_wait_norm(args))
+    }
+
+    fn supports_split_gather_rows(&self, op: SliceOp) -> bool {
+        self.supports_split_gr(op)
+    }
+
+    fn gather_rows_send(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_gr_send(op))
+    }
+
+    fn gather_rows_wait(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_gr_wait(op))
     }
 
     fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {

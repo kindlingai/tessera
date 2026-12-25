@@ -246,6 +246,60 @@ TESSERA_FN void stage_scatter(ctl* c, u32* blocks, u64* state, u8* send0,
     }
 }
 
+// Waits for and unpacks one gather slice piece.
+template <Wire W, bool LOCAL_BF16 = false>
+TESSERA_FN bool finish_gather_piece(ctl* c, const u64* flag, u64* state, const u8* send,
+                                    const u8* recv, typename Local<LOCAL_BF16>::type* dst, u64 seq,
+                                    u64 par, u64 slice, u64 slice_chunks, u32 part_stride, u32 p,
+                                    u32 me, u32 nr, u32 lanes, u64 timeout, bool skip_me = false,
+                                    bool single_piece = false, bool dst_al = true) {
+    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 stride = gridDim.x * blockDim.x;
+    if constexpr (W == Wire::Fp8) {
+        u64 p_lo = 0ull, p_hi = slice_chunks;
+        if (!single_piece) piece_bounds_fp8(slice_chunks, p, p_lo, p_hi);
+        if (!wait_flags(c, flag, state, flag_of(seq, p), me, nr, lanes, timeout)) return false;
+        u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
+        for (u32 r = 0u; r < nr; r++) {
+            if (skip_me && r == me) continue;
+            bool is_me = (r == me);
+            const u8* rp = is_me ? send : recv + recv_off(par, r, nr);
+            auto* dst_r = dst + u64(r) * part_stride;
+            for (u32 j = b_lo + tid; j < b_hi; j += stride) {
+                float4 v0, v1, v2, v3;
+                unpack_fp8_16(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
+                store_local16<LOCAL_BF16>(dst_r, j, dst_al, v0, v1, v2, v3);
+            }
+        }
+    } else {
+        u64 lo = 0ull, hi = slice;
+        if (!single_piece) piece_bounds(slice, p, lo, hi);
+        if (!wait_flags(c, flag, state, flag_of(seq, p), me, nr, lanes, timeout)) return false;
+        u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
+        for (u32 r = 0u; r < nr; r++) {
+            if (skip_me && r == me) continue;
+            bool is_me = (r == me);
+            const u8* rp = is_me ? send : recv + recv_off(par, r, nr);
+            auto* dst_r = dst + u64(r) * part_stride;
+            if constexpr (W == Wire::Bf16) {
+                for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                    uint4 pk = is_me ? reinterpret_cast<const uint4*>(rp)[j]
+                                     : load_cv4(rp + u64(j) * 16ull);
+                    store_bf16_vec<LOCAL_BF16>(dst_r, j, pk, dst_al);
+                }
+            } else {
+                const float* fp = reinterpret_cast<const float*>(rp);
+                for (u32 j = v_lo + tid; j < v_hi; j += stride) {
+                    float4 v = is_me ? reinterpret_cast<const float4*>(fp)[j]
+                                     : prim::load_fresh4(fp + u64(j) * 4ull);
+                    store_f32_vec<LOCAL_BF16>(dst_r, j, v, dst_al);
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // Unpacks arrived gather slices and records completion.
 template <Wire W, bool LOCAL_BF16 = false>
 TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, const u8* send,
@@ -253,55 +307,13 @@ TESSERA_FN void finish_gather(ctl* c, const u64* flag, u64* state, u32* blocks, 
                               u64 par, u64 slice, u64 slice_chunks, u32 part_stride, u32 me, u32 nr,
                               u32 lanes, u64 timeout, bool skip_me = false,
                               bool single_piece = false, bool dst_al = true) {
-    u32 tid = blockIdx.x * blockDim.x + threadIdx.x;
-    u32 stride = gridDim.x * blockDim.x;
     u32 n_pieces = single_piece ? 1u : PIECES;
     for (u32 pi = 0u; pi < n_pieces; pi++) {
         u32 p = single_piece ? (PIECES - 1u) : pi;
-        u64 lo, hi;
-        if constexpr (W == Wire::Fp8) {
-            u64 p_lo = 0ull, p_hi = slice_chunks;
-            if (!single_piece) piece_bounds_fp8(slice_chunks, p, p_lo, p_hi);
-            if (!wait_flags(c, flag, state, flag_of(seq, p), me, nr, lanes, timeout)) return;
-            u32 b_lo = u32(p_lo << 6), b_hi = u32(p_hi << 6);
-            for (u32 r = 0u; r < nr; r++) {
-                if (skip_me && r == me) continue;
-                bool is_me = (r == me);
-                const u8* rp = is_me ? send : recv + recv_off(par, r, nr);
-                auto* dst_r = dst + u64(r) * part_stride;
-                for (u32 j = b_lo + tid; j < b_hi; j += stride) {
-                    float4 v0, v1, v2, v3;
-                    unpack_fp8_16(load_fp8_blk(rp, j, is_me), v0, v1, v2, v3);
-                    store_local16<LOCAL_BF16>(dst_r, j, dst_al, v0, v1, v2, v3);
-                }
-            }
-        } else {
-            lo = 0ull;
-            hi = slice;
-            if (!single_piece) piece_bounds(slice, p, lo, hi);
-            if (!wait_flags(c, flag, state, flag_of(seq, p), me, nr, lanes, timeout)) return;
-            u32 v_lo = u32(lo >> 4), v_hi = u32(hi >> 4);
-            for (u32 r = 0u; r < nr; r++) {
-                if (skip_me && r == me) continue;
-                bool is_me = (r == me);
-                const u8* rp = is_me ? send : recv + recv_off(par, r, nr);
-                auto* dst_r = dst + u64(r) * part_stride;
-                if constexpr (W == Wire::Bf16) {
-                    for (u32 j = v_lo + tid; j < v_hi; j += stride) {
-                        uint4 pk = is_me ? reinterpret_cast<const uint4*>(rp)[j]
-                                         : load_cv4(rp + u64(j) * 16ull);
-                        store_bf16_vec<LOCAL_BF16>(dst_r, j, pk, dst_al);
-                    }
-                } else {
-                    const float* fp = reinterpret_cast<const float*>(rp);
-                    for (u32 j = v_lo + tid; j < v_hi; j += stride) {
-                        float4 v = is_me ? reinterpret_cast<const float4*>(fp)[j]
-                                         : prim::load_fresh4(fp + u64(j) * 4ull);
-                        store_f32_vec<LOCAL_BF16>(dst_r, j, v, dst_al);
-                    }
-                }
-            }
-        }
+        if (!finish_gather_piece<W, LOCAL_BF16>(c, flag, state, send, recv, dst, seq, par, slice,
+                                                slice_chunks, part_stride, p, me, nr, lanes,
+                                                timeout, skip_me, single_piece, dst_al))
+            return;
     }
     finish_seq(blocks, state, seq);
 }
@@ -906,13 +918,15 @@ TESSERA_FN void one_wait_norm_body(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p
 #define ARX_BOUNDS
 #endif
 
+#define ARX_ARENA_P u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, u64* state, u32* blocks
+#define ARX_ARENA_A send_p, recv_p, flag_p, ctl_p, state, blocks
+
 #define ARX_NORM_DEF(NAME, BODY, WIRE, LOCAL_BF16) \
-    extern "C" __global__ ARX_BOUNDS void NAME(u64 send_p, u64 recv_p, u64 flag_p, u64 ctl_p, \
-        u64* state, u32* blocks, u64 from_p, u64 resid_p, u64 weight_p, u64 out_p, u64 save_p, \
-        u32 rows, u32 width, u32 eps_bits, u32 w_bf16_u, u32 me, u32 nr, u32 lanes, u64 timeout) { \
-        TESSERA_PDL_WAIT(); arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(send_p, recv_p, flag_p, ctl_p, \
-        state, blocks, from_p, resid_p, weight_p, out_p, save_p, rows, width, eps_bits, w_bf16_u, \
-        me, nr, lanes, timeout); }
+    extern "C" __global__ ARX_BOUNDS void NAME(ARX_ARENA_P, u64 from_p, u64 resid_p, \
+        u64 weight_p, u64 out_p, u64 save_p, u32 rows, u32 width, u32 eps_bits, u32 w_bf16_u, \
+        u32 me, u32 nr, u32 lanes, u64 timeout) { TESSERA_PDL_WAIT(); \
+        arx::BODY<arx::Wire::WIRE, LOCAL_BF16>(ARX_ARENA_A, from_p, resid_p, weight_p, out_p, \
+        save_p, rows, width, eps_bits, w_bf16_u, me, nr, lanes, timeout); }
 
 #define ARX_NORM_SET(PREFIX, BODY) \
     ARX_NORM_DEF(PREFIX##_bf16, BODY, Bf16, false) \

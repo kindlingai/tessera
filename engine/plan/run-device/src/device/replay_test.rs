@@ -11,7 +11,8 @@ use tessera_lower::{
 };
 use tessera_mem::DType;
 use tessera_run::{
-    AddNorm, Backed, CacheTrim, DirectStage, Error as RunError, HostPool, Run, SplitSum, Sum,
+    AddNorm, Backed, CacheTrim, DirectStage, Error as RunError, HostPool, Run, SliceOp, SplitSum,
+    Sum,
 };
 use tessera_steps::mx4_kn::req_of;
 
@@ -396,16 +397,21 @@ impl Kernel for NormLaunch {
     }
 }
 
-struct SplitMockSum {
-    ctx: &'static TinyDevice,
-    allow_split: bool,
-    allow_norm: bool,
-    direct: Option<DirectStage>,
-    events: Vec<(&'static str, u8, u64)>,
+pub(super) struct SplitMockSum {
+    pub(super) ctx: &'static TinyDevice,
+    pub(super) allow_split: bool,
+    pub(super) allow_norm: bool,
+    pub(super) allow_gr_split: bool,
+    pub(super) direct: Option<DirectStage>,
+    pub(super) events: Vec<(&'static str, u8, u64)>,
 }
 impl SplitMockSum {
     fn push(&mut self, k: &'static str, from: u64) {
         self.events.push((k, self.ctx.active_lane(), from));
+    }
+    fn ok(&mut self, k: &'static str, from: u64) -> Result<bool, RunError> {
+        self.push(k, from);
+        Ok(true)
     }
 }
 
@@ -415,8 +421,7 @@ impl Sum for SplitMockSum {
         Ok(())
     }
     fn sum_bf16(&mut self, from: u64, _: u64, _: usize, _: DType) -> Result<bool, RunError> {
-        self.push("sum_bf16", from);
-        Ok(true)
+        self.ok("sum_bf16", from)
     }
     fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
         let d = self.direct?;
@@ -426,20 +431,40 @@ impl Sum for SplitMockSum {
         self.allow_split
     }
     fn sum_send(&mut self, op: SplitSum) -> Result<bool, RunError> {
-        self.push("sum_send", op.from);
-        Ok(true)
+        self.ok("sum_send", op.from)
     }
     fn sum_wait(&mut self, op: SplitSum) -> Result<bool, RunError> {
-        self.push("sum_wait", op.from);
-        Ok(true)
+        self.ok("sum_wait", op.from)
     }
     fn sum_wait_add_norm(&mut self, a: AddNorm) -> Result<bool, RunError> {
-        if !self.allow_norm {
-            return Ok(false);
+        let k = ["sum_wait_norm", "sum_wait_norm1"][usize::from(a.plus_one)];
+        if self.allow_norm {
+            self.ok(k, a.from)
+        } else {
+            Ok(false)
         }
-        let kind = ["sum_wait_norm", "sum_wait_norm1"][usize::from(a.plus_one)];
-        self.push(kind, a.from);
-        Ok(true)
+    }
+    fn gather_rows(&mut self, op: SliceOp) -> Result<bool, RunError> {
+        self.ok("gather_rows", op.from)
+    }
+    fn supports_split_gather_rows(&self, _op: SliceOp) -> bool {
+        self.allow_gr_split
+    }
+    fn gather_rows_send(&mut self, op: SliceOp) -> Result<bool, RunError> {
+        self.ok("gr_send", op.from)
+    }
+    fn gather_rows_wait(&mut self, op: SliceOp) -> Result<bool, RunError> {
+        self.ok("gr_wait", op.from)
+    }
+    fn rs_scratch(&self, _: usize) -> Option<u64> {
+        self.allow_norm.then_some(0x7000_0000)
+    }
+    fn reduce_scatter_add_norm(&mut self, a: AddNorm) -> Result<bool, RunError> {
+        if self.allow_norm {
+            self.ok("rs_norm", a.out)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -485,6 +510,7 @@ fn split_phase_overlap() {
             ctx,
             allow_split,
             allow_norm: true,
+            allow_gr_split: false,
             direct,
             events: Vec::new(),
         };
