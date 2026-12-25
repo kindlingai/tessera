@@ -24,6 +24,8 @@ const SCAN_SMEM_C64: usize = 2_560;
 const SCAN_SMEM_C32: usize = 2_048;
 const DESC_WORDS_C64: usize = 68;
 const DESC_WORDS_C32: usize = 36;
+const REC_THREADS: usize = 128;
+const REC_SMEM: usize = 5_120;
 /// Minimum work so 3-step WY beats portable delta_rows.
 const WY_MIN_WORK: usize = 250_000_000;
 
@@ -114,18 +116,6 @@ impl WyCfg {
             _ => "dm_wy_rec_c32_64_v32",
         }
     }
-
-    fn rec_threads(self) -> usize {
-        if self.vtile == 16 { 128 } else { 256 }
-    }
-
-    fn rec_smem(self) -> usize {
-        if self.dk == 128 && self.vtile == 32 {
-            9_216
-        } else {
-            5_120
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -196,7 +186,7 @@ fn dm_prep_launches(k: &MetalDeltaWyPrep, step: &Step) -> Vec<Launch> {
     guess = GUESS * 0.25,
     accepts = dm_rec_accepts,
     emits = dm_rec_emits,
-    needs = wy_needs(self.cfg.rec_threads(), self.cfg.rec_smem()),
+    needs = wy_needs(REC_THREADS, REC_SMEM),
     order = Order::PerConfig,
     source = Source::metal(DM_WY_SOURCE, self.cfg.rec_entry()),
     launches = dm_rec_launches,
@@ -229,7 +219,7 @@ fn dm_rec_launches(k: &MetalDeltaWyRec, step: &Step) -> Vec<Launch> {
     wy_rec_launches(
         &k.site,
         k.cfg.vtile,
-        k.cfg.rec_threads(),
+        REC_THREADS,
         usize::from(k.io_flags),
         step,
     )

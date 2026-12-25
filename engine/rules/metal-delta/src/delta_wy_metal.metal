@@ -1,6 +1,7 @@
 #if __METAL_VERSION__ >= 400
 
 constant uint DM_WY_THREADS = 256u;
+constant uint DM_WY_REC_SG = 4u;
 constant float DM_WY_LIMIT = 1.0e6f;
 
 template <uint C, uint DK>
@@ -468,7 +469,7 @@ static inline void dm_prep_body(
     }
 }
 
-template <uint DK, uint VTILE, uint NSG>
+template <uint DK, uint VTILE>
 static inline void dm_seq_chunk(
     threadgroup float *seq_s,
     threadgroup const uint *row_idx,
@@ -494,7 +495,7 @@ static inline void dm_seq_chunk(
     uint db = (io >> 3u) & 1u, bb = (io >> 4u) & 1u, ob = (io >> 5u) & 1u;
     constexpr uint I_PER = DK / 32u;
     uint i_base = lane * I_PER;
-    for (uint j_loc = sg; j_loc < VTILE; j_loc += NSG) {
+    for (uint j_loc = sg; j_loc < VTILE; j_loc += DM_WY_REC_SG) {
         uint j_col = j_base + j_loc;
         if (j_col >= width) continue;
         float sv[I_PER];
@@ -561,7 +562,6 @@ struct DmWyRecSmem {
         alignas(16) float seq_s[DK * VTILE / 2u];
     } u;
 };
-static_assert(sizeof(DmWyRecSmem<128u, 32u>) <= 9216u, "DmWyRecSmem<128,32>");
 static_assert(sizeof(DmWyRecSmem<128u, 16u>) <= 5120u, "DmWyRecSmem<128,16>");
 static_assert(sizeof(DmWyRecSmem<64u, 32u>) <= 5120u, "DmWyRecSmem<64,32>");
 
@@ -588,7 +588,7 @@ static inline void dm_half_in(
     }
 }
 
-template <uint C, uint DK, uint VTILE, uint NSG>
+template <uint C, uint DK, uint VTILE>
 static inline void dm_rec_body(
     device const uchar *q,
     device const uchar *k,
@@ -612,20 +612,20 @@ static inline void dm_rec_body(
     uint2 tg,
     uint tid,
     threadgroup DmWyRecSmem<DK, VTILE> &sm) {
-    constexpr uint THREADS = NSG * 32u, HALF = VTILE / 2u, ROWS = DK + C;
+    constexpr uint HALF = VTILE / 2u, ROWS = DK + C;
     constexpr uint RUNS = (VTILE == 16u) ? 2u * ((ROWS + 63u) / 64u) : ROWS / 16u;
     constexpr uint NONE = 0xFFFFFFFFu;
     uint sh = tg.y, seq = sh / heads, head = sh % heads;
-    if (seq >= seqs || rows == 0u) return;
-
     uint j_base = tg.x * VTILE, sg = tid >> 5u, lane = tid & 31u;
+    if (seq >= seqs || rows == 0u || j_base >= width) return;
+
     uint ob = (io >> 5u) & 1u, kh = head / (heads / kv_heads);
     ulong st_base = ulong(sh) * ulong(DK) * ulong(width);
     uint dv_pad = (width + 31u) & ~31u;
     ulong p_stride = dm_prep_stride(C, DK, dv_pad);
     uint n_chunks = scan_buf[0];
 
-    WyMul<ROWS, VTILE, DK, false, false, NSG> mul;
+    WyMul<ROWS, VTILE, DK, false, false, DM_WY_REC_SG> mul;
     auto y = mul.template get_destination_cooperative_tensor<WyDevB, WyTgB, float>();
     ushort at[RUNS];
     bool runs_ok = dm_runs<RUNS, VTILE>(y, at);
@@ -643,10 +643,10 @@ static inline void dm_rec_body(
             WY_OVF_LOOP(
                 DK,
                 HALF,
-                THREADS,
+                DM_WY_REC_SG * 32u,
                 true,
                 false,
-                dm_seq_chunk<DK, HALF, NSG>(
+                dm_seq_chunk<DK, HALF>(
                     sm.u.seq_s, sm.row_idx, sm.last_out, q, k, v, decay, rate, out, scale,
                     heads, kv_heads, width, head, kh, j_base, io, 1u, sg, lane));
         }
@@ -740,7 +740,7 @@ static inline void dm_rec_body(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 dm_half_out<RUNS, DK, VTILE>(s, at, sm.u.seq_s, col0);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                dm_seq_chunk<DK, HALF, NSG>(
+                dm_seq_chunk<DK, HALF>(
                     sm.u.seq_s, sm.row_idx, sm.last_out + col0, q, k, v, decay, rate, out, scale,
                     heads, kv_heads, width, head, kh, j_base + col0, io, cnt, sg, lane);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -808,7 +808,7 @@ DM_WY_PREP_ENTRY(dm_wy_prep_c64_64, 64u, 64u)
 DM_WY_PREP_ENTRY(dm_wy_prep_c32_128, 32u, 128u)
 DM_WY_PREP_ENTRY(dm_wy_prep_c32_64, 32u, 64u)
 
-#define DM_WY_REC_ENTRY(NAME, C, DK, VTILE, NSG)                                  \
+#define DM_WY_REC_ENTRY(NAME, C, DK, VTILE, TILES)                                \
 kernel void NAME(                                                                 \
     device const uchar *q [[buffer(0)]],                                          \
     device const uchar *k [[buffer(1)]],                                          \
@@ -831,17 +831,22 @@ kernel void NAME(                                                               
     constant uint &io [[buffer(18)]],                                             \
     uint2 tg [[threadgroup_position_in_grid]],                                    \
     uint tid [[thread_index_in_threadgroup]]) {                                   \
-    threadgroup DmWyRecSmem<DK, VTILE> sm;                                     \
-    dm_rec_body<C, DK, VTILE, NSG>(                                               \
-        q, k, v, decay, rate, slots, positions, state, scan_buf, preps, out, keep,\
-        scale, seqs, heads, kv_heads, width, rows, io, tg, tid, sm);              \
+    threadgroup DmWyRecSmem<DK, VTILE> sm;                                        \
+    for (uint i = 0u; i < TILES; i++) {                                           \
+        if (i > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);              \
+        dm_rec_body<C, DK, VTILE>(                                                \
+            q, k, v, decay, rate, slots, positions, state, scan_buf, preps, out,  \
+            keep, scale, seqs, heads, kv_heads, width, rows, io,                  \
+            uint2(tg.x * TILES + i, tg.y), tid, sm);                              \
+    }                                                                             \
 }
 
-DM_WY_REC_ENTRY(dm_wy_rec_c64_128_v32, 64u, 128u, 32u, 8u)
-DM_WY_REC_ENTRY(dm_wy_rec_c64_128_v16, 64u, 128u, 16u, 4u)
-DM_WY_REC_ENTRY(dm_wy_rec_c32_128_v32, 32u, 128u, 32u, 8u)
-DM_WY_REC_ENTRY(dm_wy_rec_c32_128_v16, 32u, 128u, 16u, 4u)
-DM_WY_REC_ENTRY(dm_wy_rec_c64_64_v32, 64u, 64u, 32u, 8u)
-DM_WY_REC_ENTRY(dm_wy_rec_c32_64_v32, 32u, 64u, 32u, 8u)
+// Wide keys take 32 columns as two tiles in turn.
+DM_WY_REC_ENTRY(dm_wy_rec_c64_128_v32, 64u, 128u, 16u, 2u)
+DM_WY_REC_ENTRY(dm_wy_rec_c64_128_v16, 64u, 128u, 16u, 1u)
+DM_WY_REC_ENTRY(dm_wy_rec_c32_128_v32, 32u, 128u, 16u, 2u)
+DM_WY_REC_ENTRY(dm_wy_rec_c32_128_v16, 32u, 128u, 16u, 1u)
+DM_WY_REC_ENTRY(dm_wy_rec_c64_64_v32, 64u, 64u, 32u, 1u)
+DM_WY_REC_ENTRY(dm_wy_rec_c32_64_v32, 32u, 64u, 32u, 1u)
 
 #endif
