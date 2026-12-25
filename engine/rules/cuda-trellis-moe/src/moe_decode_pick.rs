@@ -13,7 +13,7 @@ pub(super) const fn dec_smem(wt: usize) -> [usize; 3] {
     } else {
         (2048 + 2 * wt) * 4
     };
-    let down = (2 * wt + 2 * 512) * 4 + 512;
+    let down = (2 * wt + 2 * 512) * 4;
     [fc1, down, down]
 }
 pub(super) const fn dec_smem_for(wt: usize, chunk: usize, tma: bool, reg_down: bool) -> [usize; 3] {
@@ -29,7 +29,7 @@ pub(super) const fn dec_smem_for(wt: usize, chunk: usize, tma: bool, reg_down: b
     } else {
         2 * 512
     };
-    let down = (2 * wt + down_bt) * 4 + mbar + 512;
+    let down = (2 * wt + down_bt) * 4 + mbar;
     [fc1, down, down]
 }
 pub(crate) const DEC_BM: usize = 8;
@@ -105,8 +105,7 @@ tessera_lower::knob_table! {
     wide_par = 0, knob 0..=1;
     tma = 0, knob 0..=1;
     reg8 = 0, knob 0..=1;
-    reg12 = 0, knob 0..=1;
-    early_pdl = 0, knob 0..=1;
+    reg12 = 0, knob 0..=2;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
     fused_gu_books = 0, knob 0..=1;
@@ -118,6 +117,7 @@ tessera_lower::knob_table! {
     chunk, knob 1..=4, unset;
     compact_chunk, knob 1..=8, unset;
     k3_min_blocks, knob 1..=16, unset;
+    reg_down_min_blocks, knob 1..=16, unset;
     fc1_k3_min_blocks, knob 1..=16, unset;
     pmcgx_min_blocks, knob 1..=16, unset;
     gen_min_blocks, knob 1..=16, unset;
@@ -128,10 +128,10 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
-    tma = 1, chip "sm_120";
+    sk8_max_ctas = 64, chip "sm_120";
     reg8 = 1, chip "sm_120";
     reg12 = 1, chip "sm_120";
-    early_pdl = 1, chip "sm_120";
+    reg_down_min_blocks = 5, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
     fused_gu_min_ctas = 1100, chip "sm_120";
@@ -152,7 +152,6 @@ tessera_lower::knob_table! {
     fc1_par = 1, chip "sm_121";
     wide_par = 1, chip "sm_121";
     tma = 1, chip "sm_121";
-    early_pdl = 1, chip "sm_121";
     batch_sk_lo = 192, chip "sm_121";
     batch_sk_hi = 640, chip "sm_121";
 }
@@ -162,6 +161,7 @@ pub(crate) struct DecKnobs {
     chunks: [Option<usize>; 2],
     evict: Option<usize>,
     k3_blk: Option<usize>,
+    reg_down_blk: Option<usize>,
     fc1_k3_blk: Option<usize>,
     fc1_gu_blk: Option<usize>,
     pmcgx_blk: Option<usize>,
@@ -175,8 +175,7 @@ pub(crate) struct DecKnobs {
     pub(crate) wide_par: bool,
     pub(crate) tma: bool,
     pub(crate) reg8: bool,
-    pub(crate) reg12: bool,
-    pub(crate) early_pdl: bool,
+    pub(crate) reg12: usize,
     pub(crate) fused_gu_all: bool,
 }
 impl DecKnobs {
@@ -185,6 +184,7 @@ impl DecKnobs {
             chunks: [tune.chunk(), tune.compact_chunk().or(tune.chunk())],
             evict: tune.evict(),
             k3_blk: tune.k3_min_blocks(),
+            reg_down_blk: tune.reg_down_min_blocks(),
             fc1_k3_blk: tune.fc1_k3_min_blocks(),
             fc1_gu_blk: tune.fc1_gu_min_blocks(),
             pmcgx_blk: tune.pmcgx_min_blocks(),
@@ -198,8 +198,7 @@ impl DecKnobs {
             wide_par: tune.wide_par() != 0,
             tma: tune.tma() != 0,
             reg8: tune.reg8() != 0,
-            reg12: tune.reg12() != 0,
-            early_pdl: tune.early_pdl() != 0,
+            reg12: tune.reg12(),
             fused_gu_all: tune.fused_gu_books() != 0,
         }
     }
@@ -221,7 +220,9 @@ impl DecKnobs {
     }
     /// Whether `p` uses the `K2 == 12` register-direct path as `kind`.
     pub(crate) fn eff_reg12(self, kind: usize, p: Pick) -> bool {
-        self.reg12 && matches!(kind, 1 | 2) && p.k2 == Some(12) && p.book == 5
+        p.k2 == Some(12)
+            && p.book == 5
+            && ((self.reg12 == 1 && matches!(kind, 1 | 2)) || (self.reg12 == 2 && kind == 2))
     }
     /// Whether `p` uses any warp-register-direct weight path as `kind`.
     pub(crate) fn eff_reg(self, kind: usize, p: Pick) -> bool {
@@ -258,7 +259,7 @@ impl DecKnobs {
             return if kind == 1 {
                 ("DEC_FC1_K3_BLK", self.fc1_k3_blk)
             } else {
-                ("DEC_K3_BLK", self.k3_blk)
+                ("DEC_REG_DOWN_BLK", self.reg_down_blk.or(self.k3_blk))
             };
         }
         let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
@@ -303,9 +304,6 @@ impl DecKnobs {
         }
         if self.eff_tma(kind, p) {
             defs.push(("DEC_TMA", 1));
-        }
-        if self.early_pdl && matches!(kind, 2 | 3) {
-            defs.push(("DEC_EARLY_PDL", 1));
         }
         let q7x = self.q7x_smem && p.book == 6;
         if self.gu_par && kind == 4 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {

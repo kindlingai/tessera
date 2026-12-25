@@ -148,13 +148,13 @@ fn decode_moe_selection() {
     let p_k15 = || moe_pins("trellis_k1p5_pmul1x_f16", false);
     let k4p5 = named("trellis_k4p5_pmul1x_f16").unwrap();
     for (pins, want, smems) in [
-        (p_k15(), [e_f, e_d], [14_352, 10_768]),
-        (p_k15().pin("w", k4p5), [f_k4, e_d], [26_640, 10_768]),
-        (p_k15().pin("w", k2p5), [f_k2, e_d], [24_592, 10_768]),
+        (p_k15(), [e_f, e_d], [14_336, 10_240]),
+        (p_k15().pin("w", k4p5), [f_k4, e_d], [26_624, 10_240]),
+        (p_k15().pin("w", k2p5), [f_k2, e_d], [24_576, 10_240]),
         (
             p_k15().pin("w.down", k2p5),
             [e_f, "dec_down_s_k2_gen_v3"],
-            [14_352, 21_008],
+            [14_336, 20_480],
         ),
     ] {
         let d = Device::default()
@@ -639,7 +639,7 @@ fn decode_splitk_sm_units() {
     let rows = |g: &Graph, f: &str| [1, 2, 4, 8].map(|r| fc1(g, hi, 188, 1792e9, f, r, 0));
     assert_eq!(
         (rows(&g4, mx), rows(&g2, k4)),
-        ([40, 40, 32, 32], [32, 32, 32, 32])
+        ([64, 40, 32, 32], [64, 32, 32, 32])
     );
     assert_eq!([4, 8].map(|r| fc1(&g2, lo, 48, 273e9, k4, r, 0)), [8; 2]);
 }

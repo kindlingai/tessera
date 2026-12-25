@@ -288,7 +288,7 @@ fn down_pick(k: &DecDown) -> Pick {
     work = self.max_slots * self.out_dim * self.ffn,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.k_top, self.max_slots],
-        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.knobs.wide_par, self.knobs.tma, self.knobs.reg8, self.knobs.reg12, self.knobs.early_pdl, self.down_form.name()),
+        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.knobs.wide_par, self.knobs.tma, self.knobs.reg8, self.knobs.reg12, self.down_form.name()),
     )),
     unproven,
     pdl,
