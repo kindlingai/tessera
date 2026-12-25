@@ -85,7 +85,6 @@ tessera_lower::knob_table! {
     group_min_rows = 4, knob 2..=U32_MOST;
     dual_ob_min_rows, knob 1..=U32_MOST, unset;
     wide_split_ctas = 800, knob 0..=U32_MOST;
-    sk8_max_ctas = 0, knob 0..=U32_MOST;
     sk5_max_ctas = 160, knob 0..=U32_MOST;
     sk5_min_blocks = 16, knob 0..=U32_MOST;
     sk4_max_ctas = 800, knob 0..=U32_MOST;
@@ -104,8 +103,9 @@ tessera_lower::knob_table! {
     fc1_par = 0, knob 0..=1;
     wide_par = 0, knob 0..=1;
     tma = 0, knob 0..=1;
-    reg8 = 0, knob 0..=1;
+    reg8 = 0, knob 0..=2;
     reg12 = 0, knob 0..=2;
+    reg_down_min_rows = 1, knob 1..=U32_MOST;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
     fused_gu_books = 0, knob 0..=1;
@@ -128,9 +128,9 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
-    sk8_max_ctas = 64, chip "sm_120";
-    reg8 = 1, chip "sm_120";
-    reg12 = 1, chip "sm_120";
+    reg8 = 2, chip "sm_120";
+    reg12 = 2, chip "sm_120";
+    reg_down_min_rows = 4, chip "sm_120";
     reg_down_min_blocks = 5, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
@@ -174,7 +174,7 @@ pub(crate) struct DecKnobs {
     pub(crate) fc1_par: bool,
     pub(crate) wide_par: bool,
     pub(crate) tma: bool,
-    pub(crate) reg8: bool,
+    pub(crate) reg8: usize,
     pub(crate) reg12: usize,
     pub(crate) fused_gu_all: bool,
 }
@@ -197,7 +197,7 @@ impl DecKnobs {
             fc1_par: tune.fc1_par() != 0,
             wide_par: tune.wide_par() != 0,
             tma: tune.tma() != 0,
-            reg8: tune.reg8() != 0,
+            reg8: tune.reg8(),
             reg12: tune.reg12(),
             fused_gu_all: tune.fused_gu_books() != 0,
         }
@@ -208,7 +208,7 @@ impl DecKnobs {
     }
     /// Effective `fc1` chunk count for `p` with `wt` words.
     pub(crate) fn eff_chunk_for(self, p: Pick, wt: usize) -> usize {
-        self.chunks[0].unwrap_or(if !self.eff_reg(1, p) && wt >= 3072 {
+        self.chunks[0].unwrap_or(if self.tma && !self.eff_reg(1, p) && wt >= 3072 {
             2
         } else {
             4
@@ -216,7 +216,9 @@ impl DecKnobs {
     }
     /// Whether `p` uses the `K2 == 8` register-direct path as `kind`.
     pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
-        self.reg8 && matches!(kind, 1 | 2) && p.k2 == Some(8) && p.book != 6
+        p.k2 == Some(8)
+            && p.book != 6
+            && ((self.reg8 == 1 && matches!(kind, 1 | 2)) || (self.reg8 == 2 && kind == 2))
     }
     /// Whether `p` uses the `K2 == 12` register-direct path as `kind`.
     pub(crate) fn eff_reg12(self, kind: usize, p: Pick) -> bool {
@@ -282,7 +284,7 @@ impl DecKnobs {
             defs.push((def, v));
         }
         let chunk = self.chunks[0]
-            .or_else(|| (kind == 1 && !self.eff_reg(1, p) && wt >= 3072).then_some(2));
+            .or_else(|| (kind == 1 && self.tma && !self.eff_reg(1, p) && wt >= 3072).then_some(2));
         for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], [chunk, self.chunks[1]])
         {
             defs.extend(c.filter(|_| kind == 1).map(|c| (def, c)));
@@ -369,7 +371,6 @@ pub(crate) fn pick_split_k(
     }
     let ctas = (ffn / BLOCK) * 2 * max_slots;
     let target = match knob_sk {
-        0 if ctas <= tune.sk8_max_ctas() && blk_per >= 16 => 8,
         0 if ctas <= tune.sk5_max_ctas() && blk_per >= tune.sk5_min_blocks() => 5,
         0 if ctas <= tune.sk4_max_ctas() => 4,
         0 if ctas <= tune.sk2_max_ctas() => 2,

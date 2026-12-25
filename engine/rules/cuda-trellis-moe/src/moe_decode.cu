@@ -232,13 +232,14 @@ static __device__ __forceinline__ void dec_fc1_body(
 #pragma unroll
                         for (u32 i = 0u; i < 4u; i++) { v[i] *= sg4[i]; if (x_rnd) v[i] = prim::round_bf16(v[i]); }
                     }
+                    float wht_s = trellis::INV_SQRT128;
                     if (su_mode == 2u) {
-                        trellis::wht128(v, su4[0] * trellis::INV_SQRT128);
+                        wht_s *= su4[0];
                     } else {
 #pragma unroll
                         for (u32 i = 0u; i < 4u; i++) v[i] *= su4[i];
-                        trellis::wht128(v, trellis::INV_SQRT128);
                     }
+                    trellis::wht128(v, wht_s);
                     if (c_one) dec_store_compact(sm.k.btab + sub * 64u, lane, v);
                     else trellis::store_bfrag(sm.k.btab + sub * 512u, r, lane, v);
                 }
@@ -345,19 +346,14 @@ static __device__ __forceinline__ void dec_fc1_body(
         }
         trellis::scale_acc<BOOK, 1u>(acc);
     }
-    u32 mats = ((flags & DEC_PLAIN_RELU2) != 0u) ? 1u : 2u;
-    if (nr == 1u && sk > 1u) {
-        u64 mrow = ((u64(c) * mats + mat_id) * total_rows + row0) * sk + sk_idx;
-        dec_store_nr1_acc(acc, j, lane, mid_part + mrow * 128u);
-    } else {
-        dec_stage_acc(acc, nr, j, lane, sm.out);
-        if (j < nr) {
-            u64 mrow = ((u64(c) * mats + mat_id) * total_rows + row0 + j) * sk + sk_idx;
-            float v[4];
-            trellis::load4(&sm.out[j][lane << 2u], v);
-            *reinterpret_cast<float4*>(mid_part + mrow * 128u + (lane << 2u)) =
-                make_float4(v[0], v[1], v[2], v[3]);
-        }
+    dec_stage_acc(acc, nr, j, lane, sm.out);
+    if (j < nr) {
+        u32 mats = ((flags & DEC_PLAIN_RELU2) != 0u) ? 1u : 2u;
+        u64 mrow = ((u64(c) * mats + mat_id) * total_rows + row0 + j) * sk + sk_idx;
+        float v[4];
+        trellis::load4(&sm.out[j][lane << 2u], v);
+        *reinterpret_cast<float4*>(mid_part + mrow * 128u + (lane << 2u)) =
+            make_float4(v[0], v[1], v[2], v[3]);
     }
 }
 

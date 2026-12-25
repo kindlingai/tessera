@@ -329,24 +329,6 @@ static __device__ __forceinline__ void dec_stage_acc(
     prim::block_sync();
 }
 
-// Warp-local shuffle store for row 0 without SMEM sync.
-static __device__ __forceinline__ void dec_store_nr1_acc(
-    const float acc[1][4], u32 j, u32 lane, float* dst) {
-    u32 s0 = (lane & 1u) << 4u;
-    float x0 = __shfl_sync(0xFFFFFFFFu, acc[0][0], s0 + 0u);
-    float x1 = __shfl_sync(0xFFFFFFFFu, acc[0][0], s0 + 4u);
-    float x2 = __shfl_sync(0xFFFFFFFFu, acc[0][0], s0 + 8u);
-    float x3 = __shfl_sync(0xFFFFFFFFu, acc[0][0], s0 + 12u);
-    float y0 = __shfl_sync(0xFFFFFFFFu, acc[0][2], s0 + 0u);
-    float y1 = __shfl_sync(0xFFFFFFFFu, acc[0][2], s0 + 4u);
-    float y2 = __shfl_sync(0xFFFFFFFFu, acc[0][2], s0 + 8u);
-    float y3 = __shfl_sync(0xFFFFFFFFu, acc[0][2], s0 + 12u);
-    if (lane < 4u) {
-        float4 o = (lane < 2u) ? make_float4(x0, x1, x2, x3) : make_float4(y0, y1, y2, y3);
-        *reinterpret_cast<float4*>(dst + (j << 4u) + (lane << 2u)) = o;
-    }
-}
-
 static __device__ __forceinline__ float dec_silu(float t) {
 #if DEC_FAST_MATH
     return t * __frcp_rn(1.0f + __expf(-t));

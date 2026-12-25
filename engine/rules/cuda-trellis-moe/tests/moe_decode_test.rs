@@ -200,6 +200,32 @@ fn decode_moe_selection() {
         assert!(has_def(&p, "dec_fc1_k6_mul1_f16_v3", "#define DEC_CHUNK 2"));
         assert_eq!(smem_of(&p, "dec_fc1_k6_mul1_f16_v3"), Some(28_688));
     }
+    let p6000 = sm120_platform();
+    for (fname, fc1, dn, rdef, f_smem) in [
+        (
+            "trellis_k6_mul1_f16",
+            "dec_fc1_k6_mul1_f16_v3",
+            "dec_down_s_k6_mul1_f16_v3",
+            "#define DEC_REG12 1",
+            32_768,
+        ),
+        (
+            "trellis_k4_pmul1x_f16",
+            "dec_fc1_k4_pmul1x_f16_v3",
+            "dec_down_s_k4_pmul1x_f16_v3",
+            "#define DEC_REG8 1",
+            24_576,
+        ),
+    ] {
+        let dev = moe_dev(&p6000, Compute::Bf16, fname, true);
+        let p1 = low(&g_q4, 1, &dev);
+        assert!(!has_def(&p1, dn, rdef) && !has_def(&p1, fc1, rdef));
+        assert_eq!(smem_of(&p1, fc1), Some(f_smem));
+        let p4 = low(&g_q4, 4, &dev);
+        assert!(has_def(&p4, dn, rdef) && has_def(&p4, dn, "#define DEC_REG_DOWN_BLK 5"));
+        assert_eq!(smem_of(&p4, dn), Some(8_192));
+        assert!(!has_def(&p4, fc1, rdef) && smem_of(&p4, fc1) == Some(f_smem));
+    }
 }
 #[test]
 fn decode_moe_knobs() {
@@ -637,10 +663,7 @@ fn decode_splitk_sm_units() {
     let g4 = moe_graph(moe_spec([256, 8, 6144, 512], [false; 2], None, true), None);
     let g2 = moe_graph(moe_spec([256, 8, 2048, 512], [false; 2], None, true), None);
     let rows = |g: &Graph, f: &str| [1, 2, 4, 8].map(|r| fc1(g, hi, 188, 1792e9, f, r, 0));
-    assert_eq!(
-        (rows(&g4, mx), rows(&g2, k4)),
-        ([64, 40, 32, 32], [64, 32, 32, 32])
-    );
+    assert_eq!((rows(&g4, mx), rows(&g2, k4)), ([40, 40, 32, 32], [32; 4]));
     assert_eq!([4, 8].map(|r| fc1(&g2, lo, 48, 273e9, k4, r, 0)), [8; 2]);
 }
 #[test]
