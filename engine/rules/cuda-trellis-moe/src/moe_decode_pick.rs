@@ -8,8 +8,24 @@ use tessera_lower::{Source, Tree};
 
 const MOE_DECODE: &str = include_str!("moe_decode.cu");
 pub(super) const fn dec_smem(wt: usize) -> [usize; 3] {
-    let down = (2 * wt + 2 * 512) * 4 + 32;
-    [(2048 + 2 * wt) * 4 + 48, down, down]
+    let fc1 = if wt == 0 {
+        1028 * 4
+    } else {
+        (1024 + 2 * wt) * 4
+    };
+    let down = (2 * wt + 2 * 512) * 4;
+    [fc1, down, down]
+}
+pub(super) const fn dec_smem_for(wt: usize, chunk: usize, wload: usize) -> [usize; 3] {
+    let btab = if chunk <= 2 { 1024 } else { chunk * 512 };
+    let mbar = if wload == 2 && wt > 0 { 16 } else { 0 };
+    let fc1 = if wt == 0 {
+        (if btab > 1024 { btab } else { 1028 }) * 4
+    } else {
+        (btab + 2 * wt) * 4 + mbar
+    };
+    let down = (2 * wt + 2 * 512) * 4 + mbar;
+    [fc1, down, down]
 }
 pub(crate) const DEC_BM: usize = 8;
 pub(crate) const DEC_GROUPED: u32 = 1 << 0;
@@ -64,10 +80,14 @@ tessera_lower::knob_table! {
     group_min_rows = 4, knob 2..=U32_MOST;
     dual_ob_min_rows, knob 1..=U32_MOST, unset;
     wide_split_ctas = 800, knob 0..=U32_MOST;
+    sk8_max_ctas = 0, knob 0..=U32_MOST;
     sk5_max_ctas = 160, knob 0..=U32_MOST;
     sk5_min_blocks = 16, knob 0..=U32_MOST;
     sk4_max_ctas = 800, knob 0..=U32_MOST;
     sk2_max_ctas = 1600, knob 0..=U32_MOST;
+    down_sk = 0, knob 0..=8;
+    down_sk4_max_ctas = 0, knob 0..=U32_MOST;
+    down_sk2_max_ctas = 0, knob 0..=U32_MOST;
     plain_sk8_max_ctas = 640, knob 0..=U32_MOST;
     plain_sk4_max_ctas = 1280, knob 0..=U32_MOST;
     fc1_split_k = 0, knob 0..=8;
@@ -81,6 +101,8 @@ tessera_lower::knob_table! {
     down_par = 0, knob 0..=1;
     fc1_par = 0, knob 0..=1;
     wide_par = 0, knob 0..=1;
+    wload = 0, knob 0..=2;
+    early_pdl = 0, knob 0..=1;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
     fused_gu_books = 0, knob 0..=1;
@@ -102,6 +124,10 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
+    sk8_max_ctas = 64, chip "sm_120";
+    down_sk4_max_ctas = 160, chip "sm_120";
+    wload = 2, chip "sm_120";
+    early_pdl = 1, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
     fused_gu_min_ctas = 1100, chip "sm_120";
@@ -121,6 +147,8 @@ tessera_lower::knob_table! {
     down_par = 1, chip "sm_121";
     fc1_par = 1, chip "sm_121";
     wide_par = 1, chip "sm_121";
+    wload = 2, chip "sm_121";
+    early_pdl = 1, chip "sm_121";
     batch_sk_lo = 192, chip "sm_121";
     batch_sk_hi = 640, chip "sm_121";
 }
@@ -141,6 +169,8 @@ pub(crate) struct DecKnobs {
     pub(crate) down_par: bool,
     pub(crate) fc1_par: bool,
     pub(crate) wide_par: bool,
+    pub(crate) wload: usize,
+    pub(crate) early_pdl: bool,
     pub(crate) fused_gu_all: bool,
 }
 impl DecKnobs {
@@ -160,8 +190,30 @@ impl DecKnobs {
             down_par: tune.down_par() != 0,
             fc1_par: tune.fc1_par() != 0,
             wide_par: tune.wide_par() != 0,
+            wload: tune.wload(),
+            early_pdl: tune.early_pdl() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
+    }
+    /// Effective chunk count for `fc1` btab sizing.
+    pub(crate) fn eff_chunk(self) -> usize {
+        self.chunks[0].unwrap_or(2)
+    }
+    /// Effective async weight loader (`0` ldg, `1` cp.async, `2` TMA).
+    pub(crate) fn eff_wload(self, kind: usize, p: Pick) -> usize {
+        if self.wload == 0 {
+            return 0;
+        }
+        let q7x = p.book == 6;
+        if q7x && !self.q7x_smem {
+            return 0;
+        }
+        let q7x_par = q7x
+            && self.q7x_smem
+            && ((kind == 4 && self.gu_par && p.k2.is_some_and(|k2| k2 <= 4))
+                || (kind == 2 && self.down_par && p.k2 == Some(4))
+                || (kind == 1 && self.fc1_par && p.k2.is_some_and(|k2| k2 <= 4)));
+        if q7x_par { 0 } else { self.wload }
     }
     /// The minimum-blocks define and knob of `p` as `kind`.
     fn blk(self, kind: usize, p: Pick) -> (&'static str, Option<usize>) {
@@ -204,6 +256,13 @@ impl DecKnobs {
         }
         if self.fast_math && matches!(kind, 1 | 4) {
             defs.push(("DEC_FAST_MATH", 1));
+        }
+        let wl = self.eff_wload(kind, p);
+        if wl > 0 {
+            defs.push(("DEC_WLOAD", wl));
+        }
+        if self.early_pdl && matches!(kind, 2 | 3) {
+            defs.push(("DEC_EARLY_PDL", 1));
         }
         let q7x = self.q7x_smem && p.book == 6;
         if self.gu_par && kind == 4 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {
@@ -269,6 +328,7 @@ pub(crate) fn pick_split_k(
     }
     let ctas = (ffn / BLOCK) * 2 * max_slots;
     let target = match knob_sk {
+        0 if ctas <= tune.sk8_max_ctas() && blk_per >= 16 => 8,
         0 if ctas <= tune.sk5_max_ctas() && blk_per >= tune.sk5_min_blocks() => 5,
         0 if ctas <= tune.sk4_max_ctas() => 4,
         0 if ctas <= tune.sk2_max_ctas() => 2,
@@ -277,6 +337,28 @@ pub(crate) fn pick_split_k(
     };
     let k_per = blk_per.div_ceil(target.min(blk_per));
     blk_per.div_ceil(k_per)
+}
+pub(crate) fn pick_down_sk(
+    tune: &DecodeMoeTune<'_>,
+    [ffn, out_dim, max_slots]: [usize; 3],
+    dual_ob: bool,
+) -> usize {
+    let chunks = ffn / BLOCK;
+    if dual_ob || chunks <= 1 {
+        return 1;
+    }
+    let base_ctas = (out_dim / BLOCK) * max_slots;
+    let target = match tune.down_sk() {
+        0 if base_ctas <= tune.down_sk4_max_ctas() => 4,
+        0 if base_ctas <= tune.down_sk2_max_ctas() => 2,
+        0 => 1,
+        k => k,
+    };
+    if target <= 1 {
+        return 1;
+    }
+    let c_per = chunks.div_ceil(target.min(chunks));
+    chunks.div_ceil(c_per)
 }
 pub(crate) fn btab_chunk_words(grouped: bool) -> usize {
     if grouped { 512 } else { 64 }
@@ -384,7 +466,13 @@ pub(crate) fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, p: Pick) {
         }
     }
 }
-pub(super) fn dec_source(kind: usize, p: Pick, codes: &[(u32, u32)], knobs: DecKnobs) -> Source {
+pub(super) fn dec_source(
+    kind: usize,
+    p: Pick,
+    codes: &[(u32, u32)],
+    knobs: DecKnobs,
+    down_sk: bool,
+) -> Source {
     let mut defs = vec![("DEC_ONLY_KIND", kind)];
     if p.k2_gen
         && let Some((def, _, _)) = wide_k2_def(codes)
@@ -396,25 +484,36 @@ pub(super) fn dec_source(kind: usize, p: Pick, codes: &[(u32, u32)], knobs: DecK
     } else {
         push_dec_prune(&mut defs, p);
     }
+    if down_sk && kind == 2 {
+        defs.push(("DEC_DOWN_SK", 1));
+    }
     knobs.push(kind, p, &mut defs);
     moe_decode_source_with(p.entry, defs)
 }
 
-pub(super) fn q7x_pick_smem(mut p: Pick, slot: usize, q7x_smem: bool) -> Pick {
-    if q7x_smem
-        && p.book == 6
-        && let Some(k2) = p.k2
-    {
-        p.smem = dec_smem(128 * k2)[slot];
+pub(super) fn pick_wt_words(p: Pick, codes: &[(u32, u32)], q7x_smem: bool) -> usize {
+    if p.book == 6 {
+        if q7x_smem {
+            return 128 * p.k2.unwrap_or(4);
+        }
+        return 0;
     }
-    p
+    if let Some(k2) = p.k2 {
+        return 256 * k2;
+    }
+    if p.k2_gen
+        && let Some((_, _, wt)) = wide_k2_def(codes)
+    {
+        return wt;
+    }
+    2048
 }
 macro_rules! dec_gu_fast {
     ($(($book:literal, $k2:literal, $tag:literal, $wt:literal)),*) => {
-        [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), dec_smem($wt)[0] + 96)),*]
+        [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), (2048 + 2 * $wt) * 4)),*]
     };
 }
-const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
+const DEC_GU_FAST: [((u32, u32), &str, usize); 24] = dec_gu_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -434,6 +533,8 @@ const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
     (5, 4, "k2_mul1_f16", 1024),
     (5, 6, "k3_mul1_f16", 1536),
     (5, 8, "k4_mul1_f16", 2048),
+    (5, 10, "k5_mul1_f16", 2560),
+    (5, 12, "k6_mul1_f16", 3072),
     (6, 3, "k0p75_q7x", 384),
     (6, 4, "k1_q7x", 512),
     (6, 5, "k1p25_q7x", 640)
@@ -471,5 +572,5 @@ pub(crate) fn fused_gu_pick(
     DEC_GU_BOOK
         .iter()
         .find(|&&(b, _)| b == gbook)
-        .map(|&(_, entry)| Pick::new(entry, dec_smem(2048)[0] + 96, gbook, None))
+        .map(|&(_, entry)| Pick::new(entry, (2048 + 2 * 2048) * 4, gbook, None))
 }

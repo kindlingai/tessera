@@ -7,7 +7,7 @@ use super::moe_decode_pick::{
     DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
     DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16,
     DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecKnobs,
-    DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_pick,
+    DecodeMoeTune, btab_chunk_words, decode_slots, fused_gu_pick, pick_down_sk,
 };
 use super::{
     BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
@@ -108,6 +108,8 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     }
 
     let knobs = DecKnobs::read(tune);
+    let dual_ob = tune.dual_ob_min_rows().is_some_and(|v| c.rows >= v);
+    let down_sk = pick_down_sk(tune, [c.down.k, c.out_dim, dc.max_slots], dual_ob);
     let down_k = DecDown {
         rows: c.rows,
         total_rows: c.total_rows,
@@ -118,9 +120,10 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         first: c.down.first,
         sv_first: c.down.sv_first,
         max_slots: dc.max_slots,
+        split_k: down_sk,
         dk2: c.dk2,
         dbook: c.dbook,
-        dual_ob: tune.dual_ob_min_rows().is_some_and(|v| c.rows >= v),
+        dual_ob,
         flags: down_flags,
         down_form: c.down.form,
         knobs,
@@ -205,10 +208,20 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         down_reads[0] = Read::Draft(fc1_idx);
         down_reads[1] = ids_read;
         let mut down_draft = Draft::new(down_k, down_reads, out_len);
+        let n_ob = c.out_dim / BLOCK;
         if fixed_mix {
-            down_draft = down_draft
-                .scratch(pick_len)
-                .counters(c.rows * (c.out_dim / BLOCK));
+            if down_sk > 1 {
+                let pick_aligned = (pick_len + 3) & !3;
+                let part_len = down_sk * c.total_rows * c.out_dim;
+                down_draft = down_draft
+                    .scratch(pick_aligned + part_len)
+                    .counters(c.rows * n_ob + dc.max_slots * n_ob);
+            } else {
+                down_draft = down_draft.scratch(pick_len).counters(c.rows * n_ob);
+            }
+        } else if down_sk > 1 {
+            let part_len = down_sk * c.total_rows * c.out_dim;
+            down_draft = down_draft.scratch(part_len).counters(dc.max_slots * n_ob);
         }
         drafts.push(down_draft.choice(way));
 
