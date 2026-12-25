@@ -230,10 +230,18 @@ fn int8_a8_parity() {
 
 /// Tile, splits, width, and discard per shape on Blackwell chips.
 fn check_picks(plat: &Platform) {
-    let mut pins = Pins::default().pin("w", named("q8_0").unwrap());
+    let mut pins = Pins::default();
     pins.act_dtypes.dense = ActDtype::Int8;
     let pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
-    for (spark, [m, n, k], tile, [across, down, threads], drops) in [
+    // Group 64 cannot stream, so its splits differ.
+    let whole = [
+        (true, [64, 1024, 4096], "sm64_sk", [16 * 6, 1, 256], true),
+        (false, [64, 1024, 4096], "sm64_sk", [16 * 8, 1, 256], false),
+        (false, [128, 1024, 4096], "sm64_sk", [16 * 8, 2, 256], false),
+        (false, [512, 1024, 4096], "sm64_sk", [16 * 2, 8, 256], true),
+        (false, [256, 4096, 1024], "sm64", [64, 4, 256], false),
+    ];
+    let streamed = [
         (true, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128], true),
         (true, [12, 2048, 2048], "sm16_sk", [32 * 4, 1, 256], true),
         (true, [12, 8192, 2048], "sm16", [128, 1, 256], false),
@@ -261,14 +269,17 @@ fn check_picks(plat: &Platform) {
             false,
         ),
         (false, [4096, 256, 8192], "ahead_sk", [2 * 2, 32, 256], true),
-    ] {
+    ];
+    let cases = (streamed.into_iter().map(|c| ("q8_0", c)))
+        .chain(whole.into_iter().map(|c| ("int8_g64", c)));
+    for (form, (spark, [m, n, k], tile, [across, down, threads], drops)) in cases {
         let mut p = plat.clone();
         if !spark {
             (p.arch, p.units) = ("sm_120".into(), 188);
         }
         let dev = Device::default()
             .on(p)
-            .pinned(pins.clone())
+            .pinned(pins.clone().pin("w", named(form).unwrap()))
             .with_compute(Compute::Bf16);
         let p = lower(&graph(k, n, true), 0, &[(Rows, m as u64)], &dev).unwrap();
         let find = |s: &&Step| s.kernel.name() == "cuda_int8_g";
@@ -276,7 +287,7 @@ fn check_picks(plat: &Platform) {
         let Source::Fixed { entry, text, .. } = kernel.source() else {
             panic!("expected fixed source");
         };
-        let at = format!("spark={spark} {m}x{n}x{k}");
+        let at = format!("spark={spark} {form} {m}x{n}x{k}");
         let src = text.0[Backend::Cuda as usize];
         assert_eq!(src.contains("#define I8G_DISCARD 1"), drops, "{at}");
         assert_eq!(entry, format!("tessera_i8g_{tile}"), "{at}");

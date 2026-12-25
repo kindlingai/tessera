@@ -73,6 +73,9 @@ tessera_lower::knob_table! {
     small_wave_ctas = 144, chip "sm_121";
     small_wave_ctas = 160, chip "sm_120";
     small_wave_ctas = 256, rows 2..=32, chip "sm_120";
+    whole_wave_ctas = 0, knob 0..=2048;
+    whole_wave_ctas = 96, rows 49..=64, chip "sm_121";
+    whole_wave_ctas = 256, rows 65..=512, chip "sm_120";
     small_max_splits = 4, knob 1..=16;
     small_max_splits = 16, chip "sm_120";
     small_max_splits = 16, chip "sm_121";
@@ -467,12 +470,12 @@ fn stage_aligned(group: usize) -> bool {
 fn pick_small_splits(
     [m, n, k]: [usize; 3],
     warps: usize,
-    stage: usize,
+    sm_cs: usize,
     mt: usize,
     small_blk: usize,
     tune: Tune,
 ) -> usize {
-    let chunks = k.div_ceil(stage);
+    let chunks = k.div_ceil(if sm_cs == 2 { 2 * STAGE } else { STAGE });
     if chunks <= 1 {
         return 1;
     }
@@ -486,6 +489,10 @@ fn pick_small_splits(
     }
     if small_blk < tune.small_blk() {
         wave = wave * small_blk / tune.small_blk();
+    }
+    // Tall grids that load whole stages want other splits.
+    if sm_cs == 0 && tune.whole_wave_ctas() > 0 {
+        wave = tune.whole_wave_ctas();
     }
     let base = n.div_ceil(warps * 16) * m.div_ceil(mt);
     let ks = (wave / base).clamp(1, tune.small_max_splits().min(chunks));
@@ -772,7 +779,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             base_rn
         };
-        let sm_stage = if sm_cs == 2 { 2 * STAGE } else { STAGE };
         let sm32_q8_tail = mt == 32 && group == 32 && !site.k.is_multiple_of(STAGE);
         let wide_a8 = a8 && mode == Mode::Small && (mt > 32 || sm32_q8_tail);
         // 64 rows of f32 x wait in registers.
@@ -784,14 +790,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let ahead = ahead_fits && a8 && mode == Mode::Tall;
         let ks = match mode {
-            Mode::Small => pick_small_splits(
-                [site.m, site.n, site.k],
-                warps,
-                sm_stage,
-                mt,
-                small_blk,
-                tune,
-            ),
+            Mode::Small => {
+                pick_small_splits([site.m, site.n, site.k], warps, sm_cs, mt, small_blk, tune)
+            }
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall if ahead => pick_ahead_splits([site.m, site.n, site.k], tree.units, tune),
             Mode::Tall => 1,
