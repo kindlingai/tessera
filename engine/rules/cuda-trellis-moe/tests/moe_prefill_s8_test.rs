@@ -88,6 +88,42 @@ fn pf_s8_tok_select() {
             assert!(!entries(&p_fp1, |_| true).contains(&"pf_prept_s8"));
         }
     }
+    // sm_120 selects bm=128 at rpe>=64, sm_121 stays bm=64.
+    let p120 = &plats[1];
+    let g_lo = low(
+        &g,
+        128,
+        &compact_dev(p120, "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
+    );
+    let g_hi = low(
+        &g,
+        256,
+        &compact_dev(p120, "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
+    );
+    let g_off = low(
+        &g,
+        256,
+        &compact_dev(
+            p120,
+            "trellis_k6_mul1_f16",
+            true,
+            &["int8_f16=1", "bm128_min_rpe=0"],
+        ),
+    );
+    let g_sp = low(
+        &g,
+        512,
+        &compact_dev(&plats[0], "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
+    );
+    assert!(!has_def(&g_lo, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
+    assert!(has_def(&g_hi, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
+    assert!(has_def(
+        &g_hi,
+        "pf_fc1t_k6_mul1f_s8",
+        "#define PF_THREADS 512"
+    ));
+    assert!(!has_def(&g_off, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
+    assert!(!has_def(&g_sp, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
     // Versioned entry names isolate override files between pf_fc1_*_s8 and pf_fc1t_*_s8.
     let dir = Scratch::new("moe-pf-s8-tok-abi");
     let ov = Overrides::<()>::new(dir.to_path_buf(), Backend::Cuda);

@@ -144,11 +144,16 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         ],
     );
     // Non-MX8 layers cap bm=128 at 64.
+    let bm128_rpe = if int8 && !is_set("bm128_min_rpe") && sm_arch(&tree.chip) == Some(120) {
+        64
+    } else {
+        tune.bm128_min_rpe()
+    };
     let want_bm128 = tune.bm() == Some(PF_WG2_BM)
         || (tune.bm().is_none()
             && !is_batched(tree)
-            && tune.bm128_min_rpe() > 0
-            && m.total_rows >= ex.saturating_mul(tune.bm128_min_rpe()));
+            && bm128_rpe > 0
+            && m.total_rows >= ex.saturating_mul(bm128_rpe));
     let bm = if mx8 && want_bm128 {
         PF_WG2_BM
     } else {
