@@ -111,19 +111,14 @@ fn build_graph(
     if scales[1] != 1.0 {
         out = out.scale(scales[1]);
     }
-    if let Some(ref lk) = leak {
-        m.finish([
-            (Role::Logits, &out),
-            (Role::Logits, &hn),
-            (Role::Logits, &post),
-            (Role::Logits, lk),
-        ])
-    } else {
-        m.finish([
-            (Role::Logits, &out),
-            (Role::Logits, &hn),
-            (Role::Logits, &post),
-        ])
+    let base = [
+        (Role::Logits, &out),
+        (Role::Logits, &hn),
+        (Role::Logits, &post),
+    ];
+    match leak {
+        Some(ref lk) => m.finish([base[0], base[1], base[2], (Role::Logits, lk)]),
+        None => m.finish(base),
     }
 }
 
@@ -285,9 +280,17 @@ fn check_case(
     );
 }
 
-fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool) {
+fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool, with_inj: bool) {
     let hc = 4usize;
-    let g = post_graph(rows.max(64) as u64, hc as u64, hidden as u64, gated, true);
+    let inj_cfg = with_inj.then_some((4u64, [0.25, 2.0], false));
+    let g = build_graph(
+        rows.max(64) as u64,
+        hc as u64,
+        hidden as u64,
+        gated,
+        true,
+        inj_cfg,
+    );
     let dev = Device::guess(settings).pinned(Pins::all(F32_FORM));
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
     let mut hyper = vec![0.0f32; rows * hc * hidden];
@@ -316,9 +319,18 @@ fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool)
     runner
         .load(0, Tensor::f32(vec![hc * hidden], gain.clone()).view())
         .unwrap();
+    if with_inj {
+        runner
+            .load(
+                1,
+                Tensor::f32(vec![4, hc * hidden], vec![0.01; 4 * hc * hidden]).view(),
+            )
+            .unwrap();
+    }
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
     let got = runner.run(&views).unwrap();
-    let (hn, post) = (got[0].floats().unwrap(), got[1].floats().unwrap());
+    let off = usize::from(with_inj);
+    let (hn, post) = (got[off].floats().unwrap(), got[off + 1].floats().unwrap());
     let (ref_hn, ref_post) = cpu_ref([rows, hc, hidden], &ins, &gain, 1e-6);
     assert!(hn[..hidden].iter().all(|v| v.is_finite()));
     assert!(max_abs_diff(&hn[..2 * hidden], &ref_hn[..2 * hidden]) < 1e-4);
@@ -396,42 +408,34 @@ fn hc_post_large() {
         let ins = make_inputs(rows, hc, hidden, gated, &mut rng);
         let w = rand_f32(vec![hc * hidden], &mut rng);
         let w = Tensor::f32(w.shape.clone(), BF16_FORM.roundtrip(w.floats().unwrap()));
-        let mut r_big = open(
-            lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap(),
-            &settings,
-        )
-        .unwrap();
-        r_big.load(0, w.view()).unwrap();
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        let big = r_big.run(&views).unwrap();
+        let exec = |n: usize, xs: &[Tensor]| {
+            let plan = lower(&g, 0, &[(Rows, n as u64)], &dev).unwrap();
+            let mut r = open(plan, &settings).unwrap();
+            r.load(0, w.view()).unwrap();
+            let vs: Vec<_> = xs.iter().map(Tensor::view).collect();
+            r.run(&vs).unwrap()
+        };
+        let big = exec(rows, &ins);
         let (ref_hn, ref_post) = cpu_ref([rows, hc, hidden], &ins, w.floats().unwrap(), 1e-6);
         assert!(max_abs_diff(big[0].floats().unwrap(), &ref_hn) < 1e-5);
         assert!(max_abs_diff(big[1].floats().unwrap(), &ref_post) < 1e-6);
         for n in [1usize, 64] {
-            let sliced: Vec<Tensor> = ins
+            let sl: Vec<Tensor> = ins
                 .iter()
                 .map(|t| {
                     let mut sh = t.shape.clone();
                     sh[0] = n;
-                    Tensor::f32(
-                        sh.clone(),
-                        t.floats().unwrap()[..sh.iter().product::<usize>()].to_vec(),
-                    )
+                    let len: usize = sh.iter().product();
+                    Tensor::f32(sh, t.floats().unwrap()[..len].to_vec())
                 })
                 .collect();
-            let mut r_sub =
-                open(lower(&g, 0, &[(Rows, n as u64)], &dev).unwrap(), &settings).unwrap();
-            r_sub.load(0, w.view()).unwrap();
-            let vs: Vec<_> = sliced.iter().map(Tensor::view).collect();
-            let sub = r_sub.run(&vs).unwrap();
-            assert_eq!(
-                sub[0].floats().unwrap(),
-                &big[0].floats().unwrap()[..n * hc * hidden]
-            );
-            assert_eq!(
-                sub[1].floats().unwrap(),
-                &big[1].floats().unwrap()[..n * hc * hidden]
-            );
+            let sub = exec(n, &sl);
+            for i in 0..2 {
+                assert_eq!(
+                    sub[i].floats().unwrap(),
+                    &big[i].floats().unwrap()[..n * hc * hidden]
+                );
+            }
         }
     }
 }
@@ -441,19 +445,22 @@ fn hc_post_edges() {
     let Some(settings) = metal_settings() else {
         return;
     };
-    for &(rows, hidden, gated) in &[
-        (2, 256, true),
-        (1, 2048, false),
-        (64, 2048, false),
-        (64, 2048, true),
-        (1, 4096, true),
-        (64, 4096, true),
-        (1, 5120, true),
-        (64, 5120, true),
-        (64, 8192, true),
-        (64, 131, true),
+    for &(rows, hidden, gated, with_inj) in &[
+        (2, 256, true, false),
+        (1, 2048, false, false),
+        (64, 2048, false, false),
+        (64, 2048, true, false),
+        (1, 4096, true, false),
+        (64, 4096, true, false),
+        (1, 5120, true, false),
+        (64, 5120, true, false),
+        (64, 8192, true, false),
+        (64, 131, true, false),
+        (64, 2048, true, true),
+        (64, 4096, true, true),
+        (64, 131, true, true),
     ] {
-        check_edge_case(&settings, rows, hidden, gated);
+        check_edge_case(&settings, rows, hidden, gated, with_inj);
     }
 }
 
@@ -463,78 +470,63 @@ fn hc_post_inj_parity() {
         return;
     };
     let mut rng = Noise(0x9157_cafe);
-    for &(rows, hidden, n_inj, gated, bf16, scales, want) in &[
+    for &([r, h, n], [gated, bf16], sc, want) in &[
         (
-            33usize,
-            2048usize,
-            4usize,
-            false,
-            true,
+            [33usize, 2048, 4],
+            [false, true],
             [0.25, 2.0],
             "mhcp_inj_plain",
         ),
-        (64, 2048, 4, true, true, [0.25, 2.0], "mhcp_inj_gated"),
-        (40, 2048, 7, true, false, [1.0, 1.0], "mhcp_inj_gated"),
-        (40, 4096, 4, true, true, [0.25, 2.0], "mhcp_inj_v4_gated"),
-        (40, 4096, 6, false, true, [0.25, 2.0], "mhcp_inj_v4_plain"),
-        (40, 131, 7, true, true, [0.25, 2.0], "mhcp_inj_sc_gated"),
+        ([64, 2048, 4], [true, true], [0.25, 2.0], "mhcp_inj_gated"),
+        ([40, 2048, 7], [true, false], [1.0, 1.0], "mhcp_inj_gated"),
+        (
+            [40, 4096, 4],
+            [true, true],
+            [0.25, 2.0],
+            "mhcp_inj_v4_gated",
+        ),
+        (
+            [40, 4096, 6],
+            [false, true],
+            [0.25, 2.0],
+            "mhcp_inj_v4_plain",
+        ),
+        ([40, 131, 7], [true, true], [0.25, 2.0], "mhcp_inj_sc_gated"),
     ] {
-        let g = build_graph(
-            256,
-            4,
-            hidden as u64,
-            gated,
-            true,
-            Some((n_inj as u64, scales, false)),
-        );
+        let g = build_graph(256, 4, h as u64, gated, true, Some((n as u64, sc, false)));
         let form = if bf16 { BF16_FORM } else { F32_FORM };
         let dev = Device::guess(&settings).pinned(Pins::all(form));
-        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
-        assert_eq!(plan.steps.len(), 1, "{rows}x{hidden}x{n_inj}");
+        let plan = lower(&g, 0, &[(Rows, r as u64)], &dev).unwrap();
+        assert_eq!(plan.steps.len(), 1, "{r}x{h}x{n}");
         let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
-            panic!("fixed");
+            panic!("fixed")
         };
-        assert_eq!(entry, want, "{rows}x{hidden}x{n_inj}");
-        let ins = make_inputs(rows, 4, hidden, gated, &mut rng);
-        let ws: Vec<_> = [vec![4 * hidden], vec![n_inj, 4 * hidden]]
+        assert_eq!(entry, want, "{r}x{h}x{n}");
+        let ins = make_inputs(r, 4, h, gated, &mut rng);
+        let ws: Vec<_> = [vec![4 * h], vec![n, 4 * h]]
             .into_iter()
             .map(|sh| {
                 let t = rand_f32(sh, &mut rng);
                 Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap()))
             })
             .collect();
-        eval_parity(
-            &settings,
-            &g,
-            plan,
-            &ws,
-            &ins,
-            &format!("{rows}x{hidden}x{n_inj}"),
-        );
+        eval_parity(&settings, &g, plan, &ws, &ins, &format!("{r}x{h}x{n}"));
     }
-    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
-    let g_base = build_graph(256, 4, 2048, true, true, Some((4, [0.25, 2.0], false)));
-    assert!(
-        lower(&g_base, 0, &[(Rows, 32)], &dev)
+    let has_inj = |g: &Graph, r: u64, d: &Device| {
+        lower(g, 0, &[(Rows, r)], d)
             .unwrap()
             .steps
             .iter()
-            .all(|s| s.rule != "metal_hc_post_norm_inject")
-    );
+            .any(|s| s.rule == "metal_hc_post_norm_inject")
+    };
+    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
+    let g_base = build_graph(256, 4, 2048, true, true, Some((4, [0.25, 2.0], false)));
+    assert!(!has_inj(&g_base, 32, &dev));
     let mut k = Knobs::default();
     k.set("metal_hc_post_norm:inject_min_rows", 16).unwrap();
     let mut dev_k = dev.clone();
     dev_k.set_knobs(&k);
-    assert_eq!(
-        lower(&g_base, 0, &[(Rows, 16)], &dev_k).unwrap().steps[0].rule,
-        "metal_hc_post_norm_inject"
-    );
+    assert!(has_inj(&g_base, 16, &dev_k));
     let g_leak = build_graph(256, 4, 2048, true, true, Some((4, [0.25, 2.0], true)));
-    assert!(
-        lower(&g_leak, 0, &[(Rows, 64)], &dev)
-            .unwrap()
-            .steps
-            .iter()
-            .all(|s| s.rule != "metal_hc_post_norm_inject")
-    );
+    assert!(!has_inj(&g_leak, 64, &dev));
 }

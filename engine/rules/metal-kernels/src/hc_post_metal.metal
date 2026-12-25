@@ -14,6 +14,8 @@ constant constexpr uint MHCP_WARPS = MHCP_NORM_THREADS >> 5u;
 static inline float mhcp_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float mhcp_absmax4(float4 v) { float4 a = abs(v); return max(max(a.x, a.y), max(a.z, a.w)); }
 
+static inline void mhcp_sync() { if constexpr (MHCP_WARPS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup); }
+
 template <bool MAX>
 static inline float mhcp_group_red(float v, threadgroup float *ws, uint sg, uint lane) {
     v = MAX ? simd_max(v) : simd_sum(v);
@@ -21,7 +23,6 @@ static inline float mhcp_group_red(float v, threadgroup float *ws, uint sg, uint
     if (lane == 0u) ws[sg] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float t = (lane < MHCP_WARPS) ? ws[lane] : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     return MAX ? simd_max(t) : simd_sum(t);
 }
 
@@ -29,8 +30,10 @@ static inline float mhcp_inv_fast(
     float s, float4 o0, float4 o1, bool ok, uint hidden, float eps, threadgroup float *ws, uint sg, uint lane) {
     float tot = mhcp_group_red<false>(s, ws, sg, lane);
     if (isfinite(tot)) return rsqrt(tot / float(hidden) + eps);
+    mhcp_sync();
     float amax = mhcp_group_red<true>(ok ? max(mhcp_absmax4(o0), mhcp_absmax4(o1)) : 0.0f, ws, sg, lane);
     if (!(amax > 0.0f && isfinite(amax))) return rsqrt(tot / float(hidden) + eps);
+    mhcp_sync();
     float ia = 1.0f / amax, sc = ok ? (dot(o0 * ia, o0 * ia) + dot(o1 * ia, o1 * ia)) : 0.0f;
     return rsqrt(mhcp_group_red<false>(sc, ws, sg, lane) / float(hidden) + eps * ia * ia) * ia;
 }
@@ -43,12 +46,14 @@ static inline float mhcp_inv_buf(
     if constexpr (VEC4) for (ulong c = ulong(tid) << 2u; c < hidden; c += ulong(MHCP_NORM_THREADS) << 2u)
         am = max(am, mhcp_absmax4(*(device const float4 *)(buf + oh + c)));
     else for (ulong c = tid; c < hidden; c += MHCP_NORM_THREADS) am = max(am, abs(buf[oh + c]));
+    mhcp_sync();
     float amax = mhcp_group_red<true>(am, ws, sg, lane);
     if (!(amax > 0.0f && isfinite(amax))) return rsqrt(tot / float(hidden) + eps);
     float ia = 1.0f / amax, sc = 0.0f;
     if constexpr (VEC4) for (ulong c = ulong(tid) << 2u; c < hidden; c += ulong(MHCP_NORM_THREADS) << 2u) {
         float4 a = *(device const float4 *)(buf + oh + c) * ia; sc += dot(a, a);
     } else for (ulong c = tid; c < hidden; c += MHCP_NORM_THREADS) { float a = buf[oh + c] * ia; sc += a * a; }
+    mhcp_sync();
     return rsqrt(mhcp_group_red<false>(sc, ws, sg, lane) / float(hidden) + eps * ia * ia) * ia;
 }
 
@@ -56,6 +61,11 @@ template <bool VEC4>
 static inline void mhcp_acc_inj(
     thread float4 &a, float4 hv, float hs, device const uchar *w, ulong off, ulong k_dim, uint cnt, bool w_bf) {
     if constexpr (VEC4) {
+        if (cnt == 4u && w_bf) {
+            a += float4(dot(hv, load4(w, off, true)), dot(hv, load4(w, off + k_dim, true)),
+                dot(hv, load4(w, off + 2ul * k_dim, true)), dot(hv, load4(w, off + 3ul * k_dim, true)));
+            return;
+        }
         if (cnt > 0u) a.x += dot(hv, load4(w, off, w_bf));
         if (cnt > 1u) a.y += dot(hv, load4(w, off + k_dim, w_bf));
         if (cnt > 2u) a.z += dot(hv, load4(w, off + 2ul * k_dim, w_bf));
@@ -87,7 +97,6 @@ static inline void mhcp_flush_inj(
         for (uint w = 0u; w < MHCP_WARPS; w++) tot += ws[tid * MHCP_WARPS + w];
         io[ro + j0 + tid] = mhcp_sigmoid(tot * s1) * s2;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 template <bool VEC4>
@@ -95,6 +104,7 @@ static inline void mhcp_tail_inj(
     device const float *hn, device const uchar *wi, device float *io, ulong r, ulong kd,
     uint ni, float s1, float s2, bool w_bf, uint tid, uint sg, uint lane, threadgroup float *ws) {
     for (uint j0 = 4u; j0 < ni; j0 += 4u) {
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         uint cnt = min(4u, ni - j0); float4 a = float4(0.0f); ulong wb = ulong(j0) * kd, hr = r * kd;
         if constexpr (VEC4) for (ulong c = ulong(tid) << 2u; c < kd; c += ulong(MHCP_NORM_THREADS) << 2u)
             mhcp_acc_inj<true>(a, *(device const float4 *)(hn + hr + c), 0.0f, wi, wb + c, kd, cnt, w_bf);
@@ -129,6 +139,7 @@ static inline void mhcp_post_norm(
     for (uint h = h0; h < h1; h++) {
         float iv = inj[ulong(r) * hc + h], s = 0.0f;
         ulong oh = (ulong(r) * hc + h) * hidden, og = ulong(h) * hidden;
+        threadgroup float *wslot = INJECT ? (ws + ((h & 1u) * MHCP_WARPS)) : ws;
         if constexpr (MODE == 0u) {
             float4 o0 = float4(0.0f), o1 = float4(0.0f);
             if (ok) {
@@ -137,7 +148,7 @@ static inline void mhcp_post_norm(
                 *(device float4 *)(nx + oh + c8) = o0; *(device float4 *)(nx + oh + c8 + 4u) = o1;
                 s = dot(o0, o0) + dot(o1, o1);
             }
-            float inv = mhcp_inv_fast(s, o0, o1, ok, hidden, eps, ws, sg, lane);
+            float inv = mhcp_inv_fast(s, o0, o1, ok, hidden, eps, wslot, sg, lane);
             if (ok) {
                 float4 r0 = o0 * inv, r1 = o1 * inv;
                 float4 n0 = fma(r0, load4(gain, og + c8, bf), r0), n1 = fma(r1, load4(gain, og + c8 + 4u, bf), r1);
@@ -158,8 +169,8 @@ static inline void mhcp_post_norm(
                 float ov = fma(GATED ? fma(y2[oy + c], g_sig, y[oy + c]) : y[oy + c], iv, hyper[oh + c]);
                 nx[oh + c] = ov; s += ov * ov;
             }
-            float tot = mhcp_group_red<false>(s, ws, sg, lane);
-            float inv = isfinite(tot) ? rsqrt(tot / float(hidden) + eps) : mhcp_inv_buf<V4>(tot, nx, oh, hidden, eps, tid, ws, sg, lane);
+            float tot = mhcp_group_red<false>(s, wslot, sg, lane);
+            float inv = isfinite(tot) ? rsqrt(tot / float(hidden) + eps) : mhcp_inv_buf<V4>(tot, nx, oh, hidden, eps, tid, wslot, sg, lane);
             if constexpr (V4) for (ulong c = ulong(tid) << 2u; c < hidden; c += ulong(MHCP_NORM_THREADS) << 2u) {
                 float4 rv = *(device const float4 *)(nx + oh + c) * inv, nv = fma(rv, load4(gain, og + c, bf), rv);
                 *(device float4 *)(hn + oh + c) = nv;
@@ -171,8 +182,9 @@ static inline void mhcp_post_norm(
         }
     }
     if constexpr (INJECT) {
-        mhcp_flush_inj(acc, io, ulong(r) * ni, 0u, cnt0, s1, s2, tid, sg, lane, ws);
-        if (ni > 4u) mhcp_tail_inj<MODE != 2u>(hn, wi, io, r, kd, ni, s1, s2, w_bf, tid, sg, lane, ws);
+        threadgroup float *wf = ws + 2u * MHCP_WARPS;
+        mhcp_flush_inj(acc, io, ulong(r) * ni, 0u, cnt0, s1, s2, tid, sg, lane, wf);
+        if (ni > 4u) mhcp_tail_inj<MODE != 2u>(hn, wi, io, r, kd, ni, s1, s2, w_bf, tid, sg, lane, wf);
     }
 }
 
@@ -219,7 +231,7 @@ kernel void mhcp_post_gated(
     constant uint &ni [[buffer(11)]], constant float &ep [[buffer(12)]], constant float &s1 [[buffer(13)]], \
     constant float &s2 [[buffer(14)]], constant uint &fl [[buffer(15)]], \
     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup float ws[MHCP_WARPS * 4u]; __VA_ARGS__(h, y, i, g, w, nullptr, nullptr, io, hn, nx, r, hc, hd, ni, ep, s1, s2, fl, tg, tid, ws); }
+    threadgroup float ws[MHCP_WARPS * 6u]; __VA_ARGS__(h, y, i, g, w, nullptr, nullptr, io, hn, nx, r, hc, hd, ni, ep, s1, s2, fl, tg, tid, ws); }
 #define MHCP_IG(NAME, ...) kernel void NAME(device const float *h [[buffer(0)]], device const float *y [[buffer(1)]], \
     device const float *i [[buffer(2)]], device const uchar *g [[buffer(3)]], device const uchar *w [[buffer(4)]], \
     device const float *y2 [[buffer(5)]], device const float *gt [[buffer(6)]], device float *io [[buffer(7)]], \
@@ -227,7 +239,7 @@ kernel void mhcp_post_gated(
     constant uint &hc [[buffer(11)]], constant uint &hd [[buffer(12)]], constant uint &ni [[buffer(13)]], \
     constant float &ep [[buffer(14)]], constant float &s1 [[buffer(15)]], constant float &s2 [[buffer(16)]], \
     constant uint &fl [[buffer(17)]], uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup float ws[MHCP_WARPS * 4u]; __VA_ARGS__(h, y, i, g, w, y2, gt, io, hn, nx, r, hc, hd, ni, ep, s1, s2, fl, tg, tid, ws); }
+    threadgroup float ws[MHCP_WARPS * 6u]; __VA_ARGS__(h, y, i, g, w, y2, gt, io, hn, nx, r, hc, hd, ni, ep, s1, s2, fl, tg, tid, ws); }
 
 MHCP_NP(mhcp_post_norm_plain, mhcp_post_norm<false, 0u, false>)
 MHCP_NG(mhcp_post_norm_gated, mhcp_post_norm<true, 0u, false>)

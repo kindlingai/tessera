@@ -305,7 +305,7 @@ struct MetalHcPostNorm {
 
 impl MetalHcPostNorm {
     fn smem_bytes(&self) -> usize {
-        (self.threads / 32) * if self.n_inj > 0 { 16 } else { 4 }
+        (self.threads / 32) * if self.n_inj > 0 { 24 } else { 4 }
     }
 
     fn is_fast(&self) -> bool {
@@ -313,32 +313,30 @@ impl MetalHcPostNorm {
     }
 
     fn entry(&self) -> &'static str {
-        let mode = if self.is_fast() {
+        let idx = if self.is_fast() {
             0
         } else if self.hidden.is_multiple_of(4) {
             2
         } else {
             4
-        };
-        const T: [[&str; 6]; 2] = [
-            [
-                "mhcp_post_norm_plain",
-                "mhcp_post_norm_gated",
-                "mhcp_post_norm_vec4_plain",
-                "mhcp_post_norm_vec4_gated",
-                "mhcp_post_norm_scalar_plain",
-                "mhcp_post_norm_scalar_gated",
-            ],
-            [
-                "mhcp_inj_plain",
-                "mhcp_inj_gated",
-                "mhcp_inj_v4_plain",
-                "mhcp_inj_v4_gated",
-                "mhcp_inj_sc_plain",
-                "mhcp_inj_sc_gated",
-            ],
+        } + usize::from(self.gated);
+        const P: [&str; 6] = [
+            "mhcp_post_norm_plain",
+            "mhcp_post_norm_gated",
+            "mhcp_post_norm_vec4_plain",
+            "mhcp_post_norm_vec4_gated",
+            "mhcp_post_norm_scalar_plain",
+            "mhcp_post_norm_scalar_gated",
         ];
-        T[usize::from(self.n_inj > 0)][mode + usize::from(self.gated)]
+        const I: [&str; 6] = [
+            "mhcp_inj_plain",
+            "mhcp_inj_gated",
+            "mhcp_inj_v4_plain",
+            "mhcp_inj_v4_gated",
+            "mhcp_inj_sc_plain",
+            "mhcp_inj_sc_gated",
+        ];
+        if self.n_inj > 0 { I[idx] } else { P[idx] }
     }
 }
 
@@ -571,11 +569,10 @@ fn propose_post_inj(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (gain_id, eps, gain_bf16),
         Some((w_id, n_inj, s1, s2, w_bf16)),
     );
-    Some(vec![
-        Draft::new(k, reads, site.rows * n_inj)
-            .also(hn_id, site.total)
-            .also(post_id, site.total),
-    ])
+    let d = Draft::new(k, reads, site.rows * n_inj)
+        .also(hn_id, site.total)
+        .also(post_id, site.total);
+    Some(vec![d])
 }
 
 fn why(_: &Tree, _: T) -> Option<String> {
