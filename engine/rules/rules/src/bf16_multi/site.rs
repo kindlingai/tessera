@@ -10,12 +10,10 @@ use tessera_lower::{
 pub(crate) const MAX_OUTS: usize = 6;
 
 pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    if form.name() == BF16_FORM.name() {
-        Some(true)
-    } else if form.name() == F32_FORM.name() {
-        Some(false)
-    } else {
-        None
+    match form.name() {
+        n if n == BF16_FORM.name() => Some(true),
+        n if n == F32_FORM.name() => Some(false),
+        _ => None,
     }
 }
 
@@ -30,32 +28,41 @@ pub(crate) struct MultiGroup {
 }
 
 impl MultiGroup {
+    pub(crate) fn swiglu(n: usize, y_mask: u32) -> Self {
+        Self {
+            count: 2,
+            y_mask,
+            ns: [n, 0, 0, 0, 0, 0],
+            modes: [0; MAX_OUTS],
+            a: [1.0; MAX_OUTS],
+            b: [1.0; MAX_OUTS],
+        }
+    }
+
     pub(crate) fn from_sites(group: &[Site]) -> (Self, Vec<Read>) {
-        let (mut ns, mut modes, mut a, mut b) = (
-            [0; MAX_OUTS],
-            [0; MAX_OUTS],
-            [1.0; MAX_OUTS],
-            [1.0; MAX_OUTS],
-        );
-        let mut y_mask = 0u32;
+        let mut g = Self {
+            count: group.len() as u8,
+            y_mask: 0,
+            ns: [0; MAX_OUTS],
+            modes: [0; MAX_OUTS],
+            a: [1.0; MAX_OUTS],
+            b: [1.0; MAX_OUTS],
+        };
         let mut reads = Vec::with_capacity(1 + group.len());
         reads.push(Read::Node(group[0].x));
-        for (idx, s) in group.iter().enumerate() {
-            (ns[idx], modes[idx], a[idx], b[idx]) = (s.n, s.mode, s.a, s.b);
-            y_mask |= u32::from(s.y_bf16) << idx;
+        for (i, s) in group.iter().enumerate() {
+            (g.ns[i], g.modes[i], g.a[i], g.b[i]) = (s.n, s.mode, s.a, s.b);
+            g.y_mask |= u32::from(s.y_bf16) << i;
             reads.push(Read::Node(s.w));
         }
-        (
-            Self {
-                count: group.len() as u8,
-                y_mask,
-                ns,
-                modes,
-                a,
-                b,
-            },
-            reads,
-        )
+        (g, reads)
+    }
+
+    pub(crate) fn with_epi_round(mut self, group: &[Site]) -> Self {
+        for (m, s) in self.modes.iter_mut().zip(group) {
+            *m |= s.epi_round;
+        }
+        self
     }
 
     pub(crate) fn count(self) -> usize {
@@ -70,9 +77,18 @@ impl MultiGroup {
         ((self.y_mask >> idx) & 1) != 0
     }
 
+    pub(crate) fn emits_at(self, output: usize, form: &dyn Stored) -> bool {
+        output >= self.count() || plain_bf16(form) == Some(self.y_bf16(output))
+    }
+
+    pub(crate) fn written(self, rows: usize) -> usize {
+        (0..self.count())
+            .map(|i| rows * self.ns[i] * if self.y_bf16(i) { 2 } else { 4 })
+            .sum()
+    }
+
     pub(crate) fn tile_ends(self, bn: usize) -> [usize; MAX_OUTS] {
-        let mut ends = [0usize; MAX_OUTS];
-        let mut acc = 0usize;
+        let (mut ends, mut acc) = ([0usize; MAX_OUTS], 0usize);
         for (end, &n) in ends.iter_mut().zip(&self.ns).take(self.count()) {
             acc += n.div_ceil(bn);
             *end = acc;
@@ -83,6 +99,22 @@ impl MultiGroup {
     pub(crate) fn total_tiles(self, bn: usize) -> usize {
         self.tile_ends(bn)[self.count() - 1]
     }
+}
+
+pub(crate) fn checked_group_n(
+    group: &[Site],
+    k: usize,
+    max_n: usize,
+    max_k: usize,
+) -> Option<usize> {
+    let total_n = group.iter().try_fold(0usize, |a, s| a.checked_add(s.n))?;
+    let ok = total_n > 0
+        && total_n <= max_n
+        && k <= max_k
+        && group
+            .iter()
+            .all(|s| s.n.checked_mul(k).and_then(|v| v.checked_mul(2)).is_some());
+    ok.then_some(total_n)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,12 +138,13 @@ impl MultiPf {
         waves: Option<usize>,
     ) -> (Self, Vec<Read>) {
         let rows = group[0].rows;
-        let mut out_bytes = 0usize;
-        for s in group {
-            out_bytes += rows
-                .saturating_mul(s.n)
-                .saturating_mul(if s.y_bf16 { 2 } else { 4 });
-        }
+        let out_bytes: usize = group
+            .iter()
+            .map(|s| {
+                rows.saturating_mul(s.n)
+                    .saturating_mul(if s.y_bf16 { 2 } else { 4 })
+            })
+            .sum();
         let (g, reads) = MultiGroup::from_sites(group);
         let cfg = Self {
             rows,
@@ -131,22 +164,10 @@ impl MultiPf {
     }
 
     pub(crate) fn load_key(self) -> u64 {
+        let g = self.g;
         load_key((
-            (
-                self.rows,
-                self.g.count,
-                self.g.ns,
-                self.k,
-                self.x_bf16,
-                self.g.y_mask,
-            ),
-            (
-                self.g.modes,
-                self.tile,
-                self.group_m,
-                self.use_nt,
-                self.waves,
-            ),
+            (self.rows, g.count, g.ns, self.k, self.x_bf16, g.y_mask),
+            (g.modes, self.tile, self.group_m, self.use_nt, self.waves),
         ))
     }
 
@@ -181,16 +202,12 @@ impl MultiPf {
     ) -> Option<Load> {
         let (bm, bn, threads, bk) = tile;
         let x_elem = if self.x_bf16 { 2 } else { 4 };
-        let mut written = 0usize;
-        for idx in 0..self.g.count() {
-            written += self.rows * self.g.ns[idx] * if self.g.y_bf16(idx) { 2 } else { 4 };
-        }
         Some(Load {
             threads: self.g.total_tiles(bn) * self.rows.div_ceil(bm) * threads,
             group: threads,
             trips: self.k.div_ceil(bk).max(1) as f64,
             reads: vec![w_bytes, (x_elem * self.rows * self.k) as f64],
-            written: written as f64,
+            written: self.g.written(self.rows) as f64,
             flight: 1024.0,
             group_bytes: smem as f64,
             trip: Ops {
@@ -217,10 +234,8 @@ pub(crate) fn multi_draft<K: Kernel + 'static>(
 pub(crate) fn bf16_accepts(x_bf16: bool, count: usize, input: usize, form: &dyn Stored) -> bool {
     if input == 0 {
         plain_bf16(form) == Some(x_bf16)
-    } else if input <= count {
-        form.name() == BF16_FORM.name()
     } else {
-        false
+        input <= count && form.name() == BF16_FORM.name()
     }
 }
 
@@ -334,10 +349,7 @@ pub(crate) fn find_group_for(
     let first = match_site(tree, at, None, w_form, k_align, max_rows, f32_io)?;
     let want_c = tree.compute_at(first.mat);
     let mut group = Vec::with_capacity(MAX_OUTS);
-    let x_id = first.x;
-    let rows = first.rows;
-    let k = first.k;
-    let x_bf16 = first.x_bf16;
+    let (x_id, rows, k, x_bf16) = (first.x, first.rows, first.k, first.x_bf16);
     group.push(first);
     let floor = (x_id.0 + 1).max(at.0.saturating_sub(256));
     for i in (floor..at.0).rev() {
@@ -414,12 +426,10 @@ pub(crate) fn match_swiglu_site(
         {
             continue;
         }
-        let [gx, wg] = tree.node(g_mat).args[..] else {
+        let ([gx, wg], [ux, wu]) = (&tree.node(g_mat).args[..], &tree.node(other).args[..]) else {
             continue;
         };
-        let [ux, wu] = tree.node(other).args[..] else {
-            continue;
-        };
+        let (gx, wg, ux, wu) = (*gx, *wg, *ux, *wu);
         if gx != ux
             || !tree.leaf(wg)
             || !tree.leaf(wu)
@@ -428,20 +438,15 @@ pub(crate) fn match_swiglu_site(
         {
             continue;
         }
-        let Some(x_bf16) = plain_bf16(tree.node(gx).form) else {
-            continue;
-        };
-        let (Some(g_bf16), Some(s_bf16), Some(u_bf16)) = (
+        let (Some(x_bf16), Some(g_bf16), Some(s_bf16), Some(u_bf16)) = (
+            plain_bf16(tree.node(gx).form),
             plain_bf16(tree.node(g_mat).form),
             plain_bf16(cn.form),
             plain_bf16(tree.node(other).form),
         ) else {
             continue;
         };
-        let [gn, gk] = tree.node(wg).shape[..] else {
-            continue;
-        };
-        let [un, uk] = tree.node(wu).shape[..] else {
+        let (&[gn, gk], &[un, uk]) = (&tree.node(wg).shape[..], &tree.node(wu).shape[..]) else {
             continue;
         };
         let Some(rows) = tree.elements(gx).checked_div(gk) else {

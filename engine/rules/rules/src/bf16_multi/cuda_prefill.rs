@@ -1,7 +1,8 @@
 //! Fused CUDA BF16 Tensor-Core SwiGLU and multi-output prefill GEMMs.
 
 use super::site::{
-    MAX_OUTS, MultiGroup, bf16_accepts, find_group_for, match_swiglu_site, multi_draft, plain_bf16,
+    MAX_OUTS, MultiGroup, bf16_accepts, checked_group_n, find_group_for, match_swiglu_site,
+    multi_draft, plain_bf16,
 };
 use tessera_device::{Backend, cuda_rule, needs, sm_arch};
 use tessera_graph::Order;
@@ -43,10 +44,11 @@ tessera_lower::knob_table! {
 }
 
 fn pf_source(entry: &'static str, mb: Option<usize>) -> Source {
-    cuda_pf_source_with(
-        entry,
-        mb.into_iter().map(|b| ("BMPF_BLK", b)).collect::<Vec<_>>(),
-    )
+    cuda_pf_source_with(entry, mb.map(|b| ("BMPF_BLK", b)))
+}
+
+fn has_bf16_tc(tree: &Tree) -> bool {
+    sm_arch(&tree.chip).is_some_and(|v| v >= 80)
 }
 
 fn pf_load(
@@ -152,7 +154,7 @@ fn swpf_load(k: &CudaSwigluPf, _: usize) -> Option<Load> {
 }
 
 fn propose_cuda_swiglu_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if !sm_arch(&tree.chip).is_some_and(|v| v >= 80) {
+    if !has_bf16_tc(tree) {
         return None;
     }
     let s = match_swiglu_site(tree, at, MAX_N, MAX_K)?;
@@ -173,11 +175,8 @@ fn propose_cuda_swiglu_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bm128,
         min_blocks: tune.min_blocks(),
     };
-    Some(vec![Draft::new(
-        kernel,
-        vec![Read::Node(s.x), Read::Node(s.wg), Read::Node(s.wu)],
-        s.rows * s.n,
-    )])
+    let reads = vec![Read::Node(s.x), Read::Node(s.wg), Read::Node(s.wu)];
+    Some(vec![Draft::new(kernel, reads, s.rows * s.n)])
 }
 
 /// Fused sibling CUDA BF16 prefill GEMMs packed contiguously across columns.
@@ -188,7 +187,7 @@ fn propose_cuda_swiglu_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     work = self.rows.saturating_mul(self.g.total_n()).saturating_mul(self.k),
     guess = GUESS * 0.12,
     order = Order::PerConfig,
-    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, self.smem(), self.threads()) },
+    needs = Needs { bf16_tile: true, ..needs(Backend::Cuda, self.smem(), self.dims().2) },
     accepts = bf16_accepts(self.x_bf16, self.g.count(), input, form),
     emits = plain_bf16(form) == Some(self.g.y_bf16(0)),
     emits_at = cmpf_emits_at,
@@ -218,9 +217,6 @@ impl CudaMultiPf {
             _ => (64, 64, 256),
         }
     }
-    fn threads(self) -> usize {
-        self.dims().2
-    }
     fn smem(self) -> usize {
         let (bm, bn, _) = self.dims();
         3 * (bm + bn) * BK * 2
@@ -242,7 +238,7 @@ impl CudaMultiPf {
 }
 
 fn cmpf_emits_at(k: &CudaMultiPf, output: usize, form: &dyn Stored) -> bool {
-    output >= k.g.count() || plain_bf16(form) == Some(k.g.y_bf16(output))
+    k.g.emits_at(output, form)
 }
 
 fn cmpf_launches(k: &CudaMultiPf, step: &Step) -> Vec<Launch> {
@@ -275,49 +271,31 @@ fn cmpf_load(k: &CudaMultiPf, _: usize) -> Option<Load> {
     let (bm, bn, th) = k.dims();
     let mut reads = Vec::with_capacity(1 + k.g.count());
     reads.push(((if k.x_bf16 { 2 } else { 4 }) * k.rows * k.k) as f64);
-    let mut written = 0usize;
-    for i in 0..k.g.count() {
-        reads.push((2 * k.g.ns[i] * k.k) as f64);
-        written += k.rows * k.g.ns[i] * if k.g.y_bf16(i) { 2 } else { 4 };
-    }
+    reads.extend((0..k.g.count()).map(|i| (2 * k.g.ns[i] * k.k) as f64));
     let groups = k.g.total_n().div_ceil(bn) * k.rows.div_ceil(bm);
     pf_load(
         (bm, bn, th, BK),
         k.k,
         reads,
-        written as f64,
+        k.g.written(k.rows) as f64,
         (groups, if k.tile == 1 { 2.0 } else { 3.0 }, 1),
     )
 }
 
 fn propose_cuda_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if !sm_arch(&tree.chip).is_some_and(|v| v >= 80) {
+    if !has_bf16_tc(tree) {
         return None;
     }
     let group = find_group_for(tree, at, BF16_FORM.name(), 8, usize::MAX, false)?;
-    if group.len() < 2 {
-        return None;
-    }
     let (rows, k, x_bf16) = (group[0].rows, group[0].k, group[0].x_bf16);
-    if !x_bf16 && tree.compute_at(group[0].mat) != Compute::Bf16 {
+    if group.len() < 2 || (!x_bf16 && tree.compute_at(group[0].mat) != Compute::Bf16) {
         return None;
     }
     let tune = MultiPfCudaTune::at(&tree.knobs, crate::plan_target(tree, rows));
-    let total_n = group
-        .iter()
-        .try_fold(0usize, |acc, s| acc.checked_add(s.n))?;
-    if rows < tune.min_m()
-        || k < 16
-        || total_n == 0
-        || total_n > tune.max_total_n()
-        || total_n > MAX_N
-        || k > MAX_K
-        || group
-            .iter()
-            .any(|s| s.n.checked_mul(k).and_then(|v| v.checked_mul(2)).is_none())
-    {
+    if rows < tune.min_m() || k < 16 {
         return None;
     }
+    let total_n = checked_group_n(&group, k, tune.max_total_n().min(MAX_N), MAX_K)?;
     let bn128_ok = total_n >= tune.bn128_min_n()
         && rows >= 128
         && (total_n.is_multiple_of(128) || (total_n & 127) > 64)
@@ -329,13 +307,10 @@ fn propose_cuda_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         1
     };
-    let (mut g, reads) = MultiGroup::from_sites(&group);
-    for (m, s) in g.modes.iter_mut().zip(&group) {
-        *m |= s.epi_round;
-    }
+    let (g, reads) = MultiGroup::from_sites(&group);
     let kernel = CudaMultiPf {
         rows,
-        g,
+        g: g.with_epi_round(&group),
         k,
         x_bf16,
         tile,

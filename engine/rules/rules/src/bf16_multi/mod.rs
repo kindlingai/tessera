@@ -5,7 +5,7 @@ mod prefill;
 mod site;
 
 pub(crate) use site::{
-    MAX_OUTS, MultiGroup, MultiPf, Site, bf16_accepts, find_group_for, match_site,
+    MAX_OUTS, MultiGroup, MultiPf, Site, bf16_accepts, checked_group_n, find_group_for, match_site,
     match_swiglu_site, multi_draft, plain_bf16,
 };
 
@@ -101,40 +101,35 @@ tessera_lower::knob_table! {
         (false, false, true) => "cuda_bf16_multi_narrow",
         (false, false, false) => "cuda_bf16_multi",
     },
-    sizes = [self.rows, self.total_n(), self.k],
+    sizes = [self.rows, self.g.total_n(), self.k],
     work = self
         .rows
-        .saturating_mul(self.total_n())
+        .saturating_mul(self.g.total_n())
         .saturating_mul(self.k)
         .saturating_mul(if self.swiglu { 2 } else { 1 }),
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = multi_needs(self),
-    accepts = multi_accepts,
-    emits = multi_emits,
+    accepts = bf16_accepts(self.x_bf16, self.g.count(), input, form),
+    emits = plain_bf16(form) == Some(self.g.y_bf16(0)),
     emits_at = multi_emits_at,
     source = multi_source(self),
     launches = multi_launches,
     shape = multi_shape(self),
     load = multi_load,
     load_key = load_key((
-        (self.rows, self.count, self.ns, self.k, self.narrow, self.swiglu),
-        (self.x_bf16, self.y_mask, self.warps, self.min_blocks, self.rocm),
+        (self.rows, self.g.count, self.g.ns, self.k, self.narrow, self.swiglu),
+        (self.x_bf16, self.g.y_mask, self.warps, self.min_blocks, self.rocm),
         (self.coop, self.max_groups, self.rocm_waves, self.unroll2, self.narrow_cols, self.ks),
     )),
 )]
 struct Bf16Multi {
     rows: usize,
-    count: u8,
-    ns: [usize; MAX_OUTS],
-    modes: [u32; MAX_OUTS],
-    a: [f32; MAX_OUTS],
-    b: [f32; MAX_OUTS],
+    g: MultiGroup,
     k: usize,
     narrow: bool,
     swiglu: bool,
     x_bf16: bool,
-    y_mask: u32,
     warps: usize,
     min_blocks: usize,
     rocm: bool,
@@ -146,57 +141,28 @@ struct Bf16Multi {
     ks: usize,
 }
 
-impl Bf16Multi {
-    fn total_n(self) -> usize {
-        if self.swiglu {
-            self.ns[0]
-        } else {
-            self.ns[..self.count as usize].iter().sum()
-        }
-    }
-
-    fn y_bf16(self, idx: usize) -> bool {
-        ((self.y_mask >> idx) & 1) != 0
-    }
-}
-
 fn multi_needs(k: &Bf16Multi) -> Needs {
     let (smem, threads) = if k.coop {
         (if k.swiglu { 64 } else { 32 }, 256)
     } else {
-        (
-            if k.narrow {
-                k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }
-                    + if !k.swiglu && k.rows > 8 && k.narrow_cols == 1 && k.ks == 1 {
-                        32
-                    } else {
-                        0
-                    }
-                    + if k.ks > 1 { 4 } else { 0 }
-            } else {
-                0
-            },
-            k.warps * 32,
-        )
+        let smem = if k.narrow {
+            k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }
+                + usize::from(!k.swiglu && k.rows > 8 && k.narrow_cols == 1 && k.ks == 1) * 32
+                + usize::from(k.ks > 1) * 4
+        } else {
+            0
+        };
+        (smem, k.warps * 32)
     };
-    let backend = if k.rocm { Backend::Rocm } else { Backend::Cuda };
-    needs(backend, smem, threads)
-}
-
-fn multi_accepts(k: &Bf16Multi, input: usize, form: &dyn Stored) -> bool {
-    bf16_accepts(k.x_bf16, k.count as usize, input, form)
-}
-
-fn multi_emits(k: &Bf16Multi, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some(k.y_bf16(0))
+    needs(
+        if k.rocm { Backend::Rocm } else { Backend::Cuda },
+        smem,
+        threads,
+    )
 }
 
 fn multi_emits_at(k: &Bf16Multi, output: usize, form: &dyn Stored) -> bool {
-    if output < k.count as usize {
-        plain_bf16(form) == Some(k.y_bf16(output))
-    } else {
-        true
-    }
+    k.g.emits_at(output, form)
 }
 
 fn multi_source(k: &Bf16Multi) -> Source {
@@ -230,44 +196,28 @@ fn multi_source(k: &Bf16Multi) -> Source {
         },
         k.warps,
     );
+    let mut defs = vec![w_def];
     if k.rocm {
-        let mut defs = vec![w_def];
         defs.extend((k.rows != 1).then_some(("BM_ROWS", k.rows)));
         defs.extend((k.narrow && k.narrow_cols > 1).then_some(("BM_NARROW_COLS", k.narrow_cols)));
         defs.extend(k.rocm_waves.map(|w| ("BM_WAVES", w)));
         Source::rocm(cuda_prefixed(rocm_text(), defs), entry)
     } else {
-        let mut defs = Vec::with_capacity(4);
-        defs.push(w_def);
         defs.push(("BM_BLK", k.min_blocks));
-        if k.rows != 1 {
-            defs.push(("BM_ROWS", k.rows));
-        }
-        if k.unroll2 {
-            defs.push(("BM_UNROLL2", 1));
-        }
+        defs.extend((k.rows != 1).then_some(("BM_ROWS", k.rows)));
+        defs.extend(k.unroll2.then_some(("BM_UNROLL2", 1)));
         cuda_source_with(entry, defs)
     }
 }
 
 fn multi_shape(k: &Bf16Multi) -> Shape {
     if k.coop {
-        return Shape::Grid {
-            across: k.total_n().div_ceil(2).min(k.max_groups),
-            down: 1,
-            threads: 256,
-        };
+        return Shape::grid((k.g.total_n().div_ceil(2).min(k.max_groups), 1), 256);
     }
-    let across = if k.narrow {
-        k.total_n().div_ceil(k.narrow_cols)
-    } else {
-        k.total_n().div_ceil(k.warps)
-    };
-    Shape::Grid {
-        across,
-        down: k.ks,
-        threads: k.warps * 32,
-    }
+    let across =
+        k.g.total_n()
+            .div_ceil(if k.narrow { k.narrow_cols } else { k.warps });
+    Shape::grid((across, k.ks), k.warps * 32)
 }
 
 fn valid_grid(k: &Bf16Multi) -> bool {
@@ -293,38 +243,32 @@ fn multi_launches(k: &Bf16Multi, step: &Step) -> Vec<Launch> {
             step.read(1),
             step.read(2),
             step.out(),
-            Arg::count(k.ns[0]),
+            Arg::count(k.g.ns[0]),
             Arg::count(k.k),
-            Arg::count(k.y_mask as usize),
+            Arg::count(k.g.y_mask as usize),
         ];
         return vec![Launch {
             args,
             shape: multi_shape(k),
         }];
     }
-    let c = k.count as usize;
-    let mut args = Vec::with_capacity(3 + 6 * MAX_OUTS);
+    let c = k.g.count();
+    let mut args = Vec::with_capacity(6 + 6 * MAX_OUTS);
     args.push(step.read(0));
-    for i in 0..MAX_OUTS {
-        args.push(step.read(1 + i.min(c - 1)));
-    }
-    for i in 0..MAX_OUTS {
-        args.push(step.out_at(i.min(c - 1)));
-    }
-    for i in 0..MAX_OUTS {
-        args.push(Arg::count(if i < c { k.ns[i] } else { 0 }));
-    }
+    args.extend((0..MAX_OUTS).map(|i| step.read(1 + i.min(c - 1))));
+    args.extend((0..MAX_OUTS).map(|i| step.out_at(i.min(c - 1))));
+    args.extend((0..MAX_OUTS).map(|i| Arg::count(if i < c { k.g.ns[i] } else { 0 })));
     args.push(Arg::count(k.k));
     for i in 0..MAX_OUTS {
-        args.push(Arg::count(k.modes[i] as usize));
-        args.push(Arg::value(&k.a[i]));
-        args.push(Arg::value(&k.b[i]));
+        args.extend([
+            Arg::count(k.g.modes[i] as usize),
+            Arg::value(&k.g.a[i]),
+            Arg::value(&k.g.b[i]),
+        ]);
     }
-    args.push(Arg::count(k.y_mask as usize));
+    args.push(Arg::count(k.g.y_mask as usize));
     if k.ks > 1 {
-        args.push(step.out_at(c));
-        args.push(step.out_at(c + 1));
-        args.push(Arg::count(k.ks));
+        args.extend([step.out_at(c), step.out_at(c + 1), Arg::count(k.ks)]);
     }
     vec![Launch {
         args,
@@ -333,38 +277,26 @@ fn multi_launches(k: &Bf16Multi, step: &Step) -> Vec<Launch> {
 }
 
 fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
-    let c = k.count as usize;
-    let total_n = k.total_n();
-    let threads = k.warps * 32;
+    let (c, total_n, threads) = (k.g.count(), k.g.total_n(), k.warps * 32);
     let groups = if k.narrow {
         total_n.div_ceil(k.narrow_cols) * k.ks
     } else {
         total_n.div_ceil(k.warps)
     };
-    let x_w = if k.x_bf16 { 2 } else { 4 };
     let mut reads = Vec::with_capacity(1 + c);
-    reads.push((k.rows * k.k * x_w) as f64);
-    let mut written = 0.0;
+    reads.push((k.rows * k.k * if k.x_bf16 { 2 } else { 4 }) as f64);
     if k.swiglu {
-        let wb = (2 * k.ns[0] * k.k) as f64;
-        reads.push(wb);
-        reads.push(wb);
-        let y_w = if k.y_bf16(0) { 2 } else { 4 };
-        written = (k.rows * k.ns[0] * y_w) as f64;
+        let wb = (2 * k.g.ns[0] * k.k) as f64;
+        reads.extend([wb, wb]);
     } else {
-        for i in 0..c {
-            reads.push((2 * k.ns[i] * k.k) as f64);
-            let y_w = if k.y_bf16(i) { 2 } else { 4 };
-            written += (k.rows * k.ns[i] * y_w) as f64;
-        }
+        reads.extend((0..c).map(|i| (2 * k.g.ns[i] * k.k) as f64));
     }
     let trips = if k.narrow {
         (k.k as f64 / (k.warps * 256 * k.ks) as f64).max(1.0)
     } else {
         k.k.div_ceil(256) as f64
     };
-    let r = k.rows as f64;
-    let dual = if k.swiglu { 2.0 } else { 1.0 };
+    let (r, dual) = (k.rows as f64, if k.swiglu { 2.0 } else { 1.0 });
     Some(Load {
         threads: groups * threads,
         group: threads,
@@ -378,7 +310,7 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
             ..Ops::default()
         },
         reads,
-        written,
+        written: k.g.written(k.rows) as f64,
         flight: 512.0 * dual,
         group_bytes: if k.narrow {
             (k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }) as f64
@@ -388,8 +320,9 @@ fn multi_load(k: &Bf16Multi, _: usize) -> Option<Load> {
     })
 }
 
-fn find_group(tree: &Tree, at: T) -> Option<Vec<Site>> {
-    find_group_for(tree, at, BF16_FORM.name(), 8, MAX_NARROW_ROWS, false)
+fn unroll2_ok(rows: usize, max_u: usize, k: usize, narrow: bool, warps: usize) -> bool {
+    let step = if narrow { warps * 256 } else { 256 };
+    rows > 1 && rows <= max_u && if narrow { k > 2 * step } else { k >= 2 * step }
 }
 
 fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
@@ -422,29 +355,16 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         } else {
             tune.warps().min(if gn <= 1024 { 2 } else { 4 })
         };
-        let step = if narrow { w * 256 } else { 256 };
-        let max_u = tune.unroll_max_rows().min(4);
-        let u2 = rows > 1
-            && rows <= max_u
-            && if narrow {
-                gk > 2 * step
-            } else {
-                gk >= 2 * step
-            };
+        let u2 = unroll2_ok(rows, tune.unroll_max_rows().min(4), gk, narrow, w);
         (narrow, w, tune.min_blocks(), false, usize::MAX, None, u2)
     };
     let kernel = Bf16Multi {
         rows,
-        count: 2,
-        ns: [gn, 0, 0, 0, 0, 0],
-        modes: [0; MAX_OUTS],
-        a: [1.0; MAX_OUTS],
-        b: [1.0; MAX_OUTS],
+        g: MultiGroup::swiglu(gn, s.y_mask),
         k: gk,
         narrow,
         swiglu: true,
         x_bf16,
-        y_mask: s.y_mask,
         warps,
         min_blocks,
         rocm,
@@ -455,18 +375,15 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         narrow_cols: 1,
         ks: 1,
     };
-    if !valid_grid(&kernel) {
-        return None;
-    }
     let reads = vec![Read::Node(s.x), Read::Node(s.wg), Read::Node(s.wu)];
-    Some(Draft::new(kernel, reads, rows * gn))
+    valid_grid(&kernel).then(|| Draft::new(kernel, reads, rows * gn))
 }
 
 fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if let Some(d) = match_swiglu(tree, at, rocm) {
         return Some(vec![d]);
     }
-    let group = match find_group(tree, at) {
+    let group = match find_group_for(tree, at, BF16_FORM.name(), 8, MAX_NARROW_ROWS, false) {
         Some(g) => g,
         None if rocm => {
             let s = match_site(tree, at, None, BF16_FORM.name(), 8, 1, false)?;
@@ -479,19 +396,8 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         }
         None => return None,
     };
-    let total_n = group
-        .iter()
-        .try_fold(0usize, |acc, s| acc.checked_add(s.n))?;
-    let (rows, k) = (group[0].rows, group[0].k);
-    if total_n == 0
-        || total_n > MAX_N
-        || k > MAX_K
-        || group
-            .iter()
-            .any(|s| s.n.checked_mul(k).and_then(|v| v.checked_mul(2)).is_none())
-    {
-        return None;
-    }
+    let (rows, k, x_bf16) = (group[0].rows, group[0].k, group[0].x_bf16);
+    let total_n = checked_group_n(&group, k, MAX_N, MAX_K)?;
     let target = crate::plan_target(tree, rows);
     let (narrow, warps, min_blocks, coop, max_groups, rocm_waves, unroll2) = if rocm {
         let rt = RocmMultiTune::at(&tree.knobs, target);
@@ -506,29 +412,23 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     } else {
         let t = MultiTune::at(&tree.knobs, target);
         let narrow = total_n <= t.narrow_max_n() && k >= t.narrow_min_k();
-        let x_bf16 = group[0].x_bf16;
         let w = if narrow {
             narrow_warps(&t, rows, k, x_bf16)
         } else {
             t.warps()
         };
-        let step = if narrow { w * 256 } else { 256 };
         let max_u = if x_bf16 && narrow {
             t.unroll_max_rows()
         } else {
             t.unroll_max_rows().min(t.f32_unroll_max_rows())
         };
-        let u2 = rows > 1 && rows <= max_u && if narrow { k > 2 * step } else { k >= 2 * step };
+        let u2 = unroll2_ok(rows, max_u, k, narrow, w);
         (narrow, w, t.min_blocks(), false, usize::MAX, None, u2)
     };
     if rows > MAX_ROWS && (!narrow || group.len() < 2) {
         return None;
     }
-    let (mg, reads) = MultiGroup::from_sites(&group);
-    let (ns, mut modes, a, b, y_mask) = (mg.ns, mg.modes, mg.a, mg.b, mg.y_mask);
-    for (m, s) in modes.iter_mut().zip(&group) {
-        *m |= s.epi_round;
-    }
+    let (g, reads) = MultiGroup::from_sites(&group);
     let narrow_cols = if rocm
         && narrow
         && !coop
@@ -542,8 +442,10 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     };
     let ks = if rocm && narrow && !coop && narrow_cols == 1 {
         let rt = RocmMultiTune::at(&tree.knobs, target);
-        let goal = rt.narrow_sk_goal();
-        let max_ks = (k / (warps * 256)).min(rt.narrow_sk_max());
+        let (goal, max_ks) = (
+            rt.narrow_sk_goal(),
+            (k / (warps * 256)).min(rt.narrow_sk_max()),
+        );
         if max_ks >= 2 && total_n < goal {
             goal.div_ceil(total_n).min(max_ks)
         } else {
@@ -557,16 +459,11 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     }
     let kernel = Bf16Multi {
         rows,
-        count: group.len() as u8,
-        ns,
-        modes,
-        a,
-        b,
+        g: g.with_epi_round(&group),
         k,
         narrow,
         swiglu: false,
-        x_bf16: group[0].x_bf16,
-        y_mask,
+        x_bf16,
         warps,
         min_blocks,
         rocm,
