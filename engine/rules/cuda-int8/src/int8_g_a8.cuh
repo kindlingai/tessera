@@ -7,6 +7,19 @@
 #define I8G_PREFETCH 0u
 #endif
 
+#ifndef I8G_EARLY
+#define I8G_EARLY 0
+#endif
+
+// Weights load first, then x waits for the previous kernel.
+#if I8G_EARLY
+#define I8G_EARLY_WAIT() ((void)0)
+#define I8G_LATE_WAIT() TESSERA_PDL()
+#else
+#define I8G_EARLY_WAIT() TESSERA_PDL()
+#define I8G_LATE_WAIT() ((void)0)
+#endif
+
 #if defined(TESSERA_CUDA)
 // Asks L2 for lines that start in stage `ch`.
 template <u32 ROWS, u32 STEP>
@@ -310,6 +323,7 @@ TESSERA_FN float i8g_max(float a, float b) {
 // Tall tile: 16 slots of four MMAs, loads run ahead.
 TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k, u32 sw,
                           u8* raw_smem) {
+    I8G_EARLY_WAIT();
     u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, wn = warp & 3u, wm = warp >> 2u;
     u32 chunks = k >> 7u, sb = static_cast<u32>(__cvta_generic_to_shared(raw_smem)), bx, by;
     matmul::swizzle((n + 127u) >> 7u, (m + 127u) >> 7u, blockIdx.x, blockIdx.y, bx, by, sw);
@@ -481,6 +495,7 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
     for (u32 j = 0u; j < 5u; j++) copy_w(0u, j, true);
 #pragma unroll
     for (u32 d = 1u; d < I8G_PREFETCH; d++) prefetch(d);
+    I8G_LATE_WAIT();
 #pragma unroll
     for (u32 j = 0u; j < 4u; j++) copy_x(0u, 0u, j, true);
     matmul::cp_commit();
@@ -593,6 +608,7 @@ TESSERA_FN void i8g_a8_stage_s(const u8 (*sw)[SW_S], u32 sw_off, const u32 (*sx)
 // Quantizes activation rows per 128-col block (stage-major scales).
 extern "C" __global__ __launch_bounds__(I8G_A8_PREP_THREADS, I8G_A8_PREP_BLK) void tessera_i8g_a8_prep(
     const mma::x_t* x, u32* out, u32 m, u32 k) {
+    TESSERA_PDL();
     u32 qw = threadIdx.x >> 3u, lane = threadIdx.x & 7u;
     u32 row = (blockIdx.x << 5u) + qw;
     u32 blk = blockIdx.y;

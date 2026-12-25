@@ -116,6 +116,7 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     constexpr u32 CHB = 8u * BLK, CHV = CHB / 16u, TOT = RN * CHV, PER = (TOT + 31u) / 32u;
     constexpr u32 SPAN = I8G_G / 4u;
     __shared__ __align__(16) u8 sm[I8G_WARPS][RN * CHB];
+    I8G_EARLY_WAIT();
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 nblk = (n + I8G_WARPS * RN - 1u) / (I8G_WARPS * RN);
     u32 bx = SPLIT ? (blockIdx.x % nblk) : blockIdx.x;
@@ -206,6 +207,7 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     };
     if (r0 < n) {
         if (ch0 < ch1) fetch(ch0);
+        I8G_LATE_WAIT();
         for (u32 ch = ch0; ch < ch1; ch++) {
             __syncwarp();
 #pragma unroll
@@ -443,6 +445,7 @@ TESSERA_FN void i8g_stage(const u8 (*sw)[RS], const u32 (*sx)[SX_W], const u32 (
 
 TESSERA_FN void i8g_mm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k,
                        i8g_smem& sm) {
+    I8G_EARLY_WAIT();
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 wn = warp & 3u, wm = warp >> 2u;
     u32 bx, by;
@@ -472,6 +475,7 @@ TESSERA_FN void i8g_mm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     };
     constexpr bool FAST = (I8G_FAST_PIPE != 0u);
     if constexpr (FAST) i8g_load_w<128u, 256u>(sm.k.sw[0], w, n0, n, row_bytes, 0u, tid);
+    I8G_LATE_WAIT();
 #if I8G_A8
     u32 k_pad = chunks << 7u;
     const u8* xq = reinterpret_cast<const u8*>(x);
@@ -649,6 +653,7 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     constexpr u32 THREADS = SM_W * RM_W * RK_W * 32u;
     constexpr u32 MI = (MT / RM_W) / 8u;
     __shared__ i8g_sm_buf<MT, RK_W> sm;
+    I8G_EARLY_WAIT();
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 wn = warp % SM_W, wp = warp / SM_W;
     u32 wm = (RM_W > 1u) ? wp : 0u, wk = (RK_W > 1u) ? wp : 0u;
@@ -760,6 +765,7 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
         if (ch0 < ch1) fetch_w(ch0);
 #pragma unroll
         for (u32 d = 1u; d < I8G_PREFETCH; d++) prefetch(ch0 + d);
+        I8G_LATE_WAIT();
         if (ch0 < ch1) fetch_x(ch0);
         for (u32 ch = ch0; ch < ch1; ch++) {
             store_x();
@@ -780,6 +786,7 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
         }
     } else {
         if (ch0 < ch1) i8g_load_w<SM_N, THREADS>(sm.k.sw[0], w, n0, n, row_bytes, ch0, tid);
+        I8G_LATE_WAIT();
         for (u32 ch = ch0; ch < ch1; ch++) {
             u32 cur = (ch - ch0) & 1u;
 #if I8G_A8

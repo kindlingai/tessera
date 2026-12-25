@@ -174,9 +174,10 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     emits = kernel_emits,
     source = kernel_source(self),
     launches = kernel_launches,
+    pdl,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead, self.early))),
     row_plan = int8g_row_plan(self),
     slice_rows = int8g_slice_rows(self, rows),
 )]
@@ -203,6 +204,8 @@ struct Int8G {
     a8: bool,
     /// Whether the tall tile loads two slots ahead.
     ahead: bool,
+    /// Whether weights load before the previous kernel ends.
+    early: bool,
     units: usize,
     form: &'static dyn Stored,
 }
@@ -300,6 +303,9 @@ fn kernel_source(k: &Int8G) -> Source {
     }
     if k.ahead {
         defs.push(("I8G_AHEAD", 1));
+    }
+    if k.early {
+        defs.push(("I8G_EARLY", 1));
     }
     if k.prefetch > 0 && (k.ahead || k.sm_cs > 0) {
         defs.push(("I8G_PREFETCH", k.prefetch));
@@ -587,6 +593,7 @@ fn prep_a8_slice_rows(
     emits = f32_only,
     source = prep_a8_source(self),
     launches = prep_a8_launches,
+    pdl,
     load = prep_a8_load,
     load_key = load_key((self.m, self.k, self.x_bf16)),
     shared,
@@ -785,6 +792,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             a8,
             ahead,
+            early: tree.weighed(site.w_t),
             units: tree.units,
             form: site.form,
         };
