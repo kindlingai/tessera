@@ -43,6 +43,9 @@ tessera_device::device_module!(
 
 tessera_lower::knob_table! {
     kernel "cuda_int8_g" as Tune;
+    prefetch = 0, knob 0..=8;
+    prefetch = 2, rows 1..=64, chip "sm_121";
+    prefetch = 3, rows 65..=512, chip "sm_121";
     warps = 4, knob 1..=8;
     warps = 8, rows 1..=1, chip "sm_121";
     rn = 4, knob 1..=8;
@@ -75,11 +78,10 @@ tessera_lower::knob_table! {
     small_blk = 1, knob 1..=8;
     small_blk = 3, chip "sm_121";
     small_stream = 0, knob 0..=2;
+    small_stream = 2, chip "sm_120";
     small_stream = 2, chip "sm_121";
     small_mt48 = 0, knob 0..=1;
     small_mt48 = 1, chip "sm_121";
-    small_half_x = 0, knob 0..=2;
-    small_half_x = 2, rows 49..=64, chip "sm_121";
     swizzle = 8, knob 1..=64;
     swizzle = 4, rows 65..=4096, chip "sm_121";
     swizzle = 16, chip "sm_120";
@@ -174,7 +176,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream, self.a8, self.ahead))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead))),
     row_plan = int8g_row_plan(self),
     slice_rows = int8g_slice_rows(self, rows),
 )]
@@ -195,7 +197,8 @@ struct Int8G {
     small_blk: usize,
     sm_cs: usize,
     sm_mt48: bool,
-    sm_half_x: bool,
+    /// Stages the weights are asked for ahead of use.
+    prefetch: usize,
     mv_stream: bool,
     a8: bool,
     /// Whether the tall tile loads two slots ahead.
@@ -246,18 +249,10 @@ fn kernel_needs(k: &Int8G) -> Needs {
             let mt = small_mt(k.m, k.sm_mt48);
             let rk_w = if mt == 16 { 2 } else { 1 };
             let sm_n = k.warps * 16;
-            let sw_bytes = match k.sm_cs {
-                0 => 2 * sm_n * k.stage_row(),
-                1 => sm_n * k.stage_row(),
-                _ => sm_n * 2 * (STAGE + 2 * STAGE / k.group),
-            };
-            let x_bytes = if k.a8 {
-                mt * STAGE + mt * 4
-            } else {
-                let sx_cols = if k.sm_half_x { STAGE / 2 } else { STAGE };
-                mt * sx_cols * 2
-            };
-            let stage = sw_bytes + x_bytes;
+            // Weights of two stages, and x of one or two.
+            let (ws, xs) = [(2, 1), (1, 1), (2, 2)][k.sm_cs];
+            let x_row = if k.a8 { STAGE + 4 } else { 2 * STAGE };
+            let stage = ws * sm_n * k.stage_row() + xs * mt * x_row;
             let out = rk_w * mt * (sm_n + 4) * 4;
             needs(Backend::Cuda, stage.max(out), k.warps * 64)
         }
@@ -292,9 +287,6 @@ fn kernel_source(k: &Int8G) -> Source {
         if k.sm_cs > 0 {
             defs.push(("I8G_SM_CS", k.sm_cs));
         }
-        if k.sm_half_x {
-            defs.push(("I8G_SM_HALF_X", 1));
-        }
     } else if k.mode == Mode::Mv && k.mv_stream {
         defs.push(("I8G_MV_STREAM", 1));
     }
@@ -308,6 +300,9 @@ fn kernel_source(k: &Int8G) -> Source {
     }
     if k.ahead {
         defs.push(("I8G_AHEAD", 1));
+    }
+    if k.prefetch > 0 && (k.ahead || k.sm_cs > 0) {
+        defs.push(("I8G_PREFETCH", k.prefetch));
     }
     if !k.k.is_multiple_of(tail_align) {
         defs.push(("I8G_TAIL", 1));
@@ -479,8 +474,8 @@ fn pick_small_splits(
     (wave / base).clamp(1, tune.small_max_splits().min(chunks))
 }
 
-/// Picks streaming weight-load mode for small-M tiles.
-fn pick_small_cs(k: usize, group: usize, mode: Mode, tune: Tune) -> usize {
+/// Picks how many 128-input halves a small-M stage streams.
+fn pick_small_cs(k: usize, group: usize, mode: Mode, x_fits: bool, tune: Tune) -> usize {
     let want = tune.small_stream();
     if mode != Mode::Small || want == 0 || !k.is_multiple_of(STAGE) {
         return 0;
@@ -489,7 +484,7 @@ fn pick_small_cs(k: usize, group: usize, mode: Mode, tune: Tune) -> usize {
     if !cb.is_multiple_of(8) {
         return 0;
     }
-    if want >= 2 && k.is_multiple_of(2 * STAGE) && (2 * cb).is_multiple_of(16) {
+    if want >= 2 && x_fits && k.is_multiple_of(2 * STAGE) && (2 * cb).is_multiple_of(16) {
         2
     } else {
         1
@@ -708,7 +703,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if !fits {
             return None;
         }
-        let sm_cs = pick_small_cs(site.k, group, mode, tune);
+        let sm_mt48 = mode == Mode::Small && !a8 && tune.small_mt48() != 0;
+        let mt = small_mt(site.m, sm_mt48);
+        // Two halves of f16 x need registers and shared memory.
+        let x_fits = a8 || mt == 16 || (mt < 64 && tune.small_blk() == 1);
+        let sm_cs = pick_small_cs(site.k, group, mode, x_fits, tune);
         let narrow_n =
             tune.small_narrow_n()
                 .unwrap_or(if sm121 && sm_cs == 2 && (5..=8).contains(&site.m) {
@@ -737,10 +736,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             base_rn
         };
         let sm_stage = if sm_cs == 2 { 2 * STAGE } else { STAGE };
-        let sm_mt48 = mode == Mode::Small && !a8 && tune.small_mt48() != 0;
-        let mt = small_mt(site.m, sm_mt48);
         let sm32_q8_tail = mt == 32 && group == 32 && !site.k.is_multiple_of(STAGE);
-        let small_blk = if a8 && mode == Mode::Small && (mt > 32 || sm32_q8_tail) {
+        let wide_a8 = a8 && mode == Mode::Small && (mt > 32 || sm32_q8_tail);
+        // 64 rows of f32 x wait in registers.
+        let wide_f32 = !a8 && !site.x_bf16 && mt == 64 && sm_cs == 1;
+        let small_blk = if wide_a8 || wide_f32 {
             tune.small_blk().min(2)
         } else {
             tune.small_blk()
@@ -757,21 +757,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall => 1,
         };
-        let sm_ctas = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt) * ks;
-        let half_mode = tune.small_half_x();
-        let sm_half_x = mode == Mode::Small
-            && !a8
-            && mt >= 32
-            && match half_mode {
-                1 => true,
-                2 => {
-                    sm_cs == 2
-                        && mt == 64
-                        && tune.small_wave_ctas() > 0
-                        && sm_ctas > tune.small_wave_ctas()
-                }
-                _ => false,
-            };
         let fast_pipe =
             tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());
         let ahead = a8
@@ -796,7 +781,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             small_blk,
             sm_cs,
             sm_mt48,
-            sm_half_x,
+            prefetch: tune.prefetch(),
             mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             a8,
             ahead,

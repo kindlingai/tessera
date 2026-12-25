@@ -170,8 +170,9 @@ fn int8_g_parity() {
         (7, 3072, "tessera_i8g_sm16", "#define I8G_SM_WARPS 2"),
         (7, 7168, "tessera_i8g_sm16", "#define I8G_SM_WARPS 4"),
         (48, 7168, "tessera_i8g_sm48", "#define I8G_SW 8"),
-        (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_HALF_X 1"),
-        (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 2"),
+        (12, 7168, "tessera_i8g_sm16", "#define I8G_PREFETCH 2"),
+        (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_BLK 2"),
+        (64, 3072, "tessera_i8g_sm64", "#define I8G_SM_CS 1"),
         (512, 3072, "tessera_i8g_mm", "#define I8G_SW 4"),
     ];
     for &(r, n, entry, def) in cases {

@@ -3,6 +3,23 @@
 #ifndef TESSERA_INT8_G_A8_CUH
 #define TESSERA_INT8_G_A8_CUH
 
+#ifndef I8G_PREFETCH
+#define I8G_PREFETCH 0u
+#endif
+
+#if defined(TESSERA_CUDA)
+// Asks L2 for lines that start in stage `ch`.
+template <u32 ROWS, u32 STEP>
+TESSERA_FN void i8g_prefetch(const u8* w, u32 n0, u32 n, u64 row_bytes, u32 ch, bool ok, u32 tid) {
+    constexpr u32 LINES = STEP / 128u + 1u;
+    u32 r = tid / LINES;
+    if (!ok || r >= ROWS || n0 + r >= n) return;
+    u64 row = reinterpret_cast<u64>(w) + u64(n0 + r) * row_bytes + u64(ch) * STEP;
+    u64 line = ((row + 127ull) & ~127ull) + u64(tid % LINES) * 128ull;
+    if (line < row + STEP) asm volatile("prefetch.global.L2 [%0];" :: "l"(line));
+}
+#endif
+
 #if defined(TESSERA_CUDA)
 
 #ifndef I8G_G
@@ -414,6 +431,9 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
             v = fmaf(__int_as_float(d[q][i]), ws[g & 1u][2u * ni + (i >> 1u)], v);
         }
     };
+    auto prefetch = [&](u32 ch) {
+        i8g_prefetch<128u, A8_CB>(w, n0, n, row_bytes, ch, r0 == 0u && ch < chunks, tid);
+    };
     auto slot = [&](u32 ch, u32 b, u32 s) {
         u32 g = s >> 2u, h = s & 3u, o = b ^ 1u, gp = ((s + 15u) >> 2u) & 3u, hp = (h + 3u) & 3u;
         bool more = b == 0u || ch + 1u < chunks, more2 = ch + 2u < chunks;
@@ -428,6 +448,7 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
             case 0u: copy_x(ch + 1u, o, 0u, more); copy_x(ch + 1u, o, 1u, more); break;
             case 1u: copy_x(ch + 1u, o, 2u, more); copy_x(ch + 1u, o, 3u, more); matmul::cp_commit(); break;
             case 4u: matmul::cp_wait<1u>(); __syncwarp(); take_w(0u); take_w(1u); break;
+            case 3u: if (I8G_PREFETCH > 0u) prefetch(ch + I8G_PREFETCH); break;
             case 5u: take_w(2u); break;
             case 6u: put_w(o, 0u); break;
             case 7u: take_w(3u); take_w(4u); break;
@@ -457,9 +478,11 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
 
     // From here on commits alternate: x, then w.
 #pragma unroll
-    for (u32 j = 0u; j < 4u; j++) copy_x(0u, 0u, j, true);
-#pragma unroll
     for (u32 j = 0u; j < 5u; j++) copy_w(0u, j, true);
+#pragma unroll
+    for (u32 d = 1u; d < I8G_PREFETCH; d++) prefetch(d);
+#pragma unroll
+    for (u32 j = 0u; j < 4u; j++) copy_x(0u, 0u, j, true);
     matmul::cp_commit();
     i8g_ld_g1(nxt, xs, mine);
     matmul::cp_wait0();
