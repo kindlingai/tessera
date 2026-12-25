@@ -362,7 +362,8 @@ fn decode_moe_cuda_parity() {
         ("k2_mul1_f16", 256, 17, &[1, 4, 8]),
         ("k4_mul1_f16", 512, 19, &[1, 2, 4, 8]),
         ("k5_mul1_f16", 256, 3, &[1, 4, 8]),
-        ("k6_mul1_f16", 256, 19, &[1, 4, 8]),
+        ("k6_mul1_f16", 512, 19, &[1, 2, 4, 8]),
+        ("k6_mul1_f16", 256, 35, &[1, 4]),
         ("k3_pmul1x", 512, 3, &[1, 4]),
         ("k2_pmul1x", 256, 17, &[1, 8]),
         ("mix_pmul1x", 256, 35, &[1, 6]),
@@ -483,6 +484,7 @@ fn decode_moe_edges_cuda() {
         "trellis_k1p5_pmul1x_f16",
         "trellis_mix_mul1",
         "trellis_k4",
+        "trellis_k6_mul1_f16",
     ] {
         let weights = MoeFix::make(cfg, fname, 1, false, [0.5; 3], &mut rng);
         let ref_w = &weights.ref_w;

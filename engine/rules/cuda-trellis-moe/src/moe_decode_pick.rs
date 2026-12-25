@@ -16,15 +16,20 @@ pub(super) const fn dec_smem(wt: usize) -> [usize; 3] {
     let down = (2 * wt + 2 * 512) * 4 + 512;
     [fc1, down, down]
 }
-pub(super) const fn dec_smem_for(wt: usize, chunk: usize, wload: usize) -> [usize; 3] {
+pub(super) const fn dec_smem_for(wt: usize, chunk: usize, tma: bool, reg_down: bool) -> [usize; 3] {
     let btab = if chunk <= 2 { 1024 } else { chunk * 512 };
-    let mbar = if wload == 2 && wt > 0 { 16 } else { 0 };
+    let mbar = if tma && wt > 0 { 16 } else { 0 };
     let fc1 = if wt == 0 {
         (if btab > 1024 { btab } else { 1028 }) * 4
     } else {
         (btab + 2 * wt) * 4 + mbar
     };
-    let down = (2 * wt + 2 * 512) * 4 + mbar + 512;
+    let down_bt = if wt == 0 && reg_down {
+        4 * 512
+    } else {
+        2 * 512
+    };
+    let down = (2 * wt + down_bt) * 4 + mbar + 512;
     [fc1, down, down]
 }
 pub(crate) const DEC_BM: usize = 8;
@@ -85,9 +90,6 @@ tessera_lower::knob_table! {
     sk5_min_blocks = 16, knob 0..=U32_MOST;
     sk4_max_ctas = 800, knob 0..=U32_MOST;
     sk2_max_ctas = 1600, knob 0..=U32_MOST;
-    down_sk = 0, knob 0..=8;
-    down_sk4_max_ctas = 0, knob 0..=U32_MOST;
-    down_sk2_max_ctas = 0, knob 0..=U32_MOST;
     plain_sk8_max_ctas = 640, knob 0..=U32_MOST;
     plain_sk4_max_ctas = 1280, knob 0..=U32_MOST;
     fc1_split_k = 0, knob 0..=8;
@@ -101,8 +103,9 @@ tessera_lower::knob_table! {
     down_par = 0, knob 0..=1;
     fc1_par = 0, knob 0..=1;
     wide_par = 0, knob 0..=1;
-    wload = 0, knob 0..=2;
+    tma = 0, knob 0..=1;
     reg8 = 0, knob 0..=1;
+    reg12 = 0, knob 0..=1;
     early_pdl = 0, knob 0..=1;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
@@ -125,8 +128,9 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
-    wload = 2, chip "sm_120";
+    tma = 1, chip "sm_120";
     reg8 = 1, chip "sm_120";
+    reg12 = 1, chip "sm_120";
     early_pdl = 1, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
@@ -147,7 +151,7 @@ tessera_lower::knob_table! {
     down_par = 1, chip "sm_121";
     fc1_par = 1, chip "sm_121";
     wide_par = 1, chip "sm_121";
-    wload = 2, chip "sm_121";
+    tma = 1, chip "sm_121";
     early_pdl = 1, chip "sm_121";
     batch_sk_lo = 192, chip "sm_121";
     batch_sk_hi = 640, chip "sm_121";
@@ -169,8 +173,9 @@ pub(crate) struct DecKnobs {
     pub(crate) down_par: bool,
     pub(crate) fc1_par: bool,
     pub(crate) wide_par: bool,
-    pub(crate) wload: usize,
+    pub(crate) tma: bool,
     pub(crate) reg8: bool,
+    pub(crate) reg12: bool,
     pub(crate) early_pdl: bool,
     pub(crate) fused_gu_all: bool,
 }
@@ -191,8 +196,9 @@ impl DecKnobs {
             down_par: tune.down_par() != 0,
             fc1_par: tune.fc1_par() != 0,
             wide_par: tune.wide_par() != 0,
-            wload: tune.wload(),
+            tma: tune.tma() != 0,
             reg8: tune.reg8() != 0,
+            reg12: tune.reg12() != 0,
             early_pdl: tune.early_pdl() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
@@ -205,21 +211,29 @@ impl DecKnobs {
     pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
         self.reg8 && matches!(kind, 1 | 2) && p.k2 == Some(8) && p.book != 6
     }
-    /// Effective async weight loader (`0` ldg, `1` cp.async, `2` TMA).
-    pub(crate) fn eff_wload(self, kind: usize, p: Pick) -> usize {
-        if self.wload == 0 || self.eff_reg8(kind, p) {
-            return 0;
+    /// Whether `p` uses the `K2 == 12` register-direct path as `kind`.
+    pub(crate) fn eff_reg12(self, kind: usize, p: Pick) -> bool {
+        self.reg12 && matches!(kind, 1 | 2) && p.k2 == Some(12) && p.book == 5
+    }
+    /// Whether `p` uses any warp-register-direct weight path as `kind`.
+    pub(crate) fn eff_reg(self, kind: usize, p: Pick) -> bool {
+        self.eff_reg8(kind, p) || self.eff_reg12(kind, p)
+    }
+    /// Whether `p` uses 1D TMA async weight staging as `kind`.
+    pub(crate) fn eff_tma(self, kind: usize, p: Pick) -> bool {
+        if !self.tma || self.eff_reg(kind, p) {
+            return false;
         }
         let q7x = p.book == 6;
         if q7x && !self.q7x_smem {
-            return 0;
+            return false;
         }
         let q7x_par = q7x
             && self.q7x_smem
             && ((kind == 4 && self.gu_par && p.k2.is_some_and(|k2| k2 <= 4))
                 || (kind == 2 && self.down_par && p.k2 == Some(4))
                 || (kind == 1 && self.fc1_par && p.k2.is_some_and(|k2| k2 <= 4)));
-        if q7x_par { 0 } else { self.wload }
+        !q7x_par
     }
     /// The minimum-blocks define and knob of `p` as `kind`.
     fn blk(self, kind: usize, p: Pick) -> (&'static str, Option<usize>) {
@@ -231,6 +245,13 @@ impl DecKnobs {
                 "DEC_FC1_GU_BLK"
             };
             return (def, self.fc1_gu_blk);
+        }
+        if self.eff_reg(kind, p) {
+            return if kind == 1 {
+                ("DEC_FC1_K3_BLK", self.fc1_k3_blk)
+            } else {
+                ("DEC_K3_BLK", self.k3_blk)
+            };
         }
         let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
@@ -266,9 +287,11 @@ impl DecKnobs {
         if self.eff_reg8(kind, p) {
             defs.push(("DEC_REG8", 1));
         }
-        let wl = self.eff_wload(kind, p);
-        if wl > 0 {
-            defs.push(("DEC_WLOAD", wl));
+        if self.eff_reg12(kind, p) {
+            defs.push(("DEC_REG12", 1));
+        }
+        if self.eff_tma(kind, p) {
+            defs.push(("DEC_TMA", 1));
         }
         if self.early_pdl && matches!(kind, 2 | 3) {
             defs.push(("DEC_EARLY_PDL", 1));
@@ -346,28 +369,6 @@ pub(crate) fn pick_split_k(
     };
     let k_per = blk_per.div_ceil(target.min(blk_per));
     blk_per.div_ceil(k_per)
-}
-pub(crate) fn pick_down_sk(
-    tune: &DecodeMoeTune<'_>,
-    [ffn, out_dim, max_slots]: [usize; 3],
-    dual_ob: bool,
-) -> usize {
-    let chunks = ffn / BLOCK;
-    if dual_ob || chunks <= 1 {
-        return 1;
-    }
-    let base_ctas = (out_dim / BLOCK) * max_slots;
-    let target = match tune.down_sk() {
-        0 if base_ctas <= tune.down_sk4_max_ctas() => 4,
-        0 if base_ctas <= tune.down_sk2_max_ctas() => 2,
-        0 => 1,
-        k => k,
-    };
-    if target <= 1 {
-        return 1;
-    }
-    let c_per = chunks.div_ceil(target.min(chunks));
-    chunks.div_ceil(c_per)
 }
 pub(crate) fn btab_chunk_words(grouped: bool) -> usize {
     if grouped { 512 } else { 64 }
@@ -475,13 +476,7 @@ pub(crate) fn push_dec_prune(defs: &mut Vec<(&'static str, usize)>, p: Pick) {
         }
     }
 }
-pub(super) fn dec_source(
-    kind: usize,
-    p: Pick,
-    codes: &[(u32, u32)],
-    knobs: DecKnobs,
-    down_sk: bool,
-) -> Source {
+pub(super) fn dec_source(kind: usize, p: Pick, codes: &[(u32, u32)], knobs: DecKnobs) -> Source {
     let mut defs = vec![("DEC_ONLY_KIND", kind)];
     if p.k2_gen
         && let Some((def, _, _)) = wide_k2_def(codes)
@@ -492,9 +487,6 @@ pub(super) fn dec_source(
         defs.push(("DEC_ONLY_K2_GEN", 1));
     } else {
         push_dec_prune(&mut defs, p);
-    }
-    if down_sk && kind == 2 {
-        defs.push(("DEC_DOWN_SK", 1));
     }
     knobs.push(kind, p, &mut defs);
     moe_decode_source_with(p.entry, defs)

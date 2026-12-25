@@ -132,17 +132,17 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #ifndef DEC_COMPACT_CHUNK
 #define DEC_COMPACT_CHUNK 8u
 #endif
-#ifndef DEC_WLOAD
-#define DEC_WLOAD 0
+#ifndef DEC_TMA
+#define DEC_TMA 0
 #endif
 #ifndef DEC_REG8
 #define DEC_REG8 0
 #endif
+#ifndef DEC_REG12
+#define DEC_REG12 0
+#endif
 #ifndef DEC_EARLY_PDL
 #define DEC_EARLY_PDL 0
-#endif
-#ifndef DEC_DOWN_SK
-#define DEC_DOWN_SK 0
 #endif
 #ifndef DEC_K3_BLK
 #define DEC_K3_BLK (DEC_WIDE_PAR ? 3 : 4)
@@ -158,7 +158,7 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #define DEC_FC1_GU_BLK 3
 #endif
 #ifndef DEC_FC1_GU_WIDE_BLK
-#define DEC_FC1_GU_WIDE_BLK (DEC_WLOAD > 0 ? 3 : 1)
+#define DEC_FC1_GU_WIDE_BLK (DEC_TMA ? 3 : 1)
 #endif
 #ifndef DEC_PMCGX_BLK
 #define DEC_PMCGX_BLK 2
@@ -168,7 +168,7 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #endif
 #ifndef DEC_GEN_BLK
 #define DEC_GEN_BLK 2
-#define DEC_WIDE_BLK (DEC_WLOAD > 0 ? 3 : 2)
+#define DEC_WIDE_BLK (DEC_TMA ? 3 : 2)
 #else
 #define DEC_WIDE_BLK DEC_GEN_BLK
 #endif
@@ -199,22 +199,22 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #else
 #define DEC_BTAB_W ((DEC_CHUNK) <= 2u ? 1024u : ((DEC_CHUNK) * 512u))
 #endif
-#if DEC_WLOAD == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if DEC_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define DEC_USE_TMA 1
 #else
 #define DEC_USE_TMA 0
-#endif
-#if DEC_WLOAD == 1 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#define DEC_USE_CP 1
-#else
-#define DEC_USE_CP 0
 #endif
 #if DEC_REG8 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DEC_USE_REG8 1
 #else
 #define DEC_USE_REG8 0
 #endif
-#define DEC_WT(K2) ((DEC_USE_REG8 && (K2) == 8u) ? 0u : (256u * (K2)))
+#if DEC_REG12 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define DEC_USE_REG12 1
+#else
+#define DEC_USE_REG12 0
+#endif
+#define DEC_WT(K2) (((DEC_USE_REG8 && (K2) == 8u) || (DEC_USE_REG12 && (K2) == 12u)) ? 0u : (256u * (K2)))
 // Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v3`.
 #define DEC_CAT3(a, b, c) a##b##c
 #define DEC_NAME3(a, b, c) DEC_CAT3(a, b, c)
@@ -249,7 +249,7 @@ union alignas(16) dec_fc1_smem {
     struct {
         u32 btab[DEC_BTAB_W];
         u32 wtiles[2][DEC_FC1_WT_M * WT_WORDS];
-#if DEC_WLOAD == 2
+#if DEC_TMA
         u64 mbar[2];
 #endif
     } k;
@@ -268,7 +268,7 @@ union alignas(16) dec_down_smem {
     struct {
         u32 wtiles[2][DEC_DN_WT_M * WT_WORDS];
         u32 btab[2][DEC_DN_BT_M * 512u];
-#if DEC_WLOAD == 2
+#if DEC_TMA
         u64 mbar[2];
 #endif
 #if !DEC_DOWN_PAR
@@ -280,7 +280,11 @@ union alignas(16) dec_down_smem {
 template <>
 union alignas(16) dec_down_smem<0u> {
     struct {
+#if DEC_USE_REG8 || DEC_USE_REG12
+        u32 btab[4][512];
+#else
         u32 btab[2][512];
+#endif
         float nr1[128];
     } k;
     float out[8][128];
@@ -434,41 +438,8 @@ static __device__ __forceinline__ void dec_tma_refill(
 }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-static __device__ __forceinline__ void dec_cp16(void* smem, const void* gmem) {
-    u32 dst = dec_smem_addr(smem);
-#if __CUDA_ARCH__ >= 900
-    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem) : "memory");
-#else
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(gmem) : "memory");
-#endif
-}
-template <u32 K2, u32 BOOK>
-static __device__ __forceinline__ void dec_cp_tile(
-    const u8* blk, u32 tid, u32 n_v4, u32* smem) {
-    uint4* s4 = reinterpret_cast<uint4*>(smem);
-    if constexpr (K2 == 0u) {
-        for (u32 i = tid; i < n_v4; i += DEC_THREADS) dec_cp16(s4 + i, blk + (i << 4u));
-    } else if constexpr (BOOK == trellis::BOOK_Q7X) {
-        if (tid < 32u * K2) dec_cp16(s4 + tid, blk + (tid << 4u));
-    } else {
-#pragma unroll
-        for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
-            if (trellis::blk_part<K2>(c, tid)) dec_cp16(s4 + 256u * c + tid, blk + 4096u * c + (tid << 4u));
-        }
-    }
-}
-static __device__ __forceinline__ void dec_cp_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-template <u32 N>
-static __device__ __forceinline__ void dec_cp_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
-}
-#endif
-
-#if DEC_USE_REG8
-static __device__ __forceinline__ u64 dec_reg8_pol(bool evict) {
+#if DEC_USE_REG8 || DEC_USE_REG12
+static __device__ __forceinline__ u64 dec_reg_pol(bool evict) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     return dec_tma_pol(evict);
 #else
@@ -476,6 +447,47 @@ static __device__ __forceinline__ u64 dec_reg8_pol(bool evict) {
     return 0ull;
 #endif
 }
+static __device__ __forceinline__ void dec_reg_preload_btab(
+    const u32* bbase, u32 bstride, u32 n_c, u32 n_v4, bool compact, u32 tid, u32* sm_btab) {
+    u32 stride = compact ? 64u : 512u;
+    u32 sh = compact ? 4u : 7u;
+    u32 mask = n_v4 - 1u;
+    u32 total_v4 = n_c * n_v4;
+    for (u32 i = tid; i < total_v4; i += DEC_THREADS) {
+        u32 ck = i >> sh, sub = i & mask;
+        reinterpret_cast<uint4*>(sm_btab + ck * stride)[sub] =
+            reinterpret_cast<const uint4*>(bbase + u64(ck) * bstride)[sub];
+    }
+    prim::block_sync();
+}
+template <u32 WT_WORDS, typename StepFn>
+static __device__ __forceinline__ void dec_down_reg_loop(
+    const u32* bbase, u32 bstride, u32 n_c, u32 n_v4, bool compact, u32 tid,
+    dec_down_smem<WT_WORDS>& sm, StepFn step) {
+#if DEC_EARLY_PDL
+    TESSERA_PDL();
+#endif
+    if (n_c == 0u) return;
+    if ((compact && n_c <= 32u) || (!compact && n_c <= 4u)) {
+        dec_reg_preload_btab(bbase, bstride, n_c, n_v4, compact, tid, sm.k.btab[0]);
+        u32 stride = compact ? 64u : 512u;
+        for (u32 ci = 0u; ci < n_c; ci++) step(ci + 1u < n_c, sm.k.btab[0] + ci * stride);
+        return;
+    }
+    u32 bbuf = 0u;
+    uint4 b4 = (tid < n_v4) ? reinterpret_cast<const uint4*>(bbase)[tid] : make_uint4(0u, 0u, 0u, 0u);
+    for (u32 ci = 0u; ci < n_c; ci++) {
+        if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
+        prim::block_sync();
+        bool more = (ci + 1u < n_c);
+        if (more && tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase + u64(ci + 1u) * bstride)[tid];
+        step(more, sm.k.btab[bbuf]);
+        bbuf ^= 1u;
+    }
+}
+#endif
+
+#if DEC_USE_REG8
 static __device__ __forceinline__ u32 dec_ld_w256(const u8* p, u64 pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     u32 out;
@@ -503,11 +515,8 @@ static __device__ __forceinline__ void dec_reg8_chunk(
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
         u32 cur = raw[u & 3u];
-        if (u < 4u) {
-            raw[u] = dec_ld_w256(wp + (u + 4u) * 1024u, pol);
-        } else if (has_nxt) {
-            raw[u & 3u] = dec_ld_w256(wp_nxt + (u - 4u) * 1024u, pol);
-        }
+        if (u < 4u) raw[u] = dec_ld_w256(wp + (u + 4u) * 1024u, pol);
+        else if (has_nxt) raw[u & 3u] = dec_ld_w256(wp_nxt + (u - 4u) * 1024u, pol);
         u32 fa[4];
         trellis::decode_word<4u, BOOK>(cur, wm, fa);
         uint2 b2 = compact
@@ -519,49 +528,98 @@ static __device__ __forceinline__ void dec_reg8_chunk(
 }
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg8(
-    const u8* base0_c, const u32* bbase, u64 sG, u32 bstride, u32 c_start, u32 n_c, u32 n_v4,
-    bool compact, u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
-    constexpr bool EVICT = DEC_EVICT != 0;
-    const u8* wp = base0_c + ((j << 5u) + lane) * 4u;
-    u64 pol = dec_reg8_pol(EVICT);
+    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u32 n_v4, bool compact,
+    u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
+    const u8* wp = base0 + ((j << 5u) + lane) * 4u;
+    u64 pol = dec_reg_pol(DEC_EVICT != 0);
     u32 raw_w[4];
     if (n_c > 0u) dec_reg8_load4(wp, pol, raw_w);
-#if DEC_EARLY_PDL
-    TESSERA_PDL();
-#endif
-    if (n_c == 0u) return;
-    if (compact && n_c <= 16u) {
-        u32 total_v4 = n_c * 16u;
-        if (tid < total_v4) {
-            u32 ck = tid >> 4u, sub = tid & 15u;
-            reinterpret_cast<uint4*>(sm.k.btab[0] + ck * 64u)[sub] =
-                reinterpret_cast<const uint4*>(bbase + u64(c_start + ck) * bstride)[sub];
-        }
-        prim::block_sync();
-        for (u32 ci = 0u; ci < n_c; ci++) {
-            const u8* wn = wp + sG;
-            dec_reg8_chunk<BOOK>(wp, wn, ci + 1u < n_c, pol, sm.k.btab[0] + ci * 64u, lane, true,
-                                 raw_w, acc0);
-            wp = wn;
-        }
-        return;
-    }
-    u32 bbuf = 0u;
-    uint4 b4 = (tid < n_v4)
-        ? reinterpret_cast<const uint4*>(bbase + u64(c_start) * bstride)[tid]
-        : make_uint4(0u, 0u, 0u, 0u);
-    for (u32 ci = 0u; ci < n_c; ci++) {
-        if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
-        prim::block_sync();
-        bool more = (ci + 1u < n_c);
-        if (more && tid < n_v4) {
-            b4 = reinterpret_cast<const uint4*>(bbase + u64(c_start + ci + 1u) * bstride)[tid];
-        }
+    dec_down_reg_loop(bbase, bstride, n_c, n_v4, compact, tid, sm, [&](bool more, const u32* bt) {
         const u8* wn = wp + sG;
-        dec_reg8_chunk<BOOK>(wp, wn, more, pol, sm.k.btab[bbuf], lane, compact, raw_w, acc0);
+        dec_reg8_chunk<BOOK>(wp, wn, more, pol, bt, lane, compact, raw_w, acc0);
         wp = wn;
-        bbuf ^= 1u;
+    });
+}
+#endif
+
+#if DEC_USE_REG12
+static __device__ __forceinline__ uint2 dec_ld_w256_v2(const u8* p, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint2 out;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                 : "=r"(out.x), "=r"(out.y) : "l"(p), "l"(pol));
+    return out;
+#else
+    (void)pol;
+    return __ldg(reinterpret_cast<const uint2*>(p));
+#endif
+}
+struct dec_reg12_map {
+    u32 sx0, sy0, sc, sh;
+    bool z_hi, swap_ab;
+};
+static __device__ __forceinline__ dec_reg12_map make_reg12_map(u32 lane) {
+    u32 t = lane >> 2u, q = lane & 3u;
+    u32 sx0 = 3u * t + ((q == 0u) ? 0u : ((q == 3u) ? 2u : 1u));
+    u32 sy0 = (q == 0u) ? ((3u * t + 23u) % 24u)
+                        : (3u * t + ((q == 1u) ? 0u : ((q == 2u) ? 1u : 2u)));
+    u32 sc = (q == 0u) ? (3u * t) : ((q == 2u) ? (3u * t + 2u) : 0u);
+    return {sx0, sy0, sc, (q & 1u) ? 6u : 22u, (lane % 3u) == 0u, (q & 2u) != 0u};
+}
+static __device__ __forceinline__ void dec_reg12_load3(
+    const u8* wp, u32 lane, u64 pol, uint2 raw[3]) {
+    if (lane < 24u) {
+        raw[0] = dec_ld_w256_v2(wp + 0u, pol);
+        raw[1] = dec_ld_w256_v2(wp + 1536u, pol);
+        raw[2] = dec_ld_w256_v2(wp + 3072u, pol);
     }
+}
+template <u32 BOOK>
+static __device__ __forceinline__ void dec_reg12_chunk(
+    const u8* wp, const u8* wp_nxt, bool has_nxt, u64 pol, const u32* btab, u32 lane,
+    bool compact, const dec_reg12_map& rm, uint2 raw[3], float acc[1][4]) {
+    const u32* pb = btab + (lane << 1u);
+    bool act = (lane < 4u), load_lane = (lane < 24u);
+#pragma unroll
+    for (u32 u = 0u; u < 8u; u++) {
+        uint2 cur = raw[u % 3u];
+        if (load_lane) {
+            if (u + 3u < 8u) raw[u % 3u] = dec_ld_w256_v2(wp + (u + 3u) * 1536u, pol);
+            else if (has_nxt) raw[u % 3u] = dec_ld_w256_v2(wp_nxt + (u - 5u) * 1536u, pol);
+        }
+        u32 z = rm.z_hi ? cur.y : cur.x;
+        u32 x0 = trellis::shfl_u32(cur.x, rm.sx0);
+        u32 y0 = trellis::shfl_u32(cur.y, rm.sy0);
+        u32 c = trellis::shfl_u32(z, rm.sc);
+        u32 a = rm.swap_ab ? x0 : y0, b = rm.swap_ab ? y0 : x0;
+        u32 hi = trellis::shf_l(b, a, rm.sh), lo = trellis::shf_l(c, b, rm.sh);
+        u32 fa[4];
+        fa[0] = trellis::decode_pair<BOOK>(hi >> 16u, (hi >> 10u) & 0xFFFFu);
+        fa[2] = trellis::decode_pair<BOOK>((hi >> 4u) & 0xFFFFu, trellis::shf_l(lo, hi, 18u) >> 16u);
+        fa[1] = trellis::decode_pair<BOOK>(trellis::shf_l(lo, hi, 24u) >> 16u,
+                                           trellis::shf_l(lo, hi, 30u) >> 16u);
+        fa[3] = trellis::decode_pair<BOOK>((lo >> 12u) & 0xFFFFu, (lo >> 6u) & 0xFFFFu);
+        uint2 b2 = compact
+            ? (act ? *reinterpret_cast<const uint2*>(pb + u * 8u) : make_uint2(0u, 0u))
+            : *reinterpret_cast<const uint2*>(pb + u * 64u);
+        u32 fb[2] = {b2.x, b2.y};
+        trellis::mma_m16n8k16(acc[0], fa, fb);
+    }
+}
+template <u32 BOOK, u32 WT_WORDS>
+static __device__ __forceinline__ void dec_down_reg12(
+    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u32 n_v4, bool compact,
+    u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
+    const u8* wp = base0 + j * 192u + lane * 8u;
+    u64 pol = dec_reg_pol(DEC_EVICT != 0);
+    dec_reg12_map rm = make_reg12_map(lane);
+    uint2 raw_w[3];
+    if (n_c > 0u) dec_reg12_load3(wp, lane, pol, raw_w);
+    dec_down_reg_loop(bbase, bstride, n_c, n_v4, compact, tid, sm, [&](bool more, const u32* bt) {
+        const u8* wn = wp + sG;
+        dec_reg12_chunk<BOOK>(wp, wn, more, pol, bt, lane, compact, rm, raw_w, acc0);
+        wp = wn;
+    });
 }
 #endif
 
@@ -590,76 +648,24 @@ static __device__ __forceinline__ void dec_down_mma(
 #endif
 }
 
-#if DEC_USE_TMA || DEC_USE_CP
 #if DEC_USE_TMA
-#define DEC_MBAR_PTR(sm, idx) (&(sm).k.mbar[(idx)])
-#else
-#define DEC_MBAR_PTR(sm, idx) (static_cast<u64*>(nullptr))
-#endif
-
-template <u32 K2, u32 BOOK>
-static __device__ __forceinline__ void dec_async_load(
-    u32* dst, const u8* src, u32 bytes, u64* bar, u64 pol, u32 tid) {
-#if DEC_USE_TMA
-    if (tid == 0u) dec_tma_issue(dst, src, bytes, bar, pol);
-#else
-    (void)bar; (void)pol;
-    dec_cp_tile<K2, BOOK>(src, tid, bytes >> 4u, dst);
-    dec_cp_commit();
-#endif
-}
-
-static __device__ __forceinline__ void dec_async_wait(u64* bar, u32 phase, bool wait_one) {
-#if DEC_USE_TMA
-    (void)wait_one;
-    dec_mbar_wait(bar, phase);
-#else
-    (void)bar; (void)phase;
-    if (wait_one) dec_cp_wait<1u>(); else dec_cp_wait<0u>();
-    prim::block_sync();
-#endif
-}
-
-template <u32 K2, u32 BOOK>
-static __device__ __forceinline__ void dec_async_refill_down(
-    u32* wt_dst, const u8* wt_src, u32 wt_bytes, u32* bt_dst, const u32* bt_src,
-    u32 bt_bytes, u32 n_v4, bool need_bt, bool bt_tma, u64* bar, u64 pol, u32 tid) {
-#if DEC_USE_TMA
-    (void)n_v4;
-    dec_tma_refill(wt_dst, wt_src, wt_bytes, bt_dst, bt_src, bt_bytes, need_bt, bt_tma, bar, pol, tid);
-#else
-    (void)bt_bytes; (void)bt_tma; (void)bar; (void)pol;
-    prim::block_sync();
-    dec_cp_tile<K2, BOOK>(wt_src, tid, wt_bytes >> 4u, wt_dst);
-    dec_cp_commit();
-    if (need_bt && tid < n_v4) {
-        reinterpret_cast<uint4*>(bt_dst)[tid] = reinterpret_cast<const uint4*>(bt_src)[tid];
-    }
-#endif
-}
-
 template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS>
-static __device__ __forceinline__ void dec_down_async(
-    const u8* base0_c, const u8* base1_c, const u32* bbase, u64 sG, u32 bstride, u32 c_start,
-    u32 n_c, u32 n_v4, bool has1, bool compact, u32 tid, u32 j, u32 lane,
-    const trellis::word_map& wm, dec_down_smem<WT_WORDS>& sm, float acc0[1][4], float acc1[1][4]) {
-    constexpr u32 TB = trellis::tile_bytes_b<K2, BOOK>;
-    constexpr u32 TILE_BYTES = 64u * TB;
+static __device__ __forceinline__ void dec_down_tma(
+    const u8* base0, const u8* base1, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u32 n_v4,
+    bool has1, bool compact, u32 tid, u32 j, u32 lane, const trellis::word_map& wm,
+    dec_down_smem<WT_WORDS>& sm, float acc0[1][4], float acc1[1][4]) {
+    constexpr u32 TILE_BYTES = 64u * trellis::tile_bytes_b<K2, BOOK>;
     constexpr bool EVICT = DEC_EVICT != 0;
-    bool aln = ((reinterpret_cast<u64>(base0_c) | sG) & 15ull) == 0ull &&
-               (!(DUAL && has1) || (reinterpret_cast<u64>(base1_c) & 15ull) == 0ull);
-#if DEC_USE_TMA
+    bool aln = ((reinterpret_cast<u64>(base0) | sG) & 15ull) == 0ull &&
+               (!(DUAL && has1) || (reinterpret_cast<u64>(base1) & 15ull) == 0ull);
     u64 pol = dec_tma_pol(EVICT);
-    if (aln && n_c > 0u && tid == 0u) dec_tma_init2(sm.k.mbar);
-#else
-    u64 pol = 0ull;
-#endif
-    if (aln && n_c > 0u) {
-        dec_async_load<K2, BOOK>(sm.k.wtiles[0], base0_c, TILE_BYTES, DEC_MBAR_PTR(sm, 0), pol, tid);
+    if (aln && n_c > 0u && tid == 0u) {
+        dec_tma_init2(sm.k.mbar);
+        dec_tma_issue(sm.k.wtiles[0], base0, TILE_BYTES, &sm.k.mbar[0], pol);
         if (DUAL && has1) {
-            dec_async_load<K2, BOOK>(sm.k.wtiles[1], base1_c, TILE_BYTES, DEC_MBAR_PTR(sm, 1), pol, tid);
+            dec_tma_issue(sm.k.wtiles[1], base1, TILE_BYTES, &sm.k.mbar[1], pol);
         } else if (n_c > 1u) {
-            dec_async_load<K2, BOOK>(sm.k.wtiles[1], base0_c + sG, TILE_BYTES, DEC_MBAR_PTR(sm, 1), pol, tid);
+            dec_tma_issue(sm.k.wtiles[1], base0 + sG, TILE_BYTES, &sm.k.mbar[1], pol);
         }
     }
 #if DEC_EARLY_PDL
@@ -670,16 +676,16 @@ static __device__ __forceinline__ void dec_down_async(
     if (!aln) {
         for (u32 ci = 0u; ci < n_c; ci++) {
             if (ci > 0u) prim::block_sync();
-            dec_load_unaligned_smem<K2, BOOK>(base0_c + u64(ci) * sG, tid, TILE_BYTES >> 2u, sm.k.wtiles[0]);
+            dec_load_unaligned_smem<K2, BOOK>(base0 + u64(ci) * sG, tid, TILE_BYTES >> 2u, sm.k.wtiles[0]);
             if (tid < n_v4) {
                 reinterpret_cast<uint4*>(sm.k.btab[0])[tid] =
-                    reinterpret_cast<const uint4*>(bbase + u64(c_start + ci) * bstride)[tid];
+                    reinterpret_cast<const uint4*>(bbase + u64(ci) * bstride)[tid];
             }
             prim::block_sync();
             dec_down_mma<K2, BOOK>(sm.k.wtiles[0], sm.k.btab[0], j, lane, !compact, wm, acc0);
             if constexpr (DUAL) {
                 if (has1) {
-                    dec_load_unaligned_smem<K2, BOOK>(base1_c + u64(ci) * sG, tid, TILE_BYTES >> 2u, sm.k.wtiles[1]);
+                    dec_load_unaligned_smem<K2, BOOK>(base1 + u64(ci) * sG, tid, TILE_BYTES >> 2u, sm.k.wtiles[1]);
                     prim::block_sync();
                     dec_down_mma<K2, BOOK>(sm.k.wtiles[1], sm.k.btab[0], j, lane, !compact, wm, acc1);
                 }
@@ -692,44 +698,44 @@ static __device__ __forceinline__ void dec_down_async(
         if (tid < total_v4) {
             u32 ck = tid >> 4u, sub = tid & 15u;
             reinterpret_cast<uint4*>(sm.k.btab[0] + ck * 64u)[sub] =
-                reinterpret_cast<const uint4*>(bbase + u64(c_start + ck) * bstride)[sub];
+                reinterpret_cast<const uint4*>(bbase + u64(ck) * bstride)[sub];
         }
     } else {
         if (tid < n_v4) {
             reinterpret_cast<uint4*>(sm.k.btab[0])[tid] =
-                reinterpret_cast<const uint4*>(bbase + u64(c_start) * bstride)[tid];
+                reinterpret_cast<const uint4*>(bbase)[tid];
         }
         if (n_c > 1u && tid >= 128u && (tid - 128u) < n_v4) {
             u32 sub = tid - 128u;
             reinterpret_cast<uint4*>(sm.k.btab[1])[sub] =
-                reinterpret_cast<const uint4*>(bbase + u64(c_start + 1u) * bstride)[sub];
+                reinterpret_cast<const uint4*>(bbase + u64(bstride))[sub];
         }
     }
     u32 bt_bytes = compact ? 256u : 2048u;
     bool btab_tma_ok = !preload_bt && ((reinterpret_cast<u64>(bbase) & 15ull) == 0ull);
-#if DEC_USE_TMA
     prim::block_sync();
-#endif
     u32 ph0 = 0u, ph1 = 0u, bbuf = 0u;
     if constexpr (DUAL) {
         if (has1) {
             for (u32 ci = 0u; ci < n_c; ci++) {
                 bool more = (ci + 1u < n_c);
                 const u32* xb = preload_bt ? (sm.k.btab[0] + ci * 64u) : sm.k.btab[bbuf];
-                dec_async_wait(DEC_MBAR_PTR(sm, 0), ph0, true);
+                dec_mbar_wait(&sm.k.mbar[0], ph0);
                 dec_down_mma<K2, BOOK>(sm.k.wtiles[0], xb, j, lane, !compact, wm, acc0);
                 if (more) {
                     prim::block_sync();
-                    dec_async_load<K2, BOOK>(sm.k.wtiles[0], base0_c + u64(ci + 1u) * sG,
-                                             TILE_BYTES, DEC_MBAR_PTR(sm, 0), pol, tid);
+                    if (tid == 0u) {
+                        dec_tma_issue(sm.k.wtiles[0], base0 + u64(ci + 1u) * sG, TILE_BYTES,
+                                      &sm.k.mbar[0], pol);
+                    }
                 }
-                dec_async_wait(DEC_MBAR_PTR(sm, 1), ph0, more);
+                dec_mbar_wait(&sm.k.mbar[1], ph0);
                 dec_down_mma<K2, BOOK>(sm.k.wtiles[1], xb, j, lane, !compact, wm, acc1);
                 if (more) {
-                    dec_async_refill_down<K2, BOOK>(
-                        sm.k.wtiles[1], base1_c + u64(ci + 1u) * sG, TILE_BYTES, sm.k.btab[bbuf],
-                        bbase + u64(c_start + ci + 2u) * bstride, bt_bytes, n_v4,
-                        !preload_bt && (ci + 2u < n_c), btab_tma_ok, DEC_MBAR_PTR(sm, 1), pol, tid);
+                    dec_tma_refill(
+                        sm.k.wtiles[1], base1 + u64(ci + 1u) * sG, TILE_BYTES, sm.k.btab[bbuf],
+                        bbase + u64(ci + 2u) * bstride, bt_bytes, !preload_bt && (ci + 2u < n_c),
+                        btab_tma_ok, &sm.k.mbar[1], pol, tid);
                 }
                 ph0 ^= 1u; bbuf ^= 1u;
             }
@@ -738,20 +744,20 @@ static __device__ __forceinline__ void dec_down_async(
     }
     for (u32 ci = 0u; ci < n_c; ci++) {
         u32 ph = (bbuf == 0u) ? ph0 : ph1;
-        dec_async_wait(DEC_MBAR_PTR(sm, bbuf), ph, ci + 1u < n_c);
+        dec_mbar_wait(&sm.k.mbar[bbuf], ph);
         if (bbuf == 0u) ph0 ^= 1u; else ph1 ^= 1u;
         const u32* xb = preload_bt ? (sm.k.btab[0] + ci * 64u) : sm.k.btab[bbuf];
         dec_down_mma<K2, BOOK>(sm.k.wtiles[bbuf], xb, j, lane, !compact, wm, acc0);
         if (ci + 2u < n_c) {
-            dec_async_refill_down<K2, BOOK>(
-                sm.k.wtiles[bbuf], base0_c + u64(ci + 2u) * sG, TILE_BYTES, sm.k.btab[bbuf],
-                bbase + u64(c_start + ci + 2u) * bstride, bt_bytes, n_v4,
-                !preload_bt, btab_tma_ok, DEC_MBAR_PTR(sm, bbuf), pol, tid);
+            dec_tma_refill(
+                sm.k.wtiles[bbuf], base0 + u64(ci + 2u) * sG, TILE_BYTES, sm.k.btab[bbuf],
+                bbase + u64(ci + 2u) * bstride, bt_bytes, !preload_bt, btab_tma_ok,
+                &sm.k.mbar[bbuf], pol, tid);
         }
         bbuf ^= 1u;
     }
 }
-#endif  // DEC_USE_TMA || DEC_USE_CP
+#endif  // DEC_USE_TMA
 
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 static __device__ __forceinline__ bool dec_maybe_zero(

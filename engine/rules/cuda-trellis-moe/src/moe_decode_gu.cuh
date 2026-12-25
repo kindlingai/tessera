@@ -302,19 +302,19 @@ static __device__ __forceinline__ u32 dec_gu_kstep_par(
 }
 #endif
 
-#if !DEC_GU_PAR && (DEC_USE_TMA || DEC_USE_CP)
+#if !DEC_GU_PAR && DEC_USE_TMA
 template <u32 K2, u32 BOOK, u32 WT_WORDS>
-static __device__ __forceinline__ void dec_gu_async_pass(
+static __device__ __forceinline__ void dec_gu_tma_pass(
     u32 idx, u32 ek, const u8*& w_ptr, u32 w_stride, u32 w_bytes, const u32* xb, u32 nb,
-    bool more, bool wait_one, u32 ph, u64 pol, u32 tid, u32 j, u32 lane, bool c_one,
+    bool more, u32 ph, u64 pol, u32 tid, u32 j, u32 lane, bool c_one,
     const trellis::word_map& wm, dec_fc1_smem<WT_WORDS>& sm, float acc[1][4]) {
-    dec_async_wait(DEC_MBAR_PTR(sm, idx), ph, wait_one);
+    dec_mbar_wait(&sm.k.mbar[idx], ph);
     if (c_one) dec_gu_mma<K2, BOOK, true>(ek, sm.k.wtiles[idx], xb, nb, j, lane, wm, acc);
     else dec_gu_mma<K2, BOOK, false>(ek, sm.k.wtiles[idx], xb, nb, j, lane, wm, acc);
     if (more) {
         prim::block_sync();
         w_ptr += w_stride;
-        dec_async_load<K2, BOOK>(sm.k.wtiles[idx], w_ptr, w_bytes, DEC_MBAR_PTR(sm, idx), pol, tid);
+        if (tid == 0u) dec_tma_issue(sm.k.wtiles[idx], w_ptr, w_bytes, &sm.k.mbar[idx], pol);
     }
 }
 #endif
@@ -326,7 +326,6 @@ static __device__ __forceinline__ void dec_gu_body(
     u32 repeat, u32 flags, u32 c, u32 slot, u32 raw, u32 nr, u32 my_rid,
     dec_fc1_smem<WT_WORDS>& sm) {
     constexpr bool EVICT = DEC_EVICT != 0;
-    constexpr u32 REGS = (K2 == 0u) ? trellis::blk_regs_b<8u, BOOK> : trellis::blk_regs_b<K2, BOOK>;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
     bool c_one = (flags & DEC_COMPACT_ONE) != 0u && nr == 1u;
     u32 blk_per = hidden >> 7u;
@@ -343,34 +342,30 @@ static __device__ __forceinline__ void dec_gu_body(
     trellis::word_map wmu = (K2 != 0u || uek == gek) ? wmg : dec_gu_map<K2, BOOK>(uek, lane);
     u32 step_k = c_one ? 8u : 2u;
     float acc_g[1][4] = {}, acc_u[1][4] = {};
-#if !DEC_GU_PAR && (DEC_USE_TMA || DEC_USE_CP)
+#if !DEC_GU_PAR && DEC_USE_TMA
     u32 g_bytes = 64u * g_tb, u_bytes = 64u * u_tb;
     if (aln) {
-#if DEC_USE_TMA
         u64 pol = dec_tma_pol(EVICT);
-        if (tid == 0u) dec_tma_init2(sm.k.mbar);
-#else
-        u64 pol = 0ull;
-#endif
-        dec_async_load<K2, BOOK>(sm.k.wtiles[0], gb, g_bytes, DEC_MBAR_PTR(sm, 0), pol, tid);
-        dec_async_load<K2, BOOK>(sm.k.wtiles[1], ub, u_bytes, DEC_MBAR_PTR(sm, 1), pol, tid);
+        if (tid == 0u) {
+            dec_tma_init2(sm.k.mbar);
+            dec_tma_issue(sm.k.wtiles[0], gb, g_bytes, &sm.k.mbar[0], pol);
+            dec_tma_issue(sm.k.wtiles[1], ub, u_bytes, &sm.k.mbar[1], pol);
+        }
         u32 ph = 0u;
         for (u32 c0 = 0u; c0 < blk_per; c0 += step_k) {
             u32 nb = min(step_k, blk_per - c0);
             dec_gu_stage_x(x, signs_in, gate_su, up_su, hidden, repeat, flags, slot, raw, nr,
                            my_rid, c0, nb, c_one, j, lane, sm.k.btab);
-#if DEC_USE_TMA
             prim::block_sync();
-#endif
             u32 xstep = c_one ? 64u : 512u;
             for (u32 g = 0u; g < nb; g++) {
                 bool more = (c0 + g + 1u < blk_per);
                 const u32* xbg = sm.k.btab + g * xstep + (c_one ? 0u : (lane << 1u));
                 const u32* xbu = sm.k.btab + 1024u + g * xstep + (c_one ? 0u : (lane << 1u));
-                dec_gu_async_pass<K2, BOOK>(0u, gek, gb, gsG, g_bytes, xbg, nb, more, true, ph,
-                                            pol, tid, j, lane, c_one, wmg, sm, acc_g);
-                dec_gu_async_pass<K2, BOOK>(1u, uek, ub, usG, u_bytes, xbu, nb, more, more, ph,
-                                            pol, tid, j, lane, c_one, wmu, sm, acc_u);
+                dec_gu_tma_pass<K2, BOOK>(0u, gek, gb, gsG, g_bytes, xbg, nb, more, ph,
+                                          pol, tid, j, lane, c_one, wmg, sm, acc_g);
+                dec_gu_tma_pass<K2, BOOK>(1u, uek, ub, usG, u_bytes, xbu, nb, more, ph,
+                                          pol, tid, j, lane, c_one, wmu, sm, acc_u);
                 ph ^= 1u;
             }
         }
@@ -400,6 +395,7 @@ static __device__ __forceinline__ void dec_gu_body(
         }
     }
 #else
+    constexpr u32 REGS = (K2 == 0u) ? trellis::blk_regs_b<8u, BOOK> : trellis::blk_regs_b<K2, BOOK>;
     u32 nw[REGS];
 #if DEC_GU_PAR && DEC_WIDE_PAR
     u32 nw1[REGS];
