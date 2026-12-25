@@ -96,6 +96,9 @@ tessera_lower::knob_table! {
     a8_max_aspect = 4, knob 0..=64;
     a8_ahead = 1, knob 0..=1;
     ahead_max_splits = 8, knob 1..=16;
+    discard_max_splits = 0, knob 0..=16;
+    discard_max_splits = 4, chip "sm_120";
+    discard_max_splits = 16, chip "sm_121";
 }
 
 /// Each int8 group form and its group size.
@@ -179,7 +182,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     pdl,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead, self.early))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.prefetch, self.mv_stream, self.a8, self.ahead, self.early, self.discard))),
     row_plan = int8g_row_plan(self),
     slice_rows = int8g_slice_rows(self, rows),
 )]
@@ -208,6 +211,8 @@ struct Int8G {
     ahead: bool,
     /// Whether weights load before the previous kernel ends.
     early: bool,
+    /// Whether the last split drops the read parts from L2.
+    discard: bool,
     units: usize,
     form: &'static dyn Stored,
 }
@@ -308,6 +313,9 @@ fn kernel_source(k: &Int8G) -> Source {
     }
     if k.early {
         defs.push(("I8G_EARLY", 1));
+    }
+    if k.discard {
+        defs.push(("I8G_DISCARD", 1));
     }
     if k.prefetch > 0 && (k.ahead || k.sm_cs > 0) {
         defs.push(("I8G_PREFETCH", k.prefetch));
@@ -815,6 +823,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             a8,
             ahead,
             early: tree.weighed(site.w_t),
+            discard: mode != Mode::Mv && ks > 1 && ks <= tune.discard_max_splits(),
             units: tree.units,
             form: site.form,
         };

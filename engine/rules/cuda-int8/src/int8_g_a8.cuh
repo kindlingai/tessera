@@ -11,6 +11,10 @@
 #define I8G_EARLY 0
 #endif
 
+#ifndef I8G_DISCARD
+#define I8G_DISCARD 0
+#endif
+
 // Weights load first, then x waits for the previous kernel.
 #if I8G_EARLY
 #define I8G_EARLY_WAIT() ((void)0)
@@ -80,6 +84,7 @@ TESSERA_FN bool i8g_gather(float (&v)[P][4], const bool (&ok)[P], float* part, u
             load(s + G, q);
         }
     }
+#if I8G_DISCARD
     // Nobody reads the parts again: no write-back to DRAM.
     __syncwarp();
 #pragma unroll 1
@@ -89,6 +94,7 @@ TESSERA_FN bool i8g_gather(float (&v)[P][4], const bool (&ok)[P], float* part, u
             if (ok[p]) asm volatile("discard.global.L2 [%0], 128;" :: "l"(at + (s * P + p) * span) : "memory");
         }
     }
+#endif
 #pragma unroll
     for (u32 i = 0u; i < 4u * P; i++) v[i >> 2u][i & 3u] = sum[i >> 2u][i & 3u];
     return true;

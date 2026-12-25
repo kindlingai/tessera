@@ -228,35 +228,40 @@ fn int8_a8_parity() {
     }
 }
 
-/// Tile, splits, and width per shape on both Blackwell chips.
+/// Tile, splits, width, and discard per shape on Blackwell chips.
 fn check_picks(plat: &Platform) {
     let mut pins = Pins::default().pin("w", named("q8_0").unwrap());
     pins.act_dtypes.dense = ActDtype::Int8;
     let pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
-    let cases: &[(bool, [usize; 3], &str, [usize; 3])] = &[
-        (true, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128]),
-        (true, [12, 2048, 2048], "sm16_sk", [32 * 4, 1, 256]),
-        (true, [12, 8192, 2048], "sm16", [128, 1, 256]),
-        (true, [64, 2048, 4096], "sm64_sk", [32 * 3, 1, 256]),
-        (true, [64, 512, 2048], "sm64_sk", [8 * 8, 1, 256]),
-        (true, [192, 256, 8192], "sm64_sk", [4 * 8, 3, 256]),
-        (true, [512, 256, 8192], "ahead_sk", [2 * 6, 4, 256]),
-        (true, [128, 2048, 2048], "ahead_sk", [16 * 3, 1, 256]),
-        (true, [100, 3072, 2048], "ahead_sk", [24 * 2, 1, 256]),
-        (true, [512, 2048, 2048], "ahead", [16, 4, 256]),
-        (false, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128]),
-        (false, [12, 2048, 2048], "sm16_sk", [32 * 8, 1, 256]),
-        (false, [12, 248320, 2048], "sm16", [3880, 1, 256]),
-        (false, [64, 2048, 4096], "sm64_sk", [32 * 4, 1, 256]),
-        (false, [128, 640, 2048], "sm64_sk", [20 * 4, 2, 128]),
-        (false, [256, 2048, 2048], "sm64", [32, 4, 256]),
-        (false, [256, 3072, 2048], "ahead_sk", [24 * 3, 2, 256]),
-        (false, [1024, 2048, 2048], "ahead", [16, 8, 256]),
-        (false, [72, 8192, 2048], "ahead_sk", [64 * 2, 1, 256]),
-        (false, [2048, 256, 8192], "ahead_sk", [2 * 5, 16, 256]),
-        (false, [4096, 256, 8192], "ahead_sk", [2 * 2, 32, 256]),
-    ];
-    for &(spark, [m, n, k], tile, [across, down, threads]) in cases {
+    for (spark, [m, n, k], tile, [across, down, threads], drops) in [
+        (true, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128], true),
+        (true, [12, 2048, 2048], "sm16_sk", [32 * 4, 1, 256], true),
+        (true, [12, 8192, 2048], "sm16", [128, 1, 256], false),
+        (true, [64, 2048, 4096], "sm64_sk", [32 * 3, 1, 256], true),
+        (true, [64, 512, 2048], "sm64_sk", [8 * 8, 1, 256], true),
+        (true, [192, 256, 8192], "sm64_sk", [4 * 8, 3, 256], true),
+        (true, [512, 256, 8192], "ahead_sk", [2 * 6, 4, 256], true),
+        (true, [128, 2048, 2048], "ahead_sk", [16 * 3, 1, 256], true),
+        (true, [100, 3072, 2048], "ahead_sk", [24 * 2, 1, 256], true),
+        (true, [512, 2048, 2048], "ahead", [16, 4, 256], false),
+        (false, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128], false),
+        (false, [12, 2048, 2048], "sm16_sk", [32 * 8, 1, 256], false),
+        (false, [12, 248320, 2048], "sm16", [3880, 1, 256], false),
+        (false, [64, 2048, 4096], "sm64_sk", [32 * 4, 1, 256], true),
+        (false, [128, 640, 2048], "sm64_sk", [20 * 4, 2, 128], true),
+        (false, [256, 2048, 2048], "sm64", [32, 4, 256], false),
+        (false, [256, 3072, 2048], "ahead_sk", [24 * 3, 2, 256], true),
+        (false, [1024, 2048, 2048], "ahead", [16, 8, 256], false),
+        (false, [72, 8192, 2048], "ahead_sk", [64 * 2, 1, 256], true),
+        (
+            false,
+            [2048, 256, 8192],
+            "ahead_sk",
+            [2 * 5, 16, 256],
+            false,
+        ),
+        (false, [4096, 256, 8192], "ahead_sk", [2 * 2, 32, 256], true),
+    ] {
         let mut p = plat.clone();
         if !spark {
             (p.arch, p.units) = ("sm_120".into(), 188);
@@ -268,10 +273,12 @@ fn check_picks(plat: &Platform) {
         let p = lower(&graph(k, n, true), 0, &[(Rows, m as u64)], &dev).unwrap();
         let find = |s: &&Step| s.kernel.name() == "cuda_int8_g";
         let kernel = &p.steps.iter().find(find).unwrap().kernel;
-        let Source::Fixed { entry, .. } = kernel.source() else {
+        let Source::Fixed { entry, text, .. } = kernel.source() else {
             panic!("expected fixed source");
         };
         let at = format!("spark={spark} {m}x{n}x{k}");
+        let src = text.0[Backend::Cuda as usize];
+        assert_eq!(src.contains("#define I8G_DISCARD 1"), drops, "{at}");
         assert_eq!(entry, format!("tessera_i8g_{tile}"), "{at}");
         let grid = Shape::grid((across, down), threads);
         assert_eq!(kernel.shape(), Some(grid), "{at}");
