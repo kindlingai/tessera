@@ -3,10 +3,13 @@
 
 #if defined(TESSERA_CUDA)
 
+#define DGM_THREADS 256u
+#define DGM_MIN_BLOCKS 4u
+
 namespace dgm {
 using namespace tessera;
 
-constexpr u32 THREADS = 256u;
+constexpr u32 THREADS = DGM_THREADS;
 constexpr u32 WARPS = THREADS / 32u;
 
 TESSERA_FN float ld_elem(const void* p, u64 idx, u32 bf16) {
@@ -209,7 +212,8 @@ using tessera::u32;
     float scale, float eps, u32 rows, u32 hc, u32 hidden, u32 flags
 
 #define DGM_DEF(NAME, FAST, NORM, SAVE)                                                \
-    extern "C" __global__ __launch_bounds__(256, 4) void NAME(DGM_ARGS) {              \
+    extern "C" __global__ __launch_bounds__(DGM_THREADS, DGM_MIN_BLOCKS) void NAME(    \
+        DGM_ARGS) {                                                                    \
         dgm::run<FAST, NORM, SAVE>(k, q, v, gain, out, gv, scale, eps, rows, hc,       \
                                    hidden, flags);                                     \
     }
