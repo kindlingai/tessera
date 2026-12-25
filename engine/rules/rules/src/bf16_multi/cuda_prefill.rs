@@ -317,6 +317,7 @@ fn propose_cuda_multi_pf(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let bn128_ok = total_n >= tune.bn128_min_n()
         && rows >= 128
+        && (total_n.is_multiple_of(128) || (total_n & 127) > 64)
         && total_n.div_ceil(128) * rows.div_ceil(64) >= tune.bn128_min_ctas();
     let tile = if total_n <= tune.bm32_max_n() {
         0

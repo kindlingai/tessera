@@ -34,6 +34,8 @@ tessera_device::device_module!(rocm_text = Rocm("bf16_multi.kernel", SRC, ACT_LO
 tessera_lower::knob_table! {
     kernel "cuda_bf16_multi" as MultiTune;
     warps = 8, knob 1..=16;
+    warps = 4, chip "sm_120";
+    warps = 4, chip "sm_121";
     narrow_warps = 4, knob 1..=16;
     narrow_warps = 8, chip "sm_120";
     narrow_warps = 8, chip "sm_121";
@@ -43,10 +45,11 @@ tessera_lower::knob_table! {
     narrow_max_n = u32::MAX as usize, chip "sm_121";
     swiglu_narrow_max_n = 0, knob 0..=(u32::MAX as u64);
     swiglu_narrow_max_n = 1024, chip "sm_70";
+    swiglu_narrow_max_n = 8192, chip "sm_120";
     swiglu_narrow_max_n = u32::MAX as usize, chip "sm_121";
     narrow_min_k = 1024, knob 256..=131072;
     narrow_min_trips = 1, knob 1..=16;
-    narrow_min_trips = 2, chip "sm_121";
+    narrow_min_trips = 3, chip "sm_121";
     narrow_x_kib = 0, knob 0..=256;
     narrow_x_kib = 32, chip "sm_121";
     min_blocks = 2, knob 1..=16;
@@ -55,13 +58,13 @@ tessera_lower::knob_table! {
     f32_unroll_max_rows = 4, knob 1..=8;
 }
 
-fn narrow_warps(t: &MultiTune<'_>, rows: usize, k: usize, x_bf16: bool, swiglu: bool) -> usize {
+fn narrow_warps(t: &MultiTune<'_>, rows: usize, k: usize, x_bf16: bool) -> usize {
     let max_k = (k / 256).max(1);
     let mut w = t.narrow_warps().min(max_k);
-    if !swiglu && t.narrow_min_trips() > 1 {
+    if t.narrow_min_trips() > 1 {
         let by_k = (k / (t.narrow_min_trips() * 256)).max(1);
         let p2 = 1usize << by_k.ilog2();
-        w = w.min(p2.max(4).min(max_k));
+        w = w.min(p2.max(2).min(max_k));
     }
     let x_kib = t.narrow_x_kib();
     if x_kib > 0 {
@@ -415,7 +418,7 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         let tune = MultiTune::at(&tree.knobs, target);
         let narrow = gn <= tune.swiglu_narrow_max_n() && gk >= tune.narrow_min_k();
         let w = if narrow {
-            narrow_warps(&tune, rows, gk, x_bf16, true)
+            narrow_warps(&tune, rows, gk, x_bf16)
         } else {
             tune.warps().min(if gn <= 1024 { 2 } else { 4 })
         };
@@ -505,7 +508,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         let narrow = total_n <= t.narrow_max_n() && k >= t.narrow_min_k();
         let x_bf16 = group[0].x_bf16;
         let w = if narrow {
-            narrow_warps(&t, rows, k, x_bf16, false)
+            narrow_warps(&t, rows, k, x_bf16)
         } else {
             t.warps()
         };

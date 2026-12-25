@@ -39,6 +39,9 @@ tessera_lower::knob_table! {
     bf128_min_n = 128, chip "sm_121";
     bf128x128_min_n = 256, knob 128..=4096;
     bf128x128_min_n = 384, chip "sm_121";
+    bf128x128_min_ctas = 48, knob 1..=8192;
+    bf128x128_min_ctas = 376, chip "sm_120";
+    bf128x128_min_ctas = 96, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -46,6 +49,8 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     bf64_narrow_splits = 8, knob 1..=32;
     bf64_narrow_splits = 16, chip "sm_121";
+    bf64_sk_target = 96, knob 1..=2048;
+    bf64_sk_target = 256, chip "sm_120";
     min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;
     reduce_min_blocks, knob 1..=16, unset;
@@ -117,6 +122,18 @@ pub(super) fn bf16_ks(m: usize, n: usize, k: usize, target: usize) -> usize {
     let base = n.div_ceil(16) * m.div_ceil(16);
     SplitK::new(192, 48, [6, 16], target)
         .halved(aligned)
+        .ks(chunks, base)
+}
+
+/// Split-K count for 64x64 BF16 tiles.
+pub(super) fn bf64_ks(m: usize, n: usize, chunks: usize, cap: usize, target: usize) -> usize {
+    if target == 96 {
+        return crate::epi::r64_ks(m, n, chunks, cap);
+    }
+    let base = n.div_ceil(64) * m.div_ceil(64);
+    let hi = if base <= 2 { cap } else { 8 };
+    SplitK::new(96, 32, [4, hi], target)
+        .halved(true)
         .ks(chunks, base)
 }
 
