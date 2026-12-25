@@ -9,11 +9,11 @@ use tessera_lower::{Source, Tree};
 const MOE_DECODE: &str = include_str!("moe_decode.cu");
 pub(super) const fn dec_smem(wt: usize) -> [usize; 3] {
     let fc1 = if wt == 0 {
-        1028 * 4
+        2048 * 4
     } else {
-        (1024 + 2 * wt) * 4
+        (2048 + 2 * wt) * 4
     };
-    let down = (2 * wt + 2 * 512) * 4;
+    let down = (2 * wt + 2 * 512) * 4 + 512;
     [fc1, down, down]
 }
 pub(super) const fn dec_smem_for(wt: usize, chunk: usize, wload: usize) -> [usize; 3] {
@@ -24,7 +24,7 @@ pub(super) const fn dec_smem_for(wt: usize, chunk: usize, wload: usize) -> [usiz
     } else {
         (btab + 2 * wt) * 4 + mbar
     };
-    let down = (2 * wt + 2 * 512) * 4 + mbar;
+    let down = (2 * wt + 2 * 512) * 4 + mbar + 512;
     [fc1, down, down]
 }
 pub(crate) const DEC_BM: usize = 8;
@@ -102,6 +102,7 @@ tessera_lower::knob_table! {
     fc1_par = 0, knob 0..=1;
     wide_par = 0, knob 0..=1;
     wload = 0, knob 0..=2;
+    reg8 = 0, knob 0..=1;
     early_pdl = 0, knob 0..=1;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
@@ -124,9 +125,8 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
-    sk8_max_ctas = 64, chip "sm_120";
-    down_sk4_max_ctas = 160, chip "sm_120";
     wload = 2, chip "sm_120";
+    reg8 = 1, chip "sm_120";
     early_pdl = 1, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
@@ -170,6 +170,7 @@ pub(crate) struct DecKnobs {
     pub(crate) fc1_par: bool,
     pub(crate) wide_par: bool,
     pub(crate) wload: usize,
+    pub(crate) reg8: bool,
     pub(crate) early_pdl: bool,
     pub(crate) fused_gu_all: bool,
 }
@@ -191,17 +192,22 @@ impl DecKnobs {
             fc1_par: tune.fc1_par() != 0,
             wide_par: tune.wide_par() != 0,
             wload: tune.wload(),
+            reg8: tune.reg8() != 0,
             early_pdl: tune.early_pdl() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
     }
     /// Effective chunk count for `fc1` btab sizing.
     pub(crate) fn eff_chunk(self) -> usize {
-        self.chunks[0].unwrap_or(2)
+        self.chunks[0].unwrap_or(4)
+    }
+    /// Whether `p` uses the `K2 == 8` register-direct path as `kind`.
+    pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
+        self.reg8 && matches!(kind, 1 | 2) && p.k2 == Some(8) && p.book != 6
     }
     /// Effective async weight loader (`0` ldg, `1` cp.async, `2` TMA).
     pub(crate) fn eff_wload(self, kind: usize, p: Pick) -> usize {
-        if self.wload == 0 {
+        if self.wload == 0 || self.eff_reg8(kind, p) {
             return 0;
         }
         let q7x = p.book == 6;
@@ -256,6 +262,9 @@ impl DecKnobs {
         }
         if self.fast_math && matches!(kind, 1 | 4) {
             defs.push(("DEC_FAST_MATH", 1));
+        }
+        if self.eff_reg8(kind, p) {
+            defs.push(("DEC_REG8", 1));
         }
         let wl = self.eff_wload(kind, p);
         if wl > 0 {

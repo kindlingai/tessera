@@ -45,7 +45,11 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     if k.knobs.fc1_par && k.knobs.q7x_smem && p.book == 6 && k.gk2 <= 4 {
         p.smem = dec_smem_for(2 * 128 * k.gk2 as usize, k.knobs.eff_chunk(), 0)[0];
     } else {
-        let wt = pick_wt_words(p, &codes, k.knobs.q7x_smem);
+        let wt = if k.knobs.eff_reg8(1, p) {
+            0
+        } else {
+            pick_wt_words(p, &codes, k.knobs.q7x_smem)
+        };
         p.smem = dec_smem_for(wt, k.knobs.eff_chunk(), k.knobs.eff_wload(1, p))[0];
     }
     p
@@ -61,7 +65,7 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     load = fc1_load,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
-        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.knobs.wload, self.knobs.eff_chunk(), self.gate_form.name(), self.up_form.name()),
+        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.knobs.wload, self.knobs.reg8, self.knobs.eff_chunk(), self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
@@ -258,8 +262,12 @@ fn down_pick(k: &DecDown) -> Pick {
         let wt = mult * 128 * k.dk2 as usize;
         p.smem = (2 * wt + 2 * mult * 512) * 4;
     } else {
-        let wt = pick_wt_words(p, &codes, k.knobs.q7x_smem);
-        p.smem = dec_smem_for(wt, 2, k.knobs.eff_wload(kind, p))[slot];
+        let wt = if k.knobs.eff_reg8(kind, p) {
+            0
+        } else {
+            pick_wt_words(p, &codes, k.knobs.q7x_smem)
+        };
+        p.smem = dec_smem_for(wt, 4, k.knobs.eff_wload(kind, p))[slot];
     }
     p
 }
@@ -278,7 +286,7 @@ fn down_pick(k: &DecDown) -> Pick {
     work = self.max_slots * self.out_dim * self.ffn,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.k_top, self.max_slots, self.split_k],
-        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.knobs.wide_par, self.knobs.wload, self.knobs.early_pdl, self.down_form.name()),
+        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.knobs.wide_par, self.knobs.wload, self.knobs.reg8, self.knobs.early_pdl, self.down_form.name()),
     )),
     unproven,
     pdl,
