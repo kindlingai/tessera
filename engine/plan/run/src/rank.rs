@@ -478,6 +478,9 @@ impl<T: Transport> Rank<T> {
     /// A runner for the transport's rank of `plan`.
     pub fn open(plan: Plan, settings: &Settings, transport: T) -> Result<Self, Error> {
         check_rank(&plan, &transport)?;
+        if settings.device.is_none() {
+            crate::select(transport.rank() as usize);
+        }
         crate::configure(settings);
         let mut plan = plan;
         let mut runner = None;
