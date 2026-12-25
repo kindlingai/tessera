@@ -280,27 +280,23 @@ TESSERA_FN void mv_swiglu_fused_run(const mma::x_t* __restrict__ x, const u8* __
 #pragma unroll
         for (u32 blk = 0u; blk < 4u; blk++)
             mv_quant_x<NT>(x_row, m, (ch_blk + (warp << 2u) + blk) << 5u, g, xfb[blk], xsb[blk], xuam[blk], xinf[blk]);
+        auto run_half = [&](u32 buf, float acc[NT][4]) {
+            const u32 *s0 = sm.sw[buf][g], *s1 = sm.sw[buf][g + 8u];
+#pragma unroll
+            for (u32 blk = 0u; blk < 4u; blk++) {
+                u32 fa[4], sa;
+                mv_sg_fa(s0, s1, warp, blk, t, fa, sa);
+                mv_mma_issue<NT>(fa, sa, xfb[blk], xsb[blk], xuam[blk], xinf[blk], x, m, k,
+                                 (ch_blk + (warp << 2u) + blk) << 5u, g, t, acc);
+            }
+        };
         st_w(0u, cur);
         load_one(true, p, cur);
         prim::block_sync();
-        const u32 *sg0 = sm.sw[0][g], *sg1 = sm.sw[0][g + 8u];
-#pragma unroll
-        for (u32 blk = 0u; blk < 4u; blk++) {
-            u32 fa[4], sa;
-            mv_sg_fa(sg0, sg1, warp, blk, t, fa, sa);
-            mv_mma_issue<NT>(fa, sa, xfb[blk], xsb[blk], xuam[blk], xinf[blk], x, m, k,
-                             (ch_blk + (warp << 2u) + blk) << 5u, g, t, acc_g);
-        }
+        run_half(0u, acc_g);
         st_w(1u, cur);
         prim::block_sync();
-        const u32 *su0 = sm.sw[1][g], *su1 = sm.sw[1][g + 8u];
-#pragma unroll
-        for (u32 blk = 0u; blk < 4u; blk++) {
-            u32 fa[4], sa;
-            mv_sg_fa(su0, su1, warp, blk, t, fa, sa);
-            mv_mma_issue<NT>(fa, sa, xfb[blk], xsb[blk], xuam[blk], xinf[blk], x, m, k,
-                             (ch_blk + (warp << 2u) + blk) << 5u, g, t, acc_u);
-        }
+        run_half(1u, acc_u);
     }
 #else
     uint4 cur_g[5], cur_u[5];
