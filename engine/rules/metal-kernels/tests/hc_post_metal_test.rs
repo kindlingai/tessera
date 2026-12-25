@@ -1,6 +1,7 @@
 //! Parity and edge-case tests for Metal HyperConn post kernels.
 
 use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_metal_kernels as _;
 
 use tessera_graph::DimName::{Hidden, Rows};
@@ -11,14 +12,23 @@ use tessera_lower::{Device, Knobs, Pins, Settings, Shape, Source, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, max_abs_diff};
-use tessera_trace::{Model, Port, Vector, Weights};
+use tessera_trace::{Linear, Model, Port, Vector, Weights};
 
 const HC: DimName = DimName::named("Hc");
+const INJ: DimName = DimName::named("Inj");
 
 #[derive(Weights)]
 struct GainW {
     #[shape(HC * Hidden)]
     gain: Vector,
+}
+
+#[derive(Weights)]
+struct InjW {
+    #[shape(HC * Hidden)]
+    gain: Vector,
+    #[shape(HC * Hidden, INJ)]
+    inj_w: Linear,
 }
 
 fn metal_settings() -> Option<Settings> {
@@ -27,17 +37,29 @@ fn metal_settings() -> Option<Settings> {
         .find(|s| Device::guess(s).platform.backend == "metal")
 }
 
-fn post_graph(max_rows: u64, hc: u64, hidden: u64, gated: bool, with_norm: bool) -> Graph {
+fn build_graph(
+    max_rows: u64,
+    hc: u64,
+    hidden: u64,
+    gated: bool,
+    with_norm: bool,
+    inj_cfg: Option<(u64, [f32; 2], bool)>,
+) -> Graph {
     let port = |ty| Port {
         role: Role::Logits,
         ty,
     };
-    let m = Model::new(vec![
+    let mut dims = vec![
         Dim::bounded(Rows, max_rows),
         Dim::fixed(HC, hc),
         Dim::fixed(Hidden, hidden),
-    ]);
-    let gw = with_norm.then(|| tessera_trace::declare::<GainW>(&m));
+    ];
+    if let Some((n_inj, _, _)) = inj_cfg {
+        dims.push(Dim::fixed(INJ, n_inj));
+    }
+    let m = Model::new(dims);
+    let gw = (with_norm && inj_cfg.is_none()).then(|| tessera_trace::declare::<GainW>(&m));
+    let iw = inj_cfg.map(|_| tessera_trace::declare::<InjW>(&m));
     let h_ty = TensorType::new([Rows, HC, Hidden], DType::F32);
     let y_ty = TensorType::new([Rows, Hidden], DType::F32);
     let i_ty = TensorType::new([Rows, HC], DType::F32);
@@ -69,13 +91,44 @@ fn post_graph(max_rows: u64, hc: u64, hidden: u64, gated: bool, with_norm: bool)
         .reshape(vec![Rows.into(), HC.into(), 1u64.into()])
         .expand(2, Hidden);
     let post = hyper.add(&y_ex.mul(&i_ex));
-    if let Some(gw) = gw {
-        let r = post.rms(1e-6).reshape(vec![Rows.into(), HC * Hidden]);
-        let hn = r.add(&r.mul_vector(&gw.gain));
-        m.finish([(Role::Logits, &hn), (Role::Logits, &post)])
-    } else {
-        m.finish([(Role::Logits, &post)])
+    if !with_norm && inj_cfg.is_none() {
+        return m.finish([(Role::Logits, &post)]);
     }
+    let r = post.rms(1e-6).reshape(vec![Rows.into(), HC * Hidden]);
+    let gain = iw
+        .as_ref()
+        .map_or_else(|| &gw.as_ref().unwrap().gain, |w| &w.gain);
+    let hn = r.add(&r.mul_vector(gain));
+    let Some((iw, (_, scales, leak_hn))) = iw.zip(inj_cfg) else {
+        return m.finish([(Role::Logits, &hn), (Role::Logits, &post)]);
+    };
+    let leak = leak_hn.then(|| hn.scale(0.5));
+    let mut out = hn.matmul(&iw.inj_w);
+    if scales[0] != 1.0 {
+        out = out.scale(scales[0]);
+    }
+    out = out.act(Act::Sigmoid);
+    if scales[1] != 1.0 {
+        out = out.scale(scales[1]);
+    }
+    if let Some(ref lk) = leak {
+        m.finish([
+            (Role::Logits, &out),
+            (Role::Logits, &hn),
+            (Role::Logits, &post),
+            (Role::Logits, lk),
+        ])
+    } else {
+        m.finish([
+            (Role::Logits, &out),
+            (Role::Logits, &hn),
+            (Role::Logits, &post),
+        ])
+    }
+}
+
+fn post_graph(max_rows: u64, hc: u64, hidden: u64, gated: bool, with_norm: bool) -> Graph {
+    build_graph(max_rows, hc, hidden, gated, with_norm, None)
 }
 
 fn rand_f32(shape: Vec<usize>, rng: &mut Noise) -> Tensor {
@@ -146,6 +199,27 @@ fn cpu_ref(dims: [usize; 3], ins: &[Tensor], gain: &[f32], eps: f32) -> (Vec<f32
     (hn, post)
 }
 
+fn eval_parity(
+    settings: &Settings,
+    g: &Graph,
+    plan: tessera_lower::Plan,
+    ws: &[Tensor],
+    ins: &[Tensor],
+    tag: &str,
+) {
+    let want = run(g, ws, 0, ins).unwrap();
+    let mut runner = open(plan, settings).unwrap();
+    for (i, w) in ws.iter().enumerate() {
+        runner.load(i as u32, w.view()).unwrap();
+    }
+    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+    let got = runner.run(&views).unwrap();
+    for (idx, (gt, wt)) in got.iter().zip(&want).enumerate() {
+        let off = max_abs_diff(gt.floats().unwrap(), wt.floats().unwrap());
+        assert!(off < 5e-4, "out[{idx}] {tag}: {off:e}");
+    }
+}
+
 fn check_case(
     settings: &Settings,
     rng: &mut Noise,
@@ -201,17 +275,14 @@ fn check_case(
     } else {
         vec![]
     };
-    let want = run(&g, &weights, 0, &ins).unwrap();
-    let mut runner = open(plan, settings).unwrap();
-    if let Some(w) = weights.first() {
-        runner.load(0, w.view()).unwrap();
-    }
-    let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    let got = runner.run(&views).unwrap();
-    for (idx, (gt, wt)) in got.iter().zip(&want).enumerate() {
-        let off = max_abs_diff(gt.floats().unwrap(), wt.floats().unwrap());
-        assert!(off < 5e-4, "out[{idx}] {dims:?} {flags:?}: {off:e}");
-    }
+    eval_parity(
+        settings,
+        &g,
+        plan,
+        &weights,
+        &ins,
+        &format!("{dims:?} {flags:?}"),
+    );
 }
 
 fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool) {
@@ -295,36 +366,22 @@ fn hc_post_parity() {
     ] {
         check_case(&settings, &mut rng, dims, flags, None, Some(want_threads));
     }
-    let mut k1 = Knobs::default();
-    k1.set("metal_hc_post_norm:warps", 1).unwrap();
-    check_case(
-        &settings,
-        &mut rng,
-        [2, 4, 512],
-        [true, true, true],
-        Some(&k1),
-        Some(32),
-    );
-    let mut k2 = Knobs::default();
-    k2.set("metal_hc_post_norm:warps", 8).unwrap();
-    check_case(
-        &settings,
-        &mut rng,
-        [4, 4, 4096],
-        [true, true, true],
-        Some(&k2),
-        Some(256),
-    );
-    let mut k3 = Knobs::default();
-    k3.set("metal_hc_post_norm:wide_max_rows", 0).unwrap();
-    check_case(
-        &settings,
-        &mut rng,
-        [1, 4, 4096],
-        [true, true, true],
-        Some(&k3),
-        Some(256),
-    );
+    for &(key, val, dims, wt) in &[
+        ("metal_hc_post_norm:warps", 1u64, [2, 4, 512], 32usize),
+        ("metal_hc_post_norm:warps", 8, [4, 4, 4096], 256),
+        ("metal_hc_post_norm:wide_max_rows", 0, [1, 4, 4096], 256),
+    ] {
+        let mut k = Knobs::default();
+        k.set(key, val).unwrap();
+        check_case(
+            &settings,
+            &mut rng,
+            dims,
+            [true, true, true],
+            Some(&k),
+            Some(wt),
+        );
+    }
 }
 
 #[test]
@@ -350,8 +407,9 @@ fn hc_post_large() {
         let (ref_hn, ref_post) = cpu_ref([rows, hc, hidden], &ins, w.floats().unwrap(), 1e-6);
         assert!(max_abs_diff(big[0].floats().unwrap(), &ref_hn) < 1e-5);
         assert!(max_abs_diff(big[1].floats().unwrap(), &ref_post) < 1e-6);
-        let slice_ins = |n: usize| -> Vec<Tensor> {
-            ins.iter()
+        for n in [1usize, 64] {
+            let sliced: Vec<Tensor> = ins
+                .iter()
                 .map(|t| {
                     let mut sh = t.shape.clone();
                     sh[0] = n;
@@ -360,34 +418,21 @@ fn hc_post_large() {
                         t.floats().unwrap()[..sh.iter().product::<usize>()].to_vec(),
                     )
                 })
-                .collect()
-        };
-        let mut r_one = open(lower(&g, 0, &[(Rows, 1)], &dev).unwrap(), &settings).unwrap();
-        r_one.load(0, w.view()).unwrap();
-        let ins1 = slice_ins(1);
-        let v1: Vec<_> = ins1.iter().map(Tensor::view).collect();
-        let one = r_one.run(&v1).unwrap();
-        assert_eq!(
-            one[0].floats().unwrap(),
-            &big[0].floats().unwrap()[..hc * hidden]
-        );
-        assert_eq!(
-            one[1].floats().unwrap(),
-            &big[1].floats().unwrap()[..hc * hidden]
-        );
-        let mut r_mid = open(lower(&g, 0, &[(Rows, 64)], &dev).unwrap(), &settings).unwrap();
-        r_mid.load(0, w.view()).unwrap();
-        let ins64 = slice_ins(64);
-        let v64: Vec<_> = ins64.iter().map(Tensor::view).collect();
-        let mid = r_mid.run(&v64).unwrap();
-        assert_eq!(
-            mid[0].floats().unwrap(),
-            &big[0].floats().unwrap()[..64 * hc * hidden]
-        );
-        assert_eq!(
-            mid[1].floats().unwrap(),
-            &big[1].floats().unwrap()[..64 * hc * hidden]
-        );
+                .collect();
+            let mut r_sub =
+                open(lower(&g, 0, &[(Rows, n as u64)], &dev).unwrap(), &settings).unwrap();
+            r_sub.load(0, w.view()).unwrap();
+            let vs: Vec<_> = sliced.iter().map(Tensor::view).collect();
+            let sub = r_sub.run(&vs).unwrap();
+            assert_eq!(
+                sub[0].floats().unwrap(),
+                &big[0].floats().unwrap()[..n * hc * hidden]
+            );
+            assert_eq!(
+                sub[1].floats().unwrap(),
+                &big[1].floats().unwrap()[..n * hc * hidden]
+            );
+        }
     }
 }
 
@@ -410,4 +455,86 @@ fn hc_post_edges() {
     ] {
         check_edge_case(&settings, rows, hidden, gated);
     }
+}
+
+#[test]
+fn hc_post_inj_parity() {
+    let Some(settings) = metal_settings() else {
+        return;
+    };
+    let mut rng = Noise(0x9157_cafe);
+    for &(rows, hidden, n_inj, gated, bf16, scales, want) in &[
+        (
+            33usize,
+            2048usize,
+            4usize,
+            false,
+            true,
+            [0.25, 2.0],
+            "mhcp_inj_plain",
+        ),
+        (64, 2048, 4, true, true, [0.25, 2.0], "mhcp_inj_gated"),
+        (40, 2048, 7, true, false, [1.0, 1.0], "mhcp_inj_gated"),
+        (40, 4096, 4, true, true, [0.25, 2.0], "mhcp_inj_v4_gated"),
+        (40, 4096, 6, false, true, [0.25, 2.0], "mhcp_inj_v4_plain"),
+        (40, 131, 7, true, true, [0.25, 2.0], "mhcp_inj_sc_gated"),
+    ] {
+        let g = build_graph(
+            256,
+            4,
+            hidden as u64,
+            gated,
+            true,
+            Some((n_inj as u64, scales, false)),
+        );
+        let form = if bf16 { BF16_FORM } else { F32_FORM };
+        let dev = Device::guess(&settings).pinned(Pins::all(form));
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+        assert_eq!(plan.steps.len(), 1, "{rows}x{hidden}x{n_inj}");
+        let Source::Fixed { entry, .. } = plan.steps[0].kernel.source() else {
+            panic!("fixed");
+        };
+        assert_eq!(entry, want, "{rows}x{hidden}x{n_inj}");
+        let ins = make_inputs(rows, 4, hidden, gated, &mut rng);
+        let ws: Vec<_> = [vec![4 * hidden], vec![n_inj, 4 * hidden]]
+            .into_iter()
+            .map(|sh| {
+                let t = rand_f32(sh, &mut rng);
+                Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap()))
+            })
+            .collect();
+        eval_parity(
+            &settings,
+            &g,
+            plan,
+            &ws,
+            &ins,
+            &format!("{rows}x{hidden}x{n_inj}"),
+        );
+    }
+    let dev = Device::guess(&settings).pinned(Pins::all(BF16_FORM));
+    let g_base = build_graph(256, 4, 2048, true, true, Some((4, [0.25, 2.0], false)));
+    assert!(
+        lower(&g_base, 0, &[(Rows, 32)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .all(|s| s.rule != "metal_hc_post_norm_inject")
+    );
+    let mut k = Knobs::default();
+    k.set("metal_hc_post_norm:inject_min_rows", 16).unwrap();
+    let mut dev_k = dev.clone();
+    dev_k.set_knobs(&k);
+    assert_eq!(
+        lower(&g_base, 0, &[(Rows, 16)], &dev_k).unwrap().steps[0].rule,
+        "metal_hc_post_norm_inject"
+    );
+    let g_leak = build_graph(256, 4, 2048, true, true, Some((4, [0.25, 2.0], true)));
+    assert!(
+        lower(&g_leak, 0, &[(Rows, 64)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .all(|s| s.rule != "metal_hc_post_norm_inject")
+    );
 }
