@@ -258,9 +258,9 @@ static __device__ __forceinline__ void load_w_p01(
     load_w_p0<K2>(wg_p + STEP, lane, wpol, r0b, r1b);
 }
 
-template <u32 G, u32 NT_EFF, bool SC_HOIST>
+template <u32 G, u32 NT_EFF, bool SC_HOIST, u32 BSTRIDE = TILE, u32 SSTRIDE = TILE>
 static __device__ __forceinline__ void mma_group_p(
-    u32 p, u32 ti0, const u32 fa[4], const u32* btab, u32 lane, u32 t,
+    u32 p, u32 ti0, const u32 fa[4], const u32* btab, const float* sc_base, u32 lane, u32 t,
     int id[G][4], float acc[][4]) {
     const u32* bp = btab + p * 64u + (lane << 1u);
     if constexpr (SC_HOIST) {
@@ -269,14 +269,14 @@ static __device__ __forceinline__ void mma_group_p(
 #pragma unroll
             for (u32 dt = 0u; dt < G; dt++) {
                 u32 ti = ti0 + dt;
-                if (ti < NT_EFF) sc[dt] = reinterpret_cast<const float2*>(btab + ti * TILE + 256u)[t];
+                if (ti < NT_EFF) sc[dt] = reinterpret_cast<const float2*>(sc_base + ti * SSTRIDE)[t];
             }
         }
 #pragma unroll
         for (u32 dt = 0u; dt < G; dt++) {
             u32 ti = ti0 + dt;
             if (ti >= NT_EFF) break;
-            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * TILE);
+            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * BSTRIDE);
             u32 fb[2] = {b2.x, b2.y};
             if (p == 0u) mma_s8_z(id[dt], fa, fb);
             else trellis::mma_s8_k32(id[dt], fa, fb);
@@ -297,12 +297,12 @@ static __device__ __forceinline__ void mma_group_p(
         for (u32 dt = 0u; dt < G; dt++) {
             u32 ti = ti0 + dt;
             if (ti >= NT_EFF) break;
-            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * TILE);
+            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * BSTRIDE);
             u32 fb[2] = {b2.x, b2.y};
             if (p == 0u) mma_s8_z(id[dt], fa, fb);
             else trellis::mma_s8_k32(id[dt], fa, fb);
             if (p == 3u) {
-                float2 s = reinterpret_cast<const float2*>(btab + ti * TILE + 256u)[t];
+                float2 s = reinterpret_cast<const float2*>(sc_base + ti * SSTRIDE)[t];
                 acc[ti][0] = fmaf(float(id[dt][0]), s.x, acc[ti][0]);
                 acc[ti][1] = fmaf(float(id[dt][1]), s.y, acc[ti][1]);
                 acc[ti][2] = fmaf(float(id[dt][2]), s.x, acc[ti][2]);
@@ -312,9 +312,9 @@ static __device__ __forceinline__ void mma_group_p(
     }
 }
 
-template <u32 K2, u32 BOOK, u32 NT_EFF, u32 G, bool SC_HOIST, bool EARLY_LD = false>
+template <u32 K2, u32 BOOK, u32 NT_EFF, u32 G, bool SC_HOIST, bool EARLY_LD = false, u32 BSTRIDE = TILE, u32 SSTRIDE = TILE>
 static __device__ __forceinline__ void blk_mma_core(
-    const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, u32 lane,
+    const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, const float* sc_base, u32 lane,
     const trellis::word_map& wm, w_reg<K2> raw0[4], w_reg<K2> raw1[4], float acc[][4]) {
     constexpr u32 HALF = 128u * K2, STEP = 256u * K2;
     bool w_ok = w_lane_ok<K2>(lane);
@@ -333,7 +333,7 @@ static __device__ __forceinline__ void blk_mma_core(
             decode_word<K2, BOOK>(raw0[p], lane, wm, fa[0], fa[1]);
             decode_word<K2, BOOK>(raw1[p], lane, wm, fa[2], fa[3]);
             load_nxt_p(p);
-            mma_group_p<NT_EFF, NT_EFF, SC_HOIST>(p, 0u, fa, btab, lane, t, id, acc);
+            mma_group_p<NT_EFF, NT_EFF, SC_HOIST, BSTRIDE, SSTRIDE>(p, 0u, fa, btab, sc_base, lane, t, id, acc);
         }
     } else {
         u32 fa_all[4][4];
@@ -344,7 +344,7 @@ static __device__ __forceinline__ void blk_mma_core(
                 decode_word<K2, BOOK>(raw0[p], lane, wm, fa_all[p][0], fa_all[p][1]);
                 decode_word<K2, BOOK>(raw1[p], lane, wm, fa_all[p][2], fa_all[p][3]);
                 if constexpr (EARLY_LD) load_nxt_p(p);
-                mma_group_p<G, NT_EFF, SC_HOIST>(p, 0u, fa_all[p], btab, lane, t, id, acc);
+                mma_group_p<G, NT_EFF, SC_HOIST, BSTRIDE, SSTRIDE>(p, 0u, fa_all[p], btab, sc_base, lane, t, id, acc);
             }
         }
 #pragma unroll
@@ -352,7 +352,7 @@ static __device__ __forceinline__ void blk_mma_core(
             int id[G][4];
 #pragma unroll
             for (u32 p = 0u; p < 4u; p++) {
-                mma_group_p<G, NT_EFF, SC_HOIST>(p, ti0, fa_all[p], btab, lane, t, id, acc);
+                mma_group_p<G, NT_EFF, SC_HOIST, BSTRIDE, SSTRIDE>(p, ti0, fa_all[p], btab, sc_base, lane, t, id, acc);
             }
         }
         if constexpr (!EARLY_LD) {
@@ -362,9 +362,10 @@ static __device__ __forceinline__ void blk_mma_core(
     }
 }
 
+template <u32 SSTRIDE = TILE>
 static __device__ __forceinline__ void scale_accum(
-    float acc[4], const int id[4], const u32* btab, u32 ti, u32 t) {
-    float2 s = reinterpret_cast<const float2*>(btab + ti * TILE + 256u)[t];
+    float acc[4], const int id[4], const float* sc_base, u32 ti, u32 t) {
+    float2 s = reinterpret_cast<const float2*>(sc_base + ti * SSTRIDE)[t];
     acc[0] = fmaf(float(id[0]), s.x, acc[0]);
     acc[1] = fmaf(float(id[1]), s.y, acc[1]);
     acc[2] = fmaf(float(id[2]), s.x, acc[2]);
@@ -372,9 +373,9 @@ static __device__ __forceinline__ void scale_accum(
 }
 
 // Runs two K32 MMA steps with register weight prefetch.
-template <u32 K2, u32 BOOK, u32 NT>
+template <u32 K2, u32 BOOK, u32 NT, u32 BSTRIDE = TILE, u32 SSTRIDE = TILE>
 static __device__ __forceinline__ void mma_pair_step(
-    u32 p0, const u8* np, bool do_ld, bool keep_l2, const u32* btab, u32 lane,
+    u32 p0, const u8* np, bool do_ld, bool keep_l2, const u32* btab, const float* sc_base, u32 lane,
     u32 active_ti, const trellis::word_map& wm, w_reg<K2>& r0a, w_reg<K2>& r1a,
     w_reg<K2>& r0b, w_reg<K2>& r1b, float acc[NT][4]) {
     u32 fa0[4], fa1[4];
@@ -388,7 +389,7 @@ static __device__ __forceinline__ void mma_pair_step(
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         if (ti > 0u && ti >= active_ti) break;
-        const u32* bti = bbase + ti * TILE + loff;
+        const u32* bti = bbase + ti * BSTRIDE + loff;
         uint2 b0 = *reinterpret_cast<const uint2*>(bti);
         u32 fb0[2] = {b0.x, b0.y};
         int id[4];
@@ -396,23 +397,23 @@ static __device__ __forceinline__ void mma_pair_step(
         uint2 b1 = *reinterpret_cast<const uint2*>(bti + 64u);
         u32 fb1[2] = {b1.x, b1.y};
         trellis::mma_s8_k32(id, fa1, fb1);
-        scale_accum(acc[ti], id, btab, ti, t);
+        scale_accum<SSTRIDE>(acc[ti], id, sc_base, ti, t);
     }
 }
 
 // Pipelined 4-step MMA with full-block register prefetch (K2 >= 8).
-template <u32 K2, u32 BOOK, u32 NT, bool PAIR, class NxtFn>
+template <u32 K2, u32 BOOK, u32 NT, bool PAIR, u32 BSTRIDE = TILE, u32 SSTRIDE = TILE, class NxtFn>
 static __device__ __forceinline__ void run_mma_blk4_fn(
-    NxtFn wg_nxt, bool has_nxt, bool keep_l2, const u32* btab, u32 lane,
+    NxtFn wg_nxt, bool has_nxt, bool keep_l2, const u32* btab, const float* sc_base, u32 lane,
     u32 active_ti, const trellis::word_map& wm, w_reg<K2> raw0[4], w_reg<K2> raw1[4],
     float acc[NT][4]) {
     constexpr u32 STEP = 256u * K2;
     const u8* np = has_nxt ? wg_nxt() : nullptr;
     if constexpr (PAIR) {
-        mma_pair_step<K2, BOOK, NT>(
-            0u, np, has_nxt, keep_l2, btab, lane, active_ti, wm, raw0[0], raw1[0], raw0[1], raw1[1], acc);
-        mma_pair_step<K2, BOOK, NT>(
-            2u, np + 2u * STEP, has_nxt, keep_l2, btab, lane, active_ti, wm, raw0[2], raw1[2], raw0[3], raw1[3], acc);
+        mma_pair_step<K2, BOOK, NT, BSTRIDE, SSTRIDE>(
+            0u, np, has_nxt, keep_l2, btab, sc_base, lane, active_ti, wm, raw0[0], raw1[0], raw0[1], raw1[1], acc);
+        mma_pair_step<K2, BOOK, NT, BSTRIDE, SSTRIDE>(
+            2u, np + 2u * STEP, has_nxt, keep_l2, btab, sc_base, lane, active_ti, wm, raw0[2], raw1[2], raw0[3], raw1[3], acc);
     } else {
         u32 fa[4][4];
 #pragma unroll
@@ -425,7 +426,7 @@ static __device__ __forceinline__ void run_mma_blk4_fn(
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             if (ti > 0u && ti >= active_ti) break;
-            const u32* bp = btab + ti * TILE + loff;
+            const u32* bp = btab + ti * BSTRIDE + loff;
             int id[4];
 #pragma unroll
             for (u32 p = 0u; p < 4u; p++) {
@@ -434,9 +435,19 @@ static __device__ __forceinline__ void run_mma_blk4_fn(
                 if (p == 0u) mma_s8_z(id, fa[p], fb);
                 else trellis::mma_s8_k32(id, fa[p], fb);
             }
-            scale_accum(acc[ti], id, btab, ti, t);
+            scale_accum<SSTRIDE>(acc[ti], id, sc_base, ti, t);
         }
     }
+}
+
+template <u32 K2, u32 BOOK, u32 NT, bool PAIR, class NxtFn>
+static __device__ __forceinline__ void run_mma_blk4_fn(
+    NxtFn wg_nxt, bool has_nxt, bool keep_l2, const u32* btab, u32 lane,
+    u32 active_ti, const trellis::word_map& wm, w_reg<K2> raw0[4], w_reg<K2> raw1[4],
+    float acc[NT][4]) {
+    run_mma_blk4_fn<K2, BOOK, NT, PAIR, TILE, TILE>(
+        wg_nxt, has_nxt, keep_l2, btab, reinterpret_cast<const float*>(btab + 256u),
+        lane, active_ti, wm, raw0, raw1, acc);
 }
 
 // Pipelined 2-step MMA with double-buffered weight pairs (K2 > 8).
@@ -446,18 +457,19 @@ static __device__ __forceinline__ void run_mma_pipe2_fn(
     u32 active_ti, const trellis::word_map& wm, w_reg<K2>& r0a, w_reg<K2>& r1a,
     w_reg<K2>& r0b, w_reg<K2>& r1b, float acc[NT][4]) {
     constexpr u32 STEP = 256u * K2;
+    const float* sc_base = reinterpret_cast<const float*>(btab + 256u);
 #pragma unroll 1
     for (u32 p0 = 0u; p0 < 4u; p0 += 2u) {
         const u8* np = (p0 == 0u) ? (wg_cur + 2u * STEP) : (has_nxt ? wg_nxt() : nullptr);
         mma_pair_step<K2, BOOK, NT>(
-            p0, np, p0 == 0u || has_nxt, keep_l2, btab, lane, active_ti, wm, r0a, r1a, r0b, r1b, acc);
+            p0, np, p0 == 0u || has_nxt, keep_l2, btab, sc_base, lane, active_ti, wm, r0a, r1a, r0b, r1b, acc);
     }
 }
 
 // Low-register MMA for fused-prep and K2 <= 8 entries.
-template <u32 K2, u32 BOOK, u32 NT_EFF, u32 ACC_STEP = 1u>
+template <u32 K2, u32 BOOK, u32 NT_EFF, u32 ACC_STEP = 1u, u32 BSTRIDE = TILE, u32 SSTRIDE = TILE>
 static __device__ __forceinline__ void blk_mma_lowreg(
-    const u8* wg_cur, const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab,
+    const u8* wg_cur, const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, const float* sc_base,
     u32 lane, const trellis::word_map& wm, w_reg<K2>& r0, w_reg<K2>& r1, float acc[][4]) {
     static_assert(ACC_STEP == 1u || ACC_STEP == 2u, "blk_mma_lowreg only supports ACC_STEP == 1 or 2");
     constexpr u32 HALF = 128u * K2, STEP = 256u * K2;
@@ -487,13 +499,13 @@ static __device__ __forceinline__ void blk_mma_lowreg(
             const u32* bp1 = btab + (p0 + 1u) * 64u + (lane << 1u);
 #pragma unroll
             for (u32 ti = 0u; ti < NT_EFF; ti++) {
-                uint2 b0 = *reinterpret_cast<const uint2*>(bp0 + ti * TILE);
-                uint2 b1 = *reinterpret_cast<const uint2*>(bp1 + ti * TILE);
+                uint2 b0 = *reinterpret_cast<const uint2*>(bp0 + ti * BSTRIDE);
+                uint2 b1 = *reinterpret_cast<const uint2*>(bp1 + ti * BSTRIDE);
                 u32 fb0[2] = {b0.x, b0.y}, fb1[2] = {b1.x, b1.y};
                 int id[4];
                 mma_s8_z(id, fa0, fb0);
                 trellis::mma_s8_k32(id, fa1, fb1);
-                scale_accum(acc[ti], id, btab, ti, t);
+                scale_accum<SSTRIDE>(acc[ti], id, sc_base, ti, t);
             }
         }
         return;
@@ -505,62 +517,77 @@ static __device__ __forceinline__ void blk_mma_lowreg(
         const u32* bp = btab + p * 64u + (lane << 1u);
 #pragma unroll
         for (u32 ti = 0u; ti < NT_EFF; ti++) {
-            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * TILE);
+            uint2 b2 = *reinterpret_cast<const uint2*>(bp + ti * BSTRIDE);
             u32 fb[2] = {b2.x, b2.y};
             int id[4];
             mma_s8_z(id, fa, fb);
-            scale_accum(acc[ti], id, btab, ti, t);
+            scale_accum<SSTRIDE>(acc[ti], id, sc_base, ti, t);
         }
     }
+}
+
+#define PF_DISPATCH_NT(NT_VAL, SPEC4_VAL, ACT_TI, CALL) \
+    do { \
+        if constexpr ((NT_VAL) == 16u) { \
+            if ((ACT_TI) <= 4u) { CALL(4u); } \
+            else if ((ACT_TI) <= 8u) { CALL(8u); } \
+            else if ((ACT_TI) <= 12u) { CALL(12u); } \
+            else { CALL(16u); } \
+        } else if constexpr ((NT_VAL) == 8u) { \
+            if constexpr (SPEC4_VAL) { \
+                if ((ACT_TI) <= 2u) { CALL(2u); } \
+                else if ((ACT_TI) <= 4u) { CALL(4u); } \
+                else if ((ACT_TI) <= 6u) { CALL(6u); } \
+                else { CALL(8u); } \
+            } else { \
+                if ((ACT_TI) <= 4u) { CALL(4u); } \
+                else { CALL(8u); } \
+            } \
+        } else if constexpr ((NT_VAL) == 4u) { \
+            if ((ACT_TI) <= 2u) { CALL(2u); } \
+            else { CALL(4u); } \
+        } else { \
+            if ((ACT_TI) <= 1u) { CALL(1u); } \
+            else { CALL(2u); } \
+        } \
+    } while (0)
+
+template <u32 K2, u32 BOOK, u32 NT, u32 G, bool SC_HOIST, bool SPEC4, bool EARLY_LD = false, u32 BSTRIDE = TILE, u32 SSTRIDE = TILE>
+static __device__ __forceinline__ void run_mma_direct(
+    const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, const float* sc_base, u32 lane, u32 active_ti,
+    const trellis::word_map& wm, w_reg<K2> raw0[4], w_reg<K2> raw1[4], float acc[NT][4]) {
+#define PF_CALL_DIRECT(N) blk_mma_core<K2, BOOK, N, G, SC_HOIST, EARLY_LD, BSTRIDE, SSTRIDE>(wg_nxt, has_nxt, wpol, btab, sc_base, lane, wm, raw0, raw1, acc)
+    PF_DISPATCH_NT(NT, SPEC4, active_ti, PF_CALL_DIRECT);
+#undef PF_CALL_DIRECT
 }
 
 template <u32 K2, u32 BOOK, u32 NT, u32 G, bool SC_HOIST, bool SPEC4, bool EARLY_LD = false>
 static __device__ __forceinline__ void run_mma_direct(
     const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, u32 lane, u32 active_ti,
     const trellis::word_map& wm, w_reg<K2> raw0[4], w_reg<K2> raw1[4], float acc[NT][4]) {
-    if constexpr (NT == 16u) {
-        if (active_ti <= 4u) blk_mma_core<K2, BOOK, 4u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-        else if (active_ti <= 8u) blk_mma_core<K2, BOOK, 8u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-        else if (active_ti <= 12u) blk_mma_core<K2, BOOK, 12u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-        else blk_mma_core<K2, BOOK, 16u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-    } else if constexpr (NT == 8u) {
-        if constexpr (SPEC4) {
-            if (active_ti <= 2u) blk_mma_core<K2, BOOK, 2u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-            else if (active_ti <= 4u) blk_mma_core<K2, BOOK, 4u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-            else if (active_ti <= 6u) blk_mma_core<K2, BOOK, 6u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-            else blk_mma_core<K2, BOOK, 8u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-        } else {
-            if (active_ti <= 4u) blk_mma_core<K2, BOOK, 4u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-            else blk_mma_core<K2, BOOK, 8u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-        }
-    } else if constexpr (NT == 4u) {
-        if (active_ti <= 2u) blk_mma_core<K2, BOOK, 2u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-        else blk_mma_core<K2, BOOK, 4u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-    } else {
-        if (active_ti <= 1u) blk_mma_core<K2, BOOK, 1u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-        else blk_mma_core<K2, BOOK, 2u, G, SC_HOIST, EARLY_LD>(wg_nxt, has_nxt, wpol, btab, lane, wm, raw0, raw1, acc);
-    }
+    run_mma_direct<K2, BOOK, NT, G, SC_HOIST, SPEC4, EARLY_LD, TILE, TILE>(
+        wg_nxt, has_nxt, wpol, btab, reinterpret_cast<const float*>(btab + 256u),
+        lane, active_ti, wm, raw0, raw1, acc);
 }
+
+template <u32 K2, u32 BOOK, u32 NT, u32 ACC_STEP = 1u, u32 BSTRIDE = TILE, u32 SSTRIDE = TILE>
+static __device__ __forceinline__ void run_mma_lowreg(
+    const u8* wg_cur, const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, const float* sc_base, u32 lane,
+    u32 active_ti, const trellis::word_map& wm, w_reg<K2>& r0, w_reg<K2>& r1, float acc[NT][4]) {
+#define PF_CALL_LOWREG(N) blk_mma_lowreg<K2, BOOK, N, ACC_STEP, BSTRIDE, SSTRIDE>(wg_cur, wg_nxt, has_nxt, wpol, btab, sc_base, lane, wm, r0, r1, acc)
+    PF_DISPATCH_NT(NT, false, active_ti, PF_CALL_LOWREG);
+#undef PF_CALL_LOWREG
+}
+
+#undef PF_DISPATCH_NT
 
 template <u32 K2, u32 BOOK, u32 NT, u32 ACC_STEP = 1u>
 static __device__ __forceinline__ void run_mma_lowreg(
     const u8* wg_cur, const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, u32 lane,
     u32 active_ti, const trellis::word_map& wm, w_reg<K2>& r0, w_reg<K2>& r1, float acc[NT][4]) {
-    if constexpr (NT == 16u) {
-        if (active_ti <= 4u) blk_mma_lowreg<K2, BOOK, 4u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-        else if (active_ti <= 8u) blk_mma_lowreg<K2, BOOK, 8u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-        else if (active_ti <= 12u) blk_mma_lowreg<K2, BOOK, 12u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-        else blk_mma_lowreg<K2, BOOK, 16u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-    } else if constexpr (NT == 8u) {
-        if (active_ti <= 4u) blk_mma_lowreg<K2, BOOK, 4u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-        else blk_mma_lowreg<K2, BOOK, 8u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-    } else if constexpr (NT == 4u) {
-        if (active_ti <= 2u) blk_mma_lowreg<K2, BOOK, 2u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-        else blk_mma_lowreg<K2, BOOK, 4u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-    } else {
-        if (active_ti <= 1u) blk_mma_lowreg<K2, BOOK, 1u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-        else blk_mma_lowreg<K2, BOOK, 2u, ACC_STEP>(wg_cur, wg_nxt, has_nxt, wpol, btab, lane, wm, r0, r1, acc);
-    }
+    run_mma_lowreg<K2, BOOK, NT, ACC_STEP, TILE, TILE>(
+        wg_cur, wg_nxt, has_nxt, wpol, btab, reinterpret_cast<const float*>(btab + 256u),
+        lane, active_ti, wm, r0, r1, acc);
 }
 
 template <u32 K2, u32 BOOK, u32 NT, bool DUAL, class Prep>

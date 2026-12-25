@@ -4,6 +4,7 @@
 #include "moe_prefill_order.cuh"
 #include "moe_prefill_s8.cuh"
 #include "moe_prefill_common.cuh"
+#include "moe_prefill_s8_tok.cuh"
 #include "moe_prefill_wg2.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -46,6 +47,8 @@ using namespace tessera;
 #define PF_FC1_PFX pf_fc1f2_
 #elif defined(PF_FUSE_PREP)
 #define PF_FC1_PFX pf_fc1f1_
+#elif defined(PF_TOK_PREP)
+#define PF_FC1_PFX pf_fc1t_
 #else
 #define PF_FC1_PFX pf_fc1_
 #endif
@@ -79,7 +82,7 @@ using namespace tessera;
 #endif
 #endif
 
-#if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1
+#if (!defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1) && !defined(PF_TOK_PREP)
 // Rotates routed MoE inputs into interleaved gate/up slots.
 extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_prep2)(
     const void* x, const u32* meta, const void* gate_su, const void* up_su, const void* signs_in,
@@ -180,7 +183,7 @@ static __device__ __forceinline__ bool pf_fc1_start(
     }
     pt.g_mat = pf_mat(gate_w, ffn, hidden, gk2, gbook, pt.b, pt.g_ek);
     pt.u_mat = pf_mat(up_w, ffn, hidden, uk2, ubook, pt.b, pt.u_ek);
-#if defined(PF_FUSE_PREP)
+#if defined(PF_FUSE_PREP) || defined(PF_TOK_PREP)
     (void)xpre_f; pt.xslot = meta + 1u + 3u * min(rows, (rows / PF_BM) + count + 1u) + td[1];
 #else
     (void)rows; pt.xslot = reinterpret_cast<const u32*>(xpre_f) + u64(pt.t) * (hidden >> 7u) * 2ull * PF_STRIDE;
@@ -200,6 +203,8 @@ template <u32 WW> union alignas(16) pf_fc1_smem {
 template <> union alignas(16) pf_fc1_smem<0u> {
 #if defined(PF_FUSE_PREP)
     struct { u32 btab[2][PF_STRIDE]; u32 rids[PF_BM]; float su[2][128]; } k;
+#elif defined(PF_TOK_PREP)
+    struct { u32 btab[2][PF_NT * 256u]; float sc[2][2][PF_BM]; u32 rids[PF_BM]; } k;
 #else
     struct { u32 btab[2][PF_STRIDE]; } k;
 #endif
@@ -279,37 +284,6 @@ static __device__ __forceinline__ void pf_fc1_epilogue(
     for (u32 i = tid; i < pt.active_ti * (PF_TILE >> 2u); i += 256u) dst[i] = src[i];
 }
 
-#if defined(PF_FUSE_PREP)
-static __device__ __forceinline__ void pf_prep_blk(
-    const void* x, const void* gate_su, const void* up_su, const void* signs_in, const u32* rids,
-    u32 raw, u32 hidden, u32 blk, u32 nr, u32 active_ti, u32 pflags, u32 j, u32 lane, u32* btab0, u32* btab1,
-    float sm_su[2][128]) {
-    bool x_bf16 = (pflags & PF_X_BF16) != 0u, has_sg = (pflags & PF_HAS_SIGNS_IN) != 0u, x_rnd = has_sg && ((pflags & PF_X_ROUND_BF16) != 0u);
-    u32 col = (blk << 7u) + (lane << 2u);
-    if (j == 0u) {
-        float gsu[4], usu[4]; pf_load_su(gate_su, up_su, signs_in, raw, hidden, col, pflags, has_sg, x_rnd, gsu, usu);
-        *reinterpret_cast<float4*>(&sm_su[0][lane << 2u]) = make_float4(gsu[0], gsu[1], gsu[2], gsu[3]);
-        *reinterpret_cast<float4*>(&sm_su[1][lane << 2u]) = make_float4(usu[0], usu[1], usu[2], usu[3]);
-    }
-    prim::block_sync();
-    u32 tot_ti = (PF_S8 && PF_NT == 4u) ? ((active_ti + 1u) & ~1u)
-        : ((PF_S8 && PF_NT > 4u) ? ((active_ti + 3u) & ~3u)
-        : ((PF_MX8 && PF_NT > 4u) ? ((active_ti + 1u) & ~1u) : active_ti));
-    for (u32 ti = 0u; ti < tot_ti; ti++) {
-        u32 lr = (ti << 3u) + j; float xv[4] = {}, v[4] = {};
-        if (lr < nr) {
-            pf_load_x(x, signs_in, rids[lr], hidden, col, pflags, x_bf16, x_rnd, xv);
-            float su[4]; trellis::load4(&sm_su[0][lane << 2u], su); pf_scale_rot(xv, su, v);
-        }
-        pf_store_frag(btab0 + ti * PF_TILE, j, lane, lr < nr, v);
-        if (lr < nr) {
-            float su[4]; trellis::load4(&sm_su[1][lane << 2u], su); pf_scale_rot(xv, su, v);
-        }
-        pf_store_frag(btab1 + ti * PF_TILE, j, lane, lr < nr, v);
-    }
-}
-#endif
-
 template <u32 K2, u32 BOOK, u32 WW>
 static __device__ __forceinline__ void pf_fc1_interleaved(
     const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv,
@@ -326,7 +300,10 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
     trellis::word_map wm = trellis::book_map_b<K2, BOOK, PF_MX8 != 0 && !PF_S8>(lane);
     float ag[PF_NT][4] = {}, au[PF_NT][4] = {};
     u64 wpol = pf_wpol(pt.keep_l2);
-#if defined(PF_FUSE_PREP)
+#if defined(PF_TOK_PREP)
+    (void)g_aln; (void)u_aln;
+    pf_s8::fc1_tok_dispatch<K2, BOOK, PF_NT, PF_BM>(g_base, u_base, g_stride, u_stride, x_tok, gate_su, up_su, pt.xslot, pt.raw, tokens, repeat, nblk, tid, j, lane, pt.nr, pt.active_ti, pf_keep_l2(pt.keep_l2), wpol, wm, sm.k.btab, sm.k.sc, sm.k.rids, ag, au);
+#elif defined(PF_FUSE_PREP)
 #ifdef PF_FC1_DUAL
     static_assert(pf_wt_db<WW>, "PF_FC1_DUAL requires double-buffered wtiles");
     float ag1[PF_NT][4] = {}, au1[PF_NT][4] = {};
@@ -551,7 +528,7 @@ template <u32 BOOK> static __device__ __forceinline__ void pf_fc1_bits(PF_HALF_P
         if (k2 == 3u) pf_fc1_half<3u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 4u) pf_fc1_half<4u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 5u) pf_fc1_half<5u, BOOK, trellis::runtime_words>(PF_HALF_A); else __trap();
     } else if (k2 == 4u) pf_fc1_half<4u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 6u) pf_fc1_half<6u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 8u) pf_fc1_half<8u, BOOK, trellis::runtime_words>(PF_HALF_A); else __trap();
 }
-#if !defined(PF_FUSE_PREP)
+#if !defined(PF_FUSE_PREP) && !defined(PF_TOK_PREP)
 #define PF_PR_P const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv, const void* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap, float gate_cap, const pf_fc1_tile& pt, pf_fc1_smem<trellis::runtime_words>& sm
 #define PF_PR_A gate_w, up_w, gate_sv, up_sv, down_su, down_pre, hidden, ffn, flags, up_cap, gate_cap, pt, sm
 template <u32 K2, u32 BOOK = trellis::BOOK_PMCGX> static __device__ __noinline__ void pf_fc1_pair(PF_PR_P) { pf_fc1_interleaved<K2, BOOK, trellis::runtime_words>(PF_PR_A); }
@@ -607,7 +584,7 @@ template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, 
 }
 #endif
 #endif  // !PF_WG2
-#if !defined(PF_FUSE_PREP)
+#if !defined(PF_FUSE_PREP) && !defined(PF_TOK_PREP)
 #define PF_FP_G
 #endif
 #define PF_FC1_ARGS const void* xpre_f, const u32* meta, const u8* gate_w, const void* gate_sv, const u8* up_w, const void* up_sv, const void* down_su, float* down_pre, u32 rows, u32 hidden, u32 ffn, u32 count, u32 first, u32 gk2, u32 gbook, u32 uk2, u32 ubook, u32 flags, float up_cap, float gate_cap PF_FP_G
@@ -627,7 +604,12 @@ template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, 
 #if defined(PF_FUSE_PREP) && (defined(PF_ONLY_K2_GEN) ? (!PF_MX8 && !(defined(PF_K2_BOOK) && defined(PF_K2_BITS))) : (!defined(PF_ONLY_BOOK) || (!defined(PF_ONLY_K2) && (PF_ONLY_BOOK == 0 || PF_ONLY_BOOK == 1 || PF_ONLY_BOOK == 2 || PF_ONLY_BOOK == 6))))
 #error "PF_FUSE_PREP requires a uniform PF_FC1_FAST entry"
 #endif
-#if !defined(PF_ONLY_K2_GEN)
+#if defined(PF_TOK_PREP) && (!PF_S8 || PF_WG2 || !defined(PF_PMUL_BK))
+#error "PF_TOK_PREP requires a non-WG2 INT8 PF_PMUL_BK entry"
+#endif
+#if defined(PF_TOK_PREP)
+PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_K_TAG, PF_PMUL_SFX)), PF_ONLY_K2, PF_PMUL_BK, PF_PMUL_WW(PF_ONLY_K2))
+#elif !defined(PF_ONLY_K2_GEN)
 
 #define PF_FC1_BOOK(NAME, BOOK) extern "C" __global__ __launch_bounds__(PF_THREADS, PF_FC1_BLK) void PF_XFN(PF_FC1_NAME(NAME))(PF_FC1_ARGS) { (void)rows; (void)gbook; (void)ubook; PF_FC1_PROLOGUE(gk2, uk2, BOOK, BOOK) PF_FC1_BOOK_CALL(BOOK) }
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 0 && defined(PF_ONLY_K2)

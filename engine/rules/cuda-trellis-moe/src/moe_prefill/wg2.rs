@@ -10,6 +10,9 @@ pub(super) const COMMON_CUH: &str = include_str!("moe_prefill_common.cuh");
 /// Blackwell INT8 prefill helpers for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
 pub(super) const S8_CUH: &str = include_str!("moe_prefill_s8.cuh");
 
+/// Token-level INT8 prefill prep and L2-gathered FC1 helpers.
+pub(super) const S8_TOK_CUH: &str = include_str!("moe_prefill_s8_tok.cuh");
+
 /// 512-thread WG2 BM=128 Blackwell MXFP8 prefill kernels.
 pub(super) const WG2_CUH: &str = include_str!("moe_prefill_wg2.cuh");
 
@@ -198,6 +201,21 @@ const PF_S8: [PfFast<&str>; 11] = pf_fast![one;
     (5, 12, "k6_mul1f_s8", 0)
 ];
 
+/// Token-prep INT8 FC1 entries for `BOOK_PMUL1X_F16` and `BOOK_MUL1_F16`.
+const PF_S8_TOK: [((u32, u32), &str); 11] = [
+    ((3, 3), "pf_fc1t_k1p5_pmul1xf_s8"),
+    ((3, 4), "pf_fc1t_k2_pmul1xf_s8"),
+    ((3, 5), "pf_fc1t_k2p5_pmul1xf_s8"),
+    ((3, 6), "pf_fc1t_k3_pmul1xf_s8"),
+    ((3, 8), "pf_fc1t_k4_pmul1xf_s8"),
+    ((3, 9), "pf_fc1t_k4p5_pmul1xf_s8"),
+    ((5, 4), "pf_fc1t_k2_mul1f_s8"),
+    ((5, 6), "pf_fc1t_k3_mul1f_s8"),
+    ((5, 8), "pf_fc1t_k4_mul1f_s8"),
+    ((5, 10), "pf_fc1t_k5_mul1f_s8"),
+    ((5, 12), "pf_fc1t_k6_mul1f_s8"),
+];
+
 /// Fallback entries with the one book each runs.
 const PF_FALLBACK: [(u32, [[&str; 2]; 5]); 4] = [
     (0, pf_fast!(@row two "gen")),
@@ -224,16 +242,22 @@ pub(crate) fn pf_pick_for(
     let pick = |pair: [&'static str; 2]| pair[usize::from(!mx8)];
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
-    if int8
-        && uniform
-        && let Some((_, entry, ww)) = PF_S8.iter().find(|f| f.0 == (book, k2))
-    {
-        return Pick::new(
-            entry[slot],
-            pf_smem(slot, true, true, bm, *ww),
-            book,
-            Some(k2),
-        );
+    if int8 && uniform {
+        if slot == 5
+            && let Some((_, entry)) = PF_S8_TOK.iter().find(|f| f.0 == (book, k2))
+        {
+            return Pick::new(entry, pf_smem(0, true, true, bm, 0), book, Some(k2));
+        }
+        if slot < 5
+            && let Some((_, entry, ww)) = PF_S8.iter().find(|f| f.0 == (book, k2))
+        {
+            return Pick::new(
+                entry[slot],
+                pf_smem(slot, true, true, bm, *ww),
+                book,
+                Some(k2),
+            );
+        }
     }
     if !pf_mx8_codes(codes, mx8) {
         let wide = wide_k2_def(codes);
