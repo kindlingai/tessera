@@ -44,8 +44,7 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "cuda_int8_g" as Tune;
     prefetch = 0, knob 0..=8;
-    prefetch = 2, rows 1..=64, chip "sm_121";
-    prefetch = 3, rows 65..=512, chip "sm_121";
+    prefetch = 1, rows 1..=512, chip "sm_121";
     warps = 4, knob 1..=8;
     warps = 8, rows 1..=1, chip "sm_121";
     rn = 4, knob 1..=8;
@@ -64,17 +63,19 @@ tessera_lower::knob_table! {
     min_rows = 5, chip "sm_121";
     small_max_rows = 64, knob 0..=4096;
     small_max_rows = 512, chip "sm_120";
+    small_max_tiles, knob 0..=4096, unset;
     tall_min_ctas = 0, knob 0..=4096;
     tall_min_ctas = 96, chip "sm_120";
     small_warps = 4, knob 1..=4;
     small_narrow_n, knob 0..=8192, unset;
     small_splits = 0, knob 0..=16;
     small_wave_ctas = 96, knob 0..=2048;
-    small_wave_ctas = 144, rows 17..=48, chip "sm_121";
-    small_wave_ctas = 384, chip "sm_120";
-    small_wave_ctas = 564, rows 2..=16, chip "sm_120";
+    small_wave_ctas = 144, chip "sm_121";
+    small_wave_ctas = 160, chip "sm_120";
+    small_wave_ctas = 256, rows 2..=32, chip "sm_120";
     small_max_splits = 4, knob 1..=16;
-    small_max_splits = 8, chip "sm_120";
+    small_max_splits = 16, chip "sm_120";
+    small_max_splits = 16, chip "sm_121";
     small_blk = 1, knob 1..=8;
     small_blk = 3, chip "sm_121";
     small_stream = 0, knob 0..=2;
@@ -198,7 +199,7 @@ struct Int8G {
     small_blk: usize,
     sm_cs: usize,
     sm_mt48: bool,
-    /// Stages the weights are asked for ahead of use.
+    /// Stages from the running one to the prefetched one.
     prefetch: usize,
     mv_stream: bool,
     a8: bool,
@@ -477,7 +478,9 @@ fn pick_small_splits(
         wave = wave * small_blk / tune.small_blk();
     }
     let base = n.div_ceil(warps * 16) * m.div_ceil(mt);
-    (wave / base).clamp(1, tune.small_max_splits().min(chunks))
+    let ks = (wave / base).clamp(1, tune.small_max_splits().min(chunks));
+    // More splits must shorten the longest one.
+    chunks.div_ceil(chunks.div_ceil(ks))
 }
 
 /// Picks how many 128-input halves a small-M stage streams.
@@ -664,35 +667,43 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let tune = Tune::at(&tree.knobs, target);
         let mm_fits =
             site.k.is_multiple_of(group) && site.n.is_multiple_of(4) && stage_aligned(group);
-        let tall_ctas = site.m.div_ceil(TILE[0]) * site.n.div_ceil(TILE[1]);
-        let tall_enough = tune.tall_min_ctas() > 0 && tall_ctas >= tune.tall_min_ctas();
-        let mode = if site.m >= tune.min_rows() && mm_fits {
-            if site.m <= tune.small_max_rows() && !tall_enough {
-                Mode::Small
-            } else {
-                Mode::Tall
-            }
-        } else {
-            Mode::Mv
-        };
-        let sm121 = tree.chip.starts_with("sm_121");
+        let [sm120, sm121] = ["sm_120", "sm_121"].map(|c| tree.chip.starts_with(c));
         let a8_want = tune
             .a8()
             .unwrap_or(usize::from(tree.act_dtypes.dense == ActDtype::Int8));
+        let shallow_k = site.k < tune.a8_min_k();
+        let f32_out_pin = site.x_bf16 && !site.y_bf16;
+        let a8_fits = a8_want != 0
+            && !shallow_k
+            && !f32_out_pin
+            && site.m >= tune.a8_min_rows()
+            && matches!(group, 32 | 64);
+        let ahead_fits = a8_fits
+            && group == 32
+            && site.k.is_multiple_of(2 * STAGE)
+            && (sm120 || sm121)
+            && tune.a8_ahead() != 0;
+        let tall_ctas = site.m.div_ceil(TILE[0]) * site.n.div_ceil(TILE[1]);
+        let tall_enough = tune.tall_min_ctas() > 0 && tall_ctas >= tune.tall_min_ctas();
+        let tiles = site.m.div_ceil(64) * site.n.div_ceil(64);
+        let small = match site.m {
+            ..=64 => site.m <= tune.small_max_rows(),
+            // One wave of small tiles beats the look-ahead tile.
+            _ if ahead_fits => tiles <= tune.small_max_tiles().unwrap_or(tree.units),
+            _ => site.m <= tune.small_max_rows() && !tall_enough,
+        };
+        let mode = match site.m >= tune.min_rows() && mm_fits {
+            true if small => Mode::Small,
+            true => Mode::Tall,
+            false => Mode::Mv,
+        };
         // Skip a8 on skinny-N (sm_121 default), shallow-K, bf16->f32 pin.
         let a8_min_n = tune.a8_min_n().unwrap_or(if sm121 { 257 } else { 0 });
         let skinny_n = mode == Mode::Tall
             && site.n < a8_min_n
             && tune.a8_max_aspect() > 0
             && site.m >= tune.a8_max_aspect() * site.n;
-        let shallow_k = site.k < tune.a8_min_k();
-        let f32_out_pin = site.x_bf16 && !site.y_bf16;
-        let a8_base = a8_want != 0
-            && mode != Mode::Mv
-            && !shallow_k
-            && !f32_out_pin
-            && site.m >= tune.a8_min_rows()
-            && matches!(group, 32 | 64);
+        let a8_base = a8_fits && mode != Mode::Mv;
         let prep_len = prep_a8_len(site.m, site.k);
         let fold_draft = if a8_base {
             hc_inject_i8g_fold(tree, site.x_t, at, (site.m, site.k, prep_len))
@@ -715,13 +726,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         // Two halves of f16 x need registers and shared memory.
         let x_fits = a8 || mt == 16 || (mt < 64 && tune.small_blk() == 1);
         let sm_cs = pick_small_cs(site.k, group, mode, x_fits, tune);
-        let narrow_n =
-            tune.small_narrow_n()
-                .unwrap_or(if sm121 && sm_cs == 2 && (5..=8).contains(&site.m) {
-                    3072
-                } else {
-                    0
-                });
+        let narrow_n = tune.small_narrow_n().unwrap_or(match site.m {
+            5..=8 if sm121 && sm_cs == 2 => 3072,
+            ..=128 if sm121 => 512,
+            ..=128 if sm120 => 640,
+            _ => 0,
+        });
         let warps = match mode {
             Mode::Small => {
                 if narrow_n > 0 && site.n <= narrow_n {
@@ -764,15 +774,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall => 1,
         };
-        let fast_pipe =
-            tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());
-        let ahead = a8
-            && mode == Mode::Tall
-            && fast_pipe
-            && group == 32
-            && site.k.is_multiple_of(2 * STAGE)
-            && tree.chip.starts_with("sm_12")
-            && tune.a8_ahead() != 0;
+        let ahead = ahead_fits && a8 && mode == Mode::Tall;
+        let wide_pipe = mode != Mode::Tall || site.m >= tune.pipe_min_rows();
+        let fast_pipe = ahead || (tune.fast_pipe() != 0 && wide_pipe);
+        // The tiles load one or two stages ahead themselves.
+        let prefetch = match tune.prefetch() {
+            0 => 0,
+            p => p + 1 + usize::from(ahead),
+        };
         let kernel = Int8G {
             m: site.m,
             n: site.n,
@@ -788,7 +797,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             small_blk,
             sm_cs,
             sm_mt48,
-            prefetch: tune.prefetch(),
+            prefetch,
             mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             a8,
             ahead,

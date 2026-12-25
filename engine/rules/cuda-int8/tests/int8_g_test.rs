@@ -11,6 +11,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{ActDtype, BF16_FORM, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Source, lower};
+use tessera_lower::{Shape, Step};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
 
@@ -173,7 +174,7 @@ fn int8_g_parity() {
         (12, 7168, "tessera_i8g_sm16", "#define I8G_PREFETCH 2"),
         (12, 7168, "tessera_i8g_sm16", "#define I8G_EARLY 1"),
         (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_BLK 2"),
-        (64, 3072, "tessera_i8g_sm64", "#define I8G_SM_CS 1"),
+        (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 1"),
         (512, 3072, "tessera_i8g_mm", "#define I8G_SW 4"),
     ];
     for &(r, n, entry, def) in cases {
@@ -190,6 +191,7 @@ fn int8_g_parity() {
         assert!(src.contains(def), "r={r} n={n} missing {def}");
     }
     check_a8_lower(&p121);
+    check_picks(&p121);
     let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
     let Some(set) = runs().into_iter().find(cuda) else {
         return;
@@ -211,6 +213,49 @@ fn int8_g_parity() {
         ("int8_g64", 64, 1152, 132),
     ] {
         check(&set, &mut rng, k, n, name, g, true);
+    }
+}
+
+/// Tile, splits, and width per shape on both Blackwell chips.
+fn check_picks(plat: &Platform) {
+    let mut pins = Pins::default().pin("w", named("q8_0").unwrap());
+    pins.act_dtypes.dense = ActDtype::Int8;
+    let pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
+    let cases: &[(bool, [usize; 3], &str, [usize; 3])] = &[
+        (true, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128]),
+        (true, [12, 2048, 2048], "sm16_sk", [32 * 4, 1, 256]),
+        (true, [12, 8192, 2048], "sm16", [128, 1, 256]),
+        (true, [64, 2048, 4096], "sm64_sk", [32 * 3, 1, 256]),
+        (true, [512, 256, 8192], "sm64_sk", [4 * 3, 8, 256]),
+        (true, [128, 2048, 2048], "ahead", [16, 1, 256]),
+        (false, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128]),
+        (false, [12, 2048, 2048], "sm16_sk", [32 * 8, 1, 256]),
+        (false, [12, 248320, 2048], "sm16", [3880, 1, 256]),
+        (false, [64, 2048, 4096], "sm64_sk", [32 * 4, 1, 256]),
+        (false, [128, 640, 2048], "sm64_sk", [20 * 4, 2, 128]),
+        (false, [256, 2048, 2048], "sm64", [32, 4, 256]),
+        (false, [384, 2048, 2048], "ahead", [16, 3, 256]),
+        (false, [72, 8192, 2048], "ahead", [64, 1, 256]),
+    ];
+    for &(spark, [m, n, k], tile, [across, down, threads]) in cases {
+        let mut p = plat.clone();
+        if !spark {
+            (p.arch, p.units) = ("sm_120".into(), 188);
+        }
+        let dev = Device::default()
+            .on(p)
+            .pinned(pins.clone())
+            .with_compute(Compute::Bf16);
+        let p = lower(&graph(k, n, true), 0, &[(Rows, m as u64)], &dev).unwrap();
+        let find = |s: &&Step| s.kernel.name() == "cuda_int8_g";
+        let kernel = &p.steps.iter().find(find).unwrap().kernel;
+        let Source::Fixed { entry, .. } = kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let at = format!("spark={spark} {m}x{n}x{k}");
+        assert_eq!(entry, format!("tessera_i8g_{tile}"), "{at}");
+        let grid = Shape::grid((across, down), threads);
+        assert_eq!(kernel.shape(), Some(grid), "{at}");
     }
 }
 
