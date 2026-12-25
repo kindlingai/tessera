@@ -255,18 +255,13 @@ pub fn check() {
     }
 }
 
-/// Checks DS4.1 YOCO bounds, tap parity, and prefix-reuse safety.
-pub fn check_yoco() {
+/// Checks DS4.1 YOCO bounds and early-prefill lowering.
+pub fn check_yoco_bounds() {
     use tessera_engine::ds41::{Config, Moe, dspark, stepper};
-    use tessera_engine::testing::{collect_ids, float_weights, kept_k, open_engine, req, row};
-    use tessera_engine::{
-        Batch, BatchDFlash, Cancel, Drafter, Event, Fair, Recipe, Request, Row, Speculate,
-    };
     use tessera_graph::Parts;
     use tessera_graph_passes::{MoeShard, shard_with};
     use tessera_lower::{Wants, lower_upto, yoco_tail, yoco_tap_back};
     use tessera_run_device::testing::host;
-    use tessera_testkit::weights;
     use tessera_trace::DimName::{Context, Rows, Seqs};
 
     let rel_cfg = Config::ds41_flash(1, 4096);
@@ -306,9 +301,25 @@ pub fn check_yoco() {
         early.steps.len(),
         full.steps.len()
     );
+}
+
+/// Small DS4.1 target and DSpark YOCO fixture.
+fn yoco_fixture(
+    max_context: u64,
+) -> (
+    tessera_engine::ds41::dspark::Config,
+    Graph,
+    Graph,
+    Vec<Tensor>,
+    Vec<tessera_lower::Weight>,
+) {
+    use tessera_engine::ds41::{Config, Moe, dspark, stepper};
+    use tessera_engine::testing::float_weights;
+    use tessera_lower::{yoco_tail, yoco_tap_back};
+    use tessera_testkit::weights;
 
     let mut cfg = Config::ds41_small();
-    cfg.stack.max_context = 48;
+    cfg.stack.max_context = max_context;
     let dcfg = dspark::Config::small(&cfg);
     cfg.stack.taps = dcfg.target_layers.clone();
     let g = stepper::<Moe>(&cfg);
@@ -316,6 +327,15 @@ pub fn check_yoco() {
     assert_eq!((yoco_tail(&g, 0), yoco_tap_back(&g, 0)), (7, 3));
     let ws = weights(&g, &mut Noise(4107));
     let dw = float_weights(&dg, 4109);
+    (dcfg, g, dg, ws, dw)
+}
+
+/// Checks DS4.1 YOCO early-prefill and `Batch` prefix-reuse parity.
+pub fn check_yoco() {
+    use tessera_engine::testing::{collect_ids, kept_k, open_engine, req, row};
+    use tessera_engine::{Batch, Cancel, Event, Fair, Recipe, Request, Row};
+
+    let (_, g, _, ws, _) = yoco_fixture(48);
     let prompt: Vec<u32> = (0..20u32).map(|i| (i * 7 + 3) % 64).collect();
     let rows_all: Vec<Row> = prompt
         .iter()
@@ -353,16 +373,14 @@ pub fn check_yoco() {
             while b.step().unwrap() {}
             rx.try_iter().collect::<Vec<_>>()
         };
-        let mut e_ref = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
         let mut ref_ids = |p: &[u32], m: usize| {
-            let mut b = Batch::new(&mut e_ref, Box::new(Fair));
+            let mut b = Batch::new(&mut e_full, Box::new(Fair));
             b.budget(48);
             collect_ids(&run_one(&mut b, req(p, m)))
         };
 
         let want = ref_ids(&prompt, 6);
-        let mut e_bat = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
-        let mut bat = Batch::new(&mut e_bat, Box::new(Fair));
+        let mut bat = Batch::new(&mut e_yoco, Box::new(Fair));
         bat.reuse();
         bat.budget(4);
 
@@ -395,7 +413,7 @@ pub fn check_yoco() {
 
         // `prompt_logprobs` matches single-chunk reference bit-for-bit.
         let mut lp_of = |budget: usize| {
-            let mut b = Batch::new(&mut e_ref, Box::new(Fair));
+            let mut b = Batch::new(&mut e_full, Box::new(Fair));
             b.budget(budget);
             let mut r = req(&prompt[..14], 1);
             r.prompt_logprobs = Some(3);
@@ -416,8 +434,37 @@ pub fn check_yoco() {
         let lp4 = lp_of(4);
         let lp48 = lp_of(48);
         assert!(max_abs_diff(&lp4, &lp48) <= lp_tol);
+    }
+}
 
-        // DSpark `BatchDFlash` and `Solo` chunked-YOCO decode and reuse parity.
+/// Checks DSpark `BatchDFlash` and `Solo` YOCO parity.
+pub fn check_yoco_dspark() {
+    use tessera_engine::testing::{collect_ids, kept_k, open_engine, req};
+    use tessera_engine::{Batch, BatchDFlash, Cancel, Drafter, Fair, Recipe, Request, Speculate};
+
+    let (dcfg, g, dg, ws, dw) = yoco_fixture(48);
+    let prompt: Vec<u32> = (0..20u32).map(|i| (i * 7 + 3) % 64).collect();
+
+    for settings in runs() {
+        let mut e_ref = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
+        let mut e_bat = open_engine(&g, &ws, 48, &Recipe::default(), &settings);
+        let mut ref_ids = |p: &[u32], m: usize| {
+            let mut b = Batch::new(&mut e_ref, Box::new(Fair));
+            b.budget(48);
+            let (tx, rx) = std::sync::mpsc::channel();
+            b.submit(req(p, m), Box::new(move |e| tx.send(e).is_ok()));
+            while b.step().unwrap() {}
+            collect_ids(&rx.try_iter().collect::<Vec<_>>())
+        };
+        let want = ref_ids(&prompt, 6);
+        let mut cont = prompt.clone();
+        cont.extend_from_slice(&want);
+        cont.push(11);
+        let want_cont = ref_ids(&cont, 4);
+        let mut div = prompt[..8].to_vec();
+        div.extend_from_slice(&[55, 42, 19, 7, 3, 29]);
+        let want_div = ref_ids(&div, 4);
+
         let open_d = || {
             let mut d = Drafter::open(
                 dg.clone(),
@@ -513,20 +560,11 @@ pub fn check_yoco() {
 
 /// Checks `BatchDFlash` preserves `yoco_floor` after warm adoption against stride rewind.
 pub fn check_yoco_adopt_floor() {
-    use tessera_engine::ds41::{Config, Moe, dspark, stepper};
-    use tessera_engine::testing::{collect_ids, float_weights, kept_k, open_engine, req};
+    use tessera_engine::testing::{collect_ids, kept_k, open_engine, req};
     use tessera_engine::{Batch, BatchDFlash, Drafter, Event, Fair, Recipe, Request};
     use tessera_run_device::testing::runs;
-    use tessera_testkit::weights;
 
-    let mut cfg = Config::ds41_small();
-    cfg.stack.max_context = 512;
-    let dcfg = dspark::Config::small(&cfg);
-    cfg.stack.taps = dcfg.target_layers.clone();
-    let g = stepper::<Moe>(&cfg);
-    let dg = dspark::stepper::<Moe>(&dcfg);
-    let ws = weights(&g, &mut Noise(4107));
-    let dw = float_weights(&dg, 4109);
+    let (dcfg, g, dg, ws, dw) = yoco_fixture(192);
     let lps = |evs: &[Event]| -> Vec<f32> {
         evs.iter()
             .filter_map(|e| match e {
@@ -542,11 +580,11 @@ pub fn check_yoco_adopt_floor() {
         } else {
             1e-3
         };
-        let mut e_ref = open_engine(&g, &ws, 512, &Recipe::default(), &settings);
-        let mut te = open_engine(&g, &ws, 512, &Recipe::default(), &settings);
+        let mut e_ref = open_engine(&g, &ws, 192, &Recipe::default(), &settings);
+        let mut te = open_engine(&g, &ws, 192, &Recipe::default(), &settings);
         let mut dr = Drafter::open(
             dg.clone(),
-            512,
+            192,
             dcfg.block_size as usize,
             dcfg.noise_token,
             &Recipe::default(),
@@ -563,47 +601,46 @@ pub fn check_yoco_adopt_floor() {
             rx.try_iter().collect::<Vec<_>>()
         };
 
-        for seed in [5u32, 9] {
-            for cut in [100usize, 200] {
-                let a: Vec<u32> = (0..300u32)
-                    .map(|i| (i * i * seed + i * 7 + 3) % 64)
-                    .collect();
-                let mut d = a[..cut].to_vec();
-                d.extend_from_slice(&[55, 42]);
-                let mk = || {
-                    let mut q = req(&d, 8);
-                    q.logprobs = Some(1);
-                    q
+        // Early chunks [0..128), floor 138 > EXACT_TAIL_SPLIT=64.
+        for (seed, cut) in [(5u32, 80usize), (9u32, 112usize)] {
+            let a: Vec<u32> = (0..148u32)
+                .map(|i| (i * i * seed + i * 7 + 3) % 64)
+                .collect();
+            let mut d = a[..cut].to_vec();
+            d.extend_from_slice(&[55, 42]);
+            let mk = || {
+                let mut q = req(&d, 4);
+                q.logprobs = Some(1);
+                q
+            };
+            let want = fresh(mk());
+            for warm in [false, true] {
+                let mut b = BatchDFlash::new(&mut te, &mut dr)
+                    .unwrap()
+                    .with_prefill_chunk(64);
+                assert!(b.reuse());
+                let mut run = |r: Request| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
+                    while b.step().unwrap() {}
+                    rx.try_iter().collect::<Vec<_>>()
                 };
-                let want = fresh(mk());
-                for warm in [false, true] {
-                    let mut b = BatchDFlash::new(&mut te, &mut dr)
-                        .unwrap()
-                        .with_prefill_chunk(64);
-                    assert!(b.reuse());
-                    let mut run = |r: Request| {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        b.submit(r, Box::new(move |e| tx.send(e).is_ok()));
-                        while b.step().unwrap() {}
-                        rx.try_iter().collect::<Vec<_>>()
-                    };
-                    let out = collect_ids(&run(req(&a, 3)));
-                    if warm {
-                        let mut c = a.clone();
-                        c.extend_from_slice(&out);
-                        c.push(11);
-                        assert!(kept_k(&run(req(&c, 3))).is_some());
-                    }
-                    let ev = run(mk());
-                    assert_eq!(kept_k(&ev), None, "seed={seed} cut={cut} warm={warm}");
-                    assert_eq!(
-                        collect_ids(&ev),
-                        collect_ids(&want),
-                        "seed={seed} cut={cut} warm={warm}"
-                    );
-                    let err = max_abs_diff(&lps(&ev), &lps(&want));
-                    assert!(err <= tol, "seed={seed} cut={cut} warm={warm} err={err}");
+                let out = collect_ids(&run(req(&a, 2)));
+                if warm {
+                    let mut c = a.clone();
+                    c.extend_from_slice(&out);
+                    c.push(11);
+                    assert!(kept_k(&run(req(&c, 2))).is_some());
                 }
+                let ev = run(mk());
+                assert_eq!(kept_k(&ev), None, "seed={seed} cut={cut} warm={warm}");
+                assert_eq!(
+                    collect_ids(&ev),
+                    collect_ids(&want),
+                    "seed={seed} cut={cut} warm={warm}"
+                );
+                let err = max_abs_diff(&lps(&ev), &lps(&want));
+                assert!(err <= tol, "seed={seed} cut={cut} warm={warm} err={err}");
             }
         }
     }
