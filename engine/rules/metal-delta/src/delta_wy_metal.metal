@@ -195,18 +195,26 @@ static inline void dm_prep_body(
     if (tid == 0u) atomic_store_explicit(&sm.bad, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid == 0u) {
+    if (tid < 32u) {
         float acc_g = 0.0f, pos_g = 0.0f;
         bool bad_g = !isfinite(scale) || fabs(scale) > 64.0f;
-        for (uint t = 0u; t < cnt; t++) {
-            float g = slot_load1(decay, ulong(sm.row_idx[t]) * ulong(heads) + ulong(head), db);
-            if (!isfinite(g) || g > 1.0f) bad_g = true;
-            if (g > 0.0f) pos_g += g;
-            acc_g += max(g, -104.0f);
-            sm.g_cum[t] = acc_g;
+        float gs[C / 32u];
+        #pragma unroll
+        for (uint b = 0u; b < C / 32u; b++) {
+            uint t = b * 32u + tid;
+            gs[b] = (t < cnt)
+                ? slot_load1(decay, ulong(sm.row_idx[t]) * ulong(heads) + ulong(head), db)
+                : 0.0f;
         }
-        if (pos_g > 8.0f) bad_g = true;
-        if (bad_g) atomic_store_explicit(&sm.bad, 1u, memory_order_relaxed);
+        #pragma unroll
+        for (uint b = 0u; b < C / 32u; b++) {
+            float g = gs[b], gc = max(g, -104.0f);
+            bad_g |= !isfinite(g) || g > 1.0f;
+            pos_g += simd_sum(max(g, 0.0f));
+            sm.g_cum[b * 32u + tid] = acc_g + simd_prefix_inclusive_sum(gc);
+            acc_g += simd_sum(gc);
+        }
+        if (bad_g || pos_g > 8.0f) atomic_store_explicit(&sm.bad, 1u, memory_order_relaxed);
     }
     if (tid < C) {
         float bv = (tid < cnt)
