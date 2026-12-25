@@ -44,7 +44,7 @@ tessera_device::device_module!(
 tessera_lower::knob_table! {
     kernel "cuda_int8_g" as Tune;
     prefetch = 0, knob 0..=8;
-    prefetch = 1, rows 1..=512, chip "sm_121";
+    prefetch = 1, rows 1..=384, chip "sm_121";
     warps = 4, knob 1..=8;
     warps = 8, rows 1..=1, chip "sm_121";
     rn = 4, knob 1..=8;
@@ -63,7 +63,7 @@ tessera_lower::knob_table! {
     min_rows = 5, chip "sm_121";
     small_max_rows = 64, knob 0..=4096;
     small_max_rows = 512, chip "sm_120";
-    small_max_tiles, knob 0..=4096, unset;
+    small_max_blocks = 8, knob 0..=64;
     tall_min_ctas = 0, knob 0..=4096;
     tall_min_ctas = 96, chip "sm_120";
     small_warps = 4, knob 1..=4;
@@ -95,6 +95,7 @@ tessera_lower::knob_table! {
     a8_min_k = 257, knob 0..=8192;
     a8_max_aspect = 4, knob 0..=64;
     a8_ahead = 1, knob 0..=1;
+    ahead_max_splits = 8, knob 1..=16;
 }
 
 /// Each int8 group form and its group size.
@@ -320,9 +321,10 @@ fn kernel_source(k: &Int8G) -> Source {
     if k.io[1] {
         defs.push(("Y_BF16", 1));
     }
-    let entry = match k.ahead {
-        true => "tessera_i8g_ahead",
-        false => entry_for(k.m, k.mode, k.ks, k.sm_mt48),
+    let entry = match (k.ahead, k.ks > 1) {
+        (true, false) => "tessera_i8g_ahead",
+        (true, true) => "tessera_i8g_ahead_sk",
+        (false, _) => entry_for(k.m, k.mode, k.ks, k.sm_mt48),
     };
     cuda_source_with(entry, defs)
 }
@@ -330,7 +332,7 @@ fn kernel_source(k: &Int8G) -> Source {
 fn kernel_shape(k: &Int8G) -> Shape {
     match k.mode {
         Mode::Tall => Shape::Grid {
-            across: k.n.div_ceil(TILE[1]),
+            across: k.n.div_ceil(TILE[1]) * k.ks,
             down: k.m.div_ceil(TILE[0]),
             threads: 256,
         },
@@ -353,7 +355,7 @@ fn kernel_launches(k: &Int8G, step: &Step) -> Vec<Launch> {
         .into_iter()
         .chain(counts)
         .collect();
-    if matches!(k.mode, Mode::Small | Mode::Mv) && k.ks > 1 {
+    if k.ks > 1 {
         args.extend([Arg::count(k.ks), step.out_at(1), step.out_at(2)]);
     }
     vec![Launch {
@@ -378,14 +380,14 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
     // Tiles re-read x per output tile, w per row tile.
     let (reads, trips, trip) = match k.mode {
         Mode::Tall | Mode::Small => {
-            let (tm, tn, ks) = match k.mode {
-                Mode::Tall => (TILE[0], TILE[1], 1usize),
-                Mode::Small => (small_mt(k.m, k.sm_mt48), k.warps * 16, k.ks),
+            let (tm, tn) = match k.mode {
+                Mode::Tall => (TILE[0], TILE[1]),
+                Mode::Small => (small_mt(k.m, k.sm_mt48), k.warps * 16),
                 Mode::Mv => unreachable!(),
             };
             let (trips, trip) = if k.a8 {
                 (
-                    (k.k / 32) as f64 / ks as f64,
+                    (k.k / 32) as f64 / k.ks as f64,
                     Ops {
                         fp8_flops: (2 * tm * tn * 32 / threads) as f64,
                         int: (tn * 16 / threads) as f64,
@@ -399,7 +401,7 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
                 )
             } else {
                 (
-                    (k.k / 16) as f64 / ks as f64,
+                    (k.k / 16) as f64 / k.ks as f64,
                     Ops {
                         bf16_flops: (2 * tm * tn * 16 / threads) as f64,
                         int: (3 * tn * 16 / threads) as f64,
@@ -415,7 +417,7 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
             (
                 vec![
                     w_bytes * (down as f64).sqrt(),
-                    x_bytes * ((across / ks) as f64).sqrt(),
+                    x_bytes * ((across / k.ks) as f64).sqrt(),
                 ],
                 trips,
                 trip,
@@ -481,6 +483,16 @@ fn pick_small_splits(
     let ks = (wave / base).clamp(1, tune.small_max_splits().min(chunks));
     // More splits must shorten the longest one.
     chunks.div_ceil(chunks.div_ceil(ks))
+}
+
+/// Splits K of the look-ahead tile while SMs would idle.
+fn pick_ahead_splits([m, n, k]: [usize; 3], units: usize, tune: Tune) -> usize {
+    let tiles = m.div_ceil(TILE[0]) * n.div_ceil(TILE[1]);
+    let pairs = k / (2 * STAGE);
+    // Measured, in tenths of a stage: longest split, then gather.
+    let cost = |ks: usize| 20 * pairs.div_ceil(ks) + if ks > 1 { 23 + 8 * ks } else { 0 };
+    let most = tune.ahead_max_splits().min(pairs).min(units / tiles);
+    (1..=most).min_by_key(|&ks| cost(ks)).unwrap_or(1)
 }
 
 /// Picks how many 128-input halves a small-M stage streams.
@@ -685,11 +697,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             && tune.a8_ahead() != 0;
         let tall_ctas = site.m.div_ceil(TILE[0]) * site.n.div_ceil(TILE[1]);
         let tall_enough = tune.tall_min_ctas() > 0 && tall_ctas >= tune.tall_min_ctas();
-        let tiles = site.m.div_ceil(64) * site.n.div_ceil(64);
+        let blocks = site.m.div_ceil(64) * site.n.div_ceil(64) * (site.k / (2 * STAGE));
         let small = match site.m {
             ..=64 => site.m <= tune.small_max_rows(),
-            // One wave of small tiles beats the look-ahead tile.
-            _ if ahead_fits => tiles <= tune.small_max_tiles().unwrap_or(tree.units),
+            // Few blocks per SM finish sooner in small tiles.
+            _ if ahead_fits => blocks <= tune.small_max_blocks() * tree.units,
             _ => site.m <= tune.small_max_rows() && !tall_enough,
         };
         let mode = match site.m >= tune.min_rows() && mm_fits {
@@ -728,7 +740,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let sm_cs = pick_small_cs(site.k, group, mode, x_fits, tune);
         let narrow_n = tune.small_narrow_n().unwrap_or(match site.m {
             5..=8 if sm121 && sm_cs == 2 => 3072,
-            ..=128 if sm121 => 512,
+            ..=32 if sm121 => 512,
             ..=128 if sm120 => 640,
             _ => 0,
         });
@@ -762,6 +774,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             tune.small_blk()
         };
+        let ahead = ahead_fits && a8 && mode == Mode::Tall;
         let ks = match mode {
             Mode::Small => pick_small_splits(
                 [site.m, site.n, site.k],
@@ -772,15 +785,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 tune,
             ),
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
+            Mode::Tall if ahead => pick_ahead_splits([site.m, site.n, site.k], tree.units, tune),
             Mode::Tall => 1,
         };
-        let ahead = ahead_fits && a8 && mode == Mode::Tall;
         let wide_pipe = mode != Mode::Tall || site.m >= tune.pipe_min_rows();
         let fast_pipe = ahead || (tune.fast_pipe() != 0 && wide_pipe);
         // The tiles load one or two stages ahead themselves.
         let prefetch = match tune.prefetch() {
-            0 => 0,
-            p => p + 1 + usize::from(ahead),
+            p if p > 0 && site.k > 2 * STAGE => p + 1 + usize::from(ahead),
+            _ => 0,
         };
         let kernel = Int8G {
             m: site.m,
@@ -814,12 +827,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n)
         };
-        if mode == Mode::Small && ks > 1 {
-            let cnt = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt);
-            draft = draft.scratch(ks * site.m * site.n).counters(cnt);
-        } else if mode == Mode::Mv && ks > 1 {
-            let cnt = site.n.div_ceil(warps * rn);
-            draft = draft.scratch(ks * site.m * site.n).counters(cnt);
+        if ks > 1 {
+            let (tm, tn) = match mode {
+                Mode::Small => (mt, warps * 16),
+                Mode::Mv => (site.m, warps * rn),
+                Mode::Tall => (TILE[0], TILE[1]),
+            };
+            let tiles = site.m.div_ceil(tm) * site.n.div_ceil(tn);
+            // The look-ahead tile keeps its parts in whole tiles.
+            let part = match mode {
+                Mode::Tall => tiles * tm * tn,
+                Mode::Small | Mode::Mv => site.m * site.n,
+            };
+            draft = draft.scratch(ks * part).counters(tiles);
         }
         if a8 {
             let prep = I8gA8Prep {

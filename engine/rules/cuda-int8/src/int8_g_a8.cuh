@@ -31,6 +31,19 @@ TESSERA_FN void i8g_prefetch(const u8* w, u32 n0, u32 n, u64 row_bytes, u32 ch, 
     u64 line = ((row + 127ull) & ~127ull) + u64(tid % LINES) * 128ull;
     if (line < row + STEP) asm volatile("prefetch.global.L2 [%0];" :: "l"(line));
 }
+
+TESSERA_FN void i8g_st_cg4(float* p, float4 v) {
+    asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+}
+
+TESSERA_FN float4 i8g_ld_cg4(const float* p) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+
 #endif
 
 #if defined(TESSERA_CUDA)
@@ -320,13 +333,70 @@ TESSERA_FN float i8g_max(float a, float b) {
     return r;
 }
 
+TESSERA_FN void i8g_ld_g4(float (&v)[4], const float* at, bool ok) {
+    asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %5, 0;\n\t"
+                 "@p ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];\n\t}"
+                 : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3]) : "l"(at), "r"(u32(ok)));
+}
+
+// Sums the splits of a tile. True for the last.
+TESSERA_FN bool i8g_gather(float (&acc)[2][8][4], float* part, u32* cnt, u32 sp, u32 ks, int rows,
+                           u32* last) {
+    u32 tid = threadIdx.x;
+    float* at = part + (tid >> 5u) * 2048u + (tid & 31u) * 4u;
+#pragma unroll
+    for (u32 i = 0u; i < 16u; i++) {
+        const float(&v)[4] = acc[i >> 3u][i & 7u];
+        if (int((i & 7u) << 3u) < rows) i8g_st_cg4(at + sp * 16384u + i * 128u, make_float4(v[0], v[1], v[2], v[3]));
+    }
+    __threadfence();
+    prim::block_sync();
+    if (tid == 0u) {
+        *last = u32(prim::fetch_add_gpu(cnt, 1u) + 1u == ks);
+        if (*last != 0u) prim::store_relaxed_gpu(cnt, 0u);
+    }
+    prim::block_sync();
+    if (*last == 0u) return false;
+    // Loads of the next split refill registers at once.
+    float got[16][4], sum[16][4] = {};
+    auto load = [&](u32 s, u32 i) {
+#pragma unroll
+        for (u32 c = 0u; c < 4u; c++) got[i][c] = acc[i >> 3u][i & 7u][c];
+        i8g_ld_g4(got[i], at + s * 16384u + i * 128u, s != sp && s < ks && int((i & 7u) << 3u) < rows);
+    };
+#pragma unroll
+    for (u32 i = 0u; i < 16u; i++) load(0u, i);
+#pragma unroll 1
+    for (u32 s = 1u; s <= ks; s++) {
+#pragma unroll
+        for (u32 i = 0u; i < 16u; i++) {
+#pragma unroll
+            for (u32 c = 0u; c < 4u; c++) sum[i][c] += got[i][c];
+            load(s, i);
+        }
+    }
+#pragma unroll
+    for (u32 i = 0u; i < 64u; i++) acc[i >> 5u][(i >> 2u) & 7u][i & 3u] = sum[i >> 2u][i & 3u];
+    return true;
+}
+
 // Tall tile: 16 slots of four MMAs, loads run ahead.
+template <bool SPLIT>
 TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k, u32 sw,
-                          u8* raw_smem) {
+                          u8* raw_smem, u32 ks, float* part, u32* cnt) {
     I8G_EARLY_WAIT();
     u32 tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u, wn = warp & 3u, wm = warp >> 2u;
     u32 chunks = k >> 7u, sb = static_cast<u32>(__cvta_generic_to_shared(raw_smem)), bx, by;
-    matmul::swizzle((n + 127u) >> 7u, (m + 127u) >> 7u, blockIdx.x, blockIdx.y, bx, by, sw);
+    u32 nblk = (n + 127u) >> 7u, sp = SPLIT ? blockIdx.x / nblk : 0u;
+    if constexpr (SPLIT) {
+        bx = blockIdx.x % nblk;
+        by = blockIdx.y;
+    } else {
+        matmul::swizzle(nblk, (m + 127u) >> 7u, blockIdx.x, blockIdx.y, bx, by, sw);
+    }
+    // Splits start at an even stage.
+    u32 ch0 = SPLIT ? (chunks >> 1u) * sp / ks * 2u : 0u;
+    u32 ch1 = SPLIT ? (chunks >> 1u) * (sp + 1u) / ks * 2u : chunks;
     u32 n0 = bx << 7u, r0 = by << 7u;
     const u8* xq = reinterpret_cast<const u8*>(x);
 
@@ -389,9 +459,9 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
     auto ratio = [&](u32 ch, u32 b) {
         top = i8g_max(top, nxt);
         float now = i8g_max(nxt, top * 5.9604645e-8f);
-        i8g_st_f1(rd + b * 512u, ch < chunks ? run * i8g_a8_rcp(now) : run, tid < 128u);
+        i8g_st_f1(rd + b * 512u, ch < ch1 ? run * i8g_a8_rcp(now) : run, tid < 128u);
         run = now;
-        i8g_ld_g1(nxt, xs + u64(ch + 1u) * m, mine && ch + 1u < chunks);
+        i8g_ld_g1(nxt, xs + u64(ch + 1u) * m, mine && ch + 1u < ch1);
     };
 
     // Loads for slot `s` of the stage in buffer `b`.
@@ -446,11 +516,11 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
         }
     };
     auto prefetch = [&](u32 ch) {
-        i8g_prefetch<128u, A8_CB>(w, n0, n, row_bytes, ch, r0 == 0u && ch < chunks, tid);
+        i8g_prefetch<128u, A8_CB>(w, n0, n, row_bytes, ch, r0 == 0u && ch < ch1, tid);
     };
     auto slot = [&](u32 ch, u32 b, u32 s) {
         u32 g = s >> 2u, h = s & 3u, o = b ^ 1u, gp = ((s + 15u) >> 2u) & 3u, hp = (h + 3u) & 3u;
-        bool more = b == 0u || ch + 1u < chunks, more2 = ch + 2u < chunks;
+        bool more = b == 0u || ch + 1u < ch1, more2 = ch + 2u < ch1;
         fence();
         if (s == 13u) ratio(ch + 1u, o);
         if (s == 14u) {
@@ -492,31 +562,31 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
 
     // From here on commits alternate: x, then w.
 #pragma unroll
-    for (u32 j = 0u; j < 5u; j++) copy_w(0u, j, true);
+    for (u32 j = 0u; j < 5u; j++) copy_w(ch0, j, true);
 #pragma unroll
-    for (u32 d = 1u; d < I8G_PREFETCH; d++) prefetch(d);
+    for (u32 d = 1u; d < I8G_PREFETCH; d++) prefetch(ch0 + d);
     I8G_LATE_WAIT();
 #pragma unroll
-    for (u32 j = 0u; j < 4u; j++) copy_x(0u, 0u, j, true);
+    for (u32 j = 0u; j < 4u; j++) copy_x(ch0, 0u, j, true);
     matmul::cp_commit();
-    i8g_ld_g1(nxt, xs, mine);
+    i8g_ld_g1(nxt, xs + u64(ch0) * m, mine);
     matmul::cp_wait0();
     __syncwarp();
 #pragma unroll
     for (u32 i = 0u; i < 5u; i++) take_w(i);
     __syncwarp();
 #pragma unroll
-    for (u32 j = 0u; j < 5u; j++) copy_w(1u, j, true);
+    for (u32 j = 0u; j < 5u; j++) copy_w(ch0 + 1u, j, true);
     matmul::cp_commit();
     put_w(0u, 0u);
     put_w(0u, 1u);
     put_c(0u);
-    ratio(0u, 0u);
+    ratio(ch0, 0u);
     prim::block_sync();
     ahead(0u, 0u);
     ahead(0u, 1u);
 #pragma unroll 1
-    for (u32 ch = 0u; ch < chunks; ch += 2u) {
+    for (u32 ch = ch0; ch < ch1; ch += 2u) {
 #pragma unroll
         for (u32 s = 0u; s < 32u; s++) slot(ch + (s >> 4u), s >> 4u, s & 15u);
     }
@@ -531,6 +601,11 @@ TESSERA_FN void i8g_ahead(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u3
         for (u32 i = 0u; i < 16u; i++) {
             acc[i >> 3u][2u * h + ((i >> 2u) & 1u)][i & 3u] *= r[h][2u * ((i >> 2u) & 1u) + (i & 1u)];
         }
+    }
+    if constexpr (SPLIT) {
+        u32 tile = by * nblk + bx;
+        if (!i8g_gather(acc, part + u64(tile * ks) * 16384u, cnt + tile, sp, ks, int(m - r0) - int(wm << 6u),
+                        reinterpret_cast<u32*>(raw_smem))) return;
     }
     prefill_store_2pass<2u, 8u, 132u, 64u, 8u, 0u, false>(
         reinterpret_cast<float (*)[132]>(raw_smem), acc, nullptr, nullptr, y, m, n, r0, n0, 0u, wm << 1u,

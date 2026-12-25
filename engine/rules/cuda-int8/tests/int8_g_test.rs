@@ -41,9 +41,9 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
             (24, false),
             (48, true),
             (64, true),
-            (130, true),
-            (140, false),
-            (256, false),
+            (100, true),
+            (200, false),
+            (400, false),
         ]
     } else {
         &[
@@ -59,10 +59,10 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         ]
     };
     for &(r, bf16) in cases {
-        // At 256 rows, blocks of x jump in scale.
+        // At 200 rows, blocks of x jump in scale.
         let step = |i: usize| [1.0, 1e-9, 0.0, 1e-3][i % k / 128 % 4];
         let xr: Vec<f32> = (0..r * k)
-            .map(|i| rng.draw() * if r == 256 { step(i) } else { 1.0 })
+            .map(|i| rng.draw() * if r == 200 { step(i) } else { 1.0 })
             .collect();
         let x = Tensor::f32(vec![r, k], BF16_FORM.roundtrip(&xr));
         let want = run(&graph(k, n, false), from_ref(&w), 0, from_ref(&x)).unwrap();
@@ -110,6 +110,11 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         };
         assert!(diff <= limit, "{name} a8={a8} r={r} diff={diff:.4}");
     }
+}
+
+fn gpu() -> Option<Settings> {
+    let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
+    runs().into_iter().find(cuda)
 }
 
 #[test]
@@ -192,8 +197,7 @@ fn int8_g_parity() {
     }
     check_a8_lower(&p121);
     check_picks(&p121);
-    let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
-    let Some(set) = runs().into_iter().find(cuda) else {
+    let Some(set) = gpu() else {
         return;
     };
     let mut rng = Noise(0);
@@ -204,6 +208,14 @@ fn int8_g_parity() {
     }
     check(&set, &mut rng, 736, 704, "q8_0", 32, false);
     check(&set, &mut rng, 2432, 7168, "q8_0", 32, false);
+}
+
+#[test]
+fn int8_a8_parity() {
+    let Some(set) = gpu() else {
+        return;
+    };
+    let mut rng = Noise(1);
     for (name, g, k, n) in [
         ("q8_0", 32, 2048, 3072),
         ("q8_0", 32, 736, 704),
@@ -226,16 +238,23 @@ fn check_picks(plat: &Platform) {
         (true, [12, 2048, 2048], "sm16_sk", [32 * 4, 1, 256]),
         (true, [12, 8192, 2048], "sm16", [128, 1, 256]),
         (true, [64, 2048, 4096], "sm64_sk", [32 * 3, 1, 256]),
-        (true, [512, 256, 8192], "sm64_sk", [4 * 3, 8, 256]),
-        (true, [128, 2048, 2048], "ahead", [16, 1, 256]),
+        (true, [64, 512, 2048], "sm64_sk", [8 * 8, 1, 256]),
+        (true, [192, 256, 8192], "sm64_sk", [4 * 8, 3, 256]),
+        (true, [512, 256, 8192], "ahead_sk", [2 * 6, 4, 256]),
+        (true, [128, 2048, 2048], "ahead_sk", [16 * 3, 1, 256]),
+        (true, [100, 3072, 2048], "ahead_sk", [24 * 2, 1, 256]),
+        (true, [512, 2048, 2048], "ahead", [16, 4, 256]),
         (false, [12, 256, 8192], "sm16_sk", [8 * 16, 1, 128]),
         (false, [12, 2048, 2048], "sm16_sk", [32 * 8, 1, 256]),
         (false, [12, 248320, 2048], "sm16", [3880, 1, 256]),
         (false, [64, 2048, 4096], "sm64_sk", [32 * 4, 1, 256]),
         (false, [128, 640, 2048], "sm64_sk", [20 * 4, 2, 128]),
         (false, [256, 2048, 2048], "sm64", [32, 4, 256]),
-        (false, [384, 2048, 2048], "ahead", [16, 3, 256]),
-        (false, [72, 8192, 2048], "ahead", [64, 1, 256]),
+        (false, [256, 3072, 2048], "ahead_sk", [24 * 3, 2, 256]),
+        (false, [1024, 2048, 2048], "ahead", [16, 8, 256]),
+        (false, [72, 8192, 2048], "ahead_sk", [64 * 2, 1, 256]),
+        (false, [2048, 256, 8192], "ahead_sk", [2 * 5, 16, 256]),
+        (false, [4096, 256, 8192], "ahead_sk", [2 * 2, 32, 256]),
     ];
     for &(spark, [m, n, k], tile, [across, down, threads]) in cases {
         let mut p = plat.clone();
@@ -284,13 +303,27 @@ fn check_a8_lower(plat: &Platform) {
         ("q8_0", [24, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm32_sk", 3),
         ("q8_0", [24, 2048, 736], [1, 1, 0, 0], [1, 1], "sm32_sk", 2),
         ("q8_0", [48, 2048, 2048], [1, 1, 0, 0], [1, 1], "sm64_sk", 2),
-        ("q8_0", [512, 512, 2048], [1, 1, 0, 0], [1, 1], "ahead", 0),
+        (
+            "q8_0",
+            [512, 512, 2048],
+            [1, 1, 0, 0],
+            [1, 1],
+            "ahead_sk",
+            0,
+        ),
         ("q8_0", [512, 512, 2176], [1, 1, 0, 0], [1, 1], "mm", 0),
         ("int8_g64", [64, 512, 2048], [1, 1, 0, 0], [1, 1], "", 0),
         ("int8_g16", [512, 512, 2048], [1, 1, 0, 0], [1, 0], "", 0),
         ("int8_g128", [512, 512, 2048], [1, 1, 0, 0], [0, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [1, 1, 0, 0], [1, 0], "", 0),
-        ("q8_0", [1024, 256, 8192], [1, 1, 0, 1], [1, 1], "ahead", 0),
+        (
+            "q8_0",
+            [1024, 256, 8192],
+            [1, 1, 0, 1],
+            [1, 1],
+            "ahead_sk",
+            0,
+        ),
         ("q8_0", [1024, 8192, 256], [1, 1, 0, 0], [1, 0], "", 0),
         ("q8_0", [512, 512, 2048], [1, 0, 0, 0], [1, 0], "", 0),
         ("q8_0", [1024, 256, 8192], [0, 0, 1, 0], [0, 0], "", 0),

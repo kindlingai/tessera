@@ -540,18 +540,6 @@ constexpr u32 SM_W = I8G_SM_WARPS;
 constexpr u32 SM_N = SM_W * 16u;
 constexpr u32 SM_S = SM_N + 4u;
 
-TESSERA_FN void i8g_st_cg4(float* p, float4 v) {
-    asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
-}
-
-TESSERA_FN float4 i8g_ld_cg4(const float* p) {
-    float4 v;
-    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
-    return v;
-}
-
 constexpr u32 SM_SW_N = (I8G_SM_CS == 0u) ? 2u : 1u;
 constexpr u32 SM_SW_S = (I8G_SM_CS == 2u) ? (2u * CB) : RS;
 constexpr u32 SM_SX_W = I8G_A8 ? 32u : 64u;
@@ -940,7 +928,13 @@ extern "C" __global__ __launch_bounds__(I8G_MM_THREADS, I8G_MM_BLK) void tessera
 extern "C" __global__ __launch_bounds__(256, 1) void tessera_i8g_ahead(
     const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k) {
     extern __shared__ __align__(16) u8 raw_smem[];
-    i8g_ahead(x, w, y, m, n, k, I8G_SW, raw_smem);
+    i8g_ahead<false>(x, w, y, m, n, k, I8G_SW, raw_smem, 1u, nullptr, nullptr);
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void tessera_i8g_ahead_sk(
+    const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k, u32 ks, float* part, u32* cnt) {
+    extern __shared__ __align__(16) u8 raw_smem[];
+    i8g_ahead<true>(x, w, y, m, n, k, I8G_SW, raw_smem, ks, part, cnt);
 }
 #endif
 
