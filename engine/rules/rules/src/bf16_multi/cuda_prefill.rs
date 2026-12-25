@@ -247,20 +247,24 @@ fn cmpf_emits_at(k: &CudaMultiPf, output: usize, form: &dyn Stored) -> bool {
 
 fn cmpf_launches(k: &CudaMultiPf, step: &Step) -> Vec<Launch> {
     let c = k.g.count();
+    let mut ord: [usize; MAX_OUTS] = std::array::from_fn(|i| i);
+    ord[..c].sort_by_key(|&i| !k.g.ns[i].is_multiple_of(4));
+    let mut ym = 0u32;
     let mut args = Vec::with_capacity(4 + 6 * MAX_OUTS);
     args.push(step.read(0));
-    args.extend((0..MAX_OUTS).map(|i| step.read(1 + i.min(c - 1))));
-    args.extend((0..MAX_OUTS).map(|i| step.out_at(i.min(c - 1))));
-    args.extend((0..MAX_OUTS).map(|i| Arg::count(if i < c { k.g.ns[i] } else { 0 })));
+    args.extend((0..MAX_OUTS).map(|j| step.read(1 + ord[j.min(c - 1)])));
+    args.extend((0..MAX_OUTS).map(|j| step.out_at(ord[j.min(c - 1)])));
+    args.extend((0..MAX_OUTS).map(|j| Arg::count(if j < c { k.g.ns[ord[j]] } else { 0 })));
     args.extend([Arg::count(k.rows), Arg::count(k.k)]);
-    for i in 0..MAX_OUTS {
+    for (j, &s) in ord.iter().enumerate() {
+        ym |= u32::from(j < c && k.g.y_bf16(s)) << j;
         args.extend([
-            Arg::count(k.g.modes[i] as usize),
-            Arg::value(&k.g.a[i]),
-            Arg::value(&k.g.b[i]),
+            Arg::count(k.g.modes[s] as usize),
+            Arg::value(&k.g.a[s]),
+            Arg::value(&k.g.b[s]),
         ]);
     }
-    args.push(Arg::count(k.g.y_mask as usize));
+    args.push(Arg::count(ym as usize));
     vec![Launch {
         args,
         shape: k.grid_shape(),

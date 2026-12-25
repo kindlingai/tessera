@@ -351,7 +351,7 @@ TESSERA_FN void cmpf_run(const void* __restrict__ xp, CPF_PARMS) {
     u32 sc4 = (tid & (VEC_C - 1u)) << 2u, sr = tid / VEC_C, col = c0 + sc4;
     if (col >= total_n) return;
     CpfOut s0; cpf_out_at(col, s0, CPF_ARGS);
-    if ((col + 4u <= total_n) && (s0.local + 4u <= s0.n) && ((s0.n & 3u) == 0u)) {
+    if ((col + 4u <= total_n) && (s0.local + 4u <= s0.n) && ((s0.n & 3u) == 0u) && ((s0.local & 3u) == 0u)) {
 #pragma unroll
         for (u32 dr = 0u; dr < BM; dr += RSTEP) {
             u32 row = r0 + sr + dr;
