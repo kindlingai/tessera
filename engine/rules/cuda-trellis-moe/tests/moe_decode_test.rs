@@ -189,6 +189,17 @@ fn decode_moe_selection() {
         let want = (dims[3] / 128) * 2 * sk;
         assert_eq!(grid(&p, "picked_trellis_dec_fc1").1, want);
     }
+    let d_k6 = moe_dev(&gb10, Compute::Bf16, "trellis_k6_mul1_f16", true);
+    let g_q4 = moe_graph(
+        moe_spec([256, 8, 2048, 512], [true, true], None, true),
+        None,
+    );
+    for m in [8u64, 16] {
+        let p = low(&g_q4, m, &d_k6);
+        assert!(plan_entries(&p).contains(&"dec_fc1_k6_mul1_f16_v3"));
+        assert!(has_def(&p, "dec_fc1_k6_mul1_f16_v3", "#define DEC_CHUNK 2"));
+        assert_eq!(smem_of(&p, "dec_fc1_k6_mul1_f16_v3"), Some(28_688));
+    }
 }
 #[test]
 fn decode_moe_knobs() {

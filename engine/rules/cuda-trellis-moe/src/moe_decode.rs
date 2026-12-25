@@ -50,7 +50,8 @@ fn fc1_pick(k: &DecFc1) -> Pick {
         } else {
             pick_wt_words(p, &codes, k.knobs.q7x_smem)
         };
-        p.smem = dec_smem_for(wt, k.knobs.eff_chunk(), k.knobs.eff_tma(1, p), false)[0];
+        let chunk = k.knobs.eff_chunk_for(p, wt);
+        p.smem = dec_smem_for(wt, chunk, k.knobs.eff_tma(1, p), false)[0];
     }
     p
 }

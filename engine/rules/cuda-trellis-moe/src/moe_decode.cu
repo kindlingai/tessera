@@ -254,23 +254,39 @@ static __device__ __forceinline__ void dec_fc1_body(
 #if DEC_USE_REG8
             } else if constexpr (REG8) {
                 prim::block_sync();
-                u32 xstep = c_one ? 64u : 512u;
-                for (u32 g = 0u; g < nb; g++) {
-                    bool has_nxt = (c0 + g + 1u < k_end);
-                    const u8* wn = wg + sG;
-                    dec_reg8_chunk<BOOK>(wg, wn, has_nxt, pol, sm.k.btab + g * xstep, lane, c_one, raw_w, acc);
-                    wg = wn;
+                if (c_one) {
+                    for (u32 g = 0u; g < nb; g++) {
+                        const u8* wn = wg + sG;
+                        dec_reg8_chunk<BOOK, true>(wg, wn, c0 + g + 1u < k_end, pol,
+                                                   sm.k.btab + g * 64u, lane, raw_w, acc);
+                        wg = wn;
+                    }
+                } else {
+                    for (u32 g = 0u; g < nb; g++) {
+                        const u8* wn = wg + sG;
+                        dec_reg8_chunk<BOOK, false>(wg, wn, c0 + g + 1u < k_end, pol,
+                                                    sm.k.btab + g * 512u, lane, raw_w, acc);
+                        wg = wn;
+                    }
                 }
 #endif
 #if DEC_USE_REG12
             } else if constexpr (REG12) {
                 prim::block_sync();
-                u32 xstep = c_one ? 64u : 512u;
-                for (u32 g = 0u; g < nb; g++) {
-                    bool has_nxt = (c0 + g + 1u < k_end);
-                    const u8* wn = wg + sG;
-                    dec_reg12_chunk<BOOK>(wg, wn, has_nxt, pol, sm.k.btab + g * xstep, lane, c_one, rm12, raw12, acc);
-                    wg = wn;
+                if (c_one) {
+                    for (u32 g = 0u; g < nb; g++) {
+                        const u8* wn = wg + sG;
+                        dec_reg12_chunk<BOOK, true>(wg, wn, c0 + g + 1u < k_end, pol,
+                                                    sm.k.btab + g * 64u, lane, rm12, raw12, acc);
+                        wg = wn;
+                    }
+                } else {
+                    for (u32 g = 0u; g < nb; g++) {
+                        const u8* wn = wg + sG;
+                        dec_reg12_chunk<BOOK, false>(wg, wn, c0 + g + 1u < k_end, pol,
+                                                     sm.k.btab + g * 512u, lane, rm12, raw12, acc);
+                        wg = wn;
+                    }
                 }
 #endif
             } else if constexpr (FC1_PAR) {
@@ -617,6 +633,7 @@ static __device__ __forceinline__ void dec_down_body(
     constexpr bool REG12 = (DEC_USE_REG12 != 0) && !DUAL && (K2 == 12u) && (BOOK == trellis::BOOK_MUL1_F16);
     constexpr bool Q7X_PAR = (DEC_DOWN_PAR != 0) && !DUAL && (BOOK == trellis::BOOK_Q7X) && (DEC_Q7X_SMEM != 0) && (K2 <= 4u);
     constexpr bool TMA_W = (DEC_USE_TMA != 0) && !Q7X_DIR && !REG8 && !REG12 && !Q7X_PAR;
+    (void)TMA_W;
     if constexpr (Q7X_DIR) {
         (void)aln0;
         const u8* wg0 = trellis::q7x_warp_ptr<K2>(gb0, j, lane);
@@ -690,15 +707,15 @@ static __device__ __forceinline__ void dec_down_body(
         }
 #if DEC_USE_REG8
     } else if constexpr (REG8) {
-        (void)aln0; (void)bbuf;
+        (void)aln0; (void)bbuf; (void)n_v4;
         dec_down_reg8<BOOK, WT_WORDS>(
-            base0, bbase, sG, bstride, chunks, n_v4, compact, tid, j, lane, sm, acc0);
+            base0, bbase, sG, bstride, chunks, compact, tid, j, lane, sm, acc0);
 #endif
 #if DEC_USE_REG12
     } else if constexpr (REG12) {
-        (void)aln0; (void)bbuf;
+        (void)aln0; (void)bbuf; (void)n_v4;
         dec_down_reg12<BOOK, WT_WORDS>(
-            base0, bbase, sG, bstride, chunks, n_v4, compact, tid, j, lane, sm, acc0);
+            base0, bbase, sG, bstride, chunks, compact, tid, j, lane, sm, acc0);
 #endif
 #if DEC_USE_TMA
     } else if constexpr (TMA_W) {

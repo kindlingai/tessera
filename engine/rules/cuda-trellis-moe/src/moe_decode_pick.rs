@@ -207,6 +207,14 @@ impl DecKnobs {
     pub(crate) fn eff_chunk(self) -> usize {
         self.chunks[0].unwrap_or(4)
     }
+    /// Effective `fc1` chunk count for `p` with `wt` words.
+    pub(crate) fn eff_chunk_for(self, p: Pick, wt: usize) -> usize {
+        self.chunks[0].unwrap_or(if !self.eff_reg(1, p) && wt >= 3072 {
+            2
+        } else {
+            4
+        })
+    }
     /// Whether `p` uses the `K2 == 8` register-direct path as `kind`.
     pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
         self.reg8 && matches!(kind, 1 | 2) && p.k2 == Some(8) && p.book != 6
@@ -268,11 +276,14 @@ impl DecKnobs {
         }
     }
     /// Appends the defines `p` reads as `kind`.
-    fn push(self, kind: usize, p: Pick, defs: &mut Vec<(&'static str, usize)>) {
+    fn push(self, kind: usize, p: Pick, wt: usize, defs: &mut Vec<(&'static str, usize)>) {
         if let (def, Some(v)) = self.blk(kind, p) {
             defs.push((def, v));
         }
-        for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], self.chunks) {
+        let chunk = self.chunks[0]
+            .or_else(|| (kind == 1 && !self.eff_reg(1, p) && wt >= 3072).then_some(2));
+        for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], [chunk, self.chunks[1]])
+        {
             defs.extend(c.filter(|_| kind == 1).map(|c| (def, c)));
         }
         if let Some(ev) = self.evict {
@@ -488,7 +499,12 @@ pub(super) fn dec_source(kind: usize, p: Pick, codes: &[(u32, u32)], knobs: DecK
     } else {
         push_dec_prune(&mut defs, p);
     }
-    knobs.push(kind, p, &mut defs);
+    let wt = if knobs.eff_reg(kind, p) {
+        0
+    } else {
+        pick_wt_words(p, codes, knobs.q7x_smem)
+    };
+    knobs.push(kind, p, wt, &mut defs);
     moe_decode_source_with(p.entry, defs)
 }
 

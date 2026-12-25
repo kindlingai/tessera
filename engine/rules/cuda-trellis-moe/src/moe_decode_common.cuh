@@ -447,40 +447,40 @@ static __device__ __forceinline__ u64 dec_reg_pol(bool evict) {
     return 0ull;
 #endif
 }
+template <bool COMPACT>
 static __device__ __forceinline__ void dec_reg_preload_btab(
-    const u32* bbase, u32 bstride, u32 n_c, u32 n_v4, bool compact, u32 tid, u32* sm_btab) {
-    u32 stride = compact ? 64u : 512u;
-    u32 sh = compact ? 4u : 7u;
-    u32 mask = n_v4 - 1u;
-    u32 total_v4 = n_c * n_v4;
+    const u32* bbase, u32 bstride, u32 n_c, u32 tid, u32* sm_btab) {
+    constexpr u32 STRIDE = COMPACT ? 64u : 512u, N_V4 = COMPACT ? 16u : 128u;
+    constexpr u32 SH = COMPACT ? 4u : 7u, MASK = N_V4 - 1u;
+    u32 total_v4 = n_c * N_V4;
     for (u32 i = tid; i < total_v4; i += DEC_THREADS) {
-        u32 ck = i >> sh, sub = i & mask;
-        reinterpret_cast<uint4*>(sm_btab + ck * stride)[sub] =
+        u32 ck = i >> SH, sub = i & MASK;
+        reinterpret_cast<uint4*>(sm_btab + ck * STRIDE)[sub] =
             reinterpret_cast<const uint4*>(bbase + u64(ck) * bstride)[sub];
     }
     prim::block_sync();
 }
-template <u32 WT_WORDS, typename StepFn>
+template <bool COMPACT, u32 WT_WORDS, typename StepFn>
 static __device__ __forceinline__ void dec_down_reg_loop(
-    const u32* bbase, u32 bstride, u32 n_c, u32 n_v4, bool compact, u32 tid,
-    dec_down_smem<WT_WORDS>& sm, StepFn step) {
+    const u32* bbase, u32 bstride, u32 n_c, u32 tid, dec_down_smem<WT_WORDS>& sm, StepFn step) {
 #if DEC_EARLY_PDL
     TESSERA_PDL();
 #endif
     if (n_c == 0u) return;
-    if ((compact && n_c <= 32u) || (!compact && n_c <= 4u)) {
-        dec_reg_preload_btab(bbase, bstride, n_c, n_v4, compact, tid, sm.k.btab[0]);
-        u32 stride = compact ? 64u : 512u;
-        for (u32 ci = 0u; ci < n_c; ci++) step(ci + 1u < n_c, sm.k.btab[0] + ci * stride);
+    constexpr u32 MAX_PRE = COMPACT ? 32u : 4u, STRIDE = COMPACT ? 64u : 512u;
+    constexpr u32 N_V4 = COMPACT ? 16u : 128u;
+    if (n_c <= MAX_PRE) {
+        dec_reg_preload_btab<COMPACT>(bbase, bstride, n_c, tid, sm.k.btab[0]);
+        for (u32 ci = 0u; ci < n_c; ci++) step(ci + 1u < n_c, sm.k.btab[0] + ci * STRIDE);
         return;
     }
     u32 bbuf = 0u;
-    uint4 b4 = (tid < n_v4) ? reinterpret_cast<const uint4*>(bbase)[tid] : make_uint4(0u, 0u, 0u, 0u);
+    uint4 b4 = (tid < N_V4) ? reinterpret_cast<const uint4*>(bbase)[tid] : make_uint4(0u, 0u, 0u, 0u);
     for (u32 ci = 0u; ci < n_c; ci++) {
-        if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
+        if (tid < N_V4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
         prim::block_sync();
         bool more = (ci + 1u < n_c);
-        if (more && tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase + u64(ci + 1u) * bstride)[tid];
+        if (more && tid < N_V4) b4 = reinterpret_cast<const uint4*>(bbase + u64(ci + 1u) * bstride)[tid];
         step(more, sm.k.btab[bbuf]);
         bbuf ^= 1u;
     }
@@ -505,13 +505,12 @@ static __device__ __forceinline__ void dec_reg8_load4(const u8* wp, u64 pol, u32
     raw[2] = dec_ld_w256(wp + 2048u, pol);
     raw[3] = dec_ld_w256(wp + 3072u, pol);
 }
-template <u32 BOOK>
+template <u32 BOOK, bool COMPACT>
 static __device__ __forceinline__ void dec_reg8_chunk(
     const u8* wp, const u8* wp_nxt, bool has_nxt, u64 pol, const u32* btab, u32 lane,
-    bool compact, u32 raw[4], float acc[1][4]) {
+    u32 raw[4], float acc[1][4]) {
     trellis::word_map wm = {(lane + 31u) & 31u, lane, 20u};
-    const u32* pb = btab + (lane << 1u);
-    bool act = (lane < 4u);
+    const u32* pb = btab + ((COMPACT ? (lane & 3u) : lane) << 1u);
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
         u32 cur = raw[u & 3u];
@@ -519,26 +518,31 @@ static __device__ __forceinline__ void dec_reg8_chunk(
         else if (has_nxt) raw[u & 3u] = dec_ld_w256(wp_nxt + (u - 4u) * 1024u, pol);
         u32 fa[4];
         trellis::decode_word<4u, BOOK>(cur, wm, fa);
-        uint2 b2 = compact
-            ? (act ? *reinterpret_cast<const uint2*>(pb + u * 8u) : make_uint2(0u, 0u))
-            : *reinterpret_cast<const uint2*>(pb + u * 64u);
+        uint2 b2 = *reinterpret_cast<const uint2*>(pb + u * (COMPACT ? 8u : 64u));
         u32 fb[2] = {b2.x, b2.y};
         trellis::mma_m16n8k16(acc[0], fa, fb);
     }
 }
+template <u32 BOOK, bool COMPACT, u32 WT_WORDS>
+static __device__ __forceinline__ void dec_down_reg8_run(
+    const u8* wp, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u64 pol, u32 tid, u32 lane,
+    dec_down_smem<WT_WORDS>& sm, u32 raw_w[4], float acc0[1][4]) {
+    dec_down_reg_loop<COMPACT>(bbase, bstride, n_c, tid, sm, [&](bool more, const u32* bt) {
+        const u8* wn = wp + sG;
+        dec_reg8_chunk<BOOK, COMPACT>(wp, wn, more, pol, bt, lane, raw_w, acc0);
+        wp = wn;
+    });
+}
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg8(
-    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u32 n_v4, bool compact,
+    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact,
     u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     const u8* wp = base0 + ((j << 5u) + lane) * 4u;
     u64 pol = dec_reg_pol(DEC_EVICT != 0);
     u32 raw_w[4];
     if (n_c > 0u) dec_reg8_load4(wp, pol, raw_w);
-    dec_down_reg_loop(bbase, bstride, n_c, n_v4, compact, tid, sm, [&](bool more, const u32* bt) {
-        const u8* wn = wp + sG;
-        dec_reg8_chunk<BOOK>(wp, wn, more, pol, bt, lane, compact, raw_w, acc0);
-        wp = wn;
-    });
+    if (compact) dec_down_reg8_run<BOOK, true>(wp, bbase, sG, bstride, n_c, pol, tid, lane, sm, raw_w, acc0);
+    else dec_down_reg8_run<BOOK, false>(wp, bbase, sG, bstride, n_c, pol, tid, lane, sm, raw_w, acc0);
 }
 #endif
 
@@ -574,12 +578,12 @@ static __device__ __forceinline__ void dec_reg12_load3(
         raw[2] = dec_ld_w256_v2(wp + 3072u, pol);
     }
 }
-template <u32 BOOK>
+template <u32 BOOK, bool COMPACT>
 static __device__ __forceinline__ void dec_reg12_chunk(
     const u8* wp, const u8* wp_nxt, bool has_nxt, u64 pol, const u32* btab, u32 lane,
-    bool compact, const dec_reg12_map& rm, uint2 raw[3], float acc[1][4]) {
-    const u32* pb = btab + (lane << 1u);
-    bool act = (lane < 4u), load_lane = (lane < 24u);
+    const dec_reg12_map& rm, uint2 raw[3], float acc[1][4]) {
+    const u32* pb = btab + ((COMPACT ? (lane & 3u) : lane) << 1u);
+    bool load_lane = (lane < 24u);
 #pragma unroll
     for (u32 u = 0u; u < 8u; u++) {
         uint2 cur = raw[u % 3u];
@@ -599,27 +603,36 @@ static __device__ __forceinline__ void dec_reg12_chunk(
         fa[1] = trellis::decode_pair<BOOK>(trellis::shf_l(lo, hi, 24u) >> 16u,
                                            trellis::shf_l(lo, hi, 30u) >> 16u);
         fa[3] = trellis::decode_pair<BOOK>((lo >> 12u) & 0xFFFFu, (lo >> 6u) & 0xFFFFu);
-        uint2 b2 = compact
-            ? (act ? *reinterpret_cast<const uint2*>(pb + u * 8u) : make_uint2(0u, 0u))
-            : *reinterpret_cast<const uint2*>(pb + u * 64u);
+        uint2 b2 = *reinterpret_cast<const uint2*>(pb + u * (COMPACT ? 8u : 64u));
         u32 fb[2] = {b2.x, b2.y};
         trellis::mma_m16n8k16(acc[0], fa, fb);
     }
+    uint2 t0 = raw[2];
+    raw[2] = raw[1];
+    raw[1] = raw[0];
+    raw[0] = t0;
+}
+template <u32 BOOK, bool COMPACT, u32 WT_WORDS>
+static __device__ __forceinline__ void dec_down_reg12_run(
+    const u8* wp, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u64 pol, u32 tid, u32 lane,
+    const dec_reg12_map& rm, dec_down_smem<WT_WORDS>& sm, uint2 raw_w[3], float acc0[1][4]) {
+    dec_down_reg_loop<COMPACT>(bbase, bstride, n_c, tid, sm, [&](bool more, const u32* bt) {
+        const u8* wn = wp + sG;
+        dec_reg12_chunk<BOOK, COMPACT>(wp, wn, more, pol, bt, lane, rm, raw_w, acc0);
+        wp = wn;
+    });
 }
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg12(
-    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u32 n_v4, bool compact,
+    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact,
     u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     const u8* wp = base0 + j * 192u + lane * 8u;
     u64 pol = dec_reg_pol(DEC_EVICT != 0);
     dec_reg12_map rm = make_reg12_map(lane);
     uint2 raw_w[3];
     if (n_c > 0u) dec_reg12_load3(wp, lane, pol, raw_w);
-    dec_down_reg_loop(bbase, bstride, n_c, n_v4, compact, tid, sm, [&](bool more, const u32* bt) {
-        const u8* wn = wp + sG;
-        dec_reg12_chunk<BOOK>(wp, wn, more, pol, bt, lane, compact, rm, raw_w, acc0);
-        wp = wn;
-    });
+    if (compact) dec_down_reg12_run<BOOK, true>(wp, bbase, sG, bstride, n_c, pol, tid, lane, rm, sm, raw_w, acc0);
+    else dec_down_reg12_run<BOOK, false>(wp, bbase, sG, bstride, n_c, pol, tid, lane, rm, sm, raw_w, acc0);
 }
 #endif
 
