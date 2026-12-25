@@ -3,6 +3,7 @@ use super::moe_decode_pick::{
 };
 use super::moe_prefill::{PrefillMoeTune, pf_pick_for, push_pf_prune};
 use super::{Pick, plan_target};
+use crate::U32_MOST;
 use tessera_graph::{Dim, DimName::Rows, Graph};
 use tessera_lower::kept::Dense;
 use tessera_lower::{Pins, Tree};
@@ -23,7 +24,7 @@ fn scoped_moe_knobs() {
     let g = linear(&[Dim::bounded(Rows, 64)], 128, 128);
     for (chip, rpe, sw, fsk, fsk_wide, dec) in [
         ("sm_120", 1, 0, 0, 4, (32, 2, 2)),
-        ("sm_121", 2, 1, 8, 6, (32, 2, 2)),
+        ("sm_121", 2, 1, 8, 6, (U32_MOST as usize, 2, 2)),
         ("sm_90", 0, 0, 0, 0, (8, 0, 4)),
     ] {
         let t = chip_tree(&g, 512, chip, &[] as &[&str]);
