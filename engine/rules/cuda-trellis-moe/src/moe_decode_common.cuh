@@ -586,6 +586,7 @@ static __device__ __forceinline__ void dec_reg12_chunk(
     raw[1] = raw[0];
     raw[0] = t0;
 }
+// K2=12 base0 is 16B-aligned. Offset j*192+lane*8 stays 8B-aligned.
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg12(
     const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact,

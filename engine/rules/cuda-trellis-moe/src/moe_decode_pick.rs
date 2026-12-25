@@ -8,11 +8,7 @@ use tessera_lower::{Source, Tree};
 
 const MOE_DECODE: &str = include_str!("moe_decode.cu");
 pub(super) const fn dec_smem(wt: usize) -> [usize; 3] {
-    let fc1 = if wt == 0 {
-        2048 * 4
-    } else {
-        (2048 + 2 * wt) * 4
-    };
+    let fc1 = (2048 + 2 * wt) * 4;
     let down = (2 * wt + 2 * 512) * 4;
     [fc1, down, down]
 }
@@ -103,8 +99,8 @@ tessera_lower::knob_table! {
     fc1_par = 0, knob 0..=1;
     wide_par = 0, knob 0..=1;
     tma = 0, knob 0..=1;
-    reg8 = 0, knob 0..=2;
-    reg12 = 0, knob 0..=2;
+    reg8 = 0, knob 0..=1;
+    reg12 = 0, knob 0..=1;
     reg_down_min_rows = 1, knob 1..=U32_MOST;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
@@ -128,8 +124,8 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
-    reg8 = 2, chip "sm_120";
-    reg12 = 2, chip "sm_120";
+    reg8 = 1, chip "sm_120";
+    reg12 = 1, chip "sm_120";
     reg_down_min_rows = 4, chip "sm_120";
     reg_down_min_blocks = 5, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
@@ -174,8 +170,8 @@ pub(crate) struct DecKnobs {
     pub(crate) fc1_par: bool,
     pub(crate) wide_par: bool,
     pub(crate) tma: bool,
-    pub(crate) reg8: usize,
-    pub(crate) reg12: usize,
+    pub(crate) reg8: bool,
+    pub(crate) reg12: bool,
     pub(crate) fused_gu_all: bool,
 }
 impl DecKnobs {
@@ -197,8 +193,8 @@ impl DecKnobs {
             fc1_par: tune.fc1_par() != 0,
             wide_par: tune.wide_par() != 0,
             tma: tune.tma() != 0,
-            reg8: tune.reg8(),
-            reg12: tune.reg12(),
+            reg8: tune.reg8() != 0,
+            reg12: tune.reg12() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
     }
@@ -208,23 +204,22 @@ impl DecKnobs {
     }
     /// Effective `fc1` chunk count for `p` with `wt` words.
     pub(crate) fn eff_chunk_for(self, p: Pick, wt: usize) -> usize {
-        self.chunks[0].unwrap_or(if self.tma && !self.eff_reg(1, p) && wt >= 3072 {
+        if let Some(c) = self.chunks[0] {
+            return c;
+        }
+        if self.eff_tma(1, p) && dec_smem_for(wt, 4, true, false)[0] > 32 * 1024 {
             2
         } else {
             4
-        })
+        }
     }
-    /// Whether `p` uses the `K2 == 8` register-direct path as `kind`.
+    /// Whether `p` uses the `K2 == 8` register-direct down path.
     pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
-        p.k2 == Some(8)
-            && p.book != 6
-            && ((self.reg8 == 1 && matches!(kind, 1 | 2)) || (self.reg8 == 2 && kind == 2))
+        self.reg8 && kind == 2 && p.k2 == Some(8) && p.book != 6
     }
-    /// Whether `p` uses the `K2 == 12` register-direct path as `kind`.
+    /// Whether `p` uses the `K2 == 12` register-direct down path.
     pub(crate) fn eff_reg12(self, kind: usize, p: Pick) -> bool {
-        p.k2 == Some(12)
-            && p.book == 5
-            && ((self.reg12 == 1 && matches!(kind, 1 | 2)) || (self.reg12 == 2 && kind == 2))
+        self.reg12 && kind == 2 && p.k2 == Some(12) && p.book == 5
     }
     /// Whether `p` uses any warp-register-direct weight path as `kind`.
     pub(crate) fn eff_reg(self, kind: usize, p: Pick) -> bool {
@@ -258,11 +253,7 @@ impl DecKnobs {
             return (def, self.fc1_gu_blk);
         }
         if self.eff_reg(kind, p) {
-            return if kind == 1 {
-                ("DEC_FC1_K3_BLK", self.fc1_k3_blk)
-            } else {
-                ("DEC_REG_DOWN_BLK", self.reg_down_blk.or(self.k3_blk))
-            };
+            return ("DEC_REG_DOWN_BLK", self.reg_down_blk.or(self.k3_blk));
         }
         let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
@@ -271,7 +262,10 @@ impl DecKnobs {
             (_, 0, None) | (_, 5, Some(10 | 12)) | (true, 3, Some(9)) => {
                 ("DEC_GEN_BLK", self.gen_blk)
             }
-            (true, 0 | 1 | 2 | 4, Some(8)) | (_, 2, None) => ("DEC_PMCGX_BLK", self.pmcgx_blk),
+            (true, 0 | 1 | 2 | 4, Some(8)) if !self.eff_tma(1, p) => {
+                ("DEC_PMCGX_BLK", self.pmcgx_blk)
+            }
+            (_, 2, None) => ("DEC_PMCGX_BLK", self.pmcgx_blk),
             (true, _, Some(_)) => ("DEC_FC1_K3_BLK", wide_or(self.fc1_k3_blk)),
             (_, 4 | 6, None) if kind == 2 => ("DEC_K3_BLK", wide_or(self.k3_blk)),
             (_, _, None) => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
@@ -283,8 +277,10 @@ impl DecKnobs {
         if let (def, Some(v)) = self.blk(kind, p) {
             defs.push((def, v));
         }
-        let chunk = self.chunks[0]
-            .or_else(|| (kind == 1 && self.tma && !self.eff_reg(1, p) && wt >= 3072).then_some(2));
+        let chunk = self.chunks[0].or_else(|| {
+            let c = self.eff_chunk_for(p, wt);
+            (kind == 1 && c != 4).then_some(c)
+        });
         for (def, c) in std::iter::zip(["DEC_CHUNK", "DEC_COMPACT_CHUNK"], [chunk, self.chunks[1]])
         {
             defs.extend(c.filter(|_| kind == 1).map(|c| (def, c)));
@@ -529,7 +525,7 @@ macro_rules! dec_gu_fast {
         [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), (2048 + 2 * $wt) * 4)),*]
     };
 }
-const DEC_GU_FAST: [((u32, u32), &str, usize); 24] = dec_gu_fast![
+const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -549,8 +545,6 @@ const DEC_GU_FAST: [((u32, u32), &str, usize); 24] = dec_gu_fast![
     (5, 4, "k2_mul1_f16", 1024),
     (5, 6, "k3_mul1_f16", 1536),
     (5, 8, "k4_mul1_f16", 2048),
-    (5, 10, "k5_mul1_f16", 2560),
-    (5, 12, "k6_mul1_f16", 3072),
     (6, 3, "k0p75_q7x", 384),
     (6, 4, "k1_q7x", 512),
     (6, 5, "k1p25_q7x", 640)

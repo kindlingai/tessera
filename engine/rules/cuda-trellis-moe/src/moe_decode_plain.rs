@@ -110,8 +110,8 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     let knobs = DecKnobs::read(tune);
     let mut down_knobs = knobs;
     if c.rows < tune.reg_down_min_rows() {
-        down_knobs.reg8 = 0;
-        down_knobs.reg12 = 0;
+        down_knobs.reg8 = false;
+        down_knobs.reg12 = false;
     }
     let dual_ob = tune.dual_ob_min_rows().is_some_and(|v| c.rows >= v);
     let down_k = DecDown {
