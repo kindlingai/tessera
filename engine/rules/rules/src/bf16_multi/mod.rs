@@ -167,7 +167,7 @@ fn multi_needs(k: &Bf16Multi) -> Needs {
         (
             if k.narrow {
                 k.warps * k.rows * k.narrow_cols * if k.swiglu { 8 } else { 4 }
-                    + if !k.swiglu && k.rows > 1 && k.narrow_cols == 1 && k.ks == 1 {
+                    + if !k.swiglu && k.rows > 8 && k.narrow_cols == 1 && k.ks == 1 {
                         32
                     } else {
                         0

@@ -50,7 +50,6 @@ fn pf_source(entry: &'static str, mb: Option<usize>) -> Source {
 fn pf_load(
     tile: (usize, usize, usize, usize),
     k: usize,
-    smem: usize,
     reads: Vec<f64>,
     written: f64,
     (groups, loads, flops_mul): (usize, f64, usize),
@@ -63,7 +62,6 @@ fn pf_load(
         reads,
         written,
         flight: 1024.0,
-        group_bytes: smem as f64,
         trip: Ops {
             bf16_flops: (bm * bn * BK * 2 * flops_mul / threads) as f64,
             loads,
@@ -71,6 +69,7 @@ fn pf_load(
             fresh: 1.0,
             ..Ops::default()
         },
+        ..Load::default()
     })
 }
 
@@ -144,7 +143,6 @@ fn swpf_load(k: &CudaSwigluPf, _: usize) -> Option<Load> {
     pf_load(
         (bm, 64, 256, BK),
         k.k,
-        k.smem(),
         vec![(xe * k.rows * k.k) as f64, wb, wb],
         (ye * k.rows * k.n) as f64,
         (groups, if k.bm128 { 4.0 } else { 3.0 }, 2),
@@ -284,7 +282,6 @@ fn cmpf_load(k: &CudaMultiPf, _: usize) -> Option<Load> {
     pf_load(
         (bm, bn, th, BK),
         k.k,
-        k.smem(),
         reads,
         written as f64,
         (groups, if k.tile == 1 { 2.0 } else { 3.0 }, 1),

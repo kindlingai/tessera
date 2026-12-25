@@ -66,17 +66,17 @@ static __device__ __forceinline__ float nm_dot_col(
     for (; i + STEP < k; i += (STEP << 1u)) {
         uint4 wv0 = __ldg(reinterpret_cast<const uint4*>(wr + i));
         uint4 wv1 = __ldg(reinterpret_cast<const uint4*>(wr + i + STEP));
-        float4 x00, x01, x10, x11;
-        nm_load_x8<X_BF16>(xrb, xrf, i, x00, x01);
-        nm_load_x8<X_BF16>(xrb, xrf, i + STEP, x10, x11);
-        acc0 = nm_dot8_acc(acc0, x00, x01, wv0);
-        acc1 = nm_dot8_acc(acc1, x10, x11, wv1);
+        float4 x0, x1;
+        nm_load_x8<X_BF16>(xrb, xrf, i, x0, x1);
+        acc0 = nm_dot8_acc(acc0, x0, x1, wv0);
+        nm_load_x8<X_BF16>(xrb, xrf, i + STEP, x0, x1);
+        acc1 = nm_dot8_acc(acc1, x0, x1, wv1);
     }
     if (i < k) {
         uint4 wv0 = __ldg(reinterpret_cast<const uint4*>(wr + i));
-        float4 x00, x01;
-        nm_load_x8<X_BF16>(xrb, xrf, i, x00, x01);
-        acc0 = nm_dot8_acc(acc0, x00, x01, wv0);
+        float4 x0, x1;
+        nm_load_x8<X_BF16>(xrb, xrf, i, x0, x1);
+        acc0 = nm_dot8_acc(acc0, x0, x1, wv0);
     }
     return acc0 + acc1;
 }
@@ -137,7 +137,14 @@ static __device__ __forceinline__ void nm_elem_body(
     const u16* wr = w + u64(col) * k;
     const u16* xrb = static_cast<const u16*>(xp) + u64(row) * k;
     const float* xrf = static_cast<const float*>(xp) + u64(row) * k;
-    float ws = nm_warp_sum(nm_dot_col<X_BF16, 2048u>(xrb, xrf, wr, tid << 3u, k));
+    float acc = 0.0f;
+    for (u32 i = tid << 3u; i < k; i += 2048u) {
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(wr + i));
+        float4 x0, x1;
+        nm_load_x8<X_BF16>(xrb, xrf, i, x0, x1);
+        acc = nm_dot8_acc(acc, x0, x1, wv);
+    }
+    float ws = nm_warp_sum(acc);
     if (lane == 0u) sm[warp] = ws;
     prim::block_sync();
     if (tid == 0u) {

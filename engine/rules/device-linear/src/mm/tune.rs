@@ -40,7 +40,7 @@ tessera_lower::knob_table! {
     bf128x128_min_n = 256, knob 128..=4096;
     bf128x128_min_n = 384, chip "sm_121";
     bf128x128_min_ctas = 48, knob 1..=8192;
-    bf128x128_min_ctas = 376, chip "sm_120";
+    bf128x128_min_ctas = 188, chip "sm_120";
     bf128x128_min_ctas = 96, chip "sm_121";
 }
 
