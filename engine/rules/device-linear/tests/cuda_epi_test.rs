@@ -124,7 +124,10 @@ fn cuda_epi_gpu_parity() {
         }
         let mut dev = Device::default().on(plat.clone()).pinned(pins);
         if we == big {
-            dev = tuned(dev, &["fast_mm_bf16:bf128x128_min_ctas=48"]);
+            dev = tuned(
+                dev.favoring("fast_mm"),
+                &["fast_mm_bf16:bf128x128_min_ctas=48"],
+            );
         }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         if let Some(w) = we {

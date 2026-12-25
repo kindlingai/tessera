@@ -52,11 +52,15 @@ static __device__ __forceinline__ void nm_load_x8(
 }
 
 static __device__ __forceinline__ float nm_dot8_acc(float acc, float4 x0, float4 x1, uint4 w) {
-    float4 w0, w1;
-    nm_unpack8(w, w0, w1);
-    float s0 = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w0.z, x0.z, w0.w * x0.w)));
-    float s1 = fmaf(w1.x, x1.x, fmaf(w1.y, x1.y, fmaf(w1.z, x1.z, w1.w * x1.w)));
-    return acc + (s0 + s1);
+    float a, b;
+    nm_unpack2(w.x, a, b);
+    acc = fmaf(a, x0.x, fmaf(b, x0.y, acc));
+    nm_unpack2(w.y, a, b);
+    acc = fmaf(a, x0.z, fmaf(b, x0.w, acc));
+    nm_unpack2(w.z, a, b);
+    acc = fmaf(a, x1.x, fmaf(b, x1.y, acc));
+    nm_unpack2(w.w, a, b);
+    return fmaf(a, x1.z, fmaf(b, x1.w, acc));
 }
 
 template <bool X_BF16, u32 STEP>

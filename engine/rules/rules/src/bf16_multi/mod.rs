@@ -513,7 +513,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
             t.warps()
         };
         let step = if narrow { w * 256 } else { 256 };
-        let max_u = if x_bf16 {
+        let max_u = if x_bf16 && narrow {
             t.unroll_max_rows()
         } else {
             t.unroll_max_rows().min(t.f32_unroll_max_rows())
