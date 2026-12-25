@@ -528,9 +528,11 @@ static inline void lm_share_body(thread const LmShare &c, uint3 tg, uint tid, th
         m = next;
         #pragma unroll
         for (uint16_t i = 0; i < 8; i++) {
-            float4 p = exp2(s[i >> 1][i & 1] - safe[i >> 1] - lg_f);
+            bfloat4 w = bfloat4(exp2(s[i >> 1][i & 1] - safe[i >> 1] - lg_f));
+            // The sum takes the rounded weights, as the multiply does.
+            float4 p = float4(w);
             psum[i >> 1] += p.x + p.y + p.z + p.w;
-            *(threadgroup bfloat4 *)(sm.p_s + ((i >> 1) * 8u + h) * PS + simd * 32u + x0 + (i & 1) * 16u) = bfloat4(p);
+            *(threadgroup bfloat4 *)(sm.p_s + ((i >> 1) * 8u + h) * PS + simd * 32u + x0 + (i & 1) * 16u) = w;
         }
         psum += simd_shuffle_xor(psum, 1);
         psum += simd_shuffle_xor(psum, 8);
