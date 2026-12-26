@@ -692,3 +692,65 @@ fn looped_moe_tp_shards() {
     let ar = Op::Row(Row(vec![Stage::AllReduce]));
     assert_eq!(s.nodes.iter().filter(|n| n.op == ar).count(), 2);
 }
+
+#[test]
+fn sliced_k_wire() {
+    use tessera_graph::{DimName::Vocab, Placement, Select, View, verify};
+    use tessera_graph_passes::{MoeShard, own_rows, shard_with};
+
+    let (r, h, v, role) = (Rows, Hidden, Vocab, Role::Logits);
+    let mut g = Graph::new(vec![Dim::fixed(r, 4), Dim::fixed(h, 8), Dim::fixed(v, 16)]);
+    let ty = |s: [tessera_graph::DimName; 2]| TensorType::new(s, DType::F32);
+    let wt = |s| Weight {
+        path: vec![],
+        ty: ty(s),
+    };
+    g.weights = vec![wt([h, h]), wt([h, h]), wt([v, h])];
+    let p = Port {
+        role,
+        ty: ty([r, h]),
+    };
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![p],
+        outputs: vec![],
+    });
+    let x = push(&mut g, Op::Input { entry: 0, port: 0 }, &[]);
+    let [w0, w1, wh] = [0, 1, 2].map(|i| push(&mut g, Op::Weight(i), &[]));
+    let h0 = push(&mut g, Op::Matmul, &[x, w0]);
+    let act = push(&mut g, Op::Row(Row(vec![Stage::Act(Act::Silu)])), &[h0]);
+    let dn = push(&mut g, Op::Matmul, &[act, w1]);
+    let h1 = push(&mut g, Op::Row(Row(vec![Stage::Add])), &[x, dn]);
+    let full = push(&mut g, Op::Matmul, &[h1, wh]);
+    let (start, len) = (0u64.into(), 8u64.into());
+    let sl = Op::View(View::Slice {
+        axis: 0,
+        start,
+        len,
+    });
+    let sw = push(&mut g, sl, &[wh]);
+    let sub = push(&mut g, Op::Matmul, &[h1, sw]);
+    let top = push(&mut g, Op::Select(Select::TopK { k: 1u64.into() }), &[sub]);
+    let pick = push(&mut g, Op::Select(Select::Take), &[sub, top]);
+    g.entries[0].outputs = [full, top, pick].map(|node| Output { role, node }).into();
+    let sh = shard_with(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Ep, 1)
+        .unwrap()
+        .graph;
+    assert_eq!(sh.weights[2].ty.placement, Placement::split(1));
+    let wired = sh.wired(DType::Fp8);
+    let nw = |n: &Node| n.numerics.and_then(|u| u.wire);
+    let wire = |gr: &Graph, st| -> Vec<_> {
+        let op = Op::Row(Row(vec![st]));
+        gr.nodes.iter().filter(|n| n.op == op).map(nw).collect()
+    };
+    let want = vec![Some(DType::Fp8), Some(DType::Bf16), Some(DType::Bf16)];
+    assert_eq!(wire(&wired, Stage::AllReduce), want);
+    let ow = own_rows(&wired).unwrap();
+    verify(&ow).unwrap();
+    assert_eq!(wire(&ow, Stage::ReduceScatter), want);
+    let out_w = |i: usize| nw(ow.node(ow.entries[0].outputs[i].node));
+    assert_eq!(
+        [0, 1, 2].map(out_w),
+        [DType::Bf16, DType::F32, DType::F32].map(Some)
+    );
+}

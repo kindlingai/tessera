@@ -31,19 +31,21 @@ fn visible(g: &Graph, id: NodeId, use_at: u32) -> bool {
         .any(|r| r.start <= id && id < r.end && use_at >= r.end.0 && !r.outputs.contains(&id))
 }
 
-/// Whether gathered rows require exact f32 or u32 wire precision.
-fn exact_wire(g: &Graph, mut id: NodeId) -> bool {
+/// Wire dtype required when gathering rows of `id`.
+fn gather_wire(g: &Graph, mut id: NodeId, fallback: Option<DType>) -> Option<DType> {
     let ty = &g.node(id).ty;
     if ty.dtype == DType::U32 || ty.shape.0.last() == Some(&DimExpr::Dim(DimName::TopK)) {
-        return true;
+        return Some(DType::F32);
     }
     loop {
         let node = g.node(id);
+        if let Some(w @ (DType::F32 | DType::Bf16)) = node.numerics.and_then(|n| n.wire) {
+            return Some(w);
+        }
         match &node.op {
-            _ if node.numerics.is_some_and(|n| n.wire == Some(DType::F32)) => return true,
-            Op::Select(Select::Take) => return true,
+            Op::Select(Select::Take) => return Some(DType::F32),
             Op::Row(_) | Op::View(_) if !node.args.is_empty() => id = node.args[0],
-            _ => return false,
+            _ => return fallback,
         }
     }
 }
@@ -96,11 +98,7 @@ fn gathered(
     use_at: u32,
     wire: Option<DType>,
 ) -> (NodeId, bool) {
-    let wire = if exact_wire(g, from) {
-        Some(DType::F32)
-    } else {
-        wire
-    };
+    let wire = gather_wire(g, from, wire);
     let num = Some(Numerics {
         wire,
         ..Numerics::default()
