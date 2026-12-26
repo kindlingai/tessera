@@ -296,7 +296,7 @@ fn cuda_hh_co_parity() {
                 };
                 chk([&[0], &[0]], 1, 800);
                 chk([&[0], &[5]], 1, 801);
-                chk([&s16, &p16], 16, 802);
+                chk([&s16.map(|s| s.min(seqs as u32 - 1)), &p16], 16, 802);
                 let (s40, p40): (Vec<u32>, Vec<u32>) = (0..40u32)
                     .map(|i| (i % 3, if i == 32 { 10 } else { i / 3 }))
                     .unzip();
