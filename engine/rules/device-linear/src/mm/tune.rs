@@ -39,6 +39,9 @@ tessera_lower::knob_table! {
     bf128_min_n = 128, chip "sm_121";
     bf128x128_min_n = 256, knob 128..=4096;
     bf128x128_min_n = 384, chip "sm_121";
+    bf128x128_min_ctas = 48, knob 1..=8192;
+    bf128x128_min_ctas = 188, chip "sm_120";
+    bf128x128_min_ctas = 96, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -46,6 +49,8 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     bf64_narrow_splits = 8, knob 1..=32;
     bf64_narrow_splits = 16, chip "sm_121";
+    bf64_sk_target = 96, knob 1..=2048;
+    bf64_sk_target = 256, chip "sm_120";
     min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;
     reduce_min_blocks, knob 1..=16, unset;
@@ -58,6 +63,7 @@ tessera_lower::knob_table! {
     w8a16_rows, knob 0..=32, unset;
     multi_min_rows = 2, knob 2..=64;
     multi_min_rows = 5, chip "sm_121";
+    max_multi = 4, knob 2..=4;
     mxint8_bf16_x = 1, knob 0..=1;
     target_groups = 144, knob 1..=2048;
     tall_min_groups = 160, knob 1..=2048;
@@ -77,6 +83,8 @@ tessera_lower::knob_table! {
     kernel "fast_mm_int4" as Int4Tune;
     wide_rows = 8, knob 1..=8;
     tall_rows = 16, knob 1..=64;
+    r8_tc = 0, knob 0..=1;
+    r8_tc = 1, chip "sm_121";
     min_blocks, knob 1..=8, unset;
     wide_min_blocks, knob 1..=6, unset;
     tall_min_blocks, knob 1..=2, unset;
@@ -149,8 +157,8 @@ impl MmKind {
             Mxfp8WideSplit | Mxfp8MidSplit => Mxfp8SkTune::at(knobs, target).wide_min_blocks(),
             Mxfp8Tall | Mxfp8TallDbuf => Mxfp8Tune::at(knobs, target).tall_min_blocks(),
             Mxfp8TallSplit | Mxfp8TallDbufSplit => Mxfp8SkTune::at(knobs, target).tall_min_blocks(),
-            Int4 => Int4Tune::at(knobs, target).min_blocks(),
-            Int4Split => Int4SkTune::at(knobs, target).min_blocks(),
+            Int4 | Int4Tc => Int4Tune::at(knobs, target).min_blocks(),
+            Int4Split | Int4TcSplit => Int4SkTune::at(knobs, target).min_blocks(),
             Int4Wide => Int4Tune::at(knobs, target).wide_min_blocks(),
             Int4WideSplit => Int4SkTune::at(knobs, target).wide_min_blocks(),
             Int4Tall => Int4Tune::at(knobs, target).tall_min_blocks(),
@@ -182,7 +190,7 @@ impl MmKind {
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 Mxfp8SkTune::at(knobs, target).reduce_min_blocks()
             }
-            Int4Split | Int4WideSplit | Int4TallSplit => {
+            Int4Split | Int4TcSplit | Int4WideSplit | Int4TallSplit => {
                 Int4SkTune::at(knobs, target).reduce_min_blocks()
             }
             _ => None,

@@ -416,10 +416,15 @@ where
         let held = Held(limits.gate.clone(), peer);
         OPEN.add(1);
         let (limits, route) = (limits.clone(), route.clone());
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
             let _held = held;
             connection(stream, &limits, &*route);
         });
+        // A refused thread closes this connection, not the server.
+        if let Err(e) = spawned {
+            eprintln!("tessera-serve: connection thread: {e}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -465,7 +470,8 @@ fn connection(mut stream: TcpStream, limits: &Limits, route: &dyn Fn(&Request) -
             && let Some(origin) = limits.cors.as_deref()
         {
             REQUESTS.add(1);
-            if preflight(&mut stream, origin, close).is_err() || close {
+            let asked = request.header("access-control-request-headers");
+            if preflight(&mut stream, origin, asked, close).is_err() || close {
                 return;
             }
             continue;
@@ -731,13 +737,17 @@ fn read_chunked(
         if next > max_body {
             return Err(too_large());
         }
-        let start = body.len();
-        body.resize(next, 0);
-        let take = buffer.len().min(size);
-        body[start..start + take].copy_from_slice(&buffer[..take]);
-        buffer.drain(..take);
-        if take < size {
-            read_into(stream, &mut body[start + take..], deadline)?;
+        // Grow with the bytes that arrive, not the declared size.
+        loop {
+            let take = buffer.len().min(next - body.len());
+            body.extend_from_slice(&buffer[..take]);
+            buffer.drain(..take);
+            if body.len() == next {
+                break;
+            }
+            if fill(stream, buffer, deadline)? == 0 {
+                return Err(Fail::Gone);
+            }
         }
         while buffer.len() < 2 {
             if fill(stream, buffer, deadline)? == 0 {
@@ -771,11 +781,20 @@ fn write_cors(out: &mut String, origin: &str) {
 }
 
 /// Answers a CORS preflight request with 204 No Content.
-fn preflight(stream: &mut TcpStream, origin: &str, close: bool) -> io::Result<()> {
+fn preflight(
+    stream: &mut TcpStream,
+    origin: &str,
+    asked: Option<&str>,
+    close: bool,
+) -> io::Result<()> {
     let mut out = format!("HTTP/1.1 204 {}\r\n", reason(204));
     write_cors(&mut out, origin);
     out += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
-    out += "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n";
+    // Allow the header names a browser SDK asks for.
+    let name = |b: u8| b.is_ascii_alphanumeric() || b"-_, ".contains(&b);
+    let asked = asked.filter(|h| !h.trim().is_empty() && h.bytes().all(name));
+    let allowed = asked.unwrap_or("Content-Type, Authorization, x-api-key, anthropic-version");
+    out += &format!("Access-Control-Allow-Headers: {allowed}\r\n");
     out += "Access-Control-Max-Age: 86400\r\nContent-Length: 0\r\n";
     if close {
         out += "Connection: close\r\n";

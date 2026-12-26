@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
-use tessera_gpukit::device::Device;
+use tessera_gpukit::device::{Device, OVERLAP_LANE};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Dialect;
 use tessera_lower::Step;
@@ -192,7 +192,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.open();
         let base_shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
-        for launch in &launches {
+        for (idx, launch) in launches.iter().enumerate() {
             self.ctx.zero(ptr, marks::COUNTS)?;
             if state.stamped {
                 self.ctx.stamp()?;
@@ -203,6 +203,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 overrides::apply_launch(launch.shape, base_shared, self.override_launch(step));
             let mut args = self.bound(&launch.args, None)?;
             self.ctx.programmatic(false);
+            self.ctx.launch_l2(self.step_l2(step, idx));
             self.fire(kernel, shape, shared, &mut args).map_err(|e| {
                 let name = self.base.plan.steps[step].kernel.name().to_string();
                 Error::Launch(step, name, Box::new(e))
@@ -251,8 +252,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.walk_marked(i, seq, mark, ptr, &mut state)?;
                 continue;
             }
-            for launch in self.base.launches(i)? {
-                self.launch(i, &launch)?;
+            for (idx, launch) in self.base.launches(i)?.iter().enumerate() {
+                self.launch(i, idx, launch)?;
             }
             self.clock(start, seq, &mut state)?;
         }
@@ -364,7 +365,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<Option<f64>, Error> {
         if !wait || !timed {
             work(self)?;
-            return Ok(if wait { self.ctx.finish()? } else { None });
+            return if wait { self.finish_active() } else { Ok(None) };
         }
         self.close()?;
         let stamped = self.ctx.stamp().map_err(Error::from).and_then(|stamped| {
@@ -376,7 +377,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         });
         match self.opened(stamped)? {
             (true, stamps) => Ok(stamps.first().copied()),
-            (false, _) => Ok(self.ctx.finish()?),
+            (false, _) => self.finish_active(),
         }
     }
 
@@ -443,7 +444,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<Option<f64>, Error> {
         match res {
             Ok(secs) => {
-                if wait {
+                if wait && self.ctx.active_lane() < OVERLAP_LANE {
+                    self.fence.clear_work();
+                } else if wait {
                     self.fence.clear();
                 } else {
                     self.fence.mark(self.ctx, self.ctx.note_queued());
@@ -748,7 +751,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let secs = self.settle_run(true, self.waited(true, timed, eager))?;
         self.note_pager_sync(true);
-        self.io_stage.borrow_mut().note_synced();
+        self.io_stage.borrow_mut().note_active_synced();
         self.maintain_pager(maintain, &steps, sums)?;
         Ok((secs, None))
     }

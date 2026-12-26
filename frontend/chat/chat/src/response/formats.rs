@@ -294,6 +294,7 @@ impl ResponseParser {
                 opt_prefix,
                 prefix,
                 regex,
+                ..
             } if !prefix.is_empty() => {
                 if let Some((name_key, args_key)) = json_wrapper_keys(block.transform.as_ref())
                     && matches!(block.body, Body::Json(_))
@@ -332,7 +333,8 @@ impl ResponseParser {
                 let nk = serde_json::to_string(name_key).ok()?;
                 let ak = serde_json::to_string(args_key).ok()?;
                 let quoted = serde_json::to_string(name).ok()?;
-                Some(format!("{outer}{open}{{{nk}: {quoted}, {ak}: "))
+                // The model writes the space with the brace token.
+                Some(format!("{outer}{open}{{{nk}: {quoted}, {ak}:"))
             }
             _ => None,
         }

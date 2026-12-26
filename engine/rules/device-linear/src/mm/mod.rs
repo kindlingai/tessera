@@ -13,6 +13,7 @@ use tessera_linear::{
 };
 mod multi;
 mod mx8;
+mod mx8_r64;
 mod norm;
 mod reduce;
 mod site;
@@ -27,7 +28,9 @@ use tune::{
 pub(crate) use multi::propose_mm_multi_mx8;
 pub(crate) use mx8::propose_mm_mx8;
 #[cfg(test)]
-pub(crate) use mx8::{propose_mm_mxfp8_wide, propose_r64_mx8};
+pub(crate) use mx8::propose_mm_mxfp8_wide;
+#[cfg(test)]
+pub(crate) use mx8_r64::propose_r64_mx8;
 pub use reduce::mm_draft;
 use site::MmSite;
 use tessera_graph::Order;
@@ -77,6 +80,8 @@ pub(super) enum MmKind {
     Mxfp8TallDbufSplit,
     Int4,
     Int4Split,
+    Int4Tc,
+    Int4TcSplit,
     Int4Wide,
     Int4WideSplit,
     Int4Tall,
@@ -97,8 +102,8 @@ impl MmKind {
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 "fast_mm_mxfp8_sk"
             }
-            Int4 | Int4Wide | Int4Tall => "fast_mm_int4",
-            Int4Split | Int4WideSplit | Int4TallSplit => "fast_mm_int4_sk",
+            Int4 | Int4Tc | Int4Wide | Int4Tall => "fast_mm_int4",
+            Int4Split | Int4TcSplit | Int4WideSplit | Int4TallSplit => "fast_mm_int4_sk",
             F32Narrow => "fast_mm_f32",
         }
     }
@@ -123,7 +128,13 @@ impl MmKind {
         use MmKind::*;
         matches!(
             self,
-            Int4 | Int4Split | Int4Wide | Int4WideSplit | Int4Tall | Int4TallSplit
+            Int4 | Int4Split
+                | Int4Tc
+                | Int4TcSplit
+                | Int4Wide
+                | Int4WideSplit
+                | Int4Tall
+                | Int4TallSplit
         )
     }
 
@@ -212,7 +223,11 @@ impl MmKind {
             Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
             | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall
             | Int4TallSplit | F32Narrow | Bf16Narrow => 256,
-            Int4 | Int4Split | Int4Wide | Int4WideSplit if form.name() == "int4_g32" => 256,
+            Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit
+                if form.name() == "int4_g32" =>
+            {
+                256
+            }
             _ => 128,
         }
     }
@@ -236,8 +251,8 @@ impl MmKind {
             Mxfp8TallSplit => MX64_SMEM + 16,
             Mxfp8TallDbuf | Mxfp8TallDbufSplit => 0,
             Int4 | Int4Split if i4g => (if x_bf16 { 8 * 512 } else { 0 } + 8 * 296) * 4,
-            Int4Wide | Int4WideSplit if i4g => 16 * 148 * 4,
-            Int4 | Int4Split | Int4Wide | Int4WideSplit => 16 * 76 * 4,
+            Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit if i4g => 16 * 148 * 4,
+            Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => 16 * 76 * 4,
             Int4Tall | Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
             F32Narrow => 8 * 17 * 4,
             Bf16Narrow => 8 * 2 * 4,
@@ -287,8 +302,8 @@ impl MmKind {
             }
             Mxfp8 => (n / 16, 1),
             Mxfp8Split => ((n / 16) * ks, 1),
-            Int4 => (n / 16, m.div_ceil(8)),
-            Int4Split => ((n / 16) * ks, m.div_ceil(8)),
+            Int4 | Int4Tc => (n / 16, m.div_ceil(8)),
+            Int4Split | Int4TcSplit => ((n / 16) * ks, m.div_ceil(8)),
             Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
             F32Narrow => {
                 if m <= 32 {
@@ -326,6 +341,7 @@ impl MmKind {
                 | Mxfp8TallSplit
                 | Mxfp8TallDbufSplit
                 | Int4Split
+                | Int4TcSplit
                 | Int4WideSplit
                 | Int4TallSplit
         )
@@ -408,7 +424,11 @@ fn mm_needs(k: &FastMm) -> Needs {
         && !matches!(k.kind, MmKind::Int4Tall | MmKind::Int4TallSplit);
     Needs {
         fp16_tile: !mxfp8 && !i4g_sm && !matches!(k.kind, MmKind::F32Narrow | MmKind::Bf16Narrow),
-        bf16_tile: i4g_sm && matches!(k.kind, MmKind::Int4Wide | MmKind::Int4WideSplit),
+        bf16_tile: i4g_sm
+            && matches!(
+                k.kind,
+                MmKind::Int4Tc | MmKind::Int4TcSplit | MmKind::Int4Wide | MmKind::Int4WideSplit
+            ),
         mxfp8_tile: mxfp8,
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
@@ -489,7 +509,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             let smem = k.kind.smem(k.x_bf16, k.k.is_multiple_of(512), k.form);
             mx8::mx64_tile_ops(&mut load, dbuf, smem, xt > 0);
         }
-        Int4 | Int4Split | Int4Wide | Int4WideSplit => {
+        Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => {
             mx8::int4_small_load(t, k.kind, k.m, k.form.name() == "int4_g32");
         }
         Int4Tall | Int4TallSplit => set(t, 16384, 20.5),
@@ -601,12 +621,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         "bf16" if k.is_multiple_of(16) => {
             let (sk, s) = (Bf16SkTune::at(&tree.knobs, target), k.div_ceil(32));
             let ks = fit_splits(sk.splits(), s)
-                .unwrap_or_else(|| r64_ks(m, n, s, sk.bf64_narrow_splits()));
+                .unwrap_or_else(|| r64_ks(m, n, s, sk.bf64_narrow_splits(), sk.bf64_sk_target()));
             let big = x_bf16
                 && n.is_multiple_of(16)
                 && m >= 256
                 && n >= bf16_tune.bf128x128_min_n()
-                && m.div_ceil(128) * n.div_ceil(128) >= 48;
+                && m.div_ceil(128) * n.div_ceil(128) >= bf16_tune.bf128x128_min_ctas();
             let knd = match (ks > 1, big) {
                 (true, _) => MmKind::Bf16TallSplit,
                 (_, true) => MmKind::Bf16Big,
@@ -699,7 +719,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 (m, n, k),
                 x_bf16 || tree.compute_at(mat) == Compute::Bf16,
                 &tree.chip,
-                (i4.wide_rows(), i4.tall_rows()),
+                (i4.wide_rows(), i4.tall_rows(), i4.r8_tc() != 0),
                 set,
             )
         }
@@ -727,7 +747,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
     if !kind.takes_x(x_bf16 || x_f16, tree.compute_at(mat)) {
         return Some(Err(format!("{kind:?} rounds f32 x under exact compute")));
     }
-    let sliced_exact = tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact;
+    let exact = tree.compute_at(mat) == Compute::Exact;
+    let exact_f32_x = exact && !x_bf16 && !x_f16;
+    let sliced_exact = tree.node(mat).args[1] != w && exact;
     Some(Ok(MmSite {
         x,
         w,
@@ -744,7 +766,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         x_bf16,
         x_f16,
         x_mx8,
-        w8a16: kind.is_mx_small() && tune::mx_w8a16(&tree.knobs, target, m),
+        w8a16: kind.is_mx_small() && (exact_f32_x || tune::mx_w8a16(&tree.knobs, target, m)),
         form,
         x_pairs: matches!(
             kind,
@@ -752,6 +774,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         ) && !x_bf16
             && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
             && Mxfp8Tune::at(&tree.knobs, target).mxint8_bf16_x() == 1,
+        exact_f32_x,
         sliced_exact,
     }))
 }
@@ -801,8 +824,15 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             let sk = Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m));
             let s = site.k.div_ceil(32);
-            fit_splits(sk.splits(), s)
-                .unwrap_or_else(|| r64_ks(site.m, site.n, s, sk.bf64_narrow_splits()))
+            fit_splits(sk.splits(), s).unwrap_or_else(|| {
+                r64_ks(
+                    site.m,
+                    site.n,
+                    s,
+                    sk.bf64_narrow_splits(),
+                    sk.bf64_sk_target(),
+                )
+            })
         };
         let kind = if ks > 1 { Bf16TallSplit } else { Bf16Tall };
         kind.takes_x(site.x_bf16 || site.x_f16, tree.compute_at(at))
@@ -866,5 +896,5 @@ crate::cuda_rule!("fast_mm_multi_mx8_wide", multi::propose_multi_mx8_wide);
 crate::cuda_rule!("fast_mm_bf128", propose_mm_bf128);
 crate::cuda_rule!("fast_mm_mx8", propose_mm_mx8);
 crate::cuda_rule!("fast_mm_mx8_wide", mx8::propose_mm_mx8_wide);
-crate::cuda_rule!("fast_mm_mx8_r64", mx8::propose_r64_mx8);
-crate::cuda_rule!("fast_mm_mx8_r64_wide", mx8::propose_r64_mx8_wide);
+crate::cuda_rule!("fast_mm_mx8_r64", mx8_r64::propose_r64_mx8);
+crate::cuda_rule!("fast_mm_mx8_r64_wide", mx8_r64::propose_r64_mx8_wide);

@@ -17,11 +17,9 @@ fn mxfp8_k32_rejects_wrap() {
     assert!(check_bounds(1, 0x4000_0000, 32, 4).is_none());
     assert!(check_bounds(1, 2560, 320, 4).is_some());
     assert!(check_bounds(2048, 2560, 320, 1).is_some());
-    assert!(crate::mxfp8_k32::check_grid(tessera_lower::Shape::grid((1, 65535), 256)).is_some());
-    assert!(crate::mxfp8_k32::check_grid(tessera_lower::Shape::grid((1, 65536), 256)).is_none());
-    assert!(
-        crate::mxfp8_k32::check_grid(tessera_lower::Shape::grid((65538, 65535), 256)).is_none()
-    );
+    assert!(crate::check_grid(tessera_lower::Shape::grid((1, 65535), 256)).is_some());
+    assert!(crate::check_grid(tessera_lower::Shape::grid((1, 65536), 256)).is_none());
+    assert!(crate::check_grid(tessera_lower::Shape::grid((65538, 65535), 256)).is_none());
 }
 
 #[test]
@@ -35,12 +33,16 @@ fn knobs_and_bounds() {
         crate::mxfp8_decode::SRC,
         crate::mxfp8_k32::SRC,
         crate::mxfp8_prefill::SRC,
+        crate::mxfp8_prefill::WS128_SRC,
         crate::mxfp8_narrow::SRC,
+        crate::q8_narrow::SRC,
     ];
     assert!(srcs.into_iter().all(|s| bare_bounds(s, Backend::Cuda) == 0));
     let mut kn = tessera_lower::Knobs::default();
     let bad = [
         ("cuda_mxfp8_decode:evict", 3),
+        ("cuda_mxfp8_decode:max_multi", 1),
+        ("mxfp8_multi:max_multi", 5),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("mxfp8_narrow:min_narrow_k", 128),
         ("mxfp8_k32:str_min", 10),

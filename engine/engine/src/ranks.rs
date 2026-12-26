@@ -15,7 +15,8 @@ use hooks::rank_wire::{decode_visual, encode_visual, exchange_or_abort};
 pub use variants::ParkedProfile;
 pub(crate) use variants::{
     Buckets, ProfileCarry, ProfileMode, Variant, bucket_ranks, graph_row_cap, has_owned_causal,
-    order_free, pick_graph, pool_aligned, zigzag_order, zigzag_pool_ratio,
+    order_free, pick_graph, pool_aligned, resolve_variant, variant_tag, zigzag_order,
+    zigzag_pool_ratio,
 };
 use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
 
@@ -136,6 +137,10 @@ impl Engine {
                     if let Some(b) = &mut self.bounded {
                         b.active_frame_pos.clear();
                     }
+                    let (solo, due) = self.pre_sync_flags();
+                    if !(solo || due) {
+                        let _ = self.runner.abort_replan();
+                    }
                     return self.agree_prep(Err(e));
                 }
             };
@@ -180,6 +185,16 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn pre_sync_flags(&self) -> (bool, bool) {
+        let l = self.lanes.as_ref();
+        let solo = self.slots == 1 && l.is_some_and(|l| !(l.split() || l.tiered()));
+        let due = self
+            .pressure_steps
+            .wrapping_add(1)
+            .is_multiple_of(crate::PRESSURE_CHECK_STEPS);
+        (solo, due)
+    }
+
     /// Checks rows, entry, picks, and head before launching.
     pub(crate) fn check_launch(&self, r: &[Row], p: &[u32], h: &Head) -> Result<(), Error> {
         self.check_rows(r)?;
@@ -220,18 +235,18 @@ impl Engine {
 
     /// Sets the minimum row count for split-batch overlap.
     pub fn set_split_rows(&mut self, rows: usize) {
-        if let Some((_, min)) = &mut self.split {
-            *min = rows;
+        if let Some(v) = &mut self.split {
+            v.min = rows;
         }
-        if let Some((_, min)) = &mut self.split_owned {
-            *min = rows;
+        if let Some(v) = &mut self.split_owned {
+            v.min = rows;
         }
     }
 
     /// Sets the minimum row count for row ownership across ranks.
     pub fn set_own_rows(&mut self, rows: usize) {
-        if let Some((_, min)) = &mut self.owned {
-            *min = rows;
+        if let Some(v) = &mut self.owned {
+            v.min = rows;
         }
     }
 

@@ -21,19 +21,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 use table::{acts, tabled, value};
 use tessera_graph::same_text;
 
-/// Knob names that trade numerical precision or determinism for speed.
+/// Knob names trading precision or determinism for speed.
 const LOSSY_KNOBS: &[&str] = &[
+    "a4",
     "a8",
     "a8_scale",
     "atomic_mix",
     "down_acc",
+    "fast_exp",
     "fast_exp2",
     "fast_math",
+    "fast_sig",
     "fast_tanh",
     "fp8_mma",
     "fp8_q",
     "fp8_score",
     "gqa_mx8",
+    "int8_f16",
+    "int8_min_rpe",
     "mla_mx8",
     "mx8",
     "mx8_dual_ob",
@@ -41,9 +46,13 @@ const LOSSY_KNOBS: &[&str] = &[
     "mx8_tc",
     "mx8_tc_min_rpe",
     "mxint8_bf16_x",
+    "pf_atomic_mix",
+    "prefill_fp8",
+    "prefill_fp8_min_rows",
     "qt_mx8",
     "tc_mx8",
     "w8a16_rows",
+    "x_mx8",
 ];
 
 /// Whether `name` trades precision or determinism for speed.
@@ -735,6 +744,11 @@ impl Knobs {
         (tune.own_rows(), tune.split_rows())
     }
 
+    /// Minimum launch rows for owned-row MoE routing (`0` always replicates).
+    pub fn own_router_rows(&self) -> usize {
+        RankKnobs::of(self).own_router_rows()
+    }
+
     /// Block width of `ranks:own_sketch` pick norms. Zero is off.
     pub fn own_sketch(&self) -> u32 {
         RankKnobs::of(self).own_sketch() as u32
@@ -774,6 +788,7 @@ knob_table! {
     kernel "ranks" as RankKnobs;
     split_rows = 4096, knob 0..=(u32::MAX as u64), env "TESSERA_SPLIT_ROWS";
     own_rows = 64, knob 0..=(u32::MAX as u64), env "TESSERA_OWN_ROWS";
+    own_router_rows = 1024, knob 0..=(u32::MAX as u64);
     own_sketch = 0, knob 0..=32;
     own_sketch_bare = 0, knob 0..=1;
     own_part8 = 0, knob 0..=1;

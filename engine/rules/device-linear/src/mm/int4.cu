@@ -11,14 +11,17 @@
 #if defined(X_BF16)
 #define MM_I4_DEF_R8_BLK 4
 #define MM_I4_R8_MAX_BLK 4
+#define MM_I4_DEF_R8TC_BLK 4
 #define MM_I4_DEF_R16_BLK 4
 #define MM_I4_R16_MAX_BLK 4
 #else
 #define MM_I4_DEF_R8_BLK 2
 #define MM_I4_R8_MAX_BLK 2
+#define MM_I4_DEF_R8TC_BLK 3
 #define MM_I4_DEF_R16_BLK 3
 #define MM_I4_R16_MAX_BLK 3
 #endif
+#define MM_I4_R8TC_MAX_BLK 4
 #define MM_I4_DEF_R16_SK_BLK 3
 #define MM_I4_CLAMP(B, M) ((B) > (M) ? (M) : (B))
 #else
@@ -36,6 +39,16 @@
 #endif
 #ifndef MM_I4_R8_SK_BLK
 #define MM_I4_R8_SK_BLK MM_I4_DEF_R8_BLK
+#endif
+#if MM_I4_FORM == 0
+#ifndef MM_I4_R8TC_BLK
+#define MM_I4_R8TC_BLK MM_I4_DEF_R8TC_BLK
+#endif
+#ifndef MM_I4_R8TC_SK_BLK
+#define MM_I4_R8TC_SK_BLK MM_I4_DEF_R16_SK_BLK
+#endif
+#define MM_I4_R8TC_BLK_EFF MM_I4_CLAMP(MM_I4_R8TC_BLK, MM_I4_R8TC_MAX_BLK)
+#define MM_I4_R8TC_SK_BLK_EFF MM_I4_CLAMP(MM_I4_R8TC_SK_BLK, 3)
 #endif
 #ifndef MM_I4_R16_BLK
 #define MM_I4_R16_BLK MM_I4_DEF_R16_BLK
@@ -408,13 +421,13 @@ static __device__ __forceinline__ void i4g_r16_step(
 }
 #endif
 
-template <bool SPLIT>
-static __device__ __forceinline__ void fg_int4_r16(
+template <u32 NT, bool SPLIT>
+static __device__ __forceinline__ void fg_int4_tc(
     const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
     mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr u32 NT = 2u;
-    u32 r0 = blockIdx.y * 16u;
+    constexpr u32 OUT_ROWS = NT << 3u;
+    u32 r0 = blockIdx.y * OUT_ROWS;
     if (r0 >= m || n == 0u) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 nb = n >> 4u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
@@ -496,23 +509,39 @@ static __device__ __forceinline__ void fg_int4_r16(
     }
     prim::block_sync();
     u32 tr = tid >> 4u, col = tid & 15u;
-    float v = (sm.red[0][tr][col] + sm.red[1][tr][col]) + (sm.red[2][tr][col] + sm.red[3][tr][col]) +
-              (sm.red[4][tr][col] + sm.red[5][tr][col]) + (sm.red[6][tr][col] + sm.red[7][tr][col]);
-    float v1 = __shfl_down_sync(0xFFFFFFFFu, v, 1u), v2 = __shfl_down_sync(0xFFFFFFFFu, v, 2u);
-    float v3 = __shfl_down_sync(0xFFFFFFFFu, v, 3u);
-    u32 row = r0 + tr;
-    if (row < m && n0 + col < n) {
-        u32 p_out = SPLIT ? (blockIdx.x / (n >> 4u)) : 0u;
-        u64 off = (SPLIT ? (u64(p_out) * u64(m) + u64(row)) : u64(row)) * u64(n) + u64(n0 + col);
-        if ((SPLIT || mode == 0u) && (n & 3u) == 0u && n0 + (col & ~3u) + 3u < n) {
-            if ((col & 3u) == 0u) mma::store_y4(out + off, make_float4(v, v1, v2, v3));
-        } else {
-            mma::store_y(out, off, SPLIT ? v : matmul::epilogue(v, other, off, n0 + col, mode, bias_p));
+    if (tr < OUT_ROWS) {
+        float v = (sm.red[0][tr][col] + sm.red[1][tr][col]) + (sm.red[2][tr][col] + sm.red[3][tr][col]) +
+                  (sm.red[4][tr][col] + sm.red[5][tr][col]) + (sm.red[6][tr][col] + sm.red[7][tr][col]);
+        float v1 = __shfl_down_sync(0xFFFFFFFFu, v, 1u), v2 = __shfl_down_sync(0xFFFFFFFFu, v, 2u);
+        float v3 = __shfl_down_sync(0xFFFFFFFFu, v, 3u);
+        u32 row = r0 + tr;
+        if (row < m && n0 + col < n) {
+            u32 p_out = SPLIT ? (blockIdx.x / (n >> 4u)) : 0u;
+            u64 off = (SPLIT ? (u64(p_out) * u64(m) + u64(row)) : u64(row)) * u64(n) + u64(n0 + col);
+            if ((SPLIT || mode == 0u) && (n & 3u) == 0u && n0 + (col & ~3u) + 3u < n) {
+                if ((col & 3u) == 0u) mma::store_y4(out + off, make_float4(v, v1, v2, v3));
+            } else {
+                mma::store_y(out, off, SPLIT ? v : matmul::epilogue(v, other, off, n0 + col, mode, bias_p));
+            }
         }
     }
 #else
     (void)x; (void)w; (void)other; (void)bias_p; (void)out; (void)m; (void)n; (void)k; (void)mode; (void)ks; (void)sm;
 #endif
+}
+
+template <bool SPLIT>
+static __device__ __forceinline__ void fg_int4_r8tc(
+    const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
+    fg_int4_tc<1u, SPLIT>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
+}
+
+template <bool SPLIT>
+static __device__ __forceinline__ void fg_int4_r16(
+    const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, i4_r16_smem& sm) {
+    fg_int4_tc<2u, SPLIT>(x, w, other, bias_p, out, m, n, k, mode, ks, sm);
 }
 #else
 union alignas(16) i4_r8_smem { u32 sw[16][76]; float red[4][8][17]; };
@@ -881,6 +910,7 @@ static __device__ __forceinline__ void fg_int4_r64(
 // Versioned 256-thread int4_g32 entries keep 128-thread overrides isolated.
 #if MM_I4_FORM == 0
 I4_PAIR(g32_r8, MM_I4_SMALL_THREADS, MM_I4_R8_BLK_EFF, MM_I4_R8_SK_BLK_EFF, i4_r8_smem, fg_int4_r8)
+I4_PAIR(g32_r8tc, MM_I4_SMALL_THREADS, MM_I4_R8TC_BLK_EFF, MM_I4_R8TC_SK_BLK_EFF, i4_r16_smem, fg_int4_r8tc)
 I4_PAIR(g32_r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK_EFF, MM_I4_R16_SK_BLK_EFF, i4_r16_smem, fg_int4_r16)
 #else
 I4_PAIR(r8, MM_I4_SMALL_THREADS, MM_I4_R8_BLK_EFF, MM_I4_R8_SK_BLK_EFF, i4_r8_smem, fg_int4_r8)
