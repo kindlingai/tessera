@@ -827,7 +827,7 @@ pub(super) fn shard_sliced_k(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>)
             let mut tried = out.clone();
             tried.weights[wi as usize].ty.placement = Placement::split(1);
             for &mm in mms.iter().rev() {
-                insert_sum(&mut tried, mm, Some(Numerics::pinned(DType::F32)));
+                insert_sum(&mut tried, mm, Some(Numerics::pinned(DType::Bf16)));
                 leave_region(&mut tried, mm, false);
             }
             adopt(out, tried, fit, 0, Some(whole));

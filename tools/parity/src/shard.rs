@@ -195,7 +195,8 @@ pub fn sliced_k_head(target: &Graph, hid: usize) {
         .find(|w| PathSeg::dotted(&w.path) == "head");
     assert_eq!(hw.unwrap().ty.placement, Placement::split(1));
     let got_k = run_parts(&sh_k.graph, &tws, 1, std::slice::from_ref(&h_in), &parts2).unwrap();
-    assert!(max_abs_diff(got_k[1].floats().unwrap(), unembed[1].floats().unwrap()) < 1e-4);
+    assert_eq!(got_k[0], unembed[0]);
+    assert!(max_abs_diff(got_k[1].floats().unwrap(), unembed[1].floats().unwrap()) < 2e-2);
     let i4 = named("int4_g32").unwrap();
     let pins = Pins::default().activations(BF16_FORM).pin("head", i4);
     let dev = Device::guess(&Settings::default())
@@ -205,11 +206,11 @@ pub fn sliced_k_head(target: &Graph, hid: usize) {
         .as_rank(1)
         .pinned(pins);
     let wired = sh_k.graph.wired(DType::Fp8);
-    let ar_f32 = |n: &Node| {
+    let ar_bf16 = |n: &Node| {
         n.op == Op::Row(Row(vec![Stage::AllReduce]))
-            && n.numerics == Some(Numerics::pinned(DType::F32))
+            && n.numerics == Some(Numerics::pinned(DType::Bf16))
     };
-    assert_eq!(wired.nodes.iter().filter(|n| ar_f32(n)).count(), 2);
+    assert_eq!(wired.nodes.iter().filter(|n| ar_bf16(n)).count(), 2);
     let draft = DimName::named("DraftVocab");
     let d0 = [(Rows, 3), (Context, 4), (Seqs, 1), (draft, 16)];
     let p0 = lower(&wired, 0, &d0, &dev).unwrap();
@@ -218,10 +219,46 @@ pub fn sliced_k_head(target: &Graph, hid: usize) {
         p.steps.iter().any(|s| {
             s.kernel.name().contains("int4") && s.kernel.sizes().last() == Some(&(hid / 2))
         }) && p.steps.iter().any(|s| {
-            s.kernel.name() == "all_reduce" && s.covers.iter().any(|&id| ar_f32(wired.node(id)))
+            s.kernel.name() == "all_reduce"
+                && s.kernel.wire() == Some(DType::Bf16)
+                && s.reads[0].form.name() == "f32"
+                && s.write.form.name() == "f32"
+                && s.covers.iter().any(|&id| ar_bf16(wired.node(id)))
         })
     };
     assert!(has_head(&p0) && has_head(&p1));
+    let owned = own_rows(&wired).unwrap();
+    let rs_bf16 = |n: &Node| {
+        n.op == Op::Row(Row(vec![Stage::ReduceScatter]))
+            && n.numerics == Some(Numerics::pinned(DType::Bf16))
+    };
+    assert_eq!(owned.nodes.iter().filter(|n| rs_bf16(n)).count(), 2);
+    let d_own = [(Rows, 4), (Context, 4), (Seqs, 1), (draft, 16)];
+    let po = lower(&owned, 0, &d_own, &dev).unwrap();
+    assert!(po.steps.iter().any(|s| {
+        s.kernel.name() == "reduce_scatter"
+            && s.kernel.wire() == Some(DType::Bf16)
+            && s.reads[0].form.name() == "bf16"
+            && s.write.form.name() == "bf16"
+            && s.covers.iter().any(|&id| rs_bf16(owned.node(id)))
+    }));
+    let logits_out = owned.entries[0]
+        .outputs
+        .iter()
+        .find(|o| o.role == Role::Logits)
+        .unwrap()
+        .node;
+    assert_eq!(
+        owned.node(logits_out).numerics.and_then(|n| n.wire),
+        Some(DType::Bf16)
+    );
+    assert!(po.steps.iter().any(|s| {
+        s.kernel.name() == "gather_rows"
+            && s.kernel.wire() == Some(DType::Bf16)
+            && s.reads[0].form.name() == "f32"
+            && s.write.form.name() == "f32"
+            && s.covers.contains(&logits_out)
+    }));
 }
 
 /// Checks synthetic `shard_sliced_k` axis and size guards.
@@ -270,7 +307,7 @@ pub fn sliced_k_rules() {
             .graph
     };
     let (s, a) = (sh(Some(0), 1), Op::Row(Row(vec![Stage::AllReduce])));
-    let p = Some(Numerics::pinned(DType::F32));
+    let p = Some(Numerics::pinned(DType::Bf16));
     assert_eq!(s.weights[0].ty.placement, Placement::split(1));
     let ok = |n: &&Node| n.op == a && n.numerics == p;
     assert_eq!(s.nodes.iter().filter(ok).count(), 2);
