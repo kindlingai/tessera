@@ -116,7 +116,7 @@ fn pf_knobs(pairs: &[(&str, u64)]) -> Knobs {
     r2_knobs(R2_PF, pairs)
 }
 fn has_def(plan: &Plan, name: &str, needle: &str) -> bool {
-    defines(plan, name).iter().any(|&l| l == needle)
+    defines(plan, name).contains(&needle)
 }
 fn assert_pf_selected(plan: &Plan, label: &str) {
     let ns = names(plan);
