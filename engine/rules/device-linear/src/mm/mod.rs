@@ -80,6 +80,8 @@ pub(super) enum MmKind {
     Mxfp8TallDbufSplit,
     Int4,
     Int4Split,
+    Int4Tc,
+    Int4TcSplit,
     Int4Wide,
     Int4WideSplit,
     Int4Tall,
@@ -100,8 +102,8 @@ impl MmKind {
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 "fast_mm_mxfp8_sk"
             }
-            Int4 | Int4Wide | Int4Tall => "fast_mm_int4",
-            Int4Split | Int4WideSplit | Int4TallSplit => "fast_mm_int4_sk",
+            Int4 | Int4Tc | Int4Wide | Int4Tall => "fast_mm_int4",
+            Int4Split | Int4TcSplit | Int4WideSplit | Int4TallSplit => "fast_mm_int4_sk",
             F32Narrow => "fast_mm_f32",
         }
     }
@@ -126,7 +128,13 @@ impl MmKind {
         use MmKind::*;
         matches!(
             self,
-            Int4 | Int4Split | Int4Wide | Int4WideSplit | Int4Tall | Int4TallSplit
+            Int4 | Int4Split
+                | Int4Tc
+                | Int4TcSplit
+                | Int4Wide
+                | Int4WideSplit
+                | Int4Tall
+                | Int4TallSplit
         )
     }
 
@@ -215,7 +223,11 @@ impl MmKind {
             Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
             | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall
             | Int4TallSplit | F32Narrow | Bf16Narrow => 256,
-            Int4 | Int4Split | Int4Wide | Int4WideSplit if form.name() == "int4_g32" => 256,
+            Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit
+                if form.name() == "int4_g32" =>
+            {
+                256
+            }
             _ => 128,
         }
     }
@@ -239,8 +251,8 @@ impl MmKind {
             Mxfp8TallSplit => MX64_SMEM + 16,
             Mxfp8TallDbuf | Mxfp8TallDbufSplit => 0,
             Int4 | Int4Split if i4g => (if x_bf16 { 8 * 512 } else { 0 } + 8 * 296) * 4,
-            Int4Wide | Int4WideSplit if i4g => 16 * 148 * 4,
-            Int4 | Int4Split | Int4Wide | Int4WideSplit => 16 * 76 * 4,
+            Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit if i4g => 16 * 148 * 4,
+            Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => 16 * 76 * 4,
             Int4Tall | Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
             F32Narrow => 8 * 17 * 4,
             Bf16Narrow => 8 * 2 * 4,
@@ -290,8 +302,8 @@ impl MmKind {
             }
             Mxfp8 => (n / 16, 1),
             Mxfp8Split => ((n / 16) * ks, 1),
-            Int4 => (n / 16, m.div_ceil(8)),
-            Int4Split => ((n / 16) * ks, m.div_ceil(8)),
+            Int4 | Int4Tc => (n / 16, m.div_ceil(8)),
+            Int4Split | Int4TcSplit => ((n / 16) * ks, m.div_ceil(8)),
             Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
             F32Narrow => {
                 if m <= 32 {
@@ -329,6 +341,7 @@ impl MmKind {
                 | Mxfp8TallSplit
                 | Mxfp8TallDbufSplit
                 | Int4Split
+                | Int4TcSplit
                 | Int4WideSplit
                 | Int4TallSplit
         )
@@ -411,7 +424,11 @@ fn mm_needs(k: &FastMm) -> Needs {
         && !matches!(k.kind, MmKind::Int4Tall | MmKind::Int4TallSplit);
     Needs {
         fp16_tile: !mxfp8 && !i4g_sm && !matches!(k.kind, MmKind::F32Narrow | MmKind::Bf16Narrow),
-        bf16_tile: i4g_sm && matches!(k.kind, MmKind::Int4Wide | MmKind::Int4WideSplit),
+        bf16_tile: i4g_sm
+            && matches!(
+                k.kind,
+                MmKind::Int4Tc | MmKind::Int4TcSplit | MmKind::Int4Wide | MmKind::Int4WideSplit
+            ),
         mxfp8_tile: mxfp8,
         dynamic_shared: k.kind.dynamic_smem(),
         ..needs(
@@ -492,7 +509,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
             let smem = k.kind.smem(k.x_bf16, k.k.is_multiple_of(512), k.form);
             mx8::mx64_tile_ops(&mut load, dbuf, smem, xt > 0);
         }
-        Int4 | Int4Split | Int4Wide | Int4WideSplit => {
+        Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => {
             mx8::int4_small_load(t, k.kind, k.m, k.form.name() == "int4_g32");
         }
         Int4Tall | Int4TallSplit => set(t, 16384, 20.5),
@@ -702,7 +719,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 (m, n, k),
                 x_bf16 || tree.compute_at(mat) == Compute::Bf16,
                 &tree.chip,
-                (i4.wide_rows(), i4.tall_rows()),
+                (i4.wide_rows(), i4.tall_rows(), i4.r8_tc() != 0),
                 set,
             )
         }
