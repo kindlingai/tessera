@@ -150,7 +150,8 @@ fn ranked_plan(buffers: Vec<usize>, entry: &'static str, made: bool) -> Plan {
         made,
         ..plain_kernel(name, entry, None)
     };
-    let s1 = step_of(1, all_reduce(16), vec![Slot::floats(0, 16)], Slot::floats(1, 16));
+    let (r, w) = (Slot::floats(0, 16), Slot::floats(1, 16));
+    let s1 = step_of(1, all_reduce(16), vec![r], w);
     let mut plan = make_plan(buffers, vec![make_step(k, 0, 16), s1]);
     (plan.rank, plan.ranks) = (0, 2);
     plan

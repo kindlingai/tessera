@@ -158,9 +158,12 @@ fn attrs_flag_spills() {
 
 #[test]
 fn key_and_ranks_attrs() {
-    let mk = |entry, rule, site: &str| Step {
-        site: Some(site.into()),
-        ..Step::new(KernelRef::new(Tag(entry)), rule, Vec::new(), Slot::floats(0, 8))
+    let mk = |entry, rule, site: &str| {
+        let kernel = KernelRef::new(Tag(entry));
+        Step {
+            site: Some(site.into()),
+            ..Step::new(kernel, rule, Vec::new(), Slot::floats(0, 8))
+        }
     };
     let k0 = Profile::key(&mk("mm_r8", "fast", "matmul [8]"));
     let k1 = Profile::key(&mk("mm_r16", "fast", "matmul [8]"));
