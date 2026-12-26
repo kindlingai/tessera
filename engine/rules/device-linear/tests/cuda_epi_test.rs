@@ -264,10 +264,12 @@ fn cuda_dense_parity() {
     let mut rng = Noise(0xC0DA_4304);
     let has_bf16 = plat.row.as_ref().is_some_and(|r| r.bf16_tile.is_some());
     let (g8, g8s) = ("tessera_mm_int4_g32_r8", "tessera_mm_int4_g32_r8_sk");
-    let (r16, r16s) = match has_bf16 {
-        true => ("tessera_mm_int4_g32_r16", "tessera_mm_int4_g32_r16_sk"),
-        false => (g8, g8s),
-    };
+    let tc = ("tessera_mm_int4_g32_r8tc", "tessera_mm_int4_g32_r8tc_sk");
+    let w16 = ("tessera_mm_int4_g32_r16", "tessera_mm_int4_g32_r16_sk");
+    let (r8tc, r8tcs) = if has_bf16 { tc } else { (g8, g8s) };
+    let is121 = plat.arch.starts_with("sm_121");
+    let (g8b, g8bs) = if is121 { (r8tc, r8tcs) } else { (g8, g8s) };
+    let (r16, r16s) = if has_bf16 { w16 } else { (g8, g8s) };
     let (r64, r64s) = ("tessera_mm_int4_r64", "tessera_mm_int4_r64_sk");
     let (s1, s4): (&[&str], &[&str]) =
         (&["fast_mm_int4_sk:splits=1"], &["fast_mm_int4_sk:splits=4"]);
@@ -277,10 +279,10 @@ fn cuda_dense_parity() {
         ("bf16", 4304u64, 1152u64, 16u64, 2u8 | 16, false, false, None); ("bf16", 1536, 1024, 16, 8 | 16, true, true, None);
         ("bf16", 4304, 1152, 64, 0, false, false, None); ("bf16", 7168, 224, 24, 0, true, true, None); ("bf16", 7168, 224, 32, 0, false, false, None); ("bf16", 1152, 4304, 40, 6 | 16, true, false, None);
         ("bf16", 1152, 4304, 64, 7, false, true, None); ("bf16", 512, 4304, 192, 6 | 16, false, false, Some((b128, false, e0)));
-        ("bf16", 1024, 2048, 256, 8 | 16, true, true, Some((b128, false, e0))); ("int4_g32", 768, 2048, 3, 0, true, true, Some((g8, false, e0)));
-        ("int4_g32", 1280, 2048, 4, 2 | 16, false, false, Some((g8, false, e0))); ("int4_g32", 1536, 2048, 8, 8 | 16, true, false, Some((g8, false, e0)));
-        ("int4_g32", 3072, 2048, 3, 0, true, true, Some((g8, false, e0))); ("int4_g32", 3072, 2048, 8, 1, false, false, Some((g8, false, e0)));
-        ("int4_g32", 3072, 512, 3, 0, true, false, Some((g8s, true, s4))); ("int4_g32", 3072, 512, 8, 2 | 16, false, true, Some((g8s, true, s4)));
+        ("bf16", 1024, 2048, 256, 8 | 16, true, true, Some((b128, false, e0))); ("int4_g32", 768, 2048, 3, 0, true, true, Some((g8b, false, e0)));
+        ("int4_g32", 1280, 2048, 4, 2 | 16, false, false, Some((g8, false, e0))); ("int4_g32", 1536, 2048, 8, 8 | 16, true, false, Some((g8b, false, e0)));
+        ("int4_g32", 3072, 2048, 3, 0, true, true, Some((g8b, false, e0))); ("int4_g32", 3072, 2048, 8, 1, false, false, Some((g8, false, e0)));
+        ("int4_g32", 3072, 512, 3, 0, true, false, Some((g8bs, true, s4))); ("int4_g32", 3072, 512, 8, 2 | 16, false, true, Some((g8s, true, s4)));
         ("int4_g32", 768, 2048, 12, 0, true, true, Some((r16, false, e0))); ("int4_g32", 1024, 2048, 16, 0, false, false, Some((g8, false, e0)));
         ("int4_g32", 3072, 2048, 12, 8 | 16, true, true, Some((r16, false, e0))); ("int4_g32", 3072, 512, 12, 0, true, true, Some((r16s, true, s4)));
         ("int4_g32", 3072, 512, 16, 1, false, false, Some((g8s, true, s4))); ("int4_g32", 2048, 1024, 64, 1, true, true, Some((r64s, true, e0)));
@@ -295,62 +297,64 @@ fn cuda_dense_parity() {
         let sh = (k, n, m, mode, x_bf16, y_bf16);
         dense_parity(&set, &plat, form, w, sh, want, &mut rng);
     }
-    // Randomized F32-X int4_g32 r16/r16_sk parity under Compute::Bf16.
+    // Randomized int4_g32 r8tc/r16 parity under Compute::Bf16.
     let i4 = named("int4_g32").unwrap();
     let d0 = Device::default().on(plat.clone()).pinned(Pins::all(i4));
     let d0 = d0.favoring("fast_mm").requiring_favored(true);
     let d_bf16 = d0.clone().with_compute(tessera_lower::Compute::Bf16);
-    for (k, n, m, mode, ks, want) in cases![
-        (768u64, 2048u64, 12u64, 0u8, 1u32, r16); (3072, 2048, 16, 8 | 16, 1, r16);
-        (3072, 512, 16, 1, 4, r16s); (1280, 2048, 16, 0, 1, r16)
+    let tune_i4 = |dev, ks, tc| {
+        let s = format!("fast_mm_int4_sk:splits={ks}");
+        let kn = [s.as_str(), "fast_mm_int4:r8_tc=1"];
+        tuned(dev, &kn[..1 + tc as usize])
+    };
+    for (k, n, m, mode, xb, ks, tc, want) in cases![
+        (2816u64, 2048u64, 4u64, 0u8, true, 1u32, true, r8tc); (2816, 2048, 8, 8 | 16, true, 1, true, r8tc);
+        (2816, 2048, 2, 0, false, 1, true, r8tc); (2816, 2048, 7, 1, false, 1, true, r8tc);
+        (3072, 512, 6, 8 | 16, false, 4, true, r8tcs); (768, 2048, 12, 0, false, 1, false, r16);
+        (3072, 2048, 16, 8 | 16, false, 1, false, r16); (3072, 512, 16, 1, false, 4, false, r16s);
+        (1280, 2048, 16, 0, false, 1, false, r16)
     ] {
         let base_g = with_epi(linear(&[Dim::bounded(Rows, 64)], k, n), mode);
+        let b = base_g.clone();
+        let g = if xb { with_bf16_x(b) } else { b };
         let mut pins = Pins::all(i4);
         if (mode & 16) != 0 {
             pins = pins.pin("bias", BF16_FORM);
         }
-        let dev = tuned(
-            d_bf16.clone().pinned(pins),
-            &[&format!("fast_mm_int4_sk:splits={ks}")],
-        );
-        let pl = lower(&base_g, 0, &[(Rows, m)], &dev).unwrap();
+        let dev = tune_i4(d_bf16.clone().pinned(pins), ks, tc);
+        let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
         assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);
         assert_eq!(pl.steps[0].kernel.source().entry(), want);
         let (mu, nu) = (m as usize, n as usize);
         let mut ws = vec![floats_weight(i4, vec![nu, k as usize], 0.5, &mut rng)];
-        let mut ins = vec![x_pair(mu, k as usize, false, &mut rng)];
+        let mut ins = vec![x_pair(mu, k as usize, xb, &mut rng)];
         if (mode & 16) != 0 {
-            let bias = BF16_FORM.roundtrip(&draw(nu, 0.25, &mut rng));
-            ws.push((
-                Tensor::f32(vec![nu], bias.clone()),
-                Weight::Packed(BF16_FORM, BF16_FORM.pack(&bias)),
-            ));
+            let b = BF16_FORM.roundtrip(&draw(nu, 0.25, &mut rng));
+            let pk = Weight::Packed(BF16_FORM, BF16_FORM.pack(&b));
+            ws.push((Tensor::f32(vec![nu], b), pk));
         }
         if matches!(mode & 15, 1 | 8) {
             ins.push(same(vec![mu, nu], 0.5, &mut rng));
         }
         let (cos, _) = parity(&set, pl, &base_g, &ws, &ins, false);
-        assert!(
-            cos.is_finite() && cos >= 0.9999,
-            "{want} f32x {m}x{n}x{k}: cos={cos}"
-        );
+        assert!(cos.is_finite() && cos >= 0.9999, "{want} {m}x{n}: {cos}");
     }
-    // Nonzero finite-range checks across r8, r16, and split-K.
+    // Nonzero finite-range checks across r8, r8tc, r16, and split-K.
     let xb0 = 2.0f32.powi(123);
     let sc0 = 2.0f32.powi(-14);
-    for (m, k, xb, use_bf16, x_val, sc_val, ks, want) in cases![
-        (3usize, 1024usize, true, false, xb0, sc0, 1u32, g8); (12, 1024, true, false, xb0, sc0, 1, r16);
-        (12, 3072, true, false, xb0, -1.5 * sc0, 4, r16s); (12, 1024, true, false, xb0, 0.0f32, 1, r16);
-        (12, 1024, false, false, 65536.0f32, 1.0f32, 1, g8); (12, 1024, false, false, 2.0f32.powi(-26), 1.0, 1, g8);
-        (3, 1024, false, false, 1e37f32, 0.0f32, 1, g8);
-        (16, 1024, false, true, 65536.0f32, 1.0f32, 1, r16); (16, 3072, false, true, xb0, -1.5 * sc0, 4, r16s);
-        (12, 1024, false, true, 2.0f32.powi(-26), 1.0, 1, r16)
+    for (m, k, xb, use_bf16, tc, x_val, sc_val, ks, want) in cases![
+        (3usize, 1024usize, true, false, false, xb0, sc0, 1u32, g8b); (4, 2816, true, false, true, xb0, sc0, 1, r8tc);
+        (7, 2816, false, true, true, xb0, -1.5 * sc0, 1, r8tc); (6, 3072, false, true, true, xb0, -1.5 * sc0, 4, r8tcs);
+        (12, 1024, true, false, false, xb0, sc0, 1, r16); (12, 3072, true, false, false, xb0, -1.5 * sc0, 4, r16s);
+        (12, 1024, true, false, false, xb0, 0.0f32, 1, r16); (12, 1024, false, false, false, 65536.0f32, 1.0f32, 1, g8);
+        (12, 1024, false, false, false, 2.0f32.powi(-26), 1.0, 1, g8); (3, 1024, false, false, false, 1e37f32, 0.0f32, 1, g8);
+        (16, 1024, false, true, false, 65536.0f32, 1.0f32, 1, r16); (16, 3072, false, true, false, xb0, -1.5 * sc0, 4, r16s);
+        (12, 1024, false, true, false, 2.0f32.powi(-26), 1.0, 1, r16)
     ] {
         let n = if ks > 1 { 512usize } else { 2048usize };
         let base = linear(&[Dim::bounded(Rows, 64)], k as u64, n as u64);
         let g = if xb { with_bf16_x(base) } else { base };
-        let base_dev = if use_bf16 { d_bf16.clone() } else { d0.clone() };
-        let dev = tuned(base_dev, &[&format!("fast_mm_int4_sk:splits={ks}")]);
+        let dev = tune_i4(if use_bf16 { d_bf16.clone() } else { d0.clone() }, ks, tc);
         let pl = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         assert_eq!(pl.steps.len(), 1 + (ks > 1) as usize);
         assert_eq!(pl.steps[0].kernel.source().entry(), want);
