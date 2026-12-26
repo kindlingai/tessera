@@ -17,6 +17,7 @@ const THREADS: usize = 256;
 const WIDE_THREADS: usize = 512;
 const CACHE_SLOTS: usize = 3;
 const MAX_CACHE_SLOTS: usize = 8;
+const STREAM_MIN_BYTES: usize = 8 << 20;
 
 tessera_device::device_module!(rocm_wr_source = Rocm("wide_residual.kernel", KERNEL));
 
@@ -79,6 +80,7 @@ struct WideSpec {
     bf16: u16,
     threads: usize,
     cache_slots: usize,
+    stream: u8,
 }
 
 impl WideSpec {
@@ -120,10 +122,11 @@ impl WideSpec {
             bf16,
             threads: THREADS,
             cache_slots: CACHE_SLOTS,
+            stream: 0,
         }
     }
 
-    fn base_key(&self) -> (u8, usize, usize, usize, u16, bool, usize, usize) {
+    fn base_key(&self) -> (u8, usize, usize, usize, u16, bool, usize, usize, u8) {
         (
             self.kind_idx() as u8,
             self.rows,
@@ -133,6 +136,7 @@ impl WideSpec {
             self.emit_streams(),
             self.threads,
             self.cache_slots,
+            self.stream,
         )
     }
 
@@ -381,12 +385,16 @@ impl WideResidual {
     fn source(&self) -> Source {
         let entry = Self::META[self.0.spec.kind_idx()].1;
         let spec = self.0.spec;
-        if spec.threads == self.0.tune.threads() && spec.cache_slots == self.0.tune.cache_slots() {
+        if spec.threads == self.0.tune.threads()
+            && spec.cache_slots == self.0.tune.cache_slots()
+            && usize::from(spec.stream) == self.0.tune.stream()
+        {
             return self.0.port.source(self.0.tune, entry);
         }
         let defs = [
             ("WR_THREADS", spec.threads),
             ("WR_CACHE_SLOTS", spec.cache_slots),
+            ("WR_STREAM", usize::from(spec.stream)),
         ];
         Source::cuda(cuda_prefixed(self.0.port.module.text(), defs), entry)
     }
@@ -835,7 +843,11 @@ fn propose_with<K: Kernel + 'static>(
     propose_wide_read(tree, at, dual, &mk).or_else(|| propose_wide_write(tree, at, &mk))
 }
 
-fn cuda_cfg(tree: &Tree, port: &'static base::Port, spec: WideSpec) -> (base::Tune, usize, usize) {
+fn cuda_cfg(
+    tree: &Tree,
+    port: &'static base::Port,
+    spec: WideSpec,
+) -> (base::Tune, usize, usize, u8) {
     let target = plan_target(tree, spec.rows);
     let tune = port.tune(&tree.knobs, &target);
     let d4 = spec.dim / 4;
@@ -843,6 +855,7 @@ fn cuda_cfg(tree: &Tree, port: &'static base::Port, spec: WideSpec) -> (base::Tu
     let user_s = tree
         .knobs
         .lookup_at("wide_residual", "cache_slots", &target);
+    let user_st = tree.knobs.lookup_at("wide_residual", "stream", &target);
     let base_t = tune.threads();
     let threads = match user_t {
         Some(t) => t,
@@ -862,13 +875,26 @@ fn cuda_cfg(tree: &Tree, port: &'static base::Port, spec: WideSpec) -> (base::Tu
             }
         }
     };
-    (tune, threads, cache_slots)
+    let stream = match user_st {
+        Some(st) => st as u8,
+        None => {
+            let s_bytes = wr_bytes(spec.bf16, 0, spec.rows * spec.streams * spec.dim) as usize;
+            let single_pass =
+                cache_slots > 0 || matches!(spec.kind, WideKind::Read | WideKind::Write(_));
+            if single_pass && s_bytes >= STREAM_MIN_BYTES {
+                tune.stream() as u8
+            } else {
+                0
+            }
+        }
+    };
+    (tune, threads, cache_slots, stream)
 }
 
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let bad = std::cell::RefCell::new(None);
     let drafts = propose_with(tree, at, true, |mut spec| {
-        let (tune, threads, cache_slots) = cuda_cfg(tree, port, spec);
+        let (tune, threads, cache_slots, stream) = cuda_cfg(tree, port, spec);
         let tu = tu_smem_for(threads, cache_slots);
         if !threads.is_multiple_of(32) {
             *bad.borrow_mut() = Some(format!("threads={threads} (requires a multiple of 32)"));
@@ -877,6 +903,7 @@ fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Dra
         }
         spec.threads = threads;
         spec.cache_slots = cache_slots;
+        spec.stream = stream;
         WideResidual(Ported::new(spec, port, tune))
     })?;
     Some(match bad.into_inner() {
@@ -905,9 +932,11 @@ kernel_file! {
     concrete {
         threads: WR_THREADS = 256, knob 32..=992;
         cache_slots: WR_CACHE_SLOTS = 3, knob 0..=8;
+        stream: WR_STREAM = 0, knob 0..=2;
     }
     entries {
         threads = 768, rows 1..=16, chip "sm_70";
+        stream = 1, rows 256..=u64::MAX, chip "sm_121";
     }
 }
 

@@ -171,14 +171,16 @@ fn check_plans(dev: &Device, ks: &[&str]) {
     }
 }
 
-fn check_cuda(g: &Graph, dev: &Device, want: &str, [t, cs, sm, dyn_sm]: [usize; 4]) -> Option<u64> {
+fn check_cuda(g: &Graph, dev: &Device, want: &str, cfg: [usize; 5]) -> Option<u64> {
+    let [t, cs, st_m, sm, dyn_sm] = cfg;
     let plan = lower(g, 0, &[], dev).expect("lower");
     let st = plan.steps.iter().find(|s| s.kernel.name() == want).unwrap();
     let Source::Fixed { text, .. } = st.kernel.source() else {
         panic!("fixed source");
     };
-    let pat = format!("#define WR_THREADS {t}\n#define WR_CACHE_SLOTS {cs}\n");
-    assert!(text[Backend::Cuda].contains(&pat));
+    let p =
+        format!("#define WR_THREADS {t}\n#define WR_CACHE_SLOTS {cs}\n#define WR_STREAM {st_m}\n");
+    assert!(text[Backend::Cuda].contains(&p));
     let (n, l) = (st.kernel.needs(), st.kernel.load(0).unwrap());
     assert_eq!(
         (n.group_bytes, n.dynamic_shared, l.group_bytes),
@@ -191,41 +193,43 @@ fn check_cuda(g: &Graph, dev: &Device, want: &str, [t, cs, sm, dyn_sm]: [usize; 
 fn wide_residual_plans() {
     let cu = include_str!("../src/wide_residual.cu");
     assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Cuda) == 0);
-    let (dev, v100, t4) = (
-        preset_dev("cuda", "sm_121"),
-        preset_dev("cuda", "sm_70"),
-        preset_dev("cuda", "sm_75"),
-    );
-    let (d768, d0) = (
-        tuned(&dev, &["wide_residual:threads=768"]),
-        tuned(&dev, &["wide_residual:cache_slots=0"]),
-    );
+    let [dev, sm120, v100, t4] =
+        ["sm_121", "sm_120", "sm_70", "sm_75"].map(|a| preset_dev("cuda", a));
+    let [d768, d0, s0, s2] = ["threads=768", "cache_slots=0", "stream=0", "stream=2"]
+        .map(|k| tuned(&dev, &[&format!("wide_residual:{k}")]));
     check_plans(&dev, &CUDA_KS);
-    use Mode::{Dual, Fused, ReadNorm};
+    use Mode::{Dual, Fused, ReadNorm, Write};
     let mut keys = Vec::new();
     for (r, d, m, dv, ki, cfg) in [
-        (4, 3072, Fused(true), &dev, 3, [256, 3, 12_416, 0]),
-        (1, 5632, Fused(true), &dev, 3, [512, 3, 24_736, 0]),
-        (1, 5632, ReadNorm, &dev, 1, [512, 3, 24_672, 0]),
-        (4, 12_288, ReadNorm, &dev, 1, [512, 0, 96, 0]),
-        (4, 8192, Fused(true), &dev, 3, [512, 4, 32_928, 0]),
-        (4, 12_288, Fused(true), &dev, 3, [512, 0, 160, 0]),
-        (1, 5632, Fused(true), &d768, 3, [768, 2, 24_768, 0]),
-        (4, 3072, Fused(true), &d0, 3, [256, 0, 128, 0]),
-        (4, 3072, Fused(true), &v100, 3, [768, 1, 12_480, 0]),
-        (4, 3072, Dual(true), &dev, 4, [256, 3, 0, 24_768]),
-        (1, 5632, Dual(true), &dev, 4, [512, 3, 0, 49_408]),
-        (1, 5632, Dual(false), &dev, 4, [512, 3, 0, 49_408]),
-        (4, 8192, Dual(true), &dev, 4, [512, 4, 0, 65_792]),
-        (4, 12_288, Dual(true), &dev, 4, [512, 0, 0, 256]),
-        (1, 5632, Dual(true), &d0, 4, [512, 0, 0, 256]),
-        (4, 3072, Dual(true), &v100, 4, [768, 1, 0, 24_896]),
+        (4, 3072, Fused(true), &dev, 3, [256, 3, 0, 12_416, 0]),
+        (1, 5632, Fused(true), &dev, 3, [512, 3, 0, 24_736, 0]),
+        (1, 5632, ReadNorm, &dev, 1, [512, 3, 0, 24_672, 0]),
+        (4, 12_288, ReadNorm, &dev, 1, [512, 0, 0, 96, 0]),
+        (4, 8192, Fused(true), &dev, 3, [512, 4, 0, 32_928, 0]),
+        (4, 12_288, Fused(true), &dev, 3, [512, 0, 0, 160, 0]),
+        (1, 5632, Fused(true), &d768, 3, [768, 2, 0, 24_768, 0]),
+        (4, 3072, Fused(true), &d0, 3, [256, 0, 0, 128, 0]),
+        (4, 3072, Fused(true), &v100, 3, [768, 1, 0, 12_480, 0]),
+        (4, 3072, Dual(true), &dev, 4, [256, 3, 0, 0, 24_768]),
+        (1, 5632, Dual(true), &dev, 4, [512, 3, 0, 0, 49_408]),
+        (1, 5632, Dual(false), &dev, 4, [512, 3, 0, 0, 49_408]),
+        (4, 8192, Dual(true), &dev, 4, [512, 4, 0, 0, 65_792]),
+        (4, 12_288, Dual(true), &dev, 4, [512, 0, 0, 0, 256]),
+        (1, 5632, Dual(true), &d0, 4, [512, 0, 0, 0, 256]),
+        (4, 3072, Dual(true), &v100, 4, [768, 1, 0, 0, 24_896]),
+        (256, 5632, Dual(true), &dev, 4, [512, 3, 1, 0, 49_408]),
+        (256, 5632, Dual(true), &s0, 4, [512, 3, 0, 0, 49_408]),
+        (256, 5632, Dual(true), &sm120, 4, [512, 3, 0, 0, 49_408]),
+        (256, 128, Fused(true), &dev, 3, [256, 1, 0, 4_224, 0]),
+        (256, 12_288, ReadNorm, &dev, 1, [512, 0, 0, 96, 0]),
+        (256, 12_288, Write, &dev, 2, [512, 0, 1, 64, 0]),
+        (1, 5632, Dual(true), &s2, 4, [512, 3, 2, 0, 49_408]),
     ] {
         let g = wide_graph(r, 3, d, m);
         keys.push(check_cuda(&g, dv, CUDA_KS[ki], cfg));
         assert!(ki != 4 || !planned_kernels(&g, dv).contains(&CUDA_KS[1]));
     }
-    assert_ne!(keys[1], keys[6]);
+    assert!(keys[1] != keys[6] && keys[16] != keys[17] && keys[10] != keys[22]);
     // sm_75 falls back when dual dynamic SMEM exceeds 64 KiB.
     let t4_8k = planned_kernels(&wide_graph(4, 3, 8192, Dual(true)), &t4);
     assert!(
@@ -310,10 +314,8 @@ fn wide_residual_parity() {
     let mut rng = Noise(0x51A0_0777);
     for (form, tol) in [(F32_FORM, (5e-5, 0.999999)), (BF16_FORM, (3e-2, 0.9998))] {
         let dev = Device::guess(&s).pinned(full_pins(form));
-        let (t768, unc) = (
-            tuned(&dev, &["wide_residual:threads=768"]),
-            tuned(&dev, &["wide_residual:cache_slots=0"]),
-        );
+        let [t768, unc, s1, s2] = ["threads=768", "cache_slots=0", "stream=1", "stream=2"]
+            .map(|k| tuned(&dev, &[&format!("wide_residual:{k}")]));
         let u256 = tuned(&unc, &["wide_residual:threads=256"]);
         for (m, r, d, k) in [
             (Mode::Read, 1usize, 128usize, CUDA_KS[0]),
@@ -346,8 +348,11 @@ fn wide_residual_parity() {
             if !matches!(mode, Mode::ReadNorm) {
                 xs.push(draw(&mut rng, &[3, 5632], 0.5));
             }
-            let [(_, a), (_, b)] = [&dev, &unc].map(|d| eval_gpu(&g, d, &s, &w, &xs));
-            assert_exact(&a, &b);
+            let [(_, a), (_, b), (_, c), (_, d)] =
+                [&dev, &unc, &s1, &s2].map(|dv| eval_gpu(&g, dv, &s, &w, &xs));
+            for other in [&b, &c, &d] {
+                assert_exact(&a, other);
+            }
             if matches!(mode, Mode::Dual(true)) {
                 let g0 = wide_graph(3, 3, 5632, Mode::Fused(true));
                 let g1 = wide_graph(3, 3, 5632, Mode::ReadNorm);

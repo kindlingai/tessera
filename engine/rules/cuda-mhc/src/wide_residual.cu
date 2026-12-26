@@ -15,6 +15,10 @@ using namespace tessera;
 #define WR_CACHE_SLOTS 3u
 #endif
 
+#if !defined(WR_STREAM)
+#define WR_STREAM 0u
+#endif
+
 constexpr u32 WR_MAX_STREAMS = 8u;
 
 namespace {
@@ -33,19 +37,58 @@ TESSERA_FN float4 wr_unpack_bf16x4(uint2 v) {
     );
 }
 
+template <bool Stream = false>
 TESSERA_FN float4 wr_load4(const void* p, u64 off, bool bf16) {
     if (!bf16) {
-        return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+        const float4* q = reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+#if defined(TESSERA_CUDA) && (WR_STREAM > 0)
+        if constexpr (Stream) return __ldcs(q);
+#endif
+        return *q;
     }
-    return wr_unpack_bf16x4(*reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off));
+    const uint2* q = reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off);
+#if defined(TESSERA_CUDA) && (WR_STREAM > 0)
+    if constexpr (Stream) return wr_unpack_bf16x4(__ldcs(q));
+#endif
+    return wr_unpack_bf16x4(*q);
 }
 
+template <bool Stream = false>
+TESSERA_FN void wr_store_f4(void* p, u64 off, float4 v) {
+    float4* q = reinterpret_cast<float4*>(static_cast<float*>(p) + off);
+#if defined(TESSERA_CUDA) && (WR_STREAM > 0)
+    if constexpr (Stream) {
+        asm volatile(
+            "st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+            :: "l"(q), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+            : "memory"
+        );
+        return;
+    }
+#endif
+    *q = v;
+}
+
+template <bool Stream = false>
+TESSERA_FN void wr_store_u2(void* p, u64 off, uint2 v) {
+    uint2* q = reinterpret_cast<uint2*>(static_cast<u16*>(p) + off);
+#if defined(TESSERA_CUDA) && (WR_STREAM > 0)
+    if constexpr (Stream) {
+        asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(q), "r"(v.x), "r"(v.y) : "memory");
+        return;
+    }
+#endif
+    *q = v;
+}
+
+template <bool Stream = false>
 TESSERA_FN void wr_store4(void* p, u64 off, float4 v, bool bf16) {
     if (bf16) {
-        *reinterpret_cast<uint2*>(static_cast<u16*>(p) + off) =
-            make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+        wr_store_u2<Stream>(
+            p, off, make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w))
+        );
     } else {
-        *reinterpret_cast<float4*>(static_cast<float*>(p) + off) = v;
+        wr_store_f4<Stream>(p, off, v);
     }
 }
 
@@ -98,7 +141,7 @@ TESSERA_FN WrDual wr_mix_streams(
     float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (u32 s = 0u; s < s_cnt; s++) {
-        float4 v = wr_load4(streams, row_s + u64(s) * dim + off, sb);
+        float4 v = wr_load4<true>(streams, row_s + u64(s) * dim + off, sb);
         acc_a = wr_fma4(v, rwa[s], acc_a);
         if constexpr (Dual) acc_b = wr_fma4(v, rwb[s], acc_b);
     }
@@ -112,12 +155,12 @@ TESSERA_FN WrDual wr_step_write(
     bool sb, bool ub, bool sob, bool emit_out,
     const float* ww, const float* ret, const float* rwa, const float* rwb
 ) {
-    float4 u = wr_load4(upd, row_u + off, ub);
+    float4 u = wr_load4<true>(upd, row_u + off, ub);
     float4 acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     u64 so = row_s + off;
     for (u32 s = 0u; s < s_cnt; s++, so += dim) {
-        float4 st = wr_load4(streams, so, sb);
+        float4 st = wr_load4<true>(streams, so, sb);
         float ws = ww[s];
         float rs = ret[s];
         float4 ns = make_float4(
@@ -129,10 +172,10 @@ TESSERA_FN WrDual wr_step_write(
         if (emit_out) {
             if (sob) {
                 uint2 pk = make_uint2(prim::to_bf16x2(ns.x, ns.y), prim::to_bf16x2(ns.z, ns.w));
-                *reinterpret_cast<uint2*>(static_cast<u16*>(streams_out) + so) = pk;
+                wr_store_u2<true>(streams_out, so, pk);
                 ns = wr_unpack_bf16x4(pk);
             } else {
-                *reinterpret_cast<float4*>(static_cast<float*>(streams_out) + so) = ns;
+                wr_store_f4<true>(streams_out, so, ns);
             }
         }
         if (rwa != nullptr) acc_a = wr_fma4(ns, rwa[s], acc_a);
@@ -144,9 +187,9 @@ TESSERA_FN WrDual wr_step_write(
 TESSERA_FN void wr_store_norm4(
     void* out, const void* gain, u64 row_o, u64 off, float4 v, float inv, bool gb, bool ob
 ) {
-    float4 g = wr_load4(gain, off, gb);
+    float4 g = wr_load4<false>(gain, off, gb);
     float4 y = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
-    wr_store4(out, row_o + off, y, ob);
+    wr_store4<(WR_STREAM >= 2u)>(out, row_o + off, y, ob);
 }
 
 #if WR_CACHE_SLOTS > 0
@@ -315,7 +358,7 @@ TESSERA_FN void wr_read_body(
     float4 v = wr_mix_streams<false>(
         streams, row_u * u64(s_cnt), off, u64(dim), s_cnt, (mask & 1u) != 0u, rw, nullptr
     ).a;
-    wr_store4(out, row_u + off, v, ((mask >> 2u) & 1u) != 0u);
+    wr_store4<(WR_STREAM >= 2u)>(out, row_u + off, v, ((mask >> 2u) & 1u) != 0u);
 }
 
 TESSERA_FN void wr_write_body(
