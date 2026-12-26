@@ -205,14 +205,8 @@ fn listed_plan_rows_scope() {
 }
 
 fn listed_entry(plan: &tessera_lower::Plan) -> String {
-    plan.steps
-        .iter()
-        .find(|s| s.kernel.name() == "listed_metal")
-        .expect("listed_metal selected")
-        .kernel
-        .source()
-        .entry()
-        .to_owned()
+    let step = rule_step(plan, "listed_metal", Some("listed_metal"));
+    step.kernel.source().entry().to_owned()
 }
 
 fn plan_dev(plat: tessera_lower::Platform, pins: Pins) -> Device {
@@ -255,70 +249,6 @@ fn listed_plan_tx() {
         (&g, 512, Pins::default(), "lm_256_f32", false, false),
         (&gf, 64, op.clone(), "lm_tx_256_bf16", true, false),
     ] {
-<<<<<<< HEAD
-        let dev = Device::default()
-            .on(p_tx.clone())
-            .pinned(pins)
-            .favoring("listed_metal");
-        let plan = lower(gr, 0, &[(Seqs, 1), (Rows, rows_n), (Context, 2048)], &dev).unwrap();
-        let step = rule_step(&plan, "listed_metal", Some("listed_metal"));
-        assert_eq!(step.kernel.source().entry(), want_entry, "rows={rows_n}");
-        assert_eq!(has(&plan, "mla_metal_reduce"), want_reduce, "rows={rows_n}");
-        assert_eq!(has(&plan, "mla_metal_cast_q"), want_cast, "rows={rows_n}");
-    }
-
-    let g_flash = graph(32, 1, 256, 2048, true);
-    let dev_flash = Device::default()
-        .on(p_tx.clone())
-        .pinned(pins_op.clone())
-        .favoring("listed_metal");
-    let plan = lower(
-        &g_flash,
-        0,
-        &[(Seqs, 1), (Rows, 64), (Context, 2048)],
-        &dev_flash,
-    )
-    .unwrap();
-    let step = rule_step(&plan, "listed_metal", Some("listed_metal"));
-    assert_eq!(step.kernel.source().entry(), "lm_tx_256_bf16");
-
-    // Also check 80-core M5 Ultra across decode and prefill rows.
-    let mut m5 =
-        tessera_rule_cases::testing::metal::apple("applegpu_g17d", "Apple M5 Ultra", 80, 800e9);
-    m5.limits.msl_bfloat = true;
-    m5.limits.tensor_ops = true;
-    for heads in [16u64, 32] {
-        let gm = graph(heads, 1, 256, 2048, true);
-        let dm = Device::default()
-            .on(m5.clone())
-            .pinned(pins_op.clone())
-            .favoring("listed_metal");
-        for &r in &[1u64, 4, 8, 64, 512, 2048] {
-            let p = lower(&gm, 0, &[(Seqs, 1), (Rows, r), (Context, 4096)], &dm).unwrap();
-            let st = rule_step(&p, "listed_metal", Some("listed_metal"));
-            assert_eq!(
-                st.kernel.source().entry(),
-                "lm_tx_256_bf16",
-                "M5 h={heads} rows={r}"
-            );
-        }
-    }
-
-    // Non-Metal4 chips stay on legacy lm_256_bf16.
-    let dev_old = Device::default()
-        .on(m4_pro(true))
-        .pinned(pins_op)
-        .favoring("listed_metal");
-    let plan_old = lower(
-        &g_act,
-        0,
-        &[(Seqs, 1), (Rows, 512), (Context, 2048)],
-        &dev_old,
-    )
-    .unwrap();
-    let step_old = rule_step(&plan_old, "listed_metal", Some("listed_metal"));
-    assert_eq!(step_old.kernel.source().entry(), "lm_256_bf16");
-=======
         let p = lower(gr, 0, &sz(1, r, 2048), &plan_dev(p_tx.clone(), pins)).unwrap();
         assert_eq!(listed_entry(&p), want, "rows={r}");
         assert_eq!(has(&p, "mla_metal_reduce"), red, "rows={r}");
@@ -335,7 +265,6 @@ fn listed_plan_tx() {
     let old = plan_dev(m4_pro(true), op);
     let p_old = lower(&ga, 0, &sz(1, 512, 2048), &old).unwrap();
     assert_eq!(listed_entry(&p_old), "lm_256_bf16");
->>>>>>> origin/main
 }
 
 #[test]
@@ -356,33 +285,10 @@ fn listed_tx_bf16() {
             let mut store = Store::default();
             let dev = cfg_dev(base.clone(), layout, None, splits);
             let mut runner: Option<Box<dyn Run>> = None;
-<<<<<<< HEAD
-            for segs in [
-                &[(0u32, 0u32, 64u32), (1, 0, 32)][..],
-                &[(0, 64, 1), (1, 32, 1)][..],
-                &[(0, 65, 8)][..],
-            ] {
-                let (slots, positions) = rows(segs);
-                let (n, ctx) = (slots.len(), positions.iter().max().unwrap() + 1);
-                let ids = pick_lists(&positions, picks as usize, ctx, &mut draws);
-                let inputs = [
-                    fill(vec![n, heads as usize, width as usize], &mut draws, None),
-                    fill(vec![n, kv_heads as usize, width as usize], &mut draws, None),
-                    fill(vec![n, kv_heads as usize, width as usize], &mut draws, None),
-                    Tensor::u32(vec![n, picks as usize], ids),
-                    Tensor::u32(vec![n], slots),
-                    Tensor::u32(vec![n], positions),
-                ];
-                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
-                let sizes = [(Seqs, 3), (Rows, n as u64), (Context, u64::from(ctx))];
-                let plan = lower(&g, 0, &sizes, &dev).unwrap();
-                let step = rule_step(&plan, "listed_metal", Some("listed_metal"));
-=======
             for segs in segs_list {
                 let (n, ctx, ins) = raw_step(segs, [heads as usize, 1, 256, 128], None, &mut draws);
                 let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap();
                 let plan = lower(&g, 0, &sz(3, n as u64, u64::from(ctx)), &dev).unwrap();
->>>>>>> origin/main
                 if dev.platform.limits.tensor_ops && (n >= 8 || splits == 1) {
                     assert_eq!(listed_entry(&plan), "lm_tx_256_bf16");
                 }
