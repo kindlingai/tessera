@@ -1,49 +1,22 @@
 //! Shared helpers and tensor-core gates for DFlash CUDA rules.
 
-use tessera_composites::dflash_bridge::{Kind, is_w_int4};
-pub(crate) use tessera_composites::dflash_bridge::{
-    all_fixed, flag_bf16, flag_bytes, form_bf16, pack_flags, peel_reshapes,
-};
-use tessera_graph::{DType, Op, View};
+use tessera_composites::dflash_bridge::{Kind, is_w_fp8, is_w_int4};
+pub(crate) use tessera_composites::dflash_bridge::{flag_bf16, flag_bytes, form_bf16};
 pub(crate) use tessera_lower::plan_target;
-use tessera_lower::{T, Term, Tree};
 
-/// Matches `Cast(U32)` over a 1D or 2D fixed tree.
-pub(crate) fn match_u32_leaves(
-    tree: &Tree,
-    at: T,
-    min_steps: usize,
-    max_steps: usize,
-    require_concat: bool,
-    peel: fn(&Tree, T) -> T,
-    collect: fn(&Tree, T, usize, &mut Vec<T>) -> Option<()>,
-) -> Option<(usize, usize, Vec<T>)> {
-    let n = tree.node(at);
-    if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
-        return None;
-    }
-    let inner = peel(tree, n.args[0]);
-    if require_concat
-        && (tree.root(inner) || tree.node(inner).term != Term::Op(Op::View(View::Concat)))
-    {
-        return None;
-    }
-    let picks = match tree.node(inner).shape.as_slice() {
-        [p, _] => *p,
-        [_] => 1,
-        _ => return None,
-    };
-    if picks == 0 {
-        return None;
-    }
-    let mut leaves = Vec::new();
-    collect(tree, inner, picks, &mut leaves)?;
-    let steps = leaves.len();
-    let out_len = picks.checked_mul(steps)?;
-    if !(min_steps..=max_steps).contains(&steps) || tree.elements(at) != out_len {
-        return None;
-    }
-    Some((picks, out_len, leaves))
+/// Checks grid-thread u32 bounds and per-dimension upper limits.
+pub(crate) fn grid_bounds_ok(
+    grid_x: usize,
+    threads: usize,
+    counts: &[usize],
+    max_count: usize,
+) -> bool {
+    grid_x > 0
+        && grid_x
+            .checked_mul(threads)
+            .and_then(|t| u32::try_from(t).ok())
+            .is_some()
+        && counts.iter().all(|&v| v <= max_count)
 }
 
 pub const ENTRIES: [&str; 9] = [
@@ -58,9 +31,10 @@ pub const ENTRIES: [&str; 9] = [
     "cuda_dflash_gather_dot",
 ];
 
-pub(crate) fn tc_entry(kind: Kind) -> &'static str {
+pub(crate) fn tc_entry(kind: Kind, flags: u8) -> &'static str {
     match kind {
         Kind::Dot => "cuda_dflash_dot_tc",
+        Kind::GatherDot if is_w_fp8(flags) => "cuda_dflash_gdot_f8tc",
         Kind::GatherDot => "cuda_dflash_gdot_tc",
         _ => ENTRIES[kind as usize],
     }
@@ -90,11 +64,12 @@ pub(crate) fn tc_eligible(kind: Kind, flags: u8, dims: [usize; 5], lim: TcLimits
             && n >= lim.min_n
             && b.saturating_mul(m).saturating_mul(n) >= lim.min_out
             && k.is_multiple_of(8)
-    } else if kind == Kind::GatherDot && is_w_int4(flags) {
+    } else if kind == Kind::GatherDot && (is_w_int4(flags) || is_w_fp8(flags)) {
         let ctas = b
             .saturating_mul(m.div_ceil(16))
             .saturating_mul(n.div_ceil(8));
-        m >= lim.i4_min_m && ctas >= lim.i4_min_ctas && k.is_multiple_of(32)
+        let k_align = if is_w_fp8(flags) { 128 } else { 32 };
+        m >= lim.i4_min_m && ctas >= lim.i4_min_ctas && k.is_multiple_of(k_align)
     } else {
         false
     }

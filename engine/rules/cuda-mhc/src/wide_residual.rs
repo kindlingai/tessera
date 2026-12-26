@@ -1,22 +1,30 @@
 //! Fused multi-stream wide-residual CUDA and ROCm lowering rules.
 
 use crate::mhc_post_rms::strip_broadcast_views;
-use crate::{bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target};
+use crate::{form_bf16, kernel_file, plan_target};
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Ported;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, knob_table,
-    load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
+    knob_table, load_key,
 };
 
 const KERNEL: &str = include_str!("wide_residual.cu");
 const MAX_STREAMS: usize = 8;
 const THREADS: usize = 256;
+const WIDE_THREADS: usize = 512;
 const CACHE_SLOTS: usize = 3;
+const MAX_CACHE_SLOTS: usize = 8;
+const STREAM_MIN_BYTES: usize = 8 << 20;
 
 tessera_device::device_module!(rocm_wr_source = Rocm("wide_residual.kernel", KERNEL));
+
+knob_table! {
+    kernel "wide_residual" as CudaTune;
+    wide_threads = WIDE_THREADS, knob 32..=992;
+}
 
 knob_table! {
     kernel "rocm_wide_residual" as RocmTune;
@@ -25,20 +33,42 @@ knob_table! {
     waves_per_eu, knob 1..=16, unset;
 }
 
+fn tu_smem_for(threads: usize, cache_slots: usize) -> usize {
+    (threads / 32 + MAX_STREAMS * 3 + cache_slots * 4 * threads) * 4
+}
+
+fn dyn_smem2_for(threads: usize, cache_slots: usize) -> usize {
+    (2 * cache_slots * 4 * threads + MAX_STREAMS * 4 + (threads / 32) * 2) * 4
+}
+
+fn wr_mask(flags: &[bool]) -> u16 {
+    flags
+        .iter()
+        .enumerate()
+        .fold(0u16, |m, (i, &b)| m | (u16::from(b) << i))
+}
+
+fn wr_bit(mask: u16, bit: u8) -> bool {
+    ((mask >> bit) & 1) != 0
+}
+
+fn wr_bytes(mask: u16, bit: u8, elems: usize) -> f64 {
+    (elems * if wr_bit(mask, bit) { 2 } else { 4 }) as f64
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WriteGate {
+    w_scale: f32,
+    max_forget: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum WideKind {
     Read,
     ReadNorm(f32),
-    Write {
-        w_scale: f32,
-        max_forget: f32,
-    },
-    WriteReadNorm {
-        w_scale: f32,
-        max_forget: f32,
-        eps: f32,
-        emit_streams: bool,
-    },
+    Write(WriteGate),
+    WriteReadNorm(WriteGate, f32, bool),
+    WriteReadNorm2(WriteGate, f32, f32, bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,9 +77,10 @@ struct WideSpec {
     rows: usize,
     streams: usize,
     dim: usize,
-    bf16: u8,
+    bf16: u16,
     threads: usize,
     cache_slots: usize,
+    stream: u8,
 }
 
 impl WideSpec {
@@ -57,8 +88,9 @@ impl WideSpec {
         match self.kind {
             WideKind::Read => 0,
             WideKind::ReadNorm(_) => 1,
-            WideKind::Write { .. } => 2,
-            WideKind::WriteReadNorm { .. } => 3,
+            WideKind::Write(_) => 2,
+            WideKind::WriteReadNorm(..) => 3,
+            WideKind::WriteReadNorm2(..) => 4,
         }
     }
 
@@ -67,19 +99,21 @@ impl WideSpec {
         match self.kind {
             WideKind::Read => base * 2,
             WideKind::ReadNorm(_) => base * 2 + self.rows * self.dim * 3,
-            WideKind::Write { .. } => base * 3,
-            WideKind::WriteReadNorm { .. } => base * 5 + self.rows * self.dim * 3,
+            WideKind::Write(_) => base * 3,
+            WideKind::WriteReadNorm(..) => base * 5 + self.rows * self.dim * 3,
+            WideKind::WriteReadNorm2(..) => base * 7 + self.rows * self.dim * 6,
         }
     }
 
     fn guess(&self) -> f64 {
         match self.kind {
-            WideKind::WriteReadNorm { .. } => GUESS * 0.04,
+            WideKind::WriteReadNorm(..) => GUESS * 0.04,
+            WideKind::WriteReadNorm2(..) => GUESS * 0.05,
             _ => GUESS * 0.1,
         }
     }
 
-    fn base(kind: WideKind, rows: usize, streams: usize, dim: usize, bf16: u8) -> Self {
+    fn base(kind: WideKind, rows: usize, streams: usize, dim: usize, bf16: u16) -> Self {
         Self {
             kind,
             rows,
@@ -88,10 +122,11 @@ impl WideSpec {
             bf16,
             threads: THREADS,
             cache_slots: CACHE_SLOTS,
+            stream: 0,
         }
     }
 
-    fn base_key(&self) -> (u8, usize, usize, usize, u8, bool, usize, usize) {
+    fn base_key(&self) -> (u8, usize, usize, usize, u16, bool, usize, usize, u8) {
         (
             self.kind_idx() as u8,
             self.rows,
@@ -101,172 +136,167 @@ impl WideSpec {
             self.emit_streams(),
             self.threads,
             self.cache_slots,
+            self.stream,
         )
     }
 
     fn tu_smem(&self) -> usize {
-        (self.threads / 32 + MAX_STREAMS * 3 + self.cache_slots * 4 * self.threads) * 4
+        tu_smem_for(self.threads, self.cache_slots)
     }
 
     fn smem(&self) -> usize {
         match self.kind {
             WideKind::Read => MAX_STREAMS * 4,
-            WideKind::ReadNorm(_) => (self.threads / 32 + MAX_STREAMS) * 4,
-            WideKind::Write { .. } => MAX_STREAMS * 2 * 4,
-            WideKind::WriteReadNorm { .. } => self.tu_smem(),
+            WideKind::ReadNorm(_) => {
+                (self.threads / 32 + MAX_STREAMS + self.cache_slots * 4 * self.threads) * 4
+            }
+            WideKind::Write(_) => MAX_STREAMS * 2 * 4,
+            WideKind::WriteReadNorm(..) => self.tu_smem(),
+            WideKind::WriteReadNorm2(..) => 0,
+        }
+    }
+
+    fn dynamic_smem(&self) -> usize {
+        match self.kind {
+            WideKind::WriteReadNorm2(..) => dyn_smem2_for(self.threads, self.cache_slots),
+            _ => 0,
         }
     }
 
     fn emit_streams(&self) -> bool {
         matches!(
             self.kind,
-            WideKind::WriteReadNorm {
-                emit_streams: true,
-                ..
-            }
+            WideKind::WriteReadNorm(_, _, true) | WideKind::WriteReadNorm2(_, _, _, true)
         )
     }
 
-    const IN_COUNT: [usize; 4] = [2, 3, 4, 6];
+    const IN_COUNT: [usize; 5] = [2, 3, 4, 6, 8];
 
     fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         let n = Self::IN_COUNT[self.kind_idx()];
-        input < n && form_bf16(form) == Some(flag_bf16(self.bf16, input as u8))
+        input < n && form_bf16(form) == Some(wr_bit(self.bf16, input as u8))
     }
 
     fn emits(&self, form: &dyn Stored) -> bool {
         let bit = Self::IN_COUNT[self.kind_idx()] as u8;
-        form_bf16(form) == Some(flag_bf16(self.bf16, bit))
+        form_bf16(form) == Some(wr_bit(self.bf16, bit))
     }
 
     fn emits_at(&self, output: usize, form: &dyn Stored) -> bool {
         match (self.kind, output) {
             (_, 0) => self.emits(form),
-            (
-                WideKind::WriteReadNorm {
-                    emit_streams: true, ..
-                },
-                1,
-            ) => form_bf16(form) == Some(flag_bf16(self.bf16, 7)),
+            (WideKind::WriteReadNorm(_, _, true), 1) => {
+                form_bf16(form) == Some(wr_bit(self.bf16, 7))
+            }
+            (WideKind::WriteReadNorm2(..), 1) => form_bf16(form) == Some(wr_bit(self.bf16, 9)),
+            (WideKind::WriteReadNorm2(_, _, _, true), 2) => {
+                form_bf16(form) == Some(wr_bit(self.bf16, 10))
+            }
             _ => false,
         }
     }
 
     fn launches(&self, step: &Step) -> Vec<Launch> {
-        let c = Arg::count;
-        let v = Arg::value::<f32>;
+        let (c, v) = (Arg::count, Arg::value::<f32>);
         let vec_blocks = (self.dim / 4).div_ceil(self.threads).max(1);
-        let (args, shape) = match self.kind {
-            WideKind::Read => (
-                vec![
-                    step.read(0),
-                    step.read(1),
-                    step.out(),
-                    c(self.rows),
-                    c(self.streams),
-                    c(self.dim),
-                    c(usize::from(self.bf16)),
-                ],
-                Shape::grid((vec_blocks, self.rows), self.threads),
-            ),
-            WideKind::ReadNorm(eps) => (
-                vec![
-                    step.read(0),
-                    step.read(1),
-                    step.read(2),
-                    step.out(),
-                    c(self.rows),
-                    c(self.streams),
-                    c(self.dim),
-                    v(&eps),
-                    c(usize::from(self.bf16)),
-                ],
-                Shape::grid((self.rows, 1), self.threads),
-            ),
-            WideKind::Write {
-                w_scale,
-                max_forget,
-            } => (
-                vec![
-                    step.read(0),
-                    step.read(1),
-                    step.read(2),
-                    step.read(3),
-                    step.out(),
-                    c(self.rows),
-                    c(self.streams),
-                    c(self.dim),
-                    v(&w_scale),
-                    v(&max_forget),
-                    c(usize::from(self.bf16)),
-                ],
-                Shape::grid((vec_blocks, self.rows), self.threads),
-            ),
-            WideKind::WriteReadNorm {
-                w_scale,
-                max_forget,
-                eps,
-                emit_streams,
-            } => {
-                let s_out = if emit_streams {
-                    step.out_at(1)
-                } else {
-                    step.out_at(0)
-                };
+        let rd = |n| (0..n).map(|i| step.read(i));
+        let mut args: Vec<Arg> = rd(Self::IN_COUNT[self.kind_idx()]).collect();
+        let (grid, dims) = match self.kind {
+            WideKind::Read => {
+                args.push(step.out());
+                ((vec_blocks, self.rows), vec![])
+            }
+            WideKind::ReadNorm(eps) => {
+                args.push(step.out());
+                ((self.rows, 1), vec![v(&eps)])
+            }
+            WideKind::Write(g) => {
+                args.push(step.out());
                 (
+                    (vec_blocks, self.rows),
+                    vec![v(&g.w_scale), v(&g.max_forget)],
+                )
+            }
+            WideKind::WriteReadNorm(g, eps, emit) => {
+                args.extend([step.out_at(0), step.out_at(usize::from(emit))]);
+                (
+                    (self.rows, 1),
                     vec![
-                        step.read(0),
-                        step.read(1),
-                        step.read(2),
-                        step.read(3),
-                        step.read(4),
-                        step.read(5),
-                        step.out_at(0),
-                        s_out,
-                        c(self.rows),
-                        c(self.streams),
-                        c(self.dim),
-                        v(&w_scale),
-                        v(&max_forget),
+                        v(&g.w_scale),
+                        v(&g.max_forget),
                         v(&eps),
-                        c(usize::from(emit_streams)),
-                        c(usize::from(self.bf16)),
+                        c(usize::from(emit)),
                     ],
-                    Shape::grid((self.rows, 1), self.threads),
+                )
+            }
+            WideKind::WriteReadNorm2(g, eps_a, eps_b, emit) => {
+                let s_out = if emit { step.out_at(2) } else { step.out_at(0) };
+                args.extend([step.out_at(1), step.out_at(0), s_out]);
+                (
+                    (self.rows, 1),
+                    vec![
+                        v(&g.w_scale),
+                        v(&g.max_forget),
+                        v(&eps_a),
+                        v(&eps_b),
+                        c(usize::from(emit)),
+                    ],
                 )
             }
         };
-        vec![Launch { args, shape }]
+        args.extend([c(self.rows), c(self.streams), c(self.dim)]);
+        args.extend(dims);
+        args.push(c(usize::from(self.bf16)));
+        vec![Launch {
+            args,
+            shape: Shape::grid(grid, self.threads),
+        }]
     }
 
     fn load(&self) -> Option<Load> {
-        let rd_s = flag_bytes(self.bf16, 0, self.rows * self.streams * self.dim);
+        let rd_s = wr_bytes(self.bf16, 0, self.rows * self.streams * self.dim);
         let (reads, written, blocks) = match self.kind {
             WideKind::Read => (
                 rd_s,
-                flag_bytes(self.bf16, 2, self.rows * self.dim),
+                wr_bytes(self.bf16, 2, self.rows * self.dim),
                 (self.dim / 4).div_ceil(self.threads).max(1) * self.rows,
             ),
             WideKind::ReadNorm(_) => (
-                rd_s + flag_bytes(self.bf16, 2, self.dim),
-                flag_bytes(self.bf16, 3, self.rows * self.dim),
+                rd_s + wr_bytes(self.bf16, 2, self.dim),
+                wr_bytes(self.bf16, 3, self.rows * self.dim),
                 self.rows,
             ),
-            WideKind::Write { .. } => (
-                rd_s + flag_bytes(self.bf16, 1, self.rows * self.dim),
-                flag_bytes(self.bf16, 4, self.rows * self.streams * self.dim),
+            WideKind::Write(_) => (
+                rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim),
+                wr_bytes(self.bf16, 4, self.rows * self.streams * self.dim),
                 (self.dim / 4).div_ceil(self.threads).max(1) * self.rows,
             ),
-            WideKind::WriteReadNorm { emit_streams, .. } => {
-                let wr_s = if emit_streams {
-                    flag_bytes(self.bf16, 7, self.rows * self.streams * self.dim)
+            WideKind::WriteReadNorm(_, _, emit) => {
+                let wr_s = if emit {
+                    wr_bytes(self.bf16, 7, self.rows * self.streams * self.dim)
                 } else {
                     0.0
                 };
                 (
-                    rd_s + flag_bytes(self.bf16, 1, self.rows * self.dim)
-                        + flag_bytes(self.bf16, 5, self.dim),
-                    flag_bytes(self.bf16, 6, self.rows * self.dim) + wr_s,
+                    rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim)
+                        + wr_bytes(self.bf16, 5, self.dim),
+                    wr_bytes(self.bf16, 6, self.rows * self.dim) + wr_s,
+                    self.rows,
+                )
+            }
+            WideKind::WriteReadNorm2(_, _, _, emit) => {
+                let wr_s = if emit {
+                    wr_bytes(self.bf16, 10, self.rows * self.streams * self.dim)
+                } else {
+                    0.0
+                };
+                (
+                    rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim)
+                        + wr_bytes(self.bf16, 5, self.dim)
+                        + wr_bytes(self.bf16, 7, self.dim),
+                    wr_bytes(self.bf16, 8, self.rows * self.dim)
+                        + wr_bytes(self.bf16, 9, self.rows * self.dim)
+                        + wr_s,
                     self.rows,
                 )
             }
@@ -285,7 +315,7 @@ impl WideSpec {
             reads: vec![reads],
             written,
             flight: 8.0,
-            group_bytes: self.smem() as f64,
+            group_bytes: (self.smem() + self.dynamic_smem()) as f64,
         })
     }
 }
@@ -321,8 +351,11 @@ fn spec_load<K: HasWideSpec>(k: &K, _: usize) -> Option<Load> {
     accepts = spec_accepts,
     emits = spec_emits,
     emits_at = spec_emits_at,
-    needs = needs(Backend::Cuda, self.0.spec.smem(), self.0.spec.threads),
-    source = self.0.port.source(self.0.tune, WideResidual::META[self.0.spec.kind_idx()].1),
+    needs = Needs {
+        dynamic_shared: self.0.spec.dynamic_smem(),
+        ..needs(Backend::Cuda, self.0.spec.smem(), self.0.spec.threads)
+    },
+    source = self.source(),
     launches = spec_launches,
     load = spec_load,
     load_key = self.key(),
@@ -337,15 +370,33 @@ impl HasWideSpec for WideResidual {
 }
 
 impl WideResidual {
-    const META: [(&'static str, &'static str); 4] = [
+    const META: [(&'static str, &'static str); 5] = [
         ("cuda_wide_read", "tessera_wide_read"),
         ("cuda_wide_read_norm", "tessera_wide_read_norm"),
         ("cuda_wide_write", "tessera_wide_write"),
         ("cuda_wide_write_read_norm", "tessera_wide_write_read_norm"),
+        ("cuda_wide_wr2_norm", "tessera_wide_wr2_norm"),
     ];
 
     fn key(&self) -> u64 {
-        load_key((self.0.spec.base_key(), self.0.tune))
+        load_key(self.0.spec.base_key())
+    }
+
+    fn source(&self) -> Source {
+        let entry = Self::META[self.0.spec.kind_idx()].1;
+        let spec = self.0.spec;
+        if spec.threads == self.0.tune.threads()
+            && spec.cache_slots == self.0.tune.cache_slots()
+            && usize::from(spec.stream) == self.0.tune.stream()
+        {
+            return self.0.port.source(self.0.tune, entry);
+        }
+        let defs = [
+            ("WR_THREADS", spec.threads),
+            ("WR_CACHE_SLOTS", spec.cache_slots),
+            ("WR_STREAM", usize::from(spec.stream)),
+        ];
+        Source::cuda(cuda_prefixed(self.0.port.module.text(), defs), entry)
     }
 }
 
@@ -604,20 +655,53 @@ fn propose_wide_write<K: Kernel + 'static>(
     mk: &impl Fn(WideSpec) -> K,
 ) -> Option<Vec<Draft>> {
     let wm = match_wide_write(tree, at)?;
-    let mask = bf16_mask(&[
+    let mask = wr_mask(&[
         form_bf16(tree.node(wm.streams_in).form)?,
         form_bf16(tree.node(wm.update).form)?,
         form_bf16(tree.node(wm.write_logit).form)?,
         form_bf16(tree.node(wm.retention_logit).form)?,
         form_bf16(writable(tree.node(at).form))?,
     ]);
-    let kind = WideKind::Write {
+    let gate = WriteGate {
         w_scale: wm.w_scale,
         max_forget: wm.max_forget,
     };
-    let k = mk(WideSpec::base(kind, wm.rows, wm.streams, wm.dim, mask));
+    let k = mk(WideSpec::base(
+        WideKind::Write(gate),
+        wm.rows,
+        wm.streams,
+        wm.dim,
+        mask,
+    ));
     let reads = [wm.streams_in, wm.update, wm.write_logit, wm.retention_logit];
     Some(vec![Draft::new(k, reads, wm.rows * wm.streams * wm.dim)])
+}
+
+fn prior_norm_read(tree: &Tree, at: T, mix_t: T, rm: &WideReadMatch) -> Option<(T, T, T, f32)> {
+    let dims = (rm.rows, rm.streams, rm.dim);
+    tree.users(rm.streams_in)
+        .iter()
+        .copied()
+        .filter(|&u| u != mix_t && u.0 < at.0)
+        .filter_map(|u| {
+            let r = match_wide_read(tree, u)?;
+            (r.streams_in == rm.streams_in && (r.rows, r.streams, r.dim) == dims)
+                .then_some((u, r.read_logit))
+        })
+        .flat_map(|(u, logit)| {
+            tree.users(u).iter().copied().filter_map(move |v| {
+                let node = tree.node(v);
+                let Term::Stage(Stage::RmsNorm { eps }) = node.term else {
+                    return None;
+                };
+                if v.0 >= at.0 || node.args[0] != u {
+                    return None;
+                }
+                let gain = strip_broadcast_views(tree, node.args[1]);
+                (tree.node(gain).shape == [rm.dim]).then_some((v, logit, gain, eps))
+            })
+        })
+        .max_by_key(|p| p.0.0)
 }
 
 fn propose_fused_norm<K: Kernel + 'static>(
@@ -626,46 +710,51 @@ fn propose_fused_norm<K: Kernel + 'static>(
     rm: &WideReadMatch,
     gain: T,
     eps: f32,
+    sib: Option<(T, T, T, f32)>,
     mk: &impl Fn(WideSpec) -> K,
 ) -> Option<Draft> {
     let write_id = rm.streams_in;
     let wm = match_wide_write(tree, write_id)?;
-    if wm.rows != rm.rows || wm.streams != rm.streams || wm.dim != rm.dim {
+    if (wm.rows, wm.streams, wm.dim) != (rm.rows, rm.streams, rm.dim) {
         return None;
     }
-    let emit_streams = tree.root(write_id);
-    let s_out_bf16 = if emit_streams {
-        form_bf16(writable(tree.node(write_id).form))?
-    } else {
-        false
-    };
-    let mask = bf16_mask(&[
-        form_bf16(tree.node(wm.streams_in).form)?,
-        form_bf16(tree.node(wm.update).form)?,
-        form_bf16(tree.node(wm.write_logit).form)?,
-        form_bf16(tree.node(wm.retention_logit).form)?,
-        form_bf16(tree.node(rm.read_logit).form)?,
-        form_bf16(tree.node(gain).form)?,
-        form_bf16(writable(tree.node(at).form))?,
-        s_out_bf16,
-    ]);
-    let kind = WideKind::WriteReadNorm {
+    let emit = tree.root(write_id);
+    let s_bf16 = emit && form_bf16(writable(tree.node(write_id).form))?;
+    let gate = WriteGate {
         w_scale: wm.w_scale,
         max_forget: wm.max_forget,
-        eps,
-        emit_streams,
     };
-    let k = mk(WideSpec::base(kind, rm.rows, rm.streams, rm.dim, mask));
-    let reads = [
-        wm.streams_in,
-        wm.update,
-        wm.write_logit,
-        wm.retention_logit,
-        rm.read_logit,
-        gain,
-    ];
-    let mut draft = Draft::new(k, reads, rm.rows * rm.dim).choice(1);
-    if emit_streams {
+    let mut reads = vec![wm.streams_in, wm.update, wm.write_logit, wm.retention_logit];
+    if let Some((_, logit, g_a, _)) = sib {
+        reads.extend([logit, g_a]);
+    }
+    reads.extend([rm.read_logit, gain]);
+    let mut flags: Vec<bool> = reads
+        .iter()
+        .map(|&t| form_bf16(tree.node(t).form))
+        .collect::<Option<_>>()?;
+    flags.push(form_bf16(writable(tree.node(at).form))?);
+    if let Some((norm_a, ..)) = sib {
+        flags.push(form_bf16(writable(tree.node(norm_a).form))?);
+    }
+    flags.push(s_bf16);
+    let kind = match sib {
+        Some((_, _, _, eps_a)) => WideKind::WriteReadNorm2(gate, eps_a, eps, emit),
+        None => WideKind::WriteReadNorm(gate, eps, emit),
+    };
+    let k = mk(WideSpec::base(
+        kind,
+        rm.rows,
+        rm.streams,
+        rm.dim,
+        wr_mask(&flags),
+    ));
+    let mut draft =
+        Draft::new(k, reads, rm.rows * rm.dim).choice(if sib.is_some() { 2 } else { 1 });
+    if let Some((norm_a, ..)) = sib {
+        draft = draft.also(norm_a, rm.rows * rm.dim);
+    }
+    if emit {
         draft = draft.also(write_id, rm.rows * rm.streams * rm.dim);
     }
     Some(draft)
@@ -674,6 +763,7 @@ fn propose_fused_norm<K: Kernel + 'static>(
 fn propose_wide_read<K: Kernel + 'static>(
     tree: &Tree,
     at: T,
+    dual: bool,
     mk: &impl Fn(WideSpec) -> K,
 ) -> Option<Vec<Draft>> {
     let end = tree.node(at);
@@ -690,15 +780,21 @@ fn propose_wide_read<K: Kernel + 'static>(
         _ => (at, None),
     };
     let rm = match_wide_read(tree, mix_t)?;
-    let mut drafts = Vec::with_capacity(2);
+    let mut drafts = Vec::with_capacity(3);
     if let Some((gain, eps)) = norm {
         if tree.node(gain).shape != [rm.dim] {
             return None;
         }
-        if let Some(fused) = propose_fused_norm(tree, at, &rm, gain, eps, mk) {
+        if let Some(fused) = propose_fused_norm(tree, at, &rm, gain, eps, None, mk) {
             drafts.push(fused);
         }
-        let mask = bf16_mask(&[
+        if dual
+            && let Some(sib) = prior_norm_read(tree, at, mix_t, &rm)
+            && let Some(fused2) = propose_fused_norm(tree, at, &rm, gain, eps, Some(sib), mk)
+        {
+            drafts.push(fused2);
+        }
+        let mask = wr_mask(&[
             form_bf16(tree.node(rm.streams_in).form)?,
             form_bf16(tree.node(rm.read_logit).form)?,
             form_bf16(tree.node(gain).form)?,
@@ -717,7 +813,7 @@ fn propose_wide_read<K: Kernel + 'static>(
             rm.rows * rm.dim,
         ));
     } else {
-        let mask = bf16_mask(&[
+        let mask = wr_mask(&[
             form_bf16(tree.node(rm.streams_in).form)?,
             form_bf16(tree.node(rm.read_logit).form)?,
             form_bf16(writable(end.form))?,
@@ -741,21 +837,83 @@ fn propose_wide_read<K: Kernel + 'static>(
 fn propose_with<K: Kernel + 'static>(
     tree: &Tree,
     at: T,
+    dual: bool,
     mk: impl Fn(WideSpec) -> K,
 ) -> Option<Vec<Draft>> {
-    propose_wide_read(tree, at, &mk).or_else(|| propose_wide_write(tree, at, &mk))
+    propose_wide_read(tree, at, dual, &mk).or_else(|| propose_wide_write(tree, at, &mk))
+}
+
+fn cuda_cfg(
+    tree: &Tree,
+    port: &'static base::Port,
+    spec: WideSpec,
+) -> (base::Tune, usize, usize, u8) {
+    let target = plan_target(tree, spec.rows);
+    let tune = port.tune(&tree.knobs, &target);
+    let d4 = spec.dim / 4;
+    let user_t = tree.knobs.lookup_at("wide_residual", "threads", &target);
+    let user_s = tree
+        .knobs
+        .lookup_at("wide_residual", "cache_slots", &target);
+    let user_st = tree.knobs.lookup_at("wide_residual", "stream", &target);
+    let base_t = tune.threads();
+    let threads = match user_t {
+        Some(t) => t,
+        None if d4 > base_t * CACHE_SLOTS => {
+            CudaTune::at(&tree.knobs, target).wide_threads().max(base_t)
+        }
+        None => base_t,
+    };
+    let cache_slots = match user_s {
+        Some(s) => s,
+        None => {
+            let need = d4.div_ceil(threads.max(1));
+            if need <= MAX_CACHE_SLOTS && tu_smem_for(threads, need) <= tree.group_bytes {
+                need
+            } else {
+                0
+            }
+        }
+    };
+    let stream = match user_st {
+        Some(st) => st as u8,
+        None => {
+            let s_bytes = wr_bytes(spec.bf16, 0, spec.rows * spec.streams * spec.dim) as usize;
+            let single_pass =
+                cache_slots > 0 || matches!(spec.kind, WideKind::Read | WideKind::Write(_));
+            if single_pass && s_bytes >= STREAM_MIN_BYTES {
+                tune.stream() as u8
+            } else {
+                0
+            }
+        }
+    };
+    (tune, threads, cache_slots, stream)
 }
 
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
-    propose_with(tree, at, |spec| {
-        let tune = port.tune(&tree.knobs, &plan_target(tree, spec.rows));
+    let bad = std::cell::RefCell::new(None);
+    let drafts = propose_with(tree, at, true, |mut spec| {
+        let (tune, threads, cache_slots, stream) = cuda_cfg(tree, port, spec);
+        let tu = tu_smem_for(threads, cache_slots);
+        if !threads.is_multiple_of(32) {
+            *bad.borrow_mut() = Some(format!("threads={threads} (requires a multiple of 32)"));
+        } else if tu > tree.group_bytes {
+            *bad.borrow_mut() = Some(format!("smem={tu} exceeds {}", tree.group_bytes));
+        }
+        spec.threads = threads;
+        spec.cache_slots = cache_slots;
+        spec.stream = stream;
         WideResidual(Ported::new(spec, port, tune))
+    })?;
+    Some(match bad.into_inner() {
+        Some(err) => Err(err),
+        None => Ok(drafts),
     })
-    .map(Ok)
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_with(tree, at, |mut spec| {
+    propose_with(tree, at, false, |mut spec| {
         let tune = RocmTune::at(&tree.knobs, plan_target(tree, spec.rows));
         spec.threads = tune.waves64() * 64;
         spec.cache_slots = tune.cache_slots();
@@ -772,7 +930,13 @@ kernel_file! {
     rule = "cuda_wide_residual",
     check = check,
     concrete {
-        threads: WR_THREADS = 256;
+        threads: WR_THREADS = 256, knob 32..=992;
+        cache_slots: WR_CACHE_SLOTS = 3, knob 0..=8;
+        stream: WR_STREAM = 0, knob 0..=2;
+    }
+    entries {
+        threads = 768, rows 1..=16, chip "sm_70";
+        stream = 1, rows 256..=u64::MAX, chip "sm_121";
     }
 }
 

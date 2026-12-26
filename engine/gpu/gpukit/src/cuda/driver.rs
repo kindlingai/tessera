@@ -39,6 +39,7 @@ pub(crate) const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
 pub(crate) const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 6;
 pub(crate) const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_int = 1;
 pub(crate) const CU_ACCESS_PROPERTY_NORMAL: c_int = 0;
+pub(crate) const CU_ACCESS_PROPERTY_STREAMING: c_int = 1;
 pub(crate) const CU_ACCESS_PROPERTY_PERSISTING: c_int = 2;
 pub(crate) const CU_STREAM_NON_BLOCKING: u32 = 1;
 pub(crate) const CU_STREAM_CAPTURE_STATUS_NONE: c_int = 0;
@@ -46,15 +47,25 @@ pub(crate) const CU_EVENT_DISABLE_TIMING: u32 = 2;
 pub(crate) const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
 pub(crate) const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 2;
 pub(crate) const CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: u32 = 1;
+pub(crate) const CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW: u32 = 1;
 pub(crate) const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
 pub(crate) const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
+/// `CUlaunchAttributeValue`, 64 bytes in the driver layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) union LaunchAttrValue {
+    pub raw: [u64; 8],
+    pub stream: StreamAttrValue,
+}
+
 /// `CUlaunchAttribute`: an id, then a 64-byte value.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct LaunchAttribute {
     pub id: u32,
     pub pad: u32,
-    pub value: [u64; 8],
+    pub value: LaunchAttrValue,
 }
 
 /// `CUlaunchConfig`, in the driver's layout.
@@ -361,6 +372,213 @@ pub(crate) fn vmm_table() -> Option<&'static VmmTable> {
     VMM.get_or_init(|| vmm_dl::open().ok()).as_ref()
 }
 
+/// Optional CUDA TMA descriptor encoder for WS128 planar kernels.
+pub(super) mod tma {
+    use super::{CUresult, Driver};
+    use crate::Error;
+    use crate::launch::KernelArgs;
+    use std::ffi::{c_int, c_void};
+    use std::sync::OnceLock;
+
+    const DATA_TYPE_U8: c_int = 0;
+    const DATA_TYPE_16U4_ALIGN16B: c_int = 14;
+    const INTERLEAVE_NONE: c_int = 0;
+    const SWIZZLE_NONE: c_int = 0;
+    const SWIZZLE_128B: c_int = 3;
+    const L2_PROMOTE_128B: c_int = 2;
+    const L2_PROMOTE_256B: c_int = 3;
+    const OOB_FILL_NONE: c_int = 0;
+
+    /// Hardware 128-byte TMA descriptor in driver layout.
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct TensorMap {
+        opaque: [u64; 16],
+    }
+
+    type CuTensorMapEncodeTiled = unsafe extern "C" fn(
+        *mut TensorMap,
+        c_int,
+        u32,
+        *mut c_void,
+        *const u64,
+        *const u64,
+        *const u32,
+        *const u32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+    ) -> CUresult;
+
+    tessera_dl::library! {
+        /// Optional CUDA TMA symbols available on Hopper and Blackwell.
+        pub(super) struct TmaTable as "CUDA TMA" in [if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" }] {
+            encode_tiled: CuTensorMapEncodeTiled = "cuTensorMapEncodeTiled",
+        }
+    }
+
+    fn table() -> Option<&'static TmaTable> {
+        static TMA: OnceLock<Option<TmaTable>> = OnceLock::new();
+        TMA.get_or_init(|| TmaTable::open(&[]).ok()).as_ref()
+    }
+
+    /// Encodes a tiled `RANK`-D hardware TMA descriptor.
+    pub(crate) fn encode_tiled<const RANK: usize>(
+        driver: &Driver,
+        addr: u64,
+        dims: [u64; RANK],
+        strides: [u64; RANK],
+        box_dim: [u32; RANK],
+        fmt: [c_int; 3],
+    ) -> Result<TensorMap, Error> {
+        let tma = table().ok_or_else(|| Error::Cuda("CUDA TMA driver API unavailable".into()))?;
+        let mut map = TensorMap::default();
+        let elem_strides = [1u32; RANK];
+        let code = unsafe {
+            (tma.encode_tiled)(
+                &mut map,
+                fmt[0],
+                RANK as u32,
+                addr as *mut c_void,
+                dims.as_ptr(),
+                strides.as_ptr(),
+                box_dim.as_ptr(),
+                elem_strides.as_ptr(),
+                INTERLEAVE_NONE,
+                fmt[1],
+                fmt[2],
+                OOB_FILL_NONE,
+            )
+        };
+        driver.check(code, "cuTensorMapEncodeTiled")?;
+        Ok(map)
+    }
+
+    fn encode_mxfp8p(driver: &Driver, w_ptr: u64, n: u32, k: u32) -> Result<[TensorMap; 2], Error> {
+        let (nu, ku) = (n as u64, k as u64);
+        let code_map = encode_tiled(
+            driver,
+            w_ptr + 128,
+            [ku, nu],
+            [ku, 0],
+            [128, 128],
+            [DATA_TYPE_U8, SWIZZLE_128B, L2_PROMOTE_128B],
+        )?;
+        let ks = ku >> 5;
+        let scale_map = encode_tiled(
+            driver,
+            w_ptr + 128 + nu * ku,
+            [ks, nu],
+            [ks, 0],
+            [16, 128],
+            [DATA_TYPE_U8, SWIZZLE_NONE, L2_PROMOTE_128B],
+        )?;
+        Ok([code_map, scale_map])
+    }
+
+    /// Whether `name` expects MXFP4 3D TMA descriptors.
+    pub(crate) fn mx4_tma_layout(name: &str) -> bool {
+        name == "ds41_mx4_guq_tma"
+    }
+
+    fn encode_mx4_tma(
+        driver: &Driver,
+        args: &KernelArgs,
+        maps: &mut [TensorMap; 6],
+    ) -> Result<usize, Error> {
+        let (xq, wg, wu) = (arg_ptr(args, 0)?, arg_ptr(args, 2)?, arg_ptr(args, 3)?);
+        let (n, k, stride) = (
+            arg_u32(args, 9)? as u64,
+            arg_u32(args, 10)? as u64,
+            arg_u32(args, 11)? as u64,
+        );
+        let (count, in_rows, x_stride) = (
+            arg_u32(args, 14)? as u64,
+            arg_u32(args, 15)? as u64,
+            arg_u32(args, 16)? as u64,
+        );
+        let (q_rb, s_rb) = (k >> 1, k >> 5);
+        let (exp_q, exp_b) = (stride * q_rb, stride * (q_rb + s_rb));
+        for (i, w) in [wg, wu].into_iter().enumerate() {
+            maps[2 * i] = encode_tiled(
+                driver,
+                w,
+                [k, n, count],
+                [q_rb, exp_b, 0],
+                [128, 96, 1],
+                [DATA_TYPE_16U4_ALIGN16B, SWIZZLE_128B, L2_PROMOTE_256B],
+            )?;
+            maps[2 * i + 1] = encode_tiled(
+                driver,
+                w + exp_q,
+                [s_rb, n, count],
+                [s_rb, exp_b, 0],
+                [16, 96, 1],
+                [DATA_TYPE_U8, SWIZZLE_NONE, L2_PROMOTE_128B],
+            )?;
+        }
+        maps[4] = encode_tiled(
+            driver,
+            xq,
+            [k, in_rows],
+            [x_stride, 0],
+            [128, 1],
+            [DATA_TYPE_U8, SWIZZLE_128B, L2_PROMOTE_128B],
+        )?;
+        Ok(5)
+    }
+
+    fn arg_ptr(args: &KernelArgs, idx: usize) -> Result<u64, Error> {
+        args.ptr_at(idx)
+            .ok_or_else(|| Error::Cuda(format!("TMA launch missing pointer arg {idx}")))
+    }
+
+    fn arg_u32(args: &KernelArgs, idx: usize) -> Result<u32, Error> {
+        args.u32_at(idx)
+            .ok_or_else(|| Error::Cuda(format!("TMA launch missing u32 arg {idx}")))
+    }
+
+    pub(crate) fn ws128_layout(name: &str) -> Result<Option<(usize, usize, usize)>, Error> {
+        let Some(sfx) = name.strip_prefix("cuda_mxfp8p_ws128_") else {
+            return Ok(None);
+        };
+        match sfx {
+            "plain" | "sk" => Ok(Some((1, 5, 4))),
+            "epi" => Ok(Some((1, 7, 6))),
+            "m2" => Ok(Some((2, 8, 6))),
+            "m3" => Ok(Some((3, 11, 8))),
+            "m2_sk" => Ok(Some((2, 7, 5))),
+            "m3_sk" => Ok(Some((3, 9, 6))),
+            _ => Err(Error::Cuda(format!("unknown WS128 TMA kernel {name}"))),
+        }
+    }
+
+    /// Encodes `CUtensorMap` parameters for CUDA TMA kernels.
+    pub(crate) fn encode_maps(
+        driver: &Driver,
+        name: &str,
+        args: &KernelArgs,
+        maps: &mut [TensorMap; 6],
+    ) -> Result<usize, Error> {
+        if mx4_tma_layout(name) {
+            return encode_mx4_tma(driver, args, maps);
+        }
+        let Some((count, k_idx, n_base)) = ws128_layout(name)? else {
+            return Ok(0);
+        };
+        let k = arg_u32(args, k_idx)?;
+        for i in 0..count {
+            let w_ptr = arg_ptr(args, 1 + i)?;
+            let n = arg_u32(args, n_base + i)?;
+            let pair = encode_mxfp8p(driver, w_ptr, n, k)?;
+            maps[2 * i] = pair[0];
+            maps[2 * i + 1] = pair[1];
+        }
+        Ok(2 * count)
+    }
+}
+
 /// CUDA VMM adapter bound to one active device context.
 pub(crate) struct CudaVmm<'a> {
     pub(crate) driver: &'a Driver,
@@ -476,6 +694,98 @@ impl crate::attic::Vmm for CudaVmm<'_> {
 }
 
 pub(crate) use crate::numa::host_vmm::*;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct L2Window {
+    pub(super) base_ptr: u64,
+    pub(super) window_bytes: usize,
+    pub(super) persist_bytes: usize,
+}
+
+impl L2Window {
+    pub(super) const fn new(base_ptr: u64, window_bytes: usize, persist_bytes: usize) -> Self {
+        Self {
+            base_ptr,
+            window_bytes,
+            persist_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct L2PersistState {
+    pub(super) limit_bytes: Option<usize>,
+    window: L2Window,
+    pub(super) lines_active: bool,
+}
+
+impl L2PersistState {
+    /// Returns `(set_limit, reset_lines)` needed before applying `want`.
+    pub(super) fn transition(&self, want: L2Window) -> (bool, bool) {
+        (
+            self.limit_bytes != Some(want.persist_bytes),
+            self.lines_active && want.persist_bytes == 0,
+        )
+    }
+
+    pub(super) fn unchanged(&self, want: L2Window) -> bool {
+        self.limit_bytes == Some(want.persist_bytes)
+            && self.window == want
+            && (want.persist_bytes != 0 || !self.lines_active)
+    }
+
+    pub(super) fn commit(&mut self, want: L2Window) {
+        self.limit_bytes = Some(want.persist_bytes);
+        self.window = want;
+        self.lines_active = want.persist_bytes > 0;
+    }
+}
+
+/// Builds a 64-byte access policy attribute value.
+pub(super) fn l2_policy_win(
+    base_ptr: u64,
+    window_bytes: usize,
+    persist_bytes: usize,
+    stream: bool,
+) -> StreamAttrValue {
+    let window = if base_ptr == 0 || window_bytes == 0 || (!stream && persist_bytes == 0) {
+        AccessPolicyWindow {
+            base_ptr: std::ptr::null_mut(),
+            num_bytes: 0,
+            hit_ratio: 0.0,
+            hit_prop: CU_ACCESS_PROPERTY_NORMAL,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    } else if stream {
+        AccessPolicyWindow {
+            base_ptr: base_ptr as *mut c_void,
+            num_bytes: window_bytes,
+            hit_ratio: 1.0,
+            hit_prop: CU_ACCESS_PROPERTY_STREAMING,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    } else {
+        let ratio = (persist_bytes as f64 / window_bytes as f64).clamp(0.0, 1.0) as f32;
+        AccessPolicyWindow {
+            base_ptr: base_ptr as *mut c_void,
+            num_bytes: window_bytes,
+            hit_ratio: ratio,
+            hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        }
+    };
+    StreamAttrValue {
+        window,
+        pad: [0; 4],
+    }
+}
+
+pub(super) fn l2_stream_attr(w: L2Window) -> StreamAttrValue {
+    l2_policy_win(w.base_ptr, w.window_bytes, w.persist_bytes, false)
+}
 
 /// Other processes on a CUDA device, from NVML.
 pub mod nvml {

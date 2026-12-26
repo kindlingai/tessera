@@ -13,7 +13,11 @@ use tessera_lower::{
 };
 
 pub const SRC: &str = include_str!("hc_di.cu");
-const VERIFY_INC: &[(&str, &str)] = &[("verify.cu", super::SRC)];
+const VERIFY_INC: &[(&str, &str)] = &[
+    ("verify.cu", super::SRC),
+    ("fma.cuh", super::FMA_SRC),
+    ("bn32.cuh", super::BN32_SRC),
+];
 
 tessera_device::device_module!(
     hc_di_source,
@@ -31,7 +35,7 @@ tessera_device::device_module!(
     emits_at = hc_di_emits_at,
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, smem_bytes(self.k, self.ks, self.form.name() == "mxfp8p"), THREADS)
+        ..needs(Backend::Cuda, smem_bytes(self.m, self.k, self.ks, self.form.name() == "mxfp8p"), THREADS)
     },
     order = Order::PerConfig,
     source = hc_di_src(self),

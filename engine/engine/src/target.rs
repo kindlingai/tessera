@@ -705,6 +705,12 @@ impl Hooks for Engine {
     fn hint_next_ple(&mut self, rows: Vec<Row>) {
         self.hint_next_ple_at(rows, false);
     }
+    fn hint_ple_linear(&mut self, rows: Vec<Row>) {
+        Engine::hint_ple_linear(self, rows);
+    }
+    fn hint_ple_discard(&mut self, rows: Vec<Row>) {
+        Engine::hint_ple_discard(self, rows);
+    }
     fn warm_ple(&mut self, rows: Vec<Row>) {
         Engine::warm_ple(self, rows)
     }
@@ -760,6 +766,10 @@ impl Hooks for Engine {
 
     fn yoco_tail(&self) -> usize {
         self.yoco_tail
+    }
+
+    fn yoco_tap_back(&self) -> usize {
+        self.yoco_tap_back
     }
 
     fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {

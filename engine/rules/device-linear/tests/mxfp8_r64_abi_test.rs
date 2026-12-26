@@ -57,7 +57,14 @@ fn r64_smem_override_contract() {
     let p_bf16 = plan(&with_bf16_x(lin(768, 10240)), 49, &sm121_bf16);
     let shape = p_bf16.steps[0].kernel.shape();
     assert_eq!(shape, Some(Shape::grid((10, 1), 256)));
+    let k256_r32 = "tessera_mm_mxfp8_r32_mx8_k256";
     check(&p121_k256.steps[1], k256, 0, 50_688);
+    check(
+        &plan(&lin(768, 10240), 24, &sm121_bf16).steps[1],
+        k256_r32,
+        0,
+        42_240,
+    );
     let mut k128_dev = sm121_bf16.clone();
     k128_dev
         .knobs
@@ -69,6 +76,26 @@ fn r64_smem_override_contract() {
         0,
         35_328,
     );
+    check(
+        &plan(&lin(768, 10240), 24, &k128_dev).steps[1],
+        k256_r32,
+        0,
+        26_880,
+    );
+    // Favored wide split-K remains admissible on sm_121.
+    let sm121_wide = sm121_bf16.clone().favoring("fast_mm_mx8_r64_wide");
+    for (k, n, m, want, smem) in [
+        (
+            2304u64,
+            3072u64,
+            48u64,
+            "tessera_mm_mxfp8_r64_mx8_k256_sk",
+            50_688,
+        ),
+        (3072, 2560, 32, "tessera_mm_mxfp8_r32_mx8_k256_sk", 42_240),
+    ] {
+        check(&plan(&lin(k, n), m, &sm121_wide).steps[1], want, 0, smem);
+    }
     // Exact compute rejects lossy prep r64_mx8 lowering.
     for favor in [None, Some("fast_mm_mx8_r64"), Some("fast_mm_mx8_r64_wide")] {
         let dev_ex = favor.map_or(sm121.clone(), |r| sm121.clone().favoring(r));
@@ -98,8 +125,8 @@ fn r64_smem_override_contract() {
         dbuf_keys.push(want.to_string());
     }
     for (count, n, split_pad, sfx) in cases![
-        (2usize, 2048u64, 0usize, "m2"); (3, 2048, 0, "m3"); (2, 1024, 16, "m2_sk");
-        (3, 512, 16, "m3_sk")
+        (2usize, 2048u64, 0usize, "m2"); (3, 2048, 0, "m3"); (4, 2048, 0, "m4");
+        (2, 1024, 16, "m2_sk"); (3, 512, 16, "m3_sk"); (4, 512, 16, "m4_sk")
     ] {
         let want_dbuf = format!("tessera_mm_mxfp8_r64_dbuf_{sfx}");
         let want_legacy = format!("tessera_mm_mxfp8_r64_{sfx}");
@@ -117,10 +144,14 @@ fn r64_smem_override_contract() {
     }
     // Small split multi reserves 16-byte padded static smem.
     for (k, smem) in [(2304u64, 2 * 16 * 72 * 4), (2560u64, 2 * 16 * 140 * 4)] {
-        let g_sm = multi_graph(&rows, k, &[512; 3], None, false);
-        let p_sm = plan(&g_sm, 8, &sm121.clone().favoring("fast_mm_multi"));
-        let s_sm = find_multi(&p_sm).unwrap();
-        check(s_sm, "tessera_mm_mxfp8_r8_m3_sk", smem + 16, 0);
+        for (ns, want) in [
+            (&[512u64; 3][..], "tessera_mm_mxfp8_r8_m3_sk"),
+            (&[384u64; 4][..], "tessera_mm_mxfp8_r8_m4_sk"),
+        ] {
+            let g_sm = multi_graph(&rows, k, ns, None, false);
+            let p_sm = plan(&g_sm, 8, &sm121.clone().favoring("fast_mm_multi"));
+            check(find_multi(&p_sm).unwrap(), want, smem + 16, 0);
+        }
     }
     // Legacy override file does not match dynamic dbuf key.
     let dir = tessera_testkit::scratch(&format!("r64-dbuf-abi-{}", std::process::id()));

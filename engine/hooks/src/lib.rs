@@ -24,6 +24,8 @@ pub mod lanes;
 pub mod live;
 pub mod marks;
 mod place;
+#[cfg(test)]
+mod place_test;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;
@@ -700,6 +702,10 @@ pub trait Hooks {
     fn yoco_tail(&self) -> usize {
         0
     }
+    /// Full-depth lead rows before `Role::Taps` after `Wants::EARLY`.
+    fn yoco_tap_back(&self) -> usize {
+        0
+    }
     /// Local early-prefix prefill skipping trailing sliding-window layers.
     fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
         self.fill_local(rows)
@@ -710,6 +716,14 @@ pub trait Hooks {
     }
     /// Hints the next prefill chunk for background PLE prefetch.
     fn hint_next_ple(&mut self, _rows: Vec<Row>) {}
+    /// Hints the next linear (tapped) prefill chunk for PLE.
+    fn hint_ple_linear(&mut self, rows: Vec<Row>) {
+        self.hint_next_ple(rows);
+    }
+    /// Hints the next order-free prefill chunk for PLE.
+    fn hint_ple_discard(&mut self, rows: Vec<Row>) {
+        self.hint_next_ple(rows);
+    }
     /// Warms the PLE cache for upcoming rows in background.
     fn warm_ple(&mut self, _rows: Vec<Row>) {}
     /// Local launch returning only taps without the head.

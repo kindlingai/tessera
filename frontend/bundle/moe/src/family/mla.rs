@@ -17,7 +17,7 @@ use tessera_engine::hf::ROPE_THETA;
 use tessera_engine::mla::{
     Config, Index, LoopConfig, Moe, RopeScale, RotatedMoe, program, stepper, stepper_host_embed,
 };
-use tessera_engine::rope_scale::{Base, Params, scale, yarn_mscale};
+use tessera_engine::rope_scale::{Base, Params, scale, scaling_params, yarn_mscale};
 use tessera_engine::{Linear, PleConfig, Site, Stack, Steps};
 
 const GLM53_HIDDEN: u64 = 6144;
@@ -170,6 +170,8 @@ struct Hf {
     moe_intermediate_size: u64,
     n_routed_experts: u64,
     num_experts_per_tok: u64,
+    n_group: Option<u64>,
+    topk_group: Option<u64>,
     first_k_dense_replace: u64,
     routed_scaling_factor: f32,
     /// DeepSeek sets it here, GLM under `rope_parameters`.
@@ -244,10 +246,9 @@ impl Hf {
     /// The scaled rotation, if any. Unknown kinds fail.
     fn rope_scale(&self, theta: f32) -> Result<Option<RopeScale>, serde_json::Error> {
         let err = |e: String| serde::de::Error::custom(format_args!("config.json: {e}"));
-        let p = match (&self.rope_scaling, &self.rope_parameters) {
-            (Some(p), _) => p,
-            (None, Some(p)) if p.rope_type.is_some() || p.kind.is_some() => p,
-            _ => return Ok(None),
+        let picked = scaling_params(self.rope_scaling.as_ref(), self.rope_parameters.as_ref());
+        let Some((_, p)) = picked else {
+            return Ok(None);
         };
         if p.name().map_err(err)? == "default" {
             return Ok(None);
@@ -322,6 +323,15 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
     let theta = h
         .theta()
         .ok_or_else(|| serde::de::Error::missing_field(ROPE_THETA.name))?;
+    let (groups, keep_groups) = match (h.n_group, h.topk_group) {
+        (None, None) => (1, 1),
+        (Some(g), Some(k)) if k > 0 && k <= g && h.n_routed_experts.is_multiple_of(g) => (g, k),
+        _ => {
+            return Err(serde::de::Error::custom(
+                "config.json: invalid n_group or topk_group",
+            ));
+        }
+    };
     Ok(Config {
         stack: Stack::sized(sizes, seqs, context),
         dense_layers: h.first_k_dense_replace,
@@ -334,6 +344,8 @@ pub fn config(json: &str, seqs: u64, context: u64) -> Result<Config, serde_json:
         dense_ffn: h.intermediate_size,
         experts: h.n_routed_experts,
         top_k: h.num_experts_per_tok,
+        groups,
+        keep_groups,
         route_scale: h.routed_scaling_factor,
         index,
         eps: h.rms_norm_eps,
@@ -368,18 +380,17 @@ const MLP: [(&str, &str); 3] = [
     ("down", "down_proj"),
 ];
 
-/// Adds attention, indexer and MLP norm rules for one layer.
-pub fn attn_rules(
-    layer: u64,
-    attn_prefix: &str,
-    mlp_norm: &str,
-    indexer_prefix: Option<&str>,
-    rules: &mut Vec<Rule>,
-) {
-    attn_rules_under("model", layer, attn_prefix, mlp_norm, indexer_prefix, rules);
+/// Weight-name root prefix for `c`.
+pub fn weight_root(c: &Config) -> &'static str {
+    if c.looped.is_some() {
+        "model.language_model"
+    } else {
+        "model"
+    }
 }
 
-fn attn_rules_under(
+/// Adds attention, indexer and MLP norm rules for one layer.
+pub fn attn_rules(
     root: &str,
     layer: u64,
     attn_prefix: &str,
@@ -403,11 +414,7 @@ fn attn_rules_under(
 }
 
 /// Adds routed and shared expert rules for one MoE layer.
-pub fn moe_rules(layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
-    moe_rules_under("model", layer, moe_prefix, rotated, rules);
-}
-
-fn moe_rules_under(root: &str, layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
+pub fn moe_rules(root: &str, layer: u64, moe_prefix: &str, rotated: bool, rules: &mut Vec<Rule>) {
     let at = format!("{root}.layers.{layer}");
     rules.push((format!("{moe_prefix}.router"), format!("{at}.mlp.gate")));
     rules.push((
@@ -441,11 +448,7 @@ fn moe_rules_under(root: &str, layer: u64, moe_prefix: &str, rotated: bool, rule
 
 /// Each weight's HF slice. `rotated` names GLM's exlr8 experts.
 pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
-    let root = if c.looped.is_some() {
-        "model.language_model"
-    } else {
-        "model"
-    };
+    let root = weight_root(c);
     let mut rules: Vec<Rule> = Vec::new();
     rules.push(("embed".into(), format!("{root}.embed_tokens")));
     rules.push(("norm".into(), format!("{root}.norm")));
@@ -470,7 +473,7 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             indexers += 1;
             p
         });
-        attn_rules_under(
+        attn_rules(
             root,
             l,
             &format!("attn.{l}"),
@@ -486,7 +489,7 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
             }
             continue;
         };
-        moe_rules_under(root, l, &format!("moe.{m}"), rotated, &mut rules);
+        moe_rules(root, l, &format!("moe.{m}"), rotated, &mut rules);
     }
     rules
 }

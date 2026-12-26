@@ -4,23 +4,27 @@ use common::{
     assert_close, bf16_io, bits, cuda, exec, fixed_src, gb10_host, live_platform, live_runs,
 };
 use common::{shift_input, smlp, to_f32, tuned, typed};
+use tessera_cuda_int8 as _;
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{Composite, DType, Graph, NodeId, Op, Region};
+use tessera_graph::{
+    Composite, DType, DimExpr, Graph, NodeId, Op, Output, PathSeg, Region, Role, Row, Shape, Stage,
+    TensorType, View, Weight,
+};
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, named};
+use tessera_lower::form::{ActDtype, BF16_FORM, F16_FORM, F32_FORM, named};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{
     Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, Source, knob_faults, lower,
 };
 use tessera_rocm_kernels as _;
-use tessera_rule_cases::testing::names;
+use tessera_rule_cases::testing::{cuda::cuda_gb10, names};
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
 use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
-use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, wide_top_k};
+use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, push_node, wide_top_k};
 use tessera_testkit::{Noise, max_abs_diff, x_pair_of};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
@@ -399,6 +403,43 @@ fn hc_mix_exact_rejects() {
         assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
     }
 }
+/// Few rows fuse, except one FP32 row.
+#[test]
+fn up_mix_wins_gb10() {
+    for [bf16_down, bf16_hn] in [[false; 2], [true, false], [true; 2]] {
+        let q8 = Pins::all(named("q8_0").unwrap());
+        let dev = Device::default()
+            .on(cuda_gb10("sm_121"))
+            .pinned(if bf16_down { bf16_io(q8) } else { q8 })
+            .with_compute(Compute::Bf16);
+        let mut g = hc_mix(&HcMix {
+            part: HcPart::UpMix,
+            hidden: 2048,
+            rank: 256,
+            inject: 0,
+            batch: 0,
+            bf16_down,
+            bf16_hn,
+            bf16_weights: false,
+            max_rows: 128,
+            inject_first: false,
+        });
+        // Past the cache, so each launch reads its weights cold.
+        let ty = TensorType::new(vec![8192u64.into(); 2], DType::F32);
+        g.weights.push(Weight {
+            path: Vec::new(),
+            ty: ty.clone(),
+        });
+        let node = push_node(&mut g, Op::Weight(1), Vec::new(), ty);
+        let role = Role::Logits;
+        g.entries[0].outputs.push(Output { role, node });
+        for rows in [1, 2, 4, 8, 16] {
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            let fused = names(&plan) == ["cuda_hc_up_mix"];
+            assert_eq!(fused, bf16_down || rows > 1, "{rows} rows, {bf16_down}");
+        }
+    }
+}
 type TopCase<'a> = (usize, usize, u64, &'a [&'a str], &'a str);
 /// Values on a 1/8 grid tie at the threshold.
 #[test]
@@ -505,6 +546,44 @@ fn nonfinite_scale_declines() {
         assert!(p.steps.iter().all(|x| x.rule != PNI));
     }
 }
+/// Non-root inject folds per-128 a8 prep safely.
+#[test]
+fn hc_fold_nonroot() {
+    let mut plat = gb10_host();
+    plat.limits.dynamic_group_bytes = 99 << 10;
+    let mut pins = bf16_io(Pins::default()).pin("w_inj", BF16_FORM);
+    pins = pins.pin("w_dn", named("q8_0").unwrap());
+    pins.act_dtypes.dense = ActDtype::Int8;
+    let dev = Device::default().on(plat).pinned(pins);
+    let dev = dev.with_compute(Compute::Bf16);
+    for (n, two, skip, i8g) in [(4, 0, true, 1), (8, 0, false, 1), (4, 1, false, 2)] {
+        let mut g = g_inj(4, 256, true, n, true, 0.25, 2.0);
+        let (inj, hn) = (g.entries[0].outputs[0].node, g.entries[0].outputs[1].node);
+        let [r, c1, c256]: [DimExpr; 3] = [Rows.into(), 1.into(), 256.into()];
+        let wd = vec![c256.clone(), 1024u64.into()];
+        let mut w = g.weights[0].clone();
+        (w.path, w.ty.shape) = (vec![PathSeg::Field("w_dn".into())], Shape(wd.clone()));
+        g.weights.extend(std::iter::repeat_n(w, 1 + two));
+        let mut add = |op, a, d| push_node(&mut g, op, a, TensorType::new(d, DType::Bf16));
+        let wn = add(Op::Weight(1), vec![], wd.clone());
+        let mm = add(Op::Matmul, vec![hn, wn], vec![r.clone(), c256.clone()]);
+        let ir = vec![r.clone(), n.into(), c1];
+        let out0 = add(Op::View(View::Reshape(Shape(ir.clone()))), vec![inj], ir);
+        let mut out1 = mm;
+        if two != 0 {
+            let wn2 = add(Op::Weight(2), vec![], wd);
+            let mm2 = add(Op::Matmul, vec![hn, wn2], vec![r.clone(), c256.clone()]);
+            out1 = add(Op::Row(Row(vec![Stage::Add])), vec![mm, mm2], vec![r, c256]);
+        }
+        (g.entries[0].outputs[0].node, g.entries[0].outputs[1].node) = (out0, out1);
+        let p = lower(&g, 0, &[(Rows, 1024)], &dev).unwrap();
+        let cnt = |x| p.steps.iter().filter(|s| s.kernel.name() == x).count();
+        assert_eq!((cnt("cuda_int8_g"), cnt("cuda_int8_g_prep_a8")), (i8g, 0));
+        let pni = p.steps.iter().find(|s| s.kernel.name() == PNI).unwrap();
+        let src = fixed_src(pni.kernel.source(), Backend::Cuda);
+        assert!(src.contains("HCP_FOLD_I8G 1") && src.contains("HCP_SKIP_HN 1") == skip);
+    }
+}
 /// Extreme 1e20f pre-scale stability for fast and wide paths.
 #[test]
 fn prescale_stability() {
@@ -587,6 +666,16 @@ fn run_topk(s: &Settings, dev: &Device, rng: &mut Noise, c: TopCase<'_>, b: Back
     ][usize::from(rocm)];
     x[..6].copy_from_slice(&h);
     x[w - 1] = f32::NEG_INFINITY;
+    if r >= 2 && bf16 {
+        for v in &mut x[w..2 * w] {
+            *v = -1.0 - (*v).abs() * 0.125;
+        }
+    }
+    if r >= 3 && bf16 {
+        for (i, v) in x[2 * w..3 * w].iter_mut().enumerate() {
+            *v = [0.0, -0.0, -1.0, 0.5][(i % 7).min(3)];
+        }
+    }
     if rocm && r >= 4 {
         x[3 * w..4 * w].fill(f32::NEG_INFINITY);
         x[3 * w + 7] = 1.5;
@@ -643,6 +732,11 @@ fn cuda_topk_bf16() {
     let f16 = Pins::all(F16_FORM).activations(F16_FORM).outputs(F16_FORM);
     let ns = names(&lp(128, 4096, &base.pinned(f16)));
     assert!(ns.iter().all(|n| !n.starts_with("fast_top_k")));
+}
+#[test]
+fn indexer_bf16_parity() {
+    use tessera_cuda_attention as _;
+    tessera_rule_cases::testing::indexer::indexer_bf16_parity();
 }
 #[test]
 fn rocm_top_k_plans() {

@@ -632,6 +632,7 @@ fn repack_graph(
     }
     let only_quant = quant.iter().any(|&q| q);
     let tp_dn = parts.ranks() <= 1 || matches!(moe, MoeShard::Tp);
+    let p4_128 = Repack::named("mxfp4p", [128, 512], 512);
     let p4_dn = tp_dn
         .then(|| Repack::named("mxfp4p", [256, 64], 64))
         .flatten();
@@ -640,7 +641,7 @@ fn repack_graph(
             && let Some((Some(_), _)) = fixed_shape(graph, &graph.weights[idx].ty.shape.0)
         {
             return match path.last() {
-                Some(PathSeg::Field(f)) if f == "gate" || f == "up" => [Some(p4), None],
+                Some(PathSeg::Field(f)) if f == "gate" || f == "up" => [Some(p4), p4_128],
                 Some(PathSeg::Field(f)) if f == "down" => [p4_dn, None],
                 _ => [None, None],
             };
@@ -860,6 +861,13 @@ fn repack_2d(
             .slice_mx33("mxfp8", stride, win)
             .unwrap_or_else(|| std::borrow::Cow::Owned(repack_2d(src, stride, win, mx)));
         return to_planar(&raw, r_cnt * c_cnt);
+    }
+    if target.name() == tessera_engine::screen::NAME
+        && c_cnt.is_multiple_of(tessera_engine::screen::RECORD)
+    {
+        return tessera_engine::screen::Int4Bf16::pack_rows(r_cnt, c_cnt, |dr, dst| {
+            src.row(r0 + dr, c0, stride, dst);
+        });
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];

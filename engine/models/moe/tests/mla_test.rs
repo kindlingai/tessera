@@ -19,6 +19,8 @@ fn indexer_rotates_prefix() {
         dense_ffn: 4,
         experts: 2,
         top_k: 1,
+        groups: 1,
+        keep_groups: 1,
         route_scale: 1.0,
         index: Some(Index {
             heads: 1,
@@ -258,6 +260,8 @@ fn glm53_tp3_ragged() {
         dense_ffn: 12_288,
         experts: 256,
         top_k: 8,
+        groups: 1,
+        keep_groups: 1,
         route_scale: 2.5,
         index: None,
         eps: 1e-5,
@@ -311,6 +315,8 @@ fn rotated_moe_gauge_taps() {
         dense_ffn: 128,
         experts: 2,
         top_k: 1,
+        groups: 1,
+        keep_groups: 1,
         route_scale: 1.0,
         eps: 1e-5,
         ..Config::deepseek_small()
@@ -438,9 +444,12 @@ fn glm54_loop_parity() {
         assert!((a - b).abs() < 1e-4, "idx {i}: fwd {a} != step {b}");
     }
 
-    let full = Config::glm54(4, 512);
+    let mut full = Config::glm54(4, 512);
+    assert_eq!(full.executed_layers(), 106);
+    assert_eq!(tessera_models_moe::mtp::tap_layer(&full), 107);
+    full.stack.taps = vec![6, 62, 82, 94, 106, 107];
     let g = stepper::<Moe>(&full);
-    verify(&g).expect("glm54 stepper verifies");
+    verify(&g).expect("glm54 tapped stepper verifies");
     let parts = Parts::even(4);
     for mode in [MoeShard::Tp, MoeShard::EpBal(8)] {
         let sharded = shard_mode(&g, &parts, &|_, _, _, _| true, mode).expect("glm54 shards tp=4");

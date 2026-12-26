@@ -554,17 +554,14 @@ impl<'a> BatchMtp<'a> {
         jobs: &[MtpJob<'_>],
         taps: &TapsBuf,
     ) -> Result<bool, Error> {
-        if self.draft.dual.is_some()
-            || !self.core.suffix.on()
-            || !idxs.iter().all(|&i| self.active[i].seq.suffix.is_hot())
-        {
+        if self.draft.dual.is_some() || !self.core.suffix.on() {
             return Ok(false);
         }
         let mut out = Vec::with_capacity(idxs.len());
         for &i in idxs {
             let lim = self.core.suffix_room(&self.active[i].seq, idxs.len());
-            let seq = &mut self.active[i].seq;
-            let Some(d) = seq.suffix.peek_direct(&seq.history, lim) else {
+            let Slot { seq, spec, .. } = &mut self.active[i];
+            let Some(d) = seq.suffix.peek_bypass(&seq.history, &[], spec, lim) else {
                 return Ok(false);
             };
             out.push(d);
@@ -582,6 +579,8 @@ impl<'a> BatchMtp<'a> {
         for ((&i, job), d) in idxs.iter().zip(jobs).zip(out) {
             let Slot { seq, d: mtp, .. } = &mut self.active[i];
             seq.suffix.set_direct(d.len());
+            mtp.skip
+                .step(tessera_speculate_core::spec_len::SkipEvent::Hold);
             (seq.drafts, mtp.mtp_valid) = (d, job.new_start);
             mtp.draft_lps.clear();
         }
@@ -651,12 +650,15 @@ impl<'a> BatchMtp<'a> {
         let mut kept = Vec::with_capacity(active_idxs.len());
         let mut extended = false;
         let n = active_idxs.len();
+        let adaptive = self.cfg.spec_len.is_adaptive();
         for (((&idx, job), drafts), lps) in
             active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
         {
             kept.push(drafts.len());
             let lim = self.core.suffix_room(&self.active[idx].seq, n).min(cap);
-            let Slot { seq, d: mtp, .. } = &mut self.active[idx];
+            let Slot {
+                seq, spec, d: mtp, ..
+            } = &mut self.active[idx];
             seq.drafts = drafts;
             mtp.mtp_valid = job.new_start;
             if dual_spec {
@@ -665,10 +667,17 @@ impl<'a> BatchMtp<'a> {
                 df.m_start = job.new_start as u32;
             } else {
                 mtp.draft_lps = lps;
-                if self.draft.dual.is_none()
-                    && seq.suffix.extend(&seq.history, &mut seq.drafts, lim)
-                {
-                    extended = true;
+                if self.draft.dual.is_none() {
+                    let hit = if adaptive && !seq.drafts.is_empty() {
+                        let lp = (!mtp.draft_lps.is_empty()).then_some(mtp.draft_lps.as_slice());
+                        seq.suffix
+                            .stitch((&seq.history, &[]), &mut seq.drafts, (spec, lp, lim))
+                    } else {
+                        seq.suffix.extend(&seq.history, &mut seq.drafts, lim)
+                    };
+                    if hit {
+                        extended = true;
+                    }
                 }
             }
         }
@@ -905,36 +914,6 @@ pub(crate) fn pack_prefill_capped<P>(
     }
     *prefilling = queue;
     (rows, packed)
-}
-
-/// Hints the next chunk of a lone prompt to PLE.
-pub(crate) fn hint_prefill_ple<P>(
-    target: &mut dyn Hooks,
-    (packed, more): (&[PackedSlice<P>], bool),
-    chunk: usize,
-    next_split: impl FnOnce(&P, usize) -> usize,
-    seq_of: impl Fn(&P) -> (u32, &[u32]),
-) {
-    let [s] = packed else {
-        return;
-    };
-    if more || !target.has_ple() {
-        return;
-    }
-    let (slot, tokens) = seq_of(&s.seq);
-    let end = s.pos0 + s.len;
-    let raw = tokens.len().saturating_sub(end).min(chunk);
-    let take = split_len(tokens.len(), end, raw, next_split(&s.seq, end));
-    if take > 0 {
-        let mut next = Vec::with_capacity(take);
-        span(
-            &mut next,
-            slot,
-            end,
-            tokens[end..end + take].iter().copied(),
-        );
-        target.hint_next_ple(next);
-    }
 }
 
 /// Runs target prefill with taps, sampling finals when present.

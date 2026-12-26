@@ -303,6 +303,43 @@ fn own_moe_router_local() {
         let exact = n.ty.dtype == DType::U32 || n.ty.shape.0.last() == Some(&DimExpr::Dim(TopK));
         !exact || n.numerics.and_then(|u| u.wire) == Some(DType::F32)
     }));
+    // Replicated router: runs on already-gathered x_ar, drops ids/gates GatherRows.
+    let rep = tessera_graph_passes::own_rows_opts(
+        &g,
+        tessera_graph_passes::OwnOpts {
+            own_router: false,
+            ..tessera_graph_passes::OwnOpts::PLAIN
+        },
+    )
+    .unwrap();
+    assert!(tessera_graph_passes::has_owned_router(&ow));
+    assert!(!tessera_graph_passes::has_owned_router(&rep));
+    assert!(
+        !rep.nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::Select(Select::TopK { .. })) && n.ty.placement == owned)
+    );
+    assert!(
+        !rep.nodes
+            .iter()
+            .any(|n| n.op == Op::Select(Select::Take) && n.ty.placement == owned)
+    );
+    assert!(
+        !rep.nodes
+            .iter()
+            .any(|n| n.op == Op::Row(Row(vec![Stage::OwnRows])))
+    );
+    let ow_gr = ow.nodes.iter().filter(|n| n.op == gr).count();
+    let rep_gr = rep.nodes.iter().filter(|n| n.op == gr).count();
+    assert_eq!(ow_gr, rep_gr + 2);
+    let mix_rep = rep.regions.iter().find(|r| r.named.is_some()).unwrap();
+    assert_eq!(tessera_graph::body_hash(&rep, mix_rep), want_body);
+    assert!(
+        rep.weights
+            .iter()
+            .zip(&ow.weights)
+            .all(|(a, b)| a.ty.placement == b.ty.placement)
+    );
     // Sketch on: the router runs on gathered rows.
     tessera_graph_passes::set_own_sketch(8, false);
     let sk = own_rows(&g).unwrap();
@@ -489,18 +526,15 @@ fn named_leaves_sum() {
     );
 }
 
-#[test]
-fn grid_bal() {
+fn moe_step_graph(dims: [u64; 5], weights: &[(&str, [tessera_graph::DimName; 3])]) -> Graph {
     use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
-    use tessera_graph::{EpPart, ErrorKind, Outer, Placement, Select, Shape, verify};
-    use tessera_graph_passes::{MoeShard, shard_mode};
-    let p4 = Parts::even(4);
+    use tessera_graph::Shape;
     let mut g = Graph::new(vec![
-        Dim::bounded(Rows, 16),
-        Dim::fixed(Hidden, 4096),
-        Dim::fixed(Ffn, 1280),
-        Dim::fixed(Experts, 512),
-        Dim::fixed(TopK, 8),
+        Dim::bounded(Rows, dims[0]),
+        Dim::fixed(Hidden, dims[1]),
+        Dim::fixed(Ffn, dims[2]),
+        Dim::fixed(Experts, dims[3]),
+        Dim::fixed(TopK, dims[4]),
     ]);
     let ft = |sh: Shape| TensorType::new(sh, DType::F32);
     let ins = [
@@ -520,15 +554,35 @@ fn grid_bal() {
         inputs: ports,
         outputs: Vec::new(),
     });
+    for &(name, sh) in weights {
+        g.weights.push(Weight {
+            path: vec![PathSeg::Field(name.into())],
+            ty: ft(sh.into()),
+        });
+    }
+    g
+}
+
+#[test]
+fn grid_bal() {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden};
+    use tessera_graph::{EpPart, ErrorKind, Outer, Placement, Select, Shape, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+    let p4 = Parts::even(4);
+    let mut g = moe_step_graph(
+        [16, 4096, 1280, 512, 8],
+        &[
+            ("gate", [Experts, Ffn, Hidden]),
+            ("down", [Experts, Hidden, Ffn]),
+        ],
+    );
     for (name, sh) in [
-        ("gate", Shape::from([Experts, Ffn, Hidden])),
-        ("down", Shape::from([Experts, Hidden, Ffn])),
         ("gate_su", Shape::from([Experts, Hidden])),
         ("gate_sv", Shape::from([Experts, Ffn])),
     ] {
         g.weights.push(Weight {
             path: vec![PathSeg::Field(name.into())],
-            ty: ft(sh),
+            ty: TensorType::new(sh, DType::F32),
         });
     }
     let [x, ids, rw] = [0, 1, 2].map(|port| push(&mut g, Op::Input { entry: 0, port }, &[]));
@@ -588,4 +642,115 @@ fn grid_bal() {
         }
         assert_eq!(verify(&bad).unwrap_err().error.kind, ErrorKind::Placement);
     }
+}
+
+#[test]
+fn looped_moe_tp_shards() {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden};
+    use tessera_graph::{Placement, Select, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+
+    let mut g = moe_step_graph(
+        [8, 256, 1024, 4, 2],
+        &[
+            ("up", [Experts, Ffn, Hidden]),
+            ("dn", [Experts, Hidden, Ffn]),
+        ],
+    );
+    let [x0, ids, rw] = [0, 1, 2].map(|port| push(&mut g, Op::Input { entry: 0, port }, &[]));
+    let [up, dn] = [0, 1].map(|w| push(&mut g, Op::Weight(w), &[]));
+    let mut mixed = Vec::new();
+    for _ in 0..2 {
+        let [wu, wd] = [up, dn].map(|w| push(&mut g, Op::Select(Select::Gather), &[w, ids]));
+        let h = push(&mut g, Op::Matmul, &[x0, wu]);
+        let h = push(&mut g, Op::Row(Row(vec![Stage::Act(Act::Silu)])), &[h]);
+        let y = push(&mut g, Op::Matmul, &[h, wd]);
+        let m = push(&mut g, Op::Mix(1), &[y, rw]);
+        mixed.push(push(
+            &mut g,
+            Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
+            &[m],
+        ));
+    }
+    let out = push(
+        &mut g,
+        Op::Row(Row(vec![Stage::Add])),
+        &[mixed[0], mixed[1]],
+    );
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: out,
+    });
+    let s = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Tp)
+        .unwrap()
+        .graph;
+    verify(&s).unwrap();
+    assert_eq!(
+        [0, 1].map(|i| s.weights[i].ty.placement),
+        [Placement::split(1), Placement::split(2)]
+    );
+    let ar = Op::Row(Row(vec![Stage::AllReduce]));
+    assert_eq!(s.nodes.iter().filter(|n| n.op == ar).count(), 2);
+}
+
+#[test]
+fn sliced_k_wire() {
+    use tessera_graph::{DimName::Vocab, Placement, Select, View, verify};
+    use tessera_graph_passes::{MoeShard, own_rows, shard_with};
+
+    let (r, h, v, role) = (Rows, Hidden, Vocab, Role::Logits);
+    let mut g = Graph::new(vec![Dim::fixed(r, 4), Dim::fixed(h, 8), Dim::fixed(v, 16)]);
+    let ty = |s: [tessera_graph::DimName; 2]| TensorType::new(s, DType::F32);
+    let wt = |s| Weight {
+        path: vec![],
+        ty: ty(s),
+    };
+    g.weights = vec![wt([h, h]), wt([h, h]), wt([v, h])];
+    let p = Port {
+        role,
+        ty: ty([r, h]),
+    };
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![p],
+        outputs: vec![],
+    });
+    let x = push(&mut g, Op::Input { entry: 0, port: 0 }, &[]);
+    let [w0, w1, wh] = [0, 1, 2].map(|i| push(&mut g, Op::Weight(i), &[]));
+    let h0 = push(&mut g, Op::Matmul, &[x, w0]);
+    let act = push(&mut g, Op::Row(Row(vec![Stage::Act(Act::Silu)])), &[h0]);
+    let dn = push(&mut g, Op::Matmul, &[act, w1]);
+    let h1 = push(&mut g, Op::Row(Row(vec![Stage::Add])), &[x, dn]);
+    let full = push(&mut g, Op::Matmul, &[h1, wh]);
+    let (start, len) = (0u64.into(), 8u64.into());
+    let sl = Op::View(View::Slice {
+        axis: 0,
+        start,
+        len,
+    });
+    let sw = push(&mut g, sl, &[wh]);
+    let sub = push(&mut g, Op::Matmul, &[h1, sw]);
+    let top = push(&mut g, Op::Select(Select::TopK { k: 1u64.into() }), &[sub]);
+    let pick = push(&mut g, Op::Select(Select::Take), &[sub, top]);
+    g.entries[0].outputs = [full, top, pick].map(|node| Output { role, node }).into();
+    let sh = shard_with(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Ep, 1)
+        .unwrap()
+        .graph;
+    assert_eq!(sh.weights[2].ty.placement, Placement::split(1));
+    let wired = sh.wired(DType::Fp8);
+    let nw = |n: &Node| n.numerics.and_then(|u| u.wire);
+    let wire = |gr: &Graph, st| -> Vec<_> {
+        let op = Op::Row(Row(vec![st]));
+        gr.nodes.iter().filter(|n| n.op == op).map(nw).collect()
+    };
+    let want = vec![Some(DType::Fp8), Some(DType::Bf16), Some(DType::Bf16)];
+    assert_eq!(wire(&wired, Stage::AllReduce), want);
+    let ow = own_rows(&wired).unwrap();
+    verify(&ow).unwrap();
+    assert_eq!(wire(&ow, Stage::ReduceScatter), want);
+    let out_w = |i: usize| nw(ow.node(ow.entries[0].outputs[i].node));
+    assert_eq!(
+        [0, 1, 2].map(out_w),
+        [DType::Bf16, DType::F32, DType::F32].map(Some)
+    );
 }

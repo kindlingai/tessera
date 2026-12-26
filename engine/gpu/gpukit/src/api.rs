@@ -142,6 +142,8 @@ pub trait Api: Sync + Sized + 'static {
     fn active_lane() -> &'static LocalKey<Cell<u8>>;
     /// Lets this thread's launches overlap the one before.
     fn programmatic(_on: bool) {}
+    /// Sets this thread's next launch L2 window.
+    fn launch_l2(_l2: (u64, usize, usize, bool)) {}
     /// Runs after the modules unload.
     fn close(&self, _own: &Self::Own) {}
     /// Turns a failed return code into an error naming `what`.
@@ -385,6 +387,8 @@ struct Inner<A: Api> {
     queued: AtomicU64,
     /// Highest queued ticket known complete after `synchronize()`.
     finished: AtomicU64,
+    /// Highest queued ticket known complete on work lanes.
+    work_finished: AtomicU64,
     /// Failed stream drains observed on this context.
     drain_failures: AtomicU64,
 }
@@ -443,6 +447,7 @@ impl<A: Api> Context<A> {
             gate: Mutex::new(None),
             queued: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            work_finished: AtomicU64::new(0),
             drain_failures: AtomicU64::new(0),
         }))
     }
@@ -839,6 +844,7 @@ struct ClearPdl<A: Api>(std::marker::PhantomData<A>);
 impl<A: Api> Drop for ClearPdl<A> {
     fn drop(&mut self) {
         A::programmatic(false);
+        A::launch_l2((0, 0, 0, false));
     }
 }
 
@@ -879,6 +885,7 @@ impl<A: Api> Launch for Context<A> {
         args: &mut KernelArgs,
     ) -> Result<Box<dyn launch::Apart>, Error> {
         A::programmatic(false);
+        A::launch_l2((0, 0, 0, false));
         self.locked(|api| {
             self.drain_if_retired(api);
             let stream = shared::Stream::new(api, api.stream()?);
@@ -954,12 +961,13 @@ pub struct Kernel<A: Api> {
     shared: Arc<AtomicU32>,
 }
 
-#[cfg(feature = "rocm")]
 impl<A: Api> Kernel<A> {
+    #[cfg(feature = "rocm")]
     pub(crate) fn module_raw(&self) -> Handle {
         self._module.raw
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
