@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::slice::{SliceOut, layer_tag, next_slice, plan_slices, start_slice, validate_spans};
 use crate::testing::{host, layered_plan, lockstep, sited, slice_parity};
-use tessera_lower::{KernelRef, Output, Plan, Slot};
+use tessera_lower::{Output, Plan, Slot};
 use tessera_mem::Tensor;
 
 #[test]
