@@ -3752,6 +3752,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-ax8860-rt",
  "tessera-engine",
+ "tessera-engine-forward",
  "tessera-engine-hooks",
  "tessera-gpukit",
  "tessera-graph",
@@ -3759,6 +3760,7 @@ dependencies = [
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-run-rank",

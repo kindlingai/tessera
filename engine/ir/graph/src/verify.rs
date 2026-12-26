@@ -150,8 +150,8 @@ type AppendKey = (Option<u32>, Option<NodeId>, Option<NodeId>);
 struct KeptUse {
     first_append: Option<AppendKey>,
     more_appends: Vec<AppendKey>,
-    first_state: Option<Option<u32>>,
-    more_states: Vec<Option<u32>>,
+    first_state: Option<AppendKey>,
+    more_states: Vec<AppendKey>,
     compact_owners: Vec<Option<u32>>,
     dup_append: bool,
     dup_state: bool,
@@ -213,7 +213,7 @@ fn check_kept(g: &Graph, owners: &[Option<u32>]) -> Result<(), TypeError> {
                     &mut u.first_state,
                     &mut u.more_states,
                     &mut u.dup_state,
-                    *own,
+                    (*own, None, None),
                 );
             }
         } else if let Op::Qsa(qsa) = n.op {
@@ -232,6 +232,18 @@ fn check_kept(g: &Graph, owners: &[Option<u32>]) -> Result<(), TypeError> {
             if let Some(u) = uses.get_mut(idx as usize) {
                 u.compact_owners.push(*own);
             }
+        } else if let Op::PoolKv(p) = n.op {
+            if let Some(idx) = p.state
+                && let Some(u) = uses.get_mut(idx as usize)
+            {
+                let key = (*own, n.args.get(3).copied(), n.args.get(4).copied());
+                record_key(
+                    &mut u.first_state,
+                    &mut u.more_states,
+                    &mut u.dup_state,
+                    key,
+                );
+            }
         } else if let Some(idx) = n.op.facts().state
             && let Some(u) = uses.get_mut(idx as usize)
         {
@@ -239,7 +251,7 @@ fn check_kept(g: &Graph, owners: &[Option<u32>]) -> Result<(), TypeError> {
                 &mut u.first_state,
                 &mut u.more_states,
                 &mut u.dup_state,
-                *own,
+                (*own, None, None),
             );
         }
     }

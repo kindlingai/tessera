@@ -3,6 +3,7 @@
 pub mod decouple;
 pub mod drift;
 pub mod guided_head;
+pub mod ranks_split;
 pub mod ranks_state;
 pub mod sampling;
 pub mod tp_host_kv;

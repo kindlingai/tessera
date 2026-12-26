@@ -18,6 +18,9 @@ use tessera_steps::QSA_SCREEN_TAG;
 /// Extra output `(len, form, packed_shape, target)` for `Emit::op`.
 pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<Val>);
 
+/// Direct target, in-place kept writes, and append-only flag for `Emit::op`.
+pub(crate) type KeptTarget = (Option<Val>, Vec<Val>, bool);
+
 /// Pending commit from working ring to persistent kept storage.
 pub(crate) struct SwaCommit {
     app: T,
@@ -83,8 +86,8 @@ impl<'a> Emit<'a> {
         if self.out.values[v.0 as usize].zone == zone {
             return v;
         }
-        if let Some(copy) = self.moved.get(&(v, zone)) {
-            return *copy;
+        if let Some(&copy) = self.moved.get(&(v, zone)) {
+            return copy;
         }
         let form = self.out.values[v.0 as usize].form;
         let write = self.unary(v, zone, form, KernelRef::new(Move), "move");
@@ -196,10 +199,8 @@ impl<'a> Emit<'a> {
         reads: Vec<Val>,
         covers: &[NodeId],
         zone: u32,
-        form: &'static dyn Load,
-        shape: (u8, [u32; 4]),
-        also_specs: &[OutputSpec],
-        target: Option<Val>,
+        (form, shape, also_specs): (&'static dyn Load, (u8, [u32; 4]), &[OutputSpec]),
+        (target, in_place, append_only): KeptTarget,
     ) -> (Val, Vec<Val>) {
         let mut taken = Vec::with_capacity(reads.len());
         for (i, v) in reads.into_iter().enumerate() {
@@ -216,6 +217,7 @@ impl<'a> Emit<'a> {
             // Printing kernels is slow, so shared ones alone are keyed.
             let key = (d.kernel.shared()
                 && !d.kernel.overwrites()
+                && in_place.is_empty()
                 && also_specs.is_empty()
                 && d.scratch == 0
                 && d.counters == 0)
@@ -249,6 +251,7 @@ impl<'a> Emit<'a> {
         if let Some(s) = scratch {
             op_also.push(s);
         }
+        let op_idx = self.out.ops.len();
         self.out.ops.push(Op {
             kernel: d.kernel,
             rule,
@@ -260,6 +263,12 @@ impl<'a> Emit<'a> {
             covers: covers.to_vec(),
             zone,
         });
+        self.out
+            .in_place
+            .extend(in_place.into_iter().map(|v| (op_idx, v)));
+        if append_only {
+            self.out.append_only.push(op_idx);
+        }
         let result = match native {
             true => write,
             false => self.narrow(write, form),
@@ -426,11 +435,9 @@ impl<'a> Emit<'a> {
         by: [Val; 2],
         zone: u32,
     ) -> Result<SwaCommit, Error> {
-        let persist = self.kept(tree, index)?;
-        let node = tree.node(app);
-        let slots = node.shape[0];
+        let (persist, node) = (self.kept(tree, index)?, tree.node(app));
+        let (slots, form) = (node.shape[0], node.form);
         let width: usize = node.shape[2..].iter().product();
-        let form = node.form;
         let row_bytes = form.bytes(width);
         if row_bytes == 0 || form.offset(width) != row_bytes {
             return Err(Unsupported::RingRowAlign {
@@ -439,18 +446,15 @@ impl<'a> Emit<'a> {
             }
             .into());
         }
-        let rows = tree.elements(node.args[1]);
-        let slots_v = self.bring(by[0], zone);
-        let pos_v = self.bring(by[1], zone);
-        let bounds = self.swa_bounds(slots_v, pos_v, rows, slots, zone);
-        let work_len = slots * swa.work * width;
-        let work = self.value(
-            work_len,
-            Home::Temp,
-            zone,
-            form,
-            pack_shape(&[slots, swa.work, width], work_len),
+        let (rows, sv, pv) = (
+            tree.elements(node.args[1]),
+            self.bring(by[0], zone),
+            self.bring(by[1], zone),
         );
+        let bounds = self.swa_bounds(sv, pv, rows, slots, zone);
+        let work_len = slots * swa.work * width;
+        let shape = pack_shape(&[slots, swa.work, width], work_len);
+        let work = self.value(work_len, Home::Temp, zone, form, shape);
         if swa.back > 0 {
             let load = SwaCopy {
                 save: false,
@@ -539,10 +543,14 @@ impl<'a> Emit<'a> {
         let rows = self.widen(rows, 0, &kernel);
         let site = Some(graph_site(tree, self.labels, t));
         let reads = vec![rows, slots, positions];
+        let op_idx = self.out.ops.len();
         self.out.ops.push(Op {
             covers: vec![tree.node(t).from],
             ..plain(KernelRef::new(kernel), "append", site, reads, write, EDGE)
         });
+        if tree.swa_ring(index).is_none() {
+            self.out.append_only.push(op_idx);
+        }
         if let Some(c) = commit {
             self.swa_finish(tree, c);
         }

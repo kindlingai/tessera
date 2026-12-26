@@ -7,7 +7,7 @@ mod report;
 mod trace;
 
 use cover::{Cover, EDGE, reads};
-use emit::Emit;
+use emit::{Emit, KeptTarget};
 pub use report::{Rejection, Report};
 use report::{finish_report, refusals, scan_cover};
 pub use tessera_steps::{Home, Op, Selected, Val, Value};
@@ -174,9 +174,9 @@ pub(crate) fn select_with(
         offered: BTreeSet::new(),
         offered_seen,
     };
-    for (t, _) in &tree.outputs {
-        cover.wanted[t.0 as usize].push(EDGE);
-    }
+    tree.outputs
+        .iter()
+        .for_each(|(t, _)| cover.wanted[t.0 as usize].push(EDGE));
     cover.solve_bottom_up();
     let knob_reads = if explain {
         tree.knobs.take_reads()
@@ -280,14 +280,13 @@ pub(crate) fn select_with(
             (Term::Leaf(home), _) => {
                 let len = tree.elements(t);
                 let val = e.value(len, *home, EDGE, n.form, pack_shape(&n.shape, len));
-                let share = tree.share(t);
-                e.out.values[val.0 as usize].share = share;
+                e.out.values[val.0 as usize].share = tree.share(t);
                 if let Home::Weight(w) = *home {
                     let weight = &tree.g.weights[w as usize].path;
                     // A widened slot keeps the size of its own form.
                     let stored = device.pins.form(weight).name() == n.form.name();
                     let path = tessera_graph::PathSeg::dotted(weight);
-                    let mixed = device.pins.mixed_bytes(&path, share, &n.shape);
+                    let mixed = device.pins.mixed_bytes(&path, tree.share(t), &n.shape);
                     // Plain8 experts make a `fitq_mix` set larger than `bytes(len)`.
                     let most = n.form.bytes_shape(&n.shape);
                     let over = (most > n.form.bytes(len)).then_some(most);
@@ -318,8 +317,7 @@ pub(crate) fn select_with(
     }
     let mut cast = HashMap::new();
     for (idx, ((t, shape), &want)) in tree.outputs.iter().zip(&tree.output_forms).enumerate() {
-        let val = vals[t.0 as usize].expect("outputs have values");
-        let val = e.bring(val, EDGE);
+        let val = e.bring(vals[t.0 as usize].expect("outputs have values"), EDGE);
         let val = *cast
             .entry((val, want.name()))
             .or_insert_with(|| e.as_form(val, want));
@@ -333,10 +331,27 @@ pub(crate) fn select_with(
     {
         return Err(Error::FavoredUnused(favor.to_string()));
     }
-    e.out.ranks = tree.parts.ranks() as u32;
-    e.out.rank = tree.rank;
+    (e.out.ranks, e.out.rank) = (tree.parts.ranks() as u32, tree.rank);
     let report = scan.map(|s| finish_report(s, &cover, &e.out, knob_reads));
     Ok((e.out, report))
+}
+
+/// Kept buffers mutated in-place with append-only flags.
+fn in_place_kept(op: &tessera_graph::Op, tree: &Tree) -> [Option<(u32, bool)>; 2] {
+    use tessera_graph::Op as G;
+    match *op {
+        G::CacheComp(c) => [Some((c.kept, tree.swa_ring(c.kept).is_none())), None],
+        G::Compact(k) => [Some((k, false)), None],
+        G::GroupIndex(g) => [
+            g.group_cache.map(|k| (k, false)),
+            g.raw_state.map(|k| (k, false)),
+        ],
+        G::Qsa(q) => [
+            q.block_cache.map(|k| (k, false)),
+            q.block_cache.map(|k| (qsa_screen_kept(k), false)),
+        ],
+        _ => [op.facts().state.map(|k| (k, false)), None],
+    }
 }
 
 /// Emits one chosen cover's drafts, optionally targeting kept rows.
@@ -353,26 +368,32 @@ fn emit_choice(
         e.out.contested.extend(&choice.offered);
     }
     for (rule, way) in choice.ways {
-        let ways = e.out.ways.entry(rule).or_default();
-        match way {
-            cover::WayKernels::One(k) => {
-                if !ways.contains(&[k][..]) {
-                    ways.insert(vec![k]);
-                }
-            }
-            cover::WayKernels::Many(ks) => {
-                ways.insert(ks);
-            }
-        }
+        let ks = match way {
+            cover::WayKernels::One(k) => vec![k],
+            cover::WayKernels::Many(ks) => ks,
+        };
+        e.out.ways.entry(rule).or_default().insert(ks);
     }
     let n = tree.node(t);
     let covers = tree.covered_with(t, &reads(&choice.drafts), &cover::writes(&choice.drafts));
+    let mut covered_muts: Vec<(u32, bool)> = Vec::new();
+    for (k, ao) in covers
+        .iter()
+        .flat_map(|c| in_place_kept(&tree.g.nodes[c.0 as usize].op, tree))
+        .flatten()
+    {
+        match covered_muts.iter_mut().find(|(p, _)| *p == k) {
+            Some(prev) => prev.1 &= ao,
+            None => covered_muts.push((k, ao)),
+        }
+    }
     let mut made: Vec<Val> = Vec::with_capacity(choice.drafts.len());
     let mut written = Vec::new();
     let last = choice.drafts.len() - 1;
     for (i, d) in choice.drafts.into_iter().enumerate() {
         let site = cover::graph_site(tree, e.labels, d.writes.unwrap_or(t));
         let mut args = Vec::with_capacity(d.reads.len());
+        let (mut in_place, mut has_kw, mut all_ao) = (Vec::new(), false, true);
         for r in &d.reads {
             args.push(match r {
                 Read::Node(a) => vals[a.0 as usize].ok_or_else(|| {
@@ -383,7 +404,14 @@ fn emit_choice(
                     if tree.swa_ring(*index).is_some_and(|r| r.staged()) {
                         return Err(Unsupported::StagedRing(*index).into());
                     }
-                    e.kept(tree, *index)?
+                    let v = e.kept(tree, *index)?;
+                    if let Some(&(_, ao)) = covered_muts.iter().find(|(k, _)| *k == *index) {
+                        if !in_place.contains(&v) {
+                            in_place.push(v);
+                        }
+                        (has_kw, all_ao) = (true, all_ao && ao);
+                    }
+                    v
                 }
             });
         }
@@ -395,19 +423,20 @@ fn emit_choice(
         };
         let form = d.write_form.unwrap_or(f);
         let mut swa_commits = Vec::new();
-        let target = match append {
-            Some(index) if i == last => {
-                Some(e.append_target(tree, t, index, zone, vals, &mut swa_commits)?)
+        let mut mark_app = |app: T, idx: u32| -> Result<Val, Error> {
+            let dst = e.append_target(tree, app, idx, zone, vals, &mut swa_commits)?;
+            if tree.swa_ring(idx).is_none_or(|r| !r.staged()) {
+                (has_kw, all_ao) = (true, all_ao && tree.swa_ring(idx).is_none());
             }
-            _ => match d.writes {
-                Some(w) => match tree.node(w).term {
-                    Term::Op(tessera_graph::Op::Append(index)) => {
-                        Some(e.append_target(tree, w, index, zone, vals, &mut swa_commits)?)
-                    }
-                    _ => None,
-                },
-                None => None,
+            Ok(dst)
+        };
+        let target = match (append.filter(|_| i == last), d.writes) {
+            (Some(idx), _) => Some(mark_app(t, idx)?),
+            (None, Some(w)) => match tree.node(w).term {
+                Term::Op(tessera_graph::Op::Append(idx)) => Some(mark_app(w, idx)?),
+                _ => None,
             },
+            _ => None,
         };
         let writes = d.writes;
         let also_nodes: Vec<T> = d.also.iter().map(|(w, _)| *w).collect();
@@ -415,25 +444,14 @@ fn emit_choice(
         for &(w, len) in &d.also {
             let node = tree.node(w);
             let kept = match node.term {
-                Term::Op(tessera_graph::Op::Append(index)) => {
-                    Some(e.append_target(tree, w, index, zone, vals, &mut swa_commits)?)
-                }
+                Term::Op(tessera_graph::Op::Append(idx)) => Some(mark_app(w, idx)?),
                 _ => None,
             };
             also_specs.push((len, node.form, pack_shape(&node.shape, len), kept));
         }
-        let (primary, extras) = e.op(
-            d,
-            choice.rule,
-            Some(site.as_str()),
-            args,
-            &covers,
-            zone,
-            form,
-            shape,
-            &also_specs,
-            target,
-        );
+        let kept: KeptTarget = (target, in_place, has_kw && all_ao);
+        let spec = (form, shape, also_specs.as_slice());
+        let (primary, extras) = e.op(d, choice.rule, Some(&site), args, &covers, zone, spec, kept);
         for commit in swa_commits {
             e.swa_finish(tree, commit);
         }
@@ -441,15 +459,14 @@ fn emit_choice(
         if let Some(w) = writes {
             written.push((w, made[i]));
         }
-        for (w, v) in also_nodes.into_iter().zip(extras) {
-            written.push((w, v));
-        }
+        written.extend(also_nodes.into_iter().zip(extras));
     }
     let mut own = *made.last().expect("a rule proposes at least one launch");
     for (w, v) in written {
-        match w == t {
-            true => own = v,
-            false => vals[w.0 as usize] = Some(v),
+        if w == t {
+            own = v
+        } else {
+            vals[w.0 as usize] = Some(v)
         }
     }
     Ok(own)

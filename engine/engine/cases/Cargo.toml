@@ -12,6 +12,7 @@ ax8860 = ["tessera-gpukit/ax8860", "tessera-run-device/ax8860"]
 
 [dependencies]
 tessera-engine = { workspace = true }
+tessera-engine-forward = { workspace = true }
 tessera-engine-hooks = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-graph = { workspace = true }
@@ -19,6 +20,7 @@ tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-models = { workspace = true }
+tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-rank = { workspace = true }
 tessera-run-device = { workspace = true }

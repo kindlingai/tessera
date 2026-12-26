@@ -128,7 +128,9 @@ pub fn split_batch(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
                     .iter()
                     .any(|a| row_input[a.0 as usize] || is_split[a.0 as usize]);
                 if from_entry[i] && (has_rows(&node.ty.shape) || (node.op.keeps() && reads_row)) {
-                    if node.op.recurrent() || matches!(node.op, Op::Compact(_)) {
+                    if (node.op.recurrent() && !matches!(node.op, Op::PoolKv(_)))
+                        || matches!(node.op, Op::Compact(_))
+                    {
                         return Err(err(
                             Some(i as u32),
                             "split_batch does not support recurrent or compact ops".into(),
@@ -159,6 +161,45 @@ pub fn split_batch(g: &Graph, entry: usize) -> Result<Graph, VerifyError> {
             split_regions[ri] = true;
             for i in span {
                 clone_node[i] = true;
+            }
+        }
+    }
+    let mut in_unsplit_region = vec![false; n];
+    for (ri, r) in g.regions.iter().enumerate() {
+        if r.kind != Composite::Model && !split_regions[ri] {
+            for flag in &mut in_unsplit_region[r.start.0 as usize..r.end.0 as usize] {
+                *flag = true;
+            }
+        }
+    }
+    let mut readers = vec![Vec::new(); n];
+    let mut dep_split = vec![false; n];
+    for (i, node) in g.nodes.iter().enumerate() {
+        for &a in &node.args {
+            readers[a.0 as usize].push(i);
+            if is_split[a.0 as usize] || dep_split[a.0 as usize] {
+                dep_split[i] = true;
+            }
+        }
+    }
+    // Clone pure view/row chains without breaking Phase-0 readers.
+    for i in (0..n).rev() {
+        if !clone_node[i] {
+            continue;
+        }
+        for &a in &g.nodes[i].args {
+            let ai = a.0 as usize;
+            let pure = match &g.nodes[ai].op {
+                Op::View(_) => true,
+                Op::Row(r) => {
+                    r.0.iter()
+                        .all(|s| s.facts().lower != tessera_graph::Lower::Crossing)
+                }
+                _ => false,
+            };
+            let safe = readers[ai].iter().all(|&u| clone_node[u] || dep_split[u]);
+            if !clone_node[ai] && !from_entry[ai] && !in_unsplit_region[ai] && pure && safe {
+                clone_node[ai] = true;
             }
         }
     }

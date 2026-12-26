@@ -131,6 +131,10 @@ pub struct Selected {
     pub strip_edges: Vec<(usize, usize)>,
     /// Ops strictly inside a strip region.
     pub strip_interior: Vec<bool>,
+    /// Kept values mutated in-place as `(op_index, kept_val)`.
+    pub in_place: Vec<(usize, Val)>,
+    /// Ops whose kept writes append disjoint non-ring positions.
+    pub append_only: Vec<usize>,
 }
 
 impl Selected {

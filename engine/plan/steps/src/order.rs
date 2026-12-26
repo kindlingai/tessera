@@ -169,7 +169,12 @@ fn packed_scratch(s: &Selected, order: &[usize], waves: Option<CopyKernel>) -> u
 }
 
 /// Marks ops exclusive to `s.early_outputs`.
-fn early_ops(s: &Selected, before: &[Vec<usize>], is_comm: &[bool]) -> Vec<bool> {
+fn early_ops(
+    s: &Selected,
+    before: &[Vec<usize>],
+    is_comm: &[bool],
+    in_place: &[Vec<Val>],
+) -> Vec<bool> {
     let n = s.ops.len();
     if s.early_outputs.is_empty() {
         return vec![false; n];
@@ -183,6 +188,7 @@ fn early_ops(s: &Selected, before: &[Vec<usize>], is_comm: &[bool]) -> Vec<bool>
     for (i, op) in s.ops.iter().enumerate() {
         let writes_non_early_out = std::iter::once(op.write)
             .chain(op.also.iter().copied())
+            .chain(in_place[i].iter().copied())
             .any(|v| {
                 let b = s.base_val(v);
                 matches!(s.values[b.0 as usize].home, Home::Kept { .. })
@@ -247,6 +253,14 @@ fn op_meta(s: &Selected) -> OpMeta {
 
 fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
     // Track RAW, WAR, and WAW edges for shared kept buffers.
+    let mut in_place = vec![Vec::new(); s.ops.len()];
+    for &(i, v) in &s.in_place {
+        in_place[i].push(v);
+    }
+    let mut append_only = vec![false; s.ops.len()];
+    for &i in &s.append_only {
+        append_only[i] = true;
+    }
     let mut last_writer = vec![None::<usize>; s.values.len()];
     let mut readers_since = vec![Vec::<usize>::new(); s.values.len()];
     let mut after: Vec<Vec<usize>> = vec![Vec::new(); s.ops.len()];
@@ -258,25 +272,21 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
             }
             readers_since[v.0 as usize].push(i);
         }
-        let mut writes: Vec<Val> = std::iter::once(op.write)
+        let writes = std::iter::once(op.write)
             .chain(op.also.iter().copied())
-            .collect();
-        if op.rule.contains("kv_compact") {
-            for &r in &op.reads {
-                let base = s.base_val(r);
-                if matches!(s.values[base.0 as usize].home, Home::Kept { .. }) {
-                    writes.push(base);
-                }
-            }
-        }
+            .chain(in_place[i].iter().copied());
         for v in writes {
             let v = s.base_val(v);
             if let Some(prev_w) = last_writer[v.0 as usize] {
                 link(&mut after, &mut waiting, prev_w, i);
             }
-            for prev_r in readers_since[v.0 as usize].drain(..) {
-                if prev_r != i {
-                    link(&mut after, &mut waiting, prev_r, i);
+            let skip_war = append_only[i]
+                && matches!(s.values[v.0 as usize].home, Home::Kept { info, .. } if info.context > 1);
+            if !skip_war {
+                for prev_r in readers_since[v.0 as usize].drain(..) {
+                    if prev_r != i {
+                        link(&mut after, &mut waiting, prev_r, i);
+                    }
                 }
             }
             last_writer[v.0 as usize] = Some(i);
@@ -304,7 +314,7 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
             before[v].push(u);
         }
     }
-    let early = early_ops(s, &before, &is_comm);
+    let early = early_ops(s, &before, &is_comm, &in_place);
     let mut allowed = direct_joins(s, &after, &before, &waiting, &is_comm, &depth, &comms);
     let phased = crate::phase::phases(s, heavy).and_then(|ph| {
         let mut grouped = comms.clone();
@@ -451,10 +461,17 @@ pub fn strip_l2(s: &mut Selected, budget: usize) {
     let ops: Vec<_> = s
         .ops
         .iter()
-        .map(|o| {
+        .enumerate()
+        .map(|(i, o)| {
             let rs = o.reads.iter().map(|v| v.0 as usize).collect();
+            let ip = s
+                .in_place
+                .iter()
+                .filter(|&&(oi, _)| oi == i)
+                .map(|&(_, v)| v);
             let ws = std::iter::once(o.write)
                 .chain(o.also.iter().copied())
+                .chain(ip)
                 .map(|v| v.0 as usize)
                 .collect();
             StripOp::from_kernel(&*o.kernel, o.zone, o.counters, rs, ws)
@@ -463,7 +480,7 @@ pub fn strip_l2(s: &mut Selected, budget: usize) {
     let Some(plan) = build_strip_plan(&ops, &vals, budget) else {
         return;
     };
-    let orig = std::mem::take(&mut s.ops);
+    let orig: Vec<(usize, Op)> = std::mem::take(&mut s.ops).into_iter().enumerate().collect();
     let alloc = |of: usize, len: usize, skip: Option<usize>| {
         let home = skip.map_or(Home::Temp, |sk| Home::Slice(Val(of as u32), sk));
         let (mut v, (dims, shape)) = (s.values[of], pack_shape(&[len], len));
@@ -471,21 +488,43 @@ pub fn strip_l2(s: &mut Selected, budget: usize) {
         s.values.push(v);
         Val(s.values.len() as u32 - 1)
     };
-    let build = |o: &Op, kernel, reads, mut also: Vec<Val>| Op {
-        kernel,
-        reads,
-        write: also.remove(0),
-        also,
-        ..o.clone()
+    let build = |&(oi, ref o): &(usize, Op), kernel, reads, mut also: Vec<Val>| {
+        (
+            oi,
+            Op {
+                kernel,
+                reads,
+                write: also.remove(0),
+                also,
+                ..o.clone()
+            },
+        )
     };
     s.strip_interior = plan.interior().to_vec();
-    (s.ops, s.strip_edges) = plan.expand(
+    let (expanded, edges) = plan.expand(
         vals.len(),
         &orig,
         Clone::clone,
-        |o, r| o.kernel.slice_rows(r).expect("slice"),
+        |(_, o), r| o.kernel.slice_rows(r).expect("slice"),
         |v| Val(v as u32),
         alloc,
         build,
     );
+    let (old_ip, old_ao) = (
+        std::mem::take(&mut s.in_place),
+        std::mem::take(&mut s.append_only),
+    );
+    let mut map = vec![Vec::new(); orig.len()];
+    s.ops = Vec::with_capacity(expanded.len());
+    for (ni, (oi, op)) in expanded.into_iter().enumerate() {
+        map[oi].push(ni);
+        s.ops.push(op);
+    }
+    for (oi, v) in old_ip {
+        s.in_place.extend(map[oi].iter().map(|&ni| (ni, v)));
+    }
+    for oi in old_ao {
+        s.append_only.extend(map[oi].iter().copied());
+    }
+    s.strip_edges = edges;
 }

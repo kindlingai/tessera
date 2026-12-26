@@ -1,6 +1,6 @@
 //! Sampling, spec-length drift, guided head and plan order checks.
 
-use tessera_engine_cases::testing::{drift, guided_head, ranks_state, sampling};
+use tessera_engine_cases::testing::{drift, guided_head, ranks_split, ranks_state, sampling};
 
 /// One `#[test]` per list of shared check bodies.
 macro_rules! checks {
@@ -20,6 +20,8 @@ checks! {
     guided_head_ranks => guided_head::guided_head_ranks, guided_head::guided_head_cuda;
     glm54_split_phased => ranks_state::glm54_split_phased;
     kv_bounds_align => ranks_state::kv_bounds_align, ranks_state::owned_dynamic_kv, ranks_state::largest_weight_copy;
+    ranks_ple_slices => ranks_split::ranks_ple_slices, ranks_split::ranks_split_ds41;
+    ds41_split_ranks => ranks_split::ranks_split_parity;
 }
 
 #[cfg(feature = "ax8860")]
