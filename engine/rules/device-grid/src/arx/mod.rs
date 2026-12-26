@@ -34,6 +34,7 @@ const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
 const SELF_COPY: &str = include_str!("self_copy.cuh");
 const WIRE: &str = include_str!("arx_wire.cuh");
 const SPLIT: &str = include_str!("split.cuh");
+const RS: &str = include_str!("rs.cuh");
 
 /// Resolves an `#include` name for the ARX CUDA kernels.
 pub fn include(name: &str) -> Option<String> {
@@ -45,6 +46,7 @@ pub fn include(name: &str) -> Option<String> {
         "self_copy.cuh" => Some(SELF_COPY.to_string()),
         "arx_wire.cuh" => Some(WIRE.to_string()),
         "split.cuh" => Some(SPLIT.to_string()),
+        "rs.cuh" => Some(RS.to_string()),
         _ => None,
     }
 }
@@ -899,6 +901,31 @@ where
         arx_err(self.launch_gr_wait(op))
     }
 
+    fn supports_split_gather(&self, op: GatherOp<'_>) -> bool {
+        self.supports_split_ag(op)
+    }
+
+    fn gather_send(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        arx_err(self.launch_ag_send(op))
+    }
+
+    fn gather_wait(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        arx_err(self.launch_ag_wait(op))
+    }
+
+    fn supports_split_reduce_scatter(&self, op: SliceOp) -> bool {
+        self.supports_split_rs(op)
+    }
+
+    fn reduce_scatter_send(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_rs_send(op))
+    }
+
+    fn reduce_scatter_wait(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_rs_wait(op))
+    }
     fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
         let identity = (bf16 && wire == DType::Bf16) || (!bf16 && wire == DType::F32);
         let max_bytes = self.two_shot_bytes.min(ArxLink::DIRECT_SLOT_BYTES);

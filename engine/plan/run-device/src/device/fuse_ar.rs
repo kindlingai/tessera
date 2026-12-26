@@ -221,6 +221,7 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             || prev.lane != 0
             || split.lane_of(at + 1, ar) != 0
             || split.wait_for(at + 1).is_some()
+            || split.after_wait_for(at).is_some()
             || sync.has_wait(at + 1)
             || runner.resident[prev_i]
             || runner.step_marked[prev_i]
@@ -421,7 +422,7 @@ fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             return None;
         };
         if gr.kernel.name() != GatherRows::NAME
-            || gr.lane != step.lane
+            || (gr.lane != step.lane && split.lane_of(gr_at, gr) != step.lane)
             || gr.reads.len() != 1
             || !slot_same(gr.reads[0], out_slot)
             || runner.resident[gr_i]
