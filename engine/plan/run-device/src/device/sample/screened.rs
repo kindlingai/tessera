@@ -2,7 +2,7 @@
 
 use tessera_gpukit::Error;
 use tessera_gpukit::backend::Backend;
-use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
+use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_run::sample::{read_io, unpack_drawn, words, write_io};
 use tessera_run::{DeviceSampler, Drawn, NO_DRAFT, SampleRow, VerifyRow};
@@ -136,9 +136,8 @@ fn pack_params(rows: &[VerifyRow]) -> Vec<u8> {
 }
 
 fn check_head(head: ScreenedHead, rows: &[VerifyRow]) -> Result<(), Error> {
-    let ok_u32 = |v: Option<usize>| v.is_some_and(|x| u32::try_from(x).is_ok());
+    let ok_u32 = |v: usize| u32::try_from(v).is_ok();
     let valid = head.plan_rows > 0
-        && head.plan_rows <= MAX_REQ
         && head.vocab > 0
         && head.k > 0
         && head.k.is_multiple_of(256)
@@ -146,13 +145,17 @@ fn check_head(head: ScreenedHead, rows: &[VerifyRow]) -> Result<(), Error> {
         && head.tiles <= head.vocab
         && head.ab_ptr.is_multiple_of(16)
         && head.w_bf16_ptr.is_multiple_of(16)
-        && ok_u32(head.plan_rows.checked_mul(head.vocab))
-        && ok_u32(head.plan_rows.checked_mul(head.k))
-        && ok_u32(
-            head.plan_rows
-                .checked_mul(head.tiles)
-                .and_then(|t| t.checked_mul(2)),
-        );
+        && ok_u32(head.plan_rows)
+        && ok_u32(head.vocab)
+        && ok_u32(head.k)
+        && ok_u32(head.tiles)
+        && head.plan_rows.checked_mul(head.vocab).is_some()
+        && head.plan_rows.checked_mul(head.k).is_some()
+        && head
+            .plan_rows
+            .checked_mul(head.tiles)
+            .and_then(|t| t.checked_mul(2))
+            .is_some();
     if !valid {
         return Err(Error::Gpu("invalid screened head geometry"));
     }
@@ -324,7 +327,11 @@ fn run_screened<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             .bytes(&scr_tiles_u32.to_ne_bytes());
         launch_grid(ctx, &s.finish, n_req, 1, THREADS, 0, &mut a3)?;
 
-        ctx.finish()?;
+        if ctx.active_lane() < OVERLAP_LANE {
+            ctx.finish_work()?;
+        } else {
+            ctx.finish()?;
+        }
         (
             read_io(&s.overflow, n_req * 4)?,
             read_io(&s.out, n_req * size_of::<Drawn>())?,

@@ -1,5 +1,5 @@
-use super::context::{L2PersistState, L2Window, compute_arch, sm_arch, with_pack_args};
-use super::driver::{Fences, Granule, HostNuma, HostVmm, retry_stranded};
+use super::context::{compute_arch, sm_arch, with_pack_args};
+use super::driver::{Fences, Granule, HostNuma, HostVmm, L2PersistState, L2Window, retry_stranded};
 use super::{compile_ptx_with, nvrtc_version};
 use crate::cache::portable_key;
 use std::cell::{Cell, RefCell};
@@ -66,10 +66,14 @@ fn portable_key_normalizes() {
 #[test]
 fn l2_persist_abi() {
     use super::driver::{
-        AccessPolicyWindow, CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, StreamAttrValue,
+        AccessPolicyWindow, CU_ACCESS_PROPERTY_STREAMING, CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+        CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, LaunchAttrValue, LaunchAttribute,
+        StreamAttrValue,
     };
     use std::mem::{align_of, offset_of, size_of};
 
+    assert_eq!(CU_ACCESS_PROPERTY_STREAMING, 1);
+    assert_eq!(CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW, 1);
     assert_eq!(CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, 6);
     assert_eq!(size_of::<AccessPolicyWindow>(), 32);
     assert_eq!(align_of::<AccessPolicyWindow>(), 8);
@@ -80,8 +84,12 @@ fn l2_persist_abi() {
     assert_eq!(offset_of!(AccessPolicyWindow, miss_prop), 24);
     assert_eq!(size_of::<StreamAttrValue>(), 64);
     assert_eq!(align_of::<StreamAttrValue>(), 8);
+    assert_eq!(size_of::<LaunchAttrValue>(), 64);
+    assert_eq!(size_of::<LaunchAttribute>(), 72);
+    assert_eq!(offset_of!(LaunchAttribute, value), 8);
     let (mut st, m) = (L2PersistState::default(), 4 << 20);
     let (a, b) = (L2Window::new(4096, m * 4, m), L2Window::new(8192, m * 4, m));
+    let ctx_only = L2Window::new(0, 0, m * 4);
     let mut go = |w, want| {
         assert_eq!(st.transition(w), want);
         st.commit(w);
@@ -90,6 +98,7 @@ fn l2_persist_abi() {
     go(a, (true, false));
     go(b, (false, false));
     go(a, (false, false));
+    go(ctx_only, (true, false));
     go(L2Window::default(), (true, true));
 }
 
@@ -363,4 +372,26 @@ fn opt_in_counts_static() {
     assert!(needs_opt_in(0, 49_153));
     assert!(needs_opt_in(27_056, 24_640));
     assert!(!needs_opt_in(27_056, 22_096));
+}
+
+#[test]
+fn ws128_layout_rejects_unknown() {
+    use super::driver::tma::{TensorMap, mx4_tma_layout, ws128_layout};
+    assert_eq!(std::mem::size_of::<TensorMap>(), 128);
+    assert_eq!(std::mem::align_of::<TensorMap>(), 64);
+    assert!(mx4_tma_layout("ds41_mx4_guq_tma"));
+    assert!(!mx4_tma_layout("ds41_mx4_guq_bn96p"));
+    assert_eq!(ws128_layout("cuda_mxfp8p_128_plain").unwrap(), None);
+    for (name, want) in [
+        ("cuda_mxfp8p_ws128_plain", (1, 5, 4)),
+        ("cuda_mxfp8p_ws128_epi", (1, 7, 6)),
+        ("cuda_mxfp8p_ws128_sk", (1, 5, 4)),
+        ("cuda_mxfp8p_ws128_m2", (2, 8, 6)),
+        ("cuda_mxfp8p_ws128_m3", (3, 11, 8)),
+        ("cuda_mxfp8p_ws128_m2_sk", (2, 7, 5)),
+        ("cuda_mxfp8p_ws128_m3_sk", (3, 9, 6)),
+    ] {
+        assert_eq!(ws128_layout(name).unwrap(), Some(want));
+    }
+    assert!(ws128_layout("cuda_mxfp8p_ws128_bogus").is_err());
 }

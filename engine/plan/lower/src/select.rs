@@ -91,7 +91,7 @@ pub(crate) fn select_with(
             .for_plan_traced(tree.size(DimName::Rows), &tree.chip),
         false => device.knobs.for_plan(tree.size(DimName::Rows), &tree.chip),
     };
-    tree.index_rings(crate::ring_chunk_cap(&device.knobs));
+    tree.index_rings(crate::ring_slack_cap(&device.knobs));
     tree.lanes = device.platform.limits.lanes;
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // Devices without matrix tiles fall back to split lanes.
@@ -189,24 +189,28 @@ pub(crate) fn select_with(
             }
         }
     }
-    let winners: Vec<Option<(&'static str, u32)>> = own
+    let winners: Vec<_> = own
         .iter()
         .enumerate()
         .map(|(i, z)| {
-            let z = (*z)?;
-            let c = cover.get_best(T(i as u32), z)?;
-            c.builtin.then_some((c.rule, z))
+            let c = cover.get_best(T(i as u32), (*z)?)?;
+            let pf = c.drafts.iter().find_map(|d| {
+                let s = d.if_chosen.as_ref()?;
+                s.3.map(|(f, w)| (s.0, s.1, f.name(), w))
+            });
+            c.builtin.then_some((c.rule, (*z)?, pf))
         })
         .collect();
     for (i, &z) in own.iter().enumerate() {
         let Some(zone) = z else { continue };
-        let idx = i * cover.zone_count + zone as usize;
-        if let Some(Some(choice)) = &mut cover.best[idx] {
-            for d in &mut choice.drafts {
-                if let Some((at, rule, fast)) = d.if_chosen.take()
-                    && winners[at.0 as usize] == Some((rule, zone))
+        if let Some(Some(c)) = &mut cover.best[i * cover.zone_count + zone as usize] {
+            for d in &mut c.drafts {
+                if let Some((at, rule, fast, form)) = d.if_chosen.take()
+                    && let Some((wr, wz, pf)) = winners[at.0 as usize]
+                    && (wr, wz) == (rule, zone)
+                    && form.is_none_or(|(f, w)| pf == Some((T(i as u32), c.rule, f.name(), !w)))
                 {
-                    d.kernel = fast;
+                    (d.kernel, d.write_form) = (fast, form.and_then(|(f, w)| w.then_some(f)));
                 }
             }
         }
@@ -340,36 +344,49 @@ fn emit_choice(
             args.push(match r {
                 Read::Node(a) => vals[a.0 as usize].expect("arguments come first"),
                 Read::Draft(at) => made[*at],
-                Read::Kept(index) => e.kept(tree, *index)?,
+                Read::Kept(index) => {
+                    if tree.swa_ring(*index).is_some_and(|r| r.staged()) {
+                        return Err(Unsupported::StagedRing(*index).into());
+                    }
+                    e.kept(tree, *index)?
+                }
             });
         }
         // The last launch writes the node's own type.
-        let (form, shape) = match d.writes {
-            Some(w) => {
-                let node = tree.node(w);
-                (node.form, pack_shape(&node.shape, d.len))
-            }
+        let (f, shape) = match d.writes {
+            Some(w) => (tree.node(w).form, pack_shape(&tree.node(w).shape, d.len)),
             None if i == last => (n.form, pack_shape(&n.shape, d.len)),
             None => (form::F32_FORM, pack_shape(&[d.len], d.len)),
         };
+        let form = d.write_form.unwrap_or(f);
+        let mut swa_commits = Vec::new();
         let target = match append {
-            Some(index) if i == last => Some(e.kept(tree, index)?),
-            _ => None,
+            Some(index) if i == last => {
+                Some(e.append_target(tree, t, index, zone, vals, &mut swa_commits)?)
+            }
+            _ => match d.writes {
+                Some(w) => match tree.node(w).term {
+                    Term::Op(tessera_graph::Op::Append(index)) => {
+                        Some(e.append_target(tree, w, index, zone, vals, &mut swa_commits)?)
+                    }
+                    _ => None,
+                },
+                None => None,
+            },
         };
         let writes = d.writes;
         let also_nodes: Vec<T> = d.also.iter().map(|(w, _)| *w).collect();
-        let also_specs: Vec<_> = d
-            .also
-            .iter()
-            .map(|&(w, len)| {
-                let node = tree.node(w);
-                let kept = match node.term {
-                    Term::Op(tessera_graph::Op::Append(index)) => Some(e.kept(tree, index)?),
-                    _ => None,
-                };
-                Ok((len, node.form, pack_shape(&node.shape, len), kept))
-            })
-            .collect::<Result<_, Error>>()?;
+        let mut also_specs = Vec::with_capacity(d.also.len());
+        for &(w, len) in &d.also {
+            let node = tree.node(w);
+            let kept = match node.term {
+                Term::Op(tessera_graph::Op::Append(index)) => {
+                    Some(e.append_target(tree, w, index, zone, vals, &mut swa_commits)?)
+                }
+                _ => None,
+            };
+            also_specs.push((len, node.form, pack_shape(&node.shape, len), kept));
+        }
         let (primary, extras) = e.op(
             d,
             choice.rule,
@@ -382,6 +399,9 @@ fn emit_choice(
             &also_specs,
             target,
         );
+        for commit in swa_commits {
+            e.swa_finish(tree, commit);
+        }
         made.push(primary);
         if let Some(w) = writes {
             written.push((w, made[i]));

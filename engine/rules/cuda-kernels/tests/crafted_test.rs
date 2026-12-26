@@ -10,8 +10,8 @@ use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
-    Composite, DType, DimExpr, Graph, NodeId, Op, PathSeg, Region, Row, Shape, Stage, TensorType,
-    View,
+    Composite, DType, DimExpr, Graph, NodeId, Op, Output, PathSeg, Region, Role, Row, Shape, Stage,
+    TensorType, View, Weight,
 };
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
@@ -21,7 +21,7 @@ use tessera_lower::{
     Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, Source, knob_faults, lower,
 };
 use tessera_rocm_kernels as _;
-use tessera_rule_cases::testing::names;
+use tessera_rule_cases::testing::{cuda::cuda_gb10, names};
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
 use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
 use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, push_node, wide_top_k};
@@ -403,6 +403,43 @@ fn hc_mix_exact_rejects() {
         assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
     }
 }
+/// Few rows fuse, except one FP32 row.
+#[test]
+fn up_mix_wins_gb10() {
+    for [bf16_down, bf16_hn] in [[false; 2], [true, false], [true; 2]] {
+        let q8 = Pins::all(named("q8_0").unwrap());
+        let dev = Device::default()
+            .on(cuda_gb10("sm_121"))
+            .pinned(if bf16_down { bf16_io(q8) } else { q8 })
+            .with_compute(Compute::Bf16);
+        let mut g = hc_mix(&HcMix {
+            part: HcPart::UpMix,
+            hidden: 2048,
+            rank: 256,
+            inject: 0,
+            batch: 0,
+            bf16_down,
+            bf16_hn,
+            bf16_weights: false,
+            max_rows: 128,
+            inject_first: false,
+        });
+        // Past the cache, so each launch reads its weights cold.
+        let ty = TensorType::new(vec![8192u64.into(); 2], DType::F32);
+        g.weights.push(Weight {
+            path: Vec::new(),
+            ty: ty.clone(),
+        });
+        let node = push_node(&mut g, Op::Weight(1), Vec::new(), ty);
+        let role = Role::Logits;
+        g.entries[0].outputs.push(Output { role, node });
+        for rows in [1, 2, 4, 8, 16] {
+            let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+            let fused = names(&plan) == ["cuda_hc_up_mix"];
+            assert_eq!(fused, bf16_down || rows > 1, "{rows} rows, {bf16_down}");
+        }
+    }
+}
 type TopCase<'a> = (usize, usize, u64, &'a [&'a str], &'a str);
 /// Values on a 1/8 grid tie at the threshold.
 #[test]
@@ -629,6 +666,16 @@ fn run_topk(s: &Settings, dev: &Device, rng: &mut Noise, c: TopCase<'_>, b: Back
     ][usize::from(rocm)];
     x[..6].copy_from_slice(&h);
     x[w - 1] = f32::NEG_INFINITY;
+    if r >= 2 && bf16 {
+        for v in &mut x[w..2 * w] {
+            *v = -1.0 - (*v).abs() * 0.125;
+        }
+    }
+    if r >= 3 && bf16 {
+        for (i, v) in x[2 * w..3 * w].iter_mut().enumerate() {
+            *v = [0.0, -0.0, -1.0, 0.5][(i % 7).min(3)];
+        }
+    }
     if rocm && r >= 4 {
         x[3 * w..4 * w].fill(f32::NEG_INFINITY);
         x[3 * w + 7] = 1.5;
@@ -685,6 +732,11 @@ fn cuda_topk_bf16() {
     let f16 = Pins::all(F16_FORM).activations(F16_FORM).outputs(F16_FORM);
     let ns = names(&lp(128, 4096, &base.pinned(f16)));
     assert!(ns.iter().all(|n| !n.starts_with("fast_top_k")));
+}
+#[test]
+fn indexer_bf16_parity() {
+    use tessera_cuda_attention as _;
+    tessera_rule_cases::testing::indexer::indexer_bf16_parity();
 }
 #[test]
 fn rocm_top_k_plans() {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_engine_settings::{Backend, Memory, Settings};
-use tessera_gpukit::device::{Caches, Device, KernelStats, cached_context};
+use tessera_gpukit::device::{Caches, Device, KernelStats, OVERLAP_LANE, cached_context};
 use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KeptInfo, KernelRef, Launching, Loaded, Plan, Resident, Slot, Step};
@@ -32,7 +32,7 @@ pub struct MockState {
     pub launched: Vec<(u32, u32, u32, u32)>,
     recording: Option<GraphOps>,
     pub defer_replays: bool,
-    pending_replays: Vec<GraphOps>,
+    pending_replays: Vec<(u8, GraphOps)>,
     pub last_replayed: Vec<u64>,
     pub last_chunks: Option<(usize, usize)>,
     pub mem: HashMap<u64, Vec<u8>>,
@@ -71,9 +71,14 @@ pub struct MockState {
     pub local_queue: bool,
     pub queued: u64,
     pub finished: u64,
-    pub in_flight: Vec<(u64, usize)>,
+    pub work_finished: u64,
+    pub finishes: usize,
+    pub work_finishes: usize,
+    pub in_flight: Vec<(u64, usize, u8)>,
     pub observed: Vec<Vec<u8>>,
     pub l2: Vec<(u64, usize, usize)>,
+    pub launch_l2: Vec<(u64, usize, usize, bool)>,
+    pub next_l2: (u64, usize, usize, bool),
     pub pins: usize,
     pub unpins: usize,
     pub peak_pins: usize,
@@ -158,7 +163,8 @@ fn run_stamp(m: &mut HashMap<u64, Vec<u8>>, clk: &mut u64, StampOp(st, ac, s, md
 impl MockState {
     fn track(&mut self, ptr: u64, len: usize) {
         if self.lanes {
-            self.in_flight.push((ptr, len));
+            let lane = self.lane;
+            self.in_flight.push((ptr, len, lane));
         }
     }
     fn write_marks(&mut self, sym: u64) {
@@ -214,6 +220,50 @@ impl TinyDevice {
         let s = self.state();
         (s.allocs, s.frees, s.compiles, s.captures, s.replays)
     }
+    fn sync_lanes(&self, full: bool) -> Result<Option<f64>, GpuError> {
+        let mut s = self.state();
+        assert!(!s.gated, "finish while gated");
+        if s.fail_finish > 0 {
+            s.fail_finish -= 1;
+            s.drain_failures += 1;
+            let tag = if full { "finish_err" } else { "work_err" };
+            s.events.push(tag.into());
+            return Err(GpuError::Cuda("finish failed".into()));
+        }
+        if s.peer_fault_before_finish > 0 {
+            s.peer_fault_before_finish -= 1;
+            s.drain_failures += 1;
+        }
+        let mut keep_replays = Vec::new();
+        for (lane, ops) in std::mem::take(&mut s.pending_replays) {
+            if full || lane < OVERLAP_LANE {
+                s.replay_ops(&ops);
+            } else {
+                keep_replays.push((lane, ops));
+            }
+        }
+        s.pending_replays = keep_replays;
+        if full {
+            s.finishes += 1;
+            s.events.push("finish_ok".into());
+        } else {
+            s.work_finishes += 1;
+            s.events.push("work_ok".into());
+        }
+        for (ptr, len, lane) in std::mem::take(&mut s.in_flight) {
+            if full || lane < OVERLAP_LANE {
+                let obs = span_ref(&s.mem, ptr, len).to_vec();
+                s.observed.push(obs);
+            } else {
+                s.in_flight.push((ptr, len, lane));
+            }
+        }
+        s.work_finished = s.queued;
+        if full {
+            s.finished = s.queued;
+        }
+        Ok(None)
+    }
 }
 impl Launch for TinyDevice {
     type Kernel = TinyKernel;
@@ -228,6 +278,10 @@ impl Launch for TinyDevice {
         let mut s = self.state();
         assert!(s.modules.contains(&kernel.0.1), "launched unloaded module");
         s.launched.push((grid.0, grid.1, block.0, shared));
+        let l2 = std::mem::take(&mut s.next_l2);
+        if l2.0 != 0 || l2.1 != 0 || l2.2 != 0 || l2.3 {
+            s.launch_l2.push(l2);
+        }
         if s.lanes {
             let lane = s.lane;
             s.events.push(format!("launch:{lane}"));
@@ -318,7 +372,8 @@ impl Device for TinyDevice {
     fn replay(&self, graph: &TinyGraph) -> Result<(), GpuError> {
         let mut s = self.state();
         if s.defer_replays {
-            s.pending_replays.push(graph.1.clone());
+            let lane = s.lane;
+            s.pending_replays.push((lane, graph.1.clone()));
         } else {
             s.replay_ops(&graph.1);
         }
@@ -450,28 +505,10 @@ impl Device for TinyDevice {
         Ok(())
     }
     fn finish(&self) -> Result<Option<f64>, GpuError> {
-        let mut s = self.state();
-        assert!(!s.gated, "finish while gated");
-        if s.fail_finish > 0 {
-            s.fail_finish -= 1;
-            s.drain_failures += 1;
-            s.events.push("finish_err".into());
-            return Err(GpuError::Cuda("finish failed".into()));
-        }
-        if s.peer_fault_before_finish > 0 {
-            s.peer_fault_before_finish -= 1;
-            s.drain_failures += 1;
-        }
-        for ops in std::mem::take(&mut s.pending_replays) {
-            s.replay_ops(&ops);
-        }
-        s.events.push("finish_ok".into());
-        for (ptr, len) in std::mem::take(&mut s.in_flight) {
-            let obs = span_ref(&s.mem, ptr, len).to_vec();
-            s.observed.push(obs);
-        }
-        s.finished = s.queued;
-        Ok(None)
+        self.sync_lanes(true)
+    }
+    fn finish_work(&self) -> Result<Option<f64>, GpuError> {
+        self.sync_lanes(false)
     }
     fn stamp(&self) -> Result<bool, GpuError> {
         let mut s = self.state();
@@ -522,6 +559,9 @@ impl Device for TinyDevice {
     fn finished_ticket(&self) -> u64 {
         self.state().finished
     }
+    fn finished_work_ticket(&self) -> u64 {
+        self.state().work_finished
+    }
     fn drain_failures(&self) -> u64 {
         self.state().drain_failures
     }
@@ -554,6 +594,9 @@ impl Device for TinyDevice {
     ) -> Result<T, E> {
         self.state().l2.push(l2);
         f()
+    }
+    fn launch_l2(&self, l2: (u64, usize, usize, bool)) {
+        self.state().next_l2 = l2;
     }
     fn platform(&self) -> Platform {
         Platform::assumed(Limits::assumed())
