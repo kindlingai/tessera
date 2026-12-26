@@ -308,6 +308,10 @@ fn guq_bn128_m64_parity() {
 #[test]
 fn dmr_f32_parity() {
     let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    let g_lo = mx4::moe_down_graph(64, [8, 6, 512, 576], 10.0);
+    let d120_f32 = mx_dev("sm_120", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, false));
+    let p120_f32 = lower(&g_lo, 0, &[(Rows, 64)], &d120_f32).unwrap();
+    assert!(has_entry(&p120_f32, "ds41_mx4_dmr256p_sq_f32"));
     let g = mx4::moe_down_graph(128, [8, 8, 512, 256], 10.0);
     mx4::with_cuda(|cp, run_p| {
         let mut rng = Noise(0xD256_F320);
@@ -351,7 +355,7 @@ fn dmr_slab_l2_parity() {
     assert_eq!(s_121.kernel.l2_window(s_121, ls_121.len() - 1).unwrap().2, L2Policy::Streaming);
     // 2D sub-chunking keeps L2 <= 12 MiB on sm_121.
     let d_f32 = mx_dev("sm_121", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, false));
-    for (m, bf16, want_l) in [(8192u64, true, 15usize), (16_384, true, 41), (24_576, false, 121), (32_768, true, 81), (32_768, false, 161)] {
+    for (m, bf16, want_l) in [(8192u64, true, 15usize), (16_384, true, 21), (24_576, false, 81), (32_768, true, 41), (32_768, false, 121)] {
         let gm = mx4::moe_down_graph(m, [384, 6, 5120, 576], 10.0);
         let pm = lower(&gm, 0, &[(Rows, m)], if bf16 { &d_121 } else { &d_f32 }).unwrap();
         let entry = if bf16 { "ds41_mx4_dmr256p_sq" } else { "ds41_mx4_dmr256p_sq_f32" };
@@ -361,13 +365,14 @@ fn dmr_slab_l2_parity() {
     let g_e1 = mx4::moe_down_graph(10_000, [1, 1, 5120, 576], 10.0);
     let p_e1 = lower(&g_e1, 0, &[(Rows, 10_000)], &mx4::with_knobs(d_f32, &["cuda_grouped_mx4:dmix_l2_mib=8"])).unwrap();
     let s_e1 = p_e1.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256p_sq_f32").unwrap();
-    assert_eq!(s_e1.launches().len(), 81);
+    assert_eq!(s_e1.launches().len(), 57);
     let p_120 = lower(&g_big, 0, &[(Rows, 8192)], &mx_dev("sm_120", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, true))).unwrap();
     let s_120 = p_120.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256p_sq").unwrap();
     assert!(s_120.kernel.l2_bytes(s_120) == 0 && s_120.launches().len() == 2);
     let cases = [
         (512u64, 256u32, 0u32, 2u32, true, false, 1u32, 1u32, false),
         (1536, 1024, 0, 2, true, true, 1, 1, true),
+        (2048, 768, 64, 2, true, true, 1, 1, true),
         (512, 256, 64, 2, true, true, 2, 1, true),
         (512, 256, 64, 2, false, true, 1, 1, true),
         (512, 128, 0, 3, true, false, 1, 0, false),

@@ -19,28 +19,6 @@ constexpr u32 DS41_MX4_THR_R256 = 512u;
 constexpr u32 DS41_MX4_THR_R128 = 256u;
 constexpr u32 DS41_MX4_HQ_MB64 = 2u;
 
-static __device__ __forceinline__ u64 mx4_evict_pol() {
-    u64 pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-}
-static __device__ __forceinline__ u64 mx4_norm_pol() {
-    u64 pol;
-    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-}
-static __device__ __forceinline__ uint4 mx4_ld_evict4(const void* p, u64 pol) {
-    uint4 v;
-    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
-    return v;
-}
-static __device__ __forceinline__ uint4 mx4_ld_ev256_4(const void* p, u64 pol) {
-    uint4 v;
-    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
-    return v;
-}
 static __device__ __forceinline__ void mx4_dmr_cp16_hint(void* dst, const void* src, u64 pol) {
     u32 smem_addr = static_cast<u32>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
@@ -107,13 +85,6 @@ static __device__ __forceinline__ uint4 mx4_dmr_pack_nib(uint4 q) {
 static __device__ __forceinline__ void mx4_dmr_b_frag_nib(u32 q, u32 b[2]) {
     b[0] = (q << 2u) & 0x3C3C3C3Cu;
     b[1] = (q >> 2u) & 0x3C3C3C3Cu;
-}
-
-static __device__ __forceinline__ u32 mx4_div_tk(u32 p, u32 top_k) {
-    if ((top_k & (top_k - 1u)) == 0u) return p >> (__ffs(top_k) - 1);
-    if (top_k == 10u) return static_cast<u32>((u64(p) * 0xCCCCCCCDull) >> 35u);
-    if (top_k == 6u) return static_cast<u32>((u64(p) * 0xAAAAAAABull) >> 34u);
-    return p / top_k;
 }
 
 struct alignas(16) Mx4DmrMeta {

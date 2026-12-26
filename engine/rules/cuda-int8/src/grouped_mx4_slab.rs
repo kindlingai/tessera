@@ -117,7 +117,7 @@ fn dmr_bn(dmix_res: u8) -> usize {
 pub(crate) fn pick_slab_2d(
     (dmix_res, out_f32): (u8, bool),
     (dmix_topk, out_rows): (usize, usize),
-    [count, n]: [usize; 2],
+    [count, n, k]: [usize; 3],
     (l2_mib, slab_req, chunk_m_req): (usize, usize, usize),
 ) -> (usize, usize, usize) {
     let bn = dmr_bn(dmix_res);
@@ -157,45 +157,63 @@ pub(crate) fn pick_slab_2d(
             },
         );
     }
-    let max_rows_1bn = budget / (bn * elem_b);
-    if (out_rows as u128) * (n as u128) * (elem_b as u128) <= budget as u128 || max_rows_1bn == 0 {
+    if (out_rows as u128) * (n as u128) * (elem_b as u128) <= budget as u128 {
         return (0, 0, 0);
     }
-    if max_rows_1bn >= out_rows {
-        let sn = ((budget / out_rows.saturating_mul(elem_b)) / bn * bn).min(n);
-        if sn == 0 || sn >= n {
-            return (0, 0, 0);
-        }
-        return (
-            sn,
-            out_rows,
-            out_rows
-                .saturating_mul(sn)
-                .saturating_mul(elem_b)
-                .min(budget),
-        );
+    let max_slab = budget.saturating_add(budget / 2);
+    let max_rows_1bn = max_slab / (bn * elem_b);
+    if max_rows_1bn == 0 {
+        return (0, 0, 0);
     }
+    let total_tiles = n / bn;
+    let s_m_min = out_rows.div_ceil(max_rows_1bn);
+    let fit_rows = (budget / (bn * elem_b)).max(1);
+    let s_m_max = out_rows.div_ceil(fit_rows).saturating_add(2).min(out_rows);
     let picks = (out_rows as u128) * (dmix_topk as u128);
-    let active = (count as u128).min(picks).max(1);
-    let min_bm = picks.div_ceil(active).div_ceil(TILE as u128);
+    let active_all = (count as u128).min(picks).max(1);
+    let min_bm = picks.div_ceil(active_all).div_ceil(TILE as u128);
+    let x_1pass = picks.saturating_mul(k as u128).saturating_mul(33) / 32;
     let mut best = (u128::MAX, usize::MAX, usize::MAX, 0usize, 0usize);
-    let mut s_m = out_rows.div_ceil(max_rows_1bn);
-    while s_m <= out_rows && 2u128.saturating_mul(min_bm).saturating_add(s_m as u128) < best.0 {
+    for s_m in s_m_min..=s_m_max {
         let cm = out_rows.div_ceil(s_m);
-        let rpe_c = ((cm as u128) * (dmix_topk as u128)).div_ceil(active);
+        let max_gn = (max_slab / cm.saturating_mul(bn).saturating_mul(elem_b)).min(total_tiles);
+        if max_gn == 0 {
+            continue;
+        }
+        let active_c = (count as u128)
+            .min((cm as u128).saturating_mul(dmix_topk as u128))
+            .max(1);
+        let w_1 = active_c
+            .saturating_mul(n as u128)
+            .saturating_mul(k as u128)
+            .saturating_mul(17)
+            / 32;
+        let rpe_c = ((cm as u128) * (dmix_topk as u128)).div_ceil(active_c);
         let bm_passes = (s_m as u128).saturating_mul(rpe_c.div_ceil(TILE as u128));
-        let cost = 2u128.saturating_mul(bm_passes).saturating_add(s_m as u128);
-        let sn = ((budget / cm.saturating_mul(elem_b)) / bn * bn).min(n);
-        if sn > 0 {
-            let slabs = s_m.saturating_mul(n.div_ceil(sn));
+        let w_bytes = (s_m as u128)
+            .saturating_mul(w_1)
+            .saturating_add(bm_passes.saturating_sub(min_bm).saturating_mul(w_1) / 4);
+        for gn in 1..=max_gn {
+            let sn = gn * bn;
+            if sn >= n && s_m == 1 {
+                continue;
+            }
+            let n_slabs = n.div_ceil(sn);
+            let slab_b = (cm as u128)
+                .saturating_mul(sn as u128)
+                .saturating_mul(elem_b as u128);
+            let unpin = slab_b.saturating_sub(budget as u128);
+            let x_bytes =
+                x_1pass.saturating_mul(7 * n_slabs as u128 + 3 * total_tiles as u128) / 10;
+            let slabs = s_m.saturating_mul(n_slabs);
+            let spill = (slabs as u128)
+                .saturating_mul(unpin)
+                .saturating_mul(dmix_topk.max(2) as u128);
+            let cost = w_bytes.saturating_add(x_bytes).saturating_add(spill);
             if (cost, s_m, slabs) < (best.0, best.1, best.2) {
                 best = (cost, s_m, slabs, sn, cm);
             }
-            if bm_passes <= min_bm {
-                break;
-            }
         }
-        s_m += 1;
     }
     if best.3 == 0 {
         return (0, 0, 0);
@@ -222,7 +240,7 @@ pub(crate) fn slab_plan(
     let (slab_n, chunk_m, l2) = pick_slab_2d(
         (dmix_res, out_f32),
         (dmix_topk, x_rows),
-        [site.count(), site.n()],
+        [site.count(), site.n(), site.k()],
         (tune.dmix_l2_mib(), tune.dmix_slab_n(), tune.dmix_chunk_m()),
     );
     let base_gn = dmix_gn_eff(

@@ -48,7 +48,7 @@ tessera_lower::knob_table! {
     gu_tma = 1, knob 0..=1;
     gu_tma_rows = 1024, knob 0..=usize::MAX as u64;
     gu_tma_rpe = 0, knob 0..=4096;
-    gu_tma_rpe = 128, chip "sm_121";
+    gu_tma_rpe = 384, chip "sm_121";
     dmix_bn256 = 0, knob 0..=2;
     dmix_bn256 = 1, chip "sm_121";
     dmix_res = 0, knob 0..=3;

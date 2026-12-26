@@ -15,7 +15,7 @@
 constexpr u32 DS41_MX4_HIST_BLK = 2u;
 constexpr u32 DS41_MX4_PREFIX_BLK = 1u;
 constexpr u32 DS41_MX4_SCAT_THREADS = 32u;
-constexpr u32 DS41_MX4_SCAT_BLK = 4u;
+constexpr u32 DS41_MX4_SCAT_BLK = 8u;
 constexpr u32 DS41_MX4_QUANT_BLK = 4u;
 constexpr u32 DS41_MX4_MAX_EXP = 1024u;
 constexpr u32 DS41_MX4_TILE = 128u;
@@ -232,48 +232,6 @@ static __device__ __forceinline__ void mx4_dmix_epilogue(
                                       e_n, e_topk, e_warp, e_lane, mi);
         prim::block_sync();
     }
-}
-
-static __device__ __forceinline__ float4 mx4_ld_f4(const void* x_ptr, u64 off, bool x_f32) {
-    if (x_f32) return __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(x_ptr) + off));
-    uint2 h = __ldg(reinterpret_cast<const uint2*>(static_cast<const u16*>(x_ptr) + off));
-    return make_float4(__uint_as_float(h.x << 16u), __uint_as_float(h.x & 0xFFFF0000u),
-                       __uint_as_float(h.y << 16u), __uint_as_float(h.y & 0xFFFF0000u));
-}
-
-template <bool X_F32>
-static __device__ __forceinline__ u32 mx4_quant16(const void* x_ptr, u64 off, bool ok, uint4& q) {
-    float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
-    if (ok) {
-        v0 = mx4_ld_f4(x_ptr, off, X_F32);
-        v1 = mx4_ld_f4(x_ptr, off + 4ull, X_F32);
-        v2 = mx4_ld_f4(x_ptr, off + 8ull, X_F32);
-        v3 = mx4_ld_f4(x_ptr, off + 12ull, X_F32);
-    }
-    u32 uam = max(max(mx4_u4(v0), mx4_u4(v1)), max(mx4_u4(v2), mx4_u4(v3)));
-    uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1));
-    if (!ok) { q = make_uint4(0u, 0u, 0u, 0u); return 127u; }
-    float inv = 1.0f;
-    u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
-    q = make_uint4(mx4_pack4(v0, inv), mx4_pack4(v1, inv), mx4_pack4(v2, inv), mx4_pack4(v3, inv));
-    return sc;
-}
-
-template <bool X_F32>
-static __device__ __forceinline__ void mx4_quant_body(
-    const void* x_ptr, u32* out, u32 x_rows, u32 k) {
-    u32 k_blks = k >> 5u;
-    u64 blk2 = u64(blockIdx.x) * DS41_MX4_THREADS + threadIdx.x;
-    u64 blk = blk2 >> 1u;
-    u32 sub = static_cast<u32>(blk2 & 1ull);
-    bool ok = blk < u64(x_rows) * u64(k_blks);
-    u64 off = (blk << 5u) + (u64(sub) << 4u);
-    uint4 q;
-    u32 sc = mx4_quant16<X_F32>(x_ptr, off, ok, q);
-    if (!ok) return;
-    u8* dst = reinterpret_cast<u8*>(out);
-    *reinterpret_cast<uint4*>(dst + off) = q;
-    if (sub == 0u) dst[u64(x_rows) * u64(k) + blk] = static_cast<u8>(sc);
 }
 
 template <u32 BM>
