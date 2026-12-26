@@ -605,9 +605,9 @@ fn serve_mtp(
 
 /// Warms MTP drafter plans up to `max_rows` at startup.
 fn warm_mtp(o: &Options, mtp: &mut MtpDrafter, max_rows: usize) -> Result<(), String> {
-    if o.warm || tessera_engine::check::active() {
+    if let Some(only) = super::generate::warm_selection(o) {
         phase(&o.progress, "warm mtp", |_| {
-            mtp.warm(max_rows).map_err(|e| e.to_string())
+            mtp.warm_buckets(max_rows, only).map_err(|e| e.to_string())
         })?;
     }
     Ok(())

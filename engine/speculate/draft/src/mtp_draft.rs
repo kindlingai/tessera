@@ -267,6 +267,11 @@ impl MtpDrafter {
 
     /// Warms MTP drafter plans across decode and catchup row buckets.
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
+        self.warm_buckets(max_rows, &[])
+    }
+
+    /// Warms selected rows. Empty selects all buckets.
+    pub fn warm_buckets(&mut self, max_rows: usize, only: &[usize]) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
         let mut want_list = vec![Wants::NONE, self.wants()];
@@ -274,6 +279,9 @@ impl MtpDrafter {
         let (mut plans, mut jobs) = (Vec::new(), Vec::new());
         let c = &mut self.core;
         for filled in mtp_buckets(cap).into_iter().rev() {
+            if !only.is_empty() && !only.contains(&filled) {
+                continue;
+            }
             for &wants in &want_list {
                 let cap_p = match self.has_head && wants != Wants::NONE {
                     true => mtp_row_bucket(c.slots.min(filled)).min(filled),
