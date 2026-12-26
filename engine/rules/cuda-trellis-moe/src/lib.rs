@@ -22,6 +22,33 @@ use tessera_lower::plan_target;
 /// The largest u32 kernel row or count argument.
 const U32_MOST: u64 = u32::MAX as u64;
 
+/// Zero-spill mixed PMUL1X F16 gate and up widths.
+macro_rules! mixed_f16_pairs {
+    ($table:ident) => {
+        $table![
+            (3, 4, "k1p5_k2"),
+            (4, 3, "k2_k1p5"),
+            (3, 5, "k1p5_k2p5"),
+            (5, 3, "k2p5_k1p5"),
+            (3, 6, "k1p5_k3"),
+            (6, 3, "k3_k1p5"),
+            (4, 5, "k2_k2p5"),
+            (5, 4, "k2p5_k2"),
+            (4, 6, "k2_k3"),
+            (6, 4, "k3_k2"),
+            (4, 8, "k2_k4"),
+            (8, 4, "k4_k2"),
+            (5, 6, "k2p5_k3"),
+            (6, 5, "k3_k2p5"),
+            (5, 8, "k2p5_k4"),
+            (8, 5, "k4_k2p5"),
+            (6, 8, "k3_k4"),
+            (8, 6, "k4_k3")
+        ]
+    };
+}
+use mixed_f16_pairs;
+
 /// A picked hand entry and the facts its defines need.
 #[derive(Clone, Copy)]
 pub(crate) struct Pick {
@@ -32,6 +59,8 @@ pub(crate) struct Pick {
     pub(crate) book: usize,
     /// The width of a hand entry for one code.
     pub(crate) k2: Option<usize>,
+    /// Up width when it differs from the gate width.
+    pub(crate) uk2: Option<usize>,
 }
 
 impl Pick {
@@ -44,6 +73,7 @@ impl Pick {
             smem,
             book,
             k2,
+            uk2: None,
         }
     }
     /// A generic entry for half-bit forms.

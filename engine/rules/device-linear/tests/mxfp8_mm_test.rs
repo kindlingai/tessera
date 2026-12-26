@@ -22,9 +22,12 @@ const R16_SK: &str = "tessera_mm_mxfp8_r16_sk";
 const R32: &str = "tessera_mm_mxfp8_r32";
 const R64: &str = "tessera_mm_mxfp8_r64_dbuf";
 const R64_MX8: &str = "tessera_mm_mxfp8_r64_mx8";
-const R64_MX8_SK: &str = "tessera_mm_mxfp8_r64_mx8_sk";
+const R32_MX8: &str = "tessera_mm_mxfp8_r32_mx8";
+const R32_MX8_SK: &str = "tessera_mm_mxfp8_r32_mx8_sk";
 const K256: &str = "tessera_mm_mxfp8_r64_mx8_k256";
 const K256_SK: &str = "tessera_mm_mxfp8_r64_mx8_k256_sk";
+const R32_K256: &str = "tessera_mm_mxfp8_r32_mx8_k256";
+const R32_K256_SK: &str = "tessera_mm_mxfp8_r32_mx8_k256_sk";
 const MX8: &str = "tessera_mm_mxfp8_mx8";
 const MX8_SK: &str = "tessera_mm_mxfp8_mx8_sk";
 const GEMV: &str = "tessera_gemv_mxfp8";
@@ -303,11 +306,11 @@ fn cuda_mxfp8_mx8_k2304() {
         const R64_R: &str = "fast_mm_mx8_r64";
         const R64_W: &str = "fast_mm_mx8_r64_wide";
         for &(m, n, k, mode, x_bf16, y_bf16, rule, want_entry) in &[
-            (32u64, 3072u64, 2304u64, 0u8, false, false, R64_R, K256),
+            (32u64, 3072u64, 2304u64, 0u8, false, false, R64_R, R32_K256),
             (48, 3072, 2304, 0, true, false, R64_W, K256_SK),
             (37, 2048, 2304, 1, false, true, R64_R, K256),
             (48, 512, 2304, 9, true, true, R64_W, K256_SK),
-            (32, 2560, 3072, 0, false, false, R64_W, K256_SK),
+            (32, 2560, 3072, 0, false, false, R64_W, R32_K256_SK),
         ] {
             let base_g = mxfp8_graph(&rows, k, n, mode, false);
             let g = mxfp8_graph(&rows, k, n, mode, x_bf16);
@@ -343,7 +346,7 @@ fn cuda_mxfp8_multi_k2304() {
     else {
         return;
     };
-    let k256_m3_sk = "tessera_mm_mxfp8_r64_mx8_k256_m3_sk";
+    let k256_m3_sk = "tessera_mm_mxfp8_r32_mx8_k256_m3_sk";
     let wide_case = (32, Some("fast_mm_multi_mx8_wide"), Some(k256_m3_sk));
     let live_cases: &[(u64, Option<&str>, Option<&str>)] = if platform.arch.starts_with("sm_12") {
         &[(m, None, None), wide_case]
@@ -398,14 +401,14 @@ fn mxfp8_wide_sm_split() {
         (&rows, 8, 1024, 2304, (R8_SK, 192), (R8_SK, 576)),
         (&rows, 16, 3072, 2304, (R16, 192), (R16_SK, 576)),
         (&rows, 16, 2304, 3072, (R16, 144), (R16_SK, 576)),
-        (&rows, 32, 3072, 2304, (K256, 48), (K256_SK, 144)),
-        (&rows, 32, 201024, 2304, (K256, 3141), (K256, 3141)),
+        (&rows, 32, 3072, 2304, (R32_K256, 48), (R32_K256_SK, 144)),
+        (&rows, 32, 201024, 2304, (R32_K256, 3141), (R32_K256, 3141)),
         (&rows, 48, 65536, 8192, (R64_MX8, 1024), (R64_MX8, 1024)),
         (&rows, 64, 65536, 8192, (R64_MX8, 1024), (R64_MX8, 1024)),
         (&rows, 64, 8192, 8192, (R64_MX8, 128), (R64_MX8, 128)),
-        (&rows, 32, 2560, 3072, (R64_MX8, 40), (K256_SK, 160)),
-        (&rows, 32, 2048, 3072, (R64_MX8, 32), (R64_MX8_SK, 192)),
-        (&rows, 32, 3072, 2048, (R64_MX8, 48), (R64_MX8_SK, 192)),
+        (&rows, 32, 2560, 3072, (R32_MX8, 40), (R32_K256_SK, 160)),
+        (&rows, 32, 2048, 3072, (R32_MX8, 32), (R32_MX8_SK, 192)),
+        (&rows, 32, 3072, 2048, (R32_MX8, 48), (R32_MX8_SK, 192)),
         (&rows, 48, 64, 4608, (R16_SK, 108), (R16_SK, 108)),
         (&prefill_rows, 2048, 384, 2304, (MX8, 48), (MX8_SK, 144)),
     ] {
@@ -429,9 +432,9 @@ fn mxfp8_wide_sm_split() {
         .with_compute(Compute::Bf16);
     for (m, n, k, want) in [
         (16, 65536, 8192, R16),
-        (24, 65536, 8192, R64_MX8),
-        (32, 65536, 8192, R64_MX8),
-        (32, 32768, 8192, R64_MX8),
+        (24, 65536, 8192, R32_MX8),
+        (32, 65536, 8192, R32_MX8),
+        (32, 32768, 8192, R32_MX8),
     ] {
         let (entry, _) = pick(&spark_bf16, &with_bf16_x(linear(&rows, k, n)), m);
         assert_eq!(entry, want, "spark bf16 m={m} n={n}");
@@ -456,34 +459,99 @@ fn mxfp8_multi_siblings() {
         .with_compute(Compute::Bf16)
         .favoring("fast_mm_multi_mx8");
     let build = |k, ns: &[u64], early, silu| multi_graph(&rows, k, ns, early, silu);
-    // Four siblings fuse the two closest preceding projections.
+    let info = |g: &Graph, r: u64, d: &Device| {
+        let p = lower(g, 0, &[(Rows, r)], d).unwrap();
+        let k = &find_multi(&p).unwrap().kernel;
+        (k.sizes(), k.source().entry().to_owned())
+    };
+    // Four siblings fuse together, max_multi=3 caps to three.
     let g4 = build(k, &[256, 512, 640, 1024], None, false);
-    let p4 = lower(&g4, 0, &[(Rows, m)], &dev).unwrap();
-    let s4 = find_multi(&p4).unwrap();
-    assert_eq!(s4.kernel.sizes(), vec![8, 512 + 640 + 1024, 2304]);
-    // Pre-quantized mx8 multi picks the two closest siblings.
+    assert_eq!(
+        info(&g4, m, &dev),
+        (vec![8, 2432, 2304], "tessera_mm_mxfp8_r8_m4".into())
+    );
+    let dev3 = tuned(dev.clone(), &["fast_mm_mxfp8:max_multi=3"]);
+    assert_eq!(
+        info(&g4, m, &dev3),
+        (vec![8, 2176, 2304], "tessera_mm_mxfp8_r8_m3".into())
+    );
+    // Five balanced siblings partition as 3+2 with zero stranded singles.
+    let p5 = lower(&build(k, &[1024; 5], None, false), 0, &[(Rows, m)], &dev).unwrap();
+    let m5: Vec<_> = p5
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == "fast_mm_mxfp8_multi")
+        .map(|s| s.kernel.source().entry().to_owned())
+        .collect();
+    assert_eq!(m5, ["tessera_mm_mxfp8_r8_m2", "tessera_mm_mxfp8_r8_m3"]);
+    // Pre-quantized mx8 multi fuses all four siblings.
     let g4_mx8 = build(2560, &[256, 512, 640, 1024], None, false);
-    let p4_mx8 = lower(&g4_mx8, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 4 siblings");
-    let names: Vec<_> = p4_mx8.steps.iter().map(|s| s.kernel.name()).collect();
-    assert!(names.contains(&"fast_mm_mxfp8_prep"), "{names:?}");
+    let p4_mx8 = lower(&g4_mx8, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 4");
+    assert!(
+        p4_mx8
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_mm_mxfp8_prep")
+    );
     let s4_mx8 = find_multi(&p4_mx8).expect("mx8-4");
-    assert_eq!(s4_mx8.kernel.sizes(), vec![16, 512 + 640 + 1024, 2560]);
-    let m3 = "tessera_mm_mxfp8_r64_mx8_m3";
-    assert_eq!(s4_mx8.kernel.source().entry(), m3);
-    // Odd chunk splits select k256 multi and static smem.
-    assert_eq!(s4_mx8.kernel.needs().group_bytes, 0);
-    assert_eq!(s4_mx8.kernel.needs().dynamic_shared, 50_688);
-    for &(mk, ns, want_entry, want_static) in &[
-        (2304u64, &[256u64, 512, 640, 1024][..], "m3", 0usize),
-        (2560, &[768, 768], "m2_sk", 16),
+    assert_eq!(s4_mx8.kernel.sizes(), vec![16, 2432, 2560]);
+    assert_eq!(
+        s4_mx8.kernel.source().entry(),
+        "tessera_mm_mxfp8_r32_mx8_m4"
+    );
+    // Odd chunk and planar mx8 splits pick exact SMEM sizes.
+    let nd = s4_mx8.kernel.needs();
+    assert_eq!((nd.group_bytes, nd.dynamic_shared), (0, 42_240));
+    let sp = cuda_plat("sm_121", 48, 273e9, 99 * 1024);
+    let pd = Device::default()
+        .on(sp.clone())
+        .pinned(Pins::all(named("mxfp8p").unwrap()))
+        .with_compute(Compute::Bf16)
+        .favoring("fast_mm_multi_mx8");
+    let sh: [&[u64]; 4] = [
+        &[256, 512, 640, 1024],
+        &[768; 2],
+        &[512; 3],
+        &[512, 384, 256, 512],
+    ];
+    for (d, pfx, m, mk, i, want, sm) in cases![
+        (&dev_mx8, "mxfp8", 16u64, 2304u64, 0usize, "r32_mx8_k256_m4", (0usize, 26_880usize));
+        (&dev_mx8, "mxfp8", 16, 2560, 1, "r32_mx8_k256_m2_sk", (16, 26_880));
+        (&pd, "mxfp8p", 24, 2304, 0, "r32_mx8_k256_m4", (0, 42_240)); (&pd, "mxfp8p", 48, 2304, 0, "r64_mx8_k256_m4", (0, 50_688));
+        (&pd, "mxfp8p", 32, 2560, 1, "r32_mx8_k256_m2_sk", (16, 26_880)); (&pd, "mxfp8p", 40, 2560, 1, "r64_mx8_k256_m2_sk", (16, 35_328));
+        (&pd, "mxfp8p", 32, 2560, 2, "r32_mx8_k256_m3_sk", (16, 26_880)); (&pd, "mxfp8p", 32, 4096, 3, "r32_mx8_m4_sk", (16, 42_240));
+        (&pd, "mxfp8p", 48, 4096, 3, "r64_mx8_m4_sk", (16, 50_688))
     ] {
-        let gm = build(mk, ns, None, false);
-        let pm = lower(&gm, 0, &[(Rows, 16)], &dev_mx8).expect("lowers mx8 k256 multi");
-        let sm = find_multi(&pm).unwrap();
-        let want_entry = format!("tessera_mm_mxfp8_r64_mx8_k256_{want_entry}");
-        assert_eq!(sm.kernel.source().entry(), want_entry);
-        assert_eq!(sm.kernel.needs().group_bytes, want_static);
-        assert_eq!(sm.kernel.needs().dynamic_shared, 35_328);
+        let pm = lower(&build(mk, sh[i], None, false), 0, &[(Rows, m)], d).unwrap();
+        let sk = &find_multi(&pm).unwrap().kernel;
+        assert_eq!(sk.source().entry(), format!("tessera_mm_{pfx}_{want}"));
+        assert_eq!((sk.needs().group_bytes, sk.needs().dynamic_shared), sm);
+    }
+    let pdx = pd.with_compute(Compute::Exact);
+    let px = lower(&build(2304, sh[0], None, false), 0, &[(Rows, 32)], &pdx).unwrap();
+    assert!(
+        px.steps
+            .iter()
+            .all(|s| s.kernel.name() != "fast_mm_mxfp8_prep")
+    );
+    // Four-way GDP and MQA shapes fuse on sm_121.
+    for wf in ["mxfp8", "mxfp8p"] {
+        let p = Pins::all(named(wf).unwrap())
+            .site(Site::Matmul, BF16_FORM)
+            .outputs(BF16_FORM);
+        let sd = Device::default()
+            .on(sp.clone())
+            .pinned(p)
+            .with_compute(Compute::Bf16);
+        for ns in [&[2560u64, 7680, 3840, 1280][..], &[4096, 256, 256, 128][..]] {
+            let gm = with_bf16_x(build(5632, ns, None, false));
+            for (rm, tier) in cases![
+                (5, "r8_m4"); (8, "r8_m4"); (12, "r16_m4"); (16, "r16_m4");
+                (24, "r32_mx8_m4"); (32, "r32_mx8_m4"); (40, "r64_mx8_m4"); (48, "r64_mx8_m4")
+            ] {
+                assert_eq!(info(&gm, rm, &sd).1, format!("tessera_mm_{wf}_{tier}"));
+            }
+        }
     }
     let early = build(k, &[1024, 768, 1280], Some(1), false);
     let pe = lower(&early, 0, &[(Rows, m)], &dev).unwrap();
@@ -549,12 +617,12 @@ fn planar_mm_bits() {
     for (p, m, n, k, rule, sfx) in cases![
         (&sp, 40u64, 5120u64, 8192u64, None, "r64_mx8");
         (&sp, 40, 32768, 1280, None, "r64_mx8_k256");
-        (&sp, 24, 8192, 1280, None, "r64_mx8_k256");
+        (&sp, 24, 8192, 1280, None, "r32_mx8_k256");
         (&sp, 33, 272, 256, Some("fast_mm_mx8_r64"), "r64_mx8_k256");
-        (&rx, 32, 2048, 3072, None, "r64_mx8_sk");
-        (&rx, 32, 2560, 3072, None, "r64_mx8_k256_sk");
+        (&rx, 32, 2048, 3072, None, "r32_mx8_sk");
+        (&rx, 32, 2560, 3072, None, "r32_mx8_k256_sk");
         (&rx, 33, 272, 1024, Some("fast_mm_mx8_r64_wide"), "r64_mx8_k256_sk");
-        (&rx, 32, 256, 1280, Some("fast_mm_mx8_r64_wide"), "r64_mx8_k256_sk");
+        (&rx, 32, 256, 1280, Some("fast_mm_mx8_r64_wide"), "r32_mx8_k256_sk");
         (&rx, 40, 2560, 5120, Some("fast_mm_mx8_r64_wide"), "r64_mx8_k256_sk");
         (&sp, 129, 2048, 2048, Some("fast_mm_mx8"), "mx8");
         (&rx, 129, 512, 2048, Some("fast_mm_mx8"), "mx8_sk")
@@ -620,5 +688,52 @@ fn planar_multi_bits() {
         let ws = [0, 1, 2].map(|_| Tensor::f32(vec![ns, ks], draw(ns * ks, 0.5, &mut rng)));
         let x = Tensor::f32(vec![ms, ks], draw(ms * ks, 0.5, &mut rng));
         check_planar(&ctx, &g, (m, false, 0, None), &[&ws[0], &ws[1], &ws[2]], &x);
+    }
+    // Four-way parity across GDP, split-K, odd widths, and planar mx8.
+    let form = named("mxfp8").unwrap();
+    let gdp: &[u64] = &[2560, 7680, 3840, 1280];
+    let sk4: &[u64] = &[512, 384, 256, 512];
+    let odd: &[u64] = &[272, 528, 656, 1040];
+    let mx_ns: &[u64] = &[256, 512, 640, 1024];
+    let (mx_eq, mx_sk, mx3): (&[u64], &[u64], &[u64]) = (&[512; 4], &[768; 2], &[512; 3]);
+    let (r4, rm) = ("fast_mm_multi", "fast_mm_multi_mx8");
+    let rw = "fast_mm_multi_mx8_wide";
+    let mut run = |(m, k, ns, yb, bf, rule, want): (u64, u64, &[u64], bool, u8, &str, &str)| {
+        let g = multi_graph(&mr, k, ns, None, false);
+        let fw: Vec<_> = ns
+            .iter()
+            .map(|&n| floats_weight(form, vec![n as usize, k as usize], 0.5, &mut rng))
+            .collect();
+        let wr: Vec<_> = fw.iter().map(|(t, _)| t).collect();
+        let ins = [same(vec![m as usize, k as usize], 0.5, &mut rng)];
+        check_planar(&ctx, &g, (m, yb, bf, Some(rule)), &wr, &ins[0].1);
+        let mut dev = mx_dev(&ctx.1, yb).favoring(rule);
+        if bf > 0 {
+            dev = dev.with_compute(Compute::Bf16);
+        }
+        let pl = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let en = find_multi(&pl).unwrap().kernel.source().entry().to_owned();
+        let ok = en.ends_with(want) || (want == "_m4" && en.contains(want));
+        assert!(ok, "got {en}");
+        let (cos, _) = parity(&ctx.0, pl, &g, &fw, &ins, yb);
+        assert!(cos >= 0.995, "m={m} k={k} yb={yb} {rule}: cos={cos}");
+    };
+    for c in cases![
+        (5u64, 5632u64, gdp, false, 0u8, r4, "_m4"); (12, 5632, gdp, true, 1, r4, "_m4");
+        (7, 4096, sk4, true, 1, r4, "_m4"); (13, 4096, sk4, false, 0, r4, "_m4");
+        (24, 2560, odd, true, 1, r4, "_m4"); (40, 4096, sk4, false, 0, r4, "_m4")
+    ] {
+        run(c);
+    }
+    if ctx.1.mxfp8_tile().is_some() {
+        for c in cases![
+            (24, 5632, gdp, false, 1, rm, "_r32_mx8_m4"); (32, 5632, gdp, true, 1, rm, "_r32_mx8_m4");
+            (48, 5632, gdp, true, 1, rm, "_r64_mx8_m4"); (24, 2304, mx_ns, false, 1, rm, "_r32_mx8_k256_m4");
+            (48, 2304, mx_ns, true, 1, rm, "_r64_mx8_k256_m4"); (32, 2304, mx_eq, true, 1, rw, "_r32_mx8_k256_m4_sk");
+            (32, 4096, sk4, false, 1, rm, "_r32_mx8_m4_sk"); (40, 2560, mx_sk, true, 1, rm, "_r64_mx8_k256_m2_sk");
+            (32, 2560, mx3, false, 1, rm, "_r32_mx8_k256_m3_sk")
+        ] {
+            run(c);
+        }
     }
 }

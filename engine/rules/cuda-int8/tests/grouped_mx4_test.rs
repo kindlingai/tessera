@@ -96,12 +96,12 @@ fn dmix_bn256_parity() {
     // Default sm_121 enables resident down_proj (<=2048 rows) and BM=128 guq_bn96.
     assert!(mx4::has_entry(
         &lower(&g_wide, 0, &[(Rows, 64)], &dev).unwrap(),
-        "ds41_mx4_dmres_sq_f32"
+        "ds41_mx4_dmr256_sq_f32"
     ));
     let p320_r = lower(&g_wide, 0, &[(Rows, 320)], &dev).unwrap();
     assert!(
         mx4::has_entry(&p320_r, "ds41_mx4_guq_bn96")
-            && mx4::has_entry(&p320_r, "ds41_mx4_dmres_sq_f32")
+            && mx4::has_entry(&p320_r, "ds41_mx4_dmr256_sq_f32")
     );
     assert!(mx4::has_entry(
         &lower(&g_wide, 0, &[(Rows, 2560)], &dev).unwrap(),
@@ -622,7 +622,7 @@ fn dmix_res2_parity() {
     let mg = |r, ex, h, f| mx4::moe_down_graph(r, [ex, 6, h, f], 10.0);
     let g = mg(512, 16, 2048, 576);
     for (d, ent, want) in [
-        (&d2, "ds41_mx4_dmr256_sq", (97_024usize, 512usize)),
+        (&d2, "ds41_mx4_dmr256_sq", (99_328usize, 512usize)),
         (&d3, "ds41_mx4_dmr128_sq", (49_408, 256)),
     ] {
         let pl = lower(&g, 0, &[(Rows, 256)], d).unwrap();
@@ -645,8 +645,8 @@ fn dmix_res2_parity() {
     let df3 = mx4::with_knobs(sm121_dev(mx4, F32_FORM), &[k3]);
     chk(g.clone(), &dr, "ds41_mx4_dmr256_bf16");
     chk(g.clone(), &dr3, "ds41_mx4_dmr128_bf16");
-    chk(g.clone(), &df, "ds41_mx4_dmres_sq_f32");
-    chk(g, &df3, "ds41_mx4_dmres_sq_f32");
+    chk(g.clone(), &df, "ds41_mx4_dmr256_sq_f32");
+    chk(g, &df3, "ds41_mx4_dmr128_sq_f32");
     chk(mg(512, 16, 384, 576), &d2, "ds41_mx4_dmres_sq_bf16");
     chk(mg(512, 16, 384, 576), &d3, "ds41_mx4_dmr128_sq");
     let pk = lower(&mg(512, 16, 256, 640), 0, &[(Rows, 256)], &d2).unwrap();
@@ -874,17 +874,23 @@ fn flat_gather_parity() {
             ),
         ];
         let wants = run(&fg, &[wg_r, wu_r, wd_r, s0_r, s1_r], 0, &ins).unwrap();
-        let run_fp = |fp: u8| {
-            let base = mk_dev(
-                Device::default()
-                    .on(cplat.clone())
-                    .with_compute(Compute::Bf16),
-                p,
-                fp,
+        let run_fp = |fp: u8, extra: &[&str]| {
+            let base = mx4::with_knobs(
+                mk_dev(
+                    Device::default()
+                        .on(cplat.clone())
+                        .with_compute(Compute::Bf16),
+                    p,
+                    fp,
+                ),
+                extra,
             );
             let plans: Vec<Plan> = (0..ranks as u32)
                 .map(|rk| lower(&fg, 0, &[(Rows, rows as u64)], &base.clone().as_rank(rk)).unwrap())
                 .collect();
+            if !extra.is_empty() {
+                assert_eq!(cnt(&plans[0], "ds41_mx4_guq_tma"), 1);
+            }
             let mut lb = tessera_run::Loopback::open(&plans, &settings).unwrap();
             for (i, w) in [&wg, &wu, &wd, &s0, &s1].into_iter().enumerate() {
                 lb.load_weight(i as u32, w).unwrap();
@@ -892,7 +898,16 @@ fn flat_gather_parity() {
             lb.run(&ins.iter().map(Tensor::view).collect::<Vec<_>>())
                 .unwrap()
         };
-        let (got1, got2) = (run_fp(1), run_fp(2));
+        let (got1, got2) = (run_fp(1, &[]), run_fp(2, &[]));
+        if tag == "planar" {
+            let tma_ks = [
+                "cuda_grouped_mx4:gu_tma_rows=0",
+                "cuda_grouped_mx4:gu_tma_rpe=0",
+                "cuda_grouped_mx4:gu_bm64_rpe=0",
+            ];
+            let got_tma = run_fp(2, &tma_ks);
+            assert_eq!(got_tma[0].bytes(), got1[0].bytes(), "flat_gather tma");
+        }
         for (oi, ((w, g1), g2)) in wants.iter().zip(&got1).zip(&got2).enumerate() {
             assert_eq!(
                 g2.bytes(),
@@ -924,16 +939,18 @@ fn planar_guq_parity() {
     let lo = |d: &Device, r| lower(&g, 0, &[(Rows, r)], d).unwrap();
     let has_def = |p: &Plan, def: &str| p.steps.iter().any(|s| matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains(def)));
     let gu_cfg = |p: &Plan| {
-        let s = p.steps.iter().find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96p").unwrap();
-        let m64 = matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_GU_BM 64"));
+        let s = p.steps.iter().find(|s| matches!(s.kernel.source().entry(), "ds41_mx4_guq_bn96p" | "ds41_mx4_guq_tma")).unwrap();
+        let tma = s.kernel.source().entry() == "ds41_mx4_guq_tma";
+        let m64 = !tma && matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_GU_BM 64"));
         let n = s.kernel.needs();
-        (m64, n.group_threads, n.dynamic_shared)
+        (tma, m64, n.group_threads, n.dynamic_shared)
     };
-    let want = |m| if m { (true, 256, 43_520) } else { (false, 384, 99_328) };
+    let want = |tma, m| if tma { (true, false, 416, 93_184) } else if m { (false, true, 256, 43_520) } else { (false, false, 384, 99_328) };
     let (d_off, d_64) = (mx4::with_knobs(d120.clone(), &["cuda_grouped_mx4:gu_bm64_rpe=0"]), mx4::with_knobs(d120.clone(), &["cuda_grouped_mx4:bm=64"]));
+    let d_notma = mx4::with_knobs(d120.clone(), &["cuda_grouped_mx4:gu_tma=0"]);
     assert!(mx4::has_entry(&lo(&d120, 3072), "ds41_mx4_dmhq64p_sq") && !has_def(&lo(&d120, 3072), "DS41_MX4_DMHQ_SPLIT 1"));
     let p_6k = lo(&d120, 6144);
-    assert!(gu_cfg(&p_6k) == want(false) && mx4::has_entry(&p_6k, "ds41_mx4_dmhq64p_sq") && has_def(&p_6k, "DS41_MX4_DMHQ_SPLIT 1"));
+    assert!(gu_cfg(&p_6k) == want(true, false) && mx4::has_entry(&p_6k, "ds41_mx4_dmhq64p_sq") && has_def(&p_6k, "DS41_MX4_DMHQ_SPLIT 1"));
     let (p_8k, p_16k) = (lo(&d120, 8192), lo(&d120, 16_384));
     assert!(mx4::has_entry(&p_8k, "ds41_mx4_dmr256p_sq") && has_def(&p_8k, "#define DS41_MX4_DMIX_GN 5"));
     assert!(mx4::has_entry(&p_16k, "ds41_mx4_dmr256p_sq") && !has_def(&p_16k, "#define DS41_MX4_DMIX_GN 5"));
@@ -944,11 +961,13 @@ fn planar_guq_parity() {
     let no_dmr = |d: &Device, h: u64| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lo_h(d, h).map(|p| !mx4::has_entry(&p, "ds41_mx4_dmr256p_bf16") && !mx4::has_entry(&p, "ds41_mx4_dmhq64p_bf16")))).unwrap_or(Ok(true)).unwrap_or(true);
     for h in [384u64, 640] { assert!(mx4::has_entry(&lo_h(&d_wd, h).unwrap(), "ds41_mx4_dmhq64p_bf16") && no_dmr(&d_res2, h), "h={h}"); }
     assert!(mx4::has_entry(&lo_h(&d_res2, 512).unwrap(), "ds41_mx4_dmr256p_bf16"), "dmix_res=2 h=512 lowers to dmr256p");
-    for (d, r, m64) in [(&d120, 3072, true), (&d120, 4096, true), (&d120, 8192, false), (&d120, 16_384, false), (&d121, 3072, true), (&d121, 4096, false), (&d121, 8192, false), (&d_off, 3072, false), (&d_64, 16_384, true)] { assert_eq!(gu_cfg(&lo(d, r)), want(m64)); }
+    for (d, r, tma, m64) in [(&d120, 3072, false, true), (&d120, 4096, true, false), (&d120, 8192, true, false), (&d120, 16_384, true, false), (&d_notma, 8192, false, false), (&d121, 384, false, false), (&d121, 3072, false, false), (&d121, 4096, false, false), (&d121, 8192, true, false), (&d_off, 3072, true, false), (&d_64, 16_384, false, true)] { assert_eq!(gu_cfg(&lo(d, r)), want(tma, m64)); }
     let has_ovr = |p: &Plan, k: &str| p.steps.iter().any(|s| matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].lines().any(|l| l.starts_with(k) && !l.ends_with("0u"))));
     let (p_2k, p_121_8k) = (lo(&d121, 2048), lo(&d121, 8192));
     assert!(mx4::has_entry(&p_2k, "ds41_mx4_dmr256p_sq") && has_def(&p_2k, "DS41_MX4_DMR_BM 64") && has_def(&p_2k, "#define DS41_MX4_DMIX_GN 1") && !has_ovr(&p_2k, "#define DS41_MX4_DMIX_EVICT"));
-    assert!(mx4::has_entry(&p_121_8k, "ds41_mx4_dmr256p_sq") && !has_ovr(&p_121_8k, "#define DS41_MX4_DMIX_GN") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_EVICT 1"));
+    assert!(mx4::has_entry(&p_121_8k, "ds41_mx4_dmr256p_sq") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_GN 2") && has_def(&p_121_8k, "#define DS41_MX4_DMIX_EVICT 1"));
+    let p_121_8k_off = lo(&mx4::with_knobs(d121.clone(), &["cuda_grouped_mx4:dmix_l2_mib=0"]), 8192);
+    assert!(mx4::has_entry(&p_121_8k_off, "ds41_mx4_dmr256p_sq") && !has_ovr(&p_121_8k_off, "#define DS41_MX4_DMIX_GN") && has_def(&p_121_8k_off, "#define DS41_MX4_DMIX_EVICT 1"));
     let d_wd121 = cuda::mx_dev("sm_121", mx4, Compute::Bf16).pinned(mx4::io_pins(mx4, true).pin("wd", mx4p));
     let (d_wd121_off, d_np121) = (mx4::with_knobs(d_wd121.clone(), &["cuda_grouped_mx4:routed_ffn=0"]), sm121_dev(mx4, BF16_FORM));
     for (h, r) in [(384u64, 128u64), (384, 192), (640, 128), (640, 192), (1408, 128), (1408, 192)] {
@@ -958,12 +977,16 @@ fn planar_guq_parity() {
     for r in [1024u64, 2048, 4096, 8192] { let p = lo(&d_np121, r); assert!(!has_ovr(&p, "#define DS41_MX4_DMIX_GN") && has_def(&p, "#define DS41_MX4_DMIX_EVICT 2") == (r <= 1024) && has_def(&p, "#define DS41_MX4_DMIX_EVICT 1") == (r > 1024)); }
     mx4::with_cuda(|cp, run_p| {
         let (mut rng, pins) = (Noise(0x9664_1280), mx4::io_pins(mx4p, true));
-        for (r, h, lim, hot, ab, rpe, m64) in [(40u64, 512u64, 10.0f32, true, false, 4096u32, true), (193, 1024, 0.0, false, true, 4096, true), (251, 512, 10.0, true, true, 0, false), (193, 1024, 0.0, false, false, 0, false)] {
+        for (r, h, lim, hot, ab, rpe, m64) in [
+            (12u64, 512u64, 10.0f32, false, false, 4096u32, true), (40, 512, 10.0, true, false, 4096, true), (52, 512, 10.0, false, false, 4096, true), (193, 1024, 0.0, false, true, 4096, true),
+            (12, 512, 10.0, false, false, 0, false), (32, 512, 0.0, false, false, 0, false), (52, 512, 10.0, false, false, 0, false), (76, 512, 10.0, false, false, 0, false),
+            (96, 512, 0.0, false, false, 0, false), (120, 512, 10.0, false, true, 0, false), (140, 512, 10.0, false, false, 0, false), (251, 512, 10.0, true, true, 0, false), (193, 1024, 0.0, false, false, 0, false),
+        ] {
             let b = mx4::moe_down_graph(r, [8, 6, h, 576], lim);
             let gx = if ab { mx4::with_bias_out(b, h) } else { b };
             let kr = format!("cuda_grouped_mx4:gu_bm64_rpe={rpe}");
             let plan = lower(&gx, 0, &[(Rows, r)], &mx4::mx4_dev(&cp, pins.clone(), &[&kr])).unwrap();
-            assert_eq!(gu_cfg(&plan), want(m64));
+            assert_eq!(gu_cfg(&plan), want(false, m64));
             assert_eq!(mx4::has_entry(&plan, "ds41_mx4_dmhq64p_sq"), r * 6 <= 8 * 96);
             mx4::check_moe_parity(&gx, run_p(plan), mx4, &mut rng, moe_cfg([r as usize, 8, 6, h as usize, 576], true, ab, hot), &format!("pgu r={r} m64={m64}"));
         }

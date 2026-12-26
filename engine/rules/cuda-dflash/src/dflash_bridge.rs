@@ -7,8 +7,6 @@ use tessera_lower::{Draft, GUESS, Kernel, Needs, T, Tree};
 
 const TC_SMEM: usize = 24_576;
 
-pub(crate) use tessera_composites::dflash_bridge::match_join1;
-
 tessera_lower::knob_table! {
     kernel "dflash_bridge_tc" as TcTune;
     dot_tc = 1, knob 0..=1;
@@ -52,7 +50,7 @@ tessera_lower::kernel_module! {
     work = self.core.work_elems(),
     guess = GUESS * if self.core.tc { 0.05 } else { 0.1 },
     order = Order::PerConfig,
-    accepts = self.core.accepts(input, form, false),
+    accepts = self.core.accepts(input, form, true),
     emits = self.core.emits(form),
     needs = db_needs(self),
     source = self.port.source(self.tune, self.source_entry()),
@@ -69,7 +67,7 @@ struct DFlashBridge {
 impl DFlashBridge {
     fn source_entry(&self) -> &'static str {
         if self.core.tc {
-            tc_entry(self.core.kind)
+            tc_entry(self.core.kind, self.core.flags)
         } else {
             ENTRIES[self.core.kind as usize]
         }
@@ -94,7 +92,7 @@ fn check_dflash_bridge(
     at: T,
     port: &'static base::Port,
 ) -> Option<Result<Vec<Draft>, String>> {
-    let m = match_bridge(tree, at, false)?;
+    let m = match_bridge(tree, at, true)?;
     let target = plan_target(tree, m.rows_hint);
     let tc_t = TcTune::at(&tree.knobs, target);
     let tc_lim = TcLimits {

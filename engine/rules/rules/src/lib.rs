@@ -35,6 +35,7 @@ use tessera_metal_delta as _;
 use tessera_metal_kernels as _;
 use tessera_metal_linear as _;
 use tessera_metal_trellis as _;
+use tessera_rocm_dflash as _;
 use tessera_rocm_kernels as _;
 use tessera_rocm_linear as _;
 use tessera_tree_attn as _;

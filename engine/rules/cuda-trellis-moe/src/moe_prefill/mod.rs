@@ -5,7 +5,7 @@ mod wg2;
 
 use self::wg2::{
     COMMON_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS, S8_CUH,
-    WG2_CUH, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
+    S8_TOK_CUH, WG2_CUH, pf_dyn_needs, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
 pub(crate) use self::wg2::{pf_pick_for, push_pf_prune};
 use super::{
@@ -49,6 +49,7 @@ tessera_device::device_module!(
             ),
             ("moe_prefill_common.cuh", COMMON_CUH),
             ("moe_prefill_s8.cuh", S8_CUH),
+            ("moe_prefill_s8_tok.cuh", S8_TOK_CUH),
             ("moe_prefill_wg2.cuh", WG2_CUH),
         ]
     )
@@ -70,6 +71,7 @@ tessera_lower::knob_table! {
     min_rows_per_expert_f16, knob 0..=1024, dynamic;
     down_swizzle = 0, knob 0..=16;
     swizzle_wide_mb = 20, knob 0..=64;
+    mixed_f16 = 1, knob 0..=1;
     mx8_f16 = 0, knob 0..=1;
     int8_f16 = 0, knob 0..=1;
     int8_min_rpe = 64, knob 0..=1024;
@@ -97,6 +99,7 @@ tessera_lower::knob_table! {
     batch_bm16_max_rpe = 8, knob 0..=32;
     batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
+    w_tma = 0, knob 0..=1;
     down_pipe_w = 0, knob 0..=1;
     down_btab_l1 = 0, knob 0..=1;
     down_acc = 0, knob 0..=2;
@@ -112,6 +115,7 @@ tessera_lower::knob_table! {
     bm32_max_rpe = 6, chip "sm_120";
     fuse_f16_max_rpe = 24, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
+    int8_min_rpe = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
     swizzle_wide_mb = 10, chip "sm_121";
     fused_cast = 1, chip "sm_121";
@@ -124,6 +128,7 @@ tessera_lower::knob_table! {
     fuse_wide_max_rpe = 24, chip "sm_121";
     down_pipe_w = 1, chip "sm_121";
     down_btab_l1 = 1, chip "sm_121";
+    w_tma = 1, chip "sm_121";
     fuse_q7x = 0, chip "sm_121";
     q7x_smem_max_bm = 32, chip "sm_121";
     q7x_fc1_blocks = 3, chip "sm_121";
@@ -261,6 +266,66 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
     })
 }
 
+/// Rotates unrouted prefill tokens once into L2-resident INT8 B-fragment blocks.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "picked_trellis_pf_prept_s8",
+    order = Order::PerConfig,
+    source = pf_source(1, Pick::new("pf_prept_s8", 0, 0, None), &[], self.b, 3, None),
+    launches = prept_launches,
+    load = prept_load,
+    load_key = tessera_lower::load_key((self.b.key(), self.tokens, self.hidden)),
+    needs = pre_needs(0),
+    accepts = prept_accepts,
+    emits = f32_only,
+    sizes = [self.tokens, self.hidden],
+    work = self.tokens * self.hidden,
+    shared,
+    unproven,
+)]
+struct PfPrepTok {
+    b: PfBase,
+    tokens: usize,
+    hidden: usize,
+}
+fn prept_accepts(p: &PfPrepTok, input: usize, form: &dyn Stored) -> bool {
+    match input {
+        0 => x_accepts(p.b.has(PF_X_BF16), form),
+        1 if p.b.has(PF_HAS_SIGNS_IN) => x_accepts(p.b.has(PF_SIGNS_IN_BF16), form),
+        _ => false,
+    }
+}
+fn prept_launches(p: &PfPrepTok, step: &Step) -> Vec<Launch> {
+    let args = vec![
+        step.read(0),
+        step.read(usize::from(p.b.has(PF_HAS_SIGNS_IN))),
+        step.out(),
+        Arg::count(p.tokens),
+        Arg::count(p.hidden),
+        Arg::value(&p.b.flags),
+    ];
+    crate::one_launch(
+        args,
+        Shape::grid((p.hidden / BLOCK, p.tokens.div_ceil(8)), THREADS),
+    )
+}
+fn prept_load(p: &PfPrepTok, _: usize) -> Option<Load> {
+    let mut reads = vec![(elem(p.b.has(PF_X_BF16)) * p.tokens * p.hidden) as f64];
+    if p.b.has(PF_HAS_SIGNS_IN) {
+        reads.push((elem(p.b.has(PF_SIGNS_IN_BF16)) * p.hidden) as f64);
+    }
+    Some(Load {
+        reads,
+        written: (p.tokens * (p.hidden / BLOCK) * 33 * 4) as f64,
+        threads: (p.hidden / BLOCK) * p.tokens.div_ceil(8) * THREADS,
+        group: THREADS,
+        trips: 1.0,
+        flight: 512.0,
+        group_bytes: 0.0,
+        ..Load::default()
+    })
+}
+
 fn pf_source(
     kind: usize,
     p: Pick,
@@ -284,13 +349,19 @@ fn pf_source(
         1,
     );
     add(b.bm != PF_BM_DEFAULT, "PF_BM", b.bm);
-    add(b.wg2() && kind >= 2, "PF_THREADS", PF_WG2_THREADS);
-    add(extra != 0 && kind == 2, "PF_FUSE_PREP", 1);
-    add(extra >= 2 && kind == 2, "PF_FC1_DUAL", 1);
-    add(extra != 0 && kind != 2, "PF_DOWN_SWIZZLE", extra as usize);
+    add(
+        b.wg2() && (kind == 2 || (kind > 2 && (!b.int8 || kind == 4))),
+        "PF_THREADS",
+        PF_WG2_THREADS,
+    );
+    add(extra == 3 && (kind == 1 || kind == 2), "PF_TOK_PREP", 1);
+    add(extra != 0 && extra != 3 && kind == 2, "PF_FUSE_PREP", 1);
+    add(extra == 2 && kind == 2, "PF_FC1_DUAL", 1);
+    add(extra != 0 && kind > 2, "PF_DOWN_SWIZZLE", extra as usize);
     let (o, m) = (b.down_opts, b.mx8);
     add(o & 1 != 0 && m && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
     add(o & 2 != 0 && m && kind >= 3, "PF_BTAB_CA", 1);
+    add(o & 16 != 0 && b.int8 && kind >= 2, "PF_W_TMA", 1);
     if kind > 1 && p.k2_gen {
         let (k2, book) = codes[0];
         let same_b = codes.iter().all(|&(_, b)| b == book);
@@ -321,8 +392,9 @@ fn pf_source(
     moe_prefill_source_with(p.entry, defs)
 }
 fn fc1_entry(k: &PfFc1) -> Pick {
+    let slot = if k.tok_prep { 5 } else { k.fuse_prep as usize };
     pf_pick_for(
-        k.fuse_prep as usize,
+        slot,
         &k.codes,
         k.b.mx8,
         k.b.int8,
@@ -334,12 +406,17 @@ fn fc1_key(k: &PfFc1) -> u64 {
     tessera_lower::load_key((
         k.b.key(),
         [k.hidden, k.ffn, k.ep_total, k.repeat],
-        (k.fp8_cost, k.fuse_prep, k.prep_flags),
+        (k.fp8_cost, k.fuse_prep, k.tok_prep, k.prep_flags),
         (k.forms.0.name(), k.forms.1.name()),
     ))
 }
 fn fc1_needs(k: &PfFc1) -> Needs {
-    let bytes = fc1_entry(k).smem;
+    let tma_pad = if k.b.wg2() && k.b.int8 && k.tok_prep && (k.b.down_opts & 16) != 0 {
+        32
+    } else {
+        0
+    };
+    let bytes = fc1_entry(k).smem + tma_pad;
     if k.b.wg2() {
         pf_wg2_needs(PF_WG2_FC1_STATIC, bytes)
     } else {
@@ -355,7 +432,7 @@ fn fc1_needs(k: &PfFc1) -> Needs {
 #[launch(
     name = "picked_trellis_pf_fc1",
     order = Order::PerConfig,
-    source = pf_source(2, fc1_entry(self), &self.codes, self.b, self.fuse_prep as u32, None),
+    source = pf_source(2, fc1_entry(self), &self.codes, self.b, if self.tok_prep { 3 } else { self.fuse_prep as u32 }, None),
     launches = fc1_launches,
     load = fc1_load,
     load_key = fc1_key(self),
@@ -373,6 +450,7 @@ struct PfFc1 {
     caps: (f32, f32),
     fp8_cost: bool,
     fuse_prep: u8,
+    tok_prep: bool,
     prep_flags: u32,
     hidden: usize,
     ffn: usize,
@@ -392,8 +470,8 @@ fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
         4 => f == k.forms.1.name(),
         5 => scale_accepts(k.b.flags, PF_USV_SHIFT, form),
         6 => scale_accepts(k.b.flags, PF_DSU_SHIFT, form),
-        7 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_GSU_SHIFT, form),
-        8 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_USU_SHIFT, form),
+        7 if k.fuse_prep != 0 || k.tok_prep => scale_accepts(k.prep_flags, PF_GSU_SHIFT, form),
+        8 if k.fuse_prep != 0 || k.tok_prep => scale_accepts(k.prep_flags, PF_USU_SHIFT, form),
         9 if k.fuse_prep != 0 && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 => {
             x_accepts((k.prep_flags & PF_SIGNS_IN_BF16) != 0, form)
         }
@@ -428,6 +506,12 @@ fn fc1_launches(k: &PfFc1, step: &Step) -> Vec<Launch> {
             Arg::count(k.repeat),
             Arg::value(&k.prep_flags),
         ]);
+    } else if k.tok_prep {
+        args.extend([
+            Arg::at(step.reads[7], k.su_firsts[0] * k.hidden),
+            Arg::at(step.reads[8], k.su_firsts[1] * k.hidden),
+            Arg::count(k.repeat),
+        ]);
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let down = max_tiles(k.b.rows, k.b.count, k.b.bm);
@@ -438,6 +522,8 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     let (bpe, fused) = (if k.b.mx8 { 1 } else { 2 }, k.fuse_prep != 0);
     let x_read = if fused {
         elem((k.prep_flags & PF_X_BF16) != 0) * (k.b.rows / k.repeat) * k.hidden
+    } else if k.tok_prep {
+        (k.b.rows / k.repeat) * (k.hidden / BLOCK) * 33 * 4
     } else {
         2 * bpe * packed_rows * k.hidden
     };
@@ -450,12 +536,12 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         scale_elem_bytes(k.b.flags, PF_USV_SHIFT) * (tiles * k.ffn) as f64,
         scale_elem_bytes(k.b.flags, PF_DSU_SHIFT) * (tiles * k.ffn) as f64,
     ];
-    if fused {
+    if fused || k.tok_prep {
         reads.extend([
             scale_elem_bytes(k.prep_flags, PF_GSU_SHIFT) * (k.b.count * k.hidden) as f64,
             scale_elem_bytes(k.prep_flags, PF_USU_SHIFT) * (k.b.count * k.hidden) as f64,
         ]);
-        if (k.prep_flags & PF_HAS_SIGNS_IN) != 0 {
+        if fused && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 {
             reads.push((elem((k.prep_flags & PF_SIGNS_IN_BF16) != 0) * k.hidden) as f64);
         }
     }
@@ -503,10 +589,25 @@ fn down_key(k: &PfDown) -> u64 {
         ),
     ))
 }
+fn down_is_wg2(k: &PfDown) -> bool {
+    k.b.wg2() && (k.dual_ob || !k.b.int8)
+}
+fn down_threads(k: &PfDown) -> usize {
+    if down_is_wg2(k) {
+        PF_WG2_THREADS
+    } else {
+        THREADS
+    }
+}
 fn down_needs(k: &PfDown) -> Needs {
-    let bytes = down_entry(k).smem;
+    let tma_pad = if k.b.int8 && (k.b.down_opts & 16) != 0 {
+        if down_is_wg2(k) { 32 } else { 16 }
+    } else {
+        0
+    };
+    let bytes = down_entry(k).smem + tma_pad;
     if k.b.wg2() {
-        pf_wg2_needs(PF_WG2_DOWN_STATIC, bytes)
+        pf_dyn_needs(down_threads(k), PF_WG2_DOWN_STATIC, bytes)
     } else {
         pf_needs(k.b.mx8, bytes)
     }
@@ -591,7 +692,7 @@ fn down_launches(k: &PfDown, step: &Step) -> Vec<Launch> {
         args_with(k.b.flags | PF_ZERO_PHASE),
         args_with(k.b.flags),
     );
-    if k.b.wg2() {
+    if down_is_wg2(k) {
         if let Shape::Grid {
             across, threads, ..
         } = &mut launches[0].shape
@@ -634,7 +735,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
     } else {
         bpe(PF_OUT_BF16) * (k.b.rows / k.k_top) * k.out_dim
     };
-    let th = k.b.threads();
+    let th = down_threads(k);
     pf_load(
         reads,
         out_bytes as f64,

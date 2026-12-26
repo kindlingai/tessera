@@ -9,17 +9,27 @@ use tessera_lower::{
 };
 
 pub(crate) const KERNEL: &str = include_str!("grouped_mx4.cu");
-const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
-const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
-const WIDE_CUH: &str = include_str!("grouped_mx4_wide.cuh");
-const PLANAR_CUH: &str = include_str!("grouped_mx4_planar.cuh");
-const T3_RES_CUH: &str = include_str!("grouped_mx4_t3_res.cuh");
 const MX4_LOCAL: &[(&str, &str)] = &[
-    ("grouped_mx4_res.cuh", RES_CUH),
-    ("grouped_mx4_dm256.cuh", DM256_CUH),
-    ("grouped_mx4_planar.cuh", PLANAR_CUH),
-    ("grouped_mx4_wide.cuh", WIDE_CUH),
-    ("grouped_mx4_t3_res.cuh", T3_RES_CUH),
+    ("grouped_mx4_res.cuh", include_str!("grouped_mx4_res.cuh")),
+    ("grouped_mx4_slab.cuh", include_str!("grouped_mx4_slab.cuh")),
+    (
+        "grouped_mx4_dm256.cuh",
+        include_str!("grouped_mx4_dm256.cuh"),
+    ),
+    (
+        "grouped_mx4_planar.cuh",
+        include_str!("grouped_mx4_planar.cuh"),
+    ),
+    ("grouped_mx4_tma.cuh", include_str!("grouped_mx4_tma.cuh")),
+    (
+        "grouped_mx4_bn128.cuh",
+        include_str!("grouped_mx4_bn128.cuh"),
+    ),
+    ("grouped_mx4_wide.cuh", include_str!("grouped_mx4_wide.cuh")),
+    (
+        "grouped_mx4_t3_res.cuh",
+        include_str!("grouped_mx4_t3_res.cuh"),
+    ),
 ];
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const SORT_BLOCKS: usize = 64;
@@ -29,16 +39,16 @@ pub(crate) const SMEM_GU96: usize = 77_568;
 pub(crate) const SMEM_GU96_S3: usize = 97_536;
 pub(crate) const SMEM_GU96_P: usize = 99_328;
 pub(crate) const SMEM_GU96_P64: usize = 43_520;
+pub(crate) const SMEM_GU128_64: usize = 82_432;
 pub(crate) const THREADS: usize = 256;
 pub(crate) const THREADS_RES256: usize = 512;
 pub(crate) const BN_WIDE: usize = 256;
-pub(crate) const SMEM_RES256: usize = 97_024;
+pub(crate) const SMEM_RES256: usize = 99_328;
 pub(crate) const SMEM_RES128: usize = 49_408;
 pub(crate) const SMEM_HQ64: usize = 48_128;
 pub(crate) const DMR_MAX_M: usize = 1024;
 pub(crate) const RES_MAX_K: usize = 576;
 pub(crate) const BN_WIDE384: usize = 384;
-pub(crate) const DMIX_GN_AUTO: u32 = 5;
 pub(crate) fn planar_dmix_ok(
     s: &PickSite,
     out: &dyn Stored,
@@ -48,10 +58,8 @@ pub(crate) fn planar_dmix_ok(
 ) -> bool {
     let (res, stripe) = planar_dmix_cfg(s, req, hq, hq_max_rpe);
     let align = if res == 2 { stripe } else { TILE };
-    out.name() == "bf16"
-        && s.n().is_multiple_of(align)
-        && s.k().is_multiple_of(64)
-        && s.k() <= RES_MAX_K
+    let out_ok = out.name() == "bf16" || (matches!(res, 2 | 3) && out.name() == "f32");
+    out_ok && s.n().is_multiple_of(align) && s.k().is_multiple_of(64) && s.k() <= RES_MAX_K
 }
 pub(crate) fn planar_dmix_cfg(
     s: &PickSite,
@@ -72,60 +80,15 @@ pub(crate) fn planar_dmix_cfg(
     }
     (2, BN_WIDE)
 }
-pub(crate) fn dmix_gn_eff(
-    req: Option<usize>,
-    site: &PickSite,
-    sm121: bool,
-    res: u8,
-    x_rows: u64,
-    max_rpe: usize,
-) -> u32 {
-    if let Some(v) = req {
-        return v as u32;
-    }
-    if site.planar && sm121 && matches!(res, 2 | 3) && x_rows <= 4096 {
-        1
-    } else if site.planar
-        && res == 2
-        && max_rpe != 0
-        && site.rows <= site.count().saturating_mul(max_rpe)
-    {
-        DMIX_GN_AUTO
-    } else {
-        0
-    }
-}
-pub(crate) fn dmix_evict_eff(
-    req: Option<usize>,
-    planar: bool,
-    sm121: bool,
-    res: u8,
-    x_rows: u64,
-) -> u32 {
-    if let Some(v) = req {
-        return v as u32;
-    }
-    if !sm121 {
-        0
-    } else if planar && matches!(res, 2 | 3) {
-        u32::from(x_rows >= 6144)
-    } else if x_rows <= 1024 {
-        2
-    } else {
-        1
-    }
-}
-pub(crate) fn use_dmix_res_raw(req: usize, out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {
+pub(crate) fn use_dmix_res_raw(req: usize, _out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {
     if req == 0 || k > RES_MAX_K || !n.is_multiple_of(TILE) {
         return 0;
     }
-    let bf = out.name() == "bf16" && k.is_multiple_of(64) && tm.is_multiple_of(64);
-    if req == 3 && bf {
-        3
-    } else if req >= 2 && bf && n.is_multiple_of(BN_WIDE) {
-        2
-    } else {
-        1
+    let ok = k.is_multiple_of(64) && tm.is_multiple_of(64);
+    match req {
+        3 if ok => 3,
+        2.. if ok && n.is_multiple_of(BN_WIDE) => 2,
+        _ => 1,
     }
 }
 pub(crate) fn use_dmix_bn256_raw(on: usize, n: usize, tile_m: usize) -> bool {
@@ -155,18 +118,13 @@ pub(crate) const fn mx4_smem(
     sq_f32: bool,
     dmix_res: bool,
 ) -> usize {
-    if dmix_res {
-        SMEM_RES
-    } else if gu_q && tile_m == BM_LARGE {
-        SMEM_GU256
-    } else if gu_q && relu2 && tile_m == BM_SMALL {
-        SMEM_R2Q_BM64
-    } else if dmix_bn256 && sq_f32 && tile_m == BM_SMALL {
-        SMEM_DM256_SQM64
-    } else if dmix_bn256 {
-        SMEM_BN256
-    } else {
-        2 * tile_m * 16 * 4 + 2 * TILE * 20 * 4 + 3 * tile_m * 4 + 64
+    match (dmix_res, gu_q, relu2, dmix_bn256, sq_f32, tile_m) {
+        (true, ..) => SMEM_RES,
+        (_, true, _, _, _, BM_LARGE) => SMEM_GU256,
+        (_, true, true, _, _, BM_SMALL) => SMEM_R2Q_BM64,
+        (_, _, _, true, true, BM_SMALL) => SMEM_DM256_SQM64,
+        (_, _, _, true, ..) => SMEM_BN256,
+        _ => 2 * tile_m * 16 * 4 + 2 * TILE * 20 * 4 + 3 * tile_m * 4 + 64,
     }
 }
 
@@ -199,22 +157,28 @@ pub(crate) fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static 
     GEMM_ENTRIES[idx]
 }
 
+#[rustfmt::skip]
+const DMR_ENTRIES: [&str; 16] = [
+    "ds41_mx4_dmr256_bf16", "ds41_mx4_dmr256_f32", "ds41_mx4_dmr256p_bf16", "ds41_mx4_dmr256p_f32",
+    "ds41_mx4_dmr256_sq", "ds41_mx4_dmr256_sq_f32", "ds41_mx4_dmr256p_sq", "ds41_mx4_dmr256p_sq_f32",
+    "ds41_mx4_dmr128_bf16", "ds41_mx4_dmr128_f32", "ds41_mx4_dmr128p_bf16", "ds41_mx4_dmr128p_f32",
+    "ds41_mx4_dmr128_sq", "ds41_mx4_dmr128_sq_f32", "ds41_mx4_dmr128p_sq", "ds41_mx4_dmr128p_sq_f32",
+];
+
 pub(crate) fn dmres_entry(mode: u8, sorted: bool, planar: bool, out_f32: bool) -> &'static str {
-    match (mode, sorted, planar, out_f32) {
-        (4, false, true, _) => "ds41_mx4_dmhq64p_bf16",
-        (4, true, true, _) => "ds41_mx4_dmhq64p_sq",
-        (3, false, true, _) => "ds41_mx4_dmr128p_bf16",
-        (3, true, true, _) => "ds41_mx4_dmr128p_sq",
-        (3, false, false, _) => "ds41_mx4_dmr128_bf16",
-        (3, true, false, _) => "ds41_mx4_dmr128_sq",
-        (2, false, true, _) => "ds41_mx4_dmr256p_bf16",
-        (2, true, true, _) => "ds41_mx4_dmr256p_sq",
-        (2, false, false, _) => "ds41_mx4_dmr256_bf16",
-        (2, true, false, _) => "ds41_mx4_dmr256_sq",
-        (_, false, _, false) => "ds41_mx4_dmres_bf16",
-        (_, false, _, true) => "ds41_mx4_dmres_f32",
-        (_, true, _, false) => "ds41_mx4_dmres_sq_bf16",
-        (_, true, _, true) => "ds41_mx4_dmres_sq_f32",
+    let f = usize::from(out_f32);
+    let s = usize::from(sorted);
+    match mode {
+        4 => ["ds41_mx4_dmhq64p_bf16", "ds41_mx4_dmhq64p_sq"][s],
+        2 | 3 => {
+            DMR_ENTRIES[(usize::from(mode == 3) << 3) | (s << 2) | (usize::from(planar) << 1) | f]
+        }
+        _ => [
+            "ds41_mx4_dmres_bf16",
+            "ds41_mx4_dmres_f32",
+            "ds41_mx4_dmres_sq_bf16",
+            "ds41_mx4_dmres_sq_f32",
+        ][(s << 1) | f],
     }
 }
 
@@ -241,12 +205,14 @@ pub(crate) fn use_dmw(
     {
         return 0;
     }
-    if tm == BM_SMALL && site.n().is_multiple_of(BN_WIDE384) {
-        2
-    } else if matches!(tm, 64 | 128) && site.n().is_multiple_of(256) {
-        1
-    } else {
-        0
+    match (
+        tm,
+        site.n().is_multiple_of(BN_WIDE384),
+        site.n().is_multiple_of(256),
+    ) {
+        (BM_SMALL, true, _) => 2,
+        (64 | 128, _, true) => 1,
+        _ => 0,
     }
 }
 
@@ -256,6 +222,9 @@ pub(crate) fn gu_entry(tm: usize, wide: bool, relu2: bool, planar: bool, bn96: u
         _ if wide => "ds41_mx4_r2w256_m128",
         BM_SMALL if relu2 => "ds41_mx4_r2q_bm64",
         _ if relu2 => "ds41_mx4_r2q",
+        _ if bn96 == 4 => "ds41_mx4_guq_tma",
+        _ if bn96 == 3 && planar => "ds41_mx4_guq_bn128p",
+        _ if bn96 == 3 => "ds41_mx4_guq_bn128",
         _ if planar => "ds41_mx4_guq_bn96p",
         _ if bn96 >= 2 => "ds41_mx4_guq_bn96s3",
         _ if bn96 != 0 => "ds41_mx4_guq_bn96",
@@ -284,16 +253,11 @@ pub(crate) fn dmw_entry(mode: u8, sorted: bool, out_f32: bool, tm: usize) -> &'s
 }
 
 pub(crate) const fn wide_smem(r2w: bool, dmw: u8, tm: usize) -> usize {
-    if dmw == 2 {
-        SMEM_WIDE_M64_N384
-    } else if r2w || dmw == 1 {
-        if tm == BM_SMALL {
-            SMEM_WIDE_M64_N256
-        } else {
-            SMEM_WIDE_M128_N256
-        }
-    } else {
-        0
+    match (dmw, r2w, tm) {
+        (2, _, _) => SMEM_WIDE_M64_N384,
+        (1, _, BM_SMALL) | (_, true, BM_SMALL) => SMEM_WIDE_M64_N256,
+        (1, _, _) | (_, true, _) => SMEM_WIDE_M128_N256,
+        _ => 0,
     }
 }
 
@@ -371,7 +335,7 @@ impl SortPass {
     emits = u32_only,
     needs = sort_needs(self.pass.smem(), self.pass.threads()),
     order = Order::PerConfig,
-    source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), []),
+    source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), [("DS41_MX4_NO_BN128", 1), ("DS41_MX4_NO_DMR_F32", 1), ("DS41_MX4_NO_TMA", 1)]),
     launches = sort_launches,
     load = sort_load,
     load_key = load_key((self.count, self.sort_blocks, self.pass)),
@@ -428,7 +392,7 @@ fn sort_load(k: &SortStep, _: usize) -> Option<Load> {
             } else {
                 0
             };
-            let words = k.sort_blocks * k.count + k.count + 2 + 2 * max_tiles + extra;
+            let words = k.sort_blocks * k.count + k.count + 3 + 2 * max_tiles + extra;
             (
                 1,
                 k.sort_blocks as f64,
@@ -479,13 +443,13 @@ fn sort_launches(k: &SortStep, step: &Step) -> Vec<Launch> {
                 step.read(0),
                 step.out(),
                 Arg::at(step.write, off),
-                Arg::at(step.write, off + k.count + 1),
+                Arg::at(step.write, off + k.count + 2),
                 Arg::at(
                     step.write,
                     if max_tiles_cap > 0 {
-                        off + k.count + 2 + 2 * max_tiles
+                        off + k.count + 3 + 2 * max_tiles
                     } else {
-                        off + k.count + 1
+                        off + k.count + 2
                     },
                 ),
                 Arg::count(k.count),
@@ -543,7 +507,15 @@ fn quant_source(k: &QuantX) -> Source {
     } else {
         "ds41_mx4_quant_bf16"
     };
-    tessera_device::cuda_source_with(mx4_source(), entry, [])
+    tessera_device::cuda_source_with(
+        mx4_source(),
+        entry,
+        [
+            ("DS41_MX4_NO_BN128", 1),
+            ("DS41_MX4_NO_DMR_F32", 1),
+            ("DS41_MX4_NO_TMA", 1),
+        ],
+    )
 }
 
 fn quant_launches(k: &QuantX, step: &Step) -> Vec<Launch> {
@@ -650,7 +622,7 @@ pub(crate) fn prep_drafts_raw(
     };
     let extra = if need_cap { 1 + 2 * max_tiles_cap } else { 0 };
     let q_words = in_rows * (k / 4) + (in_rows * (k / BK)).div_ceil(4);
-    let prefix_len = sort_blocks * count + count + 2 + 2 * max_tiles + extra;
+    let prefix_len = sort_blocks * count + count + 3 + 2 * max_tiles + extra;
     let sort = |pass| SortStep {
         count,
         sort_blocks,

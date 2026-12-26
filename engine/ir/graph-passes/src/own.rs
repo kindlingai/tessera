@@ -9,6 +9,7 @@ use tessera_graph::{
 mod pairs;
 mod route;
 mod sketch;
+pub use route::{OwnOpts, has_owned_router};
 pub use sketch::set_own_sketch;
 
 fn gather_op() -> Op {
@@ -30,19 +31,21 @@ fn visible(g: &Graph, id: NodeId, use_at: u32) -> bool {
         .any(|r| r.start <= id && id < r.end && use_at >= r.end.0 && !r.outputs.contains(&id))
 }
 
-/// Whether gathered rows require exact f32 or u32 wire precision.
-fn exact_wire(g: &Graph, mut id: NodeId) -> bool {
+/// Wire dtype required when gathering rows of `id`.
+fn gather_wire(g: &Graph, mut id: NodeId, fallback: Option<DType>) -> Option<DType> {
     let ty = &g.node(id).ty;
     if ty.dtype == DType::U32 || ty.shape.0.last() == Some(&DimExpr::Dim(DimName::TopK)) {
-        return true;
+        return Some(DType::F32);
     }
     loop {
         let node = g.node(id);
+        if let Some(w @ (DType::F32 | DType::Bf16)) = node.numerics.and_then(|n| n.wire) {
+            return Some(w);
+        }
         match &node.op {
-            _ if node.numerics.is_some_and(|n| n.wire == Some(DType::F32)) => return true,
-            Op::Select(Select::Take) => return true,
+            Op::Select(Select::Take) => return Some(DType::F32),
             Op::Row(_) | Op::View(_) if !node.args.is_empty() => id = node.args[0],
-            _ => return false,
+            _ => return fallback,
         }
     }
 }
@@ -95,11 +98,7 @@ fn gathered(
     use_at: u32,
     wire: Option<DType>,
 ) -> (NodeId, bool) {
-    let wire = if exact_wire(g, from) {
-        Some(DType::F32)
-    } else {
-        wire
-    };
+    let wire = gather_wire(g, from, wire);
     let num = Some(Numerics {
         wire,
         ..Numerics::default()
@@ -451,14 +450,20 @@ fn own_router_masks(g: &mut Graph, at: usize, ri: usize, row_dim: &DimExpr, cone
 }
 
 /// Gathers owned inputs of split regions starting at `at`.
-fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, own: [&[bool]; 2]) -> bool {
+fn enter_regions(
+    g: &mut Graph,
+    at: usize,
+    wire: Option<DType>,
+    own: [&[bool]; 2],
+    own_router: bool,
+) -> bool {
     let (mut found, mut router_ri) = (None, None);
     for (ri, r) in g.regions.iter().enumerate() {
         if r.start.0 as usize != at || !splits(ri, r, own[0]) {
             continue;
         }
         let (start, end) = (r.start.0 as usize, r.end.0 as usize);
-        let cone = route::moe_router_cone(g, r);
+        let cone = route::moe_router_cone(g, r, own_router);
         let keep = pairs::own_readers(g, r, own[1], cone.as_deref());
         for &i in r.inputs.iter().filter(|&&i| owned(g, i)) {
             if let Some(k) = keep.as_ref() {
@@ -558,7 +563,7 @@ fn enter_owned_attn(g: &mut Graph, at: usize, owned_attn: &[bool]) -> bool {
 
 /// Sums over rows scatter. Readers of all rows gather.
 pub fn own_rows(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, false, false, (0, false))
+    own_rows_with(g, OwnOpts::PLAIN)
 }
 
 /// Row ownership with replicated-cache attention run on owned rows.
@@ -568,8 +573,22 @@ pub fn own_rows_attn(g: &Graph) -> Result<Graph, VerifyError> {
 
 /// Row ownership with attention, small-weight and pair unsharding.
 pub fn own_rows_attn_with(g: &Graph, cap: usize, pairs: bool) -> Result<Graph, VerifyError> {
-    own_rows_with(g, true, true, (cap, pairs)).or_else(|e| {
-        let o = own_rows_with(g, false, true, (cap, pairs))?;
+    own_rows_opts(g, OwnOpts::attn(cap, pairs))
+}
+
+/// Row ownership with `opts`. Falls back if attention unsharding fails.
+pub fn own_rows_opts(g: &Graph, opts: OwnOpts) -> Result<Graph, VerifyError> {
+    if !opts.attn {
+        return own_rows_with(g, opts);
+    }
+    own_rows_with(g, opts).or_else(|e| {
+        let o = own_rows_with(
+            g,
+            OwnOpts {
+                attn: false,
+                ..opts
+            },
+        )?;
         let hit = o
             .weights
             .iter()
@@ -830,7 +849,7 @@ fn own_embed_outputs(g: &mut Graph, owned_attn: &[bool]) {
     }
 }
 
-fn own_rows_with(g: &Graph, attn: bool, ple: bool, u: (usize, bool)) -> Result<Graph, VerifyError> {
+fn own_rows_with(g: &Graph, opts: OwnOpts) -> Result<Graph, VerifyError> {
     let mut out = g.clone();
     let mut wire = None;
     for n in &out.nodes {
@@ -841,15 +860,15 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool, u: (usize, bool)) -> Result<G
         }
     }
     sketch::sketch_norms(&mut out).map_err(|error| VerifyError { node: None, error })?;
-    let mut owned_attn = if attn {
+    let mut owned_attn = if opts.attn {
         unshard_attn(&mut out)
     } else {
         vec![false; out.regions.len()]
     };
-    if ple {
-        unshard_ple_matmuls(&mut out, &mut owned_attn, u.0);
+    if opts.ple {
+        unshard_ple_matmuls(&mut out, &mut owned_attn, opts.unshard_elems);
     }
-    let ups = pairs::unshard_pairs(&mut out, &mut owned_attn, ple && u.1);
+    let ups = pairs::unshard_pairs(&mut out, &mut owned_attn, opts.ple && opts.pairs);
     for n in &mut out.nodes {
         if let Op::Row(r) = &mut n.op
             && n.ty.rank() >= 2
@@ -864,7 +883,7 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool, u: (usize, bool)) -> Result<G
     own_embed_outputs(&mut out, &owned_attn);
     let mut at = 0;
     while at < out.nodes.len() {
-        if enter_regions(&mut out, at, wire, [&owned_attn, &ups])
+        if enter_regions(&mut out, at, wire, [&owned_attn, &ups], opts.own_router)
             || enter_owned_attn(&mut out, at, &owned_attn)
         {
             continue;

@@ -104,7 +104,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             crate::pause_grid(&mut sum)?;
             sum = None;
         }
-        if slot.form.name() == "mxfp4" {
+        if matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
             self.invalidate_mx4_kn(None, &mut sum)?;
         }
         self.base.held.mark_weights_loaded();
@@ -360,8 +360,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.poisoned {
             // Require a full context drain before clearing late-failure poison.
             self.ctx.finish()?;
-            self.note_pager_sync(true);
             (self.poisoned, _) = (false, self.fence.clear());
+            self.note_pager_sync(true);
         }
         self.fence.check_access(self.ctx)?;
         let pending = self.dirty || !self.retired.is_empty() || !self.evicted.is_empty();

@@ -2,6 +2,7 @@
 
 use crate::mla_loop::{LOOP_CYCLES, next_read};
 pub use crate::mla_loop::{LoopConfig, LoopGate};
+use crate::mla_route::{GROUP_SIZE, GROUPS, KEEP_GROUPS, route};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{
     ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
@@ -51,6 +52,9 @@ pub struct Config {
     pub dense_ffn: u64,
     pub experts: u64,
     pub top_k: u64,
+    /// Expert groups, and the best groups each row keeps.
+    pub groups: u64,
+    pub keep_groups: u64,
     pub route_scale: f32,
     /// Some layers score keys first. None read them all.
     pub index: Option<Index>,
@@ -105,6 +109,8 @@ impl Config {
             dense_ffn: 12_288,
             experts: 256,
             top_k: 8,
+            groups: 1,
+            keep_groups: 1,
             route_scale: 2.5,
             index: Some(index),
             eps: 1e-5,
@@ -129,6 +135,8 @@ impl Config {
             dense_ffn: 18_432,
             experts: 256,
             top_k: 8,
+            groups: 1,
+            keep_groups: 1,
             route_scale: 2.5,
             index: None,
             eps: 1e-6,
@@ -152,6 +160,8 @@ impl Config {
             dense_ffn: 64,
             experts: 32,
             top_k: 2,
+            groups: 1,
+            keep_groups: 1,
             route_scale: 2.5,
             index: None,
             eps: 1e-6,
@@ -208,6 +218,13 @@ impl Config {
             (INDEX_LAYERS, indexing as u64),
             (LOOP_CYCLES, self.looped.map_or(0, |l| l.cycles)),
         ];
+        if self.keep_groups < self.groups {
+            own.extend([
+                (GROUPS, self.groups),
+                (GROUP_SIZE, self.experts / self.groups),
+                (KEEP_GROUPS, self.keep_groups),
+            ]);
+        }
         let scaled = self.rope_scale.is_some();
         own.extend(table_dims(scaled, self.rope, self.stack.max_context));
         if let Some(i) = &self.index {
@@ -386,7 +403,7 @@ impl Pass<'_> {
             let mut sink = TapSink::new(layers);
             let x = self.trunk(w, embed, tokens, layers, |at, row| sink.record(at, row));
             let h = x.rms_norm(&w.norm, self.c.eps);
-            sink.record(self.c.stack.layers + 1, &h);
+            sink.record(self.c.executed_layers() + 1, &h);
             let logits = h.matmul(&w.head);
             [logits, sink.join().expect("tap layers")]
         });
@@ -414,23 +431,24 @@ impl Pass<'_> {
         };
         let mut indexers = w.indexers.iter();
         let mut keys: Option<Tensor> = None;
-        let record_tap = |l: usize, x: &Tensor, tap: &mut dyn FnMut(u64, &Tensor)| {
-            if layers.is_empty() {
-                return;
-            }
-            let plain_id = l as u64 + 1;
-            let gauge_id = 1000 + plain_id;
-            if layers.contains(&plain_id) {
-                tap(plain_id, x);
-            }
-            if layers.contains(&gauge_id) {
-                let row = match l.checked_sub(w.dense.len()) {
-                    Some(i) => w.moe[i].tap_gauge(x),
-                    None => x.clone(),
-                };
-                tap(gauge_id, &row);
-            }
-        };
+        let record_tap =
+            |exec_l: usize, l: usize, x: &Tensor, tap: &mut dyn FnMut(u64, &Tensor)| {
+                if layers.is_empty() {
+                    return;
+                }
+                let plain_id = exec_l as u64 + 1;
+                let gauge_id = 1000 + plain_id;
+                if layers.contains(&plain_id) {
+                    tap(plain_id, x);
+                }
+                if layers.contains(&gauge_id) {
+                    let row = match l.checked_sub(w.dense.len()) {
+                        Some(i) => w.moe[i].tap_gauge(x),
+                        None => x.clone(),
+                    };
+                    tap(gauge_id, &row);
+                }
+            };
         let Some(lp) = c.looped else {
             for l in 0..w.attn.len() {
                 let read = next_read(c, l, &keys, &mut indexers);
@@ -439,7 +457,7 @@ impl Pass<'_> {
                 let (out, picked, _) = self.region(Composite::Layer, picks, false, layer);
                 x = out;
                 keys = picked.or(keys);
-                record_tap(l, &x, &mut tap);
+                record_tap(l, l, &x, &mut tap);
             }
             return x;
         };
@@ -695,14 +713,6 @@ pub trait Routed: Weights {
     fn tap_gauge(&self, h: &Tensor) -> Tensor {
         h.clone()
     }
-}
-
-/// Each row's top experts, and their weights.
-fn route(c: &Config, router: &Linear, bias: &Vector, h: &Tensor) -> [Tensor; 2] {
-    let scores = h.matmul(router).act(Act::Sigmoid);
-    let ids = scores.add_vector(bias).top_k(TopK);
-    let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-    [ids, gates]
 }
 
 impl<E: ExpertSet> Routed for MoeOf<E> {
