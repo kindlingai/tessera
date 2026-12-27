@@ -163,12 +163,6 @@ impl<'a> Cover<'a> {
         self.best[idx].as_mut()?.as_mut()
     }
 
-    /// Moves out the solved choice of `t` in `zone`.
-    pub(crate) fn take_best(&mut self, t: T, zone: u32) -> Choice {
-        let idx = self.best_idx(t, zone);
-        self.best[idx].take().flatten().expect("solved above")
-    }
-
     /// The rule and kernel favored at `t`, and names barred.
     fn scope(&self, t: T) -> (Option<&'a str>, Option<&'a str>, Vec<&'a str>) {
         let (mut favor, mut pick, mut barred) = (None, None, Vec::new());

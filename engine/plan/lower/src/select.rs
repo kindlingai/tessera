@@ -231,6 +231,11 @@ pub(crate) fn select_with(
         );
         e.out.inputs.push(val);
     }
+    let (best, zc) = (&mut cover.best, cover.zone_count);
+    let mut take_best = |t: T, zone: u32| {
+        let choice = best[t.0 as usize * zc + zone as usize].take();
+        choice.flatten().expect("solved above")
+    };
     // In traced order, so equal graphs give equal plans.
     let mut vals: Vec<Option<Val>> = vec![None; tree.len()];
     for t in nodes {
@@ -256,7 +261,7 @@ pub(crate) fn select_with(
             (_, None) => continue,
             _ if tree.alias(t) => val(n.args[0]),
             (Term::Op(tessera_graph::Op::Append(index)), Some(zone)) => {
-                let choice = cover.take_best(t, zone);
+                let choice = take_best(t, zone);
                 if choice.drafts.is_empty() {
                     if choice.offered.len() > 1 {
                         e.out.contested.extend(&choice.offered);
@@ -268,7 +273,7 @@ pub(crate) fn select_with(
                 }
             }
             (_, Some(zone)) => {
-                let choice = cover.take_best(t, zone);
+                let choice = take_best(t, zone);
                 emit_choice(&mut e, &tree, t, choice, zone, None, &mut vals)?
             }
         };
