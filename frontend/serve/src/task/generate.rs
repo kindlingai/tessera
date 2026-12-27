@@ -3,7 +3,7 @@
 use super::intake::{Arrival, Feed, Wake, Waker};
 use super::priority::Gates;
 pub(super) use super::repack_target;
-use super::tune::{Asked, Tuner, prepare, reopen};
+use super::tune::{Asked, Tuner, agreed, prepare, reopen, retune_ok};
 use super::{Flag, Load, phase, warm_rows_with};
 use crate::ranks::Links;
 use crate::start::Options;
@@ -44,6 +44,22 @@ super::serve_entry!("generate" {
         Flag::text("--recall-embed", "<dir>"),
         crate::recall::TOP_K,
         crate::recall::MAX_CHARS,
+        super::mongrel::ENABLE_DIR,
+        super::mongrel::REQ_MANIFEST,
+        super::mongrel::REQ_CHECKSUM,
+        super::mongrel::REQ_SYS_SHA,
+        super::mongrel::EXP_SYS_SHA,
+        super::mongrel::EXP_BASE_FP,
+        super::mongrel::EXP_MODEL_FP,
+        super::mongrel::EXP_TOK_FP,
+        super::mongrel::EXP_ADAPTER_FP,
+        super::mongrel::REQ_FOLDED,
+        super::mongrel::REQ_UNFOLDED,
+        super::mongrel::HMAC_KEY_FILE,
+        super::mongrel::SWA_POLICY,
+        super::mongrel::ROPE_BASE,
+        super::mongrel::ROPE_DIM,
+        super::mongrel::ROPE_STYLE,
     ],
     open,
 });
@@ -491,6 +507,10 @@ pub(super) fn seated(
     waker: Waker,
     tune: Option<Arc<dyn Tune>>,
     recall: Option<Arc<dyn Recall>>,
+    mongrel: Option<(
+        Arc<tessera_engine::MongrelConfig>,
+        Option<Arc<tessera_engine::MongrelPlan>>,
+    )>,
 ) -> Feed<Job> {
     let live = serves_live(load.options);
     let generate = Arc::new(generate);
@@ -538,6 +558,9 @@ pub(super) fn seated(
         m.score = score.then_some(queued as Arc<dyn Score>);
         m.tune = tune;
         m.recall = recall;
+        if let Some((cfg, plan)) = mongrel {
+            (m.mongrel, m.mongrel_plan) = (Some(cfg), plan);
+        }
     });
     feed
 }
@@ -551,6 +574,7 @@ struct Source<'a> {
     settings: Settings,
     ple: Option<PleConfig>,
     bounded: Option<BoundedKvConfig>,
+    mongrel: bool,
 }
 
 impl Source<'_> {
@@ -567,8 +591,14 @@ impl Source<'_> {
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks
-                .open_bounded(links, self.graph.clone(), o.max_model_len, at, self.bounded)
+            super::mongrel::open_engine(
+                o,
+                links,
+                self.graph.clone(),
+                at,
+                self.bounded,
+                self.mongrel,
+            )
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");
@@ -774,6 +804,8 @@ pub(crate) fn open_towers(
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let bounded = super::bounded::config(o)?;
+    let mongrel_cfg =
+        super::mongrel::build_config(o, bounded.is_some(), serves_live(o), load.on("--tune"))?;
     let recall = crate::recall::open(load, &settings)?;
     let guided = load.on("--guided");
     let mut links = o.ranks.join(&settings, &o.knobs(), &o.progress)?;
@@ -820,6 +852,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         settings: settings.clone(),
         ple: loaded.ple,
         bounded,
+        mongrel: mongrel_cfg.is_some(),
     };
     let seat = load.seat();
     let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
@@ -864,7 +897,8 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let _abort = tuner.as_deref().map(Tuner::guard);
     let marks = load.count("--prefix-marks", 0).saturating_mul(1 << 20);
     let waker = Waker::Seat(seat.asker());
-    let mut jobs = seated(load, generate, scores, waker, tune, recall);
+    let mk = super::mongrel::attach_plan(mongrel_cfg, &engine);
+    let mut jobs = seated(load, generate, scores, waker, tune, recall, mk);
     let mut parked = Parked::default();
     let (mut pending, ranked) = (lazy, !o.ranks.alone());
     loop {
@@ -937,20 +971,6 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
             tuner.attach(&mut engine);
         }
     }
-}
-
-fn retune_ok(e: &mut Engine, r: &Recipe, alone: bool) -> Result<bool, String> {
-    if !alone {
-        return e.retune(r).map_err(|e| e.to_string());
-    }
-    let run = std::panic::AssertUnwindSafe(|| e.retune(r));
-    Ok(matches!(std::panic::catch_unwind(run), Ok(Ok(true))))
-}
-
-/// Hands `asked` to the other ranks for their verdict.
-fn agreed(engine: &mut Engine, asked: &Asked) -> Result<Result<(), String>, String> {
-    engine.tune_ranks(&asked.ask).map_err(|e| e.to_string())?;
-    engine.agree(Ok(())).map_err(|e| e.to_string())
 }
 
 /// Runs rank 0's launches. Reloads with it on each tune.

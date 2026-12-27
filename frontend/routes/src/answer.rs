@@ -1,7 +1,9 @@
 //! Completions and chat completions, whole or streamed.
 
 use crate::echo::{EchoPrompt, StepErr, format_logprobs, parse_logprobs, parse_prompt_lp};
-pub(crate) use crate::echo::{insert_spec, next_step, step_refusal};
+pub(crate) use crate::echo::{
+    check_calls, drop_call, insert_spec, missing_call, next_step, step_refusal,
+};
 use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
 use crate::{CancelGuard, Fed, Model, Slot, Usage, recv_step, take_meta, with_model};
@@ -51,6 +53,7 @@ struct Parsing {
     allowed_tools: Vec<String>,
     forced_prefix: String,
     thinking_budget: Option<u32>,
+    mongrel: Option<Arc<tessera_engine::MongrelPage>>,
 }
 
 /// An answer in flight, and how to report it.
@@ -220,9 +223,10 @@ fn start(
         e
     });
     let prompt_logprobs = echo.as_ref().and_then(EchoPrompt::need_top);
+    let used = prompt.len() + crate::mongrel::prefix_len(parsing.mongrel.as_deref());
     let max_tokens = match (common.max_tokens, prompt_logprobs.is_some()) {
-        (Some(0), true) if prompt.len() <= model.info.context => 0,
-        _ => budget(model, prompt.len(), common.max_tokens, "max_tokens")?,
+        (Some(0), true) if used <= model.info.context => 0,
+        _ => budget(model, used, common.max_tokens, "max_tokens")?,
     };
     let min_tokens = common.min_tokens.unwrap_or(0);
     if min_tokens > max_tokens {
@@ -248,6 +252,7 @@ fn start(
         parallel_tool_calls: parsing.parallel_tools,
         thinking_budget: parsing.thinking_budget,
         cancel: Some(cancel.clone()),
+        mongrel: parsing.mongrel.clone(),
     };
     let (sink, steps) = mpsc::channel();
     let prompt_tokens = prompt.len();
@@ -290,15 +295,12 @@ fn complete(
         ..Parsing::default()
     };
     let (prompt, prompt_text) = match c.prompt {
-        Prompt::Ids(ids) => {
-            let text = echo_on.then(|| model.tokens.decode(&ids));
-            (ids, text)
-        }
+        Prompt::Ids(ids) => (ids.clone(), echo_on.then(|| model.tokens.decode(&ids))),
         Prompt::Text(texts) => match texts.list().as_slice() {
             [text] => {
-                let aug = match &model.recall {
-                    Some(rec) => rec.augment_prompt(text),
-                    None => std::borrow::Cow::Borrowed(text.as_str()),
+                let aug = match (&model.recall, c.mongrel_kv.is_some()) {
+                    (Some(rec), false) => rec.augment_prompt(text),
+                    _ => std::borrow::Cow::Borrowed(text.as_str()),
                 };
                 let text = aug.as_ref();
                 let parser = model.chat.as_ref().and_then(|ch| ch.response());
@@ -312,6 +314,14 @@ fn complete(
             _ => return Err(bad("give one prompt per request", "prompt")),
         },
     };
+    parsing.mongrel = crate::mongrel::prep_common(
+        model,
+        c.mongrel_kv.as_ref(),
+        &request.body,
+        None,
+        &c.common,
+        (false, prompt_top.is_some(), parsing.thinking),
+    )?;
     let echo = (echo_on || prompt_top.is_some()).then(|| EchoPrompt {
         text: prompt_text,
         first_token: String::new(),
@@ -364,16 +374,25 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
         return Err(bad("this model does not support tool calling", "tools"));
     }
     let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
-    let (mut prompt, images, thinking_budget) = crate::render(
+    let (mut prompt, images, thinking_budget, sys_text) = crate::render(
         model,
         c.messages,
         (allow_tools, guided),
         &tool_choice,
         c.thinking_budget,
         &mut parser,
+        c.mongrel_kv.is_some(),
     )?;
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut prompt, &tool_choice)?;
+    let mongrel = crate::mongrel::prep_common(
+        model,
+        c.mongrel_kv.as_ref(),
+        &request.body,
+        Some(&sys_text),
+        &c.common,
+        (!images.is_empty(), false, thinking),
+    )?;
     let prompt = model
         .tokens
         .encode_chat(&prompt)
@@ -391,6 +410,7 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
         allowed_tools,
         forced_prefix,
         thinking_budget,
+        mongrel,
     };
     start(
         model,
@@ -851,71 +871,6 @@ pub(crate) fn force_prefix(
     }
     prompt.push_str(&shown);
     Ok((thinking, content, open, ToolChoice::Auto))
-}
-
-/// Error when a required tool call is absent.
-pub(crate) fn missing_call(choice: &ToolChoice) -> Refusal {
-    let msg = match choice {
-        ToolChoice::Function(name) => format!("model did not call required tool `{name}`"),
-        _ => "model did not produce the required tool call".into(),
-    };
-    refuse(500, msg, None)
-}
-
-/// Validates one called tool name against `choice`.
-pub(crate) fn check_call_name(
-    choice: &ToolChoice,
-    allowed: &[String],
-    name: &str,
-) -> Result<(), Refusal> {
-    match choice {
-        ToolChoice::Auto => Ok(()),
-        ToolChoice::Required if allowed.iter().any(|t| t == name) => Ok(()),
-        ToolChoice::Required => Err(refuse(
-            500,
-            format!("model called undeclared tool `{name}`"),
-            None,
-        )),
-        ToolChoice::Function(want) if name == want => Ok(()),
-        ToolChoice::Function(want) => {
-            let msg = format!("model called `{name}` instead of required tool `{want}`");
-            Err(refuse(500, msg, None))
-        }
-    }
-}
-
-/// True to drop a refused call after `calls` allowed ones.
-pub(crate) fn drop_call(
-    choice: &ToolChoice,
-    allowed: &[String],
-    name: &str,
-    calls: usize,
-) -> Result<bool, Refusal> {
-    match check_call_name(choice, allowed, name) {
-        Ok(()) => Ok(false),
-        Err(_) if calls > 0 => Ok(true),
-        Err(refused) => Err(refused),
-    }
-}
-
-/// The calls `choice` allows. A `cut` answer may lack one.
-pub(crate) fn check_calls(
-    choice: &ToolChoice,
-    allowed: &[String],
-    calls: &[ToolCall],
-    cut: bool,
-) -> Result<Vec<ToolCall>, Refusal> {
-    let mut kept = Vec::new();
-    for call in calls {
-        let auto = *choice == ToolChoice::Auto;
-        if auto || !drop_call(choice, allowed, &call.function.name, kept.len())? {
-            kept.push(call.clone());
-        }
-    }
-    if *choice != ToolChoice::Auto && kept.is_empty() && !cut {
-        return Err(missing_call(choice));
-    }
-    Ok(kept)
 }
 
 /// A hold on the profile count, if `request` asks.

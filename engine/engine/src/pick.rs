@@ -772,7 +772,11 @@ impl Engine {
                     }
                 }
                 Role::FramePositions => {
-                    self.bounded_feed(Role::FramePositions, rows.len(), filled, perm)?
+                    if self.bounded.is_some() {
+                        self.bounded_feed(Role::FramePositions, rows.len(), filled, perm)?
+                    } else {
+                        self.mongrel_frame_pos(rows, filled, perm)
+                    }
                 }
                 Role::SlotBias => {
                     self.require_slot_bias()?;

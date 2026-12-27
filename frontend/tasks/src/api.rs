@@ -135,6 +135,8 @@ pub struct Params {
     pub thinking_budget: Option<u32>,
     /// Shared flag set when the caller cancels this answer.
     pub cancel: Option<tessera_engine::Cancel>,
+    /// Verified MongrelKV page for atomic slot hydration.
+    pub mongrel: Option<Arc<tessera_engine::MongrelPage>>,
 }
 
 impl Default for Params {
@@ -159,6 +161,7 @@ impl Default for Params {
             parallel_tool_calls: true,
             thinking_budget: None,
             cancel: None,
+            mongrel: None,
         }
     }
 }
@@ -834,6 +837,10 @@ pub struct Model {
     pub recall: Option<Arc<dyn Recall>>,
     /// Recipe shape knobs for host-side work like audio decode.
     pub knobs: tessera_engine::Knobs,
+    /// Server-wide MongrelKV policy, disabled when `None`.
+    pub mongrel: Option<Arc<tessera_engine::MongrelConfig>>,
+    /// Immutable graph plan for pre-flight MongrelKV checks.
+    pub mongrel_plan: Option<Arc<tessera_engine::MongrelPlan>>,
 }
 
 impl Model {
@@ -867,6 +874,8 @@ impl Model {
             tune: None,
             recall: None,
             knobs: tessera_engine::Knobs::default(),
+            mongrel: None,
+            mongrel_plan: None,
         }
     }
 

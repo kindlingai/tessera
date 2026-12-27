@@ -706,6 +706,7 @@ fn mtp_depth(load: &Load) -> usize {
 
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
+    super::mongrel::forbid(o, "--mtp")?;
     if let Some(b) = built_in(o)? {
         if mtp_auto(load) && !b.auto_ok {
             return Err(format!(
@@ -817,6 +818,7 @@ pub(super) fn open_dual_at(
     draft_dir: &std::path::Path,
 ) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
+    super::mongrel::forbid(o, "--mtp")?;
     let batched = o.slots > 1 || o.live();
     let b = begin(load, &settings, (batched, false))?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);

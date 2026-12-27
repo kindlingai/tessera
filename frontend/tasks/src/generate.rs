@@ -431,6 +431,26 @@ impl Generate {
                 STRICT_BYPASSED.add(1);
             }
         }
+        if params.mongrel.is_some() {
+            if visual.is_some() {
+                return refuse(
+                    "mongrel_kv does not support multimodal inputs".into(),
+                    "mongrel_kv",
+                );
+            }
+            if params.prompt_logprobs.is_some() {
+                return refuse(
+                    "mongrel_kv does not support prompt_logprobs".into(),
+                    "mongrel_kv",
+                );
+            }
+            if !reply.is_empty() {
+                return refuse(
+                    "mongrel_kv does not support mid-generation replay".into(),
+                    "mongrel_kv",
+                );
+            }
+        }
         Ok(Request {
             tokens,
             max_tokens: params.max_tokens - made,
@@ -444,6 +464,7 @@ impl Generate {
             think_phase,
             visual,
             cancel: params.cancel.clone(),
+            mongrel: params.mongrel.clone(),
             ..Request::default()
         })
     }
@@ -462,7 +483,8 @@ impl Queued {
             .map(|_| "logprobs")
             .or(params.prompt_logprobs.map(|_| "prompt_logprobs"))
             .or((params.tool_choice != ToolChoice::Auto).then_some("tool_choice"))
-            .or(params.format.as_ref().map(|_| "response_format"));
+            .or(params.format.as_ref().map(|_| "response_format"))
+            .or(params.mongrel.as_ref().map(|_| "mongrel_kv"));
         let server = self.generate.loop_guard.as_ref();
         let resolved = params.loop_guard.resolve(server, aside);
         let Some(spec) = resolved.map_err(|(why, field)| Refused(why, field))? else {

@@ -27,6 +27,7 @@ use tessera_run_device as _;
 
 mod bounded;
 mod kv_pool;
+mod mongrel;
 mod owned;
 mod pick;
 #[cfg(test)]
@@ -51,6 +52,8 @@ mod tree;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
+pub use mongrel::*;
+pub use mongrelkv;
 pub use owned::parse_spec_defaults;
 pub use ranks::ParkedProfile;
 pub use reserve::{DraftAllowance, check_draft_peak, open_target_with_reserve};
@@ -248,6 +251,8 @@ pub struct Engine {
     pending_bounded: Vec<[u32; 2]>,
     /// Unified-memory launch counter gating periodic pressure checks.
     pressure_steps: u32,
+    /// MongrelKV plan and per-slot SWA skip offsets.
+    pub(crate) mongrel: crate::mongrel::MongrelSlotState,
 }
 
 /// Launches between unified-memory pressure checks.
@@ -475,6 +480,7 @@ impl Engine {
             bounded_verify: None,
             pending_bounded: Vec::new(),
             pressure_steps: 0,
+            mongrel: crate::mongrel::MongrelSlotState::new(slots),
         };
         engine.check_bounded_layout()?;
         Ok(engine)

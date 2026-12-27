@@ -23,6 +23,7 @@ mod kept_test;
 pub mod lanes;
 pub mod live;
 pub mod marks;
+pub mod mongrel;
 mod place;
 #[cfg(test)]
 mod place_test;
@@ -59,6 +60,10 @@ pub use kept::{
 pub use lanes::{Lanes, LanesSnapshot};
 pub use live::{Live, LiveBatch, LiveDf, LiveId, LiveMark, check_live_input};
 pub use marks::{Marks, mark_len};
+pub use mongrel::{
+    MongrelConfig, MongrelError, MongrelPage, MongrelPayload, MongrelReport, MongrelRequest,
+    SwaPolicy, decode_hex, escape_salt, load_page, parse_rope, read_key_file, verify_bytes,
+};
 pub use place::{
     Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,
     stored_device,
@@ -135,6 +140,9 @@ pub struct Request {
     /// Set when the caller no longer wants this answer.
     #[serde(skip)]
     pub cancel: Option<Cancel>,
+    /// Verified MongrelKV page for atomic slot hydration.
+    #[serde(skip)]
+    pub mongrel: Option<Arc<MongrelPage>>,
 }
 
 /// Emits a prefix-reuse event when `skip` rows were kept.
@@ -420,6 +428,8 @@ pub enum Error {
     Wire,
     #[error("live sequence: {0}")]
     Live(&'static str),
+    #[error("{0}")]
+    Mongrel(#[from] mongrel::MongrelError),
 }
 
 impl Error {

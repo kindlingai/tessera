@@ -6,12 +6,13 @@ use crate::answer::{
     next_call_id, next_step, step_refusal,
 };
 use crate::http::{Peer, Response};
-use crate::wire::{Refusal, refuse};
+use crate::wire::{Bag, Refusal, refuse};
 use crate::{Fed, Usage, recv_step};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ToolCall};
-use tessera_tasks::api::{Finish, Step, ToolChoice};
+use tessera_tasks::api::{Finish, Format, Step, ToolChoice};
 
 /// Echoed metadata for one OpenAI response object.
 pub(super) struct Meta {
@@ -604,4 +605,81 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
     if !started.cancel.is_set() {
         emit_fail(&started, &mut emit, out, None, STOPPED);
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum TextFormat {
+    Text {
+        #[serde(flatten)]
+        extra: Bag,
+    },
+    JsonObject {
+        #[serde(flatten)]
+        extra: Bag,
+    },
+    JsonSchema {
+        name: String,
+        schema: Value,
+        description: Option<String>,
+        strict: Option<bool>,
+        #[serde(flatten)]
+        extra: Bag,
+    },
+}
+
+impl TextFormat {
+    pub(super) fn extra(&self) -> &Bag {
+        match self {
+            TextFormat::Text { extra }
+            | TextFormat::JsonObject { extra }
+            | TextFormat::JsonSchema { extra, .. } => extra,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct TextSpec {
+    pub(super) format: Option<TextFormat>,
+    pub(super) verbosity: Option<String>,
+    #[serde(flatten)]
+    pub(super) extra: Bag,
+}
+
+/// Extracts structured output format and echoed `text` field.
+pub(super) fn parse_text(spec: Option<TextSpec>) -> (Option<Format>, Value) {
+    let Some(spec) = spec else {
+        return (None, json!({"format": {"type": "text"}}));
+    };
+    let (format, echoed_fmt) = match spec.format {
+        None | Some(TextFormat::Text { .. }) => (None, json!({"type": "text"})),
+        Some(TextFormat::JsonObject { .. }) => {
+            (Some(Format::Object), json!({"type": "json_object"}))
+        }
+        Some(TextFormat::JsonSchema {
+            name,
+            schema,
+            description,
+            strict,
+            ..
+        }) => {
+            let mut m = Map::new();
+            m.insert("type".into(), json!("json_schema"));
+            m.insert("name".into(), Value::String(name));
+            m.insert("schema".into(), schema.clone());
+            if let Some(d) = description {
+                m.insert("description".into(), Value::String(d));
+            }
+            if let Some(s) = strict {
+                m.insert("strict".into(), Value::Bool(s));
+            }
+            (Some(Format::Schema(schema)), Value::Object(m))
+        }
+    };
+    let mut out = Map::new();
+    out.insert("format".into(), echoed_fmt);
+    if let Some(v) = spec.verbosity {
+        out.insert("verbosity".into(), Value::String(v));
+    }
+    (format, Value::Object(out))
 }

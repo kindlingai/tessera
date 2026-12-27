@@ -19,6 +19,7 @@ use tessera_lower::{PEEK, Wants};
 mod budget;
 mod live;
 mod marks;
+mod mongrel;
 mod runtime;
 mod warm;
 
@@ -504,7 +505,7 @@ impl<'a> Batch<'a> {
         if request.is_cancelled() {
             return;
         }
-        let long = request.tokens.len() > self.engine.context;
+        let long = request.tokens.len() > self.engine.context || self.bad_mongrel(&request);
         let rows = request.reads.iter().map(|r| r.row);
         let past = rows.clone().any(|r| r as usize >= request.tokens.len());
         let sorted = rows.clone().zip(rows.skip(1)).all(|(a, b)| a < b);
@@ -538,6 +539,7 @@ impl<'a> Batch<'a> {
             for s in self.active.iter() {
                 if on
                     && s.request.visual.is_none()
+                    && s.request.mongrel.is_none()
                     && s.request.reads.is_empty()
                     && (st || s.fed >= self.slot_floor[s.slot as usize])
                 {
@@ -590,8 +592,11 @@ impl<'a> Batch<'a> {
     fn admit(&mut self) -> Result<(), Error> {
         while let Some(front) = self.paused.front() {
             let tokens: Vec<u32> = front.pending.iter().copied().collect();
-            let has_vis = front.request.visual.is_some();
-            let prompt_lp = front.request.prompt_logprobs.is_some();
+            let mk_page = front.request.mongrel.clone();
+            let no_reuse = (self.engine.stateful() && !self.exact_reuse())
+                || front.request.visual.is_some()
+                || mk_page.is_some()
+                || front.request.prompt_logprobs.is_some();
             if let Some(need) = self
                 .kept
                 .as_ref()
@@ -600,9 +605,10 @@ impl<'a> Batch<'a> {
                 self.best_effort_grow(need)?;
             }
             let exact = self.exact_reuse();
-            let limit = match (self.engine.stateful() && !exact) || has_vis || prompt_lp {
-                true => 0,
-                false => tokens.len().saturating_sub(1),
+            let limit = if no_reuse {
+                0
+            } else {
+                tokens.len().saturating_sub(1)
             };
             let placed = match &mut self.kept {
                 Some(kept) if exact => kept.admit_exact_snap(&tokens, limit),
@@ -614,6 +620,11 @@ impl<'a> Batch<'a> {
             let Some(ad) = placed else {
                 return Ok(());
             };
+            if let Some(page) = mk_page {
+                let seq = self.paused.pop_front().expect("a paused answer");
+                self.resume_mongrel(ad.slot, seq, tokens, &page);
+                continue;
+            }
             let skip = self.adopt(&ad, &tokens[..limit], limit)?;
             let mut seq = self.paused.pop_front().expect("a paused answer");
             seq.slot = ad.slot;
@@ -636,6 +647,10 @@ impl<'a> Batch<'a> {
             self.coalesce_cuts[ad.slot as usize].clear();
             self.slot_floor[ad.slot as usize] = 0;
             let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
+            if let Some(page) = request.mongrel.clone() {
+                self.admit_mongrel(ad.slot, request, sink, enqueued, &page)?;
+                continue;
+            }
             let text_end = visual_cut(request.visual.as_ref(), limit);
             let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
             if let Some(msg) =
@@ -765,40 +780,6 @@ impl<'a> Batch<'a> {
         self.pause(seq);
         PREEMPTIONS.add(1);
         true
-    }
-
-    /// Queues an answer to feed again from its first token.
-    fn pause(&mut self, mut seq: Seq) {
-        let mut all = std::mem::take(&mut seq.history);
-        let written = all.len();
-        let kept_tokens = all.clone();
-        all.extend(seq.pending.drain(..));
-        let snaps = std::mem::take(&mut seq.snaps).into_snaps();
-        self.release_slot(
-            seq.slot,
-            kept_tokens,
-            snaps,
-            (written, seq.request.visual.as_ref()),
-        );
-        seq.pending = all.into();
-        (seq.fed, seq.refeed) = (0, seq.refeed.max(written));
-        self.paused.push_front(seq);
-    }
-
-    /// Frees an answer's slot, or keeps its rows.
-    fn retire(&mut self, seq: Seq) -> Result<(), Error> {
-        if seq.live.is_some() {
-            self.live_back(seq);
-            return Ok(());
-        }
-        let written = seq.history.len();
-        self.release_slot(
-            seq.slot,
-            seq.history,
-            seq.snaps.into_snaps(),
-            (written, seq.request.visual.as_ref()),
-        );
-        self.maybe_shrink_kv_pool()
     }
 
     /// Publishes current active and waiting request gauges.
@@ -951,7 +932,6 @@ impl<'a> Batch<'a> {
             StepOut::Picked(p) => p,
         };
         self.launched(&owners, rows.len());
-        // Advance every slot before optional checkpoint saves.
         let (mut done, mut save, mut warm) = (Vec::new(), Vec::new(), Vec::new());
         let has_ple = self.engine.has_ple();
         for (i, seq) in self.active.iter_mut().enumerate() {

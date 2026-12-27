@@ -13,10 +13,10 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, RwLock, mpsc};
-use stream::Meta;
+use stream::{Meta, TextSpec, parse_text};
 use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
-use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice, ToolSpec};
+use tessera_tasks::api::{Params, Refused, Step, ToolChoice, ToolSpec};
 
 /// Error returned by a response store backend.
 pub type StoreError = Box<dyn Error + Send + Sync>;
@@ -104,35 +104,6 @@ struct ReasoningSpec {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum TextFormat {
-    Text {
-        #[serde(flatten)]
-        extra: Bag,
-    },
-    JsonObject {
-        #[serde(flatten)]
-        extra: Bag,
-    },
-    JsonSchema {
-        name: String,
-        schema: Value,
-        description: Option<String>,
-        strict: Option<bool>,
-        #[serde(flatten)]
-        extra: Bag,
-    },
-}
-
-#[derive(Deserialize)]
-struct TextSpec {
-    format: Option<TextFormat>,
-    verbosity: Option<String>,
-    #[serde(flatten)]
-    extra: Bag,
-}
-
-#[derive(Deserialize)]
 struct Create {
     input: Input,
     instructions: Option<String>,
@@ -159,6 +130,7 @@ struct Create {
     background: Option<bool>,
     #[serde(default, rename = "include")]
     _include: Option<Vec<String>>,
+    mongrel_kv: Option<crate::mongrel::MongrelAsk>,
     #[serde(flatten)]
     extra: Bag,
 }
@@ -175,11 +147,7 @@ impl Bagged for Create {
         if let Some(t) = &self.text {
             nested.extend(paths("text", &t.extra));
             if let Some(f) = &t.format {
-                let bag = match f {
-                    TextFormat::Text { extra } | TextFormat::JsonObject { extra } => extra,
-                    TextFormat::JsonSchema { extra, .. } => extra,
-                };
-                nested.extend(paths("text.format", bag));
+                nested.extend(paths("text.format", f.extra()));
             }
         }
         (&self.extra, nested)
@@ -672,44 +640,6 @@ fn resolve_choice(
     Ok((true, ToolChoice::Function(name.to_string()), val))
 }
 
-/// Extracts structured output format and echoed `text` field.
-fn parse_text(spec: Option<TextSpec>) -> (Option<Format>, Value) {
-    let Some(spec) = spec else {
-        return (None, json!({"format": {"type": "text"}}));
-    };
-    let (format, echoed_fmt) = match spec.format {
-        None | Some(TextFormat::Text { .. }) => (None, json!({"type": "text"})),
-        Some(TextFormat::JsonObject { .. }) => {
-            (Some(Format::Object), json!({"type": "json_object"}))
-        }
-        Some(TextFormat::JsonSchema {
-            name,
-            schema,
-            description,
-            strict,
-            ..
-        }) => {
-            let mut m = Map::new();
-            m.insert("type".into(), json!("json_schema"));
-            m.insert("name".into(), Value::String(name));
-            m.insert("schema".into(), schema.clone());
-            if let Some(d) = description {
-                m.insert("description".into(), Value::String(d));
-            }
-            if let Some(s) = strict {
-                m.insert("strict".into(), Value::Bool(s));
-            }
-            (Some(Format::Schema(schema)), Value::Object(m))
-        }
-    };
-    let mut out = Map::new();
-    out.insert("format".into(), echoed_fmt);
-    if let Some(v) = spec.verbosity {
-        out.insert("verbosity".into(), Value::String(v));
-    }
-    (format, Value::Object(out))
-}
-
 struct Started {
     meta: Meta,
     stream: bool,
@@ -798,14 +728,23 @@ fn start(
     let mut parser = parser.map(|p| p.with_tools(active_tools));
     let sampling = sampling!(model, req)?;
     let asked = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let (mut think, mut effort) =
-        tessera_chat::choose_effort(None, asked, model.default_effort.as_deref());
-    let guided = format.is_some();
-    crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
-    crate::starve_think(model, req.thinking_budget, &mut think, &mut effort);
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
+    let mk_on = req.mongrel_kv.is_some();
+    let guided = format.is_some();
+    let (think, effort) = crate::mongrel::resp_effort(
+        model,
+        mk_on,
+        (
+            req.previous_response_id.as_deref(),
+            asked,
+            summary.as_deref(),
+        ),
+        req.thinking_budget,
+        guided,
+        &mut parser,
+    )?;
     let (mut msgs, images) = to_messages(req.instructions.as_deref(), &input_items)?;
-    if let Some(recall) = &model.recall {
+    if !mk_on && let Some(recall) = &model.recall {
         recall.augment_messages(&mut msgs);
     }
     let options = RenderOptions {
@@ -818,12 +757,22 @@ fn start(
         .render_multimodal(&msgs, &options)
         .map_err(|e| bad(e.to_string(), "input"))?;
     let images = crate::reorder_images(images, &order).map_err(|e| bad(e, "input"))?;
-    let off = think == Some(false) && tool_choice == ToolChoice::Auto;
-    let off = (off, !active_tools.is_empty() && !guided);
-    let thinking_budget =
-        crate::skip_thinking(model, off, &mut rendered, req.thinking_budget).filter(|_| !guided);
+    let off = (
+        think == Some(false) && tool_choice == ToolChoice::Auto,
+        !active_tools.is_empty() && !guided,
+    );
+    let thinking_budget = crate::skip_thinking(model, off, &mut rendered, req.thinking_budget)
+        .filter(|_| !guided && !mk_on);
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)?;
+    let mongrel = crate::mongrel::prep_resp(
+        model,
+        req.mongrel_kv.as_ref(),
+        &request.body,
+        &msgs,
+        !images.is_empty(),
+        thinking,
+    )?;
     let prompt = model
         .tokens
         .encode_chat(&rendered)
@@ -833,8 +782,8 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "input"));
     }
-    let limit = req.max_output_tokens;
-    let max_tokens = budget(model, prompt.len(), limit, "max_output_tokens")?;
+    let used = prompt.len() + crate::mongrel::prefix_len(mongrel.as_deref());
+    let max_tokens = budget(model, used, req.max_output_tokens, "max_output_tokens")?;
     let parallel_tools = req.parallel_tool_calls.unwrap_or(true);
     let params = Params {
         max_tokens,
@@ -848,6 +797,7 @@ fn start(
         parallel_tool_calls: parallel_tools,
         thinking_budget,
         cancel: Some(cancel.clone()),
+        mongrel,
         ..Params::default()
     };
     let input_tokens = prompt.len();

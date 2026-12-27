@@ -190,6 +190,7 @@ tessera-tree-kda = { path = "engine/rules/tree-kda" }
 tessera-turns = { path = "engine/ir/turns" }
 tessera-wasm = { path = "engine/rules/wasm" }
 tessera-publish = { path = "tools/publish" }
+mongrelkv = { path = "../mongrelkv/rust" }
 
 # Line tables keep backtraces readable and keep target/ small.
 [profile.dev]

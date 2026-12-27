@@ -215,6 +215,7 @@ struct Input {
     stream: bool,
     #[serde(default, deserialize_with = "thinking_budget")]
     thinking_budget: Option<u32>,
+    mongrel_kv: Option<crate::mongrel::MongrelAsk>,
 }
 
 enum ResultBody {
@@ -507,10 +508,10 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         .output_config
         .as_ref()
         .and_then(|c| c.effort.as_deref());
-    let (mut think, mut effort) =
-        tessera_chat::choose_effort(think, asked_effort, model.default_effort.as_deref());
     let asked = input.thinking_budget.or(enabled_budget);
-    crate::starve_think(model, asked, &mut think, &mut effort);
+    let mk_on = input.mongrel_kv.is_some();
+    let (mut think, mut effort) =
+        crate::mongrel::msg_effort(model, mk_on, think, asked_effort, asked).map_err(Fail::bad)?;
     // Below 4 tokens there is no room to close thinking.
     let budget = asked.or(model.default_thinking_budget);
     let tight = budget.is_none_or(|n| n as usize >= input.max_tokens - 1);
@@ -529,7 +530,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         )
         .map_err(|(msg, _)| Fail::bad(msg))?;
     let (mut msgs, images) = convert(input.system, input.messages)?;
-    if let Some(recall) = &model.recall {
+    if !mk_on && let Some(recall) = &model.recall {
         recall.augment_messages(&mut msgs);
     }
     let options = RenderOptions {
@@ -546,10 +547,20 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         think == Some(false) && tool_choice == ToolChoice::Auto,
         !tools.is_empty(),
     );
-    let mut thinking_budget = crate::skip_thinking(model, off, &mut rendered, asked);
+    let mut thinking_budget =
+        crate::skip_thinking(model, off, &mut rendered, asked).filter(|_| !mk_on);
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)
             .map_err(|e| Fail::bad(e.message))?;
+    let mongrel = crate::mongrel::prep_msg(
+        model,
+        input.mongrel_kv.as_ref(),
+        &request.body,
+        &msgs,
+        !images.is_empty(),
+        thinking,
+    )
+    .map_err(Fail::bad)?;
     // Leave room to close thinking and start the answer.
     if thinking_budget.is_none_or(|n| n as usize >= input.max_tokens - 1)
         && think != Some(false)
@@ -567,7 +578,8 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         .map_err(|e| Fail::bad(e.to_string()))?;
     let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
         .map_err(|e| Fail::bad(e.to_string()))?;
-    let (len, max, ctx) = (prompt.len(), input.max_tokens, model.info.context);
+    let len = prompt.len() + crate::mongrel::prefix_len(mongrel.as_deref());
+    let (max, ctx) = (input.max_tokens, model.info.context);
     if max > ctx.saturating_sub(len) {
         return Err(Fail::bad(format!(
             "prompt ({len}) + max_tokens ({max}) exceeds context ({ctx})"
@@ -585,6 +597,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         parallel_tool_calls: input.tool_choice.as_ref().is_none_or(Choice::parallel),
         thinking_budget,
         cancel: Some(cancel.clone()),
+        mongrel,
         ..Params::default()
     };
     let (sink, steps) = mpsc::channel();

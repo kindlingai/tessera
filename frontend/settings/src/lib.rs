@@ -247,6 +247,7 @@ pub fn env_vars() -> Vec<String> {
         "MODEL_LOADER_LOCAL_TOKEN",
         "MODEL_LOADER_MODEL",
         "MODEL_LOADER_STORE",
+        "MONGREL_KV_HMAC_KEY_HEX",
         "SPARK_ATTIC_KEY_FILE",
         "SPARK_ATTIC_SOCK",
     ] {
@@ -711,6 +712,14 @@ pub fn voices_dir() -> PathBuf {
         Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
         _ => std::env::temp_dir().join("tessera-voices"),
     }
+}
+
+/// Optional MongrelKV HMAC hex key from `MONGREL_KV_HMAC_KEY_HEX`.
+#[allow(clippy::disallowed_methods, reason = "the one sanctioned reader")]
+pub fn mongrel_hmac_key() -> Option<String> {
+    std::env::var("MONGREL_KV_HMAC_KEY_HEX")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
 }
 
 /// Optional check directory, honoring `TESSERA_CHECK`.

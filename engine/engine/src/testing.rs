@@ -339,6 +339,19 @@ pub fn copy_from_hook(
 
 pub use tessera_mem::{Backing, Buffer, Error as MemError, View};
 
+/// Reads kept buffer `kept_id` and its layout metadata.
+pub fn read_kept(engine: &mut Engine, kept_id: u32) -> (Vec<f32>, tessera_lower::KeptInfo) {
+    let plan = engine.runner.plan();
+    let idx = plan
+        .kept
+        .iter()
+        .position(|&(id, _)| id == kept_id)
+        .expect("kept slot");
+    let slot = plan.kept[idx].1;
+    let info = plan.kept_info[idx];
+    (engine.read_floats(slot, slot.len).unwrap(), info)
+}
+
 pub fn with_ready_ranks(
     graph: fn() -> Graph,
     recipe: &Recipe,

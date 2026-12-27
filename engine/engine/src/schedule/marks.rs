@@ -186,6 +186,9 @@ impl Batch<'_> {
         }
         owners.iter().all(|&(at, _)| {
             let seq = &self.active[at];
+            if seq.request.mongrel.is_some() {
+                return false;
+            }
             let n = rows.iter().filter(|r| r.slot == seq.slot).count();
             let end = seq.fed + n;
             let hits = |bs: &[usize]| bs.iter().any(|&b| b >= end && b < end + tail);
@@ -214,7 +217,7 @@ impl Batch<'_> {
     /// Saves the slot snapshot when `snap`, then any due mark.
     pub(super) fn save_points(&mut self, at: usize, snap: bool) -> Result<(), Error> {
         let seq = &self.active[at];
-        if seq.fed < self.slot_floor[seq.slot as usize] {
+        if seq.request.mongrel.is_some() || seq.fed < self.slot_floor[seq.slot as usize] {
             return Ok(());
         }
         if snap {

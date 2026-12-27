@@ -1466,6 +1466,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mongrelkv"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+]
+
+[[package]]
 name = "monostate"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3334,6 +3347,7 @@ version = "0.1.0"
 name = "tessera-engine"
 version = "0.1.0"
 dependencies = [
+ "mongrelkv",
  "tessera-codec",
  "tessera-codec-ds41",
  "tessera-codec-glm53",
@@ -3384,6 +3398,7 @@ dependencies = [
 name = "tessera-engine-forward"
 version = "0.1.0"
 dependencies = [
+ "mongrelkv",
  "serde",
  "tessera-engine-hooks",
  "tessera-engine-settings",
@@ -3404,7 +3419,10 @@ dependencies = [
 name = "tessera-engine-hooks"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "mongrelkv",
  "serde",
+ "serde_json",
  "sha2",
  "tessera-codegen",
  "tessera-engine-comm",
