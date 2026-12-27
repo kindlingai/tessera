@@ -3,7 +3,10 @@
 #[test]
 fn knobs_and_bounds() {
     let mut kn = tessera_lower::Knobs::default();
-    for (k, v) in [("cuda_picked_mxfp4:evict", 3), ("cuda_picked_mxfp4:bf16_narrow_n", 1025)] {
+    for (k, v) in [
+        ("cuda_picked_mxfp4:evict", 3),
+        ("cuda_picked_mxfp4:bf16_narrow_n", 1025),
+    ] {
         assert!(kn.set(k, v).is_err());
     }
 }
