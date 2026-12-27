@@ -39,7 +39,7 @@ impl Graph {
         &self.nodes[id.0 as usize]
     }
 
-    /// The largest size of dimension `name`, if the graph declares it.
+    /// Largest size of dimension `name`, if the graph declares it.
     pub fn dim_max(&self, name: DimName) -> Option<u64> {
         self.dims
             .iter()

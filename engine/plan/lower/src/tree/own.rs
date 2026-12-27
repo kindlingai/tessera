@@ -58,7 +58,7 @@ pub fn sliding_ring_slack(g: &Graph) -> usize {
     slack.min().unwrap_or(usize::MAX)
 }
 
-/// The error for an axis of `n` that `parts` cannot split.
+/// Error when `parts` does not split axis `axis` of `n`.
 pub(crate) fn bad_split(axis: usize, n: &tessera_graph::Node, parts: &Parts) -> Error {
     let shape = n.ty.shape.clone();
     Size::Split {
