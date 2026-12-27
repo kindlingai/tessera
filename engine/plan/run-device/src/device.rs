@@ -44,6 +44,8 @@ pub(crate) mod replay_test;
 mod sample;
 mod shelf;
 pub(crate) mod split_ar;
+#[cfg(test)]
+mod split_ar_test;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;
@@ -75,7 +77,7 @@ pub(crate) struct Runner<D: Device> {
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
-    graphs: Lru<GraphKey, GraphSet<D::Graph>>,
+    pub(crate) graphs: Lru<GraphKey, GraphSet<D::Graph>>,
     /// Drained graphs waiting on stream sync before drop.
     evicted: Vec<D::Graph>,
     /// Replaced buffers waiting on graph eviction and sync.
@@ -122,7 +124,7 @@ pub(crate) struct Runner<D: Device> {
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
     /// Per-slot device and host-landmark snapshots of recurrent kept state.
-    snaps: crate::kv::StateSnaps<D>,
+    pub(crate) snaps: crate::kv::StateSnaps<D>,
     /// Reusable device stash for suspended prefill slice spans.
     pub(crate) stash: crate::frame::FrameStash<D>,
     /// Reusable per-slot device buffers for skipped target taps.
@@ -557,7 +559,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .enumerate()
             .map(|(k, s)| split.lane_of(k, s))
             .collect();
-        let wait_of: Vec<Option<usize>> = (0..ordered.len()).map(|k| split.wait_for(k)).collect();
+        let wait_of: Vec<Option<usize>> = (0..ordered.len())
+            .map(|k| split.wait_for_hazard(k))
+            .collect();
         let sync = match self.ctx.has_lanes() && self.ctx.active_lane() == 0 {
             true => LaneSync::plan_with(&ordered, &eff_lanes, &wait_of, turns),
             false => LaneSync::default(),
@@ -575,43 +579,31 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
         let run = (|| -> Result<(), Capture> {
+            let mut exec = split_ar::StepCtx {
+                runner: self,
+                order: &order,
+                ordered: &ordered,
+                sync: &sync,
+                split: &split,
+                direct: &mut direct,
+                waves: &mut waves,
+                stamps,
+                len,
+            };
             let mut at = 0usize;
             while at < order.len() {
                 let (rel, i, step) = order[at];
                 let lane = eff_lanes[at];
                 sync.before(self.ctx, at, lane)?;
                 let Some(i) = i else {
-                    bar(waves.before(&ordered, at, true))?;
+                    bar(exec.waves.before(&ordered, at, true))?;
                     self.stage(step, stamps.map(|st| (st, rel)))?;
-                    bar(waves.reset(at + 1))?;
+                    bar(exec.waves.reset(at + 1))?;
                     sync.after(self.ctx, at, lane)?;
                     at += 1;
                     continue;
                 };
-                let (sp, fused_next, wait_fused) = split_ar::run_step(
-                    self,
-                    &order,
-                    &ordered,
-                    &sync,
-                    &split,
-                    &mut direct,
-                    &mut waves,
-                    stamps,
-                    at,
-                    i,
-                    sums.as_deref_mut(),
-                )?;
-                let (advance, last_rel) = fused_next.map_or((1, None), |(s, r)| (1 + s, Some(r)));
-                bar(sp && waves.reset(at + advance))?;
-                split_ar::stamp_end(
-                    self.ctx,
-                    stamps,
-                    sync.active,
-                    wait_fused,
-                    last_rel,
-                    rel,
-                    len,
-                )?;
+                let advance = exec.run_step(at, i, sums.as_deref_mut())?;
                 for d in 0..advance {
                     sync.after(self.ctx, at + d, lane)?;
                 }
@@ -901,12 +893,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.kv.copy(&self.base.held, &self.base.plan, kind, p)
     }
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        self.check_ready()?;
-        if !save {
-            return self.restore_state(slot, slot, snap);
-        }
-        let ptr = |s| device_buf::<D>(self.base.held.get(s)).device_ptr();
-        crate::kv::save_dev_state(self.ctx, &self.base.plan, slot, snap, &mut self.snaps, ptr)
+        self.copy_state_dev(slot, snap, save)
     }
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;
