@@ -313,6 +313,29 @@
       }
     },
     {
+      "kind": "parse",
+      "name": "deepseek_stream_split_name",
+      "parser": {
+        "format": "deepseek"
+      },
+      "chunks": [
+        "<｜tool▁calls▁begin｜>",
+        "<｜tool▁call▁begin｜>",
+        "function<｜tool▁sep｜>",
+        "fetch",
+        "_url\n```json\n{}\n```<｜tool▁call▁end｜>",
+        "<｜tool▁calls▁end｜>"
+      ],
+      "want": {
+        "tool_calls": [
+          {
+            "name": "fetch_url",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
       "kind": "parser",
       "name": "ergo_parser_meta",
       "parser": {
@@ -474,6 +497,29 @@
           true
         ]
       ]
+    },
+    {
+      "kind": "parse",
+      "name": "gemma4_stream_closer_in_string",
+      "parser": {
+        "format": "gemma4"
+      },
+      "chunks": [
+        "<|tool_call>call:edit{code:<|\"|>a",
+        "<tool_call|>",
+        "b<|\"|>}<tool_call|>"
+      ],
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "edit",
+            "arguments": {
+              "code": "a<tool_call|>b"
+            }
+          }
+        ]
+      }
     },
     {
       "kind": "parse",
