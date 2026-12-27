@@ -15,6 +15,7 @@
 <tr><td><a href="cuda-fitq">cuda-fitq/</a></td><td>tessera-cuda-fitq</td><td>CUDA FITQ 1.0 dense and MoE kernels and lowering rules</td></tr>
 <tr><td><a href="cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA GQA-256, D=512 GQA and shared ReLU^2 kernels</td></tr>
 <tr><td><a href="cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
+<tr><td><a href="cuda-indexer">cuda-indexer/</a></td><td>tessera-cuda-indexer</td><td>CUDA group-indexer and tree-indexer kernels, registered as lowering rules</td></tr>
 <tr><td><a href="cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA int8/fp8 group and batched matmul, grouped MXFP4 MoE and EP balance</td></tr>
 <tr><td><a href="cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td><a href="cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
@@ -42,6 +43,7 @@
 <tr><td><a href="metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention and indexer kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-attention-tx">metal-attention-tx/</a></td><td>tessera-metal-attention-tx</td><td>Metal 4 tensor-op kernels for attention and group indexing</td></tr>
 <tr><td><a href="metal-delta">metal-delta/</a></td><td>tessera-metal-delta</td><td>Metal Gated DeltaNet, KDA and causal conv kernels, registered as lowering rules</td></tr>
+<tr><td><a href="metal-flash">metal-flash/</a></td><td>tessera-metal-flash</td><td>Metal flash attention kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, stacked and MoE kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
