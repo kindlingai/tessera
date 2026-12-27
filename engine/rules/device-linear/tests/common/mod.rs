@@ -5,10 +5,10 @@ use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, St
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Plan, Platform, Settings, Weight};
+pub(crate) use tessera_rule_cases::cases;
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, push_node};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-pub(crate) use tessera_rule_cases::cases;
 /// Returns `(settings, platform)` when CUDA is selected and available.
 pub fn cuda_platform() -> Option<(Settings, Platform)> {
     tessera_rule_cases::testing::cuda::cuda_runner()
