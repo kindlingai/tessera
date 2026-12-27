@@ -4,14 +4,16 @@ use tessera_attention as _;
 use tessera_cuda_attention as _;
 
 use std::collections::BTreeSet;
+use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, FP8_FORM, Load, Pins};
 use tessera_lower::{COMMIT, Device, Limits, PEEK, lower};
-use tessera_rule_cases::testing::cuda::{cuda_runner, find_step};
+use tessera_rule_cases::testing::cuda::find_step;
 use tessera_run::{Run, open};
+use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{GroupStep, group_step};
 use tessera_testkit::{Noise, x_pair_of};
 
@@ -109,7 +111,10 @@ fn group_pool_nonorm() {
 }
 
 fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overlap: f64, eps: f32) {
-    let Some((settings, platform)) = cuda_runner() else {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
     let (seqs, ctx, group_topk, cand_topk) = (2u64, 384u64, 6u64, 24usize);
@@ -122,6 +127,9 @@ fn check_group_index_parity(heads: u64, kept_form: &'static dyn Load, min_overla
         }
     }
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
+
+    let probe = lower(&g, 0, &sizes(1), &Device::guess(&settings)).unwrap();
+    let platform = open(probe, &settings).unwrap().platform();
     if platform.fp16_tile().is_none() {
         return;
     }
@@ -339,9 +347,21 @@ fn group_tree_cuda_parity() {
             find_step(&plan, "fast_group_tree_pool");
         }
     }
-    let Some((settings, platform)) = cuda_runner() else {
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
+    let g0 = tree_index_graph(32, 256, 6, 24);
+    let probe = lower(
+        &g0,
+        0,
+        &[(Rows, 1), (Seqs, 1), (Context, 256)],
+        &Device::guess(&settings),
+    )
+    .unwrap();
+    let platform = open(probe, &settings).unwrap().platform();
     if platform.fp16_tile().is_none() {
         return;
     }

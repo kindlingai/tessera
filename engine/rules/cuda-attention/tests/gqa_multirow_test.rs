@@ -12,7 +12,7 @@ use tessera_lower::form::{
     BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, NVFP4_FORM, NVFP4_G16_FORM,
 };
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
-use tessera_rule_cases::testing::cuda::{cuda_runner, cuda_runs, find_step, step_entry};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
 use tessera_rule_cases::testing::{close, run_step, test_platform};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -64,9 +64,20 @@ fn gqa_graph(seqs: u64, ctx: u64, max_rows: u64, heads: u64, kv_heads: u64, mask
 }
 
 fn cuda_live() -> Option<(Settings, Platform)> {
-    let live = cuda_runner()?;
-    live.1.fp16_tile()?;
-    Some(live)
+    if picked() != Some(Backend::Cuda) {
+        return None;
+    }
+    let settings = cuda_runs().into_iter().next()?;
+    let probe = lower(
+        &gqa_graph(1, 64, 8, 16, 4, Mask::Causal),
+        0,
+        &[(Context, 64), (Rows, 1)],
+        &Device::guess(&settings),
+    )
+    .unwrap();
+    let platform = open(probe, &settings).unwrap().platform();
+    platform.fp16_tile()?;
+    Some((settings, platform))
 }
 
 /// Opens `g` live after a check that it picks `want_entry`.
