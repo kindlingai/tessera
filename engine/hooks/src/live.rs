@@ -238,10 +238,6 @@ impl Live {
         self.tap.take()
     }
 
-    pub fn set_tap(&mut self, tap: Option<Vec<f32>>) {
-        self.tap = tap;
-    }
-
     pub fn bump_peak(&mut self, peak: usize) {
         self.peak = self.peak.max(peak);
     }
