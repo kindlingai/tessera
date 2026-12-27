@@ -172,7 +172,7 @@ fn gather_source(k: &Gather) -> Source {
     launches = kept_launches,
     shape = Shape::Line(self.rows * self.keys * (self.feat / self.vector as usize)),
 )]
-pub struct KeptGather {
+pub(crate) struct KeptGather {
     pub rows: usize,
     pub vector: u32,
     pub keys: usize,
