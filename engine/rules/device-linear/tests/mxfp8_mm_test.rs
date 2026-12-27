@@ -120,8 +120,7 @@ fn mxfp8_small_batch_smem() {
 }
 #[test]
 fn cuda_mxfp8_mm_parity() {
-    let Some((settings, platform)) = cuda_runner().filter(|(_, p)| p.fp16_tile().is_some())
-    else {
+    let Some((settings, platform)) = cuda_runner().filter(|(_, p)| p.fp16_tile().is_some()) else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
@@ -339,8 +338,7 @@ fn cuda_mxfp8_multi_k2304() {
         assert_eq!(step.kernel.source().entry(), "tessera_mm_mxfp8_r8_m3_sk");
         assert!(!plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
     }
-    let Some((settings, platform)) = cuda_runner().filter(|(_, p)| p.fp16_tile().is_some())
-    else {
+    let Some((settings, platform)) = cuda_runner().filter(|(_, p)| p.fp16_tile().is_some()) else {
         return;
     };
     let k256_m3_sk = "tessera_mm_mxfp8_r32_mx8_k256_m3_sk";
