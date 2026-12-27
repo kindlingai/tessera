@@ -67,9 +67,11 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-delta">cuda-delta/</a></td><td>tessera-cuda-delta</td><td>CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-dflash">cuda-dflash/</a></td><td>tessera-cuda-dflash</td><td>CUDA fused DFlash bridge, refine, and selector kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-ds41">cuda-ds41/</a></td><td>tessera-cuda-ds41</td><td>CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooling</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-ds41-route">cuda-ds41-route/</a></td><td>tessera-cuda-ds41-route</td><td>CUDA Blackwell rules for DeepSeek-V4.1 routing, engram and RoPE tails</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-fitq">cuda-fitq/</a></td><td>tessera-cuda-fitq</td><td>CUDA FITQ 1.0 dense and MoE kernels and lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA GQA-256, D=512 GQA, shared ReLU^2 and small matmul kernels</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
+<tr><td>&emsp;<a href="rules/cuda-indexer">cuda-indexer/</a></td><td>tessera-cuda-indexer</td><td>CUDA group-indexer and tree-indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA int8/fp8 group and batched matmul, grouped MXFP4 MoE and EP balance</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
@@ -96,6 +98,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-attention-tx">metal-attention-tx/</a></td><td>tessera-metal-attention-tx</td><td>Metal 4 tensor-op kernels for attention and group indexing</td></tr>
 <tr><td>&emsp;<a href="rules/metal-delta">metal-delta/</a></td><td>tessera-metal-delta</td><td>Metal Gated DeltaNet, KDA and causal conv kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/metal-flash">metal-flash/</a></td><td>tessera-metal-flash</td><td>Metal flash attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, stacked and MoE kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
