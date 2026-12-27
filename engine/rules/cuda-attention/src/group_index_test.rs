@@ -1,13 +1,12 @@
 use super::group_index::{QT_SMEM, gi_source};
 use tessera_device::{Backend, needs};
-use tessera_gpukit::backend::picked;
 use tessera_interp::Tensor;
 use tessera_lower::form::U32_FORM;
 use tessera_lower::{
     Arg, Kernel, KernelRef, Launch, Needs, Output, Plan, Shape, Slot, Source, Step,
 };
+use tessera_rule_cases::testing::cuda::cuda_settings;
 use tessera_run::{open, testing::step};
-use tessera_run_device::testing::runs;
 
 #[derive(Debug)]
 struct SelectProbe([usize; 5]);
@@ -59,10 +58,7 @@ fn ref_select(scores: &[f32], [rows, comp, rat, gtk, ctk]: [usize; 5]) -> Vec<us
 
 #[test]
 fn radix_select_parity() {
-    let Some(set) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-    else {
+    let Some(set) = cuda_settings() else {
         return;
     };
     let (rows, rat, gtk, ctk) = (64usize, 4usize, 512usize, 2048usize);
