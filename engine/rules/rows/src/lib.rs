@@ -32,6 +32,7 @@ pub use norm::{RowCfg, slice_under};
 
 pub(crate) use tessera_lower::form::{WIDE, io_name};
 pub(crate) use tessera_lower::plan_target;
+
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::module::Target;
 use tessera_lower::sites::Stage;
@@ -96,7 +97,11 @@ macro_rules! stage_rule {
         ) -> Option<Vec<tessera_lower::Draft>> {
             let site: tessera_lower::sites::Stage = tree.site(at)?;
             let kernel = $crate::at_stage(tree, &site, $kernel)?;
-            Some(vec![tessera_lower::Draft::new(kernel, site.reads(), site.len)])
+            Some(vec![tessera_lower::Draft::new(
+                kernel,
+                site.reads(),
+                site.len,
+            )])
         }
 
         tessera_lower::rule!($name, propose);
