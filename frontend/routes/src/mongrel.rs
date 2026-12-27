@@ -226,6 +226,7 @@ pub(crate) fn verify_ask(
         expected_crc32: ask.expected_crc32,
         expected_sha256: ask.expected_sha256.clone(),
         system_sha256: bound_sys,
+        pin_system: ask.system_prompt_sha256.is_some(),
         base_fp: ask.base_fingerprint.clone(),
         tenant_id: ask.tenant_id.clone(),
         rope_base: ask.rope_base,
@@ -317,6 +318,7 @@ const BUDGET_KEYS: &[&str] = &[
     "thinking_budget",
     "thinking_budget_tokens",
     "thinking_token_budget",
+    "max_thinking_tokens",
     "reasoning_budget",
     "reasoning_budget_tokens",
     "reasoning_max_tokens",
@@ -351,11 +353,14 @@ fn thinking_val_off(val: &Value) -> bool {
 fn reasoning_val_off(val: &Value) -> bool {
     match val {
         Value::Null | Value::Bool(false) => true,
-        Value::Object(m) => m.iter().all(|(k, v)| match k.as_str() {
-            "effort" => effort_val_off(v),
-            "summary" => v.is_null(),
-            _ => false,
-        }),
+        Value::Object(m) => {
+            !m.is_empty()
+                && m.iter().all(|(k, v)| match k.as_str() {
+                    "effort" => effort_val_off(v),
+                    "summary" => v.is_null(),
+                    _ => false,
+                })
+        }
         _ => false,
     }
 }
@@ -389,6 +394,9 @@ fn check_think_obj(obj: &Map<String, Value>, param: &str) -> Result<(), Refusal>
         .is_some_and(|v| !effort_val_off(v))
     {
         return Err(bad("mongrel_kv requires reasoning_effort disabled", param));
+    }
+    if obj.get("effort").is_some_and(|v| !effort_val_off(v)) {
+        return Err(bad("mongrel_kv requires effort disabled", param));
     }
     if obj.get("output_config").is_some_and(|v| !output_cfg_off(v)) {
         return Err(bad(

@@ -191,6 +191,7 @@ pub struct MongrelRequest {
     pub expected_crc32: Option<u32>,
     pub expected_sha256: Option<String>,
     pub system_sha256: Option<String>,
+    pub pin_system: bool,
     pub base_fp: Option<String>,
     pub tenant_id: Option<String>,
     pub rope_base: Option<f64>,
@@ -314,6 +315,14 @@ fn merge_policy(
         }
         p.expected_sha256 = Some(sha.clone());
     }
+    if req.base_fp.is_some() {
+        p.require_manifest = true;
+        p.require_base_fingerprint = true;
+    }
+    if req.pin_system {
+        p.require_manifest = true;
+        p.require_system_prompt_sha256 = true;
+    }
     Ok(p)
 }
 
@@ -352,6 +361,26 @@ pub fn verify_bytes(
 ) -> Result<MongrelPage, MongrelError> {
     let format = PageFormat::detect(blob)?;
     let page_sha256 = sha256_hex(blob);
+    if req.base_fp.is_some()
+        && manifest
+            .as_ref()
+            .and_then(|m| m.base_fingerprint.as_ref()?.vo_basis_sha256.as_ref())
+            .is_none()
+    {
+        return Err(MongrelError::Security(
+            "base_fingerprint pin requires manifest with vo_basis_sha256".into(),
+        ));
+    }
+    if req.pin_system
+        && manifest
+            .as_ref()
+            .and_then(|m| m.system_prompt_sha256.as_ref())
+            .is_none()
+    {
+        return Err(MongrelError::Security(
+            "system_prompt_sha256 pin requires manifest with system_prompt_sha256".into(),
+        ));
+    }
     let man_origin = manifest.as_ref().and_then(|m| m.captured_token_origin);
     if let (Some(r), Some(m)) = (req.captured_origin, man_origin)
         && r != m
@@ -400,16 +429,9 @@ pub fn verify_bytes(
             if page.n_tokens == 0 {
                 return Err(MongrelError::Validation("MKKV n_tokens == 0".into()));
             }
-            let origin_tag;
-            let refs: Vec<&str> = if captured_origin != 0 {
-                origin_tag = format!("origin:{captured_origin}");
-                vec![page_sha256.as_str(), origin_tag.as_str()]
-            } else {
-                vec![page_sha256.as_str()]
-            };
             let isolation_salt = try_compute_prefix_cache_isolation_salt(
                 tenant,
-                &refs,
+                &[page_sha256.as_str()],
                 eff_sys,
                 eff_bfp,
                 req.pos_offset,

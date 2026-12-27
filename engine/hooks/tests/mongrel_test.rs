@@ -120,6 +120,38 @@ fn security_and_conformance() {
         )
         .is_err()
     );
+    // Explicit base_fingerprint or system_prompt_sha256 pins reject manifest-less pages.
+    let fp_pin = MongrelRequest {
+        page_path: p_path.clone(),
+        base_fp: Some("a".repeat(64)),
+        ..MongrelRequest::default()
+    };
+    assert!(load_page(&fp_pin, &cfg).is_err());
+    let sys_pin = MongrelRequest {
+        page_path: p_path.clone(),
+        system_sha256: Some(sha256_hex(b"sys")),
+        pin_system: true,
+        ..MongrelRequest::default()
+    };
+    assert!(load_page(&sys_pin, &cfg).is_err());
+    // Non-zero captured_origin still keeps normative section-5 salt transcript.
+    let orig = verify_bytes(
+        &blob,
+        None,
+        None,
+        &MongrelRequest {
+            page_path: p_path.clone(),
+            captured_origin: Some(4),
+            ..MongrelRequest::default()
+        },
+        &cfg,
+        &PageSecurityPolicy::default(),
+    )
+    .unwrap();
+    let expected_salt =
+        try_compute_prefix_cache_isolation_salt("", &[sha256_hex(&blob).as_str()], None, None, 0)
+            .unwrap();
+    assert_eq!(orig.isolation_salt, expected_salt);
 
     #[cfg(unix)]
     {
