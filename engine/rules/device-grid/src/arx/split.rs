@@ -194,6 +194,12 @@ pub(crate) fn can_rs_norm(rows: usize, width: usize, wire: DType, ranks: usize) 
         && (wire != DType::Fp8 || (piece_rows * width).is_multiple_of(1024))
 }
 
+type WiredPair<'a, D> = (
+    &'a [<D as Device>::Kernel; 3],
+    &'a [<D as Device>::Kernel; 3],
+);
+type WiredFp4<'a, D> = Option<&'a [<D as Device>::Kernel; 2]>;
+
 /// Compiled split-phase ARX send and wait kernels.
 pub(super) struct SplitKernels<D: Device> {
     pub one_send: [D::Kernel; 3],
@@ -724,35 +730,80 @@ where
         self.gr_max_part(op).is_some()
     }
 
-    pub(super) fn launch_gr_send(&mut self, op: SliceOp) -> Result<bool, Error> {
-        let Some(max_part) = self.gr_max_part(op) else {
-            return Ok(false);
-        };
+    fn launch_slice_send(
+        &mut self,
+        op: SliceOp,
+        max_part: u32,
+        is_gr: bool,
+        (lanes, grid): (u32, u32),
+    ) -> Result<bool, Error> {
         let Some(sp) = self.split.as_ref() else {
             return Ok(false);
         };
-        let n = u32::try_from(op.len).map_err(|_| Error::Plan("arx split gr too long".into()))?;
-        let (lanes, grid) = self.gr_launch_cfg(op, max_part);
+        let len =
+            u32::try_from(op.len).map_err(|_| Error::Plan("arx split slice too long".into()))?;
         let mut args = KernelArgs::new();
         args.u64(self.mem.send)
             .u64(self.mem.ctl)
             .device_ptr(self.state.device_ptr())
             .device_ptr(self.blocks.device_ptr())
-            .u64(op.from)
-            .u32(n)
-            .u32(max_part)
-            .u32(lanes);
-        let fp4 = (max_part > 0)
-            .then(|| self.fp4.as_ref().and_then(|k| k.gr_send.as_ref()))
-            .flatten();
-        self.launch_wired(
-            (&sp.gr_send, &sp.gr_send_bf16),
-            fp4,
-            op.bf16,
-            op.wire,
-            grid,
-            &mut args,
-        )
+            .u64(op.from);
+        if is_gr {
+            args.u32(len).u32(max_part).u32(lanes);
+        } else {
+            args.u64(op.to)
+                .u32(len)
+                .u32(max_part)
+                .u32(self.mem.rank)
+                .u32(self.mem.ranks);
+        }
+        let (kernels, fp4) = self.slice_wired(sp, is_gr, max_part, true);
+        self.launch_wired(kernels, fp4, op.bf16, op.wire, grid, &mut args)
+    }
+
+    fn slice_wired<'a>(
+        &'a self,
+        sp: &'a SplitKernels<D>,
+        is_gr: bool,
+        max_part: u32,
+        send: bool,
+    ) -> (WiredPair<'a, D>, WiredFp4<'a, D>) {
+        let pair = match (is_gr, send) {
+            (true, true) => (&sp.gr_send, &sp.gr_send_bf16),
+            (true, false) => (&sp.gr_wait, &sp.gr_wait_bf16),
+            (false, true) => (&sp.rs_send, &sp.rs_send_bf16),
+            (false, false) => (&sp.rs_wait, &sp.rs_wait_bf16),
+        };
+        let fp4 = if is_gr {
+            (max_part > 0)
+                .then(|| {
+                    self.fp4.as_ref().and_then(|k| {
+                        if send {
+                            k.gr_send.as_ref()
+                        } else {
+                            k.gr_wait.as_ref()
+                        }
+                    })
+                })
+                .flatten()
+        } else {
+            self.fp4.as_ref().and_then(|k| {
+                if send {
+                    k.rs_send.as_ref()
+                } else {
+                    k.rs_wait.as_ref()
+                }
+            })
+        };
+        (pair, fp4)
+    }
+
+    pub(super) fn launch_gr_send(&mut self, op: SliceOp) -> Result<bool, Error> {
+        let Some(max_part) = self.gr_max_part(op) else {
+            return Ok(false);
+        };
+        let cfg = self.gr_launch_cfg(op, max_part);
+        self.launch_slice_send(op, max_part, true, cfg)
     }
 
     fn launch_slice_wait(
@@ -774,19 +825,7 @@ where
         }
         args.u32(max_part);
         self.finish_args_with(&mut args, lanes);
-        let (kernels, fp4) = if is_gr {
-            (
-                (&sp.gr_wait, &sp.gr_wait_bf16),
-                (max_part > 0)
-                    .then(|| self.fp4.as_ref().and_then(|k| k.gr_wait.as_ref()))
-                    .flatten(),
-            )
-        } else {
-            (
-                (&sp.rs_wait, &sp.rs_wait_bf16),
-                self.fp4.as_ref().and_then(|k| k.rs_wait.as_ref()),
-            )
-        };
+        let (kernels, fp4) = self.slice_wired(sp, is_gr, max_part, false);
         self.launch_wired(kernels, fp4, op.bf16, op.wire, grid, &mut args)
     }
 
@@ -823,31 +862,11 @@ where
     }
 
     pub(super) fn launch_rs_send(&mut self, op: SliceOp) -> Result<bool, Error> {
-        let (Some(max_part), Some(sp)) = (self.rs_max_part(op), self.split.as_ref()) else {
+        let Some(max_part) = self.rs_max_part(op) else {
             return Ok(false);
         };
-        let len = u32::try_from(op.len).map_err(|_| Error::Plan("arx split rs too long".into()))?;
-        let grid = self.rs_grid(op, max_part);
-        let mut args = KernelArgs::new();
-        args.u64(self.mem.send)
-            .u64(self.mem.ctl)
-            .device_ptr(self.state.device_ptr())
-            .device_ptr(self.blocks.device_ptr())
-            .u64(op.from)
-            .u64(op.to)
-            .u32(len)
-            .u32(max_part)
-            .u32(self.mem.rank)
-            .u32(self.mem.ranks);
-        let fp4 = self.fp4.as_ref().and_then(|k| k.rs_send.as_ref());
-        self.launch_wired(
-            (&sp.rs_send, &sp.rs_send_bf16),
-            fp4,
-            op.bf16,
-            op.wire,
-            grid,
-            &mut args,
-        )
+        let cfg = (self.mem.lanes, self.rs_grid(op, max_part));
+        self.launch_slice_send(op, max_part, false, cfg)
     }
 
     pub(super) fn launch_rs_wait(&mut self, op: SliceOp) -> Result<bool, Error> {
