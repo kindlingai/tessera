@@ -222,7 +222,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-mhc">cuda-mhc/</a></td><td>tessera-cuda-mhc</td><td>CUDA 4-stream mHC kernels, registered as lowering rules</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis and picked MXFP4</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA MoE kernels: picked MXFP4</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-bf16">cuda-rocm-bf16/</a></td><td>tessera-cuda-rocm-bf16</td><td>CUDA and ROCm BF16 decode projection kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA, Lightning Indexer and Gated DeltaNet lowering rules</td></tr>
@@ -230,6 +230,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-stacked-trellis">cuda-stacked-trellis/</a></td><td>tessera-cuda-stacked-trellis</td><td>CUDA stacked trellis matmul rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-moe">cuda-trellis-moe/</a></td><td>tessera-cuda-trellis-moe</td><td>CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-trellis-relu2">cuda-trellis-relu2/</a></td><td>tessera-cuda-trellis-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense, GEMV and stacked matmul rules</td></tr>
