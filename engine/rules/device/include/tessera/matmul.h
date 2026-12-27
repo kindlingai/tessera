@@ -264,6 +264,7 @@ TESSERA_FN void mx8_store8(void* xq, u32 m, u32 k, u32 row, u32 col, bool live, 
     if ((col & 127u) == 0u) xs[(u64(row >> 7u) * (k >> 7u) + (col >> 7u)) * 128ull + r] = sc;
 }
 
+#if defined(TESSERA_MX8_SHFL)
 struct Mx8Idx { u32 tid, wm, g, t, n_base, m_base, odd_g, lb_row, lb_half; };
 
 template <bool N16>
@@ -453,6 +454,7 @@ TESSERA_FN void store_1pass_bf16(
         }
     }
 }
+#endif
 #endif
 #endif
 

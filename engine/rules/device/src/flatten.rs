@@ -207,6 +207,15 @@ pub fn flatten(
     for cap in headers.iter().filter_map(|h| h.cap) {
         define(cap);
     }
+    if backend != Backend::Metal
+        && files.done.iter().any(|(_, t, _)| {
+            t.contains("mx8_compute_k64_shfl")
+                || t.contains("store_1pass_bf16")
+                || t.contains("mx8_cp_carry")
+        })
+    {
+        define("TESSERA_MX8_SHFL");
+    }
     let needs_pdl =
         backend != Backend::Metal && files.done.iter().any(|(_, t, _)| t.contains("TESSERA_PDL"));
     for (name, body) in &texts {
