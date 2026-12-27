@@ -21,7 +21,7 @@ fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
 }
 
 fn entry_step<'a>(p: &'a Plan, e: &str) -> &'a Step {
-    p.steps.iter().find(|s| s.kernel.source().entry() == e).unwrap()
+    (p.steps.iter()).find(|s| s.kernel.source().entry() == e).unwrap()
 }
 
 fn moe_cfg(dims: [usize; 5], bf16: bool, add_b: bool, hot: bool) -> mx4::MoeParity {

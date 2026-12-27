@@ -16,7 +16,8 @@ use tessera_rule_cases::testing::has_step;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
 
 fn graph(k: usize, n: usize, bf16: bool) -> Graph {
-    opt_bf16_x(linear(&[Dim::bounded(Rows, 4096)], k as u64, n as u64), bf16)
+    let g = linear(&[Dim::bounded(Rows, 4096)], k as u64, n as u64);
+    opt_bf16_x(g, bf16)
 }
 
 fn served(n: &str, g: usize, r: usize, k: usize) -> bool {

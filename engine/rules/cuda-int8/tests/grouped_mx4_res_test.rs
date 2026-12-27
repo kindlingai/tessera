@@ -12,8 +12,9 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins, named};
 use tessera_lower::{Compute, Device, L2Policy, Launching, Plan, Weight, lower};
 use tessera_rule_cases::testing::{
+    close,
     cuda::{mx_dev, pack_wt},
-    close, fixed_src,
+    fixed_src,
     mx4::{self, attach_down_mix, has_entry},
     run_on, tuned,
 };
@@ -93,7 +94,8 @@ fn dm256_tp_parity() {
             Tensor::f32(vec![n_rows, 2], [0.75, 0.25].repeat(n_rows)),
         ];
         let (a, b) = (run_on(p0, s, &ws, &ins), run_on(p2, s, &ws, &ins));
-        close(a.floats().unwrap(), b.floats().unwrap(), 1e-2, 0.99999, "tp");
+        let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
+        close(af, bf, 1e-2, 0.99999, "tp");
         if hid == 768 {
             let db = mk_dev(0).pinned(Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM));
             let pf = lower(&g, 0, &[(Rows, n_rows as u64)], &db).unwrap();
