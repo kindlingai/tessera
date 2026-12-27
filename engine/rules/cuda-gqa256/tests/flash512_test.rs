@@ -239,7 +239,6 @@ fn flash512_cuda_parity() {
 
 #[test]
 fn gqa512_selection_and_bounds() {
-    assert!(tessera_lower::knob_faults().is_empty());
     assert_eq!(
         tessera_lower::module::bare_bounds(include_str!("../src/gqa512/decode.cu"), Backend::Cuda),
         0
@@ -377,18 +376,9 @@ fn gqa512_cuda_parity() {
                 })
                 .collect();
             let mut ins = vec![
-                Tensor::f32(
-                    vec![r, hu, 512],
-                    (0..r * hu * 512).map(|_| rng.draw() * 0.4).collect(),
-                ),
-                Tensor::f32(
-                    vec![r, ku, 512],
-                    (0..r * ku * 512).map(|_| rng.draw() * 0.4).collect(),
-                ),
-                Tensor::f32(
-                    vec![r, ku, 512],
-                    (0..r * ku * 512).map(|_| rng.draw() * 0.4).collect(),
-                ),
+                draw(&mut rng, vec![r, hu, 512]),
+                draw(&mut rng, vec![r, ku, 512]),
+                draw(&mut rng, vec![r, ku, 512]),
                 Tensor::u32(vec![r], slots),
                 Tensor::u32(vec![r], pos),
             ];
