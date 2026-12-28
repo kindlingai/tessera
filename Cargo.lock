@@ -4906,6 +4906,7 @@ dependencies = [
  "tessera-images",
  "tessera-loopguard",
  "tessera-models",
+ "tessera-overlay",
  "tessera-realtime",
  "tessera-recipe",
  "tessera-routes",

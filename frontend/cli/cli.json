@@ -1537,6 +1537,10 @@
         {
           "flag": "--out",
           "takes": true
+        },
+        {
+          "flag": "--overlay",
+          "takes": true
         }
       ],
       "words": false,

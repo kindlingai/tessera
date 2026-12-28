@@ -21,6 +21,9 @@ pub(crate) struct SteerDump {
     /// Metadata path beside the binary sums.
     #[arg(value = "<sums.json>")]
     pub out: Option<PathBuf>,
+    /// Weight overlay to apply before capture. Repeats.
+    #[arg(value = "<spec>")]
+    pub overlay: Vec<String>,
 }
 crate::task::cli_entry!("steer-dump":SteerDump,crate::task::OnSource,false);
 
@@ -176,8 +179,13 @@ impl Run<Source> for SteerDump {
             .map(|s| s.read(&base))
             .collect::<Result<Vec<_>, _>>()?;
         let n = tokens.iter().map(Vec::len).max().ok_or("empty sequences")?;
-        let o = source.options(&[])?;
-        let mut bundle = tessera_bundle::load_named(
+        let mut o = source.options(&[])?;
+        o.overlays.extend(self.overlay);
+        let overlays = o.overlay_config()?.overlays;
+        if tessera_bundle::overlays_touch_embed(&overlays) {
+            o.config.device_embed();
+        }
+        let bundle = tessera_bundle::load_named(
             &o.model,
             [1, n as u64],
             &[],
@@ -185,6 +193,7 @@ impl Run<Source> for SteerDump {
             &o.config,
             o.manifest(),
         )?;
+        let mut bundle = tessera_bundle::apply_overlays(bundle, &overlays)?;
         let (h, l) = steer::dimensions(&bundle.graph)?;
         let (entry, mut sums) = steer::capture(&mut bundle.graph)?;
         let recipe = o.lowering(bundle.pins);
