@@ -7,7 +7,7 @@ use tessera_graph::{DType, Dim, Graph, NodeId, Op, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load, Pins};
 use tessera_lower::{Compute, Device, Limits, Plan, Settings, Source, Step, Weight, lower};
-use tessera_run::open;
+use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -161,6 +161,20 @@ pub fn cuda_runner() -> Option<(Settings, Platform)> {
     let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(&set)).unwrap();
     let platform = open(plan, &set).unwrap().platform();
     Some((set, platform))
+}
+
+/// Runs `f` on CUDA, reversing page tables if `reverse`.
+pub fn with_cuda(reverse: bool, f: impl FnOnce(Platform, Device, &dyn Fn(Plan) -> Box<dyn Run>)) {
+    let Some((set, plat)) = cuda_runner() else {
+        return;
+    };
+    f(plat.clone(), Device::guess(&set).on(plat), &|p| {
+        let mut r = open(p, &set).unwrap();
+        if reverse {
+            crate::testing::reverse_pages(r.as_mut()).unwrap();
+        }
+        r
+    });
 }
 
 pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
