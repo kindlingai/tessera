@@ -11,9 +11,9 @@ fn s4_bf16_matches() {
 #[test]
 fn patch_helpers() {
     let mut buf = vec![0u8; CONV_CFG_SIZE];
-    for i in 0..8 {
+    for (i, word) in DEFAULT_S4_LUT_FP8_E4M3.iter().enumerate() {
         let off = CONV_WEIGHT_LUT0_OFF + 4 * i;
-        buf[off..off + 4].copy_from_slice(&DEFAULT_S4_LUT_FP8_E4M3[i].to_le_bytes());
+        buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
     }
     assert_eq!(
         patch_conv_lut(&mut buf, &DEFAULT_S4_LUT_FP8_E4M3, &NF4_LUT_FP8_E4M3),
