@@ -12,8 +12,8 @@ use tessera_lower::Settings;
 use tessera_speculate::{Drafter, MtpDrafter};
 use tessera_testkit::Scratch;
 
-pub(crate) use tessera_engine_cases::testing::{assert_chi2, prob};
 pub use tessera_engine_cases::testing::ranks;
+pub(crate) use tessera_engine_cases::testing::{assert_chi2, prob};
 
 /// Opens a host DFlash drafter loaded with `w`.
 pub fn open_drafter(
