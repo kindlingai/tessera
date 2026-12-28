@@ -1,4 +1,4 @@
-//! What a batch needs from the engine it drives.
+//! The engine calls a batch makes.
 
 use std::borrow::Cow;
 use tessera_engine_forward::{BoundedKvPlan, variants::Buckets};
