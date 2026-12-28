@@ -2962,8 +2962,6 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-rule-cases",
- "tessera-run",
- "tessera-run-device",
  "tessera-testkit",
 ]
 
@@ -2973,7 +2971,6 @@ version = "0.1.0"
 dependencies = [
  "tessera-cuda-attention",
  "tessera-device",
- "tessera-gpukit",
  "tessera-graph",
  "tessera-hca",
  "tessera-interp",
@@ -2981,7 +2978,6 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
- "tessera-run-device",
  "tessera-testkit",
 ]
 
@@ -2992,7 +2988,6 @@ dependencies = [
  "tessera-cuda-attention",
  "tessera-cuda-linear",
  "tessera-device",
- "tessera-gpukit",
  "tessera-graph",
  "tessera-hca",
  "tessera-interp",
