@@ -579,12 +579,20 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         .tokens
         .encode_chat(&rendered)
         .map_err(|e| Fail::bad(e.to_string()))?;
-    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
-        .map_err(|e| Fail::bad(e.to_string()))?;
+    let (prompt, visual) =
+        crate::images::prepare_visual(&**generator, prompt, &images, model.info.context)
+            .map_err(|e| Fail::bad(e.to_string()))?;
     let (len, max, ctx) = (prompt.len(), input.max_tokens, model.info.context);
-    if max > ctx.saturating_sub(len) {
+    // Anthropic's wording, which clients such as Claude Code match.
+    if len > ctx {
         return Err(Fail::bad(format!(
-            "prompt ({len}) + max_tokens ({max}) exceeds context ({ctx})"
+            "prompt is too long: {len} tokens > {ctx} maximum"
+        )));
+    }
+    if max > ctx - len {
+        return Err(Fail::bad(format!(
+            "input length and `max_tokens` exceed context limit: {len} + {max} > {ctx}, \
+             decrease input length or `max_tokens` and try again"
         )));
     }
     let params = Params {
@@ -699,7 +707,10 @@ impl Started {
                 Err(err) => return Fail::internal(err.message).response(),
             };
             if !parsed.reasoning.is_empty() {
-                content.push(json!({"type": "thinking", "thinking": parsed.reasoning}));
+                // SDKs require a signature, and Tessera signs nothing.
+                let block =
+                    json!({"type": "thinking", "thinking": parsed.reasoning, "signature": ""});
+                content.push(block);
             }
             if !parsed.commentary.is_empty() {
                 content.push(json!({"type": "text", "text": parsed.commentary}));
