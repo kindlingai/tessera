@@ -1,20 +1,18 @@
 //! Selection and CUDA parity tests for decode trellis MoE.
 
-use tessera_cuda_rocm_trellis as _;
+mod common;
+
+use common::{plan_entries, set_dec};
 use tessera_cuda_trellis_moe as _;
-use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Graph, NodeId, Op, Order};
 use tessera_interp::{Tensor, run};
-use tessera_kernels as _;
-use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Plan, Platform, Source, Step, explain};
 use tessera_rule_cases::testing::trellis::{
-    CancelFix, MoeFix, MoeSpec, cuda_preamble, entries, entry_of, fill_f32, first_out, grid,
-    has_def, live_cuda, low, moe_dev, moe_graph, moe_pins, moe_spec, scope_node, scoped_recipe,
-    sm120,
+    CancelFix, MoeFix, MoeSpec, cuda_preamble, entry_of, fill_f32, first_out, grid, has_def,
+    live_cuda, low, moe_dev, moe_graph, moe_pins, moe_spec, scope_node, scoped_recipe, sm120,
 };
 use tessera_run::open;
 use tessera_run::overrides::{Overrides, Pending};
@@ -22,16 +20,6 @@ use tessera_testkit::{Noise, Scratch, cosine_f32, max_abs_diff};
 
 fn sm120_platform() -> Platform {
     sm120("NVIDIA sm_120", 170, 1792e9)
-}
-fn plan_entries(plan: &Plan) -> Vec<&'static str> {
-    entries(plan, |rule| rule == "picked_trellis_decode")
-}
-fn set_dec(d: &mut Device, ks: &[(&str, u64)]) {
-    for &(k, v) in ks {
-        d.knobs
-            .set(&format!("picked_trellis_decode:{k}"), v)
-            .unwrap();
-    }
 }
 fn dec_graph() -> Graph {
     moe_graph(
@@ -123,7 +111,7 @@ fn decode_moe_selection() {
     // Dispatch variants: `form:tag`, or a form equal to its tag.
     let variants = "k2:k2_mcg k3:k3_mcg k4:k4_mcg mix:gen k4_pmcgx mix_pmcgx:pmcgx k3_mul1 \
         k4_mul1 mix_mul1:mul1 k1p5_pmul1x_f16 k2_pmul1x_f16 k3_pmul1x_f16 k4_pmul1x_f16 \
-        k4p5_pmul1x_f16 k2p5_pmcgx:k2_gen k2p5_pmul1x_f16:k2_gen k4_pmul1x mix_pmul1x:pmul1x \
+        k4p5_pmul1x_f16 k2p5_pmcgx:k2_gen k2p5_pmul1x_f16 k4_pmul1x mix_pmul1x:pmul1x \
         k2_mul1_f16 k3_mul1_f16 k4_mul1_f16 k5_mul1_f16 k6_mul1_f16";
     for item in variants.split_whitespace() {
         let (form, tag) = item.split_once(':').unwrap_or((item, item));
@@ -153,8 +141,8 @@ fn decode_moe_selection() {
         (p_k15().pin("w", k2p5), [f_k2, e_d], [24_576, 10_240]),
         (
             p_k15().pin("w.down", k2p5),
-            [e_f, "dec_down_s_k2_gen_v3"],
-            [14_336, 20_480],
+            [e_f, "dec_down_s_k2p5_pmul1x_f16_v3"],
+            [14_336, 14_336],
         ),
     ] {
         let d = Device::default()
@@ -259,20 +247,23 @@ fn decode_moe_knobs() {
     assert!(has_def(&plan, s_u[0], fc1));
     let down = |needle| has_def(&plan, s_u[1], needle);
     assert!(down("K3_BLK 3") && !down("CHUNK 2") && !down("CHUNK 6"));
-    // Specialized k1p5_pmul1x_f16 prunes defines and routes block knobs.
+    // Specialized k1p5_pmul1x_f16 / k2p5_pmul1x_f16 prune defines and route block knobs.
     let mut d15 = dev;
-    d15.pins = moe_pins("trellis_k1p5_pmul1x_f16", false);
     set_dec(&mut d15, &[("dual_ob_min_rows", 1)]);
-    let p15 = low(&g, 1, &d15);
-    let e15 = ["fc1", "down_d"].map(|k| format!("dec_{k}_k1p5_pmul1x_f16_v3"));
-    assert_eq!(plan_entries(&p15), e15);
-    for (entry, blk_def) in [
-        (&e15[0], "#define DEC_FC1_K3_BLK 2"),
-        (&e15[1], "#define DEC_K3_BLK 3"),
-    ] {
-        let src = |needle| has_def(&p15, entry, needle);
-        assert!(src("#define DEC_ONLY_BOOK 3") && src("#define DEC_ONLY_K2 3") && src(blk_def));
-        assert!(!src("#define DEC_ONLY_K2_GEN") && !src("#define DEC_ONLY_K "));
+    for (tag, k2) in [("k1p5_pmul1x_f16", 3), ("k2p5_pmul1x_f16", 5)] {
+        d15.pins = moe_pins(&format!("trellis_{tag}"), false);
+        let p15 = low(&g, 1, &d15);
+        let e15 = ["fc1", "down_d"].map(|k| format!("dec_{k}_{tag}_v3"));
+        assert_eq!(plan_entries(&p15), e15);
+        for (entry, blk_def) in [
+            (&e15[0], "#define DEC_FC1_K3_BLK 2"),
+            (&e15[1], "#define DEC_K3_BLK 3"),
+        ] {
+            let src = |needle| has_def(&p15, entry, needle);
+            let k2_def = format!("#define DEC_ONLY_K2 {k2}");
+            assert!(src("#define DEC_ONLY_BOOK 3") && src(&k2_def) && src(blk_def));
+            assert!(!src("#define DEC_ONLY_K2_GEN") && !src("#define DEC_ONLY_K "));
+        }
     }
     // Mixed-width mul1 down_s uses DEC_PMUL1X_BLK, while pmul1x down_s uses DEC_K3_BLK.
     const P: &str = "#define DEC_PMUL1X_BLK 5";
@@ -756,7 +747,7 @@ fn decode_abi_override_isolation() {
     let pins = moe_pins("trellis_k2p5_pmul1x_f16", false)
         .pin("w", named("trellis_k4p5_pmul1x_f16").unwrap());
     let wide = low(&g, 1, &base.pinned(pins));
-    let (actual, down) = ("dec_fc1_k4p5_gen_v3", "dec_down_s_k2_gen_v3");
+    let (actual, down) = ("dec_fc1_k4p5_gen_v3", "dec_down_s_k2p5_pmul1x_f16_v3");
     assert_eq!(plan_entries(&wide), [actual, down]);
     let narrow = "dec_fc1_k2_gen_v3";
     for (ext, data) in [("cu", "INVALID;"), ("launch.toml", "threads = 128")] {
@@ -780,6 +771,7 @@ fn decode_fused_gu_cuda() {
         ("trellis_k3_mul1", "k3_mul1"),
         ("trellis_k4_mul1", "k4_mul1"),
         ("trellis_mix_mul1", "mul1"),
+        ("trellis_k2p5_pmul1x_f16", "k2p5_pmul1x_f16"),
         ("trellis_k4p5_pmul1x_f16", "k4p5_pmul1x_f16"),
         ("trellis_k3_pmcgx", "k3_pmcgx"),
         ("trellis_mix_pmcgx", "pmcgx"),
