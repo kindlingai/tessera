@@ -81,9 +81,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Err("rebuild with --features ax8860".into())
 }
 
-fn main() {
-    if let Err(err) = run() {
-        eprintln!("ax8860_smoke error: {err}");
-        std::process::exit(1);
-    }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run()
 }
