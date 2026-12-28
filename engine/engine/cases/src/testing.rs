@@ -1,4 +1,4 @@
-//! Check bodies that need no speculative decoder.
+//! Engine, hooks and core check bodies and their helpers.
 
 pub mod decouple;
 pub mod drift;

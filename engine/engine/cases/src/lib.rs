@@ -1,3 +1,3 @@
-//! Engine, hooks and core checks with no speculative decoder.
+//! Shared check bodies for engine, hooks and core tests.
 
 pub mod testing;
