@@ -16,6 +16,15 @@ static __device__ __forceinline__ int gi_find_row(
     return -1;
 }
 
+static __device__ __forceinline__ float gi_store_pooled(
+    float pooled, float* s_pool, void* grp, u64 dst, u32 d, u32 dim,
+    u32 kv_bf16, u32 g_bf16) {
+    if (GI_LAYER_NORM && kv_bf16) pooled = gi_round_f(pooled, 1u);
+    if (dim <= 128u) s_pool[d] = pooled;
+    else gi_store_f(grp, dst + d, pooled, g_bf16);
+    return pooled * pooled;
+}
+
 static __device__ __forceinline__ void gi_norm_rope_group(
     float* s_pool, float* s_sum, void* grp, u64 dst, const void* kn,
     u32 tid, u32 dim, u32 start, u32 rope, u32 base_p, u32 kn_bf16, u32 g_bf16,
@@ -129,11 +138,8 @@ static __device__ __forceinline__ void gi_pool_write_group(
             sum_e += e;
             acc += e * kv_v;
         }
-        float pooled = acc / sum_e;
-        if (GI_LAYER_NORM && kv_bf16) pooled = gi_round_f(pooled, 1u);
-        if (dim <= 128u) s_pool[d] = pooled;
-        else gi_store_f(grp, dst + d, pooled, g_bf16);
-        local_sq += pooled * pooled;
+        local_sq += gi_store_pooled(
+            acc / sum_e, s_pool, grp, dst, d, dim, kv_bf16, g_bf16);
     }
     gi_norm_rope_group(
         s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, base_p, kn_bf16, g_bf16, eps, theta,
@@ -319,11 +325,8 @@ extern "C" __global__ GI_POOL_BOUNDS void tessera_group_pool(
                     sum_e += e;
                     acc += e * raw_out[kb + d];
                 }
-                float pooled = acc / sum_e;
-        if (GI_LAYER_NORM && kv_bf16) pooled = gi_round_f(pooled, 1u);
-                if (dim <= 128u) s_pool[d] = pooled;
-                else gi_store_f(grp, dst + d, pooled, g_bf16);
-                local_sq += pooled * pooled;
+                local_sq += gi_store_pooled(
+                    acc / sum_e, s_pool, grp, dst, d, dim, kv_bf16, g_bf16);
             }
             gi_norm_rope_group(
                 s_pool, s_sum, grp, dst, kn, tid, dim, start, rope, g * ratio, kn_bf16, g_bf16, eps,

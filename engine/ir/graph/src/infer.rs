@@ -1,6 +1,8 @@
 //! Per-op typing rules: shapes, dtypes and placements.
+
 mod attend;
 mod rows;
+
 use crate::dims::{Dim, DimExpr, DimName, Poly, Shape};
 use crate::node::{Graph, GroupIndex, Op, Qsa, View};
 use crate::select;
@@ -10,6 +12,7 @@ use attend::{
 };
 pub use rows::keeps_zero;
 use rows::{max_axis, mean, mix, row, shift};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
     Arity,
@@ -22,12 +25,14 @@ pub enum ErrorKind {
     Numerics,
     Region,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{kind:?} error: {message}")]
 pub struct TypeError {
     pub kind: ErrorKind,
     pub message: String,
 }
+
 impl ErrorKind {
     pub(crate) fn err(self, message: impl Into<String>) -> TypeError {
         TypeError {
@@ -36,6 +41,7 @@ impl ErrorKind {
         }
     }
 }
+
 /// A side operand must hold `dtype` and `placement`.
 pub(crate) fn side(
     what: &str,
@@ -805,16 +811,13 @@ fn compact_kept(
 fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorType, TypeError> {
     finite(gi.theta, "group index rope theta")?;
     finite(gi.eps, "group index norm eps")?;
+    let legacy = !(gi.layer_norm || gi.rope_leading || gi.include_complete_cur);
     let valid = gi.ratio > 0
         && gi.group_topk > 0
         && gi.candidate_topk > 0
         && gi.rope.is_multiple_of(2)
         && gi.raw_state.is_some() == gi.group_cache.is_some()
-        && (!gi.tree
-            || (gi.raw_state.is_some()
-                && !gi.layer_norm
-                && !gi.rope_leading
-                && !gi.include_complete_cur));
+        && (!gi.tree || (gi.raw_state.is_some() && legacy));
     need(valid, ErrorKind::Shape, || {
         "group index requires positive ratio, topk, even rope, and paired kept caches".into()
     })?;
@@ -836,11 +839,7 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         && same(&g.dims, &ape.shape.0[0], &DimExpr::Const(gi.ratio as u64))?
         && same(&g.dims, &ape.shape.0[1], &kv.shape.0[lead])?
         && (!gi.layer_norm || same(&g.dims, &kn.shape.0[0], &DimExpr::Const(2))?)
-        && same(
-            &g.dims,
-            &kn.shape.0[usize::from(gi.layer_norm)],
-            &kv.shape.0[lead],
-        )?;
+        && same(&g.dims, &kn.shape.0[kn.rank() - 1], &kv.shape.0[lead])?;
     need(fits, ErrorKind::Shape, || {
         format!(
             "group index shapes mismatch: q={}, hw={}, kv={}, kg={}, ape={}, kn={}",

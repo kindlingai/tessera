@@ -57,7 +57,7 @@ const MLA: [(&str, &str); 7] = [
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
     let mut cfg = parse_config(ask.json, ask.sizes)?;
     if is_step && ask.overrides.uses_tree_verify() {
-        cfg.base.tree_verify = true;
+        enable_tree_verify(&mut cfg)?;
     }
     let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     streamed(
@@ -79,7 +79,7 @@ fn build(ask: &Ask, is_step: bool) -> Result<Built> {
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let mut cfg = parse_config(cut.json, cut.sized(256))?;
     if cut.overrides.uses_tree_verify() {
-        cfg.base.tree_verify = true;
+        enable_tree_verify(&mut cfg)?;
     }
     let layers = cfg.base.stack.layers;
     from_opened(
@@ -94,6 +94,14 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
             )?))
         },
     )
+}
+
+pub(super) fn enable_tree_verify(cfg: &mut Config) -> Result<()> {
+    if cfg.index.is_some() {
+        return Err("compressed Ling tree verification is not supported".into());
+    }
+    cfg.base.tree_verify = true;
+    Ok(())
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {

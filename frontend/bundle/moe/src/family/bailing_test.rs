@@ -48,10 +48,14 @@ fn rules_cover_graphs() {
 #[test]
 fn ling33_config_schedule() {
     let sample = include_str!("bailing33.json");
-    let c = parse_config(sample, [4, 64]).unwrap();
+    let mut c = parse_config(sample, [4, 64]).unwrap();
+    let err = super::bailing::enable_tree_verify(&mut c).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "compressed Ling tree verification is not supported"
+    );
     let want = Config::ling33_flash(4, 64);
-    assert_eq!(c.dims(), want.dims());
-    assert_eq!(c.layers, want.layers);
+    assert_eq!((c.dims(), c.layers), (want.dims(), want.layers));
     assert_eq!(&c.limits[64..72], &[Some(10.0); 8]);
     assert_eq!(&c.shared_limits[64..72], &[Some(10.0); 8]);
     assert_eq!(c.base.rope_theta, 20_000_000.0);

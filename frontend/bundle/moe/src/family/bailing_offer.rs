@@ -9,15 +9,15 @@ type Read<T> = std::result::Result<T, Error>;
 
 pub(super) struct SplitOffer {
     inner: Box<dyn Offer>,
-    shapes: HashMap<String, [usize; 3]>,
+    shapes: HashMap<String, ([usize; 3], usize)>,
     norms: HashMap<String, (String, usize)>,
 }
 
 impl SplitOffer {
     pub(super) fn new(inner: Box<dyn Offer>) -> Read<Self> {
-        let norms: HashMap<_, _> = inner
-            .slices()
-            .into_iter()
+        let slices = inner.slices();
+        let norms: HashMap<_, _> = slices
+            .iter()
             .filter_map(|s| {
                 let stem = s.name.strip_suffix(".attention.indexer.k_norm.weight")?;
                 let [dim] = s.shape.as_slice() else {
@@ -29,19 +29,33 @@ impl SplitOffer {
                 ))
             })
             .collect();
-        let shapes = inner
-            .slices()
-            .into_iter()
-            .filter_map(|s| {
-                let name = s.name.strip_suffix(".weight").unwrap_or(&s.name);
-                if !(name.ends_with(".attention.w_kc") || name.ends_with(".attention.w_vc")) {
-                    return None;
+        let mut shapes = HashMap::new();
+        for s in &slices {
+            let name = s.name.strip_suffix(".weight").unwrap_or(&s.name);
+            if !(name.ends_with(".attention.w_kc") || name.ends_with(".attention.w_vc")) {
+                continue;
+            }
+            let Ok(shape @ [_, r, _]) = <[usize; 3]>::try_from(s.shape.as_slice()) else {
+                continue;
+            };
+            if r == 0 {
+                return Err(Error::Format(format!(
+                    "{}: split MLA rows must be positive",
+                    s.name
+                )));
+            }
+            let elem = match s.stored.name() {
+                "bf16" | "f16" => 2,
+                "f32" => 4,
+                _ => {
+                    return Err(Error::DType(format!(
+                        "{}: split MLA requires plain floats",
+                        s.name
+                    )));
                 }
-                let shape: [usize; 3] = s.shape.try_into().ok()?;
-                Some((s.name, shape))
-            })
-            .collect();
-        let slices = inner.slices();
+            };
+            shapes.insert(s.name.clone(), (shape, elem));
+        }
         for (weight, (bias, dim)) in &norms {
             let w = slices.iter().find(|s| &s.name == weight).unwrap();
             let b = slices
@@ -62,7 +76,7 @@ impl SplitOffer {
     }
 
     fn reshape(&self, name: &str, shape: &mut Vec<usize>) {
-        if let Some(&[h, r, c]) = self.shapes.get(name) {
+        if let Some(&([h, r, c], _)) = self.shapes.get(name) {
             *shape = vec![h * r, c];
         } else if let Some((_, dim)) = self.norms.get(name) {
             *shape = vec![2, *dim];
@@ -77,7 +91,7 @@ impl SplitOffer {
         elem: usize,
         read: impl FnOnce((usize, usize)) -> Read<Vec<T>>,
     ) -> Read<Vec<T>> {
-        let &[h, r, c] = &self.shapes[name];
+        let ([h, r, c], _) = self.shapes[name];
         let end = first
             .checked_add(count)
             .filter(|&end| end <= h * r)
@@ -158,22 +172,8 @@ impl Offer for SplitOffer {
             debug_assert!(stride >= *dim);
             return norm_rows(name, rows, stride, values);
         }
-        if !self.shapes.contains_key(name) {
+        let Some(&(_, elem)) = self.shapes.get(name) else {
             return self.inner.packed_rows(name, rows);
-        }
-        let slices = self.inner.slices();
-        let s = slices
-            .iter()
-            .find(|s| s.name == name)
-            .ok_or_else(|| Error::Missing(name.into()))?;
-        let elem = match s.stored.name() {
-            "bf16" | "f16" => 2,
-            "f32" => 4,
-            _ => {
-                return Err(Error::DType(format!(
-                    "{name}: split MLA requires plain floats"
-                )));
-            }
         };
         self.rows(name, rows, elem, |r| self.inner.packed_rows(name, r))
     }
