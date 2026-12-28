@@ -78,6 +78,7 @@ fn multi_round_fidelity() {
     target_pointer_width = "64",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
+#[expect(clippy::disallowed_methods, reason = "scratch file in OS temp dir")]
 fn linux_check(file: &Arc<File>, direct: Option<&File>, raw: &[u8]) {
     use crate::uring_pool::linux::{DirectRing, POOL, UringPool, spawn_helper, spawn_helper_with};
     use crate::uring_pool::try_read_batch;
@@ -120,6 +121,39 @@ fn linux_check(file: &Arc<File>, direct: Option<&File>, raw: &[u8]) {
             ring.read_all(&dspans).unwrap();
             check_rows(raw, &dbuf, count, shift);
         }
+        assert!(ring.is_files_registered());
+        assert!(ring.slab_cap() <= 256 * 1024 + 4096);
+    }
+    // Refresh fixed files when a closed fd number is reused.
+    {
+        let p_a = std::env::temp_dir().join(format!("tessera-up-fd-a-{}", std::process::id()));
+        let p_b = std::env::temp_dir().join(format!("tessera-up-fd-b-{}", std::process::id()));
+        let raw_a: Vec<u8> = (0..FILE_ROWS * ROW_BYTES)
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let raw_b: Vec<u8> = (0..FILE_ROWS * ROW_BYTES)
+            .map(|i| ((i * 31 + 19) % 251) as u8)
+            .collect();
+        std::fs::write(&p_a, &raw_a).unwrap();
+        std::fs::write(&p_b, &raw_b).unwrap();
+        let mut buf_a = vec![0u8; 16 * ROW_BYTES];
+        {
+            let fa = File::open(&p_a).unwrap();
+            let sa = make_spans(&fa, None, &mut buf_a, 16, 2);
+            ring.read_all(&sa).unwrap();
+            check_rows(&raw_a, &buf_a, 16, 2);
+            assert!(ring.is_files_registered());
+        }
+        let mut buf_b = vec![0u8; 16 * ROW_BYTES];
+        {
+            let fb = File::open(&p_b).unwrap();
+            let sb = make_spans(&fb, None, &mut buf_b, 16, 2);
+            ring.read_all(&sb).unwrap();
+            check_rows(&raw_b, &buf_b, 16, 2);
+            assert!(ring.is_files_registered());
+        }
+        let _ = std::fs::remove_file(&p_a);
+        let _ = std::fs::remove_file(&p_b);
     }
     let mut pbuf = vec![0u8; 32 * ROW_BYTES];
     let pspans = make_spans(file, None, &mut pbuf, 32, 3);
