@@ -42,8 +42,7 @@ fn ling33_checkpoint_views() {
 fn ling33_checkpoint_load() {
     use super::bailing_test::{check_native, checkpoint};
     use tessera_bundle_core::Overrides;
-    use tessera_bundle_core::arch::Ask;
-    use tessera_bundle_core::arch::spot;
+    use tessera_bundle_core::arch::{Ask, spot};
     use tessera_bundle_core::parts::{Spec, open_with};
     let json = include_str!("bailing33_small.json");
     let (dir, count) = checkpoint(json);
@@ -55,18 +54,14 @@ fn ling33_checkpoint_load() {
         assert_eq!(graph.weights.len(), count);
         check_native(graph, weights);
     }
-    let part = open_with(
-        &dir,
-        "model",
-        &Spec {
-            overrides: &overrides,
-            user: &[],
-            manifest: None,
-            module: None,
-            size: &|_| Some(16),
-        },
-    )
-    .unwrap();
+    let spec = Spec {
+        overrides: &overrides,
+        user: &[],
+        manifest: None,
+        module: None,
+        size: &|_| Some(16),
+    };
+    let part = open_with(&dir, "model", &spec).unwrap();
     let (weights, _) = part.weights(&part.graph).unwrap();
     assert_eq!(weights.len(), count);
 }
@@ -95,15 +90,13 @@ fn fixture() -> Fixture {
     for (name, shape) in NAMES.iter().zip(SHAPES) {
         st.raw(name, "BF16", &shape, &bytes);
     }
-    let norm = "model.layers.7.attention.indexer.k_norm.weight";
-    let bias = "model.layers.7.attention.indexer.k_norm.bias";
+    let (norm, bias) = (
+        "model.layers.7.attention.indexer.k_norm.weight",
+        "model.layers.7.attention.indexer.k_norm.bias",
+    );
     for (name, value) in [(norm, 1.0), (bias, 2.0)] {
-        st.raw(
-            name,
-            "BF16",
-            &[128],
-            &[tessera_checkpoint::narrow(&value); 128].concat(),
-        );
+        let vals = [tessera_checkpoint::narrow(&value); 128].concat();
+        st.raw(name, "BF16", &[128], &vals);
     }
     st.write(&path);
     let offer = SplitOffer::new(Box::new(File::open(&path).unwrap())).unwrap();

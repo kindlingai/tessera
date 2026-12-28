@@ -112,14 +112,14 @@ impl std::ops::Deref for Raw {
 }
 
 #[derive(Weights)]
-pub(super) struct Attention {
+pub struct Attention {
     #[flatten]
-    pub base: mla::Attention<()>,
+    base: mla::Attention<()>,
     #[shape(Heads * NOPE, LATENT)]
-    pub w_kc: Raw,
+    w_kc: Raw,
     #[shape(Heads * LATENT, HeadDim)]
-    pub w_vc: Raw,
-    pub indexer: Indexer,
+    w_vc: Raw,
+    indexer: Indexer,
 }
 
 #[derive(Weights)]
@@ -138,14 +138,14 @@ pub(super) struct Indexer {
     weights_proj: Linear,
 }
 
-pub(super) struct Cache {
+pub struct Cache {
     kv: Kept,
     raw: Kept,
     groups: Kept,
 }
 
 impl Cache {
-    pub(super) fn new(m: &Model) -> Self {
+    pub fn new(m: &Model) -> Self {
         Self {
             kv: m.kept(TensorType::new(
                 rows([1u64.into(), LATENT + ROPE]),
@@ -212,7 +212,7 @@ impl Indexer {
 }
 
 /// Uses the checkpoint’s split key and value projections.
-pub(super) fn attention(
+pub fn attention(
     m: &Model,
     c: &crate::bailing::Config,
     (w, gate): (&Attention, &Linear),
