@@ -16,6 +16,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 use tessera_engine_forward::owned::{Ranked, stage_ranked};
 use tessera_engine_forward::probe::FIRST;
+pub(crate) use tessera_engine_batch::ends;
 pub(crate) use tessera_engine_forward::probe::launch_of;
 use tessera_engine_forward::retune::Loaded;
 use tessera_engine_hooks::{Head, resolve_engine, stored_device};
@@ -252,13 +253,6 @@ pub struct Engine {
 
 /// Launches between unified-memory pressure checks.
 const PRESSURE_CHECK_STEPS: u32 = 64;
-
-/// Each slot's last row in `rows`, in order.
-pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
-    let last = |(i, r): (usize, &Row)| !rows[i + 1..].iter().any(|o| o.slot == r.slot);
-    let at = rows.iter().enumerate().filter(|&p| last(p));
-    at.map(|(i, _)| i as u32).collect()
-}
 
 /// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
 fn flatten_override(
