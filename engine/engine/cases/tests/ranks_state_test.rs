@@ -1,8 +1,5 @@
 //! Ranked recurrent state, PLE, and host-tier KV replay tests.
 
-// Keeps the rule and knob set of speculate-cases.
-use tessera_speculate as _;
-
 #[test]
 fn ranks_replay_snaps() {
     tessera_engine_cases::testing::ranks_state::ranks_replay_snaps();

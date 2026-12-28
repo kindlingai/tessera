@@ -1,8 +1,6 @@
 //! Sampling, spec-length drift and guided head checks.
 
 use tessera_engine_cases::testing::{drift, guided_head, sampling};
-// Keeps the rule and knob set of speculate-cases.
-use tessera_speculate as _;
 
 /// One `#[test]` per list of shared check bodies.
 macro_rules! checks {
