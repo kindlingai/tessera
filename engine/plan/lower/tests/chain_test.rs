@@ -1,7 +1,7 @@
 use common::{f32t, push_entry};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tessera_graph::DimName::Rows;
+use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{Act, Dim, EntryKind, Graph, NodeId, Op, Role, Row, Stage};
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::sites::Chain;
@@ -398,7 +398,7 @@ fn qsa_screen_replicated() {
     let bk = g.kept.len() - 1;
     g.kept[bk].placement = tessera_graph::Placement::Replicated;
     let dev = Device::default().adding(common::made("any", any));
-    let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+    let plan = lower(&g, 0, &[(Seqs, 1), (Context, 64), (Rows, 1)], &dev).unwrap();
     let scr = qsa_screen_kept(bk as u32);
     let i = plan.kept.iter().position(|&(k, _)| k == scr).unwrap();
     assert!(plan.kept_info[i].replicated);
