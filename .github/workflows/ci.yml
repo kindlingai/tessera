@@ -165,8 +165,11 @@ jobs:
     runs-on: ${{ (github.event.pull_request == null || github.event.pull_request.head.repo.owner.login == 'kindlingai') && (fromJSON(vars.RUNNERS_X64)['ci-linux'] || fromJSON(vars.RUNNERS_X64).default) || fromJSON(vars.RUNNERS_X64 || '{}').fork || 'ubuntu-latest' }}
     env:
       # The pod gets 4 CPUs (bursting to 6) and 4.5 GiB, but nproc shows the host's cores.
-      CARGO_BUILD_JOBS: 4
-      NEXTEST_TEST_THREADS: 4
+      # Cap parallel rustc/lld jobs and test threads and flush jemalloc arenas promptly
+      # so --workspace test runs stay within the 4.5 GiB pod memory limit.
+      CARGO_BUILD_JOBS: 2
+      NEXTEST_TEST_THREADS: 2
+      _RJEM_MALLOC_CONF: dirty_decay_ms:0,muzzy_decay_ms:0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rustc needs a C toolchain to link build scripts.
