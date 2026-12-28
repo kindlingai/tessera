@@ -151,7 +151,8 @@ fn check_tp_pair((plain_g, tapped_g, dfly_g, dcfg): (Graph, Graph, Graph, hy4::d
     let (p0, p1) = ([1, 3, 5, 7, 9, 11], [2, 4, 6, 8]);
     let mut base = open_loaded(plain_g, 32, &Recipe::default(), &settings, 7);
     let [want0, want1] = [p0.as_slice(), p1.as_slice()].map(|p| gen_ids(&mut base, req(p, 6)));
-    let (k, gs, rs) = (dcfg.draft_k as usize, (&tapped_g, &dfly_g), (&recipe, &settings));
+    let k = dcfg.draft_k as usize;
+    let (gs, rs) = ((&tapped_g, &dfly_g), (&recipe, &settings));
     let lead = |(t, d): &mut (Engine, DflyDrafter)| {
         assert!((0..d.weight_count()).any(|at| d.share(at).is_some()));
         let got = dfly_pair_evs(&mut dfly_batch(t, d, k), [req(&p0, 6), req(&p1, 6)]);

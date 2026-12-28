@@ -145,7 +145,10 @@ fn dflash_batch_skip() {
         let follow = |(te, dr): &mut (Engine, Drafter)| {
             if batched {
                 let policy = fast_skip_policy(3, true);
-                BatchDFlash::new(te, dr).unwrap().with_spec_len(policy).follow()
+                BatchDFlash::new(te, dr)
+                    .unwrap()
+                    .with_spec_len(policy)
+                    .follow()
             } else {
                 Speculate::new(te, dr).unwrap().follow()
             }

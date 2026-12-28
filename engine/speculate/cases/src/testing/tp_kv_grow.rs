@@ -646,7 +646,9 @@ pub fn tp_short_then_long() {
         assert_eq!(b.core.kept.as_ref().unwrap().pool_pages(), 1);
         assert_eq!(b.core.waiting.len(), 1);
         while b.step().unwrap() {}
-        ids_of(&Vec::from_iter(rxs.iter().map(|rx| rx.try_iter().collect())))
+        ids_of(&Vec::from_iter(
+            rxs.iter().map(|rx| rx.try_iter().collect()),
+        ))
     });
     assert!(f_res.is_ok(), "{f_res:?}");
     assert_eq!(got, want);

@@ -347,20 +347,20 @@ fn batch_dflash_knobs() {
     assert_eq!(solo(&["batch:prefill_rows=2"]), solo(&[]));
     let staggered = |shape: &[&str]| {
         shaped(&toy, shape, |mut batch| {
-        let (tx1, rx1) = sink();
-        batch.submit(req(&[4, 2, 6], 6), tx1);
-        batch.step().unwrap();
-        let (tx2, rx2) = sink();
-        batch.submit(req(&[2, 5, 1, 7, 3, 4, 6], 4), tx2);
-        let mut n = 1;
-        while batch.step().unwrap() {
-            n += 1;
-        }
-        (
-            n,
-            collect_ids(&rx1.try_iter().collect::<Vec<_>>()),
-            collect_ids(&rx2.try_iter().collect::<Vec<_>>()),
-        )
+            let (tx1, rx1) = sink();
+            batch.submit(req(&[4, 2, 6], 6), tx1);
+            batch.step().unwrap();
+            let (tx2, rx2) = sink();
+            batch.submit(req(&[2, 5, 1, 7, 3, 4, 6], 4), tx2);
+            let mut n = 1;
+            while batch.step().unwrap() {
+                n += 1;
+            }
+            (
+                n,
+                collect_ids(&rx1.try_iter().collect::<Vec<_>>()),
+                collect_ids(&rx2.try_iter().collect::<Vec<_>>()),
+            )
         })
     };
     let (base_n, base_a, base_b) = staggered(&["spec:headroom_rows=0"]);

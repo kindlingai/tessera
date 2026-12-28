@@ -15,8 +15,8 @@ use tessera_models::{mla, mtp};
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchMtp, MtpSpeculate};
 use tessera_speculate_cases::testing::{
-    asks, greedy_answers, ids_of, kept_count, mla_cfg, open_mtp, run_all, run_each, sink, submit_all,
-    spec_events,
+    asks, greedy_answers, ids_of, kept_count, mla_cfg, open_mtp, run_all, run_each, sink,
+    spec_events, submit_all,
 };
 use tessera_testkit::{Noise, weights};
 
