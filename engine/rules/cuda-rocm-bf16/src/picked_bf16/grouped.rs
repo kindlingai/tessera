@@ -5,9 +5,9 @@ use super::{
 };
 pub(crate) use tessera_cuda_relu2::picked_group::{GRP_BM, tile_layout};
 use tessera_cuda_relu2::picked_group::{SORT_SMEM, SORT_THREADS};
+use tessera_device::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_device::{Backend, needs};
 use tessera_graph::Order;
-use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites;
 use tessera_lower::{
