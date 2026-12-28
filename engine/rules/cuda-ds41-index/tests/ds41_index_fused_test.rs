@@ -28,7 +28,7 @@ use tessera_testkit::{
 };
 
 #[rustfmt::skip]
-fn idx_graph(cap: u64, max_rows: u64, ratio: u32, topk: u32, ctopk: u32, has_cand: bool, cand_len: u64, block_size: u32) -> Graph {
+fn idx_graph(cap: u64, max_rows: u64, ratio: u32, topk: u32, ctopk: u32, cand: Option<u64>, block_size: u32) -> Graph {
     let ft = |d: Vec<DimExpr>| TensorType::new(d, DType::F32);
     let ut = |d: Vec<DimExpr>| TensorType::new(d, DType::U32);
     let mut g = Graph::new(vec![Dim::bounded(Seqs, 2), Dim::bounded(Rows, max_rows), Dim::bounded(Context, cap)]);
@@ -41,7 +41,8 @@ fn idx_graph(cap: u64, max_rows: u64, ratio: u32, topk: u32, ctopk: u32, has_can
     let pk = push_input(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
     let sq = push_input(&mut g, &mut ins, ut(vec![Rows.into()]), Role::Slots);
     let pq = push_input(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
-    let cand_in = has_cand.then(|| push_input(&mut g, &mut ins, ut(vec![Rows.into(), cand_len.into()]), Role::Candidates));
+    let has_cand = cand.is_some();
+    let cand_in = cand.map(|n| push_input(&mut g, &mut ins, ut(vec![Rows.into(), n.into()]), Role::Candidates));
     let k0 = ft(vec![Seqs.into(), Context.into(), kd.into()]);
     g.kept = vec![k0.clone()];
     let kc = push_node(&mut g, Op::Append(0), vec![ik, sk, pk], k0);
@@ -57,7 +58,7 @@ fn idx_graph(cap: u64, max_rows: u64, ratio: u32, topk: u32, ctopk: u32, has_can
 #[test]
 #[rustfmt::skip]
 fn ds41_fused_cand_gate() {
-    let g = idx_graph(4096, 512, 1, 512, 0, true, 256, 8);
+    let g = idx_graph(4096, 512, 1, 512, 0, Some(256), 8);
     let mut dev = gb10_dev(NVFP4_FORM);
     dev.knobs.parse("fast_ds41_index:mx8=2").unwrap();
     // Below occupancy floor on GB10: stays on score_cand_mx8.
@@ -77,7 +78,7 @@ fn ds41_fused_cand_gate() {
 #[rustfmt::skip]
 fn ds41_fused_streamk_parity() {
     let (cap, nr, live) = (20_480u64, 1024usize, 200usize);
-    let (g_r1, g_r2) = (idx_graph(cap, nr as u64, 1, 64, 128, false, 0, 8), idx_graph(cap, nr as u64, 2, 64, 0, false, 0, 8));
+    let (g_r1, g_r2) = (idx_graph(cap, nr as u64, 1, 64, 128, None, 8), idx_graph(cap, nr as u64, 2, 64, 0, None, 8));
     with_cuda(true, |plat, base_dev, launch| {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 37_376 { return; }
         let (mut rng, pins) = (Noise(0x3E57_2026), Pins::default().kept(NVFP4_FORM).activations(BF16_FORM));
@@ -127,9 +128,9 @@ fn ds41_fused_streamk_parity() {
 #[rustfmt::skip]
 fn ds41_fused_cand_parity() {
     let (cap, nr, cand_len, topk) = (4096u64, 128usize, 256usize, 64usize);
-    let g_cand = idx_graph(cap, nr as u64, 1, topk as u32, 0, true, cand_len as u64, 8);
-    let g_full = idx_graph(cap, nr as u64, 1, topk as u32, 0, false, 0, 8);
-    let g_r2 = idx_graph(cap, nr as u64, 2, topk as u32, 0, true, cand_len as u64, 8);
+    let g_cand = idx_graph(cap, nr as u64, 1, topk as u32, 0, Some(cand_len as u64), 8);
+    let g_full = idx_graph(cap, nr as u64, 1, topk as u32, 0, None, 8);
+    let g_r2 = idx_graph(cap, nr as u64, 2, topk as u32, 0, Some(cand_len as u64), 8);
     with_cuda(true, |plat, base_dev, launch| {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 46_592 { return; }
         let (mut rng, pins) = (Noise(0xCA4D_2026), Pins::default().kept(NVFP4_FORM).activations(BF16_FORM));
@@ -213,7 +214,7 @@ fn ds41_fused_cand_parity() {
 #[test]
 #[rustfmt::skip]
 fn ds41_index_l2tile_parity() {
-    let mk_g = |cap, topk, ctopk, bs| idx_graph(cap, 2048, 1, topk, ctopk, false, 0, bs);
+    let mk_g = |cap, topk, ctopk, bs| idx_graph(cap, 2048, 1, topk, ctopk, None, bs);
     let (cap, nr) = (20_000u64, 2000usize);
     let sz = [(Rows, nr as u64), (Seqs, 2), (Context, cap)];
     let g_c = mk_g(cap, 64, 128, 8);
