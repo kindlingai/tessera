@@ -2927,6 +2927,7 @@ name = "tessera-cuda-delta"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-cuda-delta-hh",
  "tessera-cuda-rocm-qsa",
  "tessera-device",
  "tessera-gpukit",
@@ -2940,6 +2941,23 @@ dependencies = [
  "tessera-testkit",
  "tessera-trace",
  "tessera-tree-kda",
+]
+
+[[package]]
+name = "tessera-cuda-delta-hh"
+version = "0.1.0"
+dependencies = [
+ "tessera-attention",
+ "tessera-cuda-delta",
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3040,10 +3058,10 @@ dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
  "tessera-cuda-linear",
+ "tessera-cuda-matmul",
  "tessera-cuda-rocm-qsa",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
- "tessera-device-linear",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-graph-passes",
@@ -3166,6 +3184,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-cuda-matmul"
+version = "0.1.0"
+dependencies = [
+ "tessera-cuda-linear",
+ "tessera-device",
+ "tessera-device-linear",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-cuda-mhc"
 version = "0.1.0"
 dependencies = [
@@ -3236,6 +3273,7 @@ dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
  "tessera-cuda-gqa256",
+ "tessera-cuda-matmul",
  "tessera-cuda-rocm-qsa",
  "tessera-device",
  "tessera-gpukit",
@@ -3301,6 +3339,7 @@ dependencies = [
  "tessera-cpu",
  "tessera-cuda-gqa256",
  "tessera-cuda-head",
+ "tessera-cuda-matmul",
  "tessera-cuda-trellis-a8",
  "tessera-cuda-trellis-moe",
  "tessera-device",
@@ -4096,6 +4135,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
+ "tessera-metal-mhc",
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
@@ -4114,6 +4154,24 @@ dependencies = [
  "tessera-lower",
  "tessera-metal-trellis",
  "tessera-rule-cases",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-metal-mhc"
+version = "0.1.0"
+dependencies = [
+ "tessera-composites",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-metal-kernels",
+ "tessera-rule-cases",
+ "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -4631,6 +4689,7 @@ dependencies = [
  "tessera-cuda-attention",
  "tessera-cuda-conv",
  "tessera-cuda-delta",
+ "tessera-cuda-delta-hh",
  "tessera-cuda-dflash",
  "tessera-cuda-ds41",
  "tessera-cuda-ds41-index",
@@ -4642,6 +4701,7 @@ dependencies = [
  "tessera-cuda-int8",
  "tessera-cuda-kernels",
  "tessera-cuda-linear",
+ "tessera-cuda-matmul",
  "tessera-cuda-mhc",
  "tessera-cuda-mx4",
  "tessera-cuda-relu2",
@@ -4672,6 +4732,7 @@ dependencies = [
  "tessera-metal-flash",
  "tessera-metal-kernels",
  "tessera-metal-linear",
+ "tessera-metal-mhc",
  "tessera-metal-trellis",
  "tessera-rocm-dflash",
  "tessera-rocm-kernels",
