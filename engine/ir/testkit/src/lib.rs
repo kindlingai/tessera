@@ -3,6 +3,7 @@
 mod attend;
 mod attn_res;
 mod compare;
+pub mod csa;
 mod epi;
 mod fill;
 mod gate;

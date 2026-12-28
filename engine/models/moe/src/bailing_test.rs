@@ -97,32 +97,33 @@ fn clamp_matches_reference() {
 /// Stepping token by token gives the forward logits.
 #[test]
 fn step_matches_forward() {
-    let c = Config::small();
-    for (fwd, st) in [
-        (program::<Moe>(&c), stepper::<Moe>(&c)),
-        (program::<RotatedMoe>(&c), stepper::<RotatedMoe>(&c)),
-    ] {
-        assert!(verify(&fwd).is_ok() && verify(&st).is_ok());
-        let ws = weights(&fwd, &mut Noise(3));
-        let toks = [3u32, 17, 5, 9];
-        let u = |v: Vec<u32>| T::u32(vec![1, v.len()], v);
-        let want = run(&fwd, &ws, 0, &[u(toks.to_vec()), u((0..4).collect())]).unwrap();
-        let want = want[0].floats().unwrap();
-        let vocab = c.base.stack.vocab as usize;
-        let mut store = Store::default();
-        for (p, &tok) in toks.iter().enumerate() {
-            let one = |v: u32| T::u32(vec![1], vec![v]);
-            let ins = [one(tok), one(p as u32), one(0)];
-            let out = run_kept(&st, &ws, &mut store, 0, &ins).unwrap();
-            let got = out
-                .iter()
-                .find_map(|t| t.floats().ok().filter(|f| f.len() == vocab));
-            let got = got.expect("step logits");
-            for (a, b) in got.iter().zip(&want[p * vocab..][..vocab]) {
-                assert!(
-                    (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
-                    "pos {p}: {a} vs {b}"
-                );
+    for c in [Config::small(), Config::small_csa()] {
+        for (fwd, st) in [
+            (program::<Moe>(&c), stepper::<Moe>(&c)),
+            (program::<RotatedMoe>(&c), stepper::<RotatedMoe>(&c)),
+        ] {
+            assert!(verify(&fwd).is_ok() && verify(&st).is_ok());
+            let ws = weights(&fwd, &mut Noise(3));
+            let toks = [3u32, 17, 5, 9];
+            let u = |v: Vec<u32>| T::u32(vec![1, v.len()], v);
+            let want = run(&fwd, &ws, 0, &[u(toks.to_vec()), u((0..4).collect())]).unwrap();
+            let want = want[0].floats().unwrap();
+            let vocab = c.base.stack.vocab as usize;
+            let mut store = Store::default();
+            for (p, &tok) in toks.iter().enumerate() {
+                let one = |v: u32| T::u32(vec![1], vec![v]);
+                let ins = [one(tok), one(p as u32), one(0)];
+                let out = run_kept(&st, &ws, &mut store, 0, &ins).unwrap();
+                let got = out
+                    .iter()
+                    .find_map(|t| t.floats().ok().filter(|f| f.len() == vocab));
+                let got = got.expect("step logits");
+                for (a, b) in got.iter().zip(&want[p * vocab..][..vocab]) {
+                    assert!(
+                        (a - b).abs() <= 1e-3 * (1.0 + b.abs()),
+                        "pos {p}: {a} vs {b}"
+                    );
+                }
             }
         }
     }
@@ -157,4 +158,51 @@ fn mtp_drafter_shares_head() {
     assert!(!field("head") && field("embed") && field("gate"));
     let sh = crate::mtp::shard(&g, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp);
     verify(&sh.unwrap().graph).unwrap();
+}
+
+#[test]
+fn ling33_tp4_split_weights() {
+    use tessera_graph::{Op, Parts, PathSeg, Placement};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+    let c = Config::ling33_flash(4, 4096);
+    let g = stepper::<RotatedMoe>(&c);
+    let sh = shard_mode(&g, &Parts::even(4), &|_, _, _, _| true, MoeShard::Grid(2)).unwrap();
+    verify(&sh.graph).unwrap();
+    let mut split = 0;
+    for w in &sh.graph.weights {
+        let path = PathSeg::dotted(&w.path);
+        if path.ends_with(".w_kc") || path.ends_with(".w_vc") {
+            assert!(
+                matches!(w.ty.placement, Placement::Split { axis: 0, .. }),
+                "{path}: {:?}",
+                w.ty.placement
+            );
+            split += 1;
+        }
+    }
+    assert_eq!(split, 18);
+    let mut indices = 0;
+    for n in &sh.graph.nodes {
+        if matches!(n.op, Op::GroupIndex(_)) {
+            assert_eq!(n.ty.placement, Placement::Replicated);
+            indices += 1;
+        }
+    }
+    assert_eq!(indices, 9);
+    use tessera_lower::{Compute, Device, Platform, Recipe};
+    use tessera_rules as _;
+    let platform = Platform::preset("cuda", "sm_121").unwrap();
+    let device = Device::stored(platform, &Default::default())
+        .unwrap()
+        .with(&Recipe {
+            compute: Compute::Bf16,
+            ..Default::default()
+        });
+    tessera_lower::lower(
+        &sh.graph,
+        0,
+        &[(Seqs, 4), (Rows, 1), (Context, 4096)],
+        &device,
+    )
+    .unwrap();
 }
