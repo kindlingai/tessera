@@ -9,7 +9,7 @@ use tessera_engine::testing::{
 use tessera_engine::{
     Allowed, Engine, Event, Fault, Guide, Read, Recipe, Request, Settings, Sink, VisualPrompt,
 };
-use tessera_engine_batch::{Batch, Fair, Hold};
+use tessera_engine_batch::{Batch, Fair, Hold, Host};
 use tessera_engine_hooks::Hooks;
 use tessera_lower::kept as layout;
 use tessera_models::decoder::{Config, stepper};
@@ -76,7 +76,7 @@ fn check_ranked_pool(want: &[Vec<u32>]) {
     assert!(lead.dismiss().is_ok());
     assert_eq!(f.join().unwrap().unwrap(), 2);
     let (mut lead, f) = pair(4, 2);
-    assert_eq!((lead.sync_kv_pool(8).unwrap(), pages(&lead)), (2, 2));
+    assert_eq!((Host::sync_kv_pool(&mut lead, 8).unwrap(), pages(&lead)), (2, 2));
     assert!(lead.dismiss().is_ok());
     assert_eq!(f.join().unwrap().unwrap(), 2);
     let (mut lead, f) = pair(1, 2);
