@@ -2,7 +2,7 @@
 
 use super::round::{Res, Round, RoundDraft, Slot, SlotDraft};
 use super::{dual_ensure_pages, initial_dflash_base, taps_slice};
-use crate::batch_dfly::Dfly;
+use crate::batch_dfly::{Dfly, DflySlot};
 use crate::batch_dual::dflash::{DFlash, DFlashSlot};
 use crate::batch_spec::{ActiveSeq, BatchCore};
 use crate::spec_loop::span;
@@ -208,7 +208,7 @@ impl<'a, D: LiveDraft<'a>> Round<'a, D> {
             None => self.core.free.pop().map(|s| ExactAdopt::plain(s, 0)),
         };
         let ad = placed.ok_or(Error::Live("no free slot"))?;
-        self.core.target.clear_state_snaps(ad.slot, &[]);
+        self.core.target.clear_state_snaps_local(ad.slot, &[]);
         self.core.target.clear_slot_visual_local(ad.slot);
         D::live_reset(self, ad.slot);
         let live = Live::default();
@@ -665,7 +665,7 @@ impl<'a> LiveDraft<'a> for Dfly<'a> {
         }
         Ok(())
     }
-    fn live_back(r: &mut Round<'a, Self>, s: Slot<i32>) {
+    fn live_back(r: &mut Round<'a, Self>, s: Slot<DflySlot>) {
         let slot = s.seq.slot;
         let peak = r.draft.peak[slot as usize];
         let live = r.core.live[slot as usize].as_mut().expect("live sequence");

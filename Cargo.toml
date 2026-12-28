@@ -34,6 +34,7 @@ members = [
     "tools/ling32_moonshots",
     "tools/load",
     "tools/parity",
+    "tools/parity/cases",
     "tools/publish",
     "tools/ranks",
     "tools/references",
@@ -103,14 +104,17 @@ tessera-kv = { path = "engine/ir/kv" }
 tessera-composites = { path = "engine/rules/composites" }
 tessera-cpu = { path = "engine/rules/cpu" }
 tessera-cuda-attention = { path = "engine/rules/cuda-attention" }
+tessera-cuda-conv = { path = "engine/rules/cuda-conv" }
 tessera-cuda-delta = { path = "engine/rules/cuda-delta" }
 tessera-cuda-dflash = { path = "engine/rules/cuda-dflash" }
 tessera-cuda-ds41 = { path = "engine/rules/cuda-ds41" }
+tessera-cuda-ds41-index = { path = "engine/rules/cuda-ds41-index" }
 tessera-cuda-ds41-route = { path = "engine/rules/cuda-ds41-route" }
 tessera-cuda-stacked-trellis = { path = "engine/rules/cuda-stacked-trellis" }
 tessera-cuda-fitq = { path = "engine/rules/cuda-fitq" }
 tessera-cuda-gqa256 = { path = "engine/rules/cuda-gqa256" }
 tessera-cuda-head = { path = "engine/rules/cuda-head" }
+tessera-cuda-indexer = { path = "engine/rules/cuda-indexer" }
 tessera-cuda-int8 = { path = "engine/rules/cuda-int8" }
 tessera-cuda-kernels = { path = "engine/rules/cuda-kernels" }
 tessera-cuda-linear = { path = "engine/rules/cuda-linear" }
@@ -129,11 +133,13 @@ tessera-device-linear = { path = "engine/rules/device-linear" }
 tessera-fused = { path = "engine/rules/fused" }
 tessera-intel-attention = { path = "engine/rules/intel-attention" }
 tessera-intel-linear = { path = "engine/rules/intel-linear" }
+tessera-intel-relu2 = { path = "engine/rules/intel-relu2" }
 tessera-intel-trellis = { path = "engine/rules/intel-trellis" }
 tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-attention-tx = { path = "engine/rules/metal-attention-tx" }
 tessera-metal-delta = { path = "engine/rules/metal-delta" }
+tessera-metal-flash = { path = "engine/rules/metal-flash" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
 tessera-metal-trellis = { path = "engine/rules/metal-trellis" }

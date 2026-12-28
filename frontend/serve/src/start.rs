@@ -56,6 +56,7 @@ pub(crate) const ENGINE_FLAGS: &[&str] = &[
     "[--max-model-len <tokens>]",
     "[--slots <n>]",
     "[--max-batch-rows <n>]",
+    "[--no-warm | --warm-buckets <rows,...>]",
     "[--layers <n>]",
     "[--dtype <spot>=<dtype>]...",
     "[--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
@@ -78,6 +79,7 @@ pub(crate) const GENERATE_FLAGS: &[&str] = &[
     "[--kv-dtype <f32|bf16|fp8|int4|nvfp4>]",
     "[--act-dtype <auto|fp16|fp8|int8|fp4|moe=...,dense=...>]",
     "[--kv-cache-tokens <tokens>]",
+    "[--clamp-kv]",
     "[--kv-store <spec>]...",
     "[--kv-keep <system|sessions|all>]",
     "[--kv-system-after <n>]",
@@ -137,6 +139,8 @@ pub struct Options {
     pub overlays: Vec<String>,
     /// Optional shared paged KV row pool across all slots.
     pub kv_cache_tokens: Option<usize>,
+    /// Lower KV pool at launch to fit available memory.
+    pub clamp_kv: bool,
     /// Repeatable `--kv-store` tier specs, or `off`/`none`.
     pub kv_stores: Vec<String>,
     /// Default retention policy for tiers omitting `keep=`.
@@ -166,6 +170,8 @@ pub struct Options {
     pub require_fast_path: bool,
     /// Warm plans and report lowering at load.
     pub warm: bool,
+    /// Row counts to warm. Empty selects all buckets.
+    pub warm_buckets: Vec<usize>,
     /// Weights may page from the host or load by stage.
     pub allow_weight_streaming: bool,
     /// Copy paged weights to VRAM ahead of their reader.
@@ -234,6 +240,7 @@ impl Default for Options {
             draft_shapes: Default::default(),
             overlays: Vec::new(),
             kv_cache_tokens: None,
+            clamp_kv: false,
             kv_stores: Vec::new(),
             kv_keep: None,
             kv_system_after: None,
@@ -249,6 +256,7 @@ impl Default for Options {
             explain_lowering: false,
             require_fast_path: false,
             warm: true,
+            warm_buckets: Vec::new(),
             allow_weight_streaming: false,
             stage_weights: false,
             reads: None,
@@ -340,12 +348,14 @@ impl Options {
             "--reject-unknown-fields" => self.strict = true,
             "--require-favored" => self.require_favored = true,
             "--explain-lowering" => self.explain_lowering = true,
+            "--no-warm" if self.warm_buckets.is_empty() => self.warm = false,
             "--require-fast-path" => self.require_fast_path = true,
             "--allow-weight-streaming" => self.allow_weight_streaming = true,
             "--stage-weights" => self.stage_weights = true,
             "--no-host-embed" => self.config.device_embed(),
             "--trust-chat-template" => self.config.trust_template(),
             "--attic" => self.attic = true,
+            "--clamp-kv" => self.clamp_kv = true,
             _ => match task::owned(flag) {
                 Some(owned) if owned.value.is_empty() => {
                     self.given.insert(owned.name, vec![String::new()]);
@@ -375,6 +385,10 @@ impl Options {
             "--slots" => self.slots = value.parse().ok()?,
             "--max-batch-rows" => {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
+            }
+            "--warm-buckets" if self.warm => {
+                let rows = value.split(',').map(|s| s.parse().ok().filter(|&n| n > 0));
+                self.warm_buckets = rows.collect::<Option<_>>()?;
             }
             "--kv-dtype" => {
                 self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)

@@ -1,6 +1,4 @@
 //! Admission, occupancy, and override ABI tests for MXFP8 r64.
-mod common;
-use common::{cases, find_multi, multi_graph};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -9,7 +7,9 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Device, Pins, Shape, lower};
+use tessera_rule_cases::cases;
 use tessera_rule_cases::testing::cuda::cuda_plat;
+use tessera_rule_cases::testing::dense::{find_multi, multi_graph};
 use tessera_run::overrides::{Overrides, Pending, apply_launch, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi};
 #[test]
@@ -154,10 +154,8 @@ fn r64_smem_override_contract() {
         }
     }
     // Legacy override file does not match dynamic dbuf key.
-    let dir = tessera_testkit::scratch(&format!("r64-dbuf-abi-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let files: Overrides<String> = Overrides::new(dir.clone(), Backend::Cuda);
+    let dir = tessera_testkit::Scratch::new("r64-dbuf-abi");
+    let files: Overrides<String> = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     let legacy_key = "tessera_mm_mxfp8_r64";
     std::fs::write(files.path(legacy_key), "// legacy static override").unwrap();
     for key in &dbuf_keys {
@@ -168,7 +166,6 @@ fn r64_smem_override_contract() {
     std::fs::write(files.path(dbuf), "// dynamic override").unwrap();
     let hit = files.scan(dbuf, false, || "planned".to_string());
     assert!(matches!(hit, Some(Pending::Compile { .. })));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
 fn mxfp8_exact_rejects_prep() {

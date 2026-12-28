@@ -119,9 +119,12 @@ pub fn pins(
 ) -> Result<Pins, Failure> {
     let slices = offer.slices();
     let claims = crate::names::resolve_offer(graph, offer, &slices, rules)?;
+    // The first of two equal names wins, as in `resolve`.
+    let by_name: std::collections::HashMap<&str, &tessera_checkpoint::Slice> =
+        slices.iter().rev().map(|s| (s.name.as_str(), s)).collect();
     let mut forms: Vec<&'static dyn Load> = Vec::with_capacity(claims.len());
     for (c, w) in claims.iter().zip(&graph.weights) {
-        let slice = slices.iter().find(|s| s.name == c.name).expect("resolved");
+        let slice = by_name[c.name.as_str()];
         let name = slice.stored.name();
         let upgrade = (c.parts.is_empty() && c.rows.is_none())
             .then(|| fixed_shape(graph, &w.ty.shape.0))
@@ -911,6 +914,24 @@ fn repack_2d(
         },
     );
     out
+}
+
+/// Repacks 3D `mxfp4` weights to planar `mxfp4p`.
+pub fn repack_mxfp4p(
+    graph: &Graph,
+    weights: crate::Weights,
+    pins: Pins,
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<(crate::Weights, Pins), Failure> {
+    repack_graph(
+        graph,
+        weights,
+        Some(pins),
+        (Some("mxfp4p"), None, None),
+        parts,
+        moe,
+    )
 }
 
 /// Applies overlays and optional weight dtype repacking.

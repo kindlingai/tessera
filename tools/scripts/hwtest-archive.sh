@@ -25,9 +25,9 @@ set -- \
 
 case "$backend" in
     cuda)
-        set -- "$@" -p tessera-cuda-kernels -p tessera-cuda-attention -p tessera-cuda-gqa256 -p tessera-cuda-rocm-qsa -p tessera-cuda-delta \
+        set -- "$@" -p tessera-cuda-kernels -p tessera-cuda-attention -p tessera-cuda-gqa256 -p tessera-cuda-rocm-qsa -p tessera-cuda-delta -p tessera-cuda-conv \
             --features tessera-engine/cuda
-        filter="$common_filter | binary_id(tessera-cuda-kernels::cases_test) | binary_id(tessera-cuda-attention::cases_test) | binary_id(tessera-cuda-gqa256::cases_test) | binary_id(tessera-cuda-rocm-qsa::cases_test) | binary_id(tessera-cuda-delta::cases_test)"
+        filter="$common_filter | binary_id(tessera-cuda-kernels::cases_test) | binary_id(tessera-cuda-attention::cases_test) | binary_id(tessera-cuda-gqa256::cases_test) | binary_id(tessera-cuda-rocm-qsa::cases_test) | binary_id(tessera-cuda-delta::cases_test) | binary_id(tessera-cuda-conv::cases_test)"
         ;;
     rocm)
         set -- "$@" -p tessera-cuda-kernels \
@@ -40,8 +40,8 @@ case "$backend" in
         filter="$common_filter | package(tessera-intel-linear)"
         ;;
     metal)
-        set -- "$@" -p tessera-metal-kernels -p tessera-metal-attention -p tessera-metal-linear -p tessera-metal-trellis
-        filter="$common_filter | binary_id(tessera-metal-kernels::cases_test) | binary_id(tessera-metal-attention::cases_test) | binary_id(tessera-metal-linear::cases_test) | binary_id(tessera-metal-trellis::cases_test)"
+        set -- "$@" -p tessera-metal-kernels -p tessera-metal-attention -p tessera-metal-flash -p tessera-metal-linear -p tessera-metal-trellis
+        filter="$common_filter | binary_id(tessera-metal-kernels::cases_test) | binary_id(tessera-metal-attention::cases_test) | binary_id(tessera-metal-flash::cases_test) | binary_id(tessera-metal-linear::cases_test) | binary_id(tessera-metal-trellis::cases_test)"
         ;;
     *)
         echo "hwtest-archive: unknown backend '$backend'" >&2
