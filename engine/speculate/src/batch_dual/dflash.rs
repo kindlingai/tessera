@@ -924,7 +924,6 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             taps,
             host,
             finished,
-            ..
         } = end;
         let (s_count, max_block) = (r.active.len(), r.draft.drafter.max_block());
         let (adaptive, any_fin) = (r.cfg.spec_len.is_adaptive(), finished.iter().any(|&f| f));
