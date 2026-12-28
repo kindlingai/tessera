@@ -382,7 +382,7 @@ fn batch_dflash_knobs() {
     live.parse("spec:suffix_max=8").unwrap();
     batch.apply_knobs(&live, None);
     assert_eq!(stepped(&mut batch, prompts).2, want);
-    batch.apply_knobs(&Default::default(), None);
+    batch.apply_knobs(&tessera_lower::Knobs::default(), None);
     assert_eq!(stepped(&mut batch, prompts).2, want);
     // Every `spec:*` knob is live or boot-only.
     let boot: std::collections::BTreeSet<&str> = "batch_depth dflash_overlap ttt_lr ttt_every \
