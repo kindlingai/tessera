@@ -110,11 +110,35 @@ fn health_waits() {
     let (status, loading) = json(&empty, "/v1/health", None);
     assert_eq!(status, 503);
     assert_eq!(loading["error"]["type"], "unavailable_error");
-    let (status, _) = call(&empty, "/v1/completions", Some(json!({"prompt": "a"})));
-    assert_eq!(status, 503);
+    let text = json!({"prompt":"hi"});
+    assert_eq!(call(&empty, "/v1/completions", Some(text.clone())).0, 503);
     assert_eq!(call(&empty, "/v1/diarize", Some(json!({}))).0, 503);
-    let slot = loaded(&Arc::new(MockGenerator::default()), false);
+    let mock = Arc::new(MockGenerator::default());
+    let slot = loaded(&mock, false);
     assert_eq!(json(&slot, "/ping", None).1, json!({"status": "ok"}));
+    let tmp = tessera_testkit::Scratch::new("http-steer");
+    let file = tmp.join("demo.safetensors");
+    tessera_testkit::steer_fixture(&file, "demo", "full", "project", 4, 2);
+    let path = file.to_str().unwrap();
+    let plan = tessera_engine::SteeringPlan::load(path, Some(1.5), 4, 2, None).unwrap();
+    let on = crate::mocks::loaded_as(&mock, |m| m.steering = plan);
+    let health = json(&on, "/health", None).1;
+    assert_eq!(health["steering"]["forced_scale"], 1.5);
+    let chat = serde_json::from_str(CHAT).unwrap();
+    for (url, mut body) in [("/v1/completions", text), ("/v1/chat/completions", chat)] {
+        let send = |s, b| json(s, url, Some(b));
+        assert_eq!(send(&on, body.clone()).0, 200);
+        assert_eq!(mock.took().steering.scale_bits, 1.5f32.to_bits());
+        body["steering_profile"] = json!("demo");
+        assert_eq!(send(&slot, body.clone()).0, 400);
+        assert_eq!(send(&on, body.clone()).0, 400);
+        body["steering_scale"] = json!(-1);
+        let (code, reply) = send(&on, body.clone());
+        assert_eq!(code, 400);
+        assert_eq!(reply["error"]["param"], "steering_scale");
+        body["steering_scale"] = json!(1.5);
+        assert_eq!(send(&on, body).0, 200);
+    }
     let (_, version) = json(&slot, "/version", None);
     assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
 }

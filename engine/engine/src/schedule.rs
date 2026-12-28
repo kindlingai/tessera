@@ -313,6 +313,13 @@ impl Host for Engine {
     fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
         Engine::load_weight(self, at, w)
     }
+    fn steer_slot(
+        &mut self,
+        slot: u32,
+        steering: tessera_engine_hooks::steering::SteerSelection,
+    ) -> Result<(), Error> {
+        Engine::steer_slot(self, slot, steering)
+    }
     fn ready(&mut self) -> Result<(), Error> {
         Engine::ready(self)
     }

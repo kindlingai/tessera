@@ -106,6 +106,7 @@ macro_rules! metric {
         $crate::settings::declare_metric!($($tt)*);
     };
 }
+pub use tessera_engine_forward::steer;
 pub use tessera_graph as graph;
 pub use tessera_graph::{
     Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, Op, Outer, Parts, PathSeg, Placement,
@@ -115,6 +116,7 @@ pub use tessera_graph_passes as graph_passes;
 pub use tessera_graph_passes::{MoeShard, shard_mode};
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
+pub use tessera_kv::steering::{SteerSelection, SteeringPlan};
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
@@ -217,6 +219,7 @@ pub struct Engine {
     ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
+    controls: Vec<[u32; 2]>,
     kv_store: Option<tessera_kv::KvStore>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
@@ -454,6 +457,7 @@ impl Engine {
             ranks: None,
             ple: None,
             ple_guard: None,
+            controls: Vec::new(),
             slot_visual: vec![None; slots],
             kv_store: None,
             pending_copies: Vec::new(),

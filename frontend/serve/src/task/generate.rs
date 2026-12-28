@@ -28,6 +28,8 @@ pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
 super::serve_entry!("generate" {
     flags: &[
         Flag::switch("--guided"),
+        Flag::text("--steering-profile","<paths>"),
+        Flag::text("--steering-force","<scale>"),
         super::bounded::MODE,
         Flag::count("--bounded-kv-prefix", "<tokens>"),
         Flag::text("--bounded-kv-bias-scale", "<scale>"),
@@ -585,8 +587,7 @@ impl Source<'_> {
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks
-                .open_bounded(links, self.graph.clone(), o.max_model_len, at, self.bounded)
+            o.open_target(links, self.graph.clone(), at, self.bounded)
         })?;
         engine.building(progress.root());
         let sizing = engine.device().contains("sizing");

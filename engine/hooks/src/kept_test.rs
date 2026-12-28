@@ -348,3 +348,31 @@ fn dynamic_kv_backends() {
     let _boot = tessera_run::sizer::sizing().starting_pool();
     check("cuda", &s, true, db);
 }
+
+#[test]
+fn steering_cache() {
+    let profile = |scale: f32| {
+        let mut ns = tessera_kv::SteerNamespace([1; 70]);
+        ns.0[66..].copy_from_slice(&scale.to_le_bytes());
+        ns
+    };
+    let (off, a, b) = (Default::default(), profile(1.0), profile(1.5));
+    let tokens = [7; 4];
+    for exact in [false, true] {
+        for mut k in [Kept::new(3, 8), Kept::paged(3, 8, 12, 2)] {
+            for (ns, skip) in [(off, 0), (a, 0), (b, 0), (a, 4), (off, 4)] {
+                let ad = k.admit_scoped(&tokens, 4, (exact, 0), ns).unwrap();
+                assert_eq!((ad.skip, k.can_store(ad.slot)), (skip, ns == off));
+                if exact {
+                    k.finish_exact_snaps(ad.slot, tokens.to_vec(), vec![(2, 6)], 4);
+                } else {
+                    k.finish(ad.slot, tokens.to_vec());
+                }
+            }
+        }
+    }
+    let mut marks = crate::Marks::new(4, 0, 128, 4);
+    assert!(marks.keep(tokens.to_vec(), vec![9], true, a));
+    assert_eq!(marks.best(&tokens, 0, b), None);
+    assert_eq!(marks.best(&tokens, 0, a), Some(0));
+}

@@ -795,7 +795,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         let adopt = replay_admit_any(
             r.core.kept.as_mut(),
             &mut *r.core.target,
-            (slot, &request.tokens, limit, told),
+            (slot, &request, limit, told),
             (follower, exact),
         )?;
         let tokens = &request.tokens;

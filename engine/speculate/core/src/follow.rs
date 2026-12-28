@@ -21,13 +21,20 @@ fn drop_follower_row(kept: &mut Kept, target: &mut dyn Hooks, slot: u32) -> Erro
 pub fn replay_mtp_admit(
     mut kept: Option<&mut Kept>,
     target: &mut dyn Hooks,
-    (slot, tokens, skip): (u32, &[u32], usize),
+    (slot, request, skip): (u32, &Request, usize),
     (follower, reuse, exact): (bool, bool, bool),
 ) -> Result<Option<ExactAdopt>, Error> {
     let (mut ok, mut out) = (true, None);
     if follower {
         if let Some(k) = kept.as_deref_mut() {
-            match k.admit_mtp(tokens, reuse, exact) {
+            let drop = usize::from(reuse);
+            let limit = drop * request.tokens.len().saturating_sub(1);
+            match k.admit_scoped(
+                &request.tokens,
+                limit,
+                (exact, drop),
+                request.steering.namespace,
+            ) {
                 Some(r) if r.slot == slot && r.skip == skip => out = Some(r),
                 Some(r) => {
                     drop_follower_row(k, target, r.slot);
@@ -54,14 +61,19 @@ pub fn replay_mtp_admit(
 pub fn replay_admit_any(
     mut kept: Option<&mut Kept>,
     target: &mut dyn Hooks,
-    (slot, tokens, limit, told): (u32, &[u32], usize, ExactAdopt),
+    (slot, request, limit, told): (u32, &Request, usize, ExactAdopt),
     (follower, exact): (bool, bool),
 ) -> Result<ExactAdopt, Error> {
     let told_skip = told.skip;
     let (mut ok, mut out, mut owned) = (true, told, false);
     if follower {
         if let Some(k) = kept.as_deref_mut() {
-            match k.admit_any(tokens, limit, (exact, 0)) {
+            match k.admit_scoped(
+                &request.tokens,
+                limit,
+                (exact, 0),
+                request.steering.namespace,
+            ) {
                 Some(r) if (r.slot, r.skip) == (slot, told_skip) => (out, owned) = (r, true),
                 Some(r) => {
                     drop_follower_row(k, target, r.slot);
@@ -397,7 +409,9 @@ impl SoloKept {
         let tokens = &request.tokens;
         let limit = usize::from(request.visual.is_none() && request.prompt_logprobs.is_none())
             * tokens.len().saturating_sub(1);
-        let adopt = self.kept.admit_any(tokens, limit, (self.exact, 0));
+        let adopt =
+            self.kept
+                .admit_scoped(tokens, limit, (self.exact, 0), request.steering.namespace);
         let adopt = adopt.ok_or(Error::RowPlace)?;
         (self.skip, self.peak, self.floor) = (adopt.skip, 0, 0);
         self.fed.clear();

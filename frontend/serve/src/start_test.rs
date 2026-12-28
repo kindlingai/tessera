@@ -39,7 +39,12 @@ fn health_boot_phases() {
     assert_eq!(slot.get().unwrap().default_sampling.temperature, Some(0.5));
     assert!(open.steps().is_empty());
     let health = models_call(&models, Some(&open), "/health", None);
-    assert_eq!(health, (200, json!({"status": "ok"})));
+    assert_eq!(health.0, 200);
+    assert_eq!(health.1["status"], "ok");
+    assert_eq!(
+        health.1["steering"],
+        tessera_engine::SteeringPlan::default().health()
+    );
     assert_eq!(ready_line("m", None, 12.34), "ready: m in 12.3 s");
     assert_eq!(ready_line("m", Some(1), 12.34), "rank 1: ready m in 12.3 s");
 }
@@ -133,12 +138,19 @@ fn health_progress_during_prepare() {
 
     let (ready, started) = mpsc::channel();
     let (release, held) = mpsc::channel();
-    let probe = Options {
-        host: "127.0.0.1".into(),
+    let probe = || Options {
         port: 0,
         port_file: Some(port_file.clone()),
         ..Options::default()
     };
+    let mut deferred = probe();
+    deferred
+        .flag("--steering-profile", "missing".into())
+        .unwrap();
+    let fail = crate::start::run_preparing(deferred, |_, _| Err("invalid profile".into()));
+    assert_eq!(fail.unwrap_err(), "invalid profile");
+    assert!(!port_file.exists());
+    let probe = probe();
     let name = "model-loader demo: the recipe's weights";
     let handle = std::thread::spawn(move || {
         crate::start::run_preparing(probe, move |_, open| {

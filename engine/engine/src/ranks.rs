@@ -318,6 +318,15 @@ impl Engine {
                         self.set_slot_visual_local(slot, vis);
                     }
                 }
+                SET_STEER => {
+                    let mut r = tessera_engine_comm::Reader(rest);
+                    let at = r.u32().ok_or(Error::Wire)? as usize;
+                    *self.controls.get_mut(at).ok_or(Error::Wire)? =
+                        [r.u32().ok_or(Error::Wire)?, r.u32().ok_or(Error::Wire)?];
+                    if !r.is_empty() {
+                        return Err(Error::Wire);
+                    }
+                }
                 BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
                 KV_MOVES => self.apply_kv_moves(rest)?,
@@ -868,6 +877,9 @@ impl Engine {
         let Some(d) = self.kv_store.as_ref() else {
             return Ok(skip);
         };
+        if !kept.as_ref().is_some_and(|k| k.can_store(slot)) {
+            return Ok(skip);
+        }
         let (page, (vram, keys)) = (d.page, d.missing_keys(tokens, skip));
         let hit = self.kv_exec(KvMsg::Prefix(keys.clone()), lead)?;
         let Some(kept) = kept.filter(|_| hit > 0) else {
@@ -978,6 +990,7 @@ impl Engine {
 }
 
 /// Tags on rank 0's control messages.
+pub(crate) const SET_STEER: u32 = 9;
 const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
