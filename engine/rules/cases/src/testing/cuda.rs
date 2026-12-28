@@ -165,9 +165,10 @@ pub fn cuda_runner() -> Option<(Settings, Platform)> {
 
 /// Runs `f` on CUDA, reversing page tables if `reverse`.
 pub fn with_cuda(reverse: bool, f: impl FnOnce(Platform, Device, &dyn Fn(Plan) -> Box<dyn Run>)) {
-    let Some((set, plat)) = cuda_runner() else {
+    let Some(set) = cuda_settings() else {
         return;
     };
+    let plat = tessera_run::sizer::platform(&set);
     f(plat.clone(), Device::guess(&set).on(plat), &|p| {
         let mut r = open(p, &set).unwrap();
         if reverse {
