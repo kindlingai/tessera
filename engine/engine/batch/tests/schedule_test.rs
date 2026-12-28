@@ -18,7 +18,11 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
-fn submit_tokens(batch: &mut Batch<'_, Engine>, tokens: Vec<u32>, max: usize) -> Arc<Mutex<Vec<u32>>> {
+fn submit_tokens(
+    batch: &mut Batch<'_, Engine>,
+    tokens: Vec<u32>,
+    max: usize,
+) -> Arc<Mutex<Vec<u32>>> {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let out = buf.clone();
     batch.submit(

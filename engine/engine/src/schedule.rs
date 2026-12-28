@@ -19,9 +19,9 @@ mod warm;
 
 pub(crate) use runtime::buckets;
 use runtime::{BatchKnobs, KvKnobs};
+pub use tessera_engine_batch::Fair;
 use tessera_engine_forward::probe::sample_at;
 pub(crate) use tessera_engine_forward::recipe::ring_chunk;
-pub use tessera_engine_batch::Fair;
 use warm::{HeadCheck, WarmEntry};
 
 /// Many answers over one engine, a step at a time.
@@ -46,7 +46,6 @@ impl Engine {
         self.stateful
     }
 }
-
 
 impl Engine {
     /// Rows one prefill step feeds: `asked`, else the default.
@@ -299,12 +298,7 @@ impl Host for Engine {
     fn host_snap_fits(&self, n: usize) -> bool {
         Engine::host_snap_fits(self, n)
     }
-    fn check_prompt_budget(
-        &mut self,
-        prompt: usize,
-        rows: usize,
-        full: bool,
-    ) -> Result<(), Error> {
+    fn check_prompt_budget(&mut self, prompt: usize, rows: usize, full: bool) -> Result<(), Error> {
         Engine::check_prompt_budget(self, prompt, rows, full)
     }
     fn park_profile(&mut self) -> Result<Option<ParkedProfile>, Error> {

@@ -413,12 +413,7 @@ impl<H: Host> Batch<'_, H> {
         }
         let e = &mut *self.engine;
         match self.kept.as_mut() {
-            Some(k) => k.release(
-                e,
-                slot,
-                |e, n| e.host_snap_fits(n),
-                H::clear_state_snaps,
-            ),
+            Some(k) => k.release(e, slot, |e, n| e.host_snap_fits(n), H::clear_state_snaps),
             None => e.clear_state_snaps(slot, &[]),
         }
     }

@@ -30,8 +30,12 @@ pub trait Host: Hooks {
         edits: &[&[Edit]],
     ) -> Result<Vec<u32>, Error>;
     /// The likeliest allowed token, off the sparse head when `sparse`.
-    fn guided(&mut self, rows: &[Row], allowed: &[Allowed], sparse: bool)
-    -> Result<Vec<u32>, Error>;
+    fn guided(
+        &mut self,
+        rows: &[Row],
+        allowed: &[Allowed],
+        sparse: bool,
+    ) -> Result<Vec<u32>, Error>;
     /// Each pick's logits over its `ids`.
     fn scores(
         &mut self,
@@ -118,8 +122,7 @@ pub trait Host: Hooks {
     /// Whether `n` more host snapshots fit above the floor.
     fn host_snap_fits(&self, n: usize) -> bool;
     /// Checks a prompt launch against the memory budget.
-    fn check_prompt_budget(&mut self, prompt: usize, rows: usize, full: bool)
-    -> Result<(), Error>;
+    fn check_prompt_budget(&mut self, prompt: usize, rows: usize, full: bool) -> Result<(), Error>;
     /// Saves profile state before the batch parks.
     fn park_profile(&mut self) -> Result<Option<Self::Profile>, Error>;
     /// Restores parked profile state.

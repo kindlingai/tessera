@@ -401,7 +401,6 @@ fn draft_knob_helpers() {
     );
 }
 
-
 #[test]
 fn lazy_open_bounds() {
     use tessera_engine::progress::Progress;

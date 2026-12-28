@@ -50,7 +50,10 @@ impl<H: Host> Batch<'_, H> {
             && marks.fits(held.len(), size)
         {
             let mut bytes = vec![0u8; size];
-            if self.engine.copy_slot_mark(from, held.len(), &mut bytes, true)? {
+            if self
+                .engine
+                .copy_slot_mark(from, held.len(), &mut bytes, true)?
+            {
                 tail = Some((held, bytes));
             }
         }

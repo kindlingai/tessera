@@ -7,7 +7,7 @@ use tessera_engine_hooks::kept::{ExactAdopt, Kept, SnapTrack, Totals};
 use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::{Sampler, Target, Weights, accept, take};
 use tessera_engine_hooks::{
-    Allowed, CoalesceCfg, CoalesceCuts, CoalesceLeader, Error, Event, Hooks, Live, LiveId, Reason,
+    Allowed, CoalesceCfg, CoalesceCuts, CoalesceLeader, Error, Event, Live, LiveId, Reason,
     Request, Row, Sink, TokenLogprob, VisualPrompt, pick_waiting,
 };
 
@@ -18,8 +18,8 @@ mod marks;
 mod runtime;
 
 pub use host::{Host, capacity_err, ends};
-pub use runtime::{Fair, Hold};
 use runtime::Order;
+pub use runtime::{Fair, Hold};
 
 use tessera_engine_settings::metrics::{
     LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT,
@@ -458,9 +458,9 @@ impl<'a, H: Host> Batch<'a, H> {
             {
                 return Err(Error::RowPlace);
             }
-            let skip = self
-                .engine
-                .restore_slot_kv(self.kept.as_mut(), ad.slot, text, skip, true)?;
+            let skip =
+                self.engine
+                    .restore_slot_kv(self.kept.as_mut(), ad.slot, text, skip, true)?;
             if skip > 0 {
                 self.engine.seed_ple(ad.slot, &tokens[..skip]);
             }
