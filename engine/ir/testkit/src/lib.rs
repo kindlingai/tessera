@@ -8,6 +8,7 @@ mod fill;
 mod gate;
 mod gate_blend;
 mod gate_down;
+pub mod group_index;
 mod hc_mix;
 mod hc_post;
 mod hyper;
