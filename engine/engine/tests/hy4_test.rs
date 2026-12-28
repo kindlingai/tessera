@@ -29,6 +29,19 @@ fn step_matches_forward_engram() {
     let mut eng = open_target(&step, &w, 16, &host_settings());
     eng.set_ple(PleStore::open(ple_cfg).unwrap());
     check_steps(&mut eng, &all_rows, &[4], &want);
+    // Vectorized Engram lowers to 1 mean/layer on sm_121.
+    use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
+    let bf = tessera_engine::form::BF16_FORM;
+    let plat = tessera_lower::Platform::preset("cuda", "sm_121").unwrap();
+    let pins = tessera_lower::Pins::all(bf).activations(bf).outputs(bf);
+    let dev = tessera_lower::Device::guess(&Default::default())
+        .on(plat)
+        .pinned(pins);
+    let mut c2 = cfg.clone();
+    (c2.mrope_section, c2.multimodal) = ([1, 1, 0], true);
+    let dims = [(Rows, 4), (Picks, 4), (Seqs, 1), (Context, 16)];
+    let plan = tessera_lower::lower(&stepper::<PlainLatent>(&c2), 0, &dims, &dev).unwrap();
+    assert_eq!(plan.steps.iter().filter(|s| s.rule == "mean").count(), 2);
 }
 
 /// Steps `chunks` of `rows`, then single rows, against `want`.
