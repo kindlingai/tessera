@@ -397,8 +397,8 @@ fn qsa_screen_replicated() {
     });
     let bk = g.kept.len() - 1;
     g.kept[bk].placement = tessera_graph::Placement::Replicated;
-    let plan = lower(&g, 0, &[(Rows, 1)], &Device::default().adding(common::made("any", any)));
-    let plan = plan.unwrap();
+    let dev = Device::default().adding(common::made("any", any));
+    let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
     let scr = qsa_screen_kept(bk as u32);
     let i = plan.kept.iter().position(|&(k, _)| k == scr).unwrap();
     assert!(plan.kept_info[i].replicated);
