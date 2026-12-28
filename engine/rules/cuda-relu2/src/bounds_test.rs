@@ -1,5 +1,7 @@
 //! Launch-bound and knob-range checks.
 
+use tessera_cuda_trellis_relu2 as _;
+
 #[test]
 fn knobs_and_bounds() {
     let mut kn = tessera_lower::Knobs::default();
