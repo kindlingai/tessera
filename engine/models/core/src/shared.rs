@@ -878,10 +878,28 @@ macro_rules! pass {
     };
 }
 
+/// Rotary positions: one per row, or `[.., 3]` M-RoPE coordinates.
+#[derive(Clone, Copy)]
+pub enum Turn<'a> {
+    Rope(&'a Tensor),
+    /// Coordinates and interleaved sections.
+    Mrope(&'a Tensor, [u32; 3]),
+}
+
+impl Turn<'_> {
+    /// Rotates `t` at these positions.
+    pub fn apply(self, t: &Tensor, theta: f32, pairs: Pairs) -> Tensor {
+        match self {
+            Turn::Rope(p) => t.rope(p, theta, pairs),
+            Turn::Mrope(coords, sections) => t.mrope_pairs(coords, theta, sections, true, pairs),
+        }
+    }
+}
+
 /// Rotates the leading `rope` channels of an indexer tensor.
 pub fn turn_index(
     t: Tensor,
-    positions: &Tensor,
+    at: Turn,
     rope: u64,
     dim: u64,
     theta: f32,
@@ -892,10 +910,10 @@ pub fn turn_index(
         return t;
     }
     if rope == dim {
-        return t.rope(positions, theta, pairs);
+        return at.apply(&t, theta, pairs);
     }
     let last = t.ty().rank() as u32 - 1;
-    let front = t.slice(last, 0u64, ROPE).rope(positions, theta, pairs);
+    let front = at.apply(&t.slice(last, 0u64, ROPE), theta, pairs);
     front.concat(&t.slice(last, ROPE, nope))
 }
 

@@ -21,6 +21,7 @@ fn vision_path_spec_flags() {
     // Explicit `--vision-path` overrides `TESSERA_VISION_PATH`.
     let env = Settings {
         vision_path: Some("/env/vis.safetensors".into()),
+        vision_max_tokens: Some(3000),
         ..Settings::default()
     };
     let (def_o, def_s) = (Options::default(), Settings::default());
@@ -28,6 +29,9 @@ fn vision_path_spec_flags() {
     assert_eq!(vp_of(&o, &env), Some(vp.into()));
     assert_eq!(vp_of(&def_o, &env), Some("/env/vis.safetensors".into()));
     assert_eq!(vp_of(&def_o, &def_s), None);
+    o.flag("--vision-max-tokens", "2000".into()).unwrap();
+    let c = |a, b| config_with_vision(a, b).vision_max_tokens();
+    assert_eq!([&o, &def_o].map(|a| c(a, &env)), [Some(2000), Some(3000)]);
     let e = r#"{"embed.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
     let m = r#"{"embed.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"head.weight":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
     let mut ov = Options::default();
