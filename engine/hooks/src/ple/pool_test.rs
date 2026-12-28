@@ -316,3 +316,22 @@ fn synced_owned_peer_scales() {
         }
     });
 }
+
+#[test]
+fn direct_keepalive_touch_lifecycle() {
+    let dir = Scratch::new("ple-direct-ka");
+    let path = dir.join("direct.bin");
+    crate::ple_test::write_f32_table(&path, 16, 4, |i, j| (i * 4 + j) as f32);
+    let cfg = crate::PleConfig::direct(path, 0, crate::PleRowFormat::F32, 16, 4, 64);
+    let mut store = crate::PleStore::open(cfg).unwrap();
+    let hot = [r(0, 2, 0), r(0, 5, 1)];
+    let first = store.fill(&hot, 2).unwrap();
+    assert!(!store.is_busy());
+    // Cache-hit warm and duplicate warm both touch keepalive cleanly.
+    store.warm_rows(&hot);
+    store.warm_rows(&hot);
+    assert!(!store.is_busy());
+    let second = store.fill(&hot, 2).unwrap();
+    assert_eq!(first.floats().unwrap(), second.floats().unwrap());
+    assert_eq!(store.table_stats(0).1, 0);
+}

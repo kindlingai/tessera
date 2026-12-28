@@ -125,7 +125,7 @@ struct BgShared {
 const BG_SPIN: Duration = Duration::from_millis(50);
 const TAKE_SPIN: Duration = Duration::from_millis(2);
 const KEEPALIVE_PERIOD: Duration = Duration::from_millis(5);
-const ACTIVE_WINDOW: Duration = Duration::from_millis(500);
+const ACTIVE_WINDOW: Duration = Duration::from_millis(1000);
 
 #[repr(C, align(4096))]
 struct KeepalivePage([u8; 4096]);
@@ -136,6 +136,8 @@ struct BgState {
     finished: Condvar,
     has_job: AtomicBool,
     has_done: AtomicBool,
+    touched: AtomicBool,
+    sleeping: AtomicBool,
 }
 
 struct BgPanicGuard<'a> {
@@ -201,6 +203,8 @@ impl BgWorker {
             finished: Condvar::new(),
             has_job: AtomicBool::new(false),
             has_done: AtomicBool::new(false),
+            touched: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
         });
         let st = Arc::clone(&state);
         let handle = std::thread::Builder::new()
@@ -209,10 +213,14 @@ impl BgWorker {
                 let mut page = Box::new(KeepalivePage([0u8; 4096]));
                 let mut last_active: Option<Instant> = None;
                 loop {
-                    if let (Some(t), Some(f)) = (last_active, &keepalive) {
+                    if let (Some(mut t), Some(f)) = (last_active, &keepalive) {
                         let spin_start = Instant::now();
                         let mut last_ping = spin_start;
                         while !st.has_job.load(Ordering::Acquire) {
+                            if st.touched.swap(false, Ordering::AcqRel) {
+                                t = Instant::now();
+                                last_active = Some(t);
+                            }
                             if spin_start.elapsed() >= BG_SPIN || t.elapsed() >= ACTIVE_WINDOW {
                                 break;
                             }
@@ -228,6 +236,9 @@ impl BgWorker {
                     let job = {
                         let mut s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
                         while s.job.is_none() && !s.closed {
+                            if st.touched.swap(false, Ordering::SeqCst) {
+                                last_active = Some(Instant::now());
+                            }
                             let active = last_active.is_some_and(|t| {
                                 keepalive.is_some() && t.elapsed() < ACTIVE_WINDOW
                             });
@@ -246,7 +257,14 @@ impl BgWorker {
                                     s = st.shared.lock().unwrap_or_else(|e| e.into_inner());
                                 }
                             } else {
+                                st.sleeping.store(true, Ordering::SeqCst);
+                                if st.touched.swap(false, Ordering::SeqCst) {
+                                    st.sleeping.store(false, Ordering::Release);
+                                    last_active = Some(Instant::now());
+                                    continue;
+                                }
                                 s = st.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                                st.sleeping.store(false, Ordering::Release);
                             }
                         }
                         st.has_job.store(false, Ordering::Release);
@@ -274,6 +292,17 @@ impl BgWorker {
             spin,
             handle: Some(handle),
         })
+    }
+
+    fn touch(&self) {
+        if !self.spin {
+            return;
+        }
+        self.state.touched.store(true, Ordering::SeqCst);
+        if self.state.sleeping.load(Ordering::SeqCst) {
+            let _s = self.state.shared.lock().unwrap_or_else(|e| e.into_inner());
+            self.state.wake.notify_one();
+        }
     }
 
     fn submit(&self, job: BgJob) {
@@ -643,6 +672,22 @@ impl super::PleStore {
         self.bg.as_ref()
     }
 
+    fn touch_direct_keepalive(&mut self) {
+        if let Some(bg) = &self.bg {
+            bg.touch();
+            return;
+        }
+        let ka = match &self.state {
+            StoreState::Idle(inner) => first_direct(inner),
+            _ => None,
+        };
+        if ka.is_some()
+            && let Some(bg) = self.ensure_bg(ka)
+        {
+            bg.touch();
+        }
+    }
+
     /// Queues the next prefill chunk for background prefetch.
     pub fn set_hint(&mut self, rows: Vec<crate::Row>) {
         self.hint = Some((rows, HintMode::Auto));
@@ -709,7 +754,11 @@ impl super::PleStore {
 
     /// Prefetches this rank's head shard in background for decode.
     pub fn prefetch_head_shard(&mut self, rows: Vec<crate::Row>, rank: usize, world: usize) {
-        if rows.is_empty() || self.last_warm == rows {
+        if rows.is_empty() {
+            return;
+        }
+        if self.last_warm == rows {
+            self.touch_direct_keepalive();
             return;
         }
         self.last_warm.clear();
@@ -722,6 +771,8 @@ impl super::PleStore {
                 .prepare_warm_rows(&rows, None, None);
             if warm_ok {
                 self.submit_warm();
+            } else {
+                self.touch_direct_keepalive();
             }
         }
     }
@@ -812,7 +863,11 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) {
-        if rows.is_empty() || self.last_warm == rows || !super::valid_inv(rows.len(), None, inv) {
+        if rows.is_empty() || !super::valid_inv(rows.len(), None, inv) {
+            return;
+        }
+        if self.last_warm == rows {
+            self.touch_direct_keepalive();
             return;
         }
         self.last_warm.clear();
@@ -822,6 +877,7 @@ impl super::PleStore {
             .reclaim(self.bg.as_ref())
             .prepare_warm_rows(rows, own, inv)
         {
+            self.touch_direct_keepalive();
             return;
         }
         self.submit_warm();
@@ -856,11 +912,15 @@ impl super::PleStore {
             .state
             .take_prefetch(self.bg.as_ref(), rows, filled, own, inv)
         {
+            self.touch_direct_keepalive();
             return res;
         }
-        self.state
+        let res = self
+            .state
             .reclaim(self.bg.as_ref())
-            .fill(rows, filled, own, inv)
+            .fill(rows, filled, own, inv);
+        self.touch_direct_keepalive();
+        res
     }
 
     /// Warms cache entries for owned `rows` without mutating history.
