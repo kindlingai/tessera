@@ -1,4 +1,4 @@
-use crate::mocks::{MockChat, MockGenerator, call, json, loaded, models_call, served};
+use crate::mocks::{MockChat, MockGenerator, call, json, loaded, loaded_as, models_call, served};
 use crate::{Fault, Model, Slot};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -106,56 +106,39 @@ impl Speech for StubSpeech {
 }
 #[test]
 fn health_waits() {
-    let empty: Slot = Arc::new(OnceLock::new());
-    let (status, loading) = json(&empty, "/v1/health", None);
-    assert_eq!(status, 503);
-    assert_eq!(loading["error"]["type"], "unavailable_error");
-    let text = json!({"prompt":"hi"});
+    let (empty, text) = (Arc::new(OnceLock::new()), json!({"prompt":"hi"}));
+    let (s, e) = json(&empty, "/v1/health", None);
+    assert!(s == 503 && e["error"]["type"] == "unavailable_error");
     assert_eq!(call(&empty, "/v1/completions", Some(text.clone())).0, 503);
     assert_eq!(call(&empty, "/v1/diarize", Some(json!({}))).0, 503);
     let mock = Arc::new(MockGenerator::default());
-    let slot = loaded(&mock, false);
+    let (slot, tmp) = (loaded(&mock, false), tessera_testkit::Scratch::new("s"));
+    let f = tmp.join("d.safetensors");
+    tessera_testkit::steer_fixture(&f, "demo", "full", "project", 4, 2);
+    let p = tessera_engine::SteeringPlan::load(f.to_str().unwrap(), Some(1.5), 4, 2, None);
+    let on = loaded_as(&mock, |m| m.steering = p.unwrap());
     assert_eq!(json(&slot, "/ping", None).1, json!({"status": "ok"}));
-    let tmp = tessera_testkit::Scratch::new("http-steer");
-    let file = tmp.join("demo.safetensors");
-    tessera_testkit::steer_fixture(&file, "demo", "full", "project", 4, 2);
-    let path = file.to_str().unwrap();
-    let plan = tessera_engine::SteeringPlan::load(path, Some(1.5), 4, 2, None).unwrap();
-    let on = crate::mocks::loaded_as(&mock, |m| m.steering = plan);
-    let health = json(&on, "/health", None).1;
-    assert_eq!(health["steering"]["forced_scale"], 1.5);
+    assert!(json(&slot, "/version", None).1["version"] == env!("CARGO_PKG_VERSION"));
+    assert!(json(&on, "/health", None).1["steering"]["forced_scale"] == 1.5);
     let chat = serde_json::from_str(CHAT).unwrap();
-    for (url, mut body) in [("/v1/completions", text), ("/v1/chat/completions", chat)] {
-        let send = |s, b| json(s, url, Some(b));
-        assert_eq!(send(&on, body.clone()).0, 200);
-        assert_eq!(mock.took().steering.scale_bits, 1.5f32.to_bits());
-        body["steering_profile"] = json!("demo");
-        assert_eq!(send(&slot, body.clone()).0, 400);
-        assert_eq!(send(&on, body.clone()).0, 400);
-        body["steering_scale"] = json!(-1);
-        let (code, reply) = send(&on, body.clone());
-        assert_eq!(code, 400);
-        assert_eq!(reply["error"]["param"], "steering_scale");
-        body["steering_scale"] = json!(1.5);
-        assert_eq!(send(&on, body).0, 200);
+    for (url, mut b) in [("/v1/completions", text), ("/v1/chat/completions", chat)] {
+        let go = |s, v: &serde_json::Value| json(s, url, Some(v.clone()));
+        assert!(go(&on, &b).0 == 200 && mock.took().steering.scale_bits == 1.5f32.to_bits());
+        b["steering_profile"] = json!("demo");
+        assert_eq!((go(&slot, &b).0, go(&on, &b).0), (400, 400));
+        b["steering_scale"] = json!(-1);
+        assert!(matches!(go(&on, &b), (400, r) if r["error"]["param"] == "steering_scale"));
+        b["steering_scale"] = json!(1.5);
+        assert_eq!(go(&on, &b).0, 200);
     }
-    let (_, version) = json(&slot, "/version", None);
-    assert_eq!(version["version"], env!("CARGO_PKG_VERSION"));
 }
 #[test]
 fn small_routes() {
     let slot = loaded(&Arc::new(MockGenerator::default()), false);
     let (_, models) = json(&slot, "/v1/models", None);
     let first = &models["data"][0];
-    assert_eq!(
-        (
-            &first["id"],
-            &first["max_model_len"],
-            &first["context_length"],
-            &first["image"]
-        ),
-        (&json!("m"), &json!(16), &json!(16), &json!(true))
-    );
+    assert!(first["id"] == "m" && first["max_model_len"] == 16 && first["context_length"] == 16);
+    assert!(first["image"] == true);
     assert!(first["chat"] == true && first["tools"] == false && first["reasoning"] == false);
     assert!(first["guided"] == true && first.get("default_sampling").is_none());
     let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));

@@ -1,5 +1,7 @@
 use super::*;
+use crate::ranks::Links;
 use std::net::TcpListener;
+use tessera_engine::{Engine, Graph, Settings};
 use tessera_frontend_comm::mentat::ClusterSession;
 
 /// Stops the active mentat session when `run` exits.
@@ -284,4 +286,82 @@ where
     serving
         .join()
         .map_err(|p| format!("worker serve-http panicked: {}", panic_message(p.as_ref())))
+}
+
+impl Options {
+    pub(crate) fn steers(&self) -> bool {
+        self.given.contains_key("--steering-profile") || self.given.contains_key("--steering-force")
+    }
+
+    fn steering_plan(&self, g: &Graph) -> Result<&tessera_engine::SteeringPlan, String> {
+        if let Some(plan) = self.steering.get() {
+            return Ok(plan);
+        }
+        let flag = |key| {
+            self.given
+                .get(key)
+                .and_then(|v| v.last())
+                .map(String::as_str)
+        };
+        let paths = flag("--steering-profile")
+            .filter(|s| !s.is_empty())
+            .ok_or("--steering-profile requires nonempty paths")?;
+        let force = flag("--steering-force")
+            .map(str::parse::<f64>)
+            .transpose()
+            .map_err(|_| "invalid --steering-force scale")?;
+        let (h, l) = tessera_engine::steer::dimensions(g).map_err(|e| e.to_string())?;
+        let config = std::fs::File::open(self.model.join("config.json"))
+            .ok()
+            .and_then(|f| serde_json::from_reader::<_, serde_json::Value>(f).ok());
+        let revision = config
+            .as_ref()
+            .and_then(|v| v.get("_commit_hash").or_else(|| v.get("revision")))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                (self.model.parent()?.file_name()? == "snapshots")
+                    .then(|| self.model.file_name()?.to_str())
+                    .flatten()
+            });
+        let plan = tessera_engine::SteeringPlan::load(paths, force, h, l, revision)?;
+        self.steering
+            .set(plan)
+            .map_err(|_| "concurrent profile load")?;
+        Ok(self.steering.get().expect("installed plan"))
+    }
+
+    pub(crate) fn open_target(
+        &self,
+        mut links: Option<Links>,
+        mut graph: Graph,
+        at: (&Recipe, &Settings),
+        bounded: Option<tessera_engine::BoundedKvConfig>,
+    ) -> Result<Engine, String> {
+        let open = |links, g, r| {
+            self.ranks
+                .open_bounded(links, g, self.max_model_len, (r, at.1), bounded)
+        };
+        if !self.steers() {
+            return open(links, graph, at.0);
+        }
+        let plan = self.steering_plan(&graph)?;
+        if let Some(([_, control], _, _)) = &mut links {
+            let receipt = serde_json::to_vec(&plan.health()).map_err(|e| e.to_string())?;
+            let all = control.exchange(&receipt).map_err(|e| e.to_string())?;
+            if all.iter().any(|r| r != &receipt) {
+                return Err("steering profile mismatch across ranks".into());
+            }
+        }
+        let first = graph.weights.len() as u32;
+        let tables = tessera_engine::steer::rewrite(&mut graph, plan).map_err(|e| e.to_string())?;
+        let mut recipe = at.0.clone();
+        recipe.pins = recipe
+            .pins
+            .pin("steering.*", tessera_engine::form::F32_FORM);
+        let mut engine = open(links, graph, &recipe)?;
+        engine
+            .load_steering(first, tables)
+            .map_err(|e| e.to_string())?;
+        Ok(engine)
+    }
 }

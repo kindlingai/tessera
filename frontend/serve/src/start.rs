@@ -669,6 +669,8 @@ fn spawn_all(
 }
 
 mod http;
+#[cfg(test)]
+mod http_test;
 pub use http::{run, run_preparing};
 
 /// Writes `port` to `path` by rename, never in part.
