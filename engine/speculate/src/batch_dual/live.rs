@@ -208,6 +208,10 @@ impl<'a, D: LiveDraft<'a>> Round<'a, D> {
             None => self.core.free.pop().map(|s| ExactAdopt::plain(s, 0)),
         };
         let ad = placed.ok_or(Error::Live("no free slot"))?;
+        // Else a later admit marks live state as the tail.
+        if let Some(kept) = self.core.kept.as_mut() {
+            kept.take_evicted();
+        }
         self.core.target.clear_state_snaps_local(ad.slot, &[]);
         self.core.target.clear_slot_visual_local(ad.slot);
         D::live_reset(self, ad.slot);
@@ -282,11 +286,15 @@ impl<'a, D: LiveDraft<'a>> Round<'a, D> {
                 return Err(Error::Live("the rows pass the context"));
             }
             let stateful = r.core.target.stateful();
-            let (mut keep, from) = live.plan(tokens, visual.as_deref(), stateful)?;
+            let (mut keep, mut from) = live.plan(tokens, visual.as_deref(), stateful)?;
             let held = live.tokens().len();
             let drop_one = keep < held || (keep < tokens.len() && live.tap().is_none());
             if r.draft.live_shifted() && keep > 0 && from.is_none() && drop_one {
                 keep -= 1;
+            }
+            // A cut past the sliding window feeds every row again.
+            if !live.reach(keep, r.core.slack) {
+                (keep, from) = (0, None);
             }
             if keep < held {
                 let slack = r.core.slack;

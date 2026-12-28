@@ -40,7 +40,8 @@ fn sliding_window_resets() {
             d.size = tessera_graph::Size::Bounded(4);
         }
     }
-    assert_eq!(tessera_lower::sliding_ring_slack(&g), 4);
+    let slack = tessera_lower::sliding_ring_slack_with(&g, &Default::default());
+    assert_eq!(slack, 4);
     let w = weights(&g, &mut Noise(47));
     let open = || open_engine(&g, &w, 32, &Recipe::default(), &host_settings());
     let (mut e, mut f) = (open(), open());
@@ -57,6 +58,8 @@ fn sliding_window_resets() {
     // Non-zero rewind past the sliding window still fails.
     let err = b.live_rewind(id, mark).unwrap_err().to_string();
     assert!(err.contains("sliding window"), "{err}");
+    // Cutting back to that mark feeds every row again.
+    assert_eq!(b.live_set(id, &first[..3]).unwrap(), 0);
     // Disjoint prefix forces full reset and matches fresh engine.
     assert_eq!(b.live_set(id, &next).unwrap(), 0);
     bf.live_set(fid, &next).unwrap();
