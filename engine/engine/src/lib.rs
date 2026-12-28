@@ -201,6 +201,8 @@ pub struct Engine {
     /// Carries rank 0's launches to the other ranks.
     control: Option<Box<dyn comm::Transport>>,
     control_broken: bool,
+    /// Ranks sharing this host's memory domain.
+    local_ranks: usize,
     /// Active profiling mode, dynamic or periodic.
     profile: Option<ranks::ProfileMode>,
     /// Requests that ask for a profile, under dynamic profiling.
@@ -414,6 +416,7 @@ impl Engine {
             )?,
             None => Ranked::default(),
         };
+        let local_ranks = device.ranks().max(1);
         let engine = Self {
             graph,
             owned,
@@ -442,6 +445,7 @@ impl Engine {
             vocab,
             control: None,
             control_broken: false,
+            local_ranks,
             profile: settings.profile.map(|every| ranks::ProfileMode::Periodic {
                 every,
                 done: 0,
