@@ -131,15 +131,18 @@ TESSERA_FN void prefill_store_2pass(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
+TESSERA_FN void prefill_ldm4_off(u32 (&r)[4], u32 a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+
+#if defined(TESSERA_MX8_128_OPS_CUH)
+
 using PrefillMx8Idx = matmul::Mx8Idx;
 
 template <bool N16>
 TESSERA_FN PrefillMx8Idx prefill_mx8_make_idx(u32 k) {
     return matmul::mx8_make_idx<N16>(k);
-}
-
-TESSERA_FN void prefill_ldm4_off(u32 (&r)[4], u32 a) {
-    matmul::mx8_ldm4_off(r, a);
 }
 
 constexpr bool PREFILL_W_CA = false;
@@ -165,6 +168,8 @@ TESSERA_FN void prefill_mx8_compute_k64_shfl(
     matmul::mx8_compute_k64_shfl<QN, PAR, BB0, BB1, SXS_STRIDE, DO_CARRY>(
         sw_st, sw_nxt, sx_st, sxs, s, idx, acc, do_cy);
 }
+
+#endif
 
 template <bool X_EVICT>
 TESSERA_FN void prefill_mx8_ld_bf16(const u16* p, bool ok, uint4& h0, uint4& h1) {

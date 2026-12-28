@@ -4,6 +4,7 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/mma>
 #include <tessera/1/matmul>
+#include "mx8_128_ops.cuh"
 #include "prefill_util.cuh"
 
 #if defined(TESSERA_CUDA)
@@ -194,7 +195,7 @@ TESSERA_FN void sk_store_partial(SkSmem& sm, volatile SkState& st, const float a
 #pragma unroll 1
     for (u32 pass = 0u; pass < 2u; pass++) {
         prim::block_sync();
-        if (wm == pass) matmul::stage_out<2u, 132u, 8u>(sm.out, acc, 0u, n_base, el);
+        if (wm == pass) matmul::stage_out_128<2u, 132u, 8u>(sm.out, acc, 0u, n_base, el);
         prim::block_sync();
 #pragma unroll 1
         for (u32 dr = 0u; dr < 64u; dr += 8u) {

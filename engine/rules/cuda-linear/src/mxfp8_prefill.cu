@@ -2,6 +2,7 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/mma>
 #include <tessera/1/matmul>
+#include "mx8_128_ops.cuh"
 #include "prefill_util.cuh"
 #if defined(TESSERA_CUDA)
 using namespace tessera;

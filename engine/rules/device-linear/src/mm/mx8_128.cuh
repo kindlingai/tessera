@@ -1,5 +1,7 @@
 // High-occupancy (occ=2, BK=64) 128x128 Blackwell MXFP8 K-loop for flat-prepped X.
 
+#include "mx8_128_ops.cuh"
+
 #if defined(TESSERA_CUDA) && DTR_MX8 && !defined(X_MXFP8) && !defined(MM_MX8_PLANAR)
 
 namespace {

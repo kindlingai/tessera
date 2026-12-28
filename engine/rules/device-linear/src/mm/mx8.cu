@@ -576,7 +576,7 @@ static __device__ __forceinline__ void mx8f_epilogue(
 #pragma unroll 1
             for (u32 q = 0u; q < 2u; q++) {
                 prim::block_sync();
-                if (wm == q) matmul::stage_out<2u, 132u, 8u>(sm.out, acc, 0u, n_base, lane);
+                if (wm == q) matmul::stage_out_128<2u, 132u, 8u>(sm.out, acc, 0u, n_base, lane);
                 prim::block_sync();
                 if (!col_ok) continue;
 #if defined(O_BF16)
