@@ -54,6 +54,18 @@ fn open() -> Hf {
 }
 
 #[test]
+fn plainest_ids() {
+    let tok = open();
+    let ascii = tok.matching(str::is_ascii);
+    let picked = tok.plainest(ascii.len() + 3);
+    assert!(picked.is_sorted() && ascii.iter().all(|id| picked.contains(id)));
+    // Ten special ids and 128 ASCII bytes precede the others.
+    let others = picked.iter().filter(|id| !ascii.contains(id));
+    assert_eq!(others.collect::<Vec<_>>(), [&138, &139, &140]);
+    assert_eq!(tok.plainest(5), [0, 1, 2, 3, 4]);
+}
+
+#[test]
 fn tekken_specials_and_merges() {
     let tok = open();
     assert_eq!(tok.id("<unk>"), Some(0));

@@ -1,7 +1,17 @@
 //! Picked experts, their inputs and their exact reference.
 
+pub mod base;
 pub mod card;
+pub mod decode;
+pub mod down_mix;
+pub mod flight;
+pub mod group;
 pub mod host;
+pub mod live;
+pub mod order;
+pub mod pf_mix;
+pub mod prefill;
+pub mod tile;
 
 use std::thread;
 

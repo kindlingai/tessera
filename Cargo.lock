@@ -3376,6 +3376,7 @@ dependencies = [
  "tessera-device",
  "tessera-engine-comm",
  "tessera-gpukit",
+ "tessera-intel-grid",
  "tessera-lower",
  "tessera-mem",
  "tessera-p2p-ce",
@@ -3461,8 +3462,10 @@ name = "tessera-engine-forward"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tessera-engine-comm",
  "tessera-engine-hooks",
  "tessera-engine-settings",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-graph-passes",
  "tessera-interp",
@@ -3472,6 +3475,7 @@ dependencies = [
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
+ "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3773,10 +3777,66 @@ dependencies = [
  "tessera-intel-attention",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-kv",
  "tessera-lower",
+ "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+]
+
+[[package]]
+name = "tessera-intel-delta"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-intel-delta",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-intel-grid"
+version = "0.1.0"
+
+[[package]]
+name = "tessera-intel-joined"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
+ "tessera-device",
+ "tessera-graph",
+ "tessera-graph-passes",
+ "tessera-intel-joined",
+ "tessera-intel-linear",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-rules",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-intel-kernels"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-intel-kernels",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rules",
+ "tessera-run-device",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -3805,10 +3865,12 @@ dependencies = [
  "tessera-gpukit",
  "tessera-graph",
  "tessera-intel-relu2",
+ "tessera-interp",
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
  "tessera-rules",
+ "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -3831,6 +3893,25 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-intel-xrows"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-intel-kernels",
+ "tessera-intel-linear",
+ "tessera-intel-xrows",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rules",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -4296,6 +4377,7 @@ dependencies = [
  "tessera-interp",
  "tessera-lower",
  "tessera-models",
+ "tessera-profile",
  "tessera-recipe",
  "tessera-registry",
  "tessera-rules",
@@ -4340,6 +4422,15 @@ dependencies = [
 name = "tessera-platform-facts"
 version = "0.4.0"
 source = "git+https://github.com/kindlingai/tessera-platform-facts?rev=cbe60a9394ff515e9411d31989c321363b1d85b9#cbe60a9394ff515e9411d31989c321363b1d85b9"
+
+[[package]]
+name = "tessera-prefetch"
+version = "0.1.0"
+dependencies = [
+ "tessera-gpukit",
+ "tessera-kernel-registry",
+ "tessera-steps",
+]
 
 [[package]]
 name = "tessera-profile"
@@ -4623,9 +4714,13 @@ dependencies = [
  "tessera-graph-passes",
  "tessera-hca",
  "tessera-intel-attention",
+ "tessera-intel-delta",
+ "tessera-intel-joined",
+ "tessera-intel-kernels",
  "tessera-intel-linear",
  "tessera-intel-relu2",
  "tessera-intel-trellis",
+ "tessera-intel-xrows",
  "tessera-interp",
  "tessera-kernels",
  "tessera-linear",
@@ -4684,6 +4779,7 @@ dependencies = [
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
+ "tessera-prefetch",
  "tessera-registry",
  "tessera-run",
  "tessera-steps",

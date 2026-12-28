@@ -38,6 +38,7 @@ impl<'a> DflySpeculate<'a> {
         let spec = SpecLen::fixed(drafter.draft_k())
             .with_cost(cost)
             .with_block_draft();
+        drafter.set_after_submit(target.answer_flusher());
         Ok(Self {
             target,
             drafter,

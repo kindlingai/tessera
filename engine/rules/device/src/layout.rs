@@ -228,6 +228,12 @@ const PLANAR_KINDS: &[Kind] = &[
     ("FORM_MXFP4P", &tessera_mem::mxfp4p::MXFP4P, 69),
     ("FORM_B128_F16", &tessera_mem::form::Block128F16, 70),
 ];
+/// Forms for the host alone, outside the kernel header.
+pub(crate) const HOST_KINDS: &[Kind] = &[(
+    "FORM_MXFP4_LINES",
+    &tessera_mem::mxfp4_lines::MXFP4_LINES,
+    72,
+)];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS
@@ -272,7 +278,7 @@ pub fn dtype_code(name: &str) -> u32 {
 /// Packed form name as a `form_kind`. Rotated forms share one.
 pub fn form_kind(name: &str) -> u32 {
     let base = name.strip_suffix("_rot").unwrap_or(name);
-    let found = kinds().find(|k| k.1.name() == base);
+    let found = kinds().chain(HOST_KINDS).find(|k| k.1.name() == base);
     found.map_or(0, |k| k.2)
 }
 

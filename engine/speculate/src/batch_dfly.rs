@@ -1,9 +1,7 @@
 //! Multi-slot continuous-batching Hy4 DFly2 speculative decoder.
 
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut,
-};
+use tessera_engine_hooks::{Error, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut};
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
 use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
@@ -17,6 +15,7 @@ use crate::batch_dual::{
     dual_ensure_pages, dual_ensure_slot_pages, dual_shrink_pool, finish_admit_grow,
     fixed_batch_stats, pack_round_timing, run_prefill_taps, sync_round_spec, taps_slice,
 };
+use crate::batch_spec::tuned::last_rows;
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::StepTiming;
 use crate::suffix::SuffixState;
@@ -292,6 +291,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             })
         };
         let ring = dfly_ring_slack(drafter);
+        drafter.set_after_submit(target.answer_flusher());
         let slack = target.exact_tail_slack().min(ring);
         let peer = [
             drafter.slots(),
@@ -346,7 +346,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     }
 
     fn tail_split(r: &BatchDfly<'a>) -> usize {
-        usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
+        usize::from(r.exact_reuse()) * last_rows(r.core.target)
     }
 
     fn grow(r: &mut BatchDfly<'a>, rows: &[Row]) -> Res<()> {
@@ -523,6 +523,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             (item.slot, tokens, limit, adopt),
             (follower, exact),
         )?;
+        r.core.asked(item.slot, &item.request);
         // The store keeps target rows only.
         let skip = match (r.core).restore_store(item.slot, &tokens[..adopt.skip], adopt.skip) {
             Ok(s) => s,

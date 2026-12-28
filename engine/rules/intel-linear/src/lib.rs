@@ -6,14 +6,17 @@ mod delta;
 mod gemv;
 mod mm;
 mod mm_bf16_narrow;
+mod mm_tall;
 mod picked_mxfp8;
 mod top_k;
+
+pub use gemv::{COMMON, GemvSite, accepts_epi, rows_site, rows_target};
 
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 
-/// Builds launch args shared by `intel_gemv` and `intel_mm`.
-pub(crate) fn linear_args(
+/// Builds launch args shared by the dense linear kernels.
+pub fn linear_args(
     step: &tessera_lower::Step,
     mode: u32,
     [m, n, k]: [usize; 3],
