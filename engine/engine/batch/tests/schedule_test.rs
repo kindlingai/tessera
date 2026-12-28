@@ -9,7 +9,7 @@ use tessera_engine::testing::{
 use tessera_engine::{
     Allowed, Engine, Event, Fault, Guide, Read, Recipe, Request, Settings, Sink, VisualPrompt,
 };
-use tessera_engine_batch::{Batch, Fair, Hold, Host};
+use tessera_engine_batch::{Batch, Fair, Hold};
 use tessera_engine_hooks::Hooks;
 use tessera_lower::kept as layout;
 use tessera_models::decoder::{Config, stepper};
