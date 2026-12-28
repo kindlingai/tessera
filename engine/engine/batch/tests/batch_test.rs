@@ -6,7 +6,8 @@ use tessera_engine::testing::{
     open_engine, open_seeded as open, open_sized, open_target, req, row, toy_decoder,
 };
 use tessera_engine::{
-    Allowed, Asks, Engine, Event, Fault, Guide, Knobs, Reason, Request, Settings, Steps,
+    Allowed, Asks, Engine, Event, Fault, Graph, Guide, Knobs, Reason, Request, Settings, Steps,
+    Tensor,
 };
 use tessera_engine_batch::{Batch, Fair};
 use tessera_lower::{Recipe, kept};
