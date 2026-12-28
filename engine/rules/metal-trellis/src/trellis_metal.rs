@@ -54,6 +54,7 @@ tessera_lower::knob_table! {
     pf_bm64_per_expert = 32, knob 1..=1024;
     tx_bm32_per_expert = 16, knob 1..=1024;
     tx_bm64_per_expert = 32, knob 1..=1024;
+    tx_bm128_per_expert = 96, knob 0..=1024;
     dec_splits, knob 1..=16, unset;
     dec_split_goal = 128, knob 1..=1024;
     dec_split_goal = 320, chip "applegpu_g17d";
@@ -62,6 +63,7 @@ tessera_lower::knob_table! {
     grp_splits = 1, knob 1..=8;
     grp_split_min_k = 4096, knob 256..=16384;
     grp_split_max_n = 2048, knob 128..=16384;
+    a8_scale = 0, knob 0..=1;
 }
 
 /// Storage form of routed Hadamard scales.
@@ -82,13 +84,16 @@ impl ScaleForm {
         }
     }
 
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::B128F16 => "b128_f16",
+        }
+    }
+
     pub(crate) fn matches(self, form: &dyn Stored) -> bool {
-        form.name()
-            == match self {
-                Self::F32 => "f32",
-                Self::F16 => "f16",
-                Self::B128F16 => "b128_f16",
-            }
+        form.name() == self.name()
     }
 
     pub(crate) fn bytes(self, elements: usize) -> f64 {
@@ -385,6 +390,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 site.count,
                 tune.pf_bm32_per_expert(),
                 tune.pf_bm64_per_expert(),
+                0,
             );
             if fast_pf { t } else { t.min(32) }
         };
@@ -408,13 +414,37 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         drafts.push(Draft::new(grouped, grouped_reads, site.rows * site.n));
         if fast_pf {
-            let tx_bm = tier_bm(
+            let a8 = tessera_metal_trellis_a8::mode(
+                [
+                    usize::from(tree.act_dtypes.moe == tessera_lower::form::ActDtype::Int8),
+                    tune.a8_scale(),
+                ],
+                [bits, book],
+                site.turned,
+                site.k,
+            );
+            let mut tx_bm = tier_bm(
                 site.rows,
                 site.count,
                 tune.tx_bm32_per_expert(),
                 tune.tx_bm64_per_expert(),
+                if a8 != 0 {
+                    tune.tx_bm128_per_expert()
+                } else {
+                    0
+                },
             );
-            drafts.extend(tensor_way(site, scales, &node_reads, (bits, book), tx_bm));
+            if a8 != 0 {
+                tx_bm = tx_bm.min(tessera_metal_trellis_a8::pick_max_bm(a8));
+            }
+            drafts.extend(tensor_way(
+                site,
+                scales,
+                &node_reads,
+                (bits, book),
+                tx_bm,
+                a8,
+            ));
         }
         return Some(drafts);
     }

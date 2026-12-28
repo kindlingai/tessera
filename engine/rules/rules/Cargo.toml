@@ -17,6 +17,7 @@ tessera-cuda-conv = { workspace = true }
 tessera-cuda-delta = { workspace = true }
 tessera-cuda-dflash = { workspace = true }
 tessera-cuda-ds41 = { workspace = true }
+tessera-cuda-ds41-index = { workspace = true }
 tessera-cuda-ds41-route = { workspace = true }
 tessera-cuda-stacked-trellis = { workspace = true }
 tessera-cuda-fitq = { workspace = true }

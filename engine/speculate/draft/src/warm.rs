@@ -54,17 +54,21 @@ impl Drafter {
 
     /// Unique output-role masks needed for solo (`!multi`) or batched drafts.
     pub(crate) fn warm_wants(&self, multi: bool) -> Vec<Wants> {
+        self.warm_wants_entry(0, multi)
+    }
+
+    pub(crate) fn warm_wants_entry(&self, entry: usize, multi: bool) -> Vec<Wants> {
         let mut out = Vec::with_capacity(4);
         let mut push = |w: Wants| {
             if !out.contains(&w) {
                 out.push(w);
             }
         };
-        push(self.draft_wants_for(false, false));
-        push(self.draft_wants_for(true, false));
+        push(self.draft_wants_for_entry(entry, false, false));
+        push(self.draft_wants_for_entry(entry, true, false));
         if multi {
-            push(self.draft_wants_for(true, true));
-        } else if self.beam_enabled() {
+            push(self.draft_wants_for_entry(entry, true, true));
+        } else if entry == 0 && self.beam_enabled() {
             push(self.draft_wants_beam(true));
             push(self.draft_wants_beam(false));
         }
@@ -73,12 +77,17 @@ impl Drafter {
 
     /// Warms drafter plans across solo, batched, sampled, and deep-context buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
+        self.warm_buckets(max_prefill, &[])
+    }
+
+    /// Warms selected rows. Empty selects all buckets.
+    pub fn warm_buckets(&mut self, max_prefill: usize, only: &[usize]) -> Result<(), Error> {
         if let Some(steps) = self.core.runner.sync_cache_budget()? {
             self.core.plans.set_max_steps(steps);
         }
         let _trim = tessera_run::TrimGuard;
         let (block, slots, max_ctx) = (self.block, self.core.slots, self.core.context);
-        let max_rows = max_ctx.max(slots * block);
+        let max_rows = max_ctx.max(slots * self.max_block());
         let per_slot = self.warm_per_slot(max_rows);
         // Warm largest bucket first to allocate scratch once.
         let buckets_desc = |hi: usize| -> Vec<usize> {
@@ -130,9 +139,57 @@ impl Drafter {
                 }
             }
         }
+        if let Some(wb) = self.wide_block {
+            let w_solo = self.warm_wants_entry(3, false);
+            let w_multi = self.warm_wants_entry(3, true);
+            let w_buckets = |hi: usize| -> Vec<usize> {
+                let cap = Self::tap_bucket(wb, hi, max_rows);
+                let (mut rows, mut r) = (vec![wb], wb.saturating_add(1).next_power_of_two());
+                while r < cap {
+                    rows.push(r);
+                    r = r.saturating_mul(2);
+                }
+                if rows.last() != Some(&cap) {
+                    rows.push(cap);
+                }
+                rows.reverse();
+                rows
+            };
+            for j in 1..=slots {
+                let decode_hi = j.saturating_mul(per_slot.max(wb + 1)).min(max_rows);
+                let wants_list = if j == 1 { &w_solo } else { &w_multi };
+                for f in w_buckets(decode_hi) {
+                    let end = [wb * 2, f.saturating_add(wb)][usize::from(j == 1)];
+                    let contexts = warm_contexts(end, max_ctx, true);
+                    let (s, f_u, j_u) = (slots as u64, f as u64, j as u64);
+                    for &wants in wants_list {
+                        for &c in &contexts {
+                            items.push((
+                                3,
+                                wants,
+                                vec![
+                                    (Seqs, s),
+                                    (Rows, f_u),
+                                    (Context, c),
+                                    (Segments, j_u),
+                                    (Picks, j_u),
+                                ],
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         self.push_ctx_pre_items(&prefill_buckets, &mut items);
         self.push_cached_warm_items(&mut items);
         self.push_overlap_warm_items(&solo_wants, &mut items);
+        if !only.is_empty() {
+            items.retain(|(_, _, sizes)| {
+                sizes
+                    .iter()
+                    .any(|&(dim, n)| dim == Rows && only.contains(&(n as usize)))
+            });
+        }
 
         let graph = &self.core.graph;
         let specs: Vec<PlanSpec<'_>> = items
