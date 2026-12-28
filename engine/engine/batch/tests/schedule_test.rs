@@ -76,7 +76,10 @@ fn check_ranked_pool(want: &[Vec<u32>]) {
     assert!(lead.dismiss().is_ok());
     assert_eq!(f.join().unwrap().unwrap(), 2);
     let (mut lead, f) = pair(4, 2);
-    assert_eq!((Host::sync_kv_pool(&mut lead, 8).unwrap(), pages(&lead)), (2, 2));
+    assert_eq!(
+        (Host::sync_kv_pool(&mut lead, 8).unwrap(), pages(&lead)),
+        (2, 2)
+    );
     assert!(lead.dismiss().is_ok());
     assert_eq!(f.join().unwrap().unwrap(), 2);
     let (mut lead, f) = pair(1, 2);
