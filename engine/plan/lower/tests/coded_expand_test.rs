@@ -367,5 +367,6 @@ fn sp_slice_axis0_expand() {
         chk_bc(n2.args[1]);
         let r3n = tr.node(t3).args[1];
         assert!(sl(r3n) && tr.node(tr.node(r3n).args[0]).term == Term::Stage(Stage::Mul));
+        assert_eq!(tr.covered(t3, &[]), [mr, outs[3]]);
     }
 }

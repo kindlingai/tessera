@@ -366,6 +366,44 @@ fn gpu_skips_lacked_rules() {
     assert!(PROBES.load(Ordering::Relaxed) > 0);
 }
 
+#[test]
+fn qsa_screen_replicated() {
+    use tessera_lower::{Draft, Read, T, Term, lower, qsa_screen_kept};
+    fn any(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+        let n = tree.node(at);
+        let mut reads: Vec<Read> = n.args.iter().map(|&a| a.into()).collect();
+        match n.term {
+            Term::Leaf(_) => return None,
+            Term::Op(Op::Qsa(q)) => reads.push(Read::Kept(qsa_screen_kept(q.block_cache?))),
+            _ => {}
+        }
+        let op = common::MockOp("mock_any", 1.0);
+        Some(vec![Draft::new(op, reads, tree.elements(at))])
+    }
+    let mut g = tessera_testkit::graphs::qsa_index(&tessera_testkit::graphs::QsaIndex {
+        seqs: 1,
+        context: 64,
+        max_rows: Some(1),
+        row_scale: 1,
+        heads: 6,
+        dim: 66,
+        compress: 2,
+        budget: 8,
+        rotary: 64,
+        theta: 1e4,
+        eps: 1e-6,
+        mrope: None,
+        block_cache: true,
+    });
+    let bk = g.kept.len() - 1;
+    g.kept[bk].placement = tessera_graph::Placement::Replicated;
+    let plan = lower(&g, 0, &[(Rows, 1)], &Device::default().adding(common::made("any", any)));
+    let plan = plan.unwrap();
+    let scr = qsa_screen_kept(bk as u32);
+    let i = plan.kept.iter().position(|&(k, _)| k == scr).unwrap();
+    assert!(plan.kept_info[i].replicated);
+}
+
 /// `silu(min(x, 7)) * clamp(up, lo, 7)`. `shared` also outputs the clamp.
 fn clamp_graph(min_first: bool, lo: f32, shared: bool) -> (Graph, [NodeId; 2]) {
     let mut graph = Graph::new(vec![Dim::bounded(Rows, 8)]);
