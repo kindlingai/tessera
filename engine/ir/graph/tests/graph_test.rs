@@ -194,6 +194,9 @@ fn cached_ops_keep() {
 
     let gi = |raw_state, group_cache| {
         Op::GroupIndex(GroupIndex {
+            layer_norm: false,
+            rope_leading: false,
+            include_complete_cur: false,
             ratio: 4,
             rope: 8,
             theta: 1e4,
@@ -243,6 +246,9 @@ fn group_index_owned() {
     let kn = f(vec![HeadDim.into()], rep);
     let ids = TensorType::new([Rows], DType::U32);
     let op = Op::GroupIndex(GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
         ratio: 4,
         rope: 8,
         theta: 1e4,

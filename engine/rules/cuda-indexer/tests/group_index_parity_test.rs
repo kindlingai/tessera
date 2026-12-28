@@ -282,6 +282,9 @@ fn tree_index_graph(heads: u64, ctx: u64, group_topk: u64, cand_topk: u64) -> Gr
     let raw = m.kept(TensorType::new([Seqs, ir, iraw], DType::F32));
     let grp = m.kept(TensorType::new([Seqs, Context, igrp], DType::F32));
     let cfg = GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
         ratio: RATIO as u32,
         rope: ROPE as u32,
         theta: 10_000.0,
