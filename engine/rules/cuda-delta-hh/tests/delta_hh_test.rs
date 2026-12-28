@@ -12,7 +12,7 @@ use tessera_lower::form::BF16_FORM;
 use tessera_lower::*;
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_rule_cases::testing::delta::{
-    cuda_plat, delta_io, hh_graph, hh_graph_bounded, pack, row_entry,
+    cuda_plat, delta_io, hh_graph, hh_graph_bounded, row_entry,
 };
 use tessera_rule_cases::testing::visible;
 use tessera_rule_cases::testing::{diff_cos, gpu_runs, retyped, to_f32, tuned};

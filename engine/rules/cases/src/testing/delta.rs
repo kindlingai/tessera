@@ -63,24 +63,6 @@ pub fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
     hh_graph_bounded(s, d, hh, 4096)
 }
 
-pub fn pack(
-    d: [usize; 5],
-    qkv: [Vec<f32>; 3],
-    gb: [Vec<f32>; 2],
-    sp: [Vec<u32>; 2],
-) -> [Tensor; 7] {
-    let ([r, h, kh, dk, dv], [q, k, v], [g, b], [s, p]) = (d, qkv, gb, sp);
-    [
-        Tensor::f32(vec![r, kh, dk], q),
-        Tensor::f32(vec![r, kh, dk], k),
-        Tensor::f32(vec![r, h, dv], v),
-        Tensor::f32(vec![r, h], g),
-        Tensor::f32(vec![r, h], b),
-        Tensor::u32(vec![r], s),
-        Tensor::u32(vec![r], p),
-    ]
-}
-
 pub fn row_entry(g: &Graph, rows: u64, dev: &Device) -> String {
     step_entry(&lower(g, 0, &[(Rows, rows)], dev).unwrap().steps[0]).to_string()
 }

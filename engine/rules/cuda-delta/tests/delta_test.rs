@@ -10,13 +10,25 @@ use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::*;
 use tessera_rule_cases::testing::cuda::{step_entry, step_text};
-use tessera_rule_cases::testing::delta::{cuda_plat, delta_io, pack, row_entry};
+use tessera_rule_cases::testing::delta::{cuda_plat, delta_io, row_entry};
 use tessera_rule_cases::testing::visible;
 use tessera_rule_cases::testing::{bits, diff_cos, gpu_runs, retyped, rows_times, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::{SsmScan, ragged_delta, ssm_scan};
 
 const WY128_SMEM: usize = 99_872;
+fn pack(d: [usize; 5], qkv: [Vec<f32>; 3], gb: [Vec<f32>; 2], sp: [Vec<u32>; 2]) -> [Tensor; 7] {
+    let ([r, h, kh, dk, dv], [q, k, v], [g, b], [s, p]) = (d, qkv, gb, sp);
+    [
+        Tensor::f32(vec![r, kh, dk], q),
+        Tensor::f32(vec![r, kh, dk], k),
+        Tensor::f32(vec![r, h, dv], v),
+        Tensor::f32(vec![r, h], g),
+        Tensor::f32(vec![r, h], b),
+        Tensor::u32(vec![r], s),
+        Tensor::u32(vec![r], p),
+    ]
+}
 type WyEnv<'a> = (&'a Graph, &'a Device, &'a Settings);
 type WyIo<'a> = ([Tensor; 7], Option<&'a [Tensor; 7]>);
 fn check_wy(env: WyEnv<'_>, io: WyIo<'_>, (max_err, label): (f32, &str)) {
