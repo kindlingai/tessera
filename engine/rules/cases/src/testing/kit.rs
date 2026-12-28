@@ -93,7 +93,7 @@ pub fn as_f32(t: &Tensor) -> Vec<f32> {
     }
 }
 
-/// Share of `want` ids that `got` also holds.
+/// Fraction of `want` ids found in `got`.
 pub fn overlap(want: &[usize], got: &[usize]) -> f64 {
     let ws: BTreeSet<usize> = want.iter().copied().collect();
     let gs: BTreeSet<usize> = got.iter().copied().collect();
