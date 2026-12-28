@@ -279,7 +279,9 @@ fn pf_f16_smem(book: u32, k2: u32, extra: usize, a8: bool, bm: usize) -> usize {
     let ww = if fast { 256 * k2 as usize } else { 2048 };
     let slot = [bm / 8 * 512, tessera_cuda_trellis_a8::slot_words(bm)][usize::from(a8)];
     let ws = 1 + usize::from(fast && ww <= 2048 && (2 * slot + 2 * ww) * 4 <= 49_152);
-    (2 * slot + ws * ww) * 4 + extra
+    // Reserve 16 bytes for alignas(16) TMA mbarrier[2].
+    let mbar = if a8 && fast { 16 } else { 0 };
+    (2 * slot + ws * ww) * 4 + extra + mbar
 }
 
 #[derive(Clone, Copy, Debug, Hash)]
