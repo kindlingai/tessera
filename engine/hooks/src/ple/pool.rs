@@ -1,10 +1,11 @@
 //! Persistent worker pool and background prefetch for host PLE reads.
 
+use super::shard::PrefetchOut;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use tessera_kv::file_at::{FileExt, advise_random};
+use tessera_kv::file_at::FileExt;
 pub(crate) use tessera_kv::read_pool::{ReadPool, read_multi};
 pub(crate) use tessera_kv::uring_pool::SpanIo as MultiSpan;
 
@@ -86,6 +87,7 @@ enum BgJob {
         own: Option<(usize, usize)>,
         inv: Option<Vec<u32>>,
         shard: Option<(usize, usize)>,
+        packed: bool,
         saved: SavedTokens,
     },
     Warm(Box<super::PleInner>),
@@ -103,8 +105,9 @@ pub(super) struct PrefetchDone {
     own: Option<(usize, usize)>,
     inv: Option<Vec<u32>>,
     shard: Option<(usize, usize)>,
+    packed: bool,
     saved: SavedTokens,
-    result: io::Result<Vec<f32>>,
+    result: io::Result<PrefetchOut>,
 }
 
 impl PrefetchDone {
@@ -166,9 +169,18 @@ fn run_bg_job(job: BgJob) -> BgDone {
             own,
             inv,
             shard,
+            packed,
             saved,
         } => {
-            let result = inner.fill_vec(&rows, filled, own, inv.as_deref(), shard);
+            let result = if packed {
+                inner
+                    .fill_packed_vec(&rows, filled, own, inv.as_deref(), shard)
+                    .map(PrefetchOut::Packed)
+            } else {
+                inner
+                    .fill_vec(&rows, filled, own, inv.as_deref(), shard)
+                    .map(PrefetchOut::F32)
+            };
             BgDone::Prefetch(Box::new(PrefetchDone {
                 inner,
                 rows,
@@ -176,6 +188,7 @@ fn run_bg_job(job: BgJob) -> BgDone {
                 own,
                 inv,
                 shard,
+                packed,
                 saved,
                 result,
             }))
@@ -392,7 +405,8 @@ impl StoreState {
         inner
     }
 
-    pub(super) fn take_prefetch_vec(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn take_prefetch_out(
         &mut self,
         bg: Option<&BgWorker>,
         rows: &[crate::Row],
@@ -400,7 +414,8 @@ impl StoreState {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
-    ) -> Option<io::Result<Vec<f32>>> {
+        packed: bool,
+    ) -> Option<io::Result<PrefetchOut>> {
         let done = match std::mem::replace(self, Self::Empty) {
             Self::Prefetch => match bg.expect("ple bg worker").take() {
                 BgDone::Prefetch(done) => done,
@@ -415,7 +430,8 @@ impl StoreState {
                 return None;
             }
         };
-        if done.filled == filled
+        if done.packed == packed
+            && done.filled == filled
             && done.own == own
             && done.inv.as_deref() == inv
             && done.shard == shard
@@ -426,6 +442,19 @@ impl StoreState {
         }
         *self = Self::Idle(done.rollback());
         None
+    }
+
+    pub(super) fn take_prefetch_vec(
+        &mut self,
+        bg: Option<&BgWorker>,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+    ) -> Option<io::Result<Vec<f32>>> {
+        self.take_prefetch_out(bg, rows, filled, own, inv, shard, false)
+            .map(|r| r.map(PrefetchOut::into_f32))
     }
 
     pub(super) fn take_prefetch(
@@ -672,7 +701,7 @@ impl super::PleStore {
         self.bg.as_ref()
     }
 
-    fn touch_direct_keepalive(&mut self) {
+    pub(super) fn touch_direct_keepalive(&mut self) {
         if let Some(bg) = &self.bg {
             bg.touch();
             return;
@@ -815,6 +844,7 @@ impl super::PleStore {
             own,
             inv,
             shard,
+            packed: self.packed_prefetch,
             saved,
         };
         self.state = if let Some(bg) = self.ensure_bg(ka) {
@@ -893,6 +923,49 @@ impl super::PleStore {
         self.fill_owned_inv(rows, filled, own, None)
     }
 
+    pub(super) fn fill_out(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+        packed: bool,
+    ) -> io::Result<PrefetchOut> {
+        if !super::valid_inv(rows.len(), Some(filled), inv) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid PLE inverse permutation",
+            ));
+        }
+        self.last_warm.clear();
+        let res = match self.state.take_prefetch_out(
+            self.bg.as_ref(),
+            rows,
+            filled,
+            own,
+            inv,
+            shard,
+            packed,
+        ) {
+            Some(r) => r,
+            None => {
+                let inner = self.state.reclaim(self.bg.as_ref());
+                if packed {
+                    inner
+                        .fill_packed_vec(rows, filled, own, inv, shard)
+                        .map(PrefetchOut::Packed)
+                } else {
+                    inner
+                        .fill_vec(rows, filled, own, inv, shard)
+                        .map(PrefetchOut::F32)
+                }
+            }
+        };
+        self.touch_direct_keepalive();
+        res
+    }
+
     /// Fills owned (or full) embeddings placed by optional zigzag `inv`.
     pub fn fill_owned_inv(
         &mut self,
@@ -901,64 +974,18 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) -> io::Result<tessera_interp::Tensor> {
-        if !super::valid_inv(rows.len(), Some(filled), inv) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid PLE inverse permutation",
-            ));
-        }
-        self.last_warm.clear();
-        if let Some(res) = self
-            .state
-            .take_prefetch(self.bg.as_ref(), rows, filled, own, inv)
-        {
-            self.touch_direct_keepalive();
-            return res;
-        }
-        let res = self
-            .state
-            .reclaim(self.bg.as_ref())
-            .fill(rows, filled, own, inv);
-        self.touch_direct_keepalive();
-        res
+        let out = self
+            .fill_out(rows, filled, own, inv, None, false)?
+            .into_f32();
+        let out_rows = own.map_or(filled, |(lo, hi)| hi - lo);
+        Ok(tessera_interp::Tensor::f32(
+            vec![out_rows, self.embed_dim],
+            out,
+        ))
     }
 
     /// Warms cache entries for owned `rows` without mutating history.
     pub fn warm_cache(&mut self, rows: Vec<crate::Row>) {
         self.warm_rows(&rows);
     }
-}
-
-/// Resolves open file handles for `shards`, preferring pinned handles.
-pub(super) fn open_shard_files(
-    shards: &[super::PleShard],
-    open_files: &mut std::collections::HashMap<std::path::PathBuf, Arc<std::fs::File>>,
-) -> std::io::Result<(Vec<Arc<std::fs::File>>, Vec<usize>)> {
-    let mut files = Vec::new();
-    let mut local_idx = std::collections::HashMap::new();
-    let mut indices = Vec::with_capacity(shards.len());
-    for s in shards {
-        let idx = if let Some(f) = &s.file {
-            files.push(Arc::clone(f));
-            files.len() - 1
-        } else if let Some(&i) = local_idx.get(&s.path) {
-            i
-        } else {
-            let file = match open_files.get(&s.path) {
-                Some(f) => Arc::clone(f),
-                None => {
-                    let f = Arc::new(std::fs::File::open(&s.path)?);
-                    advise_random(&f);
-                    open_files.insert(s.path.clone(), Arc::clone(&f));
-                    f
-                }
-            };
-            files.push(file);
-            let i = files.len() - 1;
-            local_idx.insert(s.path.clone(), i);
-            i
-        };
-        indices.push(idx);
-    }
-    Ok((files, indices))
 }

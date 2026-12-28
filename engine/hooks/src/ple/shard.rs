@@ -1,8 +1,148 @@
-//! Row-owned and head-sharded PLE feeds across ranks.
+//! Row-owned, packed, and head-sharded PLE feeds across ranks.
 
+use super::format::{pad_tail, table_cache_bytes};
+use super::pool::read_multi;
 use std::io;
 use tessera_graph::{Graph, NodeId, Op, Stage};
 use tessera_mem::Tensor;
+use tessera_mem::ple::{PleRowFormat, fp8_row_form};
+
+/// Background prefetch output payload (decoded F32 or packed bytes).
+pub(super) enum PrefetchOut {
+    F32(Vec<f32>),
+    Packed(Vec<u8>),
+}
+
+impl PrefetchOut {
+    pub(super) fn into_f32(self) -> Vec<f32> {
+        let Self::F32(v) = self else {
+            unreachable!("expected F32 prefetch")
+        };
+        v
+    }
+
+    pub(super) fn into_packed(self) -> Vec<u8> {
+        let Self::Packed(v) = self else {
+            unreachable!("expected packed prefetch")
+        };
+        v
+    }
+}
+
+/// Reassembles packed head-shard rows and pads tail to `filled`.
+pub fn scatter_packed_shards(
+    tables: &[(usize, usize)],
+    parts: &[Vec<u8>],
+    (used, filled): (usize, usize),
+    row_bytes: usize,
+    world: usize,
+) -> io::Result<Vec<u8>> {
+    if world == 0 || !row_bytes.is_multiple_of(world) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid packed PLE shard layout",
+        ));
+    }
+    let my_bytes = row_bytes / world;
+    let expect = used * my_bytes;
+    if used > filled || parts.len() != world || parts.iter().any(|p| p.len() != expect) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PLE packed head-shard exchange size mismatch",
+        ));
+    }
+    let mut out = vec![0u8; filled * row_bytes];
+    for (rk, bytes) in parts.iter().enumerate() {
+        for r in 0..used {
+            let mut src_b = r * my_bytes;
+            let mut col_off = 0usize;
+            for &(heads, cb) in tables {
+                for h in (rk..heads).step_by(world) {
+                    let dst = &mut out[r * row_bytes + col_off + h * cb..][..cb];
+                    dst.copy_from_slice(&bytes[src_b..src_b + cb]);
+                    src_b += cb;
+                }
+                col_off += heads * cb;
+            }
+        }
+    }
+    pad_tail(&mut out, used, filled, row_bytes, None);
+    Ok(out)
+}
+
+impl super::PleConfig {
+    /// Registered packed form when every table uses uniform `Fp8RowScale`.
+    pub fn packed_form(&self) -> Option<&'static str> {
+        let first = self.tables.first()?;
+        let dim = first.row_dim.unwrap_or(self.row_dim);
+        let ok = self.tables.iter().all(|t| {
+            matches!(t.format, PleRowFormat::Fp8RowScale { .. })
+                && t.row_dim.unwrap_or(self.row_dim) == dim
+        });
+        ok.then(|| fp8_row_form(dim)).flatten()
+    }
+
+    /// Sets per-table cache rows, capped at table rows.
+    pub fn set_cache_rows(&mut self, rows: usize) {
+        if rows == 0 || self.tables.is_empty() {
+            return;
+        }
+        let target = rows.next_power_of_two();
+        for t in &mut self.tables {
+            let total: u64 = t.shards.iter().map(|s| s.rows).fold(0, u64::saturating_add);
+            let max_cap = (total.min(usize::MAX as u64) as usize)
+                .max(1)
+                .checked_next_power_of_two()
+                .unwrap_or(1usize << (usize::BITS - 1));
+            t.cache_rows = Some(target.min(max_cap));
+        }
+        self.cache_rows = target;
+    }
+
+    /// Sizes per-table cache rows within `mib` MiB total.
+    pub fn set_cache_mib(&mut self, mib: usize) {
+        if mib == 0 || self.tables.is_empty() {
+            return;
+        }
+        let budget = (mib as u64).saturating_mul(1 << 20);
+        let mut total_disk = 0u64;
+        let meta: Vec<_> = self
+            .tables
+            .iter()
+            .map(|t| {
+                let dim = t.row_dim.unwrap_or(self.row_dim);
+                let cb = t.format.cache_bytes(dim);
+                let rows: u64 = t.shards.iter().map(|s| s.rows).fold(0, u64::saturating_add);
+                let max_cap = (rows.min(usize::MAX as u64) as usize)
+                    .max(1)
+                    .checked_next_power_of_two()
+                    .unwrap_or(1usize << (usize::BITS - 1));
+                let disk = rows.max(1).saturating_mul(cb as u64);
+                total_disk = total_disk.saturating_add(disk);
+                (max_cap, cb, disk)
+            })
+            .collect();
+        if total_disk == 0 {
+            return;
+        }
+        let mut caps = Vec::with_capacity(meta.len());
+        for (t, &(max_cap, cb, disk)) in self.tables.iter_mut().zip(&meta) {
+            let share = ((budget as u128 * disk as u128) / total_disk as u128) as u64;
+            let mut cap = 1usize;
+            while let Some(next) = cap.checked_mul(2)
+                && next <= max_cap
+                && table_cache_bytes(next, cb) <= share
+            {
+                cap = next;
+            }
+            t.cache_rows = Some(cap);
+            caps.push(cap);
+        }
+        if caps.windows(2).all(|w| w[0] == w[1]) {
+            self.cache_rows = caps[0];
+        }
+    }
+}
 
 /// Native-endian byte view of `vals` without allocation.
 pub fn f32_ne_bytes(vals: &[f32]) -> &[u8] {
@@ -394,23 +534,22 @@ fn exchange_peer_scales<E>(
 }
 
 impl super::PleInner {
-    pub(super) fn begin_fill_vec_impl(
+    pub(super) fn queue_rows(
         &mut self,
         rows: &[crate::Row],
         filled: usize,
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
-    ) -> io::Result<Vec<f32>> {
+        (width, packed): (usize, bool),
+    ) -> io::Result<usize> {
         if !super::valid_inv(rows.len(), Some(filled), inv) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid PLE inverse permutation",
             ));
         }
-        let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
         let (base, out_rows) = own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
-        let mut out = vec![0.0f32; out_rows * width];
         self.prep_jobs();
         self.prev_pos.fill(u32::MAX);
         self.repeat_buf.clear();
@@ -454,12 +593,47 @@ impl super::PleInner {
                     self.stop_at_eos,
                     &mut self.ids_buf,
                 );
-                self.queue_ids_buf(Some(dst_r * width), shard);
+                self.queue_ids(Some(dst_r * width), shard, packed);
                 (self.prev_pos[s], self.last_slot_buf[s]) = (row.position, Some(dst_r));
             } else {
                 (self.prev_pos[s], self.last_slot_buf[s]) = (u32::MAX, None);
             }
         }
+        Ok(out_rows)
+    }
+
+    pub(super) fn apply_repeats<T: Copy>(
+        &self,
+        out: &mut [T],
+        width: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+    ) {
+        let base = own.map_or(0, |(lo, _)| lo);
+        for (r, &src_d) in self.repeat_buf.iter().enumerate() {
+            if let Some(src_d) = src_d {
+                let dst = inv.map_or(r, |v| v[r] as usize);
+                let dst_d = if own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst)) {
+                    dst - base
+                } else {
+                    0
+                };
+                out.copy_within(src_d * width..(src_d + 1) * width, dst_d * width);
+            }
+        }
+    }
+
+    pub(super) fn begin_fill_vec_impl(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+    ) -> io::Result<Vec<f32>> {
+        let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
+        let out_rows = self.queue_rows(rows, filled, own, inv, shard, (width, false))?;
+        let mut out = vec![0.0f32; out_rows * width];
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
             table.prepare(jobs, Some(&mut out));
         }
@@ -475,21 +649,76 @@ impl super::PleInner {
         shard: Option<(usize, usize)>,
     ) -> io::Result<Vec<f32>> {
         let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
-        let base = own.map_or(0, |(lo, _)| lo);
         self.run_spans(Some(&mut out))?;
-        for (r, &src_d) in self.repeat_buf.iter().enumerate() {
-            if let Some(src_d) = src_d {
-                let dst = inv.map_or(r, |v| v[r] as usize);
-                let dst_d = if own.is_none_or(|(lo, hi)| (lo..hi).contains(&dst)) {
-                    dst - base
+        self.apply_repeats(&mut out, width, own, inv);
+        if inv.is_none() {
+            pad_tail(&mut out, used, filled, width, own);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn fill_packed_vec(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+    ) -> io::Result<Vec<u8>> {
+        let step = shard.map_or(1, |(_, w)| w);
+        let row_bytes: usize = self
+            .tables
+            .iter()
+            .map(|t| (t.cfg.heads() / step) * t.cache_bytes)
+            .sum();
+        let out_rows = self.queue_rows(rows, filled, own, inv, shard, (row_bytes, true))?;
+        let mut out = vec![0u8; out_rows * row_bytes];
+        for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
+            let cb = table.cache_bytes;
+            table.hits.clear();
+            table.misses.clear();
+            table.spans.clear();
+            for &(id, dst_off) in jobs {
+                if let Some(idx) = table.lookup(id, true) {
+                    let off = idx * cb;
+                    out[dst_off..dst_off + cb].copy_from_slice(&table.data[off..off + cb]);
                 } else {
-                    0
-                };
-                out.copy_within(src_d * width..(src_d + 1) * width, dst_d * width);
+                    table.misses.push((id, dst_off));
+                }
+            }
+            table.build_spans();
+        }
+        self.collect_spans();
+        if !self.multi.is_empty() {
+            read_multi(&mut self.pool, &self.multi, &mut self.cold)?;
+            for table in &mut self.tables {
+                let cb = table.cache_bytes;
+                for si in 0..table.spans.len() {
+                    let s = &table.spans[si];
+                    let (start, end, bo, so, disk_sc) = (
+                        s.span.start,
+                        s.span.end,
+                        s.span.buf_off,
+                        s.scale_buf_off,
+                        s.scale_bytes > 0,
+                    );
+                    let r0 = table.misses[start].0;
+                    let (mut prev_cached, mut prev_at) = (u64::MAX, 0usize);
+                    for k in start..end {
+                        let (row_id, dst_off) = table.misses[k];
+                        if row_id != prev_cached {
+                            let at = table.cache_miss(row_id, r0, (bo, so, disk_sc, false));
+                            (prev_cached, prev_at) = (row_id, at);
+                        }
+                        out[dst_off..dst_off + cb]
+                            .copy_from_slice(&table.data[prev_at..prev_at + cb]);
+                    }
+                }
             }
         }
+        self.apply_repeats(&mut out, row_bytes, own, inv);
         if inv.is_none() {
-            super::format::pad_tail(&mut out, used, filled, width, own);
+            pad_tail(&mut out, rows.len(), filled, row_bytes, own);
         }
         Ok(out)
     }
@@ -567,6 +796,53 @@ impl super::PleStore {
         let out = inner.finish_fill_vec(prep_out, (rows.len(), filled), own, inv, None)?;
         let (width, out_rows) = (inner.embed_dim, own.map_or(filled, |(lo, hi)| hi - lo));
         Ok(Tensor::f32(vec![out_rows, width], out))
+    }
+
+    /// Registered packed form name if tables support packed transfer.
+    pub fn packed_form(&self) -> Option<&'static str> {
+        self.packed_form
+    }
+
+    /// Packed byte count per token row across all tables.
+    pub fn packed_row_bytes(&self) -> usize {
+        self.packed_row_bytes
+    }
+
+    /// Per-table `(heads, cache_bytes)` metadata and total packed row bytes.
+    pub fn packed_layout(&self) -> (&[(usize, usize)], usize) {
+        (&self.packed_meta, self.packed_row_bytes)
+    }
+
+    /// Enables or disables packed background prefetch output.
+    pub fn set_packed_prefetch(&mut self, on: bool) {
+        if self.packed_prefetch != on {
+            let _ = self.state.reclaim(self.bg.as_ref());
+            self.packed_prefetch = on;
+        }
+    }
+
+    /// Fills owned packed row bytes with optional zigzag `inv`.
+    pub fn fill_packed(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+    ) -> io::Result<Vec<u8>> {
+        self.fill_out(rows, filled, own, inv, None, true)
+            .map(PrefetchOut::into_packed)
+    }
+
+    /// Fills this rank's head shard as packed bytes.
+    pub fn fill_packed_shard(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        rank: usize,
+        world: usize,
+    ) -> io::Result<Vec<u8>> {
+        self.fill_out(rows, filled, None, None, Some((rank, world)), true)
+            .map(PrefetchOut::into_packed)
     }
 
     #[cfg(test)]

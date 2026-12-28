@@ -3,3 +3,5 @@
 mod engram;
 pub mod rope_tail;
 mod route;
+
+mod fp8_row_rms;
