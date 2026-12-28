@@ -343,14 +343,15 @@ pub(super) fn warm_drafter(
     engine: &Engine,
     drafter: &mut Drafter,
 ) -> Result<(), String> {
-    if !(o.warm || tessera_engine::check::active()) {
+    let Some(only) = super::generate::warm_selection(o) else {
         return Ok(());
-    }
+    };
     phase(&o.progress, "warm drafter", |_| {
         drafter
-            .warm(engine.chunk(o.max_batch_rows))
+            .warm_buckets(engine.chunk(o.max_batch_rows), only)
             .map_err(|e| e.to_string())?;
-        if o.knobs().get("spec", "draft_chain").unwrap_or(1) > 1 {
+        // Chain plans use picks rather than rows.
+        if only.is_empty() && o.knobs().get("spec", "draft_chain").unwrap_or(1) > 1 {
             let refill = o.knobs().get("spec", "chain_refill").unwrap_or(0) != 0;
             drafter
                 .warm_chain(o.slots, refill)
@@ -413,6 +414,7 @@ fn open_drafter_at(
                     let gpu = settings.gpu().is_some();
                     let place = Place::mesh(sums.ranks() as usize, parts, gpu)
                         .with_link(link.latency, link.rate, link.tag)
+                        .with_moe(o.ranks.moe())
                         .with_wire(o.ranks.sum_wire());
                     Drafter::open_ranked(g, ctx, blk, mask, (recipe, settings), place, sums, grid)
                 }
@@ -597,6 +599,10 @@ pub(super) fn open_dflash(
     if let Some(q) = load.given("--draft-quant") {
         config.set("draft/config.json", "draft_quant", q.into());
     }
+    if let Some(wb) = o.knobs().get("spec", "wide_block").filter(|&w| w > 0) {
+        config.set("config.json", "dspark_wide_block_size", wb.into());
+    }
+    super::apply_draft_overrides(o, &mut config);
     if tree_budget > 1 {
         config.enable_tree_verify();
     }
@@ -613,7 +619,9 @@ pub(super) fn open_dflash(
             }
             .map_err(|e| e.to_string())
         })?;
-        let (bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
+        let (mut bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
+        (bundle.weights, bundle.pins) =
+            super::repack_draft_mxfp4p(load, &bundle.graph, bundle.weights, bundle.pins)?;
         let d_recipe = initial_draft_recipe(o, bundle.pins.clone());
         let d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
         let chain = if d.has_cached() {

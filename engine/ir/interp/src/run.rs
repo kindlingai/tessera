@@ -443,6 +443,9 @@ fn own_args<'a>(
     parts: &Parts,
     r: usize,
 ) -> Vec<Cow<'a, Tensor>> {
+    if matches!(n.op, Op::GroupIndex(gi) if gi.raw_state.is_some() && !gi.tree) {
+        return args.into_iter().map(Cow::Borrowed).collect();
+    }
     let ty = |a: &NodeId| &g.node(*a).ty;
     let own = n.args.iter().find_map(|a| match ty(a).placement {
         Placement::Owned { axis } => Some((ty(a), axis as usize)),
@@ -505,7 +508,7 @@ fn run_on(
             )));
         }
     }
-    let needed = reachable(g, e.outputs.iter().map(|o| o.node));
+    let needed = g.reachable(e.outputs.iter().map(|o| o.node.0 as usize));
     // The kept rows reach the furthest position this launch writes.
     for (n, _) in g.nodes.iter().zip(&needed).filter(|(_, k)| **k) {
         if let Op::Append(i) = n.op
@@ -662,20 +665,14 @@ fn run_on(
                             sizes.shape(&g.kept[gi_idx].shape)?,
                         );
                         let (seqs, ctx) = (gs[0], gs[1]);
+                        let pick_ids =
+                            (n.ty.placement == Placement::Owned { axis: 0 }).then(|| {
+                                let (f, c) = parts.rows(args[6].shape[0], r);
+                                (slice(args[6], 0, f, c), slice(args[7], 0, f, c))
+                            });
                         store.rank(r).state_pair(ri, rs, gi_idx, gs, |r_s, g_c| {
-                            if gi.tree {
-                                let a = [
-                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-                                    args[7], args[8], args[9],
-                                ];
-                                crate::group_index::group_index_tree(*gi, a, seqs, ctx, r_s, g_c)
-                            } else {
-                                let a = [
-                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-                                    args[7],
-                                ];
-                                crate::group_index::group_index_rows(*gi, a, seqs, ctx, r_s, g_c)
-                            }
+                            let pick = pick_ids.as_ref().map(|(s, p)| [s, p]);
+                            crate::group_index::eval_ragged(*gi, &args, pick, seqs, ctx, r_s, g_c)
                         })?
                     }
                 }
@@ -865,22 +862,6 @@ fn reads<'a>(g: &'a Graph, picked: &'a [bool], n: &'a Node) -> impl Iterator<Ite
     n.args
         .iter()
         .flat_map(move |a| std::iter::once(*a).chain(inner(a)))
-}
-
-/// Which nodes the outputs depend on.
-fn reachable(g: &Graph, outputs: impl Iterator<Item = NodeId>) -> Vec<bool> {
-    let mut needed = vec![false; g.nodes.len()];
-    for o in outputs {
-        needed[o.0 as usize] = true;
-    }
-    for i in (0..g.nodes.len()).rev() {
-        if needed[i] {
-            for a in &g.nodes[i].args {
-                needed[a.0 as usize] = true;
-            }
-        }
-    }
-    needed
 }
 
 struct Context<'a> {
