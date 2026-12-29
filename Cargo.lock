@@ -2867,6 +2867,7 @@ dependencies = [
  "tessera-graph",
  "tessera-kernel-macro",
  "tessera-mem",
+ "tessera-platform",
  "tessera-registry",
  "tessera-work",
 ]
@@ -3670,6 +3671,7 @@ name = "tessera-engine-settings"
 version = "0.1.0"
 dependencies = [
  "tessera-mem",
+ "tessera-platform",
  "tessera-registry",
 ]
 
@@ -3797,8 +3799,6 @@ dependencies = [
  "objc2-metal",
  "serde_json",
  "tessera-dl",
- "tessera-engine-settings",
- "tessera-mem",
  "tessera-platform",
  "tessera-registry",
  "tessera-testkit",
