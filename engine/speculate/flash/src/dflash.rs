@@ -85,7 +85,7 @@ impl DFlash<'_> {
 }
 /// Multi-slot continuous-batching DFlash decoder.
 pub type BatchDFlash<'a> = Round<'a, DFlash<'a>>;
-/// DFlash steps on the shared round, which lives in `tessera-speculate`.
+/// DFlash steps on the shared round of `tessera-speculate`.
 pub(crate) trait DFlashRound {
     fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error>;
     fn yoco_tail_for(&self, s: &Prefill<DFlashPre>) -> usize;

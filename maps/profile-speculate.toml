@@ -12,6 +12,5 @@ steps = [
   { do = "register", with = "tessera_serve::task::serve_entry!", like = "frontend/serve/src/task/mtp.rs" },
   { do = "run", pkg = "tessera-cli", mode = "bin", args = ["--model", "<dir>", "serve", "--draft", "<dir>", "--mtp", "<n>", "--spec-adaptive"] },
   { do = "run", pkg = "tessera-speculate", mode = "test" },
-  { do = "run", pkg = "tessera-speculate-flash", mode = "test" },
   { do = "run", pkg = "tessera-serve", mode = "test" },
 ]

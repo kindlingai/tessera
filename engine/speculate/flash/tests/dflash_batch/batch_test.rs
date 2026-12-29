@@ -1,6 +1,7 @@
 //! Multi-slot DFlash batching, prefix reuse, and sampling tests.
 
 use super::*;
+use tessera_speculate_flash::BatchDFlash;
 
 #[test]
 fn dflash_sampling_seeded() {
