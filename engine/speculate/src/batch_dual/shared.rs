@@ -429,7 +429,7 @@ impl DualCfg {
 
     pub fn set_spec_len(&mut self, spec_len: SpecLen) {
         self.boot_spec = spec_len.clone();
-        self.apply_spec_len(spec_len);
+        self.reset_spec_len(spec_len);
         self.spec_sync = true;
     }
 
@@ -443,12 +443,36 @@ impl DualCfg {
         self.spec_sync = true;
     }
 
-    pub(crate) fn apply_spec_len(&mut self, spec_len: SpecLen) {
+    /// Re-derives `spec_len` with Pass-1 and chained block-size caps.
+    pub fn tune_chain_spec(
+        &mut self,
+        knob: &dyn Fn(&str, &str) -> Option<usize>,
+        (first_k, step_k): (usize, usize),
+    ) {
+        let timing = *self.spec_len.timing();
+        let mut next = self
+            .boot_spec
+            .tuned_with_wide_cap(knob, Some(first_k), Some(step_k));
+        next.sync_timing(&timing);
+        self.apply_spec_len(next);
+        self.spec_sync = true;
+    }
+
+    fn reset_spec_len(&mut self, spec_len: SpecLen) {
         let (tokens, sunk) = (self.adaptive.tokens().clone(), self.adaptive.sunk_draft());
         self.adaptive = init_adaptive(&spec_len, self.moe);
         self.adaptive.set_tokens(tokens);
         self.adaptive.set_sunk_draft(sunk);
         self.spec_len = spec_len;
+    }
+
+    pub(crate) fn apply_spec_len(&mut self, spec_len: SpecLen) {
+        if self.adaptive.cost_observations() > 0 || self.spec_len.cost == spec_len.cost {
+            self.adaptive.reconfigure_policy(&spec_len);
+            self.spec_len = spec_len;
+        } else {
+            self.reset_spec_len(spec_len);
+        }
     }
 }
 

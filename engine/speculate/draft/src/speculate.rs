@@ -440,8 +440,12 @@ impl Drafter {
         let beam_cfg = BeamCfg::from_knob(|k, n| recipe.shape.get(k, n));
         let beam_out =
             attach_beam_outputs(&mut graph, beam_cfg, has_cached, place.map(|p| &p.parts));
-        let gumbel_port = recipe.shape.get("dspark_shortlist", "enabled") != Some(0)
-            && attach_shortlist_gumbel(&mut graph, draft_k);
+        let shortlist_on = recipe
+            .shape
+            .get("metal_dspark_shortlist", "enabled")
+            .or_else(|| recipe.shape.get("dspark_shortlist", "enabled"))
+            != Some(0);
+        let gumbel_port = shortlist_on && attach_shortlist_gumbel(&mut graph, draft_k);
         let graph = match place {
             Some(place) => {
                 let sharded = tessera_models::dflash_shard::shard_with(
@@ -516,12 +520,14 @@ impl Drafter {
         )?;
         let ple = PleState::new(&core.graph, &core.device)?;
         let has_shortlist_gumbel = gumbel_port
-            && core
-                .runner
-                .plan()
-                .steps
-                .iter()
-                .any(|s| s.kernel.name() == "cuda_dspark_shortlist_walk");
+            && core.runner.plan().steps.iter().any(|s| {
+                matches!(
+                    s.kernel.name(),
+                    "cuda_dspark_shortlist_walk"
+                        | "metal_dspark_shortlist_walk"
+                        | "rocm_dspark_shortlist_walk"
+                )
+            });
         let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
         let beam = BeamState::new(beam_cfg, beam_out, has_cached);
         let d2t = D2tMap::new(&core.graph);

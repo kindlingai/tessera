@@ -31,7 +31,7 @@ pub use helpers::{
     open_tp_dflash, open_tp_pair, ple_file, ranks, ssd_stores, tight_paged,
 };
 pub use shaped::{knob_off_answers, solo_sampled_launches};
-pub use spec_len::run_spec_len_checks;
+pub use spec_len::{run_dspark_spec_checks, run_spec_len_checks};
 pub use suffix::run_suffix_checks;
 pub use tree::{
     mla_tree_parity, mla_tree_shards, run_bailing_tree, run_glm53f_tree, run_mistral5_tree,

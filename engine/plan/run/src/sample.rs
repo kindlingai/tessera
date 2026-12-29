@@ -1,11 +1,21 @@
 //! The device sampler and rows it shares with the host.
 
 use tessera_gpukit::Error as GpuError;
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_mem::Backing;
 
-const SOURCE: &str = include_str!("sample.cu");
+/// The kernels' text for `backend`.
+pub(crate) const fn source(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Metal => include_str!("sample.metal"),
+        _ => include_str!("sample.cu"),
+    }
+}
+
+/// Rows cooler than this need subnormals Apple GPUs may flush.
+const METAL_COOL: f32 = 1.0 / (1u64 << 60) as f32;
 const ENTRIES: [&str; 4] = ["sample_f32", "verify_f32", "sample_bf16", "verify_bf16"];
 const THREADS: u32 = 256;
 
@@ -137,6 +147,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         ctx.platform().limits.lanes == 32 && !tessera_gpukit::cache::flagged()
     }
 
+    /// Whether the kernel draws `row` exactly as the host does.
+    pub fn suits(row: &SampleRow) -> bool {
+        let cool = D::BACKEND == Backend::Metal && row.temp > 0.0 && row.temp < METAL_COOL;
+        row.temp.is_finite() && !cool
+    }
+
     pub fn open() -> Result<Self, GpuError> {
         // A flagged kernel would stay in the shared cache.
         if tessera_gpukit::cache::flagged() {
@@ -144,7 +160,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         }
         Ok(Self {
             kernels: [
-                Some(cached_source::<D>(SOURCE, ENTRIES[0])?),
+                Some(cached_source::<D>(source(D::BACKEND), ENTRIES[0])?),
                 None,
                 None,
                 None,
@@ -211,7 +227,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         mut rows: impl Iterator<Item = &'a SampleRow>,
     ) -> Option<&'a mut Self> {
         // Infinite temperatures keep the host's meaning.
-        if !Self::supported(ctx) || rows.any(|r| !r.temp.is_finite()) {
+        if !Self::supported(ctx) || !rows.all(Self::suits) {
             return None;
         }
         let opened = slot.get_or_insert_with(|| {
@@ -263,7 +279,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
                 "the sampler needs 32-lane waves and plain flags",
             ));
         }
-        if rows.any(|r| !r.temp.is_finite()) {
+        if !rows.all(Self::suits) {
             return Err(GpuError::Gpu("the sampler needs finite temperatures"));
         }
         Ok(())
@@ -271,7 +287,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
 
     fn ensure_kernel(&mut self, idx: usize) -> Result<(), GpuError> {
         if self.kernels[idx].is_none() {
-            self.kernels[idx] = Some(cached_source::<D>(SOURCE, ENTRIES[idx])?);
+            self.kernels[idx] = Some(cached_source::<D>(source(D::BACKEND), ENTRIES[idx])?);
         }
         Ok(())
     }

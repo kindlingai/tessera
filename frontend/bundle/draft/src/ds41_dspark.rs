@@ -52,6 +52,13 @@ fn opt_u64(v: &Value, key: &str, def: u64) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(def)
 }
 
+fn req_ov_u64(root: &Value, h: &Value, key: &str) -> Result<u64> {
+    root.get(key)
+        .or_else(|| h.get(key))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("ds41 dspark config missing {key}").into())
+}
+
 fn opt_f32(v: &Value, key: &str, def: f32) -> f32 {
     v.get(key).and_then(Value::as_f64).map_or(def, |x| x as f32)
 }
@@ -68,7 +75,7 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
         .unwrap_or(&root);
     let target_layers_total = req_u64(h, "num_hidden_layers")?;
     let n_mtp = req_u64(h, "num_nextn_predict_layers")?;
-    let block_size = req_u64(h, "dspark_block_size")?;
+    let block_size = req_ov_u64(&root, h, "dspark_block_size")?;
     let markov_rank = req_u64(h, "dspark_markov_rank")?;
     if n_mtp == 0 || block_size == 0 || markov_rank == 0 {
         return Err("ds41 dspark sizes must be positive".into());

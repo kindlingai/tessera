@@ -1,7 +1,8 @@
 //! Online EKF step-cost model and batch adaptive draft allocator.
 
-use crate::spec_len::MAX_K;
-use std::collections::HashMap;
+use crate::spec_len::{DEFAULT_AUCTION_FAIR, MAX_K};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::row_bucket;
 
@@ -20,6 +21,7 @@ pub struct StepCost {
     x: [f64; 4],
     p: [[f64; 4]; 4],
     draft_jump: f64,
+    draft_jump_obs: bool,
     n: u64,
     prev_ms: Option<f64>,
     outliers: u8,
@@ -32,17 +34,15 @@ impl StepCost {
         let (base_ms, per_row_ms, draft_ms) = seed;
         let moe = moe.filter(|&(e, k)| e > 0 && k > 0 && k < e);
         let (experts, top_k, x, p) = match moe {
-            Some((e, k)) => (
-                e as f64,
-                k as f64,
-                [
-                    base_ms.max(1.0),
-                    (per_row_ms / (k as f64 * 0.78)).max(0.05),
-                    (per_row_ms * 0.16).max(0.5),
-                    1.0,
-                ],
-                init_p(true),
-            ),
+            Some((e, k)) => {
+                let kf = k as f64;
+                let pt = (per_row_ms * 0.07)
+                    .max(0.15_f64.min(per_row_ms * 0.25))
+                    .max(0.01);
+                let pe = ((per_row_ms - pt).max(0.0) / kf).max(0.05);
+                let base = (base_ms - pe * kf - pt).max(1.0);
+                (e as f64, kf, [base, pe, pt, 1.0], init_p(true))
+            }
             None => (
                 0.0,
                 0.0,
@@ -56,6 +56,7 @@ impl StepCost {
             x,
             p,
             draft_jump: draft_ms.max(0.0),
+            draft_jump_obs: false,
             n: 0,
             prev_ms: None,
             outliers: 0,
@@ -109,6 +110,7 @@ impl StepCost {
     /// Updates the additive draft-step latency jump (`T_draft + T_peek_commit`).
     pub fn observe_draft_jump(&mut self, ms: f64) {
         if ms.is_finite() && (0.0..=10_000.0).contains(&ms) {
+            self.draft_jump_obs = true;
             self.draft_jump = if self.draft_jump > 0.0 {
                 0.8 * self.draft_jump + 0.2 * ms
             } else {
@@ -138,11 +140,21 @@ impl StepCost {
             }
             let pred = self.cost_for(raw_rows, any_draft);
             if ms < 0.5 * pred || ms > 2.0 * pred {
-                let scale = (ms / pred).clamp(0.05, 20.0);
+                let jump = if any_draft && self.draft_jump_obs {
+                    self.draft_jump
+                } else {
+                    0.0
+                };
+                let (num, den) = if jump > 0.0 && ms > jump + 1.0 && pred > jump + 1.0 {
+                    (ms - jump, pred - jump)
+                } else {
+                    (ms, pred)
+                };
+                let scale = (num / den).clamp(0.05, 20.0);
                 self.x[0] = (self.x[0] * scale).max(1.0);
                 self.x[1] *= scale;
                 self.x[2] *= scale;
-                if any_draft {
+                if any_draft && !self.draft_jump_obs {
                     self.draft_jump *= scale;
                 }
             }
@@ -405,6 +417,9 @@ pub struct BatchAdaptive {
     tokens: ModeTokens,
     last_rows: usize,
     rate_obs: u64,
+    fair_milli: u32,
+    max_rows: usize,
+    marginal_lambda_milli: u32,
     sunk_draft: bool,
 }
 
@@ -420,8 +435,32 @@ impl BatchAdaptive {
             tokens: ModeTokens::default(),
             last_rows: 0,
             rate_obs: 0,
+            fair_milli: DEFAULT_AUCTION_FAIR as u32,
+            max_rows: 0,
+            marginal_lambda_milli: 1000,
             sunk_draft: false,
         }
+    }
+
+    /// Configures row auction fairness, cap, and marginal cost scale.
+    pub fn with_auction(
+        mut self,
+        fair_milli: u32,
+        max_rows: usize,
+        marginal_lambda_milli: u32,
+    ) -> Self {
+        self.fair_milli = fair_milli.min(1000);
+        self.max_rows = max_rows;
+        self.marginal_lambda_milli = marginal_lambda_milli.clamp(250, 4000);
+        self
+    }
+
+    /// Updates draft cap and auction knobs, preserving EKF and rates.
+    pub fn reconfigure_policy(&mut self, sl: &crate::spec_len::SpecLen) {
+        self.max_k = sl.max_k().clamp(1, MAX_K);
+        self.fair_milli = sl.auction_fair_milli().min(1000);
+        self.max_rows = sl.auction_max_rows();
+        self.marginal_lambda_milli = sl.marginal_lambda_milli().clamp(250, 4000);
     }
 
     /// Treats drafter latency as sunk during batch allocation.
@@ -517,7 +556,18 @@ impl BatchAdaptive {
         fixed: (usize, usize, f64),
         slots: &[SlotAsk<'_>],
     ) -> Vec<usize> {
-        let (ks, best_rows) = self.alloc_drafts_inner(fixed, slots);
+        self.alloc_drafts_with(fixed, slots, usize::MAX, false)
+    }
+
+    /// Allocates drafts with row budget and optional sunk draft cost.
+    pub fn alloc_drafts_with(
+        &mut self,
+        fixed: (usize, usize, f64),
+        slots: &[SlotAsk<'_>],
+        row_budget: usize,
+        draft_sunk: bool,
+    ) -> Vec<usize> {
+        let (ks, best_rows) = self.alloc_drafts_inner(fixed, slots, row_budget, draft_sunk);
         if fixed.0 == 0 {
             self.last_rows = best_rows;
         }
@@ -526,13 +576,38 @@ impl BatchAdaptive {
 
     /// Pure batch draft allocation without updating hysteresis state.
     pub fn predict_drafts(&self, fixed: (usize, usize, f64), slots: &[SlotAsk<'_>]) -> Vec<usize> {
-        self.alloc_drafts_inner(fixed, slots).0
+        self.alloc_drafts_inner(fixed, slots, usize::MAX, false).0
+    }
+
+    /// Pure batch draft allocation with budget and sunk-draft flag.
+    pub fn predict_drafts_with(
+        &self,
+        fixed: (usize, usize, f64),
+        slots: &[SlotAsk<'_>],
+        row_budget: usize,
+        draft_sunk: bool,
+    ) -> Vec<usize> {
+        self.alloc_drafts_inner(fixed, slots, row_budget, draft_sunk)
+            .0
+    }
+
+    fn eval_cost(&self, rows: usize, min_rows: usize, any_draft: bool, draft_sunk: bool) -> f64 {
+        let eff_draft = any_draft || draft_sunk;
+        let raw = self.cost.cost_for(rows, eff_draft);
+        if self.marginal_lambda_milli == 1000 || !eff_draft {
+            return raw;
+        }
+        let base = self.cost.cost_for(min_rows, draft_sunk);
+        let lam = self.marginal_lambda_milli as f64 / 1000.0;
+        (base + lam * (raw - base).max(0.0)).max(1.0)
     }
 
     fn alloc_drafts_inner(
         &self,
         fixed: (usize, usize, f64),
         slots: &[SlotAsk<'_>],
+        row_budget: usize,
+        draft_sunk: bool,
     ) -> (Vec<usize>, usize) {
         let (fixed_rows, fixed_slots, fixed_exp) = fixed;
         let n = slots.len();
@@ -547,6 +622,11 @@ impl BatchAdaptive {
         let mut rows = fixed_rows + n;
         let mut exp_sum = fixed_exp;
         let min_rows = fixed_slots + n;
+        let budget = if self.max_rows > 0 {
+            row_budget.min(self.max_rows)
+        } else {
+            row_budget
+        };
         for (si, ask) in slots.iter().enumerate() {
             let cap = ask.avail.min(self.max_k);
             caps[si] = cap;
@@ -561,7 +641,7 @@ impl BatchAdaptive {
                 continue;
             }
             let p0 = ps[0];
-            if ask.cond.is_some() {
+            if ask.cond.is_some() || rows >= budget {
                 exp_sum += 1.0;
                 next_surv[si] = p0;
             } else {
@@ -572,48 +652,76 @@ impl BatchAdaptive {
                 next_surv[si] = if cap > 1 { p0 * ps[1] } else { 0.0 };
             }
         }
-        let any_draft = self.sunk_draft || rows > min_rows;
+        let eff_sunk = draft_sunk || self.sunk_draft;
+        let any_draft = eff_sunk || rows > min_rows;
         let mut best_ks = ks.clone();
         let mut best_rows = rows;
-        let mut best_score = exp_sum / self.cost.cost_for(rows, any_draft);
+        let mut best_score = exp_sum / self.eval_cost(rows, min_rows, any_draft, eff_sunk);
         let mut cur_ks: Option<Vec<usize>> = (rows == self.last_rows).then(|| ks.clone());
         let mut cur_score = best_score;
         let rem_total: usize = (0..n).map(|i| caps[i].saturating_sub(ks[i])).sum();
+        let max_steps = rem_total.min(budget.saturating_sub(rows));
         let moe_active = self.cost.marginal_moe_ms(rows) > 0.0;
-        for step in 1..=rem_total {
-            let cur_rate = exp_sum / self.cost.cost_for(rows, self.sunk_draft || rows > min_rows);
-            let full_tau = cur_rate * self.cost.marginal_row_ms(rows);
-            let moe_floor = cur_rate * self.cost.marginal_moe_ms(rows);
-            let mut pick_pos: Option<(usize, f64, f64)> = None;
-            let mut pick_raw: Option<(usize, f64, f64)> = None;
+        let pure_marginal = self.fair_milli == 0;
+        let fair_exp = self.fair_milli as f64 / 1000.0;
+        let lam = self.marginal_lambda_milli as f64 / 1000.0;
+        let mut heap = if pure_marginal {
+            let mut h = BinaryHeap::with_capacity(n);
             for i in 0..n {
-                if ks[i] >= caps[i] {
-                    continue;
-                }
-                let s = next_surv[i];
-                if s <= 0.0 {
-                    continue;
-                }
-                let fair = s / slot_exp[i].sqrt();
-                if (s >= full_tau || (ks[i] >= 1 && s >= moe_floor))
-                    && pick_pos.is_none_or(|(_, g, _)| fair > g)
-                {
-                    pick_pos = Some((i, fair, s));
-                }
-                if pick_raw.is_none_or(|(_, g, _)| s > g) {
-                    pick_raw = Some((i, s, fair));
+                if ks[i] < caps[i] && next_surv[i] > 0.0 {
+                    h.push(AuctionBid {
+                        score: next_surv[i],
+                        k: ks[i],
+                        slot: i,
+                    });
                 }
             }
-            let chosen = match (pick_pos, pick_raw) {
-                (Some((_, pf, ps)), Some((ri, rs, rf))) if rs > ps && rf > pf => Some(ri),
-                (Some((pi, _, _)), _) => Some(pi),
-                (None, Some((ri, _, _))) => Some(ri),
-                (None, None) => None,
+            Some(h)
+        } else {
+            None
+        };
+        for step in 1..=max_steps {
+            let chosen = if let Some(h) = heap.as_mut() {
+                h.pop().map(|b| b.slot)
+            } else {
+                let cur_rate = exp_sum / self.eval_cost(rows, min_rows, rows > min_rows, eff_sunk);
+                let full_tau = cur_rate * lam * self.cost.marginal_row_ms(rows);
+                let moe_floor = cur_rate * lam * self.cost.marginal_moe_ms(rows);
+                let mut pick_pos: Option<(usize, f64, f64)> = None;
+                let mut pick_raw: Option<(usize, f64, f64)> = None;
+                for i in 0..n {
+                    if ks[i] >= caps[i] {
+                        continue;
+                    }
+                    let s = next_surv[i];
+                    if s <= 0.0 {
+                        continue;
+                    }
+                    let fair = if self.fair_milli == 500 {
+                        s / slot_exp[i].sqrt()
+                    } else {
+                        s / slot_exp[i].powf(fair_exp)
+                    };
+                    if (s >= full_tau || (ks[i] >= 1 && s >= moe_floor))
+                        && pick_pos.is_none_or(|(_, g, _)| fair > g)
+                    {
+                        pick_pos = Some((i, fair, s));
+                    }
+                    if pick_raw.is_none_or(|(_, g, _)| s > g) {
+                        pick_raw = Some((i, s, fair));
+                    }
+                }
+                match (pick_pos, pick_raw) {
+                    (Some((_, pf, ps)), Some((ri, rs, rf))) if rs > ps && rf > pf => Some(ri),
+                    (Some((pi, _, _)), _) => Some(pi),
+                    (None, Some((ri, _, _))) => Some(ri),
+                    (None, None) => None,
+                }
             };
             let Some(si) = chosen else {
                 if !moe_active && !compact_row(rows) {
-                    let any_draft = self.sunk_draft || rows > min_rows;
-                    let score = exp_sum / self.cost.cost_for(rows, any_draft);
+                    let any_draft = eff_sunk || rows > min_rows;
+                    let score = exp_sum / self.eval_cost(rows, min_rows, any_draft, eff_sunk);
                     if rows == self.last_rows {
                         cur_ks = Some(ks.clone());
                         cur_score = score;
@@ -636,12 +744,22 @@ impl BatchAdaptive {
             } else {
                 0.0
             };
+            if let Some(h) = heap.as_mut()
+                && k < caps[si]
+                && next_surv[si] > 0.0
+            {
+                h.push(AuctionBid {
+                    score: next_surv[si],
+                    k,
+                    slot: si,
+                });
+            }
             rows += 1;
-            if step < rem_total && !moe_active && !compact_row(rows) {
+            if step < max_steps && !moe_active && !compact_row(rows) {
                 continue;
             }
-            let any_draft = self.sunk_draft || rows > min_rows;
-            let score = exp_sum / self.cost.cost_for(rows, any_draft);
+            let any_draft = eff_sunk || rows > min_rows;
+            let score = exp_sum / self.eval_cost(rows, min_rows, any_draft, eff_sunk);
             if rows == self.last_rows {
                 cur_ks = Some(ks.clone());
                 cur_score = score;
@@ -754,6 +872,36 @@ fn update_rates(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AuctionBid {
+    score: f64,
+    k: usize,
+    slot: usize,
+}
+
+impl PartialEq for AuctionBid {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for AuctionBid {}
+
+impl PartialOrd for AuctionBid {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AuctionBid {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.k.cmp(&self.k))
+            .then_with(|| other.slot.cmp(&self.slot))
+    }
+}
+
 /// Allocates per-slot draft lengths from adaptive rates and logprobs.
 pub fn alloc_batch_drafts(
     adaptive: &mut BatchAdaptive,
@@ -762,7 +910,8 @@ pub fn alloc_batch_drafts(
 ) -> Vec<usize> {
     let conds = batch_conds(adaptive, items);
     let asks = batch_asks(items, &conds);
-    adaptive.alloc_drafts(fixed, &asks)
+    let draft_sunk = !items.is_empty() && items.iter().all(|&(_, sp, _, _)| !sp.allow_zero());
+    adaptive.alloc_drafts_with(fixed, &asks, usize::MAX, draft_sunk)
 }
 
 /// Predicts per-slot draft lengths without mutating adaptive state.
@@ -773,7 +922,8 @@ pub fn predict_batch_drafts(
 ) -> Vec<usize> {
     let conds = batch_conds(adaptive, items);
     let asks = batch_asks(items, &conds);
-    adaptive.predict_drafts(fixed, &asks)
+    let draft_sunk = !items.is_empty() && items.iter().all(|&(_, sp, _, _)| !sp.allow_zero());
+    adaptive.predict_drafts_with(fixed, &asks, usize::MAX, draft_sunk)
 }
 
 fn batch_conds(
@@ -808,9 +958,9 @@ fn batch_asks<'a>(
     items
         .iter()
         .zip(conds)
-        .map(|(&(rates, _, avail, _), cond)| SlotAsk {
+        .map(|(&(rates, spec, avail, lp), cond)| SlotAsk {
             rates,
-            avail,
+            avail: if spec.root_uncertain(lp) { 0 } else { avail },
             cond: cond.as_deref(),
         })
         .collect()
@@ -819,7 +969,11 @@ fn batch_asks<'a>(
 /// Builds a batch adaptive tracker from a `SpecLen` cost model.
 pub fn init_adaptive(sl: &crate::spec_len::SpecLen, moe: Option<(usize, usize)>) -> BatchAdaptive {
     let c = &sl.cost;
-    BatchAdaptive::new(sl.max_k(), (c.base_ms, c.per_row_ms, c.draft_round_ms), moe)
+    BatchAdaptive::new(sl.max_k(), (c.base_ms, c.per_row_ms, c.draft_round_ms), moe).with_auction(
+        sl.auction_fair_milli(),
+        sl.auction_max_rows(),
+        sl.marginal_lambda_milli(),
+    )
 }
 
 /// Slices a row range out of host or device taps.

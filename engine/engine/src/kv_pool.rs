@@ -231,7 +231,8 @@ impl Engine {
         if cap < need {
             return Err(Error::Kept(tessera_kv::Error::NoRoom(need - cur)));
         }
-        let target = (cur * 2).max(need).min(cap);
+        let grown = cur.saturating_mul(self.grow_percent(0)) / 100;
+        let target = grown.max(need).min(cap);
         let got = self.agree_kv_pool(cur, page, target)?;
         if got < need {
             return Err(Error::Kept(tessera_kv::Error::NoRoom(need - got)));

@@ -8,6 +8,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 constant constexpr uint TMM_BAND = 8u;
+constant constexpr uint TMM_BK = 64u;
 constant constexpr uint TMM_CAST_THREADS = 128u;
 constant constexpr uint TMM_CAST_PASSES = 8u;
 constant constexpr uint TMM_CAST_GROUP_ELEMS = TMM_CAST_THREADS * TMM_CAST_PASSES * 4u;
@@ -16,10 +17,15 @@ using TmmDevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
 using TmmDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
 
 template <typename T, uint R>
-static inline auto tmm_stat_k(device const T *p, uint k) {
+static inline auto tmm_stat_span(device const T *p, uint span, uint stride) {
     return tensor<device T, extents<int32_t, dynamic_extent, int(R)>, tensor_inline>(
-        (device T *)p, extents<int32_t, dynamic_extent, int(R)>(int(k)),
-        array<int32_t, 2>({1, int(k)}));
+        (device T *)p, extents<int32_t, dynamic_extent, int(R)>(int(span)),
+        array<int32_t, 2>({1, int(stride)}));
+}
+
+template <typename T, uint R>
+static inline auto tmm_stat_k(device const T *p, uint k) {
+    return tmm_stat_span<T, R>(p, k, k);
 }
 
 template <typename T, uint BN, uint BM>
@@ -211,6 +217,7 @@ static inline void tmm_run_tile(
     acc.store(tc);
 }
 
+// Rows stride by `k`, and each tile reads `span` elements.
 template <typename XType, bool F32_X, uint BM, uint BN, uint NSG>
 static inline void tmm_body(
     device const XType *x,
@@ -220,6 +227,7 @@ static inline void tmm_body(
     uint m,
     uint n,
     uint k,
+    uint span,
     uint post,
     float s0,
     float s1,
@@ -237,8 +245,8 @@ static inline void tmm_body(
     matmul2d<desc, execution_simdgroups<NSG>> op;
 
     if (row0 + BM <= m && col0 + BN <= n) {
-        auto ta = tmm_stat_k<XType, BM>(x + ulong(row0) * k, k);
-        auto tb = tmm_stat_k<bfloat, BN>(w + ulong(col0) * k, k);
+        auto ta = tmm_stat_span<XType, BM>(x + ulong(row0) * k, span, k);
+        auto tb = tmm_stat_span<bfloat, BN>(w + ulong(col0) * k, span, k);
         auto tc = tmm_stat_c<float, BN, BM>(out + ulong(row0) * n + col0, n);
         tmm_run_tile<BM, BN, NSG, true>(op, ta, tb, tc, other, row0, col0, BM, BN, n, post, s0, s1);
         return;
@@ -246,9 +254,14 @@ static inline void tmm_body(
 
     uint rem_m = min(BM, m - row0);
     uint rem_n = min(BN, n - col0);
-    auto ta = tmm_dyn<XType>(x + ulong(row0) * k, k, rem_m, k);
-    auto tb = tmm_dyn<bfloat>(w + ulong(col0) * k, k, rem_n, k);
+    auto ta = tmm_dyn<XType>(x + ulong(row0) * k, span, rem_m, k);
     auto tc = tmm_dyn<float>(out + ulong(row0) * n + col0, rem_n, rem_m, n);
+    if (col0 + BN <= n) {
+        auto tb = tmm_stat_span<bfloat, BN>(w + ulong(col0) * k, span, k);
+        tmm_run_tile<BM, BN, NSG, false>(op, ta, tb, tc, other, row0, col0, rem_m, BN, n, post, s0, s1);
+        return;
+    }
+    auto tb = tmm_dyn<bfloat>(w + ulong(col0) * k, span, rem_n, k);
     tmm_run_tile<BM, BN, NSG, false>(op, ta, tb, tc, other, row0, col0, rem_m, rem_n, n, post, s0, s1);
 }
 
@@ -260,7 +273,7 @@ static inline void tmm_body(
         constant uint &k [[buffer(6)]], constant uint &post [[buffer(7)]],                 \
         constant float &s0 [[buffer(8)]], constant float &s1 [[buffer(9)]],                \
         uint group [[threadgroup_position_in_grid]]) {                                     \
-        tmm_body<XTYPE, F32_X, BM, BN, NSG>(x, w, other, out, m, n, k, post, s0, s1, group); \
+        tmm_body<XTYPE, F32_X, BM, BN, NSG>(x, w, other, out, m, n, k, k, post, s0, s1, group); \
     }
 
 TMM_KERNEL(tmm_bf16_64x128, bfloat, false, 64u, 128u, 4u)
@@ -270,6 +283,18 @@ TMM_KERNEL(tmm_f32x_64x128, float,  true,  64u, 128u, 4u)
 TMM_KERNEL(tmm_f32x_64x64,  float,  true,  64u,  64u, 4u)
 TMM_KERNEL(tmm_f32x_32x64,  float,  true,  32u,  64u, 2u)
 
+// Each grid row multiplies one `k` slice for `bm_reduce`.
+kernel void tmm_bf16_64x64_sk(
+    device const bfloat *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],
+    device float *out [[buffer(2)]], constant uint &m [[buffer(3)]],
+    constant uint &n [[buffer(4)]], constant uint &k [[buffer(5)]],
+    constant uint &splits [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]]) {
+    uint steps = k / TMM_BK;
+    uint k0 = group.y * steps / splits * TMM_BK;
+    uint k1 = (group.y + 1u) * steps / splits * TMM_BK;
+    tmm_body<bfloat, false, 64u, 64u, 4u>(
+        x + k0, w + k0, nullptr, out + ulong(group.y) * m * n, m, n, k, k1 - k0, 0u, 1.0f, 1.0f, group.x);
+}
 // --- Opt-in W8A8 INT8 tensor-op path (`--act-dtype dense=int8` / `a8=1`) ---
 
 static inline half4 tmm_e4m3_4h(uchar4 raw) {

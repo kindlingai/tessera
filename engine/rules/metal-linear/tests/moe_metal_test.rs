@@ -12,7 +12,7 @@ use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
-use tessera_trace::{Linears, Model, Weights};
+use tessera_trace::{Gated, Linears, Model, Weights};
 
 const FORMS: [&str; 12] = [
     "f32",
@@ -317,5 +317,280 @@ fn moe_rocmfpx_selects_metal() {
             .pinned(Pins::all(named(fname).unwrap()));
         let plan = lower(&g, 0, &[(Rows, 4)], &dev).unwrap();
         assert_eq!(names(&plan), [format!("moe_metal_{fname}")]);
+    }
+}
+
+fn swiglu_picked(
+    experts: u64,
+    k: u64,
+    n: u64,
+    top_k: u64,
+    lim: Option<f32>,
+    with_down: bool,
+) -> Graph {
+    let mut dims = vec![
+        Dim::bounded(Rows, 4096),
+        Dim::fixed(Experts, experts),
+        Dim::fixed(Hidden, k),
+        Dim::fixed(Ffn, n),
+    ];
+    if top_k > 1 {
+        dims.push(Dim::fixed(TopK, top_k));
+    }
+    let m = Model::new(dims);
+    let bank = Gated::<Linears>::declare_parts(
+        &m,
+        &mut Vec::new(),
+        &[Experts.into(), Hidden.into(), Ffn.into()],
+        &[Experts.into(), Ffn.into(), Hidden.into()],
+    );
+    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
+    let id_ty = if top_k > 1 {
+        TensorType::new([Rows, TopK], DType::U32)
+    } else {
+        TensorType::new([Rows], DType::U32)
+    };
+    let [x, ids] = m.entry(EntryKind::Forward, [logits(x_ty), logits(id_ty)]);
+    let g = x.matmul_rows(&m.pick(&bank.gate, &ids));
+    let u = x.matmul_rows(&m.pick(&bank.up, &ids));
+    let inner = match lim {
+        Some(c) => g
+            .min(c)
+            .act(tessera_graph::Act::Silu)
+            .mul(&u.min(c).max(-c)),
+        None => g.act(tessera_graph::Act::Silu).mul(&u),
+    };
+    let out = if with_down {
+        inner.matmul_rows(&m.pick(&bank.down, &ids))
+    } else {
+        inner
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn moe_g17d_select() {
+    let form = named("mxfp4").unwrap();
+    let mut g17 = m5_max();
+    g17.arch = "applegpu_g17d".into();
+    g17.name = "Apple M5 Ultra".into();
+    g17.units = 80;
+    g17.bandwidth = 1228e9;
+    g17.limits.msl_bfloat = true;
+    let dev = Device::guess(&Settings::default())
+        .on(g17)
+        .pinned(Pins::all(form))
+        .with_compute(Compute::Bf16);
+    // Down stays ungrouped at slots=15 and groups at 60..120.
+    let g_down = bare_picked(128, 2304, 5120, None, 3);
+    assert_eq!(
+        names(&lower(&g_down, 0, &[(Rows, 5)], &dev).unwrap()),
+        ["moe_metal_mxfp4"]
+    );
+    for (rows, want_split) in [(20u64, false), (40, false)] {
+        let p = lower(&g_down, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(names(&p)[..2], ["picked_metal_group", "moe_metal_tx_mxfp4"]);
+        assert_eq!(p.steps[1].kernel.source().entry(), "pm_mxfp4_tx8");
+        assert_eq!(names(&p).contains(&"block_metal_reduce"), want_split);
+    }
+    let g_gate = bare_picked(128, 5120, 2304, None, 3);
+    // Low slots stay ungrouped unless pf_min_rows overrides the floor.
+    for rows in [1u64, 5] {
+        assert_eq!(
+            names(&lower(&g_gate, 0, &[(Rows, rows)], &dev).unwrap()),
+            ["moe_metal_mxfp4"],
+            "rows={rows}"
+        );
+    }
+    let p15 = lower(
+        &g_gate,
+        0,
+        &[(Rows, 5)],
+        &tuned(&dev, &["moe_metal:pf_min_rows=12"]),
+    )
+    .unwrap();
+    assert_eq!(
+        names(&p15),
+        [
+            "picked_metal_group",
+            "moe_metal_tx_mxfp4",
+            "block_metal_reduce"
+        ]
+    );
+    assert_eq!(p15.steps[1].kernel.source().entry(), "pm_mxfp4_tx8");
+    // Fused gate+up stays ungrouped at slots=15 and fuses at 60..120.
+    for lim in [None, Some(10.0f32)] {
+        let g_ffn = swiglu_picked(128, 5120, 2304, 3, lim, true);
+        let p5 = lower(&g_ffn, 0, &[(Rows, 5)], &dev).unwrap();
+        assert!(
+            !names(&p5).contains(&"moe_metal_tx_gu_mxfp4")
+                && !names(&p5).contains(&"moe_metal_tx_mxfp4"),
+            "rows=5 lim={lim:?}: {:?}",
+            names(&p5)
+        );
+        for rows in [20u64, 40] {
+            let p = lower(&g_ffn, 0, &[(Rows, rows)], &dev).unwrap();
+            assert_eq!(
+                names(&p),
+                [
+                    "picked_metal_group",
+                    "moe_metal_tx_gu_mxfp4",
+                    "moe_metal_tx_mxfp4"
+                ],
+                "rows={rows} lim={lim:?}"
+            );
+            assert_eq!(p.steps[1].kernel.source().entry(), "pm_mxfp4_gu_tx8");
+        }
+    }
+    // Knob gu_fuse=0 disables fusion cleanly.
+    let g_gu = swiglu_picked(128, 5120, 2304, 3, Some(10.0), false);
+    let p_off = lower(
+        &g_gu,
+        0,
+        &[(Rows, 20)],
+        &tuned(&dev, &["moe_metal:gu_fuse=0"]),
+    )
+    .unwrap();
+    assert!(!names(&p_off).contains(&"moe_metal_tx_gu_mxfp4"));
+    // Split-K grouped MXFP4 with clamped ReLU^2 lowers via knob override.
+    let g_sk_big = bare_picked_post(128, 5120, 2304, None, 3, Some(7.0));
+    let p_sk_big = lower(
+        &g_sk_big,
+        0,
+        &[(Rows, 5)],
+        &tuned(&dev, &["moe_metal:pf_min_rows=12"]),
+    )
+    .unwrap();
+    assert_eq!(
+        names(&p_sk_big),
+        [
+            "picked_metal_group",
+            "moe_metal_tx_mxfp4",
+            "block_metal_reduce"
+        ]
+    );
+    let g_sk = bare_picked_post(8, 128, 96, Some((5, 73)), 3, Some(7.0));
+    let d_sk = tuned(
+        &dev.clone()
+            .without("moe_metal_mxfp4")
+            .without("moe_metal_pf_mxfp4"),
+        &[
+            "moe_metal:pf_min_rows=8",
+            "moe_metal:pf_min_rpe_x10=1",
+            "moe_metal:tx_splits=3",
+        ],
+    );
+    let p_sk = lower(&g_sk, 0, &[(Rows, 6)], &d_sk).unwrap();
+    assert_eq!(
+        names(&p_sk),
+        [
+            "picked_metal_group",
+            "moe_metal_tx_mxfp4",
+            "block_metal_reduce"
+        ]
+    );
+}
+
+#[test]
+fn moe_gu_parity() {
+    let form = named("mxfp4").unwrap();
+    let mut rng = Noise(211);
+    for settings in metal_runs() {
+        let base = Device::guess(&settings);
+        if !base.platform.limits.tensor_ops || !base.platform.limits.msl_bfloat {
+            continue;
+        }
+        let dev = base.pinned(Pins::all(form)).with_compute(Compute::Bf16);
+        for (experts, rows, k, n, top_k, lim, knobs) in [
+            (
+                8u64,
+                6u64,
+                128u64,
+                53u64,
+                3u64,
+                Some(10.0f32),
+                &[
+                    "moe_metal:gu_fuse=1",
+                    "moe_metal:pf_min_rows=8",
+                    "moe_metal:pf_min_rpe_x10=1",
+                ][..],
+            ),
+            (
+                8,
+                16,
+                128,
+                96,
+                2,
+                None,
+                &[
+                    "moe_metal:gu_fuse=1",
+                    "moe_metal:pf_min_rows=16",
+                    "moe_metal:force_bm=16",
+                ],
+            ),
+            (
+                4,
+                32,
+                64,
+                72,
+                2,
+                Some(7.0),
+                &["moe_metal:gu_fuse=1", "moe_metal:force_bm=32"],
+            ),
+        ] {
+            let g = swiglu_picked(experts, k, n, top_k, lim, false);
+            let w = kept(&g, form, &mut rng);
+            let ids = (0..(rows * top_k) as usize)
+                .map(|i| {
+                    if i % 13 == 12 {
+                        (experts + 1) as u32
+                    } else {
+                        ((i * 3 + 1) % experts as usize) as u32
+                    }
+                })
+                .collect();
+            let ins = picked_inputs(&g, rows, top_k, ids, &mut rng);
+            let plan = lower(&g, 0, &[(Rows, rows)], &tuned(&dev, knobs)).unwrap();
+            assert!(
+                names(&plan).contains(&"moe_metal_tx_gu_mxfp4"),
+                "{:?}",
+                names(&plan)
+            );
+            let (got, want) = outputs(&settings, plan, &g, &w, &ins);
+            let (off, cos) = (scaled_off(&got, &want), cosine_f32(&got, &want));
+            assert!(
+                off < 5e-2 && cos > 0.999,
+                "rows={rows} n={n}: off {off:e} cos {cos}"
+            );
+        }
+        // Split-K grouped MXFP4 with clamped ReLU^2 post-op.
+        let g_sk = bare_picked_post(8, 128, 96, Some((5, 73)), 3, Some(7.0));
+        let w = kept(&g_sk, form, &mut rng);
+        let ids = (0..18usize)
+            .map(|i| if i == 5 { 9 } else { (i % 8) as u32 })
+            .collect();
+        let ins = picked_inputs(&g_sk, 6, 3, ids, &mut rng);
+        let d_sk = tuned(
+            &dev.clone()
+                .without("moe_metal_mxfp4")
+                .without("moe_metal_pf_mxfp4"),
+            &[
+                "moe_metal:pf_min_rows=8",
+                "moe_metal:pf_min_rpe_x10=1",
+                "moe_metal:tx_splits=3",
+            ],
+        );
+        let plan = lower(&g_sk, 0, &[(Rows, 6)], &d_sk).unwrap();
+        assert_eq!(
+            names(&plan),
+            [
+                "picked_metal_group",
+                "moe_metal_tx_mxfp4",
+                "block_metal_reduce"
+            ]
+        );
+        let (got, want) = outputs(&settings, plan, &g_sk, &w, &ins);
+        let (off, cos) = (scaled_off(&got, &want), cosine_f32(&got, &want));
+        assert!(off < 5e-2 && cos > 0.999, "split-K: off {off:e} cos {cos}");
     }
 }

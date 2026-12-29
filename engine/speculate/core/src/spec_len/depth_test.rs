@@ -252,27 +252,24 @@ fn calibrated_timing_cooldown() {
     assert!(wt.apply_tagged(st, sm).1.is_none() && r == 4 && (tot - 8.25).abs() < 2e-3);
     // Multi-slot batch tags decode cleanly without mutating single-slot timing.
     assert!(StepTiming::unpack_batch(bt, bm).is_none());
-    let (bs_t, bs_m) = StepTiming::pack_batch(true, 64, 15.2, 3.45);
-    let (bv_t, bv_m) = StepTiming::pack_batch(false, 16, 11.0, 0.0);
-    let (br_t, br_m) = StepTiming::pack_batch(true, 300, 20.0, 4.0);
-    let (bw_t, bw_m) = StepTiming::pack_batch(true, 5000, 20.0, 4.0);
-    let (r1, tot1, dm1, d1) = StepTiming::unpack_batch(bs_t, bs_m).expect("split batch");
-    assert!(r1 == 64 && d1 && (tot1 - 18.65).abs() < 2e-3 && (dm1.unwrap() - 3.45).abs() < 2e-3);
-    let (r2, tot2, dm2, d2) = StepTiming::unpack_batch(bv_t, bv_m).expect("verify batch");
-    assert!(r2 == 16 && !d2 && dm2.is_none() && (tot2 - 11.0).abs() < 1e-6);
-    let (r3, tot3, dm3, d3) = StepTiming::unpack_batch(br_t, br_m).expect("wide split batch");
-    assert!(r3 == 300 && d3 && (dm3.unwrap() - 4.0).abs() < 0.02 && (tot3 - 24.0).abs() < 0.02);
-    let (r4, tot4, dm4, d4) = StepTiming::unpack_batch(bw_t, bw_m).expect("raw fallback");
-    assert!(r4 == 5000 && d4 && dm4.is_none() && (tot4 - 24.0).abs() < 1e-6);
-    assert!(!wt.apply_tagged(bs_t, bs_m).0 && !wt.apply_tagged(bv_t, bv_m).0);
+    let cases = [
+        (true, 64, 15.2, 3.45, 2e-3),
+        (false, 16, 11.0, 0.0, 1e-6),
+        (true, 300, 20.0, 4.0, 0.02),
+        (true, 5000, 20.0, 4.0, 1e-6),
+    ];
+    for (d, r, v, dm, tol) in cases {
+        let (t, m) = StepTiming::pack_batch(d, r, v, dm);
+        let (ur, ut, udm, ud) = StepTiming::unpack_batch(t, m).unwrap();
+        assert!(ur == r && ud == d && (ut - (v + dm)).abs() < tol);
+        assert!(udm.map_or(!d || r > 4095, |x| (x - dm).abs() < tol));
+        assert!(r > 64 || !wt.apply_tagged(t, m).0);
+    }
     let mut prose = SpecLen::adaptive(15, CostModel::dual_dflash())
         .with_pow2_levels()
         .with_allow_zero();
-    cal(
-        &mut prose,
-        &[(1, 4.5), (2, 5.3), (4, 6.4), (8, 7.3), (16, 9.6)],
-        1.85,
-    );
+    let pts = [(1, 4.5), (2, 5.3), (4, 6.4), (8, 7.3), (16, 9.6)];
+    cal(&mut prose, &pts, 1.85);
     let mut w = Writer::default();
     prose.encode(&mut w);
     let mut dec = SpecLen::decode(&mut Reader(&w.0)).expect("decode");
@@ -284,60 +281,51 @@ fn calibrated_timing_cooldown() {
     }
     assert!(dec.is_block_draft() && dec.allow_zero() && dec.cost == prose.cost);
     assert!(prose.choose(None, 15, 0) == 0 && dec.choose(None, 15, 0) == 0);
-    assert!(
-        code.choose(None, 15, 0) == 15 && prose.choose_for(DraftAction::Probe, None, 15, 0) == 1
-    );
+    assert!(code.choose(None, 15, 0) == 15);
+    assert_eq!(prose.choose_for(DraftAction::Probe, None, 15, 0), 1);
     let mut cd = SkipCooldown::default();
     assert!((0..4).all(|_| cd.decide(&prose, 15) == DraftAction::Skip));
     assert_eq!(cd.decide(&prose, 15), DraftAction::Probe);
-    cd.on_step_result(&prose, 15, DraftAction::Probe, 1, 0);
-    assert_eq!(cd.decide(&prose, 15), DraftAction::Skip);
-    cd.on_step_result(&prose, 15, DraftAction::Probe, 1, 1);
-    assert_eq!(cd.decide(&prose, 15), DraftAction::Probe);
-    cd.on_step_result(&code, 15, DraftAction::Probe, 7, 7);
-    assert_eq!(cd.decide(&code, 15), DraftAction::Run);
+    for (s, k, a, want) in [
+        (&prose, 1, 0, DraftAction::Skip),
+        (&prose, 1, 1, DraftAction::Probe),
+        (&code, 7, 7, DraftAction::Run),
+    ] {
+        cd.on_step_result(s, 15, DraftAction::Probe, k, a);
+        assert_eq!(cd.decide(s, 15), want);
+    }
+}
+
+fn conf_spec(c: CostModel) -> SpecLen {
+    SpecLen::adaptive(4, c)
+        .with_levels(&[1, 2, 3, 4])
+        .with_conf_prior()
+        .with_allow_zero()
 }
 
 #[test]
 fn prune_favors_confident() {
-    let spec = SpecLen::adaptive(4, CostModel::mtp_metal())
-        .with_levels(&[1, 2, 3, 4])
-        .with_conf_prior()
-        .with_allow_zero();
-    let specs = [spec.clone(), spec];
-    let lps = vec![
-        vec![-0.01, -0.01, -0.01, -0.01],
-        vec![-3.0, -3.0, -3.0, -3.0],
-    ];
+    let spec = conf_spec(CostModel::mtp_metal());
+    let (specs, lps) = ([spec.clone(), spec], vec![vec![-0.01; 4], vec![-3.0; 4]]);
     let kept = prune_batch_depths(&specs, &[4, 4], &lps, None, ProbeHold::None);
     assert!(kept[0] > kept[1]);
 }
 
 #[test]
 fn batch_depth_caps() {
-    let caps = |policy| [1, 2, 3, 4, 16].map(|n| super::batch_cap(policy, n).min(3));
-    assert_eq!(caps(0), [3; 5]);
-    assert_eq!(caps(1), [3, 2, 1, 0, 0]);
-    assert_eq!(caps(2), [3, 2, 1, 1, 1]);
+    let caps = |p| [1, 2, 3, 4, 16].map(|n| super::batch_cap(p, n).min(3));
+    assert_eq!(
+        [0, 1, 2].map(caps),
+        [[3; 5], [3, 2, 1, 0, 0], [3, 2, 1, 1, 1]]
+    );
 }
 
 #[test]
 fn batch_prunes_junk() {
-    let spec = SpecLen::adaptive(4, CostModel::mtp())
-        .with_levels(&[1, 2, 3, 4])
-        .with_conf_prior()
-        .with_allow_zero();
-    let specs = vec![spec; 32];
-    let depths = vec![4usize; 32];
-    let mut lps = Vec::with_capacity(32);
-    for i in 0..32 {
-        lps.push(if i < 16 {
-            vec![-0.05f32; 4]
-        } else {
-            vec![-3.0f32; 4]
-        });
-    }
+    let (specs, depths) = (vec![conf_spec(CostModel::mtp()); 32], vec![4usize; 32]);
+    let lps: Vec<_> = (0..32)
+        .map(|i| vec![if i < 16 { -0.05 } else { -3.0 }; 4])
+        .collect();
     let kept = prune_batch_depths(&specs, &depths, &lps, None, ProbeHold::None);
-    assert!(kept[..16].iter().all(|&k| k >= 2), "hi={:?}", &kept[..16]);
-    assert!(kept[16..].iter().all(|&k| k == 0), "lo={:?}", &kept[16..]);
+    assert!(kept[..16].iter().all(|&k| k >= 2) && kept[16..].iter().all(|&k| k == 0));
 }

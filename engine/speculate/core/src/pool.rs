@@ -6,7 +6,7 @@ use crate::follow::{
     BATCH_GROW_TAG, bad_markers, capacity_err, decode_grow, decode_mode_tokens, encode_mode_tokens,
     fatal_of, lanes_sig, sync_eq, target_sig,
 };
-use crate::spec_len::SpecLen;
+use crate::spec_len::{MAX_DRAFT_CHAIN, SpecLen};
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Request, Sink};
@@ -290,6 +290,123 @@ pub fn dual_shrink_pool_raw(
     Ok(())
 }
 
+/// Computes the chain confidence score for `mode`.
+pub fn chain_conf_score(lps: &[f32], last_len: usize, mode: usize) -> Option<f32> {
+    match mode {
+        0 => {
+            let sum: f32 = lps.iter().copied().sum();
+            sum.is_finite().then(|| sum.exp())
+        }
+        1 | 2 => {
+            let n = last_len.min(lps.len());
+            if n == 0 {
+                return None;
+            }
+            let tail = &lps[lps.len() - n..];
+            let sum: f32 = tail.iter().copied().sum();
+            if !sum.is_finite() {
+                return None;
+            }
+            Some(if mode == 2 {
+                (sum / n as f32).exp()
+            } else {
+                sum.exp()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates whether a slot's draft log-probs clear the chaining gate.
+pub fn chain_conf_ok(lps: &[f32], last_len: usize, thresh: f32, mode: usize) -> bool {
+    if thresh <= 0.0 {
+        return true;
+    }
+    chain_conf_score(lps, last_len, mode).is_some_and(|s| s >= thresh)
+}
+
+/// Multi-block cached-KV chaining config for batched DFlash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainCfg {
+    pub blocks: usize,
+    pub conf_pct: usize,
+    pub refill: bool,
+    pub max_batch: usize,
+    pub conf_mode: usize,
+    pub batch_conf_pct: usize,
+    pub row_cap: usize,
+}
+
+impl Default for ChainCfg {
+    fn default() -> Self {
+        Self {
+            blocks: 1,
+            conf_pct: 50,
+            refill: false,
+            max_batch: 0,
+            conf_mode: 0,
+            batch_conf_pct: 0,
+            row_cap: 0,
+        }
+    }
+}
+
+impl ChainCfg {
+    /// Effective chain block limit for a batch of `batch` slots.
+    pub fn active_blocks(self, batch: usize) -> usize {
+        if self.max_batch > 0 && batch > self.max_batch {
+            1
+        } else {
+            self.blocks
+        }
+    }
+
+    /// Effective chain confidence percent for a batch of `batch` slots.
+    pub fn eff_conf_pct(self, batch: usize) -> usize {
+        if batch > 1 && self.batch_conf_pct > 0 {
+            self.batch_conf_pct
+        } else {
+            self.conf_pct
+        }
+    }
+
+    /// Selects chaining flags with batch confidence and row cap.
+    pub fn select_flags(
+        self,
+        cands: &[(bool, usize, usize, Option<f32>)],
+        draft_k: usize,
+    ) -> Vec<u8> {
+        let n = cands.len();
+        let mut flags = vec![0u8; n];
+        let thresh = (self.eff_conf_pct(n) as f32 / 100.0).clamp(0.0, 1.0);
+        let mut eligible: Vec<(usize, f32, usize)> = Vec::with_capacity(n);
+        for (i, &(fit, len, room, score)) in cands.iter().enumerate() {
+            if !fit || (thresh > 0.0 && !score.is_some_and(|s| s >= thresh)) {
+                continue;
+            }
+            let add = draft_k.min(room.saturating_sub(len));
+            if add > 0 {
+                eligible.push((i, score.unwrap_or(f32::NEG_INFINITY), add));
+            }
+        }
+        if n <= 1 || self.row_cap == 0 {
+            for (i, _, _) in eligible {
+                flags[i] = 1;
+            }
+            return flags;
+        }
+        let mut used: usize = cands.iter().map(|&(_, len, _, _)| 1 + len).sum();
+        eligible.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (i, _, add) in eligible {
+            if used.saturating_add(add) <= self.row_cap {
+                used += add;
+                flags[i] = 1;
+            }
+        }
+        flags
+    }
+}
+
 /// Batch knobs rank 0 sends with each round.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Policy {
@@ -310,10 +427,8 @@ pub struct Policy {
     pub draft_off: bool,
     /// Spare KV rows required before admitting when busy.
     pub headroom: usize,
-    /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
-    pub chain_cfg: [usize; 3],
-    /// Maximum active batch size eligible for draft chaining (`0` = unlimited).
-    pub chain_max_batch: usize,
+    /// Multi-block cached-KV chaining config.
+    pub chain_cfg: ChainCfg,
     /// Confidence percent threshold for wide draft block selection.
     pub wide_conf: usize,
 }
@@ -338,13 +453,20 @@ impl Policy {
             self.prefill_rows,
         );
         w.u64(self.headroom as u64);
-        let [blocks, conf, refill] = self.chain_cfg;
-        let packed = (blocks.clamp(1, 3) as u32)
-            | ((conf.min(100) as u32) << 8)
-            | ((u32::from(refill != 0)) << 16)
+        let c = self.chain_cfg;
+        let has_ext = c.batch_conf_pct > 0 || c.row_cap > 0;
+        let mode_byte =
+            u32::from(c.refill) | ((c.conf_mode.min(2) as u32) << 1) | (u32::from(has_ext) << 3);
+        let packed = (c.blocks.clamp(1, MAX_DRAFT_CHAIN) as u32)
+            | ((c.conf_pct.min(100) as u32) << 8)
+            | (mode_byte << 16)
             | ((self.wide_conf.min(100) as u32) << 24);
+        w.u32(c.max_batch.min(u32::MAX as usize) as u32);
         w.u32(packed);
-        w.u32(self.chain_max_batch.min(u32::MAX as usize) as u32);
+        if has_ext {
+            let ext = (c.batch_conf_pct.min(100) as u32) | ((c.row_cap.min(256) as u32) << 8);
+            w.u32(ext);
+        }
     }
 
     pub fn decode(r: &mut Reader) -> Option<Self> {
@@ -358,13 +480,33 @@ impl Policy {
         ) = SuffixCfg::decode_batch(r)?;
         let (gumbel, residual) = (flags & 1 != 0, flags & 2 != 0);
         let headroom = usize::try_from(r.u64()?).ok()?;
+        let max_batch = r.u32()? as usize;
         let packed = r.u32()?;
-        let chain_max_batch = r.u32()? as usize;
         let blocks = (packed & 0xff) as usize;
-        let conf = ((packed >> 8) & 0xff) as usize;
-        let refill = ((packed >> 16) & 0xff) as usize;
+        let conf_pct = ((packed >> 8) & 0xff) as usize;
+        let mode_byte = ((packed >> 16) & 0xff) as usize;
+        let refill = (mode_byte & 1) != 0;
+        let conf_mode = (mode_byte >> 1) & 3;
+        let has_ext = (mode_byte & 8) != 0;
         let wide_conf = ((packed >> 24) & 0xff) as usize;
-        if chunk == 0 || !(1..=3).contains(&blocks) || conf > 100 || refill > 1 || wide_conf > 100 {
+        let (batch_conf_pct, row_cap) = if has_ext {
+            let ext = r.u32()?;
+            if (ext >> 24) != 0 {
+                return None;
+            }
+            ((ext & 0xff) as usize, ((ext >> 8) & 0xffff) as usize)
+        } else {
+            (0, 0)
+        };
+        if chunk == 0
+            || !(1..=MAX_DRAFT_CHAIN).contains(&blocks)
+            || conf_pct > 100
+            || mode_byte >= 16
+            || conf_mode > 2
+            || wide_conf > 100
+            || batch_conf_pct > 100
+            || row_cap > 256
+        {
             return None;
         }
         Some(Self {
@@ -379,8 +521,15 @@ impl Policy {
             draft_temp_cap_milli,
             draft_off,
             headroom,
-            chain_cfg: [blocks, conf, refill],
-            chain_max_batch,
+            chain_cfg: ChainCfg {
+                blocks,
+                conf_pct,
+                refill,
+                max_batch,
+                conf_mode,
+                batch_conf_pct,
+                row_cap,
+            },
             wide_conf,
         })
     }

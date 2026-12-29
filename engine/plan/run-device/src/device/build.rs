@@ -2,9 +2,73 @@
 
 use super::Runner;
 use tessera_gpukit::device::Device;
-use tessera_gpukit::launch::Launch;
-use tessera_lower::{Dialect, Plan};
-use tessera_run::{Error, Sum, kernels};
+use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
+use tessera_lower::{Dialect, Plan, Shape};
+use tessera_run::{Error, Sum, kernels, overrides};
+
+/// Launches `kernel` with a fixed or indirect shape.
+pub(super) fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    ctx: &D,
+    kernel: &<D as Device>::Kernel,
+    shape: Shape,
+    shared: u32,
+    args: &mut KernelArgs,
+    dev_ptr: impl FnOnce(u32) -> u64,
+) -> Result<(), Error> {
+    match shape {
+        Shape::Line(count) => launch_1d(ctx, kernel, count, args)?,
+        Shape::Grid {
+            across,
+            down,
+            threads,
+        } => launch_grid(ctx, kernel, across, down, threads as u32, shared, args)?,
+        Shape::Indirect {
+            buffer,
+            offset,
+            threads,
+        } => {
+            let ptr = dev_ptr(buffer) + offset as u64;
+            ctx.launch_indirect(kernel, ptr, (threads as u32, 1, 1), shared, args)?;
+        }
+        Shape::Runtime(_) => return Err(tessera_lower::Error::Unbound.into()),
+    }
+    Ok(())
+}
+
+impl<D: Device> Runner<D> {
+    pub(super) fn override_launch(&self, step: usize) -> Option<&overrides::LaunchOverride> {
+        let files = self.overrides.as_ref()?;
+        let idx = *self.uses.get(step)?;
+        files.launch(&self.entries[idx].0)
+    }
+
+    pub(super) fn has_override(&self, step: usize) -> bool {
+        let Some(files) = self.overrides.as_ref() else {
+            return false;
+        };
+        let Some(&idx) = self.uses.get(step) else {
+            return false;
+        };
+        let entry = &self.entries[idx].0;
+        files.text(entry).is_some() || files.launch(entry).is_some_and(|o| !o.is_empty())
+    }
+
+    /// Passes profiling state and resident overrides to the grid.
+    pub(super) fn sync_grid(&mut self) {
+        let Some(grid) = self.grid.get_mut().as_mut() else {
+            return;
+        };
+        grid.profiling(self.base.profile.is_some());
+        let Some(files) = &self.overrides else {
+            return;
+        };
+        for (entry, step) in &self.entries {
+            if self.resident[*step] {
+                grid.replace(entry, files.text(entry).map(str::to_string));
+            }
+        }
+    }
+}
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Rereads changed files before a launch, pausing `sum` if needed.

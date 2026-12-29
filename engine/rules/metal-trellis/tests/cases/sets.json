@@ -61,7 +61,7 @@
   },
   {
     "name": "set_k3_pmcgx_turned_pf16",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k3_pmcgx"]]},
@@ -151,7 +151,7 @@
   },
   {
     "name": "set_k3_pmul1x_turned_pf16",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k3_pmul1x"]]},
@@ -241,7 +241,7 @@
   },
   {
     "name": "set_mix_pmcgx_turned_pf16",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_mix_pmcgx"]]},
@@ -331,7 +331,7 @@
   },
   {
     "name": "set_mix_pmul1x_turned_pf16",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_mix_pmul1x"]]},

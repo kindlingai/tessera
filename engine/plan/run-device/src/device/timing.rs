@@ -1,6 +1,7 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
-use super::{Runner, device_buf, fire_shape};
+use super::build::fire_shape;
+use super::{Runner, device_buf};
 use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -37,36 +38,6 @@ struct WalkState {
 }
 
 impl<D: Device> Runner<D> {
-    pub(super) fn override_launch(&self, step: usize) -> Option<&overrides::LaunchOverride> {
-        let files = self.overrides.as_ref()?;
-        let idx = *self.uses.get(step)?;
-        files.launch(&self.entries[idx].0)
-    }
-
-    pub(super) fn has_override(&self, step: usize) -> bool {
-        let Some((files, &idx)) = self.overrides.as_ref().zip(self.uses.get(step)) else {
-            return false;
-        };
-        let entry = &self.entries[idx].0;
-        files.text(entry).is_some() || files.launch(entry).is_some_and(|o| !o.is_empty())
-    }
-
-    /// Passes profiling state and resident overrides to the grid.
-    pub(super) fn sync_grid(&mut self) {
-        let Some(grid) = self.grid.get_mut().as_mut() else {
-            return;
-        };
-        grid.profiling(self.base.profile.is_some());
-        let Some(files) = &self.overrides else {
-            return;
-        };
-        for (entry, step) in &self.entries {
-            if self.resident[*step] {
-                grid.replace(entry, files.text(entry).map(str::to_string));
-            }
-        }
-    }
-
     /// Retains owned handles when teardown cannot quiesce.
     pub(crate) fn retain(&mut self) {
         use std::mem::{forget, replace, take};
@@ -631,6 +602,28 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
         }
     }
+    /// Reclaims oversized scratch buffers on unified memory without recompiling kernels.
+    pub(crate) fn trim_scratch_impl(&mut self) -> Result<(), Error> {
+        if !self.ctx.unified()
+            || self.base.plan.zoned()
+            || self.base.plan.buffers.is_empty()
+            || self.base.held.scratch_reclaimable(&self.base.plan) == 0
+        {
+            return Ok(());
+        }
+        self.clear_graphs()?;
+        if let Some(pager) = &mut self.pager {
+            pager.unlend(self.ctx, None)?;
+        }
+        self.base.held.drop_scratch(&mut self.retired);
+        self.dirty = true;
+        self.retire(None, false)?;
+        let plan = std::sync::Arc::clone(&self.base.plan);
+        self.replan_shared_with(plan, None)?;
+        tessera_gpukit::heap::trim_heap();
+        Ok(())
+    }
+
     /// Moves graph ranges referencing `dead` into `evicted`.
     fn evict_dead(&mut self, dead: &HashSet<u64>) {
         self.evicted
@@ -979,15 +972,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
         for (launch, a) in launches.iter().zip(&mut args) {
             let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
-            let (mk, lg, src) = (
-                &mut self.marked,
-                &mut self.ledger,
-                (entry.as_str(), text.as_str(), flags.as_slice()),
-            );
-            let one = marks::step_marks(ctx, mk, lg, src, |k| {
-                ctx.programmatic(false);
-                fire_shape(ctx, k, shape, sh, a)
-            })
+            let one = {
+                let held = &self.base.held;
+                let (mk, lg, src) = (
+                    &mut self.marked,
+                    &mut self.ledger,
+                    (entry.as_str(), text.as_str(), flags.as_slice()),
+                );
+                marks::step_marks(ctx, mk, lg, src, |k| {
+                    ctx.programmatic(false);
+                    fire_shape(ctx, k, shape, sh, a, |id| {
+                        device_buf::<D>(held.buffer(id)).device_ptr()
+                    })
+                })
+            }
             .inspect_err(|_| self.invalidate_pager())?;
             let Some(one) = one else {
                 return Ok(None);

@@ -308,6 +308,14 @@ pub(crate) fn spec_warm_rows(
     base.max(high)
 }
 
+/// Active slot limit for cached-KV block chaining (`0` = all slots).
+pub(super) fn chain_slots(o: &Options) -> usize {
+    o.knobs()
+        .get("spec", "chain_max_batch")
+        .filter(|&n| n > 0)
+        .map_or(o.slots, |n| n.min(o.slots))
+}
+
 /// Speculative decode warm cap accounting for `spec.suffix_max`.
 pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
     let knob = engine.knob_reader();
@@ -446,6 +454,12 @@ pub(super) fn check_lowering(
     }
     warming.finish();
     engine.building(o.progress.root());
+    if !checking && engine.integrated() {
+        if selected(&1) {
+            let _ = engine.warm_at(1, false, 1);
+        }
+        let _ = engine.trim_scratch();
+    }
     Ok(())
 }
 

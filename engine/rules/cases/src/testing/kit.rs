@@ -153,7 +153,14 @@ pub fn rule_step<'a>(plan: &'a Plan, rule: &str, name: Option<&str>) -> &'a Step
     plan.steps
         .iter()
         .find(|s| s.rule == rule && name.is_none_or(|n| s.kernel.name() == n))
-        .unwrap_or_else(|| panic!("missing step rule={rule} name={name:?}"))
+        .unwrap_or_else(|| {
+            let have: Vec<_> = plan
+                .steps
+                .iter()
+                .map(|s| format!("{}:{}", s.rule, s.kernel.name()))
+                .collect();
+            panic!("missing step rule={rule} name={name:?} in {have:?}")
+        })
 }
 
 /// Runs `ins` on `r` and returns the first output.

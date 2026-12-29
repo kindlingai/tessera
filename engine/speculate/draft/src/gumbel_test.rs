@@ -53,4 +53,15 @@ fn attached_shortlist_walk_step() {
         .filter(|s| s.kernel.name() == "cuda_dspark_shortlist_walk")
         .count();
     assert_eq!(walks, 1);
+    let mdev = tessera_lower::Device::default()
+        .on(tessera_lower::Platform::preset("metal", "applegpu_g15s").unwrap())
+        .pinned(tessera_lower::Pins::default().activations(tessera_lower::form::BF16_FORM))
+        .with_compute(tessera_lower::Compute::Bf16);
+    let mplan = tessera_lower::lower(&attached, 1, &sizes, &mdev).unwrap();
+    let mwalks = mplan
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == "metal_dspark_shortlist_walk")
+        .count();
+    assert_eq!(mwalks, 1);
 }

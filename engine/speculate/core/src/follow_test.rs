@@ -1,7 +1,7 @@
 use crate::adaptive::ModeTokens;
 use crate::admit::mode::Lone;
 use crate::follow::{BATCH_GROW_TAG, bad_markers, decode_grow, decode_told, encode_grow};
-use crate::pool::{Admitted, Policy, WireMsg, decode_msg, encode_round};
+use crate::pool::{Admitted, ChainCfg, Policy, WireMsg, decode_msg, encode_round};
 use crate::spec_len::SpecLen;
 use crate::suffix::SuffixCfg;
 use tessera_engine_comm::{Reader, Writer};
@@ -87,14 +87,14 @@ fn grow_and_request_codec() {
             min_len: 5,
             max_k: 12,
             bypass_min: 7,
+            ..SuffixCfg::default()
         },
         gumbel: false,
         residual: false,
         draft_temp_cap_milli: 0,
         draft_off: false,
         headroom: 512,
-        chain_cfg: [1, 50, 0],
-        chain_max_batch: 0,
+        chain_cfg: ChainCfg::default(),
         wide_conf: 50,
     };
     let rt = |p: Policy| {
@@ -105,7 +105,10 @@ fn grow_and_request_codec() {
     };
     let base_len = rt(sent);
     rt(Policy {
-        chain_max_batch: 1,
+        chain_cfg: ChainCfg {
+            max_batch: 1,
+            ..ChainCfg::default()
+        },
         ..sent
     });
     let capped = Policy {
@@ -122,8 +125,42 @@ fn grow_and_request_codec() {
     rt(off);
     rt(Policy {
         prefill_rows: 32,
+        chain_cfg: ChainCfg {
+            blocks: 3,
+            conf_pct: 40,
+            refill: false,
+            max_batch: 2,
+            conf_mode: 0,
+            ..ChainCfg::default()
+        },
         ..off
     });
+    let mut c = ChainCfg::default();
+    (c.blocks, c.conf_pct, c.conf_mode) = (6, 82, 2);
+    (c.batch_conf_pct, c.row_cap) = (90, 64);
+    let ext = Policy {
+        chain_cfg: c,
+        ..off
+    };
+    rt(ext);
+    let mut bw = Writer(Vec::new());
+    ext.encode(&mut bw);
+    let bl = bw.0.len();
+    for bad in [101u32 | (64 << 8), 90 | (257 << 8)] {
+        bw.0[bl - 4..].copy_from_slice(&bad.to_le_bytes());
+        assert_eq!(Policy::decode(&mut Reader(&bw.0)), None);
+    }
+    let live = crate::spec_len::is_live_spec;
+    assert!(live("chain_batch_conf") && live("chain_row_cap"));
+    let p = |s| (true, 4, 16, s);
+    let b4 = [p(Some(0.88)), p(Some(0.95)), p(Some(0.91)), p(Some(0.97))];
+    assert_eq!((c.eff_conf_pct(1), c.eff_conf_pct(4)), (82, 90));
+    assert_eq!(c.select_flags(&[p(Some(0.85))], 4), [1]);
+    assert_eq!(c.select_flags(&b4, 4), [0, 1, 1, 1]);
+    c.row_cap = 28;
+    assert_eq!(c.select_flags(&b4, 4), [0, 1, 0, 1]);
+    (c.conf_pct, c.batch_conf_pct, c.row_cap) = (0, 0, 24);
+    assert_eq!(c.select_flags(&[p(None); 4], 4), [1, 0, 0, 0]);
 }
 
 #[test]
@@ -152,8 +189,7 @@ fn round_wire_codec() {
         draft_temp_cap_milli: 0,
         draft_off: false,
         headroom: 64,
-        chain_cfg: [1, 50, 0],
-        chain_max_batch: 0,
+        chain_cfg: ChainCfg::default(),
         wide_conf: 25,
     };
     let (spec, toks) = (SpecLen::fixed(2), ModeTokens::default());

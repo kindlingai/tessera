@@ -56,7 +56,7 @@ fn picked_graph_sized(io: [usize; 2], c: usize, turned: bool, p: u32, r: usize) 
         top_k,
         k,
         n,
-        max_rows: 256,
+        max_rows: 1024,
         turned,
         post: POSTS[p as usize],
     })
@@ -122,18 +122,19 @@ fn uniform_takes_general_entry() {
 
 #[test]
 fn prefill_takes_mma() {
-    for (post, rows, want, bytes) in [
-        (true, 64, PF16, 9536),
-        (false, 80, PF32, 13952),
-        (false, 256, PF64, 22784),
+    for (count, post, rows, want, bytes) in [
+        (8, true, 64, PF16, 9536),
+        (COUNT, false, 80, PF32, 13952),
+        (COUNT, false, 256, PF64, 22784),
     ] {
-        let p = plan_rows(&picked(true, post), "trellis_mix_pmcgx", rows, apple());
+        let g = picked_graph_experts(count, true, u32::from(post), 1);
+        let p = plan_rows(&g, "trellis_mix_pmcgx", rows, apple());
         assert_eq!(entries(&p), want, "rows={rows}");
         let n = p.steps[2].kernel.needs();
         assert_eq!((n.group_threads, n.group_bytes), (256, bytes));
     }
     for post in [3u32, 4, 6, 7, 8] {
-        let g = picked_graph_experts(COUNT, true, post, 1);
+        let g = picked_graph_experts(8, true, post, 1);
         let p = plan_rows(&g, "trellis_mix_pmcgx", 64, apple());
         assert_eq!(entries(&p), PF16, "post={post}");
         assert!(p.steps.iter().all(|s| s.rule != "map"), "post={post}");
@@ -155,21 +156,52 @@ fn prefill_takes_tensor_ops() {
     let classic = device.clone().without(form.suffixed("picked_metal_pf_t"));
     let plan = lower(&picked(true, false), 0, &[(Rows, 256)], &classic).unwrap();
     assert_eq!(entries(&plan), TENSOR);
-    assert!(
-        plan.steps
-            .iter()
-            .filter(|s| s.rule == RULE)
-            .nth(2)
-            .unwrap()
-            .kernel
-            .needs()
-            .tensor_ops
-    );
+    let tx = plan.steps.iter().filter(|s| s.rule == RULE).nth(2).unwrap();
+    assert!(tx.kernel.needs().tensor_ops);
     // Tensor-op tiers pick BM=64, BM=32, BM=16 by per-expert occupancy.
-    for (count, want) in [(4, &TENSOR[..]), (8, &TENSOR32[..]), (16, &TENSOR16[..])] {
-        let wide = picked_graph_sized([2048, 2048], count, true, 0, 1);
-        let plan = lower(&wide, 0, &[(Rows, 256)], &device).unwrap();
-        assert_eq!(entries(&plan), want, "count={count}");
+    for (count, want) in [(4, TENSOR), (8, TENSOR32), (16, TENSOR16)] {
+        let g = picked_graph_sized([2048, 2048], count, true, 0, 1);
+        assert_eq!(
+            entries(&lower(&g, 0, &[(Rows, 256)], &device).unwrap()),
+            want
+        );
+    }
+    let mut g17d = m5_max();
+    g17d.arch = "applegpu_g17d".into();
+    let gtx = classic.on(g17d);
+    let moe = picked_graph_sized([2048, 2048], 384, true, 0, 6);
+    for (r, w) in [(1536, TENSOR32), (2048, TENSOR)] {
+        assert_eq!(
+            entries(&lower(&moe, 0, &[(Rows, r)], &gtx).unwrap()),
+            ["tm_pick_group_ilpt", w[1], w[2]]
+        );
+    }
+    let k3 = named("trellis_k3_pmul1x_f16").unwrap();
+    let gtx_k3 = gtx
+        .pinned(Pins::default().pin("codes", k3))
+        .without(k3.suffixed("picked_metal_pf_t"));
+    for (mode, tag, tag32) in [
+        (None, "fast", "fast"),
+        (Some(1), "s32", "s32"),
+        (Some(2), "opfirst", "opfirst"),
+        (Some(3), "fast", "fast"),
+        (Some(4), "split", "fast"),
+    ] {
+        let dev = match mode {
+            Some(m) => tuned(&gtx_k3, &[format!("{RULE}:tx_db32={m}")]),
+            None => gtx_k3.clone(),
+        };
+        let want = format!("tm_picktx_db32_{tag}_pmul1xf16_k3_t");
+        let want32 = format!("tm_picktx32_db32_{tag32}_pmul1xf16_k3_t");
+        for (r, w, want_bm) in [(2048, want.as_str(), 64), (1536, want32.as_str(), 32)] {
+            let p = lower(&moe, 0, &[(Rows, r)], &dev).unwrap();
+            assert_eq!(entries(&p), ["tm_pick_group_ilpt", "tm_pick_turn_x", w]);
+            let tx = p.steps.last().unwrap();
+            assert_eq!(
+                (tx.kernel.needs().group_bytes, tx.kernel.sizes()[5]),
+                (16_384, want_bm)
+            );
+        }
     }
 }
 
@@ -178,7 +210,8 @@ fn grouped_decode_select() {
     let mix = picked_graph_experts(128, true, 0, 8);
     for m in [2u64, 4, 8, 16] {
         let p = plan_rows(&mix, "trellis_mix_pmcgx", m, apple());
-        assert_eq!(entries(&p), GRP, "m={m}");
+        let want_e = if m * 8 * 2 <= 128 { GRP2 } else { GRP };
+        assert_eq!(entries(&p), want_e, "m={m}");
         let grouped = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
         let launch = grouped.kernel.launches(grouped).remove(0);
         let want = Shape::grid((OUT / 128, (m * 8) as usize), 256);
@@ -189,18 +222,18 @@ fn grouped_decode_select() {
     let p1 = plan_rows(&wide, "trellis_k2_pmul1x_f16", 1, apple());
     assert_eq!(entries(&p1), ["tm_pick_pmul1xf16_k2_t"]);
     let p4 = plan_rows(&wide, "trellis_k2_pmul1x_f16", 4, apple());
-    assert_eq!(entries(&p4), ["tm_pick_group", "tm_pickgrp_pmul1xf16_k2_t"]);
-    // Shared PickGroup deduplicates across sibling gate/up projections.
-    let ffn = picked_ffn(64, [16, 4, 256, 256], true, true);
-    let k2 = named("trellis_k2_pmul1x_f16").unwrap();
-    let ffn_dev = Device::guess(&host())
-        .on(apple())
-        .pinned(Pins::default().pin("gate", k2).pin("up", k2));
-    let ffn_plan = lower(&ffn, 0, &[(Rows, 8)], &ffn_dev).unwrap();
     assert_eq!(
-        entries(&ffn_plan).into_iter().filter(|&e| e == PG).count(),
-        1
+        entries(&p4),
+        ["tm_pick_group", "tm_pickgrp2_pmul1xf16_k2_t"]
     );
+    // Shared PickGroup deduplicates across sibling gate/up projections.
+    let k2 = named("trellis_k2_pmul1x_f16").unwrap();
+    let pins = Pins::default().pin("gate", k2).pin("up", k2);
+    let dev = Device::guess(&host()).on(apple()).pinned(pins);
+    let ffn = picked_ffn(64, [16, 4, 256, 256], true, true);
+    let fp = lower(&ffn, 0, &[(Rows, 8)], &dev).unwrap();
+    let es = entries(&fp);
+    assert_eq!(es.iter().filter(|&&e| e == "tm_pick_group").count(), 1);
     // Capped decode posts fuse in grouped, direct, and split-K paths.
     let dev_for = |f| {
         Device::guess(&host())
@@ -211,7 +244,7 @@ fn grouped_decode_select() {
     for post in [7u32, 8] {
         let capped = picked_graph_experts(128, true, post, 8);
         let pg = lower(&capped, 0, &[(Rows, 4)], &dev).unwrap();
-        assert_eq!(entries(&pg), GRP, "grp post={post}");
+        assert_eq!(entries(&pg), GRP2, "grp post={post}");
         assert!(pg.steps.iter().all(|s| s.rule != "map"));
         let pd = lower(&capped, 0, &[(Rows, 1)], &dev).unwrap();
         assert_eq!(entries(&pd), [MIXED], "dir post={post}");
@@ -252,6 +285,154 @@ fn grouped_decode_select() {
             let p = lower(&g, 0, &[(Rows, 8)], &tuned(&b, &k)).unwrap();
             assert_eq!(entries(&p), [PG, sk, RED]);
         }
+    }
+}
+
+#[test]
+fn indirect_dispatch_lowering() {
+    let mut g17d = m5_max();
+    g17d.arch = "applegpu_g17d".into();
+    let k3 = named("trellis_k3_pmul1x_f16").unwrap();
+    let dev = Device::guess(&host())
+        .on(g17d)
+        .pinned(Pins::default().pin("codes", k3));
+    let low_p = |g: &Graph, r: u64, d: &Device| lower(g, 0, &[(Rows, r)], d).unwrap();
+    fn step_at(p: &Plan, i: usize) -> &tessera_lower::Step {
+        p.steps.iter().filter(|s| s.rule == RULE).nth(i).unwrap()
+    }
+    let shape_at = |p: &Plan, i: usize| step_at(p, i).kernel.launches(step_at(p, i))[0].shape;
+    let is_ind =
+        |p: &Plan, i: usize| matches!(shape_at(p, i), Shape::Indirect { threads: 256, .. });
+    let (ihf, tpg) = ("tm_pick_group_ilpt", "tm_pick_turn_pg");
+    let (db_tx, db_sk) = ("tm_pg32tx_db_k3_t", "tm_pg32sk_db_k3_t");
+    let (sg_tx, sg_sk) = ("tm_pg32txsg_s16_k3_t", "tm_pg32sksg_s16_k3_t");
+    let w40_sk = "tm_pg32sksg_w40_k3_t";
+    let g_of = |io, c, r| picked_graph_sized(io, c, true, 0, r);
+    let ks_of = |p: &Plan| step_at(p, 2).kernel.sizes()[3];
+    let tk = |d: &Device, s: &str| tuned(d, &[format!("{RULE}:{s}")]);
+    let smem_of = |p: &Plan| {
+        let i = usize::from(entries(p).get(1) == Some(&tpg)) + 1;
+        step_at(p, i).kernel.needs().group_bytes
+    };
+    // Default g17d uses row-aware w40 (<240) / s16 (>=240) and splits.
+    let sk_g = g_of([4096, 2048], 128, 8);
+    let p_sk = low_p(&sk_g, 8, &dev);
+    assert_eq!(entries(&p_sk), [ihf, tpg, w40_sk, RED]);
+    assert_eq!(ks_of(&p_sk), 4);
+    assert!(matches!(shape_at(&p_sk, 1), Shape::Indirect { threads: 128, .. }) && is_ind(&p_sk, 2));
+    assert_eq!(ks_of(&low_p(&g_of([4096, 2048], 256, 8), 48, &dev)), 2);
+    assert_eq!(
+        entries(&low_p(&g_of([2304, 5120], 256, 8), 48, &dev)),
+        [ihf, tpg, sg_tx]
+    );
+    let p_gu48 = low_p(&g_of([5120, 2304], 256, 8), 48, &dev);
+    assert_eq!(
+        (entries(&p_gu48), ks_of(&p_gu48)),
+        (vec![ihf, tpg, sg_sk, RED], 2)
+    );
+    let gu = g_of([5120, 2304], 384, 6);
+    for (m, ks, w) in [
+        (5, 4, &[ihf, tpg, w40_sk, RED][..]),
+        (20, 2, &[ihf, tpg, w40_sk, RED]),
+        (40, 2, &[ihf, tpg, sg_sk, RED]),
+        (72, 1, &[ihf, tpg, sg_tx]),
+    ] {
+        let p = low_p(&gu, m, &dev);
+        assert_eq!(entries(&p), w);
+        assert_eq!(if ks > 1 { ks_of(&p) } else { 1 }, ks);
+    }
+    assert_eq!(ks_of(&low_p(&gu, 72, &tk(&dev, "grp_splits=4"))), 4);
+    let off = tk(&dev, "indirect_dispatch=0");
+    let p_off = low_p(&sk_g, 8, &off);
+    assert_eq!(entries(&p_off), ["tm_pick_group_lpt", tpg, w40_sk, RED]);
+    assert!(matches!(
+        shape_at(&p_off, 2),
+        Shape::Grid { threads: 256, .. }
+    ));
+    // Prefill tensor-op path uses indirect heavy-first dispatch.
+    let p_pf = low_p(&g_of([2048, 2048], 4, 1), 256, &dev);
+    assert_eq!(entries(&p_pf)[..2], [ihf, "tm_pick_turn_x"]);
+    assert!(entries(&p_pf)[2].starts_with("tm_picktx") && is_ind(&p_pf, 1) && is_ind(&p_pf, 2));
+    // High-row k3 pre-turns 32-row tiles on g17d.
+    let (down, up) = (g_of([2048, 7168], 384, 6), g_of([7168, 2048], 384, 6));
+    let (pg0, off_pg0) = (tk(&dev, "pg_tx_bm=0"), tk(&off, "pg_tx_bm=0"));
+    let check_pg =
+        |d: &Device, m: u64, (bm, s10, tx_e, sk_e, smem): (usize, u8, &str, &str, usize)| {
+            let td = tuned(
+                d,
+                &[
+                    format!("{RULE}:pg_tx_bm={bm}"),
+                    format!("{RULE}:pg_tx_s10={s10}"),
+                ],
+            );
+            let (p_tx, p_sk) = (low_p(&down, m, &td), low_p(&up, m, &td));
+            let (w_tx, w_sk) = if tx_e == sg_tx {
+                (vec![ihf, tpg, tx_e], vec![ihf, tpg, sk_e, RED])
+            } else {
+                (vec![ihf, tx_e], vec![ihf, sk_e, RED])
+            };
+            assert_eq!((entries(&p_tx), smem_of(&p_tx)), (w_tx, smem));
+            assert_eq!((entries(&p_sk), smem_of(&p_sk)), (w_sk, smem));
+        };
+    let modes = [
+        (32usize, 0u8, "tm_pg32tx_k3_t", "tm_pg32sk_k3_t", 16384usize),
+        (32, 1, "tm_pg32tx10_k3_t", "tm_pg32sk10_k3_t", 10240),
+        (32, 4, db_tx, db_sk, 20480),
+        (32, 5, sg_tx, sg_sk, 16384),
+        (16, 0, "tm_pg16tx_k3_t", "tm_pg16sk_k3_t", 12288),
+        (16, 1, "tm_pg16tx10_k3_t", "tm_pg16sk10_k3_t", 9216),
+        (8, 0, "tm_pg8tx10_k3_t", "tm_pg8sk10_k3_t", 8704),
+        (8, 1, "tm_pg8tx10_k3_t", "tm_pg8sk10_k3_t", 8704),
+        (8, 2, "tm_pg8tx10_m2_k3_t", "tm_pg8sk10_m2_k3_t", 8704),
+        (8, 3, "tm_pg8tx10_m2p4_k3_t", "tm_pg8sk10_m2p4_k3_t", 8704),
+        (8, 4, "tm_pg8tx10_k3_t", "tm_pg8sk10_k3_t", 8704),
+        (16, 4, "tm_pg16tx10_k3_t", "tm_pg16sk10_k3_t", 9216),
+    ];
+    for m in [48u64, 64] {
+        let (pd, pu) = (low_p(&down, m, &dev), low_p(&up, m, &dev));
+        assert_eq!((entries(&pd), smem_of(&pd)), (vec![ihf, tpg, sg_tx], 16384));
+        assert_eq!(
+            (entries(&pu), smem_of(&pu)),
+            (vec![ihf, tpg, sg_sk, RED], 16384)
+        );
+        for &mode in &modes {
+            check_pg(&dev, m, mode);
+        }
+        let pd0 = low_p(&down, m, &pg0);
+        assert_eq!(
+            (entries(&pd0), smem_of(&pd0)),
+            (vec![ihf, "tm_pickgrp8_pmul1xf16_k3_t"], 2080)
+        );
+        assert_eq!(step_at(&pd0, 0).kernel.sizes()[4], 0);
+        let po = low_p(&down, m, &off_pg0);
+        assert_eq!(
+            shape_at(&po, 1),
+            Shape::grid((7168 / 128, (m * 6) as usize), 256)
+        );
+        assert_eq!(entries(&low_p(&up, m, &pg0)), [ihf, "tm_pg8sk_k3_t", RED]);
+    }
+    let k4 = named("trellis_k4_pmul1x_f16").unwrap();
+    let dev_k4 = dev.clone().pinned(Pins::default().pin("codes", k4));
+    for mode in [
+        (8usize, 1u8, "tm_pg8tx10_k4_t", "tm_pg8sk10_k4_t", 8704usize),
+        (8, 2, "tm_pg8tx10_m2_k4_t", "tm_pg8sk10_m2_k4_t", 8704),
+        (8, 3, "tm_pg8tx10_m2_k4_t", "tm_pg8sk10_m2_k4_t", 8704),
+        (16, 2, "tm_pg16tx10_k4_t", "tm_pg16sk10_k4_t", 9216),
+        (32, 5, "tm_pg32tx10_k4_t", "tm_pg32sk10_k4_t", 10240),
+    ] {
+        check_pg(&dev_k4, 48, mode);
+    }
+    let hf_ind = tk(
+        &tk(&tk(&dev, "pg_tx_bm=8"), "pg_tx_s10=1"),
+        "group_heavy_first=1",
+    );
+    let hf_dir = tk(&hf_ind, "indirect_dispatch=0");
+    for (g, d, w) in [
+        (&down, &hf_ind, &[ihf, "tm_pg8tx10_k3_t"][..]),
+        (&up, &hf_ind, &[ihf, "tm_pg8sk10_k3_t", RED]),
+        (&down, &hf_dir, &["tm_pick_group_lpt", "tm_pg8tx10_k3_t"]),
+    ] {
+        assert_eq!(entries(&low_p(g, 48, d)), w);
     }
 }
 
@@ -325,6 +506,7 @@ const RED: &str = "tm_pick_reduce";
 const K_MIN: &str = "picked_trellis_metal:grp_split_min_k=256";
 /// Each way's launches, by book.
 const GRP: &[&str] = &[PG, "tm_pickgrp_pmcgx_t"];
+const GRP2: &[&str] = &[PG, "tm_pickgrp2_pmcgx_t"];
 const GRP_K3: &[&str] = &[PG, "tm_pickgrp_pmcgx_k3_t"];
 const GRP_GEN: &[&str] = &[PG, "tm_pickgrp_gen"];
 const GRP_P1X: &[&str] = &[PG, "tm_pickgrp_pmul1x_t"];
@@ -388,8 +570,9 @@ fn metal_picked_matches_cpu() {
             (COUNT, false, false, 0, 1, 80, 0, PF32_GEN),
             (COUNT, true, true, 2, 2, 5, 0, &["tm_pickmix_pmul1x_t"]),
             (GRP_COUNT, true, true, 1, 1, 32, 2, GRP_P1X),
-            (COUNT, true, true, 0, 1, 64, 0, PF16_P1X),
+            (GRP_COUNT, true, true, 0, 1, 64, 0, PF16_P1X),
             (COUNT, true, true, 2, 2, 40, 1, PF32_P1X),
+            // Seven experts with 1..64 rows hit every tile height.
             (7, false, true, 0, 1, 228, 3, PF64),
         ] {
             let pmul1x = want_entries.iter().any(|e| e.contains("pmul1x"));
@@ -431,16 +614,27 @@ fn metal_picked_matches_cpu() {
             if device.platform.limits.tensor_ops
                 && want_entries.iter().any(|e| e.starts_with("tm_pickmix_pf"))
             {
-                let classic = device.without(form.suffixed("picked_metal_pf_t"));
+                let bm64 = if device.platform.arch == "applegpu_g17d" {
+                    24
+                } else {
+                    32
+                };
                 let tier = usize::from(rows * repeat > count * 16)
-                    + usize::from(rows * repeat > count * 32);
-                legs.push((classic, vec![PG, PT, TX[tier][usize::from(pmul1x)]]));
+                    + usize::from(rows * repeat > count * bm64);
+                legs.push((
+                    device.without(form.suffixed("picked_metal_pf_t")),
+                    vec![PG, PT, TX[tier][usize::from(pmul1x)]],
+                ));
             }
             for (device, want_entries) in legs {
                 let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
                 let case = format!("s={side} m={mixed} r={rotated} p={post} k={repeat} n={rows}");
                 if device.platform.backend == "metal" {
-                    assert_eq!(entries(&plan), want_entries, "{case}");
+                    assert_eq!(
+                        entries(&plan),
+                        want_for(&device, rows * repeat, &want_entries),
+                        "{case}"
+                    );
                 }
                 matches_cpu(
                     &settings,
@@ -453,6 +647,41 @@ fn metal_picked_matches_cpu() {
             }
         }
     }
+}
+
+/// Adjusts expected entries for `applegpu_g17d` tuned defaults.
+fn want_for<'a>(device: &Device, slots: usize, want: &[&'a str]) -> Vec<&'a str> {
+    if device.platform.arch != "applegpu_g17d" {
+        return want.to_vec();
+    }
+    let mut out = Vec::with_capacity(want.len() + 1);
+    for &e in want {
+        match e {
+            "tm_pick_group" => out.push("tm_pick_group_ilpt"),
+            "tm_pickgrp_pmul1xf16_k3_t" => out.extend([
+                "tm_pick_turn_pg",
+                if slots < 240 {
+                    "tm_pg32txsg_w40_k3_t"
+                } else {
+                    "tm_pg32txsg_s16_k3_t"
+                },
+            ]),
+            "tm_pickgrp_sk_pmul1xf16_k3_t" => out.extend([
+                "tm_pick_turn_pg",
+                if slots < 240 {
+                    "tm_pg32sksg_w40_k3_t"
+                } else {
+                    "tm_pg32sksg_s16_k3_t"
+                },
+            ]),
+            "tm_pickgrp_pmul1xf16_k4_t" => out.push("tm_pg32tx10_k4_t"),
+            "tm_pickgrp_sk_pmul1xf16_k4_t" => out.push("tm_pg32sk10_k4_t"),
+            "tm_picktx32_pmul1xf16_k3_t" => out.push("tm_picktx32_db32_fast_pmul1xf16_k3_t"),
+            "tm_picktx_pmul1xf16_k3_t" => out.push("tm_picktx_db32_fast_pmul1xf16_k3_t"),
+            _ => out.push(e),
+        }
+    }
+    out
 }
 
 /// `[k, n]`, count, rows, repeat and post.
@@ -490,7 +719,11 @@ fn check_case(settings: &Settings, c: Case<'_>, (knobs, ids): Extra<'_>, draws: 
     };
     let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
     let label = format!("{form_name} post={post} knobs={knobs:?} want={want:?}");
-    assert_eq!(entries(&plan), want, "{label}");
+    assert_eq!(
+        entries(&plan),
+        want_for(&device, rows * repeat, want),
+        "{label}"
+    );
     let coded = (form, &bytes[..], [&su, &sv, &signs]);
     matches_cpu(settings, plan, &g, coded, &ins, &label);
 }
@@ -540,13 +773,13 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         case([1408, 512], 8, 1, 8, post, &sk, false);
     }
     for &post in [2].iter().chain(extra) {
-        case([256, 256], 4, 64, 1, post, &[PG, PT, &pf16], false);
+        case([256, 256], 8, 64, 1, post, &[PG, PT, &pf16], false);
     }
     for &post in [5].iter().chain(extra) {
         case([256, 256], 4, 80, 1, post, &[PG, PT, &pf32], false);
         case([256, 256], 4, 200, 1, post, &[PG, PT, &pf64], false);
         if tensor_ops {
-            case([256, 256], 4, 64, 1, post, &[PG, PT, &tx16], true);
+            case([256, 256], 8, 64, 1, post, &[PG, PT, &tx16], true);
             case([256, 256], 4, 80, 1, post, &[PG, PT, &tx32], true);
             case([256, 256], 4, 200, 1, post, &[PG, PT, &tx64], true);
         }
@@ -607,6 +840,53 @@ fn grp_sk_matches_cpu() {
                 let c = (form, ([1408, 512], 8, 8, 4, post), want, false);
                 check_case(&settings, c, (&knobs, Some(ids)), &mut draws);
             }
+        }
+    }
+}
+
+#[test]
+fn pg32_db_matches_cpu() {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    if !Device::guess(&settings).platform.limits.tensor_ops {
+        return;
+    }
+    // Every tile height class plus off-rank rows.
+    let tall: Vec<u32> = [1usize, 2, 3, 4, 5, 16, 17, 32, 37, 18]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(e, rows)| std::iter::repeat_n(e as u32, rows))
+        .collect();
+    let ids: Vec<u32> = (0..135).map(|i| tall[i * 7 % 135]).collect();
+    let mut draws = Noise(0x9f16_3204);
+    let (k_pf, k_bm) = (
+        format!("{RULE}:pf_min_rows=2048"),
+        format!("{RULE}:pg_tx_bm=32"),
+    );
+    for (s10, ws, tx, sk) in [
+        (4u8, 1u8, "tm_pg32tx_db_k3_t", "tm_pg32sk_db_k3_t"),
+        (5, 1, "tm_pg32txsg_s16_k3_t", "tm_pg32sksg_s16_k3_t"),
+        (5, 4, "tm_pg32txsg_w40_k3_t", "tm_pg32sksg_w40_k3_t"),
+    ] {
+        let s10_k = format!("{RULE}:pg_tx_s10={s10}");
+        let ws_k = format!("{RULE}:pg_ws32={ws}");
+        for (splits, post) in [(1, 0), (1, 2), (2, 0), (4, 2)] {
+            let sk_k = format!("{RULE}:grp_splits={splits}");
+            let knobs = [&*k_pf, &k_bm, &s10_k, &ws_k, &sk_k, K_MIN];
+            let want: &[&str] = match (s10, splits > 1) {
+                (5, true) => &[PG, "tm_pick_turn_pg", sk, RED],
+                (5, false) => &[PG, "tm_pick_turn_pg", tx],
+                (_, true) => &[PG, sk, RED],
+                (_, false) => &[PG, tx],
+            };
+            let c = (
+                "trellis_k3_pmul1x_f16",
+                ([1408, 512], 9, 45, 3, post),
+                want,
+                true,
+            );
+            check_case(&settings, c, (&knobs, Some(&ids)), &mut draws);
         }
     }
 }
@@ -677,26 +957,63 @@ fn compact_scales() {
 
 #[test]
 fn picked_a8_dispatch() {
-    let f = named("trellis_k2p5_pmul1x_f16").unwrap();
-    let (g, m5) = (picked_graph_sized([512, 128], 4, true, 0, 1), m5_max());
+    let (f, m5) = (named("trellis_k2p5_pmul1x_f16").unwrap(), m5_max());
+    let g = picked_graph_sized([512, 128], 4, true, 0, 1);
+    let g2 = picked_graph_sized([5120, 128], 2, true, 0, 1);
     let base = Device::guess(&host())
         .on(m5.clone())
         .pinned(Pins::default().pin("codes", f))
         .without(f.suffixed("picked_metal_pf_t"));
     let mut a8 = base.clone();
     a8.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
-    let blk = tuned(&a8, &["picked_trellis_metal:a8_scale=1"]);
     let pe = |gr: &Graph, d: &Device| entries(&lower(gr, 0, &[(Rows, 200)], d).unwrap());
-    let g2 = picked_graph_sized([512, 128], 2, true, 0, 1);
-    for (gr, d, w) in [
-        (&g, &base, ["tm_pick_turn_x", "tm_picktx_pmul1xf16_k2p5_t"]),
-        (&g, &a8, ["tm_picka8_prep_tok", "tm_picktx_a8tok_k2p5"]),
-        (&g2, &a8, ["tm_picka8_prep_tok", "tm_picktx128_a8tok_k2p5"]),
-        (&g, &blk, ["tm_picka8_prep_blk", "tm_picktx32_a8blk_k2p5"]),
+    let tk = |d: &Device, ks: &[&str]| {
+        let v: Vec<_> = ks.iter().map(|s| format!("{RULE}:{s}")).collect();
+        tuned(d, &v)
+    };
+    let (tok, pb, trn) = ("tm_picka8_prep_tok", "tm_picka8_prep_blk", "tm_pick_turn_x");
+    let (e0, s1) = (&[][..], &["a8_scale=1"][..]);
+    let off = &["tx_bm128_per_expert=0"][..];
+    for (gr, d, ks, w) in [
+        (&g, &base, e0, [trn, "tm_picktx_pmul1xf16_k2p5_t"]),
+        (&g, &a8, e0, [tok, "tm_picktx_a8tok_k2p5"]),
+        (&g, &a8, s1, [pb, "tm_picktx32_a8blk_k2p5"]),
+        (&g2, &a8, e0, [tok, "tm_picktx128_a8tok_k2p5"]),
+        (&g2, &a8, off, [tok, "tm_picktx_a8tok_k2p5"]),
+        (&g2, &base, e0, [trn, "tm_picktx_pmul1xf16_k2p5_t"]),
     ] {
-        assert_eq!(pe(gr, d)[1..], w);
+        assert_eq!(pe(gr, &tk(d, ks))[1..], w);
     }
-    let mut no_tx = m5;
-    no_tx.limits.tensor_ops = false;
+    let (mut no_tx, mut g17d) = (m5.clone(), m5);
+    (no_tx.limits.tensor_ops, g17d.arch) = (false, "applegpu_g17d".into());
     assert!(!pe(&g, &a8.on(no_tx)).iter().any(|e| e.contains("a8")));
+    let k3 = named("trellis_k3_pmul1x_f16").unwrap();
+    let mut g17a = Device::guess(&host())
+        .on(g17d)
+        .pinned(Pins::default().pin("codes", k3));
+    g17a.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+    let p0 = picked_graph_sized([2048, 2048], 4, true, 0, 1);
+    let ftok = "tm_picka8_prep_fast";
+    let leg = &["a8_prep_fast=0"][..];
+    for (gr, r, ks, w, sb) in [
+        (&p0, 256, e0, [ftok, "tm_picktx_a8tok_k3"], (8_704, 64)),
+        (&p0, 256, s1, [pb, "tm_picktx32_a8blk_k3"], (18_816, 32)),
+        (&g2, 200, e0, [ftok, "tm_picktx128_a8tok_k3"], (9_216, 128)),
+        (&g2, 200, leg, [tok, "tm_picktx128_a8tok_k3"], (9_216, 128)),
+    ] {
+        let p = lower(gr, 0, &[(Rows, r)], &tk(&g17a, ks)).unwrap();
+        assert_eq!(entries(&p), ["tm_pick_group_ilpt", w[0], w[1]]);
+        let st: Vec<_> = p.steps.iter().filter(|s| s.rule == RULE).collect();
+        let k = &st[2].kernel;
+        assert_eq!(
+            (k.name(), k.needs().group_bytes, k.sizes()[5]),
+            (k3.suffixed("picked_metal_a8_t"), sb.0, sb.1)
+        );
+        assert!(st[1..3].iter().all(|s| {
+            matches!(
+                s.kernel.launches(s)[0].shape,
+                Shape::Indirect { threads: 256, .. }
+            )
+        }));
+    }
 }

@@ -25,7 +25,7 @@ mod tuned;
 pub use length::{DFlashState, DFlashTiming, DraftAction, SkipCooldown, SkipEvent, SkipState};
 pub use taps::{StagedTaps, TapAccum};
 pub use timing::StepTiming;
-pub use tuned::{SkipCfg, batch_cap, is_live_spec};
+pub use tuned::{DEFAULT_AUCTION_FAIR, MAX_DRAFT_CHAIN, SkipCfg, batch_cap, is_live_spec};
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
 tessera_engine_settings::declare_metric!(
@@ -218,7 +218,7 @@ impl SpecStats {
 }
 
 /// Maximum draft tokens tracked per speculative round.
-pub(crate) const MAX_K: usize = 15;
+pub(crate) const MAX_K: usize = 32;
 
 /// Residual MTP sync fraction of one step when skipping.
 const MTP_ZERO_DRAFT_FRAC: f64 = 0.45;
@@ -228,14 +228,18 @@ const BUCKETS: usize = 8;
 
 const EDGES: [f64; BUCKETS - 1] = [0.2, 0.4, 0.6, 0.75, 0.88, 0.95, 0.99];
 
-const DEFAULT_LEVELS: [usize; 7] = [1, 2, 3, 5, 7, 11, 15];
+const DEFAULT_LEVELS: [usize; 9] = [1, 2, 3, 5, 7, 11, 15, 23, 31];
 
 const DEFAULT_SEEDS: [f64; MAX_K + 1] = [
     0.0, 0.75, 0.72, 0.70, 0.70, 0.70, 0.68, 0.68, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65,
+    0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65,
+    0.65,
 ];
 
 const MTP_SEEDS: [f64; MAX_K + 1] = [
     0.0, 0.75, 0.70, 0.60, 0.55, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50,
+    0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50,
+    0.50,
 ];
 
 /// Fixed deterministic step-latency model in milliseconds.
@@ -294,6 +298,25 @@ impl CostModel {
         }
     }
 
+    /// Apple Silicon Metal cost model for sparse-MoE DFlash drafting.
+    pub const fn dual_dflash_metal_sparse() -> Self {
+        Self {
+            base_ms: 20.0,
+            per_row_ms: 2.7,
+            draft_round_ms: 3.2,
+            draft_each_ms: 0.0,
+        }
+    }
+
+    /// Selects DFlash cost model for device and shape.
+    pub const fn dual_dflash_for(metal: bool, sparse_moe: bool) -> Self {
+        if metal && sparse_moe {
+            Self::dual_dflash_metal_sparse()
+        } else {
+            Self::dual_dflash()
+        }
+    }
+
     /// Default GB10 MTP cost inside dual-drafter mode.
     pub const fn dual_mtp() -> Self {
         Self {
@@ -349,6 +372,14 @@ pub struct SpecLen {
     block_draft: bool,
     /// Draft log-prob sharpening divisor in milli (`1000` = `1.0`).
     pub(super) lp_scale_milli: u32,
+    /// Marginal verify cost scale in milli (`1000` = `1.0`).
+    pub(super) marginal_lambda_milli: u32,
+    /// Calibrated root confidence floor in milli (`0` = off).
+    pub(super) root_skip_conf_milli: u32,
+    /// Cross-stream row auction fairness exponent in milli (`500` = `sqrt`).
+    pub(super) auction_fair_milli: u32,
+    /// Optional verify row budget cap (`0` = uncapped).
+    pub(super) auction_max_rows: usize,
     /// Cooldown thresholds for `k = 0` skip-drafting.
     pub(super) skip: SkipCfg,
 }
@@ -356,6 +387,8 @@ pub struct SpecLen {
 impl SpecLen {
     /// Maximum draft tokens tracked per round.
     pub const MAX_K: usize = MAX_K;
+    /// Maximum chained cached-KV draft blocks per round.
+    pub const MAX_DRAFT_CHAIN: usize = MAX_DRAFT_CHAIN;
 
     /// Fixed draft length policy capped at `max_k`.
     pub fn fixed(max_k: usize) -> Self {
@@ -384,6 +417,10 @@ impl SpecLen {
             allow_zero: false,
             block_draft: false,
             lp_scale_milli: 1000,
+            marginal_lambda_milli: 1000,
+            root_skip_conf_milli: 0,
+            auction_fair_milli: DEFAULT_AUCTION_FAIR as u32,
+            auction_max_rows: 0,
             skip: SkipCfg::default(),
         }
     }
@@ -495,6 +532,11 @@ impl SpecLen {
     /// Runtime-measured split verify and draft latency tracker.
     pub fn timing(&self) -> &StepTiming {
         &self.timing
+    }
+
+    /// Whether the verify bucket for `rows` is warmed.
+    pub fn has_verify_bucket(&self, rows: usize) -> bool {
+        self.timing.has_bucket(rows)
     }
 
     /// Monotonic effective verify latency for `rows` target rows.
@@ -841,9 +883,11 @@ impl SpecLen {
     #[doc(hidden)]
     pub fn encode(&self, w: &mut Writer) {
         let levels: Vec<u32> = self.levels.iter().map(|&k| k as u32).collect();
+        let has_ext = self.has_ext();
         let flags = u32::from(self.conf_prior)
             | (u32::from(self.allow_zero) << 1)
-            | (u32::from(self.block_draft) << 2);
+            | (u32::from(self.block_draft) << 2)
+            | (u32::from(has_ext) << 3);
         w.u32(self.length as u32)
             .u32(self.max_k as u32)
             .u32s(&levels)
@@ -865,6 +909,9 @@ impl SpecLen {
             .u32(self.skip.min as u32)
             .u32(self.skip.max as u32)
             .u32(u32::from(self.skip.zero_streak));
+        if has_ext {
+            self.encode_ext(w);
+        }
     }
 
     /// Decodes static policy settings sent by rank 0.
@@ -923,6 +970,9 @@ impl SpecLen {
             max: smax,
             zero_streak,
         };
+        if (flags & 8) != 0 && !s.decode_ext(r) {
+            return None;
+        }
         s.verify_tbl = s.timing.verify_table(s.seed_cost);
         s.verify_curve = s.timing.fit_curve(s.seed_cost);
         Some(s)

@@ -11,7 +11,7 @@ use std::time::Instant;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
-use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
+use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
@@ -155,26 +155,6 @@ pub(crate) fn device_buf<D: Device>(buf: &Buffer) -> &DeviceBuffer<D> {
         .expect("this runner allocates device buffers")
 }
 
-/// Launches `kernel` with a fixed shape.
-fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    ctx: &D,
-    kernel: &<D as Device>::Kernel,
-    shape: Shape,
-    shared: u32,
-    args: &mut KernelArgs,
-) -> Result<(), Error> {
-    match shape {
-        Shape::Line(count) => launch_1d(ctx, kernel, count, args)?,
-        Shape::Grid {
-            across,
-            down,
-            threads,
-        } => launch_grid(ctx, kernel, across, down, threads as u32, shared, args)?,
-        Shape::Runtime(_) => return Err(tessera_lower::Error::Unbound.into()),
-    }
-    Ok(())
-}
-
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub fn new(plan: Plan, settings: &Settings) -> Result<Self, Error> {
         let ctx = cached_context::<D>()?;
@@ -281,7 +261,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         shared: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        fire_shape(self.ctx, kernel, shape, shared, args)
+        build::fire_shape(self.ctx, kernel, shape, shared, args, |id| {
+            device_buf::<D>(self.base.held.buffer(id)).device_ptr()
+        })
     }
 
     /// Passes each argument by position, then enqueues.
@@ -834,6 +816,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
         crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
+    }
+
+    fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.trim_scratch_impl()
     }
 
     fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {

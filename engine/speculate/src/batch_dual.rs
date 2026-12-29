@@ -169,13 +169,7 @@ impl<'a> BatchMtp<'a> {
         let max_ctx = target.context().min(drafter.context());
         let block = dflash.block();
         let draft_ctx = dflash.context();
-        let d_sl = &selector.dflash;
-        let seed = (
-            d_sl.cost.base_ms,
-            d_sl.cost.per_row_ms,
-            d_sl.cost.draft_round_ms,
-        );
-        let mut adaptive = BatchAdaptive::new(d_sl.max_k(), seed, target.moe_shape());
+        let mut adaptive = init_adaptive(&selector.dflash, target.moe_shape());
         adaptive.set_tokens(selector.mode_tokens());
         let peer = DualPeer {
             dflash,

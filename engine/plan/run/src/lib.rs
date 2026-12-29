@@ -17,6 +17,8 @@ pub mod open;
 pub mod rank;
 pub mod run;
 pub mod sample;
+#[cfg(test)]
+mod sample_test;
 pub mod shelf;
 pub mod sizer;
 #[cfg(test)]

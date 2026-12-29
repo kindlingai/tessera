@@ -305,6 +305,7 @@ fn check_legacy_parity() {
         min_len: 4,
         max_k: 64,
         bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut st64 = SuffixState::new(cfg64, &hist);
     let r1_hi = st64.peek_bypass(&hist, &[], &spec, 64).unwrap();
@@ -377,6 +378,7 @@ fn check_high_m_scaling() {
             min_len: 4,
             max_k,
             bypass_min: 6,
+            ..SuffixCfg::default()
         };
         let mut hist = prompt.clone();
         hist.extend_from_slice(&prompt[..10]);
@@ -409,6 +411,7 @@ fn check_high_m_scaling() {
         min_len: 4,
         max_k: 160,
         bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut h_short: Vec<u32> = (10..400).collect();
     h_short.extend_from_slice(&[9999, 10, 11, 12, 13, 14, 15]);

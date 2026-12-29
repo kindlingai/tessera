@@ -236,3 +236,118 @@ fn auction_wide_drift() {
     let k = b.alloc_drafts((0, 0, 0.0), &a4);
     assert!(k[..3].iter().all(|&x| x >= 1) && k[3] == 0);
 }
+
+#[test]
+fn c4_c8_auction_alloc() {
+    use crate::adaptive::{alloc_batch_drafts, init_adaptive};
+    use crate::spec_len::{CostModel, SpecLen};
+
+    let moe = Some((384, 6));
+    let mut sc = StepCost::new((20.0, 7.5, 4.0), moe);
+    (0..8).for_each(|_| sc.observe_draft_jump(8.0));
+    (0..2).for_each(|_| sc.observe_for(24, 58.0, true));
+    assert!(sc.cost_for(24, true) - sc.cost_for(24, false) > 6.5);
+
+    let ask = |rates, c| SlotAsk {
+        rates,
+        avail: 12,
+        cond: Some(c),
+    };
+    let (hi, lo) = ([0.88; 12], [0.42; 12]);
+    let mut b4 = BatchAdaptive::new(12, (20.0, 7.5, 4.0), moe);
+    let mut l4 = b4.clone().with_auction(0, 0, 450);
+    let s4 = b4.new_slot();
+    let a4 = [ask(&s4, &hi), ask(&s4, &hi), ask(&s4, &hi), ask(&s4, &hi)];
+    let (kl, kb) = (
+        l4.alloc_drafts((0, 0, 0.0), &a4),
+        b4.alloc_drafts((0, 0, 0.0), &a4),
+    );
+    assert!(kl.iter().sum::<usize>() > kb.iter().sum::<usize>());
+
+    let base_m = BatchAdaptive::new(12, (14.0, 1.8, 3.0), moe);
+    let mut f_ctl = base_m.clone().with_auction(500, 32, 600);
+    let mut p_ctl = base_m.with_auction(0, 32, 600);
+    let sf = f_ctl.new_slot();
+    let mix = [ask(&sf, &hi), ask(&sf, &hi), ask(&sf, &lo), ask(&sf, &lo)];
+    let kf = f_ctl.alloc_drafts((0, 0, 0.0), &mix);
+    let kp = p_ctl.alloc_drafts((0, 0, 0.0), &mix);
+    assert!(4 + kp.iter().sum::<usize>() <= 32 && kp[0] + kp[1] >= kf[0] + kf[1] && kp[0] > kp[2]);
+
+    let cost = CostModel {
+        base_ms: 18.0,
+        per_row_ms: 2.0,
+        draft_round_ms: 12.0,
+        draft_each_ms: 0.0,
+    };
+    let boot = SpecLen::adaptive(6, cost)
+        .with_block_draft()
+        .with_fine_levels();
+    let mk = |m| boot.tuned(&|c, n| (c == "spec" && n == "draft_mode").then_some(m));
+    let (sp3, sp4) = (mk(3), mk(4));
+    let (mut a3, mut a4) = (init_adaptive(&sp3, moe), init_adaptive(&sp4, moe));
+    let (r, lp) = (a3.new_slot(), [0.55_f32.ln(); 6]);
+    let i3 = [(&r, &sp3, 6, Some(lp.as_slice())); 4];
+    let i4 = [(&r, &sp4, 6, Some(lp.as_slice())); 4];
+    let k3 = alloc_batch_drafts(&mut a3, (0, 0, 0.0), &i3);
+    let k4 = alloc_batch_drafts(&mut a4, (0, 0, 0.0), &i4);
+    assert!(k4.iter().sum::<usize>() > k3.iter().sum::<usize>() && k4.iter().all(|&k| k >= 1));
+}
+
+#[test]
+fn metal_sparse_ekf() {
+    use crate::adaptive::init_adaptive;
+    use crate::spec_len::{CostModel, SpecLen};
+
+    let (moe, cost) = (Some((384, 6)), CostModel::dual_dflash_metal_sparse());
+    let sc = StepCost::new((cost.base_ms, cost.per_row_ms, cost.draft_round_ms), moe);
+    assert!((sc.cost_for(1, false) - cost.base_ms).abs() < 1e-6);
+    assert!((58.0..=76.0).contains(&sc.cost_for(20, false)));
+    assert!((100.0..=125.0).contains(&sc.cost_for(48, true)) && sc.marginal_row_ms(48) < 1.8);
+    let curve = |r: usize| -> f64 {
+        let pts = [
+            (1, 20.0),
+            (6, 35.9),
+            (20, 68.0),
+            (40, 98.0),
+            (56, 112.0),
+            (80, 128.0),
+        ];
+        pts.windows(2)
+            .find_map(|w| {
+                (r <= w[1].0).then(|| {
+                    w[0].1 + (r - w[0].0) as f64 / (w[1].0 - w[0].0) as f64 * (w[1].1 - w[0].1)
+                })
+            })
+            .unwrap_or_else(|| 128.0 + (r - 80) as f64 * 0.65)
+    };
+    let boot = SpecLen::adaptive(11, cost)
+        .with_block_draft()
+        .with_fine_levels();
+    let mut ctl = init_adaptive(&boot, moe);
+    for (n, rs, dm) in [(50, [3, 6, 8], 3.3), (10, [48, 56, 64], 1.1)] {
+        for s in 0..n {
+            ctl.observe_draft_jump(dm);
+            ctl.observe_step_for(rs[s % 3], curve(rs[s % 3]) + dm, true);
+        }
+    }
+    assert!((ctl.step_cost(48) - (curve(48) + 1.1)).abs() < 5.0);
+    let slot = ctl.new_slot();
+    let (prose, c82, c88) = ([0.55; 11], [0.82; 11], [0.88; 11]);
+    let run = |n, avail, p: &[f64]| {
+        let asks: Vec<_> = (0..n)
+            .map(|_| SlotAsk {
+                rates: &slot,
+                avail,
+                cond: Some(p),
+            })
+            .collect();
+        ctl.predict_drafts_with((0, 0, 0.0), &asks, usize::MAX, true)
+    };
+    assert!(run(4, 7, &c88).iter().all(|&k| k >= 6) && run(8, 7, &c82).iter().all(|&k| k >= 6));
+    assert!(run(8, 11, &c88).iter().all(|&k| k >= 10) && run(8, 7, &prose).iter().all(|&k| k <= 2));
+    let (obs0, c48) = (ctl.cost_observations(), ctl.step_cost(48));
+    let tuned = boot.tuned(&|c, n| (c == "spec" && n == "marginal_lambda").then_some(750));
+    ctl.reconfigure_policy(&tuned);
+    assert_eq!(ctl.cost_observations(), obs0);
+    assert!((ctl.step_cost(48) - c48).abs() < 1e-9);
+}

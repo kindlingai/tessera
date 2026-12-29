@@ -181,7 +181,7 @@
   },
   {
     "name": "way_k1p5_pmul1x_f16_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k1p5_pmul1x_f16"]]},
@@ -291,7 +291,7 @@
   },
   {
     "name": "way_k2_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k2"]]},
@@ -361,7 +361,7 @@
   },
   {
     "name": "way_k2_pmul1x_f16_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k2_pmul1x_f16"]]},
@@ -511,7 +511,7 @@
   },
   {
     "name": "way_k2p5_pmcgx_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k2p5_pmcgx"]]},
@@ -621,7 +621,7 @@
   },
   {
     "name": "way_k2p5_pmul1x_f16_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k2p5_pmul1x_f16"]]},
@@ -771,7 +771,7 @@
   },
   {
     "name": "way_k3_mul1_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k3_mul1"]]},
@@ -841,7 +841,7 @@
   },
   {
     "name": "way_k3_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k3"]]},
@@ -991,7 +991,7 @@
   },
   {
     "name": "way_k4_mul1_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_mul1"]]},
@@ -1061,7 +1061,7 @@
   },
   {
     "name": "way_k4_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4"]]},
@@ -1131,7 +1131,7 @@
   },
   {
     "name": "way_k4_pmcgx_pf16_clamp",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1141,7 +1141,7 @@
   },
   {
     "name": "way_k4_pmcgx_pf16_clamp_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp_gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp_gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1151,7 +1151,7 @@
   },
   {
     "name": "way_k4_pmcgx_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1161,7 +1161,7 @@
   },
   {
     "name": "way_k4_pmcgx_pf16_softcap",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "softcap"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "softcap"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1171,7 +1171,7 @@
   },
   {
     "name": "way_k4_pmcgx_pf16_swing",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "swing"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "swing"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1361,7 +1361,7 @@
   },
   {
     "name": "way_k4_pmcgx_tx_clamp",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp"}},
     "sizes": {"Rows": 64},
     "platform": "m5_max",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1371,7 +1371,7 @@
   },
   {
     "name": "way_k4_pmcgx_tx_clamp_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp_gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "clamp_gated"}},
     "sizes": {"Rows": 64},
     "platform": "m5_max",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1381,7 +1381,7 @@
   },
   {
     "name": "way_k4_pmcgx_tx_relu2",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "relu2"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "relu2"}},
     "sizes": {"Rows": 64},
     "platform": "m5_max",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1391,7 +1391,7 @@
   },
   {
     "name": "way_k4_pmcgx_tx_softcap",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "softcap"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "softcap"}},
     "sizes": {"Rows": 64},
     "platform": "m5_max",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1401,7 +1401,7 @@
   },
   {
     "name": "way_k4_pmcgx_tx_swing",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "swing"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "swing"}},
     "sizes": {"Rows": 64},
     "platform": "m5_max",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmcgx"]]},
@@ -1451,7 +1451,7 @@
   },
   {
     "name": "way_k4_pmul1x_f16_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4_pmul1x_f16"]]},
@@ -1601,7 +1601,7 @@
   },
   {
     "name": "way_k4p5_pmul1x_f16_pf16_gated",
-    "graph": {"trellis_pick": {"experts": 4, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
+    "graph": {"trellis_pick": {"experts": 8, "top_k": 1, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "gated"}},
     "sizes": {"Rows": 64},
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k4p5_pmul1x_f16"]]},

@@ -3,9 +3,7 @@ use crate::spec_len::{CostModel, SpecLen, SpecStats};
 
 #[test]
 fn suffix_promotes_direct() {
-    let mut hist = vec![
-        10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 10, 20,
-    ];
+    let mut hist: Vec<u32> = (1..=13).map(|i| i * 10).chain([10, 20]).collect();
     let mut st = SuffixState::new(SuffixCfg::default(), &hist);
     let mut drafts = vec![30, 40];
     assert!(st.extend(&hist, &mut drafts, 15));
@@ -76,28 +74,19 @@ fn suffix_dflash_modes() {
     let mut hist: Vec<u32> = (10..30).collect();
     hist.extend_from_slice(&[10, 11, 12, 13, 14, 15]);
     let mut st = SuffixState::new(SuffixCfg::default(), &hist);
-    let flat_cost = CostModel {
-        base_ms: 40.0,
-        per_row_ms: 0.5,
-        draft_round_ms: 6.0,
-        draft_each_ms: 0.0,
-    };
+    let mut flat_cost = CostModel::dflash();
+    (flat_cost.base_ms, flat_cost.per_row_ms) = (40.0, 0.5);
     let spec_flat = SpecLen::fixed(6).with_cost(flat_cost);
     let bypass = st
         .peek_bypass(&hist, &[], &spec_flat, 15)
-        .expect("cold strong match bypasses GPU draft");
-    assert!(bypass.len() >= 6);
-    assert_eq!(&bypass[..4], &[16, 17, 18, 19]);
+        .expect("cold bypass");
+    assert!(bypass.len() >= 6 && bypass[..4] == [16, 17, 18, 19]);
     st.set_direct(bypass.len());
     assert_eq!(st.observe(bypass.len(), bypass.len()), (0, 0));
     assert!(st.is_hot());
     // Steep MoE verify slope prevents wasteful over-stitching.
-    let steep = CostModel {
-        base_ms: 10.0,
-        per_row_ms: 25.0,
-        draft_round_ms: 6.0,
-        draft_each_ms: 0.0,
-    };
+    let mut steep = CostModel::dflash();
+    (steep.base_ms, steep.per_row_ms) = (10.0, 25.0);
     let spec_steep = SpecLen::fixed(6).with_cost(steep);
     let mut drafts = vec![16, 17, 18, 19, 20, 21];
     assert!(!st.stitch((&hist, &[]), &mut drafts, (&spec_steep, None, 15)));
@@ -165,12 +154,15 @@ fn suffix_split_metrics() {
         .map(counter_val)
     };
     let b = snap();
-    SpecStats::record_source_metrics((0, 0), (0, 0));
-    SpecStats::record_source_metrics((4, 3), (0, 0));
-    SpecStats::record_source_metrics((0, 0), (8, 6));
-    SpecStats::record_source_metrics((3, 3), (5, 2));
-    let a = snap();
-    let d: Vec<u64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+    for (d, s) in [
+        ((0, 0), (0, 0)),
+        ((4, 3), (0, 0)),
+        ((0, 0), (8, 6)),
+        ((3, 3), (5, 2)),
+    ] {
+        SpecStats::record_source_metrics(d, s);
+    }
+    let d: Vec<u64> = snap().iter().zip(b).map(|(x, y)| x - y).collect();
     assert_eq!(d, [2, 7, 6, 2, 1, 13, 8]);
 }
 
@@ -200,36 +192,27 @@ fn suffix_cursor_boilerplate() {
 #[test]
 fn sam_long_recovery() {
     // Repeated 4-grams never evict earlier SAM matches.
-    let mut prompt: Vec<u32> = (500..512).collect();
-    prompt.extend_from_slice(&[1, 2, 3, 4, 777, 778, 779, 780]);
-    for i in 0..20u32 {
-        prompt.extend_from_slice(&[2000 + i, 1, 2, 3, 4, 3000 + i]);
-    }
-    let mut hist = prompt.clone();
-    hist.extend(500..512u32);
-    hist.extend_from_slice(&[1, 2, 3, 4]);
+    let mut prompt: Vec<u32> = (500..512).chain([1, 2, 3, 4, 777, 778, 779, 780]).collect();
+    (0..20u32).for_each(|i| prompt.extend([2000 + i, 1, 2, 3, 4, 3000 + i]));
+    let hist: Vec<u32> = prompt.into_iter().chain(500..512).chain(1..=4).collect();
     let flat = SpecLen::fixed(6).with_cost(CostModel::default());
     let mut st = SuffixState::new(SuffixCfg::default(), &hist);
-    let hit = st
-        .peek_bypass(&hist, &[], &flat, 15)
-        .expect("sam finds match");
+    let hit = st.peek_bypass(&hist, &[], &flat, 15).expect("sam match");
     assert_eq!(&hit[..4], &[777, 778, 779, 780]);
 
     // High-M SAM prefers 48-token over 36-token matches.
-    let shared: Vec<u32> = (100..136).collect();
-    let mut long_p: Vec<u32> = (600..612).collect();
-    long_p.extend_from_slice(&shared);
-    long_p.extend(900..910u32);
-    long_p.extend(700..712u32);
-    long_p.extend_from_slice(&shared);
-    long_p.extend(800..810u32);
-    let mut long_h = long_p.clone();
-    long_h.extend(600..612u32);
-    long_h.extend_from_slice(&shared);
+    let long_p: Vec<u32> = (600..612)
+        .chain(100..136)
+        .chain(900..910)
+        .chain(700..712)
+        .chain(100..136)
+        .chain(800..810)
+        .collect();
+    let mut long_h = long_p;
+    long_h.extend((600..612).chain(100..136));
     let cfg64 = SuffixCfg {
-        min_len: 4,
         max_k: 64,
-        bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut st64 = SuffixState::new(cfg64, &long_h);
     let r = st64.peek_bypass(&long_h, &[], &flat, 64).expect("48>36");
@@ -266,8 +249,7 @@ fn sam_long_min_len() {
     // Cold `suffix_min >= 17` match in default `max_k <= 15` mode.
     let cfg = SuffixCfg {
         min_len: 18,
-        max_k: SuffixCfg::DEFAULT_MAX,
-        bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut h: Vec<u32> = (100..140).collect();
     let mut st = SuffixState::new(cfg, &h);
@@ -298,6 +280,59 @@ fn sam_long_min_len() {
     h2.push(217);
     let rec = st2.peek_bypass(&h2, &[], &flat, 15).expect("6-miss rec");
     assert!(rec.len() >= 2 && rec[..2] == [218, 219]);
+}
+
+#[test]
+fn suffix_metal_hysteresis() {
+    let st = SuffixState::new(SuffixCfg::default(), &[1, 2, 3, 4, 5, 6]);
+    let ms = SpecLen::adaptive(7, CostModel::dual_dflash_for(true, true)).with_block_draft();
+    assert_eq!(st.budget_stitch(&ms, 4, None, 8, 0.85), 0);
+    let mut c = CostModel::dual_dflash_metal_sparse();
+    c.per_row_ms = 4.5;
+    let mut s = SpecLen::adaptive(7, c).with_block_draft();
+    (s.seed, s.seed[0]) = ([0.9; SpecLen::MAX_K + 1], 0.0);
+    for &(r, t) in &[(1, 20.0), (5, 38.0)] {
+        assert!(!s.observe_verify(r, t) && s.observe_verify(r, t));
+    }
+    assert!(!s.observe_draft(4.0) && s.observe_draft(4.0));
+    assert!(s.has_verify_bucket(5) && !s.has_verify_bucket(6));
+    assert_eq!(st.budget_stitch(&s, 4, None, 4, 0.75), 0);
+    assert!(!s.observe_verify(6, 42.5) && s.observe_verify(6, 42.5));
+    assert_eq!(st.budget_stitch(&s, 4, None, 4, 0.75), 1);
+}
+
+#[test]
+fn sam_template_guard() {
+    use tessera_engine_comm::{Reader, Writer};
+    // Guard variable slots and match deterministic self-generated templates.
+    let mut h = vec![999u32];
+    let mut st = SuffixState::new(SuffixCfg::default(), &h);
+    (0..4u32).for_each(|r| h.extend([10, 11, 12, 13, 14, 15, 500 + r, 20, 21, 22, 23, 24, 25]));
+    let sp = SpecLen::fixed(5).with_cost(CostModel::default());
+    h.extend([10, 11]);
+    assert!(!st.stitch((&h, &[]), &mut vec![12, 13, 14, 15], (&sp, None, 32)));
+    h.extend([12, 13, 14, 15, 599]);
+    let mut det = vec![20, 21, 22, 23];
+    assert!(st.stitch((&h, &[]), &mut det, (&sp, None, 32)) && det[4..6] == [24, 25]);
+    // Bounded span stops at agreement and self_gap codec round-trips.
+    let cfg = SuffixCfg {
+        min_len: 4,
+        max_k: 64,
+        bypass_min: 5,
+        self_gap: 0,
+    };
+    let mut hs = vec![999u32];
+    let mut sts = SuffixState::new(cfg, &hs);
+    (0..3u32).for_each(|r| hs.extend([30, 31, 32, 33, 34, 40, 41, 42, 800 + r, 90, 91]));
+    hs.extend([30, 31, 32, 33, 34]);
+    assert_eq!(sts.peek_bypass(&hs, &[], &sp, 32), Some(vec![40, 41, 42]));
+    let (mut w, mut bad, mut bw) = (Writer(Vec::new()), Writer(Vec::new()), Writer(Vec::new()));
+    cfg.encode(&mut w);
+    bad.u64s(&[4, 64, 5, 9]);
+    cfg.encode_batch(&mut bw, [64, 200, 200, 3, 3, 7], 1, 500, false, 32);
+    assert_eq!(SuffixCfg::decode(&mut Reader(&w.0)), Some(cfg));
+    assert!(SuffixCfg::decode(&mut Reader(&bad.0)).is_none());
+    assert_eq!(SuffixCfg::decode_batch(&mut Reader(&bw.0)).unwrap().1, cfg);
 }
 
 #[test]

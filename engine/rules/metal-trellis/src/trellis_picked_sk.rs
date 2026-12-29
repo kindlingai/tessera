@@ -1,8 +1,12 @@
 //! Picked trellis decode and split-K.
 
 use crate::trellis_metal::{
-    DEC_SMEM, GUESS, PickedTune, SK_SMEM, ScaleForm, book_slot, fixed, group_draft, lut_smem,
-    picked_accepts, picked_scale_args,
+    DEC_SMEM, GUESS, GroupMode, PickedTune, SK_SMEM, ScaleForm, book_slot, fixed, group_draft_for,
+    indirect_meta_offset, lut_smem, picked_accepts, picked_scale_args,
+};
+use crate::trellis_tensor::{
+    pg_sg_nblk, pg_sg_threads, pg_tx_entry, pg_tx_smem, pg_ws_name, pick_turn_pg_draft,
+    source as tx_source,
 };
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
@@ -18,13 +22,14 @@ const SK_ENTRIES: [&str; 7] = book_row!("pick_sk");
 /// Grouped split-K decode entries, in `book_slot` order.
 const GRP_SK_ENTRIES: [&str; 7] = book_row!("pickgrp_sk");
 
-/// Direct, split-K, grouped, and grouped split-K fixed-width entries.
+/// Direct, split-K, grouped, grouped-2, and grouped split-K fixed-width entries.
 macro_rules! fixed_row {
     ($book:literal, $bits:literal) => {
         [
             concat!("tm_pick_", $book, "_", $bits, "_t"),
             concat!("tm_pick_sk_", $book, "_", $bits, "_t"),
             concat!("tm_pickgrp_", $book, "_", $bits, "_t"),
+            concat!("tm_pickgrp2_", $book, "_", $bits, "_t"),
             concat!("tm_pickgrp_sk_", $book, "_", $bits, "_t"),
         ]
     };
@@ -32,7 +37,7 @@ macro_rules! fixed_row {
 
 /// Fixed-width entry for direct, split-K, grouped, or grouped split-K decode.
 pub(crate) fn fixed_pick(book: u32, bits: u32, kind: usize) -> Option<&'static str> {
-    const SET: &[(u32, u32, [&str; 4])] = &[
+    const SET: &[(u32, u32, [&str; 5])] = &[
         (1, 4, fixed_row!("mul1", "k2")),
         (1, 6, fixed_row!("mul1", "k3")),
         (1, 8, fixed_row!("mul1", "k4")),
@@ -98,14 +103,51 @@ pub(crate) fn split_k_picked(
         .unwrap_or(want)
 }
 
-/// Chooses the K-split factor for grouped picked expert decode.
-pub(crate) fn split_k_grouped(tune: PickedTune<'_>, n: usize, k: usize) -> usize {
-    let s = tune.grp_splits();
+/// Chooses the K-split factor for grouped decode with grid multiplier.
+pub(crate) fn split_k_width(
+    tune: PickedTune<'_>,
+    rows: usize,
+    count: usize,
+    n: usize,
+    k: usize,
+    width: usize,
+) -> usize {
     let ibs = k / BLOCK;
-    if s <= 1 || ibs <= 1 || k < tune.grp_split_min_k() || n > tune.grp_split_max_n() {
+    if ibs <= 1 || k < tune.grp_split_min_k() || n > tune.grp_split_max_n() {
         return 1;
     }
-    s.min(ibs)
+    if let Some(s) = tune.grp_splits() {
+        return s.clamp(1, ibs);
+    }
+    let goal = tune.grp_split_goal();
+    if goal == 0 {
+        return 1;
+    }
+    let c = count.max(1) as f64;
+    let active = (c * (1.0 - (1.0 - 1.0 / c).powi(rows.min(i32::MAX as usize) as i32)))
+        .ceil()
+        .max(1.0) as usize;
+    let base = (n / BLOCK) * width * active;
+    if base >= goal {
+        return 1;
+    }
+    let cap = tune.grp_split_cap().min(ibs);
+    let want = goal.div_ceil(base.max(1)).clamp(1, cap);
+    (2..=want)
+        .rev()
+        .find(|d| ibs.is_multiple_of(*d))
+        .unwrap_or(want)
+}
+
+/// Chooses the K-split factor for grouped picked expert decode.
+pub(crate) fn split_k_grouped(
+    tune: PickedTune<'_>,
+    rows: usize,
+    count: usize,
+    n: usize,
+    k: usize,
+) -> usize {
+    split_k_width(tune, rows, count, n, k, 1)
 }
 
 /// Picked expert matmuls on Metal. Zero `bits` means mixed.
@@ -170,15 +212,21 @@ fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
 /// Split-K partial product for rotated picked experts on Metal.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed(if self.grouped { "picked_metal_grp_sk_t" } else { "picked_metal_sk_t" }),
+    name = self.site.form.suffixed(if self.tensor {
+        pg_ws_name(self.ws32, self.swiz4, 1)
+    } else if self.grouped {
+        "picked_metal_grp_sk_t"
+    } else {
+        "picked_metal_sk_t"
+    }),
     sizes = [self.site.rows, self.site.n, self.site.k, self.splits],
     work = self.site.rows * self.site.n * self.site.k,
     guess = GUESS,
     accepts = sk_accepts,
     emits = tessera_linear::f32_only,
-    needs = Needs::metal(THREADS, SK_SMEM + usize::from(self.grouped) * 16 + lut_smem(self.book)),
+    needs = sk_needs(self),
     order = Order::PerConfig,
-    source = fixed(sk_entry(self)),
+    source = if self.tensor { tx_source(sk_entry(self)) } else { fixed(sk_entry(self)) },
     launches = sk_launches,
     load = sk_load,
     load_key = tessera_lower::load_key((
@@ -190,22 +238,62 @@ fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
         self.book,
         self.su,
         self.grouped,
+        self.bm,
+        self.tensor,
+        (self.s10, self.ws32, self.swiz4),
         self.site.form.name(),
     )),
 )]
-struct PickedTrellisSkMetal {
-    site: Coded,
-    bits: u32,
-    book: u32,
-    splits: usize,
-    su: ScaleForm,
-    grouped: bool,
+pub(crate) struct PickedTrellisSkMetal {
+    pub(crate) site: Coded,
+    pub(crate) bits: u32,
+    pub(crate) book: u32,
+    pub(crate) splits: usize,
+    pub(crate) su: ScaleForm,
+    pub(crate) grouped: bool,
+    pub(crate) bm: usize,
+    pub(crate) indirect: bool,
+    pub(crate) tensor: bool,
+    pub(crate) s10: u8,
+    pub(crate) turned_at: Option<usize>,
+    pub(crate) xh_off: usize,
+    pub(crate) ind_slot: usize,
+    pub(crate) ws32: u8,
+    pub(crate) swiz4: bool,
+}
+
+fn sk_layout(k: &PickedTrellisSkMetal) -> (usize, usize) {
+    if k.grouped && k.tensor && k.book == 3 && k.bits == 6 && k.s10 == 5 {
+        (pg_sg_nblk(true, k.ws32), pg_sg_threads(k.bm, true, k.ws32))
+    } else {
+        (BLOCK, THREADS)
+    }
+}
+
+fn sk_needs(k: &PickedTrellisSkMetal) -> Needs {
+    if k.tensor {
+        let (_, th) = sk_layout(k);
+        return Needs {
+            tensor_ops: true,
+            ..Needs::metal(th, pg_tx_smem(k.bm, k.s10, k.ws32, true))
+        };
+    }
+    Needs::metal(
+        THREADS,
+        SK_SMEM + if k.grouped { k.bm * 4 } else { 0 } + lut_smem(k.book),
+    )
 }
 
 fn sk_entry(k: &PickedTrellisSkMetal) -> &'static str {
+    if k.grouped && k.tensor && k.book == 3 {
+        return pg_tx_entry(k.bm, k.bits, true, k.s10, k.ws32, k.swiz4);
+    }
+    if k.grouped && k.bm == 8 && k.book == 3 && k.bits == 6 {
+        return "tm_pg8sk_k3_t";
+    }
     let slot = book_slot(k.book);
     let (kind, fallback) = if k.grouped {
-        (3, GRP_SK_ENTRIES[slot])
+        (4, GRP_SK_ENTRIES[slot])
     } else {
         (1, SK_ENTRIES[slot])
     };
@@ -218,6 +306,7 @@ fn sk_accepts(k: &PickedTrellisSkMetal, input: usize, form: &dyn Stored) -> bool
         1 => form.name() == k.site.form.name(),
         2 => form.name() == if k.grouped { "f32" } else { "u32" },
         3 => k.su.matches(form),
+        i if Some(i) == k.turned_at => form.name() == "f32",
         _ => false,
     }
 }
@@ -226,7 +315,7 @@ fn sk_load(k: &PickedTrellisSkMetal, _: usize) -> Option<Load> {
     let s = k.site;
     let out = s.rows * s.n;
     let down = if k.grouped {
-        max_tiles(s.rows, s.count, 4)
+        max_tiles(s.rows, s.count, k.bm)
     } else {
         s.rows
     };
@@ -235,17 +324,29 @@ fn sk_load(k: &PickedTrellisSkMetal, _: usize) -> Option<Load> {
     } else {
         4 * s.rows
     };
+    let scale = if k.turned_at.is_some() {
+        0.5
+    } else if k.tensor {
+        0.75
+    } else {
+        1.0
+    };
+    let mut reads = vec![
+        s.form.bytes(out * s.k) as f64 * scale,
+        (4 * (s.rows / s.repeat) * s.k) as f64 * scale,
+        id_bytes as f64 * scale,
+        k.su.bytes(s.rows * s.k) * scale,
+    ];
+    if k.turned_at.is_some() {
+        reads.push((2 * s.rows * s.k) as f64 * scale);
+    }
+    let (blk, th) = sk_layout(k);
     let mut load = Load {
-        threads: (s.n / BLOCK) * k.splits * down * THREADS,
-        group: THREADS,
+        threads: (s.n / blk) * k.splits * down * th,
+        group: th,
         trips: (s.k / BLOCK).div_ceil(k.splits) as f64,
-        reads: vec![
-            s.form.bytes(out * s.k) as f64,
-            (4 * (s.rows / s.repeat) * s.k) as f64,
-            id_bytes as f64,
-            k.su.bytes(s.rows * s.k),
-        ],
-        written: (4 * k.splits * out) as f64,
+        reads,
+        written: (4 * k.splits * out) as f64 * scale,
         flight: 1024.0,
         ..Load::default()
     };
@@ -255,17 +356,29 @@ fn sk_load(k: &PickedTrellisSkMetal, _: usize) -> Option<Load> {
 
 fn sk_launches(k: &PickedTrellisSkMetal, step: &Step) -> Vec<Launch> {
     let s = k.site;
-    let down = if k.grouped {
-        max_tiles(s.rows, s.count, 4)
+    let (blk, th) = sk_layout(k);
+    let shape = if k.grouped && k.indirect {
+        Shape::indirect(
+            step.reads[2],
+            indirect_meta_offset(s.rows, s.count, k.bm, k.ind_slot),
+            th,
+        )
     } else {
-        s.rows
+        let down = if k.grouped {
+            max_tiles(s.rows, s.count, k.bm)
+        } else {
+            s.rows
+        };
+        Shape::grid(((s.n / blk) * k.splits, down), th)
     };
-    let shape = Shape::grid(((s.n / BLOCK) * k.splits, down), THREADS);
     let mut args = vec![step.read(0), step.read(1), step.read(2), s.su_arg(step, 3)];
     args.push(step.out());
     args.extend([s.rows, s.n, s.k, s.count, s.repeat, s.first].map(Arg::count));
     let su = k.su.code();
     args.extend([Arg::value(&k.bits), Arg::count(k.splits), Arg::value(&su)]);
+    if let Some(at) = k.turned_at {
+        args.push(Arg::at(step.reads[at], k.xh_off));
+    }
     vec![Launch { args, shape }]
 }
 
@@ -291,10 +404,10 @@ fn sk_launches(k: &PickedTrellisSkMetal, step: &Step) -> Vec<Launch> {
         self.sv,
     )),
 )]
-struct MetalPickReduce {
-    site: Coded,
-    splits: usize,
-    sv: ScaleForm,
+pub(crate) struct MetalPickReduce {
+    pub(crate) site: Coded,
+    pub(crate) splits: usize,
+    pub(crate) sv: ScaleForm,
 }
 
 fn red_accepts(r: &MetalPickReduce, input: usize, form: &dyn Stored) -> bool {
@@ -343,24 +456,103 @@ fn red_launches(r: &MetalPickReduce, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Split-K picked decode drafts: partial matmul followed by rotated reduction.
-pub(crate) fn split_way(
+fn split_drafts(
     site: Coded,
     scales: [ScaleForm; 2],
     reads: &[T],
     (bits, book): (u32, u32),
     splits: usize,
+    grouped: Option<(usize, GroupMode, bool, u8, u8, bool)>,
 ) -> Vec<Draft> {
+    let off = GroupMode {
+        indirect: false,
+        order: 0,
+    };
+    let (is_grp, bm, mode, tensor, s10, ws32, swiz4) = grouped.map_or(
+        (false, 1, off, false, 0, 0, false),
+        |(bm, mode, tx, s10, ws32, swiz4)| (true, bm, mode, tx, s10, ws32, swiz4),
+    );
+    let pre_turn = is_grp && tensor && s10 == 5;
+    let blk = if pre_turn && book == 3 && bits == 6 {
+        pg_sg_nblk(true, ws32)
+    } else {
+        BLOCK
+    };
+    let mut drafts = Vec::with_capacity(if pre_turn {
+        4
+    } else if is_grp {
+        3
+    } else {
+        2
+    });
+    if is_grp {
+        let turn_x = if pre_turn { site.k / BLOCK } else { 0 };
+        drafts.push(group_draft_for(
+            site.rows,
+            site.count,
+            site.first,
+            bm,
+            Read::Node(reads[2]),
+            mode.indirect
+                .then_some(((site.n / blk) * splits, false, turn_x)),
+            mode.order,
+        ));
+    }
+    let turned_at = pre_turn.then(|| {
+        let nr = [
+            Read::Node(reads[0]),
+            Read::Node(reads[1]),
+            Read::Node(reads[2]),
+            Read::Node(reads[3]),
+        ];
+        drafts.push(pick_turn_pg_draft(
+            site,
+            scales[0],
+            &nr,
+            bm,
+            mode.indirect,
+            swiz4,
+        ));
+        4usize
+    });
     let sk = PickedTrellisSkMetal {
         site,
         bits,
         book,
         splits,
         su: scales[0],
-        grouped: false,
+        grouped: is_grp,
+        bm,
+        indirect: mode.indirect,
+        tensor,
+        s10,
+        turned_at,
+        xh_off: 0,
+        ind_slot: 0,
+        ws32,
+        swiz4,
     };
-    let sk_reads = [0, 1, 2, 3].map(|i| Read::Node(reads[i]));
-    let mut red_reads = vec![Read::Draft(0), Read::Node(reads[2]), Read::Node(reads[4])];
+    let ids = if is_grp {
+        Read::Draft(0)
+    } else {
+        Read::Node(reads[2])
+    };
+    let mut sk_reads = vec![
+        Read::Node(reads[0]),
+        Read::Node(reads[1]),
+        ids,
+        Read::Node(reads[3]),
+    ];
+    if pre_turn {
+        sk_reads.push(Read::Draft(1));
+    }
+    let sk_idx = drafts.len();
+    drafts.push(Draft::new(sk, sk_reads, splits * site.rows * site.n));
+    let mut red_reads = vec![
+        Read::Draft(sk_idx),
+        Read::Node(reads[2]),
+        Read::Node(reads[4]),
+    ];
     if site.has_extra() {
         red_reads.push(Read::Node(reads[5]));
     }
@@ -369,10 +561,19 @@ pub(crate) fn split_way(
         splits,
         sv: scales[1],
     };
-    vec![
-        Draft::new(sk, sk_reads, splits * site.rows * site.n),
-        Draft::new(red, red_reads, site.rows * site.n),
-    ]
+    drafts.push(Draft::new(red, red_reads, site.rows * site.n));
+    drafts
+}
+
+/// Split-K picked decode drafts: partial matmul followed by rotated reduction.
+pub(crate) fn split_way(
+    site: Coded,
+    scales: [ScaleForm; 2],
+    reads: &[T],
+    form: (u32, u32),
+    splits: usize,
+) -> Vec<Draft> {
+    split_drafts(site, scales, reads, form, splits, None)
 }
 
 /// Grouped split-K decode drafts: group, partial matmul, rotated reduction.
@@ -380,36 +581,37 @@ pub(crate) fn grp_split_way(
     site: Coded,
     scales: [ScaleForm; 2],
     reads: &[T],
-    (bits, book): (u32, u32),
+    form: (u32, u32),
     splits: usize,
+    bm: usize,
+    mode: GroupMode,
 ) -> Vec<Draft> {
-    let group = group_draft(site.rows, site.count, site.first, 4, Read::Node(reads[2]));
-    let sk = PickedTrellisSkMetal {
+    split_drafts(
         site,
-        bits,
-        book,
+        scales,
+        reads,
+        form,
         splits,
-        su: scales[0],
-        grouped: true,
-    };
-    let sk_reads = [
-        Read::Node(reads[0]),
-        Read::Node(reads[1]),
-        Read::Draft(0),
-        Read::Node(reads[3]),
-    ];
-    let mut red_reads = vec![Read::Draft(1), Read::Node(reads[2]), Read::Node(reads[4])];
-    if site.has_extra() {
-        red_reads.push(Read::Node(reads[5]));
-    }
-    let red = MetalPickReduce {
+        Some((bm, mode, false, 0, 0, false)),
+    )
+}
+
+/// Hybrid Metal 4 grouped split-K drafts.
+pub(crate) fn grp_split_tx_way(
+    site: Coded,
+    scales: [ScaleForm; 2],
+    reads: &[T],
+    form: (u32, u32),
+    splits: usize,
+    (bm, s10, ws32, swiz4): (usize, u8, u8, bool),
+    mode: GroupMode,
+) -> Vec<Draft> {
+    split_drafts(
         site,
+        scales,
+        reads,
+        form,
         splits,
-        sv: scales[1],
-    };
-    vec![
-        group,
-        Draft::new(sk, sk_reads, splits * site.rows * site.n),
-        Draft::new(red, red_reads, site.rows * site.n),
-    ]
+        Some((bm, mode, true, s10, ws32, swiz4)),
+    )
 }

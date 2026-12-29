@@ -6,6 +6,7 @@ use tessera_engine::{
     Allowed, Batch, Edit, Engine, Fair, Fault, Guide, Penalties, Request, Sampling, Steps,
 };
 use tessera_engine_settings::Backend;
+use tessera_gpukit::backend::{dispatch, ready};
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Settings;
@@ -253,7 +254,7 @@ mod device {
 
     /// Edge rows, each with settings and one telling unit.
     fn edge_rows() -> Vec<(Vec<f32>, Sampling, f32)> {
-        let rows = (0..14).map(|_| vec![-100.0f32; VOCAB]);
+        let rows = (0..15).map(|_| vec![-100.0f32; VOCAB]);
         let mut rows: Vec<Vec<f32>> = rows.collect();
         // Greedy with ties and NaN.
         rows[0][17] = 5.0;
@@ -303,6 +304,9 @@ mod device {
         // A subnormal temperature and logit.
         rows[13][0] = -f32::from_bits(1);
         rows[13][1] = 0.0;
+        // Subnormal logits one bit apart, under a full `min_p`.
+        rows[14][0] = f32::from_bits(1);
+        rows[14][1] = f32::from_bits(2);
         let settings = [
             (cfg(0.0, 1.0, 0.0, 0), 0.5),
             (cfg(0.7, 0.9, 0.0, 40), 0.42),
@@ -318,6 +322,7 @@ mod device {
             (cfg(1.0, 2.0 / 3.0, 0.0, 3), 0.9),
             (cfg(1.0, 1.0, 0.5, 0), 0.0),
             (cfg(f32::from_bits(1), 1.0, 0.0, 0), 0.25),
+            (cfg(1.0, 1.0, 1.0, 0), 0.0),
         ];
         let rows = rows.into_iter().zip(settings);
         rows.map(|(row, (c, unit))| (row, c, unit)).collect()
@@ -445,7 +450,7 @@ mod device {
 
     /// Every unit draws the host's id, seeded or stratified.
     pub(super) fn matches_host<D: Device + Launch<Kernel = <D as Device>::Kernel>>() {
-        if !matches!(D::BACKEND, Backend::Cuda | Backend::Rocm) {
+        if !matches!(D::BACKEND, Backend::Cuda | Backend::Rocm | Backend::Metal) {
             return;
         }
         let Some(ctx) = opened::<D>() else {
@@ -457,7 +462,17 @@ mod device {
         };
         let spread = |n: usize| (0..n).map(move |j| ((j as f64 + 0.5) / n as f64) as f32);
         let ends = [0.0, 1.0 - 2.0f32.powi(-24)];
-        let edges = edge_rows();
+        let param = |(_, c, u): &(Vec<f32>, Sampling, f32)| {
+            SampleRow::new(c.temperature, c.top_p, c.min_p, *u, c.top_k as u32)
+        };
+        let suits = |e: &_| DeviceSampler::<D>::suits(&param(e));
+        let (edges, cool): (Vec<_>, Vec<_>) = edge_rows().into_iter().partition(suits);
+        // Metal may flush subnormals, so its host draws one row.
+        assert_eq!(cool.len(), usize::from(D::BACKEND == Backend::Metal));
+        for row in &cool {
+            let refused = sampler.draw(ctx, (0, VOCAB, false), &[param(row)]);
+            assert!(refused.is_err(), "Metal drew a subnormal temperature");
+        }
         for (row, c, unit) in &edges {
             let units: Vec<f32> = seeded(*c)
                 .chain(spread(256))
@@ -472,9 +487,6 @@ mod device {
             all.extend_from_slice(row);
         }
         let buf = upload(ctx, &all, 1);
-        let param = |(_, c, u): &(Vec<f32>, Sampling, f32)| {
-            SampleRow::new(c.temperature, c.top_p, c.min_p, *u, c.top_k as u32)
-        };
         let params: Vec<SampleRow> = edges.iter().map(param).collect();
         let got = sampler
             .draw(ctx, (buf.device_ptr(), VOCAB, false), &params)
@@ -561,7 +573,10 @@ impl tessera_gpukit::backend::OnGpu for Parity {
 #[test]
 fn device_draws_match_host() {
     tessera_gpukit::testing::require_gpu();
-    for backend in [Backend::Cuda, Backend::Rocm] {
-        let _ = tessera_gpukit::backend::dispatch(Some(backend), Parity);
+    for backend in [Backend::Cuda, Backend::Rocm, Backend::Metal] {
+        // Dispatch alone would open Metal on CI's Macs.
+        if backend != Backend::Metal || ready(backend) {
+            let _ = dispatch(Some(backend), Parity);
+        }
     }
 }

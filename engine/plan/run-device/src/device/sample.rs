@@ -10,6 +10,7 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_graph::DType;
 use tessera_lower::Slot;
+use tessera_lower::form::BF16_FORM;
 use tessera_run::run::Run;
 use tessera_run::{DeviceSampler, Drawn, Error, SampleRow, VerifyRow};
 
@@ -17,7 +18,7 @@ const SCREEN_AB_KERNEL: &str = "cuda_dh_screen_ab";
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub(super) fn can_sample_draws(&self) -> bool {
-        matches!(D::BACKEND, Backend::Cuda | Backend::Rocm)
+        matches!(D::BACKEND, Backend::Cuda | Backend::Rocm | Backend::Metal)
             && !matches!(self.sampler.plain, Some(None))
     }
 
@@ -85,10 +86,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let bf16 = match slot.form.dtype() {
             DType::F32 => false,
-            DType::Bf16 if D::BACKEND == Backend::Cuda => true,
+            DType::Bf16 if matches!(D::BACKEND, Backend::Cuda | Backend::Metal) => true,
             _ => return Ok(None),
         };
-        if !self.can_sample_rows() || slot.form.narrow() {
+        // The Metal kernel reads plain BF16 rows as they are.
+        let plain = D::BACKEND == Backend::Metal && slot.form == BF16_FORM;
+        if !self.can_sample_rows() || (slot.form.narrow() && !plain) {
             return Ok(None);
         }
         Ok(Some((self.slot_ptr(slot), bf16)))
@@ -126,6 +129,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         dst: u64,
         param_slot: (usize, usize),
     ) -> Result<bool, Error> {
+        // A null `dst` has no stage to fill.
+        if dst == 0 {
+            return Ok(false);
+        }
         let Some((ptr, bf16)) = self.sample_ptr(slot, rows.len() * vocab)? else {
             return Ok(false);
         };

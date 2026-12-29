@@ -7,7 +7,11 @@ macro_rules! book_row {
     };
 }
 
+mod chain;
 mod dense;
+mod dense_aux;
+mod fast_tx;
+mod pg_meta;
 mod site;
 mod trellis_metal;
 mod trellis_picked_sk;

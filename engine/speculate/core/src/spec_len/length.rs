@@ -7,7 +7,7 @@ use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Hooks, TapsBuf, row_bucket};
 use tessera_run::Run;
 
-const POW2_LEVELS: [usize; 4] = [1, 3, 7, 15];
+const POW2_LEVELS: [usize; 5] = [1, 3, 7, 15, 31];
 pub(super) const SKIP_MIN: usize = 4;
 pub(super) const SKIP_MAX: usize = 16;
 const TIMING_SYNC_TAG: u32 = 3;
@@ -86,6 +86,9 @@ impl Length for Adaptive {
         limit: usize,
         drafted: usize,
     ) -> (usize, f64) {
+        if spec.root_uncertain(lp) {
+            return (0, spec.zero_rate(drafted));
+        }
         let mut best = (
             0usize,
             if spec.allow_zero {
@@ -102,13 +105,13 @@ impl Length for Adaptive {
             .take_while(|&k| k <= limit)
             .chain(tail)
         {
-            let r = spec.ratio(k, lp, drafted).1;
+            let r = spec.marginal_rate(k, lp, drafted).1;
             if r > best.1 * (1.0 + 1e-9) {
                 best = (k, r);
             }
         }
         match best.0 {
-            0 if !spec.allow_zero => (limit, spec.ratio(limit, lp, drafted).1),
+            0 if !spec.allow_zero => (limit, spec.marginal_rate(limit, lp, drafted).1),
             _ => best,
         }
     }
@@ -122,7 +125,7 @@ impl Length for Adaptive {
             false => 0.0,
         };
         let known = lp.map(|arr| &arr[..arr.len().min(n)]);
-        spec.ratio(next, known, next).1 > now
+        spec.marginal_rate(next, known, next).1 > now
     }
 
     fn chain(&self, spec: &SpecLen, avail: usize) -> usize {

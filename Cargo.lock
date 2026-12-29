@@ -3015,6 +3015,7 @@ dependencies = [
 name = "tessera-cuda-ds41"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-cuda-attention",
  "tessera-cuda-ds41-index",
  "tessera-cuda-ds41-route",
@@ -3053,6 +3054,7 @@ dependencies = [
 name = "tessera-cuda-ds41-route"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-cuda-attention",
  "tessera-cuda-linear",
  "tessera-device",
@@ -4210,6 +4212,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-metal-ds41"
+version = "0.1.0"
+dependencies = [
+ "tessera-composites",
+ "tessera-graph",
+ "tessera-hca",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-lower",
+ "tessera-rule-cases",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-metal-flash"
 version = "0.1.0"
 dependencies = [
@@ -4292,6 +4312,7 @@ dependencies = [
  "tessera-mem",
  "tessera-metal-trellis-a8",
  "tessera-rule-cases",
+ "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -4871,6 +4892,7 @@ dependencies = [
  "tessera-lower",
  "tessera-metal-attention",
  "tessera-metal-delta",
+ "tessera-metal-ds41",
  "tessera-metal-flash",
  "tessera-metal-kernels",
  "tessera-metal-linear",

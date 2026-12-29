@@ -24,7 +24,7 @@
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k3_pmcgx"]]},
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp_pmcgx_k3_t"}}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp2_pmcgx_k3_t"}}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -34,7 +34,7 @@
     "platform": "apple9",
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k3_pmcgx"]]},
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp_pmcgx_k3_t"}}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp2_pmcgx_k3_t"}}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {

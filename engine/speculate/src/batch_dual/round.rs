@@ -21,6 +21,7 @@ use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{
     agree_slot_drafts, agree_sums_u32s, agree_taps, preserve_taps, sync_adopt,
 };
+use tessera_speculate_core::pool::ChainCfg;
 use tessera_speculate_core::spec_len::LoadDepth;
 
 /// One admitted prompt in chunked prefill.
@@ -97,12 +98,8 @@ pub trait SlotDraft<'a>: Sized {
     fn lone(&mut self) -> Option<&mut Lone> {
         None
     }
-    /// Multi-block cached-KV chaining config `(blocks, conf_pct, refill)`.
-    fn chain(&mut self) -> Option<&mut [usize; 3]> {
-        None
-    }
-    /// Maximum active batch size eligible for draft chaining (`0` = unlimited).
-    fn chain_max_batch(&mut self) -> Option<&mut usize> {
+    /// Multi-block cached-KV chaining config.
+    fn chain(&mut self) -> Option<&mut ChainCfg> {
         None
     }
     /// Confidence percent threshold for wide draft block selection.

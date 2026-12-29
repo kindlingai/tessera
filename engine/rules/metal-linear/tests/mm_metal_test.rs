@@ -191,17 +191,21 @@ fn mm_metal_matches() {
         }
     }
     if has_tx {
+        let g17d = Device::guess(&settings).platform.arch == "applegpu_g17d";
+        let red = if g17d { "bm_reduce_f1" } else { "bm_reduce" };
+        let m24 = if g17d {
+            "mm_tx32_mx8_32"
+        } else {
+            "mm_tx32_mxfp8"
+        };
         for (m, n, k, want) in [
             (12usize, 131usize, 2048usize, "mm_tx16_mxfp8"),
-            (24, 128, 2048, "mm_tx32_mxfp8"),
+            (24, 128, 2048, m24),
         ] {
             let g = vocab(m as u64, k as u64, n as u64, 0);
             let (x_t, w_t) = xw(m, n, k, &mut draws);
             let got = check(&g, m, pins("mxfp8"), &w_t, &x_t);
-            assert_eq!(
-                check_tx(&g, m, "mxfp8", &w_t, &x_t, &got),
-                [want, "bm_reduce"]
-            );
+            assert_eq!(check_tx(&g, m, "mxfp8", &w_t, &x_t, &got), [want, red]);
         }
         for (fname, epi, m, n, k, want_cast, want_tmm) in [
             ("mxfp8", 0u8, 2048, 512, 1024, false, "tmm_f32x_64x128"),
@@ -364,6 +368,64 @@ fn mm_metal_matches() {
         let got = run_floats(plan, &settings, &ws, &xs);
         assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 6e-2);
     }
+    let mut draws = Noise(0x5eed_3001);
+    if Device::guess(&settings).platform.arch == "applegpu_g17d" {
+        let base = Device::guess(&settings)
+            .pinned(pins("mxfp8"))
+            .with_compute(Compute::Bf16);
+        let d_ref = tuned(&base, &["mm_metal:tx_mx8_pipe=1"]);
+        let mut run_mx =
+            |n: usize, k: usize, dev: &Device, rows: &[(usize, bool, &str)], tol: f32| {
+                let g = vocab(96, k as u64, n as u64, 0);
+                let w = [draws.scaled(&[n, k], false, 0.25)];
+                for &(m, cast, want_e) in rows {
+                    let x = [draws.scaled(&[m, k], false, 0.25)];
+                    let p = lower(&g, 0, &[(Rows, m as u64)], dev).unwrap();
+                    let es = entries(&p);
+                    assert_eq!(es.get(usize::from(cast)), Some(&want_e), "m={m} {es:?}");
+                    assert!(!cast || es[0] == "mm_cast_bf16_pad", "m={m}");
+                    let got = run_floats(p, &settings, &w, &x);
+                    let pr = lower(&g, 0, &[(Rows, m as u64)], &d_ref).unwrap();
+                    let want = run_floats(pr, &settings, &w, &x);
+                    let gf = got.floats().unwrap();
+                    assert!(
+                        gf.iter().all(|v| v.is_finite())
+                            && max_abs_diff(gf, want.floats().unwrap()) < tol,
+                        "m={m}"
+                    );
+                }
+            };
+        run_mx(
+            1027,
+            1024,
+            &base,
+            &[
+                (8, false, "mm_tx8_mx8_32_b64s"),
+                (12, false, "mm_tx16_mx8_64_b32s"),
+                (16, false, "mm_tx16_mx8_64_b32s"),
+                (20, true, "mm_tx24_mx8_64_b32"),
+                (32, true, "mm_tx32_mx8_64_b32"),
+                (40, true, "mm_tx40_mx8_64_b32"),
+                (48, true, "mm_tx48_mx8_64_b32"),
+                (64, true, "mm_tx64_mx8_64_b32"),
+                (72, true, "mm_tx80_mx8_32_b64"),
+                (80, true, "mm_tx80_mx8_32_b64"),
+                (96, true, "mm_tx96_mx8_32_b64"),
+            ],
+            5e-2,
+        );
+        let d4 = tuned(&base.favoring("mm_metal"), &["mm_metal:tx_splits=1"]);
+        run_mx(
+            515,
+            2560,
+            &d4,
+            &[
+                (40, true, "mm_tx40_mx8_64_b32_4sg"),
+                (48, true, "mm_tx48_mx8_64_b32_4sg"),
+            ],
+            6e-2,
+        );
+    }
     // A NaN with a full payload stays NaN in bf16.
     let g = vocab(64, 64, 64, 4);
     let dev = Device::guess(&settings).with_compute(tessera_lower::Compute::Bf16);
@@ -524,6 +586,12 @@ fn tmm_shared_cast_tiles() {
             && !rules(&np).contains(&"tiled_metal"),
         "{ne:?}"
     );
+    // Split-K siblings also share the cast.
+    let sk = on_metal(&g17d_plat(&tx_p), "bf16", true);
+    let sp = lower(&shared_g(2048, 5120, 512, 512), 0, &[(Rows, 48)], &sk).unwrap();
+    let (tile, sum) = ("tmm_bf16_64x64_sk", "bm_reduce_f1");
+    assert_eq!(entries(&sp), ["tmm_cast_bf16", tile, tile, sum, sum]);
+    assert_eq!([1, 2].map(|i| sp.steps[i].reads[0]), [sp.steps[0].write; 2]);
     // Tile selection covers 64x128, 64x64, and 32x64.
     let fav_dev = dev.clone().favoring("tensor_mm_metal");
     for (m, n, k, fav, want) in [
@@ -559,8 +627,9 @@ fn tx_g17d_split_schedule() {
     let g17d = g17d_plat(&m5s);
     let ls = |plat: &Platform, m: u64, n: u64, k: u64, specs: &[&str]| {
         let p = lower_v(&tuned(&on_metal(plat, "mxfp8", true), specs), 0, m, n, k);
-        let (a, d, th) = grid(&p.steps[0]);
-        let s = &p.steps[0];
+        let cast = usize::from(p.steps[0].kernel.source().entry() == "mm_cast_bf16_pad");
+        let s = &p.steps[cast];
+        let (a, d, th) = grid(s);
         (
             s.kernel.source().entry().to_string(),
             a,
@@ -568,11 +637,12 @@ fn tx_g17d_split_schedule() {
             th,
             s.kernel.needs().group_bytes,
             p.steps.len(),
+            cast,
         )
     };
     // Pre-g17 keeps legacy tx_split_goal=240 and tx_split_min_k=2048 defaults.
     let pre_dev = Device::guess(&host())
-        .on(pre_g17)
+        .on(pre_g17.clone())
         .with_compute(Compute::Bf16)
         .favoring("mm_metal")
         .pinned(pins("mxfp8").activations(named("bf16").unwrap()));
@@ -592,52 +662,173 @@ fn tx_g17d_split_schedule() {
         assert!(
             p.steps
                 .iter()
-                .all(|s| s.kernel.source().entry() != "bm_reduce")
+                .all(|s| !s.kernel.source().entry().starts_with("bm_reduce"))
         );
     }
     // M5 Max (applegpu_g17s, 40u) scales g17+ split-K by units.
     for (n, k, want_a, want_s) in [(7680u64, 5632u64, 240usize, 3usize), (5632, 1536, 176, 3)] {
-        let (e, a, d, _, smem, steps) = ls(&m5s, 16, n, k, &[]);
+        let (e, a, d, _, smem, steps, _) = ls(&m5s, 16, n, k, &[]);
         assert_eq!(
             (e.as_str(), a, d, smem, steps),
             ("mm_tx16_mxfp8", want_a, want_s, 5632, 2)
         );
     }
     // Raised tx_split_max_floats lifts cap on wide M=64 shapes.
-    let (e64, a64, d64, _, _, s64) = ls(&g17d, 64, 10240, 5632, &[]);
+    let (e64, a64, d64, _, _, s64, _) = ls(&g17d, 64, 10240, 5632, &["mm_metal:tx_mx8_opt=0"]);
     assert_eq!((e64.as_str(), a64, d64, s64), ("mm_tx64_mxfp8", 80, 7, 2));
-    // applegpu_g17d scales split-K for mm_tx16 and single-buffered mm_tx32.
-    for (m, n, k, we, wa, ws) in [
-        (16u64, 1536u64, 5632u64, "mm_tx16_mxfp8", 48usize, 16usize),
-        (16, 2560, 5632, "mm_tx16_mxfp8", 80, 13),
-        (16, 5120, 5632, "mm_tx16_mxfp8", 160, 7),
-        (16, 5632, 5632, "mm_tx16_mxfp8", 176, 6),
-        (16, 7680, 5632, "mm_tx16_mxfp8", 240, 5),
-        (16, 8192, 5632, "mm_tx16_mxfp8", 256, 4),
-        (16, 15360, 5632, "mm_tx16_mxfp8", 480, 3),
-        (16, 16384, 1536, "mm_tx16_mxfp8", 512, 1),
-        (16, 22528, 5632, "mm_tx16_mxfp8", 704, 2),
-        (16, 5632, 1536, "mm_tx16_mxfp8", 176, 6),
-        (16, 5632, 2560, "mm_tx16_mxfp8", 176, 6),
-        (16, 5632, 8192, "mm_tx16_mxfp8", 176, 6),
-        (16, 262144, 5632, "mm_tx16_mxfp8", 8192, 1),
-        (48, 7680, 5632, "mm_tx32_mxfp8", 240, 5),
-        (48, 5632, 2560, "mm_tx32_mxfp8", 176, 6),
-        (48, 7680, 1536, "mm_tx32_mxfp8", 240, 1),
+    // applegpu_g17d uses fused stage-A at M=9..=16 and 384/1024 split-K goals.
+    let b16 = "mm_tx16_mx8_64_b32s";
+    for ([m, n, k], [wa, ws]) in [
+        ([16u64, 1536, 5632], [24usize, 16]),
+        ([16, 2560, 5632], [40, 10]),
+        ([16, 5120, 5632], [80, 5]),
+        ([16, 5632, 5632], [88, 5]),
+        ([16, 7680, 5632], [120, 4]),
+        ([16, 8192, 5632], [128, 3]),
+        ([16, 15360, 5632], [240, 2]),
+        ([16, 16384, 1536], [256, 1]),
+        ([16, 22528, 5632], [352, 2]),
+        ([16, 5632, 1536], [88, 5]),
+        ([16, 5632, 2560], [88, 5]),
+        ([16, 5632, 8192], [88, 5]),
+        ([16, 5120, 32768], [80, 13]),
+        ([16, 262144, 5632], [4096, 1]),
     ] {
-        let (e, a, d, th, smem, steps) = ls(&g17d, m, n, k, &[]);
+        let (e, a, d, th, smem, steps, cast) = ls(&g17d, m, n, k, &[]);
         assert_eq!(
-            (e.as_str(), a, d, th, smem, steps),
-            (we, wa, ws, 128, 5632, usize::from(ws > 1) + 1)
+            (e.as_str(), a, d, th, smem, steps, cast),
+            (b16, wa, ws, 128, 5120, usize::from(ws > 1) + 1, 0),
+            "{m}x{n}x{k}"
         );
+    }
+    // g17d defaults to pipe=2 for 8..=96 rows.
+    let (b8, b24, b40, b48) = (
+        "mm_tx8_mx8_32_b64s",
+        "mm_tx24_mx8_64_b32",
+        "mm_tx40_mx8_64_b32",
+        "mm_tx48_mx8_64_b32",
+    );
+    let (b40_4, b48_4) = ("mm_tx40_mx8_64_b32_4sg", "mm_tx48_mx8_64_b32_4sg");
+    let (b64, b80, b96) = (
+        "mm_tx64_mx8_64_b32",
+        "mm_tx80_mx8_32_b64",
+        "mm_tx96_mx8_32_b64",
+    );
+    let mx8: &[([u64; 3], i8, &str, [usize; 5])] = &[
+        ([8, 4096, 5120], -1, b8, [128, 4, 128, 11520, 0]),
+        ([24, 7680, 5632], -1, b24, [120, 4, 128, 10240, 1]),
+        ([40, 5120, 8192], -1, b40, [80, 5, 128, 8192, 1]),
+        ([40, 32768, 1280], -1, b40, [512, 1, 128, 8192, 1]),
+        ([40, 25600, 6144], -1, b40_4, [400, 1, 128, 10240, 1]),
+        ([48, 7680, 5632], -1, b48, [120, 4, 128, 8192, 1]),
+        ([48, 32768, 1280], -1, b48, [512, 1, 128, 8192, 1]),
+        ([48, 25600, 6144], -1, b48_4, [400, 1, 128, 10240, 1]),
+        ([48, 1280, 5120], -1, b48, [20, 16, 128, 8192, 1]),
+        ([56, 4096, 5120], -1, b64, [64, 5, 128, 10240, 1]),
+        ([64, 4096, 5120], -1, b64, [64, 5, 128, 10240, 1]),
+        ([72, 4096, 5120], -1, b80, [128, 3, 128, 8192, 1]),
+        ([72, 8192, 5120], -1, b80, [256, 2, 128, 8192, 1]),
+        ([80, 4096, 5120], -1, b80, [128, 3, 128, 8192, 1]),
+        ([96, 4096, 5120], -1, b96, [128, 3, 128, 8192, 1]),
+        ([96, 5120, 8192], -1, b96, [160, 3, 128, 8192, 1]),
+        ([96, 1280, 5120], -1, b96, [40, 10, 128, 8192, 1]),
+        (
+            [48, 5120, 8192],
+            2,
+            "mm_tx64_mxfp8",
+            [40, 13, 256, 10752, 0],
+        ),
+        ([48, 7680, 5632], 0, "mm_tx64_mxfp8", [60, 9, 256, 10752, 0]),
+        (
+            [64, 1280, 5120],
+            2,
+            "mm_tx64_mx8_32",
+            [40, 10, 128, 9216, 0],
+        ),
+    ];
+    for &([m, n, k], opt, we, [wa, ws, wth, wsm, wc]) in mx8 {
+        let s = (opt >= 0).then(|| format!("mm_metal:tx_mx8_opt={opt}"));
+        let specs: Vec<&str> = s.as_deref().into_iter().collect();
+        let (e, a, d, th, smem, steps, cast) = ls(&g17d, m, n, k, &specs);
+        assert_eq!(
+            (e.as_str(), a, d, th, smem, steps, cast),
+            (we, wa, ws, wth, wsm, usize::from(ws > 1) + 1 + wc, wc),
+            "{m}x{n}x{k} opt={opt}"
+        );
+    }
+    // Verify M<=7, pipe=1 fallback, M=256, g17s, and pre-g17 selection.
+    let g17d_mx = on_metal(&g17d, "mxfp8", true);
+    let g17d_p1 = tuned(&g17d_mx, &["mm_metal:tx_mx8_pipe=1"]);
+    let m5_mx = on_metal(&m5s, "mxfp8", true);
+    let pre_mx = on_metal(&pre_g17, "mxfp8", true);
+    for (dev, m, n, want) in [
+        (&g17d_mx, 7u64, 4096u64, "bm_mxfp8_m7"),
+        (&g17d_p1, 8, 8192, "bm_mxfp8_m8"),
+        (&g17d_mx, 256, 4096, "tmm_cast_bf16"),
+        (&m5_mx, 8, 4096, "bm_mxfp8_m8"),
+        (&pre_mx, 8, 4096, "bm_mxfp8_m8_c4"),
+    ] {
+        assert_eq!(entries(&lower_v(dev, 0, m, n, 5120))[0], want);
+    }
+    // Fused posts and lower tx_mx8_pipe values keep the prior kernels.
+    let (p0, p1) = ("mm_metal:tx_mx8_pipe=0", "mm_metal:tx_mx8_pipe=1");
+    for (epi, n, k, specs, want) in [
+        (0u8, 7680u64, 5632u64, &[p0][..], "mm_tx48_mx8_128_rp"),
+        (0, 1280, 5120, &[p0], "mm_tx48_mx8_32"),
+        (0, 7680, 5632, &[p1], "mm_tx48_mx8_128_pf"),
+        (0, 1280, 5120, &[p1], "mm_tx48_mx8_32_pf"),
+        (7, 32768, 1280, &[], "mm_tx48_mx8_128_rp"),
+    ] {
+        let dev = tuned(&on_metal(&g17d, "mxfp8", true), specs);
+        assert_eq!(entries(&lower_v(&dev, epi, 48, n, k))[0], want);
     }
     // Explicit knob overrides still take precedence on applegpu_g17d.
     for (n, k, spec, want) in [
-        (7680u64, 5632u64, "mm_metal:tx_split_goal=960", (240, 4)),
-        (5632, 1536, "mm_metal:tx_split_min_k=2048", (176, 1)),
+        (7680u64, 5632u64, "mm_metal:tx_split_goal=960", (120, 8)),
+        (5632, 1536, "mm_metal:tx_split_min_k=2048", (88, 1)),
     ] {
-        let (_, a, d, _, _, _) = ls(&g17d, 16, n, k, &[spec]);
+        let (_, a, d, _, _, _, _) = ls(&g17d, 16, n, k, &[spec]);
         assert_eq!((a, d), want, "{spec}");
+    }
+    // Few-row BF16 weights split K, unless tuned off.
+    let steps = |form: &str, [m, n, k]: [u64; 3], specs: &[&str]| -> Vec<_> {
+        let p = lower_v(&tuned(&on_metal(&g17d, form, true), specs), 0, m, n, k);
+        let grids = p.steps.iter().map(grid);
+        entries(&p).into_iter().zip(grids).collect()
+    };
+    let off = "tensor_mm_metal:sk_goal=0";
+    let few = [48, 384, 5120];
+    assert_eq!(
+        steps("bf16", few, &[off]),
+        [
+            ("tmm_cast_bf16", (60, 1, 128)),
+            ("tmm_bf16_32x64", (12, 1, 64)),
+        ]
+    );
+    assert_eq!(
+        steps("bf16", few, &[off, "tensor_mm_metal:min_rows=64"]),
+        [("tiled_metal_bf16", (12, 1, 128))]
+    );
+    assert_eq!(
+        steps("bf16", few, &[]),
+        [
+            ("tmm_cast_bf16", (60, 1, 128)),
+            ("tmm_bf16_64x64_sk", (6, 16, 128)),
+            ("bm_reduce_f1", (144, 1, 128)),
+        ]
+    );
+    // Shapes outside the window keep their plan.
+    for (form, shape) in [
+        ("bf16", [32, 384, 5120]),
+        ("bf16", [129, 384, 5120]),
+        ("bf16", [48, 128, 512]),
+        ("mxfp8", [48, 1280, 5120]),
+    ] {
+        assert_eq!(
+            steps(form, shape, &[]),
+            steps(form, shape, &[off]),
+            "{shape:?}"
+        );
     }
     // q8_0 keeps split-K and fuses quantized prefill posts.
     let q8 = on_metal(&g17d, "q8_0", true);
@@ -645,7 +836,7 @@ fn tx_g17d_split_schedule() {
         (16, 1024, 1024, "mm_tx16_q8_0", 32, 1, 1),
         (16, 5632, 1536, "mm_tx16_q8_0", 176, 1, 1),
         (16, 2048, 2048, "mm_tx16_q8_0", 64, 4, 2),
-        (48, 7680, 5632, "mm_tx32_q8_0", 240, 1, 1),
+        (48, 7680, 5632, "mm_tx64_q8_0", 60, 2, 2),
         (64, 4096, 2048, "mm_tx64_q8_0", 32, 4, 2),
     ] {
         let p = lower_v(&q8, 0, m, n, k);
@@ -777,7 +968,6 @@ fn tmm_i8_select() {
         assert!(!narrow.contains(&"tmm_quant_x_i8"), "{narrow:?}");
     }
 }
-
 #[test]
 fn mm_tx_bf16_parity() {
     let Some(settings) = gpu_runs(Backend::Metal) else {
@@ -835,7 +1025,10 @@ fn mm_tx_bf16_parity() {
             .pinned(p);
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
         let got_e = entries(&plan);
-        assert!(got_e.contains(&entry) && ((io & 4) == 0 || got_e.contains(&"bm_reduce")));
+        assert!(
+            got_e.contains(&entry)
+                && ((io & 4) == 0 || got_e.iter().any(|e| e.starts_with("bm_reduce")))
+        );
         let want_steps = usize::from(x_bf) + 1 + usize::from((io & 4) != 0);
         assert_eq!(plan.steps.len(), want_steps, "{fname}: {:?}", rules(&plan));
         let got = run_floats(plan, &settings, &[w], &[x]);
@@ -844,6 +1037,140 @@ fn mm_tx_bf16_parity() {
         assert!(
             gf.iter().all(|v| v.is_finite()) && diff < tol,
             "{fname} {m}x{n}x{k}: {diff}"
+        );
+    }
+}
+
+#[test]
+fn int4_g17d_select() {
+    let mut m5 = m5_max();
+    m5.limits.msl_bfloat = true;
+    let g17d = g17d_plat(&m5);
+    let dev = on_metal(&g17d, "int4_g32", true);
+    // Head M=5..8 with K=5120 stays on block_metal.
+    for (m, want) in [
+        (5u64, "bm_int4_g32_mx_m5_c4"),
+        (8u64, "bm_int4_g32_mx_m8_c4"),
+    ] {
+        let p = lower_v(&dev, 0, m, 129_280, 5120);
+        assert_eq!(entries(&p), [want], "{m}x129280x5120");
+        assert_eq!(grid(&p.steps[0]), (8080, 1, 128), "{m}x129280x5120");
+    }
+    for (m, n, k, want) in [
+        (
+            15u64,
+            129_280u64,
+            5120u64,
+            &["mm_int4_cast_bf16", "mm_int4_nax16"][..],
+        ),
+        (20, 129_280, 5120, &["mm_int4_cast_bf16", "mm_int4_nax32"]),
+        (35, 129_280, 5120, &["mm_int4_cast_bf16", "mm_int4_nax48"]),
+        (40, 129_280, 5120, &["mm_int4_cast_bf16", "mm_int4_nax48"]),
+        (4, 129_280, 256, &["mm_int4_nax8"]),
+        (8, 129_280, 256, &["mm_int4_nax8"]),
+    ] {
+        let p = lower_v(&dev, 0, m, n, k);
+        assert_eq!(entries(&p), want, "{m}x{n}x{k}");
+        let mm = p.steps.last().unwrap();
+        assert!(mm.kernel.needs().group_bytes <= 16_384, "{m}x{n}x{k}");
+        assert_eq!(grid(mm), (2020, 1, 128), "{m}x{n}x{k}");
+    }
+    // Knob int4_nax=0 falls back to baseline mm_tx64 (g17d tx_wide_min_rows=33).
+    let off = tuned(&dev, &["mm_metal:int4_nax=0"]);
+    assert_eq!(
+        entries(&lower_v(&off, 0, 40, 129_280, 5120)),
+        ["mm_tx64_int4_g32"]
+    );
+    // Exact compute avoids 64K-TG split-K explosion on wide vocab.
+    let ex = on_metal(&g17d, "int4_g32", false);
+    let p5 = lower_v(&ex, 0, 5, 129_280, 5120);
+    assert_eq!(entries(&p5), ["bm_int4_g32_mx_m5_c4"]);
+    assert_eq!(grid(&p5.steps[0]), (8080, 1, 128));
+    let p8 = lower_v(&ex, 0, 8, 129_280, 256);
+    assert_eq!(entries(&p8), ["bm_int4_g32_mx_m8_c4"]);
+    assert_eq!(grid(&p8.steps[0]), (8080, 1, 128));
+    // Tiny shapes stay on single-launch mm_tx.
+    for (m, n, k, want) in [
+        (11u64, 19u64, 32u64, "mm_tx16_int4_g32"),
+        (16, 128, 64, "mm_tx16_int4_g32"),
+        (32, 64, 64, "mm_tx32_int4_g32"),
+        (37, 131, 96, "mm_tx32_int4_g32"),
+        (131, 1409, 96, "mm_tx64_int4_g32"),
+    ] {
+        assert_eq!(entries(&lower_v(&dev, 0, m, n, k)), [want], "{m}x{n}x{k}");
+    }
+    // Parity-sized shapes select mm_int4_nax* when favoring mm_metal.
+    let fav = dev.clone().favoring("mm_metal");
+    for (m, n, k, epi, want, splits) in [
+        (4u64, 577u64, 256u64, 0u8, "mm_int4_nax8", 1usize),
+        (8, 512, 256, 0, "mm_int4_nax8", 1),
+        (15, 577, 1024, 0, "mm_int4_nax16", 1),
+        (20, 577, 1024, 6, "mm_int4_nax32", 1),
+        (40, 577, 1024, 7, "mm_int4_nax48", 1),
+        (64, 577, 1024, 0, "mm_int4_nax64", 4),
+    ] {
+        let d = if splits > 1 {
+            tuned(&fav, &[format!("mm_metal:tx_splits={splits}")])
+        } else {
+            fav.clone()
+        };
+        let p = lower(&vocab(m, k, n, epi), 0, &[(Rows, m)], &d).unwrap();
+        assert!(
+            entries(&p).contains(&want),
+            "{m}x{n}x{k}: {:?}",
+            entries(&p)
+        );
+    }
+}
+
+#[test]
+fn int4_nax_parity() {
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    let base = Device::guess(&settings);
+    if !base.platform.limits.tensor_ops
+        || !base.platform.limits.msl_bfloat
+        || !base.platform.arch.starts_with("applegpu_g17")
+    {
+        return;
+    }
+    let mut draws = Noise(509);
+    let dev = base
+        .favoring("mm_metal")
+        .pinned(pins("int4_g32"))
+        .with_compute(Compute::Bf16);
+    for &(m, n, k, epi, want_e, splits) in &[
+        (4usize, 577usize, 256usize, 0u8, "mm_int4_nax8", 1usize),
+        (8, 512, 256, 0, "mm_int4_nax8", 1),
+        (15, 577, 1024, 0, "mm_int4_nax16", 1),
+        (20, 577, 1024, 6, "mm_int4_nax32", 1),
+        (40, 577, 1024, 7, "mm_int4_nax48", 1),
+        (64, 577, 1024, 0, "mm_int4_nax64", 4),
+    ] {
+        let g = vocab(m as u64, k as u64, n as u64, epi);
+        let x = Tensor::f32(
+            vec![m, k],
+            (0..m * k).map(|_| draws.draw() * 0.25).collect(),
+        );
+        let w = Tensor::f32(
+            vec![n, k],
+            (0..n * k).map(|_| draws.draw() * 0.25).collect(),
+        );
+        let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
+        let d = if splits > 1 {
+            tuned(&dev, &[format!("mm_metal:tx_splits={splits}")])
+        } else {
+            dev.clone()
+        };
+        let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
+        assert!(entries(&plan).contains(&want_e), "{:?}", entries(&plan));
+        let got = run_floats(plan, &settings, &[w], &[x]);
+        let gf = got.floats().unwrap();
+        let diff = max_abs_diff(gf, want[0].floats().unwrap());
+        assert!(
+            gf.iter().all(|v| v.is_finite()) && diff < 0.6,
+            "{want_e}: diff={diff}"
         );
     }
 }

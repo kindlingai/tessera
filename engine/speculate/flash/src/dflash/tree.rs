@@ -5,10 +5,10 @@ use crate::spec_len::{BatchSkip, SpecStats};
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Pick, TapsBuf, VerifyOut};
 use tessera_speculate::round::{KeepRule, Round, RoundEnd, commit_of, observe_verified};
-use tessera_speculate_core::follow::span;
+use tessera_speculate_core::follow::{span, sync_adopt};
 use tessera_speculate_draft::ChunkTaps;
 use tessera_speculate_tree::{
-    TreeConfig, align_tree_budget, build_lattice_tree, verify_greedy, verify_sampled,
+    TreeConfig, align_tree_budget, build_lattice_tree_at, verify_greedy, verify_sampled,
 };
 
 /// Tree DFlash steps on the shared round.
@@ -96,37 +96,47 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
     ) -> Result<f64, Error> {
         let t0 = Instant::now();
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
-        let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
-        let all_dev = if job.use_pending {
-            self.active[job.active_idx].d.skip.staged.is_device()
+        let outs = if job.d_old == job.d_new {
+            let wants = drafter.cached_wants_for(job.gumbel.is_some(), job.gumbel.is_none());
+            let res = drafter.run_cached_batch_coupled(
+                &[(job.slot, job.anchor, job.d_new)],
+                &[job.gumbel],
+                wants,
+            );
+            sync_adopt(self.core.target, res)?
         } else {
-            raw_dev
-        };
-        if !all_dev && job.use_pending {
-            let it = &mut self.active[job.active_idx];
-            if it.d.skip.staged.is_device() {
-                it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
-                drafter.note_stage(it.d.skip.take_stats());
+            let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
+            let all_dev = if job.use_pending {
+                self.active[job.active_idx].d.skip.staged.is_device()
+            } else {
+                raw_dev
+            };
+            if !all_dev && job.use_pending {
+                let it = &mut self.active[job.active_idx];
+                if it.d.skip.staged.is_device() {
+                    it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+                    drafter.note_stage(it.d.skip.take_stats());
+                }
             }
-        }
-        let need_host = !all_dev && !job.use_pending;
-        let host =
-            BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())?;
-        let mut taps = DFlashTaps {
-            host,
-            active: &mut self.active,
-            raw: raw_taps,
-            tap_w,
-            target: self.core.target,
-        };
-        let wants = drafter.draft_wants_beam(job.gumbel.is_none());
-        let outs = loop {
-            let tj = taps.tap_job(job);
-            match drafter.run_taps_batch(&[tj], wants) {
-                Ok(o) => break o,
-                Err(e) => {
-                    if !taps.retry(drafter, std::slice::from_ref(job))? {
-                        return Err(e);
+            let need_host = !all_dev && !job.use_pending;
+            let host =
+                BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())?;
+            let mut taps = DFlashTaps {
+                host,
+                active: &mut self.active,
+                raw: raw_taps,
+                tap_w,
+                target: self.core.target,
+            };
+            let wants = drafter.draft_wants_beam(job.gumbel.is_none());
+            loop {
+                let tj = taps.tap_job(job);
+                match drafter.run_taps_batch(&[tj], wants) {
+                    Ok(o) => break o,
+                    Err(e) => {
+                        if !taps.retry(drafter, std::slice::from_ref(job))? {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -157,9 +167,19 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
                     max_depth: depth_n,
                     ..tcfg
                 };
-                let tree =
-                    build_lattice_tree(job.anchor, k, &cands, &scores, depth_n, job.gumbel, &cfg)
-                        .map_err(|_| Error::Rows)?;
+                let spec = &self.active[job.active_idx].spec;
+                let draft_ms = spec.draft_ms(depth_n);
+                let cost = |m| spec.verify_ms(m) + draft_ms;
+                let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
+                let tree = build_lattice_tree_at(
+                    job.anchor,
+                    (k, depth_n),
+                    (&cands, &scores),
+                    job.gumbel,
+                    &cfg,
+                    cost_fn,
+                )
+                .map_err(|_| Error::Rows)?;
                 if tree.len() > 1 {
                     let it = &mut self.active[job.active_idx];
                     it.d.pending_tree = Some(tree);

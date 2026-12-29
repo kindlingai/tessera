@@ -75,14 +75,7 @@ impl Drafter {
         let wants = self.cached_wants_for(false, true);
         let cap = max_picks.min(self.core.slots).max(1);
         let ctx = context_bucket(self.block * 4, self.core.context);
-        let mut picks_list = Vec::new();
-        let mut p = 1usize;
-        while p < cap {
-            picks_list.push(p);
-            p = p.saturating_mul(2);
-        }
-        picks_list.push(cap);
-        for picks in picks_list {
+        for picks in 1..=cap {
             let s = cached_sizes(self.core.slots, ctx, picks);
             let c = &mut self.core;
             let (plan, _) = c.plans.wanting(&c.graph, 1, wants, &s, &VARY, &c.device)?;

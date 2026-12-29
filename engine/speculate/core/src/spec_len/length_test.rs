@@ -26,13 +26,9 @@ fn skip_state_steps() {
 fn stale_regime() {
     let mut spec = SpecLen::adaptive(7, CostModel::dflash());
     for _ in 0..4 {
-        for r in 1..=8 {
-            spec.observe_verify(r, 2.0 * (90.0 + 10.0 * r as f64));
-        }
+        (1..=8).for_each(|r| _ = spec.observe_verify(r, 2.0 * (90.0 + 10.0 * r as f64)));
     }
-    for _ in 0..60 {
-        spec.observe_verify(8, 170.0);
-    }
+    (0..60).for_each(|_| _ = spec.observe_verify(8, 170.0));
     let (v4, v8) = (spec.verify_ms(4), spec.verify_ms(8));
     assert!(v4 < v8, "v4={v4} v8={v8}");
 }
@@ -55,9 +51,8 @@ fn high_m_suffix_timing() {
     assert_eq!(dec.verify_ms(128), spec.verify_ms(128));
     let mut hist: Vec<u32> = (10..260).collect();
     let cfg = SuffixCfg {
-        min_len: 4,
         max_k: 128,
-        bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut st = SuffixState::new(cfg, &hist);
     hist.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17]);
@@ -107,35 +102,66 @@ fn prose_skip_recovery() {
         .with_allow_zero();
     for r in 1..=8 {
         let ms = 15.0 + 3.2 * (r - 1) as f64;
-        spec.observe_verify(r, ms);
-        spec.observe_verify(r, ms);
+        assert!(!spec.observe_verify(r, ms) && spec.observe_verify(r, ms));
     }
-    spec.observe_draft(2.9);
-    spec.observe_draft(2.9);
-
+    assert!(!spec.observe_draft(2.9) && spec.observe_draft(2.9));
     // High-entropy prose (~28% accept) converges unbiased and skips K=0.
-    for i in 0..24 {
-        let acc = usize::from(i % 4 == 0);
-        spec.observe(4, acc, None);
-    }
-    assert!(spec.rate(1) < 0.35, "r1={}", spec.rate(1));
-    assert!(spec.rate(4) < 0.35, "censored r4={}", spec.rate(4));
-    assert_eq!(spec.choose(None, 7, 0), 0);
+    (0..24).for_each(|i| spec.observe(4, usize::from(i % 4 == 0), None));
+    assert!(spec.rate(1) < 0.35 && spec.rate(4) < 0.35 && spec.choose(None, 7, 0) == 0);
     let mut cd = SkipCooldown::default();
-    assert_eq!(cd.decide(&spec, 7), DraftAction::Skip);
-    for _ in 0..3 {
-        assert_eq!(cd.decide(&spec, 7), DraftAction::Skip);
-    }
+    assert!((0..4).all(|_| cd.decide(&spec, 7) == DraftAction::Skip));
     assert_eq!(cd.decide(&spec, 7), DraftAction::Probe);
-
     // Multi-token positive-EV probe wakes drafting immediately.
     spec.observe(5, 5, None);
     cd.on_step_result(&spec, 7, DraftAction::Probe, 5, 5);
     assert_eq!(cd.decide(&spec, 7), DraftAction::Run);
-
     // Code regime converges above 0.90 without downward prior drag.
-    for _ in 0..20 {
-        spec.observe(7, 7, None);
-    }
+    (0..20).for_each(|_| spec.observe(7, 7, None));
     assert!(spec.rate(1) > 0.90 && spec.choose(None, 7, 0) == 7);
+}
+
+fn mk_ms(k: usize, pts: &[(usize, f64)]) -> SpecLen {
+    let mut s = SpecLen::adaptive(k, CostModel::dual_dflash_for(true, true)).with_block_draft();
+    pts.iter()
+        .for_each(|&(r, m)| assert!(!s.observe_verify(r, m) && s.observe_verify(r, m)));
+    s
+}
+
+#[test]
+fn upper_tail_linear() {
+    let s = mk_ms(15, &[(1, 20.0), (2, 29.0), (3, 36.5), (4, 43.0), (5, 49.0)]);
+    let [v5, v6, v8, v16] = [5, 6, 8, 16].map(|r| s.verify_ms(r));
+    assert!(s.has_verify_bucket(5) && !s.has_verify_bucket(6) && (v5 - 49.0).abs() < 1e-6);
+    assert!(v6 >= 55.0 - 1e-6 && v8 >= 67.0 - 1e-6 && v16 >= 115.0 - 1e-6);
+    assert!(((v8 - v5) / 3.0 - (v16 - v5) / 11.0).abs() < 1e-6);
+}
+
+#[test]
+fn two_point_secant() {
+    let s = mk_ms(15, &[(1, 20.0), (5, 50.0)]);
+    for (r, w) in [(2, 27.5), (3, 35.0), (4, 42.5), (8, 72.5), (12, 102.5)] {
+        assert!((s.verify_ms(r) - w).abs() < 1e-6, "r={r}");
+    }
+}
+
+#[test]
+fn reseed_evicts_stale() {
+    let mut rs = mk_ms(7, &[(1, 180.0), (4, 230.0), (8, 300.0)]);
+    (0..36).for_each(|_| _ = rs.observe_verify(1, 180.0));
+    (0..2).for_each(|_| assert!(!rs.observe_verify(1, 20.0)));
+    assert!(rs.observe_verify(1, 20.0) && rs.has_verify_bucket(1));
+    assert!(!rs.has_verify_bucket(4) && !rs.has_verify_bucket(8));
+    let mut mo = mk_ms(7, &[(1, 180.0), (5, 240.0), (8, 310.0)]);
+    (0..40).for_each(|_| _ = mo.observe_verify(5, 50.0));
+    assert!(mo.has_verify_bucket(5) && !mo.has_verify_bucket(8) && mo.verify_ms(8) < 160.0);
+}
+
+#[test]
+fn metal_sparse_probe() {
+    let (f, d) = (CostModel::dual_dflash_for, CostModel::dual_dflash());
+    assert!(f(true, true) == CostModel::dual_dflash_metal_sparse() && f(false, true) == d);
+    assert_eq!(f(true, false), d);
+    let mut s = mk_ms(7, &[(1, 18.0), (5, 54.0)]);
+    assert!(!s.observe_draft(4.0) && s.observe_draft(4.0));
+    assert!(!s.probe_beats_zero(4, 2) && s.probe_beats_zero(4, 3));
 }

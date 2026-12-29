@@ -1,7 +1,5 @@
 //! Multi-slot continuous-batching DFlash decoder.
-use crate::spec_len::{
-    BatchSkip, CostModel, DraftAction, SkipEvent, SpecLen, SpecStats, StepTiming,
-};
+use crate::spec_len::{BatchSkip, CostModel, SkipEvent, SpecLen, SpecStats, StepTiming};
 use crate::suffix::{DEFAULT_WIDE_CONF, SuffixState};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
@@ -65,8 +63,7 @@ pub struct DFlash<'a> {
     pub(crate) block: usize,
     overlap: bool,
     overlapped: bool,
-    chain_cfg: [usize; 3],
-    chain_max_batch: usize,
+    chain_cfg: tessera_speculate_core::pool::ChainCfg,
     pub(crate) wide_conf: usize,
     snaps: SlotSnaps,
     pub(crate) slot_floor: Vec<usize>,
@@ -76,12 +73,7 @@ pub struct DFlash<'a> {
 impl DFlash<'_> {
     fn tune(&mut self, k: impl Fn(&str) -> Option<usize>) {
         self.overlap = k("dflash_overlap").unwrap_or(1) != 0;
-        self.chain_cfg = [
-            k("draft_chain").unwrap_or(1).clamp(1, 3),
-            k("chain_conf").unwrap_or(50).min(100),
-            usize::from(k("chain_refill").unwrap_or(0) != 0),
-        ];
-        self.chain_max_batch = k("chain_max_batch").unwrap_or(0);
+        self.chain_cfg = tessera_speculate::round::chain_cfg_of(&k);
         self.wide_conf = k("wide_conf").unwrap_or(DEFAULT_WIDE_CONF).min(100);
     }
 }
@@ -397,25 +389,26 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
         let pass1_ms = t0.elapsed().as_secs_f64() * 1e3;
         let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
         let live = self.active.len().saturating_sub(dead);
-        let chained = self.chain_draft_blocks(&jobs, &mut raw, live)?;
+        let (mut warmed, chained) = self.chain_draft_blocks(&jobs, &mut raw, live)?;
         self.assign_drafts(&jobs, raw, finished);
         let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {
             SpecStats::record_draft_ms(draft_ms);
         }
-        for job in &jobs {
+        for (job, w) in jobs.iter().zip(&mut warmed) {
             let slim = self
                 .core
                 .suffix_room(&self.active[job.active_idx].seq, live);
             let it = &mut self.active[job.active_idx];
             let s = &mut it.seq;
+            *w = (*w).min(s.drafts.len());
             s.suffix.stitch(
                 (&s.history, &[s.anchor]),
                 &mut s.drafts,
                 (&it.spec, it.d.last_lp.as_deref(), slim),
             );
         }
-        self.warm_ple(finished);
+        self.warm_ple_tail(&jobs, &warmed, finished);
         Ok(if chained { pass1_ms } else { draft_ms })
     }
     fn assign_drafts(
@@ -462,14 +455,12 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
             (fixed_rows, fixed_slots, fixed_exp),
             &items,
         );
-        for ((job, (mut drafts, lp)), mut k) in jobs.iter().zip(raw).zip(ks) {
-            let item = &mut self.active[job.active_idx];
-            if item.d.skip.state.action() == DraftAction::Probe && k == 0 {
-                k = item.spec.probe_floor(drafts.len().min(job.avail));
-            }
-            item.d.skip.state.step(SkipEvent::Throttle(k == 0));
-            drafts.truncate(k);
-            (item.seq.drafts, item.d.last_lp) = (drafts, lp);
+        let active = fixed_rows > fixed_slots || ks.iter().any(|&k| k > 0);
+        for ((job, (mut drafts, lp)), k) in jobs.iter().zip(raw).zip(ks) {
+            let it = &mut self.active[job.active_idx];
+            let avail = drafts.len().min(job.avail);
+            drafts.truncate(it.d.skip.adjust_k(&it.spec, k, avail, active));
+            (it.seq.drafts, it.d.last_lp) = (drafts, lp);
         }
     }
 }
@@ -490,11 +481,8 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     fn ttt(&mut self) -> Option<&mut TttState> {
         Some(&mut self.drafter.ttt)
     }
-    fn chain(&mut self) -> Option<&mut [usize; 3]> {
+    fn chain(&mut self) -> Option<&mut tessera_speculate_core::pool::ChainCfg> {
         Some(&mut self.chain_cfg)
-    }
-    fn chain_max_batch(&mut self) -> Option<&mut usize> {
-        Some(&mut self.chain_max_batch)
     }
     fn wide_conf(&mut self) -> Option<&mut usize> {
         Some(&mut self.wide_conf)
@@ -587,13 +575,20 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         tessera_speculate_draft::check_dflash_d2t(target, drafter)?;
         drafter.ttt.reset_all();
         let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
+        let cost = if target.runner().device().contains("metal")
+            && target.moe_shape().is_some_and(|(e, k)| k > 0 && k < e)
+        {
+            CostModel::dual_dflash_metal_sparse()
+        } else {
+            CostModel::dflash()
+        };
         let (core, mut cfg) = DualCfg::open(
             target,
             drafter.tap_width(),
             slots,
             None,
             drafter.max_draft_k(true),
-            CostModel::dflash(),
+            cost,
         )?;
         tessera_speculate_draft::solo::drop_all_stages(drafter);
         let sl = cfg.spec_len.clone().with_block_draft();
@@ -605,8 +600,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             block,
             overlap: true,
             overlapped: false,
-            chain_cfg: [1, 50, 0],
-            chain_max_batch: 0,
+            chain_cfg: tessera_speculate_core::pool::ChainCfg::default(),
             wide_conf: DEFAULT_WIDE_CONF,
             snaps: SlotSnaps::new(slots),
             slot_floor: vec![0; slots],
@@ -616,7 +610,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         Ok((core, cfg, draft))
     }
     fn take_knobs(r: &mut Round<'a, Self>, knob: &dyn Fn(&str, &str) -> Option<usize>) {
-        r.cfg.tune_spec_len(knob);
+        let caps = (r.draft.drafter.max_draft_k(true), r.draft.drafter.draft_k());
+        r.cfg.tune_chain_spec(knob, caps);
         r.draft.tune(|n| knob("spec", n));
         r.draft.timing = *r.cfg.spec_len.timing();
         r.draft.tree = TreeConfig::from_knobs(knob);
@@ -624,7 +619,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     fn swap_knobs(r: &mut Round<'a, Self>) {
         r.draft.tune(|n| r.core.target.knob("spec", n));
         let timing = r.draft.timing;
-        r.retune_spec_len(&timing);
+        let caps = (r.draft.drafter.max_draft_k(true), r.draft.drafter.draft_k());
+        r.retune_chain_spec_len(&timing, caps);
         r.draft.tree = TreeConfig::from_knobs(|k, n| r.core.target.knob(k, n));
     }
     fn tail_split(r: &Round<'a, Self>) -> usize {
@@ -908,7 +904,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     }
     fn observe<'s>(d: &'s DFlashSlot, spec: &SpecLen) -> (bool, Option<&'s [f32]>) {
         let lp = d.last_lp.as_deref();
-        (lp.is_some() || spec.allow_zero(), lp)
+        (lp.is_some() || spec.is_adaptive(), lp)
     }
     fn verified(s: &mut DFlashSeq, v: &Verified) {
         s.d.peak_rows = s.d.peak_rows.max(v.old_start + 1 + v.k);
@@ -964,8 +960,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             !jobs.is_empty(),
             jobs.iter().map(|j| j.d_new - j.d_old).max().unwrap_or(0),
         );
-        let steady_all =
-            jobs.len() == s_count && !any_fin && max_f <= max_block * r.draft.chain_cfg[0];
+        let ch = r.draft.chain_cfg.active_blocks(jobs.len());
+        let steady_all = jobs.len() == s_count && !any_fin && max_f <= max_block * ch;
         let d_cold0 = (
             r.draft.drafter.cold_events(),
             r.core.target.runner().cold_events(),

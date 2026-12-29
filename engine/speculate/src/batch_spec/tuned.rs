@@ -11,7 +11,9 @@ use tessera_speculate_core::dflash_beam::{
 };
 use tessera_speculate_core::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
 pub use tessera_speculate_core::spec_len::is_live_spec;
-use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
+use tessera_speculate_core::spec_len::{
+    DEFAULT_AUCTION_FAIR, LoadDepth, MAX_DRAFT_CHAIN, StepTiming,
+};
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_lower::knob_table! {
@@ -25,6 +27,7 @@ tessera_lower::knob_table! {
     suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
     suffix_bypass = SuffixCfg::DEFAULT_BYPASS, knob 0..=64;
+    suffix_self_gap = SuffixCfg::DEFAULT_SELF_GAP, knob 0..=8;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
     // 1 draws sampled verify rows and prompt picks as plain.
@@ -48,17 +51,25 @@ tessera_lower::knob_table! {
     tree_gumbel_mix = 0, knob 0..=1000;
     tree_min_prob = 0, knob 0..=1000;
     tree_cost_prune = 0, knob 0..=1;
-    // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
-    draft_mode = 0, knob 0..=3;
-    draft_chain = 1, knob 1..=3;
+    // 0 auto, 1 off, 2 fixed, 3 adaptive, 4 no-skip.
+    draft_mode = 0, knob 0..=4;
+    draft_chain = 1, knob 1..=6;
     chain_conf = 50, knob 0..=100;
+    // 0 cumulative product, 1 last-block product, 2 last-block geomean.
+    chain_conf_mode = 0, knob 0..=2;
     chain_refill = 0, knob 0..=1;
     // Max active slots that run draft chaining (0 = unlimited).
     chain_max_batch = 0, knob 0..=65_536;
+    chain_batch_conf = 0, knob 0..=100;
+    chain_row_cap = 0, knob 0..=256;
     wide_block = 0, knob 0..=15;
     wide_conf = DEFAULT_WIDE_CONF, knob 0..=100;
-    max_k = 0, knob 0..=15;
+    max_k = 0, knob 0..=32;
     lp_scale = 1000, knob 250..=4000;
+    marginal_lambda = 1000, knob 250..=4000;
+    root_skip_conf = 0, knob 0..=950;
+    auction_fair = DEFAULT_AUCTION_FAIR, knob 0..=1000;
+    auction_max_rows = 0, knob 0..=1_048_576;
     cal_prior = 4000, knob 100..=64_000;
     cal_pos_decay = 900, knob 500..=1000;
     skip_min = 4, knob 1..=64;
@@ -197,14 +208,26 @@ impl BatchMtp<'_> {
     }
 }
 
-pub(crate) use tessera_speculate_core::pool::Policy;
+pub(crate) use tessera_speculate_core::pool::{ChainCfg, Policy};
+
+/// Reads cached-KV multi-block chaining config from `spec`.
+pub fn chain_cfg_of(k: impl Fn(&str) -> Option<usize>) -> ChainCfg {
+    ChainCfg {
+        blocks: k("draft_chain").unwrap_or(1).clamp(1, MAX_DRAFT_CHAIN),
+        conf_pct: k("chain_conf").unwrap_or(50).min(100),
+        refill: k("chain_refill").unwrap_or(0) != 0,
+        max_batch: k("chain_max_batch").unwrap_or(0).min(65_536),
+        conf_mode: k("chain_conf_mode").unwrap_or(0).min(2),
+        batch_conf_pct: k("chain_batch_conf").unwrap_or(0).min(100),
+        row_cap: k("chain_row_cap").unwrap_or(0).min(256),
+    }
+}
 
 /// The knobs `host` runs with on this rank.
 pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
     let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
     let probe = r.draft.load().map_or(0, |l| l.probe());
-    let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
-    let chain_max_batch = r.draft.chain_max_batch().map_or(0, |m| *m);
+    let chain_cfg = r.draft.chain().map_or_else(ChainCfg::default, |c| *c);
     let wide_conf = r.draft.wide_conf().map_or(DEFAULT_WIDE_CONF, |w| *w);
     let core = &r.core;
     Policy {
@@ -220,7 +243,6 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         draft_off: core.draft_off,
         headroom: core.headroom,
         chain_cfg,
-        chain_max_batch,
         wide_conf,
     }
 }
@@ -235,9 +257,6 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     }
     if let Some(chain) = r.draft.chain() {
         *chain = policy.chain_cfg;
-    }
-    if let Some(max_batch) = r.draft.chain_max_batch() {
-        *max_batch = policy.chain_max_batch;
     }
     if let Some(wide_conf) = r.draft.wide_conf() {
         *wide_conf = policy.wide_conf;
@@ -276,6 +295,24 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             .cfg
             .boot_spec
             .tuned(&|k, n| self.core.target.knob(k, n));
+        next.sync_timing(timing);
+        if next != self.cfg.spec_len {
+            self.cfg.apply_spec_len(next);
+            self.cfg.spec_sync = true;
+        }
+    }
+
+    /// Retunes the spec length with Pass-1 and chained block-size caps.
+    pub fn retune_chain_spec_len(
+        &mut self,
+        timing: &StepTiming,
+        (first_k, step_k): (usize, usize),
+    ) {
+        let mut next = self.cfg.boot_spec.tuned_with_wide_cap(
+            &|k, n| self.core.target.knob(k, n),
+            Some(first_k),
+            Some(step_k),
+        );
         next.sync_timing(timing);
         if next != self.cfg.spec_len {
             self.cfg.apply_spec_len(next);

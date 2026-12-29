@@ -358,3 +358,18 @@ fn draft_recipe_inheritance() {
     assert!(!mb(&s) && !sb(&s) && s.switch("--reuse-prefix") && mb(&s) && sb(&s));
     assert!(s.switch("--guided") && mb(&s) && !sb(&s));
 }
+
+#[test]
+fn dspark_shift_overrides() {
+    use tessera_bundle::ds41_dspark::{parse_config as pc, rules as rl};
+    let (mut o, mut cfg) = (crate::start::Options::default(), Default::default());
+    o.draft_shapes.set("metal_dspark_shortlist:width", 64).ok();
+    o.draft_shapes.set("metal_dspark_shortlist:shift", 1).ok();
+    super::apply_draft_overrides(&o, &mut cfg);
+    let (d, f) = (tessera_testkit::Scratch::new("dspark-ov"), "config.json");
+    let raw = r#"{"model_type":"deepseek_v41","text_config":{"vocab_size":128,"hidden_size":16,"moe_intermediate_size":16,"num_hidden_layers":4,"num_attention_heads":4,"head_dim":16,"qk_rope_head_dim":4,"q_lora_rank":8,"o_lora_rank":8,"o_groups":2,"n_routed_experts":4,"num_experts_per_tok":2,"num_nextn_predict_layers":1,"dspark_block_size":3,"dspark_noise_token_id":7,"dspark_target_layer_ids":[2,3],"dspark_markov_rank":2}}"#;
+    std::fs::write(d.join(f), raw).unwrap();
+    let v = pc(&cfg.merged(f, &d.join(f)).unwrap(), [1, 16]).unwrap();
+    assert!(!pc(raw, [1, 16]).unwrap().markov_shift && v.markov_shift && v.markov_shortlist == 64);
+    assert!(rl(&v, false, true).iter().any(|r| r.0.contains("w2_bias")));
+}

@@ -46,5 +46,6 @@ pub mod round {
         sync_round_spec,
     };
     pub use crate::batch_spec::guided::{long_queue_rows, settle_batch, sync_batch_plan};
+    pub use crate::batch_spec::tuned::chain_cfg_of;
     pub use crate::batch_spec::{ActiveSeq, KeepRule, Verified, commit_of};
 }

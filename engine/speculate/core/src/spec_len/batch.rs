@@ -114,6 +114,49 @@ impl BatchSkip {
         &mut self,
         spec: &SpecLen,
         avail: usize,
+        pos_fits: (usize, bool),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        stage: &mut dyn Run,
+        target: &dyn Run,
+        span: (usize, usize, usize),
+    ) -> Result<Option<(usize, bool)>, Error> {
+        self.stage_for(
+            Some(spec),
+            avail,
+            pos_fits,
+            raw_taps,
+            cached_host,
+            stage,
+            target,
+            span,
+        )
+    }
+
+    /// Applies probe floor and throttle state for one batch slot.
+    pub fn adjust_k(&mut self, spec: &SpecLen, k: usize, avail: usize, active: bool) -> usize {
+        let k = if self.state.action() == DraftAction::Probe && k == 0 {
+            spec.probe_floor(avail)
+        } else {
+            k
+        };
+        self.state
+            .step(SkipEvent::Throttle(spec.allow_zero() && !active));
+        k
+    }
+
+    /// Records verified draft counts into solo skip state.
+    pub fn on_verified(&mut self, spec: &SpecLen, avail: usize, spec_n: usize, spec_acc: usize) {
+        self.state
+            .step(SkipEvent::Verified(spec, avail, spec_n, spec_acc));
+    }
+
+    /// Stages next-draft taps (`spec: None` disables solo cooldown).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_for(
+        &mut self,
+        spec: Option<&SpecLen>,
+        avail: usize,
         (old_d_pos, fits): (usize, bool),
         raw_taps: &TapsBuf,
         cached_host: &mut Option<Vec<f32>>,
@@ -126,9 +169,13 @@ impl BatchSkip {
             self.staged.release(stage);
             return Ok(None);
         }
-        if self.state.step(SkipEvent::Ready(spec, avail)) == DraftAction::Skip {
-            self.buffer_taps(stage, target, raw_taps, cached_host, span)?;
-            return Ok(None);
+        if let Some(spec) = spec {
+            if self.state.step(SkipEvent::Ready(spec, avail)) == DraftAction::Skip {
+                self.buffer_taps(stage, target, raw_taps, cached_host, span)?;
+                return Ok(None);
+            }
+        } else {
+            self.state = SkipState::default();
         }
         let use_pending = !self.staged.is_empty();
         if use_pending {

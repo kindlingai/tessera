@@ -19,3 +19,19 @@ tessera-kernels = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
+
+[[bench]]
+name = "stacked_i8_kbench"
+harness = false
+
+[[bench]]
+name = "drafter_nax_kbench"
+harness = false
+
+[[bench]]
+name = "head_bf16_kbench"
+harness = false
+
+[[bench]]
+name = "mxfp8_ds41_kbench"
+harness = false

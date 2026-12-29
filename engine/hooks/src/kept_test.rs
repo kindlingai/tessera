@@ -320,6 +320,7 @@ fn dynamic_kv_backends() {
     attic.attic = Some(Attic::dispram("/tmp/a.sock".into()));
     st.weight_streaming = true;
     check("cuda", &attic, true, fb);
+    check("metal", &attic, true, db);
     check("cuda", &st, false, fb);
     check("cuda", &st, true, db);
     let _full = tessera_run::sizer::sizing();

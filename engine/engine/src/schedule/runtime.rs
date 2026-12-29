@@ -101,6 +101,11 @@ impl Engine {
         })
     }
 
+    /// Pool growth percent from `kv:grow_percent` at `rows`.
+    pub(crate) fn grow_percent(&self, rows: usize) -> usize {
+        KvKnobs::at(&self.device.knobs, self.target(rows)).grow_percent()
+    }
+
     /// Idle pool size threshold as a percent of minimum pages.
     pub(super) fn keep_percent(&self) -> usize {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()

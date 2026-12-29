@@ -1,8 +1,9 @@
 //! Generation with a DFlash drafter, when `--draft` is given.
 
 use super::generate::{
-    VISION_PATH, apply_host_tier, check_lowering, config_with_vision, guides, kv_ready, lowering,
-    open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
+    VISION_PATH, apply_host_tier, chain_slots, check_lowering, config_with_vision, guides,
+    kv_ready, lowering, open_towers, ready_ranks, repack_target, user_rules, wants_paged,
+    warm_spec_cap,
 };
 use super::intake::Feed;
 pub(in crate::task) use super::tune::retune_step;
@@ -358,7 +359,7 @@ pub(super) fn warm_drafter(
         if only.is_empty() && o.knobs().get("spec", "draft_chain").unwrap_or(1) > 1 {
             let refill = o.knobs().get("spec", "chain_refill").unwrap_or(0) != 0;
             drafter
-                .warm_chain(o.slots, refill)
+                .warm_chain(chain_slots(o), refill)
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -611,7 +612,7 @@ pub(super) fn open_dflash(
         config.enable_tree_verify();
     }
     let tuned_solo = load.on("--tune") && o.ranks.alone();
-    let (mut drafter, draft_recipe, draft_kept, target, block, draft_k, spec_defaults) = {
+    let (mut drafter, draft_recipe, draft_kept, target, block, (base_k, draft_k), spec_defaults) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read model", |_| {
             let builtin = tessera_bundle::ds41_dspark::is_dspark(draft_dir, &config, manifest)
@@ -632,21 +633,29 @@ pub(super) fn open_dflash(
             o.knobs()
                 .get("spec", "draft_chain")
                 .unwrap_or(1)
-                .clamp(1, 3)
+                .clamp(1, SpecLen::MAX_DRAFT_CHAIN)
         } else {
             1
         };
         let batched = o.slots > 1 || o.live();
-        let (blk, max_k) = (
-            bundle.block,
-            d.max_draft_k(batched).max((d.draft_k() * chain).min(15)),
-        );
+        let (blk, base_k) = (bundle.block, d.max_draft_k(batched));
+        let chain_k = base_k
+            .saturating_add(d.draft_k().saturating_mul(chain.saturating_sub(1)))
+            .min(SpecLen::MAX_K);
+        let ks = (base_k, chain_k);
         let kept = tuned_solo.then_some(bundle);
-        (d, d_recipe, kept, target, blk, max_k, spec_defaults)
+        (d, d_recipe, kept, target, blk, ks, spec_defaults)
     };
     tessera_engine::trim_heap();
-    let max_k = mtp_cap.map_or(draft_k, |k| k.min(draft_k));
-    let v = (o.slots * (load.count("--spec-len", max_k).min(max_k) + 1)).max(tree_budget);
+    let (base_k, max_k) = (
+        mtp_cap.map_or(base_k, |k| k.min(base_k)),
+        mtp_cap.map_or(draft_k, |k| k.min(draft_k)),
+    );
+    let c_slots = chain_slots(o);
+    let cap_k = |k| load.count("--spec-len", k).min(k) + 1;
+    let v = (o.slots * cap_k(base_k))
+        .max(c_slots * cap_k(max_k))
+        .max(tree_budget);
     let peak = |p| drafter.peak_bytes(p);
     let res = (v, drafter.held_bytes(), drafter.attic_bytes(), peak);
     let (mut engine, mut target, recipe, reserved) = open_target(
@@ -673,7 +682,8 @@ pub(super) fn open_dflash(
         kv_ready(o, &settings, &mut engine, &o.progress)?
     };
     let own = own_rows(&recipe, &settings);
-    let max_rows = warm_spec_cap(o, &engine, max_k, own).max(tree_budget.min(own));
+    let chain_warm = (c_slots * (max_k + 1)).max(tree_budget).min(own);
+    let max_rows = warm_spec_cap(o, &engine, base_k, own).max(chain_warm);
     check_lowering(o, &mut engine, Some(max_rows))?;
     warm_drafter(o, &engine, &mut drafter)?;
     let (batched, s) = (o.slots > 1 || o.live(), &settings);
@@ -693,7 +703,10 @@ pub(super) fn open_dflash(
     }
     let (exp, cost) = (
         load.given("--spec-len").is_some() || mtp_cap.is_some(),
-        CostModel::dual_dflash(),
+        CostModel::dual_dflash_for(
+            engine.device().contains("metal"),
+            auto_sparse_adaptive(false, engine.moe_shape()),
+        ),
     );
     let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
     let sl = fine_conf(spec_len(load, max_k, cost, false, auto));

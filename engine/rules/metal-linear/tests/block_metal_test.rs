@@ -342,6 +342,14 @@ fn mx8_chip_schedule() {
         launch(8, 3072, 12288, "applegpu_g17d", &[]),
         ("bm_mxfp8_m8", 384, 3)
     );
+    assert_eq!(
+        launch(5, 5120, 5120, "applegpu_g17d", &[]),
+        ("bm_mxfp8_m5", 640, 2)
+    );
+    assert_eq!(
+        launch(4, 5120, 5120, "applegpu_g17d", &[]),
+        ("bm_mxfp8_m4_c2", 640, 1)
+    );
     let m5s_dev = Device::guess(&host())
         .on(m5_max())
         .favoring("block_metal")
@@ -357,6 +365,19 @@ fn mx8_chip_schedule() {
         let dev = metal_dev("applegpu_g17d", &[spec]).pinned(Pins::all(form));
         let plan = lower(&linear(16, 2048, 256), 0, &[(Rows, m)], &dev);
         assert!(!matches!(plan, Ok(p) if names(&p)[0] == "block_metal_mxfp8"));
+    }
+    // g17d defaults to reduce_mode=2 (scalar bm_reduce_f1 for m*n<=65536).
+    for (n, spec, want_e, want_th) in [
+        (512u64, "", "bm_reduce_f1", 32usize),
+        (512, "block_metal:reduce_mode=0", "bm_reduce", 128),
+        (512, "block_metal:reduce_mode=1", "bm_reduce", 32),
+        (1024, "", "bm_reduce_f1", 128),
+    ] {
+        let specs: Vec<&str> = if spec.is_empty() { vec![] } else { vec![spec] };
+        let dev = metal_dev("applegpu_g17d", &specs).pinned(Pins::all(form));
+        let p = lower(&linear(16, 2048, n), 0, &[(Rows, 8)], &dev).unwrap();
+        assert_eq!(p.steps[1].kernel.source().entry(), want_e, "{n} {spec}");
+        assert_eq!(grid(&p.steps[1]).2, want_th, "{n} {spec}");
     }
 }
 

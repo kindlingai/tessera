@@ -509,8 +509,11 @@ fn draft_mode_off() {
     // 2-rank TP syncs live `SpecLen` knobs to followers.
     let tp_a = parse_knobs("spec:draft_mode=3 spec:max_k=2 spec:lp_scale=1450 spec:skip_min=2");
     let tp_b = parse_knobs("spec:draft_mode=2 spec:max_k=1");
-    let (ta, tb) = with_tp_batch(&toy, None, |b| (run_s(b, &tp_a).0, run_s(b, &tp_b).0));
-    assert_eq!((ta, tb), (want.clone(), want));
+    let tp_c = parse_knobs("spec:draft_mode=4 spec:max_k=3");
+    let (ta, tb, tc) = with_tp_batch(&toy, None, |b| {
+        (run_s(b, &tp_a).0, run_s(b, &tp_b).0, run_s(b, &tp_c).0)
+    });
+    assert_eq!((ta, tb, tc), (want.clone(), want.clone(), want));
     let dk = parse_knobs("spec:dual_dwell=12 spec:dual_margin=150 spec:lp_scale=1450");
     let sel = tessera_speculate::DualSelector::new(SpecLen::fixed(4), SpecLen::fixed(4))
         .with_knobs(|k, n| dk.get(k, n));
@@ -538,6 +541,42 @@ fn tuned_spec_len() {
     assert_eq!(sharp.cond(1, Some(f32::NAN)), boot.cond(1, Some(f32::NAN)));
     let fixed = tune("spec:draft_mode=2 spec:max_k=12");
     assert!(!fixed.is_adaptive() && !fixed.allow_zero() && fixed.max_k() == 7);
+    let no_skip = tune("spec:draft_mode=4 spec:max_k=5");
+    assert!(
+        no_skip.is_adaptive()
+            && !no_skip.allow_zero()
+            && no_skip.levels() == [1, 2, 3, 4, 5]
+            && no_skip.cond(1, Some(0.95_f32.ln())) > no_skip.cond(1, Some(0.20_f32.ln()))
+    );
+    let dm = tessera_lower::knobs()
+        .into_iter()
+        .find(|k| k.kernel == "spec" && k.name == "draft_mode")
+        .expect("spec:draft_mode registered");
+    assert_eq!((dm.least, dm.most), (0, 4));
+    // Mode 4 adapts via confidence without k=0 skip or cooldown.
+    let (mut m3, mut m4) = (tune("spec:draft_mode=3"), tune("spec:draft_mode=4"));
+    for r in 1..=8 {
+        let ms = 21.0 + 3.0 * (r - 1) as f64;
+        assert!(!m3.observe_verify(r, ms) && m3.observe_verify(r, ms));
+        assert!(!m4.observe_verify(r, ms) && m4.observe_verify(r, ms));
+    }
+    assert!(!m3.observe_draft(4.0) && m3.observe_draft(4.0));
+    assert!(!m4.observe_draft(4.0) && m4.observe_draft(4.0));
+    for i in 0..24 {
+        let acc = usize::from(i % 5 == 0);
+        m3.observe(4, acc, None);
+        m4.observe(4, acc, None);
+    }
+    assert!(m3.choose(None, 7, 0) == 0 && m4.choose(None, 7, 0) >= 1);
+    let (lo, hi) = ([0.15_f32.ln(); 7], [0.95_f32.ln(); 7]);
+    let (k_lo, k_hi) = (m4.choose(Some(&lo), 7, 7), m4.choose(Some(&hi), 7, 7));
+    assert!(k_lo == 1 && k_hi > k_lo, "k_lo={k_lo} k_hi={k_hi}");
+    let mut cd = SkipState::default();
+    assert_eq!(cd.step(E::Ready(&m3, 7)), A::Skip);
+    assert_eq!(cd.step(E::Ready(&m4, 7)), A::Run);
+    let mut w4 = Writer(Vec::new());
+    m4.encode(&mut w4);
+    assert_eq!(SpecLen::decode(&mut Reader(&w4.0)), Some(m4.fresh()));
     let capped = tune(
         "spec:draft_mode=3 spec:max_k=3 spec:lp_scale=1450 spec:cal_prior=2500 \
          spec:cal_pos_decay=850 spec:skip_min=1 spec:skip_max=6 spec:zero_streak=2",
@@ -557,6 +596,25 @@ fn tuned_spec_len() {
     let n = w.0.len();
     w.0[n - 16..n - 12].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(SpecLen::decode(&mut Reader(&w.0)), None);
+    assert!(tessera_speculate::is_live_spec("suffix_self_gap"));
+    let sg = tessera_lower::knobs()
+        .into_iter()
+        .find(|k| k.kernel == "spec" && k.name == "suffix_self_gap")
+        .expect("spec:suffix_self_gap registered");
+    assert_eq!((sg.least, sg.most), (0, 8));
+    // Lossless Gumbel parity at high-M SAM lengths.
+    use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept};
+    let mut sc = Sampling::default();
+    (sc.temperature, sc.seed) = (1.0, Some(7));
+    let w0 = Sampler::new(sc).weights(&mut [1.4, 1.1, 0.7, 0.0], None, &[]);
+    for k in [0usize, 5, 16, 32] {
+        let (dr, rows) = (vec![0u32; k], vec![w0.clone(); k + 1]);
+        let (ga, gb) = accept(&dr, Target::Gumbel(&rows, 99, 17));
+        assert_eq!(
+            if ga > 0 { 0 } else { gb },
+            accept(&[], Target::Gumbel(&rows[..1], 99, 17)).1
+        );
+    }
 }
 
 #[test]

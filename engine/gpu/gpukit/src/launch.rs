@@ -85,6 +85,18 @@ pub trait Launch {
         args: &mut KernelArgs,
     ) -> Result<(), Error>;
 
+    /// Enqueues a launch with a device-side `[u32; 3]` grid.
+    fn launch_indirect(
+        &self,
+        _kernel: &Self::Kernel,
+        _indirect_ptr: u64,
+        _block: (u32, u32, u32),
+        _shared_bytes: u32,
+        _args: &mut KernelArgs,
+    ) -> Result<(), Error> {
+        Err(Error::Gpu("this device does not support indirect dispatch"))
+    }
+
     /// Enqueues a launch on a stream of its own.
     fn launch_apart(
         &self,

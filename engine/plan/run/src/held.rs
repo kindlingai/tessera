@@ -120,8 +120,12 @@ pub struct Held {
 }
 
 impl Held {
+    pub fn buffer(&self, id: u32) -> &Buffer {
+        &self.all[self.bound[id as usize]]
+    }
+
     pub fn get(&self, slot: Slot) -> &Buffer {
-        &self.all[self.bound[slot.buffer as usize]]
+        self.buffer(slot.buffer)
     }
 
     /// Whether any weight bytes have been uploaded into held buffers.

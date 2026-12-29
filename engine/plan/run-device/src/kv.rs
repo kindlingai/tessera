@@ -3,12 +3,18 @@
 use crate::device::{Runner, device_buf};
 use crate::paged::bound;
 use std::sync::Arc;
+use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, DeviceBuffer, QueueFence};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_lower::form::Load;
 use tessera_run::held::{Held, Holds};
 use tessera_run::{Error, Run};
+
+/// Whether `alloc_buf` runs an explicit zero pass.
+pub(crate) fn should_zero_alloc(backend: Backend, _holds: Holds) -> bool {
+    backend != Backend::Metal
+}
 
 /// Allocates and zeroes a device buffer for `holds`.
 pub(crate) fn alloc_buf<D: Device>(
@@ -24,7 +30,9 @@ pub(crate) fn alloc_buf<D: Device>(
         _ => DeviceBuffer::alloc(ctx, bytes)?,
     }
     .with_fence(Arc::clone(fence));
-    buffer.zero()?;
+    if should_zero_alloc(D::BACKEND, holds) {
+        buffer.zero()?;
+    }
     Ok(buffer)
 }
 
