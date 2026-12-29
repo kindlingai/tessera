@@ -15,7 +15,7 @@ use tessera_mem::trellis::{Codebook, INPUT_SIDE, form_for_half, parse_form_half}
 use tessera_rule_cases::testing::trellis::{
     MoeSpec, PickedCase, assert_close, assert_declined, bf16_dev, cuda_texts, entries, first_out,
     layer_scope, live_cuda, low, make_dense_weight, moe_graph, pinned, probe_platform, ref_matmul,
-    rms_pair, run_dense_check, sm120,
+    rms_pair, run_dense_check, sm120, smem_of,
 };
 use tessera_run::open;
 use tessera_run_device::testing::{host, runs};
@@ -558,11 +558,7 @@ fn dense_f16_mx8_knob() {
         let g = linear(&[Dim::bounded(Rows, 2048)], d[2], d[1]);
         let pins = Pins::default().pin("w", named(f).unwrap());
         let p = low(&g, d[0], &bf16_dev(plat, pins, &[]));
-        let pre = p
-            .steps
-            .iter()
-            .find(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want));
-        assert_eq!(pre.unwrap().kernel.needs().group_bytes, bytes, "{f} {d:?}");
+        assert_eq!(smem_of(&p, want), Some(bytes), "{f} {d:?}");
     };
     let (k3, k4) = ("trellis_k3_mul1", "trellis_k4_mul1");
     check_smem(&cuda, k3, [512, 512, 512], "dtr_pre_gen8_k6_b1", 20_736);
@@ -635,10 +631,7 @@ fn dense_f16_mx8_knob() {
             });
         let dev = bf16_dev(&platform, Pins::default().pin("w", load), &t64);
         let plan = low(&nt8, 512, &dev);
-        assert!(plan.steps.iter().any(|s| {
-            matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want_e)
-                && s.kernel.needs().group_bytes == 20_736
-        }));
+        assert_eq!(smem_of(&plan, want_e), Some(20_736));
         let want = ref_matmul(&x_data, &w_f32, [512, 512, OUT]);
         run_live(plan, &w, &x, load.name(), &want);
     }

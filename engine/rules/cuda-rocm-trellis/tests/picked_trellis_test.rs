@@ -12,7 +12,7 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Weight, explain};
 use tessera_rule_cases::testing::trellis::{
     MoeSpec, PickedCase, PickedFix, entries, entry_of, first_out, gpu_platform, live_cuda, low,
-    moe_dev, moe_graph, pack_form, pinned, scope_node, scoped_recipe, sm120,
+    moe_dev, moe_graph, moe_in, pack_form, pinned, scope_node, scoped_recipe, sm120,
 };
 use tessera_rule_cases::testing::trellis_graphs::picked_softcap_graph;
 use tessera_run::open;
@@ -278,11 +278,8 @@ fn cuda_prefill_mix_axis0() {
             runner.load((i * 3 + 1) as u32, ones.view()).unwrap();
             runner.load((i * 3 + 2) as u32, ones.view()).unwrap();
         }
-        let inputs = [
-            x_in.clone(),
-            Tensor::u32(vec![m, top_k], vec![0u32; m * top_k]),
-            Tensor::f32(vec![m, top_k], vec![1.0 / top_k as f32; m * top_k]),
-        ];
+        let wts = vec![1.0 / top_k as f32; m * top_k];
+        let inputs = moe_in(x_in.clone(), top_k, vec![0; m * top_k], wts);
         first_out(&mut *runner, &inputs)
     };
     let (got_64, got_512) = (run_mix(64), run_mix(512));
@@ -292,10 +289,9 @@ fn cuda_prefill_mix_axis0() {
             && cosine_f32(&got_512, &got_64) >= 0.9999
             && max_abs_diff(&got_512, &got_64) < 0.015 * peak
     );
-    let ids = Tensor::u32(vec![m, 2], vec![0u32; m * 2]);
-    let wts = Tensor::f32(vec![m, 2], vec![0.5; m * 2]);
+    let ref_in = moe_in(x_in, 2, vec![0; m * 2], vec![0.5; m * 2]);
     let g_ref = moe_mix_graph(experts, 2, 1, true, true);
-    let want = run(&g_ref, &ref_w, 0, &[x_in, ids, wts]).unwrap();
+    let want = run(&g_ref, &ref_w, 0, &ref_in).unwrap();
     let want_v = want[0].floats().unwrap();
     let ratio = (got_512.iter().map(|v| v * v).sum::<f32>()
         / want_v.iter().map(|v| v * v).sum::<f32>())

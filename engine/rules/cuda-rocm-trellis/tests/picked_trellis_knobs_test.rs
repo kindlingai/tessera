@@ -10,8 +10,8 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Knobs, Pins, Plan, Platform, Settings, lower};
 use tessera_rule_cases::testing::trellis::{
-    PickedCase, cuda_preamble as preamble, entries, entry_of, live_cuda, low, moe_dev, moe_graph,
-    moe_spec, pre_step, set_knobs, sm120,
+    PickedCase, cuda_preamble as preamble, entries, entry_of, gated_moe, live_cuda, low, moe_dev,
+    moe_graph, moe_spec, pre_step, set_knobs, sm120,
 };
 use tessera_testkit::graphs::picked_trellis;
 use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
@@ -350,8 +350,7 @@ fn picked_scoped_knobs() {
     let blk = |p: &Plan| preamble(pre_step(p)).contains("#define DTR_T8_BLK 3");
     let key = "picked_trellis:pre_min_blocks=3";
     check_scope(&g_pf, &pf_base, [64, 512], key, &blk);
-    let spec = moe_spec([512, 10, 2560, 512], [true, true], None, false);
-    let g_dec = moe_graph(spec, None);
+    let g_dec = gated_moe([512, 10, 2560, 512], false);
     let dec_plat = sm120("NVIDIA sm_120", 170, 1792e9);
     let dec_base = moe_dev(&dec_plat, Compute::Bf16, "trellis_k3_pmcgx", false);
     let dual = |p: &Plan| {
