@@ -19,24 +19,14 @@ mod common;
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.0 { "heavy_gpu_only" } else { "fixed_gpu_only" },
-    source = Source::Fixed {
-        text: ByBackend::default(),
-        entry: self.name(),
-    },
-    launches = Vec::new(),
-    needs = Needs::text(),
-    guess = if self.0 { 0.0 } else { 1e-9 },
+    source = Source::Fixed { text: ByBackend::default(), entry: self.name() },
+    launches = Vec::new(), needs = Needs::text(), guess = if self.0 { 0.0 } else { 1e-9 },
     load = self.0.then(|| Load {
-        threads: len,
-        group: 256,
-        trips: 1.0,
-        reads: vec![512e6],
-        written: (len * 4) as f64,
+        threads: len, group: 256, trips: 1.0, reads: vec![512e6], written: (len * 4) as f64,
         ..Load::default()
     }),
 )]
 struct FixedGpu(bool);
-
 fn propose_mixed(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     matches!(n.term, Term::Stage(Stage::Softmax)).then(|| {
@@ -47,13 +37,11 @@ fn propose_mixed(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ]
     })
 }
-
 fn propose_heavy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     matches!(n.term, Term::Stage(Stage::Softmax))
         .then(|| vec![Draft::new(FixedGpu(true), [n.args[0]], tree.elements(at))])
 }
-
 fn stage_chain(dims: Vec<Dim>, stages: &[Stage]) -> Graph {
     let mut g = Graph::new(dims);
     let ty = f32t(vec![Rows.into(), 16u64.into()]);
@@ -65,23 +53,17 @@ fn stage_chain(dims: Vec<Dim>, stages: &[Stage]) -> Graph {
     push_entry(&mut g, EntryKind::Forward, &[(Role::Tokens, &ty)], &[cur]);
     g
 }
-
 fn propose_fused(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     let mid = matches!(n.term, Term::Stage(Stage::UnitSum)).then_some(n.args[0])?;
     let m = tree.node(mid);
     matches!(m.term, Term::Stage(Stage::Center)).then(|| scale_one(tree, at, m.args[0]))
 }
-
 /// One identity-scale map at `at` reading `x`.
 fn scale_one(tree: &Tree, at: T, x: T) -> Vec<Draft> {
-    vec![Draft::new(
-        Map::plain(vec![MapStage::Scale(1.0)]),
-        [x],
-        tree.elements(at),
-    )]
+    let map = Map::plain(vec![MapStage::Scale(1.0)]);
+    vec![Draft::new(map, [x], tree.elements(at))]
 }
-
 fn gb10_platform() -> Platform {
     let mut p = Platform::assumed(Limits::assumed());
     (p.backend, p.name) = ("cuda".into(), "NVIDIA GB10".into());
@@ -141,7 +123,6 @@ fn deep_chain_stack() {
 fn uncovered(stages: &[Stage], device: &Device) -> Box<Uncovered> {
     uncovered_in(&stage_chain(vec![Dim::bounded(Rows, 8)], stages), device)
 }
-
 fn uncovered_in(g: &Graph, device: &Device) -> Box<Uncovered> {
     match lower(g, 0, &[(Rows, 4)], device) {
         Err(Error::Unsupported(Unsupported::Uncovered(u))) => u,
@@ -224,7 +205,6 @@ tessera_kernel_registry::knob_table! {
     def_k = 20, rows 1..=3;
     def_k = 24, chip "sm_100";
 }
-
 fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let n = tree.node(at);
     matches!(n.term, Term::Stage(Stage::Softmax)).then(|| {
@@ -241,7 +221,6 @@ fn propose_trace_win(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         scale_one(tree, at, n.args[0])
     })
 }
-
 fn propose_trace_lose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if matches!(tree.node(at).term, Term::Stage(Stage::Softmax)) {
         let _ = TraceTune::of(&tree.knobs).def_k();

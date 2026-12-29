@@ -16,7 +16,6 @@ mod common;
 fn row(stage: Stage) -> Op {
     Op::Row(Row(vec![stage]))
 }
-
 /// The chain site at `g`'s first output, and its tree.
 fn chain_at(g: &Graph) -> (Chain, Tree<'_>) {
     let dev = Device::default();
@@ -41,26 +40,18 @@ fn chain_stops_turn() {
 
 /// Equal name and Debug text. Entry and source differ.
 #[derive(Clone, Copy, Kernel)]
-#[launch(
-    name = "same_op",
-    sizes = [8, 640],
-    source = same_source,
-    launches = Vec::new(),
-)]
+#[launch(name = "same_op", sizes = [8, 640], source = same_source, launches = Vec::new())]
 struct Same(&'static str, Body);
-
 #[derive(Clone, Copy)]
 enum Body {
     Text(&'static str),
     Made(MapStage),
 }
-
 impl std::fmt::Debug for Same {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("same")
     }
 }
-
 fn same_source(k: &Same) -> Source {
     let stage = match k.1 {
         Body::Text(text) => {
@@ -75,7 +66,6 @@ fn same_source(k: &Same) -> Source {
     body.entry = k.0.into();
     Source::Made(body)
 }
-
 fn step_of<K: Kernel + 'static>(k: K, len: usize) -> Step {
     Step::new(KernelRef::new(k), "r", Vec::new(), Slot::floats(0, len))
 }
@@ -118,20 +108,16 @@ fn timings_prefer_source() {
 }
 
 type Count = Arc<AtomicUsize>;
-
 /// Source calls, load calls, load key and scale.
 struct CountingMade(Count, Option<Count>, Option<u64>, bool);
-
 fn counting(calls: &Count, loads: Option<&Count>, key: Option<u64>, scale: bool) -> CountingMade {
     CountingMade(Arc::clone(calls), loads.map(Arc::clone), key, scale)
 }
-
 impl std::fmt::Debug for CountingMade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "counting_made {} {}", self.3, self.1.is_some())
     }
 }
-
 impl Kernel for CountingMade {
     fn name(&self) -> &'static str {
         "counting_made"
@@ -237,20 +223,15 @@ fn order_free(a: &dyn Kernel, b: &dyn Kernel, len: usize) -> (f64, f64) {
     assert_eq!((ba.seconds(b, len), ba.seconds(a, len)), (fb, fa));
     (fa, fb)
 }
-
 #[derive(Debug, Kernel)]
 #[launch(
-    name = "derived_keyed",
-    sizes = [16],
-    source = Map::plain(vec![MapStage::Add]).source(),
-    launches = Vec::new(),
-    load = scaled_map(self.scale).load(len),
+    name = "derived_keyed", sizes = [16], source = Map::plain(vec![MapStage::Add]).source(),
+    launches = Vec::new(), load = scaled_map(self.scale).load(len),
     load_key = tessera_lower::load_key(self.scale),
 )]
 struct DerivedKeyed {
     scale: bool,
 }
-
 fn scaled_map(scale: bool) -> Map {
     Map::plain(vec![if scale {
         MapStage::Scale(1.5)
@@ -258,25 +239,18 @@ fn scaled_map(scale: bool) -> Map {
         MapStage::Add
     }])
 }
-
 struct LoadPolicy(bool);
-
 impl std::fmt::Debug for LoadPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LoadPolicy")
     }
 }
-
 #[derive(Debug, Kernel)]
 #[launch(
-    name = "derived_policy",
-    sizes = [16],
-    source = self.map().source(),
-    launches = Vec::new(),
-    load = self.map().load(len),
+    name = "derived_policy", sizes = [16], source = self.map().source(),
+    launches = Vec::new(), load = self.map().load(len),
 )]
 struct PolicyKernel(LoadPolicy);
-
 impl PolicyKernel {
     fn map(&self) -> Map {
         scaled_map(!self.0.0)
@@ -390,7 +364,6 @@ fn clamp_graph(min_first: bool, lo: f32, shared: bool) -> (Graph, [NodeId; 2]) {
     push_entry(g, EntryKind::Step, &ins, outs);
     (graph, [x, up])
 }
-
 fn clamp_chain(min_first: bool, lo: f32, shared: bool) -> (Chain, Vec<tessera_lower::T>) {
     let (g, ins) = clamp_graph(min_first, lo, shared);
     let (chain, tree) = chain_at(&g);
@@ -424,11 +397,8 @@ fn chain_folds_clamp() {
 fn timed_fast_skips_sizes() {
     #[derive(Debug, Kernel)]
     #[launch(
-        name = "cnt_sz",
-        sizes = { self.0.fetch_add(1, Ordering::Relaxed); vec![16] },
-        source = Map::plain(vec![]).source(),
-        launches = vec![],
-        load_key = 42,
+        name = "cnt_sz", sizes = { self.0.fetch_add(1, Ordering::Relaxed); vec![16] },
+        source = Map::plain(vec![]).source(), launches = vec![], load_key = 42,
     )]
     struct CntSz(Arc<AtomicUsize>);
     let (calls, mut dev) = (Arc::new(AtomicUsize::new(0)), Device::default());

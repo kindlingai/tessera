@@ -17,18 +17,13 @@ mod common;
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "mock_coded",
-    sizes = [self.0.rows, self.0.n, self.0.k, self.0.repeat],
+    name = "mock_coded", sizes = [self.0.rows, self.0.n, self.0.k, self.0.repeat],
     source = Source::Fixed { text: ByBackend::default(), entry: "mock_coded" },
-    launches = Vec::new(),
-    needs = Needs::text(),
-    accepts = self.0.accepts(input, form),
-    emits = self.0.emits(form),
+    launches = Vec::new(), needs = Needs::text(), guess = 1e-9,
+    accepts = self.0.accepts(input, form), emits = self.0.emits(form),
     load = Some(self.0.load(128, 128)),
-    guess = 1e-9,
 )]
 struct MockCoded(Coded);
-
 fn inp(g: &mut Graph, port: u32, ty: TensorType) -> NodeId {
     push_node(g, Op::Input { entry: 0, port }, vec![], ty)
 }
@@ -53,14 +48,12 @@ fn gather(g: &mut Graph, w: NodeId, ids: NodeId, ty: TensorType) -> NodeId {
 fn mm(g: &mut Graph, a: NodeId, b: NodeId, ty: TensorType) -> NodeId {
     push_node(g, Op::Matmul, vec![a, b], ty)
 }
-
 fn propose_mock_view(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     let expand = matches!(node.term, Term::Op(Op::View(View::Expand { .. })));
     let op = MockOp("mock_strided", 0.0);
     mock(tree, at, op, node.args.clone()).filter(|_| expand)
 }
-
 fn propose_mock_coded(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find(tree, at, 128)?;
     Some(vec![Draft::new(MockCoded(site), reads, site.rows * site.n)])
@@ -69,7 +62,6 @@ fn propose_mock_capped(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, 128)?;
     Some(vec![Draft::new(MockCoded(site), reads, site.rows * site.n)])
 }
-
 fn propose_mock_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     let name = match &node.term {
@@ -81,7 +73,6 @@ fn propose_mock_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     mock(tree, at, MockOp(name, 1.0), node.args.clone())
 }
-
 fn propose_mock_fuse_root(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !matches!(tree.node(at).term, Term::Stage(Stage::Add)) {
         return None;
@@ -92,7 +83,6 @@ fn propose_mock_fuse_root(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     mock(tree, at, MockOp("mock_fuse", 1e-12), vec![cur])
 }
-
 /// `Coded` must reject one id per row (`narrow_ids`).
 fn build_graph(extra_reader: bool, output_expand: bool, narrow_ids: bool) -> Graph {
     let (experts, top_k, k, n) = (8u64, 4u64, 128u64, 128u64);
@@ -125,7 +115,6 @@ fn build_graph(extra_reader: bool, output_expand: bool, narrow_ids: bool) -> Gra
     push_entry(&mut g, EntryKind::Forward, &ins, &outs);
     g
 }
-
 fn mock_device() -> Device {
     let f = named("trellis_k4_pmcgx").expect("trellis_k4_pmcgx form");
     Device::default()
@@ -133,7 +122,6 @@ fn mock_device() -> Device {
         .adding(r("mock_view", propose_mock_view))
         .pinned(Pins::default().pin("w0", f).pin("w1", f))
 }
-
 fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_repeat: usize) {
     let g = build_graph(extra_reader, output_expand, false);
     let plan = lower(&g, 0, &[(Rows, 8)], &mock_device()).unwrap();
@@ -143,7 +131,6 @@ fn check_plan(extra_reader: bool, output_expand: bool, want_views: usize, want_r
     let sizes: Vec<_> = coded.map(|s| s.kernel.sizes()).collect();
     assert_eq!(sizes, vec![vec![32, 128, 128, want_repeat]; 2], "{names:?}");
 }
-
 fn by_name<'a>(plan: &'a Plan, name: &'a str) -> impl Iterator<Item = &'a Step> {
     plan.steps.iter().filter(move |s| s.kernel.name() == name)
 }
