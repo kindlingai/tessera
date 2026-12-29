@@ -30,6 +30,7 @@ enum TmBook : uint {
     TM_BOOK_MUL1_F16 = 5u,
     TM_BOOK_Q7X = 6u,
     TM_BOOK_PMUL1X_I8 = 7u,
+    TM_BOOK_MUL1_I8 = 8u,
 };
 
 static inline constexpr bool tm_is_pair(uint book) {
@@ -62,21 +63,20 @@ static inline half4 tm_round_e4m3_4(half4 v) {
 }
 
 // Register 128-point Walsh-Hadamard transform across one SIMD group.
-static inline void tm_wht128(thread float v[4], uint lane, float scale) {
-    float a0 = v[0] + v[1], a1 = v[0] - v[1];
-    float a2 = v[2] + v[3], a3 = v[2] - v[3];
-    v[0] = a0 + a2;
-    v[1] = a1 + a3;
-    v[2] = a0 - a2;
-    v[3] = a1 - a3;
+static inline float4 tm_wht128(float4 v, uint lane, float scale) {
+    float a0 = v.x + v.y, a1 = v.x - v.y;
+    float a2 = v.z + v.w, a3 = v.z - v.w;
+    v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
     for (uint mask = 1u; mask < 32u; mask <<= 1u) {
         float sign = (lane & mask) ? -1.0f : 1.0f;
-        for (uint i = 0u; i < 4u; i++) {
-            float peer = simd_shuffle_xor(v[i], ushort(mask));
-            v[i] = peer + sign * v[i];
-        }
+        float4 peer = float4(
+            simd_shuffle_xor(v.x, ushort(mask)),
+            simd_shuffle_xor(v.y, ushort(mask)),
+            simd_shuffle_xor(v.z, ushort(mask)),
+            simd_shuffle_xor(v.w, ushort(mask)));
+        v = peer + sign * v;
     }
-    for (uint i = 0u; i < 4u; i++) v[i] *= scale;
+    return v * scale;
 }
 
 // Decodes four mul1 E4M3 weights via half FMA.
@@ -101,17 +101,27 @@ static inline void tm_load_mul1_lut(threadgroup ushort *lut, uint tid) {
     lut[tid] = v.x; lut[tid + 256u] = v.y; lut[tid + 512u] = v.z; lut[tid + 768u] = v.w;
 }
 
+// Packed sum pairs as int8, ties to zero.
+static inline vec<int8_t, 4> tm_sums_to_i8_4(uint2 sums) {
+    uint2 t = sums + 0x00030003u;
+    uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
+    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
+}
+
 template <uint BOOK>
-static inline half4 tm_decode_quad(
+static inline auto tm_decode_quad(
     uint a, uint b, uint c, uint d, threadgroup const ushort *lut = nullptr) {
-    if constexpr (BOOK == TM_BOOK_MUL1 || BOOK == TM_BOOK_MUL1_F16) {
+    if constexpr (BOOK == TM_BOOK_MUL1 || BOOK == TM_BOOK_MUL1_F16 || BOOK == TM_BOOK_MUL1_I8) {
         uint4 z = uint4(a, b, c, d) * TM_MUL1;
         uint4 t = (z & 0x00FF00FFu) + ((z >> 8u) & 0x00FF00FFu);
         uint4 s = (t & 0xFFFFu) + (t >> 16u);
-        if constexpr (BOOK == TM_BOOK_MUL1_F16) {
+        if constexpr (BOOK == TM_BOOK_MUL1_I8) {
+            return tm_sums_to_i8_4(as_type<uint2>(ushort4(s)));
+        } else if constexpr (BOOK == TM_BOOK_MUL1_F16) {
             return as_type<half4>(ushort4(s) | ushort4(0x4800u)) - half4(11.984375h);
+        } else {
+            return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
         }
-        return lut ? tm_mul1_lut4_tg(s, lut) : tm_mul1_lut4(s);
     } else {
         uint4 h = ((uint4(a, b, c, d) * TM_MCG) & 0x8FFF8FFFu) ^ 0x3B603B60u;
         half2 h0 = as_type<half2>(h.x), h1 = as_type<half2>(h.y);
@@ -145,9 +155,17 @@ static inline uint4 tm_pmul1x_sums(uint w0, uint w1) {
 static inline uint2 tm_pmul1x_f16_sums(uint w0, uint w1) {
     uint2 w = uint2(w0, w1);
     uint2 a = w * TM_PMUL1X_1;
-    uint2 b = rotate(w * TM_PMUL1X_2, uint2(16u));
-    return ((a & 0x00FF00FFu) + (b & 0x00FF00FFu))
-        + (((a >> 8u) & 0x00FF00FFu) + ((b >> 8u) & 0x00FF00FFu));
+    uint2 b = w * TM_PMUL1X_2;
+    uint2 sa = (a & 0x00FF00FFu) + ((a >> 8u) & 0x00FF00FFu);
+    uint2 sb = (b & 0x00FF00FFu) + ((b >> 8u) & 0x00FF00FFu);
+    ushort2 pa0 = as_type<ushort2>(sa.x), pb0 = as_type<ushort2>(sb.x);
+    ushort2 pa1 = as_type<ushort2>(sa.y), pb1 = as_type<ushort2>(sb.y);
+    return uint2(as_type<uint>(pa0 + pb0.yx), as_type<uint>(pa1 + pb1.yx));
+}
+
+// Subnormal halves holding raw sums in `2^-24` units.
+static inline half4 tm_pmul1x_f16_raw2(uint w0, uint w1) {
+    return as_type<half4>(tm_pmul1x_f16_sums(w0, w1));
 }
 
 // Exact `(sum - 510) / 128` via half `0x4800 | sum`.
@@ -158,9 +176,7 @@ static inline half4 tm_decode_pmul1x_f16_2(uint w0, uint w1) {
 
 // Two pairs as int8 `(S - 510) / 4`, ties to zero.
 static inline vec<int8_t, 4> tm_decode_pmul1x_i8_2(uint w0, uint w1) {
-    uint2 t = tm_pmul1x_f16_sums(w0, w1) + 0x00030003u;
-    uint2 u = (((t + ((~t >> 9u) & 0x00010001u)) >> 2u) & 0x00FF00FFu) ^ 0x00800080u;
-    return as_type<vec<int8_t, 4>>(ushort2(u | (u >> 8u)));
+    return tm_sums_to_i8_4(tm_pmul1x_f16_sums(w0, w1));
 }
 
 static inline half4 tm_decode_pmul1x2(uint w0, uint w1, threadgroup const ushort *lut = nullptr) {
@@ -264,8 +280,8 @@ static inline void tm_decode_words(
         // Four 20-bit fields, `K2` bits apart.
         uint e0, e1, e2, e3;
         if constexpr (K2 == 8u) {
-            e0 = ((w0 & 0xFFFu) << 8u) | (w1 >> 24u);
-            e1 = ((w0 & 0xFu) << 16u) | (w1 >> 16u);
+            e0 = ((w0 << 8u) | (w1 >> 24u)) & 0xFFFFFu;
+            e1 = ((w0 << 16u) | (w1 >> 16u)) & 0xFFFFFu;
             e2 = extract_bits(w1, 8u, 20u);
             e3 = w1 & 0xFFFFFu;
         } else if constexpr (K2 == 6u) {
@@ -326,7 +342,9 @@ template <uint K2, uint BOOK, typename V>
 static inline void tm_decode_tile(
     uint raw, TmWordMap wm, thread V &wa, thread V &wb,
     const threadgroup ushort *lut = nullptr) {
-    uint w0 = simd_shuffle(raw, wm.i0);
+    uint w0 = (K2 == 8u && BOOK != TM_BOOK_Q7X)
+        ? simd_shuffle_rotate_up(raw, 1u)
+        : simd_shuffle(raw, wm.i0);
     uint w1 = (K2 == 8u) ? raw : simd_shuffle(raw, wm.i1);
     uint sh = (K2 == 8u) ? 20u : wm.sh;
     tm_decode_words<K2, BOOK>(w0, w1, sh, 32u - sh, 26u - sh, wa, wb, lut);
@@ -347,6 +365,41 @@ static inline void tm_load_pmcgx_hilo(
         hi = (w0 << wm.sh) | (w1 >> rsh);
         lo = w1 << wm.sh;
     }
+}
+
+// Extracts raw subnormal sums for one `pmul1x_f16` tile.
+template <uint K2>
+static inline void tm_pmul1x_f16_tile_raw(
+    device const uchar *tp, uint raw, TmWordMap wm, uint rsh, uint lswap, uint pswap,
+    thread half4 &wa, thread half4 &wb) {
+    uint e0, e1, e2, e3;
+    if constexpr (K2 == 8u) {
+        uint w0 = simd_shuffle_rotate_up(raw, 1u);
+        e0 = ((w0 << 8u) | (raw >> 24u)) & 0xFFFFFu;
+        e1 = ((w0 << 16u) | (raw >> 16u)) & 0xFFFFFu;
+        e2 = extract_bits(raw, 8u, 20u);
+        e3 = raw & 0xFFFFFu;
+    } else if constexpr (K2 == 4u || K2 == 6u) {
+        uint hi, lo;
+        tm_load_pmcgx_hilo<K2>(tp, wm, rsh, lswap, pswap, hi, lo);
+        if constexpr (K2 == 4u) {
+            e0 = hi >> 12u; e1 = extract_bits(hi, 8u, 20u);
+            e2 = extract_bits(hi, 4u, 20u); e3 = hi & 0xFFFFFu;
+        } else {
+            e0 = hi >> 12u; e1 = extract_bits(hi, 6u, 20u);
+            e2 = hi & 0xFFFFFu; e3 = ((hi << 6u) | (lo >> 26u)) & 0xFFFFFu;
+        }
+    } else {
+        device const uint *t32 = (device const uint *)tp;
+        uint w0 = t32[wm.i0], w1 = t32[wm.i1];
+        uint w2 = (K2 > 8u) ? t32[wm.i2] : 0u;
+        uint hi = (w0 << wm.sh) | (w1 >> rsh);
+        uint lo = (K2 == 9u) ? ((w1 << wm.sh) | (w2 >> rsh)) : (w1 << wm.sh);
+        e0 = tm_extract<20u, 0u>(hi, lo); e1 = tm_extract<20u, K2>(hi, lo);
+        e2 = tm_extract<20u, 2u * K2>(hi, lo); e3 = tm_extract<20u, 3u * K2>(hi, lo);
+    }
+    wa = tm_pmul1x_f16_raw2(e0, e1);
+    wb = tm_pmul1x_f16_raw2(e2, e3);
 }
 
 // Decodes two pair-book quads from direct L1 bit window.

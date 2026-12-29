@@ -8,8 +8,8 @@ use super::{
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Select};
 use tessera_kernel_registry::names;
-use tessera_linear::find_mxfp8_siblings;
 use tessera_linear::io::x_accepts;
+use tessera_linear::mxfp8_siblings;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::GatherRows;
 use tessera_lower::{
@@ -17,7 +17,7 @@ use tessera_lower::{
     load_key,
 };
 
-pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
+pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=4;
 
 /// Sibling MXFP8 prefill projections on one 128x128 grid.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -35,7 +35,7 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
     shape = self.grid_shape(),
     load = multi_load,
     load_key = load_key((
-        self.count, (self.ws, self.ws_w_stages, self.ws_swiz), self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
+        self.count, (self.ws, self.ws_w_stages, self.ws_swiz, self.ws_band), self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
         self.form.name(), self.min_blocks,
     )),
     unproven,
@@ -45,9 +45,10 @@ struct CudaMxfp8Multi {
     ws: bool,
     ws_w_stages: usize,
     ws_swiz: usize,
+    ws_band: usize,
     units: usize,
     m: usize,
-    ns: [usize; 3],
+    ns: [usize; 4],
     k: usize,
     ks: usize,
     y_bf16: bool,
@@ -68,22 +69,27 @@ impl CudaMxfp8Multi {
     }
     fn entry(self) -> &'static str {
         let entries = if self.form.name() == "mxfp8p" {
-            names!(["cuda_mxfp8p_128_"] "m2" "m3" "m2_flat" "m3_flat" "m2_sk" "m3_sk")
+            names!(["cuda_mxfp8p_128_"] "m2" "m3" "m4" "m2_flat" "m3_flat" "m4_flat" "m2_sk" "m3_sk" "m4_sk")
         } else {
-            names!(["cuda_mxfp8_128_"] "m2" "m3" "m2_flat" "m3_flat" "m2_sk" "m3_sk")
+            names!(["cuda_mxfp8_128_"] "m2" "m3" "m4" "m2_flat" "m3_flat" "m4_flat" "m2_sk" "m3_sk" "m4_sk")
         };
         let offset = if self.ks > 1 {
-            4
+            6
         } else {
-            2 * usize::from(self.flat != 0)
+            3 * usize::from(self.flat != 0)
         };
         entries[offset + usize::from(self.count - 2)]
     }
     fn multi_needs(self) -> Needs {
         if self.ws {
+            let sm = if self.flat != 0 {
+                ws128::SMEM_WS128_X2D
+            } else {
+                ws128::ws_smem(self.ws_w_stages, self.y_bf16 && self.ks == 1)
+            };
             return Needs {
                 mxfp8_tile: true,
-                dynamic_shared: ws128::ws_smem(self.ws_w_stages, self.y_bf16 && self.ks == 1),
+                dynamic_shared: sm,
                 ..needs(Backend::Cuda, 0, ws128::THREADS_WS128)
             };
         }
@@ -100,11 +106,12 @@ impl CudaMxfp8Multi {
     fn multi_source(self) -> Source {
         if self.ws {
             return ws128::ws128_source(
-                ws128::multi_entry(self.count, self.ks),
+                ws128::multi_entry(self.count, self.ks, self.flat),
                 self.y_bf16,
                 false,
                 self.ws_w_stages,
                 self.ws_swiz,
+                self.ws_band,
             );
         }
         mm128_source(
@@ -176,7 +183,11 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
             ws128::THREADS_WS128,
             128usize,
             (k.k / 128) as f64 / k.ks as f64,
-            ws128::ws_smem(k.ws_w_stages, k.y_bf16 && k.ks == 1),
+            if k.flat != 0 {
+                ws128::SMEM_WS128_X2D
+            } else {
+                ws128::ws_smem(k.ws_w_stages, k.y_bf16 && k.ks == 1)
+            },
         )
     } else {
         (
@@ -202,7 +213,7 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
     Some(load)
 }
 
-/// Fused split-K reduction for two or three sibling MXFP8 projections.
+/// Fused split-K reduction for two to four sibling MXFP8 projections.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_mm_mxfp8_multi_reduce",
@@ -223,7 +234,7 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
 struct CudaMxfp8MultiReduce {
     count: u8,
     m: usize,
-    ns: [usize; 3],
+    ns: [usize; 4],
     ks: usize,
     y_bf16: bool,
     min_blocks: Option<u32>,
@@ -242,7 +253,8 @@ fn multi_red_source(r: &CudaMxfp8MultiReduce) -> Source {
     let entry = match r.count {
         2 => "cuda_mxfp8_multi_reduce_m2",
         3 => "cuda_mxfp8_multi_reduce_m3",
-        _ => unreachable!("multi reduce supports 2 or 3 outputs"),
+        4 => "cuda_mxfp8_multi_reduce_m4",
+        _ => unreachable!("multi reduce supports 2 to 4 outputs"),
     };
     let defs = io_defs(
         r.min_blocks.map(|v| ("CMX_RED_MIN_BLK", v as usize)),
@@ -342,7 +354,9 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, 32)?;
+    let (first, mut group, y_bf16) = mxfp8_siblings(tree, at, 16, 32, 0)?;
+    let split_32 = group.len() >= 5 && group.len() % 4 == 1;
+    group.truncate(if split_32 { 3 } else { 4 });
     let (m, k, x, bf) = (first.m, first.k, first.x, first.x_bf16);
     let tune = prefill_knobs(tree, m);
     let planar = first.form.name() == "mxfp8p" && k.is_multiple_of(256);
@@ -352,7 +366,7 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let (mut ns, count) = ([0usize; 3], group.len());
+    let (mut ns, count) = ([0usize; 4], group.len());
     let mut reads = vec![Read::Draft(0)];
     for (i, &(_, w, n)) in group.iter().enumerate() {
         ns[i] = n;
@@ -385,8 +399,9 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mm = CudaMxfp8Multi {
         count: count as u8,
         ws,
-        ws_w_stages: if ws { tune.ws_w_stages } else { 0 },
+        ws_w_stages: if ws && flat == 0 { tune.ws_w_stages } else { 0 },
         ws_swiz: if ws { tune.ws_swiz } else { 0 },
+        ws_band: if ws { tune.ws_band } else { 0 },
         units: tree.units,
         m,
         ns,

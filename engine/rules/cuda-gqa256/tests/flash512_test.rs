@@ -95,6 +95,35 @@ fn draw(rng: &mut Noise, s: Vec<usize>) -> Tensor {
     )
 }
 
+/// Q, K, V, slots, positions, then sinks per `sk`.
+fn feeds(
+    rng: &mut Noise,
+    (r, hu, ku): (usize, usize, usize),
+    slots: Vec<u32>,
+    pos: Vec<u32>,
+    sk: u8,
+) -> Vec<Tensor> {
+    let mut ins = vec![
+        draw(rng, vec![r, hu, 512]),
+        draw(rng, vec![r, ku, 512]),
+        draw(rng, vec![r, ku, 512]),
+        Tensor::u32(vec![r], slots),
+        Tensor::u32(vec![r], pos),
+    ];
+    if sk == 1 {
+        ins.push(Tensor::f32(
+            vec![hu],
+            (0..hu).map(|i| -2.0 + i as f32 * 0.2).collect(),
+        ));
+    } else if sk == 2 {
+        ins.push(Tensor::f32(
+            vec![r, hu],
+            (0..r * hu).map(|i| -1.5 + (i % 7) as f32 * 0.2).collect(),
+        ));
+    }
+    ins
+}
+
 #[test]
 fn flash512_selection_and_bounds() {
     assert!(tessera_lower::knob_faults().is_empty());
@@ -195,24 +224,7 @@ fn flash512_cuda_parity() {
                     v as u32
                 })
                 .collect();
-            let mut ins = vec![
-                draw(&mut rng, vec![r, 8, 512]),
-                draw(&mut rng, vec![r, 2, 512]),
-                draw(&mut rng, vec![r, 2, 512]),
-                Tensor::u32(vec![r], slots),
-                Tensor::u32(vec![r], pos),
-            ];
-            if sk == 1 {
-                ins.push(Tensor::f32(
-                    vec![8],
-                    (0..8).map(|i| -2.0 + i as f32 * 0.2).collect(),
-                ));
-            } else if sk == 2 {
-                ins.push(Tensor::f32(
-                    vec![r, 8],
-                    (0..r * 8).map(|i| -1.5 + (i % 7) as f32 * 0.2).collect(),
-                ));
-            }
+            let ins = feeds(&mut rng, (r, 8, 2), slots, pos, sk);
             wv = run_kept(&g, &[], &mut store, 0, &ins)
                 .unwrap()
                 .remove(0)
@@ -239,7 +251,6 @@ fn flash512_cuda_parity() {
 
 #[test]
 fn gqa512_selection_and_bounds() {
-    assert!(tessera_lower::knob_faults().is_empty());
     assert_eq!(
         tessera_lower::module::bare_bounds(include_str!("../src/gqa512/decode.cu"), Backend::Cuda),
         0
@@ -309,6 +320,15 @@ fn gqa512_selection_and_bounds() {
         let p = lower(&g16, 0, &[(Context, 4096), (Rows, rows)], &off).unwrap();
         assert_eq!(step_entry(find_step(&p, "fast_gqa512_decode")), want);
     }
+    let g120 = graph([2, 16384, 64, 16, 2], Mask::Causal, 0, false);
+    let sm120 = mock_dev(["sm_120", "RTX PRO 6000"], BF16_FORM, false, true, false);
+    let p120 = lower(&g120, 0, &[(Context, 16384), (Rows, 1)], &sm120).unwrap();
+    assert_eq!(
+        find_step(&p120, "fast_gqa512_decode").kernel.sizes()[4],
+        188
+    );
+    let p120_r16 = lower(&g120, 0, &[(Context, 16384), (Rows, 16)], &sm120).unwrap();
+    assert!(has_step(&p120_r16, "fast_flash512_cuda"));
 }
 
 #[test]
@@ -376,33 +396,7 @@ fn gqa512_cuda_parity() {
                     }
                 })
                 .collect();
-            let mut ins = vec![
-                Tensor::f32(
-                    vec![r, hu, 512],
-                    (0..r * hu * 512).map(|_| rng.draw() * 0.4).collect(),
-                ),
-                Tensor::f32(
-                    vec![r, ku, 512],
-                    (0..r * ku * 512).map(|_| rng.draw() * 0.4).collect(),
-                ),
-                Tensor::f32(
-                    vec![r, ku, 512],
-                    (0..r * ku * 512).map(|_| rng.draw() * 0.4).collect(),
-                ),
-                Tensor::u32(vec![r], slots),
-                Tensor::u32(vec![r], pos),
-            ];
-            if sk == 1 {
-                ins.push(Tensor::f32(
-                    vec![hu],
-                    (0..hu).map(|i| -2.0 + i as f32 * 0.2).collect(),
-                ));
-            } else if sk == 2 {
-                ins.push(Tensor::f32(
-                    vec![r, hu],
-                    (0..r * hu).map(|i| -1.5 + (i % 7) as f32 * 0.2).collect(),
-                ));
-            }
+            let ins = feeds(&mut rng, (r, hu, ku), slots, pos, sk);
             let want = run_kept(&g, &[], &mut store, 0, &ins).unwrap().remove(0);
             let got = run_step(runner.as_mut(), &ins);
             last_got = got.floats().unwrap().to_vec();

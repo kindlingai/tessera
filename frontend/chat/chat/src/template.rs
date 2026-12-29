@@ -8,6 +8,7 @@ use minijinja_contrib::pycompat::unknown_method_callback;
 use serde::{Deserialize, Serialize};
 use serde_json::ser::{CompactFormatter, Formatter};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::error::Error;
 use std::io;
 use std::path::Path;
@@ -720,15 +721,20 @@ impl Template {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<String, minijinja::Error> {
-        match self.render_raw(messages, options) {
-            Err(e) if e.kind() == minijinja::ErrorKind::InvalidOperation => {
-                // Some templates join arguments to text: retry with JSON text.
-                let Some(texts) = text_arguments(messages) else {
-                    return Err(e);
-                };
-                self.render_raw(&texts, options).or(Err(e))
-            }
-            other => other,
+        use ErrorKind::{InvalidOperation, UnknownMethod};
+        let e = match self.render_raw(messages, options) {
+            Err(e) if matches!(e.kind(), InvalidOperation | UnknownMethod) => e,
+            other => return other,
+        };
+        // Some templates join arguments to text: retry with JSON text.
+        let texts = text_arguments(messages);
+        if let Some(Ok(text)) = texts.map(|m| self.render_raw(&m, options)) {
+            return Ok(text);
+        }
+        // Some templates need string content: retry with empty strings.
+        match crate::parts::empty_content(messages) {
+            Some(filled) => self.render_raw_retry(&filled, options).or(Err(e)),
+            None => Err(e),
         }
     }
 
@@ -771,8 +777,7 @@ impl Template {
                 ));
             }
         }
-        let base = "[[tessera_img_slot_";
-        let prefix = format!("{base}{}", "_".repeat(free_run(messages, base)));
+        let prefix = free_prefix(messages, "[[tessera_img_slot_");
         let sub = with_sentinels(messages, &prefix);
         let mut fallback = options.clone();
         if fallback.think.is_none() && self.flags.closes_open_think {
@@ -902,16 +907,19 @@ fn has_text(messages: &[Message], needle: &str) -> bool {
     texts(messages).any(|s| s.contains(needle))
 }
 
-/// One more `_` than any run after `base` in the texts.
-fn free_run(messages: &[Message], base: &str) -> usize {
-    let mut most = 0;
+/// `base` plus the lowest hex count unused after it.
+fn free_prefix(messages: &[Message], base: &str) -> String {
+    let mut taken = HashSet::new();
     for text in texts(messages) {
         for (at, _) in text.match_indices(base) {
-            let tail = &text.as_bytes()[at + base.len()..];
-            most = most.max(1 + tail.iter().take_while(|&&b| b == b'_').count());
+            taken.extend(text.as_bytes()[at + base.len()..].get(..16));
         }
     }
-    most
+    let mut count = 0u64;
+    while taken.contains(format!("{count:016x}").as_bytes()) {
+        count += 1;
+    }
+    format!("{base}{count:016x}_")
 }
 
 fn count_images(messages: &[Message]) -> usize {

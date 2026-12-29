@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::{Component::Normal, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tessera_tasks::Error;
@@ -120,7 +120,7 @@ pub(crate) fn parse(rest: &[String]) -> Result<Args, Stop> {
         }
     }
     let mode = match host {
-        Some(host) if !command.is_empty() => Mode::Run { host, command },
+        Some(host) if !command.is_empty() && !host.starts_with('-') => Mode::Run { host, command },
         None if !hosts.is_empty() => Mode::Copy(hosts),
         _ => return Err(Stop::Usage),
     };
@@ -585,11 +585,16 @@ fn stage_arg(
     Ok(format!("{prefix}{remote}{suffix}"))
 }
 
+/// Whether a remote `name` stays inside the local folder.
+pub(crate) fn inside(name: &str) -> bool {
+    !name.is_empty() && Path::new(name).components().all(|c| matches!(c, Normal(_)))
+}
+
 fn sync_siblings(host: &str, s: &Staged, skip: Option<&str>) -> Result<(), String> {
     let sd = quote(&s.slot_dir);
     let list = shell(host, &format!("ls -1A {sd} 2>/dev/null || true"))?;
     let base = s.local.parent().unwrap_or_else(|| Path::new(""));
-    for entry in list.lines().filter(|l| !l.is_empty()) {
+    for entry in list.lines().filter(|l| inside(l)) {
         if skip == Some(entry) {
             continue;
         }
@@ -599,12 +604,7 @@ fn sync_siblings(host: &str, s: &Staged, skip: Option<&str>) -> Result<(), Strin
             &format!("test -f {} && echo y || true", quote(&remote)),
         )?;
         if is_file == "y" {
-            let local = if base.as_os_str().is_empty() {
-                PathBuf::from(entry)
-            } else {
-                base.join(entry)
-            };
-            get_file(host, &remote, &local)?;
+            get_file(host, &remote, &base.join(entry))?;
         }
     }
     Ok(())
@@ -642,7 +642,7 @@ fn sync_slot(host: &str, marker: &str, s: &Staged) -> Result<(), String> {
             )?;
             let prefix = format!("{}/", s.remote);
             for path in found.lines().filter(|l| !l.is_empty()) {
-                if let Some(rel) = path.strip_prefix(&prefix) {
+                if let Some(rel) = path.strip_prefix(&prefix).filter(|r| inside(r)) {
                     get_file(host, path, &s.local.join(rel))?;
                 }
             }
@@ -746,18 +746,18 @@ pub(crate) fn run_with_sink(
         return Err(Stop::Failed(e));
     }
     let exec_res = exec_remote(host, bin, &rewritten, sink);
-    let mut sync_err = None;
+    let mut synced = Ok(());
     for slot in &staged {
         if let Err(e) = sync_slot(host, &marker, slot) {
-            sync_err = Some(e);
+            synced = Err(format!("{e}, outputs kept in {host}:{run_dir}"));
             break;
         }
     }
-    let _ = shell(host, &format!("rm -rf {}", quote(&run_dir)));
-    let code = exec_res.map_err(Stop::Failed)?;
-    if let Some(e) = sync_err {
-        return Err(Stop::Failed(e));
+    if synced.is_ok() {
+        let _ = shell(host, &format!("rm -rf {}", quote(&run_dir)));
     }
+    let code = exec_res.map_err(Stop::Failed)?;
+    synced.map_err(Stop::Failed)?;
     if code == 0 {
         Ok(())
     } else {

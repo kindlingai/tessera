@@ -2,6 +2,7 @@
 
 use crate::{Error, Kept};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_settings::Settings;
 pub use tessera_kv::{Lanes, LanesSnapshot};
 use tessera_kv::{PageCopy, RunId};
 use tessera_lower::{Device, Plan, Recipe};
@@ -36,8 +37,8 @@ pub fn plan_lanes(plan: &Plan, page: Option<usize>, slots: usize) -> Option<Lane
     })
 }
 
-/// Initial physical paged KV rows on Metal before growing.
-const INITIAL_DYNAMIC_KV_ROWS: usize = 32_768;
+/// Initial physical paged KV rows before growing.
+pub const INITIAL_DYNAMIC_KV_ROWS: usize = 32_768;
 
 /// Computes `(initial_alloc_rows, min_pool_pages, max_pool_pages)` for paged layouts.
 pub fn dynamic_kv_bounds(
@@ -45,6 +46,23 @@ pub fn dynamic_kv_bounds(
     slots: usize,
     context: usize,
     device: &Device,
+    settings: &Settings,
+) -> (Option<usize>, usize, usize) {
+    let integrated = match device.platform.backend.as_str() {
+        "metal" | tessera_lower::LowerPlatform::HOST => true,
+        _ if !settings.weight_streaming => false,
+        _ => tessera_run::sizer::platform(settings).integrated,
+    };
+    bounds_on(recipe, slots, context, device, settings, integrated)
+}
+
+pub(crate) fn bounds_on(
+    recipe: &Recipe,
+    slots: usize,
+    context: usize,
+    device: &Device,
+    settings: &Settings,
+    integrated: bool,
 ) -> (Option<usize>, usize, usize) {
     let Some(page) = recipe.kept.page() else {
         return (None, 0, 0);
@@ -64,8 +82,15 @@ pub fn dynamic_kv_bounds(
         let min_pages = explicit.max(page).div_ceil(page).min(max_pages);
         return (Some(min_pages * page), min_pages, max_pages);
     }
-    if device.platform.backend == "metal" && max_pages > INITIAL_DYNAMIC_KV_ROWS / page {
-        let min_pages = INITIAL_DYNAMIC_KV_ROWS.div_ceil(page).min(max_pages);
+    let init_rows = recipe
+        .shape
+        .read_opt("kv", "initial_rows", None, &[])
+        .unwrap_or(INITIAL_DYNAMIC_KV_ROWS)
+        .max(page);
+    let min_pages = init_rows.div_ceil(page);
+    let attic = settings.attic.is_some();
+    let discrete_paging = !integrated && settings.weight_streaming;
+    if !attic && !discrete_paging && max_pages > min_pages {
         return (Some(min_pages * page), min_pages, max_pages);
     }
     (None, max_pages, max_pages)

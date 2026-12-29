@@ -3,15 +3,15 @@
 use super::admit::Headroom;
 use super::mode::Lone;
 use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
-use crate::batch_dual::round::{Round, SlotDraft};
-use crate::suffix::SuffixCfg;
+use crate::batch_dual::round::{Round, RoundDraft, SlotDraft};
+use crate::suffix::{DEFAULT_WIDE_CONF, SuffixCfg};
 use tessera_speculate_core::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
 };
 use tessera_speculate_core::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
-use tessera_speculate_core::spec_len::LoadDepth;
 pub use tessera_speculate_core::spec_len::is_live_spec;
+use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_lower::knob_table! {
@@ -53,6 +53,10 @@ tessera_lower::knob_table! {
     draft_chain = 1, knob 1..=3;
     chain_conf = 50, knob 0..=100;
     chain_refill = 0, knob 0..=1;
+    // Max active slots that run draft chaining (0 = unlimited).
+    chain_max_batch = 0, knob 0..=65_536;
+    wide_block = 0, knob 0..=15;
+    wide_conf = DEFAULT_WIDE_CONF, knob 0..=100;
     max_k = 0, knob 0..=15;
     lp_scale = 1000, knob 250..=4000;
     cal_prior = 4000, knob 100..=64_000;
@@ -200,6 +204,8 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
     let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
     let probe = r.draft.load().map_or(0, |l| l.probe());
     let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
+    let chain_max_batch = r.draft.chain_max_batch().map_or(0, |m| *m);
+    let wide_conf = r.draft.wide_conf().map_or(DEFAULT_WIDE_CONF, |w| *w);
     let core = &r.core;
     Policy {
         chunk: core.prefill_chunk,
@@ -214,6 +220,8 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         draft_off: core.draft_off,
         headroom: core.headroom,
         chain_cfg,
+        chain_max_batch,
+        wide_conf,
     }
 }
 
@@ -228,6 +236,12 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     if let Some(chain) = r.draft.chain() {
         *chain = policy.chain_cfg;
     }
+    if let Some(max_batch) = r.draft.chain_max_batch() {
+        *max_batch = policy.chain_max_batch;
+    }
+    if let Some(wide_conf) = r.draft.wide_conf() {
+        *wide_conf = policy.wide_conf;
+    }
     let core = &mut r.core;
     core.prefill_chunk = policy.chunk;
     core.prefill_rows = (policy.prefill_rows > 0).then_some(policy.prefill_rows);
@@ -239,5 +253,33 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     core.draft_off = policy.draft_off;
     if core.headroom != policy.headroom {
         core.set_headroom(policy.headroom);
+    }
+}
+
+impl<'a, D: RoundDraft<'a>> Round<'a, D> {
+    /// Takes runtime knobs. `--max-batch-rows` goes after.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.core.tune(&knob);
+        D::take_knobs(&mut self, &knob);
+        self
+    }
+
+    /// Swaps live knobs in place without dropping batch state.
+    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
+        self.core.apply_knobs(knobs, chunk);
+        D::swap_knobs(self);
+    }
+
+    /// Retunes the spec length from boot policy and knobs.
+    pub fn retune_spec_len(&mut self, timing: &StepTiming) {
+        let mut next = self
+            .cfg
+            .boot_spec
+            .tuned(&|k, n| self.core.target.knob(k, n));
+        next.sync_timing(timing);
+        if next != self.cfg.spec_len {
+            self.cfg.apply_spec_len(next);
+            self.cfg.spec_sync = true;
+        }
     }
 }

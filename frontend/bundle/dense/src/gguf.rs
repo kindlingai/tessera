@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::{Bundle, ChatConfig, Overrides, rope};
-use tessera_checkpoint::{Error as Read, Gguf, Offer, Slice};
+use tessera_checkpoint::{Error as Read, Gguf, Meta, Offer, Slice};
 use tessera_engine::decoder::{Config, Scales};
 use tessera_engine::rope_scale::{Base, Params, Scaled, scale};
 use tessera_engine::{Stack, Steps};
@@ -153,7 +153,7 @@ pub(crate) fn unweave<T: Copy>(data: &[T], rows: usize, heads: usize) -> Vec<T> 
 }
 
 /// The stack's sizes, under the file's own architecture prefix.
-fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, Failure> {
+pub(crate) fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, Failure> {
     let integer = |key: &str| {
         gguf.u64(&format!("{arch}.{key}"))
             .filter(|n| *n > 0)
@@ -172,6 +172,8 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
     };
     let head_dim = head_dim(integer("attention.key_length").ok(), hidden, heads);
     let rope_theta = float("rope.freq_base")?;
+    // Granite's multipliers, under llama.cpp's key names.
+    let scale = |key: &str| float(key).ok();
     let config = Config {
         stack: Stack {
             vocab,
@@ -191,7 +193,12 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
         eps: float("attention.layer_norm_rms_epsilon")?,
         experts: 0,
         top_k: 0,
-        scales: Scales::default(),
+        scales: Scales {
+            embed: scale("embedding_scale").unwrap_or(1.0),
+            attention: scale("attention.scale"),
+            residual: scale("residual_scale").unwrap_or(1.0),
+            logits: 1.0 / scale("logit_scale").unwrap_or(1.0),
+        },
         tied: true,
     };
     if vocab == 0
@@ -204,7 +211,7 @@ fn config(gguf: &Gguf, arch: &str, slots: u64, context: u64) -> Result<Config, F
     Ok(config)
 }
 
-fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
+pub(crate) fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
     let tokens = gguf
         .strs("tokenizer.ggml.tokens")
         .ok_or("missing tokenizer tokens")?;
@@ -219,16 +226,14 @@ fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
     }
     let mut vocab = Map::new();
     let mut added = Vec::new();
+    // Every token enters the vocab and keeps its id.
     for (id, (token, ty)) in tokens.iter().zip(types).enumerate() {
-        match ty {
-            1 => {
-                vocab.insert((*token).into(), json!(id));
-            }
-            3 | 4 => added.push(json!({
+        vocab.insert((*token).into(), json!(id));
+        if matches!(ty, 3 | 4) {
+            added.push(json!({
                 "id": id, "content": token, "special": ty == 3,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false,
-            })),
-            _ => {}
+            }));
         }
     }
     let raw = gguf
@@ -241,20 +246,67 @@ fn tokenizer(gguf: &Gguf) -> Result<Hf, Failure> {
             Ok::<_, Failure>(json!([a, b]))
         })
         .collect::<Result<Vec<Value>, _>>()?;
-    let byte = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false});
-    let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let (normalizer, pre, ignore_merges) = splits(gguf.str("tokenizer.ggml.pre"));
+    let byte = byte_level(false);
+    let post = match bos_id(gguf)? {
+        Some(id) => {
+            let bos = *tokens.get(id).ok_or("bos_token_id past the vocab")?;
+            let mut specials = Map::new();
+            specials.insert(bos.into(), json!({"id": bos, "ids": [id], "tokens": [bos]}));
+            let piece = |t: u32| json!({"SpecialToken": {"id": bos, "type_id": t}});
+            let seq = |s: &str, t: u32| json!({"Sequence": {"id": s, "type_id": t}});
+            json!({"type": "Sequence", "processors": [byte, {"type": "TemplateProcessing",
+                "single": [piece(0), seq("A", 0)],
+                "pair": [piece(0), seq("A", 0), piece(1), seq("B", 1)],
+                "special_tokens": specials}]})
+        }
+        None => byte.clone(),
+    };
     let data = json!({
         "version": "1.0", "truncation": null, "padding": null,
-        "added_tokens": added, "normalizer": {"type": "NFC"},
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false}, byte.clone()
-        ]},
-        "post_processor": byte.clone(), "decoder": byte,
+        "added_tokens": added, "normalizer": normalizer, "pre_tokenizer": pre,
+        "post_processor": post, "decoder": byte,
         "model": {"type": "BPE", "dropout": null, "unk_token": null,
             "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,
-            "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": merges}
+            "byte_fallback": false, "ignore_merges": ignore_merges, "vocab": vocab, "merges": merges}
     });
     Hf::from_json(&serde_json::to_vec(&data)?)
+}
+
+/// The BOS id, when the file sets `add_bos_token`.
+fn bos_id(gguf: &Gguf) -> Result<Option<usize>, Failure> {
+    match gguf.meta("tokenizer.ggml.add_bos_token") {
+        None | Some(Meta::Bool(false)) => Ok(None),
+        Some(Meta::Bool(true)) => {
+            let id = gguf.u64("tokenizer.ggml.bos_token_id");
+            Ok(Some(usize::try_from(id.ok_or("missing bos_token_id")?)?))
+        }
+        Some(_) => Err("invalid add_bos_token".into()),
+    }
+}
+
+/// Llama 3's split pattern, from its `tokenizer.json`.
+const LLAMA3: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Qwen2's split pattern, from its `tokenizer.json`.
+const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+fn byte_level(regex: bool) -> Value {
+    json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": regex})
+}
+
+/// Normalizer, pre-tokenizer and `ignore_merges` for `tokenizer.ggml.pre`.
+fn splits(pre: Option<&str>) -> (Value, Value, bool) {
+    let split = |pattern: &str| json!({"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": false});
+    let seq = |first: Value, regex| json!({"type": "Sequence", "pretokenizers": [first, byte_level(regex)]});
+    match pre {
+        Some("llama-bpe") => (Value::Null, seq(split(LLAMA3), false), true),
+        Some("smollm" | "refact") => {
+            let digits = json!({"type": "Digits", "individual_digits": true});
+            (Value::Null, seq(digits, true), false)
+        }
+        // Qwen2, and any value not listed above.
+        _ => (json!({"type": "NFC"}), seq(split(QWEN2), false), false),
+    }
 }
 
 /// True if the file starts with the GGUF magic.
@@ -307,7 +359,7 @@ fn load(
     };
     let chat = template.map(|s| ChatConfig {
         dir: path.parent().unwrap_or(path).to_owned(),
-        text: json!({ "chat_template": s }).to_string(),
+        text: chat_text(&gguf, s),
     });
     let mut stop = Vec::new();
     for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
@@ -343,6 +395,21 @@ fn load(
         vision: None,
         audio: None,
     })
+}
+
+/// Chat config for `template`, with the file's BOS and EOS.
+pub(crate) fn chat_text(gguf: &Gguf, template: &str) -> String {
+    let tokens = gguf.strs("tokenizer.ggml.tokens").unwrap_or_default();
+    let named = |key: &str| {
+        let id = usize::try_from(gguf.u64(key)?).ok()?;
+        tokens.get(id).copied()
+    };
+    json!({
+        "chat_template": template,
+        "bos_token": named("tokenizer.ggml.bos_token_id"),
+        "eos_token": named("tokenizer.ggml.eos_token_id"),
+    })
+    .to_string()
 }
 
 /// A head's width, where a file leaves it out.

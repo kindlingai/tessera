@@ -44,7 +44,7 @@ fn drop_page_cache(file: &fs::File, dirty: bool) {
 fn drop_page_cache(_file: &fs::File, _dirty: bool) {}
 
 fn write_page(path: &Path, data: &[u8]) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
+    let mut file = crate::file_at::private_file(path)?;
     if let Err(err) = file.write_all(data) {
         drop(file);
         let _ = fs::remove_file(path);
@@ -237,7 +237,7 @@ impl PageStore {
 
     /// Opens a page store, clearing existing pages when `!persist`.
     pub fn open_mode(dir: &Path, max_bytes: u64, persist: bool) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        crate::file_at::private_dirs(dir)?;
         let mut found: Vec<(SystemTime, PageKey, u64)> = Vec::new();
         for bucket in fs::read_dir(dir)? {
             let bucket = bucket?;
@@ -344,7 +344,7 @@ impl PageStore {
         let bit = 1u64 << (bucket & 63);
         if self.dirs[bucket >> 6] & bit == 0 {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                crate::file_at::private_dirs(parent)?;
             }
             self.dirs[bucket >> 6] |= bit;
         }
@@ -353,7 +353,7 @@ impl PageStore {
             if err.kind() == io::ErrorKind::NotFound
                 && let Some(parent) = path.parent()
             {
-                fs::create_dir_all(parent)?;
+                crate::file_at::private_dirs(parent)?;
                 write_page(&tmp, data)?;
             } else {
                 return Err(err);
@@ -614,6 +614,11 @@ pub struct KvStore {
 }
 
 impl KvStore {
+    /// Shared page keys do not carry steering identities.
+    pub fn accepts(namespace: crate::SteerNamespace) -> bool {
+        namespace == crate::SteerNamespace::default()
+    }
+
     /// Opens a tiered cache from `cfg` for `rank`/`ranks` and layout.
     pub fn open_config(
         cfg: &crate::spec::KvConfig,
@@ -638,11 +643,7 @@ impl KvStore {
             return None;
         }
         let (seed, page_bytes, state_bytes) = layout_seed(rank, ranks, page, meta, state_meta)?;
-        let state_chunks = if state_bytes == 0 {
-            0
-        } else {
-            state_bytes.div_ceil(page_bytes)
-        };
+        let state_chunks = state_bytes.div_ceil(page_bytes);
         Some(
             crate::tier::TieredStore::open_sized(cfg, rank, ranks, Some(page_bytes)).map(|store| {
                 Self {

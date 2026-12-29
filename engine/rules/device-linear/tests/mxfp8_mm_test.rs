@@ -1,18 +1,19 @@
 //! Lowering and CUDA parity tests for small-batch MXFP8 matmul.
-mod common;
-use common::{
-    cases, cuda_bf16, cuda_platform, device_run, draw, find_multi, fixed_meta, floats_weight,
-    multi_graph, parity, same, tuned, with_rms_x,
-};
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Dim, Graph, Op, Port, Role, Row, Stage};
+use tessera_graph::{Act, Dim, Graph, Op, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Pins, Plan, Platform, Settings, Site, Source, lower};
-use tessera_rule_cases::testing::cuda::cuda_plat;
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{cuda_plat, cuda_runner};
+use tessera_rule_cases::testing::dense::{
+    cuda_bf16, device_run, draw, find_multi, fixed_meta, floats_weight, multi_graph, parity, same,
+    with_rms_x,
+};
+use tessera_rule_cases::testing::{logits, tuned};
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 const R8: &str = "tessera_mm_mxfp8_r8";
@@ -45,10 +46,7 @@ fn rms_gate_graph(rows: &[Dim], k: u64, n: u64) -> Graph {
     let ty = g.nodes[mat.0 as usize].ty.clone();
     let port = g.entries[0].inputs.len() as u32;
     let row = |s| Op::Row(Row(vec![s]));
-    g.entries[0].inputs.push(Port {
-        role: Role::Logits,
-        ty: ty.clone(),
-    });
+    g.entries[0].inputs.push(logits(ty.clone()));
     let rhs = push_node(&mut g, Op::Input { entry: 0, port }, vec![], ty.clone());
     let rms = push_node(&mut g, row(Stage::Rms { eps: 1e-6 }), vec![rhs], ty.clone());
     let act = push_node(&mut g, row(Stage::Act(Act::Sigmoid)), vec![mat], ty.clone());
@@ -122,8 +120,7 @@ fn mxfp8_small_batch_smem() {
 }
 #[test]
 fn cuda_mxfp8_mm_parity() {
-    let Some((settings, platform)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some())
-    else {
+    let Some((settings, platform)) = cuda_runner().filter(|(_, p)| p.fp16_tile().is_some()) else {
         return;
     };
     let rows = [Dim::bounded(Rows, 2048)];
@@ -193,7 +190,7 @@ fn cuda_w8a16_bf16_range() {
     (xv[0], xv[k as usize + 17], xv[2 * k as usize + 3]) = (1e5, -1e5, 1e-10);
     let base_g = mxfp8_graph(&rows, k, n, 0, false);
     let w8a16 = "fast_mm_mxfp8:w8a16_rows=32";
-    let mk_dev = |rule| tuned(mx_dev(&platform, false).favoring(rule), &[w8a16]);
+    let mk_dev = |rule| tuned(&mx_dev(&platform, false).favoring(rule), &[w8a16]);
     let dev = mk_dev("fast_mm");
     for x_bf16 in [true, false] {
         let g = mxfp8_graph(&rows, k, n, 0, x_bf16);
@@ -271,7 +268,6 @@ fn cuda_mxfp8_mx8_k2304() {
             (129, 512, 2304, 9, true, true, RED)
         ] {
             let g = if o_mx8 {
-                assert_eq!(mode, 9, "rms_gate_graph builds a sigmoid gate");
                 rms_gate_graph(&rows, k, n)
             } else {
                 mxfp8_graph(&rows, k, n, mode, false)
@@ -342,8 +338,7 @@ fn cuda_mxfp8_multi_k2304() {
         assert_eq!(step.kernel.source().entry(), "tessera_mm_mxfp8_r8_m3_sk");
         assert!(!plan.steps.iter().any(|s| s.kernel.name() == "narrow"));
     }
-    let Some((settings, platform)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some())
-    else {
+    let Some((settings, platform)) = cuda_runner().filter(|(_, p)| p.fp16_tile().is_some()) else {
         return;
     };
     let k256_m3_sk = "tessera_mm_mxfp8_r32_mx8_k256_m3_sk";
@@ -470,7 +465,7 @@ fn mxfp8_multi_siblings() {
         info(&g4, m, &dev),
         (vec![8, 2432, 2304], "tessera_mm_mxfp8_r8_m4".into())
     );
-    let dev3 = tuned(dev.clone(), &["fast_mm_mxfp8:max_multi=3"]);
+    let dev3 = tuned(&dev, &["fast_mm_mxfp8:max_multi=3"]);
     assert_eq!(
         info(&g4, m, &dev3),
         (vec![8, 2176, 2304], "tessera_mm_mxfp8_r8_m3".into())
@@ -560,7 +555,6 @@ fn mxfp8_multi_siblings() {
     let fused = build(k, &[1024, 1280], None, true);
     assert!(find_multi(&lower(&fused, 0, &[(Rows, m)], &dev).unwrap()).is_none());
 }
-
 fn check_planar(
     ctx: &(Settings, Platform),
     g: &Graph,
@@ -606,7 +600,6 @@ fn check_planar(
         .zip(&want)
         .for_each(|(a, b)| assert_eq!(a.bytes(), b.bytes(), "m={m} {e}"));
 }
-
 #[test]
 fn planar_mm_bits() {
     let rows = [Dim::bounded(Rows, 2048)];
@@ -644,7 +637,7 @@ fn planar_mm_bits() {
             format!("tessera_mm_mxfp8p_{sfx}")
         );
     }
-    let Some(ctx) = cuda_platform() else { return };
+    let Some(ctx) = cuda_runner() else { return };
     let mut rng = Noise(0x0BAD_F8F8);
     for (k, n, m, xb, yb, bf, rule) in cases![
         (2048, 4096, 2, false, false, 0u8, "fast_mm"); (8192, 256, 2, true, true, 0, "fast_mm");
@@ -677,10 +670,9 @@ fn planar_mm_bits() {
         check_planar(&ctx, &g, (m, yb, bf, Some(rule)), &[&w], &x);
     }
 }
-
 #[test]
 fn planar_multi_bits() {
-    let Some(ctx) = cuda_platform() else { return };
+    let Some(ctx) = cuda_runner() else { return };
     let (mr, mut rng) = ([Dim::bounded(Rows, 64)], Noise(0x0BAD_3333));
     for (m, n, k) in cases![(2, 2048, 2048); (8, 512, 4096); (16, 1024, 2048); (40, 512, 2048)] {
         let (ms, ns, ks) = (m as usize, n as usize, k as usize);

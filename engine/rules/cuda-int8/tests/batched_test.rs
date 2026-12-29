@@ -2,13 +2,14 @@
 
 use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_mx4 as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
-use tessera_lower::{Device, Knobs, Pins, Settings, Source, lower};
+use tessera_lower::{Device, Knobs, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{
-    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, rule_steps, with_knobs,
+    assert_close, cuda_gb10, cuda_settings_strict, gpu_out, rule_steps, step_text, with_knobs,
 };
 use tessera_rule_cases::testing::picked::act_in;
 use tessera_testkit::Noise;
@@ -52,16 +53,15 @@ fn batched_lowering_and_knobs() {
         let steps = rule_steps(&p, "cuda_batched");
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].kernel.source().entry(), want);
+        assert!(steps[0].kernel.load(0).unwrap().trip.fresh > 0.0);
     }
     let g = batched_graph(15, 15, 16, 16, 6144, DType::F32);
     let ov = with_knobs(dev, "cuda_batched", &["warps=2", "cols=2", "max_mt=2"]);
     let p = lower(&g, 0, &[(Rows, 240)], &ov).unwrap();
     let stp = rule_steps(&p, "cuda_batched")[0];
     assert_eq!(stp.kernel.source().entry(), "cuda_batched_dot_m2");
-    if let Source::Fixed { text, .. } = stp.kernel.source() {
-        let s = text[tessera_device::Backend::Cuda];
-        assert!(s.contains("#define BM_WARPS 2") && s.contains("#define BM_COLS 2"));
-    }
+    let s = step_text(stp);
+    assert!(s.contains("#define BM_WARPS 2") && s.contains("#define BM_COLS 2"));
     for bad in [
         "cuda_batched:warps=0",
         "cuda_batched:cols=9",

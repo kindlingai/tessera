@@ -1,6 +1,6 @@
 //! Which retained run a prompt continues.
 
-use crate::{Pool, RunId, Tag};
+use crate::{Pool, RunId, RunKey};
 use std::collections::HashMap;
 
 struct Entry {
@@ -111,6 +111,8 @@ pub struct Prefixes {
     path: Vec<(usize, usize)>,
     stack: Vec<usize>,
     probe: usize,
+    /// Entries the last prune kept.
+    live: usize,
 }
 
 /// Fast 64-bit hash of one `grid`-token chunk.
@@ -159,7 +161,13 @@ impl Prefixes {
             path: Vec::new(),
             stack: Vec::new(),
             probe: 0,
+            live: 0,
         }
+    }
+
+    /// Retained runs the index holds, stale ones included.
+    pub fn entries(&self) -> usize {
+        self.kept.len()
     }
 
     /// Records the tokens behind a retained run's `valid` rows.
@@ -181,18 +189,21 @@ impl Prefixes {
     pub fn find(
         &mut self,
         pool: &Pool,
-        tag: Tag,
+        key: impl Into<RunKey>,
         prompt: &[u128],
         limit: usize,
     ) -> Option<(RunId, usize)> {
         if self.kept.is_empty() {
             return None;
         }
+        let key = key.into();
         let mut stale = false;
         // Sample one retained run per query to reclaim quiet evictions.
         let check = self.probe % self.kept.len();
         self.probe = self.probe.wrapping_add(1);
-        if pool.rows(self.kept[check].run).is_err() {
+        // Adopted runs leave stale entries the sample may never meet.
+        let doubled = self.kept.len() >= 2 * self.live.max(1);
+        if doubled || pool.rows(self.kept[check].run).is_err() {
             self.prune(pool);
             if self.kept.is_empty() {
                 return None;
@@ -224,7 +235,7 @@ impl Prefixes {
         let mut found = None;
         for i in (0..self.path.len()).rev() {
             let (nid, matched) = self.path[i];
-            if let Some(idx) = self.newest_in(nid, skip_child, pool, tag, &mut stale) {
+            if let Some(idx) = self.newest_in(nid, skip_child, pool, key, &mut stale) {
                 found = Some((self.kept[idx].run, matched));
                 break;
             }
@@ -239,6 +250,7 @@ impl Prefixes {
     /// Drops evicted runs and rebuilds the compressed trie.
     fn prune(&mut self, pool: &Pool) {
         self.kept.retain(|e| pool.rows(e.run).is_ok());
+        self.live = self.kept.len();
         self.nodes.clear();
         self.nodes.push(empty_node(0, 0, 0, 0));
         self.probe = 0;
@@ -319,13 +331,13 @@ impl Prefixes {
         }
     }
 
-    /// Newest entry in `root` matching `tag`, skipping `exclude`.
+    /// Newest entry in `root` matching `key`, skipping `exclude`.
     fn newest_in(
         &mut self,
         root: usize,
         exclude: Option<usize>,
         pool: &Pool,
-        tag: Tag,
+        key: RunKey,
         stale: &mut bool,
     ) -> Option<usize> {
         self.stack.clear();
@@ -340,8 +352,8 @@ impl Prefixes {
                 if best.is_some_and(|b| idx <= b) {
                     break;
                 }
-                match pool.tag(self.kept[idx].run) {
-                    Ok(t) if t == tag => {
+                match pool.key(self.kept[idx].run) {
+                    Ok(t) if t == key => {
                         best = Some(idx);
                         break;
                     }

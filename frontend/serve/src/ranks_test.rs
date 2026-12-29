@@ -17,11 +17,11 @@ fn engine(ranks: &Ranks, asks: Option<Asks>) -> Engine {
     };
     opened(ranks, joined(ranks, &settings), &settings).unwrap()
 }
-fn toy() -> Graph {
+pub(crate) fn toy() -> Graph {
     stepper::<Norm, Swiglu>(&decoder::Config::qwen3_small())
 }
 /// Joins the peers of `ranks` with default knobs.
-fn joined(ranks: &Ranks, settings: &Settings) -> Option<Links> {
+pub(crate) fn joined(ranks: &Ranks, settings: &Settings) -> Option<Links> {
     let joined = ranks.join(settings, &Default::default(), &Default::default());
     joined.unwrap()
 }
@@ -146,16 +146,13 @@ fn sizes_ranks_offline() {
     let at = (&Recipe::default(), &settings);
     let _engine = ranks.open(links, toy(), 16, at).unwrap();
     assert!(guard.sized().weights > 0);
-    // Unequal --parts size differently per rank.
+    // Unequal --parts size differently per rank after copy_topology.
     let size_part = |rank| {
-        let mut sizing = Ranks::default();
-        [
-            ("--rank", rank),
-            ("--peers", "127.0.0.1:1,127.0.0.2:1"),
-            ("--parts", "1,3"),
-        ]
-        .iter()
-        .for_each(|(f, v)| sizing.flag(f, v).unwrap());
+        let (mut prep, mut sizing) = (Ranks::default(), Ranks::default());
+        prep.flag("--rank", rank).unwrap();
+        prep.flag("--peers", "127.0.0.1:1,127.0.0.2:1").unwrap();
+        sizing.flag("--parts", "1,3").unwrap();
+        sizing.copy_topology(&prep);
         let g = tessera_engine::sizer::sizing();
         let l = joined(&sizing, &settings);
         let _e = sizing.open(l, toy(), 16, at).unwrap();
@@ -189,6 +186,22 @@ fn ranks_reload_together() {
     assert_eq!(eng.step(&rows).unwrap(), alone.step(&rows).unwrap());
     eng.dismiss().unwrap();
     assert_eq!(follower.join().unwrap().as_deref(), Some(&b"{}"[..]));
+}
+#[test]
+fn pair_flags() {
+    use tessera_engine::comm::Fabric;
+    let (mut r, mut m) = (Ranks::default(), Ranks::default());
+    let mut set = |k, v| r.flag(k, v).is_some();
+    assert!(!set("--verbs-pair", "1-2,2-3=d:1") && !set("--verbs-pair", "1-1=d:1"));
+    assert!(set("--verbs-pair", "1-2,3-4=d:1,e:2") && set("--rank", "2"));
+    assert!(r.cabled().is_err() && r.flag("--verbs", "m:1,n:2").is_some());
+    assert!(matches!(
+        r.cabled(),
+        Ok(Some(Fabric::Pair { partner: 1, .. }))
+    ));
+    assert!(r.flag("--rank", "0").is_some() && matches!(r.cabled(), Ok(Some(Fabric::Mesh(_)))));
+    assert!(m.flag("--mentat", "localhost:6379").is_some() && m.validate_mentat().is_ok());
+    assert!(m.flag("--verbs-pair", "0-1=d:1").is_some() && m.validate_mentat().is_err());
 }
 #[test]
 fn mentat_flags() {
@@ -309,38 +322,63 @@ fn syncs_memory_checks_config() {
         (e0, e1)
     };
     assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
-    // PeerLink rejects failed peers, mismatches, and dropped links.
+    // PeerLink keeps default KV and folds opt-in clamps.
     let cfg = crate::ranks::RankConfig::from_options(&base());
-    let agree = |m0: Option<&crate::ranks::RankConfig>, m1: Option<&crate::ranks::RankConfig>| {
+    let opt = crate::ranks::RankConfig {
+        clamp_kv: true,
+        ..cfg.clone()
+    };
+    let ex = |m0: Option<(&crate::ranks::RankConfig, Option<usize>)>,
+              m1: Option<(&crate::ranks::RankConfig, Option<usize>)>| {
         let [mut p0, mut p1] = pair();
         std::thread::scope(|sc| {
             let h = sc.spawn(|| {
                 p1.meet_peers(&Default::default())
                     .unwrap()
                     .unwrap()
-                    .agree(m1)
+                    .exchange_kv(m1)
             });
             (
                 p0.meet_peers(&Default::default())
                     .unwrap()
                     .unwrap()
-                    .agree(m0),
+                    .exchange_kv(m0),
                 h.join().unwrap(),
             )
         })
     };
-    assert_eq!(agree(Some(&cfg), Some(&cfg)), (Ok(()), Ok(())));
+    assert_eq!(
+        ex(Some((&cfg, None)), Some((&cfg, None))),
+        (Ok(None), Ok(None))
+    );
+    assert_eq!(
+        ex(Some((&opt, None)), Some((&opt, None))),
+        (Ok(None), Ok(None))
+    );
+    assert_eq!(
+        ex(Some((&opt, None)), Some((&opt, Some(1_966_080)))),
+        (Ok(Some(1_966_080)), Ok(Some(1_966_080)))
+    );
+    let below = ex(Some((&opt, None)), Some((&opt, Some(65_536))));
+    assert!(
+        below.0.unwrap_err().contains("max_model_len")
+            && below.1.unwrap_err().contains("max_model_len")
+    );
     for (theirs, want) in [
         (None, "rank 1"),
         (
-            Some(&crate::ranks::RankConfig {
-                kv_cache_tokens: Some(4046848),
-                ..cfg.clone()
-            }),
+            Some((
+                &crate::ranks::RankConfig {
+                    kv_cache_tokens: Some(4_046_848),
+                    ..cfg.clone()
+                },
+                None,
+            )),
             "kv_cache_tokens",
         ),
+        (Some((&opt, None)), "clamp_kv"),
     ] {
-        let (e0, e1) = agree(Some(&cfg), theirs);
+        let (e0, e1) = ex(Some((&cfg, None)), theirs);
         assert!(e0.unwrap_err().contains(want) && e1.unwrap_err().contains(want));
     }
     let [mut p0, mut p1] = pair();
@@ -349,7 +387,7 @@ fn syncs_memory_checks_config() {
         .meet_peers(&Default::default())
         .unwrap()
         .unwrap()
-        .agree(Some(&cfg))
+        .exchange_kv(Some((&cfg, None)))
         .unwrap_err();
     gone.join().unwrap();
     assert!(err.contains("preflight exchange"));
@@ -359,6 +397,7 @@ fn syncs_memory_checks_config() {
         ("max_model_len", |o| o.max_model_len = 65536),
         ("kv_cache_tokens", |o| o.kv_cache_tokens = Some(4046848)),
         ("kv_dtype", |o| o.kv_dtype = Some("bf16".into())),
+        ("clamp_kv", |o| o.clamp_kv = true),
     ] {
         let mut o1 = base();
         mutate(&mut o1);

@@ -15,8 +15,8 @@ use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::turns::{Seated, Turn};
 use tessera_engine::{
-    Batch, BoundedKvConfig, DEFAULT_RAM_CAP, Engine, Error, Fair, Graph, Parked, Pins, PleConfig,
-    PleStore, Recipe, SavedKv, Settings, Steps,
+    Batch, BoundedKvConfig, Engine, Error, Fair, Graph, Parked, Pins, PleConfig, PleStore, Recipe,
+    SavedKv, Settings, Steps,
 };
 use tessera_tasks::api::{Diarize, Recall, Score, Tune};
 use tessera_tasks::{AudioTower, Generate, Guides, Job, Queued, Steer, VisionTower};
@@ -28,6 +28,8 @@ pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
 super::serve_entry!("generate" {
     flags: &[
         Flag::switch("--guided"),
+        Flag::text("--steering-profile","<paths>"),
+        Flag::text("--steering-force","<scale>"),
         super::bounded::MODE,
         Flag::count("--bounded-kv-prefix", "<tokens>"),
         Flag::text("--bounded-kv-bias-scale", "<scale>"),
@@ -122,7 +124,7 @@ pub(super) fn resolve_kv(
         let [total, avail] = tessera_engine::sizer::host();
         let floor = (8u64 << 30).min(total / 4);
         let ranks = e.rank_count().max(1) as u64;
-        let bytes = (avail.saturating_sub(floor) / (2 * ranks)).min(DEFAULT_RAM_CAP);
+        let bytes = avail.saturating_sub(floor) / (2 * ranks);
         if bytes < (256u64 << 20) {
             return Ok(None);
         }
@@ -197,24 +199,6 @@ pub(super) fn user_rules(settings: &Settings) -> Result<Vec<tessera_bundle::name
             .and_then(|text| tessera_bundle::names::rules(&text).map_err(|e| e.to_string())),
         None => Ok(Vec::new()),
     }
-}
-
-/// Distinct prefill row buckets to warm at boot, largest first.
-pub(crate) fn warm_prefill_rows(chunk: usize, fine: bool) -> Vec<usize> {
-    if chunk <= 1 {
-        return Vec::new();
-    }
-    let mut rows = vec![chunk];
-    for r in [
-        12288usize, 8192, 6144, 4096, 3072, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024,
-        896, 768, 640, 512, 384, 256, 224, 192, 160, 128, 96, 64, 56, 48, 40, 32, 24, 16,
-    ] {
-        let fine_only = (384..=1920).contains(&r) && !r.is_multiple_of(256);
-        if r < chunk && (fine || !fine_only) && !rows.contains(&r) {
-            rows.push(r);
-        }
-    }
-    rows
 }
 
 /// Fails offline checks and mandatory OOM buckets, else warns.
@@ -335,6 +319,15 @@ pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: u
     spec_warm_rows(o.slots, draft_k, own, suf, cap)
 }
 
+/// Offline checks always cover all buckets.
+pub(super) fn warm_selection(o: &Options) -> Option<&[usize]> {
+    if tessera_engine::check::active() {
+        Some(&[])
+    } else {
+        o.warm.then_some(&o.warm_buckets)
+    }
+}
+
 /// Reports lowering on rank 0 and warms plans.
 pub(super) fn check_lowering(
     o: &Options,
@@ -343,7 +336,8 @@ pub(super) fn check_lowering(
 ) -> Result<(), String> {
     let show = !o.ranks.follows();
     let checking = tessera_engine::check::active();
-    if !(o.warm || checking || o.explain_lowering || o.require_fast_path) {
+    let selection = warm_selection(o);
+    if selection.is_none() && !o.explain_lowering && !o.require_fast_path {
         return Ok(());
     }
     let chunk = engine.chunk(o.max_batch_rows);
@@ -393,23 +387,26 @@ pub(super) fn check_lowering(
         Ok(())
     };
     agree_verdict(engine, &lowered)?;
+    let Some(only) = selection else {
+        return Ok(());
+    };
+    let selected = |r: &usize| only.is_empty() || only.contains(r);
     if !checking {
         let mut minimal = vec![("decode", 1, false, 1)];
         if chunk >= 2 {
             minimal.push(("prefill", 2, true, 2));
         }
         for (kind, rows, prefill, context) in minimal {
+            if !selected(&rows) {
+                continue;
+            }
             let w = engine.warm_minimal(rows, prefill);
             let r = warm_bucket((false, show, true), (kind, rows, context), w);
             agree_verdict(engine, &r)?;
         }
     }
     let decode = warm_rows_with(o.slots, extra_rows, |r| engine.launch_bucket(r));
-    let mut buckets: Vec<_> = warm_prefill_rows(chunk, engine.fine_prompt_rows())
-        .into_iter()
-        .map(|r| ("prefill", r, true, r))
-        .chain(decode.iter().map(|&r| ("decode", r, false, 1)))
-        .collect();
+    let mut buckets = super::warm::warm_plan_buckets(chunk, engine.fine_prompt_rows(), &decode);
     if checking {
         let deep = engine.context().min(chunk.saturating_mul(2).max(4096));
         if deep > chunk {
@@ -417,6 +414,7 @@ pub(super) fn check_lowering(
             buckets.extend(decode.iter().map(|&r| ("decode", r, false, deep)));
         }
     }
+    buckets.retain(|(_, rows, _, _)| selected(rows));
     let warming = (o.progress).step("warm plans", Unit::Items, Some(buckets.len() as u64));
     let inner = warming.progress();
     engine.building(inner.clone());
@@ -567,12 +565,12 @@ impl Source<'_> {
         let at = (recipe, &self.settings);
         let count = self.graph.weights.len() as u32;
         let mut engine = phase(progress, "compile", |_| {
-            o.ranks
-                .open_bounded(links, self.graph.clone(), o.max_model_len, at, self.bounded)
+            o.open_target(links, self.graph.clone(), at, self.bounded)
         })?;
         engine.building(progress.root());
-        let sizing = engine.device().contains("sizing");
-        if let Some(ple) = &self.ple {
+        let (sizing, mut ple_cfg) = (engine.device().contains("sizing"), self.ple.clone());
+        if let Some(ple) = &mut ple_cfg {
+            engine.size_ple(ple);
             engine
                 .reserve_ple(ple.host_bytes())
                 .map_err(|e| e.to_string())?;
@@ -585,7 +583,7 @@ impl Source<'_> {
                 .load_engine(&mut engine, progress, count)
                 .map_err(|e| e.to_string())?;
         }
-        if let Some(ple) = self.ple.clone() {
+        if let Some(ple) = ple_cfg {
             let mut store = PleStore::open(ple).map_err(|e| format!("ple store: {e}"))?;
             let _ = (!sizing).then(|| store.prewarm_direct());
             engine.try_set_ple(store).map_err(|e| e.to_string())?;
@@ -601,7 +599,6 @@ impl Source<'_> {
             self.weights
                 .load_engine(&mut engine, progress, count)
                 .map_err(|e| e.to_string())?;
-            ready_ranks(o, &mut engine, progress)?;
         }
         let reuse = o.given.contains_key("--reuse-prefix") || kv_on;
         if super::mtp::prefix_marks(o) > 0 && !(reuse && engine.marks_fit()) {
@@ -823,8 +820,12 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     };
     let seat = load.seat();
     let (mut engine, mut kv_on) = source.enter(&seat, links, &o.progress, lazy)?;
-    check_lowering(o, &mut engine, (o.slots > 1).then(|| o.slots.min(4)))?;
+    check_lowering(o, &mut engine, (o.slots > 1).then_some(o.slots))?;
     if o.ranks.follows() {
+        // Rank 0 syncs after warming, once paging ends.
+        if lazy {
+            ready_ranks(o, &mut engine, &o.progress)?;
+        }
         load.ready();
         return follow(&mut source, engine);
     }

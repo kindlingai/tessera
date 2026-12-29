@@ -3,29 +3,22 @@
 use std::slice::from_ref;
 use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_mx4 as _;
 use tessera_device_linear as _;
-use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::{DType, Dim, DimName::Rows, Graph, Op};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{ActDtype, BF16_FORM, named};
-use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Source, lower};
-use tessera_lower::{Shape, Step};
-use tessera_run_device::testing::runs;
+use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Shape, lower};
+use tessera_rule_cases::testing::cuda::{cuda_settings, find_step, gpu_out, opt_bf16_x};
+use tessera_rule_cases::testing::cuda::{step_entry, step_text};
+use tessera_rule_cases::testing::has_step;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
 
 fn graph(k: usize, n: usize, bf16: bool) -> Graph {
-    let mut g = linear(&[Dim::bounded(Rows, 4096)], k as u64, n as u64);
-    if bf16 {
-        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
-        for u in &mut g.nodes {
-            if matches!(u.op, Op::Input { port: 0, .. }) {
-                u.ty.dtype = DType::Bf16;
-            }
-        }
-    }
-    g
+    let g = linear(&[Dim::bounded(Rows, 4096)], k as u64, n as u64);
+    opt_bf16_x(g, bf16)
 }
 
 fn served(n: &str, g: usize, r: usize, k: usize) -> bool {
@@ -82,25 +75,13 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         let narrow = ours && r <= 8 && n < 16 * dev.platform.units as usize;
         assert!(hit == ours || narrow, "{name} r={r}");
         if a8 {
-            assert!(
-                plan.steps
-                    .iter()
-                    .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8")
-            );
+            assert!(has_step(&plan, "cuda_int8_g_prep_a8"));
         }
         let xin = match bf16 {
             true => Tensor::from_bytes(vec![r, k], DType::Bf16, &BF16_FORM.pack(&xr)),
             false => x,
         };
-        let mut rr = tessera_run::open(plan, set).unwrap();
-        rr.load(0, w.view()).unwrap();
-        let got = rr
-            .run(&[xin.view()])
-            .unwrap()
-            .remove(0)
-            .view()
-            .to_f32()
-            .unwrap();
+        let got = gpu_out(plan, set, &[&w], &[xin]);
         let ref_v = want[0].floats().unwrap();
         let diff = max_abs_diff(ref_v, &got);
         let limit = if a8 {
@@ -110,11 +91,6 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         };
         assert!(diff <= limit, "{name} a8={a8} r={r} diff={diff:.4}");
     }
-}
-
-fn gpu() -> Option<Settings> {
-    let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
-    runs().into_iter().find(cuda)
 }
 
 #[test]
@@ -158,11 +134,7 @@ fn int8_g_parity() {
         (2048, Some(0), None),
     ] {
         let p = lower(&graph(k, 512, false), 0, &[(Rows, 12)], &q8_dev(cs)).unwrap();
-        let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
-        let Source::Fixed { text, .. } = step.kernel.source() else {
-            panic!("expected fixed source");
-        };
-        let src = text.0[Backend::Cuda as usize];
+        let src = step_text(find_step(&p, "cuda_int8_g"));
         match want {
             Some(def) => assert!(src.contains(def), "k={k} cs={cs:?}"),
             None => assert!(
@@ -181,23 +153,21 @@ fn int8_g_parity() {
         (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_BLK 2"),
         (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 1"),
         (512, 3072, "tessera_i8g_mm", "#define I8G_SW 4"),
+        (512, 3072, "tessera_i8g_mm", "#define I8G_MM_BLK 2"),
     ];
     for &(r, n, entry, def) in cases {
         let p = lower(&graph(3072, n, false), 0, &[(Rows, r)], &q8_dev(None)).unwrap();
-        let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
-        let Source::Fixed {
-            entry: got, text, ..
-        } = step.kernel.source()
-        else {
-            panic!("expected fixed source");
-        };
-        let src = text.0[Backend::Cuda as usize];
-        assert_eq!(got, entry, "r={r} n={n}");
+        let step = find_step(&p, "cuda_int8_g");
+        let src = step_text(step);
+        assert_eq!(step_entry(step), entry, "r={r} n={n}");
         assert!(src.contains(def), "r={r} n={n} missing {def}");
+        if entry == "tessera_i8g_mm" {
+            assert_eq!(step.kernel.needs().dynamic_shared, 43_008);
+        }
     }
     check_a8_lower(&p121);
     check_picks(&p121);
-    let Some(set) = gpu() else {
+    let Some(set) = cuda_settings() else {
         return;
     };
     let mut rng = Noise(0);
@@ -212,7 +182,7 @@ fn int8_g_parity() {
 
 #[test]
 fn int8_a8_parity() {
-    let Some(set) = gpu() else {
+    let Some(set) = cuda_settings() else {
         return;
     };
     let mut rng = Noise(1);
@@ -282,17 +252,13 @@ fn check_picks(plat: &Platform) {
             .pinned(pins.clone().pin("w", named(form).unwrap()))
             .with_compute(Compute::Bf16);
         let p = lower(&graph(k, n, true), 0, &[(Rows, m as u64)], &dev).unwrap();
-        let find = |s: &&Step| s.kernel.name() == "cuda_int8_g";
-        let kernel = &p.steps.iter().find(find).unwrap().kernel;
-        let Source::Fixed { entry, text, .. } = kernel.source() else {
-            panic!("expected fixed source");
-        };
+        let step = find_step(&p, "cuda_int8_g");
         let at = format!("spark={spark} {form} {m}x{n}x{k}");
-        let src = text.0[Backend::Cuda as usize];
+        let src = step_text(step);
         assert_eq!(src.contains("#define I8G_DISCARD 1"), drops, "{at}");
-        assert_eq!(entry, format!("tessera_i8g_{tile}"), "{at}");
+        assert_eq!(step_entry(step), format!("tessera_i8g_{tile}"), "{at}");
         let grid = Shape::grid((across, down), threads);
-        assert_eq!(kernel.shape(), Some(grid), "{at}");
+        assert_eq!(step.kernel.shape(), Some(grid), "{at}");
     }
 }
 
@@ -361,23 +327,24 @@ fn check_a8_lower(plat: &Platform) {
             .with_compute([Compute::Bf16, Compute::Exact][ex as usize]);
         let p = lower(&graph(k, n, xb != 0), 0, &[(Rows, m as u64)], &dev).unwrap();
         let has_rule = p.steps.iter().any(|s| s.rule == "cuda_int8_g");
-        let has_a8 = p
-            .steps
-            .iter()
-            .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8");
+        let has_a8 = has_step(&p, "cuda_int8_g_prep_a8");
         assert_eq!((has_rule, has_a8), (wr != 0, wa != 0), "{name} {m}x{n}x{k}");
         if wa != 0 || !es.is_empty() {
-            let s = p
-                .steps
-                .iter()
-                .find(|s| s.kernel.name() == "cuda_int8_g")
-                .unwrap();
-            let Source::Fixed { entry, text, .. } = s.kernel.source() else {
-                panic!()
-            };
-            let src = text.0[Backend::Cuda as usize];
+            let s = find_step(&p, "cuda_int8_g");
+            let (entry, src) = (step_entry(s), step_text(s));
             assert_eq!(src.contains("#define I8G_A8 1"), wa != 0);
             assert!(entry.ends_with(es), "{name} {m}x{n}x{k}: {entry}");
+            if entry == "tessera_i8g_mm" && sm120 == 0 {
+                let want_mm2 = wa == 0 && m.div_ceil(128) * n.div_ceil(128) > plat.units;
+                assert_eq!(
+                    src.contains("#define I8G_MM_BLK 2"),
+                    want_mm2,
+                    "{name} {m}x{n}x{k}"
+                );
+                if want_mm2 {
+                    assert!(s.kernel.needs().dynamic_shared <= 49_152);
+                }
+            }
             if blk != 0 {
                 assert!(src.contains(&format!("#define I8G_SM_BLK {blk}")));
             }
@@ -404,4 +371,94 @@ fn check_a8_lower(plat: &Platform) {
     let p = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
     let count = |n| p.steps.iter().filter(|s| s.kernel.name() == n).count();
     assert_eq!((count("cuda_int8_g_prep_a8"), count("cuda_int8_g")), (1, 2));
+}
+
+/// 4-op HyperConn strips into L2 chunks with hoisted unpack.
+#[test]
+fn hc_l2_strip() {
+    use tessera_cuda_kernels as _;
+    use tessera_run::open;
+    use tessera_testkit::{cosine_f32, graphs::hc_strip_graph};
+    let (h, rk, pni) = (2048u64, 256u64, "cuda_hc_post_norm_inject");
+    let (i8k, umk) = ("cuda_int8_g", "cuda_hc_up_mix");
+    let (k, q8) = (4 * h as usize, named("q8_0").unwrap());
+    let g = hc_strip_graph(h, rk);
+    let mut pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
+    pins = pins.pin("w_inj", BF16_FORM).pin("w_dn", q8).pin("w_up", q8);
+    pins.act_dtypes.dense = ActDtype::Int8;
+    let mut lim = Limits::assumed();
+    (lim.group_bytes, lim.dynamic_group_bytes) = (48 << 10, 99 << 10);
+    let mut plat = Platform::host(lim);
+    (plat.backend, plat.arch, plat.name) = ("cuda".into(), "sm_121".into(), "NVIDIA GB10".into());
+    (plat.units, plat.bandwidth) = (48, 273e9);
+    let dev = Device::default().on(plat).pinned(pins.clone());
+    let dev = dev.with_compute(Compute::Bf16);
+    let low = |r, d: &Device| lower(&g, 0, &[(Rows, r)], d).unwrap();
+    let cnt = |p: &tessera_lower::Plan, n| p.steps.iter().filter(|s| s.kernel.name() == n).count();
+    let quad = |p: &_| [pni, i8k, "cuda_hc_up_mix_unpack", umk].map(|n| cnt(p, n));
+    let ent = |p, k| step_entry(find_step(p, k));
+    let has = |p, k, ds: &[&str]| ds.iter().all(|d| step_text(find_step(p, k)).contains(d));
+    let ps = low(4096, &dev);
+    assert_eq!(quad(&ps), [8, 8, 1, 8]);
+    assert_eq!(cnt(&ps, "cuda_int8_g_prep_a8"), 0);
+    let pd = ["HCP_SKIP_HN 1", "HCP_WRITE_INV_RMS 1", "HCP_CUDA_NT_HYP 0"];
+    assert!(has(&ps, pni, &pd) && has(&ps, pni, &["HCP_NORM_THREADS 256"]));
+    assert_eq!(ent(&ps, i8k), "tessera_i8g_ahead_part");
+    assert_eq!(ent(&ps, umk), "cuda_hc_up_mix_tile_rn");
+    assert!(has(&ps, i8k, &["I8G_AHEAD_PART 1", "I8G_DISCARD 1"]));
+    let ud = ["HCM_RECOMPUTE_HN 1", "HCM_HN_CACHE 0", "HCM_UNPACK 0"];
+    assert!(has(&ps, umk, &ud));
+    for r in [1920, 1792] {
+        assert_eq!(quad(&low(r, &dev)), [3, 3, 1, 3]);
+    }
+    let mut d0 = dev.clone();
+    d0.knobs.set("l2_strip:budget_mib", 0).unwrap();
+    let pb = low(4096, &d0.clone().without(umk));
+    assert!(!has(&pb, pni, &["HCP_SKIP_HN 1"]) && !has(&pb, pni, &["HCP_WRITE_INV_RMS 1"]));
+    let pf = low(4096, &d0);
+    assert_eq!(quad(&pf), [1, 1, 1, 1]);
+    assert_eq!(ent(&pf, i8k), "tessera_i8g_ahead");
+    assert_eq!(ent(&pf, umk), "cuda_hc_up_mix_tile_rn");
+    assert!(has(&pf, pni, &["HCP_WRITE_INV_RMS 1"]));
+    let Some(s) = cuda_settings() else { return };
+    let ldev = Device::guess(&s).pinned(pins).with_compute(Compute::Bf16);
+    if !ldev.platform.arch.starts_with("sm_121") {
+        return;
+    }
+    let mut l0 = ldev.clone();
+    l0.knobs.set("l2_strip:budget_mib", 0).unwrap();
+    let lp = [&ldev, &l0, &l0.clone().without(umk)].map(|d| low(4096, d));
+    assert_eq!((cnt(&lp[0], pni), cnt(&lp[1], pni)), (8, 1));
+    let mut rng = Noise(2026_0401);
+    let draw = |n, sc: f32, r: &mut Noise| (0..n).map(|_| r.draw() * sc).collect::<Vec<_>>();
+    let bf = |sh: &[usize], sc, r: &mut _| {
+        let b = BF16_FORM.pack(&draw(sh.iter().product(), sc, r));
+        Tensor::from_bytes(sh.into(), DType::Bf16, &b)
+    };
+    let q8t = |m, n, r: &mut Noise| Tensor::f32(vec![m, n], q8.roundtrip(&draw(m * n, 0.05, r)));
+    let (ru, hu) = (rk as usize, h as usize);
+    let w0 = bf(&[4, k], 0.05, &mut rng);
+    let (w1, w2) = (q8t(ru, k, &mut rng), q8t(k, ru, &mut rng));
+    let ws = [w0, w1, w2];
+    let ins = [
+        bf(&[4096, 4, hu], 0.5, &mut rng),
+        bf(&[4096, hu], 0.5, &mut rng),
+        bf(&[4096, 4], 0.5, &mut rng),
+        bf(&[k], 0.25, &mut rng),
+    ];
+    let iv: Vec<_> = ins.iter().map(Tensor::view).collect();
+    let run_p = |plan| {
+        let mut rt = open(plan, &s).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            rt.load(i as u32, w.view()).unwrap();
+        }
+        rt.run(&iv).unwrap()
+    };
+    let [os, of, ob] = lp.map(run_p);
+    let ok = |x: &[f32], y: &[f32], t| max_abs_diff(x, y) <= t && cosine_f32(x, y) >= 0.9999;
+    for (idx, tol) in [(0usize, 0.0f32), (2, 0.0), (1, 0.05)] {
+        let [a, b, c] = [&os[idx], &of[idx], &ob[idx]].map(|t| t.view().to_f32().unwrap());
+        let fin = a.iter().all(|v| v.is_finite());
+        assert!(fin && ok(&a, &b, tol) && ok(&b, &c, tol), "out {idx}");
+    }
 }

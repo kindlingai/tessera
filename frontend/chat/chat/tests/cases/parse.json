@@ -313,6 +313,29 @@
       }
     },
     {
+      "kind": "parse",
+      "name": "deepseek_stream_split_name",
+      "parser": {
+        "format": "deepseek"
+      },
+      "chunks": [
+        "<｜tool▁calls▁begin｜>",
+        "<｜tool▁call▁begin｜>",
+        "function<｜tool▁sep｜>",
+        "fetch",
+        "_url\n```json\n{}\n```<｜tool▁call▁end｜>",
+        "<｜tool▁calls▁end｜>"
+      ],
+      "want": {
+        "tool_calls": [
+          {
+            "name": "fetch_url",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
       "kind": "parser",
       "name": "ergo_parser_meta",
       "parser": {
@@ -474,6 +497,74 @@
           true
         ]
       ]
+    },
+    {
+      "kind": "parse",
+      "name": "gemma4_stream_closer_in_quoted_string",
+      "parser": {
+        "format": "gemma4"
+      },
+      "chunks": [
+        "<|tool_call>call:edit{code:\"a",
+        "<tool_call|>",
+        "b\"}<tool_call|>"
+      ],
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "edit",
+            "arguments": {
+              "code": "a<tool_call|>b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "gemma4_stream_closer_in_string",
+      "parser": {
+        "format": "gemma4"
+      },
+      "chunks": [
+        "<|tool_call>call:edit{code:<|\"|>a",
+        "<tool_call|>",
+        "b<|\"|>}<tool_call|>"
+      ],
+      "want": {
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "edit",
+            "arguments": {
+              "code": "a<tool_call|>b"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "gemma4_unclosed_string_keeps_next_call",
+      "parser": {
+        "format": "gemma4"
+      },
+      "raw": "<|tool_call>call:f{a:<|\"|>x}<tool_call|><|tool_call>call:g{b:1}<tool_call|>",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "f",
+            "arguments": "{\"a\":\"x}\""
+          },
+          {
+            "name": "g",
+            "arguments": {
+              "b": 1
+            }
+          }
+        ]
+      }
     },
     {
       "kind": "parse",
@@ -1125,6 +1216,66 @@
       }
     },
     {
+      "kind": "parse",
+      "name": "mistral5_cut_in_args",
+      "parser": {
+        "format": "mistral5"
+      },
+      "raw": "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x"
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "mistral5_stop_in_args",
+      "parser": {
+        "format": "mistral5"
+      },
+      "chunks": [
+        "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x</",
+        "s>\"}[TOOL_CALLS]note[ARGS]{\"a\": 1}",
+        "</s>"
+      ],
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write",
+            "arguments": {
+              "text": "<s>x</s>"
+            }
+          },
+          {
+            "name": "note",
+            "arguments": {
+              "a": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "mistral5_stop_in_args_no_eos",
+      "parser": {
+        "format": "mistral5"
+      },
+      "raw": "[TOOL_CALLS]write[ARGS]{\"text\": \"<s>x</s>\"}",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write",
+            "arguments": {
+              "text": "<s>x</s>"
+            }
+          }
+        ]
+      }
+    },
+    {
       "kind": "parser",
       "name": "own_template_inherits_thinking_off",
       "parser": {
@@ -1368,6 +1519,72 @@
             "name": "run",
             "arguments": {
               "flag": "Tru"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_nullable_string_args",
+      "parser": {
+        "format": "qwen35"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "set",
+            "parameters": {
+              "properties": {
+                "ver": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "note": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "zip": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "level": {
+                  "enum": [
+                    "1",
+                    "2"
+                  ]
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=set>\n<parameter=ver>\n3.10\n</parameter>\n<parameter=note>\nnull\n</parameter>\n<parameter=zip>\n12345\n</parameter>\n<parameter=level>\n2\n</parameter>\n<parameter=count>\n7\n</parameter>\n</function>\n</tool_call><|im_end|>",
+      "chunk_bytes": 1,
+      "want": {
+        "tool_calls": [
+          {
+            "name": "set",
+            "arguments": {
+              "ver": "3.10",
+              "note": null,
+              "zip": "12345",
+              "level": "2",
+              "count": 7
             }
           }
         ]

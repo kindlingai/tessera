@@ -3,9 +3,11 @@
 mod propose;
 mod wg2;
 
+pub(crate) use self::propose::chain_is_mx8;
 use self::wg2::{
-    COMMON_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS, S8_CUH,
-    S8_TOK_CUH, WG2_CUH, pf_dyn_needs, pf_load, pf_mx8_codes, pf_wg2_needs, prep_smem,
+    COMMON_CUH, F16_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS,
+    S8_CUH, S8_TOK_CUH, TMA_CUH, WG2_CUH, f16_dyn_needs, f16_tma_dyn_smem, pf_dyn_needs, pf_load,
+    pf_mx8_codes, pf_wg2_needs, prep_smem,
 };
 pub(crate) use self::wg2::{pf_pick_for, push_pf_prune};
 use super::{
@@ -47,6 +49,8 @@ tessera_device::device_module!(
                 "moe_prefill_order.cuh",
                 include_str!("moe_prefill_order.cuh")
             ),
+            ("moe_prefill_tma.cuh", TMA_CUH),
+            ("moe_prefill_f16.cuh", F16_CUH),
             ("moe_prefill_common.cuh", COMMON_CUH),
             ("moe_prefill_s8.cuh", S8_CUH),
             ("moe_prefill_s8_tok.cuh", S8_TOK_CUH),
@@ -100,6 +104,7 @@ tessera_lower::knob_table! {
     batch_bm32_max_rpe = 16, knob 0..=64;
     fuse_wide_max_rpe = 0, knob 0..=32;
     w_tma = 0, knob 0..=1;
+    down_w_tma, knob 0..=1, unset;
     down_pipe_w = 0, knob 0..=1;
     down_btab_l1 = 0, knob 0..=1;
     down_acc = 0, knob 0..=2;
@@ -111,9 +116,16 @@ tessera_lower::knob_table! {
     bm = 32, chip "sm_70";
     min_rows_per_expert = 1, chip "sm_120";
     min_rows_per_expert_f16 = 2, chip "sm_120";
+    down_swizzle = 1, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";
     bm32_max_rpe = 6, chip "sm_120";
     fuse_f16_max_rpe = 24, chip "sm_120";
+    down_pipe_w = 1, chip "sm_120";
+    down_btab_l1 = 1, chip "sm_120";
+    w_tma = 1, chip "sm_120";
+    fuse_q7x = 0, chip "sm_120";
+    q7x_smem_max_bm = 32, chip "sm_120";
+    q7x_fc1_blocks = 3, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     int8_min_rpe = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
@@ -361,15 +373,28 @@ fn pf_source(
     let (o, m) = (b.down_opts, b.mx8);
     add(o & 1 != 0 && m && kind == 3 && b.bm >= 64, "PF_PIPE_W", 1);
     add(o & 2 != 0 && m && kind >= 3, "PF_BTAB_CA", 1);
-    add(o & 16 != 0 && b.int8 && kind >= 2, "PF_W_TMA", 1);
+    let f16_tma = !m && (o & 16) != 0 && kind >= 2 && !(kind == 2 && extra != 0);
+    add(
+        (o & 16 != 0 && b.int8 && kind >= 2) || f16_tma,
+        "PF_W_TMA",
+        1,
+    );
+    add(
+        f16_tma && b.bm == 64 && wide_k2_def(codes).is_none(),
+        "PF_DYN_SMEM",
+        1,
+    );
+    if kind > 1
+        && (p.k2_gen || p.k2.is_none())
+        && let Some((def, _, _)) = wide_k2_def(codes)
+    {
+        add(true, def, 1);
+    }
     if kind > 1 && p.k2_gen {
         let (k2, book) = codes[0];
         let same_b = codes.iter().all(|&(_, b)| b == book);
         let same_k = k2 != 0 && codes.iter().all(|&(k, _)| k == k2);
         add(true, "PF_ONLY_K2_GEN", 1);
-        if let Some((def, _, _)) = wide_k2_def(codes) {
-            add(true, def, 1);
-        }
         add(same_b, "PF_K2_BOOK", book as usize);
         add(same_k, "PF_K2_BITS", k2 as usize);
     } else if kind > 1 {
@@ -410,9 +435,17 @@ fn fc1_key(k: &PfFc1) -> u64 {
         (k.forms.0.name(), k.forms.1.name()),
     ))
 }
+fn fc1_f16_tma(k: &PfFc1) -> bool {
+    !k.b.mx8 && !k.tok_prep && k.fuse_prep == 0 && (k.b.down_opts & 16) != 0
+}
 fn fc1_needs(k: &PfFc1) -> Needs {
+    if fc1_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&k.codes).is_none() {
+        return f16_dyn_needs(256, f16_tma_dyn_smem(0, &k.codes, k.b.bm));
+    }
     let tma_pad = if k.b.wg2() && k.b.int8 && k.tok_prep && (k.b.down_opts & 16) != 0 {
         32
+    } else if fc1_f16_tma(k) {
+        16
     } else {
         0
     };
@@ -547,12 +580,16 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let th = k.b.threads();
-    let smem = fc1_entry(k).smem
-        + if k.b.wg2() {
-            PF_WG2_FC1_STATIC
-        } else {
-            usize::from(fused) * (k.b.bm * 4 + 1024)
-        };
+    let smem = if fc1_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&k.codes).is_none() {
+        256 + f16_tma_dyn_smem(0, &k.codes, k.b.bm)
+    } else {
+        fc1_entry(k).smem
+            + if k.b.wg2() {
+                PF_WG2_FC1_STATIC
+            } else {
+                usize::from(fused) * (k.b.bm * 4 + 1024)
+            }
+    };
     pf_load(
         reads,
         (bpe * packed_rows * k.ffn) as f64,
@@ -599,13 +636,37 @@ fn down_threads(k: &PfDown) -> usize {
         THREADS
     }
 }
+fn down_f16_tma(k: &PfDown) -> bool {
+    !k.b.mx8 && (k.b.down_opts & 16) != 0
+}
+fn down_smem_bytes(k: &PfDown) -> usize {
+    let tma = k.b.int8 && (k.b.down_opts & 16) != 0;
+    if tma
+        && !k.dual_ob
+        && !k.b.wg2()
+        && k.b.bm == 64
+        && k.code == (9, 3)
+        && k.dn1_blk.or(k.b.min_blocks).is_none_or(|b| b >= 3)
+    {
+        let ww = 256 * 9;
+        let stride = (k.b.bm / 8) * 264;
+        let k_bytes = (stride + 2 * ww) * 4;
+        let ep_bytes = k.b.bm.min(32) * 132 * 4 + 2 * k.b.bm * 4;
+        return k_bytes.max(ep_bytes) + 96 + 2 * k.b.bm * 4;
+    }
+    down_entry(k).smem
+}
 fn down_needs(k: &PfDown) -> Needs {
-    let tma_pad = if k.b.int8 && (k.b.down_opts & 16) != 0 {
+    if down_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&[k.code]).is_none() {
+        let slot = 3 + usize::from(k.dual_ob);
+        return f16_dyn_needs(640, f16_tma_dyn_smem(slot, &[k.code], k.b.bm));
+    }
+    let tma_pad = if (k.b.int8 || !k.b.mx8) && (k.b.down_opts & 16) != 0 {
         if down_is_wg2(k) { 32 } else { 16 }
     } else {
         0
     };
-    let bytes = down_entry(k).smem + tma_pad;
+    let bytes = down_smem_bytes(k) + tma_pad;
     if k.b.wg2() {
         pf_dyn_needs(down_threads(k), PF_WG2_DOWN_STATIC, bytes)
     } else {
@@ -743,7 +804,11 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
             across * tiles * th,
             th,
             k.ffn / BLOCK,
-            down_entry(k).smem + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC,
+            if down_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&[k.code]).is_none() {
+                640 + f16_tma_dyn_smem(3 + usize::from(k.dual_ob), &[k.code], k.b.bm)
+            } else {
+                down_smem_bytes(k) + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC
+            },
             if k.dual_ob { 4 } else { 2 } * k.b.bm * BLOCK * BLOCK / th,
         ],
         k.fp8_cost,

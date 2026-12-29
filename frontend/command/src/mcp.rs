@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
-use tessera_tasks::task::{Chat, Collect, Role, Run, Sink, Task};
+use tessera_tasks::task::{Chat, Cli, Collect, Field, Role, Run, Sink, Task};
 
 /// Protocol versions it answers. The first is the default.
 const VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -108,9 +108,13 @@ impl Servers {
 
 /// A fresh directory under `temp`, closed to other users.
 fn private_dir(temp: &Path, stem: &str) -> std::io::Result<std::path::PathBuf> {
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut b = builder;
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b
+    };
     let mut n = 0;
     loop {
         let dir = temp.join(format!("{stem}-{n}"));
@@ -372,6 +376,19 @@ fn run_entry(
         return servers
             .start(flags, &words, out)
             .map_err(|e| Stop::Failed(e.to_string()));
+    }
+    // CLI-only flags are unknown to tool calls.
+    let seen: Vec<Field> = entry
+        .fields
+        .iter()
+        .filter(|f| f.tool || f.role == Role::Extra)
+        .copied()
+        .collect();
+    // Extras alone, so a dangling value flag keeps the prompt.
+    if let Err(e) = Cli::split(extra, &seen, &entry.takes)
+        && !e.is_help()
+    {
+        return Err(Stop::Tasks(Some(format!("{}: {e}", entry.name))));
     }
     (entry.call)(origin, &words, out)
 }

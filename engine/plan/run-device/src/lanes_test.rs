@@ -2,12 +2,13 @@ use crate::lanes::{LaneSync, Lending, Source as LaneSource};
 use crate::paged_test::{ar_step, dl};
 use crate::tiny_test::{kept_info, lock_ctx, step_of};
 use tessera_gpukit::device::Device;
-use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::{Map, Stage};
 use tessera_lower::{
     ByBackend, Home, Keeping, Kernel, KernelRef, Launch, Op, Selected, Slot, Source, Step, Val,
     Value, assign,
 };
+use tessera_run::testing::op;
+pub(crate) use tessera_run::testing::value as val;
 use tessera_steps::paging::TABLE;
 
 fn dummy(lane: u8, reads: Vec<Slot>, write: Slot) -> Step {
@@ -37,10 +38,9 @@ fn leading_comm_forks() {
 }
 #[test]
 fn collectives_serialize() {
-    let ar = |lane, r, w| {
-        let mut s = ar_step(r, w);
-        s.lane = lane;
-        s
+    let ar = |lane, r, w| Step {
+        lane,
+        ..ar_step(r, w)
     };
     let [s0, s1, s2, s3] = [0, 1, 2, 3].map(|b| Slot::floats(b, 4));
     let steps = vec![ar(1, s0, s1), ar(0, s2, s3)];
@@ -79,24 +79,13 @@ impl Kernel for StubCommit {
         self.no_spare
     }
 }
-pub(crate) fn val(len: usize, home: Home) -> Value {
-    Value {
-        len,
-        home,
-        zone: 0,
-        form: F32_FORM,
-        share: None,
-        dims: 1,
-        shape: [len as u32, 0, 0, 0],
-        bytes: None,
-    }
-}
 fn kept(index: u32, len: usize) -> Value {
     let info = kept_info(1, 1, len as u32, 0);
     let h = Home::Kept {
         index,
         room: len,
         info,
+        pool_max_pages: 0,
     };
     val(len, h)
 }
@@ -108,15 +97,8 @@ pub(crate) fn peek(name: &'static str, no_spare: bool, reads: Vec<Val>, write: V
         side_route: false,
     });
     Op {
-        kernel,
         rule: name,
-        site: None,
-        reads,
-        write,
-        also: vec![],
-        counters: 0,
-        covers: vec![],
-        zone: 0,
+        ..op(kernel, reads, write)
     }
 }
 #[test]
@@ -152,6 +134,40 @@ fn commit_shared() {
     let g = check(g_vs, g_ops, Val(5));
     assert!(g[0].also == [g[0].reads[2], g[0].reads[1]]);
     assert!(g[1].also == [g[1].reads[2], g[1].reads[1]]);
+    let make = |n: usize| {
+        let mut vs = vec![val(64, Home::Input(0))];
+        let mut ops = Vec::new();
+        for i in 0..n {
+            let (k, o) = (Val(vs.len() as u32), Val(vs.len() as u32 + 1));
+            vs.extend([kept(i as u32, 64), val(64, Home::Temp)]);
+            ops.push(dc(vec![Val(0), k], o));
+        }
+        let sel = Selected {
+            values: vs,
+            ops,
+            inputs: vec![Val(0)],
+            outputs: vec![(Val((2 * n) as u32), vec![64])],
+            ..Selected::default()
+        };
+        let order: Vec<usize> = (0..n).collect();
+        let p = assign(&sel, &order);
+        assert_eq!(
+            tessera_steps::assign::scratch_bytes(&sel, &order),
+            p.scratch()
+        );
+        p
+    };
+    let (p4, p8) = (make(4), make(8));
+    assert_eq!(p8.scratch(), p4.scratch());
+    let c8 = &p8.steps[p8.commit()];
+    for i in 0..4 {
+        assert_eq!(c8[i].write.offset, c8[i + 4].write.offset);
+        assert!(c8[i].write.offset != p8.outputs[0].slot.offset);
+        for j in (i + 1)..4 {
+            assert_ne!(c8[i].write.offset, c8[j].write.offset);
+        }
+    }
+    assert!(LaneSync::plan(c8, false).waits.iter().all(Vec::is_empty));
 }
 #[test]
 fn lending_edges() {

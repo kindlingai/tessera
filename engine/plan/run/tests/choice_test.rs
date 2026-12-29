@@ -9,7 +9,7 @@ use tessera_lower::{
     Tree, explain, lower, select,
 };
 use tessera_lower::{Pins, Term, sites};
-use tessera_run::testing::{host, step};
+use tessera_run::testing::{host, names, step};
 use tessera_testkit::graphs::{floats, push_node};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role, Vector, Weights, declare, each};
 
@@ -124,10 +124,6 @@ fn chain() -> Graph {
 
 fn plan(device: &Device) -> Plan {
     lower(&chain(), 0, &SIZES, device).unwrap()
-}
-
-fn names(plan: &Plan) -> Vec<&'static str> {
-    plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
 /// A device where only `cheap` and `dear` apply.
@@ -274,51 +270,6 @@ fn tagged(entry: &'static str, made: bool, rule: &'static str, site: &str) -> St
         site: Some(site.into()),
         ..step(kernel, Vec::new(), Slot::floats(0, 8))
     }
-}
-
-#[test]
-fn key_and_ranks_attrs() {
-    use tessera_gpukit::device::KernelAttrs;
-    use tessera_run::{Profile, Ranks, Spent};
-    let mk = |entry, rule, site| tagged(entry, false, rule, site);
-    let k0 = Profile::key(&mk("mm_r8", "fast", "matmul [8]"));
-    let k1 = Profile::key(&mk("mm_r16", "fast", "matmul [8]"));
-    let k2 = Profile::key(&mk("mm_r8", "alt", "matmul [8]"));
-    let k3 = Profile::key(&mk("mm_r8", "fast", "matmul [16]"));
-    assert_eq!(k0.split(' ').next(), Some("fast_mm"));
-    assert!(k0 != k1 && k0 != k2 && k0 != k3);
-    assert!(k0.contains("mm_r8 | fast | matmul [8]"), "{k0}");
-    let mut r0 = Profile::default();
-    let mut r1 = Profile::default();
-    let spill = KernelAttrs {
-        regs: 96,
-        local_bytes: 32,
-        shared_bytes: 4096,
-        ctas_per_sm: 3,
-    };
-    let s = |sec, attrs| Spent {
-        seconds: sec,
-        count: 4,
-        work: 4e8,
-        bytes: 8e8,
-        attrs,
-    };
-    r0.spent.insert(k0.clone(), s(0.2, None));
-    r1.spent.insert(k0.clone(), s(0.2, Some(spill)));
-    let text = Ranks {
-        launches: 2,
-        profiles: vec![Some(r0), Some(r1)],
-    }
-    .to_string();
-    assert!(
-        text.contains("count    us each      G/s     GB/s regs   smem   lmem cta"),
-        "{text}"
-    );
-    assert!(
-        text.contains("2.0    50000.0      2.0      4.0   96     4K    32B   3"),
-        "{text}"
-    );
-    assert!(text.contains(&format!("  {k0}  SPILL")), "{text}");
 }
 
 #[derive(Weights)]
@@ -703,4 +654,54 @@ fn shared_gather_mixed_forms() {
         assert_eq!(plan.outputs[2].slot.form, BF, "pin_first={pin_first}");
         assert_eq!(plan.outputs[1].slot, plan.outputs[2].slot);
     }
+}
+
+#[test]
+fn rejects_cyclic_also() {
+    struct Bad;
+    impl Propose for Bad {
+        fn at(&self, t: &Tree, at: T) -> Option<Vec<Draft>> {
+            let a = t.node(at).args.first().copied()?;
+            let p = t.node(a).args.first().copied()?;
+            let n = t.elements(at);
+            let k = Priced {
+                len: n,
+                guess: 1e-15,
+            };
+            Some(vec![
+                Draft::new(k, [a], n).also(a, n).also(p, n).choice(0),
+                Draft::new(k, [at], n).choice(1),
+            ])
+        }
+    }
+    static BAD: Rule = Rule {
+        name: "bad_cyclic",
+        propose: &Bad,
+        module: "test",
+    };
+    let mk = |keep_mid| {
+        let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 8)]);
+        let ty = TensorType::new([Rows, Hidden], DType::F32);
+        let [x] = m.entry(
+            EntryKind::Forward,
+            [Port {
+                role: Role::Logits,
+                ty,
+            }],
+        );
+        let y = x.scale(1.5).scale(2.0);
+        let z = y.scale(3.0);
+        if keep_mid {
+            m.finish([(Role::Logits, &y), (Role::Logits, &z)])
+        } else {
+            m.finish([(Role::Logits, &z)])
+        }
+    };
+    let dev = Device::guess(&host()).adding(&BAD);
+    for keep_mid in [false, true] {
+        let plan = lower(&mk(keep_mid), 0, &[], &dev).unwrap();
+        assert!(plan.steps.iter().all(|s| s.rule != "bad_cyclic"));
+    }
+    let err = tessera_lower::Error::MissingRead("r", 7, 3, Some(16)).to_string();
+    assert!(err.contains("r") && err.contains("7") && err.contains("3") && err.contains("16"));
 }

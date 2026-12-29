@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod inkling2_test;
 
-use tessera_codec::{EncodedBatch, Error, Tower, VisionCodec, resize_bicubic, run_chunks};
+use tessera_codec::{Encoded, Error, Room, Tower, VisionCodec, resize_bicubic, run_chunks};
 use tessera_mem::Tensor;
 
 const PATCH: usize = 20;
@@ -36,8 +36,7 @@ impl Prepared {
 
 /// Decodes image bytes into RGB, compositing transparent images onto checkerboard.
 fn decode_rgb_checkerboard(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), Error> {
-    let dyn_im =
-        image::load_from_memory(bytes).map_err(|e| format!("failed to decode image: {e}"))?;
+    let dyn_im = tessera_codec::load_upright(bytes)?;
     let (w, h) = (dyn_im.width() as usize, dyn_im.height() as usize);
     if w == 0 || h == 0 {
         return Err("image has zero dimension".into());
@@ -232,12 +231,13 @@ impl VisionCodec for Inkling2 {
         false
     }
 
-    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error> {
+    fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>], room: Room) -> Encoded {
         let params = tower.params();
-        let mut prepped = Vec::with_capacity(raw_images.len());
-        for bytes in raw_images {
-            prepped.push(prepare_bytes(bytes, params.max_merged)?);
-        }
+        let prepped = room.prepare(raw_images, |bytes| {
+            let p = prepare_bytes(bytes, params.max_merged)?;
+            let merged = (p.vit_h / MERGE) * (p.vit_w / MERGE);
+            Ok((p, merged))
+        })?;
         let grid = params.pos_grid;
         run_chunks(
             tower,

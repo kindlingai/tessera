@@ -30,6 +30,26 @@ pub struct KernelAttrs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpcHandle(pub [u8; 64]);
 
+/// Shares allocations between GPU processes.
+pub trait Ipc {
+    /// Exports a device allocation for peer GPU processes.
+    fn export(&self, ptr: u64) -> Result<IpcHandle, Error>;
+    /// Maps a peer GPU allocation into this device's address space.
+    fn import(&self, handle: IpcHandle) -> Result<u64, Error>;
+    /// Unmaps an allocation that `import` mapped.
+    fn unmap(&self, ptr: u64);
+}
+
+/// Controls which mapped peer memory stays resident.
+pub trait Residency {
+    /// Makes a mapped peer allocation resident on this device.
+    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error>;
+    /// Drops residency for a range `make_resident` pinned. Best effort.
+    fn evict(&self, ptr: u64, len: usize);
+    /// Page size residency ranges of `size` bytes must align to.
+    fn page(&self, size: usize) -> usize;
+}
+
 /// The lane host copies queue on, below compute priority.
 pub const COPY_LANE: u8 = 2;
 
@@ -44,7 +64,12 @@ pub fn select(ordinal: usize) {
 }
 
 /// The GPU ordinal selected for the process-wide context.
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "intel",
+    feature = "ax8860"
+))]
 pub fn ordinal() -> usize {
     ORDINAL.load(Ordering::Relaxed)
 }
@@ -239,30 +264,14 @@ pub trait Device: Clone + Send + Sync + 'static {
 
     fn unregister(&self, _host: *mut u8) {}
 
-    /// Exports a device allocation for peer GPU processes.
-    fn ipc_export(&self, _ptr: u64) -> Result<IpcHandle, Error> {
-        Err(Self::error("this device has no GPU IPC".into()))
+    /// Memory sharing with peer GPU processes, where supported.
+    fn ipc(&self) -> Option<&dyn Ipc> {
+        None
     }
 
-    /// Maps a peer GPU allocation into this device's address space.
-    fn ipc_open(&self, _handle: IpcHandle) -> Result<u64, Error> {
-        Err(Self::error("this device has no GPU IPC".into()))
-    }
-
-    /// Unmaps a peer GPU allocation opened with `ipc_open`.
-    fn ipc_close(&self, _ptr: u64) {}
-
-    /// Makes a mapped peer allocation resident on this device.
-    fn make_resident(&self, _ptr: u64, _len: usize) -> Result<(), Error> {
-        Err(Self::error("this device has no residency control".into()))
-    }
-
-    /// Drops residency for a range `make_resident` pinned. Best effort.
-    fn evict(&self, _ptr: u64, _len: usize) {}
-
-    /// Page size residency ranges of `size` bytes must align to.
-    fn resident_page(&self, _size: usize) -> usize {
-        64 * 1024
+    /// Residency control for mapped peer memory, where supported.
+    fn residency(&self) -> Option<&dyn Residency> {
+        None
     }
 
     /// Blocks of `kernel` one unit holds at once.
@@ -361,6 +370,30 @@ pub trait Device: Clone + Send + Sync + 'static {
         self.capture(record)
     }
 
+    /// Captures a graph while tracking kernels touching `track` spans.
+    fn capture_l2_tracked<E: From<Error>>(
+        &self,
+        l2: (u64, usize, usize),
+        _track: &[(u64, u64)],
+        record: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self::Graph, E> {
+        self.capture_l2(l2, record)
+    }
+
+    /// True when `graph` can safely rebind all pointers in `spans`.
+    fn can_rebind_graph(&self, _graph: &Self::Graph, _spans: &[(u64, u64)]) -> bool {
+        false
+    }
+
+    /// Rebinds `graph` pointers for relocated `(lo, hi, dst, len)` spans.
+    fn rebind_graph(
+        &self,
+        _graph: &mut Self::Graph,
+        _remaps: &[(u64, u64, u64, usize)],
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Runs a captured graph, after copies.
     fn replay(&self, _: &Self::Graph) -> Result<(), Error> {
         Err(Self::error("this device cannot record graphs".into()))
@@ -439,17 +472,21 @@ pub fn cached_source<D: Device>(
     cached_prefixed::<D>("", source, entry)
 }
 
+fn source_key(prefix: &'static str, source: &'static str, entry: &'static str) -> KernelKey {
+    let pkey = match prefix.is_empty() {
+        true => (0, 0),
+        false => (prefix.as_ptr() as usize, prefix.len()),
+    };
+    (pkey, (source.as_ptr() as usize, source.len()), entry)
+}
+
 /// Compile `prefix` before `source`, once per process.
 pub fn cached_prefixed<D: Device>(
     prefix: &'static str,
     source: &'static str,
     entry: &'static str,
 ) -> Result<D::Kernel, Error> {
-    let pkey = match prefix.is_empty() {
-        true => (0, 0),
-        false => (prefix.as_ptr() as usize, prefix.len()),
-    };
-    let key = (pkey, (source.as_ptr() as usize, source.len()), entry);
+    let key = source_key(prefix, source, entry);
     lookup(&D::caches().sources, key, |c: &D| match prefix.is_empty() {
         true => c.compile(source, entry),
         false => c.compile(&format!("{prefix}{source}"), entry),
@@ -462,11 +499,7 @@ pub fn source_ready<D: Device>(
     source: &'static str,
     entry: &'static str,
 ) -> bool {
-    let pkey = match prefix.is_empty() {
-        true => (0, 0),
-        false => (prefix.as_ptr() as usize, prefix.len()),
-    };
-    let key = (pkey, (source.as_ptr() as usize, source.len()), entry);
+    let key = source_key(prefix, source, entry);
     let map = D::caches().sources.get_or_init(Default::default);
     if map.lock().unwrap().contains_key(&key) {
         return true;
@@ -521,13 +554,7 @@ impl QueueFence {
         }
         let has_pending = st.work_need != 0 || st.all_need != 0;
         if who != 0 && has_pending && st.who != 0 && st.who != who {
-            *st = FenceState {
-                work_need: u64::MAX,
-                all_need: u64::MAX,
-                who: 0,
-            };
-            self.poisoned.store(true, Ordering::Release);
-            self.pending.store(u64::MAX, Ordering::Release);
+            self.poison_locked(&mut st);
             return;
         }
         if overlap {
@@ -543,13 +570,7 @@ impl QueueFence {
     /// Blocks direct buffer access after an incomplete drain.
     pub fn poison(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *st = FenceState {
-            work_need: u64::MAX,
-            all_need: u64::MAX,
-            who: 0,
-        };
-        self.poisoned.store(true, Ordering::Release);
-        self.pending.store(u64::MAX, Ordering::Release);
+        self.poison_locked(&mut st);
     }
 
     /// True while a prior drain failed.
@@ -619,6 +640,16 @@ impl QueueFence {
         self.pending.store(u64::MAX, Ordering::Release);
     }
 
+    fn clear_locked(&self, st: &mut FenceState) {
+        *st = FenceState::default();
+        self.pending.store(0, Ordering::Release);
+    }
+
+    fn drain_failed<D: Device>(&self, st: &mut FenceState) -> Error {
+        self.poison_locked(st);
+        D::error("queued device work failed before fence drain".into())
+    }
+
     /// Drains `ctx` when queued work has not finished yet.
     pub fn sync<D: Device>(&self, ctx: &D) -> Result<(), Error> {
         self.check_poison(ctx)?;
@@ -646,32 +677,23 @@ impl QueueFence {
                     || st.work_need == u64::MAX
                     || ctx.finished_work_ticket() >= st.work_need;
                 if !all_ok || !work_ok {
-                    self.poison_locked(&mut st);
-                    return Err(D::error(
-                        "queued device work failed before fence drain".into(),
-                    ));
+                    return Err(self.drain_failed::<D>(&mut st));
                 }
-                *st = FenceState::default();
-                self.pending.store(0, Ordering::Release);
+                self.clear_locked(&mut st);
                 return Ok(());
             }
         }
         if st.work_need == 0
             || (st.work_need != u64::MAX && ctx.finished_work_ticket() >= st.work_need)
         {
-            *st = FenceState::default();
-            self.pending.store(0, Ordering::Release);
+            self.clear_locked(&mut st);
             return Ok(());
         }
         ctx.finish_work()?;
         if st.work_need != u64::MAX && ctx.finished_work_ticket() < st.work_need {
-            self.poison_locked(&mut st);
-            return Err(D::error(
-                "queued device work failed before fence drain".into(),
-            ));
+            return Err(self.drain_failed::<D>(&mut st));
         }
-        *st = FenceState::default();
-        self.pending.store(0, Ordering::Release);
+        self.clear_locked(&mut st);
         Ok(())
     }
 }
@@ -694,42 +716,39 @@ unsafe impl<D: Device> Send for DeviceBuffer<D> {}
 unsafe impl<D: Device> Sync for DeviceBuffer<D> {}
 
 impl<D: Device> DeviceBuffer<D> {
+    fn from_raw(ctx: &D, ptr: u64, size: usize, host: Option<NonNull<u8>>, attic: u64) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            ptr,
+            size,
+            host,
+            fence: None,
+            attic,
+        }
+    }
+
     /// Allocate one device buffer outside any pool.
     pub fn alloc(ctx: &D, size: usize) -> Result<Self, Error> {
-        Ok(Self {
-            ptr: ctx.alloc(size)?,
-            ctx: ctx.clone(),
-            size,
-            host: None,
-            fence: None,
-            attic: 0,
-        })
+        Ok(Self::from_raw(ctx, ctx.alloc(size)?, size, None, 0))
     }
 
     /// Allocates one device buffer for kept KV rows.
     pub fn kept(ctx: &D, size: usize) -> Result<Self, Error> {
         let ptr = ctx.alloc_kept(size)?;
-        Ok(Self {
-            ptr,
-            ctx: ctx.clone(),
-            size,
-            host: None,
-            fence: None,
-            attic: ctx.attic_bytes(ptr).min(size as u64),
-        })
+        let attic = ctx.attic_bytes(ptr).min(size as u64);
+        Ok(Self::from_raw(ctx, ptr, size, None, attic))
     }
 
     /// Pinned host memory the device maps.
     pub fn pinned(ctx: &D, size: usize) -> Result<Self, Error> {
         let (host, ptr) = ctx.pin(size)?;
-        Ok(Self {
+        Ok(Self::from_raw(
+            ctx,
             ptr,
-            ctx: ctx.clone(),
             size,
-            host: NonNull::new(host as *mut u8),
-            fence: None,
-            attic: 0,
-        })
+            NonNull::new(host as *mut u8),
+            0,
+        ))
     }
 
     /// Carveout bytes backing this buffer.
@@ -818,7 +837,41 @@ impl<D: Device> DeviceBuffer<D> {
         self.ctx.download(self.ptr, bytes)
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
+    fn host_direct(&self) -> Result<Option<NonNull<u8>>, tessera_mem::Error> {
+        let Some(host) = self
+            .host
+            .filter(|_| D::BACKEND != Backend::Metal || !self.ctx.capturing())
+        else {
+            return Ok(None);
+        };
+        self.sync_host()
+            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+        Ok(Some(host))
+    }
+
+    fn checked_dev_ptr(&self, at: usize) -> Result<u64, tessera_mem::Error> {
+        self.check_sync()
+            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+        Ok(self
+            .ptr
+            .checked_add(at as u64)
+            .expect("device buffer address overflow"))
+    }
+
+    /// Zero the whole allocation.
+    pub fn zero(&self) -> Result<(), Error> {
+        self.check_sync()?;
+        self.ctx.zero(self.ptr, self.size)
+    }
+}
+
+#[cfg(any(
+    feature = "cuda",
+    feature = "rocm",
+    feature = "intel",
+    feature = "ax8860"
+))]
+impl<D: Device> DeviceBuffer<D> {
     pub fn write_f32(&self, data: &[f32]) -> Result<(), Error> {
         // The byte view is exact: f32 is plain data.
         let bytes =
@@ -826,17 +879,10 @@ impl<D: Device> DeviceBuffer<D> {
         self.write_bytes(bytes)
     }
 
-    #[cfg(any(feature = "cuda", feature = "rocm", feature = "intel"))]
     pub fn read_f32(&self, out: &mut [f32]) -> Result<(), Error> {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
         self.read_bytes(bytes)
-    }
-
-    /// Zero the whole allocation.
-    pub fn zero(&self) -> Result<(), Error> {
-        self.check_sync()?;
-        self.ctx.zero(self.ptr, self.size)
     }
 }
 
@@ -863,22 +909,13 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
 
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
         let end = self.checked_end(at, bytes.len());
-        if let Some(host) = self.host
-            && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
-        {
-            self.sync_host()
-                .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+        if let Some(host) = self.host_direct()? {
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
             let dst = unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), self.size) };
             dst[at..end].copy_from_slice(bytes);
             return Ok(());
         }
-        self.check_sync()
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
-        let ptr = self
-            .ptr
-            .checked_add(at as u64)
-            .expect("device buffer address overflow");
+        let ptr = self.checked_dev_ptr(at)?;
         self.ctx
             .upload(ptr, bytes)
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))
@@ -886,25 +923,41 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
 
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
         let end = self.checked_end(at, out.len());
-        if let Some(host) = self.host
-            && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
-        {
-            self.sync_host()
-                .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
+        if let Some(host) = self.host_direct()? {
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
             let src = unsafe { std::slice::from_raw_parts(host.as_ptr(), self.size) };
             out.copy_from_slice(&src[at..end]);
             return Ok(());
         }
-        self.check_sync()
-            .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
-        let ptr = self
-            .ptr
-            .checked_add(at as u64)
-            .expect("device buffer address overflow");
+        let ptr = self.checked_dev_ptr(at)?;
         self.ctx
             .download(ptr, out)
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))
+    }
+
+    fn copy_from(
+        &mut self,
+        dst_at: usize,
+        src: &dyn tessera_mem::Backing,
+        src_at: usize,
+        len: usize,
+    ) -> Option<Result<(), tessera_mem::Error>> {
+        let src = src.as_any().downcast_ref::<Self>()?;
+        let _ = (self.checked_end(dst_at, len), src.checked_end(src_at, len));
+        if len == 0 {
+            return Some(Ok(()));
+        }
+        let map = |e: Error| tessera_mem::Error::Device(e.to_string());
+        let dst = self.ptr.checked_add(dst_at as u64).expect("dst overflow");
+        let src_ptr = src.ptr.checked_add(src_at as u64).expect("src overflow");
+        Some((|| {
+            self.check_sync().map_err(map)?;
+            src.check_sync().map_err(map)?;
+            self.ctx.finish().map_err(map)?;
+            self.ctx.copy_d2d(dst, src_ptr, len).map_err(map)?;
+            self.ctx.finish().map_err(map)?;
+            Ok(())
+        })())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -923,36 +976,7 @@ impl<D: Device> Drop for DeviceBuffer<D> {
 
 /// Reusable device buffers. `allocate` zeroes each one it returns.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
-pub struct BufferPool<D: Device> {
-    free: Vec<DeviceBuffer<D>>,
-}
-
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-impl<D: Device> Default for BufferPool<D> {
-    fn default() -> Self {
-        Self { free: Vec::new() }
-    }
-}
-
-#[cfg(any(feature = "cuda", feature = "rocm"))]
-impl<D: Device> BufferPool<D> {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn allocate(&mut self, ctx: &D, size: usize) -> Result<DeviceBuffer<D>, Error> {
-        let buf = match self.free.iter().position(|b| b.size >= size) {
-            Some(idx) => self.free.swap_remove(idx),
-            None => DeviceBuffer::alloc(ctx, size)?,
-        };
-        buf.zero()?;
-        Ok(buf)
-    }
-
-    pub fn release(&mut self, buffer: DeviceBuffer<D>) {
-        self.free.push(buffer);
-    }
-}
+pub use crate::cache::BufferPool;
 
 /// A backend module's buffer types and cached entry points.
 #[cfg(any(feature = "cuda", feature = "rocm"))]

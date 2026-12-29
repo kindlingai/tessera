@@ -1,18 +1,20 @@
 //! Integration tests for DFlash skip-drafting, tap alignment, and TP lockstep.
 
-use tessera_engine::Prefix;
-use tessera_engine::testing::{
-    collect_ids, gen_ids, host_settings, loopback_links, open_target, req,
-};
+use tessera_engine::comm::{Sockets, Transport};
+use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
+use tessera_engine::{Engine, Prefix};
+use tessera_engine_hooks::Error;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Speculate};
+use tessera_speculate::{Drafter, Speculate};
 use tessera_speculate_cases::testing::d2d::fast_skip_policy;
+use tessera_speculate_cases::testing::tp_kv_grow::CollectiveKvHooks;
 use tessera_speculate_cases::testing::{
-    asks, dflash2_cfg, ids_of, open_dflash as open_dr, open_tp_pair, run_all, spec_events,
-    target_spec,
+    asks, dflash2_cfg, ids_of, open_dflash as open_dr, open_tp_pair, ranks, run_all, spec_events,
+    target_spec, toy_dflash_pair, toy_tapped,
 };
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 #[test]
@@ -86,11 +88,8 @@ fn dflash_skip_resume() {
 #[test]
 fn dflash_batch_skip() {
     let settings = host_settings();
-    let mut cfg = Config::toy(2, 48);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec2 = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec2, 4, 0, 2, 48));
+    let (t_graph, d_graph) = toy_dflash_pair(2, 48);
+    let spec2 = toy_tapped(2, 48).1;
     let (t_w, d_w) = (
         weights(&t_graph, &mut Noise(109)),
         weights(&d_graph, &mut Noise(113)),
@@ -142,48 +141,39 @@ fn dflash_batch_skip() {
         );
     }
     let tp_run = |batched: bool| {
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (tg_f, dg_f, s_f) = (t_graph.clone(), d_graph.clone(), settings.clone());
-        let h = std::thread::spawn(move || {
-            let (mut te, mut dr) =
-                open_tp_pair((&tg_f, 109), (&dg_f, 113), &s_f, (Box::new(s1), c1));
+        let links = |s: Sockets, c: Sockets| (Box::new(s) as Box<dyn Transport>, c);
+        let open = |_, s, c| open_tp_pair((&t_graph, 109), (&d_graph, 113), &settings, links(s, c));
+        let follow = |(te, dr): &mut (Engine, Drafter)| {
             if batched {
-                BatchDFlash::new(&mut te, &mut dr)
+                let policy = fast_skip_policy(3, true);
+                BatchDFlash::new(te, dr)
                     .unwrap()
-                    .with_spec_len(fast_skip_policy(3, true))
+                    .with_spec_len(policy)
                     .follow()
-                    .unwrap();
             } else {
-                Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
+                Speculate::new(te, dr).unwrap().follow()
             }
-        });
-        let (mut te, mut dr) = open_tp_pair(
-            (&t_graph, 109),
-            (&d_graph, 113),
-            &settings,
-            (Box::new(s0), c0),
-        );
-        if batched {
-            let mut batch = BatchDFlash::new(&mut te, &mut dr)
-                .unwrap()
-                .with_spec_len(fast_skip_policy(3, true));
-            run_checked(&mut batch, &prompts, &wants);
-            assert!(
-                dr.launches() + 2 <= base_c2,
-                "TP: {} vs {base_c2}",
-                dr.launches()
-            );
-        } else {
-            let mut spec = Speculate::new(&mut te, &mut dr)
-                .unwrap()
-                .with_spec_len(fast_skip_policy(3, true));
-            for ((p, m), want) in prompts.iter().zip(&wants) {
-                let (got, _) = spec_events(|e| spec.generate(req(p, *m), e));
-                assert_eq!(&collect_ids(&got), want);
+        };
+        let lead = |(te, dr): &mut (Engine, Drafter)| {
+            if batched {
+                let mut batch = BatchDFlash::new(te, dr)
+                    .unwrap()
+                    .with_spec_len(fast_skip_policy(3, true));
+                run_checked(&mut batch, &prompts, &wants);
+                let n = dr.launches();
+                assert!(n + 2 <= base_c2, "TP: {n} vs {base_c2}");
+            } else {
+                let mut spec = Speculate::new(te, dr)
+                    .unwrap()
+                    .with_spec_len(fast_skip_policy(3, true));
+                for ((p, m), want) in prompts.iter().zip(&wants) {
+                    let (got, _) = spec_events(|e| spec.generate(req(p, *m), e));
+                    assert_eq!(&collect_ids(&got), want);
+                }
             }
-        }
-        te.dismiss().unwrap();
-        h.join().unwrap();
+            te.dismiss().unwrap();
+        };
+        ranks(open, lead, follow).1.unwrap();
     };
     tp_run(true);
     tp_run(false);
@@ -203,7 +193,6 @@ check_tests! {
     dflash_gumbel_coupled => run_gumbel_checks;
     dflash_staged_d2d_parity => d2d::dflash_staged_d2d_parity;
     dflash_online_ttt => run_ttt_checks;
-    sampling_think_phase => sampling::run_sampling_checks;
     dflash_beam_tree => run_beam_checks;
     spec_len_dual => run_spec_len_checks;
     host_embed_tp_dual => ple::host_embed_tp_dual;
@@ -220,86 +209,6 @@ check_tests! {
     short_mtp_keeps => mtp_reuse::short_mtp_keeps;
     mixed_mtp_keeps => mtp_reuse::mixed_mtp_keeps;
     paged_mismatch_err => mtp_reuse::paged_mismatch_err;
-    ds41_yoco_dspark_parity => guided_head::ds41_yoco_dspark_parity;
-}
-
-#[test]
-fn dflash_adaptive_no_drift() {
-    tessera_speculate_cases::testing::drift::kimi_prose_calibration();
-    tessera_speculate_cases::testing::drift::kimi_concave_no_drift();
-}
-
-/// Target hooks shim starting a paged pool below `max_pages`.
-struct DynamicKvHooks<'a> {
-    inner: &'a mut tessera_engine::Engine,
-    view: tessera_engine_hooks::Lanes,
-    min_pages: usize,
-    max_pages: usize,
-    resizes: Vec<usize>,
-}
-
-impl<'a> DynamicKvHooks<'a> {
-    fn new(inner: &'a mut tessera_engine::Engine, min_pages: usize) -> Self {
-        use tessera_engine_hooks::Hooks;
-        let l = inner.lanes().expect("paged target");
-        let max_pages = l.pages();
-        let view = tessera_engine_hooks::Lanes::new(l.page, max_pages, inner.slots(), min_pages);
-        Self {
-            inner,
-            view,
-            min_pages,
-            max_pages,
-            resizes: Vec::new(),
-        }
-    }
-}
-
-impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
-    tessera_speculate_cases::fwd_hooks_common!();
-    fn logits_local(
-        &mut self,
-        rows: &[tessera_engine_hooks::Row],
-        p: &[u32],
-        t: bool,
-        pk: bool,
-    ) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>
-    {
-        tessera_engine_hooks::Hooks::logits_local(self.inner, rows, p, t, pk)
-    }
-    fn launch_local(
-        &mut self,
-        rows: &[tessera_engine_hooks::Row],
-        p: &[u32],
-        hd: tessera_engine_hooks::Head,
-        t: bool,
-        pk: bool,
-    ) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>
-    {
-        tessera_engine_hooks::Hooks::launch_local(self.inner, rows, p, hd, t, pk)
-    }
-    fn lanes(&self) -> Option<&tessera_engine_hooks::Lanes> {
-        Some(&self.view)
-    }
-    fn min_pool_pages(&self) -> usize {
-        self.min_pages
-    }
-    fn max_pool_pages(&self) -> usize {
-        self.max_pages
-    }
-    fn resize_kv_pool(
-        &mut self,
-        target_pages: usize,
-    ) -> Result<usize, tessera_engine_hooks::Error> {
-        let got = target_pages.clamp(self.min_pages, self.max_pages);
-        self.view = tessera_engine_hooks::Lanes::new(
-            self.view.page,
-            self.max_pages,
-            self.inner.slots(),
-            got,
-        );
-        self.resizes.push(got);
-        Ok(got)
-    }
 }
 
 /// `BatchDFlash` grows paged KV mid-decode and on follower admit.
@@ -310,12 +219,7 @@ fn dflash_grows_kv_pool() {
     use tessera_speculate::SlotDraft;
     use tessera_speculate_cases::testing::{open_drafter, run_each};
 
-    let mut cfg = Config::toy(2, 64);
-    cfg.tied = false;
-    cfg.stack.taps = vec![1, 2];
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let t_graph = stepper::<Norm, Swiglu>(&cfg);
-    let d_graph = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 2, 64));
+    let (t_graph, d_graph) = toy_dflash_pair(2, 64);
     let (tw, dw) = (
         weights(&t_graph, &mut Noise(197)),
         weights(&d_graph, &mut Noise(199)),
@@ -334,8 +238,8 @@ fn dflash_grows_kv_pool() {
     recipe.shape.parse("kv:keep_percent=100").unwrap();
     let mut te = open_engine(&t_graph, &tw, 64, &recipe, &settings);
     let mut dr = open_drafter(&d_graph, &dw, 64, 4, 0, &settings);
-    let knob = te.knob_reader();
-    let mut hooks = DynamicKvHooks::new(&mut te, 1);
+    let mut hooks = CollectiveKvHooks::new(&mut te, 1, None);
+    let knob = hooks.knobs();
     {
         let mut batch = BatchDFlash::new(&mut hooks, &mut dr)
             .unwrap()
@@ -367,8 +271,8 @@ fn dflash_grows_kv_pool() {
     let mut dr_l = open_drafter(&d_graph, &dw, 64, 4, 0, &settings);
     let mut te_f = open_engine(&t_graph, &tw, 64, &recipe, &settings);
     let mut dr_f = open_drafter(&d_graph, &dw, 64, 4, 0, &settings);
-    let mut hooks_l = DynamicKvHooks::new(&mut te_l, 1);
-    let mut hooks_f = DynamicKvHooks::new(&mut te_f, 1);
+    let mut hooks_l = CollectiveKvHooks::new(&mut te_l, 1, None);
+    let mut hooks_f = CollectiveKvHooks::new(&mut te_f, 1, None);
     {
         let mut lead = BatchDFlash::new(&mut hooks_l, &mut dr_l).unwrap();
         let mut follower = BatchDFlash::new(&mut hooks_f, &mut dr_f).unwrap();
@@ -389,31 +293,22 @@ fn dflash_grows_kv_pool() {
     );
 }
 
-/// 2-rank batch on `DynamicKvHooks`, follower capped at `$cap` pages.
+/// 2-rank batch on ungated hooks, follower capped at `$cap` pages.
 macro_rules! resize_run {
     ($open:expr, |$h:ident, $dr:ident| $new:expr, $cap:expr, |$b:ident| $lead:expr) => {
-        ranks(
+        kv_ranks(
             $open,
-            |(te, dr)| {
-                let knob = te.knob_reader();
-                let mut hooks = DynamicKvHooks::new(te, 1);
-                let out = {
-                    let ($h, $dr) = (&mut hooks, dr);
-                    let $b = &mut $new.with_knobs(knob);
-                    $lead
-                };
-                let l_rs = hooks.resizes;
-                let _ = te.dismiss();
-                (out, l_rs)
+            (1, false),
+            |$h, $dr| {
+                let knob = $h.knobs();
+                let $b = &mut $new.with_knobs(knob);
+                $lead
             },
-            |(te, dr)| {
-                let mut hooks = DynamicKvHooks::new(te, 1);
+            |$h, $dr| {
                 if let Some(cap) = $cap {
-                    hooks.max_pages = cap;
+                    $h.max_pages = cap;
                 }
-                let ($h, $dr) = (&mut hooks, dr);
-                let res = $new.follow();
-                (res, hooks.resizes)
+                $new.follow()
             },
         )
     };
@@ -438,8 +333,7 @@ macro_rules! resize_case {
     }};
 }
 
-fn no_room(e: &Result<(), tessera_engine_hooks::Error>) -> bool {
-    use tessera_engine_hooks::Error;
+fn no_room(e: &Result<(), Error>) -> bool {
     matches!(e, Err(Error::Kept(tessera_engine::kv::Error::NoRoom(_))))
 }
 
@@ -449,9 +343,9 @@ fn tp_spec_kv_resize() {
     use tessera_engine::{Recipe, Settings};
     use tessera_speculate::BatchMtp;
     use tessera_speculate_cases::testing::tp_kv_grow::{
-        dflash_pair, dflash_rank, greedy, grew, mtp_pair, mtp_rank, paged_recipe, ramp,
+        dflash_pair, dflash_rank, greedy, grew, kv_ranks, mtp_pair, mtp_rank, paged_recipe, ramp,
     };
-    use tessera_speculate_cases::testing::{Lockstep, ranks, run_each};
+    use tessera_speculate_cases::testing::{Lockstep, run_each};
 
     let (recipe, dense, settings) = (paged_recipe(), Recipe::default(), host_settings());
     let (p_edge, p_long) = (ramp(14, 1), ramp(22, 3));

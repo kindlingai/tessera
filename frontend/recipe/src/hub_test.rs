@@ -1,6 +1,6 @@
 use crate::hub::{
-    Files, Get, choose, components, exlr8_files, has_weights, header_only, part_of, read_manifest,
-    refused, safe_path, small_spans, sole_manifest, wanted, wanted_file,
+    Files, Get, choose, components, exlr8_files, get_range, has_weights, header_only, part_of,
+    read_manifest, refused, safe_path, small_spans, sole_manifest, wanted, wanted_file,
 };
 use crate::manifest::{
     Pick, fetch_header, pick_manifest, read_header, read_range, remote_header, safe_manifest,
@@ -606,4 +606,51 @@ fn dense_only_overlay_repo() {
         let got = choose(&names, None, manifest, &Manifest::default(), (None, true));
         assert_eq!(got, want);
     }
+}
+
+/// A redirect on the same host keeps the token.
+#[test]
+fn redirect_keeps_token() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (i, conn) in listener.incoming().take(2).enumerate() {
+            let mut conn = conn.unwrap();
+            let lines = BufReader::new(&conn).lines().map_while(Result::ok);
+            let head: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
+            let authed = head
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("authorization: bearer t"));
+            let reply = match (i, authed) {
+                (0, _) => "307 Temporary Redirect\r\nLocation: /b",
+                (_, true) => "200 OK",
+                _ => "401 Unauthorized",
+            };
+            write!(
+                conn,
+                "HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+    });
+    assert_eq!(get_range(&url, Some("t"), None).unwrap().status(), 200);
+}
+
+/// Companion drafter repositories keep every `dense/*/exlr8-vocab.safetensors` variant.
+#[test]
+fn draft_companion_vocab_variants() {
+    let v = "dense/exlr8-vocab.safetensors";
+    let bf = "dense/bf16/exlr8-vocab.safetensors";
+    let dc = "drafter/config.json";
+    let dv = "drafter/dense/exlr8-vocab.safetensors";
+    let mf = "manifests/exlr8-manifest-bit201.json";
+    let check = |raw: &[&str], m, want: &[&str]| {
+        let (xs, d) = (owned(raw), Manifest::default());
+        assert!(crate::hub::is_exlr8(&xs));
+        assert_eq!(choose(&xs, None, m, &d, (None, true)), want);
+    };
+    check(&["README.md", v, bf, dc, dv], None, &[v, bf, dc, dv]);
+    check(&[bf, dc, dv], None, &[bf, dc, dv]);
+    check(&[v, bf, dc, dv, mf], Some("bit201"), &[v, dc, dv, mf]);
 }

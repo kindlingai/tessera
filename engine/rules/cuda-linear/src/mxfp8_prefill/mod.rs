@@ -2,15 +2,17 @@
 
 mod multi;
 mod prep;
+mod streamk;
 mod ws128;
-
-pub use multi::flat_gather_drafts;
-pub use prep::fused_prep_mm;
-#[cfg(test)]
-pub(crate) use ws128::WS128_SRC;
 
 #[cfg(test)]
 pub(crate) use multi::check_multi_bounds;
+pub use multi::flat_gather_drafts;
+pub use prep::fused_prep_mm;
+pub use streamk::pick_split_k;
+#[cfg(test)]
+pub(crate) use ws128::WS128_SRC;
+pub use ws128::{StackedWs, ws128_stacked_drafts};
 
 use tessera_cuda_kernels::hc_norm_fold;
 use tessera_device::epilogue::{
@@ -47,6 +49,8 @@ struct PrefillSite {
     ws_min_rows: usize,
     ws_w_stages: usize,
     ws_swiz: usize,
+    ws_band: usize,
+    stream_k: bool,
     units: usize,
 }
 
@@ -54,26 +58,6 @@ impl MmDims for PrefillSite {
     fn dims(&self) -> (usize, usize) {
         (self.b.m, self.b.n)
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn pick_split_k(
-    base: usize,
-    min_base: usize,
-    target: usize,
-    chunks: usize,
-    min_div: usize,
-    max_ks: usize,
-    m: usize,
-    n: usize,
-) -> usize {
-    if base == 0 || base >= min_base || chunks < 4 {
-        return 1;
-    }
-    let out_bytes = m.saturating_mul(n).saturating_mul(4).max(1);
-    let by_l2 = (8 * 1024 * 1024) / out_bytes;
-    let cap = (chunks / min_div).min(max_ks).min(by_l2).max(1);
-    (target / base).clamp(1, cap)
 }
 
 fn pick_sk(m: usize, n: usize, k: usize, min_groups: usize, target: usize) -> usize {
@@ -293,6 +277,10 @@ tessera_kernel_registry::knob_table! {
     ws_min_rows = 256, knob 128..=4096;
     ws_w_stages = 0, knob 0..=4;
     ws_swiz = 0, knob 0..=16;
+    ws_band = 0, knob 0..=1024;
+    ws_band = 128, chip "sm_120";
+    ws_stk_x = 0, knob 0..=1;
+    stream_k = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy)]
@@ -329,6 +317,7 @@ impl<'a> PrefillTune<'a> {
 pub struct PrefillKnobs {
     tile_128s: Option<usize>,
     pub min_rows_128: usize,
+    pub min_groups_256: usize,
     pub min_groups_128: usize,
     pub target_sk_groups: usize,
     pub evict: Option<u32>,
@@ -340,6 +329,8 @@ pub struct PrefillKnobs {
     pub ws_min_rows: usize,
     pub ws_w_stages: usize,
     pub ws_swiz: usize,
+    pub ws_band: usize,
+    pub ws_stk_x: u8,
 }
 
 pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
@@ -348,6 +339,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
     PrefillKnobs {
         tile_128s: tune.tile_128s(),
         min_rows_128: tune.min_rows_128(),
+        min_groups_256: tune.min_groups_256(),
         min_groups_128: tune.min_groups_128(),
         target_sk_groups: tune.target_sk_groups(),
         evict: opt(tune.evict()),
@@ -359,6 +351,8 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
         ws_min_rows: tune.ws_min_rows(),
         ws_w_stages: tune.ws_w_stages(),
         ws_swiz: tune.ws_swiz(),
+        ws_band: tune.ws_band(),
+        ws_stk_x: tune.ws_stk_x() as u8,
     }
 }
 
@@ -819,6 +813,8 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         ws_min_rows: tune.ws_min_rows(),
         ws_w_stages: tune.ws_w_stages(),
         ws_swiz: tune.ws_swiz(),
+        ws_band: tune.ws_band(),
+        stream_k: tune.stream_k() != 0,
         units: tree.units,
     })
 }
@@ -930,6 +926,9 @@ fn direct_draft(tree: &Tree, s: &PrefillSite, epi: &Epi, big: bool) -> Vec<Draft
     } else {
         Read::Draft(0)
     };
+    if !big && let Some(sk) = streamk::maybe_streamk_draft(s, epi, x_read) {
+        return with_prep(tree, s, vec![sk]);
+    }
     let reads = [x_read, Read::Node(s.b.w)]
         .into_iter()
         .chain(epi.other.map(Read::Node))

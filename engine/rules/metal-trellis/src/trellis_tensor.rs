@@ -28,6 +28,8 @@ const SOURCE: &str = concat!(
 pub(crate) const ROWS: usize = 64;
 /// Group memory for dense tensor-op prefill (weights/output union only).
 pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
+/// Group memory for pipelined dense tensor-op prefill.
+const DENSE_PIPE_SMEM: usize = 128 * 40 * 2;
 
 pub(crate) const TX_THREADS: usize = THREADS;
 /// Tensor-op picked entries by tile height and book.
@@ -56,6 +58,7 @@ fn tx_fixed_entry(bm: usize, book: u32, bits: u32) -> Option<&'static str> {
         (1, 6, fixed_tx_row!("mul1", "k3")),
         (1, 8, fixed_tx_row!("mul1", "k4")),
         (3, 4, fixed_tx_row!("pmul1xf16", "k2")),
+        (3, 5, fixed_tx_row!("pmul1xf16", "k2p5")),
         (3, 6, fixed_tx_row!("pmul1xf16", "k3")),
         (3, 8, fixed_tx_row!("pmul1xf16", "k4")),
         (MUL1_F16_BOOK, 12, fixed_tx_row!("mul1f16", "k6")),
@@ -86,10 +89,12 @@ fn tx_entry(bm: usize, book: u32, bits: u32) -> &'static str {
     TX_ENTRIES[tier][book_slot(book)]
 }
 
-/// Picked tile height (`16`, `32`, or `64`) from per-expert occupancy.
-pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize) -> usize {
+/// Picked tile height from per-expert occupancy.
+pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize, bm128: usize) -> usize {
     let per = |n: usize| count.saturating_mul(n);
-    if rows > per(bm64) {
+    if bm128 > 0 && rows > per(bm128) {
+        128
+    } else if rows > per(bm64) {
         ROWS
     } else if rows > per(bm32) {
         32
@@ -98,14 +103,36 @@ pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize) -> us
     }
 }
 
+fn is_pipe_dense(book: u32, bits: u32, a8: u32) -> bool {
+    a8 == 0 && dense_fixed_entry(book, bits, 0).is_some()
+}
+
+fn is_pipe_picked(book: u32, bits: u32) -> bool {
+    book != 1 && tx_fixed_entry(ROWS, book, bits).is_some()
+}
+
 /// Dense tensor-op tile rows, or 0 when off.
-pub(crate) fn dense_tx_bm(m: usize, n: usize, tune: TrellisTune<'_>, a8: u32) -> usize {
+pub(crate) fn dense_tx_bm(
+    m: usize,
+    n: usize,
+    tune: TrellisTune<'_>,
+    a8: u32,
+    book: u32,
+    bits: u32,
+) -> usize {
     if m < tune.tx_min_rows() {
         return 0;
     }
+    if a8 == 2 {
+        return tessera_metal_trellis_a8::tile_rows(a8);
+    }
     let (nb, goal) = (n / BLOCK, tune.tx_tile_goal());
-    if a8 != 0 {
-        tessera_metal_trellis_a8::tile_rows(a8)
+    let has_128 = dense_fixed_entry(book, bits, 3).is_some();
+    let can_128 = a8 == 1
+        || (book == MUL1_F16_BOOK && bits == 12 && a8 == 0)
+        || (has_128 && a8 == 0 && nb * m.div_ceil(128) >= goal);
+    if can_128 && tune.tx_bm128() > 0 && m >= tune.tx_bm128() {
+        128
     } else if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
         16
     } else if m <= tune.pf32_max_rows() || (m <= ROWS && nb * m.div_ceil(ROWS) < goal) {
@@ -127,17 +154,21 @@ macro_rules! fixed_dense_row {
             concat!("tm_densetx16_", $book, "_", $k),
             concat!("tm_densetx32_", $book, "_", $k),
             concat!("tm_densetx_", $book, "_", $k),
+            concat!("tm_densetx128_", $book, "_", $k),
         ]
     };
 }
 
 fn dense_fixed_entry(book: u32, bits: u32, row: usize) -> Option<&'static str> {
-    const SET: &[(u32, u32, [&str; 3])] = &[
-        (5, 12, fixed_dense_row!("mul1f16", "k6")),
+    const SET: &[(u32, u32, [&str; 4])] = &[
+        (MUL1_F16_BOOK, 10, fixed_dense_row!("mul1f16", "k5")),
+        (MUL1_F16_BOOK, 12, fixed_dense_row!("mul1f16", "k6")),
         (2, 8, fixed_dense_row!("pmcgx", "k4")),
         (3, 4, fixed_dense_row!("pmul1xf16", "k2")),
+        (3, 5, fixed_dense_row!("pmul1xf16", "k2p5")),
         (3, 6, fixed_dense_row!("pmul1xf16", "k3")),
         (3, 8, fixed_dense_row!("pmul1xf16", "k4")),
+        (3, 9, fixed_dense_row!("pmul1xf16", "k4p5")),
     ];
     SET.iter()
         .find(|&&(b, k, _)| b == book && k == bits)
@@ -151,17 +182,21 @@ pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
         names!(["tm_densetx_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
     ];
     if a8 != 0 {
-        return Source::metal(a8_text(), tessera_metal_trellis_a8::entry(a8));
+        return Source::metal(
+            a8_text(),
+            tessera_metal_trellis_a8::dense_entry(bm, book, bits, a8),
+        );
     }
     let row = match bm {
         16 => 0,
         32 => 1,
+        128 => 3,
         _ => 2,
     };
     if let Some(entry) = dense_fixed_entry(book, bits, row) {
         return source(entry);
     }
-    let Some(&entry) = SET[row].get(book as usize) else {
+    let Some(&entry) = SET[row.min(2)].get(book as usize) else {
         panic!("no dense tensor-op entry for trellis book {book}");
     };
     source(entry)
@@ -240,9 +275,11 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
 }
 
 /// Tensor-op matmul group memory.
-pub(crate) fn tx_smem(a8: u32) -> usize {
+pub(crate) fn tx_smem(book: u32, bits: u32, bm: usize, a8: u32) -> usize {
     if a8 != 0 {
-        tessera_metal_trellis_a8::SMEM
+        tessera_metal_trellis_a8::dense_smem(bm, a8)
+    } else if is_pipe_dense(book, bits, a8) {
+        DENSE_PIPE_SMEM
     } else {
         DENSE_SMEM
     }
@@ -298,7 +335,7 @@ pub(crate) fn pick_turn_draft(site: Coded, su: ScaleForm, reads: &[Read], bm: us
 /// Rotated PMCGX picked prefill, multiplied on tensor ops.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.site.form.suffixed("picked_metal_tx_t"),
+    name = self.site.form.suffixed(if self.a8 != 0 { "picked_metal_a8_t" } else { "picked_metal_tx_t" }),
     // Timing keys take logarithms, so `post` counts from one.
     sizes = [
         self.site.rows,
@@ -312,9 +349,9 @@ pub(crate) fn pick_turn_draft(site: Coded, su: ScaleForm, reads: &[Read], bm: us
     guess = GUESS,
     accepts = tx_accepts,
     emits = tessera_linear::f32_only,
-    needs = tx_needs(self.bm, self.book),
+    needs = tx_needs(self.bm, self.book, self.bits, self.a8),
     order = Order::PerConfig,
-    source = source(tx_entry(self.bm, self.book, self.bits)),
+    source = tx_source(self.bm, self.book, self.bits, self.a8),
     launches = tx_launches,
     load = tx_load,
 )]
@@ -323,20 +360,37 @@ struct PickedTrellisTx {
     bits: u32,
     book: u32,
     bm: usize,
+    a8: u32,
     scales: [ScaleForm; 2],
     /// The read holding the rotated rows.
     turned_at: usize,
+}
+
+fn tx_source(bm: usize, book: u32, bits: u32, a8: u32) -> Source {
+    if a8 != 0 {
+        return Source::metal(
+            a8_text(),
+            tessera_metal_trellis_a8::pick_entry(bm, book, bits, a8),
+        );
+    }
+    source(tx_entry(bm, book, bits))
 }
 
 fn tx_accepts(p: &PickedTrellisTx, input: usize, form: &dyn Stored) -> bool {
     grouped_accepts(&p.site, p.scales, Some(p.turned_at), input, form)
 }
 
-fn tx_needs(bm: usize, book: u32) -> Needs {
-    let lut = lut_smem(book);
+fn tx_needs(bm: usize, book: u32, bits: u32, a8: u32) -> Needs {
+    let smem = if a8 != 0 {
+        tessera_metal_trellis_a8::pick_smem(bm, a8)
+    } else if is_pipe_picked(book, bits) {
+        DENSE_PIPE_SMEM + bm * 4
+    } else {
+        DENSE_SMEM + bm * 4 + lut_smem(book)
+    };
     Needs {
         tensor_ops: true,
-        ..Needs::metal(THREADS, DENSE_SMEM + bm * 4 + lut)
+        ..Needs::metal(THREADS, smem)
     }
 }
 
@@ -372,6 +426,7 @@ pub(crate) fn tensor_way(
     reads: &[Read],
     (bits, book): (u32, u32),
     bm: usize,
+    a8: u32,
 ) -> Vec<Draft> {
     // Tensor offsets within a tile are 32-bit signed.
     if i32::try_from(bm * site.k).is_err() {
@@ -381,17 +436,39 @@ pub(crate) fn tensor_way(
     let mut tx_reads = reads.to_vec();
     tx_reads[2] = Read::Draft(0);
     tx_reads.push(Read::Draft(1));
+    let prep = if a8 != 0 {
+        let tiles = max_tiles(site.rows, site.count, bm);
+        let p = tessera_metal_trellis_a8::PickA8Prep {
+            rows: site.rows,
+            k: site.k,
+            count: site.count,
+            repeat: site.repeat,
+            bm,
+            tiles,
+            su_first: site.su_first,
+            su_code: scales[0].code(),
+            su_form: scales[0].name(),
+            su_bytes_per_elem: if scales[0] == ScaleForm::F16 { 2 } else { 4 },
+            mode: a8,
+            text: a8_text(),
+        };
+        let words = tessera_metal_trellis_a8::pick_prep_words(tiles, bm, site.k, a8);
+        Draft::new(p, [reads[0], Read::Draft(0), reads[3]], words).choice(1)
+    } else {
+        pick_turn_draft(site, scales[0], reads, bm).choice(1)
+    };
     let tx = PickedTrellisTx {
         site,
         bits,
         book,
         bm,
+        a8,
         scales,
         turned_at: tx_reads.len() - 1,
     };
     vec![
         group.choice(1),
-        pick_turn_draft(site, scales[0], reads, bm).choice(1),
+        prep,
         Draft::new(tx, tx_reads, site.rows * site.n).choice(1),
     ]
 }

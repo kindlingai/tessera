@@ -1,6 +1,6 @@
 //! Graph nodes and the ops they run.
 
-use crate::dims::{Dim, DimExpr, Shape};
+use crate::dims::{Dim, DimExpr, DimName, Shape};
 use crate::json::VERSION;
 use crate::numerics::Numerics;
 pub use crate::ops::Op;
@@ -37,6 +37,30 @@ impl Graph {
 
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
+    }
+
+    /// Largest size of dimension `name`, if the graph declares it.
+    pub fn dim_max(&self, name: DimName) -> Option<u64> {
+        self.dims
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.size.max())
+    }
+
+    /// Which nodes `outputs` read, directly or through other nodes.
+    pub fn reachable(&self, outputs: impl IntoIterator<Item = usize>) -> Vec<bool> {
+        let mut seen = vec![false; self.nodes.len()];
+        for o in outputs {
+            seen[o] = true;
+        }
+        for i in (0..self.nodes.len()).rev() {
+            if seen[i] {
+                for a in &self.nodes[i].args {
+                    seen[a.0 as usize] = true;
+                }
+            }
+        }
+        seen
     }
 
     /// Outside arguments of nodes `start..end`, by first use.
@@ -319,6 +343,15 @@ pub struct Ssm {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GroupIndex {
+    /// LayerNorm with weight and bias rows in `kn`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub layer_norm: bool,
+    /// Rotate leading rather than trailing channels.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rope_leading: bool,
+    /// Select complete blocks plus the incomplete tail.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_complete_cur: bool,
     /// Tokens pooled into one compressed group key.
     pub ratio: u32,
     /// Trailing rotary dimensions on each key.
@@ -359,6 +392,10 @@ pub struct Hca {
     /// Kept per-slot state in ragged mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<u32>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -796,4 +833,6 @@ pub enum Role {
     FramePositions,
     /// Per-slot KV logit bias `[Seqs, FrameContext, TotalBiasKvHeads]`.
     SlotBias,
+    /// Profile slot and request scale bits per row.
+    Steer,
 }

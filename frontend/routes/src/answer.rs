@@ -205,12 +205,13 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "prompt"));
     }
-    let sampling = sampling!(model, common)?;
+    let (sampling, steering) = (sampling!(model, common)?, common.steering(model));
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
-    let (prompt, visual) = crate::images::prepare_visual(&**generator, prompt, &images)
-        .map_err(|e| bad(e.to_string(), "messages"))?;
+    let (prompt, visual) =
+        crate::images::prepare_visual(&**generator, prompt, &images, model.info.context)
+            .map_err(|e| bad(e.to_string(), "messages"))?;
     let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
     let echo = echo.map(|mut e| {
         if e.text.is_some() {
@@ -229,6 +230,7 @@ fn start(
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
     }
     let params = Params {
+        steering: steering.map_err(|(msg, field)| bad(msg, field))?,
         max_tokens,
         min_tokens,
         stop: common.stop.map(wire::Strings::list).unwrap_or_default(),
@@ -305,7 +307,7 @@ fn complete(
                 parsing.thinking = parser.is_some_and(|p| p.starts_thinking(text));
                 let ids = model
                     .tokens
-                    .encode(text)
+                    .encode_prompt(text)
                     .map_err(|e| bad(e.to_string(), "prompt"))?;
                 (ids, echo_on.then(|| text.to_string()))
             }
@@ -352,7 +354,8 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
     } else {
         Vec::new()
     };
-    if tool_choice != ToolChoice::Auto && c.common.response_format.is_some() {
+    let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
+    if tool_choice != ToolChoice::Auto && guided {
         return Err(bad(
             "`tool_choice` cannot force a tool call with `response_format`",
             "tool_choice",
@@ -363,7 +366,6 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
     let (mut prompt, images, thinking_budget) = crate::render(
         model,
         c.messages,
@@ -466,8 +468,8 @@ impl Started {
             true => parsed.tool_calls.len(),
             false => 1.min(parsed.tool_calls.len()),
         };
-        let chosen = &parsed.tool_calls[..limit];
-        check_calls(&p.tool_choice, &p.allowed_tools, chosen)?;
+        let (calls, cut) = (&parsed.tool_calls[..limit], end == Some(Finish::Length));
+        let chosen = check_calls(&p.tool_choice, &p.allowed_tools, calls, cut)?;
         let called = !chosen.is_empty();
         let mut msg = Map::new();
         msg.insert("role".into(), json!("assistant"));
@@ -651,7 +653,7 @@ impl Started {
             send(self.body(json!([choice]), None))
         };
         let p = &self.parsing;
-        let check = |name: &str| check_call_name(&p.tool_choice, &p.allowed_tools, name);
+        let check = |name: &str, n| drop_call(&p.tool_choice, &p.allowed_tools, name, n);
         let mut stream = parser.stream_with(p.tools, p.thinking, p.content);
         let mut fed = Fed::default();
         let mut pending_content: Vec<String> = Vec::new();
@@ -688,8 +690,10 @@ impl Started {
                         if !self.parsing.parallel_tools && calls > 0 {
                             continue;
                         }
-                        if let Err(refused) = check(&tc.function.name) {
-                            return self.done(out, Some(refused.body()));
+                        match check(&tc.function.name, calls) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(refused) => return self.done(out, Some(refused.body())),
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -701,12 +705,13 @@ impl Started {
                         json!({"tool_calls": [chunk]})
                     }
                     ResponseEvent::ToolCallStart { id, kind, name } => {
-                        if !self.parsing.parallel_tools && calls > 0 {
+                        let dropped = match check(&name, calls) {
+                            Ok(dropped) => dropped,
+                            Err(refused) => return self.done(out, Some(refused.body())),
+                        };
+                        if dropped || (!self.parsing.parallel_tools && calls > 0) {
                             suppress_call = true;
                             continue;
-                        }
-                        if let Err(refused) = check(&name) {
-                            return self.done(out, Some(refused.body()));
                         }
                         for held in pending_content.drain(..) {
                             if !send_delta(json!({"content": held}), None, &[]) {
@@ -749,7 +754,7 @@ impl Started {
                 }
             }
             if let Some((reason, tokens, cached)) = end {
-                if forced && calls == 0 {
+                if forced && calls == 0 && reason != Finish::Length {
                     return self.done(out, Some(missing_call(&p.tool_choice).body()));
                 }
                 let chunk_lps = std::mem::take(&mut step_lp);
@@ -881,22 +886,38 @@ pub(crate) fn check_call_name(
     }
 }
 
-/// Validates all tool calls against `choice`.
+/// True to drop a refused call after `calls` allowed ones.
+pub(crate) fn drop_call(
+    choice: &ToolChoice,
+    allowed: &[String],
+    name: &str,
+    calls: usize,
+) -> Result<bool, Refusal> {
+    match check_call_name(choice, allowed, name) {
+        Ok(()) => Ok(false),
+        Err(_) if calls > 0 => Ok(true),
+        Err(refused) => Err(refused),
+    }
+}
+
+/// The calls `choice` allows. A `cut` answer may lack one.
 pub(crate) fn check_calls(
     choice: &ToolChoice,
     allowed: &[String],
     calls: &[ToolCall],
-) -> Result<(), Refusal> {
-    if *choice == ToolChoice::Auto {
-        return Ok(());
+    cut: bool,
+) -> Result<Vec<ToolCall>, Refusal> {
+    let mut kept = Vec::new();
+    for call in calls {
+        let auto = *choice == ToolChoice::Auto;
+        if auto || !drop_call(choice, allowed, &call.function.name, kept.len())? {
+            kept.push(call.clone());
+        }
     }
-    if calls.is_empty() {
+    if *choice != ToolChoice::Auto && kept.is_empty() && !cut {
         return Err(missing_call(choice));
     }
-    for call in calls {
-        check_call_name(choice, allowed, &call.function.name)?;
-    }
-    Ok(())
+    Ok(kept)
 }
 
 /// A hold on the profile count, if `request` asks.

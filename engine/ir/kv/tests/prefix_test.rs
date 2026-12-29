@@ -20,6 +20,24 @@ fn longest_newest_wins() {
     assert_eq!(index.find(&pool, Tag(0), &prompt, 3), Some((runs[1], 2)));
 }
 
+/// Stale entries of adopted runs stay bounded.
+#[test]
+fn adopted_entries_bounded() {
+    let (mut pool, mut index) = (
+        Pool::new(8, 2, Box::new(Oldest::default())),
+        Prefixes::new(2),
+    );
+    for _ in 0..100 {
+        let run = match index.find(&pool, Tag(0), &[1, 2, 3, 4, 5], 4) {
+            Some((run, skip)) => pool.adopt(run, skip, 4).unwrap(),
+            None => pool.reserve(Tag(0), 4, 4).unwrap(),
+        };
+        pool.retain(run).unwrap();
+        index.keep(run, vec![1, 2, 3, 4], 4);
+    }
+    assert!(index.entries() <= 4, "{} entries", index.entries());
+}
+
 #[test]
 fn trie_matches_naive() {
     use tessera_kv::begin;
@@ -109,4 +127,22 @@ fn trie_matches_naive() {
             }
         }
     }
+}
+
+#[test]
+fn steering_collision() {
+    let mut pool = Pool::new(2, 2, Box::new(Oldest::default()));
+    let mut index = Prefixes::new(1);
+    let ns = tessera_kv::SteerNamespace([1; 70]);
+    let key = vec![3, 4];
+    let a = pool.reserve(ns, 2, 2).unwrap();
+    pool.retain(a).unwrap();
+    index.keep(a, key.clone(), 2);
+    assert_eq!(index.find(&pool, ns.tag(), &key, 2), None);
+    let b = pool.reserve(ns.tag(), 2, 2).unwrap();
+    pool.retain(b).unwrap();
+    index.keep(b, key.clone(), 2);
+    assert_eq!(pool.tag(a), pool.tag(b));
+    assert_eq!(index.find(&pool, ns, &key, 2), Some((a, 2)));
+    assert_eq!(index.find(&pool, ns.tag(), &key, 2), Some((b, 2)));
 }

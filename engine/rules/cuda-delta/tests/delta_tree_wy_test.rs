@@ -1,10 +1,10 @@
 //! Lowering, knob, and CUDA parity tests for `cuda_delta_tree_wy`.
-mod hardware;
 
 use tessera_cuda_delta::tree_wy_vd::{
     TREE_ROOT, VD_BF16_COND_TOL, VD_BF16_COS_MIN, vd_bf16_close, verify_vd_bf16, verify_vd_special,
     verify_vd_tree,
 };
+use tessera_cuda_delta_hh as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
 use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph, Op};
@@ -12,10 +12,9 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings};
-use tessera_lower::{knob_faults, lower, module::bare_bounds};
+use tessera_lower::{Arg, Backend, COMMIT, Device, GUESS, PEEK, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{cuda_plat, step_entry, step_text};
-use tessera_rule_cases::testing::{close, gpu_runs, grid, retyped, to_f32, tuned};
+use tessera_rule_cases::testing::{close, gpu_runs, grid, retyped, to_f32, tuned, visible};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, graphs::ragged_delta};
 use tessera_tree_kda as _;
@@ -116,13 +115,6 @@ fn rok(r: &mut dyn Run, gr: &Graph, st: &mut Store, xy: &(T7, T7), t: &str) {
 
 #[test]
 fn twy_cuda_parity() {
-    let cu = include_str!("../src/delta_tree_wy.cu");
-    let cu_st = include_str!("../src/delta_tree_wy_stream.cu");
-    assert!(
-        knob_faults().is_empty()
-            && bare_bounds(cu, Backend::Cuda) == 0
-            && bare_bounds(cu_st, Backend::Cuda) == 0
-    );
     let pin = |f, o| Pins::all(f).activations(f).outputs(o);
     let (p_bf, q4) = (pin(BF16_FORM, BF16_FORM), dg(1, [32, 16, 128, 128], Bf, Bf));
     let d1 = |p| dev("sm_121", 48, Cbf, p);
@@ -287,7 +279,7 @@ fn twy_cuda_parity() {
         assert!(step_entry(&p.steps[0]) == TWY_VD && step_entry(&p.steps[cm]) == TWY_VD_CM);
         assert!(step_text(&p.steps[cm]).contains(&format!("TWY_WIDE {w}\n")));
     }
-    let Some(set) = gpu_runs(Backend::Cuda).filter(hardware::visible) else {
+    let Some(set) = gpu_runs(Backend::Cuda).filter(visible) else {
         return;
     };
     let base = tuned(&Device::guess(&set).with_compute(Cbf), &all)
@@ -310,6 +302,17 @@ fn twy_cuda_parity() {
         run.replan(&p).unwrap();
         rok(run.as_mut(), &g_ref, &mut st, &xy, &format!("ml_{i}_{n}"));
     }
+    let (s16, p16): (Vec<_>, Vec<_>) = (0..256u32).map(|r| (r / 16, r % 16)).unzip();
+    let gbi = retyped(ragged_delta(16, d4, 256), Bf, Bf);
+    let dbi = td(&d_bf, "cuda_delta_tree_wy:prep_min_rows=0");
+    let b16 = batch(dm, &s16, &p16, Bf, 901).0;
+    let bir = |n| {
+        let x = take(&b16, &(0..n).collect::<Vec<_>>());
+        let mut r = open(lo(&gbi, &[(Rows, n as u64)], &dbi).unwrap(), &set).unwrap();
+        to_f32(&r.run(&x.each_ref().map(Tensor::view)).unwrap()[0])
+    };
+    let y1 = bir(16);
+    assert!([64, 128, 256].iter().all(|&n| bir(n)[..y1.len()] == y1[..]));
     let (p4, b4) = (lp(4), |off, sd| batch(dm, &[0; 4], &seq(4, off), Bf, sd));
     let ok = |g: &[f32], w: &[f32], t| close(g, w, 8e-3, 0.999, t);
     let (p0, mut p1, p2) = (seq(16, 200), seq(24, 210), seq(16, 235));

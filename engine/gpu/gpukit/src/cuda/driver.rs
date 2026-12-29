@@ -128,6 +128,18 @@ type CuLaunchKernelEx = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> CUresult;
+type CuStreamCaptureInfo = unsafe extern "C" fn(
+    CUstream,
+    *mut c_int,
+    *mut u64,
+    *mut CUgraph,
+    *mut *const *mut c_void,
+    *mut usize,
+) -> CUresult;
+type CuGraphGetNodes = unsafe extern "C" fn(CUgraph, *mut *mut c_void, *mut usize) -> CUresult;
+type CuGraphNodeGetType = unsafe extern "C" fn(*mut c_void, *mut c_int) -> CUresult;
+type CuGraphExecKernelParams =
+    unsafe extern "C" fn(CUgraphExec, *mut c_void, *const c_void) -> CUresult;
 type CuGraphInstantiate = unsafe extern "C" fn(*mut CUgraphExec, CUgraph, u64) -> CUresult;
 type CuGetErrorName = unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult;
 type CuGetErrorString = unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult;
@@ -187,6 +199,11 @@ tessera_dl::library! {
         pub(crate) cu_stream_begin_capture: entry::Capture = "cuStreamBeginCapture_v2",
         pub(crate) cu_stream_end_capture: entry::EndCapture = "cuStreamEndCapture",
         pub(crate) cu_stream_is_capturing: CuStreamIsCapturing = "cuStreamIsCapturing",
+        pub(crate) cu_stream_get_capture_info: CuStreamCaptureInfo = "cuStreamGetCaptureInfo_v2",
+        pub(crate) cu_graph_get_nodes: CuGraphGetNodes = "cuGraphGetNodes",
+        pub(crate) cu_graph_node_get_type: CuGraphNodeGetType = "cuGraphNodeGetType",
+        pub(crate) cu_graph_exec_kernel_params: CuGraphExecKernelParams =
+            "cuGraphExecKernelNodeSetParams",
         pub(crate) cu_graph_instantiate: CuGraphInstantiate = "cuGraphInstantiateWithFlags",
         pub(crate) cu_graph_launch: entry::Replay = "cuGraphLaunch",
         pub(crate) cu_graph_exec_destroy: entry::OnHandle = "cuGraphExecDestroy",
@@ -455,37 +472,51 @@ pub(super) mod tma {
         Ok(map)
     }
 
-    fn encode_mxfp8p(driver: &Driver, w_ptr: u64, n: u32, k: u32) -> Result<[TensorMap; 2], Error> {
-        let (nu, ku) = (n as u64, k as u64);
+    fn encode_pair(
+        driver: &Driver,
+        ptrs: [u64; 2],
+        dims: [u64; 2],
+        strides: [u64; 2],
+    ) -> Result<[TensorMap; 2], Error> {
         let code_map = encode_tiled(
             driver,
-            w_ptr + 128,
-            [ku, nu],
-            [ku, 0],
+            ptrs[0],
+            dims,
+            [strides[0], 0],
             [128, 128],
             [DATA_TYPE_U8, SWIZZLE_128B, L2_PROMOTE_128B],
         )?;
-        let ks = ku >> 5;
         let scale_map = encode_tiled(
             driver,
-            w_ptr + 128 + nu * ku,
-            [ks, nu],
-            [ks, 0],
+            ptrs[1],
+            [dims[0] >> 5, dims[1]],
+            [strides[1], 0],
             [16, 128],
             [DATA_TYPE_U8, SWIZZLE_NONE, L2_PROMOTE_128B],
         )?;
         Ok([code_map, scale_map])
     }
 
+    fn encode_mxfp8p(driver: &Driver, w_ptr: u64, n: u32, k: u32) -> Result<[TensorMap; 2], Error> {
+        let (nu, ku) = (n as u64, k as u64);
+        encode_pair(
+            driver,
+            [w_ptr + 128, w_ptr + 128 + nu * ku],
+            [ku, nu],
+            [ku, ku >> 5],
+        )
+    }
+
     /// Whether `name` expects MXFP4 3D TMA descriptors.
     pub(crate) fn mx4_tma_layout(name: &str) -> bool {
         name == "ds41_mx4_guq_tma"
     }
+    pub(crate) const MAX_TMA_MAPS: usize = 10;
 
     fn encode_mx4_tma(
         driver: &Driver,
         args: &KernelArgs,
-        maps: &mut [TensorMap; 6],
+        maps: &mut [TensorMap],
     ) -> Result<usize, Error> {
         let (xq, wg, wu) = (arg_ptr(args, 0)?, arg_ptr(args, 2)?, arg_ptr(args, 3)?);
         let (n, k, stride) = (
@@ -539,17 +570,22 @@ pub(super) mod tma {
             .ok_or_else(|| Error::Cuda(format!("TMA launch missing u32 arg {idx}")))
     }
 
-    pub(crate) fn ws128_layout(name: &str) -> Result<Option<(usize, usize, usize)>, Error> {
+    pub(crate) fn ws128_layout(name: &str) -> Result<Option<(usize, usize, usize, u8)>, Error> {
         let Some(sfx) = name.strip_prefix("cuda_mxfp8p_ws128_") else {
             return Ok(None);
         };
-        match sfx {
-            "plain" | "sk" => Ok(Some((1, 5, 4))),
-            "epi" => Ok(Some((1, 7, 6))),
-            "m2" => Ok(Some((2, 8, 6))),
-            "m3" => Ok(Some((3, 11, 8))),
-            "m2_sk" => Ok(Some((2, 7, 5))),
-            "m3_sk" => Ok(Some((3, 9, 6))),
+        let multi = sfx.strip_prefix('m').and_then(|r| {
+            let c = (*r.as_bytes().first()? as usize).checked_sub(b'0' as usize)?;
+            (2..=4).contains(&c).then_some((c, &r[1..]))
+        });
+        match (multi, sfx) {
+            (Some((c, "")), _) => Ok(Some((c, 3 * c + 2, 2 * c + 2, 0))),
+            (Some((c, "_sk")), _) => Ok(Some((c, 2 * c + 3, c + 3, 0))),
+            (Some((c, "_flat")), _) => Ok(Some((c, 3 * c + 2, 2 * c + 2, 1))),
+            (Some((c, "_flatr")), _) => Ok(Some((c, 3 * c + 2, 2 * c + 2, 2))),
+            (_, "plain" | "sk") => Ok(Some((1, 5, 4, 0))),
+            (_, "epi") => Ok(Some((1, 7, 6, 0))),
+            (_, "stk" | "stk_prep") => Ok(Some((1, 6, 5, 3))),
             _ => Err(Error::Cuda(format!("unknown WS128 TMA kernel {name}"))),
         }
     }
@@ -559,23 +595,55 @@ pub(super) mod tma {
         driver: &Driver,
         name: &str,
         args: &KernelArgs,
-        maps: &mut [TensorMap; 6],
+        maps: &mut [TensorMap; MAX_TMA_MAPS],
     ) -> Result<usize, Error> {
         if mx4_tma_layout(name) {
             return encode_mx4_tma(driver, args, maps);
         }
-        let Some((count, k_idx, n_base)) = ws128_layout(name)? else {
+        let Some((count, k_idx, n_base, x_mode)) = ws128_layout(name)? else {
             return Ok(0);
         };
         let k = arg_u32(args, k_idx)?;
-        for i in 0..count {
-            let w_ptr = arg_ptr(args, 1 + i)?;
-            let n = arg_u32(args, n_base + i)?;
-            let pair = encode_mxfp8p(driver, w_ptr, n, k)?;
-            maps[2 * i] = pair[0];
-            maps[2 * i + 1] = pair[1];
+        if x_mode == 3 {
+            let (batches, block) = (arg_u32(args, 3)?, arg_u32(args, 7)?);
+            let total = batches
+                .checked_mul(block)
+                .ok_or_else(|| Error::Cuda("stacked TMA row overflow".into()))?;
+            let wp = encode_mxfp8p(driver, arg_ptr(args, 1)?, total, k)?;
+            maps[0..2].copy_from_slice(&wp);
+            let (x_ptr, rows, peeled) = (
+                arg_ptr(args, 0)?,
+                arg_u32(args, 4)? as u64,
+                arg_u32(args, 9)? != 0,
+            );
+            let (cols, x_rows) = if peeled {
+                ((batches as u64) * (k as u64), rows)
+            } else {
+                (k as u64, (batches as u64) * rows)
+            };
+            let rb = cols + (cols >> 5);
+            let xp = encode_pair(driver, [x_ptr, x_ptr + cols], [cols, x_rows], [rb, rb])?;
+            maps[2..4].copy_from_slice(&xp);
+            return Ok(4);
         }
-        Ok(2 * count)
+        for i in 0..count {
+            let wp = encode_mxfp8p(driver, arg_ptr(args, 1 + i)?, arg_u32(args, n_base + i)?, k)?;
+            maps[2 * i..2 * i + 2].copy_from_slice(&wp);
+        }
+        let mut out = 2 * count;
+        if x_mode > 0 {
+            let x_ptr = arg_ptr(args, 0)?;
+            let (mu, ku) = (arg_u32(args, n_base - 1)? as u64, k as u64);
+            let xp = if x_mode == 1 {
+                encode_pair(driver, [x_ptr, x_ptr + mu * ku], [ku, mu], [ku, ku >> 5])?
+            } else {
+                let rb = ku + (ku >> 5);
+                encode_pair(driver, [x_ptr, x_ptr + ku], [ku, mu], [rb, rb])?
+            };
+            maps[out..out + 2].copy_from_slice(&xp);
+            out += 2;
+        }
+        Ok(out)
     }
 }
 
@@ -603,42 +671,46 @@ impl CudaVmm<'_> {
     fn ok(&self, code: CUresult, what: &str) -> Result<(), String> {
         self.driver.check(code, what).map_err(|e| e.to_string())
     }
+
+    fn tbl(&self) -> Result<&'static VmmTable, String> {
+        self.table.ok_or_else(|| "CUDA VMM unavailable".into())
+    }
 }
 
 impl crate::attic::Vmm for CudaVmm<'_> {
     fn granularity(&self) -> Option<usize> {
         let table = self.table?;
-        let mut g_plain = 0usize;
-        let mut g_fd = 0usize;
-        let p_plain = self.prop(CU_MEM_HANDLE_TYPE_NONE);
-        let p_fd = self.prop(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+        let (mut g_plain, mut g_fd) = (0usize, 0usize);
+        let (p_plain, p_fd) = (
+            self.prop(CU_MEM_HANDLE_TYPE_NONE),
+            self.prop(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
+        );
         let rc1 = unsafe {
             (table.cu_mem_granularity)(&mut g_plain, &p_plain, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
         };
         let rc2 = unsafe {
             (table.cu_mem_granularity)(&mut g_fd, &p_fd, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
         };
-        if rc1 != CUDA_SUCCESS || rc2 != CUDA_SUCCESS || g_plain == 0 || g_fd == 0 {
-            return None;
-        }
-        Some(crate::attic::lcm(g_plain, g_fd))
+        (rc1 == CUDA_SUCCESS && rc2 == CUDA_SUCCESS && g_plain != 0 && g_fd != 0)
+            .then(|| crate::attic::lcm(g_plain, g_fd))
     }
 
     fn import_fd(&self, fd: i32) -> Result<u64, String> {
         let mut h = 0u64;
-        let raw = fd as usize as *mut c_void;
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc =
-            unsafe { (table.cu_mem_import)(&mut h, raw, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) };
+        let rc = unsafe {
+            (self.tbl()?.cu_mem_import)(
+                &mut h,
+                fd as usize as *mut c_void,
+                CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+            )
+        };
         self.ok(rc, "cuMemImportFromShareableHandle")?;
         Ok(h)
     }
 
     fn create(&self, size: usize) -> Result<u64, String> {
-        let mut h = 0u64;
-        let prop = self.prop(CU_MEM_HANDLE_TYPE_NONE);
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_create)(&mut h, size, &prop, 0) };
+        let (mut h, prop) = (0u64, self.prop(CU_MEM_HANDLE_TYPE_NONE));
+        let rc = unsafe { (self.tbl()?.cu_mem_create)(&mut h, size, &prop, 0) };
         self.ok(rc, "cuMemCreate")?;
         Ok(h)
     }
@@ -651,8 +723,7 @@ impl crate::attic::Vmm for CudaVmm<'_> {
 
     fn reserve(&self, size: usize, align: usize) -> Result<u64, String> {
         let mut va = 0u64;
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_reserve)(&mut va, size, align, 0, 0) };
+        let rc = unsafe { (self.tbl()?.cu_mem_reserve)(&mut va, size, align, 0, 0) };
         self.ok(rc, "cuMemAddressReserve")?;
         Ok(va)
     }
@@ -664,8 +735,7 @@ impl crate::attic::Vmm for CudaVmm<'_> {
     }
 
     fn map(&self, va: u64, size: usize, handle: u64) -> Result<(), String> {
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_map)(va, size, 0, handle, 0) };
+        let rc = unsafe { (self.tbl()?.cu_mem_map)(va, size, 0, handle, 0) };
         self.ok(rc, "cuMemMap")
     }
 
@@ -683,8 +753,7 @@ impl crate::attic::Vmm for CudaVmm<'_> {
             },
             flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         };
-        let table = self.table.ok_or("CUDA VMM unavailable")?;
-        let rc = unsafe { (table.cu_mem_set_access)(va, size, &desc, 1) };
+        let rc = unsafe { (self.tbl()?.cu_mem_set_access)(va, size, &desc, 1) };
         self.ok(rc, "cuMemSetAccess")
     }
 
@@ -748,37 +817,34 @@ pub(super) fn l2_policy_win(
     persist_bytes: usize,
     stream: bool,
 ) -> StreamAttrValue {
-    let window = if base_ptr == 0 || window_bytes == 0 || (!stream && persist_bytes == 0) {
-        AccessPolicyWindow {
-            base_ptr: std::ptr::null_mut(),
-            num_bytes: 0,
-            hit_ratio: 0.0,
-            hit_prop: CU_ACCESS_PROPERTY_NORMAL,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    } else if stream {
-        AccessPolicyWindow {
-            base_ptr: base_ptr as *mut c_void,
-            num_bytes: window_bytes,
-            hit_ratio: 1.0,
-            hit_prop: CU_ACCESS_PROPERTY_STREAMING,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    } else {
-        let ratio = (persist_bytes as f64 / window_bytes as f64).clamp(0.0, 1.0) as f32;
-        AccessPolicyWindow {
-            base_ptr: base_ptr as *mut c_void,
-            num_bytes: window_bytes,
-            hit_ratio: ratio,
-            hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
-            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
-            pad: 0,
-        }
-    };
+    let (ptr, bytes, hit_ratio, hit_prop) =
+        if base_ptr == 0 || window_bytes == 0 || (!stream && persist_bytes == 0) {
+            (std::ptr::null_mut(), 0, 0.0, CU_ACCESS_PROPERTY_NORMAL)
+        } else if stream {
+            (
+                base_ptr as *mut c_void,
+                window_bytes,
+                1.0,
+                CU_ACCESS_PROPERTY_STREAMING,
+            )
+        } else {
+            let ratio = (persist_bytes as f64 / window_bytes as f64).clamp(0.0, 1.0) as f32;
+            (
+                base_ptr as *mut c_void,
+                window_bytes,
+                ratio,
+                CU_ACCESS_PROPERTY_PERSISTING,
+            )
+        };
     StreamAttrValue {
-        window,
+        window: AccessPolicyWindow {
+            base_ptr: ptr,
+            num_bytes: bytes,
+            hit_ratio,
+            hit_prop,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
+            pad: 0,
+        },
         pad: [0; 4],
     }
 }

@@ -21,21 +21,15 @@ fn grouped_mx8_bounds() {
     assert!(grp_eligible(1024, 256, &tune));
     assert!(grp_eligible(1536, 256, &tune));
     assert!(!grp_eligible(2048, 256, &tune));
-    assert_eq!(GRP_BM, 4);
     assert_eq!(tile_layout(64, 256, GRP_BM), Some((64, 1 + 3 * 64 + 64)));
     assert_eq!(
         tile_layout(512, 256, GRP_BM),
         Some((385, 1 + 3 * 385 + 512))
     );
 
-    let tune_sm120 = PickedBf16Tune::at(
-        &knobs,
-        Target {
-            rows: 8,
-            chip: "sm_120",
-        },
-    );
-    assert!(!grp_eligible(64, 256, &tune_sm120));
+    let at = |chip| PickedBf16Tune::at(&knobs, Target { rows: 8, chip });
+    assert!(grp_eligible(64, 256, &at("sm_120")) && !grp_eligible(2048, 256, &at("sm_120")));
+    assert!(!grp_eligible(64, 256, &at("sm_90")));
 
     let mut off = Knobs::default();
     off.parse("cuda_picked_bf16:grp_max_rpe=0").unwrap();

@@ -10,11 +10,13 @@ description = "Metal attention and indexer kernels, registered as lowering rules
 tessera-attention = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-metal-attention-tx = { workspace = true }
 
 [dev-dependencies]
 tessera-run-device = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
+tessera-metal-flash = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

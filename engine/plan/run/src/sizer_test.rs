@@ -1,9 +1,9 @@
 use crate::sizer;
-use crate::testing::{host, loaded};
+use crate::testing::{host, kept_info, loaded};
 use std::marker::PhantomData;
 use tessera_engine_settings::Memory::Device;
 use tessera_engine_settings::{Backend, Pick, Settings};
-use tessera_lower::{KeptInfo, Plan, Slot};
+use tessera_lower::{Plan, Slot};
 
 /// A plan of `buffers` with no steps.
 fn bare(buffers: Vec<usize>) -> Plan {
@@ -58,15 +58,7 @@ fn sizer_stage_gpu_only() {
     let kept = |s: &Settings| {
         let mut plan = bare(vec![256, 512]);
         plan.kept = vec![(0, Slot::floats(1, 128))];
-        plan.kept_info = vec![KeptInfo {
-            slots: 2,
-            context: 1,
-            width: 64,
-            page_rows: 0,
-            interleaved: false,
-            sparse: false,
-            replicated: false,
-        }];
+        plan.kept_info = vec![kept_info(2, 1, 64, 0)];
         let g = sizer::sizing();
         assert!(crate::open(plan, s).is_ok());
         g.sized().kept
@@ -130,4 +122,25 @@ fn sizes_starting_pool() {
     let seen =
         std::thread::spawn(|| worker.run(|| (sizer::counting(), sizer::counting_full_pool())));
     assert_eq!(seen.join().unwrap(), (true, false));
+
+    let mut tight = host();
+    tight.memory = tessera_engine_settings::Memory::Bytes(4096);
+    let mut r = crate::open(bare(vec![8192, 4096]), &tight).unwrap();
+    r.set_host_pool(2048).unwrap();
+    assert_eq!(r.base().host_pool, 2048);
+    assert_eq!(r.base().reserved_bytes(), 0);
+}
+
+/// A limit on a parent cgroup bounds its children.
+#[cfg(target_os = "linux")]
+#[test]
+fn cgroup_parent_limit() {
+    let root = tessera_testkit::Scratch::new("cgroup");
+    let own = root.join("parent/own");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(root.join("parent/memory.max"), "8589934592").unwrap();
+    std::fs::write(root.join("parent/memory.current"), "1073741824").unwrap();
+    std::fs::write(own.join("memory.max"), "max").unwrap();
+    let got = tessera_gpukit::platform::cgroup_limits(&root, own);
+    assert_eq!(got, [[8 << 30, 1 << 30, 0]]);
 }

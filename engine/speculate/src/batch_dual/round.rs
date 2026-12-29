@@ -1,7 +1,7 @@
 //! One batch round over a pluggable slot drafter.
 
 use super::interleave::Work;
-use super::{DualCfg, PackedSlice, observe_verified, pack_prefill_capped};
+use super::{DualCfg, PackedSlice, observe_verified, pack_prefill_ordered, prefill_key};
 use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
@@ -60,7 +60,6 @@ pub type Packed<P> = PackedSlice<Prefill<P>>;
 /// Draft jobs and timing inputs after a verify.
 pub struct RoundEnd<'r, J> {
     pub rows: usize,
-    pub started: Instant,
     pub verify_ms: f64,
     pub verify_cold: bool,
     pub jobs: Vec<J>,
@@ -100,6 +99,14 @@ pub trait SlotDraft<'a>: Sized {
     }
     /// Multi-block cached-KV chaining config `(blocks, conf_pct, refill)`.
     fn chain(&mut self) -> Option<&mut [usize; 3]> {
+        None
+    }
+    /// Maximum active batch size eligible for draft chaining (`0` = unlimited).
+    fn chain_max_batch(&mut self) -> Option<&mut usize> {
+        None
+    }
+    /// Confidence percent threshold for wide draft block selection.
+    fn wide_conf(&mut self) -> Option<&mut usize> {
         None
     }
     /// The MTP depth policy of this batch.
@@ -160,6 +167,10 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         target: &'a mut dyn Hooks,
         drafter: Self::Drafter,
     ) -> Res<(BatchCore<'a>, DualCfg, Self)>;
+    /// Reads drafter knobs after the core knobs.
+    fn take_knobs(r: &mut Round<'a, Self>, knob: &dyn Fn(&str, &str) -> Option<usize>);
+    /// Reads drafter knobs again after a live knob swap.
+    fn swap_knobs(r: &mut Round<'a, Self>);
     /// Starts prefill. `None` ends the answer at once.
     fn admit_one(
         r: &mut Round<'a, Self>,
@@ -251,10 +262,13 @@ pub struct Round<'a, D: SlotDraft<'a>> {
     pub reuse: bool,
     pub prefilling: VecDeque<Prefill<D::Pre>>,
     pub active: Vec<Slot<D::Slot>>,
+    next_arrival: u64,
+    slot_arrival: Vec<u64>,
 }
 
 impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     pub(crate) fn of((core, cfg, draft): (BatchCore<'a>, DualCfg, D)) -> Self {
+        let slots = draft.slots();
         Self {
             core,
             draft,
@@ -262,11 +276,13 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
             reuse: false,
             prefilling: VecDeque::new(),
             active: Vec::new(),
+            next_arrival: 0,
+            slot_arrival: vec![0; slots],
         }
     }
 
     /// Whether finished slots keep exact recurrent tails.
-    pub(crate) fn exact_reuse(&self) -> bool {
+    pub fn exact_reuse(&self) -> bool {
         self.reuse && self.core.target.exact_tail_reusable()
     }
 
@@ -294,6 +310,9 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     }
 
     pub(crate) fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
+        for a in &admitted {
+            self.core.target.set_steering(a.slot, a.request.steering);
+        }
         D::admit(self, admitted, follower)?;
         D::interleave(self)?;
         self.active.sort_by_key(|s| s.seq.slot);
@@ -314,7 +333,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     }
 
     /// Retires a cancelled prompt up to its fed position.
-    pub(crate) fn retire_cancelled(&mut self, p: Prefill<D::Pre>) {
+    pub fn retire_cancelled(&mut self, p: Prefill<D::Pre>) {
         let end = p.pos.min(p.request.tokens.len());
         D::free(self, p.slot, p.request.tokens[..end].to_vec(), end);
     }
@@ -345,7 +364,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     }
 
     /// Retires an unseated prefill slot after a non-retryable error.
-    pub(crate) fn drop_prefill_slot(&mut self, slot: u32) {
+    pub fn drop_prefill_slot(&mut self, slot: u32) {
         D::drop_slot(self, slot);
     }
 
@@ -391,9 +410,10 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             }
             base
         };
-        let (rows, packed) = pack_prefill_capped(
+        let order = target.knob("batch", "prefill_order").unwrap_or(0);
+        let (rows, packed) = pack_prefill_ordered(
             &mut self.prefilling,
-            chunk,
+            (chunk, order, &self.slot_arrival),
             |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
             |s| split_for(s.slot, s.request.tokens.len(), s.start_pos, s.pos),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
@@ -539,7 +559,11 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         if cands.len() > 1 && cands.iter().any(|&(rem, _, s, _)| rem == 1 && !D::fast(s)) {
             return;
         }
-        cands.sort_by_key(|&(rem, slot, _, _)| (rem, slot));
+        let order = self.core.target.knob("batch", "prefill_order").unwrap_or(0);
+        cands.sort_by_key(|&(rem, slot, _, _)| {
+            let arrival = self.slot_arrival.get(slot as usize).copied().unwrap_or(0);
+            prefill_key(order, rem, arrival, slot)
+        });
         let (mut budget, mut next_rows, mut next_taps) = (chunk, Vec::new(), false);
         for (_, slot, s, pos0) in cands {
             if budget == 0 {
@@ -591,7 +615,15 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         while let Some(item) = pending.next() {
             let slot = item.slot;
             match D::admit_one(self, item, follower) {
-                Ok(Some(p)) => self.prefilling.push_back(p),
+                Ok(Some(p)) => {
+                    let s = p.slot as usize;
+                    if s >= self.slot_arrival.len() {
+                        self.slot_arrival.resize(s + 1, 0);
+                    }
+                    self.slot_arrival[s] = self.next_arrival;
+                    self.next_arrival = self.next_arrival.wrapping_add(1);
+                    self.prefilling.push_back(p);
+                }
                 Ok(None) => done.push(slot),
                 Err(err) => {
                     for s in done {
@@ -762,7 +794,6 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         }
         let end = RoundEnd {
             rows: rows.len(),
-            started,
             verify_ms,
             verify_cold,
             jobs,
@@ -850,7 +881,7 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
     let plan = PromptLpPlan::of(pos0, len, n, seq.request.max_tokens, seq.prompt_lp_sent);
     if plan.pick_n == 0 {
         send_done(Some(Reason::Length), false, &mut seq.sink);
-        H::retire(r, seq, n);
+        H::retire(r, seq, pos0);
         return Ok(0);
     }
     let need_taps = H::need_taps(&seq.request);
@@ -927,7 +958,10 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         Ok(Some(seq))
     }
     fn retire(r: &mut Round<'a, D>, seq: Prefill<D::Pre>, end: usize) {
-        D::free(r, seq.slot, seq.request.tokens, end);
+        // Only rows before `end` hold this prompt's KV.
+        let mut tokens = seq.request.tokens;
+        tokens.truncate(end);
+        D::free(r, seq.slot, tokens, end);
     }
     fn feed(
         r: &mut Round<'a, D>,

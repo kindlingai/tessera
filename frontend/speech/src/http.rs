@@ -14,7 +14,7 @@ use std::time::Instant;
 use tessera_engine::Knobs;
 use tessera_engine::metrics::{RunningGuard, enter_request};
 use tessera_http::base64_decode_any;
-use tessera_http::{Body, Request, Response, decode_pct};
+use tessera_http::{Body, Peer, Request, Response, decode_pct};
 use tessera_tasks::api::{
     Model, Speech, SpeechInfo, SpeechParams, SpeechStep, TextSpeechReq, Tokens,
 };
@@ -173,6 +173,14 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
     if arr.is_empty() {
         return Err(bad(format!("`{param}` must not be empty"), param));
     }
+    let ints = |xs: &[Value]| -> Result<Vec<i32>, Response> {
+        let mut out = Vec::with_capacity(xs.len());
+        for x in xs {
+            let i = x.as_i64().and_then(|n| i32::try_from(n).ok());
+            out.push(i.ok_or_else(|| bad(format!("`{param}` must contain integers"), param))?);
+        }
+        Ok(out)
+    };
     let codes = if arr[0].is_array() {
         if arr.len() != codebooks {
             return Err(bad(
@@ -207,15 +215,7 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
                 ));
             }
             n_frames = Some(r.len());
-            let mut vals = Vec::with_capacity(r.len());
-            for x in r {
-                let i = x
-                    .as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(|| bad(format!("`{param}` must contain integers"), param))?;
-                vals.push(i);
-            }
-            rows_2d.push(vals);
+            rows_2d.push(ints(r)?);
         }
         let frames = n_frames.unwrap_or(0);
         let mut flat = Vec::with_capacity(frames * codebooks);
@@ -226,15 +226,7 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
         }
         flat
     } else {
-        let mut flat = Vec::with_capacity(arr.len());
-        for x in arr {
-            let i = x
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(|| bad(format!("`{param}` must contain integers"), param))?;
-            flat.push(i);
-        }
-        flat
+        ints(arr)?
     };
     prompt::check_codes(&codes, codebooks, param).map_err(|e| bad(e, param))?;
     Ok(codes)
@@ -390,13 +382,16 @@ fn parse_refs(
         });
     }
 
+    let mut frames = 0;
     if let Some(v) = body.get("references")
         && !v.is_null()
     {
         let arr = v
             .as_array()
             .ok_or_else(|| bad("`references` must be a list of objects", "references"))?;
-        for item in arr {
+        // Qwen3-TTS reads only the first reference.
+        let one = usize::from(refs.is_empty());
+        for item in arr.iter().take(if q3 { one } else { arr.len() }) {
             let obj = item
                 .as_object()
                 .ok_or_else(|| bad("each reference must be an object", "references"))?;
@@ -419,10 +414,13 @@ fn parse_refs(
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("reference missing base64 WAV `audio`", "references"))?;
             let (codes, spk) = encode_ref(speech, knobs, audio, "references")?;
-            if speaker_embed.is_none() {
-                speaker_embed = spk;
-            }
+            speaker_embed = speaker_embed.or(spk);
+            frames += codes.len() / codebooks.max(1);
             refs.push(ReferenceItem { text, codes });
+            // Frames past the prompt rows can never be spoken.
+            if info.max_prompt_rows > 0 && frames > info.max_prompt_rows {
+                return Err(bad("`references` exceed the prompt rows", "references"));
+            }
         }
     }
 
@@ -446,6 +444,7 @@ fn parse_refs(
                     .get("codes")
                     .ok_or_else(|| bad("`vq_codes` item missing `codes`", "vq_codes"))?;
                 let codes = parse_codes(cval, codebooks, "vq_codes")?;
+                frames += codes.len() / codebooks.max(1);
                 refs.push(ReferenceItem {
                     text: text.to_string(),
                     codes,
@@ -463,10 +462,14 @@ fn parse_refs(
                 })?;
             prompt::validate_text(text, "reference_text").map_err(|e| bad(e, "reference_text"))?;
             let codes = parse_codes(v, codebooks, "vq_codes")?;
+            frames += codes.len() / codebooks.max(1);
             refs.push(ReferenceItem {
                 text: text.to_string(),
                 codes,
             });
+        }
+        if info.max_prompt_rows > 0 && frames > info.max_prompt_rows {
+            return Err(bad("`vq_codes` exceed the prompt rows", "vq_codes"));
         }
     }
 
@@ -477,7 +480,7 @@ fn parse_refs(
         let arr = v
             .as_array()
             .ok_or_else(|| bad("`previous_takes` must be a list", "previous_takes"))?;
-        for item in arr {
+        for (i, item) in arr.iter().enumerate() {
             let obj = item
                 .as_object()
                 .ok_or_else(|| bad("each previous take must be an object", "previous_takes"))?;
@@ -492,15 +495,17 @@ fn parse_refs(
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("previous take missing `text`", "previous_takes"))?;
             prompt::validate_text(text, "previous_takes").map_err(|e| bad(e, "previous_takes"))?;
-            let codes = if let Some(cval) = obj.get("codes") {
-                parse_codes(cval, codebooks, "previous_takes")?
-            } else if let Some(ab64) = obj.get("audio").and_then(Value::as_str) {
-                encode_ref(speech, knobs, ab64, "previous_takes")?.0
-            } else {
-                return Err(bad(
-                    "previous take needs `codes` or base64 WAV `audio`",
-                    "previous_takes",
-                ));
+            let codes = match (obj.get("codes"), obj.get("audio").and_then(Value::as_str)) {
+                (None, None) => {
+                    return Err(bad(
+                        "previous take needs `codes` or base64 WAV `audio`",
+                        "previous_takes",
+                    ));
+                }
+                // Qwen3-TTS does not read the history.
+                _ if q3 || !history.keeps(i, arr.len()) => continue,
+                (Some(cval), _) => parse_codes(cval, codebooks, "previous_takes")?,
+                (None, Some(ab64)) => encode_ref(speech, knobs, ab64, "previous_takes")?.0,
             };
             history.push(text.to_string(), codes);
         }
@@ -665,7 +670,7 @@ fn prepare_speech(
     };
     let first_rows = chunk_rows(
         tokens.as_ref(),
-        model.info.context,
+        speech_ctx,
         info,
         &chunks[0],
         &refs,
@@ -679,7 +684,7 @@ fn prepare_speech(
         stream,
         mode: PreparedMode::Drama3 {
             tokens,
-            context: model.info.context,
+            context: speech_ctx,
             chunks,
             refs,
             history,
@@ -807,12 +812,12 @@ fn run_speech(p: Prepared, mut on_pcm: impl FnMut(Vec<u8>) -> bool) -> Result<()
     Ok(())
 }
 
-fn run_buffered(p: Prepared) -> Response {
+fn run_buffered(p: Prepared, peer: &Peer) -> Response {
     let (as_wav, rate) = (p.as_wav, p.info.sample_rate);
     let mut all_pcm = Vec::new();
     match run_speech(p, |pcm| {
         all_pcm.extend_from_slice(&pcm);
-        true
+        !peer.disconnected()
     }) {
         Ok(()) => finish_audio(all_pcm, as_wav, rate),
         Err(resp) => resp,
@@ -856,13 +861,13 @@ fn run_streamed(p: Prepared) -> Response {
 
 fn handle_speech(
     model: &Model,
-    bytes: &[u8],
+    req: &Request,
     voices_dir: &Path,
     query_model: Option<&str>,
 ) -> Response {
-    match prepare_speech(model, bytes, voices_dir, query_model) {
+    match prepare_speech(model, &req.body, voices_dir, query_model) {
         Ok(p) if p.stream => run_streamed(p),
-        Ok(p) => run_buffered(p),
+        Ok(p) => run_buffered(p, &req.peer),
         Err(resp) => resp,
     }
 }
@@ -973,7 +978,7 @@ pub(crate) fn route_with(model: &Model, req: &Request, voices_dir: &Path) -> Res
     };
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/audio/speech") => {
-            handle_speech(model, &req.body, voices_dir, query_model.as_deref())
+            handle_speech(model, req, voices_dir, query_model.as_deref())
         }
         ("POST", "/v1/audio/voices") => {
             voices_create(model, &req.body, voices_dir, query_model.as_deref())

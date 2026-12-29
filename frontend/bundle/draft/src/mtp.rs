@@ -5,7 +5,7 @@ use std::path::Path;
 use tessera_bundle_core::arch::{push_rules, spot};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack, Streamed};
-use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer_for};
+use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer_for, rope};
 use tessera_bundle_dense::family::{qwen4_exp, qwen35};
 use tessera_bundle_moe::family::bailing;
 use tessera_bundle_moe::family::mistral5;
@@ -174,7 +174,7 @@ pub fn load(
     })?;
     let root = mla::weight_root(&cfg);
     let layer = cfg.stack.layers;
-    let off = offer_for(dir, manifest, overrides)?;
+    let off = mla::with_tables(offer_for(dir, manifest, overrides)?, &cfg);
     let slices = off.slices();
     let eh = format!("{root}.layers.{layer}.eh_proj.weight");
     let label = format!("MTP layer {layer}");
@@ -195,13 +195,26 @@ pub fn load(
         (false, false) => mtp_model::headless_stepper::<Moe>(&mc),
     };
     let mut rules = headless_rules(root, layer, indexed, rotated, !host_emb);
+    rules.extend(rope::rules(cfg.rope_scale.is_some()));
     rules.extend_from_slice(user);
     let hint = format!(
         "checkpoint lacks complete MTP layer {layer} weights. Drop --mtp to serve the target model alone."
     );
-    let pins = repack::pins(&g, off.as_ref(), 1, &[&rules], |_, _| None)
+    let pins = mla_mtp_pins(&g, off.as_ref(), &[&rules])
         .map_err(|e| tessera_bundle_core::names::context(e, &label, Some(&hint)))?;
     args.finish((mtp_model::tap_layer(&cfg), layer), (g, off, rules, pins))
+}
+
+pub(crate) fn mla_mtp_pins(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Result<Pins> {
+    let quant = [Repack::body("mxfp8").map(Repack::with_sets)];
+    repack::pins(graph, offer, 1, rules, |path, dims| {
+        let keep = matches!(path, [PathSeg::Field(f)] if f == "embed")
+            || matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
+            || path
+                .iter()
+                .any(|s| matches!(s, PathSeg::Field(f) if f == "indexers"));
+        (!keep).then(|| Repack::first_fit(&quant, dims)).flatten()
+    })
 }
 
 fn load_qwen35(args: &LoadArgs<'_>) -> Result<Mtp> {

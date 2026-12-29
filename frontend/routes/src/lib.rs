@@ -107,9 +107,16 @@ impl Models {
         let mut slots = self.named.iter().map(|(_, slot)| slot);
         let fault = self.fault.get().map(String::as_str);
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", path) if HEALTH.contains(&path) => {
-                health(slots.all(|s| s.get().is_some()), fault, open)
-            }
+            ("GET", path) if HEALTH.contains(&path) => health(
+                !self.named.is_empty() && slots.all(|s| s.get().is_some()),
+                fault,
+                open,
+                if reports_profiles(path) && !self.named.is_empty() {
+                    self.pick(request).get()
+                } else {
+                    None
+                },
+            ),
             ("GET", "/version" | "/metrics") => {
                 route_with(self.pick(request), &self.responses, request)
             }
@@ -207,6 +214,7 @@ fn render(
     let (mut think, mut effort) =
         tessera_chat::choose_effort(switch, effort, model.default_effort.as_deref());
     unframe_guided(guided_format, parser, &mut think, &mut effort);
+    starve_think(model, asked, &mut think, &mut effort);
     let clear_thinking = match (kwargs.clear_thinking, kwargs.preserve_thinking) {
         (Some(c), Some(p)) if c == p => {
             return Err(bad(
@@ -232,6 +240,18 @@ fn render(
     let off = (off, !tools.is_empty() && !guided_format);
     let budget = skip_thinking(model, off, &mut prompt, asked).filter(|_| !guided_format);
     Ok((prompt, images, budget))
+}
+
+/// Thinking off when its budget is zero tokens.
+pub(crate) fn starve_think(
+    m: &Model,
+    asked: Option<u32>,
+    think: &mut Option<bool>,
+    effort: &mut Option<&str>,
+) {
+    if asked.or(m.default_thinking_budget) == Some(0) {
+        (*think, *effort) = (Some(false), None);
+    }
 }
 
 /// Skips thinking when off. Gives the thinking budget.
@@ -291,14 +311,27 @@ pub(crate) fn full(content_type: &'static str, bytes: Vec<u8>) -> Response {
 /// Paths that answer `health`.
 pub const HEALTH: [&str; 4] = ["/health", "/v1/health", "/v1/health/ready", "/ping"];
 
+fn reports_profiles(path: &str) -> bool {
+    matches!(path, "/health" | "/v1/health")
+}
+
 /// Ready, loading, or failed, with open load steps.
-fn health(ready: bool, fault: Option<&str>, open: Option<&Open>) -> Response {
+fn health(
+    ready: bool,
+    fault: Option<&str>,
+    open: Option<&Open>,
+    model: Option<&Model>,
+) -> Response {
     if let Some(message) = fault {
         let error = json!({"code": 500, "message": message, "type": "server_error"});
         return Response::json(500, &json!({"error": error}));
     }
     if ready {
-        return Response::json(200, &json!({"status": "ok"}));
+        let mut body = json!({"status": "ok"});
+        if let Some(model) = model {
+            body["steering"] = model.steering.health();
+        }
+        return Response::json(200, &body);
     }
     let error =
         json!({"code": 503, "message": "the model is loading", "type": "unavailable_error"});
@@ -526,7 +559,7 @@ fn model_card<'a>(
 fn tokenize(slot: &Slot, request: &Request) -> Response {
     reply(slot, |m| {
         let tokens = match wire::parse_llm(m, request)?.0 {
-            Tokenize::Prompt { prompt, .. } => m.tokens.encode(&prompt),
+            Tokenize::Prompt { prompt, .. } => m.tokens.encode_prompt(&prompt),
             Tokenize::Chat { messages, .. } => {
                 let auto = &ToolChoice::Auto;
                 let text = render(m, messages, (true, false), auto, None, &mut None)?.0;
@@ -821,17 +854,25 @@ impl Fed {
 /// Answers one request before `Models` exists.
 pub fn loading_route(open: Option<&Open>, fault: Option<&str>, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", path) if HEALTH.contains(&path) => health(false, fault, open),
+        ("GET", path) if HEALTH.contains(&path) => health(false, fault, open, None),
         ("GET", "/metrics") => metrics::metrics(),
         ("GET", "/v1/models") => Response::json(200, &json!({"object": "list", "data": []})),
-        _ => health(false, fault, None),
+        _ => health(false, fault, None, None),
     }
 }
 
 /// Answers one request.
 pub fn route(slot: &Slot, request: &Request) -> Response {
     match (request.method.as_str(), request.path.as_str()) {
-        ("GET", path) if HEALTH.contains(&path) => health(slot.get().is_some(), None, None),
+        ("GET", path) if HEALTH.contains(&path) => {
+            let model = slot.get();
+            health(
+                model.is_some(),
+                None,
+                None,
+                model.filter(|_| reports_profiles(path)),
+            )
+        }
         ("GET", "/v1/models") => cards(std::iter::once(slot), None),
         ("GET", path) if path.starts_with("/v1/models/") => {
             model_card(std::iter::once(slot), &path["/v1/models/".len()..], None)

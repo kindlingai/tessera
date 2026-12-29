@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::{self, CacheKey};
-use crate::device::{Caches, Device, IpcHandle, KernelStats};
+use crate::device::{Caches, Device, Ipc, IpcHandle, KernelStats, Residency};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::platform::Asked;
 use crate::{Error, Limits, Platform, backend::Backend};
@@ -20,6 +20,28 @@ const INTEL_VENDOR: u32 = 0x8086;
 const NO_EVENT: Handle = Handle(null_mut());
 const IN_ORDER_LIST: u32 = 8;
 const STAMP_SLAB: usize = 4096;
+/// Bytes of a large page.
+const PAGE: usize = 2 << 20;
+
+/// Whether two addresses of a buffer could share memory.
+pub fn shares_page(at: u64, size: usize) -> bool {
+    // Some kernels map an update's entry 511 like its first.
+    let shares = |pages: usize| {
+        let head = pages.min(512 - at as usize / PAGE % 512);
+        head == 511 || (pages - head) % 512 == 511
+    };
+    // A page used in part may not count as one.
+    let end = at as usize % PAGE + size;
+    shares(end / PAGE) || shares(end.div_ceil(PAGE))
+}
+
+/// Size to request from a table's start.
+pub fn unshared_size(size: usize) -> usize {
+    // There, only the last table can get 511 entries.
+    let size = size.next_multiple_of(PAGE);
+    let short = size / PAGE % 512 == 511;
+    size + if short { PAGE } else { 0 }
+}
 
 struct Capture {
     list: Handle,
@@ -240,13 +262,8 @@ fn platform(
         limits: Limits {
             lanes,
             group_bytes: compute.local_bytes as usize,
-            dynamic_group_bytes: 0,
             group_threads: compute.group_size as usize,
-            compiler: true,
-            pdl: false,
-            msl_bfloat: false,
-            tensor_ops: false,
-            max_buffer_bytes: None,
+            ..Limits::assumed()
         },
         units: props.slices as usize * props.subslices as usize,
         bandwidth,
@@ -325,6 +342,31 @@ impl Context {
         queues.wait(self.0.api).inspect_err(|_| {
             self.0.drain_failures.fetch_add(1, Ordering::AcqRel);
         })
+    }
+
+    /// Allocates by `ask`, again if two addresses share memory.
+    fn place(
+        &self,
+        (size, align, call): (usize, usize, &'static str),
+        ask: impl Fn(usize, usize, *mut *mut c_void) -> u32,
+    ) -> Result<u64, Error> {
+        let ask = |size, align| {
+            let mut ptr = null_mut();
+            check(ask(size, align, &mut ptr), call).map(|()| ptr as u64)
+        };
+        let at = ask(size, align)?;
+        if !shares_page(at, size) {
+            return Ok(at);
+        }
+        self.free(at);
+        let size = unshared_size(size);
+        let at = ask(size, 512 * PAGE)?;
+        if shares_page(at, size) {
+            self.free(at);
+            let why = format!("no safe place for {size} bytes on the device");
+            return Err(Error::Intel(why));
+        }
+        Ok(at)
     }
 
     fn transfer(
@@ -446,50 +488,85 @@ impl Drop for CaptureGuard {
     }
 }
 
-impl Device for Context {
-    type Kernel = Kernel;
-    type Graph = Graph;
-
-    const BACKEND: Backend = Backend::Intel;
-
-    fn open() -> Result<Self, Error> {
-        Self::new(crate::device::ordinal())
+impl Ipc for Context {
+    fn export(&self, ptr: u64) -> Result<IpcHandle, Error> {
+        let (handle, export) = ze::ipc_export(self.0.api, &self.0.context, ptr)?;
+        self.0
+            .ipc_exports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(export);
+        Ok(handle)
     }
 
-    fn error(msg: String) -> Error {
-        Error::Intel(msg)
+    fn import(&self, handle: IpcHandle) -> Result<u64, Error> {
+        ze::ipc_open(self.0.api, self.0.context.raw(), self.0.device, handle)
     }
 
-    fn caches() -> &'static Caches<Self> {
-        static CACHE: Caches<Context> = Caches::new();
-        &CACHE
+    fn unmap(&self, ptr: u64) {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.wait_queues(&mut queues);
+        unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
     }
+}
 
-    fn name(&self) -> String {
-        self.0.platform.name.clone()
-    }
-
-    fn platform(&self) -> Platform {
-        self.0.platform.clone()
-    }
-
-    fn alloc(&self, size: usize) -> Result<u64, Error> {
-        let state = &self.0;
-        let mut ptr = null_mut();
+impl Residency for Context {
+    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
+        // At import time no store is in flight yet.
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_queues(&mut queues)?;
         check(
             unsafe {
-                (state.api.alloc)(
-                    state.context.raw(),
-                    &ze::AllocDesc::default(),
-                    size.max(1),
-                    0,
-                    state.device,
-                    &mut ptr,
+                (self.0.api.make_resident)(
+                    self.0.context.raw(),
+                    self.0.device,
+                    ptr as *mut c_void,
+                    len,
                 )
             },
-            "zeMemAllocDevice",
-        )?;
-        Ok(ptr as u64)
+            "zeContextMakeMemoryResident",
+        )
+    }
+
+    fn evict(&self, ptr: u64, len: usize) {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.wait_queues(&mut queues);
+        unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
+    }
+
+    fn page(&self, size: usize) -> usize {
+        // Residency ranges align to the page size this query reports.
+
+        // A failed query falls back to the smallest device page.
+        let state = &self.0;
+        let mut page = 0usize;
+        let queried = check(
+            unsafe {
+                (state.api.page_size)(ze::Ctx(state.context.raw()), state.device, size, &mut page)
+            },
+            "zeVirtualMemQueryPageSize",
+        );
+        if queried.is_ok() && page.is_power_of_two() {
+            page
+        } else {
+            64 * 1024
+        }
+    }
+}
+
+impl Device for Context {
+    crate::device_platform_methods!(
+        Backend::Intel,
+        Error::Intel,
+        Self::new(crate::device::ordinal()),
+    );
+
+    fn alloc(&self, size: usize) -> Result<u64, Error> {
+        let (state, desc) = (&self.0, ze::AllocDesc::default());
+        let first = (size.max(1), 0, "zeMemAllocDevice");
+        self.place(first, |size, align, out| unsafe {
+            (state.api.alloc)(state.context.raw(), &desc, size, align, state.device, out)
+        })
     }
 
     fn free(&self, ptr: u64) {
@@ -677,20 +754,15 @@ impl Device for Context {
     }
 
     fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
-        let mut ptr = null_mut();
-        check(
-            unsafe {
-                (self.0.api.alloc_host)(
-                    self.0.context.raw(),
-                    &ze::HostDesc::default(),
-                    size.max(1),
-                    64,
-                    &mut ptr,
-                )
-            },
-            "zeMemAllocHost",
-        )?;
-        let addr = ptr as u64;
+        let (state, desc) = (&self.0, ze::HostDesc::default());
+        // Small pages have the same fault just below 2 MiB.
+        let size = match size.div_ceil(4096) {
+            511 => PAGE,
+            _ => size.max(1),
+        };
+        let addr = self.place((size, 64, "zeMemAllocHost"), |size, align, out| unsafe {
+            (state.api.alloc_host)(state.context.raw(), &desc, size, align, out)
+        })?;
         Ok((addr, addr))
     }
 
@@ -698,66 +770,12 @@ impl Device for Context {
         self.free(host);
     }
 
-    fn ipc_export(&self, ptr: u64) -> Result<IpcHandle, Error> {
-        let (handle, export) = ze::ipc_export(self.0.api, &self.0.context, ptr)?;
-        self.0
-            .ipc_exports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(export);
-        Ok(handle)
+    fn ipc(&self) -> Option<&dyn Ipc> {
+        Some(self)
     }
 
-    fn ipc_open(&self, handle: IpcHandle) -> Result<u64, Error> {
-        ze::ipc_open(self.0.api, self.0.context.raw(), self.0.device, handle)
-    }
-
-    fn ipc_close(&self, ptr: u64) {
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.wait_queues(&mut queues);
-        unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
-    }
-
-    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
-        // At import time no store is in flight yet.
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        self.wait_queues(&mut queues)?;
-        check(
-            unsafe {
-                (self.0.api.make_resident)(
-                    self.0.context.raw(),
-                    self.0.device,
-                    ptr as *mut c_void,
-                    len,
-                )
-            },
-            "zeContextMakeMemoryResident",
-        )
-    }
-
-    fn evict(&self, ptr: u64, len: usize) {
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.wait_queues(&mut queues);
-        unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
-    }
-
-    fn resident_page(&self, size: usize) -> usize {
-        // Residency ranges align to the page size this query reports.
-
-        // A failed query falls back to the smallest device page.
-        let state = &self.0;
-        let mut page = 0usize;
-        let queried = check(
-            unsafe {
-                (state.api.page_size)(ze::Ctx(state.context.raw()), state.device, size, &mut page)
-            },
-            "zeVirtualMemQueryPageSize",
-        );
-        if queried.is_ok() && page.is_power_of_two() {
-            page
-        } else {
-            64 * 1024
-        }
+    fn residency(&self) -> Option<&dyn Residency> {
+        Some(self)
     }
 
     fn stats(&self, kernel: &Kernel) -> Option<KernelStats> {

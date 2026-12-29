@@ -35,6 +35,11 @@ pub trait Tokens: Send + Sync {
     fn encode_data(&self, text: &str) -> Result<Vec<u32>, Error> {
         self.encode(text)
     }
+
+    /// Ids of a raw prompt, plus the file's special tokens.
+    fn encode_prompt(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.encode(text)
+    }
 }
 
 /// Messages to one prompt, in the model's chat layout.
@@ -94,6 +99,7 @@ pub struct ToolSpec {
 /// Settings for one answer, beyond the prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Params {
+    pub steering: tessera_engine::SteerSelection,
     pub max_tokens: usize,
     pub min_tokens: usize,
     /// Strings that end the answer, excluded from its text.
@@ -135,6 +141,7 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Self {
+            steering: Default::default(),
             max_tokens: 0,
             min_tokens: 0,
             stop: Vec::new(),
@@ -271,16 +278,17 @@ pub type Sink = Box<dyn FnMut(Step) -> bool + Send>;
 pub trait Generator: Send + Sync {
     fn generate(&self, prompt: Vec<u32>, params: Params, sink: Sink) -> Result<(), Error>;
 
-    /// Encodes one image through the vision tower for reuse.
-    fn encode_image(&self, _image: &[u8]) -> Result<EncodedImage, Error> {
+    /// Encodes one image within `room` tokens for reuse.
+    fn encode_image(&self, _image: &[u8], _room: usize) -> Result<EncodedImage, Error> {
         Err("this model has no vision tower".into())
     }
 
-    /// Encodes images and expands placeholder tokens before generation.
+    /// Encodes images within `room` tokens and expands placeholders.
     fn prepare_visual(
         &self,
         _prompt: Vec<u32>,
         _images: &[Vec<u8>],
+        _room: usize,
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
         Err("this model has no vision tower".into())
     }
@@ -794,6 +802,7 @@ pub trait Recall: Send + Sync {
 
 /// A loaded model: each trait it serves.
 pub struct Model {
+    pub steering: tessera_engine::SteeringPlan,
     pub info: Info,
     /// Unix timestamp in seconds when the model loaded.
     pub created: u64,
@@ -844,6 +853,7 @@ impl Model {
             chat: None,
             default_effort: None,
             default_thinking_budget: None,
+            steering: Default::default(),
             default_sampling: SamplingDefaults::default(),
             slots: None,
             kv_cache_tokens: None,

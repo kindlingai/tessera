@@ -1,6 +1,6 @@
 //! 2-rank collective speculative KV growth and shrink tests.
 use crate::testing::drive::Many;
-use crate::testing::{ids_of, ranks, run_all, run_each, sink, target_spec};
+use crate::testing::{ids_of, ranks, run_all, run_each, submit_all, toy_dflash_pair, toy_tapped};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tessera_engine::comm::{Sockets, Transport};
@@ -8,12 +8,13 @@ use tessera_engine::kv::Aged;
 use tessera_engine::testing::{float_weights, gen_ids, host_settings, req, two_place};
 use tessera_engine::{Engine, Event, Graph, Recipe, Request, Settings, Weight};
 use tessera_engine_hooks::{Error, Hooks, Lanes};
-use tessera_models::decoder::{Config, stepper};
+use tessera_models::decoder::stepper;
 use tessera_models::dflash::{self, TargetSpec};
 use tessera_models::hy4::{self, PlainLatent, dfly};
 use tessera_models::shared::Swiglu;
 use tessera_models::{mla, mtp};
-use tessera_speculate::{BatchDFlash, BatchDfly, BatchMtp, DflyDrafter, Drafter, MtpDrafter};
+use tessera_speculate::{BatchMtp, DflyDrafter, Drafter, MtpDrafter};
+use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 use tessera_trace::Norm;
 pub(super) fn vocab_of(g: &Graph) -> u32 {
     let d = g
@@ -22,7 +23,7 @@ pub(super) fn vocab_of(g: &Graph) -> u32 {
         .find(|d| d.name == tessera_graph::DimName::Vocab);
     d.unwrap().size.max() as u32
 }
-fn over_budget(p: usize) -> Error {
+pub(super) fn over_budget(p: usize) -> Error {
     Error::Run(tessera_run::Error::OverBudget {
         planned: p as u64,
         budget: 0,
@@ -88,7 +89,7 @@ pub(super) fn done_sink() -> DoneSink {
     (evs, cb)
 }
 /// Models `Rank::replan -> agree_replan` collective barrier on resize.
-pub(super) struct ResizeGate {
+pub struct ResizeGate {
     state: Mutex<GateState>,
     cv: Condvar,
 }
@@ -150,15 +151,15 @@ impl ResizeGate {
     }
 }
 /// Target hooks shim enforcing collective `resize_kv_pool` agreement.
-pub(super) struct CollectiveKvHooks<'a> {
+pub struct CollectiveKvHooks<'a> {
     inner: &'a mut Engine,
     min_pages: usize,
-    pub(super) max_pages: usize,
+    pub max_pages: usize,
     gate: Option<Arc<ResizeGate>>,
     fail_over: Option<usize>,
     pub(super) fail_wire: bool,
     pub(super) anchor_xor: u32,
-    pub(super) resizes: Vec<usize>,
+    pub resizes: Vec<usize>,
 }
 impl<'a> CollectiveKvHooks<'a> {
     fn build(
@@ -178,11 +179,7 @@ impl<'a> CollectiveKvHooks<'a> {
             resizes: Vec::new(),
         }
     }
-    pub(super) fn new(
-        inner: &'a mut Engine,
-        min_pages: usize,
-        gate: Option<Arc<ResizeGate>>,
-    ) -> Self {
+    pub fn new(inner: &'a mut Engine, min_pages: usize, gate: Option<Arc<ResizeGate>>) -> Self {
         let max_pages = inner.lanes().expect("paged target").pages();
         inner.lanes_mut().expect("paged target").set_pool(min_pages);
         Self::build(inner, (min_pages, max_pages), gate, 0)
@@ -191,6 +188,33 @@ impl<'a> CollectiveKvHooks<'a> {
         let bounds = (inner.min_pool_pages(), inner.max_pool_pages());
         Self::build(inner, bounds, None, anchor_xor)
     }
+    /// The inner engine's knob reader.
+    pub fn knobs(&self) -> impl Fn(&str, &str) -> Option<usize> + Send + use<> {
+        self.inner.knob_reader()
+    }
+}
+/// Runs both ranks on `CollectiveKvHooks` of `min` pages.
+pub fn kv_ranks<D, A, B: Send>(
+    open: impl Fn(u32, Sockets, Sockets) -> (Engine, D) + Sync,
+    (min, gated): (usize, bool),
+    lead: impl FnOnce(&mut CollectiveKvHooks<'_>, &mut D) -> A,
+    follow: impl FnOnce(&mut CollectiveKvHooks<'_>, &mut D) -> B + Send,
+) -> ((A, Vec<usize>), (B, Vec<usize>)) {
+    let gate = gated.then(ResizeGate::new);
+    ranks(
+        open,
+        |(te, dr)| {
+            let mut h = CollectiveKvHooks::new(te, min, gate.clone());
+            let out = lead(&mut h, dr);
+            let rs = h.resizes;
+            let _ = te.dismiss();
+            (out, rs)
+        },
+        |(te, dr)| {
+            let mut h = CollectiveKvHooks::new(te, min, gate.clone());
+            (follow(&mut h, dr), h.resizes)
+        },
+    )
 }
 impl Hooks for CollectiveKvHooks<'_> {
     crate::fwd_hooks_common!();
@@ -261,7 +285,7 @@ pub fn paged_recipe() -> Recipe {
     recipe.shape.parse("kv:keep_percent=100").unwrap();
     recipe
 }
-pub(super) fn load_dfly(dr: &mut DflyDrafter, w: &[Weight]) {
+pub fn load_dfly(dr: &mut DflyDrafter, w: &[Weight]) {
     for (at, weight) in w.iter().enumerate() {
         dr.load_weight(at as u32, weight).unwrap();
     }
@@ -337,17 +361,14 @@ pub(super) fn dfly_rank(
 }
 /// Toy decoder target with taps 1 and 2.
 fn toy_target() -> (Graph, TargetSpec) {
-    let mut cfg = Config::toy(2, 64);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
+    let (cfg, spec) = toy_tapped(2, 64);
     (stepper::<Norm, Swiglu>(&cfg), spec)
 }
 fn toy_dflash(spec: &TargetSpec, slots: u64) -> dflash::Config {
     dflash::Config::toy(spec, 4, 0, slots, 64)
 }
 pub fn dflash_pair() -> (Graph, Graph) {
-    let (tg, spec) = toy_target();
-    (tg, dflash::stepper::<Norm>(&toy_dflash(&spec, 2)))
+    toy_dflash_pair(2, 64)
 }
 /// Asserts `rs` reached `min` pages and ended at 1.
 pub fn grew(rs: &[usize], min: usize) {
@@ -362,30 +383,24 @@ fn run_dflash_tp<T>(
     f_cap: Option<usize>,
     drive: impl FnOnce(&mut BatchDFlash<'_>) -> T,
 ) -> (T, Vec<usize>, Result<(), Error>, Vec<usize>) {
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let (recipe, settings) = (paged_recipe(), host_settings());
     let opts = (&recipe, &Recipe::default(), &settings);
-    let ((out, l_rs), (f_res, f_rs)) = ranks(
+    let ((out, l_rs), (f_res, f_rs)) = kv_ranks(
         |_, s, c| dflash_rank((tg, dg), (197, Some(199)), opts, (s, c)),
-        |(te, dr)| {
-            let knob = te.knob_reader();
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
-            let out = {
-                let mut b = BatchDFlash::new(&mut h, dr).unwrap().with_knobs(knob);
-                assert!(!reuse || b.reuse());
-                drive(&mut b)
-            };
-            let l_rs = h.resizes;
-            let _ = te.dismiss();
-            (out, l_rs)
+        (1, true),
+        |h, dr| {
+            let knob = h.knobs();
+            let mut b = BatchDFlash::new(h, dr).unwrap().with_knobs(knob);
+            assert!(!reuse || b.reuse());
+            drive(&mut b)
         },
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
+        |h, dr| {
             if let Some(cap) = f_cap {
                 h.max_pages = cap;
             }
-            let mut b = BatchDFlash::new(&mut h, dr).unwrap();
+            let mut b = BatchDFlash::new(h, dr).unwrap();
             assert!(!reuse || b.reuse());
-            (b.follow(), h.resizes)
+            b.follow()
         },
     );
     (out, l_rs, f_res, f_rs)
@@ -403,29 +418,23 @@ fn run_mtp_tp<T>(
     f_fail_over: Option<usize>,
     drive: impl FnOnce(&mut BatchMtp<'_>) -> T,
 ) -> (T, Vec<usize>, Vec<usize>, (usize, usize)) {
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
-    let ((out, l_rs, l_pages), (f_res, f_rs, f_pages)) = ranks(
+    let (recipe, settings) = (paged_recipe(), host_settings());
+    let (((out, l_pages), l_rs), ((f_res, f_pages), f_rs)) = kv_ranks(
         |_, s, c| {
             let (te, mut dr) = mtp_rank((tg, dg), (211, 223), (&recipe, &settings), (s, c));
             dr.lanes_mut().unwrap().set_pool(1);
             (te, dr)
         },
-        |(te, dr)| {
-            let knob = te.knob_reader();
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
-            let out = {
-                let mut b = BatchMtp::new(&mut h, dr, 2).unwrap().with_knobs(knob);
-                drive(&mut b)
-            };
-            let (l_rs, l_pages) = (h.resizes, dr.lanes().unwrap().pages());
-            let _ = te.dismiss();
-            (out, l_rs, l_pages)
+        (1, true),
+        |h, dr| {
+            let knob = h.knobs();
+            let out = drive(&mut BatchMtp::new(h, dr, 2).unwrap().with_knobs(knob));
+            (out, dr.lanes().unwrap().pages())
         },
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
+        |h, dr| {
             h.fail_over = f_fail_over;
-            let res = BatchMtp::new(&mut h, dr, 2).unwrap().follow();
-            (res, h.resizes, dr.lanes().unwrap().pages())
+            let res = BatchMtp::new(h, dr, 2).unwrap().follow();
+            (res, dr.lanes().unwrap().pages())
         },
     );
     assert!(f_res.is_ok(), "{f_res:?}");
@@ -461,22 +470,36 @@ pub(super) fn dfly_pair_ext(
     multimodal: bool,
 ) -> (Graph, Graph, Graph, dfly::DflyConfig) {
     let mut cfg = hy4::Config::hy4_small();
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (2, t_ctx);
     if multimodal {
         (cfg.mrope_section, cfg.multimodal) = ([1, 1, 0], true);
     }
+    dfly_pair(cfg, (t_ctx, d_ctx), (2048, 2))
+}
+/// Plain and tapped targets, DFly graph and DFly config.
+pub fn dfly_pair(
+    mut cfg: hy4::Config,
+    (t_ctx, d_ctx): (u64, u64),
+    (window, slots): (u64, u64),
+) -> (Graph, Graph, Graph, dfly::DflyConfig) {
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (slots, t_ctx);
     let st = &cfg.stack;
     let dcfg = dfly::DflyConfig {
         kfly_hid_ffn: 0,
         kfly_kv_ffn: 0,
-        window: 2048,
+        window,
         max_context: d_ctx,
-        slots: 2,
+        slots,
         draft_k: 3,
         target_kv_layers: vec![1],
         mask_token: (st.vocab - 1) as u32,
         intermediate: 48,
-        hc_intermediate: st.hidden,
+        fusion: dfly::DflyFusion::Slot0,
+        correction: dfly::DflyCorrection::Hidden {
+            intermediate: st.hidden,
+        },
+        sample_from_anchor: false,
+        confidence: None,
+        has_own_lm_head: false,
         v_head: st.head_dim,
         heads: st.heads,
         hidden: st.hidden,
@@ -511,25 +534,18 @@ pub(super) struct DflyTp {
     pub(super) reuse: [bool; 2],
     pub(super) drift: bool,
 }
-fn dfly_hooks<'a>(
-    te: &'a mut Engine,
-    dr: &mut DflyDrafter,
-    gate: &Arc<ResizeGate>,
-    cap: Option<usize>,
-) -> CollectiveKvHooks<'a> {
-    let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(gate)));
+fn dfly_cap(h: &mut CollectiveKvHooks<'_>, dr: &mut DflyDrafter, cap: Option<usize>) {
     if let Some(c) = cap {
         dr.core.max_pool_pages = c;
         h.max_pages = c;
     }
-    h
 }
 pub(super) fn run_dfly_tp<T>(
     gs: (&Graph, &Graph, u32),
     tp: DflyTp,
     drive: impl FnOnce(&mut BatchDfly<'_>) -> T,
 ) -> (T, Vec<usize>, usize, Result<(), Error>, Vec<usize>, usize) {
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let (recipe, settings) = (paged_recipe(), host_settings());
     let open = |_, s, c| {
         let (te, mut dr) = dfly_rank(gs, (&recipe, &settings), (s, c));
         if let Some(pool) = tp.pool {
@@ -537,26 +553,24 @@ pub(super) fn run_dfly_tp<T>(
         }
         (te, dr)
     };
-    let ((got, l_rs, l_pages), (f_res, f_rs, f_pages)) = ranks(
+    let (((got, l_pages), l_rs), ((f_res, f_pages), f_rs)) = kv_ranks(
         open,
-        |(te, dr)| {
-            let mut h = dfly_hooks(te, dr, &gate, tp.cap);
+        (1, true),
+        |h, dr| {
+            dfly_cap(h, dr, tp.cap);
             let got = {
-                let mut b = BatchDfly::new(&mut h, dr).unwrap();
+                let mut b = BatchDfly::new(h, dr).unwrap();
                 assert!(!tp.reuse[0] || b.reuse());
                 drive(&mut b)
             };
-            let (l_rs, l_pages) = (h.resizes, dr.lanes().unwrap().pages());
-            let _ = te.dismiss();
-            (got, l_rs, l_pages)
+            (got, dr.lanes().unwrap().pages())
         },
-        |(te, dr)| {
-            let mut h = dfly_hooks(te, dr, &gate, tp.cap);
-            let mut b = BatchDfly::new(&mut h, dr).unwrap();
+        |h, dr| {
+            dfly_cap(h, dr, tp.cap);
+            let mut b = BatchDfly::new(h, dr).unwrap();
             assert!(!tp.reuse[1] || b.reuse());
             b.core.hash ^= u32::from(tp.drift);
-            let res = b.follow();
-            (res, h.resizes, dr.lanes().unwrap().pages())
+            (b.follow(), dr.lanes().unwrap().pages())
         },
     );
     (got, l_rs, l_pages, f_res, f_rs, f_pages)
@@ -628,18 +642,14 @@ pub fn tp_short_then_long() {
     let asks = || vec![req(&SHORT, 5), req(&ramp(22, 3), 5)];
     let want = greedy(&tg, 197, &Settings::default(), asks());
     let (got, l_rs, f_res, f_rs) = run_dflash_tp((&tg, &dg), true, None, |b| {
-        let mut rxs = Vec::new();
-        for ask in asks() {
-            let (s, rx) = sink();
-            b.submit(ask, s);
-            rxs.push(rx);
-        }
+        let rxs = submit_all(b, asks());
         assert!(b.step().unwrap());
         assert_eq!(b.core.kept.as_ref().unwrap().pool_pages(), 1);
         assert_eq!(b.core.waiting.len(), 1);
         while b.step().unwrap() {}
-        let evs: Vec<Vec<Event>> = rxs.iter().map(|rx| rx.try_iter().collect()).collect();
-        ids_of(&evs)
+        ids_of(&Vec::from_iter(
+            rxs.iter().map(|rx| rx.try_iter().collect()),
+        ))
     });
     assert!(f_res.is_ok(), "{f_res:?}");
     assert_eq!(got, want);

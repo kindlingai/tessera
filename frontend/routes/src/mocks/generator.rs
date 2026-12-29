@@ -7,7 +7,7 @@ use tessera_tasks::api::{Finish, Format, Generator, Params, Read, Refused, Score
 pub struct MockGenerator {
     /// The params of the last answer.
     pub asked: Mutex<Option<Params>>,
-    /// The prompt of the last answer.
+    /// The prompt of the last answer or score.
     pub prompt: Mutex<Vec<u32>>,
     /// The decoded images of the last visual answer.
     pub images: Mutex<Vec<Vec<u8>>>,
@@ -42,6 +42,7 @@ impl Generator for MockGenerator {
         &self,
         prompt: Vec<u32>,
         images: &[Vec<u8>],
+        _room: usize,
     ) -> Result<(Vec<u32>, tessera_engine::VisualPrompt), Error> {
         if self.vision_model.is_none() {
             return Err("this model has no vision tower".into());
@@ -98,7 +99,8 @@ impl Generator for MockGenerator {
 }
 impl Score for MockGenerator {
     /// Each read's logits favor its last id.
-    fn score(&self, _prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
+    fn score(&self, prompt: Vec<u32>, reads: Vec<Read>) -> Result<Vec<Vec<f32>>, Error> {
+        *self.prompt.lock().unwrap() = prompt;
         let rising = |r: &Read| (0..r.ids.len()).map(|i| i as f32).collect();
         Ok(reads.iter().map(rising).collect())
     }

@@ -1,15 +1,13 @@
 //! The engine's decode loop against the interpreter.
 
-use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use tessera_engine::testing::{
-    answer, collect_ids as ids, gen_events as events, open_engine, open_target, req, row,
-    step_feeds as feeds,
+    collect_ids as ids, gen_events as events, interp_greedy as reference, interp_step as step,
+    open_seeded as open, open_sized, open_target, push_rows, req, row, step_feeds as feeds,
 };
 use tessera_engine::{
-    Allowed, Asks, Backend, Batch, Compute, DType, DimExpr, DraftProbe, Engine, Event, Fair, Fault,
-    Filed, Guide, Knobs, Launch, Model, Pick, Read, Reads, Reason, Request, Row, Shape, Site,
-    Steps, Weight,
+    Allowed, Backend, Compute, DType, DimExpr, DraftProbe, Engine, Event, Fault, Filed, Guide,
+    Knobs, Launch, Model, Pick, Read, Reads, Reason, Request, Row, Shape, Site, Steps, Weight,
 };
 use tessera_graph::{Dim, DimName as D, Graph, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
@@ -22,60 +20,6 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::DimName::Picks;
 use tessera_trace::{EntryKind, Model as Tm, Norm, Port};
-
-/// The interpreter's likeliest id per row of one launch.
-fn step(g: &Graph, weights: &[Tensor], store: &mut Store, rows: &[Row]) -> Vec<u32> {
-    let got = run_kept(g, weights, store, 0, &feeds(rows)).unwrap();
-    got[0]
-        .indices()
-        .unwrap()
-        .iter()
-        .map(|&i| i as u32)
-        .collect()
-}
-
-/// Greedy decoding through the interpreter in slot 0.
-fn reference(g: &Graph, weights: &[Tensor], prompt: &[u32], n: usize) -> Vec<u32> {
-    let (mut store, mut out, mut next) = (Store::default(), Vec::new(), prompt.to_vec());
-    for _ in 0..n {
-        let past = out.len() + prompt.len() - next.len();
-        let rows: Vec<Row> = next
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| row(0, t, (past + i) as u32))
-            .collect();
-        next = vec![*step(g, weights, &mut store, &rows).last().unwrap()];
-        out.push(next[0]);
-    }
-    out
-}
-
-/// A toy engine with `slots` lanes, its graph and weights.
-fn open(seed: u64, slots: u64, settings: &Settings) -> (Graph, Vec<Tensor>, Engine) {
-    open_sized(seed, [slots, 16], Steps::Plain, Recipe::default(), settings)
-}
-
-/// The graph stays plain. The engine's takes `steps`.
-fn open_sized(
-    seed: u64,
-    [slots, ctx]: [u64; 2],
-    steps: Steps,
-    recipe: Recipe,
-    settings: &Settings,
-) -> (Graph, Vec<Tensor>, Engine) {
-    let mut c = Config::toy(slots, ctx);
-    let g = stepper::<Norm, Swiglu>(&c);
-    let weights = weights(&g, &mut Noise(seed));
-    c.stack.steps = steps;
-    let e = open_engine(
-        &stepper::<Norm, Swiglu>(&c),
-        &weights,
-        ctx as usize,
-        &recipe,
-        settings,
-    );
-    (g, weights, e)
-}
 
 /// One answer, then a stopped and an overlong one.
 #[test]
@@ -105,77 +49,6 @@ fn engine_matches_interpreter() {
             Some(&Event::Done(Reason::Context))
         );
     }
-}
-
-/// Parking mid-request preserves and flushes profile samples across eviction.
-#[test]
-fn profile_survives_park() {
-    let ask_req = || req(&[3, 9, 4], 4);
-    let noop = || -> tessera_engine::Sink { Box::new(|_| true) };
-    let fresh = || open(17, 1, &Settings::default()).2;
-    let step_park = |mut b: Batch<'_>| {
-        b.submit(ask_req(), noop());
-        assert!(b.step().unwrap());
-        b.park().unwrap()
-    };
-    let mut eng1 = fresh();
-    let (asks, (send, got), (wake_tx, wake_rx)) = (Asks::default(), channel(), channel());
-    eng1.profile_into(asks.clone(), Box::new(move |r| send.send(r).unwrap()));
-    asks.on_empty(move || _ = wake_tx.send(()));
-    let mut b1 = Batch::new(&mut eng1, Box::new(Fair));
-    let (ask, (done_tx, done_rx)) = (asks.hold(), channel());
-    let on_done: tessera_engine::Sink = Box::new(move |ev| {
-        if matches!(ev, Event::Done(_)) {
-            let _ = done_tx.send(());
-        }
-        true
-    });
-    b1.submit(ask_req(), on_done);
-    assert!(b1.step().unwrap() && b1.busy() && got.try_recv().is_err());
-    let parked = b1.park().unwrap();
-    drop(eng1);
-    assert!(got.try_recv().is_err());
-    let mut eng2 = fresh();
-    let mut b2 = Batch::resumed(&mut eng2, Box::new(Fair), parked);
-    while b2.step().unwrap() {}
-    done_rx.try_recv().unwrap();
-    assert!(got.try_recv().is_err());
-    drop(ask);
-    wake_rx.try_recv().unwrap();
-    assert!(!b2.step().unwrap());
-    let ranks = got.try_recv().unwrap();
-    let prof = ranks.profiles[0].as_ref().unwrap();
-    assert_eq!((ranks.launches, prof.spent["engine: launch"].count), (4, 4));
-    assert!(
-        prof.spent
-            .keys()
-            .any(|k| k.contains('[') && k.contains('|'))
-    );
-    // Ask dropped while parked still flushes on resume.
-    let (ask2, parked2) = (asks.hold(), step_park(b2));
-    drop((eng2, ask2));
-    assert!(got.try_recv().is_err());
-    let mut eng3 = fresh();
-    let mut b3 = Batch::resumed(&mut eng3, Box::new(Fair), parked2);
-    assert!(b3.step().unwrap());
-    assert_eq!(got.try_recv().unwrap().launches, 1);
-    while b3.step().unwrap() {}
-    // Dropping parked state without resuming flushes preserved samples.
-    let (ask3, parked3) = (asks.hold(), step_park(b3));
-    drop(eng3);
-    assert!(got.try_recv().is_err());
-    drop((parked3, ask3));
-    assert_eq!(got.try_recv().unwrap().launches, 1);
-    // Parking after ask already dropped flushes immediately.
-    let (mut eng4, (tx4, rx4), asks4) = (fresh(), channel(), Asks::default());
-    eng4.profile_into(asks4.clone(), Box::new(move |r| tx4.send(r).unwrap()));
-    let mut b4 = Batch::new(&mut eng4, Box::new(Fair));
-    let ask4 = asks4.hold();
-    b4.submit(ask_req(), noop());
-    assert!(b4.step().unwrap());
-    drop(ask4);
-    let _ = b4.park().unwrap();
-    assert_eq!(rx4.try_recv().unwrap().launches, 1);
 }
 
 #[test]
@@ -223,94 +96,29 @@ fn rows_mix_slots() {
     }
 }
 
-/// Several answers through one batch, each against its own reference.
-fn batched(seed: u64, slots: u64, budget: usize, cancel_after: Option<usize>, s: &Settings) {
-    let (g, weights, mut engine) = open(seed, slots, s);
-    let prompts: [&[u32]; 5] = [
-        &[3, 9, 4],
-        &[1, 2, 3, 4, 5, 6],
-        &[7],
-        &[8, 8],
-        &[2, 4, 6, 8],
-    ];
-    let wants: Vec<Vec<u32>> = prompts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| reference(&g, &weights, p, 3 + i))
-        .collect();
-    let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    batch.budget(budget);
-    let mut taken = Vec::new();
-    for (i, prompt) in prompts.iter().enumerate() {
-        let (events, receiver) = channel();
-        let mut sent = 0;
-        batch.submit(
-            req(prompt, 3 + i),
-            Box::new(move |e| {
-                sent += 1;
-                events.send(e).is_ok() && cancel_after.is_none_or(|n| sent < n)
-            }),
-        );
-        taken.push(receiver);
+/// Each launch on every backend matches the interpreter.
+fn interp_parity(g: &Graph, seed: u64, ctx: usize, launches: &[&[Row]]) {
+    let w = weights(g, &mut Noise(seed));
+    for settings in runs() {
+        let (mut engine, mut store) = (open_target(g, &w, ctx, &settings), Store::default());
+        for rows in launches {
+            assert_eq!(engine.step(rows).unwrap(), step(g, &w, &mut store, rows));
+        }
     }
-    while batch.step().unwrap() {}
-    for (i, receiver) in taken.into_iter().enumerate() {
-        let got: Vec<Event> = receiver.try_iter().collect();
-        let (want, end) = match cancel_after {
-            None => (wants[i].clone(), Reason::Length),
-            Some(n) => (wants[i][..n].to_vec(), Reason::Stop),
-        };
-        let done = Some(&Event::Done(end));
-        assert_eq!((ids(&got), got.last()), (want, done), "answer {i}");
-    }
-}
-
-#[test]
-fn batch_matches_single() {
-    for s in runs() {
-        // More answers than slots, with whole prompts in one step.
-        batched(17, 3, 64, None, &s);
-        // Prompts in chunks of two rows, shared across answers.
-        batched(19, 2, 2, None, &s);
-        // Cancelled answers free their slots for the rest.
-        batched(23, 2, 64, Some(2), &s);
-    }
-}
-
-fn solo_wants(g: &Graph, w: &[Tensor], ctx: usize, s: &Settings, ps: &[&[u32]]) -> Vec<Vec<u32>> {
-    let mut solo = open_target(g, w, ctx, s);
-    ps.iter()
-        .map(|p| {
-            asked(&mut Batch::new(&mut solo, Box::new(Fair)), &[p])
-                .0
-                .pop()
-                .unwrap()
-        })
-        .collect()
 }
 
 /// Low-rank attention computes its keys at each launch.
 #[test]
 fn mla_matches_interpreter() {
-    let graphs = [
-        mla::stepper::<mla::Moe>(&mla::Config::deepseek_small()),
-        mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small()),
+    let launches: [&[Row]; 3] = [
+        &[row(1, 5, 0), row(1, 7, 1), row(0, 9, 0)],
+        &[row(0, 4, 1), row(1, 3, 2)],
+        &[row(1, 8, 3), row(0, 2, 2), row(0, 6, 3), row(0, 1, 4)],
     ];
-    let launches = [
-        vec![row(1, 5, 0), row(1, 7, 1), row(0, 9, 0)],
-        vec![row(0, 4, 1), row(1, 3, 2)],
-        vec![row(1, 8, 3), row(0, 2, 2), row(0, 6, 3), row(0, 1, 4)],
-    ];
-    for settings in runs() {
-        for g in &graphs {
-            let w = weights(g, &mut Noise(3));
-            let mut engine = open_target(g, &w, 16, &settings);
-            let mut store = Store::default();
-            for rows in &launches {
-                assert_eq!(engine.step(rows).unwrap(), step(g, &w, &mut store, rows));
-            }
-        }
-    }
+    let deepseek = mla::stepper::<mla::Moe>(&mla::Config::deepseek_small());
+    interp_parity(&deepseek, 3, 16, &launches);
+    let glm = mla::stepper::<mla::RotatedMoe>(&mla::Config::glm53_small());
+    interp_parity(&glm, 3, 16, &launches);
 }
 
 /// Large `INDEX_KEEP` MLA uses `radix_top_k` and matches interpreter.
@@ -319,95 +127,9 @@ fn mla_radix_index() {
     let mut cfg = mla::Config::glm53_small();
     (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 128);
     cfg.index.as_mut().unwrap().keep = 64;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let w = weights(&g, &mut Noise(13));
     let prefill: Vec<Row> = (0..72u32).map(|p| row(0, (p * 7 + 3) % 64, p)).collect();
-    let decode = [row(0, 11, 72)];
-    for settings in runs() {
-        let mut engine = open_target(&g, &w, 128, &settings);
-        let mut store = Store::default();
-        for rows in [&prefill[..], &decode[..]] {
-            assert_eq!(engine.step(rows).unwrap(), step(&g, &w, &mut store, rows));
-        }
-    }
-}
-
-/// Three ids after each prompt, and the steps they took.
-fn asked(batch: &mut Batch, prompts: &[&[u32]]) -> (Vec<Vec<u32>>, usize) {
-    let mut taken = Vec::new();
-    for prompt in prompts {
-        let (events, receiver) = channel();
-        batch.submit(req(prompt, 3), Box::new(move |e| events.send(e).is_ok()));
-        taken.push(receiver);
-    }
-    let mut steps = 0;
-    while batch.step().unwrap() {
-        steps += 1;
-    }
-    let got = |r: &Receiver<Event>| ids(&r.try_iter().collect::<Vec<_>>());
-    (taken.iter().map(got).collect(), steps)
-}
-
-#[test]
-fn kept_rows_resume() {
-    for s in runs() {
-        let (g, weights, mut engine) = open(31, 2, &s);
-        let mut batch = Batch::new(&mut engine, Box::new(Fair));
-        batch.reuse();
-        batch.budget(1);
-        let first = reference(&g, &weights, &[3, 9, 4], 3);
-        let longer = [&[3, 9, 4], &first[..]].concat();
-        // Each prompt, and the step count for its new rows.
-        let cases: [(&[u32], usize); 3] = [(&[3, 9, 4], 5), (&longer, 3), (&[3, 9, 7, 1], 4)];
-        for (prompt, steps) in cases {
-            let want = reference(&g, &weights, prompt, 3);
-            assert_eq!(asked(&mut batch, &[prompt]), (vec![want], steps));
-        }
-        // The engine tells the sink the rows it kept.
-        let (events, taken) = channel();
-        let request = req(&longer, 1);
-        batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
-        batch.step().unwrap();
-        assert_eq!(taken.try_iter().next(), Some(Event::Kept(2)));
-        let totals = batch.totals().unwrap();
-        assert_eq!((totals.hits, totals.misses), (3, 1));
-        assert_eq!((totals.pool.size, totals.pool.active), (32, 16));
-    }
-}
-
-#[test]
-fn paged_slots_share() {
-    let recipe = Recipe {
-        kept: &kept::PAGED16,
-        ..Recipe::default()
-    };
-    for s in runs() {
-        let (g, weights, mut engine) = open_sized(37, [2, 64], Steps::Plain, recipe.clone(), &s);
-        let mut batch = Batch::new(&mut engine, Box::new(Fair));
-        batch.reuse();
-        batch.budget(1);
-        let base: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % 32).collect();
-        let (a, b) = (
-            [&base[..18], &[1, 2]].concat(),
-            [&base[..17], &[5]].concat(),
-        );
-        let rounds: [(&[&[u32]], usize); 2] = [(&[&base], 22), (&[&a, &b], 3)];
-        for (prompts, steps) in rounds {
-            let want = prompts.iter().map(|p| reference(&g, &weights, p, 3));
-            assert_eq!(asked(&mut batch, prompts), (want.collect(), steps));
-        }
-        let (g1, w1, mut e1) = open_sized(39, [1, 32], Steps::Plain, recipe.clone(), &s);
-        let mut b1 = Batch::new(&mut e1, Box::new(Fair));
-        b1.reuse();
-        b1.budget(1);
-        let (short, ext) = (&base[..10], [&base[..9], &[4, 7]].concat());
-        for (p, steps) in [(short, 12), (&ext[..], 4)] {
-            assert_eq!(
-                asked(&mut b1, &[p]),
-                (vec![reference(&g1, &w1, p, 3)], steps)
-            );
-        }
-    }
+    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
+    interp_parity(&g, 13, 128, &[&prefill[..], &[row(0, 11, 72)]]);
 }
 
 /// Allows one fixed set, and keeps each accepted id.
@@ -460,41 +182,6 @@ fn heads_agree() {
     }
 }
 
-/// Fails on its first pick.
-struct Broken;
-
-impl Guide for Broken {
-    fn allowed(&mut self) -> Result<Allowed, Fault> {
-        Ok(Allowed::Any)
-    }
-
-    fn accept(&mut self, _: u32) -> Result<(), Fault> {
-        Err("broken".into())
-    }
-}
-
-#[test]
-fn failures_stay_local() {
-    let (_, _, mut engine) = open(37, 2, &runs()[0]);
-    let mut batch = Batch::new(&mut engine, Box::new(Fair));
-    let mut taken = Vec::new();
-    for guide in [Some(Box::new(Broken) as Box<dyn Guide>), None] {
-        let (events, receiver) = channel();
-        batch.submit(
-            Request {
-                guide,
-                ..req(&[3, 9], 3)
-            },
-            Box::new(move |e| events.send(e).is_ok()),
-        );
-        taken.push(receiver);
-    }
-    while batch.step().unwrap() {}
-    let ends: Vec<_> = taken.iter().map(|r| r.try_iter().last()).collect();
-    let want = [Reason::Guide, Reason::Length].map(|r| Some(Event::Done(r)));
-    assert_eq!(ends, want);
-}
-
 /// Pinned bf16 activations and bf16/fp8 KV match f32 logits.
 #[test]
 fn pinned_decoder_matches() {
@@ -520,26 +207,18 @@ fn pinned_decoder_matches() {
         for settings in runs() {
             let (g, weights, mut engine) =
                 open_sized(41, [1, 16], Steps::Scored, recipe.clone(), &settings);
-            let prefill: Vec<Row> = prompt
-                .iter()
-                .enumerate()
-                .map(|(i, &t)| row(0, t, i as u32))
-                .collect();
+            let mut prefill = Vec::new();
+            push_rows(&mut prefill, 0, &prompt, 0..prompt.len());
             let want = run_kept(&g, &weights, &mut Store::default(), 0, &feeds(&prefill)).unwrap();
-            let vocab: Vec<u32> = (0..32).collect();
-            let reads = (0..prompt.len() as u32)
-                .map(|row| Read {
-                    row,
-                    ids: vocab.clone(),
-                })
-                .collect();
-            let got = events(
-                &mut engine,
-                Request {
-                    reads,
-                    ..req(&prompt, 0)
-                },
-            );
+            let read = |row| Read {
+                row,
+                ids: (0..32).collect(),
+            };
+            let request = Request {
+                reads: (0..prompt.len() as u32).map(read).collect(),
+                ..req(&prompt, 0)
+            };
+            let got = events(&mut engine, request);
             let Event::Scores(scores) = &got[0] else {
                 panic!("{got:?}");
             };
@@ -556,76 +235,6 @@ fn pinned_decoder_matches() {
             let want_ids = reference(&g, &weights, &prompt, 4);
             if pins.kept == BF16_FORM {
                 assert_eq!(decoded, want_ids, "bf16 decode on {:?}", settings.backend);
-            }
-        }
-    }
-}
-
-const PREEMPT_PROMPTS: [&[u32]; 4] = [
-    &[3, 9, 4, 11, 2, 7, 5, 1, 8, 6],
-    &[5, 2, 8, 1, 9, 3, 4, 6, 7, 10],
-    &[12, 1, 6, 7, 10, 2, 3, 8, 5, 4],
-    &[2, 14, 1, 5, 9, 4, 7, 3, 6, 8],
-];
-
-fn paged_mla(seed: u64, s: &Settings) -> (Graph, Vec<Tensor>, Vec<Vec<u32>>, Engine) {
-    let mut cfg = mla::Config::glm53_small();
-    cfg.stack.max_context = 32;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let w = weights(&g, &mut Noise(seed));
-    let want = solo_wants(&g, &w, 32, s, &PREEMPT_PROMPTS);
-    let recipe = Recipe {
-        kept: &kept::PAGED16,
-        kept_rows: Some(32),
-        ..Recipe::default()
-    };
-    let shared = open_engine(&g, &w, 32, &recipe, s);
-    (g, w, want, shared)
-}
-
-#[test]
-fn shared_pool_preempts() {
-    let (_, _, want, mut shared) = paged_mla(11, &Settings::default());
-    let mut batch = Batch::new(&mut shared, Box::new(Fair));
-    assert_eq!(asked(&mut batch, &PREEMPT_PROMPTS).0, want);
-    assert_eq!(batch.totals().unwrap().pool.size, 32);
-}
-
-#[test]
-fn prompt_logprobs_survives_preempt() {
-    use tessera_engine_hooks::sample::top_logprobs;
-    let s = Settings::default();
-    let (g, w, want, mut shared) = paged_mla(17, &s);
-    let mut ref_eng = open_engine(&g, &w, 32, &Recipe::default(), &s);
-    let mut batch = Batch::new(&mut shared, Box::new(Fair));
-    batch.reuse();
-    batch.budget(4);
-    let mut rxs = Vec::new();
-    for (i, &p) in PREEMPT_PROMPTS.iter().enumerate() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut q = req(p, if i == 0 { 0 } else { 3 });
-        q.prompt_logprobs = (i == 0 || i == 3).then_some(1);
-        batch.submit(q, Box::new(move |e| tx.send(e).is_ok()));
-        rxs.push((i, p, rx));
-    }
-    while batch.step().unwrap() {}
-    for (i, p, rx) in rxs {
-        let evs: Vec<_> = rx.try_iter().collect();
-        assert_eq!(ids(&evs), if i == 0 { &[][..] } else { &want[i][..] });
-        if i == 0 || i == 3 {
-            let rows: Vec<_> = (0..p.len()).map(|j| row(0, p[j], j as u32)).collect();
-            let picks: Vec<u32> = (0..p.len() as u32).collect();
-            let (l, v) = ref_eng.logits_for(&rows, &picks).unwrap();
-            let mut got = Vec::new();
-            for e in evs {
-                if let Event::PromptLogprobs(xs) = e {
-                    got.extend(xs);
-                }
-            }
-            assert_eq!(got.len(), p.len() - 1);
-            for (j, g) in got.iter().enumerate() {
-                let w = top_logprobs(&l[j * v..(j + 1) * v], p[j + 1], 1).0;
-                assert!((g.logprob - w).abs() < 1e-4);
             }
         }
     }
@@ -789,110 +398,6 @@ fn draft_knob_helpers() {
     assert_eq!(
         (dec.report.label.as_str(), pre.report.label.as_str()),
         ("rows=4", "prefill rows=8")
-    );
-}
-
-#[test]
-fn cancel_prefill() {
-    let r = Recipe {
-        kept: &kept::PAGED16,
-        kept_rows: Some(64),
-        ..Recipe::default()
-    };
-    let (_, _, mut eng) = open_sized(19, [1, 64], Steps::Plain, r, &Settings::default());
-    let mut batch = Batch::new(&mut eng, Box::new(Fair));
-    batch.reuse();
-    batch.budget(4);
-    let prompt: Vec<u32> = (1..=20).map(|i| i % 15 + 1).collect();
-    let cs: [tessera_engine::Cancel; 2] = Default::default();
-    for (c, tok) in [(&cs[0], &prompt[..]), (&cs[1], &[1, 2, 3, 4][..])] {
-        let mut r = req(tok, 4);
-        r.cancel = Some(c.clone());
-        batch.submit(r, Box::new(|_| panic!("cancelled")));
-    }
-    assert!(batch.step().unwrap() && batch.busy());
-    cs.iter().for_each(tessera_engine::Cancel::set);
-    assert!(!batch.step().unwrap() && !batch.busy());
-    assert_eq!(ids(&answer(&mut batch, req(&prompt[..8], 2))).len(), 2);
-}
-
-#[test]
-fn over_budget_recovers() {
-    let peer = tessera_engine::Error::Run(tessera_run::Error::OverBudget {
-        planned: 0,
-        budget: 0,
-    });
-    let peer_msg = tessera_engine::over_budget_msg(&peer).unwrap();
-    assert!(peer_msg.contains("peer") && !peer_msg.contains("0 bytes"));
-    let open = |s: &Settings| open_sized(19, [2, 64], Steps::Plain, Recipe::default(), s).2;
-    let measure = |prompt: &[u32], chunk: Option<usize>| {
-        let mut eng = open(&Settings::default());
-        let mut b = Batch::new(&mut eng, Box::new(Fair));
-        if let Some(c) = chunk {
-            b.budget(c);
-        }
-        b.submit(req(prompt, 1), Box::new(|_| true));
-        while b.step().unwrap() {}
-        eng.bytes()
-    };
-    let short = [1u32, 2, 3];
-    let mut long = short.to_vec();
-    long.extend((4..=48).map(|i| (i % 15 + 1) as u32));
-    let (small_b, big_b) = (measure(&short, None), measure(&long, Some(8)));
-    assert!(big_b > small_b, "{big_b} <= {small_b}");
-    let cfg = Settings {
-        memory: tessera_engine::Memory::Bytes(small_b),
-        ..Settings::default()
-    };
-    let mut eng = open(&cfg);
-    let mut batch = Batch::new(&mut eng, Box::new(Fair));
-    batch.reuse();
-    batch.budget(8);
-    let collect = |b: &mut Batch<'_>, prompt: &[u32]| answer(b, req(prompt, 2));
-    // Seed cached prefix, reject multi-chunk over-budget prompt, confirm prefix kept.
-    let first = collect(&mut batch, &short);
-    assert_eq!(ids(&first).len(), 2);
-    let errs = collect(&mut batch, &long);
-    assert!(
-        matches!(
-            errs.as_slice(),
-            [Event::Error {
-                message: m,
-                retryable: false,
-            }] if m.contains(&small_b.to_string())
-        ),
-        "{errs:?}"
-    );
-    let second = collect(&mut batch, &short);
-    assert_eq!(ids(&second), ids(&first));
-    assert!(
-        second
-            .iter()
-            .any(|e| matches!(e, Event::Kept(k) if *k >= 2))
-    );
-    // Runtime contention fails the heavier request while survivor matches greedy.
-    let mid: Vec<u32> = (1..=16).map(|i| i % 15 + 1).collect();
-    let mid_b = measure(&mid, None);
-    let mut eng2 = open(&Settings {
-        memory: tessera_engine::Memory::Bytes(mid_b),
-        ..Settings::default()
-    });
-    let mut b2 = Batch::new(&mut eng2, Box::new(Fair));
-    let ((ts, rs), (tm, rm)) = (channel(), channel());
-    b2.submit(req(&short, 2), Box::new(move |e| ts.send(e).is_ok()));
-    b2.submit(req(&mid, 2), Box::new(move |e| tm.send(e).is_ok()));
-    while b2.step().unwrap() {}
-    assert_eq!(ids(&rs.try_iter().collect::<Vec<_>>()), ids(&first));
-    let m_evs: Vec<Event> = rm.try_iter().collect();
-    assert!(
-        matches!(
-            m_evs.as_slice(),
-            [Event::Error {
-                retryable: true,
-                ..
-            }]
-        ),
-        "{m_evs:?}"
     );
 }
 

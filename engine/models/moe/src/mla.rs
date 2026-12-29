@@ -2,7 +2,7 @@
 
 use crate::mla_loop::{LOOP_CYCLES, next_read};
 pub use crate::mla_loop::{LoopConfig, LoopGate};
-use crate::mla_route::{GROUP_SIZE, GROUPS, KEEP_GROUPS, route};
+use crate::mla_route::{group_dims, route};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::rope_scale::{
     ROPE_HALF, ROPE_POS, ROPE_TABLES, Scaled, look_up, rope_by_table, table_dims,
@@ -19,7 +19,7 @@ use tessera_trace::{
 use tessera_trace::{mask_port, pick, tokens};
 
 /// Width of the low-rank query.
-const Q_LATENT: DimName = DimName::named("QLatent");
+pub(crate) const Q_LATENT: DimName = DimName::named("QLatent");
 /// Width of the low-rank keys and values.
 pub(crate) const LATENT: DimName = DimName::named("Latent");
 /// A dense layer's MLP width. Experts use `Ffn`.
@@ -218,13 +218,7 @@ impl Config {
             (INDEX_LAYERS, indexing as u64),
             (LOOP_CYCLES, self.looped.map_or(0, |l| l.cycles)),
         ];
-        if self.keep_groups < self.groups {
-            own.extend([
-                (GROUPS, self.groups),
-                (GROUP_SIZE, self.experts / self.groups),
-                (KEEP_GROUPS, self.keep_groups),
-            ]);
-        }
+        own.extend(group_dims(self));
         let scaled = self.rope_scale.is_some();
         own.extend(table_dims(scaled, self.rope, self.stack.max_context));
         if let Some(i) = &self.index {
@@ -243,7 +237,7 @@ impl Config {
 }
 
 #[derive(Weights)]
-pub struct Attention {
+pub struct Attention<B: Weights = Linear> {
     #[shape(Hidden)]
     pub norm: Norm,
     #[shape(Hidden, Q_LATENT)]
@@ -258,7 +252,7 @@ pub struct Attention {
     pub kv_norm: Norm,
     /// Per head: an unrotated key part, then a value.
     #[shape(LATENT, Heads * (NOPE + HeadDim))]
-    pub kv_b: Linear,
+    pub kv_b: B,
     #[shape(Heads * HeadDim, Hidden)]
     pub o: Linear,
 }
@@ -965,6 +959,7 @@ pub(crate) fn step_layer<R: Routed>(
     x: &Tensor,
     positions: &Tensor,
     slots: &Tensor,
+    tables: &[Embed],
 ) -> Tensor {
     let kv_ty = TensorType::new(rows([DimExpr::Const(1), LATENT + ROPE]), DType::F32);
     let idx_ty = TensorType::new(rows([INDEX_DIM.into()]), DType::F32);
@@ -990,7 +985,7 @@ pub(crate) fn step_layer<R: Routed>(
     let [out] = m.composite(Composite::Layer, || {
         let h = x.rms_norm(&attn.norm, c.eps);
         let [a] = m.composite(Composite::Attention, || {
-            [pass.mla(0, 0, attn, &h, read, (None, &[]), false).0]
+            [pass.mla(0, 0, attn, &h, read, (None, tables), false).0]
         });
         let x = x.add(&a);
         let h = x.rms_norm(mlp_norm, c.eps);

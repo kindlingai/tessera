@@ -27,6 +27,7 @@ tessera_lower::knob_table! {
 sk_knobs!("fast_mm_mxfp8_mx8_sk" as Mx8SkTune);
 
 const MX8_SMEM: usize = 2 * (128 * 36 + 128 * 32 + 128) * 4;
+const MX8_SMEM_FLAT: usize = 41_216;
 const MX8_SMEM_IX: usize = 2 * (128 * 36 + 128 * 36) * 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -234,10 +235,11 @@ fn mx8_mm_needs(k: &Mxfp8Mx8) -> Needs {
     let planar = k.form.name() == "mxfp8p";
     let k512 = r64_is_k512(k.k, k.ks);
     let use_k128 = !k512 && if planar { k.ks > 1 } else { !k.r64_s512_odd };
-    let dynamic_shared = match (k.r64, k.x_mx8) {
-        (true, _) => r64_smem(k.m, use_k128),
-        (false, true) => MX8_SMEM_IX,
-        (false, false) => MX8_SMEM,
+    let dynamic_shared = match (k.r64, k.x_mx8, planar) {
+        (true, _, _) => r64_smem(k.m, use_k128),
+        (false, true, _) => MX8_SMEM_IX,
+        (false, false, false) => MX8_SMEM_FLAT,
+        (false, false, true) => MX8_SMEM,
     };
     Needs {
         dynamic_shared,
@@ -257,9 +259,16 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
     ];
     push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
     let planar = k.form.name() == "mxfp8p";
+    let flat_occ2 = !k.r64 && !k.x_mx8 && !planar;
     let k512 =
         k.r64 && (r64_is_k512(k.k, k.ks) || (planar && k.ks == 1) || (!planar && k.r64_s512_odd));
-    let step = if k512 { 512.0 } else { 128.0 };
+    let step = if k512 {
+        512.0
+    } else if flat_occ2 {
+        64.0
+    } else {
+        128.0
+    };
     let fused_sk = k.r64 && k.ks > 1;
     let mut written = y_elem * (if fused_sk { 1 } else { k.ks } * k.m * k.n) as f64;
     if fused_sk {
@@ -272,6 +281,8 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         group: 256,
         group_bytes: if k.r64 {
             r64_smem(k.m, !k512) as f64
+        } else if flat_occ2 {
+            MX8_SMEM_FLAT as f64
         } else {
             0.0
         },
@@ -290,8 +301,8 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
     load.trip.fresh = 1.0;
     load.trip.serial = fused_sk;
     if !k.r64 {
-        load.trip.held = 203.0;
-        load.trip.shared = 24.0;
+        load.trip.held = if flat_occ2 { 128.0 } else { 203.0 };
+        load.trip.shared = if flat_occ2 { 12.0 } else { 24.0 };
     } else {
         load.trip.held = match (k512, k.m <= 32) {
             (true, true) => 156.0,
@@ -303,13 +314,20 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
             load.trip.shared = 12.0;
         }
     }
-    load.trip.loads = match (k.r64, k512) {
-        (true, true) => 10.25,
-        (true, false) => 3.0,
-        (false, _) => 8.5,
+    load.trip.loads = match (k.r64, k512, flat_occ2) {
+        (true, true, _) => 10.25,
+        (true, false, _) => 3.0,
+        (false, _, true) => 4.25,
+        (false, _, false) => 8.5,
     };
     load.trip.width = 16.0;
-    load.trip.fp8_flops = if k.r64 && !k512 { 4_096.0 } else { 16_384.0 };
+    load.trip.fp8_flops = if k.r64 && !k512 {
+        4_096.0
+    } else if flat_occ2 {
+        8_192.0
+    } else {
+        16_384.0
+    };
     Some(load)
 }
 
@@ -527,7 +545,12 @@ fn draft_mx8_128(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let f = if wide { mx8_wide_site } else { mx8_site };
     let (site, epi) = match_mm_site(tree, at, f)?;
     let target = crate::plan_target(tree, site.m);
-    if Mx8Tune::at(&tree.knobs, target).min_rows() == 64 && r64_eligible(tree, at, &site, &epi) {
+    if tree
+        .knobs
+        .at("fast_mm_mxfp8_mx8", "min_rows", &target)
+        .is_none()
+        && r64_eligible(tree, at, &site, &epi)
+    {
         return None;
     }
     Some(draft_mx8(site, epi, false, false, false))
@@ -838,6 +861,7 @@ pub(super) fn mm_entry_blk(kind: MmKind, form: &str) -> (&'static str, &'static 
         Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
         Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
         F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
+        F32NarrowW8 => ("tessera_mm_f32_w8", "MM_F32_NARROW_W8_BLK"),
         Bf16Narrow => ("tessera_mm_bf16_narrow", "MM_BF16_NARROW_BLK"),
     }
 }

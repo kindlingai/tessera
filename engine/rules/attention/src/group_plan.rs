@@ -32,6 +32,10 @@ pub(crate) fn pool_trip() -> Ops {
 /// Pooling geometry: per-slot raw state into the group cache.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupPool {
+    pub layer_norm: bool,
+    pub rope_leading: bool,
+    pub include_complete_cur: bool,
+
     pub seqs: usize,
     pub keeping: Keeping,
     pub rows: Extent,
@@ -55,9 +59,13 @@ impl GroupPool {
     ) -> Self {
         let ratio = site.cfg.ratio as usize;
         Self {
+            layer_norm: site.cfg.layer_norm,
+            rope_leading: site.cfg.rope_leading,
+            include_complete_cur: site.cfg.include_complete_cur,
+
             seqs: site.seqs,
             keeping,
-            rows: site.rows,
+            rows: site.pool_rows,
             context,
             max_groups: (site.context / ratio).max(1),
             ratio,
@@ -138,6 +146,10 @@ impl GroupPool {
 /// Batched group scoring and top-k selection geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupPick {
+    pub layer_norm: bool,
+    pub rope_leading: bool,
+    pub include_complete_cur: bool,
+
     pub batch: usize,
     pub rows: usize,
     pub max_groups: usize,
@@ -168,6 +180,10 @@ impl GroupPick {
         tile_groups: usize,
     ) -> Self {
         Self {
+            layer_norm: site.cfg.layer_norm,
+            rope_leading: site.cfg.rope_leading,
+            include_complete_cur: site.cfg.include_complete_cur,
+
             batch,
             rows: site.rows.most(),
             max_groups: pool.max_groups,
@@ -254,14 +270,19 @@ impl GroupPick {
     }
 }
 
-/// Rows per score batch, rounded down to `per_down`.
-pub fn auto_batch(rows: usize, max_groups: usize, per_down: usize) -> usize {
-    let b = (SCRATCH_FLOATS / max_groups).clamp(1, rows);
+/// Score batch rows for `budget`, aligned to `per_down`.
+pub fn auto_batch_for(rows: usize, max_groups: usize, per_down: usize, budget: usize) -> usize {
+    let b = (budget / max_groups).clamp(1, rows);
     if b >= per_down {
         (b / per_down) * per_down
     } else {
         b
     }
+}
+
+/// Rows per score batch, rounded down to `per_down`.
+pub fn auto_batch(rows: usize, max_groups: usize, per_down: usize) -> usize {
+    auto_batch_for(rows, max_groups, per_down, SCRATCH_FLOATS)
 }
 
 /// Groups per score tile, aiming for `blocks` score blocks.
@@ -300,12 +321,13 @@ pub fn group_drafts(
     scratch: usize,
 ) -> Vec<Draft> {
     let [q, hw, ..] = s.reads;
+    let [pick_sl, pick_pos] = s.pick_ids.unwrap_or([sl, s.positions]);
     let r1 = vec![
         Read::Node(q),
         Read::Node(hw),
         Read::Kept(gk),
-        Read::Node(sl),
-        Read::Node(s.positions),
+        Read::Node(pick_sl),
+        Read::Node(pick_pos),
         Read::Draft(0),
     ];
     vec![

@@ -1,14 +1,16 @@
 //! Native Metal compressed group DSA indexer rule.
 
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
-use tessera_attention::group_plan::{
-    GroupPick, GroupPool, ScoreGrid, auto_batch, auto_tiles, group_drafts,
-};
+use crate::mla_metal::MetalMlaCastQ;
+use tessera_attention::group_plan::{GroupPick, GroupPool, group_drafts};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{
-    Arg, Backend, Draft, Kernel, KernelRef, Launch, Load, Needs, Source, Step, T, Tree, load_key,
-    plan_target, sites,
+    Arg, Backend, Draft, Kernel, KernelRef, Launch, Load, Needs, Read, Source, Step, T, Tree,
+    load_key, plan_target, sites,
+};
+use tessera_metal_attention_tx::{
+    GiMode, gi_auto_rows, gi_auto_tiles, gi_mode, gi_needs, gi_score, gi_source, gi_tx_load,
 };
 
 const SOURCE: &str = concat!(
@@ -27,6 +29,7 @@ tessera_lower::knob_table! {
     kernel "group_index_metal";
     score_batch, knob 1..=2048, dynamic;
     tile_groups, knob 32..=8192, dynamic;
+    tx = 1, knob 0..=1;
 }
 
 fn g_bytes(fmt: usize) -> usize {
@@ -58,7 +61,7 @@ fn form_match(fmt: usize, form: &dyn Stored) -> bool {
     load = pool_load,
     load_key = load_key((
         (self.p.seqs, self.p.rows, self.p.context, self.p.max_groups, self.p.ratio, self.p.dim, self.p.rope, self.p.keeping as u8),
-        (self.p.kept.name(), self.fmts),
+        ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.kept.name(), self.fmts),
     )),
 )]
 struct MetalGroupPool {
@@ -105,7 +108,9 @@ fn pool_launches(k: &MetalGroupPool, step: &Step) -> Vec<Launch> {
         | (k.fmts[1] << 4)
         | (k.fmts[2] << 6)
         | (k.fmts[3] << 8)
-        | (k.fmts[4] << 10);
+        | (k.fmts[4] << 10)
+        | ((p.layer_norm as usize) << 12)
+        | ((p.rope_leading as usize) << 13);
     let tail = [
         Arg::count(kept_param),
         Arg::count(page_shift),
@@ -126,21 +131,21 @@ fn pool_launches(k: &MetalGroupPool, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     accepts = batch_accepts,
     emits = u32_out,
-    needs = Needs::metal(BATCH_THREADS, if self.mma { MMA_SMEM } else { GEN_SMEM }),
+    needs = gi_needs(self.mode, BATCH_THREADS, MMA_SMEM, GEN_SMEM),
     order = Order::PerConfig,
-    source = Source::metal(SOURCE, "gi_batch_metal"),
+    source = gi_source(self.mode, SOURCE),
     launches = batch_launches,
     load = batch_load,
     load_key = load_key((
         (self.p.rows, self.p.max_groups, self.p.context, self.p.ratio, self.p.heads, self.p.dim, self.p.tile_groups),
-        (self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.fmts, self.mma, self.p.batch),
+        ((self.p.layer_norm, self.p.rope_leading, self.p.include_complete_cur), self.p.group_topk, self.p.cand_topk, self.p.kept.name(), self.fmts, self.mode as u8, self.p.batch),
     )),
 )]
 struct MetalGroupBatch {
     p: GroupPick,
     /// `[q, hw, grp]` format codes matching `KvFmt`.
     fmts: [usize; 3],
-    mma: bool,
+    mode: GiMode,
 }
 
 fn u32_out(_: &MetalGroupBatch, form: &dyn Stored) -> bool {
@@ -159,14 +164,18 @@ fn batch_accepts(k: &MetalGroupBatch, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn batch_load(k: &MetalGroupBatch, _: usize) -> Option<Load> {
+    if k.mode == GiMode::Tx {
+        return Some(gi_tx_load(&k.p, g_bytes(k.fmts[2]), POOL_THREADS));
+    }
     let p = &k.p;
-    let bx = p.score_blocks(k.mma);
-    let by = if k.mma { p.rows.div_ceil(2) } else { p.rows };
+    let mma = k.mode == GiMode::Mma;
+    let bx = p.score_blocks(mma);
+    let by = if mma { p.rows.div_ceil(2) } else { p.rows };
     let bytes = (by * p.max_groups * p.dim * g_bytes(k.fmts[2])) as f64;
     Some(Load {
         threads: bx.max(1) * by.max(1) * POOL_THREADS,
         group: POOL_THREADS,
-        trips: if k.mma {
+        trips: if mma {
             p.tile_groups.div_ceil(16) as f64
         } else {
             p.heads as f64
@@ -182,18 +191,18 @@ fn batch_launches(k: &MetalGroupBatch, step: &Step) -> Vec<Launch> {
     let p = &k.p;
     let (kept_mode, kept_param, page_shift, page_mask) =
         kept_params(p.kept, p.context).expect("verified layout");
-    let flags = kept_mode | (k.fmts[0] << 2) | (k.fmts[1] << 4) | (k.fmts[2] << 6);
+    let flags = kept_mode
+        | (k.fmts[0] << 2)
+        | (k.fmts[1] << 4)
+        | (k.fmts[2] << 6)
+        | ((p.include_complete_cur as usize) << 8);
     let tail = [
         Arg::count(kept_param),
         Arg::count(page_shift),
         Arg::count(page_mask),
         Arg::count(flags),
     ];
-    let score = ScoreGrid {
-        mode: if k.mma { 0 } else { 1 },
-        per_down: if k.mma { 2 } else { 1 },
-        threads: POOL_THREADS,
-    };
+    let score = gi_score(k.mode, POOL_THREADS);
     p.launches(step, &tail, score, BATCH_THREADS)
 }
 
@@ -205,7 +214,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let state = site.state?;
     let ([_, gk], _) = state;
-    if site.rows.runtime() {
+    if site.rows.runtime() || site.pool_rows.runtime() {
         return None;
     }
     let [q, hw, kv, kg, ape, kn] = site.reads;
@@ -229,21 +238,30 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && site.dim == 128
         && (128usize / ratio).is_multiple_of(4);
     let tune = Tune::at(&tree.knobs, plan_target(tree, rows));
-    let auto_rows = auto_batch(rows, max_groups, 2);
+    let tx_ok = tree.msl_bfloat && tree.tensor_ops && tune.tx() != 0;
+    let mode = gi_mode(mma, g_fmt, site.heads, ratio, tx_ok);
+    let auto_rows = gi_auto_rows(mode, rows, max_groups, tree.units);
     let batch = rows.clamp(1, tune.score_batch(|| auto_rows));
-    let auto_tg = auto_tiles(max_groups, batch, 2, 160);
+    let auto_tg = gi_auto_tiles(mode, max_groups, batch, tree.units);
     let tile_groups = tune.tile_groups(|| auto_tg).next_multiple_of(32).max(32);
+    let cast_q = mode == GiMode::Tx && q_fmt == 0 && rows >= 8;
     let pool = MetalGroupPool {
         p: GroupPool::of(&site, tree.keeping(), context, kept),
         fmts: [kv_fmt, kg_fmt, ape_fmt, kn_fmt, g_fmt],
     };
     let sel = MetalGroupBatch {
         p: GroupPick::of(&site, &pool.p, batch, tile_groups),
-        fmts: [q_fmt, hw_fmt, g_fmt],
-        mma,
+        fmts: [if cast_q { 1 } else { q_fmt }, hw_fmt, g_fmt],
+        mode,
     };
     let scratch_len = batch * max_groups;
-    Some(group_drafts(&site, state, pool, sel, scratch_len))
+    let mut drafts = group_drafts(&site, state, pool, sel, scratch_len);
+    if cast_q {
+        let n = rows * site.heads * site.dim;
+        drafts.insert(1, Draft::new(MetalMlaCastQ { n }, [q], n / 2));
+        drafts[2].reads[0] = Read::Draft(1);
+    }
+    Some(drafts)
 }
 
 tessera_lower::rule!("group_index_metal", propose, lacks = LACKS);

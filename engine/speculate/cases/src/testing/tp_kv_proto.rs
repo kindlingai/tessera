@@ -3,15 +3,15 @@ use super::ranks;
 use super::target_spec;
 use super::tp_kv_grow::{
     CollectiveKvHooks, DflyTp, ResizeGate, dflash_pair, dflash_rank, dfly_graphs, done_sink,
-    greedy, mtp_rank, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
+    greedy, kv_ranks, mtp_rank, over_budget, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
 };
 use crate::testing::{ids_of, run_all};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use tessera_engine::kv::{Aged, Error as KvError, PageCopy};
-use tessera_engine::testing::{host_settings, req, two_place};
-use tessera_engine::{Engine, Graph, Recipe, VisualPrompt, VisualSpan};
+use tessera_engine::testing::{host_settings, image, req, two_place};
+use tessera_engine::{Engine, Graph, Recipe};
 use tessera_engine_hooks::{
     Allowed, Edit, Error, Head, Hooks, Kept, Lanes, Pick, Row, TapsBuf, VerifyOut, sample::Sampler,
 };
@@ -19,10 +19,11 @@ use tessera_lower::Slot;
 use tessera_models::{dflash, mla, mtp};
 use tessera_run::{Error as RunError, Profile, Run};
 use tessera_speculate::{
-    BatchCore, BatchDFlash, BatchMtp, CostModel, Drafter, DualSelector, KeptPeer, ModeTokens,
-    MtpDrafter, SpecLen, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
+    BatchCore, BatchMtp, CostModel, Drafter, DualSelector, KeptPeer, ModeTokens, MtpDrafter,
+    SpecLen, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
     grow_admit_pool,
 };
+use tessera_speculate_flash::BatchDFlash;
 type ResizeFn = Box<dyn FnMut(usize) -> Result<usize, Error> + Send>;
 struct Link(Sender<usize>, Receiver<usize>);
 fn pair_links() -> [Link; 2] {
@@ -89,7 +90,7 @@ impl Hooks for StubHooks {
     stub_todo!(fn take_held(&mut self) -> Option<Profile>);
     stub_todo!(fn sync(&mut self, _: bool, _: u32) -> Result<bool, Error>);
     stub_todo!(fn commit(&mut self, _: usize) -> Result<(), Error>);
-    stub_todo!(fn grow_kept(&mut self, _: &mut Kept, _: &[Row]) -> Result<(), Error>);
+    stub_todo!(fn grow_kept_local(&mut self, _: &mut Kept, _: &[Row]) -> Result<(), Error>);
     stub_todo!(fn copy_kept_pages(&mut self, _: usize, _: &[PageCopy], _: Option<bool>) -> Result<(), Error>);
     stub_todo!(fn restore_kv(&mut self, _: Option<&mut Kept>, _: u32, _: &[u32], _: usize, _: bool) -> Result<usize, Error>);
     stub_todo!(fn spill_kv(&mut self, _: Option<&Kept>, _: u32, _: &[u32], _: bool));
@@ -134,12 +135,6 @@ fn two_ranks<T: Send + 'static>(run: impl Fn(u32, Link) -> T + Send + Sync + 'st
     let f = std::thread::spawn(move || r1(1, l1));
     (run(0, l0), f.join().unwrap())
 }
-fn over_budget() -> Error {
-    Error::Run(tessera_run::Error::OverBudget {
-        planned: 1,
-        budget: 0,
-    })
-}
 fn hooks(rank: u32, link: Link, lanes: Lanes, on_resize: Option<ResizeFn>) -> StubHooks {
     StubHooks {
         rank: Some(rank),
@@ -176,7 +171,7 @@ pub fn tp_peer_rollback() {
             lanes: Lanes::new(16, 8, 2, 1),
             min: 1,
             max: 8,
-            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget())) as ResizeFn),
+            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget(1))) as ResizeFn),
         };
         let cap = dual_grow_kv_pool(&mut c, &mut p, 3, true).unwrap();
         let after_cap = (c.target.lanes().unwrap().pages(), p.lanes.pages());
@@ -192,7 +187,7 @@ pub fn tp_peer_rollback() {
 pub fn tp_rollback_inconsistent() {
     let (a, b) = two_ranks(|rank, link| {
         let on_t = (rank == 1).then(|| {
-            Box::new(|t: usize| if t == 4 { Err(over_budget()) } else { Ok(t) }) as ResizeFn
+            Box::new(|t: usize| if t == 4 { Err(over_budget(1)) } else { Ok(t) }) as ResizeFn
         });
         let mut h = hooks(rank, link, Lanes::new(16, 8, 2, 4), on_t);
         let mut c = BatchCore::new(&mut h, 2, 64, true);
@@ -201,7 +196,7 @@ pub fn tp_rollback_inconsistent() {
             lanes: Lanes::new(16, 8, 2, 4),
             min: 1,
             max: 8,
-            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget())) as ResizeFn),
+            on_resize: (rank == 1).then(|| Box::new(|_| Err(over_budget(1))) as ResizeFn),
         };
         matches!(
             dual_shrink_pool(&mut c, &mut p),
@@ -296,7 +291,7 @@ pub fn tp_unranked_required_cap() {
         lanes: Some(Lanes::new(16, 8, 2, 1)),
         min: 1,
         max: 8,
-        on_resize: Some(Box::new(|_| Err(over_budget()))),
+        on_resize: Some(Box::new(|_| Err(over_budget(1)))),
     };
     let mut c = BatchCore::new(&mut h, 2, 64, true);
     assert!(!grow_admit_pool(&mut c, &mut (), 3, false).unwrap());
@@ -352,7 +347,7 @@ fn run_dflash_spec_case(
     (lead_toks, fol_toks): (ModeTokens, ModeTokens),
     midrun: Midrun,
 ) -> SpecLen {
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let (recipe, settings) = (paged_recipe(), host_settings());
     let opts = (&recipe, &Recipe::default(), &settings);
     let snap = |b: &BatchDFlash<'_>| {
         let a = &b.cfg.adaptive;
@@ -366,42 +361,34 @@ fn run_dflash_spec_case(
             cost,
         )
     };
-    let ((got, l_rs, l_snap), (f_res, f_rs, f_snap)) = ranks(
+    let (((got, l_snap), l_rs), ((f_res, f_snap), f_rs)) = kv_ranks(
         |_, s, c| dflash_rank((tg, dg), (197, Some(199)), opts, (s, c)),
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
-            let (got, l_snap) = {
-                let mut b = BatchDFlash::new(&mut h, dr)
-                    .unwrap()
-                    .with_spec_len(lead_sl)
-                    .with_mode_tokens(lead_toks);
-                if !matches!(midrun, Midrun::None) {
-                    b.submit(req(prompt, 4), Box::new(|_| true));
-                    while b.step().unwrap() {}
-                    b = match midrun {
-                        Midrun::None => b,
-                        Midrun::Tokens(t) => b.with_mode_tokens(t),
-                        Midrun::MaxK(k) => {
-                            b.with_knobs(move |c, n| (c == "spec" && n == "max_k").then_some(k))
-                        }
-                    };
-                }
-                let got = ids_of(&run_all(&mut b, vec![req(prompt, 6)])).remove(0);
-                (got, snap(&b))
-            };
-            let l_rs = h.resizes;
-            let _ = te.dismiss();
-            (got, l_rs, l_snap)
+        (1, true),
+        |h, dr| {
+            let mut b = BatchDFlash::new(h, dr)
+                .unwrap()
+                .with_spec_len(lead_sl)
+                .with_mode_tokens(lead_toks);
+            if !matches!(midrun, Midrun::None) {
+                b.submit(req(prompt, 4), Box::new(|_| true));
+                while b.step().unwrap() {}
+                b = match midrun {
+                    Midrun::None => b,
+                    Midrun::Tokens(t) => b.with_mode_tokens(t),
+                    Midrun::MaxK(k) => {
+                        b.with_knobs(move |c, n| (c == "spec" && n == "max_k").then_some(k))
+                    }
+                };
+            }
+            let got = ids_of(&run_all(&mut b, vec![req(prompt, 6)])).remove(0);
+            (got, snap(&b))
         },
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
-            let mut b = BatchDFlash::new(&mut h, dr)
+        |h, dr| {
+            let mut b = BatchDFlash::new(h, dr)
                 .unwrap()
                 .with_spec_len(fol_sl)
                 .with_mode_tokens(fol_toks);
-            let res = b.follow();
-            let f_snap = snap(&b);
-            (res, h.resizes, f_snap)
+            (b.follow(), snap(&b))
         },
     );
     assert!(f_res.is_ok(), "{f_res:?}");
@@ -514,52 +501,46 @@ pub fn tp_mtp_paused_headroom() {
     let dg = mtp::stepper::<mla::Moe>(&mtp::config(&mc, false));
     let (p_a, p_b, p_c) = (ramp(14, 1), ramp(14, 2), ramp(28, 3));
     let asks = || [req(&p_a, 24), req(&p_b, 4), req(&p_c, 6)];
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let (recipe, settings) = (paged_recipe(), host_settings());
     let want = greedy(&tg, 211, &settings, asks());
     let open = |_, s, c| {
         let (te, mut dr) = mtp_rank((&tg, &dg), (211, 223), (&recipe, &settings), (s, c));
         dr.lanes_mut().unwrap().set_pool(4);
         (te, dr)
     };
-    let ((got, l_dig, paused_and_resumed), (f_res, f_dig)) = ranks(
+    let (((got, l_dig, paused_and_resumed), _), ((f_res, f_dig), _)) = kv_ranks(
         open,
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 4, Some(Arc::clone(&gate)));
+        (4, true),
+        |h, dr| {
             h.max_pages = 4;
-            let out = {
-                let mut b = BatchMtp::new(&mut h, dr, 2).unwrap().with_admit_headroom(0);
-                let outs = asks().map(|ask| {
-                    let (out, cb) = done_sink();
-                    b.submit(ask, cb);
-                    out
-                });
-                let (mut saw_pause, mut resumed_busy) = (false, false);
-                while b.step().unwrap() {
-                    let live = outs.iter().filter(|o| !o.lock().unwrap().1).count();
-                    let kept = b.core.kept.as_ref().unwrap();
-                    let seated = (0..3).filter(|&s| kept.pages(s).is_some()).count();
-                    if b.core.waiting.is_empty() && seated < live {
-                        saw_pause = true;
-                    }
-                    if saw_pause && !outs[0].lock().unwrap().1 && seated == live && live >= 2 {
-                        resumed_busy = true;
-                    }
+            let mut b = BatchMtp::new(h, dr, 2).unwrap().with_admit_headroom(0);
+            let outs = asks().map(|ask| {
+                let (out, cb) = done_sink();
+                b.submit(ask, cb);
+                out
+            });
+            let (mut saw_pause, mut resumed_busy) = (false, false);
+            while b.step().unwrap() {
+                let live = outs.iter().filter(|o| !o.lock().unwrap().1).count();
+                let kept = b.core.kept.as_ref().unwrap();
+                let seated = (0..3).filter(|&s| kept.pages(s).is_some()).count();
+                if b.core.waiting.is_empty() && seated < live {
+                    saw_pause = true;
                 }
-                (
-                    outs.map(|o| o.lock().unwrap().0.clone()),
-                    b.digest(),
-                    saw_pause && resumed_busy,
-                )
-            };
-            let _ = te.dismiss();
-            out
+                if saw_pause && !outs[0].lock().unwrap().1 && seated == live && live >= 2 {
+                    resumed_busy = true;
+                }
+            }
+            (
+                outs.map(|o| o.lock().unwrap().0.clone()),
+                b.digest(),
+                saw_pause && resumed_busy,
+            )
         },
-        |(te, dr)| {
-            let mut h = CollectiveKvHooks::new(te, 4, Some(Arc::clone(&gate)));
+        |h, dr| {
             h.max_pages = 4;
-            let mut b = BatchMtp::new(&mut h, dr, 2).unwrap();
-            let res = b.follow();
-            (res, b.digest())
+            let mut b = BatchMtp::new(h, dr, 2).unwrap();
+            (b.follow(), b.digest())
         },
     );
     assert!(f_res.is_ok(), "{f_res:?}");
@@ -567,11 +548,11 @@ pub fn tp_mtp_paused_headroom() {
     assert_eq!(want, got);
     assert_eq!(l_dig, f_dig);
 }
-pub(super) fn dual_graphs(seqs: u64, df_slots: u64) -> (Graph, Graph, Graph) {
+pub(super) fn dual_graphs(seqs: u64, df_slots: u64, ctx: u64) -> (Graph, Graph, Graph) {
     let mut tc = mla::Config::deepseek_small();
-    (tc.stack.max_seqs, tc.stack.max_context) = (seqs, 64);
+    (tc.stack.max_seqs, tc.stack.max_context) = (seqs, ctx);
     let spec = target_spec(tc.stack.vocab, tc.stack.hidden, tc.stack.layers, false);
-    let dc = dflash::Config::toy(&spec, 4, 0, df_slots, 64);
+    let dc = dflash::Config::toy(&spec, 4, 0, df_slots, ctx);
     tc.stack.taps = dc
         .tap_layers()
         .into_iter()
@@ -591,7 +572,7 @@ fn check_dual_open_tp(
     want_ok: bool,
 ) {
     let (recipe, settings) = (paged_recipe(), host_settings());
-    let (tg, dg, mg) = dual_graphs(seqs, df_slots);
+    let (tg, dg, mg) = dual_graphs(seqs, df_slots, 64);
     let rs = (&recipe, &settings);
     let open = |_, s, c| {
         let [ts, ds] = Drafter::share_transport(Box::new(s));
@@ -655,19 +636,7 @@ pub fn tp_dfly_reuse_mismatch() {
 pub fn tp_dfly_visual_replay() {
     let (_, tg, dg, dcfg) = dfly_graphs();
     let prompt = ramp(12, 1);
-    let hidden = dcfg.hidden as usize;
-    let vis = VisualPrompt {
-        embeddings: vec![0.25; 4 * hidden],
-        hidden,
-        spans: vec![VisualSpan {
-            pos: 2,
-            len: 4,
-            embed_off: 0,
-            grid_h: 2,
-            grid_w: 2,
-            row_stride: 2,
-        }],
-    };
+    let vis = image(2, [2, 2], vec![0.25; 4 * dcfg.hidden as usize]);
     let mut vreq = req(&prompt, 4);
     vreq.visual = Some(vis.clone());
     let want = greedy(&tg, 7, &host_settings(), [vreq]);

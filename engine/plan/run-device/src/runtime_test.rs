@@ -13,30 +13,33 @@ use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{self, Context};
 use tessera_kv::Move;
 use tessera_lower::ir::Body;
-use tessera_lower::kernels::AllReduce;
 use tessera_lower::{
     Arg, COMMIT, Extent, KeptInfo, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape,
     Slot, Source, Step,
 };
-use tessera_mem::DType;
+use tessera_run::testing::all_reduce;
 use tessera_run::{
     Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
 };
 #[derive(Debug, Default)]
-struct FixedKernel {
-    name: &'static str,
-    entry: &'static str,
-    source: &'static str,
-    across: usize,
-    threads: usize,
-    dyn_shared: usize,
-    resident: Option<Resident>,
-    dim: Option<DimName>,
-    made: bool,
+pub(crate) struct FixedKernel {
+    pub(crate) name: &'static str,
+    pub(crate) entry: &'static str,
+    pub(crate) source: &'static str,
+    pub(crate) across: usize,
+    pub(crate) threads: usize,
+    pub(crate) dyn_shared: usize,
+    pub(crate) resident: Option<Resident>,
+    pub(crate) dim: Option<DimName>,
+    pub(crate) made: bool,
+    pub(crate) pdl: bool,
 }
 impl Kernel for FixedKernel {
     fn name(&self) -> &'static str {
         self.name
+    }
+    fn pdl(&self) -> bool {
+        self.pdl
     }
     fn source(&self) -> Source {
         if self.made {
@@ -151,12 +154,8 @@ fn ranked_plan(buffers: Vec<usize>, entry: &'static str, made: bool) -> Plan {
         made,
         ..plain_kernel(name, entry, None)
     };
-    let ar = KernelRef::new(AllReduce {
-        len: 16,
-        wire: DType::F32,
-        bf16: false,
-    });
-    let s1 = step_of(1, ar, vec![Slot::floats(0, 16)], Slot::floats(1, 16));
+    let (r, w) = (Slot::floats(0, 16), Slot::floats(1, 16));
+    let s1 = step_of(1, all_reduce(16), vec![r], w);
     let mut plan = make_plan(buffers, vec![make_step(k, 0, 16), s1]);
     (plan.rank, plan.ranks) = (0, 2);
     plan
@@ -245,21 +244,15 @@ fn prebuild_skips_compile() {
     }
     assert_eq!(ctx.counts().2, before + 2);
 }
-fn pos(events: &[String], needle: &str) -> usize {
-    let f = |e: &String| e == needle || e.starts_with(needle);
-    events
-        .iter()
-        .position(f)
-        .unwrap_or_else(|| panic!("missing `{needle}` in {events:?}"))
-}
 fn assert_retained(ev: &[String]) {
     let ps = ["drop_graph:", "free:", "drop_module:"];
     assert!(!ev.iter().any(|e| ps.iter().any(|p| e.starts_with(p))));
 }
 fn assert_retired_order(ctx: &TinyDevice, ev: &[String], ptr: u64) {
-    let (d, f) = (pos(ev, "drop_graph:"), pos(ev, &format!("free:{ptr:#x}")));
-    assert!(pos(ev, "pause_ok") < pos(ev, "finish_ok") && !ctx.state().mem.contains_key(&ptr));
-    assert!(pos(ev, "finish_ok") < d && d < f);
+    let at = |s: &str| crate::paged_test::pos(ev, s)[0];
+    let (d, f) = (at("drop_graph:"), at(&format!("free:{ptr:#x}")));
+    assert!(at("pause_ok") < at("finish_ok") && !ctx.state().mem.contains_key(&ptr));
+    assert!(at("finish_ok") < d && d < f);
 }
 #[test]
 fn retire_pause_error() {
@@ -532,53 +525,53 @@ fn host_kv_share_policy() {
         }
         // Stashed shared pool is never reused for a sharded plan.
         let mut rep = kv_runner([(false, true); 2]);
-        assert!(matches!(
-            rep.open_host_kv(2, 16, Backed::Lead).unwrap(),
-            HostPool::Shared(_)
-        ));
+        let r = rep.open_host_kv(2, 16, Backed::Lead).unwrap();
+        assert!(matches!(r, HostPool::Shared(_)));
         let mut sharded = kv_runner([(false, false); 2]);
         sharded.stash_host_kv(rep.take_host_kv());
-        assert_eq!(
-            sharded.open_host_kv(2, 16, Backed::Lead).unwrap(),
-            HostPool::Own
-        );
+        let s = sharded.open_host_kv(2, 16, Backed::Lead).unwrap();
+        assert_eq!(s, HostPool::Own);
     }
 }
 #[test]
 fn mapped_kept_evicts() {
     let (_g, ctx) = lock_ctx();
-    ctx.state().mapped = true;
     let plan_of = |id, kept_bytes| {
         let mut plan = ranked_plan(vec![kept_bytes, 64], "mk_k", false);
         (plan.id, plan.kept) = (id, vec![(0, Slot::floats(0, kept_bytes / 4))]);
         plan
     };
-    let (mut rank, _, fails) = open_rank(ctx, plan_of(1, 4096), None);
     let prefix: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
     let (s1k, s256) = (Slot::floats(0, 1024), Slot::floats(0, 256));
-    rank.held_mut().upload_at(s1k, 0, &prefix).unwrap();
-    rank.submit(0..1).unwrap();
-    let old_ptr = rank.address(s1k).unwrap();
-    take_events(ctx);
-    // Pause error must keep both graph and kept buffer intact.
-    fails.lock().unwrap().push_back(true);
-    let small = plan_of(2, 1024);
-    assert!(rank.replan(&small).is_err());
-    let ev = take_events(ctx);
-    assert!(ev.iter().any(|e| e == "pause_err") && ctx.state().mem.contains_key(&old_ptr));
-    assert_retained(&ev);
-    // Shrink evicts the graph before dropping the old kept buffer.
-    rank.replan(&small).unwrap();
-    assert_retired_order(ctx, &take_events(ctx), old_ptr);
-    let mut got = vec![0u8; prefix.len()];
-    rank.held().download(s256, 0, &mut got).unwrap();
-    assert_eq!(got, prefix);
-    // Growth after a captured graph also evicts before dropping.
-    rank.submit(0..1).unwrap();
-    let mid_ptr = rank.address(s256).unwrap();
-    take_events(ctx);
-    rank.replan(&plan_of(3, 8192)).unwrap();
-    assert_retired_order(ctx, &take_events(ctx), mid_ptr);
+    let (s2k, mut got) = (Slot::floats(0, 2048), vec![0u8; 1024]);
+    for mapped in [true, false] {
+        ctx.state().mapped = mapped;
+        ctx.state().d2d_copies = 0;
+        let (mut rank, _, fails) = open_rank(ctx, plan_of(1, 4096), None);
+        rank.held_mut().upload_at(s1k, 0, &prefix).unwrap();
+        rank.submit(0..1).unwrap();
+        let old_ptr = rank.address(s1k).unwrap();
+        take_events(ctx);
+        fails.lock().unwrap().push_back(true);
+        let small = plan_of(2, 1024);
+        assert!(rank.replan(&small).is_err());
+        let ev = take_events(ctx);
+        assert!(ev.iter().any(|e| e == "pause_err") && ctx.state().mem.contains_key(&old_ptr));
+        assert_retained(&ev);
+        rank.replan(&small).unwrap();
+        assert_retired_order(ctx, &take_events(ctx), old_ptr);
+        rank.held().download(s256, 0, &mut got).unwrap();
+        assert_eq!(got, prefix);
+        rank.submit(0..1).unwrap();
+        let mid_ptr = rank.address(s256).unwrap();
+        take_events(ctx);
+        rank.replan(&plan_of(3, 8192)).unwrap();
+        assert_retired_order(ctx, &take_events(ctx), mid_ptr);
+        if !mapped {
+            rank.held().download(s2k, 0, &mut got).unwrap();
+            assert!(ctx.state().d2d_copies == 2 && got == prefix);
+        }
+    }
 }
 #[cfg(target_os = "macos")]
 #[test]

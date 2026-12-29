@@ -16,10 +16,11 @@ use tessera_graph::Role;
 use tessera_models::{decoder, dflash, mla, mtp, shared::Swiglu};
 use tessera_run::Error as RunError;
 use tessera_speculate::{
-    BatchDFlash, BatchDfly, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
-    DualSpeculate, MtpDrafter, MtpSpeculate, SpecLen, Speculate,
+    CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector, DualSpeculate, MtpDrafter,
+    MtpSpeculate, SpecLen, Speculate,
 };
 use tessera_speculate_core::adaptive::ModeTokens;
+use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 use tessera_trace::Norm;
 type Pair = (Engine, Drafter);
 fn open_local_dflash(dg: &Graph, ctx: usize, seed: u64, (r, s): (&Recipe, &Settings)) -> Drafter {
@@ -100,7 +101,7 @@ pub fn tp_solo_asym_tiered() {
 }
 /// Dual solo broadcasts ModeTokens so follower matches probe gating.
 pub fn tp_dual_mode_tokens() {
-    let (tg, dg, mg) = dual_graphs(1, 1);
+    let (tg, dg, mg) = dual_graphs(1, 1, 64);
     let (recipe, settings) = (Recipe::default(), host_settings());
     let prompt = [1u32, 2, 3];
     let want = greedy(&tg, 37, &settings, [req(&prompt, 6)]).remove(0);
@@ -177,16 +178,10 @@ fn ttt_recipe(every: usize) -> Recipe {
 }
 /// One-slot toy target and Markov DFlash drafter for TTT runs.
 pub(super) fn ttt_pair() -> (Graph, Graph) {
-    let mut t_cfg = decoder::Config::toy(1, 48);
-    (t_cfg.tied, t_cfg.stack.taps) = (false, vec![1, 2]);
-    let s = &t_cfg.stack;
-    let spec = crate::testing::target_spec(s.vocab, s.hidden, s.layers, false);
+    let (t_cfg, spec) = crate::testing::toy_tapped(1, 48);
     let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 48);
     d_cfg.sample_from_anchor = true;
-    d_cfg.markov = Some(dflash::MarkovConfig {
-        rank: 8,
-        confidence: Some(true),
-    });
+    d_cfg.markov = crate::testing::markov(8);
     (
         decoder::stepper::<Norm, Swiglu>(&t_cfg),
         dflash::stepper::<Norm>(&d_cfg),

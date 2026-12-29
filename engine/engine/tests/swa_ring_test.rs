@@ -56,7 +56,15 @@ fn gen_ids(e: &mut Engine, toks: &[u32], n: usize) -> Vec<u32> {
 
 #[test]
 fn ds41_ring_parity() {
+    use tessera_engine_hooks::lanes::{INITIAL_DYNAMIC_KV_ROWS as D0, dynamic_kv_bounds as kvb};
     assert!(knob_faults().is_empty(), "{:?}", knob_faults());
+    let (hs, mut krec) = (host_settings(), Recipe::default());
+    let mut mdev = Device::guess(&hs);
+    mdev.platform.backend = "metal".into();
+    krec.share_kept(524_288);
+    assert_eq!(kvb(&krec, 4, 131_072, &mdev, &hs).0, Some(D0));
+    krec.shape.set("kv:initial_rows", 262_144).unwrap();
+    assert_eq!(kvb(&krec, 4, 131_072, &mdev, &hs).0, Some(262_144));
     let fl = stepper::<Moe>(&Config::ds41_flash(32, 131_072));
     let k = rec_for(24_576, Some(64)).shape;
     let rs: Vec<_> = (0..fl.kept.len() as u32)
@@ -86,12 +94,8 @@ fn ds41_ring_parity() {
         let n = tk.len();
         let ins = [tk, po, sl].map(|v| Tensor::u32(vec![n], v));
         let out = run_kept(&stp, &ws, &mut st, 0, &ins).unwrap();
-        let w: Vec<u32> = out[0]
-            .indices()
-            .unwrap()
-            .iter()
-            .map(|&x| x as u32)
-            .collect();
+        let ids = out[0].indices().unwrap();
+        let w: Vec<u32> = ids.iter().map(|&x| x as u32).collect();
         refs.push((n, rs, w));
     }
     let rec = rec_for(2048, Some(64));

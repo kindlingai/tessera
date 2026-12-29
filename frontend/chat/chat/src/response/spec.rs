@@ -7,7 +7,7 @@ use super::closer::{CloserCursor, Closers, tail_hold};
 use super::json::{ObjScan, parse_json};
 pub(super) use super::opener::Opener;
 use super::pattern::TagDelims;
-use super::schema::{ArgType, parse_bool_literal};
+use super::schema::{ArgType, is_null_word, parse_bool_literal};
 use fancy_regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -125,6 +125,12 @@ impl TagType {
         if hint == Some(ArgType::String) || self == Self::String {
             return Some(Value::String(raw.to_string()));
         }
+        if hint == Some(ArgType::StringOrNull) {
+            return Some(match is_null_word(raw) {
+                true => Value::Null,
+                false => Value::String(raw.to_string()),
+            });
+        }
         if self.bool_ci(hint)
             && let Some(b) = parse_bool_literal(raw)
         {
@@ -147,6 +153,12 @@ impl TagType {
     pub(super) fn encode(self, raw: &str, hint: Option<ArgType>) -> String {
         if hint == Some(ArgType::String) || self == Self::String {
             return super::json::json_str(raw);
+        }
+        if hint == Some(ArgType::StringOrNull) {
+            return match is_null_word(raw) {
+                true => "null".into(),
+                false => super::json::json_str(raw),
+            };
         }
         if self.bool_ci(hint)
             && let Some(b) = parse_bool_literal(raw)
@@ -795,6 +807,11 @@ pub(super) fn find_tags_close(
         delims, json_tag, ..
     } = &spec.body
     else {
+        let json = matches!(&spec.body, Body::Json(a) if a.string_delims.is_empty());
+        if json && spec.close.needs_buffer() {
+            let hit = json_closer(closers, buf.get(from..)?, eof);
+            return hit.map(|(at, len)| (from + at, len));
+        }
         return closers.find_from_for(buf, from, eof);
     };
     let tail = &buf[from..];
@@ -849,4 +866,17 @@ pub(super) fn find_tags_close(
         }
     }
     None
+}
+
+/// First closer outside JSON strings, plain when EOF cuts one.
+fn json_closer(closers: &Closers, text: &str, eof: bool) -> Option<(usize, usize)> {
+    let mut scan = ObjScan::default();
+    let hit = scan.find_closer(closers, text, eof);
+    if hit.is_some() || !eof {
+        return hit;
+    }
+    scan.feed(text);
+    scan.in_str()
+        .then(|| closers.find_from_for(text, 0, true))
+        .flatten()
 }

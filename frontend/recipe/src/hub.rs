@@ -192,9 +192,12 @@ fn get_from(url: &str, token: Option<&str>, from: u64) -> Result<ureq::Response,
     get_range(url, token, range.as_deref())
 }
 
-/// Shared HTTP client reusing TLS roots and keep-alive pools.
-static AGENT: LazyLock<ureq::Agent> =
-    LazyLock::new(|| tessera_http::client::builder().timeout_read(STALL).build());
+/// Shared HTTP client. Same-host redirects keep the token.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let same = ureq::RedirectAuthHeaders::SameHost;
+    let agent = tessera_http::client::builder().redirect_auth_headers(same);
+    agent.timeout_read(STALL).build()
+});
 
 /// `url`, or a `range` of its bytes, timing out stalls.
 pub(crate) fn get_range(
@@ -371,9 +374,10 @@ pub(crate) fn drafter(name: &str) -> bool {
 
 /// Whether `names` is an exlr8 release.
 pub(crate) fn is_exlr8(names: &[String]) -> bool {
+    let shard = |n: &str| dense::is_layer_shard(n) || dense::is_vocab_shard(n);
     names
         .iter()
-        .any(|n| n == EXLR8 || n.starts_with(MANIFESTS) || dense::is_layer_shard(n))
+        .any(|n| n == EXLR8 || n.starts_with(MANIFESTS) || shard(n))
 }
 
 /// Files to fetch, leaving out the drafter unless `draft`.
@@ -821,7 +825,7 @@ pub(crate) fn exlr8_files<'a>(
     read: &Manifest,
 ) -> Vec<&'a str> {
     let picked = manifest.map(|m| format!("exlr8-manifest-{m}.safetensors"));
-    let keep_dense = dense::selected_files(names, read.dense_overrides());
+    let keep_dense = dense::selected_for_repo(names, read.dense_overrides(), manifest);
     let keep_ple = dense::selected_ple(names, read.ple_overrides());
     let mut out = Vec::new();
     for name in names {

@@ -1,5 +1,5 @@
 use super::Pattern;
-use crate::form::{Load, kv_read, plain, writable};
+use crate::form::{Load, is_plain, kv_read, plain, plain_bytes, writable};
 use crate::kept::Layout;
 use crate::kernels::Map;
 use crate::rule::{Attn, Draft, Read};
@@ -402,8 +402,12 @@ pub struct GroupIndex {
     pub state: Option<([u32; 2], T)>,
     /// Tree-verify `[kv_positions, parents]` when `cfg.tree` is set.
     pub tree: Option<[T; 2]>,
+    /// Sliced `[slots, positions]` for owned-row scoring.
+    pub pick_ids: Option<[T; 2]>,
     pub seqs: usize,
     pub rows: Extent,
+    /// Full key rows written to group cache.
+    pub pool_rows: Extent,
     pub context: usize,
     pub heads: usize,
     pub dim: usize,
@@ -427,54 +431,53 @@ impl Pattern for GroupIndex {
             return None;
         };
         if let (Some(rk), Some(gk)) = (cfg.raw_state, cfg.group_cache) {
-            // Tree verify adds `[kv_positions, parents]`.
-            let (args, tree_ids) = match (cfg.tree, &node.args[..]) {
-                (true, [args @ .., kv_pos, parents]) => (args, Some([*kv_pos, *parents])),
-                (false, args) => (args, None),
+            // Tree adds `[kv_pos, parents]`. Owned adds `[pick_sl, pick_pos]`.
+            let (args, tree_ids, pick_ids) = match (cfg.tree, &node.args[..]) {
+                (true, [a @ .., kv_pos, parents]) => (a, Some([*kv_pos, *parents]), None),
+                (false, [a @ .., p_sl, p_pos]) if a.len() == 8 => (a, None, Some([*p_sl, *p_pos])),
+                (false, a) => (a, None, None),
                 _ => return None,
             };
-            let &[q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots, positions] = args else {
+            let &[q, hw, kv, kg, ape, kn, slots, positions] = args else {
                 return None;
             };
-            let reads = [q_t, hw_t, kv_t, kg_t, ape_t, kn_t];
-            let q = tree.node(reads[0]);
-            let &[_, heads, dim] = &q.shape[..] else {
+            let (qn, kvn, fx) = (tree.node(q), tree.node(kv), tree.fixed_kept(gk)?);
+            let &[_, heads, dim] = &qn.shape[..] else {
                 return None;
             };
-            let fixed = tree.fixed_kept(gk)?;
-            let (seqs, context) = (fixed[0], fixed[1]);
             return Some(Self {
                 cfg: *cfg,
-                reads,
+                reads: [q, hw, kv, kg, ape, kn],
                 positions,
                 state: Some(([rk, gk], slots)),
                 tree: tree_ids,
-                seqs,
-                rows: q.extents[0],
-                context,
+                pick_ids,
+                seqs: fx[0],
+                rows: qn.extents[0],
+                pool_rows: kvn.extents[0],
+                context: fx[1],
                 heads,
                 dim,
             });
         }
-        let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, positions] = node.args[..] else {
+        let [q, hw, kv, kg, ape, kn, positions] = node.args[..] else {
             return None;
         };
-        let q = tree.node(q_t);
-        if q.extents[0].runtime() {
-            return None;
-        }
-        let &[seqs, ctx, heads, dim] = &q.shape[..] else {
+        let qn = tree.node(q);
+        let &[seqs, context, heads, dim] = &qn.shape[..] else {
             return None;
         };
-        Some(Self {
+        (!qn.extents[0].runtime()).then_some(Self {
             cfg: *cfg,
-            reads: [q_t, hw_t, kv_t, kg_t, ape_t, kn_t],
+            reads: [q, hw, kv, kg, ape, kn],
             positions,
             state: None,
             tree: None,
+            pick_ids: None,
             seqs,
-            rows: q.extents[1],
-            context: ctx,
+            rows: qn.extents[1],
+            pool_rows: qn.extents[1],
+            context,
             heads,
             dim,
         })
@@ -579,25 +582,21 @@ pub struct TiledIndexer {
 }
 
 impl TiledIndexer {
-    pub fn io_match(bf16: bool, form: &dyn Load) -> bool {
-        form.name() == if bf16 { "bf16" } else { "f32" }
-    }
-
     pub fn work(&self) -> usize {
         self.rows * self.out_keys * self.heads * self.dim
     }
 
     pub fn accepts(&self, input: usize, form: &dyn Load, rest: fn(&dyn Load) -> bool) -> bool {
         match input {
-            0 => Self::io_match(self.q_bf16, form),
+            0 => is_plain(self.q_bf16, form),
             1 => form.name() == self.k_form.name(),
-            2 => Self::io_match(self.w_bf16, form),
+            2 => is_plain(self.w_bf16, form),
             _ => rest(form),
         }
     }
 
     pub fn emits(&self, form: &dyn Load) -> bool {
-        Self::io_match(self.y_bf16, form)
+        is_plain(self.y_bf16, form)
     }
 
     pub fn grid(&self, qt: bool, group: usize) -> Shape {
@@ -611,8 +610,7 @@ impl TiledIndexer {
     pub fn load(&self, qt: bool, group: usize, trips: f64, flight: f64) -> Option<WorkLoad> {
         let across = self.out_keys.div_ceil(self.tile_keys);
         let down = if qt { self.rows.div_ceil(8) } else { self.rows };
-        let q_elem = if self.q_bf16 { 2 } else { 4 };
-        let y_elem = if self.y_bf16 { 2 } else { 4 };
+        let (q_elem, y_elem) = (plain_bytes(self.q_bf16), plain_bytes(self.y_bf16));
         let q_bytes = (q_elem * self.rows * self.heads * self.dim) as f64;
         let k_bytes = self.k_form.bytes(down * self.out_keys * self.dim) as f64;
         let out_bytes = (y_elem * self.rows * self.out_keys) as f64;

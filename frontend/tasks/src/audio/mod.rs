@@ -12,6 +12,7 @@ use crate::Error;
 use crate::api::{channel, collect};
 use std::f64::consts::PI;
 use std::io::Cursor;
+use std::panic::catch_unwind;
 use std::time::Instant;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -65,11 +66,17 @@ struct AudioClip {
     sample_rate: u32,
 }
 
+/// Turns symphonia panics on malformed files into errors.
 fn decode_audio(
     bytes: &[u8],
     ext: Option<&str>,
     max_secs: Option<f64>,
 ) -> Result<AudioClip, Error> {
+    let tried = catch_unwind(|| decode_clip(bytes, ext, max_secs));
+    tried.map_err(|_| "audio file is malformed")?
+}
+
+fn decode_clip(bytes: &[u8], ext: Option<&str>, max_secs: Option<f64>) -> Result<AudioClip, Error> {
     let cursor = Cursor::new(bytes.to_vec());
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut hint = Hint::new();
@@ -85,8 +92,13 @@ fn decode_audio(
         )
         .map_err(|e| format!("audio probe failed: {e}"))?;
     let mut format = probed.format;
-    let track = format
-        .default_track()
+    // MP4 and MOV list video tracks too, often first.
+    let sound = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.sample_rate.is_some());
+    let track = sound
+        .or(format.default_track())
         .ok_or("audio is missing a default track")?;
     let track_id = track.id;
     let sample_rate = track
@@ -106,8 +118,8 @@ fn decode_audio(
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("audio codec unsupported: {e}"))?;
 
-    // Files with no stated length stop at the limit.
-    let cap = max_secs.map(|limit| (limit, ((limit + 1e-6) * f64::from(sample_rate)) as usize));
+    // An HE-AAC sample entry can state twice the decoded rate.
+    let mut rate = sample_rate;
     let mut samples = Vec::new();
     let mut buf: Option<SampleBuffer<f32>> = None;
     loop {
@@ -129,6 +141,9 @@ fn decode_audio(
             Err(e) => return Err(format!("audio decode error: {e}").into()),
         };
         let spec = *decoded.spec();
+        if spec.rate > 0 {
+            rate = spec.rate;
+        }
         let channels = spec.channels.count().max(1);
         let frames = decoded.frames();
         let sb =
@@ -150,8 +165,9 @@ fn decode_audio(
                 samples.push(sum * inv);
             }
         }
-        if let Some((limit, most)) = cap
-            && samples.len() > most
+        // Files with no stated length stop at the limit.
+        if let Some(limit) = max_secs
+            && samples.len() as f64 > (limit + 1e-6) * f64::from(rate)
         {
             return Err(format!("audio duration exceeds maximum of {limit:.0}s").into());
         }
@@ -161,7 +177,7 @@ fn decode_audio(
     }
     Ok(AudioClip {
         samples,
-        sample_rate,
+        sample_rate: rate,
     })
 }
 
