@@ -10,8 +10,8 @@ use tessera_speculate_core::dflash_beam::{
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
 };
 use tessera_speculate_core::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
-use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
 pub use tessera_speculate_core::spec_len::is_live_spec;
+use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_lower::knob_table! {
