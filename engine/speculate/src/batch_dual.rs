@@ -19,7 +19,6 @@ pub(crate) use tessera_speculate_draft::{
     ChunkTaps, initial_dflash_base, run_dflash_chunks, run_dflash_chunks_wide,
 };
 
-mod dflash;
 mod live;
 mod live_mtp;
 pub mod round;
@@ -28,9 +27,8 @@ pub use shared::*;
 mod dual_batch;
 use tessera_speculate_core::interleave;
 
-pub use dflash::BatchDFlash;
 pub(crate) use dual_batch::BatchDfSeq;
-pub use live::LiveDraft;
+pub use live::{LiveDraft, align_df, ingest_df_slice, slide_df, sync_lanes};
 
 /// Context rows retained per slot for DFlash tail promotion.
 pub(crate) const DFLASH_TAIL_WIN: usize = 128;
@@ -967,7 +965,7 @@ pub(crate) fn pack_prefill_ordered<P>(
 }
 
 /// Runs target prefill with taps, sampling finals when present.
-pub(crate) fn run_prefill_taps<P>(
+pub fn run_prefill_taps<P>(
     target: &mut dyn Hooks,
     rows: &[Row],
     packed: &[PackedSlice<P>],

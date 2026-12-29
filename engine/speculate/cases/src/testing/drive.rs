@@ -7,10 +7,8 @@ use std::sync::mpsc::{Receiver, channel};
 use tessera_engine::testing::{collect_ids, req};
 use tessera_engine::{Engine, Event, Request};
 use tessera_engine_hooks::{Error, Sink};
-use tessera_speculate::{
-    BatchDFlash, BatchDfly, BatchMtp, CostModel, DflySpeculate, DualSelector, DualSpeculate,
-    MtpSpeculate, SpecLen, SpecStats, Speculate,
-};
+use tessera_speculate::{BatchMtp, CostModel, DflySpeculate, DualSelector, DualSpeculate, MtpSpeculate, SpecLen, SpecStats, Speculate};
+use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 
 /// One answer's events, with stats from a single speculator.
 pub type Got = (Vec<Event>, Option<SpecStats>);

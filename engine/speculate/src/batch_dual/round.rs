@@ -6,7 +6,7 @@ use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
 };
-use crate::spec_len::{SpecLen, SpecStats};
+use crate::spec_len::{SpecLen, SpecStats, StepTiming};
 use std::collections::VecDeque;
 use std::time::Instant;
 use tessera_engine_hooks::sample::{
@@ -164,6 +164,10 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         target: &'a mut dyn Hooks,
         drafter: Self::Drafter,
     ) -> Res<(BatchCore<'a>, DualCfg, Self)>;
+    /// Reads drafter knobs after the core knobs.
+    fn take_knobs(r: &mut Round<'a, Self>, knob: &dyn Fn(&str, &str) -> Option<usize>);
+    /// Reads drafter knobs again after a live knob swap.
+    fn swap_knobs(r: &mut Round<'a, Self>);
     /// Starts prefill. `None` ends the answer at once.
     fn admit_one(
         r: &mut Round<'a, Self>,
@@ -320,6 +324,32 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Pairs a multi-slot tapped target with `drafter`.
     pub fn new(target: &'a mut dyn Hooks, drafter: D::Drafter) -> Result<Self, Error> {
         D::open(target, drafter).map(Self::of)
+    }
+
+    /// Takes runtime knobs. `--max-batch-rows` goes after.
+    pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
+        self.core.tune(&knob);
+        D::take_knobs(&mut self, &knob);
+        self
+    }
+
+    /// Swaps live knobs in place without dropping batch state.
+    pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
+        self.core.apply_knobs(knobs, chunk);
+        D::swap_knobs(self);
+    }
+
+    /// Sets the spec length from the boot policy and live knobs.
+    pub fn retune_spec_len(&mut self, timing: &StepTiming) {
+        let mut next = self
+            .cfg
+            .boot_spec
+            .tuned(&|k, n| self.core.target.knob(k, n));
+        next.sync_timing(timing);
+        if next != self.cfg.spec_len {
+            self.cfg.apply_spec_len(next);
+            self.cfg.spec_sync = true;
+        }
     }
 
     /// Retires a cancelled prompt up to its fed position.

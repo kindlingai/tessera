@@ -7,7 +7,8 @@ use tessera_engine_hooks::Error;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Drafter, Speculate};
+use tessera_speculate::{Drafter, Speculate};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_speculate_cases::testing::d2d::fast_skip_policy;
 use tessera_speculate_cases::testing::tp_kv_grow::CollectiveKvHooks;
 use tessera_speculate_cases::testing::{
