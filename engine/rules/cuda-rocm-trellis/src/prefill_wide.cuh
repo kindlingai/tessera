@@ -6,75 +6,7 @@ namespace dtr_k6 {
 
 using namespace tessera;
 
-static __device__ __forceinline__ u32 smem_addr(const void* p) {
-    return static_cast<u32>(__cvta_generic_to_shared(p));
-}
-
-template <u32 OFF = 0u>
-static __device__ __forceinline__ u32 lds_u32(u32 a) {
-    u32 v;
-    if constexpr (OFF == 0u) asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
-    else asm volatile("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF));
-    return v;
-}
-
-template <u32 OFF = 0u>
-static __device__ __forceinline__ uint2 lds_v2(u32 a) {
-    uint2 v;
-    if constexpr (OFF == 0u) {
-        asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(a));
-    } else {
-        asm volatile("ld.shared.v2.u32 {%0, %1}, [%2 + %3];"
-                     : "=r"(v.x), "=r"(v.y) : "r"(a), "n"(OFF));
-    }
-    return v;
-}
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-static __device__ __forceinline__ void mbar_init(u64* bar, u32 n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n"
-                 :: "r"(smem_addr(bar)), "r"(n) : "memory");
-}
-
-static __device__ __forceinline__ void tma_init2(u64* mbar) {
-    mbar_init(&mbar[0], 1u);
-    mbar_init(&mbar[1], 1u);
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-}
-
-static __device__ __forceinline__ void tma_inval2(u64* mbar) {
-    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(smem_addr(&mbar[0])) : "memory");
-    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(smem_addr(&mbar[1])) : "memory");
-}
-
-static __device__ __forceinline__ void mbar_wait(u64* bar, u32 phase) {
-    asm volatile(
-        "{.reg .pred p; W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x989680; @!p bra W;}\n"
-        :: "r"(smem_addr(bar)), "r"(phase) : "memory");
-}
-
-static __device__ __forceinline__ u64 tma_pol(bool keep_l2) {
-    u64 pol;
-    if (keep_l2) {
-        asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
-    } else {
-        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    }
-    return pol;
-}
-
-static __device__ __forceinline__ void tma_issue(
-    void* smem, const void* gmem, u32 bytes, u64* bar, u64 pol) {
-    u32 ba = smem_addr(bar);
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n"
-                 :: "r"(ba), "r"(bytes) : "memory");
-    asm volatile(
-        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
-        "[%0], [%1], %2, [%3], %4;\n"
-        :: "r"(smem_addr(smem)), "l"(gmem), "r"(bytes), "r"(ba), "l"(pol)
-        : "memory");
-}
-#endif
+using matmul::smem_addr;
 
 // Aligned uint2 plus residual u32 SMEM addresses for K2=12.
 struct tile_map {
@@ -93,8 +25,8 @@ static __device__ __forceinline__ tile_map map_tile(const u32* wtiles, u32 j, u3
 template <u32 OFF>
 static __device__ __forceinline__ void load_tile(
     const tile_map& m, u32& a, u32& b, u32& c) {
-    uint2 v = lds_v2<OFF>(m.wp2);
-    u32 s = (m.r != 3u) ? lds_u32<OFF>(m.wp1) : 0u;
+    uint2 v = matmul::lds_v2_u32<OFF>(m.wp2);
+    u32 s = (m.r != 3u) ? matmul::lds_u32<OFF>(m.wp1) : 0u;
     a = (m.r == 0u) ? s : ((m.r == 1u) ? v.y : v.x);
     b = (m.r == 0u) ? v.x : ((m.r == 1u) ? s : v.y);
     c = (m.r == 0u) ? v.y : s;
@@ -121,7 +53,7 @@ static __device__ __forceinline__ void dec_quad(u32 hi, u32 lo, u32 fa[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 template <u32 OFF>
 static __device__ __forceinline__ void mma_tile(u32 ba, const u32 fa[4], float acc[4]) {
-    uint2 b2 = lds_v2<OFF>(ba);
+    uint2 b2 = matmul::lds_v2_u32<OFF>(ba);
     u32 fb[2] = {b2.x, b2.y};
     trellis::mma_m16n8k16(acc, fa, fb);
 }
@@ -214,7 +146,7 @@ static __device__ __forceinline__ void pre_step(
     u32 a = 0u, b = 0u, c = 0u, hi = 0u, lo = 0u, fn[4] = {};
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
-        uint2 b2 = lds_v2<BO>(ba + ti * XTS_B);
+        uint2 b2 = matmul::lds_v2_u32<BO>(ba + ti * XTS_B);
         u32 fb[2] = {b2.x, b2.y};
         trellis::mma_m16n8k16(acc[ti], fa, fb);
         if constexpr (NEXT) {
@@ -261,7 +193,7 @@ static __device__ __forceinline__ void pre_tail(
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             if (ti < active_ti) {
-                uint2 b2 = lds_v2<0u>(ba + ti * XTS_B);
+                uint2 b2 = matmul::lds_v2_u32<0u>(ba + ti * XTS_B);
                 u32 fb[2] = {b2.x, b2.y};
                 trellis::mma_m16n8k16(acc[ti], fa, fb);
             }
@@ -440,10 +372,10 @@ static __device__ __forceinline__ bool dtr_tma_kloop(
     static_assert(W_BYTES <= WW * 4u && (W_BYTES & 15u) == 0u, "TMA weight bytes mismatch");
     u32 total = HALF ? (blk_per * 2u) : blk_per;
     if (total == 0u) return true;
-    u64 w_pol = dtr_k6::tma_pol(keep_l2);
+    u64 w_pol = matmul::tma_pol(keep_l2);
     if (tid == 0u) {
-        dtr_k6::tma_init2(mbar);
-        dtr_k6::tma_issue(wtiles[0], gb, W_BYTES, &mbar[0], w_pol);
+        matmul::tma_init2(mbar);
+        matmul::tma_issue(wtiles[0], gb, W_BYTES, &mbar[0], w_pol);
     }
     load_x(btab[0], 0u, 0u);
     matmul::cp_commit();
@@ -452,14 +384,14 @@ static __device__ __forceinline__ bool dtr_tma_kloop(
     for (u32 step = 0u; step < total; step++) {
         u32 st = step & 1u, nxt = step + 1u;
         matmul::cp_wait0();
-        dtr_k6::mbar_wait(&mbar[st], (st == 0u) ? ph0 : ph1);
+        matmul::mbar_wait(&mbar[st], (st == 0u) ? ph0 : ph1);
         if (st == 0u) ph0 ^= 1u; else ph1 ^= 1u;
         prim::block_sync();
         if (nxt < total) {
             u32 nh = HALF ? (nxt & 1u) : 0u;
             if (!HALF || nh == 0u) gb += sG;
             if (tid == 0u) {
-                dtr_k6::tma_issue(wtiles[st ^ 1u], gb + (HALF ? nh * W_BYTES : 0u), W_BYTES,
+                matmul::tma_issue(wtiles[st ^ 1u], gb + (HALF ? nh * W_BYTES : 0u), W_BYTES,
                                   &mbar[st ^ 1u], w_pol);
             }
             load_x(btab[st ^ 1u], HALF ? (nxt >> 1u) : nxt, nh);
@@ -468,7 +400,7 @@ static __device__ __forceinline__ bool dtr_tma_kloop(
         run_mma(wtiles[st], btab[st]);
     }
     prim::block_sync();
-    if (tid == 0u) dtr_k6::tma_inval2(mbar);
+    if (tid == 0u) matmul::tma_inval2(mbar);
     return true;
 }
 #endif

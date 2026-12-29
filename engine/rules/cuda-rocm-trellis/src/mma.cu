@@ -32,25 +32,49 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #ifndef DTR_EPI
 #define DTR_EPI 0
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-#define DTR_T1_DEF 2
+#ifdef __CUDA_ARCH__
+#define DTR_ARCH __CUDA_ARCH__
 #else
-#define DTR_T1_DEF 4
+#define DTR_ARCH 0
 #endif
-#ifndef DTR_T1_BLK
-#if defined(MMA_ONLY_DTR_PMCGX) && DTR_EPI == 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define DTR_T1_BLK 5
-#elif defined(MMA_M1F_DB) && MMA_M1F_DB && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || (defined(MMA_ONLY_M1F) && MMA_ONLY_M1F >= 10))
-#define DTR_T1_BLK 3
-#else
-#define DTR_T1_BLK DTR_T1_DEF
-#endif
-#endif
+#define DTR_T1_DEF ((DTR_ARCH > 0 && DTR_ARCH < 750) ? 2 : 4)
 #if defined(MMA_K2_BOOK) && defined(MMA_K2_BITS) && defined(MMA_K2_TURNED) && defined(MMA_K2_SPLIT) \
     && (MMA_K2_BITS >= 3 && MMA_K2_BITS <= 9)
 #define MMA_K2_SPEC 1
 #else
 #define MMA_K2_SPEC 0
+#endif
+static constexpr __host__ __device__ int dtr_blk_default(int nt) {
+    bool sm120 = DTR_ARCH >= 1200;
+    bool m1f_db = false, m1f_wide = false, pmcgx = false, t2_fast = false;
+#if defined(MMA_M1F_DB) && MMA_M1F_DB
+    m1f_db = true;
+#endif
+#if defined(MMA_ONLY_M1F)
+    m1f_wide = (MMA_ONLY_M1F >= 10);
+    t2_fast = true;
+#endif
+#if defined(MMA_ONLY_DTR_PMCGX)
+    pmcgx = (DTR_EPI == 0);
+    t2_fast = true;
+#endif
+#if defined(MMA_ONLY_DTR_K4) || (defined(MMA_ONLY_K2_GEN) && MMA_K2_SPEC)
+    t2_fast = true;
+#endif
+    if (nt == 1) {
+        if (pmcgx && sm120) return 5;
+        if (m1f_db && DTR_ARCH > 0 && (DTR_ARCH == 700 || m1f_wide)) return 3;
+        return DTR_T1_DEF;
+    }
+    return sm120 ? ((m1f_db && m1f_wide) ? 3 : (t2_fast ? 4 : 2)) : 2;
+}
+constexpr int DTR_T1_BLK_DEF = dtr_blk_default(1);
+constexpr int DTR_T2_BLK_DEF = dtr_blk_default(2);
+#ifndef DTR_T1_BLK
+#define DTR_T1_BLK DTR_T1_BLK_DEF
+#endif
+#ifndef DTR_T2_BLK
+#define DTR_T2_BLK DTR_T2_BLK_DEF
 #endif
 #ifndef DTR_K4P5_TMA
 #define DTR_K4P5_TMA 0
@@ -61,20 +85,7 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #ifndef DTR_DEC_EVICT
 #define DTR_DEC_EVICT 1
 #endif
-#if (DTR_K4P5_TMA || DTR_DEC_TMA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#define DTR_USE_TMA 1
-#else
-#define DTR_USE_TMA 0
-#endif
-#ifndef DTR_T2_BLK
-#if defined(MMA_M1F_DB) && MMA_M1F_DB && defined(MMA_ONLY_M1F) && MMA_ONLY_M1F >= 10 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define DTR_T2_BLK 3
-#elif (defined(MMA_ONLY_M1F) || defined(MMA_ONLY_DTR_PMCGX) || defined(MMA_ONLY_DTR_K4) || (defined(MMA_ONLY_K2_GEN) && MMA_K2_SPEC)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define DTR_T2_BLK 4
-#else
-#define DTR_T2_BLK 2
-#endif
-#endif
+#define DTR_USE_TMA ((DTR_K4P5_TMA || DTR_DEC_TMA) && DTR_ARCH >= 1000)
 #ifndef DTR_T4_BLK
 #define DTR_T4_BLK 2
 #endif
@@ -285,12 +296,12 @@ static __device__ __forceinline__ void mma_tile(
                 static_assert((sizeof(sm.k.btab) & 127u) == 0u, "TMA wtiles[0] must be 128B-aligned");
                 static_assert((sizeof(sm.k.wtiles[0]) & 127u) == 0u, "TMA wtiles[1] must be 128B-aligned");
                 static_assert(BLK_BYTES == sizeof(sm.k.wtiles[0]), "TMA burst size mismatch");
-                u64 pol = dtr_k6::tma_pol(DTR_DEC_EVICT == 0);
+                u64 pol = matmul::tma_pol(DTR_DEC_EVICT == 0);
                 if (tid == 0u) {
-                    dtr_k6::tma_init2(sm.k.mbar);
-                    dtr_k6::tma_issue(sm.k.wtiles[0], gb, BLK_BYTES, &sm.k.mbar[0], pol);
+                    matmul::tma_init2(sm.k.mbar);
+                    matmul::tma_issue(sm.k.wtiles[0], gb, BLK_BYTES, &sm.k.mbar[0], pol);
                     if (blk_per > 1u) {
-                        dtr_k6::tma_issue(sm.k.wtiles[1], gb + sG, BLK_BYTES, &sm.k.mbar[1], pol);
+                        matmul::tma_issue(sm.k.wtiles[1], gb + sG, BLK_BYTES, &sm.k.mbar[1], pol);
                     }
                 }
                 u32 buf = 0u, ph0 = 0u, ph1 = 0u;
@@ -303,7 +314,7 @@ static __device__ __forceinline__ void mma_tile(
                     u32 xts = nb * 512u;
                     for (u32 g = 0u; g < nb; g++) {
                         u32 ki = c0 + g;
-                        dtr_k6::mbar_wait(&sm.k.mbar[buf], (buf == 0u) ? ph0 : ph1);
+                        matmul::mbar_wait(&sm.k.mbar[buf], (buf == 0u) ? ph0 : ph1);
                         if (buf == 0u) ph0 ^= 1u; else ph1 ^= 1u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         if constexpr (K2 == 12u && BOOK == trellis::BOOK_MUL1_F16 && (NT == 1u || NT == 2u || NT == 4u)) {
@@ -314,7 +325,7 @@ static __device__ __forceinline__ void mma_tile(
                         if (ki + 2u < blk_per) {
                             prim::block_sync();
                             if (tid == 0u) {
-                                dtr_k6::tma_issue(sm.k.wtiles[buf], gb + u64(ki + 2u) * sG, BLK_BYTES,
+                                matmul::tma_issue(sm.k.wtiles[buf], gb + u64(ki + 2u) * sG, BLK_BYTES,
                                                   &sm.k.mbar[buf], pol);
                             }
                         }
@@ -322,7 +333,7 @@ static __device__ __forceinline__ void mma_tile(
                     }
                 }
                 prim::block_sync();
-                if (tid == 0u) dtr_k6::tma_inval2(sm.k.mbar);
+                if (tid == 0u) matmul::tma_inval2(sm.k.mbar);
                 return;
             }
         }
