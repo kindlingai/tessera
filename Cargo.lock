@@ -4157,7 +4157,6 @@ dependencies = [
 name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
- "serde",
  "sha2",
  "tessera-graph",
  "tessera-registry",
