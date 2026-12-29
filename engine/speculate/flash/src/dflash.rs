@@ -92,11 +92,36 @@ pub(crate) trait DFlashRound {
     fn ingests(&self, s: &Prefill<DFlashPre>, end: usize) -> bool;
     fn free_slot(&mut self, slot: u32, history: Vec<u32>, peak: usize);
     fn trim_suffix_drafts(&mut self) -> bool;
-    fn try_bypass(&mut self, idx: usize, slim: (usize, bool), raw_taps: &TapsBuf, cached_host: &mut Option<Vec<f32>>, rows: (usize, usize)) -> Result<bool, Error>;
+    fn try_bypass(
+        &mut self,
+        idx: usize,
+        slim: (usize, bool),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        rows: (usize, usize),
+    ) -> Result<bool, Error>;
     fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error>;
-    fn activate_prefill(&mut self, act: ActiveSeq, seq_d_base: usize, taps_at: (usize, usize, usize), raw_taps: &TapsBuf, cached_host: &mut Option<Vec<f32>>) -> Result<Option<DFlashJob>, Error>;
-    fn run_draft_jobs(&mut self, jobs: Vec<DFlashJob>, raw_taps: &TapsBuf, cached_host: Option<Vec<f32>>, finished: Option<&[bool]>) -> Result<f64, Error>;
-    fn assign_drafts(&mut self, jobs: &[DFlashJob], raw: Vec<(Vec<u32>, Option<Vec<f32>>)>, finished: Option<&[bool]>);
+    fn activate_prefill(
+        &mut self,
+        act: ActiveSeq,
+        seq_d_base: usize,
+        taps_at: (usize, usize, usize),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+    ) -> Result<Option<DFlashJob>, Error>;
+    fn run_draft_jobs(
+        &mut self,
+        jobs: Vec<DFlashJob>,
+        raw_taps: &TapsBuf,
+        cached_host: Option<Vec<f32>>,
+        finished: Option<&[bool]>,
+    ) -> Result<f64, Error>;
+    fn assign_drafts(
+        &mut self,
+        jobs: &[DFlashJob],
+        raw: Vec<(Vec<u32>, Option<Vec<f32>>)>,
+        finished: Option<&[bool]>,
+    );
 }
 
 impl<'a> DFlashRound for Round<'a, DFlash<'a>> {

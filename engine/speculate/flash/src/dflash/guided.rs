@@ -1,6 +1,6 @@
 //! Guided prefill, fast-forwarding verify, and DFlash tap sync.
 
-use super::{DFlash, DFlashJob, DFlashPre, DFlashRound, DFlashSeq, TreeRound};
+use super::{DFlash, DFlashJob, DFlashPre, DFlashRound, DFlashSeq};
 use crate::guided_wire::{
     PrefillOut, run_guided_head, settle_guided_anchor, sync_head, sync_prefill,
 };
@@ -9,11 +9,11 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Allowed, Error, Hooks, Row, TapsBuf, TapsIn, TokenLogprob};
 use tessera_lower::Wants;
-use tessera_speculate_core::adaptive::predict_batch_drafts;
 use tessera_speculate::round::{
     ActiveSeq, KeepRule, Prefill, Round, RoundEnd, fixed_batch_stats, long_queue_rows,
     observe_verified, settle_batch, sync_batch_plan,
 };
+use tessera_speculate_core::adaptive::predict_batch_drafts;
 use tessera_speculate_core::adaptive::taps_slice;
 use tessera_speculate_core::follow::{
     agree_slot_drafts, agree_sums_u32s, agree_taps, fnv_u32, span, sync_adopt,
@@ -98,16 +98,43 @@ impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
 
 /// Guided and chained DFlash steps on the shared round.
 pub(crate) trait GuidedRound {
-    fn fixed_slot_stats(&self, jobs: &[DFlashJob], finished: Option<&[bool]>) -> (usize, usize, f64);
+    fn fixed_slot_stats(
+        &self,
+        jobs: &[DFlashJob],
+        finished: Option<&[bool]>,
+    ) -> (usize, usize, f64);
     fn choose_wide(&self, jobs: &[DFlashJob], finished: Option<&[bool]>) -> bool;
     fn prefill_sampled_finals(&mut self) -> Result<usize, Error>;
     fn prefill_sampler(&self, seq: &mut Prefill<DFlashPre>) -> Sampler;
-    fn settle_guided_prefill(&mut self, seq: Prefill<DFlashPre>, sampler: Sampler, anchor_lp: (u32, Option<TokenLogprob>)) -> (ActiveSeq, usize, bool, PrefillOut);
+    fn settle_guided_prefill(
+        &mut self,
+        seq: Prefill<DFlashPre>,
+        sampler: Sampler,
+        anchor_lp: (u32, Option<TokenLogprob>),
+    ) -> (ActiveSeq, usize, bool, PrefillOut);
     fn sync_d_base(&mut self, idx: usize, old_start: usize) -> (usize, bool);
-    fn queue_draft_job(&mut self, idx: usize, at: (usize, usize, usize), spec: (usize, usize), raw_taps: &TapsBuf, cached_host: &mut Option<Vec<f32>>) -> Result<Option<DFlashJob>, Error>;
-    fn stage_skipped_taps(&mut self, idx: usize, old_start: usize, raw_taps: &TapsBuf, cached_host: &mut Option<Vec<f32>>, rows: (usize, usize)) -> Result<(), Error>;
+    fn queue_draft_job(
+        &mut self,
+        idx: usize,
+        at: (usize, usize, usize),
+        spec: (usize, usize),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+    ) -> Result<Option<DFlashJob>, Error>;
+    fn stage_skipped_taps(
+        &mut self,
+        idx: usize,
+        old_start: usize,
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        rows: (usize, usize),
+    ) -> Result<(), Error>;
     fn drain_long_queue(&mut self, q_cap: usize) -> Result<bool, Error>;
-    fn chain_draft_blocks(&mut self, jobs: &[DFlashJob], raw: &mut [(Vec<u32>, Option<Vec<f32>>)]) -> Result<(), Error>;
+    fn chain_draft_blocks(
+        &mut self,
+        jobs: &[DFlashJob],
+        raw: &mut [(Vec<u32>, Option<Vec<f32>>)],
+    ) -> Result<(), Error>;
     fn verify_and_draft_guided(&mut self) -> Result<(), Error>;
 }
 

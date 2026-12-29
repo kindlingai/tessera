@@ -15,8 +15,8 @@ use tessera_engine_hooks::{Error as HookError, Hooks, TapsIn};
 use tessera_graph::{DimExpr, Node, NodeId, Op, Role, Shape, TensorType, View};
 use tessera_run::Error as RunError;
 use tessera_speculate::{DflyDrafter, Drafter, Speculate};
-use tessera_speculate_flash::BatchDFlash;
 use tessera_speculate_core::dfly::DflySeq;
+use tessera_speculate_flash::BatchDFlash;
 struct CapTransport<T> {
     inner: T,
     cap: usize,

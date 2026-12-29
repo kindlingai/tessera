@@ -11,6 +11,7 @@ use tessera_speculate_draft::DraftBatch;
 
 use crate::spec_len::StepTiming;
 use crate::suffix::SuffixState;
+use std::time::Instant;
 use tessera_engine_hooks::notify_kept;
 use tessera_speculate::round::{
     ActiveSeq, At, DualCfg, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd,
@@ -24,7 +25,6 @@ use tessera_speculate::{
 };
 use tessera_speculate_core::adaptive::{alloc_batch_drafts, taps_slice};
 use tessera_speculate_core::pool::Admitted;
-use std::time::Instant;
 
 tessera_engine_settings::declare_registry!(DFLY_METRICS = "dfly");
 tessera_engine_settings::declare_metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "tessera:dfly_rounds_total", "DFly2 verify rounds.");

@@ -66,7 +66,7 @@ impl BatchCore<'_> {
     }
 
     /// Captures the last tap row and peak for a slot.
-    pub(crate) fn note_live_verify(
+    pub fn note_live_verify(
         &mut self,
         slot: u32,
         peak: usize,

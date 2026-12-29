@@ -14,9 +14,22 @@ use tessera_speculate_tree::{
 /// Tree DFlash steps on the shared round.
 pub(crate) trait TreeRound {
     fn clear_pending_trees(&mut self);
-    fn try_draft_tree(&mut self, jobs: &[DFlashJob], raw_taps: &TapsBuf, cached_host: &mut Option<Vec<f32>>, finished: Option<&[bool]>) -> Result<Option<f64>, Error>;
+    fn try_draft_tree(
+        &mut self,
+        jobs: &[DFlashJob],
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        finished: Option<&[bool]>,
+    ) -> Result<Option<f64>, Error>;
     fn can_tree_draft(&self, jobs: &[DFlashJob], live: usize) -> Option<TreeConfig>;
-    fn draft_tree_solo(&mut self, job: &DFlashJob, tcfg: TreeConfig, raw_taps: &TapsBuf, cached_host: Option<Vec<f32>>, finished: Option<&[bool]>) -> Result<f64, Error>;
+    fn draft_tree_solo(
+        &mut self,
+        job: &DFlashJob,
+        tcfg: TreeConfig,
+        raw_taps: &TapsBuf,
+        cached_host: Option<Vec<f32>>,
+        finished: Option<&[bool]>,
+    ) -> Result<f64, Error>;
     fn verify_tree_solo(&mut self) -> Result<(), Error>;
 }
 

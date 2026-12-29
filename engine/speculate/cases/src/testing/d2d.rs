@@ -6,8 +6,8 @@ use tessera_engine::comm::Sockets;
 use tessera_engine::testing::{collect_ids, gen_ids, open_target, req};
 use tessera_engine_hooks::{Hooks, Row, TapsIn};
 use tessera_speculate::{CostModel, SpecLen, Speculate};
-use tessera_speculate_flash::BatchDFlash;
 use tessera_speculate_core::spec_len::StagedTaps;
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 
 /// Builds an adaptive policy tuned to trigger `k=0` skips.

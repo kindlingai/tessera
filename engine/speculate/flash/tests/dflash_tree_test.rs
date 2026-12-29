@@ -12,8 +12,8 @@ use tessera_engine_hooks::{Error, Head, Hooks, Kept, Pick, Row, TapsBuf, VerifyO
 use tessera_graph::Graph;
 use tessera_models::{dflash, mla};
 use tessera_speculate::Drafter;
-use tessera_speculate_flash::BatchDFlash;
 use tessera_speculate_cases::testing::{open_drafter, sink, target_spec};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

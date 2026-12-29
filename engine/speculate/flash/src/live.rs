@@ -3,9 +3,7 @@
 use crate::dflash::{DFlash, DFlashRound, DFlashSlot};
 use crate::dfly::{Dfly, DflySlot};
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{
-    Error, LiveDf, Request, Row, TapsBuf, TapsIn, VisualPrompt,
-};
+use tessera_engine_hooks::{Error, LiveDf, Request, Row, TapsBuf, TapsIn, VisualPrompt};
 use tessera_lower::Wants;
 use tessera_speculate::LiveDraft;
 use tessera_speculate::round::{

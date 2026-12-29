@@ -455,7 +455,7 @@ impl DualCfg {
     }
 
     /// Re-derives `spec_len` from the boot policy, keeping learned timing.
-    pub(crate) fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+    pub fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
         let timing = *self.spec_len.timing();
         let mut next = self.boot_spec.tuned(knob);
         next.sync_timing(&timing);
@@ -567,7 +567,7 @@ pub fn pack_round_timing(
 
 impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
     /// Warms PLE entries for live anchor (and draft) rows.
-    pub(crate) fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
+    pub fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
         if !self.core.target.has_ple() {
             return;
         }
@@ -593,7 +593,7 @@ impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
         }
     }
 
-    pub(crate) fn warm_ple(&mut self, finished: Option<&[bool]>) {
+    pub fn warm_ple(&mut self, finished: Option<&[bool]>) {
         self.warm_ple_rows(finished, true);
     }
 }

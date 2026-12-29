@@ -15,7 +15,10 @@ use tessera_engine_hooks::{Error, Hooks, TapsIn};
 use tessera_graph::DType;
 use tessera_models::hy4::Config;
 use tessera_run::{Error as RunError, Sum};
-use tessera_speculate::{BatchMtp, DflyDrafter, DflySpeculate, Drafter, MtpDrafter, MtpSpeculate, SlotDraft, SpecLen, SpecStats, Speculate};
+use tessera_speculate::{
+    BatchMtp, DflyDrafter, DflySpeculate, Drafter, MtpDrafter, MtpSpeculate, SlotDraft, SpecLen,
+    SpecStats, Speculate,
+};
 use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 /// Token ids of an answer and whether it finished.
 fn toks_done(evs: &[Event]) -> (Vec<u32>, bool) {

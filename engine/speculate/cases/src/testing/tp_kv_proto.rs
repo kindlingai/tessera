@@ -18,7 +18,11 @@ use tessera_engine_hooks::{
 use tessera_lower::Slot;
 use tessera_models::{dflash, mla, mtp};
 use tessera_run::{Error as RunError, Profile, Run};
-use tessera_speculate::{BatchCore, BatchMtp, CostModel, Drafter, DualSelector, KeptPeer, ModeTokens, MtpDrafter, SpecLen, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow, grow_admit_pool};
+use tessera_speculate::{
+    BatchCore, BatchMtp, CostModel, Drafter, DualSelector, KeptPeer, ModeTokens, MtpDrafter,
+    SpecLen, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
+    grow_admit_pool,
+};
 use tessera_speculate_flash::BatchDFlash;
 type ResizeFn = Box<dyn FnMut(usize) -> Result<usize, Error> + Send>;
 struct Link(Sender<usize>, Receiver<usize>);
