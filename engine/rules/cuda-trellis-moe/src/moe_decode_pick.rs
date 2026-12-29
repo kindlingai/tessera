@@ -47,6 +47,7 @@ pub(crate) const DEC_GSV_SHIFT: u32 = 15;
 pub(crate) const DEC_USU_SHIFT: u32 = 17;
 pub(crate) const DEC_USV_SHIFT: u32 = 19;
 pub(crate) const DEC_DSU_SHIFT: u32 = 21;
+pub(crate) const DEC_GATE_SILU_CLAMP: u32 = 1 << 23;
 pub(crate) const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
 pub(crate) const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
 pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
@@ -162,8 +163,8 @@ tessera_lower::knob_table! {
     reg8 = 1, chip "sm_121";
     reg_fc1 = 1, chip "sm_121";
     reg_down_min_blocks = 5, chip "sm_121";
-    batch_sk_lo = 192, chip "sm_121";
-    batch_sk_hi = 640, chip "sm_121";
+    batch_sk_lo = 144, chip "sm_121";
+    batch_sk_hi = 1200, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
 #[derive(Clone, Copy, Debug)]
