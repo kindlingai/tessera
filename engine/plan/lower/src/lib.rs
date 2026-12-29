@@ -83,12 +83,12 @@ pub mod form {
     }
 
     /// Whether `form` is bf16 if `bf16`, else f32.
-    pub fn is_plain(bf16: bool, form: &dyn Load) -> bool {
+    pub(crate) fn is_plain(bf16: bool, form: &dyn Load) -> bool {
         bf16_flag(form) == Some(bf16)
     }
 
-    /// Bytes of one bf16 element if `bf16`, else of one f32.
-    pub fn plain_bytes(bf16: bool) -> usize {
+    /// Bytes per element: bf16 if `bf16`, else f32.
+    pub(crate) fn plain_bytes(bf16: bool) -> usize {
         if bf16 { 2 } else { 4 }
     }
 
