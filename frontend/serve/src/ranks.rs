@@ -151,7 +151,7 @@ pub struct Ranks {
     /// The dtype unpinned sums' parts cross as. `None`: the transport's.
     sum_wire: Option<DType>,
     /// The recipe's resident grid runs each step, sums inside.
-    whole: bool,
+    pub(crate) whole: bool,
     /// How routed experts split across ranks.
     moe: MoeShard,
     /// A bound listener for this rank. `None`: bind at join.
@@ -335,7 +335,7 @@ impl Ranks {
         Ok(())
     }
 
-    /// Connects pre-load peer sockets with `PATIENCE`, keeping them open.
+    /// Connects pre-load peer sockets, keeping them open.
     pub fn meet_peers(&mut self, progress: &Progress) -> Result<Option<PeerLink>, String> {
         if self.alone() || tessera_engine::sizer::counting() {
             return Ok(None);
