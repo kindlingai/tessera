@@ -3488,7 +3488,6 @@ name = "tessera-device"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
- "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-host",
@@ -3509,6 +3508,7 @@ dependencies = [
  "tessera-mem",
  "tessera-p2p-ce",
  "tessera-registry",
+ "tessera-resident",
  "tessera-run",
 ]
 
@@ -4473,6 +4473,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",
+ "tessera-resident",
  "tessera-run",
 ]
 
@@ -4610,6 +4611,7 @@ dependencies = [
  "tessera-models",
  "tessera-p2p-ce",
  "tessera-recipe",
+ "tessera-resident",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -4672,6 +4674,17 @@ name = "tessera-registry"
 version = "0.1.0"
 dependencies = [
  "scattered-collect",
+ "thiserror",
+]
+
+[[package]]
+name = "tessera-resident"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-engine-comm",
+ "tessera-gpukit",
+ "tessera-testkit",
  "thiserror",
 ]
 
