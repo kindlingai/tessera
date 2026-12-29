@@ -452,6 +452,8 @@ pub fn host_id() -> u64 {
     }
 }
 
+pub use crate::held_var::kept_grow_overlap;
+
 /// Projected unified-RAM peak if staging `net_extra` fits, else `None`.
 pub fn stage_fits(
     runner: &dyn Run,
@@ -459,18 +461,29 @@ pub fn stage_fits(
     full: [u64; 5],
     reserves: (u64, u64),
 ) -> Option<u64> {
+    stage_fits_overlap(runner, extra, full, full[0], reserves)
+}
+
+/// Like `stage_fits`, using exact `kept_overlap` on kept growth.
+pub fn stage_fits_overlap(
+    runner: &dyn Run,
+    extra: (u64, u64),
+    full: [u64; 5],
+    kept_overlap: u64,
+    reserves: (u64, u64),
+) -> Option<u64> {
     let platform = runner.platform();
     let unified = platform.integrated || platform.backend == "host";
     let live =
         (unified && !runner.device().contains("sizing") && host_memory() > 0).then(host_headroom);
-    stage_fits_at(runner, extra, full, (reserves, live))
+    stage_fits_at(runner, extra, (full, kept_overlap), (reserves, live))
 }
 
 /// Like `stage_fits`, with injected host headroom when live checking.
 pub(crate) fn stage_fits_at(
     runner: &dyn Run,
     (net_extra, largest): (u64, u64),
-    full: [u64; 5],
+    (full, kept_overlap): ([u64; 5], u64),
     ((knob_reserve, held_reserve), live_avail): ((u64, u64), Option<u64>),
 ) -> Option<u64> {
     let pending = runner.held().pending_var_bytes();
@@ -512,7 +525,12 @@ pub(crate) fn stage_fits_at(
         u64::saturating_sub
     };
     let [fk, ft, fn_, fc, fp] = full;
-    let (gk, gt, gn) = (grow(fk, bk), grow(ft, bt), grow(fn_, bn));
+    let gk = if fk > bk {
+        fk.saturating_add(kept_overlap.min(fk)).saturating_sub(bk)
+    } else {
+        0
+    };
+    let (gt, gn) = (grow(ft, bt), grow(fn_, bn));
     let (gc, gp) = (sgrow(fc, bc), sgrow(fp, bp));
     let need_extra = [net_extra, gk, gt, gn, gc, gp]
         .into_iter()
