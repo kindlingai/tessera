@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use ax_tinyc::asm::print;
-use ax_tinyc::compile::MatMul;
+use ax_tinyc::compile::{Format, MatMul};
 use tessera_graph::Op;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -56,7 +56,7 @@ fn w4a8_source(k: &Ax8860W4a8) -> Source {
             batch: k.m as u32,
             inputs: k.k as u32,
             outputs: k.n as u32,
-            scale: 1.0,
+            format: Format::S8 { scale: 1.0 },
             codes: None,
         };
         let module = job.module().expect("validated W4A8 shape lowers");

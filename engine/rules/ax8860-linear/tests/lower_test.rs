@@ -1,5 +1,5 @@
 use ax_tinyc::asm::{parse, write_axmodel};
-use ax_tinyc::compile::MatMul;
+use ax_tinyc::compile::{Format, MatMul};
 use tessera_ax8860_linear::pack::{
     NF4_CENTROIDS, pack_code2, pack_w4_s4, quant_lut4, quant_s8, sqnr_db, unpack_w4_s4,
 };
@@ -54,7 +54,7 @@ fn lowers_and_packs_w4a8() {
         batch: 64,
         inputs: 2048,
         outputs: 4096,
-        scale: 1.0,
+        format: Format::S8 { scale: 1.0 },
         codes: Some(tbl),
     };
     assert!(write_axmodel(&m2.module().unwrap()).unwrap().len() > 1024);
