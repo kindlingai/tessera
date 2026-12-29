@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{act_form, dev_on, live_dev, low, rand_tensor};
+use common::{act_form, dev_on, live_dev, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
@@ -13,7 +13,7 @@ use tessera_lower::{Compute, Device, Pins, Settings, Shape, Step, explain, lower
 use tessera_rule_cases::testing::{
     cuda::assert_close, cuda::cuda_asked, cuda::cuda_runner, cuda::gpu_out, cuda::ref_out,
     cuda::step_entry, cuda::step_text, cuda::with_knobs, live::bf16_io, logits, names,
-    picked::act_in,
+    picked::act_in, trellis::low,
 };
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};

@@ -13,7 +13,9 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
-use tessera_rule_cases::testing::{bits, cuda::*, logits, mx4::has_entry, names, picked::act_in};
+use tessera_rule_cases::testing::{
+    bits, cuda::*, live::exec, logits, mx4::has_entry, names, picked::act_in, to_f32, trellis::low,
+};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Role, Vector};

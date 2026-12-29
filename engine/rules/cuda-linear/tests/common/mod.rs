@@ -8,7 +8,6 @@ use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Compute, Device, Pins, Plan, Settings};
 
 pub use tessera_rule_cases::testing::linear::*;
-pub use tessera_rule_cases::testing::{live::exec, to_f32, trellis::low};
 
 /// The live device of `s` with `pins` and `compute`.
 pub fn live_dev(s: &Settings, pins: Pins, compute: Compute) -> Device {
@@ -49,6 +48,7 @@ pub fn run_hc_di_cuda(rng: &mut tessera_testkit::Noise, c: &HcDiCase) -> Option<
     use tessera_rule_cases::testing::{
         cuda::{assert_close, cuda_settings, step_text},
         picked::act_in,
+        to_f32,
     };
     use tessera_testkit::graphs::named_down_inject;
     let s = cuda_settings()?;

@@ -3,7 +3,7 @@
 mod common;
 
 use common::{
-    act_form, has_prefix, live_dev, low, pin_projs, prefix_def, proj_graph, proj_graph_batch,
+    act_form, has_prefix, live_dev, pin_projs, prefix_def, proj_graph, proj_graph_batch,
     rand_tensor,
 };
 use tessera_cuda_linear as _;
@@ -14,7 +14,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Limits, Plan, Platform, Settings, Step, Weight, lower};
 use tessera_rule_cases::testing::{
     bits, cuda::assert_close, cuda::cuda_settings, cuda::gpu_out, cuda::ref_out, cuda::step_entry,
-    cuda::step_text, cuda::with_knobs, cuda::without_prefix, names, picked::act_in,
+    cuda::step_text, cuda::with_knobs, cuda::without_prefix, names, picked::act_in, trellis::low,
 };
 use tessera_testkit::Noise;
 
