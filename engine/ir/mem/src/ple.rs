@@ -255,10 +255,10 @@ impl<const DIM: usize> Form for Fp8RowBf16<DIM> {
     }
 }
 
-pub static FP8_ROW4_BF16: Fp8RowBf16<4> = Fp8RowBf16::named("fp8_row4_bf16");
-pub static FP8_ROW64_BF16: Fp8RowBf16<64> = Fp8RowBf16::named("fp8_row64_bf16");
-pub static FP8_ROW96_BF16: Fp8RowBf16<96> = Fp8RowBf16::named("fp8_row96_bf16");
-pub static FP8_ROW128_BF16: Fp8RowBf16<128> = Fp8RowBf16::named("fp8_row128_bf16");
+pub const FP8_ROW4_BF16: Fp8RowBf16<4> = Fp8RowBf16::named("fp8_row4_bf16");
+pub const FP8_ROW64_BF16: Fp8RowBf16<64> = Fp8RowBf16::named("fp8_row64_bf16");
+pub const FP8_ROW96_BF16: Fp8RowBf16<96> = Fp8RowBf16::named("fp8_row96_bf16");
+pub const FP8_ROW128_BF16: Fp8RowBf16<128> = Fp8RowBf16::named("fp8_row128_bf16");
 
 form!("fp8_row4_bf16" => FP8_ROW4_BF16);
 form!("fp8_row64_bf16" => FP8_ROW64_BF16);
