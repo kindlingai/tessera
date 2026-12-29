@@ -233,8 +233,12 @@ fn start(
     if min_tokens > max_tokens {
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
     }
+    let steering = steering.map_err(|(msg, field)| bad(msg, field))?;
+    if parsing.mongrel.is_some() && steering != Default::default() {
+        return Err(bad("mongrel_kv forbids steering", "steering_profile"));
+    }
     let params = Params {
-        steering: steering.map_err(|(msg, field)| bad(msg, field))?,
+        steering,
         max_tokens,
         min_tokens,
         stop: common.stop.map(wire::Strings::list).unwrap_or_default(),

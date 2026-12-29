@@ -8,6 +8,7 @@ pub mod detect;
 pub mod ds41_vision;
 mod golden;
 mod gpu;
+pub mod mongrel;
 pub mod plain;
 mod resident;
 mod shard;

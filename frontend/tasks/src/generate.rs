@@ -451,6 +451,12 @@ impl Generate {
                     "mongrel_kv",
                 );
             }
+            if params.steering != Default::default() {
+                return refuse(
+                    "mongrel_kv does not support steering".into(),
+                    "steering_profile",
+                );
+            }
         }
         Ok(Request {
             tokens,

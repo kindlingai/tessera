@@ -43,6 +43,17 @@ fn cli_mongrel_policy() {
     assert!(build_config(&o, false, false, true).is_err());
     assert!(forbid(&o, "--draft").is_err());
     assert!(forbid(&o, "--mtp").is_err());
+    let mut steered = Options {
+        model: model_dir.clone(),
+        ..Options::default()
+    };
+    assert!(
+        steered
+            .flag("--enable-mongrel-kv-dir", dir.display().to_string())
+            .is_some()
+    );
+    assert!(steered.flag("--steering-profile", "demo".into()).is_some());
+    assert!(build_config(&steered, false, false, false).is_err());
 
     // Auto-loads model mindfall_base_fingerprint.json and parses HMAC key file.
     let vo = "c".repeat(64);

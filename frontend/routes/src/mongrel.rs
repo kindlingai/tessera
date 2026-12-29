@@ -398,6 +398,9 @@ fn check_think_obj(obj: &Map<String, Value>, param: &str) -> Result<(), Refusal>
     if obj.get("effort").is_some_and(|v| !effort_val_off(v)) {
         return Err(bad("mongrel_kv requires effort disabled", param));
     }
+    if obj.get("effort_name").is_some_and(|v| !effort_val_off(v)) {
+        return Err(bad("mongrel_kv requires effort_name disabled", param));
+    }
     if obj.get("output_config").is_some_and(|v| !output_cfg_off(v)) {
         return Err(bad(
             "mongrel_kv requires output_config.effort disabled",
@@ -467,6 +470,12 @@ pub(crate) fn prep_common(
         common.thinking_presence_penalty,
         common.thinking_frequency_penalty,
     )?;
+    if common.steering_profile.is_some() {
+        return Err(bad("mongrel_kv forbids steering", "steering_profile"));
+    }
+    if common.steering_scale.is_some() {
+        return Err(bad("mongrel_kv forbids steering", "steering_scale"));
+    }
     if starts_thinking {
         return Err(bad("mongrel_kv requires thinking disabled", "mongrel_kv"));
     }

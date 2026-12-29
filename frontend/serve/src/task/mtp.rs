@@ -760,16 +760,16 @@ fn mtp_auto(load: &Load) -> bool {
 }
 
 /// The `--mtp` depth cap. `auto` uses the draft limit.
-fn mtp_depth(load: &Load) -> usize {
-    match mtp_auto(load) {
+fn mtp_depth(load: &Load) -> Result<usize, String> {
+    super::mongrel::forbid(load.options, "--mtp")?;
+    Ok(match mtp_auto(load) {
         true => SpecLen::MAX_K,
         false => load.count("--mtp", 1),
-    }
+    })
 }
 
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
-    let (o, depth) = (load.options, mtp_depth(load));
-    super::mongrel::forbid(o, "--mtp")?;
+    let (o, depth) = (load.options, mtp_depth(load)?);
     if let Some(b) = built_in(o)? {
         if mtp_auto(load) && !b.auto_ok {
             return Err(format!(
@@ -885,8 +885,7 @@ pub(super) fn open_dual_at(
     settings: Settings,
     draft_dir: &std::path::Path,
 ) -> Result<(), String> {
-    let (o, depth) = (load.options, mtp_depth(load));
-    super::mongrel::forbid(o, "--mtp")?;
+    let (o, depth) = (load.options, mtp_depth(load)?);
     let batched = o.slots > 1 || o.live();
     let b = begin(load, &settings, (batched, false))?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
