@@ -158,6 +158,8 @@ fn sizer_kept_grow_overlap() {
         .map(|i| (i, Slot::floats(i, full.buffers[i as usize] / 4)))
         .collect();
     assert_eq!(sizer::kept_grow_overlap(&base, &full), (400 * mib) as u64);
+    // Dedicated shrinking buffers hold old buffer alongside smaller replacement.
+    assert_eq!(sizer::kept_grow_overlap(&full, &base), (400 * mib) as u64);
     // Shared buffers stay live until compact, overlapping full shared size.
     let mut shared = bare(vec![300 * mib]);
     shared.kept = vec![

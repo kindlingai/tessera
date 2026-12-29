@@ -496,12 +496,15 @@ pub fn kept_grow_overlap(base: &Plan, plan: &Plan) -> u64 {
             continue;
         }
         if spans.len() == 1 {
-            if let Some(&(ob, _, _, false)) = base_of.get(&spans[0].0)
-                && split_bufs.insert(ob)
-            {
-                split_old = split_old.saturating_add(base.buffers[ob] as u64);
+            let mut ded_bytes = bytes;
+            if let Some(&(ob, _, _, ded)) = base_of.get(&spans[0].0) {
+                if !ded && split_bufs.insert(ob) {
+                    split_old = split_old.saturating_add(base.buffers[ob] as u64);
+                } else if ded {
+                    ded_bytes = ded_bytes.max(base.buffers[ob]);
+                }
             }
-            max_ded = max_ded.max(bytes as u64);
+            max_ded = max_ded.max(ded_bytes as u64);
         } else {
             shared = shared.saturating_add(bytes as u64);
         }
