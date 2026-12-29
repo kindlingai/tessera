@@ -332,7 +332,6 @@ impl<'a> TreeRound for Round<'a, DFlash<'a>> {
         }
         self.end_round(RoundEnd {
             rows: n_nodes,
-            started,
             verify_ms,
             verify_cold,
             jobs,

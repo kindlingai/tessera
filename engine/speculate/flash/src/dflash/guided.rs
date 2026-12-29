@@ -872,7 +872,6 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
         }
         self.end_round(RoundEnd {
             rows: batch.rows.len(),
-            started: t0,
             verify_ms,
             verify_cold,
             jobs,
