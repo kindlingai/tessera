@@ -3495,7 +3495,6 @@ dependencies = [
  "tessera-codec-qwen35",
  "tessera-device",
  "tessera-device-grid",
- "tessera-engine-batch",
  "tessera-engine-comm",
  "tessera-engine-forward",
  "tessera-engine-hooks",
@@ -3521,19 +3520,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-engine-batch"
+name = "tessera-engine-cases"
 version = "0.1.0"
 dependencies = [
  "tessera-engine",
- "tessera-engine-forward",
  "tessera-engine-hooks",
- "tessera-engine-settings",
- "tessera-kv",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-graph-passes",
+ "tessera-interp",
  "tessera-lower",
  "tessera-models",
- "tessera-rules",
  "tessera-run",
  "tessera-run-device",
+ "tessera-speculate-core",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4894,9 +4894,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-engine",
+ "tessera-engine-cases",
  "tessera-engine-hooks",
  "tessera-engine-settings",
- "tessera-gpukit",
  "tessera-graph",
  "tessera-graph-passes",
  "tessera-interp",
