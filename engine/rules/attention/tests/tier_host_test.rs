@@ -23,10 +23,6 @@ use tessera_trace::Mask;
 const HOST_BIT: u32 = 1 << 30;
 const PAGE: usize = 16;
 
-fn ragged_graph(heads: u64, kv_heads: u64, width: u64, sinks: bool) -> Graph {
-    ragged_kept([2, 32, 64], Mask::Causal, [heads, kv_heads, width], sinks)
-}
-
 fn write_slot(bufs: &mut [Vec<u8>], slot: Slot, bytes: &[u8]) {
     bufs[slot.buffer as usize][slot.start()..slot.start() + bytes.len()].copy_from_slice(bytes);
 }
@@ -232,7 +228,7 @@ fn check_tiered(
 #[test]
 fn attention_reads_tier_host() {
     let mut draws = Noise(91);
-    let (plain, sunk) = (ragged_graph(4, 2, 16, false), ragged_graph(4, 2, 16, true));
+    let [plain, sunk] = [false, true].map(|s| ragged_kept([2, 32, 64], Mask::Causal, [4, 2, 16], s));
     for (g, rule, step, sinks, dec) in [
         (&plain, "attend", "attend_rows", false, 4),
         (&plain, "flash", "flash_rows", false, 16),

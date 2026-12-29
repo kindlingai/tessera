@@ -90,11 +90,6 @@ fn flash_matches_cpu() {
     }
 }
 
-/// Ragged rows over kept keys: `heads` query heads over `kv_heads`.
-fn ragged(mask: Mask, heads: u64, kv_heads: u64, width: u64) -> Graph {
-    ragged_kept([4, 128, 256], mask, [heads, kv_heads, width], false)
-}
-
 #[test]
 fn gpu_rules_match() {
     let dims = [
@@ -177,7 +172,11 @@ fn delta_matches_interp() {
             let rows = if len == 33 { len } else { bound[0].1 as usize };
             runner.bind(Context, rows as u32);
             let fed: Vec<Tensor> = (inputs.iter().zip(&runner.plan().inputs))
-                .map(|(t, s)| flat(&padded(t, rows), s.len))
+                .map(|(t, s)| {
+                    let mut x = padded(t, rows).floats().unwrap().to_vec();
+                    x.resize(s.len, 0.0);
+                    Tensor::f32(vec![s.len], x)
+                })
                 .collect();
             let views: Vec<_> = fed.iter().map(|t| t.view()).collect();
             runner.feed(&views).unwrap();
@@ -209,13 +208,6 @@ fn padded(t: &Tensor, rows: usize) -> Tensor {
     Tensor::f32(shape, out)
 }
 
-/// `t`'s values, zero filled to `len`.
-fn flat(t: &Tensor, len: usize) -> Tensor {
-    let mut x = t.floats().unwrap().to_vec();
-    x.resize(len, 0.0);
-    Tensor::f32(vec![len], x)
-}
-
 /// Lightning Indexer scores over `max_rows` ragged rows or whole sequences.
 fn indexer(heads: u64, dim: u64, context: u64, max_rows: Option<u64>, mask: Option<Mask>) -> Graph {
     graphs::lightning(&graphs::Lightning {
@@ -234,7 +226,7 @@ fn register_slot_caps() {
     for (name, g, shape, rule) in [
         (
             "listed_fused",
-            ragged(Mask::Causal, 2, 1, 160),
+            ragged_kept([4, 128, 256], Mask::Causal, [2, 1, 160], false),
             vec![(Seqs, 1), (Context, 3), (Rows, 3)],
             "listed_attend",
         ),
