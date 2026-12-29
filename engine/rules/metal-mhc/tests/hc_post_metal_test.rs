@@ -265,7 +265,10 @@ fn check_edge_case(settings: &Settings, rows: usize, hidden: usize, gated: bool,
     let gain = vec![0.25f32; hc * hidden];
     let mut ws = vec![Tensor::f32(vec![hc * hidden], gain.clone())];
     if with_inj {
-        ws.push(Tensor::f32(vec![4, hc * hidden], vec![0.01; 4 * hc * hidden]));
+        ws.push(Tensor::f32(
+            vec![4, hc * hidden],
+            vec![0.01; 4 * hc * hidden],
+        ));
     }
     let got = exec(plan, settings, &ws, &ins);
     let off = usize::from(with_inj);

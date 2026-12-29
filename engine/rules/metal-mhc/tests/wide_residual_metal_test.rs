@@ -7,8 +7,8 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::{Device, Pins, Settings, lower};
 use tessera_metal_kernels as _;
 use tessera_metal_mhc as _;
-use tessera_rule_cases::testing::{diff_cos, head_rows, m4_pro, names, to_f32};
 use tessera_rule_cases::testing::metal::metal;
+use tessera_rule_cases::testing::{diff_cos, head_rows, m4_pro, names, to_f32};
 use tessera_run::open;
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -118,7 +118,11 @@ fn build_graph(rows: u64, streams: u64, dim: u64, pat: Pattern) -> Graph {
             if matches!(pat, Pattern::FusedDualDrop) {
                 return m.finish([(Role::Logits, &a), (Role::Logits, &b)]);
             }
-            m.finish([(Role::Logits, &a), (Role::Logits, &b), (Role::Logits, &next.scale(1.0))])
+            m.finish([
+                (Role::Logits, &a),
+                (Role::Logits, &b),
+                (Role::Logits, &next.scale(1.0)),
+            ])
         }
         _ => unreachable!(),
     }
@@ -142,7 +146,8 @@ fn exec_metal(
     want: &str,
 ) -> Vec<Tensor> {
     let plan = lower(g, 0, &[], dev).expect("lower");
-    assert!(names(&plan).contains(&want), "want={want} got={:?}", names(&plan));
+    let got = names(&plan);
+    assert!(got.contains(&want), "want={want} got={got:?}");
     let mut sess = open(plan, s).expect("open");
     for (i, t) in wt.iter().enumerate() {
         sess.load(i as u32, t.view()).expect("load");
