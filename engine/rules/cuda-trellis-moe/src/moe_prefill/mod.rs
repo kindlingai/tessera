@@ -3,6 +3,7 @@
 mod propose;
 mod wg2;
 
+pub(crate) use self::propose::chain_is_mx8;
 use self::wg2::{
     COMMON_CUH, F16_CUH, PF_FAST, PF_WG2_BM, PF_WG2_DOWN_STATIC, PF_WG2_FC1_STATIC, PF_WG2_THREADS,
     S8_CUH, S8_TOK_CUH, TMA_CUH, WG2_CUH, f16_dyn_needs, f16_tma_dyn_smem, pf_dyn_needs, pf_load,
@@ -371,7 +372,11 @@ fn pf_source(
         "PF_W_TMA",
         1,
     );
-    add(f16_tma && b.bm == 64, "PF_DYN_SMEM", 1);
+    add(
+        f16_tma && b.bm == 64 && wide_k2_def(codes).is_none(),
+        "PF_DYN_SMEM",
+        1,
+    );
     if kind > 1
         && (p.k2_gen || p.k2.is_none())
         && let Some((def, _, _)) = wide_k2_def(codes)
@@ -427,7 +432,7 @@ fn fc1_f16_tma(k: &PfFc1) -> bool {
     !k.b.mx8 && !k.tok_prep && k.fuse_prep == 0 && (k.b.down_opts & 16) != 0
 }
 fn fc1_needs(k: &PfFc1) -> Needs {
-    if fc1_f16_tma(k) && k.b.bm == 64 {
+    if fc1_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&k.codes).is_none() {
         return f16_dyn_needs(256, f16_tma_dyn_smem(0, &k.codes, k.b.bm));
     }
     let tma_pad = if k.b.wg2() && k.b.int8 && k.tok_prep && (k.b.down_opts & 16) != 0 {
@@ -568,7 +573,7 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     }
     let across = (k.ffn / BLOCK).div_ceil(1 + usize::from(k.fuse_prep >= 2));
     let th = k.b.threads();
-    let smem = if fc1_f16_tma(k) && k.b.bm == 64 {
+    let smem = if fc1_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&k.codes).is_none() {
         256 + f16_tma_dyn_smem(0, &k.codes, k.b.bm)
     } else {
         fc1_entry(k).smem
@@ -645,7 +650,7 @@ fn down_smem_bytes(k: &PfDown) -> usize {
     down_entry(k).smem
 }
 fn down_needs(k: &PfDown) -> Needs {
-    if down_f16_tma(k) && k.b.bm == 64 {
+    if down_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&[k.code]).is_none() {
         let slot = 3 + usize::from(k.dual_ob);
         return f16_dyn_needs(640, f16_tma_dyn_smem(slot, &[k.code], k.b.bm));
     }
@@ -792,7 +797,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
             across * tiles * th,
             th,
             k.ffn / BLOCK,
-            if down_f16_tma(k) && k.b.bm == 64 {
+            if down_f16_tma(k) && k.b.bm == 64 && wide_k2_def(&[k.code]).is_none() {
                 640 + f16_tma_dyn_smem(3 + usize::from(k.dual_ob), &[k.code], k.b.bm)
             } else {
                 down_smem_bytes(k) + usize::from(k.b.wg2()) * PF_WG2_DOWN_STATIC

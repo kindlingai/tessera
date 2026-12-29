@@ -75,6 +75,7 @@ tessera_lower::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
     max_rows = 8, knob 1..=U32_MOST;
     max_rows_per_expert = 0, knob 0..=U32_MOST;
+    max_rows_per_expert_f16, knob 0..=U32_MOST, dynamic;
     relu2_max_rows = 8, knob 0..=U32_MOST;
     rpe_cap_rows = 8, knob 0..=U32_MOST;
     grouped = 1, knob 0..=1;

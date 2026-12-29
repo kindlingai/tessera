@@ -8,6 +8,7 @@ use super::moe_decode_pick::{
     decode_knob_sk, decode_slots, fused_gu_pick, fused_gu_ready, pick_split_k, pick_wt_words,
 };
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
+use super::moe_prefill::{PrefillMoeTune, chain_is_mx8};
 use super::{
     CodedChain, MixSite, Pick, down_two_phase, dtr_needs, elem, match_mix, meta_len,
     prefill_min_rows, walk_chain,
@@ -485,10 +486,57 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
     }
     Some(MoeChain::new(tree, coded, w_t, rows, k_top))
 }
+fn decode_rpe_cap(tree: &Tree, rows: usize, is_f16: bool) -> usize {
+    let tgt = crate::plan_target(tree, rows);
+    let tune = DecodeMoeTune::at(&tree.knobs, tgt);
+    let base = if is_f16 {
+        tune.max_rows_per_expert_f16(|| tune.max_rows_per_expert())
+    } else {
+        tune.max_rows_per_expert()
+    };
+    if base == 0 {
+        return 0;
+    }
+    let set_in = |kernel, k| tree.knobs.lookup_at(kernel, k, &tgt).is_some();
+    let dec_set = set_in("picked_trellis_decode", "max_rows_per_expert")
+        || (is_f16 && set_in("picked_trellis_decode", "max_rows_per_expert_f16"));
+    let pf_set = set_in("picked_trellis_moe_prefill", "min_rows_per_expert")
+        || (is_f16 && set_in("picked_trellis_moe_prefill", "min_rows_per_expert_f16"));
+    if dec_set || !pf_set {
+        return base;
+    }
+    let pf = PrefillMoeTune::at(&tree.knobs, tgt);
+    let pf_rpe = if is_f16 {
+        pf.min_rows_per_expert_f16(|| pf.min_rows_per_expert())
+    } else {
+        pf.min_rows_per_expert()
+    };
+    base.max(pf_rpe)
+}
+
 /// True when `picked_trellis_decode` takes `rows` with `total_rows` routed.
 pub(crate) fn decode_takes(tree: &Tree, rows: usize, total_rows: usize, experts: usize) -> bool {
     let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
     let max_rpe = tune.max_rows_per_expert();
+    let rpe_cap =
+        (rows > tune.rpe_cap_rows() && max_rpe > 0).then(|| experts.saturating_mul(max_rpe));
+    rows > 0
+        && rows <= tune.max_rows()
+        && total_rows < prefill_min_rows(tree, rows, experts)
+        && !rpe_cap.is_some_and(|cap| total_rows >= cap)
+}
+
+/// True when `picked_trellis_decode` takes `rows` for `codes`.
+pub(crate) fn decode_takes_for(
+    tree: &Tree,
+    rows: usize,
+    total_rows: usize,
+    experts: usize,
+    codes: [(u32, u32); 3],
+) -> bool {
+    let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    let is_f16 = !chain_is_mx8(tree, rows, total_rows, experts, codes);
+    let max_rpe = decode_rpe_cap(tree, rows, is_f16);
     let rpe_cap =
         (rows > tune.rpe_cap_rows() && max_rpe > 0).then(|| experts.saturating_mul(max_rpe));
     rows > 0
@@ -509,7 +557,8 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tgt = crate::plan_target(tree, m.rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
-    if !decode_takes(tree, m.rows, m.total_rows, ex) {
+    let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    if !decode_takes_for(tree, m.rows, m.total_rows, ex, codes) {
         return None;
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);

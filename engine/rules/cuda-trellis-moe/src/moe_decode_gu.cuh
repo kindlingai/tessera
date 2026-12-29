@@ -117,6 +117,52 @@ static __device__ __forceinline__ void dec_gu_store(u32 ek, const u32* nw, u32 t
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <u32 OFF>
+static __device__ __forceinline__ u32 dec_gu_lds(u32 a) {
+    u32 v;
+    if constexpr (OFF == 0u) asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
+    else asm("ld.shared.u32 %0, [%1 + %2];" : "=r"(v) : "r"(a), "n"(OFF));
+    return v;
+}
+
+template <bool C_ONE, u32 U>
+static __device__ __forceinline__ void dec_gu_step(
+    u32 wa0, u32 wa1, u32 wa2, u32 ba, u32 sh, bool act, float acc[1][4]) {
+    u32 a = dec_gu_lds<U * 1152u>(wa0);
+    u32 b = dec_gu_lds<U * 1152u>(wa1);
+    u32 c = dec_gu_lds<U * 1152u>(wa2);
+    u32 hi = trellis::shf_l(b, a, sh), lo = trellis::shf_l(c, b, sh);
+    u32 fa[4];
+    fa[0] = trellis::decode_pmul1x_f16_int_f16x2(hi >> 12u);
+    fa[2] = trellis::decode_pmul1x_f16_int_f16x2((hi >> 3u) & 0xFFFFFu);
+    fa[1] = trellis::decode_pmul1x_f16_int_f16x2(trellis::shf_l(lo, hi, 18u) >> 12u);
+    fa[3] = trellis::decode_pmul1x_f16_int_f16x2(trellis::shf_l(lo, hi, 27u) >> 12u);
+    u32 fb[2] = {0u, 0u};
+    if (act) {
+        constexpr u32 BO = U * (C_ONE ? 32u : 256u);
+        if constexpr (BO == 0u) {
+            asm("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(fb[0]), "=r"(fb[1]) : "r"(ba));
+        } else {
+            asm("ld.shared.v2.u32 {%0,%1}, [%2 + %3];"
+                : "=r"(fb[0]), "=r"(fb[1]) : "r"(ba), "n"(BO));
+        }
+    }
+    trellis::mma_m16n8k16(acc[0], fa, fb);
+    if constexpr (U + 1u < 8u) dec_gu_step<C_ONE, U + 1u>(wa0, wa1, wa2, ba, sh, act, acc);
+}
+
+template <bool C_ONE>
+static __device__ __forceinline__ void dec_gu_k4p5(
+    const u32* wt, const u32* xb, u32 j, u32 lane, const trellis::word_map& wm, float acc[1][4]) {
+    u32 wbase = dec_smem_addr(wt) + j * 144u;
+    u32 wa0 = wbase + (wm.i0 << 2u), wa1 = wbase + (wm.i1 << 2u);
+    u32 wa2 = wbase + (((wm.i1 + 1u == 36u) ? 0u : (wm.i1 + 1u)) << 2u);
+    u32 ba = dec_smem_addr(xb) + (C_ONE ? (lane << 3u) : 0u);
+    dec_gu_step<C_ONE, 0u>(wa0, wa1, wa2, ba, wm.sh, !C_ONE || (lane < 4u), acc);
+}
+#endif
+
 template <u32 K2, u32 BOOK, bool C_ONE>
 static __device__ __forceinline__ void dec_gu_mma(
     u32 ek, const u32* wt, const u32* xb, u32 nb, u32 j, u32 lane, const trellis::word_map& wm,
@@ -127,6 +173,13 @@ static __device__ __forceinline__ void dec_gu_mma(
         (void)nb;
         dec_mma_sm70<K2, BOOK>(wt, xb, j, lane, C_ONE, wm, acc);
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (K2 == 9u && BOOK == trellis::BOOK_PMUL1X_F16) {
+            (void)nb;
+            dec_gu_k4p5<C_ONE>(wt, xb, j, lane, wm, acc);
+            return;
+        }
+#endif
         if constexpr (C_ONE) { (void)nb; dec_mma_compact<K2, BOOK>(wt, xb, j, lane, wm, acc); }
         else { (void)lane; trellis::blk_mma_b<K2, BOOK, 1u>(wt, xb, nb * 512u, j, wm, acc); }
 #endif
@@ -177,17 +230,16 @@ static __device__ __forceinline__ void dec_gu_stage_x(
     bool x_bf16 = (flags & DEC_X_BF16) != 0u;
     bool x_rnd = (flags & DEC_X_ROUND_BF16) != 0u;
     bool both_b128 = (gsu_m == 2u && usu_m == 2u);
-    float gsu4[4], usu4[4];
+    float gsu4[4], usu4[4], sg4[4];
     dec_load_scale4(gate_su, su_off, gsu_m, gsu4);
     dec_load_scale4(up_su, su_off, usu_m, usu4);
+    if (has_sg) trellis::load_e4_as(signs_in, col, (flags & DEC_SIGNS_IN_BF16) != 0u, sg4);
     for (u32 r = r_base; r < nr; r += wpb) {
         u32 rid = __shfl_sync(0xFFFFFFFFu, my_rid, r);
         u32 xr = (grouped ? rid : slot) / repeat;
         float v[4];
         trellis::load_e4_as(x, u64(xr) * hidden + col, x_bf16, v);
         if (has_sg) {
-            float sg4[4];
-            trellis::load_e4_as(signs_in, col, (flags & DEC_SIGNS_IN_BF16) != 0u, sg4);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
                 v[i] *= sg4[i];

@@ -340,6 +340,33 @@ static __device__ __forceinline__ void pf_scale_rot(const float xv[4], const flo
     for (u32 i = 0u; i < 4u; i++) v[i] = xv[i] * su[i];
     pf_wht128(v);
 }
+static __device__ __forceinline__ void pf_prep_pair(
+    const void* x, u32 rid, u32 hidden, u32 col, bool x_bf16, bool has_sg, bool x_rnd,
+    bool both_b128, const float sg[4], const float gsu[4], const float usu[4],
+    u32* bt0, u32* bt1, u32 j, u32 lane, bool valid) {
+    float v0[4] = {}, v1[4] = {};
+    if (valid) {
+        float xv[4];
+        trellis::load_e4_as(x, u64(rid) * hidden + col, x_bf16, xv);
+        if (has_sg && (both_b128 || x_rnd)) {
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) {
+                xv[i] *= sg[i];
+                if (x_rnd) xv[i] = prim::round_bf16(xv[i]);
+            }
+        }
+        if (both_b128) {
+            pf_wht128(xv);
+#pragma unroll
+            for (u32 i = 0u; i < 4u; i++) { v0[i] = xv[i] * gsu[0]; v1[i] = xv[i] * usu[0]; }
+        } else {
+            pf_scale_rot(xv, gsu, v0);
+            pf_scale_rot(xv, usu, v1);
+        }
+    }
+    pf_store_frag(bt0, j, lane, valid, v0);
+    pf_store_frag(bt1, j, lane, valid, v1);
+}
 #endif
 #if defined(PF_FUSE_PREP)
 static __device__ __forceinline__ void pf_prep_blk(
