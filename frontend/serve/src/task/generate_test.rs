@@ -8,16 +8,13 @@ use super::{Pick, pick};
 use crate::ranks::Ranks;
 use crate::ranks_test::{Spy, both, finish, pair};
 use crate::start::{Options, flags};
-use std::path::Path;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, State};
 use tessera_engine::testing::{float_weights, host_settings, set_budget};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
 use tessera_engine::{Error, Memory, Norm, Settings, Site, mla};
-use tessera_models::decoder::{Config, stepper};
-use tessera_models::shared::Swiglu;
-
+use tessera_models::{decoder::{Config, stepper}, shared::Swiglu};
 /// A recipe with `pins`.
 fn pinned(pins: Pins) -> Recipe {
     Recipe {
@@ -25,7 +22,6 @@ fn pinned(pins: Pins) -> Recipe {
         ..Recipe::default()
     }
 }
-
 /// Owned flags parse, and the most given flags pick.
 #[test]
 fn flags_pick_entries() {
@@ -36,8 +32,7 @@ fn flags_pick_entries() {
     assert!(fl.contains("--explain-lowering") && fl.contains("--kv-dtype"));
     assert!(fl.contains("--head-dtype") && o.flag("--image-size", "big".into()).is_none());
     assert!(o.flag("--max-batch-rows", "0".into()).is_none());
-    o.flag("--max-batch-rows", "64".into()).unwrap();
-    assert_eq!(o.max_batch_rows, Some(64));
+    assert!(o.flag("--max-batch-rows", "64".into()).is_some() && o.max_batch_rows == Some(64));
     for bad in ["int4_g32", "nvfp4_g16", "bogus"] {
         assert!(o.flag("--kv-dtype", bad.into()).is_none());
     }
@@ -78,10 +73,10 @@ fn flags_pick_entries() {
     assert!(o.flag("--task", "paint".into()).is_none());
     assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Plain)));
     o.flag("--draft", "d".into()).unwrap();
-    assert!(matches!(pick(&o).map(|e| &e.pick), Ok(Pick::Given(_))));
+    assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft"]));
     assert!(o.flag("--mtp", "0".into()).is_none());
     o.flag("--mtp", "2".into()).unwrap();
-    assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f.len() == 2));
+    assert!(matches!(pick(&o).map(|e| e.pick), Ok(Pick::Given(f)) if f == ["--draft", "--mtp"]));
     o.flag("--task", "image".into()).unwrap();
     assert!(pick(&o).is_err());
     for (s, m, c, want) in [
@@ -110,16 +105,9 @@ fn dtypes_fold() {
     lower.dtype.push(Dtype::parse("@kept=bf16").unwrap());
     let mut opts = Options::default();
     opts.lower.replace(lower);
-    for flag in [
-        "@kept=fp8",
-        "@norm=f32",
-        ":operand=bf16",
-        "*.down@sum=fp8",
-        "layer.*@norm=bf16",
-        "layer.0,2.attention@kept=bf16",
-        "layer.1-26@matmul:operand=bf16",
-        "layer.0@sum=bf16",
-    ] {
+    let given = "@kept=fp8 @norm=f32 :operand=bf16 *.down@sum=fp8 layer.*@norm=bf16";
+    let scoped = "layer.0,2.attention@kept=bf16 layer.1-26@matmul:operand=bf16 layer.0@sum=bf16";
+    for flag in given.split(' ').chain(scoped.split(' ')) {
         assert!(opts.flag("--dtype", flag.into()).is_some(), "{flag}");
     }
     let recipe = lowering(&opts, None);
@@ -133,15 +121,8 @@ fn dtypes_fold() {
     assert!(l0.kept.name() == "bf16" && recipe.pins.at("layer.1.attention").kept.name() == "fp8");
     assert!(recipe.scoped.len() == 1 && recipe.scoped[0].at == "layer.1-26");
     assert_eq!(recipe.scoped[0].compute, Some(Compute::Bf16));
-    for bad in [
-        "@sum=u8",
-        "@nowhere=bf16",
-        "a.*@norm=bf16",
-        "layer.0@output=bf16",
-        "layer.0@activation=native",
-        "layer.0@kept=native",
-        "@kept",
-    ] {
+    let bad = "@sum=u8 @nowhere=bf16 a.*@norm=bf16 layer.0@output=bf16 layer.0@activation=native";
+    for bad in bad.split(' ').chain(["layer.0@kept=native", "@kept"]) {
         assert!(opts.flag("--dtype", bad.into()).is_none(), "{bad}");
     }
     assert!(recipe.pins.is_native() && !recipe.pins.is_native_kept());
@@ -173,8 +154,7 @@ fn dtypes_fold() {
     assert!(opts.draft_dtypes().is_empty());
     opts.draft_shapes = Default::default();
     let dr = draft_recipe(&opts, Pins::default(), dl.clone());
-    assert_eq!(dr.shape.get("p2p_sum", "threads"), Some(64));
-    assert!(dr.dtype.is_empty());
+    assert!(dr.shape.get("p2p_sum", "threads") == Some(64) && dr.dtype.is_empty());
     // Explicit `[draft.lower].pins` still honors CLI `--kv-dtype`.
     let dk = |o: &Options, p, dl| draft_recipe(o, p, dl).pins.kept.name();
     let mut dl_pins = dl;
@@ -261,12 +241,11 @@ fn opened(o: &Options, r: &Recipe) -> Result<Opened, String> {
 }
 #[test]
 fn kv_rolls_back() {
-    let paged = paged();
     // KV stores need paged rows, so every rank rolls back.
     let ran = both(pair(), |rank, ranks| {
         let dir = tessera_testkit::scratch(&format!("{}-kvrb{rank}", std::process::id()));
         let o = spec_opts(ranks, 4, vec![format!("ssd:{},size=1M", dir.display())]);
-        let ((mut eng, kv_on), now, failed) = reloaded(&o, &paged);
+        let ((mut eng, kv_on), now, failed) = reloaded(&o, &paged());
         finish(&mut eng, rank);
         (kv_on, now.kept.page().is_some(), failed.unwrap_or_default())
     });
