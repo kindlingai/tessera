@@ -142,8 +142,8 @@ impl PleConfig {
         let m2 = self.multipliers.get(2).copied().unwrap_or(0);
         let three = two ^ prev2.wrapping_mul(m2);
         for (h, (&off, &vsz)) in self.offsets.iter().zip(self.vocab_sizes.iter()).enumerate() {
-            let raw = if h < self.heads_per_ngram { two } else { three } as u64;
-            let idx = (off as u64).wrapping_add(raw % (vsz.max(1) as u64));
+            let mix = if h < self.heads_per_ngram { two } else { three };
+            let idx = (mix.rem_euclid(vsz.max(1)) + off) as u64;
             out.push(idx);
         }
     }
@@ -168,6 +168,14 @@ pub(super) const THINK_START_ID: u32 = 248_068;
 pub(super) const THINK_END_ID: u32 = 248_069;
 
 pub(super) fn encode_chat_prompt(req: &serde_json::Value, vocab: &Vocab) -> Vec<u32> {
+    if let Some(arr) = req.get("prompt_ids").and_then(|v| v.as_array())
+        && !arr.is_empty()
+    {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_u64().map(|x| x as u32))
+            .collect();
+    }
     if let Some(arr) = req.get("messages").and_then(|v| v.as_array())
         && !arr.is_empty()
     {
@@ -464,6 +472,36 @@ use crate::stage::{PLE_BF16_BYTES, PLE_ROW_BYTES, decode_ple};
 /// Total byte size of Q8_0 PLE table.
 pub(super) const PLE_TOTAL_BYTES: usize = 160_003_086 * PLE_ROW_BYTES;
 
+/// Loads the BF16 token embedding table into host RAM.
+pub(super) fn load_token_embd(
+    gguf_path: &Path,
+    threads: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let total = (TOKEN_EMBD_VOCAB * TOKEN_EMBD_ROW_BYTES) as usize;
+    let mut buf = vec![0u8; total];
+    let n_threads = threads.clamp(1, 8);
+    let chunk_size = total.div_ceil(n_threads);
+    let base_addr = buf.as_mut_ptr() as usize;
+    let mut handles = Vec::with_capacity(n_threads);
+    for tid in 0..n_threads {
+        let off = tid * chunk_size;
+        if off >= total {
+            break;
+        }
+        let len = (total - off).min(chunk_size);
+        let path = gguf_path.to_path_buf();
+        handles.push(thread::spawn(move || -> std::io::Result<()> {
+            let file = File::open(&path)?;
+            let dst = unsafe { std::slice::from_raw_parts_mut((base_addr + off) as *mut u8, len) };
+            file.read_exact_at(dst, TOKEN_EMBD_OFFSET + off as u64)
+        }));
+    }
+    for h in handles {
+        h.join().map_err(|_| "token_embd loader panicked")??;
+    }
+    Ok(buf)
+}
+
 /// Pinned CMM buffer holding leading PLE bytes.
 pub(super) struct PleCmmBuffer {
     base_vir: u64,
@@ -609,17 +647,17 @@ struct BatchJob {
     mmap_len: usize,
     cmm_ptr: *const u8,
     cmm_loaded: u64,
+    next_idx: AtomicUsize,
+    remaining: AtomicUsize,
 }
 
 unsafe impl Send for BatchJob {}
 unsafe impl Sync for BatchJob {}
 
 struct SharedPool {
-    job: Mutex<Option<BatchJob>>,
+    job: Mutex<Option<Arc<BatchJob>>>,
     cv: Condvar,
     epoch: AtomicU64,
-    next_idx: AtomicUsize,
-    remaining: AtomicUsize,
     shutdown: AtomicBool,
 }
 
@@ -637,8 +675,6 @@ impl PleWorkerPool {
             job: Mutex::new(None),
             cv: Condvar::new(),
             epoch: AtomicU64::new(0),
-            next_idx: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         });
         let mut handles = Vec::with_capacity(n_threads.saturating_sub(1));
@@ -670,7 +706,7 @@ impl PleWorkerPool {
             Some(c) => (c.raw_ptr() as *const u8, c.loaded_bytes()),
             None => (std::ptr::null(), 0),
         };
-        let job = BatchJob {
+        let job = Arc::new(BatchJob {
             misses_ptr: misses.as_ptr(),
             misses_len: misses.len(),
             out_bf16_ptr: out_bf16.as_mut_ptr(),
@@ -680,47 +716,30 @@ impl PleWorkerPool {
             mmap_len,
             cmm_ptr,
             cmm_loaded,
-        };
+            next_idx: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(misses.len()),
+        });
         if self.n_threads <= 1 || misses.len() < 4 {
             for i in 0..misses.len() {
                 run_one(&job, i);
             }
             return;
         }
-        self.shared.next_idx.store(0, Ordering::Relaxed);
-        self.shared.remaining.store(misses.len(), Ordering::Release);
         {
             let mut guard = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(job);
+            *guard = Some(Arc::clone(&job));
             self.shared.epoch.fetch_add(1, Ordering::Release);
             self.shared.cv.notify_all();
         }
-        // Caller thread also participates in work stealing.
-        let guard_job = {
-            let g = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
-            g.as_ref().map(|j| BatchJob {
-                misses_ptr: j.misses_ptr,
-                misses_len: j.misses_len,
-                out_bf16_ptr: j.out_bf16_ptr,
-                dst_ptr: j.dst_ptr,
-                dst_len: j.dst_len,
-                mmap_ptr: j.mmap_ptr,
-                mmap_len: j.mmap_len,
-                cmm_ptr: j.cmm_ptr,
-                cmm_loaded: j.cmm_loaded,
-            })
-        };
-        if let Some(j) = guard_job {
-            loop {
-                let idx = self.shared.next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= j.misses_len {
-                    break;
-                }
-                run_one(&j, idx);
-                self.shared.remaining.fetch_sub(1, Ordering::Release);
+        loop {
+            let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= job.misses_len {
+                break;
             }
+            run_one(&job, idx);
+            job.remaining.fetch_sub(1, Ordering::Release);
         }
-        while self.shared.remaining.load(Ordering::Acquire) != 0 {
+        while job.remaining.load(Ordering::Acquire) != 0 {
             std::hint::spin_loop();
         }
         let mut guard = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
@@ -769,7 +788,7 @@ fn run_one(job: &BatchJob, idx: usize) {
 fn worker_loop(shared: Arc<SharedPool>) {
     let mut seen_epoch = shared.epoch.load(Ordering::Acquire);
     loop {
-        let job_copy = {
+        let job_opt = {
             let mut guard = shared.job.lock().unwrap_or_else(|e| e.into_inner());
             while !shared.shutdown.load(Ordering::Acquire)
                 && (shared.epoch.load(Ordering::Acquire) == seen_epoch || guard.is_none())
@@ -780,26 +799,16 @@ fn worker_loop(shared: Arc<SharedPool>) {
                 return;
             }
             seen_epoch = shared.epoch.load(Ordering::Acquire);
-            guard.as_ref().map(|j| BatchJob {
-                misses_ptr: j.misses_ptr,
-                misses_len: j.misses_len,
-                out_bf16_ptr: j.out_bf16_ptr,
-                dst_ptr: j.dst_ptr,
-                dst_len: j.dst_len,
-                mmap_ptr: j.mmap_ptr,
-                mmap_len: j.mmap_len,
-                cmm_ptr: j.cmm_ptr,
-                cmm_loaded: j.cmm_loaded,
-            })
+            guard.as_ref().map(Arc::clone)
         };
-        if let Some(job) = job_copy {
+        if let Some(job) = job_opt {
             loop {
-                let idx = shared.next_idx.fetch_add(1, Ordering::Relaxed);
+                let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= job.misses_len {
                     break;
                 }
                 run_one(&job, idx);
-                shared.remaining.fetch_sub(1, Ordering::Release);
+                job.remaining.fetch_sub(1, Ordering::Release);
             }
         }
     }

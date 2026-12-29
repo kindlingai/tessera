@@ -127,6 +127,9 @@ pub(super) fn handle_chat(
             let chunks: Vec<&[u32]> = pre.chunks(prefill_chunk).collect();
             let n_chunks = chunks.len();
             if n_chunks > 0 {
+                let use_inject = engine.has_dfl_inject() && n_chunks > 1;
+                let mut inj_base_pos = 0i32;
+                let mut inj_rows = 0usize;
                 history.extend_from_slice(chunks[0]);
                 engine.write_step_state(0, 1, chunks[0], &history, 0)?;
                 for ci in 0..n_chunks {
@@ -138,32 +141,54 @@ pub(super) fn handle_chat(
                         engine.copy_dfl_kv(kv_pos, kv_len)?;
                     }
                     engine.wait_verify_async()?;
-                    let anchor = if is_last {
-                        cur_tok
-                    } else {
-                        *chunk.last().unwrap_or(&BOS_TOKEN_ID)
-                    };
-                    engine.prepare_dfl_inputs(pos, q, anchor, false)?;
-                    engine.launch_dfl_async()?;
-                    // Overlap state commit and next prefill chunk prep behind dfl_step!
-                    engine.commit_verify_state(pos, q)?;
                     let next_pos = pos + q as i32;
-                    if !is_last {
+                    if use_inject && !is_last {
+                        if inj_rows + q > 256 {
+                            engine.run_dfl_inject(inj_base_pos, inj_rows)?;
+                            inj_base_pos = pos;
+                            inj_rows = 0;
+                        }
+                        if inj_rows == 0 {
+                            inj_base_pos = pos;
+                        }
+                        engine.stage_dfl_inject(inj_rows, q)?;
+                        inj_rows += q;
+                        engine.commit_verify_state(pos, q)?;
                         let next_chunk = chunks[ci + 1];
                         history.extend_from_slice(next_chunk);
                         engine.write_step_state(next_pos, next_pos + 1, next_chunk, &history, q)?;
                     } else {
-                        // Pre-write Round 0 row 0 during final prefill dfl.
-                        history.push(cur_tok);
-                        engine.write_token_embds_range(0, &[cur_tok], 0)?;
-                        engine.write_ple_embds_range(&history, 1, 0, 1, 0)?;
-                        engine.write_step_scalars(next_pos, next_pos + 1, 8, q)?;
-                        history.pop();
-                    }
-                    engine.wait_dfl_async()?;
-                    pending_kv = Some((pos, q));
-                    if is_last {
-                        next_draft = engine.read_draft_tokens(cur_tok, MASK_TOKEN_ID);
+                        if use_inject && inj_rows > 0 {
+                            engine.run_dfl_inject(inj_base_pos, inj_rows)?;
+                            inj_rows = 0;
+                        }
+                        let anchor = if is_last { cur_tok } else { chunks[ci + 1][0] };
+                        engine.prepare_dfl_inputs(pos, q, anchor, false)?;
+                        engine.launch_dfl_async()?;
+                        engine.commit_verify_state(pos, q)?;
+                        if !is_last {
+                            let next_chunk = chunks[ci + 1];
+                            history.extend_from_slice(next_chunk);
+                            engine.write_step_state(
+                                next_pos,
+                                next_pos + 1,
+                                next_chunk,
+                                &history,
+                                q,
+                            )?;
+                        } else {
+                            // Pre-write Round 0 row 0 during final prefill dfl.
+                            history.push(cur_tok);
+                            engine.write_token_embds_range(0, &[cur_tok], 0)?;
+                            engine.write_ple_embds_range(&history, 1, 0, 1, 0)?;
+                            engine.write_step_scalars(next_pos, next_pos + 1, 8, q)?;
+                            history.pop();
+                        }
+                        engine.wait_dfl_async()?;
+                        pending_kv = Some((pos, q));
+                        if is_last {
+                            next_draft = engine.read_draft_tokens(cur_tok, MASK_TOKEN_ID);
+                        }
                     }
                     pos = next_pos;
                     prev_accepted = q;
@@ -180,7 +205,7 @@ pub(super) fn handle_chat(
                 let anchor = if is_last {
                     cur_tok
                 } else {
-                    *chunk.last().unwrap_or(&BOS_TOKEN_ID)
+                    pre[(ci + 1) * prefill_chunk]
                 };
                 let draft = engine.run_dflash_draft(pos, q, anchor, MASK_TOKEN_ID)?;
                 if is_last {
@@ -257,7 +282,7 @@ pub(super) fn handle_chat(
             // Pre-transpose features behind ver_head_2stage when enabled.
             let t_vw = Instant::now();
             let feats_pretransposed = if engine.wait_loop_async()? {
-                engine.pretranspose_feat_all8()?;
+                engine.pretranspose_feat_all8(pos)?;
                 true
             } else {
                 false

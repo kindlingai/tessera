@@ -676,7 +676,6 @@ impl InterpModel {
 
         let mut io_bufs = Vec::with_capacity(self.layout.len());
         let mut input_io_idx = vec![0usize; inputs.len()];
-        let mut output_io_idx = vec![0usize; outputs.len()];
 
         for (raw_idx, &slot) in self.layout.iter().enumerate() {
             let buf = match slot {
@@ -708,7 +707,6 @@ impl InterpModel {
                     if phy == 0 || (phy & 0x1f) != 0 {
                         return Err(format!("output[{index}] unaligned phy addr {phy:#x}"));
                     }
-                    output_io_idx[index] = raw_idx;
                     AxNpuIoBuf {
                         phy_addr: phy,
                         vir_addr: vir as *mut c_void,
@@ -723,7 +721,6 @@ impl InterpModel {
             handle: self.handle,
             io_bufs,
             input_io_idx,
-            output_io_idx,
         })
     }
 }
@@ -733,7 +730,6 @@ pub(crate) struct PreparedTask {
     handle: u32,
     io_bufs: Vec<AxNpuIoBuf>,
     input_io_idx: Vec<usize>,
-    output_io_idx: Vec<usize>,
 }
 
 impl PreparedTask {
@@ -743,20 +739,6 @@ impl PreparedTask {
         let raw_a = self.input_io_idx[idx_a];
         let raw_b = self.input_io_idx[idx_b];
         self.io_bufs.swap(raw_a, raw_b);
-    }
-
-    /// Returns `(phy_addr, vir_addr, size)` of a bound logical input buffer.
-    #[inline]
-    pub fn input_span(&self, idx: usize) -> (u64, u64, usize) {
-        let b = self.io_bufs[self.input_io_idx[idx]];
-        (b.phy_addr, b.vir_addr as u64, b.size as usize)
-    }
-
-    /// Returns `(phy_addr, vir_addr, size)` of a bound logical output buffer.
-    #[inline]
-    pub fn output_span(&self, idx: usize) -> (u64, u64, usize) {
-        let b = self.io_bufs[self.output_io_idx[idx]];
-        (b.phy_addr, b.vir_addr as u64, b.size as usize)
     }
 }
 

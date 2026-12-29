@@ -4,7 +4,7 @@ use super::chat::{handle_chat, send_error_json};
 use super::engine::Engine;
 use super::gguf::{
     DflRopeTable, MmapFile, PleCmmBuffer, PleConfig, PleWorkerPool, TOKEN_EMBD_VOCAB, Vocab,
-    alloc_stream_bank, discover_ver_pack, load_pack_banks, load_selector,
+    alloc_stream_bank, discover_ver_pack, load_pack_banks, load_selector, load_token_embd,
 };
 use super::{BufSlot, ExecBackend, StepSlots, manifest_names};
 use crate::interpreter::{CompletionToken, InterpModel, InterpreterRuntime, WaitMode};
@@ -128,7 +128,6 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dflash_trace = false;
     let mut swap_gdn_rec = true;
     let mut gdn_accept_onehot = true;
-    let mut qsa_tail_layer_major = false;
     let mut feat_overlap = true;
     let mut userspace_cache_ops = true;
     let mut use_sync_engine = false;
@@ -139,11 +138,14 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut ple_threads = 8usize;
     let mut ple_cmm_gb = 0usize;
     let mut ple_cmm_sync = false;
+    let mut ram_embd = true;
     let mut bench_fast = false;
+    let mut bench_sipeed = false;
     let mut bench_tokens = 192usize;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dfl_axmodel_explicit = false;
+    let mut dfl_inject_axmodel: Option<PathBuf> = None;
     let mut dflash_pack =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dflash_pack.json");
     let mut dflash_pack_explicit = false;
@@ -166,12 +168,12 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--no-swap-gdn-rec" => swap_gdn_rec = false,
             "--gdn-accept-onehot" => gdn_accept_onehot = true,
             "--gdn-accept-prefix" => gdn_accept_onehot = false,
-            "--qsa-tail-layer-major" => qsa_tail_layer_major = true,
             "--feat-overlap" => feat_overlap = true,
             "--no-feat-overlap" => feat_overlap = false,
             "--kernel-cache-ops" => userspace_cache_ops = false,
             "--sync-engine" => use_sync_engine = true,
             "--bench-fast" => bench_fast = true,
+            "--bench-sipeed" => bench_sipeed = true,
             "--bench-tokens" => {
                 bench_tokens = args
                     .next()
@@ -191,6 +193,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .parse()?;
             }
             "--ple-cmm-sync" => ple_cmm_sync = true,
+            "--no-ram-embd" => ram_embd = false,
             "--stream-prio" => {
                 stream_prio = args
                     .next()
@@ -229,9 +232,10 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ))
             }
             "--dfl-inject-axmodel" => {
-                let _ = args
-                    .next()
-                    .ok_or("missing value for --dfl-inject-axmodel")?;
+                dfl_inject_axmodel = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("missing value for --dfl-inject-axmodel")?,
+                ));
             }
             "--ver-head-axmodel" => {
                 ver_head_axmodel = Some(PathBuf::from(
@@ -303,42 +307,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pool = CmmPool::new(ctx_ref);
     let zero_offset_vir = pool.alloc_zeroed(64)?;
     let mut shared: HashMap<String, (u64, usize)> = HashMap::new();
-    let mut slots = StepSlots {
-        res_in: None,
-        ple_embd: None,
-        state_active: None,
-        positions: None,
-        prefix: None,
-        kv_length: None,
-        query_count: None,
-        valid_tokens: None,
-        q_cos: None,
-        q_sin: None,
-        gdn_state: None,
-        gdn_state_fold: None,
-        gdn_state_idx: None,
-        gdn_state_fold_idx: None,
-        gdn_accept: None,
-        gdn_conv: None,
-        ple_state: None,
-        gdn_state_sel: None,
-        gdn_conv_sel: None,
-        qsa_raw_tail: None,
-        qsa_tail_rows_out: None,
-        cos_block_base: None,
-        index_cos: None,
-        index_sin: None,
-        ple_tmp: None,
-        feat_out: None,
-        feat_rows_out: None,
-        ple_state_rows_out: None,
-        gdn_conv_rows: [None; 8],
-        gdn_rec_in: None,
-        gdn_rec_out: None,
-        gdn_rec_in_idx: None,
-        gdn_rec_out_idx: None,
-        cache_location: None,
-    };
+    let mut slots = StepSlots::default();
 
     let t_load = Instant::now();
     let (loop_file, loop_key) = if dflash {
@@ -346,7 +315,8 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         ("dec_loop40_1m.axmodel", "dec_loop40")
     };
-    let loop_model = load_model(ctx_ref, interp_rt, &kdir.join(loop_file))?;
+    let loop_path = kdir.join(loop_file);
+    let loop_model = load_model(ctx_ref, interp_rt, &loop_path)?;
     let loop_names = manifest_names(&manifest, loop_key);
     let mut loop_in = Vec::with_capacity(loop_model.inputs().len());
     for (i, spec) in loop_model.inputs().iter().enumerate() {
@@ -366,13 +336,26 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let ptr = if bytes > 256 * 1024 * 1024 {
             let p = pool.alloc_uncached(bytes)?;
-            let zero_len = if name == "qsa_index_cache" {
-                bytes.min(64 * 1024 * 1024)
+            let slot = BufSlot::resolve(ctx_ref, p, bytes)?;
+            if name == "qsa_index_cache" {
+                unsafe { std::ptr::write_bytes(p as *mut u8, 0, bytes) };
+                slots.qsa_index_cache = Some(slot);
+            } else if name == "qsa_cache" {
+                let page_bytes = 2 * 256 * 2 * 256 * 2;
+                let init_pages = 16usize;
+                let pm_len = (init_pages * 10 * page_bytes).min(bytes);
+                unsafe { std::ptr::write_bytes(p as *mut u8, 0, pm_len) };
+                for l in 1..10usize {
+                    let off = l * 4096 * page_bytes;
+                    let len = init_pages * page_bytes;
+                    if off + len <= bytes {
+                        unsafe { std::ptr::write_bytes((p as *mut u8).add(off), 0, len) };
+                    }
+                }
+                slots.qsa_cache = Some(slot);
             } else {
-                bytes.min(64 * 1024 * 1024)
-            };
-            if let Some(m) = ctx_ref.mapped(p, zero_len) {
-                unsafe { std::ptr::write_bytes(m.as_ptr(), 0, zero_len) };
+                let zero_len = bytes.min(256 * 1024 * 1024);
+                unsafe { std::ptr::write_bytes(p as *mut u8, 0, zero_len) };
             }
             p
         } else {
@@ -388,58 +371,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             ctx_ref.flush_cache(p, bytes)?;
             let slot = BufSlot::resolve(ctx_ref, p, bytes)?;
-            match name {
-                "res_in" => slots.res_in = Some(slot),
-                "ple_embd" => slots.ple_embd = Some(slot),
-                "state_active" => slots.state_active = Some(slot),
-                "positions" => slots.positions = Some(slot),
-                "prefix" => slots.prefix = Some(slot),
-                "kv_length" => slots.kv_length = Some(slot),
-                "query_count" => slots.query_count = Some(slot),
-                "valid_tokens" => slots.valid_tokens = Some(slot),
-                "q_cos" => slots.q_cos = Some(slot),
-                "q_sin" => slots.q_sin = Some(slot),
-                "gdn_state" => {
-                    slots.gdn_state = Some(slot);
-                    slots.gdn_state_idx = Some(i);
-                }
-                "gdn_state_fold" => {
-                    slots.gdn_state_fold = Some(slot);
-                    slots.gdn_state_fold_idx = Some(i);
-                }
-                "gdn_accept" => slots.gdn_accept = Some(slot),
-                "gdn_conv" => slots.gdn_conv = Some(slot),
-                "ple_state" => slots.ple_state = Some(slot),
-                "gdn_state_sel" => slots.gdn_state_sel = Some(slot),
-                "gdn_conv_sel" => slots.gdn_conv_sel = Some(slot),
-                "qsa_raw_tail" => slots.qsa_raw_tail = Some(slot),
-                "qsa_tail_rows_out" => slots.qsa_tail_rows_out = Some(slot),
-                "cos_block_base" => slots.cos_block_base = Some(slot),
-                "index_cos" => slots.index_cos = Some(slot),
-                "index_sin" => slots.index_sin = Some(slot),
-                "ple_tmp" => slots.ple_tmp = Some(slot),
-                "feat_out" => slots.feat_out = Some(slot),
-                "feat_rows_out" => slots.feat_rows_out = Some(slot),
-                "ple_state_rows_out" => slots.ple_state_rows_out = Some(slot),
-                "gdn_rec_in" => {
-                    slots.gdn_rec_in = Some(slot);
-                    slots.gdn_rec_in_idx = Some(i);
-                }
-                "gdn_rec_out" => {
-                    slots.gdn_rec_out = Some(slot);
-                    slots.gdn_rec_out_idx = Some(i);
-                }
-                "gdn_conv_row0" => slots.gdn_conv_rows[0] = Some(slot),
-                "gdn_conv_row1" => slots.gdn_conv_rows[1] = Some(slot),
-                "gdn_conv_row2" => slots.gdn_conv_rows[2] = Some(slot),
-                "gdn_conv_row3" => slots.gdn_conv_rows[3] = Some(slot),
-                "gdn_conv_row4" => slots.gdn_conv_rows[4] = Some(slot),
-                "gdn_conv_row5" => slots.gdn_conv_rows[5] = Some(slot),
-                "gdn_conv_row6" => slots.gdn_conv_rows[6] = Some(slot),
-                "gdn_conv_row7" => slots.gdn_conv_rows[7] = Some(slot),
-                "cache_location" => slots.cache_location = Some(slot),
-                _ => {}
-            }
+            slots.bind_slot(name, i, slot);
             p
         };
         loop_in.push(ptr);
@@ -455,6 +387,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let head_model = load_model(ctx_ref, interp_rt, &head_path)?;
     let mut head_in = Vec::with_capacity(head_model.inputs().len());
+    let mut head_scratch = None;
     if dflash && head_model.inputs().len() == VER_HEAD_INPUTS.len() {
         let plan = plan_ver_head(
             head_model.inputs(),
@@ -467,7 +400,11 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             let ptr = match slot {
                 HeadSlot::LoopOut => loop_out0,
                 HeadSlot::Shared(ptr) => ptr,
-                HeadSlot::Scratch(bytes) => pool.alloc_zeroed(bytes)?,
+                HeadSlot::Scratch(bytes) => {
+                    let p = pool.alloc_zeroed(bytes)?;
+                    head_scratch = Some(BufSlot::resolve(ctx_ref, p, bytes)?);
+                    p
+                }
                 HeadSlot::Bank {
                     name,
                     meta,
@@ -533,6 +470,9 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_in = Vec::new();
     let mut dfl_out = Vec::new();
     let mut dfl_out_specs = Vec::new();
+    let mut dfl_inj_loaded: Option<LoadedModel> = None;
+    let mut dfl_inj_in = Vec::new();
+    let mut dfl_inj_out = Vec::new();
     let mut dfl_selector = None;
     if dflash {
         let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
@@ -584,7 +524,9 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     alloc_bytes,
                 } => {
                     bound += 1;
-                    alloc_stream_bank(ctx_ref, &mut pool, &name, &meta, alloc_bytes)?
+                    let p = alloc_stream_bank(ctx_ref, &mut pool, &name, &meta, alloc_bytes)?;
+                    shared.insert(name, (p, meta.bytes as usize));
+                    p
                 }
             };
             dfl_in.push(BufSlot::resolve(ctx_ref, ptr, want_bytes)?);
@@ -600,6 +542,47 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
             let ptr = pool.alloc_zeroed(bytes)?;
             dfl_out.push(BufSlot::resolve(ctx_ref, ptr, bytes)?);
             dfl_out_specs.push(sp.clone());
+        }
+        if let Some(ref inj_path) = dfl_inject_axmodel
+            && inj_path.exists()
+        {
+            let im = load_model(ctx_ref, interp_rt, inj_path)?;
+            let iplan = plan_dfl_inputs(
+                im.inputs(),
+                3,
+                &dfl_pack_banks,
+                &ver_pack_banks,
+                &shared,
+                &banks,
+            )?;
+            let mut ishared = 0usize;
+            for (slot_i, slot) in iplan.into_iter().enumerate() {
+                let want_bytes = im.inputs()[slot_i].bytes.max(64) as usize;
+                let ptr = match slot {
+                    DflSlot::Runtime(bytes) => pool.alloc_zeroed(bytes)?,
+                    DflSlot::Shared(ptr) => {
+                        ishared += 1;
+                        ptr
+                    }
+                    DflSlot::Bank {
+                        name,
+                        meta,
+                        alloc_bytes,
+                    } => alloc_stream_bank(ctx_ref, &mut pool, &name, &meta, alloc_bytes)?,
+                };
+                dfl_inj_in.push(BufSlot::resolve(ctx_ref, ptr, want_bytes)?);
+            }
+            for sp in im.outputs() {
+                let bytes = sp.bytes.max(64) as usize;
+                let ptr = pool.alloc_zeroed(bytes)?;
+                dfl_inj_out.push(BufSlot::resolve(ctx_ref, ptr, bytes)?);
+            }
+            eprintln!(
+                "  [init] dfl_inject={} shared={ishared} inputs={}",
+                inj_path.display(),
+                im.inputs().len()
+            );
+            dfl_inj_loaded = Some(im);
         }
         let model_rank = dm.outputs().get(3).and_then(|sp| {
             if sp.shape.len() >= 2 && sp.shape[1] > 0 {
@@ -620,8 +603,14 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         dfl_loaded = Some(dm);
     }
 
-    let backend = match (interp_rt, loop_model, head_model, dfl_loaded) {
-        (Some(rt), LoadedModel::Async(lm), LoadedModel::Async(hm), dfl_opt) => {
+    let backend = match (
+        interp_rt,
+        loop_model,
+        head_model,
+        dfl_loaded,
+        dfl_inj_loaded,
+    ) {
+        (Some(rt), LoadedModel::Async(lm), LoadedModel::Async(hm), dfl_opt, inj_opt) => {
             let stream = rt.create_stream(stream_prio)?;
             let loop_out_virs: Vec<u64> = loop_out.iter().map(|s| s.vir).collect();
             let head_out_virs: Vec<u64> = head_out.iter().map(|s| s.vir).collect();
@@ -636,6 +625,15 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => (None, None),
             };
+            let (inj_m, inj_t) = match inj_opt {
+                Some(LoadedModel::Async(im)) => {
+                    let iv: Vec<u64> = dfl_inj_in.iter().map(|s| s.vir).collect();
+                    let ov: Vec<u64> = dfl_inj_out.iter().map(|s| s.vir).collect();
+                    let it = im.prepare(ctx_ref, &iv, &ov, zero_offset_vir)?;
+                    (Some(im), Some(it))
+                }
+                _ => (None, None),
+            };
             ExecBackend::AsyncInterp {
                 rt,
                 stream,
@@ -646,6 +644,8 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 head_task,
                 _dfl_model: dfl_m,
                 dfl_task: dfl_t,
+                _dfl_inj_model: inj_m,
+                dfl_inj_task: inj_t,
                 loop_done: CompletionToken::new(),
                 ver_done: CompletionToken::new(),
                 dfl_done: CompletionToken::new(),
@@ -654,8 +654,12 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 dfl_inflight_tid: None,
             }
         }
-        (None, LoadedModel::Sync(lm), LoadedModel::Sync(hm), dfl_opt) => {
+        (None, LoadedModel::Sync(lm), LoadedModel::Sync(hm), dfl_opt, inj_opt) => {
             let dm = match dfl_opt {
+                Some(LoadedModel::Sync(m)) => Some(m),
+                _ => None,
+            };
+            let im = match inj_opt {
                 Some(LoadedModel::Sync(m)) => Some(m),
                 _ => None,
             };
@@ -663,6 +667,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 loop_model: lm,
                 head_model: hm,
                 dfl_model: dm,
+                dfl_inj_model: im,
             }
         }
         _ => return Err("mismatched backend model variants".into()),
@@ -673,6 +678,18 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let gguf_mmap = match gguf_path.as_ref() {
         Some(p) => Some(MmapFile::open(p)?),
         None => None,
+    };
+    let token_embd = if ram_embd && let Some(ref p) = gguf_path {
+        let t_emb = Instant::now();
+        let buf = load_token_embd(p, ple_threads.max(4))?;
+        eprintln!(
+            "  [init] ram_embd={:.2} GiB in {:.2}s",
+            buf.len() as f64 / (1024.0 * 1024.0 * 1024.0),
+            t_emb.elapsed().as_secs_f64()
+        );
+        Some(buf)
+    } else {
+        None
     };
     let ple_cmm = if ple_cmm_gb > 0
         && let Some(ref p) = gguf_path
@@ -698,7 +715,6 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         dflash_trace,
         swap_gdn_rec,
         gdn_accept_onehot,
-        qsa_tail_layer_major,
         feat_overlap,
         userspace_cache_ops,
         max_pos_dirty: 0,
@@ -712,15 +728,19 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         ple_misses: Vec::with_capacity(8 * ple_heads.max(1)),
         ple_decoded: Vec::new(),
         gguf_mmap,
+        token_embd,
         slots,
         loop_in,
         loop_out,
         head_in,
+        head_scratch,
         head_out,
         head_out_kind,
         dfl_in,
         dfl_out,
         dfl_out_specs,
+        dfl_inj_in,
+        dfl_inj_out,
         dfl_selector,
         _pool: pool,
     };
@@ -732,17 +752,25 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "sync-engine"
     };
-    if bench_fast {
+    if bench_fast || bench_sipeed {
         eprintln!(
-            "ax8860_serve bench-fast mode={mode} backend={backend_name} wait={wait_mode:?} pc={prefill_chunk} swap_rec={swap_gdn_rec} qsa_lm={qsa_tail_layer_major} feat_ovl={feat_overlap} ucache={userspace_cache_ops} ple_th={ple_threads} ple_cmm_gb={ple_cmm_gb} load={:.2}s",
+            "ax8860_serve bench mode={mode} backend={backend_name} wait={wait_mode:?} pc={prefill_chunk} swap_rec={swap_gdn_rec} feat_ovl={feat_overlap} ucache={userspace_cache_ops} inj256={} ple_th={ple_threads} ple_cmm_gb={ple_cmm_gb} load={:.2}s",
+            engine.has_dfl_inject(),
             t_load.elapsed().as_secs_f64()
         );
-        return run_bench_fast(&mut engine, &vocab, prefill_chunk, bench_tokens);
+        return run_bench_fast(
+            &mut engine,
+            &vocab,
+            prefill_chunk,
+            bench_tokens,
+            bench_sipeed,
+        );
     }
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} backend={backend_name} wait={wait_mode:?} prefill_chunk={prefill_chunk} swap_rec={swap_gdn_rec} gdn_onehot={gdn_accept_onehot} qsa_lm={qsa_tail_layer_major} feat_ovl={feat_overlap} ucache={userspace_cache_ops} ple_th={ple_threads} ple_cmm_gb={ple_cmm_gb} vocab={vocab_size} rope_bytes={rope_bytes} gguf_mmap={has_gguf} ple={has_ple} ple_cache={ple_cache_entries} selector={has_selector} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} backend={backend_name} wait={wait_mode:?} prefill_chunk={prefill_chunk} swap_rec={swap_gdn_rec} gdn_onehot={gdn_accept_onehot} feat_ovl={feat_overlap} ucache={userspace_cache_ops} inj256={} ple_th={ple_threads} ple_cmm_gb={ple_cmm_gb} vocab={vocab_size} rope_bytes={rope_bytes} gguf_mmap={has_gguf} ple={has_ple} ple_cache={ple_cache_entries} selector={has_selector} load={:.2}s",
+        engine.has_dfl_inject(),
         t_load.elapsed().as_secs_f64()
     );
 
@@ -790,7 +818,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let resp = serde_json::json!({ "tokens": tokens }).to_string();
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }
-            ("POST", "/v1/chat/completions") => {
+            ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
                 let mut headers_sent = false;
                 match handle_chat(
                     &mut engine,
@@ -830,42 +858,68 @@ fn run_bench_fast(
     vocab: &Vocab,
     prefill_chunk: usize,
     max_tokens: usize,
+    bench_sipeed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
-    let plain_ref: Option<serde_json::Value> =
-        std::fs::read("/mnt/tessera/beat_sipeed/plain_decode.json")
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
+    let ref_path = if bench_sipeed {
+        "/mnt/tessera/beat_sipeed/sipeed_512.json"
+    } else {
+        "/mnt/tessera/beat_sipeed/plain_decode.json"
+    };
+    let ref_json: Option<serde_json::Value> = std::fs::read(ref_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
 
-    let prompts: [(&str, &str, usize); 3] = [
-        ("france", "The capital of France is", max_tokens.min(128)),
-        (
-            "code",
-            "Write a complete Python implementation of merge sort with docstrings and time complexity analysis.",
-            max_tokens,
-        ),
-        (
-            "math",
-            "Solve step by step: A train leaves Station A at 9:00 AM traveling at 60 km/h. Another train leaves Station B (300 km away) at 10:00 AM traveling toward Station A at 90 km/h. When and where do they meet?",
-            max_tokens,
-        ),
-    ];
+    let cases: Vec<(&str, &str, usize)> = if bench_sipeed {
+        vec![
+            ("france", "The capital of France is", 128),
+            ("code", "", 512),
+            ("math", "", 512),
+            ("essay", "", 512),
+        ]
+    } else {
+        vec![
+            ("france", "The capital of France is", max_tokens.min(128)),
+            (
+                "code",
+                "Write a complete Python implementation of merge sort with docstrings and time complexity analysis.",
+                max_tokens,
+            ),
+            (
+                "math",
+                "Solve step by step: A train leaves Station A at 9:00 AM traveling at 60 km/h. Another train leaves Station B (300 km away) at 10:00 AM traveling toward Station A at 90 km/h. When and where do they meet?",
+                max_tokens,
+            ),
+        ]
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let mut tot_gen = 0usize;
     let mut tot_ms = 0.0f64;
 
-    for (name, prompt, toks) in prompts {
-        let req_body = serde_json::json!({
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": toks,
-            "stream": false
-        })
-        .to_string();
+    for (name, prompt, toks) in cases {
+        let req_body = if bench_sipeed
+            && let Some(ref rj) = ref_json
+            && let Some(pids) = rj[name]["prompt_ids"].as_array()
+        {
+            serde_json::json!({
+                "prompt_ids": pids,
+                "max_tokens": toks,
+                "stream": false
+            })
+            .to_string()
+        } else {
+            serde_json::json!({
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": toks,
+                "stream": false
+            })
+            .to_string()
+        };
         let reader_handle = thread::spawn(move || -> Vec<u8> {
             let mut client = TcpStream::connect(addr).expect("loopback connect");
             let mut out = Vec::new();
@@ -897,11 +951,13 @@ fn run_bench_fast(
         let prefill_ms = tm["prompt_ms"].as_f64().unwrap_or(0.0);
         let r_ms = tm["round_ms"].as_f64().unwrap_or(0.0);
         let avg_acc = tm["avg_accept"].as_f64().unwrap_or(0.0);
-        tot_gen += n_gen;
-        tot_ms += pred_ms;
-
-        let parity_str = if let Some(ref pref) = plain_ref
-            && let Some(p_arr) = pref[name]["token_ids"].as_array()
+        if !bench_sipeed || name != "france" {
+            tot_gen += n_gen;
+            tot_ms += pred_ms;
+        }
+        let ref_key = if bench_sipeed { "tokens" } else { "token_ids" };
+        let parity_str = if let Some(ref rj) = ref_json
+            && let Some(p_arr) = rj[name][ref_key].as_array()
             && let Some(d_arr) = resp["token_ids"].as_array()
         {
             let mut m = 0usize;
@@ -921,12 +977,13 @@ fn run_bench_fast(
             .unwrap_or("");
         let preview_short: String = preview.chars().take(50).collect();
         println!(
-            "SCORE [{name:6}] prefill={prefill_ms:5.1}ms gen={n_gen:3} tps={tps:6.2} r_ms={r_ms:5.2} acc={avg_acc:.2} parity={parity_str:6} prev={preview_short:?}"
+            "SCORE [{name:6}] prefill={prefill_ms:5.1}ms gen={n_gen:3} tps={tps:6.2} r_ms={r_ms:5.2} acc={avg_acc:.2} parity={parity_str:7} prev={preview_short:?}"
         );
     }
     let agg_tps = (tot_gen as f64) * 1e3 / tot_ms.max(0.001);
+    let label = if bench_sipeed { "512x3 " } else { "TOTAL " };
     println!(
-        "SCORE [TOTAL ] gen={tot_gen} wall_ms={tot_ms:.1}ms agg_tps={agg_tps:.2} ple_hits={} ple_misses={}",
+        "SCORE [{label}] gen={tot_gen} wall_ms={tot_ms:.1}ms agg_tps={agg_tps:.2} ple_hits={} ple_misses={}",
         engine.ple_cache.hits(),
         engine.ple_cache.misses()
     );

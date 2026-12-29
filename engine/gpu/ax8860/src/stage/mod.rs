@@ -406,6 +406,7 @@ pub(crate) fn decode_head(kind: HeadOutput, raw: &[u8]) -> Result<Vec<i32>, Stri
 }
 
 /// Converts `f32` to round-to-nearest-even BF16 bytes.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 pub(crate) fn f32_to_bf16(v: f32) -> [u8; 2] {
     let bits = v.to_bits();
     let lsb = (bits >> 16) & 1;
@@ -414,18 +415,65 @@ pub(crate) fn f32_to_bf16(v: f32) -> [u8; 2] {
 }
 
 /// Decodes one 136-byte Q8_0 PLE row into 256 BF16 bytes.
+#[inline]
 pub(crate) fn decode_ple(raw: &[u8; PLE_ROW_BYTES], out: &mut [u8; PLE_BF16_BYTES]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { decode_ple_neon(raw, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let lut = f16_lut();
+        let mut cursor = 0usize;
+        for block in 0..4usize {
+            let base = block * 34;
+            let scale = lut[u16::from_le_bytes([raw[base], raw[base + 1]]) as usize];
+            for &qb in &raw[base + 2..base + 34] {
+                let v = f32::from(qb as i8) * scale;
+                let bytes = f32_to_bf16(v);
+                out[cursor] = bytes[0];
+                out[cursor + 1] = bytes[1];
+                cursor += 2;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_ple_neon(raw: &[u8; PLE_ROW_BYTES], out: &mut [u8; PLE_BF16_BYTES]) {
+    use std::arch::aarch64::*;
     let lut = f16_lut();
-    let mut cursor = 0usize;
+    let v_bias = vdupq_n_u32(0x7fff);
+    let v_one = vdupq_n_u32(1);
+    let out_u16 = out.as_mut_ptr() as *mut u16;
+    let raw_ptr = raw.as_ptr();
     for block in 0..4usize {
         let base = block * 34;
-        let scale = lut[u16::from_le_bytes([raw[base], raw[base + 1]]) as usize];
-        for &qb in &raw[base + 2..base + 34] {
-            let v = f32::from(qb as i8) * scale;
-            let bytes = f32_to_bf16(v);
-            out[cursor] = bytes[0];
-            out[cursor + 1] = bytes[1];
-            cursor += 2;
+        let bits = u16::from_le_bytes([raw[base], raw[base + 1]]);
+        let v_scale = vdupq_n_f32(lut[bits as usize]);
+        for half in 0..2usize {
+            let q16 = unsafe { vld1q_s8(raw_ptr.add(base + 2 + half * 16) as *const i8) };
+            let lo8 = vmovl_s8(vget_low_s8(q16));
+            let hi8 = vmovl_s8(vget_high_s8(q16));
+            let dst_base = block * 32 + half * 16;
+            for (qi, s16) in [
+                vget_low_s16(lo8),
+                vget_high_s16(lo8),
+                vget_low_s16(hi8),
+                vget_high_s16(hi8),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let f = vmulq_f32(vcvtq_f32_s32(vmovl_s16(s16)), v_scale);
+                let u = vreinterpretq_u32_f32(f);
+                let lsb = vandq_u32(vshrq_n_u32::<16>(u), v_one);
+                let rounded = vaddq_u32(u, vaddq_u32(v_bias, lsb));
+                let bf16 = vshrn_n_u32::<16>(rounded);
+                unsafe { vst1_u16(out_u16.add(dst_base + qi * 4), bf16) };
+            }
         }
     }
 }
